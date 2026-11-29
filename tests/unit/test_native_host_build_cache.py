@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tarfile
@@ -22,14 +23,19 @@ CACHE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CACHE)
 
 
-def test_hygon_ci_keeps_artifact_restore_within_the_workflow_run():
+def integration_steps():
     workflow = yaml.safe_load(
         (ROOT / ".github/workflows/integration-tests.yml").read_text()
     )
-    steps = workflow["jobs"]["integration-tests"]["steps"]
+    return workflow["jobs"]["integration-tests"]["steps"]
+
+
+def test_hygon_ci_keeps_artifact_restore_within_the_workflow_run():
+    steps = integration_steps()
     prepare = next(step for step in steps if step.get("id") == "hygon-cache")
     restore = next(step for step in steps if step.get("id") == "hygon-cache-restore")
     integration = next(step for step in steps if step.get("id") == "integration-tests")
+    eligibility = next(step for step in steps if step.get("id") == "hygon-cache-ready")
     save = next(
         step for step in steps if step.get("name") == "Save Hygon Native Host cache"
     )
@@ -49,9 +55,41 @@ def test_hygon_ci_keeps_artifact_restore_within_the_workflow_run():
         in cache_dir
     )
     assert save["with"]["path"].endswith("/fresh/")
-    assert "steps.integration-tests.outcome == 'success'" in save["if"]
-    assert "steps.hygon-cache-restore.outcome != 'success'" in save["if"]
+    assert "steps.hygon-cache-restore.outcome != 'success'" in eligibility["if"]
+    assert "!cancelled()" in eligibility["if"]
+    assert "!cancelled()" in save["if"]
+    assert "steps.hygon-cache-ready.outputs.ready == 'true'" in save["if"]
     assert restore["continue-on-error"] and save["continue-on-error"]
+
+
+@pytest.mark.parametrize("build_status", [None, "not_run", "failed", "passed"])
+def test_hygon_ci_saves_only_a_validated_build_cache(tmp_path, build_status):
+    script = next(
+        step["run"]
+        for step in integration_steps()
+        if step.get("id") == "hygon-cache-ready"
+    )
+    output = tmp_path / "output"
+    output.touch()
+    if build_status is not None:
+        groups = [
+            {"group_id": "native_host_build", "status": build_status},
+            {"group_id": "common_regression", "status": "failed"},
+        ]
+        (tmp_path / "groups.json").write_text(json.dumps({"groups": groups}))
+
+    subprocess.run(
+        ["bash", "-e", "-c", script],
+        env={
+            **os.environ,
+            "FLAGCICD_REPORT_DIR": str(tmp_path),
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=True,
+        timeout=10,
+    )
+
+    assert output.read_text() == ("ready=true\n" if build_status == "passed" else "")
 
 
 def test_independent_build_roots_share_the_runner_cache(tmp_path, monkeypatch):

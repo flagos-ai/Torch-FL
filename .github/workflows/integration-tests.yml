@@ -345,8 +345,27 @@ jobs:
           fi
           python .github/scripts/run_integration_tests.py
 
+      - name: Check Hygon Native Host cache eligibility
+        id: hygon-cache-ready
+        if: ${{ !cancelled() && steps.hygon-cache.outcome == 'success' && steps.hygon-cache-restore.outcome != 'success' && steps.integration-tests.outcome != 'skipped' }}
+        continue-on-error: true
+        run: |
+          python - <<'PYCODE'
+          import json
+          import os
+          from pathlib import Path
+
+          report = Path(os.environ["FLAGCICD_REPORT_DIR"], "groups.json")
+          if report.is_file() and any(
+              group["group_id"] == "native_host_build" and group["status"] == "passed"
+              for group in json.loads(report.read_text())["groups"]
+          ):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  output.write("ready=true\n")
+          PYCODE
+
       - name: Save Hygon Native Host cache
-        if: steps.hygon-cache.outcome == 'success' && steps.integration-tests.outcome == 'success' && steps.hygon-cache-restore.outcome != 'success'
+        if: ${{ !cancelled() && steps.hygon-cache-ready.outputs.ready == 'true' }}
         uses: actions/upload-artifact@v4
         continue-on-error: true
         timeout-minutes: 3
