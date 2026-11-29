@@ -457,8 +457,10 @@ The published NVIDIA report uses the ordinary wheel's NVIDIA scope. It adds
 missing executable lines hit by the Native Host wheel and the installed-wheel
 unit probe when the relative path and source SHA-256 match. Each executable
 line counts once. Coverage.py exports the updated per-file and total summaries.
-The unit probe runs the TileOPs runtime and Native Host scalar binding tests
-in the wheel-only workspace and retains its input report under `unit-probe/`.
+The unit probes run in the wheel-only workspace. The TileOPs runtime and
+scalar binding tests write their report under `unit-probe/`. The Native
+Host compiler, runtime and Fast Launch unit tests write their report under
+`extended-unit-probe/`. Each probe contributes coverage independently.
 
 The coverage artifact retains the ordinary scoped report as
 `coverage-ordinary-wheel.json` and records line gains by input in

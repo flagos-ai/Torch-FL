@@ -5,15 +5,14 @@
 
 import ast
 import importlib.util
-from pathlib import Path
 import sys
 import types
 
 import pytest
 
-SOURCE = (
-    Path(__file__).resolve().parents[2] / "torch_fl/native_host/compiler/constants.py"
-)
+from native_host_test_utils import torch_fl_source
+
+SOURCE = torch_fl_source("native_host/compiler/constants.py")
 SPEC = importlib.util.spec_from_file_location("native_host_constants", SOURCE)
 constants = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(constants)

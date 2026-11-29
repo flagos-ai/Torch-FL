@@ -36,11 +36,12 @@ untouched FlagGems callable.
 
 import importlib.util
 import sys
-from pathlib import Path
 
 import pytest
 
-_MODULE_PATH = Path(__file__).resolve().parents[2] / "torch_fl" / "fast_launch.py"
+from native_host_test_utils import torch_fl_source
+
+_MODULE_PATH = torch_fl_source("fast_launch.py")
 
 
 def _load_module():

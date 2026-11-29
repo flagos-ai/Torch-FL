@@ -145,7 +145,7 @@ def native_host_coverage(package):
 @pytest.hookimpl(tryfirst=True)
 def pytest_load_initial_conftests(early_config):
     directory = os.environ.pop("FLAGCICD_COVERAGE_DIR", "")
-    unit_probe = os.environ.pop("FLAGCICD_NVIDIA_UNIT_PROBE", "") == "1"
+    unit_probe = os.environ.pop("FLAGCICD_NVIDIA_UNIT_PROBE", "")
     if not directory:
         return
     # Only actual groups/per-file runs inherit activation from their runner.
@@ -166,7 +166,9 @@ def pytest_load_initial_conftests(early_config):
         group_id = os.environ.get("FLAGCICD_GROUP_ID")
         group = os.environ.get("FLAGCICD_TEST_GROUP", "")
         if unit_probe:
-            directory /= "unit-probe"
+            directory /= {"1": "unit-probe", "extended": "extended-unit-probe"}[
+                unit_probe
+            ]
             directory.mkdir(exist_ok=True)
             if not imports_package(package):
                 raise ValueError("Unit probe imports a different wheel")

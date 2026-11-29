@@ -54,6 +54,7 @@ NVIDIA_OMIT_MODULES = {
     "torch_fl/compile/metal.py",
 }
 NVIDIA_SCOPE_VERSION = "nvidia-v1"
+NVIDIA_EXTRA_INPUTS = ("native_host", "unit_probe", "extended_unit_probe")
 
 
 def nvidia_scope(full_report):
@@ -144,26 +145,31 @@ def merge(directory, output, platform, outcome, source_repository, source_ref):
         "context": json.loads(os.environ.get("CI_PLAN_CONTEXT") or "{}"),
         "run_attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
     }
-    native = directory / "native-host"
-    units = directory / "unit-probe"
     inputs = {}
-    for variant, evidence, filename in (
-        ("native_host", native, "coverage-native-host.json"),
-        ("unit_probe", units, "coverage-unit-probe.json"),
-    ):
-        if platform != "nvidia" or not evidence.is_dir():
-            continue
-        try:
-            inputs[variant] = merge_wheel(
-                evidence, evidence / filename, run, variant=variant
-            )
-        except (OSError, ValueError, KeyError, TypeError, CoverageException) as error:
-            print(
-                f"::warning::Cannot report {evidence.name} Python coverage: {error}",
-                file=sys.stderr,
-            )
+    if platform == "nvidia":
+        for variant in NVIDIA_EXTRA_INPUTS:
+            label = variant.replace("_", "-")
+            evidence = directory / label
+            if not evidence.is_dir():
+                continue
+            inputs[variant] = None
+            try:
+                inputs[variant] = merge_wheel(
+                    evidence, evidence / f"coverage-{label}.json", run, variant=variant
+                )
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                CoverageException,
+            ) as error:
+                print(
+                    f"::warning::Cannot report {label} Python coverage: {error}",
+                    file=sys.stderr,
+                )
     ordinary = merge_wheel(directory, output, run)
-    if platform == "nvidia" and (native.is_dir() or units.is_dir()):
+    if inputs:
         shutil.copyfile(output, directory / "coverage-ordinary-wheel.json")
         nvidia_experiment(directory, output, ordinary, run, inputs)
 
@@ -223,8 +229,8 @@ def nvidia_experiment(directory, output, ordinary, run, inputs):
     }
     previous = "ordinary"
     coverage_inputs = [previous]
-    for variant in ("native_host", "unit_probe"):
-        if variant not in inputs:
+    for variant in NVIDIA_EXTRA_INPUTS:
+        if inputs.get(variant) is None:
             result[variant] = {"available": False, "reason": "report_unavailable"}
             continue
         extra, extra_metadata, extra_package = inputs[variant]
