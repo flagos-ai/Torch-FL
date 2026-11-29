@@ -247,6 +247,8 @@ def test_nvidia_pilot_rejects_wrong_eager_wheel_without_losing_ordinary_coverage
 def test_nvidia_experiment_counts_matching_lines_once_and_isolates_unit_probe(
     native_host_wheel,
 ):
+    from coverage import CoverageData
+
     workdir, reports, environment, install = native_host_wheel
     ordinary_package = Path(
         json.loads((reports / "manifest.json").read_text())["package_root"]
@@ -256,6 +258,7 @@ def test_nvidia_experiment_counts_matching_lines_once_and_isolates_unit_probe(
         "def baseline():\n    return 1\n"
         "def native():\n    return 2\n"
         "def unit():\n    return 3\n"
+        "# A traced line outside the executable statement set.\n"
     )
     for package in (ordinary_package, native_package):
         (package / "shared.py").write_text(shared)
@@ -297,12 +300,32 @@ def test_nvidia_experiment_counts_matching_lines_once_and_isolates_unit_probe(
         timeout=15,
     )
     assert probe.returncode == 0, probe.stdout + probe.stderr
-    baseline = _merge(reports, platform="nvidia")
+    data_file = next(reports.glob("coverage-*.data"))
+    data = CoverageData(basename=str(data_file))
+    data.read()
+    data.add_lines({str(ordinary_package / "shared.py"): {7}})
+    data.write()
+
+    published = _merge(reports, platform="nvidia")
+    baseline = json.loads((reports / "coverage-ordinary-wheel.json").read_text())
     path = "torch_fl/shared.py"
-    assert baseline["files"][path]["executed_lines"] == [1, 2, 3, 5]
+    assert baseline["files"][path]["executed_lines"] == [1, 2, 3, 5, 7]
+    assert baseline["files"][path]["summary"]["covered_lines"] == 4
+    assert published["files"][path]["missing_lines"] == []
+    assert published["files"][path]["functions"]["unit"]["missing_lines"] == []
+    assert set(baseline["files"]) == set(published["files"])
+    covered = baseline["totals"]["covered_lines"]
+    assert published["totals"]["covered_lines"] == covered + 2
+    assert published["totals"]["num_statements"] == baseline["totals"]["num_statements"]
+    ordinary_data = CoverageData(basename=str(reports / "combined.data"))
+    ordinary_data.read()
+    assert not {4, 6}.intersection(
+        ordinary_data.lines(str(ordinary_package / "shared.py"))
+    )
     summary = reports / "nvidia-experiment.json"
     experiment = json.loads(summary.read_text())
     assert experiment["native_host"]["new_lines_by_file"] == {path: [4]}
+    assert experiment["native_host"]["covered_lines"] == covered + 1
     assert (
         experiment["native_host"]["omitted_files"]["torch_fl/model.py"]
         == "different_source"
@@ -313,14 +336,18 @@ def test_nvidia_experiment_counts_matching_lines_once_and_isolates_unit_probe(
     )
     assert experiment["unit_probe"]["relative_to"] == "native_host"
     assert experiment["unit_probe"]["new_lines_by_file"] == {path: [6]}
-    assert (
-        experiment["unit_probe"]["covered_lines"]
-        == baseline["totals"]["covered_lines"] + 2
-    )
+    assert experiment["unit_probe"]["covered_lines"] == covered + 2
+    assert _metadata(reports)["coverage_inputs"] == [
+        "ordinary",
+        "native_host",
+        "unit_probe",
+    ]
     assert list(reports.rglob("metadata.json")) == [reports / "metadata.json"]
     complete = next((reports / "unit-probe").glob("coverage-*.complete"))
     complete.write_text('{"exitcode":1}')
-    assert _merge(reports, platform="nvidia")["totals"] == baseline["totals"]
+    partial = _merge(reports, platform="nvidia")
+    assert partial["totals"]["covered_lines"] == covered + 1
+    assert _metadata(reports)["coverage_inputs"] == ["ordinary", "native_host"]
     experiment = json.loads(summary.read_text())
     assert experiment["native_host"]["added_lines"] == 1
     assert experiment["unit_probe"] == {

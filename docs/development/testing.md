@@ -450,20 +450,21 @@ The NVIDIA pilot collects the eager operator regression and the common
 regression's explicitly instrumented native-host children against the verified
 native-host wheel. The coverage artifact contains their separate report under
 `native-host/coverage-native-host.json`. Its `native-host-metadata.json` records
-the wheel SHA-256, source revision, scope and session status. The regular
-FlagCICD upload represents the ordinary wheel. Pilot setup warnings are saved
-under `native-host/collection-warnings.txt`. A pilot collection or reporting
-failure leaves the ordinary coverage available.
+the wheel SHA-256, source revision, scope and session status. Pilot setup
+warnings are saved under `native-host/collection-warnings.txt`.
 
-The NVIDIA coverage artifact also contains `nvidia-experiment.json` after a
-successful comparison. It uses the ordinary wheel's NVIDIA denominator and
-records the incremental executed lines from Native Host and then from the
-installed-wheel unit probe. Only files with the same relative path, SHA-256
-and executable line set contribute to each increment. The JSON records
-skipped files and why they could not be compared. If one input is missing or
-incomplete, its increment is marked unavailable. The unit probe reuses the
-TileOPs runtime and Native Host scalar binding tests in the wheel-only test
-workspace. Its result lives under `unit-probe/` and is diagnostic.
+The published NVIDIA report uses the ordinary wheel's NVIDIA scope. It adds
+missing executable lines hit by the Native Host wheel and the installed-wheel
+unit probe when the relative path and source SHA-256 match. Each executable
+line counts once. Coverage.py exports the updated per-file and total summaries.
+The unit probe runs the TileOPs runtime and Native Host scalar binding tests
+in the wheel-only workspace and retains its input report under `unit-probe/`.
+
+The coverage artifact retains the ordinary scoped report as
+`coverage-ordinary-wheel.json` and records line gains by input in
+`nvidia-experiment.json`. Missing or incomplete inputs are marked unavailable
+and contribute no lines. The `coverage_inputs` field in `metadata.json` lists
+the inputs used for the published report.
 
 `python_coverage.py merge` combines executed-line sets with coverage.py. JSON
 filenames use portable `torch_fl/...` paths. NVIDIA's published report uses the

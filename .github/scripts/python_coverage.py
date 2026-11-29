@@ -19,7 +19,9 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -129,10 +131,11 @@ def prepare(directory, env_file):
 
 
 def merge(directory, output, platform, outcome, source_repository, source_ref):
-    """Report the ordinary wheel and the optional NVIDIA native-host pilot."""
+    """Report the installed wheel and verified extra NVIDIA executions."""
     from coverage.exceptions import CoverageException
 
     directory = Path(directory).resolve()
+    output = Path(output).resolve()
     run = {
         "platform": platform,
         "outcome": outcome,
@@ -159,15 +162,10 @@ def merge(directory, output, platform, outcome, source_repository, source_ref):
                 f"::warning::Cannot report {evidence.name} Python coverage: {error}",
                 file=sys.stderr,
             )
-    ordinary = merge_wheel(directory, Path(output).resolve(), run)
-    try:
-        if platform == "nvidia" and (native.is_dir() or units.is_dir()):
-            nvidia_experiment(directory, ordinary, run, inputs)
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        print(
-            f"::warning::Cannot compare NVIDIA Python coverage: {error}",
-            file=sys.stderr,
-        )
+    ordinary = merge_wheel(directory, output, run)
+    if platform == "nvidia" and (native.is_dir() or units.is_dir()):
+        shutil.copyfile(output, directory / "coverage-ordinary-wheel.json")
+        nvidia_experiment(directory, output, ordinary, run, inputs)
 
 
 def source_hashes(files, package):
@@ -177,8 +175,8 @@ def source_hashes(files, package):
     }
 
 
-def coverage_delta(base_files, extra_files, base_hashes, extra_hashes, covered):
-    """Attribute new lines only when both byte content and statements agree."""
+def coverage_delta(base_files, extra_files, base_hashes, extra_hashes, remaining):
+    """Find executed lines that are still missing in the ordinary wheel."""
     omitted, new_lines = {}, {}
     for name, extra in extra_files.items():
         if name not in base_files:
@@ -188,28 +186,30 @@ def coverage_delta(base_files, extra_files, base_hashes, extra_hashes, covered):
             omitted[name] = "different_source"
             continue
         base = base_files[name]
-        base_statements = set(base["executed_lines"]) | set(base["missing_lines"])
-        extra_statements = set(extra["executed_lines"]) | set(extra["missing_lines"])
-        if base_statements != extra_statements:
+        if (
+            base["summary"]["num_statements"] != extra["summary"]["num_statements"]
+            or base["excluded_lines"] != extra["excluded_lines"]
+        ):
             omitted[name] = "different_statements"
             continue
-        added = set(extra["executed_lines"]) - covered[name]
+        # Traced lines can include non-statements. Missing lines are drawn from
+        # coverage.py's executable statement set.
+        added = remaining[name].intersection(extra["executed_lines"])
         if added:
             new_lines[name] = sorted(added)
-            covered[name].update(added)
+            remaining[name].difference_update(added)
     return {
         "available": True,
         "added_lines": sum(map(len, new_lines.values())),
-        "covered_lines": sum(map(len, covered.values())),
         "new_lines_by_file": new_lines,
         "omitted_files": omitted,
     }
 
 
-def nvidia_experiment(directory, ordinary, run, inputs):
+def nvidia_experiment(directory, output, ordinary, run, inputs):
     report, metadata, package = ordinary
     files = report["files"]
-    covered = {name: set(data["executed_lines"]) for name, data in files.items()}
+    remaining = {name: set(data["missing_lines"]) for name, data in files.items()}
     hashes = source_hashes(files, package)
     result = {
         **run,
@@ -222,6 +222,7 @@ def nvidia_experiment(directory, ordinary, run, inputs):
         "source_sha256": {"ordinary": hashes},
     }
     previous = "ordinary"
+    coverage_inputs = [previous]
     for variant in ("native_host", "unit_probe"):
         if variant not in inputs:
             result[variant] = {"available": False, "reason": "report_unavailable"}
@@ -241,11 +242,68 @@ def nvidia_experiment(directory, ordinary, run, inputs):
         result["source_sha256"][variant] = extra_hashes
         result[variant] = {
             "relative_to": previous,
-            **coverage_delta(files, extra_files, hashes, extra_hashes, covered),
+            **coverage_delta(files, extra_files, hashes, extra_hashes, remaining),
+            "covered_lines": report["totals"]["num_statements"]
+            - sum(map(len, remaining.values())),
         }
         previous = variant
+        coverage_inputs.append(variant)
+    if len(coverage_inputs) > 1:
+        write_nvidia_coverage(directory, output, package, report, metadata, remaining)
+    metadata["coverage_inputs"] = coverage_inputs
+    (directory / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
     (directory / "nvidia-experiment.json").write_text(
         json.dumps(result, indent=2), encoding="utf-8"
+    )
+
+
+def write_nvidia_coverage(directory, output, package, ordinary, metadata, remaining):
+    """Export canonical line data through coverage.py, including region summaries."""
+    import coverage
+
+    added = {
+        str(package.parent / name): set(file["missing_lines"]) - remaining[name]
+        for name, file in ordinary["files"].items()
+        if len(file["missing_lines"]) != len(remaining[name])
+    }
+    if not added:
+        return
+
+    previous = Path.cwd()
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        report_path = Path(temp) / output.name
+        data_path = Path(temp) / ".coverage"
+        shutil.copyfile(directory / "combined.data", data_path)
+        try:
+            os.chdir(package.parent)
+            combined = coverage.Coverage(
+                data_file=str(data_path),
+                config_file=False,
+                source=[str(package)],
+                branch=False,
+            )
+            combined.load()
+            combined.get_data().add_lines(added)
+            combined.json_report(
+                outfile=str(report_path), omit=list(metadata["excluded_files"])
+            )
+        finally:
+            os.chdir(previous)
+        published = json.loads(report_path.read_text(encoding="utf-8"))
+        if (
+            published["totals"]["num_statements"]
+            != ordinary["totals"]["num_statements"]
+            or published["files"].keys() != remaining.keys()
+            or any(
+                set(file["missing_lines"]) != remaining[name]
+                for name, file in published["files"].items()
+            )
+        ):
+            raise ValueError("Combined NVIDIA report does not match verified line data")
+        report_path.replace(output)
+    print(
+        f"Published NVIDIA coverage with {sum(map(len, added.values()))} additional "
+        f"lines: {published['totals']['percent_covered']:.2f}%"
     )
 
 
