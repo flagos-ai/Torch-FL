@@ -10,10 +10,9 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from native_host_test_utils import torch_fl_source
 
-SOURCE = (
-    Path(__file__).resolve().parents[2] / "torch_fl/native_host/device_artifacts.py"
-)
+SOURCE = torch_fl_source("native_host/device_artifacts.py")
 SPEC = importlib.util.spec_from_file_location("native_device_artifacts_test", SOURCE)
 artifacts = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(artifacts)

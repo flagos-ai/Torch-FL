@@ -461,7 +461,8 @@ The unit probes run in the wheel-only workspace. The TileOPs runtime and
 scalar binding tests write their report under `unit-probe/`. The Native
 Host compiler, runtime and Fast Launch unit tests write their report under
 `extended-unit-probe/`. That probe also exercises Native Host accounting,
-loader checks and NCCL extension build configuration.
+loader checks, device artifact integrity, vendor LibTorch overlays and NCCL
+extension build configuration.
 
 The Codegen job measures its native host semantics tests as they run on CPU
 PyTorch. In main CI and FlagCICD L2 runs, NVIDIA downloads the Codegen artifact
