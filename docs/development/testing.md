@@ -460,7 +460,15 @@ line counts once. Coverage.py exports the updated per-file and total summaries.
 The unit probes run in the wheel-only workspace. The TileOPs runtime and
 scalar binding tests write their report under `unit-probe/`. The Native
 Host compiler, runtime and Fast Launch unit tests write their report under
-`extended-unit-probe/`. Each probe contributes coverage independently.
+`extended-unit-probe/`. That probe also exercises Native Host accounting,
+loader checks and NCCL extension build configuration.
+
+The Codegen job measures its native host semantics tests as they run on CPU
+PyTorch. In main CI and FlagCICD L2 runs, NVIDIA downloads the Codegen artifact
+from the current run. Its repository, source commit, run ID and run attempt must
+match. The merger compares the Codegen source hashes to the installed wheel
+and applies the same executable-line deduplication. Each verified input
+contributes independently.
 
 The coverage artifact retains the ordinary scoped report as
 `coverage-ordinary-wheel.json` and records line gains by input in

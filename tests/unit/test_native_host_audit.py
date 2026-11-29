@@ -3,13 +3,14 @@
 
 import importlib.util
 import hashlib
-from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
-PATH = Path(__file__).resolve().parents[2] / "torch_fl/native_host/load.py"
+from native_host_test_utils import torch_fl_source
+
+PATH = torch_fl_source("native_host/load.py")
 SPEC = importlib.util.spec_from_file_location("native_host_loader", PATH)
 loader = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(loader)

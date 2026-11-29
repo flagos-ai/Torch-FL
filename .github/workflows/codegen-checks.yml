@@ -40,6 +40,10 @@ on:
         required: false
         type: string
         default: ''
+    outputs:
+      coverage_artifact:
+        description: Coverage artifact from the native host semantics tests
+        value: ${{ jobs.codegen-checks.outputs.coverage_artifact }}
   workflow_dispatch:
 
 jobs:
@@ -47,6 +51,8 @@ jobs:
     name: Codegen staleness and conf consistency
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      coverage_artifact: ${{ steps.upload-codegen-coverage.outcome == 'success' && format('codegen-coverage-{0}', github.run_attempt) || '' }}
     defaults:
       run:
         shell: bash
@@ -71,15 +77,51 @@ jobs:
           pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.10.0"
           pip install pyyaml pytest setuptools wheel
 
+      - name: Install Codegen coverage tool
+        id: codegen-coverage-tools
+        continue-on-error: true
+        timeout-minutes: 1
+        run: python3 -m pip install coverage==7.10.7
+
       - name: Verify generated native host semantics
         env:
           TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
-        run: >-
-          python3 -m pytest tests/unit/test_native_host_ir.py
-          tests/unit/test_native_host_constants.py tests/unit/test_native_source_bridges.py
-          tests/unit/test_native_continuation_ir.py tests/unit/test_pointwise_type_promotion.py
-          tests/unit/test_native_source_variants.py
-          -q --tb=short
+          COLLECT_COVERAGE: ${{ steps.codegen-coverage-tools.outcome == 'success' }}
+          COVERAGE_FILE: ${{ runner.temp }}/torch-fl-codegen.coverage
+        run: |
+          pytest_runner=(python3 -m pytest)
+          if [[ "$COLLECT_COVERAGE" == true ]]; then
+            pytest_runner=(python3 -m coverage run --rcfile=/dev/null --include '*/torch_fl/*' -m pytest)
+          fi
+          "${pytest_runner[@]}" tests/unit/test_native_host_ir.py \
+            tests/unit/test_native_host_constants.py tests/unit/test_native_source_bridges.py \
+            tests/unit/test_native_continuation_ir.py tests/unit/test_pointwise_type_promotion.py \
+            tests/unit/test_native_source_variants.py -q --tb=short
+
+      - name: Package Codegen line coverage
+        id: package-codegen-coverage
+        if: steps.codegen-coverage-tools.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          COVERAGE_FILE: ${{ runner.temp }}/torch-fl-codegen.coverage
+          SOURCE_REPOSITORY: ${{ inputs.checkout_repository || github.repository }}
+        run: |
+          python3 -m coverage json --rcfile=/dev/null -o "$RUNNER_TEMP/codegen-lines.json"
+          python3 .github/scripts/python_coverage.py pack-codegen \
+            --report "$RUNNER_TEMP/codegen-lines.json" --output "$RUNNER_TEMP/codegen-coverage.json" \
+            --source-repository "$SOURCE_REPOSITORY" --source-ref "$(git rev-parse HEAD)"
+
+      - name: Retain Codegen line coverage
+        id: upload-codegen-coverage
+        if: steps.package-codegen-coverage.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: codegen-coverage-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/codegen-coverage.json
+          if-no-files-found: error
 
       - name: Verify model logit acceptance checks
         env:

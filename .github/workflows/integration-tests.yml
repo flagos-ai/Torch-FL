@@ -76,6 +76,11 @@ on:
         required: false
         type: string
         default: ''
+      codegen_coverage_artifact:
+        description: Optional Codegen line coverage artifact from this run
+        required: false
+        type: string
+        default: ''
     secrets:
       FLAGCICD_API_TOKEN:
         description: Optional token for publishing pytest results and Python coverage to FlagCICD
@@ -340,11 +345,14 @@ jobs:
           python -m pytest -q --tb=short -p no:cacheprovider
           tests/unit/test_fast_launch.py
           tests/unit/test_host_program_admission.py
+          tests/unit/test_native_host_audit.py
           tests/unit/test_native_host_constants.py
           tests/unit/test_native_host_continuations.py
+          tests/unit/test_native_host_coverage.py
           tests/unit/test_native_host_dtype_specialization.py
           tests/unit/test_native_host_entries.py
           tests/unit/test_native_host_source.py
+          tests/unit/test_nccl_ext_build.py
 
       # Preserve failed sessions too; reporting never changes the test verdict.
       - name: Merge pytest reports
@@ -394,6 +402,15 @@ jobs:
             pytest-${{ inputs.platform }}.json
             ${{ env.FLAGCICD_REPORT_DIR }}/
           if-no-files-found: warn
+
+      - name: Download Codegen line coverage
+        if: inputs.platform == 'nvidia' && inputs.codegen_coverage_artifact != '' && steps.coverage-setup.outcome == 'success'
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: ${{ inputs.codegen_coverage_artifact }}
+          path: ${{ env.FLAGCICD_COVERAGE_DIR }}/codegen
 
       - name: Merge Python line coverage
         id: merge-coverage

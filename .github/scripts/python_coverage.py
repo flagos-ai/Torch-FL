@@ -54,7 +54,9 @@ NVIDIA_OMIT_MODULES = {
     "torch_fl/compile/metal.py",
 }
 NVIDIA_SCOPE_VERSION = "nvidia-v1"
-NVIDIA_EXTRA_INPUTS = ("native_host", "unit_probe", "extended_unit_probe")
+NVIDIA_EXTRA_INPUTS = ("native_host", "unit_probe", "extended_unit_probe", "codegen")
+CODEGEN_COVERAGE_SCHEMA = 1
+CODEGEN_IDENTITY = ("source_repository", "source_ref", "run_id", "run_attempt")
 
 
 def nvidia_scope(full_report):
@@ -143,6 +145,7 @@ def merge(directory, output, platform, outcome, source_repository, source_ref):
         "source_repository": source_repository,
         "source_ref": source_ref,
         "context": json.loads(os.environ.get("CI_PLAN_CONTEXT") or "{}"),
+        "run_id": os.environ.get("GITHUB_RUN_ID", ""),
         "run_attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
     }
     inputs = {}
@@ -154,9 +157,20 @@ def merge(directory, output, platform, outcome, source_repository, source_ref):
                 continue
             inputs[variant] = None
             try:
-                inputs[variant] = merge_wheel(
-                    evidence, evidence / f"coverage-{label}.json", run, variant=variant
-                )
+                if variant == "codegen":
+                    inputs[variant] = read_codegen_coverage(evidence, run)
+                else:
+                    report, metadata, package = merge_wheel(
+                        evidence,
+                        evidence / f"coverage-{label}.json",
+                        run,
+                        variant=variant,
+                    )
+                    inputs[variant] = (
+                        report,
+                        metadata,
+                        source_hashes(report["files"], package),
+                    )
             except (
                 OSError,
                 ValueError,
@@ -179,6 +193,63 @@ def source_hashes(files, package):
         name: hashlib.sha256((package.parent / name).read_bytes()).hexdigest()
         for name in files
     }
+
+
+def pack_codegen(report_path, output, source_repository, source_ref):
+    """Save a portable report and the actual checked-out source identities."""
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    package = ROOT / "torch_fl"
+    if report["meta"]["branch_coverage"] or not report["totals"]["covered_lines"]:
+        raise ValueError("Codegen coverage requires measured Python lines")
+    for name in report["files"]:
+        path = Path(name)
+        if (
+            not name.startswith("torch_fl/")
+            or path.as_posix() != name
+            or not (ROOT / path).resolve().is_relative_to(package)
+        ):
+            raise ValueError(f"Unexpected Codegen coverage source: {name}")
+    payload = {
+        "schema_version": CODEGEN_COVERAGE_SCHEMA,
+        "source_repository": source_repository,
+        "source_ref": source_ref,
+        "run_id": os.environ["GITHUB_RUN_ID"],
+        "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+        "report": report,
+        "source_sha256": source_hashes(report["files"], package),
+    }
+    output.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def read_codegen_coverage(directory, run):
+    """Accept GitHub's artifact for this source revision and run attempt."""
+    payload = json.loads(
+        (directory / "codegen-coverage.json").read_text(encoding="utf-8")
+    )
+    if (
+        payload["schema_version"] != CODEGEN_COVERAGE_SCHEMA
+        or not run["run_id"]
+        or any(payload[key] != run[key] for key in CODEGEN_IDENTITY)
+    ):
+        raise ValueError("Codegen coverage does not match this source and run attempt")
+    report = payload["report"]
+    hashes = payload["source_sha256"]
+    files = report["files"]
+    if (
+        report["meta"]["branch_coverage"] is not False
+        or not isinstance(files, dict)
+        or not isinstance(hashes, dict)
+        or files.keys() != hashes.keys()
+        or any(
+            type(file["summary"]["num_statements"]) is not int
+            or not isinstance(file["executed_lines"], list)
+            or not isinstance(file["excluded_lines"], list)
+            or any(type(line) is not int for line in file["executed_lines"])
+            for file in files.values()
+        )
+    ):
+        raise ValueError("Codegen coverage requires line data and source hashes")
+    return report, {"complete": True, "sessions": []}, hashes
 
 
 def coverage_delta(base_files, extra_files, base_hashes, extra_hashes, remaining):
@@ -233,7 +304,7 @@ def nvidia_experiment(directory, output, ordinary, run, inputs):
         if inputs.get(variant) is None:
             result[variant] = {"available": False, "reason": "report_unavailable"}
             continue
-        extra, extra_metadata, extra_package = inputs[variant]
+        extra, extra_metadata, extra_hashes = inputs[variant]
         if (
             not metadata["complete"]
             or not extra_metadata["complete"]
@@ -244,7 +315,6 @@ def nvidia_experiment(directory, output, ordinary, run, inputs):
             result[variant] = {"available": False, "reason": "incomplete_evidence"}
             continue
         extra_files = extra["files"]
-        extra_hashes = source_hashes(extra_files, extra_package)
         result["source_sha256"][variant] = extra_hashes
         result[variant] = {
             "relative_to": previous,
@@ -429,6 +499,11 @@ def main():
     combine.add_argument("--outcome", choices=["success", "failure"], required=True)
     combine.add_argument("--source-repository", required=True)
     combine.add_argument("--source-ref", required=True)
+    pack = subcommands.add_parser("pack-codegen")
+    pack.add_argument("--report", type=Path, required=True)
+    pack.add_argument("--output", type=Path, required=True)
+    pack.add_argument("--source-repository", required=True)
+    pack.add_argument("--source-ref", required=True)
     summarize = subcommands.add_parser("summarize-nvidia")
     summarize.add_argument("--report", type=Path, required=True)
     summarize.add_argument("--metadata", type=Path, required=True)
@@ -436,6 +511,8 @@ def main():
     args = parser.parse_args()
     if args.command == "prepare":
         prepare(args.report_dir, args.env_file)
+    elif args.command == "pack-codegen":
+        pack_codegen(args.report, args.output, args.source_repository, args.source_ref)
     elif args.command == "summarize-nvidia":
         try:
             summary = summarize_nvidia(

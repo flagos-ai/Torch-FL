@@ -372,6 +372,96 @@ def test_nvidia_experiment_counts_matching_lines_once_and_isolates_unit_probe(
     }
 
 
+def test_nvidia_accepts_codegen_coverage_only_for_matching_run_and_source(
+    tmp_path, monkeypatch
+):
+    workdir, reports, environment = _setup(tmp_path)
+    installed = Path(
+        json.loads((reports / "manifest.json").read_text())["package_root"]
+    )
+    (workdir / "test_ordinary.py").write_text(
+        "from torch_fl import model\ndef test_ordinary(): assert model.choose(True)\n"
+    )
+    result = _run(environment, [_group("Ordinary", "test_ordinary.py")])
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    checkout = tmp_path / "codegen checkout"
+    package = checkout / "torch_fl"
+    package.mkdir(parents=True)
+    for name in ("__init__.py", "model.py"):
+        (package / name).write_bytes((installed / name).read_bytes())
+    (package / "unimported.py").write_text("def other():\n    return 42\n")
+    (checkout / "probe.py").write_text(
+        "from torch_fl import model, unimported\n"
+        "assert model.choose(False) == 'no' and unimported.other() == 42\n"
+    )
+    data = str(checkout / "coverage.data")
+    report = checkout / "coverage.json"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "coverage",
+            "run",
+            "--rcfile=/dev/null",
+            "--data-file",
+            data,
+            "--include",
+            "*/torch_fl/*",
+            "probe.py",
+        ],
+        cwd=checkout,
+        check=True,
+        timeout=15,
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "coverage",
+            "json",
+            "--rcfile=/dev/null",
+            "--data-file",
+            data,
+            "-o",
+            str(report),
+        ],
+        cwd=checkout,
+        check=True,
+        timeout=15,
+    )
+    monkeypatch.setenv("GITHUB_RUN_ID", "812")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    monkeypatch.setattr(REPORTING, "ROOT", checkout)
+    evidence = reports / "codegen"
+    evidence.mkdir()
+    artifact = evidence / "codegen-coverage.json"
+    REPORTING.pack_codegen(report, artifact, "flagos-ai/Torch-FL", "a" * 40)
+
+    published = _merge(reports, platform="nvidia")
+    assert published["files"]["torch_fl/model.py"]["missing_lines"] == [7]
+    assert published["files"]["torch_fl/unimported.py"]["executed_lines"] == []
+    assert _metadata(reports)["coverage_inputs"] == ["ordinary", "codegen"]
+    experiment = json.loads((reports / "nvidia-experiment.json").read_text())
+    assert experiment["codegen"]["new_lines_by_file"] == {"torch_fl/model.py": [4]}
+    assert (
+        experiment["codegen"]["omitted_files"]["torch_fl/unimported.py"]
+        == "different_source"
+    )
+
+    payload = json.loads(artifact.read_text())
+    for key, stale in (
+        ("run_id", "811"),
+        ("run_attempt", 1),
+        ("source_ref", "b" * 40),
+        ("source_repository", "another/Torch-FL"),
+    ):
+        artifact.write_text(json.dumps({**payload, key: stale}))
+        ordinary = _merge(reports, platform="nvidia")
+        assert ordinary["files"]["torch_fl/model.py"]["missing_lines"] == [4, 7]
+        assert _metadata(reports)["coverage_inputs"] == ["ordinary"]
+
+
 @pytest.fixture
 def scoped_wheel(tmp_path):
     workdir, reports, environment = _setup(tmp_path)
