@@ -327,13 +327,13 @@ jobs:
           python -m pytest -q --tb=short -p no:cacheprovider
           tests/unit/test_native_scalar_bindings.py tests/unit/test_tileops_runtime.py
 
-      - name: Measure NVIDIA Native Host and Fast Launch unit tests
+      - name: Measure extended NVIDIA wheel unit tests
         if: inputs.platform == 'nvidia' && steps.coverage-setup.outcome == 'success' && steps.integration-tests.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 3
         env:
           FLAGCICD_NVIDIA_UNIT_PROBE: extended
-          FLAGCICD_TEST_GROUP: NVIDIA Native Host and Fast Launch unit probe
+          FLAGCICD_TEST_GROUP: NVIDIA extended installed-wheel unit probe
           TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
         run: >-
           cd "$INTEGRATION_WORKDIR" &&
@@ -343,7 +343,10 @@ jobs:
           PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts/pytest_reporting${PYTHONPATH:+:$PYTHONPATH}"
           PYTEST_PLUGINS=flagcicd_coverage
           python -m pytest -q --tb=short -p no:cacheprovider
+          tests/unit/test_apex_compat.py
           tests/unit/test_fast_launch.py
+          tests/unit/test_flaggems_vector_norm_composite.py
+          tests/unit/test_gloo_redirect.py
           tests/unit/test_host_program_admission.py
           tests/unit/test_native_device_artifacts.py
           tests/unit/test_native_host_audit.py
@@ -354,7 +357,12 @@ jobs:
           tests/unit/test_native_host_entries.py
           tests/unit/test_native_host_source.py
           tests/unit/test_nccl_ext_build.py
+          tests/unit/test_nccl_extension_fallback.py
+          tests/unit/test_process_group_collectives.py
+          tests/unit/test_quantization_convert.py
+          tests/unit/test_soft_lowp_formats.py
           tests/unit/test_vendor_libtorch_overlay.py
+          tests/unit/test_vendor_routing.py
 
       # Preserve failed sessions too; reporting never changes the test verdict.
       - name: Merge pytest reports

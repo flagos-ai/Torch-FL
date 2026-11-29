@@ -91,13 +91,15 @@ jobs:
         run: |
           pytest_runner=(python3 -m pytest)
           if [[ "$COLLECT_COVERAGE" == true ]]; then
-            pytest_runner=(python3 -m coverage run --rcfile=/dev/null --include '*/torch_fl/*' -m pytest)
+            pytest_runner=(python3 -m coverage run --rcfile=/dev/null --include "$PWD/torch_fl/*" -m pytest)
           fi
           "${pytest_runner[@]}" tests/unit/test_native_host_ir.py \
-            tests/unit/test_native_host_bundle.py \
+            tests/unit/test_native_host_backend.py tests/unit/test_native_host_bundle.py \
             tests/unit/test_native_host_constants.py tests/unit/test_native_source_bridges.py \
             tests/unit/test_native_continuation_ir.py tests/unit/test_pointwise_type_promotion.py \
-            tests/unit/test_native_source_variants.py -q --tb=short
+            tests/unit/test_native_source_variants.py tests/unit/test_cuda_shim_runtime.py \
+            tests/unit/test_dataparallel_patch.py tests/unit/test_env_registry.py \
+            tests/unit/test_platform_detect.py tests/unit/test_startup_lifecycle.py -q --tb=short
 
       - name: Package Codegen line coverage
         id: package-codegen-coverage

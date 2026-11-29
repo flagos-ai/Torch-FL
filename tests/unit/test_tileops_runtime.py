@@ -604,3 +604,154 @@ def test_new_reduce_constructor_omits_dtype(monkeypatch):
 class _TwoInputOp:
     def __init__(self):
         self.target = None
+
+
+def test_provider_probe_commits_target_and_reuses_the_cached_instance(monkeypatch):
+    active = []
+    monkeypatch.setattr(runtime._provider_target, "active", None, raising=False)
+    monkeypatch.setattr(runtime, "prepare_tensor", lambda tensor, target: tensor)
+    monkeypatch.setattr(runtime, "restore_tensor", lambda tensor, target: tensor)
+
+    class Provider:
+        def __call__(self, tensor):
+            active.append((runtime._provider_target.active, tensor.numel()))
+            return tensor + 1
+
+    original = Provider()
+    entry = runtime._Entry(original, "tileops_cuda")
+    entry.probe_args = (torch.empty(0, device="meta"),)
+    shape_key = (entry.target, Provider, (4,))
+    runtime._instances[shape_key] = entry
+    actual = torch.arange(4)
+
+    runtime.verify_provider(entry, (actual,))
+    output = entry.op(actual)
+
+    assert active == [("tileops_cuda", 0), ("tileops_cuda", 4)]
+    assert runtime._provider_target.active is None
+    assert runtime._instances == {(entry.target, Provider, None): entry}
+    torch.testing.assert_close(output, actual + 1)
+
+
+def test_failed_provider_probe_restores_the_original_and_preserves_the_error(
+    monkeypatch,
+):
+    class Provider:
+        def __call__(self, tensor):
+            raise ValueError("provider rejected this workload")
+
+    monkeypatch.setattr(runtime._provider_target, "active", None, raising=False)
+    original = Provider()
+    entry = runtime._Entry(original, "tileops_cuda")
+    entry.probe_args = (torch.empty(0, device="meta"),)
+
+    with pytest.raises(RuntimeError) as error:
+        runtime.verify_provider(entry, (torch.arange(4),))
+
+    assert isinstance(error.value.__cause__, ValueError)
+    assert entry.refusal is error.value.__cause__
+    assert entry.op is original
+    assert not entry.probed
+    assert runtime._provider_target.active is None
+
+
+def test_provider_that_serves_another_target_is_rejected(monkeypatch):
+    class Provider:
+        target = "tileops_cuda"
+        serving_target = "tileops_other"
+
+        def __call__(self, tensor):
+            return tensor
+
+    monkeypatch.setattr(runtime, "prepare_tensor", lambda tensor, target: tensor)
+    entry = runtime._Entry(Provider(), "tileops_cuda")
+    with pytest.raises(RuntimeError, match="tileops_other.*tileops_cuda"):
+        runtime.verify_provider(entry, (torch.arange(4),))
+
+
+@pytest.mark.parametrize(
+    "recipe, overload, dtype, extra_args",
+    [
+        (runtime.UNARY, "log", torch.float32, ()),
+        (runtime.BINARY, "bitwise_and.Tensor", torch.int32, ()),
+        (runtime.UNARY, "logical_not", torch.bool, ()),
+        (runtime.SOFTMAX, "_softmax", torch.float32, (-1, False)),
+        (runtime.REDUCE, "sum.dim_IntList", torch.float32, ([-1], False)),
+        (runtime.REDUCE, "var.correction", torch.float32, ([-1],)),
+        (runtime.REDUCE, "argmax", torch.float32, (-1, False)),
+    ],
+)
+def test_sample_workload_matches_the_overload_schema(
+    recipe, overload, dtype, extra_args
+):
+    args = runtime.sample_inputs(recipe, (2, 3), dtype, "cpu", overload)
+    tensors = args[:2] if recipe == runtime.BINARY else args[:1]
+    for tensor in tensors:
+        assert tensor.shape == (2, 3)
+        assert tensor.dtype == dtype
+        assert tensor.device.type == "cpu"
+        if overload == "log":
+            assert torch.all(tensor > 0)
+    assert args[len(tensors) :] == extra_args
+
+
+def test_warmup_counts_only_successfully_built_workloads(monkeypatch):
+    from torch_fl.tileops.generated import routes
+
+    names = [
+        "success",
+        "failure",
+        "after_failure",
+        "no_impl",
+        "no_shape",
+        "wrong_dtype",
+        "unselected",
+    ]
+    monkeypatch.setattr(
+        routes,
+        "ROUTES",
+        [
+            (
+                name,
+                runtime.UNARY,
+                "test",
+                name,
+                ["float32"] if name == "wrong_dtype" else ["float16"],
+                {},
+            )
+            for name in names
+        ],
+    )
+    monkeypatch.setattr(
+        routes, "WORKLOADS", {name: (2, 3) for name in names if name != "no_shape"}
+    )
+    monkeypatch.setattr(runtime, "is_tileops_available", lambda: False)
+    assert runtime.warmup() == 0
+    monkeypatch.setattr(runtime, "is_tileops_available", lambda: True)
+    sample_inputs = runtime.sample_inputs
+    monkeypatch.setattr(
+        runtime,
+        "sample_inputs",
+        lambda recipe, shape, dtype, overload: sample_inputs(
+            recipe, shape, dtype, "cpu", overload
+        ),
+    )
+    attempted = []
+
+    def build(recipe, module, cls_name, dtype_names, extra, overload):
+        if overload == "no_impl":
+            return None
+
+        def invoke(tensor):
+            assert tensor.shape == (2, 3)
+            assert tensor.dtype == torch.float16
+            attempted.append(overload)
+            if overload == "failure":
+                raise RuntimeError("kernel compilation failed")
+
+        return invoke
+
+    monkeypatch.setattr(runtime, "build_impl", build)
+
+    assert runtime.warmup(names[:-1]) == 2
+    assert attempted == ["success", "failure", "after_failure"]
