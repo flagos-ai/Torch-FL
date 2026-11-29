@@ -11,6 +11,7 @@ import subprocess
 import tarfile
 
 import pytest
+import yaml
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,6 +20,38 @@ SPEC = importlib.util.spec_from_file_location(
 )
 CACHE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CACHE)
+
+
+def test_hygon_ci_keeps_artifact_restore_within_the_workflow_run():
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/integration-tests.yml").read_text()
+    )
+    steps = workflow["jobs"]["integration-tests"]["steps"]
+    prepare = next(step for step in steps if step.get("id") == "hygon-cache")
+    restore = next(step for step in steps if step.get("id") == "hygon-cache-restore")
+    integration = next(step for step in steps if step.get("id") == "integration-tests")
+    save = next(
+        step for step in steps if step.get("name") == "Save Hygon Native Host cache"
+    )
+    cache_dir = integration["env"]["TORCH_FL_CI_NATIVE_HOST_CACHE_DIR"]
+
+    assert "inputs.platform == 'hygon'" in prepare["if"]
+    assert "'native_host_build'" in prepare["if"]
+    assert (
+        restore["if"]
+        == "steps.hygon-cache.outcome == 'success' && github.run_attempt > 1"
+    )
+    assert restore["with"].keys() == {"name", "path"}
+    assert restore["with"]["name"] == save["with"]["name"]
+    assert restore["with"]["path"].endswith("/restored")
+    assert (
+        "steps.hygon-cache-restore.outcome == 'success' && 'restored' || 'fresh'"
+        in cache_dir
+    )
+    assert save["with"]["path"].endswith("/fresh/")
+    assert "steps.integration-tests.outcome == 'success'" in save["if"]
+    assert "steps.hygon-cache-restore.outcome != 'success'" in save["if"]
+    assert restore["continue-on-error"] and save["continue-on-error"]
 
 
 def test_independent_build_roots_share_the_runner_cache(tmp_path, monkeypatch):
