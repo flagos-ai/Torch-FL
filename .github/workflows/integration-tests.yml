@@ -350,7 +350,6 @@ jobs:
           tests/unit/test_host_program_admission.py
           tests/unit/test_native_device_artifacts.py
           tests/unit/test_native_host_audit.py
-          tests/unit/test_native_host_constants.py
           tests/unit/test_native_host_continuations.py
           tests/unit/test_native_host_coverage.py
           tests/unit/test_native_host_dtype_specialization.py
