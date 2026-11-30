@@ -312,3 +312,95 @@ def test_nvidia_vendor_manifest_requires_a_relocatable_binary(
     assert str(cuda_home / "include") in request["extra_include_paths"]
     assert str(cublas) in request["extra_ldflags"]
     assert "-DHAVE_AVX2_CPU_DEFINITION" in request["extra_cflags"]
+
+
+@pytest.mark.parametrize("change", [None, "catalog", "library", "bindings"])
+def test_nvidia_vendor_activation_matches_wheel_and_core_metadata(
+    tmp_path, monkeypatch, change
+):
+    from native_host_test_utils import import_native_host
+
+    torch = pytest.importorskip("torch")
+    native = import_native_host("vendor")
+    package = tmp_path / "torch_fl"
+    root = package / "native_host"
+    generated = root / "_generated"
+    generated.mkdir(parents=True)
+    extension = generated / "_vendor.so"
+    extension.write_bytes(b"matched compiled module")
+    library = tmp_path / "libcublas.so.13"
+    library.write_bytes(b"matched runtime library")
+    register = []
+    catalog = [{"op": "native.foo", "abi": "tensor-v2"}]
+    configuration = SimpleNamespace(
+        ACCELERATOR="nvidia", KERNELS=("vendor",), NATIVE_VENDOR=True
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_fl",
+        SimpleNamespace(
+            _build_config=configuration,
+            flagos=SimpleNamespace(current_device=lambda: 1),
+        ),
+    )
+    monkeypatch.setattr(native, "__file__", str(root / "vendor.py"))
+    monkeypatch.setattr(native, "_module", None)
+    monkeypatch.setattr(native, "_manifest", None)
+    monkeypatch.setattr(native, "_sdk_manifest", None)
+    monkeypatch.setattr(native.importlib.metadata, "version", lambda _: "test-flaggems")
+    monkeypatch.setattr(
+        torch.ops.flagos,
+        "native_vendor_catalog",
+        lambda _: json.dumps([] if change == "catalog" else catalog),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.flagos,
+        "native_vendor_register",
+        lambda *args: register.append(args),
+        raising=False,
+    )
+    bindings = [("native.foo", "tensor-v2", 0 if change == "bindings" else 12, 4)]
+    stream_context = object()
+    extension_module = SimpleNamespace(
+        libraries=lambda: {"cublas": library},
+        bindings=lambda: bindings,
+        StreamScope=lambda index: (index, stream_context),
+    )
+    monkeypatch.setitem(
+        sys.modules, "torch_fl.native_host._generated._vendor", extension_module
+    )
+    artifact = extension.relative_to(package).as_posix()
+    manifest = {
+        "vendor": "nvidia",
+        "vendor_torch": "test-vendor",
+        "flag_gems": "test-flaggems",
+        "torch": str(torch.__version__),
+        "torch_git_version": torch.version.git_version,
+        "artifacts": {artifact: cohort.digest(extension)},
+        "catalog": catalog,
+        "numerical_libraries": {
+            "cublas": "wrong" if change == "library" else cohort.digest(library)
+        },
+    }
+    (generated / "vendor_manifest.json").write_text(json.dumps(manifest))
+    errors = {
+        "catalog": "catalog differs",
+        "library": "numerical library changed",
+        "bindings": "missing or unexpected typed entries",
+    }
+    if change is not None:
+        with pytest.raises(RuntimeError, match=errors[change]):
+            native.activate()
+        assert register == []
+        return
+
+    native.activate()
+    assert register == [("nvidia", "native.foo", "tensor-v2", 12)]
+    assert native.stream_scope() == (1, stream_context)
+    with pytest.raises(ValueError, match="nonnegative device index"):
+        native.stream_scope(-1)
+    assert native.audit()["hits"] == {"native.foo": 4}
+    extension.write_bytes(b"mismatched compiled module")
+    with pytest.raises(RuntimeError, match="artifact changed during execution"):
+        native.audit()

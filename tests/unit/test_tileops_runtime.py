@@ -671,6 +671,84 @@ def test_provider_that_serves_another_target_is_rejected(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "kernel_result", ["exact", "different", "wrong_shape", "error"]
+)
+def test_kernel_shortcut_requires_an_exact_provider_result(monkeypatch, kernel_result):
+    monkeypatch.setattr(runtime, "_use_l2", lambda: False)
+    runtime.register_device_adapter("test_cuda", "cuda", lambda x: x, lambda x: x)
+    calls = []
+
+    class Provider:
+        serving_target = "test_cuda"
+
+        def __call__(self, x):
+            calls.append("provider")
+            return x.square()
+
+        def kernel(self, x):
+            calls.append("kernel")
+            if kernel_result == "error":
+                raise ValueError("kernel needs a different layout")
+            if kernel_result == "wrong_shape":
+                return x.square().flatten()
+            if kernel_result == "different":
+                return x.square() + 1
+            return x.square()
+
+    entry = runtime._Entry(Provider(), "test_cuda")
+    x = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    torch.testing.assert_close(entry.invoke(x), x.square())
+    torch.testing.assert_close(entry.invoke(x + 1), (x + 1).square())
+    assert calls == [
+        "provider",
+        "kernel",
+        "kernel" if kernel_result == "exact" else "provider",
+    ]
+
+
+def test_softmax_provider_preserves_axis_and_falls_back_for_another_dtype(monkeypatch):
+    _provider(monkeypatch, {"test_cuda"})
+    runtime.register_device_adapter("test_cuda", "cuda", lambda x: x, lambda x: x)
+    monkeypatch.setattr(runtime, "resolve_target", lambda device=None: "test_cuda")
+    registry = sys.modules["tileops.backend.registry"]
+    calls = []
+
+    class Softmax:
+        serving_target = target = "test_cuda"
+
+        def __init__(self, dim):
+            self.dim = dim
+
+        def __call__(self, x):
+            assert x.is_contiguous()
+            calls.append((self.dim, x.dtype))
+            return torch.softmax(x, self.dim)
+
+    registry.BUILDERS[("Softmax", "test_cuda")] = object()
+    impl = runtime._softmax_impl(Softmax, (torch.float32,), {}, "_softmax")
+    x = torch.arange(12.0).reshape(3, 4).t()
+    torch.testing.assert_close(impl(x, 0, False), torch.softmax(x, 0))
+    fallback_input = x.double()
+    torch.testing.assert_close(
+        impl(fallback_input, 1, False), torch.softmax(fallback_input, 1)
+    )
+    assert calls == [(0, torch.float32)]
+
+
+@pytest.mark.parametrize(
+    ("targets", "expected"), [({"cuda"}, "cuda"), ({"musa"}, None), (set(), None)]
+)
+def test_cuda_build_uses_registry_when_the_provider_has_no_detector(
+    monkeypatch, targets, expected
+):
+    _provider(monkeypatch, targets)
+    del sys.modules["tileops.backend"].detect_target
+    monkeypatch.setitem(sys.modules, "tileops.backend.dispatch", None)
+
+    assert runtime._build_target() == expected
+
+
+@pytest.mark.parametrize(
     "recipe, overload, dtype, extra_args",
     [
         (runtime.UNARY, "log", torch.float32, ()),
@@ -840,3 +918,63 @@ def test_legacy_tileops_enable_reports_available_generated_routes(monkeypatch):
     with pytest.warns(DeprecationWarning, match="no longer filters"):
         assert runtime.enable_tileops_for_flagos(include=["relu"]) == len(ROUTES)
     assert runtime.registered_ops() == {row[0]: row[3] for row in ROUTES}
+
+
+@pytest.fixture
+def generated_shims(monkeypatch):
+    from torch_fl.tileops.generated import shims
+
+    resolved = []
+
+    def resolver(*route):
+        expected = route[0]
+        resolved.append(route)
+
+        def operation(*args, **kwargs):
+            return expected, args, kwargs
+
+        return operation
+
+    monkeypatch.setattr(shims, "_CACHE", {})
+    monkeypatch.setattr(shims, "_PROVIDER", runtime._provider)
+    monkeypatch.setattr(shims, "resolve_impl", resolver)
+    return shims, resolved
+
+
+def test_generated_shims_preserve_overload_and_optional_argument_contract(
+    generated_shims,
+):
+    import inspect
+
+    shims, resolved = generated_shims
+    optional = {"alpha": 3, "dtype": torch.float64, "correction": 2}
+    for overload, name in shims.SHIM_NAMES.items():
+        shim = getattr(shims, name)
+        signature = inspect.signature(shim)
+        inputs = tuple(
+            object()
+            for parameter in signature.parameters.values()
+            if parameter.default is inspect.Parameter.empty
+        )
+        kwargs = {
+            name: optional[name]
+            for name in signature.parameters.keys() & optional.keys()
+        }
+        assert shim(*inputs) == (overload, inputs, {})
+        assert shim(*inputs, **kwargs) == (overload, inputs, kwargs)
+
+    assert len(resolved) == len(shims.SHIM_NAMES)
+    assert {row[0]: row for row in resolved} == {row[0]: row for row in shims.ROUTES}
+
+
+def test_generated_shim_discards_cached_routes_when_provider_changes(
+    generated_shims, monkeypatch
+):
+    shims, resolved = generated_shims
+    assert shims._shim_relu(1) == ("relu", (1,), {})
+    assert shims._shim_relu(2) == ("relu", (2,), {})
+    assert len(resolved) == 1
+    monkeypatch.setattr(runtime, "_provider", object())
+    assert shims._shim_relu(3) == ("relu", (3,), {})
+    assert len(resolved) == 2
+    assert resolved[0] == resolved[1]

@@ -803,3 +803,61 @@ def test_reshaped_view_of_input_is_refused():
     result, launches = _capture(provider, op, a)
     with pytest.raises(fl.Unsupported):
         fl.build_plan("weird", launches, [a], provider, [result])
+
+
+def test_cuda_launcher_replay_rebinds_actual_tensor_arguments(monkeypatch):
+    from types import ModuleType, SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+
+    class StridedBuffer:
+        def __init__(self, tensor, *, shape, strides, dtype):
+            self._base = tensor
+            self.shape = shape
+            self.stride = lambda: strides
+            self.dtype = dtype
+
+    class CudaLauncher:
+        def __call__(self, x, result, scale):
+            result._base.copy_(x * scale)
+
+    driver = ModuleType("triton.backends.nvidia.driver")
+    driver.CudaLauncher = CudaLauncher
+    monkeypatch.setitem(sys.modules, driver.__name__, driver)
+    wrappers = ModuleType("flag_gems.utils.tensor_wrapper")
+    wrappers.StridedBuffer = StridedBuffer
+    monkeypatch.setitem(sys.modules, wrappers.__name__, wrappers)
+    monkeypatch.setitem(sys.modules, "flag_gems", SimpleNamespace(__version__="test"))
+    monkeypatch.setitem(sys.modules, "triton", SimpleNamespace(__version__="test"))
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
+
+    provider = fl.FlagGemsProvider()
+    launcher = CudaLauncher()
+    original = CudaLauncher.__call__
+    source = torch.arange(6.0).reshape(2, 3)
+
+    def operation(value):
+        target = torch.empty_like(value)
+        buffer = StridedBuffer(target, shape=(6,), strides=(1,), dtype=target.dtype)
+        launcher(value, buffer, 3)
+        return target
+
+    first, captured = provider.capture(lambda: operation(source))
+    assert CudaLauncher.__call__ is original
+    torch.testing.assert_close(first, source * 3)
+    assert len(captured) == 1
+    assert provider.cohort() == (torch.__version__, "test", "test")
+    assert provider.empty((1,), source.dtype).device.type == "cpu"
+    plan = fl.build_plan("scale", captured, [source], provider, [first])
+    new_source = source + 2
+    (second,) = fl.make_replay(plan, provider)([new_source])
+    torch.testing.assert_close(second, new_source * 3)
+    assert provider.storage_ptr(second) != provider.storage_ptr(first)
+    assert provider.capture(lambda: 3) == (3, [])
+
+    adapted = provider.rebuild(SimpleNamespace(buf=first, tag="value"), second)
+    assert adapted.buf is second and adapted.tag == "value"
+    assert provider.unwrap(adapted) is second
+    assert provider.empty_like(adapted).shape == second.shape
+    with pytest.raises(fl.Unsupported, match="cannot rebuild"):
+        provider.rebuild(SimpleNamespace(tag="no tensor"), source)

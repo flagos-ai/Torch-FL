@@ -17,6 +17,7 @@ from native_host_test_utils import torch_fl_source
 
 @pytest.fixture
 def builder(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
     package = ModuleType("torch_fl")
     package.__path__ = [str(torch_fl_source(""))]
     package._build_config = SimpleNamespace(ACCELERATOR="nvidia", KERNELS=("flaggems",))
@@ -174,3 +175,84 @@ def test_launcher_only_does_not_initialize_flaggems(builder, tmp_path, monkeypat
     assert "ops" not in manifest
     provider.initialize_runtime.assert_not_called()
     cythonize.assert_not_called()
+
+
+def test_launcher_build_replaces_stale_extensions_and_stages_sources(
+    builder, tmp_path, monkeypatch, capsys
+):
+    import setuptools
+
+    build, provider, cythonize = builder
+    backend = importlib.import_module("torch_fl.native_host.backend")
+    stage_sources = Mock()
+    monkeypatch.setattr(backend, "stage_native_sources", stage_sources)
+    monkeypatch.setattr(
+        build.importlib.metadata, "distribution", lambda _: SimpleNamespace(files=[])
+    )
+    output = tmp_path / "wheel"
+    package = output / "fg_aot"
+    package.mkdir(parents=True)
+    stale = package / "stale.so"
+    stale.write_text("superseded binary")
+    target = package / "new.so"
+
+    def compile_launcher():
+        target.write_text("compiled test launcher")
+
+    command = SimpleNamespace(
+        ensure_finalized=Mock(),
+        run=Mock(side_effect=compile_launcher),
+        get_ext_fullpath=lambda _: str(target),
+    )
+    extension = SimpleNamespace(name="fg_aot.new")
+    backend.build_extensions.return_value = [extension]
+    distribution = Mock()
+    distribution.return_value.get_command_obj.return_value = command
+    monkeypatch.setattr(setuptools, "Distribution", distribution)
+    torch_fl = sys.modules["torch_fl"]
+    monkeypatch.setattr(
+        torch_fl, "_env", SimpleNamespace(value=lambda _: None), raising=False
+    )
+    staged = Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_fl.native_host.device_artifacts",
+        SimpleNamespace(stage=staged, BUILD_BUNDLE="test-bundle"),
+    )
+    source = Path(__file__).resolve().parents[2]
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "native-host",
+            "--output",
+            str(output),
+            "--launcher-only",
+            "--jobs",
+            "2",
+            "--source-root",
+            str(source),
+        ],
+    )
+
+    build.main()
+
+    distribution.assert_called_once_with(
+        {"name": "torch-fl-host-probe", "ext_modules": [extension]}
+    )
+    command.ensure_finalized.assert_called_once_with()
+    command.run.assert_called_once_with()
+    assert command.parallel == 2
+    assert Path(command.build_lib) == output
+    assert target.read_text() == "compiled test launcher"
+    assert not stale.exists()
+    stage_sources.assert_called_once_with(
+        provider, source / "csrc/native_host", package / "csrc"
+    )
+    staged.assert_called_once_with(None, package, backend_data=None)
+    provider.initialize_runtime.assert_not_called()
+    cythonize.assert_not_called()
+    assert json.loads(capsys.readouterr().out) == {
+        "output": str(output),
+        "host_modules": 1,
+    }

@@ -209,3 +209,132 @@ def test_tensor_argument_key_tracks_layout_and_dtype(runtime):
         (runtime.argument_key(x), (4, 8), (8, 1), (2, 4), "zero"),
         (int, 3),
     )
+
+
+def test_autotuner_metadata_matches_the_runtime_cache(
+    runtime, kernel_entry, monkeypatch
+):
+    from enum import Enum
+
+    class RunMode(Enum):
+        NORMAL = "normal"
+        CAPTURE = "capture"
+
+    class TuningMode(Enum):
+        COST_MODEL = "cost-model"
+
+    class LibTuner:
+        pass
+
+    calls = []
+    candidate = SimpleNamespace(
+        pre_hook=None,
+        kwargs={"BLOCK": 32},
+        all_kwargs=lambda: {"BLOCK": 32, "num_warps": 4},
+    )
+    other = SimpleNamespace(
+        pre_hook=None,
+        kwargs={"BLOCK": 16},
+        all_kwargs=lambda: {"BLOCK": 16, "num_warps": 2},
+    )
+
+    def runtime_candidates(wrapper, operation, options):
+        calls.append((wrapper, operation, options))
+        return wrapper.configs
+
+    modules = {
+        "flag_gems.flagtune": SimpleNamespace(
+            cost_model=SimpleNamespace(runtime_candidates=runtime_candidates)
+        ),
+        "flag_gems.runtime": SimpleNamespace(TuningMode=TuningMode),
+        "flag_gems.utils.libentry": SimpleNamespace(
+            LibTuner=LibTuner, LibTunerRunMode=RunMode
+        ),
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    entry, source, _, _ = kernel_entry
+    source._has_flagtune_tuner = False
+    tuner = LibTuner()
+    tuner._run_mode = RunMode.NORMAL
+    tuner._flagtune_mode = TuningMode.COST_MODEL
+    tuner._flagtune_op_name = "relu"
+    tuner.arg_names = ["x"]
+    tuner.configs = [candidate]
+    tuner.cache = {}
+    tuner.get_key = lambda named: named["x"].shape
+    tensor = torch.zeros(64)
+
+    assert entry.autotuner_config(tuner, (tensor,), {}) is None
+    entry.permit_single_config = True
+    assert entry.autotuner_config(tuner, (tensor,), {}) is candidate
+    assert calls == [(tuner, "relu", {})]
+    tuner.cache[tensor.shape] = other
+    assert entry.autotuner_config(tuner, (tensor,), {}) is None
+    tuner.cache[tensor.shape] = candidate
+    assert entry.autotuner_config(tuner, (tensor,), {}) is candidate
+    tuner.configs.append(other)
+    assert entry.autotuner_config(tuner, (tensor,), {}) is None
+
+    entry.eager_config = candidate.all_kwargs()
+    assert entry.autotuner_config(tuner, (tensor,), {}) is candidate
+    tuner.user_defined_post_hook = True
+    assert entry.autotuner_config(tuner, (tensor,), {}) is None
+    tuner.user_defined_post_hook = False
+    tuner._run_mode = RunMode.CAPTURE
+    assert entry.autotuner_config(tuner, (tensor,), {}) is None
+
+
+@pytest.mark.parametrize("major, expected_tile", [(8, 16), (9, 1024)])
+def test_pointwise_fill_uses_the_expected_tile_for_the_device(
+    runtime, major, expected_tile
+):
+    launcher = runtime._launcher
+    launcher.PointwiseSchedule.return_value.return_value = None
+    provider = Mock()
+
+    def fill_scalar(value):
+        return value
+
+    config = SimpleNamespace(
+        prefer_block_pointer=False,
+        prefer_1d_tile=True,
+        max_tile_size=16,
+        max_grid_size=(4,),
+    )
+    schema = SimpleNamespace(num_output_tensors=lambda: 1, is_tensor=lambda i: False)
+    owner = SimpleNamespace(
+        fx=schema,
+        config=config,
+        _scalar_fn=fill_scalar,
+        overloads={},
+        _native_pointwise_module="flag_gems.ops.fill",
+    )
+    factory = Mock(return_value=provider)
+    runtime.configure(
+        None,
+        factory,
+        (
+            lambda maximum, tasks: (maximum,),
+            lambda tile: 4 if tile >= 1024 else 2,
+            None,
+            None,
+            lambda schema: False,
+            major,
+        ),
+        {},
+    )
+    output = torch.empty(1100)
+    # The public source overload still carries a tensor device anchor even
+    # when the actual arithmetic fills its storage from a scalar.
+    schema.is_tensor = lambda index: index == 0
+    adapter = runtime.pointwise_instantiate(owner, 1)
+    assert adapter(output, 3, out0=output) is output
+    _, options = provider.run.call_args
+    assert options["tile_size"] == expected_tile
+    assert options["grid"] == ((2, 1, 1) if major == 9 else (4, 1, 1))
+    assert options["num_warps"] == (4 if major == 9 else 2)
+
+    config.max_grid_size = (8,)
+    assert runtime.pointwise_instantiate(owner, 1) is not adapter
+    assert factory.call_count == 2

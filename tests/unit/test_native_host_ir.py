@@ -4,6 +4,7 @@
 """Compile metadata-only host programs and compare their Python semantics."""
 
 import builtins
+import functools
 import importlib.util
 from pathlib import Path
 import shutil
@@ -353,6 +354,27 @@ def device_query_host():
     return get_sm_count(), get_device_capability()
 
 
+def mixed_metadata_loop(count, ratio):
+    result = 0.0
+    for item in (count, ratio):
+        result += float(item)
+    else:
+        result *= 2.0
+    return result
+
+
+def distance_from_origin(sizes, strides):
+    result = 0
+    for size, stride in zip(sizes, strides):
+        if size > 1:
+            result += (size - 1) * stride
+    return result
+
+
+def product_of_dimensions(sizes, scale):
+    return functools.reduce(lambda left, right: left * right, sizes, scale)
+
+
 PROGRAMS = (
     ReadOnly,
     Aliased,
@@ -499,6 +521,21 @@ def compiled_hosts(tmp_path_factory):
             "OrderedDtype",
             ordered_dtype_host,
             "def f(left: torch.Tensor, right: torch.Tensor) -> bool: pass",
+        ),
+        (
+            "MixedMetadataLoop",
+            mixed_metadata_loop,
+            "def f(count: int, ratio: float) -> float: pass",
+        ),
+        (
+            "DistanceFromOrigin",
+            distance_from_origin,
+            "def f(sizes: List[int], strides: List[int]) -> int: pass",
+        ),
+        (
+            "ProductOfDimensions",
+            product_of_dimensions,
+            "def f(sizes: List[int], scale: int) -> int: pass",
         ),
     ):
         recorder = SimpleNamespace(
@@ -1049,3 +1086,87 @@ def test_optional_comparison_evaluates_both_operands_once(compiled_hosts, left, 
     assert compiled_hosts.OptionalCompareEffects(
         left, right
     ) == optional_comparison_effects(left, right)
+
+
+@pytest.mark.parametrize("count, ratio", [(0, 0.25), (2, -0.5), (-7, 1.0)])
+def test_mixed_metadata_loop_preserves_iteration_and_else(compiled_hosts, count, ratio):
+    assert compiled_hosts.MixedMetadataLoop(count, ratio) == mixed_metadata_loop(
+        count, ratio
+    )
+
+
+@pytest.mark.parametrize(
+    "sizes, strides", [([2, 1, 3], [10, 6, 2]), ([], []), ([5], [2, 3])]
+)
+def test_lowers_zipped_sizes_and_strides(compiled_hosts, sizes, strides):
+    assert compiled_hosts.DistanceFromOrigin(sizes, strides) == distance_from_origin(
+        sizes, strides
+    )
+
+
+@pytest.mark.parametrize("sizes, scale", [([], 4), ([2, 0, 5], 4), ([2, 3, 5], 4)])
+def test_lowers_dimension_product_with_initial_value(compiled_hosts, sizes, scale):
+    assert compiled_hosts.ProductOfDimensions(sizes, scale) == product_of_dimensions(
+        sizes, scale
+    )
+
+
+def test_descriptor_constructor_preserves_native_and_foreign_paths():
+    import ast
+    from unittest.mock import Mock
+
+    from native_host_test_utils import import_native_host
+
+    class Descriptor:
+        def __post_init__(self):
+            assert len(self.shape) == len(self.strides)
+            assert len(self.block_shape) == len(self.shape)
+            assert self.padding == "zero"
+
+    module = import_native_host("compiler.frontend")
+    registered = Mock(return_value=7)
+    hosts = SimpleNamespace(
+        originals={__name__: sys.modules[__name__]}, resolve=lambda value: value
+    )
+    frontend = module.Frontend(hosts, SimpleNamespace(register_foreign=registered))
+    name = frontend.descriptor_constructor(Descriptor)
+    assert frontend.descriptor_constructor(Descriptor) == name
+    registered.assert_called_once_with(Descriptor, ())
+    source = ast.unparse(frontend.functions[name])
+    assert "self." not in source
+    assert "len(shape) == len(strides)" in source
+    assert "len(block_shape) == len(shape)" in source
+    assert "padding == 'zero'" in source
+    assert source.count("torch.ops.flagos_source_native.foreign_value(7") == 3
+    assert (
+        "torch.ops.flagos_script_host.descriptor(base, shape, strides, block_shape, padding)"
+        in source
+    )
+
+
+def test_frontend_binds_typed_factory_and_metadata_queries():
+    import math
+
+    from native_host_test_utils import import_native_host
+
+    def factory(shape, x):
+        typed = torch.is_tensor(x)
+        exact = torch.are_deterministic_algorithms_enabled()
+        width = math.prod(shape)
+        dtype = torch.get_default_dtype()
+        return torch.empty([width], dtype=dtype), typed, exact
+
+    module = import_native_host("compiler.frontend")
+    hosts = SimpleNamespace(
+        originals={__name__: sys.modules[__name__]}, resolve=lambda value: value
+    )
+    frontend = module.Frontend(hosts, SimpleNamespace())
+    source = frontend.source(
+        factory,
+        "def factory(shape: List[int], x: torch.Tensor) -> Tuple[torch.Tensor, bool, bool]: pass",
+    )
+    assert frontend.fallback_functions == set(), frontend.fallback_reasons
+    assert "torch.ops.flagos_source_native.shape_product(shape)" in source
+    assert "torch.ops.flagos_script_host.deterministic()" in source
+    assert "torch.ops.flagos_source_native.default_dtype()" in source
+    assert "typed = True" in source
