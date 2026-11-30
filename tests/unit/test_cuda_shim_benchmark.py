@@ -158,6 +158,36 @@ def test_native_current_and_default_stream_snapshots(monkeypatch):
     assert first.stream_id == first.cuda_stream
 
 
+def test_cudart_loader_keeps_upstream_precedence_and_caches_toolkit_fallback(
+    monkeypatch,
+):
+    loaded = []
+    runtime = object()
+    toolkit = "/example/cuda"
+    fallback = f"{toolkit}/lib64/libcudart.so.12"
+
+    def load(path):
+        loaded.append(path)
+        if path == fallback:
+            return runtime
+        raise OSError(path)
+
+    monkeypatch.setenv("CUDA_HOME", toolkit)
+    monkeypatch.setattr(_cuda_compat, "_cudart", None)
+    monkeypatch.setattr(_cuda_compat.ctypes, "CDLL", load)
+
+    assert _cuda_compat._load_cudart() is runtime
+    assert _cuda_compat._load_cudart() is runtime
+    assert loaded == [
+        "libcudart.so.13",
+        "libcudart.so.12",
+        "libcudart.so",
+        f"{toolkit}/lib64/libcudart.so",
+        f"{toolkit}/lib64/libcudart.so.13",
+        fallback,
+    ]
+
+
 def test_cuda_runtime_is_read_from_the_shim_not_the_missing_symbol(monkeypatch):
     """The vendor branches must not open on a build the shim has wired up.
 

@@ -253,6 +253,9 @@ def _platform_registered(platform: str) -> set[str]:
     for kind in ("base", "vendor", "flaggems"):
         if kind in fragments:
             ops |= _registered_ops(ATEN_DIR / fragments[kind])
+    if platform == "mthreads":
+        for name in ("musa_kernels.cc", "musa_foreach.cc"):
+            ops |= _registered_ops(BACKENDS_DIR / "mthreads/generated" / name)
     return ops
 
 
@@ -305,11 +308,10 @@ def test_full_coverage_confs_share_one_op_set():
 
 @pytest.mark.anyplatform
 def test_cuda_conf_is_the_generated_base_list():
-    """``backends_nvidia.conf`` is rewritten by ``codegen_ops.py`` and therefore
-    covers exactly the generated op list, without the widened vendor-only ops.
-    """
-    routes = _parse_conf(CONF_DIR / "backends_nvidia.conf")
-    widened = EXTRA_NATIVE["ascend"] | EXTRA_ROUTED
+    """The NVIDIA generator names the backend used by its SDPA composite."""
+    routes = _parse_conf(CONF_DIR / "backends_nvidia.conf", conditions=True)
+    assert routes.pop("scaled_dot_product_attention") == "nvidia"
+    widened = EXTRA_NATIVE["ascend"]
     assert not (set(routes) & widened), (
         f"backends_nvidia.conf should not list the widened vendor-only ops "
         f"{sorted(widened)}; it is the generated base list"
@@ -454,6 +456,11 @@ def test_metax_tileops_experiment_registration_matches_its_conf():
         ("enflame", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["flaggems"]),
         ("mthreads", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["flaggems"]),
         ("mthreads", {}, ["vendor", "flaggems"]),
+        ("nvidia", {}, ["flaggems"]),
+        ("nvidia", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
+        ("hygon", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
+        ("thead", {}, ["flaggems"]),
+        ("thead", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
         ("metax", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
         ("metax", {"FLAGOS_BUILD_TILEOPS": "ON"}, ["tileops"]),
     ],
@@ -651,6 +658,21 @@ def test_flaggems_conformance_counts_match_committed_confs(monkeypatch):
     assert measured == caps.EXPECTED_FLAGGEMS_ROUTES
 
 
+@pytest.mark.parametrize(
+    "dtype,expected",
+    [(None, "none"), ("Float", "flaggems"), ("BFloat16", "flaggems"), ("Long", "none")],
+)
+def test_device_capabilities_include_configured_dtype_routes(
+    tmp_path, monkeypatch, dtype, expected
+):
+    from tests.integration.flaggems import flaggems_caps
+
+    conf = tmp_path / "backend.conf"
+    conf.write_text("sum.dim_IntList = none; Float, BFloat16:flaggems # typed route\n")
+    monkeypatch.setattr(flaggems_caps, "conf_path", lambda: conf)
+    assert flaggems_caps.load_routes(dtype) == {"sum.dim_IntList": expected}
+
+
 @pytest.mark.anyplatform
 def test_conf_route_counts_are_stable():
     """Snapshot of the route counts per conf.  A change here means an op
@@ -666,12 +688,12 @@ def test_conf_route_counts_are_stable():
         # Complex storage, spectral decomposition, seeded sampling and shift
         # aliases now have measured Ascend implementations. Five aliases extend
         # the global op universe and remain none on unrelated vendor builds.
-        "ascend": {"ascend": 205, "flaggems": 217, "none": 1620},
+        "ascend": {"ascend": 205, "flaggems": 217, "none": 1621},
         # The BPU is native: 34 ops route to the generated kernel layer, the
         # rest to `none`. Those kernels submit .hbm artifacts from
         # FLAGOS_BPU_OPLIB; without it each takes its own CPU round-trip, which
         # a routing table cannot express.
-        "drobotics": {"none": 2008, "drobotics": 34},
+        "drobotics": {"none": 2009, "drobotics": 34},
         # Measured on H100 after rebasing onto the main that carries #340.
         # #340 added three exception groups (cuda_route_exceptions for
         # contract/compile defects -- since renamed flaggems_route_exceptions,
@@ -685,21 +707,14 @@ def test_conf_route_counts_are_stable():
         # trips per forward on the OCR-RM value head -- reach the FlagGems route
         # instead of cpu_fallback. Both effects apply: 549/1485.
         #
-        # The 1485 are `none`, not `nvidia`. That key parses to
-        # Backend::kBoxing (csrc/aten/common.cc), so the default NVIDIA conf was
-        # routing them to the boxing kernel -- the one thing a default conf may
-        # not do (AGENTS.md, "Default confs never route boxing"), and the same
-        # ops the other three CUDA-ABI platforms below already leave at `none`.
-        # The wheel's behaviour is unchanged: register_flaggems_nvidia.inc, the
-        # only registration a boxing-off build includes, claims the 549 FlagGems
-        # routes and none of these, so they already reached cpu_fallback.
-        "nvidia": {"flaggems": 550, "none": 1484},
+        # SDPA names the NVIDIA SDK route registered by sdp_choice_stub.cc.
+        "nvidia": {"flaggems": 560, "none": 1474, "nvidia": 1},
         # dcu/metax/ppu are CUDA-ABI platforms with no vendor kernel of their
         # own on this tree, and a default conf never routes boxing (AGENTS.md,
         # "Day-0 boxing confs"): what FlagGems does not cover -- including each
         # platform's measured triton gaps -- is `none` (cpu_fallback). The
         # boxing routes live in backends_<platform>_boxing.conf.
-        "hygon": {"none": 1577, "flaggems": 465},
+        "hygon": {"none": 1575, "flaggems": 468},
         # embedding and embedding.out gained a native topsaten kernel and now
         # route to gcu instead of falling through to none; see
         # NATIVE_TRITON_GAPS in scripts/codegen/gen_vendor_confs.py.
@@ -714,7 +729,7 @@ def test_conf_route_counts_are_stable():
         # instead. See NATIVE_TRITON_GAPS["enflame"].
         # Native argmax/default+out close two CPU routes. Isolated precision
         # checks restore SiLU to FlagGems and retain the vendor mean.dim path.
-        "enflame": {"none": 1603, "enflame": 186, "flaggems": 253},
+        "enflame": {"none": 1593, "enflame": 197, "flaggems": 253},
         # kunlunxin is a native vendor backend: every op routes to the vendor
         # XPU SDK (``kunlunxin``), to FlagGems, or is left at ``none`` -- there
         # is no ``cuda`` route.  The ``kunlunxin`` count is exactly what
@@ -733,7 +748,8 @@ def test_conf_route_counts_are_stable():
         # only by the second screen.  `acos`, `_log_softmax` and `mean.dim` are
         # the three this lane itself rejected on the first attempt, and they are
         # why the screen was tightened.  See KUNLUNXIN_FLAGGEMS_MEASURED.
-        "kunlunxin": {"none": 1727, "kunlunxin": 57, "flaggems": 258},
+        # The native SDK serves six additional eager foreach overloads.
+        "kunlunxin": {"none": 1702, "kunlunxin": 82, "flaggems": 259},
         # metax: _softmax/embedding moved off flaggems_cpp to flaggems (#501).
         # 8 ops moved flaggems -> boxing (594 -> 586 / 1433 -> 1441) because
         # route_boxing now consults codegen_ops.py's FlagGems holds. These were
@@ -756,10 +772,10 @@ def test_conf_route_counts_are_stable():
         # matrix claim needs the key registered, and a default conf may not route
         # boxing. The day-0 variant keeps `boxing`. Measured on a C550; see
         # METAX_FLAGGEMS_MEASURED in gen_vendor_confs.py.
-        "metax": {"flaggems": 588, "none": 1440, "flaggems_cpp": 14},
-        # cat moved to flaggems via the tensorlist_dim codegen category (#498).
-        "mthreads": {"none": 1523, "flaggems": 466, "mthreads": 53},
-        "thead": {"none": 1450, "flaggems": 592},
+        "metax": {"flaggems": 588, "none": 1441, "flaggems_cpp": 14},
+        # muDNN supplies the eager class-index loss and in-place scalar mul.
+        "mthreads": {"none": 1517, "flaggems": 468, "mthreads": 58},
+        "thead": {"none": 1447, "flaggems": 596},
         # Iluvatar adds a native, non-boxing vendor slot on top of FlagGems
         # (scripts/codegen/codegen_iluvatar.py). Its counts are DERIVED, not
         # pinned: the native cohort is a moving measurement -- the first landing
@@ -804,7 +820,7 @@ def test_conf_route_counts_are_stable():
         # CompositeImplicitAutograd and never reaches a backend key, and the
         # ``conv`` category under ``convolution_overrideable`` alone for the same
         # reason about ``aten.convolution``; see scripts/codegen/codegen_mps.py.
-        "apple": {"none": 1932, "apple": 110},
+        "apple": {"none": 1927, "apple": 116},
         # Twelve ops that cpu_fallbacked in the Qwen-Image-2.1 census moved to
         # flaggems (all.dim, clamp_min, div.Tensor, gelu, gt.Scalar, gt.Tensor,
         # index_select, isneginf, nonzero, tanh, tril, zero_); 51 -> 63, then
@@ -1022,12 +1038,10 @@ def test_soft_lowp_claims_do_not_duplicate_the_generated_list(platform):
 # not compile, and cpu_fallback re-dispatches the *same* op onto ATen's raising
 # CompositeExplicitAutograd stub. The forward and the backward are claimed
 # separately because what the generated list already covers differs: the
-# CUDA-ABI confs route conv to ``cuda`` on cuda/dcu (so the FlagGems list names
-# neither op) and to ``flaggems`` on metax/ppu (so it already names the
-# forward, and claiming it again would duplicate an m.impl in the same
-# TORCH_LIBRARY_IMPL body -- a compile error).
+# DCU list lacks both operators. NVIDIA, MetaX and PPU have a generated
+# forward registration, so their fallback covers backward only.
 CONV_CPU_CROSSING = {
-    "nvidia": {"convolution_overrideable", "convolution_backward_overrideable"},
+    "nvidia": {"convolution_backward_overrideable"},
     "hygon": {"convolution_overrideable", "convolution_backward_overrideable"},
     "tsingmicro": {
         "convolution_overrideable",
@@ -1035,6 +1049,13 @@ CONV_CPU_CROSSING = {
     },
     "metax": {"convolution_backward_overrideable"},
     "thead": {"convolution_backward_overrideable"},
+}
+CONV_ACCEL_MACROS = {
+    "nvidia": "FLAGOS_ACCEL_CUDA",
+    "hygon": "FLAGOS_ACCEL_DCU",
+    "metax": "FLAGOS_ACCEL_METAX",
+    "thead": "FLAGOS_ACCEL_PPU",
+    "tsingmicro": "FLAGOS_ACCEL_TSINGMICRO",
 }
 
 
@@ -1074,22 +1095,16 @@ def test_conv_claim_is_reachable_from_the_platform_arm(platform):
     kernel.
     """
     register_cc = (ATEN_DIR / "register.cc").read_text()
-    expected = {
-        "nvidia": "FLAGOS_ACCEL_CUDA",
-        "hygon": "FLAGOS_ACCEL_DCU",
-        "metax": "FLAGOS_ACCEL_METAX",
-        "thead": "FLAGOS_ACCEL_PPU",
-        "tsingmicro": "FLAGOS_ACCEL_TSINGMICRO",
-    }[platform]
+    expected = CONV_ACCEL_MACROS[platform]
 
     # The claim sits immediately after the "already claim(ed)" explanatory
     # comment in the CUDA-ABI arm; take the guard lines just above it.
     # rfind, not find: BPU and Kunlunxin claim these ops earlier in the file
     # from their own arms, and only the last claim of each is the CUDA-ABI one.
-    # metax/ppu claim the backward only, so anchor on that for them.
+    # NVIDIA, MetaX and PPU claim the backward only, so anchor on that for them.
     op = (
         "convolution_backward_overrideable"
-        if platform in ("metax", "thead")
+        if platform in ("nvidia", "metax", "thead")
         else "convolution_overrideable"
     )
     # Match on the op name only: the backward claim is wrapped across two
@@ -1105,14 +1120,9 @@ def test_conv_claim_is_reachable_from_the_platform_arm(platform):
 
 
 @pytest.mark.anyplatform
-@pytest.mark.parametrize("platform", ["metax", "thead"])
-def test_flaggems_list_already_covers_the_forward_on_metax_and_ppu(platform):
-    """These two must NOT claim the forward twice.
-
-    Their conf routes conv to ``flaggems``, so the generated list claims
-    ``convolution_overrideable``. A second ``m.impl`` for the same op inside
-    the same ``TORCH_LIBRARY_IMPL`` body does not compile.
-    """
+@pytest.mark.parametrize("platform", ["nvidia", "metax", "thead"])
+def test_flaggems_forward_convolution_is_not_shadowed(platform):
+    """The forward must reach the generated GPU route."""
     inc = _registered_ops(GEN_DIR / f"register_flaggems_{platform}.inc")
     assert "convolution_overrideable" in inc, (
         f"{platform}: the generated FlagGems list no longer names "
@@ -1123,6 +1133,10 @@ def test_flaggems_list_already_covers_the_forward_on_metax_and_ppu(platform):
         f"{platform}: the generated list now claims the backward, so "
         "register.cc's wrapper claim would duplicate it"
     )
+    register_cc = (ATEN_DIR / "register.cc").read_text()
+    guard = register_cc.rsplit('m.impl("convolution_overrideable",', 1)[0]
+    guard = guard.rsplit("#if ", 1)[-1]
+    assert CONV_ACCEL_MACROS[platform] not in guard
 
 
 def test_default_cuda_cast_keeps_native_and_unsigned_fallback_paths():
