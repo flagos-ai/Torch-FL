@@ -40,16 +40,18 @@ _PHILOX_REBIND = None
 
 
 def patch_philox(accelerator: str, flagos) -> None:
-    """Route MUSA/Cambricon FlagGems RNG reservations through the flagos generator.
+    """Route supported FlagGems RNG reservations through the flagos generator.
 
     Native muRAND/mudnn kernels and this bridge both consume one 64-bit seed per
     stochastic operation from the selected PrivateUse1 generator. FlagGems then
     starts its per-operation Philox stream at offset zero. This keeps
     manual_seed/get_rng_state/set_rng_state and mixed native/FlagGems call order
     deterministic without maintaining a second CUDA-style generator state.
+    Hygon keeps its existing default stream; only explicit FlagOS generators
+    use the reservation bridge there.
     """
     if (
-        accelerator not in ("mthreads", "tsingmicro", "cambricon")
+        accelerator not in ("mthreads", "tsingmicro", "cambricon", "hygon")
         or not runtime.routes_to_flaggems()
     ):
         return
@@ -89,6 +91,8 @@ def patch_philox(accelerator: str, flagos) -> None:
         _rebind = _philox_rebind
 
         def _patched(increment, generator=None):
+            if accelerator == "hygon" and generator is None:
+                return _orig(increment)
             if generator is None:
                 device = random_utils.torch_device_fn.current_device()
                 seed = flagos._C._reserve_rng_seed(device)

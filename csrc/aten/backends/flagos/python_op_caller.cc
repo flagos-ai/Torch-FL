@@ -739,7 +739,8 @@ at::Tensor CallPythonOp_GenericKw(const char* func_name,
 at::Tensor CallPythonOp_Factory(const char* func_name,
                                 const std::vector<c10::IValue>& args,
                                 std::optional<at::ScalarType> dtype,
-                                std::optional<at::Device> device) {
+                                std::optional<at::Device> device,
+                                const std::optional<at::Generator>& generator) {
   const CallScope call;
   auto& cache = GetCache();
   cache.EnsureInitialized();
@@ -759,12 +760,20 @@ at::Tensor CallPythonOp_Factory(const char* func_name,
   py::object flagos_dev = torch_mod.attr("device")(
       torch_mod.attr("_C").attr("_get_privateuse1_backend_name")(),
       static_cast<int>(target.index()));
-  py::object result = func(
-      *py_args,
-      "dtype"_a = OptionalDtypeToPython(dtype),
-      "layout"_a = torch_mod.attr("strided"),
-      "device"_a = flagos_dev,
-      "pin_memory"_a = py::none());
+  py::dict kwargs;
+  kwargs["dtype"] = OptionalDtypeToPython(dtype);
+  kwargs["layout"] = torch_mod.attr("strided");
+  kwargs["device"] = flagos_dev;
+  kwargs["pin_memory"] = py::none();
+  if (generator.has_value() && generator->defined()) {
+    TORCH_CHECK(generator->device().type() == target.type() &&
+                    (!generator->device().has_index() ||
+                     generator->device().index() == target.index()),
+                "Expected a generator for ", target, ", but found ",
+                generator->device());
+    kwargs["generator"] = py::cast(*generator);
+  }
+  py::object result = func(*py_args, **kwargs);
   return PythonToTensor(result);
 }
 
