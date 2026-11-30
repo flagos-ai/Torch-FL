@@ -14,6 +14,9 @@
 
 // Generated dispatcher headers
 #include "generated/ops.h"
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#include "backends/flagos/python_op_caller.h"
+#endif
 
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
 #include "generated/register_native_vendor_nvidia.inc"
@@ -820,6 +823,29 @@ FlagosWrapperConvolutionBackwardOverrideable(
 }
 #endif // USE_BPU || USE_KUNLUNXIN || USE_TSINGMICRO || USE_ILUVATAR
 
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON)
+static at::Tensor RandnGeneratorHygon(
+    at::IntArrayRef size, std::optional<at::Generator> generator,
+    std::optional<at::ScalarType> dtype, std::optional<at::Layout> layout,
+    std::optional<at::Device> device, std::optional<bool> pin_memory) {
+  TORCH_CHECK(layout.value_or(at::kStrided) == at::kStrided,
+              "FlagOS randn requires a strided layout");
+  TORCH_CHECK(!pin_memory.value_or(false),
+              "Only dense CPU tensors can be pinned");
+  const auto scalar_type = dtype.value_or(c10::get_default_dtype_as_scalartype());
+  TORCH_CHECK(at::isFloatingType(scalar_type) || at::isComplexType(scalar_type),
+              "normal_kernel not implemented for ", scalar_type);
+  return at::native::flagos::CallPythonOp_Factory(
+      "flag_gems.ops.randn.randn", {size}, scalar_type, device, generator);
+}
+
+using at::native::flagos::randn_generator_dispatcher;
+using at::native::flagos::RandnGeneratorFn;
+REGISTER_IMPL_TO_DISPATCHER(
+    RandnGeneratorFn, randn_generator_dispatcher,
+    at::native::flagos::Backend::kFlagGems, RandnGeneratorHygon)
+#endif
+
 // ============================================================
 // Generated wrappers for 71 CUDA operators
 // ============================================================
@@ -1130,6 +1156,9 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 
 #if defined(FLAGOS_FLAGGEMS_PYTHON) && \
     !defined(FLAGOS_REGISTER_TILEOPS)
+#if defined(FLAGOS_ACCEL_DCU) && defined(USE_DCU)
+  m.impl("randn.generator", WrapperRandnGenerator);
+#endif
 #if defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_DCU)
   // Keep the low-precision prelude reachable for the forms the generated
   // FlagGems list leaves unclaimed. Hygon needs the plain mm and bmm

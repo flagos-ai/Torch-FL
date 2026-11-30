@@ -45,7 +45,8 @@ PLATFORMS = ("nvidia", "metax", "hygon", "thead", "tsingmicro", "ascend")
 # the list below. `_scaled_dot_product_attention` on metax/dcu is the same shape
 # with a whole-op override (csrc/aten/sdp_choice_stub.cc).
 HAND_REGISTERED_CLAIMS = {
-    "hygon": {"mm", "bmm"},
+    # The explicit-generator factory has a hand-written argument bridge.
+    "hygon": {"mm", "bmm", "randn.generator"},
 }
 
 # Ops register.cc claims on every FlagGems-primary build that compiles the

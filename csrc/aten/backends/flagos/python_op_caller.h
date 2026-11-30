@@ -134,7 +134,8 @@ std::vector<at::Tensor> CallPythonOp_GenericKwTuple(
 at::Tensor CallPythonOp_Factory(const char* func_name,
                                 const std::vector<c10::IValue>& args,
                                 std::optional<at::ScalarType> dtype,
-                                std::optional<at::Device> device = std::nullopt);
+                                std::optional<at::Device> device,
+                                const std::optional<at::Generator>& generator = std::nullopt);
 
 // Like-factory caller (zeros_like/ones_like/full_like/...). `args` are the
 // non-TensorOptions positionals -- the input tensor `self` (whose shape/device
