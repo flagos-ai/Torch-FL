@@ -10,16 +10,26 @@
 #include "empty.h"
 
 #include <ATen/native/Resize.h>
+#include <ATen/EmptyTensor.h>
 #include <ATen/MemoryOverlap.h>
+#include <ATen/TensorIterator.h>
 #include <ATen/ops/_pin_memory.h>
 #include <ATen/ops/_to_copy.h>
+#include <ATen/ops/view_as_real_native.h>
 #include <ATen/ops/_to_copy_ops.h>
 #include <ATen/ops/copy_native.h>
 #include <c10/core/DeviceGuard.h>
 #include <flagos.h>
 
+#include <cstdint>
 #include <optional>
 #include "device_boxing.h"
+#if defined(FLAGOS_NATIVE_HOSTS) && ( \
+    defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU) || \
+    defined(USE_KUNLUNXIN) || defined(USE_ILUVATAR))
+#define FLAGOS_ASYNC_CONTIGUOUS_COPY 1
+#include "runtime/allocator/caching_device_allocator.h"
+#endif
 // ascend_copy.h and gcu_copy.h are included unconditionally: the #else
 // branches below cover TsingMicro, GCU and MUSA-without-mudnn as well as
 // Ascend, and these headers supply inline no-op fallbacks for every platform
@@ -27,6 +37,7 @@
 // pulled in only for the platform that defines USE_KUNLUNXIN, matching how
 // contiguous_ops.cc includes it.
 #include "backends/ascend/ascend_copy.h"
+#include "backends/cambricon/cambricon_copy.h"
 #include "backends/enflame/gcu_copy.h"
 #if defined(USE_KUNLUNXIN)
 #include "backends/kunlunxin/kunlunxin_copy.h"
@@ -36,6 +47,9 @@
 #endif
 #if defined(USE_MPS)
 #include "backends/apple/mps_copy.h"
+#endif
+#if defined(FLAGOS_CAMBRICON_KERNEL)
+#include "backends/cambricon/cambricon_common.h"
 #endif
 
 #if defined(FLAGOS_MUSA_KERNEL)
@@ -78,12 +92,12 @@
 #define FLAGOS_COPY_CUDA_ABI 0
 #endif
 
-
-#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_METAX) && !defined(FLAGOS_GEMS_DEVICE_COPY)
-#define FLAGOS_GEMS_DEVICE_COPY 1
-#endif
 #if defined(FLAGOS_GEMS_DEVICE_COPY)
 #include "generated/flaggems_source_bridges.h"
+#endif
+
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+#include "native_host/backends/nvidia/linalg.h"
 #endif
 
 namespace at::native::flagos {
@@ -93,6 +107,40 @@ static bool GemsCopyType(at::ScalarType type) {
   return type == at::kFloat || type == at::kHalf || type == at::kBFloat16 ||
          type == at::kLong || type == at::kInt || type == at::kBool || type == at::kByte;
 }
+
+static bool GemsCopyTypes(at::ScalarType src, at::ScalarType dst) {
+#if defined(FLAGOS_ACCEL_CUDA)
+  // FlagGems radix sort uses unsigned prefix offsets on the GPU.
+  if (src == at::kUInt32 || dst == at::kUInt32) {
+    const auto other = src == at::kUInt32 ? dst : src;
+    return other == at::kUInt32 || other == at::kInt || other == at::kLong;
+  }
+#endif
+  return GemsCopyType(src) && GemsCopyType(dst);
+}
+
+static bool MayOverlapForGemsCopy(const at::Tensor& src, const at::Tensor& dst) {
+  if (!src.is_alias_of(dst)) return false;
+#if defined(FLAGOS_ACCEL_CUDA)
+  // Overlapping byte ranges still need a separate copy path. Disjoint views
+  // of the same storage can use the GPU kernel even when both are strided.
+  const auto src_begin = static_cast<size_t>(src.storage_offset()) * src.element_size();
+  const auto dst_begin = static_cast<size_t>(dst.storage_offset()) * dst.element_size();
+  const auto src_end = at::detail::computeStorageNbytes(
+      src.sizes(), src.strides(), src.element_size(), src.storage_offset());
+  const auto dst_end = at::detail::computeStorageNbytes(
+      dst.sizes(), dst.strides(), dst.element_size(), dst.storage_offset());
+  return src_begin < dst_end && dst_begin < src_end;
+#else
+  return true;
+#endif
+}
+
+#if defined(USE_TSINGMICRO)
+static bool TsingMicroGemsCast(at::ScalarType source, at::ScalarType target) {
+  return source == at::kLong && target == at::kFloat;
+}
+#endif
 #endif
 
 bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
@@ -100,31 +148,55 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
   static thread_local bool active = false;
   if (active || !src.device().is_privateuseone() || src.device() != dst.device() ||
       src.is_conj() || src.is_neg() || dst.is_conj() || dst.is_neg() ||
-      src.is_complex() || dst.is_complex() || src.numel() > INT32_MAX ||
-      dst.numel() > INT32_MAX || src.numel() == 0 || dst.numel() == 0 ||
-      src.is_alias_of(dst)) return false;
+      src.numel() > INT32_MAX || dst.numel() > INT32_MAX ||
+      src.numel() == 0 || dst.numel() == 0 ||
+      MayOverlapForGemsCopy(src, dst)) return false;
   const auto src_type = src.scalar_type();
   const auto dst_type = dst.scalar_type();
-#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
-  const bool copy_double_bits = src_type == at::kDouble && dst_type == at::kDouble;
-#else
-  constexpr bool copy_double_bits = false;
+  if (src.is_complex() || dst.is_complex()) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+    if (src_type == dst_type) {
+      return TryGemsDeviceCopy(at::native::view_as_real(src), at::native::view_as_real(dst));
+    }
 #endif
-  if (!copy_double_bits && (!GemsCopyType(src_type) || !GemsCopyType(dst_type))) {
     return false;
   }
+#if defined(USE_TSINGMICRO)
+  if (!TsingMicroGemsCast(src_type, dst_type) || !src.is_contiguous() ||
+      !dst.is_contiguous() || !src.sizes().equals(dst.sizes())) {
+    return false;
+  }
+#endif
+#if defined(FLAGOS_ACCEL_ILUVATAR)
+  if (src_type != dst_type) return false;
+#endif
+  auto storage_type = src_type;
+  if (src_type == dst_type) {
+    // A same-dtype copy can use a supported view of identical-width storage.
+    if (src_type == at::kChar) storage_type = at::kByte;
+#if (defined(USE_DCU) || defined(FLAGOS_ACCEL_CUDA)) && defined(FLAGOS_NATIVE_HOSTS)
+    if (src_type == at::kDouble) storage_type = at::kLong;
+#endif
+  }
+  if (storage_type == src_type && !GemsCopyTypes(src_type, dst_type)) return false;
   at::assert_no_internal_overlap(dst);
   struct Scope {
     bool& active;
     explicit Scope(bool& value) : active(value) { active = true; }
     ~Scope() { active = false; }
   } scope(active);
-  if (copy_double_bits) {
-    // The HCU copy host can move FP64 storage through its INT64 kernel.
-    // Same-width views preserve sizes, strides, storage offsets, and all bits.
-    CopyInplaceSourceHost(
-        dst.view(at::kLong), src.view(at::kLong), /*non_blocking=*/false);
-    return true;
+  auto source = src;
+  auto destination = dst;
+  if (storage_type != src_type) {
+    source = src.view(storage_type);
+    destination = dst.view(storage_type);
+  }
+  if (source.is_alias_of(destination)) {
+    // The published FlagGems copy declines shared storage even for disjoint
+    // views. A temporary tensor keeps both launches on the device.
+    auto buffer = at::empty(source.sizes(), source.options());
+    CopyInplaceSourceHost(buffer, source, /*non_blocking=*/false);
+    source = std::move(buffer);
   }
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_METAX)
   // The published MACA compiler lowers Bool -> BF16 to uitofp with an i16
@@ -136,14 +208,120 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
     return true;
   }
 #endif
-  CopyInplaceSourceHost(dst, src, /*non_blocking=*/false);
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (::flagos::nvidia::TryCastDense(source, destination)) return true;
+  // The copy visits TensorIterator's physical dimensions. Collapsing adjacent
+  // strides lets the native FlagGems host launch its lower-rank copy kernel.
+  if (destination.dim() > 1 && !source.has_names() && !destination.has_names()) {
+    if (source.is_contiguous() && destination.is_contiguous() &&
+        source.sizes().equals(destination.sizes())) {
+      CopyInplaceSourceHost(destination.as_strided({destination.numel()}, {1}),
+                            source.as_strided({source.numel()}, {1}),
+                            /*non_blocking=*/false);
+      return true;
+    }
+    const auto iterator = at::TensorIteratorConfig()
+        .set_check_mem_overlap(false)
+        .resize_outputs(false)
+        .check_all_same_dtype(false)
+        .add_output(destination)
+        .add_const_input(source)
+        .build();
+    if (iterator.ndim() > 0 && iterator.ndim() < destination.dim()) {
+      c10::SmallVector<int64_t, 5> sizes, src_strides, dst_strides;
+      for (int dim = iterator.ndim() - 1; dim >= 0; --dim) {
+        sizes.push_back(iterator.shape()[dim]);
+        src_strides.push_back(iterator.strides(1)[dim] / source.element_size());
+        dst_strides.push_back(iterator.strides(0)[dim] / destination.element_size());
+      }
+      source = source.as_strided(sizes, src_strides);
+      destination = destination.as_strided(sizes, dst_strides);
+    }
+  }
+#endif
+  CopyInplaceSourceHost(destination, source, /*non_blocking=*/false);
   return true;
 #else
   return false;
 #endif
 }
 
+at::Tensor TryGemsStridedCat(const at::ITensorListRef& tensors, int64_t dim) {
+#if defined(FLAGOS_GEMS_DEVICE_COPY) && defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (tensors.size() != 2) return {};
+  auto input = tensors.begin();
+  const auto& first = *input++;
+  const auto& second = *input;
+  const auto rank = first.dim();
+  if (rank == 0 || rank != second.dim() || dim < -rank || dim >= rank ||
+      !first.is_privateuseone() || first.device() != second.device() ||
+      first.scalar_type() != second.scalar_type() ||
+      !GemsCopyType(first.scalar_type()) ||
+      (first.is_contiguous() && second.is_contiguous())) {
+    return {};
+  }
+  for (const auto* tensor : {&first, &second}) {
+    if (tensor->layout() != at::kStrided || tensor->has_names() ||
+        tensor->is_conj() || tensor->is_neg() || tensor->_is_zerotensor() ||
+        tensor->numel() == 0 || tensor->numel() > INT32_MAX ||
+        tensor->suggest_memory_format() != at::MemoryFormat::Contiguous) {
+      return {};
+    }
+  }
+  if (first.numel() + second.numel() > INT32_MAX) return {};
+
+  if (dim < 0) dim += rank;
+  for (int64_t axis = 0; axis < rank; ++axis) {
+    if (axis != dim && first.size(axis) != second.size(axis)) return {};
+  }
+  auto shape = first.sizes().vec();
+  shape[dim] += second.size(dim);
+  auto output = at::empty(shape, first.options());
+  // Write the strided inputs straight into the final tensor using the
+  // published FlagGems copy, avoiding intermediate contiguous tensors.
+  if (TryGemsDeviceCopy(first, output.narrow(dim, 0, first.size(dim))) &&
+      TryGemsDeviceCopy(second, output.narrow(dim, first.size(dim), second.size(dim)))) {
+    return output;
+  }
+#endif
+  return {};
+}
+
 namespace {
+
+#if defined(FLAGOS_ASYNC_CONTIGUOUS_COPY)
+bool TryAsyncContiguousCopy(
+    const at::Tensor& dst, const at::Tensor& src, size_t nbytes) {
+  if (dst.device() != src.device() || dst.is_alias_of(src) ||
+      !c10::flagos::CachingDeviceAllocator::is_enabled()) {
+    return false;
+  }
+  auto* allocator = c10::flagos::GetCachingAllocator();
+  const auto& input = src.storage().data_ptr();
+  const auto& output = dst.storage().data_ptr();
+  if (!allocator->owns_data_ptr(input) || !allocator->owns_data_ptr(output)) {
+    return false;
+  }
+  c10::impl::VirtualGuardImpl impl(c10::kPrivateUse1);
+  c10::OptionalDeviceGuard guard;
+  if (impl.getDevice() != src.device()) guard.reset_device(src.device());
+  auto stream = ::GetCurrentStreamForDevice(src.device().index());
+  if (!stream) return false;
+  TORCH_CHECK(
+      ::MemcpyAsync(dst.data_ptr(), src.data_ptr(), nbytes, MemcpyDeviceToDevice,
+                    stream) == Success,
+      "flagos: asynchronous device-to-device copy failed");
+  try {
+    allocator->record_stream(input, stream);
+    allocator->record_stream(output, stream);
+  } catch (...) {
+    // Keep both buffers alive until the already submitted copy completes.
+    ::StreamSynchronize(stream);
+    throw;
+  }
+  return true;
+}
+#endif
 
 #if defined(USE_MPS)
 // An MPS tensor's data_ptr() is not guaranteed to expose host-readable bytes,
@@ -213,7 +391,19 @@ class BlockingCopyGuard {
 
  private:
   void DrainCurrentQueue() {
-#if   defined(USE_DCU)
+#if defined(USE_ASCEND) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))
+    // Blocking ACL copies drain the default queue. CUDA's blocking copies
+    // are ordered on the legacy default queue used by the NVIDIA native host.
+    // Wait on a selected side stream before transferring its bytes.
+    int device = -1;
+    if (::GetDevice(&device) == Success) {
+      auto stream = ::GetCurrentStreamForDevice(device);
+      if (stream && stream != ::GetDefaultStreamForDevice(device)) {
+        TORCH_CHECK(::StreamSynchronize(stream) == Success,
+                    "flagos: failed to synchronize the copy stream");
+      }
+    }
+#elif defined(USE_DCU)
     // DCU shares the vendor's streams, so it needs this barrier just as much as
     // the other CUDA-family backends -- but it cannot ask which stream is
     // current (no c10::cuda symbols in a hipified wheel; see the guard above).
@@ -241,20 +431,19 @@ class BlockingCopyGuard {
     // op and was wrong in 40 of 40 rounds without the barrier.
     topsStreamSynchronize(at::native::flagos::gcu::GetCurrentTopsStream());
 #elif defined(USE_KUNLUNXIN)
-    // Same shape as the DCU arm and for the same reason: no c10::cuda to ask
-    // which stream is current (see the guard above). The XPU SDK exports no
-    // stream query at all -- xpu_wait(nullptr) is its only synchronisation
-    // primitive -- and the runtime layer's DeviceSynchronize wraps that, so
-    // this is a device-wide drain: a superset of the per-stream wait, and so
-    // still correct, just coarser. Only reached on the blocking-copy paths.
+    // Vendor calls can submit to the legacy default queue. Native hosts also
+    // submit to the active FlagOS queue, which can finish independently.
     ::DeviceSynchronize();
-#elif defined(USE_ILUVATAR)
-    // iluvatar owns its streams, so the queue every producer submits to is
-    // reachable directly. The guard above selected *this tensor's* device
-    // before this runs, so the current device is the one to ask about -- the
-    // same assumption the MUSA arm makes about its current stream. Waiting
-    // on that stream is what the CUDA arm gets from c10::cuda's current stream.
-    // Only reached on the blocking-copy paths.
+    int device = 0;
+    TORCH_CHECK(::GetDevice(&device) == Success,
+                "flagos: could not resolve the device for a blocking copy");
+    TORCH_CHECK(::StreamSynchronize(GetCurrentStreamForDevice(device)) == Success,
+                "flagos: could not synchronize the current copy stream");
+#elif defined(USE_ILUVATAR) || defined(USE_CAMBRICON)
+    // These runtimes own the device queues used by native operators. Cambricon
+    // creates an explicit CNRT queue even for its default FlagOS stream, so a
+    // blocking cnrtMemcpy can read a scalar before that queue has produced it.
+    // The guard above selected the tensor's device before the stream lookup.
     int device = 0;
     if (::GetDevice(&device) == Success) {
       Stream_t stream = GetCurrentStreamForDevice(device);
@@ -404,7 +593,10 @@ bool cast_needs_cpu_roundtrip(c10::ScalarType src, c10::ScalarType dst) {
 void strided_copy_cast_via_cpu(const at::Tensor& src, const at::Tensor& dst) {
   if (TryGemsDeviceCopy(src, dst)) return;
   TORCH_CHECK(CpuFallbackAllowed(),
-              "native FlagGems hosts do not permit CPU fallback: device copy/cast");
+              "native FlagGems hosts do not permit CPU fallback: device copy/cast ",
+              src.scalar_type(), " sizes=", src.sizes(), " strides=", src.strides(),
+              " to ", dst.scalar_type(), " sizes=", dst.sizes(),
+              " strides=", dst.strides());
   at::Tensor src_contig = src.is_contiguous()
       ? src
       : at::native::flagos::contiguous(src, c10::MemoryFormat::Contiguous);
@@ -487,6 +679,29 @@ void BlockingMemcpy(
       "); the destination buffer would have been left unwritten");
 }
 
+void CopySameDevice(const at::Tensor& src, const at::Tensor& dst) {
+  const size_t nbytes = src.numel() * src.element_size();
+  if (nbytes == 0) return;
+#if defined(USE_ASCEND)
+  if (ascend::TryAsyncContiguousCopy(dst, src, nbytes)) return;
+#elif defined(FLAGOS_ASYNC_CONTIGUOUS_COPY)
+  if (TryAsyncContiguousCopy(dst, src, nbytes)) return;
+#endif
+#if defined(USE_DCU) || defined(USE_MUSA)
+  // The synchronous runtime spelling can enqueue D2D work on the legacy queue.
+  // Put the copy between its producer and consumer on the tensor's stream.
+  const c10::DeviceGuard guard(src.device());
+  const auto stream = GetCurrentStreamForDevice(src.device().index());
+  TORCH_CHECK(
+      MemcpyAsync(dst.data_ptr(), src.data_ptr(), nbytes,
+                  MemcpyDeviceToDevice, stream) == Success,
+      "flagos: same-device copy failed");
+#else
+  BlockingMemcpy(
+      dst.data_ptr(), src.data_ptr(), nbytes, MemcpyDeviceToDevice, src);
+#endif
+}
+
 ADD_IMPL_TO_DISPATCHER(
     LocalScalarDenseFn, local_scalar_dense_dispatcher, "_local_scalar_dense")
 ADD_IMPL_TO_DISPATCHER(ToCopyFn, to_copy_dispatcher, "_to_copy")
@@ -539,24 +754,34 @@ at::Tensor _copy_from(
 
   // Both flagos tensors: copy on-device.
   if (self.is_privateuseone() && dst.is_privateuseone()) {
+    if (self.is_same(dst)) return dst;
 #if defined(USE_DCU)
-    // The published copy host orders against the current HCU stream. Prefer it
-    // for same-device copies, including contiguous copies, before the blocking
-    // memcpy path drains the whole device.
+    // The published copy host is ordered on the current stream. Same-device
+    // copies can submit there directly without draining the whole device.
     if (TryGemsDeviceCopy(self, dst)) return dst;
 #endif
-    if (self.is_contiguous() && dst.is_contiguous() &&
+    bool same_physical_order = self.is_contiguous() && dst.is_contiguous();
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+    same_physical_order = same_physical_order ||
+        (self.device() == dst.device() && self.is_non_overlapping_and_dense() &&
+         self.strides() == dst.strides() && !self.is_alias_of(dst) &&
+         !dst.is_conj() && !dst.is_neg());
+#endif
+    if (same_physical_order &&
         self.sizes().equals(dst.sizes()) &&
         self.scalar_type() == dst.scalar_type()) {
-      // Fast path: both contiguous, same shape and dtype → direct memcpy.
-      // Both operands are flagos tensors but not necessarily on the same one, so
-      // this goes through the peer-aware form.
-      size_t nbytes = self.numel() * self.element_size();
-      if (nbytes > 0) {
+      // Matching physical layouts, shape and dtype permit a direct memcpy.
+      if (self.device() == dst.device()) {
+        CopySameDevice(self, dst);
+      } else if (self.numel() > 0) {
         CrossDeviceMemcpy(
-            dst.data_ptr(), self.data_ptr(), nbytes, self, dst);
+            dst.data_ptr(), self.data_ptr(),
+            self.numel() * self.element_size(), self, dst);
       }
     } else {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+      if (TryGemsDeviceCopy(self, dst)) return dst;
+#endif
 #if defined(FLAGOS_MUSA_KERNEL)
       // MUSA: mudnn handles strides and dtype casts on device in one pass
       // (IDENTITY or CAST over stride-carrying Tensors). Without this,
@@ -605,68 +830,41 @@ at::Tensor _copy_from(
       const bool copied_on_device = gcu::StridedCopy(dst, self);
 #elif defined(USE_KUNLUNXIN)
       const bool copied_on_device = kunlunxin::StridedCopy(dst, self);
-#elif defined(USE_CAMBRICON)
-      // Cambricon has no CNNL strided-copy kernel yet (there is no native .inc --
-      // see the USE_CAMBRICON arm in register.cc), so there is nothing to call
-      // on device: report false and let the CPU round-trip below serve the copy.
-      // Correct but slow; it is the same starting point every native backend
-      // used before its copy kernel landed.
-      const bool copied_on_device = false;
+#elif defined(USE_ILUVATAR)
+      const bool copied_on_device = TryGemsDeviceCopy(self, dst);
+#elif defined(FLAGOS_CAMBRICON_KERNEL)
+      const bool copied_on_device = cambricon::StridedCopy(dst, self) ||
+          cambricon::DtypeCast(self, dst.scalar_type(), dst).defined();
 #else
       const bool copied_on_device = ascend::StridedCopy(dst, self);
 #endif
       if (!copied_on_device) {
-        TORCH_CHECK(CpuFallbackAllowed(),
-                    "native FlagGems hosts do not permit CPU fallback: device copy/cast");
-        // Fallback: CPU round-trip (device->host, strided copy on CPU, host->device).
-        at::Tensor self_contig = self.is_contiguous()
-            ? self
-            : at::native::flagos::contiguous(self, c10::MemoryFormat::Contiguous);
-        size_t nbytes = self_contig.numel() * self_contig.element_size();
-        at::Tensor cpu_src =
-            at::empty(self_contig.sizes(), self_contig.options().device(at::kCPU));
-        if (nbytes > 0) {
-          BlockingMemcpy(
-              cpu_src.data_ptr(),
-              self_contig.data_ptr(),
-              nbytes,
-              MemcpyDeviceToHost,
-              self_contig);
-        }
-        size_t dst_storage_nbytes = dst.storage().nbytes();
-        at::Tensor cpu_dst_storage = at::empty(
-            {static_cast<int64_t>(dst_storage_nbytes)},
-            dst.options().device(at::kCPU).dtype(at::kByte));
-        int64_t dst_storage_offset_bytes =
-            dst.storage_offset() * static_cast<int64_t>(dst.element_size());
-        char* dst_storage_base =
-            static_cast<char*>(dst.data_ptr()) - dst_storage_offset_bytes;
-        if (dst_storage_nbytes > 0) {
-          BlockingMemcpy(
-              cpu_dst_storage.data_ptr(),
-              dst_storage_base,
-              dst_storage_nbytes,
-              MemcpyDeviceToHost,
-              dst);
-        }
-
-        at::Tensor cpu_dst = at::empty({0}, dst.options().device(at::kCPU));
-        cpu_dst.set_(
-            cpu_dst_storage.storage(),
-            dst.storage_offset(),
-            dst.sizes(),
-            dst.strides());
-        at::native::copy_(cpu_dst, cpu_src, false);
-        if (dst_storage_nbytes > 0) {
-          BlockingMemcpy(
-              dst_storage_base,
-              cpu_dst_storage.data_ptr(),
-              dst_storage_nbytes,
-              MemcpyHostToDevice,
-              dst);
-        }
+        strided_copy_cast_via_cpu(self, dst);
       }
 #endif
+    }
+    return dst;
+  }
+
+  if (self.is_privateuseone() && dst.is_cpu()) {
+    // Matching dense layouts can transfer directly in physical order. A view
+    // with holes or a different destination layout needs a packed source.
+    const bool same_shape = self.sizes().equals(dst.sizes());
+    const bool same_dense_layout = same_shape &&
+        self.is_non_overlapping_and_dense() && self.strides().equals(dst.strides());
+    const auto packed = same_dense_layout ? self
+        : at::native::flagos::contiguous(self, c10::MemoryFormat::Contiguous);
+    const bool direct = same_shape && self.scalar_type() == dst.scalar_type() &&
+        (same_dense_layout || dst.is_contiguous()) && !dst.is_conj() && !dst.is_neg();
+    auto host = direct ? dst : at::empty_strided(
+        packed.sizes(), packed.strides(), packed.options().device(at::kCPU));
+    const size_t nbytes = packed.numel() * packed.element_size();
+    if (nbytes > 0) {
+      BlockingMemcpy(
+          host.data_ptr(), packed.data_ptr(), nbytes, MemcpyDeviceToHost, packed);
+    }
+    if (!direct) {
+      at::native::copy_(const_cast<at::Tensor&>(dst), host, false);
     }
     return dst;
   }
@@ -729,24 +927,6 @@ at::Tensor _copy_from(
       // copy path, which gathers through host memory.
       at::native::flagos::_copy_from(tmp, dst, false);
 #endif
-    }
-  } else if (self.is_privateuseone() && dst.is_cpu()) {
-    if (self.scalar_type() != dst.scalar_type()) {
-      // The device->host direction of the dtype case described above: land the
-      // source's bytes in a CPU tensor of the *source's* dtype, then let the
-      // host copy_ cast into `dst`. Allocating `tmp` with `dst.options()` (as
-      // the branches below do) would make the memcpy disagree with its own
-      // buffer as well.
-      auto tmp =
-          at::empty(self_contig.sizes(), self_contig.options().device(at::kCPU));
-      Memcpy(tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToHost);
-      at::native::copy_(const_cast<at::Tensor&>(dst), tmp, false);
-    } else if (dst.is_contiguous()) {
-      Memcpy(dst.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToHost);
-    } else {
-      auto tmp = at::empty(self_contig.sizes(), dst.options());
-      Memcpy(tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToHost);
-      at::native::copy_(const_cast<at::Tensor&>(dst), tmp, false);
     }
   } else if (self.is_privateuseone() && dst.is_cuda()) {
     if (dst.is_contiguous()) {
@@ -870,14 +1050,42 @@ at::Tensor _to_copy(
     device = c10::Device(device.type(), device_index);
   }
 
-#if defined(USE_DCU) && defined(FLAGOS_GEMS_DEVICE_COPY)
-  if (self.is_privateuseone() && device == self.device() && dtype != self.scalar_type() &&
+  if (self.numel() == 0 && self.is_privateuseone() && device.is_privateuseone()) {
+    return empty_for_copy(self, self.options().device(device).dtype(dtype), memory_format);
+  }
+
+#if defined(FLAGOS_GEMS_DEVICE_COPY) && (defined(USE_DCU) || defined(USE_TSINGMICRO) || \
+    (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)))
+#if defined(USE_TSINGMICRO)
+  const bool direct_gems_cast = self.is_contiguous() && TsingMicroGemsCast(self.scalar_type(), dtype);
+  const bool supported_copy_format = direct_gems_cast &&
+      (memory_format == c10::MemoryFormat::Preserve ||
+       memory_format == c10::MemoryFormat::Contiguous);
+#else
+  constexpr bool supported_copy_format = true;
+#endif
+  if (supported_copy_format &&
+      self.is_privateuseone() && device == self.device() && dtype != self.scalar_type() &&
       !self.is_conj() && !self.is_neg() && !self.has_names() &&
       self.numel() > 0 && self.numel() <= INT32_MAX &&
-      GemsCopyType(self.scalar_type()) && GemsCopyType(dtype)) {
-    // Allocate once, retaining ATen's Preserve/explicit-format rules, then
-    // launch the original copy host on the source strides without a gather.
-    at::Tensor converted = memory_format == c10::MemoryFormat::Preserve &&
+      GemsCopyTypes(self.scalar_type(), dtype)) {
+    // Match empty_like's dense Preserve case directly. Let empty_like infer
+    // the strides of gapped views and validate explicit formats.
+    auto converted = memory_format == c10::MemoryFormat::Preserve &&
+            self.is_non_overlapping_and_dense()
+        ? at::native::flagos::empty_strided(
+              self.sizes(), self.strides(), dtype, self.layout(), device, false)
+        : at::empty_like(self, self.options().dtype(dtype), memory_format);
+    if (TryGemsDeviceCopy(self, converted)) return converted;
+  }
+#endif
+
+#if defined(USE_ASCEND) && defined(FLAGOS_NATIVE_HOSTS)
+  if (self.is_privateuseone() && self.device() == device && !self.is_contiguous() &&
+      !self.is_neg() && !self.is_conj() && !self.has_names() && self.dim() <= 8 &&
+      ((self.scalar_type() == at::kBFloat16 && dtype == at::kFloat) ||
+       (self.scalar_type() == at::kFloat && dtype == at::kBFloat16))) {
+    auto converted = memory_format == c10::MemoryFormat::Preserve &&
             self.is_non_overlapping_and_dense()
         ? at::native::flagos::empty_strided(self.sizes(), self.strides(), dtype,
               self.layout(), device, false)
@@ -885,7 +1093,7 @@ at::Tensor _to_copy(
               self.layout(), device, false,
               memory_format == c10::MemoryFormat::Preserve
                   ? c10::MemoryFormat::Contiguous : memory_format);
-    if (TryGemsDeviceCopy(self, converted)) return converted;
+    if (ascend::StridedCopy(converted, self)) return converted;
   }
 #endif
 
@@ -958,10 +1166,7 @@ at::Tensor _to_copy(
 #if defined(USE_ASCEND) || defined(USE_TSINGMICRO) || defined(USE_GCU) || \
     defined(USE_MUSA) || defined(USE_BPU) || defined(USE_KUNLUNXIN) || \
     defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON)
-      // No CUDA runtime on these backends, so the CUDA TensorIterator cast
-      // below is unavailable. Cambricon takes the CPU round-trip arm below: it
-      // has no CNNL cast kernel yet, which is the same starting point TsingMicro
-      // and BPU are on.
+      // Backends without the CUDA runtime use their device cast entry points.
 #ifdef USE_ASCEND
       // Ascend casts on-device via aclnnCast, avoiding the D2H->CPU->H2D
       // round-trip that dominated HF RMSNorm (two fp16<->fp32 casts per layer).
@@ -988,6 +1193,12 @@ at::Tensor _to_copy(
       // declines pairs its kernel was measured wrong for, and those keep the
       // CPU round trip below.
       result = iluvatar::DtypeCast(self_contig, dtype);
+#endif
+#ifdef USE_MPS
+      result = mps::CastFloatTensor(self_contig, dtype);
+#endif
+#ifdef FLAGOS_CAMBRICON_KERNEL
+      result = cambricon::DtypeCast(self_contig, dtype);
 #endif
 #ifdef FLAGOS_MUSA_KERNEL
       // MUSA casts on-device through mudnn's Unary::CAST. That mode maps a
@@ -1084,19 +1295,9 @@ at::Tensor _to_copy(
       }
     }
   } else if (src_is_flagos && dst_is_cpu) {
-    at::Tensor self_contig = self.contiguous();
-    at::Tensor temp =
-        at::empty(self_contig.sizes(), self_contig.options().device(at::kCPU));
-    size_t nbytes = self_contig.numel() * self_contig.element_size();
-    if (nbytes > 0) {
-      BlockingMemcpy(
-          temp.data_ptr(),
-          self_contig.data_ptr(),
-          nbytes,
-          MemcpyDeviceToHost,
-          self_contig);
-    }
-    result = (dtype != self.scalar_type()) ? temp.to(dtype) : temp;
+    result = empty_for_copy(
+        self, self.options().device(at::kCPU).dtype(dtype), memory_format);
+    at::native::flagos::_copy_from(self, result, non_blocking);
   } else if (!src_is_flagos && dst_is_flagos) {
     int device_index = device.index() >= 0 ? device.index() : 0;
 #if defined(USE_MPS)

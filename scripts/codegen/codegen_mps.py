@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026, BAAI. All rights reserved.
 #
-# Generate the Apple Metal (MPSGraph) operator layer.
+# Generate the Apple Metal operator layer.
 #
 # The Apple backend is deliberately small and grows one op at a time: an op is
 # claimed on PrivateUse1 only once a kernel exists for it, and the conf only
@@ -66,11 +66,6 @@ REGISTER_INC = REPO / "csrc/aten/generated/register.inc"
 # their kernels exist -- serving one means writing into a tensor the caller
 # owns, which this layer does not do.
 #
-# `max.dim` and `min.dim` are absent on purpose. aten defines both as a
-# (values, indices) pair, and the index half has no MPSGraph selector that comes
-# with a documented tie-break: `reductionArgMaximumWithTensor:axis:` exists, but
-# which of two equal maxima it names is not specified, and the reference has an
-# answer. They keep the CPU fallback until that can be measured on a device.
 # ---------------------------------------------------------------------------
 OPS = {
     "abs": "unary",
@@ -97,10 +92,10 @@ OPS = {
     # The graph uses MPSGraph's row and column coordinates. See T_TRIU.
     "triu": "triu",
     "tril": "tril",
-    "argmax": "argmax",
-    "argmin": "argmax",
-    "max.dim": "argmax_pair",
-    "min.dim": "argmax_pair",
+    "argmax": "indexed_reduce",
+    "argmin": "indexed_reduce",
+    "max.dim": "indexed_reduce_pair",
+    "min.dim": "indexed_reduce_pair",
     # Qwen3.5's GatedDeltaNet solves a batched triangular system. MPSGraph has
     # no triangular-solve selector on the hosted SDK, so the body builds a
     # forward or back substitution: the result is updated one row or column at
@@ -565,7 +560,7 @@ OPS = {
 # View operations update only tensor metadata: sizes, strides and storage
 # offset. Their kernels live in csrc/aten/strided_ops.cc because MPSGraph would
 # copy the operand into new storage. The entries here add the PrivateUse1
-# claims and conf routes, while T_METADATA_VIEW generates one guarded kernel per
+# claims and conf routes, while T_METADATA_VIEW generates one kernel per
 # operation and delegates to those native metadata helpers.
 METADATA_VIEW_OPS = {
     "_unsafe_view": "unsafe_view",
@@ -967,9 +962,8 @@ SUPPORTS = {
     "all_dims": "MpsSupportsAllDtype",
     "triu": "MpsSupportsTriuDtype",
     "tril": "MpsSupportsTriuDtype",
-    "argmax": "MpsSupportsArgmaxDtype",
-    "argmin": "MpsSupportsArgmaxDtype",
-    "argmax_pair": "MpsSupportsArgmaxDtype",
+    "indexed_reduce": "",
+    "indexed_reduce_pair": "",
     "SOLVE_TRIANGULAR": "MpsSupportsTriangularSolveDtype",
     "index": "",
     "cumsum": "MpsSupportsCumsumDtype",
@@ -1678,7 +1672,7 @@ FINISH = {
 # already that wide: a (4, 5) float32 tensor has 20-byte rows, which MPSNDArray
 # reads as 32. See the row-pitch note in mps_common.h.
 # These unary wrappers can use a dense kernel from PyTorch's bundled library.
-METAL_UNARY = {"cos"}
+METAL_UNARY = {"cos", "rsqrt"}
 
 T_UNARY = """\
 at::Tensor {kernel}(const at::Tensor& self) {{
@@ -1762,7 +1756,7 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kApple, {kernel})
 # operands' own, which the dtype gate above accepted nothing else for.
 T_BINARY = """\
 at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other{alpha_param}) {{
-  // Evaluate the reference's broadcast and alpha checks before the graph. They
+{scalar_tensor_dispatch}  // Evaluate the reference's broadcast and alpha checks before the graph. They
   // are also needed when the call takes the CPU round-trip below.
   std::vector<int64_t> out_shape;
   try {{
@@ -1782,50 +1776,10 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other{alpha_param}
   if (out.numel() == 0) {{
     return out;
   }}
-  const bool scalar_rhs = other_c.numel() == 1;
-  const std::vector<std::vector<int64_t>> argument_shapes = {{
-      self_c.sizes().vec(),
-      scalar_rhs ? out_shape : other_c.sizes().vec()}};
-  if (self_c.sizes().equals(at::IntArrayRef(out_shape)) || scalar_rhs) {{
-    const std::vector<at::Tensor> inputs =
-        self_c.sizes().equals(at::IntArrayRef(out_shape))
-        ? std::vector<at::Tensor>{{self_c}}
-        : std::vector<at::Tensor>{{self_c, other_c}};
-    const bool ran = mps::MpsRunGraph(
-        mps::MpsGraphKey("{op}"{key_parts}),
-        inputs,
-        out,
-        argument_shapes,
-        ^MPSGraphTensor*(MPSGraph* graph, NSArray<MPSGraphTensor*>* args) {{
-          MPSGraphTensor* primary = args[0];
-          MPSGraphTensor* secondary = args.count == 2
-              ? args[1]
-              : mps::MpsConstant(graph, 1, self_c.scalar_type());
-          MPSGraphTensor* other_t = mps::MpsScaledByScalar(
-              graph, secondary, {alpha_operand}, self_c.scalar_type());
-          secondary = nil;
-          if (other_t != nil && !scalar_rhs) {{
-            secondary = [graph broadcastTensor:other_t
-                                       toShape:mps::MpsFlatShape(out.numel())
-                                          name:nil];
-          }} else if (other_t != nil) {{
-            secondary = other_t;
-          }}
-          if (secondary == nil) {{
-            return nil;
-          }}
-          return [graph {call}primary secondaryTensor:secondary name:nil];
-        }});
-    if (!ran) {{
-      return at::{at_op}(self.cpu(), other.cpu(){alpha_arg}).to(self.device());
-    }}
-    return out;
-  }}
   const bool ran = mps::MpsRunGraph(
       mps::MpsGraphKey("{op}"{key_parts}),
       {{self_c, other_c}},
       out,
-      argument_shapes,
       ^MPSGraphTensor*(MPSGraph* graph, NSArray<MPSGraphTensor*>* args) {{
         // An alpha MpsConstant cannot express exactly in this width takes the
         // round-trip. Passing a nil operand to the selector aborts MPSGraph.
@@ -1839,6 +1793,134 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other{alpha_param}
   if (!ran) {{
     return at::{at_op}(self.cpu(), other.cpu(){alpha_arg}).to(self.device());
   }}
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kApple, {kernel})
+"""
+
+T_MUL_SCALAR_TENSOR_DISPATCH = """\
+  // A CPU scalar contributes its value while the tensor owns the output device.
+  if (self.device() != other.device()) {
+    const auto& scalar = self.is_cpu() ? self : other;
+    const auto& tensor = self.is_cpu() ? other : self;
+    const auto dtype = tensor.scalar_type();
+    if (scalar.is_cpu() && scalar.dim() == 0 &&
+        tensor.device().type() == at::kPrivateUse1 &&
+        at::result_type(self, other) == dtype) {
+      // ATen keeps the full scalar in the FP32 multiply for reduced dtypes.
+      const auto compute = (dtype == at::kHalf || dtype == at::kBFloat16)
+          ? at::kFloat : dtype;
+      return at::mul(tensor.to(compute), scalar.item()).to(dtype);
+    }
+  }
+"""
+
+OPTIMIZER_BINARY_OUT = {
+    "add.out": "add.Tensor",
+    "div.out": "div.Tensor",
+    "mul.out": "mul.Tensor",
+}
+
+T_BINARY_OUT = """\
+at::Tensor& {kernel}(const at::Tensor& self, const at::Tensor& other{alpha_param},
+    at::Tensor& out) {{
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  at::Tensor result;
+  if (self.is_cpu() && self.dim() == 0 && other.device() == out.device()) {{
+    result = ({reverse_scalar} && at::result_type(self, other) == other.scalar_type())
+        ? at::{at_op}(other, self.item(){alpha_arg})
+        : at::{at_op}(self, other.cpu(){alpha_arg}).to(out.device());
+  }} else if (other.is_cpu() && other.dim() == 0 && self.device() == out.device()) {{
+    result = at::result_type(self, other) == self.scalar_type()
+        ? at::{at_op}(self, other.item(){alpha_arg})
+        : at::{at_op}(self.cpu(), other{alpha_arg}).to(out.device());
+  }} else {{
+    TORCH_CHECK(self.device() == out.device() && other.device() == out.device(),
+        "{op}: output device mismatch");
+    result = at::{at_op}(self, other{alpha_arg});
+  }}
+  TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()),
+      "{op}: result type cannot be cast to output");
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kApple, {kernel})
+"""
+
+OPTIMIZER_POINTWISE_OUT = {
+    "addcdiv.out": ("value", ("self", "tensor1", "tensor2"), "division"),
+    "addcmul.out": ("value", ("self", "tensor1", "tensor2"), "multiplication"),
+    "lerp.Scalar_out": ("weight", ("self", "end"), None),
+}
+
+T_OPTIMIZER_POINTWISE_GRAPH = """\
+mps::MpsRunGraph(
+      mps::MpsGraphKey("{op}", value.toDouble()),
+      {{{operands}}}, result,
+      ^MPSGraphTensor*(MPSGraph* graph, NSArray<MPSGraphTensor*>* args) {{
+        MPSGraphTensor* factor = mps::MpsConstant(graph, value, dtype);
+        if (factor == nil) return nil;
+        MPSGraphTensor* term = [graph {combine}WithPrimaryTensor:args[1]
+            secondaryTensor:args[2] name:nil];
+        MPSGraphTensor* weighted = [graph multiplicationWithPrimaryTensor:term
+            secondaryTensor:factor name:nil];
+        return [graph additionWithPrimaryTensor:args[0] secondaryTensor:weighted name:nil];
+      }}) ||
+      mps::RunMetalFp32ScaledAdd(result, self, tensor1, tensor2, value, "{metal_term}")"""
+
+T_OPTIMIZER_POINTWISE_BF16 = """\
+  if (dtype == at::kBFloat16 && out.is_contiguous() &&
+      self.numel() <= std::numeric_limits<uint32_t>::max()) {{
+    static const mps::MetalKernel kernel(R"METAL(
+      #include <metal_stdlib>
+      using namespace metal;
+      kernel void generated_kernel(device bfloat* out [[buffer(0)]],
+          device const bfloat* self [[buffer(1)]], device const bfloat* lhs [[buffer(2)]],
+          device const bfloat* rhs [[buffer(3)]], constant float& alpha [[buffer(4)]],
+          uint i [[thread_position_in_grid]]) {{
+        float term = float(lhs[i]) {symbol} float(rhs[i]);
+        out[i] = bfloat(fma(term, alpha, float(self[i])));
+      }}
+    )METAL");
+    at::native::resize_output(out, self.sizes());
+    mps::RunMetalTernaryAlpha(kernel, out, self, tensor1, tensor2,
+                             static_cast<float>(value.toBFloat16()));
+    return out;
+  }}
+"""
+
+T_OPTIMIZER_POINTWISE_OUT = """\
+{result} {kernel}({args}) {{
+  auto fallback = [&]() -> at::Tensor& {{
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::{aten_op}>::call({call_args});
+  }};
+  const auto dtype = self.scalar_type();
+  if (self.dim() == 0 || (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16) ||
+      out.scalar_type() != dtype || out.device() != self.device() || {factor}.isComplex()) {{
+    return fallback();
+  }}
+  at::assert_no_internal_overlap(out);
+  for (const at::Tensor& tensor : at::TensorList{{{operands}}}) {{
+    if (tensor.scalar_type() != dtype || tensor.device() != self.device() ||
+        !tensor.sizes().equals(self.sizes()) || !tensor.is_contiguous()) {{
+      return fallback();
+    }}
+    at::assert_no_partial_overlap(out, tensor);
+  }}
+  if (self.numel() == 0) {{
+    at::native::resize_output(out, self.sizes());
+    return out;
+  }}
+{zero_value}{bf16_fast_path}  auto result = at::empty(self.sizes(), self.options());
+  const bool ran = {run};
+  if (!ran) return fallback();
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
   return out;
 }}
 
@@ -2428,255 +2510,215 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kApple, {kernel})
 """
 
 
-# aten argmax takes the first maximum, with a later NaN replacing an earlier
-# one. MPSGraph's reduceArgMax tie rule is undocumented, so this graph compares
-# every position against a NaN-aware maximum and reduces the matching
-# coordinates.
-# aten's argmax and argmin name the *first* extremum, and the first NaN if the
-# slice holds one. MPSGraph's `reductionArgMaximumWithTensor:axis:` would be the
-# direct route, but which of two equal extremes it names is undocumented and it
-# has no NaN rule at all -- and the reference has an answer for both.
-#
-# So the index is built by comparison: reduce the values with a NaN-aware
-# extremum, keep the positions that equal it, treat a NaN slice as the position of
-# its first NaN, and reduce those positions with `minimum`. Every position whose
-# candidate set is empty contributes `size(axis)`, which is outside the range of a
-# real index and therefore never wins that last reduction.
-#
-# The construction is identical for both directions apart from three tokens, so it
-# lives in one place: `_arg_extreme_index_body` emits it and both templates paste
-# the result. That is deliberate -- an earlier version of this graph got the NaN
-# rule wrong for `argmax` alone, and a second handwritten copy is how that happens
-# again.
-def _arg_extreme_index_body(reduction: str, extreme: str) -> str:
-    """The C++ that yields the index tensor, for one direction.
+# A direct Metal kernel also works on devices that cannot encode MPSGraph.
+# One threadgroup reduces each output element using the input's actual strides.
+INDEXED_REDUCTION = """\
+namespace {
 
-    `reduction` is the MPSGraph selector that names the extremum and `extreme` the
-    helper supplying the value that a NaN is replaced with -- positive infinity for
-    a maximum, negative for a minimum. Both are C++ tokens, spliced verbatim.
-    """
-    return """        MPSGraphTensor* positions =
-            [graph coordinateAlongAxis:axis
-                            withShape:mps::MpsShapeOf(self_c.sizes())
-                                  name:nil];
-        MPSGraphTensor* nan = [graph isNaNWithTensor:args[0] name:nil];
-        if (positions == nil || nan == nil) {{
-          return nil;
-        }}
-        // MPSGraph gives the coordinates an int32 element type, and the NaN
-        // positions below stay in that width; only the final index is widened.
-        MPSGraphTensor* positions_float =
-            [graph castTensor:positions toType:MPSDataTypeFloat32 name:nil];
-        MPSGraphTensor* minus_one =
-            mps::MpsConstant(graph, -1, at::ScalarType::Float);
-        if (positions_float == nil || minus_one == nil) {{
-          return nil;
-        }}
-        // NaN is replaced by the identity that loses the reduction, so it cannot
-        // become the extremum; the positions of the NaNs are reduced apart.
-        MPSGraphTensor* no_nan = [graph notWithTensor:nan name:nil];
-        MPSGraphTensor* extreme_value = nil;
-        if (no_nan == nil ||
-            !mps::EXTREME(graph, self_c.scalar_type(), &extreme_value)) {{
-          return nil;
-        }}
-        MPSGraphTensor* finite_values =
-            [graph selectWithPredicateTensor:nan
-                        truePredicateTensor:extreme_value
-                       falsePredicateTensor:args[0]
-                                       name:nil];
-        MPSGraphTensor* reduced =
-            [graph REDUCTIONfinite_values axis:axis name:nil];
-        MPSGraphTensor* nan_positions =
-            [graph selectWithPredicateTensor:nan
-                        truePredicateTensor:positions_float
-                       falsePredicateTensor:minus_one
-                                       name:nil];
-        // The *first* NaN, because that is the index the reference names.
-        MPSGraphTensor* has_nan =
-            [graph reductionMinimumWithTensor:nan_positions axis:axis name:nil];
-        MPSGraphTensor* equals =
-            [graph equalWithPrimaryTensor:args[0] secondaryTensor:reduced name:nil];
-        MPSGraphTensor* finite = equals == nil
-            ? nil
-            : [graph logicalANDWithPrimaryTensor:no_nan
-                                 secondaryTensor:equals
-                                            name:nil];
-        // `>=`, not `>`: `has_nan` is itself a candidate, and with `>` a slice
-        // whose only NaN sat at position 0 produced no candidate at all.
-        MPSGraphTensor* selected_nan =
-            [graph greaterThanOrEqualToWithPrimaryTensor:positions_float
-                                        secondaryTensor:has_nan
-                                                   name:nil];
-        MPSGraphTensor* matches =
-            [graph selectWithPredicateTensor:nan
-                        truePredicateTensor:selected_nan
-                       falsePredicateTensor:finite
-                                       name:nil];
-        // A value outside the range of a real index: it loses the `minimum` below
-        // whenever any position did match, and the host-side check after the run
-        // turns a slice that is *all* marker into an error rather than an answer.
-        MPSGraphTensor* no_match =
-            mps::MpsConstant(graph, self_c.size(axis), at::ScalarType::Int);
-        if (matches == nil || no_match == nil) {{
-          return nil;
-        }}
-        MPSGraphTensor* candidates =
-            [graph selectWithPredicateTensor:matches
-                        truePredicateTensor:positions
-                       falsePredicateTensor:no_match
-                                       name:nil];
-        MPSGraphTensor* result =
-            [graph reductionMinimumWithTensor:candidates
-                                         axis:axis
-                                         name:nil];
-        if (result == nil) {{
-          return nil;
-        }}
-        return [graph castTensor:result toType:MPSDataTypeInt64 name:nil];
-""".replace("REDUCTION", reduction).replace("EXTREME", extreme)
+void RunIndexedReduction(
+    const at::Tensor& self,
+    std::optional<int64_t> axis,
+    bool largest,
+    const at::Tensor& indices,
+    const at::Tensor& values = {}) {
+  static const mps::MetalKernel kernel(R"metal(
+#include <metal_stdlib>
+using namespace metal;
 
+struct Candidate {
+  uint key;
+  long index;
+};
 
-# The index half of a single-result reduction. One tensor, so one graph run.
-T_ARG_EXTREME = """\
+uint reduction_key(uint bits, bool largest) {
+  const uint magnitude = bits & 0x7fffffffu;
+  if (magnitude > 0x7f800000u) {
+    return 0xffffffffu;
+  }
+  // Order the original IEEE bits and treat both signs of zero as equal.
+  const uint ordered = magnitude == 0 ? 0x80000000u
+      : ((bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u));
+  return largest ? ordered : ~ordered;
+}
+
+bool precedes(Candidate candidate, Candidate best) {
+  return candidate.key > best.key ||
+      (candidate.key == best.key && candidate.index < best.index);
+}
+
+long strided_offset(long index, constant long* axes, long rank) {
+  long offset = 0;
+  for (long dim = 0; dim < rank; ++dim) {
+    const long size = axes[2 * dim];
+    offset += (index % size) * axes[2 * dim + 1];
+    index /= size;
+  }
+  return offset;
+}
+
+long input_offset(
+    long index, long base, long stride, constant long* axes, long rank) {
+  return stride < 0 ? strided_offset(index, axes, rank) : base + index * stride;
+}
+
+kernel void generated_kernel(
+    device const uint* input [[buffer(0)]],
+    device long* indices [[buffer(1)]],
+    device uint* values [[buffer(2)]],
+    constant long* layout [[buffer(3)]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint3 grid [[threadgroups_per_grid]],
+    uint3 group_size [[threads_per_threadgroup]]) {
+  const long row = long(group.z) * grid.y + group.y;
+  const long width = layout[1];
+  const long stride = layout[2];
+  const bool largest = layout[3] != 0;
+  const long rank = layout[5];
+  constant long* axes = layout + 6;
+  if (row >= layout[0]) {
+    return;
+  }
+  const long base = stride < 0 ? 0 : strided_offset(row, axes, rank);
+  Candidate best{0, width};
+  for (long index = lane; index < width; index += group_size.x) {
+    const uint bits = input[input_offset(index, base, stride, axes, rank)];
+    const Candidate candidate{reduction_key(bits, largest), index};
+    if (precedes(candidate, best)) {
+      best = candidate;
+    }
+  }
+  threadgroup Candidate partial[128];
+  partial[lane] = best;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint hop = group_size.x / 2; hop > 0; hop /= 2) {
+    if (lane < hop && precedes(partial[lane + hop], partial[lane])) {
+      partial[lane] = partial[lane + hop];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (lane == 0) {
+    const long winner = partial[0].index;
+    indices[row] = winner;
+    if (layout[4]) {
+      values[row] = input[input_offset(winner, base, stride, axes, rank)];
+    }
+  }
+}
+)metal");
+
+  const auto rows = static_cast<uint64_t>(indices.numel());
+  const int64_t width = axis ? self.size(*axis) : self.numel();
+  const bool flatten_strides = !axis && !self.is_contiguous();
+  const int64_t stride = axis ? self.stride(*axis) : (flatten_strides ? -1 : 1);
+  // Layout fields precede (size, stride) pairs in logical innermost-first order.
+  // Dropping singleton axes bounds the inline metadata even for high ranks.
+  c10::SmallVector<int64_t, 16> layout{
+      indices.numel(), width, stride, largest, values.defined(), 0};
+  if (axis || flatten_strides) {
+    for (int64_t dim = self.dim() - 1; dim >= 0; --dim) {
+      if (axis == dim || self.size(dim) == 1) {
+        continue;
+      }
+      layout.push_back(self.size(dim));
+      layout.push_back(self.stride(dim));
+      ++layout[5];
+    }
+  }
+  const std::array<mps::MetalArg, 4> args{
+      self, indices, values.defined() ? values : indices, c10::IntArrayRef(layout)};
+  const uint64_t group_width = width >= 128 ? 128 : 32;
+  const uint64_t grid_y = std::min<uint64_t>(rows, 65536);
+  kernel.run(args, {group_width, grid_y, (rows - 1) / grid_y + 1},
+             mps::MetalGrid{group_width, 1, 1});
+}
+
+} // namespace
+
+"""
+
+T_INDEXED_REDUCE = """\
 at::Tensor {kernel}(
     const at::Tensor& self,
     std::optional<int64_t> dim,
     bool keepdim) {{
-  if (!dim.has_value()) {{
-    return at::{at_op}(self.cpu(), dim, keepdim).to(self.device());
-  }}
-  if (!mps::{supports}(self.scalar_type())) {{
-    return at::{at_op}(self.cpu(), dim, keepdim).to(self.device());
-  }}
+  TORCH_CHECK(!self.is_complex(), "{at_op}(): does not support complex input");
+  TORCH_CHECK(self.scalar_type() != at::kBool, "{at_op}(): does not support bool input");
   const int64_t rank = self.dim();
-  const int64_t axis = *dim < 0 ? *dim + rank : *dim;
-  if (rank == 0 || axis < 0 || axis >= rank) {{
-    // The reference answers a scalar and raises for an empty axis. Both stay
-    // on the reference so its own shape and error rules are preserved.
+  if (dim) {{
+    dim = at::maybe_wrap_dim(*dim, rank);
+    at::native::zero_numel_check_dims(self, *dim, "{at_op}()");
+  }} else {{
+    TORCH_CHECK_INDEX(self.numel() != 0,
+        "{at_op}(): Expected reduction dim to be specified for input.numel() == 0.");
+  }}
+  if (rank == 0 && self.scalar_type() != at::kFloat) {{
+    return at::zeros({{}}, self.options().dtype(at::kLong));
+  }}
+  if (rank == 0) {{
+    dim.reset();
+  }}
+  auto out_shape = self.sizes().vec();
+  if (!dim) {{
+    out_shape.assign(keepdim ? rank : 0, 1);
+  }} else if (keepdim) {{
+    out_shape[*dim] = 1;
+  }} else {{
+    out_shape.erase(out_shape.begin() + *dim);
+  }}
+  const auto out = at::empty(out_shape, self.options().dtype(at::kLong));
+  if (out.numel() == 0) {{
+    return out;
+  }}
+  if (self.scalar_type() != at::kFloat) {{
+    TORCH_CHECK(CpuFallbackAllowed(), "{op}: unsupported Metal reduction dtype");
     return at::{at_op}(self.cpu(), dim, keepdim).to(self.device());
   }}
-  if (self.numel() == 0 || self.size(axis) == 0) {{
-    return at::{at_op}(self.cpu(), dim, keepdim).to(self.device());
-  }}
-  at::Tensor self_c = self.contiguous();
-  std::vector<int64_t> out_shape = self_c.sizes().vec();
-  out_shape[axis] = 1;
-  if (!keepdim) {{
-    out_shape.erase(out_shape.begin() + axis);
-  }}
-  at::Tensor selected =
-      at::empty(out_shape, self_c.options().dtype(at::kLong));
-  const bool ran = mps::MpsRunGraph(
-      mps::MpsGraphKey("{op}", axis, keepdim),
-      {{self_c}},
-      selected,
-      ^MPSGraphTensor*(MPSGraph* graph, NSArray<MPSGraphTensor*>* args) {{
-{index_body}      }});
-  if (!ran) {{
-    return at::{at_op}(self.cpu(), dim, keepdim).to(self.device());
-  }}
-  // `size(axis)` is the graph's internal "no position matched" marker, not an
-  // answer the reference ever produces: a real index is in `[0, size(axis))`. If
-  // it reaches the output the candidate set was wrong -- which is what
-  // `argmax([nan, 1, 2])` used to return, as `3`, a value that reads as a valid
-  // index on a longer slice. A CPU round trip would hide the defect as a slow
-  // call; raising names it.
-  TORCH_CHECK(!selected.eq(self_c.size(axis)).any().item<bool>(),
-              "{op}: the MPS graph produced no matching position along dim ",
-              axis, " for at least one element. This is a defect in the graph, "
-              "not in the input; please report it.");
-  return selected;
+  RunIndexedReduction(self, dim, {largest}, out);
+  return out;
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kApple, {kernel})
-""".replace("{index_body}", _arg_extreme_index_body("{reduction}", "{extreme}"))
+"""
 
-# `max.dim` and `min.dim` return a ``(values, indices)`` pair. The indices are the
-# same construction as the single-result forms above, so they come from the same
-# `_arg_extreme_index_body`; the values are one NaN-aware reduction of their own.
-#
-# Two graph runs rather than one, because `MpsRunGraph` returns a single tensor.
-# The second is a plan lookup rather than a second host round-trip: measured on
-# `(1, 16, 512, 512)` along dim 1 the pair comes to about 0.95 ms where the
-# fallback takes 2.54 ms.
-#
-# The value half must propagate NaN -- `reductionMaximumPropagateNaN...` rather
-# than the plain reduction -- because a slice holding a NaN returns NaN as its
-# value and the index of the first NaN, and the two halves have to agree.
-T_ARG_EXTREME_PAIR = """\
+T_INDEXED_REDUCE_PAIR = """\
 ::std::tuple<at::Tensor, at::Tensor> {kernel}(
     const at::Tensor& self,
     int64_t dim,
     bool keepdim) {{
-  const auto fallback = [&]() {{
-    auto host = at::{at_op}(self.cpu(), dim, keepdim);
-    return ::std::tuple<at::Tensor, at::Tensor>(
-        std::get<0>(host).to(self.device()),
-        std::get<1>(host).to(self.device()));
-  }};
-  if (!mps::{supports}(self.scalar_type())) {{
-    return fallback();
-  }}
+  TORCH_CHECK(!self.is_complex(), "{at_op}(): does not support complex input");
   const int64_t rank = self.dim();
-  const int64_t axis = dim < 0 ? dim + rank : dim;
-  if (rank == 0 || axis < 0 || axis >= rank) {{
-    return fallback();
+  const int64_t axis = at::maybe_wrap_dim(dim, rank);
+  at::native::zero_numel_check_dims(self, axis, "{at_op}()");
+  if (rank == 0 && self.scalar_type() != at::kFloat) {{
+    return {{self.clone(), at::zeros({{}}, self.options().dtype(at::kLong))}};
   }}
-  if (self.numel() == 0 || self.size(axis) == 0) {{
-    return fallback();
+  auto out_shape = self.sizes().vec();
+  std::optional<int64_t> reduce_axis;
+  if (rank != 0) {{
+    reduce_axis = axis;
+    if (keepdim) {{
+      out_shape[axis] = 1;
+    }} else {{
+      out_shape.erase(out_shape.begin() + axis);
+    }}
   }}
-  at::Tensor self_c = self.contiguous();
-  std::vector<int64_t> kept_shape = self_c.sizes().vec();
-  kept_shape[axis] = 1;
-  std::vector<int64_t> pair_shape = kept_shape;
-  if (!keepdim) {{
-    pair_shape.erase(pair_shape.begin() + axis);
+  const auto values = at::empty(out_shape, self.options());
+  const auto indices = at::empty(out_shape, self.options().dtype(at::kLong));
+  if (values.numel() == 0) {{
+    return {{values, indices}};
   }}
-  at::Tensor values = at::empty(pair_shape, self_c.options());
-  const bool values_ran = mps::MpsRunGraph(
-      mps::MpsGraphKey("{op}.values", axis, keepdim),
-      {{self_c}},
-      values,
-      ^MPSGraphTensor*(MPSGraph* graph, NSArray<MPSGraphTensor*>* args) {{
-        return [graph {propagating}args[0] axis:axis name:nil];
-      }});
-  if (!values_ran) {{
-    return fallback();
+  if (self.scalar_type() != at::kFloat) {{
+    TORCH_CHECK(CpuFallbackAllowed(), "{op}: unsupported Metal reduction dtype");
+    auto host = at::{at_op}(self.cpu(), dim, keepdim);
+    return {{std::get<0>(host).to(self.device()), std::get<1>(host).to(self.device())}};
   }}
-  at::Tensor selected =
-      at::empty(pair_shape, self_c.options().dtype(at::kLong));
-  const bool indices_ran = mps::MpsRunGraph(
-      mps::MpsGraphKey("{op}.indices", axis, keepdim),
-      {{self_c}},
-      selected,
-      ^MPSGraphTensor*(MPSGraph* graph, NSArray<MPSGraphTensor*>* args) {{
-{index_body}      }});
-  if (!indices_ran) {{
-    return fallback();
-  }}
-  TORCH_CHECK(!selected.eq(self_c.size(axis)).any().item<bool>(),
-              "{op}: the MPS graph produced no matching position along dim ",
-              axis, " for at least one element. This is a defect in the graph, "
-              "not in the input; please report it.");
-  return ::std::tuple<at::Tensor, at::Tensor>(values, selected);
+  RunIndexedReduction(self, reduce_axis, {largest}, indices, values);
+  return {{values, indices}};
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kApple, {kernel})
-""".replace("{index_body}", _arg_extreme_index_body("{reduction}", "{extreme}"))
-
-T_ARGMAX = T_ARG_EXTREME
-T_ARGMIN = T_ARG_EXTREME
-
-
-# Which extremum each direction names, and the value a NaN is replaced with so it
-# loses that reduction. Read by `_arg_extreme_index_body` through the template.
-ARG_EXTREME = {
-    "argmax": ("reductionMaximumWithTensor:", "MpsPositiveInfinity"),
-    "argmin": ("reductionMinimumWithTensor:", "MpsNegativeInfinity"),
-    "max.dim": ("reductionMaximumWithTensor:", "MpsPositiveInfinity"),
-    "min.dim": ("reductionMinimumWithTensor:", "MpsNegativeInfinity"),
-}
+"""
 
 
 # aten's triangular solve computes X for AX = B (left=true) or XA = B
@@ -3129,6 +3171,19 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Scalar& other) {{
   at::Tensor out = at::empty(self_c.sizes(), self_c.options());
   if (out.numel() == 0) {{
     return out;
+  }}
+  if (self_c.scalar_type() == at::kFloat && other.equal(2.0)) {{
+    // Stock MPS feeds the exponent at execution time. A constant exponent is
+    // lowered to a multiply and can change the rounding of normalization.
+    auto exponent = at::empty({{1}}, self_c.options());
+    if (mps::MpsInitializeFloatScalar(exponent, other.toFloat()) &&
+        mps::MpsRunGraph(
+            mps::MpsGraphKey("{op}.runtime_exponent"), {{self_c, exponent}}, out,
+            ^MPSGraphTensor*(MPSGraph* graph, NSArray<MPSGraphTensor*>* args) {{
+              return [graph powerWithPrimaryTensor:args[0] secondaryTensor:args[1] name:nil];
+            }})) {{
+      return out;
+    }}
   }}
   const bool ran = mps::MpsRunGraph(
       mps::MpsGraphKey("{op}"{key_parts}),
@@ -3886,7 +3941,7 @@ at::Tensor {kernel}(const at::Tensor& self) {{
   at::Tensor out = at::empty(self_c.sizes(), self_c.options());
   if (out.numel() == 0) {{
     return out;
-  }}
+  }}{metal_unary}
   const bool ran = mps::MpsRunGraph(
       mps::MpsGraphKey("{op}"{key_parts}),
       {{self_c}},
@@ -5263,10 +5318,6 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kApple, {kernel})
 
 T_METADATA_VIEW = """\
 at::Tensor {kernel}({args}) {{
-  ::torch_fl_mps::DrainAll();
-  // MpsRunGraph hands an operand's storage without an allocation record for
-  // asynchronous graph work. Finish queued work before the returned view can
-  // release the last owner of an operand such as an expanded weight.
   return at::native::flagos::{helper}({call_args});
 }}
 
@@ -5838,12 +5889,9 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kApple, {kernel})
 
 # aten's `index.Tensor` receives a list in which every unindexed axis is a full
 # slice. Integer tensors broadcast together into the advanced-index block, and
-# reduced axes are then separated from the retained axes. The checkpoint's
-# coordinates are small, so their values and the result layout are checked by
-# the CPU reference before the graph runs. The host then builds one dense
-# row-major source address per result element. MpsGatherIndex reads the source
-# values at those addresses in an MPSGraph gather; source values are not read on
-# the host.
+# reduced axes are then separated from the retained axes. The host resolves
+# broadcasting and bounds for the integer coordinates and builds row-major
+# addresses for a flattened MPSGraph gather.
 #
 # The addresses also handle negative coordinates. A boolean mask, scalar tensor
 # coordinate, unsupported source width, empty result or metadata failure
@@ -5853,91 +5901,49 @@ T_INDEX = """\
 at::Tensor {kernel}(
     const at::Tensor& self,
     const c10::List<std::optional<at::Tensor>>& indices) {{
-  c10::List<std::optional<at::Tensor>> host_indices;
-  host_indices.reserve(indices.size());
-  for (const std::optional<at::Tensor>& entry : indices) {{
-    host_indices.push_back(
-        entry.has_value() && entry->defined()
-            ? std::optional<at::Tensor>(entry->cpu())
-            : std::nullopt);
-  }}
-  const at::Tensor host_self = self.is_cpu() ? self : self.cpu();
-  const at::Tensor selected = at::index(host_self, host_indices);
-  if (selected.numel() == 0) {{
-    return selected.to(self.device());
+  MPSDataType source_dtype;
+  if (self.layout() != at::kStrided ||
+      !mps::MpsDataTypeOf(self.scalar_type(), &source_dtype) ||
+      self.numel() == 0 ||
+      self.numel() > std::numeric_limits<int32_t>::max() ||
+      indices.size() > static_cast<size_t>(self.dim())) {{
+    return mps::MpsIndexOnHost(self, indices);
   }}
   std::vector<at::Tensor> index_tensors;
-  for (const std::optional<at::Tensor>& entry : indices) {{
-    if (entry.has_value() && entry->defined()) {{
-      // Boolean masks and scalar coordinates have their own indexing rules;
-      // the checked reference above answers both.
-      if (entry->scalar_type() == at::kBool || entry->dim() == 0) {{
-        return selected.to(self.device());
-      }}
-      index_tensors.push_back(entry->to(at::kLong).cpu().reshape(-1));
-    }}
-  }}
-  std::vector<int64_t> block_shape;
-  for (const at::Tensor& index : index_tensors) {{
-    const std::vector<int64_t> sizes = index.sizes().vec();
-    try {{
-      block_shape = block_shape.empty()
-          ? sizes : at::infer_size(block_shape, sizes);
-    }} catch (const std::exception&) {{
-      return selected.to(self.device());
-    }}
-  }}
-  int64_t block_count = 1;
-  for (const int64_t extent : block_shape) {{
-    block_count *= extent;
-  }}
-  if (block_count == 0) {{
-    return selected.to(self.device());
-  }}
-  const std::vector<int64_t> out_shape = selected.sizes().vec();
-  const int64_t block_rank = static_cast<int64_t>(block_shape.size());
   std::vector<int64_t> index_axes;
-  std::vector<int64_t> retained_axes;
+  std::vector<int64_t> retained_axes, retained_shape;
+  std::vector<int64_t> block_shape;
   for (int64_t axis = 0; axis < self.dim(); ++axis) {{
-    if (axis < static_cast<int64_t>(indices.size()) &&
-        indices.get(axis).has_value() &&
-        indices.get(axis)->defined()) {{
-      index_axes.push_back(axis);
-    }} else {{
+    std::optional<at::Tensor> entry =
+        axis < static_cast<int64_t>(indices.size()) ? indices.get(axis) : std::nullopt;
+    if (!entry || !entry->defined()) {{
       retained_axes.push_back(axis);
+      retained_shape.push_back(self.size(axis));
+      continue;
     }}
-  }}
-  std::vector<int64_t> retained_shape;
-  for (const int64_t axis : retained_axes) {{
-    if (self.size(axis) == 0) {{
-      return selected.to(self.device());
+    if ((entry->scalar_type() != at::kLong && entry->scalar_type() != at::kInt) ||
+        entry->dim() == 0 ||
+        (!entry->is_cpu() && entry->device() != self.device())) {{
+      return mps::MpsIndexOnHost(self, indices);
     }}
-    retained_shape.push_back(self.size(axis));
+    block_shape = block_shape.empty()
+        ? entry->sizes().vec() : at::infer_size(block_shape, entry->sizes());
+    index_axes.push_back(axis);
+    index_tensors.push_back(entry->cpu().to(at::kLong));
   }}
-  int64_t retained_count = 1;
-  for (const int64_t extent : retained_shape) {{
-    retained_count *= extent;
+  if (index_axes.empty()) {{
+    return mps::MpsIndexOnHost(self, indices);
   }}
-  // Contiguous indices insert the block where its first axis was; a separated
-  // block moves to the front. The first block extent starts at that offset and
-  // advances through all block extents; every other result axis is retained.
-  const bool adjacent = index_axes.size() == 1 ||
+  // A separated advanced-index block moves to the front of the result.
+  const bool adjacent =
       index_axes.back() - index_axes.front() + 1 ==
       static_cast<int64_t>(index_axes.size());
-  int64_t block_offset = 0;
-  if (adjacent) {{
-    for (const int64_t axis : retained_axes) {{
-      if (axis < index_axes.front()) {{
-        ++block_offset;
-      }}
-    }}
-  }}
-  const int64_t output_count = block_count * retained_count;
-  std::vector<int64_t> block_strides(static_cast<size_t>(block_rank), 1);
-  for (int64_t d = block_rank - 2; d >= 0; --d) {{
-    block_strides[static_cast<size_t>(d)] =
-        block_strides[static_cast<size_t>(d + 1)] *
-        block_shape[static_cast<size_t>(d + 1)];
+  const int64_t block_offset = adjacent ? index_axes.front() : 0;
+  std::vector<int64_t> out_shape = retained_shape;
+  out_shape.insert(out_shape.begin() + block_offset, block_shape.begin(), block_shape.end());
+  at::Tensor out = at::empty(out_shape, self.options());
+  if (out.numel() == 0) {{
+    return mps::MpsIndexOnHost(self, indices);
   }}
   std::vector<int64_t> source_strides(
       static_cast<size_t>(self.dim()), 1);
@@ -5946,71 +5952,42 @@ at::Tensor {kernel}(
         source_strides[static_cast<size_t>(axis + 1)] *
         self.size(axis + 1);
   }}
-  std::vector<int64_t> address_data(
-      static_cast<size_t>(output_count), 0);
-  for (int64_t position = 0; position < output_count; ++position) {{
-    std::vector<int64_t> block_coordinates(static_cast<size_t>(block_rank), 0);
-    std::vector<int64_t> retained_coordinates(retained_axes.size(), 0);
-    int64_t remaining = position;
-    for (int64_t d = static_cast<int64_t>(out_shape.size()) - 1;
-         d >= 0; --d) {{
-      const int64_t digit = remaining % out_shape[static_cast<size_t>(d)];
-      remaining /= out_shape[static_cast<size_t>(d)];
-      if (adjacent && d >= block_offset &&
-          d < block_offset + block_rank) {{
-        block_coordinates[static_cast<size_t>(d - block_offset)] = digit;
-      }} else {{
-        const int64_t retained =
-            block_rank > 0 && d > block_offset + block_rank - 1
-                ? d - block_rank
-                : d;
-        retained_coordinates[static_cast<size_t>(retained)] = digit;
-      }}
-    }}
-    int64_t address = 0;
-    int64_t retained_slot = 0;
-    int64_t index_slot = 0;
-    for (int64_t axis = 0; axis < self.dim(); ++axis) {{
-      if (std::find(index_axes.begin(), index_axes.end(), axis) ==
-          index_axes.end()) {{
-        address += retained_coordinates[static_cast<size_t>(retained_slot++)] *
-            source_strides[static_cast<size_t>(axis)];
-        continue;
-      }}
-      int64_t flat = 0;
-      for (int64_t d = 0; d < block_rank; ++d) {{
-        flat += block_coordinates[static_cast<size_t>(d)] *
-            (d + 1 == block_rank
-                 ? 1
-                 : block_strides[static_cast<size_t>(d)]);
-      }}
-      const int64_t index_count =
-          index_tensors[static_cast<size_t>(index_slot)].numel();
-      int64_t value = index_tensors[static_cast<size_t>(index_slot)]
-          [block_count == index_count ? flat : flat % index_count]
-              .item<int64_t>();
-      if (value < 0) {{
-        value += self.size(axis);
-      }}
-      address += value * source_strides[static_cast<size_t>(axis)];
-      ++index_slot;
-    }}
-    address_data[static_cast<size_t>(position)] = address;
+  int64_t block_count = 1;
+  for (int64_t extent : block_shape) {{
+    block_count *= extent;
   }}
-  at::Tensor out = at::empty(out_shape, self.options());
-  at::Tensor addresses =
-      at::tensor(address_data,
-                 at::TensorOptions().dtype(at::kInt).device(self.device()));
-  std::vector<int64_t> storage_shape = self.sizes().vec();
-  if (adjacent) {{
-    storage_shape[static_cast<size_t>(index_axes.front())] = block_count;
-  }} else {{
-    storage_shape[static_cast<size_t>(index_axes.front())] = block_count;
-    storage_shape.erase(storage_shape.begin() + index_axes.front() + 1,
-                        storage_shape.begin() + index_axes.back() + 1);
+  std::vector<int64_t> indexed_offsets(static_cast<size_t>(block_count), 0);
+  for (size_t i = 0; i < index_axes.size(); ++i) {{
+    const int64_t axis = index_axes[i];
+    const int64_t extent = self.size(axis);
+    const at::Tensor broadcast = index_tensors[i].expand(block_shape).contiguous();
+    const auto* coordinates = broadcast.const_data_ptr<int64_t>();
+    for (int64_t j = 0; j < block_count; ++j) {{
+      const int64_t value = coordinates[j];
+      TORCH_CHECK_INDEX(value >= -extent && value < extent, "index ", value,
+                        " is out of bounds for dimension ", axis, " with size ", extent);
+      indexed_offsets[j] += (value < 0 ? value + extent : value) * source_strides[axis];
+    }}
   }}
-  if (!mps::MpsGatherIndex(out, self, addresses, storage_shape)) {{
-    return selected.to(self.device());
+  int64_t trailing = 1;
+  for (size_t i = static_cast<size_t>(block_offset); i < retained_shape.size(); ++i) {{
+    trailing *= retained_shape[i];
+  }}
+  std::vector<int32_t> address_data(static_cast<size_t>(out.numel()));
+  for (int64_t position = 0; position < out.numel(); ++position) {{
+    const int64_t block_position = position / trailing % block_count;
+    int64_t retained = position / trailing / block_count * trailing + position % trailing;
+    int64_t address = indexed_offsets[block_position];
+    for (auto axis = retained_axes.rbegin(); axis != retained_axes.rend(); ++axis) {{
+      const int64_t extent = self.size(*axis);
+      address += (retained % extent) * source_strides[*axis];
+      retained /= extent;
+    }}
+    address_data[position] = static_cast<int32_t>(address);
+  }}
+  at::Tensor addresses = at::tensor(address_data, self.options().dtype(at::kInt));
+  if (!mps::MpsGatherIndex(out, self, addresses)) {{
+    return mps::MpsIndexOnHost(self, indices);
   }}
   return out;
 }}
@@ -6560,9 +6537,8 @@ CATEGORIES = {
     "all_dims": T_ALL_DIMS,
     "triu": T_TRIU,
     "tril": T_TRIL,
-    "argmax": T_ARGMAX,
-    "argmin": T_ARGMIN,
-    "argmax_pair": T_ARG_EXTREME_PAIR,
+    "indexed_reduce": T_INDEXED_REDUCE,
+    "indexed_reduce_pair": T_INDEXED_REDUCE_PAIR,
     "SOLVE_TRIANGULAR": T_SOLVE_TRIANGULAR,
     "index": T_INDEX,
     "cumsum": T_CUMSUM,
@@ -6630,7 +6606,7 @@ FILE_HEADER = """\
 //
 // @generated by scripts/codegen/codegen_mps.py -- DO NOT EDIT.
 //
-// MPSGraph kernels for the Apple Metal backend. Each kernel gates on dtype and
+// Generated kernels for the Apple Metal backend. A graph kernel gates on dtype and
 // hands one graph to mps::MpsRunGraph, which describes the aten tensors to
 // MPSGraph against the runtime's shared MTLBuffers, schedules the graph on the
 // current flagos stream's command queue and returns the output it allocated; a
@@ -6650,16 +6626,23 @@ FILE_HEADER = """\
 // This file is Objective-C++ and builds without ARC, like the Metal runtime.
 
 #include "../../../generated/ops.h"
+#include "../../../fallback.h"
 #include "../../../strided_ops.h"
 #include <ATen/ExpandUtils.h>
 #include <ATen/TensorIndexing.h>
 #include <ATen/core/Tensor.h>
+#include <ATen/native/ReduceOpsUtils.h>
 #include <ATen/ops/_softmax.h>
 #include <ATen/ops/abs.h>
 #include <ATen/ops/add.h>
 #include <ATen/ops/bmm.h>
 #include <ATen/ops/cat.h>
 #include <ATen/ops/cumsum.h>
+#include <ATen/MemoryOverlap.h>
+#include <ATen/native/CPUFallback.h>
+#include <ATen/native/Resize.h>
+#include <ATen/ops/addcdiv_ops.h>
+#include <ATen/ops/addcmul_ops.h>
 #include <ATen/ops/convolution.h>
 #include <ATen/ops/cos.h>
 #include <ATen/ops/div.h>
@@ -6670,6 +6653,7 @@ FILE_HEADER = """\
 #include <ATen/ops/gelu.h>
 #include <ATen/ops/index_select.h>
 #include <ATen/ops/le.h>
+#include <ATen/ops/lerp_ops.h>
 #include <ATen/ops/masked_fill.h>
 #include <ATen/ops/mean.h>
 #include <ATen/ops/mm.h>
@@ -6688,12 +6672,18 @@ FILE_HEADER = """\
 #include <ATen/ops/sum.h>
 #include <ATen/ops/take.h>
 #include <ATen/ops/where.h>
+#include <ATen/ops/zeros.h>
 #include <c10/core/ScalarType.h>
+#include <c10/util/SmallVector.h>
+#include <algorithm>
+#include <array>
 #include <exception>
+#include <limits>
 #include <optional>
 #include <string_view>
 #include <vector>
 #include "../mps_common.h"
+#include "../mps_copy.h"
 #include "../metal.h"
 #include "runtime/accelerator/apple/mps_runtime.h"
 
@@ -6708,12 +6698,60 @@ FILE_FOOTER = "\
 } // namespace at::native::flagos\
 "
 
+COPY_KERNELS = """\
+at::Tensor mps::CastFloatTensor(const at::Tensor& input, at::ScalarType dtype) {
+  const auto source = input.scalar_type();
+  if (!((source == at::kFloat && dtype == at::kBFloat16) ||
+        (source == at::kBFloat16 && dtype == at::kFloat))) {
+    return {};
+  }
+  const auto count = static_cast<uint64_t>(input.numel());
+  if (count > std::numeric_limits<uint32_t>::max()) {
+    return {};
+  }
+  at::Tensor out = at::empty(input.sizes(), input.options().dtype(dtype));
+  if (count == 0) {
+    return out;
+  }
+  // MPSGraph's cast flushes subnormals. Integer loads and stores preserve
+  // signed zero and subnormal bits and match ATen's round-to-nearest-even.
+  if (source == at::kFloat) {
+    static const MetalKernel narrow(R"METAL(
+      #include <metal_stdlib>
+      using namespace metal;
+      kernel void generated_kernel(device ushort* out [[buffer(0)]],
+                                   device const uint* in [[buffer(1)]],
+                                   uint i [[thread_position_in_grid]]) {
+        const uint bits = in[i];
+        const bool nan = (bits & 0x7fffffffu) > 0x7f800000u;
+        const uint bias = 0x7fffu + ((bits >> 16) & 1u);
+        out[i] = nan ? ushort(0x7fc0u) : ushort((bits + bias) >> 16);
+      }
+    )METAL");
+    narrow.run({out, input}, {count, 1, 1}, std::nullopt);
+  } else {
+    static const MetalKernel widen(R"METAL(
+      #include <metal_stdlib>
+      using namespace metal;
+      kernel void generated_kernel(device uint* out [[buffer(0)]],
+                                   device const ushort* in [[buffer(1)]],
+                                   uint i [[thread_position_in_grid]]) {
+        out[i] = uint(in[i]) << 16;
+      }
+    )METAL");
+    widen.run({out, input}, {count, 1, 1}, std::nullopt);
+  }
+  return out;
+}
+
+"""
+
 INC_HEADER = """\
 // Copyright (c) 2026, BAAI. All rights reserved.
 //
 // @generated by scripts/codegen/codegen_mps.py -- DO NOT EDIT.
 //
-// m.impl() lines for the ops that have an MPSGraph kernel. Included by
+// m.impl() lines for the ops that have a Metal kernel. Included by
 // register.cc inside TORCH_LIBRARY_IMPL(aten, PrivateUse1) when USE_MPS is set,
 // in place of the full generated/register.inc list: an op registered on
 // PrivateUse1 without a kernel behind it fails the dispatcher's
@@ -6790,10 +6828,11 @@ def render():
                 alpha_param=alpha_param,
                 alpha_arg=alpha_arg,
                 alpha_operand=alpha_operand,
+                scalar_tensor_dispatch=(
+                    T_MUL_SCALAR_TENSOR_DISPATCH if op == "mul.Tensor" else ""
+                ),
                 finish=FINISH.get(op, ""),
-                propagating=CALLS[op] or "",
-                reduction=ARG_EXTREME.get(op, ARG_EXTREME["argmax"])[0],
-                extreme=ARG_EXTREME.get(op, ARG_EXTREME["argmax"])[1],
+                largest="true" if op in ("argmax", "max.dim") else "false",
                 key_parts=KEY_PARTS[op],
                 op=op,
                 # The rank digit the conv body puts in the selector name. `dim`
@@ -6831,6 +6870,80 @@ def render():
         )
         covered.append((op, category))
 
+    for op, functional in OPTIMIZER_BINARY_OUT.items():
+        if op not in wrappers:
+            raise SystemExit(f"error: {op} has no generated wrapper")
+        fn, disp = schema_to_cpp_name(op)
+        alpha_param, alpha_arg, _ = ALPHA.get(functional, ("", "", "1"))
+        bodies.append(
+            T_BINARY_OUT.format(
+                kernel=fn[:-2] + "KernelMps",
+                fn=fn,
+                disp=disp,
+                op=op,
+                at_op=AT_OP[functional],
+                alpha_param=alpha_param,
+                alpha_arg=alpha_arg,
+                reverse_scalar=(
+                    "true"
+                    if functional == "mul.Tensor"
+                    else "!alpha.isComplex() && alpha.toDouble() == 1.0"
+                    if functional == "add.Tensor"
+                    else "false"
+                ),
+            )
+        )
+        covered.append((op, "binary_out"))
+
+    for op, (factor, operands, combine) in OPTIMIZER_POINTWISE_OUT.items():
+        if op not in wrappers:
+            raise SystemExit(f"error: {op} has no generated wrapper")
+        fn, disp = schema_to_cpp_name(op)
+        with local.parametrize(
+            use_const_ref_for_mutable_tensors=False,
+            use_ilistref_for_tensor_lists=False,
+        ):
+            _, result, args = unified_sig(native_functions[op])
+        bodies.append(
+            T_OPTIMIZER_POINTWISE_OUT.format(
+                result=result,
+                args=args_decl(args),
+                call_args=call_args(args),
+                kernel=fn[:-2] + "KernelMps",
+                fn=fn,
+                disp=disp,
+                aten_op=op.replace(".", "_"),
+                factor=factor,
+                operands=", ".join(operands),
+                run=(
+                    T_OPTIMIZER_POINTWISE_GRAPH.format(
+                        op=op,
+                        operands=", ".join(operands),
+                        combine=combine,
+                        metal_term="div_true" if combine == "division" else "mul",
+                    )
+                    if combine is not None
+                    else 'mps::RunMetalBinaryAlpha(result, self, end, weight, "lerp")'
+                ),
+                zero_value=(
+                    "  if (value.equal(0.0)) {\n"
+                    "    at::native::resize_output(out, self.sizes());\n"
+                    "    return out.copy_(self);\n"
+                    "  }\n"
+                    if factor == "value"
+                    else ""
+                ),
+                bf16_fast_path=(
+                    T_OPTIMIZER_POINTWISE_BF16.format(
+                        symbol="/" if combine == "division" else "*"
+                    )
+                    if combine is not None
+                    else ""
+                ),
+            )
+        )
+        covered.append((op, "optimizer_pointwise_out"))
+
     for op, helper in METADATA_VIEW_OPS.items():
         wrapper = wrappers.get(op)
         if wrapper is None:
@@ -6861,7 +6974,11 @@ def render():
         covered.append((op, "metadata_view"))
 
     return (
-        FILE_HEADER + "\n\n".join(bodies) + FILE_FOOTER,
+        FILE_HEADER
+        + INDEXED_REDUCTION
+        + COPY_KERNELS
+        + "\n\n".join(bodies)
+        + FILE_FOOTER,
         INC_HEADER
         + "".join(f'  m.impl("{op}", {wrappers[op]});\n' for op, _ in sorted(covered)),
         covered,
