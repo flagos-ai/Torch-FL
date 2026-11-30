@@ -553,8 +553,12 @@ py::object IValueToPython(const c10::IValue& val, const char* func_name) {
     auto list = val.toOptionalTensorList();
     py::list t;
     for (size_t j = 0; j < list.size(); ++j) {
-      const auto index = list.get(j);
-      t.append(index && index->defined() ? TensorToPython(*index) : py::none());
+      const auto tensor = list.get(j);
+      if (tensor && tensor->defined()) {
+        t.append(TensorToPython(*tensor));
+      } else {
+        t.append(py::none());
+      }
     }
     return std::move(t);
   }
