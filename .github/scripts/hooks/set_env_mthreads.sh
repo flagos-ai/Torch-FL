@@ -342,11 +342,8 @@ FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
 FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-mthreads/simple}"
 install_flag_gems
 
-# The published FlagCX RC wheel requires MUSA 5.2. Current CI still uses the
-# working MUSA 5.1 image: its runner reported driver 3.3.5-server, while the
-# 5.2 base image requires 5.2.0-server and took over an hour to pull. Keep the
-# wheel path ready for an explicit image/driver upgrade rather than loading a
-# binary against the wrong toolkit in this job.
+# The published FlagCX wheel targets MUSA 5.2. Keep FlagCX opt-in for the
+# collective builds that exercise it.
 if [[ "${TORCH_FL_MUSA_FLAGCX_WHEEL:-0}" == "1" ]]; then
   FLAGCX_VERSION="${TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_musa}"
   pip_retry --no-deps --only-binary=:all: --index-url "$FLAGGEMS_INDEX_URL" \
