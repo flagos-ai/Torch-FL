@@ -15,6 +15,8 @@ namespace at::native::flagos {
 // before invoking the original FlagGems implementation.
 bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst);
 
+at::Tensor TryGemsStridedCat(const at::ITensorListRef& tensors, int64_t dim);
+
 at::Tensor _copy_from(
     const at::Tensor& self,
     const at::Tensor& dst,
@@ -38,6 +40,9 @@ void BlockingMemcpy(
     size_t nbytes,
     MemcpyKind kind,
     const at::Tensor& on_device);
+
+// Copy matching dense layouts on the same accelerator device.
+void CopySameDevice(const at::Tensor& src, const at::Tensor& dst);
 
 at::Scalar _local_scalar_dense(const at::Tensor& self);
 
