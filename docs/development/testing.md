@@ -442,9 +442,11 @@ modules no test imports. Preparation resolves that directory through distributio
 metadata without importing the accelerator. The collector starts before initial
 conftest/test-module imports and writes a unique coverage.py data file for each
 top-level pytest invocation, including DCU's per-file runs. Fixture-launched
-sample subprocesses do not inherit activation. Collection measures Python in
-the selected installed package. C/C++ extensions, external dependencies and
-device kernels require their own measurements.
+sample subprocesses do not inherit activation. The NVIDIA host-program tests
+explicitly collect their Host Compiler worker against the ordinary wheel,
+including the worker's exit status. Collection measures Python in the selected
+installed package. C/C++ extensions, external dependencies and device kernels
+require their own measurements.
 
 The NVIDIA pilot collects the eager operator regression and the common
 regression's explicitly instrumented native-host children against the verified
@@ -464,8 +466,9 @@ Host compiler, runtime and Fast Launch unit tests write their report under
 loader checks, device artifact integrity, vendor LibTorch overlays and NCCL
 extension build configuration.
 
-The Codegen job measures its native host semantics tests as they run on CPU
-PyTorch. In main CI and FlagCICD L2 runs, NVIDIA downloads the Codegen artifact
+The Codegen job measures its Native Host semantics and vendor precision
+contract tests as they run on CPU PyTorch. In main CI and FlagCICD L2 runs,
+NVIDIA downloads the Codegen artifact
 from the current run. Its repository, source commit, run ID and run attempt must
 match. The merger compares the Codegen source hashes to the installed wheel
 and applies the same executable-line deduplication. Each verified input

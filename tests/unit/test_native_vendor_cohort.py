@@ -4,7 +4,10 @@
 """Published vendor assets must be identified without importing torch_fl."""
 
 import importlib.util
+import json
 from pathlib import Path
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -212,3 +215,100 @@ def test_hcu_published_source_selection_is_explicit_and_dtype_scoped():
     assert row["op"] == "aten::mul.Tensor"
     assert row["dtypes"] == ["Float", "BFloat16"]
     assert row["module"] == "flag_gems.runtime.backend._sunrise.ops.mul"
+
+
+@pytest.mark.parametrize("rpath_present", [True, False])
+def test_nvidia_vendor_manifest_requires_a_relocatable_binary(
+    published, tmp_path, monkeypatch, rpath_present
+):
+    torch = pytest.importorskip("torch")
+    from torch.utils import cpp_extension
+
+    monkeypatch.setitem(sys.modules, "vendor_cohort", cohort)
+    spec = importlib.util.spec_from_file_location(
+        "_nvidia_vendor_build_test", ROOT / "torch_fl/native_host/vendor_build.py"
+    )
+    vendor_build = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, vendor_build)
+    spec.loader.exec_module(vendor_build)
+
+    library, policy, _ = published
+    monkeypatch.setenv("_TORCH_FL_BUILDING_NATIVE_HOST", "1")
+    cuda_home = tmp_path / "cuda"
+    monkeypatch.setenv("CUDA_HOME", str(cuda_home))
+    cublas = tmp_path / "nvidia/cublas/lib/libcublas.so.13"
+    cublas.parent.mkdir(parents=True)
+    cublas.write_bytes(b"vendor cuBLAS")
+    expected_catalog = [{"entry": "nvidia.example"}]
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_fl",
+        SimpleNamespace(
+            _build_config=SimpleNamespace(ACCELERATOR="nvidia", KERNELS=("flaggems",))
+        ),
+    )
+    monkeypatch.setattr(
+        torch.ops.flagos,
+        "native_vendor_catalog",
+        lambda vendor: json.dumps(expected_catalog),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        vendor_build.importlib.metadata, "version", lambda _: policy["flag_gems"]
+    )
+    # Match the pinned public CPU cohort even when the unit suite is run under
+    # the developer's separately installed CUDA-enabled torch.
+    monkeypatch.setattr(
+        torch, "__version__", policy["vendor_torch"].split("+")[0] + "+cpu"
+    )
+    monkeypatch.setattr(torch.version, "cuda", None)
+    monkeypatch.setattr(
+        torch.version,
+        "git_version",
+        policy.get("cpu_torch_git_version", policy["torch_git_version"]),
+    )
+
+    def binary_tool(command, *, text):
+        assert text
+        if command[0] == "nm":
+            return "at::native::DispatchStub<void*>::AVX2\n"
+        if command[0] == "readelf":
+            return "$ORIGIN/../../lib" if rpath_present else "/build/concrete/path"
+        assert command[-4:] == ["--check", "--print-catalog", "--vendor", "nvidia"]
+        return json.dumps(expected_catalog)
+
+    monkeypatch.setattr(vendor_build.subprocess, "check_output", binary_tool)
+    extension = tmp_path / "compiler-output.so"
+    extension.write_bytes(b"built nvidia extension")
+    requests = []
+
+    def compile_extension(**request):
+        requests.append(request)
+        return SimpleNamespace(
+            __file__=str(extension), libraries=lambda: {"cublas": cublas}
+        )
+
+    monkeypatch.setattr(cpp_extension, "load", compile_extension)
+    output = tmp_path / "wheel"
+    manifest_path = output / "torch_fl/native_host/_generated/vendor_manifest.json"
+    manifest_path.parent.mkdir(parents=True)
+    if not rpath_present:
+        with pytest.raises(RuntimeError, match="relocatable library path"):
+            vendor_build.build(ROOT, output, tmp_path / "build", library)
+        assert not manifest_path.exists()
+        return
+
+    vendor_build.build(ROOT, output, tmp_path / "build", library)
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["vendor"] == "nvidia"
+    assert manifest["catalog"] == expected_catalog
+    assert manifest["cpu_dispatch_definitions"] == ["HAVE_AVX2_CPU_DEFINITION"]
+    assert manifest["artifacts"]["native_host/_generated/_vendor.so"] == cohort.digest(
+        extension
+    )
+    assert manifest["numerical_libraries"] == {"cublas": cohort.digest(cublas)}
+    (request,) = requests
+    assert request["with_cuda"] is False
+    assert str(cuda_home / "include") in request["extra_include_paths"]
+    assert str(cublas) in request["extra_ldflags"]
+    assert "-DHAVE_AVX2_CPU_DEFINITION" in request["extra_cflags"]

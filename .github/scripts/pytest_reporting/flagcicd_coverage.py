@@ -18,6 +18,7 @@ from contextlib import contextmanager
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -29,10 +30,41 @@ NATIVE_HOST_COVERAGE_DIR = "FLAGCICD_NATIVE_HOST_COVERAGE_DIR"
 
 
 class CoverageSession:
-    def __init__(self, collector, marker):
+    def __init__(self, collector, marker, package):
         self.collector = collector
         self.marker = marker
+        self.package = package
         self.saved = False
+
+    def run_host_compiler_worker(self, command, **kwargs):
+        """Trace the explicit worker from the NVIDIA host-program tests."""
+        if command[1:3] != ["-m", "torch_fl.host_compiler.worker"]:
+            return subprocess.run(command, **kwargs)
+        try:
+            marker = coverage_marker(self.marker.parent, "NVIDIA Host Compiler worker")
+        except OSError as error:
+            print(f"::warning::Cannot record worker coverage: {error}", file=sys.stderr)
+            return subprocess.run(command, **kwargs)
+        result = subprocess.run(
+            [
+                command[0],
+                "-m",
+                "coverage",
+                "run",
+                "--rcfile=/dev/null",
+                f"--data-file={marker.with_suffix('.data')}",
+                f"--source={self.package}",
+                *command[1:],
+            ],
+            **kwargs,
+        )
+        try:
+            record_exitcode(marker, result.returncode)
+        except OSError as error:
+            print(
+                f"::warning::Cannot finalize worker coverage: {error}", file=sys.stderr
+            )
+        return result
 
     def save(self, exitstatus=None):
         if self.saved:
@@ -42,9 +74,7 @@ class CoverageSession:
             self.collector.stop()
             self.collector.save()
             if exitstatus is not None:
-                self.marker.with_suffix(".complete").write_text(
-                    json.dumps({"exitcode": int(exitstatus)}), encoding="utf-8"
-                )
+                record_exitcode(self.marker, exitstatus)
         except Exception as error:
             # Metrics are best effort; preserve pytest's original verdict.
             print(f"::warning::Cannot save Python coverage: {error}", file=sys.stderr)
@@ -57,9 +87,20 @@ class CoverageSession:
         self.save()
 
 
-def start_coverage(directory, package, group):
+def coverage_marker(directory, group):
     marker = directory / f"coverage-{uuid.uuid4().hex}.pending"
     marker.write_text(json.dumps({"group": group}), encoding="utf-8")
+    return marker
+
+
+def record_exitcode(marker, exitstatus):
+    marker.with_suffix(".complete").write_text(
+        json.dumps({"exitcode": int(exitstatus)}), encoding="utf-8"
+    )
+
+
+def start_coverage(directory, package, group):
+    marker = coverage_marker(directory, group)
     import coverage
 
     collector = coverage.Coverage(
@@ -69,7 +110,7 @@ def start_coverage(directory, package, group):
         branch=False,
     )
     collector.start()
-    return CoverageSession(collector, marker)
+    return CoverageSession(collector, marker, package)
 
 
 def native_host_directory(directory, ordinary_package):

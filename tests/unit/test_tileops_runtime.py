@@ -23,6 +23,7 @@ import torch
 from torch_fl.tileops import runtime
 
 _real_configure_device = runtime.configure_device
+_real_import_tileops = runtime.import_tileops
 
 
 def test_keyword_only_reduction_fallback_preserves_schema():
@@ -755,3 +756,87 @@ def test_warmup_counts_only_successfully_built_workloads(monkeypatch):
 
     assert runtime.warmup(names[:-1]) == 2
     assert attempted == ["success", "failure", "after_failure"]
+
+
+def test_provider_load_patches_only_the_old_frontend_cache(monkeypatch):
+    provider = types.ModuleType("test_tileops_provider")
+    frontend = types.ModuleType("tilelang.cache")
+    frontend.load_frontend_cached = lambda: "stale"
+    frontend.store_frontend_cache = lambda: "stored"
+    frontend.load_kernel = lambda: "kernel cache"
+    monkeypatch.setitem(sys.modules, provider.__name__, provider)
+    monkeypatch.setitem(sys.modules, frontend.__name__, frontend)
+    monkeypatch.setitem(sys.modules, "tilelang.jit", None)
+    monkeypatch.setenv("FLAGOS_TILEOPS_PROVIDER", provider.__name__)
+    monkeypatch.delenv("FLAGOS_TILEOPS_DISABLE_ALL_CACHE", raising=False)
+    monkeypatch.delenv("TILELANG_DISABLE_CACHE", raising=False)
+    monkeypatch.setattr(runtime, "_provider", None)
+    monkeypatch.setattr(runtime, "_provider_failure", None)
+
+    assert _real_import_tileops() is provider
+    assert frontend.load_frontend_cached() is None
+    assert frontend.store_frontend_cache() is None
+    assert frontend.load_kernel() == "kernel cache"
+
+    monkeypatch.delitem(sys.modules, provider.__name__)
+    assert _real_import_tileops() is provider
+
+
+def test_provider_import_failure_is_retained_without_retry(monkeypatch):
+    name = "test_missing_tileops_provider"
+    monkeypatch.setenv("FLAGOS_TILEOPS_PROVIDER", name)
+    monkeypatch.setenv("FLAGOS_TILEOPS_DISABLE_ALL_CACHE", "1")
+    monkeypatch.delenv("TILELANG_DISABLE_CACHE", raising=False)
+    monkeypatch.setattr(runtime, "_provider", None)
+    monkeypatch.setattr(runtime, "_provider_failure", None)
+    with pytest.raises(ModuleNotFoundError, match=name) as failed:
+        _real_import_tileops()
+    monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    with pytest.raises(ImportError) as repeated:
+        _real_import_tileops()
+    assert repeated.value is failed.value
+
+
+def test_generated_route_resolves_a_provider_and_retains_aten_fallback(monkeypatch):
+    module = types.ModuleType("tileops_test_relu")
+
+    class ReluFwdOp:
+        def __init__(self, *, target=None):
+            self.target = target
+
+    module.ReluFwdOp = ReluFwdOp
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(runtime, "_build_target", lambda platform=None: "cuda")
+    build = runtime._BUILDERS[runtime.UNARY]
+    seen = []
+
+    def builder(op_cls, dtypes, extra, overload, device):
+        seen.append((op_cls, dtypes, extra, overload, device.type))
+        return build(op_cls, dtypes, extra, overload, device)
+
+    monkeypatch.setitem(runtime._BUILDERS, runtime.UNARY, builder)
+    candidate = runtime.resolve_impl(
+        "relu", runtime.UNARY, module.__name__, "ReluFwdOp", ["float32"], {}
+    )
+    assert candidate.target_bound
+    assert seen == [(ReluFwdOp, (torch.float32,), {}, "relu", "meta")]
+
+    missing = runtime.resolve_impl(
+        "relu", runtime.UNARY, module.__name__, "Unknown", ["float32"], {}
+    )
+    tensor = torch.tensor([-3.0, 4.0])
+    torch.testing.assert_close(missing(tensor), tensor.relu())
+    assert len(seen) == 1
+
+
+def test_legacy_tileops_enable_reports_available_generated_routes(monkeypatch):
+    from torch_fl.tileops.generated.routes import ROUTES
+
+    monkeypatch.setattr(runtime, "is_tileops_available", lambda: False)
+    assert runtime.registered_ops() == {}
+    assert runtime.enable_tileops_for_flagos() == 0
+
+    monkeypatch.setattr(runtime, "is_tileops_available", lambda: True)
+    with pytest.warns(DeprecationWarning, match="no longer filters"):
+        assert runtime.enable_tileops_for_flagos(include=["relu"]) == len(ROUTES)
+    assert runtime.registered_ops() == {row[0]: row[3] for row in ROUTES}

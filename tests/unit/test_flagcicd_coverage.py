@@ -581,6 +581,44 @@ def test_per_file_runner_does_not_collect_fixture_sample_subprocesses(tmp_path):
     )
 
 
+@pytest.mark.parametrize("exitcode", [0, 3])
+def test_host_compiler_worker_contributes_its_lines(tmp_path, exitcode):
+    workdir, reports, environment = _setup(tmp_path)
+    package = Path(json.loads((reports / "manifest.json").read_text())["package_root"])
+    compiler = package / "host_compiler"
+    compiler.mkdir()
+    (compiler / "__init__.py").touch()
+    (compiler / "worker.py").write_text(
+        "import sys\nfrom pathlib import Path\nfrom torch_fl import model\n"
+        "Path(sys.argv[1]).write_text(model.choose(False))\n"
+        f"raise SystemExit({exitcode})\n"
+    )
+    (workdir / "test_worker.py").write_text(
+        "import sys\nfrom torch_fl import model\n"
+        "def test_worker(pytestconfig, tmp_path):\n"
+        "    assert model.choose(True) == 'yes'\n"
+        "    output = tmp_path / 'compiler artifact'\n"
+        "    session = pytestconfig.pluginmanager.get_plugin('flagcicd_python_coverage_session')\n"
+        "    result = session.run_host_compiler_worker(\n"
+        "        [sys.executable, '-m', 'torch_fl.host_compiler.worker', str(output)],\n"
+        "        capture_output=True, check=False,\n"
+        "    )\n"
+        f"    assert result.returncode == {exitcode}, result.stderr\n"
+        "    assert output.read_text() == 'no'\n"
+    )
+    result = _run(environment, [_group("host compiler", "test_worker.py")])
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = _merge(reports, platform="nvidia")
+    assert report["files"]["torch_fl/model.py"]["missing_lines"] == [7]
+    assert report["files"]["torch_fl/host_compiler/worker.py"]["missing_lines"] == []
+    metadata = _metadata(reports)
+    sessions = {
+        session["group"]: session["exitcode"] for session in metadata["sessions"]
+    }
+    assert sessions == {"host compiler": 0, "NVIDIA Host Compiler worker": exitcode}
+    assert metadata["complete"]
+
+
 @pytest.mark.parametrize("damage", ["crash", "corrupt"])
 def test_partial_coverage_preserves_completed_data_and_missing_sessions(
     tmp_path, damage
