@@ -41,6 +41,8 @@ those four names *and* call `register_backend_for_device` directly, since
 `init_backend_registration` may already have run before torch_fl was imported.
 """
 
+from functools import cache
+
 from torch._inductor.codegen.common import (
     DeviceOpOverrides,
     get_scheduling_for_device,
@@ -53,6 +55,7 @@ from torch_fl.compile.platform_profile import platform_profile
 
 
 DEVICE_TYPE = "flagos"
+_managed_scheduling = None
 
 
 class _FlagOSDeviceQueries:
@@ -141,6 +144,8 @@ def register_flagos_codegen() -> None:
         init_backend_registration,
     )
 
+    global _managed_scheduling
+
     from torch_fl.native_host import _prepared
 
     if _prepared:
@@ -156,15 +161,37 @@ def register_flagos_codegen() -> None:
     if DEVICE_TYPE not in device_op_overrides_dict:
         register_device_op_overrides(DEVICE_TYPE, _device_op_overrides())
 
-    if get_scheduling_for_device(DEVICE_TYPE) is None:
+    current = get_scheduling_for_device(DEVICE_TYPE)
+    if current is None or current is _managed_scheduling:
+        # Preserve compile-time config.cuda_backend overrides, but do not
+        # replace a backend another integration explicitly registered.
         scheduling, wrapper, cpp_wrapper, fx_wrapper = _codegen_classes()
-        register_backend_for_device(
-            DEVICE_TYPE, scheduling, wrapper, cpp_wrapper, fx_wrapper
-        )
+        if current is not scheduling:
+            register_backend_for_device(
+                DEVICE_TYPE, scheduling, wrapper, cpp_wrapper, fx_wrapper
+            )
+        _managed_scheduling = scheduling
     if platform_profile().compiler == "metal":
         from torch_fl.compile.metal import install_scheduler
 
         install_scheduler()
+
+
+@cache
+def _cuda_triton_scheduling_class():
+    from torch._inductor.codegen.cuda_combined_scheduling import (
+        CUDACombinedScheduling,
+    )
+    from torch._inductor.codegen.triton import TritonScheduling
+
+    class FlagOSTritonScheduling(TritonScheduling):
+        # Inductor checks the registered PrivateUse1 class with issubclass,
+        # unlike CUDA. Keep the combined scheduler as the actual implementation
+        # (including the CUDA/ROCm template delegates).
+        def __new__(cls, scheduler):
+            return CUDACombinedScheduling(scheduler)
+
+    return FlagOSTritonScheduling
 
 
 def _codegen_classes() -> tuple:
@@ -193,21 +220,15 @@ def _codegen_classes() -> tuple:
 
     from torch._inductor import config
     from torch._inductor.codegen.cpp_wrapper_gpu import CppWrapperGpu
-    from torch._inductor.codegen.cuda_combined_scheduling import (
-        CUDACombinedScheduling,
-    )
     from torch._inductor.codegen.halide import HalideScheduling
     from torch._inductor.codegen.simd import SIMDScheduling
 
-    # Same table CUDA uses; flagos wants the Triton pipeline.
     backends = {
-        "triton": CUDACombinedScheduling,
+        "triton": _cuda_triton_scheduling_class(),
         "halide": HalideScheduling,
     }
     return (
-        lambda scheduling: backends.get(config.cuda_backend, SIMDScheduling)(
-            scheduling
-        ),
+        backends.get(config.cuda_backend, SIMDScheduling),
         PythonWrapperCodegen,
         CppWrapperGpu,
         WrapperFxCodegen,
@@ -229,6 +250,8 @@ def publish_codegen_on_device_module() -> None:
     """
     import torch
 
+    global _managed_scheduling
+
     scheduling, wrapper, cpp_wrapper, fx_wrapper = _codegen_classes()
     if cpp_wrapper is None:
         return
@@ -244,3 +267,6 @@ def publish_codegen_on_device_module() -> None:
     ):
         if not hasattr(mod, name):
             setattr(mod, name, cls)
+
+    if mod.Scheduling is scheduling:
+        _managed_scheduling = scheduling
