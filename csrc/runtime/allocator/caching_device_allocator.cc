@@ -65,8 +65,11 @@ CachingDeviceAllocator::CachingDeviceAllocator(
 }
 
 CachingDeviceAllocator::~CachingDeviceAllocator() {
+  // On MUSA, musaFree can reach a torn-down context from this static destructor
+  // and crash in muCtxGetCurrent. Process exit reclaims the remaining device
+  // allocations. Live cache release via empty_cache() still uses musaFree.
 #if !defined(USE_TSINGMICRO) && !defined(USE_BPU) && !defined(USE_GCU) && \
-    !defined(USE_KUNLUNXIN) && !defined(USE_MPS)
+    !defined(USE_KUNLUNXIN) && !defined(USE_MPS) && !defined(USE_MUSA)
   // Release all cached memory on destruction.
   // On TsingMicro, skip this — the TX runtime may already be shut down
   // at process exit, causing segfaults in txFree.
