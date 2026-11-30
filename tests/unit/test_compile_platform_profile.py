@@ -798,6 +798,33 @@ def test_cuda_wheel_without_cuda_kernels_claims_the_reported_cuda_name(
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "has_cuda_bindings", [False, True], ids=["cpu-torch", "cuda-torch"]
+)
+def test_hygon_hip_launcher_resolves_device_interface(monkeypatch, has_cuda_bindings):
+    from torch._dynamo import device_interface as dyn_di
+    from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+    from torch_fl.compile import device_interface as di
+
+    _set_accelerator(monkeypatch, "hygon")
+    monkeypatch.setattr(di, "platform_profile", lambda: pp._DCU_PROFILE)
+    monkeypatch.setattr(di, "_torch_has_cuda_kernels", lambda: has_cuda_bindings)
+    registered = _capture_registrations(di, monkeypatch)
+    registered.update(cpu=dyn_di.CpuInterface, cuda=dyn_di.CudaInterface)
+    monkeypatch.setattr(dyn_di, "device_interfaces", registered)
+    monkeypatch.setattr(dyn_di, "_device_initialized", True)
+
+    di.register_flagos_device_interface()
+
+    assert registered["hip"] is di.FlagOSDeviceInterface
+    assert registered[di.DEVICE_TYPE] is di.FlagOSDeviceInterface
+    tuner = types.SimpleNamespace(device_props=types.SimpleNamespace(type="hip"))
+    expected = dyn_di.CudaInterface if has_cuda_bindings else di.FlagOSDeviceInterface
+    assert CachingAutotuner.get_device_interface(tuner) is expected
+
+
+@pytest.mark.anyplatform
 def test_stock_cuda_interface_leaves_exchange_device_on_cuda(as_cuda, monkeypatch):
     """On a CUDA build the stock `exchange_device` is correct and stays untouched.
 

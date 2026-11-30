@@ -1038,6 +1038,11 @@ def register_flagos_device_interface() -> None:
     ):
         register_interface_for_device(device_type, FlagOSDeviceInterface)
 
+    # Inductor looks up the HIP launcher interface under "cuda". Hygon's
+    # CPU Torch wheel needs FlagOS device state through that alias as well.
+    if device_type == "hip" and not _torch_has_cuda_kernels():
+        register_interface_for_device("cuda", FlagOSDeviceInterface)
+
     # torch.utils._triton caches this result and may have been queried during
     # torch import, before torch_fl registered PrivateUse1. Invalidate it after
     # publishing the native MUSA interface so Inductor accepts the vendor Triton
