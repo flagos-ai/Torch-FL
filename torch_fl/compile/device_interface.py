@@ -1033,10 +1033,15 @@ def register_flagos_device_interface() -> None:
     # compiled without CUDA support" / "module 'torch._C' has no attribute
     # '_cuda_getDevice'". The gate is therefore the torch, not the platform.
     device_type, _ = _triton_backend()
+    has_cuda_kernels = _torch_has_cuda_kernels()
     if device_type != "cuda" or not (
-        platform_profile().is_cuda_like and _torch_has_cuda_kernels()
+        platform_profile().is_cuda_like and has_cuda_kernels
     ):
         register_interface_for_device(device_type, FlagOSDeviceInterface)
+    # Inductor's Triton launcher resolves a HIP target through the CUDA
+    # interface. A CPU-only torch has no CUDA device or stream entry points.
+    if device_type == "hip" and not has_cuda_kernels:
+        register_interface_for_device("cuda", FlagOSDeviceInterface)
 
     # torch.utils._triton caches this result and may have been queried during
     # torch import, before torch_fl registered PrivateUse1. Invalidate it after
