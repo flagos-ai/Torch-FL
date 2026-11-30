@@ -29,6 +29,7 @@
 #include <ATen/core/grad_mode.h>
 #include <ATen/ops/matmul_native.h>
 #include <ATen/ops/_conj_native.h>
+#include <ATen/ops/view_as_complex_native.h>
 #include <ATen/ops/view_as_real_native.h>
 #include <ATen/Functions.h>
 #include <ATen/ops/add_native.h>
@@ -1080,6 +1081,12 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 #define FLAGOS_GEN_IMPLS
 #include "register_ops.inc"
 #undef FLAGOS_GEN_IMPLS
+
+#if defined(USE_DCU)
+  // A metadata-only alias cannot be routed through CPU fallback.
+  m.impl("view_as_real", at::native::view_as_real);
+  m.impl("view_as_complex", at::native::view_as_complex);
+#endif
 
 #if defined(USE_KUNLUNXIN) || defined(USE_BPU)
   // ATen's default convolution override kernels raise. Neither backend
