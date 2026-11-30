@@ -246,8 +246,10 @@ fi
 musa_prepare_pip_cache
 # editable_wheel was added in setuptools 64. The distro's 59.6.0 satisfies
 # the older >=45 metadata floor but cannot import the current setup.py.
+# The MUSA runtime's bundled pip 23.0.1 rejects normalized project names in
+# the CPU Torch index's wheel metadata. Upgrade it before resolving Torch.
 pip_retry --index-url "$PIP_INDEX_URL_ARG" \
-  'pip>=23' 'setuptools>=64' wheel 'cmake>=3.18' ninja build
+  'pip>=23.2.1' 'setuptools>=64' wheel 'cmake>=3.18' ninja build
 musa_validate_build_tools
 if ! musa_cpu_torch_is_usable 2>/dev/null; then
   # Request the local +cpu version explicitly: torch==2.10.0 alone also
