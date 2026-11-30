@@ -3,17 +3,81 @@
 
 import importlib.util
 import hashlib
+import py_compile
 import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from native_host_test_utils import torch_fl_source
+from native_host_test_utils import import_native_host, torch_fl_source
 
 PATH = torch_fl_source("native_host/load.py")
 SPEC = importlib.util.spec_from_file_location("native_host_loader", PATH)
 loader = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(loader)
+
+
+def test_packaged_cuda_pointwise_source_is_admitted_with_its_provenance(
+    tmp_path, monkeypatch
+):
+    artifacts = import_native_host("device_artifacts")
+    monkeypatch.setitem(sys.modules, "torch_fl.native_host.device_artifacts", artifacts)
+
+    def scalar_add(value, bias):
+        return value + bias
+
+    scalar_add.src = "def scalar_add(value, bias): return value + bias"
+    provider = "flag_gems.utils.pointwise_dynamic"
+    owner = SimpleNamespace(
+        _scalar_fn=scalar_add,
+        fx=SimpleNamespace(signature=lambda **kwargs: "tensor, bias"),
+        config=SimpleNamespace(prefer_1d_tile=True),
+    )
+    payload = (
+        "from types import SimpleNamespace\n"
+        "scalar_add_kernel_rank_2 = "
+        "SimpleNamespace(jit_function=SimpleNamespace(src='published CUDA kernel'))\n"
+    )
+    digest = hashlib.sha256(payload.encode()).hexdigest()
+    source = tmp_path / f"native_host_kernel_{digest}.py"
+    source.write_text(payload)
+    py_compile.compile(str(source), cfile=str(source.with_suffix(".pyc")), doraise=True)
+    key = artifacts.pointwise_key(owner, provider, 2)
+    looked_up = []
+
+    def packaged_artifact(candidate):
+        looked_up.append(candidate)
+        return source, "published.helpers"
+
+    monkeypatch.setattr(
+        loader, "_device_artifacts", SimpleNamespace(pointwise_module=packaged_artifact)
+    )
+    monkeypatch.setattr(loader, "_admitted_kernels", {})
+    monkeypatch.setattr(loader, "_verified_singleton_tuner", lambda: False)
+    calls = []
+
+    def compiled_entry(entry, provider_entry, reuse, **options):
+        assert entry is provider_entry
+        calls.append((entry, reuse, options))
+        return entry
+
+    hosts = loader.Hosts.__new__(loader.Hosts)
+    hosts.originals = {provider: object()}
+    hosts.runtime = SimpleNamespace(KernelEntry=compiled_entry)
+    hosts.provenance = []
+    hosts.manifest = {"backend": {"vendor": "nvidia"}}
+
+    entry = hosts.pointwise_kernel(owner, 2)
+
+    assert looked_up == [key]
+    assert calls == [
+        (entry, False, {"compile_before_enqueue": True, "permit_single_config": False})
+    ]
+    assert owner._native_pointwise_helpers == "published.helpers"
+    (record,) = hosts.provenance
+    assert record["source"] == str(source) and record["sha256"] == digest
+    assert record["scalar_kernel"] == "scalar_add"
+    assert loader._admitted_kernels[id(entry.jit_function)] == record
 
 
 @pytest.mark.parametrize("prepare_hook", [False, True])

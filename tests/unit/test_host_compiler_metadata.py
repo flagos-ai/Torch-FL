@@ -527,3 +527,125 @@ def test_worker_decodes_integer_stride_metadata_and_rejects_math_bits(compiler_w
     with pytest.raises(ValueError):
         worker.decode({"invalid": "record"}, tensors)
     assert len(tensors) == 1
+
+
+@pytest.mark.parametrize(
+    "kind,expected",
+    [
+        ("wrapped", "captured graph reached compilation"),
+        ("direct", "captured graph reached compilation"),
+        ("stateful", "autotuner stateful hooks require explicit lowering"),
+        ("unrecognized", "unsupported Triton host wrapper"),
+        ("opaque", "cannot lower the custom Triton run hook"),
+    ],
+)
+def test_worker_captures_only_supported_triton_launch_hooks(
+    compiler_worker, tmp_path, monkeypatch, kind, expected
+):
+    import inspect
+    from unittest.mock import Mock
+
+    worker, entry_type, jit_type = compiler_worker
+
+    def launched(self, value, **options):
+        return value
+
+    def signature(value, BLOCK=16):
+        return value
+
+    monkeypatch.setattr(jit_type, "run", launched)
+    monkeypatch.setattr(entry_type, "run", launched)
+    monkeypatch.setattr(
+        worker.buffers, "tensor_argument", lambda value: value, raising=False
+    )
+    kernel = jit_type()
+    kernel.__name__ = "captured_kernel"
+    kernel.signature = inspect.signature(signature)
+    kernel.arg_names = tuple(kernel.signature.parameters)
+    kernel.params = [
+        SimpleNamespace(name=name, is_constexpr=name == "BLOCK")
+        for name in kernel.arg_names
+    ]
+
+    def custom_wrapper(underlying):
+        def custom(*args, **kwargs):
+            return underlying(*args, **{**kwargs, "grid": (7,)})
+
+        return custom
+
+    if kind == "wrapped":
+        kernel.run = custom_wrapper(kernel.run)
+    elif kind == "opaque":
+        kernel.run = lambda value, **options: value
+
+    class Heuristics(SimpleNamespace):
+        pass
+
+    class Autotuner(SimpleNamespace):
+        pass
+
+    triton_runtime = sys.modules["triton"].runtime
+    monkeypatch.setattr(triton_runtime, "Heuristics", Heuristics, raising=False)
+    monkeypatch.setattr(triton_runtime, "Autotuner", Autotuner, raising=False)
+    pre_hook = Mock()
+    entry = entry_type()
+    entry.fn = Heuristics(
+        fn=Autotuner(
+            fn=kernel,
+            arg_names=kernel.arg_names,
+            best_config=SimpleNamespace(
+                kwargs={"BLOCK": 32}, num_warps=4, num_stages=2, pre_hook=pre_hook
+            ),
+            user_defined_post_hook=(kind == "stateful"),
+        ),
+        arg_names=kernel.arg_names,
+        values={"EVEN": lambda named: named["value"].shape[-1] % 2 == 0},
+    )
+    entry.jit_function = kernel
+    if kind == "unrecognized":
+        entry.fn = object()
+
+    records = []
+
+    class TraceKernel:
+        def __getitem__(self, grid):
+            def launch(value, **options):
+                records.append((grid, options))
+                return value
+
+            return launch
+
+    wrap = Mock(return_value=TraceKernel())
+    monkeypatch.setattr(torch.library, "wrap_triton", wrap)
+
+    def provider(value, *, dtype):
+        assert value.dtype == dtype
+        operation = kernel if kind == "direct" else entry
+        operation.run(value, grid=(3,), warmup=False)
+        return value
+
+    monkeypatch.setitem(
+        sys.modules, "worker_implementation", SimpleNamespace(identity=provider)
+    )
+    request = worker_request(tmp_path, "worker_implementation")
+    compile_graph = Mock(side_effect=ValueError("captured graph reached compilation"))
+    monkeypatch.setattr(worker, "compile_fx", compile_graph)
+
+    with pytest.raises((ValueError, TypeError), match=expected):
+        worker.compile_request(request)
+
+    assert entry_type.run is jit_type.run is launched
+    if kind == "wrapped":
+        assert records == [
+            ((7,), {"BLOCK": 32, "EVEN": False, "num_warps": 4, "num_stages": 2})
+        ]
+        wrap.assert_called_once_with(kernel)
+        pre_hook.assert_called_once()
+        compile_graph.assert_called_once()
+    elif kind == "direct":
+        assert records == [((3,), {"BLOCK": 16})]
+        wrap.assert_called_once_with(kernel)
+        compile_graph.assert_called_once()
+    else:
+        assert records == []
+        compile_graph.assert_not_called()

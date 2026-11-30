@@ -5,7 +5,8 @@
 
 import importlib.util
 import sys
-from types import SimpleNamespace
+import time
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -254,6 +255,153 @@ def test_driver_loader_tries_versioned_library_and_caches_initialized_handle(
     assert shim._load_libcuda() is driver
     assert attempts == ["libcuda.so", "libcuda.so.1"]
     assert initialized == [0]
+
+
+@pytest.mark.parametrize("graph_supported", [False, True])
+def test_triton_bench_preserves_graph_timing_when_available(
+    shim, monkeypatch, graph_supported
+):
+    import types
+
+    testing = types.ModuleType("triton.testing")
+
+    def replay():
+        return "graph replay"
+
+    testing.do_bench_cudagraph = replay
+    active_driver = SimpleNamespace()
+    triton = types.ModuleType("triton")
+    triton.testing = testing
+    triton.runtime = SimpleNamespace(driver=SimpleNamespace(active=active_driver))
+    monkeypatch.setitem(sys.modules, "triton", triton)
+    monkeypatch.setitem(sys.modules, "triton.testing", testing)
+    monkeypatch.setattr(shim, "cuda_graph_supported", lambda: graph_supported)
+    synchronization = []
+    monkeypatch.setattr(shim, "_synchronize", lambda: synchronization.append(True))
+    shim._patch_triton_do_bench()
+
+    assert active_driver.get_benchmarker() is testing.do_bench
+    assert testing.do_bench_cudagraph is (
+        replay if graph_supported else testing.do_bench
+    )
+
+    sample = [2, 5, 1, 3, 4]
+    for options, expected in [
+        ({"return_mode": "all"}, sample),
+        ({"return_mode": "min"}, 1),
+        ({"return_mode": "max"}, 5),
+        ({"return_mode": "median"}, 3),
+        ({}, 3),
+        ({"quantiles": [0.125, 0.5, 0.875]}, [1.5, 3, 4.5]),
+        ({"quantiles": [0.875]}, 4.5),
+    ]:
+        clock = iter(
+            value
+            for start, duration in enumerate(sample)
+            for value in (start, start + duration / 1000)
+        )
+        parameter = SimpleNamespace(grad="preexisting")
+        gradients = []
+
+        def kernel():
+            gradients.append(parameter.grad)
+            parameter.grad = "computed"
+
+        synchronization.clear()
+        with monkeypatch.context() as timed:
+            timed.setattr(time, "perf_counter", lambda: next(clock))
+            actual = testing.do_bench(kernel, grad_to_none=[parameter], **options)
+        assert actual == pytest.approx(expected)
+        assert gradients == ["preexisting", None, None, None, None, None]
+        assert len(synchronization) == 6
+
+
+@pytest.mark.parametrize("runtime_status", [0, 1, None])
+def test_cuda_runtime_version_uses_the_loaded_toolkit(
+    shim, monkeypatch, runtime_status
+):
+    def get_version(pointer):
+        pointer._obj.value = 12080
+        return runtime_status
+
+    runtime = (
+        None
+        if runtime_status is None
+        else SimpleNamespace(cudaRuntimeGetVersion=get_version)
+    )
+    monkeypatch.setattr(shim, "_load_cudart", lambda: runtime)
+    assert shim.cuda_runtime_version() == ("12.8" if runtime_status == 0 else None)
+
+
+def test_nvidia_flaggems_device_alignment_rebinds_legacy_imports(
+    shim, monkeypatch, tmp_path
+):
+    if torch._C._get_privateuse1_backend_name() != "flagos":
+        torch.utils.rename_privateuse1_backend("flagos")
+    provider = ModuleType("flag_gems")
+    provider.__spec__ = importlib.util.spec_from_loader("flag_gems", loader=None)
+    provider.__path__ = [str(tmp_path)]
+    legacy_detector = ModuleType("flag_gems.runtime.backend.device")
+    detector = SimpleNamespace(vendor_name="nvidia", name="cuda")
+    legacy_detector.DeviceDetector = lambda: detector
+    ampere = ModuleType("_test_ampere")
+    ampere.__file__ = str(tmp_path / "runtime/backend/_nvidia/ampere.py")
+    ampere.device = ampere._DEVICE_NAME = "cuda"
+
+    def original(device):
+        return device
+
+    ampere.get_device_properties = original
+    cuda = SimpleNamespace(current_device=lambda: 1, get_device_properties=original)
+    monkeypatch.setattr(shim, "torch", SimpleNamespace(cuda=cuda, device=torch.device))
+    monkeypatch.setitem(sys.modules, "flag_gems.runtime.backend.device_finder", None)
+    for module in (provider, legacy_detector, ampere):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    assert shim.patch_flaggems_device_name()
+    lookup = cuda.get_device_properties
+    assert detector.name == ampere.device == ampere._DEVICE_NAME == "flagos"
+    assert ampere.get_device_properties is lookup
+    assert lookup("flagos") == 1
+    assert lookup(torch.device("flagos:2")) == 2
+    assert lookup("cuda:3") == "cuda:3"
+    assert shim.patch_flaggems_device_name()
+    assert cuda.get_device_properties is lookup
+
+
+@pytest.mark.parametrize(
+    "device,index", [("flagos", 1), ("flagos:0", 0), (0, 0), (None, 1)]
+)
+def test_flagos_rng_state_round_trips_in_the_selected_generator(
+    monkeypatch, device, index
+):
+    if torch._C._get_privateuse1_backend_name() != "flagos":
+        torch.utils.rename_privateuse1_backend("flagos")
+    package = ModuleType("_test_flagos_rng")
+    generators = [torch.Generator().manual_seed(7), torch.Generator().manual_seed(17)]
+    package._C = SimpleNamespace(_get_default_generator=generators.__getitem__)
+    flagos = ModuleType(package.__name__ + ".flagos")
+    flagos.current_device = lambda: 1
+    flagos.device_count = lambda: len(generators)
+    flagos._lazy_init = lambda: None
+    for module in (package, flagos):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    spec = importlib.util.spec_from_file_location(
+        flagos.__name__ + ".random", torch_fl_source("flagos/random.py")
+    )
+    rng = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rng)
+    device = torch.device("flagos") if device is None else device
+    generator = generators[index]
+    other = generators[1 - index]
+    other_state = other.get_state()
+
+    state = rng.get_rng_state(device)
+    torch.testing.assert_close(state, generator.get_state())
+    expected = torch.rand(9, generator=generator)
+    rng.set_rng_state(state, device)
+    torch.testing.assert_close(torch.rand(9, generator=generator), expected)
+    torch.testing.assert_close(other.get_state(), other_state)
 
 
 @pytest.mark.parametrize("has_delegate", [False, True])

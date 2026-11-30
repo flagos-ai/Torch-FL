@@ -3,6 +3,7 @@
 
 """Check collective results and work completion without a GPU communicator."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -138,3 +139,59 @@ def test_staged_gloo_preserves_cpu_tensor_collectives(gloo_store):
     assert staged.c10d_backend is backend
     torch.testing.assert_close(outputs[0], source)
     torch.testing.assert_close(outputs[1], source + 1)
+
+
+@pytest.fixture
+def nvidia_gloo_groups(gloo_store, monkeypatch):
+    """Use the NVIDIA routing fallback with a real two-rank Gloo backend."""
+    monkeypatch.setenv("GEMS_VENDOR", "nvidia")
+    monkeypatch.setenv("FLAGOS_DIST_STAGED_GLOO", "1")
+    monkeypatch.setattr(pg.ProcessGroupFlagOS, "_try_build_flagcx", lambda *args: False)
+    monkeypatch.setattr(pg.ProcessGroupFlagOS, "_try_build_nccl", lambda *args: False)
+    monkeypatch.setattr(pg, "_STAGED_GLOO_WARNED", True)
+
+    def create(rank):
+        return pg.ProcessGroupFlagOS(gloo_store, rank, 2, timedelta(seconds=5))
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        groups = list(executor.map(create, [0, 1]))
+        assert all(group._view_fn is None for group in groups)
+        yield groups, executor
+
+
+def test_nvidia_gloo_allgather_into_tensor_coalesced(nvidia_gloo_groups):
+    groups, executor = nvidia_gloo_groups
+
+    def gather(rank):
+        group = groups[rank]
+        first = torch.full((2,), float(rank))
+        second = first + 4
+        outputs = [torch.empty(4), torch.empty(4)]
+        assert group.allgather_into_tensor_coalesced(outputs, [first, second]).wait()
+        return outputs
+
+    for outputs in executor.map(gather, [0, 1]):
+        torch.testing.assert_close(outputs[0], torch.tensor([0.0, 0.0, 1.0, 1.0]))
+        torch.testing.assert_close(outputs[1], torch.tensor([4.0, 4.0, 5.0, 5.0]))
+
+
+def test_nvidia_gloo_reduce_and_scatter_propagate_root(nvidia_gloo_groups):
+    groups, executor = nvidia_gloo_groups
+
+    def scatter_and_reduce(rank):
+        group = groups[rank]
+        options = pg._c10d.ScatterOptions()
+        options.rootRank = 1
+        scattered = torch.empty(2)
+        chunks = [[torch.tensor([1.0, 2.0]), torch.tensor([4.0, 8.0])]]
+        assert group.scatter([scattered], chunks if rank == 1 else [], options).wait()
+        check = scattered.clone()
+        reduce = pg._c10d.ReduceOptions()
+        reduce.rootRank = 1
+        assert group.reduce([check], reduce).wait()
+        return scattered, check
+
+    (first, _), (second, total) = executor.map(scatter_and_reduce, [0, 1])
+    torch.testing.assert_close(first, torch.tensor([1.0, 2.0]))
+    torch.testing.assert_close(second, torch.tensor([4.0, 8.0]))
+    torch.testing.assert_close(total, first + second)

@@ -108,6 +108,139 @@ def test_cached_native_submission_and_warmup_use_separate_entrypoints(kernel_ent
     source.warmup.assert_called_once_with(tensor)
 
 
+@pytest.mark.parametrize(
+    "levels,disabled,manager_threshold,emits",
+    [
+        ([0, 10], False, 0, True),
+        ([0, 20], False, 0, False),
+        ([0, 0], False, 0, True),
+        ([10], True, 0, False),
+        ([10], False, 10, False),
+    ],
+)
+def test_native_logger_uses_the_first_explicit_effective_level(
+    runtime, levels, disabled, manager_threshold, emits
+):
+    parent = None
+    for level in reversed(levels):
+        parent = SimpleNamespace(level=level, parent=parent)
+    parent.disabled = disabled
+    parent.manager = SimpleNamespace(_disable=manager_threshold)
+    parent.debug = Mock()
+    logger = runtime.Logger(parent)
+
+    logger.debug("tile count %s", 12, stacklevel=2)
+
+    if emits:
+        parent.debug.assert_called_once_with("tile count %s", 12, stacklevel=2)
+    else:
+        parent.debug.assert_not_called()
+    assert logger.level == levels[0]
+
+
+def test_warmup_restores_only_declared_triton_dtype_constants(
+    runtime, kernel_entry, monkeypatch
+):
+    class DType:
+        pass
+
+    dtype = DType()
+    triton = ModuleType("triton")
+    triton.language = SimpleNamespace(dtype=DType, int32=dtype)
+    monkeypatch.setitem(sys.modules, "triton", triton)
+    entry, source, _, _ = kernel_entry
+    entry.params += (parameter("element_ty", "unused"),)
+    marker = "__flagos_triton_dtype__:int32"
+
+    entry[lambda values: (values["width"],)](marker, 4, marker, warmup=True)
+    assert source.run.call_args.args == (marker, 4, dtype)
+    source.run.reset_mock()
+    entry[(2,)](marker, element_ty=marker, warmup=True)
+    source.run.assert_called_once_with(marker, element_ty=dtype, grid=(2,), warmup=True)
+    with pytest.raises(ValueError, match="unknown Triton dtype.*missing"):
+        entry[(2,)](marker, element_ty="__flagos_triton_dtype__:missing", warmup=True)
+    assert source.run.call_count == 1
+
+
+def test_device_scope_restores_selection_and_exposes_capture_state(runtime):
+    runtime._launcher.is_capturing = Mock(return_value=True)
+    original = SimpleNamespace(get_device_properties=lambda index: index)
+    device_api = runtime.DeviceAPI(original)
+    assert device_api.is_current_stream_capturing()
+    runtime._launcher.is_capturing.assert_called_once_with(0)
+    assert device_api.get_device_properties(2) == 2
+
+    with pytest.raises(ValueError, match="launch failure"):
+        with device_api.device(torch.device("cuda:2")):
+            runtime._C._exchangeDevice.assert_called_once_with(2)
+            raise ValueError("launch failure")
+    runtime._C._set_device.assert_called_once_with(1)
+
+
+@pytest.mark.parametrize("mode", ["accepted", "overlap", "unresolved", "unknown"])
+def test_compilation_reconciles_autotuned_and_explicit_options(
+    kernel_entry, monkeypatch, mode
+):
+    class Autotuner(SimpleNamespace):
+        pass
+
+    class Heuristics(SimpleNamespace):
+        pass
+
+    entry, source, _, _ = kernel_entry
+    monkeypatch.setitem(
+        sys.modules,
+        "triton.runtime",
+        SimpleNamespace(Autotuner=Autotuner, Heuristics=Heuristics),
+    )
+    source.fn = Autotuner(fn=source.jit_function if mode != "unknown" else object())
+    config = SimpleNamespace(
+        kwargs={"width": 32}, all_kwargs=lambda: {"width": 32, "num_warps": 4}
+    )
+    monkeypatch.setattr(
+        entry,
+        "autotuner_config",
+        lambda *args: None if mode == "unresolved" else config,
+    )
+    options = {"width": 16} if mode == "overlap" else {"warmup": False}
+    grid = (3,)
+    actual = entry.compile_metadata((torch.ones(4),), options, grid)
+    if mode == "accepted":
+        assert actual == (
+            {"warmup": False, "grid": grid, "width": 32, "num_warps": 4},
+            {"width": 32},
+            {},
+        )
+    else:
+        assert actual is None
+    assert "grid" not in options
+
+
+def test_cached_launch_rebinds_tuned_and_heuristic_arguments(kernel_entry):
+    entry, source, kernel, _ = kernel_entry
+    entry.native_cache.run.return_value = b"missing on native fast path"
+    source.kernel_cache[0]["specialization"] = (
+        kernel,
+        source.run.return_value[1],
+        {"TILE": 8},
+        {"TAIL": True},
+        (),
+    )
+    entry.params += (parameter("TILE"), parameter("TAIL"), parameter("STAGES", 2))
+    entry.defaults["STAGES"] = 2
+    value = torch.arange(4)
+
+    assert entry[(1,)](value) == source.run.return_value
+    assert entry[(1,)](value) == source.run.return_value
+
+    assert kernel.run.call_args.args[-4:] == (4, 8, True, 2)
+    assert entry.native_cache.prepare.call_count == 2
+    source.run.assert_called_once_with(value, grid=(1,), warmup=False)
+    del entry.defaults["STAGES"]
+    with pytest.raises(RuntimeError, match="missing kernel argument: STAGES"):
+        entry[(1,)](value)
+
+
 def test_prepare_persists_tuned_launch_metadata_for_the_runtime(
     runtime, kernel_entry, monkeypatch
 ):

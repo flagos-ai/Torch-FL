@@ -58,27 +58,47 @@ def test_keyword_only_reduction_fallback_handles_full_reduction():
     torch.testing.assert_close(got, want)
 
 
-def test_fallback_runs_nested_arguments_on_cpu(monkeypatch):
-    """The Python fallback traverses container arguments and returns its result."""
+def test_fallback_round_trips_nested_tensor_arguments_on_the_originating_device(
+    monkeypatch,
+):
     cpu_tensor = torch.tensor([0, 1, 2, 3])
-    calls = []
+    origin = types.SimpleNamespace(type="flagos", index=2)
+    transfers = []
+    real_to = torch.Tensor.to
 
-    def aten_op(*args, **kwargs):
-        calls.append((args, kwargs))
-        assert all(
-            value.device.type == "cpu"
-            for value in torch.utils._pytree.tree_leaves((args, kwargs))
-            if isinstance(value, torch.Tensor)
-        )
-        nested = kwargs["values"]
-        return torch.stack((args[0], nested[0][0])), [nested[0][0] + 1]
+    class FlagOSTensor(torch.Tensor):
+        @property
+        def device(self):
+            return origin
 
+        def cpu(self):
+            transfers.append(("cpu", self.device.index))
+            return self.as_subclass(torch.Tensor)
+
+    def to(tensor, *args, **kwargs):
+        if args and args[0] is origin:
+            transfers.append(("flagos", origin.index))
+            return tensor.as_subclass(FlagOSTensor)
+        return real_to(tensor, *args, **kwargs)
+
+    def aten_op(value, *, values):
+        nested = values[0]["input"]
+        assert value.device.type == nested.device.type == "cpu"
+        return torch.stack((value, nested)), [nested + 1, "metadata"]
+
+    monkeypatch.setattr(torch.Tensor, "to", to)
     monkeypatch.setattr(runtime, "_aten_op", lambda overload: aten_op)
-    result = runtime._make_fallback("relu")(cpu_tensor, values=[[cpu_tensor]])
+    fallback = runtime._make_fallback("relu")
+    first, second = (
+        (cpu_tensor + offset).as_subclass(FlagOSTensor) for offset in (0, 1)
+    )
+    stacked, (shifted, metadata) = fallback(first, values=[{"input": second}])
 
-    assert torch.equal(result[0], torch.stack((cpu_tensor, cpu_tensor)))
-    assert torch.equal(result[1][0], cpu_tensor + 1)
-    assert calls
+    assert stacked.device is shifted.device is origin
+    assert transfers == [("cpu", 2), ("cpu", 2), ("flagos", 2), ("flagos", 2)]
+    torch.testing.assert_close(stacked.cpu(), torch.stack((cpu_tensor, cpu_tensor + 1)))
+    torch.testing.assert_close(shifted.cpu(), cpu_tensor + 2)
+    assert metadata == "metadata"
 
 
 @pytest.fixture(autouse=True)
@@ -746,6 +766,52 @@ def test_cuda_build_uses_registry_when_the_provider_has_no_detector(
     monkeypatch.setitem(sys.modules, "tileops.backend.dispatch", None)
 
     assert runtime._build_target() == expected
+
+
+def test_cuda_target_selection_ignores_a_declining_provider_detector(
+    monkeypatch,
+):
+    _provider(monkeypatch, {"cuda", "alpha", "beta"})
+    registry = sys.modules["tileops.backend.registry"]
+    calls = []
+
+    def unavailable(device):
+        calls.append(("alpha", device.index))
+        raise RuntimeError("optional provider cannot inspect this device")
+
+    def supported(device):
+        calls.append(("beta", device.index))
+        return device.index == 2
+
+    registry.DETECTORS = {"alpha": unavailable, "beta": supported}
+    runtime.register_device_adapter("alpha", "cuda", lambda x: x, lambda x: x)
+    runtime.register_device_adapter("beta", "cuda", lambda x: x, lambda x: x)
+
+    assert runtime.resolve_target(torch.device("cuda:2")) == "beta"
+    assert runtime.resolve_target(torch.device("cuda:1")) == "cuda"
+    assert calls == [("alpha", 2), ("beta", 2), ("alpha", 1), ("beta", 1)]
+
+
+def test_cuda_stream_functor_uses_the_requested_device_and_skips_meta():
+    requested = []
+    delegated = []
+
+    def get_stream(index):
+        requested.append(index)
+        return 100 + index
+
+    def fallback(device):
+        delegated.append(device)
+        return lambda: 200
+
+    select = runtime._make_stream_functor("cuda", get_stream, fallback)
+    assert select(torch.device("meta"))() == 0
+    assert select(torch.device("cuda"))() == 100
+    assert select(torch.device("cuda:2"))() == 102
+    cpu = torch.device("cpu")
+    assert select(cpu)() == 200
+    assert requested == [0, 2]
+    assert delegated == [cpu]
 
 
 @pytest.mark.parametrize(

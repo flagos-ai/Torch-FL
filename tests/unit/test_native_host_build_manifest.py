@@ -256,3 +256,115 @@ def test_launcher_build_replaces_stale_extensions_and_stages_sources(
         "output": str(output),
         "host_modules": 1,
     }
+
+
+def test_wheel_build_binds_typed_hosts_and_stages_device_artifacts(
+    builder, tmp_path, monkeypatch
+):
+    import setuptools
+
+    build, provider, _ = builder
+    stage_flaggems(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        build.importlib.metadata, "distribution", lambda _: SimpleNamespace(files=[])
+    )
+    output = tmp_path / "wheel"
+    build_temp = tmp_path / "temporary-build"
+    backend = importlib.import_module("torch_fl.native_host.backend")
+    stage_sources = Mock()
+    monkeypatch.setattr(backend, "stage_native_sources", stage_sources)
+    build_ext = Mock()
+    build_ext.get_ext_fullpath.side_effect = lambda name: str(
+        output / (name.replace(".", "/") + ".so")
+    )
+    distribution = Mock()
+    distribution.return_value.get_command_obj.return_value = build_ext
+    monkeypatch.setattr(setuptools, "Distribution", distribution)
+
+    events = []
+    provider.prepare_runtime = Mock(side_effect=lambda: events.append("prepare"))
+    provider.record_device_artifact_data = Mock(return_value={"toolkit": "staged"})
+    launcher = Mock(side_effect=lambda *args, **kw: events.append("launcher"))
+    hosts = Mock()
+    hosts.return_value.activate.side_effect = lambda: events.append("activate")
+
+    def compile_typed(*args, **kwargs):
+        events.append("compile")
+        return {
+            "compiled": ["relu", "nll_loss_nd_forward"],
+            "fallback": ["nll_loss_nd_backward"],
+            "coverage": {"count": 3},
+        }
+
+    typed = Mock(side_effect=compile_typed)
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_fl.native_host.compiler.bundle",
+        SimpleNamespace(build=typed),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_fl.native_host.load",
+        SimpleNamespace(Hosts=hosts, install_launcher=launcher),
+    )
+    torch_fl = sys.modules["torch_fl"]
+    device_bundle = tmp_path / "device-cache"
+    monkeypatch.setattr(
+        torch_fl,
+        "_env",
+        SimpleNamespace(value=lambda name: device_bundle),
+        raising=False,
+    )
+    staged = Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_fl.native_host.device_artifacts",
+        SimpleNamespace(stage=staged, BUILD_BUNDLE="device-bundle"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "native-host",
+            "--output",
+            str(output),
+            "--build-temp",
+            str(build_temp),
+            "--package",
+            backend.WHEEL_PACKAGE,
+            "--functions",
+            "relu",
+        ],
+    )
+
+    build.main()
+
+    package = output.joinpath(*backend.WHEEL_PACKAGE.split("."))
+    manifest = json.loads((package / "manifest.json").read_text())
+    assert set(manifest["ops"]) == {
+        "relu",
+        "nll_loss_nd_forward",
+        "nll_loss_nd_backward",
+    }
+    assert manifest["typed_hosts"] == {
+        "compiled": 2,
+        "fallback": 1,
+        "coverage": {"count": 3},
+    }
+    assert events == ["prepare", "launcher", "activate", "compile"]
+    launcher.assert_called_once_with(
+        backend.WHEEL_PACKAGE, enforce_native_compilation=False
+    )
+    hosts.assert_called_once_with(package)
+    assert typed.call_args.args == (
+        package / "typed",
+        hosts.return_value,
+        set(manifest["ops"]),
+    )
+    assert typed.call_args.kwargs["build_temp"] == build_temp / "typed"
+    assert build_ext.build_temp == str(build_temp / "objects")
+    assert stage_sources.call_args.args[-1] == package.parent / "csrc"
+    provider.record_device_artifact_data.assert_called_once_with(tmp_path)
+    staged.assert_called_once_with(
+        device_bundle, package, backend_data={"toolkit": "staged"}
+    )

@@ -103,6 +103,7 @@ jobs:
             tests/unit/test_native_host_build_manifest.py tests/unit/test_native_host_runtime.py \
             tests/unit/test_host_compiler_metadata.py tests/unit/test_nvidia_cudnn.py \
             tests/unit/test_cuda_alias_current_device.py tests/unit/test_device_capability_signal.py \
+            tests/unit/test_nvidia_cuda_alias_mode.py \
             tests/unit/test_flagos_utils_device_index.py \
             tests/unit/test_flaggems_reduction_schedule.py tests/unit/test_nvidia_stream_routing.py -q --tb=short
 

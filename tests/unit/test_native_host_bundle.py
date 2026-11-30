@@ -3,9 +3,11 @@
 
 """Exercise the Native Host bundle's generated source and fallback records."""
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -146,3 +148,83 @@ def test_bundle_with_no_compiled_hosts_keeps_fallback_diagnostics(
     assert report["native_artifact_built"] is False
     assert report["summary"]["fallback_signatures"] == 1
     assert not (build_temp / "source_hosts.cpp").exists()
+
+
+def test_compiled_bundle_publishes_verified_native_callbacks(tmp_path, bundle_inputs):
+    if not shutil.which("c++"):
+        pytest.skip("building a Native Host callback requires a C++ compiler")
+    bundle, hosts = bundle_inputs
+    output = tmp_path / "bundle"
+    output.mkdir()
+    stale = output / "obsolete.so"
+    stale.touch()
+
+    manifest = bundle.build(
+        output,
+        hosts,
+        {"relu", "neg"},
+        source_root=ROOT,
+        build_temp=tmp_path / "build",
+    )
+
+    assert not stale.exists()
+    assert json.loads((output / "manifest.json").read_text()) == manifest
+    assert [entry["name"] for entry in manifest["compiled"]] == ["relu"]
+    assert [entry["name"] for entry in manifest["fallback"]] == ["neg"]
+    (artifact,) = output.glob("*.so")
+    assert manifest["artifacts"] == {
+        artifact.name: hashlib.sha256(artifact.read_bytes()).hexdigest()
+    }
+    report = json.loads((output / "coverage.json").read_text())
+    assert report["native_artifact_built"] is True
+    assert report["summary"] == manifest["coverage"]
+
+    spec = importlib.util.spec_from_file_location("_source_hosts", artifact)
+    callbacks = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(callbacks)
+    assert set(callbacks.callbacks) == {"relu"}
+    assert callbacks.callbacks["relu"] > 0
+    assert len(callbacks.metadata_hooks) == 1
+    assert not callbacks.typed_callbacks
+
+
+def test_bundle_recorder_retains_generated_and_forwarded_symbols(bundle_inputs):
+    bundle, hosts = bundle_inputs
+    provider = next(iter(hosts.originals.values()))
+    exec(
+        "class Descriptor:\n"
+        "    @staticmethod\n"
+        "    def shape():\n"
+        "        return (2, 4)\n",
+        provider.__dict__,
+    )
+    generated = ModuleType("_generated_bundle_provider")
+    generated.Descriptor = SimpleNamespace(shape=lambda: (2, 4))
+    generated.region = lambda: "generated region"
+    hosts.modules[provider.__name__] = generated
+    hosts.manifest["modules"][provider.__name__] = {"regions": [{"name": "region"}]}
+
+    def resolved_relu(value):
+        return provider.relu(value)
+
+    hosts.objects[id(provider.relu)] = resolved_relu
+
+    recorder = bundle.Recorder(hosts)
+
+    assert recorder.symbol(generated.Descriptor.shape) == {
+        "generated": provider.__name__,
+        "path": ["Descriptor", "shape"],
+    }
+    assert recorder.symbol(generated.region) == {
+        "generated": provider.__name__,
+        "path": ["region"],
+    }
+    assert recorder.symbol(resolved_relu) == {
+        "module": provider.__name__,
+        "path": ["relu"],
+    }
+    assert recorder.symbol(torch.ops.aten.relu.default.redispatch) == {
+        "operator": "aten::relu",
+        "overload": "default",
+        "method": "redispatch",
+    }

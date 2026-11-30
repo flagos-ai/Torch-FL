@@ -361,6 +361,8 @@ jobs:
           tests/unit/test_process_group_collectives.py
           tests/unit/test_quantization_convert.py
           tests/unit/test_soft_lowp_formats.py
+          tests/unit/test_static_launcher_pin.py::test_cuda_compile_passes_the_graph_and_scopes_wheel_options
+          tests/unit/test_static_launcher_pin.py::test_cuda_compile_failure_returns_eager_only_when_requested
           tests/unit/test_vendor_libtorch_overlay.py
           tests/unit/test_vendor_routing.py
 
