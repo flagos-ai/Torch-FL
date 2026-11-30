@@ -509,8 +509,30 @@ def main():
             print(output, flush=True)
             raise SystemExit(1)
         allow_crash = teardown_crash_allowed(test_environment)
+        command = test["command"]
+        if (
+            os.environ.get("REPORT_PLATFORM") == "mthreads"
+            and record["group_id"] == "profiler_contract"
+        ):
+            debugger = [
+                "gdb",
+                "--batch",
+                "--return-child-result",
+                "-ex",
+                "set disable-randomization off",
+                "-ex",
+                "set print thread-events off",
+                "-ex",
+                "run",
+                "-ex",
+                "bt 32",
+                "-ex",
+                "info sharedlibrary libmupti|libmusa|libtorch_fl",
+                "--args",
+            ]
+            command = shlex.join(debugger) + " " + command
         try:
-            returncode, output = run_command(test["command"], test_environment, workdir)
+            returncode, output = run_command(command, test_environment, workdir)
         except BaseException as error:
             record.update(
                 status="cancelled"

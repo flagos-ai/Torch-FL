@@ -440,6 +440,10 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
 fi
 
 cd "$REPO_ROOT"
+if [[ "$CI_STAGE" == "integration" ]] && ! command -v gdb >/dev/null 2>&1; then
+  DEBIAN_FRONTEND=noninteractive apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gdb
+fi
 # build_ext produces the libtorch_fl.so that package_data stages into the wheel,
 # and build and test share one job, so it must run in both stages. No device is
 # required here; the card was checked above for the integration stage.
