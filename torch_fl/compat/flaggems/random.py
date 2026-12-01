@@ -26,18 +26,17 @@ def fill_randn(out, seed: int):
     import triton
     from flag_gems.ops.randn import UNROLL, randn_kernel
 
-    parts = torch.view_as_real(out) if out.is_complex() else out
+    complex_output = out.is_complex()
+    parts = torch.view_as_real(out) if complex_output else out
     count = parts.numel()
 
     def grid(meta):
         return (triton.cdiv(count, meta["BLOCK"] * UNROLL),)
 
     randn_kernel[grid](parts, count, seed, 0)
-    if out.is_complex():
-        from flag_gems.ops.normal import transform_func_float_float
-
+    if complex_output:
         # PyTorch's complex standard normal has variance 1/2 per component.
-        transform_func_float_float(parts, 2**-0.5, 0.0, out0=parts)
+        return torch.view_as_complex(parts * (2**-0.5))
     return out
 
 

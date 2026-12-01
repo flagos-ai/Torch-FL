@@ -6382,14 +6382,12 @@ at::Tensor RandnGeneratorAdapter(at::IntArrayRef size, ::std::optional<at::Gener
   TORCH_CHECK(dt == at::kHalf || dt == at::kBFloat16 || dt == at::kFloat ||
               dt == at::kDouble || at::isComplexType(dt),
               "randn requires a floating-point or complex dtype, got ", dt);
-  const auto index = out.device().index();
-  if (out.numel() == 0) {
-    const auto source = generator->device();
-    TORCH_CHECK(!source.has_index() || source.index() == index,
-                "Expected a generator for flagos:", index, ", but found ", source);
-    return out;
-  }
-  const auto seed = c10::bit_cast<int64_t>(c10::flagos::ReserveSeed(generator, index));
+  const auto source = generator->device();
+  const auto target = out.device();
+  TORCH_CHECK(!source.has_index() || source.index() == target.index(),
+              "Expected a generator for ", target, ", but found ", source);
+  if (out.numel() == 0) return out;
+  const auto seed = c10::bit_cast<int64_t>(c10::flagos::ReserveSeed(generator, target.index()));
   return CallPythonOp_Generic("torch_fl.compat.flaggems.random.fill_randn", {out, seed});
 }
 REGISTER_IMPL_TO_DISPATCHER(RandnGeneratorFn, randn_generator_dispatcher, Backend::kFlagGems, RandnGeneratorAdapter)

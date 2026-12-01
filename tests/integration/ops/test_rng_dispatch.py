@@ -428,6 +428,20 @@ class TestRngSeedSource:
             sample.std(dim=0), reference.std(dim=0), rtol=0, atol=0.075
         )
 
+    @pytest.mark.dcu
+    @pytest.mark.main_ops
+    @pytest.mark.min_devices(2)
+    def test_hygon_randn_rejects_a_generator_for_another_device(self):
+        gen = torch.Generator(device="flagos:1").manual_seed(17)
+        state = gen.get_state()
+        for size in (0, 5):
+            with pytest.raises(
+                RuntimeError,
+                match="Expected a generator for flagos:0, but found flagos:1",
+            ):
+                torch.randn(size, device=DEVICE, generator=gen)
+            assert torch.equal(gen.get_state(), state)
+
     @pytest.mark.anyplatform
     @pytest.mark.main_ops
     def test_flagos_generator_does_not_reroute_cpu_op(self):
