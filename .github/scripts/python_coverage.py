@@ -59,7 +59,10 @@ COVERAGE_SCOPES = {
         ),
     ),
 }
-NVIDIA_EXTRA_INPUTS = ("native_host", "unit_probe", "extended_unit_probe", "codegen")
+EXTRA_COVERAGE_INPUTS = {
+    "nvidia": ("native_host", "unit_probe", "extended_unit_probe", "codegen"),
+    "ascend": ("codegen",),
+}
 CODEGEN_COVERAGE_SCHEMA = 1
 CODEGEN_IDENTITY = ("source_repository", "source_ref", "run_id", "run_attempt")
 
@@ -151,7 +154,7 @@ def prepare(directory, env_file):
 
 
 def merge(directory, output, platform, outcome, source_repository, source_ref):
-    """Report the installed wheel and verified extra NVIDIA executions."""
+    """Report the installed wheel and verified additional executions."""
     from coverage.exceptions import CoverageException
 
     directory = Path(directory).resolve()
@@ -166,43 +169,42 @@ def merge(directory, output, platform, outcome, source_repository, source_ref):
         "run_attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
     }
     inputs = {}
-    if platform == "nvidia":
-        for variant in NVIDIA_EXTRA_INPUTS:
-            label = variant.replace("_", "-")
-            evidence = directory / label
-            if not evidence.is_dir():
-                continue
-            inputs[variant] = None
-            try:
-                if variant == "codegen":
-                    inputs[variant] = read_codegen_coverage(evidence, run)
-                else:
-                    report, metadata, package = merge_wheel(
-                        evidence,
-                        evidence / f"coverage-{label}.json",
-                        run,
-                        variant=variant,
-                    )
-                    inputs[variant] = (
-                        report,
-                        metadata,
-                        source_hashes(report["files"], package),
-                    )
-            except (
-                OSError,
-                ValueError,
-                KeyError,
-                TypeError,
-                CoverageException,
-            ) as error:
-                print(
-                    f"::warning::Cannot report {label} Python coverage: {error}",
-                    file=sys.stderr,
+    for variant in EXTRA_COVERAGE_INPUTS.get(platform, ()):
+        label = variant.replace("_", "-")
+        evidence = directory / label
+        if not evidence.is_dir():
+            continue
+        inputs[variant] = None
+        try:
+            if variant == "codegen":
+                inputs[variant] = read_codegen_coverage(evidence, run)
+            else:
+                report, metadata, package = merge_wheel(
+                    evidence,
+                    evidence / f"coverage-{label}.json",
+                    run,
+                    variant=variant,
                 )
+                inputs[variant] = (
+                    report,
+                    metadata,
+                    source_hashes(report["files"], package),
+                )
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            CoverageException,
+        ) as error:
+            print(
+                f"::warning::Cannot report {label} Python coverage: {error}",
+                file=sys.stderr,
+            )
     ordinary = merge_wheel(directory, output, run)
-    if inputs:
+    if inputs or platform == "ascend":
         shutil.copyfile(output, directory / "coverage-ordinary-wheel.json")
-        nvidia_experiment(directory, output, ordinary, run, inputs)
+        merge_coverage_inputs(directory, output, ordinary, run, inputs)
 
 
 def source_hashes(files, package):
@@ -300,7 +302,7 @@ def coverage_delta(base_files, extra_files, base_hashes, extra_hashes, remaining
     }
 
 
-def nvidia_experiment(directory, output, ordinary, run, inputs):
+def merge_coverage_inputs(directory, output, ordinary, run, inputs):
     report, metadata, package = ordinary
     files = report["files"]
     remaining = {name: set(data["missing_lines"]) for name, data in files.items()}
@@ -317,7 +319,8 @@ def nvidia_experiment(directory, output, ordinary, run, inputs):
     }
     previous = "ordinary"
     coverage_inputs = [previous]
-    for variant in NVIDIA_EXTRA_INPUTS:
+    platform = run["platform"]
+    for variant in EXTRA_COVERAGE_INPUTS[platform]:
         if inputs.get(variant) is None:
             result[variant] = {"available": False, "reason": "report_unavailable"}
             continue
@@ -342,15 +345,15 @@ def nvidia_experiment(directory, output, ordinary, run, inputs):
         previous = variant
         coverage_inputs.append(variant)
     if len(coverage_inputs) > 1:
-        write_nvidia_coverage(directory, output, package, report, metadata, remaining)
+        write_merged_coverage(directory, output, package, report, metadata, remaining)
     metadata["coverage_inputs"] = coverage_inputs
     (directory / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
-    (directory / "nvidia-experiment.json").write_text(
+    (directory / f"{platform}-experiment.json").write_text(
         json.dumps(result, indent=2), encoding="utf-8"
     )
 
 
-def write_nvidia_coverage(directory, output, package, ordinary, metadata, remaining):
+def write_merged_coverage(directory, output, package, ordinary, metadata, remaining):
     """Export canonical line data through coverage.py, including region summaries."""
     import coverage
 
@@ -362,6 +365,7 @@ def write_nvidia_coverage(directory, output, package, ordinary, metadata, remain
     if not added:
         return
 
+    label = COVERAGE_SCOPES[metadata["platform"]][0]
     previous = Path.cwd()
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         report_path = Path(temp) / output.name
@@ -392,10 +396,12 @@ def write_nvidia_coverage(directory, output, package, ordinary, metadata, remain
                 for name, file in published["files"].items()
             )
         ):
-            raise ValueError("Combined NVIDIA report does not match verified line data")
+            raise ValueError(
+                f"Combined {label} report does not match verified line data"
+            )
         report_path.replace(output)
     print(
-        f"Published NVIDIA coverage with {sum(map(len, added.values()))} additional "
+        f"Published {label} coverage with {sum(map(len, added.values()))} additional "
         f"lines: {published['totals']['percent_covered']:.2f}%"
     )
 

@@ -428,7 +428,7 @@ jobs:
           if-no-files-found: ${{ steps.merge-report.outcome == 'success' && 'error' || 'warn' }}
 
       - name: Download Codegen line coverage
-        if: ${{ !cancelled() && inputs.platform == 'nvidia' && inputs.codegen_coverage_artifact != '' && steps.coverage-setup.outcome == 'success' }}
+        if: ${{ !cancelled() && (inputs.platform == 'nvidia' || inputs.platform == 'ascend') && inputs.codegen_coverage_artifact != '' && steps.coverage-setup.outcome == 'success' }}
         uses: actions/download-artifact@v4
         continue-on-error: true
         timeout-minutes: 2

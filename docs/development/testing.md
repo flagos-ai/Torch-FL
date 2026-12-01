@@ -468,17 +468,17 @@ extension build configuration.
 
 The Codegen job measures its Native Host semantics and vendor precision
 contract tests as they run on CPU PyTorch. In main CI and FlagCICD L2 runs,
-NVIDIA downloads the Codegen artifact
-from the current run. Its repository, source commit, run ID and run attempt must
-match. The merger compares the Codegen source hashes to the installed wheel
-and applies the same executable-line deduplication. Each verified input
-contributes independently.
+NVIDIA and Ascend download the Codegen artifact from the current run. Its
+repository, source commit, run ID and run attempt must match. The merger checks
+that the source hashes and executable statement counts match the installed
+wheel. It adds only previously uncovered executable lines within the
+platform's scope. Each verified input contributes independently.
 
 The coverage artifact retains the ordinary scoped report as
 `coverage-ordinary-wheel.json` and records line gains by input in
-`nvidia-experiment.json`. Missing or incomplete inputs are marked unavailable
-and contribute no lines. The `coverage_inputs` field in `metadata.json` lists
-the inputs used for the published report.
+`nvidia-experiment.json` or `ascend-experiment.json`. Missing or incomplete
+inputs are marked unavailable and contribute no lines. The `coverage_inputs`
+field in `metadata.json` lists the inputs used for the published report.
 
 `python_coverage.py merge` combines executed-line sets with coverage.py. JSON
 filenames use portable `torch_fl/...` paths. NVIDIA's published report uses the
@@ -506,10 +506,12 @@ unsaved coverage. Raw data, session markers and the merged JSON are retained in
 JSON itself is the unmodified native coverage.py report (`meta`, `files`,
 `totals`); provenance/completeness metadata stays in the separate artifact file.
 
-Recalculate a scoped result offline with `summarize-nvidia` or
-`summarize-ascend` by passing the full-wheel JSON and its matching
+Recalculate the ordinary wheel's scoped result offline with `summarize-nvidia`
+or `summarize-ascend` by passing the full-wheel JSON and its matching
 `metadata.json` from the extracted artifact. For artifacts created before
 scoping was enabled, use the platform report, such as `coverage-ascend.json`.
+For the final result including supplementary inputs, read the published
+platform report instead.
 
 ```bash
 python3 .github/scripts/python_coverage.py summarize-nvidia \

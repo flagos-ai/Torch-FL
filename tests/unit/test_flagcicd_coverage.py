@@ -372,8 +372,9 @@ def test_nvidia_experiment_counts_matching_lines_once_and_isolates_unit_probe(
     }
 
 
-def test_nvidia_accepts_codegen_coverage_only_for_matching_run_and_source(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("platform", ["nvidia", "ascend"])
+def test_platform_accepts_codegen_coverage_only_for_matching_run_and_source(
+    tmp_path, monkeypatch, platform
 ):
     workdir, reports, environment = _setup(tmp_path)
     installed = Path(
@@ -390,10 +391,15 @@ def test_nvidia_accepts_codegen_coverage_only_for_matching_run_and_source(
     package.mkdir(parents=True)
     for name in ("__init__.py", "model.py"):
         (package / name).write_bytes((installed / name).read_bytes())
+    for root in (package, installed):
+        (root / "compile").mkdir()
+        (root / "compile/__init__.py").touch()
+        (root / "compile/metal.py").write_text("METAL = True\n")
     (package / "unimported.py").write_text("def other():\n    return 42\n")
     (checkout / "probe.py").write_text(
         "from torch_fl import model, unimported\n"
-        "assert model.choose(False) == 'no' and unimported.other() == 42\n"
+        "from torch_fl.compile import metal\n"
+        "assert model.choose(False) == 'no' and unimported.other() == 42 and metal.METAL\n"
     )
     data = str(checkout / "coverage.data")
     report = checkout / "coverage.json"
@@ -438,15 +444,30 @@ def test_nvidia_accepts_codegen_coverage_only_for_matching_run_and_source(
     artifact = evidence / "codegen-coverage.json"
     REPORTING.pack_codegen(report, artifact, "flagos-ai/Torch-FL", "a" * 40)
 
-    published = _merge(reports, platform="nvidia")
+    published = _merge(reports, platform=platform)
+    ordinary_path = reports / "coverage-ordinary-wheel.json"
+    ordinary = json.loads(ordinary_path.read_text())
+    assert ordinary["files"]["torch_fl/model.py"]["missing_lines"] == [4, 7]
+    assert published["totals"]["num_statements"] == ordinary["totals"]["num_statements"]
+    assert (
+        published["totals"]["covered_lines"] == ordinary["totals"]["covered_lines"] + 1
+    )
     assert published["files"]["torch_fl/model.py"]["missing_lines"] == [7]
     assert published["files"]["torch_fl/unimported.py"]["executed_lines"] == []
+    assert "torch_fl/compile/metal.py" not in published["files"]
     assert _metadata(reports)["coverage_inputs"] == ["ordinary", "codegen"]
-    experiment = json.loads((reports / "nvidia-experiment.json").read_text())
+    experiment_path = reports / f"{platform}-experiment.json"
+    experiment = json.loads(experiment_path.read_text())
     assert experiment["codegen"]["new_lines_by_file"] == {"torch_fl/model.py": [4]}
-    assert (
-        experiment["codegen"]["omitted_files"]["torch_fl/unimported.py"]
-        == "different_source"
+    omitted = experiment["codegen"]["omitted_files"]
+    assert omitted["torch_fl/unimported.py"] == "different_source"
+    assert omitted["torch_fl/compile/metal.py"] == "outside_ordinary_wheel"
+
+    partial = _merge(reports, outcome="failure", platform=platform)
+    assert partial["files"]["torch_fl/model.py"]["missing_lines"] == [4, 7]
+    assert _metadata(reports)["coverage_inputs"] == ["ordinary"]
+    assert json.loads(experiment_path.read_text())["codegen"]["reason"] == (
+        "incomplete_evidence"
     )
 
     payload = json.loads(artifact.read_text())
@@ -457,9 +478,12 @@ def test_nvidia_accepts_codegen_coverage_only_for_matching_run_and_source(
         ("source_repository", "another/Torch-FL"),
     ):
         artifact.write_text(json.dumps({**payload, key: stale}))
-        ordinary = _merge(reports, platform="nvidia")
+        ordinary = _merge(reports, platform=platform)
         assert ordinary["files"]["torch_fl/model.py"]["missing_lines"] == [4, 7]
         assert _metadata(reports)["coverage_inputs"] == ["ordinary"]
+        assert json.loads(experiment_path.read_text())["codegen"]["reason"] == (
+            "report_unavailable"
+        )
 
 
 @pytest.fixture
@@ -680,6 +704,9 @@ def test_workflow_merger_and_uploader_use_same_container_relative_report(
     download = steps["Download Codegen line coverage"]
     # Coverage still runs if retaining the pytest reports fails.
     assert "!cancelled()" in download["if"]
+    assert (
+        "inputs.platform == 'nvidia' || inputs.platform == 'ascend'" in download["if"]
+    )
     workspace = tmp_path / "container workspace"
     workspace.mkdir()
     result = subprocess.run(
@@ -795,6 +822,9 @@ def test_ascend_report_keeps_shared_cuda_compatibility_in_its_scope(scoped_wheel
     }
     assert metadata["scope_version"] == "ascend-v1"
     assert metadata["complete"]
+    assert metadata["coverage_inputs"] == ["ordinary"]
+    experiment = json.loads((reports / "ascend-experiment.json").read_text())
+    assert experiment["codegen"] == {"available": False, "reason": "report_unavailable"}
     assert metadata["scope_conflicts"] == []
     assert (
         set(metadata["excluded_files"]) == set(full["files"]) - set(files) == excluded
