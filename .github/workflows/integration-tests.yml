@@ -345,6 +345,7 @@ jobs:
       # Resolve report paths inside the job container; github.workspace may
       # contain the runner host's checkout path instead of its container mount.
       - name: Retain pytest reports
+        id: retain-pytest-reports
         if: ${{ !cancelled() && steps.integration-tests.outcome != 'skipped' }}
         uses: actions/upload-artifact@v4
         continue-on-error: true
@@ -354,7 +355,19 @@ jobs:
           path: |
             pytest-${{ inputs.platform }}.json
             ${{ env.FLAGCICD_REPORT_DIR }}/
-          if-no-files-found: warn
+          if-no-files-found: ${{ steps.merge-report.outcome == 'success' && 'error' || 'warn' }}
+
+      - name: Retry pytest report upload
+        if: ${{ !cancelled() && steps.retain-pytest-reports.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 5
+        with:
+          name: pytest-${{ inputs.platform }}-${{ github.run_attempt }}
+          path: |
+            pytest-${{ inputs.platform }}.json
+            ${{ env.FLAGCICD_REPORT_DIR }}/
+          overwrite: true
+          if-no-files-found: ${{ steps.merge-report.outcome == 'success' && 'error' || 'warn' }}
 
       - name: Merge Python line coverage
         id: merge-coverage
