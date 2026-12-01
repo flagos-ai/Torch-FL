@@ -677,6 +677,9 @@ def test_workflow_merger_and_uploader_use_same_container_relative_report(
         (ROOT / ".github/workflows/integration-tests.yml").read_text()
     )["jobs"]["integration-tests"]
     steps = {s.get("id", s.get("name")): s for s in job["steps"]}
+    download = steps["Download Codegen line coverage"]
+    # Coverage still runs if retaining the pytest reports fails.
+    assert "!cancelled()" in download["if"]
     workspace = tmp_path / "container workspace"
     workspace.mkdir()
     result = subprocess.run(
