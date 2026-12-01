@@ -152,10 +152,12 @@ def native_host_wheel(tmp_path):
     return workdir, reports, environment, install
 
 
-def test_nvidia_pilot_collects_eager_and_common_child_in_their_own_wheel(
-    native_host_wheel,
+@pytest.mark.parametrize("platform", ["nvidia", "ascend"])
+def test_native_host_collects_selected_groups_and_common_child_in_their_own_wheel(
+    native_host_wheel, platform
 ):
     workdir, reports, environment, install = native_host_wheel
+    environment["REPORT_PLATFORM"] = platform
     helper = ROOT / "tests/integration/common/_native_host.py"
     sample = (
         f"import sys; sys.path.insert(0, {str(install)!r}); "
@@ -186,40 +188,80 @@ def test_nvidia_pilot_collects_eager_and_common_child_in_their_own_wheel(
             "PYTHONPATH": os.pathsep.join((str(install), environment["PYTHONPATH"]))
         },
     }
-    result = _run(environment, [common, eager])
+    groups = [common, eager]
+    if platform == "ascend":
+        ordinary_package = Path(
+            json.loads((reports / "manifest.json").read_text())["package_root"]
+        )
+        source = "def conformance():\n    return 'verified'\n"
+        for package in (ordinary_package, install / "torch_fl"):
+            (package / "conformance.py").write_text(source)
+        (workdir / "test_conformance.py").write_text(
+            "from torch_fl import conformance\n"
+            "def test_conformance(): assert conformance.conformance() == 'verified'\n"
+        )
+        groups.append(
+            {
+                **_group("Native FlagGems host conformance", "test_conformance.py"),
+                "group_id": "native_source_hosts",
+                "environment": eager["environment"],
+            }
+        )
+    result = _run(environment, groups)
     assert result.returncode == 0, result.stdout + result.stderr
-    ordinary = _merge(reports, platform="nvidia")
+    published = _merge(reports, platform=platform)
+    ordinary = json.loads((reports / "coverage-ordinary-wheel.json").read_text())
     native = reports / "native-host"
     report = json.loads((native / "coverage-native-host.json").read_text())
     metadata = json.loads((native / "native-host-metadata.json").read_text())
     assert metadata["complete"]
     assert metadata["wheel_variant"] == "native-host"
     assert metadata["wheel_sha256"] == "1" * 64
-    assert {s["group"] for s in metadata["sessions"]} == {
-        "Common regression",
-        "Eager operator regression",
-    }
-    assert len(metadata["sessions"]) == 2
+    assert sorted(s["group"] for s in metadata["sessions"]) == sorted(
+        group["name"] for group in groups
+    )
     assert report["files"]["torch_fl/model.py"]["executed_lines"] == [1, 2, 3, 4, 5]
     assert report["files"]["torch_fl/model.py"]["missing_lines"] == [6]
     assert report["files"]["torch_fl/__init__.py"]["executed_lines"] == [1, 2]
     assert ordinary["files"]["torch_fl/model.py"]["missing_lines"] == [4, 7]
+    assert published["files"]["torch_fl/model.py"]["missing_lines"] == [4, 7]
     assert [s["group"] for s in _metadata(reports)["sessions"]] == ["Common regression"]
+    assert _metadata(reports)["coverage_inputs"] == ["ordinary", "native_host"]
+    if platform == "ascend":
+        path = "torch_fl/conformance.py"
+        assert ordinary["files"][path]["executed_lines"] == []
+        assert published["files"][path]["executed_lines"] == [1, 2]
+        experiment = json.loads((reports / "ascend-experiment.json").read_text())
+        assert experiment["native_host"]["new_lines_by_file"] == {path: [1, 2]}
+        assert (
+            published["totals"]["num_statements"]
+            == ordinary["totals"]["num_statements"]
+        )
     assert list(reports.rglob("metadata.json")) == [reports / "metadata.json"]
 
     warning = "Common regression: Native-host child uses a different wheel"
     (native / "collection-warnings.txt").write_text(f"{warning}\n")
-    _merge(reports, platform="nvidia")
+    _merge(reports, platform=platform)
     metadata = json.loads((native / "native-host-metadata.json").read_text())
     assert not metadata["complete"]
     assert metadata["collection_warnings"] == [warning]
     assert _metadata(reports)["complete"]
+    assert _metadata(reports)["coverage_inputs"] == ["ordinary"]
 
 
-def test_nvidia_pilot_rejects_wrong_eager_wheel_without_losing_ordinary_coverage(
-    native_host_wheel, capsys
+@pytest.mark.parametrize(
+    ("platform", "group_id"),
+    [
+        ("nvidia", "eager_ops_regression"),
+        ("ascend", "eager_ops_regression"),
+        ("ascend", "native_source_hosts"),
+    ],
+)
+def test_rejects_wrong_native_wheel_without_losing_ordinary_coverage(
+    native_host_wheel, capsys, platform, group_id
 ):
     workdir, reports, environment, _ = native_host_wheel
+    environment["REPORT_PLATFORM"] = platform
     (workdir / "test_good.py").write_text(
         "from torch_fl import model\ndef test_good(): assert model.choose(True)\n"
     )
@@ -228,20 +270,59 @@ def test_nvidia_pilot_rejects_wrong_eager_wheel_without_losing_ordinary_coverage
         [
             _group("Ordinary regression", "test_good.py"),
             {
-                **_group("Eager operator regression", "test_good.py"),
-                "group_id": "eager_ops_regression",
+                **_group("Native regression", "test_good.py"),
+                "group_id": group_id,
             },
         ],
     )
     assert result.returncode == 0, result.stdout + result.stderr
     warnings = (reports / "native-host/collection-warnings.txt").read_text()
-    assert "Eager operator regression imports a different wheel" in warnings
-    _merge(reports, platform="nvidia")
+    assert "Native regression: pytest imports a different wheel" in warnings
+    _merge(reports, platform=platform)
     assert "Cannot report native-host Python coverage" in capsys.readouterr().err
     assert not (reports / "native-host/coverage-native-host.json").exists()
     metadata = _metadata(reports)
     assert metadata["complete"]
     assert [s["group"] for s in metadata["sessions"]] == ["Ordinary regression"]
+
+
+@pytest.mark.parametrize("platform", ["nvidia", "ascend"])
+def test_ordinary_wheel_subprocesses_are_combined_for_ascend(tmp_path, platform):
+    workdir, reports, environment = _setup(tmp_path)
+    environment["REPORT_PLATFORM"] = platform
+    (workdir / "probe.py").write_text(
+        "import subprocess, sys\n"
+        "from torch_fl import model\n"
+        "assert model.choose(False) == 'no'\n"
+        "subprocess.run([sys.executable, '-c', 'from torch_fl import model; "
+        "model.unused()'], check=True)\n"
+    )
+    (workdir / "test_probe.py").write_text(
+        "import subprocess, sys\n"
+        "from torch_fl import model\n"
+        "def test_probe():\n"
+        "    assert model.choose(True) == 'yes'\n"
+        "    subprocess.run([sys.executable, 'probe.py'], check=True)\n"
+    )
+    result = _run(
+        environment,
+        [
+            {
+                **_group("Runtime conformance", "test_probe.py"),
+                "group_id": "runtime_conformance",
+            }
+        ],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = _merge(reports, platform=platform)
+    assert report["files"]["torch_fl/model.py"]["missing_lines"] == (
+        [] if platform == "ascend" else [4, 7]
+    )
+    metadata = _metadata(reports)
+    assert metadata["complete"]
+    assert [session["group"] for session in metadata["sessions"]] == [
+        "Runtime conformance"
+    ]
 
 
 def test_nvidia_experiment_counts_matching_lines_once_and_isolates_unit_probe(
@@ -372,9 +453,12 @@ def test_nvidia_experiment_counts_matching_lines_once_and_isolates_unit_probe(
     }
 
 
-@pytest.mark.parametrize("platform", ["nvidia", "ascend"])
-def test_platform_accepts_codegen_coverage_only_for_matching_run_and_source(
-    tmp_path, monkeypatch, platform
+@pytest.mark.parametrize(
+    ("platform", "variant"),
+    [("nvidia", "codegen"), ("ascend", "codegen"), ("ascend", "agnostic")],
+)
+def test_platform_accepts_cpu_coverage_only_for_matching_run_and_source(
+    tmp_path, monkeypatch, platform, variant
 ):
     workdir, reports, environment = _setup(tmp_path)
     installed = Path(
@@ -439,10 +523,10 @@ def test_platform_accepts_codegen_coverage_only_for_matching_run_and_source(
     monkeypatch.setenv("GITHUB_RUN_ID", "812")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
     monkeypatch.setattr(REPORTING, "ROOT", checkout)
-    evidence = reports / "codegen"
+    evidence = reports / variant
     evidence.mkdir()
-    artifact = evidence / "codegen-coverage.json"
-    REPORTING.pack_codegen(report, artifact, "flagos-ai/Torch-FL", "a" * 40)
+    artifact = evidence / f"{variant}-coverage.json"
+    REPORTING.pack_source_coverage(report, artifact, "flagos-ai/Torch-FL", "a" * 40)
 
     published = _merge(reports, platform=platform)
     ordinary_path = reports / "coverage-ordinary-wheel.json"
@@ -455,18 +539,18 @@ def test_platform_accepts_codegen_coverage_only_for_matching_run_and_source(
     assert published["files"]["torch_fl/model.py"]["missing_lines"] == [7]
     assert published["files"]["torch_fl/unimported.py"]["executed_lines"] == []
     assert "torch_fl/compile/metal.py" not in published["files"]
-    assert _metadata(reports)["coverage_inputs"] == ["ordinary", "codegen"]
+    assert _metadata(reports)["coverage_inputs"] == ["ordinary", variant]
     experiment_path = reports / f"{platform}-experiment.json"
     experiment = json.loads(experiment_path.read_text())
-    assert experiment["codegen"]["new_lines_by_file"] == {"torch_fl/model.py": [4]}
-    omitted = experiment["codegen"]["omitted_files"]
+    assert experiment[variant]["new_lines_by_file"] == {"torch_fl/model.py": [4]}
+    omitted = experiment[variant]["omitted_files"]
     assert omitted["torch_fl/unimported.py"] == "different_source"
     assert omitted["torch_fl/compile/metal.py"] == "outside_ordinary_wheel"
 
     partial = _merge(reports, outcome="failure", platform=platform)
     assert partial["files"]["torch_fl/model.py"]["missing_lines"] == [4, 7]
     assert _metadata(reports)["coverage_inputs"] == ["ordinary"]
-    assert json.loads(experiment_path.read_text())["codegen"]["reason"] == (
+    assert json.loads(experiment_path.read_text())[variant]["reason"] == (
         "incomplete_evidence"
     )
 
@@ -481,7 +565,7 @@ def test_platform_accepts_codegen_coverage_only_for_matching_run_and_source(
         ordinary = _merge(reports, platform=platform)
         assert ordinary["files"]["torch_fl/model.py"]["missing_lines"] == [4, 7]
         assert _metadata(reports)["coverage_inputs"] == ["ordinary"]
-        assert json.loads(experiment_path.read_text())["codegen"]["reason"] == (
+        assert json.loads(experiment_path.read_text())[variant]["reason"] == (
             "report_unavailable"
         )
 
@@ -707,6 +791,20 @@ def test_workflow_merger_and_uploader_use_same_container_relative_report(
     assert (
         "inputs.platform == 'nvidia' || inputs.platform == 'ascend'" in download["if"]
     )
+    agnostic = steps["Download platform-agnostic line coverage"]
+    assert "!cancelled()" in agnostic["if"]
+    assert "inputs.platform == 'ascend'" in agnostic["if"]
+    assert agnostic["with"]["path"] == "${{ env.FLAGCICD_COVERAGE_DIR }}/agnostic"
+    for filename, platform_job, producer in (
+        ("ci.yml", "platform-pipeline", "agnostic-checks"),
+        ("flagcicd-entry.yml", "platforms", "agnostic"),
+    ):
+        caller = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
+        job = caller["jobs"][platform_job]
+        assert producer in job["needs"]
+        assert job["with"]["agnostic_coverage_artifact"] == (
+            "${{ needs." + producer + ".outputs.coverage_artifact }}"
+        )
     workspace = tmp_path / "container workspace"
     workspace.mkdir()
     result = subprocess.run(

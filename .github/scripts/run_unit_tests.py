@@ -144,6 +144,13 @@ def shared_cpu_files(root):
                         else:
                             expanded.append(arg)
                     args = expanded
+                    if args[1:4] == ["-m", "coverage", "run"]:
+                        index = 4
+                        while index < len(args) and args[index].startswith(
+                            ("--rcfile=", "--include=")
+                        ):
+                            index += 1
+                        args = args[:1] + args[index:]
                     if args[:3] not in (
                         ["python", "-m", "pytest"],
                         ["python3", "-m", "pytest"],

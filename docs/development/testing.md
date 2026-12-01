@@ -448,12 +448,18 @@ including the worker's exit status. Collection measures Python in the selected
 installed package. C/C++ extensions, external dependencies and device kernels
 require their own measurements.
 
-The NVIDIA pilot collects the eager operator regression and the common
+NVIDIA and Ascend collect the eager operator regression and the common
 regression's explicitly instrumented native-host children against the verified
-native-host wheel. The coverage artifact contains their separate report under
+native-host wheel. Ascend also collects its Native FlagGems host conformance
+suite against that wheel. The coverage artifact contains their separate report under
 `native-host/coverage-native-host.json`. Its `native-host-metadata.json` records
-the wheel SHA-256, source revision, scope and session status. Pilot setup
+the wheel SHA-256, source revision, scope and session status. Collection setup
 warnings are saved under `native-host/collection-warnings.txt`.
+
+In Ascend's integration tests, coverage.py also measures Python subprocesses
+from the parent pytest session. Each process is limited to the wheel selected
+for that session. The common regression records its explicit Native Host
+children separately from its ordinary-wheel subprocesses.
 
 The published NVIDIA report uses the ordinary wheel's NVIDIA scope. It adds
 missing executable lines hit by the Native Host wheel and the installed-wheel
@@ -472,7 +478,9 @@ NVIDIA and Ascend download the Codegen artifact from the current run. Its
 repository, source commit, run ID and run attempt must match. The merger checks
 that the source hashes and executable statement counts match the installed
 wheel. It adds only previously uncovered executable lines within the
-platform's scope. Each verified input contributes independently.
+platform's scope. Ascend also uses the line data from the existing
+platform-agnostic unit-test job, using the same identity and source checks.
+Each verified input contributes independently.
 
 The coverage artifact retains the ordinary scoped report as
 `coverage-ordinary-wheel.json` and records line gains by input in

@@ -61,10 +61,11 @@ COVERAGE_SCOPES = {
 }
 EXTRA_COVERAGE_INPUTS = {
     "nvidia": ("native_host", "unit_probe", "extended_unit_probe", "codegen"),
-    "ascend": ("codegen",),
+    "ascend": ("codegen", "native_host", "agnostic"),
 }
-CODEGEN_COVERAGE_SCHEMA = 1
-CODEGEN_IDENTITY = ("source_repository", "source_ref", "run_id", "run_attempt")
+SOURCE_COVERAGE_SCHEMA = 1
+SOURCE_COVERAGE_IDENTITY = ("source_repository", "source_ref", "run_id", "run_attempt")
+SOURCE_COVERAGE_INPUTS = {"codegen": "Codegen", "agnostic": "Platform-agnostic"}
 
 
 def coverage_scope(full_report, platform):
@@ -176,8 +177,8 @@ def merge(directory, output, platform, outcome, source_repository, source_ref):
             continue
         inputs[variant] = None
         try:
-            if variant == "codegen":
-                inputs[variant] = read_codegen_coverage(evidence, run)
+            if variant in SOURCE_COVERAGE_INPUTS:
+                inputs[variant] = read_source_coverage(evidence, run, variant)
             else:
                 report, metadata, package = merge_wheel(
                     evidence,
@@ -214,12 +215,12 @@ def source_hashes(files, package):
     }
 
 
-def pack_codegen(report_path, output, source_repository, source_ref):
+def pack_source_coverage(report_path, output, source_repository, source_ref):
     """Save a portable report and the actual checked-out source identities."""
     report = json.loads(report_path.read_text(encoding="utf-8"))
     package = ROOT / "torch_fl"
     if report["meta"]["branch_coverage"] or not report["totals"]["covered_lines"]:
-        raise ValueError("Codegen coverage requires measured Python lines")
+        raise ValueError("Source coverage requires measured Python lines")
     for name in report["files"]:
         path = Path(name)
         if (
@@ -227,9 +228,9 @@ def pack_codegen(report_path, output, source_repository, source_ref):
             or path.as_posix() != name
             or not (ROOT / path).resolve().is_relative_to(package)
         ):
-            raise ValueError(f"Unexpected Codegen coverage source: {name}")
+            raise ValueError(f"Unexpected coverage source: {name}")
     payload = {
-        "schema_version": CODEGEN_COVERAGE_SCHEMA,
+        "schema_version": SOURCE_COVERAGE_SCHEMA,
         "source_repository": source_repository,
         "source_ref": source_ref,
         "run_id": os.environ["GITHUB_RUN_ID"],
@@ -240,17 +241,18 @@ def pack_codegen(report_path, output, source_repository, source_ref):
     output.write_text(json.dumps(payload), encoding="utf-8")
 
 
-def read_codegen_coverage(directory, run):
+def read_source_coverage(directory, run, variant):
     """Accept GitHub's artifact for this source revision and run attempt."""
     payload = json.loads(
-        (directory / "codegen-coverage.json").read_text(encoding="utf-8")
+        (directory / f"{variant}-coverage.json").read_text(encoding="utf-8")
     )
+    label = SOURCE_COVERAGE_INPUTS[variant]
     if (
-        payload["schema_version"] != CODEGEN_COVERAGE_SCHEMA
+        payload["schema_version"] != SOURCE_COVERAGE_SCHEMA
         or not run["run_id"]
-        or any(payload[key] != run[key] for key in CODEGEN_IDENTITY)
+        or any(payload[key] != run[key] for key in SOURCE_COVERAGE_IDENTITY)
     ):
-        raise ValueError("Codegen coverage does not match this source and run attempt")
+        raise ValueError(f"{label} coverage does not match this source and run attempt")
     report = payload["report"]
     hashes = payload["source_sha256"]
     files = report["files"]
@@ -267,7 +269,7 @@ def read_codegen_coverage(directory, run):
             for file in files.values()
         )
     ):
-        raise ValueError("Codegen coverage requires line data and source hashes")
+        raise ValueError(f"{label} coverage requires line data and source hashes")
     return report, {"complete": True, "sessions": []}, hashes
 
 
@@ -526,7 +528,7 @@ def main():
     combine.add_argument("--outcome", choices=["success", "failure"], required=True)
     combine.add_argument("--source-repository", required=True)
     combine.add_argument("--source-ref", required=True)
-    pack = subcommands.add_parser("pack-codegen")
+    pack = subcommands.add_parser("pack-source-coverage", aliases=["pack-codegen"])
     pack.add_argument("--report", type=Path, required=True)
     pack.add_argument("--output", type=Path, required=True)
     pack.add_argument("--source-repository", required=True)
@@ -540,8 +542,10 @@ def main():
     args = parser.parse_args()
     if args.command == "prepare":
         prepare(args.report_dir, args.env_file)
-    elif args.command == "pack-codegen":
-        pack_codegen(args.report, args.output, args.source_repository, args.source_ref)
+    elif args.command in {"pack-source-coverage", "pack-codegen"}:
+        pack_source_coverage(
+            args.report, args.output, args.source_repository, args.source_ref
+        )
     elif hasattr(args, "scope_platform"):
         try:
             summary = summarize_scope(

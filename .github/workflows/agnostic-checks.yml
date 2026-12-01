@@ -63,6 +63,10 @@ on:
         required: false
         type: string
         default: ''
+    outputs:
+      coverage_artifact:
+        description: Line coverage artifact from the platform-agnostic unit tests
+        value: ${{ jobs.agnostic-checks.outputs.coverage_artifact }}
   workflow_dispatch:
 
 jobs:
@@ -70,6 +74,8 @@ jobs:
     name: Platform-agnostic checks
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      coverage_artifact: ${{ steps.upload-agnostic-coverage.outcome == 'success' && format('agnostic-coverage-{0}', github.run_attempt) || '' }}
     defaults:
       run:
         shell: bash
@@ -100,6 +106,8 @@ jobs:
           done
 
       - name: Run platform-agnostic unit tests
+        env:
+          COVERAGE_FILE: ${{ runner.temp }}/torch-fl-agnostic.coverage
         run: |
           set -euo pipefail
           tests=(
@@ -175,7 +183,32 @@ jobs:
             tests/unit/test_release_publishing.py
             tests/unit/test_wheel_preflight.py
           )
-          python -m pytest "${tests[@]}" -v --tb=short -p no:cacheprovider
+          python -m coverage run --rcfile=/dev/null --include="$PWD/torch_fl/*" \
+            -m pytest "${tests[@]}" -v --tb=short -p no:cacheprovider
+
+      - name: Package platform-agnostic line coverage
+        id: package-agnostic-coverage
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          COVERAGE_FILE: ${{ runner.temp }}/torch-fl-agnostic.coverage
+          SOURCE_REPOSITORY: ${{ inputs.checkout_repository || github.repository }}
+        run: |
+          python -m coverage json --rcfile=/dev/null -o "$RUNNER_TEMP/agnostic-lines.json"
+          python .github/scripts/python_coverage.py pack-source-coverage \
+            --report "$RUNNER_TEMP/agnostic-lines.json" --output "$RUNNER_TEMP/agnostic-coverage.json" \
+            --source-repository "$SOURCE_REPOSITORY" --source-ref "$(git rev-parse HEAD)"
+
+      - name: Retain platform-agnostic line coverage
+        id: upload-agnostic-coverage
+        if: steps.package-agnostic-coverage.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: agnostic-coverage-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/agnostic-coverage.json
+          if-no-files-found: error
 
       # A trusted dispatch can test a source commit from before this entry existed.
       - name: Run FlagCICD entry contract tests

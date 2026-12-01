@@ -12,14 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Collect top-level pytest runs and explicitly selected native-host children."""
+"""Collect installed-wheel coverage from integration tests and their children."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import importlib.util
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -27,6 +28,10 @@ import pytest
 
 
 NATIVE_HOST_COVERAGE_DIR = "FLAGCICD_NATIVE_HOST_COVERAGE_DIR"
+NATIVE_HOST_WHEEL_GROUPS = {
+    "nvidia": {"eager_ops_regression"},
+    "ascend": {"eager_ops_regression", "native_source_hosts"},
+}
 
 
 class CoverageSession:
@@ -73,6 +78,16 @@ class CoverageSession:
         try:
             self.collector.stop()
             self.collector.save()
+            if self.collector.get_option("run:parallel"):
+                # Coverage.py gives each process its own file. Fold them into
+                # the existing pytest session file before marking it complete.
+                import coverage
+
+                combined = coverage.Coverage(
+                    data_file=str(self.marker.with_suffix(".data")), config_file=False
+                )
+                combined.combine(strict=True)
+                combined.save()
             if exitstatus is not None:
                 record_exitcode(self.marker, exitstatus)
         except Exception as error:
@@ -99,17 +114,23 @@ def record_exitcode(marker, exitstatus):
     )
 
 
-def start_coverage(directory, package, group):
+def start_coverage(directory, package, group, *, subprocesses=False):
     marker = coverage_marker(directory, group)
     import coverage
 
-    collector = coverage.Coverage(
-        data_file=str(marker.with_suffix(".data")),
-        config_file=False,
-        source=[str(package)],
-        branch=False,
-    )
-    collector.start()
+    with tempfile.TemporaryDirectory() if subprocesses else nullcontext() as temp:
+        config_file = False
+        if temp is not None:
+            config_path = Path(temp) / ".coveragerc"
+            config_path.write_text("[run]\npatch = subprocess\n", encoding="utf-8")
+            config_file = str(config_path)
+        collector = coverage.Coverage(
+            data_file=str(marker.with_suffix(".data")),
+            config_file=config_file,
+            source=[str(package)],
+            branch=False,
+        )
+        collector.start()
     return CoverageSession(collector, marker, package)
 
 
@@ -189,8 +210,8 @@ def pytest_load_initial_conftests(early_config):
     unit_probe = os.environ.pop("FLAGCICD_NVIDIA_UNIT_PROBE", "")
     if not directory:
         return
-    # Only actual groups/per-file runs inherit activation from their runner.
-    # A pytest fixture's own sample subprocess must not add coverage sessions.
+    # Only the runner starts new pytest sessions. Subprocess coverage below
+    # shares its parent session and is limited to the same wheel.
     plugins = [
         name
         for name in os.environ.get("PYTEST_PLUGINS", "").split(",")
@@ -206,6 +227,9 @@ def pytest_load_initial_conftests(early_config):
         package = Path(manifest["package_root"])
         group_id = os.environ.get("FLAGCICD_GROUP_ID")
         group = os.environ.get("FLAGCICD_TEST_GROUP", "")
+        platform = os.environ.get("REPORT_PLATFORM")
+        native_groups = NATIVE_HOST_WHEEL_GROUPS.get(platform, ())
+        uses_native_wheel = group_id in native_groups
         if unit_probe:
             directory /= {"1": "unit-probe", "extended": "extended-unit-probe"}[
                 unit_probe
@@ -216,26 +240,23 @@ def pytest_load_initial_conftests(early_config):
             (directory / "manifest.json").write_text(
                 json.dumps(manifest), encoding="utf-8"
             )
-        elif os.environ.get("REPORT_PLATFORM") == "nvidia" and group_id in {
-            "common_regression",
-            "eager_ops_regression",
-        }:
+        elif native_groups and (uses_native_wheel or group_id == "common_regression"):
             try:
                 native, native_package = native_host_directory(directory, package)
-                if group_id == "eager_ops_regression":
+                if uses_native_wheel:
                     if not imports_package(native_package):
-                        raise ValueError(
-                            "Eager operator regression imports a different wheel"
-                        )
+                        raise ValueError("pytest imports a different wheel")
                     directory, package = native, native_package
                 else:
                     os.environ[NATIVE_HOST_COVERAGE_DIR] = str(native)
             except Exception as error:
                 warn_native_host(directory / "native-host", group, error)
-                if group_id == "eager_ops_regression":
+                if uses_native_wheel:
                     return
         early_config.pluginmanager.register(
-            start_coverage(directory, package, group),
+            start_coverage(
+                directory, package, group, subprocesses=platform == "ascend"
+            ),
             "flagcicd_python_coverage_session",
         )
     except Exception as error:

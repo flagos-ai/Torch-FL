@@ -81,6 +81,11 @@ on:
         required: false
         type: string
         default: ''
+      agnostic_coverage_artifact:
+        description: Optional platform-agnostic line coverage artifact from this run
+        required: false
+        type: string
+        default: ''
     secrets:
       FLAGCICD_API_TOKEN:
         description: Optional token for publishing pytest results and Python coverage to FlagCICD
@@ -435,6 +440,15 @@ jobs:
         with:
           name: ${{ inputs.codegen_coverage_artifact }}
           path: ${{ env.FLAGCICD_COVERAGE_DIR }}/codegen
+
+      - name: Download platform-agnostic line coverage
+        if: ${{ !cancelled() && inputs.platform == 'ascend' && inputs.agnostic_coverage_artifact != '' && steps.coverage-setup.outcome == 'success' }}
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: ${{ inputs.agnostic_coverage_artifact }}
+          path: ${{ env.FLAGCICD_COVERAGE_DIR }}/agnostic
 
       - name: Merge Python line coverage
         id: merge-coverage
