@@ -198,3 +198,30 @@ def test_tensorwise_fp8_output_saturates():
     # Native CUDA returns the signed E4M3FN maximum for both overflows.
     expected[0, :2] = torch.tensor([0x7E, 0xFE], dtype=torch.uint8)
     torch.testing.assert_close(result.view(torch.uint8).cpu(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("batched", [False, True])
+def test_fp4_rhs_expands_along_packed_k(batched):
+    # The nibbles in 0x42 are [1, 2]. Each RHS column has a distinct pair.
+    raw_a = torch.tensor([[0x42]], dtype=torch.uint8)
+    raw_b = torch.tensor([[0x21, 0x43, 0x65]], dtype=torch.uint8)
+    expected = torch.tensor([[2.5, 5.5, 11.0]], dtype=torch.bfloat16)
+    matmul = torch.mm
+    if batched:
+        raw_a = raw_a.unsqueeze(0)
+        raw_b = raw_b.unsqueeze(0)
+        expected = expected.unsqueeze(0)
+        matmul = torch.bmm
+    device = torch.device("flagos:0")
+    a_bytes, b_bytes = raw_a.to(device), raw_b.to(device)
+    a = a_bytes.view(torch.float4_e2m1fn_x2)
+    b = b_bytes.view(torch.float4_e2m1fn_x2)
+    assert a.untyped_storage().nbytes() == raw_a.numel()
+    assert b.untyped_storage().nbytes() == raw_b.numel()
+    assert a.data_ptr() == a_bytes.data_ptr()
+    assert b.data_ptr() == b_bytes.data_ptr()
+    if getattr(torch.ops.flagos, "_has_software_scaled_mm", None) is not None:
+        result = matmul(a, b)
+        assert result.device == device
+        torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
