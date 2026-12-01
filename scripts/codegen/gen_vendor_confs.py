@@ -3488,6 +3488,7 @@ HYGON_HOST_FLAGGEMS_MEASURED = {
     "mean.out",
     "cat.out",
     "embedding_dense_backward",
+    "randn.generator",
 }
 
 
