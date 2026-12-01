@@ -21,8 +21,7 @@ and was easy to miss. They now live in `.github/scripts/lib/set_env_common.sh`,
 which every script sources. This keeps it that way: the library defines them,
 no script redefines them, and every script sources the library.
 
-Pure text: the scripts cannot be executed here (they provision vendor
-environments), but the wiring is fully visible in their source.
+Checks the shared wiring and exercises bootstrap paths with stubbed commands.
 """
 
 import re
@@ -252,3 +251,56 @@ pip_error_is_permanent "$1"
     ).stdout
     assert "Tunnel connection failed: 503" in reason
     assert "allowlist" in reason
+
+
+def test_enflame_seeds_a_venv_when_ensurepip_is_missing(tmp_path):
+    hook = (HOOKS_DIR / "set_env_enflame.sh").read_text(encoding="utf-8")
+    start = hook.index("\nPREBUILT_VENV=")
+    stop = hook.index('\nif [[ "$VENV_ROOT" != "$PREBUILT_VENV" ]]; then', start)
+    prepare_venv = hook[start:stop]
+    script = r"""
+source "$1"
+export TORCH_FL_VENV_ROOT="$2/venv"
+export PYTHONPATH=/vendor/site-packages
+VENDOR_PYTHON=vendor_python
+PIP_INDEX_URL_ARG=https://pypi.example.test/simple
+
+vendor_python() {
+  [[ -z "$PYTHONPATH" && "$PYTHONNOUSERSITE" == 1 ]] || return 1
+  case "$*" in
+    "-m venv --clear $TORCH_FL_VENV_ROOT")
+      return 1
+      ;;
+    "-m pip --python vendor_python --version")
+      return 0
+      ;;
+    "-m venv --clear --without-pip $TORCH_FL_VENV_ROOT")
+      mkdir -p "$TORCH_FL_VENV_ROOT/bin"
+      cat > "$TORCH_FL_VENV_ROOT/bin/python" <<'PYTHON'
+#!/usr/bin/env bash
+[[ "$*" == "-m pip --version" && -f "${0%/bin/python}/pip-seeded" ]]
+PYTHON
+      chmod +x "$TORCH_FL_VENV_ROOT/bin/python"
+      ;;
+    "-m pip --python $TORCH_FL_VENV_ROOT/bin/python install --only-binary=:all: --index-url $PIP_INDEX_URL_ARG pip")
+      touch "$TORCH_FL_VENV_ROOT/pip-seeded"
+      ;;
+    *)
+      return 2
+      ;;
+  esac
+}
+
+apt-get() {
+  echo "unexpected apt-get" >&2
+  return 3
+}
+"""
+    done = subprocess.run(
+        ["bash", "-euc", script + prepare_venv, "bash", str(LIB), str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (tmp_path / "venv" / "pip-seeded").is_file()
