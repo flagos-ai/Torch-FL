@@ -6367,4 +6367,30 @@ at::Tensor & MulOutFlagGems(const at::Tensor & self, const at::Tensor & other, a
 REGISTER_IMPL_TO_DISPATCHER(MulOutFn, mul_out_dispatcher, Backend::kFlagGems, MulOutFlagGems)
 } // namespace at::native::flagos
 #endif
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && defined(USE_DCU)
+#include <ATen/ops/randn_native.h>
+#include <c10/util/bit_cast.h>
+#include "runtime/generator.h"
+namespace at::native::flagos {
+at::Tensor RandnGeneratorAdapter(at::IntArrayRef size, ::std::optional<at::Generator> generator, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory) {
+  if (!generator || !generator->device().is_privateuseone() ||
+      !device || !device->is_privateuseone()) {
+    return at::native::randn(size, generator, dtype, layout, device, pin_memory);
+  }
+  auto out = at::empty(size, dtype, layout, device, pin_memory, std::nullopt);
+  const auto dt = out.scalar_type();
+  TORCH_CHECK(dt == at::kHalf || dt == at::kBFloat16 || dt == at::kFloat ||
+              dt == at::kDouble || at::isComplexType(dt),
+              "randn requires a floating-point or complex dtype, got ", dt);
+  const auto source = generator->device();
+  const auto target = out.device();
+  TORCH_CHECK(!source.has_index() || source.index() == target.index(),
+              "Expected a generator for ", target, ", but found ", source);
+  if (out.numel() == 0) return out;
+  const auto seed = c10::bit_cast<int64_t>(c10::flagos::ReserveSeed(generator, target.index()));
+  return CallPythonOp_Generic("torch_fl.compat.flaggems.random.fill_randn", {out, seed});
+}
+REGISTER_IMPL_TO_DISPATCHER(RandnGeneratorFn, randn_generator_dispatcher, Backend::kFlagGems, RandnGeneratorAdapter)
+} // namespace at::native::flagos
+#endif
 // END GENERATED FLAGGEMS OUT ADAPTERS

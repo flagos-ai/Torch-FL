@@ -119,14 +119,11 @@ def _module_op_set(module_path: Path, name: str) -> set[str]:
 
 
 def _conf_flagos_python_ops() -> set[str]:
-    """Provider coverage plus explicitly generated functional out adapters.
-
-    Out adapters compose configured functional routes and copies. The
-    generator records those adapters separately from published provider
-    coverage.
-    """
-    return _module_op_set(_COVERAGE, "FLAGGEMS_PYTHON_OPS") | _codegen_op_set(
-        "FLAGGEMS_OUT_ADAPTERS"
+    """Provider coverage plus the explicit out and factory adapters."""
+    return (
+        _module_op_set(_COVERAGE, "FLAGGEMS_PYTHON_OPS")
+        | _codegen_op_set("FLAGGEMS_OUT_ADAPTERS")
+        | _codegen_op_set("FLAGGEMS_FACTORY_ADAPTERS")
     )
 
 
@@ -316,8 +313,8 @@ class TestFlagGemsConfConsistency:
         raised ``TypeError: dynamic_func() missing 1 required positional
         argument: 'BLOCK_N'`` on MetaX hardware).
 
-        Torch-FL supplies portable indexed reduction adapters and a cuDNN
-        convolution adapter for NVIDIA Native Host builds.
+        Torch-FL also supplies indexed reductions, explicit-generator sampling,
+        and a cuDNN convolution adapter.
         """
         paths = re.findall(
             r'CallPythonOp_\w+\("([^"]+)"',
@@ -328,6 +325,7 @@ class TestFlagGemsConfConsistency:
             f"torch_fl.compat.flaggems.reductions.{name}"
             for name in ("argmin", "max_dim", "min_dim")
         }
+        adapters.add("torch_fl.compat.flaggems.random.fill_randn")
         adapters.add("torch_fl.accelerator.nvidia._cudnn.convolution")
         assert adapters.issubset(paths), sorted(adapters.difference(paths))
         noncanonical = sorted(
