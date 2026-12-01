@@ -280,12 +280,21 @@ add_library(${LIBRARY_NAME} SHARED ${_torch_fl_sources})
 if(_flagos_is_musa AND FLAGOS_BUILD_VENDOR)
   find_program(FLAGOS_MUSA_COMPILER NAMES mcc
     HINTS "$ENV{MUSA_HOME}/bin" "/usr/local/musa/bin" REQUIRED)
+  # The device compiler can select a different GCC installation from CMake's
+  # host compiler. Use the host compiler's C++ headers for the generated object.
+  set(_musa_host_include_flags)
+  foreach(_host_include IN LISTS CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
+    if(_host_include MATCHES "/c[+][+](/|$)")
+      list(APPEND _musa_host_include_flags -isystem "${_host_include}")
+    endif()
+  endforeach()
   set(_musa_foreach_dir "${CMAKE_CURRENT_SOURCE_DIR}/aten/backends/mthreads/generated")
   set(_musa_foreach_object "${CMAKE_CURRENT_BINARY_DIR}/musa_foreach_device.o")
   add_custom_command(
     OUTPUT "${_musa_foreach_object}"
     COMMAND "${FLAGOS_MUSA_COMPILER}" -x musa -std=c++17 -O3 -fPIC
       --offload-arch=mp_22 --offload-arch=mp_31 -ffp-contract=off
+      ${_musa_host_include_flags}
       -c "${_musa_foreach_dir}/musa_foreach.mu" -o "${_musa_foreach_object}"
     DEPENDS "${_musa_foreach_dir}/musa_foreach.mu" "${_musa_foreach_dir}/musa_foreach.h"
     VERBATIM)
