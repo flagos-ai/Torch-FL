@@ -52,6 +52,7 @@ container_volumes:
 
 integration_environment:
   FLAGCICD_HYGON_FLAGGEMS_WORKERS: "8"
+  FLAGCICD_HYGON_OVERLAP_NATIVE_HOST: "1"
 
 # DCU is non-NVIDIA: expose the /dev/kfd and /dev/dri device nodes through
 # --privileged (mirrors the MetaX layout) instead of --gpus all.
