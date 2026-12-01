@@ -509,8 +509,18 @@ def main():
             print(output, flush=True)
             raise SystemExit(1)
         allow_crash = teardown_crash_allowed(test_environment)
+        command = test["command"]
+        if (
+            test_environment.get("REPORT_PLATFORM") == "hygon"
+            and test_environment.get("FLAGCICD_HYGON_FLAGGEMS_WORKERS", "1") != "1"
+            and record["group_id"] in {"flaggems_ops", "flaggems_python_override"}
+        ):
+            launcher = (
+                Path(__file__).with_name("run_hygon_flaggems_shards.py").resolve()
+            )
+            command = f"{shlex.join([sys.executable, str(launcher)])} {command}"
         try:
-            returncode, output = run_command(test["command"], test_environment, workdir)
+            returncode, output = run_command(command, test_environment, workdir)
         except BaseException as error:
             record.update(
                 status="cancelled"
