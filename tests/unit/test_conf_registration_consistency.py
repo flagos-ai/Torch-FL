@@ -44,7 +44,7 @@ ATEN_DIR = REPO_ROOT / "csrc" / "aten"
 GEN_DIR = ATEN_DIR / "generated"
 BACKENDS_DIR = ATEN_DIR / "backends"
 
-# Ops registered straight from register.cc rather than an ``.inc``, invisible
+# Routed ops registered outside the checked-in fragments, invisible
 # to the ``m.impl`` scan. Mirrors ``EXTRA_NATIVE`` / ``EXTRA_ROUTED`` in
 # ``scripts/codegen/gen_vendor_confs.py``.
 EXTRA_NATIVE = {
@@ -458,6 +458,7 @@ def test_metax_tileops_experiment_registration_matches_its_conf():
         ("mthreads", {}, ["vendor", "flaggems"]),
         ("nvidia", {}, ["flaggems"]),
         ("nvidia", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
+        ("hygon", {}, ["flaggems"]),
         ("hygon", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
         ("thead", {}, ["flaggems"]),
         ("thead", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
@@ -495,6 +496,14 @@ def test_cmake_selects_registration_fragments(tmp_path, platform, overrides, exp
     paths = re.findall(r'^#include "aten/(.*)"$', generated, re.M)
     assert paths == [PLATFORM_REGISTRATION[platform][kind] for kind in expected]
     assert ("#define FLAGOS_REGISTER_TILEOPS" in generated) == ("tileops" in expected)
+    for view in ("view_as_real", "view_as_complex"):
+        selected_claims = sum(
+            view in _registered_ops(ATEN_DIR / path) for path in paths
+        )
+        shared_claims = generated.count(
+            f'm.impl("{view}", at::native::flagos::{view});'
+        )
+        assert selected_claims + shared_claims == 1, view
 
 
 # ---------------------------------------------------------------------------
