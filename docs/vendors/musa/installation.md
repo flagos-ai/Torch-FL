@@ -33,11 +33,9 @@ directly and contains the `mudnncxx/` C++ headers and native libraries. The
 setup hook still requires the muDNN and muRAND headers/libraries before any
 provisioning; missing assets are an error, not a reason to disable native ops.
 
-Official prerequisites name host driver `5.2.0-server`. The previous CI image
-reported `3.3.5-server` through `mthreads-gmi`; changing the image does not
-upgrade a host kernel driver. Driver/runtime compatibility, native linking,
-device discovery, and unchanged integration suites must pass on the actual
-runner before accepting this migration. Image metadata alone is insufficient.
+The `mt-8g-cicd-pytorch` runner pool uses the `5.2.0-server` host driver required
+by this runtime. The hardware job verifies device discovery, native linking,
+and the integration suites on that pool.
 
 The runtime's vendor Torch `2.9.1+musa5.2.0` stays outside the build venv. CI
 continues to use published CPU Torch `2.10.0+cpu`. The runtime-specific helper
@@ -50,8 +48,9 @@ frontend, so a system CMake executable alone does not satisfy provisioning.
 The same `seed_runtime.py` used by the other migrated lanes copies compatible
 RECORD-owned distributions into this venv, including matching FlagTree and
 FlagGems. It never exposes a whole runtime site-packages directory. Requirements
-in `.github/requirements-mthreads.txt` are checked before pip supplies gaps;
-SQLAlchemy uses the shared migrated-CI range `>=2.0.55,<2.0.58`, within FlagGems'
+in `.github/requirements-mthreads.txt` are checked before pip supplies gaps.
+The hook requires pip 23.2.1 or newer before resolving CPU Torch. SQLAlchemy
+uses the shared migrated-CI range `>=2.0.55,<2.0.58`, within FlagGems'
 dependency range, instead of forcing the old `2.0.48`. Existing integration-only
 BERT/transformers dependencies and optional Qwen tokenizer dependencies keep
 their existing stage/opt-in policy. Published FlagCX still depends on the vendor

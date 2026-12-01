@@ -134,7 +134,11 @@ def test_cache_directory_is_persisted_to_later_ci_steps(tmp_path):
         "LD_LIBRARY_PATH"
     ).split()
     environment = {name: "" for name in names if name != "PATH"}
-    environment.update(BASH_ENV="/dev/null", FLAGOS_SDK_VERSION="5.2.0")
+    environment.update(
+        BASH_ENV="/dev/null",
+        FLAGOS_SDK_VERSION="5.2.0",
+        TORCH_DEVICE_BACKEND_AUTOLOAD="0",
+    )
     github_env = tmp_path / "github-env"
     cache = tmp_path / "cache"
     result = run_shell(
@@ -528,7 +532,7 @@ def test_runtime_image_installs_only_missing_python_requirements(tmp_path, stage
     assert next(
         i
         for i, row in enumerate(calls)
-        if row.startswith("pip ") and row.endswith("pip>=23.2")
+        if row.startswith("pip ") and row.endswith("pip>=23.2.1")
     ) < calls.index("cpu-torch")
     assert "forbidden-apt" not in calls
 

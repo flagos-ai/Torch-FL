@@ -89,20 +89,18 @@ export LD_LIBRARY_PATH="$MUSA_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 # --- Isolated Python ---------------------------------------------------------
 # The vendor image Python has torch_musa (and its 2.9.1 libtorch) installed, so
 # the build runs in a venv holding nothing but stock CPU torch.
-# Clear inherited Python paths before probing or provisioning any interpreter.
-# Backend autoload is disabled only for probes, not for the integration tests.
+# Keep inherited paths and startup scripts out of CI. The tests import Torch-FL
+# explicitly, so backend autoload stays disabled in subsequent shells.
+export BASH_ENV=/dev/null
 export PYTHONNOUSERSITE=1
 export PYTHONPATH=""
+export TORCH_DEVICE_BACKEND_AUTOLOAD=0
 # The common set_env entrypoint selects and exports the pip download cache.
 
 # The official runtime keeps vendor Torch in /flagos and FlagTree in
 # /opt/flagtree. Reuse individual distributions, never either import path.
 prepare_musa_environment() {
   local vendor_python="${TORCH_FL_VENDOR_PYTHON:-$(command -v python3.10 || true)}"
-  export BASH_ENV=/dev/null
-  export PYTHONPATH=""
-  export PYTHONNOUSERSITE=1
-  export TORCH_DEVICE_BACKEND_AUTOLOAD=0
   if [[ ! -x "$vendor_python" ]] || ! "$vendor_python" -I -c \
       'import sys; raise SystemExit(sys.version_info[:2] != (3, 10))'; then
     echo "::error::The MUSA runtime requires Python 3.10 for its FlagTree wheel" >&2
@@ -234,11 +232,8 @@ if [[ -n "${GITHUB_PATH:-}" ]]; then
   printf '%s\n' "$VENV_ROOT/bin" >> "$GITHUB_PATH"
 fi
 if [[ -n "${GITHUB_ENV:-}" ]]; then
-  export_ci_env BASH_ENV FLAGOS_SDK_VERSION
+  export_ci_env BASH_ENV FLAGOS_SDK_VERSION TORCH_DEVICE_BACKEND_AUTOLOAD
   export_ci_env PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR MUSA_HOME FLAGOS_BUILD_VENDOR FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_FLAGGEMS FLAGOS_DISABLE_CUDA_ASSETS MTHREADS_VISIBLE_DEVICES CPATH LIBRARY_PATH LD_LIBRARY_PATH
-  if [[ -n "${TORCH_DEVICE_BACKEND_AUTOLOAD:-}" ]]; then
-    printf 'TORCH_DEVICE_BACKEND_AUTOLOAD=%s\n' "$TORCH_DEVICE_BACKEND_AUTOLOAD" >> "$GITHUB_ENV"
-  fi
 fi
 
 cd "$REPO_ROOT"

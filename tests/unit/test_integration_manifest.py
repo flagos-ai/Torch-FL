@@ -84,6 +84,7 @@ _KNOWN_GAPS = {
     "native_source_hosts_metax": tuple(p for p in _PLATFORMS if p != "metax"),
     "native_source_hosts_hygon": tuple(p for p in _PLATFORMS if p != "hygon"),
     "nvidia_host_programs": tuple(p for p in _PLATFORMS if p != "nvidia"),
+    "nvidia_strict_tensor_composition": tuple(p for p in _PLATFORMS if p != "nvidia"),
     "cuda_flaggems_mul": tuple(p for p in _PLATFORMS if p != "nvidia"),
     "iluvatar_runtime": (
         "apple",

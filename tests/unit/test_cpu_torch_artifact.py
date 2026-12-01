@@ -154,6 +154,78 @@ def test_accelerator_download_keeps_its_exact_release_and_original_bytes(
 
 
 @pytest.mark.parametrize(
+    "diagnostics,recover,attempts",
+    [
+        (
+            "WARNING: Retrying after connection broken by ConnectTimeoutError\n"
+            "ERROR: No matching distribution found for flagtree",
+            True,
+            2,
+        ),
+        ("Could not fetch URL: ResponseError('too many 503 error responses')", True, 2),
+        ("ERROR: ReadTimeoutError downloading the wheel", False, 2),
+        ("ERROR: No matching distribution found for flagtree", False, 1),
+        ("ERROR: SSLCertVerificationError", False, 1),
+    ],
+    ids=[
+        "connect-timeout",
+        "service-unavailable",
+        "retry-exhausted",
+        "missing-release",
+        "certificate-error",
+    ],
+)
+def test_prefetch_retries_only_the_interrupted_pinned_download(
+    tmp_path, monkeypatch, diagnostics, recover, attempts
+):
+    torch_bytes = b"original published wheel"
+    release_bytes = b"original FlagTree wheel"
+    release = "flagtree-0.7.0+ascend3.5-cp311-cp311-linux_aarch64.whl"
+    downloaded = []
+    delays = []
+
+    def run(command, *, check):
+        assert check
+        downloaded.append(command[-1])
+        if command[-1] == "torch==2.10.0":
+            (tmp_path / TORCH).write_bytes(torch_bytes)
+        elif recover and len(downloaded) == 3:
+            (tmp_path / release).write_bytes(release_bytes)
+        else:
+            Path(command[command.index("--log") + 1]).write_text(diagnostics)
+            raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(CPU.subprocess, "run", run)
+    monkeypatch.setattr(CPU.time, "sleep", delays.append)
+    release_hash = hashlib.sha256(release_bytes).hexdigest()
+    args = (
+        tmp_path,
+        VERSION,
+        "3.11",
+        INDEX,
+        TORCH,
+        hashlib.sha256(torch_bytes).hexdigest(),
+        [
+            (
+                "flagtree",
+                "0.7.0+ascend3.5",
+                "https://published.invalid/simple",
+                release,
+                release_hash,
+            )
+        ],
+    )
+    if recover:
+        assert CPU.download(*args)["files"][release] == release_hash
+    else:
+        with pytest.raises(subprocess.CalledProcessError):
+            CPU.download(*args)
+        assert not (tmp_path / "cohort.json").exists()
+    assert downloaded == ["torch==2.10.0"] + ["flagtree===0.7.0+ascend3.5"] * attempts
+    assert len(delays) == attempts - 1
+
+
+@pytest.mark.parametrize(
     "function,distribution,prefix",
     [
         ("install_flagtree", "flagtree", "FLAGTREE"),

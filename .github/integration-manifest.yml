@@ -671,6 +671,13 @@ steps:
     name: Common regression
     command: python -m pytest tests/integration/common -v --tb=short
 
+  - id: nvidia_strict_tensor_composition
+    name: NVIDIA strict tensor composition
+    platforms: [nvidia]
+    min_passed: 8
+    command: >-
+      python -m pytest tests/integration/test_nvidia_strict_tensor_composition.py -v --tb=short
+
   - id: eager_ops_regression
     name: Eager operator regression
     min_passed: 1
