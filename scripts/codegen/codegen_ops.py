@@ -2926,6 +2926,8 @@ def _soft_lowp_is_wrapped(op: str) -> bool:
 # tensors. Keep the list schema-specific because the generated wrapper is also used
 # for dtype/out variants whose names do not share one dispatcher signature.
 _SOFT_LOWP_DIRECT_CALLS = {
+    "_scaled_mm": "at::native::flagos::soft_lowp::ScaledMm(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum)",
+    "_scaled_mm.out": "at::native::flagos::soft_lowp::ScaledMmOut(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum, out)",
     "addmm": "at::native::flagos::soft_lowp::Addmm(self, mat1, mat2, beta, alpha)",
     "addmm.dtype": "at::native::flagos::soft_lowp::AddmmDtype(self, mat1, mat2, out_dtype, beta, alpha)",
     "addmm.dtype_out": "at::native::flagos::soft_lowp::AddmmDtypeOut(self, mat1, mat2, out_dtype, beta, alpha, out)",
@@ -2944,8 +2946,6 @@ _SOFT_LOWP_DIRECT_CALLS = {
 _SOFT_LOWP_GATE_OPS = {
     "_scaled_grouped_mm",
     "_scaled_grouped_mm_v2",
-    "_scaled_mm",
-    "_scaled_mm.out",
     "_scaled_mm_v2",
     *_SOFT_LOWP_DIRECT_CALLS,
 }

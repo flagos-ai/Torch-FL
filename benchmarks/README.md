@@ -1,5 +1,34 @@
 # Benchmarks
 
+## Software FP8 GEMM precision and BF16 performance
+
+Capture the reference on an FP8-capable NVIDIA GPU with CUDA PyTorch. Capture
+the candidate on Hygon or MetaX with the Torch-FL wheel and its pinned FlagTree.
+
+```bash
+python benchmarks/soft_lowp_scaled_mm.py capture --backend nvidia --output nvidia.pt
+python benchmarks/soft_lowp_scaled_mm.py capture --backend flagos --output flagos.pt --benchmark
+python benchmarks/soft_lowp_scaled_mm.py compare --reference nvidia.pt --candidate flagos.pt
+```
+
+The precision comparison checks that the FP8 bytes, scales, and bias match
+across captures. It reports maximum absolute error and bitwise agreement for
+FP8, FP16, BF16, and FP32 outputs. The fixtures use exactly representable
+products and FP32 sums to support bitwise comparison across reduction orders.
+One fixture exercises the FP8 output's overflow and subnormal boundaries.
+Add `--workload-precision` to both capture commands to compare the two full
+benchmark shapes with native FP8, plus normally distributed FP8 operands
+at `M=128, K=4096, N=256` with BF16 and FP32 output. The comparison reports
+relative L2 error and returns a nonzero exit code for any bitwise difference,
+including differences due to accumulation on the two devices.
+The optional benchmark reports warmed latency, the timer implementation, and
+allocator-visible temporary memory for software FP8 and BF16 matmul on the same
+FlagOS device. Both inputs are prepared before timing, and both paths reuse a
+BF16 output. For each of `M=1` and `M=128` at `K=N=4096`, the ratio of
+median BF16 latency to median software FP8 latency must be at least 0.70.
+The benchmark saves all measurements and exits with an error if either shape
+falls below the threshold.
+
 ## Qwen3-0.6B training and generation versus vendor Torch
 
 Run `qwen3_vendor_parity.py` in separate vendor Torch and Torch-FL
