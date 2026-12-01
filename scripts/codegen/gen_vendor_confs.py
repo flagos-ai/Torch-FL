@@ -122,7 +122,7 @@ for _vendor, _registration in PLATFORM_REGISTRATIONS.items():
         _flaggems = _registration.get("flaggems")
         VENDORS[_vendor] = (_native, (_flaggems,) if _flaggems else ())
 
-# Ops a vendor registers straight from register.cc instead of its .inc, so they
+# Ops a vendor registers outside its checked-in .inc fragments, so they
 # are invisible to the .inc scan. Ascend claims aten::matmul (and the
 # matmul_backward the derivative then binds to) on PrivateUse1 under
 # `#if defined(USE_ASCEND)` so the call hits the fused aclnnMatmul rather than
@@ -147,8 +147,8 @@ for _vendor, _registration in PLATFORM_REGISTRATIONS.items():
 # `view_as_real` is the same pair of reasons one step downstream: it is the view
 # FlagGems' complex arithmetic decomposes into (`ops/add.py`), a `none` route
 # refuses it at the ViewOp key like `_conj`, and FlagGems' own route for it is
-# the kernel that is missing (see its entry in NATIVE_TRITON_GAPS). register.cc
-# publishes ATen's metadata kernel for it under the same guard.
+# the kernel that is missing (see its entry in NATIVE_TRITON_GAPS). CMake adds
+# the shared ATen metadata claim to register_ops.inc.
 #
 # The three in-place add/div overloads are a different pair of reasons again:
 # they are not views, but FlagGems' complex path is wrong for `add` (complex128

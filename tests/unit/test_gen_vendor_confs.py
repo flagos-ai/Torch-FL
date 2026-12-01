@@ -888,7 +888,7 @@ def test_iluvatar_570_gaps_leave_the_flaggems_path():
     assert "_conj" in g.EXTRA_NATIVE["iluvatar"]
     assert "iluvatar" in g.NATIVE_KERNEL_PREFERRED
     assert route("_conj") == "iluvatar"
-    # Same contract: a view, answered from register.cc's USE_ILUVATAR arm.
+    # CMake supplies the shared ATen view for Iluvatar's existing route.
     assert "view_as_real" in g.EXTRA_NATIVE["iluvatar"]
     assert route("view_as_real") == "iluvatar"
     # The complex add/div family, answered from the same arm: not views, but a
