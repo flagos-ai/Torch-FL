@@ -723,7 +723,7 @@ def test_workflow_merger_and_uploader_use_same_container_relative_report(
     assert "torch_fl/native_host/backends/driver.py" in report["files"]
     assert report["totals"]["covered_lines"] == full["totals"]["covered_lines"]
     assert report["totals"]["num_statements"] == full["totals"]["num_statements"] - 4
-    replay = REPORTING.summarize_nvidia(full, metadata, "b" * 40)
+    replay = REPORTING.summarize_scope(full, metadata, "b" * 40, "nvidia")
     assert replay["applicable"]["available"]
     assert replay["applicable"]["covered_lines"] == report["totals"]["covered_lines"]
     assert replay["applicable"]["num_statements"] == report["totals"]["num_statements"]
@@ -731,7 +731,7 @@ def test_workflow_merger_and_uploader_use_same_container_relative_report(
         report["totals"]["percent_covered"]
     )
     with pytest.raises(ValueError, match="Expected full-wheel coverage"):
-        REPORTING.summarize_nvidia(report, metadata, "b" * 40)
+        REPORTING.summarize_scope(report, metadata, "b" * 40, "nvidia")
     assert report["totals"]["percent_covered"] > 0
     assert (
         upload["with"]["report_path"] in steps["Retain Python coverage"]["with"]["path"]
@@ -749,36 +749,112 @@ def test_nvidia_replay_rejects_incomplete_or_wrong_metadata(change):
         **change,
     }
     with pytest.raises(ValueError, match="Expected complete NVIDIA line coverage"):
-        REPORTING.summarize_nvidia({}, metadata, "b" * 40)
+        REPORTING.summarize_scope({}, metadata, "b" * 40, "nvidia")
 
 
-def test_non_nvidia_report_keeps_its_full_wheel_scope(scoped_wheel):
+def test_unscoped_platform_report_keeps_its_full_wheel_scope(scoped_wheel):
     workdir, reports, environment, vendor_files = scoped_wheel
     (workdir / "test_good.py").write_text(
         "from torch_fl import model\ndef test_good(): assert model.choose(True)\n"
     )
     result = _run(environment, [_group("good", "test_good.py")])
     assert result.returncode == 0, result.stdout + result.stderr
-    report = _merge(reports, platform="ascend")
+    report = _merge(reports, platform="metax")
     assert vendor_files <= set(report["files"])
     assert "scope_version" not in _metadata(reports)
     assert not (reports / "coverage-full-wheel.json").exists()
 
 
-def test_nvidia_report_flags_execution_outside_its_scope(scoped_wheel):
-    workdir, reports, environment, vendor_files = scoped_wheel
+def test_ascend_report_keeps_shared_cuda_compatibility_in_its_scope(scoped_wheel):
+    workdir, reports, environment, _ = scoped_wheel
+    package = Path(json.loads((reports / "manifest.json").read_text())["package_root"])
+    nvidia = package / "accelerator/nvidia"
+    (nvidia / "_cuda_compat.py").write_text("SHARED = True\n")
+    (nvidia / "_cudnn.py").write_text("CUDA = True\n")
+    (nvidia / "fa3.py").write_text("CUDA = True\n")
+    (package / "native_host/backends/ascend.py").write_text("ASCEND = True\n")
+    (package / "native_host/backends/nvidia.py").write_text("CUDA = True\n")
     (workdir / "test_good.py").write_text(
         "from torch_fl.accelerator import ascend\n"
-        "def test_good(): assert ascend.ASCEND\n"
+        "from torch_fl.accelerator.nvidia import _cuda_compat\n"
+        "def test_good(): assert ascend.ASCEND and _cuda_compat.SHARED\n"
     )
     result = _run(environment, [_group("good", "test_good.py")])
     assert result.returncode == 0, result.stdout + result.stderr
-    with pytest.raises(ValueError, match="NVIDIA coverage executed excluded files"):
-        _merge(reports, platform="nvidia")
+
+    report = _merge(reports, platform="ascend")
+    metadata = _metadata(reports)
+    full = json.loads((reports / "coverage-full-wheel.json").read_text())
+    files = report["files"]
+    excluded = {
+        "torch_fl/accelerator/nvidia/_cudnn.py",
+        "torch_fl/accelerator/nvidia/fa3.py",
+        "torch_fl/native_host/backends/metax.py",
+        "torch_fl/native_host/backends/nvidia.py",
+        "torch_fl/compile/metal.py",
+    }
+    assert metadata["scope_version"] == "ascend-v1"
+    assert metadata["complete"]
+    assert metadata["scope_conflicts"] == []
+    assert (
+        set(metadata["excluded_files"]) == set(full["files"]) - set(files) == excluded
+    )
+    assert files["torch_fl/accelerator/nvidia/__init__.py"]["executed_lines"] == [1]
+    assert files["torch_fl/accelerator/nvidia/_cuda_compat.py"]["executed_lines"] == [1]
+    assert files["torch_fl/native_host/backends/ascend.py"]["missing_lines"] == [1]
+    assert "torch_fl/compile/flagtree_ascend_policy.py" in files
+    assert files["torch_fl/unimported.py"]["summary"]["num_statements"] == 2
+    assert report["totals"]["covered_lines"] == full["totals"]["covered_lines"]
+    assert report["totals"]["num_statements"] == full["totals"]["num_statements"] - 5
+    replay = REPORTING.summarize_scope(full, metadata, "a" * 40, "ascend")
+    assert replay["applicable"]["available"]
+    assert replay["applicable"]["percent_covered"] == pytest.approx(
+        report["totals"]["percent_covered"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("platform", "import_from", "module", "attribute", "path", "label"),
+    [
+        (
+            "nvidia",
+            "accelerator",
+            "ascend",
+            "ASCEND",
+            "accelerator/ascend/__init__.py",
+            "NVIDIA",
+        ),
+        (
+            "ascend",
+            "native_host.backends",
+            "metax",
+            "METAX",
+            "native_host/backends/metax.py",
+            "Ascend",
+        ),
+    ],
+)
+def test_platform_report_flags_execution_outside_its_scope(
+    scoped_wheel, platform, import_from, module, attribute, path, label
+):
+    workdir, reports, environment, vendor_files = scoped_wheel
+    (workdir / "test_good.py").write_text(
+        f"from torch_fl.{import_from} import {module}\n"
+        f"def test_good(): assert {module}.{attribute}\n"
+    )
+    result = _run(environment, [_group("good", "test_good.py")])
+    assert result.returncode == 0, result.stdout + result.stderr
+    with pytest.raises(ValueError, match=f"{label} coverage executed excluded files"):
+        _merge(reports, platform=platform)
     metadata = _metadata(reports)
     assert not metadata["complete"]
-    assert metadata["scope_conflicts"] == ["torch_fl/accelerator/ascend/__init__.py"]
+    assert metadata["scope_conflicts"] == [f"torch_fl/{path}"]
     full = json.loads((reports / "coverage-full-wheel.json").read_text())
+    if platform == "ascend":
+        vendor_files -= {
+            "torch_fl/accelerator/ascend/__init__.py",
+            "torch_fl/compile/flagtree_ascend_policy.py",
+        }
     assert set(metadata["excluded_files"]) == vendor_files
     assert full["files"][metadata["scope_conflicts"][0]]["executed_lines"] == [1]
 

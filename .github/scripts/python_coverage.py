@@ -27,10 +27,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 # These adapters belong to other devices, even when setuptools ships them in
-# the NVIDIA wheel. Common modules and mixed-platform files remain in scope.
-NVIDIA_EXCLUDED_VENDORS = (
+# the scoped wheels. Common modules and mixed-platform files remain in scope.
+OTHER_VENDORS = (
     "apple",
-    "ascend",
     "bpu",
     "cambricon",
     "enflame",
@@ -42,36 +41,50 @@ NVIDIA_EXCLUDED_VENDORS = (
     "thead",
     "tsingmicro",
 )
-NVIDIA_OMIT_DIRECTORIES = tuple(
-    f"torch_fl/accelerator/{vendor}/" for vendor in NVIDIA_EXCLUDED_VENDORS
-)
-NVIDIA_OMIT_MODULES = {
-    *(
-        f"torch_fl/native_host/backends/{vendor}.py"
-        for vendor in NVIDIA_EXCLUDED_VENDORS
+COVERAGE_SCOPES = {
+    "nvidia": (
+        "NVIDIA",
+        (*OTHER_VENDORS, "ascend"),
+        ("torch_fl/compile/flagtree_ascend_policy.py", "torch_fl/compile/metal.py"),
     ),
-    "torch_fl/compile/flagtree_ascend_policy.py",
-    "torch_fl/compile/metal.py",
+    "ascend": (
+        "Ascend",
+        OTHER_VENDORS,
+        (
+            # Ascend uses nvidia/_cuda_compat.py through the shared runtime.
+            "torch_fl/accelerator/nvidia/_cudnn.py",
+            "torch_fl/accelerator/nvidia/fa3.py",
+            "torch_fl/compile/metal.py",
+            "torch_fl/native_host/backends/nvidia.py",
+        ),
+    ),
 }
-NVIDIA_SCOPE_VERSION = "nvidia-v1"
 NVIDIA_EXTRA_INPUTS = ("native_host", "unit_probe", "extended_unit_probe", "codegen")
 CODEGEN_COVERAGE_SCHEMA = 1
 CODEGEN_IDENTITY = ("source_repository", "source_ref", "run_id", "run_attempt")
 
 
-def nvidia_scope(full_report):
-    """Describe wheel files excluded from the NVIDIA line-coverage report."""
+def coverage_scope(full_report, platform):
+    """Describe wheel files excluded from the platform line-coverage report."""
+    label, other_vendors, modules = COVERAGE_SCOPES[platform]
+    omit_directories = tuple(
+        f"torch_fl/accelerator/{vendor}/" for vendor in other_vendors
+    )
+    omit_modules = {
+        *modules,
+        *(f"torch_fl/native_host/backends/{vendor}.py" for vendor in other_vendors),
+    }
     excluded = {
         name: {
             "covered_lines": entry["summary"]["covered_lines"],
             "num_statements": entry["summary"]["num_statements"],
         }
         for name, entry in sorted(full_report["files"].items())
-        if name.startswith(NVIDIA_OMIT_DIRECTORIES) or name in NVIDIA_OMIT_MODULES
+        if name.startswith(omit_directories) or name in omit_modules
     }
     return {
-        "scope": "installed torch_fl Python files applicable to NVIDIA",
-        "scope_version": NVIDIA_SCOPE_VERSION,
+        "scope": f"installed torch_fl Python files applicable to {label}",
+        "scope_version": f"{platform}-v1",
         "excluded_files": excluded,
         "excluded_statements": sum(
             data["num_statements"] for data in excluded.values()
@@ -82,19 +95,23 @@ def nvidia_scope(full_report):
     }
 
 
-def summarize_nvidia(report, metadata, source_ref):
-    """Recalculate the NVIDIA scope from a complete full-wheel artifact."""
+def summarize_scope(report, metadata, source_ref, platform):
+    """Recalculate the platform scope from a complete full-wheel artifact."""
+    actual = metadata.get("platform")
+    if actual == "cuda":
+        actual = "nvidia"
     if (
-        metadata.get("platform") not in {"nvidia", "cuda"}
+        actual != platform
         or metadata.get("source_ref") != source_ref
         or metadata.get("complete") is not True
         or report["meta"]["branch_coverage"]
     ):
-        raise ValueError("Expected complete NVIDIA line coverage for the source ref")
+        label = COVERAGE_SCOPES[platform][0]
+        raise ValueError(f"Expected complete {label} line coverage for the source ref")
     if set(metadata.get("excluded_files", ())).difference(report["files"]):
         raise ValueError("Expected full-wheel coverage, see coverage-full-wheel.json")
 
-    scope = nvidia_scope(report)
+    scope = coverage_scope(report, platform)
     totals = report["totals"]
     statements = totals["num_statements"] - scope["excluded_statements"]
     available = statements > 0 and not scope["scope_conflicts"]
@@ -421,10 +438,11 @@ def merge_wheel(directory, output, run, *, variant=""):
 
     # Report from site-packages for portable torch_fl/... paths. Starting with
     # the whole wheel also finds in-scope modules no test imported.
-    is_nvidia = run["platform"] in {"nvidia", "cuda"}
+    platform = "nvidia" if run["platform"] == "cuda" else run["platform"]
+    has_scope = platform in COVERAGE_SCOPES
     prefix = variant.replace("_", "-") + "-" if variant else ""
     full_output = (
-        directory / f"coverage-{prefix}full-wheel.json" if is_nvidia else output
+        directory / f"coverage-{prefix}full-wheel.json" if has_scope else output
     )
     scope = {}
     previous = Path.cwd()
@@ -443,8 +461,10 @@ def merge_wheel(directory, output, run, *, variant=""):
         if not any(data.lines(filename) for filename in data.measured_files()):
             raise ValueError("No installed torch_fl Python files were measured")
         combined.json_report(outfile=str(full_output))
-        if is_nvidia:
-            scope = nvidia_scope(json.loads(full_output.read_text(encoding="utf-8")))
+        if has_scope:
+            scope = coverage_scope(
+                json.loads(full_output.read_text(encoding="utf-8")), platform
+            )
             combined.json_report(
                 outfile=str(output), omit=list(scope["excluded_files"])
             )
@@ -476,7 +496,8 @@ def merge_wheel(directory, output, run, *, variant=""):
     metadata_file.write_text(json.dumps(metadata), encoding="utf-8")
     if scope.get("scope_conflicts"):
         paths = ", ".join(scope["scope_conflicts"])
-        raise ValueError(f"NVIDIA coverage executed excluded files: {paths}")
+        label = COVERAGE_SCOPES[platform][0]
+        raise ValueError(f"{label} coverage executed excluded files: {paths}")
     print(
         f"Merged {len(data_files)} coverage sessions into {output}: "
         f"{report['totals']['percent_covered']:.2f}% Python line coverage"
@@ -504,21 +525,24 @@ def main():
     pack.add_argument("--output", type=Path, required=True)
     pack.add_argument("--source-repository", required=True)
     pack.add_argument("--source-ref", required=True)
-    summarize = subcommands.add_parser("summarize-nvidia")
-    summarize.add_argument("--report", type=Path, required=True)
-    summarize.add_argument("--metadata", type=Path, required=True)
-    summarize.add_argument("--source-ref", required=True)
+    for platform in COVERAGE_SCOPES:
+        summarize = subcommands.add_parser(f"summarize-{platform}")
+        summarize.add_argument("--report", type=Path, required=True)
+        summarize.add_argument("--metadata", type=Path, required=True)
+        summarize.add_argument("--source-ref", required=True)
+        summarize.set_defaults(scope_platform=platform)
     args = parser.parse_args()
     if args.command == "prepare":
         prepare(args.report_dir, args.env_file)
     elif args.command == "pack-codegen":
         pack_codegen(args.report, args.output, args.source_repository, args.source_ref)
-    elif args.command == "summarize-nvidia":
+    elif hasattr(args, "scope_platform"):
         try:
-            summary = summarize_nvidia(
+            summary = summarize_scope(
                 json.loads(args.report.read_text(encoding="utf-8")),
                 json.loads(args.metadata.read_text(encoding="utf-8")),
                 args.source_ref,
+                args.scope_platform,
             )
         except (OSError, ValueError, KeyError) as error:
             raise SystemExit(str(error)) from error

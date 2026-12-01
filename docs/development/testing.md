@@ -485,16 +485,20 @@ filenames use portable `torch_fl/...` paths. NVIDIA's published report uses the
 `nvidia-v1` scope: shared and NVIDIA-applicable Python files, including
 applicable files no test executed. It excludes dedicated accelerator
 directories, native-host adapters, and compiler modules for other devices.
-Mixed-platform modules remain in scope. The artifact includes the full-wheel
-diagnostic report as `coverage-full-wheel.json`. Its `metadata.json` records the
-scope version, omitted files, and counts. Executed code in an omitted file
-makes the NVIDIA metric unavailable until the scope is reviewed. Other
-platforms report coverage for their full wheel.
+Mixed-platform modules remain in scope. Ascend's `ascend-v1` report covers
+shared and Ascend-applicable Python files, including its Native Host adapter
+and the shared CUDA compatibility shim in `torch_fl/accelerator/nvidia/`.
+It excludes other accelerators' dedicated files, including NVIDIA's cuDNN and
+FlashAttention-3 modules. Both scoped reports retain `coverage-full-wheel.json`
+for diagnosis. Their `metadata.json` records the scope version, omitted files,
+and counts. Executed code in an omitted file makes the scoped metric
+unavailable until the scope is reviewed. Other platforms report coverage for
+their full wheel.
 
 Coverage remains an observation metric. Failures retain saved coverage.
 Missing or corrupt process data and the integration outcome are recorded in the
 artifact's `metadata.json`. Its `complete` flag is false when the integration run
-failed, a started coverage session did not finalize, or the NVIDIA scope has a
+failed, a started coverage session did not finalize, or the platform scope has a
 conflict. No executed package lines means no
 report, rather than a fabricated 0%/100% result. A killed process can lose its
 unsaved coverage. Raw data, session markers and the merged JSON are retained in
@@ -502,9 +506,10 @@ unsaved coverage. Raw data, session markers and the merged JSON are retained in
 JSON itself is the unmodified native coverage.py report (`meta`, `files`,
 `totals`); provenance/completeness metadata stays in the separate artifact file.
 
-Recalculate an NVIDIA result offline by passing the full-wheel JSON and its
-matching `metadata.json` from the extracted artifact. For older artifacts, the
-full-wheel report is named `coverage-nvidia.json`.
+Recalculate a scoped result offline with `summarize-nvidia` or
+`summarize-ascend` by passing the full-wheel JSON and its matching
+`metadata.json` from the extracted artifact. For artifacts created before
+scoping was enabled, use the platform report, such as `coverage-ascend.json`.
 
 ```bash
 python3 .github/scripts/python_coverage.py summarize-nvidia \
