@@ -1037,9 +1037,7 @@ def register_flagos_device_interface() -> None:
         platform_profile().is_cuda_like and _torch_has_cuda_kernels()
     ):
         register_interface_for_device(device_type, FlagOSDeviceInterface)
-
-    # Inductor looks up the HIP launcher interface under "cuda". Hygon's
-    # CPU Torch wheel needs FlagOS device state through that alias as well.
+    # Inductor resolves HIP launchers through its CUDA interface alias.
     if device_type == "hip" and not _torch_has_cuda_kernels():
         register_interface_for_device("cuda", FlagOSDeviceInterface)
 

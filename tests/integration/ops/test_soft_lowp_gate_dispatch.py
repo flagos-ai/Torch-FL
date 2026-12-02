@@ -111,16 +111,14 @@ class TestSoftLowpMatrixDispatch:
         assert result.device.type == "flagos"
 
     @pytest.mark.soft_lowp
-    def test_scaled_mm_without_software_kernel_is_gated(self):
-        """Unsupported scaled low-precision matmul remains fail-closed."""
+    def test_scaled_mm_rowwise_scales_are_gated(self):
         dtype = torch.float8_e4m3fn
         a = torch.empty(4, 4, device=DEVICE, dtype=dtype)
         b = torch.empty(4, 4, device=DEVICE, dtype=dtype)
-        scale = torch.ones((), device=DEVICE, dtype=torch.float32)
-        with pytest.raises(
-            RuntimeError, match="soft-lowp _scaled_mm requires a device kernel"
-        ):
-            torch._scaled_mm(a, b, scale, scale, out_dtype=torch.bfloat16)
+        scale_a = torch.ones((4, 1), device=DEVICE, dtype=torch.float32)
+        scale_b = torch.ones((1, 4), device=DEVICE, dtype=torch.float32)
+        with pytest.raises(RuntimeError, match="requires per-tensor FP32 scales"):
+            torch._scaled_mm(a, b, scale_a, scale_b, out_dtype=torch.bfloat16)
 
 
 class TestSoftLowpMatrixNumerics:

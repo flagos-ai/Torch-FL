@@ -124,6 +124,8 @@ if [[ -z "$VENDOR_PYTHON" || ! -x "$VENDOR_PYTHON" ]]; then
 fi
 
 PREBUILT_VENV="${TORCH_FL_PREBUILT_GCU_VENV:-/opt/torch-fl-gcu-venv}"
+export PYTHONNOUSERSITE=1
+export PYTHONPATH=""
 if [[ -z "${TORCH_FL_VENV_ROOT:-}" && -x "$PREBUILT_VENV/bin/python" ]]; then
   VENV_ROOT="$PREBUILT_VENV"
   echo "Using prebuilt GCU venv: $VENV_ROOT"
@@ -134,11 +136,14 @@ fi
 
 VENV_PYTHON="$VENV_ROOT/bin/python"
 if ! venv_is_usable; then
-  # The current TopsRider base image does not ship python3.12-venv.  Keep the
-  # dependency in the chip-specific setup path so the common workflow remains
-  # image/workflow agnostic; a derived CI image should still bake this package
-  # in to avoid the apt fallback on every job.
-  if command -v apt-get >/dev/null 2>&1 && [[ "$(id -u)" -eq 0 ]]; then
+  # The TopsRider image ships pip and can create a venv without ensurepip.
+  # Seed that isolated interpreter from the same package index used below.
+  if "$VENDOR_PYTHON" -m pip --python "$VENDOR_PYTHON" --version >/dev/null 2>&1 &&
+      "$VENDOR_PYTHON" -m venv --clear --without-pip "$VENV_ROOT"; then
+    echo "Seeding pip in the isolated GCU venv: $VENV_ROOT"
+    "$VENDOR_PYTHON" -m pip --python "$VENV_PYTHON" install \
+      --only-binary=:all: --index-url "$PIP_INDEX_URL_ARG" pip
+  elif command -v apt-get >/dev/null 2>&1 && [[ "$(id -u)" -eq 0 ]]; then
     python_mm="$($VENDOR_PYTHON -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
@@ -159,8 +164,6 @@ fi
 
 export VIRTUAL_ENV="$VENV_ROOT"
 export PATH="$VENV_ROOT/bin:$PATH"
-export PYTHONNOUSERSITE=1
-export PYTHONPATH=""
 
 "$VENV_PYTHON" - <<'PY'
 from pathlib import Path

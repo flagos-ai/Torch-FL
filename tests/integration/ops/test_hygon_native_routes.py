@@ -205,6 +205,28 @@ def test_hcu_published_source_admits_wrapped_scalar_values(dtype, scalar):
     assert native_host.audit()["source_variant_hits"]["published_mul"] == before + 1
 
 
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_hcu_complex_randn_replays_the_explicit_generator(dtype):
+    device = torch.device("flagos:0")
+    generator = torch.Generator(device=device).manual_seed(17)
+    state = generator.get_state()
+    with torch.no_grad():
+        result = torch.randn(8193, device=device, generator=generator, dtype=dtype)
+        generator.set_state(state)
+        replay = torch.randn(8193, device=device, generator=generator, dtype=dtype)
+
+    reference = torch.randn(
+        8193, generator=torch.Generator().manual_seed(17), dtype=dtype
+    )
+    assert result.device == device
+    assert result.dtype == dtype
+    actual = torch.view_as_real(result.cpu())
+    torch.testing.assert_close(actual, torch.view_as_real(replay.cpu()), rtol=0, atol=0)
+    torch.testing.assert_close(
+        actual.std(dim=0), torch.view_as_real(reference).std(dim=0), rtol=0, atol=0.075
+    )
+
+
 @pytest.mark.parametrize(
     "dtype,aten_dtype", [(torch.float32, "Float"), (torch.bfloat16, "BFloat16")]
 )
