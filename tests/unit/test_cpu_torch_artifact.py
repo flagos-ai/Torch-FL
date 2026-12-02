@@ -3,13 +3,18 @@
 
 """CPU wheel delivery preserves the published artifact and works offline."""
 
+from collections import Counter
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
+from urllib.error import HTTPError
+import zipfile
 
 import pytest
 import yaml
@@ -20,6 +25,11 @@ SCRIPT = ROOT / ".github/scripts/prepare_cpu_torch.py"
 SPEC = importlib.util.spec_from_file_location("prepare_cpu_torch", SCRIPT)
 CPU = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CPU)
+RECEIVE_SPEC = importlib.util.spec_from_file_location(
+    "receive_cpu_torch", ROOT / ".github/scripts/receive_cpu_torch.py"
+)
+RECEIVE = importlib.util.module_from_spec(RECEIVE_SPEC)
+RECEIVE_SPEC.loader.exec_module(RECEIVE)
 VERSION = "2.10.0"
 INDEX = "https://download.pytorch.org/whl/cpu"
 TORCH = "torch-2.10.0+cpu-cp311-cp311-linux_aarch64.whl"
@@ -47,6 +57,158 @@ def test_delivered_wheels_match_the_original_cohort(tmp_path):
     checksum = _cohort(tmp_path)
     result = CPU.verify(tmp_path, VERSION, checksum, INDEX)
     assert result["torch_wheel"] == TORCH
+
+
+@pytest.fixture
+def ranged_artifact(tmp_path, monkeypatch):
+    original = tmp_path / "producer"
+    original.mkdir()
+    torch_sha = _cohort(original)
+    directory = tmp_path / "consumer"
+    directory.mkdir()
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as package:
+        for file in original.iterdir():
+            package.write(file, file.name)
+    data = archive.getvalue()
+    digest = hashlib.sha256(data).hexdigest()
+    metadata = {
+        "id": 15595050327,
+        "workflow_run": {"id": 46861388321},
+        "name": "published-wheels-ascend-example",
+        "digest": f"sha256:{digest}",
+        "size_in_bytes": len(data),
+        "expired": False,
+    }
+    api = (
+        "https://api.github.com/repos/flagos-ai/Torch-FL/actions/artifacts/15595050327"
+    )
+    first_blob = "https://example.blob.core.windows.net/artifact?signature=expired"
+    second_blob = "https://example.blob.core.windows.net/artifact?signature=valid"
+    ranges = []
+    permits = []
+    failures = []
+    monkeypatch.setattr(RECEIVE, "RANGE_SIZE", len(data) // 2)
+    monkeypatch.setattr(RECEIVE.time, "sleep", lambda _: None)
+
+    def open_url(url, headers):
+        if url.startswith(api):
+            assert headers["Authorization"] == "Bearer fixture-token"
+            if url == api:
+                return io.BytesIO(json.dumps(metadata).encode())
+            assert url == f"{api}/zip"
+            permits.append(url)
+            location = first_blob if len(permits) == 1 else second_blob
+            raise HTTPError(url, 302, "", {"Location": location}, io.BytesIO())
+        assert url in (first_blob, second_blob)
+        assert set(headers) == {"Range", "Accept-Encoding"}
+        start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
+        ranges.append(start)
+        contents = data[start : end + 1]
+        response_range = f"bytes {start}-{end}/{len(data)}"
+        if start == 0 and failures:
+            failure = failures.pop(0)
+            if failure == "expired":
+                assert url == first_blob
+                raise HTTPError(url, 403, "", {}, io.BytesIO())
+            if failure == "truncated":
+                contents = contents[:-1]
+            elif failure == "wrong-range":
+                response_range = f"bytes 1-{end}/{len(data)}"
+            elif failure == "corrupt":
+                contents = b"\x00" * len(contents)
+        response = io.BytesIO(contents)
+        response.status = 206
+        response.headers = {"Content-Range": response_range}
+        return response
+
+    monkeypatch.setattr(RECEIVE, "open_url", open_url)
+
+    def download():
+        RECEIVE.receive(
+            directory,
+            "flagos-ai/Torch-FL",
+            15595050327,
+            46861388321,
+            "published-wheels-ascend-example",
+            digest,
+            "fixture-token",
+        )
+
+    return SimpleNamespace(
+        download=download,
+        directory=directory,
+        torch_sha=torch_sha,
+        metadata=metadata,
+        ranges=ranges,
+        permits=permits,
+        failures=failures,
+    )
+
+
+@pytest.mark.parametrize("failure", ["expired", "truncated", "wrong-range"])
+def test_only_interrupted_ranges_are_retried(ranged_artifact, failure):
+    ranged_artifact.failures.append(failure)
+    ranged_artifact.download()
+    offsets = range(0, ranged_artifact.metadata["size_in_bytes"], RECEIVE.RANGE_SIZE)
+    assert Counter(ranged_artifact.ranges) == {
+        start: 2 if start == 0 else 1 for start in offsets
+    }
+    assert len(ranged_artifact.permits) == 2
+    result = CPU.verify(
+        ranged_artifact.directory, VERSION, ranged_artifact.torch_sha, INDEX
+    )
+    assert result["torch_wheel"] == TORCH
+
+
+def test_permanent_range_failure_is_bounded(ranged_artifact, capsys):
+    ranged_artifact.failures.extend(["truncated"] * RECEIVE.RANGE_ATTEMPTS)
+    with pytest.raises(RECEIVE.DeliveryError, match="did not complete"):
+        ranged_artifact.download()
+    assert ranged_artifact.ranges.count(0) == RECEIVE.RANGE_ATTEMPTS
+    assert not list(ranged_artifact.directory.iterdir())
+    assert "signature=" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("field", ["id", "workflow_run", "name", "digest"])
+def test_other_artifacts_are_rejected_before_downloading(ranged_artifact, field):
+    ranged_artifact.metadata[field] = None
+    with pytest.raises(RECEIVE.DeliveryError, match="metadata differs"):
+        ranged_artifact.download()
+    assert not ranged_artifact.ranges
+    assert not ranged_artifact.permits
+    assert not list(ranged_artifact.directory.iterdir())
+
+
+def test_zip_digest_mismatch_does_not_publish_a_cohort(ranged_artifact):
+    ranged_artifact.failures.append("corrupt")
+    with pytest.raises(RECEIVE.DeliveryError, match="SHA-256 differs"):
+        ranged_artifact.download()
+    assert not list(ranged_artifact.directory.iterdir())
+
+
+def test_interrupted_extraction_does_not_publish_a_cohort(ranged_artifact, monkeypatch):
+    def unpack(archive, target):
+        (target / "partial.whl").write_bytes(b"wheel")
+        raise OSError("storage full")
+
+    monkeypatch.setattr(RECEIVE, "unpack", unpack)
+    with pytest.raises(OSError, match="storage full"):
+        ranged_artifact.download()
+    assert not list(ranged_artifact.directory.iterdir())
+
+
+def test_zip_paths_are_checked_before_any_extraction(tmp_path):
+    archive = tmp_path / "wheelhouse.zip"
+    directory = tmp_path / "wheels"
+    directory.mkdir()
+    with zipfile.ZipFile(archive, "w") as package:
+        package.writestr("cohort.json", b"{}")
+        package.writestr("../test.whl", b"wheel")
+    with pytest.raises(RECEIVE.DeliveryError, match="flat wheelhouse"):
+        RECEIVE.unpack(archive, directory)
+    assert not list(directory.iterdir())
+    assert not (tmp_path / "test.whl").exists()
 
 
 @pytest.mark.parametrize("damage", ["torch", "dependency", "missing", "extra"])
@@ -344,7 +506,18 @@ def test_only_ascend_prefetches_and_other_hardware_lanes_still_run(workflow, job
     receive = next(
         i for i, step in enumerate(steps) if step.get("id") == "receive-wheelhouse"
     )
-    assert steps[receive]["uses"] == "actions/download-artifact@v8"
+    assert consumer["permissions"]["actions"] == "read"
+    assert "python3.11 -I .github/scripts/receive_cpu_torch.py" in steps[receive]["run"]
+    assert steps[receive]["timeout-minutes"] == 45
+    checkout = steps[receive - 1]
+    assert checkout["with"]["ref"] == "${{ github.workflow_sha }}"
+    assert checkout["with"]["persist-credentials"] is False
+    assert all("inputs.checkout_ref" not in str(step) for step in steps[:receive])
+    assert [
+        i
+        for i, step in enumerate(steps)
+        if "TORCH_FL_ARTIFACT_TOKEN" in step.get("env", {})
+    ] == [receive]
     setup = next(
         i
         for i, step in enumerate(steps)
@@ -357,9 +530,9 @@ def test_only_ascend_prefetches_and_other_hardware_lanes_still_run(workflow, job
     )
     assert receive < guard < setup
     assert steps[guard]["if"] == (
-        "needs.cpu-torch.outputs.artifact_name != '' && "
-        "steps.receive-wheelhouse.outputs.download-path == ''"
+        f"{steps[receive]['if']} && steps.receive-wheelhouse.outputs.download-path == ''"
     )
+    assert steps[receive]["if"].endswith("== 'ascend'")
     result = subprocess.run(
         ["bash", "-c", steps[guard]["run"]],
         capture_output=True,
@@ -418,5 +591,5 @@ def test_delivery_does_not_reuse_a_previous_jobs_wheels(tmp_path, workflow, job)
         step for step in steps if "TORCH_FL_CPU_TORCH_WHEELHOUSE" in step.get("env", {})
     )
     expected = "${{ steps.wheelhouse.outputs.path }}"
-    assert receive["with"]["path"] == expected
+    assert receive["env"]["WHEELHOUSE_PATH"] == expected
     assert setup["env"]["TORCH_FL_CPU_TORCH_WHEELHOUSE"] == expected

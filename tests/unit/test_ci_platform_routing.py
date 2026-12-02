@@ -260,7 +260,7 @@ def test_platform_tests_and_manifest_use_the_resolved_source():
     checkout = next(
         step
         for step in workflow["jobs"]["integration-tests"]["steps"]
-        if step.get("uses", "").startswith("actions/checkout@")
+        if step.get("name") == "Checkout resolved Torch-FL source"
     )["with"]
     assert checkout["repository"] == (
         "${{ inputs.checkout_repository || github.repository }}"
