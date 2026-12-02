@@ -4,6 +4,11 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <limits>
+#include <cmath>
+#include <ATen/ops/empty.h>
+#include <ATen/core/LegacyTypeDispatch.h>
+#include <ATen/MemoryOverlap.h>
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 #include "native_host/backends/nvidia/linalg.h"
@@ -1395,22 +1400,98 @@ at::Tensor & CholeskySolveOutKernelPython(const at::Tensor & self, const at::Ten
   return out;
 }
 
+// BEGIN GENERATED FLAGGEMS CLAMP NAN ADAPTER
+bool ClampScalarIsNaN(const std::optional<at::Scalar>& bound) {
+  return bound && bound->isFloatingPoint() && std::isnan(bound->toDouble());
+}
+
+at::Tensor ClampNaNMask(const at::Tensor& input) {
+  if (!input.is_floating_point()) return {};
+#if defined(USE_ASCEND)
+  return at::ne(input, input);
+#else
+  return at::isnan(input);
+#endif
+}
+
+at::Tensor SelectClampNaNs(const at::Tensor& mask, const at::Tensor& nan,
+                          at::Tensor result) {
+  if (!mask.defined()) return result;
+  auto selected = at::where(mask, nan.to(result.options()), result);
+  if (selected.strides().equals(result.strides())) return selected;
+  if (!TryGemsDeviceCopy(selected, result)) result.copy_(selected);
+  return result;
+}
+
+at::Tensor RestoreClampScalarNaNs(const at::Tensor& self, at::Tensor result,
+    const std::optional<at::Scalar>& min, const std::optional<at::Scalar>& max,
+    bool named_bound) {
+  if (!result.is_floating_point() || result.numel() == 0) return result;
+  if (ClampScalarIsNaN(min) || ClampScalarIsNaN(max)) {
+    if (min && max) result.fill_(std::numeric_limits<double>::quiet_NaN());
+    else if (named_bound) result.fill_(min ? *min : *max);
+    else result.copy_(self);
+    return result;
+  }
+  return SelectClampNaNs(ClampNaNMask(self), self, std::move(result));
+}
+
+at::Tensor RestoreClampTensorNaNs(const at::Tensor& self, at::Tensor result,
+    const std::optional<at::Tensor>& min, const std::optional<at::Tensor>& max) {
+  if (!result.is_floating_point() || result.numel() == 0) return result;
+  if (min && max) {
+    result = SelectClampNaNs(ClampNaNMask(self), self, std::move(result));
+    const auto lower_nan = ClampNaNMask(*min);
+    const auto upper_nan = ClampNaNMask(*max);
+    const auto bound_nan = lower_nan.defined() && upper_nan.defined()
+        ? at::logical_or(lower_nan, upper_nan)
+        : lower_nan.defined() ? lower_nan : upper_nan;
+    if (!bound_nan.defined()) return result;
+    auto nan = at::empty({}, result.options());
+    nan.fill_(std::numeric_limits<double>::quiet_NaN());
+    return SelectClampNaNs(bound_nan, nan, std::move(result));
+  }
+  const auto& bound = min ? min : max;
+  if (bound) result = SelectClampNaNs(ClampNaNMask(*bound), *bound, std::move(result));
+  return SelectClampNaNs(ClampNaNMask(self), self, std::move(result));
+}
+
+at::Tensor& CopyClampInplaceResult(at::Tensor& self, const at::Tensor& result,
+                                 bool tensor_bounds) {
+  TORCH_CHECK(self.sizes().equals(result.sizes()), "output with shape ", self.sizes(),
+              " doesn't match the broadcast shape ", result.sizes());
+  TORCH_CHECK(tensor_bounds ? c10::canCast(result.scalar_type(), self.scalar_type())
+                            : result.scalar_type() == self.scalar_type(),
+              "result type ", result.scalar_type(), " can't be cast to the desired output type ",
+              self.scalar_type());
+  const at::AutoDispatchBelowADInplaceOrView guard;
+  if (!TryGemsDeviceCopy(result, self)) self.copy_(result);
+  return self;
+}
+// END GENERATED FLAGGEMS CLAMP NAN ADAPTER
+
 static TypedSourceSlot ClampFnSource("aten::clamp", "flag_gems.clamp", "8dbbb8635609f91d572d84addbae227cbfcf5cda1b8cbd32e886473de980d896", "{\"abi\": \"8dbbb8635609f91d572d84addbae227cbfcf5cda1b8cbd32e886473de980d896\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Scalar>\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Scalar>\"}], \"host\": \"flag_gems.clamp\", \"op\": \"aten::clamp\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ClampKernelPython(const at::Tensor & self, const ::std::optional<at::Scalar> & min, const ::std::optional<at::Scalar> & max) {
   auto result = ClampFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.clamp", {self, min, max}); }, static_cast<const at::Tensor&>(self), static_cast<const ::std::optional<at::Scalar>&>(min), static_cast<const ::std::optional<at::Scalar>&>(max));
   UnboxToFlagos(result);
-  return result;
+  return RestoreClampScalarNaNs(self, std::move(result), min, max, false);
 }
 
 static TypedSourceSlot ClampTensorFnSource("aten::clamp.Tensor", "flag_gems.clamp_tensor", "dd6b28bcdebd6de7297463c9453e28525ede59be9af7a3e5ed4583396d3df7aa", "{\"abi\": \"dd6b28bcdebd6de7297463c9453e28525ede59be9af7a3e5ed4583396d3df7aa\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}], \"host\": \"flag_gems.clamp_tensor\", \"op\": \"aten::clamp.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ClampTensorKernelPython(const at::Tensor & self, const ::std::optional<at::Tensor> & min, const ::std::optional<at::Tensor> & max) {
   auto result = ClampTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.clamp_tensor", {self, min, max}); }, static_cast<const at::Tensor&>(self), static_cast<const ::std::optional<at::Tensor>&>(min), static_cast<const ::std::optional<at::Tensor>&>(max));
   UnboxToFlagos(result);
-  return result;
+  return RestoreClampTensorNaNs(self, std::move(result), min, max);
 }
 
 static TypedSourceSlot ClampInplaceFnSource("aten::clamp_", "flag_gems.clamp_", "5c8abf54290fa0dcde19fdcfe59c5af67c766560e0b38c97127e53efa6dc9bc8", "{\"abi\": \"5c8abf54290fa0dcde19fdcfe59c5af67c766560e0b38c97127e53efa6dc9bc8\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Scalar>\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Scalar>\"}], \"host\": \"flag_gems.clamp_\", \"op\": \"aten::clamp_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & ClampInplaceKernelPython(at::Tensor & self, const ::std::optional<at::Scalar> & min, const ::std::optional<at::Scalar> & max) {
+  if (self.is_floating_point() || ClampScalarIsNaN(min) || ClampScalarIsNaN(max)) {
+    at::assert_no_internal_overlap(self);
+    // Preserve original input and bound values until NaNs have been restored.
+    auto result = ClampKernelPython(self, min, max);
+    return CopyClampInplaceResult(self, result, false);
+  }
   auto result = ClampInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.clamp_", {self, min, max}); }, static_cast<const at::Tensor&>(self), static_cast<const ::std::optional<at::Scalar>&>(min), static_cast<const ::std::optional<at::Scalar>&>(max));
   self.copy_(result);
   return self;
@@ -1418,6 +1499,14 @@ at::Tensor & ClampInplaceKernelPython(at::Tensor & self, const ::std::optional<a
 
 static TypedSourceSlot ClampInplaceTensorFnSource("aten::clamp_.Tensor", "flag_gems.clamp_tensor_", "807ceb0cbdf5fff36def8ae8666df948fc33c013f39af9d374bb1af6803130f9", "{\"abi\": \"807ceb0cbdf5fff36def8ae8666df948fc33c013f39af9d374bb1af6803130f9\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}], \"host\": \"flag_gems.clamp_tensor_\", \"op\": \"aten::clamp_.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & ClampInplaceTensorKernelPython(at::Tensor & self, const ::std::optional<at::Tensor> & min, const ::std::optional<at::Tensor> & max) {
+  if (self.is_floating_point() || (min && min->is_floating_point()) || (max && max->is_floating_point())) {
+    at::assert_no_internal_overlap(self);
+    if (min) at::assert_no_partial_overlap(self, *min);
+    if (max) at::assert_no_partial_overlap(self, *max);
+    // Preserve original input and bound values until NaNs have been restored.
+    auto result = ClampTensorKernelPython(self, min, max);
+    return CopyClampInplaceResult(self, result, true);
+  }
   auto result = ClampInplaceTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.clamp_tensor_", {self, min, max}); }, static_cast<const at::Tensor&>(self), static_cast<const ::std::optional<at::Tensor>&>(min), static_cast<const ::std::optional<at::Tensor>&>(max));
   self.copy_(result);
   return self;
@@ -1427,11 +1516,17 @@ static TypedSourceSlot ClampMaxFnSource("aten::clamp_max", "flag_gems.clamp_max"
 at::Tensor ClampMaxKernelPython(const at::Tensor & self, const at::Scalar & max) {
   auto result = ClampMaxFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.clamp_max", {self, max}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(max));
   UnboxToFlagos(result);
-  return result;
+  return RestoreClampScalarNaNs(self, std::move(result), std::nullopt, max, true);
 }
 
 static TypedSourceSlot ClampMaxInplaceFnSource("aten::clamp_max_", "flag_gems.clamp_max_", "ebd32c129e8d80adfe5a483aa40ea3d0a6e492588ca64a9840727f6dc0cf49cf", "{\"abi\": \"ebd32c129e8d80adfe5a483aa40ea3d0a6e492588ca64a9840727f6dc0cf49cf\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.clamp_max_\", \"op\": \"aten::clamp_max_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & ClampMaxInplaceKernelPython(at::Tensor & self, const at::Scalar & max) {
+  if (self.is_floating_point() || ClampScalarIsNaN(max)) {
+    at::assert_no_internal_overlap(self);
+    // Preserve original input and bound values until NaNs have been restored.
+    auto result = ClampMaxKernelPython(self, max);
+    return CopyClampInplaceResult(self, result, false);
+  }
   auto result = ClampMaxInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.clamp_max_", {self, max}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(max));
   self.copy_(result);
   return self;
@@ -1441,11 +1536,17 @@ static TypedSourceSlot ClampMinFnSource("aten::clamp_min", "flag_gems.clamp_min"
 at::Tensor ClampMinKernelPython(const at::Tensor & self, const at::Scalar & min) {
   auto result = ClampMinFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.clamp_min", {self, min}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(min));
   UnboxToFlagos(result);
-  return result;
+  return RestoreClampScalarNaNs(self, std::move(result), min, std::nullopt, true);
 }
 
 static TypedSourceSlot ClampMinInplaceFnSource("aten::clamp_min_", "flag_gems.clamp_min_", "2092eaad7bfa103f59bca50f7b2c823ac1aaf49fb987b4ab5ea5bbed67fb768d", "{\"abi\": \"2092eaad7bfa103f59bca50f7b2c823ac1aaf49fb987b4ab5ea5bbed67fb768d\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.clamp_min_\", \"op\": \"aten::clamp_min_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & ClampMinInplaceKernelPython(at::Tensor & self, const at::Scalar & min) {
+  if (self.is_floating_point() || ClampScalarIsNaN(min)) {
+    at::assert_no_internal_overlap(self);
+    // Preserve original input and bound values until NaNs have been restored.
+    auto result = ClampMinKernelPython(self, min);
+    return CopyClampInplaceResult(self, result, false);
+  }
   auto result = ClampMinInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.clamp_min_", {self, min}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(min));
   self.copy_(result);
   return self;

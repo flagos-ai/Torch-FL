@@ -1269,6 +1269,79 @@ def _flaggems_kwarg_cpp(kwargs):
     return "{" + ", ".join(parts) + "}"
 
 
+FLAGGEMS_CLAMP_NAN_ADAPTER = """// BEGIN GENERATED FLAGGEMS CLAMP NAN ADAPTER
+bool ClampScalarIsNaN(const std::optional<at::Scalar>& bound) {
+  return bound && bound->isFloatingPoint() && std::isnan(bound->toDouble());
+}
+
+at::Tensor ClampNaNMask(const at::Tensor& input) {
+  if (!input.is_floating_point()) return {};
+#if defined(USE_ASCEND)
+  return at::ne(input, input);
+#else
+  return at::isnan(input);
+#endif
+}
+
+at::Tensor SelectClampNaNs(const at::Tensor& mask, const at::Tensor& nan,
+                          at::Tensor result) {
+  if (!mask.defined()) return result;
+  auto selected = at::where(mask, nan.to(result.options()), result);
+  if (selected.strides().equals(result.strides())) return selected;
+  if (!TryGemsDeviceCopy(selected, result)) result.copy_(selected);
+  return result;
+}
+
+at::Tensor RestoreClampScalarNaNs(const at::Tensor& self, at::Tensor result,
+    const std::optional<at::Scalar>& min, const std::optional<at::Scalar>& max,
+    bool named_bound) {
+  if (!result.is_floating_point() || result.numel() == 0) return result;
+  if (ClampScalarIsNaN(min) || ClampScalarIsNaN(max)) {
+    if (min && max) result.fill_(std::numeric_limits<double>::quiet_NaN());
+    else if (named_bound) result.fill_(min ? *min : *max);
+    else result.copy_(self);
+    return result;
+  }
+  return SelectClampNaNs(ClampNaNMask(self), self, std::move(result));
+}
+
+at::Tensor RestoreClampTensorNaNs(const at::Tensor& self, at::Tensor result,
+    const std::optional<at::Tensor>& min, const std::optional<at::Tensor>& max) {
+  if (!result.is_floating_point() || result.numel() == 0) return result;
+  if (min && max) {
+    result = SelectClampNaNs(ClampNaNMask(self), self, std::move(result));
+    const auto lower_nan = ClampNaNMask(*min);
+    const auto upper_nan = ClampNaNMask(*max);
+    const auto bound_nan = lower_nan.defined() && upper_nan.defined()
+        ? at::logical_or(lower_nan, upper_nan)
+        : lower_nan.defined() ? lower_nan : upper_nan;
+    if (!bound_nan.defined()) return result;
+    auto nan = at::empty({}, result.options());
+    nan.fill_(std::numeric_limits<double>::quiet_NaN());
+    return SelectClampNaNs(bound_nan, nan, std::move(result));
+  }
+  const auto& bound = min ? min : max;
+  if (bound) result = SelectClampNaNs(ClampNaNMask(*bound), *bound, std::move(result));
+  return SelectClampNaNs(ClampNaNMask(self), self, std::move(result));
+}
+
+at::Tensor& CopyClampInplaceResult(at::Tensor& self, const at::Tensor& result,
+                                 bool tensor_bounds) {
+  TORCH_CHECK(self.sizes().equals(result.sizes()), "output with shape ", self.sizes(),
+              " doesn't match the broadcast shape ", result.sizes());
+  TORCH_CHECK(tensor_bounds ? c10::canCast(result.scalar_type(), self.scalar_type())
+                            : result.scalar_type() == self.scalar_type(),
+              "result type ", result.scalar_type(), " can't be cast to the desired output type ",
+              self.scalar_type());
+  const at::AutoDispatchBelowADInplaceOrView guard;
+  if (!TryGemsDeviceCopy(result, self)) self.copy_(result);
+  return self;
+}
+// END GENERATED FLAGGEMS CLAMP NAN ADAPTER
+
+"""
+
+
 def gen_flaggems_python_kernel(
     op,
     fn_type,
@@ -1326,6 +1399,54 @@ def gen_flaggems_python_kernel(
         return expression
 
     def finish(body, prelude=""):
+        if op == "clamp":
+            declarations.insert(0, FLAGGEMS_CLAMP_NAN_ADAPTER)
+        if op in ("clamp", "clamp_min", "clamp_max"):
+            operands = {
+                "clamp": "min, max, false",
+                "clamp_min": "min, std::nullopt, true",
+                "clamp_max": "std::nullopt, max, true",
+            }[op]
+            body = body.replace(
+                "  return result;",
+                f"  return RestoreClampScalarNaNs(self, std::move(result), {operands});",
+            )
+        elif op == "clamp.Tensor":
+            body = body.replace(
+                "  return result;",
+                "  return RestoreClampTensorNaNs(self, std::move(result), min, max);",
+            )
+        elif op in ("clamp_", "clamp_min_", "clamp_max_", "clamp_.Tensor"):
+            source, operands, condition = {
+                "clamp_": (
+                    "ClampKernelPython",
+                    "min, max",
+                    "ClampScalarIsNaN(min) || ClampScalarIsNaN(max)",
+                ),
+                "clamp_min_": ("ClampMinKernelPython", "min", "ClampScalarIsNaN(min)"),
+                "clamp_max_": ("ClampMaxKernelPython", "max", "ClampScalarIsNaN(max)"),
+                "clamp_.Tensor": (
+                    "ClampTensorKernelPython",
+                    "min, max",
+                    "(min && min->is_floating_point()) || (max && max->is_floating_point())",
+                ),
+            }[op]
+            tensor_bounds = op == "clamp_.Tensor"
+            prelude += (
+                f"  if (self.is_floating_point() || {condition}) {{\n"
+                "    at::assert_no_internal_overlap(self);\n"
+            )
+            if tensor_bounds:
+                prelude += (
+                    "    if (min) at::assert_no_partial_overlap(self, *min);\n"
+                    "    if (max) at::assert_no_partial_overlap(self, *max);\n"
+                )
+            prelude += (
+                "    // Preserve original input and bound values until NaNs have been restored.\n"
+                f"    auto result = {source}(self, {operands});\n"
+                f"    return CopyClampInplaceResult(self, result, {str(tensor_bounds).lower()});\n"
+                "  }\n"
+            )
         if op == "argmin":
             prelude += (
                 '  TORCH_CHECK(!self.is_complex(), "argmin(): does not support complex input");\n'
@@ -2580,8 +2701,16 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         refreshed = refreshed.replace(
             '#include "ops.h"', '#include "ops.h"\n' + include, 1
         )
-    for header in ('#include "../strided_ops.h"', '#include "../copy_ops.h"'):
-        if header not in refreshed:
+    for header in (
+        '#include "../strided_ops.h"',
+        '#include "../copy_ops.h"',
+        "#include <ATen/MemoryOverlap.h>",
+        "#include <ATen/core/LegacyTypeDispatch.h>",
+        "#include <ATen/ops/empty.h>",
+        "#include <cmath>",
+        "#include <limits>",
+    ):
+        if header not in refreshed.split("namespace at::native::flagos", 1)[0]:
             refreshed = refreshed.replace(
                 '#include "ops.h"', '#include "ops.h"\n' + header, 1
             )
@@ -2640,6 +2769,14 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("mm", "functional_pure", set()),
         ("bmm", "functional_pure", set()),
         ("bmm.out", "out_variant_gemsout", set()),
+        ("clamp", "functional_pure", set()),
+        ("clamp.Tensor", "functional_pure", set()),
+        ("clamp_", "inplace", set()),
+        ("clamp_.Tensor", "inplace", set()),
+        ("clamp_max", "functional_pure", set()),
+        ("clamp_max_", "inplace", set()),
+        ("clamp_min", "functional_pure", set()),
+        ("clamp_min_", "inplace", set()),
         ("pow.Scalar", "functional_pure", set()),
         ("pow.Tensor_Scalar", "functional_pure", set()),
         ("reciprocal", "functional_pure", set()),
@@ -2693,6 +2830,14 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "mm": "mm",
                 "bmm": "bmm",
                 "bmm.out": "bmm_out",
+                "clamp": "clamp",
+                "clamp.Tensor": "clamp_tensor",
+                "clamp_": "clamp_",
+                "clamp_.Tensor": "clamp_tensor_",
+                "clamp_max": "clamp_max",
+                "clamp_max_": "clamp_max_",
+                "clamp_min": "clamp_min",
+                "clamp_min_": "clamp_min_",
                 "pow.Scalar": "pow_scalar",
                 "pow.Tensor_Scalar": "pow_tensor_scalar",
                 "reciprocal": "reciprocal",
@@ -2720,6 +2865,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             declaration = f"{result} NllLossMeanBackwardNvidia({args_decl(args)});"
             guard = f"#if defined(FLAGOS_ACCEL_CUDA)\n{declaration}\n#endif\n"
             pattern = "(?:" + re.escape(guard) + ")?" + pattern
+        elif op == "clamp":
+            pattern = (
+                r"(?:// BEGIN GENERATED FLAGGEMS CLAMP NAN ADAPTER\n.*?"
+                r"// END GENERATED FLAGGEMS CLAMP NAN ADAPTER\n\n)?"
+            ) + pattern
         refreshed, count = re.subn(pattern, lambda match: kernel, refreshed, flags=re.S)
         if count != 1:
             raise ValueError(f"cannot uniquely refresh generated source route: {op}")
@@ -3534,7 +3684,12 @@ def main():
         "",
         '#include "ops.h"',
         "#include <ATen/ExpandUtils.h>",
+        "#include <ATen/MemoryOverlap.h>",
+        "#include <ATen/core/LegacyTypeDispatch.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
+        "#include <ATen/ops/empty.h>",
+        "#include <cmath>",
+        "#include <limits>",
         '#include "../device_boxing.h"',
         '#include "../backends/flagos/python_op_caller.h"',
         '#include "../backends/flagos/typed_source_host.h"',
