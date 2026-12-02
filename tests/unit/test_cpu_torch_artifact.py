@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -552,14 +553,14 @@ def test_only_ascend_prefetches_and_other_hardware_lanes_still_run(workflow, job
     repair = next(
         i
         for i, step in enumerate(steps)
-        if step.get("name") == "Restore a full Ascend worktree on reused runners"
+        if step.get("name") == "Start Ascend source checkout with fresh Git metadata"
     )
     verify = next(
         i
         for i, step in enumerate(steps)
         if step.get("name") == "Verify the Ascend source checkout"
     )
-    assert repair < receive - 1 < receive < guard < source < verify < setup
+    assert receive - 1 < receive < guard < repair < source < verify < setup
     assert steps[repair]["if"] == steps[verify]["if"] == steps[receive]["if"]
     assert "path" not in steps[source]["with"]
     assert "sparse-checkout" not in steps[source]["with"]
@@ -593,7 +594,7 @@ def test_only_ascend_prefetches_and_other_hardware_lanes_still_run(workflow, job
     ],
 )
 @pytest.mark.parametrize("sparse_configuration", [True, False])
-def test_ascend_repairs_skip_worktree_entries_in_reused_checkout(
+def test_ascend_checks_out_requested_source_after_a_stale_sparse_checkout(
     tmp_path, workflow, job, sparse_configuration
 ):
     recipe = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())
@@ -601,7 +602,7 @@ def test_ascend_repairs_skip_worktree_entries_in_reused_checkout(
     repair = next(
         step["run"]
         for step in steps
-        if step.get("name") == "Restore a full Ascend worktree on reused runners"
+        if step.get("name") == "Start Ascend source checkout with fresh Git metadata"
     )
     verify = next(
         step["run"]
@@ -676,14 +677,33 @@ def test_ascend_repairs_skip_worktree_entries_in_reused_checkout(
     assert missing.returncode == 1
     assert "missing its environment script" in missing.stdout
     subprocess.run(["bash", "-c", repair], check=True, env=env, timeout=10)
-    subprocess.run(["bash", "-c", verify], check=True, env=env, timeout=10)
-    assert setup.read_text() == complete_source
-    assert tracked.read_text() == "original tracked content\n"
-    assert all(not row.startswith("S ") for row in git("ls-files", "-t").splitlines())
-    git("checkout", "--force", requested)
+    assert not (workspace / ".git").exists()
+    (old_source,) = tmp_path.glob("previous-source-git.*/.git")
+    assert (old_source / "index").is_file()
+    # actions/checkout clears the destination and initializes a Git repository
+    # when it finds no .git directory there. Use the archived repo as a local
+    # fetch source so this test needs no network.
+    for entry in workspace.iterdir():
+        if entry.is_dir():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    git("init", "-q")
+    git("fetch", "--quiet", old_source.as_uri(), requested)
+    git("checkout", "--quiet", "--force", "FETCH_HEAD")
     assert not tracked.exists()
+    assert setup.read_text() == complete_source
+    assert git("rev-parse", "HEAD").strip() == requested
+    assert all(not row.startswith("S ") for row in git("ls-files", "-t").splitlines())
     subprocess.run(["bash", "-c", verify], check=True, env=env, timeout=10)
     assert wheel.read_bytes() == b"verified payload"
+
+    (workspace / "retained").unlink()
+    partial = subprocess.run(
+        ["bash", "-c", verify], capture_output=True, text=True, env=env, timeout=10
+    )
+    assert partial.returncode == 1
+    assert "D\tretained" in partial.stdout
 
 
 @pytest.mark.parametrize(
