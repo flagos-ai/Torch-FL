@@ -163,7 +163,7 @@ steps:
   # The ordinary Hygon baseline has known gaps in complex dtype support
   # and in-place updates to batch-norm running statistics.
   - id: vendor_ops
-    name: Run operator tests (ordinary wheel)
+    name: Run operator tests (main ops)
     platforms: [hygon]
     command: >-
       python -m pytest tests/integration/ops/

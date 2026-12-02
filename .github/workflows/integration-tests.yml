@@ -116,6 +116,8 @@ jobs:
     outputs:
       stages: ${{ steps.execution.outputs.stages }}
       run_attempt: ${{ steps.execution.outputs.run_attempt }}
+    env:
+      FLAGCICD_NATIVE_HOST_DEFAULT: ${{ fromJSON(needs.configuration.outputs.integration_environment).FLAGCICD_NATIVE_HOST_DEFAULT }}
     runs-on: ${{ fromJson(needs.configuration.outputs.runner_labels) }}
     timeout-minutes: ${{ fromJson(needs.configuration.outputs.integration_timeout_minutes) }}
     # A platform without a `ci_image` runs directly on its runner. MPS needs a
@@ -222,17 +224,80 @@ jobs:
         if: needs.configuration.outputs.integration_build_tools != ''
         run: ${{ needs.configuration.outputs.integration_build_tools }}
 
+      - name: Prepare Hygon Native Host cache
+        id: hygon-cache
+        if: inputs.platform == 'hygon' && contains(fromJSON(needs.configuration.outputs.integration_tests).*.group_id, 'native_host_build')
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cache="$(mktemp -d "$RUNNER_TEMP/hygon-native-host-cache.XXXXXX")"
+          printf 'directory=%s\n' "$cache" >> "$GITHUB_OUTPUT"
+
+          workspace="$(dirname "${RUNNER_WORKSPACE:-${GITHUB_WORKSPACE}/..}")"
+          if [[ -r /proc/self/mountinfo ]]; then
+            awk -v path="$workspace" '$5 == path {
+              kind = ($4 ~ /kubernetes[.]io~empty-dir\// ? "Kubernetes emptyDir" : "volume type unavailable")
+              print "Hygon workspace mount " path ": " kind
+              exit
+            }' /proc/self/mountinfo
+          fi
+          # Keep one marker above the directories cleared by the runner.
+          marker="$workspace/.torch-fl-hygon-workspace-id"
+          if [[ ! -f "$marker" && -r /proc/sys/kernel/random/uuid ]]; then
+            (set -o noclobber; cat /proc/sys/kernel/random/uuid > "$marker") 2>/dev/null || true
+          fi
+          workspace_id="$(head -n 1 "$marker" 2>/dev/null || true)"
+          if [[ "$workspace_id" =~ ^[0-9a-f-]{36}$ ]]; then
+            printf 'Hygon workspace ID: %s\n' "$workspace_id"
+          fi
+
+      # Keep the artifact scoped to this run so a fork's generated sources and
+      # compiler objects can only be used by another attempt of the same run.
+      - name: Restore Hygon Native Host cache
+        id: hygon-cache-restore
+        if: steps.hygon-cache.outcome == 'success' && github.run_attempt > 1
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          name: hygon-native-host-cache-v1
+          path: ${{ steps.hygon-cache.outputs.directory }}/restored
+
       - name: Build wheel
         id: build
-        run: python -m build --wheel --no-isolation
+        env:
+          TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
+          TORCH_FL_CI_NATIVE_HOST_CACHE: ${{ fromJSON(needs.configuration.outputs.integration_environment).TORCH_FL_CI_NATIVE_HOST_CACHE }}
+          TORCH_FL_CI_NATIVE_HOST_CACHE_DIR: ${{ steps.hygon-cache.outcome == 'success' && format('{0}/{1}', steps.hygon-cache.outputs.directory, steps.hygon-cache-restore.outcome == 'success' && 'restored' || 'fresh') || '' }}
+        run: |
+          if [[ "$FLAGCICD_NATIVE_HOST_DEFAULT" == 1 ]]; then
+            bash .github/scripts/build_native_hosts_ci.sh --build-default
+          else
+            python -m build --wheel --no-isolation
+          fi
 
       - name: Validate wheel compatibility manifest
         id: validate
-        run: python scripts/tools/torch-fl-preflight --wheel dist/*.whl --platform "$FLAGOS_ACCELERATOR" --check-build-env
+        run: |
+          if [[ "$FLAGCICD_NATIVE_HOST_DEFAULT" == 1 ]]; then
+            evidence="$RUNNER_TEMP/torch-fl-native-host-evidence"
+            python scripts/tools/torch-fl-preflight --wheel "$evidence"/*.whl \
+              --platform "$FLAGOS_ACCELERATOR" --check-build-env --check-native-host-backend \
+              | tee "$evidence/preflight.log"
+          else
+            python scripts/tools/torch-fl-preflight --wheel dist/*.whl --platform "$FLAGOS_ACCELERATOR" --check-build-env
+          fi
 
       - name: Install wheel
         id: install
-        run: python -m pip install --force-reinstall --no-deps dist/*.whl
+        env:
+          CI_PLAN_CONTEXT: ${{ inputs.execution_plan_context }}
+        run: |
+          if [[ "$FLAGCICD_NATIVE_HOST_DEFAULT" == 1 ]]; then
+            bash .github/scripts/build_native_hosts_ci.sh --install-default
+          else
+            python -m pip install --force-reinstall --no-deps dist/*.whl
+          fi
 
       # pytest, where the image does not already have it: GCU installs it here,
       # Kunlunxin additionally upgrades pip first, and Ascend gets it from its
@@ -283,45 +348,6 @@ jobs:
           COVERAGE_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/torch-fl-coverage.XXXXXX")
           python .github/scripts/python_coverage.py prepare --report-dir "$COVERAGE_DIR" --env-file "$GITHUB_ENV"
 
-      - name: Prepare Hygon Native Host cache
-        id: hygon-cache
-        if: inputs.platform == 'hygon' && contains(fromJSON(needs.configuration.outputs.integration_tests).*.group_id, 'native_host_build')
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          cache="$(mktemp -d "$RUNNER_TEMP/hygon-native-host-cache.XXXXXX")"
-          printf 'directory=%s\n' "$cache" >> "$GITHUB_OUTPUT"
-
-          workspace="$(dirname "${RUNNER_WORKSPACE:-${GITHUB_WORKSPACE}/..}")"
-          if [[ -r /proc/self/mountinfo ]]; then
-            awk -v path="$workspace" '$5 == path {
-              kind = ($4 ~ /kubernetes[.]io~empty-dir\// ? "Kubernetes emptyDir" : "volume type unavailable")
-              print "Hygon workspace mount " path ": " kind
-              exit
-            }' /proc/self/mountinfo
-          fi
-          # Keep one marker above the directories cleared by the runner.
-          marker="$workspace/.torch-fl-hygon-workspace-id"
-          if [[ ! -f "$marker" && -r /proc/sys/kernel/random/uuid ]]; then
-            (set -o noclobber; cat /proc/sys/kernel/random/uuid > "$marker") 2>/dev/null || true
-          fi
-          workspace_id="$(head -n 1 "$marker" 2>/dev/null || true)"
-          if [[ "$workspace_id" =~ ^[0-9a-f-]{36}$ ]]; then
-            printf 'Hygon workspace ID: %s\n' "$workspace_id"
-          fi
-
-      # Keep the artifact scoped to this run so a fork's generated sources and
-      # compiler objects can only be used by another attempt of the same run.
-      - name: Restore Hygon Native Host cache
-        id: hygon-cache-restore
-        if: steps.hygon-cache.outcome == 'success' && github.run_attempt > 1
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        timeout-minutes: 3
-        with:
-          name: hygon-native-host-cache-v1
-          path: ${{ steps.hygon-cache.outputs.directory }}/restored
-
       - name: Run ${{ needs.configuration.outputs.display_name }} integration tests
         id: integration-tests
         env:
@@ -347,19 +373,29 @@ jobs:
 
       - name: Check Hygon Native Host cache eligibility
         id: hygon-cache-ready
-        if: ${{ !cancelled() && steps.hygon-cache.outcome == 'success' && steps.hygon-cache-restore.outcome != 'success' && steps.integration-tests.outcome != 'skipped' }}
+        if: >-
+          ${{ !cancelled() && steps.hygon-cache.outcome == 'success' &&
+              steps.hygon-cache-restore.outcome != 'success' &&
+              (steps.integration-tests.outcome != 'skipped' ||
+               (env.FLAGCICD_NATIVE_HOST_DEFAULT == '1' && steps.install.outcome == 'success')) }}
         continue-on-error: true
+        env:
+          DEFAULT_WHEEL_INSTALLED: ${{ env.FLAGCICD_NATIVE_HOST_DEFAULT == '1' && steps.install.outcome == 'success' }}
         run: |
           python - <<'PYCODE'
           import json
           import os
           from pathlib import Path
 
-          report = Path(os.environ["FLAGCICD_REPORT_DIR"], "groups.json")
-          if report.is_file() and any(
-              group["group_id"] == "native_host_build" and group["status"] == "passed"
-              for group in json.loads(report.read_text())["groups"]
-          ):
+          cache_ready = os.environ.get("DEFAULT_WHEEL_INSTALLED") == "true"
+          report_dir = os.environ.get("FLAGCICD_REPORT_DIR")
+          report = Path(report_dir, "groups.json") if report_dir else None
+          if not cache_ready and report and report.is_file():
+              cache_ready = any(
+                  group["group_id"] == "native_host_build" and group["status"] == "passed"
+                  for group in json.loads(report.read_text())["groups"]
+              )
+          if cache_ready:
               with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                   output.write("ready=true\n")
           PYCODE
@@ -469,7 +505,11 @@ jobs:
           if-no-files-found: warn
 
       - name: Retain native-host build and conformance evidence
-        if: ${{ !cancelled() && steps.integration-tests.outcome != 'skipped' && contains(fromJSON(needs.configuration.outputs.integration_tests).*.group_id, 'native_host_build') }}
+        if: >-
+          ${{ !cancelled() &&
+              (steps.integration-tests.outcome != 'skipped' ||
+               (env.FLAGCICD_NATIVE_HOST_DEFAULT == '1' && steps.build.outcome != 'skipped')) &&
+              contains(fromJSON(needs.configuration.outputs.integration_tests).*.group_id, 'native_host_build') }}
         uses: actions/upload-artifact@v4
         with:
           name: native-host-${{ inputs.platform }}-${{ github.run_attempt }}

@@ -34,6 +34,7 @@ def test_hygon_ci_keeps_artifact_restore_within_the_workflow_run():
     steps = integration_steps()
     prepare = next(step for step in steps if step.get("id") == "hygon-cache")
     restore = next(step for step in steps if step.get("id") == "hygon-cache-restore")
+    build = next(step for step in steps if step.get("id") == "build")
     integration = next(step for step in steps if step.get("id") == "integration-tests")
     eligibility = next(step for step in steps if step.get("id") == "hygon-cache-ready")
     save = next(
@@ -41,6 +42,8 @@ def test_hygon_ci_keeps_artifact_restore_within_the_workflow_run():
     )
     cache_dir = integration["env"]["TORCH_FL_CI_NATIVE_HOST_CACHE_DIR"]
 
+    assert steps.index(prepare) < steps.index(restore) < steps.index(build)
+    assert build["env"]["TORCH_FL_CI_NATIVE_HOST_CACHE_DIR"] == cache_dir
     assert "inputs.platform == 'hygon'" in prepare["if"]
     assert "'native_host_build'" in prepare["if"]
     assert (
@@ -63,7 +66,10 @@ def test_hygon_ci_keeps_artifact_restore_within_the_workflow_run():
 
 
 @pytest.mark.parametrize("build_status", [None, "not_run", "failed", "passed"])
-def test_hygon_ci_saves_only_a_validated_build_cache(tmp_path, build_status):
+@pytest.mark.parametrize("default_installed", [False, True])
+def test_hygon_ci_saves_only_a_validated_build_cache(
+    tmp_path, build_status, default_installed
+):
     script = next(
         step["run"]
         for step in integration_steps()
@@ -84,12 +90,15 @@ def test_hygon_ci_saves_only_a_validated_build_cache(tmp_path, build_status):
             **os.environ,
             "FLAGCICD_REPORT_DIR": str(tmp_path),
             "GITHUB_OUTPUT": str(output),
+            "DEFAULT_WHEEL_INSTALLED": str(default_installed).lower(),
         },
         check=True,
         timeout=10,
     )
 
-    assert output.read_text() == ("ready=true\n" if build_status == "passed" else "")
+    assert output.read_text() == (
+        "ready=true\n" if default_installed or build_status == "passed" else ""
+    )
 
 
 def test_independent_build_roots_share_the_runner_cache(tmp_path, monkeypatch):

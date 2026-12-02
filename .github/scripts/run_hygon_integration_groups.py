@@ -120,13 +120,20 @@ def run_hygon_groups(records, environment, workdir, run_group):
                 job.result()
 
         try:
-            wheel = pool.submit(stop_on_failure, run_group, positions[BUILD], cancel)
+            wheel = None
+            if environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1":
+                run_group(positions[BUILD], cancel)
+            else:
+                wheel = pool.submit(
+                    stop_on_failure, run_group, positions[BUILD], cancel
+                )
             for group in STARTUP:
                 run_group(positions[group], cancel)
             run_parallel("ordinary", ORDINARY)
             for group in FLAGGEMS:
                 run_group(positions[group], cancel)
-            wheel.result()
+            if wheel is not None:
+                wheel.result()
             run_parallel("native", NATIVE)
         except CancelledError:
             if failures:

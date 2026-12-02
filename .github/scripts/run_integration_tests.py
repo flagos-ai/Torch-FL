@@ -446,6 +446,7 @@ def run_groups(records, environment, run_group, workdir=None):
     if (
         environment.get("REPORT_PLATFORM") != "hygon"
         or environment.get("FLAGCICD_HYGON_OVERLAP_NATIVE_HOST") != "1"
+        or environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
         or start >= build
     ):
         for index in range(len(records)):

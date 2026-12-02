@@ -48,17 +48,25 @@ running `build_native_hosts_ci.sh --test-install`. Use a fresh directory in
 `TORCH_FL_CI_NATIVE_HOST_CACHE_DIR` initially and reuse it for the warm build.
 Set `TORCH_FL_CI_NATIVE_HOST_CACHE=0` to measure the regular build path.
 
+Hygon enables `FLAGCICD_NATIVE_HOST_DEFAULT` in its integration configuration.
+The job restores the compiler cache before the build, then builds one Native
+Host wheel after environment setup. The wheel and its installed backend are
+verified before hardware tests start. The runner exposes that installation to
+every test group, and the Native Host preparation group checks the installed
+wheel against the current plan's receipt. Build timing is recorded in the
+`Build wheel` step and cache report. Apple uses the Metal runtime shipped in
+its wheel.
+
 CPU Torch installation may choose a faster mirror. If that installation fails,
 the existing retry helper falls back to the pinned primary index with the same
 version and options. An explicitly empty `TORCH_FL_CPU_TORCH_MIRROR_INDEX_URL`
 disables mirror selection; a failed primary install remains a failure.
 
 Platform jobs run in parallel. Within each job, groups run in manifest order
-by default. On Hygon, the native wheel build starts alongside the integration
-environment check when the runner verifies eight distinct devices and the
-configured groups match the audited plan. Startup contracts that need the
-device topology keep full visibility. Ordinary regression groups run on
-separate device masks with up to two devices per worker. The two FlagGems
+by default. Hygon uses an audited schedule when the runner verifies eight
+distinct devices and the configured groups match the plan. Startup contracts
+that need the device topology keep full visibility. The first regression
+groups use separate masks with up to two devices per worker. The two FlagGems
 groups then shard their single-device files across all eight devices and run
 files that require multiple devices with full visibility. The SDPA route
 checks and its independent off-switch case run on separate devices.
@@ -72,9 +80,10 @@ Group records retain manifest order, actual start and end times, and the
 assigned masks. Update the audited schedule when a new case requires more
 devices or changes a group's topology assumptions.
 
-When the Hygon plan or runner cannot use this schedule, the existing overlap
-starts the native build after the FlagGems Python override group, alongside
-ordinary wheel tests. FlagGems sharding then uses up to eight verified devices.
+When the Hygon plan or runner cannot use this schedule, groups run in
+manifest order on the installed Native Host wheel. FlagGems sharding can use
+up to eight verified devices. Hygon diagnostics using the ordinary wheel can
+overlap the separate Native Host build with their integration groups.
 
 Commands have a 30-minute default deadline, overridable with
 `FLAGCICD_CASE_TIMEOUT`. Timeout and cancellation kill the command's process
