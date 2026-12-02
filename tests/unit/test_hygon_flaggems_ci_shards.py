@@ -178,3 +178,46 @@ def test_common_shards_keep_plan_and_execute_original_inventory(tmp_path, monkey
         for marker in markers
         for nodeid in json.loads(marker.read_text())["selected_nodeids"]
     ) == sorted(f"tests/integration/common/{name}::test_selected" for name in files)
+
+
+def test_flaggems_shards_run_independent_sdpa_checks_on_different_devices(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    sdpa = tmp_path / SHARDS.SDPA_FILE
+    sdpa.parent.mkdir(parents=True)
+    sdpa.write_text(
+        "import os\n"
+        "import pytest\n"
+        "class TestDcuFlaggemsSdpaRoute:\n"
+        "    @pytest.mark.parametrize('case', ['eligible', 'causal'])\n"
+        "    def test_route(self, case):\n"
+        "        assert os.environ['HIP_VISIBLE_DEVICES'] == '0'\n"
+        "    def test_off_switch_uses_the_aten_composite(self):\n"
+        "        assert os.environ['HIP_VISIBLE_DEVICES'] == '1'\n"
+        "    def test_deselected(self):\n"
+        "        raise AssertionError('pytest filter lost')\n"
+    )
+    reports = tmp_path / "report"
+    reports.mkdir()
+    env = reporting_environment(tmp_path, "flaggems_ops")
+    command = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "tests/integration/ops/",
+        "-k",
+        "not deselected",
+    ]
+
+    assert SHARDS.run_shards(command, reports, env, [0, 1]) == 0
+    inventories = [
+        set(json.loads(marker.read_text())["selected_nodeids"])
+        for marker in reports.glob("*.pending")
+    ]
+    assert len(inventories) == 2
+    assert {SHARDS.SDPA_OFF_SWITCH} in inventories
+    assert {
+        f"{SHARDS.SDPA_FILE}::TestDcuFlaggemsSdpaRoute::test_route[eligible]",
+        f"{SHARDS.SDPA_FILE}::TestDcuFlaggemsSdpaRoute::test_route[causal]",
+    } in inventories

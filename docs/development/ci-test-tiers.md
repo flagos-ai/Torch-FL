@@ -46,7 +46,8 @@ configured groups match the audited plan. Startup contracts that need the
 device topology keep full visibility. Ordinary regression groups run on
 separate device masks with up to two devices per worker. The two FlagGems
 groups then shard their single-device files across all eight devices and run
-files that require multiple devices with full visibility.
+files that require multiple devices with full visibility. The SDPA route
+checks and its independent off-switch case run on separate devices.
 
 Once wheel preflight, the isolated install, installed-package preflight and
 the wheel record complete, the common, eager and native host regression groups

@@ -20,6 +20,10 @@ from merge_pytest_reports import read_pytest_session, validate_pytest_session
 # This file's FlagGems selection includes multinomial on flagos:1.
 FULL_VISIBILITY_FILES = {"tests/integration/ops/test_rng_dispatch.py"}
 COMMON_PARTITIONS = ((0, 1), (2,), (3, 4))
+SDPA_FILE = "tests/integration/ops/test_dcu_flaggems_sdpa.py"
+SDPA_OFF_SWITCH = (
+    f"{SDPA_FILE}::TestDcuFlaggemsSdpaRoute::test_off_switch_uses_the_aten_composite"
+)
 
 
 def hip_bus_ids():
@@ -68,14 +72,18 @@ def verified_devices(environment, limit, *, partitions=()):
         return []
 
 
-def files_by_device(files, devices):
-    assignments = {device: [] for device in devices[: len(files)]}
+def tests_by_device(selections, devices):
+    assignments = {device: [] for device in devices[: len(selections)]}
     loads = dict.fromkeys(assignments, 0)
-    # In three Hygon CI reports the SDPA file alone occupied over six minutes.
-    # Most dispatch files take about 30 seconds and NLL loss takes about one minute.
-    heavier_files = {"test_dcu_flaggems_sdpa.py": 14, "test_nll_loss_dispatch.py": 2}
-    weights = {name: heavier_files.get(Path(name).name, 1) for name in files}
-    for name in sorted(files, key=lambda path: (-weights[path], path)):
+    # Each SDPA check can take several minutes. Most dispatch files take about
+    # 30 seconds and NLL loss takes about one minute.
+    heavier_tests = {
+        SDPA_FILE: 14,
+        SDPA_OFF_SWITCH: 14,
+        "tests/integration/ops/test_nll_loss_dispatch.py": 2,
+    }
+    weights = {name: heavier_tests.get(name, 1) for name in selections}
+    for name in sorted(selections, key=lambda path: (-weights[path], path)):
         device = min(loads, key=loads.__getitem__)
         assignments[device].append(name)
         loads[device] += weights[name]
@@ -175,12 +183,23 @@ def run_shards(command, directory, environment, devices):
             ):
                 return 1
 
+        selectors = {name: [name] for name in expected_by_file}
         if command[3] == "tests/integration/common":
             assignments = common_assignments(expected_by_file, devices)
         else:
+            # The route and off-switch checks start independent interpreters.
+            # Give each one an exact selection on a different device.
+            sdpa_cases = expected_by_file.get(SDPA_FILE, set())
+            if len(sdpa_cases) > 1 and SDPA_OFF_SWITCH in sdpa_cases:
+                sdpa_cases.remove(SDPA_OFF_SWITCH)
+                expected_by_file[SDPA_OFF_SWITCH] = {SDPA_OFF_SWITCH}
+                selectors[SDPA_FILE] = [
+                    nodeid for nodeid in nodeids if nodeid in sdpa_cases
+                ]
+                selectors[SDPA_OFF_SWITCH] = [SDPA_OFF_SWITCH]
             assignments = {
                 (device,): files
-                for device, files in files_by_device(expected_by_file, devices).items()
+                for device, files in tests_by_device(expected_by_file, devices).items()
             }
         if not assignments:
             return 0
@@ -199,7 +218,8 @@ def run_shards(command, directory, environment, devices):
                     "TORCHINDUCTOR_CACHE_DIR",
                 ):
                     worker_env[name] = str(shard / name)
-                test_command = [*command[:3], *files, *command[4:]]
+                args = [arg for name in files for arg in selectors[name]]
+                test_command = [*command[:3], *args, *command[4:]]
                 future = pool.submit(run_pytest, test_command, shard, worker_env)
                 jobs[future] = (mask, files, shard)
 
