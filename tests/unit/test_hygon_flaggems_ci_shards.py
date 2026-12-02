@@ -38,6 +38,38 @@ def test_verified_devices_rejects_aliases_and_respects_masks(monkeypatch):
     assert SHARDS.verified_devices({}, 8) == []
 
 
+def test_verified_devices_checks_the_order_in_multi_device_masks(monkeypatch):
+    monkeypatch.setattr(SHARDS, "hip_bus_ids", lambda: ["0:a", "0:b", "0:c"])
+
+    def probe(command, *, env, **kwargs):
+        device = env["HIP_VISIBLE_DEVICES"]
+        return json.dumps(
+            {"0": ["0:a"], "1": ["0:b"], "2": ["0:c"], "1,2": ["0:c", "0:b"]}[device]
+        )
+
+    monkeypatch.setattr(SHARDS.subprocess, "check_output", probe)
+    assert SHARDS.verified_devices({}, 3) == [0, 1, 2]
+    assert SHARDS.verified_devices({}, 3, partitions=((1, 2),)) == []
+
+
+def reporting_environment(tmp_path, group_id):
+    env = os.environ.copy()
+    for key in (
+        "HIP_VISIBLE_DEVICES",
+        "PYTEST_ADDOPTS",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+    ):
+        env.pop(key, None)
+    env.update(
+        PYTEST_PLUGINS="flagcicd_report",
+        PYTHONPATH=str(SCRIPTS / "pytest_reporting"),
+        RUNNER_TEMP=str(tmp_path),
+        FLAGCICD_TEST_GROUP=group_id,
+        FLAGCICD_GROUP_ID=group_id,
+    )
+    return env
+
+
 @pytest.mark.parametrize("lose_selected_case", [False, True])
 def test_shards_keep_pytest_inventory(
     tmp_path, monkeypatch, capsys, lose_selected_case
@@ -77,20 +109,7 @@ def test_shards_keep_pytest_inventory(
         )
     reports = tmp_path / "report"
     reports.mkdir()
-    env = os.environ.copy()
-    for key in (
-        "HIP_VISIBLE_DEVICES",
-        "PYTEST_ADDOPTS",
-        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
-    ):
-        env.pop(key, None)
-    env.update(
-        PYTEST_PLUGINS="flagcicd_report",
-        PYTHONPATH=str(SCRIPTS / "pytest_reporting"),
-        RUNNER_TEMP=str(tmp_path),
-        FLAGCICD_TEST_GROUP="FlagGems ops",
-        FLAGCICD_GROUP_ID="flaggems_ops",
-    )
+    env = reporting_environment(tmp_path, "flaggems_ops")
     command = [
         sys.executable,
         "-m",
@@ -123,3 +142,39 @@ def test_shards_keep_pytest_inventory(
         json.loads(marker.with_suffix(".json").read_text())["exitcode"] == 0
         for marker in markers
     )
+
+
+def test_common_shards_keep_plan_and_execute_original_inventory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    common = tmp_path / "tests/integration/common"
+    common.mkdir(parents=True)
+    files = {
+        "test_transfer.py": "0,1",
+        "test_reductions.py": "2",
+        "test_other.py": "3,4",
+        "test_remaining.py": "3,4",
+    }
+    for name, mask in files.items():
+        (common / name).write_text(
+            "import os\n"
+            "from pathlib import Path\n"
+            "def test_selected(pytestconfig):\n"
+            f"    assert os.environ['HIP_VISIBLE_DEVICES'] == {mask!r}\n"
+            "    report = Path(pytestconfig.getoption('json_report_file'))\n"
+            "    assert report.with_name('groups.json').read_text() == 'plan evidence'\n"
+        )
+    reports = tmp_path / "report"
+    reports.mkdir()
+    (reports / "groups.json").write_text("plan evidence")
+    env = reporting_environment(tmp_path, "common_regression")
+    env.update(FLAGCICD_REPORT_DIR=str(reports), HIP_VISIBLE_DEVICES="0,1,2,3,4")
+    command = [sys.executable, "-m", "pytest", "tests/integration/common"]
+
+    assert SHARDS.run_shards(command, reports, env, [0, 1, 2, 3, 4]) == 0
+    markers = list(reports.glob("*.pending"))
+    assert len(markers) == 3
+    assert sorted(
+        nodeid
+        for marker in markers
+        for nodeid in json.loads(marker.read_text())["selected_nodeids"]
+    ) == sorted(f"tests/integration/common/{name}::test_selected" for name in files)

@@ -20,6 +20,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -440,6 +441,95 @@ def test_integration_runner_preserves_serial_plans(platform, enabled, ids):
         seen.append,
     )
     assert seen == list(range(len(ids)))
+
+
+def test_hygon_parallel_schedule_starts_build_and_partitions_devices(
+    monkeypatch, tmp_path
+):
+    monkeypatch.syspath_prepend(str(_RUNNER_PATH.parent))
+    scheduler = importlib.import_module("run_hygon_integration_groups")
+    monkeypatch.setattr(
+        scheduler, "verified_devices", lambda env, limit, **kw: list(range(limit))
+    )
+    groups = sorted(scheduler.GROUP_IDS)
+    records = [{"group_id": group, "environment": {}} for group in groups]
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    (workdir / "sentinel").touch()
+    build_started = threading.Event()
+    flaggems_done = threading.Event()
+    wheel_ready = threading.Event()
+    ordinary = threading.Barrier(6)
+    native = threading.Barrier(3)
+    ordinary_first = {names[0] for _, names in scheduler.ORDINARY}
+    native_first = {names[0] for _, names in scheduler.NATIVE}
+    ordinary_masks = set()
+    native_masks = set()
+    observed = []
+    lock = threading.Lock()
+
+    def run_group(index, cancel, *, extra_environment=None, group_workdir=None):
+        group = groups[index]
+        with lock:
+            observed.append(group)
+        if group == "native_host_build":
+            assert extra_environment is None
+            build_started.set()
+            assert flaggems_done.wait(5)
+            wheel_ready.set()
+        elif group in (*scheduler.STARTUP, *scheduler.FLAGGEMS):
+            assert extra_environment is None
+            assert build_started.wait(5)
+            assert not wheel_ready.is_set()
+            if group == "flaggems_python_override":
+                flaggems_done.set()
+        else:
+            assert group_workdir != workdir
+            assert (group_workdir / "sentinel").is_file()
+            mask = extra_environment["HIP_VISIBLE_DEVICES"]
+            assert extra_environment["TRITON_CACHE_DIR"] == str(
+                group_workdir.parent / "triton"
+            )
+            if group in ordinary_first:
+                with lock:
+                    assert set(scheduler.STARTUP) <= set(observed)
+                    ordinary_masks.add(mask)
+                ordinary.wait(5)
+            if group in native_first:
+                assert wheel_ready.is_set()
+                with lock:
+                    native_masks.add(mask)
+                native.wait(5)
+
+    _RUNNER.run_groups(
+        records,
+        {
+            "FLAGCICD_REPORT_DIR": str(tmp_path / "reports"),
+            "FLAGCICD_HYGON_OVERLAP_NATIVE_HOST": "1",
+            "FLAGCICD_HYGON_PARALLEL_GROUPS": "1",
+            "REPORT_PLATFORM": "hygon",
+            "RUNNER_TEMP": str(tmp_path),
+        },
+        run_group,
+        workdir=workdir,
+    )
+    assert sorted(observed) == groups
+    assert ordinary_masks == {"0,1", "2,3", "4", "5", "6", "7"}
+    assert native_masks == {"0,1,2,3,4", "5,6", "7"}
+
+
+def test_hygon_parallel_schedule_falls_back_on_fewer_devices(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(_RUNNER_PATH.parent))
+    scheduler = importlib.import_module("run_hygon_integration_groups")
+    monkeypatch.setattr(
+        scheduler, "verified_devices", lambda *args, **kw: list(range(7))
+    )
+    assert not scheduler.run_hygon_groups(
+        [{"group_id": group, "environment": {}} for group in scheduler.GROUP_IDS],
+        {"FLAGCICD_REPORT_DIR": str(tmp_path)},
+        tmp_path,
+        lambda *args, **kw: pytest.fail("unverified plan ran in parallel"),
+    )
 
 
 def test_failure_summary_is_not_tolerated_even_when_opted_in(monkeypatch, tmp_path):

@@ -427,8 +427,18 @@ def requires_pytest(command):
     )
 
 
-def run_groups(records, environment, run_group):
+def run_groups(records, environment, run_group, workdir=None):
     """Prepare Hygon's isolated native wheel during ordinary-wheel tests."""
+    if (
+        environment.get("REPORT_PLATFORM") == "hygon"
+        and environment.get("FLAGCICD_HYGON_OVERLAP_NATIVE_HOST") == "1"
+        and environment.get("FLAGCICD_HYGON_PARALLEL_GROUPS") == "1"
+    ):
+        from run_hygon_integration_groups import run_hygon_groups
+
+        if run_hygon_groups(records, environment, workdir, run_group):
+            return
+
     positions = {record["group_id"]: i for i, record in enumerate(records)}
     # A missing anchor leaves no overlap window in a partial plan.
     start = positions.get("flaggems_python_override", len(records)) + 1
@@ -540,20 +550,29 @@ def main():
                 tmp.write_text(json.dumps(execution))
                 tmp.replace(Path(report_dir, "groups.json"))
 
-    def run_group(index, cancel=None):
+    def run_group(index, cancel=None, *, extra_environment=None, group_workdir=None):
         test = tests[index]
         record = records[index]
+        mask = extra_environment["HIP_VISIBLE_DEVICES"] if extra_environment else None
         print(
-            f"===== [{index + 1}/{len(tests)}] {test['name']} =====",
+            f"===== [{index + 1}/{len(tests)}] {test['name']} ====="
+            + (f" HIP_VISIBLE_DEVICES={mask}" if mask else ""),
             flush=True,
         )
         test_environment = command_environment.copy()
         for key, value in test.get("environment", {}).items():
             test_environment[key] = os.path.expandvars(value)
+        if extra_environment:
+            test_environment.update(extra_environment)
         if test_environment.get("FLAGCICD_REPORT_DIR"):
             test_environment["FLAGCICD_TEST_GROUP"] = test["name"]
             test_environment["FLAGCICD_GROUP_ID"] = record["group_id"]
-        save_execution(record, status="running", started_at=time.time())
+        save_execution(
+            record,
+            status="running",
+            started_at=time.time(),
+            **({"hip_visible_devices": mask} if mask else {}),
+        )
         missing = _unset_variables(test["command"], test_environment)
         if missing:
             # The command runs under `set -u`, so a variable no layer supplies
@@ -574,17 +593,20 @@ def main():
             raise SystemExit(1)
         allow_crash = teardown_crash_allowed(test_environment)
         command = test["command"]
-        if (
+        flaggems_shards = (
             test_environment.get("REPORT_PLATFORM") == "hygon"
             and test_environment.get("FLAGCICD_HYGON_FLAGGEMS_WORKERS", "1") != "1"
             and record["group_id"] in {"flaggems_ops", "flaggems_python_override"}
-        ):
+        )
+        if flaggems_shards or (mask and record["group_id"] == "common_regression"):
             launcher = (
                 Path(__file__).with_name("run_hygon_flaggems_shards.py").resolve()
             )
             command = f"{shlex.join([sys.executable, str(launcher)])} {command}"
         try:
-            returncode, output = run_command(command, test_environment, workdir, cancel)
+            returncode, output = run_command(
+                command, test_environment, group_workdir or workdir, cancel
+            )
         except BaseException as error:
             save_execution(
                 record,
@@ -632,7 +654,7 @@ def main():
             raise SystemExit(returncode or 1)
 
     save_execution()
-    run_groups(records, command_environment, run_group)
+    run_groups(records, command_environment, run_group, workdir=workdir)
     return 0
 
 

@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run single-device FlagGems tests on distinct Hygon devices."""
+"""Run FlagGems and common regression pytest shards on Hygon."""
 
 import ctypes
 import json
@@ -19,6 +19,7 @@ from merge_pytest_reports import read_pytest_session, validate_pytest_session
 
 # This file's FlagGems selection includes multinomial on flagos:1.
 FULL_VISIBILITY_FILES = {"tests/integration/ops/test_rng_dispatch.py"}
+COMMON_PARTITIONS = ((0, 1), (2,), (3, 4))
 
 
 def hip_bus_ids():
@@ -35,7 +36,7 @@ def hip_bus_ids():
     return buses
 
 
-def verified_devices(environment, limit):
+def verified_devices(environment, limit, *, partitions=()):
     # Respect a pre-existing CUDA or HIP visibility mask. Checking the PCI
     # identities also covers a host that presents more than one logical device
     # per card or renumbers devices through an existing ROCr mask.
@@ -48,14 +49,18 @@ def verified_devices(environment, limit):
         devices = [
             index for index, bus in enumerate(buses) if buses.index(bus) == index
         ][:limit]
-        for device in devices:
+        if any(max(partition) >= len(devices) for partition in partitions):
+            return []
+        masks = {(device,) for device in devices}
+        masks.update(tuple(devices[index] for index in part) for part in partitions)
+        for mask in sorted(masks):
             output = subprocess.check_output(
                 [sys.executable, __file__, "--hip-bus-ids"],
-                env={**environment, "HIP_VISIBLE_DEVICES": str(device)},
+                env={**environment, "HIP_VISIBLE_DEVICES": ",".join(map(str, mask))},
                 text=True,
                 timeout=15,
             )
-            if json.loads(output) != [buses[device]]:
+            if json.loads(output) != [buses[device] for device in mask]:
                 return []
         return devices
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as error:
@@ -80,6 +85,12 @@ def files_by_device(files, devices):
 
 def run_pytest(command, directory, environment):
     directory.mkdir()
+    if report_dir := environment.get("FLAGCICD_REPORT_DIR"):
+        groups = Path(report_dir) / "groups.json"
+        if groups.is_file():
+            # The common native-host fixtures check the wheel receipt against
+            # the current plan, even though pytest writes reports in this shard.
+            (directory / "groups.json").symlink_to(groups.resolve())
     return subprocess.run(
         [*command, "-o", f"cache_dir={directory / 'cache'}"],
         env={**environment, "FLAGCICD_REPORT_DIR": str(directory)},
@@ -115,6 +126,22 @@ def verify_and_retain(result, shard, directory, expected, device):
             shutil.move(marker, directory / marker.name)
 
 
+def common_assignments(files, devices):
+    """Give the lengthy transfer and reduction files dedicated workers."""
+    transfer = "tests/integration/common/test_transfer.py"
+    reductions = "tests/integration/common/test_reductions.py"
+    groups = (
+        [transfer] if transfer in files else [],
+        [reductions] if reductions in files else [],
+        sorted(files.keys() - {transfer, reductions}),
+    )
+    return {
+        tuple(devices[index] for index in slots): paths
+        for slots, paths in zip(COMMON_PARTITIONS, groups, strict=True)
+        if paths
+    }
+
+
 def run_shards(command, directory, environment, devices):
     with tempfile.TemporaryDirectory(
         prefix="flagcicd-hygon-", dir=environment.get("RUNNER_TEMP")
@@ -148,16 +175,23 @@ def run_shards(command, directory, environment, devices):
             ):
                 return 1
 
-        assignments = files_by_device(expected_by_file, devices)
+        if command[3] == "tests/integration/common":
+            assignments = common_assignments(expected_by_file, devices)
+        else:
+            assignments = {
+                (device,): files
+                for device, files in files_by_device(expected_by_file, devices).items()
+            }
         if not assignments:
             return 0
-        print(f"Running Hygon pytest on devices {list(assignments)}", flush=True)
+        masks = [",".join(map(str, mask)) for mask in assignments]
+        print(f"Running Hygon pytest on device masks {masks}", flush=True)
         passed = True
         with ThreadPoolExecutor(max_workers=len(assignments)) as pool:
             jobs = {}
-            for device, files in assignments.items():
-                shard = root / str(device)
-                worker_env = {**environment, "HIP_VISIBLE_DEVICES": str(device)}
+            for mask, files in zip(masks, assignments.values(), strict=True):
+                shard = root / mask
+                worker_env = {**environment, "HIP_VISIBLE_DEVICES": mask}
                 for name in (
                     "FLAGGEMS_CACHE_DIR",
                     "TRITON_CACHE_DIR",
@@ -167,7 +201,7 @@ def run_shards(command, directory, environment, devices):
                     worker_env[name] = str(shard / name)
                 test_command = [*command[:3], *files, *command[4:]]
                 future = pool.submit(run_pytest, test_command, shard, worker_env)
-                jobs[future] = (device, files, shard)
+                jobs[future] = (mask, files, shard)
 
             for job in as_completed(jobs):
                 device, files, shard = jobs[job]
@@ -184,10 +218,25 @@ def main(command):
     if command == ["--hip-bus-ids"]:
         print(json.dumps(hip_bus_ids()))
         return 0
-    if command[:4] != ["python", "-m", "pytest", "tests/integration/ops/"]:
-        raise SystemExit("Hygon sharding expects a single pytest ops directory sweep")
     environment = os.environ.copy()
     report_directory = environment.get("FLAGCICD_REPORT_DIR")
+    if command[:4] == ["python", "-m", "pytest", "tests/integration/common"]:
+        mask = environment.get("HIP_VISIBLE_DEVICES", "").split(",")
+        if (
+            len(set(mask)) != 5
+            or len(mask) != 5
+            or not all(i.isdecimal() for i in mask)
+        ):
+            raise SystemExit("Hygon common shards require five assigned devices")
+        if not report_directory:
+            raise SystemExit("Hygon common shards require pytest reporting")
+        return run_shards(
+            command, Path(report_directory), environment, list(map(int, mask))
+        )
+    if command[:4] != ["python", "-m", "pytest", "tests/integration/ops/"]:
+        raise SystemExit(
+            "Hygon FlagGems sharding expects one pytest ops directory sweep"
+        )
     limit = int(environment["FLAGCICD_HYGON_FLAGGEMS_WORKERS"])
     if not 2 <= limit <= 8:
         raise SystemExit("Hygon FlagGems sharding supports two to eight workers")
