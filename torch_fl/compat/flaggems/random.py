@@ -44,7 +44,7 @@ def fill_low_precision_uniform(samples, levels):
     """Fill a flat view with a uniform grid of exactly representable values."""
     import torch
     import triton
-    from flag_gems.ops.mul import mul
+    from flag_gems.ops.mul import _launch_scalar
     from flag_gems.ops.randint import randint_kernel
     from flag_gems.runtime import torch_device_fn
     from flag_gems.utils.random_utils import philox_backend_seed_offset
@@ -59,7 +59,7 @@ def fill_low_precision_uniform(samples, levels):
             return samples
         integers = torch.empty_like(samples)
         draw = _hosts.resolve(randint_kernel) if _hosts is not None else randint_kernel
-        scale = _hosts.resolve(mul) if _hosts is not None else mul
+        scale = _hosts.resolve(_launch_scalar) if _hosts is not None else _launch_scalar
         # Keep the published rand/randint reservation of one counter per group of four samples.
         seed, offset = philox_backend_seed_offset(triton.cdiv(count, 4))
         draw[(triton.cdiv(count, block * 4),)](
@@ -67,7 +67,9 @@ def fill_low_precision_uniform(samples, levels):
         )
         # A power-of-two modulus is unbiased. Both the integers and their
         # scaled values are exactly representable in the destination type.
-        scale(integers, 1.0 / levels, out=samples)
+        # Both buffers are flat device tensors. Launch directly because PPU's
+        # public multiply rejects the FlagOS device alias.
+        scale(integers, 1.0 / levels, samples, samples.dtype)
     return samples
 
 
