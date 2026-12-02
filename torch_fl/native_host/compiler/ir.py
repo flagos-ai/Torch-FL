@@ -248,6 +248,12 @@ def emit(
     def write(s, depth):
         lines.append("  " * depth + s)
 
+    def write_result(value, expr, depth):
+        result_type = kind(value)
+        if value.type().kind() == "ListType" and not function_name.startswith("Grid"):
+            expr = result_type + "(" + expr + ")"
+        write(f"{result_type} {name(value)} = {expr};", depth)
+
     def literal(value):
         if isinstance(value, tuple):
             return "std::make_tuple(" + ", ".join(literal(v) for v in value) + ")"
@@ -765,6 +771,7 @@ def emit(
             elif op.startswith("aten::"):
                 from .aten_calls import native_call
 
+                boxed = False
                 try:
                     expr = native_call(
                         node, a, {name(v) for v in ins if readonly_ints(v)}
@@ -772,9 +779,12 @@ def emit(
                 except (NotImplementedError, AssertionError, ValueError):
                     import torch
 
+                    boxed = True
                     schema = torch._C.parse_schema(node.schema())
+                    invoke = "InvokeStack" if len(outs) > 1 else "Invoke"
                     expr = (
-                        "Invoke("
+                        invoke
+                        + "("
                         + json.dumps(op)
                         + ", {"
                         + ", ".join("Box(" + v + ")" for v in a)
@@ -782,16 +792,23 @@ def emit(
                         + json.dumps(schema.overload_name)
                         + ")"
                     )
-                    if outs:
+                    if len(outs) == 1:
                         expr = convert(outs[0], expr)
+                if len(outs) > 1:
+                    result = name(outs[0]) + "_results"
+                    write(f"auto {result} = {expr};", depth)
+                    for index, out in enumerate(outs):
+                        value = (
+                            convert(out, f"{result}.at({index})")
+                            if boxed
+                            else f"std::get<{index}>({result})"
+                        )
+                        write_result(out, value, depth)
+                    continue
             else:
                 raise NotImplementedError(op)
             if len(outs) == 1:
-                if outs[0].type().kind() == "ListType" and not function_name.startswith(
-                    "Grid"
-                ):
-                    expr = kind(outs[0]) + "(" + expr + ")"
-                write(f"{kind(outs[0])} {name(outs[0])} = {expr};", depth)
+                write_result(outs[0], expr, depth)
             elif not outs:
                 write(expr + ";", depth)
             else:
