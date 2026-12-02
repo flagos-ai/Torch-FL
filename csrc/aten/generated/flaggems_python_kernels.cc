@@ -1844,6 +1844,18 @@ at::Tensor EqScalarKernelPython(const at::Tensor & self, const at::Scalar & othe
 
 static TypedSourceSlot EqTensorFnSource("aten::eq.Tensor", "flag_gems.eq", "47f052b05e27b327c1ca19a6a20a718e19876dec41f5b1d960f5024f12c653cb", "{\"abi\": \"47f052b05e27b327c1ca19a6a20a718e19876dec41f5b1d960f5024f12c653cb\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.eq\", \"op\": \"aten::eq.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor EqTensorKernelPython(const at::Tensor & self, const at::Tensor & other) {
+#if !defined(USE_CAMBRICON)
+  if (self.scalar_type() == at::kDouble && other.scalar_type() == at::kDouble &&
+      self.device() == other.device()) {
+    constexpr int64_t magnitude_mask = 0x7fff'ffff'ffff'ffff;
+    const auto bits = self.view(at::kLong);
+    const auto difference = bits.bitwise_xor(other.view(at::kLong));
+    const auto same_bits = difference.eq(0);
+    const auto both_zero = bits.bitwise_and(magnitude_mask).eq(0).logical_and(
+        difference.bitwise_and(magnitude_mask).eq(0));
+    return same_bits.logical_or(both_zero).logical_and(self.isnan().logical_not());
+  }
+#endif
   auto result = EqTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.eq", {self, other}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other));
   UnboxToFlagos(result);
   return result;

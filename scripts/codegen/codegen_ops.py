@@ -1326,7 +1326,25 @@ def gen_flaggems_python_kernel(
         return expression
 
     def finish(body, prelude=""):
-        if op == "amin":
+        if op == "eq.Tensor":
+            # AminBackward compares the output with the original Double
+            # operands. The published generic comparator rounds both to Float.
+            # Cambricon supplies a separate comparator without narrowing.
+            prelude += (
+                "#if !defined(USE_CAMBRICON)\n"
+                "  if (self.scalar_type() == at::kDouble && other.scalar_type() == at::kDouble &&\n"
+                "      self.device() == other.device()) {\n"
+                "    constexpr int64_t magnitude_mask = 0x7fff'ffff'ffff'ffff;\n"
+                "    const auto bits = self.view(at::kLong);\n"
+                "    const auto difference = bits.bitwise_xor(other.view(at::kLong));\n"
+                "    const auto same_bits = difference.eq(0);\n"
+                "    const auto both_zero = bits.bitwise_and(magnitude_mask).eq(0).logical_and(\n"
+                "        difference.bitwise_and(magnitude_mask).eq(0));\n"
+                "    return same_bits.logical_or(both_zero).logical_and(self.isnan().logical_not());\n"
+                "  }\n"
+                "#endif\n"
+            )
+        elif op == "amin":
             # The published generic provider rejects these dtypes, and the
             # Kunlunxin explicit-axis provider narrows its loads to FP32.
             prelude += (
@@ -2644,6 +2662,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
     for op, category, keywords in (
         ("add.Tensor", "functional_pure", {"alpha"}),
         ("div.Tensor", "functional_pure", set()),
+        ("eq.Tensor", "functional_pure", set()),
         ("addmm", "functional_pure", {"beta", "alpha"}),
         ("addmm.out", "out_variant_gemskwout", {"beta", "alpha", "out"}),
         ("constant_pad_nd", "functional_pure", set()),
@@ -2698,6 +2717,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             + {
                 "add.Tensor": "add",
                 "div.Tensor": "true_divide",
+                "eq.Tensor": "eq",
                 "addmm": "addmm",
                 "addmm.out": "addmm_out",
                 "constant_pad_nd": "constant_pad_nd",

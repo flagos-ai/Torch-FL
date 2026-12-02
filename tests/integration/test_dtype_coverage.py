@@ -457,6 +457,22 @@ class TestReductionDtypeSupport:
         result = torch.max(x)
         assert result.dtype == dtype
 
+    @pytest.mark.skipif(not _MUSA, reason="requires the MUSA FP64 device routes")
+    def test_float64_amin_backward_distinguishes_near_ties(self):
+        host = torch.tensor(
+            [1.0, 1.0, 1.0 + 2**-52], dtype=torch.float64, requires_grad=True
+        )
+        data = host.detach().to(DEVICE).requires_grad_()
+        expected = torch.amin(host, dim=0)
+        actual = torch.amin(data, dim=0)
+        assert actual.device == data.device
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+        weight = torch.tensor(1.0 + 2**-45, dtype=torch.float64)
+        (expected_grad,) = torch.autograd.grad(expected, host, weight)
+        (actual_grad,) = torch.autograd.grad(actual, data, weight.to(DEVICE))
+        assert actual_grad.device == data.device
+        torch.testing.assert_close(actual_grad.cpu(), expected_grad, rtol=0, atol=0)
+
 
 class TestCopyDtypeSupport:
     """Copy operations must preserve or correctly convert dtype."""
