@@ -7,6 +7,20 @@ import torch_fl
 
 
 @pytest.mark.anyplatform
+def test_cpu_normal_rejects_flagos_generator_without_mutation():
+    generator = torch.Generator(device="flagos:0").manual_seed(17)
+    state = generator.get_state()
+    output = torch.arange(8, dtype=torch.float32, device="cpu")
+    expected = output.clone()
+
+    with pytest.raises(RuntimeError, match="device type for generator"):
+        output.normal_(generator=generator)
+
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    assert torch.equal(generator.get_state(), state)
+
+
+@pytest.mark.anyplatform
 def test_randn_replays_the_explicit_generator():
     device = torch.device("flagos:0")
     # Hygon must accept a device generator even if its registration regresses.
