@@ -71,6 +71,25 @@ def test_linear_solve_accepts_vector_and_matrix_rhs():
 
 
 @pytest.mark.anyplatform
+def test_bmm_preserves_strided_operands_and_out():
+    host_left = torch.arange(2 * 7 * 16, dtype=torch.float32).reshape(2, 7, 16) % 11 / 8
+    host_right = (
+        torch.arange(2 * 9 * 16, dtype=torch.float32).reshape(2, 9, 16) % 13 / 8
+    )
+    left, right = (x.to("flagos:0") for x in (host_left, host_right))
+    expected = torch.bmm(host_left, host_right.transpose(1, 2))
+    right = right.transpose(1, 2)
+
+    result = torch.bmm(left, right)
+    assert result.device == left.device
+    torch.testing.assert_close(result.cpu(), expected, rtol=1e-6, atol=1e-6)
+
+    out = torch.empty(expected.shape, dtype=expected.dtype, device=left.device)
+    assert torch.bmm(left, right, out=out) is out
+    torch.testing.assert_close(out.cpu(), expected, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize(
     "shape,stride,offset",
     [

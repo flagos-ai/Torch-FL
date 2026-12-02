@@ -647,6 +647,18 @@ def test_a_dtype_this_route_cannot_serve_leaves_the_device():
     pad_at = body.find("PadMatmulPairForDot(")
     assert host_at < pad_at, "the host escape must return before the pad runs:\n" + body
 
+    for signature, schema, arguments in (
+        ("at::Tensor BmmKernelPython(", "bmm", "self, mat2"),
+        ("at::Tensor & BmmOutKernelPython(", "bmm_out", "self, mat2, out"),
+    ):
+        batched = _function_body(kernels, signature)
+        fallback = (
+            f"call_fallback_fn<&cpu_fallback, at::_ops::{schema}>::call({arguments})"
+        )
+        assert "FlagGemsMatmulNeedsHost(self.scalar_type())" in batched
+        assert fallback in batched
+        assert batched.index(fallback) < batched.index("PadMatmulPairForDot(")
+
     common = (REPO_ROOT / "csrc/aten/common.cc").read_text(encoding="utf-8")
     needs_host = _function_body(common, "bool FlagGemsMatmulNeedsHost(")
     assert "FLAGOS_ACCEL_METAX" in needs_host, (
