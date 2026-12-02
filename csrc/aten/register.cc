@@ -29,7 +29,6 @@
 #include <ATen/core/grad_mode.h>
 #include <ATen/ops/matmul_native.h>
 #include <ATen/ops/_conj_native.h>
-#include <ATen/ops/view_as_real_native.h>
 #include <ATen/Functions.h>
 #include <ATen/ops/add_native.h>
 #include <ATen/ops/div_native.h>
@@ -925,19 +924,6 @@ at::Tensor& FlagosWrapperPrivConjCopyOut(
   return out;
 }
 
-// view_as_real is the other view FlagGems cannot supply here, and it is the
-// op flag_gems' complex elementwise path decomposes both operands with
-// (flag_gems/ops/add.py). Its route was `none`, which a view cannot take: the
-// ViewOp key refuses every view, so the call warned and returned zero-filled
-// storage. Measured on u180, `torch.view_as_real` read back exactly once
-// answered from ATen here, for f64, f32, complex64 and complex128 sources --
-// while `complex128 + 0` still returned zeros, which is flag_gems' complex add
-// path and not this view (see the view_as_real entry in NATIVE_TRITON_GAPS).
-// Same contract as _conj above: metadata only, no kernel, dtype or device.
-at::Tensor FlagosWrapperPrivViewAsReal(const at::Tensor& self) {
-  return at::native::view_as_real(self);
-}
-
 // add/div are the consumer ops the Conjugate contract measures in
 // tests/integration/test_math_bits_contract.py. FlagGems' complex path
 // decomposes both operands with view_as_real and then runs its own kernel,
@@ -1075,8 +1061,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("matmul_backward", WrapperMatmulBackward);
 #endif
 
-  // The selected generated fragments claim the operators with a route in
-  // this build. Unclaimed operators can reach the boxed CPU fallback.
+  // The generated list selects this build's routes and adds the complex
+  // metadata views where a selected fragment does not claim them.
 #define FLAGOS_GEN_IMPLS
 #include "register_ops.inc"
 #undef FLAGOS_GEN_IMPLS
@@ -1100,7 +1086,6 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   // op names carry no CPU fallback to reach instead.
   m.impl("_conj", FlagosWrapperPrivConj);
   m.impl("_conj_copy.out", FlagosWrapperPrivConjCopyOut);
-  m.impl("view_as_real", FlagosWrapperPrivViewAsReal);
   // See FlagosWrapperPrivAddTensorInplace above: FlagGems' complex kernel is
   // wrong for add (complex128) and raises for div (complex64) here, so these
   // run ATen's kernels instead.
@@ -1222,6 +1207,13 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 #endif
 #endif
 }
+
+#if defined(FLAGOS_SOFT_LOWP) && defined(FLAGOS_FLAGGEMS_PYTHON) && \
+    !defined(FLAGOS_REGISTER_TILEOPS)
+TORCH_LIBRARY_FRAGMENT(flagos, m) {
+  m.def("_has_software_scaled_mm() -> bool", [] { return true; });
+}
+#endif
 
 // Register fallback for all unimplemented operators
 TORCH_LIBRARY_IMPL(_, PrivateUse1, m) {

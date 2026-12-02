@@ -21,8 +21,7 @@ and was easy to miss. They now live in `.github/scripts/lib/set_env_common.sh`,
 which every script sources. This keeps it that way: the library defines them,
 no script redefines them, and every script sources the library.
 
-Pure text: the scripts cannot be executed here (they provision vendor
-environments), but the wiring is fully visible in their source.
+Checks the shared wiring and exercises bootstrap paths with stubbed commands.
 """
 
 import re

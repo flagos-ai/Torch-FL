@@ -251,6 +251,7 @@ def test_cpu_ownership_keeps_hardware_variants_explicit():
     root = _RUNNER_PATH.parents[2]
     owned = _RUNNER.shared_cpu_files(root)
     assert (root / "tests/unit/test_ci_functional_profiles.py").resolve() in owned
+    assert (root / "tests/unit/test_ci_resolution.py").resolve() in owned
     assert (
         root / "tests/unit/test_conf_registration_consistency.py"
     ).resolve() in owned

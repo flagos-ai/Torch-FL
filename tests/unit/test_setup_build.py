@@ -470,7 +470,7 @@ def test_native_metax_rejects_staged_vendor_libtorch(
         command._build_native_hosts()
 
 
-@pytest.mark.parametrize("vendor", ["metax", "ascend", "dcu", "iluvatar"])
+@pytest.mark.parametrize("vendor", ["metax", "ascend", "dcu", "iluvatar", "hygon"])
 @pytest.mark.parametrize("different_owner", [False, True])
 def test_native_host_ci_build_excludes_the_default_build(
     tmp_path, clean_kernel_env, vendor, different_owner
@@ -520,7 +520,13 @@ def test_native_host_ci_build_excludes_the_default_build(
         f"#!{sys.executable}\n"
         "import hashlib, json, os, sys, zipfile\n"
         "from pathlib import Path\n"
-        "if sys.argv[1] == 'setup.py':\n"
+        "overlap = os.environ.get('FLAGCICD_HYGON_OVERLAP_NATIVE_HOST') == '1'\n"
+        "if sys.argv[-1] == 'Cython==3.2.4' and overlap:\n"
+        "    target = Path(sys.argv[sys.argv.index('--target') + 1])\n"
+        "    assert target.parent == Path.cwd()\n"
+        "    target.mkdir()\n"
+        "    (target / 'private-cython').touch()\n"
+        "elif sys.argv[1] == 'setup.py':\n"
         "    root = Path.cwd()\n"
         "    assert (root / 'setup.py').read_text() == '# tracked source\\n'\n"
         "    assert not (root / 'build/stale.so').exists(), 'inherited build output'\n"
@@ -531,6 +537,12 @@ def test_native_host_ci_build_excludes_the_default_build(
         "        assert not (root / 'build').exists(), 'inherited build cache'\n"
         "    assert not (root / 'torch_fl/lib_metax').exists(), 'inherited vendor bundle'\n"
         "    assert os.environ['FLAGOS_BUILD_NATIVE_HOST'] == '1'\n"
+        "    if overlap:\n"
+        "        deps = Path(os.environ['PYTHONPATH'].split(os.pathsep)[0])\n"
+        "        assert (deps / 'private-cython').is_file()\n"
+        "        for key in ('XDG_CACHE_HOME', 'FLAGGEMS_CACHE_DIR', 'TRITON_CACHE_DIR', 'TORCHINDUCTOR_CACHE_DIR'):\n"
+        "            assert Path(os.environ[key]).is_relative_to(root)\n"
+        "        assert os.environ['FLAGOS_BUILD_JOBS'] == '3'\n"
         "    if os.environ['FLAGOS_ACCELERATOR'] == 'metax':\n"
         "        assert 'FLAGOS_VENDOR_TORCH_LIB' not in os.environ, 'inherited optional vendor cohort'\n"
         "        assert os.environ['FLAGOS_BUILD_VENDOR'] == '1'\n"
@@ -543,7 +555,8 @@ def test_native_host_ci_build_excludes_the_default_build(
         "        wheel.writestr('torch_fl/_build_config.py', 'NATIVE_HOSTS = True\\n')\n"
         "        wheel.writestr('torch_fl/compatibility.json', '{}')\n"
         "elif sys.argv[1] == '-m' and sys.argv[-1].endswith('.whl'):\n"
-        "    installed = Path(os.environ['PYTHONPATH']) / 'torch_fl-2.10.0.dist-info'\n"
+        "    target = sys.argv[sys.argv.index('--target') + 1] if overlap else os.environ['PYTHONPATH']\n"
+        "    installed = Path(target) / 'torch_fl-2.10.0.dist-info'\n"
         "    installed.mkdir(parents=True)\n"
         "    (installed / 'METADATA').write_text('Name: torch_fl\\nVersion: 2.10.0\\n')\n"
         "    digest = hashlib.sha256(Path(sys.argv[-1]).read_bytes()).hexdigest()\n"
@@ -582,13 +595,19 @@ def test_native_host_ci_build_excludes_the_default_build(
     else:
         assert ownership_check.returncode == 0
     result = subprocess.run(
-        ["bash", str(ROOT / ".github/scripts/build_native_hosts_ci.sh")],
+        [
+            "bash",
+            str(ROOT / ".github/scripts/build_native_hosts_ci.sh"),
+            *(["--test-install"] if vendor == "hygon" else []),
+        ],
         env={
             **git_environment,
             "GITHUB_WORKSPACE": str(workspace),
             "GITHUB_ENV": str(github_env),
             "RUNNER_TEMP": str(runner_temp),
             "FLAGOS_ACCELERATOR": vendor,
+            "FLAGCICD_HYGON_OVERLAP_NATIVE_HOST": "1" if vendor == "hygon" else "0",
+            "FLAGOS_BUILD_JOBS": "3",
             "FLAGOS_VENDOR_TORCH_LIB": str(workspace / "torch_fl/lib_metax"),
             "PATH": str(tools) + os.pathsep + os.environ["PATH"],
             "BUILD_RECEIPT": str(receipt),
@@ -610,6 +629,10 @@ def test_native_host_ci_build_excludes_the_default_build(
     assert (evidence / "native.whl").is_file()
     wheel_record = json.loads((evidence / "wheel.json").read_text())
     assert wheel_record["wheel"] == "native.whl"
+    if vendor == "hygon":
+        assert not install.exists()
+        install = runner_temp / "torch-fl-native-host-install"
+        assert (evidence / "installed-preflight.log").is_file()
     assert wheel_record["package"] == str((install / "torch_fl").resolve())
     assert (
         evidence / "torch_fl/_build_config.py"
