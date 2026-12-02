@@ -1881,6 +1881,17 @@ def gen_flaggems_python_kernel(
         # CatBackward provides a gradient view with gaps between rows.
         layout_prelude += "  const auto grad_output_c = grad_output.contiguous();\n"
         layout_names["grad_output"] = "grad_output_c"
+    if op == "native_batch_norm_backward":
+        layout_prelude += (
+            "#if !defined(USE_MUSA)\n"
+            "  // The pinned training provider dereferences the input gradient even when it is masked.\n"
+            "  auto provider_output_mask = output_mask;\n"
+            "  provider_output_mask[0] = output_mask[0] || train;\n"
+            "#else\n"
+            "  const auto& provider_output_mask = output_mask;\n"
+            "#endif\n"
+        )
+        layout_names["output_mask"] = "provider_output_mask"
     if op == "sum.dim_IntList" and typed:
         layout_prelude += (
             "  at::Tensor collapsed;\n"
@@ -2061,6 +2072,14 @@ def gen_flaggems_python_kernel(
             outputs,
         )
     body = body.replace(original_call, replacement)
+    if op == "native_batch_norm_backward":
+        body = body.replace(
+            "  UnboxToFlagos(result[0]);",
+            "#if !defined(USE_MUSA)\n"
+            "  if (train && !output_mask[0]) result[0] = at::Tensor();\n"
+            "#endif\n"
+            "  UnboxToFlagos(result[0]);",
+        )
     if op == "sum.dim_IntList" and typed:
         body = body.replace(
             "  return result;",
@@ -2631,6 +2650,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("scatter_add", "functional_pure", set()),
         ("scatter_add_", "inplace", set()),
         ("mul.Tensor", "functional_pure", set()),
+        ("native_batch_norm_backward", "tuple_return", set()),
         ("native_layer_norm", "tuple_return", set()),
         ("sort.stable", "tuple_return", {"stable", "dim", "descending"}),
         ("add_.Tensor", "inplace", {"alpha"}),
@@ -2684,6 +2704,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "scatter_add": "scatter_add",
                 "scatter_add_": "scatter_add_",
                 "mul.Tensor": "mul",
+                "native_batch_norm_backward": "batch_norm_backward",
                 "native_layer_norm": "native_layer_norm",
                 "sort.stable": "sort_stable",
                 "add_.Tensor": "add_",
