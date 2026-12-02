@@ -19,6 +19,104 @@ def test_concat_strided_tensors(dtype):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_remainder_matches_cpu_with_infinite_divisors(dtype):
+    tiny = torch.nextafter(torch.tensor(0, dtype=dtype), torch.tensor(1, dtype=dtype))
+    values = torch.tensor(
+        [
+            -float("inf"),
+            -3.0,
+            -tiny.item(),
+            -0.0,
+            0.0,
+            tiny.item(),
+            3.0,
+            float("inf"),
+            float("nan"),
+        ],
+        dtype=dtype,
+    ).reshape(-1, 1)
+    divisors = torch.tensor([-float("inf"), float("inf")], dtype=dtype)
+    device = values.to("flagos:0")
+    device_divisors = divisors.to(device.device)
+    results = [
+        (torch.remainder(device, device_divisors), torch.remainder(values, divisors))
+    ]
+    results.extend(
+        (torch.remainder(device, divisor), torch.remainder(values, divisor))
+        for divisor in (-float("inf"), float("inf"))
+    )
+    results.extend(
+        (torch.remainder(value, device_divisors), torch.remainder(value, divisors))
+        for value in (-3.0, -0.0, 0.0, 3.0, float("inf"), float("nan"))
+    )
+    for actual, expected in results:
+        assert actual.device == device.device
+        actual = actual.cpu()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+        zeros = expected == 0
+        assert torch.equal(actual[zeros].signbit(), expected[zeros].signbit())
+
+
+@pytest.mark.anyplatform
+def test_remainder_preserves_dividend_sign_on_exact_zero():
+    host = torch.tensor([-6.0, -3.0, -0.0, 0.0, 3.0, 6.0]).reshape(-1, 1)
+    divisors = torch.tensor([3.0, -3.0, 0.0, -0.0, float("nan")])
+    device = host.to("flagos:0")
+    expected = torch.remainder(host, divisors)
+    actual = torch.remainder(device, divisors.to(device.device))
+    assert actual.device == device.device
+    actual = actual.cpu()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    zeros = expected == 0
+    assert torch.equal(actual[zeros].signbit(), expected[zeros].signbit())
+
+
+@pytest.mark.anyplatform
+def test_remainder_classifies_divisors_in_the_result_dtype():
+    host = torch.tensor([-2.0, -0.0, 0.0, 2.0], dtype=torch.float16)
+    device = host.to("flagos:0")
+    mixed = torch.tensor([-float("inf"), float("inf")], dtype=torch.bfloat16)
+    for actual, expected in (
+        (torch.remainder(device, 1e10), torch.remainder(host, 1e10)),
+        (
+            torch.remainder(device[:, None], mixed.to(device.device)),
+            torch.remainder(host[:, None], mixed),
+        ),
+    ):
+        assert actual.device == device.device
+        actual = actual.cpu()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+        zeros = expected == 0
+        assert torch.equal(actual[zeros].signbit(), expected[zeros].signbit())
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("tensor_divisor", [False, True], ids=["scalar", "tensor"])
+def test_remainder_inplace_preserves_strided_backing(tensor_divisor):
+    host = torch.tensor(
+        [99, -3.0, 99, -0.0, 99, 0.0, 99, 3.0, 99, float("inf"), 99, float("nan")]
+    )
+    device = host.to("flagos:0")
+    reference = host.as_strided((2, 3), (6, 2), 1)
+    target = device.as_strided((2, 3), (6, 2), 1)
+    if tensor_divisor:
+        divisor = torch.tensor([[float("inf")], [-float("inf")]])
+        device_divisor = divisor.to(device.device)
+    else:
+        divisor = device_divisor = -float("inf")
+
+    reference.remainder_(divisor)
+    assert target.remainder_(device_divisor) is target
+    assert target.device == device.device
+    assert target.stride() == reference.stride()
+    actual = device.cpu()
+    torch.testing.assert_close(actual, host, rtol=0, atol=0, equal_nan=True)
+    zeros = host == 0
+    assert torch.equal(actual[zeros].signbit(), host[zeros].signbit())
+
+
+@pytest.mark.anyplatform
 def test_nonzero_resolves_grid_for_expanded_mask():
     host = (torch.arange(31) % 7 == 0).reshape(1, 31, 1)
     device = host.to("flagos:0").expand(1, 31, 257)

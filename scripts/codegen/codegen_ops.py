@@ -1269,6 +1269,191 @@ def _flaggems_kwarg_cpp(kwargs):
     return "{" + ", ".join(parts) + "}"
 
 
+FLAGGEMS_REMAINDER_ADAPTER = """// BEGIN GENERATED FLAGGEMS REMAINDER ADAPTER
+#if !defined(USE_ASCEND)
+bool RemainderHasFloatingSupport(at::ScalarType dtype) {
+  return dtype == at::kFloat || dtype == at::kDouble || dtype == at::kHalf || dtype == at::kBFloat16;
+}
+
+at::Tensor PromotedRemainderOperand(const at::Tensor& value, const at::Tensor& result) {
+  return value.to(result.options());
+}
+
+at::Tensor PromotedRemainderOperand(const at::Scalar& value, const at::Tensor& result) {
+  // This value already lives on the host. Convert it exactly to the common
+  // dtype before copying, including overflow to infinity and signed zero.
+  const auto scalar = c10::scalar_to_tensor(value).to(result.scalar_type());
+  auto operand = at::empty({}, result.options());
+  at::native::flagos::_copy_from(scalar, operand, false);
+  return operand;
+}
+
+void CopyRemainderValue(const at::Tensor& value, const at::Tensor& out) {
+#if defined(USE_GCU)
+  if (value.scalar_type() == at::kDouble && out.scalar_type() == at::kDouble &&
+      !value.is_neg() && !out.is_neg()) {
+    // The existing GCU Long copy moves both words without FP64 arithmetic.
+    out.view(at::kLong).copy_(value.view(at::kLong));
+    return;
+  }
+#endif
+  if (!TryGemsDeviceCopy(value, out)) out.copy_(value);
+}
+
+#if defined(USE_GCU)
+bool GcuRemainderCastable(const at::Tensor& value, at::ScalarType dtype) {
+  const auto source = value.scalar_type();
+  // The ordinary GCU cast can download FP64 and wide Long operands.
+  return value.device().is_cpu() || source == dtype ||
+      (source != at::kDouble && source != at::kLong && dtype != at::kDouble);
+}
+
+bool GcuRemainderCastable(const at::Scalar&, at::ScalarType) {
+  return true;
+}
+
+at::Tensor GcuRemainderOperand(const at::Tensor& value, at::ScalarType dtype) {
+  auto promoted = value.to(dtype);
+  if (dtype != at::kDouble || promoted.is_contiguous() || !promoted.is_privateuseone())
+    return promoted;
+  auto packed = at::empty(promoted.sizes(), promoted.options());
+  CopyRemainderValue(promoted, packed);
+  return packed;
+}
+
+at::Scalar GcuRemainderOperand(const at::Scalar& value, at::ScalarType dtype) {
+  return c10::scalar_to_tensor(value).to(dtype).item();
+}
+
+template <typename Left, typename Right>
+std::pair<Left, Right> GcuRemainderOperands(
+    const Left& left, const Right& right, at::ScalarType dtype, bool normalize) {
+  if (!normalize) return {left, right};
+  return {GcuRemainderOperand(left, dtype), GcuRemainderOperand(right, dtype)};
+}
+
+std::pair<at::Tensor, at::Tensor> GcuRemainderOperands(
+    const at::Tensor& left, const at::Tensor& right, at::ScalarType dtype, bool normalize) {
+  if (!normalize) return {left, right};
+  if (dtype == at::kDouble && left.device() == right.device() &&
+      !left.sizes().equals(right.sizes())) {
+    // The flat GCU host expands unequal shapes and then packs them. Pack the
+    // expanded FP64 storage through Long so that generic FP64 copy is avoided.
+    const auto shape = at::infer_size(left.sizes(), right.sizes());
+    return {GcuRemainderOperand(left.expand(shape), dtype),
+            GcuRemainderOperand(right.expand(shape), dtype)};
+  }
+  return {GcuRemainderOperand(left, dtype), GcuRemainderOperand(right, dtype)};
+}
+#endif
+
+template <typename Left, typename Right>
+bool RemainderCanRepair(const Left& left, const Right& right, at::ScalarType dtype) {
+  if (!RemainderHasFloatingSupport(dtype)) return false;
+#if defined(USE_GCU)
+  return GcuRemainderCastable(left, dtype) && GcuRemainderCastable(right, dtype);
+#else
+  return true;
+#endif
+}
+
+at::Tensor RemainderConstant(const at::Scalar& value, const at::Tensor& result) {
+#if defined(USE_GCU)
+  if (result.scalar_type() == at::kDouble) return PromotedRemainderOperand(value, result);
+#endif
+  return at::empty({}, result.options()).fill_(value);
+}
+
+at::Tensor RemainderNonzero(const at::Tensor& value) {
+  // Integer comparisons distinguish zero from every subnormal.
+#if defined(USE_GCU)
+  if (value.scalar_type() == at::kDouble) {
+    const auto bits = value.view(at::kLong);
+    const auto zero = PromotedRemainderOperand(at::Scalar(int64_t{0}), bits);
+    const auto negative_zero = PromotedRemainderOperand(
+        at::Scalar(std::numeric_limits<int64_t>::min()), bits);
+    return at::logical_and(at::ne(bits, zero), at::ne(bits, negative_zero));
+  }
+#endif
+  if (value.scalar_type() == at::kHalf || value.scalar_type() == at::kBFloat16) {
+    const auto bits = value.view(at::kShort);
+    return at::logical_and(at::ne(bits, 0), at::ne(bits, std::numeric_limits<int16_t>::min()));
+  }
+  const auto dtype = value.scalar_type() == at::kDouble ? at::kLong : at::kInt;
+  return at::ne(at::abs(value).view(dtype), 0);
+}
+
+at::Tensor RemainderSignbit(const at::Tensor& value) {
+#if defined(USE_GCU)
+  if (value.scalar_type() == at::kDouble) {
+    const auto bits = value.view(at::kLong);
+    return at::lt(bits, PromotedRemainderOperand(at::Scalar(int64_t{0}), bits));
+  }
+#endif
+  return at::signbit(value);
+}
+
+std::pair<at::Tensor, at::Tensor> RemainderNaNAndInf(const at::Tensor& value) {
+#if defined(USE_GCU)
+  if (value.scalar_type() == at::kDouble) {
+    const auto bits = value.view(at::kLong);
+    const auto inf = PromotedRemainderOperand(at::Scalar(int64_t{0x7ff0000000000000}), bits);
+    const auto negative_inf = PromotedRemainderOperand(at::Scalar(-int64_t{0x0010000000000000}), bits);
+    auto nan = at::logical_or(at::gt(bits, inf),
+        at::logical_and(RemainderSignbit(value), at::gt(bits, negative_inf)));
+    return {nan, at::logical_or(at::eq(bits, inf), at::eq(bits, negative_inf))};
+  }
+#endif
+  const auto nan = at::isnan(value);
+  if (value.scalar_type() != at::kDouble) return {nan, at::isinf(value)};
+  // The published isinf narrows FP64 to FP32. Subtraction keeps the width;
+  // only infinities or NaNs give NaN when subtracting the value from itself.
+  return {nan, at::logical_and(at::isnan(at::sub(value, value)), at::logical_not(nan))};
+}
+
+template <typename Left, typename Right>
+at::Tensor RestoreRemainderSpecialValues(const Left& left, const Right& right, at::Tensor result) {
+  if (!RemainderHasFloatingSupport(result.scalar_type()) || result.numel() == 0) return result;
+  const auto x = PromotedRemainderOperand(left, result);
+  const auto y = PromotedRemainderOperand(right, result);
+  const auto [x_nan, x_inf] = RemainderNaNAndInf(x);
+  const auto [y_nan, y_inf] = RemainderNaNAndInf(y);
+  const auto x_nonzero = RemainderNonzero(x);
+  const auto y_nonzero = RemainderNonzero(y);
+  const auto x_negative = RemainderSignbit(x);
+  const auto opposite_signs = at::logical_xor(x_negative, RemainderSignbit(y));
+  const auto inf_divisor = at::where(at::logical_and(x_nonzero, opposite_signs), y, x);
+  const auto zero = RemainderConstant(0.0, result);
+  const auto negative_zero = RemainderConstant(-0.0, result);
+  const auto signed_zero = at::where(x_negative, negative_zero, zero);
+  const auto with_signed_zero = at::where(RemainderNonzero(result), result, signed_zero);
+  const auto exceptional = at::logical_or(y_inf, at::logical_not(x_nonzero));
+  const auto repaired = at::where(exceptional, inf_divisor, with_signed_zero);
+  const auto invalid = at::logical_or(at::logical_or(x_nan, x_inf),
+                                     at::logical_or(y_nan, at::logical_not(y_nonzero)));
+  const auto nan = RemainderConstant(std::numeric_limits<double>::quiet_NaN(), result);
+  auto corrected = at::where(invalid, nan, repaired);
+  if (corrected.strides().equals(result.strides())) return corrected;
+  CopyRemainderValue(corrected, result);
+  return result;
+}
+
+at::Tensor& CopyRemainderInplaceResult(at::Tensor& self, const at::Tensor& result) {
+  TORCH_CHECK(self.sizes().equals(result.sizes()), "output with shape ", self.sizes(),
+              " doesn't match the broadcast shape ", result.sizes());
+  TORCH_CHECK(c10::canCast(result.scalar_type(), self.scalar_type()),
+              "result type ", result.scalar_type(), " can't be cast to the desired output type ",
+              self.scalar_type());
+  const at::AutoDispatchBelowADInplaceOrView guard;
+  CopyRemainderValue(result, self);
+  return self;
+}
+#endif
+// END GENERATED FLAGGEMS REMAINDER ADAPTER
+
+"""
+
+
 def gen_flaggems_python_kernel(
     op,
     fn_type,
@@ -1326,6 +1511,41 @@ def gen_flaggems_python_kernel(
         return expression
 
     def finish(body, prelude=""):
+        if op == "remainder.Scalar":
+            declarations.insert(0, FLAGGEMS_REMAINDER_ADAPTER)
+        if op in ("remainder.Scalar", "remainder.Scalar_Tensor", "remainder.Tensor"):
+            body = body.replace(
+                "  return result;",
+                "#if !defined(USE_ASCEND)\n"
+                "#if defined(USE_GCU)\n"
+                "  if (!normalize_remainder) return result;\n"
+                "#endif\n"
+                "  return RestoreRemainderSpecialValues(promoted_self, promoted_other, std::move(result));\n"
+                "#else\n"
+                "  return result;\n"
+                "#endif",
+            )
+        elif op in ("remainder_.Scalar", "remainder_.Tensor"):
+            tensor_rhs = op == "remainder_.Tensor"
+            source = (
+                "RemainderTensorKernelPython"
+                if tensor_rhs
+                else "RemainderScalarKernelPython"
+            )
+            prelude += (
+                "#if !defined(USE_ASCEND)\n"
+                "  if (RemainderCanRepair(self, other, at::result_type(self, other))) {\n"
+                "    at::assert_no_internal_overlap(self);\n"
+            )
+            if tensor_rhs:
+                prelude += "    at::assert_no_partial_overlap(self, other);\n"
+            prelude += (
+                "    // Capture the original operands before writing to the destination.\n"
+                f"    auto result = {source}(self, other);\n"
+                "    return CopyRemainderInplaceResult(self, result);\n"
+                "  }\n"
+                "#endif\n"
+            )
         if op == "argmin":
             prelude += (
                 '  TORCH_CHECK(!self.is_complex(), "argmin(): does not support complex input");\n'
@@ -1876,6 +2096,21 @@ def gen_flaggems_python_kernel(
     # Normalize layouts before either the typed or boxed FlagGems call.
     native_names = passed_names[:]
     layout_prelude, layout_names = _dot_contract_prelude(op, args)
+    if op in ("remainder.Scalar", "remainder.Scalar_Tensor", "remainder.Tensor"):
+        layout_prelude += (
+            "#if defined(USE_GCU)\n"
+            "  // The flat GCU provider uses the first tensor's dtype for its output.\n"
+            "  const auto dtype = at::result_type(self, other);\n"
+            "  const bool normalize_remainder = RemainderCanRepair(self, other, dtype);\n"
+            "  const auto promoted = GcuRemainderOperands(self, other, dtype, normalize_remainder);\n"
+            "  const auto& promoted_self = promoted.first;\n"
+            "  const auto& promoted_other = promoted.second;\n"
+            "#else\n"
+            "  const auto& promoted_self = self;\n"
+            "  const auto& promoted_other = other;\n"
+            "#endif\n"
+        )
+        layout_names.update(self="promoted_self", other="promoted_other")
     if op == "slice_backward":
         # The published kernel uses linear source offsets, including when
         # CatBackward provides a gradient view with gaps between rows.
@@ -2580,8 +2815,15 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         refreshed = refreshed.replace(
             '#include "ops.h"', '#include "ops.h"\n' + include, 1
         )
-    for header in ('#include "../strided_ops.h"', '#include "../copy_ops.h"'):
-        if header not in refreshed:
+    for header in (
+        '#include "../strided_ops.h"',
+        '#include "../copy_ops.h"',
+        "#include <ATen/MemoryOverlap.h>",
+        "#include <ATen/core/LegacyTypeDispatch.h>",
+        "#include <ATen/ops/empty.h>",
+        "#include <limits>",
+    ):
+        if header not in refreshed.split("namespace at::native::flagos", 1)[0]:
             refreshed = refreshed.replace(
                 '#include "ops.h"', '#include "ops.h"\n' + header, 1
             )
@@ -2643,6 +2885,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("pow.Scalar", "functional_pure", set()),
         ("pow.Tensor_Scalar", "functional_pure", set()),
         ("reciprocal", "functional_pure", set()),
+        ("remainder.Scalar", "functional_pure", set()),
+        ("remainder.Scalar_Tensor", "functional_pure", set()),
+        ("remainder.Tensor", "functional_pure", set()),
+        ("remainder_.Scalar", "inplace", set()),
+        ("remainder_.Tensor", "inplace", set()),
         ("rsqrt", "functional_pure", set()),
         ("silu", "functional_pure", set()),
         ("sqrt", "functional_pure", set()),
@@ -2696,6 +2943,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "pow.Scalar": "pow_scalar",
                 "pow.Tensor_Scalar": "pow_tensor_scalar",
                 "reciprocal": "reciprocal",
+                "remainder.Scalar": "remainder",
+                "remainder.Scalar_Tensor": "remainder",
+                "remainder.Tensor": "remainder",
+                "remainder_.Scalar": "remainder_",
+                "remainder_.Tensor": "remainder_",
                 "rsqrt": "rsqrt",
                 "silu": "silu",
                 "sqrt": "sqrt",
@@ -2720,6 +2972,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             declaration = f"{result} NllLossMeanBackwardNvidia({args_decl(args)});"
             guard = f"#if defined(FLAGOS_ACCEL_CUDA)\n{declaration}\n#endif\n"
             pattern = "(?:" + re.escape(guard) + ")?" + pattern
+        elif op == "remainder.Scalar":
+            pattern = (
+                r"(?:// BEGIN GENERATED FLAGGEMS REMAINDER ADAPTER\n.*?"
+                r"// END GENERATED FLAGGEMS REMAINDER ADAPTER\n\n)?"
+            ) + pattern
         refreshed, count = re.subn(pattern, lambda match: kernel, refreshed, flags=re.S)
         if count != 1:
             raise ValueError(f"cannot uniquely refresh generated source route: {op}")
@@ -3534,7 +3791,12 @@ def main():
         "",
         '#include "ops.h"',
         "#include <ATen/ExpandUtils.h>",
+        "#include <ATen/MemoryOverlap.h>",
+        "#include <ATen/ScalarOps.h>",
+        "#include <ATen/core/LegacyTypeDispatch.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
+        "#include <ATen/ops/empty.h>",
+        "#include <limits>",
         '#include "../device_boxing.h"',
         '#include "../backends/flagos/python_op_caller.h"',
         '#include "../backends/flagos/typed_source_host.h"',
