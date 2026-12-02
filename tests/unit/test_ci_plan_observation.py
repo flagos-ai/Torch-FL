@@ -303,6 +303,20 @@ def test_real_plan_cli_records_identity_and_supplies_the_matrix(tmp_path, labels
 def test_one_required_plan_supplies_the_matrix_and_execution():
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     assert "observe-plan" not in jobs
+    assert jobs["discover-platforms"]["needs"] == "resolve-checkout"
+    hardware = jobs["platform-pipeline"]
+    assert set(hardware["needs"]) == {
+        "resolve-checkout",
+        "discover-platforms",
+        "lint",
+        "agnostic-checks",
+        "codegen-checks",
+        "case-gap-issues",
+    }
+    # The draft predicate has no status function, so GitHub also requires success().
+    assert hardware["if"] == (
+        "github.event_name != 'pull_request' || github.event.pull_request.draft != true"
+    )
     steps = jobs["discover-platforms"]["steps"]
     plan = next(s for s in steps if s.get("id") == "detect")
     assert "flagcicd_plan.py" in plan["run"]
@@ -312,7 +326,7 @@ def test_one_required_plan_supplies_the_matrix_and_execution():
     assert "continue-on-error" not in jobs["discover-platforms"]
     for consumer in ("platform-pipeline", "ci-complete"):
         assert "discover-platforms" in jobs[consumer]["needs"]
-    inputs = jobs["platform-pipeline"]["with"]
+    inputs = hardware["with"]
     assert (
         inputs["execution_plan_artifact"]
         == "${{ needs.discover-platforms.outputs.plan_artifact || 'missing-required-execution-plan' }}"

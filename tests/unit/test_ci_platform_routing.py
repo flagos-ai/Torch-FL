@@ -188,7 +188,7 @@ def test_main_ci_runs_the_issue_gate_for_pull_requests():
     assert set(job["secrets"]) == {"GH_TOKEN"}
     assert job["permissions"] == {"contents": "read", "issues": "read"}
     assert "case-gap-issues" in main["jobs"]["ci-complete"]["needs"]
-    assert "case-gap-issues" in main["jobs"]["discover-platforms"]["needs"]
+    assert "case-gap-issues" in main["jobs"]["platform-pipeline"]["needs"]
     reusable = _workflow("case-gap-issues.yml")
     inputs = reusable[True]["workflow_call"]
     assert inputs["inputs"]["checkout_repository"]["required"] is True
