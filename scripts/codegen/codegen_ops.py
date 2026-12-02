@@ -1330,7 +1330,10 @@ def gen_flaggems_python_kernel(
             # Published FlagGems uses the unrounded reduction width for the
             # non-inner tile up to 128. Reuse the indexed reduction only when
             # that tile would pass a non-power-of-two length to tl.arange.
+            # These backends publish separate argmax kernels.
             prelude += (
+                "#if !defined(USE_ASCEND) && !defined(USE_CAMBRICON) && \\\n"
+                "    !defined(USE_GCU) && !defined(USE_KUNLUNXIN) && !defined(USE_TSINGMICRO)\n"
                 "  if (dim.has_value() && self.dim() > 1 && self.numel() != 0 &&\n"
                 "      *dim >= -self.dim() && *dim < self.dim()) {\n"
                 "    const auto axis = at::maybe_wrap_dim(*dim, self.dim());\n"
@@ -1348,6 +1351,7 @@ def gen_flaggems_python_kernel(
                 '          "torch_fl.compat.flaggems.reductions.argmax", {self, axis, keepdim});\n'
                 "    }\n"
                 "  }\n"
+                "#endif\n"
             )
         elif op == "argmin":
             prelude += (
