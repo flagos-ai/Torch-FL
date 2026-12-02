@@ -148,6 +148,30 @@ def test_pow_preserves_values_and_allocates_output(require_ops, exponent):
     assert_exact(output, cpu.pow(exponent))
 
 
+@pytest.mark.parametrize(
+    ("dtype", "aten_dtype", "levels"),
+    [(torch.float16, "Half", 2048), (BF16, "BFloat16", 256)],
+)
+def test_flaggems_uniform_factories_use_the_dtype_grid(
+    routes, dtype, aten_dtype, levels
+):
+    active = routes(aten_dtype)
+    if any(active.get(op) != "flaggems" for op in ("rand", "rand_like")):
+        pytest.skip(f"No FlagGems {dtype} route for both uniform factories")
+
+    source = torch.empty((256, 256), device=DEVICE, dtype=dtype).t()
+    for result in (
+        torch.rand(source.shape, device=DEVICE, dtype=dtype),
+        torch.rand_like(source),
+    ):
+        grid = result.cpu().float().flatten() * levels
+        assert result.device == DEVICE
+        assert result.dtype == dtype
+        assert ((0 <= grid) & (grid < levels)).all()
+        torch.testing.assert_close(grid, grid.round(), rtol=0, atol=0)
+        assert torch.unique(grid).numel() == levels
+
+
 def test_bf16_silu_rounding(require_ops, round_bf16_intermediates):
     require_ops("BFloat16", "silu")
     cpu = torch.tensor([-5.9375, -0.25, 0.0, 0.25, 5.9375], dtype=BF16)

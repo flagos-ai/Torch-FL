@@ -3935,6 +3935,18 @@ at::Tensor & Rad2degInplaceKernelPython(at::Tensor & self) {
 
 static TypedSourceSlot RandFnSource("aten::rand", "flag_gems.rand", "c50d719248de8051212092c38d8da9fa54f1ee4cc7bec36c8d2dda936048c8fe", "{\"abi\": \"c50d719248de8051212092c38d8da9fa54f1ee4cc7bec36c8d2dda936048c8fe\", \"arguments\": [{\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.rand\", \"op\": \"aten::rand\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor RandKernelPython(at::IntArrayRef size, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory) {
+  const auto scalar_type = dtype.value_or(at::typeMetaToScalarType(at::get_default_dtype()));
+  if (scalar_type == at::kHalf || scalar_type == at::kBFloat16) {
+    const auto target = TypedSourceFactoryDevice(device);
+    if (target.is_privateuseone()) {
+      auto out = at::empty(size, scalar_type, layout, target, pin_memory, std::nullopt);
+      at::AutoDispatchBelowADInplaceOrView guard;
+      auto samples = out.as_strided({out.numel()}, {1});
+      const int64_t levels = scalar_type == at::kHalf ? 2048 : 256;
+      CallPythonOp_Generic("torch_fl.compat.flaggems.random.fill_low_precision_uniform", {samples, levels});
+      return out;
+    }
+  }
   auto result = ([&]() { if (!RandFnSource.Available()) return CallPythonOp_Factory("flag_gems.rand", {size}, dtype, device); const auto _native_target = TypedSourceFactoryDevice(device); return RandFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Factory("flag_gems.rand", {size}, dtype, device); }, static_cast<const at::IntArrayRef&>(size), static_cast<const std::optional<at::ScalarType>&>(dtype), static_cast<const c10::Device&>(_native_target), static_cast<const at::Layout&>(at::kStrided), static_cast<const std::nullopt_t&>(std::nullopt)); }());
   UnboxToFlagos(result);
   return result;
@@ -3942,6 +3954,18 @@ at::Tensor RandKernelPython(at::IntArrayRef size, ::std::optional<at::ScalarType
 
 static TypedSourceSlot RandLikeFnSource("aten::rand_like", "flag_gems.rand_like", "73f81aa5461aea63852809524dfedd0c4f7eba22c2e8e8e26f3de3d83287b7df", "{\"abi\": \"73f81aa5461aea63852809524dfedd0c4f7eba22c2e8e8e26f3de3d83287b7df\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}, {\"keyword\": \"memory_format\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.rand_like\", \"op\": \"aten::rand_like\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor RandLikeKernelPython(const at::Tensor & self, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory, ::std::optional<at::MemoryFormat> memory_format) {
+  const auto scalar_type = dtype.value_or(self.scalar_type());
+  if (scalar_type == at::kHalf || scalar_type == at::kBFloat16) {
+    const auto target = TypedSourceFactoryDevice(device, &self);
+    if (target.is_privateuseone()) {
+      auto out = at::empty_like(self, scalar_type, layout, target, pin_memory, memory_format);
+      at::AutoDispatchBelowADInplaceOrView guard;
+      auto samples = out.as_strided({out.numel()}, {1});
+      const int64_t levels = scalar_type == at::kHalf ? 2048 : 256;
+      CallPythonOp_Generic("torch_fl.compat.flaggems.random.fill_low_precision_uniform", {samples, levels});
+      return out;
+    }
+  }
   auto result = ([&]() { if (!RandLikeFnSource.Available()) return CallPythonOp_LikeFactory("flag_gems.rand_like", {self}, dtype, device); const auto _native_target = TypedSourceFactoryDevice(device, &self); return RandLikeFnSource.Call<at::Tensor>([&]() { return CallPythonOp_LikeFactory("flag_gems.rand_like", {self}, dtype, device); }, static_cast<const at::Tensor&>(self), static_cast<const std::optional<at::ScalarType>&>(dtype), static_cast<const c10::Device&>(_native_target), static_cast<const at::Layout&>(at::kStrided), static_cast<const std::nullopt_t&>(std::nullopt), static_cast<const std::nullopt_t&>(std::nullopt)); }());
   UnboxToFlagos(result);
   return result;
