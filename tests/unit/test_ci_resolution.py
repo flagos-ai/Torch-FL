@@ -197,3 +197,38 @@ def test_case_gap_controller_comes_from_trusted_base_and_reads_submitted_data():
         "${{ inputs.registry_ref || inputs.checkout_ref || github.sha }}"
     )
     assert all(step["with"]["persist-credentials"] is False for step in checkouts)
+
+
+def test_merged_pr_retirement_uses_the_automatic_ci_concurrency_group():
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/retire-merged-pr-ci.yml").read_text()
+    )
+    assert WORKFLOW["concurrency"]["group"] == (
+        "${{ github.workflow }}-${{ github.event_name }}-"
+        "${{ github.event.pull_request.number || inputs.pr_number || github.ref }}"
+    )
+    assert WORKFLOW["name"] == "CI"
+    assert workflow["concurrency"] == {
+        "group": "${{ github.event.pull_request.merged &&"
+        " format('CI-pull_request-{0}', github.event.pull_request.number) ||"
+        " format('Retire-merged-PR-CI-{0}', github.event.pull_request.number) }}",
+        "cancel-in-progress": "${{ github.event.pull_request.merged }}",
+    }
+    assert "main" in WORKFLOW[True]["push"]["branches"]
+    assert "closed" not in WORKFLOW[True]["pull_request"]["types"]
+
+
+def test_pr_retirement_only_runs_on_main_merges_with_no_token_permissions():
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/retire-merged-pr-ci.yml").read_text()
+    )
+    assert workflow[True] == {
+        "pull_request_target": {"types": ["closed"], "branches": ["main"]}
+    }
+    assert workflow["permissions"] == {}
+    job = workflow["jobs"]["retire"]
+    assert job["if"] == "github.event.pull_request.merged"
+    assert job["runs-on"] == "ubuntu-latest"
+    assert all(
+        set(step) == {"run"} and "${{" not in step["run"] for step in job["steps"]
+    )

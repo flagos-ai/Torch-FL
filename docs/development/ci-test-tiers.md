@@ -14,6 +14,10 @@ nightly requires `platforms=all`. Ordinary push events run the full matrix.
 PR acceptance requires the common suite to pass on all ten lanes for the
 same revision. Shared lint, source and codegen checks are also required.
 
+After a PR merges into main, GitHub cancels any pending or active automatic
+CI run for that PR through its concurrency group. The main push runs the
+full matrix in its own group.
+
 `profiles: [nightly]` on a manifest group keeps optional CUDA profiling out of
 ordinary PR checks. Groups without that field run in both profiles. The CUDA
 FlagGems route regression runs on the NVIDIA vendor lane and requires five
