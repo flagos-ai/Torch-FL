@@ -1208,6 +1208,13 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 #endif
 }
 
+#if defined(FLAGOS_SOFT_LOWP) && defined(FLAGOS_FLAGGEMS_PYTHON) && \
+    !defined(FLAGOS_REGISTER_TILEOPS)
+TORCH_LIBRARY_FRAGMENT(flagos, m) {
+  m.def("_has_software_scaled_mm() -> bool", [] { return true; });
+}
+#endif
+
 // Register fallback for all unimplemented operators
 TORCH_LIBRARY_IMPL(_, PrivateUse1, m) {
   m.fallback(

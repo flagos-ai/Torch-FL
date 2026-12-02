@@ -2091,6 +2091,9 @@ FLAGGEMS_OUT_ADAPTERS = {
     "mean.out": "mean.dim",
     "cat.out": "cat",
 }
+# The pinned Hygon wheel exposes the sampling kernel beneath this factory.
+FLAGGEMS_FACTORY_ADAPTERS = {"randn.generator"}
+
 NVIDIA_NATIVE_TRAINING_ADAPTERS = (
     "_log_softmax_backward_data.out",
     "_softmax_backward_data.out",
@@ -2534,6 +2537,37 @@ def gen_flaggems_out_adapters(funcs):
         "} // namespace at::native::flagos",
         "#endif",
     ]
+    for op in sorted(FLAGGEMS_FACTORY_ADAPTERS):
+        fn_type, dispatcher = schema_to_cpp_name(op)
+        _, result, args = signature(funcs[op])
+        lines += [
+            "#if defined(FLAGOS_FLAGGEMS_PYTHON) && defined(USE_DCU)",
+            "#include <ATen/ops/randn_native.h>",
+            "#include <c10/util/bit_cast.h>",
+            '#include "runtime/generator.h"',
+            "namespace at::native::flagos {",
+            f"{result} RandnGeneratorAdapter({args_decl(args)}) {{",
+            "  if (!generator || !generator->device().is_privateuseone() ||",
+            "      !device || !device->is_privateuseone()) {",
+            "    return at::native::randn(size, generator, dtype, layout, device, pin_memory);",
+            "  }",
+            "  auto out = at::empty(size, dtype, layout, device, pin_memory, std::nullopt);",
+            "  const auto dt = out.scalar_type();",
+            "  TORCH_CHECK(dt == at::kHalf || dt == at::kBFloat16 || dt == at::kFloat ||",
+            "              dt == at::kDouble || at::isComplexType(dt),",
+            '              "randn requires a floating-point or complex dtype, got ", dt);',
+            "  const auto source = generator->device();",
+            "  const auto target = out.device();",
+            "  TORCH_CHECK(!source.has_index() || source.index() == target.index(),",
+            '              "Expected a generator for ", target, ", but found ", source);',
+            "  if (out.numel() == 0) return out;",
+            "  const auto seed = c10::bit_cast<int64_t>(c10::flagos::ReserveSeed(generator, target.index()));",
+            '  return CallPythonOp_Generic("torch_fl.compat.flaggems.random.fill_randn", {out, seed});',
+            "}",
+            f"REGISTER_IMPL_TO_DISPATCHER({fn_type}, {dispatcher}, Backend::kFlagGems, RandnGeneratorAdapter)",
+            "} // namespace at::native::flagos",
+            "#endif",
+        ]
     lines.append("// END GENERATED FLAGGEMS OUT ADAPTERS")
     return "\n".join(lines) + "\n"
 
@@ -2892,6 +2926,8 @@ def _soft_lowp_is_wrapped(op: str) -> bool:
 # tensors. Keep the list schema-specific because the generated wrapper is also used
 # for dtype/out variants whose names do not share one dispatcher signature.
 _SOFT_LOWP_DIRECT_CALLS = {
+    "_scaled_mm": "at::native::flagos::soft_lowp::ScaledMm(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum)",
+    "_scaled_mm.out": "at::native::flagos::soft_lowp::ScaledMmOut(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum, out)",
     "addmm": "at::native::flagos::soft_lowp::Addmm(self, mat1, mat2, beta, alpha)",
     "addmm.dtype": "at::native::flagos::soft_lowp::AddmmDtype(self, mat1, mat2, out_dtype, beta, alpha)",
     "addmm.dtype_out": "at::native::flagos::soft_lowp::AddmmDtypeOut(self, mat1, mat2, out_dtype, beta, alpha, out)",
@@ -2910,8 +2946,6 @@ _SOFT_LOWP_DIRECT_CALLS = {
 _SOFT_LOWP_GATE_OPS = {
     "_scaled_grouped_mm",
     "_scaled_grouped_mm_v2",
-    "_scaled_mm",
-    "_scaled_mm.out",
     "_scaled_mm_v2",
     *_SOFT_LOWP_DIRECT_CALLS,
 }

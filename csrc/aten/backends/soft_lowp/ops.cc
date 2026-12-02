@@ -56,7 +56,7 @@ DispatchSuppressionGuard::~DispatchSuppressionGuard() {
 
 namespace {
 
-at::Tensor DecodeFp4Nibbles(const at::Tensor& raw) {
+at::Tensor DecodeFp4Nibbles(const at::Tensor& raw, bool rhs) {
   // Decode FP4 nibbles using arithmetic operations.
   // FP4 format: seem (sign, 2-bit exponent, 1-bit mantissa)
   // The shift amount is a tensor, not a Scalar: `bitwise_right_shift`'s
@@ -98,10 +98,11 @@ at::Tensor DecodeFp4Nibbles(const at::Tensor& raw) {
   auto low = at::bitwise_and(raw, at::Scalar(0x0F));
   auto high = shift_by(raw, 4);
 
-  // Decode both and stack along last dimension
+  // RHS packs K on the second-to-last axis. Put the nibbles adjacent
+  // along K before reshaping so different columns retain their own values.
   auto decoded_low = decode(low);
   auto decoded_high = decode(high);
-  return at::stack({decoded_low, decoded_high}, -1);
+  return at::stack({decoded_low, decoded_high}, rhs ? -2 : -1);
 }
 
 #if defined(USE_DCU)
@@ -171,7 +172,7 @@ at::Tensor CastMatrixToBfloat16(const at::Tensor& input) {
 at::Tensor DecodeMatrix(const at::Tensor& input, bool packed_dim0) {
   if (input.scalar_type() == c10::kFloat4_e2m1fn_x2) {
     auto raw = input.view(c10::kByte);
-    auto unpacked = DecodeFp4Nibbles(raw);
+    auto unpacked = DecodeFp4Nibbles(raw, packed_dim0);
     if (packed_dim0) {
       // [K / 2, N] -> [K, N]
       auto shape = input.sizes().vec();
@@ -190,7 +191,7 @@ at::Tensor DecodeMatrix(const at::Tensor& input, bool packed_dim0) {
 at::Tensor DecodeBatchMatrix(const at::Tensor& input, bool packed_dim1) {
   if (input.scalar_type() == c10::kFloat4_e2m1fn_x2) {
     auto raw = input.view(c10::kByte);
-    auto unpacked = DecodeFp4Nibbles(raw);
+    auto unpacked = DecodeFp4Nibbles(raw, packed_dim1);
     auto shape = input.sizes().vec();
     if (packed_dim1) {
       // [B, K / 2, N] -> [B, K, N]

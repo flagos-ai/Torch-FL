@@ -18,10 +18,9 @@ display_name: Enflame GCU
 setup_script: .github/scripts/set_env.sh
 setup_platform: enflame
 
-# Pinned TopsRider image used for the manual wheel validation. The setup script
-# can install python3.12-venv when this base image is used directly; a derived
-# CI image should bake it in (or provide TORCH_FL_PREBUILT_GCU_VENV) to avoid
-# the apt fallback on every job.
+# Pinned TopsRider image used for wheel validation. The setup hook can create
+# an isolated environment with the image's pip when ensurepip is unavailable.
+# Derived images can provide TORCH_FL_PREBUILT_GCU_VENV.
 ci_image: harbor.baai.ac.cn/flagtree/flagtree-enflame3.6-py312-torch2.10.0-ubuntu24.04@sha256:fadc6e46fa89dffacc6ebf6b85eb1b19b6098b16ae0ff25186aa83be4f93a718
 
 runner_labels:
