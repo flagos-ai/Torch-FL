@@ -108,6 +108,31 @@ def test_complex_views_share_device_storage(shape, stride, offset):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "parts",
+    [
+        pytest.param([3.0, -4.0], id="scalar"),
+        pytest.param(
+            [
+                [[3.0, 4.0], [-1.0, -1.0], [0.0, -2.0]],
+                [[1.0, 0.0], [2.0, 7.0], [-0.0, 0.0]],
+            ],
+            id="matrix",
+        ),
+    ],
+)
+def test_complex_abs_returns_real_magnitudes(parts):
+    host_parts = torch.tensor(parts, dtype=torch.float32)
+    device = torch.device("flagos:0")
+    expected = torch.view_as_complex(host_parts).abs()
+    actual = torch.view_as_complex(host_parts.to(device)).abs()
+
+    assert actual.device == device
+    assert actual.dtype == torch.float32
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.anyplatform
 def test_complex_views_preserve_gradients():
     host = torch.arange(12, dtype=torch.float32).reshape(2, 3, 2)
     weights = (host - 5) / 4

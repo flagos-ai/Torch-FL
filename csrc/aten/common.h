@@ -189,6 +189,9 @@ bool TryNativeHostBmmOuterProduct(const at::Tensor& lhs, const at::Tensor& rhs,
 // Scalar pointwise operators retain the dense stride order of the input.
 at::Tensor RestorePointwiseLayout(const at::Tensor& input, at::Tensor result);
 
+// FlagGems 5.4.0's abs kernel cannot load complex pointers.
+at::Tensor FlagGemsComplexAbs(const at::Tensor& input);
+
 // Shared by ATen fallback and explicit numerical host escapes.
 void SetStrictHostRoutes(bool enabled);
 bool CpuFallbackAllowed();

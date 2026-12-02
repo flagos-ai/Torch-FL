@@ -4,10 +4,15 @@
 
 #include <ATen/Context.h>
 #include <ATen/ExpandUtils.h>
+#include <ATen/ops/_conj_native.h>
+#include <ATen/ops/_neg_view_native.h>
+#include <ATen/ops/select_native.h>
+#include <ATen/ops/view_as_real_native.h>
 #include <flagos_env.h>
 
 #include <atomic>
 #include <cstring>
+#include <limits>
 
 namespace at::native::flagos {
 
@@ -343,6 +348,44 @@ at::Tensor RestorePointwiseLayout(const at::Tensor& input, at::Tensor result) {
   auto out = at::empty_strided(result.sizes(), strides, result.options());
   out.copy_(result);
   return out;
+}
+
+at::Tensor FlagGemsComplexAbs(const at::Tensor& input) {
+  const auto dtype = c10::toRealValueType(input.scalar_type());
+  if (input.numel() == 0) {
+    return at::empty_strided(input.sizes(),
+        at::infer_dense_strides(input.sizes(), input.strides()),
+        input.options().dtype(dtype));
+  }
+
+  // The magnitude is invariant to both lazy sign bits. Clear them on views
+  // so the provider only receives ordinary real operands.
+  auto storage = input.is_conj() ? at::native::_conj(input) : input;
+  if (storage.is_neg()) storage = at::native::_neg_view(storage);
+  const auto parts = at::native::view_as_real(storage);
+  const auto component = [](const at::Tensor& pair, int64_t index) {
+    return at::native::select_symint(pair, -1, index);
+  };
+  const auto any_component = [&](const at::Tensor& pair) {
+    return at::logical_or(component(pair, 0), component(pair, 1));
+  };
+  auto result = at::hypot(component(parts, 0), component(parts, 1));
+
+  // The pinned hypot loses NaN when paired with zero and produces NaN for
+  // two infinities. Identify infinities from their bits so a finite double
+  // remains finite even when the provider's comparisons narrow to float32.
+  const bool wide = dtype == at::kDouble;
+  const int64_t infinity = wide ? 0x7ff0000000000000LL : 0x7f800000;
+  const int64_t signless = wide ? 0x7fffffffffffffffLL : 0x7fffffff;
+  const auto bits = parts.view(wide ? at::kLong : at::kInt);
+  const auto from_infinity = at::bitwise_and(at::bitwise_xor(bits, infinity), signless);
+  const auto has_infinity = any_component(at::eq(from_infinity, 0));
+  const auto has_nan = any_component(at::isnan(parts));
+  result = at::where(has_nan,
+      at::full({}, std::numeric_limits<double>::quiet_NaN(), result.options()), result);
+  result = at::where(has_infinity,
+      at::full({}, std::numeric_limits<double>::infinity(), result.options()), result);
+  return RestorePointwiseLayout(input, std::move(result));
 }
 
 bool CpuFallbackAllowed() {
