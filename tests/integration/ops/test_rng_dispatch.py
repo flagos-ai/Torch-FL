@@ -597,10 +597,14 @@ class TestRngMultiDevice:
     """
 
     @staticmethod
-    def _second_device():
+    def _second_device(op=None):
         if torch_fl.flagos.device_count() < 2:
-            pytest.skip("needs at least 2 flagos devices")
-        return "flagos:1"
+            reason = "needs at least 2 flagos devices"
+        elif op and not route_is_served(op):
+            reason = f"wheel does not serve {op} on the device"
+        else:
+            return "flagos:1"
+        pytest.skip(reason)
 
     @pytest.mark.anyplatform
     @pytest.mark.main_ops
@@ -660,9 +664,7 @@ class TestRngMultiDevice:
     @pytest.mark.flaggems
     @pytest.mark.main_ops
     def test_multinomial_on_second_device(self):
-        device = torch.device(self._second_device())
-        if not route_is_served("multinomial"):
-            pytest.skip("wheel does not serve multinomial on the device")
+        device = torch.device(self._second_device("multinomial"))
 
         samples = []
         with torch.flagos.device(0):
