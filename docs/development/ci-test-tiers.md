@@ -39,7 +39,29 @@ the existing retry helper falls back to the pinned primary index with the same
 version and options. An explicitly empty `TORCH_FL_CPU_TORCH_MIRROR_INDEX_URL`
 disables mirror selection; a failed primary install remains a failure.
 
-Groups run serially within a platform; separate platform jobs remain parallel.
+Platform jobs run in parallel. Within each job, groups run in manifest order
+by default. On Hygon, the native wheel build starts alongside the integration
+environment check when the runner verifies eight distinct devices and the
+configured groups match the audited plan. Startup contracts that need the
+device topology keep full visibility. Ordinary regression groups run on
+separate device masks with up to two devices per worker. The two FlagGems
+groups then shard their single-device files across all eight devices and run
+files that require multiple devices with full visibility. The SDPA route
+checks and its independent off-switch case run on separate devices.
+
+Once wheel preflight, the isolated install, installed-package preflight and
+the wheel record complete, the common, eager and native host regression groups
+run on disjoint masks. Common splits transfer, reductions and the remaining
+files into three workers. The sharded runs verify the complete collection
+against the worker reports. A worker failure stops concurrent groups.
+Group records retain manifest order, actual start and end times, and the
+assigned masks. Update the audited schedule when a new case requires more
+devices or changes a group's topology assumptions.
+
+When the Hygon plan or runner cannot use this schedule, the existing overlap
+starts the native build after the FlagGems Python override group, alongside
+ordinary wheel tests. FlagGems sharding then uses up to eight verified devices.
+
 Commands have a 30-minute default deadline, overridable with
 `FLAGCICD_CASE_TIMEOUT`. Timeout and cancellation kill the command's process
 group. A dedicated Linux child subreaper also retains workers that detach and
