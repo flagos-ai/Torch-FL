@@ -88,7 +88,7 @@ def test_ascend_four_shards_retain_vendor_inventory_and_shared_cache(
             "    mask = os.environ['ASCEND_RT_VISIBLE_DEVICES']\n"
             "    assert len(mask.split(',')) == 2\n"
             "    work = Path(os.environ['ASCEND_WORK_PATH'])\n"
-            "    assert work.is_dir() and work.parent.name == mask\n"
+            "    assert work.is_dir() and work.parent.name == mask.replace(',', '-')\n"
             f"    assert Path(os.environ['ASCEND_CACHE_PATH']) == Path({str(shared_cache)!r})\n"
             "def test_deselected():\n"
             "    raise AssertionError('vendor selection was lost')\n"

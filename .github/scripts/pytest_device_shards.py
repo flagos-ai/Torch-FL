@@ -103,7 +103,8 @@ def run_workers(
     with ThreadPoolExecutor(max_workers=len(workers)) as pool:
         jobs = {}
         for mask, (args, expected) in workers.items():
-            shard = root / mask
+            # CANN work paths require filesystem-safe characters.
+            shard = root / mask.replace(",", "-")
             worker_env = {**environment, visibility: mask}
             worker_env.update({name: str(shard / name) for name in CACHE_DIRS})
             for name in work_dirs:
@@ -112,12 +113,12 @@ def run_workers(
                 worker_env[name] = str(directory)
             invocation = [*command[:3], *args, *command[4:]]
             job = pool.submit(run_pytest, invocation, shard, worker_env)
-            jobs[job] = (mask, expected)
+            jobs[job] = (mask, shard, expected)
         for job in as_completed(jobs):
-            mask, expected = jobs[job]
+            mask, shard, expected = jobs[job]
             if not verify_and_retain(
                 job.result(),
-                root / mask,
+                shard,
                 report_directory,
                 expected,
                 f"{platform} pytest device {mask}",
