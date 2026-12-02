@@ -3294,6 +3294,7 @@ at::Tensor MaxUnpool3dKernelPython(const at::Tensor & self, const at::Tensor & i
 
 static TypedSourceSlot MeanFnSource("aten::mean", "flag_gems.mean", "9fa64c336deb33ff67529287ee04ab021bb31fa326b12b6736aa197f185c1086", "{\"abi\": \"9fa64c336deb33ff67529287ee04ab021bb31fa326b12b6736aa197f185c1086\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"dtype\", \"type\": \"::std::optional<at::ScalarType>\"}], \"host\": \"flag_gems.mean\", \"op\": \"aten::mean\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor MeanKernelPython(const at::Tensor & self, ::std::optional<at::ScalarType> dtype) {
+  if (self.numel() == 0) return EmptyMean(self, {}, dtype);
   auto result = MeanFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.mean", {self}, {PyKwarg{"dtype", dtype.has_value() ? c10::IValue(static_cast<int64_t>(*dtype)) : c10::IValue(), /*is_dtype=*/true, /*is_none=*/!dtype.has_value()}}); }, static_cast<const at::Tensor&>(self), static_cast<const ::std::optional<at::ScalarType>&>(dtype));
   UnboxToFlagos(result);
   return result;
@@ -3311,14 +3312,8 @@ at::Tensor MeanDimKernelPython(const at::Tensor & self, at::OptionalIntArrayRef 
 #endif
   const auto dim_mask = at::native::make_dim_mask(dim, self.dim());
   if (self.numel() == 0) {
-    const auto output_dtype = dtype.value_or(self.scalar_type());
-    TORCH_CHECK(c10::isFloatingType(output_dtype) || c10::isComplexType(output_dtype), "mean(): input or output dtype must be floating point or complex");
     const auto shape = at::native::shape_from_dim_mask(self, dim_mask, keepdim);
-    auto result = at::empty(shape, self.options().dtype(output_dtype));
-    if (result.numel() == 0) return result;
-    const auto nan = std::numeric_limits<double>::quiet_NaN();
-    return result.fill_(c10::isComplexType(output_dtype)
-        ? at::Scalar(c10::complex<double>(nan, nan)) : at::Scalar(nan));
+    return EmptyMean(self, shape, dtype);
   }
 #if defined(FLAGOS_NATIVE_HOSTS)
   at::DimVector full_dims;
@@ -5182,6 +5177,8 @@ at::Tensor VarCorrectionKernelPython(const at::Tensor & self, at::OptionalIntArr
 
 static TypedSourceSlot VarMeanCorrectionFnSource("aten::var_mean.correction", "flag_gems.var_mean", "81900e7274d1ea5702b9ea285a826c5bddf25e5256a6e431e65ce0f02eeb3abe", "{\"abi\": \"81900e7274d1ea5702b9ea285a826c5bddf25e5256a6e431e65ce0f02eeb3abe\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::OptionalIntArrayRef\"}, {\"keyword\": \"correction\", \"type\": \"::std::optional<at::Scalar>\"}, {\"keyword\": \"keepdim\", \"type\": \"bool\"}], \"host\": \"flag_gems.var_mean\", \"op\": \"aten::var_mean.correction\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor> VarMeanCorrectionKernelPython(const at::Tensor & self, at::OptionalIntArrayRef dim, const ::std::optional<at::Scalar> & correction, bool keepdim) {
+  if (self.numel() == 0)
+    return EmptyVarMean(self, dim, correction, keepdim);
   auto result = VarMeanCorrectionFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericKwTuple("flag_gems.var_mean", {self, dim}, {PyKwarg{"correction", correction}, PyKwarg{"keepdim", keepdim}}, 2); }, static_cast<const at::Tensor&>(self), static_cast<const at::OptionalIntArrayRef&>(dim), static_cast<const ::std::optional<at::Scalar>&>(correction), static_cast<const bool&>(keepdim));
   UnboxToFlagos(result[0]);
   UnboxToFlagos(result[1]);

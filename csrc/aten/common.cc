@@ -4,10 +4,12 @@
 
 #include <ATen/Context.h>
 #include <ATen/ExpandUtils.h>
+#include <ATen/native/ReduceOpsUtils.h>
 #include <flagos_env.h>
 
 #include <atomic>
 #include <cstring>
+#include <limits>
 
 namespace at::native::flagos {
 
@@ -367,6 +369,48 @@ at::Tensor MatmulOnHost(const at::Tensor& lhs, const at::Tensor& rhs) {
   TORCH_CHECK(CpuFallbackAllowed(),
               "native FlagGems hosts do not permit CPU fallback: aten::mm (host matmul escape)");
   return at::mm(lhs.cpu(), rhs.cpu()).to(lhs.device());
+}
+
+namespace {
+
+at::Tensor EmptyReductionResult(const at::Tensor& input, at::IntArrayRef shape,
+                                at::ScalarType dtype) {
+  auto result = at::empty(shape, input.options().dtype(dtype));
+  if (result.numel() == 0) return result;
+  const auto nan = std::numeric_limits<double>::quiet_NaN();
+  if (c10::isComplexType(dtype)) {
+    at::view_as_real(result).fill_(nan);
+  } else {
+    result.fill_(nan);
+  }
+  return result;
+}
+
+} // namespace
+
+at::Tensor EmptyMean(const at::Tensor& input, at::IntArrayRef shape,
+                     std::optional<at::ScalarType> dtype) {
+  const auto output_dtype = dtype.value_or(input.scalar_type());
+  TORCH_CHECK(c10::isFloatingType(output_dtype) || c10::isComplexType(output_dtype),
+              "mean(): input or output dtype must be floating point or complex");
+  return EmptyReductionResult(input, shape, output_dtype);
+}
+
+std::tuple<at::Tensor, at::Tensor> EmptyVarMean(
+    const at::Tensor& input, at::OptionalIntArrayRef dim,
+    const std::optional<at::Scalar>& correction, bool keepdim) {
+  const auto dtype = input.scalar_type();
+  TORCH_CHECK(c10::isFloatingType(dtype) || c10::isComplexType(dtype),
+              "var_mean only supports floating point and complex dtypes");
+  const auto mask = at::native::make_dim_mask(dim, input.dim());
+  const auto shape = at::native::shape_from_dim_mask(input, mask, keepdim);
+  // ATen reports zero effective samples for a reduction on an empty input,
+  // including when the result itself has no elements.
+  if (correction.value_or(1).toDouble() >= 0) {
+    TORCH_WARN("var_mean(): degrees of freedom is <= 0. Correction must be less than the reduction size.");
+  }
+  return {EmptyReductionResult(input, shape, c10::toRealValueType(dtype)),
+          EmptyReductionResult(input, shape, dtype)};
 }
 
 } // namespace at::native::flagos

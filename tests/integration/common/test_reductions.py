@@ -6,6 +6,7 @@
 import os
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
@@ -119,6 +120,74 @@ def test_mean_empty_input(shape):
     result = inputs.to(DEVICE).mean(-1, keepdim=True)
     assert result.device == DEVICE
     torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "shape,dtype,output_dtype",
+    [
+        pytest.param((0, 64), torch.bfloat16, None, id="bf16-empty-rows"),
+        pytest.param((0,), torch.float32, None, id="float-empty-vector"),
+        pytest.param((2, 0), torch.float32, None, id="float-empty-columns"),
+        pytest.param((0,), torch.int64, torch.float32, id="long-to-float"),
+    ],
+)
+def test_mean_of_empty_tensor_returns_nan(shape, dtype, output_dtype):
+    host = torch.empty(shape, dtype=dtype)
+    expected = host.mean(dtype=output_dtype)
+    result = host.to(DEVICE).mean(dtype=output_dtype)
+
+    assert result.device == DEVICE
+    assert result.ndim == 0
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "dtype,output_dtype",
+    [(torch.int64, None), (torch.float32, torch.int64)],
+    ids=["implicit-integral-input", "explicit-integral-output"],
+)
+def test_mean_of_empty_tensor_rejects_integral_output(dtype, output_dtype):
+    host = torch.empty(0, dtype=dtype)
+    for value in (host, host.to(DEVICE)):
+        with pytest.raises(RuntimeError, match="dtype|floating point"):
+            value.mean(dtype=output_dtype)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "shape,dtype,dim,keepdim,correction",
+    [
+        pytest.param((0,), torch.float32, None, False, None, id="all-axis-scalar"),
+        pytest.param((2, 0), torch.float32, -1, False, 0, id="empty-axis"),
+        pytest.param((2, 0), torch.float32, -1, True, -1, id="negative-correction"),
+        pytest.param((0, 64), torch.bfloat16, -1, True, 1, id="remaining-empty-axis"),
+        pytest.param((2, 16, 0), torch.float32, (-3, -1), True, 1, id="multiple-axes"),
+    ],
+)
+def test_var_mean_of_empty_tensor(shape, dtype, dim, keepdim, correction):
+    host = torch.empty(shape, dtype=dtype)
+
+    def reduce(value):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            outputs = torch.var_mean(value, dim, keepdim=keepdim, correction=correction)
+        dof_warnings = [
+            warning
+            for warning in caught
+            if str(warning.message).startswith("var_mean(): degrees of freedom")
+        ]
+        return outputs, len(dof_warnings)
+
+    expected, expected_warnings = reduce(host)
+    actual, actual_warnings = reduce(host.to(DEVICE))
+    assert actual_warnings == expected_warnings
+    for result, reference in zip(actual, expected, strict=True):
+        assert result.device == DEVICE
+        torch.testing.assert_close(
+            result.cpu(), reference, rtol=0, atol=0, equal_nan=True
+        )
 
 
 @pytest.mark.anyplatform

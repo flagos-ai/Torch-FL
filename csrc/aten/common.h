@@ -14,6 +14,8 @@
 #include <flagos.h>
 
 #include <cstdint>
+#include <optional>
+#include <tuple>
 #include <vector>
 
 namespace at::native::flagos {
@@ -241,6 +243,13 @@ bool FlagGemsMatmulNeedsHost(at::ScalarType dtype);
 // requested width, which is what the dtype asked for and what the device route
 // fails to deliver. Same shape as ascend::MoveCpuResultToDevice.
 at::Tensor MatmulOnHost(const at::Tensor& lhs, const at::Tensor& rhs);
+
+// Empty FlagGems reductions are determined by the ATen output metadata.
+at::Tensor EmptyMean(const at::Tensor& input, at::IntArrayRef shape,
+                     std::optional<at::ScalarType> dtype);
+std::tuple<at::Tensor, at::Tensor> EmptyVarMean(
+    const at::Tensor& input, at::OptionalIntArrayRef dim,
+    const std::optional<at::Scalar>& correction, bool keepdim);
 
 // Memory guard to ensure proper synchronization when accessing device memory
 class MemoryGuard {
