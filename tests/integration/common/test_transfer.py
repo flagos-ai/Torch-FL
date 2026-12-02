@@ -64,11 +64,13 @@ def test_tensor_cuda_round_trip():
 
 @pytest.mark.anyplatform
 def test_device_to_device_copy():
+    current_device = torch.flagos.current_device()
     cpu = _cpu_tensor(1)
     device = cpu.to(DEVICE)
     copied = device.clone()
     assert copied.device.type == "flagos"
     torch.testing.assert_close(copied.cpu(), cpu)
+    assert torch.flagos.current_device() == current_device
 
 
 @pytest.mark.anyplatform
