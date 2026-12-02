@@ -1113,10 +1113,11 @@ class BuildExtWithCmake(_build_ext):
         env["PYTHONPATH"] = destination + os.pathsep + env.get("PYTHONPATH", "")
         if ccache := env.get("_TORCH_FL_NATIVE_HOST_CCACHE"):
             prefix_map = shlex.quote(f"-ffile-prefix-map={BASE_DIR}=.")
-            for compiler, flags in (("CC", "CFLAGS"), ("CXX", "CXXFLAGS")):
+            # Layer the path remapping onto the tools. Setting CFLAGS or
+            # CXXFLAGS here would replace the interpreter's default flags.
+            for compiler in ("CC", "CXX"):
                 if command := env.get(compiler) or sysconfig.get_config_var(compiler):
-                    env[compiler] = f"{shlex.quote(ccache)} {command}"
-                    env[flags] = f"{env.get(flags, '')} {prefix_map}".strip()
+                    env[compiler] = f"{shlex.quote(ccache)} {command} {prefix_map}"
         subprocess.check_call(
             [
                 sys.executable,

@@ -399,6 +399,10 @@ def test_native_host_build_uses_staged_package(
         monkeypatch.setenv("CXX", "g++")
         monkeypatch.setenv("CFLAGS", "-g")
         monkeypatch.setenv("CXXFLAGS", "-O2")
+    if vendor == "thead":
+        monkeypatch.setenv("_TORCH_FL_NATIVE_HOST_CCACHE", "/compiler tools/ccache")
+        for variable in ("CC", "CXX", "CFLAGS", "CXXFLAGS"):
+            monkeypatch.delenv(variable, raising=False)
     native_precision = vendor in {"nvidia", "hygon", "dcu", "metax"}
     monkeypatch.setitem(
         globals_,
@@ -436,13 +440,25 @@ def test_native_host_build_uses_staged_package(
     assert options["env"]["_TORCH_FL_BUILDING_NATIVE_HOST"] == "1"
     assert options["env"]["PYTHONDONTWRITEBYTECODE"] == "1"
     assert options["env"]["PYTHONPATH"].startswith(command.build_lib)
+    prefix_map = f"-ffile-prefix-map={ROOT}=."
     if vendor == "hygon":
         for _, call in calls:
-            assert call["env"]["CC"] == "'/compiler tools/ccache' gcc -pthread"
-            assert call["env"]["CXX"] == "'/compiler tools/ccache' g++"
-            assert call["env"]["CFLAGS"] == f"-g -ffile-prefix-map={ROOT}=."
-            assert call["env"]["CXXFLAGS"] == f"-O2 -ffile-prefix-map={ROOT}=."
+            assert (
+                call["env"]["CC"]
+                == f"'/compiler tools/ccache' gcc -pthread {prefix_map}"
+            )
+            assert call["env"]["CXX"] == f"'/compiler tools/ccache' g++ {prefix_map}"
+            assert call["env"]["CFLAGS"] == "-g"
+            assert call["env"]["CXXFLAGS"] == "-O2"
         assert os.environ["CC"] == "gcc -pthread"
+    if vendor == "thead":
+        for compiler in ("CC", "CXX"):
+            compiler_command = globals_["sysconfig"].get_config_var(compiler)
+            assert options["env"][compiler] == (
+                f"'/compiler tools/ccache' {compiler_command} {prefix_map}"
+            )
+        assert "CFLAGS" not in options["env"]
+        assert "CXXFLAGS" not in options["env"]
     assert len(calls) == 1 + native_precision
     if native_precision:
         vendor_args, _ = calls[1]
