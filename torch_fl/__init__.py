@@ -486,6 +486,9 @@ def _phase_claim() -> None:
     torch.utils.rename_privateuse1_backend("flagos")
     torch._register_device_module("flagos", flagos)
     torch.utils.generate_methods_for_privateuse1_backend(for_storage=True)
+    from ._multiprocessing import register_reducers
+
+    register_reducers(hygon_ipc=_platform.build_info().platform == "dcu")
 
     if _platform.build_info().platform == "gcu":
         from .compat.flaggems.device import install_gcu_device_probes
