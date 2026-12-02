@@ -27,6 +27,8 @@
 
 #include <ATen/core/LegacyTypeDispatch.h>
 #include <ATen/core/grad_mode.h>
+#include <ATen/native/ReduceOpsUtils.h>
+#include <ATen/native/Resize.h>
 #include <ATen/ops/matmul_native.h>
 #include <ATen/ops/_conj_native.h>
 #include <ATen/Functions.h>
@@ -44,7 +46,6 @@
 #include <ATen/MemoryOverlap.h>
 #include <ATen/NamedTensorUtils.h>
 #include <ATen/native/IndexingUtils.h>
-#include <ATen/native/Resize.h>
 #include <ATen/native/UpSample.h>
 #include "backends/flagos/python_op_caller.h"
 #endif

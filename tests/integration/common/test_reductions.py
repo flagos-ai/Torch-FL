@@ -122,6 +122,28 @@ def test_mean_empty_input(shape):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
+@pytest.mark.parametrize("dim,keepdim", [(0, False), (-1, True)])
+def test_sum_scalar_explicit_dimension(dtype, dim, keepdim):
+    host = torch.tensor(3, dtype=dtype)
+    device = host.to(DEVICE)
+    result = torch.sum(device, dim=dim, keepdim=keepdim)
+    expected = torch.sum(host, dim=dim, keepdim=keepdim)
+    assert result.device == DEVICE
+    assert result.shape == expected.shape
+    torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+
+    out = torch.empty(0, dtype=dtype, device=DEVICE)
+    expected_out = torch.empty(0, dtype=dtype)
+    torch.sum(host, dim=dim, keepdim=keepdim, out=expected_out)
+    actual_out = torch.sum(device, dim=dim, keepdim=keepdim, out=out)
+    assert actual_out is out
+    assert out.device == DEVICE
+    assert out.shape == expected_out.shape
+    torch.testing.assert_close(out.cpu(), expected_out, atol=0, rtol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("inplace", [False, True])
 def test_scatter_add_expanded_index(inplace):
     rows, columns = 16, 12
