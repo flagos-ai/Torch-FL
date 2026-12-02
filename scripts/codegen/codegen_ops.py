@@ -1358,6 +1358,34 @@ def gen_flaggems_python_kernel(
                 f"  return at::native::flagos::{target}({', '.join(n for _, n in args)});\n"
                 "#endif\n"
             )
+        if op == "kthvalue":
+            prelude += (
+                "  if (self.dim() && self.numel()) {\n"
+                "    const auto axis = at::maybe_wrap_dim(dim, self.dim());\n"
+                "    const auto width = self.size(axis);\n"
+                "    constexpr int64_t topk_chunk = 1024;\n"
+                "    constexpr int64_t triton_tile_limit = 1 << 20;\n"
+                "    // The published topk grows its tile for large k and merges\n"
+                "    // one candidate set per chunk. Use the tiled sort before either grows too large.\n"
+                "    if (width >= 4096 && k > 0 && k <= width &&\n"
+                "        (k > topk_chunk || (width - 1) / topk_chunk + 1 > triton_tile_limit / k)) {\n"
+                '      TORCH_CHECK(!self.is_complex() && self.scalar_type() != at::kBool, "kthvalue is not implemented for ", self.scalar_type());\n'
+                "      auto packed = at::native::movedim(self, axis, -1).contiguous();\n"
+                "      if (packed.is_floating_point()) {\n"
+                "        // The radix sorter orders bit patterns. Give every NaN a key after +inf.\n"
+                "        const auto nan = at::full({}, std::numeric_limits<double>::quiet_NaN(), packed.options());\n"
+                "        packed = at::where(packed.isnan(), nan, packed);\n"
+                "      }\n"
+                "      auto [values, indices] = at::sort(packed, std::optional<bool>{true}, -1, false);\n"
+                "      const auto select_rank = [&](const at::Tensor& array) {\n"
+                "        auto result = at::native::movedim(array.narrow(-1, k - 1, 1), -1, axis);\n"
+                "        if (!keepdim) result = result.squeeze(axis);\n"
+                "        return result.clone(at::MemoryFormat::Contiguous);\n"
+                "      };\n"
+                "      return {select_rank(values), select_rank(indices)};\n"
+                "    }\n"
+                "  }\n"
+            )
         if op in ("mm", "mm.out", "bmm", "bmm.out"):
             out_arg = ", &out" if op.endswith(".out") else ""
             returned = "out" if out_arg else "result"
@@ -2608,6 +2636,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
     ):
         if header not in refreshed:
             refreshed = refreshed.replace(include, include + "\n" + header, 1)
+    for header in ("#include <ATen/ops/movedim_native.h>", "#include <limits>"):
+        if header not in refreshed.split("namespace at::native::flagos", 1)[0]:
+            refreshed = refreshed.replace(
+                '#include "ops.h"', '#include "ops.h"\n' + header, 1
+            )
     for native_include in (
         "#include <ATen/ScalarOps.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
@@ -2627,6 +2660,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("convolution_overrideable", "functional_pure", set()),
         ("mean.dim", "functional_pure", {"dtype"}),
         ("linalg_vector_norm", "functional_pure", {"dtype"}),
+        ("kthvalue", "tuple_return", set()),
         ("mm.out", "out_variant_gemskwout", {"out"}),
         ("scatter_add", "functional_pure", set()),
         ("scatter_add_", "inplace", set()),
@@ -2680,6 +2714,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "convolution_overrideable": "convolution_overrideable",
                 "mean.dim": "mean_dim",
                 "linalg_vector_norm": "vector_norm",
+                "kthvalue": "kthvalue",
                 "mm.out": "mm_out",
                 "scatter_add": "scatter_add",
                 "scatter_add_": "scatter_add_",
