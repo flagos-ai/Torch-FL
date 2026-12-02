@@ -36,6 +36,7 @@ paths_watch:
   - csrc/runtime/accelerator/nvidia/
   - csrc/runtime/allocator/backends/hygon_memory.h
   - .github/scripts/hooks/set_env_hygon.sh
+  - .github/scripts/check_hygon_runtime.sh
   - .github/scripts/set_env_hygon.sh
   - scripts/vendor/bundle_hygon_libtorch.sh
   - scripts/vendor/check_hygon_core_abi.py

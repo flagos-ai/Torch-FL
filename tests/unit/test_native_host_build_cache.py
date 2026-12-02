@@ -248,6 +248,8 @@ def test_independent_build_roots_share_the_runner_cache(tmp_path, monkeypatch):
     monkeypatch.delenv("TORCH_FL_CI_NATIVE_HOST_CACHE_DIR", raising=False)
     monkeypatch.setenv("GITHUB_REF", "refs/pull/10/merge")
     monkeypatch.setenv("TORCH_FL_CI_IMAGE", "ci-image@sha256:first")
+    monkeypatch.delenv("CMAKE_C_COMPILER_LAUNCHER", raising=False)
+    monkeypatch.delenv("CMAKE_CXX_COMPILER_LAUNCHER", raising=False)
     monkeypatch.setattr(CACHE, "prepare_ccache", lambda _, work: work / "ccache")
     environments = []
     for name, sha in (("cold", "first"), ("warm", "second")):
@@ -264,6 +266,12 @@ def test_independent_build_roots_share_the_runner_cache(tmp_path, monkeypatch):
     assert first["CCACHE_STATSLOG"] != second["CCACHE_STATSLOG"]
     assert first["CCACHE_NAMESPACE"] == second["CCACHE_NAMESPACE"]
     assert first["CCACHE_DIR"] == second["CCACHE_DIR"] == str(cache / "objects")
+    for environment in (first, second):
+        assert (
+            environment["CMAKE_C_COMPILER_LAUNCHER"]
+            == environment["CMAKE_CXX_COMPILER_LAUNCHER"]
+            == environment["_TORCH_FL_NATIVE_HOST_CCACHE"]
+        )
     assert (
         first["CYTHON_CACHE_DIR"] == second["CYTHON_CACHE_DIR"] == str(cache / "cython")
     )
@@ -278,6 +286,8 @@ def test_cython_and_compiler_caches_can_fall_back_independently(tmp_path, monkey
     monkeypatch.setenv("TORCH_FL_CI_NATIVE_HOST_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.delenv("CYTHON_CACHE_DIR", raising=False)
     monkeypatch.delenv("_TORCH_FL_NATIVE_HOST_CCACHE", raising=False)
+    monkeypatch.delenv("CMAKE_C_COMPILER_LAUNCHER", raising=False)
+    monkeypatch.setenv("CMAKE_CXX_COMPILER_LAUNCHER", "custom-launcher")
     source = tmp_path / "source"
     (source / ".github").mkdir(parents=True)
     (source / ".github/version-pins.env").touch()
@@ -294,10 +304,13 @@ def test_cython_and_compiler_caches_can_fall_back_independently(tmp_path, monkey
         environment = CACHE.cache_environment(source, first, writer)
         assert "CYTHON_CACHE_DIR" in environment
         assert "_TORCH_FL_NATIVE_HOST_CCACHE" not in environment
+        assert "CMAKE_C_COMPILER_LAUNCHER" not in environment
+        assert environment["CMAKE_CXX_COMPILER_LAUNCHER"] == "custom-launcher"
         monkeypatch.setattr(CACHE, "prepare_ccache", lambda _, work: work / "ccache")
         environment = CACHE.cache_environment(source, second, reader)
         assert "CYTHON_CACHE_DIR" not in environment
         assert "_TORCH_FL_NATIVE_HOST_CCACHE" in environment
+        assert environment["CMAKE_CXX_COMPILER_LAUNCHER"] == "custom-launcher"
 
 
 @pytest.mark.parametrize("valid", [True, False])

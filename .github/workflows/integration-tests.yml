@@ -222,6 +222,10 @@ jobs:
           TORCH_FL_CPU_TORCH_WHEELHOUSE: ${{ steps.wheelhouse.outputs.path }}
         run: bash "${{ needs.configuration.outputs.setup_script }}" --platform "${{ needs.configuration.outputs.setup_platform }}"
 
+      - name: Check Hygon runner devices
+        if: inputs.platform == 'hygon' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
+        run: rocm-smi
+
       # Kunlunxin's image ships no `build` module, and a missing one does not
       # fail cleanly: the checkout's own CMake `build/` directory shadows it as
       # a namespace package. Empty for every other platform.
@@ -331,6 +335,10 @@ jobs:
           else
             python -m pip install --force-reinstall --no-deps dist/*.whl
           fi
+
+      - name: Verify Hygon runtime from the installed wheel
+        if: inputs.platform == 'hygon' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
+        run: bash .github/scripts/check_hygon_runtime.sh --installed
 
       # pytest, where the image does not already have it: GCU installs it here,
       # Kunlunxin additionally upgrades pip first, and Ascend gets it from its

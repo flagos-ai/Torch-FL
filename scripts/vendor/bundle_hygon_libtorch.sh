@@ -41,6 +41,7 @@
 #   FLAGOS_VENDOR_TORCH_LIB=<dtk torch/lib> bash scripts/vendor/bundle_hygon_libtorch.sh
 #   ROCM_PATH=/opt/dtk bash scripts/vendor/bundle_hygon_libtorch.sh
 #   FLAGOS_DCU_VENDOR_CORE=1 bash scripts/vendor/bundle_hygon_libtorch.sh   # legacy
+#   FLAGOS_DCU_VENDOR_CORE=1 bash scripts/vendor/bundle_hygon_libtorch.sh <staged torch_fl package>
 #
 # Should run after `python setup.py build_ext --inplace` (FLAGOS_ACCELERATOR=dcu) and
 # before packing the wheel. Idempotent.
@@ -51,8 +52,13 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=scripts/vendor/bundle_common.sh
 source "${REPO_DIR}/scripts/vendor/bundle_common.sh"
 
-LIB_DCU="${REPO_DIR}/torch_fl/lib_hygon"
-TORCH_FL_LIB="${REPO_DIR}/torch_fl/lib"
+package="${1:-${REPO_DIR}/torch_fl}"
+if (( $# > 1 )) || [[ ! -d "$package" ]]; then
+  echo "Expected a single Torch-FL package directory, got: $*" >&2
+  exit 2
+fi
+LIB_DCU="$package/lib_hygon"
+TORCH_FL_LIB="$package/lib"
 ROCM_PATH="${ROCM_PATH:-/opt/dtk}"
 COMPAT_SO="libflagos_dtk_core_compat.so"
 COMPAT_MANIFEST="${REPO_DIR}/torch_fl/accelerator/hygon/dtk_core_compat_symbols.txt"

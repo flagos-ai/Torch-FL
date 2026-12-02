@@ -201,6 +201,10 @@ def cache_environment(source, temporary, resources):
     namespace = cache_namespace(
         source, snapshot=os.environ.get("TORCH_FL_CI_HYGON_CACHE_SNAPSHOT") == "1"
     )
+    # setup.py configures CMake in a fresh build directory before it compiles
+    # the generated Native Host extensions.
+    for language in ("C", "CXX"):
+        environment.setdefault(f"CMAKE_{language}_COMPILER_LAUNCHER", str(binary))
     return {
         **environment,
         "_TORCH_FL_NATIVE_HOST_CCACHE": str(binary),

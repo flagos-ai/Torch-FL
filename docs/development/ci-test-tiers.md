@@ -34,8 +34,9 @@ that the CPU environment cannot execute. Filtered pytest selections do not
 claim a whole file. Test directories and device-dependent unit files stay in
 place; direct invocations without the option still run every matching file.
 
-The Hygon integration lane saves its Native Host compiler objects and Cython
-output as an Actions artifact after the Native Host build and preflight pass.
+The Hygon integration lane saves CMake and Native Host compiler objects
+alongside Cython output as an Actions artifact after the Native Host build
+and preflight pass.
 On a first attempt, CI can restore a seed from an earlier push to main.
 GitHub-hosted CI selects that producer before dispatching the hardware matrix.
 Retries restore their own run's artifact. Fork pull requests publish their
@@ -54,9 +55,11 @@ running `build_native_hosts_ci.sh --test-install`. Use a fresh directory in
 Set `TORCH_FL_CI_NATIVE_HOST_CACHE=0` to measure the regular build path.
 
 Hygon enables `FLAGCICD_NATIVE_HOST_DEFAULT` in its integration configuration.
-The job restores the compiler cache before the build, then builds one Native
-Host wheel after environment setup. The wheel and its installed backend are
-verified before hardware tests start. The runner exposes that installation to
+Environment setup provisions the compiler and dependencies. The job checks
+device visibility, restores the compiler cache, and builds one Native Host
+wheel. The decoupled runtime smoke checks the installed wheel. The full-core
+rollback smoke rebundles a private package copy and exercises its ordinary
+routing. The runner exposes the verified Native Host installation to
 every test group, and the Native Host preparation group checks the installed
 wheel against the current plan's receipt. The per-file unit runner links the
 source inputs into a working directory where pytest and child interpreters
