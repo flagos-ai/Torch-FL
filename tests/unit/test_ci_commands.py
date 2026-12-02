@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run comment dispatch and retry policy against simulated GitHub responses."""
+"""Run CI control commands against simulated GitHub responses."""
 
 import copy
 import importlib.util
@@ -39,6 +39,7 @@ API = _load("github_api")
 _load("generate_matrix")
 SLASH = _load("slash_command")
 FLAKY = _load("flaky_retry")
+HYGON_CACHE = _load("find_hygon_cache_seed")
 PLATFORMS = [
     "ascend",
     "cuda",
@@ -61,6 +62,78 @@ COMMENT_EVENT = {
 RUN_EVENT = {
     "workflow_run": {"name": "CI", "id": 7, "conclusion": "failure", "head_sha": SHA}
 }
+
+
+def test_hygon_cache_seed_is_from_a_main_push_in_this_repository(monkeypatch):
+    github = API.GitHub(REPOSITORY)
+    repository_id = 123
+    current_run = 10
+
+    def artifact(run_number, date, **changes):
+        return {
+            "id": run_number + 100,
+            "name": HYGON_CACHE.ARTIFACT_NAME,
+            "created_at": f"2026-12-02T00:{date:02d}:00Z",
+            "expired": False,
+            "workflow_run": {
+                "id": run_number,
+                "head_sha": SHA,
+                "head_branch": "main",
+                "repository_id": repository_id,
+                "head_repository_id": repository_id,
+            },
+            **changes,
+        }
+
+    def run(run_number, **changes):
+        return {
+            "id": run_number,
+            "head_sha": SHA,
+            "event": "push",
+            "head_branch": "main",
+            "path": ".github/workflows/ci.yml",
+            "repository": {"id": repository_id},
+            "head_repository": {"id": repository_id},
+            **changes,
+        }
+
+    fork = artifact(6, 6)
+    fork["workflow_run"]["head_repository_id"] = 789
+    artifacts = [
+        artifact(1, 1),
+        artifact(8, 8, expired=True),
+        artifact(9, 9, name="hygon-native-host-cache-v2"),
+        artifact(2, 2),
+        artifact(3, 3),
+        artifact(4, 4),
+        artifact(5, 5),
+        fork,
+        artifact(7, 7),
+        artifact(current_run, 10),
+    ]
+    runs = [
+        run(1, status="completed"),
+        run(2, status="in_progress"),
+        run(3, event="pull_request"),
+        run(4, path=".github/workflows/other.yml"),
+        run(5, head_sha="b" * 40),
+        run(6),
+        run(7, head_repository={"id": 789}),
+        run(8),
+        run(9),
+        run(current_run),
+    ]
+    requests = {
+        f"actions/artifacts?name={HYGON_CACHE.ARTIFACT_NAME}&per_page=30": {
+            "artifacts": artifacts,
+        },
+        "actions/workflows/ci.yml/runs?event=push&branch=main&per_page=50": {
+            "workflow_runs": runs,
+        },
+    }
+    monkeypatch.setattr(github, "repo_api", requests.__getitem__)
+    assert HYGON_CACHE.find_seed(github, repository_id, current_run) == 2
+    assert HYGON_CACHE.find_seed(github, 456, current_run) is None
 
 
 class FakeGitHub:

@@ -170,6 +170,7 @@ jobs:
       platforms: ${{ steps.detect.outputs.platforms }}
       context: ${{ steps.detect.outputs.context }}
       plan_artifact: ${{ steps.detect.outputs.artifact_name }}
+      hygon_native_host_seed_run: ${{ steps.hygon-seed.outputs.run_id }}
     steps:
       - name: Checkout trusted plan code
         uses: actions/checkout@v4
@@ -207,6 +208,14 @@ jobs:
           path: flagcicd-plan.json
           if-no-files-found: error
           retention-days: 14
+      - name: Find the latest main Hygon compiler cache
+        id: hygon-seed
+        if: github.run_attempt == 1 && contains(fromJSON(steps.detect.outputs.platforms), 'hygon')
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python control/.github/scripts/ci/find_hygon_cache_seed.py
 
   # One hardware pipeline per configured platform. The reusable workflow reads
   # runner, image, timeout, and test groups from the validated plan snapshot.
@@ -229,6 +238,7 @@ jobs:
       checkout_ref: ${{ needs.resolve-checkout.outputs.ref }}
       execution_plan_artifact: ${{ needs.discover-platforms.outputs.plan_artifact || 'missing-required-execution-plan' }}
       execution_plan_context: ${{ needs.discover-platforms.outputs.context }}
+      hygon_native_host_seed_run: ${{ needs.discover-platforms.outputs.hygon_native_host_seed_run }}
 
   # Single required-check gate for branch protection.
   ci-complete:

@@ -36,10 +36,15 @@ place; direct invocations without the option still run every matching file.
 
 The Hygon integration lane saves its Native Host compiler objects and Cython
 output as an Actions artifact after the Native Host build and preflight pass.
-Another attempt of the same workflow run can restore that snapshot on a
-different runner. Each job builds in a fresh source tree, and a missing or
-incomplete restore uses an empty cache directory. The artifact expires after
-14 days and stays scoped to its workflow run, including for fork pull requests.
+On a first attempt, CI can restore a seed from an earlier push to main.
+GitHub-hosted CI selects that producer before dispatching the hardware matrix.
+Retries restore their own run's artifact. Fork pull requests publish their
+snapshots for retries of the same run.
+
+Every restore checks the image, interpreter ABI, installed dependency versions,
+version pins, and the digest of every cached file. Each job builds in a fresh
+source tree, and an unavailable or rejected cache leaves the build with an
+empty cache directory. Artifacts expire after 14 days.
 
 The build records cache hits and wheel build time in `native-host-cache.json`.
 The fresh wheel still goes through preflight, installation, and hardware tests.

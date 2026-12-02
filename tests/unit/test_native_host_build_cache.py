@@ -30,11 +30,12 @@ def integration_steps():
     return workflow["jobs"]["integration-tests"]["steps"]
 
 
-def test_hygon_ci_keeps_artifact_restore_within_the_workflow_run():
+def test_hygon_ci_only_builds_with_a_verified_restored_cache():
     steps = integration_steps()
     prepare = next(step for step in steps if step.get("id") == "hygon-cache")
     restore = next(step for step in steps if step.get("id") == "hygon-cache-restore")
     build = next(step for step in steps if step.get("id") == "build")
+    verify = next(step for step in steps if step.get("id") == "hygon-cache-verify")
     integration = next(step for step in steps if step.get("id") == "integration-tests")
     eligibility = next(step for step in steps if step.get("id") == "hygon-cache-ready")
     save = next(
@@ -42,27 +43,97 @@ def test_hygon_ci_keeps_artifact_restore_within_the_workflow_run():
     )
     cache_dir = integration["env"]["TORCH_FL_CI_NATIVE_HOST_CACHE_DIR"]
 
-    assert steps.index(prepare) < steps.index(restore) < steps.index(build)
+    assert (
+        steps.index(prepare)
+        < steps.index(restore)
+        < steps.index(verify)
+        < steps.index(build)
+        < steps.index(integration)
+    )
+    for key in (
+        "TORCH_FL_CI_HYGON_CACHE_SNAPSHOT",
+        "TORCH_FL_CI_NATIVE_HOST_CACHE_SOURCE",
+    ):
+        assert build["env"][key] == integration["env"][key]
     assert build["env"]["TORCH_FL_CI_NATIVE_HOST_CACHE_DIR"] == cache_dir
     assert "inputs.platform == 'hygon'" in prepare["if"]
     assert "'native_host_build'" in prepare["if"]
-    assert (
-        restore["if"]
-        == "steps.hygon-cache.outcome == 'success' && github.run_attempt > 1"
+    assert "steps.hygon-cache.outputs.restore_run != ''" in restore["if"]
+    assert restore["with"]["run-id"] == "${{ steps.hygon-cache.outputs.restore_run }}"
+    assert restore["with"]["github-token"] == (
+        "${{ github.run_attempt == 1 && github.token || '' }}"
     )
-    assert restore["with"].keys() == {"name", "path"}
-    assert restore["with"]["name"] == save["with"]["name"]
     assert restore["with"]["path"].endswith("/restored")
+    assert verify["if"] == "steps.hygon-cache-restore.outcome == 'success'"
+    assert verify["env"]["CACHE_DIR"] == restore["with"]["path"]
     assert (
-        "steps.hygon-cache-restore.outcome == 'success' && 'restored' || 'fresh'"
+        "steps.hygon-cache-verify.outcome == 'success' && 'restored' || 'fresh'"
         in cache_dir
     )
-    assert save["with"]["path"].endswith("/fresh/")
-    assert "steps.hygon-cache-restore.outcome != 'success'" in eligibility["if"]
+    assert save["with"]["name"] == "${{ steps.hygon-cache.outputs.artifact }}"
+    assert save["with"]["path"] == "${{ steps.hygon-cache-ready.outputs.path }}/"
+    assert "steps.hygon-cache-verify.outcome != 'success'" in eligibility["if"]
     assert "!cancelled()" in eligibility["if"]
     assert "!cancelled()" in save["if"]
-    assert "steps.hygon-cache-ready.outputs.ready == 'true'" in save["if"]
-    assert restore["continue-on-error"] and save["continue-on-error"]
+    assert "steps.hygon-cache-ready.outputs.path != ''" in save["if"]
+    assert all(step["continue-on-error"] for step in (restore, verify, save))
+
+
+@pytest.mark.parametrize(
+    ("producer", "attempt", "seed", "restore_run", "restore_main"),
+    [
+        (False, 1, "", None, False),
+        (False, 1, "123", "123", True),
+        (False, 1, "456", None, False),
+        (False, 1, "not-a-run", None, False),
+        (False, 2, "123", "456", False),
+        (True, 1, "123", "123", True),
+        (True, 2, "123", "456", True),
+    ],
+)
+def test_hygon_ci_selects_cache_by_event_and_attempt(
+    tmp_path, producer, attempt, seed, restore_run, restore_main
+):
+    prepare = next(
+        step for step in integration_steps() if step.get("id") == "hygon-cache"
+    )
+    condition = prepare["env"]["MAIN_SEED_PRODUCER"]
+    assert "github.event_name == 'push'" in condition
+    assert "github.ref == 'refs/heads/main'" in condition
+    assert (
+        "(inputs.checkout_repository || github.repository) == github.repository"
+        in condition
+    )
+    assert "(inputs.checkout_ref || github.sha) == github.sha" in condition
+    output = tmp_path / "output"
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    subprocess.run(
+        ["bash", "-e", "-c", prepare["run"]],
+        env={
+            **os.environ,
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_WORKSPACE": str(workspace),
+            "RUNNER_WORKSPACE": str(workspace),
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_RUN_ID": "456",
+            "GITHUB_RUN_ATTEMPT": str(attempt),
+            "MAIN_SEED_PRODUCER": str(producer).lower(),
+            "MAIN_SEED_RUN": seed,
+        },
+        check=True,
+        timeout=10,
+    )
+    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    main_artifact = "hygon-native-host-main-cache-v2"
+    attempt_artifact = "hygon-native-host-cache-v2"
+    assert values["artifact"] == (main_artifact if producer else attempt_artifact)
+    assert values.get("restore_run") == restore_run
+    if restore_run:
+        expected_artifact = main_artifact if restore_main else attempt_artifact
+        assert values["restore_name"] == expected_artifact
+    else:
+        assert "restore_name" not in values
 
 
 @pytest.mark.parametrize("build_status", [None, "not_run", "failed", "passed"])
@@ -77,6 +148,10 @@ def test_hygon_ci_saves_only_a_validated_build_cache(
     )
     output = tmp_path / "output"
     output.touch()
+    directory = tmp_path / "cache"
+    directory.mkdir()
+    (directory / "objects").mkdir()
+    (directory / "objects/entry").write_bytes(b"compiled object")
     if build_status is not None:
         groups = [
             {"group_id": "native_host_build", "status": build_status},
@@ -91,14 +166,76 @@ def test_hygon_ci_saves_only_a_validated_build_cache(
             "FLAGCICD_REPORT_DIR": str(tmp_path),
             "GITHUB_OUTPUT": str(output),
             "DEFAULT_WHEEL_INSTALLED": str(default_installed).lower(),
+            "CACHE_DIR": str(directory),
         },
+        cwd=ROOT,
         check=True,
         timeout=10,
     )
 
-    assert output.read_text() == (
-        "ready=true\n" if default_installed or build_status == "passed" else ""
-    )
+    can_publish = default_installed or build_status == "passed"
+    assert output.read_text() == (f"path={directory}\n" if can_publish else "")
+    assert (directory / CACHE.MANIFEST_NAME).is_file() == can_publish
+
+
+def test_verified_snapshot_has_the_same_namespace_on_main_and_pull_requests(
+    tmp_path, monkeypatch
+):
+    directory = tmp_path / "snapshot"
+    (directory / "cython/compiler").mkdir(parents=True)
+    (directory / "cython/compiler/example.gz").write_bytes(b"generated C")
+    monkeypatch.setenv("TORCH_FL_CI_IMAGE", "ci-image:version")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "push")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    CACHE.seal_snapshot(directory, ROOT)
+    old_local = CACHE.cache_namespace(ROOT, snapshot=False)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("GITHUB_REF", "refs/pull/18/merge")
+    CACHE.verify_snapshot(directory, ROOT)
+    assert old_local != CACHE.cache_namespace(ROOT, snapshot=False)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing",
+        "corrupt",
+        "extra",
+        "symlink",
+        "different-image",
+        "different-pins",
+        "different-version",
+    ],
+)
+def test_hygon_snapshot_rejects_a_bad_transfer_or_different_cohort(
+    tmp_path, monkeypatch, change
+):
+    directory = tmp_path / "snapshot"
+    (directory / "objects").mkdir(parents=True)
+    entry = directory / "objects/object"
+    entry.write_bytes(b"build object")
+    source = tmp_path / "source"
+    pins = source / ".github/version-pins.env"
+    pins.parent.mkdir(parents=True)
+    pins.write_text("VERSION=1\n")
+    monkeypatch.setenv("TORCH_FL_CI_IMAGE", "ci-image:version")
+    CACHE.seal_snapshot(directory, source)
+    if change == "missing":
+        entry.unlink()
+    elif change == "corrupt":
+        entry.write_bytes(b"changed build object")
+    elif change == "extra":
+        (directory / "objects/extra").touch()
+    elif change == "symlink":
+        (directory / "objects/extra").symlink_to(entry)
+    elif change == "different-image":
+        monkeypatch.setenv("TORCH_FL_CI_IMAGE", "ci-image:changed")
+    elif change == "different-pins":
+        pins.write_text("VERSION=2\n")
+    else:
+        monkeypatch.setattr(CACHE.importlib.metadata, "version", lambda name: "99.0")
+    with pytest.raises(ValueError, match="Native Host cache|Unexpected symlink"):
+        CACHE.verify_snapshot(directory, source)
 
 
 def test_independent_build_roots_share_the_runner_cache(tmp_path, monkeypatch):

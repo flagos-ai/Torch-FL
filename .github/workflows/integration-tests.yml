@@ -76,6 +76,11 @@ on:
         required: false
         type: string
         default: ''
+      hygon_native_host_seed_run:
+        description: Trusted main CI run containing a Hygon compiler cache
+        required: false
+        type: string
+        default: ''
     secrets:
       FLAGCICD_API_TOKEN:
         description: Optional token for publishing pytest results and Python coverage to FlagCICD
@@ -228,10 +233,24 @@ jobs:
         id: hygon-cache
         if: inputs.platform == 'hygon' && contains(fromJSON(needs.configuration.outputs.integration_tests).*.group_id, 'native_host_build')
         continue-on-error: true
+        env:
+          MAIN_SEED_RUN: ${{ inputs.hygon_native_host_seed_run }}
+          MAIN_SEED_PRODUCER: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (inputs.checkout_repository || github.repository) == github.repository && (inputs.checkout_ref || github.sha) == github.sha }}
         run: |
           set -euo pipefail
           cache="$(mktemp -d "$RUNNER_TEMP/hygon-native-host-cache.XXXXXX")"
-          printf 'directory=%s\n' "$cache" >> "$GITHUB_OUTPUT"
+          main_artifact=hygon-native-host-main-cache-v2
+          artifact=hygon-native-host-cache-v2
+          if [[ "$MAIN_SEED_PRODUCER" == true ]]; then
+            artifact="$main_artifact"
+          fi
+          printf 'directory=%s\nartifact=%s\n' "$cache" "$artifact" >> "$GITHUB_OUTPUT"
+
+          if (( GITHUB_RUN_ATTEMPT > 1 )); then
+            printf 'restore_run=%s\nrestore_name=%s\n' "$GITHUB_RUN_ID" "$artifact" >> "$GITHUB_OUTPUT"
+          elif [[ "$MAIN_SEED_RUN" =~ ^[1-9][0-9]*$ && "$MAIN_SEED_RUN" != "$GITHUB_RUN_ID" ]]; then
+            printf 'restore_run=%s\nrestore_name=%s\n' "$MAIN_SEED_RUN" "$main_artifact" >> "$GITHUB_OUTPUT"
+          fi
 
           workspace="$(dirname "${RUNNER_WORKSPACE:-${GITHUB_WORKSPACE}/..}")"
           if [[ -r /proc/self/mountinfo ]]; then
@@ -251,24 +270,38 @@ jobs:
             printf 'Hygon workspace ID: %s\n' "$workspace_id"
           fi
 
-      # Keep the artifact scoped to this run so a fork's generated sources and
-      # compiler objects can only be used by another attempt of the same run.
+      # First attempts can take a seed from main. Retries use their own run's
+      # artifact so a fork's new outputs stay within that workflow run.
       - name: Restore Hygon Native Host cache
         id: hygon-cache-restore
-        if: steps.hygon-cache.outcome == 'success' && github.run_attempt > 1
+        if: steps.hygon-cache.outcome == 'success' && steps.hygon-cache.outputs.restore_run != ''
         uses: actions/download-artifact@v4
         continue-on-error: true
-        timeout-minutes: 3
+        timeout-minutes: 2
         with:
-          name: hygon-native-host-cache-v1
+          name: ${{ steps.hygon-cache.outputs.restore_name }}
+          run-id: ${{ steps.hygon-cache.outputs.restore_run }}
+          github-token: ${{ github.run_attempt == 1 && github.token || '' }}
           path: ${{ steps.hygon-cache.outputs.directory }}/restored
+
+      - name: Verify restored Hygon Native Host cache
+        id: hygon-cache-verify
+        if: steps.hygon-cache-restore.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CACHE_DIR: ${{ steps.hygon-cache.outputs.directory }}/restored
+          TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
+        run: python .github/scripts/hygon_native_host_cache.py --verify "$CACHE_DIR"
 
       - name: Build wheel
         id: build
         env:
           TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
           TORCH_FL_CI_NATIVE_HOST_CACHE: ${{ fromJSON(needs.configuration.outputs.integration_environment).TORCH_FL_CI_NATIVE_HOST_CACHE }}
-          TORCH_FL_CI_NATIVE_HOST_CACHE_DIR: ${{ steps.hygon-cache.outcome == 'success' && format('{0}/{1}', steps.hygon-cache.outputs.directory, steps.hygon-cache-restore.outcome == 'success' && 'restored' || 'fresh') || '' }}
+          TORCH_FL_CI_HYGON_CACHE_SNAPSHOT: ${{ steps.hygon-cache.outcome == 'success' && '1' || '' }}
+          TORCH_FL_CI_NATIVE_HOST_CACHE_DIR: ${{ steps.hygon-cache.outcome == 'success' && format('{0}/{1}', steps.hygon-cache.outputs.directory, steps.hygon-cache-verify.outcome == 'success' && 'restored' || 'fresh') || '' }}
+          TORCH_FL_CI_NATIVE_HOST_CACHE_SOURCE: ${{ steps.hygon-cache-verify.outcome == 'success' && (github.run_attempt == 1 && 'main' || 'attempt') || 'cold' }}
         run: |
           if [[ "$FLAGCICD_NATIVE_HOST_DEFAULT" == 1 ]]; then
             bash .github/scripts/build_native_hosts_ci.sh --build-default
@@ -356,7 +389,9 @@ jobs:
           INTEGRATION_TESTS: ${{ needs.configuration.outputs.integration_tests }}
           INTEGRATION_ENVIRONMENT: ${{ needs.configuration.outputs.integration_environment }}
           TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
-          TORCH_FL_CI_NATIVE_HOST_CACHE_DIR: ${{ steps.hygon-cache.outcome == 'success' && format('{0}/{1}', steps.hygon-cache.outputs.directory, steps.hygon-cache-restore.outcome == 'success' && 'restored' || 'fresh') || '' }}
+          TORCH_FL_CI_HYGON_CACHE_SNAPSHOT: ${{ steps.hygon-cache.outcome == 'success' && '1' || '' }}
+          TORCH_FL_CI_NATIVE_HOST_CACHE_DIR: ${{ steps.hygon-cache.outcome == 'success' && format('{0}/{1}', steps.hygon-cache.outputs.directory, steps.hygon-cache-verify.outcome == 'success' && 'restored' || 'fresh') || '' }}
+          TORCH_FL_CI_NATIVE_HOST_CACHE_SOURCE: ${{ steps.hygon-cache-verify.outcome == 'success' && (github.run_attempt == 1 && 'main' || 'attempt') || 'cold' }}
           METAL_DEVICE_WRAPPER_TYPE: ${{ env.METAL_DEVICE_WRAPPER_TYPE }}
           TORCH_FL_MPS_HIGH_WATERMARK_RATIO: ${{ env.TORCH_FL_MPS_HIGH_WATERMARK_RATIO }}
           TORCH_FL_MPS_LOW_WATERMARK_RATIO: ${{ env.TORCH_FL_MPS_LOW_WATERMARK_RATIO }}
@@ -375,17 +410,22 @@ jobs:
         id: hygon-cache-ready
         if: >-
           ${{ !cancelled() && steps.hygon-cache.outcome == 'success' &&
-              steps.hygon-cache-restore.outcome != 'success' &&
+              (github.run_attempt == 1 || steps.hygon-cache-verify.outcome != 'success') &&
               (steps.integration-tests.outcome != 'skipped' ||
                (env.FLAGCICD_NATIVE_HOST_DEFAULT == '1' && steps.install.outcome == 'success')) }}
         continue-on-error: true
+        timeout-minutes: 1
         env:
           DEFAULT_WHEEL_INSTALLED: ${{ env.FLAGCICD_NATIVE_HOST_DEFAULT == '1' && steps.install.outcome == 'success' }}
+          CACHE_DIR: ${{ steps.hygon-cache.outputs.directory }}/${{ steps.hygon-cache-verify.outcome == 'success' && 'restored' || 'fresh' }}
+          TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
         run: |
           python - <<'PYCODE'
           import json
           import os
           from pathlib import Path
+          import subprocess
+          import sys
 
           cache_ready = os.environ.get("DEFAULT_WHEEL_INSTALLED") == "true"
           report_dir = os.environ.get("FLAGCICD_REPORT_DIR")
@@ -396,18 +436,23 @@ jobs:
                   for group in json.loads(report.read_text())["groups"]
               )
           if cache_ready:
+              cache_dir = os.environ["CACHE_DIR"]
+              subprocess.run(
+                  [sys.executable, ".github/scripts/hygon_native_host_cache.py", "--seal", cache_dir],
+                  check=True,
+              )
               with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-                  output.write("ready=true\n")
+                  output.write(f"path={cache_dir}\n")
           PYCODE
 
       - name: Save Hygon Native Host cache
-        if: ${{ !cancelled() && steps.hygon-cache-ready.outputs.ready == 'true' }}
+        if: ${{ !cancelled() && steps.hygon-cache-ready.outputs.path != '' }}
         uses: actions/upload-artifact@v4
         continue-on-error: true
         timeout-minutes: 3
         with:
-          name: hygon-native-host-cache-v1
-          path: ${{ steps.hygon-cache.outputs.directory }}/fresh/
+          name: ${{ steps.hygon-cache.outputs.artifact }}
+          path: ${{ steps.hygon-cache-ready.outputs.path }}/
           if-no-files-found: warn
           compression-level: 0
           retention-days: 14

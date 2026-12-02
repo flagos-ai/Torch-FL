@@ -2,12 +2,14 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build the Hygon Native Host wheel with optional runner-local caches."""
+"""Build the Hygon Native Host wheel with optional compilation caches."""
 
+import argparse
 from contextlib import ExitStack
 import fcntl
 import hashlib
 import io
+import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -26,6 +28,82 @@ CCACHE_RELEASE = f"ccache-{CCACHE_VERSION}-linux-x86_64-musl-static"
 CCACHE_ARCHIVE = f"{CCACHE_RELEASE}.tar.gz"
 CCACHE_URL = f"https://github.com/ccache/ccache/releases/download/v{CCACHE_VERSION}/{CCACHE_ARCHIVE}"
 CCACHE_SHA256 = "e4583fd653b794a480b9915358679a75cdd7a7010dd865eaf4cbdc61e665a3f0"
+MANIFEST_NAME = "cache-manifest.json"
+
+
+def cache_namespace(source, *, snapshot):
+    scope = [os.environ.get("GITHUB_REPOSITORY", "")]
+    if snapshot:
+        scope.extend(("hygon-native-host-cache-v2", CCACHE_VERSION))
+        for distribution in ("torch", "flag-gems", "flagtree"):
+            try:
+                scope.append(importlib.metadata.version(distribution))
+            except importlib.metadata.PackageNotFoundError:
+                scope.append(None)
+    else:
+        scope.extend(
+            os.environ.get(key, "") for key in ("GITHUB_EVENT_NAME", "GITHUB_REF")
+        )
+    scope.extend(
+        (
+            os.environ.get("TORCH_FL_CI_IMAGE", ""),
+            platform.machine(),
+            sysconfig.get_config_var("SOABI"),
+            hashlib.sha256(
+                (source / ".github/version-pins.env").read_bytes()
+            ).hexdigest(),
+        )
+    )
+    return hashlib.sha256(json.dumps(scope).encode()).hexdigest()
+
+
+def snapshot_files(directory):
+    if not directory.is_dir() or directory.is_symlink():
+        raise ValueError("Native Host cache directory is missing or invalid")
+    files = {}
+    for path in sorted(directory.rglob("*")):
+        relative = path.relative_to(directory)
+        if path.is_symlink():
+            raise ValueError(f"Unexpected symlink in Native Host cache: {relative}")
+        # upload-artifact's default excludes hidden paths such as the Cython lock.
+        if relative.as_posix() == MANIFEST_NAME or any(
+            part.startswith(".") for part in relative.parts
+        ):
+            continue
+        if path.is_file():
+            with path.open("rb") as handle:
+                files[relative.as_posix()] = hashlib.file_digest(
+                    handle, "sha256"
+                ).hexdigest()
+    if not any(name.startswith(("cython/compiler/", "objects/")) for name in files):
+        raise ValueError("Native Host cache has no compiler entries")
+    return files
+
+
+def seal_snapshot(directory, source):
+    path = directory / MANIFEST_NAME
+    if path.is_symlink():
+        raise ValueError("Native Host cache manifest is a symlink")
+    manifest = {
+        "namespace": cache_namespace(source, snapshot=True),
+        "files": snapshot_files(directory),
+    }
+    path.write_text(json.dumps(manifest, sort_keys=True) + "\n")
+
+
+def verify_snapshot(directory, source):
+    path = directory / MANIFEST_NAME
+    if path.is_symlink():
+        raise ValueError("Native Host cache manifest is a symlink")
+    manifest = json.loads(path.read_text())
+    if not isinstance(manifest, dict) or manifest.get("namespace") != cache_namespace(
+        source, snapshot=True
+    ):
+        raise ValueError("Native Host cache build cohort differs")
+    files = snapshot_files(directory)
+    if manifest.get("files") != files:
+        raise ValueError("Native Host cache contents differ from their manifest")
+    print(f"Verified {len(files)} Native Host cache files.", flush=True)
 
 
 def prepare_ccache(cache_root, temporary):
@@ -117,28 +195,11 @@ def cache_environment(source, temporary, resources):
         print(f"::warning::Native Host ccache unavailable ({error}).", flush=True)
         return environment
 
-    # Content checks cover compiler binaries, inputs and headers. Keep object
-    # lookups separate across CI profiles and runtime cohorts, with one size
-    # limit for the runner. The source commit is deliberately absent.
-    scope = [
-        os.environ.get(name, "")
-        for name in (
-            "GITHUB_REPOSITORY",
-            "GITHUB_EVENT_NAME",
-            "GITHUB_REF",
-            "TORCH_FL_CI_IMAGE",
-        )
-    ]
-    scope.extend(
-        [
-            platform.machine(),
-            sysconfig.get_config_var("SOABI"),
-            hashlib.sha256(
-                (source / ".github/version-pins.env").read_bytes()
-            ).hexdigest(),
-        ]
+    # Workflow snapshots enter a private directory after verification. The
+    # compatible compiler inputs can then share a namespace across refs.
+    namespace = cache_namespace(
+        source, snapshot=os.environ.get("TORCH_FL_CI_HYGON_CACHE_SNAPSHOT") == "1"
     )
-    namespace = hashlib.sha256(json.dumps(scope).encode()).hexdigest()
     return {
         **environment,
         "_TORCH_FL_NATIVE_HOST_CCACHE": str(binary),
@@ -193,6 +254,7 @@ def build(evidence):
         "cython_enabled": bool(environment.get("CYTHON_CACHE_DIR")),
         "prepare_seconds": round(build_start - start, 2),
         "build_seconds": round(duration, 2),
+        "source": os.environ.get("TORCH_FL_CI_NATIVE_HOST_CACHE_SOURCE", "local"),
         "ccache": stats,
     }
     message = json.dumps(report)
@@ -201,5 +263,25 @@ def build(evidence):
     return result.returncode
 
 
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--seal", action="store_true")
+    mode.add_argument("--verify", action="store_true")
+    parser.add_argument("path", type=Path)
+    args = parser.parse_args()
+    if not (args.seal or args.verify):
+        return build(args.path)
+    try:
+        if args.seal:
+            seal_snapshot(args.path, Path.cwd())
+        else:
+            verify_snapshot(args.path, Path.cwd())
+    except (OSError, TypeError, ValueError) as error:
+        print(f"::warning::Native Host cache snapshot unavailable ({error}).")
+        return 1
+    return 0
+
+
 if __name__ == "__main__":
-    raise SystemExit(build(Path(sys.argv[1])))
+    raise SystemExit(main())
