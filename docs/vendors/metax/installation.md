@@ -302,16 +302,32 @@ first, or the device surface is not there yet.
 
 ### FlagGems Verification
 
+Run SiLU and the scalar reduction with one shared FP32 input. Compare both
+results with CPU PyTorch.
+
 ```bash
-FLAGOS_LOG=dispatch python -c "
-import torch_fl, torch
-x = torch.randn(1024, device='flagos:0')
-result = torch.nn.functional.silu(x).sum()
-print(f'FlagGems SILU result: {result.cpu().item():.4f}')
-"
+FLAGOS_LOG=dispatch python - <<'PY'
+import torch_fl
+import torch
+from torch.nn.functional import silu
+
+device = torch.device("flagos:0")
+host = torch.arange(-512, 512, dtype=torch.float32, device="cpu") / 128
+expected = silu(host)
+actual = silu(host.to(device))
+total = actual.sum()
+
+assert actual.device == total.device == device
+torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-6)
+torch.testing.assert_close(total.cpu(), expected.sum(), rtol=1e-6, atol=1e-5)
+print(f"SiLU sum matches the CPU reference ({total.item():.4f})")
+PY
 ```
 
-The dispatch log line the run prints for `silu` names the backend that served it (`[flagos dispatch] silu -> flagos_python`) — the conf's route, not an environment switch. `tests/integration/ops/backend_conf.py:routed_backend()` resolves that name from the conf so a test can assert it on any platform.
+The CPU result for the chosen input provides the reference. Fresh random inputs
+produce different sums. The dispatch log for `silu` shows the backend selected
+by the config (`[flagos dispatch] silu -> flagos_python` on the ordinary MetaX
+wheel).
 
 Install the pinned FlagTree and FlagGems wheels before using the MetaX operator routes.
 
