@@ -1876,6 +1876,12 @@ def gen_flaggems_python_kernel(
     # Normalize layouts before either the typed or boxed FlagGems call.
     native_names = passed_names[:]
     layout_prelude, layout_names = _dot_contract_prelude(op, args)
+    if op in ("_softmax", "_softmax_backward_data"):
+        # FlagGems writes contiguous offsets into a result allocated like
+        # this operand. Use the same layout for allocation and indexing.
+        operand = "self" if op == "_softmax" else "output"
+        layout_prelude += f"  const auto dense_input = {operand}.contiguous();\n"
+        layout_names[operand] = "dense_input"
     if op == "slice_backward":
         # The published kernel uses linear source offsets, including when
         # CatBackward provides a gradient view with gaps between rows.
@@ -2649,6 +2655,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("full", "factory", {"size", "fill_value"}),
         ("index_copy_", "inplace", set()),
         ("nll_loss_backward", "functional_pure", set()),
+        ("_softmax", "functional_pure", set()),
+        ("_softmax_backward_data", "functional_pure", {"input_dtype"}),
         ("_log_softmax_backward_data", "functional_pure", {"input_dtype"}),
         ("slice_backward", "functional_pure", set()),
         ("where.self", "functional_pure", set()),
@@ -2702,6 +2710,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "full": "full",
                 "index_copy_": "index_copy_",
                 "nll_loss_backward": "nll_loss_backward",
+                "_softmax": "softmax",
+                "_softmax_backward_data": "softmax_backward",
                 "_log_softmax_backward_data": "log_softmax_backward",
                 "slice_backward": "slice_backward",
                 "where.self": "where_self",

@@ -122,6 +122,48 @@ def test_mean_empty_input(shape):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("dim", [1, -1])
+@pytest.mark.parametrize(
+    "dtype,rtol,atol", [(torch.float32, 1e-5, 1e-6), (torch.float16, 1e-3, 1e-3)]
+)
+def test_softmax_values_and_gradients_on_strided_views(dim, dtype, rtol, atol):
+    def strided_view(tensor, device):
+        storage = tensor.permute(0, 3, 1, 2).contiguous()
+        logical = storage.permute(0, 2, 3, 1)
+        return storage.to(device).as_strided(logical.shape, logical.stride())
+
+    generator = torch.Generator(device="cpu").manual_seed(771)
+    source = torch.randn((2, 5, 5, 4), dtype=dtype, generator=generator)
+    weights = torch.arange(source.numel(), dtype=torch.float32).reshape(source.shape)
+    weights = (weights / source.numel()).to(dtype)
+    host = strided_view(source, "cpu").requires_grad_()
+    data = strided_view(source, DEVICE).requires_grad_()
+    host_weights = strided_view(weights, "cpu")
+    device_weights = strided_view(weights, DEVICE)
+    assert data.stride() == (100, 5, 1, 25)
+    assert device_weights.stride() == host_weights.stride()
+
+    expected = torch.softmax(host, dim=dim)
+    actual = torch.softmax(data, dim=dim)
+    assert actual.device == DEVICE
+    assert actual.stride() == expected.stride()
+    torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+
+    reference_grad = torch.autograd.grad(expected, host, host_weights)[0]
+    grad = torch.autograd.grad(actual, data, device_weights)[0]
+    assert grad.device == DEVICE
+    torch.testing.assert_close(grad.cpu(), reference_grad, rtol=rtol, atol=atol)
+
+    saved = strided_view(expected.detach(), DEVICE)
+    assert not saved.is_contiguous()
+    direct_grad = torch.ops.aten._softmax_backward_data.default(
+        device_weights, saved, dim, source.dtype
+    )
+    assert direct_grad.device == DEVICE
+    torch.testing.assert_close(direct_grad.cpu(), reference_grad, rtol=rtol, atol=atol)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("inplace", [False, True])
 def test_scatter_add_expanded_index(inplace):
     rows, columns = 16, 12
