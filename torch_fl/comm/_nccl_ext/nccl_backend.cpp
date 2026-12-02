@@ -41,6 +41,20 @@
 
 namespace {
 
+class FlagOSProcessGroupNCCL final : public c10d::ProcessGroupNCCL {
+ public:
+  using ProcessGroupNCCL::ProcessGroupNCCL;
+
+  void eagerConnectSingleDevice(at::Device device) override {
+    // c10d passes the registered FlagOS device before any collective can
+    // apply the tensor view conversion. NCCL expects that index as CUDA.
+    if (device.is_privateuseone()) {
+      device = at::Device(at::kCUDA, device.index());
+    }
+    ProcessGroupNCCL::eagerConnectSingleDevice(device);
+  }
+};
+
 // Build a ProcessGroupNCCL and up-cast to the Backend base so Python sees the
 // already-bound c10d.Backend interface.
 c10::intrusive_ptr<c10d::Backend> make_nccl_backend(
@@ -53,7 +67,7 @@ c10::intrusive_ptr<c10d::Backend> make_nccl_backend(
   if (timeout_ms > 0) {
     opts->timeout = std::chrono::milliseconds(timeout_ms);
   }
-  auto pg = c10::make_intrusive<c10d::ProcessGroupNCCL>(
+  auto pg = c10::make_intrusive<FlagOSProcessGroupNCCL>(
       std::move(store), static_cast<int>(rank), static_cast<int>(size),
       std::move(opts));
   return pg;
