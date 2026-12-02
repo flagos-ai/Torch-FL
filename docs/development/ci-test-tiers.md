@@ -72,9 +72,11 @@ by default. Hygon uses an audited schedule when the runner verifies eight
 distinct devices and the configured groups match the plan. Startup contracts
 that need the device topology keep full visibility. The first regression
 groups use separate masks with up to two devices per worker. The two FlagGems
-groups then shard their single-device files across all eight devices and run
-files that require multiple devices with full visibility. The SDPA route
-checks and its independent off-switch case run on separate devices.
+groups then run together on disjoint masks when eight FlagGems workers are
+configured. The main operator group uses three devices and the Python
+override group uses five. The SDPA route checks and its independent off-switch
+case run on separate devices. The multinomial case retains visibility of
+the main group's assigned devices so it can exercise the second device.
 
 Once wheel preflight, the isolated install, installed-package preflight and
 the wheel record complete, the common, eager and native host regression groups

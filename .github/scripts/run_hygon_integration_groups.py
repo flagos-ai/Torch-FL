@@ -14,7 +14,6 @@ from run_hygon_flaggems_shards import COMMON_PARTITIONS, verified_devices
 
 # Keep logical indices and peer topology visible for the multi-device contracts.
 STARTUP = ("environment", "autoload_contract", "multi_device_contracts")
-FLAGGEMS = ("flaggems_ops", "flaggems_python_override")
 BUILD = "native_host_build"
 
 # These groups share a worker only when they can reuse its device and caches.
@@ -36,13 +35,21 @@ ORDINARY = (
         ),
     ),
 )
+# SDPA is the longest main-ops shard. Three devices let it run separately
+# from the off-switch and other tests while the override group uses five.
+FLAGGEMS = (
+    ((0, 1, 2), ("flaggems_ops",)),
+    ((3, 4, 5, 6, 7), ("flaggems_python_override",)),
+)
 NATIVE = (
     ((0, 1, 2, 3, 4), ("common_regression",)),
     ((5, 6), ("native_source_hosts_hygon",)),
     ((7,), ("eager_ops_regression",)),
 )
-GROUP_IDS = set((*STARTUP, *FLAGGEMS, BUILD))
-GROUP_IDS.update(group for _, groups in (*ORDINARY, *NATIVE) for group in groups)
+GROUP_IDS = {*STARTUP, BUILD}
+GROUP_IDS.update(
+    group for _, groups in (*ORDINARY, *FLAGGEMS, *NATIVE) for group in groups
+)
 
 
 def run_hygon_groups(records, environment, workdir, run_group):
@@ -59,7 +66,10 @@ def run_hygon_groups(records, environment, workdir, run_group):
     ):
         return False
 
+    concurrent_flaggems = environment.get("FLAGCICD_HYGON_FLAGGEMS_WORKERS") == "8"
     partitions = {slots for slots, _ in (*ORDINARY, *NATIVE)}
+    if concurrent_flaggems:
+        partitions.update(slots for slots, _ in FLAGGEMS)
     partitions.update(COMMON_PARTITIONS)
     devices = verified_devices(environment, 8, partitions=partitions)
     if len(devices) != 8:
@@ -130,8 +140,11 @@ def run_hygon_groups(records, environment, workdir, run_group):
             for group in STARTUP:
                 run_group(positions[group], cancel)
             run_parallel("ordinary", ORDINARY)
-            for group in FLAGGEMS:
-                run_group(positions[group], cancel)
+            if concurrent_flaggems:
+                run_parallel("flaggems", FLAGGEMS)
+            else:
+                for _, (group,) in FLAGGEMS:
+                    run_group(positions[group], cancel)
             if wheel is not None:
                 wheel.result()
             run_parallel("native", NATIVE)

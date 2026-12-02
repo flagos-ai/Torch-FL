@@ -603,7 +603,10 @@ def main():
             launcher = (
                 Path(__file__).with_name("run_hygon_flaggems_shards.py").resolve()
             )
-            command = f"{shlex.join([sys.executable, str(launcher)])} {command}"
+            launcher_command = [sys.executable, str(launcher)]
+            if flaggems_shards and mask:
+                launcher_command.append("--use-allocated-devices")
+            command = f"{shlex.join(launcher_command)} {command}"
         try:
             returncode, output = run_command(
                 command, test_environment, group_workdir or workdir, cancel

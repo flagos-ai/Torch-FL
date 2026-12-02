@@ -17,7 +17,7 @@ from pathlib import Path
 from merge_pytest_reports import read_pytest_session, validate_pytest_session
 
 
-# This file's FlagGems selection includes multinomial on flagos:1.
+# Keep the parent mask for the file that includes multinomial on flagos:1.
 FULL_VISIBILITY_FILES = {"tests/integration/ops/test_rng_dispatch.py"}
 COMMON_PARTITIONS = ((0, 1), (2,), (3, 4))
 SDPA_FILE = "tests/integration/ops/test_dcu_flaggems_sdpa.py"
@@ -75,11 +75,11 @@ def verified_devices(environment, limit, *, partitions=()):
 def tests_by_device(selections, devices):
     assignments = {device: [] for device in devices[: len(selections)]}
     loads = dict.fromkeys(assignments, 0)
-    # Each SDPA check can take several minutes. Most dispatch files take about
-    # 30 seconds and NLL loss takes about one minute.
+    # One unit is about 30 seconds. Main measured nine minutes for the SDPA
+    # route, two and a half for its off-switch and one for the NLL loss file.
     heavier_tests = {
-        SDPA_FILE: 14,
-        SDPA_OFF_SWITCH: 14,
+        SDPA_FILE: 18,
+        SDPA_OFF_SWITCH: 5,
         "tests/integration/ops/test_nll_loss_dispatch.py": 2,
     }
     weights = {name: heavier_tests.get(name, 1) for name in selections}
@@ -234,25 +234,32 @@ def run_shards(command, directory, environment, devices):
         return 0 if passed else 1
 
 
+def allocated_devices(environment):
+    mask = environment.get("HIP_VISIBLE_DEVICES", "").split(",")
+    if not all(value.isascii() and value.isdecimal() for value in mask):
+        raise SystemExit("Invalid Hygon integration device allocation")
+    devices = [int(value) for value in mask]
+    if len(set(devices)) != len(devices):
+        raise SystemExit("Duplicate Hygon integration device allocation")
+    return devices
+
+
 def main(command):
     if command == ["--hip-bus-ids"]:
         print(json.dumps(hip_bus_ids()))
         return 0
     environment = os.environ.copy()
     report_directory = environment.get("FLAGCICD_REPORT_DIR")
+    use_allocated = command[:1] == ["--use-allocated-devices"]
+    if use_allocated:
+        command = command[1:]
     if command[:4] == ["python", "-m", "pytest", "tests/integration/common"]:
-        mask = environment.get("HIP_VISIBLE_DEVICES", "").split(",")
-        if (
-            len(set(mask)) != 5
-            or len(mask) != 5
-            or not all(i.isdecimal() for i in mask)
-        ):
+        devices = allocated_devices(environment)
+        if len(devices) != 5:
             raise SystemExit("Hygon common shards require five assigned devices")
         if not report_directory:
             raise SystemExit("Hygon common shards require pytest reporting")
-        return run_shards(
-            command, Path(report_directory), environment, list(map(int, mask))
-        )
+        return run_shards(command, Path(report_directory), environment, devices)
     if command[:4] != ["python", "-m", "pytest", "tests/integration/ops/"]:
         raise SystemExit(
             "Hygon FlagGems sharding expects one pytest ops directory sweep"
@@ -260,6 +267,15 @@ def main(command):
     limit = int(environment["FLAGCICD_HYGON_FLAGGEMS_WORKERS"])
     if not 2 <= limit <= 8:
         raise SystemExit("Hygon FlagGems sharding supports two to eight workers")
+    if use_allocated:
+        # The scheduler verified the parent mask and every individual device.
+        devices = allocated_devices(environment)
+        if not report_directory or not 2 <= len(devices) <= limit:
+            raise SystemExit(
+                "Hygon FlagGems shards require a valid device allocation and pytest reporting"
+            )
+        return run_shards(command, Path(report_directory), environment, devices)
+
     devices = verified_devices(environment, limit) if report_directory else []
     if len(devices) < 2:
         print(
