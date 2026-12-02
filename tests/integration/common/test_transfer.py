@@ -81,8 +81,10 @@ def test_non_contiguous_source_round_trip():
 
 
 def _check_to_bool_copy(cpu):
-    cpu_view = cpu.t()
-    value = cpu.to(DEVICE).t()
+    storage = torch.cat((torch.zeros_like(cpu[:1]), cpu), dim=0)
+    cpu_view = storage[1:].t()
+    value = storage.to(DEVICE)[1:].t()
+    assert value.storage_offset() == cpu_view.storage_offset()
     converted = value.to(torch.bool)
     expected = cpu_view.to(torch.bool)
     assert converted.device == value.device
