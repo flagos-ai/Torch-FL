@@ -143,6 +143,7 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
+          path: wheelhouse-control
           sparse-checkout: .github/scripts/receive_cpu_torch.py
           sparse-checkout-cone-mode: false
 
@@ -158,7 +159,7 @@ jobs:
           WHEELHOUSE_PATH: ${{ steps.wheelhouse.outputs.path }}
         run: |
           set -euo pipefail
-          python3.11 -I .github/scripts/receive_cpu_torch.py \
+          python3.11 -I wheelhouse-control/.github/scripts/receive_cpu_torch.py \
             --directory "$WHEELHOUSE_PATH" --repository "$GITHUB_REPOSITORY" \
             --artifact-id "$ARTIFACT_ID" --run-id "$GITHUB_RUN_ID" \
             --name "$ARTIFACT_NAME" --sha256 "$ARTIFACT_DIGEST"

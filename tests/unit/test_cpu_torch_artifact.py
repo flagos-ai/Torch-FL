@@ -518,11 +518,16 @@ def test_only_ascend_prefetches_and_other_hardware_lanes_still_run(workflow, job
         i for i, step in enumerate(steps) if step.get("id") == "receive-wheelhouse"
     )
     assert consumer["permissions"]["actions"] == "read"
-    assert "python3.11 -I .github/scripts/receive_cpu_torch.py" in steps[receive]["run"]
     assert steps[receive]["timeout-minutes"] == 45
     checkout = steps[receive - 1]
     assert checkout["with"]["ref"] == "${{ github.workflow_sha }}"
     assert checkout["with"]["persist-credentials"] is False
+    control = checkout["with"]["path"]
+    assert control == "wheelhouse-control"
+    assert (
+        f"python3.11 -I {control}/.github/scripts/receive_cpu_torch.py"
+        in steps[receive]["run"]
+    )
     assert all("inputs.checkout_ref" not in str(step) for step in steps[:receive])
     assert [
         i
@@ -539,7 +544,14 @@ def test_only_ascend_prefetches_and_other_hardware_lanes_still_run(workflow, job
         for i, step in enumerate(steps)
         if step.get("name") == "Require completed published-wheel download"
     )
-    assert receive < guard < setup
+    source = next(
+        i
+        for i, step in enumerate(steps)
+        if step.get("name") == "Checkout resolved Torch-FL source"
+    )
+    assert receive < guard < source < setup
+    assert "path" not in steps[source]["with"]
+    assert "sparse-checkout" not in steps[source]["with"]
     assert steps[guard]["if"] == (
         f"{steps[receive]['if']} && steps.receive-wheelhouse.outputs.download-path == ''"
     )
