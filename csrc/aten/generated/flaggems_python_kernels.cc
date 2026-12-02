@@ -5039,7 +5039,7 @@ at::Tensor TraceKernelPython(const at::Tensor & self) {
 
 static TypedSourceSlot TransposeIntFnSource("aten::transpose.int", "flag_gems.transpose", "a691b511b3e6d9f9bc96631cd111e1473c3e822396c2a765a4fc013ee9c6d56d", "{\"abi\": \"a691b511b3e6d9f9bc96631cd111e1473c3e822396c2a765a4fc013ee9c6d56d\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"int64_t\"}], \"host\": \"flag_gems.transpose\", \"op\": \"aten::transpose.int\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor TransposeIntKernelPython(const at::Tensor & self, int64_t dim0, int64_t dim1) {
-#if defined(USE_DCU)
+#if defined(USE_DCU) || defined(USE_MACA)
   return at::native::flagos::transpose_int(self, dim0, dim1);
 #endif
   auto result = TransposeIntFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.transpose", {self, dim0, dim1}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim0), static_cast<const int64_t&>(dim1));
