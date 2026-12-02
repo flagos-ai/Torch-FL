@@ -863,6 +863,8 @@ at::Tensor AminKernelPython(const at::Tensor & self, at::IntArrayRef dim, bool k
 
 static TypedSourceSlot AminmaxFnSource("aten::aminmax", "flag_gems.aminmax", "0c6d53ba8c586ffda5206ca8fe9be6b53da0b329c4befea3c9e7a9e414791bea", "{\"abi\": \"0c6d53ba8c586ffda5206ca8fe9be6b53da0b329c4befea3c9e7a9e414791bea\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<int64_t>\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.aminmax\", \"op\": \"aten::aminmax\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor> AminmaxKernelPython(const at::Tensor & self, ::std::optional<int64_t> dim, bool keepdim) {
+  TORCH_CHECK(dim.has_value() || self.numel() != 0,
+              "aminmax(): cannot compute aminmax over an empty dimension as the operation has no identity.");
   auto result = AminmaxFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems.aminmax", {self, dim, keepdim}, 2); }, static_cast<const at::Tensor&>(self), static_cast<const ::std::optional<int64_t>&>(dim), static_cast<const bool&>(keepdim));
   UnboxToFlagos(result[0]);
   UnboxToFlagos(result[1]);
