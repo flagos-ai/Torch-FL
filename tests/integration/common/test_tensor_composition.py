@@ -8,6 +8,16 @@ import torch_fl  # noqa: F401
 
 
 @pytest.mark.anyplatform
+def test_reciprocal_preserves_float32_values():
+    host = torch.linspace(0.1, 3.1, 257, dtype=torch.float32)
+    source = host.to("flagos:0")
+    actual = source.reciprocal()
+    assert actual.device == source.device
+    assert actual.dtype == host.dtype
+    torch.testing.assert_close(actual.cpu(), host.reciprocal(), rtol=2e-7, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_concat_strided_tensors(dtype):
     host = torch.arange(24, dtype=dtype).reshape(4, 6)

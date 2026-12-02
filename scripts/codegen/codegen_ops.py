@@ -1358,6 +1358,29 @@ def gen_flaggems_python_kernel(
                 f"  return at::native::flagos::{target}({', '.join(n for _, n in args)});\n"
                 "#endif\n"
             )
+        if op in ("reciprocal", "reciprocal_"):
+            prelude += (
+                "#if defined(USE_DCU)\n  if (self.scalar_type() == at::kDouble) {\n"
+            )
+            if op == "reciprocal":
+                prelude += (
+                    "    if (self.numel() == 0) return at::empty(self.sizes(), self.options());\n"
+                    "    auto out = at::empty_strided(self.sizes(),\n"
+                    "        at::infer_dense_strides(self.sizes(), self.strides()), self.options());\n"
+                )
+            else:
+                prelude += (
+                    "    at::assert_no_internal_overlap(self);\n"
+                    "    if (self.numel() == 0) return self;\n"
+                    "    auto& out = self;\n"
+                )
+            prelude += (
+                "    // The pinned reciprocal narrows to FP32. Two Double tensor loads avoid that cast.\n"
+                "    const auto one = at::ones({}, self.options());\n"
+                "    return DivOutKernelPython(one, self, out);\n"
+                "  }\n"
+                "#endif\n"
+            )
         if op in ("mm", "mm.out", "bmm", "bmm.out"):
             out_arg = ", &out" if op.endswith(".out") else ""
             returned = "out" if out_arg else "result"
@@ -2580,8 +2603,15 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         refreshed = refreshed.replace(
             '#include "ops.h"', '#include "ops.h"\n' + include, 1
         )
-    for header in ('#include "../strided_ops.h"', '#include "../copy_ops.h"'):
-        if header not in refreshed:
+    for header in (
+        '#include "../strided_ops.h"',
+        '#include "../copy_ops.h"',
+        "#include <ATen/MemoryOverlap.h>",
+        "#include <ATen/ops/empty.h>",
+        "#include <ATen/ops/empty_strided.h>",
+        "#include <ATen/ops/ones.h>",
+    ):
+        if header not in refreshed.split("namespace at::native::flagos", 1)[0]:
             refreshed = refreshed.replace(
                 '#include "ops.h"', '#include "ops.h"\n' + header, 1
             )
@@ -2643,6 +2673,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("pow.Scalar", "functional_pure", set()),
         ("pow.Tensor_Scalar", "functional_pure", set()),
         ("reciprocal", "functional_pure", set()),
+        ("reciprocal_", "inplace", set()),
         ("rsqrt", "functional_pure", set()),
         ("silu", "functional_pure", set()),
         ("sqrt", "functional_pure", set()),
@@ -2696,6 +2727,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "pow.Scalar": "pow_scalar",
                 "pow.Tensor_Scalar": "pow_tensor_scalar",
                 "reciprocal": "reciprocal",
+                "reciprocal_": "reciprocal_",
                 "rsqrt": "rsqrt",
                 "silu": "silu",
                 "sqrt": "sqrt",
@@ -3534,7 +3566,11 @@ def main():
         "",
         '#include "ops.h"',
         "#include <ATen/ExpandUtils.h>",
+        "#include <ATen/MemoryOverlap.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
+        "#include <ATen/ops/empty.h>",
+        "#include <ATen/ops/empty_strided.h>",
+        "#include <ATen/ops/ones.h>",
         '#include "../device_boxing.h"',
         '#include "../backends/flagos/python_op_caller.h"',
         '#include "../backends/flagos/typed_source_host.h"',
