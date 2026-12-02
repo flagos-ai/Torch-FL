@@ -156,6 +156,15 @@ def bind_parameters(record, public):
     return bound
 
 
+def typed_signature(record, symbol):
+    arguments = [f"{record['result_type']}& output"]
+    arguments.extend(
+        f"const {argument['type']}& a{i}"
+        for i, argument in enumerate(record["arguments"])
+    )
+    return f"bool {symbol}({', '.join(arguments)})"
+
+
 def emit_entries(catalog, groups, selections=(), *, tensor_ranks=None):
     """Generate schema-specific callbacks; unsupported conversions stay visible."""
     tensor_ranks = tensor_ranks or {}
@@ -173,17 +182,7 @@ def emit_entries(catalog, groups, selections=(), *, tensor_ranks=None):
             (entry, row) for row in alternatives for entry in groups.get(row["id"], [])
         ] + [(entry, None) for entry in group]
         symbol = "TypedEntry" + str(len(records))
-        lines = [
-            "bool "
-            + symbol
-            + "("
-            + record["result_type"]
-            + "& output"
-            + "".join(
-                f", const {a['type']}& a{i}" for i, a in enumerate(record["arguments"])
-            )
-            + ") {"
-        ]
+        lines = [typed_signature(record, symbol) + " {"]
         accepted = []
         selected = []
         for entry, selection in candidates:

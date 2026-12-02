@@ -18,7 +18,8 @@ from .frontend import Frontend
 from .ir import emit, HEADER
 from .hooks import compile_hook
 from .coverage import discover_variants, write_coverage
-from .entries import emit_entries, HEADER as TYPED_HEADER
+from .entries import emit_entries, typed_signature, HEADER as TYPED_HEADER
+from .shards import Callback, ShardedBuildExt, write_sources
 
 
 class Recorder:
@@ -184,7 +185,7 @@ inline c10::IValue SourceValue(c10::IValue value) {
 """
 
 
-def build(directory, hosts, names, *, source_root, build_temp, emit_only=False):
+def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, jobs=1):
     from setuptools import Extension, Distribution
     from torch_fl import _build_config
 
@@ -264,7 +265,7 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False):
         "descriptor(Tensor base, int[] shape, int[] strides, int[] block_shape, str padding) -> Any",
         alias_analysis="CONSERVATIVE",
     )
-    declarations = []
+    graphs = {}
     successful = []
     failed = []
     sample = None
@@ -347,7 +348,7 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False):
                     metadata_sources[dependency] = hashlib.sha256(
                         Path(dependency_path).read_bytes()
                     ).hexdigest()
-            declarations.append("namespace " + namespace + " {\n" + code + "\n}")
+            graphs[namespace] = "namespace " + namespace + " {\n" + code + "\n}"
             successful.append(
                 {"name": name, "signature": signature, "namespace": namespace}
             )
@@ -387,7 +388,7 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False):
     )
     if not successful:
         raise RuntimeError("no native roots compiled")
-    native_code = []
+    callbacks = []
     callback_bindings = []
     for number, (name, group) in enumerate(native_groups.items()):
         if name in selected_names:
@@ -399,12 +400,11 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False):
         public = group[0][1]
         names = [p["name"] for p in public]
         positional = sum(not p["keyword"] for p in public)
-        lines = [
-            "bool "
-            + callback
-            + "(c10::ArrayRef<c10::IValue> args,c10::ArrayRef<SourceKwarg> kwargs,at::Tensor& output) {",
-            f"if(args.size()>{positional})return false;",
-        ]
+        signature = (
+            f"bool {callback}(c10::ArrayRef<c10::IValue> args,"
+            "c10::ArrayRef<SourceKwarg> kwargs,at::Tensor& output)"
+        )
+        lines = [signature + " {", f"if(args.size()>{positional})return false;"]
         for i, p in enumerate(public):
             value = p["default"]
             initial = (
@@ -479,7 +479,9 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False):
                 + ");return true;}"
             )
         lines.append("return false; }")
-        native_code.append("\n".join(lines))
+        callbacks.append(
+            Callback(signature, "\n".join(lines), tuple(entry[0] for entry in group))
+        )
         callback_bindings.append(
             "callbacks["
             + json.dumps(name)
@@ -490,7 +492,6 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False):
     typed_code, typed_entries, typed_rejected = emit_entries(
         catalog, native_groups, selections, tensor_ranks=tensor_ranks
     )
-    native_code.extend(typed_code)
     init = sample[sample.index("PYBIND11_MODULE(") :].replace(
         "source_host_ir,", "_source_hosts,"
     )
@@ -540,18 +541,38 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False):
         )
         + '\nmodule.attr("typed_callbacks")=typed_callbacks;\n}\n'
     )
-    path = build_temp / "source_hosts.cpp"
-    path.write_text(
-        HEADER
-        + "\n"
-        + NATIVE_HEADER
-        + "\n"
-        + TYPED_HEADER
-        + "\n"
-        + "\n".join(hook_declarations + declarations + native_code)
-        + "\n"
-        + init
-    )
+    header = "\n".join((HEADER, NATIVE_HEADER, TYPED_HEADER)) + "\n"
+    # The parallel build is measured on Hygon. Leave other build cohorts on
+    # their existing compiler schedule until measured there.
+    workers = min(3, jobs) if _build_config.ACCELERATOR == "hygon" else 1
+    if workers > 1 and not emit_only:
+        counters = [f"SourceVariantHits_{selection['id']}" for selection in selections]
+        callbacks.extend(
+            Callback(
+                typed_signature(entry, entry["symbol"]), code, tuple(entry["variants"])
+            )
+            for entry, code in zip(
+                typed_entries, typed_code[len(counters) :], strict=True
+            )
+        )
+        sources = write_sources(
+            build_temp, header, hook_declarations, counters, graphs, callbacks, init
+        )
+    else:
+        path = build_temp / "source_hosts.cpp"
+        path.write_text(
+            header
+            + "\n".join(
+                [
+                    *hook_declarations,
+                    *graphs.values(),
+                    *(callback.source for callback in callbacks),
+                    *typed_code,
+                    init,
+                ]
+            )
+        )
+        sources = [path]
     if emit_only:
         return {
             "compiled": primary_successful,
@@ -566,7 +587,7 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False):
     native_dir = source_root / "csrc/native_host"
     extension = Extension(
         "_source_hosts",
-        [str(path)],
+        [str(path) for path in sources],
         include_dirs=[
             str(torch_dir / "include"),
             str(torch_dir / "include/torch/csrc/api/include"),
@@ -589,12 +610,18 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False):
             f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}",
         ],
     )
-    distribution = Distribution(
-        {"name": "source-host-bundle-probe", "ext_modules": [extension]}
-    )
+    distribution_options = {
+        "name": "source-host-bundle-probe",
+        "ext_modules": [extension],
+    }
+    if workers > 1:
+        distribution_options["cmdclass"] = {"build_ext": ShardedBuildExt}
+    distribution = Distribution(distribution_options)
     command = distribution.get_command_obj("build_ext")
     command.build_lib = str(directory)
     command.build_temp = str(build_temp / "objects")
+    if workers > 1:
+        command.source_workers = workers
     command.ensure_finalized()
     command.run()
     expected = Path(command.get_ext_fullpath(extension.name)).resolve()
@@ -610,6 +637,9 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False):
         complete=True,
         artifact_built=True,
     )
+    source_digest = hashlib.sha256()
+    for source in sources:
+        source_digest.update(source.read_bytes())
     manifest = {
         "source_abi": 2,
         "typed_entry_abi": 1,
@@ -628,7 +658,7 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False):
         "compiled": primary_successful,
         "fallback": primary_failed,
         "coverage": coverage["summary"],
-        "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "source_sha256": source_digest.hexdigest(),
         "abi": 2,
     }
     artifacts = {

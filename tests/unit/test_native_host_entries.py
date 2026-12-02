@@ -3,6 +3,7 @@
 
 """Schema binding and admission checks need no Torch or accelerator import."""
 
+import ctypes
 import importlib.util
 from pathlib import Path
 import shutil
@@ -268,6 +269,70 @@ def test_multi_output_callback_keeps_order_and_owns_return_handles():
     assert "std::vector<at::Tensor>& output, const at::Tensor& a0" in code[0]
     assert "IValue" not in code[0]
     assert code[0].index("if(") < code[0].index("Host0::Forward")
+
+
+def test_sharded_callbacks_link_to_the_same_state(tmp_path):
+    if shutil.which("c++") is None:
+        pytest.skip("C++ compiler is unavailable")
+    from setuptools import Distribution, Extension
+
+    shards = load("torch_fl/native_host/compiler/shards.py", "typed_host_shards")
+    graphs = {
+        str(index): f"int host_{index}() {{ return {index}; }}" for index in range(1, 6)
+    }
+    callbacks = [
+        shards.Callback(
+            "int first()",
+            "int first() { ++hits; return host_1() + host_2(); }",
+            ("1", "2"),
+        ),
+        shards.Callback(
+            "int second()",
+            "int second() { ++hits; return host_2() + host_3(); }",
+            ("2", "3"),
+        ),
+        shards.Callback(
+            "int third()",
+            "int third() { ++hits; return host_4() + host_5(); }",
+            ("4", "5"),
+        ),
+    ]
+    sources = shards.write_sources(
+        tmp_path,
+        "#include <atomic>\n#include <cstdint>\n",
+        [],
+        ["hits"],
+        graphs,
+        callbacks,
+        'extern "C" int run_callbacks() {\n'
+        "  int result = first() + second() + third();\n"
+        "  return result + hits.load();\n"
+        "}\n",
+    )
+    (first_shard,) = [
+        text
+        for text in map(Path.read_text, sources[:-1])
+        if callbacks[0].source in text
+    ]
+    assert callbacks[1].source in first_shard
+    assert all(graphs[name] in first_shard for name in ("1", "2", "3"))
+    assert callbacks[2].source not in first_shard
+
+    distribution = Distribution(
+        {
+            "ext_modules": [Extension("_shard_probe", list(map(str, sources)))],
+            "cmdclass": {"build_ext": shards.ShardedBuildExt},
+        }
+    )
+    build = distribution.get_command_obj("build_ext")
+    build.build_lib = str(tmp_path)
+    build.build_temp = str(tmp_path / "objects")
+    build.source_workers = 2
+    build.ensure_finalized()
+    build.run()
+    module = ctypes.CDLL(build.get_ext_fullpath("_shard_probe"))
+    assert module.run_callbacks() == 20
+    assert module.run_callbacks() == 23
 
 
 def test_return_mismatch_and_missing_host_are_reported():
