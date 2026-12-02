@@ -1520,9 +1520,22 @@ def gen_flaggems_python_kernel(
                 if scalar
                 else "value.view(at::kLong)"
             )
+            source = (
+                "at::scalar_tensor(value, at::device(at::kCPU).dtype(at::kDouble))"
+                if scalar
+                else "value.is_alias_of(self) ? value.clone() : value"
+            )
             prelude += (
                 "#if defined(USE_DCU)\n"
                 f"  if (self.scalar_type() == at::kDouble && {condition}) {{\n"
+                "#if defined(FLAGOS_NATIVE_HOSTS)\n"
+                "    // The typed fill host requires a dense output. The native copy\n"
+                "    // broadcasts a device scalar into a strided destination.\n"
+                "    if (self.numel() != 0 && !self.is_non_overlapping_and_dense()) {\n"
+                f"      auto source = {source};\n"
+                "      return self.copy_(source.to(self.device()));\n"
+                "    }\n"
+                "#endif\n"
                 "    auto int_view = self.view(at::kLong);\n"
                 f"    {kn}(int_view, {bits});\n"
                 "    return self;\n"

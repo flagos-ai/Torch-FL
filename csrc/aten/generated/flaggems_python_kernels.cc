@@ -2009,6 +2009,14 @@ static TypedSourceSlot FillInplaceScalarFnSource("aten::fill_.Scalar", "flag_gem
 at::Tensor & FillInplaceScalarKernelPython(at::Tensor & self, const at::Scalar & value) {
 #if defined(USE_DCU)
   if (self.scalar_type() == at::kDouble && value.isFloatingPoint()) {
+#if defined(FLAGOS_NATIVE_HOSTS)
+    // The typed fill host requires a dense output. The native copy
+    // broadcasts a device scalar into a strided destination.
+    if (self.numel() != 0 && !self.is_non_overlapping_and_dense()) {
+      auto source = at::scalar_tensor(value, at::device(at::kCPU).dtype(at::kDouble));
+      return self.copy_(source.to(self.device()));
+    }
+#endif
     auto int_view = self.view(at::kLong);
     FillInplaceScalarKernelPython(int_view, at::Scalar(c10::bit_cast<int64_t>(value.toDouble())));
     return self;
@@ -2023,6 +2031,14 @@ static TypedSourceSlot FillInplaceTensorFnSource("aten::fill_.Tensor", "flag_gem
 at::Tensor & FillInplaceTensorKernelPython(at::Tensor & self, const at::Tensor & value) {
 #if defined(USE_DCU)
   if (self.scalar_type() == at::kDouble && value.dim() == 0 && value.scalar_type() == at::kDouble) {
+#if defined(FLAGOS_NATIVE_HOSTS)
+    // The typed fill host requires a dense output. The native copy
+    // broadcasts a device scalar into a strided destination.
+    if (self.numel() != 0 && !self.is_non_overlapping_and_dense()) {
+      auto source = value.is_alias_of(self) ? value.clone() : value;
+      return self.copy_(source.to(self.device()));
+    }
+#endif
     auto int_view = self.view(at::kLong);
     FillInplaceTensorKernelPython(int_view, value.view(at::kLong));
     return self;
