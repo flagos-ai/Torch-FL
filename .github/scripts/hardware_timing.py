@@ -115,6 +115,7 @@ def hardware_timings(jobs, *, children=(), now=None):
     for lane, job in sorted(latest.items()):
         created = timestamp(job.get("created_at"))
         completed = timestamp(job.get("completed_at"))
+        assigned = bool(job.get("runner_id") or job.get("runner_name"))
         setup = integration_start = integration_end = None
         phases = dict.fromkeys(PHASES)
         for step in job.get("steps") or ():
@@ -125,9 +126,7 @@ def hardware_timings(jobs, *, children=(), now=None):
                 timestamp(step.get("started_at")),
                 timestamp(step.get("completed_at")),
             )
-            if name == "Set up job" and (
-                job.get("runner_id") or job.get("runner_name")
-            ):
+            if name == "Set up job" and assigned:
                 setup = start
             phase = phase_for_step(name)
             span = seconds(start, end)
@@ -141,7 +140,7 @@ def hardware_timings(jobs, *, children=(), now=None):
         )
         state = job.get("conclusion") or job.get("status")
         unassigned = None
-        if setup is None and state in ACTIVE | {"cancelled", "timed_out"}:
+        if not assigned and state in ACTIVE | {"cancelled", "timed_out"}:
             unassigned = seconds(created, completed if state not in ACTIVE else now)
         rows.append(
             {
@@ -149,6 +148,7 @@ def hardware_timings(jobs, *, children=(), now=None):
                 "job_id": job["id"],
                 "attempt": job["run_attempt"],
                 "state": state if state in ACTIVE | CONCLUSIONS else "unknown",
+                "runner_assigned": assigned,
                 "queue_seconds": seconds(created, setup),
                 "unassigned_seconds": unassigned,
                 "execution_seconds": seconds(setup, completed),
@@ -179,6 +179,12 @@ def markdown(rows):
         wait = duration(row["queue_seconds"])
         if row["unassigned_seconds"] is not None:
             wait = duration(row["unassigned_seconds"]) + " unassigned"
+        elif (
+            row["runner_assigned"]
+            and row["queue_seconds"] is None
+            and row["state"] in ACTIVE
+        ):
+            wait = "Assigned, setup pending"
         execution = duration(row["execution_seconds"])
         if row["running_seconds"] is not None:
             execution = duration(row["running_seconds"]) + " so far"

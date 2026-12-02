@@ -53,15 +53,20 @@ def test_pending_and_cancelled_jobs_do_not_claim_runner_time():
     skipped = job(
         "metax", status="completed", conclusion="skipped", completed_at=time_at(0)
     )
+    assigned = job("nvidia", runner_id=43, status="in_progress")
     rows = TIMING.hardware_timings(
-        [queued, cancelled, skipped], now=TIMING.timestamp(time_at(40))
+        [queued, cancelled, skipped, assigned], now=TIMING.timestamp(time_at(40))
     )
-    assert [row["unassigned_seconds"] for row in rows] == [2400, 1380, None]
+    assert [row["unassigned_seconds"] for row in rows] == [2400, 1380, None, None]
+    assert [row["runner_assigned"] for row in rows] == [False, False, False, True]
     assert all(
         row["queue_seconds"] is None and row["execution_seconds"] is None
         for row in rows
     )
     assert "40m 00s unassigned | —" in TIMING.markdown(rows)
+    assert "nvidia | 1 | in_progress | Assigned, setup pending | —" in TIMING.markdown(
+        rows
+    )
 
 
 def test_execution_keeps_completed_phases_after_a_timeout():
