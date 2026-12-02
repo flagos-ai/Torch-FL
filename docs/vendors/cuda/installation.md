@@ -8,7 +8,10 @@ CI builds and tests the ordinary FlagGems-primary wheel on A100 runners.
 
 ## CI environment preparation
 
-The lane retains `harbor.baai.ac.cn/flagos-dev/torch-fl:20261021-cuda-dev`.
+The lane uses the digest-pinned NVIDIA CI image in `.github/configs/nvidia.yml`.
+For native-host integration builds, the setup hook checks for `cusolverDn.h`
+and installs the cuSOLVER development package at the image's runtime version
+if the header is missing.
 It uses the [shared CI preparation](../../development/ci-controls.md#runtime-environment-preparation)
 for fresh isolated venvs, compatible Python-package reuse, missing-package
 installation, download-cache recovery and final environment reports.

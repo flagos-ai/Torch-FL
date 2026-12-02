@@ -256,6 +256,38 @@ check_image_requirement() {
   fi
 }
 
+# The native-host integration wheel compiles against the CUDA SDK.
+ensure_cuda_cusolver_headers() {
+  local header="$CUDA_HOME/include/cusolverDn.h"
+  [[ ! -r "$header" ]] || return 0
+
+  local toolkit runtime dev version
+  toolkit="$(readlink -f "$CUDA_HOME")"
+  if [[ ! "$toolkit" =~ /cuda-([0-9]+)\.([0-9]+)$ ]]; then
+    echo "::error::Missing $header; cannot select a cuSOLVER package for $CUDA_HOME" >&2
+    return 1
+  fi
+  runtime="libcusolver-${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
+  dev="libcusolver-dev-${BASH_REMATCH[1]}-${BASH_REMATCH[2]}"
+  if ! version="$(dpkg-query -W -f='${Version}' "$runtime")" || [[ -z "$version" ]]; then
+    echo "::error::Missing $header and the installed version of $runtime" >&2
+    return 1
+  fi
+
+  local -a cuda_apt=(
+    -o Dir::Etc::sourcelist=sources.list.d/cuda-ubuntu2404-x86_64.list
+    -o Dir::Etc::sourceparts=-
+    -o Acquire::Retries=3
+  )
+  echo "Installing $dev=$version for the native-host CUDA build"
+  apt-get "${cuda_apt[@]}" update
+  DEBIAN_FRONTEND=noninteractive apt-get "${cuda_apt[@]}" install -y --no-install-recommends "$dev=$version"
+  if [[ ! -r "$header" ]]; then
+    echo "::error::$dev=$version did not provide $header" >&2
+    return 1
+  fi
+}
+
 IMAGE_VENV_ROOT=/opt/torch-fl-ci-venv
 NVIDIA_REQUIREMENTS="$REPO_ROOT/.github/requirements-nvidia.txt"
 VENV_ROOT="${TORCH_FL_VENV_ROOT:-${RUNNER_TEMP:-$REPO_ROOT/.ci}/torch-fl-cuda-${CI_STAGE}}"
@@ -400,6 +432,9 @@ PY
 export FLAGOS_ACCELERATOR=cuda
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 export CUDA_PATH="${CUDA_PATH:-$CUDA_HOME}"
+if [[ "$CI_STAGE" == integration ]]; then
+  ensure_cuda_cusolver_headers
+fi
 export FLAGGEMS_DIR="$VENDOR_FLAGGEMS_DIR"
 export FLAGTREE_VERSION
 export GEMS_VENDOR="${GEMS_VENDOR:-nvidia}"

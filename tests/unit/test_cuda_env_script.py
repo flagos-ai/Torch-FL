@@ -141,6 +141,75 @@ def test_shared_provisioning_reuses_packages_and_preserves_cache_policy(
     assert f"CACHE=1 VENV={tmp_path}/torch-fl-cuda-{stage}" in done.stdout
 
 
+@pytest.mark.parametrize(
+    "stage,header_state,expect_install,expected_status",
+    [
+        ("build", "missing", False, 0),
+        ("integration", "present", False, 0),
+        ("integration", "installed", True, 0),
+        ("integration", "missing", True, 1),
+    ],
+)
+def test_cuda_native_host_provisions_matching_cusolver_headers(
+    tmp_path, stage, header_state, expect_install, expected_status
+):
+    toolkit = tmp_path / "cuda-13.3"
+    (toolkit / "include").mkdir(parents=True)
+    cuda_home = tmp_path / "cuda"
+    cuda_home.symlink_to(toolkit, target_is_directory=True)
+    header = toolkit / "include/cusolverDn.h"
+    if header_state == "present":
+        header.touch()
+
+    start = SCRIPT.index("ensure_cuda_cusolver_headers()")
+    end = SCRIPT.index("\nIMAGE_VENV_ROOT=", start)
+    setup_start = SCRIPT.index("export CUDA_HOME=")
+    setup_end = SCRIPT.index("\nexport FLAGGEMS_DIR=", setup_start)
+    calls = tmp_path / "calls"
+    done = subprocess.run(
+        [
+            "bash",
+            "-euc",
+            r"""
+dpkg-query() {
+  [[ "$*" == '-W -f=${Version} libcusolver-13-3' ]]
+  echo '12.2.2.18-1'
+}
+
+apt-get() {
+  printf '%s\n' "$*" >> "$CALL_LOG"
+  if [[ "${*: -1}" == libcusolver-dev-13-3=12.2.2.18-1 && "$HEADER_STATE" == installed ]]; then
+    touch "$CUDA_HOME/include/cusolverDn.h"
+  fi
+}
+"""
+            + SCRIPT[start:end]
+            + SCRIPT[setup_start:setup_end],
+        ],
+        env={
+            **os.environ,
+            "CALL_LOG": str(calls),
+            "CUDA_HOME": str(cuda_home),
+            "CI_STAGE": stage,
+            "HEADER_STATE": header_state,
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert done.returncode == expected_status, done.stdout + done.stderr
+    if expect_install:
+        update, install = calls.read_text().splitlines()
+        assert update.endswith(" update")
+        assert install.endswith(
+            " install -y --no-install-recommends libcusolver-dev-13-3=12.2.2.18-1"
+        )
+    else:
+        assert not calls.exists()
+    if expected_status:
+        assert "did not provide" in done.stderr
+
+
 def test_cuda_uses_the_digest_pinned_ci_image_and_enables_isolation_check():
     config = yaml.safe_load((ROOT / ".github/configs/nvidia.yml").read_text())
     assert (
