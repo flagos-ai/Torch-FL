@@ -4,6 +4,10 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <ATen/ops/where.h>
+#include <ATen/ops/full.h>
+#include <ATen/native/Resize.h>
+#include <ATen/MemoryOverlap.h>
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 #include "native_host/backends/nvidia/linalg.h"
@@ -2671,8 +2675,28 @@ at::Tensor & LeInplaceTensorKernelPython(at::Tensor & self, const at::Tensor & o
   return self;
 }
 
+#if defined(USE_DCU)
+at::Tensor& LeakyReluDoubleOut(const at::Tensor& self, const at::Scalar& negative_slope,
+                              at::Tensor& out) {
+  const auto scalar = negative_slope.toDouble();
+  if (self.numel() == 0) return out;
+  // A runtime Python float would narrow at the Triton launch ABI.
+  const auto slope = at::full({}, scalar, self.options());
+  const auto scaled = at::mul(self, slope);
+  // Comparing integer bits with zero also preserves positive FP64 subnormals.
+  const auto positive = self.view(at::kLong).gt(0).logical_and(self.isnan().logical_not());
+  return at::where_out(out, positive, self, scaled);
+}
+#endif
 static TypedSourceSlot LeakyReluFnSource("aten::leaky_relu", "flag_gems.leaky_relu", "164d907b937d968bcdec655c3d928926c409f0c6120c13f3461ff3a560da9ae4", "{\"abi\": \"164d907b937d968bcdec655c3d928926c409f0c6120c13f3461ff3a560da9ae4\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.leaky_relu\", \"op\": \"aten::leaky_relu\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor LeakyReluKernelPython(const at::Tensor & self, const at::Scalar & negative_slope) {
+#if defined(USE_DCU)
+  if (self.scalar_type() == at::kDouble) {
+    auto out = at::empty_strided(self.sizes(),
+        at::infer_dense_strides(self.sizes(), self.strides()), self.options());
+    return LeakyReluDoubleOut(self, negative_slope, out);
+  }
+#endif
   auto result = LeakyReluFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.leaky_relu", {self, negative_slope}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(negative_slope));
   UnboxToFlagos(result);
   return result;
@@ -2680,6 +2704,18 @@ at::Tensor LeakyReluKernelPython(const at::Tensor & self, const at::Scalar & neg
 
 static TypedSourceSlot LeakyReluOutFnSource("aten::leaky_relu.out", "flag_gems.leaky_relu_out", "c15277981a1d0b7fa645cd4184376f0852215b5da4d39ae43a916995fc528779", "{\"abi\": \"c15277981a1d0b7fa645cd4184376f0852215b5da4d39ae43a916995fc528779\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.leaky_relu_out\", \"op\": \"aten::leaky_relu.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & LeakyReluOutKernelPython(const at::Tensor & self, const at::Scalar & negative_slope, at::Tensor & out) {
+#if defined(USE_DCU)
+  if (self.scalar_type() == at::kDouble) {
+    TORCH_CHECK(out.device() == self.device(), "leaky_relu: expected out on ",
+                self.device(), ", but got ", out.device());
+    TORCH_CHECK(out.scalar_type() == at::kDouble, "Found dtype ",
+                out.scalar_type(), " but expected Double");
+    at::assert_no_internal_overlap(out);
+    at::assert_no_partial_overlap(out, self);
+    at::native::resize_output(out, self.sizes());
+    return LeakyReluDoubleOut(self, negative_slope, out);
+  }
+#endif
   auto result = LeakyReluOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.leaky_relu_out", {self, negative_slope}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(negative_slope));
   out.copy_(result);
   return out;

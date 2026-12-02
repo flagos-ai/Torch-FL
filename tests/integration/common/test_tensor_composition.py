@@ -8,6 +8,17 @@ import torch_fl  # noqa: F401
 
 
 @pytest.mark.anyplatform
+def test_leaky_relu_preserves_pointwise_values():
+    host = torch.tensor([[-3.125, -1.25, 0.125], [2.0, 0.0, -0.625]])
+    data = host.to("flagos:0")
+    expected = F.leaky_relu(host, negative_slope=0.2)
+    actual = F.leaky_relu(data, negative_slope=0.2)
+
+    assert actual.device == data.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_concat_strided_tensors(dtype):
     host = torch.arange(24, dtype=dtype).reshape(4, 6)
