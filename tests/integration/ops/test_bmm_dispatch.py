@@ -30,7 +30,7 @@ import sys
 
 import pytest
 import torch
-import torch_fl
+import torch_fl  # noqa: F401
 
 from backend_conf import (
     _OVERRIDE_UNSERVED,
@@ -326,10 +326,7 @@ class TestFloatBmmKeepsItsRoute:
 
 
 @pytest.mark.main_ops
-@pytest.mark.skipif(
-    torch_fl._platform.build_info().vendor != "metax",
-    reason="exercises the MetaX Float64 FlagGems route",
-)
+@pytest.mark.metax_runtime
 def test_metax_float64_bmm_preserves_precision_and_out():
     host_left = torch.arange(2 * 7 * 16, dtype=torch.float64).reshape(2, 7, 16) % 23
     host_right = torch.arange(2 * 9 * 16, dtype=torch.float64).reshape(2, 9, 16) % 19

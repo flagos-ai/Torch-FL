@@ -154,6 +154,14 @@ def pytest_collection_modifyitems(
                 reason="requires handwritten MetaX operator backend",
             )
             continue
+        if item.get_closest_marker("metax_runtime") and platform != "metax":
+            add_platform_skip(
+                item,
+                gate="platform_support",
+                detail="case requires the MetaX runtime",
+                reason="MetaX runtime contract",
+            )
+            continue
         if item.get_closest_marker("enflame_native_host"):
             if platform != "gcu" or not _native_source_host_enabled():
                 add_platform_skip(
@@ -303,6 +311,9 @@ def pytest_configure(config):
         "markers", "cpython_dict_watchers: requires CPython 3.12 dictionary watchers"
     )
     config.addinivalue_line("markers", "metax: requires MetaX platform")
+    config.addinivalue_line(
+        "markers", "metax_runtime: requires the MetaX runtime and its installed wheel"
+    )
     config.addinivalue_line("markers", "ascend: requires Ascend platform")
     config.addinivalue_line("markers", "musa: requires Moore Threads MUSA platform")
     config.addinivalue_line("markers", "dcu: requires Hygon DCU platform")
