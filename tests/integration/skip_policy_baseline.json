@@ -103,7 +103,6 @@
       "pytest.skip": 2
     },
     "tests/integration/ops/test_metax_sdpa_route.py": {
-      "pytest.mark.skip": 1,
       "pytest.skip": 4
     },
     "tests/integration/ops/test_mm_dispatch.py": {
@@ -320,7 +319,6 @@
   },
   "kinds": {
     "pytest.importorskip": 3,
-    "pytest.mark.skip": 1,
     "pytest.mark.skipif": 55,
     "pytest.mark.xfail": 6,
     "pytest.skip": 98
