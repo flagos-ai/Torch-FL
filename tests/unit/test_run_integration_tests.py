@@ -18,10 +18,12 @@ import importlib.util
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import pytest
@@ -367,48 +369,6 @@ def test_hygon_overlaps_one_build_and_joins_at_the_wheel_consumer(tmp_path):
     assert max(ordinary["finished_at"], build["finished_at"]) <= consumer["started_at"]
 
 
-@pytest.mark.parametrize("include_profiler", [True, False])
-def test_thead_starts_the_wheel_at_first_group_and_joins_before_profiling(
-    include_profiler,
-):
-    ids = ["environment", "ordinary"]
-    if include_profiler:
-        ids.extend(["profiler_contract", "runtime_conformance"])
-    ids.extend(["native_host_build", "consumer"])
-    seen = []
-    build_started = threading.Event()
-    ordinary_finished = threading.Event()
-    wheel_ready = threading.Event()
-
-    def run_group(index, cancel=None):
-        group = ids[index]
-        seen.append(group)
-        if group == "native_host_build":
-            assert cancel is not None
-            build_started.set()
-            assert ordinary_finished.wait(5)
-            wheel_ready.set()
-        elif group in ("environment", "ordinary"):
-            assert cancel is not None
-            assert build_started.wait(5)
-            assert not wheel_ready.is_set()
-            if group == "ordinary":
-                ordinary_finished.set()
-        else:
-            assert cancel is None
-            assert wheel_ready.is_set()
-
-    _RUNNER.run_groups(
-        [{"group_id": group} for group in ids],
-        {"REPORT_PLATFORM": "thead", "FLAGCICD_THEAD_OVERLAP_NATIVE_HOST": "1"},
-        run_group,
-    )
-    assert seen.count("native_host_build") == 1
-    assert [group for group in seen if group != "native_host_build"] == [
-        group for group in ids if group != "native_host_build"
-    ]
-
-
 @pytest.mark.parametrize(
     ("fails", "timeout"),
     [("ordinary", False), ("native_host_build", False), ("native_host_build", True)],
@@ -473,23 +433,328 @@ def test_hygon_cancel_reaps_both_running_groups(tmp_path):
         ("hygon", "1", ["flaggems_python_override", "ordinary"]),
         ("hygon", "1", ["native_host_build", "ordinary", "flaggems_python_override"]),
         ("hygon", "1", ["flaggems_python_override", "native_host_build"]),
-        ("thead", "0", ["environment", "profiler_contract", "native_host_build"]),
-        ("thead", "1", ["profiler_contract", "native_host_build", "consumer"]),
-        ("thead", "1", ["environment", "profiler_contract"]),
     ],
 )
 def test_integration_runner_preserves_serial_plans(platform, enabled, ids):
     seen = []
     _RUNNER.run_groups(
         [{"group_id": group} for group in ids],
-        {
-            "REPORT_PLATFORM": platform,
-            "FLAGCICD_HYGON_OVERLAP_NATIVE_HOST": enabled,
-            "FLAGCICD_THEAD_OVERLAP_NATIVE_HOST": enabled,
-        },
+        {"REPORT_PLATFORM": platform, "FLAGCICD_HYGON_OVERLAP_NATIVE_HOST": enabled},
         seen.append,
     )
     assert seen == list(range(len(ids)))
+
+
+@pytest.mark.parametrize("variant", ["isolated", "ignored", "aliased", "existing"])
+def test_thead_masks_match_the_sdk_devices(monkeypatch, variant):
+    monkeypatch.syspath_prepend(str(_RUNNER_PATH.parent))
+    scheduler = importlib.import_module("run_thead_integration_groups")
+    mask = scheduler.DEVICE_MASK
+    buses = ["0000:05:00.0", "0000:06:00.0", "0000:15:00.0"]
+    calls = []
+
+    def probe(command, *, env, text, timeout):
+        assert command[-1] == scheduler.__file__ and text and timeout > 0
+        visibility = env.get(mask)
+        calls.append(visibility)
+        if variant == "aliased":
+            return json.dumps([buses[0], buses[1], buses[0]])
+        if visibility is None or variant == "ignored":
+            return json.dumps(buses)
+        return json.dumps([buses[int(device)] for device in visibility.split(",")])
+
+    monkeypatch.setattr(scheduler.subprocess, "check_output", probe)
+    environment = {mask: "0,2"} if variant == "existing" else {}
+    actual = scheduler.verified_masks(environment)
+    if variant == "isolated":
+        assert actual == ("0,1", "2")
+        assert calls == [None, "0,1", "2"]
+    else:
+        assert actual is None
+        if variant == "existing":
+            assert not calls
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_thead_runner_keeps_all_groups_with_verified_masks(
+    monkeypatch, tmp_path, parallel
+):
+    monkeypatch.syspath_prepend(str(_RUNNER_PATH.parent))
+    scheduler = importlib.import_module("run_thead_integration_groups")
+    monkeypatch.setattr(
+        scheduler, "verified_masks", lambda _: ("0,1", "2") if parallel else None
+    )
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    (workdir / "installed-wheel-tests").touch()
+    tests = [
+        {"name": group, "command": group, "group_id": group}
+        for group in scheduler.GROUPS
+    ]
+    reports = tmp_path / "reports"
+    monkeypatch.setenv("INTEGRATION_TESTS", json.dumps(tests))
+    monkeypatch.setenv("INTEGRATION_ENVIRONMENT", "{}")
+    monkeypatch.setenv("INTEGRATION_WORKDIR", str(workdir))
+    monkeypatch.setenv("FLAGCICD_REPORT_DIR", str(reports))
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("REPORT_PLATFORM", "thead")
+    monkeypatch.setenv("FLAGCICD_NATIVE_HOST_DEFAULT", "1")
+    monkeypatch.setenv("FLAGCICD_THEAD_OVERLAP_PROFILER", "1")
+    both_running = threading.Barrier(2)
+    invocations = []
+    precompile_paths = []
+
+    def run(command, env, cwd, cancel):
+        if "precompile_thead_profiler.py" in command:
+            assert parallel
+            assert env["FLAGCICD_CASE_TIMEOUT"] == "720"
+            assert env[scheduler.DEVICE_MASK] == "2"
+            precompile_paths.append(env["TRITON_CACHE_DIR"])
+            # A timeout must still run the profiler and report its own result.
+            return 124, ""
+        invocations.append(command)
+        if parallel and command == scheduler.PROFILER:
+            assert Path(cwd) != workdir
+            assert (Path(cwd) / "installed-wheel-tests").is_file()
+            assert env["TRITON_CACHE_DIR"] == str(Path(cwd).parent / "runtime/triton")
+            assert precompile_paths == [env["TRITON_CACHE_DIR"]]
+            both_running.wait(5)
+        elif parallel and command == "portable_top_level_contracts":
+            assert Path(cwd) == workdir
+            both_running.wait(5)
+        return 0, ""
+
+    monkeypatch.setattr(_RUNNER, "run_command", run)
+    monkeypatch.setattr(sys, "argv", [_RUNNER_PATH.name])
+    assert _RUNNER.main() == 0
+    assert sorted(invocations) == sorted(scheduler.GROUPS)
+    groups = json.loads((reports / "groups.json").read_text())["groups"]
+    assert [row["group_id"] for row in groups] == list(scheduler.GROUPS)
+    assert {row["status"] for row in groups} == {"passed"}
+    startup = (*scheduler.STARTUP, scheduler.WHEEL_RECEIPT)
+    if parallel:
+        assert invocations[: len(startup)] == list(startup)
+        expected_masks = dict.fromkeys(scheduler.GROUPS, "0,1")
+        expected_masks.update(dict.fromkeys(startup))
+        expected_masks[scheduler.PROFILER] = "2"
+        assert {
+            row["group_id"]: row.get("cuda_visible_devices") for row in groups
+        } == expected_masks
+    else:
+        assert invocations == list(scheduler.GROUPS)
+        assert not precompile_paths
+        assert all("cuda_visible_devices" not in row for row in groups)
+
+
+def test_thead_profiler_failure_cancels_the_regression_process(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(_RUNNER_PATH.parent))
+    scheduler = importlib.import_module("run_thead_integration_groups")
+    monkeypatch.setattr(scheduler, "verified_masks", lambda _: ("0,1", "2"))
+    records = [{"group_id": group, "environment": {}} for group in scheduler.GROUPS]
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    both_running = threading.Barrier(2)
+
+    def precompile(*_):
+        return 0, ""
+
+    def run_group(index, cancel=None, **_):
+        group = scheduler.GROUPS[index]
+        if group in (*scheduler.STARTUP, scheduler.WHEEL_RECEIPT):
+            return
+        both_running.wait(5)
+        if group == scheduler.PROFILER:
+            raise SystemExit(13)
+        assert cancel.wait(5)
+        raise scheduler.CancelledError()
+
+    with pytest.raises(SystemExit) as error:
+        scheduler.run_thead_groups(
+            records,
+            {"FLAGCICD_REPORT_DIR": str(tmp_path)},
+            workdir,
+            run_group,
+            precompile,
+        )
+    assert error.value.code == 13
+
+
+def test_thead_profiler_restores_kernels_and_tuning_after_job_directory_is_removed(
+    monkeypatch, tmp_path
+):
+    monkeypatch.syspath_prepend(str(_RUNNER_PATH.parent))
+    scheduler = importlib.import_module("run_thead_integration_groups")
+    monkeypatch.setattr(scheduler, "verified_masks", lambda _: ("0,1", "2"))
+    workdir = tmp_path / "work"
+    suite = workdir / "tests/integration"
+    suite.mkdir(parents=True)
+    for name in ("profiler_support.py", "test_profiler_contract.py"):
+        (suite / name).touch()
+    compiler_cache = tmp_path / "native-host"
+    compiler_cache.mkdir()
+    environment = {
+        "FLAGCICD_REPORT_DIR": str(tmp_path),
+        "RUNNER_TEMP": str(tmp_path),
+        "TORCH_FL_THEAD_PROFILER_CACHE_DIR": str(compiler_cache),
+    }
+    identity = {"target": ["cuda", 80, 32]}
+
+    def probe(command, *, env, text, timeout):
+        assert command[-1] == "--profiler-cache-identity"
+        assert env[scheduler.DEVICE_MASK] == "2"
+        assert text and timeout > 0
+        return json.dumps(identity)
+
+    monkeypatch.setattr(scheduler.subprocess, "check_output", probe)
+    profiler_paths = []
+    warm = False
+    cold_precompiles = []
+
+    def precompile(command, env, cwd, cancel):
+        assert not warm
+        assert "precompile_thead_profiler.py" in command
+        cold_precompiles.append(env["TRITON_CACHE_DIR"])
+        return 0, ""
+
+    def run_group(index, cancel=None, *, extra_environment=None, group_workdir=None):
+        row = records[index]
+        if row["group_id"] == scheduler.PROFILER:
+            triton = Path(extra_environment["TRITON_CACHE_DIR"])
+            flaggems = Path(extra_environment["FLAGGEMS_CACHE_DIR"])
+            key = triton / "TRITONKEY"
+            group = key / "__grp__kernel.json"
+            assets = ("kernel.hgbin", "kernel.json", "kernel.ttir")
+            database = flaggems / "config_cache" / "TunedConfig_thead.db"
+            profiler_paths.append(triton)
+            if warm:
+                paths = json.loads(group.read_text())["child_paths"]
+                assert paths == {asset: str(key / asset) for asset in assets[:2]}
+                assert (key / "kernel.hgbin").read_bytes() == b"compiled kernel"
+                with closing(sqlite3.connect(database)) as reader:
+                    assert reader.execute("SELECT value FROM tuned").fetchone() == (7,)
+            else:
+                assert not triton.exists()
+                key.mkdir(parents=True)
+                for asset in assets:
+                    (key / asset).write_bytes(b"compiled kernel")
+                group.write_text(
+                    json.dumps({"child_paths": {n: str(key / n) for n in assets}})
+                )
+                database.parent.mkdir(parents=True)
+                writer = connections.enter_context(
+                    closing(sqlite3.connect(database, check_same_thread=False))
+                )
+                assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+                writer.execute("CREATE TABLE tuned (value INTEGER)")
+                writer.execute("INSERT INTO tuned VALUES (7)")
+                writer.commit()
+                assert database.with_suffix(".db-wal").stat().st_size > 0
+        row["status"] = "passed"
+
+    def run_all():
+        nonlocal connections
+        with ExitStack() as connections:
+            assert scheduler.run_thead_groups(
+                records, environment, workdir, run_group, precompile
+            )
+        assert all(row.get("status") == "passed" for row in records)
+        assert not profiler_paths[-1].exists()
+
+    def plan():
+        return [{"group_id": group, "environment": {}} for group in scheduler.GROUPS]
+
+    connections = None
+    records = plan()
+    run_all()
+    records = plan()
+    warm = True
+    run_all()
+    assert profiler_paths[0] != profiler_paths[1]
+    records = plan()
+    warm = False
+    identity["target"][1] = 90
+    run_all()
+    assert cold_precompiles == [str(profiler_paths[0]), str(profiler_paths[2])]
+
+
+def test_thead_profiler_cache_rejects_missing_binary_without_partial_restore(
+    monkeypatch, tmp_path
+):
+    monkeypatch.syspath_prepend(str(_RUNNER_PATH.parent))
+    cache = importlib.import_module("thead_profiler_cache")
+    seed = tmp_path / "seed"
+    key = seed / "triton" / "TRITONKEY"
+    key.mkdir(parents=True)
+    cohort = {"target": ["cuda", 80, 32]}
+    (key / "__grp__kernel.json").write_text(
+        json.dumps(
+            {
+                "child_paths": {
+                    "kernel.json": "kernel.json",
+                    "kernel.hgbin": "kernel.hgbin",
+                }
+            }
+        )
+    )
+    (key / "kernel.json").write_text("{}")
+    binary = key / "kernel.hgbin"
+    binary.write_bytes(b"compiled")
+    (seed / "cohort.json").write_text(
+        json.dumps({"cohort": cohort, "files": cache._cache_files(seed)})
+    )
+    binary.unlink()
+    runtime = tmp_path / "runtime"
+    with pytest.raises(ValueError, match="manifest"):
+        cache.restore_profiler_cache(seed, runtime, cohort)
+    assert not runtime.exists()
+
+
+def test_thead_profiler_seed_requires_a_matching_push_on_main(monkeypatch):
+    monkeypatch.syspath_prepend(str(_RUNNER_PATH.parent / "ci"))
+    lookup = importlib.import_module("find_thead_profiler_seed")
+    main = {
+        "id": 21,
+        "head_sha": "main-commit",
+        "head_branch": "main",
+        "event": "push",
+        "path": ".github/workflows/ci.yml",
+        "repository": {"id": 42},
+        "head_repository": {"id": 42},
+    }
+    artifact = {
+        "name": lookup.ARTIFACT,
+        "id": 110,
+        "created_at": "2026-12-01T08:00:00Z",
+        "expired": False,
+        "workflow_run": {
+            "id": 21,
+            "head_sha": "main-commit",
+            "repository_id": 42,
+            "head_repository_id": 42,
+        },
+    }
+    different_sha = {
+        **artifact,
+        "id": 111,
+        "workflow_run": {**artifact["workflow_run"], "head_sha": "other-commit"},
+    }
+    fork = {
+        **artifact,
+        "id": 112,
+        "workflow_run": {**artifact["workflow_run"], "head_repository_id": 99},
+    }
+    expired = {**artifact, "id": 113, "expired": True}
+    response = {"workflow_runs": [main], "artifacts": [fork, different_sha, expired]}
+
+    def get(_):
+        return response
+
+    assert lookup.latest_seed(get, 42, 20) is None
+    response["artifacts"].append(artifact)
+    assert lookup.latest_seed(get, 42, 20) == 21
+    assert lookup.latest_seed(get, 42, 21) is None
+    response["workflow_runs"] = [{**main, "event": "pull_request"}]
+    assert lookup.latest_seed(get, 42, 20) is None
 
 
 def test_hygon_parallel_schedule_starts_build_and_partitions_devices(

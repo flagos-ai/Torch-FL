@@ -122,6 +122,33 @@ def _workflow(name):
     return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
 
 
+def test_thead_tests_start_after_the_default_native_host_install():
+    config = yaml.safe_load((CONFIGS / "thead.yml").read_text())
+    assert config["integration_environment"]["FLAGCICD_NATIVE_HOST_DEFAULT"] == "1"
+    steps = _workflow("integration-tests.yml")["jobs"]["integration-tests"]["steps"]
+    order = {
+        step.get("id", step["name"]): i
+        for i, step in enumerate(steps)
+        if "name" in step
+    }
+    assert (
+        order["setup"]
+        < order["Check T-Head runner devices"]
+        < order["build"]
+        < order["validate"]
+        < order["install"]
+        < order["Verify T-Head runtime from the installed wheel"]
+        < order["integration-tests"]
+    )
+    for name in (
+        "Check T-Head runner devices",
+        "Verify T-Head runtime from the installed wheel",
+    ):
+        assert steps[order[name]]["if"] == (
+            "inputs.platform == 'thead' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'"
+        )
+
+
 def test_case_gate_runs_the_trusted_controller_against_submitted_data():
     workflow = _workflow("case-gap-issues.yml")
     assert set(workflow[True]) == {

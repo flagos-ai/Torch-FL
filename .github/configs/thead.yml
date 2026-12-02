@@ -33,6 +33,11 @@ paths_watch:
   # the allocator header it actually compiles.
   - csrc/runtime/accelerator/nvidia/
   - csrc/runtime/allocator/backends/nvidia_memory.h
+  - .github/scripts/check_thead_runtime.sh
+  - .github/scripts/ci/find_thead_profiler_seed.py
+  - .github/scripts/precompile_thead_profiler.py
+  - .github/scripts/run_thead_integration_groups.py
+  - .github/scripts/thead_profiler_cache.py
   - .github/scripts/hooks/set_env_thead.sh
   - .github/scripts/set_env_thead.sh
   - scripts/vendor/bundle_thead_libtorch.sh
@@ -47,7 +52,8 @@ container_volumes: []
 # Restore the line -- and integration_environment's MODEL_PATH -- once the
 # checkpoint lives somewhere the pod can mount again.
 integration_environment:
-  FLAGCICD_THEAD_OVERLAP_NATIVE_HOST: "1"
+  FLAGCICD_NATIVE_HOST_DEFAULT: "1"
+  FLAGCICD_THEAD_OVERLAP_PROFILER: "1"
 
 # DSW authZ plugin denies --privileged / --ipc=host / --security-opt /
 # --cap-add (Aliyun DSW docs: "authorization denied by plugin authZ"). Mount

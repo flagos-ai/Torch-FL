@@ -2,20 +2,20 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-# Keep the ordinary wheel and its generated vendor libraries separate from the
-# native build, then test the installed opt-in wheel.
+# Build in an isolated source tree and verify the installed Native Host wheel.
 set -euo pipefail
-case "${1:-}" in
-  ""|--metax-precision|--test-install|--check-installed) ;;
-  *) echo "Usage: $0 [--metax-precision|--test-install|--check-installed]" >&2; exit 2 ;;
+mode="${1:-}"
+case "$mode" in
+  ""|--metax-precision|--test-install|--check-installed|--build-default|--install-default) ;;
+  *) echo "Unknown Native Host CI operation: $mode" >&2; exit 2 ;;
 esac
 if (( $# > 1 )); then
-  echo "Usage: $0 [--metax-precision|--test-install|--check-installed]" >&2
+  echo "Expected at most one Native Host CI operation." >&2
   exit 2
 fi
 
 cd "${GITHUB_WORKSPACE:?}"
-if [[ "${1:-}" == --metax-precision ]]; then
+if [[ "$mode" == --metax-precision ]]; then
   if [[ "${FLAGOS_ACCELERATOR:?}" != metax ]]; then
     echo "--metax-precision requires FLAGOS_ACCELERATOR=metax" >&2
     exit 2
@@ -31,7 +31,27 @@ echo "Native host evidence: $evidence"
 preflight="$GITHUB_WORKSPACE/scripts/tools/torch-fl-preflight"
 record_wheel="$GITHUB_WORKSPACE/.github/scripts/record_native_host_wheel.py"
 
-if [[ "${1:-}" == --check-installed ]]; then
+install_for_tests() {
+  local install="$RUNNER_TEMP/torch-fl-native-host-install"
+  python -m pip install --no-deps --upgrade --target "$install" "$evidence"/*.whl
+  export PYTHONPATH="$install${PYTHONPATH:+:$PYTHONPATH}"
+  python "$preflight" --installed --platform "$FLAGOS_ACCELERATOR" \
+    --check-build-env --check-native-host-backend | tee "$evidence/installed-preflight.log"
+  python "$record_wheel" --wheel "$evidence"/*.whl --evidence "$evidence"
+}
+
+if [[ "$mode" == --install-default ]]; then
+  install_for_tests
+  printf 'PYTHONPATH=%s\n' "$PYTHONPATH" >> "${GITHUB_ENV:?}"
+  exit 0
+fi
+
+if [[ "$mode" == --test-install && "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" == 1 ]]; then
+  python "$record_wheel" --verify-installed --evidence "$evidence"
+  exit 0
+fi
+
+if [[ "$mode" == --check-installed ]]; then
   # The Metal runtime is shipped in the ordinary wheel installed by this job.
   python "$preflight" --wheel dist/*.whl --platform "$FLAGOS_ACCELERATOR" \
     --check-build-env | tee "$evidence/preflight.log"
@@ -52,56 +72,48 @@ if [[ "$FLAGOS_ACCELERATOR" == metax ]]; then
   export FLAGOS_BUILD_VENDOR=1
   # Default CI stages link inputs without the optional precision cohort's
   # published package/headers. This lane tests the SDK-only native artifact.
-  if [[ "${1:-}" != --metax-precision ]]; then
+  if [[ "$mode" != --metax-precision ]]; then
     unset FLAGOS_VENDOR_TORCH_LIB FLAGOS_VENDOR_TORCH_VERSION
   fi
 elif [[ "$FLAGOS_ACCELERATOR" == hygon || "$FLAGOS_ACCELERATOR" == dcu ]]; then
   export FLAGOS_BUILD_VENDOR=1
   : "${FLAGOS_VENDOR_TORCH_LIB:?HCU native precision requires the published DTK torch libraries}"
+elif [[ "$mode" == --build-default &&
+        ( "$FLAGOS_ACCELERATOR" == thead || "$FLAGOS_ACCELERATOR" == ppu ) ]]; then
+  # Provider source discovery also runs on builders without attached PPUs.
+  export GEMS_VENDOR=thead
 fi
 unset FLAGOS_FORCE_BACKEND FLAGOS_BACKEND_CONFIG FLAGOS_METAX_CUDART_SHIM
 
 source "$GITHUB_WORKSPACE/.github/scripts/lib/set_env_common.sh"
 cython_args=()
-if [[ "${1:-}" == --test-install && (
-      ( "${FLAGCICD_HYGON_OVERLAP_NATIVE_HOST:-0}" == 1 &&
-        ( "$FLAGOS_ACCELERATOR" == hygon || "$FLAGOS_ACCELERATOR" == dcu ) ) ||
-      ( "${FLAGCICD_THEAD_OVERLAP_NATIVE_HOST:-0}" == 1 &&
-        ( "$FLAGOS_ACCELERATOR" == thead || "$FLAGOS_ACCELERATOR" == ppu ) )
-    ) ]]; then
+if [[ "${FLAGCICD_HYGON_OVERLAP_NATIVE_HOST:-0}" == 1 && "$mode" == --test-install &&
+      ( "$FLAGOS_ACCELERATOR" == hygon || "$FLAGOS_ACCELERATOR" == dcu ) ]]; then
   # Ordinary test interpreters still use the shared venv and compiler caches.
   cython_args=(--target "$build_source/.build-deps")
   export PYTHONPATH="$build_source/.build-deps${PYTHONPATH:+:$PYTHONPATH}"
   export XDG_CACHE_HOME="$build_source/.cache"
   export FLAGGEMS_CACHE_DIR="$XDG_CACHE_HOME/flaggems" TRITON_CACHE_DIR="$XDG_CACHE_HOME/triton"
   export TORCHINDUCTOR_CACHE_DIR="$XDG_CACHE_HOME/inductor"
-  # Leave CPU capacity for Hygon's multiple concurrent test interpreters.
-  if [[ "$FLAGOS_ACCELERATOR" == hygon || "$FLAGOS_ACCELERATOR" == dcu ]]; then
-    export FLAGOS_BUILD_JOBS="${FLAGOS_BUILD_JOBS:-${MAX_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-8}}}"
-  fi
+  # Leave CPU capacity for the four concurrent per-file test interpreters.
+  export FLAGOS_BUILD_JOBS="${FLAGOS_BUILD_JOBS:-${MAX_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-8}}}"
 fi
 PIP_RETRY_PYTHON="$(command -v python)" pip_retry "${cython_args[@]}" 'Cython==3.2.4'
 python setup.py bdist_wheel --dist-dir "$evidence" 2>&1 | tee "$evidence/build.log"
+if [[ "$mode" == --build-default ]]; then
+  exit 0
+fi
 python "$preflight" --wheel "$evidence"/*.whl \
   --platform "$FLAGOS_ACCELERATOR" --check-build-env --check-native-host-backend \
   | tee "$evidence/preflight.log"
-if [[ "${1:-}" == --test-install ]]; then
-  # The common suite keeps its ordinary wheel. Native tests select this
-  # verified package in a separate interpreter.
-  install="$RUNNER_TEMP/torch-fl-native-host-install"
-  python -m pip install --no-deps --upgrade --target "$install" "$evidence"/*.whl
-  export PYTHONPATH="$install${PYTHONPATH:+:$PYTHONPATH}"
-else
-  python -m pip install --force-reinstall --no-deps "$evidence"/*.whl
+if [[ "$mode" == --test-install ]]; then
+  install_for_tests
+  exit 0
 fi
-
-if [[ "${1:-}" == --test-install ]]; then
-  python "$preflight" --installed --platform "$FLAGOS_ACCELERATOR" \
-    --check-build-env --check-native-host-backend | tee "$evidence/installed-preflight.log"
-fi
+python -m pip install --force-reinstall --no-deps "$evidence"/*.whl
 python "$record_wheel" --wheel "$evidence"/*.whl --evidence "$evidence"
 
-if [[ "${1:-}" == --metax-precision ]]; then
+if [[ "$mode" == --metax-precision ]]; then
   # Copy the tests into a wheel-only test root so pytest cannot import the
   # source package. Exercise the same native suites as CI and the vendor cohort.
   unset FLAGOS_VENDOR_TORCH_LIB FLAGOS_VENDOR_TORCH_VERSION

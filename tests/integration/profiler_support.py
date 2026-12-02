@@ -26,6 +26,7 @@ import pytest
 from platform_support import detect_platform
 
 logger = logging.getLogger(__name__)
+PROFILER_MM_SIZE = 1024
 
 
 @dataclass(frozen=True)
@@ -228,8 +229,8 @@ def profile_result():
     torch = _torch_module()
     device = _torch_device()
     start = time.perf_counter()
-    x = torch.randn(1024, 1024, device=device)
-    y = torch.randn(1024, 1024, device=device)
+    x = torch.randn(PROFILER_MM_SIZE, PROFILER_MM_SIZE, device=device)
+    y = torch.randn(PROFILER_MM_SIZE, PROFILER_MM_SIZE, device=device)
     small = torch.randn(16, device=device)
     start = _log_capture_phase("input setup", start)
 

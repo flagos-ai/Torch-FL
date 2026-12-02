@@ -428,33 +428,36 @@ def requires_pytest(command):
 
 
 def run_groups(records, environment, run_group, workdir=None):
-    """Prepare the isolated native wheel during earlier ordinary-wheel tests."""
-    platform = environment.get("REPORT_PLATFORM")
-    hygon_overlap = (
-        platform == "hygon"
+    """Schedule integration groups for the installed wheel and runner."""
+    if (
+        environment.get("REPORT_PLATFORM") == "thead"
+        and environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
+        and environment.get("FLAGCICD_THEAD_OVERLAP_PROFILER") == "1"
+    ):
+        from run_thead_integration_groups import run_thead_groups
+
+        if run_thead_groups(records, environment, workdir, run_group, run_command):
+            return
+
+    if (
+        environment.get("REPORT_PLATFORM") == "hygon"
         and environment.get("FLAGCICD_HYGON_OVERLAP_NATIVE_HOST") == "1"
-    )
-    thead_overlap = (
-        platform == "thead"
-        and environment.get("FLAGCICD_THEAD_OVERLAP_NATIVE_HOST") == "1"
-    )
-    if hygon_overlap and environment.get("FLAGCICD_HYGON_PARALLEL_GROUPS") == "1":
+        and environment.get("FLAGCICD_HYGON_PARALLEL_GROUPS") == "1"
+    ):
         from run_hygon_integration_groups import run_hygon_groups
 
         if run_hygon_groups(records, environment, workdir, run_group):
             return
 
     positions = {record["group_id"]: i for i, record in enumerate(records)}
+    # A missing anchor leaves no overlap window in a partial plan.
+    start = positions.get("flaggems_python_override", len(records)) + 1
     build = positions.get("native_host_build", -1)
-    if thead_overlap:
-        # Finish compiler work before measuring the long profiler capture.
-        start = 0
-        join = min(positions.get("profiler_contract", build), build)
-    else:
-        # A missing Hygon anchor leaves no overlap window in a partial plan.
-        start = positions.get("flaggems_python_override", len(records)) + 1
-        join = build
-    if not (hygon_overlap or thead_overlap) or start >= join:
+    if (
+        environment.get("REPORT_PLATFORM") != "hygon"
+        or environment.get("FLAGCICD_HYGON_OVERLAP_NATIVE_HOST") != "1"
+        or start >= build
+    ):
         for index in range(len(records)):
             run_group(index)
         return
@@ -473,7 +476,7 @@ def run_groups(records, environment, run_group, workdir=None):
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
             wheel = pool.submit(build_wheel)
-            for index in range(start, join):
+            for index in range(start, build):
                 if cancel.is_set():
                     wheel.result()
                 run_group(index, cancel)
@@ -483,9 +486,8 @@ def run_groups(records, environment, run_group, workdir=None):
             raise
         finally:
             cancel.set()
-    for index in range(join, len(records)):
-        if index != build:
-            run_group(index)
+    for index in range(build + 1, len(records)):
+        run_group(index)
 
 
 def main():
@@ -561,10 +563,14 @@ def main():
     def run_group(index, cancel=None, *, extra_environment=None, group_workdir=None):
         test = tests[index]
         record = records[index]
-        mask = extra_environment["HIP_VISIBLE_DEVICES"] if extra_environment else None
+        masks = {
+            name: value
+            for name, value in (extra_environment or {}).items()
+            if name in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
+        }
         print(
             f"===== [{index + 1}/{len(tests)}] {test['name']} ====="
-            + (f" HIP_VISIBLE_DEVICES={mask}" if mask else ""),
+            + "".join(f" {name}={value}" for name, value in masks.items()),
             flush=True,
         )
         test_environment = command_environment.copy()
@@ -579,7 +585,7 @@ def main():
             record,
             status="running",
             started_at=time.time(),
-            **({"hip_visible_devices": mask} if mask else {}),
+            **{name.lower(): value for name, value in masks.items()},
         )
         missing = _unset_variables(test["command"], test_environment)
         if missing:
@@ -606,7 +612,10 @@ def main():
             and test_environment.get("FLAGCICD_HYGON_FLAGGEMS_WORKERS", "1") != "1"
             and record["group_id"] in {"flaggems_ops", "flaggems_python_override"}
         )
-        if flaggems_shards or (mask and record["group_id"] == "common_regression"):
+        if flaggems_shards or (
+            masks.get("HIP_VISIBLE_DEVICES")
+            and record["group_id"] == "common_regression"
+        ):
             launcher = (
                 Path(__file__).with_name("run_hygon_flaggems_shards.py").resolve()
             )

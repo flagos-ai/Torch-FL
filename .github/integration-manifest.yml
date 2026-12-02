@@ -490,14 +490,8 @@ steps:
   # validates environment values as strings.
   - id: profiler_contract
     name: Unified profiler contract
-    platforms: [nvidia, hygon, iluvatar, metax, mthreads]
+    platforms: [nvidia, hygon, iluvatar, metax, mthreads, thead]
     command: python -m pytest tests/integration/test_profiler_contract.py -v -m profiler --tb=short
-  - id: profiler_contract
-    name: Unified profiler contract
-    platforms: [thead]
-    command: python -m pytest tests/integration/test_profiler_contract.py -v -m profiler --tb=short
-    environment:
-      PYTEST_ADDOPTS: --log-cli-level=INFO
   - id: profiler_contract
     name: Unified profiler contract
     platforms: [ascend]

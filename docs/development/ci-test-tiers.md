@@ -62,11 +62,15 @@ When the Hygon plan or runner cannot use this schedule, the existing overlap
 starts the native build after the FlagGems Python override group, alongside
 ordinary wheel tests. FlagGems sharding then uses up to eight verified devices.
 
-On T-Head, the isolated Native Host build starts with the integration plan and
-joins before the profiler contract. The profiler fixture logs the input,
-startup, first dispatch, remaining dispatch, synchronization, stop and export
-timings. Native Host wheel and installed-package preflight gate the groups that
-consume the wheel.
+T-Head checks its device nodes, builds one Native Host wheel and installs it
+before any test group starts. The startup groups retain the full topology.
+When the PPU runtime confirms separate PCI addresses, one device runs the
+profiler and the remaining devices run the other groups. On a cold cache, up
+to four CPU workers compile the profiler matmul variants alongside those
+regressions. FlagGems performs its normal autotuning inside the contract.
+Successful sessions can publish the compiled kernels and tuning database.
+Retries can reuse that artifact within the same run. A first attempt can
+restore a verified artifact from a main push with the same runtime cohort.
 
 Commands have a 30-minute default deadline, overridable with
 `FLAGCICD_CASE_TIMEOUT`. Timeout and cancellation kill the command's process
