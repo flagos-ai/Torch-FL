@@ -127,3 +127,18 @@ def test_complex_views_reject_invalid_inputs():
         torch.view_as_real(real)
     with pytest.raises(RuntimeError, match="stride.*1"):
         torch.view_as_complex(real.as_strided((3, 2), (4, 2)))
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "shape", [(4, 8), (), (0, 8)], ids=["matrix", "scalar", "empty"]
+)
+def test_complex_zeros_matches_cpu(shape):
+    device = torch.device("flagos:0")
+    expected = torch.zeros(shape, dtype=torch.complex64)
+    actual = torch.zeros(shape, dtype=expected.dtype, device=device)
+
+    assert actual.device == device
+    torch.testing.assert_close(
+        actual.cpu(), expected, rtol=0, atol=0, check_stride=True
+    )
