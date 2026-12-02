@@ -1882,9 +1882,9 @@ def gen_flaggems_python_kernel(
         layout_prelude += "  const auto grad_output_c = grad_output.contiguous();\n"
         layout_names["grad_output"] = "grad_output_c"
     if op in ("index_add", "index_add_"):
-        # The published HCU scatter derives destination offsets from the
-        # source strides. Its dense path uses the logical indexing axis.
-        layout_prelude += "#if defined(USE_DCU)\n"
+        # The published Hygon and MetaX providers can use source strides
+        # for destination offsets. Give both operands the dense layout.
+        layout_prelude += "#if defined(USE_DCU) || defined(USE_MACA)\n"
         if op == "index_add_":
             layout_prelude += (
                 "  at::assert_no_internal_overlap(self);\n"
@@ -2991,7 +2991,7 @@ def gen_wrapper(op, fn_type, dispatcher, ret_type, args):
     if op in ("index_add", "index_add_", "index_add.out"):
         index_arg = "checked_index"
         prelude = (
-            "#if defined(USE_DCU)\n"
+            "#if defined(USE_DCU) || defined(USE_MACA)\n"
             "  const auto checked_index = index.contiguous();\n"
             "#else\n"
             "  const auto& checked_index = index;\n"

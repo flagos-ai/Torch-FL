@@ -3435,7 +3435,7 @@ at::Tensor WrapperIndexTensor(const at::Tensor & self, const c10::List<::std::op
   return at::native::flagos::index_tensor_dispatcher(self, indices);
 }
 at::Tensor WrapperIndexAdd(const at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Tensor & source, const at::Scalar & alpha) {
-#if defined(USE_DCU)
+#if defined(USE_DCU) || defined(USE_MACA)
   const auto checked_index = index.contiguous();
 #else
   const auto& checked_index = index;
@@ -3444,7 +3444,7 @@ at::Tensor WrapperIndexAdd(const at::Tensor & self, int64_t dim, const at::Tenso
   return at::native::flagos::index_add_dispatcher(self, dim, checked_index, source, alpha);
 }
 at::Tensor & WrapperIndexAddOut(const at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Tensor & source, const at::Scalar & alpha, at::Tensor & out) {
-#if defined(USE_DCU)
+#if defined(USE_DCU) || defined(USE_MACA)
   const auto checked_index = index.contiguous();
 #else
   const auto& checked_index = index;
@@ -3453,7 +3453,7 @@ at::Tensor & WrapperIndexAddOut(const at::Tensor & self, int64_t dim, const at::
   return at::native::flagos::index_add_out_dispatcher(self, dim, checked_index, source, alpha, out);
 }
 at::Tensor & WrapperIndexAddInplace(at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Tensor & source, const at::Scalar & alpha) {
-#if defined(USE_DCU)
+#if defined(USE_DCU) || defined(USE_MACA)
   const auto checked_index = index.contiguous();
 #else
   const auto& checked_index = index;
