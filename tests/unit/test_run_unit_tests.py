@@ -15,10 +15,11 @@
 """Tests for the per-file unit test runner's result classification."""
 
 import importlib.util
+import os
 import signal
 import subprocess
-import time
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -222,7 +223,7 @@ def test_hardware_runner_leaves_cpu_checks_to_their_owner_and_retains_runtime(
         )
     ran = []
 
-    def run_file(python, path, timeout):
+    def run_file(python, path, timeout, *, cwd=None):
         ran.append(path.name)
         return 0, _CLEAN, False
 
@@ -242,6 +243,68 @@ def test_hardware_runner_leaves_cpu_checks_to_their_owner_and_retains_runtime(
     )
     assert _RUNNER.main() == 0
     assert ran == ["test_device.py", "test_runtime.py"]
+
+
+def test_default_native_host_uses_wheel_for_unit_tests_and_child_processes(
+    tmp_path, monkeypatch, capsys
+):
+    checkout = tmp_path / "checkout"
+    tests = checkout / "tests/unit"
+    tests.mkdir(parents=True)
+    (checkout / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\npythonpath = ["."]\n'
+    )
+    source_package = checkout / "torch_fl"
+    source_package.mkdir()
+    (source_package / "__init__.py").write_text('origin = "source"\n')
+    (checkout / "scripts").mkdir()
+    (checkout / "scripts/source.txt").write_text("checkout")
+
+    runner_temp = tmp_path / "runner"
+    package = runner_temp / "torch-fl-native-host-install/torch_fl"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text('origin = "wheel"\n')
+    (tests / "test_origin.py").write_text(
+        f"""
+import subprocess
+import sys
+from pathlib import Path
+
+import torch_fl
+
+
+def test_origin(request):
+    assert torch_fl.origin == "wheel"
+    assert request.node.nodeid == "tests/unit/test_origin.py::test_origin"
+    assert Path(__file__).resolve().parents[2] == Path({str(checkout)!r})
+    assert Path("scripts/source.txt").read_text() == "checkout"
+    subprocess.run(
+        [sys.executable, "-c", "import torch_fl; assert torch_fl.origin == 'wheel'"],
+        check=True,
+    )
+"""
+    )
+    monkeypatch.chdir(checkout)
+    monkeypatch.setattr(_RUNNER, "ROOT", checkout)
+    monkeypatch.setattr(sys, "argv", ["run_unit_tests.py", "--jobs", "2"])
+    monkeypatch.setenv("FLAGCICD_NATIVE_HOST_DEFAULT", "1")
+    monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
+    monkeypatch.setenv(
+        "PYTHONPATH", os.pathsep.join((str(checkout), str(package.parent)))
+    )
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    monkeypatch.delenv("PYTEST_PLUGINS", raising=False)
+
+    output_before = subprocess.run(
+        [sys.executable, "-c", "import torch_fl; print(torch_fl.origin)"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert output_before.stdout.strip() == "source"
+    result = _RUNNER.main()
+    assert result == 0, capsys.readouterr().out
+    assert not list(runner_temp.glob("torch-fl-unit-tests.*"))
 
 
 def test_cpu_ownership_keeps_hardware_variants_explicit():
@@ -323,7 +386,7 @@ def test_the_summary_keeps_file_order_under_parallelism(monkeypatch, tmp_path, c
     # Files finish in reverse order of their names, so a summary built from
     # completion order would print c, b, a. Three workers are needed for that
     # to be observable: with fewer, submission order serialises them again.
-    def slow(python, test_file, timeout):
+    def slow(python, test_file, timeout, *, cwd=None):
         time.sleep(
             {"test_a.py": 0.30, "test_b.py": 0.15, "test_c.py": 0.0}[
                 Path(test_file).name

@@ -181,6 +181,8 @@ def test_hygon_ci_saves_only_a_validated_build_cache(
 def test_verified_snapshot_has_the_same_namespace_on_main_and_pull_requests(
     tmp_path, monkeypatch
 ):
+    # The Hygon CI image uses Python 3.10, without hashlib.file_digest.
+    monkeypatch.delattr(CACHE.hashlib, "file_digest", raising=False)
     directory = tmp_path / "snapshot"
     (directory / "cython/compiler").mkdir(parents=True)
     (directory / "cython/compiler/example.gz").write_bytes(b"generated C")

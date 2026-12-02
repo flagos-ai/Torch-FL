@@ -58,7 +58,9 @@ The job restores the compiler cache before the build, then builds one Native
 Host wheel after environment setup. The wheel and its installed backend are
 verified before hardware tests start. The runner exposes that installation to
 every test group, and the Native Host preparation group checks the installed
-wheel against the current plan's receipt. Build timing is recorded in the
+wheel against the current plan's receipt. The per-file unit runner links the
+source inputs into a working directory where pytest and child interpreters
+import the installed package. Build timing is recorded in the
 `Build wheel` step and cache report. Apple uses the Metal runtime shipped in
 its wheel.
 

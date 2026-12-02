@@ -71,10 +71,11 @@ def snapshot_files(directory):
         ):
             continue
         if path.is_file():
+            digest = hashlib.sha256()
             with path.open("rb") as handle:
-                files[relative.as_posix()] = hashlib.file_digest(
-                    handle, "sha256"
-                ).hexdigest()
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            files[relative.as_posix()] = digest.hexdigest()
     if not any(name.startswith(("cython/compiler/", "objects/")) for name in files):
         raise ValueError("Native Host cache has no compiler entries")
     return files

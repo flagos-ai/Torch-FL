@@ -590,10 +590,10 @@ steps:
     command: python -m pytest tests/integration/ops/test_musa_dispatch.py -m musa -v -s --tb=short
 
   # tests/unit is a source-tree suite: its source checks read scripts/, csrc/,
-  # .github/workflows/ and the rest of torch_fl/ relative to the repository root,
-  # so it runs in the checkout rather than in the wheel-only workspace the other
-  # groups use -- the `cd` is what makes that true, and
-  # tests/unit/test_integration_workdir.py holds both ends of the arrangement.
+  # .github/workflows/ and the rest of torch_fl/ relative to the repository root.
+  # Start the runner in the checkout so it can find those paths. With the
+  # default Native Host wheel, it gives pytest a separate working directory
+  # that links the source tree and puts the installed wheel on the import path.
   # UNIT_TESTS_ALLOW_TEARDOWN_CRASH forgives a fatal signal after a clean summary,
   # the same reading INTEGRATION_ALLOW_TEARDOWN_CRASH asks for above.
   # Shared CPU workflows own their full-file checks. These two files also

@@ -344,11 +344,9 @@ jobs:
           TEST_ROOT=$(mktemp -d "${RUNNER_TEMP:-/tmp}/torch-fl-${{ inputs.platform }}.XXXXXX")
           # The runner executes each configured command with this directory as
           # its cwd, so what it holds is what those commands can reach. Keep it
-          # wheel-only: `Run unit tests (per file)` is a source-tree suite and
-          # changes back to the checkout itself, and every group that stays here
-          # runs against the installed wheel rather than the checkout it was
-          # built from. tests/unit/test_integration_workdir.py holds both ends of
-          # that arrangement.
+          # wheel-only. The per-file unit runner starts in the checkout to find
+          # its source inputs and prepares its own directory for the default
+          # Native Host wheel. Groups that stay here import the installed wheel.
           cp -a tests pyproject.toml "$TEST_ROOT/"
           printf 'INTEGRATION_WORKDIR=%s\n' "$TEST_ROOT" >> "$GITHUB_ENV"
           REPORT_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/torch-fl-pytest.XXXXXX")
