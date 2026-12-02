@@ -1269,6 +1269,45 @@ def _flaggems_kwarg_cpp(kwargs):
     return "{" + ", ".join(parts) + "}"
 
 
+FLAGGEMS_ROUND_LAYOUT = """// BEGIN GENERATED FLAGGEMS ROUND LAYOUT
+at::Tensor RoundView(const at::Tensor& self, at::IntArrayRef sizes, at::IntArrayRef strides) {
+  const at::NoNamesGuard guard;
+  return self.as_strided(sizes, strides);
+}
+
+// Published round hosts require contiguous input and use linear offsets.
+at::Tensor PackRoundInput(const at::Tensor& self, bool flatten_dense = true) {
+  if (self.layout() != at::kStrided || self.is_contiguous()) return self;
+  if (flatten_dense && self.is_non_overlapping_and_dense())
+    return RoundView(self, {self.numel()}, {1});
+  auto input = at::empty(self.sizes(), self.options());
+  at::native::flagos::_copy_from(self, input, false);
+  return input;
+}
+
+at::Tensor RestoreRoundLayout(const at::Tensor& self, at::Tensor result) {
+  if (self.layout() != at::kStrided) return result;
+  if (self.is_contiguous()) {
+    const auto strides = c10::contiguous_strides(self.sizes());
+    if (result.strides().equals(strides)) return result;
+    return RoundView(result, self.sizes(), strides);
+  }
+  // Ask the same unary iterator used by ATen round for the output strides.
+  const auto meta = at::empty_strided(self.sizes(), self.strides(), self.options().device(at::kMeta));
+  at::Tensor output_meta;
+  const auto iterator = at::TensorIterator::unary_op(output_meta, meta);
+  const auto strides = iterator.output().strides();
+  if (self.is_non_overlapping_and_dense()) return RoundView(result, self.sizes(), strides);
+  if (result.strides().equals(strides)) return result;
+  auto out = at::empty_strided(self.sizes(), strides, self.options());
+  at::native::flagos::_copy_from(result, out, false);
+  return out;
+}
+// END GENERATED FLAGGEMS ROUND LAYOUT
+
+"""
+
+
 def gen_flaggems_python_kernel(
     op,
     fn_type,
@@ -1881,6 +1920,32 @@ def gen_flaggems_python_kernel(
         # CatBackward provides a gradient view with gaps between rows.
         layout_prelude += "  const auto grad_output_c = grad_output.contiguous();\n"
         layout_names["grad_output"] = "grad_output_c"
+    if op == "round":
+        declarations.insert(0, FLAGGEMS_ROUND_LAYOUT)
+        layout_prelude += (
+            "  if (self.layout() == at::kStrided && self.numel() == 0 && !self.is_complex()) {\n"
+            "    auto out = at::empty(self.sizes(), self.options());\n"
+            "    at::namedinference::propagate_names(out, self);\n"
+            "    return out;\n"
+            "  }\n"
+            "  const auto round_input = PackRoundInput(self);\n"
+        )
+        layout_names["self"] = "round_input"
+    elif op == "round.out":
+        layout_prelude += (
+            "  at::TensorIterator::unary_op(out, self);\n"
+            "  if (self.numel() == 0 && !self.is_complex()) return out;\n"
+            "  const bool flat = !self.is_contiguous() && self.is_non_overlapping_and_dense() &&\n"
+            "                    self.strides().equals(out.strides());\n"
+            "  const auto round_input = PackRoundInput(self, flat);\n"
+        )
+        layout_names["self"] = "round_input"
+    elif op == "round_":
+        layout_prelude += (
+            "  at::assert_no_internal_overlap(self);\n"
+            "  const auto round_input = PackRoundInput(self);\n"
+        )
+        layout_names["self"] = "round_input"
     if op == "sum.dim_IntList" and typed:
         layout_prelude += (
             "  at::Tensor collapsed;\n"
@@ -2061,6 +2126,27 @@ def gen_flaggems_python_kernel(
             outputs,
         )
     body = body.replace(original_call, replacement)
+    if op == "round":
+        body = body.replace(
+            "  return result;",
+            "  auto out = RestoreRoundLayout(self, std::move(result));\n"
+            "  at::namedinference::propagate_names(out, self);\n"
+            "  return out;",
+        )
+    elif op == "round.out":
+        body = body.replace(
+            "  out.copy_(result);",
+            "  UnboxToFlagos(result);\n"
+            "  const auto destination = flat ? RoundView(out, {out.numel()}, {1}) : out;\n"
+            "  at::native::flagos::_copy_from(result, destination, false);",
+        )
+    elif op == "round_":
+        body = body.replace(
+            "  round_input.copy_(result);",
+            "  UnboxToFlagos(result);\n"
+            "  if (!round_input.is_alias_of(self)) at::native::flagos::_copy_from(result, self, false);\n"
+            "  else if (!result.is_same(round_input)) at::native::flagos::_copy_from(result, round_input, false);",
+        ).replace("  return round_input;", "  return self;")
     if op == "sum.dim_IntList" and typed:
         body = body.replace(
             "  return result;",
@@ -2580,8 +2666,17 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         refreshed = refreshed.replace(
             '#include "ops.h"', '#include "ops.h"\n' + include, 1
         )
-    for header in ('#include "../strided_ops.h"', '#include "../copy_ops.h"'):
-        if header not in refreshed:
+    for header in (
+        '#include "../strided_ops.h"',
+        '#include "../copy_ops.h"',
+        "#include <ATen/MemoryOverlap.h>",
+        "#include <ATen/NamedTensorUtils.h>",
+        "#include <ATen/TensorIterator.h>",
+        "#include <ATen/ops/empty.h>",
+        "#include <ATen/ops/empty_strided.h>",
+        "#include <c10/util/strides.h>",
+    ):
+        if header not in refreshed.split("namespace at::native::flagos", 1)[0]:
             refreshed = refreshed.replace(
                 '#include "ops.h"', '#include "ops.h"\n' + header, 1
             )
@@ -2643,6 +2738,9 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("pow.Scalar", "functional_pure", set()),
         ("pow.Tensor_Scalar", "functional_pure", set()),
         ("reciprocal", "functional_pure", set()),
+        ("round", "functional_pure", set()),
+        ("round.out", "out_variant", set()),
+        ("round_", "inplace", set()),
         ("rsqrt", "functional_pure", set()),
         ("silu", "functional_pure", set()),
         ("sqrt", "functional_pure", set()),
@@ -2696,6 +2794,9 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "pow.Scalar": "pow_scalar",
                 "pow.Tensor_Scalar": "pow_tensor_scalar",
                 "reciprocal": "reciprocal",
+                "round": "round",
+                "round.out": "round_out",
+                "round_": "round_",
                 "rsqrt": "rsqrt",
                 "silu": "silu",
                 "sqrt": "sqrt",
@@ -2720,6 +2821,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             declaration = f"{result} NllLossMeanBackwardNvidia({args_decl(args)});"
             guard = f"#if defined(FLAGOS_ACCEL_CUDA)\n{declaration}\n#endif\n"
             pattern = "(?:" + re.escape(guard) + ")?" + pattern
+        elif op == "round":
+            pattern = (
+                r"(?:// BEGIN GENERATED FLAGGEMS ROUND LAYOUT\n.*?"
+                r"// END GENERATED FLAGGEMS ROUND LAYOUT\n\n)?"
+            ) + pattern
         refreshed, count = re.subn(pattern, lambda match: kernel, refreshed, flags=re.S)
         if count != 1:
             raise ValueError(f"cannot uniquely refresh generated source route: {op}")
@@ -3534,7 +3640,13 @@ def main():
         "",
         '#include "ops.h"',
         "#include <ATen/ExpandUtils.h>",
+        "#include <ATen/MemoryOverlap.h>",
+        "#include <ATen/NamedTensorUtils.h>",
+        "#include <ATen/TensorIterator.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
+        "#include <ATen/ops/empty.h>",
+        "#include <ATen/ops/empty_strided.h>",
+        "#include <c10/util/strides.h>",
         '#include "../device_boxing.h"',
         '#include "../backends/flagos/python_op_caller.h"',
         '#include "../backends/flagos/typed_source_host.h"',
