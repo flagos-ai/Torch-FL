@@ -4,6 +4,7 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <ATen/ops/_euclidean_dist_native.h>
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 #include "native_host/backends/nvidia/linalg.h"
@@ -168,6 +169,9 @@ at::Tensor PrivEmbeddingBagPerSampleWeightsBackwardKernelPython(const at::Tensor
 
 static TypedSourceSlot PrivEuclideanDistFnSource("aten::_euclidean_dist", "flag_gems._euclidean_dist", "eb1cb732272681a2fa60a3221a9bd2860dd3c169c9482b763e60a587ce9c379a", "{\"abi\": \"eb1cb732272681a2fa60a3221a9bd2860dd3c169c9482b763e60a587ce9c379a\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems._euclidean_dist\", \"op\": \"aten::_euclidean_dist\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor PrivEuclideanDistKernelPython(const at::Tensor & x1, const at::Tensor & x2) {
+  if (x1.dim() > 2 || x2.dim() > 2) {
+    return at::native::_euclidean_dist(x1, x2);
+  }
   auto result = PrivEuclideanDistFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems._euclidean_dist", {x1, x2}); }, static_cast<const at::Tensor&>(x1), static_cast<const at::Tensor&>(x2));
   UnboxToFlagos(result);
   return result;

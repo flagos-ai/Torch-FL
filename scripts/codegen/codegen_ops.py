@@ -1326,7 +1326,15 @@ def gen_flaggems_python_kernel(
         return expression
 
     def finish(body, prelude=""):
-        if op == "argmin":
+        if op == "_euclidean_dist":
+            # The published FlagGems kernel only accepts matrices. ATen's
+            # decomposition preserves batch broadcasting and operand layouts.
+            prelude += (
+                "  if (x1.dim() > 2 || x2.dim() > 2) {\n"
+                "    return at::native::_euclidean_dist(x1, x2);\n"
+                "  }\n"
+            )
+        elif op == "argmin":
             prelude += (
                 '  TORCH_CHECK(!self.is_complex(), "argmin(): does not support complex input");\n'
                 '  TORCH_CHECK(self.scalar_type() != at::kBool, "argmin(): does not support bool input");\n'
@@ -2610,6 +2618,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             refreshed = refreshed.replace(include, include + "\n" + header, 1)
     for native_include in (
         "#include <ATen/ScalarOps.h>",
+        "#include <ATen/ops/_euclidean_dist_native.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
         "#include <ATen/ops/full_native.h>",
         "#include <ATen/ops/result_type.h>",
@@ -2649,6 +2658,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("full", "factory", {"size", "fill_value"}),
         ("index_copy_", "inplace", set()),
         ("nll_loss_backward", "functional_pure", set()),
+        ("_euclidean_dist", "functional_pure", set()),
         ("_log_softmax_backward_data", "functional_pure", {"input_dtype"}),
         ("slice_backward", "functional_pure", set()),
         ("where.self", "functional_pure", set()),
@@ -2702,6 +2712,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "full": "full",
                 "index_copy_": "index_copy_",
                 "nll_loss_backward": "nll_loss_backward",
+                "_euclidean_dist": "_euclidean_dist",
                 "_log_softmax_backward_data": "log_softmax_backward",
                 "slice_backward": "slice_backward",
                 "where.self": "where_self",
