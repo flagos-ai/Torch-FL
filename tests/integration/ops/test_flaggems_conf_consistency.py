@@ -317,7 +317,7 @@ class TestFlagGemsConfConsistency:
         and a cuDNN convolution adapter.
         """
         paths = re.findall(
-            r'CallPythonOp_\w+\("([^"]+)"',
+            r'CallPythonOp_\w+\(\s*"([^"]+)"',
             _read(_KERNELS_CC),
         )
         assert paths, f"no Python operation calls found in {_KERNELS_CC.name}"
@@ -325,6 +325,7 @@ class TestFlagGemsConfConsistency:
             f"torch_fl.compat.flaggems.reductions.{name}"
             for name in ("argmin", "max_dim", "min_dim")
         }
+        adapters.add("torch_fl.compat.flaggems.reductions.amin")
         adapters.add("torch_fl.compat.flaggems.random.fill_randn")
         adapters.add("torch_fl.accelerator.nvidia._cudnn.convolution")
         assert adapters.issubset(paths), sorted(adapters.difference(paths))

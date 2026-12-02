@@ -1326,7 +1326,30 @@ def gen_flaggems_python_kernel(
         return expression
 
     def finish(body, prelude=""):
-        if op == "argmin":
+        if op == "amin":
+            # The published generic provider rejects these dtypes, and the
+            # Kunlunxin explicit-axis provider narrows its loads to FP32.
+            prelude += (
+                "  const auto dtype = self.scalar_type();\n"
+                "  if ((dtype == at::kBool || dtype == at::kByte || dtype == at::kChar ||\n"
+                "       dtype == at::kShort || dtype == at::kInt || dtype == at::kLong ||\n"
+                "       dtype == at::kDouble) &&\n"
+                '      !FlagGemsRejectsOpDtype("amin", dtype)) {\n'
+                "    if (self.numel() == 0) {\n"
+                '      at::native::zero_numel_check_dims(self, dim, "amin()");\n'
+                "    }\n"
+                "    const auto mask = at::native::make_dim_mask(dim, self.dim());\n"
+                "    at::DimVector axes;\n"
+                "    for (const auto axis : c10::irange(self.dim())) {\n"
+                "      if (mask[axis]) axes.push_back(axis);\n"
+                "    }\n"
+                "    const auto shape = at::native::shape_from_dim_mask(self, mask, keepdim);\n"
+                "    return CallPythonOp_Generic(\n"
+                '        "torch_fl.compat.flaggems.reductions.amin",\n'
+                "        {self, at::IntArrayRef(axes), at::IntArrayRef(shape)});\n"
+                "  }\n"
+            )
+        elif op == "argmin":
             prelude += (
                 '  TORCH_CHECK(!self.is_complex(), "argmin(): does not support complex input");\n'
                 '  TORCH_CHECK(self.scalar_type() != at::kBool, "argmin(): does not support bool input");\n'
@@ -2653,6 +2676,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("slice_backward", "functional_pure", set()),
         ("where.self", "functional_pure", set()),
         *((op, "functional_pure", set()) for op in FLAGGEMS_HCU_METADATA_ADAPTERS),
+        ("amin", "functional_pure", set()),
         ("argmin", "functional_pure", set()),
         ("max.dim", "tuple_return", set()),
         ("min.dim", "tuple_return", set()),
@@ -2709,6 +2733,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "transpose.int": "transpose",
                 "unsqueeze": "unsqueeze",
                 "slice.Tensor": "slice",
+                "amin": "amin",
                 **FLAGGEMS_REDUCTION_ADAPTERS,
             }[op]
         )

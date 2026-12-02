@@ -856,6 +856,24 @@ at::Tensor AmaxKernelPython(const at::Tensor & self, at::IntArrayRef dim, bool k
 
 static TypedSourceSlot AminFnSource("aten::amin", "flag_gems.amin", "7cab71fe4bd12496fc6d3da2a73d7209e20329847c488a950ec11d5409ee3154", "{\"abi\": \"7cab71fe4bd12496fc6d3da2a73d7209e20329847c488a950ec11d5409ee3154\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.amin\", \"op\": \"aten::amin\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AminKernelPython(const at::Tensor & self, at::IntArrayRef dim, bool keepdim) {
+  const auto dtype = self.scalar_type();
+  if ((dtype == at::kBool || dtype == at::kByte || dtype == at::kChar ||
+       dtype == at::kShort || dtype == at::kInt || dtype == at::kLong ||
+       dtype == at::kDouble) &&
+      !FlagGemsRejectsOpDtype("amin", dtype)) {
+    if (self.numel() == 0) {
+      at::native::zero_numel_check_dims(self, dim, "amin()");
+    }
+    const auto mask = at::native::make_dim_mask(dim, self.dim());
+    at::DimVector axes;
+    for (const auto axis : c10::irange(self.dim())) {
+      if (mask[axis]) axes.push_back(axis);
+    }
+    const auto shape = at::native::shape_from_dim_mask(self, mask, keepdim);
+    return CallPythonOp_Generic(
+        "torch_fl.compat.flaggems.reductions.amin",
+        {self, at::IntArrayRef(axes), at::IntArrayRef(shape)});
+  }
   auto result = AminFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.amin", {self, dim, keepdim}); }, static_cast<const at::Tensor&>(self), static_cast<const at::IntArrayRef&>(dim), static_cast<const bool&>(keepdim));
   UnboxToFlagos(result);
   return result;
