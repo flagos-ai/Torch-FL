@@ -325,6 +325,25 @@ def test_hcu_eager_cos_uses_current_values_and_retains_outputs(dtype, shape):
 
 
 @pytest.mark.parametrize(
+    "operator,options", [("sort", {}), ("sort.stable", {"stable": True})]
+)
+def test_hcu_eager_sort_uses_typed_radix_host(operator, options):
+    cpu = torch.arange(33, dtype=torch.float32).reshape(1, 33)
+    if options:
+        cpu.remainder_(7)
+    value = cpu.to("flagos")
+    typed_hits = torch.ops.flagos.native_source_typed_hits
+    hits = typed_hits(f"aten::{operator}")
+    with torch.no_grad():
+        result = torch.sort(value, descending=True, **options)
+    expected = torch.sort(cpu, descending=True, **options)
+    for actual, reference in zip(result, expected):
+        assert actual.device == value.device
+        torch.testing.assert_close(actual.cpu(), reference, rtol=0, atol=0)
+    assert typed_hits(f"aten::{operator}") == hits + 1
+
+
+@pytest.mark.parametrize(
     "dtype,aten_dtype",
     [(torch.float32, "Float"), (torch.float16, "Half"), (torch.bfloat16, "BFloat16")],
 )

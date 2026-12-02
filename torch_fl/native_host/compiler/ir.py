@@ -544,7 +544,7 @@ def emit(
                 expr = "(" + a[1] + " + " + a[0] + " * " + a[2] + ")"
             elif op in ("aten::ceil", "aten::sqrt"):
                 expr = "std::" + op.split("::")[1] + "(" + a[0] + ")"
-            elif op == "aten::element_size":
+            elif op in ("prim::itemsize", "aten::element_size"):
                 expr = a[0] + ".element_size()"
             elif op == "aten::len":
                 expr = f"int64_t({a[0]}.size())"

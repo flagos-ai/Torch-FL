@@ -307,7 +307,12 @@ def dtype_membership_host(value):
 
 
 def dtype_itemsize_host(value):
-    return torch.float32.itemsize, value.dtype.itemsize
+    return (
+        torch.float32.itemsize,
+        value.dtype.itemsize,
+        value.itemsize,
+        value.element_size(),
+    )
 
 
 def integer_dtype_metadata_host(value):
@@ -488,7 +493,7 @@ def compiled_hosts(tmp_path_factory):
         (
             "DtypeItemsize",
             dtype_itemsize_host,
-            "def f(value: torch.Tensor) -> Tuple[int, int]: pass",
+            "def f(value: torch.Tensor) -> Tuple[int, int, int, int]: pass",
         ),
         (
             "IntegerDtypeMetadata",
@@ -863,9 +868,15 @@ def test_device_queries_use_the_installed_adapter_and_published_binding(
     )
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float64])
-def test_dtype_itemsize_preserves_static_and_tensor_dtypes(compiled_hosts, dtype):
-    value = torch.empty(1, dtype=dtype)
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.bool, torch.bfloat16, torch.float32, torch.float64, torch.complex128],
+)
+@pytest.mark.parametrize("shape", [(2, 3), (0, 3)])
+def test_dtype_itemsize_preserves_static_and_tensor_dtypes(
+    compiled_hosts, dtype, shape
+):
+    value = torch.empty(shape, dtype=dtype).transpose(0, 1)
     assert compiled_hosts.DtypeItemsize(value) == dtype_itemsize_host(value)
 
 
