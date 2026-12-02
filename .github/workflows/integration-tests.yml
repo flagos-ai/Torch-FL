@@ -199,12 +199,20 @@ jobs:
           printf 'path=%s\n' "$directory" >> "$GITHUB_OUTPUT"
 
       - name: Receive verified published wheels
+        id: receive-wheelhouse
         if: needs.cpu-torch.outputs.artifact_name != ''
-        uses: actions/download-artifact@v4
+        # v8 rejects stalled blob reads so the action can retry the transfer.
+        uses: actions/download-artifact@v8
         timeout-minutes: 45
         with:
           name: ${{ needs.cpu-torch.outputs.artifact_name }}
           path: ${{ steps.wheelhouse.outputs.path }}
+
+      - name: Require completed published-wheel download
+        if: needs.cpu-torch.outputs.artifact_name != '' && steps.receive-wheelhouse.outputs.download-path == ''
+        run: |
+          echo "::error::The Ascend published-wheel download did not complete."
+          exit 1
 
       # The stage is the platform's, not the pipeline's: Ascend and Kunlunxin
       # prebuild the native library in place only at `build`, and this job needs

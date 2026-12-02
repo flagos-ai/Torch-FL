@@ -342,16 +342,32 @@ def test_only_ascend_prefetches_and_other_hardware_lanes_still_run(workflow, job
     assert "!cancelled()" in consumer["if"]
     steps = consumer["steps"]
     receive = next(
-        i
-        for i, step in enumerate(steps)
-        if step.get("uses") == "actions/download-artifact@v4"
+        i for i, step in enumerate(steps) if step.get("id") == "receive-wheelhouse"
     )
+    assert steps[receive]["uses"] == "actions/download-artifact@v8"
     setup = next(
         i
         for i, step in enumerate(steps)
         if "TORCH_FL_CPU_TORCH_WHEELHOUSE" in step.get("env", {})
     )
-    assert receive < setup
+    guard = next(
+        i
+        for i, step in enumerate(steps)
+        if step.get("name") == "Require completed published-wheel download"
+    )
+    assert receive < guard < setup
+    assert steps[guard]["if"] == (
+        "needs.cpu-torch.outputs.artifact_name != '' && "
+        "steps.receive-wheelhouse.outputs.download-path == ''"
+    )
+    result = subprocess.run(
+        ["bash", "-c", steps[guard]["run"]],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 1
+    assert "::error::" in result.stdout
     assert all(
         "TORCH_FL_CPU_TORCH_WHEELHOUSE" not in step.get("run", "") for step in steps
     )
@@ -397,9 +413,7 @@ def test_delivery_does_not_reuse_a_previous_jobs_wheels(tmp_path, workflow, job)
         directories.append(path)
     assert directories[0] != directories[1]
     assert (old / "old-release.whl").read_bytes() == b"previous cohort"
-    receive = next(
-        step for step in steps if step.get("uses") == "actions/download-artifact@v4"
-    )
+    receive = next(step for step in steps if step.get("id") == "receive-wheelhouse")
     setup = next(
         step for step in steps if "TORCH_FL_CPU_TORCH_WHEELHOUSE" in step.get("env", {})
     )
