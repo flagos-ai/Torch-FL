@@ -139,10 +139,9 @@ def test_softmax_propagates_nonfinite_rows(dtype, tolerance, axis):
         ],
         dtype=dtype,
     )
-    device_input = host.to(DEVICE)
     if axis == 0:
-        host = host.T
-        device_input = device_input.as_strided(host.shape, host.stride())
+        host = host.T.contiguous()
+    device_input = host.to(DEVICE)
 
     expected = torch.softmax(host, dim=axis)
     actual = torch.softmax(device_input, dim=axis)
