@@ -20,6 +20,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -299,6 +300,146 @@ def test_ordinary_failure_stops_the_run(monkeypatch, tmp_path):
 
     assert error.value.code == 5
     assert not (tmp_path / "should_not_run").exists()
+
+
+def _hygon_job(tmp_path, ordinary, build, build_timeout="10"):
+    groups = [
+        ("flaggems_python_override", "touch anchor"),
+        ("ordinary", ordinary),
+        ("native_host_build", build),
+        ("consumer", "test -e ordinary.done && test -e verified && touch consumed"),
+    ]
+    tests = [
+        {"name": group, "group_id": group, "command": command}
+        for group, command in groups
+    ]
+    tests[2]["environment"] = {"FLAGCICD_CASE_TIMEOUT": build_timeout}
+    return subprocess.Popen(
+        [sys.executable, str(_RUNNER_PATH)],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "CI_PLAN_CONTEXT": "",
+            "INTEGRATION_TESTS": json.dumps(tests),
+            "INTEGRATION_ENVIRONMENT": "{}",
+            "INTEGRATION_WORKDIR": str(tmp_path),
+            "FLAGCICD_REPORT_DIR": str(tmp_path / "reports"),
+            "REPORT_PLATFORM": "hygon",
+            "FLAGCICD_HYGON_FLAGGEMS_WORKERS": "1",
+            "FLAGCICD_HYGON_OVERLAP_NATIVE_HOST": "1",
+            "FLAGCICD_CASE_TIMEOUT": "10",
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+
+def _groups(tmp_path):
+    return json.loads((tmp_path / "reports/groups.json").read_text())["groups"]
+
+
+def test_hygon_overlaps_one_build_and_joins_at_the_wheel_consumer(tmp_path):
+    with _hygon_job(
+        tmp_path,
+        "test -e anchor && touch ordinary.started && "
+        "until test -s builds; do sleep .02; done && touch ordinary.done",
+        'test -e anchor && echo "$FLAGCICD_GROUP_ID" >> builds && '
+        "until test -e ordinary.started; do sleep .02; done && touch verified",
+    ) as job:
+        output, _ = job.communicate(timeout=15)
+    assert job.returncode == 0, output
+    assert (tmp_path / "builds").read_text().splitlines() == ["native_host_build"]
+    assert (tmp_path / "consumed").is_file()
+    anchor, ordinary, build, consumer = _groups(tmp_path)
+    assert [g["group_id"] for g in (anchor, ordinary, build, consumer)] == [
+        "flaggems_python_override",
+        "ordinary",
+        "native_host_build",
+        "consumer",
+    ]
+    assert all(g["status"] == "passed" for g in (anchor, ordinary, build, consumer))
+    assert anchor["finished_at"] <= min(ordinary["started_at"], build["started_at"])
+    assert max(ordinary["started_at"], build["started_at"]) < min(
+        ordinary["finished_at"], build["finished_at"]
+    )
+    assert max(ordinary["finished_at"], build["finished_at"]) <= consumer["started_at"]
+
+
+@pytest.mark.parametrize(
+    ("fails", "timeout"),
+    [("ordinary", False), ("native_host_build", False), ("native_host_build", True)],
+)
+@pytest.mark.skipif(sys.platform != "linux", reason="requires the Linux subreaper")
+def test_hygon_failure_reaps_concurrent_group_and_keeps_original_exit(
+    tmp_path, fails, timeout
+):
+    # This child leaves its session and closes the output pipe before sleeping.
+    waiting = """setsid bash -c 'echo $$ > peer.pid; exec sleep 45' >/dev/null 2>&1 &"""
+    failure = "until test -s peer.pid; do sleep .02; done; exit 9"
+    if timeout:
+        failure = "exec >/dev/null 2>&1; exec sleep 45"
+    ordinary, build = (failure, waiting) if fails == "ordinary" else (waiting, failure)
+    with _hygon_job(tmp_path, ordinary, build, "2" if timeout else "10") as job:
+        output, _ = job.communicate(timeout=15)
+    expected = 124 if timeout else 9
+    assert job.returncode == expected, output
+    groups = {g["group_id"]: g for g in _groups(tmp_path)}
+    assert groups[fails]["status"] == "failed"
+    assert groups[fails]["returncode"] == expected
+    peer = "ordinary" if fails == "native_host_build" else "native_host_build"
+    assert groups[peer]["status"] == "cancelled"
+    assert groups["consumer"]["status"] == "not_run"
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "peer.pid").read_text()), 0)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires the Linux subreaper")
+def test_hygon_cancel_reaps_both_running_groups(tmp_path):
+    with _hygon_job(
+        tmp_path,
+        "echo $$ > ordinary.pid; exec sleep 45",
+        "echo $$ > build.pid; exec sleep 45",
+    ) as job:
+        deadline = time.monotonic() + 6
+        while not all(
+            (tmp_path / name).exists() for name in ("ordinary.pid", "build.pid")
+        ):
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        job.terminate()
+        output, _ = job.communicate(timeout=5)
+    assert job.returncode != 0, output
+    assert [g["status"] for g in _groups(tmp_path)] == [
+        "passed",
+        "cancelled",
+        "cancelled",
+        "not_run",
+    ]
+    for name in ("ordinary.pid", "build.pid"):
+        with pytest.raises(ProcessLookupError):
+            os.kill(int((tmp_path / name).read_text()), 0)
+
+
+@pytest.mark.parametrize(
+    ("platform", "enabled", "ids"),
+    [
+        ("hygon", "0", ["flaggems_python_override", "ordinary", "native_host_build"]),
+        ("nvidia", "1", ["flaggems_python_override", "ordinary", "native_host_build"]),
+        ("hygon", "1", ["ordinary", "native_host_build"]),
+        ("hygon", "1", ["flaggems_python_override", "ordinary"]),
+        ("hygon", "1", ["native_host_build", "ordinary", "flaggems_python_override"]),
+        ("hygon", "1", ["flaggems_python_override", "native_host_build"]),
+    ],
+)
+def test_integration_runner_preserves_serial_plans(platform, enabled, ids):
+    seen = []
+    _RUNNER.run_groups(
+        [{"group_id": group} for group in ids],
+        {"REPORT_PLATFORM": platform, "FLAGCICD_HYGON_OVERLAP_NATIVE_HOST": enabled},
+        seen.append,
+    )
+    assert seen == list(range(len(ids)))
 
 
 def test_failure_summary_is_not_tolerated_even_when_opted_in(monkeypatch, tmp_path):
