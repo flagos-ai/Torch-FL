@@ -40,6 +40,37 @@ def fill_randn(out, seed: int):
     return out
 
 
+def fill_low_precision_uniform(samples, levels):
+    """Fill a flat view with a uniform grid of exactly representable values."""
+    import torch
+    import triton
+    from flag_gems.ops.mul import mul
+    from flag_gems.ops.randint import randint_kernel
+    from flag_gems.runtime import torch_device_fn
+    from flag_gems.utils.random_utils import philox_backend_seed_offset
+
+    from torch_fl.native_host import _hosts
+
+    count = samples.numel()
+    block = 128
+    with torch_device_fn.device(samples.device):
+        if not count:
+            philox_backend_seed_offset(0)
+            return samples
+        integers = torch.empty_like(samples)
+        draw = _hosts.resolve(randint_kernel) if _hosts is not None else randint_kernel
+        scale = _hosts.resolve(mul) if _hosts is not None else mul
+        # Keep the published rand/randint reservation of one counter per group of four samples.
+        seed, offset = philox_backend_seed_offset(triton.cdiv(count, 4))
+        draw[(triton.cdiv(count, block * 4),)](
+            integers, count, levels, seed, offset, block
+        )
+        # A power-of-two modulus is unbiased. Both the integers and their
+        # scaled values are exactly representable in the destination type.
+        scale(integers, 1.0 / levels, out=samples)
+    return samples
+
+
 def _is_philox_binding(func) -> bool:
     """Is ``func`` the bridge's patched seed function, from any torch_fl copy?"""
     handle = getattr(func, "__self__", None)

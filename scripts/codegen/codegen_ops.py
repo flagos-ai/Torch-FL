@@ -1358,6 +1358,33 @@ def gen_flaggems_python_kernel(
                 f"  return at::native::flagos::{target}({', '.join(n for _, n in args)});\n"
                 "#endif\n"
             )
+        if op in ("rand", "rand_like"):
+            is_like = op == "rand_like"
+            default_dtype = (
+                "self.scalar_type()"
+                if is_like
+                else "at::typeMetaToScalarType(at::get_default_dtype())"
+            )
+            target_args = "device, &self" if is_like else "device"
+            allocation = (
+                "at::empty_like(self, scalar_type, layout, target, pin_memory, memory_format)"
+                if is_like
+                else "at::empty(size, scalar_type, layout, target, pin_memory, std::nullopt)"
+            )
+            prelude += (
+                f"  const auto scalar_type = dtype.value_or({default_dtype});\n"
+                "  if (scalar_type == at::kHalf || scalar_type == at::kBFloat16) {\n"
+                f"    const auto target = TypedSourceFactoryDevice({target_args});\n"
+                "    if (target.is_privateuseone()) {\n"
+                f"      auto out = {allocation};\n"
+                "      at::AutoDispatchBelowADInplaceOrView guard;\n"
+                "      auto samples = out.as_strided({out.numel()}, {1});\n"
+                "      const int64_t levels = scalar_type == at::kHalf ? 2048 : 256;\n"
+                '      CallPythonOp_Generic("torch_fl.compat.flaggems.random.fill_low_precision_uniform", {samples, levels});\n'
+                "      return out;\n"
+                "    }\n"
+                "  }\n"
+            )
         if op in ("mm", "mm.out", "bmm", "bmm.out"):
             out_arg = ", &out" if op.endswith(".out") else ""
             returned = "out" if out_arg else "result"
@@ -2647,6 +2674,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("silu", "functional_pure", set()),
         ("sqrt", "functional_pure", set()),
         ("full", "factory", {"size", "fill_value"}),
+        ("rand", "factory", {"size"}),
+        ("rand_like", "like_factory", {"self"}),
         ("index_copy_", "inplace", set()),
         ("nll_loss_backward", "functional_pure", set()),
         ("_log_softmax_backward_data", "functional_pure", {"input_dtype"}),
@@ -2700,6 +2729,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "silu": "silu",
                 "sqrt": "sqrt",
                 "full": "full",
+                "rand": "rand",
+                "rand_like": "rand_like",
                 "index_copy_": "index_copy_",
                 "nll_loss_backward": "nll_loss_backward",
                 "_log_softmax_backward_data": "log_softmax_backward",
