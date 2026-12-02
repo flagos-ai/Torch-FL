@@ -1,0 +1,177 @@
+--- Reduce.cuh
++++ FlagOSReduce.cuh
+@@ -4 +3,0 @@
+-#include <ATen/cuda/CUDAContext.h>
+@@ -10 +8,0 @@
+-#include <ATen/native/cuda/MemoryAccess.cuh>
+@@ -13 +10,0 @@
+-#include <c10/cuda/CUDACachingAllocator.h>
+@@ -21 +17,0 @@
+-#include <ATen/native/cuda/jit_utils.h>
+@@ -936,35 +931,0 @@
+-inline void launch_jitted_reduce_kernel(
+-    std::mutex &jiterator_mutex,
+-    std::array<at::cuda::jit::NvrtcFunction, 3> &fn_cache,
+-    const at::cuda::jit::KernelDescriptor &desc,
+-    int vt0, const ReduceConfig& config, const void *reduction) {
+-  dim3 block = config.block();
+-  dim3 grid = config.grid();
+-
+-  int shared_memory = config.shared_memory_size();
+-  at::cuda::jit::NvrtcFunction* fn_ptr;
+-  switch(config.output_vec_size) {
+-  case 4:
+-    fn_ptr = &fn_cache[0];
+-    break;
+-  case 2:
+-    fn_ptr = &fn_cache[1];
+-    break;
+-  default:
+-    fn_ptr = &fn_cache[2];
+-  }
+-  if (!fn_ptr->function) {
+-    int max_threads_codegen =
+-        max_reduce_threads(desc.f_inputs_type) / config.output_vec_size;
+-    auto code = at::cuda::jit::generate_reduction_code(
+-        desc, vt0, true, false, config.output_vec_size, max_threads_codegen);
+-
+-    *fn_ptr = at::cuda::jit::jit_pwise_function(code, "reduction_" + desc.name);
+-  }
+-  constexpr int kernel_args = 1;
+-  const void* args[kernel_args];
+-  args[0] = reduction;
+-  at::cuda::jit::launch_jitted_pwise_function(*fn_ptr, args, grid, block, shared_memory);
+-}
+-
+-
+@@ -983 +944 @@
+-      auto& allocator = *c10::cuda::CUDACachingAllocator::get();
++      auto& allocator = *c10::GetAllocator(c10::DeviceType::PrivateUse1);
+@@ -1296 +1257 @@
+-    auto& allocator = *c10::cuda::CUDACachingAllocator::get();
++    auto& allocator = *c10::GetAllocator(c10::DeviceType::PrivateUse1);
+@@ -1327,118 +1287,0 @@
+-//TODO this is 100 lines of almost-copy-paste, because we have to have different template args for this function
+-//try unifying with gpu_reduce_kernel
+-template <char const* name, typename scalar_t, typename out_scalar_t, int vt0=4, typename ident_t=double>
+-inline void jitted_gpu_reduce_kernel(TensorIterator& iter, const std::string& func, ident_t ident=0,
+-                              AccumulationBuffer* acc_buf_ptr=nullptr, int64_t base_idx=0) {
+-  AT_ASSERT(iter.numel() > 0 && iter.ntensors() - iter.noutputs() == 1 && iter.noutputs() >= 1);
+-
+-  //TODO - this will be different for more complicated reductions, but for now reductions using
+-  //func_wrapper all have arg_t = opmath
+-  using arg_t = at::opmath_type<scalar_t>;
+-  // at::Half/at::ComplexHalf overflows easily as it's range is very small.
+-  // So when scalar_t and out_scalar_t are at::Half/at::ComplexHalf, we
+-  // set can_accumulate_in_output to False.
+-  static constexpr bool is_inp_out_type_half_or_chalf =
+-      (std::is_same_v<at::Half, scalar_t> &&
+-       std::is_same_v<at::Half, out_scalar_t> ) ||
+-      (std::is_same_v<c10::complex<Half>, scalar_t> &&
+-       std::is_same_v<c10::complex<Half>, out_scalar_t>);
+-  // at::BFloat16 has lower precision and can lead to rounding errors.
+-  // So when scalar_t and out_scalar_t are at::BFloat16, we
+-  // set can_accumulate_in_output to False.
+-  static constexpr bool is_inp_out_type_bfloat16 =
+-      (std::is_same_v<at::BFloat16, scalar_t> &&
+-       std::is_same_v<at::BFloat16, out_scalar_t>);
+-  static constexpr bool can_accumulate_in_output =
+-      std::is_convertible_v<arg_t, out_scalar_t> &&
+-      !(is_inp_out_type_half_or_chalf || is_inp_out_type_bfloat16);
+-
+-  bool can_use_32bit_indexing = iter.can_use_32bit_indexing();
+-  std::unique_ptr<AccumulationBuffer> owned_buf_ptr;
+-
+-  // The acc_buf_ptr is a shared pointer. It is create at the first entrance and
+-  // reused by all recursive function calls.
+-  if (acc_buf_ptr == NULL) {
+-    // acc_buf_ptr holds buffer used for accumulation among multiple sub_iter
+-    // when accumulation in output is not possible.
+-    if (!can_accumulate_in_output && !can_use_32bit_indexing) {
+-      int64_t output_memory_size = iter.element_size(0);
+-      for (int dim = 0; dim < iter.ndim(); dim++) {
+-        output_memory_size = std::max(output_memory_size, iter.shape()[dim] * iter.strides(0)[dim]);
+-      }
+-      output_memory_size /= iter.element_size(0); //iter.strides is in bytes
+-      owned_buf_ptr.reset(new AccumulationBuffer(sizeof(out_scalar_t), //TODO
+-                                                 sizeof(out_scalar_t),
+-                                                 (char*) iter.data_ptr(0),
+-                                                 output_memory_size * sizeof(out_scalar_t))); //TODO
+-    } else {
+-      owned_buf_ptr.reset(new AccumulationBuffer());
+-    }
+-    acc_buf_ptr = owned_buf_ptr.get();
+-  }
+-
+-  if (!can_use_32bit_indexing) {
+-    for (auto& sub_iter : iter.with_32bit_indexing()) {
+-      int64_t sub_iter_base_idx = sub_iter.view_offsets()[0];
+-
+-      jitted_gpu_reduce_kernel<name, scalar_t, out_scalar_t, vt0>(sub_iter, func, ident,
+-          acc_buf_ptr, sub_iter_base_idx);
+-    }
+-    return;
+-  }
+-
+-  //TODO - for now we support a single input, we may be able to relax this constraint
+-  const char* in_data = (char*)iter.data_ptr(iter.ntensors() - 1);
+-  char* out_data = (char*)iter.data_ptr(0);
+-  const auto noutputs = iter.noutputs();
+-  std::optional<char*> out_data_extra;
+-  if (noutputs > 1) {
+-    out_data_extra = (char*)iter.data_ptr(1);
+-  } else {
+-    out_data_extra = std::nullopt;
+-  }
+-  char* acc_data = acc_buf_ptr->get_acc_slice(out_data);
+-
+-  ReduceConfig config = setReduceConfig<arg_t, scalar_t, vt0>(iter);
+-
+-  at::DataPtr buffer;
+-  at::DataPtr semaphores;
+-  if (config.should_global_reduce()) {
+-    auto& allocator = *c10::cuda::CUDACachingAllocator::get();
+-    buffer = allocator.allocate(config.global_memory_size());
+-    semaphores = allocator.allocate(config.semaphore_size());
+-
+-    auto stream = at::cuda::getCurrentCUDAStream();
+-    AT_CUDA_CHECK(cudaMemsetAsync(semaphores.get(), 0, config.semaphore_size(), stream));
+-  }
+-
+-  AT_ASSERT(can_use_32bit_indexing);
+-  auto output_calc = make_output_calculator<uint32_t>(iter);
+-  auto input_calc = make_input_calculator<uint32_t>(iter);
+-  auto reduce = ReduceJitOp<scalar_t, out_scalar_t>(
+-      config,
+-      input_calc,
+-      output_calc,
+-      in_data,
+-      out_data,
+-      out_data_extra,
+-      acc_data,
+-      buffer.get(),
+-      (int*)semaphores.get(),
+-      ident,
+-      noutputs,
+-      base_idx);
+-  reduce.accumulate = iter.should_accumulate();
+-  reduce.final_output = iter.is_final_output();
+-
+-  constexpr int nInputs = 1;
+-  constexpr int nOutputs = 1;
+-  static auto desc = at::cuda::jit::make_kernel_descriptor<
+-    out_scalar_t, scalar_t>(name, func, nInputs, nOutputs);
+-
+-  static std::mutex jiterator_mutex;
+-  static std::vector<std::array<at::cuda::jit::NvrtcFunction, 3>> fn_cache(c10::cuda::device_count());
+-  auto &cache = fn_cache[iter.device().index()];
+-
+-  launch_jitted_reduce_kernel(
+-      jiterator_mutex, cache, desc, vt0, config, &reduce);
+-}
+@@ -1447,4 +1290 @@
+-
+-#else
+-#error "This file should not be included when either TORCH_STABLE_ONLY or TORCH_TARGET_VERSION is defined."
+-#endif  // !defined(TORCH_STABLE_ONLY) && !defined(TORCH_TARGET_VERSION)
++#endif
