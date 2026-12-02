@@ -20,7 +20,7 @@
 //
 // Do not hand-edit. Regenerate after changing that set:
 //   python3 scripts/codegen/codegen_kunlunxin_flaggems.py
-// Total: 251 ops registered here, 39 further FlagGems ops already claimed by kunlunxin_register.inc.
+// Total: 252 ops registered here, 39 further FlagGems ops already claimed by kunlunxin_register.inc.
 
   m.impl("_linalg_eigvals", WrapperPrivLinalgEigvals);
   m.impl("_prelu_kernel", WrapperPrivPreluKernel);
@@ -38,6 +38,7 @@
   m.impl("amax", WrapperAmax);
   m.impl("amin", WrapperAmin);
   m.impl("aminmax", WrapperAminmax);
+  m.impl("aminmax.out", WrapperAminmaxOut);
   m.impl("angle", WrapperAngle);
   m.impl("any", WrapperAny);
   m.impl("any.dim", WrapperAnyDim);

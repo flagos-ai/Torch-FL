@@ -70,9 +70,101 @@ def test_aminmax_uses_logical_global_values(values, shape, stride, dtype, keepdi
         torch.testing.assert_close(
             value.cpu(), reference, rtol=0, atol=0, equal_nan=True
         )
+
+    outputs = tuple(
+        torch.empty(0, dtype=device.dtype, device=device.device) for _ in expected
+    )
+    returned = torch.aminmax(device, keepdim=keepdim, out=outputs)
+    for value, output, reference in zip(returned, outputs, expected):
+        assert value is output
+        assert value.device == device.device
+        torch.testing.assert_close(
+            value.cpu(), reference, rtol=0, atol=0, equal_nan=True
+        )
     torch.testing.assert_close(
         device_storage.cpu(), storage, rtol=0, atol=0, equal_nan=True
     )
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("keepdim", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_aminmax_out_preserves_strided_destination_views(keepdim, dtype):
+    storage = torch.tensor(
+        [[99, 1, 99, float("nan"), 99, -3, 99, 4], [99, -5, 99, -2, 99, 7, 99, 1]],
+        dtype=dtype,
+    ).flatten()
+    host = storage.as_strided((2, 4), (8, 2), 1)
+    device = storage.to("flagos:0").as_strided((2, 4), (8, 2), 1)
+    expected = torch.aminmax(host, dim=-1, keepdim=keepdim)
+    for value, reference in zip(
+        torch.aminmax(device, dim=-1, keepdim=keepdim), expected
+    ):
+        assert value.device == device.device
+        torch.testing.assert_close(
+            value.cpu(), reference, rtol=0, atol=0, equal_nan=True
+        )
+
+    backing = [torch.full((6,), -123.0, dtype=device.dtype) for _ in expected]
+    device_backing = [values.to(device.device) for values in backing]
+    strides = (2, 1) if keepdim else (2,)
+    outputs = tuple(
+        values.as_strided(reference.shape, strides, 1)
+        for values, reference in zip(device_backing, expected)
+    )
+
+    returned = torch.aminmax(device, dim=-1, keepdim=keepdim, out=outputs)
+    for value, output, reference, host_backing, result in zip(
+        returned, outputs, expected, backing, device_backing
+    ):
+        assert value is output
+        assert value.stride() == strides
+        assert value.device == device.device
+        host_backing.as_strided(reference.shape, strides, 1).copy_(reference)
+        torch.testing.assert_close(
+            result.cpu(), host_backing, rtol=0, atol=0, equal_nan=True
+        )
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "shape,dim,keepdim",
+    [((), 0, True), ((), -1, False), ((0, 3), 1, False), ((0, 3), 1, True)],
+    ids=["scalar-dim", "scalar-negative-dim", "empty-output", "empty-keepdim"],
+)
+def test_aminmax_out_handles_scalar_and_empty_results(shape, dim, keepdim):
+    host = torch.full(shape, -3.5)
+    device = host.to("flagos:0")
+    expected = torch.aminmax(host, dim=dim, keepdim=keepdim)
+    for value, reference in zip(
+        torch.aminmax(device, dim=dim, keepdim=keepdim), expected
+    ):
+        assert value.device == device.device
+        torch.testing.assert_close(value.cpu(), reference, rtol=0, atol=0)
+
+    outputs = tuple(
+        torch.empty(0, dtype=device.dtype, device=device.device) for _ in expected
+    )
+
+    returned = torch.aminmax(device, dim=dim, keepdim=keepdim, out=outputs)
+    for value, output, reference in zip(returned, outputs, expected):
+        assert value is output
+        assert value.device == device.device
+        torch.testing.assert_close(value.cpu(), reference, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_aminmax_global_out_supports_aliased_outputs():
+    host = torch.tensor([-3, 2, 9], dtype=torch.int32)
+    device = host.to("flagos:0")
+    output = device.as_strided((), (), 1)
+    reference = host.as_strided((), (), 1)
+
+    torch.aminmax(host, out=(reference, reference))
+    returned = torch.aminmax(device, out=(output, output))
+    assert returned[0] is output
+    assert returned[1] is output
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
 
 
 @pytest.mark.anyplatform

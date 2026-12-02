@@ -1880,7 +1880,20 @@ def gen_flaggems_python_kernel(
         # The published global reduction and its NaN check read flat offsets.
         # Keep the input rank for keepdim and pack strided data only once.
         layout_prelude += (
-            "  const bool global_nonempty = !dim.has_value() && self.numel() != 0;\n"
+            "  const auto reduction_dim = dim ? std::optional<int64_t>(at::maybe_wrap_dim(*dim, self.dim()))\n"
+            "                                 : std::nullopt;\n"
+            "  if (reduction_dim) {\n"
+            '    at::native::zero_numel_check_dims(self, *reduction_dim, "aminmax");\n'
+            "    if (self.dim() == 0) {\n"
+            '      TORCH_CHECK(!self.is_complex(), "aminmax not implemented for ", self.scalar_type());\n'
+            "      return {self.clone(), self.clone()};\n"
+            "    }\n"
+            "    if (self.numel() == 0) {\n"
+            "      const auto shape = at::meta::get_reduction_shape(self, *reduction_dim, keepdim);\n"
+            "      return {at::empty(shape, self.options()), at::empty(shape, self.options())};\n"
+            "    }\n"
+            "  }\n"
+            "  const bool global_nonempty = !reduction_dim && self.numel() != 0;\n"
             "  at::Tensor packed;\n"
             "  if (global_nonempty && !self.is_contiguous()) {\n"
             "    packed = at::empty(self.sizes(), self.options());\n"
@@ -1896,6 +1909,7 @@ def gen_flaggems_python_kernel(
             "  const auto& reduction_input = packed.defined() ? packed : self;\n"
         )
         layout_names["self"] = "reduction_input"
+        layout_names["dim"] = "reduction_dim"
     if op == "slice_backward":
         # The published kernel uses linear source offsets, including when
         # CatBackward provides a gradient view with gaps between rows.
@@ -1997,15 +2011,16 @@ def gen_flaggems_python_kernel(
         make = ", ".join(f"result[{i}]" for i in range(n))
         correction = ""
         if op == "aminmax":
-            # FlagGems 5.4.0 can ignore NaNs in either global reduction stage.
+            # FlagGems 5.4.0 can ignore NaNs in its global and dimensioned kernels.
             # Ascend's ordinary route has an on-device comparison for x != x.
             correction = (
-                "  if (global_nonempty && self.is_floating_point()) {\n"
+                "  if (self.numel() != 0 && self.is_floating_point()) {\n"
                 "#if defined(USE_ASCEND)\n"
-                "    const auto has_nan = at::any(at::ne(reduction_input, reduction_input));\n"
+                "    const auto nan_mask = at::ne(reduction_input, reduction_input);\n"
                 "#else\n"
-                "    const auto has_nan = at::any(at::isnan(reduction_input));\n"
+                "    const auto nan_mask = at::isnan(reduction_input);\n"
                 "#endif\n"
+                "    const auto has_nan = reduction_dim ? at::any(nan_mask, *reduction_dim, keepdim) : at::any(nan_mask);\n"
                 "    const auto nan = at::full({}, std::numeric_limits<double>::quiet_NaN(), self.options());\n"
                 "    return {at::where(has_nan, nan, result[0]), at::where(has_nan, nan, result[1])};\n"
                 "  }\n"
@@ -2126,6 +2141,7 @@ FLAGGEMS_OUT_ADAPTERS = {
     "mean.out": "mean.dim",
     "cat.out": "cat",
 }
+FLAGGEMS_MULTI_OUT_ADAPTERS = {"aminmax.out": "aminmax"}
 # The pinned Hygon wheel exposes the sampling kernel beneath this factory.
 FLAGGEMS_FACTORY_ADAPTERS = {"randn.generator"}
 
@@ -2603,7 +2619,80 @@ def gen_flaggems_out_adapters(funcs):
             "} // namespace at::native::flagos",
             "#endif",
         ]
-    lines.append("// END GENERATED FLAGGEMS OUT ADAPTERS")
+    op = "aminmax.out"
+    fn_type, dispatcher = schema_to_cpp_name(op)
+    _, source_dispatcher = schema_to_cpp_name(FLAGGEMS_MULTI_OUT_ADAPTERS[op])
+    _, result, args = signature(funcs[op])
+    lines += [
+        "#if defined(FLAGOS_FLAGGEMS_PYTHON)",
+        "#include <ATen/MemoryOverlap.h>",
+        "#include <ATen/native/CPUFallback.h>",
+        "#include <ATen/native/Resize.h>",
+        "#include <ATen/ops/aminmax_meta.h>",
+        "#include <ATen/ops/aminmax_ops.h>",
+        '#include "../fallback.h"',
+        "namespace at::native::flagos {",
+        "namespace {",
+        "struct AminmaxOutMeta final : at::meta::structured_aminmax {",
+        "  at::Tensor& min;",
+        "  at::Tensor& max;",
+        "  AminmaxOutMeta(at::Tensor& min, at::Tensor& max) : min(min), max(max) {}",
+        "  const at::Tensor& maybe_get_output(int64_t index) override { return index == 0 ? min : max; }",
+        "  void set_output_raw_strided(int64_t index, at::IntArrayRef sizes, at::IntArrayRef,",
+        "                              at::TensorOptions options, at::DimnameList) override {",
+        "    auto& out = index == 0 ? min : max;",
+        '    TORCH_CHECK(out.dtype() == options.dtype(), "Expected out tensor to have dtype ",',
+        '                options.dtype(), ", but got ", out.dtype(), " instead");',
+        '    TORCH_CHECK(out.device() == options.device(), "Expected out tensor to have device ",',
+        '                options.device(), ", but got ", out.device(), " instead");',
+        "    at::native::resize_output(out, sizes);",
+        "  }",
+        "};",
+        "",
+        "bool AminmaxOutputsOverlap(const at::Tensor& min, const at::Tensor& max) {",
+        "  if (!min.is_alias_of(max)) return false;",
+        "  const auto overlap = at::get_overlap_status(min, max);",
+        "  if (overlap == at::MemOverlapStatus::Full || overlap == at::MemOverlapStatus::Partial) return true;",
+        "  if (overlap != at::MemOverlapStatus::TooHard || min.numel() == 0 || max.numel() == 0 ||",
+        "      min.dtype() != max.dtype()) return false;",
+        "  const auto offset = max.storage_offset() - min.storage_offset();",
+        "  if (offset == 0) return true;",
+        "  // Equal-stride vectors overlap only when their storage positions align.",
+        "  if (min.dim() == 1 && max.dim() == 1 && min.stride(0) == max.stride(0) && min.stride(0) > 0) {",
+        "    const auto distance = offset > 0 ? offset : -offset;",
+        "    return distance % min.stride(0) == 0 &&",
+        "           distance / min.stride(0) < (offset > 0 ? min.numel() : max.numel());",
+        "  }",
+        "  return false;",
+        "}",
+        "}",
+        f"{result} AminmaxOutAdapter({args_decl(args)}) {{",
+        "  const auto overlapping_out = [&] {",
+        "    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::aminmax_out>::call(",
+        "        self, dim, keepdim, min, max);",
+        "  };",
+        "  // Dimensioned overlapping destinations depend on store order in the native kernel.",
+        "  if (dim && AminmaxOutputsOverlap(min, max)) return overlapping_out();",
+        "  AminmaxOutMeta meta(min, max);",
+        "  meta.meta(self, dim, keepdim);",
+        "  if (self.numel() == 0) return {min, max};",
+        "  if (dim && AminmaxOutputsOverlap(min, max)) return overlapping_out();",
+        "  at::assert_no_internal_overlap(min);",
+        "  at::assert_no_internal_overlap(max);",
+        "  if (dim) {",
+        "    at::assert_no_partial_overlap(min, self);",
+        "    at::assert_no_partial_overlap(max, self);",
+        "  }",
+        f"  auto [low, high] = {source_dispatcher}(self, dim, keepdim);",
+        "  if (!TryGemsDeviceCopy(low, min)) min.copy_(low);",
+        "  if (!TryGemsDeviceCopy(high, max)) max.copy_(high);",
+        "  return {min, max};",
+        "}",
+        f"REGISTER_IMPL_TO_DISPATCHER({fn_type}, {dispatcher}, Backend::kFlagGems, AminmaxOutAdapter)",
+        "} // namespace at::native::flagos",
+        "#endif",
+        "// END GENERATED FLAGGEMS OUT ADAPTERS",
+    ]
     return "\n".join(lines) + "\n"
 
 
@@ -3376,14 +3465,20 @@ def main():
         conf = repo_root / "torch_fl/configs/backends_nvidia.conf"
         current = conf.read_text()
         expected = current
-        for op in NVIDIA_NATIVE_TRAINING_ADAPTERS:
+        routes = dict.fromkeys(NVIDIA_NATIVE_TRAINING_ADAPTERS, "flaggems")
+        routes["aminmax.out"] = (
+            "flaggems"
+            if re.search(r"(?m)^aminmax = flaggems(?=[ \t]*(?:;|#|$))", current)
+            else "none"
+        )
+        for op, backend in routes.items():
             expected, count = re.subn(
                 rf"(?m)^{re.escape(op)} = (?:none|flaggems)(?=[ \t]*(?:;|#|$))",
-                f"{op} = flaggems",
+                f"{op} = {backend}",
                 expected,
             )
             if count != 1:
-                raise ValueError(f"cannot uniquely refresh NVIDIA training route: {op}")
+                raise ValueError(f"cannot uniquely refresh NVIDIA out route: {op}")
         if current != expected:
             if check:
                 raise SystemExit("stale NVIDIA out routes")
@@ -3957,10 +4052,19 @@ def main():
         n_held_off_flaggems = 0
         n_metadata_override = 0
         config_ops = op_info.keys() | {sdpa_op}
+        functional_ops = (
+            (flaggems_py.keys() & config_ops)
+            - metadata_route_overrides
+            - flaggems_route_exceptions
+            - measured_flaggems_rollback
+            - flaggems_forced_off
+        )
         for op in sorted(config_ops):
             if op == sdpa_op:
                 backend = sdpa_backend
-            elif op in NVIDIA_NATIVE_TRAINING_ADAPTERS:
+            elif op in NVIDIA_NATIVE_TRAINING_ADAPTERS or (
+                op == "aminmax.out" and "aminmax" in functional_ops
+            ):
                 backend = "flaggems"
             elif op in metadata_route_overrides:
                 backend = fallback_key

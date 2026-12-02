@@ -122,7 +122,7 @@
 //   - view_as_real
 //   - where.self_out
 //
-// Total: 589 ops registered here, 9 further FlagGems ops already claimed by iluvatar_register.inc.
+// Total: 590 ops registered here, 9 further FlagGems ops already claimed by iluvatar_register.inc.
 
   m.impl("_adaptive_avg_pool2d", WrapperPrivAdaptiveAvgPool2d);
   m.impl("_adaptive_avg_pool2d_backward", WrapperPrivAdaptiveAvgPool2dBackward);
@@ -207,6 +207,7 @@
   m.impl("amax", WrapperAmax);
   m.impl("amin", WrapperAmin);
   m.impl("aminmax", WrapperAminmax);
+  m.impl("aminmax.out", WrapperAminmaxOut);
   m.impl("angle", WrapperAngle);
   m.impl("any", WrapperAny);
   m.impl("any.dim", WrapperAnyDim);
