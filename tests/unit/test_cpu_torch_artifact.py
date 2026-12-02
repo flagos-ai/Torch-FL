@@ -60,6 +60,70 @@ def test_delivered_wheels_match_the_original_cohort(tmp_path):
     assert result["torch_wheel"] == TORCH
 
 
+@pytest.mark.parametrize("failure", [None, "different-cohort", "damaged-wheel"])
+def test_ascend_cache_materializes_only_the_verified_cohort(tmp_path, failure):
+    source = tmp_path / "download"
+    source.mkdir()
+    torch_sha = _cohort(source)
+    cohort_sha = RECEIVE.checksum(source / "cohort.json")
+    cache = tmp_path / "cache"
+    assert RECEIVE.stage_cached_cohort(source, cache, cohort_sha, store=True)
+
+    if failure == "different-cohort":
+        cohort_sha = "0" * 64
+    if failure == "damaged-wheel":
+        (cache / "cohort" / TORCH).write_bytes(b"partial")
+    destination = tmp_path / "next-job"
+    destination.mkdir()
+    restored = RECEIVE.stage_cached_cohort(destination, cache, cohort_sha)
+    if failure:
+        assert not restored and not list(destination.iterdir())
+    else:
+        assert restored
+        assert (
+            CPU.verify(destination, VERSION, torch_sha, INDEX)["torch_wheel"] == TORCH
+        )
+        (destination / TORCH).write_bytes(b"job-private edit")
+        assert RECEIVE.checksum(cache / "cohort" / TORCH) == torch_sha
+
+
+def test_cached_wheelhouse_bypasses_network_on_a_verified_hit(tmp_path, monkeypatch):
+    source = tmp_path / "download"
+    source.mkdir()
+    _cohort(source)
+    cohort_sha = RECEIVE.checksum(source / "cohort.json")
+    cache = tmp_path / "cache"
+    assert RECEIVE.stage_cached_cohort(source, cache, cohort_sha, store=True)
+    destination = tmp_path / "next-job"
+    destination.mkdir()
+    monkeypatch.delenv("TORCH_FL_ARTIFACT_TOKEN", raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "receive_cpu_torch.py",
+            "--directory",
+            str(destination),
+            "--repository",
+            "test/repo",
+            "--artifact-id",
+            "1",
+            "--run-id",
+            "1",
+            "--name",
+            "unneeded-artifact",
+            "--sha256",
+            "0" * 64,
+            "--cache-root",
+            str(cache),
+            "--cohort-sha256",
+            cohort_sha,
+        ],
+    )
+    RECEIVE.main()
+    assert RECEIVE.checksum(destination / "cohort.json") == cohort_sha
+
+
 @pytest.fixture
 def ranged_artifact(tmp_path, monkeypatch):
     original = tmp_path / "producer"
@@ -520,6 +584,14 @@ def test_only_ascend_prefetches_and_other_hardware_lanes_still_run(workflow, job
     )
     assert consumer["permissions"]["actions"] == "read"
     assert steps[receive]["timeout-minutes"] == 45
+    assert (
+        steps[receive]["env"]["COHORT_SHA256"]
+        == "${{ needs.cpu-torch.outputs.cohort_sha256 }}"
+    )
+    seed_gate = steps[receive]["env"]["CACHE_SEED_ALLOWED"]
+    assert "github.event_name == 'push'" in seed_gate
+    assert "github.ref == 'refs/heads/main'" in seed_gate
+    assert "inputs.checkout_ref == github.sha" in seed_gate
     checkout = steps[receive - 1]
     assert checkout["with"]["ref"] == "${{ github.workflow_sha }}"
     assert checkout["with"]["persist-credentials"] is False

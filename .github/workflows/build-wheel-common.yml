@@ -140,13 +140,23 @@ jobs:
           ARTIFACT_ID: ${{ needs.cpu-torch.outputs.artifact_id }}
           ARTIFACT_NAME: ${{ needs.cpu-torch.outputs.artifact_name }}
           ARTIFACT_DIGEST: ${{ needs.cpu-torch.outputs.artifact_digest }}
+          COHORT_SHA256: ${{ needs.cpu-torch.outputs.cohort_sha256 }}
+          CACHE_SEED_ALLOWED: >-
+            ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+                (inputs.checkout_repository == '' || inputs.checkout_repository == github.repository) &&
+                (inputs.checkout_ref == '' || inputs.checkout_ref == github.sha) }}
           WHEELHOUSE_PATH: ${{ steps.wheelhouse.outputs.path }}
         run: |
           set -euo pipefail
+          runner_root=$(dirname "${RUNNER_WORKSPACE:-${GITHUB_WORKSPACE}/..}")
+          cache_args=(--cache-root "$runner_root/.torch-fl-ascend-wheelhouse/${GITHUB_REPOSITORY_ID:?}" --cohort-sha256 "$COHORT_SHA256")
+          if [[ "$CACHE_SEED_ALLOWED" == true ]]; then
+            cache_args+=(--seed-cache)
+          fi
           python3.11 -I wheelhouse-control/.github/scripts/receive_cpu_torch.py \
             --directory "$WHEELHOUSE_PATH" --repository "$GITHUB_REPOSITORY" \
             --artifact-id "$ARTIFACT_ID" --run-id "$GITHUB_RUN_ID" \
-            --name "$ARTIFACT_NAME" --sha256 "$ARTIFACT_DIGEST"
+            --name "$ARTIFACT_NAME" --sha256 "$ARTIFACT_DIGEST" "${cache_args[@]}"
           printf 'download-path=%s\n' "$WHEELHOUSE_PATH" >> "$GITHUB_OUTPUT"
 
       - name: Require completed published-wheel download

@@ -5,6 +5,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import hashlib
 from http.client import HTTPException
 import json
@@ -174,6 +175,71 @@ def unpack(archive, directory):
                 shutil.copyfileobj(source, target)
 
 
+def checksum(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def copy_verified_cohort(source, destination, expected_digest):
+    manifest = source / "cohort.json"
+    if source.is_symlink() or manifest.is_symlink():
+        raise DeliveryError("Wheelhouse cache paths must be regular")
+    content = manifest.read_bytes()
+    if hashlib.sha256(content).hexdigest() != expected_digest:
+        raise DeliveryError("Cached manifest differs from the published cohort")
+    record = json.loads(content)
+    wheels = record["files"]
+    if record["schema_version"] != 1 or not wheels:
+        raise DeliveryError("Invalid cached wheelhouse manifest")
+    if {entry.name for entry in source.iterdir()} != {manifest.name, *wheels}:
+        raise DeliveryError("Cached wheelhouse files differ from the manifest")
+    destination.mkdir()
+    (destination / manifest.name).write_bytes(content)
+    for name, digest in wheels.items():
+        wheel = source / name
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_.+-]+[.]whl", name)
+            or wheel.is_symlink()
+            or not wheel.is_file()
+        ):
+            raise DeliveryError(f"Invalid cached wheel path: {name}")
+        staged = destination / name
+        shutil.copyfile(wheel, staged)
+        if checksum(staged) != digest:
+            raise DeliveryError(f"Cached wheel checksum differs: {name}")
+
+
+def stage_cached_cohort(directory, cache_root, expected_digest, *, store=False):
+    operation = "store" if store else "restore"
+    try:
+        if cache_root.is_symlink():
+            raise DeliveryError("The cache root must be a directory")
+        cache_root.mkdir(parents=True, exist_ok=True)
+        cache = cache_root / "cohort"
+        source, destination = (directory, cache) if store else (cache, directory)
+        lock = os.open(
+            cache_root / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600
+        )
+        with os.fdopen(lock, "rb+") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with tempfile.TemporaryDirectory(dir=destination.parent) as scratch:
+                pending = Path(scratch) / "cohort"
+                copy_verified_cohort(source, pending, expected_digest)
+                if store:
+                    if destination.is_dir() and not destination.is_symlink():
+                        shutil.rmtree(destination)
+                    else:
+                        destination.unlink(missing_ok=True)
+                pending.replace(destination)
+    except (DeliveryError, OSError, KeyError, TypeError, ValueError) as error:
+        print(f"Ascend wheelhouse cache {operation} unavailable ({error})", flush=True)
+        return False
+    print(
+        f"Ascend wheelhouse cache {operation} complete ({expected_digest})", flush=True
+    )
+    return True
+
+
 def receive(directory, repository, artifact_id, run_id, name, digest, token):
     if any(directory.iterdir()):
         raise DeliveryError("Expected an empty wheelhouse directory")
@@ -192,11 +258,7 @@ def receive(directory, repository, artifact_id, run_id, name, digest, token):
                 range(0, size, RANGE_SIZE),
             ):
                 pass
-        checksum = hashlib.sha256()
-        with archive.open("rb") as source:
-            for block in iter(lambda: source.read(1024 * 1024), b""):
-                checksum.update(block)
-        if checksum.hexdigest() != digest:
+        if checksum(archive) != digest:
             raise DeliveryError(
                 "Received artifact ZIP SHA-256 differs from the producer's digest"
             )
@@ -217,7 +279,16 @@ def main():
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--name", required=True)
     parser.add_argument("--sha256", required=True)
+    parser.add_argument("--cache-root", type=Path)
+    parser.add_argument("--cohort-sha256")
+    parser.add_argument("--seed-cache", action="store_true")
     args = parser.parse_args()
+    if args.cache_root and not re.fullmatch(r"[0-9a-f]{64}", args.cohort_sha256 or ""):
+        parser.error("the cache requires the published wheelhouse manifest SHA-256")
+    if args.cache_root and stage_cached_cohort(
+        args.directory, args.cache_root, args.cohort_sha256
+    ):
+        return
     token = os.environ.get("TORCH_FL_ARTIFACT_TOKEN")
     if not token:
         parser.exit(1, "::error::Missing token for Ascend artifact download\n")
@@ -231,6 +302,10 @@ def main():
             args.sha256,
             token,
         )
+        if args.cache_root and args.seed_cache:
+            stage_cached_cohort(
+                args.directory, args.cache_root, args.cohort_sha256, store=True
+            )
     except DeliveryError as error:
         parser.exit(1, f"::error::{error}\n")
     except (OSError, zipfile.BadZipFile) as error:

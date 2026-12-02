@@ -39,6 +39,11 @@ the existing retry helper falls back to the pinned primary index with the same
 version and options. An explicitly empty `TORCH_FL_CPU_TORCH_MIRROR_INDEX_URL`
 disables mirror selection; a failed primary install remains a failure.
 
+Ascend checks an optional runner-local copy of the published wheelhouse
+against the hosted manifest checksum and every wheel hash. Each job installs
+from its own verified copy. An absent or invalid copy uses the range download.
+A successful main push can seed the runner cache for later jobs.
+
 Platform jobs run in parallel. Within each job, groups run in manifest order
 by default. On Hygon, the native wheel build starts alongside the integration
 environment check when the runner verifies eight distinct devices and the
