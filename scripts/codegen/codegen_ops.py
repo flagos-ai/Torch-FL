@@ -1334,12 +1334,30 @@ def gen_flaggems_python_kernel(
                 "#if !defined(USE_CAMBRICON)\n"
                 "  if (self.scalar_type() == at::kDouble && other.scalar_type() == at::kDouble &&\n"
                 "      self.device() == other.device()) {\n"
+                "#if defined(USE_KUNLUNXIN)\n"
+                "    // P800's default routes lack integer bitwise kernels. Each Short\n"
+                "    // is exactly representable in the provider's Float comparison.\n"
+                "    if (self.numel() == 0 || other.numel() == 0) {\n"
+                "      return at::empty(at::infer_size(self.sizes(), other.sizes()),\n"
+                "                       self.options().dtype(at::kBool));\n"
+                "    }\n"
+                "    const auto words = at::native::unsqueeze(self, -1).view(at::kShort);\n"
+                "    const auto other_words = at::native::unsqueeze(other, -1).view(at::kShort);\n"
+                "    const auto zero_sign = at::full({1}, std::numeric_limits<int64_t>::min(),\n"
+                "                                   self.options().dtype(at::kLong)).view(at::kShort);\n"
+                "    const auto is_zero = [&](const at::Tensor& value) {\n"
+                "      return value.eq(0).all(-1).logical_or(value.eq(zero_sign).all(-1));\n"
+                "    };\n"
+                "    const auto same_bits = words.eq(other_words).all(-1);\n"
+                "    const auto both_zero = is_zero(words).logical_and(is_zero(other_words));\n"
+                "#else\n"
                 "    constexpr int64_t magnitude_mask = 0x7fff'ffff'ffff'ffff;\n"
                 "    const auto bits = self.view(at::kLong);\n"
                 "    const auto difference = bits.bitwise_xor(other.view(at::kLong));\n"
                 "    const auto same_bits = difference.eq(0);\n"
                 "    const auto both_zero = bits.bitwise_and(magnitude_mask).eq(0).logical_and(\n"
                 "        difference.bitwise_and(magnitude_mask).eq(0));\n"
+                "#endif\n"
                 "    return same_bits.logical_or(both_zero).logical_and(self.isnan().logical_not());\n"
                 "  }\n"
                 "#endif\n"
@@ -2650,10 +2668,13 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         if header not in refreshed:
             refreshed = refreshed.replace(include, include + "\n" + header, 1)
     for native_include in (
+        "#include <limits>",
         "#include <ATen/ScalarOps.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
+        "#include <ATen/ops/full.h>",
         "#include <ATen/ops/full_native.h>",
         "#include <ATen/ops/result_type.h>",
+        "#include <ATen/ops/unsqueeze_native.h>",
     ):
         if native_include not in refreshed:
             refreshed = refreshed.replace(

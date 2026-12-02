@@ -4,6 +4,8 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <ATen/ops/unsqueeze_native.h>
+#include <ATen/ops/full.h>
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 #include "native_host/backends/nvidia/linalg.h"
@@ -1847,12 +1849,30 @@ at::Tensor EqTensorKernelPython(const at::Tensor & self, const at::Tensor & othe
 #if !defined(USE_CAMBRICON)
   if (self.scalar_type() == at::kDouble && other.scalar_type() == at::kDouble &&
       self.device() == other.device()) {
+#if defined(USE_KUNLUNXIN)
+    // P800's default routes lack integer bitwise kernels. Each Short
+    // is exactly representable in the provider's Float comparison.
+    if (self.numel() == 0 || other.numel() == 0) {
+      return at::empty(at::infer_size(self.sizes(), other.sizes()),
+                       self.options().dtype(at::kBool));
+    }
+    const auto words = at::native::unsqueeze(self, -1).view(at::kShort);
+    const auto other_words = at::native::unsqueeze(other, -1).view(at::kShort);
+    const auto zero_sign = at::full({1}, std::numeric_limits<int64_t>::min(),
+                                   self.options().dtype(at::kLong)).view(at::kShort);
+    const auto is_zero = [&](const at::Tensor& value) {
+      return value.eq(0).all(-1).logical_or(value.eq(zero_sign).all(-1));
+    };
+    const auto same_bits = words.eq(other_words).all(-1);
+    const auto both_zero = is_zero(words).logical_and(is_zero(other_words));
+#else
     constexpr int64_t magnitude_mask = 0x7fff'ffff'ffff'ffff;
     const auto bits = self.view(at::kLong);
     const auto difference = bits.bitwise_xor(other.view(at::kLong));
     const auto same_bits = difference.eq(0);
     const auto both_zero = bits.bitwise_and(magnitude_mask).eq(0).logical_and(
         difference.bitwise_and(magnitude_mask).eq(0));
+#endif
     return same_bits.logical_or(both_zero).logical_and(self.isnan().logical_not());
   }
 #endif

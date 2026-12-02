@@ -31,7 +31,7 @@ import os
 
 import pytest
 import torch
-import torch_fl  # noqa: F401
+import torch_fl
 from platform_support import detect_platform
 
 
@@ -76,6 +76,7 @@ _REFERENCE_NEG_IS_ASCEND_ONLY = detect_platform() != "ascend"
 # disagreement is arithmetic rather than a missing kernel.
 _GCU = detect_platform() == "gcu"
 _MUSA = detect_platform() == "musa"
+_KUNLUNXIN = torch_fl._platform.build_info().vendor == "kunlunxin"
 
 
 # Two operations have no route at all on a wheel whose conf serves neither of
@@ -309,6 +310,37 @@ class TestUnaryDtypeSupport:
 
 class TestBinaryDtypeSupport:
     """Binary operations must handle dtype promotion correctly."""
+
+    @pytest.mark.skipif(
+        not _KUNLUNXIN, reason="exercises the P800 FP64 comparison path"
+    )
+    def test_float64_equality_on_broadcast_strided_views(self):
+        host = torch.tensor(
+            [
+                -0.0,
+                0.0,
+                2**-1074,
+                -(2**-1074),
+                1.0,
+                1.0 + 2**-52,
+                1e300,
+                1e301,
+                float("inf"),
+                -float("inf"),
+                float("nan"),
+            ],
+            dtype=torch.float64,
+        ).repeat_interleave(2)
+        device = host.to(DEVICE)
+        count = host.numel() // 2
+        expected = torch.eq(
+            host.as_strided((count, 1), (2, 1)), host.as_strided((count,), (2,), 1)
+        )
+        actual = torch.eq(
+            device.as_strided((count, 1), (2, 1)), device.as_strided((count,), (2,), 1)
+        )
+        assert actual.device == device.device
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
     @pytest.mark.parametrize("dtype", ALL_DTYPES)
     def test_add_same_dtype(self, dtype):
