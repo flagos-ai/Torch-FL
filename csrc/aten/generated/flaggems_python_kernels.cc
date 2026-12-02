@@ -4,6 +4,7 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <limits>
 #include <ATen/ops/unsqueeze_native.h>
 #include <ATen/ops/full.h>
 #include "../copy_ops.h"

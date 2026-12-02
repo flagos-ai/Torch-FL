@@ -314,7 +314,7 @@ class TestBinaryDtypeSupport:
     @pytest.mark.skipif(
         not _KUNLUNXIN, reason="exercises the P800 FP64 comparison path"
     )
-    def test_float64_equality_on_broadcast_strided_views(self):
+    def test_p800_float64_equality_preserves_precision(self):
         host = torch.tensor(
             [
                 -0.0,
@@ -331,16 +331,28 @@ class TestBinaryDtypeSupport:
             ],
             dtype=torch.float64,
         ).repeat_interleave(2)
-        device = host.to(DEVICE)
         count = host.numel() // 2
-        expected = torch.eq(
-            host.as_strided((count, 1), (2, 1)), host.as_strided((count,), (2,), 1)
-        )
-        actual = torch.eq(
-            device.as_strided((count, 1), (2, 1)), device.as_strided((count,), (2,), 1)
-        )
-        assert actual.device == device.device
-        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+        def operands(storage):
+            return (
+                (
+                    storage.as_strided((count, 1), (2, 1)),
+                    storage.as_strided((count,), (2,), 1),
+                ),
+                (storage.as_strided((), ()), storage.as_strided((), (), 2)),
+                (
+                    storage.as_strided((0, 1), (2, 1)),
+                    storage.as_strided((1, 4), (0, 2)),
+                ),
+            )
+
+        device = host.to(DEVICE)
+        for reference, candidate in zip(operands(host), operands(device)):
+            actual = torch.eq(*candidate)
+            assert actual.device == device.device
+            torch.testing.assert_close(
+                actual.cpu(), torch.eq(*reference), rtol=0, atol=0
+            )
 
     @pytest.mark.parametrize("dtype", ALL_DTYPES)
     def test_add_same_dtype(self, dtype):

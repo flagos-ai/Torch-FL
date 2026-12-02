@@ -2667,6 +2667,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
     ):
         if header not in refreshed:
             refreshed = refreshed.replace(include, include + "\n" + header, 1)
+    header_section = refreshed.partition("namespace at::native::flagos")[0]
     for native_include in (
         "#include <limits>",
         "#include <ATen/ScalarOps.h>",
@@ -2676,7 +2677,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         "#include <ATen/ops/result_type.h>",
         "#include <ATen/ops/unsqueeze_native.h>",
     ):
-        if native_include not in refreshed:
+        if native_include not in header_section:
             refreshed = refreshed.replace(
                 '#include "ops.h"', '#include "ops.h"\n' + native_include, 1
             )
