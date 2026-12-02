@@ -19,6 +19,25 @@ def test_concat_strided_tensors(dtype):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("tensor_value", [False, True], ids=["scalar", "tensor"])
+def test_fill_updates_only_the_destination_view(tensor_value):
+    host = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    device = host.to("flagos:0")
+    expected = host[1:3, 1:5]
+    target = device[1:3, 1:5]
+    value = torch.tensor(5.000001, dtype=host.dtype) if tensor_value else 5.000001
+
+    expected.fill_(value)
+
+    assert target.fill_(value) is target
+    assert target.device == device.device
+    assert target.dtype == expected.dtype
+    assert target.shape == expected.shape
+    assert target.stride() == expected.stride()
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_nonzero_resolves_grid_for_expanded_mask():
     host = (torch.arange(31) % 7 == 0).reshape(1, 31, 1)
     device = host.to("flagos:0").expand(1, 31, 257)

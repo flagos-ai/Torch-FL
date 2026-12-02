@@ -4,6 +4,7 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <c10/util/bit_cast.h>
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 #include "native_host/backends/nvidia/linalg.h"
@@ -2006,6 +2007,13 @@ at::Tensor & FillTensorOutKernelPython(const at::Tensor & self, const at::Tensor
 
 static TypedSourceSlot FillInplaceScalarFnSource("aten::fill_.Scalar", "flag_gems.fill_scalar_", "c43fa1092efd7ee41c539dabfb87cd1b004e7818884d6947dd6310221504a0ed", "{\"abi\": \"c43fa1092efd7ee41c539dabfb87cd1b004e7818884d6947dd6310221504a0ed\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.fill_scalar_\", \"op\": \"aten::fill_.Scalar\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & FillInplaceScalarKernelPython(at::Tensor & self, const at::Scalar & value) {
+#if defined(USE_DCU)
+  if (self.scalar_type() == at::kDouble && value.isFloatingPoint()) {
+    auto int_view = self.view(at::kLong);
+    FillInplaceScalarKernelPython(int_view, at::Scalar(c10::bit_cast<int64_t>(value.toDouble())));
+    return self;
+  }
+#endif
   auto result = FillInplaceScalarFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.fill_scalar_", {self, value}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(value));
   self.copy_(result);
   return self;
@@ -2013,6 +2021,13 @@ at::Tensor & FillInplaceScalarKernelPython(at::Tensor & self, const at::Scalar &
 
 static TypedSourceSlot FillInplaceTensorFnSource("aten::fill_.Tensor", "flag_gems.fill_tensor_", "b41c2f71a3fb4b97612a12a733b3e6e87bff6a678ce10d53f1c854a11ef337c4", "{\"abi\": \"b41c2f71a3fb4b97612a12a733b3e6e87bff6a678ce10d53f1c854a11ef337c4\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.fill_tensor_\", \"op\": \"aten::fill_.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & FillInplaceTensorKernelPython(at::Tensor & self, const at::Tensor & value) {
+#if defined(USE_DCU)
+  if (self.scalar_type() == at::kDouble && value.dim() == 0 && value.scalar_type() == at::kDouble) {
+    auto int_view = self.view(at::kLong);
+    FillInplaceTensorKernelPython(int_view, value.view(at::kLong));
+    return self;
+  }
+#endif
   auto result = FillInplaceTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.fill_tensor_", {self, value}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(value));
   self.copy_(result);
   return self;

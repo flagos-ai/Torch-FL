@@ -70,6 +70,32 @@ def assert_exact(actual, expected):
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("value", [5.000001, -0.0, 2.0**-250, 2.0**250, float("nan")])
+@pytest.mark.parametrize("source", ["scalar", "cpu-tensor", "device-tensor"])
+def test_hygon_fill_preserves_float64_bits(require_ops, source, value):
+    if torch_fl._platform.build_info().vendor != "hygon":
+        pytest.skip("Requires the Hygon FlagGems fill kernel")
+    overload = "Scalar" if source == "scalar" else "Tensor"
+    require_ops("Double", f"fill_.{overload}")
+    fill = getattr(torch.ops.aten.fill_, overload)
+    expected = torch.arange(24, dtype=torch.float64).reshape(4, 6)
+    actual = expected.to(DEVICE)
+    target = actual[1::2, 1::2]
+    host_value = (
+        value if source == "scalar" else torch.tensor(value, dtype=torch.float64)
+    )
+    device_value = host_value.to(DEVICE) if source == "device-tensor" else host_value
+
+    fill(expected[1::2, 1::2], host_value)
+
+    assert fill(target, device_value) is target
+    assert target.device == DEVICE
+    assert target.dtype == torch.float64
+    torch.testing.assert_close(
+        actual.cpu().view(torch.int64), expected.view(torch.int64), rtol=0, atol=0
+    )
+
+
 @pytest.mark.parametrize("scale", [128**-0.5, -0.18731])
 def test_bf16_multiply_with_python_scalar(require_ops, scale, round_bf16_intermediates):
     require_ops("BFloat16", "mul.Tensor")
