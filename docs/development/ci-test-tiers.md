@@ -14,6 +14,18 @@ nightly requires `platforms=all`. Ordinary push events run the full matrix.
 PR acceptance requires the common suite to pass on all ten lanes for the
 same revision. Shared lint, source and codegen checks are also required.
 
+The GitHub workflow summary and the run summary artifact record hardware
+timing when GitHub job timestamps are available. Runner wait starts when
+GitHub creates the hardware job and ends at its runner's setup step.
+Execution covers setup through job completion. The table shows unassigned
+wait separately and uses the integration report for the Native Host build
+interval, which can overlap other integration groups.
+
+To check an active workflow or inspect a past attempt, run
+`python .github/scripts/hardware_timing.py --repo flagos-ai/Torch-FL --run RUN_ID`
+with an authenticated GitHub CLI. Add `--attempt ATTEMPT` for a specific attempt
+or `--json` for elapsed seconds and individual job IDs.
+
 `profiles: [nightly]` on a manifest group keeps optional CUDA profiling out of
 ordinary PR checks. Groups without that field run in both profiles. The CUDA
 FlagGems route regression runs on the NVIDIA vendor lane and requires five

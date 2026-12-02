@@ -594,6 +594,48 @@ def test_duplicate_report_in_the_latest_attempt_blocks_success(tmp_path):
     assert REPORTER.aggregate(plan(), entry_jobs(), tmp_path, 2)["status"] != "passed"
 
 
+def test_hardware_timing_is_diagnostic_even_if_the_api_fails(tmp_path, monkeypatch):
+    report = {"status": "passed", "errors": []}
+    summary = tmp_path / "steps.md"
+    monkeypatch.setenv("GITHUB_RUN_ID", "42")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "flagos-ai/Torch-FL")
+    monkeypatch.setenv("GH_TOKEN", "test-token")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+
+    def unavailable(_repository, _run_id):
+        raise subprocess.TimeoutExpired("gh", 30)
+
+    monkeypatch.setattr(REPORTER, "list_jobs", unavailable)
+    REPORTER.diagnose_jobs(report)
+    assert report == {"status": "passed", "errors": []}
+    assert not summary.exists()
+
+    def jobs(repository, run_id):
+        assert (repository, run_id) == ("flagos-ai/Torch-FL", "42")
+        return [
+            {
+                "name": "Platform pipeline (hygon) / Build and test (Hygon DCU)",
+                "id": 31,
+                "run_attempt": 1,
+                "status": "completed",
+                "conclusion": "success",
+                "created_at": "2026-12-02T12:00:00Z",
+                "completed_at": "2026-12-02T12:40:00Z",
+                "runner_id": 12,
+                "steps": [{"name": "Set up job", "started_at": "2026-12-02T12:10:00Z"}],
+            }
+        ]
+
+    monkeypatch.setattr(REPORTER, "list_jobs", jobs)
+    REPORTER.diagnose_jobs(report)
+    assert report["status"] == "passed"
+    assert report["errors"] == []
+    [timing] = report["hardware_timing"]
+    assert timing["execution_seconds"] == 1800
+    assert timing["queue_seconds"] == 600
+    assert "hygon | 1 | success | 10m 00s | 30m 00s" in summary.read_text()
+
+
 def test_entry_uses_trusted_control_code_and_pins_all_source_consumers():
     workflow = yaml.safe_load(
         (ROOT / ".github/workflows/flagcicd-entry.yml").read_text()
