@@ -1326,7 +1326,30 @@ def gen_flaggems_python_kernel(
         return expression
 
     def finish(body, prelude=""):
-        if op == "argmin":
+        if op == "argmax":
+            # Published FlagGems uses the unrounded reduction width for the
+            # non-inner tile up to 128. Reuse the indexed reduction only when
+            # that tile would pass a non-power-of-two length to tl.arange.
+            prelude += (
+                "  if (dim.has_value() && self.dim() > 1 && self.numel() != 0 &&\n"
+                "      *dim >= -self.dim() && *dim < self.dim()) {\n"
+                "    const auto axis = at::maybe_wrap_dim(*dim, self.dim());\n"
+                "    const auto width = self.size(axis);\n"
+                "    const auto tail = self.sizes().slice(axis + 1);\n"
+                "    const auto dtype = self.scalar_type();\n"
+                "    const bool supported_dtype =\n"
+                "        dtype == at::kByte || dtype == at::kChar || dtype == at::kShort ||\n"
+                "        dtype == at::kInt || dtype == at::kLong || dtype == at::kHalf ||\n"
+                "        dtype == at::kBFloat16 || dtype == at::kFloat || dtype == at::kDouble;\n"
+                "    if (width <= 128 && (width & (width - 1)) != 0 &&\n"
+                "        std::any_of(tail.begin(), tail.end(), [](int64_t size) { return size > 1; }) &&\n"
+                '        supported_dtype && !FlagGemsRejectsOpDtype("argmax", dtype)) {\n'
+                "      return CallPythonOp_Generic(\n"
+                '          "torch_fl.compat.flaggems.reductions.argmax", {self, axis, keepdim});\n'
+                "    }\n"
+                "  }\n"
+            )
+        elif op == "argmin":
             prelude += (
                 '  TORCH_CHECK(!self.is_complex(), "argmin(): does not support complex input");\n'
                 '  TORCH_CHECK(self.scalar_type() != at::kBool, "argmin(): does not support bool input");\n'
@@ -2609,6 +2632,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         if header not in refreshed:
             refreshed = refreshed.replace(include, include + "\n" + header, 1)
     for native_include in (
+        "#include <algorithm>",
         "#include <ATen/ScalarOps.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
         "#include <ATen/ops/full_native.h>",
@@ -2653,6 +2677,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("slice_backward", "functional_pure", set()),
         ("where.self", "functional_pure", set()),
         *((op, "functional_pure", set()) for op in FLAGGEMS_HCU_METADATA_ADAPTERS),
+        ("argmax", "functional_pure", set()),
         ("argmin", "functional_pure", set()),
         ("max.dim", "tuple_return", set()),
         ("min.dim", "tuple_return", set()),
@@ -2709,6 +2734,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "transpose.int": "transpose",
                 "unsqueeze": "unsqueeze",
                 "slice.Tensor": "slice",
+                "argmax": "argmax",
                 **FLAGGEMS_REDUCTION_ADAPTERS,
             }[op]
         )
@@ -3533,6 +3559,7 @@ def main():
         "#ifdef FLAGOS_FLAGGEMS_PYTHON",
         "",
         '#include "ops.h"',
+        "#include <algorithm>",
         "#include <ATen/ExpandUtils.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
         '#include "../device_boxing.h"',
