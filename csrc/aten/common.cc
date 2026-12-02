@@ -4,6 +4,8 @@
 
 #include <ATen/Context.h>
 #include <ATen/ExpandUtils.h>
+#include <ATen/MemoryOverlap.h>
+#include <ATen/native/Resize.h>
 #include <flagos_env.h>
 
 #include <atomic>
@@ -302,6 +304,59 @@ bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
   if (result.numel() > 0) result.zero_();
   return true;
 }
+
+#if defined(USE_DCU)
+at::Tensor AddmmDouble(const at::Tensor& self, const at::Tensor& mat1,
+                       const at::Tensor& mat2, const at::Scalar& beta,
+                       const at::Scalar& alpha) {
+  TORCH_CHECK(mat1.dim() == 2 && mat2.dim() == 2, "addmm expects two matrices");
+  TORCH_CHECK(mat1.size(1) == mat2.size(0), "mat1 and mat2 shapes cannot be multiplied (",
+              mat1.sizes(), " and ", mat2.sizes(), ")");
+  TORCH_CHECK(self.device() == mat1.device() && mat2.device() == mat1.device(),
+              "addmm inputs must use the same device");
+  TORCH_CHECK(self.scalar_type() == at::kDouble && mat2.scalar_type() == at::kDouble,
+              "addmm inputs must use the same dtype");
+  const auto bias = self.expand({mat1.size(0), mat2.size(1)});
+  const double alpha_value = alpha.toDouble();
+  const double beta_value = beta.toDouble();
+
+  // The pinned FlagGems addmm narrows both dot operands to FP32. Hygon's
+  // mm retains FP64. Pass coefficients as double tensors so the pointwise
+  // Triton launcher cannot infer a float32 type for a Python float.
+  const auto scale = [](const at::Tensor& input, double value) {
+    auto factor = at::empty({}, input.options());
+    factor.fill_(value);
+    return at::mul(input, factor);
+  };
+  if (bias.numel() == 0) return at::empty(bias.sizes(), mat1.options());
+  if (alpha_value == 0 || mat1.size(1) == 0) {
+    if (beta_value == 0) return at::zeros(bias.sizes(), mat1.options());
+    return beta_value == 1 ? bias.clone(at::MemoryFormat::Contiguous)
+                           : scale(self, beta_value).expand(bias.sizes()).contiguous();
+  }
+  auto product = at::mm(mat1, mat2);
+  if (alpha_value != 1) product = scale(product, alpha_value);
+  if (beta_value == 0) return product;
+  return at::add(product, beta_value == 1 ? self : scale(self, beta_value));
+}
+
+at::Tensor& AddmmDoubleOut(const at::Tensor& self, const at::Tensor& mat1,
+                           const at::Tensor& mat2, const at::Scalar& beta,
+                           const at::Scalar& alpha, at::Tensor& out, bool inplace) {
+  TORCH_CHECK(out.device() == mat1.device(), "addmm output must use the input device");
+  TORCH_CHECK(out.scalar_type() == at::kDouble, "addmm output must use the input dtype");
+  if (inplace && mat1.dim() == 2 && mat2.dim() == 2) {
+    TORCH_CHECK(out.sizes().equals({mat1.size(0), mat2.size(1)}),
+                "Bad in-place addmm call: input and output sizes must match");
+  }
+  at::assert_no_partial_overlap(out, self);
+  auto result = AddmmDouble(self, mat1, mat2, beta, alpha);
+  at::native::resize_output(out, result.sizes());
+  at::assert_no_internal_overlap(out);
+  out.copy_(result);
+  return out;
+}
+#endif
 
 bool TryNativeHostBmmOuterProduct(const at::Tensor& lhs, const at::Tensor& rhs,
                                   at::Tensor& result) {

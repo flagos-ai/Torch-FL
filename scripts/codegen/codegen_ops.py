@@ -1358,6 +1358,22 @@ def gen_flaggems_python_kernel(
                 f"  return at::native::flagos::{target}({', '.join(n for _, n in args)});\n"
                 "#endif\n"
             )
+        if op in ("addmm", "addmm.out", "addmm_", "addmm.dtype", "addmm.dtype_out"):
+            condition = "mat1.scalar_type() == at::kDouble"
+            if op in ("addmm.dtype", "addmm.dtype_out"):
+                condition += " && out_dtype == at::kDouble"
+            operands = "self, mat1, mat2, beta, alpha"
+            operation = f"AddmmDouble({operands})"
+            if op == "addmm_":
+                operation = f"AddmmDoubleOut({operands}, self, /*inplace=*/true)"
+            elif op in ("addmm.out", "addmm.dtype_out"):
+                operation = f"AddmmDoubleOut({operands}, out)"
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                f"  if ({condition})\n"
+                f"    return at::native::flagos::{operation};\n"
+                "#endif\n"
+            )
         if op in ("mm", "mm.out", "bmm", "bmm.out"):
             out_arg = ", &out" if op.endswith(".out") else ""
             returned = "out" if out_arg else "result"
@@ -2622,7 +2638,14 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("add.Tensor", "functional_pure", {"alpha"}),
         ("div.Tensor", "functional_pure", set()),
         ("addmm", "functional_pure", {"beta", "alpha"}),
+        ("addmm.dtype", "functional_pure", {"out_dtype", "beta", "alpha"}),
+        (
+            "addmm.dtype_out",
+            "out_variant_gemskwout",
+            {"out_dtype", "beta", "alpha", "out"},
+        ),
         ("addmm.out", "out_variant_gemskwout", {"beta", "alpha", "out"}),
+        ("addmm_", "inplace", {"beta", "alpha"}),
         ("constant_pad_nd", "functional_pure", set()),
         ("convolution_overrideable", "functional_pure", set()),
         ("mean.dim", "functional_pure", {"dtype"}),
@@ -2675,7 +2698,10 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "add.Tensor": "add",
                 "div.Tensor": "true_divide",
                 "addmm": "addmm",
+                "addmm.dtype": "addmm_dtype",
+                "addmm.dtype_out": "addmm_dtype_out",
                 "addmm.out": "addmm_out",
+                "addmm_": "addmm_",
                 "constant_pad_nd": "constant_pad_nd",
                 "convolution_overrideable": "convolution_overrideable",
                 "mean.dim": "mean_dim",
