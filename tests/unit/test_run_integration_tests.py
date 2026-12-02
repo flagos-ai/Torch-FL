@@ -367,6 +367,48 @@ def test_hygon_overlaps_one_build_and_joins_at_the_wheel_consumer(tmp_path):
     assert max(ordinary["finished_at"], build["finished_at"]) <= consumer["started_at"]
 
 
+@pytest.mark.parametrize("include_profiler", [True, False])
+def test_thead_starts_the_wheel_at_first_group_and_joins_before_profiling(
+    include_profiler,
+):
+    ids = ["environment", "ordinary"]
+    if include_profiler:
+        ids.extend(["profiler_contract", "runtime_conformance"])
+    ids.extend(["native_host_build", "consumer"])
+    seen = []
+    build_started = threading.Event()
+    ordinary_finished = threading.Event()
+    wheel_ready = threading.Event()
+
+    def run_group(index, cancel=None):
+        group = ids[index]
+        seen.append(group)
+        if group == "native_host_build":
+            assert cancel is not None
+            build_started.set()
+            assert ordinary_finished.wait(5)
+            wheel_ready.set()
+        elif group in ("environment", "ordinary"):
+            assert cancel is not None
+            assert build_started.wait(5)
+            assert not wheel_ready.is_set()
+            if group == "ordinary":
+                ordinary_finished.set()
+        else:
+            assert cancel is None
+            assert wheel_ready.is_set()
+
+    _RUNNER.run_groups(
+        [{"group_id": group} for group in ids],
+        {"REPORT_PLATFORM": "thead", "FLAGCICD_THEAD_OVERLAP_NATIVE_HOST": "1"},
+        run_group,
+    )
+    assert seen.count("native_host_build") == 1
+    assert [group for group in seen if group != "native_host_build"] == [
+        group for group in ids if group != "native_host_build"
+    ]
+
+
 @pytest.mark.parametrize(
     ("fails", "timeout"),
     [("ordinary", False), ("native_host_build", False), ("native_host_build", True)],
@@ -431,13 +473,20 @@ def test_hygon_cancel_reaps_both_running_groups(tmp_path):
         ("hygon", "1", ["flaggems_python_override", "ordinary"]),
         ("hygon", "1", ["native_host_build", "ordinary", "flaggems_python_override"]),
         ("hygon", "1", ["flaggems_python_override", "native_host_build"]),
+        ("thead", "0", ["environment", "profiler_contract", "native_host_build"]),
+        ("thead", "1", ["profiler_contract", "native_host_build", "consumer"]),
+        ("thead", "1", ["environment", "profiler_contract"]),
     ],
 )
 def test_integration_runner_preserves_serial_plans(platform, enabled, ids):
     seen = []
     _RUNNER.run_groups(
         [{"group_id": group} for group in ids],
-        {"REPORT_PLATFORM": platform, "FLAGCICD_HYGON_OVERLAP_NATIVE_HOST": enabled},
+        {
+            "REPORT_PLATFORM": platform,
+            "FLAGCICD_HYGON_OVERLAP_NATIVE_HOST": enabled,
+            "FLAGCICD_THEAD_OVERLAP_NATIVE_HOST": enabled,
+        },
         seen.append,
     )
     assert seen == list(range(len(ids)))

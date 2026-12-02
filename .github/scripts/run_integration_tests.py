@@ -428,26 +428,33 @@ def requires_pytest(command):
 
 
 def run_groups(records, environment, run_group, workdir=None):
-    """Prepare Hygon's isolated native wheel during ordinary-wheel tests."""
-    if (
-        environment.get("REPORT_PLATFORM") == "hygon"
+    """Prepare the isolated native wheel during earlier ordinary-wheel tests."""
+    platform = environment.get("REPORT_PLATFORM")
+    hygon_overlap = (
+        platform == "hygon"
         and environment.get("FLAGCICD_HYGON_OVERLAP_NATIVE_HOST") == "1"
-        and environment.get("FLAGCICD_HYGON_PARALLEL_GROUPS") == "1"
-    ):
+    )
+    thead_overlap = (
+        platform == "thead"
+        and environment.get("FLAGCICD_THEAD_OVERLAP_NATIVE_HOST") == "1"
+    )
+    if hygon_overlap and environment.get("FLAGCICD_HYGON_PARALLEL_GROUPS") == "1":
         from run_hygon_integration_groups import run_hygon_groups
 
         if run_hygon_groups(records, environment, workdir, run_group):
             return
 
     positions = {record["group_id"]: i for i, record in enumerate(records)}
-    # A missing anchor leaves no overlap window in a partial plan.
-    start = positions.get("flaggems_python_override", len(records)) + 1
     build = positions.get("native_host_build", -1)
-    if (
-        environment.get("REPORT_PLATFORM") != "hygon"
-        or environment.get("FLAGCICD_HYGON_OVERLAP_NATIVE_HOST") != "1"
-        or start >= build
-    ):
+    if thead_overlap:
+        # Finish compiler work before measuring the long profiler capture.
+        start = 0
+        join = min(positions.get("profiler_contract", build), build)
+    else:
+        # A missing Hygon anchor leaves no overlap window in a partial plan.
+        start = positions.get("flaggems_python_override", len(records)) + 1
+        join = build
+    if not (hygon_overlap or thead_overlap) or start >= join:
         for index in range(len(records)):
             run_group(index)
         return
@@ -466,7 +473,7 @@ def run_groups(records, environment, run_group, workdir=None):
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
             wheel = pool.submit(build_wheel)
-            for index in range(start, build):
+            for index in range(start, join):
                 if cancel.is_set():
                     wheel.result()
                 run_group(index, cancel)
@@ -476,8 +483,9 @@ def run_groups(records, environment, run_group, workdir=None):
             raise
         finally:
             cancel.set()
-    for index in range(build + 1, len(records)):
-        run_group(index)
+    for index in range(join, len(records)):
+        if index != build:
+            run_group(index)
 
 
 def main():

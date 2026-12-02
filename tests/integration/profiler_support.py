@@ -15,13 +15,17 @@
 """Shared fixtures and helpers for the cross-backend profiler contract."""
 
 import json
+import logging
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
 from platform_support import detect_platform
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -202,6 +206,12 @@ def profiler_capabilities():
     return capabilities_for_platform(detect_platform())
 
 
+def _log_capture_phase(phase, start):
+    end = time.perf_counter()
+    logger.info("Profiler fixture %s took %.3f s", phase, end - start)
+    return end
+
+
 @pytest.fixture(scope="module")
 def profile_result():
     """Capture one common workload and export it as a Chrome trace.
@@ -217,9 +227,11 @@ def profile_result():
 
     torch = _torch_module()
     device = _torch_device()
+    start = time.perf_counter()
     x = torch.randn(1024, 1024, device=device)
     y = torch.randn(1024, 1024, device=device)
     small = torch.randn(16, device=device)
+    start = _log_capture_phase("input setup", start)
 
     with torch.profiler.profile(
         activities=[
@@ -228,10 +240,16 @@ def profile_result():
         ],
         with_stack=False,
     ) as prof:
-        for _ in range(5):
+        start = _log_capture_phase("profiler startup", start)
+        for iteration in range(5):
             z = (x @ y).relu()
+            if iteration == 0:
+                start = _log_capture_phase("first matmul and relu", start)
         torch.sort(small)
+        start = _log_capture_phase("remaining workload dispatch", start)
         z.sum().item()  # force sync so device activity lands inside the window
+        start = _log_capture_phase("reduction and synchronization", start)
+    start = _log_capture_phase("profiler stop", start)
 
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as trace_file:
         trace_path = Path(trace_file.name)
@@ -240,6 +258,7 @@ def profile_result():
         trace = json.loads(trace_path.read_text())
     finally:
         trace_path.unlink(missing_ok=True)
+    _log_capture_phase("trace export", start)
     return prof, trace
 
 

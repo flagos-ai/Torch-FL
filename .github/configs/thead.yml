@@ -46,7 +46,8 @@ container_volumes: []
 # of failing inside a runner-side docker create, where the error is invisible.
 # Restore the line -- and integration_environment's MODEL_PATH -- once the
 # checkpoint lives somewhere the pod can mount again.
-integration_environment: {}
+integration_environment:
+  FLAGCICD_THEAD_OVERLAP_NATIVE_HOST: "1"
 
 # DSW authZ plugin denies --privileged / --ipc=host / --security-opt /
 # --cap-add (Aliyun DSW docs: "authorization denied by plugin authZ"). Mount

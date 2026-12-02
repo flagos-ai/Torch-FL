@@ -63,16 +63,22 @@ unset FLAGOS_FORCE_BACKEND FLAGOS_BACKEND_CONFIG FLAGOS_METAX_CUDART_SHIM
 
 source "$GITHUB_WORKSPACE/.github/scripts/lib/set_env_common.sh"
 cython_args=()
-if [[ "${FLAGCICD_HYGON_OVERLAP_NATIVE_HOST:-0}" == 1 && "${1:-}" == --test-install &&
-      ( "$FLAGOS_ACCELERATOR" == hygon || "$FLAGOS_ACCELERATOR" == dcu ) ]]; then
+if [[ "${1:-}" == --test-install && (
+      ( "${FLAGCICD_HYGON_OVERLAP_NATIVE_HOST:-0}" == 1 &&
+        ( "$FLAGOS_ACCELERATOR" == hygon || "$FLAGOS_ACCELERATOR" == dcu ) ) ||
+      ( "${FLAGCICD_THEAD_OVERLAP_NATIVE_HOST:-0}" == 1 &&
+        ( "$FLAGOS_ACCELERATOR" == thead || "$FLAGOS_ACCELERATOR" == ppu ) )
+    ) ]]; then
   # Ordinary test interpreters still use the shared venv and compiler caches.
   cython_args=(--target "$build_source/.build-deps")
   export PYTHONPATH="$build_source/.build-deps${PYTHONPATH:+:$PYTHONPATH}"
   export XDG_CACHE_HOME="$build_source/.cache"
   export FLAGGEMS_CACHE_DIR="$XDG_CACHE_HOME/flaggems" TRITON_CACHE_DIR="$XDG_CACHE_HOME/triton"
   export TORCHINDUCTOR_CACHE_DIR="$XDG_CACHE_HOME/inductor"
-  # Leave CPU capacity for the four concurrent per-file test interpreters.
-  export FLAGOS_BUILD_JOBS="${FLAGOS_BUILD_JOBS:-${MAX_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-8}}}"
+  # Leave CPU capacity for Hygon's multiple concurrent test interpreters.
+  if [[ "$FLAGOS_ACCELERATOR" == hygon || "$FLAGOS_ACCELERATOR" == dcu ]]; then
+    export FLAGOS_BUILD_JOBS="${FLAGOS_BUILD_JOBS:-${MAX_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-8}}}"
+  fi
 fi
 PIP_RETRY_PYTHON="$(command -v python)" pip_retry "${cython_args[@]}" 'Cython==3.2.4'
 python setup.py bdist_wheel --dist-dir "$evidence" 2>&1 | tee "$evidence/build.log"
