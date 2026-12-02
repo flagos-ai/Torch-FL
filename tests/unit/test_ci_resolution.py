@@ -142,13 +142,12 @@ def test_unavailable_or_invalid_heads_fail_before_checkout(tmp_path, pr):
     assert output == ""
 
 
-def test_pr_ci_does_not_depend_on_labels_or_target_branch():
+def test_pr_hardware_ci_runs_on_open_update_and_reopen():
     events = WORKFLOW[True]
     assert set(events["pull_request"]["types"]) == {
         "opened",
         "synchronize",
         "reopened",
-        "ready_for_review",
     }
     assert "branches" not in events["pull_request"]
     assert "paths-ignore" not in events["push"]
