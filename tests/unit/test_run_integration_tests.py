@@ -507,7 +507,7 @@ def test_thead_runner_keeps_all_groups_with_verified_masks(
     def run(command, env, cwd, cancel):
         if "precompile_thead_profiler.py" in command:
             assert parallel
-            assert env["FLAGCICD_CASE_TIMEOUT"] == "720"
+            assert env["FLAGCICD_CASE_TIMEOUT"] == "960"
             assert env[scheduler.DEVICE_MASK] == "2"
             precompile_paths.append(env["TRITON_CACHE_DIR"])
             # A timeout must still run the profiler and report its own result.

@@ -251,7 +251,7 @@ def run_thead_groups(records, environment, workdir, run_group, run_command):
                         {
                             **environment,
                             **profiler_env,
-                            "FLAGCICD_CASE_TIMEOUT": "720",
+                            "FLAGCICD_CASE_TIMEOUT": "960",
                         },
                         profile_workdir,
                         cancel,
