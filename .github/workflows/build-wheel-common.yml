@@ -113,6 +113,22 @@ jobs:
           fi
           echo "NEXUS_TOKEN is set (${#NEXUS_TOKEN} characters)"
 
+      - name: Restore a full Ascend worktree on reused runners
+        if: inputs.setup_platform == 'ascend'
+        run: |
+          set -euo pipefail
+          [[ -d "$GITHUB_WORKSPACE/.git" && ! -L "$GITHUB_WORKSPACE/.git" ]] || exit 0
+          source_git=(git -C "$GITHUB_WORKSPACE" -c safe.directory="$GITHUB_WORKSPACE" -c core.hooksPath=/dev/null)
+          # A previous sparse checkout can leave skip-worktree bits after
+          # its sparse configuration has already been disabled.
+          if [[ "$("${source_git[@]}" config --bool core.sparseCheckout || true)" == true ]] ||
+             "${source_git[@]}" ls-files -t | awk '$1 == "S" { found=1 } END { exit !found }'; then
+            "${source_git[@]}" ls-files -z |
+              "${source_git[@]}" -c core.sparseCheckout=false update-index --no-skip-worktree -z --stdin
+            "${source_git[@]}" -c core.sparseCheckout=false reset --hard HEAD
+            "${source_git[@]}" sparse-checkout disable
+          fi
+
       - name: Prepare isolated published-wheel directory
         id: wheelhouse
         if: inputs.setup_platform == 'ascend'
@@ -161,6 +177,14 @@ jobs:
           repository: ${{ inputs.checkout_repository || github.repository }}
           ref: ${{ inputs.checkout_ref || github.ref }}
           persist-credentials: false
+
+      - name: Verify the Ascend source checkout
+        if: inputs.setup_platform == 'ascend'
+        run: |
+          if [[ ! -f "$GITHUB_WORKSPACE/.github/scripts/set_env.sh" ]]; then
+            echo "::error::The Ascend source checkout is missing its environment script."
+            exit 1
+          fi
 
       # Discard host leftovers before restoring the managed pip download cache.
       - name: Reset pip cache dir

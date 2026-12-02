@@ -549,7 +549,18 @@ def test_only_ascend_prefetches_and_other_hardware_lanes_still_run(workflow, job
         for i, step in enumerate(steps)
         if step.get("name") == "Checkout resolved Torch-FL source"
     )
-    assert receive < guard < source < setup
+    repair = next(
+        i
+        for i, step in enumerate(steps)
+        if step.get("name") == "Restore a full Ascend worktree on reused runners"
+    )
+    verify = next(
+        i
+        for i, step in enumerate(steps)
+        if step.get("name") == "Verify the Ascend source checkout"
+    )
+    assert repair < receive - 1 < receive < guard < source < verify < setup
+    assert steps[repair]["if"] == steps[verify]["if"] == steps[receive]["if"]
     assert "path" not in steps[source]["with"]
     assert "sparse-checkout" not in steps[source]["with"]
     assert steps[guard]["if"] == (
@@ -572,6 +583,107 @@ def test_only_ascend_prefetches_and_other_hardware_lanes_still_run(workflow, job
         for step in steps
         if step.get("name") == "Validate wheel compatibility manifest"
     )
+
+
+@pytest.mark.parametrize(
+    ("workflow", "job"),
+    [
+        ("integration-tests.yml", "integration-tests"),
+        ("build-wheel-common.yml", "build"),
+    ],
+)
+@pytest.mark.parametrize("sparse_configuration", [True, False])
+def test_ascend_repairs_skip_worktree_entries_in_reused_checkout(
+    tmp_path, workflow, job, sparse_configuration
+):
+    recipe = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())
+    steps = recipe["jobs"][job]["steps"]
+    repair = next(
+        step["run"]
+        for step in steps
+        if step.get("name") == "Restore a full Ascend worktree on reused runners"
+    )
+    verify = next(
+        step["run"]
+        for step in steps
+        if step.get("name") == "Verify the Ascend source checkout"
+    )
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    setup = workspace / ".github/scripts/set_env.sh"
+    setup.parent.mkdir(parents=True)
+    complete_source = "#!/usr/bin/env bash\n"
+    setup.write_text(complete_source)
+    (workspace / "retained").write_text("source reference\n")
+    tracked = workspace / "benchmarks/former-tree.txt"
+    tracked.parent.mkdir()
+    tracked.write_text("original tracked content\n")
+    wheelhouse = tmp_path / "published-wheels"
+    wheelhouse.mkdir()
+    wheel = wheelhouse / "verified.whl"
+    wheel.write_bytes(b"verified payload")
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(workspace), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout
+
+    git("init", "-q")
+    git("add", ".")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "source",
+    )
+    previous = git("rev-parse", "HEAD").strip()
+    tracked.unlink()
+    git("add", "-u")
+    git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "next source",
+    )
+    requested = git("rev-parse", "HEAD").strip()
+    git("checkout", "--quiet", previous)
+    git("sparse-checkout", "set", "--no-cone", "/retained")
+    assert not setup.exists()
+    assert "S .github/scripts/set_env.sh" in git("ls-files", "-t")
+    if not sparse_configuration:
+        git("config", "--worktree", "core.sparseCheckout", "false")
+    tracked.parent.mkdir(exist_ok=True)
+    tracked.write_text("stale previous checkout content\n")
+
+    env = {
+        **os.environ,
+        "GITHUB_WORKSPACE": str(workspace),
+        "RUNNER_TEMP": str(tmp_path),
+    }
+    missing = subprocess.run(
+        ["bash", "-c", verify], capture_output=True, text=True, env=env, timeout=10
+    )
+    assert missing.returncode == 1
+    assert "missing its environment script" in missing.stdout
+    subprocess.run(["bash", "-c", repair], check=True, env=env, timeout=10)
+    subprocess.run(["bash", "-c", verify], check=True, env=env, timeout=10)
+    assert setup.read_text() == complete_source
+    assert tracked.read_text() == "original tracked content\n"
+    assert all(not row.startswith("S ") for row in git("ls-files", "-t").splitlines())
+    git("checkout", "--force", requested)
+    assert not tracked.exists()
+    subprocess.run(["bash", "-c", verify], check=True, env=env, timeout=10)
+    assert wheel.read_bytes() == b"verified payload"
 
 
 @pytest.mark.parametrize(
