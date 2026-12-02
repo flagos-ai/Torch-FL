@@ -35,22 +35,45 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Restore cached hosted Ascend wheels
+        id: wheelhouse-cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1'
+        with:
+          path: ${{ runner.temp }}/cpu-torch-wheelhouse
+          key: ascend-published-wheelhouse-v1-${{ hashFiles('.github/version-pins.env', '.github/scripts/prepare_cpu_torch.py') }}
       - name: Download and verify the pinned wheel cohort
         id: download
+        env:
+          WHEELHOUSE_CACHE_HIT: ${{ steps.wheelhouse-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           source .github/version-pins.env
           directory="$RUNNER_TEMP/cpu-torch-wheelhouse"
-          python .github/scripts/prepare_cpu_torch.py download \
-            --directory "$directory" \
-            --version "$CPU_TORCH_VERSION_DEFAULT" \
-            --python-version "$FLAGTREE_PYTHON_VERSION_ascend" \
-            --index-url "$CPU_TORCH_INDEX_URL_DEFAULT" \
-            --torch-wheel "$CPU_TORCH_WHEEL_ascend" \
-            --sha256 "$CPU_TORCH_WHEEL_SHA256_ascend" \
-            --release-wheel flagtree "$FLAGTREE_VERSION_ascend" "$FLAGTREE_INDEX_URL_DEFAULT" "$FLAGTREE_WHEEL_ascend" "$FLAGTREE_WHEEL_SHA256_ascend" \
-            --release-wheel flag-gems "$FLAGGEMS_VERSION_DEFAULT" "$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-ascend/simple" "$FLAGGEMS_WHEEL_ascend" "$FLAGGEMS_WHEEL_SHA256_ascend" \
-            --release-wheel flagcx "$FLAGCX_VERSION_ascend" "$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-ascend/simple" "$FLAGCX_WHEEL_ascend" "$FLAGCX_WHEEL_SHA256_ascend"
+          cohort=(
+            --directory "$directory"
+            --version "$CPU_TORCH_VERSION_DEFAULT"
+            --index-url "$CPU_TORCH_INDEX_URL_DEFAULT"
+            --sha256 "$CPU_TORCH_WHEEL_SHA256_ascend"
+          )
+          if [[ "${WHEELHOUSE_CACHE_HIT:-}" == true ]] &&
+            python .github/scripts/prepare_cpu_torch.py verify "${cohort[@]}" \
+              --pinned-wheel "$FLAGTREE_WHEEL_ascend" "$FLAGTREE_WHEEL_SHA256_ascend" \
+              --pinned-wheel "$FLAGGEMS_WHEEL_ascend" "$FLAGGEMS_WHEEL_SHA256_ascend" \
+              --pinned-wheel "$FLAGCX_WHEEL_ascend" "$FLAGCX_WHEEL_SHA256_ascend"; then
+            echo "Reusing the verified hosted Ascend wheelhouse."
+          else
+            rm -rf -- "$directory"
+            python .github/scripts/prepare_cpu_torch.py download "${cohort[@]}" \
+              --python-version "$FLAGTREE_PYTHON_VERSION_ascend" \
+              --torch-wheel "$CPU_TORCH_WHEEL_ascend" \
+              --release-wheel flagtree "$FLAGTREE_VERSION_ascend" "$FLAGTREE_INDEX_URL_DEFAULT" "$FLAGTREE_WHEEL_ascend" "$FLAGTREE_WHEEL_SHA256_ascend" \
+              --release-wheel flag-gems "$FLAGGEMS_VERSION_DEFAULT" "$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-ascend/simple" "$FLAGGEMS_WHEEL_ascend" "$FLAGGEMS_WHEEL_SHA256_ascend" \
+              --release-wheel flagcx "$FLAGCX_VERSION_ascend" "$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-ascend/simple" "$FLAGCX_WHEEL_ascend" "$FLAGCX_WHEEL_SHA256_ascend"
+          fi
           suffix="$(python -c 'import uuid; print(uuid.uuid4().hex)')"
           printf 'artifact_name=published-wheels-ascend-%s\n' "$suffix" >> "$GITHUB_OUTPUT"
           printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
@@ -61,3 +84,17 @@ jobs:
           compression-level: 0
           retention-days: 3
           if-no-files-found: error
+      - name: Cache the verified hosted Ascend wheelhouse
+        if: >-
+          !cancelled() && github.ref == 'refs/heads/main' &&
+          steps.download.outcome == 'success' &&
+          steps.wheelhouse-cache.outputs.cache-hit != 'true' &&
+          steps.wheelhouse-cache.outputs.cache-primary-key != '' &&
+          (inputs.checkout_repository == '' || inputs.checkout_repository == github.repository) &&
+          (inputs.checkout_ref == '' || inputs.checkout_ref == github.sha)
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        timeout-minutes: 5
+        with:
+          path: ${{ steps.download.outputs.directory }}
+          key: ${{ steps.wheelhouse-cache.outputs.cache-primary-key }}

@@ -112,6 +112,7 @@ jobs:
             tests/unit/test_ci_fail_fast.py
             tests/unit/test_ci_functional_profiles.py
             tests/unit/test_ci_pip_cache.py
+            tests/unit/test_cpu_torch_artifact.py
             tests/unit/test_ci_platform_routing.py
             tests/unit/test_ci_matrix.py
             tests/unit/test_ci_commands.py
