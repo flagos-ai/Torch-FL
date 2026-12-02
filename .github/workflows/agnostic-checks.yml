@@ -118,6 +118,7 @@ jobs:
             tests/unit/test_ci_resolution.py
             tests/unit/test_conf_matches_codegen_routes.py
             tests/unit/test_flagcicd_reports.py
+            tests/unit/test_ascend_vendor_ci_shards.py
             tests/unit/test_hygon_flaggems_ci_shards.py
             tests/unit/test_flagcicd_coverage.py
             tests/unit/test_ci_version_pins.py

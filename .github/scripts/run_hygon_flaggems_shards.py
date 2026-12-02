@@ -6,15 +6,18 @@
 import ctypes
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from merge_pytest_reports import read_pytest_session, validate_pytest_session
+from pytest_device_shards import (
+    collect_nodeids,
+    nodeids_by_file,
+    run_pytest,
+    run_workers,
+    verify_and_retain,
+)
 
 
 # This file's FlagGems selection includes multinomial on flagos:1.
@@ -91,49 +94,6 @@ def tests_by_device(selections, devices):
     return {device: sorted(paths) for device, paths in assignments.items()}
 
 
-def run_pytest(command, directory, environment):
-    directory.mkdir()
-    if report_dir := environment.get("FLAGCICD_REPORT_DIR"):
-        groups = Path(report_dir) / "groups.json"
-        if groups.is_file():
-            # The common native-host fixtures check the wheel receipt against
-            # the current plan, even though pytest writes reports in this shard.
-            (directory / "groups.json").symlink_to(groups.resolve())
-    return subprocess.run(
-        [*command, "-o", f"cache_dir={directory / 'cache'}"],
-        env={**environment, "FLAGCICD_REPORT_DIR": str(directory)},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        check=False,
-    )
-
-
-def verify_and_retain(result, shard, directory, expected, device):
-    print(f"===== Hygon pytest {device}, exit {result.returncode} =====")
-    print(result.stdout, end="", flush=True)
-    markers = list(shard.glob("pytest-*.pending"))
-    try:
-        if result.returncode or len(markers) != 1:
-            raise ValueError("Worker failed or its pytest session is missing")
-        session = {}
-        read_pytest_session(markers[0], session)
-        validate_pytest_session(session)
-        if set(session["selected_nodeids"]) != expected:
-            raise ValueError("Worker did not execute its assigned inventory")
-        return True
-    except (OSError, TypeError, ValueError, KeyError) as error:
-        print(f"Hygon pytest {device} failed ({error})", flush=True)
-        return False
-    finally:
-        for marker in markers:
-            report = marker.with_suffix(".json")
-            if report.is_file():
-                shutil.move(report, directory / report.name)
-            shutil.move(marker, directory / marker.name)
-
-
 def common_assignments(files, devices):
     """Give the lengthy transfer and reduction files dedicated workers."""
     transfer = "tests/integration/common/test_transfer.py"
@@ -155,23 +115,11 @@ def run_shards(command, directory, environment, devices):
         prefix="flagcicd-hygon-", dir=environment.get("RUNNER_TEMP")
     ) as work:
         root = Path(work)
-        collection = root / "collection"
-        collector = run_pytest(
-            [*command, "--collect-only", "-q"],
-            collection,
-            {**environment, "FLAGCICD_COVERAGE_DIR": ""},
-        )
-        if collector.returncode:
-            print(collector.stdout, end="")
+        nodeids = collect_nodeids(command, root / "collection", environment)
+        if nodeids is None:
             return 1
-        (collection_marker,) = collection.glob("pytest-*.pending")
-        nodeids = json.loads(collection_marker.read_text())["selected_nodeids"]
-        if not nodeids or len(set(nodeids)) != len(nodeids):
-            raise ValueError("Missing or duplicate test IDs in the Hygon collection")
 
-        expected_by_file = defaultdict(set)
-        for nodeid in nodeids:
-            expected_by_file[nodeid.split("::", 1)[0]].add(nodeid)
+        expected_by_file = nodeids_by_file(nodeids)
         full_files = sorted(FULL_VISIBILITY_FILES & expected_by_file.keys())
         if full_files:
             shard = root / "full-visibility"
@@ -179,7 +127,7 @@ def run_shards(command, directory, environment, devices):
             result = run_pytest(full_command, shard, environment)
             expected = set().union(*(expected_by_file.pop(name) for name in full_files))
             if not verify_and_retain(
-                result, shard, directory, expected, "full visibility"
+                result, shard, directory, expected, "Hygon pytest full visibility"
             ):
                 return 1
 
@@ -201,37 +149,22 @@ def run_shards(command, directory, environment, devices):
                 (device,): files
                 for device, files in tests_by_device(expected_by_file, devices).items()
             }
-        if not assignments:
-            return 0
-        masks = [",".join(map(str, mask)) for mask in assignments]
-        print(f"Running Hygon pytest on device masks {masks}", flush=True)
-        passed = True
-        with ThreadPoolExecutor(max_workers=len(assignments)) as pool:
-            jobs = {}
-            for mask, files in zip(masks, assignments.values(), strict=True):
-                shard = root / mask
-                worker_env = {**environment, "HIP_VISIBLE_DEVICES": mask}
-                for name in (
-                    "FLAGGEMS_CACHE_DIR",
-                    "TRITON_CACHE_DIR",
-                    "XDG_CACHE_HOME",
-                    "TORCHINDUCTOR_CACHE_DIR",
-                ):
-                    worker_env[name] = str(shard / name)
-                args = [arg for name in files for arg in selectors[name]]
-                test_command = [*command[:3], *args, *command[4:]]
-                future = pool.submit(run_pytest, test_command, shard, worker_env)
-                jobs[future] = (mask, files, shard)
-
-            for job in as_completed(jobs):
-                device, files, shard = jobs[job]
-                result = job.result()
-                expected = set().union(*(expected_by_file[name] for name in files))
-                if not verify_and_retain(
-                    result, shard, directory, expected, f"device {device}"
-                ):
-                    passed = False
-        return 0 if passed else 1
+        workers = {
+            ",".join(map(str, mask)): (
+                [arg for name in files for arg in selectors[name]],
+                set().union(*(expected_by_file[name] for name in files)),
+            )
+            for mask, files in assignments.items()
+        }
+        return run_workers(
+            command,
+            directory,
+            environment,
+            root,
+            workers,
+            platform="Hygon",
+            visibility="HIP_VISIBLE_DEVICES",
+        )
 
 
 def main(command):

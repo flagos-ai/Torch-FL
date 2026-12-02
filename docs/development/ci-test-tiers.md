@@ -40,7 +40,20 @@ version and options. An explicitly empty `TORCH_FL_CPU_TORCH_MIRROR_INDEX_URL`
 disables mirror selection; a failed primary install remains a failure.
 
 Platform jobs run in parallel. Within each job, groups run in manifest order
-by default. On Hygon, the native wheel build starts alongside the integration
+by default. On Ascend, the isolated Native Host wheel build starts with the
+integration environment check. Groups that consume the wheel wait for both
+preflights, the isolated install and the wheel receipt. Ascend collects the
+original vendor selection and distributes its files across four verified
+device pairs. Each worker retains its selected test IDs and outcomes. The
+original serial command runs when device isolation cannot be verified.
+Workers in the same job can reuse the CANN operator compilation cache and
+keep independent CANN work directories. The Native Host builder can reuse
+Cython-generated sources and compiler objects on the same runner. It scopes
+the cache to the ref, source tree, image, Python ABI and version pins, and
+takes a lock before writing. The job builds, validates and installs the wheel
+before its consumers run.
+
+On Hygon, the native wheel build starts alongside the integration
 environment check when the runner verifies eight distinct devices and the
 configured groups match the audited plan. Startup contracts that need the
 device topology keep full visibility. Ordinary regression groups run on

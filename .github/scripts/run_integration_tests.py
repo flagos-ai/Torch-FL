@@ -428,26 +428,32 @@ def requires_pytest(command):
 
 
 def run_groups(records, environment, run_group, workdir=None):
-    """Prepare Hygon's isolated native wheel during ordinary-wheel tests."""
-    if (
-        environment.get("REPORT_PLATFORM") == "hygon"
+    """Prepare an isolated native wheel during ordinary-wheel tests."""
+    platform = environment.get("REPORT_PLATFORM")
+    hygon_overlap = (
+        platform == "hygon"
         and environment.get("FLAGCICD_HYGON_OVERLAP_NATIVE_HOST") == "1"
-        and environment.get("FLAGCICD_HYGON_PARALLEL_GROUPS") == "1"
-    ):
+    )
+    ascend_overlap = (
+        platform == "ascend"
+        and environment.get("FLAGCICD_ASCEND_PARALLEL_TESTS") == "1"
+    )
+    if hygon_overlap and environment.get("FLAGCICD_HYGON_PARALLEL_GROUPS") == "1":
         from run_hygon_integration_groups import run_hygon_groups
 
         if run_hygon_groups(records, environment, workdir, run_group):
             return
 
     positions = {record["group_id"]: i for i, record in enumerate(records)}
-    # A missing anchor leaves no overlap window in a partial plan.
-    start = positions.get("flaggems_python_override", len(records)) + 1
     build = positions.get("native_host_build", -1)
-    if (
-        environment.get("REPORT_PLATFORM") != "hygon"
-        or environment.get("FLAGCICD_HYGON_OVERLAP_NATIVE_HOST") != "1"
-        or start >= build
-    ):
+    if ascend_overlap:
+        start = 0
+    elif hygon_overlap:
+        # A missing anchor leaves no overlap window in a partial plan.
+        start = positions.get("flaggems_python_override", len(records)) + 1
+    else:
+        start = len(records)
+    if start >= build:
         for index in range(len(records)):
             run_group(index)
         return
@@ -491,6 +497,17 @@ def main():
 
     command_environment = os.environ.copy()
     command_environment.update(environment)
+    ascend_parallel = (
+        command_environment.get("REPORT_PLATFORM") == "ascend"
+        and command_environment.get("FLAGCICD_ASCEND_PARALLEL_TESTS") == "1"
+    )
+    if ascend_parallel and command_environment.get("RUNNER_TEMP"):
+        # CANN distinguishes its shared compiler cache from per-process work
+        # files. Keep the cache within this job and let the vendor key entries.
+        cache = Path(command_environment["RUNNER_TEMP"]) / "torch-fl-ascend-op-cache"
+        command_environment.setdefault("ASCEND_CACHE_PATH", str(cache))
+        if command_environment["ASCEND_CACHE_PATH"] == str(cache):
+            cache.mkdir(parents=True, exist_ok=True)
     workdir = os.environ.get("INTEGRATION_WORKDIR")
     if workdir and not os.path.isdir(workdir):
         raise SystemExit(f"INTEGRATION_WORKDIR does not exist: {workdir}")
@@ -603,6 +620,13 @@ def main():
                 Path(__file__).with_name("run_hygon_flaggems_shards.py").resolve()
             )
             command = f"{shlex.join([sys.executable, str(launcher)])} {command}"
+        if ascend_parallel and record["group_id"] == "vendor_ops":
+            words = shlex.split(command)
+            if words[:4] == ["python", "-m", "pytest", "tests/integration/ops/"]:
+                launcher = Path(__file__).with_name("run_ascend_vendor_shards.py")
+                command = (
+                    f"{shlex.join([sys.executable, str(launcher.resolve())])} {command}"
+                )
         try:
             returncode, output = run_command(
                 command, test_environment, group_workdir or workdir, cancel
