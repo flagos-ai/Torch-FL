@@ -119,6 +119,7 @@ jobs:
             tests/unit/test_conf_matches_codegen_routes.py
             tests/unit/test_cpu_torch_artifact.py
             tests/unit/test_flagcicd_reports.py
+            tests/unit/test_hygon_flaggems_ci_shards.py
             tests/unit/test_flagcicd_coverage.py
             tests/unit/test_ci_version_pins.py
             tests/unit/test_cupti_runtime_cbid_table.py

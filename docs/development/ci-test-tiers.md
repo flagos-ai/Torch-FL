@@ -40,12 +40,36 @@ version and options. An explicitly empty `TORCH_FL_CPU_TORCH_MIRROR_INDEX_URL`
 disables mirror selection; a failed primary install remains a failure.
 
 Ascend integration and release builds receive the same pinned CPU Torch and
-vendor wheel cohort from their hosted prefetch job. If the download action
-returns without its completion output, the workflow retries once in a fresh
-directory. Provisioning starts only after verifying the delivered files and
-their published checksums.
+vendor wheel cohort from their hosted prefetch job. The hosted manifest digest
+identifies the full cohort, including Torch dependencies. A runner may restore
+a verified copy from its work volume into a fresh job directory. A miss uses the
+hosted artifact and retries once if the first download lacks its completion
+output. Provisioning starts after verifying the manifest, files and published
+checksums. The runner keeps one complete cohort for its next job.
 
-Groups run serially within a platform; separate platform jobs remain parallel.
+Platform jobs run in parallel. Within each job, groups run in manifest order
+by default. On Hygon, the native wheel build starts alongside the integration
+environment check when the runner verifies eight distinct devices and the
+configured groups match the audited plan. Startup contracts that need the
+device topology keep full visibility. Ordinary regression groups run on
+separate device masks with up to two devices per worker. The two FlagGems
+groups then shard their single-device files across all eight devices and run
+files that require multiple devices with full visibility. The SDPA route
+checks and its independent off-switch case run on separate devices.
+
+Once wheel preflight, the isolated install, installed-package preflight and
+the wheel record complete, the common, eager and native host regression groups
+run on disjoint masks. Common splits transfer, reductions and the remaining
+files into three workers. The sharded runs verify the complete collection
+against the worker reports. A worker failure stops concurrent groups.
+Group records retain manifest order, actual start and end times, and the
+assigned masks. Update the audited schedule when a new case requires more
+devices or changes a group's topology assumptions.
+
+When the Hygon plan or runner cannot use this schedule, the existing overlap
+starts the native build after the FlagGems Python override group, alongside
+ordinary wheel tests. FlagGems sharding then uses up to eight verified devices.
+
 Commands have a 30-minute default deadline, overridable with
 `FLAGCICD_CASE_TIMEOUT`. Timeout and cancellation kill the command's process
 group. A dedicated Linux child subreaper also retains workers that detach and

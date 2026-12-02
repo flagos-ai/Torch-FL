@@ -65,6 +65,7 @@ torch-fl provides project-level support for:
 - Distributed collectives and DDP through `ProcessGroupFlagOS`
 - `torch.profiler` integration
 - FlagGems/Triton operator integration
+- [FP8 software scaled GEMM](docs/reference/dtype-support.md#software-low-precision-gemm) using Triton TLE and FlagTree
 - Explicit CPU fallback for uncovered operations where PyTorch semantics permit
 
 Capability availability and validation status vary by platform. A feature existing in the torch-fl codebase does not imply that every platform implements or validates it. See the [Compatibility Matrix](docs/reference/compatibility.md) for per-platform detail.

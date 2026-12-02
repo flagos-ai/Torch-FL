@@ -163,16 +163,26 @@ jobs:
       - name: Prepare isolated published-wheel directories
         id: wheelhouse
         if: needs.cpu-torch.outputs.artifact_name != ''
+        env:
+          COHORT_SHA256: ${{ needs.cpu-torch.outputs.cohort_sha256 }}
         run: |
           set -euo pipefail
           directory="$(mktemp -d "$RUNNER_TEMP/published-wheels.XXXXXX")"
+          cache_root="$(dirname "${RUNNER_WORKSPACE:-${GITHUB_WORKSPACE}/..}")/.torch-fl-ascend-wheelhouse"
           mkdir "$directory/initial" "$directory/retry"
-          printf 'path=%s/initial\nretry-path=%s/retry\n' "$directory" "$directory" >> "$GITHUB_OUTPUT"
+          printf 'path=%s/initial\nretry-path=%s/retry\ncache-root=%s\n' \
+            "$directory" "$directory" "$cache_root" >> "$GITHUB_OUTPUT"
+          cache_tool=.github/scripts/cache_ascend_wheelhouse.py
+          if [[ -f "$cache_tool" ]] && python3 "$cache_tool" restore \
+            --directory "$directory/cached" --cache-root "$cache_root" --cohort-sha256 "$COHORT_SHA256"; then
+            printf 'cached-path=%s/cached\n' "$directory" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Receive published wheels
         id: receive-wheels
-        if: needs.cpu-torch.outputs.artifact_name != ''
+        if: needs.cpu-torch.outputs.artifact_name != '' && steps.wheelhouse.outputs.cached-path == ''
         uses: actions/download-artifact@v4
+        continue-on-error: true
         timeout-minutes: 45
         with:
           name: ${{ needs.cpu-torch.outputs.artifact_name }}
@@ -181,7 +191,10 @@ jobs:
       # Keep the same completion and verification checks as integration-tests.yml.
       - name: Retry unfinished published-wheel download
         id: retry-wheels
-        if: needs.cpu-torch.outputs.artifact_name != '' && steps.receive-wheels.outputs.download-path == ''
+        if: >-
+          needs.cpu-torch.outputs.artifact_name != '' &&
+          steps.wheelhouse.outputs.cached-path == '' &&
+          steps.receive-wheels.outputs.download-path == ''
         uses: actions/download-artifact@v4
         timeout-minutes: 15
         with:
@@ -192,11 +205,21 @@ jobs:
         id: verify-wheelhouse
         if: needs.cpu-torch.result == 'success'
         env:
-          WHEELHOUSE_PATH: ${{ steps.receive-wheels.outputs.download-path || steps.retry-wheels.outputs.download-path }}
+          COHORT_SHA256: ${{ needs.cpu-torch.outputs.cohort_sha256 }}
+          CACHE_ROOT: ${{ steps.wheelhouse.outputs.cache-root }}
+          CACHED_WHEELHOUSE: ${{ steps.wheelhouse.outputs.cached-path }}
+          WHEELHOUSE_PATH: >-
+            ${{ steps.wheelhouse.outputs.cached-path || steps.receive-wheels.outputs.download-path ||
+              steps.retry-wheels.outputs.download-path }}
         run: |
           set -euo pipefail
           if [[ -z "$WHEELHOUSE_PATH" ]]; then
             echo "::error::No completed download of the pinned Ascend wheelhouse."
+            exit 1
+          fi
+          manifest=$(sha256sum "$WHEELHOUSE_PATH/cohort.json")
+          if [[ "${manifest%% *}" != "$COHORT_SHA256" ]]; then
+            echo "::error::Delivered manifest differs from the hosted Ascend wheel cohort."
             exit 1
           fi
           source .github/version-pins.env
@@ -207,6 +230,11 @@ jobs:
             --pinned-wheel "$FLAGTREE_WHEEL_ascend" "$FLAGTREE_WHEEL_SHA256_ascend" \
             --pinned-wheel "$FLAGGEMS_WHEEL_ascend" "$FLAGGEMS_WHEEL_SHA256_ascend" \
             --pinned-wheel "$FLAGCX_WHEEL_ascend" "$FLAGCX_WHEEL_SHA256_ascend"
+          cache_tool=.github/scripts/cache_ascend_wheelhouse.py
+          if [[ -z "$CACHED_WHEELHOUSE" && -f "$cache_tool" ]]; then
+            python3 "$cache_tool" store --directory "$WHEELHOUSE_PATH" \
+              --cache-root "$CACHE_ROOT" --cohort-sha256 "$COHORT_SHA256" || true
+          fi
           printf 'path=%s\n' "$WHEELHOUSE_PATH" >> "$GITHUB_OUTPUT"
 
       - name: Prepare platform environment

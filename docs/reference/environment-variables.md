@@ -62,7 +62,9 @@ consults, so a stale export cannot make a wheel describe itself wrongly.
 | `FLAGOS_ACCELERATOR` | Build | `cuda` | Hardware platform the wheel is built for: `cuda`, `ppu`, `metax`, `ascend`, `tsingmicro`, `dcu`, `gcu`, `musa`, or `bpu`. Read by `setup.py` alone — the wheel records it in `_build_config.py`, and that record, not a re-export, is what every run-time reader consults |
 | `FLAGOS_BUILD_VENDOR` | Build | `ON`, `OFF` on `metax` | Compile the accelerator vendor's native kernels (a no-op where the vendor ships none: `cuda`, `dcu`, `ppu`, `bpu`). TsingMicro builds its host-draw RNG kernels here and pins the switch `ON`: `register.cc` claims those symbols unconditionally. MetaX defaults `OFF` because its native path is retired — that platform's accelerated ops are its FlagGems routes, with the rest on `cpu_fallback` |
 | `FLAGOS_BUILD_FLAGGEMS` | Build | `ON`, `OFF` on `bpu` | Compile the FlagGems Python kernel wrappers (calls into Python, no C++ linking). Set `OFF` for a runtime-only build with no FlagGems routes (`bpu`) |
-| `FLAGOS_BUILD_NATIVE_HOST` | Build | `OFF` | Generate and compile FlagGems host source into the NVIDIA or experimental MetaX/Ascend CPU-Torch wheel. Requires published FlagGems/FlagTree wheels, Cython and the platform SDK at build time; FlagGems C++ and TileOPs must be disabled. The wheel records this choice as `NATIVE_HOSTS`; MetaX and Ascend model acceptance remain tracked in #832 and #833 |
+| `FLAGOS_BUILD_NATIVE_HOST` | Build | `OFF` | Generate and compile FlagGems host source into a supported CPU-Torch wheel. Requires published FlagGems and compiler wheels, Cython and the platform SDK at build time. FlagGems C++ and TileOPs must be disabled. The wheel records this choice as `NATIVE_HOSTS` |
+| `FLAGOS_NVIDIA_FA3_SOURCE` | Build | Unset | Source checkout of the published NVIDIA FlashAttention 3 v1.0.3 provider and its CUTLASS submodule for a Hopper Native Host wheel |
+| `FLAGOS_NATIVE_HOST_DEVICE_BUNDLE` | Build | Unset | A directory of precompiled device binaries and launch metadata to stage into the Native Host wheel |
 | `FLAGOS_BUILD_BOXING` | Build | `OFF` | Retired. Enabling this setting raises a build error. Use the platform's ordinary wheel |
 | `FLAGOS_BUILD_FLAGGEMS_CPP` | Build | `ON` on `cuda`, off elsewhere | Compile the FlagGems C++ wrapper, which links `liboperators.so`. Defaults `OFF` outside `cuda` because that library has to be built for the vendor's own toolkit and pointed at with `FLAGGEMS_DIR`; a build with one may turn this `ON` explicitly (MetaX's MACA build is the case). Pinned `OFF` for `dcu`, `musa` and `bpu`, where no such library exists at all; `tsingmicro` defaults `OFF` for the same reason and does not pin it |
 | `FLAGOS_BUILD_TILEOPS` | Build | `ON` on `cuda`, `OFF` elsewhere | Compile the TileOps kernel wrappers |
@@ -91,6 +93,7 @@ from what was compiled in; the variables below override or widen that table.
 | `FLAGOS_BACKEND_CONFIG` | Runtime | No default | Absolute path to a `backends_*.conf` file; overrides the conf torch_fl selects from the build record. For testing and debugging only — the wheel's own selection is not written here, and is reported by `torch_fl.backend_config_path()` |
 | `FLAGOS_OP_<name>` | Runtime | No default | Per-operator backend override (e.g. `FLAGOS_OP_add__Tensor=cuda`); replace `.` with `__` in op names |
 | `FLAGOS_FORCE_BACKEND` | Runtime | No default (off) | Repin every op onto one backend family for A/B measurement: `flaggems`, `vendor`, or `tileops`. An op the target does not implement is reported on stderr and left on its configured backend; an op it does implement but this wheel did not compile raises rather than falling back. The `tileops` mode repins the ops the conf annotates `# tileops` and additionally needs the `tileops` package, a provider target for the actual device and a `FLAGOS_BUILD_TILEOPS=ON` build |
+| `FLAGOS_NATIVE_HOST_REQUIRE_DEVICE_ARTIFACTS` | Runtime | `OFF` | Require packaged Native Host device kernels. A missing specialization fails before any runtime device code generation |
 | `FLAGOS_DISABLE_FLAGGEMS_PY` | Runtime | `0` (off) | Leave the FlagGems Python layer unregistered (C++ stub-only mode) |
 | `FLAGOS_STARTUP_PROFILE` | Runtime | `full` | `full` activates framework compatibility hooks during import; `minimal` leaves those hooks for explicit activation. FlagTree, FlagGems, and FlagCX remain required in both profiles |
 
@@ -133,6 +136,7 @@ caller does *not* ask for it by name. See
 | Variable | Scope | Default | Purpose |
 |----------|-------|---------|---------|
 | `FLAGOS_DIST_REDIRECT_GLOO` | Runtime | `1` (on) | Answer a plain `init_process_group(backend="gloo")` or `new_group` request with the flagos backend when the process accelerator is the flagos device. `torch.distributed` routes any device type it does not recognise to gloo, and a `ProcessGroupGloo` rejects flagos tensors with `unsupported device type flagos` ([#263](https://github.com/flagos-ai/Torch-FL/issues/263)). Set `0` to keep the requested backend |
+| `FLAGOS_DIST_REDIRECT_NCCL` | Runtime | `0` (off) | Serve plain NCCL requests through the FlagOS process group on an active FlagOS device. Explicit CUDA device requests keep native NCCL |
 | `FLAGOS_DIST_STAGED_GLOO` | Runtime | `1` (on) | Allow the host-staged gloo inner backend: the last fallback tier of the `"flagos"` backend when no vendor communicator (FlagCX/NCCL/HCCL/MCCL) is available. It needs no vendor library at all but copies every flagos operand device->host->device per collective. Set `0` to fail loudly instead of staging. One warning is emitted the first time a group is built on this tier |
 
 ### Vendor compatibility
@@ -143,6 +147,7 @@ None is needed on a stock CUDA box; each platform guide states which apply.
 | Variable | Scope | Default | Purpose |
 |----------|-------|---------|---------|
 | `FLAGOS_ALIAS_CUDA` | Runtime | `1` (on) | Alias the `cuda` device string to `flagos` for drop-in compatibility. Set `0` to opt out |
+| `FLAGOS_ALIAS_CUDA_TRANSFERS` | Runtime | `0` (off) | Redirect `Tensor.cuda()` and `Module.cuda()` to FlagOS on stacks with native CUDA allocation. Requires `FLAGOS_ALIAS_CUDA=1`. Explicit `to("cuda")`, CUDA factories, and `torch.cuda` APIs retain their native behavior. |
 | `FLAGOS_DISABLE_CUDA_SHIM` | Runtime | `0` (off) | Skip registering the `torch.cuda` compatibility shim for generic GPU operations |
 | `FLAGOS_METAX_CUDART_SHIM` | Runtime | `0` (off) | Preload the libcudart version-tag shim before `import torch`. Required for MetaX with generic PyTorch wheels |
 | `FLAGOS_METAX_COMPAT` | Runtime | `0` (off) | Patch FlagGems `torch.cuda` device queries for MetaX compatibility |
@@ -230,6 +235,7 @@ import time.
 | `FLAGOS_DISABLE_CUDA_ASSETS` | Runtime | `0` (off) | Skip preloading the bundled `libtorch_cuda.so` and CUDA libraries, for builds that use system libtorch |
 | `FLAGOS_VENDOR_TORCH_LIB` | Build & Runtime | Auto-discovered | Path to the vendor torch's `lib` directory, used when no bundled `lib_metax`/`lib_hygon`/`lib_thead` is present. Only the active accelerator's build reads it |
 | `FLAGOS_USE_CACHING_ALLOCATOR` | Runtime | `1` (on) | Caching device allocator. Set `0` to hand every allocation straight to the vendor runtime |
+| `FLAGOS_DISABLE_CPU_FALLBACK` | Runtime | `0` (off) | Raise when a FlagOS operator would compute on the CPU. Explicit CPU tensor operations and device transfers are allowed. |
 
 ### Compiler and feature backends
 
