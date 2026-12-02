@@ -453,7 +453,10 @@ def test_metax_tileops_experiment_registration_matches_its_conf():
     "platform,overrides,expected",
     [
         ("apple", {}, ["base"]),
+        ("ascend", {}, ["base", "flaggems"]),
         ("enflame", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["flaggems"]),
+        ("iluvatar", {}, ["vendor", "flaggems"]),
+        ("kunlunxin", {}, ["vendor", "flaggems"]),
         ("mthreads", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["flaggems"]),
         ("mthreads", {}, ["vendor", "flaggems"]),
         ("nvidia", {}, ["flaggems"]),
@@ -496,14 +499,17 @@ def test_cmake_selects_registration_fragments(tmp_path, platform, overrides, exp
     paths = re.findall(r'^#include "aten/(.*)"$', generated, re.M)
     assert paths == [PLATFORM_REGISTRATION[platform][kind] for kind in expected]
     assert ("#define FLAGOS_REGISTER_TILEOPS" in generated) == ("tileops" in expected)
-    for view in ("view_as_real", "view_as_complex"):
-        selected_claims = sum(
-            view in _registered_ops(ATEN_DIR / path) for path in paths
-        )
+    for op, kernel in (
+        ("view_as_real", "view_as_real"),
+        ("view_as_complex", "view_as_complex"),
+        ("_thnn_fused_lstm_cell", "LstmCellForward"),
+        ("_thnn_fused_lstm_cell_backward_impl", "LstmCellBackward"),
+    ):
+        selected_claims = sum(op in _registered_ops(ATEN_DIR / path) for path in paths)
         shared_claims = generated.count(
-            f'm.impl("{view}", at::native::flagos::{view});'
+            f'm.impl("{op}", at::native::flagos::{kernel});'
         )
-        assert selected_claims + shared_claims == 1, view
+        assert selected_claims + shared_claims == 1, op
 
 
 # ---------------------------------------------------------------------------
