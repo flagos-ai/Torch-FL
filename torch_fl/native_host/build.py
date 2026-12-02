@@ -985,9 +985,13 @@ def main():
             manifest["source_variants"] = policy
         if bytecode:
             manifest["source_variant_bytecode"] = bytecode
-        modules = collect_modules(
-            functions + registry_functions + list(alternatives.values())
-        )
+        source_functions = functions + registry_functions + list(alternatives.values())
+        if vendor in {"hygon", "metax", "mthreads", "nvidia", "thead"}:
+            from torch_fl.compat.flaggems.exponential import exp_double
+
+            # Build and fingerprint the compatibility host like the published hosts.
+            source_functions.append(exp_double)
+        modules = collect_modules(source_functions)
         for family, name, key in (
             ("pad", "flag_gems.ops.pad", "padding_ranks"),
             ("index_copy", "flag_gems.ops.index_copy_", "index_copy_ranks"),
