@@ -155,6 +155,60 @@ def test_bf16_silu_rounding(require_ops, round_bf16_intermediates):
     assert_exact(F.silu(cpu.to(DEVICE)), expected)
 
 
+@pytest.mark.parametrize(
+    "dtype,shape,normalized_shape,affine",
+    [
+        pytest.param(torch.float16, (2, 2048), (2048,), "weight", id="half-weight"),
+        pytest.param(BF16, (2, 3, 16), (3, 16), "both", id="bf16-rank-three"),
+        pytest.param(torch.float16, (2, 3, 16), (16,), "bias", id="half-bias"),
+        pytest.param(torch.float16, (0, 16), (16,), "weight", id="empty-rows"),
+        pytest.param(torch.float16, (2, 0), (0,), "weight", id="empty-normalized-axis"),
+    ],
+)
+def test_mixed_layer_norm_retains_float32_saved_statistics(
+    require_ops, dtype, shape, normalized_shape, affine
+):
+    if torch_fl._platform.build_info().vendor not in {"hygon", "nvidia"}:
+        pytest.skip("Mixed LayerNorm coverage for the Hygon and NVIDIA FlagGems routes")
+    aten_dtype = "Half" if dtype == torch.float16 else "BFloat16"
+    require_ops(aten_dtype, "native_layer_norm")
+    require_ops("Float", "native_layer_norm")
+    if routed_backend_or_none("native_layer_norm", dtype=aten_dtype) != "flagos_python":
+        pytest.skip("LayerNorm is not configured for FlagGems")
+
+    rng = torch.Generator().manual_seed(0)
+    source = torch.randn(shape, dtype=dtype, generator=rng)
+    weight = (
+        torch.randn(normalized_shape, dtype=FP32, generator=rng)
+        if affine in {"weight", "both"}
+        else None
+    )
+    bias = (
+        torch.randn(normalized_shape, dtype=FP32, generator=rng)
+        if affine in {"bias", "both"}
+        else None
+    )
+    expected = torch.native_layer_norm(source, normalized_shape, weight, bias, 1e-5)
+    actual = torch.native_layer_norm(
+        source.to(DEVICE),
+        normalized_shape,
+        weight.to(DEVICE) if weight is not None else None,
+        bias.to(DEVICE) if bias is not None else None,
+        1e-5,
+    )
+
+    assert actual[0].dtype == dtype
+    assert actual[1].dtype == actual[2].dtype == FP32
+    for result, reference in zip(actual, expected, strict=True):
+        assert result.device == DEVICE
+        if result.dtype == FP32:
+            torch.testing.assert_close(
+                result.cpu(), reference, rtol=2e-5, atol=3e-6, equal_nan=True
+            )
+        else:
+            torch.testing.assert_close(result.cpu(), reference)
+
+
 @pytest.mark.parametrize("repeated", [False, True])
 def test_cat_preserves_narrow_views_and_layout(require_ops, repeated):
     require_ops("BFloat16", "cat")

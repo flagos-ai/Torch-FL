@@ -1507,6 +1507,8 @@ def gen_flaggems_python_kernel(
             )
         elif op == "native_layer_norm":
             prelude += (
+                "  auto mixed = TryFlagGemsMixedLayerNorm(input, normalized_shape, weight, bias, eps);\n"
+                "  if (std::get<0>(mixed).defined()) return mixed;\n"
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 "  if (weight && bias) {\n"
                 "    auto result = ::flagos::nvidia::TryLayerNorm(input, normalized_shape, *weight, *bias, eps);\n"
