@@ -17,6 +17,7 @@
 #include <ATen/native/BinaryOps.h>
 #include <ATen/ops/constant_pad_nd_native.h>
 #include <ATen/ExpandUtils.h>
+#include <ATen/MemoryOverlap.h>
 #include "../fallback.h"
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/ReduceOpsUtils.h>
@@ -2490,14 +2491,30 @@ at::Tensor Im2colKernelPython(const at::Tensor & self, at::IntArrayRef kernel_si
 
 static TypedSourceSlot IndexAddFnSource("aten::index_add", "flag_gems.index_add", "0abbc1dacaa2641e840b887aef8979b20d60636fa67d0e87540e12059b910fd8", "{\"abi\": \"0abbc1dacaa2641e840b887aef8979b20d60636fa67d0e87540e12059b910fd8\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.index_add\", \"op\": \"aten::index_add\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor IndexAddKernelPython(const at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Tensor & source, const at::Scalar & alpha) {
-  auto result = IndexAddFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.index_add", {self, dim, index, source, alpha}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(index), static_cast<const at::Tensor&>(source), static_cast<const at::Scalar&>(alpha));
+#if defined(USE_DCU)
+  const auto dense_self = self.contiguous();
+  const auto dense_source = source.contiguous();
+#else
+  const auto& dense_self = self;
+  const auto& dense_source = source;
+#endif
+  auto result = IndexAddFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.index_add", {dense_self, dim, index, dense_source, alpha}); }, static_cast<const at::Tensor&>(dense_self), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(index), static_cast<const at::Tensor&>(dense_source), static_cast<const at::Scalar&>(alpha));
   UnboxToFlagos(result);
   return result;
 }
 
 static TypedSourceSlot IndexAddInplaceFnSource("aten::index_add_", "flag_gems.index_add_", "9b89ab5e1e10e60e55ef448d87c3b0c260463321947eee403e0abd7790a53299", "{\"abi\": \"9b89ab5e1e10e60e55ef448d87c3b0c260463321947eee403e0abd7790a53299\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.index_add_\", \"op\": \"aten::index_add_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & IndexAddInplaceKernelPython(at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Tensor & source, const at::Scalar & alpha) {
-  auto result = IndexAddInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.index_add_", {self, dim, index, source, alpha}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(index), static_cast<const at::Tensor&>(source), static_cast<const at::Scalar&>(alpha));
+#if defined(USE_DCU)
+  at::assert_no_internal_overlap(self);
+  at::assert_no_overlap(self, source);
+  const auto dense_self = self.contiguous();
+  const auto dense_source = source.contiguous();
+#else
+  const auto& dense_self = self;
+  const auto& dense_source = source;
+#endif
+  auto result = IndexAddInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.index_add_", {dense_self, dim, index, dense_source, alpha}); }, static_cast<const at::Tensor&>(dense_self), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(index), static_cast<const at::Tensor&>(dense_source), static_cast<const at::Scalar&>(alpha));
   self.copy_(result);
   return self;
 }

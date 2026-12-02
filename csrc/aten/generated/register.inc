@@ -3435,16 +3435,31 @@ at::Tensor WrapperIndexTensor(const at::Tensor & self, const c10::List<::std::op
   return at::native::flagos::index_tensor_dispatcher(self, indices);
 }
 at::Tensor WrapperIndexAdd(const at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Tensor & source, const at::Scalar & alpha) {
-  at::native::flagos::CheckIndexTensorInRange(self, dim, index);
-  return at::native::flagos::index_add_dispatcher(self, dim, index, source, alpha);
+#if defined(USE_DCU)
+  const auto checked_index = index.contiguous();
+#else
+  const auto& checked_index = index;
+#endif
+  at::native::flagos::CheckIndexTensorInRange(self, dim, checked_index);
+  return at::native::flagos::index_add_dispatcher(self, dim, checked_index, source, alpha);
 }
 at::Tensor & WrapperIndexAddOut(const at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Tensor & source, const at::Scalar & alpha, at::Tensor & out) {
-  at::native::flagos::CheckIndexTensorInRange(self, dim, index);
-  return at::native::flagos::index_add_out_dispatcher(self, dim, index, source, alpha, out);
+#if defined(USE_DCU)
+  const auto checked_index = index.contiguous();
+#else
+  const auto& checked_index = index;
+#endif
+  at::native::flagos::CheckIndexTensorInRange(self, dim, checked_index);
+  return at::native::flagos::index_add_out_dispatcher(self, dim, checked_index, source, alpha, out);
 }
 at::Tensor & WrapperIndexAddInplace(at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Tensor & source, const at::Scalar & alpha) {
-  at::native::flagos::CheckIndexTensorInRange(self, dim, index);
-  return at::native::flagos::index_add_inplace_dispatcher(self, dim, index, source, alpha);
+#if defined(USE_DCU)
+  const auto checked_index = index.contiguous();
+#else
+  const auto& checked_index = index;
+#endif
+  at::native::flagos::CheckIndexTensorInRange(self, dim, checked_index);
+  return at::native::flagos::index_add_inplace_dispatcher(self, dim, checked_index, source, alpha);
 }
 at::Tensor WrapperIndexCopy(const at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Tensor & source) {
   at::native::flagos::CheckIndexTensorInRange(self, dim, index);
