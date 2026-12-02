@@ -29,6 +29,19 @@ DEVICE = torch.device("flagos:0")
 OPERATORS = {"argmin": "argmin", "max": "max.dim", "min": "min.dim"}
 
 
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("transpose", [False, True])
+def test_full_min_preserves_multidimensional_values(transpose):
+    host = torch.arange(-12, 12, dtype=torch.float32).reshape(4, 6) / 4
+    device = host.to(DEVICE)
+    if transpose:
+        host = host.T
+        device = device.T
+    actual = device.min()
+    assert actual.device == DEVICE
+    torch.testing.assert_close(actual.cpu(), host.min(), rtol=0, atol=0)
+
+
 def _assert_reduction(op, input_cpu, dim, keepdim=False, *, transpose=False):
     reduce = getattr(torch, op)
     device_input = input_cpu.to(DEVICE)
