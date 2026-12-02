@@ -80,6 +80,60 @@ def test_non_contiguous_source_round_trip():
     torch.testing.assert_close(device.cpu(), transposed_cpu)
 
 
+def _check_to_bool_copy(cpu):
+    cpu_view = cpu.t()
+    value = cpu.to(DEVICE).t()
+    converted = value.to(torch.bool)
+    expected = cpu_view.to(torch.bool)
+    assert converted.device == value.device
+    assert converted.data_ptr() != value.data_ptr()
+    assert converted.stride() == expected.stride()
+    copied = converted.cpu()
+    torch.testing.assert_close(copied, expected)
+    torch.testing.assert_close(copied.view(torch.uint8), expected.view(torch.uint8))
+
+    reference_storage = torch.ones((4, 13), dtype=torch.bool)
+    device_storage = reference_storage.to(DEVICE)
+    reference = reference_storage[1:-1, 1::2].t()
+    destination = device_storage[1:-1, 1::2].t()
+    for source, source_cpu in ((value, cpu_view), (value[:, :1], cpu_view[:, :1])):
+        assert destination.copy_(source) is destination
+        reference.copy_(source_cpu)
+        copied = device_storage.cpu()
+        torch.testing.assert_close(copied, reference_storage)
+        torch.testing.assert_close(
+            copied.view(torch.uint8), reference_storage.view(torch.uint8)
+        )
+    torch.testing.assert_close(value.cpu(), cpu_view, equal_nan=True)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_floating_to_bool_copy_is_nonzero(dtype):
+    cpu = torch.tensor(
+        [
+            [-0.5, -0.0, 0.125, 0.0, float("nan"), float("inf")],
+            [-0.125, 0.0, 0.5, -1.0, float("-inf"), -0.0],
+        ],
+        dtype=dtype,
+    )
+    _check_to_bool_copy(cpu)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "dtype,values",
+    [
+        (torch.uint8, [2, 0, 128, 255, 1, 0]),
+        (torch.int32, [-256, 0, 256, -1, 1 << 24, 0]),
+        (torch.int64, [-256, 0, 256, -1, 1 << 60, 0]),
+    ],
+)
+def test_integral_to_bool_copy_is_nonzero(dtype, values):
+    cpu = torch.tensor([values, values[::-1]], dtype=dtype)
+    _check_to_bool_copy(cpu)
+
+
 @pytest.fixture(params=("ordinary", "native"))
 def run_on_wheel(request, pytestconfig):
     if request.param == "native":

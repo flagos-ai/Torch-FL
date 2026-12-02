@@ -191,6 +191,11 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
     source = src.view(storage_type);
     destination = dst.view(storage_type);
   }
+  // The published copy can lower Bool stores as i8 conversions. Compute
+  // the Boolean value first to preserve nonzero values and canonical bytes.
+  if (dst_type == at::kBool && src_type != at::kBool) {
+    source = source.ne(0);
+  }
   if (source.is_alias_of(destination)) {
     // The published FlagGems copy declines shared storage even for disjoint
     // views. A temporary tensor keeps both launches on the device.
