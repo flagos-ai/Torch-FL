@@ -702,6 +702,21 @@ elseif(_flagos_is_kunlunxin)
     target_include_directories(${LIBRARY_NAME} PRIVATE
         ${XDNN_PYTORCH_INCLUDE_DIRS})
     target_link_libraries(${LIBRARY_NAME} PRIVATE ${XDNN_PYTORCH_LIB})
+    find_path(FLAGOS_XFA_INCLUDE flash_api.h
+      PATHS "${XDNN_ROOT}/xhpc/xfa/include" NO_DEFAULT_PATH)
+    find_path(FLAGOS_XFA_XDNN_INCLUDE xpu/refactor/context/newcontext.h
+      PATHS "${XDNN_ROOT}/xhpc/xdnn/include" NO_DEFAULT_PATH)
+    find_library(FLAGOS_XFA_LIB xpu_flash_attention
+      PATHS "${XDNN_ROOT}" NO_DEFAULT_PATH)
+    find_library(FLAGOS_XPUAPI_LIB xpuapi PATHS "${XDNN_ROOT}" NO_DEFAULT_PATH)
+    if(FLAGOS_XFA_INCLUDE AND FLAGOS_XFA_XDNN_INCLUDE AND
+        FLAGOS_XFA_LIB AND FLAGOS_XPUAPI_LIB)
+      target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_KUNLUNXIN_XFA=1)
+      target_include_directories(${LIBRARY_NAME} PRIVATE
+        "${FLAGOS_XFA_INCLUDE}" "${FLAGOS_XFA_XDNN_INCLUDE}")
+      target_link_libraries(${LIBRARY_NAME} PRIVATE
+        "${FLAGOS_XFA_LIB}" "${FLAGOS_XPUAPI_LIB}")
+    endif()
     if(FLAGOS_NATIVE_HOSTS)
       find_path(FLAGOS_XBLASLT_INCLUDE xblas_lt_api.h
         PATHS "${XDNN_ROOT}/xhpc/xblas/include" NO_DEFAULT_PATH)
@@ -711,7 +726,6 @@ elseif(_flagos_is_kunlunxin)
         target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_KUNLUNXIN_XBLASLT=1)
         target_include_directories(${LIBRARY_NAME} PRIVATE "${FLAGOS_XBLASLT_INCLUDE}")
         target_link_libraries(${LIBRARY_NAME} PRIVATE "${FLAGOS_XBLASLT_LIB}")
-        find_library(FLAGOS_XPUAPI_LIB xpuapi PATHS "${XDNN_ROOT}" NO_DEFAULT_PATH)
         if(FLAGOS_XPUAPI_LIB AND EXISTS "${FLAGOS_XBLASLT_INCLUDE}/xblas_legacy_api.h"
             AND EXISTS "${FLAGOS_XBLASLT_INCLUDE}/newcontext.h")
           target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_KUNLUNXIN_SCALED_LINEAR=1)

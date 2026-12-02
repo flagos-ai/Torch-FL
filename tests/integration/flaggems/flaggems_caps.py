@@ -243,7 +243,7 @@ EXPECTED_SDPA_ROUTE: dict[str, str | None] = {
     # The Iluvatar route calls CoreX's fused kernel for the shapes and dtypes
     # admitted by backends/iluvatar/fused_attention.h.
     "iluvatar": "iluvatar",
-    "kunlunxin": "none",
+    "kunlunxin": "kunlunxin",
     "metax": "flaggems",
     "apple": "none",
     "musa": "none",

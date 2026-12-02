@@ -166,6 +166,7 @@ for _vendor, _registration in PLATFORM_REGISTRATIONS.items():
 # generator has nothing to name for them here.
 EXTRA_NATIVE = {
     "ascend": {"matmul", "matmul_backward"},
+    "kunlunxin": {"scaled_dot_product_attention"},
     "iluvatar": {
         "_conj",
         "view_as_real",
@@ -2731,18 +2732,13 @@ METAX_COMPOSITE_FLAGGEMS = {"scaled_dot_product_attention"}
 # for what is still unmeasured on the shapes this route does not take.
 DCU_COMPOSITE_FLAGGEMS = {"scaled_dot_product_attention"}
 
-# The same composite on the one FlagGems-primary platform that has a vendor
-# kernel behind it. Unlike the two sets above, this one names the *vendor* slot:
-# csrc/aten/sdp_choice_stub.cc's Iluvatar arm calls CoreX's fused
-# `libixattnbkd` kernel directly rather than FlagGems (the API, its ABI and the
-# measured cost are recorded in docs/vendors/iluvatar/fused-attention.md).
-#
-# The op is in no `.inc` -- the override is hand-registered, like the two sets
-# above -- so `route()` reads it as unregistered and returns `none`; the set is
-# applied after `route()` for that reason. It is keyed by platform so the
-# measurement cannot leak onto a platform that never took it, which is the same
-# guard `cuda_abi_measured_python_ops` provides for the FlagGems composites.
-COMPOSITE_NATIVE = {"iluvatar": {"scaled_dot_product_attention"}}
+# The shared composite override also calls the vendor attention libraries
+# directly: libixattnbkd on Iluvatar and XFA on Kunlunxin. These composites
+# are registered in the shared override, so apply the vendor route after route().
+COMPOSITE_NATIVE = {
+    "iluvatar": {"scaled_dot_product_attention"},
+    "kunlunxin": {"scaled_dot_product_attention"},
+}
 
 
 # FlagGems Python routes on the platforms that compile the soft-lowp matrix

@@ -199,6 +199,27 @@ def test_bf16_matmul_with_empty_dimensions(require_ops, op, left, right):
     assert_exact(apply(lhs.to(DEVICE), rhs.to(DEVICE)), apply(lhs, rhs))
 
 
+def test_kunlunxin_bf16_sdpa_uses_a_device_kernel(require_ops):
+    if torch_fl._platform.build_info().vendor != "kunlunxin":
+        pytest.skip("requires the Kunlunxin SDPA route")
+    require_ops("BFloat16", "scaled_dot_product_attention")
+    if not torch._C._dispatch_has_kernel_for_dispatch_key(
+        "aten::scaled_dot_product_attention", "PrivateUse1"
+    ):
+        pytest.skip("the installed wheel has no XFA composite wrapper")
+
+    q, k, v = (
+        values((1, 2, 33, 64), BF16).roll(offset, dims=-1) for offset in (0, 7, 19)
+    )
+    actual = F.scaled_dot_product_attention(
+        *(operand.to(DEVICE) for operand in (q, k, v))
+    )
+    expected = F.scaled_dot_product_attention(q.float(), k.float(), v.float())
+    assert actual.device == DEVICE
+    assert actual.dtype == BF16
+    torch.testing.assert_close(actual.cpu().float(), expected, rtol=1e-2, atol=3e-3)
+
+
 def test_bf16_matmul_is_repeatable_in_deterministic_mode(require_ops):
     require_ops("BFloat16", "mm")
     rng = torch.Generator().manual_seed(42)
