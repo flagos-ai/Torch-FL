@@ -459,26 +459,30 @@ The published NVIDIA report uses the ordinary wheel's NVIDIA scope. It adds
 missing executable lines hit by the Native Host wheel and the installed-wheel
 unit probe when the relative path and source SHA-256 match. Each executable
 line counts once. Coverage.py exports the updated per-file and total summaries.
-The unit probes run in the wheel-only workspace. The TileOPs runtime and
-scalar binding tests write their report under `unit-probe/`. The Native
-Host compiler, runtime and Fast Launch unit tests write their report under
-`extended-unit-probe/`. That probe also exercises Native Host accounting,
-loader checks, device artifact integrity, vendor LibTorch overlays and NCCL
-extension build configuration.
+The unit probes run in the wheel-only workspace. The TileOPs runtime tests
+write their report under `unit-probe/`. Fast Launch, device artifact
+integrity, vendor LibTorch overlays and NCCL extension build configuration
+contribute through `extended-unit-probe/`. Source-based tests for the Native
+Host compiler, admission, and scalar bindings run once in Codegen.
 
 The Codegen job measures its Native Host semantics and vendor precision
 contract tests as they run on CPU PyTorch. In main CI and FlagCICD L2 runs,
-NVIDIA downloads the Codegen artifact
-from the current run. Its repository, source commit, run ID and run attempt must
-match. The merger compares the Codegen source hashes to the installed wheel
-and applies the same executable-line deduplication. Each verified input
-contributes independently.
+NVIDIA downloads the Codegen artifact from the current run. Its repository,
+source commit and run ID must match.
+The attempt in the artifact must match the name provided by the Codegen job.
+A partial GitHub Actions rerun can retain an earlier successful Codegen job
+and its artifact from the same run. The merger compares its source hashes to
+the installed wheel and applies the same executable-line deduplication. Each
+verified input contributes independently.
 
 The coverage artifact retains the ordinary scoped report as
 `coverage-ordinary-wheel.json` and records line gains by input in
 `nvidia-experiment.json`. Missing or incomplete inputs are marked unavailable
 and contribute no lines. The `coverage_inputs` field in `metadata.json` lists
-the inputs used for the published report.
+the inputs used. Missing expected inputs keep the report available as a GitHub
+diagnostic artifact and mark it incomplete for FlagCICD. Standalone NVIDIA
+runs expect the Native Host and installed-wheel probes. Runs with an execution
+plan also expect Codegen evidence.
 
 `python_coverage.py merge` combines executed-line sets with coverage.py. JSON
 filenames use portable `torch_fl/...` paths. NVIDIA's published report uses the
@@ -502,9 +506,11 @@ unsaved coverage. Raw data, session markers and the merged JSON are retained in
 JSON itself is the unmodified native coverage.py report (`meta`, `files`,
 `totals`); provenance/completeness metadata stays in the separate artifact file.
 
-Recalculate an NVIDIA result offline by passing the full-wheel JSON and its
-matching `metadata.json` from the extracted artifact. For older artifacts, the
-full-wheel report is named `coverage-nvidia.json`.
+Recalculate the ordinary wheel's NVIDIA scope offline by passing the
+full-wheel JSON and its matching `metadata.json` from a complete artifact.
+Read `coverage-nvidia.json` for the final result after combining all verified
+inputs. For artifacts from before scoping was introduced, use the old
+`coverage-nvidia.json` as the full-wheel input to the offline calculation.
 
 ```bash
 python3 .github/scripts/python_coverage.py summarize-nvidia \

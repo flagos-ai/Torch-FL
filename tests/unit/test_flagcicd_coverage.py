@@ -112,9 +112,17 @@ def _group(name, file):
     return {"name": name, "command": f"{PYTHON} -m pytest {file} -q"}
 
 
-def _merge(reports, outcome="success", platform="cuda"):
+def _merge(reports, outcome="success", platform="cuda", *, codegen_artifact=None):
     output = reports.parent / "coverage.json"
-    REPORTING.merge(reports, output, platform, outcome, "flagos-ai/Torch-FL", "a" * 40)
+    REPORTING.merge(
+        reports,
+        output,
+        platform,
+        outcome,
+        "flagos-ai/Torch-FL",
+        "a" * 40,
+        codegen_artifact=codegen_artifact,
+    )
     return json.loads(output.read_text())
 
 
@@ -312,7 +320,8 @@ def test_nvidia_experiment_counts_matching_lines_once_and_isolates_unit_probe(
     data.add_lines({str(ordinary_package / "shared.py"): {7}})
     data.write()
 
-    published = _merge(reports, platform="nvidia")
+    published = _merge(reports, platform="nvidia", codegen_artifact="")
+    assert _metadata(reports)["complete"]
     baseline = json.loads((reports / "coverage-ordinary-wheel.json").read_text())
     path = "torch_fl/shared.py"
     assert baseline["files"][path]["executed_lines"] == [1, 2, 3, 5, 7, 8]
@@ -357,7 +366,10 @@ def test_nvidia_experiment_counts_matching_lines_once_and_isolates_unit_probe(
         (reports / "extended-unit-probe").glob("coverage-*.complete")
     )
     extended_complete.write_text('{"exitcode":1}')
-    assert _merge(reports, platform="nvidia")["totals"]["covered_lines"] == covered + 2
+    partial = _merge(reports, platform="nvidia", codegen_artifact="")
+    assert partial["totals"]["covered_lines"] == covered + 2
+    assert not _metadata(reports)["complete"]
+    assert _metadata(reports)["missing_coverage_inputs"] == ["extended_unit_probe"]
     assert not json.loads(summary.read_text())["extended_unit_probe"]["available"]
     complete = next((reports / "unit-probe").glob("coverage-*.complete"))
     complete.write_text('{"exitcode":1}')
@@ -450,6 +462,26 @@ def test_nvidia_accepts_codegen_coverage_only_for_matching_run_and_source(
     )
 
     payload = json.loads(artifact.read_text())
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "3")
+    rerun = _merge(reports, platform="nvidia", codegen_artifact="codegen-coverage-2")
+    assert rerun["files"] == published["files"]
+    assert rerun["totals"] == published["totals"]
+    metadata = _metadata(reports)
+    assert metadata["coverage_inputs"] == ["ordinary", "codegen"]
+    assert not metadata["complete"]
+    assert metadata["missing_coverage_inputs"] == [
+        "native_host",
+        "unit_probe",
+        "extended_unit_probe",
+    ]
+    for unexpected_artifact in ("codegen-coverage-1", "codegen-coverage-4", "other-2"):
+        ordinary = _merge(
+            reports, platform="nvidia", codegen_artifact=unexpected_artifact
+        )
+        assert ordinary["files"]["torch_fl/model.py"]["missing_lines"] == [4, 7]
+        assert "codegen" in _metadata(reports)["missing_coverage_inputs"]
+
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
     for key, stale in (
         ("run_id", "811"),
         ("run_attempt", 1),
@@ -478,6 +510,10 @@ def scoped_wheel(tmp_path):
         "compile/metal.py": "METAL = True\n",
         "compile/flagtree_ascend_policy.py": "ASCEND = True\n",
         "compile/flagtree_ascend_tle.py": "SHARED = True\n",
+        "quantization/__init__.py": "",
+        "quantization/_scaled_mm.py": "SOFTWARE_FP8 = True\n",
+        "quantization/_scaled_mm_kernel.py": "SOFTWARE_FP8 = True\n",
+        "quantization/formats.py": "SHARED = True\n",
     }
     for name, source in modules.items():
         path = package / name
@@ -488,6 +524,8 @@ def scoped_wheel(tmp_path):
         "torch_fl/native_host/backends/metax.py",
         "torch_fl/compile/metal.py",
         "torch_fl/compile/flagtree_ascend_policy.py",
+        "torch_fl/quantization/_scaled_mm.py",
+        "torch_fl/quantization/_scaled_mm_kernel.py",
     }
     return workdir, reports, environment, excluded_files
 
@@ -682,18 +720,22 @@ def test_workflow_merger_and_uploader_use_same_container_relative_report(
     assert "!cancelled()" in download["if"]
     workspace = tmp_path / "container workspace"
     workspace.mkdir()
+    step_output = tmp_path / "github-output"
+    merge_environment = {
+        **environment,
+        "GITHUB_WORKSPACE": str(workspace),
+        "GITHUB_OUTPUT": str(step_output),
+        "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+        "REPORT_PLATFORM": "nvidia",
+        "TEST_OUTCOME": "success",
+        "SOURCE_REPOSITORY": "flagos-ai/Torch-FL",
+        "SOURCE_REF": "b" * 40,
+    }
+    merge_environment.pop("CODEGEN_COVERAGE_ARTIFACT", None)
     result = subprocess.run(
         ["bash", "-e", "-c", steps["merge-coverage"]["run"]],
         cwd=ROOT,
-        env={
-            **environment,
-            "GITHUB_WORKSPACE": str(workspace),
-            "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
-            "REPORT_PLATFORM": "nvidia",
-            "TEST_OUTCOME": "success",
-            "SOURCE_REPOSITORY": "flagos-ai/Torch-FL",
-            "SOURCE_REF": "b" * 40,
-        },
+        env=merge_environment,
         text=True,
         capture_output=True,
         timeout=15,
@@ -705,6 +747,7 @@ def test_workflow_merger_and_uploader_use_same_container_relative_report(
     assert upload["with"]["fail_on_error"] == "false"
     assert upload["continue-on-error"] is True
     assert "steps.merge-coverage.outcome == 'success'" in upload["if"]
+    assert "steps.merge-coverage.outputs.complete == 'true'" in upload["if"]
     assert "steps.flagcicd-auth.outputs.available == 'true'" in upload["if"]
     filename = upload["with"]["report_path"].replace("${{ inputs.platform }}", "nvidia")
     output = workspace / filename
@@ -713,16 +756,20 @@ def test_workflow_merger_and_uploader_use_same_container_relative_report(
     assert metadata["source_ref"] == "b" * 40
     assert metadata["scope_version"] == "nvidia-v1"
     assert metadata["complete"]
+    assert step_output.read_text() == "complete=true\n"
     assert set(metadata["excluded_files"]) == vendor_files
-    assert metadata["excluded_statements"] == 4
+    assert metadata["excluded_statements"] == len(vendor_files)
     assert metadata["scope_conflicts"] == []
     full = json.loads((reports / "coverage-full-wheel.json").read_text())
     assert set(full["files"]) - set(report["files"]) == vendor_files
     assert report["files"]["torch_fl/unimported.py"]["summary"]["num_statements"] == 2
     assert report["files"]["torch_fl/unimported.py"]["executed_lines"] == []
     assert "torch_fl/native_host/backends/driver.py" in report["files"]
+    assert "torch_fl/quantization/formats.py" in report["files"]
     assert report["totals"]["covered_lines"] == full["totals"]["covered_lines"]
-    assert report["totals"]["num_statements"] == full["totals"]["num_statements"] - 4
+    assert report["totals"]["num_statements"] == full["totals"]["num_statements"] - len(
+        vendor_files
+    )
     replay = REPORTING.summarize_nvidia(full, metadata, "b" * 40)
     assert replay["applicable"]["available"]
     assert replay["applicable"]["covered_lines"] == report["totals"]["covered_lines"]
@@ -735,6 +782,26 @@ def test_workflow_merger_and_uploader_use_same_container_relative_report(
     assert report["totals"]["percent_covered"] > 0
     assert (
         upload["with"]["report_path"] in steps["Retain Python coverage"]["with"]["path"]
+    )
+
+    step_output.unlink()
+    result = subprocess.run(
+        ["bash", "-e", "-c", steps["merge-coverage"]["run"]],
+        cwd=ROOT,
+        env={
+            **merge_environment,
+            "CODEGEN_COVERAGE_ARTIFACT": "",
+            "CI_PLAN_CONTEXT": '{"profile":"pr"}',
+        },
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output.is_file()
+    assert step_output.read_text() == "complete=false\n"
+    assert _metadata(reports)["missing_coverage_inputs"] == list(
+        REPORTING.NVIDIA_EXTRA_INPUTS
     )
 
 

@@ -254,6 +254,12 @@ def test_cpu_ownership_keeps_hardware_variants_explicit():
     assert (
         root / "tests/unit/test_conf_registration_consistency.py"
     ).resolve() in owned
+    for filename in (
+        "test_native_host_constants.py",
+        "test_native_vendor_cohort.py",
+        "test_host_program_admission.py",
+    ):
+        assert (root / "tests/unit" / filename).resolve() in owned
     manifest = yaml.safe_load((root / ".github/integration-manifest.yml").read_text())
     command = next(
         s["command"] for s in manifest["steps"] if s["id"] == "unit_tests_per_file"

@@ -19,6 +19,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -52,11 +53,14 @@ NVIDIA_OMIT_MODULES = {
     ),
     "torch_fl/compile/flagtree_ascend_policy.py",
     "torch_fl/compile/metal.py",
+    "torch_fl/quantization/_scaled_mm.py",
+    "torch_fl/quantization/_scaled_mm_kernel.py",
 }
 NVIDIA_SCOPE_VERSION = "nvidia-v1"
-NVIDIA_EXTRA_INPUTS = ("native_host", "unit_probe", "extended_unit_probe", "codegen")
+NVIDIA_WHEEL_INPUTS = ("native_host", "unit_probe", "extended_unit_probe")
+NVIDIA_EXTRA_INPUTS = (*NVIDIA_WHEEL_INPUTS, "codegen")
 CODEGEN_COVERAGE_SCHEMA = 1
-CODEGEN_IDENTITY = ("source_repository", "source_ref", "run_id", "run_attempt")
+CODEGEN_IDENTITY = ("source_repository", "source_ref", "run_id")
 
 
 def nvidia_scope(full_report):
@@ -133,7 +137,16 @@ def prepare(directory, env_file):
     print(f"Python line coverage source: {package}")
 
 
-def merge(directory, output, platform, outcome, source_repository, source_ref):
+def merge(
+    directory,
+    output,
+    platform,
+    outcome,
+    source_repository,
+    source_ref,
+    *,
+    codegen_artifact=None,
+):
     """Report the installed wheel and verified extra NVIDIA executions."""
     from coverage.exceptions import CoverageException
 
@@ -149,7 +162,14 @@ def merge(directory, output, platform, outcome, source_repository, source_ref):
         "run_attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
     }
     inputs = {}
+    required_inputs = ()
     if platform == "nvidia":
+        if codegen_artifact is not None:
+            # The reusable workflow always runs wheel probes. An execution
+            # plan also implies a Codegen producer, even if its upload failed.
+            required_inputs = NVIDIA_EXTRA_INPUTS
+            if not codegen_artifact and not run["context"]:
+                required_inputs = NVIDIA_WHEEL_INPUTS
         for variant in NVIDIA_EXTRA_INPUTS:
             label = variant.replace("_", "-")
             evidence = directory / label
@@ -158,7 +178,9 @@ def merge(directory, output, platform, outcome, source_repository, source_ref):
             inputs[variant] = None
             try:
                 if variant == "codegen":
-                    inputs[variant] = read_codegen_coverage(evidence, run)
+                    inputs[variant] = read_codegen_coverage(
+                        evidence, run, codegen_artifact
+                    )
                 else:
                     report, metadata, package = merge_wheel(
                         evidence,
@@ -183,9 +205,9 @@ def merge(directory, output, platform, outcome, source_repository, source_ref):
                     file=sys.stderr,
                 )
     ordinary = merge_wheel(directory, output, run)
-    if inputs:
+    if inputs or required_inputs:
         shutil.copyfile(output, directory / "coverage-ordinary-wheel.json")
-        nvidia_experiment(directory, output, ordinary, run, inputs)
+        nvidia_experiment(directory, output, ordinary, run, inputs, required_inputs)
 
 
 def source_hashes(files, package):
@@ -221,8 +243,14 @@ def pack_codegen(report_path, output, source_repository, source_ref):
     output.write_text(json.dumps(payload), encoding="utf-8")
 
 
-def read_codegen_coverage(directory, run):
-    """Accept GitHub's artifact for this source revision and run attempt."""
+def read_codegen_coverage(directory, run, artifact=None):
+    """Check the run identity and the attempt named by the Codegen job."""
+    producer_attempt = run["run_attempt"]
+    if artifact is not None:
+        match = re.fullmatch(r"codegen-coverage-([1-9][0-9]*)", artifact)
+        if not match or int(match[1]) > producer_attempt:
+            raise ValueError("Invalid Codegen coverage artifact name for this run")
+        producer_attempt = int(match[1])
     payload = json.loads(
         (directory / "codegen-coverage.json").read_text(encoding="utf-8")
     )
@@ -230,6 +258,7 @@ def read_codegen_coverage(directory, run):
         payload["schema_version"] != CODEGEN_COVERAGE_SCHEMA
         or not run["run_id"]
         or any(payload[key] != run[key] for key in CODEGEN_IDENTITY)
+        or payload["run_attempt"] != producer_attempt
     ):
         raise ValueError("Codegen coverage does not match this source and run attempt")
     report = payload["report"]
@@ -283,7 +312,7 @@ def coverage_delta(base_files, extra_files, base_hashes, extra_hashes, remaining
     }
 
 
-def nvidia_experiment(directory, output, ordinary, run, inputs):
+def nvidia_experiment(directory, output, ordinary, run, inputs, required_inputs):
     report, metadata, package = ordinary
     files = report["files"]
     remaining = {name: set(data["missing_lines"]) for name, data in files.items()}
@@ -327,6 +356,15 @@ def nvidia_experiment(directory, output, ordinary, run, inputs):
     if len(coverage_inputs) > 1:
         write_nvidia_coverage(directory, output, package, report, metadata, remaining)
     metadata["coverage_inputs"] = coverage_inputs
+    missing_inputs = [
+        variant for variant in required_inputs if variant not in coverage_inputs
+    ]
+    if missing_inputs:
+        metadata["complete"] = False
+        metadata["missing_coverage_inputs"] = missing_inputs
+        print(
+            f"::warning::NVIDIA coverage is partial; missing inputs: {', '.join(missing_inputs)}"
+        )
     (directory / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
     (directory / "nvidia-experiment.json").write_text(
         json.dumps(result, indent=2), encoding="utf-8"
@@ -531,6 +569,7 @@ def main():
             args.outcome,
             args.source_repository,
             args.source_ref,
+            codegen_artifact=os.environ.get("CODEGEN_COVERAGE_ARTIFACT"),
         )
 
 

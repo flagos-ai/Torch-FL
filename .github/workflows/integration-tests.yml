@@ -325,7 +325,7 @@ jobs:
           PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts/pytest_reporting${PYTHONPATH:+:$PYTHONPATH}"
           PYTEST_PLUGINS=flagcicd_coverage
           python -m pytest -q --tb=short -p no:cacheprovider
-          tests/unit/test_native_scalar_bindings.py tests/unit/test_tileops_runtime.py
+          tests/unit/test_tileops_runtime.py
 
       - name: Measure extended NVIDIA wheel unit tests
         if: inputs.platform == 'nvidia' && steps.coverage-setup.outcome == 'success' && steps.integration-tests.outcome == 'success'
@@ -337,9 +337,6 @@ jobs:
           TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
         run: >-
           cd "$INTEGRATION_WORKDIR" &&
-          install -d scripts/codegen &&
-          install -m 644 "$GITHUB_WORKSPACE/scripts/codegen/native_source_entries.py"
-          "$GITHUB_WORKSPACE/scripts/codegen/native_host_policy.py" scripts/codegen/ &&
           PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts/pytest_reporting${PYTHONPATH:+:$PYTHONPATH}"
           PYTEST_PLUGINS=flagcicd_coverage
           python -m pytest -q --tb=short -p no:cacheprovider
@@ -347,14 +344,7 @@ jobs:
           tests/unit/test_fast_launch.py
           tests/unit/test_flaggems_vector_norm_composite.py
           tests/unit/test_gloo_redirect.py
-          tests/unit/test_host_program_admission.py
           tests/unit/test_native_device_artifacts.py
-          tests/unit/test_native_host_audit.py
-          tests/unit/test_native_host_continuations.py
-          tests/unit/test_native_host_coverage.py
-          tests/unit/test_native_host_dtype_specialization.py
-          tests/unit/test_native_host_entries.py
-          tests/unit/test_native_host_source.py
           tests/unit/test_nccl_ext_build.py
           tests/unit/test_nccl_extension_fallback.py
           tests/unit/test_process_group_collectives.py
@@ -447,12 +437,21 @@ jobs:
           SOURCE_REPOSITORY: ${{ inputs.checkout_repository || github.repository }}
           SOURCE_REF: ${{ inputs.checkout_ref || github.sha }}
           CI_PLAN_CONTEXT: ${{ inputs.execution_plan_context }}
-        run: >-
-          python .github/scripts/python_coverage.py merge
-          --report-dir "$FLAGCICD_COVERAGE_DIR"
-          --output "$GITHUB_WORKSPACE/coverage-${REPORT_PLATFORM}.json"
-          --platform "$REPORT_PLATFORM" --outcome "$TEST_OUTCOME"
-          --source-repository "$SOURCE_REPOSITORY" --source-ref "$SOURCE_REF"
+          CODEGEN_COVERAGE_ARTIFACT: ${{ inputs.codegen_coverage_artifact }}
+        run: |
+          python .github/scripts/python_coverage.py merge \
+            --report-dir "$FLAGCICD_COVERAGE_DIR" \
+            --output "$GITHUB_WORKSPACE/coverage-${REPORT_PLATFORM}.json" \
+            --platform "$REPORT_PLATFORM" --outcome "$TEST_OUTCOME" \
+            --source-repository "$SOURCE_REPOSITORY" --source-ref "$SOURCE_REF"
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          from pathlib import Path
+
+          metadata = json.loads(Path(os.environ["FLAGCICD_COVERAGE_DIR"], "metadata.json").read_text())
+          print(f"complete={json.dumps(metadata['complete'])}")
+          PY
 
       - name: Retain Python coverage
         if: ${{ !cancelled() && steps.coverage-setup.outcome == 'success' && steps.integration-tests.outcome != 'skipped' }}
@@ -515,7 +514,7 @@ jobs:
           fail_on_error: 'false'
 
       - name: Upload Python coverage to FlagCICD
-        if: ${{ !cancelled() && steps.merge-coverage.outcome == 'success' && steps.flagcicd-auth.outputs.available == 'true' }}
+        if: ${{ !cancelled() && steps.merge-coverage.outcome == 'success' && (inputs.platform != 'nvidia' || steps.merge-coverage.outputs.complete == 'true') && steps.flagcicd-auth.outputs.available == 'true' }}
         uses: flagos-ai/FlagOps/actions/post-pytest-report@v2
         continue-on-error: true
         timeout-minutes: 2
