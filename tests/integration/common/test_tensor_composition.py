@@ -19,6 +19,63 @@ def test_concat_strided_tensors(dtype):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("keepdim", [False, True])
+@pytest.mark.parametrize(
+    "values,shape,stride,dtype",
+    [
+        pytest.param(
+            (1, 99, float("nan"), 99, -3, 99),
+            (2, 3),
+            (3, 1),
+            torch.float32,
+            id="dense-logical-nan",
+        ),
+        pytest.param(
+            (1, 99, float("nan"), 99, -3, 99),
+            (3, 1),
+            (2, 1),
+            torch.float32,
+            id="strided-logical-nan",
+        ),
+        pytest.param(
+            (1, float("nan"), 2, 99, -3, float("nan")),
+            (3, 1),
+            (2, 1),
+            torch.float32,
+            id="nan-only-in-storage-holes",
+        ),
+        pytest.param((float("nan"),) * 6, (2, 3), (3, 1), torch.bfloat16, id="all-nan"),
+        pytest.param(
+            (-float("inf"), 99, 2, 99, float("inf"), 99),
+            (3, 1),
+            (2, 1),
+            torch.float32,
+            id="infinite-extrema",
+        ),
+        pytest.param(
+            (-3, 99, 2, -99, 7, 99), (3, 1), (2, 1), torch.int32, id="integer-view"
+        ),
+    ],
+)
+def test_aminmax_uses_logical_global_values(values, shape, stride, dtype, keepdim):
+    storage = torch.tensor(values, dtype=dtype)
+    device_storage = storage.to("flagos:0")
+    host = storage.as_strided(shape, stride)
+    device = device_storage.as_strided(shape, stride)
+
+    actual = torch.aminmax(device, keepdim=keepdim)
+    expected = torch.aminmax(host, keepdim=keepdim)
+    for value, reference in zip(actual, expected):
+        assert value.device == device.device
+        torch.testing.assert_close(
+            value.cpu(), reference, rtol=0, atol=0, equal_nan=True
+        )
+    torch.testing.assert_close(
+        device_storage.cpu(), storage, rtol=0, atol=0, equal_nan=True
+    )
+
+
+@pytest.mark.anyplatform
 def test_nonzero_resolves_grid_for_expanded_mask():
     host = (torch.arange(31) % 7 == 0).reshape(1, 31, 1)
     device = host.to("flagos:0").expand(1, 31, 257)

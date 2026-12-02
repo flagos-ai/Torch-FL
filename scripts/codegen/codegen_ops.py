@@ -1876,6 +1876,26 @@ def gen_flaggems_python_kernel(
     # Normalize layouts before either the typed or boxed FlagGems call.
     native_names = passed_names[:]
     layout_prelude, layout_names = _dot_contract_prelude(op, args)
+    if op == "aminmax":
+        # The published global reduction and its NaN check read flat offsets.
+        # Keep the input rank for keepdim and pack strided data only once.
+        layout_prelude += (
+            "  const bool global_nonempty = !dim.has_value() && self.numel() != 0;\n"
+            "  at::Tensor packed;\n"
+            "  if (global_nonempty && !self.is_contiguous()) {\n"
+            "    packed = at::empty(self.sizes(), self.options());\n"
+            "    bool copied = false;\n"
+            "#if defined(FLAGOS_GEMS_DEVICE_COPY)\n"
+            "    // The published same-dtype Long copy can also pack FP64 storage.\n"
+            "    const bool copy_bits = self.scalar_type() == at::kDouble && !self.is_neg();\n"
+            "    copied = TryGemsDeviceCopy(copy_bits ? self.view(at::kLong) : self,\n"
+            "                              copy_bits ? packed.view(at::kLong) : packed);\n"
+            "#endif\n"
+            "    if (!copied) packed.copy_(self);\n"
+            "  }\n"
+            "  const auto& reduction_input = packed.defined() ? packed : self;\n"
+        )
+        layout_names["self"] = "reduction_input"
     if op == "slice_backward":
         # The published kernel uses linear source offsets, including when
         # CatBackward provides a gradient view with gaps between rows.
@@ -1975,7 +1995,22 @@ def gen_flaggems_python_kernel(
         n = ret_type.count(",") + 1  # ::std::tuple<a,b> -> 2
         unbox = "\n".join(f"  UnboxToFlagos(result[{i}]);" for i in range(n))
         make = ", ".join(f"result[{i}]" for i in range(n))
-        body = f"  auto result = {tuple_call(n)};\n{unbox}\n  return {{{make}}};"
+        correction = ""
+        if op == "aminmax":
+            # FlagGems 5.4.0 can ignore NaNs in either global reduction stage.
+            # Ascend's ordinary route has an on-device comparison for x != x.
+            correction = (
+                "  if (global_nonempty && self.is_floating_point()) {\n"
+                "#if defined(USE_ASCEND)\n"
+                "    const auto has_nan = at::any(at::ne(reduction_input, reduction_input));\n"
+                "#else\n"
+                "    const auto has_nan = at::any(at::isnan(reduction_input));\n"
+                "#endif\n"
+                "    const auto nan = at::full({}, std::numeric_limits<double>::quiet_NaN(), self.options());\n"
+                "    return {at::where(has_nan, nan, result[0]), at::where(has_nan, nan, result[1])};\n"
+                "  }\n"
+            )
+        body = f"  auto result = {tuple_call(n)};\n{unbox}\n{correction}  return {{{make}}};"
     elif category == "out_variant":
         out_names = [a.name for a in out_args]
         if ret_type.startswith("::std::tuple"):
@@ -2604,9 +2639,10 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         "#include <ATen/native/CPUFallback.h>",
         "#include <ATen/native/ReduceOpsUtils.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
+        "#include <limits>",
         '#include "../fallback.h"',
     ):
-        if header not in refreshed:
+        if header not in refreshed.split(_OUT_ADAPTER_MARKER, 1)[0]:
             refreshed = refreshed.replace(include, include + "\n" + header, 1)
     for native_include in (
         "#include <ATen/ScalarOps.h>",
@@ -2653,6 +2689,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("slice_backward", "functional_pure", set()),
         ("where.self", "functional_pure", set()),
         *((op, "functional_pure", set()) for op in FLAGGEMS_HCU_METADATA_ADAPTERS),
+        ("aminmax", "tuple_return", set()),
         ("argmin", "functional_pure", set()),
         ("max.dim", "tuple_return", set()),
         ("min.dim", "tuple_return", set()),
@@ -2709,6 +2746,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "transpose.int": "transpose",
                 "unsqueeze": "unsqueeze",
                 "slice.Tensor": "slice",
+                "aminmax": "aminmax",
                 **FLAGGEMS_REDUCTION_ADAPTERS,
             }[op]
         )

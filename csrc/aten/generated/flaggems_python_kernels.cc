@@ -15,6 +15,7 @@
 #include <ATen/ops/constant_pad_nd_native.h>
 #include "../strided_ops.h"
 #include <ATen/native/BinaryOps.h>
+#include <limits>
 #include <ATen/ops/constant_pad_nd_native.h>
 #include <ATen/ExpandUtils.h>
 #include "../fallback.h"
@@ -863,9 +864,32 @@ at::Tensor AminKernelPython(const at::Tensor & self, at::IntArrayRef dim, bool k
 
 static TypedSourceSlot AminmaxFnSource("aten::aminmax", "flag_gems.aminmax", "0c6d53ba8c586ffda5206ca8fe9be6b53da0b329c4befea3c9e7a9e414791bea", "{\"abi\": \"0c6d53ba8c586ffda5206ca8fe9be6b53da0b329c4befea3c9e7a9e414791bea\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<int64_t>\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.aminmax\", \"op\": \"aten::aminmax\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor> AminmaxKernelPython(const at::Tensor & self, ::std::optional<int64_t> dim, bool keepdim) {
-  auto result = AminmaxFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems.aminmax", {self, dim, keepdim}, 2); }, static_cast<const at::Tensor&>(self), static_cast<const ::std::optional<int64_t>&>(dim), static_cast<const bool&>(keepdim));
+  const bool global_nonempty = !dim.has_value() && self.numel() != 0;
+  at::Tensor packed;
+  if (global_nonempty && !self.is_contiguous()) {
+    packed = at::empty(self.sizes(), self.options());
+    bool copied = false;
+#if defined(FLAGOS_GEMS_DEVICE_COPY)
+    // The published same-dtype Long copy can also pack FP64 storage.
+    const bool copy_bits = self.scalar_type() == at::kDouble && !self.is_neg();
+    copied = TryGemsDeviceCopy(copy_bits ? self.view(at::kLong) : self,
+                              copy_bits ? packed.view(at::kLong) : packed);
+#endif
+    if (!copied) packed.copy_(self);
+  }
+  const auto& reduction_input = packed.defined() ? packed : self;
+  auto result = AminmaxFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems.aminmax", {reduction_input, dim, keepdim}, 2); }, static_cast<const at::Tensor&>(reduction_input), static_cast<const ::std::optional<int64_t>&>(dim), static_cast<const bool&>(keepdim));
   UnboxToFlagos(result[0]);
   UnboxToFlagos(result[1]);
+  if (global_nonempty && self.is_floating_point()) {
+#if defined(USE_ASCEND)
+    const auto has_nan = at::any(at::ne(reduction_input, reduction_input));
+#else
+    const auto has_nan = at::any(at::isnan(reduction_input));
+#endif
+    const auto nan = at::full({}, std::numeric_limits<double>::quiet_NaN(), self.options());
+    return {at::where(has_nan, nan, result[0]), at::where(has_nan, nan, result[1])};
+  }
   return {result[0], result[1]};
 }
 
