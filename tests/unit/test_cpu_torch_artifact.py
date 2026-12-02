@@ -404,9 +404,12 @@ def test_accelerator_install_uses_pinned_delivery_even_when_preinstalled(
     original = hashlib.sha256(b"published release").hexdigest()
     payload = b"changed release" if changed else b"published release"
     (tmp_path / wheel).write_bytes(payload)
+    alternate = wheel.replace("-py3-", "-2-py3-", 1)
+    (tmp_path / alternate).write_bytes(b"alternate build")
     record_path = tmp_path / "cohort.json"
     record = json.loads(record_path.read_text())
     record["files"][wheel] = hashlib.sha256(payload).hexdigest()
+    record["files"][alternate] = hashlib.sha256(b"alternate build").hexdigest()
     record_path.write_text(json.dumps(record))
     done = subprocess.run(
         [
@@ -423,6 +426,7 @@ def test_accelerator_install_uses_pinned_delivery_even_when_preinstalled(
             "TORCH_FL_CPU_TORCH_WHEELHOUSE": str(tmp_path),
             "CPU_TORCH_VERSION": VERSION,
             "CPU_TORCH_INDEX_URL": INDEX,
+            "CPU_TORCH_WHEEL_ascend": TORCH,
             "CPU_TORCH_WHEEL_SHA256_ascend": checksum,
             "FLAGOS_ACCELERATOR": "ascend",
             "PIP_RETRY_PYTHON": sys.executable,
@@ -443,7 +447,7 @@ def test_accelerator_install_uses_pinned_delivery_even_when_preinstalled(
         assert done.returncode == 0, done.stderr
         assert f"--no-index --find-links {tmp_path}" in done.stdout
         assert (
-            f"--force-reinstall --no-deps --only-binary=:all: {distribution}===1.0"
+            f"--force-reinstall --no-deps --only-binary=:all: {tmp_path / wheel}"
             in done.stdout
         )
 
@@ -451,6 +455,12 @@ def test_accelerator_install_uses_pinned_delivery_even_when_preinstalled(
 @pytest.mark.parametrize("changed", [False, True])
 def test_install_uses_only_verified_delivery_without_index_probes(tmp_path, changed):
     checksum = _cohort(tmp_path)
+    alternate = TORCH.replace("-cp311-", "-2-cp311-", 1)
+    (tmp_path / alternate).write_bytes(b"alternate build")
+    record_path = tmp_path / "cohort.json"
+    record = json.loads(record_path.read_text())
+    record["files"][alternate] = hashlib.sha256(b"alternate build").hexdigest()
+    record_path.write_text(json.dumps(record))
     if changed:
         (tmp_path / TORCH).write_bytes(b"different build")
     done = subprocess.run(
@@ -467,6 +477,7 @@ def test_install_uses_only_verified_delivery_without_index_probes(tmp_path, chan
             "TORCH_FL_CPU_TORCH_WHEELHOUSE": str(tmp_path),
             "CPU_TORCH_VERSION": VERSION,
             "CPU_TORCH_INDEX_URL": INDEX,
+            "CPU_TORCH_WHEEL_ascend": TORCH,
             "CPU_TORCH_WHEEL_SHA256_ascend": checksum,
             "FLAGOS_ACCELERATOR": "ascend",
             "PIP_RETRY_PYTHON": sys.executable,
@@ -483,8 +494,8 @@ def test_install_uses_only_verified_delivery_without_index_probes(tmp_path, chan
     else:
         assert done.returncode == 0, done.stderr
         assert (
-            f"PIP --no-index --find-links {tmp_path} --no-cache-dir torch==2.10.0"
-            in done.stdout
+            f"PIP --no-index --find-links {tmp_path} --force-reinstall "
+            f"--no-cache-dir {tmp_path / TORCH}" in done.stdout
         )
 
 
