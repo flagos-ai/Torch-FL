@@ -411,11 +411,12 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: native-host-${{ inputs.platform }}-${{ github.run_attempt }}
-          # Keep the verified wheel receipt and diagnostics on every run. Only
-          # successful PR jobs omit the wheel itself from this evidence.
+          # Keep the verified wheel receipt and diagnostics on every run.
+          # Requested runs and failed jobs keep the wheel for reproduction.
           path: |
             ${{ steps.native-host-evidence.outputs.directory }}/
-            ${{ github.event_name == 'pull_request' && job.status == 'success' && steps.integration-tests.outcome == 'success' &&
+            ${{ contains(fromJSON('["pull_request","push","schedule"]'), github.event_name) &&
+                job.status == 'success' && steps.integration-tests.outcome == 'success' &&
                 format('!{0}/*.whl', steps.native-host-evidence.outputs.directory) || '' }}
           if-no-files-found: ${{ steps.integration-tests.outcome == 'success' && 'error' || 'warn' }}
 

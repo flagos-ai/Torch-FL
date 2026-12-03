@@ -379,14 +379,17 @@ def test_native_host_evidence_upload_follows_the_plan():
     )
     assert "${RUNNER_TEMP:?}" in resolve["run"]
     assert "steps.native-host-evidence.outcome == 'success'" in upload["if"]
-    evidence_path, wheel_exclusion = upload["with"]["path"].splitlines()[:2]
+    evidence_path, wheel_exclusion = upload["with"]["path"].split("\n", maxsplit=1)
     assert evidence_path == "${{ steps.native-host-evidence.outputs.directory }}/"
-    assert "github.event_name == 'pull_request'" in wheel_exclusion
+    assert (
+        """contains(fromJSON('["pull_request","push","schedule"]'), github.event_name)"""
+        in wheel_exclusion
+    )
     assert "job.status == 'success'" in wheel_exclusion
     assert "steps.integration-tests.outcome == 'success'" in wheel_exclusion
     assert (
         "format('!{0}/*.whl', steps.native-host-evidence.outputs.directory) || ''"
-        in upload["with"]["path"]
+        in wheel_exclusion
     )
 
 
