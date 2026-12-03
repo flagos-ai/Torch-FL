@@ -208,7 +208,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # The first main build needs a pinned wrapper before it can publish a MetaX
+  # The first main build needs a pinned wrapper before it can retain a MetaX
   # compiler snapshot. Download it on a hosted worker without gating hardware.
   metax-cache-tools:
     name: Fetch the MetaX compiler cache wrapper
