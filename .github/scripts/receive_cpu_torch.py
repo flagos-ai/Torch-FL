@@ -266,13 +266,16 @@ def receive(
     size, blob_url = artifact_source(
         repository, artifact_id, run_id, name, digest, token
     )
+    # Give the much larger dependency wheelhouse more independent HTTP streams.
+    workers = 4 if compiler_cache else 8
     print(
-        f"Receiving artifact {artifact_id} ({size:,} bytes) in HTTP ranges", flush=True
+        f"Receiving artifact {artifact_id} ({size:,} bytes) in HTTP ranges with {workers} workers",
+        flush=True,
     )
     with tempfile.TemporaryDirectory(dir=directory.parent) as scratch:
         archive = Path(scratch) / "artifact.zip"
         archive.touch()
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             for _ in pool.map(
                 lambda start: fetch_range(archive, blob_url, start, size),
                 range(0, size, RANGE_SIZE),
