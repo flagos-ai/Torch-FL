@@ -307,6 +307,10 @@ def _reduce(inp, dim, keepdim, *, minimum, return_values, op):
     return (values, indices) if return_values else indices
 
 
+def argmax(inp, dim, keepdim=False):
+    return _reduce(inp, dim, keepdim, minimum=False, return_values=False, op="argmax")
+
+
 def argmin(inp, dim=None, keepdim=False):
     return _reduce(inp, dim, keepdim, minimum=True, return_values=False, op="argmin")
 

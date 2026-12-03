@@ -4,6 +4,7 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <algorithm>
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 #include "native_host/backends/nvidia/linalg.h"
@@ -929,6 +930,26 @@ at::Tensor ArangeStartStepKernelPython(const at::Scalar & start, const at::Scala
 
 static TypedSourceSlot ArgmaxFnSource("aten::argmax", "flag_gems.argmax", "acf3208121666dfe13a20cdac9e20aef57b1bc8e33e2fe58449dfe40d4a57ee2", "{\"abi\": \"acf3208121666dfe13a20cdac9e20aef57b1bc8e33e2fe58449dfe40d4a57ee2\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<int64_t>\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.argmax\", \"op\": \"aten::argmax\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ArgmaxKernelPython(const at::Tensor & self, ::std::optional<int64_t> dim, bool keepdim) {
+#if !defined(USE_ASCEND) && !defined(USE_CAMBRICON) && \
+    !defined(USE_GCU) && !defined(USE_KUNLUNXIN) && !defined(USE_TSINGMICRO)
+  if (dim.has_value() && self.dim() > 1 && self.numel() != 0 &&
+      *dim >= -self.dim() && *dim < self.dim()) {
+    const auto axis = at::maybe_wrap_dim(*dim, self.dim());
+    const auto width = self.size(axis);
+    const auto tail = self.sizes().slice(axis + 1);
+    const auto dtype = self.scalar_type();
+    const bool supported_dtype =
+        dtype == at::kByte || dtype == at::kChar || dtype == at::kShort ||
+        dtype == at::kInt || dtype == at::kLong || dtype == at::kHalf ||
+        dtype == at::kBFloat16 || dtype == at::kFloat || dtype == at::kDouble;
+    if (width <= 128 && (width & (width - 1)) != 0 &&
+        std::any_of(tail.begin(), tail.end(), [](int64_t size) { return size > 1; }) &&
+        supported_dtype && !FlagGemsRejectsOpDtype("argmax", dtype)) {
+      return CallPythonOp_Generic(
+          "torch_fl.compat.flaggems.reductions.argmax", {self, axis, keepdim});
+    }
+  }
+#endif
   auto result = ArgmaxFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.argmax", {self, dim, keepdim}); }, static_cast<const at::Tensor&>(self), static_cast<const ::std::optional<int64_t>&>(dim), static_cast<const bool&>(keepdim));
   UnboxToFlagos(result);
   return result;
