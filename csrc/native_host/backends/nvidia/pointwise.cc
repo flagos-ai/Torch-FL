@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "pointwise.h"
-#include "training.h"
+#include "normalization_and_pointwise.h"
 
 #include <ATen/Context.h>
 #include <ATen/MemoryOverlap.h>

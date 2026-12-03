@@ -1,7 +1,7 @@
 // Copyright 2026 FlagOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "training.h"
+#include "normalization_and_pointwise.h"
 
 #include <cuda_runtime.h>
 #include <math_constants.h>
