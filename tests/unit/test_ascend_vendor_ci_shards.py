@@ -153,7 +153,9 @@ def test_ascend_four_shards_retain_vendor_inventory_and_shared_cache(
     )
 
 
-@pytest.mark.parametrize("mode", ["verified", "unverified", "explicit-device"])
+@pytest.mark.parametrize(
+    "mode", ["verified", "partial-tail", "unverified", "explicit-device"]
+)
 def test_ascend_groups_use_disjoint_pairs_and_run_the_entire_plan(
     shards, monkeypatch, tmp_path, mode
 ):
@@ -166,12 +168,20 @@ def test_ascend_groups_use_disjoint_pairs_and_run_the_entire_plan(
         "vendor_ops",
         "flaggems_ops",
         "flaggems_python_override",
+        "rng",
+        "factory_ops",
+        "amp_contract",
+        "math_bits_contract",
+        "profiler_contract",
         "runtime_conformance",
+        "flaggems_conformance",
         "native_host_build",
         "common_regression",
+        "eager_ops_regression",
         "native_source_hosts",
-        "profiler_contract",
     ]
+    if mode == "partial-tail":
+        groups.remove("math_bits_contract")
     records = [{"group_id": group, "environment": {}} for group in groups]
     if mode == "explicit-device":
         records[groups.index("flaggems_ops")]["environment"]["ASCEND_DEVICE_ID"] = "4"
@@ -190,7 +200,7 @@ def test_ascend_groups_use_disjoint_pairs_and_run_the_entire_plan(
         assert mode != "explicit-device"
         assert env == environment and check_runtime
         assert Path(workdir).name == "wheel-tests"
-        return ["0,1", "2,3", "4,5", "6,7"] if mode == "verified" else []
+        return [] if mode == "unverified" else ["0,1", "2,3", "4,5", "6,7"]
 
     monkeypatch.setattr(scheduler, "verified_masks", verify)
     calls = []
@@ -207,26 +217,42 @@ def test_ascend_groups_use_disjoint_pairs_and_run_the_entire_plan(
             assert group_workdir != workdir
             assert (group_workdir / "pyproject.toml").is_file()
             assert Path(extra_environment["ASCEND_WORK_PATH"]).is_dir()
-            if group != "native_source_hosts":
+            if group not in {
+                "native_source_hosts",
+                "math_bits_contract",
+                "eager_ops_regression",
+            }:
                 workers.wait()
 
     executor.run_groups(records, environment, run_group, workdir=workdir)
     assert sorted(group for group, _ in calls) == sorted(groups)
-    if mode != "verified":
+    if mode in {"unverified", "explicit-device"}:
         assert calls == [(group, None) for group in groups]
     else:
-        assigned = {group: mask for group, mask in calls if mask is not None}
-        assert assigned == {
+        expected = {
             "portable_top_level_contracts": "0,1",
             "flaggems_python_override": "2,3",
             "flaggems_ops": "4,5",
             "common_regression": "6,7",
             "native_source_hosts": "6,7",
         }
+        if mode == "verified":
+            expected.update(
+                runtime_conformance="0,1",
+                flaggems_conformance="2,3",
+                math_bits_contract="2,3",
+                factory_ops="4,5",
+                eager_ops_regression="4,5",
+                amp_contract="6,7",
+            )
+            order = {group: index for index, (group, _) in enumerate(calls)}
+            assert order["vendor_ops"] < order["rng"] < order["factory_ops"]
+            assert max(order[group] for group in expected) < order["profiler_contract"]
+        assert {group: mask for group, mask in calls if mask is not None} == expected
         assert calls[:2] == [("environment", None), ("native_host_build", None)]
         assert [group for group, mask in calls[2:] if not mask] == [
-            "autoload_contract",
-            "vendor_ops",
-            "runtime_conformance",
-            "profiler_contract",
+            group
+            for group in groups
+            if group not in expected
+            and group not in {"environment", "native_host_build"}
         ]

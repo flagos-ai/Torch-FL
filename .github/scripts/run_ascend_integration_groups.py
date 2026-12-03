@@ -13,15 +13,23 @@ from pytest_device_shards import CACHE_DIRS
 from run_ascend_vendor_shards import AFFINITY_KEYS, VISIBILITY, verified_masks
 
 
-# Measured Ascend group durations are about 7, 6, 4, and 8 minutes per
-# worker. The Native Host and common groups exercise the second device.
-PARALLEL_GROUPS = (
+# The Native Host and common groups exercise the second device.
+REGRESSION_BATCH = (
     ("portable_top_level_contracts",),
     ("flaggems_python_override",),
     ("flaggems_ops",),
     ("common_regression", "native_source_hosts"),
 )
-GROUP_IDS = {group for worker in PARALLEL_GROUPS for group in worker}
+REGRESSION_GROUPS = {group for worker in REGRESSION_BATCH for group in worker}
+
+# Keep RNG's device-wide generator checks and the profiler on the full
+# topology. These groups can run together after the vendor shards release it.
+CONFORMANCE_BATCH = (
+    ("runtime_conformance",),
+    ("flaggems_conformance", "math_bits_contract"),
+    ("factory_ops", "eager_ops_regression"),
+    ("amp_contract",),
+)
 
 
 def run_ascend_groups(records, environment, workdir, run_group):
@@ -32,29 +40,37 @@ def run_ascend_groups(records, environment, workdir, run_group):
         not workdir
         or not environment.get("FLAGCICD_REPORT_DIR")
         or len(positions) != len(records)
-        or any(group not in positions for group in GROUP_IDS.union(startup))
+        or not REGRESSION_GROUPS.union(startup).issubset(positions)
         or any(key in row["environment"] for row in records for key in AFFINITY_KEYS)
     ):
         return False
     masks = verified_masks(environment, check_runtime=True, workdir=workdir)
-    if len(masks) != len(PARALLEL_GROUPS):
+    if len(masks) != len(REGRESSION_BATCH):
         return False
 
     # The startup and installed-wheel checks see the full topology.
     for group in startup:
         run_group(positions[group])
 
-    earliest = min(positions[group] for group in GROUP_IDS)
+    batches = {}
+    scheduled = set(startup)
+    for batch in (REGRESSION_BATCH, CONFORMANCE_BATCH):
+        groups = {group for worker in batch for group in worker}
+        if groups <= positions.keys():
+            batches[min(positions[group] for group in groups)] = batch
+            scheduled.update(groups)
+
     for index, record in enumerate(records):
-        group_id = record["group_id"]
-        if index == earliest:
-            run_parallel_groups(environment, workdir, positions, masks, run_group)
-        elif group_id not in GROUP_IDS and group_id not in startup:
+        if batch := batches.get(index):
+            run_parallel_groups(
+                environment, workdir, positions, masks, batch, run_group
+            )
+        elif record["group_id"] not in scheduled:
             run_group(index)
     return True
 
 
-def run_parallel_groups(environment, workdir, positions, masks, run_group):
+def run_parallel_groups(environment, workdir, positions, masks, batch, run_group):
     cancel = Event()
     with tempfile.TemporaryDirectory(
         prefix="flagcicd-ascend-groups-", dir=environment.get("RUNNER_TEMP")
@@ -84,7 +100,7 @@ def run_parallel_groups(environment, workdir, positions, masks, run_group):
 
         jobs = [
             pool.submit(run_worker, mask, groups)
-            for mask, groups in zip(masks, PARALLEL_GROUPS, strict=True)
+            for mask, groups in zip(masks, batch, strict=True)
         ]
         try:
             for job in as_completed(jobs):

@@ -591,6 +591,14 @@ def main():
             test_environment[key] = os.path.expandvars(value)
         if extra_environment:
             test_environment.update(extra_environment)
+        if workdir and group_workdir and "ASCEND_RT_VISIBLE_DEVICES" in masks:
+            # Keep suite reports outside the workers' temporary test directories.
+            for key in (
+                "RUNTIME_CONFORMANCE_REPORT_DIR",
+                "FLAGGEMS_CONFORMANCE_REPORT_DIR",
+            ):
+                directory = test_environment.get(key) or "."
+                test_environment[key] = str(Path(workdir, directory).resolve())
         if test_environment.get("FLAGCICD_REPORT_DIR"):
             test_environment["FLAGCICD_TEST_GROUP"] = test["name"]
             test_environment["FLAGCICD_GROUP_ID"] = record["group_id"]
