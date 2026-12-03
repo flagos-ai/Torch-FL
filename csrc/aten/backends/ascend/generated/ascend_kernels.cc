@@ -5807,15 +5807,20 @@ at::Tensor NonzeroKernelAscend(const at::Tensor& self) {
   if (!dims) return at::empty({at::is_nonzero(self) ? 1 : 0, 0}, options);
   if (!self.numel()) return at::empty({0, dims}, options);
 
-  auto input = self;
-  if (self.is_complex()) {
-    const auto components = at::view_as_real(self.is_conj() ? self.conj() : self);
+  // ACLNN Nonzero supports at most eight dimensions. Use linear indices for
+  // higher ranks, then recover the coordinates in logical row-major order.
+  constexpr int64_t max_acl_rank = 8;
+  const bool flatten = dims > max_acl_rank;
+  auto input = flatten ? self.reshape({-1}) : self;
+  if (input.is_complex()) {
+    const auto components = at::view_as_real(input.is_conj() ? input.conj() : input);
     input = at::logical_or(at::ne(components.select(-1, 0), 0),
                            at::ne(components.select(-1, 1), 0));
-  } else if (self.scalar_type() == at::kBFloat16) {
-    input = self.to(at::kFloat);
+  } else if (input.scalar_type() == at::kBFloat16) {
+    input = input.to(at::kFloat);
   }
-  auto out = at::empty({self.numel(), dims}, options);
+  const auto acl_dims = input.dim();
+  auto out = at::empty({self.numel(), acl_dims}, options);
   ascend::AclTensorWrapper acl_self(input), acl_out(out);
   EXEC_ASCEND_CMD(aclnnNonzero, acl_self.get(), acl_out.acl_tensor);
   auto status = aclrtSynchronizeStream(ascend::GetCurrentAclStream());
@@ -5824,10 +5829,22 @@ at::Tensor NonzeroKernelAscend(const at::Tensor& self) {
   uint64_t rank = 0;
   status = aclGetViewShape(acl_out.get(), &shape, &rank);
   const std::unique_ptr<int64_t[]> sizes(shape);
-  TORCH_CHECK(status == ACL_SUCCESS && sizes && rank == 2 && sizes[1] == dims &&
+  TORCH_CHECK(status == ACL_SUCCESS && sizes && rank == 2 && sizes[1] == acl_dims &&
                   sizes[0] >= 0 && sizes[0] <= self.numel(),
               "nonzero: invalid ACLNN output shape (status ", status, ")");
-  return out.narrow(0, 0, sizes[0]);
+  out = out.narrow(0, 0, sizes[0]);
+  if (!flatten) return out;
+  if (!out.size(0)) return at::empty({0, dims}, options);
+
+  auto indices = out.squeeze(1);
+  std::vector<at::Tensor> coordinates(dims);
+  for (int64_t dim = dims - 1; dim > 0; --dim) {
+    const auto size = self.size(dim);
+    coordinates[dim] = indices.remainder(size);
+    indices.floor_divide_(size);
+  }
+  coordinates[0] = indices;
+  return at::stack(coordinates, 1);
 }
 
 REGISTER_IMPL_TO_DISPATCHER(NonzeroFn, nonzero_dispatcher, Backend::kAscend, NonzeroKernelAscend)
