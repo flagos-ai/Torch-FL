@@ -432,7 +432,6 @@ def run_groups(records, environment, run_group, workdir=None):
     if (
         environment.get("REPORT_PLATFORM") == "thead"
         and environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
-        and environment.get("FLAGCICD_THEAD_OVERLAP_PROFILER") == "1"
     ):
         from run_thead_integration_groups import run_thead_groups
 

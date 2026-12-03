@@ -65,13 +65,14 @@ ordinary wheel tests. FlagGems sharding then uses up to eight verified devices.
 T-Head checks its device nodes, builds one Native Host wheel and installs it
 before any test group starts. The startup groups retain the full topology.
 When the PPU runtime confirms separate PCI addresses, one device runs the
-profiler and the remaining devices run the other groups. A trusted push to
-`main` starts a separate hosted job to precompile the profiler matmul variants
-while hardware is queued. It can reuse a previous trusted compiler snapshot.
-The hardware job checks the compiler and formatter SHA-256 digests, its actual
-target, and the published package versions before restoring those kernels.
-On a cold cache, up to four CPU workers compile the variants alongside the
-regressions. FlagGems performs its normal autotuning inside the contract.
+profiler and the remaining devices run the other groups. A main push or ready
+PR starts a hosted job to precompile the profiler matmul variants in parallel
+with the hardware pipeline. The hardware job can restore a ready snapshot from
+the exact PR run or a trusted main push. It checks the compiler and formatter
+SHA-256 digests, its actual target, and the published package versions.
+Serial execution uses the same cache and retains the configured device mask and
+group order. On a cold cache, up to four CPU workers compile the variants before
+the profiler starts. FlagGems performs its normal autotuning inside the contract.
 Successful sessions can publish the compiled kernels and tuning database.
 Retries can reuse that artifact within the same run. A first attempt can
 restore a verified artifact from a main push with the same runtime cohort.

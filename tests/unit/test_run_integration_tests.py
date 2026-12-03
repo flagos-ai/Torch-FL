@@ -506,19 +506,24 @@ def test_thead_runner_keeps_all_groups_with_verified_masks(
 
     def run(command, env, cwd, cancel):
         if "precompile_thead_profiler.py" in command:
-            assert parallel
             assert env["FLAGCICD_CASE_TIMEOUT"] == "960"
-            assert env[scheduler.DEVICE_MASK] == "2"
+            if parallel:
+                assert env[scheduler.DEVICE_MASK] == "2"
             precompile_paths.append(env["TRITON_CACHE_DIR"])
             # A timeout must still run the profiler and report its own result.
             return 124, ""
         invocations.append(command)
-        if parallel and command == scheduler.PROFILER:
-            assert Path(cwd) != workdir
+        if command == scheduler.PROFILER:
             assert (Path(cwd) / "installed-wheel-tests").is_file()
-            assert env["TRITON_CACHE_DIR"] == str(Path(cwd).parent / "runtime/triton")
             assert precompile_paths == [env["TRITON_CACHE_DIR"]]
-            both_running.wait(5)
+            if parallel:
+                assert Path(cwd) != workdir
+                assert env["TRITON_CACHE_DIR"] == str(
+                    Path(cwd).parent / "runtime/triton"
+                )
+                both_running.wait(5)
+            else:
+                assert Path(cwd) == workdir
         elif parallel and command == "portable_top_level_contracts":
             assert Path(cwd) == workdir
             both_running.wait(5)
@@ -542,7 +547,6 @@ def test_thead_runner_keeps_all_groups_with_verified_masks(
         } == expected_masks
     else:
         assert invocations == list(scheduler.GROUPS)
-        assert not precompile_paths
         assert all("cuda_visible_devices" not in row for row in groups)
 
 
@@ -571,7 +575,10 @@ def test_thead_profiler_failure_cancels_the_regression_process(monkeypatch, tmp_
     with pytest.raises(SystemExit) as error:
         scheduler.run_thead_groups(
             records,
-            {"FLAGCICD_REPORT_DIR": str(tmp_path)},
+            {
+                "FLAGCICD_REPORT_DIR": str(tmp_path),
+                "FLAGCICD_THEAD_OVERLAP_PROFILER": "1",
+            },
             workdir,
             run_group,
             precompile,
@@ -579,12 +586,18 @@ def test_thead_profiler_failure_cancels_the_regression_process(monkeypatch, tmp_
     assert error.value.code == 13
 
 
+@pytest.mark.parametrize("execution", ["parallel", "serial", "explicit-device"])
 def test_thead_profiler_restores_kernels_and_tuning_after_job_directory_is_removed(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, execution
 ):
     monkeypatch.syspath_prepend(str(_RUNNER_PATH.parent))
     scheduler = importlib.import_module("run_thead_integration_groups")
-    monkeypatch.setattr(scheduler, "verified_masks", lambda _: ("0,1", "2"))
+
+    def masks(_):
+        assert execution != "explicit-device"
+        return ("0,1", "2") if execution == "parallel" else None
+
+    monkeypatch.setattr(scheduler, "verified_masks", masks)
     tools = {"TRITON_PPU_LLC_PATH": "/proof/ppu-llc"}
     monkeypatch.setattr(scheduler, "compiler_environment", lambda *_: tools)
     workdir = tmp_path / "work"
@@ -597,6 +610,7 @@ def test_thead_profiler_restores_kernels_and_tuning_after_job_directory_is_remov
     compiler_cache.mkdir()
     environment = {
         "FLAGCICD_REPORT_DIR": str(tmp_path),
+        "FLAGCICD_THEAD_OVERLAP_PROFILER": "1",
         "RUNNER_TEMP": str(tmp_path),
         "TORCH_FL_THEAD_PROFILER_CACHE_DIR": str(compiler_cache),
     }
@@ -608,7 +622,14 @@ def test_thead_profiler_restores_kernels_and_tuning_after_job_directory_is_remov
 
     def probe(command, *, env, text, timeout):
         assert command[-1] == "--profiler-cache-identity"
-        assert env[scheduler.DEVICE_MASK] == "2"
+        assert (
+            env.get(scheduler.DEVICE_MASK)
+            == {
+                "parallel": "2",
+                "serial": None,
+                "explicit-device": "1",
+            }[execution]
+        )
         assert env["TRITON_PPU_LLC_PATH"] == tools["TRITON_PPU_LLC_PATH"]
         assert text and timeout > 0
         return json.dumps(identity)
@@ -627,6 +648,9 @@ def test_thead_profiler_restores_kernels_and_tuning_after_job_directory_is_remov
     def run_group(index, cancel=None, *, extra_environment=None, group_workdir=None):
         row = records[index]
         if row["group_id"] == scheduler.PROFILER:
+            assert (group_workdir != workdir) == (execution == "parallel")
+            if execution != "parallel":
+                assert scheduler.DEVICE_MASK not in extra_environment
             triton = Path(extra_environment["TRITON_CACHE_DIR"])
             flaggems = Path(extra_environment["FLAGGEMS_CACHE_DIR"])
             key = triton / "TRITONKEY"
@@ -675,7 +699,12 @@ def test_thead_profiler_restores_kernels_and_tuning_after_job_directory_is_remov
         assert not profiler_paths[-1].exists()
 
     def plan():
-        return [{"group_id": group, "environment": {}} for group in scheduler.GROUPS]
+        records = [{"group_id": group, "environment": {}} for group in scheduler.GROUPS]
+        if execution == "explicit-device":
+            records[scheduler.GROUPS.index(scheduler.PROFILER)]["environment"] = {
+                scheduler.DEVICE_MASK: "1"
+            }
+        return records
 
     connections = None
     records = plan()
@@ -832,6 +861,75 @@ def test_thead_profiler_seed_requires_a_matching_push_on_main(monkeypatch):
     response["workflow_runs"] = [{**main, "event": "pull_request"}]
     assert seed(20) is None
     assert seed(21, lookup.CPU_ARTIFACT, allow_current=True) is None
+
+
+@pytest.mark.parametrize("mismatch", [None, "name", "head", "run", "repo", "digest"])
+def test_thead_profiler_prefers_the_current_pr_compiler_snapshot(
+    monkeypatch, tmp_path, mismatch
+):
+    monkeypatch.syspath_prepend(str(_RUNNER_PATH.parent / "ci"))
+    lookup = importlib.import_module("find_thead_profiler_seed")
+    merge_sha, head_sha = "a" * 40, "b" * 40
+    name = f"{lookup.CPU_ARTIFACT}-{merge_sha}"
+    current = {
+        "name": name,
+        "expired": False,
+        "digest": "sha256:" + "d" * 64,
+        "workflow_run": {"id": 32, "repository_id": 42, "head_sha": head_sha},
+    }
+    if mismatch == "name":
+        current["name"] = f"{lookup.CPU_ARTIFACT}-{head_sha}"
+    elif mismatch == "head":
+        current["workflow_run"]["head_sha"] = merge_sha
+    elif mismatch == "run":
+        current["workflow_run"]["id"] = 31
+    elif mismatch == "repo":
+        current["workflow_run"]["repository_id"] = 99
+    elif mismatch == "digest":
+        current["digest"] = None
+    main = {
+        "name": lookup.CPU_ARTIFACT,
+        "id": 90,
+        "expired": False,
+        "created_at": "2026-12-01T08:00:00Z",
+        "digest": "sha256:" + "e" * 64,
+        "workflow_run": {
+            "id": 21,
+            "repository_id": 42,
+            "head_repository_id": 42,
+            "head_sha": "c" * 40,
+        },
+    }
+    calls = []
+
+    def api(path):
+        calls.append(path)
+        if path.startswith("actions/runs/32/artifacts?"):
+            assert f"name={name}" in path
+            return {"artifacts": [current]}
+        assert path.startswith("actions/artifacts?")
+        return {"artifacts": [main]}
+
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_REPOSITORY_ID", "42")
+    monkeypatch.setenv("GITHUB_RUN_ID", "32")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    monkeypatch.setenv("PR_MERGE_SHA", merge_sha)
+    monkeypatch.setenv("PR_HEAD_SHA", head_sha)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(lookup, "repo_api", api)
+    monkeypatch.setattr(lookup, "trusted_main_runs", lambda *_: {21: "c" * 40})
+    monkeypatch.setattr(sys, "argv", [lookup.__file__])
+    lookup.main()
+    if mismatch is None:
+        assert output.read_text() == f"compiler_run=32\ncompiler_name={name}\n"
+        assert len(calls) == 1
+    else:
+        assert (
+            output.read_text()
+            == f"compiler_run=21\ncompiler_name={lookup.CPU_ARTIFACT}\n"
+        )
+        assert len(calls) == 2
 
 
 def test_hygon_parallel_schedule_starts_build_and_partitions_devices(

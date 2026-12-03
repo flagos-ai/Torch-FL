@@ -165,7 +165,8 @@ jobs:
     name: Prepare the T-Head profiler cache on CPU
     needs: resolve-checkout
     if: >-
-      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' ||
+       github.event_name == 'pull_request' && github.event.pull_request.draft == false)
       && github.run_attempt == 1
       && needs.resolve-checkout.outputs.repository == github.repository
       && needs.resolve-checkout.outputs.ref == github.sha

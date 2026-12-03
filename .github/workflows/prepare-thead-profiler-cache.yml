@@ -27,7 +27,7 @@ jobs:
         timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
-        run: timeout 12s python3 .github/scripts/ci/find_thead_profiler_seed.py --compiler-only
+        run: timeout 12s python3 -I .github/scripts/ci/find_thead_profiler_seed.py --compiler-only
       - name: Restore the previous T-Head compiler snapshot
         if: steps.previous.outputs.compiler_run != ''
         uses: actions/download-artifact@v4
@@ -80,7 +80,10 @@ jobs:
         uses: actions/upload-artifact@v4
         timeout-minutes: 1
         with:
-          name: thead-profiler-cpu-cache-v1
+          name: >-
+            ${{ github.event_name == 'pull_request' &&
+                format('thead-profiler-cpu-cache-v1-{0}', github.sha) ||
+                'thead-profiler-cpu-cache-v1' }}
           path: ${{ runner.temp }}/thead-profiler-cpu/portable/
           compression-level: 0
           if-no-files-found: error

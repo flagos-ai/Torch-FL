@@ -107,7 +107,7 @@ def _profiler_device_identity():
     }
 
 
-def _profiler_cache_context(environment, root, workdir, mask):
+def _profiler_cache_context(environment, root, workdir):
     directory = environment.get("TORCH_FL_THEAD_PROFILER_CACHE_DIR")
     if (
         environment.get("FLAGGEMS_DB_URL")
@@ -120,7 +120,6 @@ def _profiler_cache_context(environment, root, workdir, mask):
         probe_env = {
             **environment,
             **tools,
-            DEVICE_MASK: mask,
             "XDG_CACHE_HOME": str(root / "probe"),
             "FLAGGEMS_CACHE_DIR": str(root / "probe/flaggems"),
             "TRITON_CACHE_DIR": str(root / "probe/triton"),
@@ -221,49 +220,65 @@ def verified_masks(environment):
 
 
 def run_thead_groups(records, environment, workdir, run_group, run_command):
-    """Use the serial runner when the plan or either device mask differs."""
+    """Use the profiler cache in either serial or verified parallel execution."""
     if not workdir or not environment.get("FLAGCICD_REPORT_DIR"):
         return False
-    if tuple(record["group_id"] for record in records) != GROUPS:
+    group_ids = tuple(record["group_id"] for record in records)
+    if group_ids.count(PROFILER) != 1:
         return False
-    if any(DEVICE_MASK in record["environment"] for record in records):
-        return False
-    masks = verified_masks(environment)
+    # Keep unknown plans and explicit device selections in their original order.
+    masks = None
+    if (
+        environment.get("FLAGCICD_THEAD_OVERLAP_PROFILER") == "1"
+        and group_ids == GROUPS
+        and not any(DEVICE_MASK in record["environment"] for record in records)
+    ):
+        masks = verified_masks(environment)
     if masks is None:
         print(
             "Running T-Head integration serially without verified device masks",
             flush=True,
         )
-        return False
+    else:
+        receipt = GROUPS.index(WHEEL_RECEIPT)
+        for index in range(len(STARTUP)):
+            run_group(index)
+        run_group(receipt)
 
-    receipt = GROUPS.index(WHEEL_RECEIPT)
-    profiler = GROUPS.index(PROFILER)
-    for index in range(len(STARTUP)):
-        run_group(index)
-    run_group(receipt)
-
+    profiler = group_ids.index(PROFILER)
+    case_environment = {
+        **environment,
+        **{
+            name: os.path.expandvars(value)
+            for name, value in records[profiler]["environment"].items()
+        },
+    }
     cancel = threading.Event()
     with tempfile.TemporaryDirectory(
         prefix="flagcicd-thead-profiler-", dir=environment.get("RUNNER_TEMP")
-    ) as scratch, ThreadPoolExecutor(max_workers=1) as pool:
+    ) as scratch:
         root = Path(scratch)
-        profile_workdir = shutil.copytree(workdir, root / "work", symlinks=True)
+        profile_workdir = workdir
         runtime = root / "runtime"
         profiler_env = {
-            DEVICE_MASK: masks[1],
             "FLAGGEMS_CACHE_DIR": str(runtime / "flaggems"),
             "TRITON_CACHE_DIR": str(runtime / "triton"),
             "TORCHINDUCTOR_CACHE_DIR": str(root / "inductor"),
             "XDG_CACHE_HOME": str(root / "cache"),
             "TRITON_PRINT_AUTOTUNING": "1",
             "PYTEST_ADDOPTS": (
-                f"{environment.get('PYTEST_ADDOPTS', '')} -o log_cli=true --log-cli-level=INFO"
+                f"{case_environment.get('PYTEST_ADDOPTS', '')} -o log_cli=true --log-cli-level=INFO"
             ).strip(),
         }
+        if masks is not None:
+            profile_workdir = shutil.copytree(workdir, root / "work", symlinks=True)
+            profiler_env[DEVICE_MASK] = masks[1]
 
         def run_profiler():
             try:
-                cache = _profiler_cache_context(environment, root, workdir, masks[1])
+                cache = _profiler_cache_context(
+                    {**case_environment, **profiler_env}, root, workdir
+                )
                 device_restored = 0
                 restored = 0
                 if cache is not None:
@@ -284,7 +299,7 @@ def run_thead_groups(records, environment, workdir, run_group, run_command):
                     status, _ = run_command(
                         shlex.join((sys.executable, str(precompile))),
                         {
-                            **environment,
+                            **case_environment,
                             **profiler_env,
                             "FLAGCICD_CASE_TIMEOUT": "960",
                         },
@@ -326,20 +341,29 @@ def run_thead_groups(records, environment, workdir, run_group, run_command):
                 cancel.set()
                 raise
 
-        profile = pool.submit(run_profiler)
-        try:
-            for index in range(len(STARTUP), len(GROUPS)):
-                if index in (receipt, profiler):
-                    continue
-                if cancel.is_set():
-                    profile.result()
-                run_group(index, cancel, extra_environment={DEVICE_MASK: masks[0]})
-            profile.result()
-        except CancelledError:
-            profile.result()
-            raise
-        finally:
-            cancel.set()
+        if masks is None:
+            for index in range(len(records)):
+                if index == profiler:
+                    run_profiler()
+                else:
+                    run_group(index)
+            return True
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            profile = pool.submit(run_profiler)
+            try:
+                for index in range(len(STARTUP), len(GROUPS)):
+                    if index in (receipt, profiler):
+                        continue
+                    if cancel.is_set():
+                        profile.result()
+                    run_group(index, cancel, extra_environment={DEVICE_MASK: masks[0]})
+                profile.result()
+            except CancelledError:
+                profile.result()
+                raise
+            finally:
+                cancel.set()
     return True
 
 

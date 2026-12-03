@@ -64,8 +64,8 @@ def precompile_matmul(size):
 def main():
     from torch_fl import flagos
 
-    if flagos.device_count() != 1:
-        raise RuntimeError("Profiler compilation requires one reserved T-Head device")
+    if flagos.device_count() < 1:
+        raise RuntimeError("Profiler compilation requires a visible T-Head device")
     sys.path.insert(0, str(Path.cwd() / "tests/integration"))
     from profiler_support import PROFILER_MM_SIZE
 
