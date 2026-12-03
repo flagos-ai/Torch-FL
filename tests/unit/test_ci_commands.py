@@ -89,6 +89,7 @@ class FakeGitHub:
         ]
         self.log = "pip download: ReadTimeoutError: server timed out"
         self.logs = {}
+        self.annotations = []
         self.fail_dispatch = False
         self.fail_logs = False
 
@@ -113,6 +114,8 @@ class FakeGitHub:
         if path == "actions/runs/7":
             self.run_reads += 1
             return self.current if self.run_reads > 1 and self.current else self.run
+        if path == "check-runs/11/annotations":
+            return self.annotations
         raise AssertionError(f"Unexpected API path: {path}")
 
     def command(self, *args):
@@ -388,6 +391,96 @@ def test_cancelled_job_blocks_retry():
     github = FakeGitHub()
     github.jobs.append({"id": 13, "name": "another job", "conclusion": "cancelled"})
     assert "cancelled" in FLAKY.retry(RUN_EVENT, github)
+    assert not github.reruns()
+
+
+@pytest.fixture
+def unassigned_apple():
+    github = FakeGitHub()
+    github.jobs[0] = {
+        "id": 11,
+        "name": "Platform pipeline (apple) / Build and test (MPS)",
+        "conclusion": "cancelled",
+        "labels": ["macos-15"],
+        "runner_id": None,
+        "runner_name": "",
+        "steps": [],
+    }
+    github.jobs.extend(
+        [
+            {"id": 14, "name": "Build and test (Hygon)", "conclusion": "success"},
+            {"id": 15, "name": "Build and test (T-Head)", "conclusion": "success"},
+            {"id": 16, "name": "Apple CPU Torch wheelhouse", "conclusion": "skipped"},
+        ]
+    )
+    github.annotations = [
+        {
+            "annotation_level": "failure",
+            "message": "The job was not acquired by Runner of type hosted even after multiple attempts",
+        },
+        {
+            "annotation_level": "notice",
+            "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.",
+        },
+    ]
+    return github
+
+
+def test_hosted_acquisition_failure_reruns_only_apple(unassigned_apple):
+    github = unassigned_apple
+    result = FLAKY.retry(RUN_EVENT, github)
+    assert "the Apple job never acquired a hosted runner" in result
+    assert github.reruns()[0][1] == (
+        "run",
+        "rerun",
+        "--repo",
+        REPOSITORY,
+        "--job",
+        "11",
+    )
+    assert [call[1][1] for call in github.calls if call[0] == "command"] == ["rerun"]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"runner_id": 42},
+        {"runner_name": "GitHub Actions 42"},
+        {"steps": [{"name": "Set up job"}]},
+        {"labels": ["self-hosted", "macOS"]},
+    ],
+)
+def test_cancelled_apple_job_requires_no_runner_or_steps(unassigned_apple, changes):
+    github = unassigned_apple
+    github.jobs[0].update(changes)
+    assert "No retry" in FLAKY.retry(RUN_EVENT, github)
+    assert not github.reruns()
+    assert not any("check-runs/" in call[1] for call in github.calls)
+
+
+def test_apple_capacity_notice_without_the_acquisition_error_cannot_retry(
+    unassigned_apple,
+):
+    github = unassigned_apple
+    github.annotations.pop(0)
+    assert "No retry" in FLAKY.retry(RUN_EVENT, github)
+    assert not github.reruns()
+
+
+@pytest.mark.parametrize("conclusion", ["cancelled", "failure", "timed_out", "neutral"])
+def test_apple_retry_requires_other_root_jobs_to_finish_cleanly(
+    unassigned_apple, conclusion
+):
+    github = unassigned_apple
+    github.jobs[3]["conclusion"] = conclusion
+    assert "No retry" in FLAKY.retry(RUN_EVENT, github)
+    assert not github.reruns()
+
+
+def test_apple_runner_retry_obeys_the_shared_attempt_limit(unassigned_apple):
+    github = unassigned_apple
+    github.current = {**github.run, "run_attempt": 2}
+    assert "another rerun" in FLAKY.retry(RUN_EVENT, github)
     assert not github.reruns()
 
 

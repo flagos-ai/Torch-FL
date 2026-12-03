@@ -79,7 +79,7 @@ cancelling main, nightly CI or another PR's requested run.
 Requested runs provide diagnostics for the PR head. Their check run belongs to
 the dispatch ref. The PR's required check comes from its automatic full-matrix run.
 
-## Bounded network retry
+## Bounded infrastructure retry
 
 `flaky-retry.yml` listens for completed, failed runs of `ci.yml`. It checks the
 actual run and all failed root jobs using the GitHub API. It excludes the
@@ -92,19 +92,22 @@ remain subject to the same root-failure policy. This keeps a dependent report
 from blocking an otherwise eligible network retry without ignoring real report
 faults by job name.
 
-Only recognized network failures are retried: for example pip read timeouts,
-DNS failures, connection resets, selected curl transport failures and HTTP
-502/503/504 responses. Every failed root job must qualify. Assertion, import,
-compiler, missing-package and OOM failures take precedence over network noise.
-Unknown failures, driver faults, collective hangs, plain timeouts, unavailable
-logs and cancellations remain failed for investigation.
+Recognized network failures include pip read timeouts, DNS failures, connection
+resets, selected curl transport failures and HTTP 502/503/504 responses. When
+every failed root job qualifies, the policy requests `gh run rerun --failed`.
+Assertion, import, compiler, missing-package and OOM failures take precedence
+over network noise.
 
-The policy requests `gh run rerun --failed` at most once, including dependent
-jobs so the aggregate gate is recalculated. It checks the current attempt again
-immediately before requesting a rerun; a duplicate event or manual rerun must
-not consume another retry. GitHub CLI calls have a 120-second limit and the
-supplemental workflow has a five-minute limit. Retry does not turn a failed CI
-result into a pass: the rerun must succeed. No AI service credentials are needed.
+For an Apple job that was cancelled before it started, the policy reads the
+GitHub check annotations. It retries that job with `gh run rerun --job` when
+GitHub reports that the hosted runner could not acquire it and every other root
+job completed successfully or was skipped. The dependent parity check runs again
+after the Apple result is available.
+
+Each workflow run gets one retry. The policy checks the current attempt again
+immediately before submitting it. GitHub CLI calls have a 120-second limit and
+the supplemental workflow has a five-minute limit. The regular CI acceptance
+check evaluates the rerun.
 
 Privileged control workflows checkout scripts from their own trusted event
 commit and never execute a failed PR's scripts or downloaded artifacts. Both

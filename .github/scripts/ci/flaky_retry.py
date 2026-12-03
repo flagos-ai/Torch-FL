@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Retry a failed CI attempt once, only when every root failure is network-related."""
+"""Retry a failed CI attempt once for a recognized infrastructure failure."""
 
 import argparse
 import json
@@ -53,6 +53,9 @@ NETWORK = re.compile(
     r"curl: \(?(?:6|7|18|28|35|52|56)\)?",
     re.IGNORECASE,
 )
+HOSTED_RUNNER_UNAVAILABLE = (
+    "The job was not acquired by Runner of type hosted even after multiple attempts"
+)
 
 
 def classify(log):
@@ -65,6 +68,23 @@ def classify(log):
     if NETWORK.search(log):
         return "network"
     return "unknown"
+
+
+def apple_runner_unassigned(job, github):
+    if (
+        job.get("name") != "Platform pipeline (apple) / Build and test (MPS)"
+        or job.get("labels") != ["macos-15"]
+        or job.get("runner_id")
+        or job.get("runner_name")
+        or job.get("steps") != []
+    ):
+        return False
+    annotations = github.repo_api(f"check-runs/{job['id']}/annotations") or []
+    return any(
+        annotation.get("annotation_level") == "failure"
+        and annotation.get("message") == HOSTED_RUNNER_UNAVAILABLE
+        for annotation in annotations
+    )
 
 
 def retry(event, github):
@@ -87,27 +107,46 @@ def retry(event, github):
         f"actions/runs/{run_id}/attempts/1/jobs?per_page=100", paginate=True
     )
     jobs = [job for page in pages for job in page["jobs"]]
-    if any(job.get("conclusion") == "cancelled" for job in jobs):
-        return "No retry: at least one job was cancelled."
-    failed = [job for job in jobs if job.get("conclusion") in {"failure", "timed_out"}]
     summaries = {"CI complete", "PR hardware parity"}
-    roots = [job for job in failed if job.get("name") not in summaries]
-    if not roots:
-        return "No retry: no failed root job is available for classification."
-    for job in roots:
-        log = github.command(
-            "run",
-            "view",
-            str(run_id),
-            "--repo",
-            github.repository,
-            "--job",
-            str(job["id"]),
-            "--log-failed",
-        )
-        verdict = classify(log)
-        if verdict != "network":
-            return f"No retry: a root failure is {verdict}; the original CI failure is retained."
+    cancelled = [job for job in jobs if job.get("conclusion") == "cancelled"]
+    if cancelled:
+        if (
+            len(cancelled) != 1
+            or any(
+                job.get("name") not in summaries
+                and job.get("conclusion") not in {"success", "skipped", "cancelled"}
+                for job in jobs
+            )
+            or not apple_runner_unassigned(cancelled[0], github)
+        ):
+            return "No retry: at least one job was cancelled."
+        arguments = ("--repo", github.repository, "--job", str(cancelled[0]["id"]))
+        reason = "the Apple job never acquired a hosted runner"
+    else:
+        roots = [
+            job
+            for job in jobs
+            if job.get("conclusion") in {"failure", "timed_out"}
+            and job.get("name") not in summaries
+        ]
+        if not roots:
+            return "No retry: no failed root job is available for classification."
+        for job in roots:
+            log = github.command(
+                "run",
+                "view",
+                str(run_id),
+                "--repo",
+                github.repository,
+                "--job",
+                str(job["id"]),
+                "--log-failed",
+            )
+            verdict = classify(log)
+            if verdict != "network":
+                return f"No retry: a root failure is {verdict}; the original CI failure is retained."
+        arguments = (str(run_id), "--repo", github.repository, "--failed")
+        reason = f"all {len(roots)} root failures matched network errors"
     # Recheck the attempt immediately before the write; duplicate queued events
     # or a maintainer's manual rerun must not spend a second retry budget.
     current = github.repo_api(f"actions/runs/{run_id}")
@@ -117,8 +156,8 @@ def retry(event, github):
         or current.get("conclusion") != "failure"
     ):
         return "No retry: another rerun or state change already occurred."
-    github.command("run", "rerun", str(run_id), "--repo", github.repository, "--failed")
-    return f"Retry requested for CI run {run_id}: all {len(roots)} root failures matched network errors."
+    github.command("run", "rerun", *arguments)
+    return f"Retry requested for CI run {run_id}: {reason}."
 
 
 def main():

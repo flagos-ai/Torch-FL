@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# A supplemental workflow: preserve CI failures unless every root job has a
-# recognized network error. Never execute scripts from the failed PR checkout.
+# A supplemental workflow for recognized network and hosted runner failures.
+# Run the policy from the trusted workflow checkout.
 name: Flaky Test Retry
 
 on:
@@ -24,6 +24,7 @@ on:
 permissions:
   contents: read
   actions: write
+  checks: read
 
 concurrency:
   group: flaky-retry-${{ github.event.workflow_run.id }}
@@ -31,7 +32,7 @@ concurrency:
 
 jobs:
   retry:
-    name: Retry a transient network failure once
+    name: Retry a transient infrastructure failure once
     if: github.event.workflow_run.conclusion == 'failure'
     runs-on: ubuntu-latest
     timeout-minutes: 5
