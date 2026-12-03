@@ -79,6 +79,11 @@ cancelling main, nightly CI or another PR's requested run.
 Requested runs provide diagnostics for the PR head. Their check run belongs to
 the dispatch ref. The PR's required check comes from its automatic full-matrix run.
 
+Successful pull-request jobs retain the Native Host wheel checksum, build logs,
+preflight results, and available conformance records in the evidence artifact.
+Use a requested run to retain the wheel itself. Failed jobs, main runs, and
+scheduled runs also retain any wheel they produced with that evidence.
+
 ## Bounded network retry
 
 `flaky-retry.yml` listens for completed, failed runs of `ci.yml`. It checks the
