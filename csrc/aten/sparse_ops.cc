@@ -139,9 +139,17 @@ Tensor sparse_coo_to_dense(
     // Accumulate real and imaginary components through the same dense kernel.
     values = at::view_as_real(values.resolve_conj());
   }
-  blocks.index_add_(
-      0, rows.contiguous(), values.to(blocks.scalar_type()).contiguous());
-  return dense.to(value_type);
+  const Tensor updates = values.to(blocks.scalar_type()).contiguous();
+  if (isReducedFloatingType(blocks.scalar_type())) {
+    // Use scatter addition for low precision without requiring a low-precision
+    // atomic implementation in the dense index_add_ provider.
+    c10::SmallVector<int64_t, 4> index_shape(updates.dim(), 1);
+    index_shape[0] = nnz;
+    blocks.scatter_add_(0, rows.reshape(index_shape).expand_as(updates), updates);
+  } else {
+    blocks.index_add_(0, rows.contiguous(), updates);
+  }
+  return value_type == kBool ? dense.ne(0) : dense.to(value_type);
 }
 
 // Construction.  These are the ops the composite forms
