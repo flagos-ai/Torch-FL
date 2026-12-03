@@ -83,6 +83,7 @@ class _MetaxDeviceProperties:
     is_integrated: bool = False
     is_multi_gpu_board: bool = False
     warp_size: int = 64
+    max_threads_per_block: int = 0
     max_threads_per_multi_processor: int = 0
     regs_per_multiprocessor: int = 0
     shared_memory_per_block: int = 0
@@ -124,6 +125,7 @@ def _query_metax_device_properties(mcruntime, device_index):
     props.multi_processor_count = get_attr(16)
     props.L2_cache_size = get_attr(38)
     props.warp_size = get_attr(10)
+    props.max_threads_per_block = get_attr(1)
     props.max_threads_per_multi_processor = get_attr(39)
     props.shared_memory_per_block = get_attr(8)
     props.shared_memory_per_multiprocessor = get_attr(81)
@@ -395,6 +397,77 @@ def is_metax_available():
     return _load_mcruntime(metax_path) is not None
 
 
+def _patch_native_cuda(flagos):
+    """Expose the MACA stream, event, and allocator APIs to CUDA-shaped callers."""
+
+    fallback_event = flagos.Event
+
+    class MetaxStream(torch.Stream):
+        _flagos_metax = True
+
+        def __new__(cls, device=None, priority=0):
+            index = flagos._device_index(device)
+            return super().__new__(
+                cls, device=torch.device("flagos", index), priority=priority
+            )
+
+        @property
+        def device(self):
+            return torch.device("cuda", self.device_index)
+
+        @property
+        def cuda_stream(self):
+            return self.stream_id
+
+        def record_event(self, event=None):
+            if event is None:
+                event = MetaxEvent()
+            event.record(self)
+            return event
+
+        def wait_event(self, event):
+            event.wait(self)
+
+    class MetaxEvent(torch.Event):
+        def __new__(
+            cls, enable_timing=False, blocking=False, interprocess=False, external=False
+        ):
+            if blocking or interprocess or external:
+                return fallback_event(enable_timing, blocking, interprocess, external)
+            return super().__new__(cls, device="flagos", enable_timing=enable_timing)
+
+        def record(self, stream=None):
+            return super().record(flagos.current_stream() if stream is None else stream)
+
+        def wait(self, stream=None):
+            return super().wait(flagos.current_stream() if stream is None else stream)
+
+    def stream_view(device=None, *, default=False):
+        index = flagos._device_index(device)
+        current = flagos.current_stream(index)
+        handle = (
+            flagos._C._get_native_default_raw_stream(index)
+            if default
+            else current.stream_id
+        )
+        return torch.Stream.__new__(MetaxStream, handle, index, current.device_type)
+
+    def memory_stats_as_nested_dict(device=None):
+        stats = flagos.memory_stats(flagos._device_index(device))
+        return {
+            kind: {"all": {"current": stats[kind], "peak": stats[f"peak_{kind}"]}}
+            for kind in ("allocated_bytes", "reserved_bytes")
+        }
+
+    torch.cuda.Stream = MetaxStream
+    flagos.Event = torch.cuda.Event = MetaxEvent
+    torch.cuda.current_stream = stream_view
+    torch.cuda.default_stream = lambda device=None: stream_view(device, default=True)
+    torch.cuda._set_stream_by_id = flagos._streams.set_stream_by_id
+    torch.cuda.memory_stats_as_nested_dict = memory_stats_as_nested_dict
+    torch.cuda.memory.memory_stats_as_nested_dict = memory_stats_as_nested_dict
+
+
 def _patch_registered_device():
     """Bind device queries and events after the public runtime is registered."""
     flagos = getattr(torch, "flagos", None)
@@ -403,7 +476,12 @@ def _patch_registered_device():
     # CPU Torch reports zero CUDA devices. FlagGems snapshots this count before
     # allocating its per-device kernel caches, so it must use MACA's count.
     torch.cuda.device_count = flagos.device_count
-    if getattr(flagos, "Event", None) is not None:
+    if not hasattr(torch._C, "_cuda_getCurrentStream") and hasattr(
+        getattr(flagos, "_C", None), "_get_native_current_raw_stream"
+    ):
+        if not getattr(torch.cuda.Stream, "_flagos_metax", False):
+            _patch_native_cuda(flagos)
+    elif getattr(flagos, "Event", None) is not None:
         torch.cuda.Event = flagos.Event
 
 

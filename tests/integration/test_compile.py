@@ -243,7 +243,8 @@ def test_metax_stream_shim_supports_event_ordering(device):
     assert current.device == torch.device("cuda", torch_fl.flagos.current_device())
 
     # The exact call from the traceback.
-    torch.cuda.Stream().wait_stream(current)
+    side = torch.cuda.Stream()
+    side.wait_stream(current)
 
     event = current.record_event()
     assert isinstance(event, torch.cuda.Event)
@@ -260,6 +261,18 @@ def test_metax_stream_shim_supports_event_ordering(device):
 
     output = torch.ones(1024, device=device) + 1
     assert_on_flagos(output)
+    if not hasattr(torch._C, "_cuda_getCurrentStream") and hasattr(
+        torch_fl._C, "_get_native_current_raw_stream"
+    ):
+        assert side.cuda_stream != current.cuda_stream
+        default = torch.cuda.default_stream().cuda_stream
+        with torch.cuda.stream(side):
+            assert torch.cuda.current_stream().cuda_stream == side.cuda_stream
+            assert torch.cuda.default_stream().cuda_stream == default
+        assert torch.cuda.current_stream().cuda_stream == current.cuda_stream
+        stats = torch.flagos.memory_stats()
+        assert torch.cuda.memory_allocated() == stats["allocated_bytes"]
+        assert torch.cuda.max_memory_allocated() == stats["peak_allocated_bytes"]
 
 
 @metax_only

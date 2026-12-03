@@ -50,6 +50,7 @@ _ATTRS = {
     16: 64,
     38: 8 * 1024 * 1024,
     10: 32,
+    1: 512,
     39: 1024,
     8: 49152,
     81: 131072,
@@ -144,6 +145,7 @@ def test_probe_restores_the_device_it_found():
     assert props.total_memory == 8192
     assert props.name == "MetaX Fake"
     assert props.L2_cache_size == 8 * 1024 * 1024
+    assert props.max_threads_per_block == 512
     assert runtime.meminfo_calls == 1
 
 
