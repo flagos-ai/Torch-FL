@@ -818,7 +818,9 @@ class Hosts:
             or "boxing" in _build_config.KERNELS
         ):
             raise RuntimeError("native hosts require the recorded CPU Torch cohort")
-        if getattr(_build_config, "NATIVE_HOSTS", False):
+        if getattr(_build_config, "NATIVE_HOSTS", False) and getattr(
+            _build_config, "NATIVE_HOST_STRICT_ROUTES", True
+        ):
             torch.ops.flagos.strict_host_routes(True)
         if _device_artifacts is not None and _device_artifacts.required:
             _device_artifacts.block_tuning_writes()

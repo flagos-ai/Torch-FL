@@ -308,6 +308,12 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "wheel. Requires FlagGems, Cython and the platform SDK at build time. "
         "FlagGems C++ and TileOPs must be disabled",
     ),
+    "FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES": (
+        SCOPE_BUILD,
+        "ON for Native Host builds",
+        "Reject numerical CPU fallback when a Native Host wheel loads. Set 0 "
+        "to keep the platform's CPU fallback for uncovered operations",
+    ),
     "FLAGOS_NVIDIA_FA3_SOURCE": (
         SCOPE_BUILD,
         "Unset",

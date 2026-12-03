@@ -558,7 +558,7 @@ def prepare_dispatch(accelerator: str):
 def initialize(accelerator: str, cuda_alias_active: bool) -> None:
     """Install compatibility for the device runtime after its first initialization."""
     from .. import triton
-    from . import autotune, launch, ops
+    from . import autotune
 
     # Before FlagGems is importable, Triton has to agree with torch_fl on which
     # accelerator owns this process: triton's driver factory refuses to resolve
@@ -620,6 +620,13 @@ def initialize(accelerator: str, cuda_alias_active: bool) -> None:
     # `flag_gems.ops.mm` on the first call -- see `refresh_tune_space`
     # for that half). See the function for the measurement.
     autotune.patch_tune_space(accelerator)
+
+    prepare_launches(accelerator)
+
+
+def prepare_launches(accelerator: str) -> None:
+    """Install the Python host wrappers used by the dispatcher and source builder."""
+    from . import launch, ops
 
     # FlagGems locates itself in the device namespace by the vendor's own device
     # string ("cuda" for nvidia), while torch_fl registers this accelerator as

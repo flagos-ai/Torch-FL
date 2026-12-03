@@ -664,7 +664,9 @@ def test_flaggems_conformance_counts_match_committed_confs(monkeypatch, tmp_path
             routes = gen_vendor_confs.parse_conf(conf)
             conf = tmp_path / conf.name
             conf.write_text(
-                gen_vendor_confs.render_native_host_config(vendor, routes),
+                gen_vendor_confs.render_native_host_config(
+                    vendor, routes, strict_routes=False
+                ),
                 encoding="utf-8",
             )
         monkeypatch.setattr(caps, "conf_path", lambda conf=conf: conf)
