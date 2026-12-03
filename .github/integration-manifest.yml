@@ -239,13 +239,14 @@ steps:
       -m "(anyplatform or main_ops) and not flaggems and not flaggems_python and not flaggems_cpp"
       -v -s --tb=short
 
-  # Ascend runs the suites authored for the pure ACLNN backend (marked
-  # `ascend`), which carry no `main_ops` marker; the RNG dispatch suite has its
-  # own step below.
+  # Ascend runs the suites authored for the pure ACLNN backend. Native Source
+  # Host conformance uses a dedicated group with explicit FlagGems routes.
   - id: vendor_ops
     name: Run operator tests (vendor backend, main ops)
     platforms: [ascend]
-    command: python -m pytest tests/integration/ops/ -m "ascend" -v -s --tb=short
+    command: >-
+      python -m pytest tests/integration/ops/
+      -m "ascend and not native_source_host" -v -s --tb=short
 
   - id: reference_ops
     name: Compare representative operators with CPU

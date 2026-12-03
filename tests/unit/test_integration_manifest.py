@@ -418,6 +418,9 @@ def test_native_source_hosts_require_the_installed_nonboxing_cohort(
     assert filename in selected[0]["command"]
     if vendor == "metax":
         assert "test_native_metax_qwen_routes.py" in selected[0]["command"]
+    if vendor == "ascend":
+        vendor_ops = next(g for g in groups if g["manifest_id"] == "vendor_ops")
+        assert '"ascend and not native_source_host"' in vendor_ops["command"]
 
 
 def test_the_only_substitution_is_the_display_name():
