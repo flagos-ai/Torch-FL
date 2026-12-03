@@ -70,6 +70,34 @@ def assert_exact(actual, expected):
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("shape", [(), (2, 3)], ids=["rank_zero", "rank_two"])
+@pytest.mark.parametrize("tensor_value", [False, True], ids=["scalar", "tensor"])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_hygon_masked_fill_hits_typed_host(require_ops, shape, tensor_value, inplace):
+    info = torch_fl._platform.build_info()
+    if info.vendor != "hygon" or not info.native_hosts:
+        pytest.skip("requires a Hygon Native Host wheel")
+    op = "masked_fill_" if inplace else "masked_fill"
+    overload = "Tensor" if tensor_value else "Scalar"
+    schema = f"{op}.{overload}"
+    require_ops("Float", schema)
+
+    cpu = torch.zeros(shape)
+    cpu_mask = torch.ones(shape, dtype=torch.bool)
+    cpu_value = torch.tensor(-0.75) if tensor_value else -0.75
+    target, mask = cpu.to(DEVICE), cpu_mask.to(DEVICE)
+    value = cpu_value.to(DEVICE) if tensor_value else cpu_value
+    expected = cpu.masked_fill(cpu_mask, cpu_value)
+    hits = torch.ops.flagos.native_source_typed_hits
+    before = hits("aten::" + schema)
+    with torch.no_grad():
+        actual = getattr(target, op)(mask, value)
+
+    assert hits("aten::" + schema) == before + 1
+    assert (actual is target) == inplace
+    assert_exact(actual, expected)
+
+
 @pytest.mark.parametrize("scale", [128**-0.5, -0.18731])
 def test_bf16_multiply_with_python_scalar(require_ops, scale, round_bf16_intermediates):
     require_ops("BFloat16", "mul.Tensor")

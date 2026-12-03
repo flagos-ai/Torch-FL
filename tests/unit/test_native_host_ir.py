@@ -105,6 +105,18 @@ def initialized_global_host(value):
     return torch.empty([INITIALIZED_WIDTH], dtype=value.dtype, device=value.device)
 
 
+def runtime_scalar_host(target, value, predicate):
+    number = value.item()
+    if predicate.item():
+        target[()] = number
+    return torch.tensor(number, dtype=target.dtype, device=target.device)
+
+
+def runtime_scalar_conversion(value, limit):
+    number = value.item()
+    return int(number), max(float(number), limit)
+
+
 def arange_start(device=None):
     if device is None:
         device = device.name
@@ -390,6 +402,8 @@ def compiled_hosts(tmp_path_factory):
     schema = torch.library.Library("flagos_script_host", "FRAGMENT")
     schema.define("global_int(int slot) -> int")
     schema.define("data_ptr(Tensor value) -> int")
+    schema.define("scalar_truth(Scalar value) -> bool")
+    schema.define("assign_full_slice(Tensor(a!) target, Scalar value) -> ()")
     pieces = [ir.HEADER]
     for program in PROGRAMS:
         graph = torch.jit.script(program()).forward.graph.copy()
@@ -414,6 +428,16 @@ def compiled_hosts(tmp_path_factory):
             "InitializedShape",
             initialized_global_host,
             "def f(value: torch.Tensor) -> torch.Tensor: pass",
+        ),
+        (
+            "RuntimeScalar",
+            runtime_scalar_host,
+            "def f(target: torch.Tensor, value: torch.Tensor, predicate: torch.Tensor) -> torch.Tensor: pass",
+        ),
+        (
+            "RuntimeScalarConversion",
+            runtime_scalar_conversion,
+            "def f(value: torch.Tensor, limit: int) -> Tuple[int, float]: pass",
         ),
         (
             "ScalarRebind",
@@ -746,6 +770,56 @@ def test_tensor_truth_keeps_scalar_validation(compiled_hosts):
     assert compiled_hosts.TensorTruth(torch.tensor(2)) is True
     with pytest.raises(RuntimeError, match="more than one value"):
         compiled_hosts.TensorTruth(torch.ones(2))
+
+
+@pytest.mark.parametrize("value", [True, 2**53 + 1, -0.75, complex(1, -2)])
+@pytest.mark.parametrize("predicate", [0.0, 0.125])
+def test_runtime_scalar_preserves_dtype_and_slice_mutation(
+    compiled_hosts, value, predicate
+):
+    scalar = torch.tensor(value)
+    condition = torch.tensor(predicate)
+    expected_target = torch.zeros(3, dtype=scalar.dtype)
+    actual_target = expected_target.clone()
+    expected = runtime_scalar_host(expected_target, scalar, condition)
+    actual = compiled_hosts.RuntimeScalar(actual_target, scalar, condition)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual_target, expected_target, rtol=0, atol=0)
+
+
+def test_runtime_scalar_slice_rejects_overlapping_destination(compiled_hosts):
+    target = torch.zeros(1).expand(3)
+    with pytest.raises(RuntimeError, match="more than one element"):
+        compiled_hosts.RuntimeScalar(target, torch.tensor(5.0), torch.tensor(True))
+
+
+def test_runtime_scalar_predicate_requires_one_tensor_element(compiled_hosts):
+    with pytest.raises(RuntimeError, match="elements cannot be converted to Scalar"):
+        compiled_hosts.RuntimeScalar(torch.ones(3), torch.tensor(5.0), torch.ones(2))
+
+
+@pytest.mark.parametrize("value", [True, 2**53 + 1, 2**35 + 0.75, -0.75])
+def test_runtime_scalar_explicit_conversions(compiled_hosts, value):
+    tensor = torch.tensor(
+        value, dtype=torch.float64 if isinstance(value, float) else None
+    )
+    assert compiled_hosts.RuntimeScalarConversion(
+        tensor, 2
+    ) == runtime_scalar_conversion(tensor, 2)
+
+
+def test_runtime_scalar_conversion_rejects_integral_overflow(compiled_hosts):
+    with pytest.raises(RuntimeError, match="outside the int64 range"):
+        compiled_hosts.RuntimeScalarConversion(torch.tensor(float(2**63)), 2)
+
+
+def test_runtime_scalar_arithmetic_without_a_typed_call_is_rejected(compiled_hosts):
+    ir = importlib.import_module("test_native_host_compiler.ir")
+    function = torch.jit.CompilationUnit(
+        "def f(value: Tensor) -> bool:\n    return value.item() > 0\n"
+    ).f
+    with pytest.raises(NotImplementedError, match="no typed ATen declaration"):
+        ir.emit(function.graph, binding=False)
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda", "cuda:0", "cuda:3"])

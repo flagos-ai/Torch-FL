@@ -1232,6 +1232,8 @@ class Transform(ast.NodeTransformer):
                     return "bool"
                 if node.func.attr in ("numel", "dim", "storage_offset", "element_size"):
                     return "int"
+                if node.func.attr == "item" and not (node.args or node.keywords):
+                    return "number"
                 if node.func.attr in ("size", "stride"):
                     return "int" if node.args else "List[int]"
                 if node.func.attr in (
@@ -2134,6 +2136,7 @@ class Transform(ast.NodeTransformer):
             ).body
         if isinstance(node.test, ast.Call):
             node.test._return_hint = "bool"
+            node.test._as_predicate = True
         test = self.visit(node.test)
         if isinstance(test, ast.Constant) and isinstance(test.value, bool):
             return self.visit_statements(node.body if test.value else node.orelse)
@@ -2353,13 +2356,42 @@ class Transform(ast.NodeTransformer):
     def visit_UnaryOp(self, node):
         if isinstance(node.op, ast.Not) and isinstance(node.operand, ast.Call):
             node.operand._return_hint = "bool"
+            node.operand._as_predicate = True
         node = self.generic_visit(node)
         if isinstance(node.op, ast.Not) and isinstance(node.operand, ast.Constant):
             return ast.Constant(not node.operand.value)
         return node
 
+    def visit_IfExp(self, node):
+        if isinstance(node.test, ast.Call):
+            node.test._as_predicate = True
+        return self.generic_visit(node)
+
     def visit_Assign(self, node):
         value = node.value
+        if len(node.targets) == 1:
+            target = node.targets[0]
+            if (
+                isinstance(target, ast.Subscript)
+                and isinstance(target.value, ast.Name)
+                and isinstance(target.slice, ast.Tuple)
+                and not target.slice.elts
+                and self.annotation(target.value) == "torch.Tensor"
+                and self.annotation(value) in {"number", "bool", "int", "float"}
+            ):
+                # TorchScript treats an empty tuple as an advanced index.
+                # Keep the Python whole-tensor assignment and its scalar type.
+                assign = ast.parse(
+                    "torch.ops.flagos_script_host.assign_full_slice", mode="eval"
+                ).body
+                return ast.copy_location(
+                    ast.Expr(
+                        ast.Call(
+                            assign, [self.visit(target.value), self.visit(value)], []
+                        )
+                    ),
+                    node,
+                )
         if (
             len(node.targets) == 1
             and self.annotation(node.targets[0])
@@ -3258,6 +3290,17 @@ class Transform(ast.NodeTransformer):
                     [],
                 )
         label = ast.unparse(node.func)
+        if getattr(node, "_as_predicate", False) and self.annotation(node) == "number":
+            return ast.copy_location(
+                ast.Call(
+                    ast.parse(
+                        "torch.ops.flagos_script_host.scalar_truth", mode="eval"
+                    ).body,
+                    [self.generic_visit(node)],
+                    [],
+                ),
+                node,
+            )
         if (
             label in {"builtins.min", "builtins.max"}
             and not node.keywords
@@ -3523,6 +3566,18 @@ def {name}(device: Optional[int]) -> int:
                 [self.visit(a) for a in node.args],
                 [],
             )
+        if (
+            label == "torch.tensor"
+            and len(node.args) == 1
+            and self.annotation(node.args[0]) == "number"
+            and all(kw.arg in {"dtype", "device"} for kw in node.keywords)
+            and any(
+                kw.arg == "dtype" and self.annotation(kw.value) == "torch.dtype"
+                for kw in node.keywords
+            )
+        ):
+            # The scripted tensor(float) factory narrows a runtime Scalar.
+            node.func = ast.parse("torch.scalar_tensor", mode="eval").body
         if (
             label == "torch.tensor"
             and node.args

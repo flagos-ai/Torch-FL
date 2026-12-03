@@ -6,6 +6,7 @@
 #include <ATen/Context.h>
 #include <ATen/EmptyTensor.h>
 #include <ATen/Operators.h>
+#include <ATen/TensorIndexing.h>
 #include <ATen/ops/empty_ops.h>
 #include <ATen/ops/contiguous_ops.h>
 #include <c10/core/GradMode.h>
@@ -287,6 +288,23 @@ at::Tensor TensorValue(const c10::List<T>& value, std::optional<int64_t> dtype,
 inline at::Tensor TensorValue(const HostIntList& value, std::optional<int64_t> dtype,
                               std::optional<c10::Device> device, bool requires_grad) {
   return TensorValue(value.vec(), dtype, device, requires_grad);
+}
+inline double ScalarFloat(const at::Scalar& value) {
+  TORCH_CHECK_TYPE(!value.isComplex(), "float() argument must be a real number");
+  return value.toDouble();
+}
+inline int64_t ScalarInt(const at::Scalar& value) {
+  TORCH_CHECK_TYPE(!value.isComplex(), "int() argument must be a real number");
+  TORCH_CHECK(!value.isFloatingPoint() || !(value.toDouble() >= 0x1p63),
+              "int() argument is outside the int64 range");
+  return value.toLong();
+}
+inline bool Truth(const at::Scalar& value) {
+  return value.isComplex() ? value.toComplexDouble() != c10::complex<double>{}
+                           : value.toBool();
+}
+inline void AssignFullSlice(at::Tensor target, const at::Scalar& value) {
+  target.index_put_({at::indexing::Ellipsis}, value);
 }
 using HostGridMeta = flagos::native_host::GridMetadata;
 inline std::optional<int64_t> FindGridMetadata(const HostGridMeta& meta,
