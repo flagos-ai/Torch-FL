@@ -111,6 +111,7 @@ def test_tensor_cuda_transfer_alias(
     monkeypatch.setattr(torch.cuda, "is_available", driver_probe)
     monkeypatch.setattr(torch.Tensor, "cuda", original)
     monkeypatch.setattr(cuda, "_cuda_probe", cuda._cuda_probe)
+    monkeypatch.setattr(cuda, "_tensor_cuda_alias", None)
     monkeypatch.setenv("FLAGOS_ALIAS_CUDA", cuda_alias)
     monkeypatch.setenv("FLAGOS_ALIAS_CUDA_TRANSFERS", transfer_alias)
 
@@ -126,6 +127,7 @@ def test_tensor_cuda_transfer_alias(
     assert torch.cuda.is_available is driver_probe
     assert torch.cuda.current_stream is original_stream
     assert torch.device is original_device
+    assert cuda.tensor_transfers_are_aliased() is expect_alias
     if not expect_alias:
         assert torch.Tensor.cuda is original
         return

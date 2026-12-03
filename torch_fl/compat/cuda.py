@@ -109,6 +109,7 @@ _VENDOR_DEVICE_ALIASES = {
 # `install_alias` itself replaces the attribute. `has_real_cuda`
 # answers from this captured probe.
 _cuda_probe = None
+_tensor_cuda_alias = None
 
 
 def has_real_cuda() -> bool:
@@ -137,6 +138,8 @@ def has_real_cuda() -> bool:
 
 
 def _install_tensor_cuda_alias(flagos_type: str) -> None:
+    global _tensor_cuda_alias
+
     def _tensor_cuda(
         self, device=None, non_blocking=False, *, memory_format=torch.preserve_format
     ):
@@ -153,7 +156,13 @@ def _install_tensor_cuda_alias(flagos_type: str) -> None:
         target = torch.device(flagos_type, index)
         return self.to(target, non_blocking=non_blocking, memory_format=memory_format)
 
+    _tensor_cuda_alias = _tensor_cuda
     torch.Tensor.cuda = _tensor_cuda
+
+
+def tensor_transfers_are_aliased() -> bool:
+    """Return whether the installed Tensor.cuda method targets FlagOS."""
+    return torch.Tensor.cuda is _tensor_cuda_alias
 
 
 def install_alias(flagos) -> None:

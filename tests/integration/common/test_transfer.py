@@ -20,7 +20,6 @@ import pytest
 import torch
 
 import torch_fl  # noqa: F401 -- importing claims the flagos device
-from torch_fl import _env
 from torch_fl.compat import cuda
 
 DEVICE = "flagos:0"
@@ -44,13 +43,13 @@ def test_tensor_cuda_round_trip():
     cpu = torch.arange(120, dtype=torch.float32).reshape(2, 3, 4, 5)
     native_cuda = (
         cuda.has_real_cuda()
+        and not cuda.is_active()
         and torch._C._dispatch_has_kernel_for_dispatch_key(
             "aten::empty.memory_format", "CUDA"
         )
     )
     device = cpu.cuda(memory_format=torch.channels_last)
-    transfer_alias = _env.flag("FLAGOS_ALIAS_CUDA_TRANSFERS", False)
-    expected = "cuda" if native_cuda and not transfer_alias else "flagos"
+    expected = "flagos" if cuda.tensor_transfers_are_aliased() else "cuda"
     assert device.device.type == expected
     assert device.is_contiguous(memory_format=torch.channels_last)
     torch.testing.assert_close(device.cpu(), cpu, rtol=0, atol=0)
@@ -60,6 +59,8 @@ def test_tensor_cuda_round_trip():
     torch.testing.assert_close(module.weight.cpu(), weight, rtol=0, atol=0)
     if native_cuda:
         assert cpu.to("cuda").device.type == "cuda"
+    elif cuda.is_active():
+        assert cpu.to("cuda").device.type == "flagos"
 
 
 @pytest.mark.anyplatform
