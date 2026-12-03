@@ -105,7 +105,7 @@ at::Tensor DecodeFp4Nibbles(const at::Tensor& raw, bool rhs) {
   return at::stack({decoded_low, decoded_high}, rhs ? -2 : -1);
 }
 
-#if defined(USE_DCU)
+#if defined(USE_DCU) || (defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS))
 at::Tensor DecodeFp8OnDevice(const at::Tensor& input) {
   const auto format = GetFormatSpec(*FormatForDtype(input.scalar_type()));
   const auto raw = input.view(c10::kByte);
@@ -154,17 +154,20 @@ at::Tensor DecodeFp8OnDevice(const at::Tensor& input) {
 #endif
 
 at::Tensor CastMatrixToBfloat16(const at::Tensor& input) {
-#if defined(USE_DCU)
   if (IsFp8(input.scalar_type())) {
+#if defined(USE_DCU) || (defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS))
+    // The SDK-only MetaX wheel uses CPU Torch and has no ATen CUDA copy stub.
     return DecodeFp8OnDevice(input);
+#else
+    auto result = at::empty(input.sizes(), input.options().dtype(c10::kBFloat16));
+    DeviceBoxingGuard guard(input, result);
+    return at::native::copy_(result, input, false);
+#endif
   }
+#if defined(USE_DCU)
   return input.to(c10::kBFloat16);
 #else
   auto result = at::empty(input.sizes(), input.options().dtype(c10::kBFloat16));
-  if (IsFp8(input.scalar_type())) {
-    DeviceBoxingGuard guard(input, result);
-    return at::native::copy_(result, input, false);
-  }
   return result.copy_(input);
 #endif
 }
