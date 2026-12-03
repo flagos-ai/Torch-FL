@@ -416,6 +416,13 @@ def test_native_host_build_uses_staged_package(
     command.ensure_finalized()
     command.build_lib = str(tmp_path / "staging")
     command.build_temp = str(tmp_path / "objects")
+    if vendor == "ascend":
+        ccache = tmp_path / "fake ccache"
+        ccache.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        ccache.chmod(0o755)
+        monkeypatch.setenv("_TORCH_FL_NATIVE_HOST_CCACHE", str(ccache))
+        monkeypatch.setenv("CC", "gcc -pthread")
+        monkeypatch.setenv("CXX", "g++ -pthread")
     calls = []
     monkeypatch.setattr(
         subprocess, "check_call", lambda args, **kw: calls.append((args, kw))
@@ -431,6 +438,21 @@ def test_native_host_build_uses_staged_package(
     assert options["env"]["_TORCH_FL_BUILDING_NATIVE_HOST"] == "1"
     assert options["env"]["PYTHONDONTWRITEBYTECODE"] == "1"
     assert options["env"]["PYTHONPATH"].startswith(command.build_lib)
+    if vendor == "ascend":
+        for variable, compiler in (("CC", "gcc"), ("CXX", "g++")):
+            result = subprocess.run(
+                [options["env"][variable], "-c", "file with spaces.c"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            assert result.stdout.splitlines() == [
+                compiler,
+                "-pthread",
+                f"-ffile-prefix-map={ROOT}=.",
+                "-c",
+                "file with spaces.c",
+            ]
     assert len(calls) == 1 + native_precision
     if native_precision:
         vendor_args, _ = calls[1]
