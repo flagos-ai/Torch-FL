@@ -1876,6 +1876,61 @@ def gen_flaggems_python_kernel(
     # Normalize layouts before either the typed or boxed FlagGems call.
     native_names = passed_names[:]
     layout_prelude, layout_names = _dot_contract_prelude(op, args)
+    if op == "logsumexp":
+        # Reuse the stable ATen reduction, with functional primitives so their
+        # device routes remain available on the installed wheel.
+        return finish(
+            "  const auto dtype = at::isIntegralType(self.scalar_type(), true)\n"
+            "      ? at::typeMetaToScalarType(c10::get_default_dtype()) : self.scalar_type();\n"
+            "  if (self.layout() != at::kStrided || self.has_names() ||\n"
+            "      (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16)) {\n"
+            "    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::logsumexp>::call(\n"
+            "        self, dim, keepdim);\n"
+            "  }\n"
+            "  const auto mask = at::native::make_dim_mask(dim, self.dim());\n"
+            "  const auto shape = at::native::shape_from_dim_mask(self, mask, keepdim);\n"
+            "  if (self.numel() == 0) {\n"
+            "    auto result = at::empty(shape, self.options().dtype(dtype));\n"
+            "    if (result.numel()) result.fill_(-std::numeric_limits<double>::infinity());\n"
+            "    return result;\n"
+            "  }\n"
+            "  if (self.dim() == 0) return self.to(dtype, /*non_blocking=*/false, /*copy=*/true);\n"
+            "  // ATen 2.10 reduces all axes for an empty axis list, then rejects\n"
+            "  // the kept maximum's broadcast into a nonempty scalar result.\n"
+            '  TORCH_CHECK(!dim.empty() || keepdim, "output with shape [] doesn\'t match "\n'
+            '      "the broadcast shape ", at::DimVector(self.dim(), 1));\n'
+            "  // Reduce an innermost axis so both primitives can use a contiguous tile.\n"
+            "  at::DimVector order;\n"
+            "  for (int64_t axis = 0; axis < self.dim(); ++axis) {\n"
+            "    if (!mask[axis]) order.push_back(axis);\n"
+            "  }\n"
+            "  int64_t width = 1;\n"
+            "  for (int64_t axis = 0; axis < self.dim(); ++axis) {\n"
+            "    if (mask[axis]) {\n"
+            "      order.push_back(axis);\n"
+            "      width *= self.size(axis);\n"
+            "    }\n"
+            "  }\n"
+            "  auto flat = self.permute(order).reshape({-1, width}).to(at::kFloat);\n"
+            "#if !defined(FLAGOS_NATIVE_HOSTS)\n"
+            "  // Padding can nearly double the elements in a packed row.\n"
+            "  if (flat.numel() <= std::numeric_limits<int32_t>::max() / 2) {\n"
+            '    auto result = CallPythonOp_Generic("torch_fl.compat.flaggems.reductions.logsumexp_inner", {flat});\n'
+            "    UnboxToFlagos(result);\n"
+            "    return result.reshape(shape).to(dtype);\n"
+            "  }\n"
+            "#endif\n"
+            "  const auto maximum = at::amax(flat, {1}, /*keepdim=*/true);\n"
+            "  const auto shift = maximum.masked_fill(\n"
+            "      maximum.abs().eq(std::numeric_limits<double>::infinity()), 0);\n"
+            "  auto values = (flat - shift).exp_().sum({1});\n"
+            "  // The installed vendor routes provide log10 and tensor multiply.\n"
+            "  const auto ln10 = at::scalar_tensor(std::log(10.0),\n"
+            "      at::TensorOptions().dtype(at::kFloat).device(at::kCPU));\n"
+            "  return (at::mul(values.log10_(), ln10) + shift.squeeze(1))\n"
+            "      .reshape(shape).to(dtype);",
+            layout_prelude,
+        )
     if op == "slice_backward":
         # The published kernel uses linear source offsets, including when
         # CatBackward provides a gradient view with gaps between rows.
@@ -3534,6 +3589,9 @@ def main():
         "",
         '#include "ops.h"',
         "#include <ATen/ExpandUtils.h>",
+        "#include <ATen/ops/logsumexp_ops.h>",
+        "#include <cmath>",
+        "#include <limits>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
         '#include "../device_boxing.h"',
         '#include "../backends/flagos/python_op_caller.h"',

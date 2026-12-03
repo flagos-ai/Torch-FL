@@ -4,6 +4,8 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <cmath>
+#include <ATen/ops/logsumexp_ops.h>
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 #include "native_host/backends/nvidia/linalg.h"
@@ -3120,11 +3122,56 @@ at::Tensor LogspaceKernelPython(const at::Scalar & start, const at::Scalar & end
   return result;
 }
 
-static TypedSourceSlot LogsumexpFnSource("aten::logsumexp", "flag_gems.logsumexp", "71bec69b28c1511057055da2723ef143ac7472849e2ac06241127ca2d9b45822", "{\"abi\": \"71bec69b28c1511057055da2723ef143ac7472849e2ac06241127ca2d9b45822\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.logsumexp\", \"op\": \"aten::logsumexp\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor LogsumexpKernelPython(const at::Tensor & self, at::IntArrayRef dim, bool keepdim) {
-  auto result = LogsumexpFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.logsumexp", {self, dim, keepdim}); }, static_cast<const at::Tensor&>(self), static_cast<const at::IntArrayRef&>(dim), static_cast<const bool&>(keepdim));
-  UnboxToFlagos(result);
-  return result;
+  const auto dtype = at::isIntegralType(self.scalar_type(), true)
+      ? at::typeMetaToScalarType(c10::get_default_dtype()) : self.scalar_type();
+  if (self.layout() != at::kStrided || self.has_names() ||
+      (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16)) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::logsumexp>::call(
+        self, dim, keepdim);
+  }
+  const auto mask = at::native::make_dim_mask(dim, self.dim());
+  const auto shape = at::native::shape_from_dim_mask(self, mask, keepdim);
+  if (self.numel() == 0) {
+    auto result = at::empty(shape, self.options().dtype(dtype));
+    if (result.numel()) result.fill_(-std::numeric_limits<double>::infinity());
+    return result;
+  }
+  if (self.dim() == 0) return self.to(dtype, /*non_blocking=*/false, /*copy=*/true);
+  // ATen 2.10 reduces all axes for an empty axis list, then rejects
+  // the kept maximum's broadcast into a nonempty scalar result.
+  TORCH_CHECK(!dim.empty() || keepdim, "output with shape [] doesn't match "
+      "the broadcast shape ", at::DimVector(self.dim(), 1));
+  // Reduce an innermost axis so both primitives can use a contiguous tile.
+  at::DimVector order;
+  for (int64_t axis = 0; axis < self.dim(); ++axis) {
+    if (!mask[axis]) order.push_back(axis);
+  }
+  int64_t width = 1;
+  for (int64_t axis = 0; axis < self.dim(); ++axis) {
+    if (mask[axis]) {
+      order.push_back(axis);
+      width *= self.size(axis);
+    }
+  }
+  auto flat = self.permute(order).reshape({-1, width}).to(at::kFloat);
+#if !defined(FLAGOS_NATIVE_HOSTS)
+  // Padding can nearly double the elements in a packed row.
+  if (flat.numel() <= std::numeric_limits<int32_t>::max() / 2) {
+    auto result = CallPythonOp_Generic("torch_fl.compat.flaggems.reductions.logsumexp_inner", {flat});
+    UnboxToFlagos(result);
+    return result.reshape(shape).to(dtype);
+  }
+#endif
+  const auto maximum = at::amax(flat, {1}, /*keepdim=*/true);
+  const auto shift = maximum.masked_fill(
+      maximum.abs().eq(std::numeric_limits<double>::infinity()), 0);
+  auto values = (flat - shift).exp_().sum({1});
+  // The installed vendor routes provide log10 and tensor multiply.
+  const auto ln10 = at::scalar_tensor(std::log(10.0),
+      at::TensorOptions().dtype(at::kFloat).device(at::kCPU));
+  return (at::mul(values.log10_(), ln10) + shift.squeeze(1))
+      .reshape(shape).to(dtype);
 }
 
 static TypedSourceSlot LtScalarFnSource("aten::lt.Scalar", "flag_gems.lt_scalar", "d715f0b67687915d1af67e46770482707f001d3b87bfc7a382732c301c5997ac", "{\"abi\": \"d715f0b67687915d1af67e46770482707f001d3b87bfc7a382732c301c5997ac\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.lt_scalar\", \"op\": \"aten::lt.Scalar\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
