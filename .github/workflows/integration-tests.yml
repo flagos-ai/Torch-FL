@@ -565,8 +565,6 @@ jobs:
         with:
           name: native-host-${{ inputs.platform }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/torch-fl-native-host-evidence/
-          # The already compressed wheel accounts for nearly all artifact bytes.
-          compression-level: 0
           if-no-files-found: ${{ steps.integration-tests.outcome == 'success' && 'error' || 'warn' }}
 
       # A fork diagnostic run still retains reports, without giving its tested
