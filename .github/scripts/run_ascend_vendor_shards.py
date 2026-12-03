@@ -20,26 +20,36 @@ DEVICE_PROBE_OUTPUT = "Ascend physical devices: "
 WORKERS = 4
 RUNTIME_PROBE_TIMEOUT = 60
 
-# Round the slowest file durations from the serial Ascend CI samples. Most
-# dispatch files spend about 13 seconds in a fresh test subprocess.
+# Rounded per-file case times from completed Ascend CI and JMS runs with the
+# default Native Host wheel. Most dispatch files take about 15 seconds.
+DEFAULT_FILE_WEIGHT = 15
 FILE_WEIGHTS = {
-    "test_softmax_dispatch.py": 95,
-    "test_dtype_route_fallback.py": 85,
+    "test_softmax_dispatch.py": 110,
+    "test_dtype_route_fallback.py": 105,
     "test_ascend_spectral_sampling.py": 65,
-    "test_ascend_complex_arithmetic.py": 60,
-    "test_ascend_integer_shifts.py": 55,
-    "test_ascend_sdpa_mask_bias.py": 50,
-    "test_mm_dispatch.py": 50,
+    "test_mm_dispatch.py": 60,
+    "test_bmm_dispatch.py": 50,
+    "test_add_dispatch.py": 40,
     "test_ascend_linalg_factorization.py": 40,
-    "test_bmm_dispatch.py": 40,
-    "test_add_dispatch.py": 35,
-    "test_ascend_matrix_exp.py": 30,
-    "test_embedding_dispatch.py": 25,
-    "test_cat_dispatch.py": 25,
-    "test_silu_dispatch.py": 25,
-    "test_neg_dispatch.py": 25,
-    "test_silu_backward_dispatch.py": 25,
-    "test_embedding_dense_backward_dispatch.py": 25,
+    "test_cat_dispatch.py": 40,
+    "test_ascend_complex_arithmetic.py": 35,
+    "test_embedding_dispatch.py": 30,
+    "test_neg_dispatch.py": 30,
+    "test_silu_dispatch.py": 30,
+    "test_constant_pad_nd_dispatch.py": 25,
+    "test_cos_dispatch.py": 25,
+    "test_ascend_dynamics_reductions.py": 20,
+    "test_ascend_integer_shifts.py": 20,
+    "test_ascend_sdpa_mask_bias.py": 20,
+    "test_embedding_dense_backward_dispatch.py": 20,
+    "test_ascend_logit.py": 5,
+    "test_ascend_rng_checkpoint.py": 5,
+    "test_ascend_matmul_precision.py": 1,
+    "test_ascend_memory_info.py": 1,
+    "test_ascend_remainder.py": 1,
+    "test_ascend_stream_c_api.py": 1,
+    "test_index_dispatch.py": 1,
+    "test_upsample_nearest_exact2d_dispatch.py": 1,
 }
 
 
@@ -129,7 +139,9 @@ def verified_masks(environment, *, check_runtime=False, workdir=None):
 def assign_files(files, masks):
     assignments = {mask: [] for mask in masks[: len(files)]}
     loads = dict.fromkeys(assignments, 0)
-    weights = {path: FILE_WEIGHTS.get(Path(path).name, 13) for path in files}
+    weights = {
+        path: FILE_WEIGHTS.get(Path(path).name, DEFAULT_FILE_WEIGHT) for path in files
+    }
     for path in sorted(files, key=lambda path: (-weights[path], path)):
         mask = min(loads, key=loads.__getitem__)
         assignments[mask].append(path)
