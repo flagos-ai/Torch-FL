@@ -133,14 +133,33 @@ def test_ci_plan_selects_every_platform_for_prs(
     )
     assert plan["expected_platforms"] == expected
     assert plan["selection_reasons"][-1]["kind"] == reason
-    assert plan["expected_shared_checks"] == [
-        "resolve-checkout",
+    assert plan["expected_shared_checks"] == (
+        [] if event == "pull_request" else ["resolve-checkout"]
+    ) + [
         "lint",
         "agnostic-checks",
         "codegen-checks",
         "case-gap-issues",
         "discover-platforms",
     ]
+
+
+@pytest.mark.parametrize(
+    ("event", "ref", "lookup_required"),
+    [
+        ("push", "refs/heads/main", False),
+        ("schedule", "refs/heads/main", False),
+        ("push", "refs/heads/dev-thead", True),
+        ("workflow_dispatch", "refs/heads/main", True),
+    ],
+)
+def test_ci_checkout_lookup_is_required_only_without_event_commits(
+    event, ref, lookup_required
+):
+    observed = PLANNER.build_ci_plan(
+        request(), CONTRACT, ROOT, [], event, event_ref=ref
+    )
+    assert ("resolve-checkout" in observed["expected_shared_checks"]) is lookup_required
 
 
 def test_documentation_prs_require_hardware_with_the_ordinary_ci_entry():
@@ -303,14 +322,27 @@ def test_real_plan_cli_records_identity_and_supplies_the_matrix(tmp_path, labels
 def test_one_required_plan_supplies_the_matrix_and_execution():
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     assert "observe-plan" not in jobs
-    for job in (
+    hosted = (
         "lint",
         "agnostic-checks",
         "codegen-checks",
         "case-gap-issues",
         "discover-platforms",
-    ):
+    )
+    checkout_ready = (
+        "(needs.resolve-checkout.result == 'success' || "
+        "needs.resolve-checkout.result == 'skipped')"
+    )
+    assert " ".join(jobs["resolve-checkout"]["if"].split()) == (
+        "${{ github.event_name != 'pull_request' && "
+        "!((github.event_name == 'push' || github.event_name == 'schedule') && "
+        "github.ref == 'refs/heads/main') }}"
+    )
+    for job in hosted:
         assert jobs[job]["needs"] == "resolve-checkout"
+        assert " ".join(jobs[job]["if"].split()).startswith(
+            "${{ !cancelled() && " + checkout_ready
+        )
     hardware = jobs["platform-pipeline"]
     assert set(hardware["needs"]) == {
         "resolve-checkout",
@@ -320,9 +352,12 @@ def test_one_required_plan_supplies_the_matrix_and_execution():
         "codegen-checks",
         "case-gap-issues",
     }
-    # The draft predicate has no status function, so GitHub also requires success().
-    assert hardware["if"] == (
-        "github.event_name != 'pull_request' || github.event.pull_request.draft != true"
+    # Allow the lookup to be skipped on automatic runs while requiring each check.
+    assert " ".join(hardware["if"].split()) == (
+        "${{ !cancelled() && "
+        + checkout_ready
+        + "".join(f" && needs.{job}.result == 'success'" for job in hosted)
+        + " && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) }}"
     )
     steps = jobs["discover-platforms"]["steps"]
     plan = next(s for s in steps if s.get("id") == "detect")

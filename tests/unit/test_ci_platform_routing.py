@@ -198,11 +198,15 @@ def test_main_ci_runs_the_issue_gate_for_pull_requests():
     assert {"GH_TOKEN"} <= inputs["secrets"].keys()
     assert "statuses" not in reusable["jobs"]["verify-gate"]["permissions"]
     assert job["with"] == {
-        "checkout_repository": "${{ needs.resolve-checkout.outputs.base_repository }}",
-        "checkout_ref": "${{ needs.resolve-checkout.outputs.base_ref }}",
-        "registry_repository": "${{ needs.resolve-checkout.outputs.repository }}",
-        "registry_ref": "${{ needs.resolve-checkout.outputs.ref }}",
+        "checkout_repository": "${{ needs.resolve-checkout.outputs.base_repository || github.repository }}",
+        "checkout_ref": (
+            "${{ needs.resolve-checkout.outputs.base_ref || github.event.pull_request.base.sha "
+            "|| (github.event_name != 'pull_request' && github.sha) }}"
+        ),
+        "registry_repository": "${{ needs.resolve-checkout.outputs.repository || github.repository }}",
+        "registry_ref": "${{ needs.resolve-checkout.outputs.ref || github.sha }}",
     }
+    assert "github.event.pull_request.base.sha != ''" in job["if"]
     resolve = main["jobs"]["resolve-checkout"]
     assert resolve["outputs"]["base_repository"] == (
         "${{ steps.resolve.outputs.base_repository }}"
@@ -215,7 +219,8 @@ def test_main_ci_runs_the_issue_checker_from_the_main_after_this_change():
     main = _workflow("ci.yml")
     gate = main["jobs"]["ci-complete"]
     assert gate["outputs"]["base_sha"] == (
-        "${{ needs.resolve-checkout.outputs.base_ref }}"
+        "${{ needs.resolve-checkout.outputs.base_ref || github.event.pull_request.base.sha "
+        "|| (github.event_name != 'pull_request' && github.sha) }}"
     )
 
 
@@ -245,10 +250,10 @@ def test_platform_tests_and_manifest_use_the_resolved_source():
     caller = _workflow("ci.yml")["jobs"]["platform-pipeline"]
     assert "resolve-checkout" in caller["needs"]
     assert caller["with"]["checkout_repository"] == (
-        "${{ needs.resolve-checkout.outputs.repository }}"
+        "${{ needs.resolve-checkout.outputs.repository || github.repository }}"
     )
     assert caller["with"]["checkout_ref"] == (
-        "${{ needs.resolve-checkout.outputs.ref }}"
+        "${{ needs.resolve-checkout.outputs.ref || github.sha }}"
     )
 
     workflow = _workflow("integration-tests.yml")
@@ -454,6 +459,7 @@ def test_pr_hardware_gate_requires_identical_passing_common_cases(
         name: {"result": "success"}
         for name in [*plan["expected_shared_checks"], "platform-pipeline"]
     }
+    jobs["resolve-checkout"] = {"result": "skipped"}
     source = "e" * 40 if defect == "old_plan" else plan["source_sha"]
     report = REPORTER.aggregate(plan, jobs, tmp_path, 1, "ci", pr_sha=source)
     assert (report["status"] == "passed") == (not defect)
@@ -475,8 +481,11 @@ def test_pr_hardware_gate_requires_identical_passing_common_cases(
 def test_required_gate_rejects_skipped_shared_checks(tmp_path, name):
     gate = _workflow("ci.yml")["jobs"]["ci-complete"]
     results = {job: {"result": "success"} for job in gate["needs"]}
+    results["resolve-checkout"]["result"] = "skipped"
     results[name]["result"] = "skipped"
-    report = REPORTER.aggregate(gate_plan(), results, tmp_path, 1)
+    report = REPORTER.aggregate(
+        gate_plan(selected=(name == "resolve-checkout")), results, tmp_path, 1
+    )
     assert report["status"] != "passed"
     assert any(name + ":" in e and "skipped" in e for e in report["errors"])
 

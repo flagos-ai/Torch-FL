@@ -135,7 +135,15 @@ def build_plan(request, contract, source, changed):
 
 
 def build_ci_plan(
-    request, contract, source, changed, event_name, labels=(), dispatch=""
+    request,
+    contract,
+    source,
+    changed,
+    event_name,
+    labels=(),
+    dispatch="",
+    *,
+    event_ref="",
 ):
     """Plan automatic CI without applying the external entry's level policy."""
     profile = request.get("profile", "pr")
@@ -156,6 +164,17 @@ def build_ci_plan(
             platform_configs=platform_configs,
         )
     _inferred, risk, matched, diff_status = infer_level(changed, contract)
+    shared_checks = [
+        "lint",
+        "agnostic-checks",
+        "codegen-checks",
+        "case-gap-issues",
+        "discover-platforms",
+    ]
+    if event_name != "pull_request" and not (
+        event_name in {"push", "schedule"} and event_ref == "refs/heads/main"
+    ):
+        shared_checks.insert(0, "resolve-checkout")
     plan = complete_plan(
         {
             "schema_version": "flagcicd.plan/v1",
@@ -173,14 +192,7 @@ def build_ci_plan(
             "platforms": selected,
             "expected_platforms": selected,
             "validated_platforms": selected,
-            "expected_shared_checks": [
-                "resolve-checkout",
-                "lint",
-                "agnostic-checks",
-                "codegen-checks",
-                "case-gap-issues",
-                "discover-platforms",
-            ],
+            "expected_shared_checks": shared_checks,
             "selection_reasons": reasons,
         },
         contract,
@@ -302,6 +314,7 @@ def main():
             os.environ["EVENT_NAME"],
             json.loads(os.environ.get("PR_LABELS_JSON") or "[]") or [],
             os.environ.get("DISPATCH_PLATFORMS", ""),
+            event_ref=os.environ.get("GITHUB_REF", ""),
         )
     else:
         plan = build_plan(request, contract, args.source, changed)

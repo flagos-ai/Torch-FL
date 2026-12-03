@@ -12,9 +12,11 @@ test groups come from the shared integration manifest.
 | Push or daily schedule | Every configured platform |
 | Manual dispatch | `platforms=all` or a comma-separated platform list |
 
-The hosted checks and plan start in parallel after CI resolves the immutable
-checkout. The hardware matrix starts after lint, platform-agnostic checks,
-codegen, the case-gap check and the plan all succeed.
+Pull request workflows, main pushes and nightly runs on main start the hosted
+checks and plan in parallel using the event's immutable commits. For other
+events, a lookup job resolves the trusted main revision and any requested fork
+PR head before these checks start. The hardware matrix starts after lint,
+platform-agnostic checks, codegen, the case-gap check and the plan all succeed.
 
 The automatic pull request plan requires the ten hardware lanes `apple`,
 `ascend`, `enflame`, `hygon`, `iluvatar`, `kunlunxin`, `metax`, `mthreads`,

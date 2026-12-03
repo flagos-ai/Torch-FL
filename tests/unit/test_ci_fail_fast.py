@@ -159,8 +159,8 @@ def test_draft_hardware_waits_for_review_and_ready_prs_keep_parity():
     workflow = yaml.safe_load(CI.read_text())
     jobs = workflow["jobs"]
     assert "ready_for_review" in workflow[True]["pull_request"]["types"]
-    assert jobs["platform-pipeline"]["if"] == (
-        "github.event_name != 'pull_request' || github.event.pull_request.draft != true"
+    assert " ".join(jobs["platform-pipeline"]["if"].split()).endswith(
+        "(github.event_name != 'pull_request' || github.event.pull_request.draft != true) }}"
     )
     gate = jobs["ci-complete"]
     assert " ".join(gate["if"].split()) == (
@@ -180,4 +180,4 @@ def test_draft_hardware_waits_for_review_and_ready_prs_keep_parity():
         "case-gap-issues",
         "discover-platforms",
     ):
-        assert "if" not in jobs[job]
+        assert "github.event.pull_request.draft" not in jobs[job]["if"]
