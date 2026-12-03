@@ -47,9 +47,14 @@ def test_ascend_checks_device_identity_under_each_mask(
 
 
 def test_ascend_runtime_probe_can_log_during_import(shards, monkeypatch):
+    masked_probes = Barrier(4, timeout=3)
+
     def probe(argv, *, env, **kwargs):
         assert argv[-1] == "--check-runtime"
+        assert kwargs["timeout"] == 60
         selected = env.get(shards.VISIBILITY)
+        if selected:
+            masked_probes.wait()
         ids = (
             [int(value) for value in selected.split(",")]
             if selected

@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from pytest_device_shards import collect_nodeids, nodeids_by_file, run_workers
@@ -17,6 +18,7 @@ VISIBILITY = "ASCEND_RT_VISIBLE_DEVICES"
 AFFINITY_KEYS = (VISIBILITY, "ASCEND_DEVICE_ID")
 DEVICE_PROBE_OUTPUT = "Ascend physical devices: "
 WORKERS = 4
+RUNTIME_PROBE_TIMEOUT = 60
 
 # Round the slowest file durations from the serial Ascend CI samples. Most
 # dispatch files spend about 13 seconds in a fresh test subprocess.
@@ -75,7 +77,7 @@ def verified_masks(environment, *, check_runtime=False, workdir=None):
             env=env,
             cwd=workdir,
             text=True,
-            timeout=20,
+            timeout=RUNTIME_PROBE_TIMEOUT if check_runtime else 20,
         )
         if check_runtime:
             output = next(
@@ -93,15 +95,24 @@ def verified_masks(environment, *, check_runtime=False, workdir=None):
         logical_ids = [devices.index(device) for device in dict.fromkeys(devices)]
         if len(logical_ids) < 2 * WORKERS:
             return []
-        masks = []
+        expected = {}
         for slot in range(WORKERS):
             pair = logical_ids[slot * 2 : slot * 2 + 2]
             mask = ",".join(map(str, pair))
-            if probe({**environment, VISIBILITY: mask}) != [
-                devices[logical] for logical in pair
-            ]:
-                return []
-            masks.append(mask)
+            expected[mask] = [devices[logical] for logical in pair]
+
+        def matches(mask):
+            return probe({**environment, VISIBILITY: mask}) == expected[mask]
+
+        if check_runtime:
+            # A cold Native Host import can take longer than the ACL probe.
+            with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+                verified = all(pool.map(matches, expected))
+        else:
+            verified = all(map(matches, expected))
+        if not verified:
+            return []
+        masks = list(expected)
         print(f"Verified Ascend device masks: {masks}", flush=True)
         return masks
     except (
