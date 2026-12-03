@@ -271,9 +271,19 @@ steps:
   # deselected, 1 xpassed in 251s.
   - id: flaggems_ops
     name: Run operator tests (FlagGems runtime path, main ops)
-    command: >-
+    platforms: &without_ascend [apple, enflame, hygon, iluvatar, kunlunxin, metax, mthreads, nvidia, thead]
+    command: &flaggems_ops >-
       python -m pytest tests/integration/ops/ -m "flaggems and main_ops"
       -v -s --tb=short
+  # The installed Native Host wheel can serve the checked-in FlagGems routes
+  # even when its generated default selects ACLNN. Cover those routes here.
+  - id: flaggems_ops
+    name: Run operator tests (FlagGems runtime path, main ops)
+    platforms: [ascend]
+    command: *flaggems_ops
+    min_passed: 18
+    environment: &ascend_flaggems_routes
+      FLAGOS_BACKEND_CONFIG: ${GITHUB_WORKSPACE}/torch_fl/configs/backends_ascend.conf
 
   # The sibling of the group above, and the one marker in this suite that no
   # group selected: every `vendor_ops` variant spells `not flaggems_python`, so
@@ -292,9 +302,16 @@ steps:
   # like `flaggems_ops` rather than like a kernel sweep.
   - id: flaggems_python_override
     name: Run operator tests (FlagGems per-op override)
-    command: >-
+    platforms: *without_ascend
+    command: &flaggems_python_override >-
       python -m pytest tests/integration/ops/ -m "flaggems_python"
       -v -s --tb=short
+  - id: flaggems_python_override
+    name: Run operator tests (FlagGems per-op override)
+    platforms: [ascend]
+    command: *flaggems_python_override
+    min_passed: 22
+    environment: *ascend_flaggems_routes
 
   # Native host generation uses the CPU-Torch NVIDIA build.
   # Keep these cases explicit: the main_ops selections do not select them.
@@ -621,13 +638,24 @@ steps:
     name: Runtime conformance (hardware-agnostic)
     command: python -m pytest tests/integration/runtime -v -s --tb=short
 
-  # Byte-identical on every platform: one shared FlagGems suite that asserts the
-  # routing contract and self-skips the execution cases a wheel without the
-  # FlagGems kernels cannot measure. Last, so a gap in it cannot mask the groups
-  # before it.
+  # All lanes run the same FlagGems conformance suite. Ascend first checks the
+  # installed wheel's default table, then exercises the FlagGems routes that
+  # were measured on the checked-in table before Native Host became the default.
   - id: flaggems_conformance
     name: FlagGems conformance (hardware-agnostic)
+    platforms: *without_ascend
     command: python -m pytest tests/integration/flaggems -v -s --tb=short
+  - id: flaggems_conformance
+    name: FlagGems conformance (hardware-agnostic)
+    platforms: [ascend]
+    min_passed: 33
+    command: >-
+      python -m pytest tests/integration/flaggems/test_flaggems_exclusions.py
+      tests/integration/flaggems/test_flaggems_route_table.py -v -s --tb=short
+      && FLAGOS_BACKEND_CONFIG="$GITHUB_WORKSPACE/torch_fl/configs/backends_ascend.conf"
+      python -m pytest tests/integration/flaggems -v -s --tb=short
+      --ignore=tests/integration/flaggems/test_flaggems_exclusions.py
+      --ignore=tests/integration/flaggems/test_flaggems_route_table.py
 
   # MPS is the one platform whose runner is a GitHub-hosted macOS machine rather
   # than a vendor image, and the one platform with no operator cohort to route
