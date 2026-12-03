@@ -237,6 +237,7 @@ OPS = {
     "amin": ("reduce_dims", None),
     # ---- reduce_dim_bool: (Tensor, int64_t dim, bool keepdim), bool out ----
     "any.dim": ("reduce_dim_bool", "Any"),
+    "all.out": ("all_out", "All"),
     # ---- cumsum: (Tensor, int64_t dim, optional<ScalarType> dtype) ----
     "cumsum": ("cumsum", None),
     # ---- cumprod: like cumsum but aclnn takes dim as aclScalar*, not int64_t ----
@@ -583,6 +584,7 @@ OPS = {
     # ---- migrated seeds needing dedicated categories ----
     "silu_backward": ("act_backward_self", "SiluBackward"),
     "where.self": ("where", "SWhere"),
+    "where.self_out": ("where_out", "SWhere"),
     "_softmax": ("softmax_fwd", "Softmax"),
     "all": ("reduce_all", "All"),
     "any": ("reduce_all", "Any"),
@@ -967,6 +969,41 @@ at::Tensor {kernel}(const at::Tensor& self, int64_t dim, bool keepdim) {{
   ascend::AclIntArrayWrapper acl_dim(dims);
 
   EXEC_ASCEND_CMD({aclnn}, acl_self.get(), acl_dim.get(), keepdim, acl_out.get());
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
+"""
+
+T_ALL_OUT = """\
+at::Tensor& {kernel}(const at::Tensor& self, int64_t dim, bool keepdim, at::Tensor& out) {{
+  namespace ascend = at::native::flagos::ascend;
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  TORCH_CHECK((out.scalar_type() == at::kBool || out.scalar_type() == at::kByte) &&
+                  out.device() == self.device(),
+              "all.out expects a bool or byte output on the input device");
+  auto shape = self.sizes().vec();
+  if (!shape.empty()) {{
+    if (keepdim) shape[axis] = 1;
+    else shape.erase(shape.begin() + axis);
+  }}
+  auto input = self.to(at::kBool);
+  if (input.is_alias_of(out)) input = input.clone();
+  at::native::resize_output(out, shape);
+  at::assert_no_internal_overlap(out);
+  if (!out.numel()) return out;
+  if (!input.numel()) return out.fill_(true);
+  if (!input.dim()) {{
+    out.copy_(input);
+    return out;
+  }}
+  auto result = out.scalar_type() == at::kBool
+      ? out : at::empty(shape, out.options().dtype(at::kBool));
+  ascend::AclTensorWrapper acl_in(input), acl_out(result);
+  const std::vector<int64_t> axes{{axis}};
+  ascend::AclIntArrayWrapper acl_axes(axes);
+  EXEC_ASCEND_CMD({aclnn}, acl_in.get(), acl_axes.get(), keepdim, acl_out.acl_tensor);
+  if (!result.is_same(out)) out.copy_(result);
   return out;
 }}
 
@@ -2821,6 +2858,32 @@ at::Tensor {kernel}(const at::Tensor& condition, const at::Tensor& self, const a
   ascend::AclTensorWrapper acl_out(out);
 
   EXEC_ASCEND_CMD({aclnn}, acl_cond.get(), acl_self.get(), acl_other.get(), acl_out.get());
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
+"""
+
+T_WHERE_OUT = """\
+at::Tensor& {kernel}(const at::Tensor& condition, const at::Tensor& self,
+                        const at::Tensor& other, at::Tensor& out) {{
+  const auto dtype = at::result_type(self, other);
+  TORCH_CHECK(out.scalar_type() == dtype, "where.out output must have the promoted dtype");
+  TORCH_CHECK(condition.scalar_type() == at::kBool || condition.scalar_type() == at::kByte,
+              "where expects a bool condition");
+  const auto on_output_device = [&](const at::Tensor& tensor, at::ScalarType type) {{
+    TORCH_CHECK(tensor.device() == out.device() || (tensor.device().is_cpu() && !tensor.dim()),
+                "where.out inputs and output must be on the same device");
+    return tensor.to(out.device(), type);
+  }};
+  at::assert_no_partial_overlap(out, condition);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  const auto result = at::where(on_output_device(condition, at::kBool),
+                                on_output_device(self, dtype), on_output_device(other, dtype));
+  at::native::resize_output(out, result.sizes());
+  at::assert_no_internal_overlap(out);
+  out.copy_(result);
   return out;
 }}
 
@@ -4922,6 +4985,7 @@ CATEGORIES = {
     "binary_scalar_cmp": T_BINARY_SCALAR_CMP,
     "reduce_dims": T_REDUCE_DIMS,
     "reduce_dim_bool": T_REDUCE_DIM_BOOL,
+    "all_out": T_ALL_OUT,
     "cumsum": T_CUMSUM,
     "cumprod": T_CUMPROD,
     "unary_bool": T_UNARY_BOOL,
@@ -4964,6 +5028,7 @@ CATEGORIES = {
     "binary_scalar": T_BINARY_SCALAR,
     "act_backward_self": T_ACT_BACKWARD_SELF,
     "where": T_WHERE,
+    "where_out": T_WHERE_OUT,
     "clamp": T_CLAMP,
     "clamp_tensor": T_CLAMP_TENSOR,
     "softmax_fwd": T_SOFTMAX_FWD,

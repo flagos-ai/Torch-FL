@@ -73,6 +73,7 @@
   m.impl("addr", WrapperAddr);
   m.impl("alias", WrapperAlias);
   m.impl("all", WrapperAll);
+  m.impl("all.out", WrapperAllOut);
   m.impl("amax", WrapperAmax);
   m.impl("amin", WrapperAmin);
   m.impl("aminmax", WrapperAminmax);
@@ -431,6 +432,7 @@
   m.impl("view_as_complex", WrapperViewAsComplex);
   m.impl("view_as_real", WrapperViewAsReal);
   m.impl("where.self", WrapperWhereSelf);
+  m.impl("where.self_out", WrapperWhereSelfOut);
   m.impl("zero_", WrapperZeroInplace);
   m.impl("zeros", WrapperZeros);
   m.impl("zeros_like", WrapperZerosLike);

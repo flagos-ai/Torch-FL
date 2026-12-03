@@ -3368,6 +3368,43 @@ at::Tensor AnyDimKernelAscend(const at::Tensor& self, int64_t dim, bool keepdim)
 
 REGISTER_IMPL_TO_DISPATCHER(AnyDimFn, any_dim_dispatcher, Backend::kAscend, AnyDimKernelAscend)
 
+at::Tensor& AllOutKernelAscend(const at::Tensor& self, int64_t dim, bool keepdim, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  namespace ascend = at::native::flagos::ascend;
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  TORCH_CHECK((out.scalar_type() == at::kBool || out.scalar_type() == at::kByte) &&
+                  out.device() == self.device(),
+              "all.out expects a bool or byte output on the input device");
+  auto shape = self.sizes().vec();
+  if (!shape.empty()) {
+    if (keepdim) shape[axis] = 1;
+    else shape.erase(shape.begin() + axis);
+  }
+  auto input = self.to(at::kBool);
+  if (input.is_alias_of(out)) input = input.clone();
+  at::native::resize_output(out, shape);
+  at::assert_no_internal_overlap(out);
+  if (!out.numel()) return out;
+  if (!input.numel()) return out.fill_(true);
+  if (!input.dim()) {
+    out.copy_(input);
+    return out;
+  }
+  auto result = out.scalar_type() == at::kBool
+      ? out : at::empty(shape, out.options().dtype(at::kBool));
+  ascend::AclTensorWrapper acl_in(input), acl_out(result);
+  const std::vector<int64_t> axes{axis};
+  ascend::AclIntArrayWrapper acl_axes(axes);
+  EXEC_ASCEND_CMD(aclnnAll, acl_in.get(), acl_axes.get(), keepdim, acl_out.acl_tensor);
+  if (!result.is_same(out)) out.copy_(result);
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(AllOutFn, all_out_dispatcher, Backend::kAscend, AllOutKernelAscend)
+
 at::Tensor CumsumKernelAscend(const at::Tensor& self, int64_t dim, ::std::optional<at::ScalarType> dtype) {
   // Issue #326: make the primary tensor's device current, so the
   // workspace, launch stream and executor cache below all agree on it.
@@ -8368,6 +8405,34 @@ at::Tensor WhereSelfKernelAscend(const at::Tensor& condition, const at::Tensor& 
 }
 
 REGISTER_IMPL_TO_DISPATCHER(WhereSelfFn, where_self_dispatcher, Backend::kAscend, WhereSelfKernelAscend)
+
+at::Tensor& WhereSelfOutKernelAscend(const at::Tensor& condition, const at::Tensor& self,
+                        const at::Tensor& other, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  const auto dtype = at::result_type(self, other);
+  TORCH_CHECK(out.scalar_type() == dtype, "where.out output must have the promoted dtype");
+  TORCH_CHECK(condition.scalar_type() == at::kBool || condition.scalar_type() == at::kByte,
+              "where expects a bool condition");
+  const auto on_output_device = [&](const at::Tensor& tensor, at::ScalarType type) {
+    TORCH_CHECK(tensor.device() == out.device() || (tensor.device().is_cpu() && !tensor.dim()),
+                "where.out inputs and output must be on the same device");
+    return tensor.to(out.device(), type);
+  };
+  at::assert_no_partial_overlap(out, condition);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  const auto result = at::where(on_output_device(condition, at::kBool),
+                                on_output_device(self, dtype), on_output_device(other, dtype));
+  at::native::resize_output(out, result.sizes());
+  at::assert_no_internal_overlap(out);
+  out.copy_(result);
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(WhereSelfOutFn, where_self_out_dispatcher, Backend::kAscend, WhereSelfOutKernelAscend)
 
 at::Tensor PrivSoftmaxKernelAscend(const at::Tensor& self, int64_t dim, bool half_to_float) {
   // Issue #326: make the primary tensor's device current, so the

@@ -1457,6 +1457,8 @@ NATIVE_TRITON_GAPS = {
         "trace.out",
         # Native SWhere handles the scalar-broadcast FP32 norm backward.
         "where.self",
+        # Safe softmax reuses its output through the native where route.
+        "where.self_out",
         # Device scaling and squaring preserves complex and FP64 arithmetic.
         "linalg_matrix_exp",
         "linalg_matrix_exp.out",
