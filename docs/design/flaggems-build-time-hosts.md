@@ -286,6 +286,11 @@ development builder restricts probes only. The wheel records `NATIVE_HOSTS` in
 its build configuration and packages the generated extensions, source manifest,
 and common launcher under `torch_fl.native_host._generated`.
 
+A Native Host build defaults to strict routing. Build with
+`FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES=0` to use the compiled hosts while
+preserving the platform's CPU fallback for uncovered operators. Set
+`FLAGOS_DISABLE_CPU_FALLBACK=1` to require device execution in such a wheel.
+
 Initialization installs the prebuilt launcher before importing FlagGems, then
 binds the generated host functions after the normal backend setup. The build
 requires a working CPU-Torch environment for the selected adapter, the pinned

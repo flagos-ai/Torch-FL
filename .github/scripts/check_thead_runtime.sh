@@ -58,12 +58,16 @@ assert vendor == "thead", f"flag_gems selected vendor {vendor!r}; PPU_SDK={os.en
 assert library_hashes() == before, "PPU import changed the installed torch/lib"
 
 import torch_fl._env as _env
+from torch_fl import _build_config
 
 kernels = _env.build_kernels()
 conf = torch_fl.backend_config_path()
 assert "boxing" not in kernels, kernels
 assert conf.endswith("backends_thead.conf"), conf
 assert "flaggems" in kernels, kernels
+if os.environ.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1":
+    assert _build_config.NATIVE_HOSTS
+    assert _build_config.NATIVE_HOST_STRICT_ROUTES is False
 print(f"triton (FlagTree): {triton.__version__} -> {triton.__file__}")
 print(f"triton backends: {sorted(triton.backends.backends)}")
 print(f"flag_gems: {flag_gems.__version__} -> {flag_gems.__file__}")

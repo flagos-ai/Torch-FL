@@ -67,6 +67,9 @@ git -c safe.directory="$GITHUB_WORKSPACE" archive HEAD | tar -x -C "$build_sourc
 cd "$build_source"
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0
 export FLAGOS_BUILD_NATIVE_HOST=1
+if [[ "$mode" == --build-default ]]; then
+  export FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES=0
+fi
 export FLAGOS_BUILD_FLAGGEMS=1 FLAGOS_BUILD_FLAGGEMS_CPP=0 FLAGOS_BUILD_TILEOPS=0
 if [[ "$FLAGOS_ACCELERATOR" == metax ]]; then
   export FLAGOS_BUILD_VENDOR=1

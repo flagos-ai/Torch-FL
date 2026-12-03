@@ -63,7 +63,10 @@ starts the native build after the FlagGems Python override group, alongside
 ordinary wheel tests. FlagGems sharding then uses up to eight verified devices.
 
 T-Head checks its device nodes, builds one Native Host wheel and installs it
-before any test group starts. A hosted CPU job starts compiling the generated
+before any test group starts. The wheel uses compiled hosts for the configured
+FlagGems routes and preserves the platform's CPU fallback for uncovered
+operations. The eager regression suite explicitly checks strict execution with
+this wheel. A hosted CPU job starts compiling the generated
 CPython sources once a main push or ready PR resolves its revision. It uses
 verified GCC binaries and reconstructed CPython headers. The wheel build can
 restore a matching compiler snapshot from the same PR run or trusted main CI.

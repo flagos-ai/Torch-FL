@@ -159,6 +159,7 @@ def clean_kernel_env(monkeypatch):
     for name in (
         *KERNEL_SWITCHES,
         "FLAGOS_BUILD_NATIVE_HOST",
+        "FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES",
         "FLAGOS_VENDOR_TORCH_LIB",
         "FLAGOS_VENDOR_TORCH_VERSION",
         "FLAGOS_SKIP_CUDA_ASSETS",
@@ -553,6 +554,8 @@ def test_native_host_ci_build_excludes_the_default_build(
         "    assert not (root / 'build').exists(), 'inherited build cache'\n"
         "    assert not (root / 'torch_fl/lib_metax').exists(), 'inherited vendor bundle'\n"
         "    assert os.environ['FLAGOS_BUILD_NATIVE_HOST'] == '1'\n"
+        "    default_wheel = os.environ['FLAGCICD_NATIVE_HOST_DEFAULT'] == '1'\n"
+        "    assert os.environ['FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES'] == ('0' if default_wheel else '1')\n"
         "    if overlap:\n"
         "        deps = Path(os.environ['PYTHONPATH'].split(os.pathsep)[0])\n"
         "        assert (deps / 'private-cython').is_file()\n"
@@ -624,6 +627,7 @@ def test_native_host_ci_build_excludes_the_default_build(
             "RUNNER_TEMP": str(runner_temp),
             "FLAGOS_ACCELERATOR": vendor,
             "FLAGCICD_NATIVE_HOST_DEFAULT": "1" if thead_default else "0",
+            "FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES": "1",
             "TORCH_FL_NATIVE_HOST_CACHE_DIR": str(tmp_path / "snapshot")
             if vendor == "thead"
             else "",
@@ -738,7 +742,7 @@ def test_native_host_build_rejects_boxing(monkeypatch, clean_kernel_env):
         command._build_native_hosts()
 
 
-@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("inplace,strict_routes", [(False, False), (True, True)])
 @pytest.mark.parametrize(
     "vendor,route",
     [
@@ -754,11 +758,13 @@ def test_native_host_build_rejects_boxing(monkeypatch, clean_kernel_env):
     ],
 )
 def test_native_host_stages_one_config_and_restores_the_default(
-    monkeypatch, tmp_path, clean_kernel_env, inplace, vendor, route
+    monkeypatch, tmp_path, clean_kernel_env, inplace, strict_routes, vendor, route
 ):
     monkeypatch.setenv("FLAGOS_ACCELERATOR", "nvidia")
     monkeypatch.setenv("FLAGOS_BUILD_NATIVE_HOST", "1")
     monkeypatch.setenv("FLAGOS_BUILD_VENDOR", "1")
+    if not strict_routes:
+        monkeypatch.setenv("FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES", "0")
     namespace, kwargs = _load_setup(monkeypatch)
     write_record = namespace["_write_build_config"]
     platform = namespace["_normalize_accelerator"](vendor)
@@ -788,15 +794,29 @@ def test_native_host_stages_one_config_and_restores_the_default(
     directory = "lib" if inplace else "configs"
     expected = f"{directory}/backends_{vendor}.conf"
     assert record["BACKEND_CONFIG"] == expected
+    assert record["NATIVE_HOSTS"] is True
+    assert record["NATIVE_HOST_STRICT_ROUTES"] is strict_routes
     staged = package / expected
-    assert route in staged.read_text()
+    content = staged.read_text()
+    assert route in content
+    policy = (
+        "This wheel rejects numerical CPU fallback."
+        if strict_routes
+        else "Uncovered operations use the platform's CPU fallback."
+    )
+    assert f"# {policy}\n" in content
+    if vendor == "thead":
+        assert "addmm.out = none\n" in content
+        assert "normal_ = none\n" in content
     assert source.read_bytes() == ordinary
     assert not legacy.exists()
 
     monkeypatch.setenv("FLAGOS_BUILD_NATIVE_HOST", "0")
     write_record(_build_config(platform, "flaggems"), inplace=inplace)
     command._stage_native_host_config(tmp_path, vendor, native=False)
-    assert "BACKEND_CONFIG" not in runpy.run_path(str(package / "_build_config.py"))
+    record = runpy.run_path(str(package / "_build_config.py"))
+    assert "BACKEND_CONFIG" not in record
+    assert "NATIVE_HOST_STRICT_ROUTES" not in record
     assert default.read_bytes() == ordinary
     if inplace:
         assert not staged.exists()
