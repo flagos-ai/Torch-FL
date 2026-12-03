@@ -74,7 +74,8 @@ record — see [Testing](../../development/testing.md).
 
 The NVIDIA Native Host wheel builds against CPU PyTorch. Native hosts run
 published FlagGems kernels and use cuBLAS and cuBLASLt for matrix products,
-including BF16 linear layers with bias, and cuSOLVER for linear solves. The NVIDIA
+including eligible FP32 and BF16 linear layers with vector bias, and cuSOLVER
+for linear solves. The NVIDIA
 cuDNN frontend package enables BF16 convolutions and fused attention for
 supported dense inputs with multiple query positions. Builds with the cuDNN C++
 frontend and runtime libraries can also run fused attention for single-query
@@ -98,10 +99,10 @@ collectives on local device buffers. Multi-rank FlagOS groups in this build
 require FlagCX.
 
 For eager training, the NVIDIA Native Host wheel routes tensor-source scatter,
-gather, and max with indices to CUDA SDK kernels on the current FlagOS stream.
-Dimension-based sum, LayerNorm backward, and softmax and log-softmax backward
-use their FlagGems routes when the optional vendor precision kernels are
-unavailable. These routes work with CPU PyTorch and
+gather, and max with indices through Thrust and CUB library primitives on the
+current FlagOS stream. Dimension-based sum, LayerNorm backward, and softmax
+and log-softmax backward use their FlagGems routes when the optional vendor
+precision kernels are unavailable. These routes work with CPU PyTorch and
 `FLAGOS_DISABLE_CPU_FALLBACK=1`.
 
 An optional Hopper build compiles the published NVIDIA FlashAttention 3 v1.0.3

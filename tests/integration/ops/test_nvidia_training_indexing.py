@@ -7,6 +7,8 @@ import pytest
 import torch
 import torch_fl  # noqa: F401
 
+from run_in_subprocess import run_python_source
+
 DEVICE = "flagos:0"
 
 pytestmark = [pytest.mark.nvidia, pytest.mark.native_source_host]
@@ -89,6 +91,32 @@ def test_index_metadata_must_fit_input(op):
             value.gather(1, index)
         else:
             value.scatter_(1, index, value)
+
+
+@pytest.mark.parametrize("op", ["gather", "scatter"])
+def test_index_out_of_bounds_is_rejected_on_device(op):
+    # CUDA device assertions poison the context, so check them in a child.
+    result = run_python_source(
+        f"""
+import torch
+import torch_fl
+
+torch.ops.flagos.strict_host_routes(True)
+value = torch.arange(8, dtype=torch.float32).reshape(2, 4).to('flagos:0')
+index = torch.tensor([[2, -1], [1, 0]]).to('flagos:0')
+try:
+    if {op!r} == 'gather':
+        value.gather(-1, index)
+    else:
+        value.scatter(-1, index, value)
+    torch_fl.flagos.synchronize()
+except RuntimeError as error:
+    print(error)
+else:
+    raise AssertionError('The invalid index did not trigger a device assertion')
+"""
+    )
+    assert "device-side assert" in result.stdout or "selected >= 0" in result.stderr
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.int64])

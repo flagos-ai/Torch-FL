@@ -227,8 +227,8 @@ uint32_t LtAlignment(const void* ptr) {
   return alignment;
 }
 
-bool FusedBFloat16Bias(const at::Tensor& left, const at::Tensor& right,
-                       const at::Tensor& bias, at::Tensor& output, float alpha) {
+bool FusedMatrixBias(const at::Tensor& left, const at::Tensor& right,
+                     const at::Tensor& bias, at::Tensor& output, float alpha) {
   static const auto disabled = c10::utils::get_env("DISABLE_ADDMM_CUDA_LT") == "1";
   if (disabled || bias.dim() != 1 || !bias.is_contiguous() ||
       bias.size(0) != right.size(1) || left.size(0) <= 1 ||
@@ -272,8 +272,12 @@ bool FusedBFloat16Bias(const at::Tensor& left, const at::Tensor& right,
   const auto trans_b = b.transpose ? CUBLAS_OP_T : CUBLAS_OP_N;
   const auto epilogue = CUBLASLT_EPILOGUE_BIAS;
   const auto bias_data = bias.const_data_ptr();
+  const bool bf16 = left.scalar_type() == at::kBFloat16;
+  const auto dtype = bf16 ? CUDA_R_16BF : CUDA_R_32F;
+  const auto compute = !bf16 && at::globalContext().allowTF32CuBLAS()
+      ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
   auto op = LtDescriptor<cublasLtMatmulDesc_t>(make_operation, drop_operation,
-                                               CUBLAS_COMPUTE_32F, CUDA_R_32F);
+                                               compute, CUDA_R_32F);
   const auto set = [&](cublasLtMatmulDescAttributes_t attribute, const auto& value) {
     Check(set_operation(op.get(), attribute, &value, sizeof(value)), "cublasLtMatmulDescSetAttribute");
   };
@@ -283,17 +287,17 @@ bool FusedBFloat16Bias(const at::Tensor& left, const at::Tensor& right,
   set(CUBLASLT_MATMUL_DESC_BIAS_POINTER, bias_data);
 
   const auto a_layout = LtDescriptor<cublasLtMatrixLayout_t>(make_layout, drop_layout,
-      CUDA_R_16BF, a.transpose ? k : n, a.transpose ? n : k, a.leading);
+      dtype, a.transpose ? k : n, a.transpose ? n : k, a.leading);
   const auto b_layout = LtDescriptor<cublasLtMatrixLayout_t>(make_layout, drop_layout,
-      CUDA_R_16BF, b.transpose ? m : k, b.transpose ? k : m, b.leading);
+      dtype, b.transpose ? m : k, b.transpose ? k : m, b.leading);
   const auto c_layout = LtDescriptor<cublasLtMatrixLayout_t>(make_layout, drop_layout,
-      CUDA_R_16BF, n, m, n);
+      dtype, n, m, n);
   const auto preference = LtDescriptor<cublasLtMatmulPreference_t>(make_preference, drop_preference);
   const auto prefer = [&](cublasLtMatmulPreferenceAttributes_t attribute, const auto& value) {
     Check(set_preference(preference.get(), attribute, &value, sizeof(value)), "cublasLtMatmulPreferenceSetAttribute");
   };
   const auto reduction = at::globalContext().allowBF16ReductionCuBLAS();
-  if (reduction != at::CuBLASReductionOption::AllowReducedPrecisionWithSplitK) {
+  if (bf16 && reduction != at::CuBLASReductionOption::AllowReducedPrecisionWithSplitK) {
     const uint32_t mask = reduction == at::CuBLASReductionOption::DisallowReducedPrecisionAllowSplitK
         ? CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE | CUBLASLT_REDUCTION_SCHEME_NONE
         : CUBLASLT_REDUCTION_SCHEME_NONE;
@@ -614,10 +618,13 @@ at::Tensor TryMatrixProduct(const at::Tensor& left, const at::Tensor& right,
   }
   auto shape = left.sizes().vec();
   shape.back() = right.size(-1);
-  if (bias && (rank != 2 || (dtype == at::kFloat && left.size(0) != 1) ||
+  if (bias && (rank != 2 ||
                  bias->scalar_type() != dtype || bias->device() != left.device() ||
                  bias->layout() != at::kStrided || bias->is_neg() || bias->has_names() ||
                  !at::is_expandable_to(bias->sizes(), shape))) return {};
+  const bool require_fusion = bias && dtype == at::kFloat && left.size(0) != 1;
+  if (require_fusion && (beta != 1 || bias->dim() != 1 || !bias->is_contiguous() ||
+                         bias->size(0) != right.size(1))) return {};
   at::Tensor result;
   if (out) {
     if (out->device() != left.device() || out->scalar_type() != dtype ||
@@ -630,8 +637,10 @@ at::Tensor TryMatrixProduct(const at::Tensor& left, const at::Tensor& right,
     result = at::empty(shape, left.options());
   }
   if (result.numel() == 0) return result;
-  if (bias && dtype == at::kBFloat16 && beta == 1 &&
-      FusedBFloat16Bias(left, right, *bias, result, alpha)) return result;
+  if (bias && beta == 1 && FusedMatrixBias(left, right, *bias, result, alpha)) return result;
+  // Keep the existing FlagGems route for FP32 bias layouts or shapes that
+  // the cuBLASLt epilogue cannot serve.
+  if (require_fusion) return {};
   if (bias && beta != 0) result.copy_(bias->expand(shape));
   if (left.size(-1) == 0) return beta == 0 ? result.zero_() : result.mul_(beta);
   MatrixProduct(left, right, result, beta, alpha);

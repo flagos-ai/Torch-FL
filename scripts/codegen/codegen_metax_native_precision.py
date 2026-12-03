@@ -168,13 +168,13 @@ void MultiplyOnStream(int blocks, int threads, cudaStream_t stream, const void* 
     Multiply<T, false><<<blocks, threads, 0, stream>>>(a, b, out, count, layout);
 }
 
-template <typename Divisor, bool Dense>
-__global__ void Divide(const float* left, const Divisor* right, float* result,
+template <bool Dense>
+__global__ void Divide(const float* left, const float* right, float* result,
                        int64_t count, PointwiseLayout layout) {
   const auto step = int64_t(blockDim.x) * gridDim.x;
   for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step) {
     if constexpr (Dense) {
-      result[i] = __fdiv_rn(left[i], static_cast<float>(right[i]));
+      result[i] = __fdiv_rn(left[i], right[i]);
     } else {
       int64_t offsets[3]{};
       auto linear = i;
@@ -184,19 +184,9 @@ __global__ void Divide(const float* left, const Divisor* right, float* result,
         for (int argument = 0; argument < 3; ++argument)
           offsets[argument] += coordinate * layout.strides[argument][dim];
       }
-      result[offsets[0]] = __fdiv_rn(left[offsets[1]], static_cast<float>(right[offsets[2]]));
+      result[offsets[0]] = __fdiv_rn(left[offsets[1]], right[offsets[2]]);
     }
   }
-}
-
-template <typename Divisor>
-void DivideOnStream(int blocks, int threads, cudaStream_t stream, const float* left,
-                    const void* right, float* output, int64_t count, PointwiseLayout layout) {
-  const auto* divisor = static_cast<const Divisor*>(right);
-  if (layout.dimensions == 0)
-    Divide<Divisor, true><<<blocks, threads, 0, stream>>>(left, divisor, output, count, layout);
-  else
-    Divide<Divisor, false><<<blocks, threads, 0, stream>>>(left, divisor, output, count, layout);
 }
 
 __global__ void MeanLastDim(const float4* input, float* output, int rows, int vectors,
@@ -299,15 +289,14 @@ cudaError_t LaunchPointwise(PointwiseOp op, bool bf16, const void* input, void* 
   return cudaGetLastError();
 }
 
-cudaError_t LaunchDivide(const float* left, const void* right, float* out,
-                         int64_t size, bool long_divisor, PointwiseLayout layout,
-                         cudaStream_t stream) {
+cudaError_t LaunchDivide(const float* left, const float* right, float* out,
+                         int64_t size, PointwiseLayout layout, cudaStream_t stream) {
   constexpr int threads = 256;
   const auto blocks = std::min<int64_t>(65535, (size - 1) / threads + 1);
-  if (long_divisor) {
-    DivideOnStream<int64_t>(blocks, threads, stream, left, right, out, size, layout);
+  if (layout.dimensions == 0) {
+    Divide<true><<<blocks, threads, 0, stream>>>(left, right, out, size, layout);
   } else {
-    DivideOnStream<float>(blocks, threads, stream, left, right, out, size, layout);
+    Divide<false><<<blocks, threads, 0, stream>>>(left, right, out, size, layout);
   }
   return cudaGetLastError();
 }

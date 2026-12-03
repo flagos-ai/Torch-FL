@@ -9,8 +9,13 @@
 #include <ATen/WrapDimUtils.h>
 #include <ATen/ops/empty.h>
 #include <c10/core/DeviceGuard.h>
+#include <cub/device/device_segmented_reduce.cuh>
 #include <cuda_runtime.h>
 #include <flagos.h>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
+#include <thrust/iterator/zip_iterator.h>
+#include <thrust/tuple.h>
 
 #include <algorithm>
 #include <limits>
@@ -26,7 +31,7 @@ struct ReductionLayout {
   int64_t length;
   int64_t reduction_stride;
 
-  __device__ int64_t Offset(int64_t row) const {
+  __host__ __device__ int64_t Offset(int64_t row) const {
     int64_t offset = 0;
     for (int axis = rank - 1; axis >= 0; --axis) {
       offset += (row % sizes[axis]) * strides[axis];
@@ -39,68 +44,78 @@ struct ReductionLayout {
 constexpr auto kNoIndex = std::numeric_limits<int64_t>::max();
 
 template <typename Scalar>
-struct Candidate {
-  Scalar value;
-  int64_t index;
+using Candidate = thrust::tuple<Scalar, int64_t>;
+
+template <typename Scalar>
+struct SelectMax {
+  __host__ __device__ Candidate<Scalar> operator()(Candidate<Scalar> left,
+                                                   Candidate<Scalar> right) const {
+    const auto left_index = thrust::get<1>(left);
+    const auto right_index = thrust::get<1>(right);
+    if (right_index == kNoIndex) return left;
+    if (left_index == kNoIndex) return right;
+    using Math = at::opmath_type<Scalar>;
+    const auto a = static_cast<Math>(thrust::get<0>(left));
+    const auto b = static_cast<Math>(thrust::get<0>(right));
+    // Compare using opmath, but return the winning input's original bits.
+    const bool a_nan = a != a;
+    const bool b_nan = b != b;
+    if (a_nan != b_nan) return b_nan ? right : left;
+    if (!a_nan && a != b) return a < b ? right : left;
+    return left_index < right_index ? left : right;
+  }
 };
 
 template <typename Scalar>
-__device__ Candidate<Scalar> SelectMax(Candidate<Scalar> left, Candidate<Scalar> right) {
-  if (right.index == kNoIndex) return left;
-  if (left.index == kNoIndex) return right;
-  using Math = at::opmath_type<Scalar>;
-  const auto a = static_cast<Math>(left.value);
-  const auto b = static_cast<Math>(right.value);
-  // NaN wins over a number, and equal values (including NaNs and signed
-  // zeros) select the earliest input. Retain the winning input's raw bits.
-  const bool a_nan = a != a;
-  const bool b_nan = b != b;
-  if (a_nan != b_nan) return b_nan ? right : left;
-  if (!a_nan && a != b) return a < b ? right : left;
-  return left.index < right.index ? left : right;
-}
+struct ReadCandidate {
+  const Scalar* input;
+  ReductionLayout layout;
 
-template <typename Scalar, int Rows, int Readers>
-__global__ void ReduceMax(const Scalar* input, Scalar* values, int64_t* indices,
-                          int64_t rows, ReductionLayout layout) {
-  __shared__ Candidate<Scalar> partials[Readers][Rows];
-  const int column = threadIdx.x;
-  const int reader = threadIdx.y;
-  for (auto block = int64_t(blockIdx.x) * Rows; block < rows;
-       block += int64_t(gridDim.x) * Rows) {
-    const auto row = block + column;
-    Candidate<Scalar> best{Scalar{}, kNoIndex};
-    if (row < rows) {
-      const auto offset = layout.Offset(row);
-      for (auto pos = int64_t(reader); pos < layout.length; pos += Readers) {
-        best = SelectMax(best, {input[offset + pos * layout.reduction_stride], pos});
-      }
-    }
-    partials[reader][column] = best;
-    __syncthreads();
-    for (int span = Readers / 2; span > 0; span /= 2) {
-      if (reader < span) {
-        partials[reader][column] =
-            SelectMax(partials[reader][column], partials[reader + span][column]);
-      }
-      __syncthreads();
-    }
-    if (reader == 0 && row < rows) {
-      values[row] = partials[0][column].value;
-      indices[row] = partials[0][column].index;
-    }
-    __syncthreads();
+  __host__ __device__ Candidate<Scalar> operator()(int64_t offset) const {
+    const auto row = offset / layout.length;
+    const auto column = offset % layout.length;
+    return {input[layout.Offset(row) + column * layout.reduction_stride], column};
   }
+};
+
+struct SegmentOffset {
+  int64_t length;
+
+  __host__ __device__ int64_t operator()(int64_t row) const {
+    return row * length;
+  }
+};
+
+void CheckCuda(cudaError_t status) {
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA CUB max.dim failed: ", cudaGetErrorString(status));
 }
 
-template <typename Scalar, int Rows, int Readers>
-void LaunchMax(const at::Tensor& input, const at::Tensor& values, const at::Tensor& indices,
-               const ReductionLayout& layout, cudaStream_t stream) {
+template <typename Scalar>
+void SegmentedMax(const at::Tensor& input, const at::Tensor& values, const at::Tensor& indices,
+                  const ReductionLayout& layout, cudaStream_t stream) {
   const int64_t rows = values.numel();
-  const auto blocks = std::min<int64_t>(65535, (rows - 1) / Rows + 1);
-  ReduceMax<Scalar, Rows, Readers><<<blocks, dim3(Rows, Readers), 0, stream>>>(
-      input.const_data_ptr<Scalar>(), values.data_ptr<Scalar>(), indices.data_ptr<int64_t>(),
-      rows, layout);
+  const auto candidates = thrust::make_transform_iterator(
+      thrust::counting_iterator<int64_t>(0), ReadCandidate<Scalar>{input.const_data_ptr<Scalar>(), layout});
+  const auto outputs = thrust::make_zip_iterator(
+      thrust::make_tuple(values.data_ptr<Scalar>(), indices.data_ptr<int64_t>()));
+  const auto offsets = thrust::make_transform_iterator(
+      thrust::counting_iterator<int64_t>(0), SegmentOffset{layout.length});
+  const Candidate<Scalar> initial{Scalar{}, kNoIndex};
+  // CUB's segment count is int on older toolkits. Logical offsets stay 64-bit.
+  for (int64_t row = 0; row < rows;) {
+    const auto count = static_cast<int>(
+        std::min<int64_t>(rows - row, std::numeric_limits<int>::max()));
+    size_t scratch_bytes = 0;
+    CheckCuda(cub::DeviceSegmentedReduce::Reduce(
+        nullptr, scratch_bytes, candidates, outputs + row, count, offsets + row,
+        offsets + row + 1, SelectMax<Scalar>{}, initial, stream));
+    auto scratch = at::empty({static_cast<int64_t>(std::max(size_t{1}, scratch_bytes))},
+                             input.options().dtype(at::kByte));
+    CheckCuda(cub::DeviceSegmentedReduce::Reduce(
+        scratch.data_ptr(), scratch_bytes, candidates, outputs + row, count, offsets + row,
+        offsets + row + 1, SelectMax<Scalar>{}, initial, stream));
+    row += count;
+  }
 }
 
 }  // namespace
@@ -136,14 +151,8 @@ std::tuple<at::Tensor, at::Tensor> MaxDim(const at::Tensor& input, int64_t dim, 
     const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(data.device().index()));
     AT_DISPATCH_ALL_TYPES_AND3(at::kBool, at::kHalf, at::kBFloat16,
                                data.scalar_type(), "flagos_nvidia_max_dim", [&] {
-      if (layout.reduction_stride == 1) {
-        LaunchMax<scalar_t, 4, 32>(data, values, indices, layout, stream);
-      } else {
-        LaunchMax<scalar_t, 32, 8>(data, values, indices, layout, stream);
-      }
+      SegmentedMax<scalar_t>(data, values, indices, layout, stream);
     });
-    const auto status = cudaGetLastError();
-    TORCH_CHECK(status == cudaSuccess, "NVIDIA max.dim launch failed: ", cudaGetErrorString(status));
   }
   if (input.has_names()) {
     at::namedinference::propagate_names_for_reduction(values, input, {dim}, keepdim);

@@ -2673,7 +2673,7 @@ NATIVE_HOST_FLAGGEMS_OPS = {
     ),
 }
 
-# These SDK kernels are compiled into the CPU-Torch NVIDIA Native Host build.
+# These CUB and Thrust routes are built into the CPU-Torch NVIDIA Native Host wheel.
 # Keep the ordinary FlagGems coverage and optional vendor precision rules separate.
 NVIDIA_NATIVE_HOST_SDK_OPS = frozenset(
     {"gather", "max.dim", "scatter.src", "scatter_.src"}

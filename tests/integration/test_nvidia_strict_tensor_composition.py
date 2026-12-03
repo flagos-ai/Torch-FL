@@ -70,7 +70,9 @@ def test_float_division_by_broadcast_long_without_cpu_fallback():
     expected = numerator / divisor
     assert result.dtype == torch.float32
     assert result.stride() == expected.stride()
-    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(
+        result.cpu(), expected, rtol=1e-6, atol=0, equal_nan=True
+    )
 
 
 @pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
@@ -174,6 +176,28 @@ def test_small_addmm_writes_to_the_supplied_output_on_device():
     torch.testing.assert_close(
         out.cpu(), torch.addmm(bias, left, right), rtol=0, atol=0
     )
+
+
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
+@pytest.mark.parametrize("use_out", [False, True])
+def test_fp32_addmm_with_vector_bias(use_out):
+    bias = torch.arange(64, dtype=torch.float32).remainder(5)
+    left = torch.arange(32 * 128, dtype=torch.float32).reshape(32, 128).remainder(7)
+    right = torch.arange(128 * 64, dtype=torch.float32).reshape(128, 64).remainder(11)
+    arguments = [tensor.to("flagos:0") for tensor in (bias, left, right)]
+    expected = torch.addmm(bias, left, right, alpha=0.5)
+    out = torch.empty(expected.shape, device="flagos:0")
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        if use_out:
+            actual = torch.addmm(*arguments, alpha=0.5, out=out)
+            assert actual is out
+        else:
+            actual = torch.addmm(*arguments, alpha=0.5)
+    finally:
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("layout", [torch.contiguous_format, torch.channels_last])

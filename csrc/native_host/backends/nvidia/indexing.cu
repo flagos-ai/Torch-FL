@@ -7,9 +7,18 @@
 #include <ATen/WrapDimUtils.h>
 #include <ATen/native/ScatterGatherChecks.h>
 #include <ATen/ops/empty.h>
+#include <ATen/ops/empty_like.h>
 #include <c10/core/DeviceGuard.h>
+#include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
 #include <flagos.h>
+#include <thrust/gather.h>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
+#include <thrust/scatter.h>
+#include <thrust/sequence.h>
+#include <thrust/system/cuda/execution_policy.h>
+#include <thrust/transform.h>
 
 #include <algorithm>
 #include <type_traits>
@@ -18,8 +27,7 @@ namespace flagos::nvidia {
 namespace {
 
 constexpr int kMaxRank = 64;
-constexpr int kThreads = 256;
-constexpr int kWarpSize = 32;
+constexpr int64_t kScatterChunkSize = 1 << 20;
 
 // Copy storage words without converting the tensor's dtype or losing payload bits.
 struct Word16 { uint64_t first, second; };
@@ -31,95 +39,60 @@ struct IndexLayout {
   int64_t shape[kMaxRank];
   int64_t input_stride[kMaxRank];
   int64_t index_stride[kMaxRank];
-  int64_t source_stride[kMaxRank];
 };
 
-struct Offsets { int64_t input, index, source; };
+template <typename Index>
+struct IndexedOffset {
+  const Index* index;
+  IndexLayout layout;
 
-template <bool Scatter>
-__device__ Offsets Coordinates(int64_t linear, const IndexLayout& layout) {
-  Offsets offsets{};
-  for (int dim = layout.rank - 1; dim >= 0; --dim) {
-    if constexpr (Scatter) {
-      if (dim == layout.axis) continue;
+  __host__ __device__ int64_t operator()(int64_t linear) const {
+    int64_t input_offset = 0;
+    int64_t index_offset = 0;
+    for (int dim = layout.rank - 1; dim >= 0; --dim) {
+      if (layout.shape[dim] == 1) continue;
+      const auto coordinate = linear % layout.shape[dim];
+      linear /= layout.shape[dim];
+      if (dim != layout.axis) input_offset += coordinate * layout.input_stride[dim];
+      index_offset += coordinate * layout.index_stride[dim];
     }
-    const int64_t coordinate = linear % layout.shape[dim];
-    linear /= layout.shape[dim];
-    if (dim != layout.axis) offsets.input += coordinate * layout.input_stride[dim];
-    offsets.index += coordinate * layout.index_stride[dim];
-    if constexpr (Scatter) offsets.source += coordinate * layout.source_stride[dim];
-  }
-  return offsets;
-}
-
-template <typename Word, typename Index>
-__global__ void GatherKernel(Word* output, const Word* input, const Index* index,
-                             int64_t count, IndexLayout layout) {
-  const auto step = int64_t(blockDim.x) * gridDim.x;
-  for (auto i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += step) {
-    const auto offsets = Coordinates<false>(i, layout);
-    const auto selected = int64_t(index[offsets.index]);
+    const auto selected = int64_t(index[index_offset]);
     CUDA_KERNEL_ASSERT(selected >= 0 && selected < layout.axis_size);
-    output[i] = input[offsets.input + selected * layout.input_stride[layout.axis]];
+    return input_offset + selected * layout.input_stride[layout.axis];
   }
-}
+};
 
-template <typename Word, typename Index>
-__global__ void ScatterSingle(Word* input, const Index* index, const Word* source,
-                               int64_t rows, IndexLayout layout) {
-  const auto step = int64_t(blockDim.x) * gridDim.x;
-  for (auto row = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; row < rows;
-       row += step) {
-    const auto offsets = Coordinates<true>(row, layout);
-    const auto selected = int64_t(index[offsets.index]);
-    CUDA_KERNEL_ASSERT(selected >= 0 && selected < layout.axis_size);
-    input[offsets.input + selected * layout.input_stride[layout.axis]] =
-        source[offsets.source];
-  }
-}
+template <typename Word>
+struct SourceAt {
+  const Word* data;
+  const int64_t* sorted_positions;
+  int rank;
+  int64_t shape[kMaxRank]{};
+  int64_t stride[kMaxRank]{};
 
-template <typename Word, typename Index>
-__global__ void ScatterMultiple(Word* input, const Index* index, const Word* source,
-                                 int64_t rows, IndexLayout layout) {
-  const auto warp = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / kWarpSize;
-  const auto lane = int(threadIdx.x) % kWarpSize;
-  const auto step = int64_t(blockDim.x) * gridDim.x / kWarpSize;
-  const auto axis = layout.axis;
-  const auto width = layout.shape[axis];
-  for (auto row = warp; row < rows; row += step) {
-    const auto offsets = Coordinates<true>(row, layout);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    // Each warp owns one disjoint row. Resolve duplicates within each group
-    // of lanes and finish its stores before advancing to later source columns.
-    for (int64_t start = 0; start < width; start += kWarpSize) {
-      const auto column = start + lane;
-      const auto active = __ballot_sync(0xffffffffu, column < width);
-      if (column < width) {
-        const auto selected = int64_t(index[offsets.index + column * layout.index_stride[axis]]);
-        CUDA_KERNEL_ASSERT(selected >= 0 && selected < layout.axis_size);
-        const auto peers = __match_any_sync(active, static_cast<unsigned long long>(selected));
-        if (lane == kWarpSize - 1 - __clz(peers)) {
-          input[offsets.input + selected * layout.input_stride[axis]] =
-              source[offsets.source + column * layout.source_stride[axis]];
-        }
-      }
-      __syncwarp();
+  __host__ __device__ Word operator()(int64_t position) const {
+    auto linear = sorted_positions ? sorted_positions[position] : position;
+    int64_t offset = 0;
+    for (int dim = rank - 1; dim >= 0; --dim) {
+      if (shape[dim] == 1) continue;
+      offset += (linear % shape[dim]) * stride[dim];
+      linear /= shape[dim];
     }
-#else
-    if (lane == 0) {
-      for (int64_t column = 0; column < width; ++column) {
-        const auto selected = int64_t(index[offsets.index + column * layout.index_stride[axis]]);
-        CUDA_KERNEL_ASSERT(selected >= 0 && selected < layout.axis_size);
-        input[offsets.input + selected * layout.input_stride[axis]] =
-            source[offsets.source + column * layout.source_stride[axis]];
-      }
-    }
-#endif
+    return data[offset];
   }
-}
+};
 
-int Blocks(int64_t count, int work_per_block) {
-  return static_cast<int>(std::min<int64_t>(65535, (count - 1) / work_per_block + 1));
+struct LastScatterWrite {
+  const int64_t* offsets;
+  int64_t count;
+
+  __host__ __device__ bool operator()(int64_t i) const {
+    return i == count - 1 || offsets[i] != offsets[i + 1];
+  }
+};
+
+void CheckCuda(cudaError_t status, const char* operation) {
+  TORCH_CHECK(status == cudaSuccess, operation, ": ", cudaGetErrorString(status));
 }
 
 void CheckTensor(const at::Tensor& tensor, c10::Device device, const char* op) {
@@ -128,19 +101,18 @@ void CheckTensor(const at::Tensor& tensor, c10::Device device, const char* op) {
               op, "(): expected non-quantized strided tensors on the same FlagOS device");
 }
 
-IndexLayout MakeLayout(const at::Tensor& input, int64_t axis, const at::Tensor& index,
-                       const at::Tensor* source = nullptr) {
+IndexLayout MakeLayout(const at::Tensor& input, int64_t axis, const at::Tensor& index) {
   const auto rank = std::max<int64_t>(1, input.dim());
   TORCH_CHECK(rank <= kMaxRank, "NVIDIA indexing supports up to ", kMaxRank, " dimensions");
   IndexLayout layout{};
   layout.rank = static_cast<int>(rank);
   layout.axis = static_cast<int>(axis);
   layout.axis_size = input.dim() ? input.size(axis) : 1;
+  TORCH_CHECK_INDEX(layout.axis_size > 0, "NVIDIA indexing cannot select from an empty dimension");
   for (int dim = 0; dim < layout.rank; ++dim) {
     layout.shape[dim] = index.dim() ? index.size(dim) : 1;
     layout.input_stride[dim] = input.dim() ? input.stride(dim) : 0;
     layout.index_stride[dim] = index.dim() ? index.stride(dim) : 0;
-    if (source && source->dim()) layout.source_stride[dim] = source->stride(dim);
   }
   return layout;
 }
@@ -162,8 +134,37 @@ void DispatchCopy(const at::Tensor& input, const at::Tensor& index, Function lau
     case 16: dispatch_index(static_cast<Word16*>(nullptr)); break;
     default: TORCH_CHECK(false, "Unsupported NVIDIA indexing element size");
   }
-  const auto status = cudaGetLastError();
-  TORCH_CHECK(status == cudaSuccess, "NVIDIA indexing launch failed: ", cudaGetErrorString(status));
+  CheckCuda(cudaGetLastError(), "NVIDIA indexing");
+}
+
+struct SortedOffsets {
+  at::Tensor offsets;
+  at::Tensor positions;
+};
+
+template <typename Index>
+SortedOffsets SortScatterOffsets(int64_t begin, int count, const at::TensorOptions& options,
+                                 IndexedOffset<Index> offset, cudaStream_t stream) {
+  auto keys = at::empty({count}, options.dtype(at::kLong));
+  auto positions = at::empty_like(keys);
+  SortedOffsets sorted{at::empty_like(keys), at::empty_like(positions)};
+  const auto policy = thrust::cuda::par_nosync.on(stream);
+  const auto first = thrust::make_counting_iterator(begin);
+  thrust::transform(policy, first, first + count, keys.data_ptr<int64_t>(), offset);
+  thrust::sequence(policy, positions.data_ptr<int64_t>(), positions.data_ptr<int64_t>() + count, begin);
+
+  size_t workspace_bytes = 0;
+  const auto sort = [&](void* workspace) {
+    CheckCuda(cub::DeviceRadixSort::SortPairs(
+                  workspace, workspace_bytes, keys.const_data_ptr<int64_t>(),
+                  sorted.offsets.data_ptr<int64_t>(), positions.const_data_ptr<int64_t>(),
+                  sorted.positions.data_ptr<int64_t>(), count, 0, 64, stream),
+              "CUB scatter offset sort");
+  };
+  sort(nullptr);
+  auto workspace = at::empty({static_cast<int64_t>(workspace_bytes)}, options.dtype(at::kByte));
+  sort(workspace.mutable_data_ptr());
+  return sorted;
 }
 
 int64_t CheckScatter(const at::Tensor& input, int64_t dim, const at::Tensor& index,
@@ -180,20 +181,38 @@ int64_t CheckScatter(const at::Tensor& input, int64_t dim, const at::Tensor& ind
 void ScatterChecked(at::Tensor& input, int64_t axis, const at::Tensor& index,
                     const at::Tensor& source) {
   if (!index.numel()) return;
-  const auto layout = MakeLayout(input, axis, index, &source);
-  const auto width = layout.shape[axis];
-  const auto rows = index.numel() / width;
+  const auto layout = MakeLayout(input, axis, index);
+  const auto count = index.numel();
   const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+  const auto policy = thrust::cuda::par_nosync.on(stream);
+  const auto first = thrust::make_counting_iterator(int64_t{0});
   DispatchCopy(input, index, [&](auto word, const auto* indices) {
     using Word = std::remove_pointer_t<decltype(word)>;
+    using Index = std::remove_cv_t<std::remove_pointer_t<decltype(indices)>>;
     auto* out = static_cast<Word*>(input.mutable_data_ptr());
-    const auto* src = static_cast<const Word*>(source.const_data_ptr());
-    if (width == 1) {
-      ScatterSingle<<<Blocks(rows, kThreads), kThreads, 0, stream>>>(
-          out, indices, src, rows, layout);
+    SourceAt<Word> read{static_cast<const Word*>(source.const_data_ptr()), nullptr, layout.rank};
+    for (int dim = 0; dim < layout.rank; ++dim) {
+      read.shape[dim] = layout.shape[dim];
+      read.stride[dim] = source.dim() ? source.stride(dim) : 0;
+    }
+    const IndexedOffset<Index> offset{indices, layout};
+    if (layout.shape[axis] == 1) {
+      // Separate slices address distinct destinations without sorting.
+      const auto src = thrust::make_transform_iterator(first, read);
+      const auto dst = thrust::make_transform_iterator(first, offset);
+      thrust::scatter(policy, src, src + count, dst, out);
     } else {
-      ScatterMultiple<<<Blocks(rows, kThreads / kWarpSize), kThreads, 0, stream>>>(
-          out, indices, src, rows, layout);
+      // Bound the workspace by sorting chunks. The stable sort preserves the
+      // order within each chunk, and the stream preserves it across chunks.
+      for (int64_t begin = 0; begin < count;) {
+        const auto size = static_cast<int>(std::min(count - begin, kScatterChunkSize));
+        const SortedOffsets sorted = SortScatterOffsets(begin, size, input.options(), offset, stream);
+        const auto* dst = sorted.offsets.const_data_ptr<int64_t>();
+        read.sorted_positions = sorted.positions.const_data_ptr<int64_t>();
+        const auto src = thrust::make_transform_iterator(first, read);
+        thrust::scatter_if(policy, src, src + size, dst, first, out, LastScatterWrite{dst, size});
+        begin += size;
+      }
     }
   });
 }
@@ -212,11 +231,15 @@ at::Tensor Gather(const at::Tensor& input, int64_t dim, const at::Tensor& index,
   const auto layout = MakeLayout(input, axis, index);
   auto output = at::empty(index.sizes(), input.options());
   const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+  const auto policy = thrust::cuda::par_nosync.on(stream);
+  const auto first = thrust::make_counting_iterator(int64_t{0});
   DispatchCopy(input, index, [&](auto word, const auto* indices) {
     using Word = std::remove_pointer_t<decltype(word)>;
-    GatherKernel<<<Blocks(index.numel(), kThreads), kThreads, 0, stream>>>(
-        static_cast<Word*>(output.mutable_data_ptr()),
-        static_cast<const Word*>(input.const_data_ptr()), indices, index.numel(), layout);
+    using Index = std::remove_cv_t<std::remove_pointer_t<decltype(indices)>>;
+    const auto gather_indices = thrust::make_transform_iterator(first, IndexedOffset<Index>{indices, layout});
+    thrust::gather(policy, gather_indices, gather_indices + index.numel(),
+                   static_cast<const Word*>(input.const_data_ptr()),
+                   static_cast<Word*>(output.mutable_data_ptr()));
   });
   return output;
 }
