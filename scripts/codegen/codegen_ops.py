@@ -1978,6 +1978,17 @@ def gen_flaggems_python_kernel(
         layout_names.update(
             input="input_rows", grad_out="grad_rows", normalized_shape="row_shape"
         )
+    if op == "min":
+        # The Kunlunxin full reduction copies its input into a flat work buffer.
+        layout_prelude += (
+            "#if defined(USE_KUNLUNXIN)\n"
+            "  const auto& reduction_input = self.dim() > 1 && self.numel() != 0\n"
+            "      ? self.reshape({-1}) : self;\n"
+            "#else\n"
+            "  const auto& reduction_input = self;\n"
+            "#endif\n"
+        )
+        layout_names["self"] = "reduction_input"
     if op == "slice_backward":
         # The published kernel uses linear source offsets, including when
         # CatBackward provides a gradient view with gaps between rows.
@@ -2816,6 +2827,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         *((op, "functional_pure", set()) for op in FLAGGEMS_HCU_METADATA_ADAPTERS),
         ("argmin", "functional_pure", set()),
         ("max.dim", "tuple_return", set()),
+        ("min", "functional_pure", set()),
         ("min.dim", "tuple_return", set()),
     ):
         func = funcs[op]
@@ -2840,6 +2852,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "constant_pad_nd": "constant_pad_nd",
                 "convolution_overrideable": "convolution_overrideable",
                 "mean.dim": "mean_dim",
+                "min": "min",
                 "linalg_vector_norm": "vector_norm",
                 "mm.out": "mm_out",
                 "scatter_add": "scatter_add",
