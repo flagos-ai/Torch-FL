@@ -210,7 +210,7 @@ def compose(manifest, config, platform, known, profile="pr"):
         validate_profile(profile)
     except ValueError as error:
         raise ManifestError(str(error)) from error
-    steps, _ids, _assigned = validate_manifest(manifest, known)
+    steps, _ids, assigned = validate_manifest(manifest, known)
     if platform not in known:
         raise ManifestError(
             f"unknown platform {platform!r}; known platforms are {', '.join(known)}"
@@ -219,6 +219,16 @@ def compose(manifest, config, platform, known, profile="pr"):
         raise ManifestError("the platform config must be a mapping")
 
     display_name = _require_string(config.get("display_name"), "display_name")
+    group_timeouts = config.get("integration_group_timeouts", {})
+    if not isinstance(group_timeouts, dict):
+        raise ManifestError("integration_group_timeouts must be a mapping")
+    for group_id, seconds in group_timeouts.items():
+        if platform not in assigned.get(group_id, ()):
+            raise ManifestError(
+                f"unknown integration group {group_id!r} for {platform}"
+            )
+        if type(seconds) is not int or not 1 <= seconds <= 43200:
+            raise ManifestError(f"timeout for {group_id!r} must be 1 to 43200 seconds")
 
     consumed_from_config: set[str] = set()
     declared_from_config = {
@@ -234,6 +244,8 @@ def compose(manifest, config, platform, known, profile="pr"):
         if platform not in _entry_platforms(entry, known):
             continue
         environment = _environment(entry, f"step {entry['id']}.environment")
+        if entry["id"] in group_timeouts:
+            environment["FLAGCICD_CASE_TIMEOUT"] = str(group_timeouts[entry["id"]])
         for key, variable in (entry.get("environment_from_config") or {}).items():
             block = config.get(key)
             if not block:

@@ -78,6 +78,11 @@ Hardware identity is retained with the test artifacts for diagnosis. An unknown
 SDK label alone does not reject functional tests. The existing platform
 preflight still checks the actual device and runtime requirements.
 
+Kunlunxin gives the portable top-level group five minutes to complete. Its
+hardware record maps exposed XPU device nodes to their PCI addresses. On a
+test failure, the report also records matching XPU kernel faults logged during
+the job when the kernel log is available.
+
 CUDA functional CI keeps FlagCX communication optional through `cuda-comm`.
 It does not run a global `pip check` or claim collective-communication support.
 Other platforms retain their existing dependency setup.
