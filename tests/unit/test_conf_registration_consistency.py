@@ -687,6 +687,8 @@ def test_conf_route_counts_are_stable():
     """Snapshot of the route counts per conf.  A change here means an op
     moved between routes: update this test deliberately, not silently.
     """
+    # The generated aminmax.out adapter moved one route from none to flaggems
+    # on each enabled lane.
     expected = {
         # mm and mm.out moved from the aclnn route to flaggems; see
         # NATIVE_TRITON_GAPS in scripts/codegen/gen_vendor_confs.py.
@@ -697,7 +699,7 @@ def test_conf_route_counts_are_stable():
         # Complex storage, spectral decomposition, seeded sampling and shift
         # aliases now have measured Ascend implementations. Five aliases extend
         # the global op universe and remain none on unrelated vendor builds.
-        "ascend": {"ascend": 205, "flaggems": 217, "none": 1621},
+        "ascend": {"ascend": 205, "flaggems": 218, "none": 1620},
         # The BPU is native: 34 ops route to the generated kernel layer, the
         # rest to `none`. Those kernels submit .hbm artifacts from
         # FLAGOS_BPU_OPLIB; without it each takes its own CPU round-trip, which
@@ -717,13 +719,13 @@ def test_conf_route_counts_are_stable():
         # instead of cpu_fallback. Both effects apply: 549/1485.
         #
         # SDPA names the NVIDIA SDK route registered by sdp_choice_stub.cc.
-        "nvidia": {"flaggems": 560, "none": 1474, "nvidia": 1},
+        "nvidia": {"flaggems": 561, "none": 1473, "nvidia": 1},
         # dcu/metax/ppu are CUDA-ABI platforms with no vendor kernel of their
         # own on this tree, and a default conf never routes boxing (AGENTS.md,
         # "Day-0 boxing confs"): what FlagGems does not cover -- including each
         # platform's measured triton gaps -- is `none` (cpu_fallback). The
         # boxing routes live in backends_<platform>_boxing.conf.
-        "hygon": {"none": 1574, "flaggems": 469},
+        "hygon": {"none": 1573, "flaggems": 470},
         # embedding and embedding.out gained a native topsaten kernel and now
         # route to gcu instead of falling through to none; see
         # NATIVE_TRITON_GAPS in scripts/codegen/gen_vendor_confs.py.
@@ -758,7 +760,7 @@ def test_conf_route_counts_are_stable():
         # the three this lane itself rejected on the first attempt, and they are
         # why the screen was tightened.  See KUNLUNXIN_FLAGGEMS_MEASURED.
         # The native SDK serves six additional eager foreach overloads.
-        "kunlunxin": {"none": 1702, "kunlunxin": 82, "flaggems": 259},
+        "kunlunxin": {"none": 1701, "kunlunxin": 82, "flaggems": 260},
         # metax: _softmax/embedding moved off flaggems_cpp to flaggems (#501).
         # 8 ops moved flaggems -> boxing (594 -> 586 / 1433 -> 1441) because
         # route_boxing now consults codegen_ops.py's FlagGems holds. These were
@@ -781,10 +783,10 @@ def test_conf_route_counts_are_stable():
         # matrix claim needs the key registered, and a default conf may not route
         # boxing. The day-0 variant keeps `boxing`. Measured on a C550; see
         # METAX_FLAGGEMS_MEASURED in gen_vendor_confs.py.
-        "metax": {"flaggems": 588, "none": 1441, "flaggems_cpp": 14},
+        "metax": {"flaggems": 589, "none": 1440, "flaggems_cpp": 14},
         # muDNN supplies the eager class-index loss and in-place scalar mul.
-        "mthreads": {"none": 1517, "flaggems": 468, "mthreads": 58},
-        "thead": {"none": 1447, "flaggems": 596},
+        "mthreads": {"none": 1516, "flaggems": 469, "mthreads": 58},
+        "thead": {"none": 1446, "flaggems": 597},
         # Iluvatar adds a native, non-boxing vendor slot on top of FlagGems
         # (scripts/codegen/codegen_iluvatar.py). Its counts are DERIVED, not
         # pinned: the native cohort is a moving measurement -- the first landing
