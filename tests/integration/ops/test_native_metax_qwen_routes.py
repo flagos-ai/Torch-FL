@@ -26,6 +26,16 @@ def native_contract():
     assert flag_gems.runtime.device.name == "flagos"
 
 
+@pytest.fixture
+def strict_routes():
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        yield
+    finally:
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+
+
 @pytest.mark.parametrize("operation", ["add", "mul", "mean", "cat", "slice", "mul_"])
 @torch.no_grad()
 def test_qwen_native_route_matches_cpu(operation):
@@ -142,7 +152,7 @@ def test_native_rope_outer_product_honors_the_callers_tf32_context(allow_tf32):
 
 
 @torch.no_grad()
-def test_missing_numerical_route_still_rejects_cpu_fallback():
+def test_missing_numerical_route_still_rejects_cpu_fallback(strict_routes):
     value = torch.ones(4, device="flagos:0")
     with pytest.raises(
         RuntimeError, match="native FlagGems hosts do not permit CPU fallback"
@@ -151,7 +161,7 @@ def test_missing_numerical_route_still_rejects_cpu_fallback():
 
 
 @torch.no_grad()
-def test_float64_matmul_rejects_the_explicit_cpu_escape():
+def test_float64_matmul_rejects_the_explicit_cpu_escape(strict_routes):
     value = torch.ones(2, 2, dtype=torch.float64).to("flagos:0")
     with pytest.raises(
         RuntimeError, match="CPU fallback: aten::mm .*host matmul escape"
@@ -177,7 +187,7 @@ def test_strided_device_copy_stays_on_the_published_gpu_source(cast):
 
 
 @torch.no_grad()
-def test_unsupported_device_copy_rejects_its_explicit_cpu_escape():
+def test_unsupported_device_copy_rejects_its_explicit_cpu_escape(strict_routes):
     source = torch.tensor([1 + 2j, 3 + 4j], dtype=torch.complex64).to("flagos:0")
     output = torch.empty(2, dtype=torch.float32, device="flagos:0")
     with pytest.raises(RuntimeError, match="CPU fallback: device copy/cast"):
@@ -185,7 +195,7 @@ def test_unsupported_device_copy_rejects_its_explicit_cpu_escape():
 
 
 @torch.no_grad()
-def test_unsupported_device_gather_rejects_its_explicit_cpu_escape():
+def test_unsupported_device_gather_rejects_its_explicit_cpu_escape(strict_routes):
     source = torch.tensor([[1 + 2j, 3 + 4j], [5 + 6j, 7 + 8j]], dtype=torch.complex64)
     value = source.to("flagos:0").t()
     with pytest.raises(RuntimeError, match="CPU fallback: device contiguous/clone"):
