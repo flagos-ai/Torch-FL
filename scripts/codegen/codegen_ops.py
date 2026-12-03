@@ -1269,6 +1269,11 @@ def _flaggems_kwarg_cpp(kwargs):
     return "{" + ", ".join(parts) + "}"
 
 
+# These positional providers make their output contiguous and require it to
+# already have the padded shape. Keep their source ABI and adapt ATen's out.
+_FLAGGEMS_REFLECTION_OUT_DIMS = {"reflection_pad1d.out": 1, "reflection_pad2d.out": 2}
+
+
 def gen_flaggems_python_kernel(
     op,
     fn_type,
@@ -1876,6 +1881,33 @@ def gen_flaggems_python_kernel(
     # Normalize layouts before either the typed or boxed FlagGems call.
     native_names = passed_names[:]
     layout_prelude, layout_names = _dot_contract_prelude(op, args)
+    if category == "out_variant_gemsout" and op in _FLAGGEMS_REFLECTION_OUT_DIMS:
+        dims = _FLAGGEMS_REFLECTION_OUT_DIMS[op]
+        layout_prelude += (
+            f"  at::native::padding::check_valid_input<{dims}>(self, padding);\n"
+            '  TORCH_CHECK(out.device() == self.device(), "out must be on the same device as input");\n'
+            '  TORCH_CHECK(out.scalar_type() == self.scalar_type(), "out dtype must match input dtype");\n'
+            "  at::DimVector sizes(self.sizes().begin(), self.sizes().end());\n"
+            f"  for (int i = 0; i < {dims}; ++i) {{\n"
+            "    auto& size = sizes[sizes.size() - 1 - i];\n"
+            "    const auto left = padding[2 * i];\n"
+            "    const auto right = padding[2 * i + 1];\n"
+            '    TORCH_CHECK(left < size && right < size, "padding must be less than the input dimension");\n'
+            "    TORCH_CHECK(!c10::add_overflows(size, left, &size) &&\n"
+            "                !c10::add_overflows(size, right, &size) && size > 0,\n"
+            '                "invalid reflection padding output size");\n'
+            "  }\n"
+            "  if (self.numel() == 0) {\n"
+            "    at::native::resize_output(out, sizes);\n"
+            "    return out;\n"
+            "  }\n"
+            "  const bool matching_shape = out.sizes().equals(sizes);\n"
+            "  if (matching_shape) at::assert_no_internal_overlap(out);\n"
+            "  // Preserve the destination view and isolate reads when out aliases self.\n"
+            "  auto buffer = matching_shape && out.is_contiguous() && !out.is_alias_of(self)\n"
+            "      ? out : at::empty(sizes, self.options());\n"
+        )
+        layout_names["out"] = "buffer"
     if op == "slice_backward":
         # The published kernel uses linear source offsets, including when
         # CatBackward provides a gradient view with gaps between rows.
@@ -1993,11 +2025,19 @@ def gen_flaggems_python_kernel(
                 f"  return {out_name};"
             )
     elif category == "out_variant_gemsout":
-        # gems receives the out tensor(s) positionally and writes into them in
-        # place, then returns them; just discard the returned handle and return
-        # the aten out arg(s). (Only single-out ops reach here today.)
         out_name = [a.name for a in out_args][0]
-        body = f"  {gen_call};\n  return {out_name};"
+        if op in _FLAGGEMS_REFLECTION_OUT_DIMS:
+            body = (
+                f"  auto result = {gen_call};\n"
+                "  if (!result.is_same(out)) {\n"
+                "    UnboxToFlagos(result);\n"
+                "    at::native::resize_output(out, result.sizes());\n"
+                "    out.copy_(result);\n"
+                "  }\n"
+                "  return out;"
+            )
+        else:
+            body = f"  {gen_call};\n  return {out_name};"
     elif category == "out_variant_gemskwout":
         # gems declares the out tensor(s) as REQUIRED keyword-only params and
         # writes into them in place (see the kwout branch in
@@ -2609,12 +2649,17 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         if header not in refreshed:
             refreshed = refreshed.replace(include, include + "\n" + header, 1)
     for native_include in (
+        "#include <ATen/DimVector.h>",
+        "#include <ATen/MemoryOverlap.h>",
         "#include <ATen/ScalarOps.h>",
+        "#include <ATen/native/Padding.h>",
+        "#include <ATen/native/Resize.h>",
+        "#include <c10/util/safe_numerics.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
         "#include <ATen/ops/full_native.h>",
         "#include <ATen/ops/result_type.h>",
     ):
-        if native_include not in refreshed:
+        if native_include not in refreshed.split(_OUT_ADAPTER_MARKER, 1)[0]:
             refreshed = refreshed.replace(
                 '#include "ops.h"', '#include "ops.h"\n' + native_include, 1
             )
@@ -2652,6 +2697,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("_log_softmax_backward_data", "functional_pure", {"input_dtype"}),
         ("slice_backward", "functional_pure", set()),
         ("where.self", "functional_pure", set()),
+        *((op, "out_variant_gemsout", set()) for op in _FLAGGEMS_REFLECTION_OUT_DIMS),
         *((op, "functional_pure", set()) for op in FLAGGEMS_HCU_METADATA_ADAPTERS),
         ("argmin", "functional_pure", set()),
         ("max.dim", "tuple_return", set()),
@@ -2709,6 +2755,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "transpose.int": "transpose",
                 "unsqueeze": "unsqueeze",
                 "slice.Tensor": "slice",
+                **{op: op.replace(".", "_") for op in _FLAGGEMS_REFLECTION_OUT_DIMS},
                 **FLAGGEMS_REDUCTION_ADAPTERS,
             }[op]
         )
