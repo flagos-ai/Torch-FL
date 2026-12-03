@@ -42,11 +42,11 @@
 #include "backends/soft_lowp/ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_FLAGGEMS_PYTHON)
 #include <ATen/MemoryOverlap.h>
-#include <ATen/NamedTensorUtils.h>
 #include <ATen/native/IndexingUtils.h>
 #include <ATen/native/Resize.h>
 #include <ATen/native/UpSample.h>
 #include "backends/flagos/python_op_caller.h"
+#include "device_equal.h"
 #endif
 // TsingMicro's RNG kernels are claimed directly below rather than through a
 // generated list, so their declarations have to be visible here.
@@ -94,6 +94,7 @@
 // at dlopen, so an unguarded reference here builds a CUDA wheel that dies on
 // `import torch_fl` with "undefined symbol: ...MatmulKernelAscend...".
 #if defined(USE_ASCEND)
+#include "backends/ascend/generated/ascend_register.inc"
 namespace at::native::flagos {
   at::Tensor MatmulKernelAscend(const at::Tensor& self, const at::Tensor& other);
   std::tuple<at::Tensor, at::Tensor> MatmulBackwardKernelAscend(
@@ -336,20 +337,6 @@ void WrapperRecordStream(at::Tensor& self, at::Stream s) {
 }
 
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_FLAGGEMS_PYTHON)
-bool WrapperEqual(const at::Tensor& self, const at::Tensor& other) {
-  if (!at::namedinference::are_names_equal(self.unsafeGetTensorImpl(),
-                                         other.unsafeGetTensorImpl())) {
-    return false;
-  }
-  TORCH_CHECK(self.device() == other.device(),
-              "Cannot compare tensors on different devices: ", self.device(),
-              " and ", other.device());
-  if (!self.sizes().equals(other.sizes())) return false;
-  if (self.numel() == 0) return true;
-  at::NoNamesGuard guard;
-  return at::eq(self, other).all().item<bool>();
-}
-
 at::Tensor& DeviceProdDimOut(const at::Tensor& self, int64_t dim, bool keepdim,
                             std::optional<at::ScalarType> dtype, at::Tensor& out) {
   TORCH_CHECK(self.device() == out.device(),
@@ -1145,7 +1132,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 #endif
 #if defined(FLAGOS_ACCEL_CUDA)
   m.impl("_upsample_nearest_exact2d.out", DeviceUpsampleNearestExact2dOut);
-  m.impl("equal", WrapperEqual);
+  m.impl("equal", at::native::flagos::DeviceTensorEqual);
   m.impl("index.Tensor_out", DeviceAdvancedIndexOut);
 #if defined(FLAGOS_FLAGGEMS_PYTHON)
   m.impl("index_copy.out", DeviceIndexCopyOut);

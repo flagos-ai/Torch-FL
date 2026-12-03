@@ -13,6 +13,7 @@
 #include <ATen/MemoryOverlap.h>
 #include <array>
 #include <ATen/WrapDimUtils.h>
+#include <ATen/native/CPUFallback.h>
 #include <ATen/native/ReduceOpsUtils.h>
 #include <ATen/native/Resize.h>
 #include <ATen/native/ScatterGatherChecks.h>
@@ -71,6 +72,8 @@
 #include "../op_preparation.h"
 #include "../op_api_common.h"
 #include "../dtype_support.h"
+#include "../../../device_equal.h"
+#include "../../../fallback.h"
 #include "../../../foreach_utils.h"
 #include "runtime/generator.h"
 
@@ -2805,6 +2808,17 @@ at::Tensor EqTensorKernelAscend(const at::Tensor& self, const at::Tensor& other)
 }
 
 REGISTER_IMPL_TO_DISPATCHER(EqTensorFn, eq_tensor_dispatcher, Backend::kAscend, EqTensorKernelAscend)
+
+bool EqualKernelAscend(const at::Tensor& self, const at::Tensor& other) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  if (GetBackendForOp("equal") == Backend::kNone) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::equal>::call(self, other);
+  }
+  return DeviceTensorEqual(self, other);
+}
 
 at::Tensor NeTensorKernelAscend(const at::Tensor& self, const at::Tensor& other) {
   // Issue #326: make the primary tensor's device current, so the
@@ -9016,5 +9030,40 @@ void PrivAmpForeachNonFiniteCheckAndUnscaleOutKernelAscend(at::TensorList self, 
 }
 
 REGISTER_IMPL_TO_DISPATCHER(PrivAmpForeachNonFiniteCheckAndUnscaleOutFn, priv_amp_foreach_non_finite_check_and_unscale_out_dispatcher, Backend::kAscend, PrivAmpForeachNonFiniteCheckAndUnscaleOutKernelAscend)
+
+at::Tensor& PrivAmpUpdateScaleInplaceKernelAscend(at::Tensor& self, at::Tensor& growth_tracker,
+    const at::Tensor& found_inf, double growth_factor, double backoff_factor,
+    int64_t growth_interval) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  if (GetBackendForOp("_amp_update_scale_") == Backend::kNone) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::_amp_update_scale_>::call(
+        self, growth_tracker, found_inf, growth_factor, backoff_factor, growth_interval);
+  }
+  TORCH_CHECK(self.device() == growth_tracker.device() && self.device() == found_inf.device(),
+              "_amp_update_scale_: tensors must be on the same device");
+  TORCH_CHECK(self.numel() == 1 && growth_tracker.numel() == 1 && found_inf.numel() == 1,
+              "_amp_update_scale_: tensors must each have one element");
+  TORCH_CHECK(self.scalar_type() == at::kFloat && found_inf.scalar_type() == at::kFloat &&
+                  growth_tracker.scalar_type() == at::kInt,
+              "_amp_update_scale_: scale and found_inf must be float and growth_tracker int");
+
+  auto scale = self.reshape({});
+  auto tracker = growth_tracker.reshape({});
+  const auto overflow = found_inf.reshape({}).ne(0);
+  const auto count = tracker + 1;
+  const auto grow = count.eq(growth_interval);
+  // Match ATen's double factor multiplication and float overflow check.
+  const auto wide_scale = scale.to(at::kDouble);
+  const auto candidate = (wide_scale * growth_factor).to(at::kFloat);
+  const auto backed_off = (wide_scale * backoff_factor).to(at::kFloat);
+  const auto updated = at::where(grow & candidate.isfinite(), candidate, scale);
+  const auto updated_tracker = at::where(overflow | grow, at::zeros_like(count), count);
+  scale.copy_(at::where(overflow, backed_off, updated));
+  tracker.copy_(updated_tracker);
+  return self;
+}
 
 } // namespace at::native::flagos

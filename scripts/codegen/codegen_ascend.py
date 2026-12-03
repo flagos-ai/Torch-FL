@@ -215,6 +215,7 @@ OPS = {
     "bitwise_xor.Scalar": ("binary_scalar", "BitwiseXorScalar"),
     # ---- binary_cmp: bool out ----
     "eq.Tensor": ("binary_cmp", "EqTensor"),
+    "equal": ("device_equal", None),
     "ne.Tensor": ("binary_cmp", "NeTensor"),
     "gt.Tensor": ("binary_cmp", "GtTensor"),
     "lt.Tensor": ("binary_cmp", "LtTensor"),
@@ -607,6 +608,7 @@ OPS = {
     # while preserving the in-place mutation contract.
     "_amp_foreach_non_finite_check_and_unscale_": ("amp_unscale", None),
     "_amp_foreach_non_finite_check_and_unscale.out": ("amp_unscale_out", None),
+    "_amp_update_scale_": ("amp_update_scale", None),
 }
 
 # Ops with a handwritten kAscend kernel — never regenerate (double-register).
@@ -616,6 +618,9 @@ SKIP = {
     # multi-version probing (aclnnLe / aclnnLeTensor / aclnnLessEqual).
     "le.Tensor",
 }
+
+# These schemas have no shared dispatcher. Keep their registrations on Ascend.
+DIRECT_KERNELS = frozenset({"equal", "_amp_update_scale_"})
 
 # ATen's Python operator aliases have no generated dispatcher of their own.
 # Their schemas match the canonical operators, so reuse those wrappers.
@@ -802,6 +807,48 @@ void {kernel}(at::TensorList self, at::Tensor& found_inf, const at::Tensor& inv_
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
+"""
+
+T_AMP_UPDATE_SCALE = """\
+at::Tensor& {kernel}(at::Tensor& self, at::Tensor& growth_tracker,
+    const at::Tensor& found_inf, double growth_factor, double backoff_factor,
+    int64_t growth_interval) {{
+  if (GetBackendForOp("_amp_update_scale_") == Backend::kNone) {{
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::_amp_update_scale_>::call(
+        self, growth_tracker, found_inf, growth_factor, backoff_factor, growth_interval);
+  }}
+  TORCH_CHECK(self.device() == growth_tracker.device() && self.device() == found_inf.device(),
+              "_amp_update_scale_: tensors must be on the same device");
+  TORCH_CHECK(self.numel() == 1 && growth_tracker.numel() == 1 && found_inf.numel() == 1,
+              "_amp_update_scale_: tensors must each have one element");
+  TORCH_CHECK(self.scalar_type() == at::kFloat && found_inf.scalar_type() == at::kFloat &&
+                  growth_tracker.scalar_type() == at::kInt,
+              "_amp_update_scale_: scale and found_inf must be float and growth_tracker int");
+
+  auto scale = self.reshape({{}});
+  auto tracker = growth_tracker.reshape({{}});
+  const auto overflow = found_inf.reshape({{}}).ne(0);
+  const auto count = tracker + 1;
+  const auto grow = count.eq(growth_interval);
+  // Match ATen's double factor multiplication and float overflow check.
+  const auto wide_scale = scale.to(at::kDouble);
+  const auto candidate = (wide_scale * growth_factor).to(at::kFloat);
+  const auto backed_off = (wide_scale * backoff_factor).to(at::kFloat);
+  const auto updated = at::where(grow & candidate.isfinite(), candidate, scale);
+  const auto updated_tracker = at::where(overflow | grow, at::zeros_like(count), count);
+  scale.copy_(at::where(overflow, backed_off, updated));
+  tracker.copy_(updated_tracker);
+  return self;
+}}
+"""
+
+T_DEVICE_EQUAL = """\
+bool {kernel}(const at::Tensor& self, const at::Tensor& other) {{
+  if (GetBackendForOp("equal") == Backend::kNone) {{
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::equal>::call(self, other);
+  }}
+  return DeviceTensorEqual(self, other);
+}}
 """
 
 T_BINARY = (
@@ -4996,6 +5043,7 @@ CATEGORIES = {
     "binary": T_BINARY,
     "binary_alpha": T_BINARY_ALPHA,
     "binary_cmp": T_BINARY_CMP,
+    "device_equal": T_DEVICE_EQUAL,
     "binary_scalar_alpha": T_BINARY_SCALAR_ALPHA,
     "binary_scalar_cmp": T_BINARY_SCALAR_CMP,
     "reduce_dims": T_REDUCE_DIMS,
@@ -5131,6 +5179,7 @@ CATEGORIES = {
     "new_ones": T_NEW_ONES,
     "amp_unscale": T_AMP_UNSCALE,
     "amp_unscale_out": T_AMP_UNSCALE_OUT,
+    "amp_update_scale": T_AMP_UPDATE_SCALE,
     "foreach_inplace_add_list": T_FOREACH_INPLACE_ADD_LIST,
 }
 
@@ -5171,8 +5220,10 @@ NO_ACLNN_CATEGORIES = {
     "full",
     "full_like",
     "new_ones",
+    "device_equal",
     "amp_unscale",
     "amp_unscale_out",
+    "amp_update_scale",
     "foreach_inplace_add_list",
 }
 
@@ -5207,6 +5258,7 @@ FILE_HEADER = """\
 #include <ATen/MemoryOverlap.h>
 #include <array>
 #include <ATen/WrapDimUtils.h>
+#include <ATen/native/CPUFallback.h>
 #include <ATen/native/ReduceOpsUtils.h>
 #include <ATen/native/Resize.h>
 #include <ATen/native/ScatterGatherChecks.h>
@@ -5265,6 +5317,8 @@ FILE_HEADER = """\
 #include "../op_preparation.h"
 #include "../op_api_common.h"
 #include "../dtype_support.h"
+#include "../../../device_equal.h"
+#include "../../../fallback.h"
 #include "../../../foreach_utils.h"
 #include "runtime/generator.h"
 
@@ -5468,7 +5522,7 @@ def _handwritten_dispatchers() -> set:
     return found
 
 
-def emit_register_inc(covered: list) -> int:
+def emit_register_inc(covered: list, direct: dict[str, tuple[str, str]]) -> int:
     """Write the m.impl() subset naming exactly Ascend's kernel coverage set.
 
     Ascend used to include the full generated/register.inc, claiming all ~2000
@@ -5516,6 +5570,9 @@ def emit_register_inc(covered: list) -> int:
             wrappers[alias] = wrappers[canonical]
             ops.add(alias)
 
+    for op, (kernel, _) in direct.items():
+        wrappers[op] = f"at::native::flagos::{kernel}"
+
     lines = [
         "// Copyright (c) 2026, BAAI. All rights reserved.",
         "//",
@@ -5530,9 +5587,15 @@ def emit_register_inc(covered: list) -> int:
         "// reaches the cpu_fallback. So this file is exactly the Ascend coverage",
         "// set, and `none` in backends_ascend.conf is honest.",
         "",
+        "#ifdef FLAGOS_GEN_IMPLS",
     ]
     for op in sorted(ops):
         lines.append(f'  m.impl("{op}", {wrappers[op]});')
+    if direct:
+        lines.extend(["#else", "namespace at::native::flagos {"])
+        lines.extend(declaration for _, declaration in direct.values())
+        lines.append("} // namespace at::native::flagos")
+    lines.append("#endif  // FLAGOS_GEN_IMPLS")
     OUT_INC.parent.mkdir(parents=True, exist_ok=True)
     OUT_INC.write_text("\n".join(lines) + "\n")
     return len(ops)
@@ -5563,6 +5626,7 @@ def main():
     skipped = []  # (op, reason)
     cached_ops = []  # ops emitted with the cached template
     scalar_fastpath_ops = []  # ops that got the CPU-scalar diversion
+    direct = {}
 
     for op, (cat, override) in OPS.items():
         if args.category != "all" and cat != args.category:
@@ -5605,6 +5669,10 @@ def main():
                         scalar_fastpath_ops.append(op)
                 fmt["scalar_fastpath"] = sf
         body = inject_shift_bounds(template.format(**fmt), op)
+        if op in DIRECT_KERNELS:
+            start = _kernel_def(kernel).search(body).start()
+            end = body.index("{", start)
+            direct[op] = (kernel, body[start:end].rstrip() + ";")
         lowering = foreach_branch(op) + complex_branch(op)
         if lowering:
             signature = _kernel_def(kernel).search(body)
@@ -5643,7 +5711,7 @@ def main():
         print(f"       - {op} skipped ({why})")
 
     if not args.no_conf and covered:
-        n = emit_register_inc(covered)
+        n = emit_register_inc(covered, direct)
         if n:
             print(f"[inc] {OUT_INC.relative_to(REPO)}  ({n} registered ops)")
         # backends_ascend.conf is NOT written here. It is generated in full by

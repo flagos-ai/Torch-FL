@@ -11,6 +11,7 @@
 // reaches the cpu_fallback. So this file is exactly the Ascend coverage
 // set, and `none` in backends_ascend.conf is honest.
 
+#ifdef FLAGOS_GEN_IMPLS
   m.impl("__lshift__.Scalar", WrapperBitwiseLeftShiftTensorScalar);
   m.impl("__lshift__.Tensor", WrapperBitwiseLeftShiftTensor);
   m.impl("__rshift__.Scalar", WrapperBitwiseRightShiftTensorScalar);
@@ -19,6 +20,7 @@
   m.impl("_adaptive_avg_pool2d_backward", WrapperPrivAdaptiveAvgPool2dBackward);
   m.impl("_amp_foreach_non_finite_check_and_unscale.out", WrapperPrivAmpForeachNonFiniteCheckAndUnscaleOut);
   m.impl("_amp_foreach_non_finite_check_and_unscale_", WrapperPrivAmpForeachNonFiniteCheckAndUnscaleInplace);
+  m.impl("_amp_update_scale_", at::native::flagos::PrivAmpUpdateScaleInplaceKernelAscend);
   m.impl("_chunk_cat", WrapperPrivChunkCat);
   m.impl("_chunk_cat.out", WrapperPrivChunkCatOut);
   m.impl("_conj", WrapperPrivConj);
@@ -174,6 +176,7 @@
   m.impl("eq.Tensor", WrapperEqTensor);
   m.impl("eq_.Scalar", WrapperEqInplaceScalar);
   m.impl("eq_.Tensor", WrapperEqInplaceTensor);
+  m.impl("equal", at::native::flagos::EqualKernelAscend);
   m.impl("erf", WrapperErf);
   m.impl("erf_", WrapperErfInplace);
   m.impl("erfc", WrapperErfc);
@@ -436,3 +439,11 @@
   m.impl("zero_", WrapperZeroInplace);
   m.impl("zeros", WrapperZeros);
   m.impl("zeros_like", WrapperZerosLike);
+#else
+namespace at::native::flagos {
+bool EqualKernelAscend(const at::Tensor& self, const at::Tensor& other);
+at::Tensor& PrivAmpUpdateScaleInplaceKernelAscend(at::Tensor& self, at::Tensor& growth_tracker,
+    const at::Tensor& found_inf, double growth_factor, double backoff_factor,
+    int64_t growth_interval);
+} // namespace at::native::flagos
+#endif  // FLAGOS_GEN_IMPLS
