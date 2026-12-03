@@ -127,3 +127,67 @@ def test_complex_views_reject_invalid_inputs():
         torch.view_as_real(real)
     with pytest.raises(RuntimeError, match="stride.*1"):
         torch.view_as_complex(real.as_strided((3, 2), (4, 2)))
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_round_preserves_layout_of_strided_inputs(dtype):
+    host = ((torch.arange(40) - 20) / 4).to(dtype)
+    device = host.to("flagos:0")
+    layouts = (
+        ((8, 5), (1, 8), 0),
+        ((4, 4), (8, 2), 1),
+        ((4, 4), (2, 8), 1),
+        ((1, 4, 1), (97, 1, 103), 1),
+        ((0, 4), (8, 2), 1),
+    )
+    for shape, stride, offset in layouts:
+        view = device.as_strided(shape, stride, offset)
+        reference = host.as_strided(shape, stride, offset).round()
+        actual = view.round()
+        assert actual is not view
+        assert actual.device == view.device
+        assert actual.stride() == reference.stride()
+        if actual.numel():
+            assert actual.data_ptr() != view.data_ptr()
+        torch.testing.assert_close(actual.cpu(), reference, rtol=0, atol=0)
+
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_round_inplace_preserves_unselected_storage():
+    host = (torch.arange(40, dtype=torch.float32) - 20) / 4
+    device = host.to("flagos:0")
+    view = device.as_strided((4, 4), (8, 2), 1)
+    reference = host.as_strided((4, 4), (8, 2), 1)
+
+    reference.round_()
+    assert view.round_() is view
+    assert view.device == device.device
+    assert view.stride() == reference.stride()
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_round_out_writes_only_to_the_destination_view():
+    host = (torch.arange(40, dtype=torch.float32) - 20) / 4
+    destination = torch.full((40,), 123.0)
+    device = host.to("flagos:0")
+    device_destination = destination.to(device.device)
+    out = device_destination.as_strided((4, 4), (2, 8), 1)
+    reference = destination.as_strided((4, 4), (2, 8), 1)
+
+    torch.round(host.as_strided((4, 4), (8, 2), 1), out=reference)
+    actual = torch.round(device.as_strided((4, 4), (8, 2), 1), out=out)
+    assert actual is out
+    assert actual.device == device.device
+    assert actual.stride() == reference.stride()
+    torch.testing.assert_close(device_destination.cpu(), destination, rtol=0, atol=0)
+
+    resized = torch.empty(0, dtype=device.dtype, device=device.device)
+    resized_reference = torch.empty(0, dtype=host.dtype)
+    torch.round(host.as_strided((4, 4), (2, 8), 1), out=resized_reference)
+    assert torch.round(device.as_strided((4, 4), (2, 8), 1), out=resized) is resized
+    assert resized.device == device.device
+    torch.testing.assert_close(resized.cpu(), resized_reference, rtol=0, atol=0)

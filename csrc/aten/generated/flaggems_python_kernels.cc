@@ -4,6 +4,12 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <c10/util/strides.h>
+#include <ATen/ops/empty_strided.h>
+#include <ATen/ops/empty.h>
+#include <ATen/TensorIterator.h>
+#include <ATen/NamedTensorUtils.h>
+#include <ATen/MemoryOverlap.h>
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 #include "native_host/backends/nvidia/linalg.h"
@@ -4206,24 +4212,79 @@ at::Tensor Rot90KernelPython(const at::Tensor & self, int64_t k, at::IntArrayRef
   return result;
 }
 
+// BEGIN GENERATED FLAGGEMS ROUND LAYOUT
+at::Tensor RoundView(const at::Tensor& self, at::IntArrayRef sizes, at::IntArrayRef strides) {
+  const at::NoNamesGuard guard;
+  return self.as_strided(sizes, strides);
+}
+
+// Published round hosts require contiguous input and use linear offsets.
+at::Tensor PackRoundInput(const at::Tensor& self, bool flatten_dense = true) {
+  if (self.layout() != at::kStrided || self.is_contiguous()) return self;
+  if (flatten_dense && self.is_non_overlapping_and_dense())
+    return RoundView(self, {self.numel()}, {1});
+  auto input = at::empty(self.sizes(), self.options());
+  at::native::flagos::_copy_from(self, input, false);
+  return input;
+}
+
+at::Tensor RestoreRoundLayout(const at::Tensor& self, at::Tensor result) {
+  if (self.layout() != at::kStrided) return result;
+  if (self.is_contiguous()) {
+    const auto strides = c10::contiguous_strides(self.sizes());
+    if (result.strides().equals(strides)) return result;
+    return RoundView(result, self.sizes(), strides);
+  }
+  // Ask the same unary iterator used by ATen round for the output strides.
+  const auto meta = at::empty_strided(self.sizes(), self.strides(), self.options().device(at::kMeta));
+  at::Tensor output_meta;
+  const auto iterator = at::TensorIterator::unary_op(output_meta, meta);
+  const auto strides = iterator.output().strides();
+  if (self.is_non_overlapping_and_dense()) return RoundView(result, self.sizes(), strides);
+  if (result.strides().equals(strides)) return result;
+  auto out = at::empty_strided(self.sizes(), strides, self.options());
+  at::native::flagos::_copy_from(result, out, false);
+  return out;
+}
+// END GENERATED FLAGGEMS ROUND LAYOUT
+
 static TypedSourceSlot RoundFnSource("aten::round", "flag_gems.round", "3af3fdd4e2d14c4792a124af0efc21a99d3ce5953eac9ef69284f64bef1c6ef4", "{\"abi\": \"3af3fdd4e2d14c4792a124af0efc21a99d3ce5953eac9ef69284f64bef1c6ef4\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.round\", \"op\": \"aten::round\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor RoundKernelPython(const at::Tensor & self) {
-  auto result = RoundFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.round", {self}); }, static_cast<const at::Tensor&>(self));
+  if (self.layout() == at::kStrided && self.numel() == 0 && !self.is_complex()) {
+    auto out = at::empty(self.sizes(), self.options());
+    at::namedinference::propagate_names(out, self);
+    return out;
+  }
+  const auto round_input = PackRoundInput(self);
+  auto result = RoundFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.round", {round_input}); }, static_cast<const at::Tensor&>(round_input));
   UnboxToFlagos(result);
-  return result;
+  auto out = RestoreRoundLayout(self, std::move(result));
+  at::namedinference::propagate_names(out, self);
+  return out;
 }
 
 static TypedSourceSlot RoundOutFnSource("aten::round.out", "flag_gems.round_out", "5a3f56f110b1d47e9af84aae0f37c85f03787af23b31ea3ad8b38ab19ab8c16c", "{\"abi\": \"5a3f56f110b1d47e9af84aae0f37c85f03787af23b31ea3ad8b38ab19ab8c16c\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.round_out\", \"op\": \"aten::round.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & RoundOutKernelPython(const at::Tensor & self, at::Tensor & out) {
-  auto result = RoundOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.round_out", {self}); }, static_cast<const at::Tensor&>(self));
-  out.copy_(result);
+  at::TensorIterator::unary_op(out, self);
+  if (self.numel() == 0 && !self.is_complex()) return out;
+  const bool flat = !self.is_contiguous() && self.is_non_overlapping_and_dense() &&
+                    self.strides().equals(out.strides());
+  const auto round_input = PackRoundInput(self, flat);
+  auto result = RoundOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.round_out", {round_input}); }, static_cast<const at::Tensor&>(round_input));
+  UnboxToFlagos(result);
+  const auto destination = flat ? RoundView(out, {out.numel()}, {1}) : out;
+  at::native::flagos::_copy_from(result, destination, false);
   return out;
 }
 
 static TypedSourceSlot RoundInplaceFnSource("aten::round_", "flag_gems.round_", "b28c7c4eeda4c2f0b317bb1855a6f9d3c8cd5d6e71c9f6752d8ba1d73cf9d989", "{\"abi\": \"b28c7c4eeda4c2f0b317bb1855a6f9d3c8cd5d6e71c9f6752d8ba1d73cf9d989\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.round_\", \"op\": \"aten::round_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & RoundInplaceKernelPython(at::Tensor & self) {
-  auto result = RoundInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.round_", {self}); }, static_cast<const at::Tensor&>(self));
-  self.copy_(result);
+  at::assert_no_internal_overlap(self);
+  const auto round_input = PackRoundInput(self);
+  auto result = RoundInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.round_", {round_input}); }, static_cast<const at::Tensor&>(round_input));
+  UnboxToFlagos(result);
+  if (!round_input.is_alias_of(self)) at::native::flagos::_copy_from(result, self, false);
+  else if (!result.is_same(round_input)) at::native::flagos::_copy_from(result, round_input, false);
   return self;
 }
 
