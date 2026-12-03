@@ -333,8 +333,12 @@ class _MetaxStreamShim:
 
     @property
     def device_type(self):
-        # DeviceType::CUDA; only reachable when there is a real CUDA stream.
-        return 1 if self._real is None else self._real.device_type
+        # DeviceType::CUDA. The underlying object is a MetaX (CUDA-ABI) stream
+        # whose own device_type is PrivateUse1; reporting that makes
+        # torch.cuda.graph's stream restore fail in _cuda_setStream, which
+        # requires DeviceType::CUDA. Callers of a torch.cuda.Stream shim expect
+        # a CUDA stream, and maca's runtime accepts its handles as one.
+        return 1
 
     def record_event(self, event=None):
         if self._real is None:
