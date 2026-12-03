@@ -181,6 +181,16 @@ bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs);
 bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
                     int64_t rank, at::Tensor& result);
 
+#if defined(USE_DCU)
+at::Tensor AddmmDouble(const at::Tensor& self, const at::Tensor& mat1,
+                       const at::Tensor& mat2, const at::Scalar& beta,
+                       const at::Scalar& alpha);
+at::Tensor& AddmmDoubleOut(const at::Tensor& self, const at::Tensor& mat1,
+                           const at::Tensor& mat2, const at::Scalar& beta,
+                           const at::Scalar& alpha, at::Tensor& out,
+                           bool inplace = false);
+#endif
+
 // Native MetaX FP32 outer products honor the caller's TF32 policy using the
 // published pointwise kernels. Other builds/contracts retain their bmm path.
 bool TryNativeHostBmmOuterProduct(const at::Tensor& lhs, const at::Tensor& rhs,

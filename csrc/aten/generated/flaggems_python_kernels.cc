@@ -714,6 +714,10 @@ at::Tensor & AddcmulInplaceKernelPython(at::Tensor & self, const at::Tensor & te
 
 static TypedSourceSlot AddmmFnSource("aten::addmm", "flag_gems.addmm", "b3c7331b92ae21c60eb406f10f1905182dbab0e9790ae3e32f48783ddeec21c8", "{\"abi\": \"b3c7331b92ae21c60eb406f10f1905182dbab0e9790ae3e32f48783ddeec21c8\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"beta\", \"type\": \"at::Scalar\"}, {\"keyword\": \"alpha\", \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.addmm\", \"op\": \"aten::addmm\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AddmmKernelPython(const at::Tensor & self, const at::Tensor & mat1, const at::Tensor & mat2, const at::Scalar & beta, const at::Scalar & alpha) {
+#if defined(USE_DCU)
+  if (mat1.scalar_type() == at::kDouble)
+    return at::native::flagos::AddmmDouble(self, mat1, mat2, beta, alpha);
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (!beta.isComplex() && !alpha.isComplex()) {
     auto product = ::flagos::nvidia::TryMatrixProduct(mat1, mat2, nullptr,
@@ -737,6 +741,10 @@ at::Tensor AddmmKernelPython(const at::Tensor & self, const at::Tensor & mat1, c
 
 static TypedSourceSlot AddmmDtypeFnSource("aten::addmm.dtype", "flag_gems.addmm_dtype", "6eaa824834e4188196834f5ad848fe09efbb9853762d0bd22da946d208eb5d0a", "{\"abi\": \"6eaa824834e4188196834f5ad848fe09efbb9853762d0bd22da946d208eb5d0a\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"out_dtype\", \"type\": \"at::ScalarType\"}, {\"keyword\": \"beta\", \"type\": \"at::Scalar\"}, {\"keyword\": \"alpha\", \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.addmm_dtype\", \"op\": \"aten::addmm.dtype\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AddmmDtypeKernelPython(const at::Tensor & self, const at::Tensor & mat1, const at::Tensor & mat2, at::ScalarType out_dtype, const at::Scalar & beta, const at::Scalar & alpha) {
+#if defined(USE_DCU)
+  if (mat1.scalar_type() == at::kDouble && out_dtype == at::kDouble)
+    return at::native::flagos::AddmmDouble(self, mat1, mat2, beta, alpha);
+#endif
   auto result = AddmmDtypeFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.addmm_dtype", {self, mat1, mat2}, {PyKwarg{"out_dtype", c10::IValue(static_cast<int64_t>(out_dtype)), /*is_dtype=*/true}, PyKwarg{"beta", beta}, PyKwarg{"alpha", alpha}}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(mat1), static_cast<const at::Tensor&>(mat2), static_cast<const at::ScalarType&>(out_dtype), static_cast<const at::Scalar&>(beta), static_cast<const at::Scalar&>(alpha));
   UnboxToFlagos(result);
   return result;
@@ -744,12 +752,20 @@ at::Tensor AddmmDtypeKernelPython(const at::Tensor & self, const at::Tensor & ma
 
 static TypedSourceSlot AddmmDtypeOutFnSource("aten::addmm.dtype_out", "flag_gems.addmm_dtype_out", "ea3628b21ee97d128fe42abec274a7e2401feafca6269ef692ae105b303d9683", "{\"abi\": \"ea3628b21ee97d128fe42abec274a7e2401feafca6269ef692ae105b303d9683\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"out_dtype\", \"type\": \"at::ScalarType\"}, {\"keyword\": \"beta\", \"type\": \"at::Scalar\"}, {\"keyword\": \"alpha\", \"type\": \"at::Scalar\"}, {\"keyword\": \"out\", \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.addmm_dtype_out\", \"op\": \"aten::addmm.dtype_out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & AddmmDtypeOutKernelPython(const at::Tensor & self, const at::Tensor & mat1, const at::Tensor & mat2, at::ScalarType out_dtype, const at::Scalar & beta, const at::Scalar & alpha, at::Tensor & out) {
+#if defined(USE_DCU)
+  if (mat1.scalar_type() == at::kDouble && out_dtype == at::kDouble)
+    return at::native::flagos::AddmmDoubleOut(self, mat1, mat2, beta, alpha, out);
+#endif
   AddmmDtypeOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.addmm_dtype_out", {self, mat1, mat2}, {PyKwarg{"out_dtype", c10::IValue(static_cast<int64_t>(out_dtype)), /*is_dtype=*/true}, PyKwarg{"beta", beta}, PyKwarg{"alpha", alpha}, PyKwarg{"out", out}}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(mat1), static_cast<const at::Tensor&>(mat2), static_cast<const at::ScalarType&>(out_dtype), static_cast<const at::Scalar&>(beta), static_cast<const at::Scalar&>(alpha), static_cast<const at::Tensor&>(out));
   return out;
 }
 
 static TypedSourceSlot AddmmOutFnSource("aten::addmm.out", "flag_gems.addmm_out", "4257693c5335f198b661abcb47fa76c20e6ecead68d1c55a3ce8ed475d1d68b7", "{\"abi\": \"4257693c5335f198b661abcb47fa76c20e6ecead68d1c55a3ce8ed475d1d68b7\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"beta\", \"type\": \"at::Scalar\"}, {\"keyword\": \"alpha\", \"type\": \"at::Scalar\"}, {\"keyword\": \"out\", \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.addmm_out\", \"op\": \"aten::addmm.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & AddmmOutKernelPython(const at::Tensor & self, const at::Tensor & mat1, const at::Tensor & mat2, const at::Scalar & beta, const at::Scalar & alpha, at::Tensor & out) {
+#if defined(USE_DCU)
+  if (mat1.scalar_type() == at::kDouble)
+    return at::native::flagos::AddmmDoubleOut(self, mat1, mat2, beta, alpha, out);
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (!beta.isComplex() && !alpha.isComplex()) {
     auto product = ::flagos::nvidia::TryMatrixProduct(mat1, mat2, &out,
@@ -772,6 +788,10 @@ at::Tensor & AddmmOutKernelPython(const at::Tensor & self, const at::Tensor & ma
 
 static TypedSourceSlot AddmmInplaceFnSource("aten::addmm_", "flag_gems.addmm_", "e476686637b2c906ec770343f749569f5f617d894fd26f7600e3ae6086115fb7", "{\"abi\": \"e476686637b2c906ec770343f749569f5f617d894fd26f7600e3ae6086115fb7\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"beta\", \"type\": \"at::Scalar\"}, {\"keyword\": \"alpha\", \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.addmm_\", \"op\": \"aten::addmm_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & AddmmInplaceKernelPython(at::Tensor & self, const at::Tensor & mat1, const at::Tensor & mat2, const at::Scalar & beta, const at::Scalar & alpha) {
+#if defined(USE_DCU)
+  if (mat1.scalar_type() == at::kDouble)
+    return at::native::flagos::AddmmDoubleOut(self, mat1, mat2, beta, alpha, self, /*inplace=*/true);
+#endif
   auto result = AddmmInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.addmm_", {self, mat1, mat2}, {PyKwarg{"beta", beta}, PyKwarg{"alpha", alpha}}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(mat1), static_cast<const at::Tensor&>(mat2), static_cast<const at::Scalar&>(beta), static_cast<const at::Scalar&>(alpha));
   self.copy_(result);
   return self;

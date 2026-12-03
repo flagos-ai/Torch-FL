@@ -70,6 +70,108 @@ def assert_exact(actual, expected):
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
+@pytest.fixture
+def require_hygon_addmm(routes):
+    if torch_fl._platform.build_info().vendor != "hygon":
+        pytest.skip("Requires the Hygon FlagGems FP64 addmm route")
+    active = routes("Double")
+
+    def require(*ops):
+        missing = [op for op in ops if active.get(op) != "flaggems"]
+        assert not missing, f"Missing Hygon FP64 FlagGems routes: {', '.join(missing)}"
+
+    return require
+
+
+@pytest.mark.parametrize(
+    "overload", ["addmm", "addmm.out", "addmm_", "addmm.dtype", "addmm.dtype_out"]
+)
+def test_hygon_addmm_keeps_double_operands_and_coefficients(
+    require_hygon_addmm, overload
+):
+    require_hygon_addmm(overload, "mm", "add.Tensor", "mul.Tensor")
+    delta = 2.0**-30
+    dtype = torch.float64
+    left = torch.zeros((5, 7), dtype=dtype)
+    left[:, :2] = torch.tensor([1 + delta, 1.0], dtype=dtype)
+    right = torch.zeros((3, 7), dtype=dtype)
+    right[:, :2] = torch.tensor([[1, -1], [2, -2], [3, -3]], dtype=dtype)
+    bias = torch.tensor([1.0, 2.0, 3.0], dtype=dtype)
+    alpha, beta = 1 + delta, 1 - delta / 2
+    expected = torch.addmm(bias, left, right.T, alpha=alpha, beta=beta)
+    left, right, bias = left.to(DEVICE), right.to(DEVICE).T, bias.to(DEVICE)
+    kwargs = {"alpha": alpha, "beta": beta}
+    if overload == "addmm_":
+        bias = bias.expand(5, 3).clone()
+        result = bias.addmm_(left, right, **kwargs)
+        assert result is bias
+    elif overload in ("addmm.out", "addmm.dtype_out"):
+        backing = torch.full((5, 6), -17.0, dtype=dtype).to(DEVICE)
+        out = backing[:, ::2]
+        if overload == "addmm.dtype_out":
+            result = torch.ops.aten.addmm.dtype_out(
+                bias, left, right, out_dtype=dtype, out=out, **kwargs
+            )
+        else:
+            result = torch.addmm(bias, left, right, out=out, **kwargs)
+        assert result is out
+        expected_backing = torch.full((5, 6), -17.0, dtype=dtype)
+        expected_backing[:, ::2] = expected
+        torch.testing.assert_close(backing.cpu(), expected_backing, rtol=2e-13, atol=0)
+    elif overload == "addmm.dtype":
+        result = torch.ops.aten.addmm.dtype(
+            bias, left, right, out_dtype=dtype, **kwargs
+        )
+    else:
+        result = torch.addmm(bias, left, right, **kwargs)
+
+    assert result.device == DEVICE
+    torch.testing.assert_close(result.cpu(), expected, rtol=2e-13, atol=0)
+
+
+@pytest.mark.parametrize("case", ["zero_beta", "zero_alpha", "empty_product"])
+def test_hygon_addmm_ignores_unused_operands(require_hygon_addmm, case):
+    require_hygon_addmm("addmm", "mm", "mul.Tensor")
+    dtype = torch.float64
+    left = torch.eye(32, dtype=dtype)
+    right = torch.arange(96, dtype=dtype).reshape(32, 3) / 16
+    bias = torch.arange(96, dtype=dtype).reshape(3, 32).T / 32
+    alpha, beta = 1.0, 1 + 2.0**-30
+    if case == "zero_beta":
+        bias.fill_(float("nan"))
+        beta = 0
+    elif case == "zero_alpha":
+        left.fill_(float("nan"))
+        alpha = 0
+    else:
+        left, right = left[:, :0], right[:0]
+        alpha = float("inf")
+    expected = torch.addmm(bias, left, right, alpha=alpha, beta=beta)
+    actual = torch.addmm(
+        bias.to(DEVICE), left.to(DEVICE), right.to(DEVICE), alpha=alpha, beta=beta
+    )
+
+    assert actual.is_contiguous()
+    assert actual.device == DEVICE
+    torch.testing.assert_close(actual.cpu(), expected, rtol=2e-13, atol=0)
+
+
+def test_hygon_addmm_validates_output_before_mutation(require_hygon_addmm):
+    require_hygon_addmm("addmm.out", "addmm_")
+    cpu_left = torch.eye(32, dtype=torch.float64)
+    cpu_bias = torch.arange(32, dtype=cpu_left.dtype)
+    left, bias = cpu_left.to(DEVICE), cpu_bias.to(DEVICE)
+    with pytest.raises(RuntimeError, match="Bad in-place addmm call"):
+        bias.addmm_(left, left)
+    with pytest.raises(RuntimeError, match="output must use the input dtype"):
+        torch.addmm(bias, left, left, out=torch.empty(0, dtype=FP32, device=DEVICE))
+    assert_exact(bias, cpu_bias)
+
+    out = torch.empty(0, dtype=left.dtype, device=DEVICE)
+    assert torch.addmm(bias, left, left, out=out) is out
+    assert_exact(out, torch.addmm(cpu_bias, cpu_left, cpu_left))
+
+
 @pytest.mark.parametrize("scale", [128**-0.5, -0.18731])
 def test_bf16_multiply_with_python_scalar(require_ops, scale, round_bf16_intermediates):
     require_ops("BFloat16", "mul.Tensor")
