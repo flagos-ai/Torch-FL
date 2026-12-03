@@ -76,6 +76,7 @@ _REFERENCE_NEG_IS_ASCEND_ONLY = detect_platform() != "ascend"
 # disagreement is arithmetic rather than a missing kernel.
 _GCU = detect_platform() == "gcu"
 _MUSA = detect_platform() == "musa"
+_HYGON = detect_platform() == "dcu"
 
 
 # Two operations have no route at all on a wheel whose conf serves neither of
@@ -255,6 +256,63 @@ class TestFactoryDtypeSupport:
 
 class TestUnaryDtypeSupport:
     """Unary operations must handle all appropriate dtypes."""
+
+    @pytest.mark.skipif(not _HYGON, reason="exercises the Hygon FP64 activation path")
+    @pytest.mark.parametrize(
+        "slope",
+        [0.2, -0.2, float("inf"), float("nan")],
+        ids=["pos", "neg", "inf", "nan"],
+    )
+    def test_leaky_relu_double_preserves_slope_and_layout(self, slope):
+        storage = torch.tensor(
+            [
+                [-3.123456789, -1.234567891, -0.0, 0.0],
+                [-float("inf"), float("inf"), 2**-1074, -(2**-1074)],
+                [float("nan"), 1.0, -0.987654321, 0.123456789],
+            ],
+            dtype=torch.float64,
+        )
+        host = storage.T
+        data = storage.to(DEVICE).as_strided(host.shape, host.stride())
+        expected = torch.ops.aten.leaky_relu.default(host, slope)
+        actual = torch.ops.aten.leaky_relu.default(data, slope)
+
+        assert actual.device == data.device
+        assert actual.stride() == expected.stride()
+        actual = actual.cpu()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+        zeros = expected == 0
+        torch.testing.assert_close(actual[zeros].signbit(), expected[zeros].signbit())
+
+    @pytest.mark.skipif(not _HYGON, reason="exercises the Hygon FP64 activation path")
+    def test_leaky_relu_double_out_validates_and_preserves_destination(self):
+        host = torch.tensor(
+            [-3.123456789, -1.234567891, 0.123456789], dtype=torch.float64
+        )
+        data = host.to(DEVICE)
+        expected = torch.ops.aten.leaky_relu.default(host, 0.2)
+        op = torch.ops.aten.leaky_relu.out
+        backing = torch.full((6,), 99.0, dtype=torch.float64)
+        device_backing = backing.to(DEVICE)
+        target = device_backing.as_strided((3,), (2,), 1)
+
+        assert op(data, 0.2, out=target) is target
+        backing[1::2] = expected
+        torch.testing.assert_close(device_backing.cpu(), backing, rtol=0, atol=0)
+
+        result = torch.empty(0, dtype=torch.float64, device=DEVICE)
+        assert op(data, 0.2, out=result) is result
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+        empty = torch.empty(0, dtype=torch.float64, device=DEVICE)
+        assert op(empty, 0.2, out=empty) is empty
+
+        wrong_dtype = torch.empty(3, dtype=torch.float32, device=DEVICE)
+        with pytest.raises(RuntimeError, match="expected Double"):
+            op(data, 0.2, out=wrong_dtype)
+        source = device_backing.as_strided((3,), (1,))
+        overlapping = device_backing.as_strided((3,), (1,), 1)
+        with pytest.raises(RuntimeError, match="single memory location"):
+            op(source, 0.2, out=overlapping)
 
     @pytest.mark.parametrize("dtype", FLOAT_DTYPES + INT_DTYPES)
     def test_neg_preserves_dtype(self, dtype):

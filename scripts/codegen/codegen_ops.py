@@ -1269,6 +1269,22 @@ def _flaggems_kwarg_cpp(kwargs):
     return "{" + ", ".join(parts) + "}"
 
 
+FLAGGEMS_HYGON_LEAKY_RELU = """#if defined(USE_DCU)
+at::Tensor& LeakyReluDoubleOut(const at::Tensor& self, const at::Scalar& negative_slope,
+                              at::Tensor& out) {
+  const auto scalar = negative_slope.toDouble();
+  if (self.numel() == 0) return out;
+  // A runtime Python float would narrow at the Triton launch ABI.
+  const auto slope = at::full({}, scalar, self.options());
+  const auto scaled = at::mul(self, slope);
+  // Comparing integer bits with zero also preserves positive FP64 subnormals.
+  const auto positive = self.view(at::kLong).gt(0).logical_and(self.isnan().logical_not());
+  return at::where_out(out, positive, self, scaled);
+}
+#endif
+"""
+
+
 def gen_flaggems_python_kernel(
     op,
     fn_type,
@@ -1686,6 +1702,32 @@ def gen_flaggems_python_kernel(
             body = body.replace(
                 "  return result;",
                 "#if defined(USE_DCU)\n  for (const auto& input : tensors) if (result.is_alias_of(input)) return result.clone();\n#endif\n  return result;",
+            )
+        elif op == "leaky_relu":
+            declarations.insert(0, FLAGGEMS_HYGON_LEAKY_RELU)
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  if (self.scalar_type() == at::kDouble) {\n"
+                "    auto out = at::empty_strided(self.sizes(),\n"
+                "        at::infer_dense_strides(self.sizes(), self.strides()), self.options());\n"
+                "    return LeakyReluDoubleOut(self, negative_slope, out);\n"
+                "  }\n"
+                "#endif\n"
+            )
+        elif op == "leaky_relu.out":
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  if (self.scalar_type() == at::kDouble) {\n"
+                '    TORCH_CHECK(out.device() == self.device(), "leaky_relu: expected out on ",\n'
+                '                self.device(), ", but got ", out.device());\n'
+                '    TORCH_CHECK(out.scalar_type() == at::kDouble, "Found dtype ",\n'
+                '                out.scalar_type(), " but expected Double");\n'
+                "    at::assert_no_internal_overlap(out);\n"
+                "    at::assert_no_partial_overlap(out, self);\n"
+                "    at::native::resize_output(out, self.sizes());\n"
+                "    return LeakyReluDoubleOut(self, negative_slope, out);\n"
+                "  }\n"
+                "#endif\n"
             )
         elif op == "index_copy_":
             prelude += (
@@ -2580,8 +2622,15 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         refreshed = refreshed.replace(
             '#include "ops.h"', '#include "ops.h"\n' + include, 1
         )
-    for header in ('#include "../strided_ops.h"', '#include "../copy_ops.h"'):
-        if header not in refreshed:
+    for header in (
+        '#include "../strided_ops.h"',
+        '#include "../copy_ops.h"',
+        "#include <ATen/MemoryOverlap.h>",
+        "#include <ATen/native/Resize.h>",
+        "#include <ATen/ops/full.h>",
+        "#include <ATen/ops/where.h>",
+    ):
+        if header not in refreshed.split("namespace at::native::flagos", 1)[0]:
             refreshed = refreshed.replace(
                 '#include "ops.h"', '#include "ops.h"\n' + header, 1
             )
@@ -2644,6 +2693,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("pow.Tensor_Scalar", "functional_pure", set()),
         ("reciprocal", "functional_pure", set()),
         ("rsqrt", "functional_pure", set()),
+        ("leaky_relu", "functional_pure", set()),
+        ("leaky_relu.out", "out_variant", set()),
         ("silu", "functional_pure", set()),
         ("sqrt", "functional_pure", set()),
         ("full", "factory", {"size", "fill_value"}),
@@ -2697,6 +2748,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "pow.Tensor_Scalar": "pow_tensor_scalar",
                 "reciprocal": "reciprocal",
                 "rsqrt": "rsqrt",
+                "leaky_relu": "leaky_relu",
+                "leaky_relu.out": "leaky_relu_out",
                 "silu": "silu",
                 "sqrt": "sqrt",
                 "full": "full",
@@ -2720,6 +2773,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             declaration = f"{result} NllLossMeanBackwardNvidia({args_decl(args)});"
             guard = f"#if defined(FLAGOS_ACCEL_CUDA)\n{declaration}\n#endif\n"
             pattern = "(?:" + re.escape(guard) + ")?" + pattern
+        elif op == "leaky_relu":
+            pattern = "(?:" + re.escape(FLAGGEMS_HYGON_LEAKY_RELU) + ")?" + pattern
         refreshed, count = re.subn(pattern, lambda match: kernel, refreshed, flags=re.S)
         if count != 1:
             raise ValueError(f"cannot uniquely refresh generated source route: {op}")
@@ -3534,7 +3589,11 @@ def main():
         "",
         '#include "ops.h"',
         "#include <ATen/ExpandUtils.h>",
+        "#include <ATen/MemoryOverlap.h>",
+        "#include <ATen/native/Resize.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
+        "#include <ATen/ops/full.h>",
+        "#include <ATen/ops/where.h>",
         '#include "../device_boxing.h"',
         '#include "../backends/flagos/python_op_caller.h"',
         '#include "../backends/flagos/typed_source_host.h"',
