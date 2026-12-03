@@ -854,8 +854,15 @@ def stage_python_hosts(
     from setuptools import Extension
     from torch_fl import _build_config
     from torch_fl.native_host import source_variants
+    from torch_fl.native_host.load import COMPAT_REDUCTIONS_SOURCE
     from torch_fl.native_host.vendor_cohort import source_policy_for_build
 
+    # Indexed reductions have a small set of wheel-owned device kernels.
+    # Record their source without importing it in CPU-only host prebuilds.
+    reductions = source_root / "torch_fl" / COMPAT_REDUCTIONS_SOURCE
+    manifest["compat_reductions_sha256"] = hashlib.sha256(
+        reductions.read_bytes()
+    ).hexdigest()
     if _build_config.ACCELERATOR == "kunlunxin":
         from flag_gems.runtime.backend import SpecOpRegistrar
 

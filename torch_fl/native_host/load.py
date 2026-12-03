@@ -18,6 +18,9 @@ import shlex
 import sys
 import types
 
+COMPAT_REDUCTIONS_SOURCE = Path("compat/flaggems/reductions.py")
+_COMPAT_REDUCTION_KERNELS = ("_copy_flat", "_select_positions", "_gather_winners")
+
 _COMPILE_BEFORE_ENQUEUE = frozenset(
     {
         "ascend",
@@ -370,6 +373,7 @@ class Hosts:
             for identity, record in self.manifest.get("closures", {}).items()
         }
         self.provenance = []
+        self._admit_compat_reductions(Path(torch_fl.__file__).resolve().parent)
         self.padding_ranks = self.manifest.get("padding_ranks", {})
         self.index_copy_ranks = self.manifest.get("index_copy_ranks", {})
         self.generated_kernel_sources = {
@@ -427,6 +431,30 @@ class Hosts:
             _pointwise_helpers(self.modules),
             self.modules,
         )
+
+    def _admit_compat_reductions(self, package_root):
+        expected = self.manifest.get("compat_reductions_sha256")
+        if expected is None:
+            return
+        source = (package_root / COMPAT_REDUCTIONS_SOURCE).resolve()
+        if hashlib.sha256(source.read_bytes()).hexdigest() != expected:
+            raise RuntimeError("indexed reduction source changed after build")
+        reductions = importlib.import_module("torch_fl.compat.flaggems.reductions")
+        for name in _COMPAT_REDUCTION_KERNELS:
+            jit = getattr(reductions, name)
+            if (
+                jit.fn.__name__ != name
+                or Path(inspect.getsourcefile(jit.fn)).resolve() != source
+            ):
+                raise RuntimeError(f"unexpected indexed reduction kernel: {name}")
+            record = {
+                "kernel": name,
+                "source": str(source),
+                "sha256": expected,
+                "jit_sha256": hashlib.sha256(jit.src.encode()).hexdigest(),
+            }
+            self.provenance.append(record)
+            _admitted_kernels[id(jit)] = record
 
     def resolve(self, value):
         import triton

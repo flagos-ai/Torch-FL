@@ -4225,7 +4225,12 @@ REGISTER_IMPL_TO_DISPATCHER(PowScalarFn, pow_scalar_dispatcher, Backend::kAscend
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   namespace ascend = at::native::flagos::ascend;
-  int64_t d = dim < 0 ? dim + self.dim() : dim;
+  const auto d = c10::maybe_wrap_dim(dim, self.dim());
+  const auto index_options = self.options().dtype(at::kLong);
+  if (!self.dim()) {
+    return std::make_tuple(self.clone(), at::zeros({}, index_options));
+  }
+  at::native::zero_numel_check_dims(self, d, "max()");
   auto out_shape = self.sizes().vec();
   if (keepdim) out_shape[d] = 1;
   else out_shape.erase(out_shape.begin() + d);
@@ -4233,13 +4238,14 @@ REGISTER_IMPL_TO_DISPATCHER(PowScalarFn, pow_scalar_dispatcher, Backend::kAscend
   auto values = ascend::OpPreparation::apply_tensor_without_format(
       out_shape, self.options());
   auto indices = ascend::OpPreparation::apply_tensor_without_format(
-      out_shape, self.options().dtype(at::kLong));
+      out_shape, index_options);
 
-  ascend::AclTensorWrapper acl_self(self);
-  ascend::AclTensorWrapper acl_values(values);
-  ascend::AclTensorWrapper acl_indices(indices);
-
-  EXEC_ASCEND_CMD(aclnnMaxDim, acl_self.get(), d, keepdim, acl_values.get(), acl_indices.get());
+  if (values.numel()) {
+    ascend::AclTensorWrapper acl_self(self);
+    ascend::AclTensorWrapper acl_values(values);
+    ascend::AclTensorWrapper acl_indices(indices);
+    EXEC_ASCEND_CMD(aclnnMaxDim, acl_self.get(), d, keepdim, acl_values.get(), acl_indices.get());
+  }
   return std::make_tuple(values, indices);
 }
 
@@ -4251,7 +4257,12 @@ REGISTER_IMPL_TO_DISPATCHER(MaxDimFn, max_dim_dispatcher, Backend::kAscend, MaxD
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   namespace ascend = at::native::flagos::ascend;
-  int64_t d = dim < 0 ? dim + self.dim() : dim;
+  const auto d = c10::maybe_wrap_dim(dim, self.dim());
+  const auto index_options = self.options().dtype(at::kLong);
+  if (!self.dim()) {
+    return std::make_tuple(self.clone(), at::zeros({}, index_options));
+  }
+  at::native::zero_numel_check_dims(self, d, "min()");
   auto out_shape = self.sizes().vec();
   if (keepdim) out_shape[d] = 1;
   else out_shape.erase(out_shape.begin() + d);
@@ -4259,13 +4270,14 @@ REGISTER_IMPL_TO_DISPATCHER(MaxDimFn, max_dim_dispatcher, Backend::kAscend, MaxD
   auto values = ascend::OpPreparation::apply_tensor_without_format(
       out_shape, self.options());
   auto indices = ascend::OpPreparation::apply_tensor_without_format(
-      out_shape, self.options().dtype(at::kLong));
+      out_shape, index_options);
 
-  ascend::AclTensorWrapper acl_self(self);
-  ascend::AclTensorWrapper acl_values(values);
-  ascend::AclTensorWrapper acl_indices(indices);
-
-  EXEC_ASCEND_CMD(aclnnMinDim, acl_self.get(), d, keepdim, acl_values.get(), acl_indices.get());
+  if (values.numel()) {
+    ascend::AclTensorWrapper acl_self(self);
+    ascend::AclTensorWrapper acl_values(values);
+    ascend::AclTensorWrapper acl_indices(indices);
+    EXEC_ASCEND_CMD(aclnnMinDim, acl_self.get(), d, keepdim, acl_values.get(), acl_indices.get());
+  }
   return std::make_tuple(values, indices);
 }
 

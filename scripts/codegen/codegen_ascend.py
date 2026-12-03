@@ -1274,7 +1274,12 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 T_REDUCE_MAX_DIM = """\
 ::std::tuple<at::Tensor, at::Tensor> {kernel}(const at::Tensor& self, int64_t dim, bool keepdim) {{
   namespace ascend = at::native::flagos::ascend;
-  int64_t d = dim < 0 ? dim + self.dim() : dim;
+  const auto d = c10::maybe_wrap_dim(dim, self.dim());
+  const auto index_options = self.options().dtype(at::kLong);
+  if (!self.dim()) {{
+    return std::make_tuple(self.clone(), at::zeros({{}}, index_options));
+  }}
+  at::native::zero_numel_check_dims(self, d, "{cpu_op}()");
   auto out_shape = self.sizes().vec();
   if (keepdim) out_shape[d] = 1;
   else out_shape.erase(out_shape.begin() + d);
@@ -1282,13 +1287,14 @@ T_REDUCE_MAX_DIM = """\
   auto values = ascend::OpPreparation::apply_tensor_without_format(
       out_shape, self.options());
   auto indices = ascend::OpPreparation::apply_tensor_without_format(
-      out_shape, self.options().dtype(at::kLong));
+      out_shape, index_options);
 
-  ascend::AclTensorWrapper acl_self(self);
-  ascend::AclTensorWrapper acl_values(values);
-  ascend::AclTensorWrapper acl_indices(indices);
-
-  EXEC_ASCEND_CMD({aclnn}, acl_self.get(), d, keepdim, acl_values.get(), acl_indices.get());
+  if (values.numel()) {{
+    ascend::AclTensorWrapper acl_self(self);
+    ascend::AclTensorWrapper acl_values(values);
+    ascend::AclTensorWrapper acl_indices(indices);
+    EXEC_ASCEND_CMD({aclnn}, acl_self.get(), d, keepdim, acl_values.get(), acl_indices.get());
+  }}
   return std::make_tuple(values, indices);
 }}
 

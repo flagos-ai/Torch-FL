@@ -153,6 +153,39 @@ def test_launcher_rejects_source_changed_after_admission(monkeypatch):
         )
 
 
+def test_admits_only_recorded_indexed_reduction_kernels(tmp_path, monkeypatch):
+    source = tmp_path / loader.COMPAT_REDUCTIONS_SOURCE
+    source.parent.mkdir(parents=True)
+    kernel_names = ("_copy_flat", "_select_positions", "_gather_winners", "other")
+    definitions = "\n".join(f"def {name}(): pass" for name in kernel_names)
+    source.write_text(definitions)
+    module = ModuleType("torch_fl.compat.flaggems.reductions")
+    exec(compile(definitions, str(source), "exec"), vars(module))
+    for name in kernel_names:
+        setattr(module, name, SimpleNamespace(fn=getattr(module, name), src=name))
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(loader, "_admitted_kernels", {})
+    monkeypatch.setattr(loader, "_launched_kernels", {})
+    monkeypatch.setattr(
+        loader, "_launcher_module", SimpleNamespace(Launcher=lambda src, _: src)
+    )
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    hosts = loader.Hosts.__new__(loader.Hosts)
+    hosts.manifest = {"compat_reductions_sha256": digest}
+    hosts.provenance = []
+    hosts._admit_compat_reductions(tmp_path)
+
+    launch = SimpleNamespace(fn=module._select_positions)
+    metadata = SimpleNamespace(name="_select_positions")
+    assert loader.kernel_launcher(launch, metadata) is launch
+    assert loader._launched_kernels[metadata.name]["sha256"] == digest
+    with pytest.raises(RuntimeError, match="no admitted FlagGems source"):
+        loader.kernel_launcher(SimpleNamespace(fn=module.other), metadata)
+    source.write_text(definitions + "\n# changed")
+    with pytest.raises(RuntimeError, match="indexed reduction source changed"):
+        hosts._admit_compat_reductions(tmp_path)
+
+
 @pytest.mark.parametrize("method", ["_make_launchers", "_coordinate_descent_tuning"])
 def test_inductor_launcher_admits_only_its_generated_kernel(monkeypatch, method):
     metadata = SimpleNamespace(name="inductor_kernel")
