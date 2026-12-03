@@ -110,6 +110,15 @@ static at::Tensor PackComplex(const at::Tensor& real, const at::Tensor& imag) {
   return output;
 }
 
+static at::Tensor PhysicalConj(const at::Tensor& tensor) {
+  // The ACLNN real negation used for the imaginary component has a rank limit.
+  const bool flatten = tensor.dim() > 8;
+  auto input = flatten ? tensor.reshape({-1}) : tensor;
+  auto [real, imag] = ComplexParts(input);
+  auto output = PackComplex(real, -imag);
+  return flatten ? output.reshape(tensor.sizes()) : output;
+}
+
 static at::Tensor ComplexMagnitude(const at::Tensor& real, const at::Tensor& imag) {
   auto high = at::maximum(at::abs(real), at::abs(imag));
   auto low = at::minimum(at::abs(real), at::abs(imag));
@@ -351,8 +360,7 @@ at::Tensor PrivConjPhysicalKernelAscend(const at::Tensor& self) {
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   if (!self.is_complex()) return self.clone();
-  auto [real, imag] = ascend::ComplexParts(self);
-  return ascend::PackComplex(real, -imag);
+  return ascend::PhysicalConj(self);
 }
 REGISTER_IMPL_TO_DISPATCHER(PrivConjPhysicalFn, priv_conj_physical_dispatcher, Backend::kAscend, PrivConjPhysicalKernelAscend)
 
@@ -362,8 +370,7 @@ at::Tensor& PrivConjPhysicalOutKernelAscend(const at::Tensor& self, at::Tensor& 
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   if (!self.is_complex()) { out.copy_(self); return out; }
-  auto [real, imag] = ascend::ComplexParts(self);
-  out.copy_(ascend::PackComplex(real, -imag));
+  out.copy_(ascend::PhysicalConj(self));
   return out;
 }
 REGISTER_IMPL_TO_DISPATCHER(PrivConjPhysicalOutFn, priv_conj_physical_out_dispatcher, Backend::kAscend, PrivConjPhysicalOutKernelAscend)
@@ -374,8 +381,7 @@ at::Tensor& ConjPhysicalOutKernelAscend(const at::Tensor& self, at::Tensor& out)
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   if (!self.is_complex()) { out.copy_(self); return out; }
-  auto [real, imag] = ascend::ComplexParts(self);
-  out.copy_(ascend::PackComplex(real, -imag));
+  out.copy_(ascend::PhysicalConj(self));
   return out;
 }
 REGISTER_IMPL_TO_DISPATCHER(ConjPhysicalOutFn, conj_physical_out_dispatcher, Backend::kAscend, ConjPhysicalOutKernelAscend)
@@ -386,8 +392,7 @@ at::Tensor& PrivConjCopyOutKernelAscend(const at::Tensor& self, at::Tensor& out)
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   if (!self.is_complex()) { out.copy_(self); return out; }
-  auto [real, imag] = ascend::ComplexParts(self);
-  out.copy_(ascend::PackComplex(real, -imag));
+  out.copy_(ascend::PhysicalConj(self));
   return out;
 }
 REGISTER_IMPL_TO_DISPATCHER(PrivConjCopyOutFn, priv_conj_copy_out_dispatcher, Backend::kAscend, PrivConjCopyOutKernelAscend)

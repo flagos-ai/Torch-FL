@@ -4943,8 +4943,7 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 T_COMPLEX_CONJUGATE = """\
 at::Tensor {kernel}(const at::Tensor& self) {{
   if (!self.is_complex()) return self.clone();
-  auto [real, imag] = ascend::ComplexParts(self);
-  return ascend::PackComplex(real, -imag);
+  return ascend::PhysicalConj(self);
 }}
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 """
@@ -4952,8 +4951,7 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 T_COMPLEX_CONJUGATE_OUT = """\
 at::Tensor& {kernel}(const at::Tensor& self, at::Tensor& out) {{
   if (!self.is_complex()) {{ out.copy_(self); return out; }}
-  auto [real, imag] = ascend::ComplexParts(self);
-  out.copy_(ascend::PackComplex(real, -imag));
+  out.copy_(ascend::PhysicalConj(self));
   return out;
 }}
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
