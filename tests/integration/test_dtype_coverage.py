@@ -256,6 +256,95 @@ class TestFactoryDtypeSupport:
 class TestUnaryDtypeSupport:
     """Unary operations must handle all appropriate dtypes."""
 
+    @pytest.mark.dcu
+    @pytest.mark.skipif(detect_platform() != "dcu", reason="Hygon FP64 reciprocal")
+    @pytest.mark.parametrize("layout", ["reported", "strided", "scalar", "empty"])
+    def test_reciprocal_float64_matches_cpu(self, layout):
+        if layout == "reported":
+            host = torch.linspace(0.1, 3.1, 257, dtype=torch.float64)
+        elif layout == "strided":
+            values = torch.tensor(
+                [
+                    0.0,
+                    -0.0,
+                    float("inf"),
+                    float("-inf"),
+                    float("nan"),
+                    1.0 + 2**-40,
+                    float.fromhex("0x0.cp-1022"),
+                    float.fromhex("0x0.0000000000001p-1022"),
+                    torch.finfo(torch.float64).max,
+                ],
+                dtype=torch.float64,
+            )
+            host = torch.stack((torch.full_like(values, 3), values, values, -values), 1)
+        elif layout == "scalar":
+            host = torch.tensor(-1.0 - 2**-40, dtype=torch.float64)
+        else:
+            host = torch.empty((0, 21), dtype=torch.float64)
+
+        def view(tensor):
+            if layout == "strided":
+                return tensor[:, 1::2].t()
+            if layout == "empty":
+                return tensor.t()
+            return tensor
+
+        def check(actual, expected):
+            assert actual.device == target.device
+            assert actual.stride() == expected.stride()
+            actual = actual.cpu()
+            torch.testing.assert_close(
+                actual, expected, rtol=1e-12, atol=0, equal_nan=True
+            )
+            zero = expected == 0
+            assert torch.equal(actual.signbit()[zero], expected.signbit()[zero])
+
+        target = host.to(DEVICE)
+        source = view(target)
+        reference = view(host)
+        torch.ops.flagos.strict_host_routes(True)
+        try:
+            actual = source.reciprocal()
+            assert not torch._C._is_alias_of(actual, source)
+            check(actual, reference.reciprocal())
+            check(target, host)
+
+            version = source._version
+            assert source.reciprocal_() is source
+            assert source._version == version + 1
+            reference.reciprocal_()
+            check(source, reference)
+            check(target, host)
+        finally:
+            torch.ops.flagos.strict_host_routes(False)
+
+    @pytest.mark.dcu
+    @pytest.mark.skipif(detect_platform() != "dcu", reason="Hygon FP64 reciprocal")
+    def test_reciprocal_float64_backward_and_expanded_output(self):
+        host = torch.linspace(0.1, 3.1, 257, dtype=torch.float64).requires_grad_()
+        source = host.detach().to(DEVICE).requires_grad_()
+        grad = torch.linspace(-0.7, 0.9, 257, dtype=torch.float64)
+        device_grad = grad.to(DEVICE)
+        host_expanded = host.detach()[:1].expand(9)
+        expanded = source.detach()[:1].expand(9)
+        torch.ops.flagos.strict_host_routes(True)
+        try:
+            torch.testing.assert_close(
+                expanded.reciprocal().cpu(),
+                host_expanded.reciprocal(),
+                rtol=1e-12,
+                atol=0,
+            )
+            with pytest.raises(RuntimeError, match="single memory location"):
+                expanded.reciprocal_()
+            source.reciprocal().backward(device_grad)
+        finally:
+            torch.ops.flagos.strict_host_routes(False)
+        host.reciprocal().backward(grad)
+        assert source.grad.device == source.device
+        torch.testing.assert_close(source.grad.cpu(), host.grad, rtol=1e-12, atol=0)
+
     @pytest.mark.parametrize("dtype", FLOAT_DTYPES + INT_DTYPES)
     def test_neg_preserves_dtype(self, dtype):
         x = torch.ones(8, device=DEVICE, dtype=dtype)
