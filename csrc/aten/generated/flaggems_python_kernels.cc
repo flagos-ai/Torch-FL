@@ -3377,7 +3377,13 @@ at::Tensor & MedianOutKernelPython(const at::Tensor & self, at::Tensor & out) {
 
 static TypedSourceSlot MinFnSource("aten::min", "flag_gems.min", "1ba5dc49ab33e216e9eec64ceb79d46c43eff79e2b888e7f49f95af072178cfa", "{\"abi\": \"1ba5dc49ab33e216e9eec64ceb79d46c43eff79e2b888e7f49f95af072178cfa\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.min\", \"op\": \"aten::min\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor MinKernelPython(const at::Tensor & self) {
-  auto result = MinFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.min", {self}); }, static_cast<const at::Tensor&>(self));
+#if defined(USE_KUNLUNXIN)
+  const auto& reduction_input = self.dim() > 1 && self.numel() != 0
+      ? self.reshape({-1}) : self;
+#else
+  const auto& reduction_input = self;
+#endif
+  auto result = MinFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.min", {reduction_input}); }, static_cast<const at::Tensor&>(reduction_input));
   UnboxToFlagos(result);
   return result;
 }
