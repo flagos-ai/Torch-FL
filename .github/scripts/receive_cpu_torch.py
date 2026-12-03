@@ -24,6 +24,7 @@ import zipfile
 
 RANGE_SIZE = 8 * 1024 * 1024
 RANGE_ATTEMPTS = 4
+RANGE_WORKERS = 8
 
 
 class DeliveryError(RuntimeError):
@@ -181,12 +182,13 @@ def receive(directory, repository, artifact_id, run_id, name, digest, token):
         repository, artifact_id, run_id, name, digest, token
     )
     print(
-        f"Receiving artifact {artifact_id} ({size:,} bytes) in HTTP ranges", flush=True
+        f"Receiving artifact {artifact_id} ({size:,} bytes) in HTTP ranges with {RANGE_WORKERS} workers",
+        flush=True,
     )
     with tempfile.TemporaryDirectory(dir=directory.parent) as scratch:
         archive = Path(scratch) / "wheelhouse.zip"
         archive.touch()
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=RANGE_WORKERS) as pool:
             for _ in pool.map(
                 lambda start: fetch_range(archive, blob_url, start, size),
                 range(0, size, RANGE_SIZE),
