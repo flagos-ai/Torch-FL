@@ -5,7 +5,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 import torch_fl  # noqa: F401
-from torch_fl._platform import detect_platform
+from torch_fl._platform import build_info, detect_platform
 
 
 pytestmark = [
@@ -52,6 +52,54 @@ def test_float_arithmetic_accepts_cpu_scalar_tensors():
         assert actual.device == device.device
         assert actual.stride() == expected.stride()
         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not build_info().uses_nvidia_sdk, reason="requires NVIDIA Native Host"
+)
+def test_float_division_by_broadcast_long_without_cpu_fallback():
+    numerator = torch.arange(-6, 6, dtype=torch.float32).reshape(4, 3).t()
+    divisor = torch.tensor([[2**30 + 1], [-7], [0]], dtype=torch.long)
+    left = numerator.to("flagos:0")
+    right = divisor.to(left.device)
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        result = left / right
+    finally:
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+    expected = numerator / divisor
+    assert result.dtype == torch.float32
+    assert result.stride() == expected.stride()
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.skipif(
+    not build_info().uses_nvidia_sdk, reason="requires NVIDIA Native Host"
+)
+@pytest.mark.parametrize("mask", [(True, True, True), (False, True, False)])
+def test_layer_norm_backward_flattens_rows_without_cpu_fallback(mask):
+    x = torch.linspace(-1, 1, 120).reshape(2, 3, 4, 5).transpose(0, 1)
+    shape = x.shape[-2:]
+    weight = torch.linspace(1, 2, 20).reshape(shape)
+    bias = torch.zeros_like(weight)
+    grad = torch.linspace(-2, 1, 120).reshape(x.shape)
+    _, mean, rstd = torch.native_layer_norm(x, shape, weight, bias, 1e-5)
+    backward = torch.ops.aten.native_layer_norm_backward
+    expected = backward(grad, x, shape, mean, rstd, weight, bias, mask)
+    operands = [tensor.to("flagos:0") for tensor in (grad, x, mean, rstd, weight, bias)]
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        actual = backward(*operands[:2], shape, *operands[2:], mask)
+    finally:
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+    for result, reference in zip(actual, expected):
+        if reference is None:
+            assert result is None
+        else:
+            assert result.device.type == "flagos"
+            torch.testing.assert_close(result.cpu(), reference, rtol=2e-5, atol=2e-5)
 
 
 def test_prod_preserves_large_long_values_without_cpu_fallback():

@@ -4,6 +4,7 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <ATen/native/layer_norm.h>
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 #include "native_host/backends/nvidia/linalg.h"
@@ -3654,10 +3655,40 @@ static TypedSourceSlot NativeLayerNormFnSource("aten::native_layer_norm", "flag_
 
 static TypedSourceSlot NativeLayerNormBackwardFnSource("aten::native_layer_norm_backward", "flag_gems.layer_norm_backward", "dcfd267411cfa0074450b314cc183516f483897ea25f0e2fbbf097a11851e582", "{\"abi\": \"dcfd267411cfa0074450b314cc183516f483897ea25f0e2fbbf097a11851e582\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"::std::array<bool,3>\"}], \"host\": \"flag_gems.layer_norm_backward\", \"op\": \"aten::native_layer_norm_backward\", \"outputs\": 3, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor,at::Tensor> NativeLayerNormBackwardKernelPython(const at::Tensor & grad_out, const at::Tensor & input, at::IntArrayRef normalized_shape, const at::Tensor & mean, const at::Tensor & rstd, const ::std::optional<at::Tensor> & weight, const ::std::optional<at::Tensor> & bias, ::std::array<bool,3> output_mask) {
-  auto result = NativeLayerNormBackwardFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems.layer_norm_backward", {grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask}, 3); }, static_cast<const at::Tensor&>(grad_out), static_cast<const at::Tensor&>(input), static_cast<const at::IntArrayRef&>(normalized_shape), static_cast<const at::Tensor&>(mean), static_cast<const at::Tensor&>(rstd), static_cast<const ::std::optional<at::Tensor>&>(weight), static_cast<const ::std::optional<at::Tensor>&>(bias), static_cast<const ::std::array<bool,3>&>(output_mask));
+  auto input_rows = input;
+  auto grad_rows = grad_out;
+  auto row_shape = normalized_shape;
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  const auto dtype = input.scalar_type();
+  if (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::native_layer_norm_backward>::call(
+        grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask);
+  }
+  const auto affine_weight = weight.value_or(at::Tensor());
+  const auto affine_bias = bias.value_or(at::Tensor());
+  const auto [rows, width] =
+      at::native::_check_layer_norm_inputs(input, normalized_shape, affine_weight, affine_bias);
+  TORCH_CHECK(grad_out.sizes().equals(input.sizes()), "layer norm gradient shape must match input");
+  TORCH_CHECK(!output_mask[1] || affine_weight.defined(), "layer norm weight gradient requires weight");
+  TORCH_CHECK(!output_mask[2] || affine_bias.defined(), "layer norm bias gradient requires bias");
+  if (rows == 0 || width == 0) {
+    return {output_mask[0] ? at::empty(input.sizes(), input.options()) : at::Tensor(),
+            output_mask[1] ? at::zeros(affine_weight.sizes(), affine_weight.options()) : at::Tensor(),
+            output_mask[2] ? at::zeros(affine_bias.sizes(), affine_bias.options()) : at::Tensor()};
+  }
+  TORCH_CHECK(mean.numel() == rows && rstd.numel() == rows, "layer norm backward requires one mean and rstd per row");
+  // The published host takes its row count from input.shape[0].
+  input_rows = input.reshape({rows, width});
+  grad_rows = grad_out.reshape({rows, width});
+  row_shape = at::IntArrayRef(width);
+#endif
+  auto result = NativeLayerNormBackwardFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems.layer_norm_backward", {grad_rows, input_rows, row_shape, mean, rstd, weight, bias, output_mask}, 3); }, static_cast<const at::Tensor&>(grad_rows), static_cast<const at::Tensor&>(input_rows), static_cast<const at::IntArrayRef&>(row_shape), static_cast<const at::Tensor&>(mean), static_cast<const at::Tensor&>(rstd), static_cast<const ::std::optional<at::Tensor>&>(weight), static_cast<const ::std::optional<at::Tensor>&>(bias), static_cast<const ::std::array<bool,3>&>(output_mask));
   UnboxToFlagos(result[0]);
   UnboxToFlagos(result[1]);
   UnboxToFlagos(result[2]);
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (result[0].defined()) result[0] = result[0].view(input.sizes());
+#endif
   return {result[0], result[1], result[2]};
 }
 

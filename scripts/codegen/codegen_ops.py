@@ -1876,6 +1876,39 @@ def gen_flaggems_python_kernel(
     # Normalize layouts before either the typed or boxed FlagGems call.
     native_names = passed_names[:]
     layout_prelude, layout_names = _dot_contract_prelude(op, args)
+    if op == "native_layer_norm_backward":
+        layout_prelude += (
+            "  auto input_rows = input;\n"
+            "  auto grad_rows = grad_out;\n"
+            "  auto row_shape = normalized_shape;\n"
+            "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            "  const auto dtype = input.scalar_type();\n"
+            "  if (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16) {\n"
+            "    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::native_layer_norm_backward>::call(\n"
+            "        grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask);\n"
+            "  }\n"
+            "  const auto affine_weight = weight.value_or(at::Tensor());\n"
+            "  const auto affine_bias = bias.value_or(at::Tensor());\n"
+            "  const auto [rows, width] =\n"
+            "      at::native::_check_layer_norm_inputs(input, normalized_shape, affine_weight, affine_bias);\n"
+            '  TORCH_CHECK(grad_out.sizes().equals(input.sizes()), "layer norm gradient shape must match input");\n'
+            '  TORCH_CHECK(!output_mask[1] || affine_weight.defined(), "layer norm weight gradient requires weight");\n'
+            '  TORCH_CHECK(!output_mask[2] || affine_bias.defined(), "layer norm bias gradient requires bias");\n'
+            "  if (rows == 0 || width == 0) {\n"
+            "    return {output_mask[0] ? at::empty(input.sizes(), input.options()) : at::Tensor(),\n"
+            "            output_mask[1] ? at::zeros(affine_weight.sizes(), affine_weight.options()) : at::Tensor(),\n"
+            "            output_mask[2] ? at::zeros(affine_bias.sizes(), affine_bias.options()) : at::Tensor()};\n"
+            "  }\n"
+            '  TORCH_CHECK(mean.numel() == rows && rstd.numel() == rows, "layer norm backward requires one mean and rstd per row");\n'
+            "  // The published host takes its row count from input.shape[0].\n"
+            "  input_rows = input.reshape({rows, width});\n"
+            "  grad_rows = grad_out.reshape({rows, width});\n"
+            "  row_shape = at::IntArrayRef(width);\n"
+            "#endif\n"
+        )
+        layout_names.update(
+            input="input_rows", grad_out="grad_rows", normalized_shape="row_shape"
+        )
     if op == "slice_backward":
         # The published kernel uses linear source offsets, including when
         # CatBackward provides a gradient view with gaps between rows.
@@ -1974,6 +2007,12 @@ def gen_flaggems_python_kernel(
     elif category == "tuple_return":
         n = ret_type.count(",") + 1  # ::std::tuple<a,b> -> 2
         unbox = "\n".join(f"  UnboxToFlagos(result[{i}]);" for i in range(n))
+        if op == "native_layer_norm_backward":
+            unbox += (
+                "\n#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (result[0].defined()) result[0] = result[0].view(input.sizes());\n"
+                "#endif"
+            )
         make = ", ".join(f"result[{i}]" for i in range(n))
         body = f"  auto result = {tuple_call(n)};\n{unbox}\n  return {{{make}}};"
     elif category == "out_variant":
@@ -2610,6 +2649,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             refreshed = refreshed.replace(include, include + "\n" + header, 1)
     for native_include in (
         "#include <ATen/ScalarOps.h>",
+        "#include <ATen/native/layer_norm.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
         "#include <ATen/ops/full_native.h>",
         "#include <ATen/ops/result_type.h>",
@@ -2632,6 +2672,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("scatter_add_", "inplace", set()),
         ("mul.Tensor", "functional_pure", set()),
         ("native_layer_norm", "tuple_return", set()),
+        ("native_layer_norm_backward", "tuple_return", set()),
         ("sort.stable", "tuple_return", {"stable", "dim", "descending"}),
         ("add_.Tensor", "inplace", {"alpha"}),
         ("sub.Tensor", "functional_pure", {"alpha"}),
@@ -2685,6 +2726,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "scatter_add_": "scatter_add_",
                 "mul.Tensor": "mul",
                 "native_layer_norm": "native_layer_norm",
+                "native_layer_norm_backward": "layer_norm_backward",
                 "sort.stable": "sort_stable",
                 "add_.Tensor": "add_",
                 "sub.Tensor": "sub",

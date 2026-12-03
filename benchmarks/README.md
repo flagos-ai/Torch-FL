@@ -1,12 +1,5 @@
 # Benchmarks
 
-## BGE-M3 training on NVIDIA Native Host
-
-The [BGE-M3 benchmark](bge_m3/README.md) compares a fixed forward, backward,
-gradient clipping, and AdamW step against CUDA PyTorch on the same H100.
-It includes the experimental Sparse head fusion and the bitwise comparison
-through the optimizer step.
-
 ## Software FP8 GEMM precision and BF16 performance
 
 Capture the reference on an FP8-capable NVIDIA GPU with CUDA PyTorch. Capture

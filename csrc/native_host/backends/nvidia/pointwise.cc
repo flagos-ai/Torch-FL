@@ -21,8 +21,9 @@ namespace flagos::nvidia {
 
 cudaError_t LaunchPointwise(PointwiseOp op, bool bf16, const void* input, void* output,
                             const int64_t size, float scalar, cudaStream_t stream);
-cudaError_t LaunchDivide(const float* left, const float* right, float* out,
-                         int64_t size, PointwiseLayout layout, cudaStream_t stream);
+cudaError_t LaunchDivide(const float* left, const void* right, float* out,
+                         int64_t size, bool long_divisor, PointwiseLayout layout,
+                         cudaStream_t stream);
 cudaError_t LaunchMultiply(const void* left, const void* right, void* output, int64_t count,
                             bool bf16, PointwiseLayout layout, cudaStream_t stream);
 cudaError_t LaunchMeanLastDim(const float* input, float* output, int rows, int width,
@@ -56,13 +57,16 @@ at::Tensor TryPointwise(PointwiseOp op, const at::Tensor& input, float scalar) {
 }
 
 at::Tensor TryDivide(const at::Tensor& left, const at::Tensor& right) {
-  if (left.scalar_type() != at::kFloat || right.scalar_type() != at::kFloat ||
+  const bool long_divisor = right.scalar_type() == at::kLong;
+  if (left.scalar_type() != at::kFloat || (right.scalar_type() != at::kFloat && !long_divisor) ||
       !left.device().is_privateuseone() || left.device() != right.device() ||
       left.layout() != at::kStrided || right.layout() != at::kStrided ||
       left.is_neg() || right.is_neg() || left.has_names() || right.has_names()) {
     return {};
   }
   at::Tensor output;
+  // TensorIterator determines the FP32 output type and layout without making
+  // a temporary copy of the integer operand on the accelerator.
   auto iter = at::TensorIterator::binary_float_op(output, left, right);
   if (iter.numel() == 0) return iter.output();
   if (iter.ndim() > PointwiseLayout::max_dimensions) return {};
@@ -72,14 +76,14 @@ at::Tensor TryDivide(const at::Tensor& left, const at::Tensor& right) {
     for (int dim = 0; dim < iter.ndim(); ++dim) {
       layout.sizes[dim] = iter.shape()[dim];
       for (int arg = 0; arg < 3; ++arg)
-        layout.strides[arg][dim] = iter.strides(arg)[dim] / sizeof(float);
+        layout.strides[arg][dim] = iter.strides(arg)[dim] / iter.element_size(arg);
     }
   }
   const c10::OptionalDeviceGuard guard(left.device());
   const auto queue = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(left.device().index()));
   const auto status = LaunchDivide(
-      static_cast<const float*>(iter.data_ptr(1)), static_cast<const float*>(iter.data_ptr(2)),
-      static_cast<float*>(iter.data_ptr(0)), iter.numel(), layout, queue);
+      static_cast<const float*>(iter.data_ptr(1)), iter.data_ptr(2),
+      static_cast<float*>(iter.data_ptr(0)), iter.numel(), long_divisor, layout, queue);
   TORCH_CHECK(status == cudaSuccess, "NVIDIA SDK divide launch failed: ",
               cudaGetErrorString(status));
   return iter.output();
