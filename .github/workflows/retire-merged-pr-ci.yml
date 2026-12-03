@@ -15,10 +15,11 @@
 name: Retire merged PR CI
 
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
     branches: [main]
 
+# The merged event supplies the PR identity and needs no privileged token.
 permissions: {}
 
 # For a merged PR, join the automatic PR run's group in ci.yml. GitHub

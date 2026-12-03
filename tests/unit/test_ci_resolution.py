@@ -223,7 +223,7 @@ def test_pr_retirement_only_runs_on_main_merges_with_no_token_permissions():
         (ROOT / ".github/workflows/retire-merged-pr-ci.yml").read_text()
     )
     assert workflow[True] == {
-        "pull_request_target": {"types": ["closed"], "branches": ["main"]}
+        "pull_request": {"types": ["closed"], "branches": ["main"]}
     }
     assert workflow["permissions"] == {}
     job = workflow["jobs"]["retire"]
