@@ -21,6 +21,8 @@ def prepare_source_package(source):
     package = ModuleType("torch_fl")
     package.__path__ = [str(root)]
     package.backend_config_path = lambda: str(conf)
+    # The indexed-reduction adapter is read as source on a CPU worker.
+    package.flagos = ModuleType("torch_fl.flagos")
     build = ModuleType("torch_fl._build_config")
     # Match the default build record produced by build_native_hosts_ci.sh.
     build.PLATFORM = "ppu"

@@ -891,13 +891,20 @@ def stage_python_hosts(
         manifest["source_variants"] = policy
     if bytecode:
         manifest["source_variant_bytecode"] = bytecode
-    modules = collect_modules(
-        functions + registry_functions + list(alternatives.values())
-    )
-    for family, name, key in (
+    ranked_providers = (
         ("pad", "flag_gems.ops.pad", "padding_ranks"),
         ("index_copy", "flag_gems.ops.index_copy_", "index_copy_ranks"),
-    ):
+    )
+    sources = functions + registry_functions + list(alternatives.values())
+    if _build_config.ACCELERATOR == "thead":
+        from torch_fl.compat.flaggems.reductions import min_dim
+
+        sources.append(min_dim)
+        ranked_providers += (
+            ("index_add", "flag_gems.ops.index_add", "index_add_ranks"),
+        )
+    modules = collect_modules(sources)
+    for family, name, key in ranked_providers:
         if name in modules:
             generated, manifest[key] = stage_rank_modules(
                 modules[name], namespace, package, family
