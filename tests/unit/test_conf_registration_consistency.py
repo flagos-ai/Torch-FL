@@ -708,7 +708,7 @@ def test_conf_route_counts_are_stable():
         # aliases now have measured Ascend implementations. Five aliases extend
         # the global op universe and remain none on unrelated vendor builds.
         # Native indexing and the SDPA mask out variant use ACLNN.
-        "ascend": {"ascend": 213, "flaggems": 217, "none": 1615},
+        "ascend": {"ascend": 216, "flaggems": 217, "none": 1612},
         # The BPU is native: 34 ops route to the generated kernel layer, the
         # rest to `none`. Those kernels submit .hbm artifacts from
         # FLAGOS_BPU_OPLIB; without it each takes its own CPU round-trip, which

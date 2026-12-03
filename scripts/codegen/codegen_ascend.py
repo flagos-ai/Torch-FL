@@ -141,6 +141,9 @@ OPS = {
     "multinomial.out": ("multinomial_out", "Multinomial"),
     "linalg_solve_triangular": ("solve_triangular", "TriangularSolve"),
     "linalg_solve_triangular.out": ("solve_triangular_out", "TriangularSolve"),
+    "_linalg_solve_ex.result": ("linalg_solve_ex_result", None),
+    "linalg_lu_solve": ("linalg_lu_solve", None),
+    "linalg_lu_solve.out": ("linalg_lu_solve_out", None),
     "_linalg_svd": ("linalg_svd", "Svd"),
     # ---- unary: aclnn<Name>(self, out), out = self.shape/dtype ----
     "sqrt": ("unary", None),
@@ -5199,6 +5202,9 @@ NO_ACLNN_CATEGORIES = {
     "matrix_exp",
     "matrix_exp_out",
     "linalg_eigh",
+    "linalg_solve_ex_result",
+    "linalg_lu_solve",
+    "linalg_lu_solve_out",
     "complex_view",
     "complex_construct",
     "complex_conjugate",
@@ -5259,6 +5265,7 @@ FILE_HEADER = """\
 #include <array>
 #include <ATen/WrapDimUtils.h>
 #include <ATen/native/CPUFallback.h>
+#include <ATen/native/LinearAlgebraUtils.h>
 #include <ATen/native/ReduceOpsUtils.h>
 #include <ATen/native/Resize.h>
 #include <ATen/native/ScatterGatherChecks.h>

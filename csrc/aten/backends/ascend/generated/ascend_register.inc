@@ -43,6 +43,7 @@
   m.impl("_fused_rms_norm", WrapperPrivFusedRmsNorm);
   m.impl("_fused_rms_norm_backward", WrapperPrivFusedRmsNormBackward);
   m.impl("_linalg_eigh", WrapperPrivLinalgEigh);
+  m.impl("_linalg_solve_ex.result", WrapperPrivLinalgSolveExResult);
   m.impl("_linalg_svd", WrapperPrivLinalgSvd);
   m.impl("_log_softmax", WrapperPrivLogSoftmax);
   m.impl("_log_softmax_backward_data", WrapperPrivLogSoftmaxBackwardData);
@@ -242,6 +243,8 @@
   m.impl("leaky_relu_backward", WrapperLeakyReluBackward);
   m.impl("lerp_.Scalar", WrapperLerpInplaceScalar);
   m.impl("lift_fresh", WrapperLiftFresh);
+  m.impl("linalg_lu_solve", WrapperLinalgLuSolve);
+  m.impl("linalg_lu_solve.out", WrapperLinalgLuSolveOut);
   m.impl("linalg_matrix_exp", WrapperLinalgMatrixExp);
   m.impl("linalg_matrix_exp.out", WrapperLinalgMatrixExpOut);
   m.impl("linalg_qr", WrapperLinalgQr);
