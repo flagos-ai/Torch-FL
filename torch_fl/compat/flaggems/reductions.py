@@ -247,7 +247,7 @@ def _launch(
             largest_offset = rows * width - 1
 
 
-def _reduce(inp, dim, keepdim, *, minimum, return_values, op):
+def _reduce(inp, dim, keepdim, *, minimum, return_values, op, return_indices=True):
     rank = inp.ndim
     if dim is None:
         row_shape = row_strides = ()
@@ -302,13 +302,32 @@ def _reduce(inp, dim, keepdim, *, minimum, return_values, op):
             minimum=minimum,
             write_values=return_values,
         )
-        if narrow_indices:
+        if narrow_indices and return_indices:
             indices = indices.to(torch.int64)
+    if not return_indices:
+        return values
     return (values, indices) if return_values else indices
 
 
 def argmin(inp, dim=None, keepdim=False):
     return _reduce(inp, dim, keepdim, minimum=True, return_values=False, op="argmin")
+
+
+def amin(inp, dims, output_shape):
+    # The wrapper passes validated axes in ascending order. Reduce the
+    # innermost axes first and retain their size-one slots until the last view.
+    axes = (None,) if len(dims) == inp.ndim else reversed(dims)
+    for dim in axes:
+        inp = _reduce(
+            inp,
+            dim,
+            keepdim=True,
+            minimum=True,
+            return_values=True,
+            op="amin",
+            return_indices=False,
+        )
+    return inp.view(output_shape)
 
 
 def max_dim(inp, dim, keepdim=False):

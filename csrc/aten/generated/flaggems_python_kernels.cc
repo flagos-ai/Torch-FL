@@ -4,6 +4,9 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <limits>
+#include <ATen/ops/unsqueeze_native.h>
+#include <ATen/ops/full.h>
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 #include "native_host/backends/nvidia/linalg.h"
@@ -856,6 +859,24 @@ at::Tensor AmaxKernelPython(const at::Tensor & self, at::IntArrayRef dim, bool k
 
 static TypedSourceSlot AminFnSource("aten::amin", "flag_gems.amin", "7cab71fe4bd12496fc6d3da2a73d7209e20329847c488a950ec11d5409ee3154", "{\"abi\": \"7cab71fe4bd12496fc6d3da2a73d7209e20329847c488a950ec11d5409ee3154\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.amin\", \"op\": \"aten::amin\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AminKernelPython(const at::Tensor & self, at::IntArrayRef dim, bool keepdim) {
+  const auto dtype = self.scalar_type();
+  if ((dtype == at::kBool || dtype == at::kByte || dtype == at::kChar ||
+       dtype == at::kShort || dtype == at::kInt || dtype == at::kLong ||
+       dtype == at::kDouble) &&
+      !FlagGemsRejectsOpDtype("amin", dtype)) {
+    if (self.numel() == 0) {
+      at::native::zero_numel_check_dims(self, dim, "amin()");
+    }
+    const auto mask = at::native::make_dim_mask(dim, self.dim());
+    at::DimVector axes;
+    for (const auto axis : c10::irange(self.dim())) {
+      if (mask[axis]) axes.push_back(axis);
+    }
+    const auto shape = at::native::shape_from_dim_mask(self, mask, keepdim);
+    return CallPythonOp_Generic(
+        "torch_fl.compat.flaggems.reductions.amin",
+        {self, at::IntArrayRef(axes), at::IntArrayRef(shape)});
+  }
   auto result = AminFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.amin", {self, dim, keepdim}); }, static_cast<const at::Tensor&>(self), static_cast<const at::IntArrayRef&>(dim), static_cast<const bool&>(keepdim));
   UnboxToFlagos(result);
   return result;
@@ -1826,6 +1847,36 @@ at::Tensor EqScalarKernelPython(const at::Tensor & self, const at::Scalar & othe
 
 static TypedSourceSlot EqTensorFnSource("aten::eq.Tensor", "flag_gems.eq", "47f052b05e27b327c1ca19a6a20a718e19876dec41f5b1d960f5024f12c653cb", "{\"abi\": \"47f052b05e27b327c1ca19a6a20a718e19876dec41f5b1d960f5024f12c653cb\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.eq\", \"op\": \"aten::eq.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor EqTensorKernelPython(const at::Tensor & self, const at::Tensor & other) {
+#if !defined(USE_CAMBRICON)
+  if (self.scalar_type() == at::kDouble && other.scalar_type() == at::kDouble &&
+      self.device() == other.device()) {
+#if defined(USE_KUNLUNXIN)
+    // P800's default routes lack integer bitwise kernels. Each Short
+    // is exactly representable in the provider's Float comparison.
+    if (self.numel() == 0 || other.numel() == 0) {
+      return at::empty(at::infer_size(self.sizes(), other.sizes()),
+                       self.options().dtype(at::kBool));
+    }
+    const auto words = at::native::unsqueeze(self, -1).view(at::kShort);
+    const auto other_words = at::native::unsqueeze(other, -1).view(at::kShort);
+    const auto zero_sign = at::full({1}, std::numeric_limits<int64_t>::min(),
+                                   self.options().dtype(at::kLong)).view(at::kShort);
+    const auto is_zero = [&](const at::Tensor& value) {
+      return value.eq(0).all(-1).logical_or(value.eq(zero_sign).all(-1));
+    };
+    const auto same_bits = words.eq(other_words).all(-1);
+    const auto both_zero = is_zero(words).logical_and(is_zero(other_words));
+#else
+    constexpr int64_t magnitude_mask = 0x7fff'ffff'ffff'ffff;
+    const auto bits = self.view(at::kLong);
+    const auto difference = bits.bitwise_xor(other.view(at::kLong));
+    const auto same_bits = difference.eq(0);
+    const auto both_zero = bits.bitwise_and(magnitude_mask).eq(0).logical_and(
+        difference.bitwise_and(magnitude_mask).eq(0));
+#endif
+    return same_bits.logical_or(both_zero).logical_and(self.isnan().logical_not());
+  }
+#endif
   auto result = EqTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.eq", {self, other}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other));
   UnboxToFlagos(result);
   return result;

@@ -1326,7 +1326,66 @@ def gen_flaggems_python_kernel(
         return expression
 
     def finish(body, prelude=""):
-        if op == "argmin":
+        if op == "eq.Tensor":
+            # AminBackward compares the output with the original Double
+            # operands. The published generic comparator rounds both to Float.
+            # Cambricon supplies a separate comparator without narrowing.
+            prelude += (
+                "#if !defined(USE_CAMBRICON)\n"
+                "  if (self.scalar_type() == at::kDouble && other.scalar_type() == at::kDouble &&\n"
+                "      self.device() == other.device()) {\n"
+                "#if defined(USE_KUNLUNXIN)\n"
+                "    // P800's default routes lack integer bitwise kernels. Each Short\n"
+                "    // is exactly representable in the provider's Float comparison.\n"
+                "    if (self.numel() == 0 || other.numel() == 0) {\n"
+                "      return at::empty(at::infer_size(self.sizes(), other.sizes()),\n"
+                "                       self.options().dtype(at::kBool));\n"
+                "    }\n"
+                "    const auto words = at::native::unsqueeze(self, -1).view(at::kShort);\n"
+                "    const auto other_words = at::native::unsqueeze(other, -1).view(at::kShort);\n"
+                "    const auto zero_sign = at::full({1}, std::numeric_limits<int64_t>::min(),\n"
+                "                                   self.options().dtype(at::kLong)).view(at::kShort);\n"
+                "    const auto is_zero = [&](const at::Tensor& value) {\n"
+                "      return value.eq(0).all(-1).logical_or(value.eq(zero_sign).all(-1));\n"
+                "    };\n"
+                "    const auto same_bits = words.eq(other_words).all(-1);\n"
+                "    const auto both_zero = is_zero(words).logical_and(is_zero(other_words));\n"
+                "#else\n"
+                "    constexpr int64_t magnitude_mask = 0x7fff'ffff'ffff'ffff;\n"
+                "    const auto bits = self.view(at::kLong);\n"
+                "    const auto difference = bits.bitwise_xor(other.view(at::kLong));\n"
+                "    const auto same_bits = difference.eq(0);\n"
+                "    const auto both_zero = bits.bitwise_and(magnitude_mask).eq(0).logical_and(\n"
+                "        difference.bitwise_and(magnitude_mask).eq(0));\n"
+                "#endif\n"
+                "    return same_bits.logical_or(both_zero).logical_and(self.isnan().logical_not());\n"
+                "  }\n"
+                "#endif\n"
+            )
+        elif op == "amin":
+            # The published generic provider rejects these dtypes, and the
+            # Kunlunxin explicit-axis provider narrows its loads to FP32.
+            prelude += (
+                "  const auto dtype = self.scalar_type();\n"
+                "  if ((dtype == at::kBool || dtype == at::kByte || dtype == at::kChar ||\n"
+                "       dtype == at::kShort || dtype == at::kInt || dtype == at::kLong ||\n"
+                "       dtype == at::kDouble) &&\n"
+                '      !FlagGemsRejectsOpDtype("amin", dtype)) {\n'
+                "    if (self.numel() == 0) {\n"
+                '      at::native::zero_numel_check_dims(self, dim, "amin()");\n'
+                "    }\n"
+                "    const auto mask = at::native::make_dim_mask(dim, self.dim());\n"
+                "    at::DimVector axes;\n"
+                "    for (const auto axis : c10::irange(self.dim())) {\n"
+                "      if (mask[axis]) axes.push_back(axis);\n"
+                "    }\n"
+                "    const auto shape = at::native::shape_from_dim_mask(self, mask, keepdim);\n"
+                "    return CallPythonOp_Generic(\n"
+                '        "torch_fl.compat.flaggems.reductions.amin",\n'
+                "        {self, at::IntArrayRef(axes), at::IntArrayRef(shape)});\n"
+                "  }\n"
+            )
+        elif op == "argmin":
             prelude += (
                 '  TORCH_CHECK(!self.is_complex(), "argmin(): does not support complex input");\n'
                 '  TORCH_CHECK(self.scalar_type() != at::kBool, "argmin(): does not support bool input");\n'
@@ -2608,19 +2667,24 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
     ):
         if header not in refreshed:
             refreshed = refreshed.replace(include, include + "\n" + header, 1)
+    header_section = refreshed.partition("namespace at::native::flagos")[0]
     for native_include in (
+        "#include <limits>",
         "#include <ATen/ScalarOps.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
+        "#include <ATen/ops/full.h>",
         "#include <ATen/ops/full_native.h>",
         "#include <ATen/ops/result_type.h>",
+        "#include <ATen/ops/unsqueeze_native.h>",
     ):
-        if native_include not in refreshed:
+        if native_include not in header_section:
             refreshed = refreshed.replace(
                 '#include "ops.h"', '#include "ops.h"\n' + native_include, 1
             )
     for op, category, keywords in (
         ("add.Tensor", "functional_pure", {"alpha"}),
         ("div.Tensor", "functional_pure", set()),
+        ("eq.Tensor", "functional_pure", set()),
         ("addmm", "functional_pure", {"beta", "alpha"}),
         ("addmm.out", "out_variant_gemskwout", {"beta", "alpha", "out"}),
         ("constant_pad_nd", "functional_pure", set()),
@@ -2653,6 +2717,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("slice_backward", "functional_pure", set()),
         ("where.self", "functional_pure", set()),
         *((op, "functional_pure", set()) for op in FLAGGEMS_HCU_METADATA_ADAPTERS),
+        ("amin", "functional_pure", set()),
         ("argmin", "functional_pure", set()),
         ("max.dim", "tuple_return", set()),
         ("min.dim", "tuple_return", set()),
@@ -2674,6 +2739,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             + {
                 "add.Tensor": "add",
                 "div.Tensor": "true_divide",
+                "eq.Tensor": "eq",
                 "addmm": "addmm",
                 "addmm.out": "addmm_out",
                 "constant_pad_nd": "constant_pad_nd",
@@ -2709,6 +2775,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "transpose.int": "transpose",
                 "unsqueeze": "unsqueeze",
                 "slice.Tensor": "slice",
+                "amin": "amin",
                 **FLAGGEMS_REDUCTION_ADAPTERS,
             }[op]
         )

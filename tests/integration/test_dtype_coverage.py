@@ -31,7 +31,7 @@ import os
 
 import pytest
 import torch
-import torch_fl  # noqa: F401
+import torch_fl
 from platform_support import detect_platform
 
 
@@ -76,6 +76,7 @@ _REFERENCE_NEG_IS_ASCEND_ONLY = detect_platform() != "ascend"
 # disagreement is arithmetic rather than a missing kernel.
 _GCU = detect_platform() == "gcu"
 _MUSA = detect_platform() == "musa"
+_KUNLUNXIN = torch_fl._platform.build_info().vendor == "kunlunxin"
 
 
 # Two operations have no route at all on a wheel whose conf serves neither of
@@ -310,6 +311,49 @@ class TestUnaryDtypeSupport:
 class TestBinaryDtypeSupport:
     """Binary operations must handle dtype promotion correctly."""
 
+    @pytest.mark.skipif(
+        not _KUNLUNXIN, reason="exercises the P800 FP64 comparison path"
+    )
+    def test_p800_float64_equality_preserves_precision(self):
+        host = torch.tensor(
+            [
+                -0.0,
+                0.0,
+                2**-1074,
+                -(2**-1074),
+                1.0,
+                1.0 + 2**-52,
+                1e300,
+                1e301,
+                float("inf"),
+                -float("inf"),
+                float("nan"),
+            ],
+            dtype=torch.float64,
+        ).repeat_interleave(2)
+        count = host.numel() // 2
+
+        def operands(storage):
+            return (
+                (
+                    storage.as_strided((count, 1), (2, 1)),
+                    storage.as_strided((count,), (2,), 1),
+                ),
+                (storage.as_strided((), ()), storage.as_strided((), (), 2)),
+                (
+                    storage.as_strided((0, 1), (2, 1)),
+                    storage.as_strided((1, 4), (0, 2)),
+                ),
+            )
+
+        device = host.to(DEVICE)
+        for reference, candidate in zip(operands(host), operands(device)):
+            actual = torch.eq(*candidate)
+            assert actual.device == device.device
+            torch.testing.assert_close(
+                actual.cpu(), torch.eq(*reference), rtol=0, atol=0
+            )
+
     @pytest.mark.parametrize("dtype", ALL_DTYPES)
     def test_add_same_dtype(self, dtype):
         a = torch.ones(4, device=DEVICE, dtype=dtype)
@@ -456,6 +500,22 @@ class TestReductionDtypeSupport:
             x = torch.randint(0, 10, (8,), device=DEVICE, dtype=dtype)
         result = torch.max(x)
         assert result.dtype == dtype
+
+    @pytest.mark.skipif(not _MUSA, reason="requires the MUSA FP64 device routes")
+    def test_float64_amin_backward_distinguishes_near_ties(self):
+        host = torch.tensor(
+            [1.0, 1.0, 1.0 + 2**-52], dtype=torch.float64, requires_grad=True
+        )
+        data = host.detach().to(DEVICE).requires_grad_()
+        expected = torch.amin(host, dim=0)
+        actual = torch.amin(data, dim=0)
+        assert actual.device == data.device
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+        weight = torch.tensor(1.0 + 2**-45, dtype=torch.float64)
+        (expected_grad,) = torch.autograd.grad(expected, host, weight)
+        (actual_grad,) = torch.autograd.grad(actual, data, weight.to(DEVICE))
+        assert actual_grad.device == data.device
+        torch.testing.assert_close(actual_grad.cpu(), expected_grad, rtol=0, atol=0)
 
 
 class TestCopyDtypeSupport:
