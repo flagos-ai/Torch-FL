@@ -4,6 +4,11 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <ATen/DimVector.h>
+#include <c10/util/safe_numerics.h>
+#include <ATen/native/Resize.h>
+#include <ATen/native/Padding.h>
+#include <ATen/MemoryOverlap.h>
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 #include "native_host/backends/nvidia/linalg.h"
@@ -4017,7 +4022,34 @@ at::Tensor ReflectionPad1dKernelPython(const at::Tensor & self, at::IntArrayRef 
 
 static TypedSourceSlot ReflectionPad1dOutFnSource("aten::reflection_pad1d.out", "flag_gems.reflection_pad1d_out", "5f7e56e43244d6d56c91e52639383a867d1504a454537bdaee1d9f16e938935f", "{\"abi\": \"5f7e56e43244d6d56c91e52639383a867d1504a454537bdaee1d9f16e938935f\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.reflection_pad1d_out\", \"op\": \"aten::reflection_pad1d.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & ReflectionPad1dOutKernelPython(const at::Tensor & self, at::IntArrayRef padding, at::Tensor & out) {
-  ReflectionPad1dOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.reflection_pad1d_out", {self, padding, out}); }, static_cast<const at::Tensor&>(self), static_cast<const at::IntArrayRef&>(padding), static_cast<const at::Tensor&>(out));
+  at::native::padding::check_valid_input<1>(self, padding);
+  TORCH_CHECK(out.device() == self.device(), "out must be on the same device as input");
+  TORCH_CHECK(out.scalar_type() == self.scalar_type(), "out dtype must match input dtype");
+  at::DimVector sizes(self.sizes().begin(), self.sizes().end());
+  for (int i = 0; i < 1; ++i) {
+    auto& size = sizes[sizes.size() - 1 - i];
+    const auto left = padding[2 * i];
+    const auto right = padding[2 * i + 1];
+    TORCH_CHECK(left < size && right < size, "padding must be less than the input dimension");
+    TORCH_CHECK(!c10::add_overflows(size, left, &size) &&
+                !c10::add_overflows(size, right, &size) && size > 0,
+                "invalid reflection padding output size");
+  }
+  if (self.numel() == 0) {
+    at::native::resize_output(out, sizes);
+    return out;
+  }
+  const bool matching_shape = out.sizes().equals(sizes);
+  if (matching_shape) at::assert_no_internal_overlap(out);
+  // Preserve the destination view and isolate reads when out aliases self.
+  auto buffer = matching_shape && out.is_contiguous() && !out.is_alias_of(self)
+      ? out : at::empty(sizes, self.options());
+  auto result = ReflectionPad1dOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.reflection_pad1d_out", {self, padding, buffer}); }, static_cast<const at::Tensor&>(self), static_cast<const at::IntArrayRef&>(padding), static_cast<const at::Tensor&>(buffer));
+  if (!result.is_same(out)) {
+    UnboxToFlagos(result);
+    at::native::resize_output(out, result.sizes());
+    out.copy_(result);
+  }
   return out;
 }
 
@@ -4037,7 +4069,34 @@ at::Tensor ReflectionPad2dKernelPython(const at::Tensor & self, at::IntArrayRef 
 
 static TypedSourceSlot ReflectionPad2dOutFnSource("aten::reflection_pad2d.out", "flag_gems.reflection_pad2d_out", "fe8a906ebe62ba2e781bdc2fd9d18074882572b7574421dd558522942499562f", "{\"abi\": \"fe8a906ebe62ba2e781bdc2fd9d18074882572b7574421dd558522942499562f\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.reflection_pad2d_out\", \"op\": \"aten::reflection_pad2d.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & ReflectionPad2dOutKernelPython(const at::Tensor & self, at::IntArrayRef padding, at::Tensor & out) {
-  ReflectionPad2dOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.reflection_pad2d_out", {self, padding, out}); }, static_cast<const at::Tensor&>(self), static_cast<const at::IntArrayRef&>(padding), static_cast<const at::Tensor&>(out));
+  at::native::padding::check_valid_input<2>(self, padding);
+  TORCH_CHECK(out.device() == self.device(), "out must be on the same device as input");
+  TORCH_CHECK(out.scalar_type() == self.scalar_type(), "out dtype must match input dtype");
+  at::DimVector sizes(self.sizes().begin(), self.sizes().end());
+  for (int i = 0; i < 2; ++i) {
+    auto& size = sizes[sizes.size() - 1 - i];
+    const auto left = padding[2 * i];
+    const auto right = padding[2 * i + 1];
+    TORCH_CHECK(left < size && right < size, "padding must be less than the input dimension");
+    TORCH_CHECK(!c10::add_overflows(size, left, &size) &&
+                !c10::add_overflows(size, right, &size) && size > 0,
+                "invalid reflection padding output size");
+  }
+  if (self.numel() == 0) {
+    at::native::resize_output(out, sizes);
+    return out;
+  }
+  const bool matching_shape = out.sizes().equals(sizes);
+  if (matching_shape) at::assert_no_internal_overlap(out);
+  // Preserve the destination view and isolate reads when out aliases self.
+  auto buffer = matching_shape && out.is_contiguous() && !out.is_alias_of(self)
+      ? out : at::empty(sizes, self.options());
+  auto result = ReflectionPad2dOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.reflection_pad2d_out", {self, padding, buffer}); }, static_cast<const at::Tensor&>(self), static_cast<const at::IntArrayRef&>(padding), static_cast<const at::Tensor&>(buffer));
+  if (!result.is_same(out)) {
+    UnboxToFlagos(result);
+    at::native::resize_output(out, result.sizes());
+    out.copy_(result);
+  }
   return out;
 }
 
