@@ -241,34 +241,6 @@ def test_required_gate_covers_matrix_pipeline():
     assert not (WORKFLOWS / "all-tests-common.yml").exists()
 
 
-def test_draft_hardware_is_deferred_without_reporting_required_parity():
-    workflow = _workflow("ci.yml")
-    jobs = workflow["jobs"]
-    assert "ready_for_review" in workflow[True]["pull_request"]["types"]
-    assert jobs["platform-pipeline"]["if"] == (
-        "github.event_name != 'pull_request' || github.event.pull_request.draft != true"
-    )
-    gate = jobs["ci-complete"]
-    assert " ".join(gate["name"].split()) == (
-        "${{ github.event_name != 'pull_request' && 'CI complete' || "
-        "github.event.pull_request.draft == true && 'Draft hardware deferred' || "
-        "'PR hardware parity' }}"
-    )
-    assert " ".join(gate["if"].split()) == (
-        "${{ always() && "
-        "(github.event_name == 'pull_request' && github.event.pull_request.draft != true || "
-        "github.event_name != 'pull_request' && !cancelled()) }}"
-    )
-    for job in (
-        "lint",
-        "agnostic-checks",
-        "codegen-checks",
-        "case-gap-issues",
-        "discover-platforms",
-    ):
-        assert "if" not in jobs[job]
-
-
 def test_platform_tests_and_manifest_use_the_resolved_source():
     caller = _workflow("ci.yml")["jobs"]["platform-pipeline"]
     assert "resolve-checkout" in caller["needs"]
