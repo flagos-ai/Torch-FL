@@ -122,6 +122,27 @@ def _workflow(name):
     return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
 
 
+def test_ascend_installs_the_default_native_host_wheel_before_the_full_suite():
+    config = yaml.safe_load((CONFIGS / "ascend.yml").read_text())
+    assert config["integration_environment"]["FLAGCICD_NATIVE_HOST_DEFAULT"] == "1"
+    assert config["integration_environment"]["FLAGCICD_ASCEND_PARALLEL_TESTS"] == "1"
+    steps = _workflow("integration-tests.yml")["jobs"]["integration-tests"]["steps"]
+    order = {step["id"]: index for index, step in enumerate(steps) if "id" in step}
+    assert (
+        order["receive-wheelhouse"]
+        < order["setup"]
+        < order["build"]
+        < order["validate"]
+        < order["install"]
+        < order["integration-tests"]
+    )
+    assert "--build-default" in steps[order["build"]]["run"]
+    install = steps[order["install"]]["run"]
+    assert "--check-native-host-backend" in install
+    assert "record_native_host_wheel.py --wheel dist/*.whl" in install
+    assert "torch-fl-native-host-install" in install
+
+
 def test_case_gate_runs_the_trusted_controller_against_submitted_data():
     workflow = _workflow("case-gap-issues.yml")
     assert set(workflow[True]) == {

@@ -337,7 +337,7 @@ fi
 
 cd "$REPO_ROOT"
 
-if [[ "$CI_STAGE" == "build" ]]; then
+if [[ "$CI_STAGE" == "build" && "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" != 1 ]]; then
   # Prebuild so package_data sees libtorch_fl.so before the common workflow
   # invokes python -m build. The following wheel build is incremental. The
   # integration job downloads this artifact and must not rebuild from source.

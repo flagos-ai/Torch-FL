@@ -44,6 +44,16 @@ against the hosted manifest checksum and every wheel hash. Each job installs
 from its own verified copy. An absent or invalid copy uses the range download.
 A successful main push can seed the runner cache for later jobs.
 
+Ascend builds and preflights one default Native Host wheel before starting its
+integration groups. The job checks the installed package against the wheel
+receipt. The environment and startup checks see the full device topology.
+When AscendCL and Torch-FL confirm four disjoint pairs, the vendor selection
+splits whole pytest files across those pairs and checks that every selected
+test ID appears exactly once. The portable, FlagGems, common and native-source
+groups also run on disjoint pairs within one job. Each worker uses a private
+working directory and the job's shared CANN compiler cache. Plans with explicit
+device affinity or insufficient verified devices keep the serial schedule.
+
 Platform jobs run in parallel. Within each job, groups run in manifest order
 by default. On Hygon, the native wheel build starts alongside the integration
 environment check when the runner verifies eight distinct devices and the

@@ -47,12 +47,16 @@ paths_watch:
   - csrc/runtime/allocator/backends/ascend_memory.h
   - .github/scripts/hooks/set_env_ascend.sh
   - .github/scripts/set_env_ascend.sh
+  - .github/scripts/run_ascend_vendor_shards.py
+  - .github/scripts/run_ascend_integration_groups.py
   - scripts/vendor/patch_triton_ascend.py
   - scripts/codegen/codegen_ascend.py
 
 container_volumes: []
 
-integration_environment: {}
+integration_environment:
+  FLAGCICD_NATIVE_HOST_DEFAULT: "1"
+  FLAGCICD_ASCEND_PARALLEL_TESTS: "1"
 
 container_options: >-
   --privileged
