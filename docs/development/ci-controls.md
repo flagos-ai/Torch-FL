@@ -15,7 +15,10 @@ test groups come from the shared integration manifest.
 The automatic pull request plan requires the ten hardware lanes `apple`,
 `ascend`, `enflame`, `hygon`, `iluvatar`, `kunlunxin`, `metax`, `mthreads`,
 `nvidia` and `thead`. It retains the changed files for audit. The workflow
-starts on PR creation, updates, reopening and marking a draft ready for review.
+starts on PR creation, head updates and reopening, including for drafts.
+Marking a draft ready for review preserves its hardware run and triggers the
+separate AI review. If the merge revision is out of date, update the PR branch
+to request a new hardware check.
 
 FlagCICD Entry uses `paths_watch` in the platform configs for diff-based
 diagnostic selection. Selection there retains both paths when a file moves.

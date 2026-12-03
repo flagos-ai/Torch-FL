@@ -25,7 +25,8 @@ on:
   push:
     branches: [main, dev, devops, dev-hygon, dev-thead, dev-musa, iluvatar_build_and_test]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    # Drafts already run hardware CI. Keep that run when they are marked ready.
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
       profile:
