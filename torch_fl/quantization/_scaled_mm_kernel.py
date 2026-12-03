@@ -58,13 +58,17 @@ def _epilogue(
     bias,
     cols,
     n,
+    k: tl.constexpr,
     bias_stride: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     FP8_OUTPUT: tl.constexpr,
 ):
-    value = acc * (tl.load(scale_a) * tl.load(scale_b))
-    if HAS_BIAS:
-        value += tl.load(bias + cols.to(tl.int64) * bias_stride, cols < n, other=0)
+    # CUDA returns zeros for an empty K before applying scales or bias.
+    value = acc
+    if k > 0:
+        value *= tl.load(scale_a) * tl.load(scale_b)
+        if HAS_BIAS:
+            value += tl.load(bias + cols.to(tl.int64) * bias_stride, cols < n, other=0)
     if FP8_OUTPUT:
         value = _encode_e4m3fn(value)
     return value
@@ -119,6 +123,7 @@ def _scaled_mv(
         bias,
         cols,
         n,
+        k,
         bias_stride,
         HAS_BIAS,
         FP8_OUTPUT,
@@ -189,13 +194,13 @@ def _scaled_mm(
         quantum = ((127 + exponent) << 23).to(tl.float32, bitcast=True)
         acc = libdevice.rint((acc * 65536.0) * inverse[None, :]) * quantum[None, :]
     value = _epilogue(
-        acc, scale_a, scale_b, bias, cols, n, bias_stride, HAS_BIAS, FP8_OUTPUT
+        acc, scale_a, scale_b, bias, cols, n, k, bias_stride, HAS_BIAS, FP8_OUTPUT
     )
     ptr = out + rows[:, None].to(tl.int64) * om + cols[None, :].to(tl.int64) * on
     tl.store(ptr, value, (rows[:, None] < m) & (cols[None, :] < n))
 
 
-def launch_scaled_mm(a, b, scale_a, scale_b, bias, out, *, fp8_output):
+def launch_software_scaled_mm(a, b, scale_a, scale_b, bias, out, *, fp8_output):
     m, k = a.shape
     n = b.size(1)
     operands = (a, b, scale_a, scale_b, scale_a if bias is None else bias, out)

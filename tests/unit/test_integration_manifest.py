@@ -80,6 +80,7 @@ _CONFIG_DIR = _REPO / ".github/configs"
 # composition exactly, so wiring a platform in or out is a visible edit here,
 # and the check cannot quietly become a description of a pipeline nobody runs.
 _KNOWN_GAPS = {
+    "bw1000_fp8_ci": tuple(p for p in _PLATFORMS if p != "hygon"),
     "native_source_hosts": tuple(p for p in _PLATFORMS if p != "ascend"),
     "native_source_hosts_metax": tuple(p for p in _PLATFORMS if p != "metax"),
     "native_source_hosts_hygon": tuple(p for p in _PLATFORMS if p != "hygon"),
@@ -334,6 +335,18 @@ def test_each_platform_runs_the_manifest_in_manifest_order(platform):
     ]
 
 
+def test_bw1000_fp8_diagnostic_runs_after_environment():
+    environment, diagnostic = composed_steps("hygon")[:2]
+    assert environment["manifest_id"] == "environment"
+    assert diagnostic["manifest_id"] == "bw1000_fp8_ci"
+    assert diagnostic["command"].startswith(
+        'python "$GITHUB_WORKSPACE/benchmarks/bw1000_fp8_ci.py"'
+    )
+    assert (
+        '--output "$FLAGCICD_REPORT_DIR/bw1000-fp8-perf.json"' in diagnostic["command"]
+    )
+
+
 @pytest.mark.parametrize("platform", ("hygon", "metax", "nvidia", "thead"))
 def test_portable_operator_contracts_run_on_the_ordinary_wheel(platform):
     groups = [g for g in composed_steps(platform) if g["manifest_id"] == "vendor_ops"]
@@ -487,9 +500,16 @@ def test_every_expectation_key_is_one_the_check_script_reads(platform):
 
 
 _COMMAND_VARIABLE = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?")
-# Set by GitHub Actions for every runner and by the image for the python
-# toolchain; no config states them and none needs to.
-_RUNNER_VARIABLES = {"GITHUB_WORKSPACE", "HOME", "PATH", "PYTHONPATH", "RUNNER_TEMP"}
+# Supplied by GitHub Actions, the Python environment, or the integration
+# workflow's wheel-only workspace step.
+_RUNNER_VARIABLES = {
+    "FLAGCICD_REPORT_DIR",
+    "GITHUB_WORKSPACE",
+    "HOME",
+    "PATH",
+    "PYTHONPATH",
+    "RUNNER_TEMP",
+}
 
 
 @pytest.mark.parametrize("platform", _PLATFORMS)

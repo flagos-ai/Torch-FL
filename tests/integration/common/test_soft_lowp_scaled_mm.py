@@ -7,6 +7,11 @@ import torch
 import torch_fl
 
 
+def _supports_fp8_scaled_mm():
+    capability = getattr(torch.ops.flagos, "_has_software_scaled_mm", None)
+    return capability is not None and capability()
+
+
 @pytest.mark.anyplatform
 def test_fp8_scaled_mm_validates_out_before_resize():
     device = torch.device("flagos:0")
@@ -18,9 +23,10 @@ def test_fp8_scaled_mm_validates_out_before_resize():
     original = torch.ops.flagos.cpu_fallback_allowed()
     torch.ops.flagos.strict_host_routes(True)
     try:
-        if getattr(torch.ops.flagos, "_has_software_scaled_mm", None) is None:
-            with pytest.raises(RuntimeError, match="CPU fallback.*_scaled_mm"):
+        if not _supports_fp8_scaled_mm():
+            with pytest.raises(RuntimeError, match=r"CPU fallback.*_scaled_mm"):
                 torch.ops.aten._scaled_mm.out(a, b, scale, scale, out=out)
+            assert out.shape == (1,)
             return
         op = torch.ops.aten._scaled_mm.out
         with pytest.raises(RuntimeError, match="per-tensor FP32 scales"):
@@ -48,6 +54,8 @@ def test_fp8_scaled_mm_validates_out_before_resize():
         (torch.bfloat16, (33, 96, 48)),
         (torch.float32, (33, 96, 48)),
         (torch.float32, (128, 512, 256)),
+        (None, (1, 0, 16)),
+        (torch.bfloat16, (16, 0, 16)),
     ],
 )
 def test_tensorwise_fp8_scaled_mm(out_dtype, shape):
@@ -55,7 +63,8 @@ def test_tensorwise_fp8_scaled_mm(out_dtype, shape):
     dtype = torch.float8_e4m3fn
     a = ((torch.arange(m * k).reshape(m, k) % 9 - 4) / 4).to(dtype)
     b = ((torch.arange(n * k).reshape(n, k) % 13 - 6) / 4).to(dtype).t()
-    scale_a, scale_b = torch.tensor(0.5), torch.tensor(0.25)
+    scale_a = torch.tensor(0.5 if k else float("inf"))
+    scale_b = torch.tensor(0.25)
     bias = (
         (torch.arange(n, dtype=torch.float32) / 16).to(out_dtype)
         if out_dtype in (torch.float16, torch.bfloat16)
@@ -63,9 +72,12 @@ def test_tensorwise_fp8_scaled_mm(out_dtype, shape):
     )
     # These dyadic fixtures have exactly representable FP32 sums, including
     # after scaling and adding bias. The oracle also runs on CPUs without FP8 GEMM.
-    expected = (a.float() @ b.float()) * (scale_a * scale_b)
-    if bias is not None:
-        expected += bias.float()
+    expected = a.float() @ b.float()
+    # CUDA returns the zero result before applying either epilogue operation.
+    if k:
+        expected *= scale_a * scale_b
+        if bias is not None:
+            expected += bias.float()
     expected = expected.to(out_dtype or dtype)
 
     device = torch.device("flagos:0")
@@ -76,18 +88,15 @@ def test_tensorwise_fp8_scaled_mm(out_dtype, shape):
     scale_a, scale_b = scale_a.to(device), scale_b.to(device)
     if bias is not None:
         bias = bias.to(device)
-    supported = getattr(torch.ops.flagos, "_has_software_scaled_mm", None)
-
     originally_allowed = torch.ops.flagos.cpu_fallback_allowed()
     torch.ops.flagos.strict_host_routes(True)
     try:
-        if supported is None:
-            with pytest.raises(RuntimeError, match="CPU fallback.*_scaled_mm"):
+        if not _supports_fp8_scaled_mm():
+            with pytest.raises(RuntimeError, match=r"CPU fallback.*_scaled_mm"):
                 torch._scaled_mm(
                     left, right, scale_a, scale_b, bias=bias, out_dtype=out_dtype
                 )
             return
-        assert supported()
         out = torch.empty((n, m), dtype=expected.dtype, device=device).t()
         result = torch._scaled_mm(
             left, right, scale_a, scale_b, bias=bias, out_dtype=out_dtype
@@ -155,8 +164,8 @@ def test_fp8_scaled_mm_packed_codes_and_masked_tiles(m, k, n):
     originally_allowed = torch.ops.flagos.cpu_fallback_allowed()
     torch.ops.flagos.strict_host_routes(True)
     try:
-        if getattr(torch.ops.flagos, "_has_software_scaled_mm", None) is None:
-            with pytest.raises(RuntimeError, match="CPU fallback.*_scaled_mm"):
+        if not _supports_fp8_scaled_mm():
+            with pytest.raises(RuntimeError, match=r"CPU fallback.*_scaled_mm"):
                 torch._scaled_mm(a, b, scale, scale, out_dtype=torch.float32)
             return
         actual = torch._scaled_mm(a, b, scale, scale, out_dtype=torch.float32)
@@ -164,6 +173,40 @@ def test_fp8_scaled_mm_packed_codes_and_masked_tiles(m, k, n):
         torch.ops.flagos.strict_host_routes(not originally_allowed)
     assert actual.device == device
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.anyplatform
+def test_dense_fp8_gemv_to_bf16():
+    dtype = torch.float8_e4m3fn
+    host_a = torch.zeros((1, 4096), dtype=torch.uint8)
+    host_b = torch.zeros((4096, 4096), dtype=torch.uint8)
+    host_a[0, 0] = 0x38
+    host_b[:, 0] = torch.arange(4096, dtype=torch.int32).to(torch.uint8)
+    expected = host_b[:, 0].view(dtype).float().bfloat16().reshape(1, -1)
+
+    device = torch.device("flagos:0")
+    a = host_a.to(device).view(dtype)
+    b = host_b.to(device).view(dtype).t()
+    assert a.untyped_storage().nbytes() == host_a.numel()
+    assert b.untyped_storage().nbytes() == host_b.numel()
+    scale = torch.tensor(1.0).to(device)
+    out = torch.empty((1, 4096), dtype=torch.bfloat16, device=device)
+    originally_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        if not _supports_fp8_scaled_mm():
+            with pytest.raises(RuntimeError, match=r"CPU fallback.*_scaled_mm"):
+                torch._scaled_mm(a, b, scale, scale, out_dtype=out.dtype)
+            return
+        result = torch._scaled_mm(a, b, scale, scale, out_dtype=out.dtype)
+        assert torch._scaled_mm(a, b, scale, scale, out=out) is out
+    finally:
+        torch.ops.flagos.strict_host_routes(not originally_allowed)
+    for value in (result, out):
+        assert value.device == device and value.dtype == expected.dtype
+        torch.testing.assert_close(
+            value.cpu(), expected, atol=0, rtol=0, equal_nan=True
+        )
 
 
 @pytest.mark.anyplatform
@@ -184,8 +227,8 @@ def test_tensorwise_fp8_output_saturates():
     originally_allowed = torch.ops.flagos.cpu_fallback_allowed()
     torch.ops.flagos.strict_host_routes(True)
     try:
-        if getattr(torch.ops.flagos, "_has_software_scaled_mm", None) is None:
-            with pytest.raises(RuntimeError, match="CPU fallback.*_scaled_mm"):
+        if not _supports_fp8_scaled_mm():
+            with pytest.raises(RuntimeError, match=r"CPU fallback.*_scaled_mm"):
                 torch._scaled_mm(left, right, scale, scale)
             return
         result = torch._scaled_mm(left, right, scale, scale)
