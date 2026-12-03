@@ -99,9 +99,10 @@ require FlagCX.
 
 For eager training, the NVIDIA Native Host wheel routes tensor-source scatter,
 gather, and max with indices to CUDA SDK kernels on the current FlagOS stream.
-LayerNorm, softmax, and log-softmax backward use their FlagGems routes when the
-optional vendor precision kernels are unavailable. These routes work with CPU
-PyTorch and `FLAGOS_DISABLE_CPU_FALLBACK=1`.
+Dimension-based sum, LayerNorm backward, and softmax and log-softmax backward
+use their FlagGems routes when the optional vendor precision kernels are
+unavailable. These routes work with CPU PyTorch and
+`FLAGOS_DISABLE_CPU_FALLBACK=1`.
 
 An optional Hopper build compiles the published NVIDIA FlashAttention 3 v1.0.3
 forward kernels and their CUTLASS headers. The generated host calls those

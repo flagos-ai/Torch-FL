@@ -28,8 +28,9 @@ def test_gather_strided_inference(dtype, index_dtype):
     base = torch.arange(80).reshape(8, 10).to(dtype)
     positions = torch.arange(24, dtype=index_dtype).reshape(3, 8).remainder(5)
     with torch.inference_mode():
-        expected = base[::2, 1::2].gather(-1, positions[:, ::2])
-        result = base.to(DEVICE)[::2, 1::2].gather(-1, positions.to(DEVICE)[:, ::2])
+        expected = base.as_strided((4, 5), (20, 2), 1).gather(-1, positions[:, ::2])
+        device_view = base.to(DEVICE).as_strided((4, 5), (20, 2), 1)
+        result = device_view.gather(-1, positions.to(DEVICE)[:, ::2])
     assert result.device.type == "flagos"
     torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
 
@@ -138,3 +139,13 @@ def test_max_dim_empty_output_and_empty_reduction():
     torch.testing.assert_close(actual.indices.cpu(), expected.indices)
     with pytest.raises(IndexError, match="non-zero size"):
         torch.empty((0, 0)).to(DEVICE).max(-1)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "value"), [(torch.int32, 1 << 30), (torch.int64, 1 << 53)]
+)
+def test_sum_dim_promotes_and_preserves_integer_accumulation(dtype, value):
+    source = torch.tensor([[value, 1, 2], [3, value, 4]], dtype=dtype).t()
+    result = source.to(DEVICE).sum(-1, keepdim=True)
+    assert result.dtype == torch.int64
+    torch.testing.assert_close(result.cpu(), source.sum(-1, keepdim=True))

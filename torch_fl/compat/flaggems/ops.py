@@ -20,7 +20,7 @@ import sys
 
 import torch
 
-from ..._platform import platform_for
+from ..._platform import build_info, platform_for
 from .launch import launch_patches_apply
 from . import runtime
 
@@ -720,6 +720,10 @@ def patch_layer_norm_backward(accelerator: str) -> None:
 
     Remove this once the wrapper computes M from ``normalized_shape`` itself.
     """
+    # The NVIDIA Native Host dispatcher already normalizes the row layout.
+    # Preserve the published provider so wheel staging records its JIT kernels.
+    if accelerator == "nvidia" and build_info().native_hosts:
+        return
     if not runtime.routes_to_flaggems():
         return
     if accelerator not in ("nvidia", "", "thead", "mthreads", "tsingmicro"):

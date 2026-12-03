@@ -34,6 +34,7 @@ def test_native_host_routes_keep_ordinary_and_optional_precision_configs():
     assert "gather = nvidia\n" in text
     assert "_softmax_backward_data = flaggems; Float:nvidia\n" in text
     assert "_log_softmax_backward_data = flaggems; Float:nvidia\n" in text
+    assert "sum.dim_IntList = flaggems; BFloat16,Float:nvidia\n" in text
     assert "mm = flaggems; BFloat16:nvidia\n" in text
 
 

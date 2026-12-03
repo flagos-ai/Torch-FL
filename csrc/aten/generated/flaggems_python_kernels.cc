@@ -4963,10 +4963,24 @@ at::Tensor SumDimIntlistKernelPython(const at::Tensor & self, at::OptionalIntArr
     }
   }
 #endif
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  const auto axes = at::native::make_dim_mask(dim, self.dim());
+  const auto reduction_dtype = dtype.value_or(c10::isIntegralType(self.scalar_type(), true)
+      ? at::kLong : self.scalar_type());
+  // FlagGems chooses the accumulation type from its input pointer.
+  auto promoted = self.to(reduction_dtype);
+  if (self.dim() == 0) return promoted.clone();
+  if (!dim || dim->empty()) {
+    auto result = at::sum(promoted, reduction_dtype);
+    return keepdim ? result.view(at::native::shape_from_dim_mask(self, axes, true)) : result;
+  }
+  const auto& reduction_input = promoted;
+#else
+  const auto& reduction_input = collapsed.defined() ? collapsed : self;
+#endif
   const int64_t leading_axis = 0;
   const at::OptionalIntArrayRef reduced_axes = collapsed.defined()
       ? at::OptionalIntArrayRef(at::IntArrayRef(leading_axis)) : dim;
-  const auto& reduction_input = collapsed.defined() ? collapsed : self;
   const bool reduction_keepdim = keepdim && !collapsed.defined();
   auto result = SumDimIntlistFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.sum_dim", {reduction_input, reduced_axes, reduction_keepdim}, {PyKwarg{"dtype", dtype.has_value() ? c10::IValue(static_cast<int64_t>(*dtype)) : c10::IValue(), /*is_dtype=*/true, /*is_none=*/!dtype.has_value()}}); }, static_cast<const at::Tensor&>(reduction_input), static_cast<const at::OptionalIntArrayRef&>(reduced_axes), static_cast<const bool&>(reduction_keepdim), static_cast<const ::std::optional<at::ScalarType>&>(dtype));
   UnboxToFlagos(result);

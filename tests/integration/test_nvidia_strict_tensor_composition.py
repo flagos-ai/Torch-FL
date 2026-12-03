@@ -54,9 +54,7 @@ def test_float_arithmetic_accepts_cpu_scalar_tensors():
         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(
-    not build_info().uses_nvidia_sdk, reason="requires NVIDIA Native Host"
-)
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
 def test_float_division_by_broadcast_long_without_cpu_fallback():
     numerator = torch.arange(-6, 6, dtype=torch.float32).reshape(4, 3).t()
     divisor = torch.tensor([[2**30 + 1], [-7], [0]], dtype=torch.long)
@@ -74,9 +72,7 @@ def test_float_division_by_broadcast_long_without_cpu_fallback():
     torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0, equal_nan=True)
 
 
-@pytest.mark.skipif(
-    not build_info().uses_nvidia_sdk, reason="requires NVIDIA Native Host"
-)
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
 @pytest.mark.parametrize("mask", [(True, True, True), (False, True, False)])
 def test_layer_norm_backward_flattens_rows_without_cpu_fallback(mask):
     x = torch.linspace(-1, 1, 120).reshape(2, 3, 4, 5).transpose(0, 1)

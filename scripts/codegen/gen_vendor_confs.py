@@ -2668,6 +2668,7 @@ NATIVE_HOST_FLAGGEMS_OPS = {
             "_log_softmax_backward_data",
             "_softmax_backward_data",
             "native_layer_norm_backward",
+            "sum.dim_IntList",
         }
     ),
 }
