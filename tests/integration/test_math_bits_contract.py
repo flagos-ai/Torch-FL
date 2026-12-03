@@ -91,7 +91,8 @@ requires_complex = pytest.mark.skipif(
 
 _complex_arithmetic_skip = _complex_arithmetic_failure()
 requires_complex_arithmetic = pytest.mark.skipif(
-    _complex_arithmetic_skip is not None, reason=_complex_arithmetic_skip
+    _complex_arithmetic_skip is not None,
+    reason=_complex_arithmetic_skip or "backend cannot run complex elementwise ops",
 )
 
 
