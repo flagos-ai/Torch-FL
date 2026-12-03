@@ -98,12 +98,14 @@ The Native Host build without vendor PyTorch kernels serves single-rank
 collectives on local device buffers. Multi-rank FlagOS groups in this build
 require FlagCX.
 
-For eager training, the NVIDIA Native Host wheel routes tensor-source scatter,
-gather, and max with indices through Thrust and CUB library primitives on the
-current FlagOS stream. Dimension-based sum, LayerNorm backward, and softmax
-and log-softmax backward use their FlagGems routes when the optional vendor
-precision kernels are unavailable. These routes work with CPU PyTorch and
-`FLAGOS_DISABLE_CPU_FALLBACK=1`.
+For eager training, the NVIDIA Native Host wheel routes tensor-source scatter
+and gather through Thrust and CUB on the current FlagOS stream. Indexed max
+uses tiled CUDA reduction for eligible FP32 tensors with an inner stride and
+CUB for the other supported layouts. Deterministic FP32 training uses CUDA
+kernels that follow PyTorch's reduction order on eligible LayerNorm, softmax,
+sum, mean, L2 norm, and embedding backward inputs. The published FlagGems
+kernels remain available through Native Host. These routes work with CPU
+PyTorch and `FLAGOS_DISABLE_CPU_FALLBACK=1`.
 
 An optional Hopper build compiles the published NVIDIA FlashAttention 3 v1.0.3
 forward kernels and their CUTLASS headers. The generated host calls those

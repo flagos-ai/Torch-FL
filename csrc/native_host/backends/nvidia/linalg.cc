@@ -351,7 +351,19 @@ void MatrixProduct(const at::Tensor& left, const at::Tensor& right, at::Tensor& 
   const auto n = sdk_blas::Dimension(right.size(-1));
   const auto k = sdk_blas::Dimension(left.size(-1));
   const auto batches = left.dim() == 2 ? 1 : sdk_blas::Dimension(left.size(0));
-  const auto [a, b] = sdk_blas::ColumnMajorOperands(left, right, m, n, k);
+  auto [a, b] = sdk_blas::ColumnMajorOperands(left, right, m, n, k);
+  if (left.dim() == 2) {
+    // A dense matrix with a singleton dimension can look column-major and
+    // still be contiguous. Use CUDA addmm's row-major BLAS orientation.
+    if (a.transpose && right.is_contiguous()) {
+      a.transpose = false;
+      a.leading = std::max(n, sdk_blas::Dimension(right.stride(-2)));
+    }
+    if (b.transpose && left.is_contiguous()) {
+      b.transpose = false;
+      b.leading = std::max(k, sdk_blas::Dimension(left.stride(-2)));
+    }
+  }
   const auto trans_a = a.transpose ? CUBLAS_OP_T : CUBLAS_OP_N;
   const auto trans_b = b.transpose ? CUBLAS_OP_T : CUBLAS_OP_N;
   const bool bf16 = left.scalar_type() == at::kBFloat16;
@@ -629,7 +641,8 @@ at::Tensor TryMatrixProduct(const at::Tensor& left, const at::Tensor& right,
                  bias->scalar_type() != dtype || bias->device() != left.device() ||
                  bias->layout() != at::kStrided || bias->is_neg() || bias->has_names() ||
                  !at::is_expandable_to(bias->sizes(), shape))) return {};
-  const bool require_fusion = bias && dtype == at::kFloat && left.size(0) != 1;
+  const bool require_fusion = bias && dtype == at::kFloat &&
+      left.size(0) > 1 && left.size(1) > 1 && right.size(1) > 1;
   if (require_fusion && (beta != 1 || bias->dim() != 1 || !bias->is_contiguous() ||
                          bias->size(0) != right.size(1))) return {};
   at::Tensor result;

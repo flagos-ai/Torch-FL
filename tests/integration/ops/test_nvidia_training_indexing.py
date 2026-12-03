@@ -169,11 +169,39 @@ def test_max_dim_empty_output_and_empty_reduction():
         torch.empty((0, 0)).to(DEVICE).max(-1)
 
 
-def test_max_dim_large_inner_stride_preserves_values_and_indices():
-    source = torch.arange(2 * 129 * 32771, dtype=torch.float32).reshape(2, 129, 32771)
+@pytest.mark.parametrize(
+    ("dtype", "word_dtype", "nan_word"),
+    [
+        (torch.float32, torch.int32, 0x7FC00001),
+        (torch.float16, torch.int16, 0x7E01),
+        (torch.bfloat16, torch.int16, 0x7FC1),
+    ],
+)
+def test_max_dim_large_inner_stride_preserves_values_and_indices(
+    dtype, word_dtype, nan_word
+):
+    source = (
+        torch.arange(2 * 129 * 32771, dtype=torch.float32)
+        .remainder_(509)
+        .to(dtype)
+        .reshape(2, 129, 32771)
+    )
+    source[:, :, 0] = -1
+    source[:, 3, 0] = -0.0
+    source[:, 97, 0] = 0.0
+    source[:, :, 1] = -torch.inf
+    bits = source.view(word_dtype)
+    bits[:, 5, 2] = nan_word
+    bits[:, 121, 2] = nan_word + 1
     expected = source.max(1)
     actual = source.to(DEVICE).max(1)
-    torch.testing.assert_close(actual.values.cpu(), expected.values, rtol=0, atol=0)
+    assert expected.indices[0, :3].tolist() == [3, 0, 5]
+    torch.testing.assert_close(
+        actual.values.cpu().view(word_dtype),
+        expected.values.view(word_dtype),
+        rtol=0,
+        atol=0,
+    )
     torch.testing.assert_close(actual.indices.cpu(), expected.indices)
 
 

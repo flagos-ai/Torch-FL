@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 import torch_fl  # noqa: F401
 from torch_fl._platform import build_info, detect_platform
+from torch_fl.native_host import enqueue_origins
 
 
 pytestmark = [
@@ -73,6 +74,27 @@ def test_float_division_by_broadcast_long_without_cpu_fallback():
     torch.testing.assert_close(
         result.cpu(), expected, rtol=1e-6, atol=0, equal_nan=True
     )
+
+
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
+def test_fp32_vector_norm_without_cpu_fallback():
+    cases = (
+        torch.tensor([[3.0, -4.0, 0.0], [0.0, 0.0, -0.0]]),
+        torch.tensor([[1.0e20, 1.0e20]]),
+        torch.tensor([[1.0, float("nan")]]),
+    )
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        for source in cases:
+            device = source.to("flagos:0")
+            for keepdim in (False, True):
+                result = torch.linalg.vector_norm(device, keepdim=keepdim)
+                expected = torch.linalg.vector_norm(source, keepdim=keepdim)
+                assert result.device == device.device
+                torch.testing.assert_close(result.cpu(), expected, equal_nan=True)
+    finally:
+        torch.ops.flagos.strict_host_routes(not was_allowed)
 
 
 @pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
@@ -199,6 +221,24 @@ def test_fp32_addmm_with_vector_bias(use_out):
             actual = torch.addmm(*arguments, alpha=0.5)
     finally:
         torch.backends.cuda.matmul.fp32_precision = precision
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
+def test_fp32_addmm_with_single_output_uses_cublas():
+    bias = torch.tensor([2.0])
+    left = torch.arange(32 * 1024, dtype=torch.float32).reshape(32, 1024).remainder(7)
+    weight = torch.arange(1024, dtype=torch.float32).reshape(1, 1024).remainder(11)
+    expected = torch.addmm(bias, left, weight.t())
+    arguments = [tensor.to("flagos:0") for tensor in (bias, left, weight)]
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        before = enqueue_origins()["python"]
+        actual = torch.addmm(arguments[0], arguments[1], arguments[2].t())
+        assert enqueue_origins()["python"] == before
+    finally:
         torch.ops.flagos.strict_host_routes(not was_allowed)
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 

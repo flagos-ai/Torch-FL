@@ -3,25 +3,44 @@
 
 #include "reduction.h"
 
+#include <ATen/Context.h>
 #include <ATen/Dispatch.h>
 #include <ATen/NamedTensorUtils.h>
 #include <ATen/OpMathType.h>
 #include <ATen/WrapDimUtils.h>
+#include <ATen/cuda/detail/OffsetCalculator.cuh>
+#include <ATen/native/ReduceOpsUtils.h>
 #include <ATen/ops/empty.h>
+#include <ATen/ops/sqrt.h>
 #include <c10/core/DeviceGuard.h>
 #include <c10/util/llvmMathExtras.h>
 #include <cub/device/device_reduce.cuh>
 #include <cub/device/device_segmented_reduce.cuh>
+#include <cub/version.cuh>
+#if CUB_VERSION < 300000
+#include <cub/iterator/discard_output_iterator.cuh>
+#endif
+#include <cuda/functional>
+#include <cuda/std/bit>
 #include <cuda_runtime.h>
 #include <flagos.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/discard_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
 #include <thrust/iterator/zip_iterator.h>
+#include <thrust/system/cuda/execution_policy.h>
+#include <thrust/transform.h>
 #include <thrust/tuple.h>
+
+#if __has_include(<nppi_data_exchange_and_initialization.h>)
+#include <dlfcn.h>
+#include <nppi_data_exchange_and_initialization.h>
+#define FLAGOS_HAVE_NPP_TRANSPOSE 1
+#endif
 
 #include <algorithm>
 #include <limits>
+#include <type_traits>
 
 namespace flagos::nvidia {
 namespace {
@@ -118,9 +137,503 @@ struct ReadPackedCandidate {
   }
 };
 
-void CheckCuda(cudaError_t status) {
-  TORCH_CHECK(status == cudaSuccess, "NVIDIA CUB max.dim failed: ", cudaGetErrorString(status));
+struct PackedScoreKey {
+  PackedKey key;
+
+  __host__ __device__ uint16_t operator()(int offset) const {
+    // ReduceByKey groups adjacent equal keys. Consecutive rows stay distinct
+    // when the key wraps, and the keys themselves are discarded.
+    return static_cast<uint16_t>(key(offset));
+  }
+};
+
+struct ReadPackedScore {
+  const float* input;
+  PackedKey key;
+
+  __host__ __device__ uint64_t operator()(int offset) const {
+    constexpr uint32_t sign = 0x80000000u;
+    constexpr uint32_t infinity = 0x7f800000u;
+    const auto bits = cuda::std::bit_cast<uint32_t>(input[offset]);
+    const auto magnitude = bits & ~sign;
+    // Order negative and positive floats, make both zeros equal, and rank
+    // both signs of NaN above infinity. The low word selects the first tie.
+    const auto order = magnitude > infinity ? ~uint32_t{0}
+        : magnitude == 0 ? sign : bits ^ ((bits & sign) ? ~uint32_t{0} : sign);
+    const auto position = static_cast<uint32_t>(key.Column(offset));
+    return (uint64_t{order} << 32) | ~position;
+  }
+};
+
+struct ReadPackedWinner {
+  const float* input;
+  const uint64_t* scores;
+  int64_t length;
+
+  __host__ __device__ Candidate<float> operator()(int row) const {
+    const auto column = ~static_cast<uint32_t>(scores[row]);
+    // Recover the source word so the ordering normalization never changes
+    // the returned NaN payload or zero sign.
+    return {input[static_cast<int64_t>(row) * length + column], column};
+  }
+};
+
+#if CUB_VERSION >= 300000
+using ScoreMax = cuda::maximum<>;
+using DiscardedKeys = thrust::discard_iterator<>;
+#else
+using ScoreMax = cub::Max;
+// CCCL 2.x derives its internal key type from the output iterator.
+using DiscardedKeys = cub::DiscardOutputIterator<>;
+#endif
+
+void CheckCuda(cudaError_t status, const char* op = "max.dim") {
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA ", op, " failed: ", cudaGetErrorString(status));
 }
+
+struct SquareFloat {
+  __host__ __device__ float operator()(float value) const {
+    return value * value;
+  }
+};
+
+// Keep the FP32 CUDA reduction tree used by ATen 2.10. CUB may use a different
+// tree on the same GPU, so CUB's output need not match CUDA PyTorch bitwise.
+struct OrderedReductionPlan {
+  int outputs;
+  int inputs;
+  int blocks_per_output = 1;
+  int input_step;
+  int output_step;
+  int cta_step;
+  int vector_width = 1;
+  bool vectorize_input;
+  bool reduce_x;
+  bool reduce_y;
+  Fp32Reduction op;
+  float scale;
+};
+
+int DivideUp(int size, int divisor) {
+  return (size - 1) / divisor + 1;
+}
+
+int ReductionOccupancy(c10::DeviceIndex device, int block_threads) {
+  struct DeviceLimits {
+    c10::DeviceIndex device = -1;
+    int threads_per_sm = 0;
+    int multiprocessors = 0;
+  };
+  thread_local DeviceLimits limits;
+  if (limits.device != device) {
+    CheckCuda(cudaDeviceGetAttribute(&limits.threads_per_sm, cudaDevAttrMaxThreadsPerMultiProcessor, device),
+              "get max threads per multiprocessor");
+    CheckCuda(cudaDeviceGetAttribute(&limits.multiprocessors, cudaDevAttrMultiProcessorCount, device),
+              "get multiprocessor count");
+    limits.device = device;
+  }
+  return limits.multiprocessors * (limits.threads_per_sm / block_threads);
+}
+
+OrderedReductionPlan MakeOrderedReductionPlan(const at::TensorIterator& iter, Fp32Reduction op,
+                                              dim3& block) {
+  const int outputs = iter.num_output_elements();
+  const int inputs = iter.numel() / outputs;
+  const auto strides = iter.strides(1);
+  const int reduced_dims = iter.num_reduce_dims();
+  const bool reduce_x = iter.ndim() == reduced_dims || strides[0] < strides[reduced_dims];
+  int lanes = reduce_x ? inputs : outputs;
+  const int warps = reduce_x ? outputs : inputs;
+  const bool vectorize_input = iter.ndim() && reduce_x && reduced_dims == 1 &&
+      strides[0] == sizeof(float) && lanes >= 128;
+  int vector_width = 1;
+  if (vectorize_input) {
+    lanes /= 4;
+  } else if (!reduce_x && strides[reduced_dims] == sizeof(float)) {
+    vector_width = 4;
+    auto apply_alignment = [&](uint64_t alignment) {
+      while (alignment % vector_width) vector_width /= 2;
+    };
+    apply_alignment(reinterpret_cast<uintptr_t>(iter.data_ptr(1)) / sizeof(float));
+    apply_alignment(iter.shape()[reduced_dims]);
+    for (int axis = 0; axis < iter.ndim(); ++axis) {
+      if (axis != reduced_dims) apply_alignment(strides[axis] / sizeof(float));
+    }
+    lanes /= vector_width;
+  }
+  const auto pow2 = [](int length) {
+    return static_cast<int>(c10::llvm::PowerOf2Floor(length));
+  };
+  const int max_threads = 512 / vector_width;
+  const int height = std::min(pow2(warps), max_threads / std::min(pow2(lanes), 32));
+  const int width = std::min(pow2(lanes), max_threads / height);
+  block = dim3(width, height);
+  int input_step = reduce_x ? width : 1;
+  int output_step = reduce_x ? 1 : width;
+  const bool reduce_y = DivideUp(inputs, input_step) >= std::min(height * 16, 256);
+  if (reduce_y) input_step *= height;
+  else output_step *= height;
+  const int grid = DivideUp(outputs / vector_width, output_step);
+  const int values_per_thread = DivideUp(inputs, input_step);
+  int partitions = 1;
+  if (reduce_y && values_per_thread >= 256) {
+    const int target = ReductionOccupancy(iter.device().index(), width * height);
+    if (grid <= target) {
+      partitions = std::max(std::min(DivideUp(target, grid), DivideUp(values_per_thread, 16)),
+                            DivideUp(values_per_thread, 256));
+    }
+  }
+  const float scale = static_cast<float>(outputs) / static_cast<float>(iter.numel());
+  return {outputs, inputs, partitions, input_step * partitions, output_step, input_step,
+          vector_width, vectorize_input, reduce_x, reduce_y, op, scale};
+}
+
+template <int Width>
+struct alignas(Width * sizeof(float)) ReductionPack {
+  float values[Width];
+
+  __device__ void Add(ReductionPack other) {
+#pragma unroll
+    for (int lane = 0; lane < Width; ++lane) values[lane] += other.values[lane];
+  }
+};
+
+struct MaxLocation {
+  float value;
+  int index;
+};
+
+__device__ MaxLocation FirstMaximum(MaxLocation a, MaxLocation b) {
+  const bool a_nan = isnan(a.value);
+  const bool b_nan = isnan(b.value);
+  if (a_nan != b_nan) return b_nan ? b : a;
+  if (!a_nan && a.value != b.value) return a.value < b.value ? b : a;
+  return a.index < b.index ? a : b;
+}
+
+template <int Width>
+__global__ void TiledStridedMax(const float* input, float* values, int64_t* indices,
+                               int length, int columns) {
+  constexpr int lanes = 32;
+  constexpr int row_groups = 8;
+  const int column = (blockIdx.x * lanes + threadIdx.x) * Width;
+  const auto plane = static_cast<int64_t>(blockIdx.y) * columns;
+  MaxLocation best[Width];
+  if (column < columns) {
+    const auto* row = input + plane * length + column;
+    const int first = threadIdx.y;
+    const auto initial = *reinterpret_cast<const ReductionPack<Width>*>(row + int64_t(first) * columns);
+#pragma unroll
+    for (int i = 0; i < Width; ++i) best[i] = {initial.values[i], first};
+    for (int r = first + row_groups; r < length; r += row_groups) {
+      const auto samples = *reinterpret_cast<const ReductionPack<Width>*>(row + int64_t(r) * columns);
+#pragma unroll
+      for (int i = 0; i < Width; ++i) {
+        const auto value = samples.values[i];
+        // Rows are visited in increasing order within each group.
+        if (!isnan(best[i].value) && (value > best[i].value || isnan(value))) best[i] = {value, r};
+      }
+    }
+  }
+  // Keep the winning float word in registers and shared memory to preserve NaN
+  // payloads and signed zeros across ties in different row groups.
+  __shared__ MaxLocation partials[row_groups][Width][lanes];
+  if (column < columns) {
+#pragma unroll
+    for (int i = 0; i < Width; ++i) partials[threadIdx.y][i][threadIdx.x] = best[i];
+  }
+  __syncthreads();
+  if (threadIdx.y == 0 && column < columns) {
+#pragma unroll
+    for (int i = 0; i < Width; ++i) {
+#pragma unroll
+      for (int r = 1; r < row_groups; ++r)
+        best[i] = FirstMaximum(best[i], partials[r][i][threadIdx.x]);
+      values[plane + column + i] = best[i].value;
+      indices[plane + column + i] = best[i].index;
+    }
+  }
+}
+
+template <int Width>
+void LaunchTiledMax(const at::Tensor& data, at::Tensor& values, at::Tensor& indices,
+                    int length, int columns, cudaStream_t stream) {
+  const auto planes = values.numel() / columns;
+  const dim3 block(32, 8);
+  const dim3 grid(DivideUp(columns, Width * 32), planes);
+  TiledStridedMax<Width><<<grid, block, 0, stream>>>(
+      data.const_data_ptr<float>(), values.mutable_data_ptr<float>(),
+      indices.mutable_data_ptr<int64_t>(), length, columns);
+  CheckCuda(cudaGetLastError(), "tiled strided max");
+}
+
+template <bool Squared>
+__device__ float ReduceValue(float accumulator, float input) {
+  if constexpr (Squared) return fmaf(input, input, accumulator);
+  return accumulator + input;
+}
+
+template <bool Squared>
+__device__ float ReduceAlignedRow(const float* row, int index, const OrderedReductionPlan& plan) {
+  const auto misalignment = (reinterpret_cast<uintptr_t>(row) % 16) / sizeof(float);
+  const bool boundary = (!plan.reduce_y || threadIdx.y == 0) && blockIdx.y == 0;
+  float v[4]{};
+  int end = plan.inputs;
+  if (misalignment) {
+    if (boundary && threadIdx.x >= misalignment && threadIdx.x < 4)
+      v[0] = ReduceValue<Squared>(v[0], row[threadIdx.x - misalignment]);
+    const int head = 4 - misalignment;
+    row += head;
+    end -= head;
+  }
+  const auto* vectors = reinterpret_cast<const ReductionPack<4>*>(row);
+  for (; index < end / 4; index += plan.input_step) {
+    const auto sample = vectors[index];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = ReduceValue<Squared>(v[i], sample.values[i]);
+  }
+  const int tail = end - end % 4;
+  if (boundary && tail + threadIdx.x < end)
+    v[0] = ReduceValue<Squared>(v[0], row[tail + threadIdx.x]);
+  return ((v[0] + v[1]) + v[2]) + v[3];
+}
+
+template <int Width, bool Squared>
+__device__ ReductionPack<Width> ReduceStridedRow(const float* row, int index,
+                                                const OrderedReductionPlan& plan,
+                                                const OffsetCalculator<1>& input) {
+  ReductionPack<Width> sums[4]{};
+  for (; index < plan.inputs; index += 4 * plan.input_step) {
+#pragma unroll
+    for (int item = 0; item < 4; ++item) {
+      const auto i = index + item * plan.input_step;
+      if (i < plan.inputs) {
+        const auto offset = input.dims == 1 ? i * input.strides_[0][0] : input.get(i)[0];
+        const auto pack = *reinterpret_cast<const ReductionPack<Width>*>(row + offset);
+#pragma unroll
+        for (int col = 0; col < Width; ++col)
+          sums[item].values[col] = ReduceValue<Squared>(sums[item].values[col], pack.values[col]);
+      }
+    }
+  }
+  sums[0].Add(sums[1]);
+  sums[0].Add(sums[2]);
+  sums[0].Add(sums[3]);
+  return sums[0];
+}
+
+template <int Width>
+__device__ ReductionPack<Width> ReduceBlockX(ReductionPack<Width> sum, ReductionPack<Width>* shared,
+                                           int thread) {
+  if (blockDim.x > 32) {
+    shared[thread] = sum;
+    for (int distance = blockDim.x / 2; distance >= 32; distance /= 2) {
+      __syncthreads();
+      if (threadIdx.x < distance) {
+        sum.Add(shared[thread + distance]);
+        shared[thread] = sum;
+      }
+    }
+  }
+  const int threads = blockDim.x * blockDim.y;
+  const auto mask = threads < 32 ? (1u << threads) - 1u : 0xffffffffu;
+  for (int distance = min(32u, blockDim.x) / 2; distance; distance /= 2) {
+#pragma unroll
+    for (int i = 0; i < Width; ++i) {
+      const auto peer = __shfl_down_sync(mask, sum.values[i], distance);
+      sum.values[i] += peer;
+    }
+  }
+  return sum;
+}
+
+template <int Width>
+__device__ ReductionPack<Width> ReduceBlockY(ReductionPack<Width> sum, ReductionPack<Width>* shared,
+                                           int thread) {
+  shared[thread] = sum;
+  for (int distance = blockDim.y / 2; distance; distance /= 2) {
+    __syncthreads();
+    if (threadIdx.y < distance) {
+      sum.Add(shared[thread + distance * blockDim.x]);
+      shared[thread] = sum;
+    }
+  }
+  return sum;
+}
+
+template <int Width, bool Squared, bool Finish>
+__global__ void OrderedReduceKernel(OrderedReductionPlan plan, OffsetCalculator<1> input_layout,
+                                    OffsetCalculator<2> output_layout, const float* input, float* output,
+                                    ReductionPack<Width>* partials) {
+  __shared__ ReductionPack<Width> shared[512 / Width];
+  const int linear_thread = threadIdx.y * blockDim.x + threadIdx.x;
+  const int local_output = (plan.reduce_x ? 0 : threadIdx.x) +
+      (plan.reduce_y ? 0 : threadIdx.y * (plan.reduce_x ? 1 : blockDim.x));
+  const int output_index = (blockIdx.x * plan.output_step + local_output) * Width;
+  const bool store = output_index < plan.outputs &&
+      (!plan.reduce_x || threadIdx.x == 0) && (!plan.reduce_y || threadIdx.y == 0);
+  const int partial_columns = plan.reduce_x ? 1 : blockDim.x;
+  const int partial_base = blockIdx.x * plan.blocks_per_output * partial_columns +
+      (plan.reduce_x ? 0 : threadIdx.x);
+  ReductionPack<Width> sum{};
+  if constexpr (Finish) {
+    const int initial = plan.reduce_x ? linear_thread : threadIdx.y;
+    const int step = plan.reduce_x ? blockDim.x * blockDim.y : blockDim.y;
+    if (output_index < plan.outputs) {
+      for (int part = initial; part < plan.blocks_per_output; part += step)
+        sum.Add(partials[partial_base + part * partial_columns]);
+    }
+    sum = ReduceBlockY(sum, shared, linear_thread);
+    if (plan.reduce_x) {
+      __syncthreads();
+      sum = ReduceBlockX(sum, shared, linear_thread);
+    }
+  } else {
+    const int index = (plan.reduce_x ? threadIdx.x : 0) +
+        (plan.reduce_y ? threadIdx.y * (plan.reduce_x ? blockDim.x : 1) : 0) +
+        blockIdx.y * plan.cta_step;
+    if (output_index < plan.outputs) {
+      const auto* row = input + output_layout.get(output_index)[1];
+      if (plan.vectorize_input) sum.values[0] = ReduceAlignedRow<Squared>(row, index, plan);
+      else sum = ReduceStridedRow<Width, Squared>(row, index, plan, input_layout);
+    }
+    if (plan.reduce_x) sum = ReduceBlockX(sum, shared, linear_thread);
+    if (plan.reduce_y) {
+      __syncthreads();
+      sum = ReduceBlockY(sum, shared, linear_thread);
+    }
+    if (plan.blocks_per_output > 1) {
+      if (store) partials[partial_base + blockIdx.y * partial_columns] = sum;
+      return;
+    }
+  }
+  if (store) {
+#pragma unroll
+    for (int i = 0; i < Width; ++i) {
+      float value = sum.values[i];
+      if constexpr (Squared) value = sqrtf(value);
+      else if (plan.op == Fp32Reduction::Mean) value *= plan.scale;
+      output[output_layout.get(output_index + i)[0]] = value;
+    }
+  }
+}
+
+template <int Width, bool Squared = false>
+void LaunchOrderedReduction(const at::TensorIterator& iter, OrderedReductionPlan plan, dim3 block,
+                            cudaStream_t stream) {
+  const int reduced_dims = iter.num_reduce_dims();
+  const auto shape = iter.shape();
+  const auto output_strides = iter.strides(0);
+  const auto input_strides = iter.strides(1);
+  const auto* input_stride = input_strides.data();
+  const int64_t* out_stride[] = {output_strides.data() + reduced_dims, input_stride + reduced_dims};
+  constexpr int64_t element_sizes[] = {sizeof(float), sizeof(float)};
+  const OffsetCalculator<1> input_layout(reduced_dims, shape.data(), &input_stride, element_sizes);
+  const OffsetCalculator<2> output_layout(iter.ndim() - reduced_dims, shape.data() + reduced_dims,
+                                          out_stride, element_sizes);
+  const auto* input = static_cast<const float*>(iter.data_ptr(1));
+  auto* output = static_cast<float*>(iter.data_ptr(0));
+  const int grid = DivideUp(plan.outputs / Width, plan.output_step);
+  at::Tensor storage;
+  ReductionPack<Width>* partials = nullptr;
+  if (plan.blocks_per_output > 1) {
+    const int64_t columns = plan.reduce_x ? 1 : block.x;
+    storage = at::empty({grid * columns * plan.blocks_per_output * Width}, iter.output().options());
+    partials = reinterpret_cast<ReductionPack<Width>*>(storage.mutable_data_ptr<float>());
+  }
+  OrderedReduceKernel<Width, Squared, false><<<dim3(grid, plan.blocks_per_output), block, 0, stream>>>(
+      plan, input_layout, output_layout, input, output, partials);
+  CheckCuda(cudaGetLastError(), "ordered FP32 reduction");
+  if (partials) {
+    OrderedReduceKernel<Width, Squared, true><<<grid, block, 0, stream>>>(
+        plan, input_layout, output_layout, nullptr, output, partials);
+    CheckCuda(cudaGetLastError(), "ordered FP32 reduction finalization");
+  }
+}
+
+#if defined(FLAGOS_HAVE_NPP_TRANSPOSE)
+struct NppTransposeFunctions {
+  decltype(&nppiTranspose_16u_C1R_Ctx) words16 = nullptr;
+  decltype(&nppiTranspose_32s_C1R_Ctx) words32 = nullptr;
+
+  NppTransposeFunctions() {
+#if CUDART_VERSION >= 13000
+    constexpr auto soname = "libnppidei.so.13";
+#else
+    constexpr auto soname = "libnppidei.so.12";
+#endif
+    // Keep the optional library loaded for the lifetime of its function pointers.
+    auto* library = dlopen(soname, RTLD_NOW | RTLD_LOCAL);
+    if (!library) library = dlopen("libnppidei.so", RTLD_NOW | RTLD_LOCAL);
+    if (!library) return;
+    words16 = reinterpret_cast<decltype(words16)>(dlsym(library, "nppiTranspose_16u_C1R_Ctx"));
+    words32 = reinterpret_cast<decltype(words32)>(dlsym(library, "nppiTranspose_32s_C1R_Ctx"));
+  }
+};
+
+const NppTransposeFunctions& NppTranspose() {
+  static const NppTransposeFunctions functions;
+  return functions;
+}
+
+class NppPacking {
+ public:
+  NppPacking(const at::Tensor& input, cudaStream_t stream) {
+    const auto& transpose = NppTranspose();
+    if (input.element_size() == 2 ? !transpose.words16 : !transpose.words32) return;
+    cudaDeviceProp properties{};
+    context_.hStream = stream;
+    context_.nCudaDeviceId = input.device().index();
+    if (cudaGetDeviceProperties(&properties, context_.nCudaDeviceId) != cudaSuccess ||
+        (stream && cudaStreamGetFlags(stream, &context_.nStreamFlags) != cudaSuccess)) return;
+    context_.nMultiProcessorCount = properties.multiProcessorCount;
+    context_.nMaxThreadsPerMultiProcessor = properties.maxThreadsPerMultiProcessor;
+    context_.nMaxThreadsPerBlock = properties.maxThreadsPerBlock;
+    context_.nSharedMemPerBlock = properties.sharedMemPerBlock;
+    context_.nCudaDevAttrComputeCapabilityMajor = properties.major;
+    context_.nCudaDevAttrComputeCapabilityMinor = properties.minor;
+    available_ = true;
+  }
+
+  bool Copy(const at::Tensor& source, const at::Tensor& destination) const {
+    if (!available_) return false;
+    const auto word_bytes = source.element_size();
+    const auto columns = source.size(1);
+    const auto length = source.size(2);
+    constexpr auto limit = std::numeric_limits<int>::max();
+    if (columns > limit || length > limit / word_bytes || source.stride(2) > limit / word_bytes) {
+      return false;
+    }
+    const auto src_pitch = static_cast<int>(source.stride(2) * word_bytes);
+    const auto dst_pitch = static_cast<int>(length * word_bytes);
+    const NppiSize roi{static_cast<int>(columns), static_cast<int>(length)};
+    const auto& transpose = NppTranspose();
+    // Use integer pixels to preserve the original floating storage word.
+    if (word_bytes == 2) {
+      return CopyPlanes<Npp16u>(source, destination, src_pitch, dst_pitch, roi, transpose.words16);
+    }
+    return CopyPlanes<Npp32s>(source, destination, src_pitch, dst_pitch, roi, transpose.words32);
+  }
+
+ private:
+  template <typename Word, typename Transpose>
+  bool CopyPlanes(const at::Tensor& source, const at::Tensor& destination, int src_pitch,
+                  int dst_pitch, NppiSize roi, Transpose transpose) const {
+    const auto* src = static_cast<const Word*>(source.const_data_ptr());
+    auto* dst = static_cast<Word*>(destination.data_ptr());
+    for (int64_t batch = 0; batch < source.size(0); ++batch) {
+      if (transpose(src + batch * source.stride(0), src_pitch,
+                    dst + batch * destination.stride(0), dst_pitch, roi, context_) != NPP_SUCCESS) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  NppStreamContext context_{};
+  bool available_ = false;
+};
+#endif
 
 template <typename Scalar>
 void SegmentedMax(const at::Tensor& input, const at::Tensor& values, const at::Tensor& indices,
@@ -170,13 +683,43 @@ void ReducePackedByKey(const at::Tensor& packed, const at::Tensor& values,
   size_t scratch_bytes = 0;
   auto* count = num_runs.data_ptr<int>();
   CheckCuda(cub::DeviceReduce::ReduceByKey(
-      nullptr, scratch_bytes, keys, thrust::make_discard_iterator(), candidates,
+      nullptr, scratch_bytes, keys, DiscardedKeys{}, candidates,
       outputs, count, SelectMax<Scalar>{}, size, stream));
   auto scratch = at::empty({static_cast<int64_t>(std::max(size_t{1}, scratch_bytes))},
                            packed.options().dtype(at::kByte));
   CheckCuda(cub::DeviceReduce::ReduceByKey(
-      scratch.data_ptr(), scratch_bytes, keys, thrust::make_discard_iterator(), candidates,
+      scratch.data_ptr(), scratch_bytes, keys, DiscardedKeys{}, candidates,
       outputs, count, SelectMax<Scalar>{}, size, stream));
+}
+
+void ReducePackedByScore(const at::Tensor& packed, const at::Tensor& values,
+                         const at::Tensor& indices, const at::Tensor& num_runs,
+                         const at::Tensor& winners, int64_t output_begin,
+                         int64_t length, cudaStream_t stream) {
+  const auto size = static_cast<int>(packed.numel());
+  const auto rows = static_cast<int>(size / length);
+  const auto shift = (length & (length - 1)) == 0 ? static_cast<int>(c10::llvm::Log2_64(length)) : -1;
+  const PackedKey key{static_cast<int>(length), shift};
+  const auto offsets = thrust::counting_iterator<int>(0);
+  const auto keys = thrust::make_transform_iterator(offsets, PackedScoreKey{key});
+  const auto* input = packed.const_data_ptr<float>();
+  const auto scores = thrust::make_transform_iterator(offsets, ReadPackedScore{input, key});
+  auto* scores_out = static_cast<uint64_t*>(winners.data_ptr());
+  auto* count = num_runs.data_ptr<int>();
+  size_t scratch_bytes = 0;
+  CheckCuda(cub::DeviceReduce::ReduceByKey(
+      nullptr, scratch_bytes, keys, DiscardedKeys{}, scores,
+      scores_out, count, ScoreMax{}, size, stream));
+  auto scratch = at::empty({static_cast<int64_t>(std::max(size_t{1}, scratch_bytes))},
+                           packed.options().dtype(at::kByte));
+  CheckCuda(cub::DeviceReduce::ReduceByKey(
+      scratch.data_ptr(), scratch_bytes, keys, DiscardedKeys{}, scores,
+      scores_out, count, ScoreMax{}, size, stream));
+  const auto outputs = thrust::make_zip_iterator(
+      thrust::make_tuple(values.data_ptr<float>() + output_begin,
+                         indices.data_ptr<int64_t>() + output_begin));
+  thrust::transform(thrust::cuda::par_nosync.on(stream), offsets, offsets + rows,
+                    outputs, ReadPackedWinner{input, scores_out, length});
 }
 
 template <typename Scalar>
@@ -193,16 +736,32 @@ void PackedSegmentedMax(const at::Tensor& input, const at::Tensor& values,
   // transposed input would take several GiB. Reuse it on the current stream.
   const auto scratch = at::empty({batches * columns * length}, input.options());
   const auto num_runs = at::empty({}, input.options().dtype(at::kInt));
+#if defined(FLAGOS_HAVE_NPP_TRANSPOSE)
+  const NppPacking npp(input, stream);
+#endif
+  at::Tensor winners;
+  if constexpr (std::is_same_v<Scalar, float>) {
+    winners = at::empty({batches * columns}, input.options().dtype(at::kLong));
+  }
   for (int64_t batch = 0; batch < outer; batch += batches) {
     const auto batch_count = std::min(batches, outer - batch);
     for (int64_t column = 0; column < inner; column += columns) {
       const auto count = std::min(columns, inner - column);
       const auto tile = source.narrow(0, batch, batch_count).narrow(2, column, count).transpose(1, 2);
       auto packed = scratch.narrow(0, 0, batch_count * count * length).view({batch_count, count, length});
+#if defined(FLAGOS_HAVE_NPP_TRANSPOSE)
+      if (!npp.Copy(tile, packed)) packed.copy_(tile);
+#else
       packed.copy_(tile);
+#endif
       // When there are several batches in a tile, it spans the full inner axis.
-      ReducePackedByKey<Scalar>(packed, values, indices, num_runs, batch * inner + column,
-                                length, stream);
+      if constexpr (std::is_same_v<Scalar, float>) {
+        ReducePackedByScore(packed, values, indices, num_runs, winners, batch * inner + column,
+                            length, stream);
+      } else {
+        ReducePackedByKey<Scalar>(packed, values, indices, num_runs, batch * inner + column,
+                                  length, stream);
+      }
     }
   }
 }
@@ -248,20 +807,88 @@ std::tuple<at::Tensor, at::Tensor> MaxDim(const at::Tensor& input, int64_t dim, 
         layout.reduction_stride >= 32 && max_packed_rows >= 32 &&
         data.nbytes() >= kMinPackingBytes &&
         (dtype == at::kFloat || dtype == at::kHalf || dtype == at::kBFloat16);
-    AT_DISPATCH_ALL_TYPES_AND3(at::kBool, at::kHalf, at::kBFloat16,
-                               data.scalar_type(), "flagos_nvidia_max_dim", [&] {
-      if (pack) {
-        PackedSegmentedMax<scalar_t>(data, values, indices, layout, max_packed_rows, stream);
+    const auto columns = layout.reduction_stride;
+    if (pack && dtype == at::kFloat && length <= std::numeric_limits<int>::max() - 8 &&
+        columns <= std::numeric_limits<int>::max() - 128 && values.numel() / columns <= 65535) {
+      const auto alignment = reinterpret_cast<uintptr_t>(data.const_data_ptr());
+      if (columns % 4 == 0 && alignment % 16 == 0) {
+        LaunchTiledMax<4>(data, values, indices, length, columns, stream);
+      } else if (columns % 2 == 0 && alignment % 8 == 0) {
+        LaunchTiledMax<2>(data, values, indices, length, columns, stream);
       } else {
-        SegmentedMax<scalar_t>(data, values, indices, layout, values.numel(), 0, stream);
+        LaunchTiledMax<1>(data, values, indices, length, columns, stream);
       }
-    });
+    } else {
+      AT_DISPATCH_ALL_TYPES_AND3(at::kBool, at::kHalf, at::kBFloat16,
+                                 data.scalar_type(), "flagos_nvidia_max_dim", [&] {
+        if (pack) {
+          PackedSegmentedMax<scalar_t>(data, values, indices, layout, max_packed_rows, stream);
+        } else {
+          SegmentedMax<scalar_t>(data, values, indices, layout, values.numel(), 0, stream);
+        }
+      });
+    }
   }
   if (input.has_names()) {
     at::namedinference::propagate_names_for_reduction(values, input, {dim}, keepdim);
     at::namedinference::propagate_names_for_reduction(indices, input, {dim}, keepdim);
   }
   return {values, indices};
+}
+
+at::Tensor TryOrderedReduction(const at::Tensor& input, at::OptionalIntArrayRef dims,
+                               bool keepdim, Fp32Reduction op) {
+  if (!at::globalContext().deterministicAlgorithms() || !input.is_privateuseone() ||
+      input.scalar_type() != at::kFloat || input.layout() != at::kStrided ||
+      input.is_neg() || input.has_names() || input.numel() == 0 ||
+      input.numel() > std::numeric_limits<int>::max() / 4) return {};
+  const c10::DeviceGuard guard(input.device());
+  auto output = at::native::create_reduction_result(input, dims, keepdim, at::kFloat);
+  const auto iter = at::meta::make_reduction(input, output, dims, keepdim, at::kFloat);
+  if (iter.ndim() > MAX_DIMS || !iter.can_use_32bit_indexing()) return {};
+  dim3 block;
+  const auto plan = MakeOrderedReductionPlan(iter, op, block);
+  if (plan.blocks_per_output > 65535) return {};
+  const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+  if (op == Fp32Reduction::L2Norm) {
+    switch (plan.vector_width) {
+      case 4: LaunchOrderedReduction<4, true>(iter, plan, block, stream); break;
+      case 2: LaunchOrderedReduction<2, true>(iter, plan, block, stream); break;
+      default: LaunchOrderedReduction<1, true>(iter, plan, block, stream);
+    }
+  } else {
+    switch (plan.vector_width) {
+      case 4: LaunchOrderedReduction<4>(iter, plan, block, stream); break;
+      case 2: LaunchOrderedReduction<2>(iter, plan, block, stream); break;
+      default: LaunchOrderedReduction<1>(iter, plan, block, stream);
+    }
+  }
+  return output;
+}
+
+at::Tensor TryFp32VectorNorm(const at::Tensor& input, bool keepdim) {
+  if (!input.is_privateuseone() || input.scalar_type() != at::kFloat ||
+      input.layout() != at::kStrided ||
+      !input.is_contiguous() || input.is_neg() || input.has_names() ||
+      input.numel() == 0 || input.numel() > std::numeric_limits<int>::max()) {
+    return {};
+  }
+  const c10::DeviceGuard guard(input.device());
+  auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+  at::DimVector shape(keepdim ? static_cast<size_t>(input.dim()) : 0, 1);
+  auto output = at::empty(shape, input.options());
+  const auto inputs = thrust::make_transform_iterator(input.const_data_ptr<float>(),
+                                                      SquareFloat{});
+  auto* sum = output.data_ptr<float>();
+  const auto count = static_cast<int>(input.numel());
+  size_t workspace_size = 0;
+  CheckCuda(cub::DeviceReduce::Sum(nullptr, workspace_size, inputs, sum, count, stream),
+            "linalg_vector_norm");
+  auto workspace = at::empty({static_cast<int64_t>(std::max(size_t{1}, workspace_size))},
+                              input.options().dtype(at::kByte));
+  CheckCuda(cub::DeviceReduce::Sum(workspace.data_ptr(), workspace_size, inputs, sum, count, stream),
+            "linalg_vector_norm");
+  return at::sqrt(output);
 }
 
 }  // namespace flagos::nvidia

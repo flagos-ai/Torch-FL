@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "pointwise.h"
+#include "training.h"
 
+#include <ATen/Context.h>
+#include <ATen/MemoryOverlap.h>
 #include <ATen/TensorIterator.h>
 #include <ATen/core/grad_mode.h>
 #include <ATen/native/layer_norm.h>
@@ -18,6 +21,52 @@
 #include <limits>
 
 namespace flagos::nvidia {
+
+namespace {
+
+bool OrderedLayerNormShape(int64_t rows, int64_t width) {
+  return at::globalContext().deterministicAlgorithms() &&
+      rows > 0 && rows <= 65536 && width >= 512 &&
+      width <= (1 << std::numeric_limits<float>::digits) &&
+      c10::llvm::isPowerOf2_64(width);
+}
+
+bool AlignedFp32(const at::Tensor& tensor) {
+  return tensor.is_contiguous() && reinterpret_cast<uintptr_t>(tensor.const_data_ptr()) % 16 == 0;
+}
+
+bool OrderedFp32(const at::Tensor& tensor, c10::Device device) {
+  return tensor.defined() && tensor.device() == device && device.is_privateuseone() &&
+      tensor.scalar_type() == at::kFloat && tensor.layout() == at::kStrided &&
+      !tensor.is_neg() && !tensor.has_names();
+}
+
+cudaStream_t CurrentStream(c10::Device device) {
+  return reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(device.index()));
+}
+
+at::Tensor OrderedSoftmax(const at::Tensor& input, const at::Tensor& gradient, int64_t dim, bool log) {
+  const auto device = input.device();
+  if (!at::globalContext().deterministicAlgorithms() || !OrderedFp32(input, device) ||
+      input.dim() == 0 || (dim != -1 && dim != input.dim() - 1) ||
+      input.size(-1) > 1024 ||
+      (input.size(-1) && input.numel() / input.size(-1) > std::numeric_limits<int>::max())) return {};
+  const bool backward = gradient.defined();
+  if (backward && (!OrderedFp32(gradient, device) || !gradient.sizes().equals(input.sizes()))) return {};
+  const c10::OptionalDeviceGuard guard(device);
+  auto output = at::empty(input.sizes(), input.options());
+  if (!output.numel()) return output;
+  const auto data = input.contiguous();
+  const auto dy = backward ? gradient.contiguous() : at::Tensor();
+  const auto width = input.size(-1);
+  const auto status = LaunchOrderedSoftmax(
+      data.const_data_ptr<float>(), backward ? dy.const_data_ptr<float>() : nullptr,
+      output.mutable_data_ptr<float>(), input.numel() / width, width, log, CurrentStream(device));
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA ordered softmax failed: ", cudaGetErrorString(status));
+  return output;
+}
+
+}  // namespace
 
 cudaError_t LaunchPointwise(PointwiseOp op, bool bf16, const void* input, void* output,
                             const int64_t size, float scalar, cudaStream_t stream);
@@ -56,14 +105,17 @@ at::Tensor TryPointwise(PointwiseOp op, const at::Tensor& input, float scalar) {
 }
 
 at::Tensor TryDivide(const at::Tensor& left, const at::Tensor& right) {
-  if (left.scalar_type() != at::kFloat || right.scalar_type() != at::kFloat ||
+  const bool promote = at::globalContext().deterministicAlgorithms() &&
+      c10::isIntegralType(right.scalar_type(), true);
+  if (left.scalar_type() != at::kFloat || (right.scalar_type() != at::kFloat && !promote) ||
       !left.device().is_privateuseone() || left.device() != right.device() ||
       left.layout() != at::kStrided || right.layout() != at::kStrided ||
       left.is_neg() || right.is_neg() || left.has_names() || right.has_names()) {
     return {};
   }
   at::Tensor output;
-  auto iter = at::TensorIterator::binary_float_op(output, left, right);
+  const auto divisor = promote ? right.to(at::kFloat) : right;
+  auto iter = at::TensorIterator::binary_float_op(output, left, divisor);
   if (iter.numel() == 0) return iter.output();
   if (iter.ndim() > PointwiseLayout::max_dimensions) return {};
   PointwiseLayout layout{};
@@ -107,8 +159,9 @@ at::Tensor TryMultiply(const at::Tensor& left, const at::Tensor& right) {
     auto iterator = at::TensorIterator::binary_op(output, left, right);
     if (!iterator.is_contiguous()) {
       // Leave large strided products to the published tiled FlagGems kernels.
+      const bool ordered = dtype == at::kFloat && at::globalContext().deterministicAlgorithms();
       if (iterator.ndim() > PointwiseLayout::max_dimensions ||
-          iterator.numel() > (1 << 20) || !iterator.can_use_32bit_indexing()) {
+          (!ordered && iterator.numel() > (1 << 20)) || !iterator.can_use_32bit_indexing()) {
         return {};
       }
       layout.dimensions = iterator.ndim();
@@ -128,6 +181,82 @@ at::Tensor TryMultiply(const at::Tensor& left, const at::Tensor& right) {
                                     dtype == at::kBFloat16, layout, queue);
   TORCH_CHECK(status == cudaSuccess, "NVIDIA SDK multiply failed: ",
               cudaGetErrorString(status));
+  return output;
+}
+
+at::Tensor TryOrderedSoftmax(const at::Tensor& input, int64_t dim, bool half_to_float, bool log) {
+  return half_to_float ? at::Tensor() : OrderedSoftmax(input, {}, dim, log);
+}
+
+at::Tensor TryOrderedSoftmaxBackward(const at::Tensor& gradient, const at::Tensor& output,
+                                     int64_t dim, c10::ScalarType input_dtype, bool log) {
+  return input_dtype == at::kFloat ? OrderedSoftmax(output, gradient, dim, log) : at::Tensor();
+}
+
+at::Tensor TryOrderedGelu(const at::Tensor& input, const at::Tensor& gradient) {
+  const auto device = input.device();
+  if (!at::globalContext().deterministicAlgorithms() || !OrderedFp32(input, device)) return {};
+  const bool backward = gradient.defined();
+  if (backward && (!OrderedFp32(gradient, device) || !gradient.sizes().equals(input.sizes()))) return {};
+  const c10::OptionalDeviceGuard guard(device);
+  const auto source = input.contiguous();
+  const auto upstream = backward ? gradient.contiguous() : at::Tensor();
+  auto output = at::empty(source.sizes(), source.options());
+  if (!output.numel()) return output;
+  const auto status = LaunchOrderedGelu(
+      source.const_data_ptr<float>(), backward ? upstream.const_data_ptr<float>() : nullptr,
+      output.mutable_data_ptr<float>(), output.numel(), CurrentStream(device));
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA ordered GELU failed: ", cudaGetErrorString(status));
+  return output;
+}
+
+bool TryOrderedAddProduct(at::Tensor& input, const at::Tensor& left, const at::Tensor& right,
+                          const c10::Scalar& value, bool divide) {
+  const auto device = input.device();
+  if (!at::globalContext().deterministicAlgorithms() || value.isComplex()) return false;
+  for (const auto* tensor : {static_cast<const at::Tensor*>(&input), &left, &right}) {
+    if (!OrderedFp32(*tensor, device) || !tensor->is_contiguous() ||
+        !tensor->sizes().equals(input.sizes())) return false;
+  }
+  at::assert_no_partial_overlap(input, left);
+  at::assert_no_partial_overlap(input, right);
+  if (!input.numel()) return true;
+  const c10::OptionalDeviceGuard guard(device);
+  const auto status = LaunchOrderedAddProduct(
+      input.mutable_data_ptr<float>(), left.const_data_ptr<float>(), right.const_data_ptr<float>(),
+      input.numel(), value.toFloat(), divide, CurrentStream(device));
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA AdamW pointwise operation failed: ", cudaGetErrorString(status));
+  return true;
+}
+
+at::Tensor TryOrderedNeg(const at::Tensor& input) {
+  const auto device = input.device();
+  if (!at::globalContext().deterministicAlgorithms() || !OrderedFp32(input, device) ||
+      !input.is_non_overlapping_and_dense() || input.is_contiguous()) return {};
+  const c10::OptionalDeviceGuard guard(device);
+  auto output = at::empty_strided(input.sizes(), input.strides(), input.options());
+  if (!output.numel()) return output;
+  const auto status = LaunchOrderedNeg(input.const_data_ptr<float>(), output.mutable_data_ptr<float>(),
+                                       input.numel(), CurrentStream(device));
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA strided negation failed: ", cudaGetErrorString(status));
+  return output;
+}
+
+at::Tensor TryAllLast(const at::Tensor& input, int64_t dim, bool keepdim) {
+  const auto device = input.device();
+  if (!device.is_privateuseone() || input.scalar_type() != at::kBool ||
+      input.layout() != at::kStrided || input.has_names() || !input.is_contiguous() ||
+      input.dim() == 0 || (dim != -1 && dim != input.dim() - 1) ||
+      input.size(-1) == 0 || input.size(-1) > std::numeric_limits<int>::max()) return {};
+  auto shape = input.sizes().vec();
+  if (keepdim) shape.back() = 1;
+  else shape.pop_back();
+  const c10::OptionalDeviceGuard guard(device);
+  auto output = at::empty(shape, input.options());
+  if (!output.numel()) return output;
+  const auto status = LaunchAllLast(input.const_data_ptr<bool>(), output.mutable_data_ptr<bool>(),
+                                    output.numel(), input.size(-1), CurrentStream(device));
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA boolean row reduction failed: ", cudaGetErrorString(status));
   return output;
 }
 
@@ -165,16 +294,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> TryLayerNorm(
     const at::Tensor& weight, const at::Tensor& bias, double epsilon) {
   const auto device = input.device();
   if (!device.is_privateuseone()) return {};
+  const auto dtype = input.scalar_type();
+  if (dtype != at::kBFloat16 && dtype != at::kFloat) return {};
   for (const auto* tensor : {&input, &weight, &bias}) {
     if (!tensor->defined() || tensor->device() != device ||
-        tensor->scalar_type() != at::kBFloat16 || tensor->layout() != at::kStrided ||
+        tensor->scalar_type() != dtype || tensor->layout() != at::kStrided ||
         !tensor->is_contiguous() ||
         !tensor->numel() || tensor->is_neg() || tensor->has_names() ||
-        reinterpret_cast<uintptr_t>(tensor->const_data_ptr()) % 8) {
+        reinterpret_cast<uintptr_t>(tensor->const_data_ptr()) % (4 * tensor->element_size())) {
       return {};
     }
   }
-  if (at::GradMode::is_enabled() &&
+  if (dtype == at::kBFloat16 && at::GradMode::is_enabled() &&
       (input.requires_grad() || weight.requires_grad() || bias.requires_grad())) {
     return {};
   }
@@ -184,6 +315,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> TryLayerNorm(
       rows > std::numeric_limits<int>::max()) {
     return {};
   }
+  if (dtype == at::kFloat && !OrderedLayerNormShape(rows, width)) return {};
   auto stats_shape = input.sizes().vec();
   std::fill(stats_shape.end() - normalized_shape.size(), stats_shape.end(), 1);
   const c10::OptionalDeviceGuard guard(device);
@@ -191,13 +323,53 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> TryLayerNorm(
   auto mean = at::empty(stats_shape, input.options().dtype(at::kFloat));
   auto rstd = at::empty(stats_shape, input.options().dtype(at::kFloat));
   const auto queue = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(device.index()));
-  const auto status = LaunchLayerNorm(
-      input.const_data_ptr(), weight.const_data_ptr(), bias.const_data_ptr(),
-      output.mutable_data_ptr(), mean.mutable_data_ptr<float>(), rstd.mutable_data_ptr<float>(),
-      rows, width, epsilon, queue);
-  TORCH_CHECK(status == cudaSuccess, "NVIDIA SDK layer norm failed: ",
+  const auto status = dtype == at::kFloat
+      ? LaunchOrderedLayerNorm(
+          input.const_data_ptr<float>(), weight.const_data_ptr<float>(), bias.const_data_ptr<float>(),
+          output.mutable_data_ptr<float>(), mean.mutable_data_ptr<float>(), rstd.mutable_data_ptr<float>(),
+          rows, width, epsilon, queue)
+      : LaunchLayerNorm(input.const_data_ptr(), weight.const_data_ptr(), bias.const_data_ptr(),
+          output.mutable_data_ptr(), mean.mutable_data_ptr<float>(), rstd.mutable_data_ptr<float>(),
+          rows, width, epsilon, queue);
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA layer norm failed: ",
               cudaGetErrorString(status));
   return {output, mean, rstd};
+}
+
+std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> TryOrderedLayerNormBackward(
+    const at::Tensor& gradient, const at::Tensor& input, const at::Tensor& mean,
+    const at::Tensor& rstd, const at::Tensor& weight, const at::Tensor& bias,
+    std::array<bool, 3> output_mask, int64_t rows, int64_t width) {
+  const auto device = input.device();
+  if (!device.is_privateuseone() || !OrderedLayerNormShape(rows, width)) return std::nullopt;
+  for (const auto* tensor : {&input, &gradient, &mean, &rstd, &weight, &bias}) {
+    if (!tensor->defined() || tensor->device() != device || tensor->scalar_type() != at::kFloat ||
+        tensor->layout() != at::kStrided || tensor->is_neg() || tensor->has_names()) {
+      return std::nullopt;
+    }
+  }
+  const int groups = rows < 64 ? 1 : rows < 128 ? 8 : rows < 256 ? 16 : 32;
+  if ((output_mask[1] || output_mask[2]) && rows % (8 * groups) != 0) return std::nullopt;
+  const c10::OptionalDeviceGuard guard(device);
+  const auto x = input.contiguous();
+  const auto dy = gradient.contiguous();
+  const auto gamma = weight.contiguous();
+  if (!AlignedFp32(x) || !AlignedFp32(dy) || !AlignedFp32(gamma)) return std::nullopt;
+  const auto mu = mean.contiguous();
+  const auto inv = rstd.contiguous();
+  auto dx = output_mask[0] ? at::empty(input.sizes(), input.options()) : at::Tensor();
+  auto dg = output_mask[1] ? at::empty(weight.sizes(), weight.options()) : at::Tensor();
+  auto db = output_mask[2] ? at::empty(bias.sizes(), bias.options()) : at::Tensor();
+  const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(device.index()));
+  const auto status = LaunchOrderedLayerNormBackward(
+      dy.const_data_ptr<float>(), x.const_data_ptr<float>(), mu.const_data_ptr<float>(),
+      inv.const_data_ptr<float>(), gamma.const_data_ptr<float>(),
+      dx.defined() ? dx.mutable_data_ptr<float>() : nullptr,
+      dg.defined() ? dg.mutable_data_ptr<float>() : nullptr,
+      db.defined() ? db.mutable_data_ptr<float>() : nullptr,
+      rows, width, stream);
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA layer norm backward failed: ", cudaGetErrorString(status));
+  return std::make_tuple(std::move(dx), std::move(dg), std::move(db));
 }
 
 at::Tensor TryChannelNorm(const at::Tensor& input, bool keepdim) {
