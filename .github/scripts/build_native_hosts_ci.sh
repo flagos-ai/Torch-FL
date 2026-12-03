@@ -2,15 +2,14 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-# Keep the ordinary wheel and its generated vendor libraries separate from the
-# native build, then test the installed opt-in wheel.
+# Build the Native Host wheel in an isolated source tree.
 set -euo pipefail
 case "${1:-}" in
-  ""|--metax-precision|--test-install|--check-installed) ;;
-  *) echo "Usage: $0 [--metax-precision|--test-install|--check-installed]" >&2; exit 2 ;;
+  ""|--metax-precision|--test-install|--check-installed|--build-default) ;;
+  *) echo "Usage: $0 [--metax-precision|--test-install|--check-installed|--build-default]" >&2; exit 2 ;;
 esac
 if (( $# > 1 )); then
-  echo "Usage: $0 [--metax-precision|--test-install|--check-installed]" >&2
+  echo "Usage: $0 [--metax-precision|--test-install|--check-installed|--build-default]" >&2
   exit 2
 fi
 
@@ -30,6 +29,11 @@ fi
 echo "Native host evidence: $evidence"
 preflight="$GITHUB_WORKSPACE/scripts/tools/torch-fl-preflight"
 record_wheel="$GITHUB_WORKSPACE/.github/scripts/record_native_host_wheel.py"
+
+if [[ "${1:-}" == --test-install && "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" == 1 ]]; then
+  python "$record_wheel" --verify-installed --evidence "$evidence"
+  exit 0
+fi
 
 if [[ "${1:-}" == --check-installed ]]; then
   # The Metal runtime is shipped in the ordinary wheel installed by this job.
@@ -75,7 +79,14 @@ if [[ "${FLAGCICD_HYGON_OVERLAP_NATIVE_HOST:-0}" == 1 && "${1:-}" == --test-inst
   export FLAGOS_BUILD_JOBS="${FLAGOS_BUILD_JOBS:-${MAX_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-8}}}"
 fi
 PIP_RETRY_PYTHON="$(command -v python)" pip_retry "${cython_args[@]}" 'Cython==3.2.4'
-python setup.py bdist_wheel --dist-dir "$evidence" 2>&1 | tee "$evidence/build.log"
+wheel_dir="$evidence"
+if [[ "${1:-}" == --build-default ]]; then
+  wheel_dir="$GITHUB_WORKSPACE/dist"
+fi
+python setup.py bdist_wheel --dist-dir "$wheel_dir" 2>&1 | tee "$evidence/build.log"
+if [[ "${1:-}" == --build-default ]]; then
+  exit 0
+fi
 python "$preflight" --wheel "$evidence"/*.whl \
   --platform "$FLAGOS_ACCELERATOR" --check-build-env --check-native-host-backend \
   | tee "$evidence/preflight.log"

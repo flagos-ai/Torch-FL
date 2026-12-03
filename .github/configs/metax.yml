@@ -30,7 +30,9 @@ paths_watch:
   - csrc/aten/backends/metax/
   - csrc/runtime/accelerator/metax/
   - csrc/runtime/allocator/backends/nvidia_memory.h
+  - .github/scripts/check_metax_runtime.py
   - .github/scripts/hooks/set_env_metax.sh
+  - .github/scripts/run_metax_integration_groups.py
   - .github/scripts/set_env_metax.sh
   - scripts/vendor/bundle_metax_libtorch.sh
 
@@ -60,6 +62,8 @@ container_volumes: []
 # silently.
 integration_environment:
   TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: "0"
+  FLAGCICD_NATIVE_HOST_DEFAULT: "1"
+  FLAGCICD_METAX_PARALLEL_GROUPS: "1"
 
 container_options: >-
   --privileged

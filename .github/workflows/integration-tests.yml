@@ -116,6 +116,8 @@ jobs:
     outputs:
       stages: ${{ steps.execution.outputs.stages }}
       run_attempt: ${{ steps.execution.outputs.run_attempt }}
+    env:
+      FLAGCICD_NATIVE_HOST_DEFAULT: ${{ fromJSON(needs.configuration.outputs.integration_environment).FLAGCICD_NATIVE_HOST_DEFAULT }}
     runs-on: ${{ fromJson(needs.configuration.outputs.runner_labels) }}
     timeout-minutes: ${{ fromJson(needs.configuration.outputs.integration_timeout_minutes) }}
     # A platform without a `ci_image` runs directly on its runner. MPS needs a
@@ -227,15 +229,46 @@ jobs:
 
       - name: Build wheel
         id: build
-        run: python -m build --wheel --no-isolation
+        run: |
+          if [[ "$FLAGCICD_NATIVE_HOST_DEFAULT" == 1 ]]; then
+            bash .github/scripts/build_native_hosts_ci.sh --build-default
+          else
+            python -m build --wheel --no-isolation
+          fi
 
       - name: Validate wheel compatibility manifest
         id: validate
-        run: python scripts/tools/torch-fl-preflight --wheel dist/*.whl --platform "$FLAGOS_ACCELERATOR" --check-build-env
+        run: |
+          if [[ "$FLAGCICD_NATIVE_HOST_DEFAULT" == 1 ]]; then
+            python scripts/tools/torch-fl-preflight --wheel dist/*.whl --platform "$FLAGOS_ACCELERATOR" \
+              --check-build-env --check-native-host-backend \
+              | tee "$RUNNER_TEMP/torch-fl-native-host-evidence/preflight.log"
+          else
+            python scripts/tools/torch-fl-preflight --wheel dist/*.whl --platform "$FLAGOS_ACCELERATOR" --check-build-env
+          fi
 
       - name: Install wheel
         id: install
-        run: python -m pip install --force-reinstall --no-deps dist/*.whl
+        env:
+          CI_PLAN_CONTEXT: ${{ inputs.execution_plan_context }}
+        run: |
+          if [[ "$FLAGCICD_NATIVE_HOST_DEFAULT" == 1 ]]; then
+            evidence="$RUNNER_TEMP/torch-fl-native-host-evidence"
+            install="$RUNNER_TEMP/torch-fl-native-host-install"
+            python -m pip install --no-deps --upgrade --target "$install" dist/*.whl
+            export PYTHONPATH="$install${PYTHONPATH:+:$PYTHONPATH}"
+            python scripts/tools/torch-fl-preflight --installed --platform "$FLAGOS_ACCELERATOR" \
+              --check-build-env --check-native-host-backend | tee "$evidence/installed-preflight.log"
+            python .github/scripts/record_native_host_wheel.py --wheel dist/*.whl --evidence "$evidence"
+            cp -p dist/*.whl "$evidence/"
+            printf 'PYTHONPATH=%s\n' "$PYTHONPATH" >> "$GITHUB_ENV"
+          else
+            python -m pip install --force-reinstall --no-deps dist/*.whl
+          fi
+
+      - name: Check MetaX runtime from the installed wheel
+        if: inputs.platform == 'metax' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
+        run: python .github/scripts/check_metax_runtime.py --installed
 
       # pytest, where the image does not already have it: GCU installs it here,
       # Kunlunxin additionally upgrades pip first, and Ascend gets it from its

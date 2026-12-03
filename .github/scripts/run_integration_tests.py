@@ -428,7 +428,17 @@ def requires_pytest(command):
 
 
 def run_groups(records, environment, run_group, workdir=None):
-    """Prepare Hygon's isolated native wheel during ordinary-wheel tests."""
+    """Run the selected integration groups with any configured device scheduling."""
+    if (
+        environment.get("REPORT_PLATFORM") == "metax"
+        and environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
+        and environment.get("FLAGCICD_METAX_PARALLEL_GROUPS") == "1"
+    ):
+        from run_metax_integration_groups import run_metax_groups
+
+        if run_metax_groups(records, environment, workdir, run_group):
+            return
+
     if (
         environment.get("REPORT_PLATFORM") == "hygon"
         and environment.get("FLAGCICD_HYGON_OVERLAP_NATIVE_HOST") == "1"
@@ -553,10 +563,14 @@ def main():
     def run_group(index, cancel=None, *, extra_environment=None, group_workdir=None):
         test = tests[index]
         record = records[index]
-        mask = extra_environment["HIP_VISIBLE_DEVICES"] if extra_environment else None
+        masks = {
+            key: value
+            for key, value in (extra_environment or {}).items()
+            if key in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
+        }
         print(
             f"===== [{index + 1}/{len(tests)}] {test['name']} ====="
-            + (f" HIP_VISIBLE_DEVICES={mask}" if mask else ""),
+            + "".join(f" {key}={value}" for key, value in masks.items()),
             flush=True,
         )
         test_environment = command_environment.copy()
@@ -571,7 +585,7 @@ def main():
             record,
             status="running",
             started_at=time.time(),
-            **({"hip_visible_devices": mask} if mask else {}),
+            **{name.lower(): value for name, value in masks.items()},
         )
         missing = _unset_variables(test["command"], test_environment)
         if missing:
@@ -598,7 +612,10 @@ def main():
             and test_environment.get("FLAGCICD_HYGON_FLAGGEMS_WORKERS", "1") != "1"
             and record["group_id"] in {"flaggems_ops", "flaggems_python_override"}
         )
-        if flaggems_shards or (mask and record["group_id"] == "common_regression"):
+        if flaggems_shards or (
+            masks.get("HIP_VISIBLE_DEVICES")
+            and record["group_id"] == "common_regression"
+        ):
             launcher = (
                 Path(__file__).with_name("run_hygon_flaggems_shards.py").resolve()
             )
