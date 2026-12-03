@@ -143,6 +143,18 @@ jobs:
       checkout_repository: ${{ needs.resolve-checkout.outputs.repository }}
       checkout_ref: ${{ needs.resolve-checkout.outputs.ref }}
 
+  # Start CPU compilation as soon as the revision is known. The hardware
+  # matrix and its required check can proceed without the optional snapshot.
+  iluvatar-native-host-cache:
+    needs: resolve-checkout
+    if: >-
+      ${{ github.run_attempt == 1 &&
+          (github.event_name == 'push' && github.ref == 'refs/heads/main' ||
+           github.event_name == 'pull_request' && github.event.pull_request.draft == false) &&
+          needs.resolve-checkout.outputs.repository == github.repository &&
+          needs.resolve-checkout.outputs.ref == github.sha }}
+    uses: ./.github/workflows/prepare-iluvatar-native-host-cache.yml
+
   # The controller is pinned to the base revision. Submitted source and its
   # registry are checked as data. The first commit introducing this gate has no
   # reusable workflow in its base, so every follow-up run verifies that commit.

@@ -118,6 +118,23 @@ and
 [`workflow_run`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run)
 require their workflow definitions to exist on the default branch.
 
+## Iluvatar Native Host compiler cache
+
+On a main push or ready PR, the Iluvatar CPython host precompile starts on a
+GitHub-hosted CPU runner once CI resolves the source revision. It uses pinned
+layers from the hardware image and the published package cohort. The hardware
+job checks once just before building its default Native Host wheel. It first
+looks for the current PR run's exact merge commit, then for a cache from a
+verified main CI push. The optional lookup has an eight-second limit and the
+download has a two-minute limit. A pending, missing, or invalid cache leaves the
+same local Native Host build available immediately.
+
+The cache carries generated Cython sources and ccache entries. The hardware
+builder still stages the Native Host wheel, runs wheel and installation
+preflight, and executes the full integration plan. The wheel build log records
+the cache source and ccache counters when a snapshot is received. The GitHub
+job steps report transfer and wheel-build duration separately from runner wait.
+
 ## Validation and rollout
 
 ### Implementation discipline
