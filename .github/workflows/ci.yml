@@ -161,6 +161,16 @@ jobs:
     secrets:
       GH_TOKEN: ${{ github.token }}
 
+  thead-profiler-cpu-cache:
+    name: Prepare the T-Head profiler cache on CPU
+    needs: resolve-checkout
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && github.run_attempt == 1
+      && needs.resolve-checkout.outputs.repository == github.repository
+      && needs.resolve-checkout.outputs.ref == github.sha
+    uses: ./.github/workflows/prepare-thead-profiler-cache.yml
+
   discover-platforms:
     name: Discover platforms
     needs: [resolve-checkout, lint, agnostic-checks, codegen-checks, case-gap-issues]

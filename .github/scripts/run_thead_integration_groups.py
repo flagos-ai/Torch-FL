@@ -17,7 +17,12 @@ import threading
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 
-from thead_profiler_cache import restore_profiler_cache, save_profiler_cache
+from thead_profiler_cache import (
+    compiler_cohort,
+    compiler_environment,
+    restore_profiler_cache,
+    save_profiler_cache,
+)
 
 
 STARTUP = ("environment", "autoload_contract", "multi_device_contracts")
@@ -111,8 +116,10 @@ def _profiler_cache_context(environment, root, workdir, mask):
     ):
         return None
     try:
+        tools = compiler_environment(root, environment)
         probe_env = {
             **environment,
+            **tools,
             DEVICE_MASK: mask,
             "XDG_CACHE_HOME": str(root / "probe"),
             "FLAGGEMS_CACHE_DIR": str(root / "probe/flaggems"),
@@ -151,10 +158,39 @@ def _profiler_cache_context(environment, root, workdir, mask):
                 )
             },
         }
-        return Path(directory) / "thead-profiler", cohort
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return Path(directory), cohort, tools
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"T-Head profiler cache identity unavailable ({error})", flush=True)
         return None
+
+
+def _restore_cache(directory, destination, cohort, *, include_tuning=True):
+    source = "device" if include_tuning else "CPU"
+    try:
+        count = restore_profiler_cache(
+            directory, destination, cohort, include_tuning=include_tuning
+        )
+        print(f"T-Head profiler {source} cache restored {count} kernels", flush=True)
+        return count
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"Could not restore T-Head profiler {source} cache ({error})", flush=True)
+        return 0
+
+
+def _restore_cpu_cache(directory, runtime, workdir, hardware):
+    if not directory.is_dir():
+        return 0
+    try:
+        cohort = compiler_cohort(
+            Path(workdir) / "tests" / "integration",
+            hardware["compiler"],
+            hardware["target"],
+            hardware["dependencies"],
+        )
+    except (OSError, ValueError, KeyError, SyntaxError) as error:
+        print(f"T-Head profiler CPU cache identity unavailable ({error})", flush=True)
+        return 0
+    return _restore_cache(directory, runtime, cohort, include_tuning=False)
 
 
 def verified_masks(environment):
@@ -228,20 +264,19 @@ def run_thead_groups(records, environment, workdir, run_group, run_command):
         def run_profiler():
             try:
                 cache = _profiler_cache_context(environment, root, workdir, masks[1])
+                device_restored = 0
                 restored = 0
                 if cache is not None:
-                    archive, cohort = cache
-                    try:
-                        restored = restore_profiler_cache(archive, runtime, cohort)
-                        print(
-                            f"T-Head profiler cache restored {restored} kernels",
-                            flush=True,
-                        )
-                    except (OSError, ValueError, KeyError, TypeError) as error:
-                        print(
-                            f"Could not restore T-Head profiler cache ({error})",
-                            flush=True,
-                        )
+                    directory, cohort, tools = cache
+                    archive = directory / "thead-profiler"
+                    profiler_env.update(tools)
+                    device_restored = _restore_cache(archive, runtime, cohort)
+                    restored = device_restored or _restore_cpu_cache(
+                        directory / "thead-profiler-cpu",
+                        runtime,
+                        workdir,
+                        cohort["runtime"],
+                    )
                 if not restored:
                     precompile = Path(__file__).with_name(
                         "precompile_thead_profiler.py"
@@ -274,7 +309,7 @@ def run_thead_groups(records, environment, workdir, run_group, run_command):
                     and not records[profiler].get("teardown_tolerated")
                 ):
                     try:
-                        if not restored:
+                        if not device_restored:
                             restored = save_profiler_cache(runtime, archive, cohort)
                             print(
                                 f"T-Head profiler cache saved {restored} kernels",

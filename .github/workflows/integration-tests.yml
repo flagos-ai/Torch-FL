@@ -325,16 +325,15 @@ jobs:
           MAIN_PRODUCER: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (inputs.checkout_repository || github.repository) == github.repository && (inputs.checkout_ref || github.sha) == github.sha }}
         run: |
           root=$(mktemp -d "$RUNNER_TEMP/thead-profiler-cache.XXXXXX")
-          artifact=thead-profiler-cache-v1
+          artifact=thead-profiler-cache-v2
           if [[ "$MAIN_PRODUCER" == true ]]; then
-            artifact=thead-profiler-main-cache-v1
+            artifact=thead-profiler-main-cache-v2
           fi
           printf 'directory=%s\nartifact=%s\n' "$root" "$artifact" >> "$GITHUB_OUTPUT"
           if (( GITHUB_RUN_ATTEMPT > 1 )); then
             printf 'restore_run=%s\nrestore_name=%s\n' "$GITHUB_RUN_ID" "$artifact" >> "$GITHUB_OUTPUT"
-          else
-            timeout 12s python .github/scripts/ci/find_thead_profiler_seed.py
           fi
+          timeout 16s python .github/scripts/ci/find_thead_profiler_seed.py
 
       - name: Restore T-Head profiler cache
         if: steps.thead-profiler-cache.outputs.restore_run != ''
@@ -346,6 +345,17 @@ jobs:
           run-id: ${{ steps.thead-profiler-cache.outputs.restore_run }}
           github-token: ${{ github.run_attempt == 1 && github.token || '' }}
           path: ${{ steps.thead-profiler-cache.outputs.directory }}/thead-profiler
+
+      - name: Restore T-Head profiler kernels built on CPU
+        if: steps.thead-profiler-cache.outputs.compiler_run != ''
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 1
+        with:
+          name: ${{ steps.thead-profiler-cache.outputs.compiler_name }}
+          run-id: ${{ steps.thead-profiler-cache.outputs.compiler_run }}
+          github-token: ${{ github.token }}
+          path: ${{ steps.thead-profiler-cache.outputs.directory }}/thead-profiler-cpu
 
       - name: Run ${{ needs.configuration.outputs.display_name }} integration tests
         id: integration-tests

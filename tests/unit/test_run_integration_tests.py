@@ -585,11 +585,14 @@ def test_thead_profiler_restores_kernels_and_tuning_after_job_directory_is_remov
     monkeypatch.syspath_prepend(str(_RUNNER_PATH.parent))
     scheduler = importlib.import_module("run_thead_integration_groups")
     monkeypatch.setattr(scheduler, "verified_masks", lambda _: ("0,1", "2"))
+    tools = {"TRITON_PPU_LLC_PATH": "/proof/ppu-llc"}
+    monkeypatch.setattr(scheduler, "compiler_environment", lambda *_: tools)
     workdir = tmp_path / "work"
     suite = workdir / "tests/integration"
     suite.mkdir(parents=True)
     for name in ("profiler_support.py", "test_profiler_contract.py"):
         (suite / name).touch()
+    (suite / "profiler_support.py").write_text("PROFILER_MM_SIZE = 8\n")
     compiler_cache = tmp_path / "native-host"
     compiler_cache.mkdir()
     environment = {
@@ -597,21 +600,26 @@ def test_thead_profiler_restores_kernels_and_tuning_after_job_directory_is_remov
         "RUNNER_TEMP": str(tmp_path),
         "TORCH_FL_THEAD_PROFILER_CACHE_DIR": str(compiler_cache),
     }
-    identity = {"target": ["cuda", 80, 32]}
+    identity = {
+        "target": ["cuda", 80, 32],
+        "compiler": "test-compiler",
+        "dependencies": {"flagtree": "test-version"},
+    }
 
     def probe(command, *, env, text, timeout):
         assert command[-1] == "--profiler-cache-identity"
         assert env[scheduler.DEVICE_MASK] == "2"
+        assert env["TRITON_PPU_LLC_PATH"] == tools["TRITON_PPU_LLC_PATH"]
         assert text and timeout > 0
         return json.dumps(identity)
 
     monkeypatch.setattr(scheduler.subprocess, "check_output", probe)
     profiler_paths = []
-    warm = False
+    source = "cold"
     cold_precompiles = []
 
     def precompile(command, env, cwd, cancel):
-        assert not warm
+        assert source == "cold"
         assert "precompile_thead_profiler.py" in command
         cold_precompiles.append(env["TRITON_CACHE_DIR"])
         return 0, ""
@@ -626,20 +634,26 @@ def test_thead_profiler_restores_kernels_and_tuning_after_job_directory_is_remov
             assets = ("kernel.hgbin", "kernel.json", "kernel.ttir")
             database = flaggems / "config_cache" / "TunedConfig_thead.db"
             profiler_paths.append(triton)
-            if warm:
+            assert (
+                extra_environment["TRITON_PPU_LLC_PATH"] == tools["TRITON_PPU_LLC_PATH"]
+            )
+            if source != "cold":
                 paths = json.loads(group.read_text())["child_paths"]
                 assert paths == {asset: str(key / asset) for asset in assets[:2]}
                 assert (key / "kernel.hgbin").read_bytes() == b"compiled kernel"
+            if source == "device":
                 with closing(sqlite3.connect(database)) as reader:
                     assert reader.execute("SELECT value FROM tuned").fetchone() == (7,)
             else:
-                assert not triton.exists()
-                key.mkdir(parents=True)
-                for asset in assets:
-                    (key / asset).write_bytes(b"compiled kernel")
-                group.write_text(
-                    json.dumps({"child_paths": {n: str(key / n) for n in assets}})
-                )
+                assert not database.exists()
+                if source == "cold":
+                    assert not triton.exists()
+                    key.mkdir(parents=True)
+                    for asset in assets:
+                        (key / asset).write_bytes(b"compiled kernel")
+                    group.write_text(
+                        json.dumps({"child_paths": {n: str(key / n) for n in assets}})
+                    )
                 database.parent.mkdir(parents=True)
                 writer = connections.enter_context(
                     closing(sqlite3.connect(database, check_same_thread=False))
@@ -667,14 +681,66 @@ def test_thead_profiler_restores_kernels_and_tuning_after_job_directory_is_remov
     records = plan()
     run_all()
     records = plan()
-    warm = True
+    source = "device"
     run_all()
     assert profiler_paths[0] != profiler_paths[1]
+
+    device = compiler_cache / "thead-profiler"
+    cpu = device.rename(compiler_cache / "thead-profiler-cpu")
+    marker = cpu / "cohort.json"
+    payload = json.loads(marker.read_text())
+    payload["cohort"] = {
+        "compiler": identity["compiler"],
+        "target": identity["target"],
+        "versions": identity["dependencies"],
+        "size": 8,
+    }
+    marker.write_text(json.dumps(payload))
     records = plan()
-    warm = False
+    source = "CPU"
+    run_all()
+    assert (device / "flaggems/config_cache/TunedConfig_thead.db").is_file()
+    assert (compiler_cache / "publish").is_file()
+
+    records = plan()
+    source = "cold"
     identity["target"][1] = 90
     run_all()
-    assert cold_precompiles == [str(profiler_paths[0]), str(profiler_paths[2])]
+    assert cold_precompiles == [str(profiler_paths[0]), str(profiler_paths[3])]
+
+
+def test_thead_profiler_compiler_identity_ignores_only_host_cpu(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(_RUNNER_PATH.parent))
+    cache = importlib.import_module("thead_profiler_cache")
+    tools = tmp_path / "verified tools" / "bin"
+    tools.mkdir(parents=True)
+    compiler = tools / "ppu-llc"
+    compiler.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "--version" ]; then\n'
+        '    printf "PPU version test\\n  Host CPU: %s\\n" "$HOST_CPU"\n'
+        "else\n"
+        '    printf "%s\\n" "$@"\n'
+        "fi\n"
+    )
+    compiler.chmod(0o700)
+    formatter = tools / "llvm-irformatter"
+    formatter.write_bytes(b"formatter")
+
+    def wrapper(cpu):
+        variables = cache.compiler_environment(
+            tmp_path, {"PPU_SDK": str(tools.parent), "HOST_CPU": cpu}
+        )
+        return variables["TRITON_PPU_LLC_PATH"]
+
+    first = subprocess.check_output([wrapper("znver3"), "--version"])
+    second = subprocess.check_output([wrapper("broadwell"), "--version"])
+    assert first == second and b"Host CPU:" not in first
+    assert subprocess.check_output([wrapper("broadwell"), "test argument"]) == (
+        b"test argument\n"
+    )
+    formatter.write_bytes(b"changed formatter")
+    assert subprocess.check_output([wrapper("broadwell"), "--version"]) != first
 
 
 def test_thead_profiler_cache_rejects_missing_binary_without_partial_restore(
@@ -726,6 +792,7 @@ def test_thead_profiler_seed_requires_a_matching_push_on_main(monkeypatch):
         "id": 110,
         "created_at": "2026-12-01T08:00:00Z",
         "expired": False,
+        "digest": "sha256:" + "0" * 64,
         "workflow_run": {
             "id": 21,
             "head_sha": "main-commit",
@@ -749,12 +816,22 @@ def test_thead_profiler_seed_requires_a_matching_push_on_main(monkeypatch):
     def get(_):
         return response
 
-    assert lookup.latest_seed(get, 42, 20) is None
+    def seed(current, name=lookup.ARTIFACT, **kwargs):
+        return lookup.latest_seed(
+            get, lookup.trusted_main_runs(get, 42), 42, current, name, **kwargs
+        )
+
+    assert seed(20) is None
+    response["artifacts"].append({**artifact, "digest": None})
+    assert seed(20) is None
     response["artifacts"].append(artifact)
-    assert lookup.latest_seed(get, 42, 20) == 21
-    assert lookup.latest_seed(get, 42, 21) is None
+    assert seed(20) == 21
+    assert seed(21) is None
+    response["artifacts"].append({**artifact, "name": lookup.CPU_ARTIFACT})
+    assert seed(21, lookup.CPU_ARTIFACT, allow_current=True) == 21
     response["workflow_runs"] = [{**main, "event": "pull_request"}]
-    assert lookup.latest_seed(get, 42, 20) is None
+    assert seed(20) is None
+    assert seed(21, lookup.CPU_ARTIFACT, allow_current=True) is None
 
 
 def test_hygon_parallel_schedule_starts_build_and_partitions_devices(

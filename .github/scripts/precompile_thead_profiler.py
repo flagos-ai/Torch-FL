@@ -58,6 +58,7 @@ def precompile_matmul(size):
         f"in {perf_counter() - start:.3f} s using {workers} CPUs",
         flush=True,
     )
+    return ready, len(compiled)
 
 
 def main():

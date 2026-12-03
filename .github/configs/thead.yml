@@ -35,6 +35,7 @@ paths_watch:
   - csrc/runtime/allocator/backends/nvidia_memory.h
   - .github/scripts/check_thead_runtime.sh
   - .github/scripts/ci/find_thead_profiler_seed.py
+  - .github/scripts/prebuild_thead_profiler_cache.py
   - .github/scripts/precompile_thead_profiler.py
   - .github/scripts/run_thead_integration_groups.py
   - .github/scripts/thead_profiler_cache.py

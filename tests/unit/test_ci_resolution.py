@@ -28,6 +28,19 @@ RUN = WORKFLOW["jobs"]["resolve-checkout"]["steps"][0]["run"]
 SHA = "a" * 40
 
 
+def test_thead_profiler_cpu_prebuild_does_not_gate_hardware():
+    jobs = WORKFLOW["jobs"]
+    name = "thead-profiler-cpu-cache"
+    producer = jobs[name]
+    assert producer["needs"] == "resolve-checkout"
+    assert producer["uses"] == "./.github/workflows/prepare-thead-profiler-cache.yml"
+    assert "github.event_name == 'push'" in producer["if"]
+    assert "github.ref == 'refs/heads/main'" in producer["if"]
+    assert "needs.resolve-checkout.outputs.ref == github.sha" in producer["if"]
+    for downstream in ("discover-platforms", "platform-pipeline", "ci-complete"):
+        assert name not in jobs[downstream]["needs"]
+
+
 def _resolve(tmp_path, number="", pr=None, base_sha="", main_sha=None):
     binary = tmp_path / "bin"
     binary.mkdir()
