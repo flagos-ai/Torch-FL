@@ -56,9 +56,10 @@ def test_float_arithmetic_accepts_cpu_scalar_tensors():
 
 @pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
 def test_float_division_by_broadcast_long_without_cpu_fallback():
-    numerator = torch.arange(-6, 6, dtype=torch.float32).reshape(4, 3).t()
+    base = torch.arange(-6, 6, dtype=torch.float32).reshape(4, 3)
+    numerator = base.t()
     divisor = torch.tensor([[2**30 + 1], [-7], [0]], dtype=torch.long)
-    left = numerator.to("flagos:0")
+    left = base.to("flagos:0").t()
     right = divisor.to(left.device)
     was_allowed = torch.ops.flagos.cpu_fallback_allowed()
     torch.ops.flagos.strict_host_routes(True)
