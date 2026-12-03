@@ -19,6 +19,120 @@ def test_concat_strided_tensors(dtype):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "name,bounds",
+    [
+        ("clamp", {"min": -0.5, "max": 0.5}),
+        ("clamp_min", {"min": -0.5}),
+        ("clamp_max", {"max": 0.5}),
+    ],
+)
+def test_clamp_preserves_input_nans_on_a_strided_view(dtype, name, bounds):
+    storage = torch.tensor(
+        [float("nan"), -float("inf"), -2, -0.0, 0.0, 0.25, 2, float("inf")],
+        dtype=dtype,
+    )
+    host = storage.as_strided((4, 2), (1, 4))
+    device = storage.to("flagos:0").as_strided((4, 2), (1, 4))
+    operation = getattr(torch, name)
+
+    expected = operation(host, **bounds)
+    actual = operation(device, **bounds)
+    assert actual.device == device.device
+    actual = actual.cpu()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    zeros = expected == 0
+    assert torch.equal(actual[zeros].signbit(), expected[zeros].signbit())
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "name,bounds",
+    [
+        pytest.param("clamp", {"min": float("nan")}, id="generic-lower-only"),
+        pytest.param("clamp", {"max": -float("nan")}, id="generic-upper-only"),
+        pytest.param(
+            "clamp", {"min": -float("nan"), "max": 1.0}, id="generic-nan-lower"
+        ),
+        pytest.param(
+            "clamp", {"min": -1.0, "max": float("nan")}, id="generic-nan-upper"
+        ),
+        pytest.param(
+            "clamp", {"min": -float("nan"), "max": -float("nan")}, id="generic-both-nan"
+        ),
+        pytest.param("clamp_min", {"min": -float("nan")}, id="named-lower"),
+        pytest.param("clamp_max", {"max": -float("nan")}, id="named-upper"),
+    ],
+)
+def test_clamp_nan_scalar_bounds_match_pytorch(name, bounds):
+    host = torch.tensor([-float("inf"), -2, -0.0, 0.0, float("nan"), 2, float("inf")])
+    device = host.to("flagos:0")
+    operation = getattr(torch, name)
+    expected = operation(host, **bounds)
+    actual = operation(device, **bounds)
+
+    assert actual.device == device.device
+    actual = actual.cpu()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    zeros = expected == 0
+    assert torch.equal(actual[zeros].signbit(), expected[zeros].signbit())
+    nans = expected.isnan()
+    assert torch.equal(actual[nans].signbit(), expected[nans].signbit())
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("mode", ["both", "lower", "upper"])
+def test_clamp_propagates_nans_from_broadcast_tensor_bounds(dtype, mode):
+    host = torch.tensor([[float("nan"), -2, 4], [2, 7, -1]], dtype=dtype)
+    bounds = {}
+    if mode in ("both", "lower"):
+        bounds["min"] = torch.tensor([[0], [float("nan")]], dtype=dtype)
+    if mode in ("both", "upper"):
+        bounds["max"] = torch.tensor([[1, float("nan"), 2]], dtype=dtype)
+    device = host.to("flagos:0")
+    expected = torch.clamp(host, **bounds)
+    actual = torch.clamp(
+        device, **{name: x.to(device.device) for name, x in bounds.items()}
+    )
+    assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("mode", ["scalar", "tensor", "min", "max"])
+def test_clamp_inplace_preserves_nans_and_unselected_storage(mode):
+    host = torch.tensor(
+        [99, float("nan"), 99, -2, 99, 4, 99, 2, 99, 7, 99, -1],
+        dtype=torch.float32,
+    )
+    device = host.to("flagos:0")
+    reference = host.as_strided((2, 3), (6, 2), 1)
+    target = device.as_strided((2, 3), (6, 2), 1)
+    if mode == "tensor":
+        lower = torch.tensor([[0.0], [float("nan")]])
+        upper = torch.tensor([[1.0, float("nan"), 2.0]])
+        reference.clamp_(min=lower, max=upper)
+        returned = target.clamp_(
+            min=lower.to(device.device), max=upper.to(device.device)
+        )
+    elif mode == "scalar":
+        reference.clamp_(min=-0.5, max=0.5)
+        returned = target.clamp_(min=-0.5, max=0.5)
+    elif mode == "min":
+        reference.clamp_min_(-0.5)
+        returned = target.clamp_min_(-0.5)
+    else:
+        reference.clamp_max_(0.5)
+        returned = target.clamp_max_(0.5)
+    assert returned is target
+    assert target.device == device.device
+    assert target.stride() == reference.stride()
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.anyplatform
 def test_nonzero_resolves_grid_for_expanded_mask():
     host = (torch.arange(31) % 7 == 0).reshape(1, 31, 1)
     device = host.to("flagos:0").expand(1, 31, 257)
