@@ -23,6 +23,8 @@ LAYOUT_VIEWS = {
     "empty": lambda x: x[:, :0, :],
 }
 
+_CASE_TIMEOUT_SECONDS = 300
+
 
 def check_add_layout(add, dtype, layout):
     cpu = torch.arange(3 * 5 * 7, dtype=torch.float32).reshape(3, 5, 7).to(dtype) / 16
@@ -90,31 +92,43 @@ def run_native_host_case(case, pytestconfig):
         elif torch_fl.native_host._model_runtime() is None:
             package = Path(runner_temp) / "torch-fl-native-host-install/torch_fl"
 
-    process = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import runpy, sys\n"
-            "from pathlib import Path\n"
-            "package = Path(sys.argv[1]).resolve()\n"
-            "sys.path.insert(0, str(package.parent))\n"
-            "import torch_fl\n"
-            "assert Path(torch_fl.__file__).resolve().parent == package\n"
-            "assert torch_fl.native_host._model_runtime() is not None\n"
-            "runpy.run_path(sys.argv[2])[sys.argv[3]]()\n",
-            str(package),
-            case.__code__.co_filename,
-            case.__name__,
-        ],
-        env={
-            **os.environ,
-            "FLAGOS_LOG": "fallback",
-            "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
-        },
-        capture_output=True,
-        text=True,
-        timeout=300,
-        check=False,
-    )
+    command = [
+        sys.executable,
+        "-c",
+        "import faulthandler, runpy, sys\n"
+        "from pathlib import Path\n"
+        "faulthandler.dump_traceback_later(float(sys.argv[4]))\n"
+        "package = Path(sys.argv[1]).resolve()\n"
+        "sys.path.insert(0, str(package.parent))\n"
+        "import torch_fl\n"
+        "assert Path(torch_fl.__file__).resolve().parent == package\n"
+        "assert torch_fl.native_host._model_runtime() is not None\n"
+        "runpy.run_path(sys.argv[2])[sys.argv[3]]()\n"
+        "faulthandler.cancel_dump_traceback_later()\n",
+        str(package),
+        case.__code__.co_filename,
+        case.__name__,
+        str(0.9 * _CASE_TIMEOUT_SECONDS),
+    ]
+    try:
+        process = subprocess.run(
+            command,
+            env={
+                **os.environ,
+                "FLAGOS_LOG": "fallback",
+                "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
+            },
+            capture_output=True,
+            text=True,
+            timeout=_CASE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        stdout = (error.stdout or b"").decode(errors="replace")
+        stderr = (error.stderr or b"").decode(errors="replace")
+        raise AssertionError(
+            f"Native Host case {case.__name__} exceeded {_CASE_TIMEOUT_SECONDS}s\n"
+            f"{stdout}{stderr}"
+        ) from error
     assert process.returncode == 0, process.stdout + process.stderr
     assert "[flagos cpu_fallback]" not in process.stderr, process.stderr

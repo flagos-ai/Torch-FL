@@ -295,9 +295,6 @@ def test_metax_inductor_launches_on_the_selected_native_stream(device, monkeypat
     from torch_fl.compile.device_interface import FlagOSDeviceInterface
     from torch_fl.flagos import _streams
 
-    if getattr(_build_config, "NATIVE_HOSTS", False):
-        pytest.skip("Requires the standard MetaX wheel")
-
     cpu = torch.linspace(-1.0, 1.0, 2048)
     value = cpu.to(device)
     side = torch.Stream(device=device)
@@ -331,13 +328,20 @@ def test_metax_inductor_launches_on_the_selected_native_stream(device, monkeypat
         assert torch_fl.flagos.current_stream(device).cuda_stream == side.stream_id
         assert FlagOSDeviceInterface.get_raw_stream(side.device_index) == side.stream_id
         eager = value + 0.25
-        with monkeypatch.context() as patch:
-            patch.setattr(_streams, "get_raw_stream", record_stream)
-            result, code = run_and_get_code(compiled, eager)
+        if getattr(_build_config, "NATIVE_HOSTS", False):
+            runtime = torch_fl.native_host._model_runtime()
+            assert runtime is not None
+            _, code = run_and_get_code(compiled, eager)
+            result, enqueues = runtime.capture_enqueues(lambda: compiled(eager))
+            assert set(enqueues) == {(side.stream_id, False)}
+        else:
+            with monkeypatch.context() as patch:
+                patch.setattr(_streams, "get_raw_stream", record_stream)
+                result, code = run_and_get_code(compiled, eager)
+            assert launches and set(launches) == {side.stream_id}
         actual = torch.cos(result)
 
     assert get_raw_stream(device) == default
-    assert launches and set(launches) == {side.stream_id}
     assert any("get_raw_stream(" in source for source in code)
     side.synchronize()
     torch.testing.assert_close(actual.cpu(), torch.cos(fused(cpu + 0.25)))
