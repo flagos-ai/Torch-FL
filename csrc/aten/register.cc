@@ -30,6 +30,10 @@
 #include <ATen/ops/matmul_native.h>
 #include <ATen/ops/_conj_native.h>
 #include <ATen/Functions.h>
+#include <ATen/MemoryOverlap.h>
+#include <ATen/native/Resize.h>
+#include <ATen/ops/logsumexp_native.h>
+#include <ATen/ops/logsumexp_ops.h>
 #include <ATen/ops/add_native.h>
 #include <ATen/ops/div_native.h>
 #include <ATen/SDPBackend.h>
@@ -41,10 +45,8 @@
 #include "backends/soft_lowp/format.h"
 #include "backends/soft_lowp/ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_FLAGGEMS_PYTHON)
-#include <ATen/MemoryOverlap.h>
 #include <ATen/NamedTensorUtils.h>
 #include <ATen/native/IndexingUtils.h>
-#include <ATen/native/Resize.h>
 #include <ATen/native/UpSample.h>
 #include "backends/flagos/python_op_caller.h"
 #endif
@@ -819,6 +821,34 @@ FlagosWrapperConvolutionBackwardOverrideable(
 }
 #endif // USE_BPU || USE_KUNLUNXIN || USE_TSINGMICRO || USE_ILUVATAR
 
+#if defined(FLAGOS_FLAGGEMS_PYTHON)
+at::Tensor& WrapperLogsumexpOut(const at::Tensor& self, at::IntArrayRef dim,
+                                bool keepdim, at::Tensor& out) {
+  using namespace at::native::flagos;
+  if (!HasBackendForOp("logsumexp") || GetBackendForOp("logsumexp") != Backend::kFlagGems) {
+    return at::native::logsumexp_out(self, dim, keepdim, out);
+  }
+
+  TORCH_CHECK(out.device() == self.device(), "logsumexp(): input and output must share a device");
+  TORCH_CHECK(out.is_floating_point() || out.is_complex(),
+      "logsumexp(): Expected floating point type for result tensor, but got: ", out.scalar_type());
+  const auto dtype = at::isIntegralType(self.scalar_type(), /*includeBool=*/true)
+      ? at::typeMetaToScalarType(c10::get_default_dtype()) : self.scalar_type();
+  if (out.scalar_type() != dtype) {
+    // ATen can accumulate into a different output dtype. Preserve that
+    // behavior through its schema instead of casting the functional result.
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::logsumexp_out>::call(
+        self, dim, keepdim, out);
+  }
+
+  // Complete the reduction before touching an output that may alias the input.
+  auto result = logsumexp_dispatcher(self, dim, keepdim);
+  at::native::resize_output(out, result.sizes());
+  at::assert_no_internal_overlap(out);
+  return out.copy_(result);
+}
+#endif
+
 // ============================================================
 // Generated wrappers for 71 CUDA operators
 // ============================================================
@@ -1050,6 +1080,10 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("_index_put_impl_", WrapperIndexPutImpl_);
   m.impl("record_stream", WrapperRecordStream);
   m.impl("_fused_sdp_choice", WrapperFusedSdpChoice);
+#if defined(FLAGOS_FLAGGEMS_PYTHON)
+  // The composite out overload is outside the generated device schemas.
+  m.impl("logsumexp.out", WrapperLogsumexpOut);
+#endif
   // matmul: on Ascend, claim the fused aclnnMatmul kernel here on plain
   // PrivateUse1. The generated AutogradPrivateUse1 kernel
   // (csrc/aten/generated/variable_type.cc) intercepts above this, builds the

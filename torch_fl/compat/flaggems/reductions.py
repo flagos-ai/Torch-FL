@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Indexed reductions with ATen's first-NaN and first-extremum semantics."""
+"""FlagGems reductions with ATen-compatible edge behavior."""
 
 import math
 import operator
@@ -317,3 +317,41 @@ def max_dim(inp, dim, keepdim=False):
 
 def min_dim(inp, dim, keepdim=False):
     return _reduce(inp, dim, keepdim, minimum=True, return_values=True, op="min")
+
+
+@triton.jit
+def _logsumexp_tile(
+    inp, out, width: tl.constexpr, tiles: tl.constexpr, block: tl.constexpr
+):
+    program = tl.program_id(0)
+    row = program // tiles
+    column = (program % tiles) * block + tl.arange(0, block)
+    value = tl.load(inp + row * width + column)
+    value = value.to(tl.float32)
+    maximum = tl.max(value, axis=0)
+    shift = tl.where(tl.abs(maximum) == float("inf"), 0.0, maximum)
+    total = tl.sum(tl.exp(value - shift), axis=0)
+    tl.store(out + program, tl.log(total) + shift)
+
+
+def logsumexp_inner(inp):
+    """Reduce packed FP32 rows in bounded tiles, including nonfinite values."""
+    rows, width = inp.shape
+    inp = inp.contiguous()
+    with flagos.device(inp.device):
+        while True:
+            block = min(triton.next_power_of_2(width), 1024)
+            tiles = triton.cdiv(width, block)
+            padded_width = tiles * block
+            if padded_width != width:
+                # The XPU compiler can miscompute a reduction with a masked
+                # tail. Padding gives each launched tile a full set of inputs.
+                padding = torch.empty(
+                    (rows, padded_width - width), device=inp.device, dtype=inp.dtype
+                ).fill_(float("-inf"))
+                inp = torch.cat((inp, padding), dim=1)
+            values = torch.empty((rows, tiles), device=inp.device, dtype=torch.float32)
+            _logsumexp_tile[(rows * tiles,)](inp, values, padded_width, tiles, block)
+            if tiles == 1:
+                return values.squeeze(1)
+            inp, width = values, tiles
