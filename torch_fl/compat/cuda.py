@@ -110,6 +110,7 @@ _VENDOR_DEVICE_ALIASES = {
 # answers from this captured probe.
 _cuda_probe = None
 _tensor_cuda_alias = None
+_native_cuda_tensor_transfers = None
 
 
 def has_real_cuda() -> bool:
@@ -165,6 +166,23 @@ def tensor_transfers_are_aliased() -> bool:
     return torch.Tensor.cuda is _tensor_cuda_alias
 
 
+def _cuda_allocator_registered() -> bool:
+    return torch._C._dispatch_has_kernel_for_dispatch_key(
+        "aten::empty.memory_format", "CUDA"
+    )
+
+
+def has_native_cuda_tensor_transfers() -> bool:
+    """Report the native transfer capability seen when installing CUDA aliases.
+
+    A device-only SDK library can register an allocator after this check. On
+    CPU PyTorch that registration does not initialize the ATen CUDA hooks.
+    """
+    if _native_cuda_tensor_transfers is None:
+        return has_real_cuda() and _cuda_allocator_registered()
+    return _native_cuda_tensor_transfers
+
+
 def install_alias(flagos) -> None:
     """Make ``device="cuda"`` mean the flagos device when there is no real CUDA.
 
@@ -189,17 +207,19 @@ def install_alias(flagos) -> None:
     """
     # This runs after the vendor CUDA facade is ready and before the alias
     # or the compile integration replaces the live probe.
-    global _cuda_probe
+    global _cuda_probe, _native_cuda_tensor_transfers
     _cuda_probe = torch.cuda.is_available
+    _native_cuda_tensor_transfers = None
     if not _env.flag("FLAGOS_ALIAS_CUDA", True):
         return
 
     _flagos_type = torch._C._get_privateuse1_backend_name()
+    _native_cuda_tensor_transfers = False
     if has_real_cuda():
-        if _env.flag(
-            "FLAGOS_ALIAS_CUDA_TRANSFERS", False
-        ) or not torch._C._dispatch_has_kernel_for_dispatch_key(
-            "aten::empty.memory_format", "CUDA"
+        _native_cuda_tensor_transfers = _cuda_allocator_registered()
+        if (
+            _env.flag("FLAGOS_ALIAS_CUDA_TRANSFERS", False)
+            or not _native_cuda_tensor_transfers
         ):
             _install_tensor_cuda_alias(_flagos_type)
         return

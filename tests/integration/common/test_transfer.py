@@ -41,13 +41,6 @@ def test_host_to_device_round_trip():
 @pytest.mark.anyplatform
 def test_tensor_cuda_round_trip():
     cpu = torch.arange(120, dtype=torch.float32).reshape(2, 3, 4, 5)
-    native_cuda = (
-        cuda.has_real_cuda()
-        and not cuda.is_active()
-        and torch._C._dispatch_has_kernel_for_dispatch_key(
-            "aten::empty.memory_format", "CUDA"
-        )
-    )
     device = cpu.cuda(memory_format=torch.channels_last)
     expected = "flagos" if cuda.tensor_transfers_are_aliased() else "cuda"
     assert device.device.type == expected
@@ -57,10 +50,10 @@ def test_tensor_cuda_round_trip():
     weight = module.weight.detach().clone()
     assert module.cuda().weight.device.type == expected
     torch.testing.assert_close(module.weight.cpu(), weight, rtol=0, atol=0)
-    if native_cuda:
-        assert cpu.to("cuda").device.type == "cuda"
-    elif cuda.is_active():
+    if cuda.is_active():
         assert cpu.to("cuda").device.type == "flagos"
+    elif cuda.has_native_cuda_tensor_transfers():
+        assert cpu.to("cuda").device.type == "cuda"
 
 
 @pytest.mark.anyplatform
