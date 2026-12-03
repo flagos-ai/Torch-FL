@@ -399,17 +399,24 @@ jobs:
             ${{ env.FLAGCICD_COVERAGE_DIR }}/
           if-no-files-found: warn
 
-      - name: Retain native-host build and conformance evidence
+      # The runner maps only the prefix of a multiline action input into the
+      # container. Resolve the directory here so the exclusion uses it too.
+      - name: Resolve Native Host evidence directory
+        id: native-host-evidence
         if: ${{ !cancelled() && steps.integration-tests.outcome != 'skipped' && contains(fromJSON(needs.configuration.outputs.integration_tests).*.group_id, 'native_host_build') }}
+        run: printf 'directory=%s/torch-fl-native-host-evidence\n' "${RUNNER_TEMP:?}" >> "$GITHUB_OUTPUT"
+
+      - name: Retain native-host build and conformance evidence
+        if: ${{ !cancelled() && steps.native-host-evidence.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: native-host-${{ inputs.platform }}-${{ github.run_attempt }}
           # Keep the verified wheel receipt and diagnostics on every run. Only
           # successful PR jobs omit the wheel itself from this evidence.
           path: |
-            ${{ runner.temp }}/torch-fl-native-host-evidence/
+            ${{ steps.native-host-evidence.outputs.directory }}/
             ${{ github.event_name == 'pull_request' && job.status == 'success' && steps.integration-tests.outcome == 'success' &&
-                format('!{0}/torch-fl-native-host-evidence/*.whl', runner.temp) || '' }}
+                format('!{0}/*.whl', steps.native-host-evidence.outputs.directory) || '' }}
           if-no-files-found: ${{ steps.integration-tests.outcome == 'success' && 'error' || 'warn' }}
 
       # A fork diagnostic run still retains reports, without giving its tested

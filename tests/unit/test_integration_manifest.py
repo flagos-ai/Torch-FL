@@ -372,17 +372,20 @@ def test_native_host_evidence_upload_follows_the_plan():
         for step in steps
         if step.get("with", {}).get("name", "").startswith("native-host-")
     )
+    resolve = next(step for step in steps if step.get("id") == "native-host-evidence")
     assert (
         "contains(fromJSON(needs.configuration.outputs.integration_tests).*.group_id, 'native_host_build')"
-        in upload["if"]
+        in resolve["if"]
     )
+    assert "${RUNNER_TEMP:?}" in resolve["run"]
+    assert "steps.native-host-evidence.outcome == 'success'" in upload["if"]
     evidence_path, wheel_exclusion = upload["with"]["path"].splitlines()[:2]
-    assert evidence_path == "${{ runner.temp }}/torch-fl-native-host-evidence/"
+    assert evidence_path == "${{ steps.native-host-evidence.outputs.directory }}/"
     assert "github.event_name == 'pull_request'" in wheel_exclusion
     assert "job.status == 'success'" in wheel_exclusion
     assert "steps.integration-tests.outcome == 'success'" in wheel_exclusion
     assert (
-        "format('!{0}/torch-fl-native-host-evidence/*.whl', runner.temp) || ''"
+        "format('!{0}/*.whl', steps.native-host-evidence.outputs.directory) || ''"
         in upload["with"]["path"]
     )
 
