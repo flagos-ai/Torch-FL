@@ -243,6 +243,7 @@ OPS = {
     "cumprod": ("cumprod", None),
     # ---- unary_bool: (Tensor) -> bool out ----
     "isinf": ("unary_bool", "IsInf"),
+    "isneginf.out": ("isneginf_out", "IsNegInf"),
     # ---- unary_scalar: (Tensor, Scalar) -> same shape ----
     "leaky_relu": ("unary_scalar", None),
     "clamp_min": ("unary_scalar", None),
@@ -373,6 +374,9 @@ OPS = {
     "masked_fill.Tensor": ("masked_fill_tensor", "InplaceMaskedFillTensor"),
     "gather": ("gather", "Gather"),
     "index_select": ("index_select", "IndexSelect"),
+    "index_copy.out": ("index_copy_out", "InplaceIndexCopy"),
+    "scatter_add.out": ("scatter_add_out", "Scatter"),
+    "nonzero": ("nonzero", "Nonzero"),
     # ---- in-place zero/fill (aclnn Inplace* ops); device-side, no h2d.
     #   Factory ops (zeros/ones_like/new_ones/scalar_tensor) call these. ----
     "zero_": ("inplace_zero", "InplaceZero"),
@@ -1034,6 +1038,29 @@ at::Tensor {kernel}(const at::Tensor& self) {{
   ascend::AclTensorWrapper acl_out(out);
 
   EXEC_ASCEND_CMD({aclnn}, acl_self.get(), acl_out.get());
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
+"""
+
+T_ISNEGINF_OUT = """\
+at::Tensor& {kernel}(const at::Tensor& self, at::Tensor& out) {{
+  namespace ascend = at::native::flagos::ascend;
+  TORCH_CHECK(!self.is_complex(), "isneginf does not support complex input");
+  TORCH_CHECK(out.scalar_type() == at::kBool && out.device() == self.device(),
+              "isneginf.out expects a bool output on the input device");
+  at::native::resize_output(out, self.sizes());
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  if (!out.numel()) return out;
+  if (!self.is_floating_point()) return out.zero_();
+  if (self.scalar_type() == at::kDouble) {{
+    out.copy_(at::eq(self, -std::numeric_limits<double>::infinity()));
+    return out;
+  }}
+  ascend::AclTensorWrapper acl_self(self), acl_out(out);
+  EXEC_ASCEND_CMD({aclnn}, acl_self.get(), acl_out.acl_tensor);
   return out;
 }}
 
@@ -3375,6 +3402,123 @@ at::Tensor {kernel}(const at::Tensor& self, int64_t dim, const at::Tensor& index
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 """
 
+T_INDEX_COPY_OUT = """\
+at::Tensor& {kernel}(const at::Tensor& self, int64_t dim, const at::Tensor& index,
+                        const at::Tensor& source, at::Tensor& out) {{
+  namespace ascend = at::native::flagos::ascend;
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  TORCH_CHECK_INDEX(index.dim() <= 1, "index_copy expects a scalar or vector index");
+  TORCH_CHECK(index.scalar_type() == at::kLong, "index_copy expects an int64 index");
+  TORCH_CHECK(self.device() == index.device() && self.device() == source.device() &&
+                  self.device() == out.device(),
+              "index_copy expects all tensors on the same device");
+  TORCH_CHECK(self.scalar_type() == source.scalar_type() &&
+                  self.scalar_type() == out.scalar_type(),
+              "index_copy expects matching input, source and output dtypes");
+
+  const auto input = self.dim() ? self : self.unsqueeze(0);
+  const auto updates = source.dim() ? source : source.unsqueeze(0);
+  TORCH_CHECK_INDEX(input.dim() == updates.dim(), "index_copy expects matching ranks");
+  auto selected_sizes = input.sizes().vec();
+  selected_sizes[axis] = index.numel();
+  TORCH_CHECK_INDEX(updates.sizes().equals(selected_sizes), "index_copy source has shape ",
+                    updates.sizes(), " but the indexed slices have shape ",
+                    at::IntArrayRef(selected_sizes));
+
+  at::native::resize_output(out, self.sizes());
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_overlap(out, index);
+  at::assert_no_overlap(out, source);
+  auto result = out.is_contiguous() ? out : at::empty(self.sizes(), self.options());
+  if (!result.is_same(self)) result.copy_(self);
+  if (index.numel() && result.numel()) {{
+    const auto indices = (index.dim() ? index : index.unsqueeze(0)).contiguous();
+    const auto destination = result.dim() ? result : result.unsqueeze(0);
+    ascend::AclTensorWrapper acl_dst(destination), acl_index(indices), acl_updates(updates);
+    EXEC_ASCEND_CMD({aclnn}, acl_dst.acl_tensor, axis, acl_index.get(), acl_updates.get());
+  }}
+  if (!result.is_same(out)) out.copy_(result);
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
+"""
+
+T_SCATTER_ADD_OUT = """\
+at::Tensor& {kernel}(const at::Tensor& self, int64_t dim, const at::Tensor& index,
+                        const at::Tensor& src, at::Tensor& out) {{
+  namespace ascend = at::native::flagos::ascend;
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  TORCH_CHECK(self.device() == index.device() && self.device() == src.device() &&
+                  self.device() == out.device(),
+              "scatter_add expects all tensors on the same device");
+  TORCH_CHECK(self.scalar_type() == out.scalar_type(), "scatter_add output dtype must match self");
+  at::native::scatter_gather_dtype_check("scatter_add", self, index, src);
+  at::native::scatter_shape_check(self, axis, index, src);
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_overlap(out, index);
+  at::assert_no_overlap(out, src);
+  at::native::resize_output(out, self.sizes());
+  if (!index.numel()) {{
+    if (!out.is_same(self)) out.copy_(self);
+    return out;
+  }}
+
+  const auto input = self.dim() ? self : self.unsqueeze(0);
+  const auto indices = (index.dim() ? index : index.unsqueeze(0)).contiguous();
+  const auto values = src.dim() ? src : src.unsqueeze(0);
+  const auto updates = values.as_strided(indices.sizes(), values.strides());
+  auto result = out.is_contiguous() && !out.is_alias_of(self)
+      ? out : at::empty(self.sizes(), self.options());
+  const auto destination = result.dim() ? result : result.unsqueeze(0);
+  ascend::AclTensorWrapper acl_self(input), acl_index(indices), acl_updates(updates),
+      acl_dst(destination);
+  constexpr int64_t add = 1;
+  EXEC_ASCEND_CMD({aclnn}, acl_self.get(), axis, acl_index.get(), acl_updates.get(),
+                  add, acl_dst.acl_tensor);
+  if (!result.is_same(out)) out.copy_(result);
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
+"""
+
+T_NONZERO = """\
+at::Tensor {kernel}(const at::Tensor& self) {{
+  namespace ascend = at::native::flagos::ascend;
+  const auto dims = self.dim();
+  const auto options = self.options().dtype(at::kLong);
+  if (!dims) return at::empty({{at::is_nonzero(self) ? 1 : 0, 0}}, options);
+  if (!self.numel()) return at::empty({{0, dims}}, options);
+
+  auto input = self;
+  if (self.is_complex()) {{
+    const auto components = at::view_as_real(self.is_conj() ? self.conj() : self);
+    input = at::logical_or(at::ne(components.select(-1, 0), 0),
+                           at::ne(components.select(-1, 1), 0));
+  }} else if (self.scalar_type() == at::kBFloat16) {{
+    input = self.to(at::kFloat);
+  }}
+  auto out = at::empty({{self.numel(), dims}}, options);
+  ascend::AclTensorWrapper acl_self(input), acl_out(out);
+  EXEC_ASCEND_CMD({aclnn}, acl_self.get(), acl_out.acl_tensor);
+  auto status = aclrtSynchronizeStream(ascend::GetCurrentAclStream());
+  TORCH_CHECK(status == ACL_SUCCESS, "nonzero: stream synchronization failed (", status, ")");
+  int64_t* shape = nullptr;
+  uint64_t rank = 0;
+  status = aclGetViewShape(acl_out.get(), &shape, &rank);
+  const std::unique_ptr<int64_t[]> sizes(shape);
+  TORCH_CHECK(status == ACL_SUCCESS && sizes && rank == 2 && sizes[1] == dims &&
+                  sizes[0] >= 0 && sizes[0] <= self.numel(),
+              "nonzero: invalid ACLNN output shape (status ", status, ")");
+  return out.narrow(0, 0, sizes[0]);
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
+"""
+
 # zero_: (self) -> self&, in-place. aclnnInplaceZero(selfRef). selfRef is both
 #   input and output; return the same tensor. Factory ops (zeros/*_like) build
 #   the storage then call this, so it must be device-side aclnn (no h2d).
@@ -4781,6 +4925,7 @@ CATEGORIES = {
     "cumsum": T_CUMSUM,
     "cumprod": T_CUMPROD,
     "unary_bool": T_UNARY_BOOL,
+    "isneginf_out": T_ISNEGINF_OUT,
     "unary_scalar": T_UNARY_SCALAR,
     "unary_two_scalar": T_UNARY_TWO_SCALAR,
     "unary_int": T_UNARY_INT,
@@ -4844,6 +4989,9 @@ CATEGORIES = {
     "masked_fill_tensor": T_MASKED_FILL_TENSOR,
     "gather": T_GATHER,
     "index_select": T_INDEX_SELECT,
+    "index_copy_out": T_INDEX_COPY_OUT,
+    "scatter_add_out": T_SCATTER_ADD_OUT,
+    "nonzero": T_NONZERO,
     "inplace_zero": T_INPLACE_ZERO,
     "inplace_fill_scalar": T_INPLACE_FILL_SCALAR,
     "inplace_fill_tensor": T_INPLACE_FILL_TENSOR,
@@ -4976,9 +5124,12 @@ FILE_HEADER = """\
 #include "../../../generated/ops.h"
 #include <ATen/core/Tensor.h>
 #include <ATen/ATen.h>
+#include <ATen/MemoryOverlap.h>
 #include <array>
 #include <ATen/WrapDimUtils.h>
 #include <ATen/native/ReduceOpsUtils.h>
+#include <ATen/native/Resize.h>
+#include <ATen/native/ScatterGatherChecks.h>
 #include <ATen/ops/_conj_native.h>
 #include <ATen/ops/_neg_view_native.h>
 #include <ATen/ops/diagonal_native.h>
@@ -5029,6 +5180,7 @@ FILE_HEADER = """\
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <vector>
 #include "../op_preparation.h"
 #include "../op_api_common.h"

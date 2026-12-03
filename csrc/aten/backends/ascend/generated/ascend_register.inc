@@ -224,9 +224,11 @@
   m.impl("hardtanh_", WrapperHardtanhInplace);
   m.impl("hardtanh_backward", WrapperHardtanhBackward);
   m.impl("index.Tensor", WrapperIndexTensor);
+  m.impl("index_copy.out", WrapperIndexCopyOut);
   m.impl("index_select", WrapperIndexSelect);
   m.impl("isin.Tensor_Tensor", WrapperIsinTensorTensor);
   m.impl("isinf", WrapperIsinf);
+  m.impl("isneginf.out", WrapperIsneginfOut);
   m.impl("le.Scalar", WrapperLeScalar);
   m.impl("le.Tensor", WrapperLeTensor);
   m.impl("le_.Scalar", WrapperLeInplaceScalar);
@@ -312,6 +314,7 @@
   m.impl("new_ones", WrapperNewOnes);
   m.impl("nll_loss_backward", WrapperNllLossBackward);
   m.impl("nll_loss_forward", WrapperNllLossForward);
+  m.impl("nonzero", WrapperNonzero);
   m.impl("normal.Tensor_Tensor", WrapperNormalTensorTensor);
   m.impl("normal.Tensor_float", WrapperNormalTensorFloat);
   m.impl("normal.float_float", WrapperNormalFloatFloat);
@@ -366,6 +369,7 @@
   m.impl("rsub.Scalar", WrapperRsubScalar);
   m.impl("scalar_tensor", WrapperScalarTensor);
   m.impl("scatter.src", WrapperScatterSrc);
+  m.impl("scatter_add.out", WrapperScatterAddOut);
   m.impl("select.int", WrapperSelectInt);
   m.impl("sgn", WrapperSgn);
   m.impl("sigmoid", WrapperSigmoid);
