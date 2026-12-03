@@ -1358,6 +1358,61 @@ def gen_flaggems_python_kernel(
                 f"  return at::native::flagos::{target}({', '.join(n for _, n in args)});\n"
                 "#endif\n"
             )
+        if op in ("exp", "exp_", "exp.out"):
+            helper = "torch_fl.compat.flaggems.exponential.exp_double"
+            aten_op = op.replace(".", "_")
+            call_args = "self, out" if op == "exp.out" else "self"
+            prelude += (
+                "  if (self.scalar_type() == at::kDouble) {\n"
+                "#if defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || \\\n"
+                "    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU)\n"
+            )
+            if op == "exp":
+                prelude += (
+                    f'    auto result = CallPythonOp_Generic("{helper}", {{self}});\n'
+                    "    UnboxToFlagos(result);\n"
+                    "    return result;\n"
+                )
+            else:
+                if op == "exp_":
+                    prelude += "    auto& out = self;\n"
+                else:
+                    prelude += (
+                        '    TORCH_CHECK(self.device() == out.device(), "exp: input and out must be on the same device");\n'
+                        '    TORCH_CHECK(c10::canCast(at::kDouble, out.scalar_type()), "exp: result type Double cannot be cast to ", out.scalar_type());\n'
+                        "    at::assert_no_partial_overlap(out, self);\n"
+                    )
+                prelude += "    at::assert_no_internal_overlap(out);\n"
+                if op == "exp.out":
+                    prelude += (
+                        "    at::native::resize_output(out, self.sizes());\n"
+                        "    const auto out_type = out.scalar_type();\n"
+                        "    if (out_type != at::kDouble && out_type != at::kFloat &&\n"
+                        "        out_type != at::kHalf && out_type != at::kBFloat16) {\n"
+                        f'      auto result = CallPythonOp_Generic("{helper}", {{self}});\n'
+                        "      UnboxToFlagos(result);\n"
+                        "      return out.copy_(result);\n"
+                        "    }\n"
+                    )
+                prelude += (
+                    "#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_GEMS_DEVICE_COPY) && \\\n"
+                    "    (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU))\n"
+                    "    if (out.numel() && !out.is_non_overlapping_and_dense()) {\n"
+                    "      // Native pointwise launch needs a dense output. The device copy preserves the view.\n"
+                    "      auto buffer = at::empty(out.sizes(), out.options());\n"
+                    f'      CallPythonOp_Generic("{helper}", {{self, buffer}});\n'
+                    "      if (TryGemsDeviceCopy(buffer, out)) return out;\n"
+                    "    }\n"
+                    "#endif\n"
+                    f'    CallPythonOp_Generic("{helper}", {{self, out}});\n'
+                    "    return out;\n"
+                )
+            prelude += (
+                "#else\n"
+                f"    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::{aten_op}>::call({call_args});\n"
+                "#endif\n"
+                "  }\n"
+            )
         if op in ("mm", "mm.out", "bmm", "bmm.out"):
             out_arg = ", &out" if op.endswith(".out") else ""
             returned = "out" if out_arg else "result"
@@ -2608,6 +2663,15 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
     ):
         if header not in refreshed:
             refreshed = refreshed.replace(include, include + "\n" + header, 1)
+    for header in (
+        "#include <ATen/MemoryOverlap.h>",
+        "#include <ATen/native/Resize.h>",
+        "#include <ATen/ops/exp_ops.h>",
+    ):
+        if header not in refreshed.split("namespace at::native::flagos", 1)[0]:
+            refreshed = refreshed.replace(
+                '#include "ops.h"', '#include "ops.h"\n' + header, 1
+            )
     for native_include in (
         "#include <ATen/ScalarOps.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
@@ -2621,6 +2685,9 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
     for op, category, keywords in (
         ("add.Tensor", "functional_pure", {"alpha"}),
         ("div.Tensor", "functional_pure", set()),
+        ("exp", "functional_pure", set()),
+        ("exp_", "inplace", set()),
+        ("exp.out", "out_variant_gemsout", set()),
         ("addmm", "functional_pure", {"beta", "alpha"}),
         ("addmm.out", "out_variant_gemskwout", {"beta", "alpha", "out"}),
         ("constant_pad_nd", "functional_pure", set()),
@@ -2674,6 +2741,9 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             + {
                 "add.Tensor": "add",
                 "div.Tensor": "true_divide",
+                "exp": "exp",
+                "exp_": "exp_",
+                "exp.out": "exp_out",
                 "addmm": "addmm",
                 "addmm.out": "addmm_out",
                 "constant_pad_nd": "constant_pad_nd",

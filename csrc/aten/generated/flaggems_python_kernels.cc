@@ -4,6 +4,9 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <ATen/ops/exp_ops.h>
+#include <ATen/native/Resize.h>
+#include <ATen/MemoryOverlap.h>
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 #include "native_host/backends/nvidia/linalg.h"
@@ -1889,6 +1892,16 @@ at::Tensor & ErfinvInplaceKernelPython(at::Tensor & self) {
 
 static TypedSourceSlot ExpFnSource("aten::exp", "flag_gems.exp", "2d3554e318970dadfcfaa934291fba38748d845371d141aec36515b6a5777aff", "{\"abi\": \"2d3554e318970dadfcfaa934291fba38748d845371d141aec36515b6a5777aff\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.exp\", \"op\": \"aten::exp\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ExpKernelPython(const at::Tensor & self) {
+  if (self.scalar_type() == at::kDouble) {
+#if defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || \
+    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU)
+    auto result = CallPythonOp_Generic("torch_fl.compat.flaggems.exponential.exp_double", {self});
+    UnboxToFlagos(result);
+    return result;
+#else
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::exp>::call(self);
+#endif
+  }
   auto result = ExpFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.exp", {self}); }, static_cast<const at::Tensor&>(self));
   UnboxToFlagos(result);
   return result;
@@ -1896,6 +1909,36 @@ at::Tensor ExpKernelPython(const at::Tensor & self) {
 
 static TypedSourceSlot ExpOutFnSource("aten::exp.out", "flag_gems.exp_out", "6a8b5cc1f0c39579fe00afa4580dfbf7520ab81af5bbf8cf1359a8034569842c", "{\"abi\": \"6a8b5cc1f0c39579fe00afa4580dfbf7520ab81af5bbf8cf1359a8034569842c\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.exp_out\", \"op\": \"aten::exp.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & ExpOutKernelPython(const at::Tensor & self, at::Tensor & out) {
+  if (self.scalar_type() == at::kDouble) {
+#if defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || \
+    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU)
+    TORCH_CHECK(self.device() == out.device(), "exp: input and out must be on the same device");
+    TORCH_CHECK(c10::canCast(at::kDouble, out.scalar_type()), "exp: result type Double cannot be cast to ", out.scalar_type());
+    at::assert_no_partial_overlap(out, self);
+    at::assert_no_internal_overlap(out);
+    at::native::resize_output(out, self.sizes());
+    const auto out_type = out.scalar_type();
+    if (out_type != at::kDouble && out_type != at::kFloat &&
+        out_type != at::kHalf && out_type != at::kBFloat16) {
+      auto result = CallPythonOp_Generic("torch_fl.compat.flaggems.exponential.exp_double", {self});
+      UnboxToFlagos(result);
+      return out.copy_(result);
+    }
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_GEMS_DEVICE_COPY) && \
+    (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU))
+    if (out.numel() && !out.is_non_overlapping_and_dense()) {
+      // Native pointwise launch needs a dense output. The device copy preserves the view.
+      auto buffer = at::empty(out.sizes(), out.options());
+      CallPythonOp_Generic("torch_fl.compat.flaggems.exponential.exp_double", {self, buffer});
+      if (TryGemsDeviceCopy(buffer, out)) return out;
+    }
+#endif
+    CallPythonOp_Generic("torch_fl.compat.flaggems.exponential.exp_double", {self, out});
+    return out;
+#else
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::exp_out>::call(self, out);
+#endif
+  }
   ExpOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.exp_out", {self, out}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(out));
   return out;
 }
@@ -1916,6 +1959,26 @@ at::Tensor & Exp2InplaceKernelPython(at::Tensor & self) {
 
 static TypedSourceSlot ExpInplaceFnSource("aten::exp_", "flag_gems.exp_", "2f8352ae2b5505b40b34cf6d5d3eebbe9bccabbfe8b96cb28b4a33264384d6d6", "{\"abi\": \"2f8352ae2b5505b40b34cf6d5d3eebbe9bccabbfe8b96cb28b4a33264384d6d6\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.exp_\", \"op\": \"aten::exp_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & ExpInplaceKernelPython(at::Tensor & self) {
+  if (self.scalar_type() == at::kDouble) {
+#if defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || \
+    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU)
+    auto& out = self;
+    at::assert_no_internal_overlap(out);
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_GEMS_DEVICE_COPY) && \
+    (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU))
+    if (out.numel() && !out.is_non_overlapping_and_dense()) {
+      // Native pointwise launch needs a dense output. The device copy preserves the view.
+      auto buffer = at::empty(out.sizes(), out.options());
+      CallPythonOp_Generic("torch_fl.compat.flaggems.exponential.exp_double", {self, buffer});
+      if (TryGemsDeviceCopy(buffer, out)) return out;
+    }
+#endif
+    CallPythonOp_Generic("torch_fl.compat.flaggems.exponential.exp_double", {self, out});
+    return out;
+#else
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::exp_>::call(self);
+#endif
+  }
   auto result = ExpInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.exp_", {self}); }, static_cast<const at::Tensor&>(self));
   self.copy_(result);
   return self;

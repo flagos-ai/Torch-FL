@@ -148,6 +148,23 @@ def test_pow_preserves_values_and_allocates_output(require_ops, exponent):
     assert_exact(output, cpu.pow(exponent))
 
 
+def test_fp64_exp_keeps_native_host_device_precision(require_ops):
+    hosts = torch_fl.native_host._hosts
+    if hosts is None or "torch_fl.compat.flaggems.exponential" not in hosts.modules:
+        pytest.skip("The installed wheel has no FP64 FlagGems exponential host")
+    require_ops("Double", "exp", "exp_", "exp.out")
+
+    cpu = torch.tensor([0.3, 90.0, 700.0, -705.0], dtype=torch.float64)
+    source = cpu.to(DEVICE)
+    output = torch.empty_like(source)
+    expected = cpu.exp()
+
+    results = [source.exp(), source.clone().exp_(), torch.exp(source, out=output)]
+    for result in results:
+        assert result.device == DEVICE
+        torch.testing.assert_close(result.cpu(), expected, rtol=2e-12, atol=0)
+
+
 def test_bf16_silu_rounding(require_ops, round_bf16_intermediates):
     require_ops("BFloat16", "silu")
     cpu = torch.tensor([-5.9375, -0.25, 0.0, 0.25, 5.9375], dtype=BF16)
