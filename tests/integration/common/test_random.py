@@ -54,3 +54,19 @@ def test_randn_replays_the_explicit_generator():
         rtol=0,
         atol=0.075,
     )
+
+
+@pytest.mark.anyplatform
+def test_randperm_with_a_device_string_preserves_seed_and_permutation():
+    device = torch.device("flagos:0")
+    with torch.random.fork_rng(devices=[0], device_type="flagos"):
+        torch.manual_seed(17)
+        first = torch.randperm(83, device=str(device))
+        torch.manual_seed(17)
+        second = torch.randperm(83, device=device)
+
+    assert first.device == second.device == device
+    torch.testing.assert_close(first.cpu(), second.cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(
+        first.cpu().sort().values, torch.arange(83), rtol=0, atol=0
+    )
