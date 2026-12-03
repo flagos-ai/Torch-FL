@@ -825,6 +825,9 @@ def _patch_cuda_tensor_ops(metax_path):
         """fill_() for MetaX-backed tensors."""
         if not _is_metax_device_tensor(self):
             return _orig_fill(self, value)
+        if not self.is_contiguous() and self.device.type in ("flagos", "privateuseone"):
+            # The FlagOS dispatcher can fill a strided view in place.
+            return _orig_fill(self, value)
         if value == 0 and self.is_contiguous():
             return _metax_zero_(self)
         # Create on CPU and copy to CUDA

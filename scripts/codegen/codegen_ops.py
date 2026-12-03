@@ -1505,6 +1505,43 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        elif op in ("fill_.Scalar", "fill_.Tensor"):
+            # Hygon's published FlagGems fills narrow Python floats to FP32
+            # at the Triton launch. Fill the same storage through an int64
+            # view so the existing device kernel receives all 64 bits.
+            scalar = op == "fill_.Scalar"
+            condition = (
+                "value.isFloatingPoint()"
+                if scalar
+                else "value.dim() == 0 && value.scalar_type() == at::kDouble"
+            )
+            bits = (
+                "at::Scalar(c10::bit_cast<int64_t>(value.toDouble()))"
+                if scalar
+                else "value.view(at::kLong)"
+            )
+            source = (
+                "at::scalar_tensor(value, at::device(at::kCPU).dtype(at::kDouble))"
+                if scalar
+                else "value.is_alias_of(self) ? value.clone() : value"
+            )
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                f"  if (self.scalar_type() == at::kDouble && {condition}) {{\n"
+                "#if defined(FLAGOS_NATIVE_HOSTS)\n"
+                "    // The typed fill host requires a dense output. The native copy\n"
+                "    // broadcasts a device scalar into a strided destination.\n"
+                "    if (self.numel() != 0 && !self.is_non_overlapping_and_dense()) {\n"
+                f"      auto source = {source};\n"
+                "      return self.copy_(source.to(self.device()));\n"
+                "    }\n"
+                "#endif\n"
+                "    auto int_view = self.view(at::kLong);\n"
+                f"    {kn}(int_view, {bits});\n"
+                "    return self;\n"
+                "  }\n"
+                "#endif\n"
+            )
         elif op == "native_layer_norm":
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
@@ -2613,14 +2650,17 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         "#include <ATen/ops/constant_pad_nd_native.h>",
         "#include <ATen/ops/full_native.h>",
         "#include <ATen/ops/result_type.h>",
+        "#include <c10/util/bit_cast.h>",
     ):
-        if native_include not in refreshed:
+        if native_include not in refreshed.split(_OUT_ADAPTER_MARKER, 1)[0]:
             refreshed = refreshed.replace(
                 '#include "ops.h"', '#include "ops.h"\n' + native_include, 1
             )
     for op, category, keywords in (
         ("add.Tensor", "functional_pure", {"alpha"}),
         ("div.Tensor", "functional_pure", set()),
+        ("fill_.Scalar", "inplace", set()),
+        ("fill_.Tensor", "inplace", set()),
         ("addmm", "functional_pure", {"beta", "alpha"}),
         ("addmm.out", "out_variant_gemskwout", {"beta", "alpha", "out"}),
         ("constant_pad_nd", "functional_pure", set()),
@@ -2674,6 +2714,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             + {
                 "add.Tensor": "add",
                 "div.Tensor": "true_divide",
+                "fill_.Scalar": "fill_scalar_",
+                "fill_.Tensor": "fill_tensor_",
                 "addmm": "addmm",
                 "addmm.out": "addmm_out",
                 "constant_pad_nd": "constant_pad_nd",
@@ -3535,6 +3577,7 @@ def main():
         '#include "ops.h"',
         "#include <ATen/ExpandUtils.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
+        "#include <c10/util/bit_cast.h>",
         '#include "../device_boxing.h"',
         '#include "../backends/flagos/python_op_caller.h"',
         '#include "../backends/flagos/typed_source_host.h"',
