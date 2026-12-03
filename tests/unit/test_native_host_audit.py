@@ -153,6 +153,25 @@ def test_launcher_rejects_source_changed_after_admission(monkeypatch):
         )
 
 
+def test_packaged_kernel_has_to_match_the_verified_module_object(tmp_path):
+    module_name = "torch_fl.quantization._scaled_mm_kernel"
+    path = tmp_path / "_scaled_mm_kernel.py"
+    kernel = object()
+    hosts = loader.Hosts.__new__(loader.Hosts)
+    hosts.originals = {
+        module_name: SimpleNamespace(__file__=str(path), _scaled_mm=kernel),
+    }
+    jit = SimpleNamespace(
+        fn=SimpleNamespace(__module__=module_name), __name__="_scaled_mm"
+    )
+    assert hosts._is_packaged_kernel(kernel, jit, path)
+    assert not hosts._is_packaged_kernel(object(), jit, path)
+    assert not hosts._is_packaged_kernel(kernel, jit, tmp_path / "overridden.py")
+    jit.fn.__module__ = "other_module"
+    hosts.originals["other_module"] = hosts.originals[module_name]
+    assert not hosts._is_packaged_kernel(kernel, jit, path)
+
+
 @pytest.mark.parametrize("method", ["_make_launchers", "_coordinate_descent_tuning"])
 def test_inductor_launcher_admits_only_its_generated_kernel(monkeypatch, method):
     metadata = SimpleNamespace(name="inductor_kernel")
