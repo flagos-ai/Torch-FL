@@ -376,6 +376,7 @@ def test_native_host_evidence_upload_follows_the_plan():
         "contains(fromJSON(needs.configuration.outputs.integration_tests).*.group_id, 'native_host_build')"
         in upload["if"]
     )
+    assert upload["with"]["compression-level"] == 0
 
 
 @pytest.mark.parametrize("profile", ["pr", "nightly"])
