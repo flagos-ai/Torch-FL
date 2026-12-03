@@ -72,6 +72,84 @@ def test_linear_solve_accepts_vector_and_matrix_rhs():
 
 @pytest.mark.anyplatform
 @pytest.mark.parametrize(
+    "lhs_shape,rhs_shape,mode",
+    [
+        pytest.param((1, 25, 7), (1, 4, 7), "default", id="below-threshold"),
+        pytest.param((1, 26, 7), (1, 4, 7), "default", id="left-threshold"),
+        pytest.param((5, 7), (1, 26, 7), "default", id="right-threshold-mixed-rank"),
+        pytest.param((2, 5, 7), (2, 4, 7), "forced", id="forced-mm"),
+        pytest.param((2, 26, 7), (2, 4, 7), "disabled", id="no-mm"),
+        pytest.param((0, 5, 7), (1, 4, 7), "forced", id="empty-batch"),
+        pytest.param((2, 0, 7), (2, 4, 7), "forced", id="empty-points"),
+        pytest.param((2, 5, 0), (2, 4, 0), "forced", id="empty-features"),
+    ],
+)
+def test_cdist_batched_compute_modes(lhs_shape, rhs_shape, mode):
+    generator = torch.Generator(device="cpu").manual_seed(491)
+    lhs = torch.randn(lhs_shape, generator=generator)
+    rhs = torch.randn(rhs_shape, generator=generator)
+    device = torch.device("flagos:0")
+    compute_mode = {
+        "default": "use_mm_for_euclid_dist_if_necessary",
+        "forced": "use_mm_for_euclid_dist",
+        "disabled": "donot_use_mm_for_euclid_dist",
+    }[mode]
+    expected = torch.cdist(lhs, rhs, compute_mode=compute_mode)
+    actual = torch.cdist(lhs.to(device), rhs.to(device), compute_mode=compute_mode)
+    assert actual.device == device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("direct", [False, True], ids=["cdist", "euclidean-dist"])
+def test_cdist_broadcast_strided_gradients(direct):
+    generator = torch.Generator(device="cpu").manual_seed(491)
+    left = torch.randn(2, 1, 7, 5, generator=generator)
+    right = torch.randn(1, 3, 7, 4, generator=generator)
+    device = torch.device("flagos:0")
+    host_inputs = tuple(t.transpose(-2, -1).requires_grad_() for t in (left, right))
+    device_inputs = tuple(
+        t.to(device).transpose(-2, -1).requires_grad_() for t in (left, right)
+    )
+    assert all(not t.is_contiguous() for t in device_inputs)
+    if direct:
+        expected = torch.ops.aten._euclidean_dist.default(*host_inputs)
+        actual = torch.ops.aten._euclidean_dist.default(*device_inputs)
+    else:
+        expected = torch.cdist(*host_inputs, compute_mode="use_mm_for_euclid_dist")
+        actual = torch.cdist(*device_inputs, compute_mode="use_mm_for_euclid_dist")
+    assert actual.device == device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-4, atol=1e-5)
+    weights = torch.randn(expected.shape, generator=generator)
+    expected_grads = torch.autograd.grad(expected, host_inputs, weights)
+    actual_grads = torch.autograd.grad(actual, device_inputs, weights.to(device))
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+        assert actual_grad.device == device
+        torch.testing.assert_close(
+            actual_grad.cpu(), expected_grad, rtol=1e-4, atol=1e-5
+        )
+
+
+@pytest.mark.anyplatform
+def test_euclidean_dist_grad_at_zero_distance():
+    host = torch.tensor([[[0.0, 0.0], [1.0, 3.0]]])
+    device = torch.device("flagos:0")
+    host_inputs = (host.requires_grad_(), host.detach().clone().requires_grad_())
+    device_inputs = tuple(t.detach().to(device).requires_grad_() for t in host_inputs)
+    expected = torch.ops.aten._euclidean_dist.default(*host_inputs)
+    actual = torch.ops.aten._euclidean_dist.default(*device_inputs)
+    assert actual.device == device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-4, atol=1e-5)
+    weights = torch.eye(2).unsqueeze(0)
+    actual_grads = torch.autograd.grad(actual, device_inputs, weights.to(device))
+    expected_grads = torch.autograd.grad(expected, host_inputs, weights)
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+        assert actual_grad.device == device
+        torch.testing.assert_close(actual_grad.cpu(), expected_grad, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
     "shape,stride,offset",
     [
         pytest.param((4, 6), (6, 1), 0, id="dense"),
