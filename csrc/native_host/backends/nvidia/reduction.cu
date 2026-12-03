@@ -14,6 +14,9 @@
 #include <ATen/ops/sqrt.h>
 #include <c10/core/DeviceGuard.h>
 #include <c10/util/llvmMathExtras.h>
+#include <cooperative_groups.h>
+#include <cooperative_groups/reduce.h>
+#include <cuda_bf16.h>
 #include <cub/device/device_reduce.cuh>
 #include <cub/device/device_segmented_reduce.cuh>
 #include <cub/version.cuh>
@@ -189,6 +192,143 @@ using DiscardedKeys = cub::DiscardOutputIterator<>;
 
 void CheckCuda(cudaError_t status, const char* op = "max.dim") {
   TORCH_CHECK(status == cudaSuccess, "NVIDIA ", op, " failed: ", cudaGetErrorString(status));
+}
+
+namespace cg = cooperative_groups;
+
+constexpr int kWarp = 32;
+constexpr int kRowThreads = 128;
+constexpr unsigned kWarpMask = 0xffffffffu;
+
+__global__ void AllLast(const bool* input, bool* output, int64_t rows, int width) {
+  const int lane = threadIdx.x % kWarp;
+  const auto stride = int64_t(gridDim.x) * (blockDim.x / kWarp);
+  for (auto row = int64_t(blockIdx.x) * (blockDim.x / kWarp) + threadIdx.x / kWarp;
+       row < rows; row += stride) {
+    bool value = true;
+    for (int col = lane; col < width; col += kWarp) {
+      value &= input[row * width + col];
+    }
+    const bool reduced = __all_sync(kWarpMask, value);
+    if (lane == 0) output[row] = reduced;
+  }
+}
+
+cudaError_t LaunchAllLast(const bool* input, bool* output, int64_t rows, int width, cudaStream_t stream) {
+  const int blocks = std::min<int64_t>((rows - 1) / (kRowThreads / kWarp) + 1, 65535);
+  AllLast<<<blocks, kRowThreads, 0, stream>>>(input, output, rows, width);
+  return cudaGetLastError();
+}
+
+__global__ void MeanLastDim(const float4* input, float* output, int rows, int vectors,
+                            float scale) {
+  const auto block = cg::this_thread_block();
+  const auto group = cg::tiled_partition<32>(block);
+  const int row = blockIdx.x * blockDim.y + threadIdx.y;
+  float a = 0, b = 0, c = 0, d = 0;
+  if (row < rows) {
+    const auto* data = input + int64_t(row) * vectors;
+    for (int i = threadIdx.x; i < vectors; i += blockDim.x) {
+      const auto item = data[i];
+      a += item.x;
+      b += item.y;
+      c += item.z;
+      d += item.w;
+    }
+  }
+  // Keep the per-component accumulation order before the vendor warp sum.
+  float value = ((a + b) + c) + d;
+  if (blockDim.x > group.size()) {
+    __shared__ float partial[512];
+    const int lane = block.thread_rank();
+    partial[lane] = value;
+    for (unsigned offset = blockDim.x / 2; offset >= group.size(); offset /= 2) {
+      block.sync();
+      if (threadIdx.x < offset) {
+        value += partial[lane + offset];
+        partial[lane] = value;
+      }
+    }
+  }
+  if (threadIdx.x < group.size()) {
+    const auto sum = cg::reduce(group, value, cg::plus<float>());
+    if (threadIdx.x == 0 && row < rows) output[row] = sum * scale;
+  }
+}
+
+template <bool KeepPartials>
+__global__ void ChannelNorm(const __nv_bfloat16* input, __nv_bfloat16* output,
+                             float* partials, int channels, int cells) {
+  const auto group = cg::tiled_partition<4>(cg::this_thread_block());
+  const int cell = blockIdx.x * (blockDim.x / 4) + threadIdx.x / 4;
+  if (cell >= cells) return;
+  const auto index = int64_t(blockIdx.y) * cells + cell;
+  const auto* data = input + int64_t(blockIdx.y) * channels * cells + cell;
+  const int step = group.size() * gridDim.z;
+  float squares[4]{};
+  for (int c = blockIdx.z * group.size() + group.thread_rank(); c < channels; c += 4 * step) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int channel = c + step * j;
+      if (channel < channels) {
+        const float value = __bfloat162float(data[int64_t(channel) * cells]);
+        squares[j] = fmaf(value, value, squares[j]);
+      }
+    }
+  }
+  const auto sum = cg::reduce(
+      group, ((squares[0] + squares[1]) + squares[2]) + squares[3], cg::plus<float>());
+  if (group.thread_rank() == 0) {
+    if constexpr (KeepPartials) {
+      partials[int64_t(blockIdx.z) * gridDim.y * cells + index] = sum;
+    } else {
+      output[index] = __float2bfloat16_rn(sqrtf(sum));
+    }
+  }
+}
+
+__global__ void FinishChannelNorm(const float* partials, __nv_bfloat16* output,
+                                  int partitions, int cells) {
+  const auto group = cg::tiled_partition<4>(cg::this_thread_block());
+  const int cell = blockIdx.x * (blockDim.x / 4) + threadIdx.x / 4;
+  if (cell >= cells) return;
+  const auto index = int64_t(blockIdx.y) * cells + cell;
+  const auto stride = int64_t(gridDim.y) * cells;
+  float value = 0;
+  for (int part = group.thread_rank(); part < partitions; part += group.size()) {
+    value += partials[part * stride + index];
+  }
+  const auto sum = cg::reduce(group, value, cg::plus<float>());
+  if (group.thread_rank() == 0) output[index] = __float2bfloat16_rn(sqrtf(sum));
+}
+
+cudaError_t LaunchMeanLastDim(const float* input, float* output, int rows, int width,
+                              int lanes, int rows_per_block, float scale, cudaStream_t stream) {
+  MeanLastDim<<<(rows + rows_per_block - 1) / rows_per_block, dim3(lanes, rows_per_block), 0, stream>>>(
+      reinterpret_cast<const float4*>(input), output, rows, width / 4, scale);
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchChannelNorm(const void* input, void* output, int groups,
+                              int channels, int cells, float* partials, int partitions,
+                              cudaStream_t stream) {
+  constexpr int cells_per_block = 32;
+  const dim3 grid((cells + cells_per_block - 1) / cells_per_block, groups);
+  const auto* source = static_cast<const __nv_bfloat16*>(input);
+  auto* result = static_cast<__nv_bfloat16*>(output);
+  if (partitions == 1) {
+    ChannelNorm<false><<<grid, cells_per_block * 4, 0, stream>>>(
+        source, result, nullptr, channels, cells);
+  } else {
+    const dim3 partial_grid(grid.x, grid.y, partitions);
+    ChannelNorm<true><<<partial_grid, cells_per_block * 4, 0, stream>>>(
+        source, nullptr, partials, channels, cells);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) return status;
+    FinishChannelNorm<<<grid, cells_per_block * 4, 0, stream>>>(
+        partials, result, partitions, cells);
+  }
+  return cudaGetLastError();
 }
 
 struct SquareFloat {
@@ -834,6 +974,111 @@ std::tuple<at::Tensor, at::Tensor> MaxDim(const at::Tensor& input, int64_t dim, 
     at::namedinference::propagate_names_for_reduction(indices, input, {dim}, keepdim);
   }
   return {values, indices};
+}
+
+at::Tensor TryAllLast(const at::Tensor& input, int64_t dim, bool keepdim) {
+  const auto device = input.device();
+  if (!device.is_privateuseone() || input.scalar_type() != at::kBool ||
+      input.layout() != at::kStrided || input.has_names() || !input.is_contiguous() ||
+      input.dim() == 0 || (dim != -1 && dim != input.dim() - 1) ||
+      input.size(-1) == 0 || input.size(-1) > std::numeric_limits<int>::max()) return {};
+  auto shape = input.sizes().vec();
+  if (keepdim) shape.back() = 1;
+  else shape.pop_back();
+  const c10::OptionalDeviceGuard guard(device);
+  auto output = at::empty(shape, input.options());
+  if (!output.numel()) return output;
+  const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(device.index()));
+  const auto status = LaunchAllLast(input.const_data_ptr<bool>(), output.mutable_data_ptr<bool>(),
+                                    output.numel(), input.size(-1), stream);
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA boolean row reduction failed: ", cudaGetErrorString(status));
+  return output;
+}
+
+at::Tensor TryMeanLastDim(const at::Tensor& input, bool keepdim) {
+  if (input.scalar_type() != at::kFloat || !input.device().is_privateuseone() ||
+      input.dim() < 2 || !input.is_contiguous() || input.is_neg() || input.has_names())
+    return {};
+  const auto width = input.size(-1);
+  if (width < 128 || width > 8160 || width % 4 ||
+      reinterpret_cast<uintptr_t>(input.const_data_ptr()) % 16)
+    return {};
+  const auto rows = input.numel() / width;
+  if (rows < 1 || rows > std::numeric_limits<int>::max() - 15) return {};
+  const auto rows_per_block = c10::llvm::PowerOf2Floor(std::min<int64_t>(rows, 16));
+  const auto lanes = c10::llvm::PowerOf2Floor(std::min<int64_t>(width / 4, 512 / rows_per_block));
+  if (rows_per_block > 1 && (width + lanes - 1) / lanes >= rows_per_block * 16) return {};
+  auto shape = input.sizes().vec();
+  if (keepdim)
+    shape.back() = 1;
+  else
+    shape.pop_back();
+  const c10::OptionalDeviceGuard guard(input.device());
+  auto result = at::empty(shape, input.options());
+  const auto queue = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+  const auto scale = static_cast<float>(rows) / static_cast<float>(input.numel());
+  const auto status = LaunchMeanLastDim(input.const_data_ptr<float>(), result.mutable_data_ptr<float>(),
+                                       rows, width, lanes, rows_per_block, scale, queue);
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA SDK mean launch failed: ",
+              cudaGetErrorString(status));
+  return result;
+}
+
+at::Tensor TryChannelNorm(const at::Tensor& input, bool keepdim) {
+  if (input.scalar_type() != at::kBFloat16 || !input.device().is_privateuseone() ||
+      (input.dim() != 4 && input.dim() != 5) || !input.is_non_overlapping_and_dense() ||
+      input.is_neg() || input.has_names()) return {};
+  const auto channels = input.size(1), cells = input.stride(1);
+  if (cells < 128 || cells > std::numeric_limits<int>::max() - 31 || cells % 4 ||
+      channels < 64 || input.numel() > std::numeric_limits<int>::max() / 2 ||
+      reinterpret_cast<uintptr_t>(input.const_data_ptr()) % 8) return {};
+  const auto groups = input.numel() / (channels * cells);
+  if (groups < 1 || groups > 65535) return {};
+  // Removing the channel axis must leave the result physically contiguous.
+  for (int64_t dim = input.dim() - 1, expected = 1; dim >= 0; --dim) {
+    if (dim == 1 || input.size(dim) <= 1) continue;
+    const auto stride = input.stride(dim);
+    if ((stride > cells ? stride / channels : stride) != expected) return {};
+    expected *= input.size(dim);
+  }
+  auto shape = input.sizes().vec();
+  if (keepdim)
+    shape[1] = 1;
+  else
+    shape.erase(shape.begin() + 1);
+  const c10::OptionalDeviceGuard guard(input.device());
+  int64_t partitions = 1;
+  const auto values_per_lane = (channels + 3) / 4;
+  if (values_per_lane >= 256) {
+    // The CUDA reduction splits wide channel planes across blocks when
+    // their output tiles alone would leave multiprocessors underoccupied.
+    const auto output_tiles = (groups * cells + 127) / 128;
+    const auto device = input.device().index();
+    int multiprocessors = 0, threads_per_mp = 0;
+    if (cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&threads_per_mp, cudaDevAttrMaxThreadsPerMultiProcessor, device) != cudaSuccess)
+      return {};
+    const int64_t target_tiles = int64_t(multiprocessors) * (threads_per_mp / 128);
+    if (output_tiles <= target_tiles) {
+      partitions = std::max(std::min((target_tiles + output_tiles - 1) / output_tiles,
+                                     (values_per_lane + 15) / 16),
+                            (values_per_lane + 255) / 256);
+      if (partitions > 65535) return {};
+    }
+  }
+  auto result = at::empty(shape, input.options());
+  at::Tensor storage;
+  float* partials = nullptr;
+  if (partitions > 1) {
+    storage = at::empty({partitions, result.numel()}, input.options().dtype(at::kFloat));
+    partials = storage.mutable_data_ptr<float>();
+  }
+  const auto queue = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+  const auto status = LaunchChannelNorm(input.const_data_ptr(), result.mutable_data_ptr(),
+                                        groups, channels, cells, partials, partitions, queue);
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA SDK channel norm launch failed: ",
+              cudaGetErrorString(status));
+  return result;
 }
 
 at::Tensor TryOrderedReduction(const at::Tensor& input, at::OptionalIntArrayRef dims,

@@ -1,16 +1,27 @@
 // Copyright 2026 FlagOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "normalization_and_pointwise.h"
+#include "normalization.h"
 
+#include <ATen/Context.h>
+#include <ATen/core/grad_mode.h>
+#include <ATen/native/layer_norm.h>
+#include <ATen/ops/empty.h>
+#include <c10/core/DeviceGuard.h>
+#include <c10/util/llvmMathExtras.h>
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <cooperative_groups.h>
+#include <flagos.h>
 #include <math_constants.h>
 
 #include <algorithm>
-#include <cstdint>
+#include <limits>
 
 namespace flagos::nvidia {
 namespace {
+
+namespace cg = cooperative_groups;
 
 constexpr int kWarp = 32;
 constexpr int kRowThreads = 128;
@@ -296,54 +307,77 @@ cudaError_t LaunchSoftmax(const float* input, const float* gradient, float* outp
   return cudaGetLastError();
 }
 
-enum class TrainingOp { Gelu, GeluBackward, Addcmul, Addcdiv, Neg };
+constexpr int kNormThreads = 128;
+constexpr int kNormVectorWidth = 4;
+struct alignas(8) NormVector { __nv_bfloat16 values[kNormVectorWidth]; };
+struct NormMoments { float mean, squared_delta, samples; };
 
-__global__ void AllLast(const bool* input, bool* output, int64_t rows, int width) {
-  const int lane = threadIdx.x % kWarp;
-  const auto stride = int64_t(gridDim.x) * (blockDim.x / kWarp);
-  for (auto row = int64_t(blockIdx.x) * (blockDim.x / kWarp) + threadIdx.x / kWarp;
-       row < rows; row += stride) {
-    bool value = true;
-    for (int col = lane; col < width; col += kWarp) {
-      value &= input[row * width + col];
+__device__ NormMoments CombineMoments(NormMoments current, NormMoments incoming) {
+  const float count = current.samples + incoming.samples;
+  if (!count) return {};
+  const float inverse = 1.0f / count;
+  const float incoming_weight = incoming.samples * inverse;
+  const float current_weight = current.samples * inverse;
+  const float delta = current.mean - incoming.mean;
+  return {incoming_weight * incoming.mean + current_weight * current.mean,
+          incoming.squared_delta + current.squared_delta +
+              delta * delta * incoming.samples * current_weight,
+          count};
+}
+
+__global__ void LayerNorm(const NormVector* input, const NormVector* weight,
+                          const NormVector* bias, NormVector* output, float* mean,
+                          float* rstd, int width, float epsilon) {
+  const auto warp = cg::tiled_partition<32>(cg::this_thread_block());
+  const int vectors = width / kNormVectorWidth;
+  const auto base = int64_t(blockIdx.x) * vectors;
+  NormMoments moments{};
+  for (int index = threadIdx.x; index < vectors; index += kNormThreads) {
+    const auto items = input[base + index];
+    #pragma unroll
+    for (const auto item : items.values) {
+      const float value = __bfloat162float(item);
+      const float delta = value - moments.mean;
+      moments.samples += 1.0f;
+      moments.mean += delta * (1.0f / moments.samples);
+      moments.squared_delta += delta * (value - moments.mean);
     }
-    const bool reduced = __all_sync(kWarpMask, value);
-    if (lane == 0) output[row] = reduced;
+  }
+  for (int offset = 16; offset; offset /= 2) {
+    moments = CombineMoments(moments,
+        {warp.shfl_down(moments.mean, offset), warp.shfl_down(moments.squared_delta, offset),
+         warp.shfl_down(moments.samples, offset)});
+  }
+  __shared__ NormMoments partials[kNormThreads / 32];
+  if (!warp.thread_rank()) partials[threadIdx.x / 32] = moments;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    // Preserve the two-stage warp reduction used for aligned CUDA rows.
+    const auto row = CombineMoments(CombineMoments(partials[0], partials[2]),
+                                    CombineMoments(partials[1], partials[3]));
+    partials[0].mean = row.mean;
+    partials[0].squared_delta = rsqrtf(row.squared_delta / float(width) + epsilon);
+    mean[blockIdx.x] = partials[0].mean;
+    rstd[blockIdx.x] = partials[0].squared_delta;
+  }
+  __syncthreads();
+  const auto stats = partials[0];
+  for (int index = threadIdx.x; index < vectors; index += kNormThreads) {
+    const auto values = input[base + index];
+    const auto weights = weight[index];
+    const auto offsets = bias[index];
+    NormVector result;
+    #pragma unroll
+    for (int element = 0; element < kNormVectorWidth; ++element) {
+      const float value = __bfloat162float(values.values[element]);
+      const float normalized = stats.squared_delta * (value - stats.mean);
+      result.values[element] = __float2bfloat16_rn(fmaf(
+          __bfloat162float(weights.values[element]), normalized,
+          __bfloat162float(offsets.values[element])));
+    }
+    output[base + index] = result;
   }
 }
-
-template <TrainingOp Op>
-__global__ void TrainingPointwise(const float* input, const float* left, const float* right,
-                                  float* output, int64_t count, float value) {
-  const auto step = int64_t(blockDim.x) * gridDim.x;
-  for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step) {
-    const float x = input[i];
-    if constexpr (Op == TrainingOp::Gelu) {
-      output[i] = (x * 0.5f) * (1.0f + erff(x * 0.70710678118654752440f));
-    } else if constexpr (Op == TrainingOp::GeluBackward) {
-      const float cdf = 0.5f * (1.0f + erff(x * 0.70710678118654752440f));
-      const float pdf = expf((-0.5f * x) * x) * 0.39894228040143267794f;
-      output[i] = left[i] * __fadd_rn(cdf, __fmul_rn(x, pdf));
-    } else if constexpr (Op == TrainingOp::Addcmul) {
-      output[i] = fmaf(value, __fmul_rn(left[i], right[i]), x);
-    } else if constexpr (Op == TrainingOp::Addcdiv) {
-      output[i] = fmaf(value, __fdiv_rn(left[i], right[i]), x);
-    } else {
-      output[i] = -x;
-    }
-  }
-}
-
-template <TrainingOp Op>
-cudaError_t LaunchTrainingPointwise(const float* input, const float* left, const float* right,
-                                     float* output, int64_t count, float value, cudaStream_t stream) {
-  constexpr int threads = 256;
-  const int blocks = std::min<int64_t>((count - 1) / threads + 1, 65535);
-  TrainingPointwise<Op><<<blocks, threads, 0, stream>>>(input, left, right, output, count, value);
-  return cudaGetLastError();
-}
-
-}  // namespace
 
 cudaError_t LaunchOrderedLayerNorm(const float* input, const float* weight, const float* bias,
                                    float* output, float* mean, float* rstd,
@@ -395,31 +429,150 @@ cudaError_t LaunchOrderedSoftmax(const float* input, const float* gradient, floa
   return LaunchSoftmax<false, false>(input, nullptr, output, rows, width, stream);
 }
 
-cudaError_t LaunchOrderedGelu(const float* input, const float* gradient, float* output,
-                               int64_t count, cudaStream_t stream) {
-  if (gradient) {
-    return LaunchTrainingPointwise<TrainingOp::GeluBackward>(
-        input, gradient, nullptr, output, count, 0, stream);
-  }
-  return LaunchTrainingPointwise<TrainingOp::Gelu>(input, nullptr, nullptr, output, count, 0, stream);
-}
-
-cudaError_t LaunchOrderedAddProduct(float* input, const float* left, const float* right,
-                                     int64_t count, float value, bool divide, cudaStream_t stream) {
-  if (divide) {
-    return LaunchTrainingPointwise<TrainingOp::Addcdiv>(input, left, right, input, count, value, stream);
-  }
-  return LaunchTrainingPointwise<TrainingOp::Addcmul>(input, left, right, input, count, value, stream);
-}
-
-cudaError_t LaunchOrderedNeg(const float* input, float* output, int64_t count, cudaStream_t stream) {
-  return LaunchTrainingPointwise<TrainingOp::Neg>(input, nullptr, nullptr, output, count, 0, stream);
-}
-
-cudaError_t LaunchAllLast(const bool* input, bool* output, int64_t rows, int width, cudaStream_t stream) {
-  const int blocks = std::min<int64_t>((rows - 1) / (kRowThreads / kWarp) + 1, 65535);
-  AllLast<<<blocks, kRowThreads, 0, stream>>>(input, output, rows, width);
+cudaError_t LaunchLayerNorm(const void* input, const void* weight, const void* bias,
+                            void* output, float* mean, float* rstd, int rows,
+                            int width, float epsilon, cudaStream_t stream) {
+  LayerNorm<<<rows, kNormThreads, 0, stream>>>(
+      static_cast<const NormVector*>(input), static_cast<const NormVector*>(weight),
+      static_cast<const NormVector*>(bias), static_cast<NormVector*>(output),
+      mean, rstd, width, epsilon);
   return cudaGetLastError();
+}
+
+bool OrderedLayerNormShape(int64_t rows, int64_t width) {
+  return at::globalContext().deterministicAlgorithms() &&
+      rows > 0 && rows <= 65536 && width >= 512 &&
+      width <= (1 << std::numeric_limits<float>::digits) &&
+      c10::llvm::isPowerOf2_64(width);
+}
+
+bool AlignedFp32(const at::Tensor& tensor) {
+  return tensor.is_contiguous() && reinterpret_cast<uintptr_t>(tensor.const_data_ptr()) % 16 == 0;
+}
+
+bool OrderedFp32(const at::Tensor& tensor, c10::Device device) {
+  return tensor.defined() && tensor.device() == device && device.is_privateuseone() &&
+      tensor.scalar_type() == at::kFloat && tensor.layout() == at::kStrided &&
+      !tensor.is_neg() && !tensor.has_names();
+}
+
+cudaStream_t CurrentStream(c10::Device device) {
+  return reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(device.index()));
+}
+
+at::Tensor TryLastDimSoftmax(const at::Tensor& input, const at::Tensor& gradient, int64_t dim, bool log) {
+  const auto device = input.device();
+  if (!at::globalContext().deterministicAlgorithms() || !OrderedFp32(input, device) ||
+      input.dim() == 0 || (dim != -1 && dim != input.dim() - 1) ||
+      input.size(-1) > 1024 ||
+      (input.size(-1) && input.numel() / input.size(-1) > std::numeric_limits<int>::max())) return {};
+  const bool backward = gradient.defined();
+  if (backward && (!OrderedFp32(gradient, device) || !gradient.sizes().equals(input.sizes()))) return {};
+  const c10::OptionalDeviceGuard guard(device);
+  auto output = at::empty(input.sizes(), input.options());
+  if (!output.numel()) return output;
+  const auto data = input.contiguous();
+  const auto dy = backward ? gradient.contiguous() : at::Tensor();
+  const auto width = input.size(-1);
+  const auto status = LaunchOrderedSoftmax(
+      data.const_data_ptr<float>(), backward ? dy.const_data_ptr<float>() : nullptr,
+      output.mutable_data_ptr<float>(), input.numel() / width, width, log, CurrentStream(device));
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA ordered softmax failed: ", cudaGetErrorString(status));
+  return output;
+}
+
+}  // namespace
+
+at::Tensor TryOrderedSoftmax(const at::Tensor& input, int64_t dim, bool half_to_float, bool log) {
+  return half_to_float ? at::Tensor() : TryLastDimSoftmax(input, {}, dim, log);
+}
+
+at::Tensor TryOrderedSoftmaxBackward(const at::Tensor& gradient, const at::Tensor& output,
+                                     int64_t dim, c10::ScalarType input_dtype, bool log) {
+  return input_dtype == at::kFloat ? TryLastDimSoftmax(output, gradient, dim, log) : at::Tensor();
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> TryLayerNorm(
+    const at::Tensor& input, at::IntArrayRef normalized_shape,
+    const at::Tensor& weight, const at::Tensor& bias, double epsilon) {
+  const auto device = input.device();
+  if (!device.is_privateuseone()) return {};
+  const auto dtype = input.scalar_type();
+  if (dtype != at::kBFloat16 && dtype != at::kFloat) return {};
+  for (const auto* tensor : {&input, &weight, &bias}) {
+    if (!tensor->defined() || tensor->device() != device ||
+        tensor->scalar_type() != dtype || tensor->layout() != at::kStrided ||
+        !tensor->is_contiguous() ||
+        !tensor->numel() || tensor->is_neg() || tensor->has_names() ||
+        reinterpret_cast<uintptr_t>(tensor->const_data_ptr()) % (4 * tensor->element_size())) {
+      return {};
+    }
+  }
+  if (dtype == at::kBFloat16 && at::GradMode::is_enabled() &&
+      (input.requires_grad() || weight.requires_grad() || bias.requires_grad())) {
+    return {};
+  }
+  const auto [rows, width] =
+      at::native::_check_layer_norm_inputs(input, normalized_shape, weight, bias);
+  if (width % 4 || width > (1 << std::numeric_limits<float>::digits) ||
+      rows > std::numeric_limits<int>::max()) {
+    return {};
+  }
+  if (dtype == at::kFloat && !OrderedLayerNormShape(rows, width)) return {};
+  auto stats_shape = input.sizes().vec();
+  std::fill(stats_shape.end() - normalized_shape.size(), stats_shape.end(), 1);
+  const c10::OptionalDeviceGuard guard(device);
+  auto output = at::empty(input.sizes(), input.options());
+  auto mean = at::empty(stats_shape, input.options().dtype(at::kFloat));
+  auto rstd = at::empty(stats_shape, input.options().dtype(at::kFloat));
+  const auto queue = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(device.index()));
+  const auto status = dtype == at::kFloat
+      ? LaunchOrderedLayerNorm(
+          input.const_data_ptr<float>(), weight.const_data_ptr<float>(), bias.const_data_ptr<float>(),
+          output.mutable_data_ptr<float>(), mean.mutable_data_ptr<float>(), rstd.mutable_data_ptr<float>(),
+          rows, width, epsilon, queue)
+      : LaunchLayerNorm(input.const_data_ptr(), weight.const_data_ptr(), bias.const_data_ptr(),
+          output.mutable_data_ptr(), mean.mutable_data_ptr<float>(), rstd.mutable_data_ptr<float>(),
+          rows, width, epsilon, queue);
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA layer norm failed: ",
+              cudaGetErrorString(status));
+  return {output, mean, rstd};
+}
+
+std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> TryOrderedLayerNormBackward(
+    const at::Tensor& gradient, const at::Tensor& input, const at::Tensor& mean,
+    const at::Tensor& rstd, const at::Tensor& weight, const at::Tensor& bias,
+    std::array<bool, 3> output_mask, int64_t rows, int64_t width) {
+  const auto device = input.device();
+  if (!device.is_privateuseone() || !OrderedLayerNormShape(rows, width)) return std::nullopt;
+  for (const auto* tensor : {&input, &gradient, &mean, &rstd, &weight, &bias}) {
+    if (!tensor->defined() || tensor->device() != device || tensor->scalar_type() != at::kFloat ||
+        tensor->layout() != at::kStrided || tensor->is_neg() || tensor->has_names()) {
+      return std::nullopt;
+    }
+  }
+  const int groups = rows < 64 ? 1 : rows < 128 ? 8 : rows < 256 ? 16 : 32;
+  if ((output_mask[1] || output_mask[2]) && rows % (8 * groups) != 0) return std::nullopt;
+  const c10::OptionalDeviceGuard guard(device);
+  const auto x = input.contiguous();
+  const auto dy = gradient.contiguous();
+  const auto gamma = weight.contiguous();
+  if (!AlignedFp32(x) || !AlignedFp32(dy) || !AlignedFp32(gamma)) return std::nullopt;
+  const auto mu = mean.contiguous();
+  const auto inv = rstd.contiguous();
+  auto dx = output_mask[0] ? at::empty(input.sizes(), input.options()) : at::Tensor();
+  auto dg = output_mask[1] ? at::empty(weight.sizes(), weight.options()) : at::Tensor();
+  auto db = output_mask[2] ? at::empty(bias.sizes(), bias.options()) : at::Tensor();
+  const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(device.index()));
+  const auto status = LaunchOrderedLayerNormBackward(
+      dy.const_data_ptr<float>(), x.const_data_ptr<float>(), mu.const_data_ptr<float>(),
+      inv.const_data_ptr<float>(), gamma.const_data_ptr<float>(),
+      dx.defined() ? dx.mutable_data_ptr<float>() : nullptr,
+      dg.defined() ? dg.mutable_data_ptr<float>() : nullptr,
+      db.defined() ? db.mutable_data_ptr<float>() : nullptr,
+      rows, width, stream);
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA layer norm backward failed: ", cudaGetErrorString(status));
+  return std::make_tuple(std::move(dx), std::move(dg), std::move(db));
 }
 
 }  // namespace flagos::nvidia

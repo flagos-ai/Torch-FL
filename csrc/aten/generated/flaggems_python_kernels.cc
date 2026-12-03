@@ -8,6 +8,7 @@
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 #include "native_host/backends/nvidia/linalg.h"
+#include "native_host/backends/nvidia/normalization.h"
 #include "native_host/backends/nvidia/pointwise.h"
 #include "native_host/backends/nvidia/reduction.h"
 #endif

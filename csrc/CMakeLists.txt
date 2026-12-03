@@ -624,10 +624,10 @@ if(_flagos_is_cuda)
     target_sources(${LIBRARY_NAME} PRIVATE
       native_host/backends/nvidia/indexing.cu
       native_host/backends/nvidia/linalg.cc
+      native_host/backends/nvidia/normalization.cu
       native_host/backends/nvidia/pointwise.cc
       native_host/backends/nvidia/generated_pointwise.cu
-      native_host/backends/nvidia/reduction.cu
-      native_host/backends/nvidia/normalization_and_pointwise.cu)
+      native_host/backends/nvidia/reduction.cu)
     set_source_files_properties(native_host/backends/nvidia/reduction.cu
       PROPERTIES COMPILE_OPTIONS "--expt-relaxed-constexpr")
     # Carry device binaries for Ampere and Hopper. A CUDA minor

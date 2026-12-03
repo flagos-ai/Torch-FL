@@ -2737,17 +2737,27 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
     nvidia_pointwise_include = old_nvidia_sdk_include.replace(
         "#endif", '#include "native_host/backends/nvidia/pointwise.h"\n#endif'
     )
-    nvidia_sdk_include = nvidia_pointwise_include.replace(
+    nvidia_reduction_include = nvidia_pointwise_include.replace(
         "#endif", '#include "native_host/backends/nvidia/reduction.h"\n#endif'
     )
-    if nvidia_pointwise_include in refreshed:
-        refreshed = refreshed.replace(nvidia_pointwise_include, nvidia_sdk_include, 1)
-    elif old_nvidia_sdk_include in refreshed:
-        refreshed = refreshed.replace(old_nvidia_sdk_include, nvidia_sdk_include, 1)
-    elif nvidia_sdk_include not in refreshed:
-        refreshed = refreshed.replace(
-            '#include "ops.h"', '#include "ops.h"\n' + nvidia_sdk_include, 1
-        )
+    nvidia_sdk_include = nvidia_reduction_include.replace(
+        '#include "native_host/backends/nvidia/pointwise.h"',
+        '#include "native_host/backends/nvidia/normalization.h"\n'
+        '#include "native_host/backends/nvidia/pointwise.h"',
+    )
+    if nvidia_sdk_include not in refreshed:
+        for previous in (
+            nvidia_reduction_include,
+            nvidia_pointwise_include,
+            old_nvidia_sdk_include,
+        ):
+            if previous in refreshed:
+                refreshed = refreshed.replace(previous, nvidia_sdk_include, 1)
+                break
+        else:
+            refreshed = refreshed.replace(
+                '#include "ops.h"', '#include "ops.h"\n' + nvidia_sdk_include, 1
+            )
     for header in (
         "#include <ATen/ExpandUtils.h>",
         "#include <ATen/native/CPUFallback.h>",
