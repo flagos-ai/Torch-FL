@@ -472,12 +472,18 @@ def test_native_metax_rejects_staged_vendor_libtorch(
 
 
 @pytest.mark.parametrize(
-    ("vendor", "native_default"),
-    [("metax", False), ("ascend", False), ("hygon", False), ("ascend", True)],
+    ("vendor", "native_default", "cached"),
+    [
+        ("metax", False, False),
+        ("ascend", False, False),
+        ("hygon", False, False),
+        ("ascend", True, False),
+        ("ascend", True, True),
+    ],
 )
 @pytest.mark.parametrize("different_owner", [False, True])
 def test_native_host_ci_build_excludes_the_default_build(
-    tmp_path, clean_kernel_env, vendor, native_default, different_owner
+    tmp_path, clean_kernel_env, vendor, native_default, cached, different_owner
 ):
     if shutil.which("git") is None or shutil.which("bash") is None:
         pytest.skip("the CI build script requires Git and Bash")
@@ -486,6 +492,8 @@ def test_native_host_ci_build_excludes_the_default_build(
     helper = workspace / ".github/scripts/lib/set_env_common.sh"
     helper.parent.mkdir(parents=True)
     helper.write_bytes((ROOT / ".github/scripts/lib/set_env_common.sh").read_bytes())
+    pins = Path(".github/version-pins.env")
+    (workspace / pins).write_bytes((ROOT / pins).read_bytes())
     recorder = Path(".github/scripts/record_native_host_wheel.py")
     (workspace / recorder).write_bytes((ROOT / recorder).read_bytes())
     install = tmp_path / "installed"
@@ -530,7 +538,7 @@ def test_native_host_ci_build_excludes_the_default_build(
         "    assert target.parent == Path.cwd()\n"
         "    target.mkdir()\n"
         "    (target / 'private-cython').touch()\n"
-        "elif sys.argv[1] == 'setup.py':\n"
+        "elif sys.argv[1] == 'setup.py' or sys.argv[1].endswith('native_host_ci_cache.py'):\n"
         "    root = Path.cwd()\n"
         "    assert (root / 'setup.py').read_text() == '# tracked source\\n'\n"
         "    assert not (root / 'build').exists(), 'inherited build cache'\n"
@@ -546,7 +554,12 @@ def test_native_host_ci_build_excludes_the_default_build(
         "        assert 'FLAGOS_VENDOR_TORCH_LIB' not in os.environ, 'inherited optional vendor cohort'\n"
         "        assert os.environ['FLAGOS_BUILD_VENDOR'] == '1'\n"
         "    Path(os.environ['BUILD_RECEIPT']).write_text(str(root))\n"
-        "    output = Path(sys.argv[sys.argv.index('--dist-dir') + 1])\n"
+        "    flag = '--dist-dir'\n"
+        "    if sys.argv[1].endswith('native_host_ci_cache.py'):\n"
+        "        assert Path(os.environ['TORCH_FL_CI_NATIVE_HOST_CACHE_DIR']).is_dir()\n"
+        "        (Path(sys.argv[2]) / 'native-host-cache.json').write_text('{}')\n"
+        "        flag = '--wheel-dir'\n"
+        "    output = Path(sys.argv[sys.argv.index(flag) + 1])\n"
         "    output.mkdir(parents=True, exist_ok=True)\n"
         "    with zipfile.ZipFile(output / 'native.whl', 'w') as wheel:\n"
         "        wheel.writestr('torch_fl/_build_config.py', 'NATIVE_HOSTS = True\\n')\n"
@@ -572,6 +585,8 @@ def test_native_host_ci_build_excludes_the_default_build(
     python.chmod(0o755)
     runner_temp = tmp_path / "runner"
     runner_temp.mkdir()
+    cache = runner_temp / "compiler-cache"
+    cache.mkdir()
     receipt = tmp_path / "receipt"
     git_config = tmp_path / "gitconfig"
     git_config.write_text("")
@@ -604,6 +619,7 @@ def test_native_host_ci_build_excludes_the_default_build(
         "FLAGOS_ACCELERATOR": vendor,
         "FLAGCICD_NATIVE_HOST_DEFAULT": "1" if native_default else "0",
         "FLAGCICD_HYGON_OVERLAP_NATIVE_HOST": "1" if vendor == "hygon" else "0",
+        "TORCH_FL_CI_NATIVE_HOST_CACHE_DIR": str(cache) if cached else "",
         "FLAGOS_BUILD_JOBS": "3",
         "FLAGOS_VENDOR_TORCH_LIB": str(workspace / "torch_fl/lib_metax"),
         "PATH": str(tools) + os.pathsep + os.environ["PATH"],
@@ -632,6 +648,7 @@ def test_native_host_ci_build_excludes_the_default_build(
         wheel = workspace / "dist/native.whl"
         assert wheel.is_file()
         assert (evidence / "build.log").is_file()
+        assert (evidence / "native-host-cache.json").is_file() == cached
         # The Actions checkout cleans the workspace's previous wheel before CI.
         (workspace / "dist/default.whl").unlink()
         workflow = yaml.safe_load(

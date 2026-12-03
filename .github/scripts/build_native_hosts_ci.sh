@@ -9,7 +9,7 @@ case "${1:-}" in
   *) echo "Usage: $0 [--metax-precision|--test-install|--check-installed|--build-default]" >&2; exit 2 ;;
 esac
 if (( $# > 1 )); then
-  echo "Usage: $0 [--metax-precision|--test-install|--check-installed]" >&2
+  echo "Usage: $0 [--metax-precision|--test-install|--check-installed|--build-default]" >&2
   exit 2
 fi
 
@@ -66,6 +66,7 @@ fi
 unset FLAGOS_FORCE_BACKEND FLAGOS_BACKEND_CONFIG FLAGOS_METAX_CUDART_SHIM
 
 source "$GITHUB_WORKSPACE/.github/scripts/lib/set_env_common.sh"
+source "$GITHUB_WORKSPACE/.github/version-pins.env"
 cython_args=()
 if [[ "${FLAGCICD_HYGON_OVERLAP_NATIVE_HOST:-0}" == 1 && "${1:-}" == --test-install &&
       ( "$FLAGOS_ACCELERATOR" == hygon || "$FLAGOS_ACCELERATOR" == dcu ) ]]; then
@@ -78,12 +79,18 @@ if [[ "${FLAGCICD_HYGON_OVERLAP_NATIVE_HOST:-0}" == 1 && "${1:-}" == --test-inst
   # Leave CPU capacity for the four concurrent per-file test interpreters.
   export FLAGOS_BUILD_JOBS="${FLAGOS_BUILD_JOBS:-${MAX_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-8}}}"
 fi
-PIP_RETRY_PYTHON="$(command -v python)" pip_retry "${cython_args[@]}" 'Cython==3.2.4'
+PIP_RETRY_PYTHON="$(command -v python)" pip_retry "${cython_args[@]}" "Cython==$NATIVE_HOST_CYTHON_VERSION"
 wheel_dir="$evidence"
 if [[ "${1:-}" == --build-default ]]; then
   wheel_dir="$GITHUB_WORKSPACE/dist"
 fi
-python setup.py bdist_wheel --dist-dir "$wheel_dir" 2>&1 | tee "$evidence/build.log"
+if [[ "${1:-}" == --build-default && "$FLAGOS_ACCELERATOR" == ascend &&
+      -n "${TORCH_FL_CI_NATIVE_HOST_CACHE_DIR:-}" ]]; then
+  python "$GITHUB_WORKSPACE/.github/scripts/native_host_ci_cache.py" "$evidence" --wheel-dir "$wheel_dir" \
+    2>&1 | tee "$evidence/build.log"
+else
+  python setup.py bdist_wheel --dist-dir "$wheel_dir" 2>&1 | tee "$evidence/build.log"
+fi
 if [[ "${1:-}" == --build-default ]]; then
   exit 0
 fi

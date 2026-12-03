@@ -146,7 +146,9 @@ jobs:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           path: wheelhouse-control
-          sparse-checkout: .github/scripts/receive_cpu_torch.py
+          sparse-checkout: |
+            .github/scripts/receive_cpu_torch.py
+            .github/scripts/ci/find_ascend_native_host_cache.py
           sparse-checkout-cone-mode: false
 
       - name: Receive verified published wheels
@@ -182,6 +184,26 @@ jobs:
         run: |
           echo "::error::The Ascend published-wheel download did not complete."
           exit 1
+
+      # The producer runs independently while hardware queues and receives wheels.
+      - name: Find a ready Ascend Native Host compiler cache
+        id: ascend-cpu-seed
+        if: needs.configuration.outputs.platform == 'ascend' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
+        timeout-minutes: 1
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CURRENT_PR_SOURCE_SHA: >-
+            ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false &&
+                inputs.checkout_repository == github.repository && inputs.checkout_ref == github.sha &&
+                github.sha || '' }}
+          CURRENT_HARDWARE_RETRY: ${{ github.run_attempt > 1 }}
+          CURRENT_MAIN_PRODUCER: >-
+            ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+                (inputs.checkout_repository || github.repository) == github.repository &&
+                (inputs.checkout_ref || github.sha) == github.workflow_sha }}
+        run: timeout 12s python3.11 -I wheelhouse-control/.github/scripts/ci/find_ascend_native_host_cache.py
 
       - name: Start Ascend source checkout with fresh Git metadata
         if: needs.configuration.outputs.platform == 'ascend'
@@ -288,8 +310,46 @@ jobs:
         if: needs.configuration.outputs.integration_build_tools != ''
         run: ${{ needs.configuration.outputs.integration_build_tools }}
 
+      - name: Prepare a private Ascend compiler cache
+        id: ascend-cache
+        if: needs.configuration.outputs.platform == 'ascend' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
+        continue-on-error: true
+        run: |
+          directory="$(mktemp -d "$RUNNER_TEMP/ascend-native-host-cache.XXXXXX")"
+          printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
+
+      - name: Restore ready Ascend compiler cache
+        id: ascend-cache-restore
+        if: steps.ascend-cache.outcome == 'success' && steps.ascend-cpu-seed.outputs.run != ''
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          name: ${{ steps.ascend-cpu-seed.outputs.name }}
+          run-id: ${{ steps.ascend-cpu-seed.outputs.run }}
+          github-token: ${{ github.token }}
+          path: ${{ steps.ascend-cache.outputs.directory }}/restored
+
+      - name: Verify the restored Ascend compiler cohort
+        id: ascend-cache-verify
+        if: steps.ascend-cache-restore.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CACHE_DIRECTORY: ${{ steps.ascend-cache.outputs.directory }}/restored
+          TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
+        run: python .github/scripts/native_host_ci_cache.py --verify "$CACHE_DIRECTORY"
+
       - name: Build wheel
         id: build
+        env:
+          TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
+          TORCH_FL_CI_NATIVE_HOST_CACHE_DIR: >-
+            ${{ steps.ascend-cache.outcome == 'success' &&
+                format('{0}/{1}', steps.ascend-cache.outputs.directory,
+                       steps.ascend-cache-verify.outcome == 'success' && 'restored' || 'fresh') || '' }}
+          TORCH_FL_CI_NATIVE_HOST_CACHE_SOURCE: >-
+            ${{ steps.ascend-cache-verify.outcome == 'success' && steps.ascend-cpu-seed.outputs.source || 'cold' }}
         run: |
           if [[ "$FLAGCICD_NATIVE_HOST_DEFAULT" == 1 ]]; then
             bash .github/scripts/build_native_hosts_ci.sh --build-default
@@ -569,6 +629,35 @@ jobs:
               output.write('stages=' + json.dumps(stages) + '\n')
               output.write('run_attempt=' + os.environ['GITHUB_RUN_ATTEMPT'] + '\n')
           PY
+
+      - name: Seal the Ascend wheel compiler cache
+        id: ascend-cache-seal
+        if: >-
+          ${{ !cancelled() && steps.install.outcome == 'success' && steps.ascend-cache.outcome == 'success' &&
+              (steps.ascend-cache-verify.outcome != 'success' || steps.ascend-cpu-seed.outputs.source != 'attempt') }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CACHE_DIRECTORY: >-
+            ${{ format('{0}/{1}', steps.ascend-cache.outputs.directory,
+                       steps.ascend-cache-verify.outcome == 'success' && 'restored' || 'fresh') }}
+          TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
+        run: |
+          python .github/scripts/native_host_ci_cache.py --seal "$CACHE_DIRECTORY"
+          printf 'directory=%s\n' "$CACHE_DIRECTORY" >> "$GITHUB_OUTPUT"
+
+      - name: Retain the Ascend wheel compiler cache for retries
+        if: ${{ !cancelled() && steps.ascend-cache-seal.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: ascend-native-host-hardware-cache-v2
+          path: ${{ steps.ascend-cache-seal.outputs.directory }}
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
 
   flagcicd-report:
     name: FlagCICD outcome (${{ inputs.platform }})

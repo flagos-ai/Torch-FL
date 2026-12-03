@@ -44,6 +44,14 @@ against the hosted manifest checksum and every wheel hash. Each job installs
 from its own verified copy. An absent or invalid copy uses the range download.
 A successful main push can seed the runner cache for later jobs.
 
+On a main push or ready PR, Ascend prepares its Cython and ccache snapshot on
+a hosted ARM64 job while hardware is queued. Both jobs use the pinned image's
+compiler and CPython. Hardware checks for a published snapshot without waiting
+for the producer. It verifies the build cohort and file digests, then builds
+the wheel against a private copy. A missing or invalid snapshot uses a cold
+build. The hardware job can publish its wheel compiler cache for the next
+attempt of the same run.
+
 Ascend builds and preflights one default Native Host wheel before starting its
 integration groups. The job checks the installed package against the wheel
 receipt. The environment and startup checks see the full device topology.
