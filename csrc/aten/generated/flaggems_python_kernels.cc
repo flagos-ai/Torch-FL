@@ -4,6 +4,10 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <limits>
+#include <ATen/ops/empty.h>
+#include <ATen/core/LegacyTypeDispatch.h>
+#include <ATen/MemoryOverlap.h>
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 #include "native_host/backends/nvidia/linalg.h"
@@ -4083,29 +4087,273 @@ at::Tensor & ReluInplaceKernelPython(at::Tensor & self) {
   return self;
 }
 
+// BEGIN GENERATED FLAGGEMS REMAINDER ADAPTER
+#if !defined(USE_ASCEND)
+bool RemainderHasFloatingSupport(at::ScalarType dtype) {
+  return dtype == at::kFloat || dtype == at::kDouble || dtype == at::kHalf || dtype == at::kBFloat16;
+}
+
+at::Tensor PromotedRemainderOperand(const at::Tensor& value, const at::Tensor& result) {
+  return value.to(result.options());
+}
+
+at::Tensor PromotedRemainderOperand(const at::Scalar& value, const at::Tensor& result) {
+  // This value already lives on the host. Convert it exactly to the common
+  // dtype before copying, including overflow to infinity and signed zero.
+  const auto scalar = c10::scalar_to_tensor(value).to(result.scalar_type());
+  auto operand = at::empty({}, result.options());
+  at::native::flagos::_copy_from(scalar, operand, false);
+  return operand;
+}
+
+void CopyRemainderValue(const at::Tensor& value, const at::Tensor& out) {
+#if defined(USE_GCU)
+  if (value.scalar_type() == at::kDouble && out.scalar_type() == at::kDouble &&
+      !value.is_neg() && !out.is_neg()) {
+    // The existing GCU Long copy moves both words without FP64 arithmetic.
+    out.view(at::kLong).copy_(value.view(at::kLong));
+    return;
+  }
+#endif
+  if (!TryGemsDeviceCopy(value, out)) out.copy_(value);
+}
+
+#if defined(USE_GCU)
+bool GcuRemainderCastable(const at::Tensor& value, at::ScalarType dtype) {
+  const auto source = value.scalar_type();
+  // The ordinary GCU cast can download FP64 and wide Long operands.
+  return value.device().is_cpu() || source == dtype ||
+      (source != at::kDouble && source != at::kLong && dtype != at::kDouble);
+}
+
+bool GcuRemainderCastable(const at::Scalar&, at::ScalarType) {
+  return true;
+}
+
+at::Tensor GcuRemainderOperand(const at::Tensor& value, at::ScalarType dtype) {
+  auto promoted = value.to(dtype);
+  if (dtype != at::kDouble || promoted.is_contiguous() || !promoted.is_privateuseone())
+    return promoted;
+  auto packed = at::empty(promoted.sizes(), promoted.options());
+  CopyRemainderValue(promoted, packed);
+  return packed;
+}
+
+at::Scalar GcuRemainderOperand(const at::Scalar& value, at::ScalarType dtype) {
+  return c10::scalar_to_tensor(value).to(dtype).item();
+}
+
+template <typename Left, typename Right>
+std::pair<Left, Right> GcuRemainderOperands(
+    const Left& left, const Right& right, at::ScalarType dtype, bool normalize) {
+  if (!normalize) return {left, right};
+  return {GcuRemainderOperand(left, dtype), GcuRemainderOperand(right, dtype)};
+}
+
+std::pair<at::Tensor, at::Tensor> GcuRemainderOperands(
+    const at::Tensor& left, const at::Tensor& right, at::ScalarType dtype, bool normalize) {
+  if (!normalize) return {left, right};
+  if (dtype == at::kDouble && left.device() == right.device() &&
+      !left.sizes().equals(right.sizes())) {
+    // The flat GCU host expands unequal shapes and then packs them. Pack the
+    // expanded FP64 storage through Long so that generic FP64 copy is avoided.
+    const auto shape = at::infer_size(left.sizes(), right.sizes());
+    return {GcuRemainderOperand(left.expand(shape), dtype),
+            GcuRemainderOperand(right.expand(shape), dtype)};
+  }
+  return {GcuRemainderOperand(left, dtype), GcuRemainderOperand(right, dtype)};
+}
+#endif
+
+template <typename Left, typename Right>
+bool RemainderCanRepair(const Left& left, const Right& right, at::ScalarType dtype) {
+  if (!RemainderHasFloatingSupport(dtype)) return false;
+#if defined(USE_GCU)
+  return GcuRemainderCastable(left, dtype) && GcuRemainderCastable(right, dtype);
+#else
+  return true;
+#endif
+}
+
+at::Tensor RemainderConstant(const at::Scalar& value, const at::Tensor& result) {
+#if defined(USE_GCU)
+  if (result.scalar_type() == at::kDouble) return PromotedRemainderOperand(value, result);
+#endif
+  return at::empty({}, result.options()).fill_(value);
+}
+
+at::Tensor RemainderNonzero(const at::Tensor& value) {
+  // Integer comparisons distinguish zero from every subnormal.
+#if defined(USE_GCU)
+  if (value.scalar_type() == at::kDouble) {
+    const auto bits = value.view(at::kLong);
+    const auto zero = PromotedRemainderOperand(at::Scalar(int64_t{0}), bits);
+    const auto negative_zero = PromotedRemainderOperand(
+        at::Scalar(std::numeric_limits<int64_t>::min()), bits);
+    return at::logical_and(at::ne(bits, zero), at::ne(bits, negative_zero));
+  }
+#endif
+  if (value.scalar_type() == at::kHalf || value.scalar_type() == at::kBFloat16) {
+    const auto bits = value.view(at::kShort);
+    return at::logical_and(at::ne(bits, 0), at::ne(bits, std::numeric_limits<int16_t>::min()));
+  }
+  const auto dtype = value.scalar_type() == at::kDouble ? at::kLong : at::kInt;
+  return at::ne(at::abs(value).view(dtype), 0);
+}
+
+at::Tensor RemainderSignbit(const at::Tensor& value) {
+#if defined(USE_GCU)
+  if (value.scalar_type() == at::kDouble) {
+    const auto bits = value.view(at::kLong);
+    return at::lt(bits, PromotedRemainderOperand(at::Scalar(int64_t{0}), bits));
+  }
+#endif
+  return at::signbit(value);
+}
+
+std::pair<at::Tensor, at::Tensor> RemainderNaNAndInf(const at::Tensor& value) {
+#if defined(USE_GCU)
+  if (value.scalar_type() == at::kDouble) {
+    const auto bits = value.view(at::kLong);
+    const auto inf = PromotedRemainderOperand(at::Scalar(int64_t{0x7ff0000000000000}), bits);
+    const auto negative_inf = PromotedRemainderOperand(at::Scalar(-int64_t{0x0010000000000000}), bits);
+    auto nan = at::logical_or(at::gt(bits, inf),
+        at::logical_and(RemainderSignbit(value), at::gt(bits, negative_inf)));
+    return {nan, at::logical_or(at::eq(bits, inf), at::eq(bits, negative_inf))};
+  }
+#endif
+  const auto nan = at::isnan(value);
+  if (value.scalar_type() != at::kDouble) return {nan, at::isinf(value)};
+  // The published isinf narrows FP64 to FP32. Subtraction keeps the width;
+  // only infinities or NaNs give NaN when subtracting the value from itself.
+  return {nan, at::logical_and(at::isnan(at::sub(value, value)), at::logical_not(nan))};
+}
+
+template <typename Left, typename Right>
+at::Tensor RestoreRemainderSpecialValues(const Left& left, const Right& right, at::Tensor result) {
+  if (!RemainderHasFloatingSupport(result.scalar_type()) || result.numel() == 0) return result;
+  const auto x = PromotedRemainderOperand(left, result);
+  const auto y = PromotedRemainderOperand(right, result);
+  const auto [x_nan, x_inf] = RemainderNaNAndInf(x);
+  const auto [y_nan, y_inf] = RemainderNaNAndInf(y);
+  const auto x_nonzero = RemainderNonzero(x);
+  const auto y_nonzero = RemainderNonzero(y);
+  const auto x_negative = RemainderSignbit(x);
+  const auto opposite_signs = at::logical_xor(x_negative, RemainderSignbit(y));
+  const auto inf_divisor = at::where(at::logical_and(x_nonzero, opposite_signs), y, x);
+  const auto zero = RemainderConstant(0.0, result);
+  const auto negative_zero = RemainderConstant(-0.0, result);
+  const auto signed_zero = at::where(x_negative, negative_zero, zero);
+  const auto with_signed_zero = at::where(RemainderNonzero(result), result, signed_zero);
+  const auto exceptional = at::logical_or(y_inf, at::logical_not(x_nonzero));
+  const auto repaired = at::where(exceptional, inf_divisor, with_signed_zero);
+  const auto invalid = at::logical_or(at::logical_or(x_nan, x_inf),
+                                     at::logical_or(y_nan, at::logical_not(y_nonzero)));
+  const auto nan = RemainderConstant(std::numeric_limits<double>::quiet_NaN(), result);
+  auto corrected = at::where(invalid, nan, repaired);
+  if (corrected.strides().equals(result.strides())) return corrected;
+  CopyRemainderValue(corrected, result);
+  return result;
+}
+
+at::Tensor& CopyRemainderInplaceResult(at::Tensor& self, const at::Tensor& result) {
+  TORCH_CHECK(self.sizes().equals(result.sizes()), "output with shape ", self.sizes(),
+              " doesn't match the broadcast shape ", result.sizes());
+  TORCH_CHECK(c10::canCast(result.scalar_type(), self.scalar_type()),
+              "result type ", result.scalar_type(), " can't be cast to the desired output type ",
+              self.scalar_type());
+  const at::AutoDispatchBelowADInplaceOrView guard;
+  CopyRemainderValue(result, self);
+  return self;
+}
+#endif
+// END GENERATED FLAGGEMS REMAINDER ADAPTER
+
 static TypedSourceSlot RemainderScalarFnSource("aten::remainder.Scalar", "flag_gems.remainder", "e4e1cdcccbd499c39d2e0187375e9e7561306ea30f705667152daf4f56d3b5ce", "{\"abi\": \"e4e1cdcccbd499c39d2e0187375e9e7561306ea30f705667152daf4f56d3b5ce\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.remainder\", \"op\": \"aten::remainder.Scalar\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor RemainderScalarKernelPython(const at::Tensor & self, const at::Scalar & other) {
-  auto result = RemainderScalarFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.remainder", {self, other}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(other));
+#if defined(USE_GCU)
+  // The flat GCU provider uses the first tensor's dtype for its output.
+  const auto dtype = at::result_type(self, other);
+  const bool normalize_remainder = RemainderCanRepair(self, other, dtype);
+  const auto promoted = GcuRemainderOperands(self, other, dtype, normalize_remainder);
+  const auto& promoted_self = promoted.first;
+  const auto& promoted_other = promoted.second;
+#else
+  const auto& promoted_self = self;
+  const auto& promoted_other = other;
+#endif
+  auto result = RemainderScalarFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.remainder", {promoted_self, promoted_other}); }, static_cast<const at::Tensor&>(promoted_self), static_cast<const at::Scalar&>(promoted_other));
   UnboxToFlagos(result);
+#if !defined(USE_ASCEND)
+#if defined(USE_GCU)
+  if (!normalize_remainder) return result;
+#endif
+  return RestoreRemainderSpecialValues(promoted_self, promoted_other, std::move(result));
+#else
   return result;
+#endif
 }
 
 static TypedSourceSlot RemainderScalarTensorFnSource("aten::remainder.Scalar_Tensor", "flag_gems.remainder", "84b56e494978c4d2fc31e8734dc1830af0a47a28e8ec533ceb57950533b3625f", "{\"abi\": \"84b56e494978c4d2fc31e8734dc1830af0a47a28e8ec533ceb57950533b3625f\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Scalar\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.remainder\", \"op\": \"aten::remainder.Scalar_Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor RemainderScalarTensorKernelPython(const at::Scalar & self, const at::Tensor & other) {
-  auto result = RemainderScalarTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.remainder", {self, other}); }, static_cast<const at::Scalar&>(self), static_cast<const at::Tensor&>(other));
+#if defined(USE_GCU)
+  // The flat GCU provider uses the first tensor's dtype for its output.
+  const auto dtype = at::result_type(self, other);
+  const bool normalize_remainder = RemainderCanRepair(self, other, dtype);
+  const auto promoted = GcuRemainderOperands(self, other, dtype, normalize_remainder);
+  const auto& promoted_self = promoted.first;
+  const auto& promoted_other = promoted.second;
+#else
+  const auto& promoted_self = self;
+  const auto& promoted_other = other;
+#endif
+  auto result = RemainderScalarTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.remainder", {promoted_self, promoted_other}); }, static_cast<const at::Scalar&>(promoted_self), static_cast<const at::Tensor&>(promoted_other));
   UnboxToFlagos(result);
+#if !defined(USE_ASCEND)
+#if defined(USE_GCU)
+  if (!normalize_remainder) return result;
+#endif
+  return RestoreRemainderSpecialValues(promoted_self, promoted_other, std::move(result));
+#else
   return result;
+#endif
 }
 
 static TypedSourceSlot RemainderTensorFnSource("aten::remainder.Tensor", "flag_gems.remainder", "f2868834d0222588cef3e9095e616ac2b0f54fe2919cf033cdbc6de7ce63a658", "{\"abi\": \"f2868834d0222588cef3e9095e616ac2b0f54fe2919cf033cdbc6de7ce63a658\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.remainder\", \"op\": \"aten::remainder.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor RemainderTensorKernelPython(const at::Tensor & self, const at::Tensor & other) {
-  auto result = RemainderTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.remainder", {self, other}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other));
+#if defined(USE_GCU)
+  // The flat GCU provider uses the first tensor's dtype for its output.
+  const auto dtype = at::result_type(self, other);
+  const bool normalize_remainder = RemainderCanRepair(self, other, dtype);
+  const auto promoted = GcuRemainderOperands(self, other, dtype, normalize_remainder);
+  const auto& promoted_self = promoted.first;
+  const auto& promoted_other = promoted.second;
+#else
+  const auto& promoted_self = self;
+  const auto& promoted_other = other;
+#endif
+  auto result = RemainderTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.remainder", {promoted_self, promoted_other}); }, static_cast<const at::Tensor&>(promoted_self), static_cast<const at::Tensor&>(promoted_other));
   UnboxToFlagos(result);
+#if !defined(USE_ASCEND)
+#if defined(USE_GCU)
+  if (!normalize_remainder) return result;
+#endif
+  return RestoreRemainderSpecialValues(promoted_self, promoted_other, std::move(result));
+#else
   return result;
+#endif
 }
 
 static TypedSourceSlot RemainderInplaceScalarFnSource("aten::remainder_.Scalar", "flag_gems.remainder_", "bbd90a4aa6c03e270223be5e5535e7305111c5ec318fd8ca14a4338af444d661", "{\"abi\": \"bbd90a4aa6c03e270223be5e5535e7305111c5ec318fd8ca14a4338af444d661\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.remainder_\", \"op\": \"aten::remainder_.Scalar\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & RemainderInplaceScalarKernelPython(at::Tensor & self, const at::Scalar & other) {
+#if !defined(USE_ASCEND)
+  if (RemainderCanRepair(self, other, at::result_type(self, other))) {
+    at::assert_no_internal_overlap(self);
+    // Capture the original operands before writing to the destination.
+    auto result = RemainderScalarKernelPython(self, other);
+    return CopyRemainderInplaceResult(self, result);
+  }
+#endif
   auto result = RemainderInplaceScalarFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.remainder_", {self, other}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(other));
   self.copy_(result);
   return self;
@@ -4113,6 +4361,15 @@ at::Tensor & RemainderInplaceScalarKernelPython(at::Tensor & self, const at::Sca
 
 static TypedSourceSlot RemainderInplaceTensorFnSource("aten::remainder_.Tensor", "flag_gems.remainder_", "09aa0c768c959350055ba2745428856dec1aca36bea7886caeb70427d545ca02", "{\"abi\": \"09aa0c768c959350055ba2745428856dec1aca36bea7886caeb70427d545ca02\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.remainder_\", \"op\": \"aten::remainder_.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & RemainderInplaceTensorKernelPython(at::Tensor & self, const at::Tensor & other) {
+#if !defined(USE_ASCEND)
+  if (RemainderCanRepair(self, other, at::result_type(self, other))) {
+    at::assert_no_internal_overlap(self);
+    at::assert_no_partial_overlap(self, other);
+    // Capture the original operands before writing to the destination.
+    auto result = RemainderTensorKernelPython(self, other);
+    return CopyRemainderInplaceResult(self, result);
+  }
+#endif
   auto result = RemainderInplaceTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.remainder_", {self, other}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other));
   self.copy_(result);
   return self;
