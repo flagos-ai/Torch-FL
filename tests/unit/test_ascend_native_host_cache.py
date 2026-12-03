@@ -69,7 +69,9 @@ def test_ready_snapshot_of_the_current_merge_and_attempt(retry, published, expec
         retry=retry,
         allow_current=False,
     )
-    assert cache == expected
+    assert cache == (
+        (artifact(expected[1], run_id=expected[0]), expected[2]) if expected else None
+    )
 
 
 def test_main_snapshot_must_come_from_the_canonical_push_workflow():
@@ -110,8 +112,8 @@ def test_main_snapshot_must_come_from_the_canonical_push_workflow():
         }
 
     find = FINDER["ready_main_cache"]
-    assert find(api, 17, 71, allow_current=False) == 65
-    assert find(api, 17, 71, allow_current=True) == 71
+    assert find(api, 17, 71, allow_current=False) == artifact(CPU_CACHE, 65)
+    assert find(api, 17, 71, allow_current=True) == artifact(CPU_CACHE, 71)
 
 
 def test_snapshot_survives_private_transfer_and_rejects_bad_contents(
@@ -157,6 +159,22 @@ def test_cache_workflow_keeps_compiler_prebuild_off_the_hardware_dependency_path
     for step in ("ascend-cache-restore", "ascend-cache-verify", "ascend-cache-seal"):
         assert by_id[step]["continue-on-error"]
         assert by_id[step]["timeout-minutes"] <= 3
+    download = by_id["ascend-cache-restore"]
+    source_checkout = next(
+        step
+        for step in steps
+        if step.get("name") == "Checkout resolved Torch-FL source"
+    )
+    assert steps.index(download) < steps.index(source_checkout)
+    assert "wheelhouse-control/.github/scripts/receive_cpu_torch.py" in download["run"]
+    assert "--compiler-cache" in download["run"]
+    for key in ("ARTIFACT_ID", "ARTIFACT_DIGEST"):
+        assert "steps.ascend-cpu-seed.outputs." in download["env"][key]
+    assert (
+        "steps.ascend-cache-restore.outcome == 'success'"
+        == by_id["ascend-cache-verify"]["if"]
+    )
+    assert steps.index(by_id["setup"]) < steps.index(by_id["ascend-cache-verify"])
     restore = by_id["build"]["env"]["TORCH_FL_CI_NATIVE_HOST_CACHE_DIR"]
     assert (
         "steps.ascend-cache-verify.outcome == 'success' && 'restored' || 'fresh'"

@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Receive the pinned wheelhouse without restarting a stalled ZIP download."""
+"""Receive pinned Ascend build artifacts with bounded HTTP range retries."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -77,7 +77,7 @@ def artifact_source(repository, artifact_id, run_id, name, digest, token):
         or type(size) is not int
         or size <= 0
     ):
-        raise DeliveryError("Artifact metadata differs from the producer's wheelhouse")
+        raise DeliveryError("Artifact metadata differs from the producer's record")
 
     lock = Lock()
     signed_url = None
@@ -151,28 +151,38 @@ def fetch_range(archive, blob_url, start, size):
             return
 
 
-def unpack(archive, directory):
+def unpack(archive, directory, *, compiler_cache=False):
+    if compiler_cache:
+        manifest = "cache-manifest.json"
+        component = r"[A-Za-z0-9_-][A-Za-z0-9_.-]*"
+        member_pattern = (
+            r"cache-manifest[.]json|ccache-[0-9.]+-linux-aarch64-musl-static[.]tar[.]gz"
+            rf"|cython/compiler/{component}|objects/(?:{component}/)*{component}"
+        )
+        layout = "an Ascend compiler cache"
+    else:
+        manifest = "cohort.json"
+        member_pattern = r"[A-Za-z0-9_.+-]+[.]whl|cohort[.]json"
+        layout = "a flat wheelhouse"
     with zipfile.ZipFile(archive) as package:
         entries = package.infolist()
         names = {entry.filename for entry in entries}
         if (
-            "cohort.json" not in names
+            manifest not in names
             or len(names) <= 1
             or len(names) != len(entries)
             or any(
-                not re.fullmatch(
-                    r"[A-Za-z0-9_.+-]+[.]whl|cohort[.]json", entry.filename
-                )
-                or stat.S_ISLNK(entry.external_attr >> 16)
+                not re.fullmatch(member_pattern, entry.filename)
+                or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)
                 for entry in entries
             )
         ):
-            raise DeliveryError("Artifact ZIP does not contain a flat wheelhouse")
+            raise DeliveryError(f"Artifact ZIP does not contain {layout}")
         for entry in entries:
-            with package.open(entry) as source, (directory / entry.filename).open(
-                "xb"
-            ) as target:
-                shutil.copyfileobj(source, target)
+            destination = directory / entry.filename
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with package.open(entry) as source, destination.open("xb") as output:
+                shutil.copyfileobj(source, output)
 
 
 def checksum(path):
@@ -240,9 +250,19 @@ def stage_cached_cohort(directory, cache_root, expected_digest, *, store=False):
     return True
 
 
-def receive(directory, repository, artifact_id, run_id, name, digest, token):
-    if any(directory.iterdir()):
-        raise DeliveryError("Expected an empty wheelhouse directory")
+def receive(
+    directory,
+    repository,
+    artifact_id,
+    run_id,
+    name,
+    digest,
+    token,
+    *,
+    compiler_cache=False,
+):
+    if directory.is_symlink() or any(directory.iterdir()):
+        raise DeliveryError("Expected an empty artifact directory")
     size, blob_url = artifact_source(
         repository, artifact_id, run_id, name, digest, token
     )
@@ -250,7 +270,7 @@ def receive(directory, repository, artifact_id, run_id, name, digest, token):
         f"Receiving artifact {artifact_id} ({size:,} bytes) in HTTP ranges", flush=True
     )
     with tempfile.TemporaryDirectory(dir=directory.parent) as scratch:
-        archive = Path(scratch) / "wheelhouse.zip"
+        archive = Path(scratch) / "artifact.zip"
         archive.touch()
         with ThreadPoolExecutor(max_workers=4) as pool:
             for _ in pool.map(
@@ -264,7 +284,7 @@ def receive(directory, repository, artifact_id, run_id, name, digest, token):
             )
         extracted = Path(scratch) / "extracted"
         extracted.mkdir(mode=0o700)
-        unpack(archive, extracted)
+        unpack(archive, extracted, compiler_cache=compiler_cache)
         extracted.replace(directory)
     print(
         f"Received and verified artifact {artifact_id} (SHA-256 {digest})", flush=True
@@ -279,10 +299,15 @@ def main():
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--name", required=True)
     parser.add_argument("--sha256", required=True)
+    parser.add_argument("--compiler-cache", action="store_true")
     parser.add_argument("--cache-root", type=Path)
     parser.add_argument("--cohort-sha256")
     parser.add_argument("--seed-cache", action="store_true")
     args = parser.parse_args()
+    if args.compiler_cache and (
+        args.cache_root or args.cohort_sha256 or args.seed_cache
+    ):
+        parser.error("choose compiler cache delivery or wheelhouse cohort storage")
     if args.cache_root and not re.fullmatch(r"[0-9a-f]{64}", args.cohort_sha256 or ""):
         parser.error("the cache requires the published wheelhouse manifest SHA-256")
     if args.cache_root and stage_cached_cohort(
@@ -301,6 +326,7 @@ def main():
             args.name,
             args.sha256,
             token,
+            compiler_cache=args.compiler_cache,
         )
         if args.cache_root and args.seed_cache:
             stage_cached_cohort(
@@ -311,7 +337,7 @@ def main():
     except (OSError, zipfile.BadZipFile) as error:
         parser.exit(
             1,
-            f"::error::Cannot materialize Ascend wheelhouse ({type(error).__name__})\n",
+            f"::error::Cannot materialize Ascend build artifact ({type(error).__name__})\n",
         )
 
 

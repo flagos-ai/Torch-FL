@@ -253,7 +253,8 @@ def test_zip_digest_mismatch_does_not_publish_a_cohort(ranged_artifact):
 
 
 def test_interrupted_extraction_does_not_publish_a_cohort(ranged_artifact, monkeypatch):
-    def unpack(archive, target):
+    def unpack(archive, target, *, compiler_cache):
+        assert not compiler_cache
         (target / "partial.whl").write_bytes(b"wheel")
         raise OSError("storage full")
 
@@ -274,6 +275,41 @@ def test_zip_paths_are_checked_before_any_extraction(tmp_path):
         RECEIVE.unpack(archive, directory)
     assert not list(directory.iterdir())
     assert not (tmp_path / "test.whl").exists()
+
+
+@pytest.mark.parametrize("invalid", [None, "objects/../escape", "objects/link"])
+def test_compiler_cache_zip_accepts_only_regular_snapshot_members(tmp_path, invalid):
+    archive = tmp_path / "cache.zip"
+    directory = tmp_path / "cache"
+    directory.mkdir()
+    files = {
+        "cache-manifest.json": b"{}",
+        "cython/compiler/module.c.gz": b"cython",
+        "objects/0/item": b"object",
+        "ccache-4.14.3-linux-aarch64-musl-static.tar.gz": b"ccache",
+    }
+    with zipfile.ZipFile(archive, "w") as package:
+        for name, contents in files.items():
+            package.writestr(name, contents)
+        if invalid == "objects/link":
+            link = zipfile.ZipInfo(invalid)
+            link.external_attr = 0o120777 << 16
+            package.writestr(link, b"../escape")
+        elif invalid:
+            package.writestr(invalid, b"outside the cache objects")
+
+    if invalid:
+        with pytest.raises(RECEIVE.DeliveryError, match="Ascend compiler cache"):
+            RECEIVE.unpack(archive, directory, compiler_cache=True)
+        assert not list(directory.iterdir())
+    else:
+        RECEIVE.unpack(archive, directory, compiler_cache=True)
+        actual = {
+            entry.relative_to(directory).as_posix(): entry.read_bytes()
+            for entry in directory.rglob("*")
+            if entry.is_file()
+        }
+        assert actual == files
 
 
 @pytest.mark.parametrize("damage", ["torch", "dependency", "missing", "extra"])
@@ -602,11 +638,14 @@ def test_only_ascend_prefetches_and_other_hardware_lanes_still_run(workflow, job
         in steps[receive]["run"]
     )
     assert all("inputs.checkout_ref" not in str(step) for step in steps[:receive])
-    assert [
-        i
-        for i, step in enumerate(steps)
-        if "TORCH_FL_ARTIFACT_TOKEN" in step.get("env", {})
-    ] == [receive]
+    artifact_token_steps = [
+        step["id"] for step in steps if "TORCH_FL_ARTIFACT_TOKEN" in step.get("env", {})
+    ]
+    assert artifact_token_steps == (
+        ["receive-wheelhouse", "ascend-cache-restore"]
+        if workflow == "integration-tests.yml"
+        else ["receive-wheelhouse"]
+    )
     setup = next(
         i
         for i, step in enumerate(steps)

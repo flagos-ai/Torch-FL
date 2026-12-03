@@ -205,6 +205,36 @@ jobs:
                 (inputs.checkout_ref || github.sha) == github.workflow_sha }}
         run: timeout 12s python3.11 -I wheelhouse-control/.github/scripts/ci/find_ascend_native_host_cache.py
 
+      - name: Prepare a private Ascend compiler cache
+        id: ascend-cache
+        if: needs.configuration.outputs.platform == 'ascend' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
+        continue-on-error: true
+        run: |
+          directory="$(mktemp -d "$RUNNER_TEMP/ascend-native-host-cache.XXXXXX")"
+          printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
+
+      # Use the workflow checkout while the read token is in the environment.
+      # The namespace and file checks run after platform setup.
+      - name: Restore ready Ascend compiler cache
+        id: ascend-cache-restore
+        if: steps.ascend-cache.outcome == 'success' && steps.ascend-cpu-seed.outputs.artifact_id != ''
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          TORCH_FL_ARTIFACT_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.ascend-cpu-seed.outputs.artifact_id }}
+          ARTIFACT_RUN: ${{ steps.ascend-cpu-seed.outputs.run }}
+          ARTIFACT_NAME: ${{ steps.ascend-cpu-seed.outputs.name }}
+          ARTIFACT_DIGEST: ${{ steps.ascend-cpu-seed.outputs.digest }}
+          CACHE_DIRECTORY: ${{ steps.ascend-cache.outputs.directory }}/restored
+        run: |
+          set -euo pipefail
+          mkdir -- "$CACHE_DIRECTORY"
+          python3.11 -I wheelhouse-control/.github/scripts/receive_cpu_torch.py \
+            --compiler-cache --directory "$CACHE_DIRECTORY" --repository "$GITHUB_REPOSITORY" \
+            --artifact-id "$ARTIFACT_ID" --run-id "$ARTIFACT_RUN" \
+            --name "$ARTIFACT_NAME" --sha256 "$ARTIFACT_DIGEST"
+
       - name: Start Ascend source checkout with fresh Git metadata
         if: needs.configuration.outputs.platform == 'ascend'
         run: |
@@ -309,26 +339,6 @@ jobs:
       - name: Install build tools
         if: needs.configuration.outputs.integration_build_tools != ''
         run: ${{ needs.configuration.outputs.integration_build_tools }}
-
-      - name: Prepare a private Ascend compiler cache
-        id: ascend-cache
-        if: needs.configuration.outputs.platform == 'ascend' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
-        continue-on-error: true
-        run: |
-          directory="$(mktemp -d "$RUNNER_TEMP/ascend-native-host-cache.XXXXXX")"
-          printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
-
-      - name: Restore ready Ascend compiler cache
-        id: ascend-cache-restore
-        if: steps.ascend-cache.outcome == 'success' && steps.ascend-cpu-seed.outputs.run != ''
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        timeout-minutes: 3
-        with:
-          name: ${{ steps.ascend-cpu-seed.outputs.name }}
-          run-id: ${{ steps.ascend-cpu-seed.outputs.run }}
-          github-token: ${{ github.token }}
-          path: ${{ steps.ascend-cache.outputs.directory }}/restored
 
       - name: Verify the restored Ascend compiler cohort
         id: ascend-cache-verify

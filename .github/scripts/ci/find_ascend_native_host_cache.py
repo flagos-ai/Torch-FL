@@ -20,6 +20,8 @@ def valid_artifact(artifact, name, repository_id):
     run = artifact.get("workflow_run") or {}
     return (
         artifact["name"] == name
+        and type(artifact.get("id")) is int
+        and artifact["id"] > 0
         and artifact["expired"] is False
         and re.fullmatch(r"sha256:[0-9a-f]{64}", artifact.get("digest") or "")
         and isinstance(run.get("id"), int)
@@ -30,15 +32,20 @@ def valid_artifact(artifact, name, repository_id):
 
 def ready_run_cache(repo_api, repository_id, run_id, name, head_sha):
     if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
-        return False
+        return None
     artifacts = repo_api(f"actions/runs/{run_id}/artifacts?name={name}&per_page=30")[
         "artifacts"
     ]
-    return any(
-        valid_artifact(artifact, name, repository_id)
-        and artifact["workflow_run"]["id"] == run_id
-        and artifact["workflow_run"].get("head_sha") == head_sha
-        for artifact in artifacts
+    return max(
+        (
+            artifact
+            for artifact in artifacts
+            if valid_artifact(artifact, name, repository_id)
+            and artifact["workflow_run"]["id"] == run_id
+            and artifact["workflow_run"].get("head_sha") == head_sha
+        ),
+        key=lambda artifact: artifact["id"],
+        default=None,
     )
 
 
@@ -77,7 +84,7 @@ def ready_main_cache(repo_api, repository_id, current_run, *, allow_current):
     if not matches:
         return None
 
-    newest = max(
+    return max(
         matches,
         key=lambda artifact: (
             artifact["workflow_run"]["id"] == current_run,
@@ -85,26 +92,27 @@ def ready_main_cache(repo_api, repository_id, current_run, *, allow_current):
             artifact["id"],
         ),
     )
-    return newest["workflow_run"]["id"]
 
 
 def find_cache(
     repo_api, repository_id, run_id, *, head_sha, pr_sha, retry, allow_current
 ):
-    if retry and ready_run_cache(
-        repo_api, repository_id, run_id, HARDWARE_CACHE, head_sha
+    if retry and (
+        artifact := ready_run_cache(
+            repo_api, repository_id, run_id, HARDWARE_CACHE, head_sha
+        )
     ):
-        return run_id, HARDWARE_CACHE, "attempt"
+        return artifact, "attempt"
     if re.fullmatch(r"[0-9a-f]{40}", pr_sha):
         name = PR_CACHE_PREFIX + pr_sha
         # The artifact name binds the synthetic merge commit. The API reports
         # the PR head SHA as the run's source.
-        if ready_run_cache(repo_api, repository_id, run_id, name, head_sha):
-            return run_id, name, "pr-cpu"
-    if main_run := ready_main_cache(
+        if artifact := ready_run_cache(repo_api, repository_id, run_id, name, head_sha):
+            return artifact, "pr-cpu"
+    if artifact := ready_main_cache(
         repo_api, repository_id, run_id, allow_current=allow_current
     ):
-        return main_run, CPU_CACHE, "main-cpu"
+        return artifact, "main-cpu"
     return None
 
 
@@ -137,10 +145,16 @@ def main():
         return
     if cache is None:
         return
-    run, name, source = cache
+    artifact, source = cache
+    run = artifact["workflow_run"]["id"]
+    name = artifact["name"]
+    digest = artifact["digest"].removeprefix("sha256:")
     print(f"Using Ascend Native Host cache {name} from run {run}.")
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
-        output.write(f"run={run}\nname={name}\nsource={source}\n")
+        output.write(
+            f"run={run}\nname={name}\nsource={source}\n"
+            f"artifact_id={artifact['id']}\ndigest={digest}\n"
+        )
 
 
 if __name__ == "__main__":
