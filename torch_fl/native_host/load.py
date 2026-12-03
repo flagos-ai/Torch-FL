@@ -33,6 +33,11 @@ _COMPILE_BEFORE_ENQUEUE = frozenset(
         "tsingmicro",
     }
 )
+_PACKAGED_HOSTS = {
+    "torch_fl.compat.flaggems.reductions": ("argmin", "max_dim", "min_dim"),
+    "torch_fl.quantization._scaled_mm_kernel": ("launch_scaled_mm",),
+}
+_METAX_NONZERO_PROVIDER = "_metax.ops.nonzero"
 _SINGLETON_TUNER_SOURCES = {
     "flag_gems.flagtune.cost_model": "e50a33b2950f5170041ab03a54a19d355a7ac3b4610254e9f15b04f57e280a62",
     "flag_gems.utils.libentry": "a6bcda6d615748d4ec1be4119f245e62002d5347a4b5e983a21cb6dff933d720",
@@ -372,6 +377,7 @@ class Hosts:
         self.provenance = []
         self.padding_ranks = self.manifest.get("padding_ranks", {})
         self.index_copy_ranks = self.manifest.get("index_copy_ranks", {})
+        self.nonzero_ranks = self.manifest.get("nonzero_ranks", {})
         self.generated_kernel_sources = {
             (self.path / f"_flaggems_{family}_rank_{int(rank)}.py").resolve(): (
                 name,
@@ -384,6 +390,11 @@ class Hosts:
                     self.index_copy_ranks,
                     "flag_gems.ops.index_copy_.generate_code",
                 ),
+                (
+                    "nonzero",
+                    self.nonzero_ranks,
+                    _METAX_NONZERO_PROVIDER + ".generate_code",
+                ),
             )
             for rank, name in ranks.items()
         }
@@ -393,11 +404,9 @@ class Hosts:
         _launcher.configure_runtime(
             str(Path(torch_fl.__file__).parent / "lib/libflagos.so")
         )
+        generated_names = {name for name, _ in self.generated_kernel_sources.values()}
         for name, record in self.manifest["modules"].items():
-            if (
-                name in self.padding_ranks.values()
-                or name in self.index_copy_ranks.values()
-            ):
+            if name in generated_names:
                 source = (self.path / (name.rsplit(".", 1)[1] + ".py")).resolve()
                 if (
                     self.generated_kernel_sources.get(source, (None, None))[0] != name
@@ -456,7 +465,11 @@ class Hosts:
             jit = entry.jit_function
             source = Path(inspect.getsourcefile(jit.fn)).resolve()
             generated = self.generated_kernel_sources.get(source)
-            if "flag_gems" not in source.parts and generated is None:
+            if (
+                "flag_gems" not in source.parts
+                and generated is None
+                and not self._is_packaged_kernel(value, jit, source)
+            ):
                 raise RuntimeError(f"device kernel is not from FlagGems: {source}")
             source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
             vendor = self.manifest["backend"]["vendor"]
@@ -550,10 +563,27 @@ class Hosts:
                         int(rank): self.modules[name]._index_copy_wrapper
                         for rank, name in self.index_copy_ranks.items()
                     }
+                elif (
+                    self.nonzero_ranks
+                    and kind is self.originals[_METAX_NONZERO_PROVIDER].NonzeroFunction
+                ):
+                    found.overloads = {
+                        rank: self.modules[name]._nonzero_wrapper
+                        for rank, name in self.nonzero_ranks.items()
+                    }
             else:
                 return value
         self.objects[id(value)] = found
         return found
+
+    def _is_packaged_kernel(self, value, jit, source):
+        module = jit.fn.__module__
+        if module not in _PACKAGED_HOSTS or module not in self.originals:
+            return False
+        original = self.originals[module]
+        return source == Path(original.__file__).resolve() and value is getattr(
+            original, jit.__name__, None
+        )
 
     def pointwise_kernel(self, owner, ndim):
         # The upstream generator emits only its original device kernel here.
@@ -799,6 +829,13 @@ class Hosts:
             setattr(flag_gems, name, function)
             if hasattr(flag_gems.ops, name):
                 setattr(flag_gems.ops, name, function)
+        for name, functions in _PACKAGED_HOSTS.items():
+            if name in self.originals:
+                original = self.originals[name]
+                for function in functions:
+                    setattr(
+                        original, function, self.resolve(getattr(original, function))
+                    )
         if self.manifest.get("typed_hosts"):
             from .typed import activate
 

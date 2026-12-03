@@ -776,11 +776,19 @@ def collect_modules(functions):
 def stage_rank_modules(provider, namespace, package, family):
     """Stage the published rank-specialized generators before host compilation."""
     modules, ranks = {}, {}
-    for rank in range(1, 9):
+    # MetaX nonzero has no generic compiled wrapper for higher tensor ranks.
+    max_rank = 64 if family == "nonzero" else 8
+    for rank in range(1, max_rank + 1):
         stem = f"_flaggems_{family}_rank_{rank}"
         path = package / f"{stem}.py"
         sample = types.SimpleNamespace(shape=(1,) * rank)
-        inputs = (sample,) if family == "pad" else (None, None, sample)
+        if family == "nonzero":
+            # The MetaX provider reads the shape from the final wrapper input.
+            inputs = (None, None, None, None, rank, sample.shape)
+        elif family == "pad":
+            inputs = (sample,)
+        else:
+            inputs = (None, None, sample)
         wrappers = (f"_{family}_wrapper",)
         if family == "pad":
             wrappers += ("_pad_wrapper_out",)
@@ -891,13 +899,19 @@ def stage_python_hosts(
         manifest["source_variants"] = policy
     if bytecode:
         manifest["source_variant_bytecode"] = bytecode
-    modules = collect_modules(
-        functions + registry_functions + list(alternatives.values())
-    )
-    for family, name, key in (
+    sources = functions + registry_functions + list(alternatives.values())
+    ranked_providers = (
         ("pad", "flag_gems.ops.pad", "padding_ranks"),
         ("index_copy", "flag_gems.ops.index_copy_", "index_copy_ranks"),
-    ):
+    )
+    if _build_config.ACCELERATOR == "metax":
+        from torch_fl.compat.flaggems.reductions import min_dim
+        from torch_fl.quantization._scaled_mm_kernel import launch_scaled_mm
+
+        sources.extend((min_dim, launch_scaled_mm))
+        ranked_providers += (("nonzero", "_metax.ops.nonzero", "nonzero_ranks"),)
+    modules = collect_modules(sources)
+    for family, name, key in ranked_providers:
         if name in modules:
             generated, manifest[key] = stage_rank_modules(
                 modules[name], namespace, package, family
