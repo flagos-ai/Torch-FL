@@ -682,7 +682,7 @@ steps:
   - id: nvidia_native_training
     name: NVIDIA Native Host training operators
     platforms: [nvidia]
-    min_passed: 30
+    min_passed: 31
     command: >-
       PYTHONPATH="$RUNNER_TEMP/torch-fl-native-host-install${PYTHONPATH:+:$PYTHONPATH}"
       python -m pytest tests/integration/ops/test_nvidia_training_indexing.py

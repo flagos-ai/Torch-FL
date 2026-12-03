@@ -169,6 +169,14 @@ def test_max_dim_empty_output_and_empty_reduction():
         torch.empty((0, 0)).to(DEVICE).max(-1)
 
 
+def test_max_dim_large_inner_stride_preserves_values_and_indices():
+    source = torch.arange(2 * 129 * 32771, dtype=torch.float32).reshape(2, 129, 32771)
+    expected = source.max(1)
+    actual = source.to(DEVICE).max(1)
+    torch.testing.assert_close(actual.values.cpu(), expected.values, rtol=0, atol=0)
+    torch.testing.assert_close(actual.indices.cpu(), expected.indices)
+
+
 @pytest.mark.parametrize(
     ("dtype", "value"), [(torch.int32, 1 << 30), (torch.int64, 1 << 53)]
 )

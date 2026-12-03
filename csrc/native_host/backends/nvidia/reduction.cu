@@ -30,6 +30,7 @@ struct ReductionLayout {
   int64_t strides[kMaxRank];
   int64_t length;
   int64_t reduction_stride;
+  bool contiguous_rows;
 
   __host__ __device__ int64_t Offset(int64_t row) const {
     int64_t offset = 0;
@@ -72,6 +73,11 @@ struct ReadCandidate {
   ReductionLayout layout;
 
   __host__ __device__ Candidate<Scalar> operator()(int64_t offset) const {
+    if (layout.contiguous_rows) {
+      const auto mask = layout.length - 1;
+      const auto column = (layout.length & mask) == 0 ? offset & mask : offset % layout.length;
+      return {input[offset], column};
+    }
     const auto row = offset / layout.length;
     const auto column = offset % layout.length;
     return {input[layout.Offset(row) + column * layout.reduction_stride], column};
@@ -92,12 +98,13 @@ void CheckCuda(cudaError_t status) {
 
 template <typename Scalar>
 void SegmentedMax(const at::Tensor& input, const at::Tensor& values, const at::Tensor& indices,
-                  const ReductionLayout& layout, cudaStream_t stream) {
-  const int64_t rows = values.numel();
+                  const ReductionLayout& layout, int64_t rows, int64_t output_begin,
+                  cudaStream_t stream) {
   const auto candidates = thrust::make_transform_iterator(
       thrust::counting_iterator<int64_t>(0), ReadCandidate<Scalar>{input.const_data_ptr<Scalar>(), layout});
   const auto outputs = thrust::make_zip_iterator(
-      thrust::make_tuple(values.data_ptr<Scalar>(), indices.data_ptr<int64_t>()));
+      thrust::make_tuple(values.data_ptr<Scalar>() + output_begin,
+                         indices.data_ptr<int64_t>() + output_begin));
   const auto offsets = thrust::make_transform_iterator(
       thrust::counting_iterator<int64_t>(0), SegmentOffset{layout.length});
   const Candidate<Scalar> initial{Scalar{}, kNoIndex};
@@ -118,6 +125,36 @@ void SegmentedMax(const at::Tensor& input, const at::Tensor& values, const at::T
   }
 }
 
+template <typename Scalar>
+void PackedSegmentedMax(const at::Tensor& input, const at::Tensor& values,
+                        const at::Tensor& indices, const ReductionLayout& layout,
+                        int64_t max_rows, cudaStream_t stream) {
+  const auto length = layout.length;
+  const auto inner = layout.reduction_stride;
+  const auto outer = values.numel() / inner;
+  const auto columns = std::min(inner, max_rows);
+  const auto batches = std::min(outer, max_rows / columns);
+  const auto source = input.view({outer, length, inner});
+  // Keep the scratch allocation bounded even for a sparse head whose full
+  // transposed input would take several GiB. Reuse it on the current stream.
+  const auto scratch = at::empty({batches * columns * length}, input.options());
+  ReductionLayout packed_layout{};
+  packed_layout.length = length;
+  packed_layout.contiguous_rows = true;
+  for (int64_t batch = 0; batch < outer; batch += batches) {
+    const auto batch_count = std::min(batches, outer - batch);
+    for (int64_t column = 0; column < inner; column += columns) {
+      const auto count = std::min(columns, inner - column);
+      const auto tile = source.narrow(0, batch, batch_count).narrow(2, column, count).transpose(1, 2);
+      auto packed = scratch.narrow(0, 0, batch_count * count * length).view({batch_count, count, length});
+      packed.copy_(tile);
+      // When there are several batches in a tile, it spans the full inner axis.
+      SegmentedMax<Scalar>(packed, values, indices, packed_layout, batch_count * count,
+                           batch * inner + column, stream);
+    }
+  }
+}
+
 }  // namespace
 
 std::tuple<at::Tensor, at::Tensor> MaxDim(const at::Tensor& input, int64_t dim, bool keepdim) {
@@ -134,6 +171,8 @@ std::tuple<at::Tensor, at::Tensor> MaxDim(const at::Tensor& input, int64_t dim, 
   ReductionLayout layout{};
   layout.length = length;
   layout.reduction_stride = data.dim() == 0 ? 0 : data.stride(dim);
+  const bool dense = data.is_contiguous();
+  layout.contiguous_rows = dense && (length == 1 || layout.reduction_stride <= 1);
   at::DimVector shape;
   for (int axis = 0; axis < data.dim(); ++axis) {
     if (axis == dim) {
@@ -149,9 +188,21 @@ std::tuple<at::Tensor, at::Tensor> MaxDim(const at::Tensor& input, int64_t dim, 
   auto indices = at::empty(shape, data.options().dtype(at::kLong));
   if (values.numel() != 0) {
     const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(data.device().index()));
+    constexpr int64_t kMaxPackingBytes = 256 * 1024 * 1024;
+    constexpr size_t kMinPackingBytes = 8 * 1024 * 1024;
+    const auto max_packed_rows = kMaxPackingBytes / data.element_size() / length;
+    const auto dtype = data.scalar_type();
+    const bool pack = dense && !data.has_names() && length >= 8 &&
+        layout.reduction_stride >= 32 && max_packed_rows >= 32 &&
+        data.nbytes() >= kMinPackingBytes &&
+        (dtype == at::kFloat || dtype == at::kHalf || dtype == at::kBFloat16);
     AT_DISPATCH_ALL_TYPES_AND3(at::kBool, at::kHalf, at::kBFloat16,
                                data.scalar_type(), "flagos_nvidia_max_dim", [&] {
-      SegmentedMax<scalar_t>(data, values, indices, layout, stream);
+      if (pack) {
+        PackedSegmentedMax<scalar_t>(data, values, indices, layout, max_packed_rows, stream);
+      } else {
+        SegmentedMax<scalar_t>(data, values, indices, layout, values.numel(), 0, stream);
+      }
     });
   }
   if (input.has_names()) {

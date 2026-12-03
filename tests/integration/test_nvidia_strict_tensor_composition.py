@@ -188,14 +188,17 @@ def test_fp32_addmm_with_vector_bias(use_out):
     expected = torch.addmm(bias, left, right, alpha=0.5)
     out = torch.empty(expected.shape, device="flagos:0")
     was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    precision = torch.backends.cuda.matmul.fp32_precision
     torch.ops.flagos.strict_host_routes(True)
     try:
+        torch.backends.cuda.matmul.fp32_precision = "tf32" if use_out else "ieee"
         if use_out:
             actual = torch.addmm(*arguments, alpha=0.5, out=out)
             assert actual is out
         else:
             actual = torch.addmm(*arguments, alpha=0.5)
     finally:
+        torch.backends.cuda.matmul.fp32_precision = precision
         torch.ops.flagos.strict_host_routes(not was_allowed)
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 

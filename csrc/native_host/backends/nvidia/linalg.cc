@@ -227,6 +227,13 @@ uint32_t LtAlignment(const void* ptr) {
   return alignment;
 }
 
+bool PrecisionAllowsTf32() {
+  const auto& context = at::globalContext();
+  return context.float32Precision(at::Float32Backend::CUDA, at::Float32Op::MATMUL) ==
+          at::Float32Precision::TF32 &&
+      !at::NoTF32Guard::should_disable_tf32();
+}
+
 bool FusedMatrixBias(const at::Tensor& left, const at::Tensor& right,
                      const at::Tensor& bias, at::Tensor& output, float alpha) {
   static const auto disabled = c10::utils::get_env("DISABLE_ADDMM_CUDA_LT") == "1";
@@ -274,7 +281,7 @@ bool FusedMatrixBias(const at::Tensor& left, const at::Tensor& right,
   const auto bias_data = bias.const_data_ptr();
   const bool bf16 = left.scalar_type() == at::kBFloat16;
   const auto dtype = bf16 ? CUDA_R_16BF : CUDA_R_32F;
-  const auto compute = !bf16 && at::globalContext().allowTF32CuBLAS()
+  const auto compute = !bf16 && PrecisionAllowsTf32()
       ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
   auto op = LtDescriptor<cublasLtMatmulDesc_t>(make_operation, drop_operation,
                                                compute, CUDA_R_32F);
@@ -353,7 +360,7 @@ void MatrixProduct(const at::Tensor& left, const at::Tensor& right, at::Tensor& 
   if (bf16 && batches == 1 && context.allowBF16ReductionCuBLAS() !=
       at::CuBLASReductionOption::AllowReducedPrecisionWithSplitK) {
     mode = CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION;
-  } else if (!bf16 && context.allowTF32CuBLAS() && !at::NoTF32Guard::should_disable_tf32()) {
+  } else if (!bf16 && PrecisionAllowsTf32()) {
     mode = CUBLAS_TF32_TENSOR_OP_MATH;
   }
   if (mode != state.math) {
