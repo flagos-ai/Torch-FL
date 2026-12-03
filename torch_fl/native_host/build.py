@@ -776,8 +776,8 @@ def collect_modules(functions):
 def stage_rank_modules(provider, namespace, package, family):
     """Stage the published rank-specialized generators before host compilation."""
     modules, ranks = {}, {}
-    # MetaX nonzero has no generic compiled wrapper for higher tensor ranks.
-    max_rank = 64 if family == "nonzero" else 8
+    # MetaX index_add and nonzero need a compiled wrapper for each tensor rank.
+    max_rank = 64 if family in {"index_add", "nonzero"} else 8
     for rank in range(1, max_rank + 1):
         stem = f"_flaggems_{family}_rank_{rank}"
         path = package / f"{stem}.py"
@@ -909,7 +909,10 @@ def stage_python_hosts(
         from torch_fl.quantization._scaled_mm_kernel import launch_scaled_mm
 
         sources.extend((min_dim, launch_scaled_mm))
-        ranked_providers += (("nonzero", "_metax.ops.nonzero", "nonzero_ranks"),)
+        ranked_providers += (
+            ("index_add", "flag_gems.ops.index_add", "index_add_ranks"),
+            ("nonzero", "_metax.ops.nonzero", "nonzero_ranks"),
+        )
     modules = collect_modules(sources)
     for family, name, key in ranked_providers:
         if name in modules:

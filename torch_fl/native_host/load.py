@@ -377,6 +377,7 @@ class Hosts:
         self.provenance = []
         self.padding_ranks = self.manifest.get("padding_ranks", {})
         self.index_copy_ranks = self.manifest.get("index_copy_ranks", {})
+        self.index_add_ranks = self.manifest.get("index_add_ranks", {})
         self.nonzero_ranks = self.manifest.get("nonzero_ranks", {})
         self.generated_kernel_sources = {
             (self.path / f"_flaggems_{family}_rank_{int(rank)}.py").resolve(): (
@@ -385,6 +386,11 @@ class Hosts:
             )
             for family, ranks, generator in (
                 ("pad", self.padding_ranks, "flag_gems.ops.pad.generate_code"),
+                (
+                    "index_add",
+                    self.index_add_ranks,
+                    "flag_gems.ops.index_add.generate_code",
+                ),
                 (
                     "index_copy",
                     self.index_copy_ranks,
@@ -562,6 +568,15 @@ class Hosts:
                     found.overloads = {
                         int(rank): self.modules[name]._index_copy_wrapper
                         for rank, name in self.index_copy_ranks.items()
+                    }
+                elif (
+                    self.index_add_ranks
+                    and kind
+                    is self.originals["flag_gems.ops.index_add"].IndexAddFunction
+                ):
+                    found.overloads = {
+                        rank: self.modules[name]._index_add_wrapper
+                        for rank, name in self.index_add_ranks.items()
                     }
                 elif (
                     self.nonzero_ranks
