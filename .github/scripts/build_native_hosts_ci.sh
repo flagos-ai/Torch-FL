@@ -99,7 +99,17 @@ if [[ "${FLAGCICD_HYGON_OVERLAP_NATIVE_HOST:-0}" == 1 && "$mode" == --test-insta
   export FLAGOS_BUILD_JOBS="${FLAGOS_BUILD_JOBS:-${MAX_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-8}}}"
 fi
 PIP_RETRY_PYTHON="$(command -v python)" pip_retry "${cython_args[@]}" 'Cython==3.2.4'
-python setup.py bdist_wheel --dist-dir "$evidence" 2>&1 | tee "$evidence/build.log"
+if [[ "$mode" == --build-default &&
+      ( "$FLAGOS_ACCELERATOR" == thead || "$FLAGOS_ACCELERATOR" == ppu ) ]]; then
+  cache_args=()
+  if [[ -n "${TORCH_FL_NATIVE_HOST_CACHE_DIR:-}" ]]; then
+    cache_args+=("$TORCH_FL_NATIVE_HOST_CACHE_DIR")
+  fi
+  python .github/scripts/native_host_ci_cache.py build-wheel "${cache_args[@]}" \
+    --dist "$evidence" --evidence "$evidence" 2>&1 | tee "$evidence/build.log"
+else
+  python setup.py bdist_wheel --dist-dir "$evidence" 2>&1 | tee "$evidence/build.log"
+fi
 if [[ "$mode" == --build-default ]]; then
   exit 0
 fi

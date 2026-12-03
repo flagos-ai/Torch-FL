@@ -28,12 +28,13 @@ RUN = WORKFLOW["jobs"]["resolve-checkout"]["steps"][0]["run"]
 SHA = "a" * 40
 
 
-def test_thead_profiler_cpu_prebuild_does_not_gate_hardware():
+@pytest.mark.parametrize("kind", ["profiler", "native-host"])
+def test_thead_cpu_prebuild_does_not_gate_hardware(kind):
     jobs = WORKFLOW["jobs"]
-    name = "thead-profiler-cpu-cache"
+    name = f"thead-{kind}-cpu-cache"
     producer = jobs[name]
     assert producer["needs"] == "resolve-checkout"
-    assert producer["uses"] == "./.github/workflows/prepare-thead-profiler-cache.yml"
+    assert producer["uses"] == f"./.github/workflows/prepare-thead-{kind}-cache.yml"
     assert "github.event_name == 'push'" in producer["if"]
     assert "github.ref == 'refs/heads/main'" in producer["if"]
     assert "github.event.pull_request.draft == false" in producer["if"]
@@ -48,7 +49,7 @@ def test_thead_profiler_cpu_prebuild_does_not_gate_hardware():
         for step in integration["jobs"]["integration-tests"]["steps"]
         if "id" in step
     }
-    lookup = steps["thead-profiler-seed"]
+    lookup = steps[f"thead-{kind}-seed"]
     assert lookup["continue-on-error"]
     assert (
         "(inputs.checkout_repository || github.repository) == github.repository"
@@ -59,6 +60,13 @@ def test_thead_profiler_cpu_prebuild_does_not_gate_hardware():
         lookup["env"]["PR_HEAD_SHA"]
         == "${{ github.event.pull_request.head.sha || '' }}"
     )
+    if kind == "native-host":
+        download = steps["thead-native-host-download"]
+        assert download["continue-on-error"] and download["timeout-minutes"] == 2
+        assert (
+            "thead-native-host-download.outcome == 'success'"
+            in steps["build"]["env"]["TORCH_FL_NATIVE_HOST_CACHE_DIR"]
+        )
 
 
 def _resolve(tmp_path, number="", pr=None, base_sha="", main_sha=None):

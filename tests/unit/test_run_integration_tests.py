@@ -806,7 +806,7 @@ def test_thead_profiler_cache_rejects_missing_binary_without_partial_restore(
 
 def test_thead_profiler_seed_requires_a_matching_push_on_main(monkeypatch):
     monkeypatch.syspath_prepend(str(_RUNNER_PATH.parent / "ci"))
-    lookup = importlib.import_module("find_thead_profiler_seed")
+    lookup = importlib.import_module("find_thead_cache_seed")
     main = {
         "id": 21,
         "head_sha": "main-commit",
@@ -863,14 +863,18 @@ def test_thead_profiler_seed_requires_a_matching_push_on_main(monkeypatch):
     assert seed(21, lookup.CPU_ARTIFACT, allow_current=True) is None
 
 
+@pytest.mark.parametrize("kind", ["profiler", "native-host"])
 @pytest.mark.parametrize("mismatch", [None, "name", "head", "run", "repo", "digest"])
-def test_thead_profiler_prefers_the_current_pr_compiler_snapshot(
-    monkeypatch, tmp_path, mismatch
+def test_thead_prefers_the_current_pr_compiler_snapshot(
+    monkeypatch, tmp_path, kind, mismatch
 ):
     monkeypatch.syspath_prepend(str(_RUNNER_PATH.parent / "ci"))
-    lookup = importlib.import_module("find_thead_profiler_seed")
+    lookup = importlib.import_module("find_thead_cache_seed")
     merge_sha, head_sha = "a" * 40, "b" * 40
-    name = f"{lookup.CPU_ARTIFACT}-{merge_sha}"
+    artifact_name = (
+        lookup.NATIVE_HOST_ARTIFACT if kind == "native-host" else lookup.CPU_ARTIFACT
+    )
+    name = f"{artifact_name}-{merge_sha}"
     current = {
         "name": name,
         "expired": False,
@@ -878,7 +882,7 @@ def test_thead_profiler_prefers_the_current_pr_compiler_snapshot(
         "workflow_run": {"id": 32, "repository_id": 42, "head_sha": head_sha},
     }
     if mismatch == "name":
-        current["name"] = f"{lookup.CPU_ARTIFACT}-{head_sha}"
+        current["name"] = f"{artifact_name}-{head_sha}"
     elif mismatch == "head":
         current["workflow_run"]["head_sha"] = merge_sha
     elif mismatch == "run":
@@ -888,7 +892,7 @@ def test_thead_profiler_prefers_the_current_pr_compiler_snapshot(
     elif mismatch == "digest":
         current["digest"] = None
     main = {
-        "name": lookup.CPU_ARTIFACT,
+        "name": artifact_name,
         "id": 90,
         "expired": False,
         "created_at": "2026-12-01T08:00:00Z",
@@ -919,16 +923,14 @@ def test_thead_profiler_prefers_the_current_pr_compiler_snapshot(
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     monkeypatch.setattr(lookup, "repo_api", api)
     monkeypatch.setattr(lookup, "trusted_main_runs", lambda *_: {21: "c" * 40})
-    monkeypatch.setattr(sys, "argv", [lookup.__file__])
+    arguments = ["--native-host"] if kind == "native-host" else []
+    monkeypatch.setattr(sys, "argv", [lookup.__file__, *arguments])
     lookup.main()
     if mismatch is None:
         assert output.read_text() == f"compiler_run=32\ncompiler_name={name}\n"
         assert len(calls) == 1
     else:
-        assert (
-            output.read_text()
-            == f"compiler_run=21\ncompiler_name={lookup.CPU_ARTIFACT}\n"
-        )
+        assert output.read_text() == f"compiler_run=21\ncompiler_name={artifact_name}\n"
         assert len(calls) == 2
 
 

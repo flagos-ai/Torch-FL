@@ -20,6 +20,7 @@ import multiprocessing
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1110,6 +1111,13 @@ class BuildExtWithCmake(_build_ext):
         env["_TORCH_FL_BUILDING_NATIVE_HOST"] = "1"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONPATH"] = destination + os.pathsep + env.get("PYTHONPATH", "")
+        if ccache := env.get("_TORCH_FL_NATIVE_HOST_CCACHE"):
+            prefix_map = shlex.quote(f"-ffile-prefix-map={BASE_DIR}=.")
+            # Layer the path remapping onto the tools. Setting CFLAGS or
+            # CXXFLAGS here would replace the interpreter's default flags.
+            for compiler in ("CC", "CXX"):
+                if command := env.get(compiler) or sysconfig.get_config_var(compiler):
+                    env[compiler] = f"{shlex.quote(ccache)} {command} {prefix_map}"
         subprocess.check_call(
             [
                 sys.executable,

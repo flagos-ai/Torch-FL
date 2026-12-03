@@ -27,7 +27,7 @@ jobs:
         timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
-        run: timeout 12s python3 -I .github/scripts/ci/find_thead_profiler_seed.py --compiler-only
+        run: timeout 12s python3 -I .github/scripts/ci/find_thead_cache_seed.py --compiler-only
       - name: Restore the previous T-Head compiler snapshot
         if: steps.previous.outputs.compiler_run != ''
         uses: actions/download-artifact@v4

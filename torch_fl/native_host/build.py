@@ -14,7 +14,9 @@ import importlib.metadata
 import importlib.util
 import inspect
 import json
+import os
 from pathlib import Path
+import shutil
 import symtable
 import sys
 import types
@@ -844,6 +846,202 @@ def closure_source(function, provider, attribute):
     return "\n".join(header + factory + binder) + "\n"
 
 
+def stage_python_hosts(
+    source_root, source_dir, package, namespace, manifest, seed_functions=None
+):
+    """Emit the FlagGems host extensions and their Python provider inventory."""
+    import flag_gems
+    from setuptools import Extension
+    from torch_fl import _build_config
+    from torch_fl.native_host import source_variants
+    from torch_fl.native_host.vendor_cohort import source_policy_for_build
+
+    if _build_config.ACCELERATOR == "kunlunxin":
+        from flag_gems.runtime.backend import SpecOpRegistrar
+
+        # Build-time device discovery can leave the public attributes
+        # pointing at generic providers. Stage the vendor's own selection.
+        SpecOpRegistrar(registry=vars(flag_gems), vendor="kunlunxin").apply()
+    root = Path(__file__).resolve().parent
+    if seed_functions is None:
+        seed_functions = sorted(
+            {
+                function.__name__
+                for _, function, *_ in flag_gems._FULL_CONFIG
+                if isinstance(function, types.FunctionType)
+                and hasattr(flag_gems, function.__name__)
+            }
+        )
+    if _build_config.ACCELERATOR == "nvidia":
+        # The rank-three loss providers back generated ATen out adapters.
+        # FlagGems exports them without including them in _FULL_CONFIG.
+        seed_functions = sorted(
+            set(seed_functions) | {"nll_loss_nd_forward", "nll_loss_nd_backward"}
+        )
+    functions = [getattr(flag_gems, name) for name in seed_functions]
+    registry_functions = [
+        function
+        for _, function, *_ in flag_gems._FULL_CONFIG
+        if isinstance(function, types.FunctionType)
+    ]
+    policy = source_policy_for_build(_build_config, source_root)
+    bytecode = source_variants.build_bytecode(policy, package)
+    alternatives = source_variants.load(policy, package=package, bytecode=bytecode)
+    if policy is not None:
+        manifest["source_variants"] = policy
+    if bytecode:
+        manifest["source_variant_bytecode"] = bytecode
+    modules = collect_modules(
+        functions + registry_functions + list(alternatives.values())
+    )
+    for family, name, key in (
+        ("pad", "flag_gems.ops.pad", "padding_ranks"),
+        ("index_copy", "flag_gems.ops.index_copy_", "index_copy_ranks"),
+    ):
+        if name in modules:
+            generated, manifest[key] = stage_rank_modules(
+                modules[name], namespace, package, family
+            )
+            modules.update(generated)
+    cython_extensions = []
+    runtime = source_dir / "runtime.pyx"
+    write_changed(
+        runtime,
+        (root / "runtime.py")
+        .read_text()
+        .replace("from fg_aot import _launcher", f"from {namespace} import _launcher"),
+    )
+    cython_extensions.append(Extension(namespace + ".runtime", [str(runtime)]))
+    for name, module in sorted(modules.items()):
+        code, record = source_module(module, namespace, modules)
+        generated = source_dir / (module_name(name) + ".pyx")
+        write_changed(generated, code)
+        manifest["modules"][name] = record
+        cython_extensions.append(
+            Extension(namespace + "." + generated.stem, [str(generated)])
+        )
+        for attribute, value in vars(module).items():
+            if not isinstance(value, types.FunctionType) or not value.__closure__:
+                continue
+            identity = function_identity(value)
+            if identity in manifest["closures"]:
+                continue
+            closure_name = module_name(identity)
+            closure = source_dir / (closure_name + ".pyx")
+            write_changed(closure, closure_source(value, name, attribute))
+            manifest["closures"][identity] = {
+                "module": closure_name,
+                "provider": name,
+                "attribute": attribute,
+            }
+            cython_extensions.append(
+                Extension(namespace + "." + closure_name, [str(closure)])
+            )
+    # torch-fl adapters can export closures under a public FlagGems name;
+    # their private __name__ is not an attribute of their defining module.
+    for public_name, function in zip(seed_functions, functions):
+        if not isinstance(function, types.FunctionType) or not function.__closure__:
+            continue
+        identity = function_identity(function)
+        if identity in manifest["closures"]:
+            continue
+        closure_name = module_name(identity)
+        closure = source_dir / (closure_name + ".pyx")
+        write_changed(closure, closure_source(function, "flag_gems", public_name))
+        manifest["closures"][identity] = {
+            "module": closure_name,
+            "provider": "flag_gems",
+            "attribute": public_name,
+        }
+        cython_extensions.append(
+            Extension(namespace + "." + closure_name, [str(closure)])
+        )
+    manifest["ops"] = {
+        name: [fn.__module__, fn.__name__]
+        for name, fn in zip(seed_functions, functions)
+    }
+    # Publish every registered host already covered by this source closure.
+    # Selecting seed operators must not leave helper/factory siblings in Python.
+    for _, function, *_ in flag_gems._FULL_CONFIG:
+        if not isinstance(function, types.FunctionType):
+            continue
+        name = function.__name__
+        resolved = getattr(flag_gems, name, function)
+        record = manifest["modules"].get(resolved.__module__)
+        if record and resolved.__name__ in record["functions"]:
+            manifest["ops"][name] = [resolved.__module__, resolved.__name__]
+    return cython_extensions
+
+
+def translate_python_hosts(cython_extensions, jobs):
+    """Translate staged sources with the same cache keys in each build directory."""
+    from Cython.Build import cythonize
+    from Cython.Compiler import Options
+
+    # Version-gated FlagGems branches may name APIs absent from this Torch
+    # wheel. Preserve Python's NameError only if that branch is executed.
+    Options.error_on_unknown_names = False
+    cython_cache = bool(os.environ.get("CYTHON_CACHE_DIR"))
+    if cython_cache:
+        # Cython fingerprints source paths. The layout relative to the
+        # staging directory is stable across fresh CI build directories.
+        for extension in cython_extensions:
+            extension.sources = [os.path.relpath(path) for path in extension.sources]
+    extensions = cythonize(
+        cython_extensions,
+        compiler_directives={"language_level": 3, "annotation_typing": False},
+        nthreads=jobs,
+        cache=cython_cache,
+    )
+    if os.environ.get("_TORCH_FL_CI_STRIP_CYTHON_DEBUG") == "1":
+        # Setuptools adds -g by default. Keep generated Cython objects small
+        # enough to restore on the accelerator runner before a cold build.
+        for extension in extensions:
+            extension.extra_compile_args.append("-g0")
+    return extensions
+
+
+def build_host_extensions(extensions, output, build_temp, jobs):
+    from setuptools import Distribution
+
+    distribution = Distribution(
+        {"name": "torch-fl-host-probe", "ext_modules": extensions}
+    )
+    command = distribution.get_command_obj("build_ext")
+    command.build_lib = str(output)
+    command.build_temp = str(build_temp / "objects")
+    command.parallel = jobs
+    command.ensure_finalized()
+
+    if headers := os.environ.get("_TORCH_FL_NATIVE_HOST_CPYTHON_HEADERS"):
+        from setuptools._distutils.sysconfig import get_python_inc
+
+        # The CPU producer and the wheel builder use different Python prefixes.
+        # Name the identical header tree relative to the compilation directory.
+        staged = build_temp / "python-headers"
+        shutil.copytree(headers, staged, dirs_exist_ok=True)
+        python_includes = {
+            Path(get_python_inc()).resolve(),
+            Path(get_python_inc(plat_specific=True)).resolve(),
+        }
+        venv_include = Path(sys.exec_prefix, "include").resolve()
+        includes = []
+        for directory in command.include_dirs:
+            path = Path(directory).resolve()
+            if path in python_includes:
+                directory = os.path.relpath(staged)
+            elif path == venv_include and (
+                not path.is_dir() or not any(path.iterdir())
+            ):
+                continue
+            if directory not in includes:
+                includes.append(directory)
+        command.include_dirs = includes
+
+    command.run()
+    return command
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
@@ -863,7 +1061,6 @@ def main():
     import torch_fl  # noqa: F401
     import torch
     import triton
-    from setuptools import Distribution, Extension
 
     output = args.output.resolve()
     source_root = args.source_root.resolve()
@@ -875,7 +1072,6 @@ def main():
     source_dir.mkdir(parents=True, exist_ok=True)
     package.mkdir(parents=True, exist_ok=True)
     (package / "__init__.py").write_text("")
-    root = Path(__file__).resolve().parent
     from torch_fl import _build_config
     from torch_fl.native_host.backend import (
         WHEEL_PACKAGE,
@@ -939,140 +1135,10 @@ def main():
         }
     if not args.launcher_only:
         backend.initialize_runtime()
-        import flag_gems
-        from torch_fl import _build_config
-        from torch_fl.native_host import source_variants
-        from torch_fl.native_host.vendor_cohort import source_policy_for_build
-        from Cython.Build import cythonize
-        from Cython.Compiler import Options
-
-        if _build_config.ACCELERATOR == "kunlunxin":
-            from flag_gems.runtime.backend import SpecOpRegistrar
-
-            # Build-time device discovery can leave the public attributes
-            # pointing at generic providers. Stage the vendor's own selection.
-            SpecOpRegistrar(registry=vars(flag_gems), vendor="kunlunxin").apply()
-
-        # Version-gated FlagGems branches may name APIs absent from this Torch
-        # wheel. Preserve Python's NameError only if that branch is executed.
-        Options.error_on_unknown_names = False
-
-        if args.functions is None:
-            args.functions = sorted(
-                {
-                    function.__name__
-                    for _, function, *_ in flag_gems._FULL_CONFIG
-                    if isinstance(function, types.FunctionType)
-                    and hasattr(flag_gems, function.__name__)
-                }
-            )
-        if _build_config.ACCELERATOR == "nvidia":
-            # The rank-three loss providers back generated ATen out adapters.
-            # FlagGems exports them without including them in _FULL_CONFIG.
-            args.functions = sorted(
-                set(args.functions) | {"nll_loss_nd_forward", "nll_loss_nd_backward"}
-            )
-        functions = [getattr(flag_gems, name) for name in args.functions]
-        registry_functions = [
-            function
-            for _, function, *_ in flag_gems._FULL_CONFIG
-            if isinstance(function, types.FunctionType)
-        ]
-        policy = source_policy_for_build(_build_config, source_root)
-        bytecode = source_variants.build_bytecode(policy, package)
-        alternatives = source_variants.load(policy, package=package, bytecode=bytecode)
-        if policy is not None:
-            manifest["source_variants"] = policy
-        if bytecode:
-            manifest["source_variant_bytecode"] = bytecode
-        modules = collect_modules(
-            functions + registry_functions + list(alternatives.values())
+        python_hosts = stage_python_hosts(
+            source_root, source_dir, package, namespace, manifest, args.functions
         )
-        for family, name, key in (
-            ("pad", "flag_gems.ops.pad", "padding_ranks"),
-            ("index_copy", "flag_gems.ops.index_copy_", "index_copy_ranks"),
-        ):
-            if name in modules:
-                generated, manifest[key] = stage_rank_modules(
-                    modules[name], namespace, package, family
-                )
-                modules.update(generated)
-        cython_extensions = []
-        runtime = source_dir / "runtime.pyx"
-        write_changed(
-            runtime,
-            (root / "runtime.py")
-            .read_text()
-            .replace(
-                "from fg_aot import _launcher", f"from {namespace} import _launcher"
-            ),
-        )
-        cython_extensions.append(Extension(namespace + ".runtime", [str(runtime)]))
-        for name, module in sorted(modules.items()):
-            code, record = source_module(module, namespace, modules)
-            generated = source_dir / (module_name(name) + ".pyx")
-            write_changed(generated, code)
-            manifest["modules"][name] = record
-            cython_extensions.append(
-                Extension(namespace + "." + generated.stem, [str(generated)])
-            )
-            for attribute, value in vars(module).items():
-                if not isinstance(value, types.FunctionType) or not value.__closure__:
-                    continue
-                identity = function_identity(value)
-                if identity in manifest["closures"]:
-                    continue
-                closure_name = module_name(identity)
-                closure = source_dir / (closure_name + ".pyx")
-                write_changed(closure, closure_source(value, name, attribute))
-                manifest["closures"][identity] = {
-                    "module": closure_name,
-                    "provider": name,
-                    "attribute": attribute,
-                }
-                cython_extensions.append(
-                    Extension(namespace + "." + closure_name, [str(closure)])
-                )
-        # torch-fl adapters can export closures under a public FlagGems name;
-        # their private __name__ is not an attribute of their defining module.
-        for public_name, function in zip(args.functions, functions):
-            if not isinstance(function, types.FunctionType) or not function.__closure__:
-                continue
-            identity = function_identity(function)
-            if identity in manifest["closures"]:
-                continue
-            closure_name = module_name(identity)
-            closure = source_dir / (closure_name + ".pyx")
-            write_changed(closure, closure_source(function, "flag_gems", public_name))
-            manifest["closures"][identity] = {
-                "module": closure_name,
-                "provider": "flag_gems",
-                "attribute": public_name,
-            }
-            cython_extensions.append(
-                Extension(namespace + "." + closure_name, [str(closure)])
-            )
-        manifest["ops"] = {
-            name: [fn.__module__, fn.__name__]
-            for name, fn in zip(args.functions, functions)
-        }
-        # Publish every registered host already covered by this source closure.
-        # Selecting seed operators must not leave helper/factory siblings in Python.
-        for _, function, *_ in flag_gems._FULL_CONFIG:
-            if not isinstance(function, types.FunctionType):
-                continue
-            name = function.__name__
-            resolved = getattr(flag_gems, name, function)
-            record = manifest["modules"].get(resolved.__module__)
-            if record and resolved.__name__ in record["functions"]:
-                manifest["ops"][name] = [resolved.__module__, resolved.__name__]
-        extensions.extend(
-            cythonize(
-                cython_extensions,
-                compiler_directives={"language_level": 3, "annotation_typing": False},
-                nthreads=args.jobs,
-            )
-        )
+        extensions.extend(translate_python_hosts(python_hosts, args.jobs))
     (package / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     license_dir = package / "licenses"
     license_dir.mkdir(exist_ok=True)
@@ -1096,15 +1162,7 @@ def main():
             )
         )
         return
-    distribution = Distribution(
-        {"name": "torch-fl-host-probe", "ext_modules": extensions}
-    )
-    command = distribution.get_command_obj("build_ext")
-    command.build_lib = str(output)
-    command.build_temp = str(build_temp / "objects")
-    command.parallel = args.jobs
-    command.ensure_finalized()
-    command.run()
+    command = build_host_extensions(extensions, output, build_temp, args.jobs)
     if namespace != WHEEL_PACKAGE:
         stage_native_sources(backend, native_dir, package / "csrc")
     elif output != source_root:

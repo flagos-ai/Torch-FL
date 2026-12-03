@@ -134,6 +134,8 @@ def test_thead_tests_start_after_the_default_native_host_install():
     assert (
         order["setup"]
         < order["Check T-Head runner devices"]
+        < order["thead-native-host-seed"]
+        < order["thead-native-host-download"]
         < order["build"]
         < order["validate"]
         < order["install"]

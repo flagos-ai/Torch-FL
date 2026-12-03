@@ -1,0 +1,58 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+name: Prepare the T-Head Native Host compiler cache
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  prepare:
+    name: Precompile the T-Head CPython hosts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Find a previous main compiler snapshot
+        id: previous-cache
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: timeout 10s python3 -I .github/scripts/ci/find_thead_cache_seed.py --native-host --compiler-only
+
+      - name: Restore the previous main compiler snapshot
+        if: steps.previous-cache.outputs.compiler_run != ''
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: ${{ steps.previous-cache.outputs.compiler_name }}
+          run-id: ${{ steps.previous-cache.outputs.compiler_run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/thead-native-host/previous
+
+      - name: Precompile with the verified GCC and CPython headers
+        run: bash .github/scripts/prepare_thead_cpu_cache.sh
+
+      - name: Publish the verified Native Host compiler snapshot
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 2
+        with:
+          name: >-
+            ${{ github.event_name == 'pull_request' &&
+                format('thead-native-host-cpu-cache-v3-{0}', github.sha) ||
+                'thead-native-host-cpu-cache-v3' }}
+          path: ${{ runner.temp }}/thead-native-host/ready/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7

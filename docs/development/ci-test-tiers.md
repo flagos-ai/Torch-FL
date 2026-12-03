@@ -63,7 +63,15 @@ starts the native build after the FlagGems Python override group, alongside
 ordinary wheel tests. FlagGems sharding then uses up to eight verified devices.
 
 T-Head checks its device nodes, builds one Native Host wheel and installs it
-before any test group starts. The startup groups retain the full topology.
+before any test group starts. A hosted CPU job starts compiling the generated
+CPython sources once a main push or ready PR resolves its revision. It uses
+verified GCC binaries and reconstructed CPython headers. The wheel build can
+restore a matching compiler snapshot from the same PR run or trusted main CI.
+The optional transfer has a two-minute limit, and the wheel builds locally if
+the snapshot is missing or fails verification. Step durations and
+`native-host-cache.json` record transfer, verification and compilation timing.
+
+The startup groups retain the full topology.
 When the PPU runtime confirms separate PCI addresses, one device runs the
 profiler and the remaining devices run the other groups. A main push or ready
 PR starts a hosted job to precompile the profiler matmul variants in parallel

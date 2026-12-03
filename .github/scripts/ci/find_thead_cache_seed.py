@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Select a T-Head profiler snapshot from the current PR run or main CI."""
+"""Select verified T-Head compiler snapshots from the current PR run or main CI."""
 
 import argparse
 import json
@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 
 ARTIFACT = "thead-profiler-main-cache-v2"
 CPU_ARTIFACT = "thead-profiler-cpu-cache-v1"
+NATIVE_HOST_ARTIFACT = "thead-native-host-cpu-cache-v3"
 
 
 def trusted_main_runs(get, repository):
@@ -57,10 +58,10 @@ def latest_seed(get, trusted, repository, current_run, name, *, allow_current=Fa
     return latest["workflow_run"]["id"]
 
 
-def current_pr_compiler(get, repository, run_id, merge_sha, head_sha):
+def current_pr_compiler(get, repository, run_id, cpu_artifact, merge_sha, head_sha):
     if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (merge_sha, head_sha)):
         return None
-    name = f"{CPU_ARTIFACT}-{merge_sha}"
+    name = f"{cpu_artifact}-{merge_sha}"
     result = get(f"actions/runs/{run_id}/artifacts?name={name}&per_page=20")
     for artifact in result["artifacts"]:
         run = artifact.get("workflow_run") or {}
@@ -93,15 +94,20 @@ def repo_api(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler-only", action="store_true")
+    parser.add_argument("--native-host", action="store_true")
     args = parser.parse_args()
     try:
         repository = int(os.environ["GITHUB_REPOSITORY_ID"])
         current_run = int(os.environ["GITHUB_RUN_ID"])
     except (OSError, ValueError, KeyError, TypeError) as error:
-        print(f"::warning::Could not look up the T-Head profiler cache ({error}).")
+        print(f"::warning::Could not look up a T-Head cache ({error}).")
         return
-    names = [("compiler", CPU_ARTIFACT)]
-    if not args.compiler_only and os.environ.get("GITHUB_RUN_ATTEMPT") == "1":
+    cpu_artifact = NATIVE_HOST_ARTIFACT if args.native_host else CPU_ARTIFACT
+    names = [("compiler", cpu_artifact)]
+    if (
+        not (args.native_host or args.compiler_only)
+        and os.environ.get("GITHUB_RUN_ATTEMPT") == "1"
+    ):
         names.append(("restore", ARTIFACT))
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
         if not args.compiler_only:
@@ -110,6 +116,7 @@ def main():
                     repo_api,
                     repository,
                     current_run,
+                    cpu_artifact,
                     os.environ.get("PR_MERGE_SHA", ""),
                     os.environ.get("PR_HEAD_SHA", ""),
                 )
@@ -121,13 +128,13 @@ def main():
                         f"compiler_run={current_run}\ncompiler_name={candidate}\n"
                     )
                     output.flush()
-                    names.remove(("compiler", CPU_ARTIFACT))
+                    names.remove(("compiler", cpu_artifact))
         if not names:
             return
         try:
             trusted = trusted_main_runs(repo_api, repository)
         except (OSError, ValueError, KeyError, TypeError) as error:
-            print(f"::warning::Could not look up main profiler caches ({error}).")
+            print(f"::warning::Could not look up T-Head caches from main ({error}).")
             return
         if not trusted:
             return

@@ -232,8 +232,41 @@ jobs:
         if: needs.configuration.outputs.integration_build_tools != ''
         run: ${{ needs.configuration.outputs.integration_build_tools }}
 
+      - name: Find a ready T-Head Native Host compiler snapshot
+        id: thead-native-host-seed
+        if: >-
+          ${{ inputs.platform == 'thead' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1' &&
+              (inputs.checkout_repository || github.repository) == github.repository &&
+              (inputs.checkout_ref || github.sha) == github.sha }}
+        timeout-minutes: 1
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAIN_PRODUCER: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          PR_MERGE_SHA: ${{ github.event_name == 'pull_request' && github.sha || '' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+        run: timeout 10s python -I .github/scripts/ci/find_thead_cache_seed.py --native-host
+
+      - name: Receive the T-Head Native Host compiler snapshot
+        id: thead-native-host-download
+        if: steps.thead-native-host-seed.outputs.compiler_run != ''
+        uses: actions/download-artifact@v4
+        timeout-minutes: 2
+        continue-on-error: true
+        with:
+          name: ${{ steps.thead-native-host-seed.outputs.compiler_name }}
+          run-id: ${{ steps.thead-native-host-seed.outputs.compiler_run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/thead-native-host-cache
+
       - name: Build wheel
         id: build
+        env:
+          TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
+          TORCH_FL_NATIVE_HOST_CACHE_DIR: >-
+            ${{ steps.thead-native-host-download.outcome == 'success' &&
+                format('{0}/thead-native-host-cache', runner.temp) || '' }}
+          TORCH_FL_NATIVE_HOST_CACHE_SOURCE: ${{ steps.thead-native-host-seed.outputs.compiler_run == github.run_id && 'run-cpu' || 'main-cpu' }}
         run: |
           if [[ "$FLAGCICD_NATIVE_HOST_DEFAULT" == 1 ]]; then
             bash .github/scripts/build_native_hosts_ci.sh --build-default
@@ -346,7 +379,7 @@ jobs:
           MAIN_PRODUCER: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           PR_MERGE_SHA: ${{ github.event_name == 'pull_request' && github.sha || '' }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
-        run: timeout 16s python -I .github/scripts/ci/find_thead_profiler_seed.py
+        run: timeout 16s python -I .github/scripts/ci/find_thead_cache_seed.py
 
       - name: Restore T-Head profiler cache
         if: steps.thead-profiler-cache.outputs.restore_run != '' || steps.thead-profiler-seed.outputs.restore_run != ''
