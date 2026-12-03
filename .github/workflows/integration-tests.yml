@@ -307,6 +307,17 @@ jobs:
           fi
           python .github/scripts/run_integration_tests.py
 
+      - name: Record Kunlunxin kernel faults
+        if: ${{ !cancelled() && inputs.platform == 'kunlunxin' && steps.integration-tests.outcome == 'failure' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        run: |
+          # XPU context teardown can log the fault just after the test exits.
+          sleep 2
+          python .github/scripts/record_hardware_identity.py --platform kunlunxin \
+            --xpu-errors-since "$FLAGCICD_REPORT_DIR/hardware-kunlunxin.json" \
+            --output "$FLAGCICD_REPORT_DIR/xpu-kernel-errors.json"
+
       # Preserve failed sessions too; reporting never changes the test verdict.
       - name: Merge pytest reports
         id: merge-report

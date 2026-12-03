@@ -747,6 +747,35 @@ def test_a_manifest_that_leaves_a_platform_with_no_steps_is_refused():
         )
 
 
+def test_kunlunxin_group_timeout_preserves_group_selection():
+    config = platform_config("kunlunxin")
+    base = {k: v for k, v in config.items() if k != "integration_group_timeouts"}
+    for profile in composer.SUPPORTED_PROFILES:
+        original = composer.compose(
+            manifest(), base, "kunlunxin", platform_names(), profile
+        )
+        changed = composer.compose(
+            manifest(), config, "kunlunxin", platform_names(), profile
+        )
+        group = next(
+            step
+            for step in original
+            if step["manifest_id"] == "portable_top_level_contracts"
+        )
+        group["environment"] = {"FLAGCICD_CASE_TIMEOUT": "300"}
+        assert changed == original
+
+
+@pytest.mark.parametrize(
+    "group_timeouts", [{"unknown": 300}, {"portable_top_level_contracts": 0}]
+)
+def test_group_timeout_rejects_unknown_groups_and_invalid_deadlines(group_timeouts):
+    config = platform_config("kunlunxin")
+    config["integration_group_timeouts"] = group_timeouts
+    with pytest.raises(composer.ManifestError):
+        composer.compose(manifest(), config, "kunlunxin", platform_names())
+
+
 def test_the_composer_json_cli_composes_the_same_groups(tmp_path, capsys):
     """Keep the standalone JSON inspection CLI consistent with compose()."""
     manifest_json = tmp_path / "manifest.json"
