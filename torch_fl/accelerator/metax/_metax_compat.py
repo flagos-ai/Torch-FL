@@ -333,8 +333,12 @@ class _MetaxStreamShim:
 
     @property
     def device_type(self):
-        # DeviceType::CUDA; only reachable when there is a real CUDA stream.
-        return 1 if self._real is None else self._real.device_type
+        # DeviceType::CUDA. The underlying object is a MetaX (CUDA-ABI) stream
+        # whose own device_type is PrivateUse1; reporting that makes
+        # torch.cuda.graph's stream restore fail in _cuda_setStream, which
+        # requires DeviceType::CUDA. Callers of a torch.cuda.Stream shim expect
+        # a CUDA stream, and maca's runtime accepts its handles as one.
+        return 1
 
     def record_event(self, event=None):
         if self._real is None:
@@ -558,6 +562,28 @@ def patch_torch_cuda_for_metax():
     torch.cuda._exchange_device = _exchange_device
     torch.cuda._maybe_exchange_device = _exchange_device
 
+    # Track the stream selected through torch.cuda.set_stream. The flagos
+    # runtime has no setter of its own, so without this the raw-stream getter
+    # below keeps answering with the default stream while torch.cuda.graph has
+    # already made its capture stream current -- and every kernel is recorded
+    # outside the graph (an empty capture).
+    _selected_raw_stream = {"handle": None}
+    _prev_set_stream = torch.cuda.set_stream
+
+    def _metax_set_stream(stream):
+        handle = getattr(stream, "cuda_stream", None)
+        if isinstance(stream, _MetaxStreamShim):
+            # Restoring a shim: its stream_id is the flagos raw handle, which
+            # the vendor _cuda_setStream would read as a CUDA pool id. Only the
+            # flagos kernel route matters here, so record the handle and skip
+            # the vendor call.
+            _selected_raw_stream["handle"] = handle
+            return
+        _prev_set_stream(stream)
+        _selected_raw_stream["handle"] = handle
+
+    torch.cuda.set_stream = _metax_set_stream
+
     # triton reads torch._C._cuda_getCurrentRawStream(idx) -> raw handle.
     #
     # Ask the C++ runtime first and only fall back to the default stream when it
@@ -569,6 +595,11 @@ def patch_torch_cuda_for_metax():
     _orig_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
     def _current_raw_stream(idx=0):
+        # A stream selected through torch.cuda.set_stream wins: that is the
+        # capture stream inside torch.cuda.graph().
+        selected = _selected_raw_stream.get("handle")
+        if selected:
+            return selected
         # The optional MetaX shim can be installed before _C is loaded.
         native_stream = getattr(
             getattr(getattr(torch, "flagos", None), "_C", None),
@@ -797,7 +828,23 @@ def _patch_cuda_tensor_ops(metax_path):
 
     _orig_zero = torch.Tensor.zero_
 
+    def _is_fake(tensor):
+        """True for FakeTensor, whose storage does not exist.
+
+        Inductor calls ``zero_()`` / ``fill_()`` on such tensors while lowering
+        (``torch._inductor/ir.py: ir_node_to_tensor``); the stock kernels handle
+        them through meta dispatch, while the data-pointer shims below raise
+        "Cannot access data pointer of Tensor (e.g. FakeTensor, ...)".
+        """
+        try:
+            from torch._subclasses.fake_tensor import FakeTensor
+        except ImportError:
+            return False
+        return isinstance(tensor, FakeTensor)
+
     def _is_metax_device_tensor(tensor):
+        if tensor.is_meta or _is_fake(tensor):
+            return False
         return tensor.is_cuda or tensor.device.type in ("flagos", "privateuseone")
 
     def _metax_zero_(self):
