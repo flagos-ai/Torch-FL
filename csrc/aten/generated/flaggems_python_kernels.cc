@@ -4,6 +4,8 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <limits>
+#include <ATen/ops/movedim_native.h>
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 #include "native_host/backends/nvidia/linalg.h"
@@ -2623,6 +2625,31 @@ at::Tensor IsposinfKernelPython(const at::Tensor & self) {
 
 static TypedSourceSlot KthvalueFnSource("aten::kthvalue", "flag_gems.kthvalue", "271876a8e2512195685d4273eec341003bf9849cd01b06b470a13228e771bcf5", "{\"abi\": \"271876a8e2512195685d4273eec341003bf9849cd01b06b470a13228e771bcf5\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.kthvalue\", \"op\": \"aten::kthvalue\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor> KthvalueKernelPython(const at::Tensor & self, int64_t k, int64_t dim, bool keepdim) {
+  if (self.dim() && self.numel()) {
+    const auto axis = at::maybe_wrap_dim(dim, self.dim());
+    const auto width = self.size(axis);
+    constexpr int64_t topk_chunk = 1024;
+    constexpr int64_t triton_tile_limit = 1 << 20;
+    // The published topk grows its tile for large k and merges
+    // one candidate set per chunk. Use the tiled sort before either grows too large.
+    if (width >= 4096 && k > 0 && k <= width &&
+        (k > topk_chunk || (width - 1) / topk_chunk + 1 > triton_tile_limit / k)) {
+      TORCH_CHECK(!self.is_complex() && self.scalar_type() != at::kBool, "kthvalue is not implemented for ", self.scalar_type());
+      auto packed = at::native::movedim(self, axis, -1).contiguous();
+      if (packed.is_floating_point()) {
+        // The radix sorter orders bit patterns. Give every NaN a key after +inf.
+        const auto nan = at::full({}, std::numeric_limits<double>::quiet_NaN(), packed.options());
+        packed = at::where(packed.isnan(), nan, packed);
+      }
+      auto [values, indices] = at::sort(packed, std::optional<bool>{true}, -1, false);
+      const auto select_rank = [&](const at::Tensor& array) {
+        auto result = at::native::movedim(array.narrow(-1, k - 1, 1), -1, axis);
+        if (!keepdim) result = result.squeeze(axis);
+        return result.clone(at::MemoryFormat::Contiguous);
+      };
+      return {select_rank(values), select_rank(indices)};
+    }
+  }
   auto result = KthvalueFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems.kthvalue", {self, k, dim, keepdim}, 2); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(k), static_cast<const int64_t&>(dim), static_cast<const bool&>(keepdim));
   UnboxToFlagos(result[0]);
   UnboxToFlagos(result[1]);
