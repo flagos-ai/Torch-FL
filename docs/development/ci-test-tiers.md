@@ -40,7 +40,12 @@ version and options. An explicitly empty `TORCH_FL_CPU_TORCH_MIRROR_INDEX_URL`
 disables mirror selection; a failed primary install remains a failure.
 
 Platform jobs run in parallel. Within each job, groups run in manifest order
-by default. On Hygon, the native wheel build starts alongside the integration
+by default. Iluvatar builds a single Native Host wheel before testing. The lane
+preflights the wheel and its installed package, records the installed archive
+digest, and uses that package for every test group. The Native Host evidence
+group verifies the installed wheel against the same execution plan.
+
+On Hygon, the native wheel build starts alongside the integration
 environment check when the runner verifies eight distinct devices and the
 configured groups match the audited plan. Startup contracts that need the
 device topology keep full visibility. Ordinary regression groups run on

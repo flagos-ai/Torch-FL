@@ -528,7 +528,7 @@ def test_every_ci_wheel_build_checks_the_embedded_manifest():
             assert verify_at < install_at, path
 
 
-@pytest.fixture(params=["nvidia", "metax", "hygon", "ascend"])
+@pytest.fixture(params=["nvidia", "metax", "hygon", "ascend", "iluvatar"])
 def native_wheel(tmp_path, manifest, monkeypatch, request):
     backend = import_native_host("backend")
     driver_root = tmp_path / "compiler"
