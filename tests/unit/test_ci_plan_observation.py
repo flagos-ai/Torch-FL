@@ -303,7 +303,14 @@ def test_real_plan_cli_records_identity_and_supplies_the_matrix(tmp_path, labels
 def test_one_required_plan_supplies_the_matrix_and_execution():
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     assert "observe-plan" not in jobs
-    assert jobs["discover-platforms"]["needs"] == "resolve-checkout"
+    for job in (
+        "lint",
+        "agnostic-checks",
+        "codegen-checks",
+        "case-gap-issues",
+        "discover-platforms",
+    ):
+        assert jobs[job]["needs"] == "resolve-checkout"
     hardware = jobs["platform-pipeline"]
     assert set(hardware["needs"]) == {
         "resolve-checkout",

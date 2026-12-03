@@ -129,7 +129,7 @@ jobs:
   # matrix, so fork on-demand runs test the submitted PR rather than base main.
   agnostic-checks:
     name: Platform-agnostic checks
-    needs: [resolve-checkout, lint]
+    needs: resolve-checkout
     uses: ./.github/workflows/agnostic-checks.yml
     with:
       checkout_repository: ${{ needs.resolve-checkout.outputs.repository }}
@@ -137,7 +137,7 @@ jobs:
 
   codegen-checks:
     name: Codegen checks
-    needs: [resolve-checkout, lint]
+    needs: resolve-checkout
     uses: ./.github/workflows/codegen-checks.yml
     with:
       checkout_repository: ${{ needs.resolve-checkout.outputs.repository }}
