@@ -50,6 +50,11 @@ Protect `main` with the required GitHub Actions check **PR hardware parity**
 and an up-to-date merge revision. Push, nightly and diagnostic runs report
 **CI complete**.
 
+Automatic CI on a draft runs the hosted checks and produces the execution plan.
+Marking the PR ready for review starts the complete hardware matrix on the
+current merge revision. The **PR hardware parity** check belongs to that
+full run. Use `/ci run <platform>` for early hardware diagnostics on a draft.
+
 ## `/ci` comments
 
 Repository writers, maintainers and administrators can post a command on the
