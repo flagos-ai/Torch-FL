@@ -378,6 +378,19 @@ def test_merger_cli_writes_the_report_path_used_by_the_workflow(tmp_path):
     assert retry["with"]["name"] == upload["with"]["name"]
     assert retry["with"]["path"] == upload["with"]["path"]
     assert retry["with"]["if-no-files-found"] == upload["with"]["if-no-files-found"]
+    assert retry["with"]["overwrite"] is True
+    native_upload = steps["retain-native-host-evidence"]
+    native_retry = steps["Retry Native Host evidence upload"]
+    assert native_upload["continue-on-error"] is True
+    assert (
+        "steps.retain-native-host-evidence.outcome == 'failure'" in native_retry["if"]
+    )
+    assert "continue-on-error" not in native_retry
+    assert native_retry["with"] == {**native_upload["with"], "overwrite": True}
+    order = tuple(steps)
+    report_posts = order.index("Upload Python coverage to FlagCICD")
+    assert report_posts < order.index("Retry pytest report upload")
+    assert report_posts < order.index("Retry Native Host evidence upload")
     artifact_paths = upload["with"]["path"].splitlines()
     assert any(
         container_path(path) == output
