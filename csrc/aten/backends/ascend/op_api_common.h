@@ -8,6 +8,10 @@
 #include "runtime/accelerator/ascend/acl_stream.h"
 #include "runtime/allocator/caching_device_allocator.h"
 
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_HAVE_MSPTI)
+#include "profiler/device_tracer.h"
+#endif
+
 #include <ATen/ATen.h>
 #include <dlfcn.h>
 #include <flagos_env.h>
@@ -555,7 +559,14 @@ void ExecAscendCached(const char* api_name, const char* ws_name,
   };
 #if defined(FLAGOS_NATIVE_HOSTS)
   if constexpr (OwnsBuild || std::is_empty_v<std::decay_t<BuildFn>>) {
+    // MSPTI's external correlation stack belongs to the calling thread.
+#if defined(FLAGOS_HAVE_MSPTI)
+    const bool tracing = c10::flagos::profiler::IsCannDeviceTracing();
+#else
+    constexpr bool tracing = false;
+#endif
     if (acl_stream && AscendEagerQueueEnabled() &&
+        !tracing &&
         acl_stream == GetDefaultAclStreamForDevice(device_index) &&
         c10::flagos::CachingDeviceAllocator::is_enabled() &&
         !at::globalContext().deterministicAlgorithms()) {
