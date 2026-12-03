@@ -9,10 +9,13 @@
 #include <ATen/WrapDimUtils.h>
 #include <ATen/ops/empty.h>
 #include <c10/core/DeviceGuard.h>
+#include <c10/util/llvmMathExtras.h>
+#include <cub/device/device_reduce.cuh>
 #include <cub/device/device_segmented_reduce.cuh>
 #include <cuda_runtime.h>
 #include <flagos.h>
 #include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/discard_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
 #include <thrust/iterator/zip_iterator.h>
 #include <thrust/tuple.h>
@@ -92,6 +95,29 @@ struct SegmentOffset {
   }
 };
 
+struct PackedKey {
+  int length;
+  int power_of_two_shift;
+
+  __host__ __device__ int operator()(int offset) const {
+    return power_of_two_shift >= 0 ? offset >> power_of_two_shift : offset / length;
+  }
+
+  __host__ __device__ int Column(int offset) const {
+    return power_of_two_shift >= 0 ? offset & (length - 1) : offset % length;
+  }
+};
+
+template <typename Scalar>
+struct ReadPackedCandidate {
+  const Scalar* input;
+  PackedKey key;
+
+  __host__ __device__ Candidate<Scalar> operator()(int offset) const {
+    return {input[offset], key.Column(offset)};
+  }
+};
+
 void CheckCuda(cudaError_t status) {
   TORCH_CHECK(status == cudaSuccess, "NVIDIA CUB max.dim failed: ", cudaGetErrorString(status));
 }
@@ -126,6 +152,34 @@ void SegmentedMax(const at::Tensor& input, const at::Tensor& values, const at::T
 }
 
 template <typename Scalar>
+void ReducePackedByKey(const at::Tensor& packed, const at::Tensor& values,
+                       const at::Tensor& indices, const at::Tensor& num_runs,
+                       int64_t output_begin, int64_t length, cudaStream_t stream) {
+  // The packing buffer is capped below INT_MAX elements, so both iterator
+  // arithmetic and CUB's item count can stay 32-bit on every toolkit.
+  const auto size = static_cast<int>(packed.numel());
+  const auto shift = (length & (length - 1)) == 0 ? static_cast<int>(c10::llvm::Log2_64(length)) : -1;
+  const PackedKey key{static_cast<int>(length), shift};
+  const auto offsets = thrust::counting_iterator<int>(0);
+  const auto keys = thrust::make_transform_iterator(offsets, key);
+  const auto candidates = thrust::make_transform_iterator(
+      offsets, ReadPackedCandidate<Scalar>{packed.const_data_ptr<Scalar>(), key});
+  const auto outputs = thrust::make_zip_iterator(
+      thrust::make_tuple(values.data_ptr<Scalar>() + output_begin,
+                         indices.data_ptr<int64_t>() + output_begin));
+  size_t scratch_bytes = 0;
+  auto* count = num_runs.data_ptr<int>();
+  CheckCuda(cub::DeviceReduce::ReduceByKey(
+      nullptr, scratch_bytes, keys, thrust::make_discard_iterator(), candidates,
+      outputs, count, SelectMax<Scalar>{}, size, stream));
+  auto scratch = at::empty({static_cast<int64_t>(std::max(size_t{1}, scratch_bytes))},
+                           packed.options().dtype(at::kByte));
+  CheckCuda(cub::DeviceReduce::ReduceByKey(
+      scratch.data_ptr(), scratch_bytes, keys, thrust::make_discard_iterator(), candidates,
+      outputs, count, SelectMax<Scalar>{}, size, stream));
+}
+
+template <typename Scalar>
 void PackedSegmentedMax(const at::Tensor& input, const at::Tensor& values,
                         const at::Tensor& indices, const ReductionLayout& layout,
                         int64_t max_rows, cudaStream_t stream) {
@@ -138,9 +192,7 @@ void PackedSegmentedMax(const at::Tensor& input, const at::Tensor& values,
   // Keep the scratch allocation bounded even for a sparse head whose full
   // transposed input would take several GiB. Reuse it on the current stream.
   const auto scratch = at::empty({batches * columns * length}, input.options());
-  ReductionLayout packed_layout{};
-  packed_layout.length = length;
-  packed_layout.contiguous_rows = true;
+  const auto num_runs = at::empty({}, input.options().dtype(at::kInt));
   for (int64_t batch = 0; batch < outer; batch += batches) {
     const auto batch_count = std::min(batches, outer - batch);
     for (int64_t column = 0; column < inner; column += columns) {
@@ -149,8 +201,8 @@ void PackedSegmentedMax(const at::Tensor& input, const at::Tensor& values,
       auto packed = scratch.narrow(0, 0, batch_count * count * length).view({batch_count, count, length});
       packed.copy_(tile);
       // When there are several batches in a tile, it spans the full inner axis.
-      SegmentedMax<Scalar>(packed, values, indices, packed_layout, batch_count * count,
-                           batch * inner + column, stream);
+      ReducePackedByKey<Scalar>(packed, values, indices, num_runs, batch * inner + column,
+                                length, stream);
     }
   }
 }
