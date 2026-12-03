@@ -4,6 +4,7 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <ATen/ops/empty.h>
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 #include "native_host/backends/nvidia/linalg.h"
@@ -2581,7 +2582,37 @@ at::Tensor IsinTensorScalarKernelPython(const at::Tensor & elements, const at::S
 
 static TypedSourceSlot IsinTensorTensorFnSource("aten::isin.Tensor_Tensor", "flag_gems.isin", "de3ca6349232c23ef39a3a2c3f867d9b6c53cc01397b5cec0681b27090008b9f", "{\"abi\": \"de3ca6349232c23ef39a3a2c3f867d9b6c53cc01397b5cec0681b27090008b9f\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"assume_unique\", \"type\": \"bool\"}, {\"keyword\": \"invert\", \"type\": \"bool\"}], \"host\": \"flag_gems.isin\", \"op\": \"aten::isin.Tensor_Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor IsinTensorTensorKernelPython(const at::Tensor & elements, const at::Tensor & test_elements, bool assume_unique, bool invert) {
-  auto result = IsinTensorTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.isin", {elements, test_elements}, {PyKwarg{"assume_unique", assume_unique}, PyKwarg{"invert", invert}}); }, static_cast<const at::Tensor&>(elements), static_cast<const at::Tensor&>(test_elements), static_cast<const bool&>(assume_unique), static_cast<const bool&>(invert));
+  at::Tensor padded_tests;
+#if !defined(USE_ASCEND)
+  // The 5.4.0 comparison clears earlier matches on masked lanes.
+  // Fill the final tile with existing members to preserve both invert modes.
+  const auto rows = elements.numel();
+  const auto columns = test_elements.numel();
+#if defined(USE_KUNLUNXIN)
+  constexpr int64_t comparison_limit = 2048;
+  constexpr int64_t tile_columns = 256;
+#elif defined(USE_DCU)
+  constexpr int64_t comparison_limit = 12288;
+  const int64_t tile_columns = rows <= 3072 ? 256 : 128;
+#else
+  constexpr int64_t comparison_limit = 12288;
+  const int64_t tile_columns = rows <= 3072 || (rows > 6144 && rows <= 9216)
+      ? 256 : 128;
+#endif
+  const auto remainder = columns % tile_columns;
+  if (rows > 0 && rows <= comparison_limit && columns > tile_columns &&
+      columns <= comparison_limit && remainder && elements.is_privateuseone() &&
+      elements.device() == test_elements.device() &&
+      elements.layout() == at::kStrided && test_elements.layout() == at::kStrided) {
+    const auto flat = test_elements.contiguous().view({columns});
+    const auto padding = tile_columns - remainder;
+    padded_tests = at::empty({columns + padding}, test_elements.options());
+    padded_tests.as_strided({columns}, {1}).copy_(flat);
+    padded_tests.as_strided({padding}, {1}, columns).copy_(flat.as_strided({padding}, {1}));
+  }
+#endif
+  const auto& comparison_tests = padded_tests.defined() ? padded_tests : test_elements;
+  auto result = IsinTensorTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.isin", {elements, comparison_tests}, {PyKwarg{"assume_unique", assume_unique}, PyKwarg{"invert", invert}}); }, static_cast<const at::Tensor&>(elements), static_cast<const at::Tensor&>(comparison_tests), static_cast<const bool&>(assume_unique), static_cast<const bool&>(invert));
   UnboxToFlagos(result);
   return result;
 }

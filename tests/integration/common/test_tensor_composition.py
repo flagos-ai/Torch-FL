@@ -28,6 +28,37 @@ def test_nonzero_resolves_grid_for_expanded_mask():
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("invert", [False, True], ids=["contains", "excludes"])
+@pytest.mark.parametrize(
+    "count,key_count,step,dtype,assume_unique",
+    [
+        (9000, 1000, 9, torch.int64, False),
+        (1024, 257, 3, torch.float32, True),
+        (9000, 257, 3, torch.int64, True),
+    ],
+    ids=["reported-shape", "small-comparison-tile", "vendor-tile-width"],
+)
+def test_isin_keeps_matches_from_earlier_tiles(
+    count, key_count, step, dtype, assume_unique, invert
+):
+    elements = torch.arange(count, dtype=dtype)
+    device = elements.to("flagos:0")
+    keys = slice(None, key_count * step, step)
+    expected = torch.isin(
+        elements, elements[keys], assume_unique=assume_unique, invert=invert
+    )
+    actual = torch.isin(
+        device,
+        device.as_strided((key_count,), (step,)),
+        assume_unique=assume_unique,
+        invert=invert,
+    )
+    assert actual.device == device.device
+    assert actual.dtype == torch.bool
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize(
     "dtype", [torch.float32, torch.bfloat16, torch.int32, torch.int64]
 )
