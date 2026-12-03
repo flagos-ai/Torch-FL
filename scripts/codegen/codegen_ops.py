@@ -1730,6 +1730,7 @@ def gen_flaggems_python_kernel(
         device_expr = device_name if device_name else "::std::nullopt"
         pos_init = "{" + ", ".join(pos_names) + "}"
         infer = ""
+        result_expr = "result"
         # arange: gems defaults dtype=None to int64 unconditionally, but aten
         # infers float when ANY of start/end/step is floating. Left alone, gems
         # returns silently-wrong integer values for arange(0.,3.,.5). Replicate
@@ -1756,6 +1757,21 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        elif op in {"rand", "zeros"}:
+            infer = (
+                "  // Fill both components with the published real-valued factory.\n"
+                "  const bool complex = dtype == at::kComplexFloat || dtype == at::kComplexDouble;\n"
+                "  std::vector<int64_t> component_size;\n"
+                "  if (complex) {\n"
+                "    component_size = size.vec();\n"
+                "    component_size.push_back(2);\n"
+                "    size = component_size;\n"
+                "    dtype = c10::toRealValueType(*dtype);\n"
+                "  }\n"
+            )
+            result_expr = (
+                "complex ? at::native::flagos::view_as_complex(result) : result"
+            )
         call = (
             f'CallPythonOp_Factory("{gems_func}", '
             f"{pos_init}, {dtype_expr}, {device_expr})"
@@ -1781,7 +1797,7 @@ def gen_flaggems_python_kernel(
             f"{infer}"
             f"  auto result = {call};\n"
             f"  UnboxToFlagos(result);\n"
-            f"  return result;"
+            f"  return {result_expr};"
         )
         return finish(body)
 
@@ -2647,6 +2663,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("silu", "functional_pure", set()),
         ("sqrt", "functional_pure", set()),
         ("full", "factory", {"size", "fill_value"}),
+        ("rand", "factory", {"size"}),
+        ("zeros", "factory", {"size"}),
         ("index_copy_", "inplace", set()),
         ("nll_loss_backward", "functional_pure", set()),
         ("_log_softmax_backward_data", "functional_pure", {"input_dtype"}),
@@ -2700,6 +2718,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "silu": "silu",
                 "sqrt": "sqrt",
                 "full": "full",
+                "rand": "rand",
+                "zeros": "zeros",
                 "index_copy_": "index_copy_",
                 "nll_loss_backward": "nll_loss_backward",
                 "_log_softmax_backward_data": "log_softmax_backward",

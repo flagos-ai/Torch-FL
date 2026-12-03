@@ -3935,9 +3935,18 @@ at::Tensor & Rad2degInplaceKernelPython(at::Tensor & self) {
 
 static TypedSourceSlot RandFnSource("aten::rand", "flag_gems.rand", "c50d719248de8051212092c38d8da9fa54f1ee4cc7bec36c8d2dda936048c8fe", "{\"abi\": \"c50d719248de8051212092c38d8da9fa54f1ee4cc7bec36c8d2dda936048c8fe\", \"arguments\": [{\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.rand\", \"op\": \"aten::rand\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor RandKernelPython(at::IntArrayRef size, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory) {
+  // Fill both components with the published real-valued factory.
+  const bool complex = dtype == at::kComplexFloat || dtype == at::kComplexDouble;
+  std::vector<int64_t> component_size;
+  if (complex) {
+    component_size = size.vec();
+    component_size.push_back(2);
+    size = component_size;
+    dtype = c10::toRealValueType(*dtype);
+  }
   auto result = ([&]() { if (!RandFnSource.Available()) return CallPythonOp_Factory("flag_gems.rand", {size}, dtype, device); const auto _native_target = TypedSourceFactoryDevice(device); return RandFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Factory("flag_gems.rand", {size}, dtype, device); }, static_cast<const at::IntArrayRef&>(size), static_cast<const std::optional<at::ScalarType>&>(dtype), static_cast<const c10::Device&>(_native_target), static_cast<const at::Layout&>(at::kStrided), static_cast<const std::nullopt_t&>(std::nullopt)); }());
   UnboxToFlagos(result);
-  return result;
+  return complex ? at::native::flagos::view_as_complex(result) : result;
 }
 
 static TypedSourceSlot RandLikeFnSource("aten::rand_like", "flag_gems.rand_like", "73f81aa5461aea63852809524dfedd0c4f7eba22c2e8e8e26f3de3d83287b7df", "{\"abi\": \"73f81aa5461aea63852809524dfedd0c4f7eba22c2e8e8e26f3de3d83287b7df\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}, {\"keyword\": \"memory_format\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.rand_like\", \"op\": \"aten::rand_like\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
@@ -5277,9 +5286,18 @@ at::Tensor & ZeroInplaceKernelPython(at::Tensor & self) {
 
 static TypedSourceSlot ZerosFnSource("aten::zeros", "flag_gems.zeros", "17ad9a8e1a7bb68f2b1fe9e30d03d06d5bbc37fcf9618d17b6ba89a85b34ee81", "{\"abi\": \"17ad9a8e1a7bb68f2b1fe9e30d03d06d5bbc37fcf9618d17b6ba89a85b34ee81\", \"arguments\": [{\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.zeros\", \"op\": \"aten::zeros\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ZerosKernelPython(at::IntArrayRef size, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory) {
+  // Fill both components with the published real-valued factory.
+  const bool complex = dtype == at::kComplexFloat || dtype == at::kComplexDouble;
+  std::vector<int64_t> component_size;
+  if (complex) {
+    component_size = size.vec();
+    component_size.push_back(2);
+    size = component_size;
+    dtype = c10::toRealValueType(*dtype);
+  }
   auto result = ([&]() { if (!ZerosFnSource.Available()) return CallPythonOp_Factory("flag_gems.zeros", {size}, dtype, device); const auto _native_target = TypedSourceFactoryDevice(device); return ZerosFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Factory("flag_gems.zeros", {size}, dtype, device); }, static_cast<const at::IntArrayRef&>(size), static_cast<const std::optional<at::ScalarType>&>(dtype), static_cast<const c10::Device&>(_native_target), static_cast<const at::Layout&>(at::kStrided), static_cast<const std::nullopt_t&>(std::nullopt)); }());
   UnboxToFlagos(result);
-  return result;
+  return complex ? at::native::flagos::view_as_complex(result) : result;
 }
 
 static TypedSourceSlot ZerosLikeFnSource("aten::zeros_like", "flag_gems.zeros_like", "4d8a2054626b536ce9c041db710bebc549925a104f3820fdca81a6e097e21147", "{\"abi\": \"4d8a2054626b536ce9c041db710bebc549925a104f3820fdca81a6e097e21147\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}, {\"keyword\": \"memory_format\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.zeros_like\", \"op\": \"aten::zeros_like\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
