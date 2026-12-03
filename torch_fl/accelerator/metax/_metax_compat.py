@@ -562,6 +562,28 @@ def patch_torch_cuda_for_metax():
     torch.cuda._exchange_device = _exchange_device
     torch.cuda._maybe_exchange_device = _exchange_device
 
+    # Track the stream selected through torch.cuda.set_stream. The flagos
+    # runtime has no setter of its own, so without this the raw-stream getter
+    # below keeps answering with the default stream while torch.cuda.graph has
+    # already made its capture stream current -- and every kernel is recorded
+    # outside the graph (an empty capture).
+    _selected_raw_stream = {"handle": None}
+    _prev_set_stream = torch.cuda.set_stream
+
+    def _metax_set_stream(stream):
+        handle = getattr(stream, "cuda_stream", None)
+        if isinstance(stream, _MetaxStreamShim):
+            # Restoring a shim: its stream_id is the flagos raw handle, which
+            # the vendor _cuda_setStream would read as a CUDA pool id. Only the
+            # flagos kernel route matters here, so record the handle and skip
+            # the vendor call.
+            _selected_raw_stream["handle"] = handle
+            return
+        _prev_set_stream(stream)
+        _selected_raw_stream["handle"] = handle
+
+    torch.cuda.set_stream = _metax_set_stream
+
     # triton reads torch._C._cuda_getCurrentRawStream(idx) -> raw handle.
     #
     # Ask the C++ runtime first and only fall back to the default stream when it
@@ -573,6 +595,11 @@ def patch_torch_cuda_for_metax():
     _orig_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
     def _current_raw_stream(idx=0):
+        # A stream selected through torch.cuda.set_stream wins: that is the
+        # capture stream inside torch.cuda.graph().
+        selected = _selected_raw_stream.get("handle")
+        if selected:
+            return selected
         # The optional MetaX shim can be installed before _C is loaded.
         native_stream = getattr(
             getattr(getattr(torch, "flagos", None), "_C", None),
