@@ -549,19 +549,24 @@ cudaError_t cudaGetDriverEntryPointByVersion(
     return 0;
 }
 
-/* --- cudaStreamGetCaptureInfo_v2: return "not capturing" --- */
+/* MACA exposes the six-argument CUDA v2 query through its runtime library. */
 cudaError_t cudaStreamGetCaptureInfo_v2(
     cudaStream_t stream, cudaStreamCaptureStatus *captureStatus_out,
     unsigned long long *id_out, cudaGraph_t *graph_out,
     const cudaGraphNode_t **dependencies_out, size_t *numDependencies_out)
 {
-    (void)stream;
-    if (captureStatus_out) *captureStatus_out = 0;  /* cudaStreamCaptureStatusNone */
-    if (id_out) *id_out = 0;
-    if (graph_out) *graph_out = NULL;
-    if (dependencies_out) *dependencies_out = NULL;
-    if (numDependencies_out) *numDependencies_out = 0;
-    return 0;
+    typedef cudaError_t (*GetCaptureInfo)(
+        cudaStream_t, cudaStreamCaptureStatus *, unsigned long long *,
+        cudaGraph_t *, const cudaGraphNode_t **, size_t *);
+    enum { cudaErrorNotSupported = 801 };
+
+    _ensure_metax_lib();
+    GetCaptureInfo query = _metax_lib
+        ? (GetCaptureInfo)dlsym(_metax_lib, "mcStreamGetCaptureInfo")
+        : NULL;
+    if (!query) return cudaErrorNotSupported;
+    return query(stream, captureStatus_out, id_out, graph_out,
+                 dependencies_out, numDependencies_out);
 }
 
 /* --- Profiler (no-op) --- */

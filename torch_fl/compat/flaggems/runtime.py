@@ -189,6 +189,7 @@ def configure_vendor(accelerator: str, flagos) -> None:
         from torch_fl.accelerator.kunlunxin._klx_compat import (
             install_klx_cuda_shim,
             patch_klx_flag_gems_device_name,
+            restore_klx_torch_randperm,
         )
 
         install_klx_cuda_shim()
@@ -201,6 +202,9 @@ def configure_vendor(accelerator: str, flagos) -> None:
                 patch_klx_flag_gems_device_name()
             except Exception:
                 pass
+        # The specialized FlagGems import also replaces the public torch
+        # factory, which would bypass the wheel's native randperm route.
+        restore_klx_torch_randperm()
         return
 
     # --- MetaX branch (boxing + FlagGems) ---
