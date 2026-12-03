@@ -114,3 +114,77 @@ def test_installed_metax_runtime_guard(tmp_path, case, error):
     else:
         assert result.returncode == 0, result.stderr
         assert "all 2 generated entry points" in result.stdout
+
+
+@pytest.mark.parametrize("exports_query", [False, True])
+def test_metax_capture_info_uses_vendor_query(tmp_path, exports_query):
+    compiler = shutil.which("cc")
+    if sys.platform != "linux" or compiler is None:
+        pytest.skip("the MetaX shim uses the Linux shared library ABI")
+
+    fixture = tmp_path / "runtime.c"
+    fixture.write_text(
+        """
+        #include <stddef.h>
+        int mcStreamGetCaptureInfo(
+            void *stream, int *status, unsigned long long *id, void **graph,
+            const void ***dependencies, size_t *count) {
+            static const void *nodes[] = {(void *)0x42};
+            if (stream != (void *)0x11) return 400;
+            if (status) *status = 1;
+            if (id) *id = 22;
+            if (graph) *graph = (void *)0x33;
+            if (dependencies) *dependencies = nodes;
+            if (count) *count = 1;
+            return 0;
+        }
+        """
+        if exports_query
+        else "int other_runtime_symbol;\n"
+    )
+    shim = ROOT / "csrc/runtime/accelerator/metax"
+    library = tmp_path / "libcudart_shim.so"
+    for args in (
+        [str(fixture), "-o", str(tmp_path / "libsymbol_cu.so")],
+        [
+            str(shim / "cudart_shim.c"),
+            f"-Wl,--version-script={shim / 'libcudart.version'}",
+            "-ldl",
+            "-o",
+            str(library),
+        ],
+    ):
+        subprocess.run([compiler, "-shared", "-fPIC", *args], check=True, timeout=30)
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+from ctypes import CDLL, POINTER, byref, c_int, c_size_t, c_ulonglong, c_void_p
+import sys
+
+query = CDLL(sys.argv[1]).cudaStreamGetCaptureInfo_v2
+query.argtypes = (
+    c_void_p, POINTER(c_int), POINTER(c_ulonglong), POINTER(c_void_p),
+    POINTER(POINTER(c_void_p)), POINTER(c_size_t),
+)
+if sys.argv[2] == "False":
+    assert query(0x11, None, None, None, None, None) == 801
+else:
+    status, identity, graph = c_int(), c_ulonglong(), c_void_p()
+    dependencies, count = POINTER(c_void_p)(), c_size_t()
+    assert query(0x11, byref(status), byref(identity), byref(graph),
+                 byref(dependencies), byref(count)) == 0
+    assert (status.value, identity.value, graph.value) == (1, 22, 0x33)
+    assert (count.value, dependencies[0]) == (1, 0x42)
+    assert query(0x11, byref(status), None, None, None, None) == 0
+    assert query(0x12, byref(status), None, None, None, None) == 400
+            """,
+            str(library),
+            str(exports_query),
+        ],
+        env={**os.environ, "LD_LIBRARY_PATH": str(tmp_path)},
+        check=True,
+        timeout=10,
+    )
