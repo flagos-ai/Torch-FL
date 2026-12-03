@@ -208,6 +208,30 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # The first main build needs a pinned wrapper before it can publish a MetaX
+  # compiler snapshot. Download it on a hosted worker without gating hardware.
+  metax-cache-tools:
+    name: Fetch the MetaX compiler cache wrapper
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download and verify ccache
+        run: python -I .github/scripts/native_host_ci_cache.py download-ccache "$RUNNER_TEMP/ccache.tar.gz"
+      - name: Retain the pinned compiler wrapper
+        uses: actions/upload-artifact@v4
+        with:
+          name: metax-native-host-cache-tools-v1
+          path: ${{ runner.temp }}/ccache.tar.gz
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
   # One hardware pipeline per configured platform. The reusable workflow reads
   # runner, image, timeout, and test groups from the validated plan snapshot.
   #

@@ -227,11 +227,65 @@ jobs:
         if: needs.configuration.outputs.integration_build_tools != ''
         run: ${{ needs.configuration.outputs.integration_build_tools }}
 
+      - name: Find a MetaX Native Host compiler snapshot from main
+        id: metax-cache-seed
+        if: inputs.platform == 'metax' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
+        timeout-minutes: 1
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: timeout 10s python -I .github/scripts/ci/find_thead_cache_seed.py --native-host --platform metax
+
+      - name: Restore the MetaX Native Host compiler snapshot
+        id: metax-cache-restore
+        if: steps.metax-cache-seed.outputs.compiler_run != ''
+        uses: actions/download-artifact@v4
+        timeout-minutes: 1
+        continue-on-error: true
+        with:
+          name: ${{ steps.metax-cache-seed.outputs.compiler_name }}
+          run-id: ${{ steps.metax-cache-seed.outputs.compiler_run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/metax-native-host-cache
+
+      - name: Receive the pinned MetaX compiler wrapper
+        id: metax-cache-tools
+        if: >-
+          inputs.platform == 'metax' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          (inputs.checkout_repository || github.repository) == github.repository &&
+          (inputs.checkout_ref || github.sha) == github.sha
+        uses: actions/download-artifact@v4
+        timeout-minutes: 1
+        continue-on-error: true
+        with:
+          name: metax-native-host-cache-tools-v1
+          path: ${{ runner.temp }}/metax-native-host-cache-tools
+
       - name: Build wheel
         id: build
+        env:
+          TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
+          TORCH_FL_NATIVE_HOST_CACHE_DIR: >-
+            ${{ steps.metax-cache-restore.outcome == 'success' &&
+                format('{0}/metax-native-host-cache', runner.temp) || '' }}
+          TORCH_FL_NATIVE_HOST_CACHE_SOURCE: main
+          TORCH_FL_NATIVE_HOST_CCACHE_ARCHIVE: >-
+            ${{ steps.metax-cache-tools.outcome == 'success' &&
+                format('{0}/metax-native-host-cache-tools/ccache.tar.gz', runner.temp) || '' }}
+          TORCH_FL_NATIVE_HOST_CACHE_PUBLISH_DIR: >-
+            ${{ inputs.platform == 'metax' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1' &&
+                github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+                (inputs.checkout_repository || github.repository) == github.repository &&
+                (inputs.checkout_ref || github.sha) == github.sha &&
+                format('{0}/metax-native-host-cache-next', runner.temp) || '' }}
         run: |
           if [[ "$FLAGCICD_NATIVE_HOST_DEFAULT" == 1 ]]; then
             bash .github/scripts/build_native_hosts_ci.sh --build-default
+            if [[ -n "$TORCH_FL_NATIVE_HOST_CACHE_PUBLISH_DIR" &&
+                  -f "$TORCH_FL_NATIVE_HOST_CACHE_PUBLISH_DIR/cache-manifest.json" ]]; then
+              printf 'compiler_cache_directory=%s\n' "$TORCH_FL_NATIVE_HOST_CACHE_PUBLISH_DIR" >> "$GITHUB_OUTPUT"
+            fi
           else
             python -m build --wheel --no-isolation
           fi
@@ -492,6 +546,18 @@ jobs:
           file_type: coverage
           job_name: coverage-${{ inputs.platform }}
           fail_on_error: 'false'
+
+      - name: Retain the MetaX Native Host compiler snapshot
+        if: ${{ !cancelled() && steps.integration-tests.outcome == 'success' && steps.build.outputs.compiler_cache_directory != '' }}
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 1
+        with:
+          name: metax-native-host-cache-v1
+          path: ${{ steps.build.outputs.compiler_cache_directory }}/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Record execution outcomes
         id: execution

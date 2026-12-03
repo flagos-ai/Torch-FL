@@ -86,7 +86,22 @@ wheel_dir="$evidence"
 if [[ "${1:-}" == --build-default ]]; then
   wheel_dir="$GITHUB_WORKSPACE/dist"
 fi
-python setup.py bdist_wheel --dist-dir "$wheel_dir" 2>&1 | tee "$evidence/build.log"
+if [[ "${1:-}" == --build-default && "$FLAGOS_ACCELERATOR" == metax ]]; then
+  cache_args=()
+  if [[ -n "${TORCH_FL_NATIVE_HOST_CACHE_DIR:-}" ]]; then
+    cache_args+=("$TORCH_FL_NATIVE_HOST_CACHE_DIR")
+  fi
+  if [[ -n "${TORCH_FL_NATIVE_HOST_CACHE_PUBLISH_DIR:-}" ]]; then
+    cache_args+=(--publish "$TORCH_FL_NATIVE_HOST_CACHE_PUBLISH_DIR")
+    if [[ -n "${TORCH_FL_NATIVE_HOST_CCACHE_ARCHIVE:-}" ]]; then
+      cache_args+=(--ccache-archive "$TORCH_FL_NATIVE_HOST_CCACHE_ARCHIVE")
+    fi
+  fi
+  python .github/scripts/native_host_ci_cache.py build-wheel "${cache_args[@]}" \
+    --platform metax --dist "$wheel_dir" --evidence "$evidence" 2>&1 | tee "$evidence/build.log"
+else
+  python setup.py bdist_wheel --dist-dir "$wheel_dir" 2>&1 | tee "$evidence/build.log"
+fi
 if [[ "${1:-}" == --build-default ]]; then
   exit 0
 fi

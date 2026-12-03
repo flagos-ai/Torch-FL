@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import importlib.metadata
+import importlib.util
+import io
 import json
 import os
 import re
@@ -20,6 +22,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -530,7 +533,7 @@ def test_native_host_ci_build_excludes_the_default_build(
         "    assert target.parent == Path.cwd()\n"
         "    target.mkdir()\n"
         "    (target / 'private-cython').touch()\n"
-        "elif sys.argv[1] == 'setup.py':\n"
+        "elif sys.argv[1] in ('setup.py', '.github/scripts/native_host_ci_cache.py'):\n"
         "    root = Path.cwd()\n"
         "    assert (root / 'setup.py').read_text() == '# tracked source\\n'\n"
         "    assert not (root / 'build').exists(), 'inherited build cache'\n"
@@ -546,7 +549,13 @@ def test_native_host_ci_build_excludes_the_default_build(
         "        assert 'FLAGOS_VENDOR_TORCH_LIB' not in os.environ, 'inherited optional vendor cohort'\n"
         "        assert os.environ['FLAGOS_BUILD_VENDOR'] == '1'\n"
         "    Path(os.environ['BUILD_RECEIPT']).write_text(str(root))\n"
-        "    output = Path(sys.argv[sys.argv.index('--dist-dir') + 1])\n"
+        "    if sys.argv[1] == 'setup.py':\n"
+        "        option = '--dist-dir'\n"
+        "    else:\n"
+        "        assert sys.argv[2:6] == ['build-wheel', os.environ['TORCH_FL_NATIVE_HOST_CACHE_DIR'], '--publish', os.environ['TORCH_FL_NATIVE_HOST_CACHE_PUBLISH_DIR']]\n"
+        "        assert sys.argv[6:10] == ['--ccache-archive', os.environ['TORCH_FL_NATIVE_HOST_CCACHE_ARCHIVE'], '--platform', 'metax']\n"
+        "        option = '--dist'\n"
+        "    output = Path(sys.argv[sys.argv.index(option) + 1])\n"
         "    output.mkdir(parents=True, exist_ok=True)\n"
         "    with zipfile.ZipFile(output / 'native.whl', 'w') as wheel:\n"
         "        wheel.writestr('torch_fl/_build_config.py', 'NATIVE_HOSTS = True\\n')\n"
@@ -606,6 +615,9 @@ def test_native_host_ci_build_excludes_the_default_build(
         "FLAGCICD_HYGON_OVERLAP_NATIVE_HOST": "1" if vendor == "hygon" else "0",
         "FLAGOS_BUILD_JOBS": "3",
         "FLAGOS_VENDOR_TORCH_LIB": str(workspace / "torch_fl/lib_metax"),
+        "TORCH_FL_NATIVE_HOST_CACHE_DIR": str(runner_temp / "seed"),
+        "TORCH_FL_NATIVE_HOST_CACHE_PUBLISH_DIR": str(runner_temp / "next"),
+        "TORCH_FL_NATIVE_HOST_CCACHE_ARCHIVE": str(runner_temp / "ccache.tar.gz"),
         "PATH": str(tools) + os.pathsep + os.environ["PATH"],
         "BUILD_RECEIPT": str(receipt),
         "PYTHONPATH": str(install),
@@ -683,6 +695,86 @@ def test_native_host_ci_build_excludes_the_default_build(
     assert (
         evidence / "torch_fl/_build_config.py"
     ).read_text() == "NATIVE_HOSTS = True\n"
+
+
+@pytest.mark.parametrize(
+    "seed", ["matching", "changed-file", "changed-cohort", "absent"]
+)
+@pytest.mark.parametrize("build_status", [0, 7])
+def test_metax_native_host_cache_publication(tmp_path, monkeypatch, seed, build_status):
+    script = ROOT / ".github/scripts/native_host_ci_cache.py"
+    spec = importlib.util.spec_from_file_location("native_host_ci_cache", script)
+    cache = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cache)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "flagos-ai/Torch-FL")
+    monkeypatch.setenv("TORCH_FL_CI_IMAGE", "test-image")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("TORCH_FL_NATIVE_HOST_CACHE_SOURCE", "main")
+    monkeypatch.setenv("BUILD_STATUS", str(build_status))
+    monkeypatch.setattr(cache.importlib.metadata, "version", lambda name: "test")
+
+    pins = tmp_path / ".github/version-pins.env"
+    pins.parent.mkdir()
+    pins.write_text("first cohort\n")
+    restored = tmp_path / "restored"
+    for relative in ("cython/compiler/module.c.gz", "objects/a/cached-result"):
+        entry = restored / relative
+        entry.parent.mkdir(parents=True)
+        entry.write_bytes(b"compiler output")
+    archive = restored / cache.CCACHE_ARCHIVE
+    executable = b"#!/bin/sh\nprintf 'direct_cache_hit 3\\n'\n"
+    with tarfile.open(archive, "w:gz") as bundle:
+        member = tarfile.TarInfo(f"{cache.CCACHE_RELEASE}/ccache")
+        member.size = len(executable)
+        bundle.addfile(member, io.BytesIO(executable))
+    monkeypatch.setattr(cache, "CCACHE_SHA256", cache.sha256(archive))
+    cache.seal_snapshot(restored, tmp_path, platform="metax")
+    original_manifest = (restored / cache.MANIFEST_NAME).read_bytes()
+    if seed == "changed-file":
+        (restored / "objects/a/cached-result").write_bytes(b"different bytes")
+    if seed == "changed-cohort":
+        pins.write_text("second cohort\n")
+
+    (tmp_path / "setup.py").write_text(
+        "import os, sys\nfrom pathlib import Path\n"
+        "assert sys.argv[1:3] == ['bdist_wheel', '--dist-dir']\n"
+        "if '_TORCH_FL_NATIVE_HOST_CCACHE' not in os.environ:\n"
+        "    raise SystemExit(int(os.environ['BUILD_STATUS']))\n"
+        "assert os.environ['LC_ALL'] == 'C.UTF-8'\n"
+        "for variable, relative in [('CCACHE_DIR', 'a/new-result'), "
+        "('CYTHON_CACHE_DIR', 'compiler/new.c.gz')]:\n"
+        "    entry = Path(os.environ[variable]) / relative\n"
+        "    entry.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    entry.write_bytes(b'new compiler output')\n"
+        "Path(os.environ['CCACHE_STATSLOG']).touch()\n"
+        "raise SystemExit(int(os.environ['BUILD_STATUS']))\n"
+    )
+    publish = tmp_path / "publish"
+    has_tools = seed != "absent"
+    assert (
+        cache.build_wheel(
+            restored if has_tools else None,
+            tmp_path / "dist",
+            tmp_path,
+            platform="metax",
+            publish=publish,
+            ccache_archive=archive if has_tools else None,
+        )
+        == build_status
+    )
+    evidence = json.loads((tmp_path / "native-host-cache.json").read_text())
+    expected_source = {"matching": "main", "absent": "local"}
+    assert evidence["source"] == expected_source.get(seed, "cold")
+    assert evidence["ccache"] == ({"direct_cache_hit": 3} if has_tools else {})
+    assert (restored / cache.MANIFEST_NAME).read_bytes() == original_manifest
+    assert not (restored / "objects/a/new-result").exists()
+    can_publish = has_tools and build_status == 0
+    assert (publish / cache.MANIFEST_NAME).exists() == can_publish
+    if can_publish:
+        assert cache.verify_snapshot(publish, tmp_path, platform="metax")
+        with pytest.raises(ValueError, match="cohort differs"):
+            cache.verify_snapshot(publish, tmp_path, platform="thead")
 
 
 def test_native_host_build_rejects_boxing(monkeypatch, clean_kernel_env):
