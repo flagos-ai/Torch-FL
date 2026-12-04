@@ -375,6 +375,54 @@ def test_hcu_index_select_checks_bounds_and_handles_empty_indices():
             torch.index_select(value, 0, torch.tensor([index], device="flagos"))
 
 
+@pytest.mark.parametrize("cpu_index", [False, True])
+def test_hcu_index_fill_handles_strided_negative_and_repeated_indices(cpu_index):
+    cpu = torch.arange(24, dtype=torch.int64).reshape(4, 6)
+    reference = cpu.t()
+    result = cpu.to("flagos").t()
+    store = torch.tensor([-1, 75, 0, 75, 0, 75])
+    index = store[::2]
+    device_index = index if cpu_index else store.to("flagos")[::2]
+    pointer = result.data_ptr()
+    stream = torch.Stream(device="flagos")
+    with stream:
+        assert result.index_fill_(-1, device_index, -11) is result
+    stream.synchronize()
+
+    reference.index_fill_(-1, index, -11)
+    assert result.data_ptr() == pointer
+    torch.testing.assert_close(result.cpu(), reference)
+
+
+def test_hcu_index_fill_accepts_scalar_inputs_and_tensor_values():
+    reference = torch.tensor(3, dtype=torch.int64)
+    result = reference.to("flagos")
+    index = torch.tensor(0)
+    value = torch.tensor(17, dtype=torch.int64)
+    assert result.index_fill_(0, index.to("flagos"), value.to("flagos")) is result
+    reference.index_fill_(0, index, value)
+    torch.testing.assert_close(result.cpu(), reference)
+
+
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_hcu_index_fill_preserves_complex_components(dtype):
+    cpu = torch.arange(15).reshape(3, 5).to(dtype) + 2j
+    reference = cpu.t()
+    result = cpu.to("flagos").t()
+    index = torch.tensor([-3, 1])
+    assert result.index_fill_(1, index.to("flagos"), -1 + 7j) is result
+    reference.index_fill_(1, index, -1 + 7j)
+    torch.testing.assert_close(result.cpu(), reference)
+
+
+def test_hcu_index_fill_rejects_overflow_without_changing_storage():
+    cpu = torch.arange(5, dtype=torch.int8)
+    result = cpu.to("flagos")
+    with pytest.raises(RuntimeError, match="overflow"):
+        result.index_fill_(0, torch.tensor([1], device="flagos"), 256)
+    torch.testing.assert_close(result.cpu(), cpu)
+
+
 def test_hcu_advanced_index_out_preserves_strided_storage():
     cpu = torch.arange(60, dtype=torch.float64).reshape(3, 4, 5)
     rows = torch.tensor([-1, 0])

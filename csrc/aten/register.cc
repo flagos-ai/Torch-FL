@@ -52,6 +52,7 @@
 #if defined(FLAGOS_ACCEL_CUDA)
 #include <ATen/native/UpSample.h>
 #else
+#include <ATen/Dispatch.h>
 #include <ATen/native/DistributionTemplates.h>
 #include <ATen/ops/view_as_complex_native.h>
 #include <ATen/ops/view_as_real_native.h>
@@ -362,6 +363,63 @@ void WrapperRecordStream(at::Tensor& self, at::Stream s) {
 #if defined(FLAGOS_ACCEL_DCU)
 at::Tensor ComplexComponents(const at::Tensor& self) {
   return at::native::view_as_real(self.resolve_conj().resolve_neg());
+}
+
+at::Scalar HygonIndexFillValue(const at::Scalar& value, at::ScalarType dtype) {
+  return AT_DISPATCH_ALL_TYPES_AND3(
+      at::kHalf, at::kBFloat16, at::kBool, dtype, "hygon_index_fill", [&] {
+        return at::Scalar(value.to<scalar_t>());
+      });
+}
+
+void HygonFillIndexedView(const at::Tensor& output, int64_t dim,
+                         const at::Tensor& index, const at::Scalar& value) {
+  const auto result = at::native::flagos::CallPythonOp_Generic(
+      "flag_gems.index_fill_", {output, dim, index, value});
+  TORCH_CHECK(result.is_same(output), "index_fill_(): FlagGems changed the output");
+}
+
+at::Tensor& HygonIndexFillScalar(at::Tensor& self, int64_t dim,
+                               const at::Tensor& index, const at::Scalar& value) {
+  at::NoNamesGuard guard;
+  TORCH_CHECK_INDEX(index.scalar_type() == at::kLong,
+                    "index_fill_(): Expected dtype int64 for index.");
+  at::assert_no_overlap(self, index);
+  if (at::has_internal_overlap(self) == at::MemOverlap::Yes) {
+    TORCH_WARN("Use of index_fill_ on expanded tensors is deprecated. "
+               "Please clone() the tensor before performing this operation.");
+  }
+  TORCH_CHECK(self.is_complex() || !value.isComplex(),
+              "index_fill_(): Converting complex Scalar to non-complex type is not supported");
+  auto output = self.dim() == 0 ? self.unsqueeze(0) : self;
+  dim = at::maybe_wrap_dim(dim, output.dim());
+  TORCH_CHECK(index.dim() <= 1, "Index has to be a vector/scalar");
+  TORCH_CHECK(index.is_cpu() || index.device() == self.device(),
+              "index_fill_(): index must be on the CPU or input device");
+  const auto positions = index.to(self.device()).contiguous();
+  // The published device kernel masks out-of-range stores. Preserve ATen's
+  // error before launching it and check the index against the addressed axis.
+  at::native::flagos::CheckIndexTensorInRange(output, dim, positions);
+  if (self.is_complex()) {
+    const auto number = value.toComplexDouble();
+    auto components = at::native::view_as_real(output.is_conj() ? output.conj() : output);
+    const auto real = HygonIndexFillValue(number.real(), components.scalar_type());
+    const auto imag = HygonIndexFillValue(
+        output.is_conj() ? -number.imag() : number.imag(), components.scalar_type());
+    HygonFillIndexedView(components.select(-1, 0), dim, positions, real);
+    HygonFillIndexedView(components.select(-1, 1), dim, positions, imag);
+  } else {
+    HygonFillIndexedView(output, dim, positions, HygonIndexFillValue(value, self.scalar_type()));
+  }
+  return self;
+}
+
+at::Tensor& HygonIndexFillTensor(at::Tensor& self, int64_t dim, const at::Tensor& index,
+                               const at::Tensor& value) {
+  TORCH_CHECK(value.dim() == 0,
+              "index_fill_ only supports a 0-dimensional value tensor, but got tensor ",
+              "with ", value.dim(), " dimension(s).");
+  return HygonIndexFillScalar(self, dim, index, value.item());
 }
 
 at::Tensor& HygonRandom(at::Tensor& self, std::optional<at::Generator> generator) {
@@ -1251,6 +1309,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("prod.int_out", DeviceProdDimOut);
 #endif
 #if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+  m.impl("index_fill_.int_Scalar", HygonIndexFillScalar);
+  m.impl("index_fill_.int_Tensor", HygonIndexFillTensor);
   m.impl("random_", HygonRandom);
   m.impl("random_.to", HygonRandomTo);
   m.impl("normal.Tensor_float", HygonNormalTensorFloat);
