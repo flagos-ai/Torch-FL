@@ -41,20 +41,23 @@ def test_hcu_conj_physical_out_accepts_strided_and_aliased_outputs(dtype):
     source = values.to("flagos").t()
     out = torch.empty_like(source)
     original_stride = out.stride()
+    input_signs = torch.signbit(torch.view_as_real(cpu))
 
-    for operand, reference in (
-        (source, cpu),
-        (source.conj(), cpu.conj()),
-        (torch._neg_view(source.conj()), torch._neg_view(cpu.conj())),
+    for operand, reference, flip_signs in (
+        (source, cpu, (False, True)),
+        (source.conj(), cpu.conj(), (False, False)),
+        (torch._neg_view(source.conj()), torch._neg_view(cpu.conj()), (True, True)),
     ):
         assert torch.conj_physical(operand, out=out) is out
         assert out.stride() == original_stride
         result = out.cpu()
         expected = torch.conj_physical(reference)
         torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        # The CPU complex128 AVX512 negation kernel can lose signed zero.
+        expected_signs = input_signs ^ torch.tensor(flip_signs)
         assert torch.equal(
             torch.signbit(torch.view_as_real(result)),
-            torch.signbit(torch.view_as_real(expected)),
+            expected_signs,
         )
 
     assert torch.conj_physical(source, out=source) is source
