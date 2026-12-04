@@ -3,88 +3,12 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-#include <cooperative_groups.h>
-#include <cooperative_groups/reduce.h>
 
 #include <algorithm>
 #include <cstdint>
 
 namespace flagos::nvidia {
 namespace {
-
-namespace cg = cooperative_groups;
-
-constexpr int kNormThreads = 128;
-constexpr int kNormVectorWidth = 4;
-struct alignas(8) NormVector { __nv_bfloat16 values[kNormVectorWidth]; };
-struct NormMoments { float mean, squared_delta, samples; };
-
-__device__ NormMoments CombineMoments(NormMoments current, NormMoments incoming) {
-  const float count = current.samples + incoming.samples;
-  if (!count) return {};
-  const float inverse = 1.0f / count;
-  const float incoming_weight = incoming.samples * inverse;
-  const float current_weight = current.samples * inverse;
-  const float delta = current.mean - incoming.mean;
-  return {incoming_weight * incoming.mean + current_weight * current.mean,
-          incoming.squared_delta + current.squared_delta +
-              delta * delta * incoming.samples * current_weight,
-          count};
-}
-
-__global__ void LayerNorm(const NormVector* input, const NormVector* weight,
-                          const NormVector* bias, NormVector* output, float* mean,
-                          float* rstd, int width, float epsilon) {
-  const auto warp = cg::tiled_partition<32>(cg::this_thread_block());
-  const int vectors = width / kNormVectorWidth;
-  const auto base = int64_t(blockIdx.x) * vectors;
-  NormMoments moments{};
-  for (int index = threadIdx.x; index < vectors; index += kNormThreads) {
-    const auto items = input[base + index];
-    #pragma unroll
-    for (const auto item : items.values) {
-      const float value = __bfloat162float(item);
-      const float delta = value - moments.mean;
-      moments.samples += 1.0f;
-      moments.mean += delta * (1.0f / moments.samples);
-      moments.squared_delta += delta * (value - moments.mean);
-    }
-  }
-  for (int offset = 16; offset; offset /= 2) {
-    moments = CombineMoments(moments,
-        {warp.shfl_down(moments.mean, offset), warp.shfl_down(moments.squared_delta, offset),
-         warp.shfl_down(moments.samples, offset)});
-  }
-  __shared__ NormMoments partials[kNormThreads / 32];
-  if (!warp.thread_rank()) partials[threadIdx.x / 32] = moments;
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    // Preserve the two-stage warp reduction used for aligned CUDA rows.
-    const auto row = CombineMoments(CombineMoments(partials[0], partials[2]),
-                                    CombineMoments(partials[1], partials[3]));
-    partials[0].mean = row.mean;
-    partials[0].squared_delta = rsqrtf(row.squared_delta / float(width) + epsilon);
-    mean[blockIdx.x] = partials[0].mean;
-    rstd[blockIdx.x] = partials[0].squared_delta;
-  }
-  __syncthreads();
-  const auto stats = partials[0];
-  for (int index = threadIdx.x; index < vectors; index += kNormThreads) {
-    const auto values = input[base + index];
-    const auto weights = weight[index];
-    const auto offsets = bias[index];
-    NormVector result;
-    #pragma unroll
-    for (int element = 0; element < kNormVectorWidth; ++element) {
-      const float value = __bfloat162float(values.values[element]);
-      const float normalized = stats.squared_delta * (value - stats.mean);
-      result.values[element] = __float2bfloat16_rn(fmaf(
-          __bfloat162float(weights.values[element]), normalized,
-          __bfloat162float(offsets.values[element])));
-    }
-    output[base + index] = result;
-  }
-}
 
 template <PointwiseOp Op>
 __device__ float Evaluate(float value, float scalar) {
@@ -164,86 +88,37 @@ __global__ void Divide(const float* left, const float* right, float* result,
   }
 }
 
-__global__ void MeanLastDim(const float4* input, float* output, int rows, int vectors,
-                            float scale) {
-  const auto block = cg::this_thread_block();
-  const auto group = cg::tiled_partition<32>(block);
-  const int row = blockIdx.x * blockDim.y + threadIdx.y;
-  float a = 0, b = 0, c = 0, d = 0;
-  if (row < rows) {
-    const auto* data = input + int64_t(row) * vectors;
-    for (int i = threadIdx.x; i < vectors; i += blockDim.x) {
-      const auto item = data[i];
-      a += item.x;
-      b += item.y;
-      c += item.z;
-      d += item.w;
-    }
-  }
-  // Keep the per-component accumulation order before the vendor warp sum.
-  float value = ((a + b) + c) + d;
-  if (blockDim.x > group.size()) {
-    __shared__ float partial[512];
-    const int lane = block.thread_rank();
-    partial[lane] = value;
-    for (unsigned offset = blockDim.x / 2; offset >= group.size(); offset /= 2) {
-      block.sync();
-      if (threadIdx.x < offset) {
-        value += partial[lane + offset];
-        partial[lane] = value;
-      }
-    }
-  }
-  if (threadIdx.x < group.size()) {
-    const auto sum = cg::reduce(group, value, cg::plus<float>());
-    if (threadIdx.x == 0 && row < rows) output[row] = sum * scale;
-  }
-}
+enum class OrderedPointwiseOp { Gelu, GeluBackward, Addcmul, Addcdiv, Neg };
 
-template <bool KeepPartials>
-__global__ void ChannelNorm(const __nv_bfloat16* input, __nv_bfloat16* output,
-                             float* partials, int channels, int cells) {
-  const auto group = cg::tiled_partition<4>(cg::this_thread_block());
-  const int cell = blockIdx.x * (blockDim.x / 4) + threadIdx.x / 4;
-  if (cell >= cells) return;
-  const auto index = int64_t(blockIdx.y) * cells + cell;
-  const auto* data = input + int64_t(blockIdx.y) * channels * cells + cell;
-  const int step = group.size() * gridDim.z;
-  float squares[4]{};
-  for (int c = blockIdx.z * group.size() + group.thread_rank(); c < channels; c += 4 * step) {
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const int channel = c + step * j;
-      if (channel < channels) {
-        const float value = __bfloat162float(data[int64_t(channel) * cells]);
-        squares[j] = fmaf(value, value, squares[j]);
-      }
-    }
-  }
-  const auto sum = cg::reduce(
-      group, ((squares[0] + squares[1]) + squares[2]) + squares[3], cg::plus<float>());
-  if (group.thread_rank() == 0) {
-    if constexpr (KeepPartials) {
-      partials[int64_t(blockIdx.z) * gridDim.y * cells + index] = sum;
+template <OrderedPointwiseOp Op>
+__global__ void OrderedPointwise(const float* input, const float* left, const float* right,
+                                  float* output, int64_t count, float value) {
+  const auto step = int64_t(blockDim.x) * gridDim.x;
+  for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step) {
+    const float x = input[i];
+    if constexpr (Op == OrderedPointwiseOp::Gelu) {
+      output[i] = (x * 0.5f) * (1.0f + erff(x * 0.70710678118654752440f));
+    } else if constexpr (Op == OrderedPointwiseOp::GeluBackward) {
+      const float cdf = 0.5f * (1.0f + erff(x * 0.70710678118654752440f));
+      const float pdf = expf((-0.5f * x) * x) * 0.39894228040143267794f;
+      output[i] = left[i] * __fadd_rn(cdf, __fmul_rn(x, pdf));
+    } else if constexpr (Op == OrderedPointwiseOp::Addcmul) {
+      output[i] = fmaf(value, __fmul_rn(left[i], right[i]), x);
+    } else if constexpr (Op == OrderedPointwiseOp::Addcdiv) {
+      output[i] = fmaf(value, __fdiv_rn(left[i], right[i]), x);
     } else {
-      output[index] = __float2bfloat16_rn(sqrtf(sum));
+      output[i] = -x;
     }
   }
 }
 
-__global__ void FinishChannelNorm(const float* partials, __nv_bfloat16* output,
-                                  int partitions, int cells) {
-  const auto group = cg::tiled_partition<4>(cg::this_thread_block());
-  const int cell = blockIdx.x * (blockDim.x / 4) + threadIdx.x / 4;
-  if (cell >= cells) return;
-  const auto index = int64_t(blockIdx.y) * cells + cell;
-  const auto stride = int64_t(gridDim.y) * cells;
-  float value = 0;
-  for (int part = group.thread_rank(); part < partitions; part += group.size()) {
-    value += partials[part * stride + index];
-  }
-  const auto sum = cg::reduce(group, value, cg::plus<float>());
-  if (group.thread_rank() == 0) output[index] = __float2bfloat16_rn(sqrtf(sum));
+template <OrderedPointwiseOp Op>
+cudaError_t LaunchOrderedPointwise(const float* input, const float* left, const float* right,
+                                     float* output, int64_t count, float value, cudaStream_t stream) {
+  constexpr int threads = 256;
+  const int blocks = std::min<int64_t>((count - 1) / threads + 1, 65535);
+  OrderedPointwise<Op><<<blocks, threads, 0, stream>>>(input, left, right, output, count, value);
+  return cudaGetLastError();
 }
 
 }  // namespace
@@ -302,43 +177,25 @@ cudaError_t LaunchMultiply(const void* left, const void* right, void* output,
   return cudaGetLastError();
 }
 
-cudaError_t LaunchMeanLastDim(const float* input, float* output, int rows, int width,
-                              int lanes, int rows_per_block, float scale, cudaStream_t stream) {
-  MeanLastDim<<<(rows + rows_per_block - 1) / rows_per_block, dim3(lanes, rows_per_block), 0, stream>>>(
-      reinterpret_cast<const float4*>(input), output, rows, width / 4, scale);
-  return cudaGetLastError();
-}
-
-cudaError_t LaunchLayerNorm(const void* input, const void* weight, const void* bias,
-                            void* output, float* mean, float* rstd, int rows,
-                            int width, float epsilon, cudaStream_t stream) {
-  LayerNorm<<<rows, kNormThreads, 0, stream>>>(
-      static_cast<const NormVector*>(input), static_cast<const NormVector*>(weight),
-      static_cast<const NormVector*>(bias), static_cast<NormVector*>(output),
-      mean, rstd, width, epsilon);
-  return cudaGetLastError();
-}
-
-cudaError_t LaunchChannelNorm(const void* input, void* output, int groups,
-                              int channels, int cells, float* partials, int partitions,
-                              cudaStream_t stream) {
-  constexpr int cells_per_block = 32;
-  const dim3 grid((cells + cells_per_block - 1) / cells_per_block, groups);
-  const auto* source = static_cast<const __nv_bfloat16*>(input);
-  auto* result = static_cast<__nv_bfloat16*>(output);
-  if (partitions == 1) {
-    ChannelNorm<false><<<grid, cells_per_block * 4, 0, stream>>>(
-        source, result, nullptr, channels, cells);
-  } else {
-    const dim3 partial_grid(grid.x, grid.y, partitions);
-    ChannelNorm<true><<<partial_grid, cells_per_block * 4, 0, stream>>>(
-        source, nullptr, partials, channels, cells);
-    const auto status = cudaGetLastError();
-    if (status != cudaSuccess) return status;
-    FinishChannelNorm<<<grid, cells_per_block * 4, 0, stream>>>(
-        partials, result, partitions, cells);
+cudaError_t LaunchOrderedGelu(const float* input, const float* gradient, float* output,
+                               int64_t count, cudaStream_t stream) {
+  if (gradient) {
+    return LaunchOrderedPointwise<OrderedPointwiseOp::GeluBackward>(
+        input, gradient, nullptr, output, count, 0, stream);
   }
-  return cudaGetLastError();
+  return LaunchOrderedPointwise<OrderedPointwiseOp::Gelu>(input, nullptr, nullptr, output, count, 0, stream);
+}
+
+cudaError_t LaunchOrderedAddProduct(float* input, const float* left, const float* right,
+                                     int64_t count, float value, bool divide, cudaStream_t stream) {
+  if (divide) {
+    return LaunchOrderedPointwise<OrderedPointwiseOp::Addcdiv>(input, left, right, input, count, value, stream);
+  }
+  return LaunchOrderedPointwise<OrderedPointwiseOp::Addcmul>(input, left, right, input, count, value, stream);
+}
+
+cudaError_t LaunchOrderedNeg(const float* input, float* output, int64_t count, cudaStream_t stream) {
+  return LaunchOrderedPointwise<OrderedPointwiseOp::Neg>(input, nullptr, nullptr, output, count, 0, stream);
 }
 
 }  // namespace flagos::nvidia
