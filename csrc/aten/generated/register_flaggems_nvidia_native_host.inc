@@ -6,12 +6,23 @@
 
 #include "register_native_vendor_nvidia.inc"
 
+  m.impl("acosh", WrapperAcosh);
+  m.impl("amin", WrapperAmin);
+  m.impl("erf", WrapperErf);
   m.impl("gather", WrapperGather);
+  m.impl("i0", WrapperI0);
+  m.impl("i0.out", WrapperI0Out);
+  m.impl("log", WrapperLog);
+  m.impl("log2", WrapperLog2);
   m.impl("native_layer_norm_backward", WrapperNativeLayerNormBackward);
+  m.impl("prod", WrapperProd);
   m.impl("random_", WrapperRandomInplace);
   m.impl("random_.from", WrapperRandomInplaceFrom);
   m.impl("random_.to", WrapperRandomInplaceTo);
   m.impl("randperm.generator_out", WrapperRandpermGeneratorOut);
   m.impl("scatter.src", WrapperScatterSrc);
   m.impl("scatter_.src", WrapperScatterInplaceSrc);
+  m.impl("special_i1", WrapperSpecialI1);
+  m.impl("special_scaled_modified_bessel_k1", WrapperSpecialScaledModifiedBesselK1);
+  m.impl("special_scaled_modified_bessel_k1.out", WrapperSpecialScaledModifiedBesselK1Out);
   m.impl("topk", WrapperTopk);

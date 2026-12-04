@@ -31,6 +31,8 @@ def test_native_host_routes_keep_ordinary_and_optional_precision_configs():
             assert base[op] == "none"
     assert native["native_layer_norm_backward"] == "flaggems"
     assert base["native_layer_norm_backward"] == "none"
+    assert native["i0.out"] == "flaggems"
+    assert base["i0.out"] == "none"
     assert native["topk"] == "flaggems"
     assert base["topk"] == "none"
     text = generator.render_native_host_config("nvidia", base, vendor_kernels=False)
@@ -51,14 +53,25 @@ def test_native_host_claims_do_not_duplicate_an_existing_nvidia_wrapper():
     assert text == (generated / "register_flaggems_nvidia_native_host.inc").read_text()
     claims = set(re.findall(r'm\.impl\("([^"]+)"', text))
     assert claims == {
+        "acosh",
+        "amin",
+        "erf",
         "gather",
+        "i0",
+        "i0.out",
+        "log",
+        "log2",
         "native_layer_norm_backward",
+        "prod",
         "random_",
         "random_.from",
         "random_.to",
         "randperm.generator_out",
         "scatter.src",
         "scatter_.src",
+        "special_i1",
+        "special_scaled_modified_bessel_k1",
+        "special_scaled_modified_bessel_k1.out",
         "topk",
     }
     for name in ("register_flaggems_nvidia.inc", "register_native_vendor_nvidia.inc"):
