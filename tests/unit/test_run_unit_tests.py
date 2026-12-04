@@ -59,6 +59,47 @@ def allow_teardown_crash(monkeypatch):
     monkeypatch.setattr(_RUNNER, "_ALLOW_TEARDOWN_CRASH", True)
 
 
+def test_codegen_resolves_the_installed_wheel_in_the_unit_test_workspace(
+    monkeypatch, tmp_path
+):
+    source = tmp_path / "source"
+    source_package = source / "torch_fl"
+    source_package.mkdir(parents=True)
+    (source_package / "__init__.py").write_text("origin = 'checkout'\n")
+    scripts = source / "scripts" / "codegen"
+    scripts.mkdir(parents=True)
+    codegen_path = Path("scripts/codegen/codegen_tileops.py")
+    (source / codegen_path).write_text(
+        (_RUNNER_PATH.parents[2] / codegen_path).read_text()
+    )
+    test_file = source / "tests/unit/test_probe.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text(
+        "import runpy\n"
+        "from pathlib import Path\n"
+        "def test_probe():\n"
+        "    root = Path(__file__).resolve().parents[2]\n"
+        "    generator = runpy.run_path(root / 'scripts/codegen/codegen_tileops.py')\n"
+        "    assert generator['UNARY'] == 'UNARY'\n"
+    )
+    runner_temp = tmp_path / "runner-temp"
+    wheel_package = runner_temp / "torch-fl-native-host-install" / "torch_fl"
+    tileops = wheel_package / "tileops"
+    tileops.mkdir(parents=True)
+    (wheel_package / "__init__.py").write_text("origin = 'installed wheel'\n")
+    (tileops / "spec.py").write_text(
+        (_RUNNER_PATH.parents[2] / "torch_fl/tileops/spec.py").read_text()
+    )
+    monkeypatch.setattr(_RUNNER, "ROOT", source)
+    monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.delenv("PYTEST_PLUGINS", raising=False)
+
+    assert _RUNNER.run_all_on_installed_wheel([test_file], sys.executable, 10, 1) == [
+        (test_file, "PASS", 0, False)
+    ]
+
+
 def test_success_is_a_pass():
     assert _RUNNER.classify(0, _CLEAN) == ("PASS", False)
 
