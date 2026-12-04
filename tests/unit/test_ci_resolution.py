@@ -149,6 +149,7 @@ def test_pr_ci_does_not_depend_on_labels_or_target_branch():
         "synchronize",
         "reopened",
         "ready_for_review",
+        "converted_to_draft",
     }
     assert "branches" not in events["pull_request"]
     assert "paths-ignore" not in events["push"]

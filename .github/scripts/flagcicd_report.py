@@ -24,6 +24,7 @@ from pathlib import Path
 
 from ci.hardware_parity import common_cases, validate_pr_plan
 from flagcicd_resolve import text as request_text
+from hardware_timing import hardware_timings, list_jobs, markdown
 from merge_pytest_reports import (
     summarize_groups,
     validate_execution,
@@ -446,44 +447,39 @@ def aggregate(plan, jobs, directory, attempt, entry="flagcicd", *, pr_sha=None):
     }
 
 
-def diagnose_jobs():
+def diagnose_jobs(report):
     """Keep optional paginated job diagnostics independent of the gate verdict."""
     try:
         run_id, repo = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_REPOSITORY"]
         if not os.environ.get("GH_TOKEN"):
             raise ValueError("not in a GitHub run with a token")
-        listing = subprocess.run(
-            [
-                "gh",
-                "api",
-                "--paginate",
-                "--slurp",
-                f"repos/{repo}/actions/runs/{run_id}/jobs",
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        ).stdout
-        listed = [job for page in json.loads(listing) for job in page.get("jobs", [])]
+        listed = list_jobs(repo, run_id)
+        rows = hardware_timings(listed, children=report.get("children", []))
     except (
         KeyError,
         OSError,
         subprocess.CalledProcessError,
         subprocess.TimeoutExpired,
+        TypeError,
         ValueError,
         AttributeError,
     ) as error:
-        print(f"::warning::could not list job conclusions: {error}")
+        print(f"::warning::could not read job diagnostics ({error}).")
         return
     for job in listed:
         name, conclusion = job.get("name", ""), job.get("conclusion")
         if conclusion in ("failure", "timed_out"):
             print(f"::error::{name}: {conclusion}")
         elif conclusion == "cancelled" and name.startswith("Platform pipeline ("):
-            print(
-                f"::notice::{name} was cancelled before it finished, so it measured nothing; re-run that lane to measure it"
-            )
+            print(f"::notice::{name} was cancelled before it finished")
+    if rows:
+        report["hardware_timing"] = rows
+        if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+            try:
+                with Path(summary).open("a") as output:
+                    output.write(markdown(rows))
+            except OSError as error:
+                print(f"::warning::could not write hardware timing summary ({error}).")
 
 
 def main():
@@ -542,7 +538,7 @@ def main():
     if plan_error:
         report["errors"].append(plan_error)
     if args.diagnostics:
-        diagnose_jobs()
+        diagnose_jobs(report)
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     print(f"FlagCICD {report['report_type']}: {report['status']}")
     for error in report["errors"]:

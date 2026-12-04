@@ -41,7 +41,6 @@ import re
 import subprocess
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -106,7 +105,7 @@ def test_both_required_gates_use_the_same_reporter():
 
 def test_the_gate_names_the_failed_lane():
     script = (SCRIPTS / "flagcicd_report.py").read_text()
-    assert "GITHUB_RUN_ID" in script and "/jobs" in script
+    assert "GITHUB_RUN_ID" in script and "list_jobs(repo, run_id)" in script
     assert '("failure", "timed_out")' in script
     assert 'name.startswith("Platform pipeline (")' in script
     assert "was cancelled before it finished" in script
@@ -132,36 +131,53 @@ def test_gate_reads_all_job_pages_and_bounds_optional_diagnostics(
     monkeypatch.setenv("GH_TOKEN", "fake-test-token")
 
     def api(argv, **kwargs):
-        assert "--paginate" in argv and "--slurp" in argv
-        assert kwargs["timeout"] == 60
+        assert "--paginate" in argv and ".jobs[]" in argv
+        assert argv[-1] == "repos/owner/repo/actions/runs/42/jobs?per_page=100"
+        assert kwargs["timeout"] == 30
         if api_timeout:
-            raise subprocess.TimeoutExpired(argv, 60)
-        return SimpleNamespace(
-            stdout=json.dumps(
-                [
-                    {"jobs": [{"name": "first page lane", "conclusion": "failure"}]},
-                    {"jobs": [{"name": "second page lane", "conclusion": "timed_out"}]},
-                ]
+            raise subprocess.TimeoutExpired(argv, 30)
+        return "\n".join(
+            json.dumps(job)
+            for job in (
+                {"name": "first page lane", "conclusion": "failure"},
+                {"name": "second page lane", "conclusion": "timed_out"},
             )
         )
 
-    monkeypatch.setattr(subprocess, "run", api)
-    REPORTER.diagnose_jobs()
+    monkeypatch.setattr(subprocess, "check_output", api)
+    REPORTER.diagnose_jobs({})
     output = capsys.readouterr().out
     if api_timeout:
-        assert "::warning::could not list job conclusions" in output
+        assert "::warning::could not read job diagnostics" in output
     else:
         assert "first page lane: failure" in output
         assert "second page lane: timed_out" in output
 
 
-def test_the_required_pr_gate_reports_missing_or_cancelled_results():
+def test_draft_hardware_waits_for_review_and_ready_prs_keep_parity():
     workflow = yaml.safe_load(CI.read_text())
-    gate = workflow["jobs"]["ci-complete"]
-    assert (
-        gate["if"]
-        == "always() && (github.event_name == 'pull_request' || !cancelled())"
+    jobs = workflow["jobs"]
+    assert "ready_for_review" in workflow[True]["pull_request"]["types"]
+    assert workflow["concurrency"]["cancel-in-progress"] is True
+    assert jobs["platform-pipeline"]["if"] == (
+        "github.event_name != 'pull_request' || github.event.pull_request.draft != true"
     )
-    assert gate["name"] == (
-        "${{ github.event_name == 'pull_request' && 'PR hardware parity' || 'CI complete' }}"
+    gate = jobs["ci-complete"]
+    assert " ".join(gate["if"].split()) == (
+        "${{ always() && "
+        "(github.event_name == 'pull_request' && github.event.pull_request.draft != true || "
+        "github.event_name != 'pull_request' && !cancelled()) }}"
     )
+    assert " ".join(gate["name"].split()) == (
+        "${{ github.event_name != 'pull_request' && 'CI complete' || "
+        "github.event.pull_request.draft == true && 'Draft hardware deferred' || "
+        "'PR hardware parity' }}"
+    )
+    for job in (
+        "lint",
+        "agnostic-checks",
+        "codegen-checks",
+        "case-gap-issues",
+        "discover-platforms",
+    ):
+        assert "if" not in jobs[job]
