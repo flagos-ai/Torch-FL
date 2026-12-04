@@ -17,12 +17,17 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / ".github/scripts/prepare_cpu_torch.py"
+CACHE_SCRIPT = ROOT / ".github/scripts/cache_ascend_wheelhouse.py"
 SPEC = importlib.util.spec_from_file_location("prepare_cpu_torch", SCRIPT)
 CPU = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CPU)
 VERSION = "2.10.0"
 INDEX = "https://download.pytorch.org/whl/cpu"
 TORCH = "torch-2.10.0+cpu-cp311-cp311-linux_aarch64.whl"
+CONSUMERS = [
+    ("integration-tests.yml", "integration-tests"),
+    ("build-wheel-common.yml", "build"),
+]
 
 
 def _cohort(directory):
@@ -326,13 +331,7 @@ def test_install_uses_only_verified_delivery_without_index_probes(tmp_path, chan
         )
 
 
-@pytest.mark.parametrize(
-    "workflow,job",
-    [
-        ("integration-tests.yml", "integration-tests"),
-        ("build-wheel-common.yml", "build"),
-    ],
-)
+@pytest.mark.parametrize("workflow,job", CONSUMERS)
 def test_only_ascend_prefetches_and_other_hardware_lanes_still_run(workflow, job):
     data = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())
     jobs = data["jobs"]
@@ -341,19 +340,46 @@ def test_only_ascend_prefetches_and_other_hardware_lanes_still_run(workflow, job
     assert "needs.cpu-torch.result == 'skipped'" in consumer["if"]
     assert "!cancelled()" in consumer["if"]
     steps = consumer["steps"]
-    receive = next(
-        i
-        for i, step in enumerate(steps)
-        if step.get("uses") == "actions/download-artifact@v4"
-    )
+    delivery = [step for step in steps if "id" in step]
     setup = next(
-        i
-        for i, step in enumerate(steps)
-        if "TORCH_FL_CPU_TORCH_WHEELHOUSE" in step.get("env", {})
+        step for step in steps if "TORCH_FL_CPU_TORCH_WHEELHOUSE" in step.get("env", {})
     )
-    assert receive < setup
-    assert all(
-        "TORCH_FL_CPU_TORCH_WHEELHOUSE" not in step.get("run", "") for step in steps
+    receive, retry, verify = (
+        next(step for step in delivery if step["id"] == step_id)
+        for step_id in ("receive-wheels", "retry-wheels", "verify-wheelhouse")
+    )
+    assert steps.index(receive) < steps.index(retry) < steps.index(verify)
+    assert steps.index(verify) < steps.index(setup)
+    assert receive["uses"] == retry["uses"] == "actions/download-artifact@v4"
+    assert receive["with"]["name"] == retry["with"]["name"]
+    assert receive["with"]["path"] == "${{ steps.wheelhouse.outputs.path }}"
+    assert retry["with"]["path"] == "${{ steps.wheelhouse.outputs.retry-path }}"
+    assert retry["timeout-minutes"] < receive["timeout-minutes"]
+    assert receive["continue-on-error"] is True
+    assert receive["if"] == (
+        "needs.cpu-torch.outputs.artifact_name != '' && "
+        "steps.wheelhouse.outputs.cached-path == ''"
+    )
+    assert retry["if"] == (
+        "needs.cpu-torch.outputs.artifact_name != '' && "
+        "steps.wheelhouse.outputs.cached-path == '' && "
+        "steps.receive-wheels.outputs.download-path == ''"
+    )
+    assert verify["if"] == "needs.cpu-torch.result == 'success'"
+    assert verify["env"]["WHEELHOUSE_PATH"].split() == [
+        "${{",
+        "steps.wheelhouse.outputs.cached-path",
+        "||",
+        "steps.receive-wheels.outputs.download-path",
+        "||",
+        "steps.retry-wheels.outputs.download-path",
+        "}}",
+    ]
+    assert (
+        verify["env"]["COHORT_SHA256"] == "${{ needs.cpu-torch.outputs.cohort_sha256 }}"
+    )
+    assert setup["env"]["TORCH_FL_CPU_TORCH_WHEELHOUSE"] == (
+        "${{ steps.verify-wheelhouse.outputs.path }}"
     )
     assert "--check-build-env" in next(
         step["run"]
@@ -362,14 +388,8 @@ def test_only_ascend_prefetches_and_other_hardware_lanes_still_run(workflow, job
     )
 
 
-@pytest.mark.parametrize(
-    "workflow,job",
-    [
-        ("integration-tests.yml", "integration-tests"),
-        ("build-wheel-common.yml", "build"),
-    ],
-)
-def test_delivery_does_not_reuse_a_previous_jobs_wheels(tmp_path, workflow, job):
+@pytest.mark.parametrize("workflow,job", CONSUMERS)
+def test_cold_delivery_keeps_both_download_attempts_isolated(tmp_path, workflow, job):
     data = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())
     steps = data["jobs"][job]["steps"]
     prepare = next(step for step in steps if step.get("id") == "wheelhouse")
@@ -385,24 +405,179 @@ def test_delivery_does_not_reuse_a_previous_jobs_wheels(tmp_path, workflow, job)
             env={
                 **os.environ,
                 "RUNNER_TEMP": str(tmp_path),
+                "RUNNER_WORKSPACE": str(tmp_path / "repository"),
+                "COHORT_SHA256": "1" * 64,
                 "GITHUB_OUTPUT": str(output),
             },
             check=True,
             capture_output=True,
             timeout=10,
         )
-        path = Path(output.read_text().strip().removeprefix("path="))
-        assert path.parent == tmp_path
-        assert list(path.iterdir()) == []
-        directories.append(path)
-    assert directories[0] != directories[1]
+        paths = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        assert "cached-path" not in paths
+        initial, retry = Path(paths["path"]), Path(paths["retry-path"])
+        assert initial.parent == retry.parent
+        assert initial.parent.parent == tmp_path
+        for path in (initial, retry):
+            assert list(path.iterdir()) == []
+            (path / "partial.whl").touch()
+            directories.append(path)
+    assert len(set(directories)) == 4
     assert (old / "old-release.whl").read_bytes() == b"previous cohort"
-    receive = next(
-        step for step in steps if step.get("uses") == "actions/download-artifact@v4"
+
+
+def _cache_cli(action, directory, cache_root, digest):
+    return subprocess.run(
+        [
+            sys.executable,
+            str(CACHE_SCRIPT),
+            action,
+            "--directory",
+            str(directory),
+            "--cache-root",
+            str(cache_root),
+            "--cohort-sha256",
+            digest,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
-    setup = next(
-        step for step in steps if "TORCH_FL_CPU_TORCH_WHEELHOUSE" in step.get("env", {})
+
+
+@pytest.mark.parametrize("workflow,job", CONSUMERS)
+def test_warm_wheelhouse_supplies_a_private_snapshot(tmp_path, workflow, job):
+    data = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())
+    steps = data["jobs"][job]["steps"]
+    prepare = next(step for step in steps if step.get("id") == "wheelhouse")
+    delivered = tmp_path / "cold-job"
+    delivered.mkdir()
+    checksum = _cohort(delivered)
+    expected = CPU.digest(delivered / "cohort.json")
+    cache_root = tmp_path / ".torch-fl-ascend-wheelhouse"
+    stored = _cache_cli("store", delivered, cache_root, expected)
+    assert stored.returncode == 0, stored.stdout + stored.stderr
+    output = tmp_path / "github-output"
+    done = subprocess.run(
+        ["bash", "-c", prepare["run"]],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "RUNNER_TEMP": str(tmp_path),
+            "RUNNER_WORKSPACE": str(tmp_path / "repository"),
+            "COHORT_SHA256": expected,
+            "GITHUB_OUTPUT": str(output),
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
-    expected = "${{ steps.wheelhouse.outputs.path }}"
-    assert receive["with"]["path"] == expected
-    assert setup["env"]["TORCH_FL_CPU_TORCH_WHEELHOUSE"] == expected
+    assert done.returncode == 0, done.stdout + done.stderr
+    paths = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    restored = Path(paths["cached-path"])
+    assert restored.parent.parent == tmp_path
+    assert CPU.verify(restored, VERSION, checksum, INDEX)["torch_wheel"] == TORCH
+    (restored / TORCH).write_bytes(b"job-local change")
+    assert CPU.digest(cache_root / "cohort" / TORCH) == checksum
+
+
+@pytest.mark.parametrize("damage", ["different-cohort", "truncated", "extra-file"])
+def test_invalid_cache_is_a_cold_miss_and_can_be_replaced(tmp_path, damage):
+    delivered = tmp_path / "delivered"
+    delivered.mkdir()
+    _cohort(delivered)
+    expected = CPU.digest(delivered / "cohort.json")
+    cache_root = tmp_path / "cache"
+    assert _cache_cli("store", delivered, cache_root, expected).returncode == 0
+    entry = cache_root / "cohort"
+    if damage == "truncated":
+        (entry / TORCH).write_bytes(b"truncated")
+    elif damage == "extra-file":
+        (entry / "unexpected.tar.gz").touch()
+    restored = tmp_path / "restored"
+    tested_digest = "0" * 64 if damage == "different-cohort" else expected
+    done = _cache_cli("restore", restored, cache_root, tested_digest)
+    assert done.returncode == 1
+    assert not restored.exists()
+    (cache_root / ".cohort.pending").mkdir()
+    assert _cache_cli("store", delivered, cache_root, expected).returncode == 0
+    assert sorted(path.name for path in cache_root.iterdir()) == ["cohort", "lock"]
+    assert _cache_cli("restore", restored, cache_root, expected).returncode == 0
+
+
+@pytest.mark.parametrize("workflow,job", CONSUMERS)
+@pytest.mark.parametrize(
+    "damage,message",
+    [
+        (None, "Verified CPU Torch artifact"),
+        ("no-output", "No completed download of the pinned Ascend wheelhouse"),
+        ("manifest", "Delivered manifest differs from the hosted Ascend wheel cohort"),
+        ("missing", "file set differs from its manifest"),
+        ("checksum", "CPU wheelhouse checksum mismatch"),
+        ("vendor-pin", "Published wheel differs from the pinned artifact"),
+    ],
+)
+def test_only_verified_delivery_is_passed_to_setup(
+    tmp_path, workflow, job, damage, message
+):
+    data = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())
+    verify = next(
+        step
+        for step in data["jobs"][job]["steps"]
+        if step.get("id") == "verify-wheelhouse"
+    )
+    wheelhouse = tmp_path / "received wheels"
+    wheelhouse.mkdir()
+    pins = {
+        "CPU_TORCH_VERSION_DEFAULT": VERSION,
+        "CPU_TORCH_INDEX_URL_DEFAULT": INDEX,
+        "CPU_TORCH_WHEEL_SHA256_ascend": _cohort(wheelhouse),
+    }
+    manifest = wheelhouse / "cohort.json"
+    record = json.loads(manifest.read_text())
+    for package in ("FLAGTREE", "FLAGGEMS", "FLAGCX"):
+        name = f"{package.lower()}-1.0-py3-none-any.whl"
+        payload = package.encode()
+        checksum = hashlib.sha256(payload).hexdigest()
+        (wheelhouse / name).write_bytes(payload)
+        record["files"][name] = checksum
+        pins[f"{package}_WHEEL_ascend"] = name
+        pins[f"{package}_WHEEL_SHA256_ascend"] = checksum
+    manifest.write_text(json.dumps(record))
+    if damage == "missing":
+        (wheelhouse / TORCH).unlink()
+    elif damage == "checksum":
+        (wheelhouse / TORCH).write_bytes(b"truncated")
+    elif damage == "vendor-pin":
+        pins["FLAGCX_WHEEL_SHA256_ascend"] = "0" * 64
+
+    scripts = tmp_path / ".github/scripts"
+    scripts.mkdir(parents=True)
+    (scripts / SCRIPT.name).symlink_to(SCRIPT)
+    (scripts.parent / "version-pins.env").write_text(
+        "".join(f"{name}={value}\n" for name, value in pins.items())
+    )
+    output = tmp_path / "github-output"
+    output.touch()
+    done = subprocess.run(
+        ["bash", "-c", verify["run"]],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "WHEELHOUSE_PATH": "" if damage == "no-output" else str(wheelhouse),
+            "COHORT_SHA256": "0" * 64 if damage == "manifest" else CPU.digest(manifest),
+            "CACHED_WHEELHOUSE": "",
+            "CACHE_ROOT": str(tmp_path / "cache"),
+            "GITHUB_OUTPUT": str(output),
+        },
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert message in done.stdout + done.stderr
+    if damage:
+        assert done.returncode != 0
+        assert not output.read_text()
+    else:
+        assert done.returncode == 0, done.stderr
+        assert output.read_text() == f"path={wheelhouse}\n"

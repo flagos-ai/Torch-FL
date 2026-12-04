@@ -15,6 +15,8 @@ on:
     outputs:
       artifact_name:
         value: ${{ jobs.prepare.outputs.artifact_name }}
+      cohort_sha256:
+        value: ${{ jobs.prepare.outputs.cohort_sha256 }}
 
 permissions:
   contents: read
@@ -26,6 +28,7 @@ jobs:
     timeout-minutes: 45
     outputs:
       artifact_name: ${{ steps.download.outputs.artifact_name }}
+      cohort_sha256: ${{ steps.download.outputs.cohort_sha256 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,7 +55,9 @@ jobs:
             --release-wheel flag-gems "$FLAGGEMS_VERSION_DEFAULT" "$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-ascend/simple" "$FLAGGEMS_WHEEL_ascend" "$FLAGGEMS_WHEEL_SHA256_ascend" \
             --release-wheel flagcx "$FLAGCX_VERSION_ascend" "$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-ascend/simple" "$FLAGCX_WHEEL_ascend" "$FLAGCX_WHEEL_SHA256_ascend"
           suffix="$(python -c 'import uuid; print(uuid.uuid4().hex)')"
+          manifest=$(sha256sum "$directory/cohort.json")
           printf 'artifact_name=published-wheels-ascend-%s\n' "$suffix" >> "$GITHUB_OUTPUT"
+          printf 'cohort_sha256=%s\n' "${manifest%% *}" >> "$GITHUB_OUTPUT"
           printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:

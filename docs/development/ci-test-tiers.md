@@ -39,6 +39,14 @@ the existing retry helper falls back to the pinned primary index with the same
 version and options. An explicitly empty `TORCH_FL_CPU_TORCH_MIRROR_INDEX_URL`
 disables mirror selection; a failed primary install remains a failure.
 
+Ascend integration and release builds receive the same pinned CPU Torch and
+vendor wheel cohort from their hosted prefetch job. The hosted manifest digest
+identifies the full cohort, including Torch dependencies. A runner may restore
+a verified copy from its work volume into a fresh job directory. A miss uses the
+hosted artifact and retries once if the first download lacks its completion
+output. Provisioning starts after verifying the manifest, files and published
+checksums. The runner keeps one complete cohort for its next job.
+
 Platform jobs run in parallel. Within each job, groups run in manifest order
 by default. On Hygon, the native wheel build starts alongside the integration
 environment check when the runner verifies eight distinct devices and the
