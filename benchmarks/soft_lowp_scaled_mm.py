@@ -1,20 +1,24 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compare FlagOS software FP8 GEMM with NVIDIA native FP8 GEMM."""
+"""Compare FlagOS FP8 scaled GEMM with NVIDIA native FP8 GEMM."""
 
 import argparse
 import hashlib
 import json
 import os
 from importlib.metadata import version
+from math import isfinite
 from pathlib import Path
 from statistics import median
+from tempfile import TemporaryDirectory
+from time import perf_counter_ns
 
 PRECISION_SHAPES = ((1, 528, 64), (33, 96, 48), (128, 512, 256))
 PERFORMANCE_SHAPES = ((1, 4096, 4096), (128, 4096, 4096))
 BOUNDARY_SHAPE = (1, 16, 16)
 MINIMUM_BF16_RATIO = 0.70
+WALL_TIMER = "synchronized wall"
 
 
 def cpu_inputs(torch, shape):
@@ -113,30 +117,91 @@ def capture_precision(torch, device, workload_precision=False):
     return cases
 
 
-def measure(torch, flagos, run, repeats):
+def _event_samples(torch, flagos, run, repeats):
+    event = getattr(flagos, "Event", None)
+    try:
+        if event is None:
+            start = torch.Event(device="flagos", enable_timing=True)
+            end = torch.Event(device="flagos", enable_timing=True)
+        else:
+            start = event(enable_timing=True)
+            end = event(enable_timing=True)
+    except RuntimeError:
+        return None
+    samples = []
+    for _ in range(repeats):
+        try:
+            start.record()
+        except RuntimeError:
+            return None
+        run()
+        try:
+            end.record()
+            end.synchronize()
+            duration = start.elapsed_time(end)
+        except RuntimeError:
+            return None
+        if not isfinite(duration) or duration <= 0:
+            return None
+        samples.append(duration)
+    return samples, type(start).__name__
+
+
+def measure(torch, flagos, run, repeats, *, use_events=True):
     for _ in range(3):
         run()
     flagos.synchronize()
-    start = torch.Event(device="flagos", enable_timing=True)
-    end = torch.Event(device="flagos", enable_timing=True)
     allocated = flagos.memory_stats()["allocated_bytes"]
     flagos.reset_peak_memory_stats()
-    samples = []
-    for _ in range(repeats):
-        start.record()
-        run()
-        end.record()
-        end.synchronize()
-        samples.append(start.elapsed_time(end))
+    timings = _event_samples(torch, flagos, run, repeats) if use_events else None
+    if timings is None:
+        flagos.synchronize()
+        flagos.reset_peak_memory_stats()
+        samples = []
+        for _ in range(repeats):
+            start = perf_counter_ns()
+            run()
+            flagos.synchronize()
+            samples.append((perf_counter_ns() - start) / 1e6)
+        timings = samples, WALL_TIMER
+    samples, timer = timings
     peak = flagos.memory_stats()["peak_allocated_bytes"]
     return {
         "p50_ms": median(samples),
-        "timer": type(start).__name__,
+        "timer": timer,
         "peak_temporary_bytes": peak - allocated,
     }
 
 
-def benchmark_bf16(torch, flagos, device, repeats):
+def _trace_bf16_mm(torch, run, device):
+    """Verify the BF16 operator inputs, including nested ATen calls."""
+    with TemporaryDirectory(prefix="torch-fl-bf16-") as directory:
+        path = Path(directory) / "execution.json"
+        observer = torch.profiler.ExecutionTraceObserver().register_callback(str(path))
+        # ATen execution tracing does not require the device runtime profiler.
+        try:
+            observer.start()
+            output = run()
+        finally:
+            observer.unregister_callback()
+        trace = json.loads(path.read_text())
+
+    operand_devices = set()
+    for node in trace["nodes"]:
+        if node["name"] not in ("aten::mm", "aten::mm.out"):
+            continue
+        a, b = node["inputs"]["values"][:2]
+        # PyTorch's execution trace encodes each tensor's device in field 6.
+        operand_devices.add((a[5], b[5]))
+    target = str(device)
+    if ("cpu", "cpu") in operand_devices:
+        raise RuntimeError("BF16 baseline executes aten::mm on CPU")
+    if (target, target) not in operand_devices:
+        raise RuntimeError(f"BF16 baseline trace has no aten::mm on {target}")
+    return output, sorted(operand_devices)
+
+
+def benchmark_bf16(torch, flagos, device, repeats, *, allocate_output=False):
     results = []
     for shape in PERFORMANCE_SHAPES:
         m, _, n = shape
@@ -147,19 +212,49 @@ def benchmark_bf16(torch, flagos, device, repeats):
         expected = (left.float() @ right.float()).bfloat16()
         a16, b16 = left.to(device), right.to(device)
         fp8 = to_device(torch, inputs, device)
-        out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+        if allocate_output:
 
-        def bf16_mm():
-            return torch.mm(a16, b16, out=out)
+            def bf16_mm():
+                return torch.mm(a16, b16)
 
-        def software_fp8_mm():
-            return torch.ops.aten._scaled_mm.out(*fp8, out=out)
+            def fp8_mm():
+                return torch._scaled_mm(*fp8, out_dtype=torch.bfloat16)
 
-        baseline_error = (bf16_mm().cpu().float() - expected.float()).abs().max().item()
-        torch.testing.assert_close(software_fp8_mm().cpu(), expected, atol=0, rtol=0)
+        else:
+            out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
+
+            def bf16_mm():
+                return torch.mm(a16, b16, out=out)
+
+            def fp8_mm():
+                return torch.ops.aten._scaled_mm.out(*fp8, out=out)
+
+        # Check provenance before timing. The result device alone cannot
+        # detect a vendor wrapper that computes on CPU and copies back.
+        baseline, traced_devices = (
+            _trace_bf16_mm(torch, bf16_mm, device)
+            if device.type != "cpu"
+            else (bf16_mm(), [])
+        )
+        if (
+            baseline.shape != expected.shape
+            or baseline.dtype != expected.dtype
+            or baseline.device != device
+        ):
+            raise RuntimeError(f"Unexpected BF16 baseline output for {shape}")
+        baseline_error = (baseline.cpu().float() - expected.float()).abs().max().item()
+        del baseline
+        torch.testing.assert_close(fp8_mm().cpu(), expected, atol=0, rtol=0)
         bf16 = measure(torch, flagos, bf16_mm, repeats)
-        f7 = measure(torch, flagos, software_fp8_mm, repeats)
+        f7 = measure(
+            torch, flagos, fp8_mm, repeats, use_events=bf16["timer"] != WALL_TIMER
+        )
+        if bf16["timer"] != f7["timer"]:
+            bf16 = measure(torch, flagos, bf16_mm, repeats, use_events=False)
+            if f7["timer"] != WALL_TIMER:
+                f7 = measure(torch, flagos, fp8_mm, repeats, use_events=False)
         bf16["max_abs_error_vs_fp32_rounded"] = baseline_error
+        bf16["aten_mm_operand_devices"] = traced_devices
         bf16["input_bytes"] = sum(x.untyped_storage().nbytes() for x in (a16, b16))
         f7["input_bytes"] = sum(x.untyped_storage().nbytes() for x in fp8)
         results.append(
@@ -168,7 +263,7 @@ def benchmark_bf16(torch, flagos, device, repeats):
                 "bf16": bf16,
                 "software_fp8": f7,
                 "bf16_ms_over_software_fp8_ms": bf16["p50_ms"] / f7["p50_ms"],
-                "output_bytes": out.untyped_storage().nbytes(),
+                "output_bytes": expected.untyped_storage().nbytes(),
             }
         )
     return results
@@ -180,7 +275,9 @@ def passes_bf16_floor(rows):
         len(rows) == len(PERFORMANCE_SHAPES)
         and shapes == set(PERFORMANCE_SHAPES)
         and all(
-            row["bf16_ms_over_software_fp8_ms"] >= MINIMUM_BF16_RATIO for row in rows
+            isfinite(row["bf16_ms_over_software_fp8_ms"])
+            and row["bf16_ms_over_software_fp8_ms"] >= MINIMUM_BF16_RATIO
+            for row in rows
         )
     )
 
@@ -212,9 +309,11 @@ def capture(args):
         flagos = torch_fl.flagos
         flagos.set_device(args.device)
         device = torch.device("flagos", args.device)
-        supported = getattr(torch.ops.flagos, "_has_software_scaled_mm", None)
+        supported = getattr(torch.ops.flagos, "_has_fp8_scaled_mm", None)
+        if supported is None:
+            supported = getattr(torch.ops.flagos, "_has_software_scaled_mm", None)
         if supported is None or not supported():
-            raise RuntimeError("The installed Torch-FL wheel lacks software FP8 GEMM")
+            raise RuntimeError("The installed Torch-FL wheel lacks FP8 scaled GEMM")
         torch.ops.flagos.strict_host_routes(True)
         metadata.update(
             device=f"{build_info().vendor}:{args.device}",
@@ -225,12 +324,15 @@ def capture(args):
     performance = []
     passed = True
     if args.benchmark:
-        performance = benchmark_bf16(torch, flagos, device, args.repeats)
+        performance = benchmark_bf16(
+            torch, flagos, device, args.repeats, allocate_output=args.allocate_output
+        )
         passed = passes_bf16_floor(performance)
         metadata.update(
             minimum_bf16_ratio=MINIMUM_BF16_RATIO,
             repeats=args.repeats,
             performance_passed=passed,
+            benchmark_output="allocated" if args.allocate_output else "preallocated",
         )
     torch.save({**metadata, "cases": cases, "performance": performance}, args.output)
     print(
@@ -304,6 +406,11 @@ def main():
     run.add_argument("--output", type=Path, required=True)
     run.add_argument("--benchmark", action="store_true")
     run.add_argument(
+        "--allocate-output",
+        action="store_true",
+        help="Compare the allocating PyTorch APIs on a wheel without a BF16 mm.out route.",
+    )
+    run.add_argument(
         "--workload-precision",
         action="store_true",
         help="Also capture the performance shapes and a normally distributed FP8 workload.",
@@ -320,6 +427,8 @@ def main():
         return compare(args)
     if args.benchmark and args.backend != "flagos":
         parser.error("--benchmark requires --backend flagos")
+    if args.allocate_output and not args.benchmark:
+        parser.error("--allocate-output requires --benchmark")
     if args.repeats < 1:
         parser.error("--repeats must be positive")
     return capture(args)
