@@ -2685,6 +2685,7 @@ NVIDIA_NATIVE_HOST_SDK_OPS = frozenset(
         "random_",
         "random_.from",
         "random_.to",
+        "randperm.generator_out",
         "scatter.src",
         "scatter_.src",
     }

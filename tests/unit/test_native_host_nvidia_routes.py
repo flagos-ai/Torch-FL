@@ -56,6 +56,7 @@ def test_native_host_claims_do_not_duplicate_an_existing_nvidia_wrapper():
         "random_",
         "random_.from",
         "random_.to",
+        "randperm.generator_out",
         "scatter.src",
         "scatter_.src",
         "topk",

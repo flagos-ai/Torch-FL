@@ -11,6 +11,7 @@
   m.impl("random_", WrapperRandomInplace);
   m.impl("random_.from", WrapperRandomInplaceFrom);
   m.impl("random_.to", WrapperRandomInplaceTo);
+  m.impl("randperm.generator_out", WrapperRandpermGeneratorOut);
   m.impl("scatter.src", WrapperScatterSrc);
   m.impl("scatter_.src", WrapperScatterInplaceSrc);
   m.impl("topk", WrapperTopk);
