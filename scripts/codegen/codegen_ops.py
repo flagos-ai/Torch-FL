@@ -1353,8 +1353,12 @@ def gen_flaggems_python_kernel(
             )
         if op in FLAGGEMS_HCU_METADATA_ADAPTERS:
             target = FLAGGEMS_HCU_METADATA_ADAPTERS[op]
+            guard = "defined(USE_DCU)"
+            if op == "transpose.int":
+                # MetaX can create the view even when FlagGems lacks transpose.
+                guard += " || defined(USE_MACA)"
             prelude += (
-                "#if defined(USE_DCU)\n"
+                f"#if {guard}\n"
                 f"  return at::native::flagos::{target}({', '.join(n for _, n in args)});\n"
                 "#endif\n"
             )
