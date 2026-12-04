@@ -974,6 +974,9 @@ def main():
             args.functions = sorted(
                 set(args.functions) | {"nll_loss_nd_forward", "nll_loss_nd_backward"}
             )
+        elif full_build and vendor == "hygon":
+            # The Hygon SDPA route calls this public export outside _FULL_CONFIG.
+            args.functions = sorted({*args.functions, "scaled_dot_product_attention"})
         functions = [getattr(flag_gems, name) for name in args.functions]
         registry_functions = [
             function
