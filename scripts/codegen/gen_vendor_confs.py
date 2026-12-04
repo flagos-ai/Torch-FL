@@ -2663,7 +2663,21 @@ NATIVE_HOST_FLAGGEMS_OPS = {
             "slice.Tensor",
         }
     ),
+    "nvidia": frozenset(
+        {
+            "_log_softmax_backward_data",
+            "_softmax_backward_data",
+            "native_layer_norm_backward",
+            "sum.dim_IntList",
+        }
+    ),
 }
+
+# These CUB and Thrust routes are built into the CPU-Torch NVIDIA Native Host wheel.
+# Keep the ordinary FlagGems coverage and optional vendor precision rules separate.
+NVIDIA_NATIVE_HOST_SDK_OPS = frozenset(
+    {"gather", "max.dim", "scatter.src", "scatter_.src"}
+)
 
 # On Ascend910C, these ACLNN routes keep paired eager Qwen3-0.6B BF16
 # logits and training samples aligned and avoid slower or unlowered host calls.
@@ -4134,6 +4148,8 @@ def native_host_routes(platform: str, base: dict) -> dict:
                 f"Ascend native host routes have no ACLNN kernel: {sorted(missing)}"
             )
         routes.update({op: platform for op in ASCEND_NATIVE_HOST_ACLNN})
+    elif platform == "nvidia":
+        routes.update({op: platform for op in NVIDIA_NATIVE_HOST_SDK_OPS})
     operators = NATIVE_HOST_FLAGGEMS_OPS.get(platform, frozenset())
     # A sparse ordinary config can omit operations backed by common wrappers.
     missing = operators - routes.keys() - python_ops
@@ -4163,7 +4179,12 @@ def render_native_host_config(
         for op in registered_impls(generated / "foreach_host.cc"):
             routes[op] = platform
     _reject_boxing_routes(f"backends_{platform}.conf", routes)
-    text = render(platform, "", routes, include_gap_notes=False)
+    text = render(
+        platform,
+        platform if platform == "nvidia" else "",
+        routes,
+        include_gap_notes=False,
+    )
     if platform == "metax":
         from native_host_policy import (
             NATIVE_SDK_PRECISION,
@@ -4184,6 +4205,10 @@ def render_native_host_config(
         text = render_config_routes(
             text, platform, policy=NATIVE_SDK_PRECISION[platform]
         )
+    elif platform == "nvidia":
+        from native_host_policy import render_config_routes
+
+        text = render_config_routes(text, platform)
     elif platform == "ascend":
         from native_host_policy import precision_policy, render_config_routes
 

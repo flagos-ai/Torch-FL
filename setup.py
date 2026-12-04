@@ -794,6 +794,7 @@ _NATIVE_HOST_CONFIG_VENDORS = (
     "cambricon",
     "iluvatar",
     "metax",
+    "nvidia",
     "thead",
 )
 

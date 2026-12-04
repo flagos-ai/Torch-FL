@@ -1358,6 +1358,68 @@ def gen_flaggems_python_kernel(
                 f"  return at::native::flagos::{target}({', '.join(n for _, n in args)});\n"
                 "#endif\n"
             )
+        nvidia_training_calls = {
+            "_softmax": "TryOrderedSoftmax(self, dim, half_to_float, false)",
+            "_log_softmax": "TryOrderedSoftmax(self, dim, half_to_float, true)",
+            "_softmax_backward_data": (
+                "TryOrderedSoftmaxBackward(grad_output, output, dim, input_dtype, false)"
+            ),
+            "_log_softmax_backward_data": (
+                "TryOrderedSoftmaxBackward(grad_output, output, dim, input_dtype, true)"
+            ),
+            "neg": "TryOrderedNeg(self)",
+            "all.dim": "TryAllLast(self, dim, keepdim)",
+        }
+        if op in nvidia_training_calls:
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                f"  if (auto result = ::flagos::nvidia::{nvidia_training_calls[op]}; result.defined())\n"
+                "    return result;\n"
+                "#endif\n"
+            )
+        if op in ("gelu", "gelu_backward"):
+            gradient = "grad_output" if op == "gelu_backward" else "{}"
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                '  if (approximate == "none") {\n'
+                f"    if (auto result = ::flagos::nvidia::TryOrderedGelu(self, {gradient}); result.defined())\n"
+                "      return result;\n"
+                "  }\n"
+                "#endif\n"
+            )
+        if op in ("addcdiv_", "addcmul_"):
+            divide = "true" if op == "addcdiv_" else "false"
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                f"  if (::flagos::nvidia::TryOrderedAddProduct(self, tensor1, tensor2, value, {divide}))\n"
+                "    return self;\n"
+                "#endif\n"
+            )
+        if op in ("sum", "sum.dim_IntList", "mean", "mean.dim", "linalg_vector_norm"):
+            reduction = (
+                "L2Norm"
+                if op == "linalg_vector_norm"
+                else "Mean"
+                if op.startswith("mean")
+                else "Sum"
+            )
+            reduction_args = (
+                "dim, keepdim"
+                if "." in op or op == "linalg_vector_norm"
+                else "std::nullopt, false"
+            )
+            dtype_guard = "!dtype || *dtype == at::kFloat"
+            if op == "linalg_vector_norm":
+                dtype_guard = f"ord.equal(2.0) && ({dtype_guard})"
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                f"  if ({dtype_guard}) {{\n"
+                "    if (auto result = ::flagos::nvidia::TryOrderedReduction(\n"
+                f"            self, {reduction_args}, ::flagos::nvidia::Fp32Reduction::{reduction}); result.defined())\n"
+                "      return result;\n"
+                "  }\n"
+                "#endif\n"
+            )
         if op in ("mm", "mm.out", "bmm", "bmm.out"):
             out_arg = ", &out" if op.endswith(".out") else ""
             returned = "out" if out_arg else "result"
@@ -1497,6 +1559,10 @@ def gen_flaggems_python_kernel(
         elif op == "linalg_vector_norm":
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (ord.equal(2.0) && !dim.has_value() && (!dtype.has_value() || *dtype == at::kFloat)) {\n"
+                "    if (auto result = ::flagos::nvidia::TryFp32VectorNorm(self, keepdim); result.defined())\n"
+                "      return result;\n"
+                "  }\n"
                 "  if (ord.equal(2.0) && dim.has_value() && dim->size() == 1 &&\n"
                 "      (dim->front() == 1 || dim->front() == 1 - self.dim()) &&\n"
                 "      (!dtype.has_value() || *dtype == at::kBFloat16)) {\n"
@@ -1876,6 +1942,42 @@ def gen_flaggems_python_kernel(
     # Normalize layouts before either the typed or boxed FlagGems call.
     native_names = passed_names[:]
     layout_prelude, layout_names = _dot_contract_prelude(op, args)
+    if op == "native_layer_norm_backward":
+        layout_prelude += (
+            "  auto input_rows = input;\n"
+            "  auto grad_rows = grad_out;\n"
+            "  auto row_shape = normalized_shape;\n"
+            "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            "  const auto dtype = input.scalar_type();\n"
+            "  if (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16) {\n"
+            "    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::native_layer_norm_backward>::call(\n"
+            "        grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask);\n"
+            "  }\n"
+            "  const auto affine_weight = weight.value_or(at::Tensor());\n"
+            "  const auto affine_bias = bias.value_or(at::Tensor());\n"
+            "  const auto [rows, width] =\n"
+            "      at::native::_check_layer_norm_inputs(input, normalized_shape, affine_weight, affine_bias);\n"
+            '  TORCH_CHECK(grad_out.sizes().equals(input.sizes()), "layer norm gradient shape must match input");\n'
+            '  TORCH_CHECK(!output_mask[1] || affine_weight.defined(), "layer norm weight gradient requires weight");\n'
+            '  TORCH_CHECK(!output_mask[2] || affine_bias.defined(), "layer norm bias gradient requires bias");\n'
+            "  if (rows == 0 || width == 0) {\n"
+            "    return {output_mask[0] ? at::empty(input.sizes(), input.options()) : at::Tensor(),\n"
+            "            output_mask[1] ? at::zeros(affine_weight.sizes(), affine_weight.options()) : at::Tensor(),\n"
+            "            output_mask[2] ? at::zeros(affine_bias.sizes(), affine_bias.options()) : at::Tensor()};\n"
+            "  }\n"
+            '  TORCH_CHECK(mean.numel() == rows && rstd.numel() == rows, "layer norm backward requires one mean and rstd per row");\n'
+            "  if (auto result = ::flagos::nvidia::TryOrderedLayerNormBackward(\n"
+            "          grad_out, input, mean, rstd, affine_weight, affine_bias, output_mask, rows, width))\n"
+            "    return std::move(*result);\n"
+            "  // The published host takes its row count from input.shape[0].\n"
+            "  input_rows = input.reshape({rows, width});\n"
+            "  grad_rows = grad_out.reshape({rows, width});\n"
+            "  row_shape = at::IntArrayRef(width);\n"
+            "#endif\n"
+        )
+        layout_names.update(
+            input="input_rows", grad_out="grad_rows", normalized_shape="row_shape"
+        )
     if op == "min":
         # The Kunlunxin full reduction copies its input into a flat work buffer.
         layout_prelude += (
@@ -1916,10 +2018,24 @@ def gen_flaggems_python_kernel(
             "    }\n"
             "  }\n"
             "#endif\n"
+            "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            "  const auto axes = at::native::make_dim_mask(dim, self.dim());\n"
+            "  const auto reduction_dtype = dtype.value_or(c10::isIntegralType(self.scalar_type(), true)\n"
+            "      ? at::kLong : self.scalar_type());\n"
+            "  // FlagGems chooses the accumulation type from its input pointer.\n"
+            "  auto promoted = self.to(reduction_dtype);\n"
+            "  if (self.dim() == 0) return promoted.clone();\n"
+            "  if (!dim || dim->empty()) {\n"
+            "    auto result = at::sum(promoted, reduction_dtype);\n"
+            "    return keepdim ? result.view(at::native::shape_from_dim_mask(self, axes, true)) : result;\n"
+            "  }\n"
+            "  const auto& reduction_input = promoted;\n"
+            "#else\n"
+            "  const auto& reduction_input = collapsed.defined() ? collapsed : self;\n"
+            "#endif\n"
             "  const int64_t leading_axis = 0;\n"
             "  const at::OptionalIntArrayRef reduced_axes = collapsed.defined()\n"
             "      ? at::OptionalIntArrayRef(at::IntArrayRef(leading_axis)) : dim;\n"
-            "  const auto& reduction_input = collapsed.defined() ? collapsed : self;\n"
             "  const bool reduction_keepdim = keepdim && !collapsed.defined();\n"
         )
         layout_names.update(
@@ -1985,6 +2101,12 @@ def gen_flaggems_python_kernel(
     elif category == "tuple_return":
         n = ret_type.count(",") + 1  # ::std::tuple<a,b> -> 2
         unbox = "\n".join(f"  UnboxToFlagos(result[{i}]);" for i in range(n))
+        if op == "native_layer_norm_backward":
+            unbox += (
+                "\n#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (result[0].defined()) result[0] = result[0].view(input.sizes());\n"
+                "#endif"
+            )
         make = ", ".join(f"result[{i}]" for i in range(n))
         body = f"  auto result = {tuple_call(n)};\n{unbox}\n  return {{{make}}};"
     elif category == "out_variant":
@@ -2411,6 +2533,9 @@ def gen_flaggems_out_adapters(funcs):
         "#include <ATen/native/CPUFallback.h>",
         "#include <ATen/ops/embedding_dense_backward_ops.h>",
         '#include "../fallback.h"',
+        "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)",
+        '#include "native_host/backends/nvidia/indexing.h"',
+        "#endif",
         "#if defined(USE_KUNLUNXIN)",
         '#include "../embedding_utils.h"',
         "#endif",
@@ -2427,6 +2552,10 @@ def gen_flaggems_out_adapters(funcs):
             typed=True,
         ),
         f"{result} EmbeddingDenseBackwardNative({args_decl(args)}) {{",
+        "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)",
+        f"  if (auto result = ::flagos::nvidia::TryOrderedEmbeddingBackward({call_args}); result.defined())",
+        "    return result;",
+        "#endif",
         "  auto dtype = grad_output.scalar_type();",
         "  auto index_dtype = indices.scalar_type();",
         "  if ((dtype != at::kFloat && dtype != at::kBFloat16) ||",
@@ -2538,6 +2667,21 @@ def gen_flaggems_out_adapters(funcs):
         "  at::assert_no_internal_overlap(out);",
         "  at::assert_no_partial_overlap(out, self);",
         "  at::assert_no_partial_overlap(out, other);",
+        "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)",
+        "  // Composite mul_.Tensor writes into its original storage through mul.out.",
+        "  if (out.is_same(tensor) && dtype == at::kFloat && !cpu_scalar &&",
+        "      out.layout() == at::kStrided && rhs.layout() == at::kStrided &&",
+        "      rhs.dim() == 0 && out.is_contiguous() && !out.has_names() &&",
+        "      !out.is_neg() && !rhs.is_neg() && !rhs.is_alias_of(out) &&",
+        "      out.numel() <= INT32_MAX - 1024) {",
+        "    auto result = MulInplaceTensorFnSource.Call<at::Tensor>(",
+        "        [] { return at::Tensor{}; }, static_cast<const at::Tensor&>(out), rhs);",
+        "    if (result.defined()) {",
+        "      TORCH_INTERNAL_ASSERT(result.is_same(out));",
+        "      return out;",
+        "    }",
+        "  }",
+        "#endif",
         "  auto result = MulTensorKernelPython(tensor, rhs);",
         '  TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");',
         "  at::native::resize_output(out, result.sizes());",
@@ -2601,15 +2745,30 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         '#include "native_host/backends/nvidia/linalg.h"\n'
         "#endif"
     )
-    nvidia_sdk_include = old_nvidia_sdk_include.replace(
+    nvidia_pointwise_include = old_nvidia_sdk_include.replace(
         "#endif", '#include "native_host/backends/nvidia/pointwise.h"\n#endif'
     )
-    if old_nvidia_sdk_include in refreshed:
-        refreshed = refreshed.replace(old_nvidia_sdk_include, nvidia_sdk_include, 1)
-    elif nvidia_sdk_include not in refreshed:
-        refreshed = refreshed.replace(
-            '#include "ops.h"', '#include "ops.h"\n' + nvidia_sdk_include, 1
-        )
+    nvidia_reduction_include = nvidia_pointwise_include.replace(
+        "#endif", '#include "native_host/backends/nvidia/reduction.h"\n#endif'
+    )
+    nvidia_sdk_include = nvidia_reduction_include.replace(
+        '#include "native_host/backends/nvidia/pointwise.h"',
+        '#include "native_host/backends/nvidia/normalization.h"\n'
+        '#include "native_host/backends/nvidia/pointwise.h"',
+    )
+    if nvidia_sdk_include not in refreshed:
+        for previous in (
+            nvidia_reduction_include,
+            nvidia_pointwise_include,
+            old_nvidia_sdk_include,
+        ):
+            if previous in refreshed:
+                refreshed = refreshed.replace(previous, nvidia_sdk_include, 1)
+                break
+        else:
+            refreshed = refreshed.replace(
+                '#include "ops.h"', '#include "ops.h"\n' + nvidia_sdk_include, 1
+            )
     for header in (
         "#include <ATen/ExpandUtils.h>",
         "#include <ATen/native/CPUFallback.h>",
@@ -2621,6 +2780,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             refreshed = refreshed.replace(include, include + "\n" + header, 1)
     for native_include in (
         "#include <ATen/ScalarOps.h>",
+        "#include <ATen/native/layer_norm.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
         "#include <ATen/ops/full_native.h>",
         "#include <ATen/ops/result_type.h>",
@@ -2643,6 +2803,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("scatter_add_", "inplace", set()),
         ("mul.Tensor", "functional_pure", set()),
         ("native_layer_norm", "tuple_return", set()),
+        ("native_layer_norm_backward", "tuple_return", set()),
         ("sort.stable", "tuple_return", {"stable", "dim", "descending"}),
         ("add_.Tensor", "inplace", {"alpha"}),
         ("sub.Tensor", "functional_pure", {"alpha"}),
@@ -2698,6 +2859,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "scatter_add_": "scatter_add_",
                 "mul.Tensor": "mul",
                 "native_layer_norm": "native_layer_norm",
+                "native_layer_norm_backward": "layer_norm_backward",
                 "sort.stable": "sort_stable",
                 "add_.Tensor": "add_",
                 "sub.Tensor": "sub",
