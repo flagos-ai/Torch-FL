@@ -741,3 +741,38 @@ def test_install_hygon_sqlalchemy_uses_verified_optional_wheelhouse(
     assert [
         line for line in done.stdout.splitlines() if not line.startswith("::")
     ] == expected_calls
+
+
+@pytest.mark.parametrize(
+    ("wheelhouse", "offline_status", "expected_calls"),
+    [
+        ("/prepared", "0", ["offline"]),
+        ("/prepared", "1", ["offline", "online"]),
+        ("", "0", ["online"]),
+    ],
+)
+def test_install_ci_pytest_reporting_uses_verified_optional_wheelhouse(
+    wheelhouse, offline_status, expected_calls
+):
+    done = _run_bash(
+        "pip_retry() {\n"
+        '  test "$PIP_RETRY_MAX_ATTEMPTS" = 1 || return 2\n'
+        '  test "$*" = "--no-index --find-links $TORCH_FL_HYGON_RUNTIME_WHEELHOUSE '
+        '--require-hashes --only-binary=:all: -r .github/hygon-reporting-wheels.txt" || return 2\n'
+        "  echo offline\n"
+        '  return "$OFFLINE_STATUS"\n'
+        "}\n"
+        "install_with_pypi_fallback() {\n"
+        '  test "$*" = "pytest-json-report==1.5.0 coverage==7.10.7" || return 2\n'
+        "  echo online\n"
+        "}\n"
+        "install_ci_pytest_reporting\n",
+        env={
+            "TORCH_FL_HYGON_RUNTIME_WHEELHOUSE": wheelhouse,
+            "OFFLINE_STATUS": offline_status,
+        },
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [
+        line for line in done.stdout.splitlines() if not line.startswith("::")
+    ] == expected_calls

@@ -585,6 +585,18 @@ install_with_pypi_fallback() {
   pip_retry --index-url "$pinned" "$@"
 }
 
+install_ci_pytest_reporting() {
+  local wheelhouse="${TORCH_FL_HYGON_RUNTIME_WHEELHOUSE:-}"
+  if [[ -n "$wheelhouse" ]]; then
+    if PIP_RETRY_MAX_ATTEMPTS=1 pip_retry --no-index --find-links "$wheelhouse" \
+      --require-hashes --only-binary=:all: -r .github/hygon-reporting-wheels.txt; then
+      return 0
+    fi
+    echo "::warning::Prepared Hygon reporting wheels could not be installed. Trying the configured package index."
+  fi
+  install_with_pypi_fallback pytest-json-report==1.5.0 coverage==7.10.7
+}
+
 install_hygon_sqlalchemy() {
   local wheelhouse="${TORCH_FL_HYGON_RUNTIME_WHEELHOUSE:-}"
   if [[ -n "$wheelhouse" && "$PIP_INDEX_URL_ARG" == "$PIP_INDEX_URL_DEFAULT" ]]; then

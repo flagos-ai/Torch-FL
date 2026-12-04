@@ -193,7 +193,7 @@ jobs:
           python -m pip --isolated download --index-url "$PIP_INDEX_URL_DEFAULT" \
             --platform manylinux_2_28_x86_64 --python-version 3.10 --implementation cp --abi cp310 \
             --only-binary=:all: --no-deps --require-hashes --timeout 15 --retries 1 \
-            --dest "$directory" -r .github/hygon-runtime-wheels.txt
+            --dest "$directory" -r .github/hygon-runtime-wheels.txt -r .github/hygon-reporting-wheels.txt
           printf 'directory=%s\nartifact_name=hygon-runtime-wheels-%s\n' \
             "$directory" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Upload the Hygon runtime wheels

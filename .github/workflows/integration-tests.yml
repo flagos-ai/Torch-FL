@@ -287,6 +287,8 @@ jobs:
           --output "$FLAGCICD_REPORT_DIR/hardware-${{ inputs.platform }}.json"
 
       - name: Install pytest JSON reporting
+        env:
+          TORCH_FL_HYGON_RUNTIME_WHEELHOUSE: ${{ steps.hygon-runtime-wheels.outcome == 'success' && steps.hygon-wheelhouse.outputs.path || '' }}
         run: |
           # These are reporting tools: a 403 from the image's pip mirror must not
           # fail a lane whose tests have not run yet. install_with_pypi_fallback
@@ -297,7 +299,7 @@ jobs:
           source .github/scripts/lib/set_env_common.sh
           VENV_PYTHON="$(command -v python)" PIP_RETRY_NO_CACHE=0 \
             PIP_RETRY_TIMEOUT=60 \
-            install_with_pypi_fallback pytest-json-report==1.5.0 coverage==7.10.7
+            install_ci_pytest_reporting
 
       - name: Prepare Python line coverage
         id: coverage-setup
