@@ -329,6 +329,8 @@ class Hosts:
         self.artifacts = self._artifacts()
         self.manifest = json.loads((self.path / "manifest.json").read_text())
         self.package = self.manifest.get("package", "fg_aot")
+        self.compatibility_ops = self.manifest.get("compatibility_ops", {})
+        self.compatibility_sources = {}
         self.source_variant_functions = {}
         if "source_variants" in self.manifest:
             from torch_fl.native_host.source_variants import (
@@ -410,6 +412,8 @@ class Hosts:
             source = Path(inspect.getsourcefile(original)).resolve()
             if hashlib.sha256(source.read_bytes()).hexdigest() != record["sha256"]:
                 raise RuntimeError(f"FlagGems host source changed: {name}")
+            if name in self.compatibility_ops:
+                self.compatibility_sources[source] = record["sha256"]
             self.originals[name] = original
             self.modules[name] = importlib.import_module(
                 self.package + "." + module_name(name)
@@ -456,9 +460,16 @@ class Hosts:
             jit = entry.jit_function
             source = Path(inspect.getsourcefile(jit.fn)).resolve()
             generated = self.generated_kernel_sources.get(source)
-            if "flag_gems" not in source.parts and generated is None:
+            expected = self.compatibility_sources.get(source)
+            if (
+                "flag_gems" not in source.parts
+                and generated is None
+                and expected is None
+            ):
                 raise RuntimeError(f"device kernel is not from FlagGems: {source}")
             source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+            if expected is not None and source_hash != expected:
+                raise RuntimeError(f"compatibility kernel source changed: {source}")
             vendor = self.manifest["backend"]["vendor"]
             self.provenance.append(
                 {
@@ -797,6 +808,12 @@ class Hosts:
             setattr(flag_gems, name, function)
             if hasattr(flag_gems.ops, name):
                 setattr(flag_gems.ops, name, function)
+        # The generated reduction routes import these package-level entry points.
+        for module_name, names in self.compatibility_ops.items():
+            original = self.originals[module_name]
+            compiled = self.modules[module_name]
+            for name in names:
+                setattr(original, name, getattr(compiled, name))
         if self.manifest.get("typed_hosts"):
             from .typed import activate
 

@@ -958,7 +958,8 @@ def main():
         # wheel. Preserve Python's NameError only if that branch is executed.
         Options.error_on_unknown_names = False
 
-        if args.functions is None:
+        full_build = args.functions is None
+        if full_build:
             args.functions = sorted(
                 {
                     function.__name__
@@ -986,8 +987,21 @@ def main():
             manifest["source_variants"] = policy
         if bytecode:
             manifest["source_variant_bytecode"] = bytecode
+        from torch_fl.compat.flaggems import reductions
+
+        compatibility_names = [
+            name for name in reductions.__all__ if full_build or name in args.functions
+        ]
+        compatibility_functions = [
+            getattr(reductions, name) for name in compatibility_names
+        ]
+        if compatibility_functions:
+            manifest["compatibility_ops"] = {reductions.__name__: compatibility_names}
         modules = collect_modules(
-            functions + registry_functions + list(alternatives.values())
+            functions
+            + registry_functions
+            + list(alternatives.values())
+            + compatibility_functions
         )
         for family, name, key in (
             ("pad", "flag_gems.ops.pad", "padding_ranks"),
