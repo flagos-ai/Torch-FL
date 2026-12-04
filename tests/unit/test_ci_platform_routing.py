@@ -278,15 +278,23 @@ def test_platform_tests_and_manifest_use_the_resolved_source():
     config_workflow = _workflow("load-platform-config.yml")
     config_inputs = config_workflow[True]["workflow_call"]["inputs"]
     assert {"checkout_repository", "checkout_ref"} <= config_inputs.keys()
+    config_steps = config_workflow["jobs"]["configuration"]["steps"]
     config_checkout = next(
-        step
-        for step in config_workflow["jobs"]["configuration"]["steps"]
-        if step.get("name") == "Checkout source data"
-    )["with"]
-    assert config_checkout["repository"] == (
+        step for step in config_steps if step.get("name") == "Checkout source data"
+    )
+    assert config_checkout["with"]["repository"] == (
         "${{ inputs.checkout_repository || github.repository }}"
     )
-    assert config_checkout["ref"] == "${{ inputs.checkout_ref || github.ref }}"
+    assert config_checkout["with"]["ref"] == "${{ inputs.checkout_ref || github.ref }}"
+    assert config_checkout["if"] == (
+        "(inputs.checkout_repository || github.repository) != github.repository || "
+        "(inputs.checkout_ref || github.ref) != github.workflow_sha"
+    )
+    config_load = next(step for step in config_steps if step.get("id") == "config")
+    assert config_load["env"]["SOURCE_DIR"] == (
+        "${{ steps.source-checkout.outcome == 'skipped' && 'control' || 'source' }}"
+    )
+    assert '--source "$SOURCE_DIR"' in config_load["run"]
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)

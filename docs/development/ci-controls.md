@@ -175,9 +175,10 @@ checks the plan hash, source SHA, trusted control SHA, profile, current run and
 requested lane against the producer's compact context. Missing, modified or
 mismatched plans fail before hardware scheduling; they never trigger an implicit
 standalone compilation. Trusted control scripts are checked out at
-`github.workflow_sha` before source data is checked out. CPU planning and
-configuration jobs use sibling `control/` and `source/` directories; a path or
-symlink submitted inside the source tree cannot redirect the trusted checkout.
+`github.workflow_sha`. The lane configuration reuses that checkout when the
+requested source repository and commit match it exactly. CPU planning and lane
+configuration for a different source use sibling `control/` and `source/`
+directories so source content cannot redirect the trusted checkout.
 Configuration outputs remain relative to the hardware job's source checkout.
 
 One planning call reads each platform file once. Routing, manifest composition

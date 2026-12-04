@@ -134,6 +134,10 @@ jobs:
           path: control
           persist-credentials: false
       - name: Checkout source data
+        id: source-checkout
+        if: >-
+          (inputs.checkout_repository || github.repository) != github.repository ||
+          (inputs.checkout_ref || github.ref) != github.workflow_sha
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.checkout_repository || github.repository }}
@@ -152,6 +156,7 @@ jobs:
       - name: Load and validate platform configuration
         id: config
         env:
+          SOURCE_DIR: ${{ steps.source-checkout.outcome == 'skipped' && 'control' || 'source' }}
           PLATFORM: ${{ inputs.platform }}
           TEST_PROFILE: ${{ inputs.test_profile || 'pr' }}
           PLAN_ARTIFACT: ${{ inputs.execution_plan_artifact }}
@@ -160,7 +165,7 @@ jobs:
           set -euo pipefail
           command=(
             python control/.github/scripts/platform_config.py
-            --source source
+            --source "$SOURCE_DIR"
             --lane "$PLATFORM"
             --profile "$TEST_PROFILE"
           )

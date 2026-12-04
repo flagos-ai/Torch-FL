@@ -976,6 +976,7 @@ def test_real_workflow_commands_keep_control_isolated_from_source_symlinks(
         "GITHUB_RUN_ATTEMPT": "1",
         "GITHUB_OUTPUT": str(tmp_path / "plan-outputs"),
         "RUNNER_TEMP": str(temporary),
+        "SOURCE_DIR": "source",
         "PLATFORM": "nvidia",
         "PLAN_ARTIFACT": "",
         "PLAN_CONTEXT": "",
