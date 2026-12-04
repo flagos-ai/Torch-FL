@@ -219,6 +219,54 @@ def test_main_ci_runs_the_issue_checker_from_the_main_after_this_change():
     )
 
 
+def test_native_host_wheel_upload_falls_back_to_bounded_diagnostics():
+    integration = _workflow("integration-tests.yml")["jobs"]["integration-tests"]
+    steps = integration["steps"]
+    full = next(
+        step for step in steps if step.get("id") == "retain-native-host-evidence"
+    )
+    diagnostics = next(
+        step for step in steps if step.get("name") == "Retain native-host diagnostics"
+    )
+    evidence_root = "${{ steps.native-host-evidence.outputs.directory }}"
+    artifact_scope = "${{ inputs.platform }}-${{ github.run_attempt }}"
+    assert "steps.native-host-evidence.outcome == 'success'" in full["if"]
+    assert full["uses"] == diagnostics["uses"] == "actions/upload-artifact@v4"
+    assert full["continue-on-error"] is True
+    assert full["timeout-minutes"] == 4
+    assert (
+        full["with"]["compression-level"]
+        == "${{ steps.native-host-evidence.outputs.compact == 'true' && 6 || 0 }}"
+    )
+    assert full["with"]["name"] == f"native-host-{artifact_scope}"
+    assert full["with"]["path"].splitlines()[0] == f"{evidence_root}/"
+
+    assert diagnostics["if"] == (
+        "${{ !cancelled() && (steps.retain-native-host-evidence.outcome == 'failure'"
+        " || steps.retain-native-host-evidence.outcome == 'cancelled') }}"
+    )
+    assert diagnostics["timeout-minutes"] == 2
+    assert not diagnostics.get("continue-on-error", False)
+    assert diagnostics["with"]["name"] == f"native-host-diagnostics-{artifact_scope}"
+    assert diagnostics["with"]["path"].splitlines() == [
+        f"{evidence_root}/",
+        f"!{evidence_root}/*.whl",
+    ]
+    assert (
+        diagnostics["with"]["if-no-files-found"]
+        == full["with"]["if-no-files-found"]
+        == "${{ steps.integration-tests.outcome == 'success' && 'error' || 'warn' }}"
+    )
+    last_report = next(
+        step
+        for step in steps
+        if step.get("name") == "Upload Python coverage to FlagCICD"
+    )
+    outcome = next(step for step in steps if step.get("id") == "execution")
+    assert steps.index(full) < steps.index(last_report) < steps.index(diagnostics)
+    assert steps.index(diagnostics) < steps.index(outcome)
+
+
 def test_required_gate_covers_matrix_pipeline():
     jobs = _workflow("ci.yml")["jobs"]
     gate = jobs["ci-complete"]

@@ -78,6 +78,9 @@ Hardware identity is retained with the test artifacts for diagnosis. An unknown
 SDK label alone does not reject functional tests. The existing platform
 preflight still checks the actual device and runtime requirements.
 
+[Native Host evidence](ci-controls.md#native-host-evidence) records the verified
+wheel's identity and conformance results for each applicable lane.
+
 CUDA functional CI keeps FlagCX communication optional through `cuda-comm`.
 It does not run a global `pip check` or claim collective-communication support.
 Other platforms retain their existing dependency setup.

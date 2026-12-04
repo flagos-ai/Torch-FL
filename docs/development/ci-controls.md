@@ -79,10 +79,13 @@ cancelling main, nightly CI or another PR's requested run.
 Requested runs provide diagnostics for the PR head. Their check run belongs to
 the dispatch ref. The PR's required check comes from its automatic full-matrix run.
 
+### Native Host evidence
+
 Successful automatic pull-request, push, and scheduled jobs retain the Native
 Host wheel checksum, build logs, preflight results, and available conformance
-records in the evidence artifact. Requested runs and failed jobs also retain
-any wheel they produced.
+records. Requested runs and failed jobs attempt to retain the wheel itself
+with this evidence. The first upload has four minutes. If it fails, a separate
+two-minute upload retains the checksum and diagnostics after the report work.
 
 ## Bounded network retry
 

@@ -404,21 +404,28 @@ jobs:
       - name: Resolve Native Host evidence directory
         id: native-host-evidence
         if: ${{ !cancelled() && steps.integration-tests.outcome != 'skipped' && contains(fromJSON(needs.configuration.outputs.integration_tests).*.group_id, 'native_host_build') }}
-        run: printf 'directory=%s/torch-fl-native-host-evidence\n' "${RUNNER_TEMP:?}" >> "$GITHUB_OUTPUT"
+        env:
+          COMPACT_EVIDENCE: >-
+            ${{ contains(fromJSON('["pull_request","push","schedule"]'), github.event_name) &&
+                job.status == 'success' && steps.integration-tests.outcome == 'success' }}
+        run: |
+          printf 'directory=%s/torch-fl-native-host-evidence\ncompact=%s\n' \
+            "${RUNNER_TEMP:?}" "$COMPACT_EVIDENCE" >> "$GITHUB_OUTPUT"
 
       - name: Retain native-host build and conformance evidence
+        id: retain-native-host-evidence
         if: ${{ !cancelled() && steps.native-host-evidence.outcome == 'success' }}
         uses: actions/upload-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 4
         with:
           name: native-host-${{ inputs.platform }}-${{ github.run_attempt }}
-          # Keep the verified wheel receipt and diagnostics on every run.
-          # Requested runs and failed jobs keep the wheel for reproduction.
           path: |
             ${{ steps.native-host-evidence.outputs.directory }}/
-            ${{ contains(fromJSON('["pull_request","push","schedule"]'), github.event_name) &&
-                job.status == 'success' && steps.integration-tests.outcome == 'success' &&
+            ${{ steps.native-host-evidence.outputs.compact == 'true' &&
                 format('!{0}/*.whl', steps.native-host-evidence.outputs.directory) || '' }}
           if-no-files-found: ${{ steps.integration-tests.outcome == 'success' && 'error' || 'warn' }}
+          compression-level: ${{ steps.native-host-evidence.outputs.compact == 'true' && 6 || 0 }}
 
       # A fork diagnostic run still retains reports, without giving its tested
       # code an upload credential in the same job. Missing tokens are optional.
@@ -472,6 +479,17 @@ jobs:
           file_type: coverage
           job_name: coverage-${{ inputs.platform }}
           fail_on_error: 'false'
+
+      - name: Retain native-host diagnostics
+        if: ${{ !cancelled() && (steps.retain-native-host-evidence.outcome == 'failure' || steps.retain-native-host-evidence.outcome == 'cancelled') }}
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 2
+        with:
+          name: native-host-diagnostics-${{ inputs.platform }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.native-host-evidence.outputs.directory }}/
+            !${{ steps.native-host-evidence.outputs.directory }}/*.whl
+          if-no-files-found: ${{ steps.integration-tests.outcome == 'success' && 'error' || 'warn' }}
 
       - name: Record execution outcomes
         id: execution
