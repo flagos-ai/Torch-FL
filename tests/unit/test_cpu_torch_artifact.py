@@ -453,40 +453,34 @@ def test_accelerator_install_uses_pinned_delivery_even_when_preinstalled(
         )
 
 
-@pytest.mark.parametrize(
-    ("version", "uses_wheel"),
-    [
-        ("4.4.0", False),
-        ("3.19.0", False),
-        ("3.18.9", True),
-        ("", True),
-        ("broken", True),
-    ],
-)
-def test_ascend_bootstrap_reuses_a_compatible_cmake(version, uses_wheel):
+@pytest.mark.parametrize("wheelhouse", ["", "/verified-wheelhouse"])
+@pytest.mark.parametrize("venv", ["/prebuilt-venv", "/fresh-venv"])
+def test_ascend_bootstrap_uses_the_delivered_cmake_distribution(wheelhouse, venv):
     hook = (ROOT / ".github/scripts/hooks/set_env_ascend.sh").read_text()
-    build_tools = hook.split('if [[ "$VENV_ROOT" != "$PREBUILT_VENV" ]]; then\n', 1)[1]
-    build_tools = build_tools.split("  install_cpu_torch\n", 1)[0]
+    start = hook.index('if [[ "$VENV_ROOT" != "$PREBUILT_VENV" ]]; then\n')
+    build_tools = hook[start:].split('export VIRTUAL_ENV="$VENV_ROOT"', 1)[0]
     overrides = r"""
 set -euo pipefail
 VENV_PYTHON=unused
 PIP_INDEX_URL=file:///unused
-cmake_version_fixture="$1"
-cmake() {
-  [[ -n "$cmake_version_fixture" ]] || return 127
-  printf 'cmake version %s\n' "$cmake_version_fixture"
-}
+TORCH_FL_CPU_TORCH_WHEELHOUSE="$1"
+VENV_ROOT="$2"
+PREBUILT_VENV=/prebuilt-venv
 pip_retry() { printf 'argument=%s\n' "$@"; }
+install_cpu_torch() { :; }
+install_ci_release() { printf 'verified=%s\n' "$1"; }
 """
     result = subprocess.run(
-        ["bash", "-c", overrides + build_tools, "bootstrap", version],
+        ["bash", "-c", overrides + build_tools, "bootstrap", wheelhouse, venv],
         check=True,
         capture_output=True,
         text=True,
     )
     arguments = result.stdout.splitlines()
-    assert ("argument=cmake" in arguments) is uses_wheel
-    assert "argument=build" in arguments
+    fresh_venv = venv == "/fresh-venv"
+    assert ("argument=cmake" in arguments) is (fresh_venv and not wheelhouse)
+    assert ("verified=CMAKE" in arguments) is bool(wheelhouse)
+    assert ("argument=build" in arguments) is fresh_venv
 
 
 @pytest.mark.parametrize("changed", [False, True])
