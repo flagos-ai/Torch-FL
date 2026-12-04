@@ -73,6 +73,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <limits>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -379,9 +380,28 @@ at::Tensor& HygonConjPhysicalOut(const at::Tensor& self, at::Tensor& out) {
   if (negative) source = source._neg_view();
   auto result = source.clone();
   auto components = at::native::view_as_real(result);
-  const auto negate_component = [&components](int index) {
-    auto component = components.select(-1, index);
-    component.copy_(at::neg(component));
+  at::ScalarType bits_dtype;
+  int64_t sign_mask;
+  switch (components.element_size()) {
+    case 2:
+      bits_dtype = at::kShort;
+      sign_mask = std::numeric_limits<int16_t>::min();
+      break;
+    case 4:
+      bits_dtype = at::kInt;
+      sign_mask = std::numeric_limits<int32_t>::min();
+      break;
+    case 8:
+      bits_dtype = at::kLong;
+      sign_mask = std::numeric_limits<int64_t>::min();
+      break;
+    default:
+      TORCH_CHECK(false, "Unsupported component width for Hygon physical conjugation");
+  }
+  const auto negate_component = [&components, bits_dtype, sign_mask](int index) {
+    // Flip the sign bit directly so negating zero preserves its sign.
+    auto bits = components.select(-1, index).view(bits_dtype);
+    bits.copy_(at::bitwise_xor(bits, sign_mask));
   };
   // A logical negative flips both components. Conjugation flips the imaginary part.
   if (negative) negate_component(0);
