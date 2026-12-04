@@ -471,22 +471,12 @@ at::Tensor PrivSparseSemiStructuredMmKernelPython(const at::Tensor & mat1, const
   return result;
 }
 
-static TypedSourceSlot PrivThnnFusedLstmCellFnSource("aten::_thnn_fused_lstm_cell", "flag_gems._thnn_fused_lstm_cell", "62172484b9af3c92819888f668bb8f3440698e7a25be6a7c67171755a5d54b69", "{\"abi\": \"62172484b9af3c92819888f668bb8f3440698e7a25be6a7c67171755a5d54b69\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}], \"host\": \"flag_gems._thnn_fused_lstm_cell\", \"op\": \"aten::_thnn_fused_lstm_cell\", \"outputs\": 3, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor,at::Tensor> PrivThnnFusedLstmCellKernelPython(const at::Tensor & input_gates, const at::Tensor & hidden_gates, const at::Tensor & cx, const ::std::optional<at::Tensor> & input_bias, const ::std::optional<at::Tensor> & hidden_bias) {
-  auto result = PrivThnnFusedLstmCellFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems._thnn_fused_lstm_cell", {input_gates, hidden_gates, cx, input_bias, hidden_bias}, 3); }, static_cast<const at::Tensor&>(input_gates), static_cast<const at::Tensor&>(hidden_gates), static_cast<const at::Tensor&>(cx), static_cast<const ::std::optional<at::Tensor>&>(input_bias), static_cast<const ::std::optional<at::Tensor>&>(hidden_bias));
-  UnboxToFlagos(result[0]);
-  UnboxToFlagos(result[1]);
-  UnboxToFlagos(result[2]);
-  return {result[0], result[1], result[2]};
+  return LstmCellForward(input_gates, hidden_gates, cx, input_bias, hidden_bias);
 }
 
-static TypedSourceSlot PrivThnnFusedLstmCellBackwardImplFnSource("aten::_thnn_fused_lstm_cell_backward_impl", "flag_gems._thnn_fused_lstm_cell_backward_impl", "2a0e97920d83ff457fbdc18da6f2b81849a137d8c76c87fb245a0e1b49e9e44e", "{\"abi\": \"2a0e97920d83ff457fbdc18da6f2b81849a137d8c76c87fb245a0e1b49e9e44e\", \"arguments\": [{\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems._thnn_fused_lstm_cell_backward_impl\", \"op\": \"aten::_thnn_fused_lstm_cell_backward_impl\", \"outputs\": 3, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor,at::Tensor> PrivThnnFusedLstmCellBackwardImplKernelPython(const ::std::optional<at::Tensor> & grad_hy, const ::std::optional<at::Tensor> & grad_cy, const at::Tensor & cx, const at::Tensor & cy, const at::Tensor & workspace, bool has_bias) {
-  auto result = PrivThnnFusedLstmCellBackwardImplFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems._thnn_fused_lstm_cell_backward_impl", {grad_hy, grad_cy, cx, cy, workspace, has_bias}, 3); }, static_cast<const ::std::optional<at::Tensor>&>(grad_hy), static_cast<const ::std::optional<at::Tensor>&>(grad_cy), static_cast<const at::Tensor&>(cx), static_cast<const at::Tensor&>(cy), static_cast<const at::Tensor&>(workspace), static_cast<const bool&>(has_bias));
-  UnboxToFlagos(result[0]);
-  UnboxToFlagos(result[1]);
-  UnboxToFlagos(result[2]);
-  return {result[0], result[1], result[2]};
+  return LstmCellBackward(grad_hy, grad_cy, cx, cy, workspace, has_bias);
 }
 
 static TypedSourceSlot PrivUnique2FnSource("aten::_unique2", "flag_gems._unique2", "031446c0c1ad4a3c448d4ada7cad6a27374a8bbdb6e04cb78bde5d0b0b9dd6ae", "{\"abi\": \"031446c0c1ad4a3c448d4ada7cad6a27374a8bbdb6e04cb78bde5d0b0b9dd6ae\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems._unique2\", \"op\": \"aten::_unique2\", \"outputs\": 3, \"result_type\": \"std::vector<at::Tensor>\"}");
