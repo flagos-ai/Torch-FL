@@ -44,6 +44,7 @@
 #include "backends/soft_lowp/ops.h"
 #if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(FLAGOS_ACCEL_CUDA) || \
     (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)))
+#include <ATen/Context.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/NamedTensorUtils.h>
 #include <ATen/native/IndexingUtils.h>
@@ -54,6 +55,7 @@
 #else
 #include <ATen/Dispatch.h>
 #include <ATen/native/DistributionTemplates.h>
+#include <ATen/native/ScatterGatherChecks.h>
 #include <ATen/ops/view_as_complex_native.h>
 #include <ATen/ops/view_as_real_native.h>
 #endif
@@ -363,6 +365,126 @@ void WrapperRecordStream(at::Tensor& self, at::Stream s) {
 #if defined(FLAGOS_ACCEL_DCU)
 at::Tensor ComplexComponents(const at::Tensor& self) {
   return at::native::view_as_real(self.resolve_conj().resolve_neg());
+}
+
+at::Tensor& HygonScatterAddOut(
+    const at::Tensor& self, int64_t dim, const at::Tensor& index,
+    const at::Tensor& source, at::Tensor& out) {
+  TORCH_CHECK(index.device() == self.device() && source.device() == self.device() &&
+                  out.device() == self.device(),
+              "scatter_add(): tensors must share the input device");
+  TORCH_CHECK(out.scalar_type() == self.scalar_type(),
+              "scatter_add(): output dtype must match the input");
+  dim = at::maybe_wrap_dim(dim, self.dim());
+  at::native::scatter_gather_dtype_check("scatter", self, index, source);
+  at::native::scatter_shape_check(self, dim, index, source);
+  at::assert_no_internal_overlap(out);
+  at::assert_no_overlap(out, index);
+  at::assert_no_overlap(out, source);
+  at::assert_no_partial_overlap(out, self);
+  if (index.numel() == 0) {
+    at::native::resize_output(out, self.sizes());
+    return out.copy_(self);
+  }
+
+  auto input = self.dim() == 0 ? self.unsqueeze(0) : self;
+  auto updates = source.dim() == 0 ? source.unsqueeze(0) : source;
+  auto positions = index.dim() == 0 ? index.unsqueeze(0) : index;
+  positions = positions.to(at::kLong).contiguous();
+  const auto [minimum, maximum] = at::aminmax(positions);
+  const auto lower = minimum.item<int64_t>();
+  const auto upper = maximum.item<int64_t>();
+  const auto extent = input.size(dim);
+  TORCH_CHECK(lower >= 0 && upper < extent,
+              at::native::flagos::IndexBoundsMessage(
+                  lower < 0 ? lower : upper, dim, extent));
+  if (self.is_floating_point() || self.is_complex()) {
+    at::globalContext().alertNotDeterministic("scatter_add_hygon");
+  }
+
+  if (self.is_complex()) {
+    input = ComplexComponents(input);
+    updates = ComplexComponents(updates);
+    auto shape = positions.sizes().vec();
+    shape.push_back(2);
+    positions = positions.unsqueeze(-1).expand(shape).contiguous();
+  }
+  auto dtype = input.scalar_type();
+  // The Hygon compiler rejects the packed BF16 atomic used by the small
+  // scatter kernel. Accumulate reduced floats in FP32 before casting back.
+  if (at::isReducedFloatingType(dtype)) dtype = at::kFloat;
+  if (dtype == at::kBool || dtype == at::kByte ||
+      dtype == at::kChar || dtype == at::kShort) {
+    dtype = at::kInt;
+  }
+  auto result = at::native::flagos::CallPythonOp_Generic(
+      "flag_gems.scatter_add",
+      {input.to(dtype).contiguous(), dim, positions, updates.to(dtype).contiguous()});
+  TORCH_CHECK(result.device() == self.device(),
+              "scatter_add(): FlagGems changed the output device");
+  if (self.is_complex()) result = at::native::view_as_complex(result);
+  at::native::resize_output(out, self.sizes());
+  return out.copy_(result.reshape(self.sizes()));
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> HygonBatchNorm(
+    const at::Tensor& input, const std::optional<at::Tensor>& weight,
+    const std::optional<at::Tensor>& bias,
+    const std::optional<at::Tensor>& running_mean,
+    const std::optional<at::Tensor>& running_var,
+    bool training, double momentum, double eps) {
+  TORCH_CHECK(input.dim() >= 2, "batch_norm(): expected at least two dimensions");
+  const auto channels = input.size(1);
+  const auto input_dtype = input.scalar_type();
+  const bool reduced = input_dtype == at::kHalf || input_dtype == at::kBFloat16;
+  TORCH_CHECK(input_dtype == at::kFloat || reduced,
+              "batch_norm(): the Hygon host requires float32, float16 or bfloat16");
+  std::array<at::Tensor, 4> parameters{
+      weight.value_or(at::Tensor()), bias.value_or(at::Tensor()),
+      running_mean.value_or(at::Tensor()), running_var.value_or(at::Tensor())};
+  const bool mixed = reduced &&
+      std::any_of(parameters.begin(), parameters.end(), [](const auto& tensor) {
+        return tensor.defined() && tensor.scalar_type() == at::kFloat;
+      });
+  const auto dtype = mixed ? at::kFloat : input_dtype;
+  for (auto& parameter : parameters) {
+    if (!parameter.defined()) continue;
+    TORCH_CHECK(parameter.device() == input.device() && parameter.scalar_type() == dtype,
+                "batch_norm(): parameters must match the input device and parameter dtype");
+    TORCH_CHECK(parameter.dim() == 1 && parameter.numel() == channels,
+                "batch_norm(): parameters must contain one value per channel");
+    parameter = parameter.contiguous();
+  }
+  auto options = input.options().dtype(dtype);
+  if (training) {
+    TORCH_CHECK(input.numel() != 0, "batch_norm(): training requires a nonempty input");
+    // The published host uses the input tensor as writable storage when
+    // statistics are omitted. Use independent buffers for untracked stats.
+    if (!parameters[2].defined()) parameters[2] = at::zeros({channels}, options);
+    if (!parameters[3].defined()) parameters[3] = at::ones({channels}, options);
+  } else {
+    TORCH_CHECK(parameters[2].defined() && parameters[3].defined(),
+                "batch_norm(): evaluation requires running mean and variance");
+    if (input.numel() == 0) {
+      return {at::empty_like(input), at::empty({0}, options), at::empty({0}, options)};
+    }
+  }
+
+  auto outputs = at::native::flagos::CallPythonOp_GenericTuple(
+      "flag_gems.batch_norm",
+      {input.to(dtype), parameters[0], parameters[1], parameters[2], parameters[3],
+       training, momentum, eps}, 3);
+  auto output = outputs[0].to(input_dtype);
+  if (!training) {
+    return {output, at::empty({0}, options), at::empty({0}, options)};
+  }
+  if (running_mean && running_mean->defined() && !parameters[2].is_same(*running_mean)) {
+    running_mean->copy_(parameters[2]);
+  }
+  if (running_var && running_var->defined() && !parameters[3].is_same(*running_var)) {
+    running_var->copy_(parameters[3]);
+  }
+  return {output, outputs[1], outputs[2]};
 }
 
 std::tuple<at::Tensor&, at::Tensor&> HygonAminmaxOut(
@@ -1329,6 +1451,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 #endif
 #if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)
   m.impl("aminmax.out", HygonAminmaxOut);
+  m.impl("scatter_add.out", HygonScatterAddOut);
+  m.impl("native_batch_norm", HygonBatchNorm);
   m.impl("index_fill_.int_Scalar", HygonIndexFillScalar);
   m.impl("index_fill_.int_Tensor", HygonIndexFillTensor);
   m.impl("random_", HygonRandom);

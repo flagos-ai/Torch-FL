@@ -73,6 +73,56 @@ def test_hcu_pointwise_out_allows_full_alias_and_rejects_partial_overlap(op):
         call(storage[:-1], b.reshape(-1), out=storage[1:])
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.int64, torch.complex64])
+def test_hcu_scatter_add_out_handles_strided_inputs_and_checks_bounds(dtype):
+    cpu = torch.ones((6, 4), dtype=dtype)
+    source = torch.arange(16).reshape(4, 4).t().to(dtype)
+    if dtype.is_complex:
+        source = source + 2j * source
+    rows = torch.tensor([1, 1, 3, 4], dtype=torch.int32).view(-1, 1)
+    index = rows.to("flagos").expand_as(source)
+    value, updates = cpu.to("flagos"), source.to("flagos")
+    out = torch.empty((4, 6), dtype=dtype, device="flagos").t()
+    pointer = out.data_ptr()
+    expected = cpu.scatter_add(0, rows.expand_as(source), source)
+
+    result = torch.ops.aten.scatter_add.out(value, 0, index, updates, out=out)
+    assert result is out
+    assert out.data_ptr() == pointer and out.stride() == (1, 6)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(value.cpu(), cpu, rtol=0, atol=0)
+
+    invalid = torch.full_like(index, -1)
+    with pytest.raises(RuntimeError, match="out of bounds"):
+        torch.ops.aten.scatter_add.out(value, 0, invalid, updates, out=out)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+def test_hcu_batch_norm_updates_strided_mixed_precision_buffers():
+    cpu = torch.linspace(-2, 3, 3 * 4 * 6).reshape(3, 4, 6).bfloat16()[..., ::2]
+    weight, bias = torch.linspace(0.5, 1.5, 4), torch.linspace(-0.25, 0.25, 4)
+    mean, variance = torch.zeros(8), torch.ones(8)
+    device_mean, device_var = mean.to("flagos"), variance.to("flagos")
+    value = cpu.to("flagos")
+    operation = torch.ops.aten.native_batch_norm.default
+    expected = operation(cpu, weight, bias, mean[::2], variance[::2], True, 0.1, 1e-5)
+    actual = operation(
+        value,
+        weight.to("flagos"),
+        bias.to("flagos"),
+        device_mean[::2],
+        device_var[::2],
+        True,
+        0.1,
+        1e-5,
+    )
+    for device, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(device.cpu(), reference)
+    torch.testing.assert_close(device_mean.cpu(), mean)
+    torch.testing.assert_close(device_var.cpu(), variance)
+    torch.testing.assert_close(value.cpu(), cpu, rtol=0, atol=0)
+
+
 def test_hcu_cat_out_rejects_input_alias():
     value = torch.ones(3, 7, device="flagos")
     with pytest.raises(RuntimeError, match="single memory location|overlap"):
