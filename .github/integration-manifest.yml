@@ -679,6 +679,18 @@ steps:
     command: >-
       python -m pytest tests/integration/test_nvidia_strict_tensor_composition.py -v --tb=short
 
+  - id: nvidia_native_training
+    name: NVIDIA Native Host training operators
+    platforms: [nvidia]
+    min_passed: 31
+    command: >-
+      PYTHONPATH="$RUNNER_TEMP/torch-fl-native-host-install${PYTHONPATH:+:$PYTHONPATH}"
+      python -m pytest tests/integration/ops/test_nvidia_training_indexing.py
+      tests/integration/test_nvidia_strict_tensor_composition.py::test_float_division_by_broadcast_long_without_cpu_fallback
+      tests/integration/test_nvidia_strict_tensor_composition.py::test_layer_norm_backward_flattens_rows_without_cpu_fallback
+      tests/integration/test_nvidia_strict_tensor_composition.py::test_fp32_addmm_with_vector_bias
+      -v --tb=short
+
   - id: eager_ops_regression
     name: Eager operator regression
     min_passed: 1

@@ -5,7 +5,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 import torch_fl  # noqa: F401
-from torch_fl._platform import detect_platform
+from torch_fl._platform import build_info, detect_platform
+from torch_fl.native_host import enqueue_origins
 
 
 pytestmark = [
@@ -52,6 +53,74 @@ def test_float_arithmetic_accepts_cpu_scalar_tensors():
         assert actual.device == device.device
         assert actual.stride() == expected.stride()
         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
+def test_float_division_by_broadcast_long_without_cpu_fallback():
+    base = torch.arange(-6, 6, dtype=torch.float32).reshape(4, 3)
+    numerator = base.t()
+    divisor = torch.tensor([[2**30 + 1], [-7], [0]], dtype=torch.long)
+    left = base.to("flagos:0").t()
+    right = divisor.to(left.device)
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        result = left / right
+    finally:
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+    expected = numerator / divisor
+    assert result.dtype == torch.float32
+    assert result.stride() == expected.stride()
+    torch.testing.assert_close(
+        result.cpu(), expected, rtol=1e-6, atol=0, equal_nan=True
+    )
+
+
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
+def test_fp32_vector_norm_without_cpu_fallback():
+    cases = (
+        torch.tensor([[3.0, -4.0, 0.0], [0.0, 0.0, -0.0]]),
+        torch.tensor([[1.0e20, 1.0e20]]),
+        torch.tensor([[1.0, float("nan")]]),
+    )
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        for source in cases:
+            device = source.to("flagos:0")
+            for keepdim in (False, True):
+                result = torch.linalg.vector_norm(device, keepdim=keepdim)
+                expected = torch.linalg.vector_norm(source, keepdim=keepdim)
+                assert result.device == device.device
+                torch.testing.assert_close(result.cpu(), expected, equal_nan=True)
+    finally:
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+
+
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
+@pytest.mark.parametrize("mask", [(True, True, True), (False, True, False)])
+def test_layer_norm_backward_flattens_rows_without_cpu_fallback(mask):
+    x = torch.linspace(-1, 1, 120).reshape(2, 3, 4, 5).transpose(0, 1)
+    shape = x.shape[-2:]
+    weight = torch.linspace(1, 2, 20).reshape(shape)
+    bias = torch.zeros_like(weight)
+    grad = torch.linspace(-2, 1, 120).reshape(x.shape)
+    _, mean, rstd = torch.native_layer_norm(x, shape, weight, bias, 1e-5)
+    backward = torch.ops.aten.native_layer_norm_backward
+    expected = backward(grad, x, shape, mean, rstd, weight, bias, mask)
+    operands = [tensor.to("flagos:0") for tensor in (grad, x, mean, rstd, weight, bias)]
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        actual = backward(*operands[:2], shape, *operands[2:], mask)
+    finally:
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+    for result, reference in zip(actual, expected):
+        if reference is None:
+            assert result is None
+        else:
+            assert result.device.type == "flagos"
+            torch.testing.assert_close(result.cpu(), reference, rtol=2e-5, atol=2e-5)
 
 
 def test_prod_preserves_large_long_values_without_cpu_fallback():
@@ -129,6 +198,49 @@ def test_small_addmm_writes_to_the_supplied_output_on_device():
     torch.testing.assert_close(
         out.cpu(), torch.addmm(bias, left, right), rtol=0, atol=0
     )
+
+
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
+@pytest.mark.parametrize("use_out", [False, True])
+def test_fp32_addmm_with_vector_bias(use_out):
+    bias = torch.arange(64, dtype=torch.float32).remainder(5)
+    left = torch.arange(32 * 128, dtype=torch.float32).reshape(32, 128).remainder(7)
+    right = torch.arange(128 * 64, dtype=torch.float32).reshape(128, 64).remainder(11)
+    arguments = [tensor.to("flagos:0") for tensor in (bias, left, right)]
+    expected = torch.addmm(bias, left, right, alpha=0.5)
+    out = torch.empty(expected.shape, device="flagos:0")
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    precision = torch.backends.cuda.matmul.fp32_precision
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        torch.backends.cuda.matmul.fp32_precision = "tf32" if use_out else "ieee"
+        if use_out:
+            actual = torch.addmm(*arguments, alpha=0.5, out=out)
+            assert actual is out
+        else:
+            actual = torch.addmm(*arguments, alpha=0.5)
+    finally:
+        torch.backends.cuda.matmul.fp32_precision = precision
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
+def test_fp32_addmm_with_single_output_uses_cublas():
+    bias = torch.tensor([2.0])
+    left = torch.arange(32 * 1024, dtype=torch.float32).reshape(32, 1024).remainder(7)
+    weight = torch.arange(1024, dtype=torch.float32).reshape(1, 1024).remainder(11)
+    expected = torch.addmm(bias, left, weight.t())
+    arguments = [tensor.to("flagos:0") for tensor in (bias, left, weight)]
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        before = enqueue_origins()["python"]
+        actual = torch.addmm(arguments[0], arguments[1], arguments[2].t())
+        assert enqueue_origins()["python"] == before
+    finally:
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("layout", [torch.contiguous_format, torch.channels_last])
