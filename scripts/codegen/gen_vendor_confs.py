@@ -2676,10 +2676,18 @@ NATIVE_HOST_FLAGGEMS_OPS = {
     ),
 }
 
-# These CUB and Thrust routes are built into the CPU-Torch NVIDIA Native Host wheel.
+# These CUDA routes are built into the CPU-Torch NVIDIA Native Host wheel.
 # Keep the ordinary FlagGems coverage and optional vendor precision rules separate.
 NVIDIA_NATIVE_HOST_SDK_OPS = frozenset(
-    {"gather", "max.dim", "scatter.src", "scatter_.src"}
+    {
+        "gather",
+        "max.dim",
+        "random_",
+        "random_.from",
+        "random_.to",
+        "scatter.src",
+        "scatter_.src",
+    }
 )
 
 # On Ascend910C, these ACLNN routes keep paired eager Qwen3-0.6B BF16

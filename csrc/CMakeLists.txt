@@ -627,8 +627,11 @@ if(_flagos_is_cuda)
       native_host/backends/nvidia/normalization.cu
       native_host/backends/nvidia/pointwise.cc
       native_host/backends/nvidia/generated_pointwise.cu
+      native_host/backends/nvidia/random.cu
       native_host/backends/nvidia/reduction.cu)
-    set_source_files_properties(native_host/backends/nvidia/reduction.cu
+    set_source_files_properties(
+      native_host/backends/nvidia/random.cu
+      native_host/backends/nvidia/reduction.cu
       PROPERTIES COMPILE_OPTIONS "--expt-relaxed-constexpr")
     # Carry device binaries for Ampere and Hopper. A CUDA minor
     # compatibility driver can load these without compiling newer-toolkit PTX.

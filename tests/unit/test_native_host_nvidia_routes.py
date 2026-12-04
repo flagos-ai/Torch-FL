@@ -24,10 +24,11 @@ def test_native_host_routes_keep_ordinary_and_optional_precision_configs():
     generator = load_codegen("gen_vendor_confs")
     base = registration.conf_routes("nvidia")
     native = generator.native_host_routes("nvidia", base)
-    assert base["gather"] == base["scatter.src"] == base["scatter_.src"] == "none"
     assert base["max.dim"] == "flaggems"
-    for op in ("gather", "scatter.src", "scatter_.src", "max.dim"):
+    for op in generator.NVIDIA_NATIVE_HOST_SDK_OPS:
         assert native[op] == "nvidia"
+        if op != "max.dim":
+            assert base[op] == "none"
     assert native["native_layer_norm_backward"] == "flaggems"
     assert base["native_layer_norm_backward"] == "none"
     assert native["topk"] == "flaggems"
@@ -52,6 +53,9 @@ def test_native_host_claims_do_not_duplicate_an_existing_nvidia_wrapper():
     assert claims == {
         "gather",
         "native_layer_norm_backward",
+        "random_",
+        "random_.from",
+        "random_.to",
         "scatter.src",
         "scatter_.src",
         "topk",

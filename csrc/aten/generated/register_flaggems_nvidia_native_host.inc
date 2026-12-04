@@ -8,6 +8,9 @@
 
   m.impl("gather", WrapperGather);
   m.impl("native_layer_norm_backward", WrapperNativeLayerNormBackward);
+  m.impl("random_", WrapperRandomInplace);
+  m.impl("random_.from", WrapperRandomInplaceFrom);
+  m.impl("random_.to", WrapperRandomInplaceTo);
   m.impl("scatter.src", WrapperScatterSrc);
   m.impl("scatter_.src", WrapperScatterInplaceSrc);
   m.impl("topk", WrapperTopk);
