@@ -808,7 +808,7 @@ class Hosts:
             setattr(flag_gems, name, function)
             if hasattr(flag_gems.ops, name):
                 setattr(flag_gems.ops, name, function)
-        # The generated reduction routes import these package-level entry points.
+        # Torch-FL routes import these package-level entry points.
         for module_name, names in self.compatibility_ops.items():
             original = self.originals[module_name]
             compiled = self.modules[module_name]

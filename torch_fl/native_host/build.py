@@ -1000,6 +1000,14 @@ def main():
         ]
         if compatibility_functions:
             manifest["compatibility_ops"] = {reductions.__name__: compatibility_names}
+        software_scaled_mm = getattr(torch.ops.flagos, "_has_software_scaled_mm", None)
+        if full_build and software_scaled_mm is not None and software_scaled_mm():
+            from torch_fl.quantization import _scaled_mm_kernel
+
+            manifest.setdefault("compatibility_ops", {})[_scaled_mm_kernel.__name__] = [
+                "launch_scaled_mm"
+            ]
+            compatibility_functions.append(_scaled_mm_kernel.launch_scaled_mm)
         modules = collect_modules(
             functions
             + registry_functions
