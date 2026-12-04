@@ -3,6 +3,10 @@
 
 """Measured HCU routes, output contracts and device-resident conversions."""
 
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 import torch_fl  # noqa: F401
@@ -10,6 +14,24 @@ import torch_fl  # noqa: F401
 from tests.integration.ops.backend_conf import routed_backend
 
 pytestmark = [pytest.mark.dcu, pytest.mark.native_source_host, pytest.mark.flaggems]
+
+
+def test_hcu_first_tensor_initializes_the_caching_allocator():
+    code = """
+import torch
+import torch_fl
+value = torch.tensor([1 + 1j], dtype=torch.complex128, device="flagos:0")
+assert torch.flagos.memory_allocated(0) >= value.element_size()
+torch.testing.assert_close(value.cpu(), torch.tensor([1 + 1j], dtype=value.dtype))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "FLAGOS_USE_CACHING_ALLOCATOR": "1"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize(
