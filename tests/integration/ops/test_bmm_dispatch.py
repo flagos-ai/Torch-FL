@@ -325,6 +325,29 @@ class TestFloatBmmKeepsItsRoute:
         assert expected in result.stderr, result.stderr
 
 
+@pytest.mark.main_ops
+@pytest.mark.metax_runtime
+def test_metax_float64_bmm_preserves_precision_and_out():
+    host_left = torch.arange(2 * 7 * 16, dtype=torch.float64).reshape(2, 7, 16) % 23
+    host_right = torch.arange(2 * 9 * 16, dtype=torch.float64).reshape(2, 9, 16) % 19
+    host_left = host_left / 17 + 2**-38
+    host_right = host_right / 13 - 2**-40
+    left, right = (x.to(DEVICE) for x in (host_left, host_right))
+    expected = torch.bmm(host_left, host_right.transpose(1, 2))
+    right = right.transpose(1, 2)
+
+    result = torch.bmm(left, right)
+    assert result.device == left.device
+    torch.testing.assert_close(result.cpu(), expected, rtol=1e-12, atol=1e-12)
+
+    host_storage = torch.full((2, 7, 18), -1.0, dtype=torch.float64)
+    storage = host_storage.to(DEVICE)
+    out = storage[:, :, 1::2]
+    assert torch.bmm(left, right, out=out) is out
+    host_storage[:, :, 1::2] = expected
+    torch.testing.assert_close(storage.cpu(), host_storage, rtol=1e-12, atol=1e-12)
+
+
 class TestBmmAscendDispatch:
     """Verify Ascend backend correctness."""
 

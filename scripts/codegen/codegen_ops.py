@@ -214,27 +214,21 @@ def _dot_contract_prelude(op, args):
 # padding is: the gap is this route's. `mm` on MetaX reaches float64 correctly
 # through both boxing and cpu_fallback (measured), so a wrapper-level escape
 # would send every route to the host for a dtype only one of them fails.
+# With the published MetaX cohort, bmm and bmm.out similarly return an
+# incorrect float64 product. Use the schema-aware fallback for the batched
+# forms, including the mutable out tensor.
 _HOST_MATMUL_DTYPE_OPS = {
     "mm": ("self", "mat2"),
+    "bmm": ("self", "mat2"),
+    "bmm.out": ("self", "mat2", "out"),
 }
 
 
-def _host_matmul_prelude(op, args, ret_type):
-    """Return the early-return lines sending _HOST_MATMUL_DTYPE_OPS to the host.
-
-    Only the value-returning forms are emitted: a form that writes into `out`
-    would need the result copied into it rather than returned, and no `.out`
-    matmul carries a FlagGems kernel on the platforms with the gap. Raises if
-    one ever does, rather than emitting a kernel that drops the write.
-    """
+def _host_matmul_prelude(op, args):
+    """Return the early-return lines sending unsupported matmul dtypes to the host."""
     operands = _HOST_MATMUL_DTYPE_OPS.get(op)
     if not operands:
         return ""
-    if ret_type.strip() != "at::Tensor":
-        raise SystemExit(
-            f"{op}: the host-matmul escape returns a value, but the schema "
-            f"returns `{ret_type}`; an out= form needs its own emission"
-        )
     arg_names = {n for _, n in args}
     for name in operands:
         if name not in arg_names:
@@ -242,10 +236,16 @@ def _host_matmul_prelude(op, args, ret_type):
                 f"{op}: the host-matmul escape needs a `{name}` argument; "
                 f"the schema has {sorted(arg_names)}"
             )
-    lhs, rhs = operands
+    lhs = operands[0]
+    call_args = ", ".join(operands)
+    if op == "mm":
+        call = f"at::native::flagos::MatmulOnHost({call_args})"
+    else:
+        schema = op.replace(".", "_")
+        call = f"at::native::call_fallback_fn<&cpu_fallback, at::_ops::{schema}>::call({call_args})"
     return (
         f"  if (at::native::flagos::FlagGemsMatmulNeedsHost({lhs}.scalar_type())) {{\n"
-        f"    return at::native::flagos::MatmulOnHost({lhs}, {rhs});\n"
+        f"    return {call};\n"
         f"  }}\n"
     )
 
@@ -2207,7 +2207,7 @@ def gen_flaggems_python_kernel(
 
     # Ordered: the host escape returns before the padding runs, because a dtype
     # this route cannot serve at all should not pay for a pad it will not use.
-    host_lines = _host_matmul_prelude(op, args, ret_type)
+    host_lines = _host_matmul_prelude(op, args)
     return finish(
         body,
         host_lines + layout_prelude,
