@@ -393,6 +393,12 @@ def test_native_host_build_uses_staged_package(
     namespace, kwargs = _load_setup(monkeypatch)
     globals_ = namespace["BuildExtWithCmake"]._build_native_hosts.__globals__
     monkeypatch.setitem(globals_, "FLAGOS_ACCELERATOR", vendor)
+    if vendor == "nvidia":
+        monkeypatch.setenv("_TORCH_FL_NATIVE_HOST_CCACHE", "/compiler tools/ccache")
+        monkeypatch.setenv("CC", "gcc -pthread")
+        monkeypatch.setenv("CXX", "g++")
+        monkeypatch.setenv("CFLAGS", "-g")
+        monkeypatch.delenv("CXXFLAGS", raising=False)
     native_precision = vendor in {"nvidia", "hygon", "dcu", "metax"}
     monkeypatch.setitem(
         globals_,
@@ -430,6 +436,17 @@ def test_native_host_build_uses_staged_package(
     assert options["env"]["_TORCH_FL_BUILDING_NATIVE_HOST"] == "1"
     assert options["env"]["PYTHONDONTWRITEBYTECODE"] == "1"
     assert options["env"]["PYTHONPATH"].startswith(command.build_lib)
+    if vendor == "nvidia":
+        prefix_map = f"-ffile-prefix-map={ROOT}=."
+        for _, call in calls:
+            assert (
+                call["env"]["CC"]
+                == f"'/compiler tools/ccache' gcc -pthread {prefix_map}"
+            )
+            assert call["env"]["CXX"] == f"'/compiler tools/ccache' g++ {prefix_map}"
+            assert call["env"]["CFLAGS"] == "-g"
+            assert "CXXFLAGS" not in call["env"]
+        assert os.environ["CC"] == "gcc -pthread"
     assert len(calls) == 1 + native_precision
     if native_precision:
         vendor_args, _ = calls[1]
