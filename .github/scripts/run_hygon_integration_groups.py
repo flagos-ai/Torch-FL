@@ -98,6 +98,12 @@ def run_hygon_groups(records, environment, workdir, run_group):
     with temporary as scratch, ThreadPoolExecutor(
         max_workers=len(ORDINARY) + 1
     ) as pool:
+        # Triton publishes cache files atomically. Reuse the compiled kernels
+        # while each worker keeps its own autotuning and Inductor caches.
+        triton_environment = {
+            "TRITON_CACHE_DIR": environment.get("TRITON_CACHE_DIR")
+            or str(Path(scratch) / "triton")
+        }
 
         def run_worker(phase, slots, groups):
             mask = ",".join(str(devices[slot]) for slot in slots)
@@ -107,7 +113,7 @@ def run_hygon_groups(records, environment, workdir, run_group):
             worker_env = {
                 "HIP_VISIBLE_DEVICES": mask,
                 "FLAGGEMS_CACHE_DIR": str(root / "flaggems"),
-                "TRITON_CACHE_DIR": str(root / "triton"),
+                **triton_environment,
                 "XDG_CACHE_HOME": str(root / "cache"),
                 "TORCHINDUCTOR_CACHE_DIR": str(root / "inductor"),
             }
@@ -138,13 +144,17 @@ def run_hygon_groups(records, environment, workdir, run_group):
                     stop_on_failure, run_group, positions[BUILD], cancel
                 )
             for group in STARTUP:
-                run_group(positions[group], cancel)
+                run_group(
+                    positions[group], cancel, extra_environment=triton_environment
+                )
             run_parallel("ordinary", ORDINARY)
             if concurrent_flaggems:
                 run_parallel("flaggems", FLAGGEMS)
             else:
                 for _, (group,) in FLAGGEMS:
-                    run_group(positions[group], cancel)
+                    run_group(
+                        positions[group], cancel, extra_environment=triton_environment
+                    )
             if wheel is not None:
                 wheel.result()
             run_parallel("native", NATIVE)

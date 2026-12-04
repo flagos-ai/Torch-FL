@@ -470,6 +470,7 @@ def test_hygon_parallel_schedule_starts_build_and_partitions_devices(
     ordinary_masks = set()
     flaggems_masks = set()
     native_masks = set()
+    triton_caches = set()
     observed = []
     lock = threading.Lock()
 
@@ -477,6 +478,8 @@ def test_hygon_parallel_schedule_starts_build_and_partitions_devices(
         group = groups[index]
         with lock:
             observed.append(group)
+            if extra_environment:
+                triton_caches.add(extra_environment["TRITON_CACHE_DIR"])
         if group == "native_host_build":
             assert extra_environment is None
             build_started.set()
@@ -484,11 +487,11 @@ def test_hygon_parallel_schedule_starts_build_and_partitions_devices(
                 assert flaggems_done.wait(5)
             wheel_ready.set()
         elif group in scheduler.STARTUP:
-            assert extra_environment is None
+            assert set(extra_environment) == {"TRITON_CACHE_DIR"}
             assert build_started.wait(5)
             assert wheel_ready.is_set() == native_default
         elif group in flaggems_first and flaggems_workers != "8":
-            assert extra_environment is None
+            assert set(extra_environment) == {"TRITON_CACHE_DIR"}
             assert wheel_ready.is_set() == native_default
             if group == "flaggems_python_override":
                 flaggems_done.set()
@@ -496,8 +499,11 @@ def test_hygon_parallel_schedule_starts_build_and_partitions_devices(
             assert group_workdir != workdir
             assert (group_workdir / "sentinel").is_file()
             mask = extra_environment["HIP_VISIBLE_DEVICES"]
-            assert extra_environment["TRITON_CACHE_DIR"] == str(
-                group_workdir.parent / "triton"
+            assert extra_environment["FLAGGEMS_CACHE_DIR"] == str(
+                group_workdir.parent / "flaggems"
+            )
+            assert extra_environment["TORCHINDUCTOR_CACHE_DIR"] == str(
+                group_workdir.parent / "inductor"
             )
             if group in ordinary_first:
                 with lock:
@@ -531,6 +537,8 @@ def test_hygon_parallel_schedule_starts_build_and_partitions_devices(
         workdir=workdir,
     )
     assert sorted(observed) == groups
+    (cache,) = triton_caches
+    assert Path(cache).parent.parent == tmp_path
     if native_default:
         assert observed[0] == "native_host_build"
     assert ordinary_masks == {"0,1", "2,3", "4", "5", "6", "7"}

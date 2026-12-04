@@ -155,6 +155,11 @@ def run_shards(command, directory, environment, devices):
         prefix="flagcicd-hygon-", dir=environment.get("RUNNER_TEMP")
     ) as work:
         root = Path(work)
+        environment = {
+            **environment,
+            "TRITON_CACHE_DIR": environment.get("TRITON_CACHE_DIR")
+            or str(root / "triton"),
+        }
         collection = root / "collection"
         collector = run_pytest(
             [*command, "--collect-only", "-q"],
@@ -213,7 +218,6 @@ def run_shards(command, directory, environment, devices):
                 worker_env = {**environment, "HIP_VISIBLE_DEVICES": mask}
                 for name in (
                     "FLAGGEMS_CACHE_DIR",
-                    "TRITON_CACHE_DIR",
                     "XDG_CACHE_HOME",
                     "TORCHINDUCTOR_CACHE_DIR",
                 ):

@@ -84,6 +84,8 @@ def test_shards_keep_pytest_inventory(
         "def test_selected_first():\n"
         "    assert os.environ['HIP_VISIBLE_DEVICES'] == '0'\n"
         "    assert Path(os.environ['FLAGGEMS_CACHE_DIR']).parent.name == '0'\n"
+        "    worker = Path(os.environ['FLAGGEMS_CACHE_DIR']).parent\n"
+        "    assert Path(os.environ['TRITON_CACHE_DIR']) == worker.parent / 'triton'\n"
         "def test_selected_second():\n"
         "    assert os.environ['HIP_VISIBLE_DEVICES'] == '0'\n"
         "def test_deselected():\n"
@@ -95,6 +97,8 @@ def test_shards_keep_pytest_inventory(
         "def test_selected():\n"
         "    assert os.environ['HIP_VISIBLE_DEVICES'] == '1'\n"
         "    assert Path(os.environ['FLAGGEMS_CACHE_DIR']).parent.name == '1'\n"
+        "    worker = Path(os.environ['FLAGGEMS_CACHE_DIR']).parent\n"
+        "    assert Path(os.environ['TRITON_CACHE_DIR']) == worker.parent / 'triton'\n"
     )
     (ops / "test_rng_dispatch.py").write_text(
         "import os\n"
@@ -111,6 +115,7 @@ def test_shards_keep_pytest_inventory(
     reports = tmp_path / "report"
     reports.mkdir()
     env = reporting_environment(tmp_path, "flaggems_ops")
+    env.pop("TRITON_CACHE_DIR", None)
     command = [
         sys.executable,
         "-m",
@@ -161,6 +166,7 @@ def test_common_shards_keep_plan_and_execute_original_inventory(tmp_path, monkey
             "from pathlib import Path\n"
             "def test_selected(pytestconfig):\n"
             f"    assert os.environ['HIP_VISIBLE_DEVICES'] == {mask!r}\n"
+            f"    assert os.environ['TRITON_CACHE_DIR'] == {str(tmp_path / 'triton')!r}\n"
             "    report = Path(pytestconfig.getoption('json_report_file'))\n"
             "    assert report.with_name('groups.json').read_text() == 'plan evidence'\n"
         )
@@ -168,7 +174,11 @@ def test_common_shards_keep_plan_and_execute_original_inventory(tmp_path, monkey
     reports.mkdir()
     (reports / "groups.json").write_text("plan evidence")
     env = reporting_environment(tmp_path, "common_regression")
-    env.update(FLAGCICD_REPORT_DIR=str(reports), HIP_VISIBLE_DEVICES="0,1,2,3,4")
+    env.update(
+        FLAGCICD_REPORT_DIR=str(reports),
+        HIP_VISIBLE_DEVICES="0,1,2,3,4",
+        TRITON_CACHE_DIR=str(tmp_path / "triton"),
+    )
     command = [sys.executable, "-m", "pytest", "tests/integration/common"]
 
     assert SHARDS.run_shards(command, reports, env, [0, 1, 2, 3, 4]) == 0
