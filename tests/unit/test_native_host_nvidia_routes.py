@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Check that the NVIDIA training routes are selected only by Native Host."""
+"""Check that the extra NVIDIA routes are selected only by Native Host."""
 
 import importlib.util
 import re
@@ -30,8 +30,11 @@ def test_native_host_routes_keep_ordinary_and_optional_precision_configs():
         assert native[op] == "nvidia"
     assert native["native_layer_norm_backward"] == "flaggems"
     assert base["native_layer_norm_backward"] == "none"
+    assert native["topk"] == "flaggems"
+    assert base["topk"] == "none"
     text = generator.render_native_host_config("nvidia", base, vendor_kernels=False)
     assert "gather = nvidia\n" in text
+    assert "topk = flaggems\n" in text
     assert "_softmax_backward_data = flaggems; Float:nvidia\n" in text
     assert "_log_softmax_backward_data = flaggems; Float:nvidia\n" in text
     assert "sum.dim_IntList = flaggems; BFloat16,Float:nvidia\n" in text
@@ -51,6 +54,7 @@ def test_native_host_claims_do_not_duplicate_an_existing_nvidia_wrapper():
         "native_layer_norm_backward",
         "scatter.src",
         "scatter_.src",
+        "topk",
     }
     for name in ("register_flaggems_nvidia.inc", "register_native_vendor_nvidia.inc"):
         existing = (generated / name).read_text()

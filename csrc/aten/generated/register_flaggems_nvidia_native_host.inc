@@ -10,3 +10,4 @@
   m.impl("native_layer_norm_backward", WrapperNativeLayerNormBackward);
   m.impl("scatter.src", WrapperScatterSrc);
   m.impl("scatter_.src", WrapperScatterInplaceSrc);
+  m.impl("topk", WrapperTopk);

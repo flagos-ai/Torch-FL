@@ -2669,6 +2669,9 @@ NATIVE_HOST_FLAGGEMS_OPS = {
             "_softmax_backward_data",
             "native_layer_norm_backward",
             "sum.dim_IntList",
+            # ATen's functional topk otherwise forwards to the unclaimed out
+            # overload, which requires CPU fallback on this platform.
+            "topk",
         }
     ),
 }
