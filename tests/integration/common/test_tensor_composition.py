@@ -19,6 +19,19 @@ def test_concat_strided_tensors(dtype):
 
 
 @pytest.mark.anyplatform
+def test_silu_and_sum_match_shared_cpu_input():
+    host = torch.arange(-512, 512, dtype=torch.float32, device="cpu") / 128
+    device = torch.device("flagos:0")
+    expected = F.silu(host)
+    actual = F.silu(host.to(device))
+    total = actual.sum()
+
+    assert actual.device == total.device == device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(total.cpu(), expected.sum(), rtol=1e-6, atol=1e-5)
+
+
+@pytest.mark.anyplatform
 def test_nonzero_resolves_grid_for_expanded_mask():
     host = (torch.arange(31) % 7 == 0).reshape(1, 31, 1)
     device = host.to("flagos:0").expand(1, 31, 257)
