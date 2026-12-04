@@ -796,6 +796,7 @@ _NATIVE_HOST_CONFIG_VENDORS = (
     "hygon",
     "iluvatar",
     "metax",
+    "nvidia",
     "thead",
 )
 
