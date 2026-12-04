@@ -18,6 +18,7 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -29,6 +30,22 @@ pytestmark = [
     pytest.mark.nvidia,
     pytest.mark.host_compiler,
 ]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def collect_host_compiler_worker(pytestconfig):
+    session = pytestconfig.pluginmanager.get_plugin("flagcicd_python_coverage_session")
+    with pytest.MonkeyPatch.context() as patch:
+        if session is not None:
+            patch.setattr(
+                host_compiler,
+                "subprocess",
+                SimpleNamespace(
+                    run=session.run_host_compiler_worker,
+                    STDOUT=host_compiler.subprocess.STDOUT,
+                ),
+            )
+        yield
 
 
 @pytest.fixture(scope="module")

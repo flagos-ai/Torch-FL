@@ -160,6 +160,15 @@ def test_a_real_failure_still_fails_the_run(monkeypatch, tmp_path):
             "python -m pytest tests/unit/test_cpu.py -v --tb=short -p no:cacheprovider",
             True,
         ),
+        (
+            'python -m coverage run --rcfile=/dev/null --include="$PWD/torch_fl/*" '
+            "-m pytest tests/unit/test_cpu.py -q",
+            True,
+        ),
+        (
+            "python -m coverage run --rcfile=/dev/null -m pytest tests/unit/test_cpu.py -k smoke",
+            False,
+        ),
         ("python3 -m pytest tests/unit/test_cpu.py -k smoke", False),
         ("python -m pytest tests/unit/test_cpu.py::test_one", False),
         ("python -m pytest tests/unit/test_cpu.py --deselect x", False),
