@@ -109,6 +109,13 @@ static bool GemsCopyType(at::ScalarType type) {
 }
 
 static bool GemsCopyTypes(at::ScalarType src, at::ScalarType dst) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (src == at::kDouble || dst == at::kDouble) {
+    // The compiled NVIDIA copy preserves FP64 conversions in both directions.
+    const auto other = src == at::kDouble ? dst : src;
+    return other == at::kFloat || other == at::kHalf || other == at::kBFloat16;
+  }
+#endif
 #if defined(FLAGOS_ACCEL_CUDA)
   // FlagGems radix sort uses unsigned prefix offsets on the GPU.
   if (src == at::kUInt32 || dst == at::kUInt32) {
