@@ -56,6 +56,23 @@ def test_device_index_accepts_cuda_device_context():
     assert _cuda_compat._device_index(device) == 3
 
 
+@pytest.mark.parametrize(
+    "initialized,compiling,expected",
+    [(False, False, 3), (True, False, 4), (False, True, 4)],
+)
+def test_current_device_metadata_preserves_compiler_and_initialized_paths(
+    monkeypatch, initialized, compiling, expected
+):
+    monkeypatch.setattr(
+        torch_fl._C, "_get_nvidia_current_device", lambda: 3, raising=False
+    )
+    monkeypatch.setattr(torch.flagos, "is_initialized", lambda: initialized)
+    monkeypatch.setattr(torch.compiler, "is_dynamo_compiling", lambda: compiling)
+    monkeypatch.setattr(torch.flagos, "current_device", lambda: 4)
+
+    assert _cuda_compat._current_device() == expected
+
+
 def test_graph_capture_is_read_from_the_binding_not_the_attribute(monkeypatch):
     monkeypatch.setattr(torch._C, "_CUDAGraph", _Binding, raising=False)
     assert _cuda_compat.cuda_graph_supported() is True

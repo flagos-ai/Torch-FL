@@ -571,6 +571,21 @@ def _synchronize(device=None):
             pass
 
 
+def _current_device():
+    flagos = getattr(torch, "flagos", None)
+    if flagos is not None:
+        try:
+            if not flagos.is_initialized() and not torch.compiler.is_dynamo_compiling():
+                core = getattr(sys.modules.get("torch_fl"), "_C", None)
+                probe = getattr(core, "_get_nvidia_current_device", None)
+                if probe is not None:
+                    return probe()
+            return flagos.current_device()
+        except Exception:
+            pass
+    return 0
+
+
 def patch_torch_cuda_for_flagos():
     """Monkey-patch torch.cuda probes to report a real NVIDIA GPU.
 
@@ -597,16 +612,6 @@ def patch_torch_cuda_for_flagos():
         if cuda.cuDeviceGetCount(ctypes.byref(count)) != 0:
             return 0
         return count.value
-
-    def _current_device():
-        # Route through the flagos runtime so the notion of "current device"
-        # stays consistent with the PrivateUse1 backend.
-        if _flagos is not None:
-            try:
-                return _flagos.current_device()
-            except Exception:
-                pass
-        return 0
 
     def _set_device(device):
         idx = _device_index(device)
