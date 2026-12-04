@@ -1326,7 +1326,12 @@ def gen_flaggems_python_kernel(
         return expression
 
     def finish(body, prelude=""):
-        if op == "argmin":
+        if op == "aminmax":
+            prelude += (
+                "  TORCH_CHECK(dim.has_value() || self.numel() != 0,\n"
+                '              "aminmax(): cannot compute aminmax over an empty dimension as the operation has no identity.");\n'
+            )
+        elif op == "argmin":
             prelude += (
                 '  TORCH_CHECK(!self.is_complex(), "argmin(): does not support complex input");\n'
                 '  TORCH_CHECK(self.scalar_type() != at::kBool, "argmin(): does not support bool input");\n'
@@ -2825,6 +2830,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("slice_backward", "functional_pure", set()),
         ("where.self", "functional_pure", set()),
         *((op, "functional_pure", set()) for op in FLAGGEMS_HCU_METADATA_ADAPTERS),
+        ("aminmax", "tuple_return", set()),
         ("argmin", "functional_pure", set()),
         ("max.dim", "tuple_return", set()),
         ("min", "functional_pure", set()),
@@ -2884,6 +2890,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "transpose.int": "transpose",
                 "unsqueeze": "unsqueeze",
                 "slice.Tensor": "slice",
+                "aminmax": "aminmax",
                 **FLAGGEMS_REDUCTION_ADAPTERS,
             }[op]
         )
