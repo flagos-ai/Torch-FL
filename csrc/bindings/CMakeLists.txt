@@ -36,6 +36,14 @@ if(FLAGOS_ACCELERATOR STREQUAL "bpu")
   # binding has to be gated on the same switch or every non-BPU build fails to
   # link with `symbol not found in flat namespace '_Borrow'`.
   target_compile_definitions(${LIBRARY_NAME} PRIVATE USE_BPU=1)
+elseif(FLAGOS_ACCELERATOR STREQUAL "dcu")
+  target_sources(${LIBRARY_NAME} PRIVATE hygon_ipc.cc)
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_HYGON_IPC=1)
+  set_source_files_properties(hygon_ipc.cc PROPERTIES COMPILE_DEFINITIONS "__HIP_PLATFORM_AMD__=1")
+  target_include_directories(${LIBRARY_NAME} PRIVATE "${ROCM_PATH}/include" "${ROCM_PATH}/hip/include")
+  find_library(FLAGOS_HIP_IPC_LIBRARY NAMES galaxyhip amdhip64
+      HINTS "${ROCM_PATH}/lib" "${ROCM_PATH}/hip/lib" "${ROCM_PATH}/lib64" REQUIRED)
+  target_link_libraries(${LIBRARY_NAME} PRIVATE "${FLAGOS_HIP_IPC_LIBRARY}")
 elseif(FLAGOS_ACCELERATOR STREQUAL "metax")
   # maca torch headers are gated on USE_MACA (see csrc/CMakeLists.txt).
   target_compile_definitions(${LIBRARY_NAME} PRIVATE USE_MACA=1)
