@@ -178,6 +178,10 @@ at::Tensor PadMatmulContractDim(const at::Tensor& operand, bool is_rhs,
 // with the same small K. See TritonMinDotContractExtent above.
 bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs);
 
+// ATen's logical AND identity for reductions of a dense empty tensor.
+at::Tensor EmptyAll(const at::Tensor& self, at::OptionalIntArrayRef dims,
+                    bool keepdim);
+
 bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
                     int64_t rank, at::Tensor& result);
 
