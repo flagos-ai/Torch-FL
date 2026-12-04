@@ -19,9 +19,8 @@
 # files that differed only in `.github/configs/<platform>.yml` and the two or
 # three commands whose absence an image hid. A step renamed in one of them, or a
 # platform added without the other seven, was invisible until a hardware job
-# went red. This pipeline reads every one of those values from the config
-# instead, through load-platform-config.yml, so the only per-platform artefact
-# left is the config file.
+# went red. Planned runs pass the validated lane configuration directly to
+# this workflow. Standalone runs use load-platform-config.yml.
 #
 # The hardware job is unchanged in substance: it builds the wheel, validates it
 # against the platform's compatibility manifest, installs it, and runs the
@@ -76,6 +75,11 @@ on:
         required: false
         type: string
         default: ''
+      lane_configuration:
+        description: Validated lane configuration from the execution plan
+        required: false
+        type: string
+        default: ''
     secrets:
       FLAGCICD_API_TOKEN:
         description: Optional token for publishing pytest results and Python coverage to FlagCICD
@@ -92,6 +96,7 @@ on:
 
 jobs:
   configuration:
+    if: inputs.lane_configuration == ''
     uses: ./.github/workflows/load-platform-config.yml
     with:
       platform: ${{ inputs.platform }}
@@ -103,24 +108,32 @@ jobs:
 
   cpu-torch:
     needs: configuration
-    if: needs.configuration.outputs.platform == 'ascend'
+    if: >-
+      ${{ !cancelled() && inputs.platform == 'ascend' &&
+          (needs.configuration.result == 'success' || inputs.lane_configuration != '') }}
     uses: ./.github/workflows/prepare-cpu-torch.yml
     with:
       checkout_repository: ${{ inputs.checkout_repository }}
       checkout_ref: ${{ inputs.checkout_ref }}
 
   integration-tests:
-    name: Build and test (${{ needs.configuration.outputs.display_name }})
+    name: Build and test (${{ matrix.lane.display_name }})
     needs: [configuration, cpu-torch]
-    if: ${{ !cancelled() && needs.configuration.result == 'success' && (needs.cpu-torch.result == 'success' || needs.cpu-torch.result == 'skipped') }}
+    if: >-
+      ${{ !cancelled() &&
+          (needs.configuration.result == 'success' || inputs.lane_configuration != '') &&
+          (needs.cpu-torch.result == 'success' || needs.cpu-torch.result == 'skipped') }}
+    strategy:
+      matrix:
+        lane: ${{ fromJSON(format('[{0}]', inputs.lane_configuration || needs.configuration.outputs.lane_configuration)) }}
     outputs:
       stages: ${{ steps.execution.outputs.stages }}
       run_attempt: ${{ steps.execution.outputs.run_attempt }}
-    runs-on: ${{ fromJson(needs.configuration.outputs.runner_labels) }}
-    timeout-minutes: ${{ fromJson(needs.configuration.outputs.integration_timeout_minutes) }}
+    runs-on: ${{ matrix.lane.runner_labels }}
+    timeout-minutes: ${{ fromJSON(matrix.lane.integration_timeout_minutes) }}
     # A platform without a `ci_image` runs directly on its runner. MPS needs a
     # macOS host with its Metal GPU, and macOS jobs cannot use containers.
-    container: ${{ needs.configuration.outputs.ci_image && fromJson(format('{{"image":{0},"volumes":{1},"options":{2}}}', toJson(needs.configuration.outputs.ci_image), needs.configuration.outputs.container_volumes, toJson(needs.configuration.outputs.container_options))) || null }}
+    container: ${{ matrix.lane.ci_image && fromJson(format('{{"image":{0},"volumes":{1},"options":{2}}}', toJson(matrix.lane.ci_image), toJson(matrix.lane.container_volumes), toJson(matrix.lane.container_options))) || null }}
     defaults:
       run:
         shell: bash
@@ -131,6 +144,34 @@ jobs:
           repository: ${{ inputs.checkout_repository || github.repository }}
           ref: ${{ inputs.checkout_ref || github.ref }}
           persist-credentials: false
+
+      - name: Verify the planned checkout
+        if: inputs.lane_configuration != ''
+        env:
+          PLAN_SOURCE_SHA: ${{ fromJSON(inputs.execution_plan_context || '{}').source_sha }}
+          PLAN_ATTEMPT: ${{ fromJSON(inputs.execution_plan_context || '{}').run_attempt }}
+          PLAN_ARTIFACT: ${{ inputs.execution_plan_artifact }}
+          PLAN_MATCHES_CALL: >-
+            ${{ fromJSON(inputs.execution_plan_context || '{}').schema_version == 'flagcicd.plan/v1' &&
+                fromJSON(inputs.execution_plan_context || '{}').plan_hash != '' &&
+                fromJSON(inputs.execution_plan_context || '{}').source_repository == inputs.checkout_repository &&
+                fromJSON(inputs.execution_plan_context || '{}').source_sha == inputs.checkout_ref &&
+                fromJSON(inputs.execution_plan_context || '{}').control_sha == github.workflow_sha &&
+                fromJSON(inputs.execution_plan_context || '{}').run_id == github.run_id &&
+                fromJSON(inputs.execution_plan_context || '{}').profile == inputs.test_profile &&
+                matrix.lane.platform == inputs.platform }}
+        run: |
+          if [[ "$PLAN_MATCHES_CALL" != true ||
+                ! "$PLAN_ATTEMPT" =~ ^[1-9][0-9]*$ ||
+                "$PLAN_ARTIFACT" != "flagcicd-plan-$PLAN_ATTEMPT" ]] ||
+             (( PLAN_ATTEMPT > GITHUB_RUN_ATTEMPT )); then
+            echo "::error::The supplied lane does not match this workflow's execution plan."
+            exit 1
+          fi
+          if [[ "$(git -c "safe.directory=$(pwd -P)" rev-parse HEAD)" != "$PLAN_SOURCE_SHA" ]]; then
+            echo "::error::The hardware checkout differs from the planned source revision."
+            exit 1
+          fi
 
       # The pip download cache is a directory on the runner, not a managed
       # cache entry.
@@ -169,8 +210,8 @@ jobs:
         id: pip-cache
         shell: bash
         env:
-          PLATFORM: ${{ needs.configuration.outputs.platform }}
-          PIP_CACHE_KEY: ${{ needs.configuration.outputs.platform }}-pip-${{ runner.os }}-${{ hashFiles('pyproject.toml', 'setup.py', '.github/version-pins.env', '.github/constraints.txt', '.github/scripts/set_env.sh', '.github/scripts/lib/set_env_common.sh', format('.github/scripts/hooks/set_env_{0}.sh', needs.configuration.outputs.platform), format('.github/configs/{0}.yml', needs.configuration.outputs.platform)) }}
+          PLATFORM: ${{ matrix.lane.platform }}
+          PIP_CACHE_KEY: ${{ matrix.lane.platform }}-pip-${{ runner.os }}-${{ hashFiles('pyproject.toml', 'setup.py', '.github/version-pins.env', '.github/constraints.txt', '.github/scripts/set_env.sh', '.github/scripts/lib/set_env_common.sh', format('.github/scripts/hooks/set_env_{0}.sh', matrix.lane.platform), format('.github/configs/{0}.yml', matrix.lane.platform)) }}
         run: |
           set -euo pipefail
           root="$(dirname "${RUNNER_WORKSPACE:-${GITHUB_WORKSPACE}/..}")"
@@ -211,19 +252,21 @@ jobs:
       # that library before it builds the wheel. Every other platform provisions
       # device-dependent pieces at `integration`, which is what a job named this
       # used to pass. See setup_stage in .github/configs/<p>.yml.
-      - name: Prepare ${{ needs.configuration.outputs.display_name }} build environment
+      - name: Prepare ${{ matrix.lane.display_name }} build environment
         id: setup
         env:
-          CI_STAGE: ${{ needs.configuration.outputs.setup_stage }}
+          CI_STAGE: ${{ matrix.lane.setup_stage }}
+          SETUP_SCRIPT: ${{ matrix.lane.setup_script }}
+          SETUP_PLATFORM: ${{ matrix.lane.setup_platform }}
           TORCH_FL_CPU_TORCH_WHEELHOUSE: ${{ steps.wheelhouse.outputs.path }}
-        run: bash "${{ needs.configuration.outputs.setup_script }}" --platform "${{ needs.configuration.outputs.setup_platform }}"
+        run: bash "$SETUP_SCRIPT" --platform "$SETUP_PLATFORM"
 
       # Kunlunxin's image ships no `build` module, and a missing one does not
       # fail cleanly: the checkout's own CMake `build/` directory shadows it as
       # a namespace package. Empty for every other platform.
       - name: Install build tools
-        if: needs.configuration.outputs.integration_build_tools != ''
-        run: ${{ needs.configuration.outputs.integration_build_tools }}
+        if: matrix.lane.integration_build_tools != ''
+        run: ${{ matrix.lane.integration_build_tools }}
 
       - name: Build wheel
         id: build
@@ -241,8 +284,8 @@ jobs:
       # Kunlunxin additionally upgrades pip first, and Ascend gets it from its
       # own hook. A multi-line list of commands, one per line.
       - name: Install test dependencies
-        if: needs.configuration.outputs.integration_test_dependencies != ''
-        run: ${{ needs.configuration.outputs.integration_test_dependencies }}
+        if: matrix.lane.integration_test_dependencies != ''
+        run: ${{ matrix.lane.integration_test_dependencies }}
 
       - name: Prepare wheel-only test workspace
         run: |
@@ -286,13 +329,13 @@ jobs:
           COVERAGE_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/torch-fl-coverage.XXXXXX")
           python .github/scripts/python_coverage.py prepare --report-dir "$COVERAGE_DIR" --env-file "$GITHUB_ENV"
 
-      - name: Run ${{ needs.configuration.outputs.display_name }} integration tests
+      - name: Run ${{ matrix.lane.display_name }} integration tests
         id: integration-tests
         env:
           CI_PLAN_CONTEXT: ${{ inputs.execution_plan_context }}
           REPORT_PLATFORM: ${{ inputs.platform }}
-          INTEGRATION_TESTS: ${{ needs.configuration.outputs.integration_tests }}
-          INTEGRATION_ENVIRONMENT: ${{ needs.configuration.outputs.integration_environment }}
+          INTEGRATION_TESTS: ${{ toJSON(matrix.lane.integration_tests) }}
+          INTEGRATION_ENVIRONMENT: ${{ toJSON(matrix.lane.integration_environment) }}
           METAL_DEVICE_WRAPPER_TYPE: ${{ env.METAL_DEVICE_WRAPPER_TYPE }}
           TORCH_FL_MPS_HIGH_WATERMARK_RATIO: ${{ env.TORCH_FL_MPS_HIGH_WATERMARK_RATIO }}
           TORCH_FL_MPS_LOW_WATERMARK_RATIO: ${{ env.TORCH_FL_MPS_LOW_WATERMARK_RATIO }}
@@ -400,7 +443,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Retain native-host build and conformance evidence
-        if: ${{ !cancelled() && steps.integration-tests.outcome != 'skipped' && contains(fromJSON(needs.configuration.outputs.integration_tests).*.group_id, 'native_host_build') }}
+        if: ${{ !cancelled() && steps.integration-tests.outcome != 'skipped' && contains(matrix.lane.integration_tests.*.group_id, 'native_host_build') }}
         uses: actions/upload-artifact@v4
         with:
           name: native-host-${{ inputs.platform }}-${{ github.run_attempt }}

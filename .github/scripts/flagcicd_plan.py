@@ -31,7 +31,13 @@ from ci.generate_matrix import (
     select_platforms,
 )
 from ci.hardware_parity import validate_pr_plan
-from platform_config import compile_platform, load_platform_data, plan_hash
+from platform_config import (
+    compile_platform,
+    consume_plan,
+    lane_configuration,
+    load_platform_data,
+    plan_hash,
+)
 from compose_integration_manifest import validate_profile
 
 
@@ -261,6 +267,23 @@ def report_context(plan):
     return encoded
 
 
+def dispatch_matrix(plan, context):
+    """Dispatch the same lane configurations a plan consumer would load."""
+    return {
+        "include": [
+            {
+                "platform": platform,
+                "lane_configuration": lane_configuration(
+                    consume_plan(
+                        plan, context, platform, plan["profile"], plan["source_sha"]
+                    )
+                ),
+            }
+            for platform in plan["expected_platforms"]
+        ]
+    }
+
+
 def _pull_request_base(source, head_sha):
     parents = subprocess.check_output(
         ["git", "-C", str(source), "show", "-s", "--format=%P", "HEAD"],
@@ -338,9 +361,14 @@ def main():
         run_id=os.environ["GITHUB_RUN_ID"],
         run_attempt=os.environ["GITHUB_RUN_ATTEMPT"],
     )
+    context = report_context(plan)
+    matrix = dispatch_matrix(plan, json.loads(context))
     args.output.write_text(json.dumps(plan, indent=2) + "\n")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        output.write("context=" + report_context(plan) + "\n")
+        output.write("context=" + context + "\n")
+        output.write(
+            "dispatch_matrix=" + json.dumps(matrix, separators=(",", ":")) + "\n"
+        )
         output.write(f"artifact_name=flagcicd-plan-{plan['run_attempt']}\n")
         output.write(f"test_level={plan['test_level']}\n")
         output.write(f"profile={plan['profile']}\n")

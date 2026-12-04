@@ -482,9 +482,9 @@ def test_a_platforms_two_lanes_share_one_cache_entry():
         if step.get("id") == "pip-cache"
     )
     key = step["env"]["PIP_CACHE_KEY"]
-    # `needs.configuration.outputs.platform` is the config basename with the
+    # `matrix.lane.platform` is the config basename with the
     # -boxing suffix already stripped (load-platform-config.yml documents it), so
     # both lanes of a platform derive the same directory and the same key.
-    assert "needs.configuration.outputs.platform" in key
+    assert "matrix.lane.platform" in key
     assert "inputs.platform" not in key
-    assert step["env"]["PLATFORM"] == "${{ needs.configuration.outputs.platform }}"
+    assert step["env"]["PLATFORM"] == "${{ matrix.lane.platform }}"

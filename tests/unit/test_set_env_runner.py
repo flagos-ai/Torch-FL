@@ -104,11 +104,10 @@ def test_the_parameterized_workflow_provisions_every_platform():
     Kunlunxin) is no longer the only shape the file can express.
     """
     text = (WORKFLOWS / "integration-tests.yml").read_text(encoding="utf-8")
-    assert (
-        'bash "${{ needs.configuration.outputs.setup_script }}" '
-        '--platform "${{ needs.configuration.outputs.setup_platform }}"' in text
-    )
-    assert "CI_STAGE: ${{ needs.configuration.outputs.setup_stage }}" in text
+    assert 'bash "$SETUP_SCRIPT" --platform "$SETUP_PLATFORM"' in text
+    assert "SETUP_SCRIPT: ${{ matrix.lane.setup_script }}" in text
+    assert "SETUP_PLATFORM: ${{ matrix.lane.setup_platform }}" in text
+    assert "CI_STAGE: ${{ matrix.lane.setup_stage }}" in text
 
 
 def test_config_driven_path_uses_the_runner():

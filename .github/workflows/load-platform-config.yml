@@ -52,6 +52,9 @@ on:
         type: string
         default: ''
     outputs:
+      lane_configuration:
+        description: Resolved configuration and test inventory for the integration job
+        value: ${{ jobs.configuration.outputs.lane_configuration }}
       platform:
         description: Config basename the lane reads
         value: ${{ jobs.configuration.outputs.platform }}
@@ -110,6 +113,7 @@ jobs:
       run:
         shell: bash
     outputs:
+      lane_configuration: ${{ steps.config.outputs.lane_configuration }}
       platform: ${{ steps.config.outputs.platform }}
       display_name: ${{ steps.config.outputs.display_name }}
       setup_script: ${{ steps.config.outputs.setup_script }}

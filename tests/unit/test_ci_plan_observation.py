@@ -517,6 +517,11 @@ def test_all_snapshot_configuration_outputs_match_platform_data(
     monkeypatch.setenv("GITHUB_RUN_ID", "42")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
     context = json.loads(PLANNER.report_context(plan))
+    dispatched = PLANNER.dispatch_matrix(plan, context)["include"]
+    assert [row["platform"] for row in dispatched] == plan["expected_platforms"]
+    configuration_by_lane = {
+        row["platform"]: row["lane_configuration"] for row in dispatched
+    }
     for lane in plan["execution_plan"]:
         config = yaml.safe_load(
             (ROOT / f".github/configs/{lane['platform']}.yml").read_text()
@@ -551,6 +556,10 @@ def test_all_snapshot_configuration_outputs_match_platform_data(
         path.unlink(missing_ok=True)
         CONSUMER.emit_outputs(consumed, path)
         emitted = parse_outputs(path)
+        assert (
+            json.loads(emitted["lane_configuration"])
+            == configuration_by_lane[lane["name"]]
+        )
         assert json.loads(emitted["integration_tests"]) == lane["groups"]
         assert json.loads(emitted["integration_environment"]) == lane["environment"]
         assert json.loads(emitted["runner_labels"]) == outputs["runner_labels"]
@@ -777,7 +786,7 @@ def test_l0_configuration_errors_fail_during_planning(tmp_path, key, value):
         PLANNER.build_plan(request(), CONTRACT, tmp_path, ["README.md"])
 
 
-def test_both_entries_forward_one_plan_to_the_shared_configuration_consumer():
+def test_both_entries_dispatch_configuration_from_one_plan():
     entry = yaml.safe_load((ROOT / ".github/workflows/flagcicd-entry.yml").read_text())[
         "jobs"
     ]
@@ -790,9 +799,25 @@ def test_both_entries_forward_one_plan_to_the_shared_configuration_consumer():
     )
     assert inputs["execution_plan_context"] == "${{ needs.plan.outputs.context }}"
     assert "flagcicd_plan" not in inputs
+    ordinary = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+    for jobs, planner, caller in (
+        (ordinary, "discover-platforms", "platform-pipeline"),
+        (entry, "plan", "platforms"),
+    ):
+        assert "dispatch_matrix" in jobs[planner]["outputs"]
+        assert jobs[caller]["strategy"]["matrix"] == (
+            "${{ fromJSON(needs." + planner + ".outputs.dispatch_matrix) }}"
+        )
+        assert jobs[caller]["with"]["lane_configuration"] == (
+            "${{ toJSON(matrix.lane_configuration) }}"
+        )
     integration = yaml.safe_load(
         (ROOT / ".github/workflows/integration-tests.yml").read_text()
     )["jobs"]
+    assert integration["configuration"]["if"] == "inputs.lane_configuration == ''"
+    assert integration["integration-tests"]["runs-on"] == (
+        "${{ matrix.lane.runner_labels }}"
+    )
     for key in ("execution_plan_artifact", "execution_plan_context"):
         assert integration["configuration"]["with"][key] == "${{ inputs." + key + " }}"
     loader = yaml.safe_load(
@@ -812,6 +837,49 @@ def test_both_entries_forward_one_plan_to_the_shared_configuration_consumer():
     assert install["if"] == "inputs.execution_plan_artifact == ''"
     assert install["run"] == 'python -m pip install "PyYAML==6.0.2"'
     assert "wget" not in script
+
+
+@pytest.mark.parametrize(
+    "matches_call,plan_attempt,artifact,matching_checkout,valid",
+    [
+        ("true", "1", "flagcicd-plan-1", True, True),
+        ("true", "2", "flagcicd-plan-2", True, True),
+        ("false", "2", "flagcicd-plan-2", True, False),
+        ("true", "3", "flagcicd-plan-3", True, False),
+        ("true", "2", "flagcicd-plan-1", True, False),
+        ("true", "2", "flagcicd-plan-2", False, False),
+    ],
+)
+def test_planned_checkout_guard_before_setup(
+    matches_call, plan_attempt, artifact, matching_checkout, valid
+):
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/integration-tests.yml").read_text()
+    )
+    steps = workflow["jobs"]["integration-tests"]["steps"]
+    verify = next(
+        step for step in steps if step.get("name") == "Verify the planned checkout"
+    )
+    assert steps[1] == verify
+    assert verify["if"] == "inputs.lane_configuration != ''"
+    head = subprocess.check_output(
+        ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True
+    ).strip()
+    result = subprocess.run(
+        ["bash", "-e", "-c", verify["run"]],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "PLAN_MATCHES_CALL": matches_call,
+            "PLAN_ATTEMPT": plan_attempt,
+            "PLAN_ARTIFACT": artifact,
+            "PLAN_SOURCE_SHA": head if matching_checkout else "0" * 40,
+            "GITHUB_RUN_ATTEMPT": "2",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) is valid, result.stderr + result.stdout
 
 
 def test_null_optional_configuration_fields_keep_the_loader_defaults(tmp_path):

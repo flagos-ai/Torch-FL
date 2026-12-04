@@ -373,7 +373,7 @@ def test_native_host_evidence_upload_follows_the_plan():
         if step.get("with", {}).get("name", "").startswith("native-host-")
     )
     assert (
-        "contains(fromJSON(needs.configuration.outputs.integration_tests).*.group_id, 'native_host_build')"
+        "contains(matrix.lane.integration_tests.*.group_id, 'native_host_build')"
         in upload["if"]
     )
 

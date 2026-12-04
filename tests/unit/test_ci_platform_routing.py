@@ -241,8 +241,8 @@ def test_required_gate_covers_matrix_pipeline():
     assert (
         jobs["platform-pipeline"]["uses"] == "./.github/workflows/integration-tests.yml"
     )
-    assert jobs["platform-pipeline"]["strategy"]["matrix"]["platform"] == (
-        "${{ fromJson(needs.discover-platforms.outputs.platforms) }}"
+    assert jobs["platform-pipeline"]["strategy"]["matrix"] == (
+        "${{ fromJSON(needs.discover-platforms.outputs.dispatch_matrix) }}"
     )
     assert not list(WORKFLOWS.glob("integration-test-*.yml"))
     assert not (WORKFLOWS / "all-tests-common.yml").exists()
@@ -540,7 +540,11 @@ def test_the_container_expression_uses_json_values_for_yaml_fields():
     ):
         expression = _workflow(name)["jobs"][job]["container"]
         assert "toJson(" in expression
-        assert expression.count("toJson(") == 2
+        if name == "integration-tests.yml":
+            assert "toJson(matrix.lane.container_volumes)" in expression
+            assert expression.count("toJson(") == 3
+        else:
+            assert expression.count("toJson(") == 2
         assert '"image":"{0}"' not in expression
         assert '"options":"{2}"' not in expression
 
