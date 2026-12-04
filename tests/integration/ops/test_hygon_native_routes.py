@@ -375,6 +375,32 @@ def test_hcu_index_select_checks_bounds_and_handles_empty_indices():
             torch.index_select(value, 0, torch.tensor([index], device="flagos"))
 
 
+def test_hcu_aminmax_out_preserves_strided_storage():
+    cpu = torch.arange(24, dtype=torch.int64).reshape(4, 6).t()
+    source = cpu.to("flagos")
+    lower_storage = torch.full((6, 2), -1, dtype=cpu.dtype, device="flagos")
+    upper_storage = torch.full((6, 2), -1, dtype=cpu.dtype, device="flagos")
+    lower, upper = lower_storage[:, 1], upper_storage[:, 1]
+    output = torch.aminmax(source, dim=-1, out=(lower, upper))
+    expected = torch.aminmax(cpu, dim=-1)
+    assert output.min is lower and output.max is upper
+    torch.testing.assert_close(lower.cpu(), expected.min)
+    torch.testing.assert_close(upper.cpu(), expected.max)
+    torch.testing.assert_close(lower_storage[:, 0].cpu(), torch.full((6,), -1))
+    torch.testing.assert_close(upper_storage[:, 0].cpu(), torch.full((6,), -1))
+
+
+def test_hcu_aminmax_out_resizes_scalar_reductions():
+    cpu = torch.arange(24, dtype=torch.int64).reshape(4, 6)
+    source = cpu.to("flagos")
+    lower = torch.empty(0, device="flagos", dtype=cpu.dtype)
+    upper = torch.empty_like(lower)
+    torch.aminmax(source, keepdim=True, out=(lower, upper))
+    expected = torch.aminmax(cpu, keepdim=True)
+    torch.testing.assert_close(lower.cpu(), expected.min)
+    torch.testing.assert_close(upper.cpu(), expected.max)
+
+
 @pytest.mark.parametrize("cpu_index", [False, True])
 def test_hcu_index_fill_handles_strided_negative_and_repeated_indices(cpu_index):
     cpu = torch.arange(24, dtype=torch.int64).reshape(4, 6)
