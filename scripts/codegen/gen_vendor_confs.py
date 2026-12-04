@@ -4181,6 +4181,10 @@ def render_native_host_config(
             ]
         }
         text = render_config_routes(text, platform, policy=policy)
+    elif platform == "hygon" and vendor_kernels:
+        from native_host_policy import render_config_routes
+
+        text = render_config_routes(text, platform)
     elif platform == "thead" and vendor_kernels:
         from native_host_policy import NATIVE_SDK_PRECISION, render_config_routes
 
