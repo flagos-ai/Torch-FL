@@ -17,6 +17,7 @@
 
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "xpu_stream.h"
@@ -247,20 +248,49 @@ Error_t SynchronizeXpuDevice(int device) {
   return Success;
 }
 
-FLAGOS_EXPORT void DrainDefaultXpuStreams() {
-  std::vector<XPUStream> streams;
+FLAGOS_EXPORT Error_t DrainDefaultXpuStreams() {
+  std::vector<std::pair<int, XPUStream>> streams;
   {
     std::lock_guard<std::mutex> lock(stream_mutex);
     streams.reserve(default_streams.size());
-    for (const auto& entry : default_streams) {
-      streams.push_back(entry.second);
+    for (const auto& [device, stream] : default_streams) {
+      if (stream) {
+        streams.emplace_back(device, stream);
+      }
     }
   }
-  for (XPUStream stream : streams) {
-    if (stream) {
-      xpu_wait(stream);
+  if (streams.empty()) {
+    return Success;
+  }
+
+  int previous_device = 0;
+  if (xpu_current_device(&previous_device) != XPU_SUCCESS) {
+    return ErrorUnknown;
+  }
+
+  // The SDK only accepts a stream handle while its owning device is current.
+  int current_device = previous_device;
+  bool restore_device = false;
+  Error_t result = Success;
+  for (const auto& [device, stream] : streams) {
+    if (current_device != device) {
+      restore_device = true;
+      if (xpu_set_device(device) != XPU_SUCCESS) {
+        result = ErrorUnknown;
+        break;
+      }
+      current_device = device;
+      restore_device = current_device != previous_device;
+    }
+    if (xpu_wait(stream) != XPU_SUCCESS) {
+      result = ErrorUnknown;
+      break;
     }
   }
+  if (restore_device && xpu_set_device(previous_device) != XPU_SUCCESS) {
+    return ErrorUnknown;
+  }
+  return result;
 }
 
 } // namespace at::native::flagos::kunlunxin
