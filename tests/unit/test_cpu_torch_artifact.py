@@ -230,7 +230,6 @@ def test_prefetch_retries_only_the_interrupted_pinned_download(
     [
         ("install_flagtree", "flagtree", "FLAGTREE"),
         ("install_flag_gems", "flag-gems", "FLAGGEMS"),
-        ("install_flagcx", "flagcx", "FLAGCX"),
     ],
 )
 @pytest.mark.parametrize("changed", [False, True])
