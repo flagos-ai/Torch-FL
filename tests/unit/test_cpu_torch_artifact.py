@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -101,6 +102,123 @@ def test_hosted_download_targets_the_hardware_python_and_original_index(
     assert command[-1] == "torch==2.10.0"
     assert "--no-deps" not in command
     assert "linux_aarch64" in command
+
+
+@pytest.mark.parametrize("cache", ["miss", "verified", "missing-file", "different-pin"])
+def test_hosted_prefetch_revalidates_cache_or_downloads_from_empty_directory(
+    tmp_path, cache
+):
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/prepare-cpu-torch.yml").read_text()
+    )
+    steps = workflow["jobs"]["prepare"]["steps"]
+    restore = next(step for step in steps if step.get("id") == "wheelhouse-cache")
+    download = next(step for step in steps if step.get("id") == "download")
+    save = next(step for step in steps if step.get("uses") == "actions/cache/save@v4")
+    assert steps.index(restore) < steps.index(download) < steps.index(save)
+    assert "restore-keys" not in restore["with"]
+    assert "github.ref == 'refs/heads/main'" in save["if"]
+    assert "inputs.checkout_ref == github.sha" in save["if"]
+    assert "inputs.checkout_repository == github.repository" in save["if"]
+
+    published = tmp_path / "published"
+    published.mkdir()
+    pins = {
+        "CPU_TORCH_VERSION_DEFAULT": VERSION,
+        "CPU_TORCH_INDEX_URL_DEFAULT": INDEX,
+        "CPU_TORCH_WHEEL_ascend": TORCH,
+        "CPU_TORCH_WHEEL_SHA256_ascend": _cohort(published),
+        "FLAGTREE_PYTHON_VERSION_ascend": "3.11",
+        "FLAGTREE_INDEX_URL_DEFAULT": "https://published.invalid/hosted",
+        "FLAGOS_WHEEL_ROOT_DEFAULT": "https://published.invalid",
+    }
+    packages = (
+        ("FLAGTREE", "FLAGTREE_VERSION_ascend", "flagtree"),
+        ("FLAGGEMS", "FLAGGEMS_VERSION_DEFAULT", "flag_gems"),
+        ("FLAGCX", "FLAGCX_VERSION_ascend", "flagcx"),
+    )
+    record_file = published / "cohort.json"
+    record = json.loads(record_file.read_text())
+    for prefix, version_pin, distribution in packages:
+        wheel = f"{distribution}-1.0-py3-none-any.whl"
+        payload = distribution.encode()
+        (published / wheel).write_bytes(payload)
+        checksum = hashlib.sha256(payload).hexdigest()
+        record["files"][wheel] = checksum
+        pins[version_pin] = "1.0"
+        pins[f"{prefix}_WHEEL_ascend"] = wheel
+        pins[f"{prefix}_WHEEL_SHA256_ascend"] = checksum
+    record_file.write_text(json.dumps(record, sort_keys=True))
+
+    runner = tmp_path / "runner"
+    directory = runner / "cpu-torch-wheelhouse"
+    shutil.copytree(published, directory)
+    if cache == "missing-file":
+        (directory / TORCH).unlink()
+    elif cache == "different-pin":
+        wheel = pins["FLAGTREE_WHEEL_ascend"]
+        replacement = b"different published wheel"
+        (directory / wheel).write_bytes(replacement)
+        other = json.loads(record_file.read_text())
+        other["files"][wheel] = hashlib.sha256(replacement).hexdigest()
+        (directory / "cohort.json").write_text(json.dumps(other))
+
+    checkout = tmp_path / "checkout"
+    scripts = checkout / ".github/scripts"
+    scripts.mkdir(parents=True)
+    (scripts / SCRIPT.name).symlink_to(SCRIPT)
+    (scripts.parent / "version-pins.env").write_text(
+        "".join(f"{name}={value}\n" for name, value in pins.items())
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python").symlink_to(sys.executable)
+    (tmp_path / "pip.py").write_text(
+        "import os, shutil, sys\n"
+        "from pathlib import Path\n"
+        "dest = Path(sys.argv[sys.argv.index('--dest') + 1])\n"
+        "dist = sys.argv[-1].split('=', 1)[0].replace('-', '_')\n"
+        "with open(os.environ['PIP_LOG'], 'a') as log:\n"
+        "    log.write(dist + '\\n')\n"
+        "    if dist == 'torch':\n"
+        "        assert not list(dest.iterdir())\n"
+        "for wheel in Path(os.environ['PUBLISHED']).glob('*.whl'):\n"
+        "    if wheel.name.startswith(dist + '-') or (dist == 'torch' and wheel.name.startswith('dependency-')):\n"
+        "        shutil.copyfile(wheel, dest / wheel.name)\n"
+    )
+    pip_log = tmp_path / "pip-calls"
+    output = tmp_path / "github-output"
+    result = subprocess.run(
+        ["bash", "-c", download["run"]],
+        cwd=checkout,
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "PYTHONPATH": str(tmp_path),
+            "PUBLISHED": str(published),
+            "PIP_LOG": str(pip_log),
+            "RUNNER_TEMP": str(runner),
+            "GITHUB_OUTPUT": str(output),
+            "WHEELHOUSE_CACHE_HIT": "false" if cache == "miss" else "true",
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if cache == "verified":
+        assert "Reusing the verified hosted Ascend wheelhouse" in result.stdout
+        assert not pip_log.exists()
+    else:
+        assert pip_log.read_text().splitlines() == [
+            "torch",
+            "flagtree",
+            "flag_gems",
+            "flagcx",
+        ]
+    actual = CPU.verify(directory, VERSION, pins["CPU_TORCH_WHEEL_SHA256_ascend"])
+    assert actual == record
+    assert f"directory={directory}" in output.read_text().splitlines()
 
 
 @pytest.mark.parametrize("wrong_hash", [False, True])

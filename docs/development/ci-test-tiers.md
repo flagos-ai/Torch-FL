@@ -39,6 +39,12 @@ the existing retry helper falls back to the pinned primary index with the same
 version and options. An explicitly empty `TORCH_FL_CPU_TORCH_MIRROR_INDEX_URL`
 disables mirror selection; a failed primary install remains a failure.
 
+The Ascend prefetch job on GitHub-hosted Linux caches the published wheelhouse
+by its version pins and verifier. A reused cohort must pass the full file and
+checksum verification before the job publishes its run artifact. A miss or a
+rejected cohort falls back to a clean download. Main's event checkout populates
+the shared cache so concurrent pull requests can reuse the same cohort.
+
 Platform jobs run in parallel. Within each job, groups run in manifest order
 by default. On Hygon, the native wheel build starts alongside the integration
 environment check when the runner verifies eight distinct devices and the
