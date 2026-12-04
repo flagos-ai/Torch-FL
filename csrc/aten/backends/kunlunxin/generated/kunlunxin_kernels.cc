@@ -76,6 +76,13 @@
 #include "../../../foreach_utils.h"
 #include "../kunlunxin_common.h"
 #include <xpu/refactor/xpukernel_math.h>
+#if defined(FLAGOS_KUNLUNXIN_XFA)
+#include "../kunlunxin_copy.h"
+#include <xpu/refactor/context/newcontext.h>
+#include <xpu/xdnn_error.h>
+#include <flash_api.h>
+#include <cmath>
+#endif
 #if defined(FLAGOS_KUNLUNXIN_XBLASLT)
 #include <xblas_lt_api.h>
 #endif
@@ -1484,6 +1491,103 @@ REGISTER_IMPL_TO_DISPATCHER(
     ForeachSqrtFn, foreach_sqrt_dispatcher, Backend::kKunlunxin, ForeachSqrtKernelKunlunxin);
 
 } // namespace at::native::flagos
+#if defined(FLAGOS_KUNLUNXIN_XFA)
+namespace at::native::flagos {
+namespace {
+
+using XfaContext = std::unique_ptr<xdnn::Context, decltype(&xdnn::destroy_context)>;
+
+bool CanUseXfaOperand(const at::Tensor& tensor, const at::Tensor& query) {
+  const auto keys = tensor.key_set();
+  return !keys.has(c10::DispatchKey::Python) &&
+      !keys.has(c10::DispatchKey::Functionalize) &&
+      !tensor.unsafeGetTensorImpl()->has_symbolic_sizes_strides() &&
+      tensor.layout() == at::kStrided && tensor.dim() == 4 &&
+      tensor.device() == query.device() && tensor.scalar_type() == at::kBFloat16 &&
+      tensor.numel() > 0 && !tensor.is_neg() && !tensor.is_conj();
+}
+
+at::Tensor PackXfaOperand(const at::Tensor& tensor) {
+  if (tensor.is_contiguous() &&
+      reinterpret_cast<uintptr_t>(tensor.const_data_ptr()) % 16 == 0) {
+    return tensor;
+  }
+  auto packed = at::empty(tensor.sizes(), tensor.options());
+  return kunlunxin::StridedCopy(packed, tensor) ? packed : at::Tensor();
+}
+
+}  // namespace
+
+at::Tensor TryKunlunxinSdpa(const at::Tensor& query, const at::Tensor& key,
+    const at::Tensor& value, bool is_causal, std::optional<double> scale,
+    bool enable_gqa) {
+  if (!query.is_privateuseone() || !CanUseXfaOperand(query, query) ||
+      !CanUseXfaOperand(key, query) || !CanUseXfaOperand(value, query) ||
+      key.sizes() != value.sizes()) {
+    return {};
+  }
+  const auto batch = query.size(0);
+  const auto heads = query.size(1);
+  const auto kv_heads = key.size(1);
+  const auto query_length = query.size(2);
+  const auto kv_length = key.size(2);
+  const auto width = query.size(3);
+  // XFA's non-square causal alignment differs from the ATen mask.
+  if (batch != key.size(0) || (is_causal && query_length != kv_length) ||
+      width != key.size(3) || (width != 64 && width != 128 && width != 256) ||
+      heads % kv_heads != 0 || (heads != kv_heads && !enable_gqa)) {
+    return {};
+  }
+
+  const auto resolved_scale = static_cast<float>(
+      scale.value_or(1.0 / std::sqrt(static_cast<double>(width))));
+  if (!std::isfinite(resolved_scale) || resolved_scale <= 0.0f) return {};
+
+  kunlunxin::KunlunxinDeviceGuard guard(query);
+  const auto device = kunlunxin::XdnnDeviceIndex(query);
+  const auto stream = reinterpret_cast<XPUStream>(GetCurrentStreamForDevice(device));
+  if (!stream) return {};
+
+  // XDNN copies can run on a different queue. The ordinary allocator also
+  // reuses blocks across streams, so wait before packing and before freeing
+  // workspace or returning data to an ordinary vendor consumer.
+  TORCH_CHECK(xpu_wait(stream) == XPU_SUCCESS, "kunlunxin: XFA stream wait failed");
+  const bool bhld = query.is_contiguous() && key.is_contiguous() && value.is_contiguous();
+  const auto q = PackXfaOperand(bhld ? query : query.transpose(1, 2));
+  const auto k = PackXfaOperand(bhld ? key : key.transpose(1, 2));
+  const auto v = PackXfaOperand(bhld ? value : value.transpose(1, 2));
+  if (!q.defined() || !k.defined() || !v.defined()) return {};
+
+  auto result = at::empty(q.sizes(), q.options());
+  auto lse = at::empty({batch, heads, query_length}, q.options().dtype(at::kFloat));
+  // A reused XFA context can return stale results after a packed attention
+  // call, even when submissions use the same stream and complete before reuse.
+  XfaContext context(xdnn::create_context(), &xdnn::destroy_context);
+  TORCH_CHECK(context, "kunlunxin: could not create an XFA context");
+  context->set_stream(stream);
+  const auto layout = bhld ? AttnQKVLayout_t::ATTN_BHLD : AttnQKVLayout_t::ATTN_BLHD;
+  const int status = baidu::xpu::xfa::mha_fwd<bfloat16, float, tfloat32>(
+      context.get(), static_cast<const bfloat16*>(q.const_data_ptr()),
+      static_cast<const bfloat16*>(k.const_data_ptr()),
+      static_cast<const bfloat16*>(v.const_data_ptr()),
+      static_cast<bfloat16*>(result.mutable_data_ptr()), lse.data_ptr<float>(),
+      batch, query_length, kv_length, heads, kv_heads, width,
+      resolved_scale, /*p_dropout=*/0.0f, /*seed=*/0x45678901, is_causal,
+      /*attn_mask=*/nullptr, /*bias=*/nullptr, /*is_qkv_fusion=*/false, layout,
+      /*alibi_slopes=*/nullptr, /*alibi_slopes_shape=*/{},
+      /*window_size_left=*/-1, /*window_size_right=*/-1, /*v_head_dim=*/width,
+      nullptr, nullptr, nullptr, nullptr, 0, nullptr, /*side_stream=*/nullptr,
+      /*unpadded_lse=*/true);
+  const int waited = xpu_wait(stream);
+  context->set_stream(nullptr);
+  TORCH_CHECK(waited == XPU_SUCCESS, "kunlunxin: XFA stream wait failed");
+  if (status == xdnn::INVALID_PARAM || status == xdnn::NOT_IMPLEMENT) return {};
+  TORCH_CHECK(status == xdnn::SUCCESS, "kunlunxin: XFA mha_fwd failed (status ", status, ')');
+  return bhld ? result : result.transpose(1, 2);
+}
+}  // namespace at::native::flagos
+#endif
+
 
 #if defined(FLAGOS_KUNLUNXIN_SCALED_LINEAR)
 namespace at::native::flagos {
