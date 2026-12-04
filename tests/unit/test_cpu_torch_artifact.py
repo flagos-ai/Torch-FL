@@ -453,6 +453,42 @@ def test_accelerator_install_uses_pinned_delivery_even_when_preinstalled(
         )
 
 
+@pytest.mark.parametrize(
+    ("version", "uses_wheel"),
+    [
+        ("4.4.0", False),
+        ("3.19.0", False),
+        ("3.18.9", True),
+        ("", True),
+        ("broken", True),
+    ],
+)
+def test_ascend_bootstrap_reuses_a_compatible_cmake(version, uses_wheel):
+    hook = (ROOT / ".github/scripts/hooks/set_env_ascend.sh").read_text()
+    build_tools = hook.split('if [[ "$VENV_ROOT" != "$PREBUILT_VENV" ]]; then\n', 1)[1]
+    build_tools = build_tools.split("  install_cpu_torch\n", 1)[0]
+    overrides = r"""
+set -euo pipefail
+VENV_PYTHON=unused
+PIP_INDEX_URL=file:///unused
+cmake_version_fixture="$1"
+cmake() {
+  [[ -n "$cmake_version_fixture" ]] || return 127
+  printf 'cmake version %s\n' "$cmake_version_fixture"
+}
+pip_retry() { printf 'argument=%s\n' "$@"; }
+"""
+    result = subprocess.run(
+        ["bash", "-c", overrides + build_tools, "bootstrap", version],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    arguments = result.stdout.splitlines()
+    assert ("argument=cmake" in arguments) is uses_wheel
+    assert "argument=build" in arguments
+
+
 @pytest.mark.parametrize("changed", [False, True])
 def test_install_uses_only_verified_delivery_without_index_probes(tmp_path, changed):
     checksum = _cohort(tmp_path)

@@ -220,8 +220,18 @@ if [[ "$VENV_ROOT" != "$PREBUILT_VENV" ]]; then
   # found first as a namespace package and the step dies with the misleading
   # "No module named build.__main__; 'build' is a package and cannot be directly
   # executed".
+  build_tools=(pip setuptools wheel build)
+  # The pinned image already ships CMake. Reuse compatible installations to
+  # avoid transferring its large wheel through the package mirror on each job.
+  cmake_version="$(cmake --version 2>/dev/null | sed -n '1s/^cmake version //p')" || cmake_version=""
+  if [[ "$cmake_version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] &&
+      printf '3.19\n%s\n' "$cmake_version" | LC_ALL=C sort -C -V; then
+    printf 'Using CMake %s from PATH\n' "$cmake_version"
+  else
+    build_tools+=(cmake)
+  fi
   PIP_RETRY_PYTHON="$VENV_PYTHON" pip_retry --index-url "$PIP_INDEX_URL" --upgrade \
-    pip setuptools wheel cmake build
+    "${build_tools[@]}"
   install_cpu_torch
   # Unconditional, unlike the other vendors: Ascend's job builds the wheel and
   # runs the tests under one CI_STAGE=build invocation, so gating pytest on
