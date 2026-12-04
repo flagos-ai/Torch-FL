@@ -74,7 +74,10 @@ if [[ "${FLAGCICD_HYGON_OVERLAP_NATIVE_HOST:-0}" == 1 && "${1:-}" == --test-inst
   # Leave CPU capacity for the four concurrent per-file test interpreters.
   export FLAGOS_BUILD_JOBS="${FLAGOS_BUILD_JOBS:-${MAX_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-8}}}"
 fi
-PIP_RETRY_PYTHON="$(command -v python)" pip_retry "${cython_args[@]}" 'Cython==3.2.4'
+# Reuse the job's pip cache and give a stalled mirror a short socket timeout.
+PIP_RETRY_PYTHON="$(command -v python)" PIP_RETRY_NO_CACHE="${PIP_RETRY_NO_CACHE:-0}" \
+  PIP_RETRY_TIMEOUT="${PIP_RETRY_TIMEOUT:-30}" PIP_RETRY_MAX_ATTEMPTS="${PIP_RETRY_MAX_ATTEMPTS:-1}" \
+  install_with_pypi_fallback "${cython_args[@]}" 'Cython==3.2.4'
 python setup.py bdist_wheel --dist-dir "$evidence" 2>&1 | tee "$evidence/build.log"
 python "$preflight" --wheel "$evidence"/*.whl \
   --platform "$FLAGOS_ACCELERATOR" --check-build-env --check-native-host-backend \

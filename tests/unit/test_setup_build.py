@@ -473,10 +473,16 @@ def test_native_metax_rejects_staged_vendor_libtorch(
 @pytest.mark.parametrize("vendor", ["metax", "ascend", "hygon"])
 @pytest.mark.parametrize("different_owner", [False, True])
 def test_native_host_ci_build_excludes_the_default_build(
-    tmp_path, clean_kernel_env, vendor, different_owner
+    tmp_path, clean_kernel_env, monkeypatch, vendor, different_owner
 ):
     if shutil.which("git") is None or shutil.which("bash") is None:
         pytest.skip("the CI build script requires Git and Bash")
+    for setting in (
+        "PIP_RETRY_NO_CACHE",
+        "PIP_RETRY_TIMEOUT",
+        "PIP_RETRY_MAX_ATTEMPTS",
+    ):
+        monkeypatch.delenv(setting, raising=False)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     helper = workspace / ".github/scripts/lib/set_env_common.sh"
@@ -521,11 +527,15 @@ def test_native_host_ci_build_excludes_the_default_build(
         "import hashlib, json, os, sys, zipfile\n"
         "from pathlib import Path\n"
         "overlap = os.environ.get('FLAGCICD_HYGON_OVERLAP_NATIVE_HOST') == '1'\n"
-        "if sys.argv[-1] == 'Cython==3.2.4' and overlap:\n"
-        "    target = Path(sys.argv[sys.argv.index('--target') + 1])\n"
-        "    assert target.parent == Path.cwd()\n"
-        "    target.mkdir()\n"
-        "    (target / 'private-cython').touch()\n"
+        "if sys.argv[-1] == 'Cython==3.2.4':\n"
+        "    assert '--no-cache-dir' not in sys.argv\n"
+        "    assert sys.argv[sys.argv.index('--timeout') + 1] == '30'\n"
+        "    assert os.environ['PIP_RETRY_MAX_ATTEMPTS'] == '1'\n"
+        "    if overlap:\n"
+        "        target = Path(sys.argv[sys.argv.index('--target') + 1])\n"
+        "        assert target.parent == Path.cwd()\n"
+        "        target.mkdir()\n"
+        "        (target / 'private-cython').touch()\n"
         "elif sys.argv[1] == 'setup.py':\n"
         "    root = Path.cwd()\n"
         "    assert (root / 'setup.py').read_text() == '# tracked source\\n'\n"
