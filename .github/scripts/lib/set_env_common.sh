@@ -585,6 +585,18 @@ install_with_pypi_fallback() {
   pip_retry --index-url "$pinned" "$@"
 }
 
+install_hygon_sqlalchemy() {
+  local wheelhouse="${TORCH_FL_HYGON_RUNTIME_WHEELHOUSE:-}"
+  if [[ -n "$wheelhouse" && "$PIP_INDEX_URL_ARG" == "$PIP_INDEX_URL_DEFAULT" ]]; then
+    if PIP_RETRY_MAX_ATTEMPTS=1 pip_retry --no-index --find-links "$wheelhouse" \
+      --require-hashes --only-binary=:all: -r "$REPO_ROOT/.github/hygon-runtime-wheels.txt"; then
+      return 0
+    fi
+    echo "::warning::Prepared Hygon runtime wheels could not be installed. Trying the configured package index."
+  fi
+  pip_retry --index-url "$PIP_INDEX_URL_ARG" 'sqlalchemy==2.0.48'
+}
+
 # Install the published FlagTree wheel for this platform (its Triton build).
 install_flagtree() {
   if [[ -n "${TORCH_FL_CPU_TORCH_WHEELHOUSE:-}" ]]; then

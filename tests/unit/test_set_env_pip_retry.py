@@ -702,3 +702,42 @@ def test_pip_retry_honours_the_attempt_cap(tmp_path):
         "then echo UNEXPECTED-SUCCESS; fi\n"
     )
     assert "pip install failed after 5 attempts" in done.stdout
+
+
+@pytest.mark.parametrize(
+    ("wheelhouse", "index", "offline_success", "expected_calls"),
+    [
+        ("/prepared", "https://pypi.org/simple", True, ["offline"]),
+        ("/prepared", "https://pypi.org/simple", False, ["offline", "online"]),
+        ("", "https://pypi.org/simple", True, ["online"]),
+        ("/prepared", "https://custom.example/simple", True, ["online"]),
+    ],
+)
+def test_install_hygon_sqlalchemy_uses_verified_optional_wheelhouse(
+    wheelhouse, index, offline_success, expected_calls
+):
+    done = _run_bash(
+        "pip_retry() {\n"
+        '  if [[ "$1" == "--no-index" ]]; then\n'
+        '    test "$PIP_RETRY_MAX_ATTEMPTS" = 1 || return 2\n'
+        '    test "$*" = "--no-index --find-links $TORCH_FL_HYGON_RUNTIME_WHEELHOUSE '
+        '--require-hashes --only-binary=:all: -r $REPO_ROOT/.github/hygon-runtime-wheels.txt" || return 2\n'
+        "    echo offline\n"
+        '    return "$OFFLINE_STATUS"\n'
+        "  fi\n"
+        '  test "$*" = "--index-url $PIP_INDEX_URL_ARG sqlalchemy==2.0.48" || return 2\n'
+        "  echo online\n"
+        "}\n"
+        "install_hygon_sqlalchemy\n",
+        env={
+            "REPO_ROOT": str(REPO_ROOT),
+            "PIP_INDEX_URL_ARG": index,
+            "PIP_INDEX_URL_DEFAULT": "https://pypi.org/simple",
+            "TORCH_FL_HYGON_RUNTIME_WHEELHOUSE": wheelhouse,
+            "OFFLINE_STATUS": "0" if offline_success else "1",
+        },
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [
+        line for line in done.stdout.splitlines() if not line.startswith("::")
+    ] == expected_calls

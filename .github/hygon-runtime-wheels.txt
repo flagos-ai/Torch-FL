@@ -1,0 +1,4 @@
+# Wheel hashes for the Hygon CI image's CPython 3.10 x86-64 environment.
+sqlalchemy==2.0.48 --hash=sha256:10853a53a4a00417a00913d270dddda75815fcb80675874285f41051c094d7dd
+greenlet==3.5.6 --hash=sha256:eed88b64a5e5da72d6a71cdc5aaeefaa5ced9b748f8d19f89800b339961dad39
+typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
