@@ -345,58 +345,130 @@ def test_uploaded_json_matches_native_coverage_json_export(tmp_path):
     )
 
 
-@pytest.mark.parametrize(
-    "installed,apt_fails", [(True, False), (False, False), (False, True)]
-)
-def test_metax_upload_tool_preparation_is_idempotent_and_reports_install_failure(
-    tmp_path, installed, apt_fails
-):
-    job = yaml.safe_load(
+def test_metax_report_upload_uses_the_hosted_outcome_job():
+    jobs = yaml.safe_load(
         (ROOT / ".github/workflows/integration-tests.yml").read_text()
-    )["jobs"]["integration-tests"]
+    )["jobs"]
+    hardware = jobs["integration-tests"]
+    hosted = jobs["flagcicd-report"]
+    assert hosted["runs-on"] == "ubuntu-latest"
+    assert hardware["outputs"]["runner_name"] == "${{ runner.name }}"
+    assert "inputs.platform == 'metax'" in hosted["if"]
+    assert "needs.integration-tests.outputs.pytest_outcome" in hosted["if"]
+    assert all("apt-get" not in step.get("run", "") for step in hardware["steps"])
+    execution = next(
+        step for step in hardware["steps"] if step.get("id") == "execution"
+    )
+    assert "inputs.platform == 'metax'" in execution["if"]
+    names = [item["name"] for item in hosted["steps"]]
+    assert names.index("Retain platform outcome") < names.index(
+        "Upload MetaX reports to FlagCICD"
+    )
+    for item in hosted["steps"]:
+        if item["name"] in (
+            "Download execution plan",
+            "Describe platform execution",
+            "Retain platform outcome",
+        ):
+            assert "inputs.execution_plan_context != ''" in item["if"]
     step = next(
-        s for s in job["steps"] if s.get("name") == "Prepare MetaX upload tools"
+        item
+        for item in hosted["steps"]
+        if item["name"] == "Upload MetaX reports to FlagCICD"
     )
     assert step["continue-on-error"] is True
-    assert "inputs.platform == 'metax'" in step["if"]
-    assert "steps.flagcicd-auth.outputs.available == 'true'" in step["if"]
+    assert step["timeout-minutes"] == 2
+    assert (
+        step["env"]["METAX_HARDWARE_RUNNER"]
+        == "${{ needs.integration-tests.outputs.runner_name }}"
+    )
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("complete", ["pytest", "coverage"]),
+        ("missing-token", []),
+        ("duplicate-report", ["coverage"]),
+        ("failed-merge", ["coverage"]),
+        ("transport-failure", ["pytest", "coverage"]),
+    ],
+)
+def test_metax_upload_uses_the_hardware_identity_and_report_bytes(
+    tmp_path, case, expected
+):
+    for kind in ("pytest", "coverage"):
+        directory = tmp_path / "raw" / kind / "container" / "work"
+        directory.mkdir(parents=True)
+        (directory / f"{kind}-metax.json").write_text(f'{{"kind": "{kind}"}}\n')
+    if case == "duplicate-report":
+        (tmp_path / "raw/pytest/pytest-metax.json").write_text("{}\n")
     binaries = tmp_path / "bin"
     binaries.mkdir()
     curl = binaries / "curl"
-    curl_body = "#!/bin/sh\nprintf 'curl test stub\\n'\n"
-    if installed:
-        curl.write_text(curl_body)
-        curl.chmod(0o755)
-    log = tmp_path / "apt.log"
-    apt = binaries / "apt-get"
-    apt.write_text(
-        '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$APT_LOG"\n'
-        + (
-            "exit 42\n"
-            if apt_fails
-            else 'if [ "$1" = install ]; then\n'
-            f"  printf '%s' {shlex.quote(curl_body)} > \"$CURL_STUB\"\n"
-            '  /bin/chmod +x "$CURL_STUB"\nfi\n'
-        )
+    curl.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "fields = dict(args[i + 1].split('=', 1) for i, a in enumerate(args) if a == '--form-string')\n"
+        "file = Path(args[args.index('--form') + 1].removeprefix('file=@'))\n"
+        "with open(os.environ['CURL_LOG'], 'a') as out:\n"
+        "    out.write(json.dumps([fields, file.name, file.read_text(), args[-1]]) + '\\n')\n"
+        "if os.environ['CASE'] == 'transport-failure' and fields['file_type'] == 'pytest':\n"
+        "    sys.exit(28)\n"
+        "print(200)\n"
     )
-    apt.chmod(0o755)
+    curl.chmod(0o755)
+    log = tmp_path / "curl.log"
+    token = "fixture-token" if case != "missing-token" else ""
     result = subprocess.run(
-        ["/bin/bash", "-e", "-o", "pipefail", "-c", step["run"]],
+        ["bash", str(SCRIPTS / "upload_metax_flagcicd.sh")],
+        cwd=tmp_path,
         env={
             **os.environ,
-            "PATH": str(binaries),
-            "APT_LOG": str(log),
-            "CURL_STUB": str(curl),
+            "PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}",
+            "CURL_LOG": str(log),
+            "CASE": case,
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_REPOSITORY": "flagos-ai/Torch-FL",
+            "GITHUB_WORKFLOW": "CI",
+            "GITHUB_RUN_ID": "12345",
+            "FLAGCICD_PR_ID": "987",
+            "METAX_HARDWARE_RUNNER": "metax-worker-7",
+            "METAX_PYTEST_OUTCOME": "failure" if case == "failed-merge" else "success",
+            "METAX_COVERAGE_OUTCOME": "success",
+            "FLAGCICD_API_TOKEN": token,
         },
         text=True,
         capture_output=True,
         timeout=10,
     )
-    assert result.returncode == (42 if apt_fails else 0), result.stderr
-    if installed:
-        assert not log.exists()
-    elif not apt_fails:
-        assert log.read_text().splitlines() == [
-            "update",
-            "install -y --no-install-recommends curl ca-certificates",
-        ]
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not token or token not in result.stdout + result.stderr
+    requests = (
+        [json.loads(line) for line in log.read_text().splitlines()]
+        if log.exists()
+        else []
+    )
+    assert [fields["file_type"] for fields, *_ in requests] == expected
+    for fields, filename, content, endpoint in requests:
+        kind = fields["file_type"]
+        assert fields == {
+            "file_format": "json",
+            "file_type": kind,
+            "is_zipped": "false",
+            "git_project_name": "flagos-ai/Torch-FL",
+            "workflow_name": "CI",
+            "job_name": "integration-tests-metax"
+            if kind == "pytest"
+            else "coverage-metax",
+            "runner_name": "metax-worker-7",
+            "run_id": "12345",
+            "pr_id": "987",
+        }
+        assert filename == f"{kind}-metax.json"
+        assert content == f'{{"kind": "{kind}"}}\n'
+        assert endpoint == "https://flagcicd.flagos.net/flagcicd/api/v1/cicd/metrics/"
+    if case == "transport-failure":
+        assert "Could not upload the MetaX pytest report" in result.stdout

@@ -116,6 +116,9 @@ jobs:
     outputs:
       stages: ${{ steps.execution.outputs.stages }}
       run_attempt: ${{ steps.execution.outputs.run_attempt }}
+      runner_name: ${{ runner.name }}
+      pytest_outcome: ${{ steps.merge-report.outcome }}
+      coverage_outcome: ${{ steps.merge-coverage.outcome }}
     runs-on: ${{ fromJson(needs.configuration.outputs.runner_labels) }}
     timeout-minutes: ${{ fromJson(needs.configuration.outputs.integration_timeout_minutes) }}
     # A platform without a `ci_image` runs directly on its runner. MPS needs a
@@ -411,7 +414,7 @@ jobs:
       # code an upload credential in the same job. Missing tokens are optional.
       - name: Check FlagCICD upload availability
         id: flagcicd-auth
-        if: ${{ !cancelled() && (steps.merge-report.outcome == 'success' || steps.merge-coverage.outcome == 'success') && (inputs.checkout_repository == '' || inputs.checkout_repository == github.repository) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        if: ${{ !cancelled() && inputs.platform != 'metax' && (steps.merge-report.outcome == 'success' || steps.merge-coverage.outcome == 'success') && (inputs.checkout_repository == '' || inputs.checkout_repository == github.repository) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         env:
           FLAGCICD_API_TOKEN: ${{ secrets.FLAGCICD_API_TOKEN }}
         run: |
@@ -420,19 +423,6 @@ jobs:
           else
             echo '::warning::FLAGCICD_API_TOKEN is unavailable; report retained as an artifact.'
           fi
-
-      # The current MetaX Ubuntu image has no curl. Prepare it inside the job
-      # container, only for credentialed uploads; do not alter the test verdict.
-      - name: Prepare MetaX upload tools
-        if: ${{ !cancelled() && inputs.platform == 'metax' && steps.flagcicd-auth.outputs.available == 'true' }}
-        continue-on-error: true
-        timeout-minutes: 3
-        run: |
-          if ! command -v curl >/dev/null 2>&1; then
-            apt-get update
-            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl ca-certificates
-          fi
-          curl --version
 
       - name: Upload pytest report to FlagCICD
         if: ${{ !cancelled() && steps.merge-report.outcome == 'success' && steps.flagcicd-auth.outputs.available == 'true' }}
@@ -462,7 +452,7 @@ jobs:
 
       - name: Record execution outcomes
         id: execution
-        if: always() && inputs.execution_plan_context != ''
+        if: always() && (inputs.execution_plan_context != '' || inputs.platform == 'metax')
         env:
           SETUP_RESULT: ${{ steps.setup.outcome }}
           BUILD_RESULT: ${{ steps.build.outcome }}
@@ -482,7 +472,11 @@ jobs:
 
   flagcicd-report:
     name: FlagCICD outcome (${{ inputs.platform }})
-    if: always() && inputs.execution_plan_context != ''
+    if: >-
+      always() && (inputs.execution_plan_context != '' ||
+        (!cancelled() && inputs.platform == 'metax' &&
+         (needs.integration-tests.outputs.pytest_outcome == 'success' ||
+          needs.integration-tests.outputs.coverage_outcome == 'success')))
     needs: [configuration, integration-tests]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -494,23 +488,27 @@ jobs:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - name: Download execution plan
+        if: inputs.execution_plan_context != ''
         uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.execution_plan_artifact || 'missing-required-execution-plan' }}
           path: execution-plan
       - name: Download pytest data
+        if: inputs.execution_plan_context != '' || needs.integration-tests.outputs.pytest_outcome == 'success'
         uses: actions/download-artifact@v4
         continue-on-error: true
         with:
           name: pytest-${{ inputs.platform }}-${{ needs.integration-tests.outputs.run_attempt || github.run_attempt }}
           path: raw/pytest
       - name: Download coverage data
+        if: inputs.execution_plan_context != '' || needs.integration-tests.outputs.coverage_outcome == 'success'
         uses: actions/download-artifact@v4
         continue-on-error: true
         with:
           name: coverage-${{ inputs.platform }}-${{ needs.integration-tests.outputs.run_attempt || github.run_attempt }}
           path: raw/coverage
       - name: Describe platform execution
+        if: inputs.execution_plan_context != ''
         env:
           FLAGCICD_PLAN: ${{ inputs.execution_plan_context }}
           JOB_RESULTS: ${{ toJSON(needs) }}
@@ -521,10 +519,27 @@ jobs:
           --platform "$REPORT_PLATFORM" --directory raw
           --output "flagcicd-platform-${REPORT_PLATFORM}.json"
       - name: Retain platform outcome
-        if: always()
+        if: always() && inputs.execution_plan_context != ''
         uses: actions/upload-artifact@v4
         with:
           name: flagcicd-platform-${{ inputs.platform }}-${{ github.run_attempt }}
           path: flagcicd-platform-${{ inputs.platform }}.json
           if-no-files-found: error
           retention-days: 14
+
+      - name: Upload MetaX reports to FlagCICD
+        if: >-
+          !cancelled() && inputs.platform == 'metax' &&
+          (needs.integration-tests.outputs.pytest_outcome == 'success' ||
+           needs.integration-tests.outputs.coverage_outcome == 'success') &&
+          (inputs.checkout_repository == '' || inputs.checkout_repository == github.repository) &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          FLAGCICD_API_TOKEN: ${{ secrets.FLAGCICD_API_TOKEN }}
+          FLAGCICD_PR_ID: ${{ github.event.pull_request.number }}
+          METAX_HARDWARE_RUNNER: ${{ needs.integration-tests.outputs.runner_name }}
+          METAX_PYTEST_OUTCOME: ${{ needs.integration-tests.outputs.pytest_outcome }}
+          METAX_COVERAGE_OUTCOME: ${{ needs.integration-tests.outputs.coverage_outcome }}
+        run: bash .github/scripts/upload_metax_flagcicd.sh

@@ -74,6 +74,11 @@ results, incomplete execution or an entirely skipped run cannot pass the
 functional evidence check. Existing documented vendor teardown handling stays
 explicit in the runner and does not excuse failed assertions.
 
+The GitHub-hosted outcome job publishes MetaX pytest and coverage reports to
+FlagCICD from the existing report artifacts. It sends the MetaX hardware
+runner name with each report so the hardware job can finish after retaining
+its evidence. Fork runs retain their reports in GitHub artifacts.
+
 Hardware identity is retained with the test artifacts for diagnosis. An unknown
 SDK label alone does not reject functional tests. The existing platform
 preflight still checks the actual device and runtime requirements.

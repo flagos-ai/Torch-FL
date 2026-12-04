@@ -801,25 +801,36 @@ def test_workflow_transfers_optional_token_and_uploads_the_generated_report():
         ),
     ],
 )
+@pytest.mark.parametrize("platform", ["nvidia", "metax"])
 def test_workflow_upload_boundary(
-    checkout, event, head, cancelled, merged, covered, expected
+    checkout, event, head, cancelled, merged, covered, expected, platform
 ):
     workflow = yaml.safe_load(
         (ROOT / ".github/workflows/integration-tests.yml").read_text()
     )
-    auth = next(
-        step
-        for step in workflow["jobs"]["integration-tests"]["steps"]
-        if step.get("id") == "flagcicd-auth"
-    )
-    expression = auth["if"].removeprefix("${{").removesuffix("}}").strip()
+    if platform == "metax":
+        auth = next(
+            step
+            for step in workflow["jobs"]["flagcicd-report"]["steps"]
+            if step.get("name") == "Upload MetaX reports to FlagCICD"
+        )
+    else:
+        auth = next(
+            step
+            for step in workflow["jobs"]["integration-tests"]["steps"]
+            if step.get("id") == "flagcicd-auth"
+        )
+    expression = " ".join(auth["if"].removeprefix("${{").removesuffix("}}").split())
     for key, value in {
         "github.event.pull_request.head.repo.full_name": head,
         "inputs.checkout_repository": checkout,
+        "inputs.platform": platform,
         "github.repository": "flagos-ai/Torch-FL",
         "github.event_name": event,
         "steps.merge-report.outcome": merged,
         "steps.merge-coverage.outcome": covered,
+        "needs.integration-tests.outputs.pytest_outcome": merged,
+        "needs.integration-tests.outputs.coverage_outcome": covered,
     }.items():
         expression = expression.replace(key, repr(value))
     expression = expression.replace("cancelled()", repr(cancelled))
