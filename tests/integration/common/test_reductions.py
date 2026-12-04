@@ -135,6 +135,37 @@ def test_mean_empty_input(shape):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "dtype,tolerance", [(torch.float32, 1e-5), (torch.float16, 1e-3)]
+)
+@pytest.mark.parametrize("axis", [-1, 0])
+def test_softmax_propagates_nonfinite_rows(dtype, tolerance, axis):
+    inf, nan = float("inf"), float("nan")
+    host = torch.tensor(
+        [
+            [0.0, inf, 1.0, -inf, 2.0],
+            [0.0, -inf, 1.0, -inf, 0.0],
+            [inf, nan, -inf, 2.0, 1.0],
+            [-inf, -inf, -inf, -inf, -inf],
+            [inf, 1.0, inf, 2.0, 3.0],
+            [2.0, 0.0, 1.0, -2.0, 3.0],
+        ],
+        dtype=dtype,
+    )
+    if axis == 0:
+        host = host.T.contiguous()
+    device_input = host.to(DEVICE)
+
+    expected = torch.softmax(host, dim=axis)
+    actual = torch.softmax(device_input, dim=axis)
+    assert actual.device == DEVICE
+    assert actual.dtype == dtype
+    torch.testing.assert_close(
+        actual.cpu(), expected, rtol=tolerance, atol=tolerance, equal_nan=True
+    )
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("inplace", [False, True])
 def test_scatter_add_expanded_index(inplace):
     rows, columns = 16, 12
