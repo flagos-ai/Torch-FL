@@ -158,7 +158,7 @@ def _hip_total_memory(hip, device_index):
     return total.value
 
 
-@dataclass
+@dataclass(frozen=True)
 class _DcuDeviceProperties:
     """torch.cuda._CudaDeviceProperties stand-in, filled from the HIP driver.
 
@@ -200,54 +200,41 @@ def _query_device_properties(device_index):
 
     name = _hip_device_name(hip, device_index) or f"Hygon DCU {device_index}"
     arch = _hip_gcn_arch_name(hip, device_index) or name
-    props = _DcuDeviceProperties(name=name, gcnArchName=arch)
-    props.major = _hip_attribute(
-        hip, _ATTR_COMPUTE_CAPABILITY_MAJOR, device_index, props.major
-    )
-    props.minor = _hip_attribute(
-        hip, _ATTR_COMPUTE_CAPABILITY_MINOR, device_index, props.minor
-    )
-    props.total_memory = _hip_total_memory(hip, device_index)
-    props.multi_processor_count = _hip_attribute(
-        hip, _ATTR_MULTIPROCESSOR_COUNT, device_index, props.multi_processor_count
-    )
-    props.warp_size = _hip_attribute(
-        hip, _ATTR_WARP_SIZE, device_index, props.warp_size
-    )
-    props.L2_cache_size = _hip_attribute(
-        hip, _ATTR_L2_CACHE_SIZE, device_index, props.L2_cache_size
-    )
-    props.max_threads_per_multi_processor = _hip_attribute(
-        hip,
-        _ATTR_MAX_THREADS_PER_MULTIPROCESSOR,
-        device_index,
-        props.max_threads_per_multi_processor,
-    )
-    props.regs_per_multiprocessor = _hip_attribute(
-        hip,
-        _ATTR_MAX_REGISTERS_PER_BLOCK,
-        device_index,
-        props.regs_per_multiprocessor,
-    )
+    defaults = _DcuDeviceProperties()
+    fields = {
+        "major": _ATTR_COMPUTE_CAPABILITY_MAJOR,
+        "minor": _ATTR_COMPUTE_CAPABILITY_MINOR,
+        "multi_processor_count": _ATTR_MULTIPROCESSOR_COUNT,
+        "warp_size": _ATTR_WARP_SIZE,
+        "L2_cache_size": _ATTR_L2_CACHE_SIZE,
+        "max_threads_per_multi_processor": _ATTR_MAX_THREADS_PER_MULTIPROCESSOR,
+        "regs_per_multiprocessor": _ATTR_MAX_REGISTERS_PER_BLOCK,
+    }
+    values = {
+        field: _hip_attribute(hip, attribute, device_index, getattr(defaults, field))
+        for field, attribute in fields.items()
+    }
     shared = _hip_attribute(
         hip,
         _ATTR_MAX_SHARED_MEMORY_PER_BLOCK,
         device_index,
-        props.shared_memory_per_block,
+        defaults.shared_memory_per_block,
     )
-    props.shared_memory_per_block = shared
-    props.shared_memory_per_block_optin = shared
-    props.shared_memory_per_multiprocessor = _hip_attribute(
-        hip,
-        _ATTR_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR,
-        device_index,
-        shared,
+    return _DcuDeviceProperties(
+        name=name,
+        gcnArchName=arch,
+        total_memory=_hip_total_memory(hip, device_index),
+        shared_memory_per_block=shared,
+        shared_memory_per_block_optin=shared,
+        shared_memory_per_multiprocessor=_hip_attribute(
+            hip, _ATTR_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR, device_index, shared
+        ),
+        is_multi_gpu_board=bool(
+            _hip_attribute(hip, _ATTR_IS_MULTI_GPU_BOARD, device_index, 0)
+        ),
+        is_integrated=bool(_hip_attribute(hip, _ATTR_INTEGRATED, device_index, 0)),
+        **values,
     )
-    props.is_multi_gpu_board = bool(
-        _hip_attribute(hip, _ATTR_IS_MULTI_GPU_BOARD, device_index, 0)
-    )
-    props.is_integrated = bool(_hip_attribute(hip, _ATTR_INTEGRATED, device_index, 0))
-    return props
 
 
 def _get_cuda_generator(idx):
@@ -665,6 +652,12 @@ def patch_torch_cuda_for_dcu() -> bool:
         torch.cuda.default_generators = _CudaDefaultGenerators()
     except Exception:
         pass
+
+    # Dynamo special-cases CUDA property lookups as constants. The CPU
+    # PyTorch build does not know the Hygon replacement type.
+    from torch._dynamo.utils import common_constant_types
+
+    common_constant_types.add(_DcuDeviceProperties)
 
     _cuda_patched = True
     return True
