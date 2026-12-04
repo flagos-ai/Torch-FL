@@ -84,6 +84,9 @@ jobs:
     name: Build wheel (${{ inputs.display_name }})
     needs: cpu-torch
     if: ${{ !cancelled() && (needs.cpu-torch.result == 'success' || needs.cpu-torch.result == 'skipped') }}
+    permissions:
+      contents: read
+      actions: read
     runs-on: ${{ fromJson(inputs.runs_on) }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     # A platform without a `ci_image` builds directly on its runner. MPS needs
@@ -94,12 +97,6 @@ jobs:
         shell: bash
 
     steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.checkout_repository || github.repository }}
-          ref: ${{ inputs.checkout_ref || github.ref }}
-          persist-credentials: false
-
       # Fail in seconds rather than after seven platform builds. An organization
       # secret that is not visible to this repository, or one of the `secrets:`
       # hops that carries it to a vendor runner, is otherwise only noticed when
@@ -115,6 +112,76 @@ jobs:
             exit 1
           fi
           echo "NEXUS_TOKEN is set (${#NEXUS_TOKEN} characters)"
+
+      - name: Prepare isolated published-wheel directory
+        id: wheelhouse
+        if: inputs.setup_platform == 'ascend'
+        run: |
+          set -euo pipefail
+          directory="$(mktemp -d "$RUNNER_TEMP/published-wheels.XXXXXX")"
+          printf 'path=%s\n' "$directory" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout wheelhouse receiver from the workflow revision
+        if: inputs.setup_platform == 'ascend'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          path: wheelhouse-control
+          sparse-checkout: .github/scripts/receive_cpu_torch.py
+          sparse-checkout-cone-mode: false
+
+      - name: Receive verified published wheels
+        id: receive-wheelhouse
+        if: inputs.setup_platform == 'ascend'
+        timeout-minutes: 45
+        env:
+          TORCH_FL_ARTIFACT_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.cpu-torch.outputs.artifact_id }}
+          ARTIFACT_NAME: ${{ needs.cpu-torch.outputs.artifact_name }}
+          ARTIFACT_DIGEST: ${{ needs.cpu-torch.outputs.artifact_digest }}
+          WHEELHOUSE_PATH: ${{ steps.wheelhouse.outputs.path }}
+        run: |
+          set -euo pipefail
+          python3.11 -I wheelhouse-control/.github/scripts/receive_cpu_torch.py \
+            --directory "$WHEELHOUSE_PATH" --repository "$GITHUB_REPOSITORY" \
+            --artifact-id "$ARTIFACT_ID" --run-id "$GITHUB_RUN_ID" \
+            --name "$ARTIFACT_NAME" --sha256 "$ARTIFACT_DIGEST"
+          printf 'download-path=%s\n' "$WHEELHOUSE_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Require completed published-wheel download
+        if: inputs.setup_platform == 'ascend' && steps.receive-wheelhouse.outputs.download-path == ''
+        run: |
+          echo "::error::The Ascend published-wheel download did not complete."
+          exit 1
+
+      - name: Start Ascend source checkout with fresh Git metadata
+        if: inputs.setup_platform == 'ascend'
+        run: |
+          set -euo pipefail
+          stale_git="$GITHUB_WORKSPACE/.git"
+          [[ -e "$stale_git" || -L "$stale_git" ]] || exit 0
+          # checkout initializes a fresh repository when .git is absent.
+          # The verified wheelhouse already lives outside this workspace.
+          previous_git="$(mktemp -d "$RUNNER_TEMP/previous-source-git.XXXXXX")"
+          mv -- "$stale_git" "$previous_git/"
+
+      - name: Checkout resolved Torch-FL source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.checkout_repository || github.repository }}
+          ref: ${{ inputs.checkout_ref || github.ref }}
+          persist-credentials: false
+
+      - name: Verify the Ascend source checkout
+        if: inputs.setup_platform == 'ascend'
+        run: |
+          if [[ ! -f "$GITHUB_WORKSPACE/.github/scripts/set_env.sh" ]]; then
+            echo "::error::The Ascend source checkout is missing its environment script."
+            exit 1
+          fi
+          git -C "$GITHUB_WORKSPACE" -c safe.directory="$GITHUB_WORKSPACE" \
+            diff --exit-code --name-status HEAD --
 
       # Discard host leftovers before restoring the managed pip download cache.
       - name: Reset pip cache dir
@@ -159,22 +226,6 @@ jobs:
         with:
           path: ${{ env.PIP_CACHE_DIR }}
           key: ${{ steps.pip-cache-lookup.outputs.cache-matched-key }}
-
-      - name: Prepare isolated published-wheel directory
-        id: wheelhouse
-        if: needs.cpu-torch.outputs.artifact_name != ''
-        run: |
-          set -euo pipefail
-          directory="$(mktemp -d "$RUNNER_TEMP/published-wheels.XXXXXX")"
-          printf 'path=%s\n' "$directory" >> "$GITHUB_OUTPUT"
-
-      - name: Receive verified published wheels
-        if: needs.cpu-torch.outputs.artifact_name != ''
-        uses: actions/download-artifact@v4
-        timeout-minutes: 45
-        with:
-          name: ${{ needs.cpu-torch.outputs.artifact_name }}
-          path: ${{ steps.wheelhouse.outputs.path }}
 
       - name: Prepare platform environment
         env:

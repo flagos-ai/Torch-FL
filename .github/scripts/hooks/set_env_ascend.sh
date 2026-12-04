@@ -220,8 +220,12 @@ if [[ "$VENV_ROOT" != "$PREBUILT_VENV" ]]; then
   # found first as a namespace package and the step dies with the misleading
   # "No module named build.__main__; 'build' is a package and cannot be directly
   # executed".
+  build_tools=(pip setuptools wheel build)
+  if [[ -z "${TORCH_FL_CPU_TORCH_WHEELHOUSE:-}" ]]; then
+    build_tools+=(cmake)
+  fi
   PIP_RETRY_PYTHON="$VENV_PYTHON" pip_retry --index-url "$PIP_INDEX_URL" --upgrade \
-    pip setuptools wheel cmake build
+    "${build_tools[@]}"
   install_cpu_torch
   # Unconditional, unlike the other vendors: Ascend's job builds the wheel and
   # runs the tests under one CI_STAGE=build invocation, so gating pytest on
@@ -230,6 +234,11 @@ if [[ "$VENV_ROOT" != "$PREBUILT_VENV" ]]; then
   # the FlagTree image does not, and the flagtree wheel is cp311-only anyway, so
   # that Python 3.12 venv could not have been reused here.
   PIP_RETRY_PYTHON="$VENV_PYTHON" pip_retry --index-url "$PIP_INDEX_URL" pytest
+fi
+
+# The PEP 517 frontend checks the CMake distribution in the selected venv.
+if [[ -n "${TORCH_FL_CPU_TORCH_WHEELHOUSE:-}" ]]; then
+  install_ci_release CMAKE
 fi
 
 export VIRTUAL_ENV="$VENV_ROOT"
