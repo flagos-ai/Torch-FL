@@ -163,7 +163,7 @@ jobs:
 
   discover-platforms:
     name: Discover platforms
-    needs: [resolve-checkout, lint, agnostic-checks, codegen-checks, case-gap-issues]
+    needs: [resolve-checkout, lint, case-gap-issues]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -210,11 +210,13 @@ jobs:
 
   # One hardware pipeline per configured platform. The reusable workflow reads
   # runner, image, timeout, and test groups from the validated plan snapshot.
+  # Build the execution plan while the other CPU checks run. Schedule hardware
+  # only after both the plan and every shared check have succeeded.
   #
   # Let all hardware lanes finish so the PR gate can compare their results.
   platform-pipeline:
     name: Platform pipeline (${{ matrix.platform }})
-    needs: [resolve-checkout, discover-platforms]
+    needs: [resolve-checkout, agnostic-checks, codegen-checks, discover-platforms]
     strategy:
       fail-fast: false
       matrix:
