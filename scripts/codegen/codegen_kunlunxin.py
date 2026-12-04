@@ -509,9 +509,14 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kKunlunxin, {kernel})
 # dims list.
 T_CAT = """\
 at::Tensor {kernel}(const at::ITensorListRef& tensors, int64_t dim) {{
+  TORCH_CHECK(!tensors.empty(), "kunlunxin: cat expects at least one tensor");
+  const auto device = (*tensors.begin()).device();
   std::vector<at::Tensor> inputs;
   bool cpu_path = false;
   for (const at::Tensor& t : tensors) {{
+    TORCH_CHECK(t.device() == device,
+                "Expected all tensors to be on the same device, but found ",
+                device, " and ", t.device(), " for cat");
     if (t.numel() == 0 && t.dim() == 1) {{
       continue;
     }}
