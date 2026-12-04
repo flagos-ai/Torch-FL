@@ -480,6 +480,31 @@ def test_pointwise_autograd_preserves_gradients(require_ops):
     torch.testing.assert_close(actual_grad.cpu(), expected_grad)
 
 
+@pytest.mark.parametrize(
+    "op,shape,padding",
+    [
+        ("reflection_pad1d", (3, 5), (1, 2)),
+        ("reflection_pad2d", (2, 3, 5), (2, 1, 1, 0)),
+    ],
+)
+def test_hygon_reflection_pad_hits_typed_host(require_ops, op, shape, padding):
+    info = torch_fl._platform.build_info()
+    if info.vendor != "hygon" or not info.native_hosts:
+        pytest.skip("requires a Hygon Native Host wheel")
+    require_ops("Float", op)
+
+    source = values(shape)
+    target = source.to(DEVICE)
+    pad = getattr(torch.ops.aten, op).default
+    hits = torch.ops.flagos.native_source_typed_hits
+    before = hits("aten::" + op)
+    with torch.no_grad():
+        actual = pad(target, padding)
+
+    assert hits("aten::" + op) == before + 1
+    assert_exact(actual, pad(source, padding))
+
+
 def test_scalar_factory_writes_a_rank_zero_tensor(require_ops):
     require_ops("Float", "scalar_tensor")
     actual = torch.scalar_tensor(3.125, dtype=FP32, device=DEVICE)

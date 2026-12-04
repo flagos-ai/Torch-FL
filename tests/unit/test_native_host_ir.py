@@ -243,6 +243,20 @@ def optional_default_host(value):
     return value
 
 
+def optional_output_helper(value, out=None):
+    if out is None:
+        return value.clone()
+    return out.copy_(value)
+
+
+def fixed_none_output_host(value):
+    return optional_output_helper(value, out=None)
+
+
+def runtime_output_host(value, out):
+    return optional_output_helper(value, out=out)
+
+
 def optional_comparison_host(left, right):
     return left == right, left != right
 
@@ -424,6 +438,16 @@ def compiled_hosts(tmp_path_factory):
             "OptionalDefault",
             optional_default_host,
             "def f(value: Optional[int]) -> Any: pass",
+        ),
+        (
+            "FixedNoneOutput",
+            fixed_none_output_host,
+            "def f(value: torch.Tensor) -> torch.Tensor: pass",
+        ),
+        (
+            "RuntimeOutput",
+            runtime_output_host,
+            "def f(value: torch.Tensor, out: Optional[torch.Tensor]) -> torch.Tensor: pass",
         ),
         (
             "OptionalIntCompare",
@@ -992,6 +1016,25 @@ def test_initialized_globals_bind_without_recompilation(compiled_hosts):
     for width in (11, 23):
         compiled_hosts.bind_global(width)
         assert compiled_hosts.InitializedShape(value).shape == (width,)
+
+
+def test_none_only_helper_allocates_fresh_output(compiled_hosts):
+    value = torch.arange(5, dtype=torch.float32)
+    actual = compiled_hosts.FixedNoneOutput(value)
+    torch.testing.assert_close(actual, value, rtol=0, atol=0)
+    assert actual.data_ptr() != value.data_ptr()
+
+
+def test_runtime_optional_helper_keeps_both_output_paths(compiled_hosts):
+    value = torch.arange(5, dtype=torch.float32)
+    allocated = compiled_hosts.RuntimeOutput(value, None)
+    assert allocated.data_ptr() != value.data_ptr()
+    torch.testing.assert_close(allocated, value, rtol=0, atol=0)
+
+    out = torch.empty_like(value)
+    actual = compiled_hosts.RuntimeOutput(value, out)
+    assert actual is out
+    torch.testing.assert_close(out, value, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("value", [0.0, -0.0, 3.5, float("inf"), float("nan")])
