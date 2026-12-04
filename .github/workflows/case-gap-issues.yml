@@ -70,13 +70,30 @@ jobs:
             tests/unit/test_integration_source_contract.py
           sparse-checkout-cone-mode: false
 
+      - name: Resolve the tested pull request base
+        id: merge-base
+        if: github.event_name == 'pull_request'
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          parents=$(git -C registry show -s --format=%P HEAD)
+          read -r base head extra <<< "$parents"
+          if [[ ! "$base" =~ ^[0-9a-f]{40}$ || ! "$head" =~ ^[0-9a-f]{40}$ ||
+                "$head" != "$PR_HEAD_SHA" || -n "$extra" ]]; then
+            echo "::error::The tested pull request commit must merge the reported head into its base"
+            exit 1
+          fi
+          printf 'base_sha=%s\n' "$base" >> "$GITHUB_OUTPUT"
+          printf 'Trusted case-gap base %s\n' "$base"
+
       # Run the controller from the trusted base so a pull request cannot
       # rewrite the gate that judges its own submitted data.
       - name: Check out trusted issue query
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.checkout_repository || github.repository }}
-          ref: ${{ inputs.checkout_ref || github.sha }}
+          ref: ${{ steps.merge-base.outputs.base_sha || inputs.checkout_ref || github.sha }}
           path: trusted
           persist-credentials: false
           sparse-checkout: |

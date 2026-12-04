@@ -13,15 +13,19 @@ test groups come from the shared integration manifest.
 | Manual dispatch | `platforms=all` or a comma-separated platform list |
 
 Pull request workflows, main pushes and nightly runs on main start the hosted
-checks and plan in parallel using the event's immutable commits. For other
-events, a lookup job resolves the trusted main revision and any requested fork
-PR head before these checks start. The hardware matrix starts after lint,
-platform-agnostic checks, codegen, the case-gap check and the plan all succeed.
+checks and plan in parallel using the event's immutable source commit. For a
+pull request, the plan and the case-gap check take the trusted base from the
+first parent of the tested merge commit and verify its second parent against
+the submitted head. For other events, a lookup job resolves the trusted main
+revision and any requested fork PR head before the checks start. The hardware
+matrix starts after lint, platform-agnostic checks, codegen, the case-gap check
+and the plan all succeed.
 
 The automatic pull request plan requires the ten hardware lanes `apple`,
 `ascend`, `enflame`, `hygon`, `iluvatar`, `kunlunxin`, `metax`, `mthreads`,
 `nvidia` and `thead`. It retains the changed files for audit. The workflow
-starts on PR creation, updates, reopening and marking a draft ready for review.
+starts on PR creation, updates, reopening and transitions between draft and
+ready for review.
 
 FlagCICD Entry uses `paths_watch` in the platform configs for diff-based
 diagnostic selection. Selection there retains both paths when a file moves.
@@ -59,7 +63,9 @@ and an up-to-date merge revision. Push, nightly and diagnostic runs report
 Automatic CI on a draft runs the hosted checks and produces the execution plan.
 Marking the PR ready for review starts the complete hardware matrix on the
 current merge revision. The **PR hardware parity** check belongs to that
-full run. Use `/ci run <platform>` for early hardware diagnostics on a draft.
+full run. Converting a mergeable PR back to draft replaces its in-flight
+automatic run and releases queued or allocated hardware jobs. Use
+`/ci run <platform>` for early hardware diagnostics on a draft.
 
 ## `/ci` comments
 

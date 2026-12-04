@@ -261,6 +261,18 @@ def report_context(plan):
     return encoded
 
 
+def _pull_request_base(source, head_sha):
+    parents = subprocess.check_output(
+        ["git", "-C", str(source), "show", "-s", "--format=%P", "HEAD"],
+        text=True,
+    ).split()
+    if len(parents) != 2 or parents[1] != head_sha:
+        raise ValueError(
+            "The tested pull request commit must merge the reported head into its base"
+        )
+    return parents[0]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -279,11 +291,15 @@ def main():
         source_sha = subprocess.check_output(
             ["git", "-C", str(args.source), "rev-parse", "HEAD"], text=True
         ).strip()
+        head_sha = os.environ.get("HEAD_SHA") or source_sha
+        base_sha = os.environ.get("BASE_SHA", "")
+        if os.environ["EVENT_NAME"] == "pull_request":
+            base_sha = _pull_request_base(args.source, head_sha)
         request = {
             "source_repository": os.environ["SOURCE_REPOSITORY"],
             "source_sha": source_sha,
-            "base_sha": os.environ.get("BASE_SHA", ""),
-            "diff_head_sha": os.environ.get("HEAD_SHA") or source_sha,
+            "base_sha": base_sha,
+            "diff_head_sha": head_sha,
             "profile": os.environ.get("TEST_PROFILE", "pr"),
             "task_id": "",
             "parent_run_id": "",
@@ -329,6 +345,8 @@ def main():
         output.write(f"test_level={plan['test_level']}\n")
         output.write(f"profile={plan['profile']}\n")
         output.write("platforms=" + json.dumps(plan["expected_platforms"]) + "\n")
+        if args.ci and os.environ["EVENT_NAME"] == "pull_request":
+            output.write(f"base_sha={plan['base_sha']}\n")
     print(
         f"Plan: {plan['test_level']} ({plan['risk_level']}), platforms={plan['expected_platforms']}"
     )

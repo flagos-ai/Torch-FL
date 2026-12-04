@@ -135,7 +135,12 @@ def test_case_gate_runs_the_trusted_controller_against_submitted_data():
     ]
     assert [step["with"]["path"] for step in checkouts] == ["registry", "trusted"]
     registry, trusted = (step["with"] for step in checkouts)
-    assert trusted["ref"] == "${{ inputs.checkout_ref || github.sha }}"
+    base = next(step for step in steps if step.get("id") == "merge-base")
+    assert base["if"] == "github.event_name == 'pull_request'"
+    assert steps.index(checkouts[0]) < steps.index(base) < steps.index(checkouts[1])
+    assert trusted["ref"] == (
+        "${{ steps.merge-base.outputs.base_sha || inputs.checkout_ref || github.sha }}"
+    )
     assert trusted["repository"] == (
         "${{ inputs.checkout_repository || github.repository }}"
     )
@@ -199,14 +204,11 @@ def test_main_ci_runs_the_issue_gate_for_pull_requests():
     assert "statuses" not in reusable["jobs"]["verify-gate"]["permissions"]
     assert job["with"] == {
         "checkout_repository": "${{ needs.resolve-checkout.outputs.base_repository || github.repository }}",
-        "checkout_ref": (
-            "${{ needs.resolve-checkout.outputs.base_ref || github.event.pull_request.base.sha "
-            "|| (github.event_name != 'pull_request' && github.sha) }}"
-        ),
+        "checkout_ref": "${{ needs.resolve-checkout.outputs.base_ref || github.sha }}",
         "registry_repository": "${{ needs.resolve-checkout.outputs.repository || github.repository }}",
         "registry_ref": "${{ needs.resolve-checkout.outputs.ref || github.sha }}",
     }
-    assert "github.event.pull_request.base.sha != ''" in job["if"]
+    assert "needs.resolve-checkout.result == 'skipped'" in job["if"]
     resolve = main["jobs"]["resolve-checkout"]
     assert resolve["outputs"]["base_repository"] == (
         "${{ steps.resolve.outputs.base_repository }}"
@@ -219,8 +221,8 @@ def test_main_ci_runs_the_issue_checker_from_the_main_after_this_change():
     main = _workflow("ci.yml")
     gate = main["jobs"]["ci-complete"]
     assert gate["outputs"]["base_sha"] == (
-        "${{ needs.resolve-checkout.outputs.base_ref || github.event.pull_request.base.sha "
-        "|| (github.event_name != 'pull_request' && github.sha) }}"
+        "${{ needs.discover-platforms.outputs.base_sha || needs.resolve-checkout.outputs.base_ref "
+        "|| (github.event_name != 'pull_request' && github.sha) || '' }}"
     )
 
 

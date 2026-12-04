@@ -25,7 +25,7 @@ on:
   push:
     branches: [main, dev, devops, dev-hygon, dev-thead, dev-musa, iluvatar_build_and_test]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   workflow_dispatch:
     inputs:
       profile:
@@ -49,9 +49,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Pull requests and automatic main runs already have immutable source and
-  # base commits in the event. Other runs resolve the trusted main revision
-  # and, for fork dispatches, the requested PR head.
+  # Pull requests and automatic main runs already have an immutable source
+  # commit. Other runs resolve the trusted main revision and, for fork
+  # dispatches, the requested PR head.
   resolve-checkout:
     name: Resolve checkout source
     if: >-
@@ -163,15 +163,14 @@ jobs:
     needs: resolve-checkout
     if: >-
       ${{ !cancelled() &&
-          (needs.resolve-checkout.result == 'success' || needs.resolve-checkout.result == 'skipped') &&
-          (github.event_name != 'pull_request' || github.event.pull_request.base.sha != '') }}
+          (needs.resolve-checkout.result == 'success' || needs.resolve-checkout.result == 'skipped') }}
     permissions:
       contents: read
       issues: read
     uses: ./.github/workflows/case-gap-issues.yml
     with:
       checkout_repository: ${{ needs.resolve-checkout.outputs.base_repository || github.repository }}
-      checkout_ref: ${{ needs.resolve-checkout.outputs.base_ref || github.event.pull_request.base.sha || (github.event_name != 'pull_request' && github.sha) }}
+      checkout_ref: ${{ needs.resolve-checkout.outputs.base_ref || github.sha }}
       registry_repository: ${{ needs.resolve-checkout.outputs.repository || github.repository }}
       registry_ref: ${{ needs.resolve-checkout.outputs.ref || github.sha }}
     secrets:
@@ -189,6 +188,7 @@ jobs:
       platforms: ${{ steps.detect.outputs.platforms }}
       context: ${{ steps.detect.outputs.context }}
       plan_artifact: ${{ steps.detect.outputs.artifact_name }}
+      base_sha: ${{ steps.detect.outputs.base_sha }}
     steps:
       - name: Checkout trusted plan code
         uses: actions/checkout@v4
@@ -214,7 +214,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           TEST_PROFILE: ${{ github.event_name == 'schedule' && 'nightly' || inputs.profile || 'pr' }}
           BASE_REF: ${{ github.base_ref || 'main' }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: >-
           python control/.github/scripts/flagcicd_plan.py
@@ -275,7 +274,7 @@ jobs:
           (github.event_name == 'pull_request' && github.event.pull_request.draft != true ||
            github.event_name != 'pull_request' && !cancelled()) }}
     outputs:
-      base_sha: ${{ needs.resolve-checkout.outputs.base_ref || github.event.pull_request.base.sha || (github.event_name != 'pull_request' && github.sha) }}
+      base_sha: ${{ needs.discover-platforms.outputs.base_sha || needs.resolve-checkout.outputs.base_ref || (github.event_name != 'pull_request' && github.sha) || '' }}
     needs:
       - resolve-checkout
       - lint

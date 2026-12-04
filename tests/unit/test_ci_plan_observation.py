@@ -272,53 +272,6 @@ def test_large_execution_plan_stays_out_of_the_dispatch_context():
     assert context["plan_hash"] == plan["plan_hash"]
 
 
-@pytest.mark.parametrize("labels", [[], ["platform:nvidia"]])
-def test_real_plan_cli_records_identity_and_supplies_the_matrix(tmp_path, labels):
-    selected = MATRIX._load_platforms(ROOT / ".github/configs")
-    sha = subprocess.check_output(
-        ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True
-    ).strip()
-    output = tmp_path / "plan.json"
-    env = {
-        **os.environ,
-        "SOURCE_REPOSITORY": "owner/fork",
-        "EVENT_NAME": "pull_request",
-        "BASE_SHA": sha,
-        "HEAD_SHA": sha,
-        "PR_LABELS_JSON": json.dumps(labels),
-        "TEST_PROFILE": "pr",
-        "DISPATCH_PLATFORMS": "",
-        "GITHUB_RUN_ID": "42",
-        "GITHUB_RUN_ATTEMPT": "1",
-        "GITHUB_OUTPUT": str(tmp_path / "outputs"),
-    }
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPTS / "flagcicd_plan.py"),
-            "--ci",
-            "--source",
-            str(ROOT),
-            "--output",
-            str(output),
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-    plan = json.loads(output.read_text())
-    assert plan["source_sha"] == plan["control_sha"] == sha
-    assert not plan.get("observation_only", False)
-    assert [lane["name"] for lane in plan["execution_plan"]] == selected
-    outputs = dict(
-        line.split("=", 1) for line in (tmp_path / "outputs").read_text().splitlines()
-    )
-    assert json.loads(outputs["platforms"]) == selected
-    assert outputs["artifact_name"] == "flagcicd-plan-1"
-    assert "validated_platforms" not in outputs
-
-
 def test_one_required_plan_supplies_the_matrix_and_execution():
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     assert "observe-plan" not in jobs
@@ -391,8 +344,13 @@ def test_observer_tests_are_conditional_for_older_source_checkouts():
     assert calls[0]["if"] == "hashFiles('tests/unit/test_ci_plan_observation.py') != ''"
 
 
-def test_observer_diffs_the_pr_head_but_records_the_tested_merge_commit(tmp_path):
-    source = tmp_path / "source"
+@pytest.mark.parametrize(
+    "labels,matching_head", [([], True), (["platform:nvidia"], True), ([], False)]
+)
+def test_pr_plan_and_case_gate_use_the_tested_merge_base(
+    tmp_path, labels, matching_head
+):
+    source = tmp_path / "registry"
     shutil.copytree(ROOT / ".github/configs", source / ".github/configs")
     (source / ".github/scripts").mkdir()
     shutil.copyfile(
@@ -432,6 +390,7 @@ def test_observer_diffs_the_pr_head_but_records_the_tested_merge_commit(tmp_path
     (source / "runtime.cc").write_text("upstream runtime")
     git("add", ".")
     git("commit", "-qm", "upstream runtime")
+    tested_base = git("rev-parse", "HEAD")
     git("merge", "--no-ff", "-qm", "merge PR", "pr")
     merged = git("rev-parse", "HEAD")
     output = tmp_path / "plan.json"
@@ -440,8 +399,8 @@ def test_observer_diffs_the_pr_head_but_records_the_tested_merge_commit(tmp_path
         "SOURCE_REPOSITORY": "owner/base",
         "EVENT_NAME": "pull_request",
         "BASE_SHA": base,
-        "HEAD_SHA": head,
-        "PR_LABELS_JSON": "[]",
+        "HEAD_SHA": head if matching_head else base,
+        "PR_LABELS_JSON": json.dumps(labels),
         "TEST_PROFILE": "pr",
         "DISPATCH_PLATFORMS": "",
         "GITHUB_RUN_ID": "42",
@@ -462,14 +421,53 @@ def test_observer_diffs_the_pr_head_but_records_the_tested_merge_commit(tmp_path
         capture_output=True,
         text=True,
     )
+    case_gap = yaml.safe_load(
+        (ROOT / ".github/workflows/case-gap-issues.yml").read_text()
+    )
+    step = next(
+        step
+        for step in case_gap["jobs"]["verify-gate"]["steps"]
+        if step.get("id") == "merge-base"
+    )
+    trusted = tmp_path / "trusted-base"
+    case_check = subprocess.run(
+        ["bash", "-c", step["run"]],
+        cwd=tmp_path,
+        env={**env, "PR_HEAD_SHA": env["HEAD_SHA"], "GITHUB_OUTPUT": str(trusted)},
+        capture_output=True,
+        text=True,
+    )
+    if not matching_head:
+        assert result.returncode != 0 and not output.exists()
+        assert case_check.returncode != 0 and not trusted.exists()
+        assert "must merge the reported head" in result.stderr
+        assert "must merge the reported head" in case_check.stdout
+        return
+
     assert result.returncode == 0, result.stderr
+    assert case_check.returncode == 0, case_check.stderr
+    assert trusted.read_text() == f"base_sha={tested_base}\n"
     plan = json.loads(output.read_text())
     assert plan["source_sha"] == merged != head
+    assert plan["base_sha"] == tested_base != base
     assert plan["diff_head_sha"] == head
-    assert plan["changed_files"] == ["README.md"]
-    assert [lane["name"] for lane in plan["execution_plan"]] == MATRIX._load_platforms(
-        ROOT / ".github/configs"
+    assert (
+        plan["control_sha"]
+        == subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True
+        ).strip()
     )
+    assert not plan.get("observation_only", False)
+    assert plan["changed_files"] == ["README.md"]
+    selected = MATRIX._load_platforms(ROOT / ".github/configs")
+    assert [lane["name"] for lane in plan["execution_plan"]] == selected
+    outputs = dict(
+        line.split("=", 1) for line in (tmp_path / "outputs").read_text().splitlines()
+    )
+    assert json.loads(outputs["platforms"]) == selected
+    assert outputs["base_sha"] == tested_base
+    assert outputs["artifact_name"] == "flagcicd-plan-1"
+    assert "validated_platforms" not in outputs
 
 
 def test_ci_nightly_is_full_and_weekly_stays_reserved():
