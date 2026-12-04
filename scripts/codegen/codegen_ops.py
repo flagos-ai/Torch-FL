@@ -1569,6 +1569,23 @@ def gen_flaggems_python_kernel(
                 "    return RestorePointwiseLayout(tensor, std::move(result));\n"
                 "  }\n"
             )
+        elif op == "div.out":
+            # The published host expects an output with the broadcast shape.
+            prelude += (
+                "#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  const auto common_dtype = at::result_type(self, other);\n"
+                "  const auto result_dtype = c10::isIntegralType(common_dtype, true)\n"
+                "      ? c10::get_default_dtype_as_scalartype() : common_dtype;\n"
+                '  TORCH_CHECK(c10::canCast(result_dtype, out.scalar_type()), "div(): result type cannot be cast to output type");\n'
+                "  const auto shape = at::infer_size(self.sizes(), other.sizes());\n"
+                "  at::assert_no_internal_overlap(out);\n"
+                "  at::assert_no_partial_overlap(out, self);\n"
+                "  at::assert_no_partial_overlap(out, other);\n"
+                "  TORCH_CHECK(out.sizes() == at::IntArrayRef(shape) || (!out.is_same(self) && !out.is_same(other)),\n"
+                '      "div(): cannot resize an output tensor that aliases an input");\n'
+                "  at::native::resize_output(out, shape);\n"
+                "#endif\n"
+            )
             body = body.replace(
                 "  return result;",
                 "  if (host_scalar) return RestorePointwiseLayout(tensor, std::move(result));\n"
@@ -2352,9 +2369,6 @@ def gen_flaggems_out_adapters(funcs):
         "#include <ATen/MemoryOverlap.h>",
         "#include <ATen/native/CPUFallback.h>",
         "#include <ATen/native/Resize.h>",
-        "#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)",
-        "#include <c10/core/DefaultDtype.h>",
-        "#endif",
         '#include "../fallback.h"',
         "namespace at::native::flagos {",
     ]
@@ -2645,6 +2659,15 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         refreshed = refreshed.replace(
             '#include "ops.h"', '#include "ops.h"\n' + nvidia_sdk_include, 1
         )
+    hygon_out_include = (
+        "#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)\n"
+        "#include <ATen/MemoryOverlap.h>\n"
+        "#include <ATen/native/Resize.h>\n"
+        "#include <c10/core/DefaultDtype.h>\n"
+        "#endif"
+    )
+    if hygon_out_include not in refreshed:
+        refreshed = refreshed.replace(include, include + "\n" + hygon_out_include, 1)
     for header in (
         "#include <ATen/ExpandUtils.h>",
         "#include <ATen/native/CPUFallback.h>",
@@ -2667,6 +2690,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
     for op, category, keywords in (
         ("add.Tensor", "functional_pure", {"alpha"}),
         ("div.Tensor", "functional_pure", set()),
+        ("div.out", "out_variant_gemsout", set()),
         ("addmm", "functional_pure", {"beta", "alpha"}),
         ("addmm.out", "out_variant_gemskwout", {"beta", "alpha", "out"}),
         ("constant_pad_nd", "functional_pure", set()),
@@ -2721,6 +2745,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             + {
                 "add.Tensor": "add",
                 "div.Tensor": "true_divide",
+                "div.out": "true_divide_out",
                 "addmm": "addmm",
                 "addmm.out": "addmm_out",
                 "constant_pad_nd": "constant_pad_nd",
