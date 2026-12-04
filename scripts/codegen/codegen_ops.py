@@ -3194,6 +3194,38 @@ def gen_wrapper(op, fn_type, dispatcher, ret_type, args):
     # in the backend kernel never sees an out-of-range index. See
     # csrc/aten/index_bounds.h.
     prelude = _index_bounds_prelude(op, args)
+    if op in ("sum.dim_IntList", "sum.IntList_out"):
+        # PyTorch accepts dim 0 and -1 for a scalar and keeps the result
+        # scalar even with keepdim. FlagGems takes dim modulo input rank.
+        prelude += (
+            "  if (self.dim() == 0) {\n"
+            "    at::native::make_dim_mask(dim, self.dim());\n"
+        )
+        if op == "sum.IntList_out":
+            prelude += (
+                "    TORCH_CHECK(self.device() == out.device(),\n"
+                '                "Expected all tensors to be on the same device, but found ",\n'
+                '                self.device(), " and ", out.device());\n'
+                "    const auto result_dtype = out.scalar_type();\n"
+                "    TORCH_CHECK(!dtype || *dtype == result_dtype,\n"
+                '                "Expected out tensor to have dtype ", dtype.value(),\n'
+                '                ", but got ", result_dtype, " instead");\n'
+            )
+        else:
+            prelude += "    const auto result_dtype = at::native::get_dtype_from_self(self, dtype, true);\n"
+        prelude += (
+            "    constexpr int64_t axis = 0;\n"
+            "    auto result = at::sum(self.view({1}), at::IntArrayRef(axis), false, result_dtype);\n"
+        )
+        if op == "sum.IntList_out":
+            prelude += (
+                "    at::native::resize_output(out, result.sizes());\n"
+                "    out.copy_(result);\n"
+                "    return out;\n"
+            )
+        else:
+            prelude += "    return result;\n"
+        prelude += "  }\n"
     return (
         f"{ret_type} {wname}({args_decl(args)}) {{\n{prelude}{body}\n}}",
         wname,
