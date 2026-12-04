@@ -95,11 +95,11 @@ def test_the_key_names_the_base_platform_so_both_lanes_share_it():
     """Boxing changes the kernels compiled, not the packages downloaded.
 
     Measured on run 41976848532: thead and thead-boxing install a byte-identical
-    package set. `needs.configuration.outputs.platform` is the config basename
+    package set. `matrix.lane.platform` is the config basename
     with the -boxing suffix already stripped, so one directory serves both.
     """
     key = _step()["env"]["PIP_CACHE_KEY"]
-    assert key.startswith("${{ needs.configuration.outputs.platform }}-pip-")
+    assert key.startswith("${{ matrix.lane.platform }}-pip-")
     assert "inputs.platform" not in key
 
 

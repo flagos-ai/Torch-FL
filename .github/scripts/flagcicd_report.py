@@ -118,12 +118,16 @@ def platform_report(plan, platform, jobs, raw, attempt):
     if platform not in plan["expected_platforms"]:
         raise ValueError("platform is not expected by the plan")
     job = jobs["integration-tests"]
-    stages = json.loads(job.get("outputs", {}).get("stages") or "{}")
+    outputs = job.get("outputs", {})
+    stages = json.loads(outputs.get("stages") or "{}")
     result = job["result"]
+    configuration_result = jobs["configuration"]["result"]
+    if configuration_result == "skipped":
+        configuration_result = outputs.get("planned_checkout") or configuration_result
     errors = []
-    if jobs["configuration"]["result"] == "cancelled" or result == "cancelled":
+    if configuration_result == "cancelled" or result == "cancelled":
         status = "cancelled"
-    elif jobs["configuration"]["result"] != "success":
+    elif configuration_result != "success":
         status = "infra_error"
     elif any(stages.get(key) == "failure" for key in ("build", "validate", "install")):
         status = "build_failed"
@@ -176,7 +180,7 @@ def platform_report(plan, platform, jobs, raw, attempt):
                 platform,
                 evidence,
                 attempt,
-                job.get("outputs", {}).get("run_attempt"),
+                outputs.get("run_attempt"),
             )
             counts = Counter()
             for session in evidence["sessions"]:
@@ -207,8 +211,7 @@ def platform_report(plan, platform, jobs, raw, attempt):
             or metadata["source_ref"] != plan["source_sha"]
             or metadata["platform"] != platform
             or metadata["complete"] is not True
-            or str(metadata.get("run_attempt"))
-            != str(job.get("outputs", {}).get("run_attempt"))
+            or str(metadata.get("run_attempt")) != str(outputs.get("run_attempt"))
             or not isinstance(metadata.get("context"), dict)
             or any(metadata["context"].get(k) != plan[k] for k in IDENTITY)
         ):
@@ -244,9 +247,9 @@ def platform_report(plan, platform, jobs, raw, attempt):
         "run_attempt": attempt,
         "platform": {"name": platform},
         "status": status,
-        "configuration_result": jobs["configuration"]["result"],
+        "configuration_result": configuration_result,
         "execution_result": result,
-        "execution_attempt": job.get("outputs", {}).get("run_attempt", ""),
+        "execution_attempt": outputs.get("run_attempt", ""),
         "stages": stages,
         "metrics": metrics,
         "groups": group_results,

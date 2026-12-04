@@ -220,12 +220,18 @@ def consume_plan(plan, context, lane, profile, source_sha):
     return result
 
 
-def emit_outputs(lane, output):
-    values = {
+def lane_configuration(lane):
+    """Return the configuration and test inventory used by an integration job."""
+    return {
         **lane["configuration"],
         "integration_tests": lane["groups"],
         "integration_environment": lane["environment"],
     }
+
+
+def emit_outputs(lane, output):
+    values = lane_configuration(lane)
+    values["lane_configuration"] = json.dumps(values, separators=(",", ":"))
     with output.open("a") as stream:
         for key, value in values.items():
             encoded = (

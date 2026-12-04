@@ -25,7 +25,7 @@ on:
   push:
     branches: [main, dev, devops, dev-hygon, dev-thead, dev-musa, iluvatar_build_and_test]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   workflow_dispatch:
     inputs:
       profile:
@@ -49,12 +49,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Resolve the source repository and immutable commit before any reusable
-  # workflow starts. Fork on-demand runs are dispatched from this workflow on
-  # the base branch, so the workflow definition remains trusted while the jobs
-  # test the PR head commit supplied by the API.
+  # Pull requests and automatic main runs already have an immutable source
+  # commit. Other runs resolve the trusted main revision and, for fork
+  # dispatches, the requested PR head.
   resolve-checkout:
     name: Resolve checkout source
+    if: >-
+      ${{ github.event_name != 'pull_request' &&
+          !((github.event_name == 'push' || github.event_name == 'schedule') &&
+            github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -119,29 +122,38 @@ jobs:
 
   lint:
     needs: resolve-checkout
+    if: >-
+      ${{ !cancelled() &&
+          (needs.resolve-checkout.result == 'success' || needs.resolve-checkout.result == 'skipped') }}
     uses: ./.github/workflows/lint.yml
     with:
-      checkout_repository: ${{ needs.resolve-checkout.outputs.repository }}
-      checkout_ref: ${{ needs.resolve-checkout.outputs.ref }}
+      checkout_repository: ${{ needs.resolve-checkout.outputs.repository || github.repository }}
+      checkout_ref: ${{ needs.resolve-checkout.outputs.ref || github.sha }}
 
   # Repository-wide checks that need no accelerator, no vendor image, and no
   # built wheel. They run against the same immutable source as the hardware
   # matrix, so fork on-demand runs test the submitted PR rather than base main.
   agnostic-checks:
     name: Platform-agnostic checks
-    needs: [resolve-checkout, lint]
+    needs: resolve-checkout
+    if: >-
+      ${{ !cancelled() &&
+          (needs.resolve-checkout.result == 'success' || needs.resolve-checkout.result == 'skipped') }}
     uses: ./.github/workflows/agnostic-checks.yml
     with:
-      checkout_repository: ${{ needs.resolve-checkout.outputs.repository }}
-      checkout_ref: ${{ needs.resolve-checkout.outputs.ref }}
+      checkout_repository: ${{ needs.resolve-checkout.outputs.repository || github.repository }}
+      checkout_ref: ${{ needs.resolve-checkout.outputs.ref || github.sha }}
 
   codegen-checks:
     name: Codegen checks
-    needs: [resolve-checkout, lint]
+    needs: resolve-checkout
+    if: >-
+      ${{ !cancelled() &&
+          (needs.resolve-checkout.result == 'success' || needs.resolve-checkout.result == 'skipped') }}
     uses: ./.github/workflows/codegen-checks.yml
     with:
-      checkout_repository: ${{ needs.resolve-checkout.outputs.repository }}
-      checkout_ref: ${{ needs.resolve-checkout.outputs.ref }}
+      checkout_repository: ${{ needs.resolve-checkout.outputs.repository || github.repository }}
+      checkout_ref: ${{ needs.resolve-checkout.outputs.ref || github.sha }}
 
   # The controller is pinned to the base revision. Submitted source and its
   # registry are checked as data. The first commit introducing this gate has no
@@ -149,27 +161,34 @@ jobs:
   case-gap-issues:
     name: Case gap issues
     needs: resolve-checkout
+    if: >-
+      ${{ !cancelled() &&
+          (needs.resolve-checkout.result == 'success' || needs.resolve-checkout.result == 'skipped') }}
     permissions:
       contents: read
       issues: read
     uses: ./.github/workflows/case-gap-issues.yml
     with:
-      checkout_repository: ${{ needs.resolve-checkout.outputs.base_repository }}
-      checkout_ref: ${{ needs.resolve-checkout.outputs.base_ref }}
-      registry_repository: ${{ needs.resolve-checkout.outputs.repository }}
-      registry_ref: ${{ needs.resolve-checkout.outputs.ref }}
+      checkout_repository: ${{ needs.resolve-checkout.outputs.base_repository || github.repository }}
+      checkout_ref: ${{ needs.resolve-checkout.outputs.base_ref || github.sha }}
+      registry_repository: ${{ needs.resolve-checkout.outputs.repository || github.repository }}
+      registry_ref: ${{ needs.resolve-checkout.outputs.ref || github.sha }}
     secrets:
       GH_TOKEN: ${{ github.token }}
 
   discover-platforms:
     name: Discover platforms
-    needs: [resolve-checkout, lint, agnostic-checks, codegen-checks, case-gap-issues]
+    needs: resolve-checkout
+    if: >-
+      ${{ !cancelled() &&
+          (needs.resolve-checkout.result == 'success' || needs.resolve-checkout.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      platforms: ${{ steps.detect.outputs.platforms }}
+      dispatch_matrix: ${{ steps.detect.outputs.dispatch_matrix }}
       context: ${{ steps.detect.outputs.context }}
       plan_artifact: ${{ steps.detect.outputs.artifact_name }}
+      base_sha: ${{ steps.detect.outputs.base_sha }}
     steps:
       - name: Checkout trusted plan code
         uses: actions/checkout@v4
@@ -180,8 +199,8 @@ jobs:
       - name: Checkout source data
         uses: actions/checkout@v4
         with:
-          repository: ${{ needs.resolve-checkout.outputs.repository }}
-          ref: ${{ needs.resolve-checkout.outputs.ref }}
+          repository: ${{ needs.resolve-checkout.outputs.repository || github.repository }}
+          ref: ${{ needs.resolve-checkout.outputs.ref || github.sha }}
           path: source
           persist-credentials: false
           fetch-depth: 0
@@ -190,12 +209,11 @@ jobs:
       - name: Plan selected platforms and execution
         id: detect
         env:
-          SOURCE_REPOSITORY: ${{ needs.resolve-checkout.outputs.repository }}
+          SOURCE_REPOSITORY: ${{ needs.resolve-checkout.outputs.repository || github.repository }}
           DISPATCH_PLATFORMS: ${{ inputs.platforms || '' }}
           EVENT_NAME: ${{ github.event_name }}
           TEST_PROFILE: ${{ github.event_name == 'schedule' && 'nightly' || inputs.profile || 'pr' }}
           BASE_REF: ${{ github.base_ref || 'main' }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: >-
           python control/.github/scripts/flagcicd_plan.py
@@ -210,33 +228,53 @@ jobs:
 
   # One hardware pipeline per configured platform. The reusable workflow reads
   # runner, image, timeout, and test groups from the validated plan snapshot.
+  # Plan discovery can run alongside the hosted checks. Hardware starts once
+  # both the checks and the plan have succeeded.
   #
   # Let all hardware lanes finish so the PR gate can compare their results.
   platform-pipeline:
     name: Platform pipeline (${{ matrix.platform }})
-    needs: [resolve-checkout, discover-platforms]
+    needs: [resolve-checkout, lint, agnostic-checks, codegen-checks, case-gap-issues, discover-platforms]
+    # Check admission before expanding the matrix and requesting any runners.
+    if: >-
+      ${{ !cancelled() &&
+          (needs.resolve-checkout.result == 'success' || needs.resolve-checkout.result == 'skipped') &&
+          needs.lint.result == 'success' &&
+          needs.agnostic-checks.result == 'success' &&
+          needs.codegen-checks.result == 'success' &&
+          needs.case-gap-issues.result == 'success' &&
+          needs.discover-platforms.result == 'success' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.draft != true) }}
     strategy:
       fail-fast: false
-      matrix:
-        platform: ${{ fromJson(needs.discover-platforms.outputs.platforms) }}
+      matrix: ${{ fromJSON(needs.discover-platforms.outputs.dispatch_matrix) }}
     uses: ./.github/workflows/integration-tests.yml
     secrets:
       FLAGCICD_API_TOKEN: ${{ secrets.FLAGCICD_API_TOKEN }}
     with:
       platform: ${{ matrix.platform }}
+      lane_configuration: ${{ toJSON(matrix.lane_configuration) }}
       test_profile: ${{ github.event_name == 'schedule' && 'nightly' || inputs.profile || 'pr' }}
-      checkout_repository: ${{ needs.resolve-checkout.outputs.repository }}
-      checkout_ref: ${{ needs.resolve-checkout.outputs.ref }}
+      checkout_repository: ${{ needs.resolve-checkout.outputs.repository || github.repository }}
+      checkout_ref: ${{ needs.resolve-checkout.outputs.ref || github.sha }}
       execution_plan_artifact: ${{ needs.discover-platforms.outputs.plan_artifact || 'missing-required-execution-plan' }}
       execution_plan_context: ${{ needs.discover-platforms.outputs.context }}
 
   # Single required-check gate for branch protection.
   ci-complete:
-    name: ${{ github.event_name == 'pull_request' && 'PR hardware parity' || 'CI complete' }}
-    # A PR still needs a failing verdict when a required lane is cancelled.
-    if: always() && (github.event_name == 'pull_request' || !cancelled())
+    # GitHub treats skipped jobs as satisfying required contexts. Give the
+    # deferred check its own name so the required context stays pending.
+    name: >-
+      ${{ github.event_name != 'pull_request' && 'CI complete' ||
+          github.event.pull_request.draft == true && 'Draft hardware deferred' ||
+          'PR hardware parity' }}
+    # A ready PR still needs a failing verdict when a required lane is cancelled.
+    if: >-
+      ${{ always() &&
+          (github.event_name == 'pull_request' && github.event.pull_request.draft != true ||
+           github.event_name != 'pull_request' && !cancelled()) }}
     outputs:
-      base_sha: ${{ needs.resolve-checkout.outputs.base_ref }}
+      base_sha: ${{ needs.discover-platforms.outputs.base_sha || needs.resolve-checkout.outputs.base_ref || (github.event_name != 'pull_request' && github.sha) || '' }}
     needs:
       - resolve-checkout
       - lint

@@ -12,10 +12,20 @@ test groups come from the shared integration manifest.
 | Push or daily schedule | Every configured platform |
 | Manual dispatch | `platforms=all` or a comma-separated platform list |
 
+Pull request workflows, main pushes and nightly runs on main start the hosted
+checks and plan in parallel using the event's immutable source commit. For a
+pull request, the plan and the case-gap check take the trusted base from the
+first parent of the tested merge commit and verify its second parent against
+the submitted head. For other events, a lookup job resolves the trusted main
+revision and any requested fork PR head before the checks start. The hardware
+matrix starts after lint, platform-agnostic checks, codegen, the case-gap check
+and the plan all succeed.
+
 The automatic pull request plan requires the ten hardware lanes `apple`,
 `ascend`, `enflame`, `hygon`, `iluvatar`, `kunlunxin`, `metax`, `mthreads`,
 `nvidia` and `thead`. It retains the changed files for audit. The workflow
-starts on PR creation, updates, reopening and marking a draft ready for review.
+starts on PR creation, updates, reopening and transitions between draft and
+ready for review.
 
 FlagCICD Entry uses `paths_watch` in the platform configs for diff-based
 diagnostic selection. Selection there retains both paths when a file moves.
@@ -49,6 +59,13 @@ describe the contract.
 Protect `main` with the required GitHub Actions check **PR hardware parity**
 and an up-to-date merge revision. Push, nightly and diagnostic runs report
 **CI complete**.
+
+Automatic CI on a draft runs the hosted checks and produces the execution plan.
+Marking the PR ready for review starts the complete hardware matrix on the
+current merge revision. The **PR hardware parity** check belongs to that
+full run. Converting a mergeable PR back to draft replaces its in-flight
+automatic run and releases queued or allocated hardware jobs. Use
+`/ci run <platform>` for early hardware diagnostics on a draft.
 
 ## `/ci` comments
 
@@ -138,10 +155,10 @@ test exclusions or weaker gates must not hide defects.
 Ordinary CI generates its matrix and final execution plan together in
 `discover-platforms`. FlagCICD Entry generates and validates the same plan shape
 in `plan`. Both retain `flagcicd-plan-<producer-attempt>` and forward its exact
-artifact name and compact identity to `integration-tests.yml`. Plan creation and
-upload must succeed before hardware can start. The transitional observation job
-and the external entry's repeated preflight matrix have been removed; full
-configuration validation now happens in the plan job, including L0/L1 requests.
+artifact name, compact identity and validated lane configurations to
+`integration-tests.yml`. Plan creation and upload must succeed before hardware
+can start. Full configuration validation happens in the plan job, including
+L0/L1 requests.
 
 `platform_config.py` is the shared platform parser. It validates scheduling and
 build fields, invokes the existing manifest composer once per validated lane,
@@ -152,26 +169,28 @@ executor, and no YAML parser is required in vendor images. `group_id` reuses the
 composer's `manifest_id`; commands, group environments and `min_passed` are
 preserved. Shell variables remain unexpanded and secrets are not copied.
 
-For a planned lane, the CPU configuration job downloads that artifact and only
-consumes its snapshot. It does not read platform YAML or recompose tests. It
-checks the plan hash, source SHA, trusted control SHA, profile, current run and
-requested lane against the producer's compact context. Missing, modified or
-mismatched plans fail before hardware scheduling; they never trigger an implicit
-standalone compilation. Trusted control scripts are checked out at
-`github.workflow_sha` before source data is checked out. CPU planning and
-configuration jobs use sibling `control/` and `source/` directories; a path or
-symlink submitted inside the source tree cannot redirect the trusted checkout.
-Configuration outputs remain relative to the hardware job's source checkout.
+The plan job verifies the snapshot and emits each planned lane's configuration
+as an Actions matrix row. The hardware job can enter its runner queue as soon
+as its prerequisites pass. Before setup it checks the planned repository, source
+and control commits, profile, run, producer attempt, requested platform and
+actual checkout. The platform report uses that verification result when the
+hosted configuration job was skipped. The final gate verifies the retained plan
+artifact and compares the reports with its group inventory. Standalone runs
+load their configuration in the hosted configuration job. The loader reuses the
+control checkout when the source repository and commit match. Source data for a
+different revision uses a separate directory alongside the trusted
+`github.workflow_sha` checkout. Paths in the configuration are relative to the
+hardware job's checkout.
 
 One planning call reads each platform file once. Routing, manifest composition
 and configuration fingerprinting share the parsed data and the original bytes.
 Each platform has one lane and its own environment expectations. Runner labels
 must be nonempty after whitespace is stripped.
 
-A failed-job rerun may reuse the original producer's artifact in the same run;
-the consumer still checks its exact context and hash, and rejects a future
-producer attempt. A rerun that regenerates the plan passes the new artifact name
-to its consumers. No cross-run artifact lookup is used.
+A failed-job rerun may reuse the original producer's configuration and artifact
+in the same run. Hardware rejects a future producer attempt, and the final gate
+checks the exact artifact context and hash. A rerun that regenerates the plan
+passes the new configuration and artifact name to its consumers.
 
 The router's selection policy is unchanged. Documentation PRs keep an empty
 hardware matrix and all ordinary shared checks. External requests retain their
@@ -186,7 +205,8 @@ stay in the artifact; compact contexts carry the hash instead of duplicating
 them. `source_sha` is the checked-out commit; `diff_head_sha` may be
 the PR head when testing a merge commit. Run, attempt, task and parent IDs are
 excluded from the deterministic hash and run identity is checked separately.
-Large commands and explanations stay in the artifact, outside compact contexts.
+Integration commands travel with each lane's configuration and stay outside
+the compact context.
 
 ### Planned evidence and one gate
 

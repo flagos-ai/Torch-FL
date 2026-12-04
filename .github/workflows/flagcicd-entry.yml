@@ -84,7 +84,7 @@ jobs:
       plan_artifact: ${{ steps.plan.outputs.artifact_name }}
       test_level: ${{ steps.plan.outputs.test_level }}
       profile: ${{ steps.plan.outputs.profile }}
-      platforms: ${{ steps.plan.outputs.platforms }}
+      dispatch_matrix: ${{ steps.plan.outputs.dispatch_matrix }}
       source_repository: ${{ steps.resolve.outputs.source_repository }}
       source_sha: ${{ steps.resolve.outputs.source_sha }}
     steps:
@@ -163,13 +163,13 @@ jobs:
     if: needs.plan.outputs.test_level == 'L2'
     strategy:
       fail-fast: false
-      matrix:
-        platform: ${{ fromJSON(needs.plan.outputs.platforms) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.dispatch_matrix) }}
     uses: ./.github/workflows/integration-tests.yml
     secrets:
       FLAGCICD_API_TOKEN: ${{ secrets.FLAGCICD_API_TOKEN }}
     with:
       platform: ${{ matrix.platform }}
+      lane_configuration: ${{ toJSON(matrix.lane_configuration) }}
       test_profile: ${{ needs.plan.outputs.profile }}
       checkout_repository: ${{ needs.plan.outputs.source_repository }}
       checkout_ref: ${{ needs.plan.outputs.source_sha }}

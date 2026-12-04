@@ -149,6 +149,7 @@ def test_pr_ci_does_not_depend_on_labels_or_target_branch():
         "synchronize",
         "reopened",
         "ready_for_review",
+        "converted_to_draft",
     }
     assert "branches" not in events["pull_request"]
     assert "paths-ignore" not in events["push"]
@@ -188,7 +189,9 @@ def test_case_gap_controller_comes_from_trusted_base_and_reads_submitted_data():
         trusted["repository"]
         == "${{ inputs.checkout_repository || github.repository }}"
     )
-    assert trusted["ref"] == "${{ inputs.checkout_ref || github.sha }}"
+    assert trusted["ref"] == (
+        "${{ steps.merge-base.outputs.base_sha || inputs.checkout_ref || github.sha }}"
+    )
     assert registry["repository"] == (
         "${{ inputs.registry_repository || inputs.checkout_repository || "
         "github.repository }}"

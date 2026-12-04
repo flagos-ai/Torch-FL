@@ -155,13 +155,30 @@ def test_gate_reads_all_job_pages_and_bounds_optional_diagnostics(
         assert "second page lane: timed_out" in output
 
 
-def test_the_required_pr_gate_reports_missing_or_cancelled_results():
+def test_draft_hardware_waits_for_review_and_ready_prs_keep_parity():
     workflow = yaml.safe_load(CI.read_text())
-    gate = workflow["jobs"]["ci-complete"]
-    assert (
-        gate["if"]
-        == "always() && (github.event_name == 'pull_request' || !cancelled())"
+    jobs = workflow["jobs"]
+    assert "ready_for_review" in workflow[True]["pull_request"]["types"]
+    assert workflow["concurrency"]["cancel-in-progress"] is True
+    assert " ".join(jobs["platform-pipeline"]["if"].split()).endswith(
+        "(github.event_name != 'pull_request' || github.event.pull_request.draft != true) }}"
     )
-    assert gate["name"] == (
-        "${{ github.event_name == 'pull_request' && 'PR hardware parity' || 'CI complete' }}"
+    gate = jobs["ci-complete"]
+    assert " ".join(gate["if"].split()) == (
+        "${{ always() && "
+        "(github.event_name == 'pull_request' && github.event.pull_request.draft != true || "
+        "github.event_name != 'pull_request' && !cancelled()) }}"
     )
+    assert " ".join(gate["name"].split()) == (
+        "${{ github.event_name != 'pull_request' && 'CI complete' || "
+        "github.event.pull_request.draft == true && 'Draft hardware deferred' || "
+        "'PR hardware parity' }}"
+    )
+    for job in (
+        "lint",
+        "agnostic-checks",
+        "codegen-checks",
+        "case-gap-issues",
+        "discover-platforms",
+    ):
+        assert "github.event.pull_request.draft" not in jobs[job]["if"]
