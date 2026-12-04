@@ -24,11 +24,10 @@ def test_native_host_routes_keep_ordinary_and_optional_precision_configs():
     generator = load_codegen("gen_vendor_confs")
     base = registration.conf_routes("nvidia")
     native = generator.native_host_routes("nvidia", base)
-    assert base["max.dim"] == "flaggems"
+    existing_flaggems = {"argmin", "max.dim", "min.dim", "view_as_complex"}
     for op in generator.NVIDIA_NATIVE_HOST_SDK_OPS:
         assert native[op] == "nvidia"
-        if op != "max.dim":
-            assert base[op] == "none"
+        assert base[op] == ("flaggems" if op in existing_flaggems else "none")
     assert native["native_layer_norm_backward"] == "flaggems"
     assert base["native_layer_norm_backward"] == "none"
     assert native["i0.out"] == "flaggems"

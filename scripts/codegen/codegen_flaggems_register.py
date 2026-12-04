@@ -291,7 +291,7 @@ def render_native_hosts(platform, wrappers, kernel_ops):
         # These wrappers already try the configured backend before their ATen
         # fallback, so an enabled FlagGems route needs no second claim.
         added -= registered_impls(GENERATED / name)
-        # max.dim already has a PrivateUse1 wrapper in the ordinary fragment.
+        # Operators already served by FlagGems keep their existing PrivateUse1 wrapper.
         unclaimed = {
             op for op in NVIDIA_NATIVE_HOST_SDK_OPS if base.get(op) not in flaggems
         }

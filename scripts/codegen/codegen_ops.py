@@ -1686,7 +1686,13 @@ def gen_flaggems_python_kernel(
             # input. ATen's sort metadata preserves the dense stride order.
             prelude += (
                 "  if (!self.is_contiguous()) {\n"
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "    auto [values, indices] = !CpuFallbackAllowed()\n"
+                "        ? at::_ops::sort_stable::call(self.contiguous(), stable, dim, descending)\n"
+                "        : at::native::call_fallback_fn<&cpu_fallback, at::_ops::sort_stable>::call(self, stable, dim, descending);\n"
+                "#else\n"
                 "    auto [values, indices] = at::native::call_fallback_fn<&cpu_fallback, at::_ops::sort_stable>::call(self, stable, dim, descending);\n"
+                "#endif\n"
                 "    const auto strides = self.is_non_overlapping_and_dense() ? self.strides().vec() : at::infer_dense_strides(self.sizes(), self.strides());\n"
                 "    auto restore_layout = [&](const at::Tensor& tensor) {\n"
                 "      if (tensor.strides().equals(strides)) return tensor;\n"

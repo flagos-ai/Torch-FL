@@ -643,8 +643,11 @@ def _derived_iluvatar_counts() -> dict[str, int]:
 
 
 @pytest.mark.anyplatform
-def test_flaggems_conformance_counts_match_committed_confs(monkeypatch):
+def test_flaggems_conformance_counts_match_committed_confs(monkeypatch, tmp_path):
     """Catch stale conformance records before building a hardware wheel."""
+    monkeypatch.syspath_prepend(REPO_ROOT / "scripts/codegen")
+    import gen_vendor_confs
+
     path = REPO_ROOT / "tests/integration/flaggems/flaggems_caps.py"
     spec = importlib.util.spec_from_file_location("flaggems_count_contract", path)
     assert spec is not None and spec.loader is not None
@@ -655,9 +658,15 @@ def test_flaggems_conformance_counts_match_committed_confs(monkeypatch):
     ]
     measured = {}
     for label in caps.EXPECTED_FLAGGEMS_ROUTES:
-        base = label
+        base = label.removesuffix("_native_host")
         vendor = platforms.get(base, {}).get("vendor", base)
         conf = CONF_DIR / f"backends_{vendor}.conf"
+        if label != base:
+            text = gen_vendor_confs.render_native_host_config(
+                vendor, gen_vendor_confs.parse_conf(conf)
+            )
+            conf = tmp_path / f"backends_{label}.conf"
+            conf.write_text(text, encoding="utf-8")
         monkeypatch.setattr(caps, "conf_path", lambda conf=conf: conf)
         measured[label] = caps.flaggems_coverage_count()
         assert (

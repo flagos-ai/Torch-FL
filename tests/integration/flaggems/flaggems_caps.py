@@ -227,6 +227,7 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     "musa": 466,
     "ppu": 594,
     "nvidia": 559,
+    "nvidia_native_host": 571,
     # The sparse TsingMicro config also spells two aliases `flagos_python`.
     "tsingmicro": 63,
 }
@@ -249,6 +250,7 @@ EXPECTED_SDPA_ROUTE: dict[str, str | None] = {
     "musa": "none",
     "ppu": "none",
     "nvidia": "nvidia",
+    "nvidia_native_host": "nvidia",
     # The sparse TsingMicro conf omits the composite.
     "tsingmicro": None,
 }
