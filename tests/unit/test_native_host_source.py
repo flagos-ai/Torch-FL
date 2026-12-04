@@ -15,7 +15,10 @@ from contextlib import nullcontext
 
 import pytest
 
-SOURCE = Path(__file__).resolve().parents[2] / "torch_fl/native_host/build.py"
+from native_host_test_utils import torch_fl_source
+
+TEST_ROOT = Path(__file__).resolve().parents[2]
+SOURCE = torch_fl_source("native_host/build.py")
 SPEC = importlib.util.spec_from_file_location("native_host_build", SOURCE)
 build = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(build)
@@ -200,7 +203,14 @@ def test_builder_initializes_only_platforms_that_require_early_setup(
         "raise SystemExit(0)\n"
     )
     result = subprocess.run(
-        [sys.executable, str(SOURCE), "--output", str(tmp_path / "out")],
+        [
+            sys.executable,
+            str(SOURCE),
+            "--output",
+            str(tmp_path / "out"),
+            "--source-root",
+            str(TEST_ROOT),
+        ],
         cwd=tmp_path,
         env={
             **os.environ,

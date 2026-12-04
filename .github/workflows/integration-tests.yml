@@ -76,6 +76,11 @@ on:
         required: false
         type: string
         default: ''
+      codegen_coverage_artifact:
+        description: Optional Codegen line coverage artifact from this run
+        required: false
+        type: string
+        default: ''
     secrets:
       FLAGCICD_API_TOKEN:
         description: Optional token for publishing pytest results and Python coverage to FlagCICD
@@ -307,6 +312,59 @@ jobs:
           fi
           python .github/scripts/run_integration_tests.py
 
+      - name: Measure selected NVIDIA wheel unit tests
+        if: inputs.platform == 'nvidia' && steps.coverage-setup.outcome == 'success' && steps.integration-tests.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          FLAGCICD_NVIDIA_UNIT_PROBE: '1'
+          FLAGCICD_TEST_GROUP: NVIDIA installed-wheel unit probe
+          TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+        run: >-
+          cd "$INTEGRATION_WORKDIR" &&
+          PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts/pytest_reporting${PYTHONPATH:+:$PYTHONPATH}"
+          PYTEST_PLUGINS=flagcicd_coverage
+          python -m pytest -q --tb=short -p no:cacheprovider
+          tests/unit/test_native_scalar_bindings.py tests/unit/test_tileops_runtime.py
+
+      - name: Measure extended NVIDIA wheel unit tests
+        if: inputs.platform == 'nvidia' && steps.coverage-setup.outcome == 'success' && steps.integration-tests.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          FLAGCICD_NVIDIA_UNIT_PROBE: extended
+          FLAGCICD_TEST_GROUP: NVIDIA extended installed-wheel unit probe
+          TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+        run: >-
+          cd "$INTEGRATION_WORKDIR" &&
+          install -d scripts/codegen &&
+          install -m 644 "$GITHUB_WORKSPACE/scripts/codegen/native_source_entries.py"
+          "$GITHUB_WORKSPACE/scripts/codegen/native_host_policy.py" scripts/codegen/ &&
+          PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts/pytest_reporting${PYTHONPATH:+:$PYTHONPATH}"
+          PYTEST_PLUGINS=flagcicd_coverage
+          python -m pytest -q --tb=short -p no:cacheprovider
+          tests/unit/test_apex_compat.py
+          tests/unit/test_fast_launch.py
+          tests/unit/test_flaggems_vector_norm_composite.py
+          tests/unit/test_gloo_redirect.py
+          tests/unit/test_host_program_admission.py
+          tests/unit/test_native_device_artifacts.py
+          tests/unit/test_native_host_audit.py
+          tests/unit/test_native_host_continuations.py
+          tests/unit/test_native_host_coverage.py
+          tests/unit/test_native_host_dtype_specialization.py
+          tests/unit/test_native_host_entries.py
+          tests/unit/test_native_host_source.py
+          tests/unit/test_nccl_ext_build.py
+          tests/unit/test_nccl_extension_fallback.py
+          tests/unit/test_process_group_collectives.py
+          tests/unit/test_quantization_convert.py
+          tests/unit/test_soft_lowp_formats.py
+          tests/unit/test_static_launcher_pin.py::test_cuda_compile_passes_the_graph_and_scopes_wheel_options
+          tests/unit/test_static_launcher_pin.py::test_cuda_compile_failure_returns_eager_only_when_requested
+          tests/unit/test_vendor_libtorch_overlay.py
+          tests/unit/test_vendor_routing.py
+
       # Preserve failed sessions too; reporting never changes the test verdict.
       - name: Merge pytest reports
         id: merge-report
@@ -368,6 +426,15 @@ jobs:
             ${{ env.FLAGCICD_REPORT_DIR }}/
           overwrite: true
           if-no-files-found: ${{ steps.merge-report.outcome == 'success' && 'error' || 'warn' }}
+
+      - name: Download Codegen line coverage
+        if: ${{ !cancelled() && inputs.platform == 'nvidia' && inputs.codegen_coverage_artifact != '' && steps.coverage-setup.outcome == 'success' }}
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: ${{ inputs.codegen_coverage_artifact }}
+          path: ${{ env.FLAGCICD_COVERAGE_DIR }}/codegen
 
       - name: Merge Python line coverage
         id: merge-coverage

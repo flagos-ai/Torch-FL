@@ -16,17 +16,18 @@
 
 import hashlib
 import importlib.util
-from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+from native_host_test_utils import torch_fl_source
+
 
 @pytest.fixture
 def compiler():
-    path = Path(__file__).resolve().parents[2] / "torch_fl/host_compiler/__init__.py"
+    path = torch_fl_source("host_compiler/__init__.py")
     spec = importlib.util.spec_from_file_location("host_admission_under_test", path)
     module = importlib.util.module_from_spec(spec)
     # Admission only needs the registration endpoint; keep these tests usable

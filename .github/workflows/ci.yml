@@ -214,7 +214,7 @@ jobs:
   # Let all hardware lanes finish so the PR gate can compare their results.
   platform-pipeline:
     name: Platform pipeline (${{ matrix.platform }})
-    needs: [resolve-checkout, discover-platforms]
+    needs: [resolve-checkout, discover-platforms, codegen-checks]
     strategy:
       fail-fast: false
       matrix:
@@ -229,6 +229,7 @@ jobs:
       checkout_ref: ${{ needs.resolve-checkout.outputs.ref }}
       execution_plan_artifact: ${{ needs.discover-platforms.outputs.plan_artifact || 'missing-required-execution-plan' }}
       execution_plan_context: ${{ needs.discover-platforms.outputs.context }}
+      codegen_coverage_artifact: ${{ needs.codegen-checks.outputs.coverage_artifact }}
 
   # Single required-check gate for branch protection.
   ci-complete:
