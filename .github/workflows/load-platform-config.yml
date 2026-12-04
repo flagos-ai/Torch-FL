@@ -51,6 +51,11 @@ on:
         required: false
         type: string
         default: ''
+      prefetch_hygon_runtime:
+        description: Stage the published Hygon test dependencies before hardware allocation
+        required: false
+        type: boolean
+        default: false
     outputs:
       platform:
         description: Config basename the lane reads
@@ -100,6 +105,9 @@ on:
       integration_test_dependencies:
         description: One shell command per line, run after the wheel install
         value: ${{ jobs.configuration.outputs.integration_test_dependencies }}
+      hygon_runtime_wheelhouse:
+        description: Optional verified Hygon runtime wheel artifact in this run
+        value: ${{ jobs.configuration.outputs.hygon_runtime_wheelhouse }}
 
 jobs:
   configuration:
@@ -126,6 +134,7 @@ jobs:
       integration_environment: ${{ steps.config.outputs.integration_environment }}
       integration_build_tools: ${{ steps.config.outputs.integration_build_tools }}
       integration_test_dependencies: ${{ steps.config.outputs.integration_test_dependencies }}
+      hygon_runtime_wheelhouse: ${{ steps.upload-hygon-runtime.outcome == 'success' && steps.prefetch-hygon-runtime.outputs.artifact_name || '' }}
     steps:
       - name: Checkout trusted configuration code
         uses: actions/checkout@v4
@@ -171,3 +180,31 @@ jobs:
             exit 1
           fi
           "${command[@]}"
+      - name: Prefetch pinned Hygon runtime wheels
+        id: prefetch-hygon-runtime
+        if: inputs.prefetch_hygon_runtime && steps.config.outputs.platform == 'hygon'
+        continue-on-error: true
+        timeout-minutes: 1
+        working-directory: control
+        run: |
+          set -euo pipefail
+          source .github/version-pins.env
+          directory="$(mktemp -d "$RUNNER_TEMP/hygon-runtime-wheels.XXXXXX")"
+          python -m pip --isolated download --index-url "$PIP_INDEX_URL_DEFAULT" \
+            --platform manylinux_2_28_x86_64 --python-version 3.10 --implementation cp --abi cp310 \
+            --only-binary=:all: --no-deps --require-hashes --timeout 15 --retries 1 \
+            --dest "$directory" -r .github/hygon-runtime-wheels.txt -r .github/hygon-reporting-wheels.txt
+          printf 'directory=%s\nartifact_name=hygon-runtime-wheels-%s\n' \
+            "$directory" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Upload the Hygon runtime wheels
+        id: upload-hygon-runtime
+        if: steps.prefetch-hygon-runtime.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.prefetch-hygon-runtime.outputs.artifact_name }}
+          path: ${{ steps.prefetch-hygon-runtime.outputs.directory }}/*.whl
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error

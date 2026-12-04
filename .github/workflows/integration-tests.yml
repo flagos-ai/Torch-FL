@@ -100,6 +100,7 @@ jobs:
       checkout_ref: ${{ inputs.checkout_ref }}
       execution_plan_artifact: ${{ inputs.execution_plan_artifact }}
       execution_plan_context: ${{ inputs.execution_plan_context }}
+      prefetch_hygon_runtime: ${{ inputs.platform == 'hygon' }}
 
   cpu-torch:
     needs: configuration
@@ -206,6 +207,25 @@ jobs:
           name: ${{ needs.cpu-torch.outputs.artifact_name }}
           path: ${{ steps.wheelhouse.outputs.path }}
 
+      - name: Prepare isolated Hygon runtime wheel directory
+        id: hygon-wheelhouse
+        if: needs.configuration.outputs.hygon_runtime_wheelhouse != ''
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          directory="$(mktemp -d "$RUNNER_TEMP/hygon-runtime-wheels.XXXXXX")"
+          printf 'path=%s\n' "$directory" >> "$GITHUB_OUTPUT"
+
+      - name: Receive the Hygon runtime wheels
+        id: hygon-runtime-wheels
+        if: steps.hygon-wheelhouse.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.configuration.outputs.hygon_runtime_wheelhouse }}
+          path: ${{ steps.hygon-wheelhouse.outputs.path }}
+
       # The stage is the platform's, not the pipeline's: Ascend and Kunlunxin
       # prebuild the native library in place only at `build`, and this job needs
       # that library before it builds the wheel. Every other platform provisions
@@ -216,6 +236,7 @@ jobs:
         env:
           CI_STAGE: ${{ needs.configuration.outputs.setup_stage }}
           TORCH_FL_CPU_TORCH_WHEELHOUSE: ${{ steps.wheelhouse.outputs.path }}
+          TORCH_FL_HYGON_RUNTIME_WHEELHOUSE: ${{ steps.hygon-runtime-wheels.outcome == 'success' && steps.hygon-wheelhouse.outputs.path || '' }}
         run: bash "${{ needs.configuration.outputs.setup_script }}" --platform "${{ needs.configuration.outputs.setup_platform }}"
 
       # Kunlunxin's image ships no `build` module, and a missing one does not
@@ -266,6 +287,8 @@ jobs:
           --output "$FLAGCICD_REPORT_DIR/hardware-${{ inputs.platform }}.json"
 
       - name: Install pytest JSON reporting
+        env:
+          TORCH_FL_HYGON_RUNTIME_WHEELHOUSE: ${{ steps.hygon-runtime-wheels.outcome == 'success' && steps.hygon-wheelhouse.outputs.path || '' }}
         run: |
           # These are reporting tools: a 403 from the image's pip mirror must not
           # fail a lane whose tests have not run yet. install_with_pypi_fallback
@@ -276,7 +299,7 @@ jobs:
           source .github/scripts/lib/set_env_common.sh
           VENV_PYTHON="$(command -v python)" PIP_RETRY_NO_CACHE=0 \
             PIP_RETRY_TIMEOUT=60 \
-            install_with_pypi_fallback pytest-json-report==1.5.0 coverage==7.10.7
+            install_ci_pytest_reporting
 
       - name: Prepare Python line coverage
         id: coverage-setup

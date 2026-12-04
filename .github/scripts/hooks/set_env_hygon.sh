@@ -286,7 +286,7 @@ export TORCH_DEVICE_BACKEND_AUTOLOAD=0
 # the stock +cpu torch C extensions at import.
 pip_retry --index-url "$PIP_INDEX_URL_ARG" 'packaging>=26.0'
 pip_retry --index-url "$PIP_INDEX_URL_ARG" 'PyYAML==6.0.1'
-pip_retry --index-url "$PIP_INDEX_URL_ARG" 'sqlalchemy==2.0.48'
+install_hygon_sqlalchemy
 pip_retry --index-url "$PIP_INDEX_URL_ARG" 'numpy<2'
 
 CPU_TORCH_ROOT="$(CPU_TORCH_VERSION="$CPU_TORCH_VERSION" "$VENV_PYTHON" - <<'PY'
