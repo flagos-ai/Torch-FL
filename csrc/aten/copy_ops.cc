@@ -21,6 +21,7 @@
 #include <c10/core/DeviceGuard.h>
 #include <flagos.h>
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include "device_boxing.h"
@@ -103,12 +104,36 @@
 namespace at::native::flagos {
 
 #if defined(FLAGOS_GEMS_DEVICE_COPY)
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+static std::atomic<HygonFp64CopyKernel> hygon_fp64_copy_kernel{nullptr};
+
+void RegisterHygonFp64CopyKernel(HygonFp64CopyKernel kernel) {
+  HygonFp64CopyKernel current = nullptr;
+  TORCH_CHECK(kernel != nullptr, "Hygon FP64 copy kernel is missing");
+  TORCH_CHECK(hygon_fp64_copy_kernel.compare_exchange_strong(current, kernel) ||
+                  current == kernel,
+              "Another Hygon FP64 copy kernel is already registered");
+}
+
+static HygonFp64CopyKernel HygonFp64CopyFor(at::ScalarType src, at::ScalarType dst) {
+  if (src != at::kDouble && dst != at::kDouble) return nullptr;
+  const auto other = src == at::kDouble ? dst : src;
+  if (other != at::kFloat && other != at::kHalf && other != at::kBFloat16) {
+    return nullptr;
+  }
+  return hygon_fp64_copy_kernel.load(std::memory_order_acquire);
+}
+#endif
+
 static bool GemsCopyType(at::ScalarType type) {
   return type == at::kFloat || type == at::kHalf || type == at::kBFloat16 ||
          type == at::kLong || type == at::kInt || type == at::kBool || type == at::kByte;
 }
 
-static bool GemsCopyTypes(at::ScalarType src, at::ScalarType dst) {
+static bool CanCopyTypesOnDevice(at::ScalarType src, at::ScalarType dst) {
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+  if (HygonFp64CopyFor(src, dst)) return true;
+#endif
 #if defined(FLAGOS_ACCEL_CUDA)
   // FlagGems radix sort uses unsigned prefix offsets on the GPU.
   if (src == at::kUInt32 || dst == at::kUInt32) {
@@ -178,8 +203,16 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
     if (src_type == at::kDouble) storage_type = at::kLong;
 #endif
   }
-  if (storage_type == src_type && !GemsCopyTypes(src_type, dst_type)) return false;
+  if (storage_type == src_type && !CanCopyTypesOnDevice(src_type, dst_type)) {
+    return false;
+  }
   at::assert_no_internal_overlap(dst);
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto kernel = HygonFp64CopyFor(src_type, dst_type)) {
+    kernel(src, dst);
+    return true;
+  }
+#endif
   struct Scope {
     bool& active;
     explicit Scope(bool& value) : active(value) { active = true; }
@@ -1068,7 +1101,7 @@ at::Tensor _to_copy(
       self.is_privateuseone() && device == self.device() && dtype != self.scalar_type() &&
       !self.is_conj() && !self.is_neg() && !self.has_names() &&
       self.numel() > 0 && self.numel() <= INT32_MAX &&
-      GemsCopyTypes(self.scalar_type(), dtype)) {
+      CanCopyTypesOnDevice(self.scalar_type(), dtype)) {
     // Match empty_like's dense Preserve case directly. Let empty_like infer
     // the strides of gapped views and validate explicit formats.
     auto converted = memory_format == c10::MemoryFormat::Preserve &&

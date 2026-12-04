@@ -87,6 +87,12 @@ def test_hcu_cat_out_rejects_input_alias():
         (torch.bfloat16, torch.float32),
         (torch.float32, torch.bfloat16),
         (torch.int64, torch.float32),
+        (torch.float16, torch.float64),
+        (torch.bfloat16, torch.float64),
+        (torch.float32, torch.float64),
+        (torch.float64, torch.float16),
+        (torch.float64, torch.bfloat16),
+        (torch.float64, torch.float32),
     ],
 )
 def test_hcu_copy_cast_broadcast_and_stream_order(source_dtype, target_dtype):
@@ -118,6 +124,33 @@ def test_hcu_strided_float64_copy_preserves_bits():
     torch.testing.assert_close(
         storage.cpu().view(torch.int64), expected, rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize(
+    "source_dtype,target_dtype",
+    [(torch.float64, torch.bfloat16), (torch.bfloat16, torch.float64)],
+)
+def test_hcu_fp64_bf16_copy_preserves_strided_storage(source_dtype, target_dtype):
+    cpu = torch.tensor(
+        [1.0 + 2**-40, (1.0 + 2**-8) + 2**-48, -1e-300, 1e300],
+        dtype=torch.float64,
+    ).to(source_dtype)
+    expected = torch.full((2, 8), 3.125, dtype=target_dtype)
+    storage = expected.to("flagos")
+    stream = torch.Stream(device="flagos")
+    with stream:
+        storage[:, ::2].copy_(cpu.to("flagos"))
+    stream.synchronize()
+    expected[:, ::2].copy_(cpu)
+    torch.testing.assert_close(storage.cpu(), expected, rtol=0, atol=0)
+
+
+def test_hcu_fp64_cast_preserves_autograd():
+    source = torch.arange(5, dtype=torch.float32).to("flagos").requires_grad_()
+    converted = source.to(torch.float64)
+    converted.backward(torch.ones(5, dtype=torch.float64).to("flagos"))
+    assert source.grad is not None
+    torch.testing.assert_close(source.grad.cpu(), torch.ones(5), rtol=0, atol=0)
 
 
 def test_hcu_precision_entries_are_installed_without_boxing():
@@ -175,7 +208,7 @@ def test_hcu_reenabled_functional_routes_keep_aten_validation_and_aliasing():
     torch.testing.assert_close(result.cpu(), value.cpu())
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float64])
 @pytest.mark.parametrize(
     "memory_format",
     [torch.preserve_format, torch.contiguous_format, torch.channels_last],

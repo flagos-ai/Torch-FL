@@ -401,6 +401,7 @@ def render(policy):
     source = (
         BANNER
         + '#include "precision_runtime.h"\n'
+        + ('#include "dtype_copy.h"\n' if policy["vendor"] == "hygon" else "")
         + "".join(f"#include <{header}>\n" for header in sorted(headers))
         + "\nnamespace at::native::flagos::vendor {\n"
         + f"std::atomic<int64_t> hits[{len(catalog)}]{{}};\n"
@@ -414,6 +415,7 @@ def render(policy):
         + '  module.def("libraries", &at::native::flagos::vendor::Libraries);\n'
         + (
             "  at::native::flagos::vendor::BindStreamScope(module);\n"
+            '  module.def("register_fp64_copy", &at::native::flagos::vendor::RegisterFp64Copy);\n'
             if policy["vendor"] == "hygon"
             else ""
         )
