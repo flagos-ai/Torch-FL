@@ -425,7 +425,7 @@ def render(policy):
         BANNER
         + '#include "precision_runtime.h"\n'
         + (
-            '#include "dtype_copy.h"\n#include "random_from.h"\n'
+            '#include "dtype_copy.h"\n#include "linalg.h"\n#include "random_from.h"\n'
             if policy["vendor"] == "hygon"
             else ""
         )

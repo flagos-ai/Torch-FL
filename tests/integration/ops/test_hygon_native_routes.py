@@ -123,6 +123,28 @@ def test_hcu_batch_norm_updates_strided_mixed_precision_buffers():
     torch.testing.assert_close(value.cpu(), cpu, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+def test_hcu_solve_ex_broadcasts_matrix_rhs_on_current_stream(dtype):
+    coefficients = torch.tensor([[[5, 2], [1, 4]]], dtype=dtype)
+    rhs = torch.arange(18).reshape(3, 3, 2).mT.to(dtype)
+    if dtype.is_complex:
+        coefficients = coefficients + 1j * coefficients.mT
+        rhs = rhs + 2j * rhs
+    expected, expected_info = torch.linalg.solve_ex(
+        coefficients, rhs, check_errors=True
+    )
+
+    stream = torch.Stream(device="flagos")
+    with stream:
+        actual, info = torch.linalg.solve_ex(
+            coefficients.to("flagos"), rhs.to("flagos"), check_errors=True
+        )
+    stream.synchronize()
+
+    torch.testing.assert_close(actual.cpu(), expected)
+    torch.testing.assert_close(info.cpu(), expected_info)
+
+
 def test_hcu_cat_out_rejects_input_alias():
     value = torch.ones(3, 7, device="flagos")
     with pytest.raises(RuntimeError, match="single memory location|overlap"):
