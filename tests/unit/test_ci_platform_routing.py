@@ -113,7 +113,11 @@ def test_stdlib_vendor_conf_check_has_one_lightweight_owner():
 def test_both_entries_still_require_both_shared_cpu_jobs():
     ci = _workflow("ci.yml")["jobs"]
     entry = _workflow("flagcicd-entry.yml")["jobs"]
-    assert {"agnostic-checks", "codegen-checks"} <= set(ci["ci-complete"]["needs"])
+    shared_checks = {"agnostic-checks", "codegen-checks"}
+    assert shared_checks <= set(ci["ci-complete"]["needs"])
+    assert shared_checks <= set(ci["platform-pipeline"]["needs"])
+    assert shared_checks.isdisjoint(ci["discover-platforms"]["needs"])
+    assert "if" not in ci["platform-pipeline"]
     assert {"agnostic", "codegen"} <= set(entry["complete"]["needs"])
     assert {"agnostic", "codegen"} <= set(entry["platforms"]["needs"])
 
