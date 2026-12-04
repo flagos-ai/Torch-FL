@@ -57,6 +57,7 @@ OPS = {
     "add_.Tensor": "add_inplace",
     "mul.Tensor": "mul",
     "mm": "mm",
+    "addmm": "addmm",
     "bmm": "bmm",
     "cat": "cat",
     "neg": "neg",
@@ -135,6 +136,7 @@ AT_OP = {
     "add_.Tensor": "add_",
     "mul.Tensor": "mul",
     "mm": "mm",
+    "addmm": "addmm",
     "bmm": "bmm",
     "cat": "cat",
     "neg": "neg",
@@ -183,6 +185,7 @@ SUPPORTS = {
     "add_inplace": "KunlunxinSupportsAddDtype",
     "mul": "KunlunxinSupportsMulDtype",
     "mm": "KunlunxinSupportsMatmulDtype",
+    "addmm": "KunlunxinSupportsMatmulDtype",
     "bmm": "KunlunxinSupportsMatmulDtype",
     "cat": "KunlunxinSupportsDtype",
     "neg": "KunlunxinSupportsUnaryDtype",
@@ -437,7 +440,7 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kKunlunxin, {kernel})
 # shapes aten's `mm` guarantees are what make the substitution exact.
 T_MM = """\
 at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& mat2) {{
-#if defined(FLAGOS_KUNLUNXIN_XBLASLT)
+#if defined(FLAGOS_KUNLUNXIN_XBLASLT) && defined(FLAGOS_NATIVE_HOSTS)
   if (auto result = TryXblasLt(self, mat2, {rank}); result.defined()) {{
     return result;
   }}
@@ -470,7 +473,7 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kKunlunxin, {kernel})
 
 T_BMM = """\
 at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& mat2) {{
-#if defined(FLAGOS_KUNLUNXIN_XBLASLT)
+#if defined(FLAGOS_KUNLUNXIN_XBLASLT) && defined(FLAGOS_NATIVE_HOSTS)
   if (auto result = TryXblasLt(self, mat2, {rank}); result.defined()) {{
     return result;
   }}
@@ -493,6 +496,21 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& mat2) {{
   KUNLUNXIN_EXEC(
       bmm, xdnn_pytorch::bmm(context, t_self.get(), t_mat2.get(), t_out.get()));
   return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kKunlunxin, {kernel})
+"""
+
+T_ADDMM = """\
+at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& mat1,
+    const at::Tensor& mat2, const at::Scalar& beta, const at::Scalar& alpha) {{
+#if defined(FLAGOS_KUNLUNXIN_XBLASLT)
+  if (auto result = TryXblasLtAddmm(self, mat1, mat2, beta, alpha); result.defined()) {{
+    return result;
+  }}
+#endif
+  return at::native::call_fallback_fn<&cpu_fallback, at::_ops::{aten_op}>::call(
+      self, mat1, mat2, beta, alpha);
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kKunlunxin, {kernel})
@@ -1314,6 +1332,7 @@ CATEGORIES = {
     "add_inplace": T_ADD_INPLACE,
     "mul": T_MUL,
     "mm": T_MM,
+    "addmm": T_ADDMM,
     "bmm": T_BMM,
     "cat": T_CAT,
     "neg": T_NEG,
@@ -1418,6 +1437,7 @@ FILE_HEADER = """\
 #include <ATen/ops/slice_backward_native.h>
 #include <ATen/ops/_log_softmax_ops.h>
 #include <ATen/ops/add.h>
+#include <ATen/ops/addmm_ops.h>
 #include <ATen/ops/argmax_ops.h>
 #include <ATen/ops/bitwise_and_ops.h>
 #include <ATen/ops/bitwise_not_ops.h>
@@ -1456,6 +1476,7 @@ FILE_HEADER = """\
 #include "../../../fallback.h"
 #include "../../../foreach_utils.h"
 #include "../kunlunxin_common.h"
+#include "../kunlunxin_copy.h"
 #include <xpu/refactor/xpukernel_math.h>
 #if defined(FLAGOS_KUNLUNXIN_XBLASLT)
 #include <xblas_lt_api.h>
@@ -1684,6 +1705,96 @@ struct XblasLtMatrix {
   int64_t columns() const { return value.size(row_major ? -2 : -1); }
 };
 
+xblasLtHandle_t GetXblasLtHandle(int device) {
+  thread_local std::unordered_map<int, std::unique_ptr<XblasLtHandle>> handles;
+  auto& handle = handles[device];
+  if (!handle) handle = std::make_unique<XblasLtHandle>();
+  return handle->value;
+}
+
+bool XblasLtMatmulSupported(xblasStatus_t status) {
+  if (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH) {
+    return false;
+  }
+  CheckXblasLt(status, "xblasLtMatmul");
+  return true;
+}
+
+at::Tensor TryXblasLtAddmm(const at::Tensor& self, const at::Tensor& left,
+    const at::Tensor& right, const at::Scalar& beta, const at::Scalar& alpha) {
+  const auto type = left.scalar_type();
+  if ((type != at::kBFloat16 && !kunlunxin::KunlunxinSupportsMatmulDtype(type)) ||
+      !left.is_privateuseone() || self.device() != left.device() ||
+      right.device() != left.device() || self.scalar_type() != type ||
+      right.scalar_type() != type || left.dim() != 2 || right.dim() != 2 ||
+      !left.numel() || !right.numel() || left.size(1) != right.size(0) ||
+      left.is_neg() || right.is_neg() || self.is_neg() ||
+      alpha.isComplex() || beta.isComplex()) {
+    return {};
+  }
+
+  const auto m = left.size(0);
+  const auto n = right.size(1);
+  const auto bias = self.expand({m, n});
+  const auto alpha_value = alpha.toFloat();
+  const auto beta_value = beta.toFloat();
+  const auto dtype = type == at::kBFloat16 ? CUDA_R_16BF
+      : type == at::kHalf ? CUDA_R_16F : CUDA_R_32F;
+
+  kunlunxin::KunlunxinDeviceGuard guard(left);
+  const auto device = kunlunxin::XdnnDeviceIndex(left);
+  const auto stream = reinterpret_cast<XPUStream>(GetCurrentStreamForDevice(device));
+  if (!stream) return {};
+
+#ifdef FLAGOS_NATIVE_HOSTS
+  const bool needs_wait = stream != kunlunxin::KunlunxinSubmissionStream(device);
+#else
+  // Ordinary wheels share allocator blocks across streams. Keep packed
+  // operands and workspace alive through completion and order legacy XDNN
+  // copies after any work already submitted on the FlagOS stream.
+  const bool needs_wait = true;
+#endif
+  if (needs_wait) {
+    TORCH_CHECK(xpu_wait(stream) == XPU_SUCCESS, "kunlunxin: stream wait failed");
+  }
+
+  const XblasLtMatrix a(left), b(right);
+  auto out = at::empty({m, n}, left.options());
+  // Describe B^T @ A^T with column-major layouts.
+  const XblasLtLayout al(dtype, b.rows(), b.columns(), b.leading(), 1, 0);
+  const XblasLtLayout bl(dtype, a.rows(), a.columns(), a.leading(), 1, 0);
+  const XblasLtLayout ol(dtype, n, m, n, 1, 0);
+  const XblasLtOperation operation(b.operation(), a.operation());
+  // ATen discards the entire bias term at beta=0, including NaN and Inf.
+  auto addend = out;
+  std::optional<XblasLtLayout> broadcast_layout;
+  if (beta_value != 0.0f) {
+    if (bias.stride(0) == 0 && bias.stride(1) == 1) {
+      // A zero leading dimension broadcasts the same bias across all rows.
+      broadcast_layout.emplace(dtype, n, m, 0, 1, 0);
+      addend = bias;
+    } else if (bias.is_contiguous()) {
+      addend = bias;
+    } else {
+      addend = at::empty({m, n}, left.options());
+      if (!kunlunxin::StridedCopy(addend, bias)) return {};
+    }
+  }
+
+  auto workspace = at::empty({out.numel()}, out.options().dtype(at::kFloat));
+  const auto status = xblasLtMatmul(GetXblasLtHandle(device), operation.value, &alpha_value,
+      b.value.const_data_ptr(), al.value, a.value.const_data_ptr(), bl.value, &beta_value,
+      addend.const_data_ptr(), broadcast_layout ? broadcast_layout->value : ol.value,
+      out.mutable_data_ptr(), ol.value, nullptr,
+      workspace.data_ptr(), workspace.nbytes(), reinterpret_cast<cudaStream_t>(stream));
+  if (needs_wait) {
+    TORCH_CHECK(xpu_wait(stream) == XPU_SUCCESS, "kunlunxin: stream wait failed");
+  }
+  if (!XblasLtMatmulSupported(status)) return {};
+  return out;
+}
+
+#if defined(FLAGOS_NATIVE_HOSTS)
 at::Tensor TryXblasLt(const at::Tensor& left, const at::Tensor& right, int rank) {
   if (left.dim() != rank || right.dim() != rank || !left.is_privateuseone() ||
       left.device() != right.device() || left.scalar_type() != at::kBFloat16 ||
@@ -1714,25 +1825,20 @@ at::Tensor TryXblasLt(const at::Tensor& left, const at::Tensor& right, int rank)
       batched ? a.value.stride(0) : 0);
   XblasLtLayout ol(dtype, n, m, n, batches, batched ? out.stride(0) : 0);
   const XblasLtOperation operation(b.operation(), a.operation());
-  thread_local std::unordered_map<int, std::unique_ptr<XblasLtHandle>> handles;
-  auto& handle = handles[device];
-  if (!handle) handle = std::make_unique<XblasLtHandle>();
   auto workspace = batched ? at::Tensor()
       : at::empty({out.numel()}, out.options().dtype(at::kFloat));
   constexpr float alpha = 1.0f;
   constexpr float beta = 0.0f;
-  const auto status = xblasLtMatmul(handle->value, operation.value, &alpha,
+  const auto status = xblasLtMatmul(GetXblasLtHandle(device), operation.value, &alpha,
       b.value.const_data_ptr(), al.value, a.value.const_data_ptr(), bl.value, &beta,
       out.const_data_ptr(), ol.value, out.mutable_data_ptr(), ol.value, nullptr,
       workspace.defined() ? workspace.data_ptr() : nullptr,
       workspace.defined() ? workspace.nbytes() : 0,
       reinterpret_cast<cudaStream_t>(stream));
-  if (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH) {
-    return {};
-  }
-  CheckXblasLt(status, "xblasLtMatmul");
+  if (!XblasLtMatmulSupported(status)) return {};
   return batched ? out.to(at::kBFloat16) : out;
 }
+#endif
 }  // namespace
 #endif
 
