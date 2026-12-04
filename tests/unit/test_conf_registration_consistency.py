@@ -494,7 +494,12 @@ def test_cmake_selects_registration_fragments(tmp_path, platform, overrides, exp
     assert result.returncode == 0, result.stdout + result.stderr
     generated = output.read_text()
     paths = re.findall(r'^#include "aten/(.*)"$', generated, re.M)
-    assert paths == [PLATFORM_REGISTRATION[platform][kind] for kind in expected]
+    expected_paths = [
+        path
+        for kind in expected
+        for path in PLATFORM_REGISTRATION[platform][kind].split(";")
+    ]
+    assert paths == expected_paths
     assert ("#define FLAGOS_REGISTER_TILEOPS" in generated) == ("tileops" in expected)
     for view in ("view_as_real", "view_as_complex"):
         selected_claims = sum(
