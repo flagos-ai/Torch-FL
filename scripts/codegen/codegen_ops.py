@@ -2102,6 +2102,13 @@ FLAGGEMS_OUT_ADAPTERS = {
     "mean.out": "mean.dim",
     "cat.out": "cat",
 }
+# These functional hosts pass the Hygon Native Host reference suite. The
+# ordinary registration table still excludes the corresponding out schemas.
+HYGON_NATIVE_OUT_ADAPTERS = {
+    "erfc.out": "erfc",
+    "maximum.out": "maximum",
+    "minimum.out": "minimum",
+}
 # The pinned Hygon wheel exposes the sampling kernel beneath this factory.
 FLAGGEMS_FACTORY_ADAPTERS = {"randn.generator"}
 
@@ -2345,10 +2352,13 @@ def gen_flaggems_out_adapters(funcs):
         "#include <ATen/MemoryOverlap.h>",
         "#include <ATen/native/CPUFallback.h>",
         "#include <ATen/native/Resize.h>",
+        "#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)",
+        "#include <c10/core/DefaultDtype.h>",
+        "#endif",
         '#include "../fallback.h"',
         "namespace at::native::flagos {",
     ]
-    for op, functional in FLAGGEMS_OUT_ADAPTERS.items():
+    for op, functional in (FLAGGEMS_OUT_ADAPTERS | HYGON_NATIVE_OUT_ADAPTERS).items():
         out_func, source_func = funcs[op], funcs[functional]
         _, result_type, args = signature(out_func)
         _, source_result, source_args = signature(source_func)
@@ -2362,7 +2372,29 @@ def gen_flaggems_out_adapters(funcs):
         fn_type, dispatcher = schema_to_cpp_name(op)
         _, source_dispatcher = schema_to_cpp_name(functional)
         kernel = fn_type[:-2] + "Adapter"
-        if op != "add.out":
+        published_host = op in HYGON_NATIVE_OUT_ADAPTERS
+        promotion = op == "erfc.out"
+        call_args = ", ".join(n for _, n in non_out)
+        call = f"{source_dispatcher}({call_args})"
+        if published_host:
+            host = f"flag_gems.{functional}"
+            host_args = [
+                (t, "input" if promotion and n == "self" else n, None)
+                for t, n in non_out
+            ]
+            values = ", ".join(arg for _, arg, _ in host_args)
+            declaration, call = wrap_native_source_call(
+                op,
+                host,
+                fn_type + "Source",
+                f'CallPythonOp_Generic("{host}", {{{values}}})',
+                host_args,
+            )
+            lines += [
+                "#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)",
+                declaration.rstrip(),
+            ]
+        elif op != "add.out":
             lines.append("#if defined(USE_DCU)")
         lines += [
             f"{result_type} {kernel}({args_decl(args)}) {{",
@@ -2375,16 +2407,19 @@ def gen_flaggems_out_adapters(funcs):
                 )
             elif "Tensor" in kind:
                 lines.append(f"  at::assert_no_partial_overlap({out_name}, {name});")
-        call_args = ", ".join(n for _, n in non_out)
         if op == "mean.out":
             lines.append(
                 f'  TORCH_CHECK(!dtype.has_value() || *dtype == {out_name}.scalar_type(), "mean(): dtype must match the output tensor");'
             )
-            call_args = call_args.replace(
-                "dtype", f"dtype.value_or({out_name}.scalar_type())"
-            )
+            call = call.replace("dtype", f"dtype.value_or({out_name}.scalar_type())")
+        if promotion:
+            lines += [
+                '  TORCH_CHECK(!self.is_complex(), "erfc(): complex input is not supported");',
+                "  const auto input = c10::isIntegralType(self.scalar_type(), true)",
+                "      ? self.to(c10::get_default_dtype_as_scalartype()) : self;",
+            ]
         lines += [
-            f"  auto result = {source_dispatcher}({call_args});",
+            f"  auto result = {call};",
             f'  TORCH_CHECK(result.device() == {out_name}.device(), "out adapter device mismatch");',
             f'  TORCH_CHECK(c10::canCast(result.scalar_type(), {out_name}.scalar_type()), "result type cannot be cast to output type");',
             f"  at::native::resize_output({out_name}, result.sizes());",

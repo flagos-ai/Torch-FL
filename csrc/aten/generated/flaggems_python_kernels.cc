@@ -6001,6 +6001,9 @@ REGISTER_IMPL_TO_DISPATCHER(ZerosLikeFn, zeros_like_dispatcher, Backend::kFlagGe
 #include <ATen/MemoryOverlap.h>
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/Resize.h>
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+#include <c10/core/DefaultDtype.h>
+#endif
 #include "../fallback.h"
 namespace at::native::flagos {
 at::Tensor & AddOutAdapter(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha, at::Tensor & out) {
@@ -6069,6 +6072,53 @@ at::Tensor & CatOutAdapter(const at::ITensorListRef & tensors, int64_t dim, at::
   return out;
 }
 REGISTER_IMPL_TO_DISPATCHER(CatOutFn, cat_out_dispatcher, Backend::kFlagGems, CatOutAdapter)
+#endif
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+static TypedSourceSlot ErfcOutFnSource("aten::erfc.out", "flag_gems.erfc", "9b104743a2cbb6be641b7c6b78e4b1271a8e2b4391648ebe7c64b850c36749cb", "{\"abi\": \"9b104743a2cbb6be641b7c6b78e4b1271a8e2b4391648ebe7c64b850c36749cb\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.erfc\", \"op\": \"aten::erfc.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
+at::Tensor & ErfcOutAdapter(const at::Tensor & self, at::Tensor & out) {
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  TORCH_CHECK(!self.is_complex(), "erfc(): complex input is not supported");
+  const auto input = c10::isIntegralType(self.scalar_type(), true)
+      ? self.to(c10::get_default_dtype_as_scalartype()) : self;
+  auto result = ErfcOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.erfc", {input}); }, static_cast<const at::Tensor&>(input));
+  TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(ErfcOutFn, erfc_out_dispatcher, Backend::kFlagGems, ErfcOutAdapter)
+#endif
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+static TypedSourceSlot MaximumOutFnSource("aten::maximum.out", "flag_gems.maximum", "41ef1c4879a86d66290223ac26360a4759c0e599545f746a57ae0f68930534bb", "{\"abi\": \"41ef1c4879a86d66290223ac26360a4759c0e599545f746a57ae0f68930534bb\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.maximum\", \"op\": \"aten::maximum.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
+at::Tensor & MaximumOutAdapter(const at::Tensor & self, const at::Tensor & other, at::Tensor & out) {
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  auto result = MaximumOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.maximum", {self, other}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other));
+  TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(MaximumOutFn, maximum_out_dispatcher, Backend::kFlagGems, MaximumOutAdapter)
+#endif
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+static TypedSourceSlot MinimumOutFnSource("aten::minimum.out", "flag_gems.minimum", "e853ae298041a0fb75796fcf28d779b616bb4940e25f43f25ecb0f24235fd9a6", "{\"abi\": \"e853ae298041a0fb75796fcf28d779b616bb4940e25f43f25ecb0f24235fd9a6\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.minimum\", \"op\": \"aten::minimum.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
+at::Tensor & MinimumOutAdapter(const at::Tensor & self, const at::Tensor & other, at::Tensor & out) {
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  auto result = MinimumOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.minimum", {self, other}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other));
+  TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(MinimumOutFn, minimum_out_dispatcher, Backend::kFlagGems, MinimumOutAdapter)
 #endif
 } // namespace at::native::flagos
 #endif

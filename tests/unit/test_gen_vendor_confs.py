@@ -584,10 +584,18 @@ def test_every_platform_covers_the_same_op_set():
     }
 
 
-def test_hygon_relu_routes_are_staged_with_native_hosts():
+def test_hygon_reference_routes_are_staged_with_native_hosts():
     ordinary = g.build_all(CONF_DIR)["hygon"][1]
     native = g.native_host_routes("hygon", ordinary)
-    for op in ("relu", "relu_"):
+    for op in (
+        "div.out",
+        "erfc.out",
+        "maximum.out",
+        "minimum.out",
+        "relu",
+        "relu_",
+        "sign.out",
+    ):
         assert ordinary[op] == "none"
         assert native[op] == "flaggems"
 

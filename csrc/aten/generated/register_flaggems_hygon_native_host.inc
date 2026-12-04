@@ -4,5 +4,10 @@
 // Additional claims for the hygon native-host routes.
 // Included only with FLAGOS_NATIVE_HOSTS; ordinary claims remain separate.
 
+  m.impl("div.out", WrapperDivOut);
+  m.impl("erfc.out", WrapperErfcOut);
+  m.impl("maximum.out", WrapperMaximumOut);
+  m.impl("minimum.out", WrapperMinimumOut);
   m.impl("relu", WrapperRelu);
   m.impl("relu_", WrapperReluInplace);
+  m.impl("sign.out", WrapperSignOut);
