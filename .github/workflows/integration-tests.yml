@@ -357,18 +357,6 @@ jobs:
             ${{ env.FLAGCICD_REPORT_DIR }}/
           if-no-files-found: ${{ steps.merge-report.outcome == 'success' && 'error' || 'warn' }}
 
-      - name: Retry pytest report upload
-        if: ${{ !cancelled() && steps.retain-pytest-reports.outcome == 'failure' }}
-        uses: actions/upload-artifact@v4
-        timeout-minutes: 5
-        with:
-          name: pytest-${{ inputs.platform }}-${{ github.run_attempt }}
-          path: |
-            pytest-${{ inputs.platform }}.json
-            ${{ env.FLAGCICD_REPORT_DIR }}/
-          overwrite: true
-          if-no-files-found: ${{ steps.merge-report.outcome == 'success' && 'error' || 'warn' }}
-
       - name: Merge Python line coverage
         id: merge-coverage
         if: ${{ !cancelled() && steps.coverage-setup.outcome == 'success' && steps.integration-tests.outcome != 'skipped' }}
@@ -400,8 +388,10 @@ jobs:
           if-no-files-found: warn
 
       - name: Retain native-host build and conformance evidence
+        id: retain-native-host-evidence
         if: ${{ !cancelled() && steps.integration-tests.outcome != 'skipped' && contains(fromJSON(needs.configuration.outputs.integration_tests).*.group_id, 'native_host_build') }}
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: native-host-${{ inputs.platform }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/torch-fl-native-host-evidence/
@@ -459,6 +449,29 @@ jobs:
           file_type: coverage
           job_name: coverage-${{ inputs.platform }}
           fail_on_error: 'false'
+
+      # Finish report work before retrying the required GitHub artifact uploads.
+      - name: Retry pytest report upload
+        if: ${{ !cancelled() && steps.retain-pytest-reports.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 5
+        with:
+          name: pytest-${{ inputs.platform }}-${{ github.run_attempt }}
+          path: |
+            pytest-${{ inputs.platform }}.json
+            ${{ env.FLAGCICD_REPORT_DIR }}/
+          overwrite: true
+          if-no-files-found: ${{ steps.merge-report.outcome == 'success' && 'error' || 'warn' }}
+
+      - name: Retry Native Host evidence upload
+        if: ${{ !cancelled() && steps.retain-native-host-evidence.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 5
+        with:
+          name: native-host-${{ inputs.platform }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/torch-fl-native-host-evidence/
+          overwrite: true
+          if-no-files-found: ${{ steps.integration-tests.outcome == 'success' && 'error' || 'warn' }}
 
       - name: Record execution outcomes
         id: execution

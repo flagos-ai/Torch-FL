@@ -67,6 +67,9 @@ container_options: >-
   --device=/dev/iluvatar15
 
 timeout_minutes: 60
+# The current image replaces its pinned FlagTree wheel during setup. Leave
+# time for required reports after a slow download and a successful test run.
+integration_timeout_minutes: 75
 wheel_artifact_name: wheel-iluvatar
 
 environment_check:
