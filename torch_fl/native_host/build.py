@@ -775,11 +775,12 @@ def collect_modules(functions):
 def stage_rank_modules(provider, namespace, package, family):
     """Stage the published rank-specialized generators before host compilation."""
     modules, ranks = {}, {}
+    sample_index = {"pad": 0, "index_copy": 2, "scatter_add": 1}[family]
     for rank in range(1, 9):
         stem = f"_flaggems_{family}_rank_{rank}"
         path = package / f"{stem}.py"
         sample = types.SimpleNamespace(shape=(1,) * rank)
-        inputs = (sample,) if family == "pad" else (None, None, sample)
+        inputs = (None,) * sample_index + (sample,)
         wrappers = (f"_{family}_wrapper",)
         if family == "pad":
             wrappers += ("_pad_wrapper_out",)
@@ -1016,10 +1017,15 @@ def main():
             + list(alternatives.values())
             + compatibility_functions
         )
-        for family, name, key in (
+        rank_providers = [
             ("pad", "flag_gems.ops.pad", "padding_ranks"),
             ("index_copy", "flag_gems.ops.index_copy_", "index_copy_ranks"),
-        ):
+        ]
+        if vendor == "hygon":
+            rank_providers.append(
+                ("scatter_add", "flag_gems.ops.scatter_add", "scatter_add_ranks")
+            )
+        for family, name, key in rank_providers:
             if name in modules:
                 generated, manifest[key] = stage_rank_modules(
                     modules[name], namespace, package, family

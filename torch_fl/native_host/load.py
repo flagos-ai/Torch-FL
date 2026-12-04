@@ -374,6 +374,7 @@ class Hosts:
         self.provenance = []
         self.padding_ranks = self.manifest.get("padding_ranks", {})
         self.index_copy_ranks = self.manifest.get("index_copy_ranks", {})
+        self.scatter_add_ranks = self.manifest.get("scatter_add_ranks", {})
         self.generated_kernel_sources = {
             (self.path / f"_flaggems_{family}_rank_{int(rank)}.py").resolve(): (
                 name,
@@ -386,6 +387,11 @@ class Hosts:
                     self.index_copy_ranks,
                     "flag_gems.ops.index_copy_.generate_code",
                 ),
+                (
+                    "scatter_add",
+                    self.scatter_add_ranks,
+                    "flag_gems.ops.scatter_add.generate_code",
+                ),
             )
             for rank, name in ranks.items()
         }
@@ -395,11 +401,9 @@ class Hosts:
         _launcher.configure_runtime(
             str(Path(torch_fl.__file__).parent / "lib/libflagos.so")
         )
+        staged_ranks = {name for name, _ in self.generated_kernel_sources.values()}
         for name, record in self.manifest["modules"].items():
-            if (
-                name in self.padding_ranks.values()
-                or name in self.index_copy_ranks.values()
-            ):
+            if name in staged_ranks:
                 source = (self.path / (name.rsplit(".", 1)[1] + ".py")).resolve()
                 if (
                     self.generated_kernel_sources.get(source, (None, None))[0] != name
@@ -560,6 +564,15 @@ class Hosts:
                     found.overloads = {
                         int(rank): self.modules[name]._index_copy_wrapper
                         for rank, name in self.index_copy_ranks.items()
+                    }
+                elif (
+                    self.scatter_add_ranks
+                    and kind
+                    is self.originals["flag_gems.ops.scatter_add"].ScatterFunction
+                ):
+                    found.overloads = {
+                        rank: self.modules[name]._scatter_add_wrapper
+                        for rank, name in self.scatter_add_ranks.items()
                     }
             else:
                 return value
