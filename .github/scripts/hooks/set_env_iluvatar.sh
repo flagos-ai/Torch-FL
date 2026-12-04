@@ -72,5 +72,7 @@ export_ci_env PATH VIRTUAL_ENV PYTHONPATH PYTHONNOUSERSITE COREX_PATH \
   FLAGTREE_VERSION FLAGGEMS_VERSION PIP_CONSTRAINT FLAGOS_SDK_VERSION FLAGOS_VENDOR_TORCH_VERSION \
   FLAGOS_VENDOR_TORCH_LIB TORCH_DEVICE_BACKEND_AUTOLOAD CPATH LIBRARY_PATH LD_LIBRARY_PATH
 
-# Build against the active CPU torch headers, CMake config and C++ ABI.
-build_flagos_inplace
+# The default Native Host wheel builds its core against the configured CPU torch.
+if [[ "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" != 1 ]]; then
+  build_flagos_inplace
+fi

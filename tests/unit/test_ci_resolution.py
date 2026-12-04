@@ -28,6 +28,34 @@ RUN = WORKFLOW["jobs"]["resolve-checkout"]["steps"][0]["run"]
 SHA = "a" * 40
 
 
+def test_iluvatar_cpu_prebuild_is_optional_and_defers_drafts():
+    jobs = WORKFLOW["jobs"]
+    producer = jobs["iluvatar-native-host-cache"]
+    assert producer["needs"] == "resolve-checkout"
+    assert "github.event.pull_request.draft == false" in producer["if"]
+    assert "needs.resolve-checkout.outputs.ref == github.sha" in producer["if"]
+    for downstream in ("discover-platforms", "platform-pipeline", "ci-complete"):
+        assert "iluvatar-native-host-cache" not in jobs[downstream]["needs"]
+    integration = yaml.safe_load(
+        (ROOT / ".github/workflows/integration-tests.yml").read_text()
+    )
+    steps = {
+        step["id"]: step
+        for step in integration["jobs"]["integration-tests"]["steps"]
+        if "id" in step
+    }
+    lookup = steps["iluvatar-cache"]
+    assert "timeout 8s" in lookup["run"] and lookup["continue-on-error"]
+    assert "(inputs.checkout_ref || github.sha) == github.sha" in lookup["if"]
+    download = steps["iluvatar-cache-download"]
+    assert download["continue-on-error"] and download["timeout-minutes"] == 2
+    assert download["with"]["merge-multiple"] is True
+    assert (
+        "iluvatar-cache-download.outcome == 'success'"
+        in steps["build"]["env"]["TORCH_FL_NATIVE_HOST_CACHE_DIR"]
+    )
+
+
 def _resolve(tmp_path, number="", pr=None, base_sha="", main_sha=None):
     binary = tmp_path / "bin"
     binary.mkdir()

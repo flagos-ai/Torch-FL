@@ -14,7 +14,12 @@ ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / ".github/scripts/lib/iluvatar_packages.sh"
 
 
-def test_hook_clears_legacy_vendor_core_for_build_and_later_steps(tmp_path):
+@pytest.mark.parametrize(
+    ("stage", "default"), [("build", False), ("integration", True)]
+)
+def test_hook_clears_legacy_vendor_core_for_build_and_later_steps(
+    tmp_path, stage, default
+):
     """Reuse the published image without carrying its vendor-core default."""
     image = tmp_path / "image"
     venv = image / "torch-fl-iluvatar-venv"
@@ -24,6 +29,9 @@ def test_hook_clears_legacy_vendor_core_for_build_and_later_steps(tmp_path):
     python.chmod(0o755)
     (image / "torch-fl-ci").mkdir()
     (image / "torch-fl-ci/verify.py").touch()
+    driver = venv / "bin/ixsmi"
+    driver.write_text("#!/bin/bash\nexit 0\n")
+    driver.chmod(0o755)
     repo = tmp_path / "repo"
     helpers = repo / ".github/scripts/lib"
     helpers.mkdir(parents=True)
@@ -52,7 +60,8 @@ source "$2"
         env=dict(
             os.environ,
             REPO_ROOT=str(repo),
-            CI_STAGE="build",
+            CI_STAGE=stage,
+            FLAGCICD_NATIVE_HOST_DEFAULT=str(int(default)),
             GITHUB_ENV=str(github_env),
             GITHUB_PATH="",
             FLAGOS_VENDOR_TORCH_LIB="/legacy/vendor/torch/lib",
@@ -70,7 +79,7 @@ source "$2"
         text=True,
     )
     assert done.returncode == 0, done.stderr
-    assert "CPU-core-build" in done.stdout
+    assert ("CPU-core-build" in done.stdout) == (not default)
     rows = github_env.read_text().splitlines()
     assert "FLAGOS_VENDOR_TORCH_LIB=" in rows
     assert "FLAGOS_VENDOR_TORCH_VERSION=" in rows

@@ -38,6 +38,7 @@ integration_environment:
   CUDA_VISIBLE_DEVICES: "8,9"
   COREX_VISIBLE_DEVICES: all
   TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+  FLAGCICD_NATIVE_HOST_DEFAULT: "1"
 
 # /dev/itrctl is required by cuInit in addition to the compute nodes. Omitting
 # it returns error 1001 even with all 16 compute nodes mapped. No privileged

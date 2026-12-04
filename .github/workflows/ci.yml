@@ -143,6 +143,18 @@ jobs:
       checkout_repository: ${{ needs.resolve-checkout.outputs.repository }}
       checkout_ref: ${{ needs.resolve-checkout.outputs.ref }}
 
+  # Start CPU compilation as soon as the revision is known. The hardware
+  # matrix and its required check can proceed without the optional snapshot.
+  iluvatar-native-host-cache:
+    needs: resolve-checkout
+    if: >-
+      ${{ github.run_attempt == 1 &&
+          (github.event_name == 'push' && github.ref == 'refs/heads/main' ||
+           github.event_name == 'pull_request' && github.event.pull_request.draft == false) &&
+          needs.resolve-checkout.outputs.repository == github.repository &&
+          needs.resolve-checkout.outputs.ref == github.sha }}
+    uses: ./.github/workflows/prepare-iluvatar-native-host-cache.yml
+
   # The controller is pinned to the base revision. Submitted source and its
   # registry are checked as data. The first commit introducing this gate has no
   # reusable workflow in its base, so every follow-up run verifies that commit.
@@ -215,6 +227,8 @@ jobs:
   platform-pipeline:
     name: Platform pipeline (${{ matrix.platform }})
     needs: [resolve-checkout, discover-platforms]
+    # Check admission before expanding the matrix and requesting any runners.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     strategy:
       fail-fast: false
       matrix:
@@ -232,9 +246,17 @@ jobs:
 
   # Single required-check gate for branch protection.
   ci-complete:
-    name: ${{ github.event_name == 'pull_request' && 'PR hardware parity' || 'CI complete' }}
-    # A PR still needs a failing verdict when a required lane is cancelled.
-    if: always() && (github.event_name == 'pull_request' || !cancelled())
+    # GitHub treats skipped jobs as satisfying required contexts. Give the
+    # deferred check its own name so the required context stays pending.
+    name: >-
+      ${{ github.event_name != 'pull_request' && 'CI complete' ||
+          github.event.pull_request.draft == true && 'Draft hardware deferred' ||
+          'PR hardware parity' }}
+    # A ready PR still needs a failing verdict when a required lane is cancelled.
+    if: >-
+      ${{ always() &&
+          (github.event_name == 'pull_request' && github.event.pull_request.draft != true ||
+           github.event_name != 'pull_request' && !cancelled()) }}
     outputs:
       base_sha: ${{ needs.resolve-checkout.outputs.base_ref }}
     needs:

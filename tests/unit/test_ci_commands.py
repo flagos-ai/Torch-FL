@@ -39,6 +39,7 @@ API = _load("github_api")
 _load("generate_matrix")
 SLASH = _load("slash_command")
 FLAKY = _load("flaky_retry")
+ILUVATAR_CACHE = _load("find_iluvatar_native_host_cache")
 PLATFORMS = [
     "ascend",
     "cuda",
@@ -430,3 +431,80 @@ def test_github_write_payload_is_passed_on_stdin_without_a_shell(monkeypatch):
     ]
     assert json.loads(captured["input"])["body"] == "$(not executed)\n`also literal`"
     assert not captured.get("shell")
+
+
+@pytest.mark.parametrize("invalid_pr_artifact", [None, "name", "sha", "run", "digest"])
+def test_iluvatar_cache_prefers_the_exact_pr_revision(invalid_pr_artifact):
+    merge_sha, main_sha = "b" * 40, "c" * 40
+    name = ILUVATAR_CACHE.CACHE_NAME
+    repository_id = 101
+    pr_artifact = {
+        "id": 80,
+        "name": f"{name}-{merge_sha}",
+        "expired": False,
+        "digest": "sha256:" + "e" * 64,
+        "workflow_run": {"repository_id": repository_id, "id": 30, "head_sha": SHA},
+    }
+    if invalid_pr_artifact == "name":
+        pr_artifact["name"] = f"{name}-{SHA}"
+    elif invalid_pr_artifact == "sha":
+        pr_artifact["workflow_run"]["head_sha"] = merge_sha
+    elif invalid_pr_artifact == "run":
+        pr_artifact["workflow_run"]["id"] = 31
+    elif invalid_pr_artifact == "digest":
+        pr_artifact["digest"] = None
+
+    main_run = {
+        "repository_id": repository_id,
+        "head_repository_id": repository_id,
+        "head_branch": "main",
+        "head_sha": main_sha,
+        "id": 20,
+    }
+    main_artifact = {
+        "id": 70,
+        "name": name,
+        "expired": False,
+        "digest": "sha256:" + "f" * 64,
+        "workflow_run": main_run,
+    }
+    other_events = [
+        {**main_artifact, "id": 95, "workflow_run": {**main_run, "id": 21}},
+        {**main_artifact, "id": 96, "workflow_run": {**main_run, "head_sha": SHA}},
+        {
+            **main_artifact,
+            "id": 97,
+            "workflow_run": {**main_run, "head_repository_id": 9},
+        },
+        {**main_artifact, "id": 98, "expired": True},
+    ]
+    main_ci = {
+        "event": "push",
+        "head_branch": "main",
+        "path": ".github/workflows/ci.yml",
+        "repository": {"id": repository_id},
+        "head_repository": {"id": repository_id},
+        "id": 20,
+        "head_sha": main_sha,
+    }
+    calls = []
+
+    def api(path):
+        calls.append(path)
+        if path.startswith("actions/runs/30/artifacts?"):
+            assert f"name={name}-{merge_sha}" in path
+            return {"artifacts": [pr_artifact]}
+        if path.startswith("actions/artifacts?"):
+            return {"artifacts": [*other_events, main_artifact]}
+        assert path.startswith("actions/workflows/ci.yml/runs?")
+        return {"workflow_runs": [main_ci, {**main_ci, "id": 21, "event": "schedule"}]}
+
+    match = ILUVATAR_CACHE.find_snapshot(
+        api, repository_id, 30, merge_sha=merge_sha, head_sha=SHA
+    )
+    if invalid_pr_artifact is None:
+        assert match == (80, 30, "pr-cpu")
+        assert len(calls) == 1
+    else:
+        assert match == (70, 20, "main-cpu")
+        assert len(calls) == 3
