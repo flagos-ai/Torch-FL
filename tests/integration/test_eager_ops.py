@@ -70,6 +70,24 @@ def assert_exact(actual, expected):
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(
+    torch_fl._platform.build_info().vendor != "kunlunxin",
+    reason="Checks the Kunlunxin native INT32 equality route",
+)
+def test_int32_equality_preserves_large_values():
+    assert routed_backend_or_none("eq.Tensor", dtype="Int") == "kunlunxin"
+    left = torch.tensor(
+        [2**24, 2**24 + 1, -(2**24), -(2**24 + 1), 7, 0, -1, 9], dtype=torch.int32
+    )
+    right = torch.tensor(
+        [2**24 + 1, 2**24 + 1, -(2**24 + 1), -(2**24 + 1), 7, 0, 1, 8],
+        dtype=torch.int32,
+    )
+    host_left = torch.stack((torch.zeros_like(left), left), dim=-1).repeat(2, 1, 1)
+    actual = torch.eq(host_left.to(DEVICE)[:, :, 1], right.to(DEVICE))
+    assert_exact(actual, torch.eq(host_left[:, :, 1], right))
+
+
 @pytest.mark.parametrize("scale", [128**-0.5, -0.18731])
 def test_bf16_multiply_with_python_scalar(require_ops, scale, round_bf16_intermediates):
     require_ops("BFloat16", "mul.Tensor")

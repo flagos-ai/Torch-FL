@@ -2463,10 +2463,16 @@ NATIVE_TRITON_GAPS = {
 NATIVE_KERNEL_PREFERRED = {"iluvatar", "cambricon", "kunlunxin"}
 
 # FlagTree's XPU comparison lowering rejects int64 tensor comparisons.
-# Other input dtypes keep the measured FlagGems routes.
-KUNLUNXIN_LONG_COMPARISONS = frozenset({"eq.Tensor", "le.Tensor", "ne.Tensor"})
 KUNLUNXIN_DTYPE_ROUTES = {
-    **{op: "Long:kunlunxin" for op in KUNLUNXIN_LONG_COMPARISONS},
+    # The pinned FlagGems equality kernel compares through FP32 and treats
+    # paired NaNs as equal. Keep the existing Long priority and the FlagGems
+    # route for FP64 and complex before matching either operand's dtype.
+    "eq.Tensor": (
+        "Long:kunlunxin; Double,ComplexHalf,ComplexFloat,ComplexDouble:flaggems; "
+        "Half,BFloat16,Float,Int:kunlunxin"
+    ),
+    "le.Tensor": "Long:kunlunxin",
+    "ne.Tensor": "Long:kunlunxin",
     "add_.Tensor": "BFloat16:kunlunxin",
     "embedding_dense_backward": "BFloat16:kunlunxin",
     "cumsum": "Bool,Long:kunlunxin",
