@@ -52,6 +52,7 @@
 #if defined(FLAGOS_ACCEL_CUDA)
 #include <ATen/native/UpSample.h>
 #else
+#include <ATen/native/DistributionTemplates.h>
 #include <ATen/ops/view_as_complex_native.h>
 #include <ATen/ops/view_as_real_native.h>
 #endif
@@ -362,6 +363,36 @@ void WrapperRecordStream(at::Tensor& self, at::Stream s) {
 at::Tensor ComplexComponents(const at::Tensor& self) {
   return at::native::view_as_real(self.resolve_conj().resolve_neg());
 }
+
+at::Tensor& HygonRandom(at::Tensor& self, std::optional<at::Generator> generator) {
+  return self.random_(0, std::nullopt, generator);
+}
+
+at::Tensor& HygonRandomTo(at::Tensor& self, int64_t to,
+                          std::optional<at::Generator> generator) {
+  return self.random_(0, to, generator);
+}
+
+template <typename Generator>
+struct HygonNormalDraw {
+  void operator()(at::Tensor& out, double mean, double stddev,
+                  const std::optional<Generator>& generator) const {
+    out.normal_(mean, stddev, generator);
+  }
+};
+
+at::Tensor HygonNormalTensorFloat(const at::Tensor& mean, double stddev,
+                                  std::optional<at::Generator> generator) {
+  return at::native::templates::normal_impl<HygonNormalDraw, at::Generator>(
+      mean, stddev, generator);
+}
+
+at::Tensor HygonNormalTensorTensor(const at::Tensor& mean,
+                                   const at::Tensor& stddev,
+                                   std::optional<at::Generator> generator) {
+  return at::native::templates::normal_impl<HygonNormalDraw, at::Generator>(
+      mean, stddev, generator);
+}
 #endif
 
 bool WrapperEqual(const at::Tensor& self, const at::Tensor& other) {
@@ -432,14 +463,20 @@ at::Tensor& DeviceProdDimOut(const at::Tensor& self, int64_t dim, bool keepdim,
 #endif
 
 at::Tensor NormalizeDeviceIndex(const at::Tensor& index, int64_t extent,
-                                bool allow_negative) {
+                                bool allow_negative, int64_t message_dim = -1) {
   auto positions = index.to(at::kLong).contiguous();
   if (!positions.numel()) return positions;
   const auto [minimum, maximum] = at::aminmax(positions);
-  auto lower = minimum.item<int64_t>();
-  TORCH_CHECK_INDEX(lower >= (allow_negative ? -extent : 0) &&
-                    maximum.item<int64_t>() < extent,
-                    "index out of range for dimension of size ", extent);
+  const auto lower = minimum.item<int64_t>();
+  const auto upper = maximum.item<int64_t>();
+  if (lower < (allow_negative ? -extent : 0) || upper >= extent) {
+    if (message_dim >= 0) {
+      TORCH_CHECK_INDEX(
+          false, at::native::flagos::IndexBoundsMessage(
+                     upper >= extent ? upper : lower, message_dim, extent));
+    }
+    TORCH_CHECK_INDEX(false, "index out of range for dimension of size ", extent);
+  }
   return lower < 0
       ? at::where(positions.lt(0), positions.add(extent), positions)
       : positions;
@@ -525,7 +562,13 @@ IndexedAxes PrepareDeviceIndices(
   at::Tensor linear;
   while (end < input.dim() && indices[end].defined()) {
     auto extent = input.size(end);
-    auto current = NormalizeDeviceIndex(indices[end], extent, true);
+#if defined(FLAGOS_ACCEL_DCU)
+    // ATen counts the advanced axes when reporting an index value error.
+    const auto message_dim = end - before;
+#else
+    const int64_t message_dim = -1;
+#endif
+    auto current = NormalizeDeviceIndex(indices[end], extent, true, message_dim);
     linear = linear.defined() ? linear.mul(extent).add(current) : current;
     ++end;
   }
@@ -1206,6 +1249,12 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("_upsample_nearest_exact2d.out", DeviceUpsampleNearestExact2dOut);
   m.impl("index_copy.out", DeviceIndexCopyOut);
   m.impl("prod.int_out", DeviceProdDimOut);
+#endif
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+  m.impl("random_", HygonRandom);
+  m.impl("random_.to", HygonRandomTo);
+  m.impl("normal.Tensor_float", HygonNormalTensorFloat);
+  m.impl("normal.Tensor_Tensor", HygonNormalTensorTensor);
 #endif
 
 #if defined(USE_TSINGMICRO)

@@ -187,6 +187,8 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # left this count at the pre-reroute 452. The hygon lane reported the two it
     # had gained as `assert 454 == 452`.
     "dcu": 467,
+    # The staged Hygon Native Host wheel has 476 FlagGems base routes.
+    "dcu_native_host": 474,
     # Isolated full-model precision checks restore SiLU to FlagGems.
     "gcu": 253,
     # The iluvatar lane's landing: the conf routes 583 ops to FlagGems, thirteen
@@ -239,6 +241,7 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
 EXPECTED_SDPA_ROUTE: dict[str, str | None] = {
     "ascend": "none",
     "dcu": "flaggems",
+    "dcu_native_host": "flaggems",
     "gcu": "none",
     # The Iluvatar route calls CoreX's fused kernel for the shapes and dtypes
     # admitted by backends/iluvatar/fused_attention.h.
