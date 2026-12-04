@@ -75,7 +75,13 @@ if [[ "${FLAGCICD_HYGON_OVERLAP_NATIVE_HOST:-0}" == 1 && "${1:-}" == --test-inst
   export FLAGOS_BUILD_JOBS="${FLAGOS_BUILD_JOBS:-${MAX_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-8}}}"
 fi
 PIP_RETRY_PYTHON="$(command -v python)" pip_retry "${cython_args[@]}" 'Cython==3.2.4'
-python setup.py bdist_wheel --dist-dir "$evidence" 2>&1 | tee "$evidence/build.log"
+if [[ "${1:-}" == --test-install && "${TORCH_FL_CI_NATIVE_HOST_CACHE:-0}" == 1 &&
+      ( "$FLAGOS_ACCELERATOR" == hygon || "$FLAGOS_ACCELERATOR" == dcu ) ]]; then
+  python "$GITHUB_WORKSPACE/.github/scripts/hygon_native_host_cache.py" "$evidence" \
+    2>&1 | tee "$evidence/build.log"
+else
+  python setup.py bdist_wheel --dist-dir "$evidence" 2>&1 | tee "$evidence/build.log"
+fi
 python "$preflight" --wheel "$evidence"/*.whl \
   --platform "$FLAGOS_ACCELERATOR" --check-build-env --check-native-host-backend \
   | tee "$evidence/preflight.log"

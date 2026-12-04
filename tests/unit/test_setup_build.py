@@ -393,6 +393,12 @@ def test_native_host_build_uses_staged_package(
     namespace, kwargs = _load_setup(monkeypatch)
     globals_ = namespace["BuildExtWithCmake"]._build_native_hosts.__globals__
     monkeypatch.setitem(globals_, "FLAGOS_ACCELERATOR", vendor)
+    if vendor == "hygon":
+        monkeypatch.setenv("_TORCH_FL_NATIVE_HOST_CCACHE", "/compiler tools/ccache")
+        monkeypatch.setenv("CC", "gcc -pthread")
+        monkeypatch.setenv("CXX", "g++")
+        monkeypatch.setenv("CFLAGS", "-g")
+        monkeypatch.setenv("CXXFLAGS", "-O2")
     native_precision = vendor in {"nvidia", "hygon", "dcu", "metax"}
     monkeypatch.setitem(
         globals_,
@@ -430,6 +436,13 @@ def test_native_host_build_uses_staged_package(
     assert options["env"]["_TORCH_FL_BUILDING_NATIVE_HOST"] == "1"
     assert options["env"]["PYTHONDONTWRITEBYTECODE"] == "1"
     assert options["env"]["PYTHONPATH"].startswith(command.build_lib)
+    if vendor == "hygon":
+        for _, call in calls:
+            assert call["env"]["CC"] == "'/compiler tools/ccache' gcc -pthread"
+            assert call["env"]["CXX"] == "'/compiler tools/ccache' g++"
+            assert call["env"]["CFLAGS"] == f"-g -ffile-prefix-map={ROOT}=."
+            assert call["env"]["CXXFLAGS"] == f"-O2 -ffile-prefix-map={ROOT}=."
+        assert os.environ["CC"] == "gcc -pthread"
     assert len(calls) == 1 + native_precision
     if native_precision:
         vendor_args, _ = calls[1]
@@ -470,10 +483,13 @@ def test_native_metax_rejects_staged_vendor_libtorch(
         command._build_native_hosts()
 
 
-@pytest.mark.parametrize("vendor", ["metax", "ascend", "hygon"])
+@pytest.mark.parametrize(
+    ("vendor", "cache_enabled"),
+    [("metax", False), ("ascend", False), ("hygon", False), ("hygon", True)],
+)
 @pytest.mark.parametrize("different_owner", [False, True])
 def test_native_host_ci_build_excludes_the_default_build(
-    tmp_path, clean_kernel_env, vendor, different_owner
+    tmp_path, clean_kernel_env, vendor, cache_enabled, different_owner
 ):
     if shutil.which("git") is None or shutil.which("bash") is None:
         pytest.skip("the CI build script requires Git and Bash")
@@ -521,6 +537,11 @@ def test_native_host_ci_build_excludes_the_default_build(
         "import hashlib, json, os, sys, zipfile\n"
         "from pathlib import Path\n"
         "overlap = os.environ.get('FLAGCICD_HYGON_OVERLAP_NATIVE_HOST') == '1'\n"
+        "if Path(sys.argv[1]).name == 'hygon_native_host_cache.py':\n"
+        "    assert overlap and os.environ['TORCH_FL_CI_NATIVE_HOST_CACHE'] == '1'\n"
+        "    assert Path(sys.argv[1]).is_relative_to(os.environ['GITHUB_WORKSPACE'])\n"
+        "    Path(os.environ['CACHE_RECEIPT']).touch()\n"
+        "    sys.argv[1:] = ['setup.py', 'bdist_wheel', '--dist-dir', sys.argv[2]]\n"
         "if sys.argv[-1] == 'Cython==3.2.4' and overlap:\n"
         "    target = Path(sys.argv[sys.argv.index('--target') + 1])\n"
         "    assert target.parent == Path.cwd()\n"
@@ -563,6 +584,7 @@ def test_native_host_ci_build_excludes_the_default_build(
     runner_temp = tmp_path / "runner"
     runner_temp.mkdir()
     receipt = tmp_path / "receipt"
+    cache_receipt = tmp_path / "cache-receipt"
     git_config = tmp_path / "gitconfig"
     git_config.write_text("")
     git_environment = {
@@ -597,10 +619,12 @@ def test_native_host_ci_build_excludes_the_default_build(
             "RUNNER_TEMP": str(runner_temp),
             "FLAGOS_ACCELERATOR": vendor,
             "FLAGCICD_HYGON_OVERLAP_NATIVE_HOST": "1" if vendor == "hygon" else "0",
+            "TORCH_FL_CI_NATIVE_HOST_CACHE": "1" if cache_enabled else "0",
             "FLAGOS_BUILD_JOBS": "3",
             "FLAGOS_VENDOR_TORCH_LIB": str(workspace / "torch_fl/lib_metax"),
             "PATH": str(tools) + os.pathsep + os.environ["PATH"],
             "BUILD_RECEIPT": str(receipt),
+            "CACHE_RECEIPT": str(cache_receipt),
             "PYTHONPATH": str(install),
         },
         capture_output=True,
@@ -610,6 +634,7 @@ def test_native_host_ci_build_excludes_the_default_build(
     assert result.returncode == 0, result.stdout + result.stderr
     assert git_config.read_text() == ""
     assert Path(receipt.read_text()).parent == runner_temp
+    assert cache_receipt.is_file() == cache_enabled
     assert (workspace / "dist/default.whl").read_text() == "previous default build\n"
     assert (workspace / "torch_fl/lib_metax/libtorch_cuda.so").is_file()
     evidence = runner_temp / "torch-fl-native-host-evidence"
