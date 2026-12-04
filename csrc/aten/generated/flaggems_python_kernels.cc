@@ -574,6 +574,8 @@ static TypedSourceSlot PrivWeightNormInterfaceBackwardFnSource("aten::_weight_no
 
 static TypedSourceSlot AbsFnSource("aten::abs", "flag_gems.abs", "1cc0de3243398bbf212b50875d86fbe848be7f591d5ef44abe445264a36895c5", "{\"abi\": \"1cc0de3243398bbf212b50875d86fbe848be7f591d5ef44abe445264a36895c5\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.abs\", \"op\": \"aten::abs\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AbsKernelPython(const at::Tensor & self) {
+  if (self.scalar_type() == at::kComplexFloat || self.scalar_type() == at::kComplexDouble)
+    return FlagGemsComplexAbs(self);
   auto result = AbsFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.abs", {self}); }, static_cast<const at::Tensor&>(self));
   UnboxToFlagos(result);
   return result;
