@@ -132,6 +132,7 @@ static bool GemsCopyType(at::ScalarType type) {
 
 static bool CanCopyTypesOnDevice(at::ScalarType src, at::ScalarType dst) {
 #if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+  if (src == at::kShort && dst == at::kShort) return true;
   if (HygonFp64CopyFor(src, dst)) return true;
 #endif
 #if defined(FLAGOS_ACCEL_CUDA)
@@ -179,7 +180,7 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
   const auto src_type = src.scalar_type();
   const auto dst_type = dst.scalar_type();
   if (src.is_complex() || dst.is_complex()) {
-#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+#if defined(FLAGOS_NATIVE_HOSTS) && (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU))
     if (src_type == dst_type) {
       return TryGemsDeviceCopy(at::native::view_as_real(src), at::native::view_as_real(dst));
     }

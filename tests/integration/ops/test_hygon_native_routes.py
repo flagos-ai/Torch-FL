@@ -350,6 +350,64 @@ def test_hcu_random_range_validation_preserves_generator_state():
             output.random_(0, 2, generator=other)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_hcu_index_select_reads_producers_on_the_current_stream(dtype):
+    cpu = torch.arange(32, dtype=dtype).reshape(4, 8).t()
+    cpu_indices = torch.tensor([5, 0, 2], dtype=torch.int32)
+    value = cpu.to("flagos")
+    indices = cpu_indices.to("flagos")
+    stream = torch.Stream(device="flagos")
+    with stream:
+        selected = torch.index_select(value + 1, -2, indices + 1)
+        result = selected + 2
+    stream.synchronize()
+    expected = torch.index_select(cpu + 1, -2, cpu_indices + 1) + 2
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+def test_hcu_index_select_checks_bounds_and_handles_empty_indices():
+    value = torch.arange(4, dtype=torch.int32).to("flagos")
+    assert torch.index_select(
+        value, 0, torch.empty(0, dtype=torch.int64, device="flagos")
+    ).shape == (0,)
+    for index in (-1, 4):
+        with pytest.raises(IndexError, match="index out of range"):
+            torch.index_select(value, 0, torch.tensor([index], device="flagos"))
+
+
+def test_hcu_advanced_index_out_preserves_strided_storage():
+    cpu = torch.arange(60, dtype=torch.float64).reshape(3, 4, 5)
+    rows = torch.tensor([-1, 0])
+    columns = torch.tensor([[4], [1]])
+    out = torch.empty((4, 2, 2), dtype=cpu.dtype, device="flagos").permute(1, 2, 0)
+    pointer = out.data_ptr()
+    stride = out.stride()
+    result = torch.ops.aten.index.Tensor_out(
+        cpu.to("flagos"), [rows, None, columns.to("flagos")], out=out
+    )
+    assert result is out and result.data_ptr() == pointer
+    assert result.stride() == stride
+    torch.testing.assert_close(result.cpu(), cpu[rows, :, columns], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_hcu_complex_index_select_and_equal_preserve_both_components(dtype):
+    real = torch.arange(12, dtype=dtype).reshape(3, 4)
+    cpu = torch.complex(real, -real).t()
+    value = cpu.to("flagos")
+    indices = torch.tensor([2, 0, 2])
+    selected = torch.index_select(value, 0, indices.to("flagos"))
+    expected = torch.index_select(cpu, 0, indices)
+    assert torch.equal(selected, expected.to("flagos"))
+    assert not torch.equal(
+        selected, cpu.conj().index_select(0, indices).resolve_conj().to("flagos")
+    )
+    assert not torch.equal(value, real.t().to("flagos"))
+    real_value = torch.complex(real, torch.zeros_like(real)).to("flagos")
+    assert torch.equal(real_value, real.to("flagos"))
+    torch.testing.assert_close(selected.cpu(), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "dtype,aten_dtype", [(torch.float32, "Float"), (torch.bfloat16, "BFloat16")]
 )

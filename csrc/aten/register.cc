@@ -42,13 +42,19 @@
 #include "index_bounds.h"
 #include "backends/soft_lowp/format.h"
 #include "backends/soft_lowp/ops.h"
-#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(FLAGOS_ACCEL_CUDA) || \
+    (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)))
 #include <ATen/MemoryOverlap.h>
 #include <ATen/NamedTensorUtils.h>
 #include <ATen/native/IndexingUtils.h>
 #include <ATen/native/Resize.h>
-#include <ATen/native/UpSample.h>
 #include "backends/flagos/python_op_caller.h"
+#if defined(FLAGOS_ACCEL_CUDA)
+#include <ATen/native/UpSample.h>
+#else
+#include <ATen/ops/view_as_complex_native.h>
+#include <ATen/ops/view_as_real_native.h>
+#endif
 #endif
 // TsingMicro's RNG kernels are claimed directly below rather than through a
 // generated list, so their declarations have to be visible here.
@@ -350,7 +356,14 @@ void WrapperRecordStream(at::Tensor& self, at::Stream s) {
   alloc->record_stream(self.storage().data_ptr(), stream);
 }
 
-#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(FLAGOS_ACCEL_CUDA) || \
+    (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)))
+#if defined(FLAGOS_ACCEL_DCU)
+at::Tensor ComplexComponents(const at::Tensor& self) {
+  return at::native::view_as_real(self.resolve_conj().resolve_neg());
+}
+#endif
+
 bool WrapperEqual(const at::Tensor& self, const at::Tensor& other) {
   if (!at::namedinference::are_names_equal(self.unsafeGetTensorImpl(),
                                          other.unsafeGetTensorImpl())) {
@@ -362,9 +375,22 @@ bool WrapperEqual(const at::Tensor& self, const at::Tensor& other) {
   if (!self.sizes().equals(other.sizes())) return false;
   if (self.numel() == 0) return true;
   at::NoNamesGuard guard;
+#if defined(FLAGOS_ACCEL_DCU)
+  if (self.is_complex() && other.is_complex()) {
+    return at::eq(ComplexComponents(self), ComplexComponents(other))
+        .all().item<bool>();
+  }
+  if (self.is_complex() || other.is_complex()) {
+    const auto parts = ComplexComponents(self.is_complex() ? self : other);
+    const auto& real = self.is_complex() ? other : self;
+    return at::eq(parts.select(-1, 0), real)
+        .logical_and(parts.select(-1, 1).eq(0)).all().item<bool>();
+  }
+#endif
   return at::eq(self, other).all().item<bool>();
 }
 
+#if defined(FLAGOS_ACCEL_CUDA)
 at::Tensor& DeviceProdDimOut(const at::Tensor& self, int64_t dim, bool keepdim,
                             std::optional<at::ScalarType> dtype, at::Tensor& out) {
   TORCH_CHECK(self.device() == out.device(),
@@ -403,6 +429,7 @@ at::Tensor& DeviceProdDimOut(const at::Tensor& self, int64_t dim, bool keepdim,
   }
   return out.copy_(keepdim ? values : values.squeeze(dim));
 }
+#endif
 
 at::Tensor NormalizeDeviceIndex(const at::Tensor& index, int64_t extent,
                                 bool allow_negative) {
@@ -425,10 +452,18 @@ at::Tensor SelectDevicePositions(const at::Tensor& self, int64_t dim,
   if (std::find(shape.begin(), shape.end(), 0) != shape.end()) {
     return at::empty(shape, self.options());
   }
+#if defined(FLAGOS_ACCEL_DCU)
+  const auto source = self.is_complex() ? ComplexComponents(self) : self;
+#else
+  const auto& source = self;
+#endif
   auto result = at::native::flagos::CallPythonOp_Generic(
-      "flag_gems.index_select", {self, dim, positions.contiguous()});
+      "flag_gems.index_select", {source, dim, positions.contiguous()});
   TORCH_CHECK(result.device() == self.device(),
               "index_select(): FlagGems changed the device");
+#if defined(FLAGOS_ACCEL_DCU)
+  if (self.is_complex()) return at::native::view_as_complex(result.contiguous());
+#endif
   return result;
 }
 
@@ -518,6 +553,7 @@ at::Tensor& DeviceAdvancedIndexOut(const at::Tensor& self,
   return out.copy_(selected.reshape(plan.output_shape));
 }
 
+#if defined(FLAGOS_ACCEL_CUDA)
 at::Tensor ReplaceDevicePositions(const at::Tensor& input, int64_t dim,
                                   const at::Tensor& positions, const at::Tensor& updates) {
   // Pick the last value for repeated positions using an integer max. The
@@ -675,6 +711,7 @@ at::Tensor& FlagosNvidiaDivInplaceTensor(at::Tensor& self, const at::Tensor& div
   }
   return at::native::flagos::div_inplace_tensor_dispatcher(self, divisor);
 }
+#endif
 #endif
 
 // _fused_sdp_choice: tells PyTorch's scaled_dot_product_attention which fused
@@ -1158,14 +1195,16 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("convolution_backward_overrideable",
       FlagosWrapperConvolutionBackwardOverrideable);
 #endif
-#if defined(FLAGOS_ACCEL_CUDA)
-  m.impl("_upsample_nearest_exact2d.out", DeviceUpsampleNearestExact2dOut);
+#if defined(FLAGOS_ACCEL_CUDA) || \
+    (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS))
+  // Hygon's Native Host driver binds the FlagGems launches to the active stream.
   m.impl("equal", WrapperEqual);
   m.impl("index.Tensor_out", DeviceAdvancedIndexOut);
-#if defined(FLAGOS_FLAGGEMS_PYTHON)
-  m.impl("index_copy.out", DeviceIndexCopyOut);
-#endif
   m.impl("index_select", DeviceIndexSelect);
+#endif
+#if defined(FLAGOS_ACCEL_CUDA)
+  m.impl("_upsample_nearest_exact2d.out", DeviceUpsampleNearestExact2dOut);
+  m.impl("index_copy.out", DeviceIndexCopyOut);
   m.impl("prod.int_out", DeviceProdDimOut);
 #endif
 
