@@ -191,6 +191,29 @@ def _run_main(monkeypatch, tmp_path, tests):
     return _RUNNER.main()
 
 
+def test_cache_only_group_environment_preserves_device_visibility(
+    monkeypatch, tmp_path
+):
+    reports = tmp_path / "reports"
+    cache = tmp_path / "triton"
+    monkeypatch.setenv("FLAGCICD_REPORT_DIR", str(reports))
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "2,5")
+    monkeypatch.delenv("CI_PLAN_CONTEXT", raising=False)
+
+    def run_groups(records, environment, run_group, workdir=None):
+        run_group(0, extra_environment={"TRITON_CACHE_DIR": str(cache)})
+
+    monkeypatch.setattr(_RUNNER, "run_groups", run_groups)
+    command = 'printf "%s" "$TRITON_CACHE_DIR|$HIP_VISIBLE_DEVICES" > environment.txt'
+    assert (
+        _run_main(monkeypatch, tmp_path, [{"name": "startup", "command": command}]) == 0
+    )
+    assert (tmp_path / "environment.txt").read_text() == f"{cache}|2,5"
+    (record,) = json.loads((reports / "groups.json").read_text())["groups"]
+    assert record["status"] == "passed"
+    assert "hip_visible_devices" not in record
+
+
 def test_unset_variable_is_named_instead_of_bash_unbound(monkeypatch, tmp_path):
     """A group whose command expands an unset variable says so, and stops.
 

@@ -554,7 +554,9 @@ def main():
     def run_group(index, cancel=None, *, extra_environment=None, group_workdir=None):
         test = tests[index]
         record = records[index]
-        mask = extra_environment["HIP_VISIBLE_DEVICES"] if extra_environment else None
+        mask = (
+            extra_environment.get("HIP_VISIBLE_DEVICES") if extra_environment else None
+        )
         print(
             f"===== [{index + 1}/{len(tests)}] {test['name']} ====="
             + (f" HIP_VISIBLE_DEVICES={mask}" if mask else ""),
