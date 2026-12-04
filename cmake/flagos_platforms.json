@@ -85,7 +85,7 @@
       "vendor": "nvidia",
       "registration": {
         "flaggems": "generated/register_flaggems_nvidia.inc",
-        "native_host": "generated/register_native_vendor_nvidia.inc"
+        "native_host": "generated/register_flaggems_nvidia_native_host.inc"
       },
       "_comment": [
         "NVIDIA CUDA. FlagGems serves the default operator routes. Optional",
