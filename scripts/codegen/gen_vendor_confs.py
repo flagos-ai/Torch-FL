@@ -2649,6 +2649,9 @@ METAX_FLAGGEMS_MEASURED = {
 # This is launch/layout evidence, not full-model precision or general vendor
 # coverage. Keep the ordinary conf's historical holds separate.
 NATIVE_HOST_FLAGGEMS_OPS = {
+    # The published HCU hosts cover both forms on the tensor's own device.
+    # Keep the ordinary ReLU route used by the legacy profiler workload.
+    "hygon": frozenset({"relu", "relu_"}),
     "metax": frozenset(
         {
             "add.Tensor",

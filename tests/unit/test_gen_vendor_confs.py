@@ -584,6 +584,14 @@ def test_every_platform_covers_the_same_op_set():
     }
 
 
+def test_hygon_relu_routes_are_staged_with_native_hosts():
+    ordinary = g.build_all(CONF_DIR)["hygon"][1]
+    native = g.native_host_routes("hygon", ordinary)
+    for op in ("relu", "relu_"):
+        assert ordinary[op] == "none"
+        assert native[op] == "flaggems"
+
+
 def test_flaggems_cpp_only_appears_where_the_slot_is_compiled_in():
     """`flaggems_cpp` is Backend::kFlagGemsCpp, registered in flaggems_cpp_kernels.cc
     behind `#ifdef FLAGOS_FLAGGEMS_CPP` -- which csrc/CMakeLists.txt defines only
