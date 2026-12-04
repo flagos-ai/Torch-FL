@@ -17,6 +17,7 @@ __all__ = (
     "poisson",
     "standard_gamma",
     "sample_dirichlet",
+    "randperm",
     "randperm_out",
 )
 
@@ -40,7 +41,8 @@ def _philox_words(seed, index, counter, domain):
 def _uniform(word, FP64: tl.constexpr):
     if FP64:
         return (word.to(tl.float64) + 0.5) * (1.0 / 4294967296.0)
-    return ((word >> 8).to(tl.float32) + 1.0) * (1.0 / 16777216.0)
+    else:
+        return ((word >> 8).to(tl.float32) + 1.0) * (1.0 / 16777216.0)
 
 
 @triton.jit
@@ -223,6 +225,10 @@ def _store_permutation(indices, out, count, stride, BLOCK: tl.constexpr):
 def randperm_out(n, *, generator=None, out):
     if n < 0:
         raise RuntimeError("randperm expects a nonnegative length")
+    if out.device.type != "flagos":
+        raise RuntimeError(
+            f"randperm expects a generator for {out.device}, but found flagos"
+        )
     if out.is_floating_point():
         max_value = int(2 / torch.finfo(out.dtype).eps)
     else:
@@ -250,6 +256,19 @@ def randperm_out(n, *, generator=None, out):
     return out
 
 
+def randperm(
+    n, *, generator=None, dtype=None, layout=None, device=None, pin_memory=None
+):
+    out = torch.empty(
+        0,
+        dtype=dtype if dtype is not None else torch.int64,
+        layout=layout,
+        device=device,
+        pin_memory=pin_memory,
+    )
+    return randperm_out(n, generator=generator, out=out)
+
+
 def register():
     global _LIBRARY
     if _LIBRARY is None:
@@ -258,5 +277,7 @@ def register():
         library.impl("poisson", poisson)
         library.impl("_standard_gamma", standard_gamma)
         library.impl("_sample_dirichlet", sample_dirichlet)
+        library.impl("randperm", randperm)
+        library.impl("randperm.generator", randperm)
         library.impl("randperm.generator_out", randperm_out)
         _LIBRARY = library
