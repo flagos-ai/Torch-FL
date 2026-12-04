@@ -294,6 +294,54 @@ def test_hcu_bounded_random_writes_only_the_strided_output(dtype, low, high):
     torch.testing.assert_close(storage[:, 0].cpu(), torch.zeros(257, dtype=dtype))
 
 
+@pytest.mark.parametrize(
+    "operator,parameters",
+    [("cauchy_", (0.0, 1.0)), ("log_normal_", (0.0, 1.0)), ("geometric_", (0.5,))],
+)
+def test_hcu_distributions_replay_the_explicit_generator_on_a_view(
+    operator, parameters
+):
+    device = torch.device("flagos:0")
+    generator = torch.Generator(device=device).manual_seed(74)
+    state = generator.get_state()
+    storage = torch.zeros((257, 2), device=device)
+    output = storage[:, 1]
+    draw = getattr(output, operator)
+    stream = torch.Stream(device=device)
+    with stream:
+        assert draw(*parameters, generator=generator) is output
+    stream.synchronize()
+    samples = output.cpu()
+    assert not torch.equal(generator.get_state(), state)
+    assert not torch.equal(samples, torch.zeros_like(samples))
+    torch.testing.assert_close(storage[:, 0].cpu(), torch.zeros(257))
+
+    generator.set_state(state)
+    with stream:
+        draw(*parameters, generator=generator)
+    stream.synchronize()
+    torch.testing.assert_close(output.cpu(), samples, rtol=0, atol=0)
+
+
+def test_hcu_binomial_broadcast_replays_the_explicit_generator():
+    device = torch.device("flagos:0")
+    generator = torch.Generator(device=device).manual_seed(74)
+    state = generator.get_state()
+    count = torch.tensor([[7.0], [13.0]], device=device)
+    probability = torch.tensor([[0.0, 0.4, 1.0]], device=device)
+    result = torch.binomial(count, probability, generator=generator)
+    assert result.device == device
+    samples = result.cpu()
+    assert samples.shape == (2, 3)
+    torch.testing.assert_close(samples[:, 0], torch.zeros(2))
+    torch.testing.assert_close(samples[:, 2], torch.tensor([7.0, 13.0]))
+    assert not torch.equal(generator.get_state(), state)
+
+    generator.set_state(state)
+    replay = torch.binomial(count, probability, generator=generator).cpu()
+    torch.testing.assert_close(samples, replay, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("low,high", [(0, 2**42), (-(2**52), 2**49), (-(2**63), None)])
 def test_hcu_wide_random_replays_the_explicit_generator(low, high):
     device = torch.device("flagos", min(1, torch.flagos.device_count() - 1))
