@@ -384,6 +384,9 @@ def test_native_host_build_uses_staged_package(
     )
     monkeypatch.setenv("FLAGOS_BUILD_NATIVE_HOST", "1")
     monkeypatch.setenv("FLAGOS_BUILD_FLAGGEMS", "1")
+    if vendor == "ascend":
+        monkeypatch.setenv("_TORCH_FL_NATIVE_HOST_CCACHE", "/verified cache/ccache")
+        monkeypatch.setenv("CC", "gcc")
     for name in (
         "FLAGOS_BUILD_BOXING",
         "FLAGOS_BUILD_FLAGGEMS_CPP",
@@ -430,6 +433,9 @@ def test_native_host_build_uses_staged_package(
     assert options["env"]["_TORCH_FL_BUILDING_NATIVE_HOST"] == "1"
     assert options["env"]["PYTHONDONTWRITEBYTECODE"] == "1"
     assert options["env"]["PYTHONPATH"].startswith(command.build_lib)
+    if vendor == "ascend":
+        assert options["env"]["CC"] == "'/verified cache/ccache' gcc"
+        assert f"-ffile-prefix-map={ROOT}=." in options["env"]["CFLAGS"]
     assert len(calls) == 1 + native_precision
     if native_precision:
         vendor_args, _ = calls[1]
@@ -484,6 +490,7 @@ def test_native_host_ci_build_excludes_the_default_build(
     helper.write_bytes((ROOT / ".github/scripts/lib/set_env_common.sh").read_bytes())
     recorder = Path(".github/scripts/record_native_host_wheel.py")
     (workspace / recorder).write_bytes((ROOT / recorder).read_bytes())
+    (workspace / ".github/version-pins.env").write_text("EXAMPLE_PIN=1\n")
     install = tmp_path / "installed"
     (workspace / "setup.py").write_text("# tracked source\n")
     for arguments in (
@@ -520,7 +527,8 @@ def test_native_host_ci_build_excludes_the_default_build(
         f"#!{sys.executable}\n"
         "import hashlib, json, os, sys, zipfile\n"
         "from pathlib import Path\n"
-        "overlap = os.environ.get('FLAGCICD_HYGON_OVERLAP_NATIVE_HOST') == '1'\n"
+        "ascend = os.environ.get('FLAGCICD_ASCEND_PARALLEL_TESTS') == '1'\n"
+        "overlap = ascend or os.environ.get('FLAGCICD_HYGON_OVERLAP_NATIVE_HOST') == '1'\n"
         "if sys.argv[-1] == 'Cython==3.2.4' and overlap:\n"
         "    target = Path(sys.argv[sys.argv.index('--target') + 1])\n"
         "    assert target.parent == Path.cwd()\n"
@@ -538,6 +546,17 @@ def test_native_host_ci_build_excludes_the_default_build(
         "        for key in ('XDG_CACHE_HOME', 'FLAGGEMS_CACHE_DIR', 'TRITON_CACHE_DIR', 'TORCHINDUCTOR_CACHE_DIR'):\n"
         "            assert Path(os.environ[key]).is_relative_to(root)\n"
         "        assert os.environ['FLAGOS_BUILD_JOBS'] == '3'\n"
+        "    if ascend:\n"
+        "        assert Path(os.environ['ASCEND_WORK_PATH']).is_relative_to(root)\n"
+        "        assert Path(os.environ['ASCEND_WORK_PATH']).is_dir()\n"
+        "        assert Path(os.environ['ASCEND_CACHE_PATH']).parent == Path(os.environ['RUNNER_TEMP'])\n"
+        "        if expected_cache := os.environ.get('EXPECTED_CYTHON_CACHE'):\n"
+        "            cache = Path(os.environ['CYTHON_CACHE_DIR'])\n"
+        "            assert cache == Path(expected_cache) and cache.is_dir()\n"
+        "            assert not (cache / 'old-ref.c').exists()\n"
+        "            assert Path(os.environ['CCACHE_DIR']) == cache.parent / 'objects'\n"
+        "            assert os.environ['CCACHE_BASEDIR'] == str(root)\n"
+        "            Path(os.environ['CCACHE_STATSLOG']).write_text('compile')\n"
         "    if os.environ['FLAGOS_ACCELERATOR'] == 'metax':\n"
         "        assert 'FLAGOS_VENDOR_TORCH_LIB' not in os.environ, 'inherited optional vendor cohort'\n"
         "        assert os.environ['FLAGOS_BUILD_VENDOR'] == '1'\n"
@@ -562,6 +581,23 @@ def test_native_host_ci_build_excludes_the_default_build(
     python.chmod(0o755)
     runner_temp = tmp_path / "runner"
     runner_temp.mkdir()
+    runner_workspace = tmp_path / "persistent" / "workspace"
+    runner_workspace.mkdir(parents=True)
+    cache = runner_workspace.parent / ".torch-fl-native-host-cache/ascend/cython"
+    cache_enabled = vendor == "ascend" and all(
+        shutil.which(name) for name in ("flock", "sha256sum")
+    )
+    if cache_enabled:
+        cache.mkdir(parents=True)
+        (cache.parent / "scope").write_text("previous-ref\n")
+        (cache / "old-ref.c").touch()
+        ccache = tools / "ccache"
+        ccache.write_text(
+            '#!/bin/sh\ncase "$1" in\n'
+            '--version) echo "ccache version 4.14.3" ;;\n'
+            '--print-log-stats) echo "Hits: 0" ;;\nesac\n'
+        )
+        ccache.chmod(0o755)
     receipt = tmp_path / "receipt"
     git_config = tmp_path / "gitconfig"
     git_config.write_text("")
@@ -589,14 +625,21 @@ def test_native_host_ci_build_excludes_the_default_build(
         [
             "bash",
             str(ROOT / ".github/scripts/build_native_hosts_ci.sh"),
-            *(["--test-install"] if vendor == "hygon" else []),
+            *(["--test-install"] if vendor in {"ascend", "hygon"} else []),
         ],
         env={
             **git_environment,
             "GITHUB_WORKSPACE": str(workspace),
+            "GITHUB_REPOSITORY": "owner/repository",
+            "GITHUB_REF": "refs/pull/1/merge",
             "RUNNER_TEMP": str(runner_temp),
+            "RUNNER_WORKSPACE": str(runner_workspace),
             "FLAGOS_ACCELERATOR": vendor,
             "FLAGCICD_HYGON_OVERLAP_NATIVE_HOST": "1" if vendor == "hygon" else "0",
+            "FLAGCICD_ASCEND_PARALLEL_TESTS": "1" if vendor == "ascend" else "0",
+            "ASCEND_CACHE_PATH": str(runner_temp / "cann-cache"),
+            "CYTHON_CACHE_DIR": "",
+            "EXPECTED_CYTHON_CACHE": str(cache) if cache_enabled else "",
             "FLAGOS_BUILD_JOBS": "3",
             "FLAGOS_VENDOR_TORCH_LIB": str(workspace / "torch_fl/lib_metax"),
             "PATH": str(tools) + os.pathsep + os.environ["PATH"],
@@ -616,7 +659,9 @@ def test_native_host_ci_build_excludes_the_default_build(
     assert (evidence / "native.whl").is_file()
     wheel_record = json.loads((evidence / "wheel.json").read_text())
     assert wheel_record["wheel"] == "native.whl"
-    if vendor == "hygon":
+    if cache_enabled:
+        assert (evidence / "ccache-stats.txt").read_text() == "Hits: 0\n"
+    if vendor in {"ascend", "hygon"}:
         assert not install.exists()
         install = runner_temp / "torch-fl-native-host-install"
         assert (evidence / "installed-preflight.log").is_file()

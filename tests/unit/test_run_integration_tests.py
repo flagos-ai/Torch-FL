@@ -340,6 +340,52 @@ def _groups(tmp_path):
     return json.loads((tmp_path / "reports/groups.json").read_text())["groups"]
 
 
+def test_ascend_starts_build_with_first_group_and_joins_before_consumers(tmp_path):
+    commands = {
+        "environment": (
+            'test -d "$ASCEND_CACHE_PATH" && touch ordinary.started && '
+            "until test -e build.started; do sleep .02; done"
+        ),
+        "native_host_build": (
+            'test -d "$ASCEND_CACHE_PATH" && touch build.started && '
+            "until test -e ordinary.started; do sleep .02; done && touch verified"
+        ),
+        "common_regression": "test -e verified && touch consumed",
+    }
+    result = subprocess.run(
+        [sys.executable, str(_RUNNER_PATH)],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "CI_PLAN_CONTEXT": "",
+            "INTEGRATION_TESTS": json.dumps(
+                [
+                    {"name": name, "group_id": name, "command": command}
+                    for name, command in commands.items()
+                ]
+            ),
+            "INTEGRATION_ENVIRONMENT": "{}",
+            "INTEGRATION_WORKDIR": str(tmp_path),
+            "FLAGCICD_REPORT_DIR": str(tmp_path / "reports"),
+            "REPORT_PLATFORM": "ascend",
+            "RUNNER_TEMP": str(tmp_path),
+            "ASCEND_CACHE_PATH": str(tmp_path / "torch-fl-ascend-op-cache"),
+            "FLAGCICD_ASCEND_PARALLEL_TESTS": "1",
+            "FLAGCICD_CASE_TIMEOUT": "10",
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    first, build, consumer = _groups(tmp_path)
+    assert max(first["started_at"], build["started_at"]) < min(
+        first["finished_at"], build["finished_at"]
+    )
+    assert build["finished_at"] <= consumer["started_at"]
+    assert (tmp_path / "consumed").is_file()
+
+
 def test_hygon_overlaps_one_build_and_joins_at_the_wheel_consumer(tmp_path):
     with _hygon_job(
         tmp_path,

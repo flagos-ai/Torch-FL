@@ -52,7 +52,8 @@ paths_watch:
 
 container_volumes: []
 
-integration_environment: {}
+integration_environment:
+  FLAGCICD_ASCEND_PARALLEL_TESTS: "1"
 
 container_options: >-
   --privileged

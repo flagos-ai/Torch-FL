@@ -18,6 +18,7 @@ import importlib.util
 import json
 import multiprocessing
 import os
+import shlex
 import platform
 import re
 import shutil
@@ -1111,6 +1112,12 @@ class BuildExtWithCmake(_build_ext):
         env["_TORCH_FL_BUILDING_NATIVE_HOST"] = "1"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONPATH"] = destination + os.pathsep + env.get("PYTHONPATH", "")
+        if ccache := env.get("_TORCH_FL_NATIVE_HOST_CCACHE"):
+            prefix_map = shlex.quote(f"-ffile-prefix-map={BASE_DIR}=.")
+            for compiler, flags in (("CC", "CFLAGS"), ("CXX", "CXXFLAGS")):
+                if command := env.get(compiler) or sysconfig.get_config_var(compiler):
+                    env[compiler] = f"{shlex.quote(ccache)} {command}"
+                    env[flags] = f"{env.get(flags, '')} {prefix_map}".strip()
         subprocess.check_call(
             [
                 sys.executable,
