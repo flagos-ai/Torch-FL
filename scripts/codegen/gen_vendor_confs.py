@@ -2691,8 +2691,15 @@ NATIVE_HOST_FLAGGEMS_OPS = {
 # Keep the ordinary FlagGems coverage and optional vendor precision rules separate.
 NVIDIA_NATIVE_HOST_SDK_OPS = frozenset(
     {
+        "bernoulli_.Tensor",
         "gather",
         "max.dim",
+        "normal.Tensor_Tensor",
+        "normal.Tensor_Tensor_out",
+        "normal.Tensor_float",
+        "normal.Tensor_float_out",
+        "normal.float_Tensor",
+        "normal.float_Tensor_out",
         "random_",
         "random_.from",
         "random_.to",

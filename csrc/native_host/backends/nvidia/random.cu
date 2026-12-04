@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <ATen/Dispatch_v2.h>
+#include <ATen/ExpandUtils.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/core/PhiloxRNGEngine.h>
 #include <ATen/core/TransformationHelper.h>
@@ -39,6 +40,20 @@ __device__ uint64_t NextUint64(at::Philox4_32& engine) {
 
 void CheckCuda(cudaError_t status, const char* operation) {
   TORCH_CHECK(status == cudaSuccess, operation, ": ", cudaGetErrorString(status));
+}
+
+template <typename Scalar, typename Probability>
+__global__ void SampleBernoulli(Scalar* output, const Probability* probabilities,
+                                int64_t count, uint64_t seed) {
+  const int64_t lane = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+  at::Philox4_32 engine(seed, lane);
+  for (int64_t i = lane; i < count; i += stride) {
+    const auto p = probabilities[i];
+    CUDA_KERNEL_ASSERT(p >= 0 && p <= 1);
+    const double uniform = static_cast<double>(NextUint64(engine) >> 11) * 0x1.0p-53;
+    output[i] = static_cast<Scalar>(uniform < p);
+  }
 }
 
 template <typename Scalar>
@@ -145,6 +160,81 @@ struct RandomFromToKernel {
   }
 };
 
+template <typename>
+struct BernoulliTensorKernel {
+  void operator()(at::Tensor& self, const at::Tensor& probabilities,
+                  const std::optional<at::Generator>& generator) {
+    TORCH_CHECK(at::isFloatingType(probabilities.scalar_type()),
+                "expected probabilities tensor to have floating type, got ",
+                probabilities.scalar_type());
+    const c10::DeviceGuard guard(self.device());
+    const auto device = self.device().index();
+    const auto stream = reinterpret_cast<cudaStream_t>(::GetCurrentStreamForDevice(device));
+    const auto probability_type = self.scalar_type() == at::kDouble ? at::kDouble : at::kFloat;
+    const auto device_probabilities = probabilities.to(at::TensorOptions()
+        .device(self.device()).dtype(probability_type));
+    const auto input = at::expand_inplace(self, device_probabilities)->contiguous();
+    auto output = self.is_contiguous() ? self : at::empty(self.sizes(), self.options());
+    at::assert_no_partial_overlap(output, input);
+    AT_DISPATCH_ALL_TYPES_AND3(at::kHalf, at::kBFloat16, at::kBool, self.scalar_type(),
+                              "flagos_nvidia_bernoulli_tensor", [&] {
+      using probability_t = std::conditional_t<std::is_same_v<scalar_t, double>, double, float>;
+      const auto seed = c10::flagos::ReserveSeed(generator, device);
+      const auto count = output.numel();
+      SampleBernoulli<<<BlocksFor(count), kThreads, 0, stream>>>(
+          output.mutable_data_ptr<scalar_t>(), input.const_data_ptr<probability_t>(), count, seed);
+    });
+    CheckCuda(cudaGetLastError(), "NVIDIA bernoulli_");
+    if (!output.is_same(self)) self.copy_(output);
+  }
+};
+
+// The existing NVIDIA normal_ route binds the published FlagGems generator.
+// Reuse ATen's tensor-parameter checks and broadcasting around that sampler.
+template <typename>
+struct NormalInplaceKernel {
+  void operator()(at::Tensor& self, double mean, double std,
+                  const std::optional<at::Generator>& generator) {
+    self.normal_(mean, std, generator);
+  }
+};
+
+at::Tensor& BernoulliTensorNvidia(at::Tensor& self, const at::Tensor& probabilities,
+                                  std::optional<at::Generator> generator) {
+  TORCH_CHECK(self.device().is_privateuseone(), "expected a FlagOS output for bernoulli_");
+  return templates::bernoulli_impl_<BernoulliTensorKernel, void>(self, probabilities, generator);
+}
+
+at::Tensor NormalTensorFloatNvidia(const at::Tensor& mean, double std,
+                                   std::optional<at::Generator> generator) {
+  return templates::normal_impl<NormalInplaceKernel, void>(mean, std, generator);
+}
+
+at::Tensor NormalFloatTensorNvidia(double mean, const at::Tensor& std,
+                                   std::optional<at::Generator> generator) {
+  return templates::normal_impl<NormalInplaceKernel, void>(mean, std, generator);
+}
+
+at::Tensor NormalTensorTensorNvidia(const at::Tensor& mean, const at::Tensor& std,
+                                    std::optional<at::Generator> generator) {
+  return templates::normal_impl<NormalInplaceKernel, void>(mean, std, generator);
+}
+
+at::Tensor& NormalTensorFloatOutNvidia(const at::Tensor& mean, double std,
+                                       std::optional<at::Generator> generator, at::Tensor& out) {
+  return templates::normal_out_impl<NormalInplaceKernel, void>(out, mean, std, generator);
+}
+
+at::Tensor& NormalFloatTensorOutNvidia(double mean, const at::Tensor& std,
+                                       std::optional<at::Generator> generator, at::Tensor& out) {
+  return templates::normal_out_impl<NormalInplaceKernel, void>(out, mean, std, generator);
+}
+
+at::Tensor& NormalTensorTensorOutNvidia(const at::Tensor& mean, const at::Tensor& std,
+                                        std::optional<at::Generator> generator, at::Tensor& out) {
+  return templates::normal_out_impl<NormalInplaceKernel, void>(out, mean, std, generator);
+}
+
 at::Tensor& RandomNvidia(at::Tensor& self, std::optional<at::Generator> generator) {
   if (!self.device().is_privateuseone()) return at::native::random_(self, generator);
   return templates::random_impl<RandomKernel, void>(self, generator);
@@ -211,5 +301,19 @@ REGISTER_IMPL_TO_DISPATCHER(RandomInplaceToFn, random_inplace_to_dispatcher,
                             Backend::kNvidia, RandomToNvidia)
 REGISTER_IMPL_TO_DISPATCHER(RandpermGeneratorOutFn, randperm_generator_out_dispatcher,
                             Backend::kNvidia, RandpermOutNvidia)
+REGISTER_IMPL_TO_DISPATCHER(BernoulliInplaceTensorFn, bernoulli_inplace_tensor_dispatcher,
+                            Backend::kNvidia, BernoulliTensorNvidia)
+REGISTER_IMPL_TO_DISPATCHER(NormalTensorFloatFn, normal_tensor_float_dispatcher,
+                            Backend::kNvidia, NormalTensorFloatNvidia)
+REGISTER_IMPL_TO_DISPATCHER(NormalFloatTensorFn, normal_float_tensor_dispatcher,
+                            Backend::kNvidia, NormalFloatTensorNvidia)
+REGISTER_IMPL_TO_DISPATCHER(NormalTensorTensorFn, normal_tensor_tensor_dispatcher,
+                            Backend::kNvidia, NormalTensorTensorNvidia)
+REGISTER_IMPL_TO_DISPATCHER(NormalTensorFloatOutFn, normal_tensor_float_out_dispatcher,
+                            Backend::kNvidia, NormalTensorFloatOutNvidia)
+REGISTER_IMPL_TO_DISPATCHER(NormalFloatTensorOutFn, normal_float_tensor_out_dispatcher,
+                            Backend::kNvidia, NormalFloatTensorOutNvidia)
+REGISTER_IMPL_TO_DISPATCHER(NormalTensorTensorOutFn, normal_tensor_tensor_out_dispatcher,
+                            Backend::kNvidia, NormalTensorTensorOutNvidia)
 
 }  // namespace at::native::flagos
