@@ -220,6 +220,8 @@ def cache_environment(source, temporary, resources):
     # the generated Native Host extensions.
     for language in ("C", "CXX"):
         environment.setdefault(f"CMAKE_{language}_COMPILER_LAUNCHER", str(binary))
+    if cache_vendor() == "nvidia":
+        environment.setdefault("CMAKE_CUDA_COMPILER_LAUNCHER", str(binary))
     return {
         **environment,
         "_TORCH_FL_NATIVE_HOST_CCACHE": str(binary),
