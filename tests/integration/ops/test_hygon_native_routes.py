@@ -34,6 +34,33 @@ torch.testing.assert_close(value.cpu(), torch.tensor([1 + 1j], dtype=value.dtype
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_hcu_conj_physical_out_accepts_strided_and_aliased_outputs(dtype):
+    values = torch.tensor([[1 + 2j, 3 - 4j], [complex(0, -0.0), -2 + 1j]], dtype=dtype)
+    cpu = values.t()
+    source = values.to("flagos").t()
+    out = torch.empty_like(source)
+    original_stride = out.stride()
+
+    for operand, reference in (
+        (source, cpu),
+        (source.conj(), cpu.conj()),
+        (torch._neg_view(source.conj()), torch._neg_view(cpu.conj())),
+    ):
+        assert torch.conj_physical(operand, out=out) is out
+        assert out.stride() == original_stride
+        result = out.cpu()
+        expected = torch.conj_physical(reference)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        assert torch.equal(
+            torch.signbit(torch.view_as_real(result)),
+            torch.signbit(torch.view_as_real(expected)),
+        )
+
+    assert torch.conj_physical(source, out=source) is source
+    torch.testing.assert_close(source.cpu(), torch.conj_physical(cpu), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "dtype", [torch.float32, torch.float16, torch.bfloat16, torch.int64, torch.float64]
 )

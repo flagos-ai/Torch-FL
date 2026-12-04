@@ -54,6 +54,7 @@
 #include <ATen/native/UpSample.h>
 #else
 #include <ATen/Dispatch.h>
+#include <ATen/TensorIterator.h>
 #include <ATen/native/DistributionTemplates.h>
 #include <ATen/native/ScatterGatherChecks.h>
 #include <ATen/ops/view_as_complex_native.h>
@@ -365,6 +366,27 @@ void WrapperRecordStream(at::Tensor& self, at::Stream s) {
 #if defined(FLAGOS_ACCEL_DCU)
 at::Tensor ComplexComponents(const at::Tensor& self) {
   return at::native::view_as_real(self.resolve_conj().resolve_neg());
+}
+
+at::Tensor& HygonConjPhysicalOut(const at::Tensor& self, at::Tensor& out) {
+  // Apply ATen's unary output checks and resize before writing to out.
+  at::TensorIterator::unary_op(out, self);
+  if (!self.is_complex()) return out.copy_(self);
+
+  const bool negative = self.is_neg();
+  const bool conjugate = !self.is_conj();
+  auto source = self.is_conj() ? self.conj() : self;
+  if (negative) source = source._neg_view();
+  auto result = source.clone();
+  auto components = at::native::view_as_real(result);
+  const auto negate_component = [&components](int index) {
+    auto component = components.select(-1, index);
+    component.copy_(at::neg(component));
+  };
+  // A logical negative flips both components. Conjugation flips the imaginary part.
+  if (negative) negate_component(0);
+  if (conjugate != negative) negate_component(1);
+  return out.copy_(result);
 }
 
 at::Tensor& HygonScatterAddOut(
@@ -1451,6 +1473,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 #endif
 #if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)
   m.impl("aminmax.out", HygonAminmaxOut);
+  m.impl("conj_physical.out", HygonConjPhysicalOut);
   m.impl("scatter_add.out", HygonScatterAddOut);
   m.impl("native_batch_norm", HygonBatchNorm);
   m.impl("index_copy.out", DeviceIndexCopyOut);
