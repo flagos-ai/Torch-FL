@@ -3310,6 +3310,22 @@ class Transform(ast.NodeTransformer):
                 ast.parse("mask.is_nonzero()", mode="eval").body, node
             )
         if len(node.args) == 1 and not node.keywords:
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "view"
+                and self.annotation(node.func.value) == "torch.Tensor"
+                and self.annotation(node.args[0]) == "torch.dtype"
+            ):
+                # TorchScript otherwise interprets the dtype enum as a shape.
+                call = ast.Call(
+                    ast.parse(
+                        "torch.ops.flagos_source_native.view_dtype", mode="eval"
+                    ).body,
+                    [self.visit(node.func.value), self.visit(node.args[0])],
+                    [],
+                )
+                call._type = "torch.Tensor"
+                return ast.copy_location(call, node)
             if label == "torch.is_tensor":
                 kind = self.annotation(node.args[0])
                 if kind in {"torch.Tensor", "bool", "int", "float", "str", "None"}:

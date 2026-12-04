@@ -208,6 +208,30 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # The first main build needs a pinned wrapper before it can retain a MetaX
+  # compiler snapshot. Download it on a hosted worker without gating hardware.
+  metax-cache-tools:
+    name: Fetch the MetaX compiler cache wrapper
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download and verify ccache
+        run: python -I .github/scripts/native_host_ci_cache.py download-ccache "$RUNNER_TEMP/ccache.tar.gz"
+      - name: Retain the pinned compiler wrapper
+        uses: actions/upload-artifact@v4
+        with:
+          name: metax-native-host-cache-tools-v1
+          path: ${{ runner.temp }}/ccache.tar.gz
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 1
+
   # One hardware pipeline per configured platform. The reusable workflow reads
   # runner, image, timeout, and test groups from the validated plan snapshot.
   #
@@ -215,6 +239,8 @@ jobs:
   platform-pipeline:
     name: Platform pipeline (${{ matrix.platform }})
     needs: [resolve-checkout, discover-platforms]
+    # Check admission before expanding the matrix and requesting any runners.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     strategy:
       fail-fast: false
       matrix:
@@ -232,9 +258,17 @@ jobs:
 
   # Single required-check gate for branch protection.
   ci-complete:
-    name: ${{ github.event_name == 'pull_request' && 'PR hardware parity' || 'CI complete' }}
-    # A PR still needs a failing verdict when a required lane is cancelled.
-    if: always() && (github.event_name == 'pull_request' || !cancelled())
+    # GitHub treats skipped jobs as satisfying required contexts. Give the
+    # deferred check its own name so the required context stays pending.
+    name: >-
+      ${{ github.event_name != 'pull_request' && 'CI complete' ||
+          github.event.pull_request.draft == true && 'Draft hardware deferred' ||
+          'PR hardware parity' }}
+    # A ready PR still needs a failing verdict when a required lane is cancelled.
+    if: >-
+      ${{ always() &&
+          (github.event_name == 'pull_request' && github.event.pull_request.draft != true ||
+           github.event_name != 'pull_request' && !cancelled()) }}
     outputs:
       base_sha: ${{ needs.resolve-checkout.outputs.base_ref }}
     needs:

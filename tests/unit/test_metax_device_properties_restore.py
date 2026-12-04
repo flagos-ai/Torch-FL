@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit coverage for the MetaX device-properties current-device restore.
+"""Unit coverage for MetaX device properties and CUDA compatibility.
 
 ``_query_metax_device_properties`` has to move the maca runtime to the device it
 is probing, because mcMemGetInfo reports the *current* device's memory. Nothing
@@ -31,7 +31,7 @@ import importlib.util
 from pathlib import Path
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -50,6 +50,7 @@ _ATTRS = {
     16: 64,
     38: 8 * 1024 * 1024,
     10: 32,
+    1: 512,
     39: 1024,
     8: 49152,
     81: 131072,
@@ -144,6 +145,7 @@ def test_probe_restores_the_device_it_found():
     assert props.total_memory == 8192
     assert props.name == "MetaX Fake"
     assert props.L2_cache_size == 8 * 1024 * 1024
+    assert props.max_threads_per_block == 512
     assert runtime.meminfo_calls == 1
 
 
@@ -217,3 +219,48 @@ def test_cuda_device_count_uses_the_registered_runtime(
     assert cuda.Event is flagos.Event
     count.value = 3
     assert cuda.device_count() == 3
+
+
+@pytest.mark.parametrize("has_cuda_generator", [True, False])
+def test_cuda_shaped_generator_is_seeded_and_cached_per_device(
+    monkeypatch, has_cuda_generator
+):
+    generators = [Mock(), Mock()]
+    native = Mock(side_effect=generators)
+    fallback = Mock(side_effect=generators)
+    if not has_cuda_generator:
+        native.side_effect = RuntimeError(
+            "Cannot get CUDA generator without ATen_cuda library"
+        )
+    monkeypatch.setattr(
+        metax, "torch", SimpleNamespace(Generator=native, initial_seed=lambda: 17)
+    )
+    monkeypatch.setattr(metax, "_cuda_generators", {})
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_fl.accelerator.nvidia._cuda_compat",
+        SimpleNamespace(_CudaPhiloxGenerator=fallback),
+    )
+
+    assert metax._get_cuda_generator(0) is generators[0]
+    assert metax._get_cuda_generator(0) is generators[0]
+    assert metax._get_cuda_generator(1) is generators[1]
+    assert native.call_args_list == [call(device="cuda"), call(device="cuda")]
+    if has_cuda_generator:
+        fallback.assert_not_called()
+        for generator in generators:
+            generator.manual_seed.assert_called_once_with(17)
+    else:
+        assert fallback.call_args_list == [call(17), call(17)]
+
+
+def test_unexpected_cuda_generator_error_propagates(monkeypatch):
+    native = Mock(side_effect=RuntimeError("invalid generator context"))
+    monkeypatch.setattr(
+        metax, "torch", SimpleNamespace(Generator=native, initial_seed=lambda: 17)
+    )
+    monkeypatch.setattr(metax, "_cuda_generators", {})
+
+    with pytest.raises(RuntimeError, match="invalid generator context"):
+        metax._get_cuda_generator(0)
+    assert metax._cuda_generators == {}

@@ -154,6 +154,14 @@ FLAGGEMS_PINNED_OFF: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# The Native Host wheel's layout tests exercise these two compiled providers.
+# Keep the remaining measured holds in force for both MetaX wheel types.
+FLAGGEMS_PINNED_OFF["metax_native_host"] = tuple(
+    op
+    for op in FLAGGEMS_PINNED_OFF["metax"]
+    if op not in {"mul_.Tensor", "slice.Tensor"}
+)
+
 #: Seeded dropout routes are tracked separately.
 #:
 #: They are the one place where a conf's ``flaggems`` route is about the kernel
@@ -221,6 +229,7 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # 585 since `mm` joined: the default conf routes it to FlagGems so the
     # soft-lowp matrix claim has a registered key to follow.
     "metax": 586,
+    "metax_native_host": 606,
     # 0: the apple conf routes no operator to FlagGems -- its native MPSGraph
     # kernels serve what it accelerates and the rest reaches cpu_fallback.
     "apple": 0,
@@ -245,6 +254,7 @@ EXPECTED_SDPA_ROUTE: dict[str, str | None] = {
     "iluvatar": "iluvatar",
     "kunlunxin": "none",
     "metax": "flaggems",
+    "metax_native_host": "none",
     "apple": "none",
     "musa": "none",
     "ppu": "none",

@@ -62,6 +62,15 @@ When the Hygon plan or runner cannot use this schedule, the existing overlap
 starts the native build after the FlagGems Python override group, alongside
 ordinary wheel tests. FlagGems sharding then uses up to eight verified devices.
 
+MetaX builds and installs its default Native Host wheel before the first
+integration group. The installed package passes both wheel preflight and the
+FlagGems cohort check. When the SDK and Torch-FL verify four disjoint PCI device
+pairs, the portable, reference, FlagGems, common and native-source groups use
+private work directories and caches on those pairs. Startup and topology
+checks retain full device visibility. The ordered execution record retains
+all groups. An explicit device mask, partial plan or failed isolation probe
+selects the serial schedule.
+
 Commands have a 30-minute default deadline, overridable with
 `FLAGCICD_CASE_TIMEOUT`. Timeout and cancellation kill the command's process
 group. A dedicated Linux child subreaper also retains workers that detach and

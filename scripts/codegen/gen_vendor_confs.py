@@ -4164,6 +4164,7 @@ def render_native_host_config(
     base: dict,
     *,
     vendor_kernels: bool = True,
+    strict_routes: bool = True,
 ) -> str:
     """Render the configuration staged as backends_<platform>.conf in a wheel."""
     routes = native_host_routes(platform, base)
@@ -4218,10 +4219,15 @@ def render_native_host_config(
         if "argmax" in vendor_native_ops(platform):
             policy["operators"].append({"op": "argmax", "dtypes": ["Float"]})
         text = render_config_routes(text, platform, policy=policy)
+    fallback_policy = (
+        "This wheel rejects numerical CPU fallback."
+        if strict_routes
+        else "Uncovered operations use the platform's CPU fallback."
+    )
     return text.replace(
         "# Full-coverage config:",
-        "# Experimental CPU-Torch native-host build (FLAGOS_BUILD_NATIVE_HOST=1).\n"
-        "# These routes require the compiled hosts and reject numerical CPU fallback.\n#\n"
+        "# CPU-Torch Native Host build (FLAGOS_BUILD_NATIVE_HOST=1).\n"
+        f"# {fallback_policy}\n#\n"
         "# Full-coverage config:",
         1,
     )
