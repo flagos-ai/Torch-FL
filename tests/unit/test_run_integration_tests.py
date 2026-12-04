@@ -566,7 +566,7 @@ def test_hygon_parallel_schedule_starts_build_and_partitions_devices(
         assert observed[0] == "native_host_build"
     assert ordinary_masks == {"0,1", "2,3", "4", "5", "6", "7"}
     assert flaggems_masks == (
-        {"0,1,2", "3,4,5,6,7"} if flaggems_workers == "8" else set()
+        {"0,1,2,3", "4,5,6,7"} if flaggems_workers == "8" else set()
     )
     assert native_masks == {"0,1,2,3,4", "5,6", "7"}
 

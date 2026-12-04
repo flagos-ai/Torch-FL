@@ -35,11 +35,11 @@ ORDINARY = (
         ),
     ),
 )
-# SDPA is the longest main-ops shard. Three devices let it run separately
-# from the off-switch and other tests while the override group uses five.
+# The main-ops group has the longer critical path. Run both groups on four
+# devices each so the main-ops shards share work more evenly.
 FLAGGEMS = (
-    ((0, 1, 2), ("flaggems_ops",)),
-    ((3, 4, 5, 6, 7), ("flaggems_python_override",)),
+    ((0, 1, 2, 3), ("flaggems_ops",)),
+    ((4, 5, 6, 7), ("flaggems_python_override",)),
 )
 NATIVE = (
     ((0, 1, 2, 3, 4), ("common_regression",)),
