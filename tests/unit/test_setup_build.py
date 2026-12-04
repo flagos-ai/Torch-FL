@@ -749,6 +749,7 @@ def test_native_host_build_rejects_boxing(monkeypatch, clean_kernel_env):
         ("ascend", "mean.dim = ascend\n"),
         ("cambricon", "add.Tensor = flaggems\n"),
         ("cambricon", "add.Scalar = flaggems; Float,Half,BFloat16,Int:cambricon\n"),
+        ("hygon", "relu_ = flaggems\n"),
         ("metax", "bmm = flaggems; BFloat16:metax\n"),
         ("metax", "_log_softmax = flaggems\n"),
         ("thead", "bmm = flaggems; BFloat16:thead\n"),
