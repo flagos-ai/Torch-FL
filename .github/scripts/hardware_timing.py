@@ -6,6 +6,7 @@
 import argparse
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 import re
 import subprocess
 
@@ -60,6 +61,26 @@ def seconds(start, end):
     return None
 
 
+def runner_log_times(path):
+    start = end = None
+    cleanup_seen = False
+    try:
+        with path.open(encoding="utf-8-sig", errors="replace") as stream:
+            for line in stream:
+                raw, _, message = line.partition(" ")
+                stamp = timestamp(raw)
+                if stamp is None:
+                    continue
+                if start is None:
+                    start = stamp
+                cleanup_seen |= message.startswith("Cleaning up orphan processes")
+                if cleanup_seen:
+                    end = stamp
+    except FileNotFoundError:
+        pass
+    return start, end
+
+
 def phase_for_step(name):
     if name == "Receive verified published wheels":
         return "wheelhouse"
@@ -93,7 +114,7 @@ def native_host_time(child, integration_start, integration_end):
     return None
 
 
-def hardware_timings(jobs, *, children=(), now=None):
+def hardware_timings(jobs, *, children=(), now=None, runner_logs=None):
     if now is None:
         now = datetime.now(timezone.utc).timestamp()
     reports = {
@@ -116,7 +137,8 @@ def hardware_timings(jobs, *, children=(), now=None):
         created = timestamp(job.get("created_at"))
         completed = timestamp(job.get("completed_at"))
         assigned = bool(job.get("runner_id") or job.get("runner_name"))
-        setup = integration_start = integration_end = None
+        allocated = timestamp(job.get("started_at")) if assigned else None
+        setup = finished = integration_start = integration_end = None
         phases = dict.fromkeys(PHASES)
         for step in job.get("steps") or ():
             if step.get("conclusion") == "skipped":
@@ -128,6 +150,8 @@ def hardware_timings(jobs, *, children=(), now=None):
             )
             if name == "Set up job" and assigned:
                 setup = start
+            if name == "Complete job" and assigned:
+                finished = end
             phase = phase_for_step(name)
             span = seconds(start, end)
             if phase == "integration":
@@ -139,6 +163,10 @@ def hardware_timings(jobs, *, children=(), now=None):
             child, integration_start, integration_end
         )
         state = job.get("conclusion") or job.get("status")
+        if assigned and completed is not None and finished is None and runner_logs:
+            log_start, log_end = runner_log_times(runner_logs / f"{job['id']}.log")
+            if seconds(log_start, log_end) is not None:
+                setup, finished = log_start, log_end
         unassigned = None
         if not assigned and state in ACTIVE | {"cancelled", "timed_out"}:
             unassigned = seconds(created, completed if state not in ACTIVE else now)
@@ -149,10 +177,16 @@ def hardware_timings(jobs, *, children=(), now=None):
                 "attempt": job["run_attempt"],
                 "state": state if state in ACTIVE | CONCLUSIONS else "unknown",
                 "runner_assigned": assigned,
-                "queue_seconds": seconds(created, setup),
+                "queue_seconds": seconds(created, allocated),
                 "unassigned_seconds": unassigned,
-                "execution_seconds": seconds(setup, completed),
-                "running_seconds": seconds(setup, now) if state in ACTIVE else None,
+                "job_elapsed_seconds": seconds(allocated, completed),
+                "execution_seconds": seconds(setup, finished),
+                "completion_delay_seconds": seconds(finished, completed),
+                "running_seconds": (
+                    seconds(setup, now)
+                    if state in ACTIVE and finished is None
+                    else None
+                ),
                 "phases_seconds": phases,
             }
         )
@@ -172,8 +206,8 @@ def markdown(rows):
     lines = [
         "### Hardware CI timing",
         "",
-        "| Lane | Attempt | Result | Runner wait | Execution | Wheelhouse | Build env | Wheel | Integration | Native Host | Evidence |",
-        "| --- | ---: | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| Lane | Attempt | Result | Runner wait | Runner time | Completion delay | Wheelhouse | Build env | Wheel | Integration | Native Host | Evidence |",
+        "| --- | ---: | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for row in rows:
         wait = duration(row["queue_seconds"])
@@ -184,7 +218,7 @@ def markdown(rows):
             and row["queue_seconds"] is None
             and row["state"] in ACTIVE
         ):
-            wait = "Assigned, setup pending"
+            wait = "Assigned, time unavailable"
         execution = duration(row["execution_seconds"])
         if row["running_seconds"] is not None:
             execution = duration(row["running_seconds"]) + " so far"
@@ -194,13 +228,15 @@ def markdown(rows):
             row["state"],
             wait,
             execution,
+            duration(row["completion_delay_seconds"]),
             *(duration(row["phases_seconds"][phase]) for phase in PHASES),
         ]
         lines.append("| " + " | ".join(cells) + " |")
     lines.extend(
         (
             "",
-            "Runner wait starts at job creation and ends at the runner's setup step. "
+            "Runner wait ends at GitHub's allocation timestamp. Runner time ends "
+            "with runner cleanup. Completion delay ends at GitHub's job record. "
             "Native Host is part of the integration interval and may overlap tests.",
         )
     )
@@ -213,9 +249,15 @@ def main():
     parser.add_argument("--run", type=int, required=True)
     parser.add_argument("--attempt", type=int)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument(
+        "--runner-logs", type=Path, metavar="DIR", help="read local JOB_ID.log files"
+    )
     args = parser.parse_args()
     try:
-        rows = hardware_timings(list_jobs(args.repo, args.run, attempt=args.attempt))
+        rows = hardware_timings(
+            list_jobs(args.repo, args.run, attempt=args.attempt),
+            runner_logs=args.runner_logs,
+        )
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Could not measure workflow jobs ({error}).\n")
     print(json.dumps(rows, indent=2) if args.json else markdown(rows))

@@ -620,9 +620,13 @@ def test_hardware_timing_is_diagnostic_even_if_the_api_fails(tmp_path, monkeypat
                 "status": "completed",
                 "conclusion": "success",
                 "created_at": "2026-12-02T12:00:00Z",
+                "started_at": "2026-12-02T12:09:00Z",
                 "completed_at": "2026-12-02T12:40:00Z",
                 "runner_id": 12,
-                "steps": [{"name": "Set up job", "started_at": "2026-12-02T12:10:00Z"}],
+                "steps": [
+                    {"name": "Set up job", "started_at": "2026-12-02T12:10:00Z"},
+                    {"name": "Complete job", "completed_at": "2026-12-02T12:39:00Z"},
+                ],
             }
         ]
 
@@ -631,9 +635,10 @@ def test_hardware_timing_is_diagnostic_even_if_the_api_fails(tmp_path, monkeypat
     assert report["status"] == "passed"
     assert report["errors"] == []
     [timing] = report["hardware_timing"]
-    assert timing["execution_seconds"] == 1800
-    assert timing["queue_seconds"] == 600
-    assert "hygon | 1 | success | 10m 00s | 30m 00s" in summary.read_text()
+    assert timing["execution_seconds"] == 1740
+    assert timing["queue_seconds"] == 540
+    assert timing["completion_delay_seconds"] == 60
+    assert "hygon | 1 | success | 9m 00s | 29m 00s | 1m 00s" in summary.read_text()
 
 
 def test_entry_uses_trusted_control_code_and_pins_all_source_consumers():
