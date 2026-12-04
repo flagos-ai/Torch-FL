@@ -167,6 +167,7 @@ def test_hcu_precision_entries_are_installed_without_boxing():
         "cat",
         "_softmax",
         "mean.dim",
+        "random_.from",
         "rsqrt",
     } <= {row["op"] for row in record["catalog"]}
     assert all(row["vendor"] == "hygon" for row in record["catalog"])
@@ -258,6 +259,95 @@ def test_hcu_complex_randn_replays_the_explicit_generator(dtype):
     torch.testing.assert_close(
         actual.std(dim=0), torch.view_as_real(reference).std(dim=0), rtol=0, atol=0.075
     )
+
+
+@pytest.mark.parametrize(
+    "dtype,low,high",
+    [
+        (torch.bool, 0, 2),
+        (torch.uint8, 0, 17),
+        (torch.int8, -7, 11),
+        (torch.int16, -7, 11),
+        (torch.int32, -7, 11),
+        (torch.int64, -7, 11),
+        (torch.float16, -7, 11),
+        (torch.bfloat16, -7, 11),
+        (torch.float32, -7, 11),
+        (torch.float64, -7, 11),
+    ],
+)
+def test_hcu_bounded_random_writes_only_the_strided_output(dtype, low, high):
+    device = torch.device("flagos:0")
+    generator = torch.Generator(device=device).manual_seed(74)
+    storage = torch.zeros((257, 2), dtype=dtype).to(device)
+    output = storage[:, 1]
+    stream = torch.Stream(device=device)
+    with stream:
+        assert output.random_(low, high, generator=generator) is output
+    stream.synchronize()
+
+    samples = output.cpu()
+    assert samples.dtype == dtype
+    assert low <= samples.min().item() < samples.max().item() < high
+    if dtype.is_floating_point:
+        torch.testing.assert_close(samples, samples.trunc(), rtol=0, atol=0)
+    torch.testing.assert_close(storage[:, 0].cpu(), torch.zeros(257, dtype=dtype))
+
+
+@pytest.mark.parametrize("low,high", [(0, 2**42), (-(2**52), 2**49), (-(2**63), None)])
+def test_hcu_wide_random_replays_the_explicit_generator(low, high):
+    device = torch.device("flagos", min(1, torch.flagos.device_count() - 1))
+    generator = torch.Generator(device=device).manual_seed(74)
+    state = generator.get_state()
+    random_from = getattr(torch.ops.aten.random_, "from")
+    output = torch.empty(4096, dtype=torch.int64, device=device)
+    assert random_from(output, low, high, generator=generator) is output
+    samples = output.cpu()
+    assert low <= samples.min().item() and samples.max().item() > 2**32
+    if high is not None:
+        assert samples.max().item() < high
+    assert not torch.equal(generator.get_state(), state)
+
+    generator.set_state(state)
+    random_from(output, low, high, generator=generator)
+    torch.testing.assert_close(output.cpu(), samples, rtol=0, atol=0)
+
+
+def test_hcu_bounded_randint_replays_the_default_generator():
+    device = torch.device("flagos:0")
+    state = torch.flagos.get_rng_state(device)
+    try:
+        explicit = torch.Generator(device=device).manual_seed(74)
+        torch.empty(257, dtype=torch.int64, device=device).random_(
+            -7, 11, generator=explicit
+        )
+        assert torch.equal(torch.flagos.get_rng_state(device), state)
+        samples = torch.randint(-7, 11, (257,), device=device).cpu()
+        assert not torch.equal(torch.flagos.get_rng_state(device), state)
+        torch.flagos.set_rng_state(state, device)
+        replay = torch.randint(-7, 11, (257,), device=device).cpu()
+        torch.testing.assert_close(samples, replay, rtol=0, atol=0)
+    finally:
+        torch.flagos.set_rng_state(state, device)
+
+
+def test_hcu_random_range_validation_preserves_generator_state():
+    device = torch.device("flagos:0")
+    generator = torch.Generator(device=device).manual_seed(74)
+    state = generator.get_state()
+    empty = torch.empty(0, dtype=torch.int64, device=device)
+    assert empty.random_(0, 2, generator=generator) is empty
+    with pytest.raises(RuntimeError, match="from=.*to="):
+        empty.random_(2, 1, generator=generator)
+    assert torch.equal(generator.get_state(), state)
+
+    output = torch.empty(1, dtype=torch.int64, device=device)
+    with pytest.raises(RuntimeError, match="Expected a flagos generator"):
+        output.random_(0, 2, generator=torch.Generator())
+    if torch.flagos.device_count() > 1:
+        other = torch.Generator(device="flagos:1")
+        with pytest.raises(RuntimeError, match="Expected a generator for flagos:0"):
+            output.random_(0, 2, generator=other)
 
 
 @pytest.mark.parametrize(

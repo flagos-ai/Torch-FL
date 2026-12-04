@@ -24,7 +24,7 @@ from torchgen.model import DispatchKey, NativeFunctionsGroup
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from codegen_ops import schema_to_cpp_name, unified_sig
-from native_host_policy import precision_policy
+from native_host_policy import HYGON_RANDOM_FROM_DTYPES, precision_policy
 
 ROOT = Path(__file__).resolve().parents[2]
 ENTRY_PATH = ROOT / "csrc/aten/generated/native_vendor_entries.inc"
@@ -99,6 +99,10 @@ def validate_policy(policy):
         dtypes = {"Float", "BFloat16"}
         if row["family"] == "concatenate" and policy["vendor"] == "nvidia":
             dtypes.add("Long")
+        if row["family"] == "random_from":
+            if policy["vendor"] != "hygon" or row["op"] != "random_.from":
+                raise ValueError("unsupported native random range contract")
+            dtypes = set(HYGON_RANDOM_FROM_DTYPES)
         if set(row["dtypes"]) - dtypes:
             raise ValueError("unmeasured precision dtype")
         if row["family"] not in {
@@ -109,6 +113,7 @@ def validate_policy(policy):
             "foreach",
             "concatenate",
             "binary_pointwise",
+            "random_from",
         }:
             raise ValueError("unsupported native vendor family")
         if policy["vendor"] == "thead" and (
@@ -220,6 +225,18 @@ def render(policy):
             function, pointer, result, args, parent, fallback = foreach_metadata(
                 name, individual, backend_indices
             )
+        elif family == "random_from":
+            function = individual[name]
+            with native_function_manager(function):
+                pointer, result, args = unified_sig(function)
+            if result != "at::Tensor &" or args != [
+                ("at::Tensor &", "self"),
+                ("int64_t", "from"),
+                ("::std::optional<int64_t>", "to"),
+                ("::std::optional<at::Generator>", "generator"),
+            ]:
+                raise ValueError(f"unsupported random range argument boundary: {name}")
+            parent = "at::native::random_from_to_kernel"
         else:
             writes_output = family == "softmax_backward_out"
             group = groups.get(name.removesuffix(".out") if writes_output else name)
@@ -379,6 +396,8 @@ def render(policy):
             call = f"StructuredCall<{parent}>({call_args})"
         elif family == "softmax_backward_out":
             call = f"SoftmaxBackwardOut<{parent}>({call_args})"
+        elif family == "random_from":
+            call = f"RandomFrom({call_args})"
         scope = "VendorDeviceScope" if family == "blas" else "VendorScope"
         functions.append(
             f"{result} Entry_{index}({arguments}) {{\n"
@@ -401,7 +420,11 @@ def render(policy):
     source = (
         BANNER
         + '#include "precision_runtime.h"\n'
-        + ('#include "dtype_copy.h"\n' if policy["vendor"] == "hygon" else "")
+        + (
+            '#include "dtype_copy.h"\n#include "random_from.h"\n'
+            if policy["vendor"] == "hygon"
+            else ""
+        )
         + "".join(f"#include <{header}>\n" for header in sorted(headers))
         + "\nnamespace at::native::flagos::vendor {\n"
         + f"std::atomic<int64_t> hits[{len(catalog)}]{{}};\n"
