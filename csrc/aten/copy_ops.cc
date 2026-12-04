@@ -15,6 +15,7 @@
 #include <ATen/TensorIterator.h>
 #include <ATen/ops/_pin_memory.h>
 #include <ATen/ops/_to_copy.h>
+#include <ATen/ops/_local_scalar_dense_native.h>
 #include <ATen/ops/view_as_real_native.h>
 #include <ATen/ops/_to_copy_ops.h>
 #include <ATen/ops/copy_native.h>
@@ -1002,7 +1003,9 @@ at::Scalar _local_scalar_dense(const at::Tensor& self) {
       self.element_size(),
       MemcpyDeviceToHost,
       self);
-  return cpu_tensor.item();
+  // The public aten::item already dispatched on the device. Read the staged
+  // value directly so profiling records only that public call.
+  return at::native::_local_scalar_dense_cpu(cpu_tensor);
 }
 
 at::Tensor _to_copy(
