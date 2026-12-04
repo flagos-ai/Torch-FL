@@ -666,6 +666,21 @@ at::Tensor CallPythonOp_GenericKw(const char* func_name,
                                 std::vector<PyKwarg>(kwargs),python_dtype_for_fp8);
 }
 
+bool HasFlagGemsPythonOp(const char* func_name) {
+  const CallScope call;
+  auto& cache = GetCache();
+  cache.EnsureInitialized();
+  py::gil_scoped_acquire gil;
+  try {
+    return py::isinstance<py::function>(cache.OpsModule().attr(func_name));
+  } catch (const py::error_already_set& error) {
+    if (!error.matches(PyExc_AttributeError) && !error.matches(PyExc_ImportError)) {
+      throw;
+    }
+    return false;
+  }
+}
+
 at::Tensor CallPythonOp_Generic(const char* func_name, const std::vector<c10::IValue>& args) {
   std::vector<at::Tensor> native;
   if (TrySourceHost(func_name, args, {}, 1, native)) return native[0];
