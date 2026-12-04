@@ -7,6 +7,7 @@
   m.impl("_foreach_lerp_.Scalar", at::native::flagos::NativeVendorFallback_4);
   m.impl("_foreach_mul_.Scalar", at::native::flagos::NativeVendorFallback_5);
   m.impl("_foreach_sqrt", at::native::flagos::NativeVendorFallback_6);
+  m.impl("random_.from", WrapperRandomInplaceFrom);
   m.impl("silu_backward", at::native::flagos::NativeVendorFallback_18);
 #else
 #include <ATen/ops/_foreach_add_native.h>

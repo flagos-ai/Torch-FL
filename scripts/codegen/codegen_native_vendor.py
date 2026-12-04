@@ -327,6 +327,10 @@ def render(policy):
         )
         arguments = ", ".join(f"{kind} {arg_name}" for kind, arg_name in args)
         call_args = ", ".join(names)
+        if family == "random_from":
+            claims.append(
+                f"  m.impl({json.dumps(name)}, Wrapper{fn_type.removesuffix('Fn')});"
+            )
         if fallback:
             claims.append(
                 f"  m.impl({json.dumps(name)}, at::native::flagos::NativeVendorFallback_{index});"

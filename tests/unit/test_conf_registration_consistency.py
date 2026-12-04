@@ -400,6 +400,15 @@ def test_accelerated_routes_are_registered(platform):
 
 
 @pytest.mark.anyplatform
+def test_hygon_random_range_has_one_native_host_claim():
+    op = "random_.from"
+    fragments = PLATFORM_REGISTRATION["hygon"]["native_host"].split(";")
+    claims = [path for path in fragments if op in _registered_ops(ATEN_DIR / path)]
+    assert len(claims) == 1
+    assert op not in _platform_registered("hygon")
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("platform", CONF_MATCHES_REGISTRATION_PLATFORMS)
 def test_registered_ops_are_never_left_at_none(platform):
     """A registered op left at ``none`` sends a real kernel to ``cpu_fallback``.
