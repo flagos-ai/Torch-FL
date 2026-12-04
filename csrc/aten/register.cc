@@ -795,7 +795,6 @@ at::Tensor& DeviceAdvancedIndexOut(const at::Tensor& self,
   return out.copy_(selected.reshape(plan.output_shape));
 }
 
-#if defined(FLAGOS_ACCEL_CUDA)
 at::Tensor ReplaceDevicePositions(const at::Tensor& input, int64_t dim,
                                   const at::Tensor& positions, const at::Tensor& updates) {
   // Pick the last value for repeated positions using an integer max. The
@@ -838,6 +837,7 @@ at::Tensor& DeviceIndexCopyOut(const at::Tensor& self, int64_t dim,
   return out.copy_(result.reshape(self.sizes()));
 }
 
+#if defined(FLAGOS_ACCEL_CUDA)
 at::Tensor& DeviceAdvancedIndexPut(
     at::Tensor& self, const c10::List<std::optional<at::Tensor>>& raw,
     const at::Tensor& values, bool accumulate) {
@@ -1453,6 +1453,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("aminmax.out", HygonAminmaxOut);
   m.impl("scatter_add.out", HygonScatterAddOut);
   m.impl("native_batch_norm", HygonBatchNorm);
+  m.impl("index_copy.out", DeviceIndexCopyOut);
   m.impl("index_fill_.int_Scalar", HygonIndexFillScalar);
   m.impl("index_fill_.int_Tensor", HygonIndexFillTensor);
   m.impl("random_", HygonRandom);
