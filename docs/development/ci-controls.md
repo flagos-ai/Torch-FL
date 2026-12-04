@@ -173,12 +173,14 @@ The plan job verifies the snapshot and emits each planned lane's configuration
 as an Actions matrix row. The hardware job can enter its runner queue as soon
 as its prerequisites pass. Before setup it checks the planned repository, source
 and control commits, profile, run, producer attempt, requested platform and
-actual checkout. The final gate verifies the retained plan artifact and compares
-the reports with its group inventory. Standalone runs load their configuration
-in the hosted configuration job. The loader reuses the control checkout when
-the source repository and commit match. Source data for a different revision
-uses a separate directory alongside the trusted `github.workflow_sha` checkout.
-Paths in the configuration are relative to the hardware job's checkout.
+actual checkout. The platform report uses that verification result when the
+hosted configuration job was skipped. The final gate verifies the retained plan
+artifact and compares the reports with its group inventory. Standalone runs
+load their configuration in the hosted configuration job. The loader reuses the
+control checkout when the source repository and commit match. Source data for a
+different revision uses a separate directory alongside the trusted
+`github.workflow_sha` checkout. Paths in the configuration are relative to the
+hardware job's checkout.
 
 One planning call reads each platform file once. Routing, manifest composition
 and configuration fingerprinting share the parsed data and the original bytes.

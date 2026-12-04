@@ -964,11 +964,43 @@ def test_cancelled_configuration_is_reported_as_cancelled(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    "loader,checkout,expected_configuration,expected_status",
+    [
+        ("skipped", "success", "success", "passed"),
+        ("skipped", "failure", "failure", "infra_error"),
+        ("skipped", "cancelled", "cancelled", "cancelled"),
+        ("skipped", "skipped", "skipped", "infra_error"),
+        ("skipped", "", "skipped", "infra_error"),
+        ("failure", "success", "failure", "infra_error"),
+    ],
+)
+def test_platform_report_requires_successful_lane_configuration(
+    tmp_path, loader, checkout, expected_configuration, expected_status
+):
+    raw_reports(tmp_path)
+    results = jobs()
+    results["configuration"]["result"] = loader
+    results["integration-tests"]["outputs"]["planned_checkout"] = checkout
+    report = REPORTER.platform_report(plan(), "nvidia", results, tmp_path, 1)
+    assert report["configuration_result"] == expected_configuration
+    assert report["status"] == expected_status
+
+
 def test_workflow_stage_recorder_and_platform_report_use_the_same_contract(tmp_path):
     workflow = yaml.safe_load(
         (ROOT / ".github/workflows/integration-tests.yml").read_text()
     )
     job = workflow["jobs"]["integration-tests"]
+    checkout = next(
+        step
+        for step in job["steps"]
+        if step.get("name") == "Verify the planned checkout"
+    )
+    assert (
+        job["outputs"]["planned_checkout"]
+        == "${{ steps." + checkout["id"] + ".outcome }}"
+    )
     record = next(step for step in job["steps"] if step.get("id") == "execution")
     output = tmp_path / "output"
     env = {

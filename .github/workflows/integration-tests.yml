@@ -127,6 +127,7 @@ jobs:
       matrix:
         lane: ${{ fromJSON(format('[{0}]', inputs.lane_configuration || needs.configuration.outputs.lane_configuration)) }}
     outputs:
+      planned_checkout: ${{ steps.planned-checkout.outcome }}
       stages: ${{ steps.execution.outputs.stages }}
       run_attempt: ${{ steps.execution.outputs.run_attempt }}
     runs-on: ${{ matrix.lane.runner_labels }}
@@ -146,6 +147,7 @@ jobs:
           persist-credentials: false
 
       - name: Verify the planned checkout
+        id: planned-checkout
         if: inputs.lane_configuration != ''
         env:
           PLAN_SOURCE_SHA: ${{ fromJSON(inputs.execution_plan_context || '{}').source_sha }}
