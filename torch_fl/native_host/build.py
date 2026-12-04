@@ -978,7 +978,12 @@ def main():
         elif full_build and vendor == "hygon":
             # These Hygon routes use public exports outside _FULL_CONFIG.
             args.functions = sorted(
-                {*args.functions, "batch_norm", "scaled_dot_product_attention"}
+                {
+                    *args.functions,
+                    "batch_norm",
+                    "poisson",
+                    "scaled_dot_product_attention",
+                }
             )
         functions = [getattr(flag_gems, name) for name in args.functions]
         registry_functions = [
@@ -1003,6 +1008,15 @@ def main():
         ]
         if compatibility_functions:
             manifest["compatibility_ops"] = {reductions.__name__: compatibility_names}
+        if full_build and vendor == "hygon":
+            from torch_fl.compat.flaggems import hygon_rng
+
+            manifest.setdefault("compatibility_ops", {})[hygon_rng.__name__] = list(
+                hygon_rng.__all__
+            )
+            compatibility_functions.extend(
+                getattr(hygon_rng, name) for name in hygon_rng.__all__
+            )
         software_scaled_mm = getattr(torch.ops.flagos, "_has_software_scaled_mm", None)
         if full_build and software_scaled_mm is not None and software_scaled_mm():
             from torch_fl.quantization import _scaled_mm_kernel

@@ -827,6 +827,8 @@ class Hosts:
             compiled = self.modules[module_name]
             for name in names:
                 setattr(original, name, getattr(compiled, name))
+            if module_name == "torch_fl.compat.flaggems.hygon_rng":
+                original.register()
         if self.manifest.get("typed_hosts"):
             from .typed import activate
 

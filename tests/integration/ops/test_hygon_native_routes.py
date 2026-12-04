@@ -145,6 +145,83 @@ def test_hcu_solve_ex_broadcasts_matrix_rhs_on_current_stream(dtype):
     torch.testing.assert_close(info.cpu(), expected_info)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_hcu_native_gamma_and_dirichlet_share_the_explicit_generator(dtype):
+    device = "flagos:0"
+    concentration = torch.tensor([0.4, 2.0], dtype=dtype).repeat(8192, 1).to(device)
+    generator = torch.Generator(device=device).manual_seed(107)
+    initial = generator.get_state()
+    default = torch_fl.flagos.get_rng_state(0).clone()
+
+    gamma = torch._standard_gamma(concentration, generator=generator).cpu()
+    simplex = torch._sample_dirichlet(concentration, generator=generator).cpu()
+    assert torch.equal(torch_fl.flagos.get_rng_state(0), default)
+    generator.set_state(initial)
+    torch.testing.assert_close(
+        gamma,
+        torch._standard_gamma(concentration, generator=generator).cpu(),
+        rtol=0,
+        atol=0,
+    )
+    assert (gamma > 0).all() and (simplex > 0).all()
+    torch.testing.assert_close(
+        gamma.mean(dim=0), torch.tensor([0.4, 2.0], dtype=dtype), atol=0.06, rtol=0
+    )
+    torch.testing.assert_close(
+        simplex.sum(dim=-1),
+        torch.ones(simplex.shape[0], dtype=dtype),
+        rtol=0,
+        atol=1e-6,
+    )
+
+
+def test_hcu_native_bernoulli_checks_broadcast_probabilities_on_strided_double_output():
+    device = "flagos:0"
+    storage = torch.full((1024, 6), -1.0, dtype=torch.float64, device=device)
+    output = storage[:, ::2]
+    probabilities = torch.tensor([0.0, 0.4, 1.0], dtype=torch.float64, device=device)
+    generator = torch.Generator(device=device).manual_seed(301)
+    initial = generator.get_state()
+    default = torch_fl.flagos.get_rng_state(0).clone()
+
+    assert output.bernoulli_(probabilities, generator=generator) is output
+    first = output.cpu()
+    generator.set_state(initial)
+    torch.testing.assert_close(
+        output.bernoulli_(probabilities, generator=generator).cpu(),
+        first,
+        rtol=0,
+        atol=0,
+    )
+    assert torch.equal(torch_fl.flagos.get_rng_state(0), default)
+    assert (first[:, 0] == 0).all() and (first[:, 2] == 1).all()
+    assert abs(first[:, 1].mean().item() - 0.4) < 0.09
+    assert (storage.cpu()[:, 1::2] == -1).all()
+    with pytest.raises(RuntimeError, match="between 0 and 1"):
+        output.bernoulli_(torch.tensor(1.1, device=device), generator=generator)
+    torch.testing.assert_close(output.cpu(), first, rtol=0, atol=0)
+
+
+def test_hcu_native_randperm_preserves_strided_output_and_explicit_state():
+    n = 262_144
+    device = "flagos:0"
+    storage = torch.full((n * 2,), -1, dtype=torch.int64, device=device)
+    output = storage[::2]
+    generator = torch.Generator(device=device).manual_seed(419)
+    initial = generator.get_state()
+    default = torch_fl.flagos.get_rng_state(0).clone()
+    assert torch.randperm(n, generator=generator, out=output) is output
+    first = output.cpu()
+    assert torch.equal(first.sort().values, torch.arange(n))
+    assert (storage.cpu()[1::2] == -1).all()
+    generator.set_state(initial)
+    assert torch.equal(
+        first, torch.randperm(n, device=device, generator=generator).cpu()
+    )
+    assert torch.equal(torch_fl.flagos.get_rng_state(0), default)
+    assert torch.randperm(0, device=device).numel() == 0
+
+
 def test_hcu_cat_out_rejects_input_alias():
     value = torch.ones(3, 7, device="flagos")
     with pytest.raises(RuntimeError, match="single memory location|overlap"):
