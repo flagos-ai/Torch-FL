@@ -250,10 +250,17 @@ jobs:
           fi
           printf 'directory=%s\nartifact=%s\n' "$cache" "$artifact" >> "$GITHUB_OUTPUT"
 
+          main_seed=""
+          if [[ "$MAIN_SEED_RUN" =~ ^[1-9][0-9]*$ && "$MAIN_SEED_RUN" != "$GITHUB_RUN_ID" ]]; then
+            main_seed="$MAIN_SEED_RUN"
+          fi
           if (( GITHUB_RUN_ATTEMPT > 1 )); then
             printf 'restore_run=%s\nrestore_name=%s\n' "$GITHUB_RUN_ID" "$artifact" >> "$GITHUB_OUTPUT"
-          elif [[ "$MAIN_SEED_RUN" =~ ^[1-9][0-9]*$ && "$MAIN_SEED_RUN" != "$GITHUB_RUN_ID" ]]; then
-            printf 'restore_run=%s\nrestore_name=%s\n' "$MAIN_SEED_RUN" "$main_artifact" >> "$GITHUB_OUTPUT"
+            if [[ -n "$main_seed" ]]; then
+              printf 'fallback_run=%s\nfallback_name=%s\n' "$main_seed" "$main_artifact" >> "$GITHUB_OUTPUT"
+            fi
+          elif [[ -n "$main_seed" ]]; then
+            printf 'restore_run=%s\nrestore_name=%s\n' "$main_seed" "$main_artifact" >> "$GITHUB_OUTPUT"
           fi
 
           workspace="$(dirname "${RUNNER_WORKSPACE:-${GITHUB_WORKSPACE}/..}")"
@@ -274,8 +281,8 @@ jobs:
             printf 'Hygon workspace ID: %s\n' "$workspace_id"
           fi
 
-      # First attempts can take a seed from main. Retries use their own run's
-      # artifact so a fork's new outputs stay within that workflow run.
+      # Use the verified main seed on first attempts. Retries prefer the same
+      # run's artifact. Artifacts created by tested PR code stay in its run.
       - name: Restore Hygon Native Host cache
         id: hygon-cache-restore
         if: steps.hygon-cache.outcome == 'success' && steps.hygon-cache.outputs.restore_run != ''
@@ -298,14 +305,61 @@ jobs:
           TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
         run: python .github/scripts/hygon_native_host_cache.py --verify "$CACHE_DIR"
 
+      - name: Restore the main Hygon Native Host cache after a retry miss
+        id: hygon-cache-fallback
+        if: >-
+          ${{ !cancelled() && steps.hygon-cache.outcome == 'success' &&
+              steps.hygon-cache.outputs.fallback_run != '' &&
+              steps.hygon-cache-verify.outcome != 'success' }}
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: ${{ steps.hygon-cache.outputs.fallback_name }}
+          run-id: ${{ steps.hygon-cache.outputs.fallback_run }}
+          github-token: ${{ github.token }}
+          path: ${{ steps.hygon-cache.outputs.directory }}/main
+
+      - name: Verify the fallback Hygon Native Host cache
+        id: hygon-cache-fallback-verify
+        if: steps.hygon-cache-fallback.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CACHE_DIR: ${{ steps.hygon-cache.outputs.directory }}/main
+          TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
+        run: python .github/scripts/hygon_native_host_cache.py --verify "$CACHE_DIR"
+
+      - name: Select Hygon Native Host cache for the build
+        id: hygon-cache-selected
+        if: steps.hygon-cache.outcome == 'success'
+        continue-on-error: true
+        env:
+          CACHE_ROOT: ${{ steps.hygon-cache.outputs.directory }}
+          PRIMARY_VERIFIED: ${{ steps.hygon-cache-verify.outcome == 'success' }}
+          FALLBACK_VERIFIED: ${{ steps.hygon-cache-fallback-verify.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          location=fresh
+          source=cold
+          if [[ "$PRIMARY_VERIFIED" == true ]]; then
+            location=restored
+            source=main
+            if (( GITHUB_RUN_ATTEMPT > 1 )); then source=attempt; fi
+          elif [[ "$FALLBACK_VERIFIED" == true ]]; then
+            location=main
+            source=main
+          fi
+          printf 'path=%s/%s\nsource=%s\n' "$CACHE_ROOT" "$location" "$source" >> "$GITHUB_OUTPUT"
+
       - name: Build wheel
         id: build
         env:
           TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
           TORCH_FL_CI_NATIVE_HOST_CACHE: ${{ fromJSON(needs.configuration.outputs.integration_environment).TORCH_FL_CI_NATIVE_HOST_CACHE }}
-          TORCH_FL_CI_HYGON_CACHE_SNAPSHOT: ${{ steps.hygon-cache.outcome == 'success' && '1' || '' }}
-          TORCH_FL_CI_NATIVE_HOST_CACHE_DIR: ${{ steps.hygon-cache.outcome == 'success' && format('{0}/{1}', steps.hygon-cache.outputs.directory, steps.hygon-cache-verify.outcome == 'success' && 'restored' || 'fresh') || '' }}
-          TORCH_FL_CI_NATIVE_HOST_CACHE_SOURCE: ${{ steps.hygon-cache-verify.outcome == 'success' && (github.run_attempt == 1 && 'main' || 'attempt') || 'cold' }}
+          TORCH_FL_CI_HYGON_CACHE_SNAPSHOT: ${{ steps.hygon-cache-selected.outcome == 'success' && '1' || '' }}
+          TORCH_FL_CI_NATIVE_HOST_CACHE_DIR: ${{ steps.hygon-cache-selected.outputs.path }}
+          TORCH_FL_CI_NATIVE_HOST_CACHE_SOURCE: ${{ steps.hygon-cache-selected.outputs.source || 'cold' }}
         run: |
           if [[ "$FLAGCICD_NATIVE_HOST_DEFAULT" == 1 ]]; then
             bash .github/scripts/build_native_hosts_ci.sh --build-default
@@ -395,9 +449,9 @@ jobs:
           INTEGRATION_TESTS: ${{ needs.configuration.outputs.integration_tests }}
           INTEGRATION_ENVIRONMENT: ${{ needs.configuration.outputs.integration_environment }}
           TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
-          TORCH_FL_CI_HYGON_CACHE_SNAPSHOT: ${{ steps.hygon-cache.outcome == 'success' && '1' || '' }}
-          TORCH_FL_CI_NATIVE_HOST_CACHE_DIR: ${{ steps.hygon-cache.outcome == 'success' && format('{0}/{1}', steps.hygon-cache.outputs.directory, steps.hygon-cache-verify.outcome == 'success' && 'restored' || 'fresh') || '' }}
-          TORCH_FL_CI_NATIVE_HOST_CACHE_SOURCE: ${{ steps.hygon-cache-verify.outcome == 'success' && (github.run_attempt == 1 && 'main' || 'attempt') || 'cold' }}
+          TORCH_FL_CI_HYGON_CACHE_SNAPSHOT: ${{ steps.hygon-cache-selected.outcome == 'success' && '1' || '' }}
+          TORCH_FL_CI_NATIVE_HOST_CACHE_DIR: ${{ steps.hygon-cache-selected.outputs.path }}
+          TORCH_FL_CI_NATIVE_HOST_CACHE_SOURCE: ${{ steps.hygon-cache-selected.outputs.source || 'cold' }}
           METAL_DEVICE_WRAPPER_TYPE: ${{ env.METAL_DEVICE_WRAPPER_TYPE }}
           TORCH_FL_MPS_HIGH_WATERMARK_RATIO: ${{ env.TORCH_FL_MPS_HIGH_WATERMARK_RATIO }}
           TORCH_FL_MPS_LOW_WATERMARK_RATIO: ${{ env.TORCH_FL_MPS_LOW_WATERMARK_RATIO }}
@@ -415,7 +469,7 @@ jobs:
       - name: Check Hygon Native Host cache eligibility
         id: hygon-cache-ready
         if: >-
-          ${{ !cancelled() && steps.hygon-cache.outcome == 'success' &&
+          ${{ !cancelled() && steps.hygon-cache-selected.outcome == 'success' &&
               (github.run_attempt == 1 || steps.hygon-cache-verify.outcome != 'success') &&
               (steps.integration-tests.outcome != 'skipped' ||
                (env.FLAGCICD_NATIVE_HOST_DEFAULT == '1' && steps.install.outcome == 'success')) }}
@@ -423,7 +477,7 @@ jobs:
         timeout-minutes: 1
         env:
           DEFAULT_WHEEL_INSTALLED: ${{ env.FLAGCICD_NATIVE_HOST_DEFAULT == '1' && steps.install.outcome == 'success' }}
-          CACHE_DIR: ${{ steps.hygon-cache.outputs.directory }}/${{ steps.hygon-cache-verify.outcome == 'success' && 'restored' || 'fresh' }}
+          CACHE_DIR: ${{ steps.hygon-cache-selected.outputs.path }}
           TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
         run: |
           python - <<'PYCODE'

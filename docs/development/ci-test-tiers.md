@@ -39,8 +39,9 @@ alongside Cython output as an Actions artifact after the Native Host build
 and preflight pass.
 On a first attempt, CI can restore a seed from an earlier push to main.
 GitHub-hosted CI selects that producer before dispatching the hardware matrix.
-Retries restore their own run's artifact. Fork pull requests publish their
-snapshots for retries of the same run.
+Retries prefer their own run's artifact and try the selected main seed when
+the first snapshot is unavailable or fails verification. Fork pull requests
+publish snapshots for retries of the same run.
 
 Every restore checks the image, interpreter ABI, installed dependency versions,
 version pins, and the digest of every cached file. Each job builds in a fresh

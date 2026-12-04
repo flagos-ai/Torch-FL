@@ -36,6 +36,11 @@ def test_hygon_ci_only_builds_with_a_verified_restored_cache():
     restore = next(step for step in steps if step.get("id") == "hygon-cache-restore")
     build = next(step for step in steps if step.get("id") == "build")
     verify = next(step for step in steps if step.get("id") == "hygon-cache-verify")
+    fallback = next(step for step in steps if step.get("id") == "hygon-cache-fallback")
+    fallback_verify = next(
+        step for step in steps if step.get("id") == "hygon-cache-fallback-verify"
+    )
+    select = next(step for step in steps if step.get("id") == "hygon-cache-selected")
     integration = next(step for step in steps if step.get("id") == "integration-tests")
     eligibility = next(step for step in steps if step.get("id") == "hygon-cache-ready")
     save = next(
@@ -47,6 +52,9 @@ def test_hygon_ci_only_builds_with_a_verified_restored_cache():
         steps.index(prepare)
         < steps.index(restore)
         < steps.index(verify)
+        < steps.index(fallback)
+        < steps.index(fallback_verify)
+        < steps.index(select)
         < steps.index(build)
         < steps.index(integration)
     )
@@ -66,33 +74,58 @@ def test_hygon_ci_only_builds_with_a_verified_restored_cache():
     assert restore["with"]["path"].endswith("/restored")
     assert verify["if"] == "steps.hygon-cache-restore.outcome == 'success'"
     assert verify["env"]["CACHE_DIR"] == restore["with"]["path"]
-    assert (
-        "steps.hygon-cache-verify.outcome == 'success' && 'restored' || 'fresh'"
-        in cache_dir
+    assert "steps.hygon-cache-verify.outcome != 'success'" in fallback["if"]
+    assert "steps.hygon-cache.outputs.fallback_run != ''" in fallback["if"]
+    assert fallback["with"]["run-id"] == "${{ steps.hygon-cache.outputs.fallback_run }}"
+    assert fallback["with"]["name"] == "${{ steps.hygon-cache.outputs.fallback_name }}"
+    assert fallback["with"]["github-token"] == "${{ github.token }}"
+    assert fallback["with"]["path"].endswith("/main")
+    assert fallback_verify["if"] == "steps.hygon-cache-fallback.outcome == 'success'"
+    assert fallback_verify["env"]["CACHE_DIR"] == fallback["with"]["path"]
+    assert verify["run"] == fallback_verify["run"]
+    assert select["env"]["PRIMARY_VERIFIED"] == (
+        "${{ steps.hygon-cache-verify.outcome == 'success' }}"
     )
+    assert select["env"]["FALLBACK_VERIFIED"] == (
+        "${{ steps.hygon-cache-fallback-verify.outcome == 'success' }}"
+    )
+    assert cache_dir == "${{ steps.hygon-cache-selected.outputs.path }}"
+    assert eligibility["env"]["CACHE_DIR"] == cache_dir
     assert save["with"]["name"] == "${{ steps.hygon-cache.outputs.artifact }}"
     assert save["with"]["path"] == "${{ steps.hygon-cache-ready.outputs.path }}/"
     assert "steps.hygon-cache-verify.outcome != 'success'" in eligibility["if"]
     assert "!cancelled()" in eligibility["if"]
     assert "!cancelled()" in save["if"]
     assert "steps.hygon-cache-ready.outputs.path != ''" in save["if"]
-    assert all(step["continue-on-error"] for step in (restore, verify, save))
+    assert all(
+        step["continue-on-error"]
+        for step in (restore, verify, fallback, fallback_verify, select, save)
+    )
+    ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    seed = next(
+        step
+        for step in ci["jobs"]["discover-platforms"]["steps"]
+        if step.get("id") == "hygon-seed"
+    )
+    assert seed["if"] == "contains(fromJSON(steps.detect.outputs.platforms), 'hygon')"
 
 
 @pytest.mark.parametrize(
-    ("producer", "attempt", "seed", "restore_run", "restore_main"),
+    ("producer", "attempt", "seed", "restore_run", "restore_main", "fallback_run"),
     [
-        (False, 1, "", None, False),
-        (False, 1, "123", "123", True),
-        (False, 1, "456", None, False),
-        (False, 1, "not-a-run", None, False),
-        (False, 2, "123", "456", False),
-        (True, 1, "123", "123", True),
-        (True, 2, "123", "456", True),
+        (False, 1, "", None, False, None),
+        (False, 1, "123", "123", True, None),
+        (False, 1, "456", None, False, None),
+        (False, 1, "not-a-run", None, False, None),
+        (False, 2, "123", "456", False, "123"),
+        (False, 2, "456", "456", False, None),
+        (False, 2, "not-a-run", "456", False, None),
+        (True, 1, "123", "123", True, None),
+        (True, 2, "123", "456", True, "123"),
     ],
 )
 def test_hygon_ci_selects_cache_by_event_and_attempt(
-    tmp_path, producer, attempt, seed, restore_run, restore_main
+    tmp_path, producer, attempt, seed, restore_run, restore_main, fallback_run
 ):
     prepare = next(
         step for step in integration_steps() if step.get("id") == "hygon-cache"
@@ -134,6 +167,45 @@ def test_hygon_ci_selects_cache_by_event_and_attempt(
         assert values["restore_name"] == expected_artifact
     else:
         assert "restore_name" not in values
+    assert values.get("fallback_run") == fallback_run
+    assert values.get("fallback_name") == (main_artifact if fallback_run else None)
+
+
+@pytest.mark.parametrize(
+    ("attempt", "primary", "fallback", "location", "source"),
+    [
+        (1, True, False, "restored", "main"),
+        (1, False, False, "fresh", "cold"),
+        (2, True, False, "restored", "attempt"),
+        (2, False, True, "main", "main"),
+        (2, False, False, "fresh", "cold"),
+    ],
+)
+def test_hygon_ci_uses_the_verified_retry_cache_for_build_and_save(
+    tmp_path, attempt, primary, fallback, location, source
+):
+    select = next(
+        step for step in integration_steps() if step.get("id") == "hygon-cache-selected"
+    )
+    output = tmp_path / "output"
+    cache = tmp_path / "cache"
+    subprocess.run(
+        ["bash", "-e", "-c", select["run"]],
+        env={
+            **os.environ,
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_RUN_ATTEMPT": str(attempt),
+            "CACHE_ROOT": str(cache),
+            "PRIMARY_VERIFIED": str(primary).lower(),
+            "FALLBACK_VERIFIED": str(fallback).lower(),
+        },
+        check=True,
+        timeout=10,
+    )
+    assert output.read_text().splitlines() == [
+        f"path={cache / location}",
+        f"source={source}",
+    ]
 
 
 @pytest.mark.parametrize("build_status", [None, "not_run", "failed", "passed"])
