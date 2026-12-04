@@ -204,17 +204,7 @@ def profiler_capabilities():
 
 @pytest.fixture(scope="module")
 def profile_result():
-    """Capture one common workload and export it as a Chrome trace.
-
-    The MetaX MCPTI tracer currently segfaults while Kineto processes the
-    captured trace, before any contract assertion can run. Keep the shared
-    contract honest by skipping the fixture on that platform until the tracer
-    can safely export this workload.
-
-    """
-    if detect_platform() == "metax":
-        pytest.skip("MetaX profiler trace export is currently unstable")
-
+    """Capture one common workload and export it as a Chrome trace."""
     torch = _torch_module()
     device = _torch_device()
     x = torch.randn(1024, 1024, device=device)
