@@ -220,12 +220,15 @@ def cache_environment(source, temporary, resources):
     # the generated Native Host extensions.
     for language in ("C", "CXX"):
         environment.setdefault(f"CMAKE_{language}_COMPILER_LAUNCHER", str(binary))
+    base_directory = source
     if cache_vendor() == "nvidia":
         environment.setdefault("CMAKE_CUDA_COMPILER_LAUNCHER", str(binary))
+        # The pinned Torch headers are in the venv beside the staged source.
+        base_directory = source.parent
     return {
         **environment,
         "_TORCH_FL_NATIVE_HOST_CCACHE": str(binary),
-        "CCACHE_BASEDIR": str(source),
+        "CCACHE_BASEDIR": str(base_directory),
         "CCACHE_COMPILERCHECK": "content",
         "CCACHE_CONFIGPATH": str(config),
         "CCACHE_DIR": str(objects),

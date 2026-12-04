@@ -488,7 +488,7 @@ if(FLAGOS_BUILD_FLAGGEMS_CPP AND _flagos_is_ascend)
 endif()
 
 target_compile_definitions(${LIBRARY_NAME} PRIVATE
-    FLAGOS_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+    "$<$<COMPILE_LANGUAGE:CXX>:FLAGOS_SOURCE_ROOT=\"${CMAKE_SOURCE_DIR}\">"
 )
 
 # Compile the generated FlagGems Python-path kernels (guarded by this macro) and
