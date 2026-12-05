@@ -8,8 +8,12 @@ import importlib.metadata
 import importlib.util
 import inspect
 import json
+import os
 from pathlib import Path
+import shlex
+import shutil
 import sys
+import sysconfig
 from types import SimpleNamespace
 
 import torch
@@ -18,8 +22,7 @@ from .frontend import Frontend
 from .ir import emit, HEADER
 from .hooks import compile_hook
 from .coverage import discover_variants, write_coverage
-from .entries import emit_entries, typed_signature, HEADER as TYPED_HEADER
-from .shards import Callback, ShardedBuildExt, write_sources
+from .entries import emit_entries, HEADER as TYPED_HEADER
 
 
 class Recorder:
@@ -185,6 +188,27 @@ inline c10::IValue SourceValue(c10::IValue value) {
 """
 
 
+def _write_host_shards(build_temp, prologue, declarations, epilogue, jobs):
+    """Keep the bindings in one translation unit and compile the hosts beside it."""
+    host_dir = build_temp / "host_shards"
+    host_dir.mkdir(exist_ok=True)
+    binding = host_dir / "bindings.cpp"
+    binding.write_text(
+        prologue
+        + "\n".join(signature for signature, _ in declarations)
+        + "\n"
+        + epilogue
+    )
+    sources = [binding]
+    for index in range(jobs):
+        path = host_dir / f"hosts_{index}.cpp"
+        path.write_text(
+            HEADER + "\n".join(code for _, code in declarations[index::jobs])
+        )
+        sources.append(path)
+    return sources
+
+
 def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, jobs=1):
     from setuptools import Extension, Distribution
     from torch_fl import _build_config
@@ -265,7 +289,7 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, 
         "descriptor(Tensor base, int[] shape, int[] strides, int[] block_shape, str padding) -> Any",
         alias_analysis="CONSERVATIVE",
     )
-    graphs = {}
+    declarations = []
     successful = []
     failed = []
     sample = None
@@ -332,9 +356,10 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, 
                 emit(f.graph, function_name="Grid" + str(i), binding=False)
                 for i, f in enumerate(grids)
             )
-            code += "\n" + emit(
+            forward = emit(
                 graph, binding=False, grid_slots=frontend.kernel_slots, slot_tables=True
             )
+            code += "\n" + forward
             graph_args = list(scripted.forward.schema.arguments)[1:]
             graph_values = list(graph.inputs())[1:]
             types = {
@@ -348,7 +373,15 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, 
                     metadata_sources[dependency] = hashlib.sha256(
                         Path(dependency_path).read_bytes()
                     ).hexdigest()
-            graphs[namespace] = "namespace " + namespace + " {\n" + code + "\n}"
+            forward_signature, suffix = forward.split("\n", 1)[0].rsplit(" {", 1)
+            if suffix:
+                raise ValueError("invalid generated forward signature")
+            declarations.append(
+                (
+                    f"namespace {namespace} {{ {forward_signature}; }}",
+                    f"namespace {namespace} {{\n{code}\n}}",
+                )
+            )
             successful.append(
                 {"name": name, "signature": signature, "namespace": namespace}
             )
@@ -388,7 +421,7 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, 
     )
     if not successful:
         raise RuntimeError("no native roots compiled")
-    callbacks = []
+    native_code = []
     callback_bindings = []
     for number, (name, group) in enumerate(native_groups.items()):
         if name in selected_names:
@@ -400,11 +433,12 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, 
         public = group[0][1]
         names = [p["name"] for p in public]
         positional = sum(not p["keyword"] for p in public)
-        signature = (
-            f"bool {callback}(c10::ArrayRef<c10::IValue> args,"
-            "c10::ArrayRef<SourceKwarg> kwargs,at::Tensor& output)"
-        )
-        lines = [signature + " {", f"if(args.size()>{positional})return false;"]
+        lines = [
+            "bool "
+            + callback
+            + "(c10::ArrayRef<c10::IValue> args,c10::ArrayRef<SourceKwarg> kwargs,at::Tensor& output) {",
+            f"if(args.size()>{positional})return false;",
+        ]
         for i, p in enumerate(public):
             value = p["default"]
             initial = (
@@ -479,9 +513,7 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, 
                 + ");return true;}"
             )
         lines.append("return false; }")
-        callbacks.append(
-            Callback(signature, "\n".join(lines), tuple(entry[0] for entry in group))
-        )
+        native_code.append("\n".join(lines))
         callback_bindings.append(
             "callbacks["
             + json.dumps(name)
@@ -492,6 +524,7 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, 
     typed_code, typed_entries, typed_rejected = emit_entries(
         catalog, native_groups, selections, tensor_ranks=tensor_ranks
     )
+    native_code.extend(typed_code)
     init = sample[sample.index("PYBIND11_MODULE(") :].replace(
         "source_host_ir,", "_source_hosts,"
     )
@@ -541,38 +574,12 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, 
         )
         + '\nmodule.attr("typed_callbacks")=typed_callbacks;\n}\n'
     )
-    header = "\n".join((HEADER, NATIVE_HEADER, TYPED_HEADER)) + "\n"
-    # The parallel build is measured on Hygon. Leave other build cohorts on
-    # their existing compiler schedule until measured there.
-    workers = min(3, jobs) if _build_config.ACCELERATOR == "hygon" else 1
-    if workers > 1 and not emit_only:
-        counters = [f"SourceVariantHits_{selection['id']}" for selection in selections]
-        callbacks.extend(
-            Callback(
-                typed_signature(entry, entry["symbol"]), code, tuple(entry["variants"])
-            )
-            for entry, code in zip(
-                typed_entries, typed_code[len(counters) :], strict=True
-            )
-        )
-        sources = write_sources(
-            build_temp, header, hook_declarations, counters, graphs, callbacks, init
-        )
-    else:
-        path = build_temp / "source_hosts.cpp"
-        path.write_text(
-            header
-            + "\n".join(
-                [
-                    *hook_declarations,
-                    *graphs.values(),
-                    *(callback.source for callback in callbacks),
-                    *typed_code,
-                    init,
-                ]
-            )
-        )
-        sources = [path]
+    path = build_temp / "source_hosts.cpp"
+    prologue = "\n".join([HEADER, NATIVE_HEADER, TYPED_HEADER, *hook_declarations, ""])
+    epilogue = "\n".join([*native_code, init])
+    path.write_text(
+        prologue + "\n".join(code for _, code in declarations) + "\n" + epilogue
+    )
     if emit_only:
         return {
             "compiled": primary_successful,
@@ -585,46 +592,87 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, 
         }
     torch_dir = Path(torch.__file__).parent
     native_dir = source_root / "csrc/native_host"
-    extension = Extension(
-        "_source_hosts",
-        [str(path) for path in sources],
-        include_dirs=[
-            str(torch_dir / "include"),
-            str(torch_dir / "include/torch/csrc/api/include"),
-            str(source_root / "csrc/aten/backends/flagos"),
-            str(native_dir),
-        ],
-        depends=[str(native_dir / name) for name in ("host_runtime.h", "host_abi.h")],
-        library_dirs=[str(torch_dir / "lib")],
-        libraries=["torch_python", "torch_cpu", "c10"],
-        define_macros=(
-            [("FLAGOS_NATIVE_HOST_FAST_ALLOC", "1")]
-            if _build_config.ACCELERATOR in {"hygon", "thead"}
-            else []
-        ),
-        language="c++",
-        extra_compile_args=[
-            "-O3",
-            "-std=c++17",
-            "-fvisibility=hidden",
-            f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}",
-        ],
+    shard_count = min(jobs, len(declarations))
+    shards = (
+        _build_config.ACCELERATOR == "hygon"
+        and shard_count > 1
+        and shutil.which("ninja") is not None
     )
-    distribution_options = {
-        "name": "source-host-bundle-probe",
-        "ext_modules": [extension],
-    }
-    if workers > 1:
-        distribution_options["cmdclass"] = {"build_ext": ShardedBuildExt}
-    distribution = Distribution(distribution_options)
-    command = distribution.get_command_obj("build_ext")
-    command.build_lib = str(directory)
-    command.build_temp = str(build_temp / "objects")
-    if workers > 1:
-        command.source_workers = workers
-    command.ensure_finalized()
-    command.run()
-    expected = Path(command.get_ext_fullpath(extension.name)).resolve()
+    sources = (
+        _write_host_shards(build_temp, prologue, declarations, epilogue, shard_count)
+        if shards
+        else [path]
+    )
+    includes = [
+        str(torch_dir / "include"),
+        str(torch_dir / "include/torch/csrc/api/include"),
+        str(source_root / "csrc/aten/backends/flagos"),
+        str(native_dir),
+    ]
+    fast_alloc = _build_config.ACCELERATOR in {"hygon", "thead"}
+    cxx_flags = [
+        "-O3",
+        "-std=c++17",
+        "-fvisibility=hidden",
+        f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}",
+    ]
+    if shards:
+        # Use the same Ninja driver as the vendor precision extension. The
+        # setuptools compiler passes CC wrapper tokens as input files here.
+        from torch.utils.cpp_extension import load
+
+        objects = build_temp / "objects"
+        objects.mkdir(exist_ok=True)
+        previous_jobs = os.environ.get("MAX_JOBS")
+        os.environ["MAX_JOBS"] = str(jobs)
+        try:
+            module = load(
+                "_source_hosts",
+                [str(source) for source in sources],
+                extra_include_paths=includes,
+                extra_cflags=[
+                    *shlex.split(sysconfig.get_config_var("CFLAGS") or ""),
+                    *cxx_flags,
+                    "-DFLAGOS_NATIVE_HOST_FAST_ALLOC=1",
+                ],
+                build_directory=str(objects),
+                with_cuda=False,
+                verbose=True,
+            )
+        finally:
+            if previous_jobs is None:
+                os.environ.pop("MAX_JOBS", None)
+            else:
+                os.environ["MAX_JOBS"] = previous_jobs
+        expected = (
+            directory / ("_source_hosts" + sysconfig.get_config_var("EXT_SUFFIX"))
+        ).resolve()
+        shutil.copy2(module.__file__, expected)
+    else:
+        extension = Extension(
+            "_source_hosts",
+            [str(path)],
+            include_dirs=includes,
+            depends=[
+                str(native_dir / name) for name in ("host_runtime.h", "host_abi.h")
+            ],
+            library_dirs=[str(torch_dir / "lib")],
+            libraries=["torch_python", "torch_cpu", "c10"],
+            define_macros=[("FLAGOS_NATIVE_HOST_FAST_ALLOC", "1")]
+            if fast_alloc
+            else [],
+            language="c++",
+            extra_compile_args=cxx_flags,
+        )
+        distribution = Distribution(
+            {"name": "source-host-bundle-probe", "ext_modules": [extension]}
+        )
+        command = distribution.get_command_obj("build_ext")
+        command.build_lib = str(directory)
+        command.build_temp = str(build_temp / "objects")
+        command.ensure_finalized()
+        command.run()
+        expected = Path(command.get_ext_fullpath(extension.name)).resolve()
     for old in directory.glob("*.so"):
         if old.resolve() != expected:
             old.unlink()
@@ -637,9 +685,6 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, 
         complete=True,
         artifact_built=True,
     )
-    source_digest = hashlib.sha256()
-    for source in sources:
-        source_digest.update(source.read_bytes())
     manifest = {
         "source_abi": 2,
         "typed_entry_abi": 1,
@@ -658,7 +703,7 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, 
         "compiled": primary_successful,
         "fallback": primary_failed,
         "coverage": coverage["summary"],
-        "source_sha256": source_digest.hexdigest(),
+        "source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "abi": 2,
     }
     artifacts = {
