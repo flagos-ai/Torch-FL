@@ -110,10 +110,12 @@ static bool GemsCopyType(at::ScalarType type) {
 
 static bool GemsCopyTypes(at::ScalarType src, at::ScalarType dst) {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
-  if (src == at::kDouble || dst == at::kDouble) {
-    // The compiled NVIDIA copy preserves FP64 conversions in both directions.
-    const auto other = src == at::kDouble ? dst : src;
-    return other == at::kFloat || other == at::kHalf || other == at::kBFloat16;
+  if (dst == at::kDouble) {
+    // Mixed-dtype extrema need to promote device operands to the ATen result dtype.
+    return GemsCopyType(src);
+  }
+  if (src == at::kDouble) {
+    return dst == at::kFloat || dst == at::kHalf || dst == at::kBFloat16;
   }
 #endif
 #if defined(FLAGOS_ACCEL_CUDA)
