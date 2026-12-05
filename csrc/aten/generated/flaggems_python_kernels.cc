@@ -18,6 +18,11 @@
 #include <ATen/ops/constant_pad_nd_native.h>
 #include "../strided_ops.h"
 #include <ATen/native/BinaryOps.h>
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+#include <ATen/MemoryOverlap.h>
+#include <ATen/native/Resize.h>
+#include <c10/core/DefaultDtype.h>
+#endif
 #include <ATen/ops/constant_pad_nd_native.h>
 #include <ATen/ExpandUtils.h>
 #include "../fallback.h"
@@ -1767,6 +1772,19 @@ at::Tensor DivTensorModeKernelPython(const at::Tensor & self, const at::Tensor &
 
 static TypedSourceSlot DivOutFnSource("aten::div.out", "flag_gems.true_divide_out", "17831e8779e62ca4b04ab6d6066900b60f320104588d9bc1bba34f837724e0ed", "{\"abi\": \"17831e8779e62ca4b04ab6d6066900b60f320104588d9bc1bba34f837724e0ed\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.true_divide_out\", \"op\": \"aten::div.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & DivOutKernelPython(const at::Tensor & self, const at::Tensor & other, at::Tensor & out) {
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+  const auto common_dtype = at::result_type(self, other);
+  const auto result_dtype = c10::isIntegralType(common_dtype, true)
+      ? c10::get_default_dtype_as_scalartype() : common_dtype;
+  TORCH_CHECK(c10::canCast(result_dtype, out.scalar_type()), "div(): result type cannot be cast to output type");
+  const auto shape = at::infer_size(self.sizes(), other.sizes());
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  TORCH_CHECK(out.sizes() == at::IntArrayRef(shape) || (!out.is_same(self) && !out.is_same(other)),
+      "div(): cannot resize an output tensor that aliases an input");
+  at::native::resize_output(out, shape);
+#endif
   DivOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.true_divide_out", {self, other, out}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other), static_cast<const at::Tensor&>(out));
   return out;
 }
@@ -4690,7 +4708,7 @@ static TypedSourceSlot SortFnSource("aten::sort", "flag_gems.sort", "5de43d7fe66
 static TypedSourceSlot SortStableFnSource("aten::sort.stable", "flag_gems.sort_stable", "d5873babf3702ad4e23554065218f0a5c7e7ae808bed34f11c24ca4aa8ea02d9", "{\"abi\": \"d5873babf3702ad4e23554065218f0a5c7e7ae808bed34f11c24ca4aa8ea02d9\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"stable\", \"type\": \"::std::optional<bool>\"}, {\"keyword\": \"dim\", \"type\": \"int64_t\"}, {\"keyword\": \"descending\", \"type\": \"bool\"}], \"host\": \"flag_gems.sort_stable\", \"op\": \"aten::sort.stable\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor> SortStableKernelPython(const at::Tensor & self, ::std::optional<bool> stable, int64_t dim, bool descending) {
   if (!self.is_contiguous()) {
-#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+#if (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU)) && defined(FLAGOS_NATIVE_HOSTS)
     auto [values, indices] = !CpuFallbackAllowed()
         ? at::_ops::sort_stable::call(self.contiguous(), stable, dim, descending)
         : at::native::call_fallback_fn<&cpu_fallback, at::_ops::sort_stable>::call(self, stable, dim, descending);
@@ -6217,6 +6235,53 @@ at::Tensor & CatOutAdapter(const at::ITensorListRef & tensors, int64_t dim, at::
   return out;
 }
 REGISTER_IMPL_TO_DISPATCHER(CatOutFn, cat_out_dispatcher, Backend::kFlagGems, CatOutAdapter)
+#endif
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+static TypedSourceSlot ErfcOutFnSource("aten::erfc.out", "flag_gems.erfc", "9b104743a2cbb6be641b7c6b78e4b1271a8e2b4391648ebe7c64b850c36749cb", "{\"abi\": \"9b104743a2cbb6be641b7c6b78e4b1271a8e2b4391648ebe7c64b850c36749cb\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.erfc\", \"op\": \"aten::erfc.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
+at::Tensor & ErfcOutAdapter(const at::Tensor & self, at::Tensor & out) {
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  TORCH_CHECK(!self.is_complex(), "erfc(): complex input is not supported");
+  const auto input = c10::isIntegralType(self.scalar_type(), true)
+      ? self.to(c10::get_default_dtype_as_scalartype()) : self;
+  auto result = ErfcOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.erfc", {input}); }, static_cast<const at::Tensor&>(input));
+  TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(ErfcOutFn, erfc_out_dispatcher, Backend::kFlagGems, ErfcOutAdapter)
+#endif
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+static TypedSourceSlot MaximumOutFnSource("aten::maximum.out", "flag_gems.maximum", "41ef1c4879a86d66290223ac26360a4759c0e599545f746a57ae0f68930534bb", "{\"abi\": \"41ef1c4879a86d66290223ac26360a4759c0e599545f746a57ae0f68930534bb\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.maximum\", \"op\": \"aten::maximum.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
+at::Tensor & MaximumOutAdapter(const at::Tensor & self, const at::Tensor & other, at::Tensor & out) {
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  auto result = MaximumOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.maximum", {self, other}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other));
+  TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(MaximumOutFn, maximum_out_dispatcher, Backend::kFlagGems, MaximumOutAdapter)
+#endif
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+static TypedSourceSlot MinimumOutFnSource("aten::minimum.out", "flag_gems.minimum", "e853ae298041a0fb75796fcf28d779b616bb4940e25f43f25ecb0f24235fd9a6", "{\"abi\": \"e853ae298041a0fb75796fcf28d779b616bb4940e25f43f25ecb0f24235fd9a6\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.minimum\", \"op\": \"aten::minimum.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
+at::Tensor & MinimumOutAdapter(const at::Tensor & self, const at::Tensor & other, at::Tensor & out) {
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  auto result = MinimumOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.minimum", {self, other}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other));
+  TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(MinimumOutFn, minimum_out_dispatcher, Backend::kFlagGems, MinimumOutAdapter)
 #endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 static TypedSourceSlot MaximumOutFnSource("aten::maximum.out", "flag_gems.maximum", "41ef1c4879a86d66290223ac26360a4759c0e599545f746a57ae0f68930534bb", "{\"abi\": \"41ef1c4879a86d66290223ac26360a4759c0e599545f746a57ae0f68930534bb\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.maximum\", \"op\": \"aten::maximum.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");

@@ -1457,6 +1457,8 @@ NATIVE_TRITON_GAPS = {
         "trace.out",
         # Native SWhere handles the scalar-broadcast FP32 norm backward.
         "where.self",
+        # Safe softmax reuses its output through the native where route.
+        "where.self_out",
         # Device scaling and squaring preserves complex and FP64 arithmetic.
         "linalg_matrix_exp",
         "linalg_matrix_exp.out",
@@ -1551,6 +1553,10 @@ NATIVE_TRITON_GAPS = {
         "gelu_backward",
         "gt.Scalar",
         "gt.Tensor",
+        # ACLNN supplies the bool output for SDPA masks and the dynamic output
+        # shape for nonzero.
+        "isneginf.out",
+        "nonzero",
         "le.Scalar",
         "le.Tensor",
         "lt.Scalar",
@@ -2649,6 +2655,19 @@ METAX_FLAGGEMS_MEASURED = {
 # This is launch/layout evidence, not full-model precision or general vendor
 # coverage. Keep the ordinary conf's historical holds separate.
 NATIVE_HOST_FLAGGEMS_OPS = {
+    # The published HCU hosts cover ReLU and reference out variants on the
+    # tensor's device. The native wheel is the only one with these claims.
+    "hygon": frozenset(
+        {
+            "div.out",
+            "erfc.out",
+            "maximum.out",
+            "minimum.out",
+            "relu",
+            "relu_",
+            "sign.out",
+        }
+    ),
     "metax": frozenset(
         {
             "add.Tensor",
@@ -4214,6 +4233,7 @@ def render_native_host_config(
     base: dict,
     *,
     vendor_kernels: bool = True,
+    strict_routes: bool = True,
 ) -> str:
     """Render the configuration staged as backends_<platform>.conf in a wheel."""
     routes = native_host_routes(platform, base)
@@ -4249,6 +4269,10 @@ def render_native_host_config(
             ]
         }
         text = render_config_routes(text, platform, policy=policy)
+    elif platform == "hygon" and vendor_kernels:
+        from native_host_policy import render_config_routes
+
+        text = render_config_routes(text, platform)
     elif platform == "thead" and vendor_kernels:
         from native_host_policy import NATIVE_SDK_PRECISION, render_config_routes
 
@@ -4268,10 +4292,15 @@ def render_native_host_config(
         if "argmax" in vendor_native_ops(platform):
             policy["operators"].append({"op": "argmax", "dtypes": ["Float"]})
         text = render_config_routes(text, platform, policy=policy)
+    fallback_policy = (
+        "This wheel rejects numerical CPU fallback."
+        if strict_routes
+        else "Uncovered operations use the platform's CPU fallback."
+    )
     return text.replace(
         "# Full-coverage config:",
-        "# Experimental CPU-Torch native-host build (FLAGOS_BUILD_NATIVE_HOST=1).\n"
-        "# These routes require the compiled hosts and reject numerical CPU fallback.\n#\n"
+        "# CPU-Torch Native Host build (FLAGOS_BUILD_NATIVE_HOST=1).\n"
+        f"# {fallback_policy}\n#\n"
         "# Full-coverage config:",
         1,
     )

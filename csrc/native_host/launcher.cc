@@ -2763,6 +2763,8 @@ TORCH_LIBRARY_FRAGMENT(flagos_source_native, m) {
         &CallForeignTensor);
   m.def("is_alias(Tensor a, Tensor b) -> bool",
         [](const at::Tensor& a, const at::Tensor& b) { return a.is_alias_of(b); });
+  m.def("view_dtype(Tensor(a) value, ScalarType dtype) -> Tensor(a)",
+        [](const at::Tensor& value, at::ScalarType dtype) { return value.view(dtype); });
   m.def("broadcast_shapes(int[][] shapes) -> int[]",
         [](const std::vector<std::vector<int64_t>>& shapes) {
           size_t rank = 0;

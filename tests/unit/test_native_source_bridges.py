@@ -86,6 +86,19 @@ def test_committed_bridges_match_their_catalog_and_faithful_schemas(functions):
     assert generated == source
 
 
+def test_mul_with_host_scalar_retains_layout_after_flaggems_call():
+    source = (ROOT / "csrc/aten/generated/flaggems_python_kernels.cc").read_text()
+    wrapper = re.search(
+        r"^at::Tensor MulTensorKernelPython\(.*?^\}", source, re.M | re.S
+    )
+    assert wrapper is not None
+    call = wrapper.group().split("MulTensorFnSource.Call", 1)[1]
+    assert (
+        "if (host_scalar) return RestorePointwiseLayout(tensor, std::move(result));"
+        in call
+    )
+
+
 def test_out_adapters_preserve_storage_and_use_configured_functional_routes(functions):
     source = codegen.gen_flaggems_out_adapters(functions)
     adapters = dict(

@@ -161,6 +161,20 @@ class TestSoftLowpMatrixNumerics:
         )
 
     @pytest.mark.soft_lowp
+    def test_fp4_decode_all_packed_bytes(self):
+        raw = torch.arange(256, dtype=torch.int64)
+        magnitudes = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.bfloat16)
+        values = torch.cat((magnitudes, -magnitudes))
+        expected = values[torch.stack((raw & 0xF, raw >> 4), dim=1)]
+        packed = raw.to(torch.uint8).reshape(-1, 1).to(DEVICE)
+        lhs = packed.view(torch.float4_e2m1fn_x2)
+        identity = torch.eye(2, dtype=torch.bfloat16).to(DEVICE)
+
+        result = torch.mm(lhs, identity)
+
+        torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+
+    @pytest.mark.soft_lowp
     def test_fp4_non_square_mm_expands_both_operand_layouts(self):
         # A packed dimension is the last axis of mat1 and the first axis of mat2.
         raw_a = torch.full((2, 2), 0x11, dtype=torch.uint8, device=DEVICE)

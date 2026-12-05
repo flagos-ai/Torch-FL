@@ -119,8 +119,11 @@ jobs:
             tests/unit/test_conf_matches_codegen_routes.py
             tests/unit/test_flagcicd_reports.py
             tests/unit/test_hygon_flaggems_ci_shards.py
+            tests/unit/test_ascend_vendor_ci_shards.py
+            tests/unit/test_ascend_native_host_cache.py
             tests/unit/test_flagcicd_coverage.py
             tests/unit/test_ci_version_pins.py
+            tests/unit/test_cpu_torch_artifact.py
             tests/unit/test_cupti_runtime_cbid_table.py
             tests/unit/test_dcu_core_decoupling.py
             tests/unit/test_dcu_env_script.py
@@ -190,6 +193,10 @@ jobs:
       - name: Run execution plan contract tests
         if: hashFiles('tests/unit/test_ci_plan_observation.py') != ''
         run: python -m pytest tests/unit/test_ci_plan_observation.py -v --tb=short -p no:cacheprovider
+
+      - name: Run Native Host build cache tests
+        if: hashFiles('tests/unit/test_native_host_build_cache.py') != ''
+        run: python -m pytest tests/unit/test_native_host_build_cache.py -v --tb=short -p no:cacheprovider
 
       # Every vendor conf must be exactly what its generator emits. The
       # generator needs only the standard library (it reads codegen_ops.py and

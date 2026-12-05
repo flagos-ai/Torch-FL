@@ -419,6 +419,26 @@ def test_native_source_hosts_require_the_installed_nonboxing_cohort(
     assert filename in selected[0]["command"]
     if vendor == "metax":
         assert "test_native_metax_qwen_routes.py" in selected[0]["command"]
+    if vendor == "ascend":
+        vendor_ops = next(g for g in groups if g["manifest_id"] == "vendor_ops")
+        assert '"ascend and not native_source_host"' in vendor_ops["command"]
+
+
+def test_ascend_keeps_flaggems_coverage_on_the_installed_wheel():
+    groups = {step["manifest_id"]: step for step in composed_steps("ascend")}
+    config = "${GITHUB_WORKSPACE}/torch_fl/configs/backends_ascend.conf"
+    for group_id, minimum in (("flaggems_ops", 18), ("flaggems_python_override", 22)):
+        assert groups[group_id]["min_passed"] == minimum
+        assert groups[group_id]["environment"] == {"FLAGOS_BACKEND_CONFIG": config}
+    conformance = groups["flaggems_conformance"]
+    assert conformance["min_passed"] == 33
+    default, flaggems = conformance["command"].split(" && ", 1)
+    assert "FLAGOS_BACKEND_CONFIG" not in default
+    assert 'FLAGOS_BACKEND_CONFIG="$GITHUB_WORKSPACE/torch_fl/' in flaggems
+    for name in ("test_flaggems_exclusions.py", "test_flaggems_route_table.py"):
+        path = f"tests/integration/flaggems/{name}"
+        assert path in default
+        assert f"--ignore={path}" in flaggems
 
 
 def test_the_only_substitution_is_the_display_name():

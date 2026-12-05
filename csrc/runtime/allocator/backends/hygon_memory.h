@@ -4,7 +4,6 @@
 
 #include "../device_memory_interface.h"
 
-#include <ATen/Context.h>
 #include <c10/core/CachingDeviceAllocator.h>
 #include <c10/core/StreamGuard.h>
 #include <c10/core/impl/VirtualGuardImpl.h>
@@ -15,6 +14,8 @@
 
 namespace c10::flagos {
 
+c10::DeviceAllocator* GetHygonCachingAllocator();
+
 // DCU (Hygon, DTK) implementation of DeviceMemoryInterface.
 //
 // DTK ships a CUDA compatibility toolkit ($ROCM_PATH/cuda/cuda-12) whose
@@ -23,20 +24,9 @@ namespace c10::flagos {
 // the same driver state the vendor's HIP kernels use, and no hipify is needed
 // for raw memory ops.
 //
-// Caching is delegated to torch's own device allocator, exactly as on NVIDIA --
-// but reached through the device-type-generic registry rather than the
-// c10::cuda:: namespace. That indirection matters here: the DCU wheel exports
-// c10::hip::HIPCachingAllocator and has zero c10::cuda symbols, and we cannot
-// call the HIP API directly because cuda_runtime.h and hip/hip_runtime.h cannot
-// coexist in one translation unit (dim3, uchar1..char4 etc. collide).
-// c10::getDeviceAllocator(kCUDA) sidesteps both problems: it is a header-only
-// lookup in c10's allocator registry, where the hipified build registers its
-// HIPCachingAllocator under DeviceType::CUDA (the same reason the boxing
-// kernels work at all).
-//
-// Net effect: flagos tensors and the boxed kernels' outputs share ONE pool, so
-// memory_allocated()/memory_reserved()/empty_cache() report and act on real
-// usage -- matching backends/cuda_memory.h.
+// Delegate caching and memory statistics to the DTK allocator. The allocator
+// initializes in a separate translation unit because the CUDA compatibility
+// headers conflict with the HIP headers.
 class DcuDeviceMemory final : public DeviceMemoryInterface {
  public:
   Error_t device_malloc(void** ptr, size_t size) override {
@@ -142,21 +132,22 @@ class DcuDeviceMemory final : public DeviceMemoryInterface {
     c10::impl::VirtualGuardImpl implementation(c10::DeviceType::HIP);
     std::optional<c10::StreamGuard> guard;
     if (implementation.getStream(physical.device()) != physical) guard.emplace(physical);
-    return allocator()->raw_allocate(nbytes);
+    return GetHygonCachingAllocator()->raw_allocate(nbytes);
   }
 
-  void caching_free(void* ptr) override { allocator()->raw_deallocate(ptr); }
+  void caching_free(void* ptr) override { GetHygonCachingAllocator()->raw_deallocate(ptr); }
 
-  void caching_empty_cache() override { allocator()->emptyCache(); }
+  void caching_empty_cache() override { GetHygonCachingAllocator()->emptyCache(); }
 
   void caching_record_stream(void* ptr, Stream_t stream) override {
     if (!ptr) return;
     const auto physical = physical_stream(stream);
     // Preserve the allocator's expected deleter identity while borrowing the
     // pointer solely for dependency tracking. Ownership stays with the tensor.
-    at::DataPtr borrowed(ptr, ptr, allocator()->raw_deleter(), physical.device());
+    auto* allocator = GetHygonCachingAllocator();
+    at::DataPtr borrowed(ptr, ptr, allocator->raw_deleter(), physical.device());
     try {
-      allocator()->recordStream(borrowed, physical);
+      allocator->recordStream(borrowed, physical);
     } catch (...) {
       borrowed.release_context();
       throw;
@@ -165,7 +156,7 @@ class DcuDeviceMemory final : public DeviceMemoryInterface {
   }
 
   bool caching_get_stats(int device, AllocatorStats* out) override {
-    auto st = allocator()->getDeviceStats(static_cast<c10::DeviceIndex>(device));
+    auto st = GetHygonCachingAllocator()->getDeviceStats(static_cast<c10::DeviceIndex>(device));
     constexpr auto kAgg =
         static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
     out->bytes_allocated =
@@ -182,7 +173,7 @@ class DcuDeviceMemory final : public DeviceMemoryInterface {
   }
 
   void caching_reset_peak_stats(int device) override {
-    allocator()->resetPeakStats(static_cast<c10::DeviceIndex>(device));
+    GetHygonCachingAllocator()->resetPeakStats(static_cast<c10::DeviceIndex>(device));
   }
 
  private:
@@ -195,18 +186,6 @@ class DcuDeviceMemory final : public DeviceMemoryInterface {
     return c10::Stream(c10::Stream::UNSAFE,
         c10::Device(c10::DeviceType::HIP, static_cast<c10::DeviceIndex>(device)),
         static_cast<c10::StreamId>(reinterpret_cast<uintptr_t>(stream)));
-  }
-  // The HIP caching allocator asserts unless its per-device tables are sized by
-  // init(device_count). PyTorch normally does that during torch.cuda lazy init;
-  // in the flagos external-libtorch scheme we may allocate before that runs, so
-  // drive it ourselves. lazyInitDevice is the device-generic entry point, so
-  // this needs no c10::cuda / c10::hip symbol.
-  static c10::DeviceAllocator* allocator() {
-    static c10::DeviceAllocator* alloc = []() {
-      at::globalContext().lazyInitDevice(c10::DeviceType::CUDA);
-      return c10::getDeviceAllocator(c10::DeviceType::CUDA);
-    }();
-    return alloc;
   }
 };
 

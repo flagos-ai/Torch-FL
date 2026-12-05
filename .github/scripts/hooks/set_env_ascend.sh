@@ -220,8 +220,13 @@ if [[ "$VENV_ROOT" != "$PREBUILT_VENV" ]]; then
   # found first as a namespace package and the step dies with the misleading
   # "No module named build.__main__; 'build' is a package and cannot be directly
   # executed".
+  build_tools=(pip setuptools wheel cmake build)
+  if [[ "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" == 1 ]]; then
+    build_tools=(pip "setuptools==$ASCEND_NATIVE_HOST_SETUPTOOLS_VERSION"
+      "packaging==$ASCEND_NATIVE_HOST_PACKAGING_VERSION" wheel cmake build)
+  fi
   PIP_RETRY_PYTHON="$VENV_PYTHON" pip_retry --index-url "$PIP_INDEX_URL" --upgrade \
-    pip setuptools wheel cmake build
+    "${build_tools[@]}"
   install_cpu_torch
   # Unconditional, unlike the other vendors: Ascend's job builds the wheel and
   # runs the tests under one CI_STAGE=build invocation, so gating pytest on
@@ -337,7 +342,7 @@ fi
 
 cd "$REPO_ROOT"
 
-if [[ "$CI_STAGE" == "build" ]]; then
+if [[ "$CI_STAGE" == "build" && "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" != 1 ]]; then
   # Prebuild so package_data sees libtorch_fl.so before the common workflow
   # invokes python -m build. The following wheel build is incremental. The
   # integration job downloads this artifact and must not rebuild from source.

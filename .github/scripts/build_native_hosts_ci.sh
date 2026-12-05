@@ -67,6 +67,9 @@ git -c safe.directory="$GITHUB_WORKSPACE" archive HEAD | tar -x -C "$build_sourc
 cd "$build_source"
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0
 export FLAGOS_BUILD_NATIVE_HOST=1
+if [[ "$mode" == --build-default ]]; then
+  export FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES=0
+fi
 export FLAGOS_BUILD_FLAGGEMS=1 FLAGOS_BUILD_FLAGGEMS_CPP=0 FLAGOS_BUILD_TILEOPS=0
 if [[ "$FLAGOS_ACCELERATOR" == metax ]]; then
   export FLAGOS_BUILD_VENDOR=1
@@ -86,6 +89,7 @@ fi
 unset FLAGOS_FORCE_BACKEND FLAGOS_BACKEND_CONFIG FLAGOS_METAX_CUDART_SHIM
 
 source "$GITHUB_WORKSPACE/.github/scripts/lib/set_env_common.sh"
+source "$GITHUB_WORKSPACE/.github/version-pins.env"
 cython_args=()
 if [[ "${FLAGCICD_HYGON_OVERLAP_NATIVE_HOST:-0}" == 1 && "$mode" == --test-install &&
       ( "$FLAGOS_ACCELERATOR" == hygon || "$FLAGOS_ACCELERATOR" == dcu ) ]]; then
@@ -98,11 +102,28 @@ if [[ "${FLAGCICD_HYGON_OVERLAP_NATIVE_HOST:-0}" == 1 && "$mode" == --test-insta
   # Leave CPU capacity for the four concurrent per-file test interpreters.
   export FLAGOS_BUILD_JOBS="${FLAGOS_BUILD_JOBS:-${MAX_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-8}}}"
 fi
-PIP_RETRY_PYTHON="$(command -v python)" pip_retry "${cython_args[@]}" 'Cython==3.2.4'
-if [[ "${TORCH_FL_CI_NATIVE_HOST_CACHE:-0}" == 1 &&
-      ( "$mode" == --build-default ||
-        ( "$mode" == --test-install && ( "$FLAGOS_ACCELERATOR" == hygon || "$FLAGOS_ACCELERATOR" == dcu ) ) ) ]]; then
-  python "$GITHUB_WORKSPACE/.github/scripts/native_host_ci_cache.py" "$evidence" \
+PIP_RETRY_PYTHON="$(command -v python)" pip_retry "${cython_args[@]}" "Cython==$NATIVE_HOST_CYTHON_VERSION"
+if [[ "$mode" == --build-default &&
+      ( "$FLAGOS_ACCELERATOR" == thead || "$FLAGOS_ACCELERATOR" == ppu ) ]]; then
+  cache_args=()
+  if [[ -n "${TORCH_FL_NATIVE_HOST_CACHE_DIR:-}" ]]; then
+    cache_args+=("$TORCH_FL_NATIVE_HOST_CACHE_DIR")
+  fi
+  python .github/scripts/native_host_ci_cache.py build-wheel "${cache_args[@]}" \
+    --dist "$evidence" --evidence "$evidence" 2>&1 | tee "$evidence/build.log"
+elif [[ ( "$mode" == --test-install || "$mode" == --build-default ) && "${TORCH_FL_CI_NATIVE_HOST_CACHE:-0}" == 1 &&
+      ( "$FLAGOS_ACCELERATOR" == hygon || "$FLAGOS_ACCELERATOR" == dcu ) ]]; then
+  python "$GITHUB_WORKSPACE/.github/scripts/hygon_native_host_cache.py" "$evidence" \
+    2>&1 | tee "$evidence/build.log"
+elif [[ "$mode" == --build-default && "$FLAGOS_ACCELERATOR" == ascend &&
+        -n "${TORCH_FL_ASCEND_NATIVE_HOST_CACHE_DIR:-${TORCH_FL_CI_NATIVE_HOST_CACHE_DIR:-}}" ]]; then
+  export TORCH_FL_CI_NATIVE_HOST_CACHE_DIR="${TORCH_FL_ASCEND_NATIVE_HOST_CACHE_DIR:-${TORCH_FL_CI_NATIVE_HOST_CACHE_DIR:-}}"
+  export TORCH_FL_CI_NATIVE_HOST_CACHE_SOURCE="${TORCH_FL_ASCEND_NATIVE_HOST_CACHE_SOURCE:-${TORCH_FL_CI_NATIVE_HOST_CACHE_SOURCE:-cold}}"
+  python "$GITHUB_WORKSPACE/.github/scripts/ascend_native_host_ci_cache.py" "$evidence" --wheel-dir "$evidence" \
+    2>&1 | tee "$evidence/build.log"
+elif [[ "$mode" == --build-default && "${TORCH_FL_CI_NATIVE_HOST_CACHE:-0}" == 1 &&
+        ( "$FLAGOS_ACCELERATOR" == nvidia || "$FLAGOS_ACCELERATOR" == cuda ) ]]; then
+  python "$GITHUB_WORKSPACE/.github/scripts/nvidia_native_host_ci_cache.py" "$evidence" \
     2>&1 | tee "$evidence/build.log"
 else
   python setup.py bdist_wheel --dist-dir "$evidence" 2>&1 | tee "$evidence/build.log"
