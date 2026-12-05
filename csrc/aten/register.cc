@@ -49,6 +49,10 @@
 #include <ATen/native/Resize.h>
 #include <ATen/native/UpSample.h>
 #include "backends/flagos/python_op_caller.h"
+#if defined(FLAGOS_NATIVE_HOSTS)
+#include <ATen/TensorIterator.h>
+#include <ATen/ops/view_as_real_native.h>
+#endif
 #endif
 // TsingMicro's RNG kernels are claimed directly below rather than through a
 // generated list, so their declarations have to be visible here.
@@ -294,6 +298,31 @@ at::Tensor WrapperToCopy(
 }
 
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_NATIVE_HOSTS)
+at::Tensor& DeviceConjPhysicalOut(const at::Tensor& self, at::Tensor& out) {
+  at::TensorIterator::unary_op(out, self);
+  if (!self.is_complex()) return out.copy_(self);
+
+  // Read the physical storage through an alias with both math bits cleared.
+  const bool conjugate = !self.is_conj();
+  const bool negative = self.is_neg();
+  auto source = self.is_conj() ? self.conj() : self;
+  if (negative) source = source._neg_view();
+
+  auto result = source.clone();
+  auto components = at::native::view_as_real(result);
+  if (negative) {
+    auto real = components.select(-1, 0);
+    real.copy_(at::neg(real));
+  }
+  if (conjugate != negative) {
+    auto imaginary = components.select(-1, 1);
+    imaginary.copy_(at::neg(imaginary));
+  }
+  return out.copy_(result);
+}
+#endif
+
 at::Tensor& DeviceAdvancedIndexPut(
     at::Tensor& self, const c10::List<std::optional<at::Tensor>>& indices,
     const at::Tensor& values, bool accumulate);
@@ -1170,6 +1199,10 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("index.Tensor_out", DeviceAdvancedIndexOut);
 #if defined(FLAGOS_FLAGGEMS_PYTHON)
   m.impl("index_copy.out", DeviceIndexCopyOut);
+#if defined(FLAGOS_NATIVE_HOSTS)
+  m.impl("_conj_physical.out", DeviceConjPhysicalOut);
+  m.impl("conj_physical.out", DeviceConjPhysicalOut);
+#endif
 #endif
   m.impl("index_select", DeviceIndexSelect);
   m.impl("prod.int_out", DeviceProdDimOut);
