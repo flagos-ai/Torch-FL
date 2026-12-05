@@ -209,6 +209,26 @@ def _write_host_shards(build_temp, prologue, declarations, epilogue, jobs):
     return sources
 
 
+def _shard_build_jobs(jobs):
+    gib = 1024**3
+    physical = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    limits = [physical] if physical > 0 else []
+    for path in (
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ):
+        try:
+            limit = int(Path(path).read_text())
+        except (OSError, ValueError):
+            continue
+        if limit > 0:
+            limits.append(limit)
+    if not limits:
+        return jobs
+    # Reserve memory for Python and the linker while the compiler workers run.
+    return min(jobs, max(1, (min(limits) - 6 * gib) // (3 * gib)))
+
+
 def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, jobs=1):
     from setuptools import Extension, Distribution
     from torch_fl import _build_config
@@ -624,7 +644,7 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, 
         objects = build_temp / "objects"
         objects.mkdir(exist_ok=True)
         previous_jobs = os.environ.get("MAX_JOBS")
-        os.environ["MAX_JOBS"] = str(jobs)
+        os.environ["MAX_JOBS"] = str(_shard_build_jobs(shard_count))
         try:
             module = load(
                 "_source_hosts",
