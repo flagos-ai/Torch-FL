@@ -25,7 +25,7 @@ on:
   push:
     branches: [main, dev, devops, dev-hygon, dev-thead, dev-musa, iluvatar_build_and_test]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   workflow_dispatch:
     inputs:
       profile:
@@ -172,6 +172,28 @@ jobs:
            (github.event_name == 'pull_request' && github.event.pull_request.draft == false)) }}
     uses: ./.github/workflows/prepare-ascend-native-host-cache.yml
 
+  thead-profiler-cpu-cache:
+    name: Prepare the T-Head profiler cache on CPU
+    needs: resolve-checkout
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' ||
+       github.event_name == 'pull_request' && github.event.pull_request.draft == false)
+      && github.run_attempt == 1
+      && needs.resolve-checkout.outputs.repository == github.repository
+      && needs.resolve-checkout.outputs.ref == github.sha
+    uses: ./.github/workflows/prepare-thead-profiler-cache.yml
+
+  thead-native-host-cpu-cache:
+    name: Prepare the T-Head Native Host compiler cache on CPU
+    needs: resolve-checkout
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' ||
+       github.event_name == 'pull_request' && github.event.pull_request.draft == false)
+      && github.run_attempt == 1
+      && needs.resolve-checkout.outputs.repository == github.repository
+      && needs.resolve-checkout.outputs.ref == github.sha
+    uses: ./.github/workflows/prepare-thead-native-host-cache.yml
+
   discover-platforms:
     name: Discover platforms
     needs: [resolve-checkout, lint, agnostic-checks, codegen-checks, case-gap-issues]
@@ -181,6 +203,7 @@ jobs:
       platforms: ${{ steps.detect.outputs.platforms }}
       context: ${{ steps.detect.outputs.context }}
       plan_artifact: ${{ steps.detect.outputs.artifact_name }}
+      hygon_native_host_seed_run: ${{ steps.hygon-seed.outputs.run_id }}
     steps:
       - name: Checkout trusted plan code
         uses: actions/checkout@v4
@@ -218,6 +241,14 @@ jobs:
           path: flagcicd-plan.json
           if-no-files-found: error
           retention-days: 14
+      - name: Find the latest main Hygon compiler cache
+        id: hygon-seed
+        if: contains(fromJSON(steps.detect.outputs.platforms), 'hygon')
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python control/.github/scripts/ci/find_hygon_cache_seed.py
 
   # One hardware pipeline per configured platform. The reusable workflow reads
   # runner, image, timeout, and test groups from the validated plan snapshot.
@@ -242,6 +273,7 @@ jobs:
       checkout_ref: ${{ needs.resolve-checkout.outputs.ref }}
       execution_plan_artifact: ${{ needs.discover-platforms.outputs.plan_artifact || 'missing-required-execution-plan' }}
       execution_plan_context: ${{ needs.discover-platforms.outputs.context }}
+      hygon_native_host_seed_run: ${{ needs.discover-platforms.outputs.hygon_native_host_seed_run }}
 
   # Single required-check gate for branch protection.
   ci-complete:

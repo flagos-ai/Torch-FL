@@ -105,6 +105,41 @@ def test_cpu_built_nvidia_hosts_accept_a_matching_cuda_torch_release():
     assert not loader._same_torch_cohort(manifest, torch)
 
 
+@pytest.mark.parametrize("strict_routes", [None, True, False])
+def test_native_host_activation_honors_the_wheel_fallback_policy(
+    monkeypatch, strict_routes
+):
+    loader = import_native_host("load")
+    config = SimpleNamespace(NATIVE_HOSTS=True, KERNELS=("flaggems",))
+    if strict_routes is not None:
+        config.NATIVE_HOST_STRICT_ROUTES = strict_routes
+    strict_calls = []
+    torch = SimpleNamespace(
+        __version__="2.10.0+cpu",
+        _C=SimpleNamespace(_has_cuda=False),
+        ops=SimpleNamespace(
+            flagos=SimpleNamespace(strict_host_routes=strict_calls.append)
+        ),
+    )
+    gems = SimpleNamespace(ops=SimpleNamespace(add=object()), add=object())
+    compiled = object()
+    hosts = SimpleNamespace(
+        manifest={"torch": "2.10.0+cpu", "ops": ["add"]},
+        originals={},
+        op={"add": compiled}.__getitem__,
+    )
+    monkeypatch.setattr(loader, "_device_artifacts", None)
+    monkeypatch.setitem(sys.modules, "torch_fl", SimpleNamespace(_build_config=config))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "flag_gems", gems)
+    monkeypatch.setitem(sys.modules, "flag_gems.ops", gems.ops)
+
+    loader.Hosts.activate(hosts)
+
+    assert strict_calls == ([] if strict_routes is False else [True])
+    assert gems.add is gems.ops.add is compiled
+
+
 @pytest.mark.parametrize("vendor", ["unregistered", "gcu", "cuda", "../nvidia"])
 def test_unvalidated_backend_never_inherits_a_cuda_shaped_abi(vendor):
     with pytest.raises(RuntimeError, match="no validated native-host launch adapter"):

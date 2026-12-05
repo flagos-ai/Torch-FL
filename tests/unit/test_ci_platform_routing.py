@@ -138,9 +138,40 @@ def test_ascend_installs_the_default_native_host_wheel_before_the_full_suite():
     )
     assert "--build-default" in steps[order["build"]]["run"]
     install = steps[order["install"]]["run"]
-    assert "--check-native-host-backend" in install
-    assert "record_native_host_wheel.py --wheel dist/*.whl" in install
-    assert "torch-fl-native-host-install" in install
+    assert "build_native_hosts_ci.sh --install-default" in install
+    helper = (WORKFLOWS.parent / "scripts/build_native_hosts_ci.sh").read_text()
+    assert "--check-native-host-backend" in helper
+    assert 'python "$record_wheel" --wheel "$evidence"/*.whl' in helper
+    assert "torch-fl-native-host-install" in helper
+
+
+def test_thead_tests_start_after_the_default_native_host_install():
+    config = yaml.safe_load((CONFIGS / "thead.yml").read_text())
+    assert config["integration_environment"]["FLAGCICD_NATIVE_HOST_DEFAULT"] == "1"
+    steps = _workflow("integration-tests.yml")["jobs"]["integration-tests"]["steps"]
+    order = {
+        step.get("id", step["name"]): i
+        for i, step in enumerate(steps)
+        if "name" in step
+    }
+    assert (
+        order["setup"]
+        < order["Check T-Head runner devices"]
+        < order["thead-native-host-seed"]
+        < order["thead-native-host-download"]
+        < order["build"]
+        < order["validate"]
+        < order["install"]
+        < order["Verify T-Head runtime from the installed wheel"]
+        < order["integration-tests"]
+    )
+    for name in (
+        "Check T-Head runner devices",
+        "Verify T-Head runtime from the installed wheel",
+    ):
+        assert steps[order[name]]["if"] == (
+            "inputs.platform == 'thead' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'"
+        )
 
 
 def test_case_gate_runs_the_trusted_controller_against_submitted_data():

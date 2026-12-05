@@ -31,7 +31,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
-import runpy
 import shutil
 import subprocess
 from collections import Counter
@@ -401,6 +400,15 @@ def test_accelerated_routes_are_registered(platform):
 
 
 @pytest.mark.anyplatform
+def test_hygon_random_range_has_one_native_host_claim():
+    op = "random_.from"
+    fragments = PLATFORM_REGISTRATION["hygon"]["native_host"].split(";")
+    claims = [path for path in fragments if op in _registered_ops(ATEN_DIR / path)]
+    assert len(claims) == 1
+    assert op not in _platform_registered("hygon")
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("platform", CONF_MATCHES_REGISTRATION_PLATFORMS)
 def test_registered_ops_are_never_left_at_none(platform):
     """A registered op left at ``none`` sends a real kernel to ``cpu_fallback``.
@@ -495,7 +503,12 @@ def test_cmake_selects_registration_fragments(tmp_path, platform, overrides, exp
     assert result.returncode == 0, result.stdout + result.stderr
     generated = output.read_text()
     paths = re.findall(r'^#include "aten/(.*)"$', generated, re.M)
-    assert paths == [PLATFORM_REGISTRATION[platform][kind] for kind in expected]
+    expected_paths = [
+        path
+        for kind in expected
+        for path in PLATFORM_REGISTRATION[platform][kind].split(";")
+    ]
+    assert paths == expected_paths
     assert ("#define FLAGOS_REGISTER_TILEOPS" in generated) == ("tileops" in expected)
     for view in ("view_as_real", "view_as_complex"):
         selected_claims = sum(
@@ -644,8 +657,11 @@ def _derived_iluvatar_counts() -> dict[str, int]:
 
 
 @pytest.mark.anyplatform
-def test_flaggems_conformance_counts_match_shipped_confs(monkeypatch, tmp_path):
+def test_flaggems_conformance_counts_match_committed_confs(monkeypatch, tmp_path):
     """Catch stale conformance records before building a hardware wheel."""
+    monkeypatch.syspath_prepend(REPO_ROOT / "scripts/codegen")
+    import gen_vendor_confs
+
     path = REPO_ROOT / "tests/integration/flaggems/flaggems_caps.py"
     spec = importlib.util.spec_from_file_location("flaggems_count_contract", path)
     assert spec is not None and spec.loader is not None
@@ -660,14 +676,11 @@ def test_flaggems_conformance_counts_match_shipped_confs(monkeypatch, tmp_path):
         vendor = platforms.get(base, {}).get("vendor", base)
         conf = CONF_DIR / f"backends_{vendor}.conf"
         if label != base:
-            generator = runpy.run_path(
-                str(REPO_ROOT / "scripts/codegen/gen_vendor_confs.py")
+            text = gen_vendor_confs.render_native_host_config(
+                vendor, gen_vendor_confs.parse_conf(conf)
             )
-            rendered = generator["render_native_host_config"](
-                vendor, generator["parse_conf"](conf)
-            )
-            conf = tmp_path / f"{label}.conf"
-            conf.write_text(rendered)
+            conf = tmp_path / f"backends_{label}.conf"
+            conf.write_text(text, encoding="utf-8")
         monkeypatch.setattr(caps, "conf_path", lambda conf=conf: conf)
         measured[label] = caps.flaggems_coverage_count()
         assert (

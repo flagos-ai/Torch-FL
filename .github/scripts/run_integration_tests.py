@@ -440,6 +440,15 @@ def run_groups(records, environment, run_group, workdir=None):
             return
 
     if (
+        environment.get("REPORT_PLATFORM") == "thead"
+        and environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
+    ):
+        from run_thead_integration_groups import run_thead_groups
+
+        if run_thead_groups(records, environment, workdir, run_group, run_command):
+            return
+
+    if (
         environment.get("REPORT_PLATFORM") == "hygon"
         and environment.get("FLAGCICD_HYGON_OVERLAP_NATIVE_HOST") == "1"
         and environment.get("FLAGCICD_HYGON_PARALLEL_GROUPS") == "1"
@@ -456,6 +465,7 @@ def run_groups(records, environment, run_group, workdir=None):
     if (
         environment.get("REPORT_PLATFORM") != "hygon"
         or environment.get("FLAGCICD_HYGON_OVERLAP_NATIVE_HOST") != "1"
+        or environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
         or start >= build
     ):
         for index in range(len(records)):
@@ -579,7 +589,12 @@ def main():
         masks = {
             name: value
             for name, value in (extra_environment or {}).items()
-            if name in ("ASCEND_RT_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
+            if name
+            in (
+                "ASCEND_RT_VISIBLE_DEVICES",
+                "CUDA_VISIBLE_DEVICES",
+                "HIP_VISIBLE_DEVICES",
+            )
         }
         print(
             f"===== [{index + 1}/{len(tests)}] {test['name']} ====="
@@ -640,7 +655,10 @@ def main():
             launcher = (
                 Path(__file__).with_name("run_hygon_flaggems_shards.py").resolve()
             )
-            command = f"{shlex.join([sys.executable, str(launcher)])} {command}"
+            launcher_command = [sys.executable, str(launcher)]
+            if flaggems_shards and masks.get("HIP_VISIBLE_DEVICES"):
+                launcher_command.append("--use-allocated-devices")
+            command = f"{shlex.join(launcher_command)} {command}"
         if ascend_parallel and record["group_id"] == "vendor_ops":
             if shlex.split(command)[:4] == [
                 "python",

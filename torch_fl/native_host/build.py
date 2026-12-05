@@ -776,11 +776,12 @@ def collect_modules(functions):
 def stage_rank_modules(provider, namespace, package, family):
     """Stage the published rank-specialized generators before host compilation."""
     modules, ranks = {}, {}
+    sample_index = {"pad": 0, "index_copy": 2, "index_add": 2, "scatter_add": 1}[family]
     for rank in range(1, 9):
         stem = f"_flaggems_{family}_rank_{rank}"
         path = package / f"{stem}.py"
         sample = types.SimpleNamespace(shape=(1,) * rank)
-        inputs = (sample,) if family == "pad" else (None, None, sample)
+        inputs = (None,) * sample_index + (sample,)
         wrappers = (f"_{family}_wrapper",)
         if family == "pad":
             wrappers += ("_pad_wrapper_out",)
@@ -851,26 +852,22 @@ def stage_python_hosts(
 ):
     """Emit the FlagGems host extensions and their Python provider inventory."""
     import flag_gems
+    import torch
     from setuptools import Extension
     from torch_fl import _build_config
     from torch_fl.native_host import source_variants
-    from torch_fl.native_host.load import COMPAT_REDUCTIONS_SOURCE
     from torch_fl.native_host.vendor_cohort import source_policy_for_build
 
-    # Indexed reductions have a small set of wheel-owned device kernels.
-    # Record their source without importing it in CPU-only host prebuilds.
-    reductions = source_root / "torch_fl" / COMPAT_REDUCTIONS_SOURCE
-    manifest["compat_reductions_sha256"] = hashlib.sha256(
-        reductions.read_bytes()
-    ).hexdigest()
-    if _build_config.ACCELERATOR == "kunlunxin":
+    vendor = _build_config.ACCELERATOR
+    if vendor == "kunlunxin":
         from flag_gems.runtime.backend import SpecOpRegistrar
 
         # Build-time device discovery can leave the public attributes
         # pointing at generic providers. Stage the vendor's own selection.
         SpecOpRegistrar(registry=vars(flag_gems), vendor="kunlunxin").apply()
     root = Path(__file__).resolve().parent
-    if seed_functions is None:
+    full_build = seed_functions is None
+    if full_build:
         seed_functions = sorted(
             {
                 function.__name__
@@ -879,11 +876,16 @@ def stage_python_hosts(
                 and hasattr(flag_gems, function.__name__)
             }
         )
-    if _build_config.ACCELERATOR == "nvidia":
+    if vendor == "nvidia":
         # The rank-three loss providers back generated ATen out adapters.
         # FlagGems exports them without including them in _FULL_CONFIG.
         seed_functions = sorted(
             set(seed_functions) | {"nll_loss_nd_forward", "nll_loss_nd_backward"}
+        )
+    elif full_build and vendor == "hygon":
+        # These Hygon routes use public exports outside _FULL_CONFIG.
+        seed_functions = sorted(
+            {*seed_functions, "batch_norm", "poisson", "scaled_dot_product_attention"}
         )
     functions = [getattr(flag_gems, name) for name in seed_functions]
     registry_functions = [
@@ -898,13 +900,65 @@ def stage_python_hosts(
         manifest["source_variants"] = policy
     if bytecode:
         manifest["source_variant_bytecode"] = bytecode
-    modules = collect_modules(
-        functions + registry_functions + list(alternatives.values())
-    )
-    for family, name, key in (
+    if vendor == "ascend":
+        from torch_fl.native_host.load import COMPAT_REDUCTIONS_SOURCE
+
+        # CPU cache producers can record the wheel-owned kernels without
+        # starting the indexed-reduction runtime on the build host.
+        reductions_path = source_root / "torch_fl" / COMPAT_REDUCTIONS_SOURCE
+        manifest["compat_reductions_sha256"] = hashlib.sha256(
+            reductions_path.read_bytes()
+        ).hexdigest()
+        compatibility_functions = []
+    else:
+        from torch_fl.compat.flaggems import reductions
+
+        compatibility_names = [
+            name
+            for name in reductions.__all__
+            if full_build or vendor == "thead" or name in seed_functions
+        ]
+        compatibility_functions = [
+            getattr(reductions, name) for name in compatibility_names
+        ]
+        if compatibility_functions:
+            manifest["compatibility_ops"] = {reductions.__name__: compatibility_names}
+        if full_build and vendor == "hygon":
+            from torch_fl.compat.flaggems import hygon_rng
+
+            manifest.setdefault("compatibility_ops", {})[hygon_rng.__name__] = list(
+                hygon_rng.__all__
+            )
+            compatibility_functions.extend(
+                getattr(hygon_rng, name) for name in hygon_rng.__all__
+            )
+        software_scaled_mm = getattr(torch.ops.flagos, "_has_software_scaled_mm", None)
+        if full_build and software_scaled_mm is not None and software_scaled_mm():
+            from torch_fl.quantization import _scaled_mm_kernel
+
+            manifest.setdefault("compatibility_ops", {})[_scaled_mm_kernel.__name__] = [
+                "launch_scaled_mm"
+            ]
+            compatibility_functions.append(_scaled_mm_kernel.launch_scaled_mm)
+    ranked_providers = (
         ("pad", "flag_gems.ops.pad", "padding_ranks"),
         ("index_copy", "flag_gems.ops.index_copy_", "index_copy_ranks"),
-    ):
+    )
+    if vendor == "thead":
+        ranked_providers += (
+            ("index_add", "flag_gems.ops.index_add", "index_add_ranks"),
+        )
+    elif vendor == "hygon":
+        ranked_providers += (
+            ("scatter_add", "flag_gems.ops.scatter_add", "scatter_add_ranks"),
+        )
+    modules = collect_modules(
+        functions
+        + registry_functions
+        + list(alternatives.values())
+        + compatibility_functions
+    )
+    for family, name, key in ranked_providers:
         if name in modules:
             generated, manifest[key] = stage_rank_modules(
                 modules[name], namespace, package, family
@@ -1197,6 +1251,7 @@ def main():
             set(manifest["ops"]),
             source_root=source_root,
             build_temp=build_temp / "typed",
+            jobs=args.jobs,
         )
         manifest["typed_hosts"] = {
             "compiled": len(typed["compiled"]),

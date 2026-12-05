@@ -12,7 +12,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / ".github/scripts"
 FINDER = runpy.run_path(str(SCRIPTS / "ci/find_ascend_native_host_cache.py"))
-CONTROLLER = runpy.run_path(str(SCRIPTS / "native_host_ci_cache.py"))
+CONTROLLER = runpy.run_path(str(SCRIPTS / "ascend_native_host_ci_cache.py"))
 CPU_CACHE = FINDER["CPU_CACHE"]
 HARDWARE_CACHE = FINDER["HARDWARE_CACHE"]
 HEAD_SHA = "1" * 40
@@ -175,7 +175,7 @@ def test_cache_workflow_keeps_compiler_prebuild_off_the_hardware_dependency_path
         == by_id["ascend-cache-verify"]["if"]
     )
     assert steps.index(by_id["setup"]) < steps.index(by_id["ascend-cache-verify"])
-    restore = by_id["build"]["env"]["TORCH_FL_CI_NATIVE_HOST_CACHE_DIR"]
+    restore = by_id["build"]["env"]["TORCH_FL_ASCEND_NATIVE_HOST_CACHE_DIR"]
     assert (
         "steps.ascend-cache-verify.outcome == 'success' && 'restored' || 'fresh'"
         in restore

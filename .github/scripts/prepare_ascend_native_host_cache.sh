@@ -65,7 +65,7 @@ python -m pip install --only-binary=:all: --no-cache-dir --no-deps --no-compile 
   pybind11 PyYAML==6.0.1 SQLAlchemy==2.0.48 greenlet==3.5.6 numpy==1.26.4
 
 export FLAGOS_ACCELERATOR=ascend
-controller=.github/scripts/native_host_ci_cache.py
+controller=.github/scripts/ascend_native_host_ci_cache.py
 if [[ -d /state/previous ]] && python "$controller" --verify /state/previous; then
   mv -T /state/previous /state/ready
 else

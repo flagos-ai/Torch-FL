@@ -4,6 +4,7 @@
 import importlib.util
 import hashlib
 from pathlib import Path
+import runpy
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -118,6 +119,40 @@ def test_unrelated_application_compiler_is_not_blocked():
     assert loader._native_commands == before
 
 
+def test_native_case_selects_the_torch_core_before_importing_torch(
+    tmp_path, monkeypatch
+):
+    package = tmp_path / "torch_fl"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        "import sys\n"
+        "from types import SimpleNamespace\n"
+        "assert 'torch' not in sys.modules\n"
+        "_build_config = SimpleNamespace(NATIVE_HOSTS=True)\n"
+        "native_host = SimpleNamespace(_model_runtime=object)\n"
+    )
+    (tmp_path / "torch.py").write_text(
+        "import sys\n"
+        "from types import SimpleNamespace\n"
+        "assert 'torch_fl' in sys.modules\n"
+        "calls = []\n"
+        "ops = SimpleNamespace(flagos=SimpleNamespace(strict_host_routes=calls.append))\n"
+    )
+    case = tmp_path / "case.py"
+    case.write_text(
+        "def check():\n    import torch\n    assert torch.calls == [True]\n"
+    )
+    monkeypatch.setitem(
+        sys.modules, "torch_fl", SimpleNamespace(__file__=str(package / "__init__.py"))
+    )
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace())
+    monkeypatch.delenv("RUNNER_TEMP", raising=False)
+    helper = PATH.parents[2] / "tests/integration/common/_native_host.py"
+    runpy.run_path(str(helper))["run_native_host_case"](
+        runpy.run_path(str(case))["check"], None
+    )
+
+
 def test_flaggems_native_compiler_is_blocked_but_device_assembler_is_allowed():
     namespace = {"audit": loader.audit_native_compilers}
     exec(
@@ -184,6 +219,77 @@ def test_admits_only_recorded_indexed_reduction_kernels(tmp_path, monkeypatch):
     source.write_text(definitions + "\n# changed")
     with pytest.raises(RuntimeError, match="indexed reduction source changed"):
         hosts._admit_compat_reductions(tmp_path)
+
+
+def _mock_flaggems_runtime(monkeypatch, kernel_interface):
+    monkeypatch.setitem(
+        sys.modules, "triton", SimpleNamespace(KernelInterface=kernel_interface)
+    )
+    monkeypatch.setitem(
+        sys.modules, "flag_gems.runtime", SimpleNamespace(torch_device_fn=object())
+    )
+
+
+def test_native_indexed_reduction_admits_only_the_bound_kernel(tmp_path, monkeypatch):
+    class Kernel:
+        def __init__(self):
+            self.jit_function = SimpleNamespace(
+                __name__="_select_positions", fn=object(), src="reduction source"
+            )
+
+    _mock_flaggems_runtime(monkeypatch, Kernel)
+    source = tmp_path / "reductions.py"
+    source.write_text("packaged reduction source")
+    monkeypatch.setattr(loader.inspect, "getsourcefile", lambda _: str(source))
+    monkeypatch.setattr(loader, "_admitted_kernels", {})
+    monkeypatch.setattr(loader, "_verified_singleton_tuner", lambda: False)
+    kernel = Kernel()
+    reductions = SimpleNamespace(__file__=str(source), _select_positions=kernel)
+    hosts = SimpleNamespace(
+        objects={},
+        generated_kernel_sources={},
+        originals={loader._INDEXED_REDUCTIONS: reductions},
+        compatibility_sources={},
+        LibEntry=Kernel,
+        manifest={"backend": {"vendor": "thead"}},
+        backend=SimpleNamespace(),
+        provenance=[],
+        runtime=SimpleNamespace(KernelEntry=lambda published, *_args, **_kw: published),
+    )
+
+    assert loader.Hosts.resolve(hosts, kernel) is kernel
+    assert loader._admitted_kernels[id(kernel.jit_function)]["source"] == str(source)
+    with pytest.raises(RuntimeError, match="device kernel is not from FlagGems"):
+        loader.Hosts.resolve(hosts, Kernel())
+
+
+def test_native_index_add_uses_the_staged_overloads(monkeypatch):
+    _mock_flaggems_runtime(monkeypatch, type("Kernel", (), {}))
+
+    class IndexAddFunction:
+        pass
+
+    class CompiledIndexAdd:
+        pass
+
+    IndexAddFunction.__module__ = "flag_gems.ops.index_add"
+    provider = SimpleNamespace(IndexAddFunction=IndexAddFunction)
+    compiled = SimpleNamespace(IndexAddFunction=CompiledIndexAdd)
+    rank_two = SimpleNamespace(_index_add_wrapper=object())
+    hosts = loader.Hosts.__new__(loader.Hosts)
+    hosts.objects = {}
+    hosts.padding_ranks = hosts.index_copy_ranks = {}
+    hosts.index_add_ranks = {"2": "rank_two"}
+    hosts.originals = {IndexAddFunction.__module__: provider}
+    hosts.modules = {IndexAddFunction.__module__: compiled, "rank_two": rank_two}
+    original = IndexAddFunction()
+    original.pid = 1
+    original.overloads = {}
+
+    resolved = hosts.resolve(original)
+    assert isinstance(resolved, CompiledIndexAdd)
+    assert resolved.pid == original.pid
+    assert resolved.overloads == {"2": rank_two._index_add_wrapper}
 
 
 @pytest.mark.parametrize("method", ["_make_launchers", "_coordinate_descent_tuning"])
