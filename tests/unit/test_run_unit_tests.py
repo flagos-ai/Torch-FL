@@ -307,6 +307,7 @@ def test_default_native_host_uses_wheel_for_unit_tests_and_child_processes(
     (package / "__init__.py").write_text('origin = "wheel"\n')
     (tests / "test_origin.py").write_text(
         f"""
+import inspect
 import subprocess
 import sys
 from pathlib import Path
@@ -317,6 +318,7 @@ import torch_fl
 def test_origin(request):
     assert torch_fl.origin == "wheel"
     assert request.node.nodeid == "tests/unit/test_origin.py::test_origin"
+    assert inspect.getsource(test_origin).startswith("def test_origin(")
     assert Path(__file__).resolve().parents[2] == Path({str(checkout)!r})
     assert Path("scripts/source.txt").read_text() == "checkout"
     subprocess.run(
@@ -335,6 +337,8 @@ def test_origin(request):
     )
     monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
     monkeypatch.delenv("PYTEST_PLUGINS", raising=False)
+    monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
 
     output_before = subprocess.run(
         [sys.executable, "-c", "import torch_fl; print(torch_fl.origin)"],
@@ -343,9 +347,11 @@ def test_origin(request):
         check=True,
     )
     assert output_before.stdout.strip() == "source"
-    result = _RUNNER.main()
-    assert result == 0, capsys.readouterr().out
-    assert not list(runner_temp.glob("torch-fl-unit-tests.*"))
+    for _ in range(2):
+        result = _RUNNER.main()
+        assert result == 0, capsys.readouterr().out
+        assert not list(runner_temp.glob("torch-fl-unit-tests.*"))
+        assert not list(tests.glob("__pycache__/*pytest*.pyc"))
 
 
 def test_cpu_ownership_keeps_hardware_variants_explicit():

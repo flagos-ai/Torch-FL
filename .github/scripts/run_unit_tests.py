@@ -210,9 +210,18 @@ def run_file(python, test_file, timeout, *, cwd=None):
     """Run one test file; return (returncode, output, timed_out)."""
     test_path = test_file if cwd is None else test_file.absolute().relative_to(ROOT)
     command = [python, "-m", "pytest", str(test_path), "-q", "-p", "no:cacheprovider"]
+    environment = None
+    if cwd is not None:
+        # Rewritten pytest bytecode records the current view's source path.
+        # Keep it with that view so later runs start in their own cache.
+        environment = {
+            **os.environ,
+            "PYTHONPYCACHEPREFIX": str(Path(cwd).resolve() / ".pycache"),
+        }
     process = subprocess.Popen(
         command,
         cwd=cwd,
+        env=environment,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
