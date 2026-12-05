@@ -46,10 +46,10 @@
     (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)))
 #include <ATen/Context.h>
 #include <ATen/MemoryOverlap.h>
-#include <ATen/NamedTensorUtils.h>
 #include <ATen/native/IndexingUtils.h>
 #include <ATen/native/Resize.h>
 #include "backends/flagos/python_op_caller.h"
+#include "device_equal.h"
 #if defined(FLAGOS_ACCEL_CUDA)
 #include <ATen/native/UpSample.h>
 #else
@@ -120,6 +120,7 @@ REGISTER_IMPL_TO_DISPATCHER(ScatterInplaceSrcFn, scatter_inplace_src_dispatcher,
 // at dlopen, so an unguarded reference here builds a CUDA wheel that dies on
 // `import torch_fl` with "undefined symbol: ...MatmulKernelAscend...".
 #if defined(USE_ASCEND)
+#include "backends/ascend/generated/ascend_register.inc"
 namespace at::native::flagos {
   at::Tensor MatmulKernelAscend(const at::Tensor& self, const at::Tensor& other);
   std::tuple<at::Tensor, at::Tensor> MatmulBackwardKernelAscend(
@@ -609,6 +610,7 @@ at::Tensor HygonNormalTensorTensor(const at::Tensor& mean,
 }
 #endif
 
+#if defined(FLAGOS_ACCEL_DCU)
 bool WrapperEqual(const at::Tensor& self, const at::Tensor& other) {
   if (!at::namedinference::are_names_equal(self.unsafeGetTensorImpl(),
                                          other.unsafeGetTensorImpl())) {
@@ -620,7 +622,6 @@ bool WrapperEqual(const at::Tensor& self, const at::Tensor& other) {
   if (!self.sizes().equals(other.sizes())) return false;
   if (self.numel() == 0) return true;
   at::NoNamesGuard guard;
-#if defined(FLAGOS_ACCEL_DCU)
   if (self.is_complex() && other.is_complex()) {
     return at::eq(ComplexComponents(self), ComplexComponents(other))
         .all().item<bool>();
@@ -631,9 +632,10 @@ bool WrapperEqual(const at::Tensor& self, const at::Tensor& other) {
     return at::eq(parts.select(-1, 0), real)
         .logical_and(parts.select(-1, 1).eq(0)).all().item<bool>();
   }
-#endif
   return at::eq(self, other).all().item<bool>();
 }
+
+#endif
 
 #if defined(FLAGOS_ACCEL_CUDA)
 at::Tensor& DeviceProdDimOut(const at::Tensor& self, int64_t dim, bool keepdim,
@@ -1136,7 +1138,6 @@ FlagosWrapperConvolutionBackwardOverrideable(
 #undef FLAGOS_GEN_WRAPPERS
 
 // matmul: intercept aten::matmul at PrivateUse1 for the Ascend backend so it
-// matmul: intercept aten::matmul at PrivateUse1 for the Ascend backend so it
 // routes to aclnnMatmul directly instead of decomposing via
 // CompositeImplicitAutograd into mm + bmm + view. Non-Ascend backends (MetaX
 // etc.) call at::native::matmul directly so PyTorch's composite decomposition
@@ -1452,10 +1453,14 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("convolution_backward_overrideable",
       FlagosWrapperConvolutionBackwardOverrideable);
 #endif
-#if defined(FLAGOS_ACCEL_CUDA) || \
-    (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS))
+#if defined(FLAGOS_ACCEL_CUDA)
+  m.impl("equal", at::native::flagos::DeviceTensorEqual);
+#elif defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)
   // Hygon's Native Host driver binds the FlagGems launches to the active stream.
   m.impl("equal", WrapperEqual);
+#endif
+#if defined(FLAGOS_ACCEL_CUDA) || \
+    (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS))
   m.impl("index.Tensor_out", DeviceAdvancedIndexOut);
   m.impl("index_select", DeviceIndexSelect);
 #endif

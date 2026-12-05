@@ -429,6 +429,13 @@ def test_native_host_build_uses_staged_package(
     command.ensure_finalized()
     command.build_lib = str(tmp_path / "staging")
     command.build_temp = str(tmp_path / "objects")
+    if vendor == "ascend":
+        ccache = tmp_path / "fake ccache"
+        ccache.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        ccache.chmod(0o755)
+        monkeypatch.setenv("_TORCH_FL_NATIVE_HOST_CCACHE", str(ccache))
+        monkeypatch.setenv("CC", "gcc -pthread")
+        monkeypatch.setenv("CXX", "g++ -pthread")
     if vendor == "thead":
         monkeypatch.setenv("_TORCH_FL_NATIVE_HOST_CCACHE", "/compiler tools/ccache")
         monkeypatch.setenv("CC", "gcc -fPIC")
@@ -447,6 +454,21 @@ def test_native_host_build_uses_staged_package(
     assert options["env"]["_TORCH_FL_BUILDING_NATIVE_HOST"] == "1"
     assert options["env"]["PYTHONDONTWRITEBYTECODE"] == "1"
     assert options["env"]["PYTHONPATH"].startswith(command.build_lib)
+    if vendor == "ascend":
+        for variable, compiler in (("CC", "gcc"), ("CXX", "g++")):
+            result = subprocess.run(
+                [options["env"][variable], "-c", "file with spaces.c"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            assert result.stdout.splitlines() == [
+                compiler,
+                "-pthread",
+                f"-ffile-prefix-map={ROOT}=.",
+                "-c",
+                "file with spaces.c",
+            ]
     prefix_map = f"-ffile-prefix-map={ROOT}=."
     if vendor == "hygon":
         for _, call in calls:
@@ -516,6 +538,8 @@ def test_native_metax_rejects_staged_vendor_libtorch(
         ("metax", False, False),
         ("ascend", False, False),
         ("hygon", False, False),
+        ("ascend", False, True),
+        ("ascend", True, True),
         ("hygon", True, False),
         ("hygon", True, True),
         ("thead", False, True),
@@ -533,6 +557,8 @@ def test_native_host_ci_build_excludes_the_default_build(
     helper = workspace / ".github/scripts/lib/set_env_common.sh"
     helper.parent.mkdir(parents=True)
     helper.write_bytes((ROOT / ".github/scripts/lib/set_env_common.sh").read_bytes())
+    pins = Path(".github/version-pins.env")
+    (workspace / pins).write_bytes((ROOT / pins).read_bytes())
     recorder = Path(".github/scripts/record_native_host_wheel.py")
     (workspace / recorder).write_bytes((ROOT / recorder).read_bytes())
     cache_controller = Path(".github/scripts/native_host_ci_cache.py")
@@ -593,7 +619,7 @@ def test_native_host_ci_build_excludes_the_default_build(
         "    assert target.parent == Path.cwd()\n"
         "    target.mkdir()\n"
         "    (target / 'private-cython').touch()\n"
-        "elif sys.argv[1] == 'setup.py':\n"
+        "elif sys.argv[1] == 'setup.py' or sys.argv[1].endswith('ascend_native_host_ci_cache.py'):\n"
         "    root = Path.cwd()\n"
         "    assert (root / 'setup.py').read_text() == '# tracked source\\n'\n"
         "    assert not (root / 'build').exists(), 'inherited build cache'\n"
@@ -611,7 +637,14 @@ def test_native_host_ci_build_excludes_the_default_build(
         "        assert 'FLAGOS_VENDOR_TORCH_LIB' not in os.environ, 'inherited optional vendor cohort'\n"
         "        assert os.environ['FLAGOS_BUILD_VENDOR'] == '1'\n"
         "    Path(os.environ['BUILD_RECEIPT']).write_text(str(root))\n"
-        "    output = Path(sys.argv[sys.argv.index('--dist-dir') + 1])\n"
+        "    flag = '--dist-dir'\n"
+        "    if sys.argv[1].endswith('ascend_native_host_ci_cache.py'):\n"
+        "        assert Path(os.environ['TORCH_FL_CI_NATIVE_HOST_CACHE_DIR']).is_dir()\n"
+        "        (Path(sys.argv[2]) / 'native-host-cache.json').write_text('{}')\n"
+        "        Path(os.environ['CACHE_RECEIPT']).touch()\n"
+        "        flag = '--wheel-dir'\n"
+        "    output = Path(sys.argv[sys.argv.index(flag) + 1])\n"
+        "    output.mkdir(parents=True, exist_ok=True)\n"
         "    with zipfile.ZipFile(output / 'native.whl', 'w') as wheel:\n"
         "        wheel.writestr('torch_fl/__init__.py', '')\n"
         "        wheel.writestr('torch_fl/_build_config.py', 'NATIVE_HOSTS = True\\n')\n"
@@ -637,6 +670,8 @@ def test_native_host_ci_build_excludes_the_default_build(
     python.chmod(0o755)
     runner_temp = tmp_path / "runner"
     runner_temp.mkdir()
+    cache = runner_temp / "compiler-cache"
+    cache.mkdir()
     receipt = tmp_path / "receipt"
     cache_receipt = tmp_path / "cache-receipt"
     preflight_receipt = tmp_path / "preflight-receipt"
@@ -676,6 +711,9 @@ def test_native_host_ci_build_excludes_the_default_build(
         "FLAGCICD_HYGON_OVERLAP_NATIVE_HOST": "1"
         if vendor == "hygon" and not native_default
         else "0",
+        "TORCH_FL_ASCEND_NATIVE_HOST_CACHE_DIR": str(cache)
+        if vendor == "ascend" and cache_enabled
+        else "",
         "TORCH_FL_CI_NATIVE_HOST_CACHE": "1" if cache_enabled else "0",
         "TORCH_FL_NATIVE_HOST_CACHE_DIR": str(tmp_path / "snapshot")
         if vendor == "thead"
@@ -747,6 +785,8 @@ def test_native_host_ci_build_excludes_the_default_build(
     assert (workspace / "torch_fl/lib_metax/libtorch_cuda.so").is_file()
     evidence = runner_temp / "torch-fl-native-host-evidence"
     assert (evidence / "native.whl").is_file()
+    if vendor == "ascend":
+        assert (evidence / "native-host-cache.json").is_file() == cache_enabled
     if thead_default:
         assert receipt.with_suffix(".cache").read_text() == (
             str(tmp_path / "snapshot") if vendor == "thead" else "local"

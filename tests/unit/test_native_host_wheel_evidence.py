@@ -53,8 +53,11 @@ def test_record_requires_the_installed_archive_digest(tmp_path, monkeypatch, mat
         }
         assert (evidence / "torch_fl/compatibility.json").read_text() == "{}"
         _RECORD.verify_install(evidence)
-        monkeypatch.setenv("CI_PLAN_CONTEXT", '{"source_sha": "other source"}')
-        with pytest.raises(ValueError, match="different plan"):
+        direct_url["archive_info"]["hashes"]["sha256"] = "0" * 64
+        with pytest.raises(ValueError, match="does not match the verified wheel"):
+            _RECORD.verify_install(evidence)
+        monkeypatch.setenv("CI_PLAN_CONTEXT", '{"source_sha":"other"}')
+        with pytest.raises(ValueError, match="belongs to a different plan"):
             _RECORD.verify_install(evidence)
     else:
         with pytest.raises(ValueError, match="does not match the tested wheel"):

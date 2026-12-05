@@ -1122,12 +1122,31 @@ class BuildExtWithCmake(_build_ext):
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONPATH"] = destination + os.pathsep + env.get("PYTHONPATH", "")
         if ccache := env.get("_TORCH_FL_NATIVE_HOST_CCACHE"):
-            prefix_map = shlex.quote(f"-ffile-prefix-map={BASE_DIR}=.")
-            # Layer the path remapping onto the tools. Setting CFLAGS or
-            # CXXFLAGS here would replace the interpreter's default flags.
-            for compiler in ("CC", "CXX"):
-                if command := env.get(compiler) or sysconfig.get_config_var(compiler):
-                    env[compiler] = f"{shlex.quote(ccache)} {command} {prefix_map}"
+            if vendor == "ascend":
+                launchers = Path(self.build_temp).resolve() / "native-host-compilers"
+                launchers.mkdir(parents=True, exist_ok=True)
+                prefix_map = f"-ffile-prefix-map={BASE_DIR}=."
+                # FlagTree passes CC to subprocess as a single executable path.
+                for compiler in ("CC", "CXX"):
+                    if command := env.get(compiler) or sysconfig.get_config_var(
+                        compiler
+                    ):
+                        launcher = launchers / compiler.lower()
+                        arguments = shlex.join(
+                            [ccache, *shlex.split(command), prefix_map]
+                        )
+                        launcher.write_text(f'#!/bin/sh\nexec {arguments} "$@"\n')
+                        launcher.chmod(0o755)
+                        env[compiler] = str(launcher)
+            else:
+                prefix_map = shlex.quote(f"-ffile-prefix-map={BASE_DIR}=.")
+                # Layer the path remapping onto the tools. Setting CFLAGS or
+                # CXXFLAGS here would replace the interpreter's default flags.
+                for compiler in ("CC", "CXX"):
+                    if command := env.get(compiler) or sysconfig.get_config_var(
+                        compiler
+                    ):
+                        env[compiler] = f"{shlex.quote(ccache)} {command} {prefix_map}"
         subprocess.check_call(
             [
                 sys.executable,

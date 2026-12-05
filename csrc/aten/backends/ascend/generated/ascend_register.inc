@@ -11,6 +11,7 @@
 // reaches the cpu_fallback. So this file is exactly the Ascend coverage
 // set, and `none` in backends_ascend.conf is honest.
 
+#ifdef FLAGOS_GEN_IMPLS
   m.impl("__lshift__.Scalar", WrapperBitwiseLeftShiftTensorScalar);
   m.impl("__lshift__.Tensor", WrapperBitwiseLeftShiftTensor);
   m.impl("__rshift__.Scalar", WrapperBitwiseRightShiftTensorScalar);
@@ -19,6 +20,7 @@
   m.impl("_adaptive_avg_pool2d_backward", WrapperPrivAdaptiveAvgPool2dBackward);
   m.impl("_amp_foreach_non_finite_check_and_unscale.out", WrapperPrivAmpForeachNonFiniteCheckAndUnscaleOut);
   m.impl("_amp_foreach_non_finite_check_and_unscale_", WrapperPrivAmpForeachNonFiniteCheckAndUnscaleInplace);
+  m.impl("_amp_update_scale_", at::native::flagos::PrivAmpUpdateScaleInplaceKernelAscend);
   m.impl("_chunk_cat", WrapperPrivChunkCat);
   m.impl("_chunk_cat.out", WrapperPrivChunkCatOut);
   m.impl("_conj", WrapperPrivConj);
@@ -41,6 +43,7 @@
   m.impl("_fused_rms_norm", WrapperPrivFusedRmsNorm);
   m.impl("_fused_rms_norm_backward", WrapperPrivFusedRmsNormBackward);
   m.impl("_linalg_eigh", WrapperPrivLinalgEigh);
+  m.impl("_linalg_solve_ex.result", WrapperPrivLinalgSolveExResult);
   m.impl("_linalg_svd", WrapperPrivLinalgSvd);
   m.impl("_log_softmax", WrapperPrivLogSoftmax);
   m.impl("_log_softmax_backward_data", WrapperPrivLogSoftmaxBackwardData);
@@ -73,6 +76,7 @@
   m.impl("addr", WrapperAddr);
   m.impl("alias", WrapperAlias);
   m.impl("all", WrapperAll);
+  m.impl("all.out", WrapperAllOut);
   m.impl("amax", WrapperAmax);
   m.impl("amin", WrapperAmin);
   m.impl("aminmax", WrapperAminmax);
@@ -173,6 +177,7 @@
   m.impl("eq.Tensor", WrapperEqTensor);
   m.impl("eq_.Scalar", WrapperEqInplaceScalar);
   m.impl("eq_.Tensor", WrapperEqInplaceTensor);
+  m.impl("equal", at::native::flagos::EqualKernelAscend);
   m.impl("erf", WrapperErf);
   m.impl("erf_", WrapperErfInplace);
   m.impl("erfc", WrapperErfc);
@@ -224,9 +229,11 @@
   m.impl("hardtanh_", WrapperHardtanhInplace);
   m.impl("hardtanh_backward", WrapperHardtanhBackward);
   m.impl("index.Tensor", WrapperIndexTensor);
+  m.impl("index_copy.out", WrapperIndexCopyOut);
   m.impl("index_select", WrapperIndexSelect);
   m.impl("isin.Tensor_Tensor", WrapperIsinTensorTensor);
   m.impl("isinf", WrapperIsinf);
+  m.impl("isneginf.out", WrapperIsneginfOut);
   m.impl("le.Scalar", WrapperLeScalar);
   m.impl("le.Tensor", WrapperLeTensor);
   m.impl("le_.Scalar", WrapperLeInplaceScalar);
@@ -236,6 +243,8 @@
   m.impl("leaky_relu_backward", WrapperLeakyReluBackward);
   m.impl("lerp_.Scalar", WrapperLerpInplaceScalar);
   m.impl("lift_fresh", WrapperLiftFresh);
+  m.impl("linalg_lu_solve", WrapperLinalgLuSolve);
+  m.impl("linalg_lu_solve.out", WrapperLinalgLuSolveOut);
   m.impl("linalg_matrix_exp", WrapperLinalgMatrixExp);
   m.impl("linalg_matrix_exp.out", WrapperLinalgMatrixExpOut);
   m.impl("linalg_qr", WrapperLinalgQr);
@@ -312,6 +321,7 @@
   m.impl("new_ones", WrapperNewOnes);
   m.impl("nll_loss_backward", WrapperNllLossBackward);
   m.impl("nll_loss_forward", WrapperNllLossForward);
+  m.impl("nonzero", WrapperNonzero);
   m.impl("normal.Tensor_Tensor", WrapperNormalTensorTensor);
   m.impl("normal.Tensor_float", WrapperNormalTensorFloat);
   m.impl("normal.float_float", WrapperNormalFloatFloat);
@@ -366,6 +376,7 @@
   m.impl("rsub.Scalar", WrapperRsubScalar);
   m.impl("scalar_tensor", WrapperScalarTensor);
   m.impl("scatter.src", WrapperScatterSrc);
+  m.impl("scatter_add.out", WrapperScatterAddOut);
   m.impl("select.int", WrapperSelectInt);
   m.impl("sgn", WrapperSgn);
   m.impl("sigmoid", WrapperSigmoid);
@@ -427,6 +438,15 @@
   m.impl("view_as_complex", WrapperViewAsComplex);
   m.impl("view_as_real", WrapperViewAsReal);
   m.impl("where.self", WrapperWhereSelf);
+  m.impl("where.self_out", WrapperWhereSelfOut);
   m.impl("zero_", WrapperZeroInplace);
   m.impl("zeros", WrapperZeros);
   m.impl("zeros_like", WrapperZerosLike);
+#else
+namespace at::native::flagos {
+bool EqualKernelAscend(const at::Tensor& self, const at::Tensor& other);
+at::Tensor& PrivAmpUpdateScaleInplaceKernelAscend(at::Tensor& self, at::Tensor& growth_tracker,
+    const at::Tensor& found_inf, double growth_factor, double backoff_factor,
+    int64_t growth_interval);
+} // namespace at::native::flagos
+#endif  // FLAGOS_GEN_IMPLS

@@ -428,7 +428,17 @@ def requires_pytest(command):
 
 
 def run_groups(records, environment, run_group, workdir=None):
-    """Schedule integration groups for the installed wheel and runner."""
+    """Schedule the integration groups for this plan and runner."""
+    if (
+        environment.get("REPORT_PLATFORM") == "ascend"
+        and environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
+        and environment.get("FLAGCICD_ASCEND_PARALLEL_TESTS") == "1"
+    ):
+        from run_ascend_integration_groups import run_ascend_groups
+
+        if run_ascend_groups(records, environment, workdir, run_group):
+            return
+
     if (
         environment.get("REPORT_PLATFORM") == "thead"
         and environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
@@ -501,6 +511,19 @@ def main():
 
     command_environment = os.environ.copy()
     command_environment.update(environment)
+    ascend_parallel = (
+        command_environment.get("REPORT_PLATFORM") == "ascend"
+        and command_environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
+        and command_environment.get("FLAGCICD_ASCEND_PARALLEL_TESTS") == "1"
+    )
+    if ascend_parallel and command_environment.get("RUNNER_TEMP"):
+        # Share the compiled CANN entries within this job. Each worker uses a
+        # separate working directory for its process-specific files.
+        cache = Path(command_environment["RUNNER_TEMP"]) / "torch-fl-ascend-op-cache"
+        if command_environment.setdefault("ASCEND_CACHE_PATH", str(cache)) == str(
+            cache
+        ):
+            cache.mkdir(parents=True, exist_ok=True)
     workdir = os.environ.get("INTEGRATION_WORKDIR")
     if workdir and not os.path.isdir(workdir):
         raise SystemExit(f"INTEGRATION_WORKDIR does not exist: {workdir}")
@@ -566,7 +589,12 @@ def main():
         masks = {
             name: value
             for name, value in (extra_environment or {}).items()
-            if name in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES")
+            if name
+            in (
+                "ASCEND_RT_VISIBLE_DEVICES",
+                "CUDA_VISIBLE_DEVICES",
+                "HIP_VISIBLE_DEVICES",
+            )
         }
         print(
             f"===== [{index + 1}/{len(tests)}] {test['name']} ====="
@@ -578,6 +606,14 @@ def main():
             test_environment[key] = os.path.expandvars(value)
         if extra_environment:
             test_environment.update(extra_environment)
+        if workdir and group_workdir and "ASCEND_RT_VISIBLE_DEVICES" in masks:
+            # Keep suite reports outside the workers' temporary test directories.
+            for key in (
+                "RUNTIME_CONFORMANCE_REPORT_DIR",
+                "FLAGGEMS_CONFORMANCE_REPORT_DIR",
+            ):
+                directory = test_environment.get(key) or "."
+                test_environment[key] = str(Path(workdir, directory).resolve())
         if test_environment.get("FLAGCICD_REPORT_DIR"):
             test_environment["FLAGCICD_TEST_GROUP"] = test["name"]
             test_environment["FLAGCICD_GROUP_ID"] = record["group_id"]
@@ -623,6 +659,17 @@ def main():
             if flaggems_shards and masks.get("HIP_VISIBLE_DEVICES"):
                 launcher_command.append("--use-allocated-devices")
             command = f"{shlex.join(launcher_command)} {command}"
+        if ascend_parallel and record["group_id"] == "vendor_ops":
+            if shlex.split(command)[:4] == [
+                "python",
+                "-m",
+                "pytest",
+                "tests/integration/ops/",
+            ]:
+                launcher = Path(__file__).with_name("run_ascend_vendor_shards.py")
+                command = (
+                    f"{shlex.join([sys.executable, str(launcher.resolve())])} {command}"
+                )
         try:
             returncode, output = run_command(
                 command, test_environment, group_workdir or workdir, cancel

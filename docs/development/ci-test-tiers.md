@@ -73,6 +73,29 @@ the existing retry helper falls back to the pinned primary index with the same
 version and options. An explicitly empty `TORCH_FL_CPU_TORCH_MIRROR_INDEX_URL`
 disables mirror selection; a failed primary install remains a failure.
 
+Ascend checks an optional runner-local copy of the published wheelhouse
+against the hosted manifest checksum and every wheel hash. Each job installs
+from its own verified copy. An absent or invalid copy uses the range download.
+A successful main push can seed the runner cache for later jobs.
+
+On a main push or ready PR, Ascend prepares its Cython and ccache snapshot on
+a hosted ARM64 job while hardware is queued. Both jobs use the pinned image's
+compiler and CPython. Hardware checks for a published snapshot without waiting
+for the producer. It verifies the build cohort and file digests, then builds
+the wheel against a private copy. A missing or invalid snapshot uses a cold
+build. The hardware job can publish its wheel compiler cache for the next
+attempt of the same run.
+
+Ascend builds and preflights one default Native Host wheel before starting its
+integration groups. The job checks the installed package against the wheel
+receipt. The environment and startup checks see the full device topology.
+When AscendCL and Torch-FL confirm four disjoint pairs, the vendor selection
+splits whole pytest files across those pairs and checks that every selected
+test ID appears exactly once. The portable, FlagGems, common and native-source
+groups also run on disjoint pairs within one job. Each worker uses a private
+working directory and the job's shared CANN compiler cache. Plans with explicit
+device affinity or insufficient verified devices keep the serial schedule.
+
 Platform jobs run in parallel. Within each job, groups run in manifest order
 by default. Hygon uses an audited schedule when the runner verifies eight
 distinct devices and the configured groups match the plan. Startup contracts

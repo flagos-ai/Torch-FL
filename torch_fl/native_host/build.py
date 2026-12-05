@@ -900,35 +900,46 @@ def stage_python_hosts(
         manifest["source_variants"] = policy
     if bytecode:
         manifest["source_variant_bytecode"] = bytecode
-    from torch_fl.compat.flaggems import reductions
+    if vendor == "ascend":
+        from torch_fl.native_host.load import COMPAT_REDUCTIONS_SOURCE
 
-    compatibility_names = [
-        name
-        for name in reductions.__all__
-        if full_build or vendor == "thead" or name in seed_functions
-    ]
-    compatibility_functions = [
-        getattr(reductions, name) for name in compatibility_names
-    ]
-    if compatibility_functions:
-        manifest["compatibility_ops"] = {reductions.__name__: compatibility_names}
-    if full_build and vendor == "hygon":
-        from torch_fl.compat.flaggems import hygon_rng
+        # CPU cache producers can record the wheel-owned kernels without
+        # starting the indexed-reduction runtime on the build host.
+        reductions_path = source_root / "torch_fl" / COMPAT_REDUCTIONS_SOURCE
+        manifest["compat_reductions_sha256"] = hashlib.sha256(
+            reductions_path.read_bytes()
+        ).hexdigest()
+        compatibility_functions = []
+    else:
+        from torch_fl.compat.flaggems import reductions
 
-        manifest.setdefault("compatibility_ops", {})[hygon_rng.__name__] = list(
-            hygon_rng.__all__
-        )
-        compatibility_functions.extend(
-            getattr(hygon_rng, name) for name in hygon_rng.__all__
-        )
-    software_scaled_mm = getattr(torch.ops.flagos, "_has_software_scaled_mm", None)
-    if full_build and software_scaled_mm is not None and software_scaled_mm():
-        from torch_fl.quantization import _scaled_mm_kernel
-
-        manifest.setdefault("compatibility_ops", {})[_scaled_mm_kernel.__name__] = [
-            "launch_scaled_mm"
+        compatibility_names = [
+            name
+            for name in reductions.__all__
+            if full_build or vendor == "thead" or name in seed_functions
         ]
-        compatibility_functions.append(_scaled_mm_kernel.launch_scaled_mm)
+        compatibility_functions = [
+            getattr(reductions, name) for name in compatibility_names
+        ]
+        if compatibility_functions:
+            manifest["compatibility_ops"] = {reductions.__name__: compatibility_names}
+        if full_build and vendor == "hygon":
+            from torch_fl.compat.flaggems import hygon_rng
+
+            manifest.setdefault("compatibility_ops", {})[hygon_rng.__name__] = list(
+                hygon_rng.__all__
+            )
+            compatibility_functions.extend(
+                getattr(hygon_rng, name) for name in hygon_rng.__all__
+            )
+        software_scaled_mm = getattr(torch.ops.flagos, "_has_software_scaled_mm", None)
+        if full_build and software_scaled_mm is not None and software_scaled_mm():
+            from torch_fl.quantization import _scaled_mm_kernel
+
+            manifest.setdefault("compatibility_ops", {})[_scaled_mm_kernel.__name__] = [
+                "launch_scaled_mm"
+            ]
+            compatibility_functions.append(_scaled_mm_kernel.launch_scaled_mm)
     ranked_providers = (
         ("pad", "flag_gems.ops.pad", "padding_ranks"),
         ("index_copy", "flag_gems.ops.index_copy_", "index_copy_ranks"),

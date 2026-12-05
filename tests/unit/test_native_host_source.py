@@ -21,6 +21,26 @@ build = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(build)
 
 
+@pytest.mark.parametrize("compact", [False, True])
+def test_generated_hosts_omit_debug_data_only_in_compact_ci(monkeypatch, compact):
+    monkeypatch.setitem(
+        sys.modules,
+        "Cython.Build",
+        types.SimpleNamespace(cythonize=lambda hosts, **_: hosts),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "Cython.Compiler",
+        types.SimpleNamespace(Options=types.SimpleNamespace()),
+    )
+    monkeypatch.delenv("CYTHON_CACHE_DIR", raising=False)
+    monkeypatch.setenv("_TORCH_FL_CI_STRIP_CYTHON_DEBUG", "1" if compact else "0")
+    extension = types.SimpleNamespace(extra_compile_args=["-Wextra"])
+    (compiled,) = build.translate_python_hosts([extension], 1)
+    expected = ["-Wextra", "-g0"] if compact else ["-Wextra"]
+    assert compiled.extra_compile_args == expected
+
+
 @pytest.mark.parametrize("grid_kind", ["tuple", "callable"])
 @pytest.mark.parametrize("entry_method", ["prepare", "run"])
 def test_native_warmup_passes_serializable_grid_metadata(

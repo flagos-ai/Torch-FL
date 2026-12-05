@@ -35,8 +35,8 @@ See [Functional CI profiles](ci-test-tiers.md) for execution and evidence rules.
 
 **PR hardware parity** succeeds after the shared checks, all required hardware
 lanes and all common regression cases pass on the same PR merge revision.
-Each lane builds its ordinary wheel, runs preflight and tests the installed
-wheel. The aggregate check validates the plan and compares the collected
+Each lane builds its configured integration wheel, runs preflight and tests the
+installed wheel. The aggregate check validates the plan and compares the collected
 common pytest node IDs and outcomes across lanes. A missing lane, stale report,
 different inventory, incomplete execution, skipped case or expected failure
 blocks acceptance.

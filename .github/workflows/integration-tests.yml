@@ -118,6 +118,9 @@ jobs:
     name: Build and test (${{ needs.configuration.outputs.display_name }})
     needs: [configuration, cpu-torch]
     if: ${{ !cancelled() && needs.configuration.result == 'success' && (needs.cpu-torch.result == 'success' || needs.cpu-torch.result == 'skipped') }}
+    permissions:
+      contents: read
+      actions: read
     outputs:
       stages: ${{ steps.execution.outputs.stages }}
       run_attempt: ${{ steps.execution.outputs.run_attempt }}
@@ -134,11 +137,137 @@ jobs:
         shell: bash
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Prepare isolated published-wheel directory
+        id: wheelhouse
+        if: needs.configuration.outputs.platform == 'ascend'
+        run: |
+          set -euo pipefail
+          directory="$(mktemp -d "$RUNNER_TEMP/published-wheels.XXXXXX")"
+          printf 'path=%s\n' "$directory" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout wheelhouse receiver from the workflow revision
+        if: needs.configuration.outputs.platform == 'ascend'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          path: wheelhouse-control
+          sparse-checkout: |
+            .github/scripts/receive_cpu_torch.py
+            .github/scripts/ci/find_ascend_native_host_cache.py
+          sparse-checkout-cone-mode: false
+
+      - name: Receive verified published wheels
+        id: receive-wheelhouse
+        if: needs.configuration.outputs.platform == 'ascend'
+        timeout-minutes: 45
+        env:
+          TORCH_FL_ARTIFACT_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.cpu-torch.outputs.artifact_id }}
+          ARTIFACT_NAME: ${{ needs.cpu-torch.outputs.artifact_name }}
+          ARTIFACT_DIGEST: ${{ needs.cpu-torch.outputs.artifact_digest }}
+          COHORT_SHA256: ${{ needs.cpu-torch.outputs.cohort_sha256 }}
+          CACHE_SEED_ALLOWED: >-
+            ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+                (inputs.checkout_repository == '' || inputs.checkout_repository == github.repository) &&
+                (inputs.checkout_ref == '' || inputs.checkout_ref == github.sha) }}
+          WHEELHOUSE_PATH: ${{ steps.wheelhouse.outputs.path }}
+        run: |
+          set -euo pipefail
+          runner_root=$(dirname "${RUNNER_WORKSPACE:-${GITHUB_WORKSPACE}/..}")
+          cache_args=(--cache-root "$runner_root/.torch-fl-ascend-wheelhouse/${GITHUB_REPOSITORY_ID:?}" --cohort-sha256 "$COHORT_SHA256")
+          if [[ "$CACHE_SEED_ALLOWED" == true ]]; then
+            cache_args+=(--seed-cache)
+          fi
+          python3.11 -I wheelhouse-control/.github/scripts/receive_cpu_torch.py \
+            --directory "$WHEELHOUSE_PATH" --repository "$GITHUB_REPOSITORY" \
+            --artifact-id "$ARTIFACT_ID" --run-id "$GITHUB_RUN_ID" \
+            --name "$ARTIFACT_NAME" --sha256 "$ARTIFACT_DIGEST" "${cache_args[@]}"
+          printf 'download-path=%s\n' "$WHEELHOUSE_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Require completed published-wheel download
+        if: needs.configuration.outputs.platform == 'ascend' && steps.receive-wheelhouse.outputs.download-path == ''
+        run: |
+          echo "::error::The Ascend published-wheel download did not complete."
+          exit 1
+
+      # The producer runs independently while hardware queues and receives wheels.
+      - name: Find a ready Ascend Native Host compiler cache
+        id: ascend-cpu-seed
+        if: needs.configuration.outputs.platform == 'ascend' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
+        timeout-minutes: 1
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CURRENT_PR_SOURCE_SHA: >-
+            ${{ github.event_name == 'pull_request' && github.event.pull_request.draft == false &&
+                inputs.checkout_repository == github.repository && inputs.checkout_ref == github.sha &&
+                github.sha || '' }}
+          CURRENT_HARDWARE_RETRY: ${{ github.run_attempt > 1 }}
+          CURRENT_MAIN_PRODUCER: >-
+            ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+                (inputs.checkout_repository || github.repository) == github.repository &&
+                (inputs.checkout_ref || github.sha) == github.workflow_sha }}
+        run: timeout 12s python3.11 -I wheelhouse-control/.github/scripts/ci/find_ascend_native_host_cache.py
+
+      - name: Prepare a private Ascend compiler cache
+        id: ascend-cache
+        if: needs.configuration.outputs.platform == 'ascend' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
+        continue-on-error: true
+        run: |
+          directory="$(mktemp -d "$RUNNER_TEMP/ascend-native-host-cache.XXXXXX")"
+          printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
+
+      # Use the workflow checkout while the read token is in the environment.
+      # The namespace and file checks run after platform setup.
+      - name: Restore ready Ascend compiler cache
+        id: ascend-cache-restore
+        if: steps.ascend-cache.outcome == 'success' && steps.ascend-cpu-seed.outputs.artifact_id != ''
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          TORCH_FL_ARTIFACT_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.ascend-cpu-seed.outputs.artifact_id }}
+          ARTIFACT_RUN: ${{ steps.ascend-cpu-seed.outputs.run }}
+          ARTIFACT_NAME: ${{ steps.ascend-cpu-seed.outputs.name }}
+          ARTIFACT_DIGEST: ${{ steps.ascend-cpu-seed.outputs.digest }}
+          CACHE_DIRECTORY: ${{ steps.ascend-cache.outputs.directory }}/restored
+        run: |
+          set -euo pipefail
+          mkdir -- "$CACHE_DIRECTORY"
+          python3.11 -I wheelhouse-control/.github/scripts/receive_cpu_torch.py \
+            --compiler-cache --directory "$CACHE_DIRECTORY" --repository "$GITHUB_REPOSITORY" \
+            --artifact-id "$ARTIFACT_ID" --run-id "$ARTIFACT_RUN" \
+            --name "$ARTIFACT_NAME" --sha256 "$ARTIFACT_DIGEST"
+
+      - name: Start Ascend source checkout with fresh Git metadata
+        if: needs.configuration.outputs.platform == 'ascend'
+        run: |
+          set -euo pipefail
+          stale_git="$GITHUB_WORKSPACE/.git"
+          [[ -e "$stale_git" || -L "$stale_git" ]] || exit 0
+          # checkout initializes a fresh repository when .git is absent.
+          # The verified wheelhouse already lives outside this workspace.
+          previous_git="$(mktemp -d "$RUNNER_TEMP/previous-source-git.XXXXXX")"
+          mv -- "$stale_git" "$previous_git/"
+
+      - name: Checkout resolved Torch-FL source
+        uses: actions/checkout@v4
         with:
           repository: ${{ inputs.checkout_repository || github.repository }}
           ref: ${{ inputs.checkout_ref || github.ref }}
           persist-credentials: false
+
+      - name: Verify the Ascend source checkout
+        if: needs.configuration.outputs.platform == 'ascend'
+        run: |
+          if [[ ! -f "$GITHUB_WORKSPACE/.github/scripts/set_env.sh" ]]; then
+            echo "::error::The Ascend source checkout is missing its environment script."
+            exit 1
+          fi
+          git -C "$GITHUB_WORKSPACE" -c safe.directory="$GITHUB_WORKSPACE" \
+            diff --exit-code --name-status HEAD --
 
       # The pip download cache is a directory on the runner, not a managed
       # cache entry.
@@ -195,22 +324,6 @@ jobs:
           size="$(du -sh "$PIP_CACHE_DIR" 2>/dev/null | cut -f1 || true)"
           echo "pip download cache: $PIP_CACHE_DIR (${size:-empty}, $(find "$PIP_CACHE_DIR" -type f | wc -l) files)"
 
-      - name: Prepare isolated published-wheel directory
-        id: wheelhouse
-        if: needs.cpu-torch.outputs.artifact_name != ''
-        run: |
-          set -euo pipefail
-          directory="$(mktemp -d "$RUNNER_TEMP/published-wheels.XXXXXX")"
-          printf 'path=%s\n' "$directory" >> "$GITHUB_OUTPUT"
-
-      - name: Receive verified published wheels
-        if: needs.cpu-torch.outputs.artifact_name != ''
-        uses: actions/download-artifact@v4
-        timeout-minutes: 45
-        with:
-          name: ${{ needs.cpu-torch.outputs.artifact_name }}
-          path: ${{ steps.wheelhouse.outputs.path }}
-
       # The stage is the platform's, not the pipeline's: Ascend and Kunlunxin
       # prebuild the native library in place only at `build`, and this job needs
       # that library before it builds the wheel. Every other platform provisions
@@ -237,6 +350,16 @@ jobs:
       - name: Install build tools
         if: needs.configuration.outputs.integration_build_tools != ''
         run: ${{ needs.configuration.outputs.integration_build_tools }}
+
+      - name: Verify the restored Ascend compiler cohort
+        id: ascend-cache-verify
+        if: steps.ascend-cache-restore.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CACHE_DIRECTORY: ${{ steps.ascend-cache.outputs.directory }}/restored
+          TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
+        run: python .github/scripts/ascend_native_host_ci_cache.py --verify "$CACHE_DIRECTORY"
 
       - name: Find a ready T-Head Native Host compiler snapshot
         id: thead-native-host-seed
@@ -396,6 +519,12 @@ jobs:
           TORCH_FL_CI_HYGON_CACHE_SNAPSHOT: ${{ steps.hygon-cache-selected.outcome == 'success' && '1' || '' }}
           TORCH_FL_CI_NATIVE_HOST_CACHE_DIR: ${{ steps.hygon-cache-selected.outputs.path }}
           TORCH_FL_CI_NATIVE_HOST_CACHE_SOURCE: ${{ steps.hygon-cache-selected.outputs.source || 'cold' }}
+          TORCH_FL_ASCEND_NATIVE_HOST_CACHE_DIR: >-
+            ${{ steps.ascend-cache.outcome == 'success' &&
+                format('{0}/{1}', steps.ascend-cache.outputs.directory,
+                       steps.ascend-cache-verify.outcome == 'success' && 'restored' || 'fresh') || '' }}
+          TORCH_FL_ASCEND_NATIVE_HOST_CACHE_SOURCE: >-
+            ${{ steps.ascend-cache-verify.outcome == 'success' && steps.ascend-cpu-seed.outputs.source || 'cold' }}
         run: |
           if [[ "$FLAGCICD_NATIVE_HOST_DEFAULT" == 1 ]]; then
             bash .github/scripts/build_native_hosts_ci.sh --build-default
@@ -811,6 +940,35 @@ jobs:
               output.write('stages=' + json.dumps(stages) + '\n')
               output.write('run_attempt=' + os.environ['GITHUB_RUN_ATTEMPT'] + '\n')
           PY
+
+      - name: Seal the Ascend wheel compiler cache
+        id: ascend-cache-seal
+        if: >-
+          ${{ !cancelled() && steps.install.outcome == 'success' && steps.ascend-cache.outcome == 'success' &&
+              (steps.ascend-cache-verify.outcome != 'success' || steps.ascend-cpu-seed.outputs.source != 'attempt') }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CACHE_DIRECTORY: >-
+            ${{ format('{0}/{1}', steps.ascend-cache.outputs.directory,
+                       steps.ascend-cache-verify.outcome == 'success' && 'restored' || 'fresh') }}
+          TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
+        run: |
+          python .github/scripts/ascend_native_host_ci_cache.py --seal "$CACHE_DIRECTORY"
+          printf 'directory=%s\n' "$CACHE_DIRECTORY" >> "$GITHUB_OUTPUT"
+
+      - name: Retain the Ascend wheel compiler cache for retries
+        if: ${{ !cancelled() && steps.ascend-cache-seal.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: ascend-native-host-hardware-cache-v2
+          path: ${{ steps.ascend-cache-seal.outputs.directory }}
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 14
 
   flagcicd-report:
     name: FlagCICD outcome (${{ inputs.platform }})

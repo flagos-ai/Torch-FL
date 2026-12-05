@@ -161,6 +161,17 @@ jobs:
     secrets:
       GH_TOKEN: ${{ github.token }}
 
+  ascend-cpu-prebuild:
+    name: Prepare Ascend Native Host while hardware queues
+    needs: resolve-checkout
+    if: >-
+      ${{ github.run_attempt == 1 &&
+          needs.resolve-checkout.outputs.repository == github.repository &&
+          needs.resolve-checkout.outputs.ref == github.sha &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'pull_request' && github.event.pull_request.draft == false)) }}
+    uses: ./.github/workflows/prepare-ascend-native-host-cache.yml
+
   thead-profiler-cpu-cache:
     name: Prepare the T-Head profiler cache on CPU
     needs: resolve-checkout

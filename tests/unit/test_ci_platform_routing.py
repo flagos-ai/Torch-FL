@@ -122,6 +122,29 @@ def _workflow(name):
     return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
 
 
+def test_ascend_installs_the_default_native_host_wheel_before_the_full_suite():
+    config = yaml.safe_load((CONFIGS / "ascend.yml").read_text())
+    assert config["integration_environment"]["FLAGCICD_NATIVE_HOST_DEFAULT"] == "1"
+    assert config["integration_environment"]["FLAGCICD_ASCEND_PARALLEL_TESTS"] == "1"
+    steps = _workflow("integration-tests.yml")["jobs"]["integration-tests"]["steps"]
+    order = {step["id"]: index for index, step in enumerate(steps) if "id" in step}
+    assert (
+        order["receive-wheelhouse"]
+        < order["setup"]
+        < order["build"]
+        < order["validate"]
+        < order["install"]
+        < order["integration-tests"]
+    )
+    assert "--build-default" in steps[order["build"]]["run"]
+    install = steps[order["install"]]["run"]
+    assert "build_native_hosts_ci.sh --install-default" in install
+    helper = (WORKFLOWS.parent / "scripts/build_native_hosts_ci.sh").read_text()
+    assert "--check-native-host-backend" in helper
+    assert 'python "$record_wheel" --wheel "$evidence"/*.whl' in helper
+    assert "torch-fl-native-host-install" in helper
+
+
 def test_thead_tests_start_after_the_default_native_host_install():
     config = yaml.safe_load((CONFIGS / "thead.yml").read_text())
     assert config["integration_environment"]["FLAGCICD_NATIVE_HOST_DEFAULT"] == "1"
@@ -289,7 +312,7 @@ def test_platform_tests_and_manifest_use_the_resolved_source():
     checkout = next(
         step
         for step in workflow["jobs"]["integration-tests"]["steps"]
-        if step.get("uses", "").startswith("actions/checkout@")
+        if step.get("name") == "Checkout resolved Torch-FL source"
     )["with"]
     assert checkout["repository"] == (
         "${{ inputs.checkout_repository || github.repository }}"

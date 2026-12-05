@@ -89,6 +89,7 @@ fi
 unset FLAGOS_FORCE_BACKEND FLAGOS_BACKEND_CONFIG FLAGOS_METAX_CUDART_SHIM
 
 source "$GITHUB_WORKSPACE/.github/scripts/lib/set_env_common.sh"
+source "$GITHUB_WORKSPACE/.github/version-pins.env"
 cython_args=()
 if [[ "${FLAGCICD_HYGON_OVERLAP_NATIVE_HOST:-0}" == 1 && "$mode" == --test-install &&
       ( "$FLAGOS_ACCELERATOR" == hygon || "$FLAGOS_ACCELERATOR" == dcu ) ]]; then
@@ -101,7 +102,7 @@ if [[ "${FLAGCICD_HYGON_OVERLAP_NATIVE_HOST:-0}" == 1 && "$mode" == --test-insta
   # Leave CPU capacity for the four concurrent per-file test interpreters.
   export FLAGOS_BUILD_JOBS="${FLAGOS_BUILD_JOBS:-${MAX_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-8}}}"
 fi
-PIP_RETRY_PYTHON="$(command -v python)" pip_retry "${cython_args[@]}" 'Cython==3.2.4'
+PIP_RETRY_PYTHON="$(command -v python)" pip_retry "${cython_args[@]}" "Cython==$NATIVE_HOST_CYTHON_VERSION"
 if [[ "$mode" == --build-default &&
       ( "$FLAGOS_ACCELERATOR" == thead || "$FLAGOS_ACCELERATOR" == ppu ) ]]; then
   cache_args=()
@@ -113,6 +114,12 @@ if [[ "$mode" == --build-default &&
 elif [[ ( "$mode" == --test-install || "$mode" == --build-default ) && "${TORCH_FL_CI_NATIVE_HOST_CACHE:-0}" == 1 &&
       ( "$FLAGOS_ACCELERATOR" == hygon || "$FLAGOS_ACCELERATOR" == dcu ) ]]; then
   python "$GITHUB_WORKSPACE/.github/scripts/hygon_native_host_cache.py" "$evidence" \
+    2>&1 | tee "$evidence/build.log"
+elif [[ "$mode" == --build-default && "$FLAGOS_ACCELERATOR" == ascend &&
+        -n "${TORCH_FL_ASCEND_NATIVE_HOST_CACHE_DIR:-${TORCH_FL_CI_NATIVE_HOST_CACHE_DIR:-}}" ]]; then
+  export TORCH_FL_CI_NATIVE_HOST_CACHE_DIR="${TORCH_FL_ASCEND_NATIVE_HOST_CACHE_DIR:-${TORCH_FL_CI_NATIVE_HOST_CACHE_DIR:-}}"
+  export TORCH_FL_CI_NATIVE_HOST_CACHE_SOURCE="${TORCH_FL_ASCEND_NATIVE_HOST_CACHE_SOURCE:-${TORCH_FL_CI_NATIVE_HOST_CACHE_SOURCE:-cold}}"
+  python "$GITHUB_WORKSPACE/.github/scripts/ascend_native_host_ci_cache.py" "$evidence" --wheel-dir "$evidence" \
     2>&1 | tee "$evidence/build.log"
 else
   python setup.py bdist_wheel --dist-dir "$evidence" 2>&1 | tee "$evidence/build.log"

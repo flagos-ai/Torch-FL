@@ -180,6 +180,8 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # pow.Tensor_Scalar, uniform_ and where.self use the native Ascend paths;
     # eye and eye.m now have FlagGems routes. Counted from the shipped conf.
     "ascend": 217,
+    # The default Native Host wheel stages the measured ACLNN routes.
+    "ascend_native_host": 189,
     # 454: #672 routed DCU's `mm` and `bmm` to FlagGems (the soft-lowp matrix
     # claim carries every dtype through the prelude, so the key cannot box), and
     # left this count at the pre-reroute 452. The hygon lane reported the two it
@@ -239,6 +241,7 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
 #: route directly, so this table also pins its configured value.
 EXPECTED_SDPA_ROUTE: dict[str, str | None] = {
     "ascend": "none",
+    "ascend_native_host": "none",
     "dcu": "flaggems",
     "dcu_native_host": "flaggems",
     "gcu": "none",
