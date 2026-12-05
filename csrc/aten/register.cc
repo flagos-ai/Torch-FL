@@ -17,6 +17,8 @@
 
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
 #include "generated/register_native_vendor_nvidia.inc"
+#include "native_host/backends/nvidia/indexing.h"
+#include "native_host/backends/nvidia/reduction.h"
 #endif
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(USE_DCU)
 #include "generated/register_native_vendor_hygon.inc"
@@ -63,6 +65,19 @@
 #include <cmath>
 #include <cstdlib>
 #include <string>
+
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+namespace at::native::flagos {
+REGISTER_IMPL_TO_DISPATCHER(GatherFn, gather_dispatcher, Backend::kNvidia,
+                            ::flagos::nvidia::Gather)
+REGISTER_IMPL_TO_DISPATCHER(MaxDimFn, max_dim_dispatcher, Backend::kNvidia,
+                            ::flagos::nvidia::MaxDim)
+REGISTER_IMPL_TO_DISPATCHER(ScatterSrcFn, scatter_src_dispatcher, Backend::kNvidia,
+                            ::flagos::nvidia::Scatter)
+REGISTER_IMPL_TO_DISPATCHER(ScatterInplaceSrcFn, scatter_inplace_src_dispatcher,
+                            Backend::kNvidia, ::flagos::nvidia::ScatterInplace)
+}  // namespace at::native::flagos
+#endif
 
 // True when a convolution cannot be served by either a native kernel or a
 // FlagGems route, so it has to take the CPU crossing from

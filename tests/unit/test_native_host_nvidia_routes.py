@@ -1,0 +1,57 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Check that the NVIDIA training routes are selected only by Native Host."""
+
+import importlib.util
+import re
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def load_codegen(name):
+    source = ROOT / "scripts" / "codegen" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_native_host_routes_keep_ordinary_and_optional_precision_configs():
+    registration = load_codegen("codegen_flaggems_register")
+    generator = load_codegen("gen_vendor_confs")
+    base = registration.conf_routes("nvidia")
+    native = generator.native_host_routes("nvidia", base)
+    assert base["gather"] == base["scatter.src"] == base["scatter_.src"] == "none"
+    assert base["max.dim"] == "flaggems"
+    for op in ("gather", "scatter.src", "scatter_.src", "max.dim"):
+        assert native[op] == "nvidia"
+    assert native["native_layer_norm_backward"] == "flaggems"
+    assert base["native_layer_norm_backward"] == "none"
+    text = generator.render_native_host_config("nvidia", base, vendor_kernels=False)
+    assert "gather = nvidia\n" in text
+    assert "_softmax_backward_data = flaggems; Float:nvidia\n" in text
+    assert "_log_softmax_backward_data = flaggems; Float:nvidia\n" in text
+    assert "sum.dim_IntList = flaggems; BFloat16,Float:nvidia\n" in text
+    assert "mm = flaggems; BFloat16:nvidia\n" in text
+
+
+def test_native_host_claims_do_not_duplicate_an_existing_nvidia_wrapper():
+    registration = load_codegen("codegen_flaggems_register")
+    text = registration.render_native_hosts(
+        "nvidia", registration.wrapper_map(), registration.flaggems_kernel_ops()
+    )
+    generated = ROOT / "csrc" / "aten" / "generated"
+    assert text == (generated / "register_flaggems_nvidia_native_host.inc").read_text()
+    claims = set(re.findall(r'm\.impl\("([^"]+)"', text))
+    assert claims == {
+        "gather",
+        "native_layer_norm_backward",
+        "scatter.src",
+        "scatter_.src",
+    }
+    for name in ("register_flaggems_nvidia.inc", "register_native_vendor_nvidia.inc"):
+        existing = (generated / name).read_text()
+        assert claims.isdisjoint(re.findall(r'm\.impl\("([^"]+)"', existing))
