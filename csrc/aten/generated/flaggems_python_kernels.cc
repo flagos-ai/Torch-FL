@@ -6136,12 +6136,16 @@ REGISTER_IMPL_TO_DISPATCHER(ZerosLikeFn, zeros_like_dispatcher, Backend::kFlagGe
 #endif  // FLAGOS_FLAGGEMS_PYTHON
 
 // BEGIN GENERATED FLAGGEMS OUT ADAPTERS
-#if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(USE_DCU) || defined(USE_ILUVATAR))
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(USE_DCU) || defined(USE_ILUVATAR) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)))
 #include <ATen/MemoryOverlap.h>
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/Resize.h>
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+#include <ATen/ops/result_type.h>
+#endif
 #include "../fallback.h"
 namespace at::native::flagos {
+#if defined(USE_DCU) || defined(USE_ILUVATAR)
 at::Tensor & AddOutAdapter(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha, at::Tensor & out) {
   at::assert_no_internal_overlap(out);
   at::assert_no_partial_overlap(out, self);
@@ -6154,6 +6158,7 @@ at::Tensor & AddOutAdapter(const at::Tensor & self, const at::Tensor & other, co
   return out;
 }
 REGISTER_IMPL_TO_DISPATCHER(AddOutFn, add_out_dispatcher, Backend::kFlagGems, AddOutAdapter)
+#endif
 #if defined(USE_DCU)
 at::Tensor & SubOutAdapter(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha, at::Tensor & out) {
   at::assert_no_internal_overlap(out);
@@ -6208,6 +6213,65 @@ at::Tensor & CatOutAdapter(const at::ITensorListRef & tensors, int64_t dim, at::
   return out;
 }
 REGISTER_IMPL_TO_DISPATCHER(CatOutFn, cat_out_dispatcher, Backend::kFlagGems, CatOutAdapter)
+#endif
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+static TypedSourceSlot MaximumOutFnSource("aten::maximum.out", "flag_gems.maximum", "41ef1c4879a86d66290223ac26360a4759c0e599545f746a57ae0f68930534bb", "{\"abi\": \"41ef1c4879a86d66290223ac26360a4759c0e599545f746a57ae0f68930534bb\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.maximum\", \"op\": \"aten::maximum.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
+at::Tensor & MaximumOutAdapter(const at::Tensor & self, const at::Tensor & other, at::Tensor & out) {
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  TORCH_CHECK(!self.is_complex() && !other.is_complex(), "maximum: complex inputs are not supported");
+  const auto device = self.is_cpu() ? other.device() : self.device();
+  TORCH_CHECK(device == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(self.device() == device || (self.is_cpu() && self.dim() == 0), "out adapter input device mismatch");
+  TORCH_CHECK(other.device() == device || (other.is_cpu() && other.dim() == 0), "out adapter input device mismatch");
+  const auto dtype = at::result_type(self, other);
+  const auto left = self.to(device, dtype);
+  const auto right = other.to(device, dtype);
+  auto result = MaximumOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.maximum", {left, right}); }, static_cast<const at::Tensor&>(left), static_cast<const at::Tensor&>(right));
+  TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(MaximumOutFn, maximum_out_dispatcher, Backend::kFlagGems, MaximumOutAdapter)
+#endif
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+static TypedSourceSlot MinimumOutFnSource("aten::minimum.out", "flag_gems.minimum", "e853ae298041a0fb75796fcf28d779b616bb4940e25f43f25ecb0f24235fd9a6", "{\"abi\": \"e853ae298041a0fb75796fcf28d779b616bb4940e25f43f25ecb0f24235fd9a6\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.minimum\", \"op\": \"aten::minimum.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
+at::Tensor & MinimumOutAdapter(const at::Tensor & self, const at::Tensor & other, at::Tensor & out) {
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  TORCH_CHECK(!self.is_complex() && !other.is_complex(), "minimum: complex inputs are not supported");
+  const auto device = self.is_cpu() ? other.device() : self.device();
+  TORCH_CHECK(device == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(self.device() == device || (self.is_cpu() && self.dim() == 0), "out adapter input device mismatch");
+  TORCH_CHECK(other.device() == device || (other.is_cpu() && other.dim() == 0), "out adapter input device mismatch");
+  const auto dtype = at::result_type(self, other);
+  const auto left = self.to(device, dtype);
+  const auto right = other.to(device, dtype);
+  auto result = MinimumOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.minimum", {left, right}); }, static_cast<const at::Tensor&>(left), static_cast<const at::Tensor&>(right));
+  TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(MinimumOutFn, minimum_out_dispatcher, Backend::kFlagGems, MinimumOutAdapter)
+#endif
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+at::Tensor & NegOutAdapter(const at::Tensor & self, at::Tensor & out) {
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  auto result = neg_dispatcher(self);
+  TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(NegOutFn, neg_out_dispatcher, Backend::kFlagGems, NegOutAdapter)
 #endif
 } // namespace at::native::flagos
 #endif

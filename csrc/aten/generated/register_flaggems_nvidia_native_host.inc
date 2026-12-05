@@ -26,8 +26,11 @@
   m.impl("log", WrapperLog);
   m.impl("log2", WrapperLog2);
   m.impl("log_normal_", WrapperLogNormalInplace);
+  m.impl("maximum.out", WrapperMaximumOut);
+  m.impl("minimum.out", WrapperMinimumOut);
   m.impl("native_dropout_backward", WrapperNativeDropoutBackward);
   m.impl("native_layer_norm_backward", WrapperNativeLayerNormBackward);
+  m.impl("neg.out", WrapperNegOut);
   m.impl("normal.Tensor_Tensor", WrapperNormalTensorTensor);
   m.impl("normal.Tensor_Tensor_out", WrapperNormalTensorTensorOut);
   m.impl("normal.Tensor_float", WrapperNormalTensorFloat);
