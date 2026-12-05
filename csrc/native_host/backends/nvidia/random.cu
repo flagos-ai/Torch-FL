@@ -9,14 +9,17 @@
 #include <ATen/native/DistributionTemplates.h>
 #include <ATen/native/TensorFactories.h>
 #include <ATen/ops/empty.h>
+#include <ATen/ops/poisson_native.h>
 #include <ATen/ops/random_native.h>
 #include <ATen/ops/randperm_native.h>
 #include <c10/core/DeviceGuard.h>
 #include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
+#include <curand_kernel.h>
 #include <flagos.h>
 
 #include <algorithm>
+#include <limits>
 #include <type_traits>
 
 #include "aten/generated/ops.h"
@@ -26,6 +29,7 @@ namespace at::native::flagos {
 namespace {
 
 enum class RandomRange { Default, Bounded, Full };
+enum class ScalarDistribution { Cauchy, Geometric, LogNormal };
 
 constexpr int kThreads = 256;
 
@@ -40,6 +44,60 @@ __device__ uint64_t NextUint64(at::Philox4_32& engine) {
 
 void CheckCuda(cudaError_t status, const char* operation) {
   TORCH_CHECK(status == cudaSuccess, operation, ": ", cudaGetErrorString(status));
+}
+
+template <typename Math>
+__device__ Math UniformInterior(curandStatePhilox4_32_10_t& state) {
+  Math sample;
+  if constexpr (std::is_same_v<Math, double>) {
+    sample = curand_uniform_double(&state);
+  } else {
+    sample = curand_uniform(&state);
+  }
+  return sample == Math{1} ? Math{1} - std::numeric_limits<Math>::epsilon() / 2 : sample;
+}
+
+template <typename Scalar, ScalarDistribution Distribution>
+__global__ void SampleScalarDistribution(Scalar* output, int64_t count,
+                                          uint64_t seed, double first, double second) {
+  using Math = std::conditional_t<std::is_same_v<Scalar, double>, double, float>;
+  const int64_t lane = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+  const auto parameter = static_cast<Math>(first);
+  const auto scale = static_cast<Math>(second);
+  curandStatePhilox4_32_10_t state;
+  curand_init(seed, lane, 0, &state);
+  for (int64_t i = lane; i < count; i += stride) {
+    Math sample;
+    if constexpr (Distribution == ScalarDistribution::LogNormal) {
+      if constexpr (std::is_same_v<Math, double>) {
+        sample = curand_normal_double(&state);
+      } else {
+        sample = curand_normal(&state);
+      }
+      sample = at::transformation::log_normal(
+          at::transformation::normal(sample, parameter, scale));
+    } else if constexpr (Distribution == ScalarDistribution::Cauchy) {
+      sample = at::transformation::cauchy(UniformInterior<Math>(state), parameter, scale);
+    } else {
+      sample = at::transformation::geometric(UniformInterior<Math>(state), parameter);
+    }
+    output[i] = static_cast<Scalar>(sample);
+  }
+}
+
+template <typename Scalar>
+__global__ void SamplePoisson(Scalar* output, const Scalar* rates,
+                               int64_t count, uint64_t seed) {
+  const int64_t lane = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+  curandStatePhilox4_32_10_t state;
+  curand_init(seed, lane, 0, &state);
+  for (int64_t i = lane; i < count; i += stride) {
+    const auto rate = static_cast<double>(rates[i]);
+    CUDA_KERNEL_ASSERT(rate >= 0 && "Poisson rate must be non-negative");
+    output[i] = static_cast<Scalar>(curand_poisson(&state, rate));
+  }
 }
 
 template <typename Scalar, typename Probability>
@@ -141,6 +199,59 @@ void FillRandom(TensorIteratorBase& iter, const std::optional<at::Generator>& ge
   if (!storage.is_same(output)) output.copy_(storage);
 }
 
+template <ScalarDistribution Distribution>
+void FillScalarDistribution(TensorIteratorBase& iter,
+                            const std::optional<at::Generator>& generator,
+                            double first, double second) {
+  const auto& output = iter.tensor(0);
+  const c10::DeviceGuard guard(output.device());
+  const auto device = output.device().index();
+  const auto stream = reinterpret_cast<cudaStream_t>(::GetCurrentStreamForDevice(device));
+  auto storage = output.is_non_overlapping_and_dense()
+      ? output : at::empty(output.sizes(), output.options());
+  const auto count = storage.numel();
+  const auto launch = [&](auto* data) {
+    using Scalar = std::remove_pointer_t<decltype(data)>;
+    const auto seed = c10::flagos::ReserveSeed(generator, device);
+    SampleScalarDistribution<Scalar, Distribution><<<BlocksFor(count), kThreads, 0, stream>>>(
+        data, count, seed, first, second);
+  };
+  if constexpr (Distribution == ScalarDistribution::Geometric) {
+    AT_DISPATCH_ALL_TYPES_AND2(at::kHalf, at::kBFloat16, output.scalar_type(),
+        "flagos_nvidia_geometric", [&] { launch(storage.mutable_data_ptr<scalar_t>()); });
+  } else {
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, output.scalar_type(),
+        "flagos_nvidia_continuous_distribution",
+        [&] { launch(storage.mutable_data_ptr<scalar_t>()); });
+  }
+  CheckCuda(cudaGetLastError(), "NVIDIA scalar distribution");
+  if (!storage.is_same(output)) output.copy_(storage);
+}
+
+template <typename>
+struct CauchyKernel {
+  void operator()(TensorIteratorBase& iter, double median, double sigma,
+                  const std::optional<at::Generator>& generator) {
+    FillScalarDistribution<ScalarDistribution::Cauchy>(iter, generator, median, sigma);
+  }
+};
+
+template <typename>
+struct GeometricKernel {
+  void operator()(TensorIteratorBase& iter, double probability,
+                  const std::optional<at::Generator>& generator) {
+    FillScalarDistribution<ScalarDistribution::Geometric>(iter, generator, probability, 0);
+  }
+};
+
+template <typename>
+struct LogNormalKernel {
+  void operator()(TensorIteratorBase& iter, double mean, double std,
+                  const std::optional<at::Generator>& generator) {
+    FillScalarDistribution<ScalarDistribution::LogNormal>(iter, generator, mean, std);
+  }
+};
+
 template <typename>
 struct RandomKernel {
   void operator()(TensorIteratorBase& iter, const std::optional<at::Generator>& generator) {
@@ -235,6 +346,39 @@ at::Tensor& NormalTensorTensorOutNvidia(const at::Tensor& mean, const at::Tensor
   return templates::normal_out_impl<NormalInplaceKernel, void>(out, mean, std, generator);
 }
 
+at::Tensor& CauchyNvidia(at::Tensor& self, double median, double sigma,
+                         std::optional<at::Generator> generator) {
+  return templates::cauchy_impl_<CauchyKernel, void>(self, median, sigma, generator);
+}
+
+at::Tensor& GeometricNvidia(at::Tensor& self, double probability,
+                            std::optional<at::Generator> generator) {
+  return templates::geometric_impl_<GeometricKernel, void>(self, probability, generator);
+}
+
+at::Tensor& LogNormalNvidia(at::Tensor& self, double mean, double std,
+                            std::optional<at::Generator> generator) {
+  return templates::log_normal_impl_<LogNormalKernel, void>(self, mean, std, generator);
+}
+
+at::Tensor PoissonNvidia(const at::Tensor& rates, std::optional<at::Generator> generator) {
+  const c10::DeviceGuard guard(rates.device());
+  auto output = at::empty(rates.sizes(), rates.options());
+  const auto count = output.numel();
+  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, rates.scalar_type(),
+      "flagos_nvidia_poisson", [&] {
+        if (count == 0) return;
+        const auto input = rates.contiguous();
+        const auto device = rates.device().index();
+        const auto stream = reinterpret_cast<cudaStream_t>(::GetCurrentStreamForDevice(device));
+        const auto seed = c10::flagos::ReserveSeed(generator, device);
+        SamplePoisson<<<BlocksFor(count), kThreads, 0, stream>>>(
+            output.mutable_data_ptr<scalar_t>(), input.const_data_ptr<scalar_t>(), count, seed);
+        CheckCuda(cudaGetLastError(), "NVIDIA Poisson");
+      });
+  return output;
+}
+
 at::Tensor& RandomNvidia(at::Tensor& self, std::optional<at::Generator> generator) {
   if (!self.device().is_privateuseone()) return at::native::random_(self, generator);
   return templates::random_impl<RandomKernel, void>(self, generator);
@@ -293,6 +437,15 @@ at::Tensor& RandpermOutNvidia(int64_t n, std::optional<at::Generator> generator,
 
 }  // namespace
 
+REGISTER_IMPL_TO_DISPATCHER(CauchyInplaceFn, cauchy_inplace_dispatcher,
+                            Backend::kNvidia, CauchyNvidia)
+REGISTER_IMPL_TO_DISPATCHER(GeometricInplaceFn, geometric_inplace_dispatcher,
+                            Backend::kNvidia, GeometricNvidia)
+REGISTER_IMPL_TO_DISPATCHER(LogNormalInplaceFn, log_normal_inplace_dispatcher,
+                            Backend::kNvidia, LogNormalNvidia)
+REGISTER_IMPL_TO_DISPATCHER(PoissonFn, poisson_dispatcher, Backend::kNvidia, PoissonNvidia)
+REGISTER_IMPL_TO_DISPATCHER(PoissonOutFn, poisson_out_dispatcher,
+                            Backend::kNvidia, at::native::poisson_out)
 REGISTER_IMPL_TO_DISPATCHER(RandomInplaceFn, random_inplace_dispatcher,
                             Backend::kNvidia, RandomNvidia)
 REGISTER_IMPL_TO_DISPATCHER(RandomInplaceFromFn, random_inplace_from_dispatcher,

@@ -9,12 +9,16 @@
   m.impl("acosh", WrapperAcosh);
   m.impl("amin", WrapperAmin);
   m.impl("bernoulli_.Tensor", WrapperBernoulliInplaceTensor);
+  m.impl("cauchy_", WrapperCauchyInplace);
   m.impl("erf", WrapperErf);
   m.impl("gather", WrapperGather);
+  m.impl("geometric_", WrapperGeometricInplace);
   m.impl("i0", WrapperI0);
   m.impl("i0.out", WrapperI0Out);
   m.impl("log", WrapperLog);
   m.impl("log2", WrapperLog2);
+  m.impl("log_normal_", WrapperLogNormalInplace);
+  m.impl("native_dropout_backward", WrapperNativeDropoutBackward);
   m.impl("native_layer_norm_backward", WrapperNativeLayerNormBackward);
   m.impl("normal.Tensor_Tensor", WrapperNormalTensorTensor);
   m.impl("normal.Tensor_Tensor_out", WrapperNormalTensorTensorOut);
@@ -22,6 +26,8 @@
   m.impl("normal.Tensor_float_out", WrapperNormalTensorFloatOut);
   m.impl("normal.float_Tensor", WrapperNormalFloatTensor);
   m.impl("normal.float_Tensor_out", WrapperNormalFloatTensorOut);
+  m.impl("poisson", WrapperPoisson);
+  m.impl("poisson.out", WrapperPoissonOut);
   m.impl("prod", WrapperProd);
   m.impl("random_", WrapperRandomInplace);
   m.impl("random_.from", WrapperRandomInplaceFrom);
