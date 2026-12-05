@@ -1,13 +1,19 @@
 // Copyright 2026 FlagOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include <ATen/AccumulateType.h>
 #include <ATen/Dispatch_v2.h>
 #include <ATen/ExpandUtils.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/core/PhiloxRNGEngine.h>
 #include <ATen/core/TransformationHelper.h>
 #include <ATen/native/DistributionTemplates.h>
+#include <ATen/native/Distributions.h>
 #include <ATen/native/TensorFactories.h>
+#include <ATen/ops/_sample_dirichlet_native.h>
+#include <ATen/ops/_standard_gamma_grad_native.h>
+#include <ATen/ops/_standard_gamma_native.h>
+#include <ATen/ops/binomial_native.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/poisson_native.h>
 #include <ATen/ops/random_native.h>
@@ -30,6 +36,7 @@ namespace {
 
 enum class RandomRange { Default, Bounded, Full };
 enum class ScalarDistribution { Cauchy, Geometric, LogNormal };
+enum class BinaryDistribution { Binomial, GammaGradient };
 
 constexpr int kThreads = 256;
 
@@ -57,6 +64,28 @@ __device__ Math UniformInterior(curandStatePhilox4_32_10_t& state) {
   return sample == Math{1} ? Math{1} - std::numeric_limits<Math>::epsilon() / 2 : sample;
 }
 
+template <typename Math>
+__device__ Math StandardNormal(curandStatePhilox4_32_10_t& state) {
+  if constexpr (std::is_same_v<Math, double>) {
+    return curand_normal_double(&state);
+  } else {
+    return curand_normal(&state);
+  }
+}
+
+template <typename Math, bool Normal = false>
+struct DrawDistributionValue {
+  curandStatePhilox4_32_10_t& state;
+
+  __device__ Math operator()() const {
+    if constexpr (Normal) {
+      return StandardNormal<Math>(state);
+    } else {
+      return UniformInterior<Math>(state);
+    }
+  }
+};
+
 template <typename Scalar, ScalarDistribution Distribution>
 __global__ void SampleScalarDistribution(Scalar* output, int64_t count,
                                           uint64_t seed, double first, double second) {
@@ -70,13 +99,8 @@ __global__ void SampleScalarDistribution(Scalar* output, int64_t count,
   for (int64_t i = lane; i < count; i += stride) {
     Math sample;
     if constexpr (Distribution == ScalarDistribution::LogNormal) {
-      if constexpr (std::is_same_v<Math, double>) {
-        sample = curand_normal_double(&state);
-      } else {
-        sample = curand_normal(&state);
-      }
       sample = at::transformation::log_normal(
-          at::transformation::normal(sample, parameter, scale));
+          at::transformation::normal(StandardNormal<Math>(state), parameter, scale));
     } else if constexpr (Distribution == ScalarDistribution::Cauchy) {
       sample = at::transformation::cauchy(UniformInterior<Math>(state), parameter, scale);
     } else {
@@ -97,6 +121,65 @@ __global__ void SamplePoisson(Scalar* output, const Scalar* rates,
     const auto rate = static_cast<double>(rates[i]);
     CUDA_KERNEL_ASSERT(rate >= 0 && "Poisson rate must be non-negative");
     output[i] = static_cast<Scalar>(curand_poisson(&state, rate));
+  }
+}
+
+template <typename Scalar>
+__global__ void SampleGamma(Scalar* output, const Scalar* concentration,
+                             int64_t count, uint64_t seed) {
+  using Math = at::acc_type<Scalar, true>;
+  const int64_t lane = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+  curandStatePhilox4_32_10_t state;
+  curand_init(seed, lane, 0, &state);
+  using Uniform = DrawDistributionValue<Math>;
+  using Normal = DrawDistributionValue<Math, true>;
+  BaseSampler<Math, Uniform> uniform(Uniform{state});
+  BaseSampler<Math, Normal> normal(Normal{state});
+  const auto minimum = std::numeric_limits<Scalar>::min();
+  for (int64_t i = lane; i < count; i += stride) {
+    const auto sample = sample_gamma<Scalar, Math, Uniform, Normal>(
+        concentration[i], uniform, normal);
+    output[i] = sample < minimum ? minimum : sample;
+  }
+}
+
+template <typename Scalar>
+__global__ void NormalizeDirichlet(Scalar* output, const Scalar* totals,
+                                    int64_t count, int64_t width) {
+  using Math = at::acc_type<Scalar, true>;
+  const int64_t lane = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+  const auto minimum = std::numeric_limits<Scalar>::min();
+  const auto maximum = static_cast<Scalar>(
+      Math{1} - static_cast<Math>(std::numeric_limits<Scalar>::epsilon()));
+  for (int64_t i = lane; i < count; i += stride) {
+    const auto ratio = static_cast<Scalar>(
+        static_cast<Math>(output[i]) / static_cast<Math>(totals[i / width]));
+    const auto lower_bounded = ratio < minimum ? minimum : ratio;
+    output[i] = lower_bounded > maximum ? maximum : lower_bounded;
+  }
+}
+
+template <typename Scalar, BinaryDistribution Distribution>
+__global__ void EvaluateBinaryDistribution(Scalar* output, const Scalar* first,
+                                            const Scalar* second, int64_t count,
+                                            uint64_t seed) {
+  using Math = at::acc_type<Scalar, true>;
+  const int64_t lane = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+  if constexpr (Distribution == BinaryDistribution::Binomial) {
+    curandStatePhilox4_32_10_t state;
+    curand_init(seed, lane, 0, &state);
+    using Uniform = DrawDistributionValue<Math>;
+    BaseSampler<Math, Uniform> uniform(Uniform{state});
+    for (int64_t i = lane; i < count; i += stride) {
+      output[i] = sample_binomial<Scalar, Math, Uniform>(first[i], second[i], uniform);
+    }
+  } else {
+    for (int64_t i = lane; i < count; i += stride) {
+      output[i] = standard_gamma_grad_one<Scalar, Math>(first[i], second[i]);
+    }
   }
 }
 
@@ -379,6 +462,87 @@ at::Tensor PoissonNvidia(const at::Tensor& rates, std::optional<at::Generator> g
   return output;
 }
 
+at::Tensor StandardGammaNvidia(const at::Tensor& concentration,
+                                std::optional<at::Generator> generator) {
+  const c10::DeviceGuard guard(concentration.device());
+  auto output = at::empty(concentration.sizes(), concentration.options());
+  const auto count = output.numel();
+  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, concentration.scalar_type(),
+      "flagos_nvidia_standard_gamma", [&] {
+        if (count == 0) return;
+        const auto input = concentration.contiguous();
+        const auto device = concentration.device().index();
+        const auto stream = reinterpret_cast<cudaStream_t>(::GetCurrentStreamForDevice(device));
+        const auto seed = c10::flagos::ReserveSeed(generator, device);
+        SampleGamma<<<BlocksFor(count), kThreads, 0, stream>>>(
+            output.mutable_data_ptr<scalar_t>(), input.const_data_ptr<scalar_t>(), count, seed);
+        CheckCuda(cudaGetLastError(), "NVIDIA standard gamma");
+      });
+  return output;
+}
+
+at::Tensor SampleDirichletNvidia(const at::Tensor& concentration,
+                                  std::optional<at::Generator> generator) {
+  const c10::DeviceGuard guard(concentration.device());
+  auto output = StandardGammaNvidia(concentration, generator);
+  const auto count = output.numel();
+  if (count == 0) return output;
+  const auto totals = output.sum(-1, true).contiguous();
+  const auto width = output.dim() == 0 ? int64_t{1} : output.size(-1);
+  const auto stream = reinterpret_cast<cudaStream_t>(
+      ::GetCurrentStreamForDevice(output.device().index()));
+  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, output.scalar_type(),
+      "flagos_nvidia_sample_dirichlet", [&] {
+        NormalizeDirichlet<<<BlocksFor(count), kThreads, 0, stream>>>(
+            output.mutable_data_ptr<scalar_t>(), totals.const_data_ptr<scalar_t>(), count, width);
+      });
+  CheckCuda(cudaGetLastError(), "NVIDIA Dirichlet normalization");
+  return output;
+}
+
+template <BinaryDistribution Distribution>
+at::Tensor BinaryDistributionNvidia(const at::Tensor& first, const at::Tensor& second,
+                                     const std::optional<at::Generator>& generator) {
+  const c10::DeviceGuard guard(first.device());
+  auto output = at::empty(at::infer_size_dimvector(first.sizes(), second.sizes()),
+                          first.options());
+  auto iter = TensorIteratorConfig()
+      .add_output(output)
+      .add_const_input(first)
+      .add_const_input(second)
+      .build();
+  const auto count = iter.numel();
+  AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, iter.input_dtype(),
+      "flagos_nvidia_binary_distribution", [&] {
+        if (count == 0) return;
+        const at::NoNamesGuard names_guard;
+        const auto a = first.expand(output.sizes()).contiguous();
+        const auto b = second.expand(output.sizes()).contiguous();
+        const auto device = output.device().index();
+        const auto stream = reinterpret_cast<cudaStream_t>(::GetCurrentStreamForDevice(device));
+        uint64_t seed = 0;
+        if constexpr (Distribution == BinaryDistribution::Binomial) {
+          seed = c10::flagos::ReserveSeed(generator, device);
+        }
+        EvaluateBinaryDistribution<scalar_t, Distribution><<<BlocksFor(count), kThreads, 0, stream>>>(
+            output.mutable_data_ptr<scalar_t>(), a.const_data_ptr<scalar_t>(),
+            b.const_data_ptr<scalar_t>(), count, seed);
+        CheckCuda(cudaGetLastError(), "NVIDIA binary distribution");
+      });
+  return output;
+}
+
+at::Tensor BinomialNvidia(const at::Tensor& count, const at::Tensor& probability,
+                          std::optional<at::Generator> generator) {
+  return BinaryDistributionNvidia<BinaryDistribution::Binomial>(count, probability, generator);
+}
+
+at::Tensor StandardGammaGradNvidia(const at::Tensor& concentration,
+                                    const at::Tensor& samples) {
+  return BinaryDistributionNvidia<BinaryDistribution::GammaGradient>(
+      concentration, samples, std::nullopt);
+}
+
 at::Tensor& RandomNvidia(at::Tensor& self, std::optional<at::Generator> generator) {
   if (!self.device().is_privateuseone()) return at::native::random_(self, generator);
   return templates::random_impl<RandomKernel, void>(self, generator);
@@ -437,6 +601,21 @@ at::Tensor& RandpermOutNvidia(int64_t n, std::optional<at::Generator> generator,
 
 }  // namespace
 
+REGISTER_IMPL_TO_DISPATCHER(BinomialFn, binomial_dispatcher, Backend::kNvidia, BinomialNvidia)
+REGISTER_IMPL_TO_DISPATCHER(BinomialOutFn, binomial_out_dispatcher,
+                            Backend::kNvidia, at::native::binomial_out)
+REGISTER_IMPL_TO_DISPATCHER(PrivStandardGammaFn, priv_standard_gamma_dispatcher,
+                            Backend::kNvidia, StandardGammaNvidia)
+REGISTER_IMPL_TO_DISPATCHER(PrivStandardGammaOutFn, priv_standard_gamma_out_dispatcher,
+                            Backend::kNvidia, at::native::_standard_gamma_out)
+REGISTER_IMPL_TO_DISPATCHER(PrivStandardGammaGradFn, priv_standard_gamma_grad_dispatcher,
+                            Backend::kNvidia, StandardGammaGradNvidia)
+REGISTER_IMPL_TO_DISPATCHER(PrivStandardGammaGradOutFn, priv_standard_gamma_grad_out_dispatcher,
+                            Backend::kNvidia, at::native::_standard_gamma_grad_out)
+REGISTER_IMPL_TO_DISPATCHER(PrivSampleDirichletFn, priv_sample_dirichlet_dispatcher,
+                            Backend::kNvidia, SampleDirichletNvidia)
+REGISTER_IMPL_TO_DISPATCHER(PrivSampleDirichletOutFn, priv_sample_dirichlet_out_dispatcher,
+                            Backend::kNvidia, at::native::_sample_dirichlet_out)
 REGISTER_IMPL_TO_DISPATCHER(CauchyInplaceFn, cauchy_inplace_dispatcher,
                             Backend::kNvidia, CauchyNvidia)
 REGISTER_IMPL_TO_DISPATCHER(GeometricInplaceFn, geometric_inplace_dispatcher,

@@ -52,9 +52,17 @@ def test_native_host_claims_do_not_duplicate_an_existing_nvidia_wrapper():
     assert text == (generated / "register_flaggems_nvidia_native_host.inc").read_text()
     claims = set(re.findall(r'm\.impl\("([^"]+)"', text))
     assert claims == {
+        "_sample_dirichlet",
+        "_sample_dirichlet.out",
+        "_standard_gamma",
+        "_standard_gamma.out",
+        "_standard_gamma_grad",
+        "_standard_gamma_grad.out",
         "acosh",
         "amin",
         "bernoulli_.Tensor",
+        "binomial",
+        "binomial.out",
         "erf",
         "cauchy_",
         "gather",

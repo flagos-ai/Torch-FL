@@ -6,9 +6,17 @@
 
 #include "register_native_vendor_nvidia.inc"
 
+  m.impl("_sample_dirichlet", WrapperPrivSampleDirichlet);
+  m.impl("_sample_dirichlet.out", WrapperPrivSampleDirichletOut);
+  m.impl("_standard_gamma", WrapperPrivStandardGamma);
+  m.impl("_standard_gamma.out", WrapperPrivStandardGammaOut);
+  m.impl("_standard_gamma_grad", WrapperPrivStandardGammaGrad);
+  m.impl("_standard_gamma_grad.out", WrapperPrivStandardGammaGradOut);
   m.impl("acosh", WrapperAcosh);
   m.impl("amin", WrapperAmin);
   m.impl("bernoulli_.Tensor", WrapperBernoulliInplaceTensor);
+  m.impl("binomial", WrapperBinomial);
+  m.impl("binomial.out", WrapperBinomialOut);
   m.impl("cauchy_", WrapperCauchyInplace);
   m.impl("erf", WrapperErf);
   m.impl("gather", WrapperGather);
