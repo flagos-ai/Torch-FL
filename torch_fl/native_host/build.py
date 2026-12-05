@@ -1189,6 +1189,7 @@ def main():
             set(manifest["ops"]),
             source_root=source_root,
             build_temp=build_temp / "typed",
+            jobs=args.jobs,
         )
         manifest["typed_hosts"] = {
             "compiled": len(typed["compiled"]),
