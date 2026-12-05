@@ -2686,16 +2686,66 @@ NATIVE_HOST_FLAGGEMS_OPS = {
         {
             "_log_softmax_backward_data",
             "_softmax_backward_data",
+            "acosh",
+            "amin",
+            "erf",
+            "i0",
+            "i0.out",
+            "log",
+            "log2",
+            "maximum.out",
+            "minimum.out",
+            "native_dropout_backward",
             "native_layer_norm_backward",
+            "neg.out",
+            "prod",
+            "special_i1",
+            "special_scaled_modified_bessel_k1",
+            "special_scaled_modified_bessel_k1.out",
             "sum.dim_IntList",
+            # ATen's functional topk otherwise forwards to the unclaimed out
+            # overload, which requires CPU fallback on this platform.
+            "topk",
         }
     ),
 }
 
-# These CUB and Thrust routes are built into the CPU-Torch NVIDIA Native Host wheel.
+# These CUDA routes are built into the CPU-Torch NVIDIA Native Host wheel.
 # Keep the ordinary FlagGems coverage and optional vendor precision rules separate.
 NVIDIA_NATIVE_HOST_SDK_OPS = frozenset(
-    {"gather", "max.dim", "scatter.src", "scatter_.src"}
+    {
+        "_sample_dirichlet",
+        "_sample_dirichlet.out",
+        "_standard_gamma",
+        "_standard_gamma.out",
+        "_standard_gamma_grad",
+        "_standard_gamma_grad.out",
+        "argmin",
+        "bernoulli_.Tensor",
+        "binomial",
+        "binomial.out",
+        "cauchy_",
+        "gather",
+        "geometric_",
+        "log_normal_",
+        "max.dim",
+        "min.dim",
+        "normal.Tensor_Tensor",
+        "normal.Tensor_Tensor_out",
+        "normal.Tensor_float",
+        "normal.Tensor_float_out",
+        "normal.float_Tensor",
+        "normal.float_Tensor_out",
+        "poisson",
+        "poisson.out",
+        "random_",
+        "random_.from",
+        "random_.to",
+        "randperm.generator_out",
+        "scatter.src",
+        "scatter_.src",
+        "view_as_complex",
+    }
 )
 
 # On Ascend910C, these ACLNN routes keep paired eager Qwen3-0.6B BF16

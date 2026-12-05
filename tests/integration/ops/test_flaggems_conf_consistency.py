@@ -229,6 +229,7 @@ def _conf_dispatchers() -> tuple[set[str], list[str]]:
         _conf_flagos_python_ops()
         | native_host_ops
         | _codegen_op_set("NVIDIA_NATIVE_TRAINING_ADAPTERS")
+        | _codegen_op_set("NVIDIA_NATIVE_OUT_ADAPTERS")
     )
 
 

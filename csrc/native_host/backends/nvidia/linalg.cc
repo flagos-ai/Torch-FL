@@ -366,13 +366,14 @@ void MatrixProduct(const at::Tensor& left, const at::Tensor& right, at::Tensor& 
   }
   const auto trans_a = a.transpose ? CUBLAS_OP_T : CUBLAS_OP_N;
   const auto trans_b = b.transpose ? CUBLAS_OP_T : CUBLAS_OP_N;
-  const bool bf16 = left.scalar_type() == at::kBFloat16;
+  const auto dtype = left.scalar_type();
+  const bool bf16 = dtype == at::kBFloat16;
   const auto& context = at::globalContext();
   cublasMath_t mode = CUBLAS_DEFAULT_MATH;
   if (bf16 && batches == 1 && context.allowBF16ReductionCuBLAS() !=
       at::CuBLASReductionOption::AllowReducedPrecisionWithSplitK) {
     mode = CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION;
-  } else if (!bf16 && PrecisionAllowsTf32()) {
+  } else if (dtype == at::kFloat && PrecisionAllowsTf32()) {
     mode = CUBLAS_TF32_TENSOR_OP_MATH;
   }
   if (mode != state.math) {
@@ -382,7 +383,15 @@ void MatrixProduct(const at::Tensor& left, const at::Tensor& right, at::Tensor& 
   }
 
   const auto handle = state.handle;
-  if (bf16 && batches == 1) {
+  if (dtype == at::kDouble) {
+    static const auto gemm = FLAGOS_SDK_FUNCTION(BlasLibrary(), cublasDgemm_v2);
+    const double double_alpha = alpha;
+    const double double_beta = beta;
+    Check(gemm(handle, trans_a, trans_b, n, m, k, &double_alpha,
+               a.tensor.const_data_ptr<double>(), a.leading,
+               b.tensor.const_data_ptr<double>(), b.leading, &double_beta,
+               out.mutable_data_ptr<double>(), n), "cublasDgemm");
+  } else if (bf16 && batches == 1) {
     static const auto gemm = LoadSymbol<GemmEx>(BlasLibrary(), "cublasGemmEx");
     Check(gemm(handle, trans_a, trans_b, n, m, k, &alpha,
                a.tensor.const_data_ptr(), CUDA_R_16BF, a.leading,
@@ -624,10 +633,12 @@ at::Tensor TryMatrixProduct(const at::Tensor& left, const at::Tensor& right,
                             float alpha) {
   const auto rank = left.dim();
   const auto dtype = left.scalar_type();
+  const bool supported_dtype = dtype == at::kFloat || dtype == at::kBFloat16 ||
+      (dtype == at::kDouble && rank == 2 && !bias);
   if ((rank != 2 && rank != 3) || right.dim() != rank ||
       !left.device().is_privateuseone() || left.device() != right.device() ||
       left.layout() != at::kStrided || right.layout() != at::kStrided ||
-      (dtype != at::kFloat && dtype != at::kBFloat16) || right.scalar_type() != dtype ||
+      !supported_dtype || right.scalar_type() != dtype ||
       left.is_neg() || right.is_neg() || left.has_names() || right.has_names() ||
       left.size(-1) != right.size(-2) || (rank == 3 && left.size(0) != right.size(0)) ||
       at::globalContext().blasPreferredBackend() != at::BlasBackend::Cublas ||

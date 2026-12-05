@@ -6,7 +6,47 @@
 
 #include "register_native_vendor_nvidia.inc"
 
+  m.impl("_sample_dirichlet", WrapperPrivSampleDirichlet);
+  m.impl("_sample_dirichlet.out", WrapperPrivSampleDirichletOut);
+  m.impl("_standard_gamma", WrapperPrivStandardGamma);
+  m.impl("_standard_gamma.out", WrapperPrivStandardGammaOut);
+  m.impl("_standard_gamma_grad", WrapperPrivStandardGammaGrad);
+  m.impl("_standard_gamma_grad.out", WrapperPrivStandardGammaGradOut);
+  m.impl("acosh", WrapperAcosh);
+  m.impl("amin", WrapperAmin);
+  m.impl("bernoulli_.Tensor", WrapperBernoulliInplaceTensor);
+  m.impl("binomial", WrapperBinomial);
+  m.impl("binomial.out", WrapperBinomialOut);
+  m.impl("cauchy_", WrapperCauchyInplace);
+  m.impl("erf", WrapperErf);
   m.impl("gather", WrapperGather);
+  m.impl("geometric_", WrapperGeometricInplace);
+  m.impl("i0", WrapperI0);
+  m.impl("i0.out", WrapperI0Out);
+  m.impl("log", WrapperLog);
+  m.impl("log2", WrapperLog2);
+  m.impl("log_normal_", WrapperLogNormalInplace);
+  m.impl("maximum.out", WrapperMaximumOut);
+  m.impl("minimum.out", WrapperMinimumOut);
+  m.impl("native_dropout_backward", WrapperNativeDropoutBackward);
   m.impl("native_layer_norm_backward", WrapperNativeLayerNormBackward);
+  m.impl("neg.out", WrapperNegOut);
+  m.impl("normal.Tensor_Tensor", WrapperNormalTensorTensor);
+  m.impl("normal.Tensor_Tensor_out", WrapperNormalTensorTensorOut);
+  m.impl("normal.Tensor_float", WrapperNormalTensorFloat);
+  m.impl("normal.Tensor_float_out", WrapperNormalTensorFloatOut);
+  m.impl("normal.float_Tensor", WrapperNormalFloatTensor);
+  m.impl("normal.float_Tensor_out", WrapperNormalFloatTensorOut);
+  m.impl("poisson", WrapperPoisson);
+  m.impl("poisson.out", WrapperPoissonOut);
+  m.impl("prod", WrapperProd);
+  m.impl("random_", WrapperRandomInplace);
+  m.impl("random_.from", WrapperRandomInplaceFrom);
+  m.impl("random_.to", WrapperRandomInplaceTo);
+  m.impl("randperm.generator_out", WrapperRandpermGeneratorOut);
   m.impl("scatter.src", WrapperScatterSrc);
   m.impl("scatter_.src", WrapperScatterInplaceSrc);
+  m.impl("special_i1", WrapperSpecialI1);
+  m.impl("special_scaled_modified_bessel_k1", WrapperSpecialScaledModifiedBesselK1);
+  m.impl("special_scaled_modified_bessel_k1.out", WrapperSpecialScaledModifiedBesselK1Out);
+  m.impl("topk", WrapperTopk);

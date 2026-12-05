@@ -344,6 +344,10 @@ jobs:
         if: inputs.platform == 'hygon' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
         run: rocm-smi
 
+      - name: Check NVIDIA runner devices
+        if: inputs.platform == 'nvidia' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
+        run: nvidia-smi
+
       # Kunlunxin's image ships no `build` module, and a missing one does not
       # fail cleanly: the checkout's own CMake `build/` directory shadows it as
       # a namespace package. Empty for every other platform.

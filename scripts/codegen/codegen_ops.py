@@ -1367,7 +1367,6 @@ def gen_flaggems_python_kernel(
             "_log_softmax_backward_data": (
                 "TryOrderedSoftmaxBackward(grad_output, output, dim, input_dtype, true)"
             ),
-            "neg": "TryOrderedNeg(self)",
             "all.dim": "TryAllLast(self, dim, keepdim)",
         }
         if op in nvidia_training_calls:
@@ -1375,6 +1374,15 @@ def gen_flaggems_python_kernel(
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 f"  if (auto result = ::flagos::nvidia::{nvidia_training_calls[op]}; result.defined())\n"
                 "    return result;\n"
+                "#endif\n"
+            )
+        if op == "neg":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms()) {\n"
+                "    if (auto result = ::flagos::nvidia::TryOrderedNeg(self); result.defined())\n"
+                "      return result;\n"
+                "  }\n"
                 "#endif\n"
             )
         if op in ("gelu", "gelu_backward"):
@@ -1610,8 +1618,10 @@ def gen_flaggems_python_kernel(
             # accumulation precision and output layout in either order.
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
-                "  if (auto result = ::flagos::nvidia::TryMultiply(self, other); result.defined())\n"
-                "    return result;\n"
+                "  if (!PreferHostPrograms()) {\n"
+                "    if (auto result = ::flagos::nvidia::TryMultiply(self, other); result.defined())\n"
+                "      return result;\n"
+                "  }\n"
                 "#endif\n"
                 "  const auto& tensor = self.device().is_cpu() ? other : self;\n"
                 "  const auto& scalar = self.device().is_cpu() ? self : other;\n"
@@ -1703,7 +1713,7 @@ def gen_flaggems_python_kernel(
             # input. ATen's sort metadata preserves the dense stride order.
             prelude += (
                 "  if (!self.is_contiguous()) {\n"
-                "#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "#if (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU)) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 "    auto [values, indices] = !CpuFallbackAllowed()\n"
                 "        ? at::_ops::sort_stable::call(self.contiguous(), stable, dim, descending)\n"
                 "        : at::native::call_fallback_fn<&cpu_fallback, at::_ops::sort_stable>::call(self, stable, dim, descending);\n"
@@ -2247,6 +2257,14 @@ FLAGGEMS_OUT_ADAPTERS = {
     "mean.out": "mean.dim",
     "cat.out": "cat",
 }
+# The Native Host wheel uses the published extrema hosts and the existing
+# functional negation for ATen calls that lower to out overloads.
+NVIDIA_NATIVE_OUT_ADAPTERS = {
+    "maximum.out": "maximum",
+    "minimum.out": "minimum",
+    "neg.out": "neg",
+}
+
 # These functional hosts pass the Hygon Native Host reference suite. The
 # ordinary registration table still excludes the corresponding out schemas.
 HYGON_NATIVE_OUT_ADAPTERS = {
@@ -2491,16 +2509,32 @@ def gen_flaggems_out_adapters(funcs):
         ):
             return unified_sig(func)
 
+    nvidia_native = "defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)"
     lines = [
         _OUT_ADAPTER_MARKER,
-        "#if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(USE_DCU) || defined(USE_ILUVATAR))",
+        "#if defined(FLAGOS_FLAGGEMS_PYTHON) && "
+        f"(defined(USE_DCU) || defined(USE_ILUVATAR) || ({nvidia_native}))",
         "#include <ATen/MemoryOverlap.h>",
         "#include <ATen/native/CPUFallback.h>",
         "#include <ATen/native/Resize.h>",
+        f"#if {nvidia_native}",
+        "#include <ATen/ops/isnan.h>",
+        "#include <ATen/ops/result_type.h>",
+        "#include <ATen/ops/where.h>",
+        "#endif",
         '#include "../fallback.h"',
         "namespace at::native::flagos {",
     ]
-    for op, functional in (FLAGGEMS_OUT_ADAPTERS | HYGON_NATIVE_OUT_ADAPTERS).items():
+    adapters = (
+        (op, functional, vendor)
+        for catalog, vendor in (
+            (FLAGGEMS_OUT_ADAPTERS, None),
+            (HYGON_NATIVE_OUT_ADAPTERS, "hygon"),
+            (NVIDIA_NATIVE_OUT_ADAPTERS, "nvidia"),
+        )
+        for op, functional in catalog.items()
+    )
+    for op, functional, vendor in adapters:
         out_func, source_func = funcs[op], funcs[functional]
         _, result_type, args = signature(out_func)
         _, source_result, source_args = signature(source_func)
@@ -2514,8 +2548,9 @@ def gen_flaggems_out_adapters(funcs):
         fn_type, dispatcher = schema_to_cpp_name(op)
         _, source_dispatcher = schema_to_cpp_name(functional)
         kernel = fn_type[:-2] + "Adapter"
-        published_host = op in HYGON_NATIVE_OUT_ADAPTERS
-        promotion = op == "erfc.out"
+        published_host = vendor == "hygon"
+        promotion = published_host and op == "erfc.out"
+        extrema = vendor == "nvidia" and op in ("maximum.out", "minimum.out")
         call_args = ", ".join(n for _, n in non_out)
         call = f"{source_dispatcher}({call_args})"
         if published_host:
@@ -2536,8 +2571,25 @@ def gen_flaggems_out_adapters(funcs):
                 "#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)",
                 declaration.rstrip(),
             ]
-        elif op != "add.out":
+        elif vendor == "nvidia":
+            lines.append(f"#if {nvidia_native}")
+        elif op == "add.out":
+            lines.append("#if defined(USE_DCU) || defined(USE_ILUVATAR)")
+        else:
             lines.append("#if defined(USE_DCU)")
+        if extrema:
+            host = f"flag_gems.{functional}"
+            declaration, extrema_call = wrap_native_source_call(
+                op,
+                host,
+                fn_type + "Source",
+                f'CallPythonOp_Generic("{host}", {{left, right}})',
+                [
+                    (kind, name, None)
+                    for (kind, _), name in zip(non_out, ("left", "right"))
+                ],
+            )
+            lines.append(declaration.rstrip())
         lines += [
             f"{result_type} {kernel}({args_decl(args)}) {{",
             f"  at::assert_no_internal_overlap({out_name});",
@@ -2560,8 +2612,30 @@ def gen_flaggems_out_adapters(funcs):
                 "  const auto input = c10::isIntegralType(self.scalar_type(), true)",
                 "      ? self.to(c10::get_default_dtype_as_scalartype()) : self;",
             ]
+        if extrema:
+            # The pinned minimum host derives promotion from its first input.
+            # Convert both operands to the ATen dtype before entering the host.
+            lines += [
+                f'  TORCH_CHECK(!self.is_complex() && !other.is_complex(), "{functional}: complex inputs are not supported");',
+                "  const auto device = self.is_cpu() ? other.device() : self.device();",
+                f'  TORCH_CHECK(device == {out_name}.device(), "out adapter device mismatch");',
+                '  TORCH_CHECK(self.device() == device || (self.is_cpu() && self.dim() == 0), "out adapter input device mismatch");',
+                '  TORCH_CHECK(other.device() == device || (other.is_cpu() && other.dim() == 0), "out adapter input device mismatch");',
+                "  const auto dtype = at::result_type(self, other);",
+                "  const auto left = self.to(device, dtype);",
+                "  const auto right = other.to(device, dtype);",
+            ]
+            call = extrema_call
+        lines.append(f"  auto result = {call};")
+        if extrema:
+            lines += [
+                "  // The published extrema ignore an unpaired NaN.",
+                "  if (c10::isFloatingType(dtype)) {",
+                "    result = at::where(at::isnan(right), right, result);",
+                "    result = at::where(at::isnan(left), left, result);",
+                "  }",
+            ]
         lines += [
-            f"  auto result = {call};",
             f'  TORCH_CHECK(result.device() == {out_name}.device(), "out adapter device mismatch");',
             f'  TORCH_CHECK(c10::canCast(result.scalar_type(), {out_name}.scalar_type()), "result type cannot be cast to output type");',
             f"  at::native::resize_output({out_name}, result.sizes());",
@@ -2570,8 +2644,7 @@ def gen_flaggems_out_adapters(funcs):
             "}",
             f"REGISTER_IMPL_TO_DISPATCHER({fn_type}, {dispatcher}, Backend::kFlagGems, {kernel})",
         ]
-        if op != "add.out":
-            lines.append("#endif")
+        lines.append("#endif")
 
     # Align the published provider's device check with PrivateUse1.
     # Its scatter accumulates in FP32. Keep the dtype and layout envelope measured

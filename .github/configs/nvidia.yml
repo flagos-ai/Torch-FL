@@ -51,6 +51,8 @@ container_volumes:
 
 integration_environment:
   MODEL_PATH: /models/Qwen3-0.6B
+  FLAGCICD_NATIVE_HOST_DEFAULT: "1"
+  TORCH_FL_CI_NATIVE_HOST_CACHE: "1"
 
 container_options: >-
   --gpus all

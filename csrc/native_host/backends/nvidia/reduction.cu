@@ -72,8 +72,8 @@ constexpr auto kNoIndex = std::numeric_limits<int64_t>::max();
 template <typename Scalar>
 using Candidate = thrust::tuple<Scalar, int64_t>;
 
-template <typename Scalar>
-struct SelectMax {
+template <typename Scalar, bool Minimum = false>
+struct SelectExtreme {
   __host__ __device__ Candidate<Scalar> operator()(Candidate<Scalar> left,
                                                    Candidate<Scalar> right) const {
     const auto left_index = thrust::get<1>(left);
@@ -87,7 +87,10 @@ struct SelectMax {
     const bool a_nan = a != a;
     const bool b_nan = b != b;
     if (a_nan != b_nan) return b_nan ? right : left;
-    if (!a_nan && a != b) return a < b ? right : left;
+    if (!a_nan && a != b) {
+      const bool right_wins = Minimum ? b < a : b > a;
+      return right_wins ? right : left;
+    }
     return left_index < right_index ? left : right;
   }
 };
@@ -775,15 +778,14 @@ class NppPacking {
 };
 #endif
 
-template <typename Scalar>
-void SegmentedMax(const at::Tensor& input, const at::Tensor& values, const at::Tensor& indices,
-                  const ReductionLayout& layout, int64_t rows, int64_t output_begin,
-                  cudaStream_t stream) {
+template <typename Scalar, bool Minimum>
+void SegmentedExtreme(const at::Tensor& input, const at::Tensor& values,
+                      const at::Tensor& indices, const ReductionLayout& layout,
+                      int64_t rows, cudaStream_t stream) {
   const auto candidates = thrust::make_transform_iterator(
       thrust::counting_iterator<int64_t>(0), ReadCandidate<Scalar>{input.const_data_ptr<Scalar>(), layout});
   const auto outputs = thrust::make_zip_iterator(
-      thrust::make_tuple(values.data_ptr<Scalar>() + output_begin,
-                         indices.data_ptr<int64_t>() + output_begin));
+      thrust::make_tuple(values.data_ptr<Scalar>(), indices.data_ptr<int64_t>()));
   const auto offsets = thrust::make_transform_iterator(
       thrust::counting_iterator<int64_t>(0), SegmentOffset{layout.length});
   const Candidate<Scalar> initial{Scalar{}, kNoIndex};
@@ -794,12 +796,12 @@ void SegmentedMax(const at::Tensor& input, const at::Tensor& values, const at::T
     size_t scratch_bytes = 0;
     CheckCuda(cub::DeviceSegmentedReduce::Reduce(
         nullptr, scratch_bytes, candidates, outputs + row, count, offsets + row,
-        offsets + row + 1, SelectMax<Scalar>{}, initial, stream));
+        offsets + row + 1, SelectExtreme<Scalar, Minimum>{}, initial, stream));
     auto scratch = at::empty({static_cast<int64_t>(std::max(size_t{1}, scratch_bytes))},
                              input.options().dtype(at::kByte));
     CheckCuda(cub::DeviceSegmentedReduce::Reduce(
         scratch.data_ptr(), scratch_bytes, candidates, outputs + row, count, offsets + row,
-        offsets + row + 1, SelectMax<Scalar>{}, initial, stream));
+        offsets + row + 1, SelectExtreme<Scalar, Minimum>{}, initial, stream));
     row += count;
   }
 }
@@ -824,12 +826,12 @@ void ReducePackedByKey(const at::Tensor& packed, const at::Tensor& values,
   auto* count = num_runs.data_ptr<int>();
   CheckCuda(cub::DeviceReduce::ReduceByKey(
       nullptr, scratch_bytes, keys, DiscardedKeys{}, candidates,
-      outputs, count, SelectMax<Scalar>{}, size, stream));
+      outputs, count, SelectExtreme<Scalar>{}, size, stream));
   auto scratch = at::empty({static_cast<int64_t>(std::max(size_t{1}, scratch_bytes))},
                            packed.options().dtype(at::kByte));
   CheckCuda(cub::DeviceReduce::ReduceByKey(
       scratch.data_ptr(), scratch_bytes, keys, DiscardedKeys{}, candidates,
-      outputs, count, SelectMax<Scalar>{}, size, stream));
+      outputs, count, SelectExtreme<Scalar>{}, size, stream));
 }
 
 void ReducePackedByScore(const at::Tensor& packed, const at::Tensor& values,
@@ -906,17 +908,17 @@ void PackedSegmentedMax(const at::Tensor& input, const at::Tensor& values,
   }
 }
 
-}  // namespace
-
-std::tuple<at::Tensor, at::Tensor> MaxDim(const at::Tensor& input, int64_t dim, bool keepdim) {
+template <bool Minimum>
+std::tuple<at::Tensor, at::Tensor> IndexedExtremeDim(
+    const at::Tensor& input, int64_t dim, bool keepdim, const char* operation) {
   TORCH_CHECK(input.device().is_privateuseone() && input.layout() == at::kStrided,
-              "max(): expected a strided FlagOS input");
-  TORCH_CHECK(!input.is_complex(), "max(): does not support complex input");
+              operation, ": expected a strided FlagOS input");
+  TORCH_CHECK(!input.is_complex(), operation, ": does not support complex input");
   dim = at::maybe_wrap_dim(dim, input.dim());
   const auto length = input.dim() == 0 ? 1 : input.size(dim);
-  TORCH_CHECK_INDEX(length != 0, "max(): Expected reduction dim ", dim,
-                    " to have non-zero size.");
-  TORCH_CHECK(input.dim() <= ReductionLayout::kMaxRank, "max(): too many dimensions");
+  at::native::zero_numel_check_dims(input, dim, operation);
+  TORCH_CHECK(input.dim() <= ReductionLayout::kMaxRank, operation,
+              ": too many dimensions");
   const c10::DeviceGuard guard(input.device());
   const auto data = input.resolve_neg();
   ReductionLayout layout{};
@@ -943,7 +945,7 @@ std::tuple<at::Tensor, at::Tensor> MaxDim(const at::Tensor& input, int64_t dim, 
     constexpr size_t kMinPackingBytes = 8 * 1024 * 1024;
     const auto max_packed_rows = kMaxPackingBytes / data.element_size() / length;
     const auto dtype = data.scalar_type();
-    const bool pack = dense && !data.has_names() && length >= 8 &&
+    const bool pack = !Minimum && dense && !data.has_names() && length >= 8 &&
         layout.reduction_stride >= 32 && max_packed_rows >= 32 &&
         data.nbytes() >= kMinPackingBytes &&
         (dtype == at::kFloat || dtype == at::kHalf || dtype == at::kBFloat16);
@@ -959,12 +961,13 @@ std::tuple<at::Tensor, at::Tensor> MaxDim(const at::Tensor& input, int64_t dim, 
         LaunchTiledMax<1>(data, values, indices, length, columns, stream);
       }
     } else {
+      constexpr auto dispatch_name = Minimum ? "flagos_nvidia_min_dim" : "flagos_nvidia_max_dim";
       AT_DISPATCH_ALL_TYPES_AND3(at::kBool, at::kHalf, at::kBFloat16,
-                                 data.scalar_type(), "flagos_nvidia_max_dim", [&] {
+                                 data.scalar_type(), dispatch_name, [&] {
         if (pack) {
           PackedSegmentedMax<scalar_t>(data, values, indices, layout, max_packed_rows, stream);
         } else {
-          SegmentedMax<scalar_t>(data, values, indices, layout, values.numel(), 0, stream);
+          SegmentedExtreme<scalar_t, Minimum>(data, values, indices, layout, values.numel(), stream);
         }
       });
     }
@@ -974,6 +977,30 @@ std::tuple<at::Tensor, at::Tensor> MaxDim(const at::Tensor& input, int64_t dim, 
     at::namedinference::propagate_names_for_reduction(indices, input, {dim}, keepdim);
   }
   return {values, indices};
+}
+
+}  // namespace
+
+std::tuple<at::Tensor, at::Tensor> MaxDim(const at::Tensor& input, int64_t dim, bool keepdim) {
+  return IndexedExtremeDim<false>(input, dim, keepdim, "max()");
+}
+
+std::tuple<at::Tensor, at::Tensor> MinDim(const at::Tensor& input, int64_t dim, bool keepdim) {
+  return IndexedExtremeDim<true>(input, dim, keepdim, "min()");
+}
+
+at::Tensor ArgMin(const at::Tensor& input, std::optional<int64_t> dim, bool keepdim) {
+  TORCH_CHECK(input.scalar_type() != at::kBool, "argmin(): does not support bool input");
+  if (dim.has_value()) {
+    return std::get<1>(IndexedExtremeDim<true>(input, *dim, keepdim, "argmin()"));
+  }
+  TORCH_CHECK(!input.is_complex(), "argmin(): does not support complex input");
+  TORCH_CHECK_INDEX(input.numel() != 0,
+                    "argmin(): Expected reduction dim to be specified for input.numel() == 0.");
+  const at::NoNamesGuard guard;
+  auto indices = std::get<1>(IndexedExtremeDim<true>(
+      input.reshape({input.numel()}), 0, false, "argmin()"));
+  return keepdim ? indices.reshape(at::DimVector(input.dim(), 1)) : indices;
 }
 
 at::Tensor TryAllLast(const at::Tensor& input, int64_t dim, bool keepdim) {

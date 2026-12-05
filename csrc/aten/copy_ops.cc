@@ -131,7 +131,15 @@ static bool GemsCopyType(at::ScalarType type) {
 }
 
 static bool CanCopyTypesOnDevice(at::ScalarType src, at::ScalarType dst) {
-#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (dst == at::kDouble) {
+    // Mixed-dtype extrema need to promote device operands to the ATen result dtype.
+    return GemsCopyType(src);
+  }
+  if (src == at::kDouble) {
+    return dst == at::kFloat || dst == at::kHalf || dst == at::kBFloat16;
+  }
+#elif defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
   if (src == at::kShort && dst == at::kShort) return true;
   if (HygonFp64CopyFor(src, dst)) return true;
 #endif

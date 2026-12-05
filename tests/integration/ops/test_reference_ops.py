@@ -87,6 +87,17 @@ class TestBinaryElementwiseNewOps:
             out = fn(a.to(DEVICE), b.to(DEVICE))
             torch.testing.assert_close(out.cpu(), ref)
 
+            from torch_fl import _build_config
+
+            if _build_config.ACCELERATOR == "nvidia" and _build_config.NATIVE_HOSTS:
+                left = torch.tensor([[1], [7]], dtype=torch.int32)
+                right = torch.tensor([[float("nan"), 2.5]], dtype=torch.float64)
+                output = torch.empty((2, 2), dtype=torch.float64, device=DEVICE).t()
+                assert fn(left.to(DEVICE), right.to(DEVICE), out=output) is output
+                torch.testing.assert_close(
+                    output.cpu(), fn(left, right), equal_nan=True
+                )
+
     def test_atan2(self):
         torch.manual_seed(3)
         a, b = torch.randn(32), torch.randn(32)

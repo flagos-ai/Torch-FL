@@ -121,6 +121,10 @@ elif [[ "$mode" == --build-default && "$FLAGOS_ACCELERATOR" == ascend &&
   export TORCH_FL_CI_NATIVE_HOST_CACHE_SOURCE="${TORCH_FL_ASCEND_NATIVE_HOST_CACHE_SOURCE:-${TORCH_FL_CI_NATIVE_HOST_CACHE_SOURCE:-cold}}"
   python "$GITHUB_WORKSPACE/.github/scripts/ascend_native_host_ci_cache.py" "$evidence" --wheel-dir "$evidence" \
     2>&1 | tee "$evidence/build.log"
+elif [[ "$mode" == --build-default && "${TORCH_FL_CI_NATIVE_HOST_CACHE:-0}" == 1 &&
+        ( "$FLAGOS_ACCELERATOR" == nvidia || "$FLAGOS_ACCELERATOR" == cuda ) ]]; then
+  python "$GITHUB_WORKSPACE/.github/scripts/nvidia_native_host_ci_cache.py" "$evidence" \
+    2>&1 | tee "$evidence/build.log"
 else
   python setup.py bdist_wheel --dist-dir "$evidence" 2>&1 | tee "$evidence/build.log"
 fi

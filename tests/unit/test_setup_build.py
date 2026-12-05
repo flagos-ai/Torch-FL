@@ -397,12 +397,15 @@ def test_native_host_build_uses_staged_package(
     namespace, kwargs = _load_setup(monkeypatch)
     globals_ = namespace["BuildExtWithCmake"]._build_native_hosts.__globals__
     monkeypatch.setitem(globals_, "FLAGOS_ACCELERATOR", vendor)
-    if vendor == "hygon":
+    if vendor in {"hygon", "nvidia"}:
         monkeypatch.setenv("_TORCH_FL_NATIVE_HOST_CCACHE", "/compiler tools/ccache")
         monkeypatch.setenv("CC", "gcc -pthread")
         monkeypatch.setenv("CXX", "g++")
         monkeypatch.setenv("CFLAGS", "-g")
-        monkeypatch.setenv("CXXFLAGS", "-O2")
+        if vendor == "hygon":
+            monkeypatch.setenv("CXXFLAGS", "-O2")
+        else:
+            monkeypatch.delenv("CXXFLAGS", raising=False)
     if vendor == "thead":
         monkeypatch.setenv("_TORCH_FL_NATIVE_HOST_CCACHE", "/compiler tools/ccache")
         for variable in ("CC", "CXX", "CFLAGS", "CXXFLAGS"):
@@ -470,7 +473,7 @@ def test_native_host_build_uses_staged_package(
                 "file with spaces.c",
             ]
     prefix_map = f"-ffile-prefix-map={ROOT}=."
-    if vendor == "hygon":
+    if vendor in {"hygon", "nvidia"}:
         for _, call in calls:
             assert (
                 call["env"]["CC"]
@@ -478,7 +481,10 @@ def test_native_host_build_uses_staged_package(
             )
             assert call["env"]["CXX"] == f"'/compiler tools/ccache' g++ {prefix_map}"
             assert call["env"]["CFLAGS"] == "-g"
-            assert call["env"]["CXXFLAGS"] == "-O2"
+            if vendor == "hygon":
+                assert call["env"]["CXXFLAGS"] == "-O2"
+            else:
+                assert "CXXFLAGS" not in call["env"]
         assert os.environ["CC"] == "gcc -pthread"
     if vendor == "thead":
         assert (
@@ -542,6 +548,7 @@ def test_native_metax_rejects_staged_vendor_libtorch(
         ("ascend", True, True),
         ("hygon", True, False),
         ("hygon", True, True),
+        ("nvidia", True, True),
         ("thead", False, True),
         ("ppu", False, True),
     ],
@@ -609,7 +616,9 @@ def test_native_host_ci_build_excludes_the_default_build(
         "    assert sys.argv[2:sys.argv.index('--dist')] == ['build-wheel'] + ([cache] if cache else [])\n"
         "    Path(os.environ['BUILD_RECEIPT']).with_suffix('.cache').write_text(cache or 'local')\n"
         "    sys.argv[1:] = ['setup.py', 'bdist_wheel', '--dist-dir', sys.argv[sys.argv.index('--dist') + 1]]\n"
-        "if Path(sys.argv[1]).name == 'hygon_native_host_cache.py':\n"
+        "if Path(sys.argv[1]).name in {'hygon_native_host_cache.py', 'nvidia_native_host_ci_cache.py'}:\n"
+        "    expected = {'hygon': 'hygon_native_host_cache.py', 'nvidia': 'nvidia_native_host_ci_cache.py'}\n"
+        "    assert Path(sys.argv[1]).name == expected[os.environ['FLAGOS_ACCELERATOR']]\n"
         "    assert os.environ['TORCH_FL_CI_NATIVE_HOST_CACHE'] == '1'\n"
         "    assert Path(sys.argv[1]).is_relative_to(os.environ['GITHUB_WORKSPACE'])\n"
         "    Path(os.environ['CACHE_RECEIPT']).touch()\n"

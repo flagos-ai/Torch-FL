@@ -414,22 +414,21 @@ print(f"Triton module: {triton_root}")
 print(f"Triton version: {triton.__version__}")
 PY
 
-if [[ "$CI_STAGE" == "build" || "$CI_STAGE" == "integration" ]]; then
-  # Prebuild so package_data sees libtorch_fl.so before the common workflow
-  # invokes python -m build.
-  build_flagos_inplace
+if [[ "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" != 1 ]]; then
+  if [[ "$CI_STAGE" == "build" || "$CI_STAGE" == "integration" ]]; then
+    # Prebuild so package_data sees libtorch_fl.so before python -m build.
+    build_flagos_inplace
+  fi
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    echo "::error::nvidia-smi is unavailable"
+    exit 1
+  fi
+  nvidia-smi
 fi
 
-if ! command -v nvidia-smi >/dev/null 2>&1; then
-  echo "::error::nvidia-smi is unavailable"
-  exit 1
-fi
-nvidia-smi
-
-python - <<'PY'
+python - "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" <<'PY'
 import importlib.machinery
 import importlib.util
-import os
 import sys
 from pathlib import Path
 
@@ -441,24 +440,22 @@ assert torch.__version__.split("+", 1)[0] == "2.10.0", torch.__version__
 assert torch.version.cuda is None, torch.version.cuda
 assert "/opt/conda/" not in str(torch_path), torch_path
 
-# Each lane's premise is the build it just made, so assert it from the
-# record the build wrote rather than from an environment variable this script
-# could itself have set. torch_fl/_env.py is loaded by path for the same reason
-# setup.py does: importing the package would run torch_fl/__init__.py, which
-# claims the flagos device before the tests are ready for it.
-_record = Path("torch_fl/_build_config.py")
-assert _record.is_file(), _record
-_loader = importlib.machinery.SourceFileLoader("_flagos_build_config", str(_record))
-_spec = importlib.util.spec_from_loader(_loader.name, _loader)
-_config = importlib.util.module_from_spec(_spec)
-_loader.exec_module(_config)
-assert "boxing" not in tuple(_config.KERNELS), _config.KERNELS
-assert "flaggems" in tuple(_config.KERNELS), _config.KERNELS
-
 print(f"Isolated Python: {sys.executable}")
 print(f"CPU PyTorch: {torch.__version__}")
 print(f"CPU torch path: {torch_path}")
-print(f"Kernel sets: {tuple(_config.KERNELS)}")
+
+# The default Native Host wheel is verified after it is installed. For
+# the in-place build, inspect its record without importing torch_fl.
+if sys.argv[1] != "1":
+    record = Path("torch_fl/_build_config.py")
+    assert record.is_file(), record
+    loader = importlib.machinery.SourceFileLoader("_flagos_build_config", str(record))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    config = importlib.util.module_from_spec(spec)
+    loader.exec_module(config)
+    assert "boxing" not in config.KERNELS, config.KERNELS
+    assert "flaggems" in config.KERNELS, config.KERNELS
+    print(f"Kernel sets: {tuple(config.KERNELS)}")
 PY
 
 if [[ -n "${GITHUB_PATH:-}" ]]; then
