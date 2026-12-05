@@ -486,6 +486,25 @@ def _container_expression(name):
     return job["container"]
 
 
+def test_nvidia_ci_builds_and_installs_one_default_native_host_wheel():
+    plan = gate_plan()
+    nvidia = next(lane for lane in plan["execution_plan"] if lane["name"] == "nvidia")
+    assert nvidia["environment"]["FLAGCICD_NATIVE_HOST_DEFAULT"] == "1"
+    assert nvidia["environment"]["TORCH_FL_CI_NATIVE_HOST_CACHE"] == "1"
+    setup = next(g for g in nvidia["groups"] if g["group_id"] == "native_host_build")
+    assert setup["command"].endswith("build_native_hosts_ci.sh --test-install")
+
+    job = _workflow("integration-tests.yml")["jobs"]["integration-tests"]
+    assert "integration_environment" in job["env"]["FLAGCICD_NATIVE_HOST_DEFAULT"]
+    steps = {step.get("id"): step for step in job["steps"]}
+    assert "build_native_hosts_ci.sh --build-default" in steps["build"]["run"]
+    assert "--check-native-host-backend" in steps["validate"]["run"]
+    assert "build_native_hosts_ci.sh --install-default" in steps["install"]["run"]
+    assert steps["install"]["env"]["CI_PLAN_CONTEXT"] == (
+        "${{ inputs.execution_plan_context }}"
+    )
+
+
 @pytest.mark.parametrize("name", ["build-wheel-common.yml", "integration-tests.yml"])
 def test_the_container_is_empty_when_the_config_names_no_image(name):
     """A platform that uses the runner's own accelerator needs no container.
