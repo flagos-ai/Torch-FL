@@ -14,6 +14,8 @@
 #include <flagos.h>
 
 #include <cstdint>
+#include <optional>
+#include <tuple>
 #include <vector>
 
 namespace at::native::flagos {
@@ -180,6 +182,13 @@ bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs);
 
 bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
                     int64_t rank, at::Tensor& result);
+
+// Preserve FP32 saved statistics for a reduced-precision input with FP32
+// affine parameters. An undefined output leaves the regular provider path.
+std::tuple<at::Tensor, at::Tensor, at::Tensor> TryFlagGemsMixedLayerNorm(
+    const at::Tensor& input, at::IntArrayRef normalized_shape,
+    const std::optional<at::Tensor>& weight,
+    const std::optional<at::Tensor>& bias, double eps);
 
 // Native MetaX FP32 outer products honor the caller's TF32 policy using the
 // published pointwise kernels. Other builds/contracts retain their bmm path.
