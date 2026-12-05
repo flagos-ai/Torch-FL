@@ -13,7 +13,7 @@ from run_hygon_flaggems_shards import COMMON_PARTITIONS, verified_devices
 
 
 # Keep logical indices and peer topology visible for the multi-device contracts.
-STARTUP = ("environment", "autoload_contract", "multi_device_contracts")
+STARTUP = ("environment", "multi_device_contracts")
 BUILD = "native_host_build"
 
 # These groups share a worker only when they can reuse its device and caches.
@@ -27,6 +27,7 @@ ORDINARY = (
     (
         (7,),
         (
+            "autoload_contract",
             "profiler_contract",
             "profiler_parity",
             "amp_contract",
@@ -135,6 +136,18 @@ def run_hygon_groups(records, environment, workdir, run_group):
             for job in as_completed(jobs):
                 job.result()
 
+        def run_flaggems_partition(slots, groups):
+            # Each FlagGems group waits only for regressions on its own devices.
+            run_parallel(
+                "ordinary",
+                (
+                    (worker_slots, worker_groups)
+                    for worker_slots, worker_groups in ORDINARY
+                    if all(slot in slots for slot in worker_slots)
+                ),
+            )
+            run_worker("flaggems", slots, groups)
+
         try:
             wheel = None
             if environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1":
@@ -147,10 +160,18 @@ def run_hygon_groups(records, environment, workdir, run_group):
                 run_group(
                     positions[group], cancel, extra_environment=triton_environment
                 )
-            run_parallel("ordinary", ORDINARY)
             if concurrent_flaggems:
-                run_parallel("flaggems", FLAGGEMS)
+                with ThreadPoolExecutor(max_workers=len(FLAGGEMS)) as flaggems_pool:
+                    jobs = [
+                        flaggems_pool.submit(
+                            stop_on_failure, run_flaggems_partition, slots, groups
+                        )
+                        for slots, groups in FLAGGEMS
+                    ]
+                    for job in as_completed(jobs):
+                        job.result()
             else:
+                run_parallel("ordinary", ORDINARY)
                 for _, (group,) in FLAGGEMS:
                     run_group(
                         positions[group], cancel, extra_environment=triton_environment

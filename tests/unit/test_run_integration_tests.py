@@ -483,6 +483,7 @@ def test_hygon_parallel_schedule_starts_build_and_partitions_devices(
     (workdir / "sentinel").touch()
     build_started = threading.Event()
     flaggems_done = threading.Event()
+    main_flaggems_started = threading.Event()
     wheel_ready = threading.Event()
     ordinary = threading.Barrier(6)
     flaggems = threading.Barrier(2)
@@ -533,8 +534,12 @@ def test_hygon_parallel_schedule_starts_build_and_partitions_devices(
                     assert set(scheduler.STARTUP) <= set(observed)
                     ordinary_masks.add(mask)
                 ordinary.wait(5)
+            if group == "runtime_conformance" and flaggems_workers == "8":
+                assert main_flaggems_started.wait(5)
             if group in flaggems_first:
                 assert wheel_ready.is_set() == native_default
+                if group == "flaggems_ops":
+                    main_flaggems_started.set()
                 with lock:
                     flaggems_masks.add(mask)
                 flaggems.wait(5)
