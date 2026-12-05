@@ -216,6 +216,7 @@ def test_native_indexed_reduction_admits_only_the_bound_kernel(tmp_path, monkeyp
         objects={},
         generated_kernel_sources={},
         originals={loader._INDEXED_REDUCTIONS: reductions},
+        compatibility_sources={},
         LibEntry=Kernel,
         manifest={"backend": {"vendor": "thead"}},
         backend=SimpleNamespace(),

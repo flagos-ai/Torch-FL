@@ -542,8 +542,14 @@ _PATCH_LIBS = []
 
 def patch_normal(accelerator: str) -> None:
     """Preserve the generator and layout with the published FlagGems kernel."""
-    if accelerator != "nvidia":
+    if accelerator not in {"nvidia", "hygon"}:
         return
+
+    from torch_fl import _build_config
+
+    if accelerator == "hygon" and not getattr(_build_config, "NATIVE_HOSTS", False):
+        return
+
     from flag_gems.ops.normal import normal_distribution, transform_func_float_float
 
     from torch_fl import _C, native_host

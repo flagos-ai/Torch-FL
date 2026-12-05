@@ -14,6 +14,9 @@ from flag_gems import runtime
 from torch_fl import flagos
 
 
+__all__ = ("argmin", "max_dim", "min_dim")
+
+
 @triton.jit
 def _offsets(positions, shape: tl.constexpr, strides: tl.constexpr):
     offsets = tl.full(positions.shape, 0, positions.dtype)

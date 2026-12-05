@@ -793,6 +793,7 @@ def build_deps(*, inplace=False):
 _NATIVE_HOST_CONFIG_VENDORS = (
     "ascend",
     "cambricon",
+    "hygon",
     "iluvatar",
     "metax",
     "nvidia",

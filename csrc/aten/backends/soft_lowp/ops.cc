@@ -57,19 +57,18 @@ DispatchSuppressionGuard::~DispatchSuppressionGuard() {
 namespace {
 
 at::Tensor DecodeFp4Nibbles(const at::Tensor& raw, bool rhs) {
-  // Decode FP4 nibbles using arithmetic operations.
-  // FP4 format: seem (sign, 2-bit exponent, 1-bit mantissa)
-  // The shift amount is a tensor, not a Scalar: `bitwise_right_shift`'s
-  // `Tensor_Scalar` overload is `none` in every default conf (only NVIDIA's
-  // routes it, and soft-lowp is not compiled there), while `Tensor` is the
-  // spelling FlagGems ships and the confs route. A Scalar here sent a Python
-  // int into the FlagGems bridge's tensor slot and raised
-  // "Element at index 1 is incorrect. Expected True, but got False" out of
-  // pointwise_dynamic's check_tensor_attributes -- measured on the MetaX lane
-  // (run 40817979024) as every FP4 case of bmm, addmm and addmm_.
+  // FP4 nibbles hold a sign bit, two exponent bits and one mantissa bit.
   auto shift_by = [](const at::Tensor& nibble, int64_t bits) {
+#if defined(USE_DCU)
+    // Floor division by a power of two is a logical shift for uint8. Hygon
+    // already routes this operation on device for the FP8 decoder.
+    return at::floor_divide(
+        nibble, at::full({}, int64_t{1} << bits, nibble.options()));
+#else
+    // The published MetaX FlagGems implementation expects a tensor operand.
     return at::bitwise_right_shift(
         nibble, c10::scalar_to_tensor(bits).to(nibble.options()));
+#endif
   };
 
   auto decode = [&shift_by](const at::Tensor& nibble) {
@@ -92,9 +91,7 @@ at::Tensor DecodeFp4Nibbles(const at::Tensor& raw, bool rhs) {
     return at::where(negative, -magnitude, magnitude);
   };
 
-  // Extract low and high nibbles. `bitwise_and` keeps its Scalar overload:
-  // `bitwise_and.Scalar` is routed where this decoder runs (metax, dcu), unlike
-  // `bitwise_right_shift.Tensor_Scalar`.
+  // The scalar mask is routed on both platforms.
   auto low = at::bitwise_and(raw, at::Scalar(0x0F));
   auto high = shift_by(raw, 4);
 

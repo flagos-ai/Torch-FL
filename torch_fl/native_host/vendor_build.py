@@ -51,7 +51,11 @@ def _hygon_links(cohort, bundled, _build_temp):
     toolkit = Path(os.environ.get("DTK_ROOT", "/opt/dtk"))
     return _LinkOptions(
         includes=(vendor_root / "include", toolkit / "include"),
-        libraries=(bundled / "libtorch_hip.so", bundled / "libc10_hip.so"),
+        libraries=(
+            bundled / "libtorch_hip.so",
+            bundled / "libc10_hip.so",
+            bundled.parent / "lib" / "libtorch_fl.so",
+        ),
         rpaths=("$ORIGIN/../../lib_hygon", "$ORIGIN/../../lib"),
         cflags=("-DUSE_ROCM", "-D__HIP_PLATFORM_AMD__"),
     )

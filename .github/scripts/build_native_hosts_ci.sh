@@ -110,6 +110,10 @@ if [[ "$mode" == --build-default &&
   fi
   python .github/scripts/native_host_ci_cache.py build-wheel "${cache_args[@]}" \
     --dist "$evidence" --evidence "$evidence" 2>&1 | tee "$evidence/build.log"
+elif [[ ( "$mode" == --test-install || "$mode" == --build-default ) && "${TORCH_FL_CI_NATIVE_HOST_CACHE:-0}" == 1 &&
+      ( "$FLAGOS_ACCELERATOR" == hygon || "$FLAGOS_ACCELERATOR" == dcu ) ]]; then
+  python "$GITHUB_WORKSPACE/.github/scripts/hygon_native_host_cache.py" "$evidence" \
+    2>&1 | tee "$evidence/build.log"
 else
   python setup.py bdist_wheel --dist-dir "$evidence" 2>&1 | tee "$evidence/build.log"
 fi

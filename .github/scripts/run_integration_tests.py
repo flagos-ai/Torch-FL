@@ -455,6 +455,7 @@ def run_groups(records, environment, run_group, workdir=None):
     if (
         environment.get("REPORT_PLATFORM") != "hygon"
         or environment.get("FLAGCICD_HYGON_OVERLAP_NATIVE_HOST") != "1"
+        or environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
         or start >= build
     ):
         for index in range(len(records)):
@@ -618,7 +619,10 @@ def main():
             launcher = (
                 Path(__file__).with_name("run_hygon_flaggems_shards.py").resolve()
             )
-            command = f"{shlex.join([sys.executable, str(launcher)])} {command}"
+            launcher_command = [sys.executable, str(launcher)]
+            if flaggems_shards and masks.get("HIP_VISIBLE_DEVICES"):
+                launcher_command.append("--use-allocated-devices")
+            command = f"{shlex.join(launcher_command)} {command}"
         try:
             returncode, output = run_command(
                 command, test_environment, group_workdir or workdir, cancel
