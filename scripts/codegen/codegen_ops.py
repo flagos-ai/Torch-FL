@@ -1367,7 +1367,6 @@ def gen_flaggems_python_kernel(
             "_log_softmax_backward_data": (
                 "TryOrderedSoftmaxBackward(grad_output, output, dim, input_dtype, true)"
             ),
-            "neg": "TryOrderedNeg(self)",
             "all.dim": "TryAllLast(self, dim, keepdim)",
         }
         if op in nvidia_training_calls:
@@ -1375,6 +1374,15 @@ def gen_flaggems_python_kernel(
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 f"  if (auto result = ::flagos::nvidia::{nvidia_training_calls[op]}; result.defined())\n"
                 "    return result;\n"
+                "#endif\n"
+            )
+        if op == "neg":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms()) {\n"
+                "    if (auto result = ::flagos::nvidia::TryOrderedNeg(self); result.defined())\n"
+                "      return result;\n"
+                "  }\n"
                 "#endif\n"
             )
         if op in ("gelu", "gelu_backward"):
@@ -1610,8 +1618,10 @@ def gen_flaggems_python_kernel(
             # accumulation precision and output layout in either order.
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
-                "  if (auto result = ::flagos::nvidia::TryMultiply(self, other); result.defined())\n"
-                "    return result;\n"
+                "  if (!PreferHostPrograms()) {\n"
+                "    if (auto result = ::flagos::nvidia::TryMultiply(self, other); result.defined())\n"
+                "      return result;\n"
+                "  }\n"
                 "#endif\n"
                 "  const auto& tensor = self.device().is_cpu() ? other : self;\n"
                 "  const auto& scalar = self.device().is_cpu() ? self : other;\n"
