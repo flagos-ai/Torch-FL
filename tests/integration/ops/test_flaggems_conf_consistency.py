@@ -215,9 +215,11 @@ def _ops_to_dispatchers(ops: set[str]) -> tuple[set[str], list[str]]:
 
 
 def _conf_dispatchers() -> tuple[set[str], list[str]]:
-    """Map shared FlagGems routes and generated training adapters to dispatchers."""
+    """Map shared FlagGems routes and NVIDIA Native Host adapters to dispatchers."""
     return _ops_to_dispatchers(
-        _conf_flagos_python_ops() | _codegen_op_set("NVIDIA_NATIVE_TRAINING_ADAPTERS")
+        _conf_flagos_python_ops()
+        | _codegen_op_set("NVIDIA_NATIVE_TRAINING_ADAPTERS")
+        | _codegen_op_set("NVIDIA_NATIVE_OUT_ADAPTERS")
     )
 
 
