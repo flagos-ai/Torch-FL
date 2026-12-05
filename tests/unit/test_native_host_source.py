@@ -328,6 +328,48 @@ wrapped = decorate(target)
     assert closure(8) == 31
 
 
+def test_device_query_closure_identity_survives_a_change_of_provider(source_module):
+    compat = SOURCE.parents[1] / "accelerator/nvidia/_cuda_compat.py"
+    text = compat.read_text()
+    adapter = next(
+        node
+        for node in ast.parse(text).body
+        if isinstance(node, ast.FunctionDef) and node.name == "_accept_plugin_device"
+    )
+    original = source_module(
+        ast.get_source_segment(text, adapter)
+        + """
+
+import functools
+
+def _plugin_device_index(device):
+    return 2 if device == "flagos" else None
+
+def build_query(device):
+    return ("build", device)
+
+def runtime_query(device):
+    return ("runtime", device)
+
+get_device_properties = _accept_plugin_device(build_query)
+"""
+    )
+    before = original.get_device_properties
+    source = build.closure_source(before, original.__name__, "get_device_properties")
+    after = original._accept_plugin_device(original.runtime_query)
+    original.get_device_properties = after
+
+    assert before.__wrapped__ is original.build_query
+    assert after.__wrapped__ is original.runtime_query
+    assert build.function_identity(before) == build.function_identity(after)
+    generated = {}
+    exec(source, generated)
+    generated["_bind"](lambda value: value)
+    closure = generated["make"]({"fn": after.__wrapped__})
+    assert closure("flagos") == ("runtime", 2)
+    assert closure(3) == ("runtime", 3)
+
+
 def test_source_generation_keeps_provider_behind_a_compatibility_wrapper(source_module):
     provider = source_module("def host(value):\n    return value * 3\n")
     original = provider.host

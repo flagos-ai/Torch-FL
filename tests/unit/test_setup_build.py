@@ -393,6 +393,16 @@ def test_native_host_build_uses_staged_package(
     namespace, kwargs = _load_setup(monkeypatch)
     globals_ = namespace["BuildExtWithCmake"]._build_native_hosts.__globals__
     monkeypatch.setitem(globals_, "FLAGOS_ACCELERATOR", vendor)
+    if vendor == "hygon":
+        monkeypatch.setenv("_TORCH_FL_NATIVE_HOST_CCACHE", "/compiler tools/ccache")
+        monkeypatch.setenv("CC", "gcc -pthread")
+        monkeypatch.setenv("CXX", "g++")
+        monkeypatch.setenv("CFLAGS", "-g")
+        monkeypatch.setenv("CXXFLAGS", "-O2")
+    if vendor == "thead":
+        monkeypatch.setenv("_TORCH_FL_NATIVE_HOST_CCACHE", "/compiler tools/ccache")
+        for variable in ("CC", "CXX", "CFLAGS", "CXXFLAGS"):
+            monkeypatch.delenv(variable, raising=False)
     native_precision = vendor in {"nvidia", "hygon", "dcu", "metax"}
     monkeypatch.setitem(
         globals_,
@@ -430,6 +440,25 @@ def test_native_host_build_uses_staged_package(
     assert options["env"]["_TORCH_FL_BUILDING_NATIVE_HOST"] == "1"
     assert options["env"]["PYTHONDONTWRITEBYTECODE"] == "1"
     assert options["env"]["PYTHONPATH"].startswith(command.build_lib)
+    prefix_map = f"-ffile-prefix-map={ROOT}=."
+    if vendor == "hygon":
+        for _, call in calls:
+            assert (
+                call["env"]["CC"]
+                == f"'/compiler tools/ccache' gcc -pthread {prefix_map}"
+            )
+            assert call["env"]["CXX"] == f"'/compiler tools/ccache' g++ {prefix_map}"
+            assert call["env"]["CFLAGS"] == "-g"
+            assert call["env"]["CXXFLAGS"] == "-O2"
+        assert os.environ["CC"] == "gcc -pthread"
+    if vendor == "thead":
+        for compiler in ("CC", "CXX"):
+            compiler_command = globals_["sysconfig"].get_config_var(compiler)
+            assert options["env"][compiler] == (
+                f"'/compiler tools/ccache' {compiler_command} {prefix_map}"
+            )
+        assert "CFLAGS" not in options["env"]
+        assert "CXXFLAGS" not in options["env"]
     assert len(calls) == 1 + native_precision
     if native_precision:
         vendor_args, _ = calls[1]
@@ -470,10 +499,19 @@ def test_native_metax_rejects_staged_vendor_libtorch(
         command._build_native_hosts()
 
 
-@pytest.mark.parametrize("vendor", ["metax", "ascend", "hygon"])
+@pytest.mark.parametrize(
+    ("vendor", "cache_enabled", "native_default"),
+    [
+        ("metax", False, False),
+        ("ascend", False, False),
+        ("hygon", False, False),
+        ("hygon", True, False),
+        ("hygon", True, True),
+    ],
+)
 @pytest.mark.parametrize("different_owner", [False, True])
 def test_native_host_ci_build_excludes_the_default_build(
-    tmp_path, clean_kernel_env, vendor, different_owner
+    tmp_path, clean_kernel_env, vendor, cache_enabled, native_default, different_owner
 ):
     if shutil.which("git") is None or shutil.which("bash") is None:
         pytest.skip("the CI build script requires Git and Bash")
@@ -484,6 +522,8 @@ def test_native_host_ci_build_excludes_the_default_build(
     helper.write_bytes((ROOT / ".github/scripts/lib/set_env_common.sh").read_bytes())
     recorder = Path(".github/scripts/record_native_host_wheel.py")
     (workspace / recorder).write_bytes((ROOT / recorder).read_bytes())
+    build_script = Path(".github/scripts/build_native_hosts_ci.sh")
+    (workspace / build_script).write_bytes((ROOT / build_script).read_bytes())
     install = tmp_path / "installed"
     (workspace / "setup.py").write_text("# tracked source\n")
     for arguments in (
@@ -521,6 +561,11 @@ def test_native_host_ci_build_excludes_the_default_build(
         "import hashlib, json, os, sys, zipfile\n"
         "from pathlib import Path\n"
         "overlap = os.environ.get('FLAGCICD_HYGON_OVERLAP_NATIVE_HOST') == '1'\n"
+        "if Path(sys.argv[1]).name == 'hygon_native_host_cache.py':\n"
+        "    assert os.environ['TORCH_FL_CI_NATIVE_HOST_CACHE'] == '1'\n"
+        "    assert Path(sys.argv[1]).is_relative_to(os.environ['GITHUB_WORKSPACE'])\n"
+        "    Path(os.environ['CACHE_RECEIPT']).touch()\n"
+        "    sys.argv[1:] = ['setup.py', 'bdist_wheel', '--dist-dir', sys.argv[2]]\n"
         "if sys.argv[-1] == 'Cython==3.2.4' and overlap:\n"
         "    target = Path(sys.argv[sys.argv.index('--target') + 1])\n"
         "    assert target.parent == Path.cwd()\n"
@@ -544,17 +589,23 @@ def test_native_host_ci_build_excludes_the_default_build(
         "    Path(os.environ['BUILD_RECEIPT']).write_text(str(root))\n"
         "    output = Path(sys.argv[sys.argv.index('--dist-dir') + 1])\n"
         "    with zipfile.ZipFile(output / 'native.whl', 'w') as wheel:\n"
+        "        wheel.writestr('torch_fl/__init__.py', '')\n"
         "        wheel.writestr('torch_fl/_build_config.py', 'NATIVE_HOSTS = True\\n')\n"
         "        wheel.writestr('torch_fl/compatibility.json', '{}')\n"
         "elif sys.argv[1] == '-m' and sys.argv[-1].endswith('.whl'):\n"
-        "    target = sys.argv[sys.argv.index('--target') + 1] if overlap else os.environ['PYTHONPATH']\n"
+        "    target = sys.argv[sys.argv.index('--target') + 1] if '--target' in sys.argv else os.environ['PYTHONPATH']\n"
         "    installed = Path(target) / 'torch_fl-2.10.0.dist-info'\n"
         "    installed.mkdir(parents=True)\n"
         "    (installed / 'METADATA').write_text('Name: torch_fl\\nVersion: 2.10.0\\n')\n"
         "    digest = hashlib.sha256(Path(sys.argv[-1]).read_bytes()).hexdigest()\n"
         "    (installed / 'direct_url.json').write_text(json.dumps(\n"
         "        {'archive_info': {'hashes': {'sha256': digest}}}))\n"
-        "elif sys.argv[1] == '-m' or sys.argv[1].endswith('torch-fl-preflight'):\n"
+        "    with zipfile.ZipFile(sys.argv[-1]) as wheel:\n"
+        "        wheel.extractall(target)\n"
+        "elif sys.argv[1].endswith('torch-fl-preflight'):\n"
+        "    with Path(os.environ['PREFLIGHT_RECEIPT']).open('a') as stream:\n"
+        "        stream.write(json.dumps(sys.argv[2:]) + '\\n')\n"
+        "elif sys.argv[1] == '-m':\n"
         "    pass\n"
         "else:\n"
         "    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
@@ -563,6 +614,10 @@ def test_native_host_ci_build_excludes_the_default_build(
     runner_temp = tmp_path / "runner"
     runner_temp.mkdir()
     receipt = tmp_path / "receipt"
+    cache_receipt = tmp_path / "cache-receipt"
+    preflight_receipt = tmp_path / "preflight-receipt"
+    github_env = tmp_path / "github-env"
+    plan = {"source_sha": "validated fixture source"}
     git_config = tmp_path / "gitconfig"
     git_config.write_text("")
     git_environment = {
@@ -585,37 +640,87 @@ def test_native_host_ci_build_excludes_the_default_build(
         assert "dubious ownership" in ownership_check.stderr
     else:
         assert ownership_check.returncode == 0
-    result = subprocess.run(
-        [
-            "bash",
-            str(ROOT / ".github/scripts/build_native_hosts_ci.sh"),
-            *(["--test-install"] if vendor == "hygon" else []),
-        ],
-        env={
-            **git_environment,
-            "GITHUB_WORKSPACE": str(workspace),
-            "RUNNER_TEMP": str(runner_temp),
-            "FLAGOS_ACCELERATOR": vendor,
-            "FLAGCICD_HYGON_OVERLAP_NATIVE_HOST": "1" if vendor == "hygon" else "0",
-            "FLAGOS_BUILD_JOBS": "3",
-            "FLAGOS_VENDOR_TORCH_LIB": str(workspace / "torch_fl/lib_metax"),
-            "PATH": str(tools) + os.pathsep + os.environ["PATH"],
-            "BUILD_RECEIPT": str(receipt),
-            "PYTHONPATH": str(install),
-        },
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
+    env = {
+        **git_environment,
+        "GITHUB_WORKSPACE": str(workspace),
+        "GITHUB_ENV": str(github_env),
+        "CI_PLAN_CONTEXT": json.dumps(plan),
+        "RUNNER_TEMP": str(runner_temp),
+        "FLAGOS_ACCELERATOR": vendor,
+        "FLAGCICD_NATIVE_HOST_DEFAULT": "1" if native_default else "0",
+        "FLAGCICD_HYGON_OVERLAP_NATIVE_HOST": "1"
+        if vendor == "hygon" and not native_default
+        else "0",
+        "TORCH_FL_CI_NATIVE_HOST_CACHE": "1" if cache_enabled else "0",
+        "FLAGOS_BUILD_JOBS": "3",
+        "FLAGOS_VENDOR_TORCH_LIB": str(workspace / "torch_fl/lib_metax"),
+        "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+        "BUILD_RECEIPT": str(receipt),
+        "CACHE_RECEIPT": str(cache_receipt),
+        "PREFLIGHT_RECEIPT": str(preflight_receipt),
+        "PYTHONPATH": str(install),
+    }
+
+    def run(*arguments):
+        result = subprocess.run(
+            ["bash", *arguments],
+            env=env,
+            cwd=workspace,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    if native_default:
+        import yaml
+
+        workflow = yaml.safe_load(
+            (ROOT / ".github/workflows/integration-tests.yml").read_text()
+        )
+        steps = {
+            step["id"]: step["run"]
+            for step in workflow["jobs"]["integration-tests"]["steps"]
+            if "id" in step and "run" in step
+        }
+        run("-e", "-o", "pipefail", "-c", steps["build"])
+        assert not preflight_receipt.exists()
+        assert not (runner_temp / "torch-fl-native-host-install").exists()
+        run("-e", "-o", "pipefail", "-c", steps["validate"])
+        run("-e", "-o", "pipefail", "-c", steps["install"])
+        env["PYTHONPATH"] = github_env.read_text().removeprefix("PYTHONPATH=").strip()
+        built_source = receipt.read_text()
+        run(str(build_script), "--test-install")
+        assert receipt.read_text() == built_source
+        preflights = [
+            json.loads(line) for line in preflight_receipt.read_text().splitlines()
+        ]
+        assert [args[0] for args in preflights] == ["--wheel", "--installed"]
+        assert all("--check-build-env" in args for args in preflights)
+        assert all("--check-native-host-backend" in args for args in preflights)
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from torch_fl._build_config import NATIVE_HOSTS; assert NATIVE_HOSTS",
+            ],
+            cwd=tmp_path,
+            env=env,
+            check=True,
+            timeout=30,
+        )
+    else:
+        run(str(build_script), *(["--test-install"] if vendor == "hygon" else []))
     assert git_config.read_text() == ""
     assert Path(receipt.read_text()).parent == runner_temp
+    assert cache_receipt.is_file() == cache_enabled
     assert (workspace / "dist/default.whl").read_text() == "previous default build\n"
     assert (workspace / "torch_fl/lib_metax/libtorch_cuda.so").is_file()
     evidence = runner_temp / "torch-fl-native-host-evidence"
     assert (evidence / "native.whl").is_file()
     wheel_record = json.loads((evidence / "wheel.json").read_text())
     assert wheel_record["wheel"] == "native.whl"
+    assert wheel_record["plan"] == plan
     if vendor == "hygon":
         assert not install.exists()
         install = runner_temp / "torch-fl-native-host-install"
@@ -644,6 +749,8 @@ def test_native_host_build_rejects_boxing(monkeypatch, clean_kernel_env):
         ("ascend", "mean.dim = ascend\n"),
         ("cambricon", "add.Tensor = flaggems\n"),
         ("cambricon", "add.Scalar = flaggems; Float,Half,BFloat16,Int:cambricon\n"),
+        ("hygon", "relu_ = flaggems\n"),
+        ("hygon", "mm = flaggems; BFloat16:hygon\n"),
         ("metax", "bmm = flaggems; BFloat16:metax\n"),
         ("metax", "_log_softmax = flaggems\n"),
         ("thead", "bmm = flaggems; BFloat16:thead\n"),

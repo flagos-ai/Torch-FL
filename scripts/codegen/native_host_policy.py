@@ -11,6 +11,20 @@ runtime activation never imports this module or reads the source checkout.
 from copy import deepcopy
 
 
+HYGON_RANDOM_FROM_DTYPES = (
+    "Bool",
+    "Byte",
+    "Char",
+    "Short",
+    "Int",
+    "Long",
+    "Half",
+    "BFloat16",
+    "Float",
+    "Double",
+)
+
+
 NATIVE_BMM_ADAPTATIONS = {
     "metax": {
         "flag_gems": "5.4.0",
@@ -459,6 +473,12 @@ _COHORTS["hygon"] = {
             "family": "structured",
             "dtypes": ["Float"],
             "reason": "The first differing operation on identical captured operands is FP32 power in normalization backward. The original HCU power gives passing paired gradient and update checks.",
+        },
+        {
+            "op": "random_.from",
+            "family": "random_from",
+            "dtypes": list(HYGON_RANDOM_FROM_DTYPES),
+            "reason": "The DTK device kernels cover bounded and full-width random writes using the shared default Philox generator or one seed from an explicit FlagOS generator.",
         },
         {
             "op": "silu_backward",

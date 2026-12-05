@@ -14,6 +14,7 @@ import importlib.metadata
 import importlib.util
 import inspect
 import json
+import os
 from pathlib import Path
 import symtable
 import sys
@@ -774,11 +775,12 @@ def collect_modules(functions):
 def stage_rank_modules(provider, namespace, package, family):
     """Stage the published rank-specialized generators before host compilation."""
     modules, ranks = {}, {}
+    sample_index = {"pad": 0, "index_copy": 2, "scatter_add": 1}[family]
     for rank in range(1, 9):
         stem = f"_flaggems_{family}_rank_{rank}"
         path = package / f"{stem}.py"
         sample = types.SimpleNamespace(shape=(1,) * rank)
-        inputs = (sample,) if family == "pad" else (None, None, sample)
+        inputs = (None,) * sample_index + (sample,)
         wrappers = (f"_{family}_wrapper",)
         if family == "pad":
             wrappers += ("_pad_wrapper_out",)
@@ -957,7 +959,8 @@ def main():
         # wheel. Preserve Python's NameError only if that branch is executed.
         Options.error_on_unknown_names = False
 
-        if args.functions is None:
+        full_build = args.functions is None
+        if full_build:
             args.functions = sorted(
                 {
                     function.__name__
@@ -972,6 +975,16 @@ def main():
             args.functions = sorted(
                 set(args.functions) | {"nll_loss_nd_forward", "nll_loss_nd_backward"}
             )
+        elif full_build and vendor == "hygon":
+            # These Hygon routes use public exports outside _FULL_CONFIG.
+            args.functions = sorted(
+                {
+                    *args.functions,
+                    "batch_norm",
+                    "poisson",
+                    "scaled_dot_product_attention",
+                }
+            )
         functions = [getattr(flag_gems, name) for name in args.functions]
         registry_functions = [
             function
@@ -985,13 +998,48 @@ def main():
             manifest["source_variants"] = policy
         if bytecode:
             manifest["source_variant_bytecode"] = bytecode
+        from torch_fl.compat.flaggems import reductions
+
+        compatibility_names = [
+            name for name in reductions.__all__ if full_build or name in args.functions
+        ]
+        compatibility_functions = [
+            getattr(reductions, name) for name in compatibility_names
+        ]
+        if compatibility_functions:
+            manifest["compatibility_ops"] = {reductions.__name__: compatibility_names}
+        if full_build and vendor == "hygon":
+            from torch_fl.compat.flaggems import hygon_rng
+
+            manifest.setdefault("compatibility_ops", {})[hygon_rng.__name__] = list(
+                hygon_rng.__all__
+            )
+            compatibility_functions.extend(
+                getattr(hygon_rng, name) for name in hygon_rng.__all__
+            )
+        software_scaled_mm = getattr(torch.ops.flagos, "_has_software_scaled_mm", None)
+        if full_build and software_scaled_mm is not None and software_scaled_mm():
+            from torch_fl.quantization import _scaled_mm_kernel
+
+            manifest.setdefault("compatibility_ops", {})[_scaled_mm_kernel.__name__] = [
+                "launch_scaled_mm"
+            ]
+            compatibility_functions.append(_scaled_mm_kernel.launch_scaled_mm)
         modules = collect_modules(
-            functions + registry_functions + list(alternatives.values())
+            functions
+            + registry_functions
+            + list(alternatives.values())
+            + compatibility_functions
         )
-        for family, name, key in (
+        rank_providers = [
             ("pad", "flag_gems.ops.pad", "padding_ranks"),
             ("index_copy", "flag_gems.ops.index_copy_", "index_copy_ranks"),
-        ):
+        ]
+        if vendor == "hygon":
+            rank_providers.append(
+                ("scatter_add", "flag_gems.ops.scatter_add", "scatter_add_ranks")
+            )
+        for family, name, key in rank_providers:
             if name in modules:
                 generated, manifest[key] = stage_rank_modules(
                     modules[name], namespace, package, family
@@ -1066,11 +1114,20 @@ def main():
             record = manifest["modules"].get(resolved.__module__)
             if record and resolved.__name__ in record["functions"]:
                 manifest["ops"][name] = [resolved.__module__, resolved.__name__]
+        cython_cache = bool(os.environ.get("CYTHON_CACHE_DIR"))
+        if cython_cache:
+            # Cython fingerprints source paths. The layout relative to the
+            # staging directory is stable across fresh CI build directories.
+            for extension in cython_extensions:
+                extension.sources = [
+                    os.path.relpath(path) for path in extension.sources
+                ]
         extensions.extend(
             cythonize(
                 cython_extensions,
                 compiler_directives={"language_level": 3, "annotation_typing": False},
                 nthreads=args.jobs,
+                cache=cython_cache,
             )
         )
     (package / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
@@ -1132,6 +1189,7 @@ def main():
             set(manifest["ops"]),
             source_root=source_root,
             build_temp=build_temp / "typed",
+            jobs=args.jobs,
         )
         manifest["typed_hosts"] = {
             "compiled": len(typed["compiled"]),

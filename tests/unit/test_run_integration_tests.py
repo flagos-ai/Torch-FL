@@ -191,6 +191,29 @@ def _run_main(monkeypatch, tmp_path, tests):
     return _RUNNER.main()
 
 
+def test_cache_only_group_environment_preserves_device_visibility(
+    monkeypatch, tmp_path
+):
+    reports = tmp_path / "reports"
+    cache = tmp_path / "triton"
+    monkeypatch.setenv("FLAGCICD_REPORT_DIR", str(reports))
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "2,5")
+    monkeypatch.delenv("CI_PLAN_CONTEXT", raising=False)
+
+    def run_groups(records, environment, run_group, workdir=None):
+        run_group(0, extra_environment={"TRITON_CACHE_DIR": str(cache)})
+
+    monkeypatch.setattr(_RUNNER, "run_groups", run_groups)
+    command = 'printf "%s" "$TRITON_CACHE_DIR|$HIP_VISIBLE_DEVICES" > environment.txt'
+    assert (
+        _run_main(monkeypatch, tmp_path, [{"name": "startup", "command": command}]) == 0
+    )
+    assert (tmp_path / "environment.txt").read_text() == f"{cache}|2,5"
+    (record,) = json.loads((reports / "groups.json").read_text())["groups"]
+    assert record["status"] == "passed"
+    assert "hip_visible_devices" not in record
+
+
 def test_unset_variable_is_named_instead_of_bash_unbound(monkeypatch, tmp_path):
     """A group whose command expands an unset variable says so, and stops.
 
@@ -443,8 +466,10 @@ def test_integration_runner_preserves_serial_plans(platform, enabled, ids):
     assert seen == list(range(len(ids)))
 
 
+@pytest.mark.parametrize("native_default", [False, True])
+@pytest.mark.parametrize("flaggems_workers", ["4", "8"])
 def test_hygon_parallel_schedule_starts_build_and_partitions_devices(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, native_default, flaggems_workers
 ):
     monkeypatch.syspath_prepend(str(_RUNNER_PATH.parent))
     scheduler = importlib.import_module("run_hygon_integration_groups")
@@ -458,13 +483,18 @@ def test_hygon_parallel_schedule_starts_build_and_partitions_devices(
     (workdir / "sentinel").touch()
     build_started = threading.Event()
     flaggems_done = threading.Event()
+    main_flaggems_started = threading.Event()
     wheel_ready = threading.Event()
     ordinary = threading.Barrier(6)
+    flaggems = threading.Barrier(2)
     native = threading.Barrier(3)
     ordinary_first = {names[0] for _, names in scheduler.ORDINARY}
+    flaggems_first = {names[0] for _, names in scheduler.FLAGGEMS}
     native_first = {names[0] for _, names in scheduler.NATIVE}
     ordinary_masks = set()
+    flaggems_masks = set()
     native_masks = set()
+    triton_caches = set()
     observed = []
     lock = threading.Lock()
 
@@ -472,29 +502,48 @@ def test_hygon_parallel_schedule_starts_build_and_partitions_devices(
         group = groups[index]
         with lock:
             observed.append(group)
+            if extra_environment:
+                triton_caches.add(extra_environment["TRITON_CACHE_DIR"])
         if group == "native_host_build":
             assert extra_environment is None
             build_started.set()
-            assert flaggems_done.wait(5)
+            if not native_default:
+                assert flaggems_done.wait(5)
             wheel_ready.set()
-        elif group in (*scheduler.STARTUP, *scheduler.FLAGGEMS):
-            assert extra_environment is None
+        elif group in scheduler.STARTUP:
+            assert set(extra_environment) == {"TRITON_CACHE_DIR"}
             assert build_started.wait(5)
-            assert not wheel_ready.is_set()
+            assert wheel_ready.is_set() == native_default
+        elif group in flaggems_first and flaggems_workers != "8":
+            assert set(extra_environment) == {"TRITON_CACHE_DIR"}
+            assert wheel_ready.is_set() == native_default
             if group == "flaggems_python_override":
                 flaggems_done.set()
         else:
             assert group_workdir != workdir
             assert (group_workdir / "sentinel").is_file()
             mask = extra_environment["HIP_VISIBLE_DEVICES"]
-            assert extra_environment["TRITON_CACHE_DIR"] == str(
-                group_workdir.parent / "triton"
+            assert extra_environment["FLAGGEMS_CACHE_DIR"] == str(
+                group_workdir.parent / "flaggems"
+            )
+            assert extra_environment["TORCHINDUCTOR_CACHE_DIR"] == str(
+                group_workdir.parent / "inductor"
             )
             if group in ordinary_first:
                 with lock:
                     assert set(scheduler.STARTUP) <= set(observed)
                     ordinary_masks.add(mask)
                 ordinary.wait(5)
+            if group == "runtime_conformance" and flaggems_workers == "8":
+                assert main_flaggems_started.wait(5)
+            if group in flaggems_first:
+                assert wheel_ready.is_set() == native_default
+                if group == "flaggems_ops":
+                    main_flaggems_started.set()
+                with lock:
+                    flaggems_masks.add(mask)
+                flaggems.wait(5)
+                flaggems_done.set()
             if group in native_first:
                 assert wheel_ready.is_set()
                 with lock:
@@ -507,6 +556,8 @@ def test_hygon_parallel_schedule_starts_build_and_partitions_devices(
             "FLAGCICD_REPORT_DIR": str(tmp_path / "reports"),
             "FLAGCICD_HYGON_OVERLAP_NATIVE_HOST": "1",
             "FLAGCICD_HYGON_PARALLEL_GROUPS": "1",
+            "FLAGCICD_NATIVE_HOST_DEFAULT": str(int(native_default)),
+            "FLAGCICD_HYGON_FLAGGEMS_WORKERS": flaggems_workers,
             "REPORT_PLATFORM": "hygon",
             "RUNNER_TEMP": str(tmp_path),
         },
@@ -514,7 +565,14 @@ def test_hygon_parallel_schedule_starts_build_and_partitions_devices(
         workdir=workdir,
     )
     assert sorted(observed) == groups
+    (cache,) = triton_caches
+    assert Path(cache).parent.parent == tmp_path
+    if native_default:
+        assert observed[0] == "native_host_build"
     assert ordinary_masks == {"0,1", "2,3", "4", "5", "6", "7"}
+    assert flaggems_masks == (
+        {"0,1,2,3", "4,5,6,7"} if flaggems_workers == "8" else set()
+    )
     assert native_masks == {"0,1,2,3,4", "5,6", "7"}
 
 

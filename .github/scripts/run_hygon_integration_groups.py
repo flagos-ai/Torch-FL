@@ -13,8 +13,7 @@ from run_hygon_flaggems_shards import COMMON_PARTITIONS, verified_devices
 
 
 # Keep logical indices and peer topology visible for the multi-device contracts.
-STARTUP = ("environment", "autoload_contract", "multi_device_contracts")
-FLAGGEMS = ("flaggems_ops", "flaggems_python_override")
+STARTUP = ("environment", "multi_device_contracts")
 BUILD = "native_host_build"
 
 # These groups share a worker only when they can reuse its device and caches.
@@ -28,6 +27,7 @@ ORDINARY = (
     (
         (7,),
         (
+            "autoload_contract",
             "profiler_contract",
             "profiler_parity",
             "amp_contract",
@@ -36,13 +36,21 @@ ORDINARY = (
         ),
     ),
 )
+# The main-ops group has the longer critical path. Run both groups on four
+# devices each so the main-ops shards share work more evenly.
+FLAGGEMS = (
+    ((0, 1, 2, 3), ("flaggems_ops",)),
+    ((4, 5, 6, 7), ("flaggems_python_override",)),
+)
 NATIVE = (
     ((0, 1, 2, 3, 4), ("common_regression",)),
     ((5, 6), ("native_source_hosts_hygon",)),
     ((7,), ("eager_ops_regression",)),
 )
-GROUP_IDS = set((*STARTUP, *FLAGGEMS, BUILD))
-GROUP_IDS.update(group for _, groups in (*ORDINARY, *NATIVE) for group in groups)
+GROUP_IDS = {*STARTUP, BUILD}
+GROUP_IDS.update(
+    group for _, groups in (*ORDINARY, *FLAGGEMS, *NATIVE) for group in groups
+)
 
 
 def run_hygon_groups(records, environment, workdir, run_group):
@@ -59,7 +67,10 @@ def run_hygon_groups(records, environment, workdir, run_group):
     ):
         return False
 
+    concurrent_flaggems = environment.get("FLAGCICD_HYGON_FLAGGEMS_WORKERS") == "8"
     partitions = {slots for slots, _ in (*ORDINARY, *NATIVE)}
+    if concurrent_flaggems:
+        partitions.update(slots for slots, _ in FLAGGEMS)
     partitions.update(COMMON_PARTITIONS)
     devices = verified_devices(environment, 8, partitions=partitions)
     if len(devices) != 8:
@@ -88,6 +99,12 @@ def run_hygon_groups(records, environment, workdir, run_group):
     with temporary as scratch, ThreadPoolExecutor(
         max_workers=len(ORDINARY) + 1
     ) as pool:
+        # Triton publishes cache files atomically. Reuse the compiled kernels
+        # while each worker keeps its own autotuning and Inductor caches.
+        triton_environment = {
+            "TRITON_CACHE_DIR": environment.get("TRITON_CACHE_DIR")
+            or str(Path(scratch) / "triton")
+        }
 
         def run_worker(phase, slots, groups):
             mask = ",".join(str(devices[slot]) for slot in slots)
@@ -97,7 +114,7 @@ def run_hygon_groups(records, environment, workdir, run_group):
             worker_env = {
                 "HIP_VISIBLE_DEVICES": mask,
                 "FLAGGEMS_CACHE_DIR": str(root / "flaggems"),
-                "TRITON_CACHE_DIR": str(root / "triton"),
+                **triton_environment,
                 "XDG_CACHE_HOME": str(root / "cache"),
                 "TORCHINDUCTOR_CACHE_DIR": str(root / "inductor"),
             }
@@ -119,14 +136,48 @@ def run_hygon_groups(records, environment, workdir, run_group):
             for job in as_completed(jobs):
                 job.result()
 
+        def run_flaggems_partition(slots, groups):
+            # Each FlagGems group waits only for regressions on its own devices.
+            run_parallel(
+                "ordinary",
+                (
+                    (worker_slots, worker_groups)
+                    for worker_slots, worker_groups in ORDINARY
+                    if all(slot in slots for slot in worker_slots)
+                ),
+            )
+            run_worker("flaggems", slots, groups)
+
         try:
-            wheel = pool.submit(stop_on_failure, run_group, positions[BUILD], cancel)
+            wheel = None
+            if environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1":
+                run_group(positions[BUILD], cancel)
+            else:
+                wheel = pool.submit(
+                    stop_on_failure, run_group, positions[BUILD], cancel
+                )
             for group in STARTUP:
-                run_group(positions[group], cancel)
-            run_parallel("ordinary", ORDINARY)
-            for group in FLAGGEMS:
-                run_group(positions[group], cancel)
-            wheel.result()
+                run_group(
+                    positions[group], cancel, extra_environment=triton_environment
+                )
+            if concurrent_flaggems:
+                with ThreadPoolExecutor(max_workers=len(FLAGGEMS)) as flaggems_pool:
+                    jobs = [
+                        flaggems_pool.submit(
+                            stop_on_failure, run_flaggems_partition, slots, groups
+                        )
+                        for slots, groups in FLAGGEMS
+                    ]
+                    for job in as_completed(jobs):
+                        job.result()
+            else:
+                run_parallel("ordinary", ORDINARY)
+                for _, (group,) in FLAGGEMS:
+                    run_group(
+                        positions[group], cancel, extra_environment=triton_environment
+                    )
+            if wheel is not None:
+                wheel.result()
             run_parallel("native", NATIVE)
         except CancelledError:
             if failures:

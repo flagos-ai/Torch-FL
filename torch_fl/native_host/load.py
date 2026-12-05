@@ -329,6 +329,8 @@ class Hosts:
         self.artifacts = self._artifacts()
         self.manifest = json.loads((self.path / "manifest.json").read_text())
         self.package = self.manifest.get("package", "fg_aot")
+        self.compatibility_ops = self.manifest.get("compatibility_ops", {})
+        self.compatibility_sources = {}
         self.source_variant_functions = {}
         if "source_variants" in self.manifest:
             from torch_fl.native_host.source_variants import (
@@ -372,6 +374,7 @@ class Hosts:
         self.provenance = []
         self.padding_ranks = self.manifest.get("padding_ranks", {})
         self.index_copy_ranks = self.manifest.get("index_copy_ranks", {})
+        self.scatter_add_ranks = self.manifest.get("scatter_add_ranks", {})
         self.generated_kernel_sources = {
             (self.path / f"_flaggems_{family}_rank_{int(rank)}.py").resolve(): (
                 name,
@@ -384,6 +387,11 @@ class Hosts:
                     self.index_copy_ranks,
                     "flag_gems.ops.index_copy_.generate_code",
                 ),
+                (
+                    "scatter_add",
+                    self.scatter_add_ranks,
+                    "flag_gems.ops.scatter_add.generate_code",
+                ),
             )
             for rank, name in ranks.items()
         }
@@ -393,11 +401,9 @@ class Hosts:
         _launcher.configure_runtime(
             str(Path(torch_fl.__file__).parent / "lib/libflagos.so")
         )
+        staged_ranks = {name for name, _ in self.generated_kernel_sources.values()}
         for name, record in self.manifest["modules"].items():
-            if (
-                name in self.padding_ranks.values()
-                or name in self.index_copy_ranks.values()
-            ):
+            if name in staged_ranks:
                 source = (self.path / (name.rsplit(".", 1)[1] + ".py")).resolve()
                 if (
                     self.generated_kernel_sources.get(source, (None, None))[0] != name
@@ -410,6 +416,8 @@ class Hosts:
             source = Path(inspect.getsourcefile(original)).resolve()
             if hashlib.sha256(source.read_bytes()).hexdigest() != record["sha256"]:
                 raise RuntimeError(f"FlagGems host source changed: {name}")
+            if name in self.compatibility_ops:
+                self.compatibility_sources[source] = record["sha256"]
             self.originals[name] = original
             self.modules[name] = importlib.import_module(
                 self.package + "." + module_name(name)
@@ -456,9 +464,16 @@ class Hosts:
             jit = entry.jit_function
             source = Path(inspect.getsourcefile(jit.fn)).resolve()
             generated = self.generated_kernel_sources.get(source)
-            if "flag_gems" not in source.parts and generated is None:
+            expected = self.compatibility_sources.get(source)
+            if (
+                "flag_gems" not in source.parts
+                and generated is None
+                and expected is None
+            ):
                 raise RuntimeError(f"device kernel is not from FlagGems: {source}")
             source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+            if expected is not None and source_hash != expected:
+                raise RuntimeError(f"compatibility kernel source changed: {source}")
             vendor = self.manifest["backend"]["vendor"]
             self.provenance.append(
                 {
@@ -549,6 +564,15 @@ class Hosts:
                     found.overloads = {
                         int(rank): self.modules[name]._index_copy_wrapper
                         for rank, name in self.index_copy_ranks.items()
+                    }
+                elif (
+                    self.scatter_add_ranks
+                    and kind
+                    is self.originals["flag_gems.ops.scatter_add"].ScatterFunction
+                ):
+                    found.overloads = {
+                        rank: self.modules[name]._scatter_add_wrapper
+                        for rank, name in self.scatter_add_ranks.items()
                     }
             else:
                 return value
@@ -797,6 +821,14 @@ class Hosts:
             setattr(flag_gems, name, function)
             if hasattr(flag_gems.ops, name):
                 setattr(flag_gems.ops, name, function)
+        # Torch-FL routes import these package-level entry points.
+        for module_name, names in self.compatibility_ops.items():
+            original = self.originals[module_name]
+            compiled = self.modules[module_name]
+            for name in names:
+                setattr(original, name, getattr(compiled, name))
+            if module_name == "torch_fl.compat.flaggems.hygon_rng":
+                original.register()
         if self.manifest.get("typed_hosts"):
             from .typed import activate
 
