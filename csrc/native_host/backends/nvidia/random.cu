@@ -174,7 +174,9 @@ __global__ void EvaluateBinaryDistribution(Scalar* output, const Scalar* first,
     using Uniform = DrawDistributionValue<Math>;
     BaseSampler<Math, Uniform> uniform(Uniform{state});
     for (int64_t i = lane; i < count; i += stride) {
-      output[i] = sample_binomial<Scalar, Math, Uniform>(first[i], second[i], uniform);
+      const auto sampled = sample_binomial<Math, Math, Uniform>(
+          static_cast<Math>(first[i]), static_cast<Math>(second[i]), uniform);
+      output[i] = static_cast<Scalar>(sampled);
     }
   } else {
     for (int64_t i = lane; i < count; i += stride) {
