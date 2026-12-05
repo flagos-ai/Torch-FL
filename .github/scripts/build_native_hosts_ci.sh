@@ -67,6 +67,9 @@ git -c safe.directory="$GITHUB_WORKSPACE" archive HEAD | tar -x -C "$build_sourc
 cd "$build_source"
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0
 export FLAGOS_BUILD_NATIVE_HOST=1
+if [[ "$mode" == --build-default ]]; then
+  export FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES=0
+fi
 export FLAGOS_BUILD_FLAGGEMS=1 FLAGOS_BUILD_FLAGGEMS_CPP=0 FLAGOS_BUILD_TILEOPS=0
 if [[ "$FLAGOS_ACCELERATOR" == metax ]]; then
   export FLAGOS_BUILD_VENDOR=1
@@ -78,6 +81,10 @@ if [[ "$FLAGOS_ACCELERATOR" == metax ]]; then
 elif [[ "$FLAGOS_ACCELERATOR" == hygon || "$FLAGOS_ACCELERATOR" == dcu ]]; then
   export FLAGOS_BUILD_VENDOR=1
   : "${FLAGOS_VENDOR_TORCH_LIB:?HCU native precision requires the published DTK torch libraries}"
+elif [[ "$mode" == --build-default &&
+        ( "$FLAGOS_ACCELERATOR" == thead || "$FLAGOS_ACCELERATOR" == ppu ) ]]; then
+  # Provider source discovery also runs on builders without attached PPUs.
+  export GEMS_VENDOR=thead
 fi
 unset FLAGOS_FORCE_BACKEND FLAGOS_BACKEND_CONFIG FLAGOS_METAX_CUDART_SHIM
 
@@ -95,7 +102,15 @@ if [[ "${FLAGCICD_HYGON_OVERLAP_NATIVE_HOST:-0}" == 1 && "$mode" == --test-insta
   export FLAGOS_BUILD_JOBS="${FLAGOS_BUILD_JOBS:-${MAX_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-8}}}"
 fi
 PIP_RETRY_PYTHON="$(command -v python)" pip_retry "${cython_args[@]}" 'Cython==3.2.4'
-if [[ ( "$mode" == --test-install || "$mode" == --build-default ) && "${TORCH_FL_CI_NATIVE_HOST_CACHE:-0}" == 1 &&
+if [[ "$mode" == --build-default &&
+      ( "$FLAGOS_ACCELERATOR" == thead || "$FLAGOS_ACCELERATOR" == ppu ) ]]; then
+  cache_args=()
+  if [[ -n "${TORCH_FL_NATIVE_HOST_CACHE_DIR:-}" ]]; then
+    cache_args+=("$TORCH_FL_NATIVE_HOST_CACHE_DIR")
+  fi
+  python .github/scripts/native_host_ci_cache.py build-wheel "${cache_args[@]}" \
+    --dist "$evidence" --evidence "$evidence" 2>&1 | tee "$evidence/build.log"
+elif [[ ( "$mode" == --test-install || "$mode" == --build-default ) && "${TORCH_FL_CI_NATIVE_HOST_CACHE:-0}" == 1 &&
       ( "$FLAGOS_ACCELERATOR" == hygon || "$FLAGOS_ACCELERATOR" == dcu ) ]]; then
   python "$GITHUB_WORKSPACE/.github/scripts/hygon_native_host_cache.py" "$evidence" \
     2>&1 | tee "$evidence/build.log"

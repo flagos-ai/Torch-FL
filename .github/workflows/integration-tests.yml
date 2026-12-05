@@ -122,6 +122,7 @@ jobs:
       stages: ${{ steps.execution.outputs.stages }}
       run_attempt: ${{ steps.execution.outputs.run_attempt }}
     env:
+      CI_PLAN_CONTEXT: ${{ inputs.execution_plan_context }}
       FLAGCICD_NATIVE_HOST_DEFAULT: ${{ fromJSON(needs.configuration.outputs.integration_environment).FLAGCICD_NATIVE_HOST_DEFAULT }}
     runs-on: ${{ fromJson(needs.configuration.outputs.runner_labels) }}
     timeout-minutes: ${{ fromJson(needs.configuration.outputs.integration_timeout_minutes) }}
@@ -222,6 +223,10 @@ jobs:
           TORCH_FL_CPU_TORCH_WHEELHOUSE: ${{ steps.wheelhouse.outputs.path }}
         run: bash "${{ needs.configuration.outputs.setup_script }}" --platform "${{ needs.configuration.outputs.setup_platform }}"
 
+      - name: Check T-Head runner devices
+        if: inputs.platform == 'thead' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
+        run: bash .github/scripts/check_thead_runtime.sh --devices
+
       - name: Check Hygon runner devices
         if: inputs.platform == 'hygon' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
         run: rocm-smi
@@ -232,6 +237,33 @@ jobs:
       - name: Install build tools
         if: needs.configuration.outputs.integration_build_tools != ''
         run: ${{ needs.configuration.outputs.integration_build_tools }}
+
+      - name: Find a ready T-Head Native Host compiler snapshot
+        id: thead-native-host-seed
+        if: >-
+          ${{ inputs.platform == 'thead' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1' &&
+              (inputs.checkout_repository || github.repository) == github.repository &&
+              (inputs.checkout_ref || github.sha) == github.sha }}
+        timeout-minutes: 1
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAIN_PRODUCER: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          PR_MERGE_SHA: ${{ github.event_name == 'pull_request' && github.sha || '' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+        run: timeout 10s python -I .github/scripts/ci/find_thead_cache_seed.py --native-host
+
+      - name: Receive the T-Head Native Host compiler snapshot
+        id: thead-native-host-download
+        if: steps.thead-native-host-seed.outputs.compiler_run != ''
+        uses: actions/download-artifact@v4
+        timeout-minutes: 2
+        continue-on-error: true
+        with:
+          name: ${{ steps.thead-native-host-seed.outputs.compiler_name }}
+          run-id: ${{ steps.thead-native-host-seed.outputs.compiler_run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/thead-native-host-cache
 
       - name: Prepare Hygon Native Host cache
         id: hygon-cache
@@ -356,6 +388,10 @@ jobs:
         id: build
         env:
           TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
+          TORCH_FL_NATIVE_HOST_CACHE_DIR: >-
+            ${{ steps.thead-native-host-download.outcome == 'success' &&
+                format('{0}/thead-native-host-cache', runner.temp) || '' }}
+          TORCH_FL_NATIVE_HOST_CACHE_SOURCE: ${{ steps.thead-native-host-seed.outputs.compiler_run == github.run_id && 'run-cpu' || 'main-cpu' }}
           TORCH_FL_CI_NATIVE_HOST_CACHE: ${{ fromJSON(needs.configuration.outputs.integration_environment).TORCH_FL_CI_NATIVE_HOST_CACHE }}
           TORCH_FL_CI_HYGON_CACHE_SNAPSHOT: ${{ steps.hygon-cache-selected.outcome == 'success' && '1' || '' }}
           TORCH_FL_CI_NATIVE_HOST_CACHE_DIR: ${{ steps.hygon-cache-selected.outputs.path }}
@@ -381,14 +417,16 @@ jobs:
 
       - name: Install wheel
         id: install
-        env:
-          CI_PLAN_CONTEXT: ${{ inputs.execution_plan_context }}
         run: |
           if [[ "$FLAGCICD_NATIVE_HOST_DEFAULT" == 1 ]]; then
             bash .github/scripts/build_native_hosts_ci.sh --install-default
           else
             python -m pip install --force-reinstall --no-deps dist/*.whl
           fi
+
+      - name: Verify T-Head runtime from the installed wheel
+        if: inputs.platform == 'thead' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
+        run: bash .github/scripts/check_thead_runtime.sh --installed
 
       - name: Verify Hygon runtime from the installed wheel
         if: inputs.platform == 'hygon' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
@@ -441,13 +479,68 @@ jobs:
           COVERAGE_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/torch-fl-coverage.XXXXXX")
           python .github/scripts/python_coverage.py prepare --report-dir "$COVERAGE_DIR" --env-file "$GITHUB_ENV"
 
+      - name: Prepare T-Head profiler cache directory
+        id: thead-profiler-cache
+        if: inputs.platform == 'thead' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          MAIN_PRODUCER: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (inputs.checkout_repository || github.repository) == github.repository && (inputs.checkout_ref || github.sha) == github.sha }}
+        run: |
+          root=$(mktemp -d "$RUNNER_TEMP/thead-profiler-cache.XXXXXX")
+          artifact=thead-profiler-cache-v2
+          if [[ "$MAIN_PRODUCER" == true ]]; then
+            artifact=thead-profiler-main-cache-v2
+          fi
+          printf 'directory=%s\nartifact=%s\n' "$root" "$artifact" >> "$GITHUB_OUTPUT"
+          if (( GITHUB_RUN_ATTEMPT > 1 )); then
+            printf 'restore_run=%s\nrestore_name=%s\n' "$GITHUB_RUN_ID" "$artifact" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Find a ready T-Head profiler snapshot
+        id: thead-profiler-seed
+        if: >-
+          ${{ steps.thead-profiler-cache.outputs.directory != '' &&
+              (inputs.checkout_repository || github.repository) == github.repository &&
+              (inputs.checkout_ref || github.sha) == github.sha }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAIN_PRODUCER: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          PR_MERGE_SHA: ${{ github.event_name == 'pull_request' && github.sha || '' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+        run: timeout 16s python -I .github/scripts/ci/find_thead_cache_seed.py
+
+      - name: Restore T-Head profiler cache
+        if: steps.thead-profiler-cache.outputs.restore_run != '' || steps.thead-profiler-seed.outputs.restore_run != ''
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: ${{ steps.thead-profiler-cache.outputs.restore_name || steps.thead-profiler-seed.outputs.restore_name }}
+          run-id: ${{ steps.thead-profiler-cache.outputs.restore_run || steps.thead-profiler-seed.outputs.restore_run }}
+          github-token: ${{ github.run_attempt == 1 && github.token || '' }}
+          path: ${{ steps.thead-profiler-cache.outputs.directory }}/thead-profiler
+
+      - name: Restore T-Head profiler kernels built on CPU
+        if: steps.thead-profiler-seed.outputs.compiler_run != ''
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 1
+        with:
+          name: ${{ steps.thead-profiler-seed.outputs.compiler_name }}
+          run-id: ${{ steps.thead-profiler-seed.outputs.compiler_run }}
+          github-token: ${{ github.token }}
+          path: ${{ steps.thead-profiler-cache.outputs.directory }}/thead-profiler-cpu
+
       - name: Run ${{ needs.configuration.outputs.display_name }} integration tests
         id: integration-tests
         env:
-          CI_PLAN_CONTEXT: ${{ inputs.execution_plan_context }}
           REPORT_PLATFORM: ${{ inputs.platform }}
           INTEGRATION_TESTS: ${{ needs.configuration.outputs.integration_tests }}
           INTEGRATION_ENVIRONMENT: ${{ needs.configuration.outputs.integration_environment }}
+          TORCH_FL_THEAD_PROFILER_CACHE_DIR: ${{ steps.thead-profiler-cache.outputs.directory }}
           TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
           TORCH_FL_CI_HYGON_CACHE_SNAPSHOT: ${{ steps.hygon-cache-selected.outcome == 'success' && '1' || '' }}
           TORCH_FL_CI_NATIVE_HOST_CACHE_DIR: ${{ steps.hygon-cache-selected.outputs.path }}
@@ -465,6 +558,31 @@ jobs:
             export PYTORCH_MPS_LOW_WATERMARK_RATIO="$TORCH_FL_MPS_LOW_WATERMARK_RATIO"
           fi
           python .github/scripts/run_integration_tests.py
+
+      - name: Locate the verified T-Head profiler cache
+        id: thead-profiler-cache-ready
+        if: ${{ !cancelled() && steps.thead-profiler-cache.outputs.directory != '' && steps.integration-tests.outcome != 'skipped' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          DIRECTORY: ${{ steps.thead-profiler-cache.outputs.directory }}
+        run: |
+          if [[ -f "$DIRECTORY/publish" ]]; then
+            printf 'path=%s/thead-profiler\n' "$DIRECTORY" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish the T-Head profiler cache
+        if: ${{ !cancelled() && steps.thead-profiler-cache-ready.outputs.path != '' }}
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: ${{ steps.thead-profiler-cache.outputs.artifact }}
+          path: ${{ steps.thead-profiler-cache-ready.outputs.path }}/
+          if-no-files-found: warn
+          compression-level: 0
+          overwrite: ${{ github.run_attempt > 1 }}
+          retention-days: 14
 
       - name: Check Hygon Native Host cache eligibility
         id: hygon-cache-ready

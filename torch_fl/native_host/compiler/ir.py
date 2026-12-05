@@ -713,6 +713,8 @@ def emit(
                 expr = "BroadcastShapes(" + a[0] + ")"
             elif op == "flagos_source_native::is_alias":
                 expr = f"{a[0]}.is_alias_of({a[1]})"
+            elif op == "flagos_source_native::view_dtype":
+                expr = f"{a[0]}.view(static_cast<at::ScalarType>({a[1]}))"
             elif op == "flagos_source_native::dtype_str":
                 expr = "dtype_names.at(" + a[0] + ")"
             elif op == "flagos_source_native::factory_device":

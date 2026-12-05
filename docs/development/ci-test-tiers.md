@@ -98,6 +98,32 @@ manifest order on the installed Native Host wheel. FlagGems sharding can use
 up to eight verified devices. Hygon diagnostics using the ordinary wheel can
 overlap the separate Native Host build with their integration groups.
 
+T-Head checks its device nodes, builds one Native Host wheel and installs it
+before any test group starts. The wheel uses compiled hosts for the configured
+FlagGems routes and preserves the platform's CPU fallback for uncovered
+operations. The eager regression suite explicitly checks strict execution with
+this wheel. A hosted CPU job starts compiling the generated
+CPython sources once a main push or ready PR resolves its revision. It uses
+verified GCC binaries and reconstructed CPython headers. The wheel build can
+restore a matching compiler snapshot from the same PR run or trusted main CI.
+The optional transfer has a two-minute limit, and the wheel builds locally if
+the snapshot is missing or fails verification. Step durations and
+`native-host-cache.json` record transfer, verification and compilation timing.
+
+The startup groups retain the full topology.
+When the PPU runtime confirms separate PCI addresses, one device runs the
+profiler and the remaining devices run the other groups. A main push or ready
+PR starts a hosted job to precompile the profiler matmul variants in parallel
+with the hardware pipeline. The hardware job can restore a ready snapshot from
+the exact PR run or a trusted main push. It checks the compiler and formatter
+SHA-256 digests, its actual target, and the published package versions.
+Serial execution uses the same cache and retains the configured device mask and
+group order. On a cold cache, up to four CPU workers compile the variants before
+the profiler starts. FlagGems performs its normal autotuning inside the contract.
+Successful sessions can publish the compiled kernels and tuning database.
+Retries can reuse that artifact within the same run. A first attempt can
+restore a verified artifact from a main push with the same runtime cohort.
+
 Commands have a 30-minute default deadline, overridable with
 `FLAGCICD_CASE_TIMEOUT`. Timeout and cancellation kill the command's process
 group. A dedicated Linux child subreaper also retains workers that detach and
