@@ -6143,7 +6143,9 @@ REGISTER_IMPL_TO_DISPATCHER(ZerosLikeFn, zeros_like_dispatcher, Backend::kFlagGe
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/Resize.h>
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+#include <ATen/ops/isnan.h>
 #include <ATen/ops/result_type.h>
+#include <ATen/ops/where.h>
 #endif
 #include "../fallback.h"
 namespace at::native::flagos {
@@ -6231,6 +6233,11 @@ at::Tensor & MaximumOutAdapter(const at::Tensor & self, const at::Tensor & other
   const auto left = self.to(device, dtype);
   const auto right = other.to(device, dtype);
   auto result = MaximumOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.maximum", {left, right}); }, static_cast<const at::Tensor&>(left), static_cast<const at::Tensor&>(right));
+  // The published extrema ignore an unpaired NaN.
+  if (c10::isFloatingType(dtype)) {
+    result = at::where(at::isnan(right), right, result);
+    result = at::where(at::isnan(left), left, result);
+  }
   TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
   TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
   at::native::resize_output(out, result.sizes());
@@ -6254,6 +6261,11 @@ at::Tensor & MinimumOutAdapter(const at::Tensor & self, const at::Tensor & other
   const auto left = self.to(device, dtype);
   const auto right = other.to(device, dtype);
   auto result = MinimumOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.minimum", {left, right}); }, static_cast<const at::Tensor&>(left), static_cast<const at::Tensor&>(right));
+  // The published extrema ignore an unpaired NaN.
+  if (c10::isFloatingType(dtype)) {
+    result = at::where(at::isnan(right), right, result);
+    result = at::where(at::isnan(left), left, result);
+  }
   TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
   TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
   at::native::resize_output(out, result.sizes());

@@ -2493,7 +2493,9 @@ def gen_flaggems_out_adapters(funcs):
         "#include <ATen/native/CPUFallback.h>",
         "#include <ATen/native/Resize.h>",
         f"#if {nvidia_native}",
+        "#include <ATen/ops/isnan.h>",
         "#include <ATen/ops/result_type.h>",
+        "#include <ATen/ops/where.h>",
         "#endif",
         '#include "../fallback.h"',
         "namespace at::native::flagos {",
@@ -2566,8 +2568,16 @@ def gen_flaggems_out_adapters(funcs):
                 "  const auto right = other.to(device, dtype);",
             ]
             call = extrema_call
+        lines.append(f"  auto result = {call};")
+        if extrema:
+            lines += [
+                "  // The published extrema ignore an unpaired NaN.",
+                "  if (c10::isFloatingType(dtype)) {",
+                "    result = at::where(at::isnan(right), right, result);",
+                "    result = at::where(at::isnan(left), left, result);",
+                "  }",
+            ]
         lines += [
-            f"  auto result = {call};",
             f'  TORCH_CHECK(result.device() == {out_name}.device(), "out adapter device mismatch");',
             f'  TORCH_CHECK(c10::canCast(result.scalar_type(), {out_name}.scalar_type()), "result type cannot be cast to output type");',
             f"  at::native::resize_output({out_name}, result.sizes());",
