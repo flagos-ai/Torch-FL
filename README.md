@@ -62,7 +62,7 @@ torch-fl provides project-level support for:
 - PyTorch eager tensor operations and device management
 - Autograd and model training
 - `torch.compile` integration
-- Distributed collectives and DDP through `ProcessGroupFlagOS`
+- Distributed collectives, DDP, DTensor (Tensor Parallel / FSDP2) through `ProcessGroupFlagOS`
 - `torch.profiler` integration
 - FlagGems/Triton operator integration
 - [FP8 software scaled GEMM](docs/reference/dtype-support.md#software-low-precision-gemm) using Triton TLE and FlagTree
