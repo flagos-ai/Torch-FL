@@ -125,6 +125,7 @@ def test_native_host_activation_honors_the_wheel_fallback_policy(
     compiled = object()
     hosts = SimpleNamespace(
         manifest={"torch": "2.10.0+cpu", "ops": ["add"]},
+        compatibility_ops={},
         originals={},
         op={"add": compiled}.__getitem__,
     )
