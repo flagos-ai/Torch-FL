@@ -142,16 +142,18 @@ def test_shared_provisioning_reuses_packages_and_preserves_cache_policy(
 
 
 @pytest.mark.parametrize(
-    "stage,header_state,expect_install,expected_status",
+    "stage,native_default,header_state,expect_install,expected_status",
     [
-        ("build", "missing", False, 0),
-        ("integration", "present", False, 0),
-        ("integration", "installed", True, 0),
-        ("integration", "missing", True, 1),
+        ("build", "0", "missing", False, 0),
+        ("build", "1", "installed", True, 0),
+        ("integration", "1", "present", False, 0),
+        ("integration", "1", "installed", True, 0),
+        ("integration", "1", "missing", True, 1),
+        ("integration", "0", "installed", True, 0),
     ],
 )
 def test_cuda_native_host_provisions_matching_cusolver_headers(
-    tmp_path, stage, header_state, expect_install, expected_status
+    tmp_path, stage, native_default, header_state, expect_install, expected_status
 ):
     toolkit = tmp_path / "cuda-13.3"
     (toolkit / "include").mkdir(parents=True)
@@ -191,6 +193,7 @@ apt-get() {
             "CALL_LOG": str(calls),
             "CUDA_HOME": str(cuda_home),
             "CI_STAGE": stage,
+            "FLAGCICD_NATIVE_HOST_DEFAULT": native_default,
             "HEADER_STATE": header_state,
         },
         capture_output=True,

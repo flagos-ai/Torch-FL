@@ -584,6 +584,22 @@ def test_every_platform_covers_the_same_op_set():
     }
 
 
+def test_hygon_reference_routes_are_staged_with_native_hosts():
+    ordinary = g.build_all(CONF_DIR)["hygon"][1]
+    native = g.native_host_routes("hygon", ordinary)
+    for op in (
+        "div.out",
+        "erfc.out",
+        "maximum.out",
+        "minimum.out",
+        "relu",
+        "relu_",
+        "sign.out",
+    ):
+        assert ordinary[op] == "none"
+        assert native[op] == "flaggems"
+
+
 def test_flaggems_cpp_only_appears_where_the_slot_is_compiled_in():
     """`flaggems_cpp` is Backend::kFlagGemsCpp, registered in flaggems_cpp_kernels.cc
     behind `#ifdef FLAGOS_FLAGGEMS_CPP` -- which csrc/CMakeLists.txt defines only
@@ -634,9 +650,9 @@ def test_tileops_set_survived_the_conf_deletion():
 def test_tileops_experiment_confs_are_closed_and_exclude_flaggems():
     """The request-specific confs contain only their stated backend sets."""
     expected = {
-        "ascend": {"tileops": 49, "ascend": 372, "none": 1622},
-        "mthreads": {"tileops": 59, "mthreads": 114, "none": 1870},
-        "metax": {"tileops": 60, "none": 1983},
+        "ascend": {"tileops": 49, "ascend": 383, "none": 1613},
+        "mthreads": {"tileops": 59, "mthreads": 114, "none": 1872},
+        "metax": {"tileops": 60, "none": 1985},
     }
     for platform, counts in expected.items():
         path = CONF_DIR / f"backends_{platform}_tileops.conf"

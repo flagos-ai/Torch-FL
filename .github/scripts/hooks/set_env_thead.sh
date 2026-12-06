@@ -121,7 +121,7 @@ PYCODE
 # /dev/alixpu_ctl (control), /dev/alixpu_ppu0-15 (compute). The CI container
 # mounts all of them via container_options --device=...; probe alixpu_ppu0 as
 # the "devices are visible" canary.
-if [[ ! -c /dev/alixpu_ppu0 ]]; then
+if [[ "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" != 1 && ! -c /dev/alixpu_ppu0 ]]; then
   echo "::error::PPU device node /dev/alixpu_ppu0 is unavailable"
   exit 1
 fi
@@ -224,76 +224,32 @@ export LD_LIBRARY_PATH="$CUDA_HOME/lib64:$PPU_SDK/lib:$PPU_SDK/lib64:$CPU_TORCH_
 "$VENV_PYTHON" "$REPO_ROOT/.github/scripts/seed_runtime.py" --report-environment
 
 cd "$REPO_ROOT"
-if [[ "$CI_STAGE" == "build" || "$CI_STAGE" == "integration" ]]; then
-  # Prebuild so package_data sees libtorch_fl.so
-  # before the common workflow invokes python -m build.
-  build_flagos_inplace
+if [[ "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" != 1 ]]; then
+  if [[ "$CI_STAGE" == build || "$CI_STAGE" == integration ]]; then
+    # Prebuild so package_data sees libtorch_fl.so before wheel creation.
+    build_flagos_inplace
+  fi
+  bash "$REPO_ROOT/.github/scripts/check_thead_runtime.sh" --devices
 fi
 
-if command -v ppu-smi >/dev/null 2>&1; then
-  ppu-smi
-elif command -v nvidia-smi >/dev/null 2>&1; then
-  nvidia-smi
-else
-  echo "::error::Neither ppu-smi nor nvidia-smi is available in the PPU runtime" >&2
-  exit 1
-fi
-
-if [[ -e torch_fl/lib_thead/libtorch_cuda.so ]]; then
-  echo "::error::The ordinary PPU build must not bundle libtorch_cuda.so" >&2
-  exit 1
-fi
-
-# Prove the installed FlagGems stack is importable and wired to PPU, so a broken
-# install fails here instead of turning into a wall of identical failures in the
-# FlagGems runtime step. Import torch_fl first to initialize the PPU runtime,
-# then check the published wheels provisioned for integration tests.
-#
-# The three assertions are the ones that actually went wrong while bringing this
-# up: the installed `triton` must be FlagTree's (its registry exposes the `ppu`
-# backend, the vendor build exposes ['amd', 'nvidia']), flag_gems must have picked
-# the `thead` vendor from PPU_SDK rather than falling back to nvidia, and it must
-# resolve to the venv rather than the image's editable-install path.
-if [[ "$CI_STAGE" == "integration" ]]; then
-  python - <<'PY'
-import hashlib
-import importlib.util
-import os
+python - <<'PY'
 from pathlib import Path
 import sys
+import torch
 
-lib = Path(importlib.util.find_spec("torch").submodule_search_locations[0]) / "lib"
-before = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-          for path in lib.iterdir() if path.is_file()}
-import torch_fl  # noqa: F401  -- register the PPU backend before FlagGems
-import flag_gems
-import triton
-import triton.backends
-
-venv = sys.prefix
-assert str(Path(triton.__file__).resolve()).startswith(venv), triton.__file__
-assert "ppu" in triton.backends.backends, list(triton.backends.backends)
-assert str(Path(flag_gems.__file__).resolve()).startswith(venv), flag_gems.__file__
-
-vendor = flag_gems.runtime.backend.device_finder.DeviceDetector()._get_vendor_from_env()
-assert vendor == "thead", f"flag_gems selected vendor {vendor!r}; PPU_SDK={os.environ.get('PPU_SDK')!r}"
-
-after = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-         for path in lib.iterdir() if path.is_file()}
-assert after == before, "PPU import changed the installed torch/lib"
-
-import torch_fl._env as _env
-
-kernels = _env.build_kernels()
-conf = torch_fl.backend_config_path()
-assert "boxing" not in kernels, kernels
-assert conf.endswith("backends_thead.conf"), conf
-assert "flaggems" in kernels, kernels
-print(f"triton (FlagTree): {triton.__version__} -> {triton.__file__}")
-print(f"triton backends: {sorted(triton.backends.backends)}")
-print(f"flag_gems: {flag_gems.__version__} -> {flag_gems.__file__}")
-print(f"flag_gems vendor: {vendor}")
+torch_path = Path(torch.__file__).resolve()
+assert sys.executable.startswith("/"), sys.executable
+assert torch.__version__.split("+", 1)[0] == "2.10.0", torch.__version__
+assert torch.version.cuda is None, torch.version.cuda
+assert "/opt/conda/" not in str(torch_path), torch_path
+assert not Path("torch_fl/lib_thead/libtorch_cuda.so").exists()
+print(f"Isolated Python: {sys.executable}")
+print(f"CPU PyTorch: {torch.__version__}")
+print(f"CPU torch path: {torch_path}")
 PY
+
+if [[ "$CI_STAGE" == integration && "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" != 1 ]]; then
+  bash "$REPO_ROOT/.github/scripts/check_thead_runtime.sh" --inplace
 fi
 
 if [[ -n "${GITHUB_PATH:-}" ]]; then

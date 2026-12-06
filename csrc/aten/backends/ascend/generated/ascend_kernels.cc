@@ -10,9 +10,14 @@
 #include "../../../generated/ops.h"
 #include <ATen/core/Tensor.h>
 #include <ATen/ATen.h>
+#include <ATen/MemoryOverlap.h>
 #include <array>
 #include <ATen/WrapDimUtils.h>
+#include <ATen/native/CPUFallback.h>
+#include <ATen/native/LinearAlgebraUtils.h>
 #include <ATen/native/ReduceOpsUtils.h>
+#include <ATen/native/Resize.h>
+#include <ATen/native/ScatterGatherChecks.h>
 #include <ATen/ops/_conj_native.h>
 #include <ATen/ops/_neg_view_native.h>
 #include <ATen/ops/diagonal_native.h>
@@ -63,10 +68,13 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <vector>
 #include "../op_preparation.h"
 #include "../op_api_common.h"
 #include "../dtype_support.h"
+#include "../../../device_equal.h"
+#include "../../../fallback.h"
 #include "../../../foreach_utils.h"
 #include "runtime/generator.h"
 
@@ -104,6 +112,15 @@ static at::Tensor PackComplex(const at::Tensor& real, const at::Tensor& imag) {
   parts.select(-1, 0).copy_(real.expand(shape));
   parts.select(-1, 1).copy_(imag.expand(shape));
   return output;
+}
+
+static at::Tensor PhysicalConj(const at::Tensor& tensor) {
+  // The ACLNN real negation used for the imaginary component has a rank limit.
+  const bool flatten = tensor.dim() > 8;
+  auto input = flatten ? tensor.reshape({-1}) : tensor;
+  auto [real, imag] = ComplexParts(input);
+  auto output = PackComplex(real, -imag);
+  return flatten ? output.reshape(tensor.sizes()) : output;
 }
 
 static at::Tensor ComplexMagnitude(const at::Tensor& real, const at::Tensor& imag) {
@@ -279,6 +296,119 @@ static at::Tensor MatrixExp(const at::Tensor& input) {
   }
   return at::stack(outputs).reshape(input.sizes()).to(original_dtype);
 }
+
+static at::Tensor PivotSwap(const at::Tensor& rows, const at::Tensor& pivot,
+                            int64_t column) {
+  const auto pivot_row = pivot.unsqueeze(1);
+  return at::where(rows.eq(column), pivot_row,
+                   at::where(rows.eq(pivot_row), column, rows));
+}
+
+static at::Tensor GatherMatrix(const at::Tensor& matrix, int64_t dim,
+                               const at::Tensor& order) {
+  const auto indices = order.unsqueeze(dim == 1 ? 2 : 1).expand(matrix.sizes());
+  if (!matrix.is_complex()) return at::gather(matrix, dim, indices);
+  const auto components = at::view_as_real(matrix.resolve_conj().resolve_neg());
+  return at::view_as_complex(at::gather(
+      components, dim, indices.unsqueeze(-1).expand(components.sizes())));
+}
+
+static at::Tensor PivotIndex(const at::Tensor& magnitude) {
+  if (magnitude.scalar_type() != at::kDouble) return magnitude.argmax(1);
+  // Keep the FP64 comparison in its original dtype. The index reduction only
+  // needs the first matching position and can use a float mask.
+  const auto peak = at::amax(magnitude, {1}, true);
+  const auto matches = at::where(peak.ne(peak), magnitude.ne(magnitude), magnitude.eq(peak));
+  return matches.to(at::kFloat).argmax(1);
+}
+
+static at::Tensor NonzeroDiagonal(const at::Tensor& diagonal, const at::Tensor& zero) {
+  if (!diagonal.is_complex()) return at::where(zero, 1, diagonal);
+  const auto components = at::view_as_real(diagonal);
+  return at::complex(at::where(zero, 1, components.select(-1, 0)), components.select(-1, 1));
+}
+
+static std::tuple<at::Tensor, at::Tensor, at::Tensor> PivotedLU(const at::Tensor& matrix) {
+  const int64_t n = matrix.size(-1);
+  const auto pivot_shape = matrix.sizes().slice(0, matrix.dim() - 1);
+  const auto batch_shape = matrix.sizes().slice(0, matrix.dim() - 2);
+  auto pivots = at::empty(pivot_shape, matrix.options().dtype(at::kInt));
+  auto info = at::zeros(batch_shape, pivots.options());
+  if (!matrix.numel()) return {matrix.clone(), pivots, info};
+
+  auto lu = matrix.reshape({-1, n, n}).clone(at::MemoryFormat::Contiguous);
+  auto flat_pivots = pivots.reshape({-1, n});
+  auto flat_info = info.reshape({-1});
+  const auto rows = at::arange(n, flat_pivots.options().dtype(at::kLong));
+  for (int64_t column = 0; column < n; ++column) {
+    const auto tail = lu.select(2, column).slice(1, column);
+    at::Tensor score;
+    if (tail.is_complex()) {
+      // LAPACK complex pivoting uses |real| + |imag|.
+      const auto components = at::view_as_real(tail);
+      score = components.select(-1, 0).abs() + components.select(-1, 1).abs();
+    } else {
+      score = tail.abs();
+    }
+    const auto index = PivotIndex(score);
+    const auto row = index + column;
+    flat_pivots.select(1, column).copy_(row + 1);
+    lu = GatherMatrix(lu, 1, PivotSwap(rows, row, column));
+
+    const auto zero = score.gather(1, index.unsqueeze(1)).squeeze(1).eq(0);
+    flat_info.copy_(at::where(zero & flat_info.eq(0), column + 1, flat_info));
+    if (column + 1 == n) break;
+
+    const auto diagonal = lu.select(1, column).select(1, column);
+    auto entries = lu.select(2, column).slice(1, column + 1);
+    const auto multipliers = entries / NonzeroDiagonal(diagonal, zero).unsqueeze(1);
+    entries.copy_(multipliers);
+    const auto pivot_tail = lu.narrow(1, column, 1).slice(2, column + 1);
+    auto trailing = lu.slice(1, column + 1).slice(2, column + 1);
+    trailing.copy_(trailing - multipliers.unsqueeze(2) * pivot_tail);
+  }
+  return {lu.reshape(matrix.sizes()), pivots, info};
+}
+
+static at::Tensor SolvePivotedLU(const at::Tensor& lu, const at::Tensor& pivots,
+                                  const at::Tensor& rhs, bool left, bool adjoint) {
+  at::native::checkInputsSolver(lu, rhs, left, "linalg.lu_solve");
+  at::native::checkFloatingOrComplex(lu, "linalg.lu_solve", false);
+  TORCH_CHECK(lu.scalar_type() == rhs.scalar_type(), "linalg.lu_solve: dtypes must match");
+  TORCH_CHECK(lu.device() == rhs.device() && lu.device() == pivots.device(),
+              "linalg.lu_solve: devices must match");
+  const int64_t n = lu.size(-1);
+  TORCH_CHECK(pivots.scalar_type() == at::kInt &&
+                  pivots.sizes().equals(lu.sizes().slice(0, lu.dim() - 1)),
+              "linalg.lu_solve: expected int32 pivots with shape LU.shape[:-1]");
+  const auto b = adjoint ? rhs.mH() : rhs;
+  const bool solve_left = left != adjoint;
+  auto [shape, lu_shape] = at::native::_linalg_broadcast_batch_dims(b, lu);
+  auto result = b.expand(shape);
+  if (!result.numel()) {
+    auto empty = at::empty(shape, b.options());
+    return adjoint ? empty.mH() : empty;
+  }
+  result = result.reshape({-1, b.size(-2), b.size(-1)});
+  auto pivot_shape = lu_shape;
+  pivot_shape.pop_back();
+  const auto flat_lu = lu.expand(lu_shape).reshape({-1, n, n});
+  const auto flat_pivots = pivots.expand(pivot_shape).reshape({-1, n}).to(at::kLong) - 1;
+  const auto rows = at::arange(n, flat_pivots.options());
+  auto order = rows.expand(flat_pivots.sizes());
+  // Right solves apply the inverse row permutation to their output columns.
+  for (int64_t step = 0; step < n; ++step) {
+    const int64_t column = solve_left ? step : n - 1 - step;
+    order = order.gather(1, PivotSwap(rows, flat_pivots.select(1, column), column));
+  }
+  if (solve_left) result = GatherMatrix(result, 1, order);
+  result = at::linalg_solve_triangular(flat_lu, result, !solve_left, solve_left, solve_left);
+  result = at::linalg_solve_triangular(flat_lu, result, solve_left, solve_left, !solve_left);
+  if (!solve_left) result = GatherMatrix(result, 2, order);
+  result = result.reshape(shape);
+  return adjoint ? result.mH() : result;
+}
+
 } // namespace ascend
 
 
@@ -347,8 +477,7 @@ at::Tensor PrivConjPhysicalKernelAscend(const at::Tensor& self) {
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   if (!self.is_complex()) return self.clone();
-  auto [real, imag] = ascend::ComplexParts(self);
-  return ascend::PackComplex(real, -imag);
+  return ascend::PhysicalConj(self);
 }
 REGISTER_IMPL_TO_DISPATCHER(PrivConjPhysicalFn, priv_conj_physical_dispatcher, Backend::kAscend, PrivConjPhysicalKernelAscend)
 
@@ -358,8 +487,7 @@ at::Tensor& PrivConjPhysicalOutKernelAscend(const at::Tensor& self, at::Tensor& 
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   if (!self.is_complex()) { out.copy_(self); return out; }
-  auto [real, imag] = ascend::ComplexParts(self);
-  out.copy_(ascend::PackComplex(real, -imag));
+  out.copy_(ascend::PhysicalConj(self));
   return out;
 }
 REGISTER_IMPL_TO_DISPATCHER(PrivConjPhysicalOutFn, priv_conj_physical_out_dispatcher, Backend::kAscend, PrivConjPhysicalOutKernelAscend)
@@ -370,8 +498,7 @@ at::Tensor& ConjPhysicalOutKernelAscend(const at::Tensor& self, at::Tensor& out)
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   if (!self.is_complex()) { out.copy_(self); return out; }
-  auto [real, imag] = ascend::ComplexParts(self);
-  out.copy_(ascend::PackComplex(real, -imag));
+  out.copy_(ascend::PhysicalConj(self));
   return out;
 }
 REGISTER_IMPL_TO_DISPATCHER(ConjPhysicalOutFn, conj_physical_out_dispatcher, Backend::kAscend, ConjPhysicalOutKernelAscend)
@@ -382,8 +509,7 @@ at::Tensor& PrivConjCopyOutKernelAscend(const at::Tensor& self, at::Tensor& out)
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   if (!self.is_complex()) { out.copy_(self); return out; }
-  auto [real, imag] = ascend::ComplexParts(self);
-  out.copy_(ascend::PackComplex(real, -imag));
+  out.copy_(ascend::PhysicalConj(self));
   return out;
 }
 REGISTER_IMPL_TO_DISPATCHER(PrivConjCopyOutFn, priv_conj_copy_out_dispatcher, Backend::kAscend, PrivConjCopyOutKernelAscend)
@@ -844,6 +970,70 @@ at::Tensor& LinalgSolveTriangularOutKernelAscend(const at::Tensor& self, const a
   return out;
 }
 REGISTER_IMPL_TO_DISPATCHER(LinalgSolveTriangularOutFn, linalg_solve_triangular_out_dispatcher, Backend::kAscend, LinalgSolveTriangularOutKernelAscend)
+
+std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> PrivLinalgSolveExResultKernelAscend(
+    const at::Tensor& A, const at::Tensor& B, bool left, bool check_errors,
+    at::Tensor& result, at::Tensor& lu, at::Tensor& pivots, at::Tensor& info) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(A));
+  at::native::squareCheckInputs(A, "linalg.solve");
+  at::native::checkFloatingOrComplex(A, "linalg.solve", false);
+  TORCH_CHECK(A.device() == B.device() && result.device() == A.device() &&
+                  lu.device() == A.device() && pivots.device() == A.device() && info.device() == A.device(),
+              "linalg.solve: devices must match");
+  TORCH_CHECK(A.scalar_type() == B.scalar_type() && result.scalar_type() == A.scalar_type() &&
+                  lu.scalar_type() == A.scalar_type() && pivots.scalar_type() == at::kInt &&
+                  info.scalar_type() == at::kInt,
+              "linalg.solve: expected matching dtypes and int32 pivots and info");
+  const bool vector = at::native::linalg_solve_is_vector_rhs(A, B);
+  TORCH_CHECK(left || !vector, "linalg.solve: vector broadcasting requires left=True");
+  const auto rhs = vector ? B.unsqueeze(-1) : B;
+  at::native::checkInputsSolver(A, rhs, left, "linalg.solve");
+  // Autograd consumes the same factors as ATen, including its transposed
+  // factorization convention for contiguous real matrices.
+  const bool use_transpose = A.is_contiguous() && !A.is_complex();
+  auto [factors, row_pivots, status] = ascend::PivotedLU(use_transpose ? A.mT() : A);
+  if (check_errors) at::_linalg_check_errors(status, "torch.linalg.solve_ex", A.dim() == 2);
+  auto solved = ascend::SolvePivotedLU(factors, row_pivots, rhs, left, use_transpose);
+  if (vector) solved = solved.squeeze(-1);
+  at::native::resize_output(result, solved.sizes());
+  at::native::resize_output(lu, factors.sizes());
+  at::native::resize_output(pivots, row_pivots.sizes());
+  at::native::resize_output(info, status.sizes());
+  result.copy_(solved);
+  lu.copy_(factors);
+  pivots.copy_(row_pivots);
+  info.copy_(status);
+  return std::tie(result, lu, pivots, info);
+}
+REGISTER_IMPL_TO_DISPATCHER(PrivLinalgSolveExResultFn, priv_linalg_solve_ex_result_dispatcher, Backend::kAscend, PrivLinalgSolveExResultKernelAscend)
+
+at::Tensor LinalgLuSolveKernelAscend(const at::Tensor& lu, const at::Tensor& pivots,
+    const at::Tensor& B, bool left, bool adjoint) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(lu));
+  return ascend::SolvePivotedLU(lu, pivots, B, left, adjoint);
+}
+REGISTER_IMPL_TO_DISPATCHER(LinalgLuSolveFn, linalg_lu_solve_dispatcher, Backend::kAscend, LinalgLuSolveKernelAscend)
+
+at::Tensor& LinalgLuSolveOutKernelAscend(const at::Tensor& lu, const at::Tensor& pivots,
+    const at::Tensor& B, bool left, bool adjoint, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(lu));
+  TORCH_CHECK(out.device() == B.device() && out.scalar_type() == B.scalar_type(),
+              "linalg.lu_solve: out dtype and device must match B");
+  auto result = ascend::SolvePivotedLU(lu, pivots, B, left, adjoint);
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(LinalgLuSolveOutFn, linalg_lu_solve_out_dispatcher, Backend::kAscend, LinalgLuSolveOutKernelAscend)
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> PrivLinalgSvdKernelAscend(
     const at::Tensor& A, bool full_matrices, bool compute_uv,
@@ -2797,6 +2987,17 @@ at::Tensor EqTensorKernelAscend(const at::Tensor& self, const at::Tensor& other)
 
 REGISTER_IMPL_TO_DISPATCHER(EqTensorFn, eq_tensor_dispatcher, Backend::kAscend, EqTensorKernelAscend)
 
+bool EqualKernelAscend(const at::Tensor& self, const at::Tensor& other) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  if (GetBackendForOp("equal") == Backend::kNone) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::equal>::call(self, other);
+  }
+  return DeviceTensorEqual(self, other);
+}
+
 at::Tensor NeTensorKernelAscend(const at::Tensor& self, const at::Tensor& other) {
   // Issue #326: make the primary tensor's device current, so the
   // workspace, launch stream and executor cache below all agree on it.
@@ -3364,6 +3565,43 @@ at::Tensor AnyDimKernelAscend(const at::Tensor& self, int64_t dim, bool keepdim)
 
 REGISTER_IMPL_TO_DISPATCHER(AnyDimFn, any_dim_dispatcher, Backend::kAscend, AnyDimKernelAscend)
 
+at::Tensor& AllOutKernelAscend(const at::Tensor& self, int64_t dim, bool keepdim, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  namespace ascend = at::native::flagos::ascend;
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  TORCH_CHECK((out.scalar_type() == at::kBool || out.scalar_type() == at::kByte) &&
+                  out.device() == self.device(),
+              "all.out expects a bool or byte output on the input device");
+  auto shape = self.sizes().vec();
+  if (!shape.empty()) {
+    if (keepdim) shape[axis] = 1;
+    else shape.erase(shape.begin() + axis);
+  }
+  auto input = self.to(at::kBool);
+  if (input.is_alias_of(out)) input = input.clone();
+  at::native::resize_output(out, shape);
+  at::assert_no_internal_overlap(out);
+  if (!out.numel()) return out;
+  if (!input.numel()) return out.fill_(true);
+  if (!input.dim()) {
+    out.copy_(input);
+    return out;
+  }
+  auto result = out.scalar_type() == at::kBool
+      ? out : at::empty(shape, out.options().dtype(at::kBool));
+  ascend::AclTensorWrapper acl_in(input), acl_out(result);
+  const std::vector<int64_t> axes{axis};
+  ascend::AclIntArrayWrapper acl_axes(axes);
+  EXEC_ASCEND_CMD(aclnnAll, acl_in.get(), acl_axes.get(), keepdim, acl_out.acl_tensor);
+  if (!result.is_same(out)) out.copy_(result);
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(AllOutFn, all_out_dispatcher, Backend::kAscend, AllOutKernelAscend)
+
 at::Tensor CumsumKernelAscend(const at::Tensor& self, int64_t dim, ::std::optional<at::ScalarType> dtype) {
   // Issue #326: make the primary tensor's device current, so the
   // workspace, launch stream and executor cache below all agree on it.
@@ -3439,6 +3677,31 @@ at::Tensor IsinfKernelAscend(const at::Tensor& self) {
 }
 
 REGISTER_IMPL_TO_DISPATCHER(IsinfFn, isinf_dispatcher, Backend::kAscend, IsinfKernelAscend)
+
+at::Tensor& IsneginfOutKernelAscend(const at::Tensor& self, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  namespace ascend = at::native::flagos::ascend;
+  TORCH_CHECK(!self.is_complex(), "isneginf does not support complex input");
+  TORCH_CHECK(out.scalar_type() == at::kBool && out.device() == self.device(),
+              "isneginf.out expects a bool output on the input device");
+  at::native::resize_output(out, self.sizes());
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  if (!out.numel()) return out;
+  if (!self.is_floating_point()) return out.zero_();
+  if (self.scalar_type() == at::kDouble) {
+    out.copy_(at::eq(self, -std::numeric_limits<double>::infinity()));
+    return out;
+  }
+  ascend::AclTensorWrapper acl_self(self), acl_out(out);
+  EXEC_ASCEND_CMD(aclnnIsNegInf, acl_self.get(), acl_out.acl_tensor);
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(IsneginfOutFn, isneginf_out_dispatcher, Backend::kAscend, IsneginfOutKernelAscend)
 
 at::Tensor LeakyReluKernelAscend(const at::Tensor& self, const at::Scalar& s) {
   // Issue #326: make the primary tensor's device current, so the
@@ -4225,7 +4488,12 @@ REGISTER_IMPL_TO_DISPATCHER(PowScalarFn, pow_scalar_dispatcher, Backend::kAscend
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   namespace ascend = at::native::flagos::ascend;
-  int64_t d = dim < 0 ? dim + self.dim() : dim;
+  const auto d = c10::maybe_wrap_dim(dim, self.dim());
+  const auto index_options = self.options().dtype(at::kLong);
+  if (!self.dim()) {
+    return std::make_tuple(self.clone(), at::zeros({}, index_options));
+  }
+  at::native::zero_numel_check_dims(self, d, "max()");
   auto out_shape = self.sizes().vec();
   if (keepdim) out_shape[d] = 1;
   else out_shape.erase(out_shape.begin() + d);
@@ -4233,13 +4501,14 @@ REGISTER_IMPL_TO_DISPATCHER(PowScalarFn, pow_scalar_dispatcher, Backend::kAscend
   auto values = ascend::OpPreparation::apply_tensor_without_format(
       out_shape, self.options());
   auto indices = ascend::OpPreparation::apply_tensor_without_format(
-      out_shape, self.options().dtype(at::kLong));
+      out_shape, index_options);
 
-  ascend::AclTensorWrapper acl_self(self);
-  ascend::AclTensorWrapper acl_values(values);
-  ascend::AclTensorWrapper acl_indices(indices);
-
-  EXEC_ASCEND_CMD(aclnnMaxDim, acl_self.get(), d, keepdim, acl_values.get(), acl_indices.get());
+  if (values.numel()) {
+    ascend::AclTensorWrapper acl_self(self);
+    ascend::AclTensorWrapper acl_values(values);
+    ascend::AclTensorWrapper acl_indices(indices);
+    EXEC_ASCEND_CMD(aclnnMaxDim, acl_self.get(), d, keepdim, acl_values.get(), acl_indices.get());
+  }
   return std::make_tuple(values, indices);
 }
 
@@ -4251,7 +4520,12 @@ REGISTER_IMPL_TO_DISPATCHER(MaxDimFn, max_dim_dispatcher, Backend::kAscend, MaxD
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   namespace ascend = at::native::flagos::ascend;
-  int64_t d = dim < 0 ? dim + self.dim() : dim;
+  const auto d = c10::maybe_wrap_dim(dim, self.dim());
+  const auto index_options = self.options().dtype(at::kLong);
+  if (!self.dim()) {
+    return std::make_tuple(self.clone(), at::zeros({}, index_options));
+  }
+  at::native::zero_numel_check_dims(self, d, "min()");
   auto out_shape = self.sizes().vec();
   if (keepdim) out_shape[d] = 1;
   else out_shape.erase(out_shape.begin() + d);
@@ -4259,13 +4533,14 @@ REGISTER_IMPL_TO_DISPATCHER(MaxDimFn, max_dim_dispatcher, Backend::kAscend, MaxD
   auto values = ascend::OpPreparation::apply_tensor_without_format(
       out_shape, self.options());
   auto indices = ascend::OpPreparation::apply_tensor_without_format(
-      out_shape, self.options().dtype(at::kLong));
+      out_shape, index_options);
 
-  ascend::AclTensorWrapper acl_self(self);
-  ascend::AclTensorWrapper acl_values(values);
-  ascend::AclTensorWrapper acl_indices(indices);
-
-  EXEC_ASCEND_CMD(aclnnMinDim, acl_self.get(), d, keepdim, acl_values.get(), acl_indices.get());
+  if (values.numel()) {
+    ascend::AclTensorWrapper acl_self(self);
+    ascend::AclTensorWrapper acl_values(values);
+    ascend::AclTensorWrapper acl_indices(indices);
+    EXEC_ASCEND_CMD(aclnnMinDim, acl_self.get(), d, keepdim, acl_values.get(), acl_indices.get());
+  }
   return std::make_tuple(values, indices);
 }
 
@@ -5630,6 +5905,146 @@ at::Tensor IndexSelectKernelAscend(const at::Tensor& self, int64_t dim, const at
 }
 
 REGISTER_IMPL_TO_DISPATCHER(IndexSelectFn, index_select_dispatcher, Backend::kAscend, IndexSelectKernelAscend)
+
+at::Tensor& IndexCopyOutKernelAscend(const at::Tensor& self, int64_t dim, const at::Tensor& index,
+                        const at::Tensor& source, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  namespace ascend = at::native::flagos::ascend;
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  TORCH_CHECK_INDEX(index.dim() <= 1, "index_copy expects a scalar or vector index");
+  TORCH_CHECK(index.scalar_type() == at::kLong, "index_copy expects an int64 index");
+  TORCH_CHECK(self.device() == index.device() && self.device() == source.device() &&
+                  self.device() == out.device(),
+              "index_copy expects all tensors on the same device");
+  TORCH_CHECK(self.scalar_type() == source.scalar_type() &&
+                  self.scalar_type() == out.scalar_type(),
+              "index_copy expects matching input, source and output dtypes");
+
+  const auto input = self.dim() ? self : self.unsqueeze(0);
+  const auto updates = source.dim() ? source : source.unsqueeze(0);
+  TORCH_CHECK_INDEX(input.dim() == updates.dim(), "index_copy expects matching ranks");
+  auto selected_sizes = input.sizes().vec();
+  selected_sizes[axis] = index.numel();
+  TORCH_CHECK_INDEX(updates.sizes().equals(selected_sizes), "index_copy source has shape ",
+                    updates.sizes(), " but the indexed slices have shape ",
+                    at::IntArrayRef(selected_sizes));
+
+  at::native::resize_output(out, self.sizes());
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_overlap(out, index);
+  at::assert_no_overlap(out, source);
+  auto result = out.is_contiguous() ? out : at::empty(self.sizes(), self.options());
+  if (!result.is_same(self)) result.copy_(self);
+  if (index.numel() && result.numel()) {
+    const auto indices = (index.dim() ? index : index.unsqueeze(0)).contiguous();
+    const auto destination = result.dim() ? result : result.unsqueeze(0);
+    ascend::AclTensorWrapper acl_dst(destination), acl_index(indices), acl_updates(updates);
+    EXEC_ASCEND_CMD(aclnnInplaceIndexCopy, acl_dst.acl_tensor, axis, acl_index.get(), acl_updates.get());
+  }
+  if (!result.is_same(out)) out.copy_(result);
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(IndexCopyOutFn, index_copy_out_dispatcher, Backend::kAscend, IndexCopyOutKernelAscend)
+
+at::Tensor& ScatterAddOutKernelAscend(const at::Tensor& self, int64_t dim, const at::Tensor& index,
+                        const at::Tensor& src, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  namespace ascend = at::native::flagos::ascend;
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  TORCH_CHECK(self.device() == index.device() && self.device() == src.device() &&
+                  self.device() == out.device(),
+              "scatter_add expects all tensors on the same device");
+  TORCH_CHECK(self.scalar_type() == out.scalar_type(), "scatter_add output dtype must match self");
+  at::native::scatter_gather_dtype_check("scatter_add", self, index, src);
+  at::native::scatter_shape_check(self, axis, index, src);
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_overlap(out, index);
+  at::assert_no_overlap(out, src);
+  at::native::resize_output(out, self.sizes());
+  if (!index.numel()) {
+    if (!out.is_same(self)) out.copy_(self);
+    return out;
+  }
+
+  const auto input = self.dim() ? self : self.unsqueeze(0);
+  const auto indices = (index.dim() ? index : index.unsqueeze(0)).contiguous();
+  const auto values = src.dim() ? src : src.unsqueeze(0);
+  const auto updates = values.as_strided(indices.sizes(), values.strides());
+  auto result = out.is_contiguous() && !out.is_alias_of(self)
+      ? out : at::empty(self.sizes(), self.options());
+  const auto destination = result.dim() ? result : result.unsqueeze(0);
+  ascend::AclTensorWrapper acl_self(input), acl_index(indices), acl_updates(updates),
+      acl_dst(destination);
+  constexpr int64_t add = 1;
+  EXEC_ASCEND_CMD(aclnnScatter, acl_self.get(), axis, acl_index.get(), acl_updates.get(),
+                  add, acl_dst.acl_tensor);
+  if (!result.is_same(out)) out.copy_(result);
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(ScatterAddOutFn, scatter_add_out_dispatcher, Backend::kAscend, ScatterAddOutKernelAscend)
+
+at::Tensor NonzeroKernelAscend(const at::Tensor& self) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  namespace ascend = at::native::flagos::ascend;
+  const auto dims = self.dim();
+  const auto options = self.options().dtype(at::kLong);
+  if (!dims) return at::empty({at::is_nonzero(self) ? 1 : 0, 0}, options);
+  if (!self.numel()) return at::empty({0, dims}, options);
+
+  // ACLNN Nonzero supports at most eight dimensions. Use linear indices for
+  // higher ranks, then recover the coordinates in logical row-major order.
+  constexpr int64_t max_acl_rank = 8;
+  const bool flatten = dims > max_acl_rank;
+  auto input = flatten ? self.reshape({-1}) : self;
+  if (input.is_complex()) {
+    const auto components = at::view_as_real(input.is_conj() ? input.conj() : input);
+    input = at::logical_or(at::ne(components.select(-1, 0), 0),
+                           at::ne(components.select(-1, 1), 0));
+  } else if (input.scalar_type() == at::kBFloat16) {
+    input = input.to(at::kFloat);
+  }
+  const auto acl_dims = input.dim();
+  auto out = at::empty({self.numel(), acl_dims}, options);
+  ascend::AclTensorWrapper acl_self(input), acl_out(out);
+  EXEC_ASCEND_CMD(aclnnNonzero, acl_self.get(), acl_out.acl_tensor);
+  auto status = aclrtSynchronizeStream(ascend::GetCurrentAclStream());
+  TORCH_CHECK(status == ACL_SUCCESS, "nonzero: stream synchronization failed (", status, ")");
+  int64_t* shape = nullptr;
+  uint64_t rank = 0;
+  status = aclGetViewShape(acl_out.get(), &shape, &rank);
+  const std::unique_ptr<int64_t[]> sizes(shape);
+  TORCH_CHECK(status == ACL_SUCCESS && sizes && rank == 2 && sizes[1] == acl_dims &&
+                  sizes[0] >= 0 && sizes[0] <= self.numel(),
+              "nonzero: invalid ACLNN output shape (status ", status, ")");
+  out = out.narrow(0, 0, sizes[0]);
+  if (!flatten) return out;
+  if (!out.size(0)) return at::empty({0, dims}, options);
+
+  auto indices = out.squeeze(1);
+  std::vector<at::Tensor> coordinates(dims);
+  for (int64_t dim = dims - 1; dim > 0; --dim) {
+    const auto size = self.size(dim);
+    coordinates[dim] = indices.remainder(size);
+    indices.floor_divide_(size);
+  }
+  coordinates[0] = indices;
+  return at::stack(coordinates, 1);
+}
+
+REGISTER_IMPL_TO_DISPATCHER(NonzeroFn, nonzero_dispatcher, Backend::kAscend, NonzeroKernelAscend)
 
 at::Tensor& ZeroInplaceKernelAscend(at::Tensor& self) {
   // Issue #326: make the primary tensor's device current, so the
@@ -8205,6 +8620,34 @@ at::Tensor WhereSelfKernelAscend(const at::Tensor& condition, const at::Tensor& 
 
 REGISTER_IMPL_TO_DISPATCHER(WhereSelfFn, where_self_dispatcher, Backend::kAscend, WhereSelfKernelAscend)
 
+at::Tensor& WhereSelfOutKernelAscend(const at::Tensor& condition, const at::Tensor& self,
+                        const at::Tensor& other, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  const auto dtype = at::result_type(self, other);
+  TORCH_CHECK(out.scalar_type() == dtype, "where.out output must have the promoted dtype");
+  TORCH_CHECK(condition.scalar_type() == at::kBool || condition.scalar_type() == at::kByte,
+              "where expects a bool condition");
+  const auto on_output_device = [&](const at::Tensor& tensor, at::ScalarType type) {
+    TORCH_CHECK(tensor.device() == out.device() || (tensor.device().is_cpu() && !tensor.dim()),
+                "where.out inputs and output must be on the same device");
+    return tensor.to(out.device(), type);
+  };
+  at::assert_no_partial_overlap(out, condition);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  const auto result = at::where(on_output_device(condition, at::kBool),
+                                on_output_device(self, dtype), on_output_device(other, dtype));
+  at::native::resize_output(out, result.sizes());
+  at::assert_no_internal_overlap(out);
+  out.copy_(result);
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(WhereSelfOutFn, where_self_out_dispatcher, Backend::kAscend, WhereSelfOutKernelAscend)
+
 at::Tensor PrivSoftmaxKernelAscend(const at::Tensor& self, int64_t dim, bool half_to_float) {
   // Issue #326: make the primary tensor's device current, so the
   // workspace, launch stream and executor cache below all agree on it.
@@ -8765,5 +9208,40 @@ void PrivAmpForeachNonFiniteCheckAndUnscaleOutKernelAscend(at::TensorList self, 
 }
 
 REGISTER_IMPL_TO_DISPATCHER(PrivAmpForeachNonFiniteCheckAndUnscaleOutFn, priv_amp_foreach_non_finite_check_and_unscale_out_dispatcher, Backend::kAscend, PrivAmpForeachNonFiniteCheckAndUnscaleOutKernelAscend)
+
+at::Tensor& PrivAmpUpdateScaleInplaceKernelAscend(at::Tensor& self, at::Tensor& growth_tracker,
+    const at::Tensor& found_inf, double growth_factor, double backoff_factor,
+    int64_t growth_interval) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  if (GetBackendForOp("_amp_update_scale_") == Backend::kNone) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::_amp_update_scale_>::call(
+        self, growth_tracker, found_inf, growth_factor, backoff_factor, growth_interval);
+  }
+  TORCH_CHECK(self.device() == growth_tracker.device() && self.device() == found_inf.device(),
+              "_amp_update_scale_: tensors must be on the same device");
+  TORCH_CHECK(self.numel() == 1 && growth_tracker.numel() == 1 && found_inf.numel() == 1,
+              "_amp_update_scale_: tensors must each have one element");
+  TORCH_CHECK(self.scalar_type() == at::kFloat && found_inf.scalar_type() == at::kFloat &&
+                  growth_tracker.scalar_type() == at::kInt,
+              "_amp_update_scale_: scale and found_inf must be float and growth_tracker int");
+
+  auto scale = self.reshape({});
+  auto tracker = growth_tracker.reshape({});
+  const auto overflow = found_inf.reshape({}).ne(0);
+  const auto count = tracker + 1;
+  const auto grow = count.eq(growth_interval);
+  // Match ATen's double factor multiplication and float overflow check.
+  const auto wide_scale = scale.to(at::kDouble);
+  const auto candidate = (wide_scale * growth_factor).to(at::kFloat);
+  const auto backed_off = (wide_scale * backoff_factor).to(at::kFloat);
+  const auto updated = at::where(grow & candidate.isfinite(), candidate, scale);
+  const auto updated_tracker = at::where(overflow | grow, at::zeros_like(count), count);
+  scale.copy_(at::where(overflow, backed_off, updated));
+  tracker.copy_(updated_tracker);
+  return self;
+}
 
 } // namespace at::native::flagos

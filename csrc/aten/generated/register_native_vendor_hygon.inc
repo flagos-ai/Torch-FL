@@ -7,7 +7,8 @@
   m.impl("_foreach_lerp_.Scalar", at::native::flagos::NativeVendorFallback_4);
   m.impl("_foreach_mul_.Scalar", at::native::flagos::NativeVendorFallback_5);
   m.impl("_foreach_sqrt", at::native::flagos::NativeVendorFallback_6);
-  m.impl("silu_backward", at::native::flagos::NativeVendorFallback_17);
+  m.impl("random_.from", WrapperRandomInplaceFrom);
+  m.impl("silu_backward", at::native::flagos::NativeVendorFallback_18);
 #else
 #include <ATen/ops/_foreach_add_native.h>
 #include <ATen/ops/_foreach_addcdiv_native.h>
@@ -47,7 +48,7 @@ static ::std::vector<at::Tensor> NativeVendorFallback_6(at::TensorList self) {
   return foreach_sqrt_dispatcher.DispatchWithFallback(&at::native::foreach_tensor_sqrt_slow, self);
 }
 
-static at::Tensor NativeVendorFallback_17(const at::Tensor & grad_output, const at::Tensor & self) {
+static at::Tensor NativeVendorFallback_18(const at::Tensor & grad_output, const at::Tensor & self) {
   return silu_backward_dispatcher.DispatchWithFallback(&at::native::math_silu_backward, grad_output, self);
 }
 }  // namespace at::native::flagos

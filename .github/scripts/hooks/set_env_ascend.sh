@@ -254,6 +254,11 @@ install_flag_gems
 # Matching runtime tools were copied already. Pip accepts satisfied packages
 # and installs only gaps, one requirement at a time for bounded retries. This
 # list also supplies build/pytest to the combined CI_STAGE=build job.
+if [[ "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" == 1 ]]; then
+  # Keep the hardware build tools compatible with the hosted compiler cache.
+  ensure_runtime_requirement "packaging==$ASCEND_NATIVE_HOST_PACKAGING_VERSION" "$PIP_INDEX_URL"
+  ensure_runtime_requirement "setuptools==$ASCEND_NATIVE_HOST_SETUPTOOLS_VERSION" "$PIP_INDEX_URL"
+fi
 ensure_runtime_requirements "$REPO_ROOT/.github/requirements-ascend.txt" "$PIP_INDEX_URL"
 
 # Validate the complete environment after copying and filling dependencies.
@@ -335,7 +340,7 @@ fi
 echo "Ascend dependency preparation completed in $((SECONDS - ASCEND_PREPARE_STARTED))s"
 cd "$REPO_ROOT"
 
-if [[ "$CI_STAGE" == "build" ]]; then
+if [[ "$CI_STAGE" == "build" && "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" != 1 ]]; then
   # Prebuild so package_data sees libtorch_fl.so before the common workflow
   # invokes python -m build. The following wheel build is incremental. The
   # combined job then installs and tests that wheel instead of the checkout.

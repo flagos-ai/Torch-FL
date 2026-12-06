@@ -308,9 +308,16 @@ def test_prefetch_and_experiment_keep_distinct_acceptance_scopes():
         if "steps" in j and any(s.get("id") == "integration-tests" for s in j["steps"])
     )
     experiment = next(s for s in steps if s.get("id") == "flagcx-experiment")
+    final_environment = next(s for s in steps if s.get("id") == "final-environment")
     assert "inputs.platform == 'ascend'" in experiment["if"]
     assert experiment["continue-on-error"] is True
-    assert "--torch-fl-wheel dist/*.whl" in experiment["run"]
+    wheel_directory = experiment["env"]["WHEEL_DIRECTORY"]
+    assert wheel_directory == final_environment["env"]["WHEEL_DIRECTORY"]
+    assert "env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'" in wheel_directory
+    assert "format('{0}/torch-fl-native-host-evidence', runner.temp)" in wheel_directory
+    assert "|| 'dist'" in wheel_directory
+    assert '--torch-fl-wheel "$WHEEL_DIRECTORY"/*.whl' in experiment["run"]
+    assert '--wheel "$WHEEL_DIRECTORY"/*.whl' in final_environment["run"]
     assert steps.index(experiment) > next(
         i for i, s in enumerate(steps) if s.get("id") == "integration-tests"
     )

@@ -432,7 +432,8 @@ PY
 export FLAGOS_ACCELERATOR=cuda
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 export CUDA_PATH="${CUDA_PATH:-$CUDA_HOME}"
-if [[ "$CI_STAGE" == integration ]]; then
+native_host_default="${FLAGCICD_NATIVE_HOST_DEFAULT:-0}"
+if [[ "$CI_STAGE" == integration || "$native_host_default" == 1 ]]; then
   ensure_cuda_cusolver_headers
 fi
 export FLAGGEMS_DIR="$VENDOR_FLAGGEMS_DIR"
@@ -490,17 +491,19 @@ print(f"Triton module: {triton_root}")
 print(f"Triton version: {triton.__version__}")
 PY
 
-if (( ! USE_IMAGE_VENV )); then
-  build_flagos_inplace
+if [[ "$native_host_default" != 1 ]]; then
+  if (( ! USE_IMAGE_VENV )); then
+    # Prebuild so package_data sees libtorch_fl.so before python -m build.
+    build_flagos_inplace
+  fi
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    echo "::error::nvidia-smi is unavailable"
+    exit 1
+  fi
+  nvidia-smi
 fi
 
-if ! command -v nvidia-smi >/dev/null 2>&1; then
-  echo "::error::nvidia-smi is unavailable"
-  exit 1
-fi
-nvidia-smi
-
-python - "$USE_IMAGE_VENV" <<'PY'
+python - "$USE_IMAGE_VENV" "$native_host_default" <<'PY'
 import importlib.machinery
 import importlib.util
 import sys
@@ -518,10 +521,10 @@ print(f"Isolated Python: {sys.executable}")
 print(f"CPU PyTorch: {torch.__version__}")
 print(f"CPU torch path: {torch_path}")
 if sys.argv[1] == "1":
-    # The wheel preflight validates the build record after python -m build.
     assert torch_path.is_relative_to(Path(sys.prefix).resolve()), torch_path
-else:
-    # Check the legacy prebuild without importing or activating Torch-FL.
+
+# Wheels built by subsequent workflow steps are checked after their build.
+if sys.argv[1] != "1" and sys.argv[2] != "1":
     record = Path("torch_fl/_build_config.py")
     assert record.is_file(), record
     loader = importlib.machinery.SourceFileLoader("_flagos_build_config", str(record))

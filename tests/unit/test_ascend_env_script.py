@@ -27,6 +27,38 @@ HOOK = (ROOT / ".github/scripts/hooks/set_env_ascend.sh").read_text()
 COMMON = ROOT / ".github/scripts/lib/set_env_common.sh"
 
 
+@pytest.mark.parametrize("native_default", ["0", "1"])
+def test_native_host_tool_versions_precede_general_requirements(native_default):
+    start = HOOK.index('if [[ "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" == 1 ]]; then')
+    end = HOOK.index("\n# Validate the complete environment", start)
+    result = subprocess.run(
+        [
+            "bash",
+            "-euc",
+            "source .github/version-pins.env\n"
+            'ensure_runtime_requirement() { printf "%s\\n" "$1"; }\n'
+            'ensure_runtime_requirements() { printf "%s\\n" "$1"; }\n'
+            + HOOK[start:end],
+        ],
+        cwd=ROOT,
+        env={
+            **os.environ,
+            "BASH_ENV": "/dev/null",
+            "REPO_ROOT": str(ROOT),
+            "PIP_INDEX_URL": "https://pypi.example.test/simple",
+            "FLAGCICD_NATIVE_HOST_DEFAULT": native_default,
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert result.stdout.splitlines() == [
+        *(["packaging==26.4", "setuptools==84.2.1"] if native_default == "1" else []),
+        str(ROOT / ".github/requirements-ascend.txt"),
+    ]
+
+
 def test_invalid_flagtree_removes_the_metadata_owner_before_installing(tmp_path):
     log = tmp_path / "calls"
     python = tmp_path / "python"

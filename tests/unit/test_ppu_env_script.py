@@ -26,10 +26,23 @@ def run_hook(
     use_default_path=False,
     image_torch=False,
     wrong_default_python=False,
+    native_default=False,
 ):
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / ".github").symlink_to(ROOT / ".github", target_is_directory=True)
+    scripts = repo / ".github/scripts"
+    scripts.mkdir(parents=True)
+    for relative in ("version-pins.env", "requirements-thead.txt", "scripts/lib"):
+        source = ROOT / ".github" / relative
+        (repo / ".github" / relative).symlink_to(
+            source, target_is_directory=source.is_dir()
+        )
+    device = "/dev/no-ppu-device" if fail == "device" else "/dev/null"
+    (scripts / "check_thead_runtime.sh").write_text(
+        (ROOT / ".github/scripts/check_thead_runtime.sh")
+        .read_text()
+        .replace("/dev/alixpu_ppu0", device)
+    )
     (repo / "torch_fl/configs").mkdir(parents=True)
     sdk = tmp_path / "sdk"
     (sdk / "CUDA_SDK/lib64").mkdir(parents=True)
@@ -119,12 +132,7 @@ fi
     prepared_file = tmp_path / "prepared"
     prepared_file.touch()
     hook = tmp_path / "hook.sh"
-    hook.write_text(
-        HOOK.read_text().replace(
-            "/dev/alixpu_ppu0",
-            "/dev/null" if fail != "device" else "/dev/no-ppu-device",
-        )
-    )
+    hook.write_text(HOOK.read_text().replace("/dev/alixpu_ppu0", device))
     if fail == "sdk":
         (sdk / "CUDA_SDK/lib64/libcudart.so").unlink()
     env = dict(
@@ -136,6 +144,7 @@ fi
         REAL_PYTHON=sys.executable,
         REPO_ROOT=str(repo),
         CI_STAGE=stage,
+        FLAGCICD_NATIVE_HOST_DEFAULT="1" if native_default else "0",
         TORCH_FL_VENDOR_PYTHON=str(vendor),
         TORCH_FL_VENV_ROOT=str(tmp_path / target),
         PPU_SDK=str(sdk),
@@ -197,10 +206,16 @@ source "$1"
 @pytest.mark.parametrize(
     "image_torch", [False, True], ids=["no-image-torch", "image-torch"]
 )
-def test_runtime_reuse_preserves_next_shell_isolation(tmp_path, image_torch):
-    done, calls, env, env_file, path_file = run_hook(tmp_path, image_torch=image_torch)
+@pytest.mark.parametrize("native_default", [False, True])
+def test_runtime_reuse_preserves_next_shell_isolation(
+    tmp_path, image_torch, native_default
+):
+    done, calls, env, env_file, path_file = run_hook(
+        tmp_path, image_torch=image_torch, native_default=native_default
+    )
     assert done.returncode == 0, done.stderr
-    assert calls.count("native-build") == 1
+    assert calls.count("native-build") == int(not native_default)
+    assert calls.count("ppu-smi") == int(not native_default)
     assert "cpu-torch" not in calls and "flagtree" not in calls
     assert not any(row.startswith("pip ") for row in calls)
     assert any("--requirements-file" in row for row in calls)

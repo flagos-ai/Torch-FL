@@ -231,7 +231,8 @@ package isolation, native builds, wheel validation and test execution still run.
 The automatic pull request plan requires the ten hardware lanes `apple`,
 `ascend`, `enflame`, `hygon`, `iluvatar`, `kunlunxin`, `metax`, `mthreads`,
 `nvidia` and `thead`. It retains the changed files for audit. The workflow
-starts on PR creation, updates, reopening and marking a draft ready for review.
+starts on PR creation, updates, reopening and transitions between draft and
+ready for review.
 
 FlagCICD Entry uses `paths_watch` in the platform configs for diff-based
 diagnostic selection. Selection there retains both paths when a file moves.
@@ -254,8 +255,8 @@ See [Functional CI profiles](ci-test-tiers.md) for execution and evidence rules.
 
 **PR hardware parity** succeeds after the shared checks, all required hardware
 lanes and all common regression cases pass on the same PR merge revision.
-Each lane builds its ordinary wheel, runs preflight and tests the installed
-wheel. The aggregate check validates the plan and compares the collected
+Each lane builds its configured integration wheel, runs preflight and tests the
+installed wheel. The aggregate check validates the plan and compares the collected
 common pytest node IDs and outcomes across lanes. A missing lane, stale report,
 different inventory, incomplete execution, skipped case or expected failure
 blocks acceptance.
@@ -269,6 +270,13 @@ describe the contract.
 Protect `main` with the required GitHub Actions check **PR hardware parity**
 and an up-to-date merge revision. Push, nightly and diagnostic runs report
 **CI complete**.
+
+Automatic CI on a draft runs the hosted checks and produces the execution plan.
+Marking the PR ready for review starts the complete hardware matrix on the
+current merge revision. The **PR hardware parity** check belongs to that
+full run. Converting a mergeable PR back to draft replaces its in-flight
+automatic run and releases queued or allocated hardware jobs. Use
+`/ci run <platform>` for early hardware diagnostics on a draft.
 
 ## `/ci` comments
 

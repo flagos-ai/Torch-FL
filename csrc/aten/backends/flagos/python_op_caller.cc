@@ -886,7 +886,7 @@ std::vector<at::Tensor> CallPythonOp_GenericTuple(
   return out;
 }
 
-at::Generator GetFlagosDefaultCudaGenerator(int64_t device_index) {
+FLAGOS_EXPORT at::Generator GetFlagosDefaultCudaGenerator(int64_t device_index) {
   static std::mutex cache_mu;
   static std::unordered_map<int64_t, at::Generator> gen_cache;
   {

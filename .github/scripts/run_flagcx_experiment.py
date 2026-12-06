@@ -217,8 +217,7 @@ def experiment(args):
                 return 1
             report["admission_status"] = "passed"
             overlay = scratch / "site-packages"
-            # Native-host tests may have installed a different Torch-FL wheel.
-            # Pair FlagCX with the ordinary wheel tested by the baseline groups.
+            # Pair FlagCX with the wheel selected for the baseline tests.
             result = subprocess.run(
                 [
                     sys.executable,

@@ -4,7 +4,7 @@
 
 The NVIDIA wheel uses FlagGems and the CUDA runtime. Operators outside the configured routes reach CPU fallback.
 
-CI builds and tests the ordinary FlagGems-primary wheel on A100 runners.
+Hardware CI builds and tests a single Native Host wheel on A100 runners.
 
 ## CI environment preparation
 
@@ -17,10 +17,9 @@ for fresh isolated venvs, compatible Python-package reuse, missing-package
 installation, download-cache recovery and final environment reports.
 `.github/requirements-nvidia.txt` retains CUDA's existing build-frontend
 restrictions; other small components follow the common version ranges.
-Python 3.12, CPU Torch 2.10, FlagTree and FlagGems pins, image-provided
-CUDA libraries, native FlagGems selection and hardware test groups are retained.
-No runtime-image migration or source-built Torch is introduced. FlagCX
-installation and collective validation remain deferred.
+The CI environment uses Python 3.12, the CPU Torch 2.10 wheel, the pinned
+FlagTree and FlagGems packages, and the CUDA libraries from the image.
+FlagCX installation and collective validation remain deferred.
 
 ## Prerequisites
 
@@ -90,7 +89,8 @@ record — see [Testing](../../development/testing.md).
 
 The NVIDIA Native Host wheel builds against CPU PyTorch. Native hosts run
 published FlagGems kernels and use cuBLAS and cuBLASLt for matrix products,
-including BF16 linear layers with bias, and cuSOLVER for linear solves. The NVIDIA
+including eligible FP32 and BF16 linear layers with vector bias, and cuSOLVER
+for linear solves. The NVIDIA
 cuDNN frontend package enables BF16 convolutions and fused attention for
 supported dense inputs with multiple query positions. Builds with the cuDNN C++
 frontend and runtime libraries can also run fused attention for single-query
@@ -112,6 +112,15 @@ reports the selected SDPA implementation.
 The Native Host build without vendor PyTorch kernels serves single-rank
 collectives on local device buffers. Multi-rank FlagOS groups in this build
 require FlagCX.
+
+For eager training, the NVIDIA Native Host wheel routes tensor-source scatter
+and gather through Thrust and CUB on the current FlagOS stream. Indexed max
+uses tiled CUDA reduction for eligible FP32 tensors with an inner stride and
+CUB for the other supported layouts. Deterministic FP32 training uses CUDA
+kernels that follow PyTorch's reduction order on eligible LayerNorm, softmax,
+sum, mean, L2 norm, and embedding backward inputs. The published FlagGems
+kernels remain available through Native Host. These routes work with CPU
+PyTorch and `FLAGOS_DISABLE_CPU_FALLBACK=1`.
 
 An optional Hopper build compiles the published NVIDIA FlashAttention 3 v1.0.3
 forward kernels and their CUTLASS headers. The generated host calls those

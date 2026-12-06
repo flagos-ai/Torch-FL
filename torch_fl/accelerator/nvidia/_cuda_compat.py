@@ -899,7 +899,9 @@ def _accept_plugin_device(fn):
     the wrapped call keeps torch's own semantics for its own device type.
     """
 
-    @functools.wraps(fn)
+    # Native Host identifies this closure by its module and qualified name.
+    # Keep the wrapper's identity and bind the active device query at runtime.
+    @functools.wraps(fn, assigned=("__name__", "__doc__", "__annotations__"))
     def lookup(device=None, *args, **kwargs):
         index = _plugin_device_index(device)
         if index is not None:

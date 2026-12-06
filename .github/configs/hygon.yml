@@ -36,6 +36,7 @@ paths_watch:
   - csrc/runtime/accelerator/nvidia/
   - csrc/runtime/allocator/backends/hygon_memory.h
   - .github/scripts/hooks/set_env_hygon.sh
+  - .github/scripts/check_hygon_runtime.sh
   - .github/scripts/set_env_hygon.sh
   - .github/requirements-hygon.txt
   - scripts/vendor/bundle_hygon_libtorch.sh
@@ -52,9 +53,11 @@ container_volumes:
   - /usr/local/hyhal:/usr/local/hyhal:ro
 
 integration_environment:
+  FLAGCICD_NATIVE_HOST_DEFAULT: "1"
   FLAGCICD_HYGON_FLAGGEMS_WORKERS: "8"
   FLAGCICD_HYGON_OVERLAP_NATIVE_HOST: "1"
   FLAGCICD_HYGON_PARALLEL_GROUPS: "1"
+  TORCH_FL_CI_NATIVE_HOST_CACHE: "1"
 
 # DCU is non-NVIDIA: expose the /dev/kfd and /dev/dri device nodes through
 # --privileged (mirrors the MetaX layout) instead of --gpus all.
