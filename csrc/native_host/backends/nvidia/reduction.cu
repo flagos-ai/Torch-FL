@@ -42,6 +42,7 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <type_traits>
 
@@ -383,24 +384,25 @@ OrderedReductionPlan MakeOrderedReductionPlan(const at::TensorIterator& iter, Fp
   const int outputs = iter.num_output_elements();
   const int inputs = iter.numel() / outputs;
   const auto strides = iter.strides(1);
+  const auto element_size = static_cast<int64_t>(iter.element_size(1));
   const int reduced_dims = iter.num_reduce_dims();
   const bool reduce_x = iter.ndim() == reduced_dims || strides[0] < strides[reduced_dims];
   int lanes = reduce_x ? inputs : outputs;
   const int warps = reduce_x ? outputs : inputs;
   const bool vectorize_input = iter.ndim() && reduce_x && reduced_dims == 1 &&
-      strides[0] == sizeof(float) && lanes >= 128;
+      strides[0] == element_size && lanes >= 128;
   int vector_width = 1;
   if (vectorize_input) {
-    lanes /= 4;
-  } else if (!reduce_x && strides[reduced_dims] == sizeof(float)) {
+    lanes /= element_size == 2 && op == Fp32Reduction::Sum ? 8 : 4;
+  } else if (!reduce_x && strides[reduced_dims] == element_size) {
     vector_width = 4;
     auto apply_alignment = [&](uint64_t alignment) {
       while (alignment % vector_width) vector_width /= 2;
     };
-    apply_alignment(reinterpret_cast<uintptr_t>(iter.data_ptr(1)) / sizeof(float));
+    apply_alignment(reinterpret_cast<uintptr_t>(iter.data_ptr(1)) / element_size);
     apply_alignment(iter.shape()[reduced_dims]);
     for (int axis = 0; axis < iter.ndim(); ++axis) {
-      if (axis != reduced_dims) apply_alignment(strides[axis] / sizeof(float));
+      if (axis != reduced_dims) apply_alignment(strides[axis] / element_size);
     }
     lanes /= vector_width;
   }
@@ -439,6 +441,11 @@ struct alignas(Width * sizeof(float)) ReductionPack {
 #pragma unroll
     for (int lane = 0; lane < Width; ++lane) values[lane] += other.values[lane];
   }
+};
+
+template <typename T, int Width>
+struct alignas(Width * sizeof(T)) ReductionInput {
+  T values[Width];
 };
 
 struct MaxLocation {
@@ -516,33 +523,37 @@ __device__ float ReduceValue(float accumulator, float input) {
   return accumulator + input;
 }
 
-template <bool Squared>
-__device__ float ReduceAlignedRow(const float* row, int index, const OrderedReductionPlan& plan) {
-  const auto misalignment = (reinterpret_cast<uintptr_t>(row) % 16) / sizeof(float);
+template <bool Squared, typename T>
+__device__ float ReduceAlignedRow(const T* row, int index, const OrderedReductionPlan& plan) {
+  constexpr int vector_width = sizeof(T) == 2 && !Squared ? 8 : 4;
+  using Vector = ReductionInput<T, vector_width>;
+  const auto misalignment = (reinterpret_cast<uintptr_t>(row) % alignof(Vector)) / sizeof(T);
   const bool boundary = (!plan.reduce_y || threadIdx.y == 0) && blockIdx.y == 0;
-  float v[4]{};
+  float v[vector_width]{};
   int end = plan.inputs;
   if (misalignment) {
-    if (boundary && threadIdx.x >= misalignment && threadIdx.x < 4)
+    if (boundary && threadIdx.x >= misalignment && threadIdx.x < vector_width)
       v[0] = ReduceValue<Squared>(v[0], row[threadIdx.x - misalignment]);
-    const int head = 4 - misalignment;
+    const int head = vector_width - misalignment;
     row += head;
     end -= head;
   }
-  const auto* vectors = reinterpret_cast<const ReductionPack<4>*>(row);
-  for (; index < end / 4; index += plan.input_step) {
+  const auto* vectors = reinterpret_cast<const Vector*>(row);
+  for (; index < end / vector_width; index += plan.input_step) {
     const auto sample = vectors[index];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) v[i] = ReduceValue<Squared>(v[i], sample.values[i]);
+    for (int i = 0; i < vector_width; ++i) v[i] = ReduceValue<Squared>(v[i], sample.values[i]);
   }
-  const int tail = end - end % 4;
+  const int tail = end - end % vector_width;
   if (boundary && tail + threadIdx.x < end)
     v[0] = ReduceValue<Squared>(v[0], row[tail + threadIdx.x]);
-  return ((v[0] + v[1]) + v[2]) + v[3];
+#pragma unroll
+  for (int i = 1; i < vector_width; ++i) v[0] += v[i];
+  return v[0];
 }
 
-template <int Width, bool Squared>
-__device__ ReductionPack<Width> ReduceStridedRow(const float* row, int index,
+template <int Width, bool Squared, typename T>
+__device__ ReductionPack<Width> ReduceStridedRow(const T* row, int index,
                                                 const OrderedReductionPlan& plan,
                                                 const OffsetCalculator<1>& input) {
   ReductionPack<Width> sums[4]{};
@@ -552,7 +563,7 @@ __device__ ReductionPack<Width> ReduceStridedRow(const float* row, int index,
       const auto i = index + item * plan.input_step;
       if (i < plan.inputs) {
         const auto offset = input.dims == 1 ? i * input.strides_[0][0] : input.get(i)[0];
-        const auto pack = *reinterpret_cast<const ReductionPack<Width>*>(row + offset);
+        const auto pack = *reinterpret_cast<const ReductionInput<T, Width>*>(row + offset);
 #pragma unroll
         for (int col = 0; col < Width; ++col)
           sums[item].values[col] = ReduceValue<Squared>(sums[item].values[col], pack.values[col]);
@@ -604,9 +615,9 @@ __device__ ReductionPack<Width> ReduceBlockY(ReductionPack<Width> sum, Reduction
   return sum;
 }
 
-template <int Width, bool Squared, bool Finish>
+template <int Width, bool Squared, bool Finish, typename T>
 __global__ void OrderedReduceKernel(OrderedReductionPlan plan, OffsetCalculator<1> input_layout,
-                                    OffsetCalculator<2> output_layout, const float* input, float* output,
+                                    OffsetCalculator<2> output_layout, const T* input, T* output,
                                     ReductionPack<Width>* partials) {
   __shared__ ReductionPack<Width> shared[512 / Width];
   const int linear_thread = threadIdx.y * blockDim.x + threadIdx.x;
@@ -656,12 +667,12 @@ __global__ void OrderedReduceKernel(OrderedReductionPlan plan, OffsetCalculator<
       float value = sum.values[i];
       if constexpr (Squared) value = sqrtf(value);
       else if (plan.op == Fp32Reduction::Mean) value *= plan.scale;
-      output[output_layout.get(output_index + i)[0]] = value;
+      output[output_layout.get(output_index + i)[0]] = static_cast<T>(value);
     }
   }
 }
 
-template <int Width, bool Squared = false>
+template <int Width, bool Squared = false, typename T = float>
 void LaunchOrderedReduction(const at::TensorIterator& iter, OrderedReductionPlan plan, dim3 block,
                             cudaStream_t stream) {
   const int reduced_dims = iter.num_reduce_dims();
@@ -670,27 +681,37 @@ void LaunchOrderedReduction(const at::TensorIterator& iter, OrderedReductionPlan
   const auto input_strides = iter.strides(1);
   const auto* input_stride = input_strides.data();
   const int64_t* out_stride[] = {output_strides.data() + reduced_dims, input_stride + reduced_dims};
-  constexpr int64_t element_sizes[] = {sizeof(float), sizeof(float)};
+  constexpr int64_t element_sizes[] = {sizeof(T), sizeof(T)};
   const OffsetCalculator<1> input_layout(reduced_dims, shape.data(), &input_stride, element_sizes);
   const OffsetCalculator<2> output_layout(iter.ndim() - reduced_dims, shape.data() + reduced_dims,
                                           out_stride, element_sizes);
-  const auto* input = static_cast<const float*>(iter.data_ptr(1));
-  auto* output = static_cast<float*>(iter.data_ptr(0));
+  const auto* input = static_cast<const T*>(iter.data_ptr(1));
+  auto* output = static_cast<T*>(iter.data_ptr(0));
   const int grid = DivideUp(plan.outputs / Width, plan.output_step);
   at::Tensor storage;
   ReductionPack<Width>* partials = nullptr;
   if (plan.blocks_per_output > 1) {
     const int64_t columns = plan.reduce_x ? 1 : block.x;
-    storage = at::empty({grid * columns * plan.blocks_per_output * Width}, iter.output().options());
+    storage = at::empty({grid * columns * plan.blocks_per_output * Width}, iter.output().options().dtype(at::kFloat));
     partials = reinterpret_cast<ReductionPack<Width>*>(storage.mutable_data_ptr<float>());
   }
   OrderedReduceKernel<Width, Squared, false><<<dim3(grid, plan.blocks_per_output), block, 0, stream>>>(
       plan, input_layout, output_layout, input, output, partials);
-  CheckCuda(cudaGetLastError(), "ordered FP32 reduction");
+  CheckCuda(cudaGetLastError(), "ordered NVIDIA reduction");
   if (partials) {
-    OrderedReduceKernel<Width, Squared, true><<<grid, block, 0, stream>>>(
+    OrderedReduceKernel<Width, Squared, true, T><<<grid, block, 0, stream>>>(
         plan, input_layout, output_layout, nullptr, output, partials);
-    CheckCuda(cudaGetLastError(), "ordered FP32 reduction finalization");
+    CheckCuda(cudaGetLastError(), "ordered NVIDIA reduction finalization");
+  }
+}
+
+template <typename T, bool Squared>
+void LaunchOrderedReductionByWidth(const at::TensorIterator& iter, OrderedReductionPlan plan,
+                                   dim3 block, cudaStream_t stream) {
+  switch (plan.vector_width) {
+    case 4: LaunchOrderedReduction<4, Squared, T>(iter, plan, block, stream); break;
+    case 2: LaunchOrderedReduction<2, Squared, T>(iter, plan, block, stream); break;
+    default: LaunchOrderedReduction<1, Squared, T>(iter, plan, block, stream);
   }
 }
 
@@ -1110,31 +1131,29 @@ at::Tensor TryChannelNorm(const at::Tensor& input, bool keepdim) {
 
 at::Tensor TryOrderedReduction(const at::Tensor& input, at::OptionalIntArrayRef dims,
                                bool keepdim, Fp32Reduction op) {
+  const auto dtype = input.scalar_type();
   if (!at::globalContext().deterministicAlgorithms() || !input.is_privateuseone() ||
-      input.scalar_type() != at::kFloat || input.layout() != at::kStrided ||
+      (dtype != at::kFloat && (dtype != at::kHalf || op == Fp32Reduction::Mean)) ||
+      input.layout() != at::kStrided ||
       input.is_neg() || input.has_names() || input.numel() == 0 ||
       input.numel() > std::numeric_limits<int>::max() / 4) return {};
   const c10::DeviceGuard guard(input.device());
-  auto output = at::native::create_reduction_result(input, dims, keepdim, at::kFloat);
-  const auto iter = at::meta::make_reduction(input, output, dims, keepdim, at::kFloat);
+  auto output = at::native::create_reduction_result(input, dims, keepdim, dtype);
+  const auto iter = at::meta::make_reduction(input, output, dims, keepdim, dtype);
   if (iter.ndim() > MAX_DIMS || !iter.can_use_32bit_indexing()) return {};
   dim3 block;
   const auto plan = MakeOrderedReductionPlan(iter, op, block);
   if (plan.blocks_per_output > 65535) return {};
   const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
-  if (op == Fp32Reduction::L2Norm) {
-    switch (plan.vector_width) {
-      case 4: LaunchOrderedReduction<4, true>(iter, plan, block, stream); break;
-      case 2: LaunchOrderedReduction<2, true>(iter, plan, block, stream); break;
-      default: LaunchOrderedReduction<1, true>(iter, plan, block, stream);
-    }
-  } else {
-    switch (plan.vector_width) {
-      case 4: LaunchOrderedReduction<4>(iter, plan, block, stream); break;
-      case 2: LaunchOrderedReduction<2>(iter, plan, block, stream); break;
-      default: LaunchOrderedReduction<1>(iter, plan, block, stream);
-    }
-  }
+  const auto launch = [&](auto scalar) {
+    using T = decltype(scalar);
+    if (op == Fp32Reduction::L2Norm)
+      LaunchOrderedReductionByWidth<T, true>(iter, plan, block, stream);
+    else
+      LaunchOrderedReductionByWidth<T, false>(iter, plan, block, stream);
+  };
+  if (dtype == at::kHalf) launch(c10::Half{});
+  else launch(float{});
   return output;
 }
 
@@ -1161,6 +1180,137 @@ at::Tensor TryFp32VectorNorm(const at::Tensor& input, bool keepdim) {
   CheckCuda(cub::DeviceReduce::Sum(workspace.data_ptr(), workspace_size, inputs, sum, count, stream),
             "linalg_vector_norm");
   return at::sqrt(output);
+}
+
+namespace {
+
+int NllLossThreads(int64_t rows) {
+  // CUDA ATen uses this single-block reduction width for rank-two NLL loss.
+  const auto work = std::max<int64_t>(1, rows / 16);
+  const auto exponent = static_cast<int>(std::round(std::log2(static_cast<double>(work))));
+  return 1 << std::clamp(exponent, 5, 10);
+}
+
+template <typename T>
+__global__ void NllLossMean(const T* input, const int64_t* target,
+                                T* output, T* total_weight, int rows,
+                                int classes, int64_t ignore_index) {
+  extern __shared__ float partials[];
+  float* sums = partials;
+  float* weights = partials + blockDim.x;
+  const int lane = threadIdx.x;
+  float sum = 0.0f;
+  float count = 0.0f;
+  for (int row = lane; row < rows; row += blockDim.x) {
+    const auto label = target[row];
+    if (label != ignore_index) {
+      sum -= static_cast<float>(input[int64_t(row) * classes + label]);
+      count += 1.0f;
+    }
+  }
+  sums[lane] = sum;
+  weights[lane] = count;
+  __syncthreads();
+  for (int offset = blockDim.x / 2; offset; offset /= 2) {
+    if (lane < offset) {
+      sums[lane] += sums[lane + offset];
+      weights[lane] += weights[lane + offset];
+    }
+    __syncthreads();
+  }
+  if (lane == 0) {
+    *output = static_cast<T>(sums[0] / weights[0]);
+    *total_weight = static_cast<T>(weights[0]);
+  }
+}
+
+template <typename T>
+__global__ void NllLossMeanGrad(T* grad_input, const T* grad_output,
+                                    const int64_t* target, const T* total_weight,
+                                    int rows, int classes, int64_t ignore_index) {
+  const T grad = -(*grad_output / *total_weight);
+  for (int row = threadIdx.x; row < rows; row += blockDim.x) {
+    const auto label = target[row];
+    if (label != ignore_index) grad_input[int64_t(row) * classes + label] = grad;
+  }
+}
+
+template <typename T, bool Backward>
+__global__ void NllLossRows(const T* input, const int64_t* target, T* output, int rows,
+                            int classes, int64_t stride, int64_t ignore_index) {
+  for (int64_t row = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; row < rows;
+       row += int64_t(gridDim.x) * blockDim.x) {
+    const auto label = target[row];
+    if constexpr (Backward) {
+      if (label != ignore_index) output[row * classes + label] = -input[row * stride];
+    } else {
+      output[row * stride] = label == ignore_index ? static_cast<T>(0.0f)
+                                                    : -input[row * classes + label];
+    }
+  }
+}
+
+}  // namespace
+
+void OrderedNllLossForward(const at::Tensor& input, const at::Tensor& target, bool mean,
+                           int64_t ignore_index, at::Tensor& output, at::Tensor& total_weight) {
+  const c10::DeviceGuard guard(input.device());
+  const auto labels = target.contiguous();
+  const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+  constexpr int row_threads = 256;
+  const int rows = input.size(0);
+  const int classes = input.size(1);
+  if (!mean) {
+    CheckCuda(cudaMemsetAsync(total_weight.mutable_data_ptr(), 0, total_weight.nbytes(), stream),
+              "initialize NVIDIA NLL total weight");
+  }
+  const auto launch = [&](auto scalar) {
+    using T = decltype(scalar);
+    if (mean) {
+      const auto threads = NllLossThreads(rows);
+      NllLossMean<<<1, threads, 2 * threads * sizeof(float), stream>>>(
+          input.const_data_ptr<T>(), labels.const_data_ptr<int64_t>(), output.mutable_data_ptr<T>(),
+          total_weight.mutable_data_ptr<T>(), rows, classes, ignore_index);
+    } else {
+      NllLossRows<T, false><<<DivideUp(rows, row_threads), row_threads, 0, stream>>>(
+          input.const_data_ptr<T>(), labels.const_data_ptr<int64_t>(), output.mutable_data_ptr<T>(),
+          rows, classes, output.stride(0), ignore_index);
+    }
+  };
+  if (input.scalar_type() == at::kHalf) launch(c10::Half{});
+  else launch(float{});
+  CheckCuda(cudaGetLastError(), "NVIDIA ordered NLL loss forward");
+}
+
+at::Tensor OrderedNllLossBackward(const at::Tensor& grad_output, const at::Tensor& input,
+                                  const at::Tensor& target, bool mean, int64_t ignore_index,
+                                  const at::Tensor& total_weight) {
+  const c10::DeviceGuard guard(input.device());
+  const auto labels = target.contiguous();
+  auto grad_input = at::empty(input.sizes(), input.options());
+  const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+  CheckCuda(cudaMemsetAsync(grad_input.mutable_data_ptr(), 0, grad_input.nbytes(), stream),
+            "initialize NVIDIA ordered NLL gradient");
+  constexpr int row_threads = 256;
+  const int rows = input.size(0);
+  const int classes = input.size(1);
+  const auto launch = [&](auto scalar) {
+    using T = decltype(scalar);
+    if (mean) {
+      NllLossMeanGrad<<<1, NllLossThreads(rows), 0, stream>>>(
+          grad_input.mutable_data_ptr<T>(), grad_output.const_data_ptr<T>(),
+          labels.const_data_ptr<int64_t>(), total_weight.const_data_ptr<T>(),
+          rows, classes, ignore_index);
+    } else {
+      NllLossRows<T, true><<<DivideUp(rows, row_threads), row_threads, 0, stream>>>(
+          grad_output.const_data_ptr<T>(), labels.const_data_ptr<int64_t>(),
+          grad_input.mutable_data_ptr<T>(), rows, classes, grad_output.stride(0), ignore_index);
+    }
+  };
+  if (input.scalar_type() == at::kHalf) launch(c10::Half{});
+  else launch(float{});
+  CheckCuda(cudaGetLastError(), "NVIDIA ordered NLL loss backward");
+  return grad_input;
 }
 
 }  // namespace flagos::nvidia

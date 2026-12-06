@@ -82,6 +82,24 @@ def test_gather_scatter_scalar_and_empty_index():
     )
 
 
+def test_scatter_fp16_scalar_into_strided_out():
+    host = torch.arange(24, dtype=torch.float16).reshape(3, 8)[:, ::2]
+    index = torch.tensor([[2, 2], [0, 3], [1, 1]])
+    value = torch.finfo(host.dtype).min
+    expected = host.scatter(-1, index, value)
+    device_input = host.to(DEVICE)
+    device_index = index.to(DEVICE)
+    out = torch.empty((3, 8), dtype=host.dtype, device=DEVICE)[:, ::2]
+    pointer, stride = out.data_ptr(), out.stride()
+
+    result = torch.scatter(device_input, -1, device_index, value, out=out)
+
+    assert result is out
+    assert (result.data_ptr(), result.stride()) == (pointer, stride)
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(device_input.cpu(), host, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("op", ["gather", "scatter"])
 def test_index_metadata_must_fit_input(op):
     value = torch.zeros(2, 3).to(DEVICE)

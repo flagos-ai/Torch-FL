@@ -3,6 +3,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <c10/util/Half.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -67,13 +68,13 @@ void MultiplyOnStream(int blocks, int threads, cudaStream_t stream, const void* 
     Multiply<T, false><<<blocks, threads, 0, stream>>>(a, b, out, count, layout);
 }
 
-template <bool Dense>
-__global__ void Divide(const float* left, const float* right, float* result,
+template <typename T, bool Dense>
+__global__ void Divide(const T* left, const T* right, T* result,
                        int64_t count, PointwiseLayout layout) {
   const auto step = int64_t(blockDim.x) * gridDim.x;
   for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step) {
     if constexpr (Dense) {
-      result[i] = __fdiv_rn(left[i], right[i]);
+      result[i] = static_cast<T>(__fdiv_rn(float(left[i]), float(right[i])));
     } else {
       int64_t offsets[3]{};
       auto linear = i;
@@ -83,25 +84,25 @@ __global__ void Divide(const float* left, const float* right, float* result,
         for (int argument = 0; argument < 3; ++argument)
           offsets[argument] += coordinate * layout.strides[argument][dim];
       }
-      result[offsets[0]] = __fdiv_rn(left[offsets[1]], right[offsets[2]]);
+      result[offsets[0]] = static_cast<T>(__fdiv_rn(float(left[offsets[1]]), float(right[offsets[2]])));
     }
   }
 }
 
 enum class OrderedPointwiseOp { Gelu, GeluBackward, Addcmul, Addcdiv, Neg };
 
-template <OrderedPointwiseOp Op>
-__global__ void OrderedPointwise(const float* input, const float* left, const float* right,
-                                  float* output, int64_t count, float value) {
+template <OrderedPointwiseOp Op, typename T>
+__global__ void OrderedPointwise(const T* input, const T* left, const T* right,
+                                  T* output, int64_t count, float value) {
   const auto step = int64_t(blockDim.x) * gridDim.x;
   for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step) {
-    const float x = input[i];
+    const float x = static_cast<float>(input[i]);
     if constexpr (Op == OrderedPointwiseOp::Gelu) {
-      output[i] = (x * 0.5f) * (1.0f + erff(x * 0.70710678118654752440f));
+      output[i] = static_cast<T>((x * 0.5f) * (1.0f + erff(x * 0.70710678118654752440f)));
     } else if constexpr (Op == OrderedPointwiseOp::GeluBackward) {
       const float cdf = 0.5f * (1.0f + erff(x * 0.70710678118654752440f));
       const float pdf = expf((-0.5f * x) * x) * 0.39894228040143267794f;
-      output[i] = left[i] * __fadd_rn(cdf, __fmul_rn(x, pdf));
+      output[i] = static_cast<T>(static_cast<float>(left[i]) * __fadd_rn(cdf, __fmul_rn(x, pdf)));
     } else if constexpr (Op == OrderedPointwiseOp::Addcmul) {
       output[i] = fmaf(value, __fmul_rn(left[i], right[i]), x);
     } else if constexpr (Op == OrderedPointwiseOp::Addcdiv) {
@@ -112,9 +113,9 @@ __global__ void OrderedPointwise(const float* input, const float* left, const fl
   }
 }
 
-template <OrderedPointwiseOp Op>
-cudaError_t LaunchOrderedPointwise(const float* input, const float* left, const float* right,
-                                     float* output, int64_t count, float value, cudaStream_t stream) {
+template <OrderedPointwiseOp Op, typename T>
+cudaError_t LaunchOrderedPointwise(const T* input, const T* left, const T* right, T* output,
+                                     int64_t count, float value, cudaStream_t stream) {
   constexpr int threads = 256;
   const int blocks = std::min<int64_t>((count - 1) / threads + 1, 65535);
   OrderedPointwise<Op><<<blocks, threads, 0, stream>>>(input, left, right, output, count, value);
@@ -153,16 +154,27 @@ cudaError_t LaunchPointwise(PointwiseOp op, bool bf16, const void* input, void* 
   return cudaGetLastError();
 }
 
-cudaError_t LaunchDivide(const float* left, const float* right, float* out,
-                         int64_t size, PointwiseLayout layout, cudaStream_t stream) {
+template <typename T>
+cudaError_t DivideOnStream(const T* left, const T* right, T* out,
+                           int64_t size, PointwiseLayout layout, cudaStream_t stream) {
   constexpr int threads = 256;
   const auto blocks = std::min<int64_t>(65535, (size - 1) / threads + 1);
   if (layout.dimensions == 0) {
-    Divide<true><<<blocks, threads, 0, stream>>>(left, right, out, size, layout);
+    Divide<T, true><<<blocks, threads, 0, stream>>>(left, right, out, size, layout);
   } else {
-    Divide<false><<<blocks, threads, 0, stream>>>(left, right, out, size, layout);
+    Divide<T, false><<<blocks, threads, 0, stream>>>(left, right, out, size, layout);
   }
   return cudaGetLastError();
+}
+
+cudaError_t LaunchDivide(const void* left, const void* right, void* output, int64_t size,
+                         bool fp16, PointwiseLayout layout, cudaStream_t stream) {
+  if (fp16) {
+    return DivideOnStream(static_cast<const c10::Half*>(left), static_cast<const c10::Half*>(right),
+                          static_cast<c10::Half*>(output), size, layout, stream);
+  }
+  return DivideOnStream(static_cast<const float*>(left), static_cast<const float*>(right),
+                        static_cast<float*>(output), size, layout, stream);
 }
 
 cudaError_t LaunchMultiply(const void* left, const void* right, void* output,
@@ -177,13 +189,25 @@ cudaError_t LaunchMultiply(const void* left, const void* right, void* output,
   return cudaGetLastError();
 }
 
-cudaError_t LaunchOrderedGelu(const float* input, const float* gradient, float* output,
-                               int64_t count, cudaStream_t stream) {
+template <typename T>
+cudaError_t OrderedGelu(const T* input, const T* gradient, T* output,
+                        int64_t count, cudaStream_t stream) {
   if (gradient) {
-    return LaunchOrderedPointwise<OrderedPointwiseOp::GeluBackward>(
+    return LaunchOrderedPointwise<OrderedPointwiseOp::GeluBackward, T>(
         input, gradient, nullptr, output, count, 0, stream);
   }
-  return LaunchOrderedPointwise<OrderedPointwiseOp::Gelu>(input, nullptr, nullptr, output, count, 0, stream);
+  return LaunchOrderedPointwise<OrderedPointwiseOp::Gelu, T>(
+      input, nullptr, nullptr, output, count, 0, stream);
+}
+
+cudaError_t LaunchOrderedGelu(const void* input, const void* gradient, void* output,
+                               int64_t count, bool fp16, cudaStream_t stream) {
+  if (fp16) {
+    return OrderedGelu(static_cast<const c10::Half*>(input), static_cast<const c10::Half*>(gradient),
+                        static_cast<c10::Half*>(output), count, stream);
+  }
+  return OrderedGelu(static_cast<const float*>(input), static_cast<const float*>(gradient),
+                      static_cast<float*>(output), count, stream);
 }
 
 cudaError_t LaunchOrderedAddProduct(float* input, const float* left, const float* right,
@@ -194,8 +218,15 @@ cudaError_t LaunchOrderedAddProduct(float* input, const float* left, const float
   return LaunchOrderedPointwise<OrderedPointwiseOp::Addcmul>(input, left, right, input, count, value, stream);
 }
 
-cudaError_t LaunchOrderedNeg(const float* input, float* output, int64_t count, cudaStream_t stream) {
-  return LaunchOrderedPointwise<OrderedPointwiseOp::Neg>(input, nullptr, nullptr, output, count, 0, stream);
+cudaError_t LaunchOrderedNeg(const void* input, void* output, int64_t count, bool fp16,
+                              cudaStream_t stream) {
+  if (fp16) {
+    return LaunchOrderedPointwise<OrderedPointwiseOp::Neg, c10::Half>(
+        static_cast<const c10::Half*>(input), nullptr, nullptr, static_cast<c10::Half*>(output),
+        count, 0, stream);
+  }
+  return LaunchOrderedPointwise<OrderedPointwiseOp::Neg, float>(
+      static_cast<const float*>(input), nullptr, nullptr, static_cast<float*>(output), count, 0, stream);
 }
 
 }  // namespace flagos::nvidia

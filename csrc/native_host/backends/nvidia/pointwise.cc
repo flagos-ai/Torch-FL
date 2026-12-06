@@ -17,9 +17,9 @@ namespace flagos::nvidia {
 
 namespace {
 
-bool OrderedFp32(const at::Tensor& tensor, c10::Device device) {
+bool OrderedTensor(const at::Tensor& tensor, c10::Device device, at::ScalarType dtype = at::kFloat) {
   return tensor.defined() && tensor.device() == device && device.is_privateuseone() &&
-      tensor.scalar_type() == at::kFloat && tensor.layout() == at::kStrided &&
+      tensor.scalar_type() == dtype && tensor.layout() == at::kStrided &&
       !tensor.is_neg() && !tensor.has_names();
 }
 
@@ -31,15 +31,16 @@ cudaStream_t CurrentStream(c10::Device device) {
 
 cudaError_t LaunchPointwise(PointwiseOp op, bool bf16, const void* input, void* output,
                             const int64_t size, float scalar, cudaStream_t stream);
-cudaError_t LaunchDivide(const float* left, const float* right, float* out,
-                         int64_t size, PointwiseLayout layout, cudaStream_t stream);
+cudaError_t LaunchDivide(const void* left, const void* right, void* output, int64_t size,
+                         bool fp16, PointwiseLayout layout, cudaStream_t stream);
 cudaError_t LaunchMultiply(const void* left, const void* right, void* output, int64_t count,
                             bool bf16, PointwiseLayout layout, cudaStream_t stream);
-cudaError_t LaunchOrderedGelu(const float* input, const float* gradient, float* output,
-                               int64_t count, cudaStream_t stream);
+cudaError_t LaunchOrderedGelu(const void* input, const void* gradient, void* output,
+                               int64_t count, bool fp16, cudaStream_t stream);
 cudaError_t LaunchOrderedAddProduct(float* input, const float* left, const float* right,
                                      int64_t count, float value, bool divide, cudaStream_t stream);
-cudaError_t LaunchOrderedNeg(const float* input, float* output, int64_t count, cudaStream_t stream);
+cudaError_t LaunchOrderedNeg(const void* input, void* output, int64_t count, bool fp16,
+                              cudaStream_t stream);
 
 at::Tensor TryPointwise(PointwiseOp op, const at::Tensor& input, float scalar) {
   const auto dtype = input.scalar_type();
@@ -63,9 +64,12 @@ at::Tensor TryPointwise(PointwiseOp op, const at::Tensor& input, float scalar) {
 }
 
 at::Tensor TryDivide(const at::Tensor& left, const at::Tensor& right) {
-  const bool promote = at::globalContext().deterministicAlgorithms() &&
+  const auto dtype = left.scalar_type();
+  const bool deterministic = at::globalContext().deterministicAlgorithms();
+  const bool fp16 = dtype == at::kHalf && deterministic;
+  const bool promote = dtype == at::kFloat && deterministic &&
       c10::isIntegralType(right.scalar_type(), true);
-  if (left.scalar_type() != at::kFloat || (right.scalar_type() != at::kFloat && !promote) ||
+  if ((dtype != at::kFloat && !fp16) || (right.scalar_type() != dtype && !promote) ||
       !left.device().is_privateuseone() || left.device() != right.device() ||
       left.layout() != at::kStrided || right.layout() != at::kStrided ||
       left.is_neg() || right.is_neg() || left.has_names() || right.has_names()) {
@@ -79,17 +83,17 @@ at::Tensor TryDivide(const at::Tensor& left, const at::Tensor& right) {
   PointwiseLayout layout{};
   if (!iter.is_contiguous()) {
     layout.dimensions = iter.ndim();
+    const auto bytes = iter.element_size(0);
     for (int dim = 0; dim < iter.ndim(); ++dim) {
       layout.sizes[dim] = iter.shape()[dim];
       for (int arg = 0; arg < 3; ++arg)
-        layout.strides[arg][dim] = iter.strides(arg)[dim] / sizeof(float);
+        layout.strides[arg][dim] = iter.strides(arg)[dim] / bytes;
     }
   }
   const c10::OptionalDeviceGuard guard(left.device());
   const auto queue = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(left.device().index()));
   const auto status = LaunchDivide(
-      static_cast<const float*>(iter.data_ptr(1)), static_cast<const float*>(iter.data_ptr(2)),
-      static_cast<float*>(iter.data_ptr(0)), iter.numel(), layout, queue);
+      iter.data_ptr(1), iter.data_ptr(2), iter.data_ptr(0), iter.numel(), fp16, layout, queue);
   TORCH_CHECK(status == cudaSuccess, "NVIDIA SDK divide launch failed: ",
               cudaGetErrorString(status));
   return iter.output();
@@ -144,17 +148,20 @@ at::Tensor TryMultiply(const at::Tensor& left, const at::Tensor& right) {
 
 at::Tensor TryOrderedGelu(const at::Tensor& input, const at::Tensor& gradient) {
   const auto device = input.device();
-  if (!at::globalContext().deterministicAlgorithms() || !OrderedFp32(input, device)) return {};
+  const auto dtype = input.scalar_type();
+  if (!at::globalContext().deterministicAlgorithms() ||
+      (dtype != at::kFloat && dtype != at::kHalf) || !OrderedTensor(input, device, dtype)) return {};
   const bool backward = gradient.defined();
-  if (backward && (!OrderedFp32(gradient, device) || !gradient.sizes().equals(input.sizes()))) return {};
+  if (backward && (!OrderedTensor(gradient, device, dtype) ||
+                   !gradient.sizes().equals(input.sizes()))) return {};
   const c10::OptionalDeviceGuard guard(device);
   const auto source = input.contiguous();
   const auto upstream = backward ? gradient.contiguous() : at::Tensor();
   auto output = at::empty(source.sizes(), source.options());
   if (!output.numel()) return output;
   const auto status = LaunchOrderedGelu(
-      source.const_data_ptr<float>(), backward ? upstream.const_data_ptr<float>() : nullptr,
-      output.mutable_data_ptr<float>(), output.numel(), CurrentStream(device));
+      source.const_data_ptr(), backward ? upstream.const_data_ptr() : nullptr,
+      output.mutable_data_ptr(), output.numel(), dtype == at::kHalf, CurrentStream(device));
   TORCH_CHECK(status == cudaSuccess, "NVIDIA ordered GELU failed: ", cudaGetErrorString(status));
   return output;
 }
@@ -164,7 +171,7 @@ bool TryOrderedAddProduct(at::Tensor& input, const at::Tensor& left, const at::T
   const auto device = input.device();
   if (!at::globalContext().deterministicAlgorithms() || value.isComplex()) return false;
   for (const auto* tensor : {static_cast<const at::Tensor*>(&input), &left, &right}) {
-    if (!OrderedFp32(*tensor, device) || !tensor->is_contiguous() ||
+    if (!OrderedTensor(*tensor, device) || !tensor->is_contiguous() ||
         !tensor->sizes().equals(input.sizes())) return false;
   }
   at::assert_no_partial_overlap(input, left);
@@ -180,14 +187,16 @@ bool TryOrderedAddProduct(at::Tensor& input, const at::Tensor& left, const at::T
 
 at::Tensor TryOrderedNeg(const at::Tensor& input) {
   const auto device = input.device();
-  if (!at::globalContext().deterministicAlgorithms() || !OrderedFp32(input, device) ||
-      !input.is_non_overlapping_and_dense() || input.is_contiguous()) return {};
+  const auto dtype = input.scalar_type();
+  if (!at::globalContext().deterministicAlgorithms() || !OrderedTensor(input, device, dtype) ||
+      (dtype != at::kHalf && dtype != at::kFloat) ||
+      !input.is_non_overlapping_and_dense() || (dtype == at::kFloat && input.is_contiguous())) return {};
   const c10::OptionalDeviceGuard guard(device);
   auto output = at::empty_strided(input.sizes(), input.strides(), input.options());
   if (!output.numel()) return output;
-  const auto status = LaunchOrderedNeg(input.const_data_ptr<float>(), output.mutable_data_ptr<float>(),
-                                       input.numel(), CurrentStream(device));
-  TORCH_CHECK(status == cudaSuccess, "NVIDIA strided negation failed: ", cudaGetErrorString(status));
+  const auto status = LaunchOrderedNeg(input.const_data_ptr(), output.mutable_data_ptr(),
+                                       output.numel(), dtype == at::kHalf, CurrentStream(device));
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA ordered negation failed: ", cudaGetErrorString(status));
   return output;
 }
 

@@ -16,7 +16,9 @@
 #include <math_constants.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <limits>
+#include <type_traits>
 
 namespace flagos::nvidia {
 namespace {
@@ -28,8 +30,9 @@ constexpr int kRowThreads = 128;
 constexpr int kVectorWidth = 4;
 constexpr unsigned kWarpMask = 0xffffffffu;
 
-struct alignas(16) Vector {
-  float values[kVectorWidth];
+template <typename T>
+struct alignas(sizeof(T) * kVectorWidth) LayerNormVector {
+  T values[kVectorWidth];
 };
 
 struct Moments {
@@ -44,9 +47,10 @@ __device__ Moments MergeMoments(Moments a, Moments b, float count) {
           fmaf(delta * delta, count * 0.5f, a.m2 + b.m2)};
 }
 
-__global__ void OrderedLayerNorm(const Vector* input, const Vector* weight,
-                                 const Vector* bias, Vector* output, float* mean,
-                                 float* rstd, int width, float epsilon) {
+template <typename T>
+__global__ void OrderedLayerNorm(const LayerNormVector<T>* input, const LayerNormVector<T>* weight,
+                                 const LayerNormVector<T>* bias, LayerNormVector<T>* output,
+                                 float* mean, float* rstd, int width, float epsilon) {
   const int vectors = width / kVectorWidth;
   const auto base = int64_t(blockIdx.x) * vectors;
   Moments moments{};
@@ -87,11 +91,11 @@ __global__ void OrderedLayerNorm(const Vector* input, const Vector* weight,
     const auto x = input[base + v];
     const auto gamma = weight[v];
     const auto beta = bias[v];
-    Vector result;
+    LayerNormVector<T> result;
 #pragma unroll
     for (int j = 0; j < kVectorWidth; ++j) {
-      const float scaled = (x.values[j] - row.mean) * row.m2;
-      result.values[j] = fmaf(gamma.values[j], scaled, beta.values[j]);
+      const float scaled = (float(x.values[j]) - row.mean) * row.m2;
+      result.values[j] = static_cast<T>(fmaf(float(gamma.values[j]), scaled, float(beta.values[j])));
     }
     output[base + v] = result;
   }
@@ -111,9 +115,11 @@ __device__ RowGradient WarpSum(RowGradient x) {
   return x;
 }
 
+template <typename T>
 __global__ void OrderedLayerNormInputGrad(
-    const Vector* gradient, const Vector* input, const float* mean, const float* rstd,
-    const Vector* weight, Vector* grad_input, int width) {
+    const LayerNormVector<T>* gradient, const LayerNormVector<T>* input, const float* mean,
+    const float* rstd, const LayerNormVector<T>* weight, LayerNormVector<T>* grad_input,
+    int width) {
   const int vectors = width / kVectorWidth;
   const auto base = int64_t(blockIdx.x) * vectors;
   const float row_mean = mean[blockIdx.x];
@@ -125,9 +131,9 @@ __global__ void OrderedLayerNormInputGrad(
     const auto gamma = weight[v];
 #pragma unroll
     for (int j = 0; j < kVectorWidth; ++j) {
-      const float weighted = __fmul_rn(dy.values[j], gamma.values[j]);
+      const float weighted = __fmul_rn(float(dy.values[j]), float(gamma.values[j]));
       sums.sum = __fadd_rn(sums.sum, weighted);
-      sums.scaled_sum = fmaf(weighted * (x.values[j] - row_mean),
+      sums.scaled_sum = fmaf(weighted * (float(x.values[j]) - row_mean),
                              inverse, sums.scaled_sum);
     }
   }
@@ -146,23 +152,22 @@ __global__ void OrderedLayerNormInputGrad(
     const auto dy = gradient[base + v];
     const auto x = input[base + v];
     const auto gamma = weight[v];
-    Vector result;
+    LayerNormVector<T> result;
 #pragma unroll
     for (int j = 0; j < kVectorWidth; ++j) {
-      const float normalized = (x.values[j] - row_mean) * inverse;
+      const float normalized = (float(x.values[j]) - row_mean) * inverse;
       const float correction = normalized * sums.scaled_sum;
-      const float value = fmaf(float(width) * gamma.values[j], dy.values[j], -correction);
-      result.values[j] = (value - sums.sum) * factor;
+      const float value = fmaf(float(width) * float(gamma.values[j]), float(dy.values[j]), -correction);
+      result.values[j] = static_cast<T>((value - sums.sum) * factor);
     }
     grad_input[base + v] = result;
   }
 }
 
-template <int Groups>
-__global__ void OrderedLayerNormAffineGrad(const float* gradient, const float* input,
+template <typename T, int Groups>
+__global__ void OrderedLayerNormAffineGrad(const T* gradient, const T* input,
                                            const float* mean, const float* rstd,
-                                           float* grad_weight, float* grad_bias,
-                                           int rows, int width) {
+                                           T* grad_weight, T* grad_bias, int rows, int width) {
   constexpr int rows_per_group = 8;
   const int channel = blockIdx.x * kWarp + threadIdx.x;
   float dg = 0;
@@ -173,7 +178,7 @@ __global__ void OrderedLayerNormAffineGrad(const float* gradient, const float* i
       const int row = base + offset;
       const auto index = int64_t(row) * width + channel;
       const float dy = gradient[index];
-      if (grad_weight) dg = fmaf(dy * (input[index] - mean[row]), rstd[row], dg);
+      if (grad_weight) dg = fmaf(dy * (float(input[index]) - mean[row]), rstd[row], dg);
       if (grad_bias) db += dy;
     }
   }
@@ -197,18 +202,18 @@ __global__ void OrderedLayerNormAffineGrad(const float* gradient, const float* i
       }
       if (threadIdx.x == 0) {
         const int feature = blockIdx.x * kWarp + col;
-        if (grad_weight) grad_weight[feature] = part.sum;
-        if (grad_bias) grad_bias[feature] = part.scaled_sum;
+        if (grad_weight) grad_weight[feature] = static_cast<T>(part.sum);
+        if (grad_bias) grad_bias[feature] = static_cast<T>(part.scaled_sum);
       }
     }
   } else {
-    if (grad_weight) grad_weight[channel] = dg;
-    if (grad_bias) grad_bias[channel] = db;
+    if (grad_weight) grad_weight[channel] = static_cast<T>(dg);
+    if (grad_bias) grad_bias[channel] = static_cast<T>(db);
   }
 }
 
-template <int Lanes, int Items, bool Log, bool Backward>
-__global__ void OrderedSoftmax(const float* input, const float* gradient, float* output,
+template <typename T, int Lanes, int Items, bool Log, bool Backward>
+__global__ void OrderedSoftmax(const T* input, const T* gradient, T* output,
                                int rows, int width) {
   const int row = blockIdx.x * (blockDim.x / Lanes) + threadIdx.x / Lanes;
   const int lane = threadIdx.x % Lanes;
@@ -220,10 +225,12 @@ __global__ void OrderedSoftmax(const float* input, const float* gradient, float*
   for (int i = 0; i < Items; ++i) {
     const int col = lane + i * Lanes;
     const bool present = row < rows && col < width;
-    values[i] = present ? input[base + col] : (Backward ? 0.0f : -CUDART_INF_F);
+    values[i] = present ? static_cast<float>(input[base + col])
+                        : (Backward ? 0.0f : -CUDART_INF_F);
     if constexpr (Backward) {
-      const auto dy = present ? gradient[base + col] : 0.0f;
-      grads[i] = Log ? dy : __fmul_rn(dy, values[i]);
+      const float dy = present ? static_cast<float>(gradient[base + col]) : 0.0f;
+      // CUDA softmax backward reduces grad_output * output in the input dtype.
+      grads[i] = Log ? dy : static_cast<float>(static_cast<T>(__fmul_rn(dy, values[i])));
     } else {
       maximum = maximum > values[i] ? maximum : values[i];
     }
@@ -266,29 +273,29 @@ __global__ void OrderedSoftmax(const float* input, const float* gradient, float*
     } else {
       result = __fdiv_rn(values[i], sum);
     }
-    output[base + col] = result;
+    output[base + col] = static_cast<T>(result);
   }
 }
 
-template <int Padded, bool Log, bool Backward>
-void SoftmaxOnStream(const float* input, const float* gradient, float* output,
+template <typename T, int Padded, bool Log, bool Backward>
+void SoftmaxOnStream(const T* input, const T* gradient, T* output,
                      int rows, int width, cudaStream_t stream) {
   constexpr int lanes = std::min(Padded, kWarp);
   constexpr int rows_per_block = kRowThreads / lanes;
-  OrderedSoftmax<lanes, Padded / lanes, Log, Backward>
+  OrderedSoftmax<T, lanes, Padded / lanes, Log, Backward>
       <<<(rows - 1) / rows_per_block + 1, kRowThreads, 0, stream>>>(
           input, gradient, output, rows, width);
 }
 
-template <bool Log, bool Backward>
-cudaError_t LaunchSoftmax(const float* input, const float* gradient, float* output,
+template <bool Log, bool Backward, typename T>
+cudaError_t LaunchSoftmax(const T* input, const T* gradient, T* output,
                           int rows, int width, cudaStream_t stream) {
   int padded = 1;
   while (padded < width) padded *= 2;
   switch (padded) {
 #define FLAGOS_SOFTMAX_CASE(Padded)                                                  \
     case Padded:                                                                    \
-      SoftmaxOnStream<Padded, Log, Backward>(input, gradient, output, rows, width, stream); \
+      SoftmaxOnStream<T, Padded, Log, Backward>(input, gradient, output, rows, width, stream); \
       break
     FLAGOS_SOFTMAX_CASE(1);
     FLAGOS_SOFTMAX_CASE(2);
@@ -302,9 +309,91 @@ cudaError_t LaunchSoftmax(const float* input, const float* gradient, float* outp
     FLAGOS_SOFTMAX_CASE(512);
     FLAGOS_SOFTMAX_CASE(1024);
 #undef FLAGOS_SOFTMAX_CASE
+    case 2048:
+      if constexpr (!Backward) {
+        SoftmaxOnStream<T, 2048, Log, Backward>(input, gradient, output, rows, width, stream);
+        break;
+      }
+      return cudaErrorInvalidValue;
     default: return cudaErrorInvalidValue;
   }
   return cudaGetLastError();
+}
+
+template <bool Maximum>
+__device__ float ReduceSoftmaxWarp(float value) {
+#pragma unroll
+  for (int gap = kWarp / 2; gap; gap /= 2) {
+    const float other = __shfl_down_sync(kWarpMask, value, gap);
+    if constexpr (Maximum) value = value < other ? other : value;
+    else value += other;
+  }
+  return value;
+}
+
+template <bool Maximum>
+__device__ float ReduceSoftmaxBlock(float value, float* partials) {
+  const int lane = threadIdx.x % kWarp;
+  const int warp = threadIdx.x / kWarp;
+  value = ReduceSoftmaxWarp<Maximum>(value);
+  __syncthreads();
+  if (lane == 0) partials[warp] = value;
+  __syncthreads();
+  if (warp == 0) {
+    const float partial = lane < blockDim.x / kWarp ? partials[lane] : (Maximum ? -FLT_MAX : 0.0f);
+    const float result = ReduceSoftmaxWarp<Maximum>(partial);
+    if (lane == 0) partials[0] = result;
+  }
+  __syncthreads();
+  return partials[0];
+}
+
+template <typename T, bool Log>
+__global__ void OrderedWideSoftmax(const T* input, T* output, int width) {
+  __shared__ float partials[kWarp];
+  const int64_t row = int64_t(blockIdx.x) * width;
+  float offset_max = -FLT_MAX;
+  for (int col = threadIdx.x; col < width; col += blockDim.x)
+    offset_max = fmaxf(offset_max, float(input[row + col]));
+  const float maximum = ReduceSoftmaxBlock<true>(offset_max, partials);
+  float offset_sum = 0;
+  for (int col = threadIdx.x; col < width; col += blockDim.x)
+    offset_sum += expf(float(input[row + col]) - maximum);
+  float sum = ReduceSoftmaxBlock<false>(offset_sum, partials);
+  if constexpr (Log) sum = logf(sum);
+  for (int col = threadIdx.x; col < width; col += blockDim.x) {
+    const float shifted = float(input[row + col]) - maximum;
+    output[row + col] = static_cast<T>(Log ? shifted - sum : __fdiv_rn(expf(shifted), sum));
+  }
+}
+
+constexpr int kSoftmaxVectorBytes = 16;
+
+template <typename T, bool Log>
+__device__ float SoftmaxGradient(const T* input, const T* gradient, int64_t index) {
+  const float dy = float(gradient[index]);
+  if constexpr (Log) return dy;
+  return static_cast<float>(static_cast<T>(__fmul_rn(dy, float(input[index]))));
+}
+
+template <typename T, bool Log>
+__global__ void OrderedWideSoftmaxBackward(const T* input, const T* gradient, T* output, int width) {
+  __shared__ float partials[kWarp];
+  constexpr int vector = kSoftmaxVectorBytes / sizeof(T);
+  const int64_t row = int64_t(blockIdx.x) * width;
+  float offset_sum = 0;
+  for (int col = threadIdx.x * vector; col < width; col += blockDim.x * vector) {
+#pragma unroll
+    for (int i = 0; i < vector; ++i)
+      offset_sum += SoftmaxGradient<T, Log>(input, gradient, row + col + i);
+  }
+  const float sum = ReduceSoftmaxBlock<false>(offset_sum, partials);
+  for (int col = threadIdx.x; col < width; col += blockDim.x) {
+    const auto index = row + col;
+    const float value = float(input[index]);
+    const float term = Log ? expf(value) : value;
+    output[index] = static_cast<T>(fmaf(-sum, term, SoftmaxGradient<T, Log>(input, gradient, index)));
+  }
 }
 
 constexpr int kNormThreads = 128;
@@ -379,54 +468,78 @@ __global__ void LayerNorm(const NormVector* input, const NormVector* weight,
   }
 }
 
-cudaError_t LaunchOrderedLayerNorm(const float* input, const float* weight, const float* bias,
-                                   float* output, float* mean, float* rstd,
+template <typename T>
+cudaError_t LaunchOrderedLayerNorm(const T* input, const T* weight, const T* bias,
+                                   T* output, float* mean, float* rstd,
                                    int rows, int width, float epsilon, cudaStream_t stream) {
   OrderedLayerNorm<<<rows, kRowThreads, 0, stream>>>(
-      reinterpret_cast<const Vector*>(input), reinterpret_cast<const Vector*>(weight),
-      reinterpret_cast<const Vector*>(bias), reinterpret_cast<Vector*>(output),
+      reinterpret_cast<const LayerNormVector<T>*>(input), reinterpret_cast<const LayerNormVector<T>*>(weight),
+      reinterpret_cast<const LayerNormVector<T>*>(bias), reinterpret_cast<LayerNormVector<T>*>(output),
       mean, rstd, width, epsilon);
   return cudaGetLastError();
 }
 
+template <typename T>
 cudaError_t LaunchOrderedLayerNormBackward(
-    const float* gradient, const float* input, const float* mean, const float* rstd,
-    const float* weight, float* grad_input, float* grad_weight, float* grad_bias,
+    const T* gradient, const T* input, const float* mean, const float* rstd,
+    const T* weight, T* grad_input, T* grad_weight, T* grad_bias,
     int rows, int width, cudaStream_t stream) {
   if (grad_input) {
     OrderedLayerNormInputGrad<<<rows, kRowThreads, 0, stream>>>(
-        reinterpret_cast<const Vector*>(gradient), reinterpret_cast<const Vector*>(input),
-        mean, rstd, reinterpret_cast<const Vector*>(weight),
-        reinterpret_cast<Vector*>(grad_input), width);
+        reinterpret_cast<const LayerNormVector<T>*>(gradient), reinterpret_cast<const LayerNormVector<T>*>(input),
+        mean, rstd, reinterpret_cast<const LayerNormVector<T>*>(weight),
+        reinterpret_cast<LayerNormVector<T>*>(grad_input), width);
     const auto status = cudaGetLastError();
     if (status != cudaSuccess) return status;
   }
   if (!(grad_weight || grad_bias)) return cudaSuccess;
   const int blocks = width / kWarp;
   if (rows < 64) {
-    OrderedLayerNormAffineGrad<1><<<blocks, kWarp, 0, stream>>>(
+    OrderedLayerNormAffineGrad<T, 1><<<blocks, kWarp, 0, stream>>>(
         gradient, input, mean, rstd, grad_weight, grad_bias, rows, width);
   } else if (rows < 128) {
-    OrderedLayerNormAffineGrad<8><<<blocks, dim3(kWarp, 8), 0, stream>>>(
+    OrderedLayerNormAffineGrad<T, 8><<<blocks, dim3(kWarp, 8), 0, stream>>>(
         gradient, input, mean, rstd, grad_weight, grad_bias, rows, width);
   } else if (rows < 256) {
-    OrderedLayerNormAffineGrad<16><<<blocks, dim3(kWarp, 16), 0, stream>>>(
+    OrderedLayerNormAffineGrad<T, 16><<<blocks, dim3(kWarp, 16), 0, stream>>>(
         gradient, input, mean, rstd, grad_weight, grad_bias, rows, width);
   } else {
-    OrderedLayerNormAffineGrad<32><<<blocks, dim3(kWarp, 32), 0, stream>>>(
+    OrderedLayerNormAffineGrad<T, 32><<<blocks, dim3(kWarp, 32), 0, stream>>>(
         gradient, input, mean, rstd, grad_weight, grad_bias, rows, width);
   }
   return cudaGetLastError();
 }
 
-cudaError_t LaunchOrderedSoftmax(const float* input, const float* gradient, float* output,
+template <typename T>
+cudaError_t LaunchOrderedSoftmax(const T* input, const T* gradient, T* output,
                                   int rows, int width, bool log, cudaStream_t stream) {
-  if (log) {
-    if (gradient) return LaunchSoftmax<true, true>(input, gradient, output, rows, width, stream);
-    return LaunchSoftmax<true, false>(input, nullptr, output, rows, width, stream);
+  // CUDA ATen maps the wide forward rows across 1024 threads and
+  // reduces 16-byte groups per thread in backward.
+  if (gradient && width > 1024) {
+    constexpr int vector = kSoftmaxVectorBytes / sizeof(T);
+    const int groups = std::min(width / vector, 1024) / 2;
+    const int threads = std::max(kWarp, static_cast<int>(c10::llvm::PowerOf2Ceil(groups)));
+    if (log) {
+      OrderedWideSoftmaxBackward<T, true><<<rows, threads, 0, stream>>>(input, gradient, output, width);
+    } else {
+      OrderedWideSoftmaxBackward<T, false><<<rows, threads, 0, stream>>>(input, gradient, output, width);
+    }
+    return cudaGetLastError();
   }
-  if (gradient) return LaunchSoftmax<false, true>(input, gradient, output, rows, width, stream);
-  return LaunchSoftmax<false, false>(input, nullptr, output, rows, width, stream);
+  if (width > 2048) {
+    if (log) {
+      OrderedWideSoftmax<T, true><<<rows, 1024, 0, stream>>>(input, output, width);
+    } else {
+      OrderedWideSoftmax<T, false><<<rows, 1024, 0, stream>>>(input, output, width);
+    }
+    return cudaGetLastError();
+  }
+  if (log) {
+    if (gradient) return LaunchSoftmax<true, true, T>(input, gradient, output, rows, width, stream);
+    return LaunchSoftmax<true, false, T>(input, nullptr, output, rows, width, stream);
+  }
+  if (gradient) return LaunchSoftmax<false, true, T>(input, gradient, output, rows, width, stream);
+  return LaunchSoftmax<false, false, T>(input, nullptr, output, rows, width, stream);
 }
 
 cudaError_t LaunchLayerNorm(const void* input, const void* weight, const void* bias,
@@ -446,13 +559,15 @@ bool OrderedLayerNormShape(int64_t rows, int64_t width) {
       c10::llvm::isPowerOf2_64(width);
 }
 
-bool AlignedFp32(const at::Tensor& tensor) {
-  return tensor.is_contiguous() && reinterpret_cast<uintptr_t>(tensor.const_data_ptr()) % 16 == 0;
+bool AlignedLayerNormVector(const at::Tensor& tensor) {
+  return tensor.is_contiguous() &&
+      reinterpret_cast<uintptr_t>(tensor.const_data_ptr()) %
+          (kVectorWidth * tensor.element_size()) == 0;
 }
 
-bool OrderedFp32(const at::Tensor& tensor, c10::Device device) {
+bool OrderedSoftmaxTensor(const at::Tensor& tensor, c10::Device device, at::ScalarType dtype) {
   return tensor.defined() && tensor.device() == device && device.is_privateuseone() &&
-      tensor.scalar_type() == at::kFloat && tensor.layout() == at::kStrided &&
+      tensor.scalar_type() == dtype && tensor.layout() == at::kStrided &&
       !tensor.is_neg() && !tensor.has_names();
 }
 
@@ -462,21 +577,34 @@ cudaStream_t CurrentStream(c10::Device device) {
 
 at::Tensor TryLastDimSoftmax(const at::Tensor& input, const at::Tensor& gradient, int64_t dim, bool log) {
   const auto device = input.device();
-  if (!at::globalContext().deterministicAlgorithms() || !OrderedFp32(input, device) ||
-      input.dim() == 0 || (dim != -1 && dim != input.dim() - 1) ||
-      input.size(-1) > 1024 ||
-      (input.size(-1) && input.numel() / input.size(-1) > std::numeric_limits<int>::max())) return {};
+  const auto dtype = input.scalar_type();
+  if (!at::globalContext().deterministicAlgorithms() ||
+      (dtype != at::kFloat && dtype != at::kHalf) || !OrderedSoftmaxTensor(input, device, dtype) ||
+      input.dim() == 0 || (dim != -1 && dim != input.dim() - 1)) return {};
+  const auto width = input.size(-1);
   const bool backward = gradient.defined();
-  if (backward && (!OrderedFp32(gradient, device) || !gradient.sizes().equals(input.sizes()))) return {};
+  const bool wide_backward = backward && width > 1024;
+  constexpr int max_width = 9 * 1024;
+  const auto vector_width = kSoftmaxVectorBytes / input.element_size();
+  if (width > max_width || (width && input.numel() / width > std::numeric_limits<int>::max()) ||
+      (wide_backward && width % vector_width != 0) ||
+      (backward && (!OrderedSoftmaxTensor(gradient, device, dtype) ||
+                    !gradient.sizes().equals(input.sizes())))) return {};
   const c10::OptionalDeviceGuard guard(device);
   auto output = at::empty(input.sizes(), input.options());
   if (!output.numel()) return output;
   const auto data = input.contiguous();
   const auto dy = backward ? gradient.contiguous() : at::Tensor();
-  const auto width = input.size(-1);
-  const auto status = LaunchOrderedSoftmax(
-      data.const_data_ptr<float>(), backward ? dy.const_data_ptr<float>() : nullptr,
-      output.mutable_data_ptr<float>(), input.numel() / width, width, log, CurrentStream(device));
+  if (wide_backward &&
+      (reinterpret_cast<uintptr_t>(data.const_data_ptr()) % kSoftmaxVectorBytes ||
+       reinterpret_cast<uintptr_t>(dy.const_data_ptr()) % kSoftmaxVectorBytes)) return {};
+  const int rows = input.numel() / width;
+  const auto stream = CurrentStream(device);
+  const auto status = dtype == at::kFloat
+      ? LaunchOrderedSoftmax(data.const_data_ptr<float>(), backward ? dy.const_data_ptr<float>() : nullptr,
+                            output.mutable_data_ptr<float>(), rows, width, log, stream)
+      : LaunchOrderedSoftmax(data.const_data_ptr<c10::Half>(), backward ? dy.const_data_ptr<c10::Half>() : nullptr,
+                            output.mutable_data_ptr<c10::Half>(), rows, width, log, stream);
   TORCH_CHECK(status == cudaSuccess, "NVIDIA ordered softmax failed: ", cudaGetErrorString(status));
   return output;
 }
@@ -489,7 +617,7 @@ at::Tensor TryOrderedSoftmax(const at::Tensor& input, int64_t dim, bool half_to_
 
 at::Tensor TryOrderedSoftmaxBackward(const at::Tensor& gradient, const at::Tensor& output,
                                      int64_t dim, c10::ScalarType input_dtype, bool log) {
-  return input_dtype == at::kFloat ? TryLastDimSoftmax(output, gradient, dim, log) : at::Tensor();
+  return input_dtype == output.scalar_type() ? TryLastDimSoftmax(output, gradient, dim, log) : at::Tensor();
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> TryLayerNorm(
@@ -498,7 +626,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> TryLayerNorm(
   const auto device = input.device();
   if (!device.is_privateuseone()) return {};
   const auto dtype = input.scalar_type();
-  if (dtype != at::kBFloat16 && dtype != at::kFloat) return {};
+  if (dtype != at::kBFloat16 && dtype != at::kFloat && dtype != at::kHalf) return {};
   for (const auto* tensor : {&input, &weight, &bias}) {
     if (!tensor->defined() || tensor->device() != device ||
         tensor->scalar_type() != dtype || tensor->layout() != at::kStrided ||
@@ -512,13 +640,14 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> TryLayerNorm(
       (input.requires_grad() || weight.requires_grad() || bias.requires_grad())) {
     return {};
   }
-  const auto [rows, width] =
-      at::native::_check_layer_norm_inputs(input, normalized_shape, weight, bias);
+  const auto shape = at::native::_check_layer_norm_inputs(input, normalized_shape, weight, bias);
+  const auto rows = std::get<0>(shape);
+  const auto width = std::get<1>(shape);
   if (width % 4 || width > (1 << std::numeric_limits<float>::digits) ||
       rows > std::numeric_limits<int>::max()) {
     return {};
   }
-  if (dtype == at::kFloat && !OrderedLayerNormShape(rows, width)) return {};
+  if (dtype != at::kBFloat16 && !OrderedLayerNormShape(rows, width)) return {};
   auto stats_shape = input.sizes().vec();
   std::fill(stats_shape.end() - normalized_shape.size(), stats_shape.end(), 1);
   const c10::OptionalDeviceGuard guard(device);
@@ -526,14 +655,23 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> TryLayerNorm(
   auto mean = at::empty(stats_shape, input.options().dtype(at::kFloat));
   auto rstd = at::empty(stats_shape, input.options().dtype(at::kFloat));
   const auto queue = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(device.index()));
-  const auto status = dtype == at::kFloat
-      ? LaunchOrderedLayerNorm(
-          input.const_data_ptr<float>(), weight.const_data_ptr<float>(), bias.const_data_ptr<float>(),
-          output.mutable_data_ptr<float>(), mean.mutable_data_ptr<float>(), rstd.mutable_data_ptr<float>(),
-          rows, width, epsilon, queue)
-      : LaunchLayerNorm(input.const_data_ptr(), weight.const_data_ptr(), bias.const_data_ptr(),
-          output.mutable_data_ptr(), mean.mutable_data_ptr<float>(), rstd.mutable_data_ptr<float>(),
-          rows, width, epsilon, queue);
+  auto launch_ordered = [&](auto scalar) {
+    using T = decltype(scalar);
+    return LaunchOrderedLayerNorm(
+        input.const_data_ptr<T>(), weight.const_data_ptr<T>(), bias.const_data_ptr<T>(),
+        output.mutable_data_ptr<T>(), mean.mutable_data_ptr<float>(), rstd.mutable_data_ptr<float>(),
+        rows, width, epsilon, queue);
+  };
+  cudaError_t status;
+  if (dtype == at::kBFloat16) {
+    status = LaunchLayerNorm(input.const_data_ptr(), weight.const_data_ptr(), bias.const_data_ptr(),
+                             output.mutable_data_ptr(), mean.mutable_data_ptr<float>(),
+                             rstd.mutable_data_ptr<float>(), rows, width, epsilon, queue);
+  } else if (dtype == at::kHalf) {
+    status = launch_ordered(c10::Half{});
+  } else {
+    status = launch_ordered(float{});
+  }
   TORCH_CHECK(status == cudaSuccess, "NVIDIA layer norm failed: ",
               cudaGetErrorString(status));
   return {output, mean, rstd};
@@ -544,12 +682,16 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> TryOrderedLayerNor
     const at::Tensor& rstd, const at::Tensor& weight, const at::Tensor& bias,
     std::array<bool, 3> output_mask, int64_t rows, int64_t width) {
   const auto device = input.device();
-  if (!device.is_privateuseone() || !OrderedLayerNormShape(rows, width)) return std::nullopt;
-  for (const auto* tensor : {&input, &gradient, &mean, &rstd, &weight, &bias}) {
-    if (!tensor->defined() || tensor->device() != device || tensor->scalar_type() != at::kFloat ||
-        tensor->layout() != at::kStrided || tensor->is_neg() || tensor->has_names()) {
-      return std::nullopt;
-    }
+  const auto dtype = input.scalar_type();
+  if (!device.is_privateuseone() || (dtype != at::kFloat && dtype != at::kHalf) ||
+      !OrderedLayerNormShape(rows, width)) return std::nullopt;
+  auto valid = [&](const at::Tensor& tensor, at::ScalarType expected) {
+    return tensor.defined() && tensor.device() == device && tensor.scalar_type() == expected &&
+        tensor.layout() == at::kStrided && !tensor.is_neg() && !tensor.has_names();
+  };
+  if (!valid(input, dtype) || !valid(gradient, dtype) || !valid(weight, dtype) ||
+      !valid(bias, dtype) || !valid(mean, at::kFloat) || !valid(rstd, at::kFloat)) {
+    return std::nullopt;
   }
   const int groups = rows < 64 ? 1 : rows < 128 ? 8 : rows < 256 ? 16 : 32;
   if ((output_mask[1] || output_mask[2]) && rows % (8 * groups) != 0) return std::nullopt;
@@ -557,20 +699,25 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> TryOrderedLayerNor
   const auto x = input.contiguous();
   const auto dy = gradient.contiguous();
   const auto gamma = weight.contiguous();
-  if (!AlignedFp32(x) || !AlignedFp32(dy) || !AlignedFp32(gamma)) return std::nullopt;
+  if (!AlignedLayerNormVector(x) || !AlignedLayerNormVector(dy) ||
+      !AlignedLayerNormVector(gamma)) return std::nullopt;
   const auto mu = mean.contiguous();
   const auto inv = rstd.contiguous();
   auto dx = output_mask[0] ? at::empty(input.sizes(), input.options()) : at::Tensor();
   auto dg = output_mask[1] ? at::empty(weight.sizes(), weight.options()) : at::Tensor();
   auto db = output_mask[2] ? at::empty(bias.sizes(), bias.options()) : at::Tensor();
   const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(device.index()));
-  const auto status = LaunchOrderedLayerNormBackward(
-      dy.const_data_ptr<float>(), x.const_data_ptr<float>(), mu.const_data_ptr<float>(),
-      inv.const_data_ptr<float>(), gamma.const_data_ptr<float>(),
-      dx.defined() ? dx.mutable_data_ptr<float>() : nullptr,
-      dg.defined() ? dg.mutable_data_ptr<float>() : nullptr,
-      db.defined() ? db.mutable_data_ptr<float>() : nullptr,
-      rows, width, stream);
+  auto launch = [&](auto scalar) {
+    using T = decltype(scalar);
+    return LaunchOrderedLayerNormBackward(
+        dy.const_data_ptr<T>(), x.const_data_ptr<T>(), mu.const_data_ptr<float>(),
+        inv.const_data_ptr<float>(), gamma.const_data_ptr<T>(),
+        dx.defined() ? dx.mutable_data_ptr<T>() : nullptr,
+        dg.defined() ? dg.mutable_data_ptr<T>() : nullptr,
+        db.defined() ? db.mutable_data_ptr<T>() : nullptr,
+        rows, width, stream);
+  };
+  const auto status = dtype == at::kHalf ? launch(c10::Half{}) : launch(float{});
   TORCH_CHECK(status == cudaSuccess, "NVIDIA layer norm backward failed: ", cudaGetErrorString(status));
   return std::make_tuple(std::move(dx), std::move(dg), std::move(db));
 }
