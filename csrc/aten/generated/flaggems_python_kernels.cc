@@ -2951,7 +2951,7 @@ at::Tensor & LinalgSolveTriangularOutKernelPython(const at::Tensor & self, const
 static TypedSourceSlot LinalgVectorNormFnSource("aten::linalg_vector_norm", "flag_gems.vector_norm", "19ae56bffce8523f631ab32f1215fa207a0d8e8f0903421aec5e55f13699f646", "{\"abi\": \"19ae56bffce8523f631ab32f1215fa207a0d8e8f0903421aec5e55f13699f646\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}, {\"keyword\": null, \"type\": \"at::OptionalIntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": \"dtype\", \"type\": \"::std::optional<at::ScalarType>\"}], \"host\": \"flag_gems.vector_norm\", \"op\": \"aten::linalg_vector_norm\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor LinalgVectorNormKernelPython(const at::Tensor & self, const at::Scalar & ord, at::OptionalIntArrayRef dim, bool keepdim, ::std::optional<at::ScalarType> dtype) {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
-  if (ord.equal(2.0) && (!dtype || *dtype == at::kFloat)) {
+  if (ord.equal(2.0) && (!dtype || *dtype == self.scalar_type())) {
     if (auto result = ::flagos::nvidia::TryOrderedReduction(
             self, dim, keepdim, ::flagos::nvidia::Fp32Reduction::L2Norm); result.defined())
       return result;
@@ -3878,12 +3878,12 @@ static TypedSourceSlot NllLoss2dForwardFnSource("aten::nll_loss2d_forward", "fla
 }
 
 #if defined(FLAGOS_ACCEL_CUDA)
-at::Tensor NllLossMeanBackwardNvidia(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, const at::Tensor & total_weight);
+at::Tensor NllLossBackwardNvidia(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, const at::Tensor & total_weight);
 #endif
 static TypedSourceSlot NllLossBackwardFnSource("aten::nll_loss_backward", "flag_gems.nll_loss_backward", "e7b74c7e7ceaec814e909049f876729b672a3acbeb84a7873405cef03d8f2041", "{\"abi\": \"e7b74c7e7ceaec814e909049f876729b672a3acbeb84a7873405cef03d8f2041\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.nll_loss_backward\", \"op\": \"aten::nll_loss_backward\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor NllLossBackwardKernelPython(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, const at::Tensor & total_weight) {
 #if defined(FLAGOS_ACCEL_CUDA)
-  return NllLossMeanBackwardNvidia(grad_output, self, target, weight, reduction, ignore_index, total_weight);
+  return NllLossBackwardNvidia(grad_output, self, target, weight, reduction, ignore_index, total_weight);
 #endif
   auto result = NllLossBackwardFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.nll_loss_backward", {grad_output, self, target, weight, reduction, ignore_index, total_weight}); }, static_cast<const at::Tensor&>(grad_output), static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(target), static_cast<const ::std::optional<at::Tensor>&>(weight), static_cast<const int64_t&>(reduction), static_cast<const int64_t&>(ignore_index), static_cast<const at::Tensor&>(total_weight));
   UnboxToFlagos(result);
@@ -5035,7 +5035,7 @@ at::Tensor & SubInplaceTensorKernelPython(at::Tensor & self, const at::Tensor & 
 static TypedSourceSlot SumFnSource("aten::sum", "flag_gems.sum", "74aa7650eff39ee2904fc5bb68796faa884bc70b1cbf1b8cf29fe236cf1209a2", "{\"abi\": \"74aa7650eff39ee2904fc5bb68796faa884bc70b1cbf1b8cf29fe236cf1209a2\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"dtype\", \"type\": \"::std::optional<at::ScalarType>\"}], \"host\": \"flag_gems.sum\", \"op\": \"aten::sum\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor SumKernelPython(const at::Tensor & self, ::std::optional<at::ScalarType> dtype) {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
-  if (!dtype || *dtype == at::kFloat) {
+  if (!dtype || *dtype == self.scalar_type()) {
     if (auto result = ::flagos::nvidia::TryOrderedReduction(
             self, std::nullopt, false, ::flagos::nvidia::Fp32Reduction::Sum); result.defined())
       return result;
@@ -5096,7 +5096,7 @@ at::Tensor SumDimIntlistKernelPython(const at::Tensor & self, at::OptionalIntArr
       ? at::OptionalIntArrayRef(at::IntArrayRef(leading_axis)) : dim;
   const bool reduction_keepdim = keepdim && !collapsed.defined();
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
-  if (!dtype || *dtype == at::kFloat) {
+  if (!dtype || *dtype == self.scalar_type()) {
     if (auto result = ::flagos::nvidia::TryOrderedReduction(
             self, dim, keepdim, ::flagos::nvidia::Fp32Reduction::Sum); result.defined())
       return result;
@@ -6453,6 +6453,7 @@ REGISTER_IMPL_TO_DISPATCHER(MeanOutFn, mean_out_dispatcher, Backend::kFlagGems, 
 #endif
 #if defined(FLAGOS_FLAGGEMS_PYTHON) && defined(FLAGOS_ACCEL_CUDA)
 #include <ATen/MemoryOverlap.h>
+#include <ATen/Context.h>
 #include <ATen/core/Reduction.h>
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/ReduceOpsUtils.h>
@@ -6464,6 +6465,9 @@ REGISTER_IMPL_TO_DISPATCHER(MeanOutFn, mean_out_dispatcher, Backend::kFlagGems, 
 #include <ATen/ops/sum_ops.h>
 #include <limits>
 #include "../fallback.h"
+#if defined(FLAGOS_NATIVE_HOSTS)
+#include "native_host/backends/nvidia/reduction.h"
+#endif
 namespace at::native::flagos {
 namespace {
 static TypedSourceSlot NllLossNdForwardFnSource("aten::nll_loss_forward.output", "flag_gems.nll_loss_nd_forward", "41b5cb4aaa3ac8d35449a12ac0f176e343624b4898096c851b2cf490caa9a928", "{\"abi\": \"41b5cb4aaa3ac8d35449a12ac0f176e343624b4898096c851b2cf490caa9a928\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"int64_t\"}], \"host\": \"flag_gems.nll_loss_nd_forward\", \"op\": \"aten::nll_loss_forward.output\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
@@ -6480,14 +6484,28 @@ at::Tensor NllLossNdBackwardKernelPython(const at::Tensor & grad_output, const a
   return result;
 }
 
-bool IsNativeMeanLossNvidia(const at::Tensor& self, const at::Tensor& target,
+bool UseOrderedNllLossNvidia(const at::Tensor& input, int64_t reduction) {
+#if defined(FLAGOS_NATIVE_HOSTS)
+  const auto dtype = input.scalar_type();
+  return dtype == at::kHalf ||
+      (dtype == at::kFloat && (reduction == at::Reduction::None ||
+                              at::globalContext().deterministicAlgorithms()));
+#else
+  return false;
+#endif
+}
+
+bool IsNativeNllLossNvidia(const at::Tensor& self, const at::Tensor& target,
     const std::optional<at::Tensor>& weight, int64_t reduction, int64_t ignore_index) {
   // Rank three selects the bounds-masked published NLL kernels.
   // The rank-two provider's backward writes through ignored indices.
-  return reduction == at::Reduction::Mean && (!weight || !weight->defined()) &&
+  const bool mean = reduction == at::Reduction::Mean;
+  const bool rowwise = reduction == at::Reduction::None && UseOrderedNllLossNvidia(self, reduction);
+  return (mean || rowwise) && (!weight || !weight->defined()) &&
       self.dim() == 2 && self.is_contiguous() && self.numel() > 0 &&
       self.numel() <= std::numeric_limits<int32_t>::max() &&
-      self.scalar_type() == at::kFloat && target.dim() == 1 &&
+      (self.scalar_type() == at::kFloat || UseOrderedNllLossNvidia(self, reduction)) &&
+      target.dim() == 1 &&
       target.size(0) == self.size(0) && target.scalar_type() == at::kLong &&
       target.device() == self.device() &&
       ignore_index >= std::numeric_limits<int32_t>::min() &&
@@ -6500,9 +6518,9 @@ void CheckNativeLossTargetsNvidia(const at::Tensor& target, int64_t classes, int
   TORCH_CHECK_INDEX(!at::any(invalid).item<bool>(), "NLL loss target is out of bounds");
 }
 
-::std::tuple<at::Tensor &,at::Tensor &> NllLossMeanForwardOutNvidia(const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, at::Tensor & output, at::Tensor & total_weight) {
-  if (!NllLossNdForwardFnSource.Available() ||
-      !IsNativeMeanLossNvidia(self, target, weight, reduction, ignore_index) ||
+::std::tuple<at::Tensor &,at::Tensor &> NllLossForwardOutNvidia(const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, at::Tensor & output, at::Tensor & total_weight) {
+  if ((!UseOrderedNllLossNvidia(self, reduction) && !NllLossNdForwardFnSource.Available()) ||
+      !IsNativeNllLossNvidia(self, target, weight, reduction, ignore_index) ||
       output.scalar_type() != self.scalar_type() || output.device() != self.device() ||
       total_weight.scalar_type() != self.scalar_type() || total_weight.device() != self.device()) {
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::nll_loss_forward_output>::call(
@@ -6516,6 +6534,16 @@ void CheckNativeLossTargetsNvidia(const at::Tensor& target, int64_t classes, int
   at::assert_no_overlap(total_weight, target);
   at::assert_no_overlap(total_weight, output);
   CheckNativeLossTargetsNvidia(target, self.size(1), ignore_index);
+#if defined(FLAGOS_NATIVE_HOSTS)
+  if (UseOrderedNllLossNvidia(self, reduction)) {
+    const bool mean = reduction == at::Reduction::Mean;
+    if (mean) at::native::resize_output(output, {});
+    else at::native::resize_output(output, {self.size(0)});
+    at::native::resize_output(total_weight, {});
+    ::flagos::nvidia::OrderedNllLossForward(self, target, mean, ignore_index, output, total_weight);
+    return {output, total_weight};
+  }
+#endif
   auto [loss, count] = NllLossNdForwardKernelPython(
       self.unsqueeze(-1), target.unsqueeze(-1), std::nullopt, reduction, ignore_index);
   at::native::resize_output(output, {});
@@ -6525,21 +6553,28 @@ void CheckNativeLossTargetsNvidia(const at::Tensor& target, int64_t classes, int
   return {output, total_weight};
 }
 
-at::Tensor NllLossMeanBackwardNvidia(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, const at::Tensor & total_weight) {
-  if (!NllLossNdBackwardFnSource.Available() ||
-      !IsNativeMeanLossNvidia(self, target, weight, reduction, ignore_index) ||
-      grad_output.numel() != 1 || grad_output.scalar_type() != self.scalar_type() ||
+at::Tensor NllLossBackwardNvidia(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, const at::Tensor & total_weight) {
+  if ((!UseOrderedNllLossNvidia(self, reduction) && !NllLossNdBackwardFnSource.Available()) ||
+      !IsNativeNllLossNvidia(self, target, weight, reduction, ignore_index) ||
+      (reduction == at::Reduction::Mean ? grad_output.numel() != 1
+          : (grad_output.dim() != 1 || grad_output.size(0) != self.size(0))) ||
+      grad_output.scalar_type() != self.scalar_type() ||
       grad_output.device() != self.device() || total_weight.numel() != 1 ||
       total_weight.scalar_type() != self.scalar_type() || total_weight.device() != self.device()) {
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::nll_loss_backward>::call(
         grad_output, self, target, weight, reduction, ignore_index, total_weight);
   }
   CheckNativeLossTargetsNvidia(target, self.size(1), ignore_index);
+#if defined(FLAGOS_NATIVE_HOSTS)
+  if (UseOrderedNllLossNvidia(self, reduction))
+    return ::flagos::nvidia::OrderedNllLossBackward(grad_output, self, target,
+        reduction == at::Reduction::Mean, ignore_index, total_weight);
+#endif
   return NllLossNdBackwardKernelPython(grad_output, self.unsqueeze(-1), target.unsqueeze(-1),
       std::nullopt, reduction, ignore_index, total_weight).squeeze(-1);
 }
 
-at::Tensor & NllLossMeanBackwardOutNvidia(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, const at::Tensor & total_weight, at::Tensor & grad_input) {
+at::Tensor & NllLossBackwardOutNvidia(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, const at::Tensor & total_weight, at::Tensor & grad_input) {
   if (grad_input.device() != self.device() || grad_input.scalar_type() != self.scalar_type()) {
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::nll_loss_backward_grad_input>::call(
         grad_output, self, target, weight, reduction, ignore_index, total_weight, grad_input);
@@ -6549,7 +6584,7 @@ at::Tensor & NllLossMeanBackwardOutNvidia(const at::Tensor & grad_output, const 
   at::assert_no_overlap(grad_input, target);
   at::assert_no_overlap(grad_input, total_weight);
   at::assert_no_overlap(grad_input, grad_output);
-  auto result = NllLossMeanBackwardNvidia(
+  auto result = NllLossBackwardNvidia(
       grad_output, self, target, weight, reduction, ignore_index, total_weight);
   at::native::resize_output(grad_input, result.sizes());
   grad_input.copy_(result);
@@ -6623,8 +6658,8 @@ at::Tensor & SumIntlistOutNvidia(const at::Tensor & self, at::OptionalIntArrayRe
 }
 REGISTER_IMPL_TO_DISPATCHER(PrivLogSoftmaxBackwardDataOutFn, priv_log_softmax_backward_data_out_dispatcher, Backend::kFlagGems, LogSoftmaxBackwardOutNvidia)
 REGISTER_IMPL_TO_DISPATCHER(PrivSoftmaxBackwardDataOutFn, priv_softmax_backward_data_out_dispatcher, Backend::kFlagGems, SoftmaxBackwardOutNvidia)
-REGISTER_IMPL_TO_DISPATCHER(NllLossForwardOutputFn, nll_loss_forward_output_dispatcher, Backend::kFlagGems, NllLossMeanForwardOutNvidia)
-REGISTER_IMPL_TO_DISPATCHER(NllLossBackwardGradInputFn, nll_loss_backward_grad_input_dispatcher, Backend::kFlagGems, NllLossMeanBackwardOutNvidia)
+REGISTER_IMPL_TO_DISPATCHER(NllLossForwardOutputFn, nll_loss_forward_output_dispatcher, Backend::kFlagGems, NllLossForwardOutNvidia)
+REGISTER_IMPL_TO_DISPATCHER(NllLossBackwardGradInputFn, nll_loss_backward_grad_input_dispatcher, Backend::kFlagGems, NllLossBackwardOutNvidia)
 REGISTER_IMPL_TO_DISPATCHER(SumIntlistOutFn, sum_intlist_out_dispatcher, Backend::kFlagGems, SumIntlistOutNvidia)
 } // namespace at::native::flagos
 #endif

@@ -24,4 +24,10 @@ std::tuple<at::Tensor, at::Tensor> MinDim(const at::Tensor& input, int64_t dim, 
 at::Tensor ArgMin(const at::Tensor& input, std::optional<int64_t> dim, bool keepdim);
 at::Tensor TryFp32VectorNorm(const at::Tensor& input, bool keepdim);
 
+void OrderedNllLossForward(const at::Tensor& input, const at::Tensor& target, bool mean,
+                           int64_t ignore_index, at::Tensor& output, at::Tensor& total_weight);
+at::Tensor OrderedNllLossBackward(const at::Tensor& grad_output, const at::Tensor& input,
+                                  const at::Tensor& target, bool mean, int64_t ignore_index,
+                                  const at::Tensor& total_weight);
+
 }  // namespace flagos::nvidia

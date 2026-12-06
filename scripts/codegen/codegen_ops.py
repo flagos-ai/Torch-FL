@@ -1418,7 +1418,11 @@ def gen_flaggems_python_kernel(
             )
             dtype_guard = "!dtype || *dtype == at::kFloat"
             if op == "linalg_vector_norm":
-                dtype_guard = f"ord.equal(2.0) && ({dtype_guard})"
+                dtype_guard = (
+                    "ord.equal(2.0) && (!dtype || *dtype == self.scalar_type())"
+                )
+            elif op.startswith("sum"):
+                dtype_guard = "!dtype || *dtype == self.scalar_type()"
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 f"  if ({dtype_guard}) {{\n"
@@ -1800,12 +1804,12 @@ def gen_flaggems_python_kernel(
             declarations.insert(
                 0,
                 "#if defined(FLAGOS_ACCEL_CUDA)\n"
-                f"{ret_type} NllLossMeanBackwardNvidia({args_decl(args)});\n"
+                f"{ret_type} NllLossBackwardNvidia({args_decl(args)});\n"
                 "#endif\n",
             )
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA)\n"
-                f"  return NllLossMeanBackwardNvidia({', '.join(n for _, n in args)});\n"
+                f"  return NllLossBackwardNvidia({', '.join(n for _, n in args)});\n"
                 "#endif\n"
             )
         return (
@@ -2305,6 +2309,7 @@ def gen_nvidia_native_training_adapters(funcs, signature):
     lines = [
         "#if defined(FLAGOS_FLAGGEMS_PYTHON) && defined(FLAGOS_ACCEL_CUDA)",
         "#include <ATen/MemoryOverlap.h>",
+        "#include <ATen/Context.h>",
         "#include <ATen/core/Reduction.h>",
         "#include <ATen/native/CPUFallback.h>",
         "#include <ATen/native/ReduceOpsUtils.h>",
@@ -2316,6 +2321,9 @@ def gen_nvidia_native_training_adapters(funcs, signature):
         "#include <ATen/ops/sum_ops.h>",
         "#include <limits>",
         '#include "../fallback.h"',
+        "#if defined(FLAGOS_NATIVE_HOSTS)",
+        '#include "native_host/backends/nvidia/reduction.h"',
+        "#endif",
         "namespace at::native::flagos {",
         "namespace {",
     ]
@@ -2393,14 +2401,28 @@ def gen_nvidia_native_training_adapters(funcs, signature):
     _, sum_result, sum_args = signature(funcs["sum.IntList_out"])
     lines += [
         "",
-        "bool IsNativeMeanLossNvidia(const at::Tensor& self, const at::Tensor& target,",
+        "bool UseOrderedNllLossNvidia(const at::Tensor& input, int64_t reduction) {",
+        "#if defined(FLAGOS_NATIVE_HOSTS)",
+        "  const auto dtype = input.scalar_type();",
+        "  return dtype == at::kHalf ||",
+        "      (dtype == at::kFloat && (reduction == at::Reduction::None ||",
+        "                              at::globalContext().deterministicAlgorithms()));",
+        "#else",
+        "  return false;",
+        "#endif",
+        "}",
+        "",
+        "bool IsNativeNllLossNvidia(const at::Tensor& self, const at::Tensor& target,",
         "    const std::optional<at::Tensor>& weight, int64_t reduction, int64_t ignore_index) {",
         "  // Rank three selects the bounds-masked published NLL kernels.",
         "  // The rank-two provider's backward writes through ignored indices.",
-        "  return reduction == at::Reduction::Mean && (!weight || !weight->defined()) &&",
+        "  const bool mean = reduction == at::Reduction::Mean;",
+        "  const bool rowwise = reduction == at::Reduction::None && UseOrderedNllLossNvidia(self, reduction);",
+        "  return (mean || rowwise) && (!weight || !weight->defined()) &&",
         "      self.dim() == 2 && self.is_contiguous() && self.numel() > 0 &&",
         "      self.numel() <= std::numeric_limits<int32_t>::max() &&",
-        "      self.scalar_type() == at::kFloat && target.dim() == 1 &&",
+        "      (self.scalar_type() == at::kFloat || UseOrderedNllLossNvidia(self, reduction)) &&",
+        "      target.dim() == 1 &&",
         "      target.size(0) == self.size(0) && target.scalar_type() == at::kLong &&",
         "      target.device() == self.device() &&",
         "      ignore_index >= std::numeric_limits<int32_t>::min() &&",
@@ -2413,9 +2435,9 @@ def gen_nvidia_native_training_adapters(funcs, signature):
         '  TORCH_CHECK_INDEX(!at::any(invalid).item<bool>(), "NLL loss target is out of bounds");',
         "}",
         "",
-        f"{forward_result} NllLossMeanForwardOutNvidia({args_decl(forward_args)}) {{",
-        "  if (!NllLossNdForwardFnSource.Available() ||",
-        "      !IsNativeMeanLossNvidia(self, target, weight, reduction, ignore_index) ||",
+        f"{forward_result} NllLossForwardOutNvidia({args_decl(forward_args)}) {{",
+        "  if ((!UseOrderedNllLossNvidia(self, reduction) && !NllLossNdForwardFnSource.Available()) ||",
+        "      !IsNativeNllLossNvidia(self, target, weight, reduction, ignore_index) ||",
         "      output.scalar_type() != self.scalar_type() || output.device() != self.device() ||",
         "      total_weight.scalar_type() != self.scalar_type() || total_weight.device() != self.device()) {",
         "    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::nll_loss_forward_output>::call(",
@@ -2429,6 +2451,16 @@ def gen_nvidia_native_training_adapters(funcs, signature):
         "  at::assert_no_overlap(total_weight, target);",
         "  at::assert_no_overlap(total_weight, output);",
         "  CheckNativeLossTargetsNvidia(target, self.size(1), ignore_index);",
+        "#if defined(FLAGOS_NATIVE_HOSTS)",
+        "  if (UseOrderedNllLossNvidia(self, reduction)) {",
+        "    const bool mean = reduction == at::Reduction::Mean;",
+        "    if (mean) at::native::resize_output(output, {});",
+        "    else at::native::resize_output(output, {self.size(0)});",
+        "    at::native::resize_output(total_weight, {});",
+        "    ::flagos::nvidia::OrderedNllLossForward(self, target, mean, ignore_index, output, total_weight);",
+        "    return {output, total_weight};",
+        "  }",
+        "#endif",
         "  auto [loss, count] = NllLossNdForwardKernelPython(",
         "      self.unsqueeze(-1), target.unsqueeze(-1), std::nullopt, reduction, ignore_index);",
         "  at::native::resize_output(output, {});",
@@ -2438,21 +2470,28 @@ def gen_nvidia_native_training_adapters(funcs, signature):
         "  return {output, total_weight};",
         "}",
         "",
-        f"{backward_result} NllLossMeanBackwardNvidia({args_decl(backward_args)}) {{",
-        "  if (!NllLossNdBackwardFnSource.Available() ||",
-        "      !IsNativeMeanLossNvidia(self, target, weight, reduction, ignore_index) ||",
-        "      grad_output.numel() != 1 || grad_output.scalar_type() != self.scalar_type() ||",
+        f"{backward_result} NllLossBackwardNvidia({args_decl(backward_args)}) {{",
+        "  if ((!UseOrderedNllLossNvidia(self, reduction) && !NllLossNdBackwardFnSource.Available()) ||",
+        "      !IsNativeNllLossNvidia(self, target, weight, reduction, ignore_index) ||",
+        "      (reduction == at::Reduction::Mean ? grad_output.numel() != 1",
+        "          : (grad_output.dim() != 1 || grad_output.size(0) != self.size(0))) ||",
+        "      grad_output.scalar_type() != self.scalar_type() ||",
         "      grad_output.device() != self.device() || total_weight.numel() != 1 ||",
         "      total_weight.scalar_type() != self.scalar_type() || total_weight.device() != self.device()) {",
         "    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::nll_loss_backward>::call(",
         "        grad_output, self, target, weight, reduction, ignore_index, total_weight);",
         "  }",
         "  CheckNativeLossTargetsNvidia(target, self.size(1), ignore_index);",
+        "#if defined(FLAGOS_NATIVE_HOSTS)",
+        "  if (UseOrderedNllLossNvidia(self, reduction))",
+        "    return ::flagos::nvidia::OrderedNllLossBackward(grad_output, self, target,",
+        "        reduction == at::Reduction::Mean, ignore_index, total_weight);",
+        "#endif",
         "  return NllLossNdBackwardKernelPython(grad_output, self.unsqueeze(-1), target.unsqueeze(-1),",
         "      std::nullopt, reduction, ignore_index, total_weight).squeeze(-1);",
         "}",
         "",
-        f"{backward_out_result} NllLossMeanBackwardOutNvidia({args_decl(backward_out_args)}) {{",
+        f"{backward_out_result} NllLossBackwardOutNvidia({args_decl(backward_out_args)}) {{",
         "  if (grad_input.device() != self.device() || grad_input.scalar_type() != self.scalar_type()) {",
         "    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::nll_loss_backward_grad_input>::call(",
         "        grad_output, self, target, weight, reduction, ignore_index, total_weight, grad_input);",
@@ -2462,7 +2501,7 @@ def gen_nvidia_native_training_adapters(funcs, signature):
         "  at::assert_no_overlap(grad_input, target);",
         "  at::assert_no_overlap(grad_input, total_weight);",
         "  at::assert_no_overlap(grad_input, grad_output);",
-        "  auto result = NllLossMeanBackwardNvidia(",
+        "  auto result = NllLossBackwardNvidia(",
         "      grad_output, self, target, weight, reduction, ignore_index, total_weight);",
         "  at::native::resize_output(grad_input, result.sizes());",
         "  grad_input.copy_(result);",
@@ -2492,8 +2531,8 @@ def gen_nvidia_native_training_adapters(funcs, signature):
         "}",
         "}",
         *softmax_registrations,
-        "REGISTER_IMPL_TO_DISPATCHER(NllLossForwardOutputFn, nll_loss_forward_output_dispatcher, Backend::kFlagGems, NllLossMeanForwardOutNvidia)",
-        "REGISTER_IMPL_TO_DISPATCHER(NllLossBackwardGradInputFn, nll_loss_backward_grad_input_dispatcher, Backend::kFlagGems, NllLossMeanBackwardOutNvidia)",
+        "REGISTER_IMPL_TO_DISPATCHER(NllLossForwardOutputFn, nll_loss_forward_output_dispatcher, Backend::kFlagGems, NllLossForwardOutNvidia)",
+        "REGISTER_IMPL_TO_DISPATCHER(NllLossBackwardGradInputFn, nll_loss_backward_grad_input_dispatcher, Backend::kFlagGems, NllLossBackwardOutNvidia)",
         "REGISTER_IMPL_TO_DISPATCHER(SumIntlistOutFn, sum_intlist_out_dispatcher, Backend::kFlagGems, SumIntlistOutNvidia)",
         "} // namespace at::native::flagos",
         "#endif",
@@ -3031,7 +3070,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         )
         pattern = rf"(?:static TypedSourceSlot {fn_type}Source\([^\n]+\);\n)?{re.escape(result)} {fn_type[:-2]}KernelPython\([^\n]*\) \{{.*?\n\}}"
         if op == "nll_loss_backward":
-            declaration = f"{result} NllLossMeanBackwardNvidia({args_decl(args)});"
+            declaration = f"{result} NllLossBackwardNvidia({args_decl(args)});"
             guard = f"#if defined(FLAGOS_ACCEL_CUDA)\n{declaration}\n#endif\n"
             pattern = "(?:" + re.escape(guard) + ")?" + pattern
         refreshed, count = re.subn(pattern, lambda match: kernel, refreshed, flags=re.S)

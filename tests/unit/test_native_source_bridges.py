@@ -140,8 +140,10 @@ def test_out_adapters_preserve_storage_and_use_configured_functional_routes(func
     )
     assert "USE_DCU" in source
     assert "Backend::kFlagGems, MeanOutIluvatar" in source
-    assert "Backend::kFlagGems, NllLossMeanForwardOutNvidia" in source
-    assert "Backend::kFlagGems, NllLossMeanBackwardOutNvidia" in source
+    assert "Backend::kFlagGems, NllLossForwardOutNvidia" in source
+    assert "Backend::kFlagGems, NllLossBackwardOutNvidia" in source
+    assert "OrderedNllLossForward(self, target, mean, ignore_index" in source
+    assert "else at::native::resize_output(output, {self.size(0)});" in source
     assert "Backend::kFlagGems, LogSoftmaxBackwardOutNvidia" in source
     assert "Backend::kFlagGems, SoftmaxBackwardOutNvidia" in source
     assert "Backend::kFlagGems, SumIntlistOutNvidia" in source
