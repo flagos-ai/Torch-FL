@@ -145,7 +145,16 @@ def compile_request(request):
     tensors = []
     args = decode(spec["args"], tensors)
     kwargs = {k: decode(v, tensors) for k, v in spec["kwargs"].items()}
-    func = getattr(importlib.import_module(spec["module"]), spec["name"])
+    module, name = spec["module"], spec["name"]
+    if module.startswith("torch_fl.native_host._generated."):
+        manifest = (
+            Path(torch_fl.__file__).parent
+            / "native_host"
+            / "_generated"
+            / "manifest.json"
+        )
+        module, name = json.loads(manifest.read_text())["ops"][name]
+    func = getattr(importlib.import_module(module), name)
 
     def call(*inputs):
         result = func(

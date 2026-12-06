@@ -45,8 +45,6 @@
 
 namespace at::native::flagos {
 
-#if defined(FLAGOS_INDEX_BOUNDS_CHECK)
-
 // The message ATen's CPU kernels raise for an out-of-range index value, shared
 // by every op in the family so the value and the dimension are named even where
 // the op's own kernel would not have named them.
@@ -62,6 +60,8 @@ inline std::string IndexBoundsMessage(
       " with size ",
       dim_size);
 }
+
+#if defined(FLAGOS_INDEX_BOUNDS_CHECK)
 
 // Whether `index` is the kind of argument the range check applies to.
 //

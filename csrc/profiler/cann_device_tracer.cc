@@ -21,6 +21,10 @@
 
 #if defined(FLAGOS_HAVE_MSPTI)
 
+#if defined(FLAGOS_NATIVE_HOSTS)
+#include "runtime/accelerator/ascend/acl_stream.h"
+#endif
+
 #include <mspti.h>
 #include <flagos_env.h>
 
@@ -217,6 +221,10 @@ class CannDeviceTracer final : public DeviceTracer {
       return;
     }
 
+#if defined(FLAGOS_NATIVE_HOSTS)
+    // Finish submissions made before the capture starts recording activities.
+    at::native::flagos::ascend::FlushAscendEager();
+#endif
     std::lock_guard<std::mutex> lock(mutex_);
     if (active_) {
       return;
@@ -612,6 +620,10 @@ void buffer_completed(uint8_t* buffer, size_t size, size_t valid_size) {
 }
 
 }  // namespace
+
+bool IsCannDeviceTracing() noexcept {
+  return g_active_tracer.load(std::memory_order_acquire) != nullptr;
+}
 
 std::unique_ptr<DeviceTracer> MakeDeviceTracer() {
   return std::make_unique<CannDeviceTracer>();

@@ -31,7 +31,7 @@ import os
 
 import pytest
 import torch
-import torch_fl  # noqa: F401
+import torch_fl
 from platform_support import detect_platform
 
 
@@ -172,6 +172,10 @@ def _probe_to_dtype() -> bool:
 
 
 def _to_dtype_is_routed() -> bool:
+    if torch_fl._build_config.ACCELERATOR == "hygon" and getattr(
+        torch_fl._build_config, "NATIVE_VENDOR", False
+    ):
+        return True
     return _probe_to_dtype()
 
 

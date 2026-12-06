@@ -122,7 +122,7 @@ for _vendor, _registration in PLATFORM_REGISTRATIONS.items():
         _flaggems = _registration.get("flaggems")
         VENDORS[_vendor] = (_native, (_flaggems,) if _flaggems else ())
 
-# Ops a vendor registers straight from register.cc instead of its .inc, so they
+# Ops a vendor registers outside its checked-in .inc fragments, so they
 # are invisible to the .inc scan. Ascend claims aten::matmul (and the
 # matmul_backward the derivative then binds to) on PrivateUse1 under
 # `#if defined(USE_ASCEND)` so the call hits the fused aclnnMatmul rather than
@@ -147,8 +147,8 @@ for _vendor, _registration in PLATFORM_REGISTRATIONS.items():
 # `view_as_real` is the same pair of reasons one step downstream: it is the view
 # FlagGems' complex arithmetic decomposes into (`ops/add.py`), a `none` route
 # refuses it at the ViewOp key like `_conj`, and FlagGems' own route for it is
-# the kernel that is missing (see its entry in NATIVE_TRITON_GAPS). register.cc
-# publishes ATen's metadata kernel for it under the same guard.
+# the kernel that is missing (see its entry in NATIVE_TRITON_GAPS). CMake adds
+# the shared ATen metadata claim to register_ops.inc.
 #
 # The three in-place add/div overloads are a different pair of reasons again:
 # they are not views, but FlagGems' complex path is wrong for `add` (complex128
@@ -1457,6 +1457,8 @@ NATIVE_TRITON_GAPS = {
         "trace.out",
         # Native SWhere handles the scalar-broadcast FP32 norm backward.
         "where.self",
+        # Safe softmax reuses its output through the native where route.
+        "where.self_out",
         # Device scaling and squaring preserves complex and FP64 arithmetic.
         "linalg_matrix_exp",
         "linalg_matrix_exp.out",
@@ -1551,6 +1553,10 @@ NATIVE_TRITON_GAPS = {
         "gelu_backward",
         "gt.Scalar",
         "gt.Tensor",
+        # ACLNN supplies the bool output for SDPA masks and the dynamic output
+        # shape for nonzero.
+        "isneginf.out",
+        "nonzero",
         "le.Scalar",
         "le.Tensor",
         "lt.Scalar",
@@ -2649,6 +2655,19 @@ METAX_FLAGGEMS_MEASURED = {
 # This is launch/layout evidence, not full-model precision or general vendor
 # coverage. Keep the ordinary conf's historical holds separate.
 NATIVE_HOST_FLAGGEMS_OPS = {
+    # The published HCU hosts cover ReLU and reference out variants on the
+    # tensor's device. The native wheel is the only one with these claims.
+    "hygon": frozenset(
+        {
+            "div.out",
+            "erfc.out",
+            "maximum.out",
+            "minimum.out",
+            "relu",
+            "relu_",
+            "sign.out",
+        }
+    ),
     "metax": frozenset(
         {
             "add.Tensor",
@@ -2663,7 +2682,71 @@ NATIVE_HOST_FLAGGEMS_OPS = {
             "slice.Tensor",
         }
     ),
+    "nvidia": frozenset(
+        {
+            "_log_softmax_backward_data",
+            "_softmax_backward_data",
+            "acosh",
+            "amin",
+            "erf",
+            "i0",
+            "i0.out",
+            "log",
+            "log2",
+            "maximum.out",
+            "minimum.out",
+            "native_dropout_backward",
+            "native_layer_norm_backward",
+            "neg.out",
+            "prod",
+            "special_i1",
+            "special_scaled_modified_bessel_k1",
+            "special_scaled_modified_bessel_k1.out",
+            "sum.dim_IntList",
+            # ATen's functional topk otherwise forwards to the unclaimed out
+            # overload, which requires CPU fallback on this platform.
+            "topk",
+        }
+    ),
 }
+
+# These CUDA routes are built into the CPU-Torch NVIDIA Native Host wheel.
+# Keep the ordinary FlagGems coverage and optional vendor precision rules separate.
+NVIDIA_NATIVE_HOST_SDK_OPS = frozenset(
+    {
+        "_sample_dirichlet",
+        "_sample_dirichlet.out",
+        "_standard_gamma",
+        "_standard_gamma.out",
+        "_standard_gamma_grad",
+        "_standard_gamma_grad.out",
+        "argmin",
+        "bernoulli_.Tensor",
+        "binomial",
+        "binomial.out",
+        "cauchy_",
+        "gather",
+        "geometric_",
+        "log_normal_",
+        "max.dim",
+        "min.dim",
+        "normal.Tensor_Tensor",
+        "normal.Tensor_Tensor_out",
+        "normal.Tensor_float",
+        "normal.Tensor_float_out",
+        "normal.float_Tensor",
+        "normal.float_Tensor_out",
+        "poisson",
+        "poisson.out",
+        "random_",
+        "random_.from",
+        "random_.to",
+        "randperm.generator_out",
+        "scatter.src",
+        "scatter_.src",
+        "view_as_complex",
+    }
+)
 
 # On Ascend910C, these ACLNN routes keep paired eager Qwen3-0.6B BF16
 # logits and training samples aligned and avoid slower or unlowered host calls.
@@ -3488,6 +3571,7 @@ HYGON_HOST_FLAGGEMS_MEASURED = {
     "mean.out",
     "cat.out",
     "embedding_dense_backward",
+    "randn.generator",
 }
 
 
@@ -4133,6 +4217,8 @@ def native_host_routes(platform: str, base: dict) -> dict:
                 f"Ascend native host routes have no ACLNN kernel: {sorted(missing)}"
             )
         routes.update({op: platform for op in ASCEND_NATIVE_HOST_ACLNN})
+    elif platform == "nvidia":
+        routes.update({op: platform for op in NVIDIA_NATIVE_HOST_SDK_OPS})
     operators = NATIVE_HOST_FLAGGEMS_OPS.get(platform, frozenset())
     # A sparse ordinary config can omit operations backed by common wrappers.
     missing = operators - routes.keys() - python_ops
@@ -4147,6 +4233,7 @@ def render_native_host_config(
     base: dict,
     *,
     vendor_kernels: bool = True,
+    strict_routes: bool = True,
 ) -> str:
     """Render the configuration staged as backends_<platform>.conf in a wheel."""
     routes = native_host_routes(platform, base)
@@ -4162,7 +4249,12 @@ def render_native_host_config(
         for op in registered_impls(generated / "foreach_host.cc"):
             routes[op] = platform
     _reject_boxing_routes(f"backends_{platform}.conf", routes)
-    text = render(platform, "", routes, include_gap_notes=False)
+    text = render(
+        platform,
+        platform if platform == "nvidia" else "",
+        routes,
+        include_gap_notes=False,
+    )
     if platform == "metax":
         from native_host_policy import (
             NATIVE_SDK_PRECISION,
@@ -4177,12 +4269,20 @@ def render_native_host_config(
             ]
         }
         text = render_config_routes(text, platform, policy=policy)
+    elif platform == "hygon" and vendor_kernels:
+        from native_host_policy import render_config_routes
+
+        text = render_config_routes(text, platform)
     elif platform == "thead" and vendor_kernels:
         from native_host_policy import NATIVE_SDK_PRECISION, render_config_routes
 
         text = render_config_routes(
             text, platform, policy=NATIVE_SDK_PRECISION[platform]
         )
+    elif platform == "nvidia":
+        from native_host_policy import render_config_routes
+
+        text = render_config_routes(text, platform)
     elif platform == "ascend":
         from native_host_policy import precision_policy, render_config_routes
 
@@ -4192,10 +4292,15 @@ def render_native_host_config(
         if "argmax" in vendor_native_ops(platform):
             policy["operators"].append({"op": "argmax", "dtypes": ["Float"]})
         text = render_config_routes(text, platform, policy=policy)
+    fallback_policy = (
+        "This wheel rejects numerical CPU fallback."
+        if strict_routes
+        else "Uncovered operations use the platform's CPU fallback."
+    )
     return text.replace(
         "# Full-coverage config:",
-        "# Experimental CPU-Torch native-host build (FLAGOS_BUILD_NATIVE_HOST=1).\n"
-        "# These routes require the compiled hosts and reject numerical CPU fallback.\n#\n"
+        "# CPU-Torch Native Host build (FLAGOS_BUILD_NATIVE_HOST=1).\n"
+        f"# {fallback_policy}\n#\n"
         "# Full-coverage config:",
         1,
     )

@@ -127,11 +127,19 @@ def prepare(directory, env_file):
     ).resolve()
     if not package.is_dir() or package == ROOT / "torch_fl":
         raise ValueError(f"Expected an installed torch_fl wheel, found {package}")
+    manifest = {"package_root": str(package)}
+    if (
+        os.environ.get("REPORT_PLATFORM") == "nvidia"
+        and os.environ.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
+    ):
+        from record_native_host_wheel import verify_install
+
+        evidence = Path(os.environ["RUNNER_TEMP"]) / "torch-fl-native-host-evidence"
+        verify_install(evidence)
+        manifest["default_native_host"] = True
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "manifest.json").write_text(
-        json.dumps({"package_root": str(package)}), encoding="utf-8"
-    )
+    (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     with open(env_file, "a", encoding="utf-8") as handle:
         handle.write(f"FLAGCICD_COVERAGE_DIR={directory}\n")
     print(f"Python line coverage source: {package}")
@@ -164,13 +172,17 @@ def merge(
     inputs = {}
     required_inputs = ()
     if platform == "nvidia":
+        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        variants = NVIDIA_EXTRA_INPUTS
+        if manifest.get("default_native_host"):
+            variants = tuple(name for name in variants if name != "native_host")
         if codegen_artifact is not None:
             # The reusable workflow always runs wheel probes. An execution
             # plan also implies a Codegen producer, even if its upload failed.
-            required_inputs = NVIDIA_EXTRA_INPUTS
+            required_inputs = variants
             if not codegen_artifact and not run["context"]:
-                required_inputs = NVIDIA_WHEEL_INPUTS
-        for variant in NVIDIA_EXTRA_INPUTS:
+                required_inputs = tuple(name for name in variants if name != "codegen")
+        for variant in variants:
             label = variant.replace("_", "-")
             evidence = directory / label
             if not evidence.is_dir():
@@ -499,7 +511,7 @@ def merge_wheel(directory, output, run, *, variant=""):
         "incomplete_sessions": incomplete,
         **scope,
     }
-    if variant == "native_host":
+    if variant == "native_host" or manifest.get("default_native_host"):
         warning_file = directory / "collection-warnings.txt"
         warnings = (
             warning_file.read_text(encoding="utf-8").splitlines()
@@ -507,7 +519,8 @@ def merge_wheel(directory, output, run, *, variant=""):
             else []
         )
         metadata["wheel_variant"] = "native-host"
-        metadata["wheel_sha256"] = manifest["wheel_sha256"]
+        if variant == "native_host":
+            metadata["wheel_sha256"] = manifest["wheel_sha256"]
         metadata["collection_warnings"] = warnings
         metadata["complete"] = metadata["complete"] and not warnings
     metadata_file = directory / f"{prefix}metadata.json"

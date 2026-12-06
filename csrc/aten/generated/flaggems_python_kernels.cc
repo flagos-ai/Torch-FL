@@ -4,10 +4,13 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <ATen/native/layer_norm.h>
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 #include "native_host/backends/nvidia/linalg.h"
+#include "native_host/backends/nvidia/normalization.h"
 #include "native_host/backends/nvidia/pointwise.h"
+#include "native_host/backends/nvidia/reduction.h"
 #endif
 #include <ATen/ScalarOps.h>
 #include <ATen/ops/full_native.h>
@@ -15,6 +18,11 @@
 #include <ATen/ops/constant_pad_nd_native.h>
 #include "../strided_ops.h"
 #include <ATen/native/BinaryOps.h>
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+#include <ATen/MemoryOverlap.h>
+#include <ATen/native/Resize.h>
+#include <c10/core/DefaultDtype.h>
+#endif
 #include <ATen/ops/constant_pad_nd_native.h>
 #include <ATen/ExpandUtils.h>
 #include "../fallback.h"
@@ -255,6 +263,10 @@ at::Tensor PrivLinalgEigvalsKernelPython(const at::Tensor & self) {
 
 static TypedSourceSlot PrivLogSoftmaxFnSource("aten::_log_softmax", "flag_gems.log_softmax", "bfaa3156d71408e8c7b541ff7b69c56e83859dd4dd40074a070fb8b45cdb39db", "{\"abi\": \"bfaa3156d71408e8c7b541ff7b69c56e83859dd4dd40074a070fb8b45cdb39db\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.log_softmax\", \"op\": \"aten::_log_softmax\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor PrivLogSoftmaxKernelPython(const at::Tensor & self, int64_t dim, bool half_to_float) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryOrderedSoftmax(self, dim, half_to_float, true); result.defined())
+    return result;
+#endif
   auto result = PrivLogSoftmaxFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.log_softmax", {self, dim, half_to_float}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const bool&>(half_to_float));
   UnboxToFlagos(result);
   return result;
@@ -268,6 +280,10 @@ at::Tensor & PrivLogSoftmaxOutKernelPython(const at::Tensor & self, int64_t dim,
 
 static TypedSourceSlot PrivLogSoftmaxBackwardDataFnSource("aten::_log_softmax_backward_data", "flag_gems.log_softmax_backward", "aca263c2da6fc21abcd7232097f4616d6c967fd2a504e724032a4835ddd446c1", "{\"abi\": \"aca263c2da6fc21abcd7232097f4616d6c967fd2a504e724032a4835ddd446c1\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": \"input_dtype\", \"type\": \"at::ScalarType\"}], \"host\": \"flag_gems.log_softmax_backward\", \"op\": \"aten::_log_softmax_backward_data\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor PrivLogSoftmaxBackwardDataKernelPython(const at::Tensor & grad_output, const at::Tensor & output, int64_t dim, at::ScalarType input_dtype) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryOrderedSoftmaxBackward(grad_output, output, dim, input_dtype, true); result.defined())
+    return result;
+#endif
 #if defined(USE_MACA) && defined(FLAGOS_NATIVE_HOSTS)
   if (output.dim() > 0 && output.numel() > 0 &&
       output.sizes().equals(grad_output.sizes()) && output.device() == grad_output.device() &&
@@ -414,6 +430,10 @@ static TypedSourceSlot PrivScaledDotProductFlashAttentionBackwardFnSource("aten:
 
 static TypedSourceSlot PrivSoftmaxFnSource("aten::_softmax", "flag_gems.softmax", "87fb0fe6cd92f856cb3d12d8c26b6fab2f54c3886e5ac26627a407d8e8b6b07a", "{\"abi\": \"87fb0fe6cd92f856cb3d12d8c26b6fab2f54c3886e5ac26627a407d8e8b6b07a\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.softmax\", \"op\": \"aten::_softmax\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor PrivSoftmaxKernelPython(const at::Tensor & self, int64_t dim, bool half_to_float) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryOrderedSoftmax(self, dim, half_to_float, false); result.defined())
+    return result;
+#endif
   auto result = PrivSoftmaxFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.softmax", {self, dim, half_to_float}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const bool&>(half_to_float));
   UnboxToFlagos(result);
   return result;
@@ -427,6 +447,10 @@ at::Tensor & PrivSoftmaxOutKernelPython(const at::Tensor & self, int64_t dim, bo
 
 static TypedSourceSlot PrivSoftmaxBackwardDataFnSource("aten::_softmax_backward_data", "flag_gems.softmax_backward", "4ee74f655b7d6507da8e49568c9a9c68261c1461aad0c8869b8c2007f6ef6428", "{\"abi\": \"4ee74f655b7d6507da8e49568c9a9c68261c1461aad0c8869b8c2007f6ef6428\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": \"input_dtype\", \"type\": \"at::ScalarType\"}], \"host\": \"flag_gems.softmax_backward\", \"op\": \"aten::_softmax_backward_data\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor PrivSoftmaxBackwardDataKernelPython(const at::Tensor & grad_output, const at::Tensor & output, int64_t dim, at::ScalarType input_dtype) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryOrderedSoftmaxBackward(grad_output, output, dim, input_dtype, false); result.defined())
+    return result;
+#endif
   auto result = PrivSoftmaxBackwardDataFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.softmax_backward", {grad_output, output, dim}, {PyKwarg{"input_dtype", c10::IValue(static_cast<int64_t>(input_dtype)), /*is_dtype=*/true}}); }, static_cast<const at::Tensor&>(grad_output), static_cast<const at::Tensor&>(output), static_cast<const int64_t&>(dim), static_cast<const at::ScalarType&>(input_dtype));
   UnboxToFlagos(result);
   return result;
@@ -687,6 +711,10 @@ at::Tensor & AddcdivOutKernelPython(const at::Tensor & self, const at::Tensor & 
 
 static TypedSourceSlot AddcdivInplaceFnSource("aten::addcdiv_", "flag_gems.addcdiv_", "ff269bb08b46fcf26c903d06d17c27f9a1e4988f6c4d24c8ea757d0c13d29de9", "{\"abi\": \"ff269bb08b46fcf26c903d06d17c27f9a1e4988f6c4d24c8ea757d0c13d29de9\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.addcdiv_\", \"op\": \"aten::addcdiv_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & AddcdivInplaceKernelPython(at::Tensor & self, const at::Tensor & tensor1, const at::Tensor & tensor2, const at::Scalar & value) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (::flagos::nvidia::TryOrderedAddProduct(self, tensor1, tensor2, value, true))
+    return self;
+#endif
   auto result = AddcdivInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.addcdiv_", {self, tensor1, tensor2, value}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(tensor1), static_cast<const at::Tensor&>(tensor2), static_cast<const at::Scalar&>(value));
   self.copy_(result);
   return self;
@@ -707,6 +735,10 @@ at::Tensor & AddcmulOutKernelPython(const at::Tensor & self, const at::Tensor & 
 
 static TypedSourceSlot AddcmulInplaceFnSource("aten::addcmul_", "flag_gems.addcmul_", "32fac01827218a16ae308021c4b1503deff6f4f7ebed9801efd69f09939dc5f7", "{\"abi\": \"32fac01827218a16ae308021c4b1503deff6f4f7ebed9801efd69f09939dc5f7\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"value\", \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.addcmul_\", \"op\": \"aten::addcmul_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & AddcmulInplaceKernelPython(at::Tensor & self, const at::Tensor & tensor1, const at::Tensor & tensor2, const at::Scalar & value) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (::flagos::nvidia::TryOrderedAddProduct(self, tensor1, tensor2, value, false))
+    return self;
+#endif
   auto result = AddcmulInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.addcmul_", {self, tensor1, tensor2}, {PyKwarg{"value", value}}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(tensor1), static_cast<const at::Tensor&>(tensor2), static_cast<const at::Scalar&>(value));
   self.copy_(result);
   return self;
@@ -835,6 +867,10 @@ at::Tensor AllKernelPython(const at::Tensor & self) {
 
 static TypedSourceSlot AllDimFnSource("aten::all.dim", "flag_gems.all_dim", "34d137df54f8c889e3e5c8da41dd10f5e3ef68ed724f8c17ae0cb916f6e1f2d0", "{\"abi\": \"34d137df54f8c889e3e5c8da41dd10f5e3ef68ed724f8c17ae0cb916f6e1f2d0\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.all_dim\", \"op\": \"aten::all.dim\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AllDimKernelPython(const at::Tensor & self, int64_t dim, bool keepdim) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryAllLast(self, dim, keepdim); result.defined())
+    return result;
+#endif
   auto result = AllDimFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.all_dim", {self, dim, keepdim}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const bool&>(keepdim));
   UnboxToFlagos(result);
   return result;
@@ -1736,6 +1772,19 @@ at::Tensor DivTensorModeKernelPython(const at::Tensor & self, const at::Tensor &
 
 static TypedSourceSlot DivOutFnSource("aten::div.out", "flag_gems.true_divide_out", "17831e8779e62ca4b04ab6d6066900b60f320104588d9bc1bba34f837724e0ed", "{\"abi\": \"17831e8779e62ca4b04ab6d6066900b60f320104588d9bc1bba34f837724e0ed\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.true_divide_out\", \"op\": \"aten::div.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & DivOutKernelPython(const at::Tensor & self, const at::Tensor & other, at::Tensor & out) {
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+  const auto common_dtype = at::result_type(self, other);
+  const auto result_dtype = c10::isIntegralType(common_dtype, true)
+      ? c10::get_default_dtype_as_scalartype() : common_dtype;
+  TORCH_CHECK(c10::canCast(result_dtype, out.scalar_type()), "div(): result type cannot be cast to output type");
+  const auto shape = at::infer_size(self.sizes(), other.sizes());
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  TORCH_CHECK(out.sizes() == at::IntArrayRef(shape) || (!out.is_same(self) && !out.is_same(other)),
+      "div(): cannot resize an output tensor that aliases an input");
+  at::native::resize_output(out, shape);
+#endif
   DivOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.true_divide_out", {self, other, out}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other), static_cast<const at::Tensor&>(out));
   return out;
 }
@@ -2215,6 +2264,12 @@ at::Tensor GeTensorKernelPython(const at::Tensor & self, const at::Tensor & othe
 
 static TypedSourceSlot GeluFnSource("aten::gelu", "flag_gems.gelu", "0f692a87269f89923e8cf88a69846bb14d40adb0a54e41e8f89150258e459546", "{\"abi\": \"0f692a87269f89923e8cf88a69846bb14d40adb0a54e41e8f89150258e459546\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"approximate\", \"type\": \"c10::string_view\"}], \"host\": \"flag_gems.gelu\", \"op\": \"aten::gelu\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor GeluKernelPython(const at::Tensor & self, c10::string_view approximate) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (approximate == "none") {
+    if (auto result = ::flagos::nvidia::TryOrderedGelu(self, {}); result.defined())
+      return result;
+  }
+#endif
   auto result = GeluFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.gelu", {self}, {PyKwarg{"approximate", approximate}}); }, static_cast<const at::Tensor&>(self), static_cast<const c10::string_view&>(approximate));
   UnboxToFlagos(result);
   return result;
@@ -2229,6 +2284,12 @@ at::Tensor & GeluInplaceKernelPython(at::Tensor & self, c10::string_view approxi
 
 static TypedSourceSlot GeluBackwardFnSource("aten::gelu_backward", "flag_gems.gelu_backward", "27602d523415db0ba49f904e39b43d685d3a9f05c965ef9dbac8c28ab00acc8e", "{\"abi\": \"27602d523415db0ba49f904e39b43d685d3a9f05c965ef9dbac8c28ab00acc8e\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"approximate\", \"type\": \"c10::string_view\"}], \"host\": \"flag_gems.gelu_backward\", \"op\": \"aten::gelu_backward\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor GeluBackwardKernelPython(const at::Tensor & grad_output, const at::Tensor & self, c10::string_view approximate) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (approximate == "none") {
+    if (auto result = ::flagos::nvidia::TryOrderedGelu(self, grad_output); result.defined())
+      return result;
+  }
+#endif
   auto result = GeluBackwardFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.gelu_backward", {grad_output, self}, {PyKwarg{"approximate", approximate}}); }, static_cast<const at::Tensor&>(grad_output), static_cast<const at::Tensor&>(self), static_cast<const c10::string_view&>(approximate));
   UnboxToFlagos(result);
   return result;
@@ -2890,6 +2951,17 @@ at::Tensor & LinalgSolveTriangularOutKernelPython(const at::Tensor & self, const
 static TypedSourceSlot LinalgVectorNormFnSource("aten::linalg_vector_norm", "flag_gems.vector_norm", "19ae56bffce8523f631ab32f1215fa207a0d8e8f0903421aec5e55f13699f646", "{\"abi\": \"19ae56bffce8523f631ab32f1215fa207a0d8e8f0903421aec5e55f13699f646\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}, {\"keyword\": null, \"type\": \"at::OptionalIntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": \"dtype\", \"type\": \"::std::optional<at::ScalarType>\"}], \"host\": \"flag_gems.vector_norm\", \"op\": \"aten::linalg_vector_norm\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor LinalgVectorNormKernelPython(const at::Tensor & self, const at::Scalar & ord, at::OptionalIntArrayRef dim, bool keepdim, ::std::optional<at::ScalarType> dtype) {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (ord.equal(2.0) && (!dtype || *dtype == self.scalar_type())) {
+    if (auto result = ::flagos::nvidia::TryOrderedReduction(
+            self, dim, keepdim, ::flagos::nvidia::Fp32Reduction::L2Norm); result.defined())
+      return result;
+  }
+#endif
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (ord.equal(2.0) && !dim.has_value() && (!dtype.has_value() || *dtype == at::kFloat)) {
+    if (auto result = ::flagos::nvidia::TryFp32VectorNorm(self, keepdim); result.defined())
+      return result;
+  }
   if (ord.equal(2.0) && dim.has_value() && dim->size() == 1 &&
       (dim->front() == 1 || dim->front() == 1 - self.dim()) &&
       (!dtype.has_value() || *dtype == at::kBFloat16)) {
@@ -3294,6 +3366,13 @@ at::Tensor MaxUnpool3dKernelPython(const at::Tensor & self, const at::Tensor & i
 
 static TypedSourceSlot MeanFnSource("aten::mean", "flag_gems.mean", "9fa64c336deb33ff67529287ee04ab021bb31fa326b12b6736aa197f185c1086", "{\"abi\": \"9fa64c336deb33ff67529287ee04ab021bb31fa326b12b6736aa197f185c1086\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"dtype\", \"type\": \"::std::optional<at::ScalarType>\"}], \"host\": \"flag_gems.mean\", \"op\": \"aten::mean\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor MeanKernelPython(const at::Tensor & self, ::std::optional<at::ScalarType> dtype) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (!dtype || *dtype == at::kFloat) {
+    if (auto result = ::flagos::nvidia::TryOrderedReduction(
+            self, std::nullopt, false, ::flagos::nvidia::Fp32Reduction::Mean); result.defined())
+      return result;
+  }
+#endif
   auto result = MeanFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.mean", {self}, {PyKwarg{"dtype", dtype.has_value() ? c10::IValue(static_cast<int64_t>(*dtype)) : c10::IValue(), /*is_dtype=*/true, /*is_none=*/!dtype.has_value()}}); }, static_cast<const at::Tensor&>(self), static_cast<const ::std::optional<at::ScalarType>&>(dtype));
   UnboxToFlagos(result);
   return result;
@@ -3301,6 +3380,13 @@ at::Tensor MeanKernelPython(const at::Tensor & self, ::std::optional<at::ScalarT
 
 static TypedSourceSlot MeanDimFnSource("aten::mean.dim", "flag_gems.mean_dim", "0ea2b3ee194e923f3b95f95035b47889276d41b56238c76e5b3ec97dee45c48c", "{\"abi\": \"0ea2b3ee194e923f3b95f95035b47889276d41b56238c76e5b3ec97dee45c48c\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::OptionalIntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": \"dtype\", \"type\": \"::std::optional<at::ScalarType>\"}], \"host\": \"flag_gems.mean_dim\", \"op\": \"aten::mean.dim\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor MeanDimKernelPython(const at::Tensor & self, at::OptionalIntArrayRef dim, bool keepdim, ::std::optional<at::ScalarType> dtype) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (!dtype || *dtype == at::kFloat) {
+    if (auto result = ::flagos::nvidia::TryOrderedReduction(
+            self, dim, keepdim, ::flagos::nvidia::Fp32Reduction::Mean); result.defined())
+      return result;
+  }
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (dim.has_value() && dim->size() == 1 &&
       (dim->front() == -1 || dim->front() == self.dim() - 1) &&
@@ -3377,7 +3463,13 @@ at::Tensor & MedianOutKernelPython(const at::Tensor & self, at::Tensor & out) {
 
 static TypedSourceSlot MinFnSource("aten::min", "flag_gems.min", "1ba5dc49ab33e216e9eec64ceb79d46c43eff79e2b888e7f49f95af072178cfa", "{\"abi\": \"1ba5dc49ab33e216e9eec64ceb79d46c43eff79e2b888e7f49f95af072178cfa\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.min\", \"op\": \"aten::min\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor MinKernelPython(const at::Tensor & self) {
-  auto result = MinFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.min", {self}); }, static_cast<const at::Tensor&>(self));
+#if defined(USE_KUNLUNXIN)
+  const auto& reduction_input = self.dim() > 1 && self.numel() != 0
+      ? self.reshape({-1}) : self;
+#else
+  const auto& reduction_input = self;
+#endif
+  auto result = MinFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.min", {reduction_input}); }, static_cast<const at::Tensor&>(reduction_input));
   UnboxToFlagos(result);
   return result;
 }
@@ -3480,8 +3572,10 @@ at::Tensor MseLossBackwardKernelPython(const at::Tensor & grad_output, const at:
 static TypedSourceSlot MulTensorFnSource("aten::mul.Tensor", "flag_gems.mul", "8101128c7200897c8e10a3deebc523678c14898916831d2b4c3af03763d0f1a2", "{\"abi\": \"8101128c7200897c8e10a3deebc523678c14898916831d2b4c3af03763d0f1a2\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.mul\", \"op\": \"aten::mul.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor MulTensorKernelPython(const at::Tensor & self, const at::Tensor & other) {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
-  if (auto result = ::flagos::nvidia::TryMultiply(self, other); result.defined())
-    return result;
+  if (!PreferHostPrograms()) {
+    if (auto result = ::flagos::nvidia::TryMultiply(self, other); result.defined())
+      return result;
+  }
 #endif
   const auto& tensor = self.device().is_cpu() ? other : self;
   const auto& scalar = self.device().is_cpu() ? self : other;
@@ -3654,10 +3748,43 @@ static TypedSourceSlot NativeLayerNormFnSource("aten::native_layer_norm", "flag_
 
 static TypedSourceSlot NativeLayerNormBackwardFnSource("aten::native_layer_norm_backward", "flag_gems.layer_norm_backward", "dcfd267411cfa0074450b314cc183516f483897ea25f0e2fbbf097a11851e582", "{\"abi\": \"dcfd267411cfa0074450b314cc183516f483897ea25f0e2fbbf097a11851e582\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"::std::array<bool,3>\"}], \"host\": \"flag_gems.layer_norm_backward\", \"op\": \"aten::native_layer_norm_backward\", \"outputs\": 3, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor,at::Tensor> NativeLayerNormBackwardKernelPython(const at::Tensor & grad_out, const at::Tensor & input, at::IntArrayRef normalized_shape, const at::Tensor & mean, const at::Tensor & rstd, const ::std::optional<at::Tensor> & weight, const ::std::optional<at::Tensor> & bias, ::std::array<bool,3> output_mask) {
-  auto result = NativeLayerNormBackwardFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems.layer_norm_backward", {grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask}, 3); }, static_cast<const at::Tensor&>(grad_out), static_cast<const at::Tensor&>(input), static_cast<const at::IntArrayRef&>(normalized_shape), static_cast<const at::Tensor&>(mean), static_cast<const at::Tensor&>(rstd), static_cast<const ::std::optional<at::Tensor>&>(weight), static_cast<const ::std::optional<at::Tensor>&>(bias), static_cast<const ::std::array<bool,3>&>(output_mask));
+  auto input_rows = input;
+  auto grad_rows = grad_out;
+  auto row_shape = normalized_shape;
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  const auto dtype = input.scalar_type();
+  if (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::native_layer_norm_backward>::call(
+        grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask);
+  }
+  const auto affine_weight = weight.value_or(at::Tensor());
+  const auto affine_bias = bias.value_or(at::Tensor());
+  const auto [rows, width] =
+      at::native::_check_layer_norm_inputs(input, normalized_shape, affine_weight, affine_bias);
+  TORCH_CHECK(grad_out.sizes().equals(input.sizes()), "layer norm gradient shape must match input");
+  TORCH_CHECK(!output_mask[1] || affine_weight.defined(), "layer norm weight gradient requires weight");
+  TORCH_CHECK(!output_mask[2] || affine_bias.defined(), "layer norm bias gradient requires bias");
+  if (rows == 0 || width == 0) {
+    return {output_mask[0] ? at::empty(input.sizes(), input.options()) : at::Tensor(),
+            output_mask[1] ? at::zeros(affine_weight.sizes(), affine_weight.options()) : at::Tensor(),
+            output_mask[2] ? at::zeros(affine_bias.sizes(), affine_bias.options()) : at::Tensor()};
+  }
+  TORCH_CHECK(mean.numel() == rows && rstd.numel() == rows, "layer norm backward requires one mean and rstd per row");
+  if (auto result = ::flagos::nvidia::TryOrderedLayerNormBackward(
+          grad_out, input, mean, rstd, affine_weight, affine_bias, output_mask, rows, width))
+    return std::move(*result);
+  // The published host takes its row count from input.shape[0].
+  input_rows = input.reshape({rows, width});
+  grad_rows = grad_out.reshape({rows, width});
+  row_shape = at::IntArrayRef(width);
+#endif
+  auto result = NativeLayerNormBackwardFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems.layer_norm_backward", {grad_rows, input_rows, row_shape, mean, rstd, weight, bias, output_mask}, 3); }, static_cast<const at::Tensor&>(grad_rows), static_cast<const at::Tensor&>(input_rows), static_cast<const at::IntArrayRef&>(row_shape), static_cast<const at::Tensor&>(mean), static_cast<const at::Tensor&>(rstd), static_cast<const ::std::optional<at::Tensor>&>(weight), static_cast<const ::std::optional<at::Tensor>&>(bias), static_cast<const ::std::array<bool,3>&>(output_mask));
   UnboxToFlagos(result[0]);
   UnboxToFlagos(result[1]);
   UnboxToFlagos(result[2]);
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (result[0].defined()) result[0] = result[0].view(input.sizes());
+#endif
   return {result[0], result[1], result[2]};
 }
 
@@ -3691,6 +3818,10 @@ at::Tensor & NeInplaceTensorKernelPython(at::Tensor & self, const at::Tensor & o
 
 static TypedSourceSlot NegFnSource("aten::neg", "flag_gems.neg", "f3cc47c2b25dfc9fde8df0b32381893f431cdad210c5b6aabe2d4a2b8d22c3f2", "{\"abi\": \"f3cc47c2b25dfc9fde8df0b32381893f431cdad210c5b6aabe2d4a2b8d22c3f2\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.neg\", \"op\": \"aten::neg\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor NegKernelPython(const at::Tensor & self) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryOrderedNeg(self); result.defined())
+    return result;
+#endif
   auto result = NegFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.neg", {self}); }, static_cast<const at::Tensor&>(self));
   UnboxToFlagos(result);
   return result;
@@ -3747,12 +3878,12 @@ static TypedSourceSlot NllLoss2dForwardFnSource("aten::nll_loss2d_forward", "fla
 }
 
 #if defined(FLAGOS_ACCEL_CUDA)
-at::Tensor NllLossMeanBackwardNvidia(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, const at::Tensor & total_weight);
+at::Tensor NllLossBackwardNvidia(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, const at::Tensor & total_weight);
 #endif
 static TypedSourceSlot NllLossBackwardFnSource("aten::nll_loss_backward", "flag_gems.nll_loss_backward", "e7b74c7e7ceaec814e909049f876729b672a3acbeb84a7873405cef03d8f2041", "{\"abi\": \"e7b74c7e7ceaec814e909049f876729b672a3acbeb84a7873405cef03d8f2041\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.nll_loss_backward\", \"op\": \"aten::nll_loss_backward\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor NllLossBackwardKernelPython(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, const at::Tensor & total_weight) {
 #if defined(FLAGOS_ACCEL_CUDA)
-  return NllLossMeanBackwardNvidia(grad_output, self, target, weight, reduction, ignore_index, total_weight);
+  return NllLossBackwardNvidia(grad_output, self, target, weight, reduction, ignore_index, total_weight);
 #endif
   auto result = NllLossBackwardFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.nll_loss_backward", {grad_output, self, target, weight, reduction, ignore_index, total_weight}); }, static_cast<const at::Tensor&>(grad_output), static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(target), static_cast<const ::std::optional<at::Tensor>&>(weight), static_cast<const int64_t&>(reduction), static_cast<const int64_t&>(ignore_index), static_cast<const at::Tensor&>(total_weight));
   UnboxToFlagos(result);
@@ -4577,7 +4708,13 @@ static TypedSourceSlot SortFnSource("aten::sort", "flag_gems.sort", "5de43d7fe66
 static TypedSourceSlot SortStableFnSource("aten::sort.stable", "flag_gems.sort_stable", "d5873babf3702ad4e23554065218f0a5c7e7ae808bed34f11c24ca4aa8ea02d9", "{\"abi\": \"d5873babf3702ad4e23554065218f0a5c7e7ae808bed34f11c24ca4aa8ea02d9\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"stable\", \"type\": \"::std::optional<bool>\"}, {\"keyword\": \"dim\", \"type\": \"int64_t\"}, {\"keyword\": \"descending\", \"type\": \"bool\"}], \"host\": \"flag_gems.sort_stable\", \"op\": \"aten::sort.stable\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor> SortStableKernelPython(const at::Tensor & self, ::std::optional<bool> stable, int64_t dim, bool descending) {
   if (!self.is_contiguous()) {
+#if (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU)) && defined(FLAGOS_NATIVE_HOSTS)
+    auto [values, indices] = !CpuFallbackAllowed()
+        ? at::_ops::sort_stable::call(self.contiguous(), stable, dim, descending)
+        : at::native::call_fallback_fn<&cpu_fallback, at::_ops::sort_stable>::call(self, stable, dim, descending);
+#else
     auto [values, indices] = at::native::call_fallback_fn<&cpu_fallback, at::_ops::sort_stable>::call(self, stable, dim, descending);
+#endif
     const auto strides = self.is_non_overlapping_and_dense() ? self.strides().vec() : at::infer_dense_strides(self.sizes(), self.strides());
     auto restore_layout = [&](const at::Tensor& tensor) {
       if (tensor.strides().equals(strides)) return tensor;
@@ -4897,6 +5034,13 @@ at::Tensor & SubInplaceTensorKernelPython(at::Tensor & self, const at::Tensor & 
 
 static TypedSourceSlot SumFnSource("aten::sum", "flag_gems.sum", "74aa7650eff39ee2904fc5bb68796faa884bc70b1cbf1b8cf29fe236cf1209a2", "{\"abi\": \"74aa7650eff39ee2904fc5bb68796faa884bc70b1cbf1b8cf29fe236cf1209a2\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"dtype\", \"type\": \"::std::optional<at::ScalarType>\"}], \"host\": \"flag_gems.sum\", \"op\": \"aten::sum\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor SumKernelPython(const at::Tensor & self, ::std::optional<at::ScalarType> dtype) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (!dtype || *dtype == self.scalar_type()) {
+    if (auto result = ::flagos::nvidia::TryOrderedReduction(
+            self, std::nullopt, false, ::flagos::nvidia::Fp32Reduction::Sum); result.defined())
+      return result;
+  }
+#endif
   auto result = SumFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.sum", {self}, {PyKwarg{"dtype", dtype.has_value() ? c10::IValue(static_cast<int64_t>(*dtype)) : c10::IValue(), /*is_dtype=*/true, /*is_none=*/!dtype.has_value()}}); }, static_cast<const at::Tensor&>(self), static_cast<const ::std::optional<at::ScalarType>&>(dtype));
   UnboxToFlagos(result);
   return result;
@@ -4932,11 +5076,32 @@ at::Tensor SumDimIntlistKernelPython(const at::Tensor & self, at::OptionalIntArr
     }
   }
 #endif
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  const auto axes = at::native::make_dim_mask(dim, self.dim());
+  const auto reduction_dtype = dtype.value_or(c10::isIntegralType(self.scalar_type(), true)
+      ? at::kLong : self.scalar_type());
+  // FlagGems chooses the accumulation type from its input pointer.
+  auto promoted = self.to(reduction_dtype);
+  if (self.dim() == 0) return promoted.clone();
+  if (!dim || dim->empty()) {
+    auto result = at::sum(promoted, reduction_dtype);
+    return keepdim ? result.view(at::native::shape_from_dim_mask(self, axes, true)) : result;
+  }
+  const auto& reduction_input = promoted;
+#else
+  const auto& reduction_input = collapsed.defined() ? collapsed : self;
+#endif
   const int64_t leading_axis = 0;
   const at::OptionalIntArrayRef reduced_axes = collapsed.defined()
       ? at::OptionalIntArrayRef(at::IntArrayRef(leading_axis)) : dim;
-  const auto& reduction_input = collapsed.defined() ? collapsed : self;
   const bool reduction_keepdim = keepdim && !collapsed.defined();
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (!dtype || *dtype == self.scalar_type()) {
+    if (auto result = ::flagos::nvidia::TryOrderedReduction(
+            self, dim, keepdim, ::flagos::nvidia::Fp32Reduction::Sum); result.defined())
+      return result;
+  }
+#endif
   auto result = SumDimIntlistFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.sum_dim", {reduction_input, reduced_axes, reduction_keepdim}, {PyKwarg{"dtype", dtype.has_value() ? c10::IValue(static_cast<int64_t>(*dtype)) : c10::IValue(), /*is_dtype=*/true, /*is_none=*/!dtype.has_value()}}); }, static_cast<const at::Tensor&>(reduction_input), static_cast<const at::OptionalIntArrayRef&>(reduced_axes), static_cast<const bool&>(reduction_keepdim), static_cast<const ::std::optional<at::ScalarType>&>(dtype));
   UnboxToFlagos(result);
   if (collapsed.defined() && keepdim) {
@@ -5991,12 +6156,18 @@ REGISTER_IMPL_TO_DISPATCHER(ZerosLikeFn, zeros_like_dispatcher, Backend::kFlagGe
 #endif  // FLAGOS_FLAGGEMS_PYTHON
 
 // BEGIN GENERATED FLAGGEMS OUT ADAPTERS
-#if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(USE_DCU) || defined(USE_ILUVATAR))
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(USE_DCU) || defined(USE_ILUVATAR) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)))
 #include <ATen/MemoryOverlap.h>
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/Resize.h>
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+#include <ATen/ops/isnan.h>
+#include <ATen/ops/result_type.h>
+#include <ATen/ops/where.h>
+#endif
 #include "../fallback.h"
 namespace at::native::flagos {
+#if defined(USE_DCU) || defined(USE_ILUVATAR)
 at::Tensor & AddOutAdapter(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha, at::Tensor & out) {
   at::assert_no_internal_overlap(out);
   at::assert_no_partial_overlap(out, self);
@@ -6009,6 +6180,7 @@ at::Tensor & AddOutAdapter(const at::Tensor & self, const at::Tensor & other, co
   return out;
 }
 REGISTER_IMPL_TO_DISPATCHER(AddOutFn, add_out_dispatcher, Backend::kFlagGems, AddOutAdapter)
+#endif
 #if defined(USE_DCU)
 at::Tensor & SubOutAdapter(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha, at::Tensor & out) {
   at::assert_no_internal_overlap(out);
@@ -6064,12 +6236,131 @@ at::Tensor & CatOutAdapter(const at::ITensorListRef & tensors, int64_t dim, at::
 }
 REGISTER_IMPL_TO_DISPATCHER(CatOutFn, cat_out_dispatcher, Backend::kFlagGems, CatOutAdapter)
 #endif
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+static TypedSourceSlot ErfcOutFnSource("aten::erfc.out", "flag_gems.erfc", "9b104743a2cbb6be641b7c6b78e4b1271a8e2b4391648ebe7c64b850c36749cb", "{\"abi\": \"9b104743a2cbb6be641b7c6b78e4b1271a8e2b4391648ebe7c64b850c36749cb\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.erfc\", \"op\": \"aten::erfc.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
+at::Tensor & ErfcOutAdapter(const at::Tensor & self, at::Tensor & out) {
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  TORCH_CHECK(!self.is_complex(), "erfc(): complex input is not supported");
+  const auto input = c10::isIntegralType(self.scalar_type(), true)
+      ? self.to(c10::get_default_dtype_as_scalartype()) : self;
+  auto result = ErfcOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.erfc", {input}); }, static_cast<const at::Tensor&>(input));
+  TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(ErfcOutFn, erfc_out_dispatcher, Backend::kFlagGems, ErfcOutAdapter)
+#endif
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+static TypedSourceSlot MaximumOutFnSource("aten::maximum.out", "flag_gems.maximum", "41ef1c4879a86d66290223ac26360a4759c0e599545f746a57ae0f68930534bb", "{\"abi\": \"41ef1c4879a86d66290223ac26360a4759c0e599545f746a57ae0f68930534bb\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.maximum\", \"op\": \"aten::maximum.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
+at::Tensor & MaximumOutAdapter(const at::Tensor & self, const at::Tensor & other, at::Tensor & out) {
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  auto result = MaximumOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.maximum", {self, other}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other));
+  TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(MaximumOutFn, maximum_out_dispatcher, Backend::kFlagGems, MaximumOutAdapter)
+#endif
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+static TypedSourceSlot MinimumOutFnSource("aten::minimum.out", "flag_gems.minimum", "e853ae298041a0fb75796fcf28d779b616bb4940e25f43f25ecb0f24235fd9a6", "{\"abi\": \"e853ae298041a0fb75796fcf28d779b616bb4940e25f43f25ecb0f24235fd9a6\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.minimum\", \"op\": \"aten::minimum.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
+at::Tensor & MinimumOutAdapter(const at::Tensor & self, const at::Tensor & other, at::Tensor & out) {
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  auto result = MinimumOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.minimum", {self, other}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other));
+  TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(MinimumOutFn, minimum_out_dispatcher, Backend::kFlagGems, MinimumOutAdapter)
+#endif
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+static TypedSourceSlot MaximumOutFnSource("aten::maximum.out", "flag_gems.maximum", "41ef1c4879a86d66290223ac26360a4759c0e599545f746a57ae0f68930534bb", "{\"abi\": \"41ef1c4879a86d66290223ac26360a4759c0e599545f746a57ae0f68930534bb\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.maximum\", \"op\": \"aten::maximum.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
+at::Tensor & MaximumOutAdapter(const at::Tensor & self, const at::Tensor & other, at::Tensor & out) {
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  TORCH_CHECK(!self.is_complex() && !other.is_complex(), "maximum: complex inputs are not supported");
+  const auto device = self.is_cpu() ? other.device() : self.device();
+  TORCH_CHECK(device == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(self.device() == device || (self.is_cpu() && self.dim() == 0), "out adapter input device mismatch");
+  TORCH_CHECK(other.device() == device || (other.is_cpu() && other.dim() == 0), "out adapter input device mismatch");
+  const auto dtype = at::result_type(self, other);
+  const auto left = self.to(device, dtype);
+  const auto right = other.to(device, dtype);
+  auto result = MaximumOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.maximum", {left, right}); }, static_cast<const at::Tensor&>(left), static_cast<const at::Tensor&>(right));
+  // The published extrema ignore an unpaired NaN.
+  if (c10::isFloatingType(dtype)) {
+    result = at::where(at::isnan(right), right, result);
+    result = at::where(at::isnan(left), left, result);
+  }
+  TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(MaximumOutFn, maximum_out_dispatcher, Backend::kFlagGems, MaximumOutAdapter)
+#endif
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+static TypedSourceSlot MinimumOutFnSource("aten::minimum.out", "flag_gems.minimum", "e853ae298041a0fb75796fcf28d779b616bb4940e25f43f25ecb0f24235fd9a6", "{\"abi\": \"e853ae298041a0fb75796fcf28d779b616bb4940e25f43f25ecb0f24235fd9a6\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.minimum\", \"op\": \"aten::minimum.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
+at::Tensor & MinimumOutAdapter(const at::Tensor & self, const at::Tensor & other, at::Tensor & out) {
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  TORCH_CHECK(!self.is_complex() && !other.is_complex(), "minimum: complex inputs are not supported");
+  const auto device = self.is_cpu() ? other.device() : self.device();
+  TORCH_CHECK(device == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(self.device() == device || (self.is_cpu() && self.dim() == 0), "out adapter input device mismatch");
+  TORCH_CHECK(other.device() == device || (other.is_cpu() && other.dim() == 0), "out adapter input device mismatch");
+  const auto dtype = at::result_type(self, other);
+  const auto left = self.to(device, dtype);
+  const auto right = other.to(device, dtype);
+  auto result = MinimumOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.minimum", {left, right}); }, static_cast<const at::Tensor&>(left), static_cast<const at::Tensor&>(right));
+  // The published extrema ignore an unpaired NaN.
+  if (c10::isFloatingType(dtype)) {
+    result = at::where(at::isnan(right), right, result);
+    result = at::where(at::isnan(left), left, result);
+  }
+  TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(MinimumOutFn, minimum_out_dispatcher, Backend::kFlagGems, MinimumOutAdapter)
+#endif
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+at::Tensor & NegOutAdapter(const at::Tensor & self, at::Tensor & out) {
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  auto result = neg_dispatcher(self);
+  TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(NegOutFn, neg_out_dispatcher, Backend::kFlagGems, NegOutAdapter)
+#endif
 } // namespace at::native::flagos
 #endif
 #if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN) || (defined(USE_MACA) && defined(FLAGOS_NATIVE_HOSTS)))
 #include <ATen/native/CPUFallback.h>
 #include <ATen/ops/embedding_dense_backward_ops.h>
 #include "../fallback.h"
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+#include "native_host/backends/nvidia/indexing.h"
+#endif
 #if defined(USE_KUNLUNXIN)
 #include "../embedding_utils.h"
 #endif
@@ -6081,6 +6372,10 @@ at::Tensor EmbeddingDenseBackwardKernelPython(const at::Tensor & grad_output, co
   return result;
 }
 at::Tensor EmbeddingDenseBackwardNative(const at::Tensor & grad_output, const at::Tensor & indices, int64_t num_weights, int64_t padding_idx, bool scale_grad_by_freq) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryOrderedEmbeddingBackward(grad_output, indices, num_weights, padding_idx, scale_grad_by_freq); result.defined())
+    return result;
+#endif
   auto dtype = grad_output.scalar_type();
   auto index_dtype = indices.scalar_type();
   if ((dtype != at::kFloat && dtype != at::kBFloat16) ||
@@ -6158,6 +6453,7 @@ REGISTER_IMPL_TO_DISPATCHER(MeanOutFn, mean_out_dispatcher, Backend::kFlagGems, 
 #endif
 #if defined(FLAGOS_FLAGGEMS_PYTHON) && defined(FLAGOS_ACCEL_CUDA)
 #include <ATen/MemoryOverlap.h>
+#include <ATen/Context.h>
 #include <ATen/core/Reduction.h>
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/ReduceOpsUtils.h>
@@ -6169,6 +6465,9 @@ REGISTER_IMPL_TO_DISPATCHER(MeanOutFn, mean_out_dispatcher, Backend::kFlagGems, 
 #include <ATen/ops/sum_ops.h>
 #include <limits>
 #include "../fallback.h"
+#if defined(FLAGOS_NATIVE_HOSTS)
+#include "native_host/backends/nvidia/reduction.h"
+#endif
 namespace at::native::flagos {
 namespace {
 static TypedSourceSlot NllLossNdForwardFnSource("aten::nll_loss_forward.output", "flag_gems.nll_loss_nd_forward", "41b5cb4aaa3ac8d35449a12ac0f176e343624b4898096c851b2cf490caa9a928", "{\"abi\": \"41b5cb4aaa3ac8d35449a12ac0f176e343624b4898096c851b2cf490caa9a928\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"int64_t\"}], \"host\": \"flag_gems.nll_loss_nd_forward\", \"op\": \"aten::nll_loss_forward.output\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
@@ -6185,14 +6484,28 @@ at::Tensor NllLossNdBackwardKernelPython(const at::Tensor & grad_output, const a
   return result;
 }
 
-bool IsNativeMeanLossNvidia(const at::Tensor& self, const at::Tensor& target,
+bool UseOrderedNllLossNvidia(const at::Tensor& input, int64_t reduction) {
+#if defined(FLAGOS_NATIVE_HOSTS)
+  const auto dtype = input.scalar_type();
+  return dtype == at::kHalf ||
+      (dtype == at::kFloat && (reduction == at::Reduction::None ||
+                              at::globalContext().deterministicAlgorithms()));
+#else
+  return false;
+#endif
+}
+
+bool IsNativeNllLossNvidia(const at::Tensor& self, const at::Tensor& target,
     const std::optional<at::Tensor>& weight, int64_t reduction, int64_t ignore_index) {
   // Rank three selects the bounds-masked published NLL kernels.
   // The rank-two provider's backward writes through ignored indices.
-  return reduction == at::Reduction::Mean && (!weight || !weight->defined()) &&
+  const bool mean = reduction == at::Reduction::Mean;
+  const bool rowwise = reduction == at::Reduction::None && UseOrderedNllLossNvidia(self, reduction);
+  return (mean || rowwise) && (!weight || !weight->defined()) &&
       self.dim() == 2 && self.is_contiguous() && self.numel() > 0 &&
       self.numel() <= std::numeric_limits<int32_t>::max() &&
-      self.scalar_type() == at::kFloat && target.dim() == 1 &&
+      (self.scalar_type() == at::kFloat || UseOrderedNllLossNvidia(self, reduction)) &&
+      target.dim() == 1 &&
       target.size(0) == self.size(0) && target.scalar_type() == at::kLong &&
       target.device() == self.device() &&
       ignore_index >= std::numeric_limits<int32_t>::min() &&
@@ -6205,9 +6518,9 @@ void CheckNativeLossTargetsNvidia(const at::Tensor& target, int64_t classes, int
   TORCH_CHECK_INDEX(!at::any(invalid).item<bool>(), "NLL loss target is out of bounds");
 }
 
-::std::tuple<at::Tensor &,at::Tensor &> NllLossMeanForwardOutNvidia(const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, at::Tensor & output, at::Tensor & total_weight) {
-  if (!NllLossNdForwardFnSource.Available() ||
-      !IsNativeMeanLossNvidia(self, target, weight, reduction, ignore_index) ||
+::std::tuple<at::Tensor &,at::Tensor &> NllLossForwardOutNvidia(const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, at::Tensor & output, at::Tensor & total_weight) {
+  if ((!UseOrderedNllLossNvidia(self, reduction) && !NllLossNdForwardFnSource.Available()) ||
+      !IsNativeNllLossNvidia(self, target, weight, reduction, ignore_index) ||
       output.scalar_type() != self.scalar_type() || output.device() != self.device() ||
       total_weight.scalar_type() != self.scalar_type() || total_weight.device() != self.device()) {
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::nll_loss_forward_output>::call(
@@ -6221,6 +6534,16 @@ void CheckNativeLossTargetsNvidia(const at::Tensor& target, int64_t classes, int
   at::assert_no_overlap(total_weight, target);
   at::assert_no_overlap(total_weight, output);
   CheckNativeLossTargetsNvidia(target, self.size(1), ignore_index);
+#if defined(FLAGOS_NATIVE_HOSTS)
+  if (UseOrderedNllLossNvidia(self, reduction)) {
+    const bool mean = reduction == at::Reduction::Mean;
+    if (mean) at::native::resize_output(output, {});
+    else at::native::resize_output(output, {self.size(0)});
+    at::native::resize_output(total_weight, {});
+    ::flagos::nvidia::OrderedNllLossForward(self, target, mean, ignore_index, output, total_weight);
+    return {output, total_weight};
+  }
+#endif
   auto [loss, count] = NllLossNdForwardKernelPython(
       self.unsqueeze(-1), target.unsqueeze(-1), std::nullopt, reduction, ignore_index);
   at::native::resize_output(output, {});
@@ -6230,21 +6553,28 @@ void CheckNativeLossTargetsNvidia(const at::Tensor& target, int64_t classes, int
   return {output, total_weight};
 }
 
-at::Tensor NllLossMeanBackwardNvidia(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, const at::Tensor & total_weight) {
-  if (!NllLossNdBackwardFnSource.Available() ||
-      !IsNativeMeanLossNvidia(self, target, weight, reduction, ignore_index) ||
-      grad_output.numel() != 1 || grad_output.scalar_type() != self.scalar_type() ||
+at::Tensor NllLossBackwardNvidia(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, const at::Tensor & total_weight) {
+  if ((!UseOrderedNllLossNvidia(self, reduction) && !NllLossNdBackwardFnSource.Available()) ||
+      !IsNativeNllLossNvidia(self, target, weight, reduction, ignore_index) ||
+      (reduction == at::Reduction::Mean ? grad_output.numel() != 1
+          : (grad_output.dim() != 1 || grad_output.size(0) != self.size(0))) ||
+      grad_output.scalar_type() != self.scalar_type() ||
       grad_output.device() != self.device() || total_weight.numel() != 1 ||
       total_weight.scalar_type() != self.scalar_type() || total_weight.device() != self.device()) {
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::nll_loss_backward>::call(
         grad_output, self, target, weight, reduction, ignore_index, total_weight);
   }
   CheckNativeLossTargetsNvidia(target, self.size(1), ignore_index);
+#if defined(FLAGOS_NATIVE_HOSTS)
+  if (UseOrderedNllLossNvidia(self, reduction))
+    return ::flagos::nvidia::OrderedNllLossBackward(grad_output, self, target,
+        reduction == at::Reduction::Mean, ignore_index, total_weight);
+#endif
   return NllLossNdBackwardKernelPython(grad_output, self.unsqueeze(-1), target.unsqueeze(-1),
       std::nullopt, reduction, ignore_index, total_weight).squeeze(-1);
 }
 
-at::Tensor & NllLossMeanBackwardOutNvidia(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, const at::Tensor & total_weight, at::Tensor & grad_input) {
+at::Tensor & NllLossBackwardOutNvidia(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, const at::Tensor & total_weight, at::Tensor & grad_input) {
   if (grad_input.device() != self.device() || grad_input.scalar_type() != self.scalar_type()) {
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::nll_loss_backward_grad_input>::call(
         grad_output, self, target, weight, reduction, ignore_index, total_weight, grad_input);
@@ -6254,7 +6584,7 @@ at::Tensor & NllLossMeanBackwardOutNvidia(const at::Tensor & grad_output, const 
   at::assert_no_overlap(grad_input, target);
   at::assert_no_overlap(grad_input, total_weight);
   at::assert_no_overlap(grad_input, grad_output);
-  auto result = NllLossMeanBackwardNvidia(
+  auto result = NllLossBackwardNvidia(
       grad_output, self, target, weight, reduction, ignore_index, total_weight);
   at::native::resize_output(grad_input, result.sizes());
   grad_input.copy_(result);
@@ -6328,8 +6658,8 @@ at::Tensor & SumIntlistOutNvidia(const at::Tensor & self, at::OptionalIntArrayRe
 }
 REGISTER_IMPL_TO_DISPATCHER(PrivLogSoftmaxBackwardDataOutFn, priv_log_softmax_backward_data_out_dispatcher, Backend::kFlagGems, LogSoftmaxBackwardOutNvidia)
 REGISTER_IMPL_TO_DISPATCHER(PrivSoftmaxBackwardDataOutFn, priv_softmax_backward_data_out_dispatcher, Backend::kFlagGems, SoftmaxBackwardOutNvidia)
-REGISTER_IMPL_TO_DISPATCHER(NllLossForwardOutputFn, nll_loss_forward_output_dispatcher, Backend::kFlagGems, NllLossMeanForwardOutNvidia)
-REGISTER_IMPL_TO_DISPATCHER(NllLossBackwardGradInputFn, nll_loss_backward_grad_input_dispatcher, Backend::kFlagGems, NllLossMeanBackwardOutNvidia)
+REGISTER_IMPL_TO_DISPATCHER(NllLossForwardOutputFn, nll_loss_forward_output_dispatcher, Backend::kFlagGems, NllLossForwardOutNvidia)
+REGISTER_IMPL_TO_DISPATCHER(NllLossBackwardGradInputFn, nll_loss_backward_grad_input_dispatcher, Backend::kFlagGems, NllLossBackwardOutNvidia)
 REGISTER_IMPL_TO_DISPATCHER(SumIntlistOutFn, sum_intlist_out_dispatcher, Backend::kFlagGems, SumIntlistOutNvidia)
 } // namespace at::native::flagos
 #endif
@@ -6358,6 +6688,21 @@ at::Tensor & MulOutFlagGems(const at::Tensor & self, const at::Tensor & other, a
   at::assert_no_internal_overlap(out);
   at::assert_no_partial_overlap(out, self);
   at::assert_no_partial_overlap(out, other);
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  // Composite mul_.Tensor writes into its original storage through mul.out.
+  if (out.is_same(tensor) && dtype == at::kFloat && !cpu_scalar &&
+      out.layout() == at::kStrided && rhs.layout() == at::kStrided &&
+      rhs.dim() == 0 && out.is_contiguous() && !out.has_names() &&
+      !out.is_neg() && !rhs.is_neg() && !rhs.is_alias_of(out) &&
+      out.numel() <= INT32_MAX - 1024) {
+    auto result = MulInplaceTensorFnSource.Call<at::Tensor>(
+        [] { return at::Tensor{}; }, static_cast<const at::Tensor&>(out), rhs);
+    if (result.defined()) {
+      TORCH_INTERNAL_ASSERT(result.is_same(out));
+      return out;
+    }
+  }
+#endif
   auto result = MulTensorKernelPython(tensor, rhs);
   TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
   at::native::resize_output(out, result.sizes());
@@ -6365,6 +6710,32 @@ at::Tensor & MulOutFlagGems(const at::Tensor & self, const at::Tensor & other, a
   return out;
 }
 REGISTER_IMPL_TO_DISPATCHER(MulOutFn, mul_out_dispatcher, Backend::kFlagGems, MulOutFlagGems)
+} // namespace at::native::flagos
+#endif
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && defined(USE_DCU)
+#include <ATen/ops/randn_native.h>
+#include <c10/util/bit_cast.h>
+#include "runtime/generator.h"
+namespace at::native::flagos {
+at::Tensor RandnGeneratorAdapter(at::IntArrayRef size, ::std::optional<at::Generator> generator, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory) {
+  if (!generator || !generator->device().is_privateuseone() ||
+      !device || !device->is_privateuseone()) {
+    return at::native::randn(size, generator, dtype, layout, device, pin_memory);
+  }
+  auto out = at::empty(size, dtype, layout, device, pin_memory, std::nullopt);
+  const auto dt = out.scalar_type();
+  TORCH_CHECK(dt == at::kHalf || dt == at::kBFloat16 || dt == at::kFloat ||
+              dt == at::kDouble || at::isComplexType(dt),
+              "randn requires a floating-point or complex dtype, got ", dt);
+  const auto source = generator->device();
+  const auto target = out.device();
+  TORCH_CHECK(!source.has_index() || source.index() == target.index(),
+              "Expected a generator for ", target, ", but found ", source);
+  if (out.numel() == 0) return out;
+  const auto seed = c10::bit_cast<int64_t>(c10::flagos::ReserveSeed(generator, target.index()));
+  return CallPythonOp_Generic("torch_fl.compat.flaggems.random.fill_randn", {out, seed});
+}
+REGISTER_IMPL_TO_DISPATCHER(RandnGeneratorFn, randn_generator_dispatcher, Backend::kFlagGems, RandnGeneratorAdapter)
 } // namespace at::native::flagos
 #endif
 // END GENERATED FLAGGEMS OUT ADAPTERS

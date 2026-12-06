@@ -20,6 +20,7 @@ import multiprocessing
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -792,8 +793,10 @@ def build_deps(*, inplace=False):
 _NATIVE_HOST_CONFIG_VENDORS = (
     "ascend",
     "cambricon",
+    "hygon",
     "iluvatar",
     "metax",
+    "nvidia",
     "thead",
 )
 
@@ -821,6 +824,11 @@ def _write_build_config(build_config: dict, *, inplace=False) -> None:
         f"NATIVE_HOSTS = {native_hosts}\n"
         f"NATIVE_VENDOR = {_native_vendor_cohort() is not None}\n"
     )
+    if native_hosts:
+        strict_routes = _env_module().flag(
+            "FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES", default=True
+        )
+        content += f"NATIVE_HOST_STRICT_ROUTES = {strict_routes}\n"
     if native_hosts and vendor in _NATIVE_HOST_CONFIG_VENDORS:
         path_value = _native_host_config_path(vendor, inplace).as_posix()
         content += f"BACKEND_CONFIG = {path_value!r}\n"
@@ -1050,6 +1058,9 @@ class BuildExtWithCmake(_build_ext):
             vendor,
             generator.parse_conf(source),
             vendor_kernels=_kernel_switches(FLAGOS_ACCELERATOR)["FLAGOS_BUILD_VENDOR"],
+            strict_routes=_env_module().flag(
+                "FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES", default=True
+            ),
         )
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
@@ -1110,6 +1121,32 @@ class BuildExtWithCmake(_build_ext):
         env["_TORCH_FL_BUILDING_NATIVE_HOST"] = "1"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONPATH"] = destination + os.pathsep + env.get("PYTHONPATH", "")
+        if ccache := env.get("_TORCH_FL_NATIVE_HOST_CCACHE"):
+            if vendor == "ascend":
+                launchers = Path(self.build_temp).resolve() / "native-host-compilers"
+                launchers.mkdir(parents=True, exist_ok=True)
+                prefix_map = f"-ffile-prefix-map={BASE_DIR}=."
+                # FlagTree passes CC to subprocess as a single executable path.
+                for compiler in ("CC", "CXX"):
+                    if command := env.get(compiler) or sysconfig.get_config_var(
+                        compiler
+                    ):
+                        launcher = launchers / compiler.lower()
+                        arguments = shlex.join(
+                            [ccache, *shlex.split(command), prefix_map]
+                        )
+                        launcher.write_text(f'#!/bin/sh\nexec {arguments} "$@"\n')
+                        launcher.chmod(0o755)
+                        env[compiler] = str(launcher)
+            else:
+                prefix_map = shlex.quote(f"-ffile-prefix-map={BASE_DIR}=.")
+                # Layer the path remapping onto the tools. Setting CFLAGS or
+                # CXXFLAGS here would replace the interpreter's default flags.
+                for compiler in ("CC", "CXX"):
+                    if command := env.get(compiler) or sysconfig.get_config_var(
+                        compiler
+                    ):
+                        env[compiler] = f"{shlex.quote(ccache)} {command} {prefix_map}"
         subprocess.check_call(
             [
                 sys.executable,

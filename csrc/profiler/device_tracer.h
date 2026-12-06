@@ -70,6 +70,10 @@ class DeviceTracer {
 // Vendor selection is compile-time (based on FLAGOS_ACCELERATOR cmake var).
 std::unique_ptr<DeviceTracer> MakeDeviceTracer();
 
+#if defined(FLAGOS_HAVE_MSPTI)
+bool IsCannDeviceTracing() noexcept;
+#endif
+
 }  // namespace profiler
 }  // namespace flagos
 }  // namespace c10

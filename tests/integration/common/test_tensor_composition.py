@@ -68,3 +68,62 @@ def test_linear_solve_accepts_vector_and_matrix_rhs():
         actual = torch.linalg.solve(gpu_lhs, rhs.to(gpu_lhs.device))
         assert actual.device == gpu_lhs.device
         torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "shape,stride,offset",
+    [
+        pytest.param((4, 6), (6, 1), 0, id="dense"),
+        pytest.param((2, 3), (2, 6), 7, id="strided-offset"),
+        pytest.param((0, 3), (2, 6), 7, id="empty"),
+    ],
+)
+def test_complex_views_share_device_storage(shape, stride, offset):
+    host_parts = torch.arange(48, dtype=torch.float32).reshape(4, 6, 2) / 8
+    host = torch.view_as_complex(host_parts)
+    device = torch.empty(host.shape, dtype=host.dtype, device="flagos:0")
+    device_parts = torch.view_as_real(device)
+    device_parts.copy_(host_parts.to(device.device))
+
+    expected = host.as_strided(shape, stride, offset)
+    expected_parts = torch.view_as_real(expected)
+    parts = torch.view_as_real(device.as_strided(shape, stride, offset))
+    restored = torch.view_as_complex(parts)
+    for actual, reference in ((parts, expected_parts), (restored, expected)):
+        assert actual.device == device.device
+        assert actual.dtype == reference.dtype
+        assert actual.shape == reference.shape
+        assert actual.stride() == reference.stride()
+        assert actual.storage_offset() == reference.storage_offset()
+        assert (
+            actual.untyped_storage().data_ptr() == device.untyped_storage().data_ptr()
+        )
+
+    torch.testing.assert_close(parts.cpu(), expected_parts, rtol=0, atol=0)
+    replacement = -expected_parts
+    parts.copy_(replacement.to(device.device))
+    expected_parts.copy_(replacement)
+    torch.testing.assert_close(device_parts.cpu(), host_parts, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_complex_views_preserve_gradients():
+    host = torch.arange(12, dtype=torch.float32).reshape(2, 3, 2)
+    weights = (host - 5) / 4
+    device = host.to("flagos:0").requires_grad_()
+    cpu_parts = torch.view_as_real(torch.view_as_complex(host.requires_grad_()))
+    device_parts = torch.view_as_real(torch.view_as_complex(device))
+    (expected,) = torch.autograd.grad(cpu_parts, host, weights)
+    (actual,) = torch.autograd.grad(device_parts, device, weights.to(device.device))
+    assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_complex_views_reject_invalid_inputs():
+    real = torch.empty(3, 4, dtype=torch.float32, device="flagos:0")
+    with pytest.raises(RuntimeError, match="only supported for complex tensors"):
+        torch.view_as_real(real)
+    with pytest.raises(RuntimeError, match="stride.*1"):
+        torch.view_as_complex(real.as_strided((3, 2), (4, 2)))

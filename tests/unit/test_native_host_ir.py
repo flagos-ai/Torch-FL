@@ -309,6 +309,14 @@ def dtype_membership_host(value):
     return value.dtype in ALLOWED_DTYPES, value.dtype not in ALLOWED_DTYPES
 
 
+def dtype_view_host(value):
+    if value.dtype == torch.float32:
+        dtype = torch.complex64
+    else:
+        dtype = torch.complex128
+    return value.view(dtype).squeeze(-1)
+
+
 def dtype_itemsize_host(value):
     return torch.float32.itemsize, value.dtype.itemsize
 
@@ -427,6 +435,8 @@ def compiled_hosts(tmp_path_factory):
     schema = torch.library.Library("flagos_script_host", "FRAGMENT")
     schema.define("global_int(int slot) -> int")
     schema.define("data_ptr(Tensor value) -> int")
+    native_schema = torch.library.Library("flagos_source_native", "FRAGMENT")
+    native_schema.define("view_dtype(Tensor(a) value, ScalarType dtype) -> Tensor(a)")
     pieces = [ir.HEADER]
     for program in PROGRAMS:
         graph = torch.jit.script(program()).forward.graph.copy()
@@ -521,6 +531,11 @@ def compiled_hosts(tmp_path_factory):
             "DtypeMembership",
             dtype_membership_host,
             "def f(value: torch.Tensor) -> Tuple[bool, bool]: pass",
+        ),
+        (
+            "DtypeView",
+            dtype_view_host,
+            "def f(value: torch.Tensor) -> torch.Tensor: pass",
         ),
         (
             "DtypeItemsize",
@@ -929,6 +944,19 @@ def test_device_queries_use_the_installed_adapter_and_published_binding(
 def test_dtype_itemsize_preserves_static_and_tensor_dtypes(compiled_hosts, dtype):
     value = torch.empty(1, dtype=dtype)
     assert compiled_hosts.DtypeItemsize(value) == dtype_itemsize_host(value)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_dtype_view_preserves_storage_and_dtype(compiled_hosts, dtype):
+    value = torch.arange(24, dtype=dtype).reshape(4, 3, 2)[1::2]
+    actual = compiled_hosts.DtypeView(value)
+    expected = dtype_view_host(value)
+    torch.testing.assert_close(actual, expected)
+    assert actual.stride() == expected.stride()
+    assert actual.storage_offset() == expected.storage_offset()
+    assert actual.untyped_storage().data_ptr() == value.untyped_storage().data_ptr()
+    with pytest.raises(RuntimeError, match="stride.*1"):
+        compiled_hosts.DtypeView(value.as_strided((3, 2), (4, 2)))
 
 
 def test_static_integer_dtype_metadata_matches_torch(compiled_hosts):

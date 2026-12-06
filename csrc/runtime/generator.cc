@@ -49,7 +49,7 @@ uint64_t ReserveSeed(
     TORCH_CHECK(
         gen.device().index() == device_index,
         "Expected a generator for flagos:",
-        device_index,
+        static_cast<int>(device_index),
         ", but found ",
         gen.device());
   }

@@ -68,7 +68,20 @@ def _setup(tmp_path, initializer="INITIAL = 1\n"):
     environment["PYTHONPATH"] = os.pathsep.join(
         (str(site), str(SCRIPTS / "pytest_reporting"))
     )
-    env_file = tmp_path / "github-env"
+    _prepare(workdir, reports, environment)
+    environment.update(
+        FLAGCICD_COVERAGE_DIR=str(reports),
+        FLAGCICD_REPORT_DIR=str(tmp_path / "pytest sessions"),
+        PYTEST_PLUGINS="flagcicd_report,flagcicd_coverage",
+        INTEGRATION_WORKDIR=str(workdir),
+        INTEGRATION_ENVIRONMENT="{}",
+    )
+    return workdir, reports, environment
+
+
+def _prepare(workdir, reports, environment):
+    env_file = workdir / "github-env"
+    env_file.unlink(missing_ok=True)
     prepared = subprocess.run(
         [
             sys.executable,
@@ -87,14 +100,6 @@ def _setup(tmp_path, initializer="INITIAL = 1\n"):
     )
     assert prepared.returncode == 0, prepared.stdout + prepared.stderr
     assert env_file.read_text() == f"FLAGCICD_COVERAGE_DIR={reports}\n"
-    environment.update(
-        FLAGCICD_COVERAGE_DIR=str(reports),
-        FLAGCICD_REPORT_DIR=str(tmp_path / "pytest sessions"),
-        PYTEST_PLUGINS="flagcicd_report,flagcicd_coverage",
-        INTEGRATION_WORKDIR=str(workdir),
-        INTEGRATION_ENVIRONMENT="{}",
-    )
-    return workdir, reports, environment
 
 
 def _run(environment, groups):
@@ -140,6 +145,7 @@ def native_host_wheel(tmp_path):
     (package / "__init__.py").write_text(
         "from types import SimpleNamespace\n"
         "native_host = SimpleNamespace(_model_runtime=lambda: True)\n"
+        "_build_config = SimpleNamespace(NATIVE_HOSTS=False)\n"
     )
     (package / "model.py").write_text(
         "def common():\n"
@@ -210,7 +216,7 @@ def test_nvidia_pilot_collects_eager_and_common_child_in_their_own_wheel(
     assert len(metadata["sessions"]) == 2
     assert report["files"]["torch_fl/model.py"]["executed_lines"] == [1, 2, 3, 4, 5]
     assert report["files"]["torch_fl/model.py"]["missing_lines"] == [6]
-    assert report["files"]["torch_fl/__init__.py"]["executed_lines"] == [1, 2]
+    assert report["files"]["torch_fl/__init__.py"]["executed_lines"] == [1, 2, 3]
     assert ordinary["files"]["torch_fl/model.py"]["missing_lines"] == [4, 7]
     assert [s["group"] for s in _metadata(reports)["sessions"]] == ["Common regression"]
     assert list(reports.rglob("metadata.json")) == [reports / "metadata.json"]
@@ -222,6 +228,51 @@ def test_nvidia_pilot_collects_eager_and_common_child_in_their_own_wheel(
     assert not metadata["complete"]
     assert metadata["collection_warnings"] == [warning]
     assert _metadata(reports)["complete"]
+
+
+def test_nvidia_default_native_host_wheel_is_the_primary_coverage_source(
+    native_host_wheel,
+):
+    workdir, reports, environment, install = native_host_wheel
+    metadata = install / "torch_fl-99.0.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Name: torch_fl\nVersion: 99.0\n")
+    (metadata / "direct_url.json").write_text(
+        json.dumps({"archive_info": {"hashes": {"sha256": "1" * 64}}})
+    )
+    environment["FLAGCICD_NATIVE_HOST_DEFAULT"] = "1"
+    environment["PYTHONPATH"] = os.pathsep.join(
+        (str(install), environment["PYTHONPATH"])
+    )
+    _prepare(workdir, reports, environment)
+
+    helper = ROOT / "tests/integration/common/_native_host.py"
+    (workdir / "torch.py").touch()
+    (workdir / "test_common.py").write_text(
+        "import runpy\n"
+        "from torch_fl import model\n"
+        "def child():\n"
+        "    assert model.common() == 'common'\n"
+        "def test_common(pytestconfig):\n"
+        "    assert model.eager() == 'eager'\n"
+        f"    runpy.run_path({str(helper)!r})['run_native_host_case'](child, pytestconfig)\n"
+    )
+    result = _run(
+        environment,
+        [
+            {
+                **_group("Common regression", "test_common.py"),
+                "group_id": "common_regression",
+            }
+        ],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = _merge(reports, platform="nvidia", codegen_artifact="")
+    assert report["files"]["torch_fl/model.py"]["missing_lines"] == [6]
+    metadata = _metadata(reports)
+    assert metadata["wheel_variant"] == "native-host"
+    assert metadata["missing_coverage_inputs"] == ["unit_probe", "extended_unit_probe"]
+    assert not (reports / "native-host").exists()
 
 
 def test_nvidia_pilot_rejects_wrong_eager_wheel_without_losing_ordinary_coverage(
