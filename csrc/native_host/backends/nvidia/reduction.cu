@@ -461,9 +461,10 @@ __device__ MaxLocation FirstMaximum(MaxLocation a, MaxLocation b) {
   return a.index < b.index ? a : b;
 }
 
-template <int Width>
-__global__ void TiledStridedMax(const float* input, float* values, int64_t* indices,
+template <typename T, int Width>
+__global__ void TiledStridedMax(const T* input, T* values, int64_t* indices,
                                int length, int columns) {
+  using Vector = ReductionInput<T, Width>;
   constexpr int lanes = 32;
   constexpr int row_groups = 8;
   const int column = (blockIdx.x * lanes + threadIdx.x) * Width;
@@ -472,14 +473,14 @@ __global__ void TiledStridedMax(const float* input, float* values, int64_t* indi
   if (column < columns) {
     const auto* row = input + plane * length + column;
     const int first = threadIdx.y;
-    const auto initial = *reinterpret_cast<const ReductionPack<Width>*>(row + int64_t(first) * columns);
+    const auto initial = *reinterpret_cast<const Vector*>(row + int64_t(first) * columns);
 #pragma unroll
-    for (int i = 0; i < Width; ++i) best[i] = {initial.values[i], first};
+    for (int i = 0; i < Width; ++i) best[i] = {static_cast<float>(initial.values[i]), first};
     for (int r = first + row_groups; r < length; r += row_groups) {
-      const auto samples = *reinterpret_cast<const ReductionPack<Width>*>(row + int64_t(r) * columns);
+      const auto samples = *reinterpret_cast<const Vector*>(row + int64_t(r) * columns);
 #pragma unroll
       for (int i = 0; i < Width; ++i) {
-        const auto value = samples.values[i];
+        const auto value = static_cast<float>(samples.values[i]);
         // Rows are visited in increasing order within each group.
         if (!isnan(best[i].value) && (value > best[i].value || isnan(value))) best[i] = {value, r};
       }
@@ -499,22 +500,47 @@ __global__ void TiledStridedMax(const float* input, float* values, int64_t* indi
 #pragma unroll
       for (int r = 1; r < row_groups; ++r)
         best[i] = FirstMaximum(best[i], partials[r][i][threadIdx.x]);
-      values[plane + column + i] = best[i].value;
+      if constexpr (std::is_same_v<T, float>) {
+        values[plane + column + i] = best[i].value;
+      } else {
+        // Reload the original word so promotion cannot alter a NaN payload.
+        const auto offset = plane * length + int64_t(best[i].index) * columns + column + i;
+        values[plane + column + i] = input[offset];
+      }
       indices[plane + column + i] = best[i].index;
     }
   }
 }
 
-template <int Width>
+template <typename T, int Width>
 void LaunchTiledMax(const at::Tensor& data, at::Tensor& values, at::Tensor& indices,
                     int length, int columns, cudaStream_t stream) {
   const auto planes = values.numel() / columns;
   const dim3 block(32, 8);
   const dim3 grid(DivideUp(columns, Width * 32), planes);
-  TiledStridedMax<Width><<<grid, block, 0, stream>>>(
-      data.const_data_ptr<float>(), values.mutable_data_ptr<float>(),
+  TiledStridedMax<T, Width><<<grid, block, 0, stream>>>(
+      data.const_data_ptr<T>(), values.mutable_data_ptr<T>(),
       indices.mutable_data_ptr<int64_t>(), length, columns);
   CheckCuda(cudaGetLastError(), "tiled strided max");
+}
+
+template <typename T>
+void LaunchTiledMax(const at::Tensor& data, at::Tensor& values, at::Tensor& indices,
+                    int length, int columns, cudaStream_t stream) {
+  const auto alignment = reinterpret_cast<uintptr_t>(data.const_data_ptr());
+  if constexpr (sizeof(T) == 2) {
+    if (columns % 8 == 0 && alignment % 16 == 0) {
+      LaunchTiledMax<T, 8>(data, values, indices, length, columns, stream);
+      return;
+    }
+  }
+  if (columns % 4 == 0 && alignment % (4 * sizeof(T)) == 0) {
+    LaunchTiledMax<T, 4>(data, values, indices, length, columns, stream);
+  } else if (columns % 2 == 0 && alignment % (2 * sizeof(T)) == 0) {
+    LaunchTiledMax<T, 2>(data, values, indices, length, columns, stream);
+  } else {
+    LaunchTiledMax<T, 1>(data, values, indices, length, columns, stream);
+  }
 }
 
 template <bool Squared>
@@ -971,15 +997,13 @@ std::tuple<at::Tensor, at::Tensor> IndexedExtremeDim(
         data.nbytes() >= kMinPackingBytes &&
         (dtype == at::kFloat || dtype == at::kHalf || dtype == at::kBFloat16);
     const auto columns = layout.reduction_stride;
-    if (pack && dtype == at::kFloat && length <= std::numeric_limits<int>::max() - 8 &&
-        columns <= std::numeric_limits<int>::max() - 128 && values.numel() / columns <= 65535) {
-      const auto alignment = reinterpret_cast<uintptr_t>(data.const_data_ptr());
-      if (columns % 4 == 0 && alignment % 16 == 0) {
-        LaunchTiledMax<4>(data, values, indices, length, columns, stream);
-      } else if (columns % 2 == 0 && alignment % 8 == 0) {
-        LaunchTiledMax<2>(data, values, indices, length, columns, stream);
+    if (pack && (dtype == at::kFloat || dtype == at::kHalf) &&
+        length <= std::numeric_limits<int>::max() - 8 &&
+        columns <= std::numeric_limits<int>::max() - 256 && values.numel() / columns <= 65535) {
+      if (dtype == at::kHalf) {
+        LaunchTiledMax<c10::Half>(data, values, indices, length, columns, stream);
       } else {
-        LaunchTiledMax<1>(data, values, indices, length, columns, stream);
+        LaunchTiledMax<float>(data, values, indices, length, columns, stream);
       }
     } else {
       constexpr auto dispatch_name = Minimum ? "flagos_nvidia_min_dim" : "flagos_nvidia_max_dim";
