@@ -57,6 +57,10 @@ def builder(tmp_path, monkeypatch):
     Path(triton.__file__).touch()
     triton.__version__ = "test"
     monkeypatch.setitem(sys.modules, "triton", triton)
+    # These tests exercise assembly without loading accelerator runtime modules.
+    reductions = ModuleType("torch_fl.compat.flaggems.reductions")
+    reductions.__all__ = ()
+    monkeypatch.setitem(sys.modules, reductions.__name__, reductions)
 
     cythonize = Mock(side_effect=lambda extensions, **kwargs: extensions)
     monkeypatch.setitem(

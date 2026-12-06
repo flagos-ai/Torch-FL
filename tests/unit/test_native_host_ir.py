@@ -415,7 +415,7 @@ PROGRAMS = (
 
 
 @pytest.fixture(scope="module")
-def compiled_hosts(tmp_path_factory):
+def compiled_hosts(tmp_path_factory, request):
     if not shutil.which("c++"):
         pytest.skip("metadata-host compiler validation requires a C++ compiler")
     from setuptools import Distribution, Extension
@@ -433,9 +433,11 @@ def compiled_hosts(tmp_path_factory):
     ir = importlib.import_module(package + ".ir")
     frontend = importlib.import_module(package + ".frontend")
     schema = torch.library.Library("flagos_script_host", "FRAGMENT")
+    request.addfinalizer(schema._destroy)
     schema.define("global_int(int slot) -> int")
     schema.define("data_ptr(Tensor value) -> int")
     native_schema = torch.library.Library("flagos_source_native", "FRAGMENT")
+    request.addfinalizer(native_schema._destroy)
     native_schema.define("view_dtype(Tensor(a) value, ScalarType dtype) -> Tensor(a)")
     pieces = [ir.HEADER]
     for program in PROGRAMS:
