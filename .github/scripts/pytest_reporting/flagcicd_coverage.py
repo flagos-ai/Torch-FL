@@ -240,6 +240,12 @@ def pytest_load_initial_conftests(early_config):
             (directory / "manifest.json").write_text(
                 json.dumps(manifest), encoding="utf-8"
             )
+        elif manifest.get("default_native_host"):
+            if not imports_package(package):
+                warn_native_host(directory, group, "Test imports a different wheel")
+                return
+            if platform == "nvidia" and group_id == "common_regression":
+                os.environ[NATIVE_HOST_COVERAGE_DIR] = str(directory)
         elif native_groups and (uses_native_wheel or group_id == "common_regression"):
             try:
                 native, native_package = native_host_directory(directory, package)

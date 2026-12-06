@@ -105,8 +105,12 @@ def run_native_host_case(case, pytestconfig):
             "    measurement = native_host_coverage(package)\n"
             "with measurement:\n"
             "    import torch_fl\n"
+            "    import torch\n"
+            "    from torch_fl import _build_config\n"
             "    assert Path(torch_fl.__file__).resolve().parent == package\n"
             "    assert torch_fl.native_host._model_runtime() is not None\n"
+            "    if getattr(_build_config, 'NATIVE_HOSTS', False):\n"
+            "        torch.ops.flagos.strict_host_routes(True)\n"
             "    runpy.run_path(sys.argv[2])[sys.argv[3]]()\n",
             str(package),
             case.__code__.co_filename,

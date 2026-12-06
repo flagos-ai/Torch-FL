@@ -14,11 +14,16 @@
 
 #pragma once
 
+#include <c10/core/GradMode.h>
+
 #include "python_op_caller.h"
 
 namespace at::native::flagos {
 
 bool HostProgramsEnabled();
+inline bool PreferHostPrograms() {
+  return !c10::GradMode::is_enabled() && HostProgramsEnabled();
+}
 std::string HostProgramKey(const char* name, const std::vector<c10::IValue>& args,
                            const std::vector<PyKwarg>& kwargs, int64_t outputs);
 bool TryHostProgram(const char* name, const std::vector<c10::IValue>& args,

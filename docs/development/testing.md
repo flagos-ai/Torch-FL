@@ -443,50 +443,43 @@ metadata without importing the accelerator. The collector starts before initial
 conftest/test-module imports and writes a unique coverage.py data file for each
 top-level pytest invocation, including DCU's per-file runs. Fixture-launched
 sample subprocesses do not inherit activation. The NVIDIA host-program tests
-explicitly collect their Host Compiler worker against the ordinary wheel,
+explicitly collect their Host Compiler worker against the installed lane wheel,
 including the worker's exit status. Collection measures Python in the selected
 installed package. C/C++ extensions, external dependencies and device kernels
 require their own measurements.
 
-NVIDIA and Ascend collect the eager operator regression and the common
-regression's explicitly instrumented native-host children against the verified
-native-host wheel. Ascend also collects its Native FlagGems host conformance
-suite against that wheel. The coverage artifact contains their separate report under
-`native-host/coverage-native-host.json`. Its `native-host-metadata.json` records
-the wheel SHA-256, source revision, scope and session status. Collection setup
-warnings are saved under `native-host/collection-warnings.txt`.
+When NVIDIA or Ascend uses a separate Native Host wheel, the collector measures
+the selected regression groups against that verified installation. The artifact
+retains their coverage and provenance under `native-host/`.
 
-In Ascend's integration tests, coverage.py also measures Python subprocesses
-from the parent pytest session. Each process is limited to the wheel selected
-for that session. The common regression records its explicit Native Host
-children separately from its ordinary-wheel subprocesses.
-
-The published NVIDIA report uses the ordinary wheel's NVIDIA scope. It adds
-missing executable lines hit by the Native Host wheel and the installed-wheel
-unit probe when the relative path and source SHA-256 match. Each executable
-line counts once. Coverage.py exports the updated per-file and total summaries.
-The unit probes run in the wheel-only workspace. The TileOPs runtime and
-scalar binding tests write their report under `unit-probe/`. The Native
-Host compiler, runtime and Fast Launch unit tests write their report under
-`extended-unit-probe/`. That probe also exercises Native Host accounting,
-loader checks, device artifact integrity, vendor LibTorch overlays and NCCL
-extension build configuration.
+The published NVIDIA and Ascend reports use the applicable Python files in the
+lane's installed wheel. With a default Native Host wheel, the integration
+groups and the common regression child contribute coverage for that wheel.
+Coverage.py also measures Python subprocesses spawned by Ascend integration
+tests. Reports add missing executable lines from separate inputs when the
+relative path and source SHA-256 match. Each executable line counts once.
+Coverage.py exports the updated per-file and total summaries.
+The unit probes run in the wheel-only workspace. The TileOPs runtime tests
+write their report under `unit-probe/`. Fast Launch, device artifact
+integrity, vendor LibTorch overlays and NCCL extension build configuration
+contribute through `extended-unit-probe/`. Source-based tests for the Native
+Host compiler, admission, and scalar bindings run once in Codegen.
 
 The Codegen job measures its Native Host semantics and vendor precision
 contract tests as they run on CPU PyTorch. In main CI and FlagCICD L2 runs,
-NVIDIA and Ascend download the Codegen artifact from the current run. Its
-repository, source commit, run ID and run attempt must match. The merger checks
-that the source hashes and executable statement counts match the installed
-wheel. It adds only previously uncovered executable lines within the
-platform's scope. Ascend also uses the line data from the existing
-platform-agnostic unit-test job, using the same identity and source checks.
-Each verified input contributes independently.
+NVIDIA and Ascend download Codegen coverage. Ascend also uses coverage from
+the platform-agnostic unit-test job. The repository, source commit, and run
+ID must match. The attempt must match the name provided by the producing job,
+which can retain its artifact from a previous successful attempt in the same run.
 
-The coverage artifact retains the ordinary scoped report as
+The coverage artifact retains the primary wheel's scoped report as
 `coverage-ordinary-wheel.json` and records line gains by input in
-`nvidia-experiment.json` or `ascend-experiment.json`. Missing or incomplete
-inputs are marked unavailable and contribute no lines. The `coverage_inputs`
-field in `metadata.json` lists the inputs used for the published report.
+`nvidia-experiment.json` or `ascend-experiment.json`. The `coverage_inputs`
+field in `metadata.json` lists the verified inputs used. When an expected input
+is missing or incomplete, GitHub retains the report for diagnosis. Standalone
+NVIDIA runs expect the installed-wheel probes and coverage from a separate
+Native Host wheel if configured. Runs with an execution plan also expect the
+applicable CPU coverage artifacts.
 
 `python_coverage.py merge` combines executed-line sets with coverage.py. JSON
 filenames use portable `torch_fl/...` paths. NVIDIA's published report uses the

@@ -163,7 +163,7 @@ steps:
   # The ordinary Hygon baseline has known gaps in complex dtype support
   # and in-place updates to batch-norm running statistics.
   - id: vendor_ops
-    name: Run operator tests (ordinary wheel)
+    name: Run operator tests (main ops)
     platforms: [hygon]
     command: >-
       python -m pytest tests/integration/ops/
@@ -239,13 +239,14 @@ steps:
       -m "(anyplatform or main_ops) and not flaggems and not flaggems_python and not flaggems_cpp"
       -v -s --tb=short
 
-  # Ascend runs the suites authored for the pure ACLNN backend (marked
-  # `ascend`), which carry no `main_ops` marker; the RNG dispatch suite has its
-  # own step below.
+  # Ascend runs the suites authored for the pure ACLNN backend. Native Source
+  # Host conformance uses a dedicated group with explicit FlagGems routes.
   - id: vendor_ops
     name: Run operator tests (vendor backend, main ops)
     platforms: [ascend]
-    command: python -m pytest tests/integration/ops/ -m "ascend" -v -s --tb=short
+    command: >-
+      python -m pytest tests/integration/ops/
+      -m "ascend and not native_source_host" -v -s --tb=short
 
   - id: reference_ops
     name: Compare representative operators with CPU
@@ -270,9 +271,19 @@ steps:
   # deselected, 1 xpassed in 251s.
   - id: flaggems_ops
     name: Run operator tests (FlagGems runtime path, main ops)
-    command: >-
+    platforms: &without_ascend [apple, enflame, hygon, iluvatar, kunlunxin, metax, mthreads, nvidia, thead]
+    command: &flaggems_ops >-
       python -m pytest tests/integration/ops/ -m "flaggems and main_ops"
       -v -s --tb=short
+  # The installed Native Host wheel can serve the checked-in FlagGems routes
+  # even when its generated default selects ACLNN. Cover those routes here.
+  - id: flaggems_ops
+    name: Run operator tests (FlagGems runtime path, main ops)
+    platforms: [ascend]
+    command: *flaggems_ops
+    min_passed: 18
+    environment: &ascend_flaggems_routes
+      FLAGOS_BACKEND_CONFIG: ${GITHUB_WORKSPACE}/torch_fl/configs/backends_ascend.conf
 
   # The sibling of the group above, and the one marker in this suite that no
   # group selected: every `vendor_ops` variant spells `not flaggems_python`, so
@@ -291,9 +302,16 @@ steps:
   # like `flaggems_ops` rather than like a kernel sweep.
   - id: flaggems_python_override
     name: Run operator tests (FlagGems per-op override)
-    command: >-
+    platforms: *without_ascend
+    command: &flaggems_python_override >-
       python -m pytest tests/integration/ops/ -m "flaggems_python"
       -v -s --tb=short
+  - id: flaggems_python_override
+    name: Run operator tests (FlagGems per-op override)
+    platforms: [ascend]
+    command: *flaggems_python_override
+    min_passed: 22
+    environment: *ascend_flaggems_routes
 
   # Native host generation uses the CPU-Torch NVIDIA build.
   # Keep these cases explicit: the main_ops selections do not select them.
@@ -590,28 +608,27 @@ steps:
     command: python -m pytest tests/integration/ops/test_musa_dispatch.py -m musa -v -s --tb=short
 
   # tests/unit is a source-tree suite: its source checks read scripts/, csrc/,
-  # .github/workflows/ and the rest of torch_fl/ relative to the repository root,
-  # so it runs in the checkout rather than in the wheel-only workspace the other
-  # groups use -- the `cd` is what makes that true, and
-  # tests/unit/test_integration_workdir.py holds both ends of the arrangement.
+  # .github/workflows/ and the rest of torch_fl/ relative to the repository root.
+  # Start the runner in the checkout so it can find those paths. With the
+  # default Native Host wheel, it gives pytest a separate working directory
+  # that links the source tree and puts the installed wheel on the import path.
   # UNIT_TESTS_ALLOW_TEARDOWN_CRASH forgives a fatal signal after a clean summary,
   # the same reading INTEGRATION_ALLOW_TEARDOWN_CRASH asks for above.
   # Shared CPU workflows own their full-file checks. These two files also
   # contain installed-wheel checks, so retain their hardware variants here.
   #
-  # --jobs 4 because the remaining files are startup-bound, not compute-bound:
+  # The remaining files are startup-bound and benefit from parallel workers:
   # each interpreter imports torch and torch_fl and then runs sub-second tests,
   # so serial execution spent 18.7 of hygon's 58 test minutes (run 42417017937)
-  # paying that import once per file. Four at a time keeps it off the critical
-  # path while staying well inside the runner's device count; the per-file
-  # process isolation the script exists for is unchanged. Raise it only with the
-  # lane's device count in mind -- see the script's docstring.
+  # paying that import once per file. Six workers were qualified on the
+  # two-device mask used for ordinary groups on the eight-device Hygon runner.
+  # Each test file still runs in its own process.
   - id: unit_tests_per_file
     name: Run unit tests (per file)
     platforms: [hygon]
     command: >-
       cd "$GITHUB_WORKSPACE" && UNIT_TESTS_ALLOW_TEARDOWN_CRASH=1
-      python .github/scripts/run_unit_tests.py --timeout 300 --jobs 4
+      python .github/scripts/run_unit_tests.py --timeout 300 --jobs 6
       --exclude-shared-cpu
       --retain tests/unit/test_startup_subprocess.py
       --retain tests/unit/test_vendor_libtorch_overlay.py
@@ -620,13 +637,24 @@ steps:
     name: Runtime conformance (hardware-agnostic)
     command: python -m pytest tests/integration/runtime -v -s --tb=short
 
-  # Byte-identical on every platform: one shared FlagGems suite that asserts the
-  # routing contract and self-skips the execution cases a wheel without the
-  # FlagGems kernels cannot measure. Last, so a gap in it cannot mask the groups
-  # before it.
+  # All lanes run the same FlagGems conformance suite. Ascend first checks the
+  # installed wheel's default table, then exercises the FlagGems routes that
+  # were measured on the checked-in table before Native Host became the default.
   - id: flaggems_conformance
     name: FlagGems conformance (hardware-agnostic)
+    platforms: *without_ascend
     command: python -m pytest tests/integration/flaggems -v -s --tb=short
+  - id: flaggems_conformance
+    name: FlagGems conformance (hardware-agnostic)
+    platforms: [ascend]
+    min_passed: 33
+    command: >-
+      python -m pytest tests/integration/flaggems/test_flaggems_exclusions.py
+      tests/integration/flaggems/test_flaggems_route_table.py -v -s --tb=short
+      && FLAGOS_BACKEND_CONFIG="$GITHUB_WORKSPACE/torch_fl/configs/backends_ascend.conf"
+      python -m pytest tests/integration/flaggems -v -s --tb=short
+      --ignore=tests/integration/flaggems/test_flaggems_exclusions.py
+      --ignore=tests/integration/flaggems/test_flaggems_route_table.py
 
   # MPS is the one platform whose runner is a GitHub-hosted macOS machine rather
   # than a vendor image, and the one platform with no operator cohort to route
@@ -678,6 +706,18 @@ steps:
     min_passed: 8
     command: >-
       python -m pytest tests/integration/test_nvidia_strict_tensor_composition.py -v --tb=short
+
+  - id: nvidia_native_training
+    name: NVIDIA Native Host training operators
+    platforms: [nvidia]
+    min_passed: 31
+    command: >-
+      PYTHONPATH="$RUNNER_TEMP/torch-fl-native-host-install${PYTHONPATH:+:$PYTHONPATH}"
+      python -m pytest tests/integration/ops/test_nvidia_training_indexing.py
+      tests/integration/test_nvidia_strict_tensor_composition.py::test_float_division_by_broadcast_long_without_cpu_fallback
+      tests/integration/test_nvidia_strict_tensor_composition.py::test_layer_norm_backward_flattens_rows_without_cpu_fallback
+      tests/integration/test_nvidia_strict_tensor_composition.py::test_fp32_addmm_with_vector_bias
+      -v --tb=short
 
   - id: eager_ops_regression
     name: Eager operator regression

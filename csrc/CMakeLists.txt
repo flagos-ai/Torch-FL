@@ -31,6 +31,9 @@ file(GLOB _runtime_sources
 )
 list(APPEND SOURCE_FILES ${_runtime_sources})
 list(SORT SOURCE_FILES)
+if(NOT _flagos_is_dcu)
+  list(FILTER SOURCE_FILES EXCLUDE REGEX ".*/runtime/allocator/backends/hygon_allocator[.]cc$")
+endif()
 
 list(FILTER SOURCE_FILES EXCLUDE REGEX ".*/cuda_bfloat16_silu\\.cu$")
 if(_flagos_is_ppu AND FLAGOS_NATIVE_HOSTS AND FLAGOS_BUILD_VENDOR)
@@ -488,7 +491,7 @@ if(FLAGOS_BUILD_FLAGGEMS_CPP AND _flagos_is_ascend)
 endif()
 
 target_compile_definitions(${LIBRARY_NAME} PRIVATE
-    FLAGOS_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+    "$<$<COMPILE_LANGUAGE:CXX>:FLAGOS_SOURCE_ROOT=\"${CMAKE_SOURCE_DIR}\">"
 )
 
 # Compile the generated FlagGems Python-path kernels (guarded by this macro) and
@@ -622,9 +625,17 @@ if(_flagos_is_cuda)
       flagos_add_nvidia_fa3(${LIBRARY_NAME} "$ENV{FLAGOS_NVIDIA_FA3_SOURCE}")
     endif()
     target_sources(${LIBRARY_NAME} PRIVATE
+      native_host/backends/nvidia/indexing.cu
       native_host/backends/nvidia/linalg.cc
+      native_host/backends/nvidia/normalization.cu
       native_host/backends/nvidia/pointwise.cc
-      native_host/backends/nvidia/generated_pointwise.cu)
+      native_host/backends/nvidia/generated_pointwise.cu
+      native_host/backends/nvidia/random.cu
+      native_host/backends/nvidia/reduction.cu)
+    set_source_files_properties(
+      native_host/backends/nvidia/random.cu
+      native_host/backends/nvidia/reduction.cu
+      PROPERTIES COMPILE_OPTIONS "--expt-relaxed-constexpr")
     # Carry device binaries for Ampere and Hopper. A CUDA minor
     # compatibility driver can load these without compiling newer-toolkit PTX.
     set_property(TARGET ${LIBRARY_NAME} APPEND PROPERTY CUDA_ARCHITECTURES 80-real 90-real)
@@ -683,9 +694,24 @@ if(_flagos_is_ascend)
 elseif(_flagos_is_tsingmicro)
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
 elseif(_flagos_is_dcu)
-  # Selects backends/hygon_memory.h (CUDA-compat runtime, no c10::cuda caching
-  # delegation -- the DCU wheel exports c10::hip, not c10::cuda).
-  target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
+  # Build allocator initialization separately so the DTK HIP and CUDA
+  # compatibility headers are never included in the same translation unit.
+  set(_hygon_torch_lib "$ENV{FLAGOS_VENDOR_TORCH_LIB}")
+  if(NOT _hygon_torch_lib)
+    set(_hygon_torch_lib "${PYTORCH_INSTALL_DIR}/lib")
+  endif()
+  get_filename_component(_hygon_torch_root "${_hygon_torch_lib}" DIRECTORY)
+  set(_hygon_torch_include "${_hygon_torch_root}/include")
+  set(_hygon_c10_hip "${_hygon_torch_lib}/libc10_hip.so")
+  if(NOT EXISTS "${_hygon_torch_include}/c10/hip/HIPCachingAllocator.h"
+     OR NOT EXISTS "${_hygon_c10_hip}")
+    message(FATAL_ERROR "Hygon allocator requires the DTK Torch headers and libraries. "
+      "Set FLAGOS_VENDOR_TORCH_LIB to the vendor Torch package's lib directory.")
+  endif()
+  set_source_files_properties(runtime/allocator/backends/hygon_allocator.cc PROPERTIES
+    INCLUDE_DIRECTORIES "${_hygon_torch_include};${ROCM_PATH}/include"
+    COMPILE_DEFINITIONS "USE_ROCM;__HIP_PLATFORM_AMD__=1")
+  target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs} "${_hygon_c10_hip}")
   # Link roctracer library for profiler support
   if(ROCTRACER_LIBRARY)
     target_link_libraries(${LIBRARY_NAME} PRIVATE ${ROCTRACER_LIBRARY})

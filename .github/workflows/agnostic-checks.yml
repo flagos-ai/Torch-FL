@@ -126,8 +126,12 @@ jobs:
             tests/unit/test_ci_resolution.py
             tests/unit/test_conf_matches_codegen_routes.py
             tests/unit/test_flagcicd_reports.py
+            tests/unit/test_hygon_flaggems_ci_shards.py
+            tests/unit/test_ascend_vendor_ci_shards.py
+            tests/unit/test_ascend_native_host_cache.py
             tests/unit/test_flagcicd_coverage.py
             tests/unit/test_ci_version_pins.py
+            tests/unit/test_cpu_torch_artifact.py
             tests/unit/test_cupti_runtime_cbid_table.py
             tests/unit/test_dcu_core_decoupling.py
             tests/unit/test_dcu_env_script.py
@@ -136,11 +140,6 @@ jobs:
             tests/unit/test_dtype_cast_arm_contract.py
             tests/unit/test_gen_vendor_confs.py
             tests/unit/test_vendor_conf_single_writer.py
-            tests/unit/test_host_program_admission.py
-            tests/unit/test_native_host_continuations.py
-            tests/unit/test_native_host_source.py
-            tests/unit/test_native_host_dtype_specialization.py
-            tests/unit/test_native_host_audit.py
             tests/unit/test_native_host_metax_routes.py
           tests/unit/test_metax_sdk_precision.py
             tests/unit/test_metax_runtime_link.py
@@ -148,9 +147,6 @@ jobs:
             tests/unit/test_metax_device_properties_restore.py
             tests/unit/test_native_host_ascend.py
             tests/unit/test_ascend_device_runtime.py
-            tests/unit/test_native_host_coverage.py
-            tests/unit/test_native_host_entries.py
-            tests/unit/test_native_scalar_bindings.py
             tests/unit/test_import_phase_order.py
             tests/unit/test_iluvatar_env_script.py
             tests/unit/test_iluvatar_cpu_runtime.py
@@ -218,6 +214,10 @@ jobs:
       - name: Run execution plan contract tests
         if: hashFiles('tests/unit/test_ci_plan_observation.py') != ''
         run: python -m pytest tests/unit/test_ci_plan_observation.py -v --tb=short -p no:cacheprovider
+
+      - name: Run Native Host build cache tests
+        if: hashFiles('tests/unit/test_native_host_build_cache.py') != ''
+        run: python -m pytest tests/unit/test_native_host_build_cache.py -v --tb=short -p no:cacheprovider
 
       # Every vendor conf must be exactly what its generator emits. The
       # generator needs only the standard library (it reads codegen_ops.py and

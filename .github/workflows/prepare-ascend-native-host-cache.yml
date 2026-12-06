@@ -1,0 +1,51 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+name: Prepare the Ascend Native Host compiler cache
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  prepare:
+    name: Prebuild Ascend Native Host on ARM64
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 35
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Find a previous Ascend CPU compiler cache
+        id: previous-cache
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: timeout 12s python3 -I .github/scripts/ci/find_ascend_native_host_cache.py
+      - name: Restore the previous Ascend CPU compiler cache
+        if: steps.previous-cache.outputs.run != ''
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: ${{ steps.previous-cache.outputs.name }}
+          run-id: ${{ steps.previous-cache.outputs.run }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/ascend-native-host/previous
+      - name: Compile the pinned Ascend CPython hosts
+        run: bash .github/scripts/prepare_ascend_native_host_cache.sh
+      - name: Publish the verified Ascend CPU compiler snapshot
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 2
+        with:
+          name: ${{ github.event_name == 'pull_request' && format('ascend-native-host-pr-cpu-cache-v2-{0}', github.sha) || 'ascend-native-host-cpu-cache-v2' }}
+          path: ${{ runner.temp }}/ascend-native-host/ready/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14

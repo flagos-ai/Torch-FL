@@ -71,7 +71,8 @@ import sys
 from typing import Dict, List, Optional, Tuple
 
 REPO = pathlib.Path(__file__).resolve().parent.parent.parent
-sys.path.insert(0, str(REPO))
+if __name__ == "__main__":
+    sys.path.insert(0, str(REPO))
 
 from torch_fl.tileops.spec import (  # noqa: E402
     ATEN_ALIAS,

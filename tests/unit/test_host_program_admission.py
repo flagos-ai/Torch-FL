@@ -164,6 +164,19 @@ def test_collection_does_not_consume_a_compilation_attempt(enabled_compiler, tmp
         compile_request.assert_called_once()
 
 
+def test_capture_worker_leaves_native_host_active_in_parent(
+    compiler, monkeypatch, tmp_path
+):
+    monkeypatch.delenv("_TORCH_FL_BUILDING_NATIVE_HOST", raising=False)
+    request = tmp_path / "request.json"
+    with patch.object(
+        compiler.subprocess, "run", return_value=SimpleNamespace(returncode=0)
+    ) as run:
+        assert compiler._compile(request) == 0
+    assert run.call_args.kwargs["env"]["_TORCH_FL_BUILDING_NATIVE_HOST"] == "1"
+    assert "_TORCH_FL_BUILDING_NATIVE_HOST" not in compiler.os.environ
+
+
 def test_collection_tracks_the_selected_cache_directory(enabled_compiler, tmp_path):
     compiler = enabled_compiler
     for name in ("first", "second"):

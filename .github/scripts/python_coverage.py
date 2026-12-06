@@ -19,6 +19,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -45,7 +46,12 @@ COVERAGE_SCOPES = {
     "nvidia": (
         "NVIDIA",
         (*OTHER_VENDORS, "ascend"),
-        ("torch_fl/compile/flagtree_ascend_policy.py", "torch_fl/compile/metal.py"),
+        (
+            "torch_fl/compile/flagtree_ascend_policy.py",
+            "torch_fl/compile/metal.py",
+            "torch_fl/quantization/_scaled_mm.py",
+            "torch_fl/quantization/_scaled_mm_kernel.py",
+        ),
     ),
     "ascend": (
         "Ascend",
@@ -64,7 +70,7 @@ EXTRA_COVERAGE_INPUTS = {
     "ascend": ("codegen", "native_host", "agnostic"),
 }
 SOURCE_COVERAGE_SCHEMA = 1
-SOURCE_COVERAGE_IDENTITY = ("source_repository", "source_ref", "run_id", "run_attempt")
+SOURCE_COVERAGE_IDENTITY = ("source_repository", "source_ref", "run_id")
 SOURCE_COVERAGE_INPUTS = {"codegen": "Codegen", "agnostic": "Platform-agnostic"}
 
 
@@ -144,17 +150,35 @@ def prepare(directory, env_file):
     ).resolve()
     if not package.is_dir() or package == ROOT / "torch_fl":
         raise ValueError(f"Expected an installed torch_fl wheel, found {package}")
+    manifest = {"package_root": str(package)}
+    if (
+        os.environ.get("REPORT_PLATFORM") in COVERAGE_SCOPES
+        and os.environ.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
+    ):
+        from record_native_host_wheel import verify_install
+
+        evidence = Path(os.environ["RUNNER_TEMP"]) / "torch-fl-native-host-evidence"
+        verify_install(evidence)
+        manifest["default_native_host"] = True
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "manifest.json").write_text(
-        json.dumps({"package_root": str(package)}), encoding="utf-8"
-    )
+    (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     with open(env_file, "a", encoding="utf-8") as handle:
         handle.write(f"FLAGCICD_COVERAGE_DIR={directory}\n")
     print(f"Python line coverage source: {package}")
 
 
-def merge(directory, output, platform, outcome, source_repository, source_ref):
+def merge(
+    directory,
+    output,
+    platform,
+    outcome,
+    source_repository,
+    source_ref,
+    *,
+    codegen_artifact=None,
+    agnostic_artifact=None,
+):
     """Report the installed wheel and verified additional executions."""
     from coverage.exceptions import CoverageException
 
@@ -169,8 +193,27 @@ def merge(directory, output, platform, outcome, source_repository, source_ref):
         "run_id": os.environ.get("GITHUB_RUN_ID", ""),
         "run_attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
     }
+    variants = EXTRA_COVERAGE_INPUTS.get(platform, ())
+    if variants:
+        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        if manifest.get("default_native_host"):
+            variants = tuple(name for name in variants if name != "native_host")
+    artifacts = {"codegen": codegen_artifact, "agnostic": agnostic_artifact}
+    required_inputs = tuple(
+        variant
+        for variant in variants
+        if (
+            artifacts.get(variant) is not None
+            and (artifacts[variant] or run["context"])
+        )
+        or (
+            platform == "nvidia"
+            and codegen_artifact is not None
+            and variant not in SOURCE_COVERAGE_INPUTS
+        )
+    )
     inputs = {}
-    for variant in EXTRA_COVERAGE_INPUTS.get(platform, ()):
+    for variant in variants:
         label = variant.replace("_", "-")
         evidence = directory / label
         if not evidence.is_dir():
@@ -178,7 +221,9 @@ def merge(directory, output, platform, outcome, source_repository, source_ref):
         inputs[variant] = None
         try:
             if variant in SOURCE_COVERAGE_INPUTS:
-                inputs[variant] = read_source_coverage(evidence, run, variant)
+                inputs[variant] = read_source_coverage(
+                    evidence, run, variant, artifacts[variant]
+                )
             else:
                 report, metadata, package = merge_wheel(
                     evidence,
@@ -203,9 +248,11 @@ def merge(directory, output, platform, outcome, source_repository, source_ref):
                 file=sys.stderr,
             )
     ordinary = merge_wheel(directory, output, run)
-    if inputs or platform == "ascend":
+    if inputs or required_inputs or platform == "ascend":
         shutil.copyfile(output, directory / "coverage-ordinary-wheel.json")
-        merge_coverage_inputs(directory, output, ordinary, run, inputs)
+        merge_coverage_inputs(
+            directory, output, ordinary, run, inputs, variants, required_inputs
+        )
 
 
 def source_hashes(files, package):
@@ -241,8 +288,14 @@ def pack_source_coverage(report_path, output, source_repository, source_ref):
     output.write_text(json.dumps(payload), encoding="utf-8")
 
 
-def read_source_coverage(directory, run, variant):
-    """Accept GitHub's artifact for this source revision and run attempt."""
+def read_source_coverage(directory, run, variant, artifact=None):
+    """Check the run identity and the attempt named by the producing job."""
+    producer_attempt = run["run_attempt"]
+    if artifact is not None:
+        match = re.fullmatch(rf"{variant}-coverage-([1-9][0-9]*)", artifact)
+        if not match or int(match[1]) > producer_attempt:
+            raise ValueError(f"{variant}: invalid coverage artifact name for this run")
+        producer_attempt = int(match[1])
     payload = json.loads(
         (directory / f"{variant}-coverage.json").read_text(encoding="utf-8")
     )
@@ -251,6 +304,7 @@ def read_source_coverage(directory, run, variant):
         payload["schema_version"] != SOURCE_COVERAGE_SCHEMA
         or not run["run_id"]
         or any(payload[key] != run[key] for key in SOURCE_COVERAGE_IDENTITY)
+        or payload["run_attempt"] != producer_attempt
     ):
         raise ValueError(f"{label} coverage does not match this source and run attempt")
     report = payload["report"]
@@ -304,7 +358,9 @@ def coverage_delta(base_files, extra_files, base_hashes, extra_hashes, remaining
     }
 
 
-def merge_coverage_inputs(directory, output, ordinary, run, inputs):
+def merge_coverage_inputs(
+    directory, output, ordinary, run, inputs, variants, required_inputs
+):
     report, metadata, package = ordinary
     files = report["files"]
     remaining = {name: set(data["missing_lines"]) for name, data in files.items()}
@@ -322,7 +378,7 @@ def merge_coverage_inputs(directory, output, ordinary, run, inputs):
     previous = "ordinary"
     coverage_inputs = [previous]
     platform = run["platform"]
-    for variant in EXTRA_COVERAGE_INPUTS[platform]:
+    for variant in variants:
         if inputs.get(variant) is None:
             result[variant] = {"available": False, "reason": "report_unavailable"}
             continue
@@ -349,6 +405,16 @@ def merge_coverage_inputs(directory, output, ordinary, run, inputs):
     if len(coverage_inputs) > 1:
         write_merged_coverage(directory, output, package, report, metadata, remaining)
     metadata["coverage_inputs"] = coverage_inputs
+    missing_inputs = [
+        variant for variant in required_inputs if variant not in coverage_inputs
+    ]
+    if missing_inputs:
+        metadata["complete"] = False
+        metadata["missing_coverage_inputs"] = missing_inputs
+        print(
+            f"::warning::{COVERAGE_SCOPES[platform][0]} coverage is partial; "
+            f"missing inputs: {', '.join(missing_inputs)}"
+        )
     (directory / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
     (directory / f"{platform}-experiment.json").write_text(
         json.dumps(result, indent=2), encoding="utf-8"
@@ -489,7 +555,7 @@ def merge_wheel(directory, output, run, *, variant=""):
         "incomplete_sessions": incomplete,
         **scope,
     }
-    if variant == "native_host":
+    if variant == "native_host" or manifest.get("default_native_host"):
         warning_file = directory / "collection-warnings.txt"
         warnings = (
             warning_file.read_text(encoding="utf-8").splitlines()
@@ -497,7 +563,8 @@ def merge_wheel(directory, output, run, *, variant=""):
             else []
         )
         metadata["wheel_variant"] = "native-host"
-        metadata["wheel_sha256"] = manifest["wheel_sha256"]
+        if variant == "native_host":
+            metadata["wheel_sha256"] = manifest["wheel_sha256"]
         metadata["collection_warnings"] = warnings
         metadata["complete"] = metadata["complete"] and not warnings
     metadata_file = directory / f"{prefix}metadata.json"
@@ -565,6 +632,8 @@ def main():
             args.outcome,
             args.source_repository,
             args.source_ref,
+            codegen_artifact=os.environ.get("CODEGEN_COVERAGE_ARTIFACT"),
+            agnostic_artifact=os.environ.get("AGNOSTIC_COVERAGE_ARTIFACT"),
         )
 
 
