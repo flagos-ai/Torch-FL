@@ -339,7 +339,10 @@ jobs:
           TORCH_FL_CPU_TORCH_WHEELHOUSE: ${{ steps.wheelhouse.outputs.path }}
         run: |
           if [[ "$SETUP_PLATFORM" == nvidia ]]; then
-            bash "$SETUP_SCRIPT" --platform "$SETUP_PLATFORM" 2>&1 |
+            # Bound provisioning separately so its failure log can upload
+            # before the job deadline.
+            timeout --verbose --kill-after=15s 15m \
+              bash "$SETUP_SCRIPT" --platform "$SETUP_PLATFORM" 2>&1 |
               tee "$RUNNER_TEMP/torch-fl-nvidia-setup.log"
           else
             bash "$SETUP_SCRIPT" --platform "$SETUP_PLATFORM"

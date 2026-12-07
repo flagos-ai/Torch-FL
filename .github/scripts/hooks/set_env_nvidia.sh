@@ -269,7 +269,10 @@ if [[ ! -x "$VENV_PYTHON" ]]; then
 fi
 
 echo "Installing NVIDIA build tools"
-PIP_RETRY_TIMEOUT=60 install_with_pypi_fallback --upgrade pip \
+# Trying each index once leaves time for the pinned fallback when a configured
+# mirror is unreachable. pip still retries individual transfers.
+PIP_RETRY_PYTHON="$VENV_PYTHON" PIP_RETRY_MAX_ATTEMPTS=1 PIP_RETRY_TIMEOUT=30 \
+  install_with_pypi_fallback --upgrade pip \
   "setuptools>=64,<77" "setuptools-scm>=8,<10" "wheel==0.46.2" cmake build
 # Cache the small CPU wheel; the multi-GB vendor install stays out of this cache.
 install_cpu_torch

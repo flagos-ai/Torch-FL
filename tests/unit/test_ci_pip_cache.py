@@ -403,13 +403,16 @@ def test_cuda_installs_cpu_torch_without_bootstrapping_vendor_torch():
     assert "TORCH_FL_VENDOR_TORCH_LIB" in hook or "FLAGOS_VENDOR_TORCH_LIB" in hook
 
 
-def test_cuda_setup_retains_the_log_and_failure_status(tmp_path):
+@pytest.mark.parametrize(
+    ("termination", "status"), [("exit 2", 2), ("exec sleep 30", 124)]
+)
+def test_cuda_setup_retains_the_log_and_failure_status(tmp_path, termination, status):
     steps = _steps("integration-tests.yml")
     setup = next(step for step in steps if step.get("id") == "setup")
     setup_script = tmp_path / "setup.sh"
-    setup_script.write_text("printf 'dependency setup failed\\n' >&2\nexit 2\n")
+    setup_script.write_text(f"printf 'dependency setup failed\\n' >&2\n{termination}\n")
     result = subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", setup["run"]],
+        ["bash", "-e", "-o", "pipefail", "-c", setup["run"].replace("15m", "0.5s")],
         env={
             **os.environ,
             "RUNNER_TEMP": str(tmp_path),
@@ -419,8 +422,8 @@ def test_cuda_setup_retains_the_log_and_failure_status(tmp_path):
         capture_output=True,
         text=True,
     )
-    assert result.returncode == 2
-    assert result.stdout == "dependency setup failed\n"
+    assert result.returncode == status
+    assert result.stdout.startswith("dependency setup failed\n")
     log = tmp_path / "torch-fl-nvidia-setup.log"
     assert log.read_text() == result.stdout
     upload = next(
