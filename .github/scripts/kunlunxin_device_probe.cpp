@@ -45,6 +45,50 @@ class DeviceBuffer {
  private:
   void* data_ = nullptr;
 };
+
+void wait_for_stream(XPUStream stream) {
+  const auto status = xpu_wait(stream);
+  if (status != XPU_SUCCESS) {
+    std::fprintf(stderr, "xpu_wait failed: %s (%d)\n", xpu_strerror(status), status);
+    std::exit(2);
+  }
+}
+
+void check_fp16_matmul(xpytorch::xpu::api::Context* context) {
+  constexpr int width = 4;
+  constexpr uint16_t one = 0x3c00;
+  constexpr uint16_t four = 0x4400;
+  const std::vector<int64_t> shape{width, width};
+  const std::vector<int64_t> strides{width, 1};
+  std::array<uint16_t, width * width> values{};
+  values.fill(one);
+  DeviceBuffer left(sizeof(values)), right(sizeof(values)), result(sizeof(values));
+  require_success("copy FP16 left operand", xpu_memcpy(left.data(), values.data(), sizeof(values), XPU_HOST_TO_DEVICE));
+  require_success("copy FP16 right operand", xpu_memcpy(right.data(), values.data(), sizeof(values), XPU_HOST_TO_DEVICE));
+  const auto tensor = [&](DeviceBuffer& buffer) {
+    return xdnn_pytorch::Tensor(xdnn_pytorch::Shape(shape), xdnn_pytorch::Stride(strides),
+                                xdnn_pytorch::ScalarType::kfloat16, buffer.data(),
+                                xdnn_pytorch::MemoryFormat::Default, 0, false);
+  };
+  const auto a = tensor(left);
+  const auto b = tensor(right);
+  auto output = tensor(result);
+
+  // Match the default SDK stream and FP16 shape used by the portable test.
+  context->set_stream(nullptr);
+  std::puts("XPU FP16 matmul started");
+  wait_for_stream(nullptr);
+  require_success("FP16 matmul", xdnn_pytorch::matmul(context, a, b, output));
+  wait_for_stream(nullptr);
+  std::puts("XPU FP16 matmul completed");
+  require_success("copy FP16 output", xpu_memcpy(values.data(), result.data(), sizeof(values), XPU_DEVICE_TO_HOST));
+  for (const auto value : values) {
+    if (value != four) {
+      std::fprintf(stderr, "Unexpected FP16 matrix product: 0x%04x\n", static_cast<unsigned>(value));
+      std::exit(EXIT_FAILURE);
+    }
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -87,11 +131,7 @@ int main(int argc, char** argv) {
     require_success("broadcast_add", xpytorch::xpu::api::broadcast_add(
         context, a.data(), b.data(), result.data(), shape, shape));
     std::puts("XPU stream wait started");
-    const auto status = xpu_wait(stream);
-    if (status != XPU_SUCCESS) {
-      std::fprintf(stderr, "xpu_wait failed: %s (%d)\n", xpu_strerror(status), status);
-      return 2;
-    }
+    wait_for_stream(stream);
     std::puts("XPU stream wait completed");
   }
   require_success("device-to-host", xpu_memcpy(output.data(), result.data(), sizeof(output), XPU_DEVICE_TO_HOST));
@@ -103,6 +143,7 @@ int main(int argc, char** argv) {
   }
   context->set_stream(nullptr);
   require_success("xpu_stream_destroy", xpu_stream_destroy(stream));
-  std::printf("XPU %s verified %d native adds\n", argv[1], iterations);
+  check_fp16_matmul(context);
+  std::printf("XPU %s verified %d native adds and FP16 matmul\n", argv[1], iterations);
   return EXIT_SUCCESS;
 }

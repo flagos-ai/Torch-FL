@@ -12,10 +12,14 @@ import tempfile
 
 VISIBILITY_VARIABLES = ("XPU_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
 PROBE_TIMEOUT = 15
+DEVICE_OPERATIONS = {
+    "XPU stream wait": "xpu_wait",
+    "XPU FP16 matmul": "FP16 matmul",
+}
 
 
-class StreamWaitError(RuntimeError):
-    """The native kernel was submitted and its stream failed to complete."""
+class DeviceOperationError(RuntimeError):
+    """A bounded native operation failed to complete on the selected device."""
 
 
 def run_probe(binary, arguments, env):
@@ -36,11 +40,18 @@ def run_probe(binary, arguments, env):
         log.seek(0)
         output = log.read().decode(errors="replace")
 
-    stages = [line for line in output.splitlines() if line.startswith("XPU stream ")]
-    if status == 2 or (
-        timed_out and stages and stages[-1] == "XPU stream wait started"
-    ):
-        raise StreamWaitError("xpu_wait timed out" if timed_out else output.strip())
+    stages = [
+        line
+        for line in output.splitlines()
+        if line.startswith(tuple(DEVICE_OPERATIONS))
+    ]
+    blocked = (
+        DEVICE_OPERATIONS.get(stages[-1].removesuffix(" started")) if stages else None
+    )
+    if timed_out and blocked:
+        raise DeviceOperationError(f"{blocked} timed out")
+    if status == 2:
+        raise DeviceOperationError(output.strip())
     if timed_out or status:
         reason = "timed out" if timed_out else f"exited with status {status}"
         raise RuntimeError(f"XRE probe {reason}\n{output}")
@@ -58,7 +69,7 @@ def select_device(binary, env):
         raise RuntimeError(f"invalid XRE device inventory\n{inventory}")
     try:
         run_probe(binary, [devices[0], str(len(devices))], env)
-    except StreamWaitError as exc:
+    except DeviceOperationError as exc:
         print(f"Kunlunxin default device {devices[0]}: {exc}", file=sys.stderr)
         if any(name in env for name in VISIBILITY_VARIABLES):
             raise RuntimeError("the configured XPU visibility mask failed") from exc
@@ -73,7 +84,7 @@ def select_device(binary, env):
         mask = str(ordinal)
         try:
             run_probe(binary, [address, "1"], {**env, "XPU_VISIBLE_DEVICES": mask})
-        except StreamWaitError as exc:
+        except DeviceOperationError as exc:
             print(f"Kunlunxin alternate device {address}: {exc}", file=sys.stderr)
             continue
         print(
@@ -81,7 +92,7 @@ def select_device(binary, env):
             file=sys.stderr,
         )
         return mask
-    raise RuntimeError("no healthy Kunlunxin device passed the native stream check")
+    raise RuntimeError("no healthy Kunlunxin device passed the native probe")
 
 
 def main():
