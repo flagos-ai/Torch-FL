@@ -165,6 +165,17 @@ export CPATH="$XPU_ROOT/include${CPATH:+:$CPATH}"
 export LIBRARY_PATH="$XCUDART_DIR${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$XCUDART_DIR:$XDNN_ROOT:$XDNN_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
+# The integration plan uses one XPU per test process. Check the default card
+# before installing dependencies and keep any verified replacement for the job.
+if [[ "${GITHUB_ACTIONS:-}" == true &&
+      ( -n "${CI_PLAN_CONTEXT:-}" || "${GITHUB_JOB:-}" == integration-tests ) ]]; then
+  kunlunxin_mask="$(python3 "$REPO_ROOT/.github/scripts/check_kunlunxin_devices.py")"
+  if [[ -n "$kunlunxin_mask" ]]; then
+    export XPU_VISIBLE_DEVICES="$kunlunxin_mask"
+    export_ci_env XPU_VISIBLE_DEVICES
+  fi
+fi
+
 # --- Isolated interpreter ----------------------------------------------------
 # 3.10 specifically: the FlagTree XPU wheel is published for cp310 only, so a
 # 3.12 venv would simply fail to resolve flagtree at pip time. Prefer the
