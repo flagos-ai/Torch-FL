@@ -276,6 +276,24 @@ def _real_stream(device_index=0):
         return None
 
 
+_selected_raw_stream = threading.local()
+
+
+def _selected_handles() -> dict:
+    handles = getattr(_selected_raw_stream, "handles", None)
+    if handles is None:
+        handles = {}
+        _selected_raw_stream.handles = handles
+    return handles
+
+
+def _stream_index(stream) -> int:
+    index = getattr(stream, "device_index", None)
+    if index is None:
+        index = _device_index(getattr(stream, "device", None))
+    return int(index or 0)
+
+
 class _MetaxStreamShim:
     """Stream stand-in for the CPU torch wheel, where torch.cuda.Stream is a
     dummy base class that raises on construction.
@@ -314,7 +332,15 @@ class _MetaxStreamShim:
         ``torch.cuda.stream(...)`` block a constant 0 would launch onto the default
         stream while the caller believes it selected another one -- unordered
         against the surrounding work, which corrupts results silently.
+
+        ``set_stream`` records the handle per thread and device because the
+        flagos runtime has no setter of its own; report that selection here so
+        ``torch.cuda.current_stream()`` agrees with the stream the kernels run
+        on (``torch.cuda.graph`` makes its capture stream current this way).
         """
+        selected = _selected_handles().get(self.device_index)
+        if selected:
+            return selected
         return 0 if self._real is None else self._real.cuda_stream
 
     @property
@@ -330,6 +356,9 @@ class _MetaxStreamShim:
 
     @property
     def stream_id(self):
+        selected = _selected_handles().get(self.device_index)
+        if selected:
+            return selected
         return 0 if self._real is None else self._real.stream_id
 
     @property
@@ -363,6 +392,15 @@ class _MetaxStreamShim:
 
     def wait_stream(self, other):
         if self._real is None:
+            return None
+        if getattr(getattr(other, "device", None), "type", None) == "cuda":
+            # torch's Stream.wait_stream records an event on `other` and waits
+            # for it here. A CUDA-typed event cannot be waited by a flagos
+            # stream ("Event device type CUDA does not match blocking stream's
+            # device type FLAGOS"), and Inductor's cudagraph warmup takes
+            # exactly this path. A device synchronize orders against the same
+            # work, it is just the superset of the stream wait.
+            torch.cuda.synchronize()
             return None
         return self._real.wait_stream(other)
 
@@ -568,34 +606,32 @@ def patch_torch_cuda_for_metax():
     # below keeps answering with the default stream while torch.cuda.graph has
     # already made its capture stream current -- and every kernel is recorded
     # outside the graph (an empty capture).
-    _selected_raw_stream = threading.local()
-
-    def _selected_handles() -> dict:
-        handles = getattr(_selected_raw_stream, "handles", None)
-        if handles is None:
-            handles = {}
-            _selected_raw_stream.handles = handles
-        return handles
-
-    def _stream_index(stream) -> int:
-        index = getattr(stream, "device_index", None)
-        if index is None:
-            index = _device_index(getattr(stream, "device", None))
-        return int(index or 0)
-
     _prev_set_stream = torch.cuda.set_stream
 
     def _metax_set_stream(stream):
-        handle = getattr(stream, "cuda_stream", None)
+        index = _stream_index(stream)
         if isinstance(stream, _MetaxStreamShim):
-            # Restoring a shim: its stream_id is the flagos raw handle, which
-            # the vendor _cuda_setStream would read as a CUDA pool id. Only the
-            # flagos kernel route matters here, so record the handle and skip
-            # the vendor call.
-            _selected_handles()[_stream_index(stream)] = handle
+            # Restoring a shim: read the stream it stands for, not the
+            # ``cuda_stream`` property (which now reports the current
+            # selection). Give the vendor side a CUDA-typed external stream
+            # over the same handle, so the graph replay (which launches on
+            # torch.cuda's current stream) and the kernels (which launch on the
+            # handle) stay ordered together; the bare flagos id would be
+            # misread as a CUDA pool id.
+            real = stream._real
+            handle = 0 if real is None else real.cuda_stream
+            if handle:
+                try:
+                    external = torch.cuda.ExternalStream(
+                        handle, device=torch.device("cuda", index)
+                    )
+                    _prev_set_stream(external)
+                except Exception:  # noqa: BLE001 - best effort, the handle stays
+                    pass
+            _selected_handles()[index] = handle
             return
         _prev_set_stream(stream)
-        _selected_handles()[_stream_index(stream)] = handle
+        _selected_handles()[index] = getattr(stream, "cuda_stream", None)
 
     torch.cuda.set_stream = _metax_set_stream
 
