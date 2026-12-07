@@ -30,6 +30,7 @@ window. The failure mode records recognized XPU faults for those devices.
 """
 
 import argparse
+import faulthandler
 import json
 import os
 import platform
@@ -37,8 +38,11 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
+import tempfile
 
 
+_ILUVATAR_RUNTIME_TIMEOUT_SECONDS = 30
 _PCI_BUS = r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}"
 _PCI_ADDRESS = re.compile(rf"{_PCI_BUS}\.[0-7]")
 _KERNEL_PREFIX = r"^\[\s*(?P<timestamp>\d+\.\d+)\]"
@@ -109,6 +113,50 @@ def get_current_device():
         return None
 
 
+def get_runtime_identity():
+    return {
+        "sdk_version": get_sdk_version(),
+        "accelerator_count": get_accelerator_count(),
+        "current_device": get_current_device(),
+    }
+
+
+def get_iluvatar_runtime_identity():
+    # Runtime import and device discovery can block in the driver. The
+    # required environment and test groups will perform their own checks.
+    with tempfile.TemporaryDirectory(prefix="torch-fl-iluvatar-identity-") as scratch:
+        output = Path(scratch) / "runtime.json"
+        try:
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-u",
+                    str(Path(__file__).resolve()),
+                    "--platform",
+                    "iluvatar",
+                    "--output",
+                    str(output),
+                    "--runtime-only",
+                ],
+                stdout=subprocess.DEVNULL,
+                timeout=_ILUVATAR_RUNTIME_TIMEOUT_SECONDS,
+                check=True,
+            )
+        except subprocess.TimeoutExpired:
+            print(
+                f"Iluvatar runtime identity timed out after "
+                f"{_ILUVATAR_RUNTIME_TIMEOUT_SECONDS} seconds.",
+                file=sys.stderr,
+            )
+            return {
+                "sdk_version": "unknown",
+                "accelerator_count": None,
+                "current_device": None,
+                "runtime_probe_status": "timeout",
+            }
+        return json.loads(output.read_text())
+
+
 def get_xpu_pci_devices():
     devices = {}
     for node in sorted(Path("/dev").glob("xpu[0-9]*")):
@@ -173,19 +221,22 @@ def main():
     parser.add_argument("--platform", required=True, help="Platform name")
     parser.add_argument("--output", required=True, help="Output JSON path")
     parser.add_argument("--xpu-errors-since", type=Path, help="Kunlunxin identity JSON")
+    parser.add_argument("--runtime-only", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    if args.xpu_errors_since:
+    if args.runtime_only:
+        faulthandler.dump_traceback_later(_ILUVATAR_RUNTIME_TIMEOUT_SECONDS - 5)
+        identity = get_runtime_identity()
+    elif args.xpu_errors_since:
         if args.platform != "kunlunxin":
             parser.error("--xpu-errors-since requires --platform kunlunxin")
         identity = get_xpu_kernel_errors(json.loads(args.xpu_errors_since.read_text()))
     else:
-        identity = {
-            "machine_model": get_machine_model(),
-            "sdk_version": get_sdk_version(),
-            "accelerator_count": get_accelerator_count(),
-            "current_device": get_current_device(),
-        }
+        identity = {"machine_model": get_machine_model()}
+        if args.platform == "iluvatar":
+            identity.update(get_iluvatar_runtime_identity())
+        else:
+            identity.update(get_runtime_identity())
         if args.platform == "kunlunxin":
             identity["xpu_pci_devices"] = get_xpu_pci_devices()
             identity["xpu_log_cursor"] = kernel_log_cursor()

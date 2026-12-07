@@ -253,6 +253,48 @@ def test_identity_device_count_failure_keeps_diagnostic_json(
     assert identity["current_device"] == 0
 
 
+@pytest.mark.parametrize("hang", [False, True])
+def test_iluvatar_hardware_identity_limits_runtime_probe(tmp_path, monkeypatch, hang):
+    spec = importlib.util.spec_from_file_location(
+        "identity_probe", SCRIPTS / "record_hardware_identity.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    fake_torch_fl = tmp_path / "torch_fl"
+    fake_torch_fl.mkdir()
+    (fake_torch_fl / "__init__.py").touch()
+    (fake_torch_fl / "compatibility.json").write_text(
+        json.dumps({"build": {"sdk_version": "test-sdk"}})
+    )
+    delay = "    time.sleep(3)\n" if hang else ""
+    (fake_torch_fl / "flagos.py").write_text(
+        "import time\n"
+        "def device_count():\n"
+        "    return 2\n"
+        "def current_device():\n" + delay + "    return 0\n"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    monkeypatch.setattr(module, "_ILUVATAR_RUNTIME_TIMEOUT_SECONDS", 1)
+    output = tmp_path / "hardware.json"
+    monkeypatch.setattr(
+        sys, "argv", ["identity", "--platform", "iluvatar", "--output", str(output)]
+    )
+
+    module.main()
+    identity = json.loads(output.read_text())
+    assert identity["machine_model"]
+    if hang:
+        assert identity["runtime_probe_status"] == "timeout"
+        assert identity["sdk_version"] == "unknown"
+        assert identity["accelerator_count"] is None
+        assert identity["current_device"] is None
+    else:
+        assert identity["sdk_version"] == "test-sdk"
+        assert identity["accelerator_count"] == 2
+        assert identity["current_device"] == 0
+
+
 @pytest.mark.parametrize("available", [True, False])
 def test_kunlunxin_kernel_evidence_limits_output_to_exposed_xpu_faults(
     monkeypatch, available
