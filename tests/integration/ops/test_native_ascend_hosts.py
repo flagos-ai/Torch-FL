@@ -27,12 +27,20 @@ def _launcher():
 
 def test_installed_ascend_contract_without_boxing_or_torch_npu():
     import sys
+
+    import flag_gems
+    from triton.backends.ascend.utils import get_backend_policy
+
     from torch_fl.native_host.backend import COMPILED_FIELDS
 
     assert "boxing" not in torch_fl._build_config.KERNELS
     assert torch.version.cuda is None
-    if "torch_npu" in sys.modules:
-        assert getattr(sys.modules["torch_npu"], "__torch_fl_shim__", False)
+    assert flag_gems.vendor_name == "ascend"
+    assert flag_gems.runtime.torch_device_fn is torch.flagos
+    assert get_backend_policy() == "flagos"
+    assert not hasattr(torch, "npu")
+    assert "torch_npu" not in sys.modules
+    assert "torch_npu._C" not in sys.modules
     record = torch_fl.native_host.audit()["backend"]
     assert record["vendor"] == "ascend" and record["compiler_backend"] == "npu"
     assert record["capabilities"] == 132

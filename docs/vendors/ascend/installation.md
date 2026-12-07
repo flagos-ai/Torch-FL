@@ -129,64 +129,25 @@ All three test groups are exercised in CI (see `.github/configs/ascend.yml` line
 
 FlagGems provides Triton-compiled kernels for the measured Ascend routes, with ACLNN remaining the native fallback. Ascend installations and CI enable this path by default; operators that FlagGems does not cover continue through ACLNN or CPU fallback.
 
-The Triton build underneath is **FlagTree** — the FlagOS Triton fork — on its
-Ascend 3.5 line (`flagtree 0.6.2a1+ascend3.5`, Triton 3.5). This replaced
-`triton-ascend 3.2.x`, which lagged the Triton APIs current FlagGems uses, whose
-task-queue launch path calls `at_npu::native::OpCommand` (a `torch_npu` symbol
-this backend must not link), and whose removal from the environment is the whole
-reason the route was re-measured. Nothing in this path imports or links
-`torch_npu`.
+FlagGems runs on the Ascend 3.5 line of FlagTree, the FlagOS distribution of
+Triton. Use the published wheel pair recorded in
+[`.github/version-pins.env`](../../../.github/version-pins.env).
 
 ### No torch_npu
 
-The upstream FlagGems routing layer obtains the ACL stream through the device's
-own interface, and FlagTree's Ascend backend resolves its host-side
-implementation by importing `torch_npu` at discovery time. `torch_fl` handles
-that without the real extension:
-
-- It installs a lightweight stub under the `torch_npu` name, so the import
-  succeeds instead of raising.
-- It registers a third backend policy, `flagos`, on FlagTree's strategy registry
-  (`torch_fl/compile/flagtree_ascend_policy.py`). That policy answers the same
-  strategy names from torch_fl's own runtime: device and stream come from
-  `torch.flagos` and the ACL stream registry, and the generated C++ uses plain
-  ATen against PrivateUse1 (which under `torch_fl` *is* flagos) rather than
-  `at_npu::`. It also forces `TRITON_ENABLE_TASKQUEUE=false`, because the task
-  queue is torch_npu-only.
-
-The real `torch_npu` extension cannot be used even as a fallback: it claims the
-`PrivateUse1` dispatch key on import, the same key `flagos` needs, and the
-coupling is at the C++ and link level rather than a Python import. See
-[`docs/vendors/ascend/external-libtorch-npu.md`](external-libtorch-npu.md).
+FlagGems binds to the registered `torch.flagos` device. FlagTree selects its
+built-in `flagos` launcher policy, reads the ACL stream from Torch-FL, and
+generates a launcher that links the official CPU libtorch. The policy disables
+the vendor task queue by default. Importing the real Torch-NPU extension claims
+the PrivateUse1 slot used by Torch-FL.
 
 ### Install FlagTree and FlagGems
 
-Both come from the FlagOS index. FlagTree installs the module named `triton`, so
-remove any stock or vendor Triton first — otherwise it is shadowed rather than
-replaced. The FlagTree Ascend 3.5 wheel is published for cp311 only.
-
-```bash
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
-
-pip uninstall -y triton
-pip install --no-deps --index-url \
-  https://resource.flagos.net/repository/flagos-pypi-hosted/simple \
-  'flagtree===0.6.2a1+ascend3.5'
-
-pip install --no-deps \
-  'git+https://github.com/FlagOpen/FlagGems.git@d45285ba6423a3400019aa330daa6877908bf3cf'
-
-pip install pybind11 packaging 'PyYAML==6.0.1' 'sqlalchemy==2.0.48' 'numpy<2'
-```
-
-FlagGems is pinned to a master commit validated against the FlagTree wheel above,
-not to a release: an unpinned install is one upstream commit away from requiring
-a Triton API the pin does not provide. `.github/scripts/set_env_ascend.sh` sets
-both pins and is the authoritative recipe; `TORCH_FL_FLAGTREE_VERSION` and
-`TORCH_FL_FLAGGEMS_REVISION` override them.
-
-`numpy` stays below 2.x: 2.x breaks the stock `+cpu` torch C extensions at
-import, and the Ascend test groups import both.
+Install the pinned FlagTree and FlagGems wheels from the
+[Ascend package index](https://resource.flagos.net/repository/flagos-pypi-ascend/simple/).
+Use the interpreter supported by the selected FlagTree wheel. FlagTree supplies
+the `triton` module, so remove the previous Triton distribution before installing
+it.
 
 ### Rebuild torch_fl
 
@@ -203,14 +164,11 @@ Build flags:
 
 ### Import order
 
-`torch_fl` must be imported **before** `triton` or `flag_gems`. FlagTree's Ascend
-backend picks its host-side implementation at discovery time, and only
-torch_fl's stub plus backend policy make that import resolve without the real
-`torch_npu`. Importing `flag_gems` first gets the torch_npu policy and the first
-kernel dies on the stub.
+Import `torch_fl` before `flag_gems` or the first Triton launch. The import
+registers `torch.flagos` before FlagTree and FlagGems select a device runtime.
 
 ```python
-import torch_fl  # must precede triton / flag_gems
+import torch_fl
 import torch
 import flag_gems
 ```
@@ -220,7 +178,9 @@ To confirm the stack is correctly installed:
 ```bash
 python -c "
 import torch_fl, torch, triton, flag_gems
-assert 'ascend' in triton.backends.backends
+from triton.backends.ascend.utils import get_backend_policy
+assert get_backend_policy() == 'flagos'
+assert flag_gems.runtime.torch_device_fn is torch.flagos
 print(triton.__version__, flag_gems.__version__, flag_gems.vendor_name)
 "
 ```

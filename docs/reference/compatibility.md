@@ -138,7 +138,7 @@ recommends the FlagCX path (see
 204-208); the native HCCL fallback and the `flagos→npu` zero-copy view are architectural
 routing, not on-hardware-verified collectives (same file, lines 67-75).
 
-The FlagGems route runs on FlagTree (`0.6.2a1+ascend3.5`, Triton 3.5), and the
+The FlagGems route runs on FlagTree (Triton 3.5), and the
 route table is generated FlagGems-first with ACLNN as the fallback for everything
 FlagGems cannot compile or run. Because a conf cannot express a per-dtype
 exception, float64 calls that the conf routes to FlagGems are redirected to
@@ -163,13 +163,9 @@ Whether any of the three still applies to FlagTree is unmeasured.
 This is not in CI: the Ascend runner image does not carry the Triton toolchain, so the
 compile suite must be run by hand on hardware that does.
 
-FlagTree's Ascend backend resolves its host runtime through `torch_npu`, which claims
-PrivateUse1 and so would prevent `torch_fl` from registering `flagos` at all.
-`torch_fl/compile/flagtree_ascend_policy.py` registers a torch_npu-free backend policy to
-lift that block, and `torch_fl.flagos` installs it during device init so that eagerly
-launched FlagGems kernels take it; the emitted C++ compiles against real ATen headers and
-every strategy resolves through FlagTree's real registry
-([upstream issue](https://github.com/flagos-ai/FlagTree/issues/1046)).
+FlagTree's built-in `flagos` policy uses the device module and ACL stream
+registered by Torch-FL. The generated launcher uses ATen and links the official
+CPU libtorch. See the [FlagTree launcher change](https://github.com/flagos-ai/FlagTree/pull/1906).
 
 ### PPU
 
