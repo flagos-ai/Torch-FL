@@ -331,10 +331,29 @@ jobs:
       # used to pass. See setup_stage in .github/configs/<p>.yml.
       - name: Prepare ${{ needs.configuration.outputs.display_name }} build environment
         id: setup
+        shell: bash
         env:
           CI_STAGE: ${{ needs.configuration.outputs.setup_stage }}
+          SETUP_PLATFORM: ${{ needs.configuration.outputs.setup_platform }}
+          SETUP_SCRIPT: ${{ needs.configuration.outputs.setup_script }}
           TORCH_FL_CPU_TORCH_WHEELHOUSE: ${{ steps.wheelhouse.outputs.path }}
-        run: bash "${{ needs.configuration.outputs.setup_script }}" --platform "${{ needs.configuration.outputs.setup_platform }}"
+        run: |
+          if [[ "$SETUP_PLATFORM" == nvidia ]]; then
+            bash "$SETUP_SCRIPT" --platform "$SETUP_PLATFORM" 2>&1 |
+              tee "$RUNNER_TEMP/torch-fl-nvidia-setup.log"
+          else
+            bash "$SETUP_SCRIPT" --platform "$SETUP_PLATFORM"
+          fi
+
+      - name: Retain NVIDIA environment setup failure
+        if: ${{ !cancelled() && needs.configuration.outputs.platform == 'nvidia' && steps.setup.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: setup-${{ inputs.platform }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/torch-fl-nvidia-setup.log
+          if-no-files-found: warn
 
       - name: Check T-Head runner devices
         if: inputs.platform == 'thead' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'

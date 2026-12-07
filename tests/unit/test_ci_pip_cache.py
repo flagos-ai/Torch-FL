@@ -403,6 +403,34 @@ def test_cuda_installs_cpu_torch_without_bootstrapping_vendor_torch():
     assert "TORCH_FL_VENDOR_TORCH_LIB" in hook or "FLAGOS_VENDOR_TORCH_LIB" in hook
 
 
+def test_cuda_setup_retains_the_log_and_failure_status(tmp_path):
+    steps = _steps("integration-tests.yml")
+    setup = next(step for step in steps if step.get("id") == "setup")
+    setup_script = tmp_path / "setup.sh"
+    setup_script.write_text("printf 'dependency setup failed\\n' >&2\nexit 2\n")
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", setup["run"]],
+        env={
+            **os.environ,
+            "RUNNER_TEMP": str(tmp_path),
+            "SETUP_PLATFORM": "nvidia",
+            "SETUP_SCRIPT": str(setup_script),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert result.stdout == "dependency setup failed\n"
+    log = tmp_path / "torch-fl-nvidia-setup.log"
+    assert log.read_text() == result.stdout
+    upload = next(
+        step
+        for step in steps
+        if step["name"] == "Retain NVIDIA environment setup failure"
+    )
+    assert upload["with"]["path"] == f"${{{{ runner.temp }}}}/{log.name}"
+
+
 def test_reporting_tools_install_through_the_pypi_fallback():
     """A reporting tool must not fail a lane whose tests can still pass.
 

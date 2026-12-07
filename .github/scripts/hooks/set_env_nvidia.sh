@@ -268,7 +268,9 @@ if [[ ! -x "$VENV_PYTHON" ]]; then
   exit 1
 fi
 
-"$VENV_PYTHON" -m pip install --upgrade pip "setuptools>=64,<77" "setuptools-scm>=8,<10" "wheel==0.46.2" cmake build
+echo "Installing NVIDIA build tools"
+PIP_RETRY_TIMEOUT=60 install_with_pypi_fallback --upgrade pip \
+  "setuptools>=64,<77" "setuptools-scm>=8,<10" "wheel==0.46.2" cmake build
 # Cache the small CPU wheel; the multi-GB vendor install stays out of this cache.
 install_cpu_torch
 
