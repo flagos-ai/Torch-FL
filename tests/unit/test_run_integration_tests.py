@@ -14,6 +14,7 @@
 
 """Tests for the data-driven integration test runner."""
 
+import ctypes
 import importlib.util
 import json
 import os
@@ -466,6 +467,64 @@ def test_integration_runner_preserves_serial_plans(platform, enabled, ids):
         seen.append,
     )
     assert seen == list(range(len(ids)))
+
+
+@pytest.mark.parametrize(
+    ("device_count", "allocation_error"),
+    [(1, 0), (16, 0), (16, 2)],
+)
+def test_thead_runner_probes_the_required_devices(
+    monkeypatch, capsys, device_count, allocation_error
+):
+    monkeypatch.syspath_prepend(str(_RUNNER_PATH.parent))
+    scheduler = importlib.import_module("run_thead_integration_groups")
+    selected = []
+    released = []
+
+    class Runtime:
+        def cudaGetDeviceCount(self, output):
+            ctypes.cast(output, ctypes.POINTER(ctypes.c_int))[0] = device_count
+            return 0
+
+        def cudaDeviceGetPCIBusId(self, output, length, device):
+            output.value = f"0000:0{device + 5}:00.0".encode()
+            return 0
+
+        def cudaSetDevice(self, device):
+            selected.append(device)
+            return 0
+
+        def cudaMalloc(self, output, size):
+            assert size.value == 2 * 1024 * 1024
+            if selected[-1] == 1 and allocation_error:
+                return allocation_error
+            ctypes.cast(output, ctypes.POINTER(ctypes.c_void_p))[0] = selected[-1] + 1
+            return 0
+
+        def cudaFree(self, pointer):
+            released.append(pointer.value)
+            return 0
+
+    monkeypatch.setattr(scheduler, "_ppu_runtime", Runtime)
+    if device_count == 1:
+        with pytest.raises(RuntimeError, match="at least two visible devices"):
+            scheduler.check_runner_devices()
+        assert selected == released == []
+    elif allocation_error:
+        with pytest.raises(
+            RuntimeError, match=r"device 1 \(0000:06:00\.0\): cudaMalloc returned 2"
+        ):
+            scheduler.check_runner_devices()
+        assert selected == [0, 1]
+        assert released == [1]
+    else:
+        scheduler.check_runner_devices()
+        assert selected == [0, 1]
+        assert released == [1, 2]
+        assert (
+            "Allocation and free succeeded on T-Head device 1"
+            in capsys.readouterr().out
+        )
 
 
 @pytest.mark.parametrize("variant", ["isolated", "ignored", "aliased", "existing"])

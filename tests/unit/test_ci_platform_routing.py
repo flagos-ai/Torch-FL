@@ -172,6 +172,9 @@ def test_thead_tests_start_after_the_default_native_host_install():
         assert steps[order[name]]["if"] == (
             "inputs.platform == 'thead' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'"
         )
+    probe = steps[order["Check T-Head runner devices"]]
+    assert probe["timeout-minutes"] == 1
+    assert "--check-runner-devices" in probe["run"]
 
 
 def test_case_gate_runs_the_trusted_controller_against_submitted_data():

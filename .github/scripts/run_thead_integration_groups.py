@@ -51,26 +51,58 @@ def _ppu_runtime():
     return ctypes.CDLL(str(Path(os.environ["CUDA_HOME"], "lib64", "libcudart.so")))
 
 
-def visible_ppu_buses():
-    runtime = _ppu_runtime()
+def _ppu_device_count(runtime):
     count = ctypes.c_int()
     status = runtime.cudaGetDeviceCount(ctypes.byref(count))
     if status != 0:
         raise RuntimeError(f"cudaGetDeviceCount returned {status}")
+    return count.value
+
+
+def _ppu_bus(runtime, device):
+    bus = ctypes.create_string_buffer(64)
+    status = runtime.cudaDeviceGetPCIBusId(bus, len(bus), device)
+    if status != 0 or not bus.value:
+        raise RuntimeError(f"Could not identify T-Head device {device} ({status})")
+    return bus.value.decode("ascii")
+
+
+def visible_ppu_buses():
+    runtime = _ppu_runtime()
+    count = _ppu_device_count(runtime)
 
     from torch_fl import flagos
 
-    if flagos.device_count() != count.value:
+    if flagos.device_count() != count:
         raise RuntimeError("Torch-FL and the PPU runtime disagree on device visibility")
 
-    buses = []
-    for device in range(count.value):
-        bus = ctypes.create_string_buffer(64)
-        status = runtime.cudaDeviceGetPCIBusId(bus, len(bus), device)
-        if status != 0 or not bus.value:
-            raise RuntimeError(f"Could not identify T-Head device {device} ({status})")
-        buses.append(bus.value.decode("ascii"))
-    return buses
+    return [_ppu_bus(runtime, device) for device in range(count)]
+
+
+def check_runner_devices():
+    """Exercise the two logical devices used by the multi-device tests."""
+    runtime = _ppu_runtime()
+    count = _ppu_device_count(runtime)
+    print(f"T-Head runtime reports {count} visible devices", flush=True)
+    if count < 2:
+        raise RuntimeError(
+            "T-Head multi-device tests require at least two visible devices"
+        )
+
+    for device in range(2):
+        identity = f"T-Head device {device} ({_ppu_bus(runtime, device)})"
+        print(f"Checking allocation on {identity}", flush=True)
+        pointer = ctypes.c_void_p()
+        # Probe a full small-pool segment, as allocated by Torch-FL.
+        for operation, arguments in (
+            ("cudaSetDevice", (device,)),
+            ("cudaMalloc", (ctypes.byref(pointer), ctypes.c_size_t(2 << 20))),
+            ("cudaFree", (pointer,)),
+        ):
+            status = getattr(runtime, operation)(*arguments)
+            if status != 0:
+                raise RuntimeError(f"{identity}: {operation} returned {status}")
+        print(f"Allocation and free succeeded on {identity}", flush=True)
 
 
 def _profiler_device_identity():
@@ -370,5 +402,10 @@ def run_thead_groups(records, environment, workdir, run_group, run_command):
 if __name__ == "__main__":
     if sys.argv[1:] == ["--profiler-cache-identity"]:
         print(json.dumps(_profiler_device_identity()))
+    elif sys.argv[1:] == ["--check-runner-devices"]:
+        try:
+            check_runner_devices()
+        except (OSError, RuntimeError) as error:
+            sys.exit(f"::error::{error}")
     else:
         print(json.dumps(visible_ppu_buses()))
