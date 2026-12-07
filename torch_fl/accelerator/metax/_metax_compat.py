@@ -36,6 +36,7 @@ Environment:
 
 import ctypes
 import os
+import threading
 import warnings
 from dataclasses import dataclass
 from typing import Union
@@ -567,7 +568,21 @@ def patch_torch_cuda_for_metax():
     # below keeps answering with the default stream while torch.cuda.graph has
     # already made its capture stream current -- and every kernel is recorded
     # outside the graph (an empty capture).
-    _selected_raw_stream = {"handle": None}
+    _selected_raw_stream = threading.local()
+
+    def _selected_handles() -> dict:
+        handles = getattr(_selected_raw_stream, "handles", None)
+        if handles is None:
+            handles = {}
+            _selected_raw_stream.handles = handles
+        return handles
+
+    def _stream_index(stream) -> int:
+        index = getattr(stream, "device_index", None)
+        if index is None:
+            index = _device_index(getattr(stream, "device", None))
+        return int(index or 0)
+
     _prev_set_stream = torch.cuda.set_stream
 
     def _metax_set_stream(stream):
@@ -577,10 +592,10 @@ def patch_torch_cuda_for_metax():
             # the vendor _cuda_setStream would read as a CUDA pool id. Only the
             # flagos kernel route matters here, so record the handle and skip
             # the vendor call.
-            _selected_raw_stream["handle"] = handle
+            _selected_handles()[_stream_index(stream)] = handle
             return
         _prev_set_stream(stream)
-        _selected_raw_stream["handle"] = handle
+        _selected_handles()[_stream_index(stream)] = handle
 
     torch.cuda.set_stream = _metax_set_stream
 
@@ -596,8 +611,12 @@ def patch_torch_cuda_for_metax():
 
     def _current_raw_stream(idx=0):
         # A stream selected through torch.cuda.set_stream wins: that is the
-        # capture stream inside torch.cuda.graph().
-        selected = _selected_raw_stream.get("handle")
+        # capture stream inside torch.cuda.graph(). The selection is kept per
+        # thread and per device, like torch's own current-stream state; one
+        # process-wide handle would answer a query for another device or from
+        # another thread with the wrong stream.
+        index = 0 if idx is None else int(idx)
+        selected = _selected_handles().get(index)
         if selected:
             return selected
         # The optional MetaX shim can be installed before _C is loaded.
@@ -607,10 +626,10 @@ def patch_torch_cuda_for_metax():
             None,
         )
         if native_stream is not None:
-            return native_stream(idx)
+            return native_stream(index)
         if _orig_raw_stream is not None:
             try:
-                return _orig_raw_stream(idx)
+                return _orig_raw_stream(index)
             except Exception:
                 pass
         return 0  # null/default stream, which the maca cu-bridge accepts

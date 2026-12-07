@@ -372,25 +372,33 @@ def test_metax_reduce_overhead_captures_and_replays(device):
     model = SimpleModel().to(device).to(torch.float32)
     x = torch.randn(32, 128, device=device)
     eager = model(x)
+    y = torch.randn(32, 128, device=device)
+    eager_y = model(y)
+
+    from torch._inductor import config as inductor_config
 
     torch.cuda.graph = _CountingGraphContext
     try:
-        compiled = torch.compile(
-            model,
-            backend="flagos",
-            mode="reduce-overhead",
-            options={"triton.cudagraph_or_error": True},
-        )
-        # First call warms up and records the graph; later calls replay it.
-        out = compiled(x)
-        for _ in range(3):
+        # PyTorch 2.10 rejects torch.compile(..., mode=..., options=...) -- the
+        # two arguments are mutually exclusive. Keep the mode and turn the
+        # "cudagraph skipped" hint into an exception through a config context.
+        with inductor_config.patch({"triton.cudagraph_or_error": True}):
+            compiled = torch.compile(model, backend="flagos", mode="reduce-overhead")
+            # First call warms up and records the graph; later calls replay it.
             out = compiled(x)
+            for _ in range(3):
+                out = compiled(x)
+            # Same shape, new values: replay must read the new input rather than
+            # the values that were captured on the first call.
+            out_y = compiled(y)
     finally:
         torch.cuda.graph = graph_ctx
 
     assert_on_flagos(out)
+    assert_on_flagos(out_y)
     torch_fl.flagos.synchronize()
     torch.testing.assert_close(out.cpu(), eager.cpu(), rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(out_y.cpu(), eager_y.cpu(), rtol=1e-3, atol=1e-3)
     assert captures, "mode=reduce-overhead did not enter torch.cuda.graph"
 
 

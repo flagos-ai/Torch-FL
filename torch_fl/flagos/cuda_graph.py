@@ -243,16 +243,24 @@ else:
                 pass
 
         def capture_begin(self, capture_error_mode: str = "global") -> None:
-            stream = self._stream
-            self._route_stream(stream)
-            self._set_capturing(stream)
             # HIP capture modes, mirroring torch.cuda.graph's capture_error_mode:
             #   global (default) / thread_local / relaxed
-            mode = {
+            modes = {
                 "global": 0,  # hipStreamCaptureModeGlobal
                 "thread_local": 1,  # hipStreamCaptureModeThreadLocal
                 "relaxed": 2,  # hipStreamCaptureModeRelaxed
-            }[capture_error_mode]
+            }
+            # Validate before touching stream routing or the C-side capture flag:
+            # an invalid mode must not leave either change in effect.
+            if capture_error_mode not in modes:
+                raise KeyError(
+                    f"unknown capture_error_mode {capture_error_mode!r}; "
+                    f"expected one of {sorted(modes)}"
+                )
+            mode = modes[capture_error_mode]
+            stream = self._stream
+            self._route_stream(stream)
+            self._set_capturing(stream)
             rc = self._hip.hipStreamBeginCapture(stream, mode)
             if rc != 0:
                 # Begin-capture failed: restore the stream routing and clear the

@@ -511,6 +511,11 @@ def _patch_cudagraph_device_gate() -> None:
         return
 
     original = cu.check_multiple_devices_or_any_cpu_nodes
+    # ``compile()`` calls this on every compilation; wrapping the current
+    # function each time grows the call chain until the device check raises
+    # RecursionError. Install the wrapper once.
+    if getattr(original, "_flagos_patched", False):
+        return
 
     def patched(device_node_mapping):
         result = original(device_node_mapping)
@@ -529,6 +534,7 @@ def _patch_cudagraph_device_gate() -> None:
             return None
         return result
 
+    patched._flagos_patched = True  # type: ignore[attr-defined]
     cu.check_multiple_devices_or_any_cpu_nodes = patched
 
 
