@@ -255,7 +255,11 @@ else:
             }[capture_error_mode]
             rc = self._hip.hipStreamBeginCapture(stream, mode)
             if rc != 0:
+                # Begin-capture failed: restore the stream routing and clear the
+                # capture flag so a subsequent launch does not see a stale capture
+                # stream, then surface the error.
                 self._set_capturing(None)
+                self._route_stream(None)
                 raise RuntimeError(f"hipStreamBeginCapture failed: {rc}")
 
         def capture_end(self) -> None:
@@ -268,6 +272,19 @@ else:
             finally:
                 self._set_capturing(None)
                 self._route_stream(None)
+
+        def _abort_capture(self) -> None:
+            """Release capture state after a failed capture, without replay.
+
+            Clears the C-side capture flag and restores the stream routing, then
+            discards any half-built graph. Unlike ``capture_end`` it tolerates an
+            already-broken capture stream (the exception path in ``graph.__exit__``).
+            """
+            self._set_capturing(None)
+            self._route_stream(None)
+            if self._graph is not None:
+                self._hip.hipGraphDestroy(self._graph)
+                self._graph = None
 
         def instantiate(self) -> None:
             if self._graph is None:
@@ -324,6 +341,19 @@ else:
 
         def __exit__(self, exc_type, exc_val, exc_tb) -> None:
             if exc_type is not None:
+                # End the capture on the exception path rather than leaving the
+                # stream capturing, and restore the stream routing and the C-side
+                # capture flag before releasing the stream. `reset()` alone would
+                # destroy the stream handle while `_capture_raw_stream` and the
+                # C-side capture flag still point at it, so a later kernel launch
+                # would use a stale handle and `DeviceSynchronize` would report
+                # success before the work completed.
+                try:
+                    self._graph.capture_end()
+                except Exception:
+                    # The capture may already be broken; end-capture can fail. Fall
+                    # back to releasing the graph state without replaying it.
+                    self._graph._abort_capture()
                 self._graph.reset()
                 return
             self._graph.capture_end()

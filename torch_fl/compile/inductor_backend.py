@@ -516,9 +516,15 @@ def _patch_cudagraph_device_gate() -> None:
         result = original(device_node_mapping)
         if result is None:
             return None
+        # Accept a single flagos device only when the graph carries no CPU nodes:
+        # a mixed CPU/GPU graph would pass the single-device check and replay stale
+        # results from the CPU work that ran only during capture. Keep Inductor's
+        # CPU-node rejection; only loosen the *device type* test (flagos instead of
+        # cuda), not the CPU-node or multi-device guards.
         mapping = dict(device_node_mapping)
+        if torch.device("cpu") in mapping:
+            return result
         mapping.pop(torch.device("meta"), None)
-        mapping.pop(torch.device("cpu"), None)
         if len(mapping) == 1 and is_gpu(next(iter(mapping)).type):
             return None
         return result
