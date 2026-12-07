@@ -18,6 +18,8 @@ spec.loader.exec_module(check)
 DEFAULT = "0000:03:00.0"
 ALTERNATE = "0000:16:00.0"
 SECOND_ALTERNATE = "0000:1c:00.0"
+THIRD_ALTERNATE = "0000:84:00.0"
+INVENTORY = [DEFAULT, ALTERNATE, SECOND_ALTERNATE, THIRD_ALTERNATE]
 
 
 @pytest.fixture
@@ -27,9 +29,15 @@ def calls(monkeypatch):
     def probe(binary, arguments, env):
         probes.append((arguments, env))
         if arguments == ["--list"]:
-            return "\n".join(
-                f"XPU PCI {device}" for device in (DEFAULT, ALTERNATE, SECOND_ALTERNATE)
+            mask = env.get("XPU_VISIBLE_DEVICES")
+            devices = (
+                [INVENTORY[int(index)] for index in mask.split(",")]
+                if mask
+                else INVENTORY
             )
+            if env.get("BAD_PAIR") and mask:
+                devices.reverse()
+            return "\n".join(f"XPU PCI {device}" for device in devices)
         if arguments[0] in env.get("UNHEALTHY", "").split(","):
             raise check.DeviceOperationError("native operation timed out")
         if env.get("BAD_MAPPING") and arguments[0] == ALTERNATE:
@@ -41,48 +49,60 @@ def calls(monkeypatch):
 
 
 def test_healthy_default_keeps_all_devices(calls):
-    assert check.select_device("probe", {}) == ""
-    assert calls == [(["--list"], {}), ([DEFAULT, "3"], {})]
+    assert check.select_devices("probe", {}) == ""
+    assert calls == [(["--list"], {}), ([DEFAULT, "4"], {})]
 
 
-def test_unhealthy_default_uses_a_pci_verified_alternate(calls):
+def test_unhealthy_default_uses_a_pci_verified_pair(calls):
     env = {"UNHEALTHY": DEFAULT}
-    assert check.select_device("probe", env) == "1"
-    assert calls[-1] == ([ALTERNATE, "1"], {**env, "XPU_VISIBLE_DEVICES": "1"})
+    assert check.select_devices("probe", env) == "1,2"
+    assert calls[-3:] == [
+        ([ALTERNATE, "1"], {**env, "XPU_VISIBLE_DEVICES": "1"}),
+        ([SECOND_ALTERNATE, "1"], {**env, "XPU_VISIBLE_DEVICES": "2"}),
+        (["--list"], {**env, "XPU_VISIBLE_DEVICES": "1,2"}),
+    ]
     assert "XPU_VISIBLE_DEVICES" not in env
 
 
 def test_unhealthy_first_alternate_tries_the_next_card(calls):
     env = {"UNHEALTHY": f"{DEFAULT},{ALTERNATE}"}
-    assert check.select_device("probe", env) == "2"
-    assert calls[-2:] == [
-        ([ALTERNATE, "1"], {**env, "XPU_VISIBLE_DEVICES": "1"}),
+    assert check.select_devices("probe", env) == "2,3"
+    assert calls[-3:] == [
         ([SECOND_ALTERNATE, "1"], {**env, "XPU_VISIBLE_DEVICES": "2"}),
+        ([THIRD_ALTERNATE, "1"], {**env, "XPU_VISIBLE_DEVICES": "3"}),
+        (["--list"], {**env, "XPU_VISIBLE_DEVICES": "2,3"}),
     ]
 
 
 @pytest.mark.parametrize("visibility", check.VISIBILITY_VARIABLES)
 def test_explicit_visibility_is_respected(calls, visibility):
     with pytest.raises(RuntimeError, match="configured XPU visibility"):
-        check.select_device("probe", {"UNHEALTHY": DEFAULT, visibility: "0,1"})
+        check.select_devices("probe", {"UNHEALTHY": DEFAULT, visibility: "0,1"})
     assert len(calls) == 2
 
 
 def test_alternate_with_unexpected_visibility_fails(calls):
     with pytest.raises(RuntimeError, match="XRE visibility does not match"):
-        check.select_device("probe", {"UNHEALTHY": DEFAULT, "BAD_MAPPING": "1"})
+        check.select_devices("probe", {"UNHEALTHY": DEFAULT, "BAD_MAPPING": "1"})
     assert len(calls) == 3
 
 
-def test_unhealthy_inventory_fails(monkeypatch):
-    def probe(binary, arguments, env):
-        if arguments == ["--list"]:
-            return f"XPU PCI {DEFAULT}\nXPU PCI {ALTERNATE}\n"
-        raise check.DeviceOperationError("xpu_wait timed out")
+def test_pair_with_reordered_visibility_fails(calls):
+    with pytest.raises(
+        RuntimeError, match="XRE visibility does not match the verified pair"
+    ):
+        check.select_devices("probe", {"UNHEALTHY": DEFAULT, "BAD_PAIR": "1"})
 
-    monkeypatch.setattr(check, "run_probe", probe)
-    with pytest.raises(RuntimeError, match="no healthy Kunlunxin device"):
-        check.select_device("probe", {})
+
+def test_insufficient_health_for_rng_coverage_fails(calls):
+    env = {"UNHEALTHY": f"{DEFAULT},{ALTERNATE},{SECOND_ALTERNATE}"}
+    with pytest.raises(RuntimeError, match="fewer than two healthy Kunlunxin devices"):
+        check.select_devices("probe", env)
+
+
+def test_runner_with_only_one_visible_device_fails(calls):
+    with pytest.raises(RuntimeError, match="needs two visible XPUs"):
+        check.select_devices("probe", {"XPU_VISIBLE_DEVICES": "0"})
 
 
 @pytest.mark.parametrize(

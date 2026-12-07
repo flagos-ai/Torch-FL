@@ -12,6 +12,7 @@ import tempfile
 
 VISIBILITY_VARIABLES = ("XPU_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
 PROBE_TIMEOUT = 15
+REQUIRED_DEVICES = 2
 DEVICE_OPERATIONS = {
     "XPU stream wait": "xpu_wait",
     "XPU FP16 matmul": "FP16 matmul",
@@ -58,7 +59,7 @@ def run_probe(binary, arguments, env):
     return output
 
 
-def select_device(binary, env):
+def device_inventory(binary, env):
     inventory = run_probe(binary, ["--list"], env)
     devices = [
         line.removeprefix("XPU PCI ")
@@ -67,6 +68,15 @@ def select_device(binary, env):
     ]
     if not devices or len(set(devices)) != len(devices):
         raise RuntimeError(f"invalid XRE device inventory\n{inventory}")
+    return devices
+
+
+def select_devices(binary, env):
+    devices = device_inventory(binary, env)
+    if len(devices) < REQUIRED_DEVICES:
+        raise RuntimeError(
+            "Kunlunxin CI needs two visible XPUs for multi-device RNG tests"
+        )
     try:
         run_probe(binary, [devices[0], str(len(devices))], env)
     except DeviceOperationError as exc:
@@ -80,19 +90,35 @@ def select_device(binary, env):
         )
         return ""
 
+    replacements = []
     for ordinal, address in enumerate(devices[1:], start=1):
-        mask = str(ordinal)
         try:
-            run_probe(binary, [address, "1"], {**env, "XPU_VISIBLE_DEVICES": mask})
+            run_probe(
+                binary, [address, "1"], {**env, "XPU_VISIBLE_DEVICES": str(ordinal)}
+            )
         except DeviceOperationError as exc:
             print(f"Kunlunxin alternate device {address}: {exc}", file=sys.stderr)
             continue
-        print(
-            f"Kunlunxin selected XPU_VISIBLE_DEVICES={mask} ({address})",
-            file=sys.stderr,
+        replacements.append((ordinal, address))
+        if len(replacements) == REQUIRED_DEVICES:
+            break
+    if len(replacements) < REQUIRED_DEVICES:
+        raise RuntimeError(
+            "fewer than two healthy Kunlunxin devices passed the native probe"
         )
-        return mask
-    raise RuntimeError("no healthy Kunlunxin device passed the native probe")
+
+    mask = ",".join(str(ordinal) for ordinal, _ in replacements)
+    expected = [address for _, address in replacements]
+    observed = device_inventory(binary, {**env, "XPU_VISIBLE_DEVICES": mask})
+    if observed != expected:
+        raise RuntimeError(
+            f"XRE visibility does not match the verified pair: {observed}, expected {expected}"
+        )
+    print(
+        f"Kunlunxin selected XPU_VISIBLE_DEVICES={mask} ({', '.join(expected)})",
+        file=sys.stderr,
+    )
+    return mask
 
 
 def main():
@@ -134,7 +160,7 @@ def main():
             check=True,
             timeout=60,
         )
-        print(select_device(binary, env))
+        print(select_devices(binary, env))
 
 
 if __name__ == "__main__":
