@@ -16,6 +16,7 @@
 
 import pytest
 import torch
+import torch.nn.functional as F
 import torch_fl  # noqa: F401
 
 
@@ -137,6 +138,33 @@ class TestReductionNewOps:
         ref = torch.cumprod(a, dim=1)
         out = torch.cumprod(a.to(DEVICE), dim=1)
         torch.testing.assert_close(out.cpu(), ref, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize(
+    "shape,normalized_shape,use_bias",
+    [((2, 2048), (2048,), False), ((2, 3, 16), (3, 16), True)],
+    ids=["weight-only", "rank-three-with-bias"],
+)
+def test_mixed_layer_norm_backward_matches_cpu(shape, normalized_shape, use_bias):
+    rng = torch.Generator().manual_seed(0)
+    source = torch.randn(shape, dtype=torch.float16, generator=rng)
+    weight = torch.randn(normalized_shape, dtype=torch.float32, generator=rng)
+    host = [source, weight]
+    if use_bias:
+        host.append(torch.randn(normalized_shape, dtype=torch.float32, generator=rng))
+    device = [value.to(DEVICE).requires_grad_() for value in host]
+    for value in host:
+        value.requires_grad_()
+
+    expected = F.layer_norm(host[0], normalized_shape, *host[1:])
+    actual = F.layer_norm(device[0], normalized_shape, *device[1:])
+    grad = torch.ones_like(source)
+    expected_grads = torch.autograd.grad(expected, host, grad)
+    actual_grads = torch.autograd.grad(actual, device, grad.to(DEVICE))
+
+    for result, reference in zip(actual_grads, expected_grads, strict=True):
+        assert result.device == torch.device(DEVICE)
+        torch.testing.assert_close(result.cpu(), reference)
 
 
 class TestShapeNewOps:

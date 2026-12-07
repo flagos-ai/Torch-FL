@@ -4,10 +4,13 @@
 
 #include <ATen/Context.h>
 #include <ATen/ExpandUtils.h>
+#include <ATen/native/layer_norm.h>
 #include <flagos_env.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <limits>
 
 namespace at::native::flagos {
 
@@ -301,6 +304,48 @@ bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
   result = at::empty(shape, lhs.options());
   if (result.numel() > 0) result.zero_();
   return true;
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> TryFlagGemsMixedLayerNorm(
+    const at::Tensor& input, at::IntArrayRef normalized_shape,
+    const std::optional<at::Tensor>& weight,
+    const std::optional<at::Tensor>& bias, double eps) {
+  const auto dtype = input.scalar_type();
+  if (dtype != at::kHalf && dtype != at::kBFloat16) return {};
+  const at::Tensor undefined;
+  const auto& gamma = weight ? *weight : undefined;
+  const auto& beta = bias ? *bias : undefined;
+  const auto is_float = [](const at::Tensor& tensor) {
+    return tensor.defined() && tensor.scalar_type() == at::kFloat;
+  };
+  if (!is_float(gamma) && !is_float(beta)) return {};
+
+  TORCH_CHECK((!gamma.defined() || is_float(gamma)) && (!beta.defined() || is_float(beta)),
+              "mixed layer_norm requires FP32 affine parameters");
+  TORCH_CHECK((!gamma.defined() || gamma.device() == input.device()) &&
+              (!beta.defined() || beta.device() == input.device()),
+              "layer_norm inputs must use the same device");
+  const auto [rows, width] = at::native::_check_layer_norm_inputs(
+      input, normalized_shape, gamma, beta);
+  auto stats_shape = input.sizes().vec();
+  std::fill(stats_shape.end() - normalized_shape.size(), stats_shape.end(), 1);
+
+  const auto stats_options = input.options().dtype(at::kFloat);
+  if (rows == 0 || width == 0) {
+    auto output = at::empty(input.sizes(), input.options());
+    if (rows == 0) {
+      return {output, at::empty(stats_shape, stats_options),
+              at::empty(stats_shape, stats_options)};
+    }
+    return {output, at::zeros(stats_shape, stats_options),
+            at::full(stats_shape, std::numeric_limits<float>::quiet_NaN(), stats_options)};
+  }
+
+  // The published provider stores statistics in its input dtype. Normalize
+  // in FP32 and narrow only the activation returned to the caller.
+  auto [output, mean, rstd] = at::native_layer_norm(
+      input.to(at::kFloat), normalized_shape, weight, bias, eps);
+  return {output.to(dtype), mean.view(stats_shape), rstd.view(stats_shape)};
 }
 
 bool TryNativeHostBmmOuterProduct(const at::Tensor& lhs, const at::Tensor& rhs,
