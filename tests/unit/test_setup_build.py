@@ -260,7 +260,7 @@ def test_build_ext_stages_effective_musa_build_config(
     assert compatibility["platform"] == "musa"
     # The local segment is the platform's `wheel_local` from
     # cmake/flagos_platforms.json -- the SDK the wheel was built against.
-    assert compatibility["wheel_version"] == "2.10.0+musa5.2.0"
+    assert compatibility["wheel_version"] == "2.10.1+musa5.2.0"
     assert compatibility["build"]["kernels"] == list(expected)
     assert compatibility["build"]["vendor_torch_libraries"] is False
     assert compatibility["build"]["distributions"]["torch"] == "2.10.0+cpu"
@@ -1478,18 +1478,18 @@ def test_build_ext_adds_torch_paths_to_the_comm_bridge_only(
 def test_a_pre_release_suffix_lands_between_the_version_and_the_sdk(
     monkeypatch, clean_kernel_env
 ):
-    """`v2.10.0rc1` has to be buildable, and PEP 440 puts the suffix first.
+    """`v2.10.1rc1` has to be buildable, and PEP 440 puts the suffix first.
 
     The release workflow sets this from the tag; the version then reads
-    `2.10.0rc1+cuda13.3`, which sorts below `2.10.0` so a plain
-    `pip install torch_fl==2.10.0` does not pick the candidate up.
+    `2.10.1rc1+cuda13.3`, which sorts below `2.10.1` so a plain
+    `pip install torch_fl==2.10.1` does not pick the candidate up.
     """
     monkeypatch.setenv("FLAGOS_ACCELERATOR", "hygon")
     monkeypatch.setenv("FLAGOS_WHEEL_PRERELEASE", "rc1")
 
     _, setup_kwargs = _load_setup(monkeypatch)
 
-    assert setup_kwargs["version"] == "2.10.0rc1+dtk2604"
+    assert setup_kwargs["version"] == "2.10.1rc1+dtk2604"
 
 
 def test_no_pre_release_suffix_leaves_the_release_version_alone(
@@ -1500,7 +1500,7 @@ def test_no_pre_release_suffix_leaves_the_release_version_alone(
 
     _, setup_kwargs = _load_setup(monkeypatch)
 
-    assert setup_kwargs["version"] == "2.10.0+dtk2604"
+    assert setup_kwargs["version"] == "2.10.1+dtk2604"
 
 
 @pytest.mark.parametrize("value", ["final", "rc", "1", "rc1.post1", ""])
@@ -1511,7 +1511,7 @@ def test_an_unusable_pre_release_value_is_refused(monkeypatch, clean_kernel_env,
 
     if value == "":
         _, setup_kwargs = _load_setup(monkeypatch)
-        assert setup_kwargs["version"] == "2.10.0+cuda13.3"
+        assert setup_kwargs["version"] == "2.10.1+cuda13.3"
         return
     with pytest.raises(ValueError, match="PEP 440 pre-release"):
         _load_setup(monkeypatch)
