@@ -45,6 +45,8 @@ GROUPS = (
     "eager_ops_regression",
 )
 DEVICE_MASK = "CUDA_VISIBLE_DEVICES"
+# The PPU SDK uses the CUDA status for devices that are unavailable.
+DEVICES_UNAVAILABLE = 46
 
 
 def _ppu_runtime():
@@ -79,30 +81,130 @@ def visible_ppu_buses():
     return [_ppu_bus(runtime, device) for device in range(count)]
 
 
-def check_runner_devices():
-    """Exercise the two logical devices used by the multi-device tests."""
+def _probe_device(runtime, device, bus):
+    identity = f"T-Head device {device} ({bus})"
+    print(f"Checking allocation on {identity}", flush=True)
+    pointer = ctypes.c_void_p()
+    # Probe a full small-pool segment, as allocated by Torch-FL.
+    for operation, arguments in (
+        ("cudaSetDevice", (device,)),
+        ("cudaMalloc", (ctypes.byref(pointer), ctypes.c_size_t(2 << 20))),
+        ("cudaFree", (pointer,)),
+    ):
+        status = getattr(runtime, operation)(*arguments)
+        if status != 0:
+            return operation, status
+    print(f"Allocation and free succeeded on {identity}", flush=True)
+    return None
+
+
+def _probe_runner_devices(required):
     runtime = _ppu_runtime()
     count = _ppu_device_count(runtime)
     print(f"T-Head runtime reports {count} visible devices", flush=True)
-    if count < 2:
-        raise RuntimeError(
-            "T-Head multi-device tests require at least two visible devices"
-        )
+    if count < required:
+        raise RuntimeError(f"T-Head device probe needs {required} visible devices")
+    buses = [_ppu_bus(runtime, device) for device in range(required or count)]
+    failures = [
+        _probe_device(runtime, device, buses[device]) for device in range(required)
+    ]
+    return {"count": count, "buses": buses, "failures": failures}
 
-    for device in range(2):
-        identity = f"T-Head device {device} ({_ppu_bus(runtime, device)})"
-        print(f"Checking allocation on {identity}", flush=True)
-        pointer = ctypes.c_void_p()
-        # Probe a full small-pool segment, as allocated by Torch-FL.
-        for operation, arguments in (
-            ("cudaSetDevice", (device,)),
-            ("cudaMalloc", (ctypes.byref(pointer), ctypes.c_size_t(2 << 20))),
-            ("cudaFree", (pointer,)),
-        ):
-            status = getattr(runtime, operation)(*arguments)
-            if status != 0:
-                raise RuntimeError(f"{identity}: {operation} returned {status}")
-        print(f"Allocation and free succeeded on {identity}", flush=True)
+
+def _runner_probe(output, environment, required):
+    output.unlink(missing_ok=True)
+    subprocess.run(
+        [
+            sys.executable,
+            __file__,
+            "--probe-runner-devices",
+            str(required),
+            str(output),
+        ],
+        env=environment,
+        check=True,
+        timeout=6,
+    )
+    return json.loads(output.read_text())
+
+
+def _probe_error(device, bus, failure):
+    operation, status = failure
+    return f"T-Head device {device} ({bus}): {operation} returned {status}"
+
+
+def check_runner_devices():
+    """Keep the multi-device suite on two distinct, usable PPU devices."""
+    with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as directory:
+        output = Path(directory, "devices.json")
+        _check_runner_devices(output, os.environ)
+
+
+def _check_runner_devices(output, environment):
+    original = _runner_probe(output, environment, 2)
+    failures = original["failures"]
+    buses = original["buses"]
+    if buses[0] == buses[1]:
+        raise RuntimeError("T-Head logical devices 0 and 1 share a PCI address")
+    if not any(failures):
+        return
+
+    errors = [
+        _probe_error(device, buses[device], failure)
+        for device, failure in enumerate(failures)
+        if failure
+    ]
+    github_env = environment.get("GITHUB_ENV")
+    if (
+        not github_env
+        or DEVICE_MASK in environment
+        or any(failure and failure[1] != DEVICES_UNAVAILABLE for failure in failures)
+    ):
+        raise RuntimeError("\n".join(errors))
+
+    for error in errors:
+        print(f"::warning::{error}", flush=True)
+    visible = _runner_probe(output, environment, 0)["buses"]
+    if visible[:2] != buses:
+        raise RuntimeError("T-Head PCI mapping changed between device probes")
+    selected = [device for device, failure in enumerate(failures) if not failure]
+    for device in range(2, len(visible)):
+        masked = {**environment, DEVICE_MASK: str(device)}
+        try:
+            replacement = _runner_probe(output, masked, 1)
+        except subprocess.SubprocessError as error:
+            print(
+                f"::warning::T-Head device {device} ({visible[device]}) probe failed: {error}",
+                flush=True,
+            )
+            continue
+        if replacement["count"] != 1 or replacement["buses"] != [visible[device]]:
+            raise RuntimeError(f"T-Head SDK did not apply {DEVICE_MASK}={device}")
+        if replacement["failures"][0]:
+            error = _probe_error(device, visible[device], replacement["failures"][0])
+            print(f"::warning::{error}", flush=True)
+            continue
+        if visible[device] in {visible[index] for index in selected}:
+            continue
+        selected.append(device)
+        if len(selected) == 2:
+            break
+
+    if len(selected) < 2:
+        raise RuntimeError("T-Head runner has fewer than two usable devices")
+    mask = ",".join(map(str, selected))
+    expected = [visible[index] for index in selected]
+    final = _runner_probe(output, {**environment, DEVICE_MASK: mask}, 2)
+    if final["count"] != 2 or final["buses"] != expected or any(final["failures"]):
+        raise RuntimeError(
+            f"Could not verify T-Head devices {expected} with {DEVICE_MASK}={mask}"
+        )
+    with Path(github_env).open("a") as env_file:
+        env_file.write(f"{DEVICE_MASK}={mask}\n")
+    print(
+        f"::warning::Using healthy T-Head devices {expected} with {DEVICE_MASK}={mask}",
+        flush=True,
+    )
 
 
 def _profiler_device_identity():
@@ -405,7 +507,11 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["--check-runner-devices"]:
         try:
             check_runner_devices()
-        except (OSError, RuntimeError) as error:
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             sys.exit(f"::error::{error}")
+    elif len(sys.argv) == 4 and sys.argv[1] == "--probe-runner-devices":
+        Path(sys.argv[3]).write_text(
+            json.dumps(_probe_runner_devices(int(sys.argv[2])))
+        )
     else:
         print(json.dumps(visible_ppu_buses()))

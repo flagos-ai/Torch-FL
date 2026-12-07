@@ -164,8 +164,9 @@ SDK label alone does not reject functional tests. The existing platform
 preflight still checks the actual device and runtime requirements.
 
 T-Head checks that logical devices 0 and 1 can allocate and free device memory
-with the PPU SDK before the wheel build. The check records each device's PCI
-address and reports driver errors under the runner device step.
+with the PPU SDK before the wheel build. When the SDK reports a required device
+as unavailable, CI warns with its PCI address and can use a pair of independently
+verified healthy devices. A replacement pair runs the same test groups serially.
 
 Kunlunxin gives the portable top-level group five minutes to complete. Its
 hardware record maps exposed XPU device nodes to their PCI addresses. On a

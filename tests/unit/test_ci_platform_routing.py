@@ -173,7 +173,7 @@ def test_thead_tests_start_after_the_default_native_host_install():
             "inputs.platform == 'thead' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'"
         )
     probe = steps[order["Check T-Head runner devices"]]
-    assert probe["timeout-minutes"] == 1
+    assert probe["timeout-minutes"] == 2
     assert "--check-runner-devices" in probe["run"]
 
 

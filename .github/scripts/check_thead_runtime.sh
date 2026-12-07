@@ -68,6 +68,8 @@ assert "flaggems" in kernels, kernels
 if os.environ.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1":
     assert _build_config.NATIVE_HOSTS
     assert _build_config.NATIVE_HOST_STRICT_ROUTES is False
+    devices = torch_fl.flagos.device_count()
+    assert devices >= 2, f"T-Head multi-device tests require two visible devices, found {devices}"
 print(f"triton (FlagTree): {triton.__version__} -> {triton.__file__}")
 print(f"triton backends: {sorted(triton.backends.backends)}")
 print(f"flag_gems: {flag_gems.__version__} -> {flag_gems.__file__}")
