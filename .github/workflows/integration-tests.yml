@@ -339,9 +339,7 @@ jobs:
       - name: Check T-Head runner devices
         if: inputs.platform == 'thead' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
         timeout-minutes: 2
-        run: |
-          bash .github/scripts/check_thead_runtime.sh --devices
-          python .github/scripts/run_thead_integration_groups.py --check-runner-devices
+        run: bash .github/scripts/check_thead_runtime.sh --devices
 
       - name: Check Hygon runner devices
         if: inputs.platform == 'hygon' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'

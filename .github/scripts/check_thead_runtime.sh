@@ -15,6 +15,9 @@ case "${1:-}" in
       exit 1
     fi
     nvidia-smi
+    if [[ "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" == 1 ]]; then
+      python "$repo/.github/scripts/run_thead_integration_groups.py" --check-runner-devices
+    fi
     exit ;;
   --inplace) package_root="$repo" ;;
   --installed) package_root="${RUNNER_TEMP:?}/torch-fl-native-host-install" ;;
