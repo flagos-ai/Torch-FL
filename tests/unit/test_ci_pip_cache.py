@@ -448,6 +448,70 @@ def test_cuda_native_host_setup_reuses_an_adequate_image_cmake(
         assert link.resolve() == image_cmake
 
 
+@pytest.mark.parametrize("direct_available", [True, False])
+@pytest.mark.parametrize(
+    ("stage", "index", "mirror", "expect_mirror"),
+    [
+        ("integration", "", "https://mirror.nju.edu.cn/pypi/web/simple", True),
+        (
+            "integration",
+            "https://pypi.org/simple/",
+            "https://mirror.nju.edu.cn/pypi/web/simple",
+            True,
+        ),
+        (
+            "integration",
+            "https://example.invalid/simple",
+            "https://mirror.nju.edu.cn/pypi/web/simple",
+            False,
+        ),
+        ("integration", "", "", False),
+        ("build", "", "https://mirror.nju.edu.cn/pypi/web/simple", False),
+    ],
+)
+def test_cuda_pypi_mirror_preserves_custom_indexes_and_release_setup(
+    tmp_path, stage, index, mirror, expect_mirror, direct_available
+):
+    hook = (ROOT / ".github/scripts/hooks/set_env_nvidia.sh").read_text()
+    helper = re.search(
+        r"^prepare_nvidia_pypi_mirror\(\) \{.*?^\}", hook, re.M | re.S
+    ).group()
+    env_file = tmp_path / "github.env"
+    result = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            'source "$SETUP_COMMON"\nunset NO_PROXY no_proxy\n'
+            'prefer_direct_route() { if [[ "$DIRECT_AVAILABLE" == 1 ]]; then '
+            "export NO_PROXY=mirror.nju.edu.cn; fi; }\n"
+            + helper
+            + '\nprepare_nvidia_pypi_mirror\nprintf "%s\\n" "$PIP_INDEX_URL"',
+        ],
+        env={
+            **os.environ,
+            "CI_STAGE": stage,
+            "DIRECT_AVAILABLE": "1" if direct_available else "0",
+            "GITHUB_ENV": str(env_file),
+            "PIP_INDEX_URL_DEFAULT": "https://pypi.org/simple",
+            "PIP_INDEX_URL": index,
+            "SETUP_COMMON": str(ROOT / ".github/scripts/lib/set_env_common.sh"),
+            "TORCH_FL_CUDA_PYPI_MIRROR_INDEX_URL": mirror,
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == (mirror if expect_mirror else index)
+    if expect_mirror:
+        expected_no_proxy = "mirror.nju.edu.cn" if direct_available else ""
+        assert f"PIP_INDEX_URL={mirror}\n" in env_file.read_text()
+        assert f"NO_PROXY={expected_no_proxy}\n" in env_file.read_text()
+    else:
+        assert not env_file.exists()
+
+
 @pytest.mark.parametrize(
     ("termination", "status"), [("exit 2", 2), ("exec sleep 30", 124)]
 )
