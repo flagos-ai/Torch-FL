@@ -268,12 +268,30 @@ if [[ ! -x "$VENV_PYTHON" ]]; then
   exit 1
 fi
 
+reuse_image_cmake() {
+  local image_cmake="$1" output version minimum
+  # The default Native Host build calls setup.py directly. PEP 517 wheel
+  # builds still need the Python cmake distribution from pyproject.toml.
+  [[ "$CI_STAGE" == integration && "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" == 1 &&
+     -x "$image_cmake" ]] || return 1
+  output="$("$image_cmake" --version)" || return 1
+  read -r _ _ version _ <<< "$output"
+  minimum="$(awk '$1 == "cmake_minimum_required(VERSION" { print $2; exit }' "$REPO_ROOT/CMakeLists.txt")"
+  [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ && -n "$minimum" ]] || return 1
+  [[ "$(printf '%s\n%s\n' "$minimum" "$version" | sort -V | head -n 1)" == "$minimum" ]] || return 1
+  ln -s "$image_cmake" "$VENV_ROOT/bin/cmake" || return 1
+  printf 'Using NVIDIA image CMake %s from %s\n' "$version" "$image_cmake"
+}
+
 echo "Installing NVIDIA build tools"
+build_tools=(pip "setuptools>=64,<77" "setuptools-scm>=8,<10" "wheel==0.46.2" build)
+if ! reuse_image_cmake /opt/venv/bin/cmake; then
+  build_tools+=(cmake)
+fi
 # Trying each index once leaves time for the pinned fallback when a configured
 # mirror is unreachable. pip still retries individual transfers.
 PIP_RETRY_PYTHON="$VENV_PYTHON" PIP_RETRY_MAX_ATTEMPTS=1 PIP_RETRY_TIMEOUT=30 \
-  install_with_pypi_fallback --upgrade pip \
-  "setuptools>=64,<77" "setuptools-scm>=8,<10" "wheel==0.46.2" cmake build
+  install_with_pypi_fallback --upgrade "${build_tools[@]}"
 # Cache the small CPU wheel; the multi-GB vendor install stays out of this cache.
 install_cpu_torch
 

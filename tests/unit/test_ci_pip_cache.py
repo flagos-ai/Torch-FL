@@ -404,6 +404,51 @@ def test_cuda_installs_cpu_torch_without_bootstrapping_vendor_torch():
 
 
 @pytest.mark.parametrize(
+    ("stage", "native_host", "version", "uses_image"),
+    [
+        ("integration", "1", "3.31.10", True),
+        ("integration", "1", "3.18.0", False),
+        ("integration", "0", "3.31.10", False),
+        ("build", "1", "3.31.10", False),
+    ],
+)
+def test_cuda_native_host_setup_reuses_an_adequate_image_cmake(
+    tmp_path, stage, native_host, version, uses_image
+):
+    hook = (ROOT / ".github/scripts/hooks/set_env_nvidia.sh").read_text()
+    helper = re.search(r"^reuse_image_cmake\(\) \{.*?^\}", hook, re.M | re.S).group()
+    image_cmake = tmp_path / "cmake"
+    image_cmake.write_text(f"#!/bin/sh\nprintf 'cmake version {version}\\n'\n")
+    image_cmake.chmod(0o755)
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    result = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            helper + '\nreuse_image_cmake "$IMAGE_CMAKE"',
+        ],
+        env={
+            **os.environ,
+            "CI_STAGE": stage,
+            "FLAGCICD_NATIVE_HOST_DEFAULT": native_host,
+            "IMAGE_CMAKE": str(image_cmake),
+            "REPO_ROOT": str(ROOT),
+            "VENV_ROOT": str(venv),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) == uses_image, result.stderr
+    link = venv / "bin/cmake"
+    assert link.is_symlink() == uses_image
+    if uses_image:
+        assert link.resolve() == image_cmake
+
+
+@pytest.mark.parametrize(
     ("termination", "status"), [("exit 2", 2), ("exec sleep 30", 124)]
 )
 def test_cuda_setup_retains_the_log_and_failure_status(tmp_path, termination, status):
