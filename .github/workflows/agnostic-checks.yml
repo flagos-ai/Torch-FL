@@ -111,6 +111,7 @@ jobs:
             tests/unit/test_case_gap_issues.py
             tests/unit/test_ci_fail_fast.py
             tests/unit/test_ci_functional_profiles.py
+            tests/unit/test_ci_hardware_timing.py
             tests/unit/test_ci_pip_cache.py
             tests/unit/test_ci_platform_routing.py
             tests/unit/test_ci_matrix.py

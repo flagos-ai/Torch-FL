@@ -41,7 +41,6 @@ import re
 import subprocess
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -106,7 +105,7 @@ def test_both_required_gates_use_the_same_reporter():
 
 def test_the_gate_names_the_failed_lane():
     script = (SCRIPTS / "flagcicd_report.py").read_text()
-    assert "GITHUB_RUN_ID" in script and "/jobs" in script
+    assert "GITHUB_RUN_ID" in script and "list_jobs(repo, run_id)" in script
     assert '("failure", "timed_out")' in script
     assert 'name.startswith("Platform pipeline (")' in script
     assert "was cancelled before it finished" in script
@@ -132,24 +131,24 @@ def test_gate_reads_all_job_pages_and_bounds_optional_diagnostics(
     monkeypatch.setenv("GH_TOKEN", "fake-test-token")
 
     def api(argv, **kwargs):
-        assert "--paginate" in argv and "--slurp" in argv
-        assert kwargs["timeout"] == 60
+        assert "--paginate" in argv and ".jobs[]" in argv
+        assert argv[-1] == "repos/owner/repo/actions/runs/42/jobs?per_page=100"
+        assert kwargs["timeout"] == 30
         if api_timeout:
-            raise subprocess.TimeoutExpired(argv, 60)
-        return SimpleNamespace(
-            stdout=json.dumps(
-                [
-                    {"jobs": [{"name": "first page lane", "conclusion": "failure"}]},
-                    {"jobs": [{"name": "second page lane", "conclusion": "timed_out"}]},
-                ]
+            raise subprocess.TimeoutExpired(argv, 30)
+        return "\n".join(
+            json.dumps(job)
+            for job in (
+                {"name": "first page lane", "conclusion": "failure"},
+                {"name": "second page lane", "conclusion": "timed_out"},
             )
         )
 
-    monkeypatch.setattr(subprocess, "run", api)
-    REPORTER.diagnose_jobs()
+    monkeypatch.setattr(subprocess, "check_output", api)
+    REPORTER.diagnose_jobs({})
     output = capsys.readouterr().out
     if api_timeout:
-        assert "::warning::could not list job conclusions" in output
+        assert "::warning::could not read job diagnostics" in output
     else:
         assert "first page lane: failure" in output
         assert "second page lane: timed_out" in output
