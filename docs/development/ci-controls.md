@@ -48,6 +48,12 @@ its old development image while using these same preparation phases. Explicit
 `TORCH_FL_VENDOR_PYTHON` and `TORCH_FL_VENV_ROOT` inputs remain available for
 the runtime interpreter and job-owned destination.
 
+The isolation check requires the imported torch, Triton and FlagGems packages
+to live inside the venv. A lane testing the default Native Host wheel installs
+that wheel under `${RUNNER_TEMP}/torch-fl-native-host-install` instead; when
+`FLAGCICD_NATIVE_HOST_DEFAULT=1`, the check reads `torch_fl` from that install
+root and still rejects every other package outside the venv.
+
 Shared helpers also own repeated build-tool imports, CPU-Torch identity and
 FlagTree provider-origin checks. Hooks retain SDK discovery, platform-specific
 package restrictions and vendor-library staging.

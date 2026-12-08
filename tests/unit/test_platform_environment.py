@@ -356,6 +356,71 @@ def test_private_vendor_facade_preserves_the_venvs_python_package_ownership(
     assert actual["packages"]["torch"] == str(torch)
 
 
+def _isolated_venv(tmp_path, monkeypatch):
+    root = tmp_path / "venv"
+    root.mkdir()
+    (root / "pyvenv.cfg").write_text("include-system-site-packages = false\n")
+    monkeypatch.setenv("VIRTUAL_ENV", str(root))
+    monkeypatch.setattr(
+        CHECKS,
+        "sys",
+        SimpleNamespace(prefix=str(root), base_prefix="/usr", path=[]),
+    )
+    return root
+
+
+def test_default_native_host_install_may_supply_torch_fl_outside_the_venv(
+    tmp_path, monkeypatch
+):
+    root = _isolated_venv(tmp_path, monkeypatch)
+    runner_temp = tmp_path / "runner"
+    native = runner_temp / "torch-fl-native-host-install"
+    (native / "torch_fl").mkdir(parents=True)
+    (native / "torch_fl/__init__.py").touch()
+    monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
+    monkeypatch.setenv("FLAGCICD_NATIVE_HOST_DEFAULT", "1")
+    dependencies = SimpleNamespace(
+        torch=SimpleNamespace(__file__=str(root / "site-packages/torch/__init__.py")),
+        torch_fl=SimpleNamespace(__file__=str(native / "torch_fl/__init__.py")),
+        triton=None,
+        flag_gems=None,
+    )
+    actual = CHECKS.assert_venv_isolation(dependencies)
+    assert actual["packages"]["torch_fl"] == str(
+        (native / "torch_fl/__init__.py").resolve()
+    )
+    assert actual["native_host_install"] == str(native.resolve())
+
+
+def test_native_host_install_exempts_only_torch_fl_and_only_when_enabled(
+    tmp_path, monkeypatch
+):
+    root = _isolated_venv(tmp_path, monkeypatch)
+    runner_temp = tmp_path / "runner"
+    native = runner_temp / "torch-fl-native-host-install"
+    (native / "triton").mkdir(parents=True)
+    (native / "triton/__init__.py").touch()
+    monkeypatch.setenv("RUNNER_TEMP", str(runner_temp))
+    monkeypatch.setenv("FLAGCICD_NATIVE_HOST_DEFAULT", "1")
+    dependencies = SimpleNamespace(
+        torch=SimpleNamespace(__file__=str(root / "site-packages/torch/__init__.py")),
+        torch_fl=SimpleNamespace(
+            __file__=str(root / "site-packages/torch_fl/__init__.py")
+        ),
+        triton=SimpleNamespace(__file__=str(native / "triton/__init__.py")),
+        flag_gems=None,
+    )
+    with pytest.raises(AssertionError, match="outside CI venv"):
+        CHECKS.assert_venv_isolation(dependencies)
+    dependencies.triton = None
+    dependencies.torch_fl = SimpleNamespace(
+        __file__=str(native / "torch_fl/__init__.py")
+    )
+    monkeypatch.delenv("FLAGCICD_NATIVE_HOST_DEFAULT")
+    with pytest.raises(AssertionError, match="outside CI venv"):
+        CHECKS.assert_venv_isolation(dependencies)
+
+
 def assert_cpu_core(torch_root, package, mappings):
     spec = platform_config("iluvatar")["environment_check"]
     CHECKS.assert_package_files(

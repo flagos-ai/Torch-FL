@@ -282,16 +282,39 @@ def assert_import_isolation(root, paths=None):
         ), f"Runtime Python import path leaked: {path}"
 
 
+def native_host_install_root():
+    """The wheel path when the default Native Host install is tested outside the venv."""
+    if os.environ.get("FLAGCICD_NATIVE_HOST_DEFAULT") != "1":
+        return None
+    runner_temp = os.environ.get("RUNNER_TEMP")
+    if not runner_temp:
+        return None
+    return Path(runner_temp) / "torch-fl-native-host-install"
+
+
 def assert_venv_isolation(dependencies):
     root = isolated_venv_root()
     assert_import_isolation(root)
+    native_host_root = native_host_install_root()
+    torch_fl_roots = [root]
+    if native_host_root is not None:
+        torch_fl_roots.append(native_host_root.resolve())
     locations = {}
     for name in ("torch", "torch_fl", "triton", "flag_gems"):
         module = getattr(dependencies, name, None)
         if module is not None:
-            assert_venv_package(root, module.__file__)
-            locations[name] = str(Path(module.__file__).resolve())
-    return {"venv": str(root), "packages": locations}
+            resolved = Path(module.__file__).resolve()
+            # The default Native Host lane installs the built wheel outside the
+            # provisioning venv on purpose; every other package stays inside.
+            allowed = torch_fl_roots if name == "torch_fl" else [root]
+            assert any(resolved.is_relative_to(item) for item in allowed), (
+                f"Package outside CI venv: {resolved}"
+            )
+            locations[name] = str(resolved)
+    result = {"venv": str(root), "packages": locations}
+    if native_host_root is not None:
+        result["native_host_install"] = str(native_host_root.resolve())
+    return result
 
 
 def assert_loaded_torch_libraries(torch_root, names, forbidden=(), mappings=None):
