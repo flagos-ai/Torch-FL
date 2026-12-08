@@ -356,6 +356,10 @@ extern "C" FLAGOS_EXPORT void FlagosAscendDrainHostSubmissions() {
   at::native::flagos::ascend::FlushAscendEager();
 }
 
+extern "C" FLAGOS_EXPORT bool FlagosAscendSupportsSelectedStreamBlockingCopies() {
+  return true;
+}
+
 extern "C" FLAGOS_EXPORT int FlagosAscendFlushHostSubmissions() noexcept {
   try {
     at::native::flagos::ascend::FlushAscendEager();
