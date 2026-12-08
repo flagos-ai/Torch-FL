@@ -340,6 +340,7 @@ jobs:
 
       - name: Check T-Head runner devices
         if: inputs.platform == 'thead' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
+        timeout-minutes: 2
         run: bash .github/scripts/check_thead_runtime.sh --devices
 
       - name: Check Hygon runner devices
@@ -721,6 +722,17 @@ jobs:
             export PYTORCH_MPS_LOW_WATERMARK_RATIO="$TORCH_FL_MPS_LOW_WATERMARK_RATIO"
           fi
           python .github/scripts/run_integration_tests.py
+
+      - name: Record Kunlunxin kernel faults
+        if: ${{ !cancelled() && inputs.platform == 'kunlunxin' && steps.integration-tests.outcome == 'failure' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        run: |
+          # XPU context teardown can log the fault just after the test exits.
+          sleep 2
+          python .github/scripts/record_hardware_identity.py --platform kunlunxin \
+            --xpu-errors-since "$FLAGCICD_REPORT_DIR/hardware-kunlunxin.json" \
+            --output "$FLAGCICD_REPORT_DIR/xpu-kernel-errors.json"
 
       - name: Locate the verified T-Head profiler cache
         id: thead-profiler-cache-ready

@@ -47,6 +47,11 @@ container_volumes: []
 
 integration_environment: {}
 
+# Healthy runs finish this group in about a minute. End a stalled collection
+# before the 20-minute XPU kernel watchdog.
+integration_group_timeouts:
+  portable_top_level_contracts: 300
+
 # Build and test tools are prepared once by the platform hook.
 integration_build_tools: []
 integration_test_dependencies: []

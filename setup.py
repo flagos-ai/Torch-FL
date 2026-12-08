@@ -1444,7 +1444,7 @@ def _get_setup_kwargs():
     # wheel unusable on any other one; carrying the line in the version keeps
     # that visible from the filename alone. Bumping it is a deliberate act that
     # belongs with a codegen regeneration, not a routine edit.
-    version = "2.10.0"
+    version = "2.10.1"
     # A pre-release suffix, for cutting a release candidate before the release.
     # PEP 440 spells it without a separator -- 2.10.0rc1 sorts below 2.10.0, so
     # installing `torch_fl==2.10.0` does not pick the candidate up -- and the
