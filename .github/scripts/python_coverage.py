@@ -64,10 +64,31 @@ COVERAGE_SCOPES = {
             "torch_fl/native_host/backends/nvidia.py",
         ),
     ),
+    "hygon": (
+        "Hygon",
+        tuple(vendor for vendor in (*OTHER_VENDORS, "ascend") if vendor != "hygon"),
+        (
+            "torch_fl/accelerator/nvidia/_cudnn.py",
+            "torch_fl/accelerator/nvidia/fa3.py",
+            "torch_fl/compile/metal.py",
+            "torch_fl/native_host/backends/nvidia.py",
+        ),
+    ),
+}
+# Hygon's existing per-file unit suite explicitly exercises these modules.
+# Keep the whole files in scope, including statements the tests do not reach.
+SCOPE_RETAINED_MODULES = {
+    "hygon": {
+        "torch_fl/accelerator/ascend/_ascend_compat.py",
+        "torch_fl/accelerator/enflame/_gcu_compat.py",
+        "torch_fl/accelerator/mthreads/musa_stream.py",
+        "torch_fl/accelerator/tsingmicro/_tsingmicro_compat.py",
+    },
 }
 EXTRA_COVERAGE_INPUTS = {
     "nvidia": ("native_host", "unit_probe", "extended_unit_probe", "codegen"),
     "ascend": ("codegen", "native_host", "agnostic"),
+    "hygon": ("codegen", "agnostic"),
 }
 SOURCE_COVERAGE_SCHEMA = 1
 SOURCE_COVERAGE_IDENTITY = ("source_repository", "source_ref", "run_id")
@@ -84,13 +105,15 @@ def coverage_scope(full_report, platform):
         *modules,
         *(f"torch_fl/native_host/backends/{vendor}.py" for vendor in other_vendors),
     }
+    retained_modules = SCOPE_RETAINED_MODULES.get(platform, ())
     excluded = {
         name: {
             "covered_lines": entry["summary"]["covered_lines"],
             "num_statements": entry["summary"]["num_statements"],
         }
         for name, entry in sorted(full_report["files"].items())
-        if name.startswith(omit_directories) or name in omit_modules
+        if name not in retained_modules
+        and (name.startswith(omit_directories) or name in omit_modules)
     }
     return {
         "scope": f"installed torch_fl Python files applicable to {label}",
@@ -248,7 +271,7 @@ def merge(
                 file=sys.stderr,
             )
     ordinary = merge_wheel(directory, output, run)
-    if inputs or required_inputs or platform == "ascend":
+    if inputs or required_inputs or platform in {"ascend", "hygon"}:
         shutil.copyfile(output, directory / "coverage-ordinary-wheel.json")
         merge_coverage_inputs(
             directory, output, ordinary, run, inputs, variants, required_inputs

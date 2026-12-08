@@ -271,7 +271,7 @@ def test_native_host_collects_selected_groups_and_common_child_in_their_own_whee
     assert _metadata(reports)["coverage_inputs"] == ["ordinary"]
 
 
-@pytest.mark.parametrize("platform", ["nvidia", "ascend"])
+@pytest.mark.parametrize("platform", ["nvidia", "ascend", "hygon"])
 def test_default_native_host_wheel_is_the_primary_coverage_source(
     native_host_wheel,
     platform,
@@ -364,8 +364,8 @@ def test_rejects_wrong_native_wheel_without_losing_ordinary_coverage(
     assert [s["group"] for s in metadata["sessions"]] == ["Ordinary regression"]
 
 
-@pytest.mark.parametrize("platform", ["nvidia", "ascend"])
-def test_ordinary_wheel_subprocesses_are_combined_for_ascend(tmp_path, platform):
+@pytest.mark.parametrize("platform", ["nvidia", "ascend", "hygon"])
+def test_wheel_subprocesses_are_combined_for_enabled_platforms(tmp_path, platform):
     workdir, reports, environment = _setup(tmp_path)
     environment["REPORT_PLATFORM"] = platform
     (workdir / "probe.py").write_text(
@@ -394,7 +394,7 @@ def test_ordinary_wheel_subprocesses_are_combined_for_ascend(tmp_path, platform)
     assert result.returncode == 0, result.stdout + result.stderr
     report = _merge(reports, platform=platform)
     assert report["files"]["torch_fl/model.py"]["missing_lines"] == (
-        [] if platform == "ascend" else [4, 7]
+        [] if platform in {"ascend", "hygon"} else [4, 7]
     )
     metadata = _metadata(reports)
     assert metadata["complete"]
@@ -537,7 +537,13 @@ def test_nvidia_experiment_counts_matching_lines_once_and_isolates_unit_probe(
 
 @pytest.mark.parametrize(
     ("platform", "variant"),
-    [("nvidia", "codegen"), ("ascend", "codegen"), ("ascend", "agnostic")],
+    [
+        ("nvidia", "codegen"),
+        ("ascend", "codegen"),
+        ("ascend", "agnostic"),
+        ("hygon", "codegen"),
+        ("hygon", "agnostic"),
+    ],
 )
 def test_platform_accepts_cpu_coverage_only_for_matching_run_and_source(
     tmp_path, monkeypatch, platform, variant
@@ -773,8 +779,10 @@ def test_collection_imports_and_failed_test_lines_are_measured(tmp_path):
     assert _metadata(reports)["incomplete_sessions"] == []
 
 
-def test_per_file_runner_does_not_collect_fixture_sample_subprocesses(tmp_path):
+@pytest.mark.parametrize("platform", ["cuda", "hygon"])
+def test_per_file_runner_keeps_child_coverage_in_the_parent_session(tmp_path, platform):
     workdir, reports, environment = _setup(tmp_path)
+    environment["REPORT_PLATFORM"] = platform
     child_source = (
         "from torch_fl import model\n"
         "def test_child():\n    model.choose(False)\n    assert False\n"
@@ -798,9 +806,11 @@ def test_per_file_runner_does_not_collect_fixture_sample_subprocesses(tmp_path):
     ]
     result = _run(environment, groups)
     assert result.returncode == 0, result.stdout + result.stderr
-    report = _merge(reports)
+    report = _merge(reports, platform=platform)
     assert len(_metadata(reports)["sessions"]) == 2
-    assert report["files"]["torch_fl/model.py"]["missing_lines"] == [4, 7]
+    assert report["files"]["torch_fl/model.py"]["missing_lines"] == (
+        [7] if platform == "hygon" else [4, 7]
+    )
     assert (
         len(list(Path(environment["FLAGCICD_REPORT_DIR"]).glob("pytest-*.json"))) == 2
     )
@@ -906,11 +916,12 @@ def test_workflow_merger_and_uploader_use_same_container_relative_report(
     # Coverage still runs if retaining the pytest reports fails.
     assert "!cancelled()" in download["if"]
     assert (
-        "inputs.platform == 'nvidia' || inputs.platform == 'ascend'" in download["if"]
+        'contains(fromJSON(\'["nvidia", "ascend", "hygon"]\'), inputs.platform)'
+        in download["if"]
     )
     agnostic = steps["Download platform-agnostic line coverage"]
     assert "!cancelled()" in agnostic["if"]
-    assert "inputs.platform == 'ascend'" in agnostic["if"]
+    assert "inputs.platform == 'ascend' || inputs.platform == 'hygon'" in agnostic["if"]
     assert agnostic["with"]["path"] == "${{ env.FLAGCICD_COVERAGE_DIR }}/agnostic"
     for filename, platform_job, producer in (
         ("ci.yml", "platform-pipeline", "agnostic-checks"),
@@ -1082,6 +1093,48 @@ def test_ascend_report_keeps_shared_cuda_compatibility_in_its_scope(scoped_wheel
     assert report["totals"]["num_statements"] == full["totals"]["num_statements"] - 5
     replay = REPORTING.summarize_scope(full, metadata, "a" * 40, "ascend")
     assert replay["applicable"]["available"]
+    assert replay["applicable"]["percent_covered"] == pytest.approx(
+        report["totals"]["percent_covered"]
+    )
+
+
+def test_hygon_scope_retains_its_adapter_and_cross_platform_unit_test_sources(
+    scoped_wheel,
+):
+    workdir, reports, environment, _ = scoped_wheel
+    package = Path(json.loads((reports / "manifest.json").read_text())["package_root"])
+    (package / "accelerator/ascend/__init__.py").write_text('"""Ascend support."""\n')
+    for relative in (
+        "accelerator/nvidia/_cuda_compat.py",
+        "accelerator/nvidia/_cudnn.py",
+        "accelerator/ascend/_ascend_compat.py",
+        "native_host/backends/hygon.py",
+    ):
+        (package / relative).write_text("ACTIVE = True\n")
+    (workdir / "test_compatibility.py").write_text(
+        "from torch_fl.accelerator.ascend import _ascend_compat\n"
+        "from torch_fl.accelerator.nvidia import _cuda_compat\n"
+        "def test_compatibility(): assert _ascend_compat.ACTIVE and _cuda_compat.ACTIVE\n"
+    )
+    result = _run(environment, [_group("Compatibility", "test_compatibility.py")])
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    report = _merge(reports, platform="hygon")
+    metadata = _metadata(reports)
+    full = json.loads((reports / "coverage-full-wheel.json").read_text())
+    files = report["files"]
+    assert metadata["complete"]
+    assert metadata["scope_version"] == "hygon-v1"
+    assert metadata["coverage_inputs"] == ["ordinary"]
+    assert "torch_fl/accelerator/nvidia/_cudnn.py" not in files
+    assert files["torch_fl/accelerator/ascend/_ascend_compat.py"]["executed_lines"] == [
+        1
+    ]
+    assert files["torch_fl/accelerator/nvidia/_cuda_compat.py"]["executed_lines"] == [1]
+    assert files["torch_fl/native_host/backends/hygon.py"]["missing_lines"] == [1]
+    assert files["torch_fl/unimported.py"]["summary"]["num_statements"] == 2
+    assert report["totals"]["covered_lines"] == full["totals"]["covered_lines"]
+    replay = REPORTING.summarize_scope(full, metadata, "a" * 40, "hygon")
     assert replay["applicable"]["percent_covered"] == pytest.approx(
         report["totals"]["percent_covered"]
     )

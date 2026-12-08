@@ -261,7 +261,7 @@ def pytest_load_initial_conftests(early_config):
                     return
         early_config.pluginmanager.register(
             start_coverage(
-                directory, package, group, subprocesses=platform == "ascend"
+                directory, package, group, subprocesses=platform in {"ascend", "hygon"}
             ),
             "flagcicd_python_coverage_session",
         )

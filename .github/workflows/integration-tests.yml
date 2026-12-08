@@ -886,7 +886,7 @@ jobs:
           if-no-files-found: ${{ steps.merge-report.outcome == 'success' && 'error' || 'warn' }}
 
       - name: Download Codegen line coverage
-        if: ${{ !cancelled() && (inputs.platform == 'nvidia' || inputs.platform == 'ascend') && inputs.codegen_coverage_artifact != '' && steps.coverage-setup.outcome == 'success' }}
+        if: ${{ !cancelled() && contains(fromJSON('["nvidia", "ascend", "hygon"]'), inputs.platform) && inputs.codegen_coverage_artifact != '' && steps.coverage-setup.outcome == 'success' }}
         uses: actions/download-artifact@v4
         continue-on-error: true
         timeout-minutes: 2
@@ -895,7 +895,7 @@ jobs:
           path: ${{ env.FLAGCICD_COVERAGE_DIR }}/codegen
 
       - name: Download platform-agnostic line coverage
-        if: ${{ !cancelled() && inputs.platform == 'ascend' && inputs.agnostic_coverage_artifact != '' && steps.coverage-setup.outcome == 'success' }}
+        if: ${{ !cancelled() && (inputs.platform == 'ascend' || inputs.platform == 'hygon') && inputs.agnostic_coverage_artifact != '' && steps.coverage-setup.outcome == 'success' }}
         uses: actions/download-artifact@v4
         continue-on-error: true
         timeout-minutes: 2

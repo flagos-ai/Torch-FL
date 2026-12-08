@@ -442,8 +442,8 @@ modules no test imports. Preparation resolves that directory through distributio
 metadata without importing the accelerator. The collector starts before initial
 conftest/test-module imports and writes a unique coverage.py data file for each
 top-level pytest invocation, including DCU's per-file runs. Fixture-launched
-sample subprocesses do not inherit activation. The NVIDIA host-program tests
-explicitly collect their Host Compiler worker against the installed lane wheel,
+sample subprocesses do not start separate pytest coverage sessions. The NVIDIA
+host-program tests explicitly collect their Host Compiler worker against the installed lane wheel,
 including the worker's exit status. Collection measures Python in the selected
 installed package. C/C++ extensions, external dependencies and device kernels
 require their own measurements.
@@ -452,12 +452,13 @@ When NVIDIA or Ascend uses a separate Native Host wheel, the collector measures
 the selected regression groups against that verified installation. The artifact
 retains their coverage and provenance under `native-host/`.
 
-The published NVIDIA and Ascend reports use the applicable Python files in the
-lane's installed wheel. With a default Native Host wheel, the integration
+The published NVIDIA, Ascend, and Hygon reports use the applicable Python files
+in the lane's installed wheel. With a default Native Host wheel, the integration
 groups and the common regression child contribute coverage for that wheel.
-Coverage.py also measures Python subprocesses spawned by Ascend integration
-tests. Reports add missing executable lines from separate inputs when the
-relative path and source SHA-256 match. Each executable line counts once.
+Coverage.py also measures Python subprocesses spawned by Ascend and Hygon
+integration tests within the parent session's installed-wheel scope. Reports
+add missing executable lines from separate inputs when the relative path and
+source SHA-256 match. Each executable line counts once.
 Coverage.py exports the updated per-file and total summaries.
 The unit probes run in the wheel-only workspace. The TileOPs runtime tests
 write their report under `unit-probe/`. Fast Launch, device artifact
@@ -467,15 +468,15 @@ Host compiler, admission, and scalar bindings run once in Codegen.
 
 The Codegen job measures its Native Host semantics and vendor precision
 contract tests as they run on CPU PyTorch. In main CI and FlagCICD L2 runs,
-NVIDIA and Ascend download Codegen coverage. Ascend also uses coverage from
-the platform-agnostic unit-test job. The repository, source commit, and run
-ID must match. The attempt must match the name provided by the producing job,
+NVIDIA, Ascend, and Hygon download Codegen coverage. Ascend and Hygon also use
+coverage from the platform-agnostic unit-test job. The repository, source
+commit, and run ID must match. The attempt must match the name provided by the producing job,
 which can retain its artifact from a previous successful attempt in the same run.
 
 The coverage artifact retains the primary wheel's scoped report as
 `coverage-ordinary-wheel.json` and records line gains by input in
-`nvidia-experiment.json` or `ascend-experiment.json`. The `coverage_inputs`
-field in `metadata.json` lists the verified inputs used. When an expected input
+`nvidia-experiment.json`, `ascend-experiment.json`, or `hygon-experiment.json`.
+The `coverage_inputs` field in `metadata.json` lists the verified inputs used. When an expected input
 is missing or incomplete, GitHub retains the report for diagnosis. Standalone
 NVIDIA runs expect the installed-wheel probes and coverage from a separate
 Native Host wheel if configured. Runs with an execution plan also expect the
@@ -490,8 +491,11 @@ Mixed-platform modules remain in scope. Ascend's `ascend-v1` report covers
 shared and Ascend-applicable Python files, including its Native Host adapter
 and the shared CUDA compatibility shim in `torch_fl/accelerator/nvidia/`.
 It excludes other accelerators' dedicated files, including NVIDIA's cuDNN and
-FlashAttention-3 modules. Both scoped reports retain `coverage-full-wheel.json`
-for diagnosis. Their `metadata.json` records the scope version, omitted files,
+FlashAttention-3 modules. `hygon-v1` retains the Hygon adapter, shared CUDA
+compatibility and software FP8 code, and the specific Ascend, Enflame, MUSA,
+and Tsingmicro compatibility modules exercised by the per-file unit suite.
+Scoped reports retain `coverage-full-wheel.json` for diagnosis.
+Their `metadata.json` records the scope version, omitted files,
 and counts. Executed code in an omitted file makes the scoped metric
 unavailable until the scope is reviewed. Other platforms report coverage for
 their full wheel.
@@ -507,9 +511,9 @@ unsaved coverage. Raw data, session markers and the merged JSON are retained in
 JSON itself is the unmodified native coverage.py report (`meta`, `files`,
 `totals`); provenance/completeness metadata stays in the separate artifact file.
 
-Recalculate the ordinary wheel's scoped result offline with `summarize-nvidia`
-or `summarize-ascend` by passing the full-wheel JSON and its matching
-`metadata.json` from the extracted artifact. For artifacts created before
+Recalculate the ordinary wheel's scoped result offline with `summarize-nvidia`,
+`summarize-ascend`, or `summarize-hygon` by passing the full-wheel JSON and its
+matching `metadata.json` from the extracted artifact. For artifacts created before
 scoping was enabled, use the platform report, such as `coverage-ascend.json`.
 For the final result including supplementary inputs, read the published
 platform report instead.
