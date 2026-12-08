@@ -31,7 +31,7 @@ setup_stage: build
 # python3.11 + CANN + a compiler. No vendor torch is baked in and torch_npu is
 # explicitly forbidden.
 # The hosted compiler uses the same immutable ARM64 image layers.
-ci_image: harbor.baai.ac.cn/flagos-dev/torch-fl@sha256:cae0a29a76ff926604981e8d00ed00f6e44edac8e0d449d8ab25328d5a3c3abb
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c:2.3.0@sha256:274909c4a51f99d7aef06349555cd8481e068f40b3213c3facc2d1c90cf155e4
 
 # Self-hosted Huawei (Ascend) runner registered by the teacher. The job is
 # dispatched only to a runner carrying this label.

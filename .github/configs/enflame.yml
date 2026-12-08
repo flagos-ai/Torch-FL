@@ -21,7 +21,7 @@ setup_platform: enflame
 # Pinned TopsRider image used for wheel validation. The setup hook can create
 # an isolated environment with the image's pip when ensurepip is unavailable.
 # Derived images can provide TORCH_FL_PREBUILT_GCU_VENV.
-ci_image: harbor.baai.ac.cn/flagtree/flagtree-enflame3.6-py312-torch2.10.0-ubuntu24.04@sha256:fadc6e46fa89dffacc6ebf6b85eb1b19b6098b16ae0ff25186aa83be4f93a718
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-enflame-tops1.10.6@sha256:69dabebaf536625255183c389c53f2cf6c2de0727b0989140dff4451941d301a
 
 runner_labels:
   - sy-8g-cicd-pytorch
