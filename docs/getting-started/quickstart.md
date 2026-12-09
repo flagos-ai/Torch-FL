@@ -69,6 +69,27 @@ y = x @ x  # Asynchronous operation
 torch.flagos.synchronize()  # Wait for completion
 ```
 
+## ACLGraph on Ascend
+
+Use a non-default FlagOS stream to record a deterministic forward, then replay
+the captured operations on that stream. Keep inputs at the same addresses and
+use stream waits when passing inputs or outputs across streams.
+
+```python
+stream = torch.flagos.Stream()
+inputs = torch.ones(1024, device="flagos:0")
+stream.wait_stream(torch.flagos.current_stream())
+graph = torch.flagos.ACLGraph()
+result = graph.capture(lambda: (inputs + 1) * 2, stream=stream)
+graph.replay()
+graph.reset()
+```
+
+Reset waits for replay completion and releases capture-time intermediates. Run
+warmups on the capture stream before capture. Captured operations must stay on
+that device and stream. Blocking host transfers and generator-state operations
+are unavailable during capture.
+
 ## CUDA Graphs on NVIDIA Native Host
 
 CPU-only PyTorch builds with the NVIDIA Native Host backend expose

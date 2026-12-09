@@ -17,6 +17,10 @@
 // Default, global generators, one per device.
 static std::vector<at::Generator> default_generators;
 
+#if defined(USE_ASCEND)
+#include <aten/backends/ascend/acl_graph.h>
+#endif
+
 namespace c10::flagos {
 
 const at::Generator& GetDefaultGenerator(c10::DeviceIndex device_index) {
@@ -44,6 +48,8 @@ uint64_t ReserveSeed(
     c10::DeviceIndex device_index) {
 #if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
   check_cuda_graph_rng();
+#elif defined(USE_ASCEND)
+  check_ascend_graph_rng();
 #endif
   at::Generator gen = generator.has_value() && generator->defined()
       ? *generator

@@ -21,6 +21,10 @@
 #include <c10/core/DeviceGuard.h>
 #include <flagos.h>
 
+#if defined(USE_ASCEND)
+#include <runtime/allocator/acl_graph_allocations.h>
+#endif
+
 #include <atomic>
 #include <cstdint>
 #include <optional>
@@ -31,10 +35,14 @@
 #define FLAGOS_ASYNC_CONTIGUOUS_COPY 1
 #include "runtime/allocator/caching_device_allocator.h"
 #endif
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
 #include <ATen/detail/PrivateUse1HooksInterface.h>
-#include "native_host/backends/nvidia/cuda_graph.h"
 #include "runtime/host_allocator.h"
+#endif
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#include "native_host/backends/nvidia/cuda_graph.h"
+#elif defined(USE_ASCEND)
+#include <acl/acl_rt.h>
 #endif
 // ascend_copy.h and gcu_copy.h are included unconditionally: the #else
 // branches below cover TsingMicro, GCU and MUSA-without-mudnn as well as
@@ -336,7 +344,7 @@ at::Tensor TryGemsStridedCat(const at::ITensorListRef& tensors, int64_t dim) {
 
 namespace {
 
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
 bool TryAsyncPinnedCopy(
     const at::Tensor& dst, const at::Tensor& src, size_t bytes, MemcpyKind direction) {
   const auto& host = direction == MemcpyDeviceToHost ? dst : src;
@@ -347,8 +355,17 @@ bool TryAsyncPinnedCopy(
   if (impl.getDevice() != device) guard.reset_device(device);
   const auto stream = impl.getStream(device);
   auto raw = reinterpret_cast<Stream_t>(static_cast<uintptr_t>(stream.id()));
+#if defined(USE_ASCEND)
+  if (!raw) return false;
+  aclmdlRICaptureStatus status;
+  aclmdlRI graph = nullptr;
+  TORCH_CHECK(aclmdlRICaptureGetInfo(reinterpret_cast<aclrtStream>(raw), &status, &graph) ==
+                  ACL_SUCCESS && status == ACL_MODEL_RI_CAPTURE_STATUS_NONE,
+              "flagos: pinned host copies require a stream outside ACLGraph capture");
+#else
   TORCH_CHECK(!c10::flagos::cuda_stream_capture_id(raw),
               "flagos: pinned host copies require a stream outside CUDA Graph capture");
+#endif
   c10::flagos::CopyPinnedAsync(dst, src, bytes, direction, stream);
   return true;
 }
@@ -444,6 +461,10 @@ class BlockingCopyGuard {
   // for a D2H or D2D copy (the buffer being read), the destination for an H2D
   // one. It must outlive the guard, which is to say the whole copy.
   explicit BlockingCopyGuard(const at::Tensor& on_device) {
+#if defined(USE_ASCEND)
+    TORCH_CHECK(!c10::flagos::AscendGraphAllocations::capturing(),
+                "Blocking copies are unavailable during ACLGraph capture");
+#endif
     const auto device = on_device.device();
     if (device.is_privateuseone() && device.has_index()) {
       int current = -1;
@@ -932,7 +953,7 @@ at::Tensor _copy_from(
         packed.sizes(), packed.strides(), packed.options().device(at::kCPU));
     const size_t nbytes = packed.numel() * packed.element_size();
     if (nbytes > 0) {
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
       if (non_blocking && direct && TryAsyncPinnedCopy(dst, packed, nbytes, MemcpyDeviceToHost)) {
         return dst;
       }
@@ -946,7 +967,7 @@ at::Tensor _copy_from(
     return dst;
   }
 
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
   if (non_blocking && self.is_cpu() && dst.is_privateuseone() &&
       self.numel() > 0 && self.sizes().equals(dst.sizes()) &&
       self.scalar_type() == dst.scalar_type() &&
@@ -1402,6 +1423,12 @@ at::Tensor _to_copy(
         src_contig.options().device(c10::Device(c10::kPrivateUse1, device_index)));
     size_t nbytes = src_contig.numel() * src_contig.element_size();
     if (nbytes > 0) {
+#if defined(USE_ASCEND)
+      if (memory_format == c10::MemoryFormat::Preserve && src_contig.is_cpu() &&
+          non_blocking && TryAsyncPinnedCopy(result, src_contig, nbytes, MemcpyHostToDevice)) {
+        return result;
+      }
+#endif
       BlockingCopyGuard barrier(result);
       if (src.is_cpu()) {
         Memcpy(result.data_ptr(), src_contig.data_ptr(), nbytes, MemcpyHostToDevice);

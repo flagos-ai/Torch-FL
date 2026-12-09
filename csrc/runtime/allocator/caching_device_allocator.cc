@@ -3,6 +3,7 @@
 #include "caching_device_allocator.h"
 
 #if defined(USE_ASCEND)
+#include "acl_graph_allocations.h"
 #include "backends/ascend_memory.h"
 #include "runtime/accelerator/ascend/acl_stream.h"
 #endif
@@ -42,6 +43,8 @@
 
 #if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
 #include <native_host/backends/nvidia/cuda_graph.h>
+#endif
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
 #include <runtime/host_allocator.h>
 #endif
 
@@ -51,6 +54,76 @@
 #include <flagos_env.h>
 
 namespace c10::flagos {
+
+#if defined(USE_ASCEND)
+namespace {
+
+thread_local AscendGraphAllocations* active_acl_graph = nullptr;
+std::mutex acl_graph_blocks_mutex;
+std::unordered_map<Block*, bool> acl_graph_blocks;
+std::atomic<size_t> acl_graph_block_count{0};
+
+} // namespace
+
+AscendGraphAllocations::AscendGraphAllocations(int device, Stream_t stream)
+    : device_(device), stream_(stream) {
+  TORCH_INTERNAL_ASSERT(active_acl_graph == nullptr);
+  active_acl_graph = this;
+}
+
+void AscendGraphAllocations::end_capture() noexcept {
+  if (active_acl_graph == this) active_acl_graph = nullptr;
+}
+
+bool AscendGraphAllocations::capturing() noexcept {
+  return active_acl_graph != nullptr;
+}
+
+void AscendGraphAllocations::retain(Block* block, c10::DeleterFnPtr deleter) {
+  auto* graph = active_acl_graph;
+  if (graph == nullptr) return;
+  TORCH_CHECK(block->device == graph->device_ && block->stream == graph->stream_,
+              "ACLGraph allocations must use the capture device and stream");
+  std::lock_guard<std::mutex> lock(acl_graph_blocks_mutex);
+  graph->blocks_.push_back(block);
+  try {
+    acl_graph_blocks.emplace(block, false);
+  } catch (...) {
+    graph->blocks_.pop_back();
+    throw;
+  }
+  graph->deleter_ = deleter;
+  acl_graph_block_count.fetch_add(1, std::memory_order_release);
+}
+
+bool AscendGraphAllocations::defer_free(Block* block) {
+  if (acl_graph_block_count.load(std::memory_order_acquire) == 0) return false;
+  std::lock_guard<std::mutex> lock(acl_graph_blocks_mutex);
+  auto item = acl_graph_blocks.find(block);
+  if (item == acl_graph_blocks.end()) return false;
+  item->second = true;
+  return true;
+}
+
+void AscendGraphAllocations::release() {
+  TORCH_INTERNAL_ASSERT(active_acl_graph != this);
+  while (!blocks_.empty()) {
+    auto* block = blocks_.back();
+    blocks_.pop_back();
+    bool pending_free;
+    {
+      std::lock_guard<std::mutex> lock(acl_graph_blocks_mutex);
+      auto item = acl_graph_blocks.find(block);
+      TORCH_INTERNAL_ASSERT(item != acl_graph_blocks.end());
+      pending_free = item->second;
+      acl_graph_blocks.erase(item);
+      acl_graph_block_count.fetch_sub(1, std::memory_order_release);
+    }
+    if (pending_free) deleter_(block);
+  }
+}
+#endif
+
 
 // Static singleton pointer for the deleter callback.
 CachingDeviceAllocator* CachingDeviceAllocator::instance_ = nullptr;
@@ -203,7 +276,11 @@ at::DataPtr CachingDeviceAllocator::allocate(size_t nbytes) {
   // Stash the Block* as the DataPtr context so the deleter can recover it in
   // O(1) with no side map / lock. The data pointer and context differ (data =
   // device memory, context = Block metadata), which DataPtr supports directly.
-  return {block->ptr, block, &block_deleter, curr_device};
+  at::DataPtr result{block->ptr, block, &block_deleter, curr_device};
+#if defined(USE_ASCEND)
+  AscendGraphAllocations::retain(block, &block_deleter);
+#endif
+  return result;
 }
 
 at::DeleterFnPtr CachingDeviceAllocator::raw_deleter() const {
@@ -257,6 +334,11 @@ Block* CachingDeviceAllocator::alloc_block(
 #if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
       // Device frees during capture may invalidate the capturing stream.
       if (state.captures_underway != 0) {
+        return nullptr;
+      }
+#endif
+#if defined(USE_ASCEND)
+      if (AscendGraphAllocations::capturing()) {
         return nullptr;
       }
 #endif
@@ -625,7 +707,7 @@ void CachingDeviceAllocator::release_graph_pool(int device, uint64_t capture_id)
 }
 
 void CachingDeviceAllocator::empty_cache() {
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
   ReleaseCompletedPinnedCopies();
 #endif
   if (backend_->provides_caching()) {
@@ -648,7 +730,7 @@ void CachingDeviceAllocator::empty_cache() {
 }
 
 void CachingDeviceAllocator::shutdown() {
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
   ReleaseCompletedPinnedCopies();
 #endif
   std::lock_guard<std::recursive_mutex> lock(device_states_mutex_);
@@ -827,7 +909,11 @@ void CachingDeviceAllocator::block_deleter(void* ctx) {
   if (!ctx || !instance_) {
     return;
   }
-  instance_->free_block(static_cast<Block*>(ctx));
+  auto* block = static_cast<Block*>(ctx);
+#if defined(USE_ASCEND)
+  if (AscendGraphAllocations::defer_free(block)) return;
+#endif
+  instance_->free_block(block);
 }
 
 // Deleter for the delegation path: free straight back to the backend's caching

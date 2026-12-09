@@ -33,6 +33,10 @@ if(_flagos_is_cuda)
   endif()
 endif()
 
+if(_flagos_is_ascend)
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_ASCEND_GRAPHS=1)
+endif()
+
 if(FLAGOS_ACCELERATOR STREQUAL "bpu")
   # module.cc's _flagos_from_blob is the only caller of the runtime's Borrow,
   # which the BPU memory manager implements and no other platform defines. The

@@ -72,7 +72,7 @@ the command fails if any artifact lacks its required provenance.
 |---|---|---|---|---|---|---|---|---|
 | NVIDIA CUDA | `FLAGOS_ACCELERATOR=cuda` (default) | FlagGems and measured native dtype routes | Stable | Experimental (inductor GPU device registered; no CI test step) | Beta (FlagCX + NCCL fallback, DDP live-verified) | Stable (CUPTI parity) | Beta (Python + C++ dispatch paths) | Stable |
 | MetaX | `FLAGOS_ACCELERATOR=metax` | FlagGems, with optional AOT native hosts | CI-covered operator dispatch and AOT native hosts | Experimental (vendor Triton and FlagTree MetaX measured on C550; vendor Triton CI-covered) | Experimental (NCCL-shaped `mccl` fallback; not CI-covered) | Experimental (MCPTI parity measured on C550; not CI-covered) | FlagGems Python dispatch and AOT host checks in CI | Stable |
-| Ascend | `FLAGOS_ACCELERATOR=ascend` | Native ACLNN operator backend, FlagGems via FlagTree (Triton 3.5) | Stable (CI-covered ops, RNG suite) | Experimental (inductor measured on 910 against triton-ascend 3.2.0 only; **not** revalidated on FlagTree, three toolchain workarounds, serial compile, no CI step) | Experimental (HCCL fallback; architectural routing only, no collective-level CI) | Beta (MSPTI kernel/runtime/flow/memcpy events plus device-time linkage, all CI-covered by the shared contract; parity suite excluded from CI) | Beta (Python dispatch; FlagGems-first conf, float64 and bool `neg` routes fall back to ACLNN) | Beta |
+| Ascend | `FLAGOS_ACCELERATOR=ascend` | Native ACLNN operator backend, FlagGems via FlagTree (Triton 3.5) | Stable (CI-covered ops, RNG suite) | Experimental (inductor measured on 910 against triton-ascend 3.2.0 only; **not** revalidated on FlagTree, three toolchain workarounds, serial compile, no CI step) | Experimental (FlagCX CANN adaptor and host-staged gloo) | Beta (MSPTI kernel/runtime/flow/memcpy events plus device-time linkage, all CI-covered by the shared contract; parity suite excluded from CI) | Beta (Python dispatch; FlagGems-first conf, float64 and bool `neg` routes fall back to ACLNN) | Beta |
 | PPU | `FLAGOS_ACCELERATOR=ppu` | FlagGems through the T-Head PPU runtime | Ordinary wheel operator tests in CI | Not validated | Experimental (NCCL fallback via vendor-adapted `libnccl.so.2`; not CI-covered) | Not validated on this vendor's tracer | Experimental (vendor-index Triton required) | Experimental |
 | Hygon DCU | `FLAGOS_ACCELERATOR=dcu` | FlagGems and optional HCU native hosts, using the DTK runtime | Beta (ordinary wheel and native-host checks in CI) | Experimental (FlagTree HCU validated on `gfx936`; not in CI) | Experimental (RCCL via DTK; all_reduce/DDP measured on 2 cards, not in CI) | Beta (parity suite runs in CI) | Beta (Python dispatch only) | Beta |
 | Kunlunxin (Kunlun P800) | `FLAGOS_ACCELERATOR=kunlunxin` | Native XPU backend over the vendor xdnn operator library, with 256 P800-measured FlagGems routes | Experimental (native device layer and vendor route not yet measured on P800 hardware; not in CI) | Not validated | Not validated | Not available (kunlunxin is not in the CUPTI tracer arm of the selection in `csrc/CMakeLists.txt`, so the build compiles the unavailable tracer) | FlagGems routes measured on the P800 (256 of a 618-op ceiling; ten profiles at 1e-4) | Experimental |
@@ -132,11 +132,9 @@ the id of the CPU op that started after it, which turned out to be this reposito
 defect rather than the vendor's — `popCorrelation` passed a null out-parameter, which
 CANN rejects without unwinding, so the external-correlation stack grew for the life of
 the process (issue #425). With the pop fixed, the launching
-operator owns its device events and the case asserts on this platform. Distributed support
-recommends the FlagCX path (see
-[`docs/architecture/distributed-flagcx.md`](../architecture/distributed-flagcx.md), lines
-204-208); the native HCCL fallback and the `flagos→npu` zero-copy view are architectural
-routing, not on-hardware-verified collectives (same file, lines 67-75).
+operator owns its device events and the case asserts on this platform. Distributed
+collectives use the FlagCX CANN adaptor when available and fall back to host-staged
+gloo. See [the distributed architecture](../architecture/distributed-flagcx.md).
 
 The FlagGems route runs on FlagTree (`0.6.2a1+ascend3.5`, Triton 3.5), and the
 route table is generated FlagGems-first with ACLNN as the fallback for everything
