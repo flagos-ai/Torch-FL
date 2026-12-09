@@ -1524,6 +1524,13 @@ at::Tensor ConstantPadNdKernelPython(const at::Tensor & self, at::IntArrayRef pa
 #endif
 }
 
+static TypedSourceSlot ConvolutionFnSource("aten::convolution", "flag_gems.convolution", "42b174b4f4653ff1481ef845341543f84533a70c90020cafe3f6c6e73c89c520", "{\"abi\": \"42b174b4f4653ff1481ef845341543f84533a70c90020cafe3f6c6e73c89c520\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"int64_t\"}], \"host\": \"flag_gems.convolution\", \"op\": \"aten::convolution\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
+at::Tensor ConvolutionKernelPython(const at::Tensor & input, const at::Tensor & weight, const ::std::optional<at::Tensor> & bias, at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef dilation, bool transposed, at::IntArrayRef output_padding, int64_t groups) {
+  auto result = ConvolutionFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.convolution", {input, weight, bias, stride, padding, dilation, transposed, output_padding, groups}); }, static_cast<const at::Tensor&>(input), static_cast<const at::Tensor&>(weight), static_cast<const ::std::optional<at::Tensor>&>(bias), static_cast<const at::IntArrayRef&>(stride), static_cast<const at::IntArrayRef&>(padding), static_cast<const at::IntArrayRef&>(dilation), static_cast<const bool&>(transposed), static_cast<const at::IntArrayRef&>(output_padding), static_cast<const int64_t&>(groups));
+  UnboxToFlagos(result);
+  return result;
+}
+
 static TypedSourceSlot ConvolutionOverrideableFnSource("aten::convolution_overrideable", "flag_gems.convolution_overrideable", "42b174b4f4653ff1481ef845341543f84533a70c90020cafe3f6c6e73c89c520", "{\"abi\": \"42b174b4f4653ff1481ef845341543f84533a70c90020cafe3f6c6e73c89c520\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"int64_t\"}], \"host\": \"flag_gems.convolution_overrideable\", \"op\": \"aten::convolution_overrideable\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ConvolutionOverrideableKernelPython(const at::Tensor & input, const at::Tensor & weight, const ::std::optional<at::Tensor> & bias, at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef dilation, bool transposed, at::IntArrayRef output_padding, int64_t groups) {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
@@ -5645,6 +5652,7 @@ REGISTER_IMPL_TO_DISPATCHER(ClampMinInplaceFn, clamp_min_inplace_dispatcher, Bac
 REGISTER_IMPL_TO_DISPATCHER(Col2imFn, col2im_dispatcher, Backend::kFlagGems, Col2imKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(ConjPhysicalInplaceFn, conj_physical_inplace_dispatcher, Backend::kFlagGems, ConjPhysicalInplaceKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(ConstantPadNdFn, constant_pad_nd_dispatcher, Backend::kFlagGems, ConstantPadNdKernelPython)
+REGISTER_IMPL_TO_DISPATCHER(ConvolutionFn, convolution_dispatcher, Backend::kFlagGems, ConvolutionKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(ConvolutionOverrideableFn, convolution_overrideable_dispatcher, Backend::kFlagGems, ConvolutionOverrideableKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(ConvolutionOverrideableOutFn, convolution_overrideable_out_dispatcher, Backend::kFlagGems, ConvolutionOverrideableOutKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(CopysignOutFn, copysign_out_dispatcher, Backend::kFlagGems, CopysignOutKernelPython)
