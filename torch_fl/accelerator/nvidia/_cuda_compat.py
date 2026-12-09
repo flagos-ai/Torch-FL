@@ -106,10 +106,15 @@ class _CudaPhiloxGenerator:
     """
 
     def __init__(self, seed):
+        from torch_fl import _C
+
+        self._check_graph_rng = getattr(_C, "_check_cuda_graph_rng", None)
         self._seed = int(seed) & _UINT64_MASK
         self._offset = 0
 
     def get_state(self):
+        if self._check_graph_rng is not None:
+            self._check_graph_rng()
         # 16 bytes of seed+offset, the layout a CUDA generator exposes.
         return torch.tensor(
             [_as_int64_bits(self._seed), _as_int64_bits(self._offset)],
