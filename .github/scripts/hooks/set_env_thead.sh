@@ -16,6 +16,11 @@
 # Python paths in every later step. Initialize the SDK once here and keep
 # later shells on the isolated CI environment.
 export BASH_ENV=/dev/null
+# pip must provision FlagTree into the isolated venv. The runtime's
+# /opt/flagtree is not on the test path once later shells are sanitized,
+# and pip would otherwise treat that copy as already satisfied.
+export PYTHONPATH=""
+export PYTHONNOUSERSITE=1
 
 # PPU (T-Head Jianwu ZW810E) environment bootstrap for CI.
 #
