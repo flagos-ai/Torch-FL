@@ -30,6 +30,40 @@ def graph_device():
 
 
 @pytest.mark.anyplatform
+def test_cuda_graph_benchmarks_actual_replays(graph_device):
+    if graph_device is None or torch.version.cuda is not None:
+        return
+    from triton.testing import do_bench_cudagraph
+
+    from torch_fl.accelerator.nvidia._cuda_compat import _do_bench_native_cudagraph
+
+    assert do_bench_cudagraph is _do_bench_native_cudagraph
+    caller = torch.Stream(device=graph_device)
+    with caller:
+        counter = torch.ones(8, device=graph_device)
+        counter.add_(1)
+        calls = 0
+
+        def increment():
+            nonlocal calls
+            calls += 1
+            counter.add_(1)
+
+        samples = do_bench_cudagraph(
+            increment, rep=0.01, n_retries=3, return_mode="all"
+        )
+        assert torch.flagos.current_stream(graph_device).stream_id == caller.stream_id
+        assert len(samples) == 3
+        assert all(0 < ms < float("inf") for ms in samples)
+        # One warmup plus five estimation calls execute eagerly. Each captured
+        # call executes once per replay while the Python callable runs only once.
+        assert calls > 6
+        torch.testing.assert_close(
+            counter.cpu(), torch.full((8,), 8.0 + 3 * (calls - 6))
+        )
+
+
+@pytest.mark.anyplatform
 def test_cuda_graph_replay_and_allocator_lifetime(graph_device):
     if graph_device is None:
         return
