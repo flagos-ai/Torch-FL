@@ -38,3 +38,20 @@ def test_c_api_stream_selection_matches_python_context(device):
     finally:
         library.SetCurrentStreamForDevice(device, previous_stream)
         torch.flagos.set_device(previous_device)
+
+
+def test_blocking_copy_reads_nondefault_stream_writes():
+    device = torch.flagos.current_device()
+    values = [complex((i + 1) / 7, (18 - i) / 11) for i in range(18)]
+    expected = torch.tensor(values, dtype=torch.complex64).reshape(2, 3, 3)
+    auxiliary = torch.flagos.Stream(device=device)
+
+    with torch.flagos.stream(auxiliary):
+        tensor = torch.tensor(
+            values, dtype=torch.complex64, device=f"flagos:{device}"
+        ).reshape(2, 3, 3)
+        actual = tensor.diagonal(dim1=-2, dim2=-1).cpu()
+
+    torch.testing.assert_close(
+        actual, expected.diagonal(dim1=-2, dim2=-1), rtol=0, atol=0
+    )
