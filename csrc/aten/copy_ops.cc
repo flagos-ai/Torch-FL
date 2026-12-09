@@ -349,10 +349,17 @@ bool TryAsyncContiguousCopy(
   if (impl.getDevice() != src.device()) guard.reset_device(src.device());
   auto stream = ::GetCurrentStreamForDevice(src.device().index());
   if (!stream) return false;
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+  const bool captured =
+      allocator->retain_copy_during_capture(src.device().index(), stream, src.storage(), dst.storage());
+#endif
   TORCH_CHECK(
       ::MemcpyAsync(dst.data_ptr(), src.data_ptr(), nbytes, MemcpyDeviceToDevice,
                     stream) == Success,
       "flagos: asynchronous device-to-device copy failed");
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+  if (captured) return true;
+#endif
   try {
     allocator->record_stream(input, stream);
     allocator->record_stream(output, stream);

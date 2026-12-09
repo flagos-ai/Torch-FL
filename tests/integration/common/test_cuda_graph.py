@@ -143,3 +143,39 @@ def test_cuda_graph_captures_joined_stream_allocations(graph_device):
         graph.replay()
     graph.reset()
     torch.testing.assert_close(output.cpu(), (expected + 1) * 2 + 3)
+
+
+@pytest.mark.anyplatform
+def test_cuda_graph_copy_keeps_buffers_from_another_stream(graph_device):
+    if graph_device is None:
+        return
+    expected = torch.arange(257, dtype=torch.float32)
+    buffers = [expected.to(graph_device)]
+    buffers.append(torch.empty_like(buffers[0]))
+    capture_stream = torch.Stream(device=graph_device)
+    capture_stream.wait_stream(torch.accelerator.current_stream(graph_device))
+    graph = torch.flagos.CUDAGraph()
+    storage_refs = [tensor.untyped_storage()._weak_ref() for tensor in buffers]
+
+    def work():
+        source, staging = buffers
+        staging.copy_(source)
+        return staging.clone()
+
+    try:
+        with capture_stream:
+            work()
+            capture_stream.synchronize()
+            output = graph.capture(work)
+            buffers[0].add_(5)
+        buffers.clear()
+        torch.flagos.empty_cache()
+        assert all(not torch.UntypedStorage._expired(ref) for ref in storage_refs)
+        with capture_stream:
+            graph.replay()
+        graph.reset()
+        torch.testing.assert_close(output.cpu(), expected + 5, rtol=0, atol=0)
+        assert all(torch.UntypedStorage._expired(ref) for ref in storage_refs)
+    finally:
+        for ref in storage_refs:
+            torch.UntypedStorage._free_weak_ref(ref)

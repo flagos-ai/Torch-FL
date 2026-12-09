@@ -542,6 +542,7 @@ void CachingDeviceAllocator::begin_graph_pool(int device, uint64_t capture_id) {
   const auto inserted = state.graph_pools.emplace(capture_id, std::make_unique<GraphPool>());
   TORCH_CHECK(inserted.second, "A CUDA Graph pool already exists for this capture");
   ++state.captures_underway;
+  active_captures_.fetch_add(1, std::memory_order_release);
 }
 
 void CachingDeviceAllocator::end_graph_pool(int device, uint64_t capture_id) {
@@ -551,13 +552,45 @@ void CachingDeviceAllocator::end_graph_pool(int device, uint64_t capture_id) {
   TORCH_INTERNAL_ASSERT(pool.capturing);
   pool.capturing = false;
   --state.captures_underway;
+  active_captures_.fetch_sub(1, std::memory_order_release);
 }
+
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+bool CachingDeviceAllocator::retain_copy_during_capture(
+    int device, Stream_t stream, const c10::Storage& src, const c10::Storage& dst) {
+  if (active_captures_.load(std::memory_order_acquire) == 0) return false;
+  auto& state = get_device_state(device);
+  std::lock_guard<std::recursive_mutex> lock(state.mutex);
+  if (state.captures_underway == 0) return false;
+  const auto capture = cuda_stream_capture_id(stream);
+  if (!capture) return false;
+  const auto graph = state.graph_pools.find(*capture);
+  TORCH_CHECK(graph != state.graph_pools.end() && graph->second->capturing,
+              "CUDA capture must use a Torch-FL graph pool");
+  auto& pool = *graph->second;
+  const auto retain = [&](const c10::Storage& storage) {
+    TORCH_INTERNAL_ASSERT(owns_data_ptr(storage.data_ptr()));
+    const auto* block = static_cast<Block*>(storage.data_ptr().get_context());
+    if (block->stream == stream &&
+        (block->pool == &pool.small_blocks || block->pool == &pool.large_blocks)) {
+      // FIFO reuse on this capture stream is already ordered with the copy.
+      return;
+    }
+    pool.copy_storages.try_emplace(storage.unsafeGetStorageImpl(), storage);
+  };
+  retain(src);
+  retain(dst);
+  return true;
+}
+#endif
 
 void CachingDeviceAllocator::release_graph_pool(int device, uint64_t capture_id) {
   if (shut_down_.load(std::memory_order_relaxed)) {
     return;
   }
   auto& state = get_device_state(device);
+  // Storage deleters can reenter the allocator. Run them after unlocking.
+  std::unique_ptr<GraphPool> released;
   std::lock_guard<std::recursive_mutex> lock(state.mutex);
   const auto graph = state.graph_pools.find(capture_id);
   TORCH_INTERNAL_ASSERT(graph != state.graph_pools.end() && !graph->second->capturing);
@@ -586,6 +619,7 @@ void CachingDeviceAllocator::release_graph_pool(int device, uint64_t capture_id)
   }
   state.small_blocks.blocks.merge(pool.small_blocks.blocks);
   state.large_blocks.blocks.merge(pool.large_blocks.blocks);
+  released = std::move(graph->second);
   state.graph_pools.erase(graph);
 }
 
