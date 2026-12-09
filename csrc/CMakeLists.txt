@@ -636,9 +636,8 @@ if(_flagos_is_cuda)
       native_host/backends/nvidia/random.cu
       native_host/backends/nvidia/reduction.cu
       PROPERTIES COMPILE_OPTIONS "--expt-relaxed-constexpr")
-    # Carry device binaries for Ampere and Hopper. A CUDA minor
-    # compatibility driver can load these without compiling newer-toolkit PTX.
-    set_property(TARGET ${LIBRARY_NAME} APPEND PROPERTY CUDA_ARCHITECTURES 80-real 90-real)
+    include("${CMAKE_SOURCE_DIR}/cmake/nvidia_native_host.cmake")
+    flagos_configure_nvidia_native_host_architectures(${LIBRARY_NAME})
     list(APPEND _torch_fl_link_libs ${CMAKE_DL_LIBS})
     find_path(FLAGOS_NVIDIA_CUDNN_FRONTEND_INCLUDE_DIR cudnn_frontend.h
       HINTS ENV CUDNN_FRONTEND_INCLUDE_DIR PATH_SUFFIXES cudnn_frontend include)
