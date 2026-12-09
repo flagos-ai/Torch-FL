@@ -225,17 +225,11 @@ FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
 FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-enflame/simple}"
 install_flag_gems
 
-# The GCU host's TopsRider toolkit measures 1.9.10, the version the pinned
-# FlagCX wheel is built for. That wheel's _C extension links torch_gcu, so only
-# the FlagOS vendor-Python tree at /flagos -- which carries it -- can load it.
-if [[ "$VENDOR_PYTHON" == /flagos/* ]]; then
-  FLAGCX_VERSION="${TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_gcu}"
-  pip_retry --no-deps --only-binary=:all: --index-url "$FLAGGEMS_INDEX_URL" \
-    "flagcx===$FLAGCX_VERSION"
-  export FLAGCX_TORCH_BACKEND=flagos
-  # torch_fl._C is built after this script provisions the environment.
-  export TORCH_DEVICE_BACKEND_AUTOLOAD=0
-fi
+# The FlagCX wheel pinned for the retired 1.9.10 toolkit is no longer
+# published, and the published 1.9.29 wheel is not validated against this
+# runtime image. Functional CI does not exercise FlagCX collectives, so leave
+# the optional backend out instead of installing an unmeasured wheel.
+echo "::notice::FlagCX is not installed for the Enflame runtime image; collectives are not validated"
 
 # FlagGems' own runtime deps, installed one at a time for the IncompleteRead
 # reason above. numpy is deliberately not listed: the CPU torch wheel does not
