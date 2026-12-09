@@ -35,6 +35,12 @@ y = torch.randn(4, 4, device="flagos")
 y_cpu = y.cpu()  # Move back to CPU
 ```
 
+On NVIDIA Native Host, `copy_(..., non_blocking=True)` can enqueue a
+transfer between a pinned CPU buffer and a FlagOS tensor on the current
+FlagOS stream. Use matching shapes and dtypes and a dense memory layout.
+Wait for the transfer before reading or modifying the host buffer. Submit
+pinned host transfers outside CUDA Graph capture.
+
 ## Selecting a Device
 
 Use `torch.flagos.device()` to set the current device context:

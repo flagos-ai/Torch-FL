@@ -42,6 +42,7 @@
 
 #if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
 #include <native_host/backends/nvidia/cuda_graph.h>
+#include <runtime/host_allocator.h>
 #endif
 
 #include <c10/util/Exception.h>
@@ -624,6 +625,9 @@ void CachingDeviceAllocator::release_graph_pool(int device, uint64_t capture_id)
 }
 
 void CachingDeviceAllocator::empty_cache() {
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+  ReleaseCompletedPinnedCopies();
+#endif
   if (backend_->provides_caching()) {
     backend_->caching_empty_cache();
     return;
@@ -644,6 +648,9 @@ void CachingDeviceAllocator::empty_cache() {
 }
 
 void CachingDeviceAllocator::shutdown() {
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+  ReleaseCompletedPinnedCopies();
+#endif
   std::lock_guard<std::recursive_mutex> lock(device_states_mutex_);
   // A C++ destructor may free the final tensor after Python's exit hooks have
   // run. Once this allocator is down, every later insertion in the block pools
