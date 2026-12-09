@@ -28,6 +28,9 @@ if(_flagos_is_cuda)
   # Runtime target defines do not propagate to these Python bindings. Expose
   # the native registry to the CPU-Torch CUDA shim on this build only.
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_NVIDIA_STREAM=1)
+  if(FLAGOS_NATIVE_HOSTS)
+    target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_NVIDIA_GRAPHS=1)
+  endif()
 endif()
 
 if(FLAGOS_ACCELERATOR STREQUAL "bpu")

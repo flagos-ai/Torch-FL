@@ -144,6 +144,16 @@ FLAGOS_BUILD_FLAGGEMS=1 FLAGOS_BUILD_FLAGGEMS_CPP=0 \
 FLAGOS_BUILD_TILEOPS=0 python setup.py bdist_wheel
 ```
 
+For a local NVIDIA Native Host build targeting specific CUDA architectures,
+set `FLAGOS_NVIDIA_CUDA_ARCHITECTURES` to a CMake architecture list such as
+`90-real` or `80-real;90-real`. Direct CMake builds can pass
+`-DFLAGOS_NVIDIA_CUDA_ARCHITECTURES=90-real`, which takes precedence over the
+environment variable. By default, the target adds Ampere and Hopper device
+binaries to the toolchain's architecture list.
+
+Use [CUDA Graphs on NVIDIA Native Host](docs/getting-started/quickstart.md#cuda-graphs-on-nvidia-native-host)
+to capture and replay deterministic inference with CPU-only PyTorch.
+
 This opt-in build uses Cython 3.2.4 and a CUDA toolkit. The generated hosts and
 the common launcher are installed with the wheel and activated on import.
 Eager inference uses the generated operator hosts under `torch.no_grad()`.

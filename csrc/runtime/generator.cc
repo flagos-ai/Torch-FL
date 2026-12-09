@@ -8,6 +8,10 @@
 
 #include "generator.h"
 
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#include <native_host/backends/nvidia/cuda_graph.h>
+#endif
+
 #include <mutex>
 
 // Default, global generators, one per device.
@@ -38,6 +42,9 @@ const at::Generator& GetDefaultGenerator(c10::DeviceIndex device_index) {
 uint64_t ReserveSeed(
     const std::optional<at::Generator>& generator,
     c10::DeviceIndex device_index) {
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+  check_cuda_graph_rng();
+#endif
   at::Generator gen = generator.has_value() && generator->defined()
       ? *generator
       : GetDefaultGenerator(device_index);

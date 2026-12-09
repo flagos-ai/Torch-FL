@@ -1,0 +1,51 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""CUDA Graph capture through the NVIDIA Native Host runtime."""
+
+from .. import _C
+
+
+class CUDAGraph:
+    """Capture deterministic operations on the current non-default FlagOS stream.
+
+    Replay enqueues the recorded work on the current stream of the capture
+    device. Keep the input tensors live at their original addresses and order
+    producers and consumers on other streams with events or stream waits.
+    Capture-time allocations are owned by a private allocator pool.
+    """
+
+    def __init__(self):
+        if not hasattr(_C, "_capture_cuda_graph"):
+            raise NotImplementedError("CUDA Graphs require NVIDIA Native Host")
+        self._executable = None
+
+    def capture(self, operation):
+        """Record a callable once and return its outputs for use after replay."""
+        if self._executable is not None:
+            raise RuntimeError("Reset the CUDA Graph before capturing again")
+        self._executable, result = _C._capture_cuda_graph(operation)
+        return result
+
+    def replay(self):
+        """Enqueue the graph without synchronizing the host."""
+        if self._executable is None:
+            raise RuntimeError("Capture a CUDA Graph before replay")
+        _C._replay_cuda_graph(self._executable)
+
+    def reset(self):
+        """Wait for queued replays and release the executable and its pool."""
+        if self._executable is not None:
+            _C._reset_cuda_graph(self._executable)
+            self._executable = None

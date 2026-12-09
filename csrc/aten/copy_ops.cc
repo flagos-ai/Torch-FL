@@ -31,6 +31,11 @@
 #define FLAGOS_ASYNC_CONTIGUOUS_COPY 1
 #include "runtime/allocator/caching_device_allocator.h"
 #endif
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#include <ATen/detail/PrivateUse1HooksInterface.h>
+#include "native_host/backends/nvidia/cuda_graph.h"
+#include "runtime/host_allocator.h"
+#endif
 // ascend_copy.h and gcu_copy.h are included unconditionally: the #else
 // branches below cover TsingMicro, GCU and MUSA-without-mudnn as well as
 // Ascend, and these headers supply inline no-op fallbacks for every platform
@@ -331,6 +336,24 @@ at::Tensor TryGemsStridedCat(const at::ITensorListRef& tensors, int64_t dim) {
 
 namespace {
 
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+bool TryAsyncPinnedCopy(
+    const at::Tensor& dst, const at::Tensor& src, size_t bytes, MemcpyKind direction) {
+  const auto& host = direction == MemcpyDeviceToHost ? dst : src;
+  if (!at::detail::getPrivateUse1Hooks().isPinnedPtr(host.data_ptr())) return false;
+  const auto device = (direction == MemcpyDeviceToHost ? src : dst).device();
+  c10::impl::VirtualGuardImpl impl(c10::kPrivateUse1);
+  c10::OptionalDeviceGuard guard;
+  if (impl.getDevice() != device) guard.reset_device(device);
+  const auto stream = impl.getStream(device);
+  auto raw = reinterpret_cast<Stream_t>(static_cast<uintptr_t>(stream.id()));
+  TORCH_CHECK(!c10::flagos::cuda_stream_capture_id(raw),
+              "flagos: pinned host copies require a stream outside CUDA Graph capture");
+  c10::flagos::CopyPinnedAsync(dst, src, bytes, direction, stream);
+  return true;
+}
+#endif
+
 #if defined(FLAGOS_ASYNC_CONTIGUOUS_COPY)
 bool TryAsyncContiguousCopy(
     const at::Tensor& dst, const at::Tensor& src, size_t nbytes) {
@@ -349,10 +372,17 @@ bool TryAsyncContiguousCopy(
   if (impl.getDevice() != src.device()) guard.reset_device(src.device());
   auto stream = ::GetCurrentStreamForDevice(src.device().index());
   if (!stream) return false;
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+  const bool captured =
+      allocator->retain_copy_during_capture(src.device().index(), stream, src.storage(), dst.storage());
+#endif
   TORCH_CHECK(
       ::MemcpyAsync(dst.data_ptr(), src.data_ptr(), nbytes, MemcpyDeviceToDevice,
                     stream) == Success,
       "flagos: asynchronous device-to-device copy failed");
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+  if (captured) return true;
+#endif
   try {
     allocator->record_stream(input, stream);
     allocator->record_stream(output, stream);
@@ -902,6 +932,11 @@ at::Tensor _copy_from(
         packed.sizes(), packed.strides(), packed.options().device(at::kCPU));
     const size_t nbytes = packed.numel() * packed.element_size();
     if (nbytes > 0) {
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+      if (non_blocking && direct && TryAsyncPinnedCopy(dst, packed, nbytes, MemcpyDeviceToHost)) {
+        return dst;
+      }
+#endif
       BlockingMemcpy(
           host.data_ptr(), packed.data_ptr(), nbytes, MemcpyDeviceToHost, packed);
     }
@@ -910,6 +945,17 @@ at::Tensor _copy_from(
     }
     return dst;
   }
+
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+  if (non_blocking && self.is_cpu() && dst.is_privateuseone() &&
+      self.numel() > 0 && self.sizes().equals(dst.sizes()) &&
+      self.scalar_type() == dst.scalar_type() &&
+      self.is_non_overlapping_and_dense() && self.strides().equals(dst.strides()) &&
+      !dst.is_conj() && !dst.is_neg() &&
+      TryAsyncPinnedCopy(dst, self, self.numel() * self.element_size(), MemcpyHostToDevice)) {
+    return dst;
+  }
+#endif
 
   // Cross-device copies: ensure contiguous src, then memcpy.
   // For non-contiguous dst, copy into a contiguous temp on dst's device,

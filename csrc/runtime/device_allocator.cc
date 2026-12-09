@@ -6,6 +6,9 @@
 
 #include "device_allocator.h"
 #include "allocator/caching_device_allocator.h"
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#include "host_allocator.h"
+#endif
 
 #include <c10/core/CachingDeviceAllocator.h>
 #include <torch/version.h>
@@ -34,6 +37,9 @@ static at::Allocator* get_device_allocator() {
 // so we use a wrapper struct that delegates.
 struct AllocatorProxy final : c10::DeviceAllocator {
   at::DataPtr allocate(size_t nbytes) override {
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+    ReleaseCompletedPinnedCopies();
+#endif
     auto result = get_device_allocator()->allocate(nbytes);
     initialized_.store(true, std::memory_order_relaxed);
     return result;
