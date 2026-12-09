@@ -16,6 +16,11 @@ from native_host_test_utils import torch_fl_source
 
 @pytest.fixture
 def shim(monkeypatch):
+    # The shim reads torch_fl._C lazily for CUDA Graph guards. Load it against
+    # a stub package so the CPU-only Codegen job needs no compiled extension.
+    torch_fl = ModuleType("torch_fl")
+    torch_fl._C = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "torch_fl", torch_fl)
     path = torch_fl_source("accelerator/nvidia/_cuda_compat.py")
     spec = importlib.util.spec_from_file_location("_nvidia_cuda_shim_test", path)
     module = importlib.util.module_from_spec(spec)
