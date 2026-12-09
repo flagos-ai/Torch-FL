@@ -20,6 +20,7 @@ import pytest
 import torch
 
 import torch_fl  # noqa: F401 -- importing claims the flagos device
+from torch_fl._platform import build_info
 from torch_fl.compat import cuda
 
 DEVICE = "flagos:0"
@@ -36,6 +37,36 @@ def test_host_to_device_round_trip():
     device = cpu.to(DEVICE)
     assert device.device.type == "flagos"
     torch.testing.assert_close(device.cpu(), cpu)
+
+
+@pytest.mark.anyplatform
+def test_non_blocking_pinned_round_trip_keeps_copy_buffers():
+    wheel = build_info()
+    if wheel.platform != "cuda" or not wheel.native_hosts:
+        return
+    expected = torch.arange(257, dtype=torch.int64)
+    host_src = torch.empty_like(expected, pin_memory=True).copy_(expected)
+    host_dst = torch.empty_like(expected, pin_memory=True)
+    device = torch.empty_like(expected, device=DEVICE)
+    side = torch.Stream(device=device.device)
+    side.wait_stream(torch.accelerator.current_stream(device.device))
+    refs = [tensor.untyped_storage()._weak_ref() for tensor in (host_src, device)]
+
+    try:
+        with side:
+            device.copy_(host_src, non_blocking=True)
+            del host_src
+            assert not torch.UntypedStorage._expired(refs[0])
+            host_dst.copy_(device, non_blocking=True)
+            del device
+            assert not torch.UntypedStorage._expired(refs[1])
+        side.synchronize()
+        torch.testing.assert_close(host_dst, expected, rtol=0, atol=0)
+        torch.flagos.empty_cache()
+        assert all(torch.UntypedStorage._expired(ref) for ref in refs)
+    finally:
+        for ref in refs:
+            torch.UntypedStorage._free_weak_ref(ref)
 
 
 @pytest.mark.anyplatform
