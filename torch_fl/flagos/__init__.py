@@ -23,6 +23,7 @@ from .._platform import build_info, detect_platform
 from ..compat import triton as _triton_compat
 
 from . import _streams
+from ._acl_graph import ACLGraph
 from ._cuda_graph import CUDAGraph
 from . import meta  # noqa: F401
 
@@ -856,6 +857,7 @@ __all__ = [
     "Stream",
     "Event",
     "CUDAGraph",
+    "ACLGraph",
     "current_stream",
     "stream",
     "default_generators",

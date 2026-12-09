@@ -21,6 +21,10 @@
 #include <c10/core/DeviceGuard.h>
 #include <flagos.h>
 
+#if defined(USE_ASCEND)
+#include <runtime/allocator/acl_graph_allocations.h>
+#endif
+
 #include <atomic>
 #include <cstdint>
 #include <optional>
@@ -444,6 +448,10 @@ class BlockingCopyGuard {
   // for a D2H or D2D copy (the buffer being read), the destination for an H2D
   // one. It must outlive the guard, which is to say the whole copy.
   explicit BlockingCopyGuard(const at::Tensor& on_device) {
+#if defined(USE_ASCEND)
+    TORCH_CHECK(!c10::flagos::AscendGraphAllocations::capturing(),
+                "Blocking copies are unavailable during ACLGraph capture");
+#endif
     const auto device = on_device.device();
     if (device.is_privateuseone() && device.has_index()) {
       int current = -1;
