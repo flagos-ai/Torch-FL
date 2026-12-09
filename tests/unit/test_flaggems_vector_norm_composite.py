@@ -176,7 +176,7 @@ def test_nvidia_layer_norm_backward_preserves_rank_and_output_mask(
     monkeypatch, shape, input_grad
 ):
     import sys
-    from types import ModuleType
+    from types import ModuleType, SimpleNamespace
 
     from torch_fl.compat.flaggems import runtime
 
@@ -196,6 +196,9 @@ def test_nvidia_layer_norm_backward_preserves_rank_and_output_mask(
     for module in (gems, provider_ops, layernorm):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(runtime, "routes_to_flaggems", lambda: True)
+    # Simulate a non-native-host NVIDIA build; a Native Host wheel skips this
+    # patch on purpose, and this test runs on every lane's per-file group.
+    monkeypatch.setattr(ops, "build_info", lambda: SimpleNamespace(native_hosts=False))
     ops.patch_layer_norm_backward("nvidia")
     assert gems.layer_norm_backward is layernorm.layer_norm_backward
 
