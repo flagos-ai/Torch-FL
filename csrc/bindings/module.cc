@@ -69,6 +69,10 @@
 #include <native_host/backends/nvidia/cuda_graph.h>
 #endif
 
+#ifdef FLAGOS_NATIVE_ASCEND_GRAPHS
+#include <aten/backends/ascend/acl_graph.h>
+#endif
+
 #include <aten/route.h>
 #include <aten/cuda_tensor_view.h>
 
@@ -207,6 +211,8 @@ static PyObject* _reserveRngSeed(PyObject* self, PyObject* args) {
   if (allow_cpu_generator && generator && generator->device().is_cpu()) {
 #ifdef FLAGOS_NATIVE_NVIDIA_GRAPHS
     c10::flagos::check_cuda_graph_rng();
+#elif defined(FLAGOS_NATIVE_ASCEND_GRAPHS)
+    c10::flagos::check_ascend_graph_rng();
 #endif
     std::lock_guard<std::mutex> lock(generator->mutex());
     return PyLong_FromUnsignedLongLong(generator->get<at::CPUGeneratorImpl>()->random64());
@@ -689,6 +695,62 @@ PyObject* _check_cuda_graph_rng(PyObject*, PyObject*) {
 }
 #endif
 
+#ifdef FLAGOS_NATIVE_ASCEND_GRAPHS
+namespace {
+constexpr auto kAscendGraphCapsule = "torch_fl.NativeAscendGraph";
+
+c10::flagos::NativeAscendGraph* getAscendGraph(PyObject* capsule) {
+  return static_cast<c10::flagos::NativeAscendGraph*>(
+      PyCapsule_GetPointer(capsule, kAscendGraphCapsule));
+}
+
+void destroyAscendGraph(PyObject* capsule) {
+  delete getAscendGraph(capsule);
+}
+}  // namespace
+
+PyObject* _capture_acl_graph(PyObject*, PyObject* operation) {
+  HANDLE_TH_ERRORS
+  TORCH_CHECK(PyCallable_Check(operation), "ACLGraph capture expects a callable");
+  auto graph = std::make_unique<c10::flagos::NativeAscendGraph>();
+  THPObjectPtr result(PyObject_CallNoArgs(operation));
+  if (!result) {
+    return nullptr;
+  }
+  graph->end_capture();
+  PyObject* capsule = PyCapsule_New(graph.get(), kAscendGraphCapsule, destroyAscendGraph);
+  if (capsule == nullptr) {
+    return nullptr;
+  }
+  graph.release();
+  return Py_BuildValue("NN", capsule, result.release());
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _replay_acl_graph(PyObject*, PyObject* capsule) {
+  HANDLE_TH_ERRORS
+  auto* graph = getAscendGraph(capsule);
+  if (!graph) {
+    return nullptr;
+  }
+  graph->replay();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _reset_acl_graph(PyObject*, PyObject* capsule) {
+  HANDLE_TH_ERRORS
+  auto* graph = getAscendGraph(capsule);
+  if (!graph) {
+    return nullptr;
+  }
+  graph->reset();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+#endif
+
 // --- Caching Allocator APIs ---
 
 PyObject* _empty_cache(PyObject* self, PyObject* noargs) {
@@ -867,6 +929,11 @@ static PyMethodDef methods[] = {
     {"_replay_cuda_graph", _replay_cuda_graph, METH_O, nullptr},
     {"_reset_cuda_graph", _reset_cuda_graph, METH_O, nullptr},
     {"_check_cuda_graph_rng", _check_cuda_graph_rng, METH_NOARGS, nullptr},
+#endif
+#ifdef FLAGOS_NATIVE_ASCEND_GRAPHS
+    {"_capture_acl_graph", _capture_acl_graph, METH_O, nullptr},
+    {"_replay_acl_graph", _replay_acl_graph, METH_O, nullptr},
+    {"_reset_acl_graph", _reset_acl_graph, METH_O, nullptr},
 #endif
     {"_empty_cache", _empty_cache, METH_NOARGS, nullptr},
     {"_shutdown_allocator", _shutdown_allocator, METH_NOARGS, nullptr},

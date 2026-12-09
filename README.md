@@ -133,6 +133,8 @@ Operator routing (FlagGems, vendor kernels, or CPU fallback) is determined by pl
 
 For device queries, synchronization, and multi-device usage patterns, see the [Quick Start Guide](docs/getting-started/quickstart.md).
 
+Ascend inference can record and replay deterministic forwards with [ACLGraph](docs/getting-started/quickstart.md#aclgraph-on-ascend).
+
 ### Experimental native FlagGems hosts
 
 To compile source-derived hosts into a NVIDIA CPU-Torch wheel, build with the

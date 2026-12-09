@@ -474,6 +474,10 @@ if(_flagos_is_dcu)
   endif()
 endif()
 
+if(_flagos_is_ascend)
+  target_sources(${LIBRARY_NAME} PRIVATE aten/backends/ascend/acl_graph.cc)
+endif()
+
 # Build stream_api as a standalone shared lib so liboperators.so can resolve it at runtime
 if(FLAGOS_BUILD_FLAGGEMS_CPP AND _flagos_is_ascend)
   add_library(stream_api SHARED "${CMAKE_CURRENT_SOURCE_DIR}/runtime/accelerator/ascend/stream_api.cc")
