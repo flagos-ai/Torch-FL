@@ -17,18 +17,15 @@ ProcessGroupFlagOS — a transparent ProcessGroup backend for flagos (PrivateUse
 
 Architecture
 ------------
-flagos tensors share physical GPU memory with CUDA tensors. This ProcessGroup
-wraps an underlying comm backend (FlagCX if available, otherwise NCCL/HCCL)
-and converts privateuseone tensors to the backend's expected device view inside
-each collective virtual method. The Work objects returned are from the inner
+This ProcessGroup wraps an underlying communication backend and converts
+privateuseone tensors to the backend's expected device view when needed. The Work objects returned are from the inner
 backend, so callers (including the DDP Reducer) get properly typed futures.
 
 Vendor selection is table-driven by GEMS_VENDOR (see ``_VENDOR_PROFILES``).
-For every vendor the inner-backend priority is FlagCX first, then the vendor's
-native backend (NCCL for CUDA-ABI vendors, HCCL for Ascend, MCCL for MUSA), and
-finally a host-staged gloo backend, which needs no vendor library at all but pays
-a device->host->device copy per collective (``_try_build_staged_gloo``). Set
-``FLAGOS_DIST_STAGED_GLOO=0`` to decline that last tier and fail loudly instead.
+The general order is FlagCX, a vendor-native backend where available, and
+host-staged gloo. Ascend uses FlagCX with its CANN adaptor or host-staged
+gloo. Host staging copies each operand through host memory. Set
+``FLAGOS_DIST_STAGED_GLOO=0`` to disable that fallback.
 
 Gloo requests
     ``"flagos"`` has to be asked for by name, and not every caller does.
@@ -144,12 +141,8 @@ _VENDOR_PROFILES = {
     # -> (2, 22, 3)); measured working for all_reduce / broadcast / all_gather /
     # all_gather_into_tensor / reduce_scatter_tensor and DDP on 2 cards.
     "hygon": _VendorProfile("cuda", "_flagos_to_cuda_view", "_try_build_nccl"),
-    # Ascend: flagos is NOT a cuda alias; native fallback is HCCL. No flagos->npu
-    # view exists, so the HCCL fallback stays unreachable, but FlagCX's cann
-    # adaptor takes flagos tensors as-is (it only needs data_ptr(), and flagos
-    # memory here is plain aclrtMalloc device memory) -- measured working for
-    # allreduce/broadcast/all_gather/reduce_scatter/barrier on 2x910.
-    "ascend": _VendorProfile("cann", None, "_try_build_hccl", flagcx_native=True),
+    # The FlagCX CANN adaptor accepts flagos storage directly.
+    "ascend": _VendorProfile("cann", None, None, flagcx_native=True),
     # Enflame GCU: the torch-fl-compatible FlagCX build registers for device
     # "flagos" and consumes privateuseone tensors directly. There is no native
     # fallback: ECCL is reached only through FlagCX, with no separate
@@ -521,7 +514,7 @@ def _warn_staged_gloo() -> None:
         return
     _STAGED_GLOO_WARNED = True
     warnings.warn(
-        "[ProcessGroupFlagOS] no vendor communicator (FlagCX/NCCL/HCCL/MCCL) is "
+        "[ProcessGroupFlagOS] no vendor communicator is "
         "available; falling back to host-staged gloo. Collectives still run, but "
         "every flagos operand is copied device->host->device. Set "
         "FLAGOS_DIST_STAGED_GLOO=0 to make this an error instead."
@@ -703,7 +696,7 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         if independent_nvidia:
             raise RuntimeError("Multi-rank NVIDIA Native Host groups require FlagCX")
 
-        # --- Native vendor backend fallback (NCCL / HCCL) ---
+        # --- Native vendor backend fallback ---
         if prof.native is not None:
             native_fn = getattr(self, prof.native)
             if native_fn(store, rank, world_size, timeout):
@@ -836,27 +829,6 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
             return None
         return ext
 
-    def _try_build_hccl(self, store, rank, world_size, timeout) -> bool:
-        """Build a ProcessGroupHCCL via torch_npu (Ascend native fallback).
-
-        Returns True and sets self._inner on success, False if torch_npu / HCCL
-        is unavailable. Note: the flagos->npu view is not implemented, so
-        _resolve_view will still reject this path until that helper lands; the
-        FlagCX(cann) path is the supported route on Ascend.
-        """
-        try:
-            import torch_npu.distributed  # noqa: F401
-        except ImportError:
-            warnings.warn("[ProcessGroupFlagOS] torch_npu not found; cannot use HCCL.")
-            return False
-        hccl_cls = getattr(torch.distributed, "ProcessGroupHCCL", None) or getattr(
-            torch_npu.distributed, "ProcessGroupHCCL", None
-        )
-        if hccl_cls is None:
-            return False
-        self._inner = hccl_cls(store, rank, world_size)
-        return True
-
     def _try_build_mccl(self, store, rank, world_size, timeout) -> bool:
         """Build a ProcessGroupMCCL via torch_musa (MUSA native fallback).
 
@@ -882,7 +854,7 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
 
         Returns True and sets ``self._inner`` on success, False if flagcx is
         unavailable. Any hard failure is surfaced as a
-        warning and treated as unavailable so we fall through to NCCL/HCCL.
+        warning and treated as unavailable so we can try the next backend.
 
         Two creator signatures exist upstream. FlagCX only compiles the
         extended_api form for the NVIDIA and MetaX adaptors (see the
@@ -947,7 +919,7 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         except Exception as e:
             warnings.warn(
                 f"[ProcessGroupFlagOS] FlagCX init failed ({e}); "
-                f"falling back to vendor-native backend."
+                f"trying the next backend."
             )
             return False
 
@@ -961,7 +933,7 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
             warnings.warn(
                 f"[ProcessGroupFlagOS] FlagCX init failed for both the "
                 f"extended_api and plain createFlagcxBackend signatures "
-                f"({e}); falling back to vendor-native backend."
+                f"({e}); trying the next backend."
             )
             return False
 

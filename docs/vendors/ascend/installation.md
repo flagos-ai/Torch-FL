@@ -351,9 +351,13 @@ The Ascend CI runner image does not carry the Triton toolchain, so
 validated only by hand on hardware that has it installed. The results
 quoted above are point measurements, not a continuously enforced gate.
 
-### Distributed support is architectural only
+### Distributed collectives
 
-Distributed collectives route through FlagCX (recommended) or an HCCL fallback. The routing architecture is in place (see [`docs/architecture/distributed-flagcx.md`](../../architecture/distributed-flagcx.md) lines 204-208), but collective-level CI tests on Ascend hardware do not yet exist. The HCCL fallback and the `flagos→npu` zero-copy view are routing logic, not on-hardware-verified collectives (same document, lines 67-75).
+Torch-FL uses the FlagCX CANN adaptor for Ascend collectives. Use a FlagCX
+build configured with `FLAGCX_TORCH_BACKEND=flagos`. If the adaptor is
+unavailable, host-staged gloo copies operands through CPU memory. Set
+`FLAGOS_DIST_STAGED_GLOO=0` to require FlagCX. See
+[the distributed architecture](../../architecture/distributed-flagcx.md).
 
 ## Reference Documentation
 
