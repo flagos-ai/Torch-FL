@@ -21,8 +21,15 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Check for a matching Ascend CPU compiler cohort
+        id: compiler-cohort
+        run: |
+          if bash .github/scripts/prepare_ascend_native_host_cache.sh --check-cohort; then
+            echo 'supported=true' >> "$GITHUB_OUTPUT"
+          fi
       - name: Find a previous Ascend CPU compiler cache
         id: previous-cache
+        if: steps.compiler-cohort.outputs.supported == 'true'
         continue-on-error: true
         timeout-minutes: 1
         env:
@@ -39,8 +46,10 @@ jobs:
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/ascend-native-host/previous
       - name: Compile the pinned Ascend CPython hosts
+        if: steps.compiler-cohort.outputs.supported == 'true'
         run: bash .github/scripts/prepare_ascend_native_host_cache.sh
       - name: Publish the verified Ascend CPU compiler snapshot
+        if: steps.compiler-cohort.outputs.supported == 'true'
         uses: actions/upload-artifact@v4
         timeout-minutes: 2
         with:

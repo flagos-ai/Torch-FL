@@ -12,6 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# The runtime image's Bash startup script would repopulate its vendor
+# Python paths in every later step. Initialize the SDK once here and keep
+# later shells on the isolated CI environment.
+export BASH_ENV=/dev/null
+
 # Kunlun P800 XPU environment for the common build/integration workflow.
 #
 # Kunlunxin is a native PrivateUse1 backend built over the vendor XPU SDK: the
@@ -313,7 +318,7 @@ if [[ -n "${GITHUB_PATH:-}" ]]; then
   printf '%s\n' "$VENV_ROOT/bin" >> "$GITHUB_PATH"
 fi
 if [[ -n "${GITHUB_ENV:-}" ]]; then
-  export_ci_env PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR FLAGOS_BUILD_VENDOR FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_FLAGGEMS FLAGOS_DISABLE_CUDA_ASSETS XPU_ROOT XCUDART_ROOT XDNN_ROOT CPATH LIBRARY_PATH LD_LIBRARY_PATH
+  export_ci_env BASH_ENV PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR FLAGOS_BUILD_VENDOR FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_FLAGGEMS FLAGOS_DISABLE_CUDA_ASSETS XPU_ROOT XCUDART_ROOT XDNN_ROOT CPATH LIBRARY_PATH LD_LIBRARY_PATH
 fi
 
 cd "$REPO_ROOT"

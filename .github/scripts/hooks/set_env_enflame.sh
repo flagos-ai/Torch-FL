@@ -12,6 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# The runtime image's Bash startup script would repopulate its vendor
+# Python paths in every later step. Initialize the SDK once here and keep
+# later shells on the isolated CI environment.
+export BASH_ENV=/dev/null
+
 # Enflame GCU environment for the common build/integration workflow.
 #
 # GCU uses the TopsRider runtime directly. The vendor torch-gcu package that
@@ -40,8 +45,9 @@ discover_tops_root() {
 
   for candidate in "${candidates[@]}"; do
     [[ -z "$candidate" ]] && continue
-    if [[ -f "$candidate/lib/libtopsrt.so" &&
-          -f "$candidate/include/gcu/topsaten/topsaten.h" ]]; then
+    # TOPS ATen headers may live in /usr/include/gcu independently of the
+    # runtime prefix. Existing CMake discovery validates those headers.
+    if [[ -f "$candidate/lib/libtopsrt.so" ]]; then
       printf '%s' "$candidate"
       return 0
     fi
@@ -51,16 +57,14 @@ discover_tops_root() {
     -print -quit 2>/dev/null || true)"
   if [[ -n "$found" ]]; then
     candidate="$(dirname "$(dirname "$found")")"
-    if [[ -f "$candidate/include/gcu/topsaten/topsaten.h" ]]; then
-      printf '%s' "$candidate"
-      return 0
-    fi
+    printf '%s' "$candidate"
+    return 0
   fi
   return 1
 }
 
 if ! TOPS_HOME="$(discover_tops_root)"; then
-  echo "::error::TopsRider SDK not found; expected lib/libtopsrt.so and include/gcu/topsaten/topsaten.h" >&2
+  echo "::error::TopsRider SDK not found; expected lib/libtopsrt.so under the runtime prefix" >&2
   exit 1
 fi
 export TOPS_HOME
@@ -268,7 +272,7 @@ if [[ -n "${GITHUB_PATH:-}" ]]; then
   printf '%s\n' "$VENV_ROOT/bin" >> "$GITHUB_PATH"
 fi
 if [[ -n "${GITHUB_ENV:-}" ]]; then
-  export_ci_env PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR FLAGOS_BUILD_VENDOR FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_FLAGGEMS FLAGOS_DISABLE_CUDA_ASSETS TOPS_HOME TOPSATEN_LIB CPATH LIBRARY_PATH LD_LIBRARY_PATH
+  export_ci_env BASH_ENV PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR FLAGOS_BUILD_VENDOR FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_FLAGGEMS FLAGOS_DISABLE_CUDA_ASSETS TOPS_HOME TOPSATEN_LIB CPATH LIBRARY_PATH LD_LIBRARY_PATH
   if [[ -n "${FLAGCX_TORCH_BACKEND:-}" ]]; then
     printf 'FLAGCX_TORCH_BACKEND=%s\n' "$FLAGCX_TORCH_BACKEND" >> "$GITHUB_ENV"
   fi

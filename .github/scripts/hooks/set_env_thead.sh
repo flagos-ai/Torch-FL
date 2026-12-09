@@ -12,6 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# The runtime image's Bash startup script would repopulate its vendor
+# Python paths in every later step. Initialize the SDK once here and keep
+# later shells on the isolated CI environment.
+export BASH_ENV=/dev/null
+
 # PPU (T-Head Jianwu ZW810E) environment bootstrap for CI.
 #
 # Build against the official CPU torch core and use the PPU SDK runtime.
@@ -343,7 +348,10 @@ export FLAGOS_ACCELERATOR=ppu
 export CUDA_HOME="$PPU_SDK/CUDA_SDK"
 export CUDA_PATH="$CUDA_HOME"
 export PPU_SDK="$PPU_SDK"
-export FLAGOS_VENDOR_TORCH_LIB="$VENDOR_TORCH_LIB"
+# The 2.3.0 runtime ships a newer vendor Torch than the measured precision
+# cohort selected by setup.py. Keep the default native-host build on the
+# CPU frontend and leave vendor precision to a separately measured cohort.
+export FLAGOS_VENDOR_TORCH_LIB=""
 # FLAGOS_WHEEL_LOCAL is not set here: the wheel's local segment is the vendor
 # name, taken from the wheel_local column of cmake/flagos_platforms.json
 # ("thead", the Nexus lane PPU publishes to). Setting it here would make the
@@ -402,5 +410,5 @@ fi
 if [[ -n "${GITHUB_ENV:-}" ]]; then
 
   : "${FLAGOS_BACKEND_CONFIG:=}"
-  export_ci_env PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR FLAGOS_BACKEND_CONFIG CUDA_HOME CUDA_PATH PPU_SDK FLAGOS_VENDOR_TORCH_LIB FLAGOS_SKIP_CUDA_ASSETS FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_FLAGGEMS_CPP FLAGCX_PATH CMAKE_PREFIX_PATH CPATH LIBRARY_PATH LD_LIBRARY_PATH
+  export_ci_env BASH_ENV PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR FLAGOS_BACKEND_CONFIG CUDA_HOME CUDA_PATH PPU_SDK FLAGOS_VENDOR_TORCH_LIB FLAGOS_SKIP_CUDA_ASSETS FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_FLAGGEMS_CPP FLAGCX_PATH CMAKE_PREFIX_PATH CPATH LIBRARY_PATH LD_LIBRARY_PATH
 fi
