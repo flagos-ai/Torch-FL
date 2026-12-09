@@ -4,6 +4,7 @@
 
 #include <c10/core/Allocator.h>
 #include <c10/core/Device.h>
+#include <c10/core/Storage.h>
 
 #include <macros.h>
 
@@ -77,11 +78,14 @@ class FLAGOS_EXPORT CachingDeviceAllocator final : public at::Allocator {
   void begin_graph_pool(int device, uint64_t capture_id);
   void end_graph_pool(int device, uint64_t capture_id);
   void release_graph_pool(int device, uint64_t capture_id);
+  bool retain_copy_during_capture(
+      int device, Stream_t stream, const c10::Storage& src, const c10::Storage& dst);
 
  private:
   struct GraphPool {
     BlockPool large_blocks{false};
     BlockPool small_blocks{true};
+    std::unordered_map<const c10::StorageImpl*, c10::Storage> copy_storages;
     bool capturing{true};
   };
 
@@ -143,6 +147,7 @@ class FLAGOS_EXPORT CachingDeviceAllocator final : public at::Allocator {
   std::unique_ptr<DeviceMemoryInterface> backend_;
   std::vector<std::unique_ptr<DeviceState>> device_states_;
   std::recursive_mutex device_states_mutex_;
+  std::atomic<size_t> active_captures_{0};
   std::atomic<bool> shut_down_{false};
 
   // Global pointer to the singleton, used by the static deleter.
