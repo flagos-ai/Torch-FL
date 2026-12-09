@@ -11,6 +11,7 @@
 #include "block.h"
 #include "device_memory_interface.h"
 
+#include <cstdint>
 #include <deque>
 #include <atomic>
 #include <memory>
@@ -72,7 +73,18 @@ class FLAGOS_EXPORT CachingDeviceAllocator final : public at::Allocator {
   // Whether caching is enabled (controlled by env var).
   static bool is_enabled();
 
+  // NVIDIA captures use private pools until their executable graph is released.
+  void begin_graph_pool(int device, uint64_t capture_id);
+  void end_graph_pool(int device, uint64_t capture_id);
+  void release_graph_pool(int device, uint64_t capture_id);
+
  private:
+  struct GraphPool {
+    BlockPool large_blocks{false};
+    BlockPool small_blocks{true};
+    bool capturing{true};
+  };
+
   // Per-device allocator state, each with its own lock.
   struct DeviceState {
     std::recursive_mutex mutex;
@@ -82,6 +94,8 @@ class FLAGOS_EXPORT CachingDeviceAllocator final : public at::Allocator {
     // Events waiting to be processed: (event, block)
     std::deque<std::pair<Event_t, Block*>> outstanding_events;
     AllocatorStats stats;
+    std::unordered_map<uint64_t, std::unique_ptr<GraphPool>> graph_pools;
+    size_t captures_underway{0};
 
     DeviceState() = default;
   };
@@ -100,7 +114,9 @@ class FLAGOS_EXPORT CachingDeviceAllocator final : public at::Allocator {
       int device);
 
   // Allocate a new segment from the device and create a block.
-  bool alloc_from_device(size_t size, Stream_t stream, int device, Block** out);
+  bool alloc_from_device(
+      size_t size, Stream_t stream, int device, DeviceState& state,
+      BlockPool& pool, Block** out);
 
   // Try to split a block if it's significantly larger than needed.
   void try_split_block(Block* block, size_t size);

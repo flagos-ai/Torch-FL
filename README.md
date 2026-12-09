@@ -151,6 +151,9 @@ set `FLAGOS_NVIDIA_CUDA_ARCHITECTURES` to a CMake architecture list such as
 environment variable. By default, the target adds Ampere and Hopper device
 binaries to the toolchain's architecture list.
 
+Use [CUDA Graphs on NVIDIA Native Host](docs/getting-started/quickstart.md#cuda-graphs-on-nvidia-native-host)
+to capture and replay deterministic inference with CPU-only PyTorch.
+
 This opt-in build uses Cython 3.2.4 and a CUDA toolkit. The generated hosts and
 the common launcher are installed with the wheel and activated on import.
 Eager inference uses the generated operator hosts under `torch.no_grad()`.

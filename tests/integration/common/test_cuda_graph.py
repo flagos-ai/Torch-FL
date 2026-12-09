@@ -1,0 +1,145 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Native CUDA Graphs keep captured allocations private through replay."""
+
+import pytest
+import torch
+
+from torch_fl._platform import build_info, detect_platform
+
+
+@pytest.fixture
+def graph_device():
+    if detect_platform() == "cuda" and build_info().native_hosts:
+        return torch.device("flagos", torch.flagos.current_device())
+    with pytest.raises(NotImplementedError, match="NVIDIA Native Host"):
+        torch.flagos.CUDAGraph()
+    return None
+
+
+@pytest.mark.anyplatform
+def test_cuda_graph_replay_and_allocator_lifetime(graph_device):
+    if graph_device is None:
+        return
+    expected = torch.arange(257, dtype=torch.float32)
+    capture_stream = torch.Stream(device=graph_device)
+    replay_stream = torch.Stream(device=graph_device)
+    graph_a, graph_b = torch.flagos.CUDAGraph(), torch.flagos.CUDAGraph()
+    with capture_stream:
+        inputs = expected.to(graph_device)
+        # Materialize any lazy operator resources before recording.
+        (inputs + 1) * 3
+        (inputs + 4) * 2
+        capture_stream.synchronize()
+        output_a = graph_a.capture(lambda: (inputs + 1) * 3)
+        output_b = graph_b.capture(lambda: (inputs + 4) * 2)
+        assert output_a.data_ptr() != output_b.data_ptr()
+
+    torch.flagos.empty_cache()
+    replay_stream.wait_stream(capture_stream)
+    with replay_stream:
+        inputs.add_(5)
+        graph_a.replay()
+        graph_b.replay()
+    replay_stream.synchronize()
+    torch.testing.assert_close(output_a.cpu(), (expected + 6) * 3)
+    torch.testing.assert_close(output_b.cpu(), (expected + 9) * 2)
+
+    with capture_stream:
+        inputs.add_(3)
+        graph_a.replay()
+    # reset orders pool release after the launch, and the output remains live.
+    graph_a.reset()
+    torch.testing.assert_close(output_a.cpu(), (expected + 9) * 3)
+    with pytest.raises(RuntimeError, match="before replay"):
+        graph_a.replay()
+    graph_b.reset()
+
+
+@pytest.mark.anyplatform
+def test_cuda_graph_aborts_and_can_capture_again(graph_device):
+    if graph_device is None:
+        return
+    expected = torch.arange(64, dtype=torch.float32)
+    capture_stream = torch.Stream(device=graph_device)
+    graph = torch.flagos.CUDAGraph()
+    with capture_stream:
+        inputs = expected.to(graph_device)
+        inputs + 1
+        capture_stream.synchronize()
+        torch.flagos.empty_cache()
+        reserved = torch.flagos.memory_reserved()
+
+        def fail():
+            inputs + 1
+            raise ValueError("capture body failed")
+
+        with pytest.raises(ValueError, match="capture body failed"):
+            graph.capture(fail)
+        torch.flagos.empty_cache()
+        assert torch.flagos.memory_reserved() <= reserved
+
+        with pytest.raises(RuntimeError, match="generator state"):
+            graph.capture(lambda: torch.rand_like(inputs))
+        with pytest.raises(RuntimeError, match="generator state"):
+            graph.capture(lambda: torch.empty_like(inputs).random_())
+
+        with torch.library._scoped_library("cuda_graph_regression", "DEF") as library:
+            library.define("cpu_only(Tensor tensor) -> Tensor")
+            library.impl("cpu_only", lambda tensor: tensor.clone(), "CPU")
+            with pytest.raises(RuntimeError, match="CPU fallback.*CUDA Graph capture"):
+                graph.capture(lambda: torch.ops.cuda_graph_regression.cpu_only(inputs))
+
+        output = graph.capture(
+            lambda: torch.nn.functional.dropout(inputs, p=0.5, training=False) + 2
+        )
+        graph.replay()
+    graph.reset()
+    torch.testing.assert_close(output.cpu(), expected + 2)
+
+
+@pytest.mark.anyplatform
+def test_cuda_graph_captures_joined_stream_allocations(graph_device):
+    if graph_device is None:
+        return
+    expected = torch.arange(33, dtype=torch.float32)
+    primary = torch.Stream(device=graph_device)
+    secondary = torch.Stream(device=graph_device)
+    fork = torch.Event(device=graph_device)
+    join = torch.Event(device=graph_device)
+    graph = torch.flagos.CUDAGraph()
+
+    with primary:
+        inputs = expected.to(graph_device)
+        inputs + 1
+        inputs * 2
+        primary.synchronize()
+
+        def work():
+            first = inputs + 1
+            fork.record(primary)
+            with secondary:
+                secondary.wait_event(fork)
+                second = first * 2
+                join.record(secondary)
+            primary.wait_event(join)
+            return second + 3
+
+        output = graph.capture(work)
+    torch.flagos.empty_cache()
+    with secondary:
+        graph.replay()
+    graph.reset()
+    torch.testing.assert_close(output.cpu(), (expected + 1) * 2 + 3)

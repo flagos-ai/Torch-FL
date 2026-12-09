@@ -23,6 +23,7 @@ from .._platform import build_info, detect_platform
 from ..compat import triton as _triton_compat
 
 from . import _streams
+from ._cuda_graph import CUDAGraph
 from . import meta  # noqa: F401
 
 
@@ -854,6 +855,7 @@ __all__ = [
     "get_amp_supported_dtype",
     "Stream",
     "Event",
+    "CUDAGraph",
     "current_stream",
     "stream",
     "default_generators",
