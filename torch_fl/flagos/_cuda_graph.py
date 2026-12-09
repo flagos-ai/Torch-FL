@@ -17,6 +17,14 @@
 from .. import _C
 
 
+def is_current_stream_capturing() -> bool:
+    """Return whether the current NVIDIA Native Host stream is in CUDA capture."""
+    query = getattr(_C, "_is_current_cuda_stream_capturing", None)
+    if query is None:
+        raise NotImplementedError("CUDA capture status requires NVIDIA Native Host")
+    return query()
+
+
 class CUDAGraph:
     """Capture deterministic operations on the current non-default FlagOS stream.
 

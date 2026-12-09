@@ -26,6 +26,7 @@ namespace c10::flagos {
 std::optional<uint64_t> cuda_stream_capture_id(Stream_t stream);
 Error_t cuda_graph_device_malloc(void** ptr, size_t size);
 bool cuda_graph_capture_active() noexcept;
+FLAGOS_EXPORT bool is_current_cuda_stream_capturing();
 FLAGOS_EXPORT void check_cuda_graph_rng();
 
 // The binding scopes recording to one synchronous call on the calling thread.

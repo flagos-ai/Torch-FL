@@ -74,6 +74,19 @@ bool cuda_graph_capture_active() noexcept {
   return capturing_graph;
 }
 
+bool is_current_cuda_stream_capturing() {
+  int device = -1;
+  TORCH_CHECK(::GetDevice(&device) == Success, "Failed to query the FlagOS device");
+  const auto stream = current_cuda_stream(device);
+  if (stream == cudaStreamLegacy) {
+    return false;
+  }
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  check_cuda(cudaStreamIsCapturing(stream, &status),
+             "Failed to query the CUDA stream capture");
+  return status != cudaStreamCaptureStatusNone;
+}
+
 void check_cuda_graph_rng() {
   TORCH_CHECK(!capturing_graph, "CUDA Graph capture does not manage generator state");
 }

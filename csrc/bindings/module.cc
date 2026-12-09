@@ -635,6 +635,12 @@ void destroyCudaGraph(PyObject* capsule) {
 }
 }  // namespace
 
+PyObject* _is_current_cuda_stream_capturing(PyObject*, PyObject*) {
+  HANDLE_TH_ERRORS
+  return PyBool_FromLong(c10::flagos::is_current_cuda_stream_capturing());
+  END_HANDLE_TH_ERRORS
+}
+
 PyObject* _capture_cuda_graph(PyObject*, PyObject* operation) {
   HANDLE_TH_ERRORS
   TORCH_CHECK(PyCallable_Check(operation), "CUDA Graph capture expects a callable");
@@ -856,6 +862,7 @@ static PyMethodDef methods[] = {
     {"_flagos_from_blob", _flagos_from_blob, METH_VARARGS, nullptr},
 #endif
 #ifdef FLAGOS_NATIVE_NVIDIA_GRAPHS
+    {"_is_current_cuda_stream_capturing", _is_current_cuda_stream_capturing, METH_NOARGS, nullptr},
     {"_capture_cuda_graph", _capture_cuda_graph, METH_O, nullptr},
     {"_replay_cuda_graph", _replay_cuda_graph, METH_O, nullptr},
     {"_reset_cuda_graph", _reset_cuda_graph, METH_O, nullptr},
