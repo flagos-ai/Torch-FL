@@ -681,6 +681,15 @@ def patch_torch_cuda_for_flagos():
     if not hasattr(torch._C, "_cuda_setStream"):
         torch.cuda.set_stream = lambda stream: None
 
+    from torch_fl import _C
+
+    if (
+        _flagos is not None
+        and torch.version.cuda is None
+        and hasattr(_C, "_is_current_cuda_stream_capturing")
+    ):
+        torch.cuda.is_current_stream_capturing = _flagos.is_current_stream_capturing
+
     # torch.cuda.Event/Stream are dummy base classes in the CPU wheel and raise
     # on construction. flagos ships working ones over the same physical GPU
     # (its Event does real elapsed_time), so hand those out instead. inductor's
