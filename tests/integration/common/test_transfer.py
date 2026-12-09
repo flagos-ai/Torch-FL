@@ -42,7 +42,8 @@ def test_host_to_device_round_trip():
 @pytest.mark.anyplatform
 def test_non_blocking_pinned_round_trip_keeps_copy_buffers():
     wheel = build_info()
-    if wheel.platform != "cuda" or not wheel.native_hosts:
+    native_nvidia = wheel.platform == "cuda" and wheel.native_hosts
+    if wheel.platform != "ascend" and not native_nvidia:
         return
     expected = torch.arange(257, dtype=torch.int64)
     host_src = torch.empty_like(expected, pin_memory=True).copy_(expected)

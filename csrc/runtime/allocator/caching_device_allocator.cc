@@ -43,6 +43,8 @@
 
 #if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
 #include <native_host/backends/nvidia/cuda_graph.h>
+#endif
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
 #include <runtime/host_allocator.h>
 #endif
 
@@ -705,7 +707,7 @@ void CachingDeviceAllocator::release_graph_pool(int device, uint64_t capture_id)
 }
 
 void CachingDeviceAllocator::empty_cache() {
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
   ReleaseCompletedPinnedCopies();
 #endif
   if (backend_->provides_caching()) {
@@ -728,7 +730,7 @@ void CachingDeviceAllocator::empty_cache() {
 }
 
 void CachingDeviceAllocator::shutdown() {
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
   ReleaseCompletedPinnedCopies();
 #endif
   std::lock_guard<std::recursive_mutex> lock(device_states_mutex_);
