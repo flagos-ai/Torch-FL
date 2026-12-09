@@ -20,6 +20,10 @@ def shim(monkeypatch):
     # a stub package so the CPU-only Codegen job needs no compiled extension.
     torch_fl = ModuleType("torch_fl")
     torch_fl._C = SimpleNamespace()
+    torch_fl._env = SimpleNamespace(
+        build_kernels=lambda: (),
+        flag=lambda name, default=False: default,
+    )
     monkeypatch.setitem(sys.modules, "torch_fl", torch_fl)
     path = torch_fl_source("accelerator/nvidia/_cuda_compat.py")
     spec = importlib.util.spec_from_file_location("_nvidia_cuda_shim_test", path)
@@ -203,6 +207,7 @@ def test_install_exposes_device_state_and_rng_through_cuda(shim, monkeypatch):
             tensor=torch.tensor,
             int64=torch.int64,
             uint8=torch.uint8,
+            version=SimpleNamespace(cuda=None),
         ),
     )
     monkeypatch.setattr(
