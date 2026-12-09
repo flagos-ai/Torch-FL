@@ -16,7 +16,10 @@
 # Python paths in every later step. Initialize the SDK once here and keep
 # later shells on the isolated CI environment.
 export BASH_ENV=/dev/null
-
+# pip must provision the stack into the isolated venv. Image packages visible
+# through PYTHONPATH would otherwise count as already satisfied.
+export PYTHONPATH=""
+export PYTHONNOUSERSITE=1
 
 # CUDA's pip calls target several interpreters (PIP_RETRY_PYTHON at each call).
 # Cache ordinary and CPU-torch downloads; the multi-GB vendor install opts out.
