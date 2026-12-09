@@ -4,7 +4,22 @@
 
 The NVIDIA wheel uses FlagGems and the CUDA runtime. Operators outside the configured routes reach CPU fallback.
 
-**Status:** Stable. CI builds and validates the **default** wheel — FlagGems-primary, no boxing kernels, no bundled `libtorch_cuda.so` — running the FlagGems operator suite, factory ops, profiler parity, and Qwen3-0.6B inference/training on 8-GPU A100 runners. The boxing build is not on the CUDA lane.
+Hardware CI builds and tests a single Native Host wheel on A100 runners.
+
+## CI environment preparation
+
+The lane uses the digest-pinned NVIDIA CI image in `.github/configs/nvidia.yml`.
+For native-host integration builds, the setup hook checks for `cusolverDn.h`
+and installs the cuSOLVER development package at the image's runtime version
+if the header is missing.
+It uses the [shared CI preparation](../../development/ci-controls.md#runtime-environment-preparation)
+for fresh isolated venvs, compatible Python-package reuse, missing-package
+installation, download-cache recovery and final environment reports.
+`.github/requirements-nvidia.txt` retains CUDA's existing build-frontend
+restrictions; other small components follow the common version ranges.
+The CI environment uses Python 3.12, the CPU Torch 2.10 wheel, the pinned
+FlagTree and FlagGems packages, and the CUDA libraries from the image.
+FlagCX installation and collective validation remain deferred.
 
 ## Prerequisites
 
@@ -210,11 +225,9 @@ using the configured FlagOS NVIDIA package index. Its exact version follows
 verified matching toolkit and driver. Other vendors retain their existing
 dependency declarations.
 
-The CUDA setup hook only provisions FlagCX when
-`TORCH_FL_CUDA_FLAGCX_WHEEL=1` is explicitly set in a prepared CUDA 13.3
-environment. It does not copy an image's FlagCX package into functional CI.
-Installing the extra or enabling provisioning alone is not communication
-acceptance: run the collective and distributed workloads separately.
+Functional CUDA CI defers FlagCX installation and collective validation.
+Install the extra in a separately prepared CUDA 13.3 environment and run the
+collective and distributed workloads to verify communication.
 
 Verify collective communication and DDP gradient sync:
 

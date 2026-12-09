@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 REGISTRY = "harbor.baai.ac.cn"
 REPOSITORY = "flagos-dev/torch-fl"
 IMAGE = "sha256:cae0a29a76ff926604981e8d00ed00f6e44edac8e0d449d8ab25328d5a3c3abb"
+PINNED_IMAGE = f"{REGISTRY}/{REPOSITORY}@{IMAGE}"
 LAYERS = (
     "sha256:967c17987c9901ad8198035350f5c74cef815f06cf0e6771e1f5116449221e55",
     "sha256:21c60188e9091074504a44c5d06a3071b8c6b17b3f6e134f5474855c7b8bf4b2",
@@ -24,7 +25,7 @@ LAYERS = (
 
 
 def download_layers(image, directory):
-    if image != f"{REGISTRY}/{REPOSITORY}@{IMAGE}":
+    if image != PINNED_IMAGE:
         raise ValueError(
             "No ARM64 compiler layer pins match the current Ascend CI image"
         )
@@ -72,4 +73,6 @@ def download_layers(image, directory):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--check-image":
+        raise SystemExit(0 if sys.argv[2] == PINNED_IMAGE else 1)
     download_layers(sys.argv[1], Path(sys.argv[2]))

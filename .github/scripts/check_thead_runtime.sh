@@ -10,11 +10,14 @@ case "${1:-}" in
       echo "::error::PPU device node /dev/alixpu_ppu0 is unavailable"
       exit 1
     fi
-    if ! command -v nvidia-smi >/dev/null 2>&1; then
-      echo "::error::nvidia-smi is unavailable"
+    if command -v ppu-smi >/dev/null 2>&1; then
+      ppu-smi
+    elif command -v nvidia-smi >/dev/null 2>&1; then
+      nvidia-smi
+    else
+      echo "::error::Neither ppu-smi nor nvidia-smi is available in the PPU runtime"
       exit 1
     fi
-    nvidia-smi
     if [[ "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" == 1 ]]; then
       python "$repo/.github/scripts/run_thead_integration_groups.py" --check-runner-devices
     fi

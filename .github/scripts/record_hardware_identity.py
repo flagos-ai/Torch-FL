@@ -33,10 +33,11 @@ import argparse
 import json
 import os
 import platform
-from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
+from pathlib import Path
 
 
 _PCI_BUS = r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}"
@@ -109,6 +110,21 @@ def get_current_device():
         return None
 
 
+def write_identity(output_path, identity):
+    output_path.write_text(json.dumps(identity, indent=2) + "\n")
+
+
+def collect_identity(output_path, identity):
+    for name, probe in (
+        ("sdk_version", get_sdk_version),
+        ("accelerator_count", get_accelerator_count),
+        ("current_device", get_current_device),
+    ):
+        print(f"Collecting hardware identity: {name}", flush=True)
+        identity[name] = probe()
+        write_identity(output_path, identity)
+
+
 def get_xpu_pci_devices():
     devices = {}
     for node in sorted(Path("/dev").glob("xpu[0-9]*")):
@@ -171,31 +187,55 @@ def get_xpu_kernel_errors(identity):
 def main():
     parser = argparse.ArgumentParser(description="Record hardware identity")
     parser.add_argument("--platform", required=True, help="Platform name")
-    parser.add_argument("--output", required=True, help="Output JSON path")
+    parser.add_argument("--output", required=True, type=Path, help="Output JSON path")
+    parser.add_argument("--timeout", type=float, default=30)
+    parser.add_argument("--probe", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--xpu-errors-since", type=Path, help="Kunlunxin identity JSON")
     args = parser.parse_args()
+
+    output_path = args.output
+    if args.probe:
+        collect_identity(output_path, json.loads(output_path.read_text()))
+        return
 
     if args.xpu_errors_since:
         if args.platform != "kunlunxin":
             parser.error("--xpu-errors-since requires --platform kunlunxin")
         identity = get_xpu_kernel_errors(json.loads(args.xpu_errors_since.read_text()))
-    else:
-        identity = {
-            "machine_model": get_machine_model(),
-            "sdk_version": get_sdk_version(),
-            "accelerator_count": get_accelerator_count(),
-            "current_device": get_current_device(),
-        }
-        if args.platform == "kunlunxin":
-            identity["xpu_pci_devices"] = get_xpu_pci_devices()
-            identity["xpu_log_cursor"] = kernel_log_cursor()
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        write_identity(output_path, identity)
+        print(f"Recorded hardware identity for {args.platform}:")
+        print(output_path.read_text())
+        return
 
-    output_path = Path(args.output)
+    identity = {
+        "machine_model": get_machine_model(),
+        "sdk_version": "unknown",
+        "accelerator_count": None,
+        "current_device": None,
+    }
+    if args.platform == "kunlunxin":
+        identity["xpu_pci_devices"] = get_xpu_pci_devices()
+        identity["xpu_log_cursor"] = kernel_log_cursor()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(identity, indent=2) + "\n")
+    write_identity(output_path, identity)
+    try:
+        subprocess.run(
+            [sys.executable, __file__, *sys.argv[1:], "--probe"],
+            check=True,
+            timeout=args.timeout,
+        )
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError) as error:
+        try:
+            identity.update(json.loads(output_path.read_text()))
+        except (OSError, ValueError):
+            pass
+        identity.update(available=False, probe_error=str(error))
+        write_identity(output_path, identity)
+        print(f"::warning::Hardware identity probe did not finish: {error}", flush=True)
 
     print(f"Recorded hardware identity for {args.platform}:")
-    print(json.dumps(identity, indent=2))
+    print(output_path.read_text())
 
 
 if __name__ == "__main__":

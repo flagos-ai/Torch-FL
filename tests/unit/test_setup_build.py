@@ -19,6 +19,7 @@ import json
 import os
 import re
 import runpy
+import shlex
 import shutil
 import subprocess
 import sys
@@ -475,11 +476,17 @@ def test_native_host_build_uses_staged_package(
     prefix_map = f"-ffile-prefix-map={ROOT}=."
     if vendor in {"hygon", "nvidia"}:
         for _, call in calls:
-            assert (
-                call["env"]["CC"]
-                == f"'/compiler tools/ccache' gcc -pthread {prefix_map}"
-            )
-            assert call["env"]["CXX"] == f"'/compiler tools/ccache' g++ {prefix_map}"
+            assert shlex.split(call["env"]["CC"]) == [
+                "/compiler tools/ccache",
+                "gcc",
+                "-pthread",
+                prefix_map,
+            ]
+            assert shlex.split(call["env"]["CXX"]) == [
+                "/compiler tools/ccache",
+                "g++",
+                prefix_map,
+            ]
             assert call["env"]["CFLAGS"] == "-g"
             if vendor == "hygon":
                 assert call["env"]["CXXFLAGS"] == "-O2"
@@ -487,15 +494,19 @@ def test_native_host_build_uses_staged_package(
                 assert "CXXFLAGS" not in call["env"]
         assert os.environ["CC"] == "gcc -pthread"
     if vendor == "thead":
-        assert (
-            options["env"]["CC"]
-            == f"'/compiler tools/ccache' gcc -fPIC -ffile-prefix-map={ROOT}=."
-        )
+        assert shlex.split(options["env"]["CC"]) == [
+            "/compiler tools/ccache",
+            "gcc",
+            "-fPIC",
+            prefix_map,
+        ]
         assert os.environ["CC"] == "gcc -fPIC"
         compiler_command = globals_["sysconfig"].get_config_var("CXX")
-        assert options["env"]["CXX"] == (
-            f"'/compiler tools/ccache' {compiler_command} {prefix_map}"
-        )
+        assert shlex.split(options["env"]["CXX"]) == [
+            "/compiler tools/ccache",
+            *shlex.split(compiler_command),
+            prefix_map,
+        ]
         assert "CFLAGS" not in options["env"]
         assert "CXXFLAGS" not in options["env"]
     assert len(calls) == 1 + native_precision
@@ -505,6 +516,50 @@ def test_native_host_build_uses_staged_package(
         assert vendor_args[vendor_args.index("--vendor") + 1] == (
             "hygon" if vendor == "dcu" else vendor
         )
+
+
+@pytest.mark.parametrize(
+    "platform,script,upstream_image",
+    [
+        (
+            "ascend",
+            "prepare_ascend_native_host_cache.sh",
+            "harbor.baai.ac.cn/flagos-dev/torch-fl@sha256:"
+            "cae0a29a76ff926604981e8d00ed00f6e44edac8e0d449d8ab25328d5a3c3abb",
+        ),
+        (
+            "thead",
+            "prepare_thead_cpu_cache.sh",
+            "harbor.baai.ac.cn/flagos-dev/pytorch-plugin-fl:manual-20260811-ppu-dev",
+        ),
+    ],
+)
+def test_hosted_compiler_probe_requires_matching_image(
+    tmp_path, platform, script, upstream_image
+):
+    import yaml
+
+    config = tmp_path / ".github/configs" / f"{platform}.yml"
+    config.parent.mkdir(parents=True)
+    (tmp_path / ".github/scripts").symlink_to(ROOT / ".github/scripts")
+    (tmp_path / ".github/version-pins.env").symlink_to(
+        ROOT / ".github/version-pins.env"
+    )
+    runtime_image = yaml.safe_load(
+        (ROOT / ".github/configs" / f"{platform}.yml").read_text()
+    )["ci_image"]
+    for image, expected in ((runtime_image, 1), (upstream_image, 0)):
+        config.write_text(f"ci_image: {image}\n")
+        env = {**os.environ, "GITHUB_WORKSPACE": str(tmp_path), "BASH_ENV": "/dev/null"}
+        env.pop("RUNNER_TEMP", None)
+        result = subprocess.run(
+            ["bash", str(ROOT / ".github/scripts" / script), "--check-cohort"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == expected, result.stdout + result.stderr
 
 
 def test_native_metax_rejects_staged_vendor_libtorch(
@@ -543,6 +598,8 @@ def test_native_metax_rejects_staged_vendor_libtorch(
     [
         ("metax", False, False),
         ("ascend", False, False),
+        ("dcu", False, False),
+        ("iluvatar", False, False),
         ("hygon", False, False),
         ("ascend", False, True),
         ("ascend", True, True),
@@ -631,7 +688,12 @@ def test_native_host_ci_build_excludes_the_default_build(
         "elif sys.argv[1] == 'setup.py' or sys.argv[1].endswith('ascend_native_host_ci_cache.py'):\n"
         "    root = Path.cwd()\n"
         "    assert (root / 'setup.py').read_text() == '# tracked source\\n'\n"
-        "    assert not (root / 'build').exists(), 'inherited build cache'\n"
+        "    assert not (root / 'build/stale.so').exists(), 'inherited build output'\n"
+        "    if os.environ['FLAGOS_ACCELERATOR'] == 'iluvatar':\n"
+        "        cache = (root / 'build/CMakeCache.txt').read_text().strip()\n"
+        "        assert cache == 'CUDA_OCCUPANCY_INCLUDE_DIR:PATH='\n"
+        "    else:\n"
+        "        assert not (root / 'build').exists(), 'inherited build cache'\n"
         "    assert not (root / 'torch_fl/lib_metax').exists(), 'inherited vendor bundle'\n"
         "    assert os.environ['FLAGOS_BUILD_NATIVE_HOST'] == '1'\n"
         "    default_wheel = os.environ['FLAGCICD_NATIVE_HOST_DEFAULT'] == '1'\n"
@@ -645,6 +707,9 @@ def test_native_host_ci_build_excludes_the_default_build(
         "    if os.environ['FLAGOS_ACCELERATOR'] == 'metax':\n"
         "        assert 'FLAGOS_VENDOR_TORCH_LIB' not in os.environ, 'inherited optional vendor cohort'\n"
         "        assert os.environ['FLAGOS_BUILD_VENDOR'] == '1'\n"
+        "    if os.environ['FLAGOS_ACCELERATOR'] == 'dcu':\n"
+        "        assert os.environ['FLAGOS_BUILD_VENDOR'] == '1'\n"
+        "        assert Path(os.environ['FLAGOS_VENDOR_TORCH_LIB']).is_dir()\n"
         "    Path(os.environ['BUILD_RECEIPT']).write_text(str(root))\n"
         "    flag = '--dist-dir'\n"
         "    if sys.argv[1].endswith('ascend_native_host_ci_cache.py'):\n"
@@ -764,7 +829,9 @@ def test_native_host_ci_build_excludes_the_default_build(
         assert not (runner_temp / "torch-fl-native-host-install").exists()
         run("-e", "-o", "pipefail", "-c", steps["validate"])
         run("-e", "-o", "pipefail", "-c", steps["install"])
-        env["PYTHONPATH"] = github_env.read_text().removeprefix("PYTHONPATH=").strip()
+        env["PYTHONPATH"] = dict(
+            line.split("=", 1) for line in github_env.read_text().splitlines()
+        )["PYTHONPATH"]
         built_source = receipt.read_text()
         run(str(build_script), "--test-install")
         assert receipt.read_text() == built_source
@@ -788,11 +855,15 @@ def test_native_host_ci_build_excludes_the_default_build(
     else:
         run(str(build_script), *(["--test-install"] if vendor == "hygon" else []))
     assert git_config.read_text() == ""
-    assert Path(receipt.read_text()).parent == runner_temp
+    build_source = Path(receipt.read_text())
+    assert build_source.parent == runner_temp
+    assert not build_source.exists()
     assert cache_receipt.is_file() == cache_enabled
     assert (workspace / "dist/default.whl").read_text() == "previous default build\n"
     assert (workspace / "torch_fl/lib_metax/libtorch_cuda.so").is_file()
     evidence = runner_temp / "torch-fl-native-host-evidence"
+    published = dict(line.split("=", 1) for line in github_env.read_text().splitlines())
+    assert published["TORCH_FL_NATIVE_HOST_EVIDENCE"] == str(evidence)
     assert (evidence / "native.whl").is_file()
     if vendor == "ascend":
         assert (evidence / "native-host-cache.json").is_file() == cache_enabled
