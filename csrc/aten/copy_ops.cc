@@ -168,7 +168,7 @@ static bool CanCopyTypesOnDevice(at::ScalarType src, at::ScalarType dst) {
 
 static bool MayOverlapForGemsCopy(const at::Tensor& src, const at::Tensor& dst) {
   if (!src.is_alias_of(dst)) return false;
-#if defined(FLAGOS_ACCEL_CUDA)
+#if defined(FLAGOS_ACCEL_CUDA) || (defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS))
   // Overlapping byte ranges still need a separate copy path. Disjoint views
   // of the same storage can use the GPU kernel even when both are strided.
   const auto src_begin = static_cast<size_t>(src.storage_offset()) * src.element_size();
