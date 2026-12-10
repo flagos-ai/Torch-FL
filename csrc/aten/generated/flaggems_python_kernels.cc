@@ -2619,9 +2619,43 @@ at::Tensor & IndexReduceInplaceKernelPython(at::Tensor & self, int64_t dim, cons
   return self;
 }
 
+at::Tensor GatherKernelPython(const at::Tensor & self, int64_t dim, const at::Tensor & index, bool sparse_grad) {
+#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)
+  TORCH_CHECK(self.dim() > 0 && self.dim() <= 8 && index.dim() == self.dim(),
+              "gather(): expected matching input/index ranks in [1, 8]");
+  TORCH_CHECK(index.device() == self.device(), "gather(): index device must match input");
+  TORCH_CHECK(index.scalar_type() == at::kLong, "gather(): index must be int64");
+  dim = at::maybe_wrap_dim(dim, self.dim());
+  for (int64_t axis = 0; axis < self.dim(); ++axis) {
+    TORCH_CHECK(axis == dim || index.size(axis) <= self.size(axis),
+                "gather(): index shape exceeds input outside gather dimension");
+  }
+  if (index.numel() == 0) return at::empty(index.sizes(), self.options());
+  const auto extrema = at::aminmax(index);
+  TORCH_CHECK_INDEX(std::get<0>(extrema).item<int64_t>() >= 0 &&
+                   std::get<1>(extrema).item<int64_t>() < self.size(dim),
+                   "gather(): index out of bounds");
+#endif
+  auto result = CallPythonOp_GenericKw("flag_gems.gather", {self, dim, index}, {PyKwarg{"sparse_grad", sparse_grad}});
+  UnboxToFlagos(result);
+  return result;
+}
+at::Tensor IndexTensorKernelPython(const at::Tensor & self, const c10::List<::std::optional<at::Tensor>> & indices) {
+  auto result = CallPythonOp_Generic("flag_gems.index", {self, indices});
+  UnboxToFlagos(result);
+  return result;
+}
 static TypedSourceSlot IndexSelectFnSource("aten::index_select", "flag_gems.index_select", "af78f329cf01652caea1a4449340142c3e8cbead1efd1eab03b287ae65b35849", "{\"abi\": \"af78f329cf01652caea1a4449340142c3e8cbead1efd1eab03b287ae65b35849\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.index_select\", \"op\": \"aten::index_select\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor IndexSelectKernelPython(const at::Tensor & self, int64_t dim, const at::Tensor & index) {
-  auto result = IndexSelectFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.index_select", {self, dim, index}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(index));
+#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)
+  const bool select_rows = self.dim() == 2 && (dim == 0 || dim == -2);
+  const auto source = select_rows ? self.contiguous() : self;
+  const auto positions = index.contiguous();
+#else
+  const auto& source = self;
+  const auto& positions = index;
+#endif
+  auto result = IndexSelectFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.index_select", {source, dim, positions}); }, static_cast<const at::Tensor&>(source), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(positions));
   UnboxToFlagos(result);
   return result;
 }
@@ -5794,6 +5828,8 @@ REGISTER_IMPL_TO_DISPATCHER(IndexFillIntTensorFn, index_fill_int_tensor_dispatch
 REGISTER_IMPL_TO_DISPATCHER(IndexFillInplaceIntScalarFn, index_fill_inplace_int_scalar_dispatcher, Backend::kFlagGems, IndexFillInplaceIntScalarKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(IndexFillInplaceIntTensorFn, index_fill_inplace_int_tensor_dispatcher, Backend::kFlagGems, IndexFillInplaceIntTensorKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(IndexReduceInplaceFn, index_reduce_inplace_dispatcher, Backend::kFlagGems, IndexReduceInplaceKernelPython)
+REGISTER_IMPL_TO_DISPATCHER(GatherFn, gather_dispatcher, Backend::kFlagGems, GatherKernelPython)
+REGISTER_IMPL_TO_DISPATCHER(IndexTensorFn, index_tensor_dispatcher, Backend::kFlagGems, IndexTensorKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(IndexSelectFn, index_select_dispatcher, Backend::kFlagGems, IndexSelectKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(IsinScalarTensorFn, isin_scalar_tensor_dispatcher, Backend::kFlagGems, IsinScalarTensorKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(IsinTensorScalarFn, isin_tensor_scalar_dispatcher, Backend::kFlagGems, IsinTensorScalarKernelPython)

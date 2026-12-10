@@ -377,6 +377,11 @@ class Hosts:
         }
         self.provenance = []
         self._admit_compat_reductions(Path(torch_fl.__file__).resolve().parent)
+        self.gather_ranks = self.manifest.get("gather_ranks", {})
+        self.nonzero_ranks = self.manifest.get("nonzero_ranks", {})
+        self.nonzero_provider = self.manifest.get("nonzero_provider")
+        self.index_ranks = self.manifest.get("index_ranks", {})
+        self.index_provider = self.manifest.get("index_provider")
         self.padding_ranks = self.manifest.get("padding_ranks", {})
         self.index_copy_ranks = self.manifest.get("index_copy_ranks", {})
         self.index_add_ranks = self.manifest.get("index_add_ranks", {})
@@ -387,6 +392,7 @@ class Hosts:
                 generator,
             )
             for family, ranks, generator in (
+                ("gather", self.gather_ranks, "flag_gems.ops.gather.generate_code"),
                 ("pad", self.padding_ranks, "flag_gems.ops.pad.generate_code"),
                 (
                     "index_copy",
@@ -406,6 +412,24 @@ class Hosts:
             )
             for rank, name in ranks.items()
         }
+        self.generated_kernel_sources.update(
+            {
+                (self.path / (name.rsplit(".", 1)[1] + ".py")).resolve(): (
+                    name,
+                    self.index_provider + ".generate_code",
+                )
+                for name in self.index_ranks.values()
+            }
+        )
+        self.generated_kernel_sources.update(
+            {
+                (self.path / (name.rsplit(".", 1)[1] + ".py")).resolve(): (
+                    name,
+                    self.nonzero_provider + ".generate_code",
+                )
+                for name in self.nonzero_ranks.values()
+            }
+        )
         self.LibEntry = LibEntry
         self.Pointwise = PointwiseDynamicFunction
         self.runtime = runtime
@@ -589,6 +613,33 @@ class Hosts:
                             "_hygon.utils.pointwise_dynamic",
                             "flag_gems.runtime.backend._hygon.utils.pointwise_dynamic",
                         }
+                elif (
+                    self.gather_ranks
+                    and "flag_gems.ops.gather" in self.originals
+                    and kind is self.originals["flag_gems.ops.gather"].GatherFunction
+                ):
+                    found.overloads = {
+                        rank: self.modules[name]._gather_wrapper
+                        for rank, name in self.gather_ranks.items()
+                    }
+                elif (
+                    self.nonzero_ranks
+                    and self.nonzero_provider in self.originals
+                    and kind is self.originals[self.nonzero_provider].NonzeroFunction
+                ):
+                    found.overloads = {
+                        rank: self.modules[name]._nonzero_wrapper
+                        for rank, name in self.nonzero_ranks.items()
+                    }
+                elif (
+                    self.index_ranks
+                    and self.index_provider in self.originals
+                    and kind is self.originals[self.index_provider].IndexFunction
+                ):
+                    found.overloads = {
+                        key: self.modules[name]._index_wrapper
+                        for key, name in self.index_ranks.items()
+                    }
                 elif (
                     self.padding_ranks
                     and kind is self.originals["flag_gems.ops.pad"].PadFunction

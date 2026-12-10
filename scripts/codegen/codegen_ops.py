@@ -942,6 +942,28 @@ def discover_flaggems_ops(codegen_ops, funcs):
         # Respect version-condition (item[2]) if present.
         if len(item) > 2 and callable(item[2]) and not item[2]():
             continue
+        if op == "gather":
+            # Published gather inserts optional out before sparse_grad. Forward
+            # sparse_grad by name rather than into the out tensor slot.
+            import inspect
+
+            try:
+                parameters = list(inspect.signature(fn).parameters.values())
+            except (TypeError, ValueError):
+                parameters = []
+            if (
+                [p.name for p in parameters]
+                == ["inp", "dim", "index", "out", "sparse_grad"]
+                and parameters[3].default is None
+                and parameters[4].default is False
+                and parameters[4].kind is not inspect.Parameter.POSITIONAL_ONLY
+            ):
+                result[op] = (
+                    _normalize_flaggems_qualname(fn),
+                    "functional_pure",
+                    [("bool", "sparse_grad")],
+                )
+                continue
         npos = _flaggems_gems_npos(fn)
         if npos is None:
             # gems wrapper is (*args, **kwargs): arity uninspectable. Accept only
@@ -953,6 +975,9 @@ def discover_flaggems_ops(codegen_ops, funcs):
                 continue
         func = funcs[op]
         cat = detect_category(func)
+        if op == "index.Tensor" and cat == "special_optlist":
+            # The generic IValue caller preserves Tensor?[] including None.
+            cat = "functional_pure"
         if cat not in _FLAGGEMS_PY_CATEGORIES and op not in _FLAGGEMS_TENSORLIST_DIM:
             continue
         s = func.func
@@ -1326,6 +1351,25 @@ def gen_flaggems_python_kernel(
         return expression
 
     def finish(body, prelude=""):
+        if op == "gather":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  TORCH_CHECK(self.dim() > 0 && self.dim() <= 8 && index.dim() == self.dim(),\n"
+                '              "gather(): expected matching input/index ranks in [1, 8]");\n'
+                '  TORCH_CHECK(index.device() == self.device(), "gather(): index device must match input");\n'
+                '  TORCH_CHECK(index.scalar_type() == at::kLong, "gather(): index must be int64");\n'
+                "  dim = at::maybe_wrap_dim(dim, self.dim());\n"
+                "  for (int64_t axis = 0; axis < self.dim(); ++axis) {\n"
+                "    TORCH_CHECK(axis == dim || index.size(axis) <= self.size(axis),\n"
+                '                "gather(): index shape exceeds input outside gather dimension");\n'
+                "  }\n"
+                "  if (index.numel() == 0) return at::empty(index.sizes(), self.options());\n"
+                "  const auto extrema = at::aminmax(index);\n"
+                "  TORCH_CHECK_INDEX(std::get<0>(extrema).item<int64_t>() >= 0 &&\n"
+                "                   std::get<1>(extrema).item<int64_t>() < self.size(dim),\n"
+                '                   "gather(): index out of bounds");\n'
+                "#endif\n"
+            )
         if op == "argmin":
             prelude += (
                 '  TORCH_CHECK(!self.is_complex(), "argmin(): does not support complex input");\n'
@@ -1979,6 +2023,19 @@ def gen_flaggems_python_kernel(
     # Normalize layouts before either the typed or boxed FlagGems call.
     native_names = passed_names[:]
     layout_prelude, layout_names = _dot_contract_prelude(op, args)
+    if op == "index_select":
+        # The MetaX row fast path reads dense rows and indices at unit stride.
+        layout_prelude += (
+            "#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            "  const bool select_rows = self.dim() == 2 && (dim == 0 || dim == -2);\n"
+            "  const auto source = select_rows ? self.contiguous() : self;\n"
+            "  const auto positions = index.contiguous();\n"
+            "#else\n"
+            "  const auto& source = self;\n"
+            "  const auto& positions = index;\n"
+            "#endif\n"
+        )
+        layout_names.update(self="source", index="positions")
     if op == "native_layer_norm_backward":
         layout_prelude += (
             "  auto input_rows = input;\n"
@@ -3912,7 +3969,7 @@ def main():
                 category,
                 i["func"],
                 kwargs,
-                typed=True,
+                typed=op not in {"index.Tensor", "gather"},
             )
         )
         lines.append("")
