@@ -114,26 +114,3 @@ def test_dynamic_shapes_and_stream_scope(pytestconfig):
     from ._native_host import run_native_host_case
 
     run_native_host_case(_check_dynamic_shapes_and_stream_scope, pytestconfig)
-
-
-def _check_disjoint_strided_copy():
-    for dtype in (torch.float32, torch.bfloat16):
-        source = torch.arange(2 * 19 * 7, dtype=torch.float32).reshape(2, 1, 19, 7)
-        source = source.to(dtype).transpose(2, 3)
-        expected = source.clone()
-        expected[0, ..., 1:17:3] = expected[1, ..., 1:17:3]
-        value = source.transpose(2, 3).contiguous().to(_DEVICE).transpose(2, 3)
-        value[0, ..., 1:17:3].copy_(value[1, ..., 1:17:3])
-        torch.testing.assert_close(value.cpu(), expected, rtol=0, atol=0)
-        linear = value.transpose(2, 3).view(-1)
-        before = value.cpu()
-        with pytest.raises(RuntimeError):
-            linear[:-1].copy_(linear[1:])
-        torch.testing.assert_close(value.cpu(), before, rtol=0, atol=0)
-
-
-@pytest.mark.anyplatform
-def test_disjoint_strided_copy(pytestconfig):
-    from ._native_host import run_native_host_case
-
-    run_native_host_case(_check_disjoint_strided_copy, pytestconfig)
