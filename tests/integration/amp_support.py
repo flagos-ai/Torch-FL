@@ -44,7 +44,9 @@ class AmpCapabilities:
     grad_scaler: bool
 
 
-def capabilities_for_platform(platform: str) -> AmpCapabilities:
+def capabilities_for_platform(
+    platform: str, *, cpu_fallback_allowed: bool = False
+) -> AmpCapabilities:
     """Describe the AMP features each backend actually provides.
 
     The autocast policy lists are shared by every backend, so what differs is
@@ -54,9 +56,12 @@ def capabilities_for_platform(platform: str) -> AmpCapabilities:
     convolution policy could run at all, while MUSA reaches the unscale and
     scale-update ops through the fallback rather than native routes.
 
+    The ordinary MetaX wheel passes this contract with CPU fallback enabled.
     Policy-state tests also run on platforms outside the measured device cohort.
     """
-    device = platform in AMP_NATIVE_DEVICE_PLATFORMS
+    device = platform in AMP_NATIVE_DEVICE_PLATFORMS or (
+        platform == "metax" and cpu_fallback_allowed
+    )
     return AmpCapabilities(
         platform=platform,
         device=device,
@@ -68,7 +73,14 @@ def capabilities_for_platform(platform: str) -> AmpCapabilities:
 @pytest.fixture(scope="session")
 def amp_capabilities():
     """AMP capabilities for the active hardware/backend."""
-    return capabilities_for_platform(detect_platform())
+    platform = detect_platform()
+    if platform == "metax":
+        import torch
+
+        return capabilities_for_platform(
+            platform, cpu_fallback_allowed=torch.ops.flagos.cpu_fallback_allowed()
+        )
+    return capabilities_for_platform(platform)
 
 
 @pytest.fixture(scope="session")
@@ -80,4 +92,8 @@ def amp_device():
 def require(capabilities: AmpCapabilities, feature: str) -> None:
     """Skip the calling test when the backend does not provide `feature`."""
     if not getattr(capabilities, feature):
+        if capabilities.platform == "metax":
+            pytest.skip(
+                f"MetaX's measured AMP {feature} contract requires CPU fallback"
+            )
         pytest.skip(f"{capabilities.platform} has no AMP {feature} routes")
