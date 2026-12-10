@@ -362,29 +362,10 @@ steps:
   # already measures -- the multinomial case among them.
   - id: rng
     name: Run unified RNG tests
-    platforms: [ascend, nvidia, hygon, enflame, iluvatar, kunlunxin, metax]
+    platforms: [ascend, nvidia, hygon, enflame, iluvatar, kunlunxin, metax, mthreads]
     command: >-
       python -m pytest tests/integration/ops/test_rng_dispatch.py
       -m "main_ops and not flaggems" -v -s --tb=short
-
-  # MUSA excludes four classes it cannot run yet, because the runner's murand
-  # (vendor RNG library) is broken: murandGenerateUniform/Normal fail with
-  # LAUNCH_FAILURE and randperm returns garbage (err 700), while single-device
-  # reproducibility is healthy. docs/vendors/musa/installation.md recorded the
-  # suite passing on S5000 on 2026-08-17, so this is a driver/toolkit/image
-  # regression on this runner, not a torch_fl defect. The -k deselects the four
-  # classes that exercise murand's seed-source / multi-device / distribution /
-  # dropout paths -- 37 items, 25 of them real failures -- while the 80-item
-  # TestRngReproducible still runs and stays green. Drop the -k line once murand
-  # is fixed; --tb=line stays to cap any future randperm assert diff.
-  - id: rng
-    name: Run unified RNG tests
-    platforms: [mthreads]
-    command: >-
-      python -m pytest tests/integration/ops/test_rng_dispatch.py
-      -m "main_ops and not flaggems"
-      -k "not TestRngSeedSource and not TestRngMultiDevice and not TestRngDistribution and not TestRngDropout"
-      -v -s --tb=line
 
   # Measured on the eight-device C550 host on 2026-09-15: 46 passed.
   #

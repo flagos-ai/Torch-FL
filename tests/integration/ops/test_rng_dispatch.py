@@ -40,7 +40,13 @@ def _is_musa() -> bool:
 
 def _supports_flagos_generator() -> bool:
     """Backends whose native RNG kernels consume the flagos generator."""
-    return torch_fl._build_accelerator() in ("ascend", "gcu", "musa", "kunlunxin")
+    return torch_fl._build_accelerator() in (
+        "ascend",
+        "gcu",
+        "mthreads",
+        "musa",
+        "kunlunxin",
+    )
 
 
 #: The conf backends whose route ends in a FlagGems kernel.
@@ -454,6 +460,15 @@ class TestRngSeedSource:
         gen = torch.Generator(device="flagos")
         with pytest.raises(RuntimeError, match="device type for generator"):
             torch.empty(8).normal_(generator=gen)
+
+    @pytest.mark.musa
+    @pytest.mark.main_ops
+    def test_musa_empty_cpu_normal_rejects_flagos_generator(self):
+        gen = torch.Generator(device=DEVICE).manual_seed(SEED)
+        state = gen.get_state()
+        with pytest.raises(RuntimeError, match="device type for generator"):
+            torch.empty(0, device="cpu").normal_(generator=gen)
+        assert torch.equal(gen.get_state(), state)
 
     @pytest.mark.anyplatform
     @pytest.mark.main_ops
