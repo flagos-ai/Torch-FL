@@ -584,6 +584,45 @@ def patch_torch_cuda_for_metax():
     torch.cuda.default_stream = lambda device=None: _MetaxStreamShim(
         _device_index(device)
     )
+    # Memory stats. The CPU torch wheel builds neither torch._C._cuda_memoryStats
+    # nor _cuda_emptyCache, so every torch.cuda.memory_* query raises on a wheel
+    # that does not load the vendor libtorch (the native-host build). flagos
+    # delegates its allocator to the same CUDACachingAllocator pool, so route the
+    # queries there. Inductor's autotuner needs max_memory_allocated to size its
+    # benchmark scratch budget.
+    if not hasattr(torch._C, "_cuda_memoryStats") and hasattr(torch, "flagos"):
+        _flagos_mem = torch.flagos
+
+        def _memory_stats(device=None):
+            stats = dict(_flagos_mem.memory_stats(_device_index(device)))
+            for flat, nested in (
+                ("allocated_bytes", "allocated_bytes.all.current"),
+                ("peak_allocated_bytes", "allocated_bytes.all.peak"),
+                ("reserved_bytes", "reserved_bytes.all.current"),
+                ("peak_reserved_bytes", "reserved_bytes.all.peak"),
+            ):
+                if flat in stats:
+                    stats[nested] = stats[flat]
+            return stats
+
+        torch.cuda.memory_allocated = lambda device=None: _flagos_mem.memory_allocated(
+            _device_index(device)
+        )
+        torch.cuda.memory_reserved = lambda device=None: _flagos_mem.memory_reserved(
+            _device_index(device)
+        )
+        torch.cuda.memory_stats = _memory_stats
+        torch.cuda.max_memory_allocated = lambda device=None: _memory_stats(device).get(
+            "peak_allocated_bytes", 0
+        )
+        torch.cuda.max_memory_reserved = lambda device=None: _memory_stats(device).get(
+            "peak_reserved_bytes", 0
+        )
+        torch.cuda.empty_cache = _flagos_mem.empty_cache
+        torch.cuda.reset_peak_memory_stats = lambda device=None: (
+            _flagos_mem.reset_peak_memory_stats(_device_index(device))
+        )
+        torch.cuda.reset_max_memory_allocated = torch.cuda.reset_peak_memory_stats
 
     # Inductor's autotuner constructs torch.cuda.Event directly. Its default
     # record path rejects the lightweight stream shim above, while flagos.Event
