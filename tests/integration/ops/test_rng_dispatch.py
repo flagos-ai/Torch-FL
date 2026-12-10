@@ -33,6 +33,8 @@ import pytest
 import torch
 import torch_fl  # noqa: F401
 
+from backend_conf import route_is_served
+
 
 def _is_musa() -> bool:
     return torch_fl._build_accelerator() == "musa"
@@ -599,10 +601,14 @@ class TestRngMultiDevice:
     """
 
     @staticmethod
-    def _second_device():
+    def _second_device(op=None):
         if torch_fl.flagos.device_count() < 2:
-            pytest.skip("needs at least 2 flagos devices")
-        return "flagos:1"
+            reason = "needs at least 2 flagos devices"
+        elif op and not route_is_served(op):
+            reason = f"wheel does not serve {op} on the device"
+        else:
+            return "flagos:1"
+        pytest.skip(reason)
 
     @pytest.mark.anyplatform
     @pytest.mark.main_ops
@@ -661,25 +667,25 @@ class TestRngMultiDevice:
 
     @pytest.mark.flaggems
     @pytest.mark.main_ops
-    @pytest.mark.xfail(
-        reason="FlagGems multinomial launches its Triton kernel against the wrong "
-        "device for any index != 0 -- 'Pointer argument (at 0) cannot be accessed "
-        "from Triton (cpu tensor?)' on flagos:1..7, fine on flagos:0. A device-context "
-        "bug on the FlagGems Triton path rather than an RNG one: the same op on the "
-        "native path is reproducible on every device. xfail (non-strict) so the "
-        "eventual fix surfaces as an xpass instead of being silently assumed. "
-        "RuntimeError is in `raises` because an unrouted multinomial may fail "
-        "earlier with 'DispatchStub: missing kernel for cuda'.",
-        strict=False,
-        raises=(ValueError, AssertionError, RuntimeError),
-    )
     def test_multinomial_on_second_device(self):
-        dev = self._second_device()
+        device = torch.device(self._second_device("multinomial"))
 
-        def op():
-            return torch.multinomial(torch.ones(10, device=dev), 5, replacement=True)
+        samples = []
+        with torch.flagos.device(0):
+            probabilities = torch.ones(10, device=device)
+            for _ in range(2):
+                torch.manual_seed(SEED)
+                assert torch.flagos.current_device() == 0
+                draw = torch.multinomial(probabilities, 5, replacement=True)
+                assert torch.flagos.current_device() == 0
+                assert draw.device == device
+                assert draw.dtype == torch.int64
+                assert draw.shape == (5,)
+                host_draw = draw.cpu()
+                assert ((0 <= host_draw) & (host_draw < probabilities.numel())).all()
+                samples.append(host_draw)
 
-        assert torch.equal(_draw(op, SEED), _draw(op, SEED))
+        torch.testing.assert_close(samples[0], samples[1], rtol=0, atol=0)
 
 
 class TestRngDistribution:
