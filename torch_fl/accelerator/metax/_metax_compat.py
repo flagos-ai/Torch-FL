@@ -38,6 +38,7 @@ import ctypes
 import os
 import warnings
 from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version
 from typing import Union
 
 import torch
@@ -439,6 +440,31 @@ def _patch_memory_api(flagos):
     torch.cuda.memory_stats = torch.cuda.memory.memory_stats = stats
 
 
+def _select_pinned_triton_lowering():
+    """Keep the verified lowering baseline for the pinned MetaX compiler."""
+    if "TRITON_OVERRIDE_ARCH" in os.environ:
+        return
+    for distribution in ("flagtree", "flagtree-metax"):
+        try:
+            installed = version(distribution)
+        except PackageNotFoundError:
+            continue
+        if installed == "0.7.0.post2+metax3.6":
+            break
+    else:
+        return
+    if any(
+        major * 10 + minor > 100
+        for major, minor in (
+            torch.cuda.get_device_capability(index)
+            for index in range(torch.cuda.device_count())
+        )
+    ):
+        # The pinned matmul lowering rejects capabilities above 100. Keep the
+        # device property and the cucc JIT target as reported by MACA.
+        os.environ.setdefault("TRITON_OVERRIDE_ARCH", "sm80")
+
+
 def _patch_registered_device():
     """Bind device queries and events after the public runtime is registered."""
     flagos = getattr(torch, "flagos", None)
@@ -450,6 +476,7 @@ def _patch_registered_device():
     if getattr(flagos, "Event", None) is not None:
         torch.cuda.Event = flagos.Event
     _patch_memory_api(flagos)
+    _select_pinned_triton_lowering()
     _patch_extension_toolchain()
 
 

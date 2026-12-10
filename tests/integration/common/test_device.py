@@ -76,7 +76,14 @@ def test_device_queries_inside_fullgraph_compile():
 
 @pytest.mark.anyplatform
 def test_properties_memory_uses_the_runtime_byte_unit():
-    props = torch_fl.flagos.get_device_properties(0)
+    # On MetaX, the CUDA facade queries MACA directly while the FlagOS
+    # properties object fills this field from the allocator already.
+    properties = (
+        torch.cuda.get_device_properties
+        if torch_fl._build_config.ACCELERATOR == "metax"
+        else torch_fl.flagos.get_device_properties
+    )
+    props = properties(0)
     free, total = torch_fl.flagos.mem_get_info(0)
     assert 0 <= free <= total
     # The allocator may expose a quota below physical memory, but not more.

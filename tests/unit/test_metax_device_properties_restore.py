@@ -28,6 +28,7 @@ device -- only that the sequence of calls is the one that avoids it.
 
 import ctypes
 import importlib.util
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -297,3 +298,30 @@ def test_memory_facade_preserves_vendor_torch(monkeypatch, vendor_cuda):
     flagos.memory_stats = fail
     with pytest.raises(RuntimeError, match="allocator error"):
         cuda.memory_stats(0)
+
+
+@pytest.mark.parametrize(
+    "installed,capability,override,expected",
+    [
+        ("0.7.0.post2+metax3.6", (10, 2), None, "sm80"),
+        ("0.7.0.post2+metax3.6", (8, 0), None, None),
+        ("0.7.0.post2+metax3.6", (10, 2), "sm90", "sm90"),
+        ("0.8.0+metax3.6", (10, 2), None, None),
+    ],
+)
+def test_pinned_triton_lowering_keeps_real_device_capability(
+    monkeypatch, installed, capability, override, expected
+):
+    monkeypatch.setenv("TRITON_OVERRIDE_ARCH", "")
+    monkeypatch.delenv("TRITON_OVERRIDE_ARCH")
+    if override is not None:
+        monkeypatch.setenv("TRITON_OVERRIDE_ARCH", override)
+    monkeypatch.setattr(metax, "version", lambda name: installed)
+    cuda = SimpleNamespace(
+        device_count=lambda: 1,
+        get_device_capability=lambda device: capability,
+    )
+    monkeypatch.setattr(metax, "torch", SimpleNamespace(cuda=cuda))
+    metax._select_pinned_triton_lowering()
+    assert os.getenv("TRITON_OVERRIDE_ARCH") == expected
+    assert cuda.get_device_capability(0) == capability

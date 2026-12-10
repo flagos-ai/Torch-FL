@@ -18,6 +18,7 @@ MODULE = (
 @pytest.fixture
 def jit(monkeypatch, tmp_path):
     monkeypatch.delenv("CXX", raising=False)
+    monkeypatch.delenv("PYTORCH_NVCC", raising=False)
     monkeypatch.delenv("CUDA_HOME", raising=False)
     monkeypatch.delenv("TORCH_CUDA_ARCH_LIST", raising=False)
     cuda = SimpleNamespace(
@@ -100,14 +101,17 @@ def test_install_uses_real_bridge_and_is_idempotent(jit, monkeypatch):
     assert jit.extension.CUDA_HOME == str(jit.bridge)
     assert jit.cuda.get_arch_list() == ["sm_102"]
     assert __import__("os").environ["CXX"] == str(jit.bridge / "bin/cucc")
+    assert __import__("os").environ["PYTORCH_NVCC"] == str(jit.bridge / "bin/cucc")
     assert jit.module.install(jit.sdk)
     assert jit.extension._get_cuda_arch_flags is first
 
 
 def test_respects_explicit_host_compiler(jit, monkeypatch):
     monkeypatch.setenv("CXX", "/configured/compiler")
+    monkeypatch.setenv("PYTORCH_NVCC", "/configured/cuda-compiler")
     assert jit.module.install(jit.sdk)
     assert __import__("os").environ["CXX"] == "/configured/compiler"
+    assert __import__("os").environ["PYTORCH_NVCC"] == "/configured/cuda-compiler"
 
 
 def test_missing_development_tools_do_not_partially_install(jit):

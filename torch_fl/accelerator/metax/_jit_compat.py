@@ -96,6 +96,7 @@ def install(maca_path):
         cpp_extension._get_cuda_arch_flags,
         cpp_extension.CUDA_HOME,
         os.environ.get("CXX"),
+        os.environ.get("PYTORCH_NVCC"),
     )
     try:
         torch.cuda.get_arch_list = get_arch_list
@@ -104,6 +105,7 @@ def install(maca_path):
         if cpp_extension.CUDA_HOME is None:
             cpp_extension.CUDA_HOME = str(bridge)
         os.environ.setdefault("CXX", str(compiler))
+        os.environ.setdefault("PYTORCH_NVCC", str(compiler))
     except BaseException:
         (
             torch.cuda.get_arch_list,
@@ -111,11 +113,13 @@ def install(maca_path):
             cpp_extension._get_cuda_arch_flags,
             cpp_extension.CUDA_HOME,
             previous_cxx,
+            previous_nvcc,
         ) = previous
-        if previous_cxx is None:
-            os.environ.pop("CXX", None)
-        else:
-            os.environ["CXX"] = previous_cxx
+        for name, value in (("CXX", previous_cxx), ("PYTORCH_NVCC", previous_nvcc)):
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
         raise
     _installed = True
     return True
