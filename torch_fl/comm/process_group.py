@@ -775,10 +775,18 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         """
         nccl_cls = getattr(torch.distributed, "ProcessGroupNCCL", None)
         if nccl_cls is not None:
+
+            class FlagOSProcessGroupNCCL(nccl_cls):
+                def eager_connect_single_device(self, device):
+                    # Keep the concrete NCCL binding for c10d's subgroup APIs.
+                    if device.type in _HOST_STAGED_TYPES:
+                        device = torch.device("cuda", device.index)
+                    return super().eager_connect_single_device(device)
+
             opts = nccl_cls.Options()
             if timeout is not None:
                 opts._timeout = timeout
-            self._inner = nccl_cls(store, rank, world_size, opts)
+            self._inner = FlagOSProcessGroupNCCL(store, rank, world_size, opts)
             return True
 
         # A CPU-only torch wheel does not expose ProcessGroupNCCL (built without
