@@ -28,6 +28,7 @@
 #include "../fallback.h"
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/ReduceOpsUtils.h>
+#include <ATen/native/ScatterGatherChecks.h>
 #include "../device_boxing.h"
 #include "../backends/flagos/python_op_caller.h"
 #include "../backends/flagos/typed_source_host.h"
@@ -2621,33 +2622,96 @@ at::Tensor & IndexReduceInplaceKernelPython(at::Tensor & self, int64_t dim, cons
 
 at::Tensor GatherKernelPython(const at::Tensor & self, int64_t dim, const at::Tensor & index, bool sparse_grad) {
 #if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)
-  TORCH_CHECK(self.dim() > 0 && self.dim() <= 8 && index.dim() == self.dim(),
-              "gather(): expected matching input/index ranks in [1, 8]");
-  TORCH_CHECK(index.device() == self.device(), "gather(): index device must match input");
-  TORCH_CHECK(index.scalar_type() == at::kLong, "gather(): index must be int64");
   dim = at::maybe_wrap_dim(dim, self.dim());
-  for (int64_t axis = 0; axis < self.dim(); ++axis) {
-    TORCH_CHECK(axis == dim || index.size(axis) <= self.size(axis),
-                "gather(): index shape exceeds input outside gather dimension");
-  }
   if (index.numel() == 0) return at::empty(index.sizes(), self.options());
-  const auto extrema = at::aminmax(index);
+  TORCH_CHECK(index.device() == self.device(), "gather(): index device must match input");
+  at::native::scatter_gather_dtype_check("gather", self, index);
+  at::native::gather_shape_check(self, dim, index);
+  const auto source = self.dim() == 0 ? self.unsqueeze(0) : self;
+  const auto dense = index.contiguous().to(at::kLong);
+  const auto positions = dense.dim() == 0 ? dense.unsqueeze(0) : dense;
+  // Reduce the logical indices with unit stride, including expanded inputs.
+  const auto extrema = at::aminmax(positions);
   TORCH_CHECK_INDEX(std::get<0>(extrema).item<int64_t>() >= 0 &&
-                   std::get<1>(extrema).item<int64_t>() < self.size(dim),
+                   std::get<1>(extrema).item<int64_t>() < source.size(dim),
                    "gather(): index out of bounds");
+  if (source.dim() > 8) {
+    // Pack logical coordinates into a rank-one gather on the device.
+    const auto packed = source.contiguous();
+    auto offsets = positions * packed.stride(dim);
+    for (int64_t axis = 0; axis < positions.dim(); ++axis) {
+      if (axis == dim || positions.size(axis) == 1) continue;
+      std::vector<int64_t> shape(positions.dim(), 1);
+      shape[axis] = positions.size(axis);
+      const auto coordinates = at::arange(shape[axis], positions.options());
+      offsets = offsets + coordinates.view(shape) * packed.stride(axis);
+    }
+    return GatherKernelPython(packed.view({-1}), 0, offsets.reshape({-1}), sparse_grad)
+        .reshape(index.sizes());
+  }
+#else
+  const auto& source = self;
+  const auto& positions = index;
 #endif
-  auto result = CallPythonOp_GenericKw("flag_gems.gather", {self, dim, index}, {PyKwarg{"sparse_grad", sparse_grad}});
+  auto result = CallPythonOp_GenericKw("flag_gems.gather", {source, dim, positions}, {PyKwarg{"sparse_grad", sparse_grad}});
   UnboxToFlagos(result);
+#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)
+  return result.reshape(index.sizes());
+#else
   return result;
+#endif
 }
 at::Tensor IndexTensorKernelPython(const at::Tensor & self, const c10::List<::std::optional<at::Tensor>> & indices) {
-  auto result = CallPythonOp_Generic("flag_gems.index", {self, indices});
+#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)
+  auto normalized = indices.copy();
+  int64_t axis = 0;
+  for (const auto i : c10::irange(indices.size())) {
+    const auto entry = indices.get(i);
+    if (!entry || !entry->defined()) {
+      ++axis;
+      continue;
+    }
+    const auto& index = *entry;
+    if (index.scalar_type() == at::kBool || index.scalar_type() == at::kByte) {
+      axis += index.dim();
+      continue;
+    }
+    if (axis < self.dim() && index.numel() &&
+        (index.scalar_type() == at::kInt || index.scalar_type() == at::kLong)) {
+      const auto positions = index.contiguous().to(at::kLong);
+      const int64_t extent = self.size(axis);
+      const auto [minimum, maximum] = at::aminmax(positions);
+      const int64_t lower = minimum.item<int64_t>();
+      TORCH_CHECK_INDEX(lower >= -extent && maximum.item<int64_t>() < extent,
+                        "index is out of bounds for dimension ", axis,
+                        " with size ", extent);
+      normalized.set(i, lower < 0
+          ? at::where(positions.lt(0), positions + extent, positions) : positions);
+    }
+    ++axis;
+  }
+#else
+  const auto& normalized = indices;
+#endif
+  auto result = CallPythonOp_Generic("flag_gems.index", {self, normalized});
   UnboxToFlagos(result);
   return result;
 }
 static TypedSourceSlot IndexSelectFnSource("aten::index_select", "flag_gems.index_select", "af78f329cf01652caea1a4449340142c3e8cbead1efd1eab03b287ae65b35849", "{\"abi\": \"af78f329cf01652caea1a4449340142c3e8cbead1efd1eab03b287ae65b35849\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.index_select\", \"op\": \"aten::index_select\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor IndexSelectKernelPython(const at::Tensor & self, int64_t dim, const at::Tensor & index) {
 #if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)
+  if (index.numel() == 0) {
+    TORCH_CHECK(index.dim() <= 1, "index_select(): index must be a vector");
+    TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,
+                "index_select(): index must be int32 or int64");
+    dim = at::maybe_wrap_dim(dim, self.dim());
+    if (self.dim() == 0) {
+      TORCH_CHECK_INDEX(false, "index_select(): index to scalar can have only 1 value");
+    }
+    auto shape = self.sizes().vec();
+    shape[dim] = 0;
+    return at::empty(shape, self.options());
+  }
   const bool select_rows = self.dim() == 2 && (dim == 0 || dim == -2);
   const auto source = select_rows ? self.contiguous() : self;
   const auto positions = index.contiguous();

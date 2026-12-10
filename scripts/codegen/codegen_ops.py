@@ -1351,25 +1351,6 @@ def gen_flaggems_python_kernel(
         return expression
 
     def finish(body, prelude=""):
-        if op == "gather":
-            prelude += (
-                "#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)\n"
-                "  TORCH_CHECK(self.dim() > 0 && self.dim() <= 8 && index.dim() == self.dim(),\n"
-                '              "gather(): expected matching input/index ranks in [1, 8]");\n'
-                '  TORCH_CHECK(index.device() == self.device(), "gather(): index device must match input");\n'
-                '  TORCH_CHECK(index.scalar_type() == at::kLong, "gather(): index must be int64");\n'
-                "  dim = at::maybe_wrap_dim(dim, self.dim());\n"
-                "  for (int64_t axis = 0; axis < self.dim(); ++axis) {\n"
-                "    TORCH_CHECK(axis == dim || index.size(axis) <= self.size(axis),\n"
-                '                "gather(): index shape exceeds input outside gather dimension");\n'
-                "  }\n"
-                "  if (index.numel() == 0) return at::empty(index.sizes(), self.options());\n"
-                "  const auto extrema = at::aminmax(index);\n"
-                "  TORCH_CHECK_INDEX(std::get<0>(extrema).item<int64_t>() >= 0 &&\n"
-                "                   std::get<1>(extrema).item<int64_t>() < self.size(dim),\n"
-                '                   "gather(): index out of bounds");\n'
-                "#endif\n"
-            )
         if op == "argmin":
             prelude += (
                 '  TORCH_CHECK(!self.is_complex(), "argmin(): does not support complex input");\n'
@@ -2023,10 +2004,93 @@ def gen_flaggems_python_kernel(
     # Normalize layouts before either the typed or boxed FlagGems call.
     native_names = passed_names[:]
     layout_prelude, layout_names = _dot_contract_prelude(op, args)
+    if op == "gather":
+        layout_prelude += (
+            "#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            "  dim = at::maybe_wrap_dim(dim, self.dim());\n"
+            "  if (index.numel() == 0) return at::empty(index.sizes(), self.options());\n"
+            '  TORCH_CHECK(index.device() == self.device(), "gather(): index device must match input");\n'
+            '  at::native::scatter_gather_dtype_check("gather", self, index);\n'
+            "  at::native::gather_shape_check(self, dim, index);\n"
+            "  const auto source = self.dim() == 0 ? self.unsqueeze(0) : self;\n"
+            "  const auto dense = index.contiguous().to(at::kLong);\n"
+            "  const auto positions = dense.dim() == 0 ? dense.unsqueeze(0) : dense;\n"
+            "  // Reduce the logical indices with unit stride, including expanded inputs.\n"
+            "  const auto extrema = at::aminmax(positions);\n"
+            "  TORCH_CHECK_INDEX(std::get<0>(extrema).item<int64_t>() >= 0 &&\n"
+            "                   std::get<1>(extrema).item<int64_t>() < source.size(dim),\n"
+            '                   "gather(): index out of bounds");\n'
+            "  if (source.dim() > 8) {\n"
+            "    // Pack logical coordinates into a rank-one gather on the device.\n"
+            "    const auto packed = source.contiguous();\n"
+            "    auto offsets = positions * packed.stride(dim);\n"
+            "    for (int64_t axis = 0; axis < positions.dim(); ++axis) {\n"
+            "      if (axis == dim || positions.size(axis) == 1) continue;\n"
+            "      std::vector<int64_t> shape(positions.dim(), 1);\n"
+            "      shape[axis] = positions.size(axis);\n"
+            "      const auto coordinates = at::arange(shape[axis], positions.options());\n"
+            "      offsets = offsets + coordinates.view(shape) * packed.stride(axis);\n"
+            "    }\n"
+            "    return GatherKernelPython(packed.view({-1}), 0, offsets.reshape({-1}), sparse_grad)\n"
+            "        .reshape(index.sizes());\n"
+            "  }\n"
+            "#else\n"
+            "  const auto& source = self;\n"
+            "  const auto& positions = index;\n"
+            "#endif\n"
+        )
+        layout_names.update(self="source", index="positions")
+    if op == "index.Tensor":
+        layout_prelude += (
+            "#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            "  auto normalized = indices.copy();\n"
+            "  int64_t axis = 0;\n"
+            "  for (const auto i : c10::irange(indices.size())) {\n"
+            "    const auto entry = indices.get(i);\n"
+            "    if (!entry || !entry->defined()) {\n"
+            "      ++axis;\n"
+            "      continue;\n"
+            "    }\n"
+            "    const auto& index = *entry;\n"
+            "    if (index.scalar_type() == at::kBool || index.scalar_type() == at::kByte) {\n"
+            "      axis += index.dim();\n"
+            "      continue;\n"
+            "    }\n"
+            "    if (axis < self.dim() && index.numel() &&\n"
+            "        (index.scalar_type() == at::kInt || index.scalar_type() == at::kLong)) {\n"
+            "      const auto positions = index.contiguous().to(at::kLong);\n"
+            "      const int64_t extent = self.size(axis);\n"
+            "      const auto [minimum, maximum] = at::aminmax(positions);\n"
+            "      const int64_t lower = minimum.item<int64_t>();\n"
+            "      TORCH_CHECK_INDEX(lower >= -extent && maximum.item<int64_t>() < extent,\n"
+            '                        "index is out of bounds for dimension ", axis,\n'
+            '                        " with size ", extent);\n'
+            "      normalized.set(i, lower < 0\n"
+            "          ? at::where(positions.lt(0), positions + extent, positions) : positions);\n"
+            "    }\n"
+            "    ++axis;\n"
+            "  }\n"
+            "#else\n"
+            "  const auto& normalized = indices;\n"
+            "#endif\n"
+        )
+        layout_names.update(indices="normalized")
     if op == "index_select":
         # The MetaX row fast path reads dense rows and indices at unit stride.
         layout_prelude += (
             "#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            "  if (index.numel() == 0) {\n"
+            '    TORCH_CHECK(index.dim() <= 1, "index_select(): index must be a vector");\n'
+            "    TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,\n"
+            '                "index_select(): index must be int32 or int64");\n'
+            "    dim = at::maybe_wrap_dim(dim, self.dim());\n"
+            "    if (self.dim() == 0) {\n"
+            '      TORCH_CHECK_INDEX(false, "index_select(): index to scalar can have only 1 value");\n'
+            "    }\n"
+            "    auto shape = self.sizes().vec();\n"
+            "    shape[dim] = 0;\n"
+            "    return at::empty(shape, self.options());\n"
+            "  }\n"
             "  const bool select_rows = self.dim() == 2 && (dim == 0 || dim == -2);\n"
             "  const auto source = select_rows ? self.contiguous() : self;\n"
             "  const auto positions = index.contiguous();\n"
@@ -2299,6 +2363,13 @@ def gen_flaggems_python_kernel(
             "  return result;",
         )
 
+    if op == "gather":
+        body = body.replace(
+            "  return result;",
+            "#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            "  return result.reshape(index.sizes());\n"
+            "#else\n  return result;\n#endif",
+        )
     # Ordered: the host escape returns before the padding runs, because a dtype
     # this route cannot serve at all should not pay for a pad it will not use.
     host_lines = _host_matmul_prelude(op, args, ret_type)
@@ -3005,6 +3076,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
     for header in (
         "#include <ATen/ExpandUtils.h>",
         "#include <ATen/native/CPUFallback.h>",
+        "#include <ATen/native/ScatterGatherChecks.h>",
         "#include <ATen/native/ReduceOpsUtils.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
         '#include "../fallback.h"',
