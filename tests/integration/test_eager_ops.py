@@ -597,3 +597,46 @@ def test_queued_ops_keep_view_storage_alive(require_ops, use_side_stream):
     stream.synchronize()
     for index, output in enumerate(results):
         assert_exact(output, -(cpu + index).reshape(8, 16))
+
+
+@pytest.mark.skipif(
+    torch_fl._platform.build_info().vendor != "hygon",
+    reason="Checks the Hygon FP64 infinity classification route",
+)
+@pytest.mark.parametrize(
+    "view",
+    [
+        pytest.param(lambda t: t[1], id="dense"),
+        pytest.param(lambda t: t[1].T, id="transposed"),
+        pytest.param(lambda t: t[..., 1], id="offset-strided"),
+        pytest.param(lambda t: t[1, 1:2].expand(3, -1), id="expanded"),
+        pytest.param(lambda t: t[1, 1, 0], id="scalar"),
+        pytest.param(lambda t: t[1, :0], id="empty"),
+        pytest.param(lambda t: torch._neg_view(t[1]), id="lazy-negative"),
+    ],
+)
+def test_hygon_isinf_preserves_fp64_classification(view):
+    largest = torch.finfo(torch.float64).max
+    special = torch.tensor(
+        [
+            float("inf"),
+            -float("inf"),
+            float("nan"),
+            -0.0,
+            1e100,
+            -1e100,
+            largest,
+            -largest,
+        ],
+        dtype=torch.float64,
+    )
+    # The low mantissa bits distinguish these NaNs from infinity.
+    payloads = torch.tensor(
+        [0x7FF0000000000001, -0x000FFFFFFFFFFFFF], dtype=torch.int64
+    ).view(torch.float64)
+    values = torch.cat((special, payloads, torch.zeros(2, dtype=torch.float64)))
+    host = values.reshape(1, 3, 4).repeat(2, 1, 1)
+    expected = torch.isinf(view(host))
+    actual = torch.isinf(view(host.to(DEVICE)))
+    assert actual.stride() == expected.stride()
+    assert_exact(actual, expected)

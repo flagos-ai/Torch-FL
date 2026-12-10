@@ -2649,6 +2649,18 @@ at::Tensor IsinTensorTensorKernelPython(const at::Tensor & elements, const at::T
 
 static TypedSourceSlot IsinfFnSource("aten::isinf", "flag_gems.isinf", "c9df3a2c4c5b782e2e2f4e6ead4a66eacfb7dccae746398b35a19a177df10f4e", "{\"abi\": \"c9df3a2c4c5b782e2e2f4e6ead4a66eacfb7dccae746398b35a19a177df10f4e\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.isinf\", \"op\": \"aten::isinf\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor IsinfKernelPython(const at::Tensor & self) {
+#if defined(USE_DCU)
+  // FlagGems 5.4.0 narrows Double before classification. Keep this
+  // path until a published wheel with the FP64 fix passes the Hygon tests.
+  if (self.scalar_type() == at::kDouble) {
+    constexpr int64_t signless = 0x7fff'ffff'ffff'ffff;
+    constexpr int64_t infinity_bits = 0x7ff0'0000'0000'0000;
+    const auto source = self.is_neg() ? self._neg_view() : self;
+    const auto magnitude = source.view(at::kLong).bitwise_and(signless);
+    // Comparing with zero remains exact if FlagGems narrows the residual.
+    return magnitude.bitwise_xor(infinity_bits).eq(0);
+  }
+#endif
   auto result = IsinfFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.isinf", {self}); }, static_cast<const at::Tensor&>(self));
   UnboxToFlagos(result);
   return result;

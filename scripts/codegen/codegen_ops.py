@@ -1326,7 +1326,22 @@ def gen_flaggems_python_kernel(
         return expression
 
     def finish(body, prelude=""):
-        if op == "argmin":
+        if op == "isinf":
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  // FlagGems 5.4.0 narrows Double before classification. Keep this\n"
+                "  // path until a published wheel with the FP64 fix passes the Hygon tests.\n"
+                "  if (self.scalar_type() == at::kDouble) {\n"
+                "    constexpr int64_t signless = 0x7fff'ffff'ffff'ffff;\n"
+                "    constexpr int64_t infinity_bits = 0x7ff0'0000'0000'0000;\n"
+                "    const auto source = self.is_neg() ? self._neg_view() : self;\n"
+                "    const auto magnitude = source.view(at::kLong).bitwise_and(signless);\n"
+                "    // Comparing with zero remains exact if FlagGems narrows the residual.\n"
+                "    return magnitude.bitwise_xor(infinity_bits).eq(0);\n"
+                "  }\n"
+                "#endif\n"
+            )
+        elif op == "argmin":
             prelude += (
                 '  TORCH_CHECK(!self.is_complex(), "argmin(): does not support complex input");\n'
                 '  TORCH_CHECK(self.scalar_type() != at::kBool, "argmin(): does not support bool input");\n'
@@ -3006,6 +3021,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("max.dim", "tuple_return", set()),
         ("min", "functional_pure", set()),
         ("min.dim", "tuple_return", set()),
+        ("isinf", "functional_pure", set()),
     ):
         func = funcs[op]
         with local.parametrize(
@@ -3062,6 +3078,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "transpose.int": "transpose",
                 "unsqueeze": "unsqueeze",
                 "slice.Tensor": "slice",
+                "isinf": "isinf",
                 **FLAGGEMS_REDUCTION_ADAPTERS,
             }[op]
         )
