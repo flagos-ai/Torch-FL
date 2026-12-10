@@ -14,10 +14,13 @@
 
 """Copy flagos tensors and compare them with the same CPU inputs."""
 
+import operator
 from functools import partial
+from multiprocessing.reduction import ForkingPickler
 
 import pytest
 import torch
+import torch.multiprocessing as mp
 
 import torch_fl  # noqa: F401 -- importing claims the flagos device
 from torch_fl._platform import build_info
@@ -104,6 +107,43 @@ def test_non_contiguous_source_round_trip():
     assert not transposed_cpu.is_contiguous()
     device = transposed_cpu.to(DEVICE)
     torch.testing.assert_close(device.cpu(), transposed_cpu)
+
+
+@pytest.mark.anyplatform
+def test_multiprocessing_rejects_flagos_storage():
+    tensor = torch.tensor([1.0, 2.0]).to(DEVICE)
+    message = r"Cannot share FlagOS storage \(flagos:0\) through multiprocessing"
+    process = mp.get_context("spawn").Process(
+        target=operator.setitem, args=(tensor, 0, 3.0)
+    )
+    with pytest.raises(RuntimeError, match=message):
+        process.start()
+    for storage in (
+        tensor.untyped_storage(),
+        tensor._typed_storage(),
+        torch.empty(0, device=DEVICE).untyped_storage(),
+    ):
+        with pytest.raises(RuntimeError, match=message):
+            ForkingPickler.dumps(storage)
+
+
+@pytest.mark.anyplatform
+def test_multiprocessing_still_shares_cpu_tensors():
+    tensor = torch.tensor([1.0, 2.0])
+    process = mp.get_context("spawn").Process(
+        target=operator.setitem, args=(tensor, 0, 3.0)
+    )
+    process.start()
+    try:
+        process.join(timeout=30)
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join()
+        process.close()
+
+    torch.testing.assert_close(tensor, torch.tensor([3.0, 2.0]))
 
 
 @pytest.fixture(params=("ordinary", "native"))

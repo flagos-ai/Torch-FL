@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PyTorch DDP and DataParallel adapters for PrivateUse1 models."""
+"""PyTorch parallelism adapters for PrivateUse1 models."""
 
 import functools
 import sys
@@ -99,6 +99,25 @@ def install_ddp():
 # "privateuseone" is the raw name a tensor can still carry from before the
 # rename (or from a wheel whose rename never ran).
 _FLAGOS_DEVICE_TYPES = ("flagos", "privateuseone")
+
+
+def install_multiprocessing_guard():
+    """Reject FlagOS storage before PyTorch tries CPU shared memory."""
+    from multiprocessing.reduction import ForkingPickler
+
+    from torch import UntypedStorage
+    from torch.multiprocessing.reductions import reduce_storage
+
+    def reduce_untyped_storage(storage):
+        if storage.device.type in _FLAGOS_DEVICE_TYPES:
+            raise RuntimeError(
+                f"Cannot share FlagOS storage ({storage.device}) through multiprocessing. "
+                "Pass tensor data as tensor.detach().cpu() and move it to FlagOS in the child process."
+            )
+        return reduce_storage(storage)
+
+    # PyTorch's tensor and typed storage reducers both pickle an UntypedStorage.
+    ForkingPickler.register(UntypedStorage, reduce_untyped_storage)
 
 
 def _flagos_device_type_of_tensors(tensors):
