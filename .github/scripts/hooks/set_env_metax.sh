@@ -102,6 +102,9 @@ print(Path(torch.__file__).resolve().parent / "lib")
 PY
 )"
   export FLAGOS_VENDOR_TORCH_LIB
+  # The image's Bash startup script used to supply this for the /flagos
+  # branch. The probe above already asserted the pinned 2.10.0 base.
+  export TORCH_FL_VENDOR_TORCH_VERSION=2.10.0
   if ! /flagos/bin/python -m venv /opt/venv; then
     uv venv --clear --seed --python /flagos/bin/python /opt/venv
   fi
