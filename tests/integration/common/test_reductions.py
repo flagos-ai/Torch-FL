@@ -25,6 +25,19 @@ def test_empty_mean_keeps_reduction_shape(dim):
     )
 
 
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("shape", [(0,), (2, 0, 3)])
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_global_aminmax_requires_nonempty_input(shape, keepdim):
+    host = torch.empty(shape, dtype=torch.float32)
+    device = host.to("flagos:0")
+    with pytest.raises(RuntimeError) as expected:
+        torch.aminmax(host, keepdim=keepdim)
+    with pytest.raises(type(expected.value)) as actual:
+        torch.aminmax(device, keepdim=keepdim)
+    assert str(actual.value) == str(expected.value)
+
+
 DEVICE = torch.device("flagos:0")
 OPERATORS = {"argmin": "argmin", "max": "max.dim", "min": "min.dim"}
 
