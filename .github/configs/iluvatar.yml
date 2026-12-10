@@ -26,8 +26,8 @@ paths_watch:
   - .github/scripts/verify_iluvatar.py
 
 container_volumes:
-  - /usr/local/corex-4.5.0/lib64/libcuda.so.1:/usr/local/corex/lib64/libcuda.so.1:ro
-  - /usr/local/corex-4.5.0/lib64/libixml.so:/usr/local/corex/lib64/libixml.so:ro
+  - /usr/local/corex-4.5.0/lib64/libcuda.so.1:/usr/local/corex/lib/libcuda.so.1:ro
+  - /usr/local/corex-4.5.0/lib64/libixml.so:/usr/local/corex/lib/libixml.so:ro
   # The base's ixsmi is an empty placeholder. Triton matmul tuning calls it.
   - /usr/local/corex-4.5.0/bin/ixsmi:/usr/local/corex/bin/ixsmi:ro
 
