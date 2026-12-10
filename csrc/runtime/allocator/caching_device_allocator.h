@@ -4,6 +4,7 @@
 
 #include <c10/core/Allocator.h>
 #include <c10/core/Device.h>
+#include <c10/core/Storage.h>
 
 #include <macros.h>
 
@@ -11,6 +12,7 @@
 #include "block.h"
 #include "device_memory_interface.h"
 
+#include <cstdint>
 #include <deque>
 #include <atomic>
 #include <memory>
@@ -72,7 +74,21 @@ class FLAGOS_EXPORT CachingDeviceAllocator final : public at::Allocator {
   // Whether caching is enabled (controlled by env var).
   static bool is_enabled();
 
+  // NVIDIA captures use private pools until their executable graph is released.
+  void begin_graph_pool(int device, uint64_t capture_id);
+  void end_graph_pool(int device, uint64_t capture_id);
+  void release_graph_pool(int device, uint64_t capture_id);
+  bool retain_copy_during_capture(
+      int device, Stream_t stream, const c10::Storage& src, const c10::Storage& dst);
+
  private:
+  struct GraphPool {
+    BlockPool large_blocks{false};
+    BlockPool small_blocks{true};
+    std::unordered_map<const c10::StorageImpl*, c10::Storage> copy_storages;
+    bool capturing{true};
+  };
+
   // Per-device allocator state, each with its own lock.
   struct DeviceState {
     std::recursive_mutex mutex;
@@ -82,6 +98,8 @@ class FLAGOS_EXPORT CachingDeviceAllocator final : public at::Allocator {
     // Events waiting to be processed: (event, block)
     std::deque<std::pair<Event_t, Block*>> outstanding_events;
     AllocatorStats stats;
+    std::unordered_map<uint64_t, std::unique_ptr<GraphPool>> graph_pools;
+    size_t captures_underway{0};
 
     DeviceState() = default;
   };
@@ -100,7 +118,9 @@ class FLAGOS_EXPORT CachingDeviceAllocator final : public at::Allocator {
       int device);
 
   // Allocate a new segment from the device and create a block.
-  bool alloc_from_device(size_t size, Stream_t stream, int device, Block** out);
+  bool alloc_from_device(
+      size_t size, Stream_t stream, int device, DeviceState& state,
+      BlockPool& pool, Block** out);
 
   // Try to split a block if it's significantly larger than needed.
   void try_split_block(Block* block, size_t size);
@@ -127,6 +147,7 @@ class FLAGOS_EXPORT CachingDeviceAllocator final : public at::Allocator {
   std::unique_ptr<DeviceMemoryInterface> backend_;
   std::vector<std::unique_ptr<DeviceState>> device_states_;
   std::recursive_mutex device_states_mutex_;
+  std::atomic<size_t> active_captures_{0};
   std::atomic<bool> shut_down_{false};
 
   // Global pointer to the singleton, used by the static deleter.

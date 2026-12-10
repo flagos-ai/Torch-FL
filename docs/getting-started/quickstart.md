@@ -35,6 +35,12 @@ y = torch.randn(4, 4, device="flagos")
 y_cpu = y.cpu()  # Move back to CPU
 ```
 
+On NVIDIA Native Host, `copy_(..., non_blocking=True)` can enqueue a
+transfer between a pinned CPU buffer and a FlagOS tensor on the current
+FlagOS stream. Use matching shapes and dtypes and a dense memory layout.
+Wait for the transfer before reading or modifying the host buffer. Submit
+pinned host transfers outside CUDA Graph capture.
+
 ## Selecting a Device
 
 Use `torch.flagos.device()` to set the current device context:
@@ -62,6 +68,59 @@ x = torch.randn(1000, 1000, device="flagos")
 y = x @ x  # Asynchronous operation
 torch.flagos.synchronize()  # Wait for completion
 ```
+
+## ACLGraph on Ascend
+
+Use a non-default FlagOS stream to record a deterministic forward, then replay
+the captured operations on that stream. Keep inputs at the same addresses and
+use stream waits when passing inputs or outputs across streams.
+
+```python
+stream = torch.flagos.Stream()
+inputs = torch.ones(1024, device="flagos:0")
+stream.wait_stream(torch.flagos.current_stream())
+graph = torch.flagos.ACLGraph()
+result = graph.capture(lambda: (inputs + 1) * 2, stream=stream)
+graph.replay()
+graph.reset()
+```
+
+Reset waits for replay completion and releases capture-time intermediates. Run
+warmups on the capture stream before capture. Captured operations must stay on
+that device and stream. Blocking host transfers and generator-state operations
+are unavailable during capture.
+
+## CUDA Graphs on NVIDIA Native Host
+
+CPU-only PyTorch builds with the NVIDIA Native Host backend expose
+`torch.flagos.CUDAGraph`. Run any lazy initialization before capture and keep
+the graph's input tensors alive at their original addresses. Capture runs on
+the current non-default FlagOS stream. Replay enqueues work on the current
+stream of the capture device.
+
+```python
+import torch
+import torch_fl
+
+device = torch.device("flagos:0")
+side = torch.Stream(device=device)
+graph = torch.flagos.CUDAGraph()
+
+with side:
+    x = torch.arange(8, dtype=torch.float32).to(device)
+    x + 1  # Warm up operator and runtime resources.
+    side.synchronize()
+    y = graph.capture(lambda: x + 1)
+    graph.replay()
+
+graph.reset()  # Wait for replay and release the private graph allocations.
+print(y.cpu())
+```
+
+CUDA graph capture is for deterministic GPU operations. Order cross-stream
+inputs and outputs explicitly, and read the captured outputs after replay.
+Serialize host calls to each graph. Captured allocations use a private pool
+that is retained through executable teardown.
 
 ## Device Queries
 

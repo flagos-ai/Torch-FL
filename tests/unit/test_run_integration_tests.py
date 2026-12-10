@@ -14,6 +14,7 @@
 
 """Tests for the data-driven integration test runner."""
 
+import ctypes
 import importlib.util
 import json
 import os
@@ -466,6 +467,135 @@ def test_integration_runner_preserves_serial_plans(platform, enabled, ids):
         seen.append,
     )
     assert seen == list(range(len(ids)))
+
+
+@pytest.mark.parametrize(
+    ("device_count", "allocation_error"),
+    [(1, 0), (16, 0), (16, 2)],
+)
+def test_thead_runner_probes_the_required_devices(
+    monkeypatch, capsys, device_count, allocation_error
+):
+    monkeypatch.syspath_prepend(str(_RUNNER_PATH.parent))
+    scheduler = importlib.import_module("run_thead_integration_groups")
+    selected = []
+    released = []
+
+    class Runtime:
+        def cudaGetDeviceCount(self, output):
+            ctypes.cast(output, ctypes.POINTER(ctypes.c_int))[0] = device_count
+            return 0
+
+        def cudaDeviceGetPCIBusId(self, output, length, device):
+            output.value = f"0000:0{device + 5}:00.0".encode()
+            return 0
+
+        def cudaSetDevice(self, device):
+            selected.append(device)
+            return 0
+
+        def cudaMalloc(self, output, size):
+            assert size.value == 2 * 1024 * 1024
+            if selected[-1] == 1 and allocation_error:
+                return allocation_error
+            ctypes.cast(output, ctypes.POINTER(ctypes.c_void_p))[0] = selected[-1] + 1
+            return 0
+
+        def cudaFree(self, pointer):
+            released.append(pointer.value)
+            return 0
+
+    monkeypatch.setattr(scheduler, "_ppu_runtime", Runtime)
+    if device_count == 1:
+        with pytest.raises(RuntimeError, match="needs 2 visible devices"):
+            scheduler._probe_runner_devices(2)
+        assert selected == released == []
+        return
+    report = scheduler._probe_runner_devices(2)
+    assert report["count"] == device_count
+    assert report["buses"] == ["0000:05:00.0", "0000:06:00.0"]
+    assert selected == [0, 1]
+    if allocation_error:
+        assert report["failures"] == [None, ("cudaMalloc", allocation_error)]
+        assert released == [1]
+    else:
+        assert report["failures"] == [None, None]
+        assert released == [1, 2]
+        assert (
+            "Allocation and free succeeded on T-Head device 1"
+            in capsys.readouterr().out
+        )
+
+
+@pytest.mark.parametrize(
+    ("scenario", "error"),
+    [
+        ("healthy", None),
+        ("recovered", None),
+        ("other_error", "cudaMalloc returned 2"),
+        ("explicit_mask", "cudaMalloc returned 46"),
+        ("ignored_mask", "did not apply CUDA_VISIBLE_DEVICES=2"),
+        ("ignored_count", "did not apply CUDA_VISIBLE_DEVICES=2"),
+        ("all_unavailable", "fewer than two usable devices"),
+        ("pair_failed", "Could not verify T-Head devices"),
+    ],
+)
+def test_thead_runner_recovery_verifies_the_replacement_pair(
+    monkeypatch, tmp_path, capsys, scenario, error
+):
+    monkeypatch.syspath_prepend(str(_RUNNER_PATH.parent))
+    scheduler = importlib.import_module("run_thead_integration_groups")
+    buses = ["0000:05:00.0", "0000:06:00.0", "0000:07:00.0", "0000:08:00.0"]
+    environment_file = tmp_path / "github-env"
+    environment = {"GITHUB_ENV": str(environment_file)}
+    mask_variable = scheduler.DEVICE_MASK
+    if scenario == "explicit_mask":
+        environment[mask_variable] = "0,1"
+    calls = []
+
+    def probe(output, env, required):
+        mask = env.get(mask_variable)
+        calls.append((mask, required))
+        if required == 0:
+            return {"count": len(buses), "buses": buses, "failures": []}
+        if mask in (None, "0,1"):
+            failure = ("cudaMalloc", 2 if scenario == "other_error" else 46)
+            return {
+                "count": len(buses),
+                "buses": buses[:2],
+                "failures": [None, None if scenario == "healthy" else failure],
+            }
+        if mask == "2":
+            bus = buses[0] if scenario == "ignored_mask" else buses[2]
+            count = len(buses) if scenario == "ignored_count" else 1
+            return {"count": count, "buses": [bus], "failures": [("cudaMalloc", 46)]}
+        if mask == "3":
+            failure = ("cudaSetDevice", 46) if scenario == "all_unavailable" else None
+            return {"count": 1, "buses": [buses[3]], "failures": [failure]}
+        assert mask == "0,3"
+        return {
+            "count": 2,
+            "buses": [buses[0], buses[3]],
+            "failures": [
+                None,
+                ("cudaMalloc", 46) if scenario == "pair_failed" else None,
+            ],
+        }
+
+    monkeypatch.setattr(scheduler, "_runner_probe", probe)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            scheduler._check_runner_devices(tmp_path / "devices.json", environment)
+    else:
+        scheduler._check_runner_devices(tmp_path / "devices.json", environment)
+    if scenario == "recovered":
+        assert calls == [(None, 2), (None, 0), ("2", 1), ("3", 1), ("0,3", 2)]
+        assert environment_file.read_text() == f"{mask_variable}=0,3\n"
+        assert (
+            f"device 1 ({buses[1]}): cudaMalloc returned 46" in capsys.readouterr().out
+        )
+    else:
+        assert not environment_file.exists()
 
 
 @pytest.mark.parametrize("variant", ["isolated", "ignored", "aliased", "existing"])

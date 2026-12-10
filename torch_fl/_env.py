@@ -562,7 +562,7 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         SCOPE_RUNTIME,
         "1 (on)",
         "Allow the host-staged gloo inner backend: the last fallback tier when no "
-        "vendor communicator (FlagCX/NCCL/HCCL/MCCL) is available. It needs no "
+        "vendor communicator is available. It needs no "
         "vendor library but copies every flagos operand device->host->device. Set "
         "0 to fail loudly instead of staging",
     ),
