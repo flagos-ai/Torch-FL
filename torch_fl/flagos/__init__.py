@@ -289,6 +289,16 @@ def memory_reserved(device=None):
     return _C._memory_reserved(device)
 
 
+def max_memory_allocated(device=None):
+    """Return the real peak tensor allocation in bytes for the device."""
+    return memory_stats(_device_index(device))["peak_allocated_bytes"]
+
+
+def max_memory_reserved(device=None):
+    """Return the real peak allocator reservation in bytes for the device."""
+    return memory_stats(_device_index(device))["peak_reserved_bytes"]
+
+
 def mem_get_info(device=None):
     """Return physical free and total device memory in bytes."""
     return _C._mem_get_info(_device_index(device))
@@ -893,6 +903,8 @@ __all__ = [
     "memory_stats",
     "memory_allocated",
     "memory_reserved",
+    "max_memory_allocated",
+    "max_memory_reserved",
     "mem_get_info",
     "reset_peak_memory_stats",
     "get_device_properties",

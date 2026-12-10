@@ -72,3 +72,12 @@ def test_device_queries_inside_fullgraph_compile():
         tensor = torch.zeros(1, device=DEVICE)
         compiled = torch.compile(add_device_capability, backend="eager", fullgraph=True)
         torch.testing.assert_close(compiled(tensor), add_device_capability(tensor))
+
+
+@pytest.mark.anyplatform
+def test_properties_memory_uses_the_runtime_byte_unit():
+    props = torch_fl.flagos.get_device_properties(0)
+    free, total = torch_fl.flagos.mem_get_info(0)
+    assert 0 <= free <= total
+    # The allocator may expose a quota below physical memory, but not more.
+    assert total <= props.total_memory
