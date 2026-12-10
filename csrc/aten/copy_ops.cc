@@ -246,6 +246,11 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
     source = src.view(storage_type);
     destination = dst.view(storage_type);
   }
+  // The published copy can lower Bool stores as i8 conversions. Compute
+  // the Boolean value first to preserve nonzero values and canonical bytes.
+  if (dst_type == at::kBool && src_type != at::kBool) {
+    source = source.ne(0);
+  }
   if (source.is_alias_of(destination)) {
     // The published FlagGems copy declines shared storage even for disjoint
     // views. A temporary tensor keeps both launches on the device.
@@ -1270,7 +1275,14 @@ at::Tensor _to_copy(
 #endif
   } else if (src_is_flagos && dst_is_flagos) {
     int device_index = device.index() >= 0 ? device.index() : 0;
-    at::Tensor self_contig = self.contiguous();
+    // Dense views cover a single storage interval. Cast in physical order
+    // when the caller requests Preserve, then restore the original shape.
+    const bool preserve_strides = device == self.device() &&
+        memory_format == c10::MemoryFormat::Preserve && !self.is_contiguous() &&
+        self.is_non_overlapping_and_dense() && !self.is_conj() && !self.is_neg() &&
+        !self.has_names();
+    at::Tensor self_contig = preserve_strides
+        ? self.as_strided({self.numel()}, {1}) : self.contiguous();
     if (dtype != self.scalar_type()) {
 #if defined(USE_ASCEND) || defined(USE_TSINGMICRO) || defined(USE_GCU) || \
     defined(USE_MUSA) || defined(USE_BPU) || defined(USE_KUNLUNXIN) || \
@@ -1402,6 +1414,9 @@ at::Tensor _to_copy(
         CrossDeviceMemcpy(
             result.data_ptr(), self_contig.data_ptr(), nbytes, self_contig, result);
       }
+    }
+    if (preserve_strides) {
+      result = result.as_strided(self.sizes(), self.strides());
     }
   } else if (src_is_flagos && dst_is_cpu) {
     result = empty_for_copy(
