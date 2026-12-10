@@ -230,6 +230,9 @@ install_flag_gems
 # runtime image. Functional CI does not exercise FlagCX collectives, so leave
 # the optional backend out instead of installing an unmeasured wheel.
 echo "::notice::FlagCX is not installed for the Enflame runtime image; collectives are not validated"
+# torch_fl._C is built after this script provisions the environment; keep
+# the backend autoload disabled for later workflow steps.
+export TORCH_DEVICE_BACKEND_AUTOLOAD=0
 
 # FlagGems' own runtime deps, installed one at a time for the IncompleteRead
 # reason above. numpy is deliberately not listed: the CPU torch wheel does not
