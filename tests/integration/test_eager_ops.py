@@ -169,6 +169,24 @@ def test_cat_preserves_narrow_views_and_layout(require_ops, repeated):
     assert_exact(actual, expected)
 
 
+@pytest.mark.parametrize("host_shape", [(0,), (2, 4)])
+@pytest.mark.parametrize("host_first", [False, True])
+def test_kunlunxin_cat_rejects_mixed_devices(routes, host_shape, host_first):
+    if routes("Float").get("cat") != "kunlunxin":
+        pytest.skip("Requires the installed Kunlunxin cat kernel")
+    reference = values((2, 4))
+    device_value = reference.to(DEVICE)
+    host_value = torch.empty(host_shape, dtype=FP32)
+    inputs = (host_value, device_value) if host_first else (device_value, host_value)
+    with pytest.raises(
+        RuntimeError, match="Expected all tensors to be on the same device"
+    ):
+        torch.cat(inputs)
+    assert_exact(
+        torch.cat((device_value, device_value)), torch.cat((reference, reference))
+    )
+
+
 @pytest.mark.parametrize("shape", [(2, 37, 64, 32), (3, 17, 33, 65)])
 def test_bf16_bmm_with_transposed_rhs(require_ops, shape):
     require_ops("BFloat16", "bmm")
