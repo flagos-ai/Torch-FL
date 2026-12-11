@@ -622,6 +622,10 @@ if(FLAGOS_TORCH_LINKS_LIBTORCH_CUDA)
 endif()
 
 set(_torch_fl_link_libs torch_cpu_library torch_python_library flagos ${CUDA_RUNTIME_LIB})
+if(FLAGOS_NATIVE_HOSTS AND (_flagos_is_cuda OR _flagos_is_ppu))
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_CUDA_GRAPHS=1)
+  target_sources(${LIBRARY_NAME} PRIVATE native_host/cuda_graph.cc)
+endif()
 if(_flagos_is_cuda)
   if(FLAGOS_NATIVE_HOSTS)
     target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_NVIDIA_GRAPHS=1)
@@ -630,7 +634,6 @@ if(_flagos_is_cuda)
       flagos_add_nvidia_fa3(${LIBRARY_NAME} "$ENV{FLAGOS_NVIDIA_FA3_SOURCE}")
     endif()
     target_sources(${LIBRARY_NAME} PRIVATE
-      native_host/backends/nvidia/cuda_graph.cc
       native_host/backends/nvidia/indexing.cu
       native_host/backends/nvidia/linalg.cc
       native_host/backends/nvidia/normalization.cu

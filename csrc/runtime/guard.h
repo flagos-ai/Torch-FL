@@ -11,6 +11,10 @@
 
 #include <flagos.h>
 
+#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#include <cuda_runtime_api.h>
+#endif
+
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 #include "runtime/functions.h"
 #endif
@@ -83,6 +87,12 @@
 #endif
 
 namespace c10::flagos {
+
+#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+constexpr unsigned kOwnedStreamFlags = cudaStreamNonBlocking;
+#else
+constexpr unsigned kOwnedStreamFlags = 0;
+#endif
 
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 FLAGOS_EXPORT void SetCudaGuardDevice(int device) noexcept;
@@ -298,7 +308,7 @@ struct GuardImpl final : public c10::impl::DeviceGuardImplInterface {
     }
     Stream_t stream = nullptr;
 #if FLAGOS_GUARD_HAS_OWNED_STREAM
-    TORCH_CHECK(::StreamCreateWithPriority(&stream, 0, priority) == Success,
+    TORCH_CHECK(::StreamCreateWithPriority(&stream, kOwnedStreamFlags, priority) == Success,
                 "accelerator stream creation failed");
 #else
     ::StreamCreateWithPriority(&stream, 0, priority);
@@ -365,7 +375,7 @@ struct GuardImpl final : public c10::impl::DeviceGuardImplInterface {
     c10::OptionalDeviceGuard device_guard;
     if (getDevice().index() != device) device_guard.reset_device(c10::Device(static_type, device));
     Stream_t stream = nullptr;
-    TORCH_CHECK(::StreamCreateWithPriority(&stream, 0, priority) == Success,
+    TORCH_CHECK(::StreamCreateWithPriority(&stream, kOwnedStreamFlags, priority) == Success,
                 "accelerator stream creation failed");
     return MakePlatformDeviceStream(device, stream);
 #else

@@ -65,8 +65,8 @@
 #include <macros.h>
 #include <runtime/allocator/caching_device_allocator.h>
 
-#ifdef FLAGOS_NATIVE_NVIDIA_GRAPHS
-#include <native_host/backends/nvidia/cuda_graph.h>
+#ifdef FLAGOS_NATIVE_CUDA_GRAPHS
+#include <native_host/cuda_graph.h>
 #endif
 
 #ifdef FLAGOS_NATIVE_ASCEND_GRAPHS
@@ -209,7 +209,7 @@ static PyObject* _reserveRngSeed(PyObject* self, PyObject* args) {
     generator = THPGenerator_Unwrap(generator_obj);
   }
   if (allow_cpu_generator && generator && generator->device().is_cpu()) {
-#ifdef FLAGOS_NATIVE_NVIDIA_GRAPHS
+#ifdef FLAGOS_NATIVE_CUDA_GRAPHS
     c10::flagos::check_cuda_graph_rng();
 #elif defined(FLAGOS_NATIVE_ASCEND_GRAPHS)
     c10::flagos::check_ascend_graph_rng();
@@ -627,7 +627,7 @@ PyObject* _flagos_from_blob(PyObject* self, PyObject* args) {
 }
 #endif  // USE_BPU
 
-#ifdef FLAGOS_NATIVE_NVIDIA_GRAPHS
+#ifdef FLAGOS_NATIVE_CUDA_GRAPHS
 namespace {
 constexpr auto kCudaGraphCapsule = "torch_fl.NativeCudaGraph";
 
@@ -923,7 +923,7 @@ static PyMethodDef methods[] = {
 #ifdef USE_BPU
     {"_flagos_from_blob", _flagos_from_blob, METH_VARARGS, nullptr},
 #endif
-#ifdef FLAGOS_NATIVE_NVIDIA_GRAPHS
+#ifdef FLAGOS_NATIVE_CUDA_GRAPHS
     {"_is_current_cuda_stream_capturing", _is_current_cuda_stream_capturing, METH_NOARGS, nullptr},
     {"_capture_cuda_graph", _capture_cuda_graph, METH_O, nullptr},
     {"_replay_cuda_graph", _replay_cuda_graph, METH_O, nullptr},
