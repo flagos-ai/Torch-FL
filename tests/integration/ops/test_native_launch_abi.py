@@ -38,6 +38,42 @@ def test_installed_backend_contract_matches_the_built_adapter():
     assert torch_fl.native_host.audit()["backend"] == record
 
 
+def test_cached_vector_norm_config_enqueues_natively_on_first_specialization(
+    monkeypatch,
+):
+    from triton import cdiv
+
+    native_host = torch_fl.native_host
+    hosts = native_host._hosts
+    provider = importlib.import_module("flag_gems.ops.vector_norm")
+    entry = provider.l2_norm_kernel
+    # Admit the published kernel and give the test an independent launch cache.
+    hosts.resolve(entry)
+    kernel = hosts.runtime.KernelEntry(entry, entry, compile_before_enqueue=True)
+    rows, columns = 13, 127
+    source = torch.arange(rows * columns, dtype=torch.float32).reshape(rows, columns)
+    source = (source.remainder(17) / 8).bfloat16()
+    value = source.to("flagos")
+    output = torch.empty(rows, dtype=value.dtype, device=value.device)
+    tuner = entry.fn
+    config = tuner.configs[-1]
+    tuning_key = (rows, columns, str(value.dtype), str(output.dtype))
+    monkeypatch.setitem(tuner.cache, tuning_key, config)
+
+    before = native_host.enqueue_origins()
+    kernel.run(
+        value, output, rows, columns, grid=lambda meta: (cdiv(rows, meta["BLOCK_M"]),)
+    )
+    after = native_host.enqueue_origins()
+
+    torch.testing.assert_close(output.cpu(), torch.linalg.vector_norm(source, dim=-1))
+    assert after["python"] == before["python"]
+    assert (
+        after["native"]["l2_norm_kernel"]
+        == before["native"].get("l2_norm_kernel", 0) + 1
+    )
+
+
 @pytest.mark.parametrize(
     "kind,value",
     [
