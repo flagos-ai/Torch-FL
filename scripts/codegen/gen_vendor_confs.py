@@ -1455,6 +1455,8 @@ NATIVE_TRITON_GAPS = {
         "vdot.out",
         "trace",
         "trace.out",
+        # The ACLNN route validates source length and writes strided views in place.
+        "masked_scatter_",
         # Native SWhere handles the scalar-broadcast FP32 norm backward.
         "where.self",
         # Safe softmax reuses its output through the native where route.

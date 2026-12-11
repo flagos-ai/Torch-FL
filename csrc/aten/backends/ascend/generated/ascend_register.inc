@@ -281,6 +281,7 @@
   m.impl("masked_fill.Tensor", WrapperMaskedFillTensor);
   m.impl("masked_fill_.Scalar", WrapperMaskedFillInplaceScalar);
   m.impl("masked_fill_.Tensor", WrapperMaskedFillInplaceTensor);
+  m.impl("masked_scatter_", WrapperMaskedScatterInplace);
   m.impl("masked_select", WrapperMaskedSelect);
   m.impl("max", WrapperMax);
   m.impl("max.dim", WrapperMaxDim);
