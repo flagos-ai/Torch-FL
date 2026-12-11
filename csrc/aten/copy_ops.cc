@@ -31,7 +31,7 @@
 #include "device_boxing.h"
 #if defined(FLAGOS_NATIVE_HOSTS) && ( \
     defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU) || \
-    defined(USE_KUNLUNXIN) || defined(USE_ILUVATAR))
+    defined(USE_KUNLUNXIN) || defined(USE_ILUVATAR) || defined(USE_GCU))
 #define FLAGOS_ASYNC_CONTIGUOUS_COPY 1
 #include "runtime/allocator/caching_device_allocator.h"
 #endif
@@ -777,6 +777,9 @@ void CopySameDevice(const at::Tensor& src, const at::Tensor& dst) {
   if (nbytes == 0) return;
 #if defined(USE_ASCEND)
   if (ascend::TryAsyncContiguousCopy(dst, src, nbytes)) return;
+#elif defined(USE_GCU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  if (c10::flagos::cuda_graph_capture_active() &&
+      TryAsyncContiguousCopy(dst, src, nbytes)) return;
 #elif defined(FLAGOS_ASYNC_CONTIGUOUS_COPY)
   if (TryAsyncContiguousCopy(dst, src, nbytes)) return;
 #endif

@@ -256,7 +256,8 @@ at::DataPtr CachingDeviceAllocator::allocate(size_t nbytes) {
       at::native::flagos::ascend::GetCurrentAclStreamForDevice(device));
 #elif defined(FLAGOS_ACCEL_CUDA) || defined(USE_CUDA) || defined(USE_MACA) || \
     defined(USE_MUSA) || \
-    ((defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_PPU)) && \
+    ((defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_PPU) || \
+      defined(FLAGOS_ACCEL_GCU)) && \
      defined(FLAGOS_NATIVE_HOSTS))
   // Keep native runtime pools separate per stream. Same-stream reuse is ordered by
   // the queue; a free block must not be handed to a different queue prematurely.
