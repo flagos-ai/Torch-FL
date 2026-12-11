@@ -3760,7 +3760,17 @@ static TypedSourceSlot NativeBatchNormFnSource("aten::native_batch_norm", "flag_
 
 static TypedSourceSlot NativeBatchNormBackwardFnSource("aten::native_batch_norm_backward", "flag_gems.batch_norm_backward", "28f1935f0a44c1707a89e56af8935a06b6e3a29a4096a8e6fc254cd7fc35b023", "{\"abi\": \"28f1935f0a44c1707a89e56af8935a06b6e3a29a4096a8e6fc254cd7fc35b023\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": null, \"type\": \"double\"}, {\"keyword\": null, \"type\": \"::std::array<bool,3>\"}], \"host\": \"flag_gems.batch_norm_backward\", \"op\": \"aten::native_batch_norm_backward\", \"outputs\": 3, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor,at::Tensor> NativeBatchNormBackwardKernelPython(const at::Tensor & grad_out, const at::Tensor & input, const ::std::optional<at::Tensor> & weight, const ::std::optional<at::Tensor> & running_mean, const ::std::optional<at::Tensor> & running_var, const ::std::optional<at::Tensor> & save_mean, const ::std::optional<at::Tensor> & save_invstd, bool train, double eps, ::std::array<bool,3> output_mask) {
-  auto result = NativeBatchNormBackwardFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems.batch_norm_backward", {grad_out, input, weight, running_mean, running_var, save_mean, save_invstd, train, eps, output_mask}, 3); }, static_cast<const at::Tensor&>(grad_out), static_cast<const at::Tensor&>(input), static_cast<const ::std::optional<at::Tensor>&>(weight), static_cast<const ::std::optional<at::Tensor>&>(running_mean), static_cast<const ::std::optional<at::Tensor>&>(running_var), static_cast<const ::std::optional<at::Tensor>&>(save_mean), static_cast<const ::std::optional<at::Tensor>&>(save_invstd), static_cast<const bool&>(train), static_cast<const double&>(eps), static_cast<const ::std::array<bool,3>&>(output_mask));
+#if !defined(USE_MUSA)
+  // The pinned training provider dereferences the input gradient even when it is masked.
+  auto provider_output_mask = output_mask;
+  provider_output_mask[0] = output_mask[0] || train;
+#else
+  const auto& provider_output_mask = output_mask;
+#endif
+  auto result = NativeBatchNormBackwardFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems.batch_norm_backward", {grad_out, input, weight, running_mean, running_var, save_mean, save_invstd, train, eps, provider_output_mask}, 3); }, static_cast<const at::Tensor&>(grad_out), static_cast<const at::Tensor&>(input), static_cast<const ::std::optional<at::Tensor>&>(weight), static_cast<const ::std::optional<at::Tensor>&>(running_mean), static_cast<const ::std::optional<at::Tensor>&>(running_var), static_cast<const ::std::optional<at::Tensor>&>(save_mean), static_cast<const ::std::optional<at::Tensor>&>(save_invstd), static_cast<const bool&>(train), static_cast<const double&>(eps), static_cast<const ::std::array<bool,3>&>(provider_output_mask));
+#if !defined(USE_MUSA)
+  if (train && !output_mask[0]) result[0] = at::Tensor();
+#endif
   UnboxToFlagos(result[0]);
   UnboxToFlagos(result[1]);
   UnboxToFlagos(result[2]);
