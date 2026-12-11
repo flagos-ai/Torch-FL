@@ -4,17 +4,21 @@
 
 #include "../device_memory_interface.h"
 
+#if !defined(FLAGOS_HYGON_SDK_ONLY)
 #include <c10/core/CachingDeviceAllocator.h>
 #include <c10/core/StreamGuard.h>
 #include <c10/core/impl/VirtualGuardImpl.h>
 
 #include <optional>
+#endif
 
 #include <cuda_runtime.h>
 
 namespace c10::flagos {
 
+#if !defined(FLAGOS_HYGON_SDK_ONLY)
 c10::DeviceAllocator* GetHygonCachingAllocator();
+#endif
 
 // DCU (Hygon, DTK) implementation of DeviceMemoryInterface.
 //
@@ -24,9 +28,8 @@ c10::DeviceAllocator* GetHygonCachingAllocator();
 // the same driver state the vendor's HIP kernels use, and no hipify is needed
 // for raw memory ops.
 //
-// Delegate caching and memory statistics to the DTK allocator. The allocator
-// initializes in a separate translation unit because the CUDA compatibility
-// headers conflict with the HIP headers.
+// SDK-only builds use the Torch-FL cache. Other DCU builds delegate to the
+// DTK Torch allocator, initialized in a separate translation unit.
 class DcuDeviceMemory final : public DeviceMemoryInterface {
  public:
   Error_t device_malloc(void** ptr, size_t size) override {
@@ -123,6 +126,7 @@ class DcuDeviceMemory final : public DeviceMemoryInterface {
     return (err == cudaSuccess) ? Success : ErrorUnknown;
   }
 
+#if !defined(FLAGOS_HYGON_SDK_ONLY)
   // --- Caching delegation to torch's own (HIP) device allocator ---
 
   bool provides_caching() const override { return true; }
@@ -187,6 +191,7 @@ class DcuDeviceMemory final : public DeviceMemoryInterface {
         c10::Device(c10::DeviceType::HIP, static_cast<c10::DeviceIndex>(device)),
         static_cast<c10::StreamId>(reinterpret_cast<uintptr_t>(stream)));
   }
+#endif
 };
 
 } // namespace c10::flagos

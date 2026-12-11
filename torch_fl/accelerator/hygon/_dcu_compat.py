@@ -104,6 +104,23 @@ def _load_hip():
     return None
 
 
+def hip_runtime_version() -> str:
+    """Report the HIP version supplied by the loaded DTK runtime."""
+    hip = _load_hip()
+    if hip is None:
+        return ""
+    version = ctypes.c_int()
+    try:
+        status = hip.hipRuntimeGetVersion(ctypes.byref(version))
+    except (AttributeError, OSError):
+        return ""
+    if status != 0 or version.value <= 0:
+        return ""
+    major, rest = divmod(version.value, 10_000_000)
+    minor, patch = divmod(rest, 100_000)
+    return f"{major}.{minor}.{patch}"
+
+
 def _hip_attribute(hip, attr, device_index, default=0):
     value = ctypes.c_int()
     try:

@@ -71,6 +71,7 @@ class BuildInfo(NamedTuple):
     native_hosts: bool = False
     platform_recorded: bool = False
     backend_config: str = ""
+    hygon_sdk_only: bool = False
 
     @property
     def vendor(self) -> str:
@@ -143,6 +144,7 @@ def _read_build_info(package: Path | None) -> BuildInfo:
         native_hosts=bool(getattr(record, "NATIVE_HOSTS", False)),
         platform_recorded=bool(platform),
         backend_config=str(getattr(record, "BACKEND_CONFIG", "")),
+        hygon_sdk_only=bool(getattr(record, "HYGON_SDK_ONLY", False)),
     )
 
 

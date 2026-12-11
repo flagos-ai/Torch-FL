@@ -78,13 +78,18 @@ function(flagos_write_build_config output kernel_sets)
   if(FLAGOS_NATIVE_HOSTS)
     set(_native_hosts true)
   endif()
+  set(_hygon_sdk_only false)
+  if(FLAGOS_HYGON_SDK_ONLY)
+    set(_hygon_sdk_only true)
+  endif()
   file(CONFIGURE OUTPUT "${output}" CONTENT [=[
 {
   "platform": "@FLAGOS_PLATFORM_ID@",
   "vendor": "@FLAGOS_PLATFORM_VENDOR@",
   "bundle_libdir": "@FLAGOS_BUNDLE_LIBDIR@",
   "kernels": [@_kernels@],
-  "native_hosts": @_native_hosts@
+  "native_hosts": @_native_hosts@,
+  "hygon_sdk_only": @_hygon_sdk_only@
 }
 ]=] @ONLY)
 endfunction()
