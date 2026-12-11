@@ -33,6 +33,21 @@ _dcu_compat = load_module(
     "torch_fl/accelerator/hygon/_dcu_compat.py", "_flagos_test_dcu_compat"
 )
 
+
+@pytest.mark.parametrize(
+    "status, encoded_version, expected",
+    [(0, 60_326_113, "6.3.26113"), (0, 0, ""), (1, 60_326_113, "")],
+)
+def test_sdk_hip_runtime_version(monkeypatch, status, encoded_version, expected):
+    def get_version(pointer):
+        ctypes.cast(pointer, ctypes.POINTER(ctypes.c_int))[0] = encoded_version
+        return status
+
+    hip = types.SimpleNamespace(hipRuntimeGetVersion=get_version)
+    monkeypatch.setattr(_dcu_compat, "_load_hip", lambda: hip)
+    assert _dcu_compat.hip_runtime_version() == expected
+
+
 _PATCHED_ATTRS = (
     "get_device_properties",
     "get_device_name",
