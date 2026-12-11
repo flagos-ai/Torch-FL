@@ -4,7 +4,9 @@
 """Compile metadata-only host programs and compare their Python semantics."""
 
 import builtins
+import functools
 import importlib.util
+import math
 from pathlib import Path
 import shutil
 import sys
@@ -36,6 +38,7 @@ ALLOWED_DTYPES = {torch.bfloat16, torch.float32, torch.int64}
 _ordered_datatypes = [torch.float32, torch.bfloat16, torch.float16]
 TRITON_LANGUAGE = None
 DTYPE_KERNEL = None
+POINTWISE_PROVIDER = None
 
 
 class StridedBuffer:
@@ -361,6 +364,40 @@ def device_query_host():
     return get_sm_count(), get_device_capability()
 
 
+def mixed_metadata_loop(count, ratio):
+    result = 0.0
+    for item in (count, ratio):
+        result += float(item)
+    else:
+        result *= 2.0
+    return result
+
+
+def distance_from_origin(sizes, strides):
+    result = 0
+    for size, stride in zip(sizes, strides):
+        if size > 1:
+            result += (size - 1) * stride
+    return result
+
+
+def product_of_dimensions(sizes, scale):
+    return functools.reduce(lambda left, right: left * right, sizes, scale)
+
+
+def rotate_launch_dimensions(sizes, tile):
+    launch = list(sizes)
+    first = launch.pop(0)
+    launch.extend([first, tile])
+    rows, cols, depth, width = launch
+    return sum(launch), rows * cols * depth, width
+
+
+def metadata_launch_limits(value, groups):
+    cap = math.ceil(math.sqrt(groups))
+    return cap, value.device.type, value.is_cuda, value.is_quantized
+
+
 PROGRAMS = (
     ReadOnly,
     Aliased,
@@ -378,7 +415,7 @@ PROGRAMS = (
 
 
 @pytest.fixture(scope="module")
-def compiled_hosts(tmp_path_factory):
+def compiled_hosts(tmp_path_factory, request):
     if not shutil.which("c++"):
         pytest.skip("metadata-host compiler validation requires a C++ compiler")
     from setuptools import Distribution, Extension
@@ -396,9 +433,11 @@ def compiled_hosts(tmp_path_factory):
     ir = importlib.import_module(package + ".ir")
     frontend = importlib.import_module(package + ".frontend")
     schema = torch.library.Library("flagos_script_host", "FRAGMENT")
+    request.addfinalizer(schema._destroy)
     schema.define("global_int(int slot) -> int")
     schema.define("data_ptr(Tensor value) -> int")
     native_schema = torch.library.Library("flagos_source_native", "FRAGMENT")
+    request.addfinalizer(native_schema._destroy)
     native_schema.define("view_dtype(Tensor(a) value, ScalarType dtype) -> Tensor(a)")
     pieces = [ir.HEADER]
     for program in PROGRAMS:
@@ -514,6 +553,31 @@ def compiled_hosts(tmp_path_factory):
             "OrderedDtype",
             ordered_dtype_host,
             "def f(left: torch.Tensor, right: torch.Tensor) -> bool: pass",
+        ),
+        (
+            "MixedMetadataLoop",
+            mixed_metadata_loop,
+            "def f(count: int, ratio: float) -> float: pass",
+        ),
+        (
+            "DistanceFromOrigin",
+            distance_from_origin,
+            "def f(sizes: List[int], strides: List[int]) -> int: pass",
+        ),
+        (
+            "ProductOfDimensions",
+            product_of_dimensions,
+            "def f(sizes: List[int], scale: int) -> int: pass",
+        ),
+        (
+            "RotateLaunchDimensions",
+            rotate_launch_dimensions,
+            "def f(sizes: List[int], tile: int) -> Tuple[int, int, int]: pass",
+        ),
+        (
+            "MetadataLaunchLimits",
+            metadata_launch_limits,
+            "def f(value: torch.Tensor, groups: int) -> Tuple[int, str, bool, bool]: pass",
         ),
     ):
         recorder = SimpleNamespace(
@@ -1077,3 +1141,270 @@ def test_optional_comparison_evaluates_both_operands_once(compiled_hosts, left, 
     assert compiled_hosts.OptionalCompareEffects(
         left, right
     ) == optional_comparison_effects(left, right)
+
+
+@pytest.mark.parametrize("count, ratio", [(0, 0.25), (2, -0.5), (-7, 1.0)])
+def test_mixed_metadata_loop_preserves_iteration_and_else(compiled_hosts, count, ratio):
+    assert compiled_hosts.MixedMetadataLoop(count, ratio) == mixed_metadata_loop(
+        count, ratio
+    )
+
+
+@pytest.mark.parametrize(
+    "sizes, strides", [([2, 1, 3], [10, 6, 2]), ([], []), ([5], [2, 3])]
+)
+def test_lowers_zipped_sizes_and_strides(compiled_hosts, sizes, strides):
+    assert compiled_hosts.DistanceFromOrigin(sizes, strides) == distance_from_origin(
+        sizes, strides
+    )
+
+
+@pytest.mark.parametrize("sizes, scale", [([], 4), ([2, 0, 5], 4), ([2, 3, 5], 4)])
+def test_lowers_dimension_product_with_initial_value(compiled_hosts, sizes, scale):
+    assert compiled_hosts.ProductOfDimensions(sizes, scale) == product_of_dimensions(
+        sizes, scale
+    )
+
+
+@pytest.mark.parametrize("sizes,tile", [([2, 3, 4], 16), ([0, 5, 7], 8)])
+def test_launch_extent_list_mutation_preserves_order(compiled_hosts, sizes, tile):
+    original = sizes.copy()
+    assert compiled_hosts.RotateLaunchDimensions(sizes, tile) == (
+        rotate_launch_dimensions(sizes, tile)
+    )
+    assert sizes == original
+
+
+def test_launch_limits_preserve_device_and_quantization_metadata(compiled_hosts):
+    value = torch.ones(5)
+    quantized = torch.quantize_per_tensor(
+        value, scale=0.5, zero_point=3, dtype=torch.quint8
+    )
+    for tensor, groups in [(value, 0), (value, 17), (quantized, 9)]:
+        assert compiled_hosts.MetadataLaunchLimits(tensor, groups) == (
+            metadata_launch_limits(tensor, groups)
+        )
+
+
+def test_descriptor_constructor_preserves_native_and_foreign_paths():
+    import ast
+    from unittest.mock import Mock
+
+    from native_host_test_utils import import_native_host
+
+    class Descriptor:
+        def __post_init__(self):
+            assert len(self.shape) == len(self.strides)
+            assert len(self.block_shape) == len(self.shape)
+            assert self.padding == "zero"
+
+    module = import_native_host("compiler.frontend")
+    registered = Mock(return_value=7)
+    hosts = SimpleNamespace(
+        originals={__name__: sys.modules[__name__]}, resolve=lambda value: value
+    )
+    frontend = module.Frontend(hosts, SimpleNamespace(register_foreign=registered))
+    name = frontend.descriptor_constructor(Descriptor)
+    assert frontend.descriptor_constructor(Descriptor) == name
+    registered.assert_called_once_with(Descriptor, ())
+    source = ast.unparse(frontend.functions[name])
+    assert "self." not in source
+    assert "len(shape) == len(strides)" in source
+    assert "len(block_shape) == len(shape)" in source
+    assert "padding == 'zero'" in source
+    assert source.count("torch.ops.flagos_source_native.foreign_value(7") == 3
+    assert (
+        "torch.ops.flagos_script_host.descriptor(base, shape, strides, block_shape, padding)"
+        in source
+    )
+
+
+def test_frontend_binds_typed_factory_and_metadata_queries():
+    import math
+
+    from native_host_test_utils import import_native_host
+
+    def factory(shape, x):
+        typed = torch.is_tensor(x)
+        exact = torch.are_deterministic_algorithms_enabled()
+        width = math.prod(shape)
+        dtype = torch.get_default_dtype()
+        return torch.empty([width], dtype=dtype), typed, exact
+
+    module = import_native_host("compiler.frontend")
+    hosts = SimpleNamespace(
+        originals={__name__: sys.modules[__name__]}, resolve=lambda value: value
+    )
+    frontend = module.Frontend(hosts, SimpleNamespace())
+    source = frontend.source(
+        factory,
+        "def factory(shape: List[int], x: torch.Tensor) -> Tuple[torch.Tensor, bool, bool]: pass",
+    )
+    assert frontend.fallback_functions == set(), frontend.fallback_reasons
+    assert "torch.ops.flagos_source_native.shape_product(shape)" in source
+    assert "torch.ops.flagos_script_host.deterministic()" in source
+    assert "torch.ops.flagos_source_native.default_dtype()" in source
+    assert "typed = True" in source
+
+
+@pytest.mark.parametrize(
+    "kind,reason",
+    [
+        ("captured", "recursive or captured local helper"),
+        ("recursive", "recursive or captured local helper"),
+        ("dynamic_default", "nonliteral local helper default"),
+        ("escaping", "escaping local helper"),
+    ],
+)
+def test_metadata_helper_refuses_lowering_that_would_change_python_scope(kind, reason):
+    from unittest.mock import Mock
+
+    from native_host_test_utils import import_native_host
+
+    def captured(value, width):
+        def dimensions():
+            return width * 2
+
+        return value[: dimensions()]
+
+    def recursive(value, width):
+        def dimensions(size):
+            if size < 2:
+                return size
+            return 1 + dimensions(size - 1)
+
+        return value[: dimensions(width)]
+
+    def dynamic_default(value, width):
+        def dimensions(size=width * 2):
+            return size
+
+        return value[: dimensions()]
+
+    def escaping(value, width):
+        def dimensions(size):
+            return size * 2
+
+        select = dimensions
+        return value[: select(width)]
+
+    function = {
+        "captured": captured,
+        "recursive": recursive,
+        "dynamic_default": dynamic_default,
+        "escaping": escaping,
+    }[kind]
+    module = import_native_host("compiler.frontend")
+    hosts = SimpleNamespace(
+        originals={__name__: sys.modules[__name__]}, resolve=lambda value: value
+    )
+    register_foreign = Mock(return_value=7)
+    frontend = module.Frontend(
+        hosts, SimpleNamespace(register_foreign=register_foreign)
+    )
+
+    source = frontend.source(
+        function, "def f(value: torch.Tensor, width: int) -> torch.Tensor: pass"
+    )
+
+    assert frontend.fallback_reasons[function] == reason
+    register_foreign.assert_called_once_with(function, ())
+    assert "torch.ops.flagos_source_native.foreign_value(7," in source
+    value = torch.arange(9)
+    callback = register_foreign.call_args.args[0]
+    torch.testing.assert_close(
+        callback(value, 3), value[: (3 if kind == "recursive" else 6)]
+    )
+
+
+@pytest.mark.parametrize("form", ["apply", "inline"])
+def test_frontend_preserves_pointwise_launch_arguments_and_output(
+    tmp_path, monkeypatch, form
+):
+    from native_host_test_utils import import_native_host
+
+    class PointwiseDynamicFunction:
+        fx = SimpleNamespace(num_output_tensors=lambda: 1)
+
+        def _call_real_impl(self, value, *, bias):
+            return value + bias
+
+        __call__ = _call_real_impl
+
+        def instantiate(self, rank):
+            def launch(value, bias, *, out0):
+                assert value.ndim == rank
+                out0.copy_(self(value, bias=bias))
+
+            return launch
+
+    def apply(value, bias):
+        return POINTWISE_PROVIDER(value, bias=bias)
+
+    def inline(value, bias):
+        output = torch.empty_like(value)
+        POINTWISE_PROVIDER.instantiate(value.ndim)(value, bias, out0=output)
+        return output
+
+    provider = PointwiseDynamicFunction()
+    monkeypatch.setitem(globals(), "POINTWISE_PROVIDER", provider)
+    frontend = import_native_host("compiler.frontend")
+    ir = import_native_host("compiler.ir")
+    hosts = SimpleNamespace(
+        originals={__name__: sys.modules[__name__]}, resolve=lambda value: value
+    )
+    slots = []
+
+    def register_pointwise(value):
+        slots.append(value)
+        return 4
+
+    lib = torch.library.Library("flagos_source_native", "FRAGMENT")
+    lib.define(
+        "pointwise_apply(int slot, Any[] args, Dict(str, Any) kwargs) -> Tensor[]"
+    )
+    lib.define(
+        "pointwise_launch(int slot, int rank, Any[] args, Tensor[] outputs) -> ()",
+        alias_analysis="CONSERVATIVE",
+    )
+    recorded = []
+
+    def run_apply(slot, args, kwargs):
+        recorded.append((slot, tuple(args[0].shape), kwargs["bias"]))
+        return [provider(*args, **kwargs)]
+
+    def run_inline(slot, rank, args, outputs):
+        recorded.append((slot, tuple(args[0].shape), args[1]))
+        provider.instantiate(rank)(*args, out0=outputs[0])
+
+    lib.impl("pointwise_apply", run_apply, "CompositeExplicitAutograd")
+    lib.impl("pointwise_launch", run_inline, "CompositeExplicitAutograd")
+    function = apply if form == "apply" else inline
+    compiler = frontend.Frontend(
+        hosts, SimpleNamespace(register_pointwise=register_pointwise)
+    )
+    source_path = tmp_path / "pointwise_host.py"
+    source_path.write_text(
+        compiler.source(
+            function, "def f(value: torch.Tensor, bias: int) -> torch.Tensor: pass"
+        )
+    )
+    assert not compiler.fallback_functions, compiler.fallback_reasons
+    assert slots == [provider]
+    spec = importlib.util.spec_from_file_location(
+        "pointwise_host_under_test", source_path
+    )
+    generated = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, generated)
+    spec.loader.exec_module(generated)
+    compiled = torch.jit.script(generated.Host())
+
+    for shape in [(2, 3), (4,)]:
+        value = torch.arange(math.prod(shape)).reshape(shape)
+        torch.testing.assert_close(compiled(value, 8), function(value, 8))
+    assert recorded == [(4, (2, 3), 8), (4, (4,), 8)]
+    graph = compiled.forward.graph.copy()
+    torch._C._jit_pass_inline(graph)
+    cpp = ir.emit(graph, binding=False, slot_tables=True)
+    assert ("ApplyPointwise" if form == "apply" else "LaunchPointwise") in cpp
+    assert "pointwise_slots.at(" in cpp

@@ -76,6 +76,16 @@ on:
         required: false
         type: string
         default: ''
+      codegen_coverage_artifact:
+        description: Optional Codegen line coverage artifact from this run
+        required: false
+        type: string
+        default: ''
+      agnostic_coverage_artifact:
+        description: Optional platform-agnostic line coverage artifact from this run
+        required: false
+        type: string
+        default: ''
       hygon_native_host_seed_run:
         description: Trusted main CI run containing a Hygon compiler cache
         required: false
@@ -609,6 +619,8 @@ jobs:
         id: coverage-setup
         continue-on-error: true
         timeout-minutes: 1
+        env:
+          REPORT_PLATFORM: ${{ inputs.platform }}
         run: |
           COVERAGE_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/torch-fl-coverage.XXXXXX")
           python .github/scripts/python_coverage.py prepare --report-dir "$COVERAGE_DIR" --env-file "$GITHUB_ENV"
@@ -780,6 +792,70 @@ jobs:
           compression-level: 0
           retention-days: 14
 
+      - name: Measure selected NVIDIA wheel unit tests
+        if: inputs.platform == 'nvidia' && steps.coverage-setup.outcome == 'success' && steps.integration-tests.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          FLAGCICD_NVIDIA_UNIT_PROBE: '1'
+          FLAGCICD_TEST_GROUP: NVIDIA installed-wheel unit probe
+          TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+        run: >-
+          cd "$INTEGRATION_WORKDIR" &&
+          PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts/pytest_reporting${PYTHONPATH:+:$PYTHONPATH}"
+          PYTEST_PLUGINS=flagcicd_coverage
+          python -m pytest -q --tb=short -p no:cacheprovider
+          tests/unit/test_tileops_runtime.py
+
+      - name: Measure extended NVIDIA wheel unit tests
+        if: inputs.platform == 'nvidia' && steps.coverage-setup.outcome == 'success' && steps.integration-tests.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          FLAGCICD_NVIDIA_UNIT_PROBE: extended
+          FLAGCICD_TEST_GROUP: NVIDIA extended installed-wheel unit probe
+          TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+        run: >-
+          cd "$INTEGRATION_WORKDIR" &&
+          PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts/pytest_reporting${PYTHONPATH:+:$PYTHONPATH}"
+          PYTEST_PLUGINS=flagcicd_coverage
+          python -m pytest -q --tb=short -p no:cacheprovider
+          tests/unit/test_apex_compat.py
+          tests/unit/test_fast_launch.py
+          tests/unit/test_flaggems_vector_norm_composite.py
+          tests/unit/test_gloo_redirect.py
+          tests/unit/test_native_device_artifacts.py
+          tests/unit/test_nccl_ext_build.py
+          tests/unit/test_nccl_extension_fallback.py
+          tests/unit/test_process_group_collectives.py
+          tests/unit/test_quantization_convert.py
+          tests/unit/test_soft_lowp_formats.py
+          tests/unit/test_static_launcher_pin.py::test_cuda_compile_passes_the_graph_and_scopes_wheel_options
+          tests/unit/test_static_launcher_pin.py::test_cuda_compile_failure_returns_eager_only_when_requested
+          tests/unit/test_vendor_libtorch_overlay.py
+          tests/unit/test_vendor_routing.py
+
+      # Reuse existing wheel unit tests that exercise shared Python runtime
+      # modules; their sessions merge into the ordinary Ascend wheel report.
+      - name: Measure selected Ascend wheel unit tests
+        if: inputs.platform == 'ascend' && steps.coverage-setup.outcome == 'success' && steps.integration-tests.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          FLAGCICD_TEST_GROUP: Ascend installed-wheel unit probe
+          TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+        run: >-
+          cd "$INTEGRATION_WORKDIR" &&
+          PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts/pytest_reporting${PYTHONPATH:+:$PYTHONPATH}"
+          PYTEST_PLUGINS=flagcicd_coverage
+          python -m pytest -q --tb=short -p no:cacheprovider
+          tests/unit/test_tileops_runtime.py
+          tests/unit/test_fast_launch.py
+          tests/unit/test_process_group_collectives.py
+          tests/unit/test_native_device_artifacts.py
+          tests/unit/test_vendor_libtorch_overlay.py
+          tests/unit/test_quantization_convert.py
+
       # Preserve failed sessions too; reporting never changes the test verdict.
       - name: Merge pytest reports
         id: merge-report
@@ -842,6 +918,24 @@ jobs:
           overwrite: true
           if-no-files-found: ${{ steps.merge-report.outcome == 'success' && 'error' || 'warn' }}
 
+      - name: Download Codegen line coverage
+        if: ${{ !cancelled() && contains(fromJSON('["nvidia", "ascend", "hygon"]'), inputs.platform) && inputs.codegen_coverage_artifact != '' && steps.coverage-setup.outcome == 'success' }}
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: ${{ inputs.codegen_coverage_artifact }}
+          path: ${{ env.FLAGCICD_COVERAGE_DIR }}/codegen
+
+      - name: Download platform-agnostic line coverage
+        if: ${{ !cancelled() && (inputs.platform == 'ascend' || inputs.platform == 'hygon') && inputs.agnostic_coverage_artifact != '' && steps.coverage-setup.outcome == 'success' }}
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: ${{ inputs.agnostic_coverage_artifact }}
+          path: ${{ env.FLAGCICD_COVERAGE_DIR }}/agnostic
+
       - name: Merge Python line coverage
         id: merge-coverage
         if: ${{ !cancelled() && steps.coverage-setup.outcome == 'success' && steps.integration-tests.outcome != 'skipped' }}
@@ -853,12 +947,22 @@ jobs:
           SOURCE_REPOSITORY: ${{ inputs.checkout_repository || github.repository }}
           SOURCE_REF: ${{ inputs.checkout_ref || github.sha }}
           CI_PLAN_CONTEXT: ${{ inputs.execution_plan_context }}
-        run: >-
-          python .github/scripts/python_coverage.py merge
-          --report-dir "$FLAGCICD_COVERAGE_DIR"
-          --output "$GITHUB_WORKSPACE/coverage-${REPORT_PLATFORM}.json"
-          --platform "$REPORT_PLATFORM" --outcome "$TEST_OUTCOME"
-          --source-repository "$SOURCE_REPOSITORY" --source-ref "$SOURCE_REF"
+          CODEGEN_COVERAGE_ARTIFACT: ${{ inputs.codegen_coverage_artifact }}
+          AGNOSTIC_COVERAGE_ARTIFACT: ${{ inputs.agnostic_coverage_artifact }}
+        run: |
+          python .github/scripts/python_coverage.py merge \
+            --report-dir "$FLAGCICD_COVERAGE_DIR" \
+            --output "$GITHUB_WORKSPACE/coverage-${REPORT_PLATFORM}.json" \
+            --platform "$REPORT_PLATFORM" --outcome "$TEST_OUTCOME" \
+            --source-repository "$SOURCE_REPOSITORY" --source-ref "$SOURCE_REF"
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          from pathlib import Path
+
+          metadata = json.loads(Path(os.environ["FLAGCICD_COVERAGE_DIR"], "metadata.json").read_text())
+          print(f"complete={json.dumps(metadata['complete'])}")
+          PY
 
       - name: Retain Python coverage
         if: ${{ !cancelled() && steps.coverage-setup.outcome == 'success' && steps.integration-tests.outcome != 'skipped' }}
@@ -925,7 +1029,11 @@ jobs:
           fail_on_error: 'false'
 
       - name: Upload Python coverage to FlagCICD
-        if: ${{ !cancelled() && steps.merge-coverage.outcome == 'success' && steps.flagcicd-auth.outputs.available == 'true' }}
+        if: >-
+          ${{ !cancelled() && steps.merge-coverage.outcome == 'success' &&
+              ((inputs.platform != 'nvidia' && inputs.platform != 'ascend') ||
+               steps.merge-coverage.outputs.complete == 'true') &&
+              steps.flagcicd-auth.outputs.available == 'true' }}
         uses: flagos-ai/FlagOps/actions/post-pytest-report@v2
         continue-on-error: true
         timeout-minutes: 2

@@ -15,14 +15,155 @@
 """Prepare and merge line coverage of the installed torch_fl wheel."""
 
 import argparse
+import hashlib
 import importlib.metadata
 import json
 import os
+import re
+import shutil
+import sys
+import tempfile
 from pathlib import Path
 
-import coverage
-
 ROOT = Path(__file__).resolve().parents[2]
+
+# These adapters belong to other devices, even when setuptools ships them in
+# the scoped wheels. Common modules and mixed-platform files remain in scope.
+OTHER_VENDORS = (
+    "apple",
+    "bpu",
+    "cambricon",
+    "enflame",
+    "hygon",
+    "iluvatar",
+    "kunlunxin",
+    "metax",
+    "mthreads",
+    "thead",
+    "tsingmicro",
+)
+COVERAGE_SCOPES = {
+    "nvidia": (
+        "NVIDIA",
+        (*OTHER_VENDORS, "ascend"),
+        (
+            "torch_fl/compile/flagtree_ascend_policy.py",
+            "torch_fl/compile/metal.py",
+            "torch_fl/quantization/_scaled_mm.py",
+            "torch_fl/quantization/_scaled_mm_kernel.py",
+        ),
+    ),
+    "ascend": (
+        "Ascend",
+        OTHER_VENDORS,
+        (
+            # Ascend uses nvidia/_cuda_compat.py through the shared runtime.
+            "torch_fl/accelerator/nvidia/_cudnn.py",
+            "torch_fl/accelerator/nvidia/fa3.py",
+            "torch_fl/compile/metal.py",
+            "torch_fl/native_host/backends/nvidia.py",
+        ),
+    ),
+    "hygon": (
+        "Hygon",
+        tuple(vendor for vendor in (*OTHER_VENDORS, "ascend") if vendor != "hygon"),
+        (
+            "torch_fl/accelerator/nvidia/_cudnn.py",
+            "torch_fl/accelerator/nvidia/fa3.py",
+            "torch_fl/compile/metal.py",
+            "torch_fl/native_host/backends/nvidia.py",
+        ),
+    ),
+}
+# Hygon's existing per-file unit suite explicitly exercises these modules.
+# Keep the whole files in scope, including statements the tests do not reach.
+SCOPE_RETAINED_MODULES = {
+    "hygon": {
+        "torch_fl/accelerator/ascend/_ascend_compat.py",
+        "torch_fl/accelerator/enflame/_gcu_compat.py",
+        "torch_fl/accelerator/mthreads/musa_stream.py",
+        "torch_fl/accelerator/tsingmicro/_tsingmicro_compat.py",
+    },
+}
+EXTRA_COVERAGE_INPUTS = {
+    "nvidia": ("native_host", "unit_probe", "extended_unit_probe", "codegen"),
+    "ascend": ("codegen", "native_host", "agnostic"),
+    "hygon": ("codegen", "agnostic"),
+}
+SOURCE_COVERAGE_SCHEMA = 1
+SOURCE_COVERAGE_IDENTITY = ("source_repository", "source_ref", "run_id")
+SOURCE_COVERAGE_INPUTS = {"codegen": "Codegen", "agnostic": "Platform-agnostic"}
+
+
+def coverage_scope(full_report, platform):
+    """Describe wheel files excluded from the platform line-coverage report."""
+    label, other_vendors, modules = COVERAGE_SCOPES[platform]
+    omit_directories = tuple(
+        f"torch_fl/accelerator/{vendor}/" for vendor in other_vendors
+    )
+    omit_modules = {
+        *modules,
+        *(f"torch_fl/native_host/backends/{vendor}.py" for vendor in other_vendors),
+    }
+    retained_modules = SCOPE_RETAINED_MODULES.get(platform, ())
+    excluded = {
+        name: {
+            "covered_lines": entry["summary"]["covered_lines"],
+            "num_statements": entry["summary"]["num_statements"],
+        }
+        for name, entry in sorted(full_report["files"].items())
+        if name not in retained_modules
+        and (name.startswith(omit_directories) or name in omit_modules)
+    }
+    return {
+        "scope": f"installed torch_fl Python files applicable to {label}",
+        "scope_version": f"{platform}-v1",
+        "excluded_files": excluded,
+        "excluded_statements": sum(
+            data["num_statements"] for data in excluded.values()
+        ),
+        "scope_conflicts": [
+            name for name, data in excluded.items() if data["covered_lines"]
+        ],
+    }
+
+
+def summarize_scope(report, metadata, source_ref, platform):
+    """Recalculate the platform scope from a complete full-wheel artifact."""
+    actual = metadata.get("platform")
+    if actual == "cuda":
+        actual = "nvidia"
+    if (
+        actual != platform
+        or metadata.get("source_ref") != source_ref
+        or metadata.get("complete") is not True
+        or report["meta"]["branch_coverage"]
+    ):
+        label = COVERAGE_SCOPES[platform][0]
+        raise ValueError(f"Expected complete {label} line coverage for the source ref")
+    if set(metadata.get("excluded_files", ())).difference(report["files"]):
+        raise ValueError("Expected full-wheel coverage, see coverage-full-wheel.json")
+
+    scope = coverage_scope(report, platform)
+    totals = report["totals"]
+    statements = totals["num_statements"] - scope["excluded_statements"]
+    available = statements > 0 and not scope["scope_conflicts"]
+    return {
+        "platform": metadata["platform"],
+        "source_ref": source_ref,
+        "profile": metadata.get("context", {}).get("profile"),
+        "run_attempt": metadata["run_attempt"],
+        "full_wheel": totals,
+        "applicable": {
+            "available": available,
+            "covered_lines": totals["covered_lines"] if available else None,
+            "num_statements": statements,
+            "percent_covered": 100 * totals["covered_lines"] / statements
+            if available
+            else None,
+        },
+        **scope,
+    }
 
 
 def prepare(directory, env_file):
@@ -32,20 +173,334 @@ def prepare(directory, env_file):
     ).resolve()
     if not package.is_dir() or package == ROOT / "torch_fl":
         raise ValueError(f"Expected an installed torch_fl wheel, found {package}")
+    manifest = {"package_root": str(package)}
+    if (
+        os.environ.get("REPORT_PLATFORM") in COVERAGE_SCOPES
+        and os.environ.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
+    ):
+        from record_native_host_wheel import verify_install
+
+        evidence = Path(os.environ["RUNNER_TEMP"]) / "torch-fl-native-host-evidence"
+        verify_install(evidence)
+        manifest["default_native_host"] = True
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "manifest.json").write_text(
-        json.dumps({"package_root": str(package)}), encoding="utf-8"
-    )
+    (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     with open(env_file, "a", encoding="utf-8") as handle:
         handle.write(f"FLAGCICD_COVERAGE_DIR={directory}\n")
     print(f"Python line coverage source: {package}")
 
 
-def merge(directory, output, platform, outcome, source_repository, source_ref):
-    """Combine executed lines, preserving missing sessions as incomplete."""
+def merge(
+    directory,
+    output,
+    platform,
+    outcome,
+    source_repository,
+    source_ref,
+    *,
+    codegen_artifact=None,
+    agnostic_artifact=None,
+):
+    """Report the installed wheel and verified additional executions."""
+    from coverage.exceptions import CoverageException
+
     directory = Path(directory).resolve()
     output = Path(output).resolve()
+    run = {
+        "platform": platform,
+        "outcome": outcome,
+        "source_repository": source_repository,
+        "source_ref": source_ref,
+        "context": json.loads(os.environ.get("CI_PLAN_CONTEXT") or "{}"),
+        "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+        "run_attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
+    }
+    variants = EXTRA_COVERAGE_INPUTS.get(platform, ())
+    if variants:
+        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+        if manifest.get("default_native_host"):
+            variants = tuple(name for name in variants if name != "native_host")
+    artifacts = {"codegen": codegen_artifact, "agnostic": agnostic_artifact}
+    required_inputs = tuple(
+        variant
+        for variant in variants
+        if (
+            artifacts.get(variant) is not None
+            and (artifacts[variant] or run["context"])
+        )
+        or (
+            platform == "nvidia"
+            and codegen_artifact is not None
+            and variant not in SOURCE_COVERAGE_INPUTS
+        )
+    )
+    inputs = {}
+    for variant in variants:
+        label = variant.replace("_", "-")
+        evidence = directory / label
+        if not evidence.is_dir():
+            continue
+        inputs[variant] = None
+        try:
+            if variant in SOURCE_COVERAGE_INPUTS:
+                inputs[variant] = read_source_coverage(
+                    evidence, run, variant, artifacts[variant]
+                )
+            else:
+                report, metadata, package = merge_wheel(
+                    evidence,
+                    evidence / f"coverage-{label}.json",
+                    run,
+                    variant=variant,
+                )
+                inputs[variant] = (
+                    report,
+                    metadata,
+                    source_hashes(report["files"], package),
+                )
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            CoverageException,
+        ) as error:
+            print(
+                f"::warning::Cannot report {label} Python coverage: {error}",
+                file=sys.stderr,
+            )
+    ordinary = merge_wheel(directory, output, run)
+    if inputs or required_inputs or platform in {"ascend", "hygon"}:
+        shutil.copyfile(output, directory / "coverage-ordinary-wheel.json")
+        merge_coverage_inputs(
+            directory, output, ordinary, run, inputs, variants, required_inputs
+        )
+
+
+def source_hashes(files, package):
+    return {
+        name: hashlib.sha256((package.parent / name).read_bytes()).hexdigest()
+        for name in files
+    }
+
+
+def pack_source_coverage(report_path, output, source_repository, source_ref):
+    """Save a portable report and the actual checked-out source identities."""
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    package = ROOT / "torch_fl"
+    if report["meta"]["branch_coverage"] or not report["totals"]["covered_lines"]:
+        raise ValueError("Source coverage requires measured Python lines")
+    for name in report["files"]:
+        path = Path(name)
+        if (
+            not name.startswith("torch_fl/")
+            or path.as_posix() != name
+            or not (ROOT / path).resolve().is_relative_to(package)
+        ):
+            raise ValueError(f"Unexpected coverage source: {name}")
+    payload = {
+        "schema_version": SOURCE_COVERAGE_SCHEMA,
+        "source_repository": source_repository,
+        "source_ref": source_ref,
+        "run_id": os.environ["GITHUB_RUN_ID"],
+        "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+        "report": report,
+        "source_sha256": source_hashes(report["files"], package),
+    }
+    output.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def read_source_coverage(directory, run, variant, artifact=None):
+    """Check the run identity and the attempt named by the producing job."""
+    producer_attempt = run["run_attempt"]
+    if artifact is not None:
+        match = re.fullmatch(rf"{variant}-coverage-([1-9][0-9]*)", artifact)
+        if not match or int(match[1]) > producer_attempt:
+            raise ValueError(f"{variant}: invalid coverage artifact name for this run")
+        producer_attempt = int(match[1])
+    payload = json.loads(
+        (directory / f"{variant}-coverage.json").read_text(encoding="utf-8")
+    )
+    label = SOURCE_COVERAGE_INPUTS[variant]
+    if (
+        payload["schema_version"] != SOURCE_COVERAGE_SCHEMA
+        or not run["run_id"]
+        or any(payload[key] != run[key] for key in SOURCE_COVERAGE_IDENTITY)
+        or payload["run_attempt"] != producer_attempt
+    ):
+        raise ValueError(f"{label} coverage does not match this source and run attempt")
+    report = payload["report"]
+    hashes = payload["source_sha256"]
+    files = report["files"]
+    if (
+        report["meta"]["branch_coverage"] is not False
+        or not isinstance(files, dict)
+        or not isinstance(hashes, dict)
+        or files.keys() != hashes.keys()
+        or any(
+            type(file["summary"]["num_statements"]) is not int
+            or not isinstance(file["executed_lines"], list)
+            or not isinstance(file["excluded_lines"], list)
+            or any(type(line) is not int for line in file["executed_lines"])
+            for file in files.values()
+        )
+    ):
+        raise ValueError(f"{label} coverage requires line data and source hashes")
+    return report, {"complete": True, "sessions": []}, hashes
+
+
+def coverage_delta(base_files, extra_files, base_hashes, extra_hashes, remaining):
+    """Find executed lines that are still missing in the ordinary wheel."""
+    omitted, new_lines = {}, {}
+    for name, extra in extra_files.items():
+        if name not in base_files:
+            omitted[name] = "outside_ordinary_wheel"
+            continue
+        if base_hashes[name] != extra_hashes[name]:
+            omitted[name] = "different_source"
+            continue
+        base = base_files[name]
+        if (
+            base["summary"]["num_statements"] != extra["summary"]["num_statements"]
+            or base["excluded_lines"] != extra["excluded_lines"]
+        ):
+            omitted[name] = "different_statements"
+            continue
+        # Traced lines can include non-statements. Missing lines are drawn from
+        # coverage.py's executable statement set.
+        added = remaining[name].intersection(extra["executed_lines"])
+        if added:
+            new_lines[name] = sorted(added)
+            remaining[name].difference_update(added)
+    return {
+        "available": True,
+        "added_lines": sum(map(len, new_lines.values())),
+        "new_lines_by_file": new_lines,
+        "omitted_files": omitted,
+    }
+
+
+def merge_coverage_inputs(
+    directory, output, ordinary, run, inputs, variants, required_inputs
+):
+    report, metadata, package = ordinary
+    files = report["files"]
+    remaining = {name: set(data["missing_lines"]) for name, data in files.items()}
+    hashes = source_hashes(files, package)
+    result = {
+        **run,
+        "scope_version": metadata["scope_version"],
+        "ordinary": {
+            "complete": metadata["complete"],
+            "covered_lines": report["totals"]["covered_lines"],
+            "num_statements": report["totals"]["num_statements"],
+        },
+        "source_sha256": {"ordinary": hashes},
+    }
+    previous = "ordinary"
+    coverage_inputs = [previous]
+    platform = run["platform"]
+    for variant in variants:
+        if inputs.get(variant) is None:
+            result[variant] = {"available": False, "reason": "report_unavailable"}
+            continue
+        extra, extra_metadata, extra_hashes = inputs[variant]
+        if (
+            not metadata["complete"]
+            or not extra_metadata["complete"]
+            or any(
+                session.get("exitcode") != 0 for session in extra_metadata["sessions"]
+            )
+        ):
+            result[variant] = {"available": False, "reason": "incomplete_evidence"}
+            continue
+        extra_files = extra["files"]
+        result["source_sha256"][variant] = extra_hashes
+        result[variant] = {
+            "relative_to": previous,
+            **coverage_delta(files, extra_files, hashes, extra_hashes, remaining),
+            "covered_lines": report["totals"]["num_statements"]
+            - sum(map(len, remaining.values())),
+        }
+        previous = variant
+        coverage_inputs.append(variant)
+    if len(coverage_inputs) > 1:
+        write_merged_coverage(directory, output, package, report, metadata, remaining)
+    metadata["coverage_inputs"] = coverage_inputs
+    missing_inputs = [
+        variant for variant in required_inputs if variant not in coverage_inputs
+    ]
+    if missing_inputs:
+        metadata["complete"] = False
+        metadata["missing_coverage_inputs"] = missing_inputs
+        print(
+            f"::warning::{COVERAGE_SCOPES[platform][0]} coverage is partial; "
+            f"missing inputs: {', '.join(missing_inputs)}"
+        )
+    (directory / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+    (directory / f"{platform}-experiment.json").write_text(
+        json.dumps(result, indent=2), encoding="utf-8"
+    )
+
+
+def write_merged_coverage(directory, output, package, ordinary, metadata, remaining):
+    """Export canonical line data through coverage.py, including region summaries."""
+    import coverage
+
+    added = {
+        str(package.parent / name): set(file["missing_lines"]) - remaining[name]
+        for name, file in ordinary["files"].items()
+        if len(file["missing_lines"]) != len(remaining[name])
+    }
+    if not added:
+        return
+
+    label = COVERAGE_SCOPES[metadata["platform"]][0]
+    previous = Path.cwd()
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        report_path = Path(temp) / output.name
+        data_path = Path(temp) / ".coverage"
+        shutil.copyfile(directory / "combined.data", data_path)
+        try:
+            os.chdir(package.parent)
+            combined = coverage.Coverage(
+                data_file=str(data_path),
+                config_file=False,
+                source=[str(package)],
+                branch=False,
+            )
+            combined.load()
+            combined.get_data().add_lines(added)
+            combined.json_report(
+                outfile=str(report_path), omit=list(metadata["excluded_files"])
+            )
+        finally:
+            os.chdir(previous)
+        published = json.loads(report_path.read_text(encoding="utf-8"))
+        if (
+            published["totals"]["num_statements"]
+            != ordinary["totals"]["num_statements"]
+            or published["files"].keys() != remaining.keys()
+            or any(
+                set(file["missing_lines"]) != remaining[name]
+                for name, file in published["files"].items()
+            )
+        ):
+            raise ValueError(
+                f"Combined {label} report does not match verified line data"
+            )
+        report_path.replace(output)
+    print(
+        f"Published {label} coverage with {sum(map(len, added.values()))} additional "
+        f"lines: {published['totals']['percent_covered']:.2f}%"
+    )
+
+
+def merge_wheel(directory, output, run, *, variant=""):
+    """Combine executed lines from a single installed wheel."""
+    import coverage
+
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     package = Path(manifest["package_root"]).resolve()
     if not package.is_dir():
@@ -78,9 +533,15 @@ def merge(directory, output, platform, outcome, source_repository, source_ref):
     if not data_files:
         raise ValueError("No pytest coverage data was saved; no report to upload")
 
-    # Initialize/report from site-packages so the native coverage.py JSON uses
-    # portable torch_fl/... filenames, while its denominator is the wheel's
-    # Python source, including modules no test imported. Never import torch_fl.
+    # Report from site-packages for portable torch_fl/... paths. Starting with
+    # the whole wheel also finds in-scope modules no test imported.
+    platform = "nvidia" if run["platform"] == "cuda" else run["platform"]
+    has_scope = platform in COVERAGE_SCOPES
+    prefix = variant.replace("_", "-") + "-" if variant else ""
+    full_output = (
+        directory / f"coverage-{prefix}full-wheel.json" if has_scope else output
+    )
+    scope = {}
     previous = Path.cwd()
     try:
         os.chdir(package.parent)
@@ -96,29 +557,52 @@ def merge(directory, output, platform, outcome, source_repository, source_ref):
         data = combined.get_data()
         if not any(data.lines(filename) for filename in data.measured_files()):
             raise ValueError("No installed torch_fl Python files were measured")
-        combined.json_report(outfile=str(output))
+        combined.json_report(outfile=str(full_output))
+        if has_scope:
+            scope = coverage_scope(
+                json.loads(full_output.read_text(encoding="utf-8")), platform
+            )
+            combined.json_report(
+                outfile=str(output), omit=list(scope["excluded_files"])
+            )
     finally:
         os.chdir(previous)
     report = json.loads(output.read_text(encoding="utf-8"))
     metadata = {
-        "platform": platform,
-        "context": json.loads(os.environ.get("CI_PLAN_CONTEXT") or "{}"),
-        "run_attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
+        **run,
         "scope": "installed torch_fl Python files; line coverage",
-        "outcome": outcome,
-        "source_repository": source_repository,
-        "source_ref": source_ref,
-        "complete": outcome == "success" and not incomplete,
+        "complete": run["outcome"] == "success"
+        and not incomplete
+        and not scope.get("scope_conflicts"),
         "sessions": sessions,
         "incomplete_sessions": incomplete,
+        **scope,
     }
-    (directory / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+    if variant == "native_host" or manifest.get("default_native_host"):
+        warning_file = directory / "collection-warnings.txt"
+        warnings = (
+            warning_file.read_text(encoding="utf-8").splitlines()
+            if warning_file.is_file()
+            else []
+        )
+        metadata["wheel_variant"] = "native-host"
+        if variant == "native_host":
+            metadata["wheel_sha256"] = manifest["wheel_sha256"]
+        metadata["collection_warnings"] = warnings
+        metadata["complete"] = metadata["complete"] and not warnings
+    metadata_file = directory / f"{prefix}metadata.json"
+    metadata_file.write_text(json.dumps(metadata), encoding="utf-8")
+    if scope.get("scope_conflicts"):
+        paths = ", ".join(scope["scope_conflicts"])
+        label = COVERAGE_SCOPES[platform][0]
+        raise ValueError(f"{label} coverage executed excluded files: {paths}")
     print(
         f"Merged {len(data_files)} coverage sessions into {output}: "
         f"{report['totals']['percent_covered']:.2f}% Python line coverage"
     )
     if not metadata["complete"]:
-        print("::warning::Python coverage is partial; see coverage metadata.json.")
+        print(f"::warning::Python coverage is partial; see {metadata_file.name}.")
+    return report, metadata, package
 
 
 def main():
@@ -134,9 +618,35 @@ def main():
     combine.add_argument("--outcome", choices=["success", "failure"], required=True)
     combine.add_argument("--source-repository", required=True)
     combine.add_argument("--source-ref", required=True)
+    pack = subcommands.add_parser("pack-source-coverage", aliases=["pack-codegen"])
+    pack.add_argument("--report", type=Path, required=True)
+    pack.add_argument("--output", type=Path, required=True)
+    pack.add_argument("--source-repository", required=True)
+    pack.add_argument("--source-ref", required=True)
+    for platform in COVERAGE_SCOPES:
+        summarize = subcommands.add_parser(f"summarize-{platform}")
+        summarize.add_argument("--report", type=Path, required=True)
+        summarize.add_argument("--metadata", type=Path, required=True)
+        summarize.add_argument("--source-ref", required=True)
+        summarize.set_defaults(scope_platform=platform)
     args = parser.parse_args()
     if args.command == "prepare":
         prepare(args.report_dir, args.env_file)
+    elif args.command in {"pack-source-coverage", "pack-codegen"}:
+        pack_source_coverage(
+            args.report, args.output, args.source_repository, args.source_ref
+        )
+    elif hasattr(args, "scope_platform"):
+        try:
+            summary = summarize_scope(
+                json.loads(args.report.read_text(encoding="utf-8")),
+                json.loads(args.metadata.read_text(encoding="utf-8")),
+                args.source_ref,
+                args.scope_platform,
+            )
+        except (OSError, ValueError, KeyError) as error:
+            raise SystemExit(str(error)) from error
+        print(json.dumps(summary, indent=2))
     else:
         merge(
             args.report_dir,
@@ -145,6 +655,8 @@ def main():
             args.outcome,
             args.source_repository,
             args.source_ref,
+            codegen_artifact=os.environ.get("CODEGEN_COVERAGE_ARTIFACT"),
+            agnostic_artifact=os.environ.get("AGNOSTIC_COVERAGE_ARTIFACT"),
         )
 
 

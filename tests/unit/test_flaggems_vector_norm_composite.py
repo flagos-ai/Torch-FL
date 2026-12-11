@@ -167,3 +167,53 @@ class TestWrapperShape:
 
     def test_keeps_the_original_reachable(self, wrapped):
         assert wrapped.__wrapped__ is _fake_original
+
+
+@pytest.mark.parametrize(
+    "shape, input_grad", [((3, 5), True), ((2, 3, 5), True), ((2, 3, 5), False)]
+)
+def test_nvidia_layer_norm_backward_preserves_rank_and_output_mask(
+    monkeypatch, shape, input_grad
+):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from torch_fl.compat.flaggems import runtime
+
+    gems = ModuleType("flag_gems")
+    provider_ops = ModuleType("flag_gems.ops")
+    layernorm = ModuleType("flag_gems.ops.layernorm")
+    gems.ops = provider_ops
+    provider_ops.layernorm = layernorm
+    recorded = []
+    backward = torch.ops.aten.native_layer_norm_backward.default
+
+    def provider(grad, value, normalized, mean, rstd, weight, bias, mask):
+        recorded.append((tuple(value.shape), normalized, mask))
+        return backward(grad, value, normalized, mean, rstd, weight, bias, mask)
+
+    layernorm.layer_norm_backward = gems.layer_norm_backward = provider
+    for module in (gems, provider_ops, layernorm):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(runtime, "routes_to_flaggems", lambda: True)
+    # Simulate a non-native-host NVIDIA build; a Native Host wheel skips this
+    # patch on purpose, and this test runs on every lane's per-file group.
+    monkeypatch.setattr(ops, "build_info", lambda: SimpleNamespace(native_hosts=False))
+    ops.patch_layer_norm_backward("nvidia")
+    assert gems.layer_norm_backward is layernorm.layer_norm_backward
+
+    value = torch.arange(
+        5 * (3 if len(shape) == 2 else 6), dtype=torch.float32
+    ).reshape(shape)
+    weight = torch.linspace(0.5, 1.5, 5)
+    bias = torch.zeros(5)
+    grad = value.sin()
+    _, mean, rstd = torch.ops.aten.native_layer_norm(value, [5], weight, bias, 1e-5)
+    expected = backward(
+        grad, value, [5], mean, rstd, weight, bias, [input_grad, True, True]
+    )
+    actual = gems.layer_norm_backward(
+        grad, value, [5], mean, rstd, weight, bias, [input_grad, True, True]
+    )
+    torch.testing.assert_close(actual, expected)
+    assert recorded == [((value.numel() // 5, 5), [5], [input_grad, True, True])]

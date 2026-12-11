@@ -63,6 +63,10 @@ on:
         required: false
         type: string
         default: ''
+    outputs:
+      coverage_artifact:
+        description: Line coverage artifact from the platform-agnostic unit tests
+        value: ${{ jobs.agnostic-checks.outputs.coverage_artifact }}
   workflow_dispatch:
 
 jobs:
@@ -70,6 +74,8 @@ jobs:
     name: Platform-agnostic checks
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      coverage_artifact: ${{ steps.upload-agnostic-coverage.outcome == 'success' && format('agnostic-coverage-{0}', github.run_attempt) || '' }}
     defaults:
       run:
         shell: bash
@@ -100,6 +106,8 @@ jobs:
           done
 
       - name: Run platform-agnostic unit tests
+        env:
+          COVERAGE_FILE: ${{ runner.temp }}/torch-fl-agnostic.coverage
         run: |
           set -euo pipefail
           tests=(
@@ -130,15 +138,8 @@ jobs:
             tests/unit/test_device_tracer_correlation.py
             tests/unit/test_device_tracer_selection.py
             tests/unit/test_dtype_cast_arm_contract.py
-            tests/unit/test_env_registry.py
             tests/unit/test_gen_vendor_confs.py
             tests/unit/test_vendor_conf_single_writer.py
-            tests/unit/test_host_program_admission.py
-            tests/unit/test_native_host_continuations.py
-            tests/unit/test_native_host_source.py
-            tests/unit/test_native_host_dtype_specialization.py
-            tests/unit/test_native_host_audit.py
-            tests/unit/test_native_host_backend.py
             tests/unit/test_native_host_metax_routes.py
           tests/unit/test_metax_sdk_precision.py
             tests/unit/test_metax_runtime_link.py
@@ -146,9 +147,6 @@ jobs:
             tests/unit/test_metax_device_properties_restore.py
             tests/unit/test_native_host_ascend.py
             tests/unit/test_ascend_device_runtime.py
-            tests/unit/test_native_host_coverage.py
-            tests/unit/test_native_host_entries.py
-            tests/unit/test_native_scalar_bindings.py
             tests/unit/test_import_phase_order.py
             tests/unit/test_iluvatar_env_script.py
             tests/unit/test_iluvatar_cpu_runtime.py
@@ -163,7 +161,6 @@ jobs:
             tests/unit/test_flaggems_override_slots.py
             tests/unit/test_patch_triton_ascend.py
             tests/unit/test_platform_capability_matrix.py
-            tests/unit/test_platform_detect.py
             tests/unit/test_platform_support_detect.py
             tests/unit/test_platform_vendor_naming.py
             tests/unit/test_profiler_capabilities.py
@@ -173,7 +170,6 @@ jobs:
             tests/unit/test_route_log_name_tables.py
             tests/unit/test_set_env_common.py
             tests/unit/test_set_env_runner.py
-            tests/unit/test_startup_lifecycle.py
             tests/unit/test_startup_subprocess.py
             tests/unit/test_transformers_automation.py
             tests/unit/test_transformers_hf_tests.py
@@ -183,7 +179,32 @@ jobs:
             tests/unit/test_release_publishing.py
             tests/unit/test_wheel_preflight.py
           )
-          python -m pytest "${tests[@]}" -v --tb=short -p no:cacheprovider
+          python -m coverage run --rcfile=/dev/null --include="$PWD/torch_fl/*" \
+            -m pytest "${tests[@]}" -v --tb=short -p no:cacheprovider
+
+      - name: Package platform-agnostic line coverage
+        id: package-agnostic-coverage
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          COVERAGE_FILE: ${{ runner.temp }}/torch-fl-agnostic.coverage
+          SOURCE_REPOSITORY: ${{ inputs.checkout_repository || github.repository }}
+        run: |
+          python -m coverage json --rcfile=/dev/null -o "$RUNNER_TEMP/agnostic-lines.json"
+          python .github/scripts/python_coverage.py pack-source-coverage \
+            --report "$RUNNER_TEMP/agnostic-lines.json" --output "$RUNNER_TEMP/agnostic-coverage.json" \
+            --source-repository "$SOURCE_REPOSITORY" --source-ref "$(git rev-parse HEAD)"
+
+      - name: Retain platform-agnostic line coverage
+        id: upload-agnostic-coverage
+        if: steps.package-agnostic-coverage.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: agnostic-coverage-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/agnostic-coverage.json
+          if-no-files-found: error
 
       # A trusted dispatch can test a source commit from before this entry existed.
       - name: Run FlagCICD entry contract tests

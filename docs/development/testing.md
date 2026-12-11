@@ -437,29 +437,92 @@ Hardware jobs also collect real line coverage with coverage.py 7.10.7 and upload
 separate upload. Test pass rate, workflow pass rate, Python line coverage and
 operator support are different metrics.
 
-The scope is **all Python source in the installed `torch_fl` wheel**, including
+Collection covers Python source in the installed `torch_fl` wheel, including
 modules no test imports. Preparation resolves that directory through distribution
 metadata without importing the accelerator. The collector starts before initial
 conftest/test-module imports and writes a unique coverage.py data file for each
 top-level pytest invocation, including DCU's per-file runs. Fixture-launched
-sample subprocesses do not inherit activation. Python code executed only in
-subprocesses spawned by a test, C/C++ extensions, external dependencies and
-device kernels are outside this first implementation's scope. Source-tree unit
-tests only contribute when they execute the installed package, not a checkout or
-a fake package.
+sample subprocesses do not start separate pytest coverage sessions. The NVIDIA
+host-program tests explicitly collect their Host Compiler worker against the installed lane wheel,
+including the worker's exit status. Collection measures Python in the selected
+installed package. C/C++ extensions, external dependencies and device kernels
+require their own measurements.
 
-`python_coverage.py merge` combines executed-line sets with coverage.py, rather
-than averaging session percentages. JSON filenames are portable `torch_fl/...`
-paths; the denominator remains the installed wheel's Python files. No coverage
-threshold is enforced. Failures retain the coverage saved before the failure;
-missing/corrupt process data and the integration outcome are recorded in the
-artifact's `metadata.json`. Its `complete` flag is false when the integration run failed or a
-started coverage session did not finalize. No executed package lines means no
+When NVIDIA or Ascend uses a separate Native Host wheel, the collector measures
+the selected regression groups against that verified installation. The artifact
+retains their coverage and provenance under `native-host/`.
+
+The published NVIDIA, Ascend, and Hygon reports use the applicable Python files
+in the lane's installed wheel. With a default Native Host wheel, the integration
+groups and the common regression child contribute coverage for that wheel.
+Coverage.py also measures Python subprocesses spawned by Ascend and Hygon
+integration tests within the parent session's installed-wheel scope. Reports
+add missing executable lines from separate inputs when the relative path and
+source SHA-256 match. Each executable line counts once.
+Coverage.py exports the updated per-file and total summaries.
+The unit probes run in the wheel-only workspace. The TileOPs runtime tests
+write their report under `unit-probe/`. Fast Launch, device artifact
+integrity, vendor LibTorch overlays and NCCL extension build configuration
+contribute through `extended-unit-probe/`. Source-based tests for the Native
+Host compiler, admission, and scalar bindings run once in Codegen.
+
+The Codegen job measures its Native Host semantics and vendor precision
+contract tests as they run on CPU PyTorch. In main CI and FlagCICD L2 runs,
+NVIDIA, Ascend, and Hygon download Codegen coverage. Ascend and Hygon also use
+coverage from the platform-agnostic unit-test job. The repository, source
+commit, and run ID must match. The attempt must match the name provided by the producing job,
+which can retain its artifact from a previous successful attempt in the same run.
+
+The coverage artifact retains the primary wheel's scoped report as
+`coverage-ordinary-wheel.json` and records line gains by input in
+`nvidia-experiment.json`, `ascend-experiment.json`, or `hygon-experiment.json`.
+The `coverage_inputs` field in `metadata.json` lists the verified inputs used. When an expected input
+is missing or incomplete, GitHub retains the report for diagnosis. Standalone
+NVIDIA runs expect the installed-wheel probes and coverage from a separate
+Native Host wheel if configured. Runs with an execution plan also expect the
+applicable CPU coverage artifacts.
+
+`python_coverage.py merge` combines executed-line sets with coverage.py. JSON
+filenames use portable `torch_fl/...` paths. NVIDIA's published report uses the
+`nvidia-v1` scope: shared and NVIDIA-applicable Python files, including
+applicable files no test executed. It excludes dedicated accelerator
+directories, native-host adapters, and compiler modules for other devices.
+Mixed-platform modules remain in scope. Ascend's `ascend-v1` report covers
+shared and Ascend-applicable Python files, including its Native Host adapter
+and the shared CUDA compatibility shim in `torch_fl/accelerator/nvidia/`.
+It excludes other accelerators' dedicated files, including NVIDIA's cuDNN and
+FlashAttention-3 modules. `hygon-v1` retains the Hygon adapter, shared CUDA
+compatibility and software FP8 code, and the specific Ascend, Enflame, MUSA,
+and Tsingmicro compatibility modules exercised by the per-file unit suite.
+Scoped reports retain `coverage-full-wheel.json` for diagnosis.
+Their `metadata.json` records the scope version, omitted files,
+and counts. Executed code in an omitted file makes the scoped metric
+unavailable until the scope is reviewed. Other platforms report coverage for
+their full wheel.
+
+Coverage remains an observation metric. Failures retain saved coverage.
+Missing or corrupt process data and the integration outcome are recorded in the
+artifact's `metadata.json`. Its `complete` flag is false when the integration run
+failed, a started coverage session did not finalize, or the platform scope has a
+conflict. No executed package lines means no
 report, rather than a fabricated 0%/100% result. A killed process can lose its
 unsaved coverage. Raw data, session markers and the merged JSON are retained in
 `coverage-<platform>-<run_attempt>` artifacts, including on fork PRs. The uploaded
 JSON itself is the unmodified native coverage.py report (`meta`, `files`,
 `totals`); provenance/completeness metadata stays in the separate artifact file.
+
+Recalculate the ordinary wheel's scoped result offline with `summarize-nvidia`,
+`summarize-ascend`, or `summarize-hygon` by passing the full-wheel JSON and its
+matching `metadata.json` from the extracted artifact. For artifacts created before
+scoping was enabled, use the platform report, such as `coverage-ascend.json`.
+For the final result including supplementary inputs, read the published
+platform report instead.
+
+```bash
+python3 .github/scripts/python_coverage.py summarize-nvidia \
+  --report coverage-full-wheel.json --metadata metadata.json \
+  --source-ref "$SOURCE_SHA"
+```
 
 Both uploads keep the same optional-token/fork boundary and nonblocking error
 policy. The MetaX job installs missing `curl` and CA certificates through its

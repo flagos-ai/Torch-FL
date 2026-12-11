@@ -31,15 +31,15 @@ Run: pytest tests/unit/test_nccl_extension_fallback.py
 import importlib
 import sys
 from datetime import timedelta
-from pathlib import Path
 
 import pytest
+
+from native_host_test_utils import torch_fl_source
 
 pg = pytest.importorskip("torch_fl.comm.process_group")
 _nccl_ext = pytest.importorskip("torch_fl.comm._nccl_ext")
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-EXT_INIT = REPO_ROOT / "torch_fl" / "comm" / "_nccl_ext" / "__init__.py"
+EXT_INIT = torch_fl_source("comm/_nccl_ext/__init__.py")
 
 
 class _FakeExtension:
