@@ -176,7 +176,7 @@ def test_cuda_graph_aborts_and_can_capture_again(graph_lifetime_device):
         with pytest.raises(RuntimeError, match="generator state"):
             graph.capture(lambda: torch.rand_like(inputs))
         with pytest.raises(RuntimeError, match="generator state"):
-            graph.capture(lambda: torch.empty_like(inputs).random_())
+            graph.capture(lambda: torch.empty_like(inputs, dtype=torch.int32).random_())
 
         if detect_platform() == "musa":
             with pytest.raises(RuntimeError, match="Blocking copies.*MUSA Graph"):
