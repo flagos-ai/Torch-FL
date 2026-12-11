@@ -41,6 +41,7 @@
 #endif
 #if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
 #include "native_host/cuda_graph.h"
+#include "runtime/allocator/caching_device_allocator.h"
 #elif defined(USE_ASCEND)
 #include <acl/acl_rt.h>
 #endif
@@ -464,6 +465,9 @@ class BlockingCopyGuard {
 #if defined(USE_ASCEND)
     TORCH_CHECK(!c10::flagos::AscendGraphAllocations::capturing(),
                 "Blocking copies are unavailable during ACLGraph capture");
+#elif defined(USE_MUSA) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+    TORCH_CHECK(!c10::flagos::cuda_graph_capture_active(),
+                "Blocking copies are unavailable during MUSA Graph capture");
 #endif
     const auto device = on_device.device();
     if (device.is_privateuseone() && device.has_index()) {
@@ -785,6 +789,10 @@ void CopySameDevice(const at::Tensor& src, const at::Tensor& dst) {
   // Put the copy between its producer and consumer on the tensor's stream.
   const c10::DeviceGuard guard(src.device());
   const auto stream = GetCurrentStreamForDevice(src.device().index());
+#if defined(USE_MUSA) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  c10::flagos::GetCachingAllocator()->retain_copy_during_capture(
+      src.device().index(), stream, src.storage(), dst.storage());
+#endif
   TORCH_CHECK(
       MemcpyAsync(dst.data_ptr(), src.data_ptr(), nbytes,
                   MemcpyDeviceToDevice, stream) == Success,
