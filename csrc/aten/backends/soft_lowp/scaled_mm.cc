@@ -7,6 +7,7 @@
 #include "../flagos/python_op_caller.h"
 #include <ATen/MemoryOverlap.h>
 #include <ATen/ops/empty.h>
+#include <c10/core/DeviceGuard.h>
 #endif
 
 namespace at::native::flagos::soft_lowp {
@@ -63,6 +64,7 @@ at::Tensor RunScaledMm(
   TORCH_CHECK(at::has_internal_overlap(result) == at::MemOverlap::No,
               "soft-lowp _scaled_mm out must have a non-overlapping layout");
   if (result.numel()) {
+    const c10::DeviceGuard guard(self.device());
     CallPythonOp_Generic(
         "torch_fl.quantization._scaled_mm.launch",
         {self.view(at::kByte), mat2.view(at::kByte), scale_a, scale_b, bias,
