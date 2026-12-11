@@ -324,6 +324,35 @@ def test_sum_handles_strides_and_empty_inputs(require_ops, dtype, aten_dtype, ke
     assert_exact(source[..., :0].sum(-1, keepdim), reference[..., :0].sum(-1, keepdim))
 
 
+@pytest.mark.parametrize("keepdim", [False, True])
+@pytest.mark.parametrize(
+    "dtype,aten_dtype", [(torch.int64, "Long"), (BF16, "BFloat16")]
+)
+def test_prod_dim_out_writes_strided_storage(require_ops, keepdim, dtype, aten_dtype):
+    require_ops(aten_dtype, "prod.int_out")
+    cpu = torch.tensor([[3, 4, 5], [2, 3, -1]], dtype=dtype)
+    if dtype == torch.int64:
+        cpu[0, 0] = (1 << 54) + 3
+    source = cpu.to(DEVICE).T
+    expected = cpu.T.prod(-1, keepdim=keepdim, dtype=dtype)
+    out = torch.empty((*expected.shape, 2), dtype=dtype, device=DEVICE)[..., 1]
+    pointer = out.data_ptr()
+    assert torch.ops.aten.prod.int_out(source, -1, keepdim, dtype=dtype, out=out) is out
+    assert out.data_ptr() == pointer
+    assert_exact(out, expected)
+
+
+@pytest.mark.parametrize("shape", [(), (2, 0), (0, 2)])
+def test_prod_dim_out_resizes_and_uses_output_dtype(require_ops, shape):
+    require_ops("BFloat16", "prod.int_out")
+    cpu = torch.full(shape, 3, dtype=BF16)
+    op = torch.ops.aten.prod.int_out
+    expected = op(cpu, -1, True, out=torch.empty(0, dtype=torch.int64))
+    out = torch.empty(0, dtype=torch.int64, device=DEVICE)
+    assert op(cpu.to(DEVICE), -1, True, out=out) is out
+    assert_exact(out, expected)
+
+
 @pytest.mark.parametrize(
     "name", ["_softmax_backward_data", "_log_softmax_backward_data"]
 )

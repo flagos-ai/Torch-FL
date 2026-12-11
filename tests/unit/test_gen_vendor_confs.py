@@ -650,7 +650,7 @@ def test_tileops_set_survived_the_conf_deletion():
 def test_tileops_experiment_confs_are_closed_and_exclude_flaggems():
     """The request-specific confs contain only their stated backend sets."""
     expected = {
-        "ascend": {"tileops": 49, "ascend": 385, "none": 1611},
+        "ascend": {"tileops": 49, "ascend": 386, "none": 1610},
         "mthreads": {"tileops": 59, "mthreads": 114, "none": 1872},
         "metax": {"tileops": 60, "none": 1985},
     }

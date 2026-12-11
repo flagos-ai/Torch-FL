@@ -326,6 +326,7 @@ OPS = {
     "aminmax": ("aminmax", "Aminmax"),
     # ---- prod: (Tensor, optional dtype) -> scalar ----
     "prod": ("prod", "Prod"),
+    "prod.int_out": ("prod_int_out", "ProdDim"),
     # ---- gemm family (cubeMathType) ----
     # mm/bmm: functional + .out variants. aclnn mm=aclnnMm, bmm=aclnnBatchMatMul.
     #   The .out variant is a generic codegen capability (any op whose .out kernel
@@ -3277,6 +3278,39 @@ at::Tensor {kernel}(const at::Tensor& self, std::optional<at::ScalarType> dtype)
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 """
 
+T_PROD_INT_OUT = """\
+at::Tensor& {kernel}(const at::Tensor& self, int64_t dim, bool keepdim,
+                     std::optional<at::ScalarType> dtype, at::Tensor& out) {{
+  namespace ascend = at::native::flagos::ascend;
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  const auto out_dtype = at::native::get_dtype_from_result(out, dtype);
+  TORCH_CHECK(out.scalar_type() == out_dtype, "prod expected out tensor to have dtype ",
+              out_dtype, ", but got ", out.scalar_type());
+  TORCH_CHECK(out.device() == self.device(), "prod expects out on the input device");
+  if (self.dim() > 8) {{
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::prod_int_out>::call(
+        self, dim, keepdim, dtype, out);
+  }}
+
+  const auto shape = at::meta::get_reduction_shape(self, {{axis}}, keepdim);
+  auto input = self.to(out_dtype);
+  if (input.is_alias_of(out)) input = input.clone();
+  at::native::resize_output(out, shape);
+  at::assert_no_internal_overlap(out);
+  if (!out.numel()) return out;
+  if (!input.numel()) return out.fill_(1);
+  if (!input.dim()) return out.copy_(input);
+
+  ascend::AclTensorWrapper acl_in(input), acl_out(out);
+  EXEC_ASCEND_CMD_SIG({aclnn},
+      (const aclTensor*, int64_t, bool, aclDataType, aclTensor*, uint64_t*, aclOpExecutor**),
+      acl_in.get(), axis, keepdim, ascend::ToAclDataType(out_dtype), acl_out.acl_tensor);
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
+"""
+
 # reduce_minmax_all: max(self) / min(self) -> 0-d tensor over ALL elements.
 #   aclnn<Max/Min>(self, out); out keeps self's dtype. transformers' generate()
 #   loop calls unfinished_sequences.max() to test the stop condition.
@@ -5166,6 +5200,7 @@ CATEGORIES = {
     "cummax_cummin": T_CUMMAX_CUMMIN,
     "aminmax": T_AMINMAX,
     "prod": T_PROD,
+    "prod_int_out": T_PROD_INT_OUT,
     "gemm_addmm": T_GEMM_ADDMM,
     "gemm_baddbmm": T_GEMM_BADDBMM,
     "gemm_addmv": T_GEMM_ADDMV,

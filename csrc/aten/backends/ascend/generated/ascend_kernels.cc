@@ -4865,6 +4865,41 @@ at::Tensor ProdKernelAscend(const at::Tensor& self, ::std::optional<at::ScalarTy
 
 REGISTER_IMPL_TO_DISPATCHER(ProdFn, prod_dispatcher, Backend::kAscend, ProdKernelAscend)
 
+at::Tensor& ProdIntOutKernelAscend(const at::Tensor& self, int64_t dim, bool keepdim,
+                     std::optional<at::ScalarType> dtype, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  namespace ascend = at::native::flagos::ascend;
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  const auto out_dtype = at::native::get_dtype_from_result(out, dtype);
+  TORCH_CHECK(out.scalar_type() == out_dtype, "prod expected out tensor to have dtype ",
+              out_dtype, ", but got ", out.scalar_type());
+  TORCH_CHECK(out.device() == self.device(), "prod expects out on the input device");
+  if (self.dim() > 8) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::prod_int_out>::call(
+        self, dim, keepdim, dtype, out);
+  }
+
+  const auto shape = at::meta::get_reduction_shape(self, {axis}, keepdim);
+  auto input = self.to(out_dtype);
+  if (input.is_alias_of(out)) input = input.clone();
+  at::native::resize_output(out, shape);
+  at::assert_no_internal_overlap(out);
+  if (!out.numel()) return out;
+  if (!input.numel()) return out.fill_(1);
+  if (!input.dim()) return out.copy_(input);
+
+  ascend::AclTensorWrapper acl_in(input), acl_out(out);
+  EXEC_ASCEND_CMD_SIG(aclnnProdDim,
+      (const aclTensor*, int64_t, bool, aclDataType, aclTensor*, uint64_t*, aclOpExecutor**),
+      acl_in.get(), axis, keepdim, ascend::ToAclDataType(out_dtype), acl_out.acl_tensor);
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(ProdIntOutFn, prod_int_out_dispatcher, Backend::kAscend, ProdIntOutKernelAscend)
+
 at::Tensor MmKernelAscend(const at::Tensor& self, const at::Tensor& mat2) {
   // Issue #326: make the primary tensor's device current, so the
   // workspace, launch stream and executor cache below all agree on it.
