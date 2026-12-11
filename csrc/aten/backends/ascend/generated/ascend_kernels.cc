@@ -7390,6 +7390,50 @@ at::Tensor& MaskedFillInplaceTensorKernelAscend(at::Tensor& self, const at::Tens
 
 REGISTER_IMPL_TO_DISPATCHER(MaskedFillInplaceTensorFn, masked_fill_inplace_tensor_dispatcher, Backend::kAscend, MaskedFillInplaceTensorKernelAscend)
 
+at::Tensor& MaskedScatterInplaceKernelAscend(at::Tensor& self, const at::Tensor& mask, const at::Tensor& source) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  namespace ascend = at::native::flagos::ascend;
+  TORCH_CHECK(self.device() == mask.device() && self.device() == source.device(),
+              "masked_scatter_ expects all tensors on the same device");
+  TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ only supports boolean masks");
+  TORCH_CHECK(self.scalar_type() == source.scalar_type(),
+              "masked_scatter_ expects self and source to have the same dtype");
+  at::assert_no_internal_overlap(self);
+  const auto expanded_mask = at::expand_inplace(self, mask, "masked_scatter_");
+  if (!self.numel()) return self;
+
+  // CANN's in-place kernel is available on Atlas A2/A3 and Ascend 950.
+  // Preserve the existing fallback for complex and overlapping operands.
+  if (!ascend::IsAtlasA2A3OrAscend950() || self.is_complex() ||
+      (self.is_alias_of(mask) && at::get_overlap_status(self, mask) != at::MemOverlapStatus::No) ||
+      (self.is_alias_of(source) && at::get_overlap_status(self, source) != at::MemOverlapStatus::No)) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::masked_scatter_>::call(
+        self, mask, source);
+  }
+  auto contiguous_mask = (mask.dim() ? mask : mask.unsqueeze(0)).contiguous();
+  if (source.numel() < self.numel()) {
+    const auto broadcast_factor = expanded_mask->numel() / contiguous_mask.numel();
+    const auto count = at::sum(
+        contiguous_mask.view({-1}), at::IntArrayRef{0}, false, at::kLong)
+        .item<int64_t>() * broadcast_factor;
+    TORCH_CHECK(count <= source.numel(), "Number of elements of source < number of ones in mask");
+    if (!count) return self;
+  }
+
+  auto destination = self.dim() ? self : self.unsqueeze(0);
+  auto values = source.contiguous().view({-1});
+  ascend::AclTensorWrapper acl_self(destination), acl_mask(contiguous_mask), acl_src(values);
+  EXEC_ASCEND_CMD_SIG(aclnnInplaceMaskedScatter,
+      (aclTensor*, const aclTensor*, const aclTensor*, uint64_t*, aclOpExecutor**),
+      acl_self.acl_tensor, acl_mask.get(), acl_src.get());
+  return self;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(MaskedScatterInplaceFn, masked_scatter_inplace_dispatcher, Backend::kAscend, MaskedScatterInplaceKernelAscend)
+
 at::Tensor& ClampInplaceKernelAscend(at::Tensor& self, const ::std::optional<at::Scalar>& min, const ::std::optional<at::Scalar>& max) {
   // Issue #326: make the primary tensor's device current, so the
   // workspace, launch stream and executor cache below all agree on it.

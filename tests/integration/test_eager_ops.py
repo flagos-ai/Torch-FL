@@ -528,6 +528,32 @@ def test_advanced_indexing_broadcasts_adjacent_and_separated_indices(
     )
 
 
+def test_masked_scatter_inplace_updates_a_strided_view(require_ops):
+    require_ops("BFloat16", "masked_scatter_")
+    base = torch.arange(30, dtype=BF16).reshape(6, 5)
+    mask = torch.tensor([[True, False, False], [False, True, True]])
+    source = torch.arange(20, dtype=BF16).reshape(4, 5)
+
+    def apply(device):
+        value = base.to(device, copy=True)
+        view = value[:, 1:4].T
+        source_view = source.to(device).T[:, 1:3]
+        broadcast_mask = mask.to(device).T[:, :1]
+        assert view.masked_scatter_(broadcast_mask, source_view) is view
+        return value
+
+    assert_exact(apply(DEVICE), apply("cpu"))
+
+
+def test_masked_scatter_inplace_rejects_an_undersized_source(require_ops):
+    require_ops("BFloat16", "masked_scatter_")
+    value = torch.zeros((2, 3), dtype=BF16, device=DEVICE)
+    mask = torch.tensor([[True, False, True]]).to(DEVICE)
+    source = torch.ones(3, dtype=BF16, device=DEVICE)
+    with pytest.raises(RuntimeError, match="Number of elements of source"):
+        value.masked_scatter_(mask, source)
+
+
 def test_fp32_to_bf16_preserves_subnormals_and_rounds_ties():
     bits = torch.tensor(
         [0x00008000, 0x00018000, 0x3F808000, 0x3F818000, -(1 << 31), 0x7F800000],
