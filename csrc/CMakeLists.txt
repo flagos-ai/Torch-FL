@@ -31,7 +31,7 @@ file(GLOB _runtime_sources
 )
 list(APPEND SOURCE_FILES ${_runtime_sources})
 list(SORT SOURCE_FILES)
-if(NOT _flagos_is_dcu)
+if(NOT _flagos_is_dcu OR FLAGOS_HYGON_SDK_ONLY)
   list(FILTER SOURCE_FILES EXCLUDE REGEX ".*/runtime/allocator/backends/hygon_allocator[.]cc$")
 endif()
 
@@ -702,24 +702,28 @@ if(_flagos_is_ascend)
 elseif(_flagos_is_tsingmicro)
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
 elseif(_flagos_is_dcu)
-  # Build allocator initialization separately so the DTK HIP and CUDA
-  # compatibility headers are never included in the same translation unit.
-  set(_hygon_torch_lib "$ENV{FLAGOS_VENDOR_TORCH_LIB}")
-  if(NOT _hygon_torch_lib)
-    set(_hygon_torch_lib "${PYTORCH_INSTALL_DIR}/lib")
+  target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
+  if(FLAGOS_HYGON_SDK_ONLY)
+    target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_HYGON_SDK_ONLY=1)
+  else()
+    # Keep the DTK HIP allocator headers out of CUDA compatibility translation units.
+    set(_hygon_torch_lib "$ENV{FLAGOS_VENDOR_TORCH_LIB}")
+    if(NOT _hygon_torch_lib)
+      set(_hygon_torch_lib "${PYTORCH_INSTALL_DIR}/lib")
+    endif()
+    get_filename_component(_hygon_torch_root "${_hygon_torch_lib}" DIRECTORY)
+    set(_hygon_torch_include "${_hygon_torch_root}/include")
+    set(_hygon_c10_hip "${_hygon_torch_lib}/libc10_hip.so")
+    if(NOT EXISTS "${_hygon_torch_include}/c10/hip/HIPCachingAllocator.h"
+       OR NOT EXISTS "${_hygon_c10_hip}")
+      message(FATAL_ERROR "Hygon allocator requires the DTK Torch headers and libraries. "
+        "Set FLAGOS_VENDOR_TORCH_LIB to the vendor Torch package's lib directory.")
+    endif()
+    set_source_files_properties(runtime/allocator/backends/hygon_allocator.cc PROPERTIES
+      INCLUDE_DIRECTORIES "${_hygon_torch_include};${ROCM_PATH}/include"
+      COMPILE_DEFINITIONS "USE_ROCM;__HIP_PLATFORM_AMD__=1")
+    target_link_libraries(${LIBRARY_NAME} PRIVATE "${_hygon_c10_hip}")
   endif()
-  get_filename_component(_hygon_torch_root "${_hygon_torch_lib}" DIRECTORY)
-  set(_hygon_torch_include "${_hygon_torch_root}/include")
-  set(_hygon_c10_hip "${_hygon_torch_lib}/libc10_hip.so")
-  if(NOT EXISTS "${_hygon_torch_include}/c10/hip/HIPCachingAllocator.h"
-     OR NOT EXISTS "${_hygon_c10_hip}")
-    message(FATAL_ERROR "Hygon allocator requires the DTK Torch headers and libraries. "
-      "Set FLAGOS_VENDOR_TORCH_LIB to the vendor Torch package's lib directory.")
-  endif()
-  set_source_files_properties(runtime/allocator/backends/hygon_allocator.cc PROPERTIES
-    INCLUDE_DIRECTORIES "${_hygon_torch_include};${ROCM_PATH}/include"
-    COMPILE_DEFINITIONS "USE_ROCM;__HIP_PLATFORM_AMD__=1")
-  target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs} "${_hygon_c10_hip}")
   # Link roctracer library for profiler support
   if(ROCTRACER_LIBRARY)
     target_link_libraries(${LIBRARY_NAME} PRIVATE ${ROCTRACER_LIBRARY})

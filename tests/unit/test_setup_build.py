@@ -103,6 +103,54 @@ def test_preflight_is_packaged_as_a_standalone_script():
     assert 'script-files = ["scripts/tools/torch-fl-preflight"]' in source
 
 
+def test_hygon_sdk_only_records_runtime_and_omits_nccl_bridge(
+    monkeypatch, tmp_path, clean_kernel_env
+):
+    monkeypatch.setenv("FLAGOS_ACCELERATOR", "hygon")
+    monkeypatch.setenv("FLAGOS_HYGON_SDK_ONLY", "1")
+    namespace, _ = _load_setup(monkeypatch)
+    build_globals = namespace["_nccl_ext_extension"].__globals__
+    monkeypatch.setitem(
+        build_globals,
+        "_load_nccl_ext_builder",
+        lambda: pytest.fail(
+            "the SDK-only build must not resolve the vendor Torch linker configuration"
+        ),
+    )
+    assert namespace["_nccl_ext_extension"]() is None
+
+    package = tmp_path / "torch_fl"
+    package.mkdir()
+    monkeypatch.setitem(build_globals, "BASE_DIR", str(tmp_path))
+    namespace["_write_build_config"](
+        {
+            "platform": "dcu",
+            "vendor": "hygon",
+            "kernels": ["flaggems"],
+            "native_hosts": True,
+            "hygon_sdk_only": True,
+        }
+    )
+    record = runpy.run_path(str(package / "_build_config.py"))
+    assert record["HYGON_SDK_ONLY"] is True
+    assert record["NATIVE_HOSTS"] is True
+
+
+@pytest.mark.parametrize(
+    "artifact",
+    ("lib_hygon/libtorch_hip.so", "comm/_nccl_ext/_flagos_nccl.cpython-310.so"),
+)
+def test_hygon_sdk_only_refuses_stale_vendor_artifacts(monkeypatch, tmp_path, artifact):
+    namespace, _ = _load_setup(monkeypatch)
+    package = tmp_path / "torch_fl"
+    namespace["_check_hygon_sdk_package"](package)
+    old_artifact = package / artifact
+    old_artifact.parent.mkdir(parents=True)
+    old_artifact.touch()
+    with pytest.raises(RuntimeError, match="clean package directory"):
+        namespace["_check_hygon_sdk_package"](package)
+
+
 def test_iluvatar_native_build_uses_active_cpu_torch(monkeypatch, tmp_path):
     monkeypatch.setenv("FLAGOS_ACCELERATOR", "iluvatar")
     # A legacy image variable must not redirect the native build to vendor torch.

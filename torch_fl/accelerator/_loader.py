@@ -45,6 +45,10 @@ def _relink_vendor_libtorch() -> None:
         return
 
     if build.platform == "dcu":
+        if build.hygon_sdk_only:
+            if _env.flag("FLAGOS_DCU_VENDOR_CORE"):
+                raise RuntimeError("This Hygon SDK-only wheel requires CPU PyTorch")
+            return
         # Decoupled by default: preload only DTK's device libraries on top of the
         # official core, leaving torch/lib untouched. FLAGOS_DCU_VENDOR_CORE=1
         # selects the full vendor core through a private facade. See
@@ -195,7 +199,14 @@ def validate_dcu_runtime() -> None:
     FLAGOS_DCU_SKIP_RUNTIME_CHECK=1 to bypass (e.g. when deliberately testing a
     non-matching wheel pair).
     """
-    if _platform.build_info().platform != "dcu":
+    build = _platform.build_info()
+    if build.platform != "dcu":
+        return
+    if build.hygon_sdk_only:
+        import torch
+
+        if torch.version.hip is not None or torch.version.cuda is not None:
+            raise RuntimeError("This Hygon SDK-only wheel requires CPU PyTorch")
         return
     if _env.flag("FLAGOS_DCU_SKIP_RUNTIME_CHECK"):
         return

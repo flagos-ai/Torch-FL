@@ -664,6 +664,17 @@ def _torch_cxx11_abi() -> str:
     return "1" if torch._C._GLIBCXX_USE_CXX11_ABI else "0"
 
 
+def _check_hygon_sdk_package(package: Path) -> None:
+    bundle = package / "lib_hygon"
+    if (bundle.is_dir() and any(bundle.iterdir())) or any(
+        (package / "comm" / "_nccl_ext").glob("_flagos_nccl*.so")
+    ):
+        raise RuntimeError(
+            "Hygon SDK-only builds require a clean package directory without "
+            f"DTK Torch artifacts: {package}"
+        )
+
+
 def build_deps(*, inplace=False):
     build_dir = os.path.join(BASE_DIR, "build")
     os.makedirs(build_dir, exist_ok=True)
@@ -707,6 +718,12 @@ def build_deps(*, inplace=False):
         cmake_args.append(f"-D{switch}={'ON' if kernels[switch] else 'OFF'}")
     native_hosts = _env_module().flag("FLAGOS_BUILD_NATIVE_HOST")
     cmake_args.append(f"-DFLAGOS_NATIVE_HOSTS={'ON' if native_hosts else 'OFF'}")
+    hygon_sdk_only = _env_module().flag("FLAGOS_HYGON_SDK_ONLY")
+    cmake_args.append(f"-DFLAGOS_HYGON_SDK_ONLY={'ON' if hygon_sdk_only else 'OFF'}")
+    if hygon_sdk_only:
+        if _env_module().flag("FLAGOS_DCU_VENDOR_CORE"):
+            raise ValueError("Hygon SDK-only builds cannot select the DTK Torch core")
+        _check_hygon_sdk_package(Path(BASE_DIR) / "torch_fl")
 
     build_env = os.environ.copy()
     build_jobs = _cmake_build_jobs()
@@ -829,6 +846,8 @@ def _write_build_config(build_config: dict, *, inplace=False) -> None:
             "FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES", default=True
         )
         content += f"NATIVE_HOST_STRICT_ROUTES = {strict_routes}\n"
+    if build_config.get("hygon_sdk_only"):
+        content += "HYGON_SDK_ONLY = True\n"
     if native_hosts and vendor in _NATIVE_HOST_CONFIG_VENDORS:
         path_value = _native_host_config_path(vendor, inplace).as_posix()
         content += f"BACKEND_CONFIG = {path_value!r}\n"
@@ -858,6 +877,11 @@ def _write_compatibility_manifest(wheel_version: str, build_config: dict) -> Non
         os.path.join(BASE_DIR, "torch_fl", bundle_libdir, "libtorch_hip.so")
     )
     native_vendor = _native_vendor_cohort()
+    vendor_torch_version = os.environ.get("FLAGOS_VENDOR_TORCH_VERSION")
+    if native_vendor is not None:
+        vendor_torch_version = native_vendor[1]["version"]
+    if build_config.get("hygon_sdk_only"):
+        vendor_torch_version = None
     manifest = preflight.make_manifest(
         platform=platform,
         wheel_version=wheel_version,
@@ -873,11 +897,7 @@ def _write_compatibility_manifest(wheel_version: str, build_config: dict) -> Non
         requirements=_install_requires(),
         torch_abi=bool(torch._C._GLIBCXX_USE_CXX11_ABI),
         sdk_version=os.environ.get("FLAGOS_SDK_VERSION"),
-        vendor_torch_version=(
-            native_vendor[1]["version"]
-            if native_vendor is not None
-            else os.environ.get("FLAGOS_VENDOR_TORCH_VERSION")
-        ),
+        vendor_torch_version=vendor_torch_version,
     )
     if manifest["build"]["distributions"]["torch"] is None:
         raise RuntimeError("Build-time PyTorch distribution is missing")
@@ -971,6 +991,8 @@ def _nccl_ext_extension():
     exactly when a DCU build is possible at all, and setup.py must not be able
     to describe a DCU wheel it cannot build.
     """
+    if FLAGOS_ACCELERATOR == "dcu" and _env_module().flag("FLAGOS_HYGON_SDK_ONLY"):
+        return None
     if not os.path.isfile(_NCCL_EXT_BUILD_PATH):
         return None
     builder = _load_nccl_ext_builder()
@@ -1003,7 +1025,7 @@ def _verify_built_native_libs() -> None:
             f"Native build finished but no libtorch_fl.(so|dylib) is present in "
             f"{lib_dir}. Check cmake/ninja output above."
         )
-    if FLAGOS_ACCELERATOR == "dcu":
+    if FLAGOS_ACCELERATOR == "dcu" and not _env_module().flag("FLAGOS_HYGON_SDK_ONLY"):
         shim = os.path.join(
             BASE_DIR, "torch_fl", "lib_hygon", "libflagos_dtk_core_compat.so"
         )
@@ -1259,6 +1281,8 @@ class BuildExtWithCmake(_build_ext):
                 self.mkpath(os.path.dirname(destination))
                 self.copy_file(source, destination)
         wheel_package = Path(self.build_lib) / "torch_fl"
+        if build_config.get("hygon_sdk_only"):
+            _check_hygon_sdk_package(wheel_package)
         self.mkpath(str(wheel_package))
         self.copy_file(
             os.path.join(SOURCE_DIR, "cmake", "flagos_platforms.json"),
