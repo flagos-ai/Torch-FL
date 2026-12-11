@@ -111,6 +111,9 @@ Using a different PyTorch minor version (e.g., 2.11.x) will result in build or r
 
 Vendor SDK versions, CUDA toolkit versions, and other platform-specific requirements are documented in each platform's installation guide.
 
+Ascend supports [packed BF16 projections](docs/vendors/ascend/installation.md#packed-bf16-projection)
+for inference with reusable weights.
+
 ## Quick Start
 
 Choose your platform in the [Installation Guide](docs/getting-started/installation.md), then try the following:

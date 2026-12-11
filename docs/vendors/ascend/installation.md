@@ -84,6 +84,22 @@ flagos devices: 1  (or more, depending on your NPU count)
 abs matches CPU: True
 ```
 
+## Packed BF16 projection
+
+`torch.classes.flagos.AscendPackedBf16NzWeight` packs a BF16 FlagOS weight
+of shape `[out_features, in_features]` into CANN storage. Both feature
+dimensions must be positive multiples of 16. Pack once before capture and
+keep the packed weight and input tensors alive until the last replay.
+
+```python
+with torch.no_grad():
+    packed = torch.classes.flagos.AscendPackedBf16NzWeight(weight)
+    output = packed.linear(activations, bias)  # Pass None for an unbiased projection.
+```
+
+Activations and an optional one-dimensional bias use BF16 on the weight's
+device. The output preserves all activation dimensions before the last one.
+
 ## FP32 matmul precision
 
 Torch-FL's Ascend ACLNN kernels honor PyTorch's matmul precision policy in
