@@ -3,6 +3,8 @@
 
 """Shared inference behavior on the lane's installed native host runtime."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -102,6 +104,49 @@ def _check_dynamic_shapes_and_stream_scope():
     assert torch.accelerator.current_stream(_DEVICE) == original
 
 
+def _check_strict_enqueues():
+    runtime = torch_fl.native_host._model_runtime()
+    if not hasattr(runtime, "Launcher") or runtime.backend_contract()["vendor"] not in (
+        "thead",
+        "nvidia",
+        "hygon",
+    ):
+        return
+
+    metadata = SimpleNamespace(
+        name="strict_enqueue_probe", num_warps=1, shared=0, warp_size=32
+    )
+    args = (1,)
+    options = {"warmup": False}
+
+    def prepared(kind):
+        launcher = runtime.Launcher(
+            SimpleNamespace(signature={"value": kind}), metadata
+        )
+        cache = runtime.KernelCache(("value",), {}, False)
+        key = cache.run(args, options, (0,), _DEVICE.index)
+        cache.prepare(key, args, options, (None, launcher, 0, None, {}, {}, {}, ()))
+        return launcher, cache
+
+    # The half scalar ABI always takes the Python-argument path. A zero grid
+    # tests both entry points without submitting a device kernel.
+    direct, fallback = prepared("fp16")
+    direct(0, 1, 1, 0, 0, None, None, None, None, *args)
+    assert fallback.run(args, options, (0,), _DEVICE.index) is None
+    before = torch_fl.native_host.enqueue_origins()["python"]
+    torch_fl.native_host.require_native_enqueues()
+    error = r"Python-argument enqueue blocked: strict_enqueue_probe"
+    with pytest.raises(RuntimeError, match=error):
+        direct(0, 1, 1, 0, 0, None, None, None, None, *args)
+    with pytest.raises(RuntimeError, match=error):
+        fallback.run(args, options, (0,), _DEVICE.index)
+
+    # A prepared integer scalar variant still uses native argument packing.
+    _, native = prepared("i32")
+    assert native.run(args, options, (0,), _DEVICE.index) is None
+    assert torch_fl.native_host.enqueue_origins()["python"] == before
+
+
 @pytest.mark.anyplatform
 def test_layout_and_storage(pytestconfig):
     from ._native_host import run_native_host_case
@@ -114,3 +159,10 @@ def test_dynamic_shapes_and_stream_scope(pytestconfig):
     from ._native_host import run_native_host_case
 
     run_native_host_case(_check_dynamic_shapes_and_stream_scope, pytestconfig)
+
+
+@pytest.mark.anyplatform
+def test_strict_enqueues(pytestconfig):
+    from ._native_host import run_native_host_case
+
+    run_native_host_case(_check_strict_enqueues, pytestconfig)
