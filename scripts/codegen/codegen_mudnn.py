@@ -3122,6 +3122,11 @@ namespace at::native::flagos {
 namespace musa_ops = at::native::flagos::musa_ops;
 
 namespace {
+at::Tensor MusaFallbackToCPU(const at::Tensor& tensor, const char* op) {
+  TORCH_CHECK(CpuFallbackAllowed(), "MUSA operator does not permit CPU fallback: ", op);
+  return tensor.cpu();
+}
+
 std::optional<at::Scalar> HostFloatScalar(const at::Tensor& tensor,
                                          const at::Tensor& other,
                                          at::ScalarType compute_dtype) {
@@ -3393,7 +3398,14 @@ def main():
         for key in ("PrivateUse1", "AutogradPrivateUse1")
         if composite_impls
     )
-    OUT_CC.write_text(FILE_HEADER + "\n".join(bodies) + FILE_FOOTER + registration)
+    # Route the explicit per-dtype host branches through the same policy as
+    # PrivateUse1's dispatch fallback. Optional tensors appear as value().
+    kernels = re.sub(
+        r"\b(\w+(?:\.value\(\))?)\.cpu\(\)",
+        r"MusaFallbackToCPU(\1, __func__)",
+        "\n".join(bodies),
+    )
+    OUT_CC.write_text(FILE_HEADER + kernels + FILE_FOOTER + registration)
 
     impl_ops = sorted(
         [op for op, _, _ in covered if op not in COMPOSITE_OPS] + handwritten
