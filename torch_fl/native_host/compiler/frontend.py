@@ -276,7 +276,16 @@ def ascend_embedding_source(function):
     return definition
 
 
+def optional_annotation(kind):
+    while kind.startswith("Optional["):
+        kind = kind[9:-1]
+    # TorchScript rejects an optional whose only member is None.
+    return "None" if kind in {"None", "NoneType"} else f"Optional[{kind}]"
+
+
 def type_text(value):
+    if value is type(None):
+        return "None"
     origin = typing.get_origin(value)
     arguments = typing.get_args(value)
     if origin in (list, tuple, collections.abc.Sequence):
@@ -286,7 +295,7 @@ def type_text(value):
     if origin is typing.Union:
         parts = [type_text(a) for a in arguments if a is not type(None)]
         if type(None) in arguments:
-            return "Optional[" + parts[0] + "]"
+            return optional_annotation(parts[0])
         if len(set(parts)) == 1:
             return parts[0]
         return "Union[" + ", ".join(parts) + "]"
@@ -619,12 +628,11 @@ class Frontend:
                     else None
                 )
                 if result and nullable and result != "None":
-                    result = "Optional[" + result + "]"
+                    result = optional_annotation(result)
                 if result is None:
                     result = "Any"
                 if result != "None" and not returns_on_all_paths(node.body):
-                    if not result.startswith("Optional["):
-                        result = "Optional[" + result + "]"
+                    result = optional_annotation(result)
                     node.body.append(ast.Return(ast.Constant(None)))
                 node.returns = ast.parse(result).body[0].value
         if node.args.kwonlyargs:
@@ -801,19 +809,14 @@ class Transform(ast.NodeTransformer):
                 and type(default.value) in (bool, int, float, str)
             ):
                 a.annotation = ast.Name(type(default.value).__name__, ast.Load())
-            if (
-                isinstance(default, ast.Constant)
-                and default.value is None
-                and a.annotation
-                and not ast.unparse(a.annotation).startswith("Optional[")
-            ):
-                a.annotation = (
-                    ast.parse("Optional[" + ast.unparse(a.annotation) + "]")
-                    .body[0]
-                    .value
-                )
             if a.annotation:
-                self.types[a.arg] = ast.unparse(a.annotation)
+                kind = ast.unparse(a.annotation)
+                if kind.startswith("Optional[") or (
+                    isinstance(default, ast.Constant) and default.value is None
+                ):
+                    kind = optional_annotation(kind)
+                    a.annotation = ast.parse(kind, mode="eval").body
+                self.types[a.arg] = kind
 
         self.grids = {}
         self.return_type = ast.unparse(node.returns) if node.returns else None
@@ -857,10 +860,7 @@ class Transform(ast.NodeTransformer):
             candidates.discard(None)
             candidates.discard("None")
             if len(candidates) == 1:
-                kind = next(iter(candidates))
-                kind = (
-                    kind if kind.startswith("Optional[") else "Optional[" + kind + "]"
-                )
+                kind = optional_annotation(next(iter(candidates)))
                 a.annotation = ast.parse(kind).body[0].value
                 self.types[a.arg] = kind
         self.usage_hints = dict(self.types)
@@ -903,10 +903,8 @@ class Transform(ast.NodeTransformer):
             )
         }
         for name in nullable:
-            if name in self.usage_hints and not self.usage_hints[name].startswith(
-                "Optional["
-            ):
-                self.usage_hints[name] = "Optional[" + self.usage_hints[name] + "]"
+            if name in self.usage_hints:
+                self.usage_hints[name] = optional_annotation(self.usage_hints[name])
 
     def assert_type(self, name, kind):
         return ast.Assert(
