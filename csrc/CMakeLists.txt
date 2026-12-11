@@ -14,6 +14,11 @@
 
 set(LIBRARY_NAME torch_fl)
 
+if(FLAGOS_ACCELERATOR STREQUAL "ppu")
+  set_property(SOURCE runtime/allocator/caching_device_allocator.cc APPEND
+      PROPERTY COMPILE_DEFINITIONS FLAGOS_PPU_ALLOCATOR_DEVICE_SYNC=1)
+endif()
+
 option(FLAGOS_BUILD_VENDOR "Build the FLAGOS_ACCELERATOR vendor's native kernels (no-op where the vendor ships none)" ON)
 option(FLAGOS_BUILD_FLAGGEMS "Build FlagGems Python kernel wrappers (calls via Python, no C++ linking)" ON)
 option(FLAGOS_BUILD_BOXING "Build generated CUDA boxing kernels (CUDA-ABI vendor path)" ON)
