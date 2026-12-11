@@ -4,6 +4,9 @@
 // Additional claims for the thead native-host routes.
 // Included only with FLAGOS_NATIVE_HOSTS; ordinary claims remain separate.
 
+  m.impl("bmm.out", WrapperBmmOut);
   m.impl("gather", WrapperGather);
   m.impl("gather.out", WrapperGatherOut);
   m.impl("index_select", WrapperIndexSelect);
+  m.impl("index_select.out", WrapperIndexSelectOut);
+  m.impl("mm.out", WrapperMmOut);
