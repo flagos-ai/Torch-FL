@@ -457,6 +457,29 @@ def test_embedding_gradient_accumulates_repeated_indices(
     assert_exact(result, op(grad, index, *options))
 
 
+def test_embedding_renorm_uses_typed_sort_results(require_ops, routes):
+    require_ops("Float", "embedding_renorm_")
+    require_ops("Long", "sort")
+    host = torch.arange(1, 22, dtype=FP32).reshape(3, 7)
+    indices = torch.tensor([2, 0, 2])
+    expected = host.clone()
+    torch.embedding_renorm_(expected, indices, 1.0, 2.0)
+    source = host.to(DEVICE)
+    typed = (
+        torch_fl._platform.build_info().native_hosts
+        and routes("Float")["embedding_renorm_"] == "flaggems"
+    )
+    hits = torch.ops.flagos.native_source_typed_hits
+    before = hits("aten::embedding_renorm_") if typed else None
+
+    with torch.no_grad():
+        result = torch.embedding_renorm_(source, indices.to(DEVICE), 1.0, 2.0)
+    assert result is source
+    torch.testing.assert_close(source.cpu(), expected, rtol=1e-6, atol=1e-7)
+    if typed:
+        assert hits("aten::embedding_renorm_") == before + 1
+
+
 @pytest.mark.parametrize("shape", [(1, 37), (2, 3, 7)])
 def test_constant_padding_keeps_integer_labels(require_ops, shape):
     require_ops("Long", "constant_pad_nd")
