@@ -280,6 +280,8 @@ def test_native_index_add_uses_the_staged_overloads(monkeypatch):
     hosts.objects = {}
     hosts.padding_ranks = hosts.index_copy_ranks = {}
     hosts.gather_ranks = {}
+    hosts.nonzero_ranks = {}
+    hosts.index_ranks = {}
     hosts.index_add_ranks = {"2": "rank_two"}
     hosts.originals = {IndexAddFunction.__module__: provider}
     hosts.modules = {IndexAddFunction.__module__: compiled, "rank_two": rank_two}

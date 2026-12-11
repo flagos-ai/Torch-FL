@@ -773,6 +773,60 @@ def collect_modules(functions):
     return modules
 
 
+def load_generated_rank_module(namespace, path, source):
+    write_changed(path, source)
+    name = f"{namespace}.{path.stem}"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def stage_index_modules(provider, namespace, package):
+    """Compile the published MetaX index generator for supported rank tuples."""
+    modules, ranks = {}, {}
+    for input_rank in range(1, 6):
+        for indices_len in range(1, input_rank + 1):
+            for index_rank in range(1, 3):
+                key = (
+                    f"inp_rank_{input_rank}_indices_len_{indices_len}"
+                    f"_index_rank_{index_rank}"
+                )
+                stem = f"_flaggems_index_{key}"
+                sample = types.SimpleNamespace(shape=(1,) * input_rank, ndim=input_rank)
+                index = types.SimpleNamespace(shape=(1,) * index_rank, ndim=index_rank)
+                source = provider.generate_code(
+                    (sample, [index] * indices_len),
+                    "_index_wrapper",
+                    f"_index_jit_{key}",
+                    provider.IndentedBuffer(),
+                ).getvalue()
+                path = package / f"{stem}.py"
+                module = load_generated_rank_module(namespace, path, source)
+                modules[module.__name__] = module
+                ranks[key] = module.__name__
+    return modules, ranks
+
+
+def stage_nonzero_modules(provider, namespace, package):
+    """Stage the published MetaX nonzero generator for supported input ranks."""
+    modules, ranks = {}, {}
+    for rank in range(1, 6):
+        stem = f"_flaggems_nonzero_rank_{rank}"
+        source = provider.generate_code(
+            (None, None, None, 1, rank, (1,) * rank),
+            "_nonzero_wrapper",
+            f"_nonzero_jit_rank_{rank}",
+            provider.IndentedBuffer(),
+        ).getvalue()
+        path = package / f"{stem}.py"
+        module = load_generated_rank_module(namespace, path, source)
+        modules[module.__name__] = module
+        ranks[str(rank)] = module.__name__
+    return modules, ranks
+
+
 def stage_rank_modules(provider, namespace, package, family):
     """Stage the published rank-specialized generators before host compilation."""
     modules, ranks = {}, {}
@@ -797,14 +851,9 @@ def stage_rank_modules(provider, namespace, package, family):
             f"_{family}_jit_rank_{rank}",
             provider.IndentedBuffer(),
         ).getvalue()
-        write_changed(path, source)
-        name = f"{namespace}.{stem}"
-        spec = importlib.util.spec_from_file_location(name, path)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        spec.loader.exec_module(module)
-        modules[name] = module
-        ranks[str(rank)] = name
+        module = load_generated_rank_module(namespace, path, source)
+        modules[module.__name__] = module
+        ranks[str(rank)] = module.__name__
     return modules, ranks
 
 
@@ -950,7 +999,9 @@ def stage_python_hosts(
         ("pad", "flag_gems.ops.pad", "padding_ranks"),
         ("index_copy", "flag_gems.ops.index_copy_", "index_copy_ranks"),
     )
-    if vendor == "thead":
+    if vendor == "metax":
+        ranked_providers += (("gather", "flag_gems.ops.gather", "gather_ranks"),)
+    elif vendor == "thead":
         ranked_providers += (
             ("index_add", "flag_gems.ops.index_add", "index_add_ranks"),
             ("gather", "flag_gems.ops.gather", "gather_ranks"),
@@ -970,6 +1021,22 @@ def stage_python_hosts(
             generated, manifest[key] = stage_rank_modules(
                 modules[name], namespace, package, family
             )
+            modules.update(generated)
+    if vendor == "metax" and "index" in seed_functions:
+        provider_name = flag_gems.index.__module__
+        if provider_name in modules:
+            generated, manifest["index_ranks"] = stage_index_modules(
+                modules[provider_name], namespace, package
+            )
+            manifest["index_provider"] = provider_name
+            modules.update(generated)
+    if vendor == "metax" and "nonzero" in seed_functions:
+        provider_name = flag_gems.nonzero.__module__
+        if provider_name in modules:
+            generated, manifest["nonzero_ranks"] = stage_nonzero_modules(
+                modules[provider_name], namespace, package
+            )
+            manifest["nonzero_provider"] = provider_name
             modules.update(generated)
     cython_extensions = []
     runtime = source_dir / "runtime.pyx"

@@ -18,6 +18,9 @@
 #include <ATen/ops/constant_pad_nd_native.h>
 #include "../strided_ops.h"
 #include <ATen/native/BinaryOps.h>
+#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)
+#include "../metax_indexing.h"
+#endif
 #if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
 #include <ATen/MemoryOverlap.h>
 #include <ATen/native/Resize.h>
@@ -2622,7 +2625,7 @@ at::Tensor & IndexReduceInplaceKernelPython(at::Tensor & self, int64_t dim, cons
 
 static TypedSourceSlot GatherFnSource("aten::gather", "flag_gems.gather", "d19861f945f18e179e04bfa39264816122ff0fda0b183723afe4aa7f97293586", "{\"abi\": \"d19861f945f18e179e04bfa39264816122ff0fda0b183723afe4aa7f97293586\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"sparse_grad\", \"type\": \"bool\"}], \"host\": \"flag_gems.gather\", \"op\": \"aten::gather\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor GatherKernelPython(const at::Tensor & self, int64_t dim, const at::Tensor & index, bool sparse_grad) {
-#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+#if (defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU)) && defined(FLAGOS_NATIVE_HOSTS)
   dim = at::maybe_wrap_dim(dim, self.dim());
   if (index.numel() == 0) return at::empty(index.sizes(), self.options());
   TORCH_CHECK(index.device() == self.device(), "gather(): index device must match input");
@@ -2656,15 +2659,91 @@ at::Tensor GatherKernelPython(const at::Tensor & self, int64_t dim, const at::Te
 #endif
   auto result = GatherFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.gather", {source, dim, positions}, {PyKwarg{"sparse_grad", sparse_grad}}); }, static_cast<const at::Tensor&>(source), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(positions), static_cast<const bool&>(sparse_grad));
   UnboxToFlagos(result);
-#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+#if (defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU)) && defined(FLAGOS_NATIVE_HOSTS)
   return result.reshape(index.sizes());
 #else
   return result;
 #endif
 }
+at::Tensor IndexTensorKernelPython(const at::Tensor & self, const c10::List<::std::optional<at::Tensor>> & indices) {
+#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)
+  auto normalized = indices.copy();
+  at::native::checkIndexTensorTypes(normalized, /*allow_int=*/true);
+  bool use_offsets = self.dim() > 5;
+  int64_t axis = 0;
+  for (const auto i : c10::irange(indices.size())) {
+    const auto entry = indices.get(i);
+    if (!entry || !entry->defined()) {
+      ++axis;
+      continue;
+    }
+    const auto& index = *entry;
+    TORCH_CHECK_INDEX(index.device() == self.device() || index.is_cpu(),
+                      "indices must be on CPU or on the indexed tensor's device");
+    if (index.scalar_type() == at::kBool || index.scalar_type() == at::kByte) {
+      if (index.scalar_type() == at::kByte) {
+        TORCH_WARN("indexing with dtype torch.uint8 is now deprecated, please use torch.bool instead");
+      }
+      TORCH_CHECK_INDEX(index.dim() > 0 && axis + index.dim() <= self.dim(),
+                        "invalid mask rank for indexed tensor");
+      for (int64_t j = 0; j < index.dim(); ++j) {
+        TORCH_CHECK_INDEX(index.size(j) == self.size(axis + j),
+                          "mask shape does not match the indexed tensor");
+      }
+      normalized.set(i, index.to(self.device(), at::kBool));
+      axis += index.dim();
+      continue;
+    }
+    TORCH_CHECK_INDEX(axis < self.dim(), "too many indices for indexed tensor");
+    use_offsets |= index.dim() == 0 || index.dim() > 2;
+    const auto positions = index.to(self.device(), at::kLong).contiguous();
+    if (positions.numel()) {
+      const int64_t extent = self.size(axis);
+      const auto [minimum, maximum] = at::aminmax(positions);
+      const int64_t lower = minimum.item<int64_t>();
+      TORCH_CHECK_INDEX(lower >= -extent && maximum.item<int64_t>() < extent,
+                        "index is out of bounds for dimension ", axis,
+                        " with size ", extent);
+      normalized.set(i, lower < 0
+          ? at::where(positions.lt(0), positions + extent, positions) : positions);
+    } else {
+      normalized.set(i, positions);
+    }
+    ++axis;
+  }
+  TORCH_CHECK_INDEX(axis <= self.dim(), "too many indices for indexed tensor");
+  if (use_offsets) return at::native::flagos::MetaXAdvancedIndexByOffsets(self, normalized);
+#else
+  const auto& normalized = indices;
+#endif
+  auto result = CallPythonOp_Generic("flag_gems.index", {self, normalized});
+  UnboxToFlagos(result);
+  return result;
+}
 static TypedSourceSlot IndexSelectFnSource("aten::index_select", "flag_gems.index_select", "af78f329cf01652caea1a4449340142c3e8cbead1efd1eab03b287ae65b35849", "{\"abi\": \"af78f329cf01652caea1a4449340142c3e8cbead1efd1eab03b287ae65b35849\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.index_select\", \"op\": \"aten::index_select\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor IndexSelectKernelPython(const at::Tensor & self, int64_t dim, const at::Tensor & index) {
-#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)
+  TORCH_CHECK_INDEX(index.dim() <= 1, "index_select(): index must be a vector");
+  TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,
+              "index_select(): index must be int32 or int64");
+  TORCH_CHECK(index.device() == self.device(), "index_select(): index device must match input");
+  dim = at::maybe_wrap_dim(dim, self.dim());
+  if (self.dim() == 0) {
+    TORCH_CHECK_INDEX(index.numel() == 1, "index_select(): index to scalar can have only 1 value");
+  }
+  if (index.numel() == 0) {
+    auto shape = self.sizes().vec();
+    shape[dim] = 0;
+    return at::empty(shape, self.options());
+  }
+  const auto positions = index.reshape({-1}).to(at::kLong).contiguous();
+  const auto [minimum, maximum] = at::aminmax(positions);
+  const int64_t extent = self.dim() == 0 ? 1 : self.size(dim);
+  TORCH_CHECK_INDEX(minimum.item<int64_t>() >= 0 && maximum.item<int64_t>() < extent,
+                    "index_select(): index out of range in self");
+  if (self.dim() == 0) return self.clone();
+  const auto source = self.dim() == 2 && dim == 0 ? self.contiguous() : self;
+#elif defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
   dim = at::maybe_wrap_dim(dim, self.dim());
   TORCH_CHECK_INDEX(index.dim() <= 1, "index_select(): index must be a vector");
   TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,
@@ -5864,6 +5943,7 @@ REGISTER_IMPL_TO_DISPATCHER(IndexFillInplaceIntScalarFn, index_fill_inplace_int_
 REGISTER_IMPL_TO_DISPATCHER(IndexFillInplaceIntTensorFn, index_fill_inplace_int_tensor_dispatcher, Backend::kFlagGems, IndexFillInplaceIntTensorKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(IndexReduceInplaceFn, index_reduce_inplace_dispatcher, Backend::kFlagGems, IndexReduceInplaceKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(GatherFn, gather_dispatcher, Backend::kFlagGems, GatherKernelPython)
+REGISTER_IMPL_TO_DISPATCHER(IndexTensorFn, index_tensor_dispatcher, Backend::kFlagGems, IndexTensorKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(IndexSelectFn, index_select_dispatcher, Backend::kFlagGems, IndexSelectKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(IsinScalarTensorFn, isin_scalar_tensor_dispatcher, Backend::kFlagGems, IsinScalarTensorKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(IsinTensorScalarFn, isin_tensor_scalar_dispatcher, Backend::kFlagGems, IsinTensorScalarKernelPython)
