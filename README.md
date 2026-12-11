@@ -331,6 +331,11 @@ See the
 [build-time host design and validation](docs/design/flaggems-build-time-hosts.md)
 for the current H100 evidence, compatibility requirements and performance tradeoffs.
 
+Call `torch_fl.native_host.require_native_enqueues()` before inference to
+reject Python-argument submissions through the Native Host launcher for the
+life of the process. The error names the blocked kernel. The function
+`torch_fl.native_host.enqueue_origins()` reports prior submissions by origin.
+
 The earlier capture-based experiment remains available on ordinary wheels:
 
 The NVIDIA CPU-Torch build can generate native host programs from the installed

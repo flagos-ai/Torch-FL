@@ -61,6 +61,7 @@ struct EnqueueCounter {
   std::atomic<uint64_t> python{0};
 };
 std::mutex enqueue_counter_mutex;
+std::atomic<bool> native_enqueues_required{false};
 
 py::tuple CaptureEnqueues(const py::function& run) {
   EnqueueTrace trace;
@@ -410,6 +411,9 @@ class Launcher {
   void CallValues(unsigned x, unsigned y, unsigned z, uint64_t stream, uint64_t function,
                   const std::vector<py::handle>& args, py::object launch_metadata = py::none(),
                   py::object enter = py::none(), py::object leave = py::none()) const {
+    if (native_enqueues_required.load(std::memory_order_relaxed)) {
+      throw std::runtime_error("Python-argument enqueue blocked: " + enqueue_counter_->name);
+    }
     if (args.size() != num_args_)
       throw std::invalid_argument("Triton launch argument arity mismatch");
     if (!enter.is_none()) enter(launch_metadata);
@@ -2905,6 +2909,9 @@ PYBIND11_MODULE(_launcher, module) {
   module.def("current_stream", &Stream);
   module.def("enqueue_stats", &EnqueueStats);
   module.def("enqueue_origins", &EnqueueOrigins);
+  module.def("require_native_enqueues", [] {
+    native_enqueues_required.store(true, std::memory_order_relaxed);
+  });
   module.def("capture_enqueues", &CaptureEnqueues);
   module.def("is_capturing", [](int device) {
     return IsCapturing(Stream(device));
