@@ -17,14 +17,18 @@
 import pytest
 import torch
 
+import torch_fl
+from tests.integration.common._native_host import run_native_host_case
 from torch_fl._platform import build_info, detect_platform
 
 
 @pytest.fixture
 def graph_device():
-    if detect_platform() in {"cuda", "ppu"} and build_info().native_hosts:
+    if detect_platform() in {"cuda", "ppu", "musa"} and build_info().native_hosts:
         return torch.device("flagos", torch.flagos.current_device())
-    with pytest.raises(NotImplementedError, match="NVIDIA or T-Head Native Host"):
+    with pytest.raises(
+        NotImplementedError, match="NVIDIA, T-Head, or MUSA Native Host"
+    ):
         torch.flagos.CUDAGraph()
     return None
 
@@ -32,6 +36,42 @@ def graph_device():
 @pytest.fixture
 def nvidia_graph_device(graph_device):
     return graph_device if detect_platform() == "cuda" else None
+
+
+@pytest.fixture
+def graph_lifetime_device(graph_device):
+    return graph_device if detect_platform() in {"cuda", "musa"} else None
+
+
+def _check_musa_wide_pointwise_capture():
+    torch_fl.native_host.require_native_enqueues()
+    device = torch.device("flagos", torch.flagos.current_device())
+    stream = torch.Stream(device=device)
+    graph = torch.flagos.CUDAGraph()
+    try:
+        with stream:
+            values = torch.zeros((9, 4096), dtype=torch.bfloat16, device=device)
+            updated = torch.ones_like(values)
+            torch.cos(values)
+            expected = torch.cos(updated).cpu()
+            stream.synchronize()
+            torch.flagos.empty_cache()
+            hits = torch.ops.flagos.native_source_typed_hits("aten::cos")
+            result = graph.capture(lambda: torch.cos(values))
+            assert torch.ops.flagos.native_source_typed_hits("aten::cos") > hits
+            values.copy_(updated)
+            graph.replay()
+        graph.reset()
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+        assert not torch_fl.native_host.enqueue_origins()["python"]
+    finally:
+        graph.reset()
+
+
+@pytest.mark.anyplatform
+def test_musa_wide_pointwise_capture(pytestconfig):
+    if detect_platform() == "musa" and build_info().native_hosts:
+        run_native_host_case(_check_musa_wide_pointwise_capture, pytestconfig)
 
 
 @pytest.mark.anyplatform
@@ -70,8 +110,8 @@ def test_cuda_graph_benchmarks_actual_replays(nvidia_graph_device):
 
 
 @pytest.mark.anyplatform
-def test_cuda_graph_replay_and_allocator_lifetime(nvidia_graph_device):
-    graph_device = nvidia_graph_device
+def test_cuda_graph_replay_and_allocator_lifetime(graph_lifetime_device):
+    graph_device = graph_lifetime_device
     if graph_device is None:
         return
     expected = torch.arange(257, dtype=torch.float32)
@@ -110,8 +150,8 @@ def test_cuda_graph_replay_and_allocator_lifetime(nvidia_graph_device):
 
 
 @pytest.mark.anyplatform
-def test_cuda_graph_aborts_and_can_capture_again(nvidia_graph_device):
-    graph_device = nvidia_graph_device
+def test_cuda_graph_aborts_and_can_capture_again(graph_lifetime_device):
+    graph_device = graph_lifetime_device
     if graph_device is None:
         return
     expected = torch.arange(64, dtype=torch.float32)
@@ -153,8 +193,8 @@ def test_cuda_graph_aborts_and_can_capture_again(nvidia_graph_device):
 
 
 @pytest.mark.anyplatform
-def test_cuda_graph_captures_joined_stream_allocations(nvidia_graph_device):
-    graph_device = nvidia_graph_device
+def test_cuda_graph_captures_joined_stream_allocations(graph_lifetime_device):
+    graph_device = graph_lifetime_device
     if graph_device is None:
         return
     expected = torch.arange(33, dtype=torch.float32)

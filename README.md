@@ -158,7 +158,8 @@ environment variable. By default, the target adds Ampere and Hopper device
 binaries to the toolchain's architecture list.
 
 Use [CUDA Graphs on Native Host](docs/getting-started/quickstart.md#cuda-graphs-on-native-host)
-to capture and replay deterministic inference with CPU-only PyTorch.
+to capture and replay deterministic inference with CPU-only PyTorch on NVIDIA,
+T-Head, and Moore Threads.
 
 This opt-in build uses Cython 3.2.4 and a CUDA toolkit. The generated hosts and
 the common launcher are installed with the wheel and activated on import.

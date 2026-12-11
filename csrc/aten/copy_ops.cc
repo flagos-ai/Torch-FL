@@ -41,6 +41,7 @@
 #endif
 #if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
 #include "native_host/cuda_graph.h"
+#include "runtime/allocator/caching_device_allocator.h"
 #elif defined(USE_ASCEND)
 #include <acl/acl_rt.h>
 #endif
@@ -785,6 +786,10 @@ void CopySameDevice(const at::Tensor& src, const at::Tensor& dst) {
   // Put the copy between its producer and consumer on the tensor's stream.
   const c10::DeviceGuard guard(src.device());
   const auto stream = GetCurrentStreamForDevice(src.device().index());
+#if defined(USE_MUSA) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  c10::flagos::GetCachingAllocator()->retain_copy_during_capture(
+      src.device().index(), stream, src.storage(), dst.storage());
+#endif
   TORCH_CHECK(
       MemcpyAsync(dst.data_ptr(), src.data_ptr(), nbytes,
                   MemcpyDeviceToDevice, stream) == Success,
