@@ -178,6 +178,10 @@ def test_cuda_graph_aborts_and_can_capture_again(graph_lifetime_device):
         with pytest.raises(RuntimeError, match="generator state"):
             graph.capture(lambda: torch.empty_like(inputs).random_())
 
+        if detect_platform() == "musa":
+            with pytest.raises(RuntimeError, match="Blocking copies.*MUSA Graph"):
+                graph.capture(inputs.cpu)
+
         with torch.library._scoped_library("cuda_graph_regression", "DEF") as library:
             library.define("cpu_only(Tensor tensor) -> Tensor")
             library.impl("cpu_only", lambda tensor: tensor.clone(), "CPU")

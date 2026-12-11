@@ -3127,8 +3127,14 @@ std::optional<at::Scalar> HostFloatScalar(const at::Tensor& tensor,
                                          at::ScalarType compute_dtype) {
   const auto dtype = tensor.scalar_type();
   if (!tensor.is_privateuseone() || (dtype != at::kFloat && dtype != at::kBFloat16) ||
-      !other.is_cpu() || other.dim() != 0 || !other.is_floating_point() ||
+      !other.is_cpu() || other.dim() != 0 ||
       tensor.is_conj() || tensor.is_neg() || at::result_type(tensor, other) != dtype) {
+    return std::nullopt;
+  }
+  // Python integers are wrapped CPU Long tensors. Keep the scalar on the host
+  // through SetAlpha so the device launch can be recorded during capture.
+  if (!other.is_floating_point() &&
+      (other.scalar_type() != at::kLong || !other.unsafeGetTensorImpl()->is_wrapped_number())) {
     return std::nullopt;
   }
   // The Binary path would first convert the scalar to the compute dtype.
