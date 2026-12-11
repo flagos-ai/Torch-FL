@@ -100,6 +100,45 @@ def test_bf16_add_handles_transposed_input(require_ops, alpha):
     assert_exact(actual, torch.add(first.T, second, alpha=alpha))
 
 
+@pytest.mark.parametrize(
+    "dtype,aten_dtype", [(torch.int32, "Int"), (torch.int64, "Long")]
+)
+@pytest.mark.parametrize("output_size", [None, 6])
+def test_repeat_interleave_counts_handles_strided_input(
+    require_ops, dtype, aten_dtype, output_size
+):
+    require_ops(aten_dtype, "repeat_interleave.Tensor")
+    values = torch.tensor([-1, 3, -1, 0, -1, 1, -1, 2], dtype=dtype)
+    op = torch.ops.aten.repeat_interleave.Tensor
+    expected = op(values[1::2], output_size=output_size)
+    assert_exact(op(values.to(DEVICE)[1::2], output_size=output_size), expected)
+
+
+@pytest.mark.parametrize("repeats", [[], [0, 0], [3]])
+def test_repeat_interleave_counts_handles_small_inputs(require_ops, repeats):
+    require_ops("Long", "repeat_interleave.Tensor")
+    values = torch.tensor(repeats, dtype=torch.int64)
+    op = torch.ops.aten.repeat_interleave.Tensor
+    assert_exact(op(values.to(DEVICE)), op(values))
+
+
+@pytest.mark.parametrize(
+    "repeats,output_size,match",
+    [
+        ([2, -1], 1, "negative"),
+        ([0, 2, 1], 2, "allocated size does not match"),
+        ([(1 << 63) - 1, 1], 0, "overflow"),
+    ],
+)
+def test_repeat_interleave_counts_rejects_invalid_sizes(
+    require_ops, repeats, output_size, match
+):
+    require_ops("Long", "repeat_interleave.Tensor")
+    counts = torch.tensor(repeats, dtype=torch.int64).to(DEVICE)
+    with pytest.raises(RuntimeError, match=match):
+        torch.ops.aten.repeat_interleave.Tensor(counts, output_size=output_size)
+
+
 def test_bf16_broadcast_multiply_preserves_layout(require_ops):
     require_ops("BFloat16", "mul.Tensor")
     lhs = torch.arange(16, dtype=BF16).reshape(1, 1, 1, 16)

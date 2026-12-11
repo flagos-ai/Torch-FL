@@ -1514,6 +1514,8 @@ NATIVE_TRITON_GAPS = {
         # The torch_fl lever is the route, and the aclnn kernel that serves it
         # already exists.
         "cumsum",
+        # The generic FlagGems binding ignores the explicit output_size.
+        "repeat_interleave.Tensor",
         "eq.Scalar",
         "eq.Tensor",
         "exponential_",
