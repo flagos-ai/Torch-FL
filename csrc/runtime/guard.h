@@ -11,7 +11,7 @@
 
 #include <flagos.h>
 
-#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#if (defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU)) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
 #include <cuda_runtime_api.h>
 #endif
 
@@ -88,7 +88,7 @@
 
 namespace c10::flagos {
 
-#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#if (defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU)) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
 constexpr unsigned kOwnedStreamFlags = cudaStreamNonBlocking;
 #else
 constexpr unsigned kOwnedStreamFlags = 0;
