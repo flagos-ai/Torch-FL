@@ -32,10 +32,10 @@ def test_ascend_rotary_position_embedding_on_acl_graph():
         side = torch.flagos.Stream()
     side.wait_stream(torch.flagos.current_stream(value.device))
     graph = torch.flagos.ACLGraph()
-    with side:
+    with torch.flagos.stream(side):
         rotary(value, cos, sin)
     side.synchronize()
-    with side, torch.no_grad():
+    with torch.flagos.stream(side), torch.no_grad():
         out = graph.capture(lambda: rotary(value, cos, sin), stream=side)
         graph.replay()
         value.copy_(replacement)
