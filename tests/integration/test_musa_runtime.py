@@ -15,7 +15,10 @@
 """Require the installed MUSA runtime before hybrid and compile coverage."""
 
 import importlib.metadata
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -66,3 +69,38 @@ def test_musa_flagtree_and_flaggems_runtime():
     print(f"Triton: {triton.__version__} ({triton_root})")
     print(f"FlagGems: {flag_gems.__version__} (vendor: {flag_gems.vendor_name})")
     print(f"MUSA compile target: {target}")
+
+
+def test_musa_cuda_alias_opt_out_keeps_explicit_flagos_compilation(tmp_path):
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import torch
+import torch_fl
+
+assert torch.cuda.is_available() is False
+assert torch.flagos.is_available()
+assert torch.device("cuda").type == "cuda"
+cpu = torch.arange(32, dtype=torch.float32)
+device = torch.device("flagos", torch.flagos.current_device())
+compiled = torch.compile(lambda x: x + 2, backend="flagos", fullgraph=True)
+torch.testing.assert_close(
+    compiled(cpu.to(device)).cpu(), cpu + 2, rtol=0, atol=0
+)
+""",
+        ],
+        env={
+            **os.environ,
+            "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
+            "FLAGOS_ALIAS_CUDA": "0",
+            "FLAGOS_COMPILE_FALLBACK_EAGER": "0",
+            "TORCHINDUCTOR_CACHE_DIR": str(tmp_path / "inductor"),
+            "TRITON_CACHE_DIR": str(tmp_path / "triton"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
