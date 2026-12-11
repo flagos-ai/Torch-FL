@@ -335,6 +335,7 @@
   m.impl("pow.Tensor_Scalar", WrapperPowTensorScalar);
   m.impl("pow.Tensor_Tensor", WrapperPowTensorTensor);
   m.impl("prod", WrapperProd);
+  m.impl("prod.int_out", WrapperProdIntOut);
   m.impl("rand", WrapperRand);
   m.impl("rand.generator", WrapperRandGenerator);
   m.impl("rand.names_out", WrapperRandNamesOut);
