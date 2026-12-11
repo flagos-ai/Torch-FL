@@ -663,9 +663,9 @@ bool CachingDeviceAllocator::retain_copy_during_capture(
               "CUDA capture must use a Torch-FL graph pool");
   auto& pool = *graph->second;
   const auto retain = [&](const c10::Storage& storage) {
-    TORCH_INTERNAL_ASSERT(owns_data_ptr(storage.data_ptr()));
-    const auto* block = static_cast<Block*>(storage.data_ptr().get_context());
-    if (block->stream == stream &&
+    const auto& data = storage.data_ptr();
+    const auto* block = owns_data_ptr(data) ? static_cast<Block*>(data.get_context()) : nullptr;
+    if (block && block->stream == stream &&
         (block->pool == &pool.small_blocks || block->pool == &pool.large_blocks)) {
       // FIFO reuse on this capture stream is already ordered with the copy.
       return;
