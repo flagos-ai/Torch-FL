@@ -32,10 +32,11 @@ def test_ascend_packed_bf16_nz_projection():
         torch.testing.assert_close(out.cpu(), expected, rtol=0.01, atol=0.001)
     torch.testing.assert_close(weight.cpu(), weight_cpu, rtol=0, atol=0)
 
-    side = torch.Stream(device=value.device)
-    side.wait_stream(torch.accelerator.current_stream(value.device))
+    with torch.flagos.device(value.device):
+        side = torch.flagos.Stream()
+    side.wait_stream(torch.flagos.current_stream(value.device))
     graph = torch.flagos.ACLGraph()
-    with side:
+    with torch.flagos.stream(side):
         packed.linear(value, bias)
     side.synchronize()
     out = graph.capture(lambda: packed.linear(value, bias), stream=side)
