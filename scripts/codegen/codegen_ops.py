@@ -1348,6 +1348,12 @@ def gen_flaggems_python_kernel(
         return expression
 
     def finish(body, prelude=""):
+        if op == "any.dims":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  return TheadAnyDims(self, dim, keepdim);\n"
+                "#endif\n"
+            )
         if op == "argmin":
             prelude += (
                 '  TORCH_CHECK(!self.is_complex(), "argmin(): does not support complex input");\n'
@@ -3047,6 +3053,15 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             refreshed = refreshed.replace(
                 '#include "ops.h"', '#include "ops.h"\n' + header, 1
             )
+    thead_logical_include = (
+        "#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)\n"
+        '#include "../backends/flagos/thead_logical_reductions.h"\n'
+        "#endif"
+    )
+    if thead_logical_include not in refreshed:
+        refreshed = refreshed.replace(
+            '#include "ops.h"', '#include "ops.h"\n' + thead_logical_include, 1
+        )
     old_nvidia_sdk_include = (
         "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
         '#include "native_host/backends/nvidia/linalg.h"\n'
@@ -3116,6 +3131,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             )
     for op, category, keywords in (
         ("add.Tensor", "functional_pure", {"alpha"}),
+        ("any.dims", "functional_pure", set()),
         ("div.Tensor", "functional_pure", set()),
         ("div.out", "out_variant_gemsout", set()),
         ("addmm", "functional_pure", {"beta", "alpha"}),
@@ -3172,6 +3188,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             "flag_gems."
             + {
                 "add.Tensor": "add",
+                "any.dims": "any_dims",
                 "div.Tensor": "true_divide",
                 "div.out": "true_divide_out",
                 "addmm": "addmm",
