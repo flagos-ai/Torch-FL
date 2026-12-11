@@ -23,8 +23,10 @@ setup_platform: enflame
 # Derived images can provide TORCH_FL_PREBUILT_GCU_VENV.
 ci_image: harbor.baai.ac.cn/flagtree/flagtree-enflame3.6-py312-torch2.10.0-ubuntu24.04@sha256:fadc6e46fa89dffacc6ebf6b85eb1b19b6098b16ae0ff25186aa83be4f93a718
 
+# Use the TopsRider pool that builds Torch-FL wheels in build-infra.
 runner_labels:
-  - sy-8g-cicd-pytorch
+  - self-hosted
+  - tops1106
 
 # Platform-specific code selects this hardware lane on PRs.
 # Shared or unrecognized code selects every lane conservatively.
