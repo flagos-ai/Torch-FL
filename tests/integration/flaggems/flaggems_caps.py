@@ -228,7 +228,7 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     "apple": 0,
     "musa": 466,
     "ppu": 594,
-    "ppu_native_host": 597,
+    "ppu_native_host": 600,
     "nvidia": 559,
     "nvidia_native_host": 574,
     # The sparse TsingMicro config also spells two aliases `flagos_python`.

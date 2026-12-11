@@ -2340,6 +2340,31 @@ def gen_flaggems_python_kernel(
     # Ordered: the host escape returns before the padding runs, because a dtype
     # this route cannot serve at all should not pay for a pad it will not use.
     host_lines = _host_matmul_prelude(op, args, ret_type)
+    if op in ("mm.out", "bmm.out"):
+        functional = op.split(".")[0]
+        rank = 2 if functional == "mm" else 3
+        return finish(
+            "#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            f'  TORCH_CHECK(self.dim() == {rank} && mat2.dim() == {rank}, "{functional}(): expected rank-{rank} inputs");\n'
+            f'  TORCH_CHECK(self.size(-1) == mat2.size(-2), "{functional}(): incompatible matrix sizes");\n'
+            + (
+                '  TORCH_CHECK(self.size(0) == mat2.size(0), "bmm(): incompatible batch sizes");\n'
+                if rank == 3
+                else ""
+            )
+            + f'  TORCH_CHECK(self.scalar_type() == mat2.scalar_type(), "{functional}(): inputs must have the same dtype");\n'
+            f'  TORCH_CHECK(self.scalar_type() == out.scalar_type(), "{functional}(): out must have the input dtype");\n'
+            f'  TORCH_CHECK(self.device() == mat2.device() && self.device() == out.device(), "{functional}(): inputs and out must share a device");\n'
+            "  at::assert_no_internal_overlap(out);\n"
+            "  at::assert_no_partial_overlap(out, self);\n"
+            "  at::assert_no_partial_overlap(out, mat2);\n"
+            "  // Reuse the functional route, including the T-Head SDK BF16 policy.\n"
+            f"  const auto result = {functional}_dispatcher(self, mat2);\n"
+            "  at::native::resize_output(out, result.sizes());\n"
+            "  out.copy_(result);\n"
+            "  return out;\n"
+            f"#else\n{host_lines}{layout_prelude}{body}\n#endif"
+        )
     return finish(
         body,
         host_lines + layout_prelude,
@@ -2371,7 +2396,10 @@ HYGON_NATIVE_OUT_ADAPTERS = {
     "maximum.out": "maximum",
     "minimum.out": "minimum",
 }
-THEAD_NATIVE_OUT_ADAPTERS = {"gather.out": "gather"}
+THEAD_NATIVE_OUT_ADAPTERS = {
+    "gather.out": "gather",
+    "index_select.out": "index_select",
+}
 
 # The pinned Hygon wheel exposes the sampling kernel beneath this factory.
 FLAGGEMS_FACTORY_ADAPTERS = {"randn.generator"}
@@ -2742,14 +2770,15 @@ def gen_flaggems_out_adapters(funcs):
             elif "Tensor" in kind:
                 check = (
                     "assert_no_overlap"
-                    if op == "gather.out" and name == "self"
+                    if op == "index_select.out"
+                    or (op == "gather.out" and name == "self")
                     else "assert_no_partial_overlap"
                 )
                 lines.append(f"  at::{check}({out_name}, {name});")
-        if op == "gather.out":
+        if op in THEAD_NATIVE_OUT_ADAPTERS:
             lines += [
-                f'  TORCH_CHECK(self.scalar_type() == {out_name}.scalar_type(), "gather(): out must have the input dtype");',
-                f'  TORCH_CHECK(self.device() == {out_name}.device(), "gather(): out must be on the input device");',
+                f'  TORCH_CHECK(self.scalar_type() == {out_name}.scalar_type(), "{functional}(): out must have the input dtype");',
+                f'  TORCH_CHECK(self.device() == {out_name}.device(), "{functional}(): out must be on the input device");',
             ]
         if op == "mean.out":
             lines.append(
@@ -3054,8 +3083,16 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         "#include <c10/core/DefaultDtype.h>\n"
         "#endif"
     )
-    if hygon_out_include not in refreshed:
-        refreshed = refreshed.replace(include, include + "\n" + hygon_out_include, 1)
+    native_out_include = hygon_out_include.replace(
+        "defined(USE_DCU)", "(defined(USE_DCU) || defined(FLAGOS_ACCEL_PPU))"
+    )
+    if native_out_include not in refreshed:
+        if hygon_out_include in refreshed:
+            refreshed = refreshed.replace(hygon_out_include, native_out_include, 1)
+        else:
+            refreshed = refreshed.replace(
+                include, include + "\n" + native_out_include, 1
+            )
     for header in (
         "#include <ATen/ExpandUtils.h>",
         "#include <ATen/native/CPUFallback.h>",
