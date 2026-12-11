@@ -780,6 +780,7 @@ def stage_rank_modules(provider, namespace, package, family):
         "pad": 0,
         "index_copy": 2,
         "index_add": 2,
+        "scatter": 1,
         "scatter_add": 1,
         "gather": 0,
     }[family]
@@ -954,8 +955,9 @@ def stage_python_hosts(
         ranked_providers += (
             ("index_add", "flag_gems.ops.index_add", "index_add_ranks"),
             ("gather", "flag_gems.ops.gather", "gather_ranks"),
+            ("scatter", "flag_gems.ops.scatter", "scatter_ranks"),
         )
-    elif vendor == "hygon":
+    if vendor in ("hygon", "thead"):
         ranked_providers += (
             ("scatter_add", "flag_gems.ops.scatter_add", "scatter_add_ranks"),
         )
