@@ -100,6 +100,8 @@ def _run_dispatch_subprocess(expr: str, extra_env: dict) -> subprocess.Completed
 
 
 def _check_mudnn_fallback_policy(strict):
+    # Isolate the environment policy from the Native Host startup default.
+    torch.ops.flagos.strict_host_routes(False)
     mask = torch.tensor([True, False, True])
     rhs = torch.tensor([True, True, False])
     left_device, right_device = mask.to(DEVICE), rhs.to(DEVICE)
