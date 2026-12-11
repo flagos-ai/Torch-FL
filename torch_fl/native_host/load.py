@@ -380,6 +380,7 @@ class Hosts:
         self.padding_ranks = self.manifest.get("padding_ranks", {})
         self.index_copy_ranks = self.manifest.get("index_copy_ranks", {})
         self.index_add_ranks = self.manifest.get("index_add_ranks", {})
+        self.scatter_ranks = self.manifest.get("scatter_ranks", {})
         self.scatter_add_ranks = self.manifest.get("scatter_add_ranks", {})
         self.gather_ranks = self.manifest.get("gather_ranks", {})
         self.generated_kernel_sources = {
@@ -390,6 +391,7 @@ class Hosts:
             for family, ranks, generator in (
                 ("pad", self.padding_ranks, "flag_gems.ops.pad.generate_code"),
                 ("gather", self.gather_ranks, "flag_gems.ops.gather.generate_code"),
+                ("scatter", self.scatter_ranks, "flag_gems.ops.scatter.generate_code"),
                 (
                     "index_copy",
                     self.index_copy_ranks,
@@ -625,6 +627,14 @@ class Hosts:
                     found.overloads = {
                         rank: self.modules[name]._index_add_wrapper
                         for rank, name in self.index_add_ranks.items()
+                    }
+                elif (
+                    self.scatter_ranks
+                    and kind is self.originals["flag_gems.ops.scatter"].ScatterFunction
+                ):
+                    found.overloads = {
+                        rank: self.modules[name]._scatter_wrapper
+                        for rank, name in self.scatter_ranks.items()
                     }
                 elif (
                     self.scatter_add_ranks
