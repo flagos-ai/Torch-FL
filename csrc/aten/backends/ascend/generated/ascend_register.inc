@@ -369,6 +369,7 @@
   m.impl("relu_", WrapperReluInplace);
   m.impl("remainder.Scalar", WrapperRemainderScalar);
   m.impl("remainder.Tensor", WrapperRemainderTensor);
+  m.impl("repeat_interleave.Tensor", WrapperRepeatInterleaveTensor);
   m.impl("round", WrapperRound);
   m.impl("round_", WrapperRoundInplace);
   m.impl("round_.decimals", WrapperRoundInplaceDecimals);

@@ -3626,6 +3626,56 @@ at::Tensor CumsumKernelAscend(const at::Tensor& self, int64_t dim, ::std::option
 
 REGISTER_IMPL_TO_DISPATCHER(CumsumFn, cumsum_dispatcher, Backend::kAscend, CumsumKernelAscend)
 
+at::Tensor RepeatInterleaveTensorKernelAscend(const at::Tensor& repeats, std::optional<int64_t> output_size) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(repeats));
+  namespace ascend = at::native::flagos::ascend;
+  TORCH_CHECK(repeats.dim() == 1, "repeat_interleave only accepts a 1D vector as repeats");
+  const auto size = repeats.numel();
+  if (!size) return at::empty({0}, repeats.options());
+  const auto dtype = repeats.scalar_type();
+  TORCH_CHECK(dtype == at::kInt || dtype == at::kLong,
+              "repeat_interleave expects int32 or int64 repeats");
+  if (!ascend::IsAtlasA2A3OrAscend950()) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::repeat_interleave_Tensor>::call(
+        repeats, output_size);
+  }
+
+  int64_t length;
+  if (size == 1) {
+    length = repeats.item<int64_t>();
+    TORCH_CHECK(length >= 0, "repeat_interleave: repeats can not be negative");
+  } else {
+    // ACLNN requires valid counts and a correctly sized output. Check that
+    // prefix sums never decrease, which detects negative counts and overflow.
+    // Read only scalar metadata from the device in one transfer.
+    const auto prefix = at::cumsum(repeats, 0, at::kLong);
+    const auto decreasing = at::lt(prefix.slice(0, 1), prefix.slice(0, 0, size - 1));
+    const auto decreases = at::sum(decreasing, at::IntArrayRef{0}, false, at::kLong);
+    const auto metadata = at::stack({prefix.select(0, 0), prefix.select(0, -1), decreases}).cpu();
+    const auto* values = metadata.const_data_ptr<int64_t>();
+    TORCH_CHECK(values[0] >= 0 && values[2] == 0,
+                "repeat_interleave: repeats can not be negative or overflow int64");
+    length = values[1];
+  }
+  TORCH_CHECK(!output_size || *output_size == length, "allocated size does not match required size");
+  if (!length) return at::empty({0}, repeats.options());
+  if (size == 1) return at::zeros({length}, repeats.options());
+
+  const auto indices = arange_dispatcher.DispatchBackend(
+      Backend::kAscend, at::Scalar(size), dtype, repeats.layout(), repeats.device(), false);
+  auto out = at::empty({length}, repeats.options());
+  ascend::AclTensorWrapper acl_indices(indices), acl_repeats(repeats), acl_out(out);
+  EXEC_ASCEND_CMD_SIG(aclnnRepeatInterleave,
+      (const aclTensor*, const aclTensor*, int64_t, aclTensor*, uint64_t*, aclOpExecutor**),
+      acl_indices.get(), acl_repeats.get(), length, acl_out.acl_tensor);
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(RepeatInterleaveTensorFn, repeat_interleave_tensor_dispatcher, Backend::kAscend, RepeatInterleaveTensorKernelAscend)
+
 at::Tensor CumprodKernelAscend(const at::Tensor& self, int64_t dim, ::std::optional<at::ScalarType> dtype) {
   // Issue #326: make the primary tensor's device current, so the
   // workspace, launch stream and executor cache below all agree on it.
