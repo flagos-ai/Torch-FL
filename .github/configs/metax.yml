@@ -17,7 +17,7 @@ display_name: MetaX
 setup_script: .github/scripts/set_env.sh
 setup_platform: metax
 
-ci_image: harbor.baai.ac.cn/flagos-dev/pytorch-plugin-fl:manual-20260731-metax-dev
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-metax-maca3.8.1.3:2.3.0@sha256:5f50cffe62f0e142b35f3058e9b869441d5cdffbd5bbb90ae37ced43d54ce628
 
 runner_labels:
   - mx-8g-cicd-pytorch

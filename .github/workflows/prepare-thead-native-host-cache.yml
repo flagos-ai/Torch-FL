@@ -22,8 +22,16 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: Check for a matching T-Head CPU compiler cohort
+        id: compiler-cohort
+        run: |
+          if bash .github/scripts/prepare_thead_cpu_cache.sh --check-cohort; then
+            echo 'supported=true' >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Find a previous main compiler snapshot
         id: previous-cache
+        if: steps.compiler-cohort.outputs.supported == 'true'
         continue-on-error: true
         timeout-minutes: 1
         env:
@@ -42,9 +50,11 @@ jobs:
           path: ${{ runner.temp }}/thead-native-host/previous
 
       - name: Precompile with the verified GCC and CPython headers
+        if: steps.compiler-cohort.outputs.supported == 'true'
         run: bash .github/scripts/prepare_thead_cpu_cache.sh
 
       - name: Publish the verified Native Host compiler snapshot
+        if: steps.compiler-cohort.outputs.supported == 'true'
         uses: actions/upload-artifact@v4
         timeout-minutes: 2
         with:

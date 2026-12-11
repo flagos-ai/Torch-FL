@@ -12,6 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# The runtime image's Bash startup script would repopulate its vendor
+# Python paths in every later step. Initialize the SDK once here and keep
+# later shells on the isolated CI environment.
+export BASH_ENV=/dev/null
+
 # Ascend NPU environment for the common build/integration workflow.
 #
 # Ascend is a standalone vendor backend (pure CANN ACLNN). Unlike CUDA it has no
@@ -337,7 +342,17 @@ if [[ -n "${GITHUB_PATH:-}" ]]; then
   printf '%s\n' "$VENV_ROOT/bin" >> "$GITHUB_PATH"
 fi
 if [[ -n "${GITHUB_ENV:-}" ]]; then
-  export_ci_env PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR ASCEND_HOME FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_FLAGGEMS FLAGCX_TORCH_BACKEND TORCH_DEVICE_BACKEND_AUTOLOAD TRITON_ENABLE_TASKQUEUE PIP_INDEX_URL PIP_DEFAULT_TIMEOUT PIP_RETRIES CPATH LIBRARY_PATH LD_LIBRARY_PATH ASCEND_MSPTI_PRELOAD
+  export_ci_env BASH_ENV PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR ASCEND_HOME FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_FLAGGEMS FLAGCX_TORCH_BACKEND TORCH_DEVICE_BACKEND_AUTOLOAD TRITON_ENABLE_TASKQUEUE PIP_INDEX_URL PIP_DEFAULT_TIMEOUT PIP_RETRIES CPATH LIBRARY_PATH LD_LIBRARY_PATH ASCEND_MSPTI_PRELOAD
+  # Later steps do not replay the image's bash startup script once BASH_ENV is
+  # disabled. Preserve the SDK environment it initialized in this shell; CANN
+  # discovery needs it for the FlagGems device backend.
+  while IFS='=' read -r sdk_name _; do
+    case "$sdk_name" in
+      ASCEND_*|CANN_*|ATB_*|LCCL_*|TOOLCHAIN_HOME|CMAKE_PREFIX_PATH|atb_path|cxx_abi)
+        export_ci_env "$sdk_name"
+        ;;
+    esac
+  done < <(env)
 fi
 
 cd "$REPO_ROOT"

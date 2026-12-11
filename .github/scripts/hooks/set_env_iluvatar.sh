@@ -1,6 +1,11 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+# The runtime image's Bash startup script would repopulate its vendor
+# Python paths in every later step. Initialize the SDK once here and keep
+# later shells on the isolated CI environment.
+export BASH_ENV=/dev/null
+
 # Official CPU torch core with the independent CoreX C-ABI runtime.
 if [[ ! -x /opt/torch-fl-iluvatar-venv/bin/python || ! -f /opt/torch-fl-ci/verify.py ]]; then
   echo "::error::The Iluvatar CI image is required (/opt/torch-fl-iluvatar-venv and /opt/torch-fl-ci)" >&2
@@ -65,7 +70,7 @@ TORCH_FL_VERSION_PINS="$REPO_ROOT/.github/version-pins.env" \
 if [[ -n "${GITHUB_PATH:-}" ]]; then
   printf '%s\n' /opt/torch-fl-iluvatar-venv/bin /usr/local/corex/bin >> "$GITHUB_PATH"
 fi
-export_ci_env PATH VIRTUAL_ENV PYTHONPATH PYTHONNOUSERSITE COREX_PATH \
+export_ci_env BASH_ENV PATH VIRTUAL_ENV PYTHONPATH PYTHONNOUSERSITE COREX_PATH \
   FLAGOS_ACCELERATOR FLAGOS_BUILD_VENDOR FLAGOS_BUILD_FLAGGEMS \
   FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_TILEOPS \
   FLAGOS_SKIP_CUDA_ASSETS FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_JOBS \
