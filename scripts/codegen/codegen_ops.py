@@ -3439,6 +3439,22 @@ def gen_wrapper(op, fn_type, dispatcher, ret_type, args):
     else:
         body = f"  return {call};"
 
+    if op in ("all", "all.dim", "all.dims"):
+        reduction = {
+            "all": "std::nullopt, false",
+            "all.dim": "at::IntArrayRef(&dim, 1), keepdim",
+            "all.dims": "dim, keepdim",
+        }[op]
+        # Apple already implements the empty cases in its native all kernels.
+        body = (
+            "#if !defined(USE_MPS)\n"
+            "  if (self.numel() == 0 && self.layout() == at::kStrided &&\n"
+            "      !self.is_quantized() && !self.has_names()) {\n"
+            f"    return {ns}EmptyAll(self, {reduction});\n"
+            "  }\n"
+            "#endif\n" + body
+        )
+
     # Vendor libraries generally do not accept PyTorch's FP8/FP4 scalar types.
     # Keep the generated wrapper as the single dtype-aware gate so a future
     # software-lowp implementation can bypass the static backend cache without
