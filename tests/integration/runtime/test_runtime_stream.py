@@ -41,3 +41,26 @@ def test_hygon_owned_stream_is_distinct_and_tensor_bindable():
             torch_fl.flagos.current_stream(DEVICE).stream_id == high_priority.stream_id
         )
     assert torch_fl.flagos.current_stream(DEVICE).stream_id == current.stream_id
+
+
+@pytest.mark.anyplatform
+def test_hygon_allocator_keeps_freed_blocks_on_the_allocating_stream():
+    if detect_platform() != "dcu" or not hasattr(_C, "_get_native_current_raw_stream"):
+        pytest.skip("requires the Hygon native stream guard")
+
+    first = torch_fl.flagos.Stream(DEVICE)
+    second = torch_fl.flagos.Stream(DEVICE)
+    shape = (4 * 1024 * 1024,)
+    torch_fl.flagos.empty_cache()
+    with torch_fl.flagos.stream(first):
+        buffer = torch.empty(shape, dtype=torch.uint8, device=DEVICE)
+        first_address = buffer.data_ptr()
+        del buffer
+
+    with torch_fl.flagos.stream(second):
+        other = torch.empty(shape, dtype=torch.uint8, device=DEVICE)
+    assert other.data_ptr() != first_address
+
+    with torch_fl.flagos.stream(first):
+        reused = torch.empty(shape, dtype=torch.uint8, device=DEVICE)
+    assert reused.data_ptr() == first_address
