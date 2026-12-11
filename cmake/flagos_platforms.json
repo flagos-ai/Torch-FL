@@ -116,7 +116,7 @@
       "vendor": "thead",
       "registration": {
         "flaggems": "generated/register_flaggems_thead.inc",
-        "native_host": "generated/register_native_vendor_thead.inc"
+        "native_host": "generated/register_native_vendor_thead.inc;generated/register_flaggems_thead_native_host.inc"
       },
       "_comment": [
         "T-Head PPU uses the PPU SDK CUDA-compatible runtime and FlagGems.",

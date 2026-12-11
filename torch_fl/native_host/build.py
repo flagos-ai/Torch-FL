@@ -999,9 +999,9 @@ def stage_python_hosts(
         ("pad", "flag_gems.ops.pad", "padding_ranks"),
         ("index_copy", "flag_gems.ops.index_copy_", "index_copy_ranks"),
     )
-    if vendor == "metax":
+    if vendor in ("metax", "thead"):
         ranked_providers += (("gather", "flag_gems.ops.gather", "gather_ranks"),)
-    elif vendor == "thead":
+    if vendor == "thead":
         ranked_providers += (
             ("index_add", "flag_gems.ops.index_add", "index_add_ranks"),
         )
