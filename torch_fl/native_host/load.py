@@ -381,6 +381,7 @@ class Hosts:
         self.index_copy_ranks = self.manifest.get("index_copy_ranks", {})
         self.index_add_ranks = self.manifest.get("index_add_ranks", {})
         self.scatter_add_ranks = self.manifest.get("scatter_add_ranks", {})
+        self.gather_ranks = self.manifest.get("gather_ranks", {})
         self.generated_kernel_sources = {
             (self.path / f"_flaggems_{family}_rank_{int(rank)}.py").resolve(): (
                 name,
@@ -388,6 +389,7 @@ class Hosts:
             )
             for family, ranks, generator in (
                 ("pad", self.padding_ranks, "flag_gems.ops.pad.generate_code"),
+                ("gather", self.gather_ranks, "flag_gems.ops.gather.generate_code"),
                 (
                     "index_copy",
                     self.index_copy_ranks,
@@ -589,6 +591,15 @@ class Hosts:
                             "_hygon.utils.pointwise_dynamic",
                             "flag_gems.runtime.backend._hygon.utils.pointwise_dynamic",
                         }
+                elif (
+                    self.gather_ranks
+                    and "flag_gems.ops.gather" in self.originals
+                    and kind is self.originals["flag_gems.ops.gather"].GatherFunction
+                ):
+                    found.overloads = {
+                        rank: self.modules[name]._gather_wrapper
+                        for rank, name in self.gather_ranks.items()
+                    }
                 elif (
                     self.padding_ranks
                     and kind is self.originals["flag_gems.ops.pad"].PadFunction

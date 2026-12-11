@@ -2655,6 +2655,7 @@ METAX_FLAGGEMS_MEASURED = {
 # This is launch/layout evidence, not full-model precision or general vendor
 # coverage. Keep the ordinary conf's historical holds separate.
 NATIVE_HOST_FLAGGEMS_OPS = {
+    "thead": frozenset({"gather", "gather.out", "index_select"}),
     # The published HCU hosts cover ReLU and reference out variants on the
     # tensor's device. The native wheel is the only one with these claims.
     "hygon": frozenset(

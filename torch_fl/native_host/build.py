@@ -776,11 +776,17 @@ def collect_modules(functions):
 def stage_rank_modules(provider, namespace, package, family):
     """Stage the published rank-specialized generators before host compilation."""
     modules, ranks = {}, {}
-    sample_index = {"pad": 0, "index_copy": 2, "index_add": 2, "scatter_add": 1}[family]
+    sample_index = {
+        "pad": 0,
+        "index_copy": 2,
+        "index_add": 2,
+        "scatter_add": 1,
+        "gather": 0,
+    }[family]
     for rank in range(1, 9):
         stem = f"_flaggems_{family}_rank_{rank}"
         path = package / f"{stem}.py"
-        sample = types.SimpleNamespace(shape=(1,) * rank)
+        sample = types.SimpleNamespace(shape=(1,) * rank, ndim=rank)
         inputs = (None,) * sample_index + (sample,)
         wrappers = (f"_{family}_wrapper",)
         if family == "pad":
@@ -947,6 +953,7 @@ def stage_python_hosts(
     if vendor == "thead":
         ranked_providers += (
             ("index_add", "flag_gems.ops.index_add", "index_add_ranks"),
+            ("gather", "flag_gems.ops.gather", "gather_ranks"),
         )
     elif vendor == "hygon":
         ranked_providers += (
