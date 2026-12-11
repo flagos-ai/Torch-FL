@@ -119,7 +119,12 @@ def test_cuda_graph_aborts_and_can_capture_again(nvidia_graph_device):
     graph = torch.flagos.CUDAGraph()
     with capture_stream:
         inputs = expected.to(graph_device)
+
+        def inference():
+            return torch.nn.functional.dropout(inputs, p=0.5, training=False) + 2
+
         inputs + 1
+        inference()
         capture_stream.synchronize()
         torch.flagos.empty_cache()
         reserved = torch.flagos.memory_reserved()
@@ -144,9 +149,7 @@ def test_cuda_graph_aborts_and_can_capture_again(nvidia_graph_device):
             with pytest.raises(RuntimeError, match="CPU fallback.*CUDA Graph capture"):
                 graph.capture(lambda: torch.ops.cuda_graph_regression.cpu_only(inputs))
 
-        output = graph.capture(
-            lambda: torch.nn.functional.dropout(inputs, p=0.5, training=False) + 2
-        )
+        output = graph.capture(inference)
         graph.replay()
     graph.reset()
     torch.testing.assert_close(output.cpu(), expected + 2)
@@ -166,9 +169,6 @@ def test_cuda_graph_captures_joined_stream_allocations(nvidia_graph_device):
 
     with primary:
         inputs = expected.to(graph_device)
-        inputs + 1
-        inputs * 2
-        primary.synchronize()
 
         def work():
             first = inputs + 1
@@ -180,6 +180,8 @@ def test_cuda_graph_captures_joined_stream_allocations(nvidia_graph_device):
             primary.wait_event(join)
             return second + 3
 
+        work()
+        primary.synchronize()
         output = graph.capture(work)
     torch.flagos.empty_cache()
     with secondary:

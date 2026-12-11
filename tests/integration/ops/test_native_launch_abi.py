@@ -218,7 +218,11 @@ def _cache(signature, args, kwargs):
         raise RuntimeError("unexpected native key miss")
 
     return launcher.register_script_kernel(
-        SimpleNamespace(native_cache=cache, run=miss)
+        SimpleNamespace(
+            native_cache=cache,
+            prepare_native=lambda *_args, **_kwargs: False,
+            run=miss,
+        )
     )
 
 
@@ -292,9 +296,20 @@ def test_zero_grid_descriptor_representations_match_the_original_key(packed):
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_mm_uses_current_shapes_addresses_and_streams(dtype):
+def test_mm_uses_current_shapes_addresses_and_streams(dtype, request):
     hosts = torch_fl.native_host._hosts
     before = torch_fl.native_host.audit()["host_artifacts"]
+    # Select the typed FlagGems host through a reduction policy that rules
+    # out the native cuBLAS adapter.
+    matmul = torch.backends.cuda.matmul
+    precision = "bf16" if dtype == torch.bfloat16 else "fp16"
+    reduction = f"allow_{precision}_reduced_precision_reduction"
+    previous_policy = (
+        getattr(matmul, reduction),
+        getattr(matmul, f"{reduction}_split_k"),
+    )
+    request.addfinalizer(lambda: setattr(matmul, reduction, previous_policy))
+    setattr(matmul, reduction, (False, False))
     stream = torch.Stream(device="flagos:0")
     retained = []
     with torch.no_grad(), stream:
