@@ -4062,6 +4062,10 @@ def build_all(conf_dir: Path) -> dict:
                 for name in ops
                 if name in natives[vendor]
             }
+            # MuDNN multiplication has no Bool implementation. The published
+            # FlagGems host handles the masks composed by aten::isfinite.
+            if routes["mul.Tensor"] == vendor:
+                routes["mul.Tensor"] = f"{vendor}; Bool:flaggems"
         elif vendor == "cambricon" and "le.Tensor" in natives[vendor]:
             dtype_routes = {"le.Tensor": "Long:cambricon"}
         elif vendor == "kunlunxin":
