@@ -88,6 +88,89 @@ def test_bundle_merges_identical_kernels_from_separate_builds(
         artifacts.bundle(builds, tmp_path / "conflict", extension)
 
 
+def test_incremental_bundle_preserves_installed_pointwise_recipes(tmp_path):
+    old_key, new_key = "1" * 64, "2" * 64
+    old_selector, new_selector = "3" * 64, "4" * 64
+
+    def report(name, selector, result):
+        source = tmp_path / f"{name}.py"
+        source.write_text(f"def kernel_source():\n    return {result}\n")
+        build_report = tmp_path / f"{name}.json"
+        build_report.write_text(
+            json.dumps(
+                {
+                    "native_host": {
+                        "pointwise_sources": {
+                            selector: {
+                                "path": str(source),
+                                "sha256": hashlib.sha256(
+                                    source.read_bytes()
+                                ).hexdigest(),
+                                "helpers": None,
+                            }
+                        }
+                    }
+                }
+            )
+        )
+        return build_report
+
+    base = tmp_path / "base"
+    old_build = compiler_output(tmp_path / "old", old_key)
+    artifacts.bundle(
+        [old_build],
+        base,
+        "fatbin",
+        pointwise_reports=[report("old_recipe", old_selector, 1)],
+    )
+    index, _ = artifacts._read_index(base)
+    index["backend_fingerprints"] = {"ppu-target": "compiler-and-sdk"}
+    (base / artifacts.INDEX_NAME).write_text(json.dumps(index))
+    first_wheel = tmp_path / "first_wheel"
+    first_wheel.mkdir()
+    artifacts.stage(base, first_wheel, backend_data={"thead": "build data"})
+    installed_base = first_wheel / artifacts.ARTIFACT_DIRECTORY
+
+    new_build = compiler_output(tmp_path / "new", new_key)
+    output = tmp_path / "incremental"
+    artifacts.bundle(
+        [new_build],
+        output,
+        "fatbin",
+        base_bundle=installed_base,
+        pointwise_reports=[report("new_recipe", new_selector, 2)],
+    )
+    rebuilt = tmp_path / "rebuilt"
+    rebuilt.mkdir()
+    artifacts.stage(output, rebuilt)
+    installed = artifacts.DeviceArtifacts(
+        rebuilt / artifacts.ARTIFACT_DIRECTORY, None, required=True
+    )
+    assert set(installed.records) == {old_key, new_key}
+    assert installed.backend_fingerprints == index["backend_fingerprints"]
+    assert installed.backend_data == {"thead": "build data"}
+    for selector, result in ((old_selector, 1), (new_selector, 2)):
+        path, helpers = installed.pointwise_module(selector)
+        assert helpers is None
+        assert path.read_text() == f"def kernel_source():\n    return {result}\n"
+
+    conflict = tmp_path / "conflict"
+    with pytest.raises(ValueError, match="Conflicting pointwise source"):
+        artifacts.bundle(
+            [new_build],
+            conflict,
+            "fatbin",
+            base_bundle=installed_base,
+            pointwise_reports=[report("conflicting_recipe", old_selector, 0)],
+        )
+    assert not conflict.exists()
+
+    (installed_base / old_key / "kernel.fatbin").write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        artifacts.bundle([new_build], conflict, "fatbin", base_bundle=installed_base)
+    assert not conflict.exists()
+
+
 def test_required_device_artifacts_load_without_compiler_fallback(
     tmp_path, monkeypatch
 ):

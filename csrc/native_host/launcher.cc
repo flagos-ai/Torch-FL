@@ -3,6 +3,7 @@
 
 // The launch ABI is data. No signature-specific C/C++ is generated at runtime.
 #include <ATen/EmptyTensor.h>
+#include <ATen/core/dispatch/Dispatcher.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/empty_like.h>
 #include <Python.h>
@@ -61,6 +62,7 @@ struct EnqueueCounter {
   std::atomic<uint64_t> python{0};
 };
 std::mutex enqueue_counter_mutex;
+std::atomic<bool> native_enqueues_required{false};
 
 py::tuple CaptureEnqueues(const py::function& run) {
   EnqueueTrace trace;
@@ -410,6 +412,9 @@ class Launcher {
   void CallValues(unsigned x, unsigned y, unsigned z, uint64_t stream, uint64_t function,
                   const std::vector<py::handle>& args, py::object launch_metadata = py::none(),
                   py::object enter = py::none(), py::object leave = py::none()) const {
+    if (native_enqueues_required.load(std::memory_order_relaxed)) {
+      throw std::runtime_error("Python-argument enqueue blocked: " + enqueue_counter_->name);
+    }
     if (args.size() != num_args_)
       throw std::invalid_argument("Triton launch argument arity mismatch");
     if (!enter.is_none()) enter(launch_metadata);
@@ -1417,12 +1422,20 @@ void ExecutePointwise(py::object owner, size_t rank, py::tuple args,
                       const std::vector<py::object>& outputs, const std::vector<int64_t>& shape,
                       bool collapse);
 
+bool HasActiveGraphPool(int device, uint64_t stream) {
+  const auto query = c10::Dispatcher::singleton().findSchema(
+      {"flagos_source_native::_has_active_cuda_graph_pool", ""});
+  return query && query->typed<bool(int64_t, int64_t)>().call(
+      device, static_cast<int64_t>(stream));
+}
+
 class PointwiseSpec {
  public:
   struct Prepared {
     c10::SmallVector<at::Tensor, 4> outputs;
     c10::SmallVector<int64_t, 8> shape;
     bool collapse;
+    bool capturing;
   };
   PointwiseSpec(py::object schema, py::object promotion, py::object config)
       : promotion_(promotion), config_(config) {
@@ -1473,7 +1486,10 @@ class PointwiseSpec {
     const auto& first = tensors.front();
     if (first.device().type() != c10::DeviceType::PrivateUse1) return std::nullopt;
     device_scope.emplace(first.device());
-    if (IsCapturing(Stream(first.device().index()))) return std::nullopt;
+    const auto stream = Stream(first.device().index());
+    prepared.capturing = IsCapturing(stream);
+    if (prepared.capturing && !HasActiveGraphPool(first.device().index(), stream))
+      return std::nullopt;
     bool same_shape = true, same_stride = true, contiguous = true;
     for (const auto& tensor : tensors) {
       if (tensor.device() != first.device() || tensor.is_complex() ||
@@ -1859,6 +1875,8 @@ class PointwiseSchedule {
       if (cache->RunNative(flagos::native_host::Arguments{plan.values},
                            flagos::native_host::Keywords{plan.options}, plan.grid, device))
         return;
+      TORCH_CHECK(!HasActiveGraphPool(device, Stream(device)),
+                  "Warm the Native Host pointwise specialization before CUDA Graph capture");
       py::gil_scoped_acquire gil;
       py::tuple values(plan.values.size());
       for (size_t i = 0; i < values.size(); ++i) values[i] = torch::jit::toPyObject(plan.values[i]);
@@ -1958,6 +1976,8 @@ class PointwiseSchedule {
     if (cache_->RunNative(flagos::native_host::Arguments{values},
                           flagos::native_host::Keywords{options}, grid, device))
       return;
+    TORCH_CHECK(!HasActiveGraphPool(device, Stream(device)),
+                "Warm the Native Host pointwise specialization before CUDA Graph capture");
     py::gil_scoped_acquire gil;
     py::tuple pyargs(values.size());
     for (size_t i = 0; i < values.size(); ++i) pyargs[i] = torch::jit::toPyObject(values[i]);
@@ -2407,7 +2427,8 @@ bool WatchPointwise(NativePointwiseSlot* entry, py::handle overload) {
 bool WatchPointwise(NativePointwiseSlot*, py::handle) { return false; }
 #endif
 
-PointwiseSchedule* PointwiseForRank(NativePointwiseSlot* entry, size_t rank) {
+PointwiseSchedule* PointwiseForRank(
+    NativePointwiseSlot* entry, size_t rank, bool require_warm = false) {
 #if defined(FLAGOS_DICT_VERSIONS)
   py::gil_scoped_acquire legacy_gil;
   {
@@ -2442,6 +2463,8 @@ PointwiseSchedule* PointwiseForRank(NativePointwiseSlot* entry, size_t rank) {
       if (found != entry->ranks.end()) return found->second;
     }
   }
+  TORCH_CHECK(!require_warm, "Warm Native Host pointwise rank ", rank,
+              " before CUDA Graph capture");
   py::gil_scoped_acquire gil;
   const auto before = entry->version.load(std::memory_order_acquire);
   auto overload = entry->owner.attr("instantiate")(rank);
@@ -2566,7 +2589,7 @@ c10::SmallVector<at::Tensor, 4> ApplyPointwiseImpl(int64_t slot, const Args& arg
   std::optional<CurrentDeviceScope> device_scope;
   auto prepared = entry->spec->PrepareNative(args, kwargs, device_scope);
   if (prepared) {
-    auto* schedule = PointwiseForRank(entry, prepared->shape.size());
+    auto* schedule = PointwiseForRank(entry, prepared->shape.size(), prepared->capturing);
     schedule->CallNative(args, flagos::native_host::TensorValues{prepared->outputs},
                          at::IntArrayRef(prepared->shape), prepared->collapse,
                          /*device_already_selected=*/true);
@@ -2905,6 +2928,9 @@ PYBIND11_MODULE(_launcher, module) {
   module.def("current_stream", &Stream);
   module.def("enqueue_stats", &EnqueueStats);
   module.def("enqueue_origins", &EnqueueOrigins);
+  module.def("require_native_enqueues", [] {
+    native_enqueues_required.store(true, std::memory_order_relaxed);
+  });
   module.def("capture_enqueues", &CaptureEnqueues);
   module.def("is_capturing", [](int device) {
     return IsCapturing(Stream(device));

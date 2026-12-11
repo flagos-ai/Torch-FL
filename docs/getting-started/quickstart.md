@@ -90,9 +90,9 @@ warmups on the capture stream before capture. Captured operations must stay on
 that device and stream. Blocking host transfers and generator-state operations
 are unavailable during capture.
 
-## CUDA Graphs on NVIDIA Native Host
+## CUDA Graphs on Native Host
 
-CPU-only PyTorch builds with the NVIDIA Native Host backend expose
+CPU-only PyTorch builds with NVIDIA or T-Head Native Host expose
 `torch.flagos.CUDAGraph`. Run any lazy initialization before capture and keep
 the graph's input tensors alive at their original addresses. Capture runs on
 the current non-default FlagOS stream. Replay enqueues work on the current
@@ -108,9 +108,9 @@ graph = torch.flagos.CUDAGraph()
 
 with side:
     x = torch.arange(8, dtype=torch.float32).to(device)
-    x + 1  # Warm up operator and runtime resources.
+    x.clone()  # Warm up operator and runtime resources.
     side.synchronize()
-    y = graph.capture(lambda: x + 1)
+    y = graph.capture(x.clone)
     graph.replay()
 
 graph.reset()  # Wait for replay and release the private graph allocations.
@@ -120,7 +120,8 @@ print(y.cpu())
 CUDA graph capture is for deterministic GPU operations. Order cross-stream
 inputs and outputs explicitly, and read the captured outputs after replay.
 Serialize host calls to each graph. Captured allocations use a private pool
-that is retained through executable teardown.
+that is retained through executable teardown. Warm every Native Host
+pointwise specialization before capturing it.
 
 ## Device Queries
 

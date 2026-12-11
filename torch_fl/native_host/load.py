@@ -377,7 +377,6 @@ class Hosts:
         }
         self.provenance = []
         self._admit_compat_reductions(Path(torch_fl.__file__).resolve().parent)
-        self.gather_ranks = self.manifest.get("gather_ranks", {})
         self.nonzero_ranks = self.manifest.get("nonzero_ranks", {})
         self.nonzero_provider = self.manifest.get("nonzero_provider")
         self.index_ranks = self.manifest.get("index_ranks", {})
@@ -386,14 +385,15 @@ class Hosts:
         self.index_copy_ranks = self.manifest.get("index_copy_ranks", {})
         self.index_add_ranks = self.manifest.get("index_add_ranks", {})
         self.scatter_add_ranks = self.manifest.get("scatter_add_ranks", {})
+        self.gather_ranks = self.manifest.get("gather_ranks", {})
         self.generated_kernel_sources = {
             (self.path / f"_flaggems_{family}_rank_{int(rank)}.py").resolve(): (
                 name,
                 generator,
             )
             for family, ranks, generator in (
-                ("gather", self.gather_ranks, "flag_gems.ops.gather.generate_code"),
                 ("pad", self.padding_ranks, "flag_gems.ops.pad.generate_code"),
+                ("gather", self.gather_ranks, "flag_gems.ops.gather.generate_code"),
                 (
                     "index_copy",
                     self.index_copy_ranks,

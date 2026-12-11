@@ -6,8 +6,8 @@
 
 #include "fallback.h"
 
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
-#include <native_host/backends/nvidia/cuda_graph.h>
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#include <native_host/cuda_graph.h>
 #endif
 
 #include <ATen/native/CPUFallback.h>
@@ -24,7 +24,7 @@ TORCH_LIBRARY_FRAGMENT(flagos, m) {
 }
 
 void cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
   TORCH_CHECK(!c10::flagos::cuda_graph_capture_active(),
               "CPU fallback is unavailable during CUDA Graph capture: ", op.schema());
 #endif

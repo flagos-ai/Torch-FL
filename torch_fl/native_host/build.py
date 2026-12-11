@@ -1004,6 +1004,7 @@ def stage_python_hosts(
     elif vendor == "thead":
         ranked_providers += (
             ("index_add", "flag_gems.ops.index_add", "index_add_ranks"),
+            ("gather", "flag_gems.ops.gather", "gather_ranks"),
         )
     elif vendor == "hygon":
         ranked_providers += (

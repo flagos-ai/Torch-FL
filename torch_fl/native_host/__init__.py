@@ -72,6 +72,18 @@ def enqueue_origins():
     return launcher.enqueue_origins()
 
 
+def require_native_enqueues():
+    """Reject Python-argument enqueues from the installed Native Host launcher.
+
+    Enable this process-wide policy before starting inference. It stays enabled
+    until process exit. Use :func:`enqueue_origins` to inspect prior submissions.
+    """
+    launcher = _model_runtime()
+    if launcher is None or not hasattr(launcher, "require_native_enqueues"):
+        raise RuntimeError("install a Native Host wheel with strict enqueue support")
+    launcher.require_native_enqueues()
+
+
 def execution_scope(device=None):
     """Bind the current device-library stream while ordinary eager code runs."""
     from .vendor import stream_scope
