@@ -253,6 +253,82 @@ def test_identity_device_count_failure_keeps_diagnostic_json(
     assert identity["current_device"] == 0
 
 
+@pytest.mark.parametrize("hang", [False, True])
+def test_iluvatar_hardware_identity_limits_runtime_probe(tmp_path, monkeypatch, hang):
+    spec = importlib.util.spec_from_file_location(
+        "identity_probe", SCRIPTS / "record_hardware_identity.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    fake_torch_fl = tmp_path / "torch_fl"
+    fake_torch_fl.mkdir()
+    (fake_torch_fl / "__init__.py").touch()
+    (fake_torch_fl / "compatibility.json").write_text(
+        json.dumps({"build": {"sdk_version": "test-sdk"}})
+    )
+    delay = "    time.sleep(3)\n" if hang else ""
+    (fake_torch_fl / "flagos.py").write_text(
+        "import time\n"
+        "def device_count():\n"
+        "    return 2\n"
+        "def current_device():\n" + delay + "    return 0\n"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    monkeypatch.setattr(module, "_ILUVATAR_RUNTIME_TIMEOUT_SECONDS", 1)
+    output = tmp_path / "hardware.json"
+    monkeypatch.setattr(
+        sys, "argv", ["identity", "--platform", "iluvatar", "--output", str(output)]
+    )
+
+    module.main()
+    identity = json.loads(output.read_text())
+    assert identity["machine_model"]
+    if hang:
+        assert identity["runtime_probe_status"] == "timeout"
+        assert identity["runtime_probe_phase"] == "current_device"
+        assert identity["sdk_version"] == "unknown"
+        assert identity["accelerator_count"] is None
+        assert identity["current_device"] is None
+    else:
+        assert identity["sdk_version"] == "test-sdk"
+        assert identity["accelerator_count"] == 2
+        assert identity["current_device"] == 0
+
+
+def test_iluvatar_identity_limits_reap_and_preserves_probe_traceback(
+    monkeypatch, capsys
+):
+    spec = importlib.util.spec_from_file_location(
+        "identity_probe", SCRIPTS / "record_hardware_identity.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    calls = []
+
+    class StalledProbe:
+        def wait(self, *, timeout):
+            calls.append(timeout)
+            raise subprocess.TimeoutExpired("probe", timeout)
+
+        def kill(self):
+            calls.append("kill")
+
+    def start(command, *, stdout, stderr):
+        assert command[-1] == "--probe-identity"
+        assert stdout == subprocess.DEVNULL
+        stderr.write(b"Driver probe stack\n")
+        return StalledProbe()
+
+    monkeypatch.setattr(module.subprocess, "Popen", start)
+    identity = module.get_iluvatar_identity()
+
+    assert calls == [30, "kill", 1]
+    assert identity["runtime_probe_status"] == "timeout"
+    assert identity["runtime_probe_phase"] == "startup"
+    assert "Driver probe stack" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("available", [True, False])
 def test_kunlunxin_kernel_evidence_limits_output_to_exposed_xpu_faults(
     monkeypatch, available

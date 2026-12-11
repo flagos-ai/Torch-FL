@@ -30,6 +30,8 @@ window. The failure mode records recognized XPU faults for those devices.
 """
 
 import argparse
+from contextlib import suppress
+import faulthandler
 import json
 import os
 import platform
@@ -37,8 +39,11 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
+import tempfile
 
 
+_ILUVATAR_RUNTIME_TIMEOUT_SECONDS = 30
 _PCI_BUS = r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}"
 _PCI_ADDRESS = re.compile(rf"{_PCI_BUS}\.[0-7]")
 _KERNEL_PREFIX = r"^\[\s*(?P<timestamp>\d+\.\d+)\]"
@@ -109,6 +114,78 @@ def get_current_device():
         return None
 
 
+def get_runtime_identity(probe_phase=None):
+    checks = (
+        ("sdk_version", get_sdk_version),
+        ("accelerator_count", get_accelerator_count),
+        ("current_device", get_current_device),
+    )
+    identity = {}
+    for field, check in checks:
+        if probe_phase is not None:
+            probe_phase.write_text(field)
+        identity[field] = check()
+    return identity
+
+
+def get_iluvatar_identity():
+    # Runtime import and device discovery can block in the driver. The
+    # required environment and test groups will perform their own checks.
+    with tempfile.TemporaryDirectory(prefix="torch-fl-iluvatar-identity-") as scratch:
+        output = Path(scratch) / "runtime.json"
+        error_log = Path(scratch) / "runtime.stderr"
+        command = [
+            sys.executable,
+            "-u",
+            str(Path(__file__).resolve()),
+            "--platform",
+            "iluvatar",
+            "--output",
+            str(output),
+            "--probe-identity",
+        ]
+        timed_out = False
+        # A runtime helper can inherit the child's stderr. Use a file for the
+        # traceback so such a helper cannot keep the runner's output pipe open.
+        with error_log.open("wb") as errors:
+            process = subprocess.Popen(
+                command, stdout=subprocess.DEVNULL, stderr=errors
+            )
+            try:
+                process.wait(timeout=_ILUVATAR_RUNTIME_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                process.kill()
+                # A task blocked in the kernel can remain alive with SIGKILL
+                # pending. Keep the wait for that process bounded as well.
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=1)
+        with error_log.open("rb") as errors:
+            errors.seek(max(0, error_log.stat().st_size - 16384))
+            sys.stderr.write(errors.read(16384).decode(errors="replace"))
+        if timed_out:
+            phase_file = output.with_suffix(".phase")
+            phase = "startup"
+            if phase_file.is_file():
+                phase = phase_file.read_text() or phase
+            print(
+                f"Iluvatar runtime identity timed out after "
+                f"{_ILUVATAR_RUNTIME_TIMEOUT_SECONDS} seconds.",
+                file=sys.stderr,
+            )
+            return {
+                "machine_model": platform.machine(),
+                "sdk_version": "unknown",
+                "accelerator_count": None,
+                "current_device": None,
+                "runtime_probe_status": "timeout",
+                "runtime_probe_phase": phase,
+            }
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, command)
+        return json.loads(output.read_text())
+
+
 def get_xpu_pci_devices():
     devices = {}
     for node in sorted(Path("/dev").glob("xpu[0-9]*")):
@@ -173,19 +250,25 @@ def main():
     parser.add_argument("--platform", required=True, help="Platform name")
     parser.add_argument("--output", required=True, help="Output JSON path")
     parser.add_argument("--xpu-errors-since", type=Path, help="Kunlunxin identity JSON")
+    parser.add_argument("--probe-identity", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    if args.xpu_errors_since:
+    if args.probe_identity:
+        faulthandler.dump_traceback_later(_ILUVATAR_RUNTIME_TIMEOUT_SECONDS - 5)
+        probe_phase = Path(args.output).with_suffix(".phase")
+        probe_phase.write_text("machine_model")
+        identity = {
+            "machine_model": get_machine_model(),
+            **get_runtime_identity(probe_phase),
+        }
+    elif args.xpu_errors_since:
         if args.platform != "kunlunxin":
             parser.error("--xpu-errors-since requires --platform kunlunxin")
         identity = get_xpu_kernel_errors(json.loads(args.xpu_errors_since.read_text()))
+    elif args.platform == "iluvatar":
+        identity = get_iluvatar_identity()
     else:
-        identity = {
-            "machine_model": get_machine_model(),
-            "sdk_version": get_sdk_version(),
-            "accelerator_count": get_accelerator_count(),
-            "current_device": get_current_device(),
-        }
+        identity = {"machine_model": get_machine_model(), **get_runtime_identity()}
         if args.platform == "kunlunxin":
             identity["xpu_pci_devices"] = get_xpu_pci_devices()
             identity["xpu_log_cursor"] = kernel_log_cursor()
