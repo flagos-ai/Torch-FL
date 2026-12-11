@@ -85,6 +85,7 @@ from ascend_linalg import HELPERS as LINALG_HELPERS, TEMPLATES as LINALG_TEMPLAT
 
 from ascend_random import TEMPLATES as RANDOM_TEMPLATES  # noqa: E402
 from ascend_foreach import branch as foreach_branch  # noqa: E402
+from ascend_rotary import SOURCE as ROTARY_SOURCE  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent.parent
 OUT_CC = REPO / "csrc/aten/backends/ascend/generated/ascend_kernels.cc"
@@ -5695,6 +5696,8 @@ def main():
 
     # Report grouped by category.
     print(f"[gen] {OUT_CC.relative_to(REPO)}  ({len(covered)} kernels)")
+    if args.category == "all":
+        (OUT_CC.parent / "ascend_rotary.cc").write_text(ROTARY_SOURCE)
     if exec_cache:
         print(
             f"    [exec-cache] ON for {len(cached_ops)} op(s): {', '.join(cached_ops)}"
