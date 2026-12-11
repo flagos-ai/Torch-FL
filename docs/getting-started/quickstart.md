@@ -123,6 +123,16 @@ Serialize host calls to each graph. Captured allocations use a private pool
 that is retained through executable teardown. Warm every Native Host
 pointwise specialization before capturing it.
 
+### C++ CUDA Graphs
+
+NVIDIA and T-Head Native Host wheels include `torch_fl/include/flagos_cuda_graph.h`.
+Include `<flagos_cuda_graph.h>` and link to `torch_fl/lib/libtorch_fl.so`.
+After initializing Torch-FL and selecting a non-default FlagOS stream,
+construct `c10::flagos::NativeCudaGraph`, submit the work on that stream,
+and call `end_capture()` on the capture thread. `replay()` enqueues the graph
+on the current stream of the capture device. `reset()` waits for replay
+before releasing the executable and its private allocation pool.
+
 ## Device Queries
 
 Check device availability and count:
