@@ -41,7 +41,12 @@ function(flagos_write_registration aten_dir output)
     endif()
   endif()
 
-  set(_unclaimed_views view_as_real view_as_complex)
+  set(_shared_view_as_real view_as_real)
+  set(_shared_view_as_complex view_as_complex)
+  set(_shared__thnn_fused_lstm_cell LstmCellForward)
+  set(_shared__thnn_fused_lstm_cell_backward_impl LstmCellBackward)
+  set(_unclaimed view_as_real view_as_complex
+      _thnn_fused_lstm_cell _thnn_fused_lstm_cell_backward_impl)
   foreach(_fragment IN LISTS _fragments)
     set(_fragment_path "${aten_dir}/${_fragment}")
     if(NOT EXISTS "${_fragment_path}")
@@ -49,18 +54,18 @@ function(flagos_write_registration aten_dir output)
     endif()
     string(APPEND _content "#include \"aten/${_fragment}\"\n")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_fragment_path}")
-    file(STRINGS "${_fragment_path}" _claimed_views
-         REGEX "^[ \t]*m\\.impl\\(\"view_as_(real|complex)\",")
-    foreach(_claim IN LISTS _claimed_views)
-      string(REGEX MATCH "view_as_(real|complex)" _view "${_claim}")
-      list(REMOVE_ITEM _unclaimed_views "${_view}")
+    file(STRINGS "${_fragment_path}" _claims
+         REGEX "^[ \t]*m\\.impl\\(\"(view_as_(real|complex)|_thnn_fused_lstm_cell(_backward_impl)?)\",")
+    foreach(_claim IN LISTS _claims)
+      string(REGEX MATCH "m\\.impl\\(\"([^\"]+)\"" _matched "${_claim}")
+      list(REMOVE_ITEM _unclaimed "${CMAKE_MATCH_1}")
     endforeach()
   endforeach()
 
-  # The real and complex interpretations must share the input's device storage.
-  # Provide ATen's metadata kernels where the selected fragments leave a gap.
-  foreach(_view IN LISTS _unclaimed_views)
-    string(APPEND _content "  m.impl(\"${_view}\", at::native::flagos::${_view});\n")
+  # Views must share device storage, and upstream has no CPU fused LSTM kernel.
+  # Fill these gaps with the shared device implementations.
+  foreach(_op IN LISTS _unclaimed)
+    string(APPEND _content "  m.impl(\"${_op}\", at::native::flagos::${_shared_${_op}});\n")
   endforeach()
   file(CONFIGURE OUTPUT "${output}" CONTENT "${_content}" @ONLY)
 endfunction()
