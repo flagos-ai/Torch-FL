@@ -8,6 +8,10 @@
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAStream.h>
+#if defined(FLAGOS_PPU_ALLOCATOR_DEVICE_SYNC)
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAFunctions.h>
+#endif
 
 #include <mutex>
 
@@ -115,6 +119,18 @@ class CudaDeviceMemory final : public DeviceMemoryInterface {
 
   void* caching_alloc(size_t nbytes, Stream_t stream) override {
     ensure_initialized();
+#if defined(FLAGOS_PPU_ALLOCATOR_DEVICE_SYNC)
+    // The PrivateUse1 guard selects a device through the PPU CUDA runtime.
+    // c10 can still hold a deferred target from an earlier CUDA guard. The
+    // caching allocator uses that target, while our DataPtr uses the runtime
+    // device, so resolve the disagreement before allocating.
+    int runtime_device = -1;
+    C10_CUDA_CHECK(cudaGetDevice(&runtime_device));
+    const auto device = static_cast<c10::DeviceIndex>(runtime_device);
+    if (c10::cuda::current_device() != device) {
+      C10_CUDA_CHECK(c10::cuda::SetDevice(device, /*force=*/true));
+    }
+#endif
     if (stream != nullptr) {
       return c10::cuda::CUDACachingAllocator::raw_alloc_with_stream(
           nbytes, reinterpret_cast<cudaStream_t>(stream));
