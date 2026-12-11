@@ -3031,7 +3031,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
     )
     if thead_logical_include not in refreshed:
         refreshed = refreshed.replace(
-            include, include + "\n" + thead_logical_include, 1
+            '#include "ops.h"', '#include "ops.h"\n' + thead_logical_include, 1
         )
     old_nvidia_sdk_include = (
         "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
