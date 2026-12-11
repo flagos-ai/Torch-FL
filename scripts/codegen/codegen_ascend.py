@@ -79,6 +79,7 @@ from pathlib import Path
 # REGISTER_IMPL_TO_DISPATCHER(FnType, dispatcher, ...) matches the
 # DECLARE_DISPATCHER in generated/ops.h exactly (else the build won't link).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ascend_nz import SOURCE as NZ_SOURCE  # noqa: E402
 from codegen_ops import schema_to_cpp_name  # noqa: E402
 from ascend_complex import HELPERS as COMPLEX_HELPERS, branch as complex_branch  # noqa: E402
 from ascend_linalg import HELPERS as LINALG_HELPERS, TEMPLATES as LINALG_TEMPLATES  # noqa: E402
@@ -5693,6 +5694,8 @@ def main():
     OUT_CC.write_text(
         FILE_HEADER + COMPLEX_HELPERS + LINALG_HELPERS + "\n".join(bodies) + FILE_FOOTER
     )
+    if args.category == "all":
+        (OUT_CC.parent / "ascend_nz.cc").write_text(NZ_SOURCE)
 
     # Report grouped by category.
     print(f"[gen] {OUT_CC.relative_to(REPO)}  ({len(covered)} kernels)")
