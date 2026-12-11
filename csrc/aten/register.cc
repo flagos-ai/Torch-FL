@@ -1495,8 +1495,13 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("equal", WrapperEqual);
 #endif
 #if defined(FLAGOS_ACCEL_CUDA) || \
-    (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS))
+    (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)) || \
+    (defined(USE_ILUVATAR) && defined(FLAGOS_NATIVE_HOSTS) && \
+     defined(FLAGOS_FLAGGEMS_PYTHON))
   m.impl("index.Tensor_out", DeviceAdvancedIndexOut);
+#endif
+#if defined(FLAGOS_ACCEL_CUDA) || \
+    (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS))
   m.impl("index_select", DeviceIndexSelect);
 #endif
 #if defined(FLAGOS_ACCEL_CUDA)
