@@ -304,6 +304,7 @@ def test_memory_facade_preserves_vendor_torch(monkeypatch, vendor_cuda):
     "installed,capability,override,expected",
     [
         ("0.7.0.post2+metax3.6", (10, 2), None, "sm80"),
+        ("0.7.0.post2+metax3.6", (10, 2), "", "sm80"),
         ("0.7.0.post2+metax3.6", (8, 0), None, None),
         ("0.7.0.post2+metax3.6", (10, 2), "sm90", "sm90"),
         ("0.8.0+metax3.6", (10, 2), None, None),

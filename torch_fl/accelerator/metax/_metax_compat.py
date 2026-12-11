@@ -442,7 +442,7 @@ def _patch_memory_api(flagos):
 
 def _select_pinned_triton_lowering():
     """Keep the verified lowering baseline for the pinned MetaX compiler."""
-    if "TRITON_OVERRIDE_ARCH" in os.environ:
+    if os.environ.get("TRITON_OVERRIDE_ARCH"):
         return
     for distribution in ("flagtree", "flagtree-metax"):
         try:
@@ -462,7 +462,7 @@ def _select_pinned_triton_lowering():
     ):
         # The pinned matmul lowering rejects capabilities above 100. Keep the
         # device property and the cucc JIT target as reported by MACA.
-        os.environ.setdefault("TRITON_OVERRIDE_ARCH", "sm80")
+        os.environ["TRITON_OVERRIDE_ARCH"] = "sm80"
 
 
 def _patch_registered_device():
