@@ -2044,6 +2044,8 @@ def gen_flaggems_python_kernel(
         layout_prelude += (
             "#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)\n"
             "  auto normalized = indices.copy();\n"
+            "  at::native::checkIndexTensorTypes(normalized, /*allow_int=*/true);\n"
+            "  bool use_offsets = self.dim() > 5;\n"
             "  int64_t axis = 0;\n"
             "  for (const auto i : c10::irange(indices.size())) {\n"
             "    const auto entry = indices.get(i);\n"
@@ -2052,13 +2054,26 @@ def gen_flaggems_python_kernel(
             "      continue;\n"
             "    }\n"
             "    const auto& index = *entry;\n"
+            "    TORCH_CHECK_INDEX(index.device() == self.device() || index.is_cpu(),\n"
+            '                      "indices must be on CPU or on the indexed tensor\'s device");\n'
             "    if (index.scalar_type() == at::kBool || index.scalar_type() == at::kByte) {\n"
+            "      if (index.scalar_type() == at::kByte) {\n"
+            '        TORCH_WARN("indexing with dtype torch.uint8 is now deprecated, please use torch.bool instead");\n'
+            "      }\n"
+            "      TORCH_CHECK_INDEX(index.dim() > 0 && axis + index.dim() <= self.dim(),\n"
+            '                        "invalid mask rank for indexed tensor");\n'
+            "      for (int64_t j = 0; j < index.dim(); ++j) {\n"
+            "        TORCH_CHECK_INDEX(index.size(j) == self.size(axis + j),\n"
+            '                          "mask shape does not match the indexed tensor");\n'
+            "      }\n"
+            "      normalized.set(i, index.to(self.device(), at::kBool));\n"
             "      axis += index.dim();\n"
             "      continue;\n"
             "    }\n"
-            "    if (axis < self.dim() && index.numel() &&\n"
-            "        (index.scalar_type() == at::kInt || index.scalar_type() == at::kLong)) {\n"
-            "      const auto positions = index.contiguous().to(at::kLong);\n"
+            '    TORCH_CHECK_INDEX(axis < self.dim(), "too many indices for indexed tensor");\n'
+            "    use_offsets |= index.dim() == 0 || index.dim() > 2;\n"
+            "    const auto positions = index.to(self.device(), at::kLong).contiguous();\n"
+            "    if (positions.numel()) {\n"
             "      const int64_t extent = self.size(axis);\n"
             "      const auto [minimum, maximum] = at::aminmax(positions);\n"
             "      const int64_t lower = minimum.item<int64_t>();\n"
@@ -2067,9 +2082,13 @@ def gen_flaggems_python_kernel(
             '                        " with size ", extent);\n'
             "      normalized.set(i, lower < 0\n"
             "          ? at::where(positions.lt(0), positions + extent, positions) : positions);\n"
+            "    } else {\n"
+            "      normalized.set(i, positions);\n"
             "    }\n"
             "    ++axis;\n"
             "  }\n"
+            '  TORCH_CHECK_INDEX(axis <= self.dim(), "too many indices for indexed tensor");\n'
+            "  if (use_offsets) return at::native::flagos::MetaXAdvancedIndexByOffsets(self, normalized);\n"
             "#else\n"
             "  const auto& normalized = indices;\n"
             "#endif\n"
@@ -2079,21 +2098,26 @@ def gen_flaggems_python_kernel(
         # The MetaX row fast path reads dense rows and indices at unit stride.
         layout_prelude += (
             "#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            '  TORCH_CHECK_INDEX(index.dim() <= 1, "index_select(): index must be a vector");\n'
+            "  TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,\n"
+            '              "index_select(): index must be int32 or int64");\n'
+            '  TORCH_CHECK(index.device() == self.device(), "index_select(): index device must match input");\n'
+            "  dim = at::maybe_wrap_dim(dim, self.dim());\n"
+            "  if (self.dim() == 0) {\n"
+            '    TORCH_CHECK_INDEX(index.numel() == 1, "index_select(): index to scalar can have only 1 value");\n'
+            "  }\n"
             "  if (index.numel() == 0) {\n"
-            '    TORCH_CHECK(index.dim() <= 1, "index_select(): index must be a vector");\n'
-            "    TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,\n"
-            '                "index_select(): index must be int32 or int64");\n'
-            "    dim = at::maybe_wrap_dim(dim, self.dim());\n"
-            "    if (self.dim() == 0) {\n"
-            '      TORCH_CHECK_INDEX(false, "index_select(): index to scalar can have only 1 value");\n'
-            "    }\n"
             "    auto shape = self.sizes().vec();\n"
             "    shape[dim] = 0;\n"
             "    return at::empty(shape, self.options());\n"
             "  }\n"
-            "  const bool select_rows = self.dim() == 2 && (dim == 0 || dim == -2);\n"
-            "  const auto source = select_rows ? self.contiguous() : self;\n"
-            "  const auto positions = index.contiguous();\n"
+            "  const auto positions = index.reshape({-1}).to(at::kLong).contiguous();\n"
+            "  const auto [minimum, maximum] = at::aminmax(positions);\n"
+            "  const int64_t extent = self.dim() == 0 ? 1 : self.size(dim);\n"
+            "  TORCH_CHECK_INDEX(minimum.item<int64_t>() >= 0 && maximum.item<int64_t>() < extent,\n"
+            '                    "index_select(): index out of range in self");\n'
+            "  if (self.dim() == 0) return self.clone();\n"
+            "  const auto source = self.dim() == 2 && dim == 0 ? self.contiguous() : self;\n"
             "#else\n"
             "  const auto& source = self;\n"
             "  const auto& positions = index;\n"
@@ -3064,6 +3088,15 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             refreshed = refreshed.replace(
                 '#include "ops.h"', '#include "ops.h"\n' + nvidia_sdk_include, 1
             )
+    metax_indexing_include = (
+        "#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)\n"
+        '#include "../metax_indexing.h"\n'
+        "#endif"
+    )
+    if metax_indexing_include not in refreshed:
+        refreshed = refreshed.replace(
+            include, include + "\n" + metax_indexing_include, 1
+        )
     hygon_out_include = (
         "#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)\n"
         "#include <ATen/MemoryOverlap.h>\n"

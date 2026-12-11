@@ -170,3 +170,72 @@ def test_gather_layout_and_shape(pytestconfig):
 
 def test_gather_dispatch(pytestconfig):
     run_native_host_case(_check_gather_dispatch, pytestconfig)
+
+
+def _check_index_select_scalar_and_bounds():
+    reference = torch.arange(12).reshape(3, 4)
+    value = reference.to(_DEVICE)
+    for source, actual_source, axis, index in (
+        (reference, value, 0, torch.tensor(2, dtype=torch.int32)),
+        (reference, value, -1, torch.tensor([3, 0])),
+        (reference[0, 0], value[0, 0], 0, torch.tensor(0)),
+    ):
+        actual = torch.index_select(actual_source, axis, index.to(_DEVICE))
+        assert actual.device == _DEVICE
+        torch.testing.assert_close(
+            actual.cpu(), torch.index_select(source, axis, index)
+        )
+
+    indices = torch.tensor([0, 99, 2, 99], device=_DEVICE)[::2]
+    torch.testing.assert_close(
+        torch.index_select(value, 0, indices).cpu(), reference[[0, 2]]
+    )
+    for index in (torch.tensor(-1), torch.tensor([0, 3])):
+        with pytest.raises(IndexError, match="out of range"):
+            torch.index_select(value, 0, index.to(_DEVICE))
+
+
+def test_index_select_scalar_and_bounds(pytestconfig):
+    run_native_host_case(_check_index_select_scalar_and_bounds, pytestconfig)
+
+
+def _check_advanced_index_outside_staged_ranks():
+    low = torch.arange(2 * 3 * 4).reshape(2, 3, 4)
+    high = torch.arange(2 * 3 * 2 * 4).reshape(2, 3, 1, 2, 4, 1)
+    rank_three = torch.tensor([[[0, 1], [1, 0]]])
+    for source, inputs in (
+        (low, [torch.tensor(-1)]),
+        (low, [None, torch.tensor(-1)]),
+        (low, [torch.tensor(-1), None, torch.tensor([1, 3])]),
+        (low, [rank_three]),
+        (low, [rank_three, None, torch.tensor([1, 3])]),
+        (low, [torch.empty((0, 2, 1), dtype=torch.long)]),
+        (high, [None, torch.tensor([2, 0]), None, torch.tensor([1, 0])]),
+        (high, [torch.ones((2, 3, 1, 2, 4, 1), dtype=torch.bool)]),
+    ):
+        value = source.to(_DEVICE)
+        expected = torch.ops.aten.index.Tensor(source, inputs)
+        actual = torch.ops.aten.index.Tensor(
+            value,
+            [index.to(_DEVICE) if index is not None else None for index in inputs],
+        )
+        assert actual.device == _DEVICE
+        torch.testing.assert_close(actual.cpu(), expected)
+
+
+def test_advanced_index_outside_staged_ranks(pytestconfig):
+    run_native_host_case(_check_advanced_index_outside_staged_ranks, pytestconfig)
+
+
+def _check_legacy_byte_mask():
+    reference = torch.arange(6).reshape(2, 3)
+    value = reference.to(_DEVICE)
+    mask = torch.tensor([0, 2], dtype=torch.uint8)
+    with pytest.warns(UserWarning, match="torch.uint8"):
+        actual = torch.ops.aten.index.Tensor(value, [mask.to(_DEVICE)])
+    assert actual.device == _DEVICE
+    torch.testing.assert_close(actual.cpu(), reference[mask.bool()])
+
+
+def test_legacy_byte_mask(pytestconfig):
+    run_native_host_case(_check_legacy_byte_mask, pytestconfig)
