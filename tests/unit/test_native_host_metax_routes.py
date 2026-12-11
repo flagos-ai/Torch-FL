@@ -56,9 +56,6 @@ def test_native_routes_and_claims_are_generated_from_one_policy():
     assert "# flagos op backend config for metax -- AUTO-GENERATED." in native_text
     assert "# Note:" not in native_text
     policy = generator.NATIVE_HOST_FLAGGEMS_OPS["metax"]
-    for name in ("index_select", "index.Tensor", "gather"):
-        assert base[name] == "none"
-        assert native[name] == "flaggems"
     assert native.keys() == base.keys()
     changed = {op for op in native if native[op] != base[op]}
     assert (

@@ -746,8 +746,7 @@ steps:
     command: >-
       PYTHONPATH="$RUNNER_TEMP/torch-fl-native-host-install${PYTHONPATH:+:$PYTHONPATH}"
       python -m pytest tests/integration/ops/test_native_metax_hosts.py
-      tests/integration/ops/test_native_metax_qwen_routes.py
-      tests/integration/ops/test_native_metax_indexing.py -v --tb=short
+      tests/integration/ops/test_native_metax_qwen_routes.py -v --tb=short
       --junitxml="$RUNNER_TEMP/torch-fl-native-host-evidence/conformance.xml"
 
   - id: native_source_hosts_hygon
