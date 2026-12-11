@@ -190,6 +190,16 @@ static bool TsingMicroGemsCast(at::ScalarType source, at::ScalarType target) {
 #endif
 #endif
 
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+static void RetainHygonGraphCopyStorage(const at::Tensor& src, const at::Tensor& dst) {
+  if (!c10::flagos::cuda_graph_capture_active()) return;
+  const auto device = src.device().index();
+  auto stream = ::GetCurrentStreamForDevice(device);
+  c10::flagos::GetCachingAllocator()->retain_copy_during_capture(
+      device, stream, src.storage(), dst.storage());
+}
+#endif
+
 bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
 #if defined(FLAGOS_GEMS_DEVICE_COPY)
   static thread_local bool active = false;
@@ -229,6 +239,10 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
     return false;
   }
   at::assert_no_internal_overlap(dst);
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  // The generated copy host submits directly, before the runtime copy path.
+  RetainHygonGraphCopyStorage(src, dst);
+#endif
 #if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
   if (auto kernel = HygonFp64CopyFor(src_type, dst_type)) {
     kernel(src, dst);
@@ -785,6 +799,9 @@ void CopySameDevice(const at::Tensor& src, const at::Tensor& dst) {
   // Put the copy between its producer and consumer on the tensor's stream.
   const c10::DeviceGuard guard(src.device());
   const auto stream = GetCurrentStreamForDevice(src.device().index());
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  RetainHygonGraphCopyStorage(src, dst);
+#endif
   TORCH_CHECK(
       MemcpyAsync(dst.data_ptr(), src.data_ptr(), nbytes,
                   MemcpyDeviceToDevice, stream) == Success,
