@@ -103,6 +103,16 @@ not correct that backward path. Verify an older installation with
 `tests/integration/ops/test_ascend_matmul_precision.py` before using it for
 numerically sensitive training.
 
+## Rotary position embedding
+
+`torch.ops.flagos.ascend_rotary_position_embedding(input, cos, sin)` applies
+split-half rotary position embeddings for inference on one Ascend device. It
+takes contiguous BF16 input of shape `[batch, sequence, heads, head_dim]` and
+contiguous BF16 cosine and sine tensors of shape
+`[batch or 1, sequence, 1, head_dim]`. The head dimension is positive and
+even. The result has the input's shape and dtype. The operator can be called
+from an ACLGraph capture.
+
 ## Testing
 
 Run the Ascend operator suite:
