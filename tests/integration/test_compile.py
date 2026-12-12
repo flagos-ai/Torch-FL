@@ -343,6 +343,88 @@ def test_metax_inductor_launches_on_the_selected_native_stream(device, monkeypat
     torch.testing.assert_close(actual.cpu(), torch.cos(fused(cpu + 0.25)))
 
 
+@metax_only
+@pytest.mark.xfail(
+    reason=(
+        "Capturing a compiled model records kernels, but replay returns the "
+        "capture-time values: the driver reports a device synchronize during "
+        "capture (mcErrorStreamCaptureUnsupported) and the recorded graph does "
+        "not follow the updated static inputs. Compiled eager execution and a "
+        "captured eager mm are both correct, so the gap is specific to "
+        "capturing Inductor-generated kernels on this build."
+    ),
+    strict=False,
+)
+def test_metax_reduce_overhead_captures_and_replays(device):
+    """mode="reduce-overhead" must actually capture, not silently run eager.
+
+    Two independent signals that the graph path engaged, and a correctness check
+    that replay reproduces the eager result:
+
+    * ``triton.cudagraph_or_error`` turns Inductor's "cudagraph skipped" hint into
+      an exception, so a silent eager fallback fails the test instead of passing
+      with identical output.
+    * ``torch.cuda.graph`` (the context manager Inductor captures through) is
+      wrapped to count entries; at least one entry proves a capture happened.
+
+    The graph holds one ``mm``. Every operator recorded into a cudagraph must be
+    device-resident: on MetaX ``relu``/``add.Tensor``/``mul.Tensor`` are routed to
+    ``none``, so a CPU fallback runs inside the capture, synchronizes the device
+    (the driver reports ``mcErrorStreamCaptureUnsupported``) and the recorded
+    values are wrong. ``mm`` is on the FlagGems route, so it records and replays.
+    """
+    from torch_fl.flagos.cuda_graph import cudagraph_available
+
+    if not cudagraph_available():
+        pytest.skip("no CUDA/HIP graph binding on this wheel")
+
+    captures = []
+    graph_ctx = torch.cuda.graph
+
+    class _CountingGraphContext(graph_ctx):
+        def __init__(self, *args, **kwargs):
+            captures.append(1)
+            super().__init__(*args, **kwargs)
+
+    class _MatMul(torch.nn.Module):
+        def forward(self, a, b):
+            return torch.mm(a, b)
+
+    model = _MatMul().to(device).to(torch.float32)
+    a = torch.randn(32, 64, device=device)
+    b = torch.randn(64, 32, device=device)
+    eager = model(a, b)
+    a2 = torch.randn(32, 64, device=device)
+    b2 = torch.randn(64, 32, device=device)
+    eager2 = model(a2, b2)
+
+    from torch._inductor import config as inductor_config
+
+    torch.cuda.graph = _CountingGraphContext
+    try:
+        # PyTorch 2.10 rejects torch.compile(..., mode=..., options=...) -- the
+        # two arguments are mutually exclusive. Keep the mode and turn the
+        # "cudagraph skipped" hint into an exception through a config context.
+        with inductor_config.patch({"triton.cudagraph_or_error": True}):
+            compiled = torch.compile(model, backend="flagos", mode="reduce-overhead")
+            # First call warms up and records the graph; later calls replay it.
+            out = compiled(a, b)
+            for _ in range(3):
+                out = compiled(a, b)
+            # Same shapes, new values: replay must read the new inputs rather
+            # than the values that were captured on the first call.
+            out2 = compiled(a2, b2)
+    finally:
+        torch.cuda.graph = graph_ctx
+
+    assert_on_flagos(out)
+    assert_on_flagos(out2)
+    torch_fl.flagos.synchronize()
+    torch.testing.assert_close(out.cpu(), eager.cpu(), rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(out2.cpu(), eager2.cpu(), rtol=1e-3, atol=1e-3)
+    assert captures, "mode=reduce-overhead did not enter torch.cuda.graph"
+
+
 def test_inductor_benchmark_accepts_triton_backend_name():
     """The Triton backend name must not reach torch.device() as a device type.
 
