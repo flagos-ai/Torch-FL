@@ -58,7 +58,7 @@ through writing a `codegen/codegen_<vendor>.py`.
 | `bundle_metax_libtorch.sh` | Copy the MetaX-forked libtorch C++ `.so` into `torch_fl/lib_metax/`. |
 | `bundle_thead_libtorch.sh` | Copy the locally built PPU libtorch C++ `.so` into `torch_fl/lib_thead/`. |
 | `check_hygon_core_abi.py` | Assert that the DTK device libraries need no unaccounted vendor-core symbols. Run from `bundle_hygon_libtorch.sh` and from `setup.py`. |
-| `patch_triton_ascend.py` | Legacy: patch triton-ascend 3.2.x so it works without a torch_npu dependency. Not called by the Ascend CI route, which runs FlagGems on FlagTree with the in-repo `flagtree_ascend_policy.py` instead. |
+| `patch_triton_ascend.py` | Legacy: patch triton-ascend 3.2.x so it works without a torch_npu dependency. Not called by the Ascend CI route, which runs FlagGems on FlagTree with its built-in `flagos` policy. |
 | `setup_bpu_hbdk4.sh` | Install the hbdk4 BPU graph compiler (x86_64-only wheels) plus box64 where on-board compilation is needed. |
 | `with_nvidia_libtorch.sh` | Run any command with a version-matched `libtorch_cuda.so` preloaded via `LD_PRELOAD`. Superseded by the single-wheel runtime preload for normal use; still the way to run a CUDA test against an external libtorch. |
 

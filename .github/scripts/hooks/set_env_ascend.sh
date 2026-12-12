@@ -19,15 +19,9 @@
 # built against a stock CPU PyTorch (2.10.0+cpu); the ACLNN shared libraries
 # from the CANN toolkit are linked at runtime via LD_LIBRARY_PATH.
 #
-# FlagGems runs here on FlagTree, not on triton-ascend. triton-ascend 3.2.x was
-# the previous provider and is gone: it lags the Triton APIs current FlagGems
-# uses, its task-queue launch path calls at_npu::native::OpCommand (a torch_npu
-# symbol torch_fl must not link), and the exact-string patch that used to strip
-# those calls stopped matching on 3.2.2 and silently no-opped, which broke 11
-# operator tests in run 34786387238. FlagTree's ascend3.5 wheel is the Triton
-# 3.5 build for this backend, and torch_fl carries a torch_npu-free backend
-# policy for it (torch_fl/compile/flagtree_ascend_policy.py), so no torch_npu
-# appears anywhere in this environment. See docs/vendors/ascend/installation.md.
+# FlagGems uses FlagTree's Ascend 3.5 build. FlagTree selects its flagos
+# policy once Torch-FL registers PrivateUse1. The launcher uses ATen
+# and the current ACL stream supplied by the registered device.
 CPU_TORCH_INDEX_URL="${TORCH_FL_CPU_TORCH_INDEX_URL:-$CPU_TORCH_INDEX_URL_DEFAULT}"
 CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
 # Default PyPI index for build deps (pip/setuptools/wheel/cmake/build/pytest).
@@ -94,12 +88,7 @@ export FLAGOS_BUILD_FLAGGEMS=1
 # FlagCX's torch entrypoint imports torch_fl, whose native extension is not
 # built during setup. Explicit imports still work once the extension is built.
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0
-# FlagTree's task queue launches through at_npu::native::OpCommand, a torch_npu
-# symbol this environment does not have (and must not have). torch_fl's FlagTree
-# backend policy turns the task queue off itself when it is installed; setting it
-# here as well keeps the environment correct before the first torch_fl import,
-# which matters because FlagTree's launcher __init__ is reached from the first
-# FlagGems kernel rather than from a hook the policy could wrap.
+# The Native Host launcher submits to ACL directly.
 export TRITON_ENABLE_TASKQUEUE=false
 unset CUDA_HOME 2>/dev/null || true
 unset CUDA_PATH 2>/dev/null || true
@@ -285,10 +274,7 @@ pip_retry --index-url "$PIP_INDEX_URL" 'sqlalchemy==2.0.48'
 pip_retry --index-url "$PIP_INDEX_URL" 'numpy<2'
 
 # --- Verify the isolation held ----------------------------------------------
-# torch_fl does not depend on torch_npu -- that is a hard requirement of this
-# backend, not a preference: the real extension claims PrivateUse1 on import and
-# would lock `flagos` out of the device key. Checked before torch_fl is imported,
-# because importing torch_fl installs a stub under that name for FlagGems' sake.
+# Check that the build venv leaves PrivateUse1 available for Torch-FL.
 "$VENV_PYTHON" - <<'PY'
 import importlib.util
 from pathlib import Path
@@ -310,24 +296,25 @@ PY
 # Integration only: torch_fl._C does not exist until the wheel has been built,
 # and the import order below needs it. CI calls this script before building.
 #
-# torch_fl must be imported before flag_gems. FlagTree's Ascend backend picks
-# its host-side implementation by importing torch_npu at discovery time (and
-# again from the launcher on the first kernel launch); torch_fl's stub absorbs
-# that import, and torch_fl installs its own torch_npu-free backend policy in
-# the same step. Importing flag_gems first, or importing triton first, gets the
-# torch_npu policy instead and the first FlagGems kernel dies on the stub.
+# Register Torch-FL before FlagTree and FlagGems select their device runtime.
 if "$VENV_PYTHON" -c "import torch_fl._C" 2>/dev/null; then
   "$VENV_PYTHON" - <<'PY'
-import torch_fl  # noqa: F401  -- must precede triton/flag_gems; installs the backend policy
+import sys
+
+import torch_fl  # noqa: F401  -- registers PrivateUse1 before FlagGems
 
 import torch
 import triton
 import flag_gems
+from triton.backends.ascend.utils import get_backend_policy
 
 assert "ascend" in triton.backends.backends, sorted(triton.backends.backends)
 assert torch.version.cuda is None, torch.version.cuda
-# FlagGems resolves its operator set against this name; a mismatch means the
-# Ascend vendor package is missing from the install.
+assert flag_gems.vendor_name == "ascend", flag_gems.vendor_name
+assert flag_gems.runtime.torch_device_fn is torch.flagos
+assert get_backend_policy() == "flagos"
+assert not hasattr(torch, "npu")
+assert "torch_npu" not in sys.modules
 print(f"Triton: {triton.__version__} (backends: {sorted(triton.backends.backends)})")
 print(f"FlagGems: {flag_gems.__version__} (vendor: {flag_gems.vendor_name})")
 PY

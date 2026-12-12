@@ -21,14 +21,9 @@ Original triton-ascend is designed to work with torch_npu. This script
 patches it to use the torch_fl (flagos) device interface instead,
 removing all hard dependencies on libtorch_npu.so.
 
-**Legacy toolchain.** Ascend's FlagGems route now runs on FlagTree
-(0.6.2a1+ascend3.5, Triton 3.5), which needs no patching: torch_fl installs a
-torch_npu-free backend policy for it (``torch_fl/compile/flagtree_ascend_policy.py``)
-and absorbs the backend's torch_npu import with a stub. Nothing in
-``.github/scripts/set_env_ascend.sh`` calls this script any more. It is kept for
-the hand-built triton-ascend 3.2.x environment described under "Optional:
-torch.compile via triton-ascend" in docs/vendors/ascend/installation.md, and is
-not exercised by CI.
+**Legacy toolchain.** The Ascend FlagGems route uses FlagTree's built-in
+``flagos`` policy. This script serves the optional triton-ascend 3.2.x toolchain
+described in docs/vendors/ascend/installation.md.
 
 Usage:
     python scripts/vendor/patch_triton_ascend.py [--triton-path /path/to/triton]
