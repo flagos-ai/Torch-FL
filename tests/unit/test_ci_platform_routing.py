@@ -90,7 +90,23 @@ def test_cpu_workflows_do_not_schedule_the_same_explicit_test_file_twice():
     assert len(codegen) == len(set(codegen))
     assert not set(agnostic) & set(codegen)
     assert "tests/unit/test_gen_vendor_confs.py" in agnostic
-    assert "tests/unit/test_host_program_admission.py" in agnostic
+    assert "tests/unit/test_host_program_admission.py" in codegen
+
+
+def test_nvidia_wheel_probes_only_repeat_the_libtorch_overlay_contract():
+    import re
+
+    cpu = set(_shared_test_files(_workflow("agnostic-checks.yml"))) | set(
+        _shared_test_files(_workflow("codegen-checks.yml"))
+    )
+    steps = _workflow("integration-tests.yml")["jobs"]["integration-tests"]["steps"]
+    probes = {
+        match
+        for step in steps
+        if "NVIDIA wheel unit tests" in step.get("name", "")
+        for match in re.findall(r"tests/unit/[\w/]+\.py", step["run"])
+    }
+    assert cpu & probes <= {"tests/unit/test_vendor_libtorch_overlay.py"}
 
 
 def test_stdlib_vendor_conf_check_has_one_lightweight_owner():

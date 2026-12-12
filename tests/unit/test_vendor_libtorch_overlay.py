@@ -24,9 +24,9 @@ from pathlib import Path
 
 import pytest
 
-from dcu_module_loader import REPO
+from native_host_test_utils import torch_fl_source
 
-MODULE_PATH = REPO / "torch_fl/accelerator/_vendor_libtorch.py"
+MODULE_PATH = torch_fl_source("accelerator/_vendor_libtorch.py")
 CORE = ("libc10.so", "libtorch_cpu.so")
 
 

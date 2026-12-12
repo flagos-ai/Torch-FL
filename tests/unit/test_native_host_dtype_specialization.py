@@ -5,18 +5,19 @@
 
 import importlib
 import importlib.util
-from pathlib import Path
 import sys
 from types import SimpleNamespace
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
+from native_host_test_utils import torch_fl_source
+
+COMPILER = torch_fl_source("native_host/compiler")
 PACKAGE = "dtype_specialization_compiler"
 spec = importlib.util.spec_from_file_location(
     PACKAGE,
-    ROOT / "torch_fl/native_host/compiler/__init__.py",
-    submodule_search_locations=[str(ROOT / "torch_fl/native_host/compiler")],
+    COMPILER / "__init__.py",
+    submodule_search_locations=[str(COMPILER)],
 )
 module = importlib.util.module_from_spec(spec)
 sys.modules[PACKAGE] = module
