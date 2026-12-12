@@ -403,6 +403,146 @@ def test_cuda_installs_cpu_torch_without_bootstrapping_vendor_torch():
     assert "TORCH_FL_VENDOR_TORCH_LIB" in hook or "FLAGOS_VENDOR_TORCH_LIB" in hook
 
 
+@pytest.mark.parametrize(
+    ("stage", "native_host", "version", "uses_image"),
+    [
+        ("integration", "1", "3.31.10", True),
+        ("integration", "1", "3.18.0", False),
+        ("integration", "0", "3.31.10", False),
+        ("build", "1", "3.31.10", False),
+    ],
+)
+def test_cuda_native_host_setup_reuses_an_adequate_image_cmake(
+    tmp_path, stage, native_host, version, uses_image
+):
+    hook = (ROOT / ".github/scripts/hooks/set_env_nvidia.sh").read_text()
+    helper = re.search(r"^reuse_image_cmake\(\) \{.*?^\}", hook, re.M | re.S).group()
+    image_cmake = tmp_path / "cmake"
+    image_cmake.write_text(f"#!/bin/sh\nprintf 'cmake version {version}\\n'\n")
+    image_cmake.chmod(0o755)
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    result = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            helper + '\nreuse_image_cmake "$IMAGE_CMAKE"',
+        ],
+        env={
+            **os.environ,
+            "CI_STAGE": stage,
+            "FLAGCICD_NATIVE_HOST_DEFAULT": native_host,
+            "IMAGE_CMAKE": str(image_cmake),
+            "REPO_ROOT": str(ROOT),
+            "VENV_ROOT": str(venv),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) == uses_image, result.stderr
+    link = venv / "bin/cmake"
+    assert link.is_symlink() == uses_image
+    if uses_image:
+        assert link.resolve() == image_cmake
+
+
+@pytest.mark.parametrize("direct_available", [True, False])
+@pytest.mark.parametrize(
+    ("stage", "index", "mirror", "expect_mirror"),
+    [
+        ("integration", "", "https://mirror.nju.edu.cn/pypi/web/simple", True),
+        (
+            "integration",
+            "https://pypi.org/simple/",
+            "https://mirror.nju.edu.cn/pypi/web/simple",
+            True,
+        ),
+        (
+            "integration",
+            "https://example.invalid/simple",
+            "https://mirror.nju.edu.cn/pypi/web/simple",
+            False,
+        ),
+        ("integration", "", "", False),
+        ("build", "", "https://mirror.nju.edu.cn/pypi/web/simple", False),
+    ],
+)
+def test_cuda_pypi_mirror_preserves_custom_indexes_and_release_setup(
+    tmp_path, stage, index, mirror, expect_mirror, direct_available
+):
+    hook = (ROOT / ".github/scripts/hooks/set_env_nvidia.sh").read_text()
+    helper = re.search(
+        r"^prepare_nvidia_pypi_mirror\(\) \{.*?^\}", hook, re.M | re.S
+    ).group()
+    env_file = tmp_path / "github.env"
+    result = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            'source "$SETUP_COMMON"\nunset NO_PROXY no_proxy\n'
+            'prefer_direct_route() { if [[ "$DIRECT_AVAILABLE" == 1 ]]; then '
+            "export NO_PROXY=mirror.nju.edu.cn; fi; }\n"
+            + helper
+            + '\nprepare_nvidia_pypi_mirror\nprintf "%s\\n" "$PIP_INDEX_URL"',
+        ],
+        env={
+            **os.environ,
+            "CI_STAGE": stage,
+            "DIRECT_AVAILABLE": "1" if direct_available else "0",
+            "GITHUB_ENV": str(env_file),
+            "PIP_INDEX_URL_DEFAULT": "https://pypi.org/simple",
+            "PIP_INDEX_URL": index,
+            "SETUP_COMMON": str(ROOT / ".github/scripts/lib/set_env_common.sh"),
+            "TORCH_FL_CUDA_PYPI_MIRROR_INDEX_URL": mirror,
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == (mirror if expect_mirror else index)
+    if expect_mirror:
+        expected_no_proxy = "mirror.nju.edu.cn" if direct_available else ""
+        assert f"PIP_INDEX_URL={mirror}\n" in env_file.read_text()
+        assert f"NO_PROXY={expected_no_proxy}\n" in env_file.read_text()
+    else:
+        assert not env_file.exists()
+
+
+@pytest.mark.parametrize(
+    ("termination", "status"), [("exit 2", 2), ("exec sleep 30", 124)]
+)
+def test_cuda_setup_retains_the_log_and_failure_status(tmp_path, termination, status):
+    steps = _steps("integration-tests.yml")
+    setup = next(step for step in steps if step.get("id") == "setup")
+    setup_script = tmp_path / "setup.sh"
+    setup_script.write_text(f"printf 'dependency setup failed\\n' >&2\n{termination}\n")
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", setup["run"].replace("15m", "0.5s")],
+        env={
+            **os.environ,
+            "RUNNER_TEMP": str(tmp_path),
+            "SETUP_PLATFORM": "nvidia",
+            "SETUP_SCRIPT": str(setup_script),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == status
+    assert result.stdout.startswith("dependency setup failed\n")
+    log = tmp_path / "torch-fl-nvidia-setup.log"
+    assert log.read_text() == result.stdout
+    upload = next(
+        step
+        for step in steps
+        if step["name"] == "Retain NVIDIA environment setup failure"
+    )
+    assert upload["with"]["path"] == f"${{{{ runner.temp }}}}/{log.name}"
+
+
 def test_reporting_tools_install_through_the_pypi_fallback():
     """A reporting tool must not fail a lane whose tests can still pass.
 

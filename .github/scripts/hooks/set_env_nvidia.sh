@@ -268,7 +268,56 @@ if [[ ! -x "$VENV_PYTHON" ]]; then
   exit 1
 fi
 
-"$VENV_PYTHON" -m pip install --upgrade pip "setuptools>=64,<77" "setuptools-scm>=8,<10" "wheel==0.46.2" cmake build
+prepare_nvidia_pypi_mirror() {
+  local pinned="$PIP_INDEX_URL_DEFAULT"
+  local index="${PIP_INDEX_URL:-$pinned}"
+  local mirror="${TORCH_FL_CUDA_PYPI_MIRROR_INDEX_URL-https://mirror.nju.edu.cn/pypi/web/simple}"
+  [[ "$CI_STAGE" == integration && -n "$mirror" &&
+     "${index%/}" == "${pinned%/}" ]] || return 0
+  # The A100 runner's PyPI file transfers stalled at 10–17 kB/s. Keep the
+  # configured index when it was explicitly set to a different source.
+  prefer_direct_route "${mirror%/}/sqlalchemy/" "NVIDIA integration PyPI mirror"
+  export PIP_INDEX_URL="$mirror"
+  if [[ -n "${GITHUB_ENV:-}" ]]; then
+    : "${NO_PROXY:=}" "${no_proxy:=}"
+    export_ci_env PIP_INDEX_URL NO_PROXY no_proxy
+  fi
+}
+
+install_nvidia_pypi_dependencies() {
+  if [[ "$CI_STAGE" == integration ]]; then
+    PIP_RETRY_PYTHON="$VENV_PYTHON" PIP_RETRY_MAX_ATTEMPTS=1 PIP_RETRY_TIMEOUT=30 \
+      install_with_pypi_fallback "$@"
+  else
+    PIP_RETRY_PYTHON="$VENV_PYTHON" pip_retry "$@"
+  fi
+}
+
+reuse_image_cmake() {
+  local image_cmake="$1" output version minimum
+  # The default Native Host build calls setup.py directly. PEP 517 wheel
+  # builds still need the Python cmake distribution from pyproject.toml.
+  [[ "$CI_STAGE" == integration && "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" == 1 &&
+     -x "$image_cmake" ]] || return 1
+  output="$("$image_cmake" --version)" || return 1
+  read -r _ _ version _ <<< "$output"
+  minimum="$(awk '$1 == "cmake_minimum_required(VERSION" { print $2; exit }' "$REPO_ROOT/CMakeLists.txt")"
+  [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ && -n "$minimum" ]] || return 1
+  [[ "$(printf '%s\n%s\n' "$minimum" "$version" | sort -V | head -n 1)" == "$minimum" ]] || return 1
+  ln -s "$image_cmake" "$VENV_ROOT/bin/cmake" || return 1
+  printf 'Using NVIDIA image CMake %s from %s\n' "$version" "$image_cmake"
+}
+
+prepare_nvidia_pypi_mirror
+echo "Installing NVIDIA build tools"
+build_tools=(pip "setuptools>=64,<77" "setuptools-scm>=8,<10" "wheel==0.46.2" build)
+if ! reuse_image_cmake /opt/venv/bin/cmake; then
+  build_tools+=(cmake)
+fi
+# Trying each index once leaves time for the pinned fallback when a configured
+# mirror is unreachable. pip still retries individual transfers.
+PIP_RETRY_PYTHON="$VENV_PYTHON" PIP_RETRY_MAX_ATTEMPTS=1 PIP_RETRY_TIMEOUT=30 \
+  install_with_pypi_fallback --upgrade "${build_tools[@]}"
 # Cache the small CPU wheel; the multi-GB vendor install stays out of this cache.
 install_cpu_torch
 
@@ -331,13 +380,13 @@ fi
 
 # Install the published FlagGems wheel after FlagTree. --no-deps keeps the
 # CPU-only torch ABI intact; install its non-torch dependencies explicitly.
-PIP_RETRY_PYTHON="$VENV_PYTHON" pip_retry 'packaging>=26.0' 'PyYAML==6.0.1' 'sqlalchemy==2.0.48' numpy
+install_nvidia_pypi_dependencies 'packaging>=26.0' 'PyYAML==6.0.1' 'sqlalchemy==2.0.48' numpy
 install_flag_gems
 
 if [[ "$CI_STAGE" == "integration" ]]; then
   # The host-program tests use torch.utils.cpp_extension.load, which requires
   # Ninja even though the wheel itself can be built with CMake/Make.
-  PIP_RETRY_PYTHON="$VENV_PYTHON" pip_retry pytest ninja \
+  install_nvidia_pypi_dependencies pytest ninja \
     "transformers==$QWEN3_TRANSFORMERS_VERSION_DEFAULT"
 fi
 

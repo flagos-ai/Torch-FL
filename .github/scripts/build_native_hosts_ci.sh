@@ -15,6 +15,7 @@ if (( $# > 1 )); then
 fi
 
 cd "${GITHUB_WORKSPACE:?}"
+native_host_root="${TORCH_FL_NATIVE_HOST_JOB_DIR:-${RUNNER_TEMP:?}}"
 if [[ "$mode" == --metax-precision ]]; then
   if [[ "${FLAGOS_ACCELERATOR:?}" != metax ]]; then
     echo "--metax-precision requires FLAGOS_ACCELERATOR=metax" >&2
@@ -24,7 +25,7 @@ if [[ "$mode" == --metax-precision ]]; then
   : "${FLAGOS_VENDOR_TORCH_VERSION:?Set the verified MetaX vendor Torch version}"
   evidence="$(mktemp -d "${RUNNER_TEMP:?}/torch-fl-metax-precision-evidence.XXXXXX")"
 else
-  evidence="${RUNNER_TEMP:?}/torch-fl-native-host-evidence"
+  evidence="$native_host_root/torch-fl-native-host-evidence"
   mkdir -p "$evidence"
 fi
 echo "Native host evidence: $evidence"
@@ -32,7 +33,7 @@ preflight="$GITHUB_WORKSPACE/scripts/tools/torch-fl-preflight"
 record_wheel="$GITHUB_WORKSPACE/.github/scripts/record_native_host_wheel.py"
 
 install_for_tests() {
-  local install="$RUNNER_TEMP/torch-fl-native-host-install"
+  local install="$native_host_root/torch-fl-native-host-install"
   python -m pip install --no-deps --upgrade --target "$install" "$evidence"/*.whl
   export PYTHONPATH="$install${PYTHONPATH:+:$PYTHONPATH}"
   python "$preflight" --installed --platform "$FLAGOS_ACCELERATOR" \

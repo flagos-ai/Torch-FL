@@ -331,10 +331,32 @@ jobs:
       # used to pass. See setup_stage in .github/configs/<p>.yml.
       - name: Prepare ${{ needs.configuration.outputs.display_name }} build environment
         id: setup
+        shell: bash
         env:
           CI_STAGE: ${{ needs.configuration.outputs.setup_stage }}
+          SETUP_PLATFORM: ${{ needs.configuration.outputs.setup_platform }}
+          SETUP_SCRIPT: ${{ needs.configuration.outputs.setup_script }}
           TORCH_FL_CPU_TORCH_WHEELHOUSE: ${{ steps.wheelhouse.outputs.path }}
-        run: bash "${{ needs.configuration.outputs.setup_script }}" --platform "${{ needs.configuration.outputs.setup_platform }}"
+        run: |
+          if [[ "$SETUP_PLATFORM" == nvidia ]]; then
+            # Bound provisioning separately so its failure log can upload
+            # before the job deadline.
+            timeout --verbose --kill-after=15s 15m \
+              bash "$SETUP_SCRIPT" --platform "$SETUP_PLATFORM" 2>&1 |
+              tee "$RUNNER_TEMP/torch-fl-nvidia-setup.log"
+          else
+            bash "$SETUP_SCRIPT" --platform "$SETUP_PLATFORM"
+          fi
+
+      - name: Retain NVIDIA environment setup failure
+        if: ${{ !cancelled() && needs.configuration.outputs.platform == 'nvidia' && steps.setup.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: setup-${{ inputs.platform }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/torch-fl-nvidia-setup.log
+          if-no-files-found: warn
 
       - name: Check T-Head runner devices
         if: inputs.platform == 'thead' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
@@ -512,6 +534,15 @@ jobs:
           fi
           printf 'path=%s/%s\nsource=%s\n' "$CACHE_ROOT" "$location" "$source" >> "$GITHUB_OUTPUT"
 
+      - name: Prepare the NVIDIA Native Host wheel directory
+        id: native-host-job-dir
+        if: inputs.platform == 'nvidia' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
+        run: |
+          # This runner can keep RUNNER_TEMP files between jobs. The wheel and
+          # its installation belong to this job, separate from compiler caches.
+          directory="$(mktemp -d "$RUNNER_TEMP/torch-fl-native-host-job.XXXXXX")"
+          printf 'TORCH_FL_NATIVE_HOST_JOB_DIR=%s\n' "$directory" >> "$GITHUB_ENV"
+
       - name: Build wheel
         id: build
         env:
@@ -541,7 +572,7 @@ jobs:
         id: validate
         run: |
           if [[ "$FLAGCICD_NATIVE_HOST_DEFAULT" == 1 ]]; then
-            evidence="$RUNNER_TEMP/torch-fl-native-host-evidence"
+            evidence="${TORCH_FL_NATIVE_HOST_JOB_DIR:-$RUNNER_TEMP}/torch-fl-native-host-evidence"
             python scripts/tools/torch-fl-preflight --wheel "$evidence"/*.whl \
               --platform "$FLAGOS_ACCELERATOR" --check-build-env --check-native-host-backend \
               | tee "$evidence/preflight.log"
@@ -683,6 +714,8 @@ jobs:
           TORCH_FL_MPS_HIGH_WATERMARK_RATIO: ${{ env.TORCH_FL_MPS_HIGH_WATERMARK_RATIO }}
           TORCH_FL_MPS_LOW_WATERMARK_RATIO: ${{ env.TORCH_FL_MPS_LOW_WATERMARK_RATIO }}
         run: |
+          # Existing test groups resolve the installed wheel under RUNNER_TEMP.
+          export RUNNER_TEMP="${TORCH_FL_NATIVE_HOST_JOB_DIR:-$RUNNER_TEMP}"
           export PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts/pytest_reporting${PYTHONPATH:+:$PYTHONPATH}"
           export PYTEST_PLUGINS="flagcicd_report,flagcicd_coverage${PYTEST_PLUGINS:+,$PYTEST_PLUGINS}"
           # Only the MPS hook supplies these. An empty value is invalid, and a
@@ -881,7 +914,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: native-host-${{ inputs.platform }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/torch-fl-native-host-evidence/
+          path: ${{ env.TORCH_FL_NATIVE_HOST_JOB_DIR || runner.temp }}/torch-fl-native-host-evidence/
           if-no-files-found: ${{ steps.integration-tests.outcome == 'success' && 'error' || 'warn' }}
 
       # A fork diagnostic run still retains reports, without giving its tested
