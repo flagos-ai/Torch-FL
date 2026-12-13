@@ -42,7 +42,9 @@ def to_cuda_dlpack(tensor: torch.Tensor):
     events to order work on a different stream. Keep the consumer's tensor live
     until its asynchronous work has completed and avoid resizing the shared storage.
     """
-    if not hasattr(_C, "_is_current_cuda_stream_capturing"):
+    if detect_platform() != "cuda" or not hasattr(
+        _C, "_is_current_cuda_stream_capturing"
+    ):
         raise NotImplementedError("CUDA DLPack export requires NVIDIA Native Host")
     if not isinstance(tensor, torch.Tensor) or tensor.device.type != "flagos":
         raise TypeError("CUDA DLPack export expects a FlagOS tensor")

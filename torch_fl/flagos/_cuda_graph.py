@@ -12,16 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CUDA Graph capture through the NVIDIA Native Host runtime."""
+"""CUDA-compatible Graph capture through the Native Host runtime."""
 
 from .. import _C
 
 
 def is_current_stream_capturing() -> bool:
-    """Return whether the current NVIDIA Native Host stream is in CUDA capture."""
+    """Return whether the current Native Host stream is in CUDA capture."""
     query = getattr(_C, "_is_current_cuda_stream_capturing", None)
     if query is None:
-        raise NotImplementedError("CUDA capture status requires NVIDIA Native Host")
+        raise NotImplementedError(
+            "CUDA capture status requires NVIDIA or T-Head Native Host"
+        )
     return query()
 
 
@@ -36,7 +38,9 @@ class CUDAGraph:
 
     def __init__(self):
         if not hasattr(_C, "_capture_cuda_graph"):
-            raise NotImplementedError("CUDA Graphs require NVIDIA Native Host")
+            raise NotImplementedError(
+                "CUDA Graphs require NVIDIA or T-Head Native Host"
+            )
         self._executable = None
 
     def capture(self, operation):

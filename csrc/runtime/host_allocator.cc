@@ -10,7 +10,7 @@
 
 #if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
 #include <cuda_runtime_api.h>
-#include <native_host/backends/nvidia/cuda_graph.h>
+#include <native_host/cuda_graph.h>
 #elif defined(USE_ASCEND)
 #include <acl/acl_rt.h>
 #include <c10/core/DeviceGuard.h>

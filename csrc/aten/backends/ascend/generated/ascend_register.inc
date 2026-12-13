@@ -281,6 +281,7 @@
   m.impl("masked_fill.Tensor", WrapperMaskedFillTensor);
   m.impl("masked_fill_.Scalar", WrapperMaskedFillInplaceScalar);
   m.impl("masked_fill_.Tensor", WrapperMaskedFillInplaceTensor);
+  m.impl("masked_scatter_", WrapperMaskedScatterInplace);
   m.impl("masked_select", WrapperMaskedSelect);
   m.impl("max", WrapperMax);
   m.impl("max.dim", WrapperMaxDim);
@@ -334,6 +335,7 @@
   m.impl("pow.Tensor_Scalar", WrapperPowTensorScalar);
   m.impl("pow.Tensor_Tensor", WrapperPowTensorTensor);
   m.impl("prod", WrapperProd);
+  m.impl("prod.int_out", WrapperProdIntOut);
   m.impl("rand", WrapperRand);
   m.impl("rand.generator", WrapperRandGenerator);
   m.impl("rand.names_out", WrapperRandNamesOut);
@@ -368,6 +370,7 @@
   m.impl("relu_", WrapperReluInplace);
   m.impl("remainder.Scalar", WrapperRemainderScalar);
   m.impl("remainder.Tensor", WrapperRemainderTensor);
+  m.impl("repeat_interleave.Tensor", WrapperRepeatInterleaveTensor);
   m.impl("round", WrapperRound);
   m.impl("round_", WrapperRoundInplace);
   m.impl("round_.decimals", WrapperRoundInplaceDecimals);

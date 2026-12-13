@@ -8,8 +8,8 @@
 
 #include "generator.h"
 
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
-#include <native_host/backends/nvidia/cuda_graph.h>
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#include <native_host/cuda_graph.h>
 #endif
 
 #include <mutex>
@@ -46,7 +46,7 @@ const at::Generator& GetDefaultGenerator(c10::DeviceIndex device_index) {
 uint64_t ReserveSeed(
     const std::optional<at::Generator>& generator,
     c10::DeviceIndex device_index) {
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
   check_cuda_graph_rng();
 #elif defined(USE_ASCEND)
   check_ascend_graph_rng();

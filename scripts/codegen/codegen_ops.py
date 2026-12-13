@@ -942,6 +942,28 @@ def discover_flaggems_ops(codegen_ops, funcs):
         # Respect version-condition (item[2]) if present.
         if len(item) > 2 and callable(item[2]) and not item[2]():
             continue
+        if op == "gather":
+            # Published gather inserts optional out before sparse_grad. Forward
+            # sparse_grad by name rather than into the out tensor slot.
+            import inspect
+
+            try:
+                parameters = list(inspect.signature(fn).parameters.values())
+            except (TypeError, ValueError):
+                parameters = []
+            if (
+                [p.name for p in parameters]
+                == ["inp", "dim", "index", "out", "sparse_grad"]
+                and parameters[3].default is None
+                and parameters[4].default is False
+                and parameters[4].kind is not inspect.Parameter.POSITIONAL_ONLY
+            ):
+                result[op] = (
+                    _normalize_flaggems_qualname(fn),
+                    "functional_pure",
+                    [("bool", "sparse_grad")],
+                )
+                continue
         npos = _flaggems_gems_npos(fn)
         if npos is None:
             # gems wrapper is (*args, **kwargs): arity uninspectable. Accept only
@@ -1326,6 +1348,12 @@ def gen_flaggems_python_kernel(
         return expression
 
     def finish(body, prelude=""):
+        if op == "any.dims":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  return TheadAnyDims(self, dim, keepdim);\n"
+                "#endif\n"
+            )
         if op == "argmin":
             prelude += (
                 '  TORCH_CHECK(!self.is_complex(), "argmin(): does not support complex input");\n'
@@ -1979,6 +2007,72 @@ def gen_flaggems_python_kernel(
     # Normalize layouts before either the typed or boxed FlagGems call.
     native_names = passed_names[:]
     layout_prelude, layout_names = _dot_contract_prelude(op, args)
+    if op == "gather":
+        layout_prelude += (
+            "#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            "  dim = at::maybe_wrap_dim(dim, self.dim());\n"
+            "  if (index.numel() == 0) return at::empty(index.sizes(), self.options());\n"
+            '  TORCH_CHECK(index.device() == self.device(), "gather(): index device must match input");\n'
+            '  at::native::scatter_gather_dtype_check("gather", self, index);\n'
+            "  at::native::gather_shape_check(self, dim, index);\n"
+            "  const auto source = self.dim() == 0 ? self.unsqueeze(0) : self;\n"
+            "  const auto dense = index.contiguous().to(at::kLong);\n"
+            "  const auto positions = dense.dim() == 0 ? dense.unsqueeze(0) : dense;\n"
+            "  // Reduce the logical indices with unit stride, including expanded inputs.\n"
+            "  const auto extrema = at::aminmax(positions);\n"
+            "  TORCH_CHECK_INDEX(std::get<0>(extrema).item<int64_t>() >= 0 &&\n"
+            "                   std::get<1>(extrema).item<int64_t>() < source.size(dim),\n"
+            '                   "gather(): index out of bounds");\n'
+            "  if (source.dim() > 8) {\n"
+            "    // Pack logical coordinates into a rank-one gather on the device.\n"
+            "    const auto packed = source.contiguous();\n"
+            "    auto offsets = positions * packed.stride(dim);\n"
+            "    for (int64_t axis = 0; axis < positions.dim(); ++axis) {\n"
+            "      if (axis == dim || positions.size(axis) == 1) continue;\n"
+            "      std::vector<int64_t> shape(positions.dim(), 1);\n"
+            "      shape[axis] = positions.size(axis);\n"
+            "      const auto coordinates = at::arange(shape[axis], positions.options());\n"
+            "      offsets = offsets + coordinates.view(shape) * packed.stride(axis);\n"
+            "    }\n"
+            "    return GatherKernelPython(packed.view({-1}), 0, offsets.reshape({-1}), sparse_grad)\n"
+            "        .reshape(index.sizes());\n"
+            "  }\n"
+            "#else\n"
+            "  const auto& source = self;\n"
+            "  const auto& positions = index;\n"
+            "#endif\n"
+        )
+        layout_names.update(self="source", index="positions")
+    if op == "index_select":
+        layout_prelude += (
+            "#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            "  dim = at::maybe_wrap_dim(dim, self.dim());\n"
+            '  TORCH_CHECK_INDEX(index.dim() <= 1, "index_select(): index must be a vector");\n'
+            "  TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,\n"
+            '              "index_select(): index must be int32 or int64");\n'
+            '  TORCH_CHECK(index.device() == self.device(), "index_select(): index device must match input");\n'
+            "  TORCH_CHECK_INDEX(self.dim() != 0 || index.numel() == 1,\n"
+            '                    "index_select(): index to scalar can have only 1 value");\n'
+            "  const auto positions = index.contiguous();\n"
+            "  if (index.numel() != 0) {\n"
+            "    const auto extent = self.dim() == 0 ? 1 : self.size(dim);\n"
+            "    const auto [lower, upper] = at::aminmax(positions);\n"
+            "    TORCH_CHECK_INDEX(lower.item<int64_t>() >= 0 && upper.item<int64_t>() < extent,\n"
+            '                      "index_select(): index out of bounds");\n'
+            "  }\n"
+            "  if (self.dim() == 0) return self.clone();\n"
+            "  if (self.numel() == 0 || index.numel() == 0) {\n"
+            "    auto shape = self.sizes().vec();\n"
+            "    shape[dim] = index.numel();\n"
+            "    return at::empty(shape, self.options());\n"
+            "  }\n"
+            "  const auto& source = self;\n"
+            "#else\n"
+            "  const auto& source = self;\n"
+            "  const auto& positions = index;\n"
+            "#endif\n"
+        )
+        layout_names.update(self="source", index="positions")
     if op == "native_layer_norm_backward":
         layout_prelude += (
             "  auto input_rows = input;\n"
@@ -2242,9 +2336,41 @@ def gen_flaggems_python_kernel(
             "  return result;",
         )
 
+    if op == "gather":
+        body = body.replace(
+            "  return result;",
+            "#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            "  return result.reshape(index.sizes());\n"
+            "#else\n  return result;\n#endif",
+        )
     # Ordered: the host escape returns before the padding runs, because a dtype
     # this route cannot serve at all should not pay for a pad it will not use.
     host_lines = _host_matmul_prelude(op, args, ret_type)
+    if op in ("mm.out", "bmm.out"):
+        functional = op.split(".")[0]
+        rank = 2 if functional == "mm" else 3
+        return finish(
+            "#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            f'  TORCH_CHECK(self.dim() == {rank} && mat2.dim() == {rank}, "{functional}(): expected rank-{rank} inputs");\n'
+            f'  TORCH_CHECK(self.size(-1) == mat2.size(-2), "{functional}(): incompatible matrix sizes");\n'
+            + (
+                '  TORCH_CHECK(self.size(0) == mat2.size(0), "bmm(): incompatible batch sizes");\n'
+                if rank == 3
+                else ""
+            )
+            + f'  TORCH_CHECK(self.scalar_type() == mat2.scalar_type(), "{functional}(): inputs must have the same dtype");\n'
+            f'  TORCH_CHECK(self.scalar_type() == out.scalar_type(), "{functional}(): out must have the input dtype");\n'
+            f'  TORCH_CHECK(self.device() == mat2.device() && self.device() == out.device(), "{functional}(): inputs and out must share a device");\n'
+            "  at::assert_no_internal_overlap(out);\n"
+            "  at::assert_no_partial_overlap(out, self);\n"
+            "  at::assert_no_partial_overlap(out, mat2);\n"
+            "  // Reuse the functional route, including the T-Head SDK BF16 policy.\n"
+            f"  const auto result = {functional}_dispatcher(self, mat2);\n"
+            "  at::native::resize_output(out, result.sizes());\n"
+            "  out.copy_(result);\n"
+            "  return out;\n"
+            f"#else\n{host_lines}{layout_prelude}{body}\n#endif"
+        )
     return finish(
         body,
         host_lines + layout_prelude,
@@ -2276,6 +2402,11 @@ HYGON_NATIVE_OUT_ADAPTERS = {
     "maximum.out": "maximum",
     "minimum.out": "minimum",
 }
+THEAD_NATIVE_OUT_ADAPTERS = {
+    "gather.out": "gather",
+    "index_select.out": "index_select",
+}
+
 # The pinned Hygon wheel exposes the sampling kernel beneath this factory.
 FLAGGEMS_FACTORY_ADAPTERS = {"randn.generator"}
 
@@ -2549,10 +2680,11 @@ def gen_flaggems_out_adapters(funcs):
             return unified_sig(func)
 
     nvidia_native = "defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)"
+    thead_native = "defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)"
     lines = [
         _OUT_ADAPTER_MARKER,
         "#if defined(FLAGOS_FLAGGEMS_PYTHON) && "
-        f"(defined(USE_DCU) || defined(USE_ILUVATAR) || ({nvidia_native}))",
+        f"(defined(USE_DCU) || defined(USE_ILUVATAR) || ({nvidia_native}) || ({thead_native}))",
         "#include <ATen/MemoryOverlap.h>",
         "#include <ATen/native/CPUFallback.h>",
         "#include <ATen/native/Resize.h>",
@@ -2570,6 +2702,7 @@ def gen_flaggems_out_adapters(funcs):
             (FLAGGEMS_OUT_ADAPTERS, None),
             (HYGON_NATIVE_OUT_ADAPTERS, "hygon"),
             (NVIDIA_NATIVE_OUT_ADAPTERS, "nvidia"),
+            (THEAD_NATIVE_OUT_ADAPTERS, "thead"),
         )
         for op, functional in catalog.items()
     )
@@ -2612,6 +2745,8 @@ def gen_flaggems_out_adapters(funcs):
             ]
         elif vendor == "nvidia":
             lines.append(f"#if {nvidia_native}")
+        elif vendor == "thead":
+            lines.append(f"#if {thead_native}")
         elif op == "add.out":
             lines.append("#if defined(USE_DCU) || defined(USE_ILUVATAR)")
         else:
@@ -2639,7 +2774,18 @@ def gen_flaggems_out_adapters(funcs):
                     f"  for (const auto& input : {name}) at::assert_no_overlap({out_name}, input);"
                 )
             elif "Tensor" in kind:
-                lines.append(f"  at::assert_no_partial_overlap({out_name}, {name});")
+                check = (
+                    "assert_no_overlap"
+                    if op == "index_select.out"
+                    or (op == "gather.out" and name == "self")
+                    else "assert_no_partial_overlap"
+                )
+                lines.append(f"  at::{check}({out_name}, {name});")
+        if op in THEAD_NATIVE_OUT_ADAPTERS:
+            lines += [
+                f'  TORCH_CHECK(self.scalar_type() == {out_name}.scalar_type(), "{functional}(): out must have the input dtype");',
+                f'  TORCH_CHECK(self.device() == {out_name}.device(), "{functional}(): out must be on the input device");',
+            ]
         if op == "mean.out":
             lines.append(
                 f'  TORCH_CHECK(!dtype.has_value() || *dtype == {out_name}.scalar_type(), "mean(): dtype must match the output tensor");'
@@ -2907,6 +3053,15 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             refreshed = refreshed.replace(
                 '#include "ops.h"', '#include "ops.h"\n' + header, 1
             )
+    thead_logical_include = (
+        "#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)\n"
+        '#include "../backends/flagos/thead_logical_reductions.h"\n'
+        "#endif"
+    )
+    if thead_logical_include not in refreshed:
+        refreshed = refreshed.replace(
+            '#include "ops.h"', '#include "ops.h"\n' + thead_logical_include, 1
+        )
     old_nvidia_sdk_include = (
         "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
         '#include "native_host/backends/nvidia/linalg.h"\n'
@@ -2943,11 +3098,20 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         "#include <c10/core/DefaultDtype.h>\n"
         "#endif"
     )
-    if hygon_out_include not in refreshed:
-        refreshed = refreshed.replace(include, include + "\n" + hygon_out_include, 1)
+    native_out_include = hygon_out_include.replace(
+        "defined(USE_DCU)", "(defined(USE_DCU) || defined(FLAGOS_ACCEL_PPU))"
+    )
+    if native_out_include not in refreshed:
+        if hygon_out_include in refreshed:
+            refreshed = refreshed.replace(hygon_out_include, native_out_include, 1)
+        else:
+            refreshed = refreshed.replace(
+                include, include + "\n" + native_out_include, 1
+            )
     for header in (
         "#include <ATen/ExpandUtils.h>",
         "#include <ATen/native/CPUFallback.h>",
+        "#include <ATen/native/ScatterGatherChecks.h>",
         "#include <ATen/native/ReduceOpsUtils.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
         '#include "../fallback.h"',
@@ -2967,6 +3131,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             )
     for op, category, keywords in (
         ("add.Tensor", "functional_pure", {"alpha"}),
+        ("any.dims", "functional_pure", set()),
         ("div.Tensor", "functional_pure", set()),
         ("div.out", "out_variant_gemsout", set()),
         ("addmm", "functional_pure", {"beta", "alpha"}),
@@ -3023,6 +3188,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             "flag_gems."
             + {
                 "add.Tensor": "add",
+                "any.dims": "any_dims",
                 "div.Tensor": "true_divide",
                 "div.out": "true_divide_out",
                 "addmm": "addmm",

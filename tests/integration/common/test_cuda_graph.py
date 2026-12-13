@@ -22,15 +22,21 @@ from torch_fl._platform import build_info, detect_platform
 
 @pytest.fixture
 def graph_device():
-    if detect_platform() == "cuda" and build_info().native_hosts:
+    if detect_platform() in {"cuda", "ppu"} and build_info().native_hosts:
         return torch.device("flagos", torch.flagos.current_device())
-    with pytest.raises(NotImplementedError, match="NVIDIA Native Host"):
+    with pytest.raises(NotImplementedError, match="NVIDIA or T-Head Native Host"):
         torch.flagos.CUDAGraph()
     return None
 
 
+@pytest.fixture
+def nvidia_graph_device(graph_device):
+    return graph_device if detect_platform() == "cuda" else None
+
+
 @pytest.mark.anyplatform
-def test_cuda_graph_benchmarks_actual_replays(graph_device):
+def test_cuda_graph_benchmarks_actual_replays(nvidia_graph_device):
+    graph_device = nvidia_graph_device
     if graph_device is None or torch.version.cuda is not None:
         return
     from triton.testing import do_bench_cudagraph
@@ -64,7 +70,8 @@ def test_cuda_graph_benchmarks_actual_replays(graph_device):
 
 
 @pytest.mark.anyplatform
-def test_cuda_graph_replay_and_allocator_lifetime(graph_device):
+def test_cuda_graph_replay_and_allocator_lifetime(nvidia_graph_device):
+    graph_device = nvidia_graph_device
     if graph_device is None:
         return
     expected = torch.arange(257, dtype=torch.float32)
@@ -103,7 +110,8 @@ def test_cuda_graph_replay_and_allocator_lifetime(graph_device):
 
 
 @pytest.mark.anyplatform
-def test_cuda_graph_aborts_and_can_capture_again(graph_device):
+def test_cuda_graph_aborts_and_can_capture_again(nvidia_graph_device):
+    graph_device = nvidia_graph_device
     if graph_device is None:
         return
     expected = torch.arange(64, dtype=torch.float32)
@@ -111,7 +119,12 @@ def test_cuda_graph_aborts_and_can_capture_again(graph_device):
     graph = torch.flagos.CUDAGraph()
     with capture_stream:
         inputs = expected.to(graph_device)
+
+        def inference():
+            return torch.nn.functional.dropout(inputs, p=0.5, training=False) + 2
+
         inputs + 1
+        inference()
         capture_stream.synchronize()
         torch.flagos.empty_cache()
         reserved = torch.flagos.memory_reserved()
@@ -136,16 +149,15 @@ def test_cuda_graph_aborts_and_can_capture_again(graph_device):
             with pytest.raises(RuntimeError, match="CPU fallback.*CUDA Graph capture"):
                 graph.capture(lambda: torch.ops.cuda_graph_regression.cpu_only(inputs))
 
-        output = graph.capture(
-            lambda: torch.nn.functional.dropout(inputs, p=0.5, training=False) + 2
-        )
+        output = graph.capture(inference)
         graph.replay()
     graph.reset()
     torch.testing.assert_close(output.cpu(), expected + 2)
 
 
 @pytest.mark.anyplatform
-def test_cuda_graph_captures_joined_stream_allocations(graph_device):
+def test_cuda_graph_captures_joined_stream_allocations(nvidia_graph_device):
+    graph_device = nvidia_graph_device
     if graph_device is None:
         return
     expected = torch.arange(33, dtype=torch.float32)
@@ -157,9 +169,6 @@ def test_cuda_graph_captures_joined_stream_allocations(graph_device):
 
     with primary:
         inputs = expected.to(graph_device)
-        inputs + 1
-        inputs * 2
-        primary.synchronize()
 
         def work():
             first = inputs + 1
@@ -171,6 +180,8 @@ def test_cuda_graph_captures_joined_stream_allocations(graph_device):
             primary.wait_event(join)
             return second + 3
 
+        work()
+        primary.synchronize()
         output = graph.capture(work)
     torch.flagos.empty_cache()
     with secondary:
@@ -186,12 +197,22 @@ def test_cuda_graph_copy_keeps_buffers_from_another_stream(graph_device):
     expected = torch.arange(257, dtype=torch.float32)
     buffers = [expected.to(graph_device)]
     buffers.append(torch.empty_like(buffers[0]))
+    updated = (expected + 5).to(graph_device)
     capture_stream = torch.Stream(device=graph_device)
     capture_stream.wait_stream(torch.accelerator.current_stream(graph_device))
     graph = torch.flagos.CUDAGraph()
     storage_refs = [tensor.untyped_storage()._weak_ref() for tensor in buffers]
 
-    def work():
+    def work(capturing=False):
+        from torch_fl.native_host import _model_runtime
+
+        stream = _model_runtime().current_stream(graph_device.index)
+        assert (
+            torch.ops.flagos_source_native._has_active_cuda_graph_pool(
+                graph_device.index, stream
+            )
+            == capturing
+        )
         source, staging = buffers
         staging.copy_(source)
         return staging.clone()
@@ -200,8 +221,8 @@ def test_cuda_graph_copy_keeps_buffers_from_another_stream(graph_device):
         with capture_stream:
             work()
             capture_stream.synchronize()
-            output = graph.capture(work)
-            buffers[0].add_(5)
+            output = graph.capture(lambda: work(capturing=True))
+            buffers[0].copy_(updated)
         buffers.clear()
         torch.flagos.empty_cache()
         assert all(not torch.UntypedStorage._expired(ref) for ref in storage_refs)

@@ -39,8 +39,8 @@
 #include <ATen/detail/PrivateUse1HooksInterface.h>
 #include "runtime/host_allocator.h"
 #endif
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
-#include "native_host/backends/nvidia/cuda_graph.h"
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#include "native_host/cuda_graph.h"
 #elif defined(USE_ASCEND)
 #include <acl/acl_rt.h>
 #endif
@@ -389,7 +389,7 @@ bool TryAsyncContiguousCopy(
   if (impl.getDevice() != src.device()) guard.reset_device(src.device());
   auto stream = ::GetCurrentStreamForDevice(src.device().index());
   if (!stream) return false;
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
   const bool captured =
       allocator->retain_copy_during_capture(src.device().index(), stream, src.storage(), dst.storage());
 #endif
@@ -397,7 +397,7 @@ bool TryAsyncContiguousCopy(
       ::MemcpyAsync(dst.data_ptr(), src.data_ptr(), nbytes, MemcpyDeviceToDevice,
                     stream) == Success,
       "flagos: asynchronous device-to-device copy failed");
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
   if (captured) return true;
 #endif
   try {

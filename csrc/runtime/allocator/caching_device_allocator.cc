@@ -41,8 +41,8 @@
 #include "backends/cambricon_memory.h"
 #endif
 
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
-#include <native_host/backends/nvidia/cuda_graph.h>
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#include <native_host/cuda_graph.h>
 #endif
 #if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
 #include <runtime/host_allocator.h>
@@ -307,7 +307,7 @@ Block* CachingDeviceAllocator::alloc_block(
   BlockPool* selected =
       (alloc_size <= kSmallSize) ? &state.small_blocks : &state.large_blocks;
 
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
   if (state.captures_underway != 0) {
     if (const auto capture = cuda_stream_capture_id(stream)) {
       const auto graph = state.graph_pools.find(*capture);
@@ -331,7 +331,7 @@ Block* CachingDeviceAllocator::alloc_block(
     // No suitable cached block found, allocate from device.
     // First attempt:
     if (!alloc_from_device(alloc_size, stream, device, state, pool, &block)) {
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
       // Device frees during capture may invalidate the capturing stream.
       if (state.captures_underway != 0) {
         return nullptr;
@@ -450,7 +450,7 @@ bool CachingDeviceAllocator::alloc_from_device(
   backend_->set_device(device);
 
   void* ptr = nullptr;
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
   const bool graph_pool = &pool != &state.small_blocks && &pool != &state.large_blocks;
   const Error_t err = graph_pool ? cuda_graph_device_malloc(&ptr, alloc_size)
                                  : backend_->device_malloc(&ptr, alloc_size);
@@ -638,7 +638,18 @@ void CachingDeviceAllocator::end_graph_pool(int device, uint64_t capture_id) {
   active_captures_.fetch_sub(1, std::memory_order_release);
 }
 
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+bool CachingDeviceAllocator::has_active_graph_pool(int device, Stream_t stream) {
+  if (active_captures_.load(std::memory_order_acquire) == 0) return false;
+  auto& state = get_device_state(device);
+  std::lock_guard<std::recursive_mutex> lock(state.mutex);
+  if (state.captures_underway == 0) return false;
+  const auto capture = cuda_stream_capture_id(stream);
+  if (!capture) return false;
+  const auto graph = state.graph_pools.find(*capture);
+  return graph != state.graph_pools.end() && graph->second->capturing;
+}
+
 bool CachingDeviceAllocator::retain_copy_during_capture(
     int device, Stream_t stream, const c10::Storage& src, const c10::Storage& dst) {
   if (active_captures_.load(std::memory_order_acquire) == 0) return false;
@@ -718,7 +729,7 @@ void CachingDeviceAllocator::empty_cache() {
   for (auto& state_ptr : device_states_) {
     if (state_ptr) {
       std::lock_guard<std::recursive_mutex> dev_lock(state_ptr->mutex);
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
       if (state_ptr->captures_underway != 0) {
         continue;
       }
@@ -833,7 +844,7 @@ void CachingDeviceAllocator::record_stream(
   }
 #endif
 
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
   if (state.captures_underway != 0) {
     TORCH_CHECK(!cuda_stream_capture_id(stream),
                 "record_stream on a capturing stream cannot extend a tensor's lifetime");

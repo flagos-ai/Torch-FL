@@ -106,6 +106,26 @@ def test_non_contiguous_source_round_trip():
     torch.testing.assert_close(device.cpu(), transposed_cpu)
 
 
+@pytest.mark.anyplatform
+def test_pitched_copy_between_token_banks():
+    host_src = torch.arange(8 * 96).reshape(8, 96).bfloat16()
+    expected = torch.full((8, 128), -1, dtype=host_src.dtype)
+    expected[:, 32:64].copy_(host_src[:, 16:48])
+    source = host_src.to(DEVICE)
+    target = torch.full_like(expected, -1, device=DEVICE)
+    side = torch.Stream(device=target.device)
+    side.wait_stream(torch.accelerator.current_stream(target.device))
+
+    with side:
+        exported = torch.empty((8, 32), device=source.device, dtype=source.dtype)
+        exported.copy_(source[:, 16:48])
+        target[:, 32:64].copy_(exported)
+        del exported, source
+    side.synchronize()
+
+    torch.testing.assert_close(target.cpu(), expected, rtol=0, atol=0)
+
+
 @pytest.fixture(params=("ordinary", "native"))
 def run_on_wheel(request, pytestconfig):
     if request.param == "native":

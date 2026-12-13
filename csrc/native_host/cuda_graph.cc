@@ -16,6 +16,7 @@
 
 #include <c10/core/DeviceGuard.h>
 #include <c10/util/Exception.h>
+#include <torch/library.h>
 #include <cuda_runtime_api.h>
 #include <type_traits>
 
@@ -94,6 +95,9 @@ void check_cuda_graph_rng() {
 struct NativeCudaGraph::State {
   int device{-1};
   cudaStream_t capture_stream{nullptr};
+#if defined(FLAGOS_ACCEL_PPU)
+  cudaStream_t last_replay_stream{nullptr};
+#endif
   cudaGraphExec_t executable{nullptr};
   cudaEvent_t completion{nullptr};
   std::optional<uint64_t> pool;
@@ -169,7 +173,8 @@ NativeCudaGraph::NativeCudaGraph() : state_(std::make_unique<State>()) {
               "CUDA Graph capture requires the Torch-FL caching allocator");
   TORCH_CHECK(::GetDevice(&state.device) == Success, "Failed to query the FlagOS device");
   state.capture_stream = current_cuda_stream(state.device);
-  TORCH_CHECK(state.capture_stream != cudaStreamLegacy,
+  TORCH_CHECK(state.capture_stream !=
+                  reinterpret_cast<cudaStream_t>(::GetDefaultStreamForDevice(state.device)),
               "CUDA Graph capture requires a non-default FlagOS stream");
   check_cuda(cudaStreamBeginCapture(state.capture_stream, cudaStreamCaptureModeThreadLocal),
              "Failed to begin CUDA Graph capture");
@@ -207,15 +212,24 @@ void NativeCudaGraph::replay() {
   const auto stream = current_cuda_stream(state.device);
   TORCH_CHECK(!cuda_stream_capture_id(reinterpret_cast<Stream_t>(stream)),
               "CUDA Graph replay requires a stream outside capture");
+#if defined(FLAGOS_ACCEL_PPU)
+  // Keep one ordered replay chain when the caller changes SDK streams.
+  if (state.launched && stream != state.last_replay_stream) {
+    check_cuda(cudaStreamWaitEvent(stream, state.completion, 0),
+               "Failed to order CUDA Graph replays across streams");
+  }
+#endif
   check_cuda(cudaGraphLaunch(state.executable, stream), "Failed to launch CUDA Graph");
-  // CUDA orders successive launches of the same executable even on different
-  // streams. Waiting for the latest recording therefore covers all launches.
+  // A wait for the latest recording also covers earlier replays.
   const auto recorded = cudaEventRecord(state.completion, stream);
   if (recorded != cudaSuccess) {
     state.untracked_launch = cudaStreamSynchronize(stream) != cudaSuccess;
     check_cuda(recorded, "Failed to record CUDA Graph replay completion");
   }
   state.launched = true;
+#if defined(FLAGOS_ACCEL_PPU)
+  state.last_replay_stream = stream;
+#endif
 }
 
 void NativeCudaGraph::reset() {
@@ -226,3 +240,12 @@ void NativeCudaGraph::reset() {
 }
 
 }  // namespace c10::flagos
+
+TORCH_LIBRARY_FRAGMENT(flagos_source_native, m) {
+  m.def("_has_active_cuda_graph_pool(int device, int stream) -> bool",
+        [](int64_t device, int64_t raw_stream) {
+          auto stream = reinterpret_cast<Stream_t>(static_cast<uintptr_t>(raw_stream));
+          return c10::flagos::GetCachingAllocator()->has_active_graph_pool(
+              static_cast<int>(device), stream);
+        });
+}

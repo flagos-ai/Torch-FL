@@ -344,6 +344,7 @@ def test_native_index_add_uses_the_staged_overloads(monkeypatch):
     hosts = loader.Hosts.__new__(loader.Hosts)
     hosts.objects = {}
     hosts.padding_ranks = hosts.index_copy_ranks = {}
+    hosts.gather_ranks = {}
     hosts.index_add_ranks = {"2": "rank_two"}
     hosts.originals = {IndexAddFunction.__module__: provider}
     hosts.modules = {IndexAddFunction.__module__: compiled, "rank_two": rank_two}
@@ -355,6 +356,36 @@ def test_native_index_add_uses_the_staged_overloads(monkeypatch):
     assert isinstance(resolved, CompiledIndexAdd)
     assert resolved.pid == original.pid
     assert resolved.overloads == {"2": rank_two._index_add_wrapper}
+
+
+@pytest.mark.parametrize("family", ["scatter", "scatter_add"])
+def test_native_scatter_binds_the_staged_rank(monkeypatch, family):
+    _mock_flaggems_runtime(monkeypatch, type("Kernel", (), {}))
+
+    module = f"flag_gems.ops.{family}"
+    source = type("ScatterFunction", (), {"__module__": module})
+    compiled = type("CompiledScatter", (), {})
+    wrapper = object()
+    hosts = loader.Hosts.__new__(loader.Hosts)
+    hosts.objects = {}
+    hosts.gather_ranks = {}
+    hosts.padding_ranks = {}
+    hosts.index_copy_ranks = {}
+    hosts.index_add_ranks = {}
+    hosts.scatter_ranks = {}
+    hosts.scatter_add_ranks = {}
+    setattr(hosts, f"{family}_ranks", {"3": "rank_three"})
+    hosts.originals = {module: SimpleNamespace(ScatterFunction=source)}
+    hosts.modules = {
+        module: SimpleNamespace(ScatterFunction=compiled),
+        "rank_three": SimpleNamespace(**{f"_{family}_wrapper": wrapper}),
+    }
+    original = source()
+    original.overloads = {}
+
+    resolved = hosts.resolve(original)
+    assert isinstance(resolved, compiled)
+    assert resolved.overloads == {"3": wrapper}
 
 
 @pytest.mark.parametrize("method", ["_make_launchers", "_coordinate_descent_tuning"])
