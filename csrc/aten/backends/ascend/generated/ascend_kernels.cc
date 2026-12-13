@@ -3626,6 +3626,56 @@ at::Tensor CumsumKernelAscend(const at::Tensor& self, int64_t dim, ::std::option
 
 REGISTER_IMPL_TO_DISPATCHER(CumsumFn, cumsum_dispatcher, Backend::kAscend, CumsumKernelAscend)
 
+at::Tensor RepeatInterleaveTensorKernelAscend(const at::Tensor& repeats, std::optional<int64_t> output_size) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(repeats));
+  namespace ascend = at::native::flagos::ascend;
+  TORCH_CHECK(repeats.dim() == 1, "repeat_interleave only accepts a 1D vector as repeats");
+  const auto size = repeats.numel();
+  if (!size) return at::empty({0}, repeats.options());
+  const auto dtype = repeats.scalar_type();
+  TORCH_CHECK(dtype == at::kInt || dtype == at::kLong,
+              "repeat_interleave expects int32 or int64 repeats");
+  if (!ascend::IsAtlasA2A3OrAscend950()) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::repeat_interleave_Tensor>::call(
+        repeats, output_size);
+  }
+
+  int64_t length;
+  if (size == 1) {
+    length = repeats.item<int64_t>();
+    TORCH_CHECK(length >= 0, "repeat_interleave: repeats can not be negative");
+  } else {
+    // ACLNN requires valid counts and a correctly sized output. Check that
+    // prefix sums never decrease, which detects negative counts and overflow.
+    // Read only scalar metadata from the device in one transfer.
+    const auto prefix = at::cumsum(repeats, 0, at::kLong);
+    const auto decreasing = at::lt(prefix.slice(0, 1), prefix.slice(0, 0, size - 1));
+    const auto decreases = at::sum(decreasing, at::IntArrayRef{0}, false, at::kLong);
+    const auto metadata = at::stack({prefix.select(0, 0), prefix.select(0, -1), decreases}).cpu();
+    const auto* values = metadata.const_data_ptr<int64_t>();
+    TORCH_CHECK(values[0] >= 0 && values[2] == 0,
+                "repeat_interleave: repeats can not be negative or overflow int64");
+    length = values[1];
+  }
+  TORCH_CHECK(!output_size || *output_size == length, "allocated size does not match required size");
+  if (!length) return at::empty({0}, repeats.options());
+  if (size == 1) return at::zeros({length}, repeats.options());
+
+  const auto indices = arange_dispatcher.DispatchBackend(
+      Backend::kAscend, at::Scalar(size), dtype, repeats.layout(), repeats.device(), false);
+  auto out = at::empty({length}, repeats.options());
+  ascend::AclTensorWrapper acl_indices(indices), acl_repeats(repeats), acl_out(out);
+  EXEC_ASCEND_CMD_SIG(aclnnRepeatInterleave,
+      (const aclTensor*, const aclTensor*, int64_t, aclTensor*, uint64_t*, aclOpExecutor**),
+      acl_indices.get(), acl_repeats.get(), length, acl_out.acl_tensor);
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(RepeatInterleaveTensorFn, repeat_interleave_tensor_dispatcher, Backend::kAscend, RepeatInterleaveTensorKernelAscend)
+
 at::Tensor CumprodKernelAscend(const at::Tensor& self, int64_t dim, ::std::optional<at::ScalarType> dtype) {
   // Issue #326: make the primary tensor's device current, so the
   // workspace, launch stream and executor cache below all agree on it.
@@ -4814,6 +4864,41 @@ at::Tensor ProdKernelAscend(const at::Tensor& self, ::std::optional<at::ScalarTy
 }
 
 REGISTER_IMPL_TO_DISPATCHER(ProdFn, prod_dispatcher, Backend::kAscend, ProdKernelAscend)
+
+at::Tensor& ProdIntOutKernelAscend(const at::Tensor& self, int64_t dim, bool keepdim,
+                     std::optional<at::ScalarType> dtype, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  namespace ascend = at::native::flagos::ascend;
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  const auto out_dtype = at::native::get_dtype_from_result(out, dtype);
+  TORCH_CHECK(out.scalar_type() == out_dtype, "prod expected out tensor to have dtype ",
+              out_dtype, ", but got ", out.scalar_type());
+  TORCH_CHECK(out.device() == self.device(), "prod expects out on the input device");
+  if (self.dim() > 8) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::prod_int_out>::call(
+        self, dim, keepdim, dtype, out);
+  }
+
+  const auto shape = at::meta::get_reduction_shape(self, {axis}, keepdim);
+  auto input = self.to(out_dtype);
+  if (input.is_alias_of(out)) input = input.clone();
+  at::native::resize_output(out, shape);
+  at::assert_no_internal_overlap(out);
+  if (!out.numel()) return out;
+  if (!input.numel()) return out.fill_(1);
+  if (!input.dim()) return out.copy_(input);
+
+  ascend::AclTensorWrapper acl_in(input), acl_out(out);
+  EXEC_ASCEND_CMD_SIG(aclnnProdDim,
+      (const aclTensor*, int64_t, bool, aclDataType, aclTensor*, uint64_t*, aclOpExecutor**),
+      acl_in.get(), axis, keepdim, ascend::ToAclDataType(out_dtype), acl_out.acl_tensor);
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(ProdIntOutFn, prod_int_out_dispatcher, Backend::kAscend, ProdIntOutKernelAscend)
 
 at::Tensor MmKernelAscend(const at::Tensor& self, const at::Tensor& mat2) {
   // Issue #326: make the primary tensor's device current, so the
@@ -7389,6 +7474,50 @@ at::Tensor& MaskedFillInplaceTensorKernelAscend(at::Tensor& self, const at::Tens
 }
 
 REGISTER_IMPL_TO_DISPATCHER(MaskedFillInplaceTensorFn, masked_fill_inplace_tensor_dispatcher, Backend::kAscend, MaskedFillInplaceTensorKernelAscend)
+
+at::Tensor& MaskedScatterInplaceKernelAscend(at::Tensor& self, const at::Tensor& mask, const at::Tensor& source) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  namespace ascend = at::native::flagos::ascend;
+  TORCH_CHECK(self.device() == mask.device() && self.device() == source.device(),
+              "masked_scatter_ expects all tensors on the same device");
+  TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ only supports boolean masks");
+  TORCH_CHECK(self.scalar_type() == source.scalar_type(),
+              "masked_scatter_ expects self and source to have the same dtype");
+  at::assert_no_internal_overlap(self);
+  const auto expanded_mask = at::expand_inplace(self, mask, "masked_scatter_");
+  if (!self.numel()) return self;
+
+  // CANN's in-place kernel is available on Atlas A2/A3 and Ascend 950.
+  // Preserve the existing fallback for complex and overlapping operands.
+  if (!ascend::IsAtlasA2A3OrAscend950() || self.is_complex() ||
+      (self.is_alias_of(mask) && at::get_overlap_status(self, mask) != at::MemOverlapStatus::No) ||
+      (self.is_alias_of(source) && at::get_overlap_status(self, source) != at::MemOverlapStatus::No)) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::masked_scatter_>::call(
+        self, mask, source);
+  }
+  auto contiguous_mask = (mask.dim() ? mask : mask.unsqueeze(0)).contiguous();
+  if (source.numel() < self.numel()) {
+    const auto broadcast_factor = expanded_mask->numel() / contiguous_mask.numel();
+    const auto count = at::sum(
+        contiguous_mask.view({-1}), at::IntArrayRef{0}, false, at::kLong)
+        .item<int64_t>() * broadcast_factor;
+    TORCH_CHECK(count <= source.numel(), "Number of elements of source < number of ones in mask");
+    if (!count) return self;
+  }
+
+  auto destination = self.dim() ? self : self.unsqueeze(0);
+  auto values = source.contiguous().view({-1});
+  ascend::AclTensorWrapper acl_self(destination), acl_mask(contiguous_mask), acl_src(values);
+  EXEC_ASCEND_CMD_SIG(aclnnInplaceMaskedScatter,
+      (aclTensor*, const aclTensor*, const aclTensor*, uint64_t*, aclOpExecutor**),
+      acl_self.acl_tensor, acl_mask.get(), acl_src.get());
+  return self;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(MaskedScatterInplaceFn, masked_scatter_inplace_dispatcher, Backend::kAscend, MaskedScatterInplaceKernelAscend)
 
 at::Tensor& ClampInplaceKernelAscend(at::Tensor& self, const ::std::optional<at::Scalar>& min, const ::std::optional<at::Scalar>& max) {
   // Issue #326: make the primary tensor's device current, so the

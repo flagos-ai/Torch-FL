@@ -6,6 +6,10 @@
 #include <ATen/ExpandUtils.h>
 #include <flagos_env.h>
 
+#if defined(USE_ASCEND)
+#include <runtime/allocator/acl_graph_allocations.h>
+#endif
+
 #include <atomic>
 #include <cstring>
 
@@ -346,6 +350,9 @@ at::Tensor RestorePointwiseLayout(const at::Tensor& input, at::Tensor result) {
 }
 
 bool CpuFallbackAllowed() {
+#if defined(USE_ASCEND)
+  if (c10::flagos::AscendGraphAllocations::capturing()) return false;
+#endif
   static const bool disabled = flagos_env::EnvFlag("FLAGOS_DISABLE_CPU_FALLBACK");
   return !disabled && !strict_host_routes.load(std::memory_order_relaxed);
 }

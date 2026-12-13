@@ -12,6 +12,7 @@ import subprocess
 import sys
 import types
 from contextlib import nullcontext
+from enum import Enum
 
 import pytest
 
@@ -41,30 +42,9 @@ def test_generated_hosts_omit_debug_data_only_in_compact_ci(monkeypatch, compact
     assert compiled.extra_compile_args == expected
 
 
-@pytest.mark.parametrize("grid_kind", ["tuple", "callable"])
-@pytest.mark.parametrize("entry_method", ["prepare", "run"])
-def test_native_warmup_passes_serializable_grid_metadata(
-    monkeypatch, grid_kind, entry_method
-):
-    expected = (3, 1, 1)
-    launches = []
-    prepared = False
-    result = object()
-
-    def prepare(*_):
-        nonlocal prepared
-        prepared = True
-
-    def launch(*_):
-        if not prepared:
-            return b"compile"
-        launches.append(result)
-        return result
-
-    cache = types.SimpleNamespace(
-        missing_key=lambda *_: b"compile", prepare=prepare, run=launch
-    )
-    launcher = types.SimpleNamespace(KernelCache=lambda *_: cache)
+@pytest.fixture
+def native_kernel_runtime(monkeypatch):
+    launcher = types.SimpleNamespace(KernelCache=lambda *_: None)
     core = types.SimpleNamespace(_get_device=lambda: 0, _get_device_count=lambda: 1)
     monkeypatch.setitem(
         sys.modules, "fg_aot", types.SimpleNamespace(_launcher=launcher)
@@ -83,6 +63,34 @@ def test_native_warmup_passes_serializable_grid_metadata(
     )
     runtime = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runtime)
+    return runtime
+
+
+@pytest.mark.parametrize("grid_kind", ["tuple", "callable"])
+@pytest.mark.parametrize("entry_method", ["prepare", "run"])
+def test_native_warmup_passes_serializable_grid_metadata(
+    native_kernel_runtime, grid_kind, entry_method
+):
+    runtime = native_kernel_runtime
+    expected = (3, 1, 1)
+    launches = []
+    prepared = False
+    result = object()
+
+    def prepare(*_):
+        nonlocal prepared
+        prepared = True
+
+    def launch(*_):
+        if not prepared:
+            return b"compile"
+        launches.append(result)
+        return result
+
+    cache = types.SimpleNamespace(
+        missing_key=lambda *_: b"compile", prepare=prepare, run=launch
+    )
+    runtime._launcher.KernelCache = lambda *_: cache
     calls = []
 
     def compile_only(**options):
@@ -111,6 +119,59 @@ def test_native_warmup_passes_serializable_grid_metadata(
         assert kernel.prepare_native(grid=grid)
         assert not launches
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("single", 64),
+        ("cached", 128),
+        ("cache_miss", None),
+        ("config_hook", None),
+        ("tuner_hook", None),
+        ("other_vendor", None),
+    ],
+)
+def test_nvidia_plain_autotuner_reuses_only_known_configs(
+    monkeypatch, native_kernel_runtime, scenario, expected
+):
+    runtime = native_kernel_runtime
+    vendor = "metax" if scenario == "other_vendor" else "nvidia"
+    runtime._launcher.backend_contract = lambda: {"vendor": vendor}
+    libentry = types.SimpleNamespace(
+        LibTuner=type("LibTuner", (), {}),
+        LibTunerRunMode=Enum("LibTunerRunMode", "NORMAL"),
+    )
+    monkeypatch.setitem(
+        sys.modules, "flag_gems.flagtune", types.SimpleNamespace(cost_model=None)
+    )
+    monkeypatch.setitem(
+        sys.modules, "flag_gems.runtime", types.SimpleNamespace(TuningMode=None)
+    )
+    monkeypatch.setitem(sys.modules, "flag_gems.utils.libentry", libentry)
+
+    tuner = sys.modules["triton.runtime"].Autotuner()
+    tuner.arg_names = ("input", "N", "BLOCK_SIZE")
+    tuner.keys = ["N"]
+    first = types.SimpleNamespace(tile=64, pre_hook=None)
+    second = types.SimpleNamespace(
+        tile=128, pre_hook=(lambda _: None) if scenario == "config_hook" else None
+    )
+    tuner.configs = [first] if scenario == "single" else [first, second]
+    tuner.cache = {
+        (113, "torch.float32"): first,
+        (113, "torch.bfloat16"): second,
+    }
+    tuner.user_defined_pre_hook = scenario == "tuner_hook"
+    width = 127 if scenario == "cache_miss" else 113
+    tensor = types.SimpleNamespace(dtype="torch.bfloat16")
+    entry = types.SimpleNamespace(
+        arg_names=tuner.arg_names, jit_function=types.SimpleNamespace(params=())
+    )
+    kernel = runtime.KernelEntry(entry, entry)
+
+    config = kernel.autotuner_config(tuner, (tensor,), {"N": width, "grid": (1,)})
+    assert getattr(config, "tile", None) == expected
 
 
 @pytest.mark.parametrize("accelerator", ["metax", "cuda", "ascend"])

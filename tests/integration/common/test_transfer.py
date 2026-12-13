@@ -20,6 +20,7 @@ import pytest
 import torch
 
 import torch_fl  # noqa: F401 -- importing claims the flagos device
+from torch_fl._platform import build_info
 from torch_fl.compat import cuda
 
 DEVICE = "flagos:0"
@@ -36,6 +37,37 @@ def test_host_to_device_round_trip():
     device = cpu.to(DEVICE)
     assert device.device.type == "flagos"
     torch.testing.assert_close(device.cpu(), cpu)
+
+
+@pytest.mark.anyplatform
+def test_non_blocking_pinned_round_trip_keeps_copy_buffers():
+    wheel = build_info()
+    native_nvidia = wheel.platform == "cuda" and wheel.native_hosts
+    if wheel.platform != "ascend" and not native_nvidia:
+        return
+    expected = torch.arange(257, dtype=torch.int64)
+    host_src = torch.empty_like(expected, pin_memory=True).copy_(expected)
+    host_dst = torch.empty_like(expected, pin_memory=True)
+    device = torch.empty_like(expected, device=DEVICE)
+    side = torch.Stream(device=device.device)
+    side.wait_stream(torch.accelerator.current_stream(device.device))
+    refs = [tensor.untyped_storage()._weak_ref() for tensor in (host_src, device)]
+
+    try:
+        with side:
+            device.copy_(host_src, non_blocking=True)
+            del host_src
+            assert not torch.UntypedStorage._expired(refs[0])
+            host_dst.copy_(device, non_blocking=True)
+            del device
+            assert not torch.UntypedStorage._expired(refs[1])
+        side.synchronize()
+        torch.testing.assert_close(host_dst, expected, rtol=0, atol=0)
+        torch.flagos.empty_cache()
+        assert all(torch.UntypedStorage._expired(ref) for ref in refs)
+    finally:
+        for ref in refs:
+            torch.UntypedStorage._free_weak_ref(ref)
 
 
 @pytest.mark.anyplatform
@@ -72,6 +104,26 @@ def test_non_contiguous_source_round_trip():
     assert not transposed_cpu.is_contiguous()
     device = transposed_cpu.to(DEVICE)
     torch.testing.assert_close(device.cpu(), transposed_cpu)
+
+
+@pytest.mark.anyplatform
+def test_pitched_copy_between_token_banks():
+    host_src = torch.arange(8 * 96).reshape(8, 96).bfloat16()
+    expected = torch.full((8, 128), -1, dtype=host_src.dtype)
+    expected[:, 32:64].copy_(host_src[:, 16:48])
+    source = host_src.to(DEVICE)
+    target = torch.full_like(expected, -1, device=DEVICE)
+    side = torch.Stream(device=target.device)
+    side.wait_stream(torch.accelerator.current_stream(target.device))
+
+    with side:
+        exported = torch.empty((8, 32), device=source.device, dtype=source.dtype)
+        exported.copy_(source[:, 16:48])
+        target[:, 32:64].copy_(exported)
+        del exported, source
+    side.synchronize()
+
+    torch.testing.assert_close(target.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.fixture(params=("ordinary", "native"))
