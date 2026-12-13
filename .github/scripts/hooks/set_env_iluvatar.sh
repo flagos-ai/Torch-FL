@@ -7,14 +7,22 @@
 export BASH_ENV=/dev/null
 
 # Official CPU torch core with the independent CoreX C-ABI runtime.
-if [[ ! -x /opt/torch-fl-iluvatar-venv/bin/python || ! -f /opt/torch-fl-ci/verify.py ]]; then
-  echo "::error::The Iluvatar CI image is required (/opt/torch-fl-iluvatar-venv and /opt/torch-fl-ci)" >&2
-  exit 1
+# The runtime image supplies CoreX and Python 3.12 but not the previous CI
+# development venv. Create the job-owned venv the verifier expects.
+VENV_ROOT="${TORCH_FL_VENV_ROOT:-/opt/torch-fl-iluvatar-venv}"
+if [[ ! -x "$VENV_ROOT/bin/python" ]]; then
+  if ! python3.12 -m venv --clear "$VENV_ROOT"; then
+    if ! command -v uv >/dev/null 2>&1; then
+      echo "::error::Python 3.12 venv creation failed and no uv fallback is available" >&2
+      exit 1
+    fi
+    uv venv --clear --seed --python python3.12 "$VENV_ROOT" || exit 1
+  fi
 fi
 
-export VIRTUAL_ENV=/opt/torch-fl-iluvatar-venv
-VENV_PYTHON="$VIRTUAL_ENV/bin/python"
-export PATH="/opt/torch-fl-iluvatar-venv/bin:/usr/local/corex/bin:$PATH"
+export VIRTUAL_ENV="$VENV_ROOT"
+VENV_PYTHON="$VENV_ROOT/bin/python"
+export PATH="$VENV_ROOT/bin:/usr/local/corex/bin:$PATH"
 export PYTHONPATH=""
 export PYTHONNOUSERSITE=1
 export COREX_PATH=/usr/local/corex
@@ -56,6 +64,16 @@ if [[ "$CI_STAGE" == integration ]]; then
     exit 1
   fi
 fi
+
+# Provision the isolated CPU front end into the job venv. The runtime image's
+# vendor Torch stays outside it, as the verifier requires.
+CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
+CPU_TORCH_INDEX_URL="${TORCH_FL_CPU_TORCH_INDEX_URL:-$CPU_TORCH_INDEX_URL_DEFAULT}"
+if ! "$VENV_PYTHON" -c 'import torch' >/dev/null 2>&1; then
+  "$VENV_PYTHON" -m pip install --upgrade pip
+  install_cpu_torch
+fi
+"$VENV_PYTHON" -m pip install --upgrade pip setuptools wheel cmake ninja build patchelf pytest
 
 # set_env.sh replaces the baked constraints with the checkout's constraints,
 # which protect CPU torch without pinning FlagTree/Gems to the old image.

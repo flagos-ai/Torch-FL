@@ -59,6 +59,8 @@ source "$2"
             FLAGOS_VENDOR_TORCH_VERSION="vendor-version",
             FLAGTREE_VERSION_iluvatar="test-tree",
             FLAGTREE_INDEX_URL_DEFAULT="https://example.invalid/tree",
+            CPU_TORCH_VERSION_DEFAULT="2.10.0",
+            CPU_TORCH_INDEX_URL_DEFAULT="https://example.invalid/cpu",
             FLAGGEMS_VERSION_DEFAULT="test-gems",
             FLAGOS_WHEEL_ROOT_DEFAULT="https://example.invalid",
             PIP_CONSTRAINT="checkout-constraints",
