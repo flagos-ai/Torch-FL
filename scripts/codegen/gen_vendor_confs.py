@@ -1455,6 +1455,8 @@ NATIVE_TRITON_GAPS = {
         "vdot.out",
         "trace",
         "trace.out",
+        # The ACLNN route validates source length and writes strided views in place.
+        "masked_scatter_",
         # Native SWhere handles the scalar-broadcast FP32 norm backward.
         "where.self",
         # Safe softmax reuses its output through the native where route.
@@ -1512,6 +1514,8 @@ NATIVE_TRITON_GAPS = {
         # The torch_fl lever is the route, and the aclnn kernel that serves it
         # already exists.
         "cumsum",
+        # The generic FlagGems binding ignores the explicit output_size.
+        "repeat_interleave.Tensor",
         "eq.Scalar",
         "eq.Tensor",
         "exponential_",
@@ -2655,6 +2659,16 @@ METAX_FLAGGEMS_MEASURED = {
 # This is launch/layout evidence, not full-model precision or general vendor
 # coverage. Keep the ordinary conf's historical holds separate.
 NATIVE_HOST_FLAGGEMS_OPS = {
+    "thead": frozenset(
+        {
+            "bmm.out",
+            "gather",
+            "gather.out",
+            "index_select",
+            "index_select.out",
+            "mm.out",
+        }
+    ),
     # The published HCU hosts cover ReLU and reference out variants on the
     # tensor's device. The native wheel is the only one with these claims.
     "hygon": frozenset(

@@ -4,6 +4,9 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+#include "../backends/flagos/thead_logical_reductions.h"
+#endif
 #include <ATen/native/layer_norm.h>
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
@@ -18,7 +21,7 @@
 #include <ATen/ops/constant_pad_nd_native.h>
 #include "../strided_ops.h"
 #include <ATen/native/BinaryOps.h>
-#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+#if (defined(USE_DCU) || defined(FLAGOS_ACCEL_PPU)) && defined(FLAGOS_NATIVE_HOSTS)
 #include <ATen/MemoryOverlap.h>
 #include <ATen/native/Resize.h>
 #include <c10/core/DefaultDtype.h>
@@ -28,6 +31,7 @@
 #include "../fallback.h"
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/ReduceOpsUtils.h>
+#include <ATen/native/ScatterGatherChecks.h>
 #include "../device_boxing.h"
 #include "../backends/flagos/python_op_caller.h"
 #include "../backends/flagos/typed_source_host.h"
@@ -928,6 +932,9 @@ at::Tensor AnyDimKernelPython(const at::Tensor & self, int64_t dim, bool keepdim
 
 static TypedSourceSlot AnyDimsFnSource("aten::any.dims", "flag_gems.any_dims", "f4dc575594897fd21d5dcdb2cc9aa58de7c18e12b06244d73addfa246fe9d2c3", "{\"abi\": \"f4dc575594897fd21d5dcdb2cc9aa58de7c18e12b06244d73addfa246fe9d2c3\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::OptionalIntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.any_dims\", \"op\": \"aten::any.dims\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AnyDimsKernelPython(const at::Tensor & self, at::OptionalIntArrayRef dim, bool keepdim) {
+#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+  return TheadAnyDims(self, dim, keepdim);
+#endif
   auto result = AnyDimsFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.any_dims", {self, dim, keepdim}); }, static_cast<const at::Tensor&>(self), static_cast<const at::OptionalIntArrayRef&>(dim), static_cast<const bool&>(keepdim));
   UnboxToFlagos(result);
   return result;
@@ -1330,17 +1337,34 @@ at::Tensor BmmKernelPython(const at::Tensor & self, const at::Tensor & mat2) {
 
 static TypedSourceSlot BmmOutFnSource("aten::bmm.out", "flag_gems.bmm_out", "f5ebf2a91a07c2f05a3d1fc2a0946ca866fbb95122eca50e006ae433bee43ba1", "{\"abi\": \"f5ebf2a91a07c2f05a3d1fc2a0946ca866fbb95122eca50e006ae433bee43ba1\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.bmm_out\", \"op\": \"aten::bmm.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & BmmOutKernelPython(const at::Tensor & self, const at::Tensor & mat2, at::Tensor & out) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryMatrixProduct(self, mat2, &out); result.defined())
+    return out;
+#endif
+#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+  TORCH_CHECK(self.dim() == 3 && mat2.dim() == 3, "bmm(): expected rank-3 inputs");
+  TORCH_CHECK(self.size(-1) == mat2.size(-2), "bmm(): incompatible matrix sizes");
+  TORCH_CHECK(self.size(0) == mat2.size(0), "bmm(): incompatible batch sizes");
+  TORCH_CHECK(self.scalar_type() == mat2.scalar_type(), "bmm(): inputs must have the same dtype");
+  TORCH_CHECK(self.scalar_type() == out.scalar_type(), "bmm(): out must have the input dtype");
+  TORCH_CHECK(self.device() == mat2.device() && self.device() == out.device(), "bmm(): inputs and out must share a device");
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, mat2);
+  // Reuse the functional route, including the T-Head SDK BF16 policy.
+  const auto result = bmm_dispatcher(self, mat2);
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+#else
   at::Tensor native_product;
   if (self.dim() == 3 && mat2.dim() == 3 && out.dim() == 3 && out.device() == self.device() && out.scalar_type() == self.scalar_type() && out.size(0) == self.size(0) && out.size(1) == self.size(1) && out.size(2) == mat2.size(2) && at::native::flagos::TryNativeHostBmmOuterProduct(self, mat2, native_product)) { out.copy_(native_product); return out; }
   at::Tensor self_dotpad = self;
   at::Tensor mat2_dotpad = mat2;
   at::native::flagos::PadMatmulPairForDot(self_dotpad, mat2_dotpad);
-#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
-  if (auto result = ::flagos::nvidia::TryMatrixProduct(self, mat2, &out); result.defined())
-    return out;
-#endif
   BmmOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.bmm_out", {self_dotpad, mat2_dotpad, out}); }, static_cast<const at::Tensor&>(self_dotpad), static_cast<const at::Tensor&>(mat2_dotpad), static_cast<const at::Tensor&>(out));
   return out;
+#endif
 }
 
 static TypedSourceSlot BucketizeTensorFnSource("aten::bucketize.Tensor", "flag_gems.bucketize", "c0c47370d6b0a35fca02b7521333d6e4c1565e7b88ce3ff8063a8fedd6940ffb", "{\"abi\": \"c0c47370d6b0a35fca02b7521333d6e4c1565e7b88ce3ff8063a8fedd6940ffb\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"out_int32\", \"type\": \"bool\"}, {\"keyword\": \"right\", \"type\": \"bool\"}], \"host\": \"flag_gems.bucketize\", \"op\": \"aten::bucketize.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
@@ -2619,9 +2643,77 @@ at::Tensor & IndexReduceInplaceKernelPython(at::Tensor & self, int64_t dim, cons
   return self;
 }
 
+static TypedSourceSlot GatherFnSource("aten::gather", "flag_gems.gather", "d19861f945f18e179e04bfa39264816122ff0fda0b183723afe4aa7f97293586", "{\"abi\": \"d19861f945f18e179e04bfa39264816122ff0fda0b183723afe4aa7f97293586\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"sparse_grad\", \"type\": \"bool\"}], \"host\": \"flag_gems.gather\", \"op\": \"aten::gather\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
+at::Tensor GatherKernelPython(const at::Tensor & self, int64_t dim, const at::Tensor & index, bool sparse_grad) {
+#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+  dim = at::maybe_wrap_dim(dim, self.dim());
+  if (index.numel() == 0) return at::empty(index.sizes(), self.options());
+  TORCH_CHECK(index.device() == self.device(), "gather(): index device must match input");
+  at::native::scatter_gather_dtype_check("gather", self, index);
+  at::native::gather_shape_check(self, dim, index);
+  const auto source = self.dim() == 0 ? self.unsqueeze(0) : self;
+  const auto dense = index.contiguous().to(at::kLong);
+  const auto positions = dense.dim() == 0 ? dense.unsqueeze(0) : dense;
+  // Reduce the logical indices with unit stride, including expanded inputs.
+  const auto extrema = at::aminmax(positions);
+  TORCH_CHECK_INDEX(std::get<0>(extrema).item<int64_t>() >= 0 &&
+                   std::get<1>(extrema).item<int64_t>() < source.size(dim),
+                   "gather(): index out of bounds");
+  if (source.dim() > 8) {
+    // Pack logical coordinates into a rank-one gather on the device.
+    const auto packed = source.contiguous();
+    auto offsets = positions * packed.stride(dim);
+    for (int64_t axis = 0; axis < positions.dim(); ++axis) {
+      if (axis == dim || positions.size(axis) == 1) continue;
+      std::vector<int64_t> shape(positions.dim(), 1);
+      shape[axis] = positions.size(axis);
+      const auto coordinates = at::arange(shape[axis], positions.options());
+      offsets = offsets + coordinates.view(shape) * packed.stride(axis);
+    }
+    return GatherKernelPython(packed.view({-1}), 0, offsets.reshape({-1}), sparse_grad)
+        .reshape(index.sizes());
+  }
+#else
+  const auto& source = self;
+  const auto& positions = index;
+#endif
+  auto result = GatherFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.gather", {source, dim, positions}, {PyKwarg{"sparse_grad", sparse_grad}}); }, static_cast<const at::Tensor&>(source), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(positions), static_cast<const bool&>(sparse_grad));
+  UnboxToFlagos(result);
+#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+  return result.reshape(index.sizes());
+#else
+  return result;
+#endif
+}
 static TypedSourceSlot IndexSelectFnSource("aten::index_select", "flag_gems.index_select", "af78f329cf01652caea1a4449340142c3e8cbead1efd1eab03b287ae65b35849", "{\"abi\": \"af78f329cf01652caea1a4449340142c3e8cbead1efd1eab03b287ae65b35849\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.index_select\", \"op\": \"aten::index_select\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor IndexSelectKernelPython(const at::Tensor & self, int64_t dim, const at::Tensor & index) {
-  auto result = IndexSelectFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.index_select", {self, dim, index}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(index));
+#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+  dim = at::maybe_wrap_dim(dim, self.dim());
+  TORCH_CHECK_INDEX(index.dim() <= 1, "index_select(): index must be a vector");
+  TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,
+              "index_select(): index must be int32 or int64");
+  TORCH_CHECK(index.device() == self.device(), "index_select(): index device must match input");
+  TORCH_CHECK_INDEX(self.dim() != 0 || index.numel() == 1,
+                    "index_select(): index to scalar can have only 1 value");
+  const auto positions = index.contiguous();
+  if (index.numel() != 0) {
+    const auto extent = self.dim() == 0 ? 1 : self.size(dim);
+    const auto [lower, upper] = at::aminmax(positions);
+    TORCH_CHECK_INDEX(lower.item<int64_t>() >= 0 && upper.item<int64_t>() < extent,
+                      "index_select(): index out of bounds");
+  }
+  if (self.dim() == 0) return self.clone();
+  if (self.numel() == 0 || index.numel() == 0) {
+    auto shape = self.sizes().vec();
+    shape[dim] = index.numel();
+    return at::empty(shape, self.options());
+  }
+  const auto& source = self;
+#else
+  const auto& source = self;
+  const auto& positions = index;
+#endif
+  auto result = IndexSelectFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.index_select", {source, dim, positions}); }, static_cast<const at::Tensor&>(source), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(positions));
   UnboxToFlagos(result);
   return result;
 }
@@ -3543,8 +3635,24 @@ at::Tensor & MmOutKernelPython(const at::Tensor & self, const at::Tensor & mat2,
   if (auto result = ::flagos::nvidia::TryMatrixProduct(self, mat2, &out); result.defined())
     return out;
 #endif
+#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+  TORCH_CHECK(self.dim() == 2 && mat2.dim() == 2, "mm(): expected rank-2 inputs");
+  TORCH_CHECK(self.size(-1) == mat2.size(-2), "mm(): incompatible matrix sizes");
+  TORCH_CHECK(self.scalar_type() == mat2.scalar_type(), "mm(): inputs must have the same dtype");
+  TORCH_CHECK(self.scalar_type() == out.scalar_type(), "mm(): out must have the input dtype");
+  TORCH_CHECK(self.device() == mat2.device() && self.device() == out.device(), "mm(): inputs and out must share a device");
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, mat2);
+  // Reuse the functional route, including the T-Head SDK BF16 policy.
+  const auto result = mm_dispatcher(self, mat2);
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+#else
   MmOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.mm_out", {self, mat2}, {PyKwarg{"out", out}}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(mat2), static_cast<const at::Tensor&>(out));
   return out;
+#endif
 }
 
 static TypedSourceSlot ModeFnSource("aten::mode", "flag_gems.mode", "4c3fa40e22b813f133dc3250d72d7d18a69c71821653b51dd618224bf6fa7b53", "{\"abi\": \"4c3fa40e22b813f133dc3250d72d7d18a69c71821653b51dd618224bf6fa7b53\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.mode\", \"op\": \"aten::mode\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
@@ -5794,6 +5902,7 @@ REGISTER_IMPL_TO_DISPATCHER(IndexFillIntTensorFn, index_fill_int_tensor_dispatch
 REGISTER_IMPL_TO_DISPATCHER(IndexFillInplaceIntScalarFn, index_fill_inplace_int_scalar_dispatcher, Backend::kFlagGems, IndexFillInplaceIntScalarKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(IndexFillInplaceIntTensorFn, index_fill_inplace_int_tensor_dispatcher, Backend::kFlagGems, IndexFillInplaceIntTensorKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(IndexReduceInplaceFn, index_reduce_inplace_dispatcher, Backend::kFlagGems, IndexReduceInplaceKernelPython)
+REGISTER_IMPL_TO_DISPATCHER(GatherFn, gather_dispatcher, Backend::kFlagGems, GatherKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(IndexSelectFn, index_select_dispatcher, Backend::kFlagGems, IndexSelectKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(IsinScalarTensorFn, isin_scalar_tensor_dispatcher, Backend::kFlagGems, IsinScalarTensorKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(IsinTensorScalarFn, isin_tensor_scalar_dispatcher, Backend::kFlagGems, IsinTensorScalarKernelPython)
@@ -6156,7 +6265,7 @@ REGISTER_IMPL_TO_DISPATCHER(ZerosLikeFn, zeros_like_dispatcher, Backend::kFlagGe
 #endif  // FLAGOS_FLAGGEMS_PYTHON
 
 // BEGIN GENERATED FLAGGEMS OUT ADAPTERS
-#if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(USE_DCU) || defined(USE_ILUVATAR) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)))
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(USE_DCU) || defined(USE_ILUVATAR) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)) || (defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)))
 #include <ATen/MemoryOverlap.h>
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/Resize.h>
@@ -6351,6 +6460,38 @@ at::Tensor & NegOutAdapter(const at::Tensor & self, at::Tensor & out) {
   return out;
 }
 REGISTER_IMPL_TO_DISPATCHER(NegOutFn, neg_out_dispatcher, Backend::kFlagGems, NegOutAdapter)
+#endif
+#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+at::Tensor & GatherOutAdapter(const at::Tensor & self, int64_t dim, const at::Tensor & index, bool sparse_grad, at::Tensor & out) {
+  at::assert_no_internal_overlap(out);
+  at::assert_no_overlap(out, self);
+  at::assert_no_partial_overlap(out, index);
+  TORCH_CHECK(self.scalar_type() == out.scalar_type(), "gather(): out must have the input dtype");
+  TORCH_CHECK(self.device() == out.device(), "gather(): out must be on the input device");
+  auto result = gather_dispatcher(self, dim, index, sparse_grad);
+  TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(GatherOutFn, gather_out_dispatcher, Backend::kFlagGems, GatherOutAdapter)
+#endif
+#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+at::Tensor & IndexSelectOutAdapter(const at::Tensor & self, int64_t dim, const at::Tensor & index, at::Tensor & out) {
+  at::assert_no_internal_overlap(out);
+  at::assert_no_overlap(out, self);
+  at::assert_no_overlap(out, index);
+  TORCH_CHECK(self.scalar_type() == out.scalar_type(), "index_select(): out must have the input dtype");
+  TORCH_CHECK(self.device() == out.device(), "index_select(): out must be on the input device");
+  auto result = index_select_dispatcher(self, dim, index);
+  TORCH_CHECK(result.device() == out.device(), "out adapter device mismatch");
+  TORCH_CHECK(c10::canCast(result.scalar_type(), out.scalar_type()), "result type cannot be cast to output type");
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(IndexSelectOutFn, index_select_out_dispatcher, Backend::kFlagGems, IndexSelectOutAdapter)
 #endif
 } // namespace at::native::flagos
 #endif

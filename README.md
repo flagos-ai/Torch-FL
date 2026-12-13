@@ -111,6 +111,9 @@ Using a different PyTorch minor version (e.g., 2.11.x) will result in build or r
 
 Vendor SDK versions, CUDA toolkit versions, and other platform-specific requirements are documented in each platform's installation guide.
 
+Ascend supports [packed BF16 projections](docs/vendors/ascend/installation.md#packed-bf16-projection)
+for inference with reusable weights.
+
 ## Quick Start
 
 Choose your platform in the [Installation Guide](docs/getting-started/installation.md), then try the following:
@@ -133,6 +136,9 @@ Operator routing (FlagGems, vendor kernels, or CPU fallback) is determined by pl
 
 For device queries, synchronization, and multi-device usage patterns, see the [Quick Start Guide](docs/getting-started/quickstart.md).
 
+Ascend inference can record and replay deterministic forwards with [ACLGraph](docs/getting-started/quickstart.md#aclgraph-on-ascend).
+It can also apply [BF16 rotary position embeddings](docs/vendors/ascend/installation.md#rotary-position-embedding).
+
 ### Experimental native FlagGems hosts
 
 To compile source-derived hosts into a NVIDIA CPU-Torch wheel, build with the
@@ -143,6 +149,16 @@ FLAGOS_ACCELERATOR=nvidia FLAGOS_BUILD_NATIVE_HOST=1 \
 FLAGOS_BUILD_FLAGGEMS=1 FLAGOS_BUILD_FLAGGEMS_CPP=0 \
 FLAGOS_BUILD_TILEOPS=0 python setup.py bdist_wheel
 ```
+
+For a local NVIDIA Native Host build targeting specific CUDA architectures,
+set `FLAGOS_NVIDIA_CUDA_ARCHITECTURES` to a CMake architecture list such as
+`90-real` or `80-real;90-real`. Direct CMake builds can pass
+`-DFLAGOS_NVIDIA_CUDA_ARCHITECTURES=90-real`, which takes precedence over the
+environment variable. By default, the target adds Ampere and Hopper device
+binaries to the toolchain's architecture list.
+
+Use [CUDA Graphs on Native Host](docs/getting-started/quickstart.md#cuda-graphs-on-native-host)
+to capture and replay deterministic inference with CPU-only PyTorch.
 
 This opt-in build uses Cython 3.2.4 and a CUDA toolkit. The generated hosts and
 the common launcher are installed with the wheel and activated on import.
@@ -318,6 +334,11 @@ separately.
 See the
 [build-time host design and validation](docs/design/flaggems-build-time-hosts.md)
 for the current H100 evidence, compatibility requirements and performance tradeoffs.
+
+Call `torch_fl.native_host.require_native_enqueues()` before inference to
+reject Python-argument submissions through the Native Host launcher for the
+life of the process. The error names the blocked kernel. The function
+`torch_fl.native_host.enqueue_origins()` reports prior submissions by origin.
 
 The earlier capture-based experiment remains available on ordinary wheels:
 
