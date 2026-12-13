@@ -359,6 +359,9 @@ def test_autotuner_metadata_matches_the_runtime_cache(
     class LibTuner:
         pass
 
+    class Autotuner:
+        pass
+
     calls = []
     candidate = SimpleNamespace(
         pre_hook=None,
@@ -383,6 +386,7 @@ def test_autotuner_metadata_matches_the_runtime_cache(
         "flag_gems.utils.libentry": SimpleNamespace(
             LibTuner=LibTuner, LibTunerRunMode=RunMode
         ),
+        "triton.runtime": SimpleNamespace(Autotuner=Autotuner),
     }
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
