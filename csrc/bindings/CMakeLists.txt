@@ -67,6 +67,9 @@ elseif(FLAGOS_ACCELERATOR STREQUAL "kunlunxin")
   # where those attributes come from; the rest of the native XPU surface stays in
   # csrc/, so nothing else here needs the vendor headers.
   target_compile_definitions(${LIBRARY_NAME} PRIVATE USE_KUNLUNXIN=1)
+  if(FLAGOS_NATIVE_HOSTS AND FLAGOS_XRE_GRAPH_API)
+    target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_CUDA_GRAPHS=1)
+  endif()
   target_include_directories(${LIBRARY_NAME} PRIVATE "${XPU_ROOT}/include")
   target_link_directories(${LIBRARY_NAME} PRIVATE "${XPU_LIB_DIR}")
   target_link_libraries(${LIBRARY_NAME} PRIVATE xpurt)

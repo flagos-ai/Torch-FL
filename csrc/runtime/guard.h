@@ -61,6 +61,7 @@
 #endif
 
 #if defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || \
+    (defined(USE_KUNLUNXIN) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)) || \
     defined(USE_CUDA) || defined(USE_MACA) || defined(USE_DCU) || defined(USE_MUSA)
 #define FLAGOS_GUARD_HAS_OWNED_STREAM 1
 #include <c10/core/DeviceGuard.h>
@@ -273,6 +274,8 @@ struct GuardImpl final : public c10::impl::DeviceGuardImplInterface {
     aclrtStream stream = nullptr;
     aclrtCreateStream(&stream);
     return MakeAscendStream(device, stream);
+#elif defined(USE_KUNLUNXIN) && FLAGOS_GUARD_HAS_OWNED_STREAM
+    return getNewStream(d);
 #elif defined(USE_KUNLUNXIN)
     auto device = ResolveKunlunxinDevice(d);
     // The XPU runtime has no stream pool, so "from the global pool" is a fresh
@@ -347,7 +350,7 @@ struct GuardImpl final : public c10::impl::DeviceGuardImplInterface {
     aclrtStream stream = nullptr;
     aclrtCreateStream(&stream);
     return MakeAscendStream(device, stream);
-#elif defined(USE_KUNLUNXIN)
+#elif defined(USE_KUNLUNXIN) && !FLAGOS_GUARD_HAS_OWNED_STREAM
     auto device = ResolveKunlunxinDevice(d);
     Stream_t stream = nullptr;
     ::StreamCreateWithPriority(&stream, 0, priority);

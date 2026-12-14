@@ -19,6 +19,7 @@ import ctypes
 import pytest
 import torch
 
+from torch_fl import _C
 from torch_fl._platform import build_info, detect_platform
 
 
@@ -84,7 +85,10 @@ def test_cuda_dlpack_storage_and_metadata(native_device):
 @pytest.mark.anyplatform
 def test_cuda_capture_status_and_raw_stream(native_device):
     if native_device is None:
-        with pytest.raises(NotImplementedError, match="NVIDIA Native Host"):
+        if hasattr(_C, "_is_current_cuda_stream_capturing"):
+            assert not torch.flagos.is_current_stream_capturing()
+            return
+        with pytest.raises(NotImplementedError, match="Native Host"):
             torch.flagos.is_current_stream_capturing()
         return
 

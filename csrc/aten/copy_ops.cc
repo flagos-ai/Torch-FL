@@ -524,6 +524,10 @@ class BlockingCopyGuard {
     // op and was wrong in 40 of 40 rounds without the barrier.
     topsStreamSynchronize(at::native::flagos::gcu::GetCurrentTopsStream());
 #elif defined(USE_KUNLUNXIN)
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+    TORCH_CHECK(!c10::flagos::cuda_graph_capture_active(),
+                "kunlunxin: blocking copies are unavailable during graph capture");
+#endif
     // Vendor calls can submit to the legacy default queue. Native hosts also
     // submit to the active FlagOS queue, which can finish independently.
     ::DeviceSynchronize();

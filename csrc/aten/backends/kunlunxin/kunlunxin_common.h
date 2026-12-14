@@ -27,6 +27,9 @@
 #ifdef USE_KUNLUNXIN
 
 #include "runtime/accelerator/kunlunxin/xpu_stream.h"
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#include "native_host/cuda_graph.h"
+#endif
 
 #include <ATen/ATen.h>
 #include <c10/core/Scalar.h>
@@ -54,6 +57,11 @@ inline int XdnnDeviceIndex(const at::Tensor& tensor) {
 }
 
 inline XPUStream KunlunxinSubmissionStream(int device) {
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  // An XDNN call on the SDK default queue would run once, outside the graph.
+  TORCH_CHECK(!c10::flagos::cuda_graph_capture_active(),
+              "kunlunxin: XDNN default-queue dispatch is unavailable during graph capture");
+#endif
 #ifdef FLAGOS_NATIVE_HOSTS
   auto current = GetCurrentStreamForDevice(device);
   if (current == GetDefaultStreamForDevice(device)) {
