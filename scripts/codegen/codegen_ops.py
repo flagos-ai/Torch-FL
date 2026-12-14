@@ -2831,6 +2831,25 @@ def gen_flaggems_out_adapters(funcs):
         ]
         lines.append("#endif")
 
+    # ATen logical reductions permit both Bool and Byte out tensors, unlike
+    # the generic input-dtype and canCast checks for ordinary out adapters.
+    lines.append(f"#if {thead_native}")
+    for op, axes in (
+        ("any.all_out", "std::nullopt, false"),
+        ("any.dims_out", "dim, keepdim"),
+        ("any.out", "at::IntArrayRef{dim}, keepdim"),
+    ):
+        fn_type, dispatcher = schema_to_cpp_name(op)
+        _, result_type, args = signature(funcs[op])
+        kernel = fn_type[:-2] + "Adapter"
+        lines += [
+            f"{result_type} {kernel}({args_decl(args)}) {{",
+            f"  return TheadAnyDimsOut(self, {axes}, out);",
+            "}",
+            f"REGISTER_IMPL_TO_DISPATCHER({fn_type}, {dispatcher}, Backend::kFlagGems, {kernel})",
+        ]
+    lines.append("#endif")
+
     # Align the published provider's device check with PrivateUse1.
     # Its scatter accumulates in FP32. Keep the dtype and layout envelope measured
     # against the vendor and use the previous fallback for other inputs.

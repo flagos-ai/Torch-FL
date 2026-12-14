@@ -2667,6 +2667,10 @@ NATIVE_HOST_FLAGGEMS_OPS = {
             "index_select",
             "index_select.out",
             "mm.out",
+            # All three logical out forms share the existing any.dim host.
+            "any.all_out",
+            "any.dims_out",
+            "any.out",
         }
     ),
     # The published HCU hosts cover ReLU and reference out variants on the
