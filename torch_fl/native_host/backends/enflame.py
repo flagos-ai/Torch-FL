@@ -7,10 +7,41 @@ import ctypes
 import importlib
 import os
 from pathlib import Path
+import re
 from types import SimpleNamespace
 
 from ..backend import BackendConfig, BackendInterface, BuildOptions, LauncherOptions
 from .driver import active_drivers, bind_instances, reject_compilation
+
+
+def _build_utility(tops: Path, source: Path, source_dir: Path) -> Path:
+    """Adapt the published loader only for a TOPS 4 native-host build."""
+    # This build bypasses FlagTree's JIT hook. It uses TOPS_HOME, not CAPS_PATH.
+    header = tops / "include/tops_runtime_api.h"
+    if not header.is_file():
+        return source
+    version = re.search(
+        rb"(?m)^\s*#\s*define\s+TOPSRT_VERSION\s+(\d+)\b", header.read_bytes()
+    )
+    if version is None or int(version[1]) < 4000:
+        return source
+
+    names = {
+        "TOPS_SUCCESS": "topsSuccess",
+        "topsDeviceProp_t": "topsDeviceProp",
+        "ThreadDim": "threadDim",
+        "TOPS_ERROR_INVALID_VALUE": "topsErrorInvalidValue",
+    }
+    tokens = re.compile(r"\b(?:" + "|".join(names) + r")\b")
+    original = source.read_text(encoding="utf-8")
+    adapted = tokens.sub(lambda match: names[match[0]], original)
+    if adapted == original:
+        return source
+    # The manifest must continue to fingerprint the unmodified driver.
+    staged = source_dir / "enflame/gcu.cpp"
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    staged.write_text(adapted, encoding="utf-8")
+    return staged
 
 
 def prepare(source, metadata, driver):
@@ -68,6 +99,7 @@ class Backend(BackendInterface):
         utility_module="gcu_utils",
         capabilities=177,
         scratch_alignment=256,
+        launcher_headers=("tops_launch.h",),
     )
 
     def extension_options(self, driver: Path, source_dir: Path) -> BuildOptions:
@@ -77,9 +109,12 @@ class Backend(BackendInterface):
             "library_dirs": [str(tops / "lib"), str(tops / "lib64")],
             "libraries": ["topsrt"],
         }
+        source = driver / "utils/gcu.cpp"
+        utility = _build_utility(tops, source, source_dir)
         return toolkit, {
             **toolkit,
-            "sources": [str(driver / "utils/gcu.cpp")],
+            "sources": [str(utility)],
+            "include_dirs": [*toolkit["include_dirs"], str(source.parent)],
             "language": "c++",
             "extra_compile_args": ["-std=c++17"],
         }
