@@ -48,9 +48,13 @@ download "https://github.com/ccache/ccache/releases/download/v4.14.3/$ccache" "$
   e4583fd653b794a480b9915358679a75cdd7a7010dd865eaf4cbdc61e665a3f0 &
 ccache_pid=$!
 
-sudo apt-get update -qq
-sudo apt-get install -y --no-install-recommends \
-  gcc-13 g++-13 make pkg-config python3.12-venv \
+# Keep the package indexes, exact GCC package versions, and executable digests
+# in sync. The live noble-security pocket can replace GCC between workflow runs.
+gcc_snapshot=20261214T071500Z
+gcc_package_version='13.3.0-6ubuntu2~24.04.2'
+sudo apt-get --snapshot "$gcc_snapshot" update -qq
+sudo apt-get --snapshot "$gcc_snapshot" install -y --no-install-recommends \
+  "gcc-13=$gcc_package_version" "g++-13=$gcc_package_version" make pkg-config python3.12-venv \
   libbluetooth-dev libbz2-dev libexpat1-dev libffi-dev libgdbm-dev \
   libgdbm-compat-dev liblzma-dev libncurses-dev libreadline-dev libsqlite3-dev \
   libssl-dev uuid-dev zlib1g-dev
@@ -60,8 +64,10 @@ ln -s /usr/bin/gcc-13 "$state/compiler/gcc"
 ln -s /usr/bin/g++-13 "$state/compiler/g++"
 export PATH="$state/compiler:/usr/bin:$PATH"
 printf '%s  %s\n' \
-  1b99826121ae6682a634e5efe09bd3e3df58ce58e0b28f849114ab5b89139c26 "$(command -v gcc)" \
-  5d1679131184e2de4435b426eb264bf13472fe026db8e5c6bc97445814e8e2f4 "$(gcc -print-prog-name=cc1)" \
+  d32b775cee11c3940d0ae8ca0cac87a0ff7d0506792b036100172134e8c0337c "$(command -v gcc)" \
+  ad9c7cecc1abde5f9da20189dad25b53bf0ff1c6abd7cfed5545455bbd7b1fc7 "$(command -v g++)" \
+  c87315fd12a233defa1fbab18ccec8eb47b621e392e16ecb4dd87d323459df50 "$(gcc -print-prog-name=cc1)" \
+  c532b1934378fc6526caa247656a2fe3d699a2a8c3c4fab7e3531a0a8d0c41a6 "$(g++ -print-prog-name=cc1plus)" \
   | sha256sum --check
 python3.12 -c 'import sys; assert sys.version_info[:3] == (3, 12, 3)'
 
