@@ -85,6 +85,21 @@ def test_native_routes_and_claims_are_generated_from_one_policy():
     assert not ({"boxing", "cuda", "nvidia", "metax"} & set(native.values()))
 
 
+@pytest.mark.parametrize("vendor_kernels", [False, True])
+def test_output_adapters_follow_the_native_functional_routes(vendor_kernels):
+    generator = load("scripts/codegen/gen_vendor_confs.py", "metax_out_confs")
+    base = generator.parse_conf(ROOT / "torch_fl/configs/backends_metax.conf")
+    lines = generator.render_native_host_config(
+        "metax", base, vendor_kernels=vendor_kernels
+    ).splitlines()
+    for op in ("add.out", "cat.out"):
+        assert base[op] == "none"
+        assert f"{op} = flaggems" in lines
+    assert "add.Tensor = flaggems" in lines
+    cat = "metax" if vendor_kernels else "flaggems"
+    assert f"cat = {cat}" in lines
+
+
 def test_native_claim_generation_rejects_an_unavailable_kernel():
     registration = load(
         "scripts/codegen/codegen_flaggems_register.py", "metax_native_missing"
