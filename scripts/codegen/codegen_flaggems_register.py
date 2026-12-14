@@ -337,19 +337,18 @@ def main():
     kernel_ops = flaggems_kernel_ops()
 
     stale = []
-    for platform in PLATFORMS:
-        text = render(platform, wrappers, kernel_ops)
-        out = GENERATED.parent / PLATFORM_REGISTRATIONS[platform]["flaggems"]
-        native_out = GENERATED / f"register_flaggems_{platform}_native_host.inc"
-        native_text = (
-            render_native_hosts(platform, wrappers, kernel_ops)
-            if platform in NATIVE_HOST_FLAGGEMS_OPS
-            else None
-        )
-
-        outputs = [(out, text)]
-        if native_text is not None:
-            outputs.append((native_out, native_text))
+    # Iluvatar has a separate generator for its ordinary registrations. Only
+    # the additional Native Host claims belong to this shared generator.
+    for platform in dict.fromkeys((*PLATFORMS, *NATIVE_HOST_FLAGGEMS_OPS)):
+        outputs = []
+        if platform in PLATFORMS:
+            out = GENERATED.parent / PLATFORM_REGISTRATIONS[platform]["flaggems"]
+            outputs.append((out, render(platform, wrappers, kernel_ops)))
+        if platform in NATIVE_HOST_FLAGGEMS_OPS:
+            native_out = GENERATED / f"register_flaggems_{platform}_native_host.inc"
+            outputs.append(
+                (native_out, render_native_hosts(platform, wrappers, kernel_ops))
+            )
         if platform == "tsingmicro":
             outputs.append(
                 (
@@ -364,7 +363,7 @@ def main():
                     stale.append(path.relative_to(REPO))
                 else:
                     path.write_text(expected)
-        if args.check:
+        if args.check or platform not in PLATFORMS:
             continue
 
         registered, no_kernel = target_ops(platform, wrappers, kernel_ops)
