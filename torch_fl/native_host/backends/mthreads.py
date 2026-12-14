@@ -61,6 +61,10 @@ def _prepare(source, metadata, driver):
     if getattr(metadata, "debug_launch_hidden_arg", False):
         raise RuntimeError("native MUSA hosts do not support debugger arguments")
 
+    # The published ABI reserves a null profile pointer, not a workspace.
+    if getattr(metadata, "profile_scratch_size", 0):
+        raise ValueError("native MUSA hosts do not support profile scratch")
+
     def position(key):
         if isinstance(key, str):
             return source.fn.arg_names.index(key)
