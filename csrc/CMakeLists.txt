@@ -625,6 +625,7 @@ set(_torch_fl_link_libs torch_cpu_library torch_python_library flagos ${CUDA_RUN
 if(FLAGOS_NATIVE_HOSTS AND (_flagos_is_cuda OR _flagos_is_ppu))
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_CUDA_GRAPHS=1)
   target_sources(${LIBRARY_NAME} PRIVATE native_host/cuda_graph.cc)
+  install(FILES include/flagos_cuda_graph.h DESTINATION include)
 endif()
 if(_flagos_is_cuda)
   if(FLAGOS_NATIVE_HOSTS)

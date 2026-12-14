@@ -15,10 +15,9 @@
 #pragma once
 
 #include <cstdint>
-#include <memory>
 #include <optional>
 
-#include <flagos.h>
+#include <flagos_cuda_graph.h>
 #include <macros.h>
 
 namespace c10::flagos {
@@ -28,20 +27,5 @@ Error_t cuda_graph_device_malloc(void** ptr, size_t size);
 bool cuda_graph_capture_active() noexcept;
 FLAGOS_EXPORT bool is_current_cuda_stream_capturing();
 FLAGOS_EXPORT void check_cuda_graph_rng();
-
-// The binding scopes recording to one synchronous call on the calling thread.
-class FLAGOS_EXPORT NativeCudaGraph final {
- public:
-  NativeCudaGraph();
-  ~NativeCudaGraph();
-
-  void end_capture();
-  void replay();
-  void reset();
-
- private:
-  struct State;
-  std::unique_ptr<State> state_;
-};
 
 }  // namespace c10::flagos

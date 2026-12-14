@@ -1234,6 +1234,14 @@ class BuildExtWithCmake(_build_ext):
             "lib/flagos_platform",
             "include/flagos.h",
         ]
+        wheel_package = Path(self.build_lib) / "torch_fl"
+        graph_header = "include/flagos_cuda_graph.h"
+        if build_config["native_hosts"] and build_config["platform"] in ("cuda", "ppu"):
+            relative_paths.append(graph_header)
+        else:
+            # A previous build can leave the optional header in either tree.
+            (Path(BASE_DIR) / "torch_fl" / graph_header).unlink(missing_ok=True)
+            (wheel_package / graph_header).unlink(missing_ok=True)
         patterns = ["lib/*.so*", "lib/*.dylib*", "lib/*.dll", "lib/*.lib"]
         if FLAGOS_ACCELERATOR == "cuda" and os.environ.get("FLAGOS_NVIDIA_FA3_SOURCE"):
             patterns.append("lib/flash_attn_3_nv/*")
@@ -1258,7 +1266,6 @@ class BuildExtWithCmake(_build_ext):
                 destination = os.path.join(self.build_lib, "torch_fl", relative_path)
                 self.mkpath(os.path.dirname(destination))
                 self.copy_file(source, destination)
-        wheel_package = Path(self.build_lib) / "torch_fl"
         self.mkpath(str(wheel_package))
         self.copy_file(
             os.path.join(SOURCE_DIR, "cmake", "flagos_platforms.json"),

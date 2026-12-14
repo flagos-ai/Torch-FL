@@ -993,6 +993,52 @@ def test_ordinary_wheel_clears_stale_native_host_stage(
 
 
 @pytest.mark.parametrize(
+    "platform,native_hosts,ships_graph",
+    [
+        ("cuda", True, True),
+        ("ppu", True, True),
+        ("ppu", False, False),
+        ("ascend", True, False),
+    ],
+)
+def test_wheel_stages_cpp_cuda_graph_header(
+    monkeypatch, tmp_path, clean_kernel_env, platform, native_hosts, ships_graph
+):
+    _, kwargs = _load_setup(monkeypatch)
+    command_type = kwargs["cmdclass"]["build_ext"]
+    source = tmp_path / "source/torch_fl/include/flagos_cuda_graph.h"
+    source.parent.mkdir(parents=True)
+    source.write_text("header installed by CMake")
+    stage = tmp_path / "wheel/torch_fl/include/flagos_cuda_graph.h"
+    stage.parent.mkdir(parents=True)
+    if not ships_graph:
+        stage.write_text("header from an earlier build")
+
+    setup_globals = command_type.run.__globals__
+    monkeypatch.setitem(setup_globals, "BASE_DIR", str(tmp_path / "source"))
+    monkeypatch.setitem(
+        setup_globals,
+        "build_deps",
+        lambda **kwargs: _build_config(platform, "flaggems", native_hosts=native_hosts),
+    )
+    monkeypatch.setitem(setup_globals, "_write_compatibility_manifest", lambda *a: None)
+    monkeypatch.setattr(command_type, "_prepare_nccl_extension", lambda self: None)
+    monkeypatch.setattr(command_type, "_build_native_hosts", lambda self: None)
+    monkeypatch.setattr(build_ext, "run", lambda self: None)
+
+    command = command_type(Distribution(kwargs))
+    command.ensure_finalized()
+    command.build_lib = str(tmp_path / "wheel")
+    command.run()
+
+    if ships_graph:
+        assert stage.read_bytes() == source.read_bytes()
+    else:
+        assert not source.exists()
+        assert not stage.exists()
+
+
+@pytest.mark.parametrize(
     "vendor, requirement, supported",
     [
         ("cambricon", "triton==3.4.0+mlu2.1.1", True),
