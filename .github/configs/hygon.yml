@@ -18,10 +18,8 @@ display_name: Hygon DCU
 setup_script: .github/scripts/set_env.sh
 setup_platform: hygon
 
-# Keep the known Torch 2.10-compatible development image until a compatible
-# runtime is available. The CI job creates fresh isolated venvs through
-# the shared provisioning, package-reuse and pip-cache helpers.
-ci_image: harbor.baai.ac.cn/flagos-dev/pytorch-plugin-fl:manual-20260816-dcu-ci
+# Official DTK 26.04 runtime for the isolated DCU CI environment.
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-hygon-dtk26.04:2.3.0
 
 runner_labels:
   - hg-8g-cicd-pytorch

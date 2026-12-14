@@ -612,12 +612,12 @@ def test_runtime_compiler_reuse_requires_local_matching_provider(tmp_path, state
     assert (done.returncode == 0) == (state == "local"), done.stderr
 
 
-def test_musa_selects_the_verified_runtime_without_changing_the_build_contract():
+def test_musa_selects_the_published_runtime_tag():
     import yaml
 
     config = yaml.safe_load((REPO_ROOT / ".github/configs/mthreads.yml").read_text())
-    assert config["ci_image"].endswith(
-        ":2.3.0@sha256:1870e059f98d95465009f55db78d723cf77640b211ff1c5f1378d59b8e200c27"
+    assert config["ci_image"] == (
+        "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0"
     )
     assert config["setup_platform"] == "mthreads"
     assert config["runner_labels"] == ["mt-8g-cicd-pytorch"]

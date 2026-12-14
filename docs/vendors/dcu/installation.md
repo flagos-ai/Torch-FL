@@ -90,13 +90,14 @@ structured metadata to allocate the result on FlagOS storage.
 
 ## CI image and isolated environment
 
-DCU CI retains the Torch 2.10-compatible development image
-`harbor.baai.ac.cn/flagos-dev/pytorch-plugin-fl:manual-20260816-dcu-ci`.
-The official DTK 26.10 runtime trial used vendor Torch 2.13 device libraries
-with CPU Torch 2.10 and failed the bundle's symbol ABI guard. That runtime is
-not selected until a compatible cohort is available.
+DCU CI is trialing the official
+[`hygon-dtk26.04:2.3.0` runtime](https://flagos-ai.github.io/release-info/zh-cn/runtime/hygon-dtk26.04/).
+The Native Host build checks the runtime's vendor Torch
+`2.10.0+das.opt1.dtk2604.2608131652.g28498c`, its exact Git revision and HIP `6.3.26113`.
+Hardware CI validates the new build against the existing ABI and operator
+precision tests.
 
-The retained image supplies Python 3.10, DTK and the vendor device libraries.
+The runtime image supplies Python 3.10, DTK and the vendor device libraries.
 Each job creates a fresh isolated venv through the shared
 `create_runtime_venv` helper; the image's prebuilt `/opt/torch-fl-dcu-venv` is
 not reused as the test environment. Compatible RECORD-owned Python packages
@@ -107,14 +108,12 @@ pip download-cache and cache-failure recovery mechanisms remain enabled.
 The frontend remains CPU Torch 2.10.0, with FlagTree `0.7.0+hcu3.6` and the
 shared FlagGems pin. The hook rejects a vendor Torch base version that differs
 from the selected CPU frontend. It records SDK metadata only from a verified
-version supplied by the sourced SDK; the current image reports `2604`.
+version supplied by the sourced SDK.
 FlagCX remains deferred under the functional-CI policy.
 
 The ordinary runtime version/dispatch checks, symbol ABI guard, decoupled
 computation checks and separate full-vendor-core legacy smoke are enabled.
-Returning to the old image removes the known cross-version ABI mismatch.
-Compatibility with the fresh venv and current checkout still requires a
-complete hardware CI run.
+Hardware CI determines whether the runtime image can pass the current checks.
 
 ## Verification
 

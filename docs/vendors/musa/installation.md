@@ -20,18 +20,16 @@ The MUSA toolkit provides:
 
 ### CI runtime image
 
-The MUSA lane selects the official `2.3.0` runtime, pinned to
-`sha256:1870e059f98d95465009f55db78d723cf77640b211ff1c5f1378d59b8e200c27`:
+At container startup, the MUSA lane pulls the official `2.3.0` runtime tag.
+The container initialization log records the resolved digest.
 
 ```text
 harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0
 ```
 
 The image provides MUSA 5.2.0, muDNN 3.4.0, Python 3.10, FlagTree
-`0.7.0+mthreads3.6`, and FlagGems `5.4.0`. Its muDNN image layer was inspected
-directly and contains the `mudnncxx/` C++ headers and native libraries. The
-setup hook still requires the muDNN and muRAND headers/libraries before any
-provisioning; missing assets are an error, not a reason to disable native ops.
+`0.7.0+mthreads3.6`, and FlagGems `5.4.0`. The setup hook checks that muDNN
+and muRAND headers and libraries are present before provisioning.
 
 The `mt-8g-cicd-pytorch` runner pool uses the `5.2.0-server` host driver required
 by this runtime. The hardware job verifies device discovery, native linking,

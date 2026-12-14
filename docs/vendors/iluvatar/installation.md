@@ -25,8 +25,8 @@ This CI adaptation changes no operator routes or expected numeric results.
 The hook creates a fresh job-local Python 3.12 venv under
 `${RUNNER_TEMP}/torch-fl-iluvatar-${CI_STAGE}` (or `TORCH_FL_VENV_ROOT`). System
 and user site packages are disabled. The official runtime's `/flagos` contains
-vendor Torch `2.10.0+corex.4.5.0.20260804`; it stays outside CI, which installs
-the official `2.10.0+cpu` wheel instead. No vendor libtorch is copied or loaded.
+vendor Torch `2.13.0+corex.5.0.1`. The isolated CI venv uses the official
+`2.10.0+cpu` wheel.
 
 Before installing packages, the shared `seed_runtime.py` copies compatible
 distributions from the runtime by their RECORD entries. Each copy is independent;
@@ -94,8 +94,7 @@ one implementation in the common checker; there is no separate verifier CLI.
 
 ## Host device access
 
-The inspected u121 host has 16 BI-V150 cards, Ubuntu 20.04, driver/IX-ML 5.0.0
-and CoreX SDK 4.5.0. The current CI configuration uses privileged access with
+The COREX 5.0.1 runtime targets BI-V150 with host driver 5.0.1. CI uses privileged access with
 explicit runc, unlimited memlock and 16 GiB shared memory. This exposes the
 compute nodes and `/dev/itrctl` required by `cuInit` without a redundant
 per-device mapping list. CI no longer imposes the historical physical-card
@@ -103,35 +102,21 @@ per-device mapping list. CI no longer imposes the historical physical-card
 gate requires at least two visible devices, with no upper bound. This access
 change still needs validation on the hardware runner.
 
-Read-only mounts from `/usr/local/corex-4.5.0` provide:
-
-- `lib64/libcuda.so.1` and `lib64/libixml.so` at the runtime's
-  `/usr/local/corex/lib/` paths;
-- `bin/ixsmi` at `/usr/local/corex/bin/ixsmi`.
-
-Omitting `/dev/itrctl` caused initialization error 1001 even with compute nodes
-mapped. The old development base's zero-byte ixsmi placeholder caused Triton's matmul clock
-query to fail; the real host tool is required. The new runtime ships driver
-user-space libraries under `lib`, so mounts target that directory to prevent
-the image's copies from preceding the host's matching driver. These mounts remain necessary
-with the independent runtime. The SDK header probe uses native
-`ixblasDataType_t` and `IX_R_16BF`, matching upstream's corrected type handling.
+The image supplies `libcuda.so.1` and `libixml.so` in `/usr/local/corex/lib`
+and the `/usr/local/corex/bin/ixsmi` executable for Triton's matmul clock
+queries. The SDK header probe checks `ixblasDataType_t` and `IX_R_16BF`.
 
 ## CI image and runtime acceptance
 
-CI uses the official COREX 4.5.0 runtime 2.3.0, pinned to the registry manifest
-inspected on 2026-11-10:
+CI follows the `2.3.0` tag of the official COREX 5.0.1 runtime.
 
 ```text
-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex4.5.0:2.3.0@sha256:41e27e638326bfe97adc45e35dcb8cfacd27487a15d3ce395f005be84f62e08d
+harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex5.0.1:2.3.0
 ```
 
-Its [official package list](https://github.com/flagos-ai/build-infra/blob/main/docs/content/zh-cn/runtime/iluvatar-corex4.5.0.md)
-and [base build recipe](https://github.com/flagos-ai/build-infra/blob/main/base/iluvatar-corex4.5.0)
-describe Python 3.12, the SDK, compiler and driver layout. CI uses the image
-directly; no derived image or Dockerfile is needed. Revision `90aa16f` passed
-the full new-runtime lane, including native build, wheel validation/installation
-and integration tests. The older results below document the bring-up history.
+The [official release notes](https://flagos-ai.github.io/release-info/zh-cn/runtime/iluvatar-corex5.0.1/) describe Python 3.12,
+the SDK, compiler and driver layout. Revision `90aa16f` passed the
+native build, wheel validation and integration tests on COREX 4.5.0.
 There is no Iluvatar boxing lane;
 the build and environment assertions keep boxing disabled.
 

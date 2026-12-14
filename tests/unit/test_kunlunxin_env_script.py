@@ -17,7 +17,14 @@ HOOK = ROOT / ".github/scripts/hooks/set_env_kunlunxin.sh"
 
 
 def run_hook(
-    tmp_path, *, prepared=True, pip_ready=True, fail="", stage="build", target="ci"
+    tmp_path,
+    *,
+    prepared=True,
+    pip_ready=True,
+    fail="",
+    stage="build",
+    target="ci",
+    runtime_python_312=False,
 ):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -28,7 +35,8 @@ def run_hook(
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
     image = tmp_path / "image"
-    xdnn = image / "lib/python3.10/site-packages/torch_xmlir"
+    runtime_python_version = "3.12" if runtime_python_312 else "3.10"
+    xdnn = image / f"lib/python{runtime_python_version}/site-packages/torch_xmlir"
     (xdnn / "include/xdnn_pytorch").mkdir(parents=True)
     (xdnn / "include/xdnn_pytorch/xdnn_pytorch.h").touch()
     (xdnn / "libxdnn_pytorch.so").touch()
@@ -61,7 +69,9 @@ if [[ $# == 0 ]]; then printf 'ci-python\n'; fi
 """
     )
     ci_python.chmod(0o755)
-    vendor = image_bin / "python3.10"
+    vendor_prefix = tmp_path / "managed-python" if runtime_python_312 else image
+    vendor = vendor_prefix / "bin/python3.10"
+    vendor.parent.mkdir(parents=True, exist_ok=True)
     vendor.write_text(
         r"""#!/bin/bash
 set -e
@@ -76,16 +86,32 @@ if [[ "$1 $2" == '-I -c' ]]; then
   printf '%s\n' "$VIRTUAL_ENV/lib/python3.10/site-packages"; exit 0
 fi
 if [[ "$1 $2" == '-I -' ]]; then
-  exec "$REAL_PYTHON" -I -c 'import os,sys; sys.prefix=os.environ["IMAGE_PREFIX"]; sys.base_prefix=sys.prefix; sys.argv=["-",*sys.argv[1:]]; exec(sys.stdin.read())' "$3" "$4"
+  exec "$REAL_PYTHON" -I -c 'import os,sys; sys.prefix=os.environ["VENDOR_PREFIX"]; sys.base_prefix=sys.prefix; sys.argv=["-",*sys.argv[1:]]; exec(sys.stdin.read())' "$3" "$4" "${5:-}"
 fi
 exit 2
 """
     )
     vendor.chmod(0o755)
+    if runtime_python_312:
+        image_python = image_bin / "python"
+        image_python.write_text(
+            "#!/bin/bash\n"
+            'printf "image-python %s\\n" "$*" >> "$CALL_LOG"\n'
+            'if [[ "$1 $2" == "-I -c" ]]; then\n'
+            '  printf "%s/lib/python3.12/site-packages\\n" "$VIRTUAL_ENV"\n'
+            "else\n"
+            '  [[ "$1" == *seed_runtime.py && "$*" == *--target-python* ]]\n'
+            "fi\n"
+        )
+        image_python.chmod(0o755)
     uv = image_bin / "uv"
     uv.write_text(
         '#!/bin/bash\nprintf "uv %s\\n" "$*" >> "$CALL_LOG"\n'
         '[[ "$FAIL_PHASE" != uv ]] || exit 1\n'
+        'if [[ "$*" == "python install 3.10" ]]; then exit 0; fi\n'
+        'if [[ "$*" == "python find --system 3.10" ]]; then\n'
+        '  printf "%s\\n" "$MANAGED_PYTHON"; exit 0\n'
+        "fi\n"
         'target="${@: -1}"\nmkdir -p "$target/bin"\n'
         'cp "$CI_PYTHON" "$target/bin/python"\n'
     )
@@ -111,7 +137,10 @@ exit 2
         REAL_PYTHON=sys.executable,
         REPO_ROOT=str(repo),
         CI_STAGE=stage,
-        TORCH_FL_VENDOR_PYTHON=str(vendor),
+        TORCH_FL_VENDOR_PYTHON="" if runtime_python_312 else str(vendor),
+        VENDOR_PREFIX=str(vendor_prefix),
+        MANAGED_PYTHON=str(vendor),
+        IMAGE_PYTHON_312="1" if runtime_python_312 else "0",
         TORCH_FL_VENV_ROOT=str(tmp_path / target),
         XPU_ROOT=str(sdk),
         XDNN_ROOT="" if fail != "xdnn" else str(tmp_path / "missing"),
@@ -135,6 +164,12 @@ exit 2
 set -euo pipefail
 source "$REPO_ROOT/.github/version-pins.env"
 source "$REPO_ROOT/.github/scripts/lib/set_env_common.sh"
+command() {
+  if [[ "$IMAGE_PYTHON_312" == 1 && "$*" == "-v python3.10" ]]; then
+    return 1
+  fi
+  builtin command "$@"
+}
 install_cpu_torch() { echo cpu-torch >> "$CALL_LOG"; [[ "$FAIL_PHASE" != cpu ]]; }
 install_flagtree() { echo flagtree >> "$CALL_LOG"; [[ "$FAIL_PHASE" != flagtree ]]; }
 install_flag_gems() { echo flag-gems >> "$CALL_LOG"; [[ "$FAIL_PHASE" != gems ]]; }
@@ -197,6 +232,23 @@ def test_missing_packages_install_declared_python_build_requirements(tmp_path):
     assert any(
         row.startswith("pip ") and row.endswith("cmake>=3.19,<4") for row in calls
     )
+    assert "native-build" in calls
+
+
+def test_new_runtime_bootstraps_python310_and_uses_image_xdnn(tmp_path):
+    done, calls, env, env_file, _ = run_hook(
+        tmp_path, prepared=False, runtime_python_312=True
+    )
+    assert done.returncode == 0, done.stderr
+    assert "uv python install 3.10" in calls
+    assert "uv python find --system 3.10" in calls
+    assert any(row.startswith("vendor -m venv --clear ") for row in calls)
+    assert any(
+        row.startswith("image-python ") and "--target-python" in row for row in calls
+    )
+    assert "cpu-torch" in calls and "flagtree" in calls
+    xdnn = Path(env["IMAGE_PREFIX"]) / "lib/python3.12/site-packages/torch_xmlir"
+    assert f"XDNN_ROOT={xdnn}" in env_file.read_text().splitlines()
     assert "native-build" in calls
 
 
@@ -277,10 +329,11 @@ def test_integration_setup_does_not_add_another_native_build(tmp_path):
     assert "native-build" not in calls
 
 
-def test_lane_uses_pinned_runtime_and_prepares_tools_in_the_hook():
+def test_lane_uses_runtime_tag_and_prepares_tools_in_the_hook():
     config = yaml.safe_load((ROOT / ".github/configs/kunlunxin.yml").read_text())
-    assert config["ci_image"].endswith(
-        ":2.3.0@sha256:cc0deb9c09cd49977e754892e85f4414835d142379949cc2d66261f63b47959d"
+    assert (
+        config["ci_image"]
+        == "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0"
     )
     assert config["setup_stage"] == "build"
     assert config["integration_build_tools"] == []

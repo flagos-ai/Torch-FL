@@ -84,6 +84,13 @@ if [[ -z "$PPU_SDK" ]]; then
   exit 1
 fi
 
+export FLAGOS_SDK_VERSION="${PPU_VERSION:-}"
+FLAGOS_SDK_VERSION="${FLAGOS_SDK_VERSION#v}"
+if [[ "$FLAGOS_SDK_VERSION" != 2.2.1 ]]; then
+  echo "::error::Expected runtime PPU_VERSION=2.2.1, got ${PPU_VERSION:-unset}" >&2
+  exit 1
+fi
+
 # Use the image interpreter for venv creation and package reuse. It need not
 # have Torch: the new venv reuses or installs the official CPU wheel.
 select_runtime_python() {
@@ -190,12 +197,6 @@ export CUDA_PATH="$CUDA_HOME"
 export PPU_SDK="$PPU_SDK"
 export FLAGOS_VENDOR_TORCH_LIB=""
 export FLAGOS_VENDOR_TORCH_VERSION=""
-export FLAGOS_SDK_VERSION="${PPU_VERSION:-}"
-FLAGOS_SDK_VERSION="${FLAGOS_SDK_VERSION#v}"
-if [[ "$FLAGOS_SDK_VERSION" != 2.1.0 ]]; then
-  echo "::error::Expected runtime PPU_VERSION=v2.1.0, got ${PPU_VERSION:-unset}" >&2
-  exit 1
-fi
 # FLAGOS_WHEEL_LOCAL is not set here: the wheel's local segment is the vendor
 # name, taken from the wheel_local column of cmake/flagos_platforms.json
 # (currently "ppu2.0.0"). The manifest records the actual SDK separately;

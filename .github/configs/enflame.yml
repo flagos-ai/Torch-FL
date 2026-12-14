@@ -18,11 +18,8 @@ display_name: Enflame GCU
 setup_script: .github/scripts/set_env.sh
 setup_platform: enflame
 
-# Official TOPS 1.10.6 runtime 2.3.0, pinned to the inspected manifest.
-# Requires a compatible host driver; the container does not replace it.
-# The hook creates an independent CPU-Torch 2.10 venv and selectively copies
-# compatible Python packages, leaving torch-gcu and Torch 2.11 in /flagos.
-ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-enflame-tops1.10.6@sha256:69dabebaf536625255183c389c53f2cf6c2de0727b0989140dff4451941d301a
+# Official TOPS 1.9.29 runtime with an isolated CPU-Torch 2.10 CI venv.
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-enflame-tops1.9.29:2.3.0
 
 runner_labels:
   - sy-8g-cicd-pytorch

@@ -12,8 +12,8 @@ The ordinary MetaX wheel uses FlagGems on the MACA runtime. The optional native-
 
 The MetaX CI lane uses the official
 [`metax-maca3.8.1.3` runtime 2.3.0](https://flagos-ai.github.io/release-info/zh-cn/runtime/metax-maca3.8.1.3/),
-pinned by OCI-index digest in `.github/configs/metax.yml`. The release lists
-host driver 3.9.6; replacing the image does not replace the host kernel driver.
+using the `2.3.0` tag in `.github/configs/metax.yml`. The release lists
+host driver 3.9.6.
 The hook prints `mx-smi` when available for hardware-runner verification.
 
 The image carries Python 3.12 and vendor Torch 2.10.0+metax3.8.1.0. CI

@@ -10,8 +10,10 @@ Ascend NPU uses native CANN ACLNN operator kernels, not CUDA boxing. The platfor
 - **Operating System**: Linux (aarch64 verified in CI; x86_64 on real hardware)
 - **Device node**: `/dev/davinci_manager` and `/dev/davinci*` devices must be accessible
 
-CI uses `harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c:2.3.0@sha256:274909c4a51f99d7aef06349555cd8481e068f40b3213c3facc2d1c90cf155e4`
-directly. The Ascend setup hook creates an isolated venv and copies the runtime's
+At container startup, CI pulls the published
+`harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c:2.3.0` tag.
+The container initialization log records the resolved digest.
+The Ascend setup hook creates an isolated venv and copies the runtime's
 CPU PyTorch, FlagTree, FlagGems and NumPy wheels when their versions match the
 CI requirements. Copies are limited to each distribution's recorded files;
 neither the runtime's site-packages directory nor its real `torch_npu` is exposed

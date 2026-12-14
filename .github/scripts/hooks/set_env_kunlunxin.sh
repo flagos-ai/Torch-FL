@@ -41,15 +41,26 @@ CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
 PIP_INDEX_URL_ARG="${TORCH_FL_PIP_INDEX_URL:-$PIP_INDEX_URL_DEFAULT}"
 # Keep the CI compiler aligned with the published wheel's dependency.
 FLAGTREE_VERSION="${TORCH_FL_FLAGTREE_VERSION:-$FLAGTREE_VERSION_kunlunxin}"
+FLAGTREE_PYTHON_VERSION="$FLAGTREE_PYTHON_VERSION_kunlunxin"
 FLAGTREE_INDEX_URL="${TORCH_FL_FLAGTREE_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
 FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-kunlunxin/simple}"
 
-VENDOR_PYTHON="${TORCH_FL_VENDOR_PYTHON:-$(command -v python3.10 || true)}"
+# The runtime may use a newer Python than the published CI FlagTree wheel.
+VENDOR_PYTHON="${TORCH_FL_VENDOR_PYTHON:-$(command -v "python$FLAGTREE_PYTHON_VERSION" || true)}"
+if [[ -z "$VENDOR_PYTHON" ]] && command -v uv >/dev/null 2>&1; then
+  uv python install "$FLAGTREE_PYTHON_VERSION"
+  VENDOR_PYTHON="$(uv python find --system "$FLAGTREE_PYTHON_VERSION")"
+fi
 if [[ ! -x "$VENDOR_PYTHON" ]] || ! "$VENDOR_PYTHON" -I -c \
-    'import sys; raise SystemExit(sys.version_info[:2] != (3, 10))'; then
-  echo "::error::Kunlunxin requires Python 3.10 for the FlagTree XPU wheel" >&2
+    'import sys; raise SystemExit(".".join(map(str, sys.version_info[:2])) != sys.argv[1])' \
+    "$FLAGTREE_PYTHON_VERSION"; then
+  echo "::error::Kunlunxin requires Python $FLAGTREE_PYTHON_VERSION for the FlagTree XPU wheel" >&2
   exit 1
+fi
+IMAGE_PYTHON="${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}"
+if [[ ! -x "$IMAGE_PYTHON" ]]; then
+  IMAGE_PYTHON="$VENDOR_PYTHON"
 fi
 
 # --- XPU SDK -----------------------------------------------------------------
@@ -85,7 +96,13 @@ echo "XPU_ROOT=$XPU_ROOT"
 # directory on a P800 install) or one level down in lib/, so match the family in
 # both spots instead of pinning a filename. This is the only CUDA-shaped build
 # input that remains: it carries no kernel and is not reachable from routing.
-XCUDART_ROOT="${XCUDART_ROOT:-$XPU_ROOT/so}"
+if [[ -z "${XCUDART_ROOT:-}" ]]; then
+  XCUDART_ROOT="$XPU_ROOT/so"
+  if ! compgen -G "$XCUDART_ROOT/libcudart.so*" >/dev/null &&
+     ! compgen -G "$XCUDART_ROOT/lib/libcudart.so*" >/dev/null; then
+    XCUDART_ROOT=/usr/local/xcudart
+  fi
+fi
 XCUDART_DIR=""
 for candidate in "$XCUDART_ROOT" "$XCUDART_ROOT/lib"; do
   if compgen -G "$candidate/libcudart.so*" >/dev/null; then
@@ -130,7 +147,7 @@ else
   # below -- torch_xmlir is deliberately absent from the build interpreter
   # (see the assertion further down). Mirror setup.py::_kunlunxin_xdnn_root()'s
   # site-packages fallback, retargeted at the image venv and so resolved here
-  # (before the build venv replaces VIRTUAL_ENV). The trailing python3 probe is
+  # (before the build venv replaces VIRTUAL_ENV). The interpreter probe is
   # the same site.getsitepackages() lookup setup.py performs, for an image that
   # leaves VIRTUAL_ENV unset.
   if [[ -n "${VIRTUAL_ENV:-}" ]]; then
@@ -138,7 +155,7 @@ else
       xdnn_candidates+=("$sp/torch_xmlir")
     done
   fi
-  if sp_site="$("$VENDOR_PYTHON" -I -c 'import site; print("\n".join(p for p in site.getsitepackages() if p))' 2>/dev/null)"; then
+  if sp_site="$("$IMAGE_PYTHON" -I -c 'import site; print("\n".join(p for p in site.getsitepackages() if p))' 2>/dev/null)"; then
     while IFS= read -r sp; do
       if [[ -n "$sp" ]]; then
         xdnn_candidates+=("$sp/torch_xmlir")
@@ -183,8 +200,8 @@ export LD_LIBRARY_PATH="$XCUDART_DIR:$XDNN_ROOT:$XDNN_ROOT/lib${LD_LIBRARY_PATH:
 # A job owns its venv. Never clear the runtime, its managed base interpreter,
 # or the checkout itself through an overridden target path.
 VENV_ROOT="${TORCH_FL_VENV_ROOT:-${RUNNER_TEMP:-$REPO_ROOT/.ci}/torch-fl-kunlunxin-${CI_STAGE}}"
-create_runtime_venv "$VENDOR_PYTHON"
-"$VENDOR_PYTHON" "$REPO_ROOT/.github/scripts/seed_runtime.py" \
+create_runtime_venv "$VENDOR_PYTHON" "" "${VIRTUAL_ENV:-}"
+"$IMAGE_PYTHON" "$REPO_ROOT/.github/scripts/seed_runtime.py" \
   --target-python "$VENV_PYTHON" \
   --torch-version "$CPU_TORCH_VERSION" \
   --flagtree-version "$FLAGTREE_VERSION" \

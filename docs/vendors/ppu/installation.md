@@ -12,18 +12,17 @@ The T-Head wheel uses FlagGems on the PPU SDK runtime.
 
 ## CI runtime environment
 
-The CI config pins the official PPU SDK 2.1.0 runtime 2.3.0 by manifest digest:
+CI uses the official PPU SDK 2.2.1 runtime and tracks the `2.3.0` tag:
 
 ```text
-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.1.0:2.3.0@sha256:35fcbd0c3777f0af1f936fc725a91be76279ea77849d192ea11d6f90c12172bc
+harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.2.1:2.3.0
 ```
 
-The [official runtime inventory](https://flagos-ai.github.io/release-info/zh-cn/runtime/thead-ppu2.1.0/)
-contains Python 3.12, vendor Torch `2.10.0+v0.1.0.ppu2.1.1`, FlagTree
-`0.7.0+ppu3.6`, FlagGems `5.4.0`, and NumPy `1.26.4`. The SDK is under
-`/usr/local/PPU_SDK`; the image build history installs MKL `2021.1.1` into
-`/usr/local/lib`. No new MKL
-installation or vendor Torch build is performed by CI.
+The [official runtime inventory](https://flagos-ai.github.io/release-info/zh-cn/runtime/thead-ppu2.2.1/)
+contains Python 3.12, vendor Torch `2.13.0+v0.2.0.ppu2.2.1`, FlagTree
+`0.7.1+ppu3.6`, FlagGems `5.4.0`, and NumPy `1.26.4`. The SDK is under
+`/usr/local/PPU_SDK`. The isolated CI environment uses its existing
+`0.7.0+ppu3.6` FlagTree pin.
 
 The platform hook creates a separate Python 3.12 venv and calls the same
 `seed_runtime.py` used by the other runtime lanes. It copies only matching,
@@ -42,7 +41,7 @@ The CI lane uses published `torch==2.10.0+cpu` and compiles the ordinary
 FlagGems wheel without a vendor Torch bundle. The image provides Python,
 system build tools and the PPU SDK; a vendor Torch package is not required.
 CI records the actual SDK
-`2.1.0` separately from the wheel label selected by the shared release table.
+`2.2.1` separately from the wheel label selected by the shared release table.
 
 `BASH_ENV=/dev/null`, empty `PYTHONPATH`, disabled user sites and disabled vendor
 backend autoload persist into later Actions steps. The job uses the shared PPU
@@ -50,12 +49,9 @@ pip download cache and its ownership/write-probe fallback with a fresh venv.
 Existing runner labels, explicit device mounts and shared-memory options are
 retained. No privileged mode or host IPC/network options are added.
 
-The official runtime lists host driver `2.0.0`, while the previous CI device tool
-reported `1.3.2-d7f5a2`. Compatibility must be established by the new-image
-hardware runs; local provisioning tests do not establish device support. The
-hook and integration checks retain real device/runtime validation, and this
-migration does not update host drivers or add test skips. Old-image green runs
-are not acceptance evidence for this new runtime.
+The official runtime lists host driver `1.3.2` for T-Head ZW810E. A previous CI
+device probe reported `1.3.2-d7f5a2`. The device and integration checks validate
+the current runner with the new runtime.
 
 ## Prerequisites
 

@@ -64,14 +64,13 @@ build requirement: any supported torch wheel works provided `XDNN_ROOT` (or
 CI uses the official runtime directly, without a derived development image:
 
 ```text
-harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0@sha256:cc0deb9c09cd49977e754892e85f4414835d142379949cc2d66261f63b47959d
+harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0
 ```
 
 The image targets P800 and host driver 5.37.1. It provides the XPU SDK, XDNN
-assets, GCC/G++ and make. Its Python 3.10, FlagTree `0.7.0+xpu3.6` and FlagGems
-`5.4.0` match the CI cohort. Its vendor Torch `2.9.0+cu129` remains outside the
-build interpreter: CI continues to use the existing official CPU Torch 2.10.0
-wheel, not a Torch source build.
+assets, GCC/G++ and make. The `2.3.0` tag currently carries Python 3.12 and
+vendor Torch `2.9.0+cu129`. CI uses Python 3.10 and the official CPU Torch
+2.10.0 wheel in a separate venv.
 
 The compiler pin is shared with the published Torch-FL wheel through
 `.github/version-pins.env`: `flagtree==0.7.0+xpu3.6`. The wheel declares this
@@ -80,8 +79,8 @@ dependency instead of ordinary `triton`, and its `Requires-Python` is
 no separate `triton` distribution is needed to satisfy the final environment
 checks.
 
-The platform hook creates a fresh job-owned venv using the image interpreter,
-with the image's uv as a fallback when Python's venv module cannot seed pip.
+The platform hook creates a fresh job-owned venv using Python 3.10. It uses
+the image's uv if that interpreter is missing or venv cannot seed pip.
 It never installs system packages with apt and refuses venv targets that overlap
 the source interpreter or contain the checkout. `seed_runtime.py` copies only
 compatible, RECORD-owned Python packages; missing or unsafe packages are

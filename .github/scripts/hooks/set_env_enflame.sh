@@ -116,8 +116,8 @@ gcu_record_runtime_sdk() {
   version="$(dpkg-query -W -f='${Version}' topsruntime)" || return 1
   version="${version#*:}"
   version="${version%%-*}"
-  if [[ "$version" != 1.10.6 ]]; then
-    echo "::error::Expected TOPS runtime 1.10.6, found $version" >&2
+  if [[ "$version" != 1.9.29 ]]; then
+    echo "::error::Expected TOPS runtime 1.9.29, found $version" >&2
     return 1
   fi
   export FLAGOS_SDK_VERSION="$version"

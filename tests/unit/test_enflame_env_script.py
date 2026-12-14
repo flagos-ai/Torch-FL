@@ -112,8 +112,9 @@ def test_venv_rejects_vendor_torch_and_system_packages(tmp_path, leak):
 @pytest.mark.parametrize(
     "version,exit_code,accepted",
     [
-        ("1.10.6-1", 0, True),
-        ("1:1.10.6-2", 0, True),
+        ("1.9.29-1", 0, True),
+        ("1:1.9.29-2", 0, True),
+        ("1.10.6-1", 0, False),
         ("1.9.10-1", 0, False),
         ("", 1, False),
     ],
@@ -129,7 +130,7 @@ def test_sdk_evidence_is_required(version, exit_code, accepted):
     )
     assert (result.returncode == 0) == accepted, result.stdout + result.stderr
     if accepted:
-        assert "SDK=1.10.6" in result.stdout
+        assert "SDK=1.9.29" in result.stdout
 
 
 def test_later_shell_cannot_reactivate_the_image(tmp_path):
@@ -149,7 +150,7 @@ def test_later_shell_cannot_reactivate_the_image(tmp_path):
         common[a:b] + "\n" + SCRIPT[start:end],
         **{name: "" for name in names if name != "PATH"},
         BASH_ENV="/dev/null",
-        FLAGOS_SDK_VERSION="1.10.6",
+        FLAGOS_SDK_VERSION="1.9.29",
         GITHUB_ENV=str(env_file),
     )
     assert result.returncode == 0, result.stderr

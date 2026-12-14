@@ -26,7 +26,7 @@ setup_stage: build
 
 # Official XRE 5.37.1 runtime. Prepare an independent Python 3.10 / CPU Torch
 # venv, selectively copying compatible Python packages from the runtime.
-ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0@sha256:cc0deb9c09cd49977e754892e85f4414835d142379949cc2d66261f63b47959d
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0
 
 runner_labels:
   - p800-8g-cicd-pytorch

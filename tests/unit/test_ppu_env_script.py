@@ -148,7 +148,7 @@ fi
         TORCH_FL_VENDOR_PYTHON=str(vendor),
         TORCH_FL_VENV_ROOT=str(tmp_path / target),
         PPU_SDK=str(sdk),
-        PPU_VERSION="v2.1.0",
+        PPU_VERSION="2.1.0" if fail == "sdk-version" else "2.2.1",
         GITHUB_ENV=str(env_file),
         GITHUB_PATH=str(path_file),
         CALL_LOG=str(calls),
@@ -224,7 +224,7 @@ def test_runtime_reuse_preserves_next_shell_isolation(
     assert rows["BASH_ENV"] == "/dev/null"
     assert rows["PYTHONPATH"] == ""
     assert rows["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "0"
-    assert rows["FLAGOS_SDK_VERSION"] == "2.1.0"
+    assert rows["FLAGOS_SDK_VERSION"] == "2.2.1"
     assert rows["FLAGOS_VENDOR_TORCH_LIB"] == rows["FLAGOS_VENDOR_TORCH_VERSION"] == ""
     assert "/host/driver" in rows["LD_LIBRARY_PATH"]
     assert "/host/include" in rows["CPATH"]
@@ -273,6 +273,7 @@ def test_uses_the_default_lane_venv(tmp_path):
     "fail",
     [
         "sdk",
+        "sdk-version",
         "python",
         "device",
         "seed",
@@ -346,11 +347,11 @@ def test_compiler_reuse_validates_version_origin_and_ppu_backend(tmp_path, state
     assert (done.returncode == 0) == (state == "local"), done.stderr
 
 
-def test_pinned_runtime_retains_device_access_and_environment_contract():
+def test_runtime_tag_retains_device_access_and_environment_contract():
     config = yaml.safe_load((ROOT / ".github/configs/thead.yml").read_text())
     assert (
         config["ci_image"]
-        == "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.1.0:2.3.0@sha256:35fcbd0c3777f0af1f936fc725a91be76279ea77849d192ea11d6f90c12172bc"
+        == "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.2.1:2.3.0"
     )
     assert config["runner_labels"] == ["flagcicd-810e"]
     assert "--privileged" not in config["container_options"]

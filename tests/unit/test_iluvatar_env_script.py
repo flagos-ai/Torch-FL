@@ -40,7 +40,7 @@ def run_hook(tmp_path, *, prepared=True, fail="", cached_occupancy=False):
     (sdk / "lib64").mkdir()
     (sdk / "include").mkdir()
     tool = sdk / "bin/ixsmi"
-    tool.write_text("#!/bin/sh\nexit 0\n")
+    tool.write_text("" if fail == "ixsmi" else "#!/bin/sh\nexit 0\n")
     tool.chmod(0o755)
     image_bin = tmp_path / "image/bin"
     image_bin.mkdir(parents=True)
@@ -150,6 +150,8 @@ def test_hook_reuses_packages_and_persists_cpu_isolation(tmp_path):
     rows = dict(row.split("=", 1) for row in env_file.read_text().splitlines())
     assert rows["FLAGOS_VENDOR_TORCH_LIB"] == ""
     assert rows["FLAGOS_VENDOR_TORCH_VERSION"] == ""
+    assert rows["FLAGOS_SDK_VERSION"] == "5.0.1"
+    assert rows["FLAGOS_WHEEL_LOCAL"] == "corex5.0.1"
     assert rows["BASH_ENV"] == "/dev/null"
     assert rows["PYTHONPATH"] == ""
     for name in ("CPATH", "LIBRARY_PATH", "LD_LIBRARY_PATH", "CMAKE_PREFIX_PATH"):
@@ -165,6 +167,13 @@ def test_hook_reuses_packages_and_persists_cpu_isolation(tmp_path):
     )
     assert result.stdout.strip() == "ci-python"
     assert Path(env["CALL_LOG"]).read_text().splitlines().count("startup") == 1
+
+
+def test_missing_image_ixsmi_stops_before_native_build(tmp_path):
+    done, calls, env, *_ = run_hook(tmp_path, fail="ixsmi")
+    assert done.returncode != 0
+    assert f"{env['COREX_PATH']}/bin/ixsmi" in done.stderr
+    assert "CPU-core-build" not in calls
 
 
 def test_missing_runtime_packages_use_cpu_torch_and_pip_fallback(tmp_path):

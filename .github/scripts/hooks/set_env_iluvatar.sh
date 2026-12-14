@@ -29,9 +29,9 @@ export FLAGTREE_VERSION="${TORCH_FL_FLAGTREE_VERSION:-$FLAGTREE_VERSION_iluvatar
 FLAGTREE_INDEX_URL="${TORCH_FL_FLAGTREE_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 export FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
 FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-iluvatar/simple}"
-# The runtime image supplies CoreX 4.5.0 independently of the
-# host kernel driver's version. Record that SDK, not the host's driver 5.0.0.
-export FLAGOS_SDK_VERSION=4.5.0
+# Record the container SDK in the wheel name and compatibility manifest.
+export FLAGOS_SDK_VERSION=5.0.1
+export FLAGOS_WHEEL_LOCAL="corex$FLAGOS_SDK_VERSION"
 
 # Metadata inspection must not import the runtime's vendor Torch. Its native
 # library paths must not leak into the isolated CPU core's build or loader.
@@ -85,11 +85,11 @@ fi
 
 ensure_runtime_requirements "$REPO_ROOT/.github/requirements-iluvatar.txt" "$PIP_INDEX_URL"
 
-# Triton matmul tuning needs the real host driver tool, not a placeholder.
+# Triton matmul tuning queries clock information through the runtime's ixsmi.
 if [[ "$CI_STAGE" == integration ]]; then
-  ixsmi_path="$(command -v ixsmi || true)"
+  ixsmi_path="$COREX_PATH/bin/ixsmi"
   if [[ ! -s "$ixsmi_path" || ! -x "$ixsmi_path" ]]; then
-    echo "::error::Mount the host CoreX bin/ixsmi read-only at /usr/local/corex/bin/ixsmi" >&2
+    echo "::error::CoreX runtime requires a nonempty executable at $ixsmi_path" >&2
     exit 1
   fi
 fi
@@ -203,7 +203,7 @@ export_ci_env PATH VIRTUAL_ENV BASH_ENV PYTHONPATH PYTHONNOUSERSITE COREX_PATH C
   FLAGOS_ACCELERATOR FLAGOS_BUILD_VENDOR FLAGOS_BUILD_FLAGGEMS \
   FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_TILEOPS \
   FLAGOS_SKIP_CUDA_ASSETS FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_JOBS \
-  FLAGTREE_VERSION FLAGGEMS_VERSION PIP_CONSTRAINT FLAGOS_SDK_VERSION FLAGOS_VENDOR_TORCH_VERSION \
+  FLAGTREE_VERSION FLAGGEMS_VERSION PIP_CONSTRAINT FLAGOS_SDK_VERSION FLAGOS_WHEEL_LOCAL FLAGOS_VENDOR_TORCH_VERSION \
   FLAGOS_VENDOR_TORCH_LIB TORCH_DEVICE_BACKEND_AUTOLOAD CPATH LIBRARY_PATH LD_LIBRARY_PATH \
   CMAKE_PREFIX_PATH
 echo "Iluvatar dependency preparation completed in $((SECONDS - ILUVATAR_PREPARE_STARTED))s"
