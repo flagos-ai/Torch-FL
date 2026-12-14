@@ -1801,6 +1801,7 @@ at::Tensor NegKernelMps(const at::Tensor& self) {
   if (out.numel() == 0) {
     return out;
   }
+  if (mps::RunMetalUnary(out, self_c, "neg")) return out;
   const bool ran = mps::MpsRunGraph(
       mps::MpsGraphKey("neg"),
       {self_c},
@@ -1826,6 +1827,7 @@ at::Tensor SinKernelMps(const at::Tensor& self) {
   if (out.numel() == 0) {
     return out;
   }
+  if (mps::RunMetalUnary(out, self_c, "sin")) return out;
   const bool ran = mps::MpsRunGraph(
       mps::MpsGraphKey("sin"),
       {self_c},
