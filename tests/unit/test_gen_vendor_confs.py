@@ -310,6 +310,13 @@ def test_musa_registers_all_flaggems_ops_except_known_failures():
     assert not unrouted, f"FlagGems ops left with no route: {unrouted}"
 
 
+def test_mthreads_bool_mul_routes_to_flaggems():
+    routes = g.build_all(CONF_DIR)["mthreads"][1]
+    assert routes["mul.Tensor"] == "mthreads; Bool:flaggems"
+    assert routes["mul.Scalar"] == "mthreads"
+    assert routes["mul_.Tensor"] == "mthreads"
+
+
 def test_ascend_matmul_is_native_though_absent_from_its_inc():
     """matmul is claimed straight from register.cc under `#if defined(USE_ASCEND)`
     so the call hits fused aclnnMatmul instead of decomposing. WrapperMatmul
