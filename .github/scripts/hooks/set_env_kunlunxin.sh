@@ -76,7 +76,13 @@ echo "XPU_ROOT=$XPU_ROOT"
 # directory on a P800 install) or one level down in lib/, so match the family in
 # both spots instead of pinning a filename. This is the only CUDA-shaped build
 # input that remains: it carries no kernel and is not reachable from routing.
-XCUDART_ROOT="${XCUDART_ROOT:-$XPU_ROOT/so}"
+if [[ -z "${XCUDART_ROOT:-}" ]]; then
+  XCUDART_ROOT="$XPU_ROOT/so"
+  if ! compgen -G "$XCUDART_ROOT/libcudart.so*" >/dev/null &&
+     ! compgen -G "$XCUDART_ROOT/lib/libcudart.so*" >/dev/null; then
+    XCUDART_ROOT=/usr/local/xcudart
+  fi
+fi
 XCUDART_DIR=""
 for candidate in "$XCUDART_ROOT" "$XCUDART_ROOT/lib"; do
   if compgen -G "$candidate/libcudart.so*" >/dev/null; then
@@ -171,24 +177,17 @@ export LIBRARY_PATH="$XCUDART_DIR${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$XCUDART_DIR:$XDNN_ROOT:$XDNN_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 # --- Isolated interpreter ----------------------------------------------------
-# 3.10 specifically: the FlagTree XPU wheel is published for cp310 only, so a
-# 3.12 venv would simply fail to resolve flagtree at pip time. Prefer the
-# interpreter the wheel needs instead of discovering that later.
-VENDOR_PYTHON="${TORCH_FL_VENDOR_PYTHON:-}"
-if [[ -z "$VENDOR_PYTHON" || ! -x "$VENDOR_PYTHON" ]]; then
-  for candidate in python3.10 python3 python; do
-    if command -v "$candidate" >/dev/null 2>&1; then
-      VENDOR_PYTHON="$(command -v "$candidate")"
-      break
-    fi
-  done
+# The runtime may use a newer Python than the published CI FlagTree wheel.
+FLAGTREE_PYTHON_VERSION=3.10
+VENDOR_PYTHON="${TORCH_FL_VENDOR_PYTHON:-$(command -v "python$FLAGTREE_PYTHON_VERSION" || true)}"
+if [[ -z "$VENDOR_PYTHON" ]] && command -v uv >/dev/null 2>&1; then
+  uv python install "$FLAGTREE_PYTHON_VERSION"
+  VENDOR_PYTHON="$(uv python find --system "$FLAGTREE_PYTHON_VERSION")"
 fi
-if [[ -z "$VENDOR_PYTHON" || ! -x "$VENDOR_PYTHON" ]]; then
-  echo "::error::Unable to find a Python interpreter to bootstrap the venv"
-  exit 1
-fi
-if ! "$VENDOR_PYTHON" -c 'import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 10) else 1)'; then
-  echo "::error::Kunlunxin needs Python 3.10: the FlagTree xpu wheel is cp310-only, and $VENDOR_PYTHON is $("$VENDOR_PYTHON" -V 2>&1)"
+if [[ ! -x "$VENDOR_PYTHON" ]] || ! "$VENDOR_PYTHON" -I -c \
+    'import sys; raise SystemExit(".".join(map(str, sys.version_info[:2])) != sys.argv[1])' \
+    "$FLAGTREE_PYTHON_VERSION"; then
+  echo "::error::Kunlunxin requires Python $FLAGTREE_PYTHON_VERSION for the FlagTree XPU wheel" >&2
   exit 1
 fi
 
@@ -202,6 +201,12 @@ else
 fi
 
 VENV_PYTHON="$VENV_ROOT/bin/python"
+if ! venv_is_usable; then
+  if command -v uv >/dev/null 2>&1; then
+    uv venv --clear --seed --python "$VENDOR_PYTHON" "$VENV_ROOT" || true
+  fi
+fi
+
 if ! venv_is_usable; then
   # Keep the dependency in the chip-specific setup path so the common workflow
   # stays image agnostic; a derived CI image should still bake python3.10-venv

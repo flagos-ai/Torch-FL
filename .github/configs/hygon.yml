@@ -18,10 +18,8 @@ display_name: Hygon DCU
 setup_script: .github/scripts/set_env.sh
 setup_platform: hygon
 
-# Pinned CI image: DTK base plus the /opt/torch-fl-dcu-venv Python environment
-# used by set_env_hygon.sh. The script still falls back to creating a fresh venv
-# when the prebuilt one is absent, but the CI image should avoid network installs.
-ci_image: harbor.baai.ac.cn/flagos-dev/pytorch-plugin-fl:manual-20260816-dcu-ci
+# Official DTK 26.04 runtime for the isolated DCU CI environment.
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-hygon-dtk26.04:2.3.0
 
 runner_labels:
   - hg-8g-cicd-pytorch

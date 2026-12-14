@@ -1,14 +1,14 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-# Shared CI lane for the CoreX 4.5.0 BI-V150 host.
+# Shared CI lane for BI-V150 with the CoreX 5.0.1 driver.
 # Initial PR runs retain known runtime failures; see the bring-up guide.
 display_name: Iluvatar
 setup_script: .github/scripts/set_env.sh
 setup_platform: iluvatar
 setup_stage: integration
 
-# Operator-published manual-20261016-iluvatar-cpu-dev, confirmed 2026-10-17.
-ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex4.5.0:2.3.0@sha256:41e27e638326bfe97adc45e35dcb8cfacd27487a15d3ce395f005be84f62e08d
+# Official COREX 5.0.1 runtime with an isolated CPU-Torch CI venv.
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex5.0.1:2.3.0
 runner_labels:
   - ts-v150-cicd-pytorch
 
@@ -25,21 +25,14 @@ paths_watch:
   - .github/scripts/lib/iluvatar_packages.sh
   - .github/scripts/verify_iluvatar.py
 
-container_volumes:
-  - /usr/local/corex-4.5.0/lib64/libcuda.so.1:/usr/local/corex/lib/libcuda.so.1:ro
-  - /usr/local/corex-4.5.0/lib64/libixml.so:/usr/local/corex/lib/libixml.so:ro
-  # The base's ixsmi is an empty placeholder. Triton matmul tuning calls it.
-  - /usr/local/corex-4.5.0/bin/ixsmi:/usr/local/corex/bin/ixsmi:ro
+# The runtime image includes the COREX 5.0.1 user-space driver and ixsmi.
+container_volumes: []
 
-# These are the manually validated reservations on u121. The runner must keep
-# physical cards 8 and 9 reserved. Environment here applies to test commands;
-# Docker options also set the masks for all container steps.
 integration_environment:
   TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
 
-# /dev/itrctl is required by cuInit in addition to the compute nodes. Omitting
-# it returns error 1001 even with all 16 compute nodes mapped. No privileged
-# container is required for the cold Triton smoke test on this host.
+# Privileged access includes the compute nodes and /dev/itrctl required by
+# cuInit.
 container_options: >-
   --runtime=runc
   --privileged
@@ -74,5 +67,5 @@ environment_check:
   require_torch_backends_hook: true
   flagtree:
     version_env: FLAGTREE_VERSION
-    version_default: 0.7.0+iluvatar3.6
+    version_default: 0.7.1a1+iluvatar3.6
     triton_prefix: "3.6."

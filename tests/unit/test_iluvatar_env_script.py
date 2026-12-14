@@ -76,6 +76,12 @@ source "$2"
     rows = github_env.read_text().splitlines()
     assert "FLAGOS_VENDOR_TORCH_LIB=" in rows
     assert "FLAGOS_VENDOR_TORCH_VERSION=" in rows
+    assert "FLAGOS_SDK_VERSION=5.0.1" in rows
+    assert "FLAGOS_WHEEL_LOCAL=corex5.0.1" in rows
+    assert (
+        "CUDA_OCCUPANCY_INCLUDE_DIR:PATH="
+        in (repo / "build/CMakeCache.txt").read_text()
+    )
 
 
 def provision(tmp_path, *, tree_matches=True, gems_matches=True, failure=""):

@@ -30,8 +30,8 @@ setup_stage: build
 # flagtree/FlagGems from the FlagOS index -- so the image only has to supply
 # python3.11 + CANN + a compiler. No vendor torch is baked in and torch_npu is
 # explicitly forbidden.
-# The hosted compiler uses the same immutable ARM64 image layers.
-ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c:2.3.0@sha256:274909c4a51f99d7aef06349555cd8481e068f40b3213c3facc2d1c90cf155e4
+# Pull the published tag so CI receives rebuilds for this CANN version.
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c:2.3.0
 
 # Self-hosted Huawei (Ascend) runner registered by the teacher. The job is
 # dispatched only to a runner carrying this label.
