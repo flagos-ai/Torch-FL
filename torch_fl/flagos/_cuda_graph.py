@@ -22,7 +22,7 @@ def is_current_stream_capturing() -> bool:
     query = getattr(_C, "_is_current_cuda_stream_capturing", None)
     if query is None:
         raise NotImplementedError(
-            "CUDA capture status requires NVIDIA or T-Head Native Host"
+            "CUDA capture status requires NVIDIA or T-Head Native Host, or a graph-enabled TsingMicro build"
         )
     return query()
 
@@ -33,13 +33,15 @@ class CUDAGraph:
     Replay enqueues the recorded work on the current stream of the capture
     device. Keep the input tensors live at their original addresses and order
     producers and consumers on other streams with events or stream waits.
-    Capture-time allocations are owned by a private allocator pool.
+    Capture-time allocations are owned by a private allocator pool. TsingMicro
+    Native Host requires preallocated buffers and warmed kernels; its runtime
+    does not support relaxed capture. Keep work on one capture stream.
     """
 
     def __init__(self):
         if not hasattr(_C, "_capture_cuda_graph"):
             raise NotImplementedError(
-                "CUDA Graphs require NVIDIA or T-Head Native Host"
+                "CUDA Graphs require NVIDIA or T-Head Native Host, or a graph-enabled TsingMicro build"
             )
         self._executable = None
 

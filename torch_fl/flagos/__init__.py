@@ -316,7 +316,7 @@ def reset_peak_memory_stats(device=None):
 class Stream(torch.cuda.Stream):
     """Create a stream for the wheel's device runtime.
 
-    On Hygon and MUSA, the public constructor returns a ``torch.Stream`` backed
+    On Hygon, MUSA and native TsingMicro, the constructor returns a stream backed
     by the PrivateUse1 guard for use with APIs such as ``Tensor.record_stream``.
     """
 
@@ -324,7 +324,7 @@ class Stream(torch.cuda.Stream):
         if (
             cls is Stream
             and not kwargs
-            and _platform() in {"dcu", "musa"}
+            and _platform() in {"dcu", "musa", "tsingmicro"}
             and hasattr(_C, "_get_native_current_raw_stream")
         ):
             # FSDP passes the object directly to Tensor.record_stream. The
@@ -510,7 +510,7 @@ class Event(torch.cuda.Event):
         if platform == "cuda" and native_event:
             return torch.Event(device="flagos", enable_timing=enable_timing)
         if not _has_cuda_runtime():
-            if platform == "musa" and native_event:
+            if platform in {"musa", "tsingmicro"} and native_event:
                 return torch.Event(device="flagos", enable_timing=enable_timing)
             # One spelling of the host-clock fallback for the arms below, so they
             # differ only in which vendor class they try first.
