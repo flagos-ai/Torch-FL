@@ -92,7 +92,7 @@ are unavailable during capture.
 
 ## CUDA Graphs on Native Host
 
-CPU-only PyTorch builds with NVIDIA or T-Head Native Host expose
+CPU-only PyTorch builds with NVIDIA, T-Head or graph-capable Iluvatar Native Host expose
 `torch.flagos.CUDAGraph`. Run any lazy initialization before capture and keep
 the graph's input tensors alive at their original addresses. Capture runs on
 the current non-default FlagOS stream. Replay enqueues work on the current
@@ -122,6 +122,13 @@ inputs and outputs explicitly, and read the captured outputs after replay.
 Serialize host calls to each graph. Captured allocations use a private pool
 that is retained through executable teardown. Warm every Native Host
 pointwise specialization before capturing it.
+
+On Iluvatar the build checks the CoreX graph API by compiling and linking
+against the chosen SDK, without opening a device. A missing ABI leaves graph
+capture unavailable. Capture contiguous device-to-device copies on a
+non-default stream; blocking transfers to or from the host are not supported
+during capture. Order input changes before replay, even when replay itself
+switches streams.
 
 ## Device Queries
 
