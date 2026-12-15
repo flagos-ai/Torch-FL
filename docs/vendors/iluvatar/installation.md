@@ -22,56 +22,30 @@ it does not turn CPU torch into a CUDA build. Iluvatar remains FlagGems-primary
 with native vendor kernels, boxing disabled, and no FlagGems C++ or TileOps.
 This CI adaptation changes no operator routes or expected numeric results.
 
-The isolated `/opt/torch-fl-iluvatar-venv` disables system and user site packages.
-The image preinstalls FlagTree `0.6.2a3+iluvatar3.6` (with Triton 3.6), FlagGems
-`5.4.0` and build/test dependencies. The checkout pins FlagTree
-`0.7.0+iluvatar3.6`, so the hook replaces the image's copy on every run until a
-later image bakes it in. The hook clears inherited PYTHONPATH, checks requested
-versions against checkout pins/overrides, and replaces only mismatched
-components in the job container. A FlagTree change replaces its
-Triton provider as a pair. `pip check` validates the resulting dependencies;
-the checkout's constraints protect CPU torch. Stable dependency updates can be
-baked into a later image. SDK, Python or CPU torch changes require a rebuild.
-
-The published image still contains the old, separately staged vendor libtorch
-assets. The hook clears `FLAGOS_VENDOR_TORCH_LIB` and vendor version metadata,
-including in subsequent workflow steps. Those assets are neither selected nor
-bundled. The old Iluvatar facade helper, bundler and setup.py ABI overrides have
-been removed in favor of the upstream CPU-core implementation. A new image push
-is not required to use the existing digest with this hook. The checkout
+The hook provisions CPU Torch, FlagTree `0.7.1a1+iluvatar3.6`, and FlagGems
+`5.4.0` in the isolated `/opt/torch-fl-iluvatar-venv`. It clears inherited
+PYTHONPATH and vendor Torch metadata for that job, and runs `pip check`.
+The checkout
 [verification script](../../../.github/scripts/verify_iluvatar.py) checks the
 isolated CPU environment and installed runtime used by CI.
 
 ## Host device access
 
-The inspected u121 host has 16 BI-V150 cards, Ubuntu 20.04, driver/IX-ML 5.0.0
-and CoreX SDK 4.5.0. The validated container configuration maps `/dev/itrctl`
-and `/dev/iluvatar0` through `/dev/iluvatar15`, uses explicit runc, unlimited
-memlock and 16 GiB shared memory. Computation stays reserved to physical cards
-8 and 9 through `CUDA_VISIBLE_DEVICES=8,9`; keep that reservation on the runner.
-
-Read-only mounts from `/usr/local/corex-4.5.0` provide:
-
-- `lib64/libcuda.so.1` and `lib64/libixml.so` at matching CoreX paths;
-- `bin/ixsmi` at `/usr/local/corex/bin/ixsmi`.
-
-Omitting `/dev/itrctl` caused initialization error 1001 even with compute nodes
-mapped. The base's zero-byte ixsmi placeholder caused Triton's matmul clock
-query to fail; the real host tool is required. These mounts remain necessary
-with the independent runtime. The SDK header probe uses native
-`ixblasDataType_t` and `IX_R_16BF`, matching upstream's corrected type handling.
+The runtime targets BI-V150 with host driver 5.0.1. The privileged runc
+container can access the compute devices and `/dev/itrctl` used by `cuInit`.
+The image supplies `libcuda.so.1`, `libixml.so` and `ixsmi` under
+`/usr/local/corex`. Triton uses `ixsmi` for clock queries.
 
 ## CI image and runtime acceptance
 
-The operator published the baseline on 2026-10-17:
+CI follows the `2.3.0` tag of the official COREX 5.0.1 runtime.
 
 ```text
-harbor.baai.ac.cn/flagos-dev/pytorch-plugin-fl@sha256:bc1b3c0beb22b301ec501896ea1c77903879526fb7303358669321d609458023
+harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex5.0.1:2.3.0
 ```
 
-CI consumes this published image; image build recipes are maintained outside
-this repository. When adopting a validated replacement, update `ci_image` to
-its registry manifest digest.
+The [official release notes](https://flagos-ai.github.io/release-info/zh-cn/runtime/iluvatar-corex5.0.1/) describe the SDK,
+compiler and driver layout.
 
 The previous vendor-core lane reached the runner, built a wheel and passed
 startup and multi-device groups. Its last completed run

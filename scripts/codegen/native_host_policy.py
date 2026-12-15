@@ -405,9 +405,9 @@ _COHORTS = {
 _COHORTS["hygon"] = {
     "schema_version": 1,
     "flag_gems": "5.4.0",
-    "vendor_torch": "2.10.0+das.opt1.dtk2604.2606151054.g98b1a8",
+    "vendor_torch": "2.10.0+das.opt1.dtk2604.2608131652.g28498c",
     "vendor_source_version": "2.10.0",
-    "torch_git_version": "98b1a89bbf5bcf9572ae9e23279e6ecee92857ed",
+    "torch_git_version": "28498cd684b22c1f420f7f30c4a5e5771147ca77",
     "cpu_torch_git_version": "449b1768410104d3ed79d3bcfe4ba1d65c7f22c0",
     "hip": "6.3.26113",
     "retirement": "Remove each exception after a published FlagGems wheel passes the paired HCU precision and repeated eager performance checks for the affected model path.",

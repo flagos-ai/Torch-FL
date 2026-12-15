@@ -12,6 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# The runtime image's Bash startup script would repopulate its vendor
+# Python paths in every later step. Initialize the SDK once here and keep
+# later shells on the isolated CI environment.
+export BASH_ENV=/dev/null
+
 # Kunlun P800 XPU environment for the common build/integration workflow.
 #
 # Kunlunxin is a native PrivateUse1 backend built over the vendor XPU SDK: the
@@ -71,7 +76,13 @@ echo "XPU_ROOT=$XPU_ROOT"
 # directory on a P800 install) or one level down in lib/, so match the family in
 # both spots instead of pinning a filename. This is the only CUDA-shaped build
 # input that remains: it carries no kernel and is not reachable from routing.
-XCUDART_ROOT="${XCUDART_ROOT:-$XPU_ROOT/so}"
+if [[ -z "${XCUDART_ROOT:-}" ]]; then
+  XCUDART_ROOT="$XPU_ROOT/so"
+  if ! compgen -G "$XCUDART_ROOT/libcudart.so*" >/dev/null &&
+     ! compgen -G "$XCUDART_ROOT/lib/libcudart.so*" >/dev/null; then
+    XCUDART_ROOT=/usr/local/xcudart
+  fi
+fi
 XCUDART_DIR=""
 for candidate in "$XCUDART_ROOT" "$XCUDART_ROOT/lib"; do
   if compgen -G "$candidate/libcudart.so*" >/dev/null; then
@@ -145,6 +156,20 @@ fi
 export XDNN_ROOT
 echo "XDNN_ROOT=$XDNN_ROOT"
 
+# Runtime images can ship torch_xmlir without all of its XTDK build headers.
+if grep -Fq 'xpu/kernel/xtdk_xbf16.h' "$XDNN_ROOT/include/xdnn_pytorch/xpukernel_dtype.h" 2>/dev/null; then
+  echo "Looking for the XTDK BF16 header required by torch_xmlir"
+  xtdk_headers="$(
+    { find -L "$XPU_ROOT" "$XDNN_ROOT" /opt /usr/local -maxdepth 9 \
+      -type f -path '*/xpu/kernel/xtdk_xbf16.h' -print 2>/dev/null || true; } | sort -u
+  )"
+  if [[ -n "$xtdk_headers" ]]; then
+    printf 'XTDK BF16 header candidates:\n%s\n' "$xtdk_headers"
+  else
+    echo "::warning::XTDK BF16 header not found under the configured SDK, torch_xmlir, /opt, or /usr/local"
+  fi
+fi
+
 export FLAGOS_ACCELERATOR=kunlunxin
 export FLAGOS_BUILD_VENDOR=1
 # FLAGOS_BUILD_FLAGGEMS_CPP=0: the XPU SDK ships no FlagGems liboperators.so.
@@ -166,24 +191,17 @@ export LIBRARY_PATH="$XCUDART_DIR${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$XCUDART_DIR:$XDNN_ROOT:$XDNN_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 # --- Isolated interpreter ----------------------------------------------------
-# 3.10 specifically: the FlagTree XPU wheel is published for cp310 only, so a
-# 3.12 venv would simply fail to resolve flagtree at pip time. Prefer the
-# interpreter the wheel needs instead of discovering that later.
-VENDOR_PYTHON="${TORCH_FL_VENDOR_PYTHON:-}"
-if [[ -z "$VENDOR_PYTHON" || ! -x "$VENDOR_PYTHON" ]]; then
-  for candidate in python3.10 python3 python; do
-    if command -v "$candidate" >/dev/null 2>&1; then
-      VENDOR_PYTHON="$(command -v "$candidate")"
-      break
-    fi
-  done
+# The runtime may use a newer Python than the published CI FlagTree wheel.
+FLAGTREE_PYTHON_VERSION=3.10
+VENDOR_PYTHON="${TORCH_FL_VENDOR_PYTHON:-$(command -v "python$FLAGTREE_PYTHON_VERSION" || true)}"
+if [[ -z "$VENDOR_PYTHON" ]] && command -v uv >/dev/null 2>&1; then
+  uv python install "$FLAGTREE_PYTHON_VERSION"
+  VENDOR_PYTHON="$(uv python find --system "$FLAGTREE_PYTHON_VERSION")"
 fi
-if [[ -z "$VENDOR_PYTHON" || ! -x "$VENDOR_PYTHON" ]]; then
-  echo "::error::Unable to find a Python interpreter to bootstrap the venv"
-  exit 1
-fi
-if ! "$VENDOR_PYTHON" -c 'import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 10) else 1)'; then
-  echo "::error::Kunlunxin needs Python 3.10: the FlagTree xpu wheel is cp310-only, and $VENDOR_PYTHON is $("$VENDOR_PYTHON" -V 2>&1)"
+if [[ ! -x "$VENDOR_PYTHON" ]] || ! "$VENDOR_PYTHON" -I -c \
+    'import sys; raise SystemExit(".".join(map(str, sys.version_info[:2])) != sys.argv[1])' \
+    "$FLAGTREE_PYTHON_VERSION"; then
+  echo "::error::Kunlunxin requires Python $FLAGTREE_PYTHON_VERSION for the FlagTree XPU wheel" >&2
   exit 1
 fi
 
@@ -197,6 +215,12 @@ else
 fi
 
 VENV_PYTHON="$VENV_ROOT/bin/python"
+if ! venv_is_usable; then
+  if command -v uv >/dev/null 2>&1; then
+    uv venv --clear --seed --python "$VENDOR_PYTHON" "$VENV_ROOT" || true
+  fi
+fi
+
 if ! venv_is_usable; then
   # Keep the dependency in the chip-specific setup path so the common workflow
   # stays image agnostic; a derived CI image should still bake python3.10-venv
@@ -313,7 +337,7 @@ if [[ -n "${GITHUB_PATH:-}" ]]; then
   printf '%s\n' "$VENV_ROOT/bin" >> "$GITHUB_PATH"
 fi
 if [[ -n "${GITHUB_ENV:-}" ]]; then
-  export_ci_env PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR FLAGOS_BUILD_VENDOR FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_FLAGGEMS FLAGOS_DISABLE_CUDA_ASSETS XPU_ROOT XCUDART_ROOT XDNN_ROOT CPATH LIBRARY_PATH LD_LIBRARY_PATH
+  export_ci_env BASH_ENV PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR FLAGOS_BUILD_VENDOR FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_FLAGGEMS FLAGOS_DISABLE_CUDA_ASSETS XPU_ROOT XCUDART_ROOT XDNN_ROOT CPATH LIBRARY_PATH LD_LIBRARY_PATH
 fi
 
 cd "$REPO_ROOT"

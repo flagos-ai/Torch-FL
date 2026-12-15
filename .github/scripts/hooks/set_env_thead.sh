@@ -12,6 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# The runtime image's Bash startup script would repopulate its vendor
+# Python paths in every later step. Initialize the SDK once here and keep
+# later shells on the isolated CI environment.
+export BASH_ENV=/dev/null
+# pip must provision FlagTree into the isolated venv. The runtime's
+# /opt/flagtree is not on the test path once later shells are sanitized,
+# and pip would otherwise treat that copy as already satisfied.
+export PYTHONPATH=""
+export PYTHONNOUSERSITE=1
+# The PPU FlagCX extension links against the vendor Torch libraries.
+export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+
 # PPU (T-Head Jianwu ZW810E) environment bootstrap for CI.
 #
 # Build against the official CPU torch core and use the PPU SDK runtime.
@@ -91,69 +103,34 @@ select_vendor_python() {
     echo "::error::Unable to find the vendor Python interpreter" >&2
     exit 1
   fi
-  if ! "$candidate" -c "import torch" >/dev/null 2>&1; then
-    echo "::error::Vendor Python cannot import torch: $candidate" >&2
+  if ! "$candidate" -I -c 'import sys; raise SystemExit(sys.version_info[:2] != (3, 12))'; then
+    echo "::error::PPU FlagTree requires Python 3.12: $candidate" >&2
     exit 1
   fi
   printf '%s' "$candidate"
 }
 
 VENDOR_PYTHON="$(select_vendor_python)"
-VENDOR_INFO="$("$VENDOR_PYTHON" - <<'PY'
-import json
+# Find the installed package paths without loading the image's vendor Torch.
+VENDOR_PATHS="$("$VENDOR_PYTHON" -I - <<'PY'
+from importlib import metadata
 from pathlib import Path
-import site
-import sys
+import sysconfig
 
-import torch
-
-print(json.dumps({
-    "version": torch.__version__,
-    "base_version": torch.__version__.split("+", 1)[0],
-    "cuda": torch.version.cuda,
-    "root": str(Path(torch.__file__).resolve().parent),
-    "site": site.getsitepackages()[0],
-    "python": sys.version.split()[0],
-}, sort_keys=True))
+try:
+    root = Path(metadata.distribution("torch").locate_file("torch")).resolve()
+except metadata.PackageNotFoundError:
+    root = ""
+print(sysconfig.get_path("purelib"), root, sep="\t")
 PY
 )"
-
-readarray -t VENDOR_FIELDS < <(
-  VENDOR_INFO="$VENDOR_INFO" "$VENDOR_PYTHON" - <<'PY'
-import json
-import os
-
-info = json.loads(os.environ["VENDOR_INFO"])
-for key in ("version", "base_version", "cuda", "root", "site", "python"):
-    print(info.get(key) or "")
-PY
-)
-VENDOR_TORCH_VERSION="${VENDOR_FIELDS[0]}"
-VENDOR_TORCH_BASE_VERSION="${VENDOR_FIELDS[1]}"
-VENDOR_CUDA_VERSION="${VENDOR_FIELDS[2]}"
-VENDOR_TORCH_ROOT="${VENDOR_FIELDS[3]}"
-VENDOR_SITE="${VENDOR_FIELDS[4]}"
-VENDOR_PYTHON_VERSION="${VENDOR_FIELDS[5]}"
-VENDOR_TORCH_LIB="$VENDOR_TORCH_ROOT/lib"
+IFS=$'\t' read -r VENDOR_SITE VENDOR_TORCH_ROOT <<< "$VENDOR_PATHS"
 
 VENDOR_NVIDIA_LIBS=""
 for nvidia_lib in "$VENDOR_SITE"/nvidia/*/lib; do
   [[ -d "$nvidia_lib" ]] || continue
   VENDOR_NVIDIA_LIBS="${VENDOR_NVIDIA_LIBS:+$VENDOR_NVIDIA_LIBS:}$nvidia_lib"
 done
-
-if [[ "$VENDOR_TORCH_BASE_VERSION" != "$CPU_TORCH_VERSION" ]]; then
-  echo "::error::Vendor torch is $VENDOR_TORCH_VERSION; expected $CPU_TORCH_VERSION"
-  exit 1
-fi
-if [[ "$VENDOR_CUDA_VERSION" != "13.0" ]]; then
-  echo "::error::Vendor torch CUDA runtime is $VENDOR_CUDA_VERSION; expected 13.0"
-  exit 1
-fi
-
-echo "Vendor Python: $VENDOR_PYTHON ($VENDOR_PYTHON_VERSION)"
-echo "Vendor PyTorch: $VENDOR_TORCH_VERSION"
-echo "Vendor torch root: $VENDOR_TORCH_ROOT"
 
 # PPU build_ext runs with FLAGOS_BUILD_FLAGGEMS_CPP=OFF (setup.py cuda-branch default), so
 # the C++ FlagGems dispatch (which needs liboperators.so + FlagGemsConfig.cmake)
@@ -162,23 +139,6 @@ echo "Vendor torch root: $VENDOR_TORCH_ROOT"
 # the cuda-style FlagGems C++ asset discovery is omitted here. The runtime
 # flag_gems import for the FlagGems test step comes from the venv install further
 # down, not from the container filesystem.
-
-# PPU core libs are a local USE_CUDA=1 build, not an upstream wheel. They carry
-# the undefined symbols libtorch_fl.so needs, so they must be bundled and later
-# selected via a private torch facade at import time.
-for path in \
-  "$VENDOR_TORCH_LIB/libc10.so" \
-  "$VENDOR_TORCH_LIB/libtorch_cpu.so" \
-  "$VENDOR_TORCH_LIB/libtorch.so" \
-  "$VENDOR_TORCH_LIB/libtorch_global_deps.so" \
-  "$VENDOR_TORCH_LIB/libtorch_python.so" \
-  "$VENDOR_TORCH_LIB/libc10_cuda.so" \
-  "$VENDOR_TORCH_LIB/libtorch_cuda.so"; do
-  if [[ ! -e "$path" ]]; then
-    echo "::error::Required PPU torch asset is missing: $path"
-    exit 1
-  fi
-done
 
 # Device nodes: three classes on the runner -- /dev/alixpu (base),
 # /dev/alixpu_ctl (control), /dev/alixpu_ppu0-15 (compute). The CI container
@@ -189,8 +149,8 @@ if [[ "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" != 1 && ! -c /dev/alixpu_ppu0 ]]; the
   exit 1
 fi
 
-# PPU torch ships its own libtorch_cuda.so, so neither the build-time copy into
-# torch_fl/lib nor the runtime preload should run. Both kill switches are needed:
+# The ordinary PPU build uses the SDK's CUDA-compatible runtime.
+# Disable both the libtorch_cuda.so copy and preload:
 #   FLAGOS_SKIP_CUDA_ASSETS  -> setup.py skips the libtorch_cuda.so copy + cu12 deps
 #   FLAGOS_DISABLE_CUDA_ASSETS -> torch_fl skips the runtime ctypes preload
 export FLAGOS_SKIP_CUDA_ASSETS=1
@@ -267,11 +227,7 @@ fi
 
 # Keep the vendor FlagCX runtime available without copying the vendor torch
 # package; the active torch package remains the CPU wheel installed above.
-# `flag_gems` and `triton` are deliberately NOT in this list: the image's
-# flag_gems is a PEP 660 editable install pointing at /workspace/FlagGems (the
-# mount this script no longer requires), and its triton is the vendor build
-# (3.5.0+v0.2.0.ppu2.1.0, backends ['amd','nvidia']). Copying either would
-# shadow the FlagTree triton and the FlagGems wheel installed below.
+# The published FlagTree and FlagGems wheels installed below own those imports.
 VENV_SITE="$("$VENV_PYTHON" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
 for package in triton_kernels flagcx; do
   if [[ -d "$VENDOR_SITE/$package" ]]; then
@@ -343,7 +299,10 @@ export FLAGOS_ACCELERATOR=ppu
 export CUDA_HOME="$PPU_SDK/CUDA_SDK"
 export CUDA_PATH="$CUDA_HOME"
 export PPU_SDK="$PPU_SDK"
-export FLAGOS_VENDOR_TORCH_LIB="$VENDOR_TORCH_LIB"
+# The 2.3.0 runtime ships a newer vendor Torch than the measured precision
+# cohort selected by setup.py. Keep the default native-host build on the
+# CPU frontend and leave vendor precision to a separately measured cohort.
+export FLAGOS_VENDOR_TORCH_LIB=""
 # FLAGOS_WHEEL_LOCAL is not set here: the wheel's local segment is the vendor
 # name, taken from the wheel_local column of cmake/flagos_platforms.json
 # ("thead", the Nexus lane PPU publishes to). Setting it here would make the
@@ -359,10 +318,11 @@ export FLAGOS_BUILD_FLAGGEMS_CPP=0
 export FLAGCX_PATH="${FLAGCX_PATH:-/opt/FlagCX}"
 
 CLEAN_CMAKE_PREFIX_PATH="$(strip_vendor_paths "${CMAKE_PREFIX_PATH:-}")"
+CLEAN_CPATH="$(strip_vendor_paths "${CPATH:-}")"
 CLEAN_LIBRARY_PATH="$(strip_vendor_paths "${LIBRARY_PATH:-}")"
 CLEAN_LD_LIBRARY_PATH="$(strip_vendor_paths "${LD_LIBRARY_PATH:-}")"
 export CMAKE_PREFIX_PATH="$CPU_TORCH_ROOT/share/cmake${CLEAN_CMAKE_PREFIX_PATH:+:$CLEAN_CMAKE_PREFIX_PATH}"
-export CPATH="$CUDA_HOME/include${CPATH:+:$CPATH}"
+export CPATH="$CUDA_HOME/include${CLEAN_CPATH:+:$CLEAN_CPATH}"
 export LIBRARY_PATH="$CUDA_HOME/lib64:$PPU_SDK/lib:$PPU_SDK/lib64${CLEAN_LIBRARY_PATH:+:$CLEAN_LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64:$PPU_SDK/lib:$PPU_SDK/lib64${VENDOR_NVIDIA_LIBS:+:$VENDOR_NVIDIA_LIBS}:$CPU_TORCH_ROOT/lib${CLEAN_LD_LIBRARY_PATH:+:$CLEAN_LD_LIBRARY_PATH}"
 
@@ -402,5 +362,5 @@ fi
 if [[ -n "${GITHUB_ENV:-}" ]]; then
 
   : "${FLAGOS_BACKEND_CONFIG:=}"
-  export_ci_env PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR FLAGOS_BACKEND_CONFIG CUDA_HOME CUDA_PATH PPU_SDK FLAGOS_VENDOR_TORCH_LIB FLAGOS_SKIP_CUDA_ASSETS FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_FLAGGEMS_CPP FLAGCX_PATH CMAKE_PREFIX_PATH CPATH LIBRARY_PATH LD_LIBRARY_PATH
+  export_ci_env BASH_ENV TORCH_DEVICE_BACKEND_AUTOLOAD PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR FLAGOS_BACKEND_CONFIG CUDA_HOME CUDA_PATH PPU_SDK FLAGOS_VENDOR_TORCH_LIB FLAGOS_SKIP_CUDA_ASSETS FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_FLAGGEMS_CPP FLAGCX_PATH CMAKE_PREFIX_PATH CPATH LIBRARY_PATH LD_LIBRARY_PATH
 fi

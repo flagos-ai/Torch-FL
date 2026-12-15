@@ -25,7 +25,7 @@ setup_platform: nvidia
 # vendor-agnostic workflows, which also need Python and git in the image.
 # set_env_nvidia.sh checks the image glibc before installing FlagTree, so a future
 # rebuild on an older userland fails naming the requirement.
-ci_image: harbor.baai.ac.cn/flagos-dev/torch-fl:20261021-cuda-dev
+ci_image: harbor.baai.ac.cn/flagos-dev/torch-fl:nvidia-ci-image-2.3.0@sha256:2abb3119ad2ba7513923484428ec402f927cab85cfb969d5415266c3880129a4
 
 # The fleet-wide label for the A100 40G host this lane builds on. The host is
 # shared with vllm-plugin-FL's `a100` lane, which is why the label is not

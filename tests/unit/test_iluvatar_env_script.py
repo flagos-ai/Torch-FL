@@ -20,7 +20,9 @@ def test_hook_clears_legacy_vendor_core_for_build_and_later_steps(tmp_path):
     venv = image / "torch-fl-iluvatar-venv"
     (venv / "bin").mkdir(parents=True)
     python = venv / "bin/python"
-    python.write_text("#!/bin/bash\nexit 0\n")
+    python.write_text(
+        '#!/bin/bash\nif [[ "$*" == *"pip install"* ]]; then printf "%s\\n" "$*"; fi\n'
+    )
     python.chmod(0o755)
     (image / "torch-fl-ci").mkdir()
     (image / "torch-fl-ci/verify.py").touch()
@@ -59,6 +61,9 @@ source "$2"
             FLAGOS_VENDOR_TORCH_VERSION="vendor-version",
             FLAGTREE_VERSION_iluvatar="test-tree",
             FLAGTREE_INDEX_URL_DEFAULT="https://example.invalid/tree",
+            CPU_TORCH_VERSION_DEFAULT="2.10.0",
+            CPU_TORCH_INDEX_URL_DEFAULT="https://example.invalid/cpu",
+            PIP_INDEX_URL_DEFAULT="https://example.invalid/pypi",
             FLAGGEMS_VERSION_DEFAULT="test-gems",
             FLAGOS_WHEEL_ROOT_DEFAULT="https://example.invalid",
             PIP_CONSTRAINT="checkout-constraints",
@@ -71,9 +76,20 @@ source "$2"
     )
     assert done.returncode == 0, done.stderr
     assert "CPU-core-build" in done.stdout
+    assert "cmake==3.31.10" in done.stdout
+    assert (
+        "--index-url https://example.invalid/pypi numpy<2 PyYAML==6.0.1 sqlalchemy==2.0.48"
+        in done.stdout
+    )
     rows = github_env.read_text().splitlines()
     assert "FLAGOS_VENDOR_TORCH_LIB=" in rows
     assert "FLAGOS_VENDOR_TORCH_VERSION=" in rows
+    assert "FLAGOS_SDK_VERSION=5.0.1" in rows
+    assert "FLAGOS_WHEEL_LOCAL=corex5.0.1" in rows
+    assert (
+        "CUDA_OCCUPANCY_INCLUDE_DIR:PATH="
+        in (repo / "build/CMakeCache.txt").read_text()
+    )
 
 
 def provision(tmp_path, *, tree_matches=True, gems_matches=True, failure=""):
