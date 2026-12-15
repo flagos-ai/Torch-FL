@@ -768,22 +768,25 @@ def test_a_manifest_that_leaves_a_platform_with_no_steps_is_refused():
         )
 
 
-def test_kunlunxin_group_timeout_preserves_group_selection():
-    config = platform_config("kunlunxin")
+@pytest.mark.parametrize(
+    ("platform", "group_id", "timeout"),
+    [
+        ("kunlunxin", "portable_top_level_contracts", "300"),
+        ("iluvatar", "environment", "120"),
+    ],
+)
+def test_platform_group_timeout_preserves_group_selection(platform, group_id, timeout):
+    config = platform_config(platform)
     base = {k: v for k, v in config.items() if k != "integration_group_timeouts"}
     for profile in composer.SUPPORTED_PROFILES:
         original = composer.compose(
-            manifest(), base, "kunlunxin", platform_names(), profile
+            manifest(), base, platform, platform_names(), profile
         )
         changed = composer.compose(
-            manifest(), config, "kunlunxin", platform_names(), profile
+            manifest(), config, platform, platform_names(), profile
         )
-        group = next(
-            step
-            for step in original
-            if step["manifest_id"] == "portable_top_level_contracts"
-        )
-        group["environment"] = {"FLAGCICD_CASE_TIMEOUT": "300"}
+        group = next(step for step in original if step["manifest_id"] == group_id)
+        group.setdefault("environment", {})["FLAGCICD_CASE_TIMEOUT"] = timeout
         assert changed == original
 
 

@@ -5,6 +5,8 @@
 
 import importlib.util
 from pathlib import Path
+import subprocess
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -60,3 +62,63 @@ def test_stale_wheel_bundle_is_rejected(tmp_path):
     (package / "lib_iluvatar").mkdir(parents=True)
     with pytest.raises(AssertionError):
         verifier.assert_cpu_core(tmp_path / "torch", package, "")
+
+
+@pytest.mark.parametrize(
+    ("status", "count", "expected"), [(0, 2, 0), (0, 0, 1), (1001, 2, 1)]
+)
+def test_corex_probe_initializes_before_counting(
+    monkeypatch, capsys, status, count, expected
+):
+    runtime = Mock()
+
+    def get_device_count(pointer):
+        verifier.ctypes.cast(pointer, verifier.ctypes.POINTER(verifier.ctypes.c_int))[
+            0
+        ] = count
+        return status
+
+    runtime.cudaFree.return_value = 0
+    runtime.cudaGetDeviceCount.side_effect = get_device_count
+    loader = Mock(return_value=runtime)
+    monkeypatch.setattr(verifier.ctypes, "CDLL", loader)
+    monkeypatch.setattr(verifier, "report_corex_libraries", lambda: None)
+
+    assert verifier.probe_corex_runtime() == expected
+    loader.assert_called_once_with("libcudart.so.10.2")
+    assert [name for name, *_ in runtime.mock_calls] == [
+        "cudaFree",
+        "cudaGetDeviceCount",
+    ]
+    runtime.cudaFree.assert_called_once_with(None)
+    assert (
+        f"cudaGetDeviceCount returned {status}, count={count}"
+        in capsys.readouterr().out
+    )
+
+
+def test_corex_probe_retains_phase_if_child_cannot_be_reaped(monkeypatch, capsys):
+    process = Mock(pid=1234)
+    process.wait.side_effect = subprocess.TimeoutExpired("corex", 1)
+
+    def popen(command, *, stdout, stderr):
+        assert command[-1] == "--corex-probe-child"
+        assert stderr == subprocess.STDOUT
+        stdout.write(b"CoreX preflight: calling cudaFree(nullptr)\n")
+        stdout.flush()
+        return process
+
+    snapshot = Mock()
+    monkeypatch.setattr(verifier.subprocess, "Popen", popen)
+    monkeypatch.setattr(verifier, "report_corex_process", snapshot)
+
+    assert verifier.verify_corex() == 124
+    snapshot.assert_called_once_with(1234)
+    process.kill.assert_called_once()
+    assert process.wait.call_args_list == [
+        call(timeout=verifier._COREX_PROBE_TIMEOUT_SECONDS),
+        call(timeout=1),
+    ]
+    output = capsys.readouterr().out
+    assert "calling cudaFree(nullptr)" in output
+    assert "did not exit after SIGKILL" in output

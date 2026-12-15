@@ -14,27 +14,47 @@ ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / ".github/scripts/lib/iluvatar_packages.sh"
 
 
-def test_hook_clears_legacy_vendor_core_for_build_and_later_steps(tmp_path):
-    """Reuse the published image without carrying its vendor-core default."""
+@pytest.mark.parametrize(
+    ("stage", "runner_environment", "probe_status", "expect_probe"),
+    [
+        ("build", "self-hosted", 124, False),
+        ("integration", "github-hosted", 124, False),
+        ("integration", "self-hosted", 0, True),
+        ("integration", "self-hosted", 124, True),
+    ],
+)
+def test_hook_probes_only_hardware_and_clears_legacy_vendor_core(
+    tmp_path, stage, runner_environment, probe_status, expect_probe
+):
     image = tmp_path / "image"
     venv = image / "torch-fl-iluvatar-venv"
     (venv / "bin").mkdir(parents=True)
     python = venv / "bin/python"
-    python.write_text("#!/bin/bash\nexit 0\n")
+    python.write_text(
+        "#!/bin/bash\n"
+        'if [[ "$2" == --corex-probe ]]; then\n'
+        '  echo corex-probe\n  exit "$PROBE_STATUS"\n'
+        "fi\n"
+    )
     python.chmod(0o755)
     (image / "torch-fl-ci").mkdir()
     (image / "torch-fl-ci/verify.py").touch()
+    (image / "corex/bin").mkdir(parents=True)
+    ixsmi = image / "corex/bin/ixsmi"
+    ixsmi.write_text("#!/bin/bash\nexit 0\n")
+    ixsmi.chmod(0o755)
     repo = tmp_path / "repo"
     helpers = repo / ".github/scripts/lib"
     helpers.mkdir(parents=True)
     (helpers / "iluvatar_packages.sh").write_text(
-        "prepare_iluvatar_packages() { :; }\n"
+        "prepare_iluvatar_packages() { echo provision-packages; }\n"
     )
     hook = tmp_path / "hook.sh"
     hook.write_text(
         (ROOT / ".github/scripts/hooks/set_env_iluvatar.sh")
         .read_text()
         .replace("/opt/torch-fl-", str(image / "torch-fl-"))
+        .replace("/usr/local/corex", str(image / "corex"))
     )
     github_env = tmp_path / "github-env"
     script = r"""
@@ -52,7 +72,10 @@ source "$2"
         env=dict(
             os.environ,
             REPO_ROOT=str(repo),
-            CI_STAGE="build",
+            CI_STAGE=stage,
+            GITHUB_ACTIONS="true",
+            RUNNER_ENVIRONMENT=runner_environment,
+            PROBE_STATUS=str(probe_status),
             GITHUB_ENV=str(github_env),
             GITHUB_PATH="",
             FLAGOS_VENDOR_TORCH_LIB="/legacy/vendor/torch/lib",
@@ -69,8 +92,13 @@ source "$2"
         capture_output=True,
         text=True,
     )
-    assert done.returncode == 0, done.stderr
-    assert "CPU-core-build" in done.stdout
+    assert done.returncode == (probe_status if expect_probe else 0), done.stderr
+    lines = done.stdout.splitlines()
+    assert ("corex-probe" in lines) == expect_probe
+    if expect_probe and probe_status:
+        assert lines == ["corex-probe"]
+        return
+    assert lines[-2:] == ["provision-packages", "CPU-core-build"]
     rows = github_env.read_text().splitlines()
     assert "FLAGOS_VENDOR_TORCH_LIB=" in rows
     assert "FLAGOS_VENDOR_TORCH_VERSION=" in rows

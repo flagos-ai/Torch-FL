@@ -50,6 +50,10 @@ if [[ "$CI_STAGE" == integration ]]; then
     echo "::error::Mount the host CoreX bin/ixsmi read-only at /usr/local/corex/bin/ixsmi" >&2
     exit 1
   fi
+  # Probe the assigned runtime before provisioning or building anything.
+  if [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == self-hosted ]]; then
+    "$VENV_PYTHON" "$REPO_ROOT/.github/scripts/verify_iluvatar.py" --corex-probe
+  fi
 fi
 
 # set_env.sh replaces the baked constraints with the checkout's constraints,

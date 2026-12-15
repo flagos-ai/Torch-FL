@@ -69,6 +69,11 @@ container_options: >-
 timeout_minutes: 60
 wheel_artifact_name: wheel-iluvatar
 
+# Repeated runner stalls reached the generic 30-minute group timeout before
+# device discovery returned. Keep the two-device check and bound its wait.
+integration_group_timeouts:
+  environment: 120
+
 environment_check:
   torch_version_prefix: "2.10.0+cpu"
   cuda_version: null
