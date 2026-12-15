@@ -78,6 +78,9 @@ fi
 # which protect CPU torch without pinning FlagTree/Gems to the old image.
 # shellcheck source=.github/scripts/lib/iluvatar_packages.sh
 source "$REPO_ROOT/.github/scripts/lib/iluvatar_packages.sh"
+# The platform FlagGems wheel is installed without dependencies.
+pip_retry --index-url "${TORCH_FL_PIP_INDEX_URL:-$PIP_INDEX_URL_DEFAULT}" \
+  'numpy<2' 'PyYAML==6.0.1' 'sqlalchemy==2.0.48'
 prepare_iluvatar_packages
 
 # Use the checkout's verifier and pins, not the older copy baked into Harbor.

@@ -4,10 +4,24 @@
 
 set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+check_devices() {
+  if command -v hy-smi >/dev/null 2>&1; then
+    hy-smi -a
+  elif [[ -x /usr/local/hyhal/bin/hy-smi ]]; then
+    /usr/local/hyhal/bin/hy-smi -a
+  elif command -v rocm-smi >/dev/null 2>&1; then
+    rocm-smi
+  else
+    echo "::error::Neither hy-smi nor rocm-smi is available in the Hygon runtime" >&2
+    return 1
+  fi
+}
+
 case "${1:-}" in
+  --devices) check_devices; exit ;;
   --inplace) package_root="$repo" ;;
   --installed) package_root="${RUNNER_TEMP:?}/torch-fl-native-host-install" ;;
-  *) echo "Usage: $0 --inplace|--installed" >&2; exit 2 ;;
+  *) echo "Usage: $0 --devices|--inplace|--installed" >&2; exit 2 ;;
 esac
 mode="$1"
 cd "$package_root"
@@ -231,7 +245,7 @@ PY
 fi
 
 if [[ "$mode" == --inplace ]]; then
-  rocm-smi
+  check_devices
 fi
 
 python - <<'PY'

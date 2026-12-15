@@ -156,6 +156,20 @@ fi
 export XDNN_ROOT
 echo "XDNN_ROOT=$XDNN_ROOT"
 
+# Runtime images can ship torch_xmlir without all of its XTDK build headers.
+if grep -Fq 'xpu/kernel/xtdk_xbf16.h' "$XDNN_ROOT/include/xdnn_pytorch/xpukernel_dtype.h" 2>/dev/null; then
+  echo "Looking for the XTDK BF16 header required by torch_xmlir"
+  xtdk_headers="$(
+    { find -L "$XPU_ROOT" "$XDNN_ROOT" /opt /usr/local -maxdepth 9 \
+      -type f -path '*/xpu/kernel/xtdk_xbf16.h' -print 2>/dev/null || true; } | sort -u
+  )"
+  if [[ -n "$xtdk_headers" ]]; then
+    printf 'XTDK BF16 header candidates:\n%s\n' "$xtdk_headers"
+  else
+    echo "::warning::XTDK BF16 header not found under the configured SDK, torch_xmlir, /opt, or /usr/local"
+  fi
+fi
+
 export FLAGOS_ACCELERATOR=kunlunxin
 export FLAGOS_BUILD_VENDOR=1
 # FLAGOS_BUILD_FLAGGEMS_CPP=0: the XPU SDK ships no FlagGems liboperators.so.
