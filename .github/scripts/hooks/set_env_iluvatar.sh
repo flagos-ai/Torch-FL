@@ -72,7 +72,8 @@ if ! "$VENV_PYTHON" -c 'import torch' >/dev/null 2>&1; then
   "$VENV_PYTHON" -m pip install --upgrade pip
   install_cpu_torch
 fi
-"$VENV_PYTHON" -m pip install --upgrade pip setuptools wheel cmake ninja build patchelf pytest
+# The checkout verifier requires this CMake version in the CI venv.
+"$VENV_PYTHON" -m pip install --upgrade pip setuptools wheel 'cmake==3.31.10' ninja build patchelf pytest
 
 # set_env.sh replaces the baked constraints with the checkout's constraints,
 # which protect CPU torch without pinning FlagTree/Gems to the old image.

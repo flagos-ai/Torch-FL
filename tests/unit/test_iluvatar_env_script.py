@@ -76,6 +76,7 @@ source "$2"
     )
     assert done.returncode == 0, done.stderr
     assert "CPU-core-build" in done.stdout
+    assert "cmake==3.31.10" in done.stdout
     assert (
         "--index-url https://example.invalid/pypi numpy<2 PyYAML==6.0.1 sqlalchemy==2.0.48"
         in done.stdout
