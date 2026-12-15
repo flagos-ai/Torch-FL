@@ -378,7 +378,10 @@ def test_merger_cli_writes_the_report_path_used_by_the_workflow(tmp_path):
     assert retry["with"]["name"] == upload["with"]["name"]
     assert retry["with"]["path"] == upload["with"]["path"]
     assert retry["with"]["if-no-files-found"] == upload["with"]["if-no-files-found"]
+    assert retry["with"]["overwrite"] is True
     artifact_paths = upload["with"]["path"].splitlines()
+    assert "!${{ env.FLAGCICD_REPORT_DIR }}/environment-*.json" in artifact_paths
+    assert "!${{ env.FLAGCICD_REPORT_DIR }}/flagcx-experiment/" in artifact_paths
     assert any(
         container_path(path) == output
         for path in artifact_paths

@@ -1127,6 +1127,14 @@ def main():
     parser.add_argument("--emit-only", action="store_true")
     parser.add_argument("--launcher-only", action="store_true")
     args = parser.parse_args()
+    trace_thead_build = os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get(
+        "FLAGOS_ACCELERATOR"
+    ) in {"ppu", "thead"}
+    if trace_thead_build:
+        import faulthandler
+
+        faulthandler.dump_traceback_later(600, repeat=True)
+        print("T-Head Native Host: importing the build runtime", flush=True)
     # The vendor core must be selected before Torch loads its native libraries.
     import torch_fl  # noqa: F401
     import torch
@@ -1204,10 +1212,16 @@ def main():
             },
         }
     if not args.launcher_only:
+        if trace_thead_build:
+            print("T-Head Native Host: initializing the backend", flush=True)
         backend.initialize_runtime()
+        if trace_thead_build:
+            print("T-Head Native Host: staging Python hosts", flush=True)
         python_hosts = stage_python_hosts(
             source_root, source_dir, package, namespace, manifest, args.functions
         )
+        if trace_thead_build:
+            print("T-Head Native Host: translating Python hosts", flush=True)
         extensions.extend(translate_python_hosts(python_hosts, args.jobs))
     (package / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     license_dir = package / "licenses"
@@ -1232,6 +1246,8 @@ def main():
             )
         )
         return
+    if trace_thead_build:
+        print("T-Head Native Host: compiling extensions", flush=True)
     command = build_host_extensions(extensions, output, build_temp, args.jobs)
     if namespace != WHEEL_PACKAGE:
         stage_native_sources(backend, native_dir, package / "csrc")
@@ -1250,6 +1266,8 @@ def main():
 
         # This process is the wheel builder. Its final C++ compilation is still
         # build-time work; installed wheels always enable the compilation guard.
+        if trace_thead_build:
+            print("T-Head Native Host: compiling typed hosts", flush=True)
         backend.prepare_runtime()
         install_launcher(namespace, enforce_native_compilation=False)
         hosts = Hosts(package)

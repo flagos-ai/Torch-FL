@@ -11,9 +11,10 @@ if [[ "$ci_image" != harbor.baai.ac.cn/flagos-dev/pytorch-plugin-fl:manual-20260
       "$CPU_TORCH_VERSION_DEFAULT" != 2.10.0 ||
       "$FLAGGEMS_VERSION_DEFAULT" != 5.4.0 ||
       "$FLAGTREE_VERSION_thead" != 0.7.0+ppu3.6 ]]; then
-  echo '::warning::No Ubuntu compiler pin matches the current T-Head CI cohort.'
+  echo '::notice::No Ubuntu compiler pin matches the current T-Head CI cohort.'
   exit 1
 fi
+[[ "${1:-}" != --check-cohort ]] || exit 0
 
 state="${RUNNER_TEMP:?}/thead-native-host"
 inputs="$state/inputs"

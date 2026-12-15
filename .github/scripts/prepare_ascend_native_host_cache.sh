@@ -7,6 +7,12 @@ cd "${GITHUB_WORKSPACE:?}"
 source .github/version-pins.env
 
 image="$(awk '$1 == "ci_image:" { print $2 }' .github/configs/ascend.yml)"
+if ! python3 .github/scripts/prepare_ascend_native_host_toolchain.py --check-image "$image"; then
+  echo '::notice::No pinned ARM64 compiler layers match the current Ascend CI image.'
+  exit 1
+fi
+[[ "${1:-}" != --check-cohort ]] || exit 0
+
 state="${RUNNER_TEMP:?}/ascend-native-host"
 mkdir -p "$state/inputs" "$state/rootfs"
 python3 .github/scripts/prepare_ascend_native_host_toolchain.py "$image" "$state/inputs" &
