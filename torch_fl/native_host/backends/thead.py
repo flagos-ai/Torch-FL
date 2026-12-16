@@ -17,6 +17,17 @@ from ..backend import (
 
 
 class Backend(BackendInterface):
+    # FlagGems 5.4.0 any_dim can otherwise launch through its Python
+    # autotuner on a cold shape. Use a candidate from the published tuning
+    # domain, only for this exact kernel source; the loader validates the
+    # tuner and rejects configs outside its active domain.
+    eager_kernel_configs = {
+        (
+            "any_kernel_dim",
+            "39ac481b02d54a3aafd4d21f258c86ad7d98946b04c39373bb78e616260d0237",
+        ): dict(BLOCK_M=1, BLOCK_N=32, num_warps=4, num_stages=2, num_ctas=1),
+    }
+
     config = BackendConfig(
         vendor="thead",
         compiler_backend="ppu",

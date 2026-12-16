@@ -671,6 +671,8 @@ def test_native_host_ci_build_excludes_the_default_build(
         "elif sys.argv[1].endswith('torch-fl-preflight'):\n"
         "    with Path(os.environ['PREFLIGHT_RECEIPT']).open('a') as stream:\n"
         "        stream.write(json.dumps(sys.argv[2:]) + '\\n')\n"
+        "elif sys.argv[1].endswith('run_integration_tests.py'):\n"
+        "    print(os.environ['RUNNER_TEMP'])\n"
         "elif sys.argv[1] == '-m':\n"
         "    pass\n"
         "else:\n"
@@ -747,7 +749,9 @@ def test_native_host_ci_build_excludes_the_default_build(
             timeout=30,
         )
         assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
 
+    native_host_root = runner_temp
     if native_default:
         import yaml
 
@@ -759,12 +763,32 @@ def test_native_host_ci_build_excludes_the_default_build(
             for step in workflow["jobs"]["integration-tests"]["steps"]
             if "id" in step and "run" in step
         }
+        if vendor == "nvidia":
+            stale_wheel = runner_temp / "torch-fl-native-host-evidence/previous.whl"
+            stale_wheel.parent.mkdir()
+            stale_wheel.write_text("wheel from a previous job")
+            stale_install = runner_temp / "torch-fl-native-host-install/previous"
+            stale_install.parent.mkdir()
+            stale_install.touch()
+            run("-e", "-o", "pipefail", "-c", steps["native-host-job-dir"])
+            job_directory = (
+                github_env.read_text()
+                .removeprefix("TORCH_FL_NATIVE_HOST_JOB_DIR=")
+                .strip()
+            )
+            env["TORCH_FL_NATIVE_HOST_JOB_DIR"] = job_directory
+            native_host_root = Path(job_directory)
+            assert native_host_root.parent == runner_temp
+            assert native_host_root != runner_temp
         run("-e", "-o", "pipefail", "-c", steps["build"])
         assert not preflight_receipt.exists()
-        assert not (runner_temp / "torch-fl-native-host-install").exists()
+        assert not (native_host_root / "torch-fl-native-host-install").exists()
         run("-e", "-o", "pipefail", "-c", steps["validate"])
         run("-e", "-o", "pipefail", "-c", steps["install"])
-        env["PYTHONPATH"] = github_env.read_text().removeprefix("PYTHONPATH=").strip()
+        env_updates = dict(
+            line.split("=", 1) for line in github_env.read_text().splitlines()
+        )
+        env["PYTHONPATH"] = env_updates["PYTHONPATH"]
         built_source = receipt.read_text()
         run(str(build_script), "--test-install")
         assert receipt.read_text() == built_source
@@ -772,8 +796,17 @@ def test_native_host_ci_build_excludes_the_default_build(
             json.loads(line) for line in preflight_receipt.read_text().splitlines()
         ]
         assert [args[0] for args in preflights] == ["--wheel", "--installed"]
+        assert preflights[0][1] == str(
+            native_host_root / "torch-fl-native-host-evidence/native.whl"
+        )
         assert all("--check-build-env" in args for args in preflights)
         assert all("--check-native-host-backend" in args for args in preflights)
+        if vendor == "nvidia":
+            assert run(
+                "-e", "-o", "pipefail", "-c", steps["integration-tests"]
+            ).strip() == str(native_host_root)
+            assert stale_wheel.read_text() == "wheel from a previous job"
+            assert stale_install.is_file()
         subprocess.run(
             [
                 sys.executable,
@@ -792,7 +825,7 @@ def test_native_host_ci_build_excludes_the_default_build(
     assert cache_receipt.is_file() == cache_enabled
     assert (workspace / "dist/default.whl").read_text() == "previous default build\n"
     assert (workspace / "torch_fl/lib_metax/libtorch_cuda.so").is_file()
-    evidence = runner_temp / "torch-fl-native-host-evidence"
+    evidence = native_host_root / "torch-fl-native-host-evidence"
     assert (evidence / "native.whl").is_file()
     if vendor == "ascend":
         assert (evidence / "native-host-cache.json").is_file() == cache_enabled
@@ -805,7 +838,7 @@ def test_native_host_ci_build_excludes_the_default_build(
     assert wheel_record["plan"] == plan
     if vendor == "hygon" or native_default:
         assert not install.exists()
-        install = runner_temp / "torch-fl-native-host-install"
+        install = native_host_root / "torch-fl-native-host-install"
         assert (evidence / "installed-preflight.log").is_file()
     assert wheel_record["package"] == str((install / "torch_fl").resolve())
     assert (

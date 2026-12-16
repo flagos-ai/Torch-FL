@@ -396,9 +396,13 @@ if(_flagos_is_metax)
   list(APPEND CUDA_OCCUPANCY_SEARCH_PATHS
     "${MACA_PATH}/tools/cu-bridge/include")
 endif()
-find_path(CUDA_OCCUPANCY_INCLUDE_DIR cuda_occupancy.h
-  PATHS ${CUDA_OCCUPANCY_SEARCH_PATHS})
-if(CUDA_OCCUPANCY_INCLUDE_DIR)
+# CoreX has its own CUDA-compatible headers. Adding an NVIDIA runtime
+# directory to the whole target can shadow the CoreX BLAS declarations.
+if(NOT _flagos_is_iluvatar)
+  find_path(CUDA_OCCUPANCY_INCLUDE_DIR cuda_occupancy.h
+    PATHS ${CUDA_OCCUPANCY_SEARCH_PATHS})
+endif()
+if(NOT _flagos_is_iluvatar AND CUDA_OCCUPANCY_INCLUDE_DIR)
   target_include_directories(${LIBRARY_NAME} PRIVATE ${CUDA_OCCUPANCY_INCLUDE_DIR})
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_HAVE_CUDA_OCCUPANCY=1)
   message(STATUS "cuda_occupancy.h found: ${CUDA_OCCUPANCY_INCLUDE_DIR}")

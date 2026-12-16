@@ -21,9 +21,12 @@ def _check_thead_any_dims():
     cpu[1, 1, 2] = float("nan")
     byte = torch.zeros(cpu.shape, dtype=torch.uint8)
     byte[1, 0, 2] = 7
+    wide = torch.zeros((3, 129), dtype=torch.bfloat16)
+    wide[1, -1] = 1
     for input, dimensions in (
         (cpu, (None, (), (1,), (0, -1))),
         (byte, (None, (), (0, 2))),
+        (wide, ((1,),)),
         (torch.empty((3, 0, 2)), (None, (1,), (0, 2))),
         (torch.tensor(7, dtype=torch.uint8), (None, (), (-1,))),
     ):
@@ -33,6 +36,8 @@ def _check_thead_any_dims():
                 expected = op(input, dims, keepdim)
                 result = op(value, dims, keepdim)
                 torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+                replay = op(value, dims, keepdim)
+                torch.testing.assert_close(replay.cpu(), expected, rtol=0, atol=0)
 
     with pytest.raises(RuntimeError, match="appears multiple times"):
         op(cpu.to(device), [0, 0])

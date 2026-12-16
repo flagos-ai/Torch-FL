@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 import torch
 
@@ -22,6 +23,8 @@ LAYOUT_VIEWS = {
     "scalar": lambda x: x[0, 0, 0],
     "empty": lambda x: x[:, :0, :],
 }
+
+_CASE_TIMEOUT_SECONDS = 300
 
 
 def check_add_layout(add, dtype, layout):
@@ -90,35 +93,56 @@ def run_native_host_case(case, pytestconfig):
         elif torch_fl.native_host._model_runtime() is None:
             package = Path(runner_temp) / "torch-fl-native-host-install/torch_fl"
 
-    process = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import runpy, sys\n"
-            "from pathlib import Path\n"
-            "package = Path(sys.argv[1]).resolve()\n"
-            "sys.path.insert(0, str(package.parent))\n"
-            "import torch_fl\n"
-            "import torch\n"
-            "from torch_fl import _build_config\n"
-            "assert Path(torch_fl.__file__).resolve().parent == package\n"
-            "assert torch_fl.native_host._model_runtime() is not None\n"
-            "if getattr(_build_config, 'NATIVE_HOSTS', False):\n"
-            "    torch.ops.flagos.strict_host_routes(True)\n"
-            "runpy.run_path(sys.argv[2])[sys.argv[3]]()\n",
-            str(package),
-            case.__code__.co_filename,
-            case.__name__,
-        ],
-        env={
-            **os.environ,
-            "FLAGOS_LOG": "fallback",
-            "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
-        },
-        capture_output=True,
-        text=True,
-        timeout=300,
-        check=False,
-    )
-    assert process.returncode == 0, process.stdout + process.stderr
-    assert "[flagos cpu_fallback]" not in process.stderr, process.stderr
+    command = [
+        sys.executable,
+        "-u",
+        "-c",
+        "import faulthandler, runpy, sys\n"
+        "from pathlib import Path\n"
+        "faulthandler.dump_traceback_later(float(sys.argv[4]))\n"
+        "package = Path(sys.argv[1]).resolve()\n"
+        "sys.path.insert(0, str(package.parent))\n"
+        "import torch_fl\n"
+        "import torch\n"
+        "from torch_fl import _build_config\n"
+        "assert Path(torch_fl.__file__).resolve().parent == package\n"
+        "assert torch_fl.native_host._model_runtime() is not None\n"
+        "if getattr(_build_config, 'NATIVE_HOSTS', False):\n"
+        "    torch.ops.flagos.strict_host_routes(True)\n"
+        "runpy.run_path(sys.argv[2])[sys.argv[3]]()\n",
+        str(package),
+        case.__code__.co_filename,
+        case.__name__,
+        str(0.9 * _CASE_TIMEOUT_SECONDS),
+    ]
+    # Runtime helpers can inherit these descriptors. Files let the parent wait
+    # for the test process itself without waiting for all helpers to close pipes.
+    timeout_error = None
+    with tempfile.TemporaryDirectory(prefix="torch-fl-native-case-") as scratch:
+        stdout_path = Path(scratch) / "stdout"
+        stderr_path = Path(scratch) / "stderr"
+        with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+            try:
+                process = subprocess.run(
+                    command,
+                    env={
+                        **os.environ,
+                        "FLAGOS_LOG": "fallback",
+                        "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
+                    },
+                    stdout=stdout,
+                    stderr=stderr,
+                    timeout=_CASE_TIMEOUT_SECONDS,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as error:
+                timeout_error = error
+        output = stdout_path.read_text(errors="replace")
+        errors = stderr_path.read_text(errors="replace")
+    if timeout_error is not None:
+        raise AssertionError(
+            f"Native Host case {case.__name__} exceeded {_CASE_TIMEOUT_SECONDS}s\n"
+            f"{output}{errors}"
+        ) from timeout_error
+    assert process.returncode == 0, output + errors
+    assert "[flagos cpu_fallback]" not in errors, errors
