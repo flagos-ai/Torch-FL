@@ -21,19 +21,23 @@ def _check_thead_scatter():
     device_index = positions.to(device).view(2, 1, 1).expand_as(device_src)
 
     torch_fl.native_host.require_native_enqueues()
-    before = torch_fl.native_host.enqueue_origins()
     for name in ("scatter", "scatter_", "scatter_add", "scatter_add_"):
         cpu = inp.clone()
         target = inp.to(device)
         expected = getattr(cpu, name)(0, index, src)
+        before = torch_fl.native_host.enqueue_origins()
         result = getattr(target, name)(0, device_index, device_src)
+        after = torch_fl.native_host.enqueue_origins()
+
+        assert after["python"] == before["python"]
+        assert any(
+            count > before["native"].get(kernel, 0)
+            for kernel, count in after["native"].items()
+            if "scatter" in kernel.lower()
+        ), f"{name} did not enqueue a native scatter kernel"
         assert (result is target) == name.endswith("_")
         torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
         torch.testing.assert_close(target.cpu(), cpu, rtol=0, atol=0)
-
-    after = torch_fl.native_host.enqueue_origins()
-    assert after["python"] == before["python"]
-    assert after["native"] > before["native"]
 
 
 @pytest.mark.anyplatform

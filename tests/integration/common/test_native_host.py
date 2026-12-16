@@ -114,7 +114,14 @@ def _check_strict_enqueues():
         return
 
     metadata = SimpleNamespace(
-        name="strict_enqueue_probe", num_warps=1, shared=0, warp_size=32
+        name="strict_enqueue_probe",
+        num_warps=1,
+        shared=0,
+        warp_size=32,
+        global_scratch_size=0,
+        global_scratch_align=1,
+        profile_scratch_size=0,
+        profile_scratch_align=1,
     )
     args = (1,)
     options = {"warmup": False}
