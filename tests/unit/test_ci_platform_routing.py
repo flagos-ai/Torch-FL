@@ -554,11 +554,21 @@ def test_nvidia_ci_builds_and_installs_one_default_native_host_wheel():
     job = _workflow("integration-tests.yml")["jobs"]["integration-tests"]
     assert "integration_environment" in job["env"]["FLAGCICD_NATIVE_HOST_DEFAULT"]
     steps = {step.get("id"): step for step in job["steps"]}
+    assert "mktemp -d" in steps["native-host-job-dir"]["run"]
     assert "build_native_hosts_ci.sh --build-default" in steps["build"]["run"]
     assert "--check-native-host-backend" in steps["validate"]["run"]
     assert "build_native_hosts_ci.sh --install-default" in steps["install"]["run"]
     install_env = job["env"] | steps["install"].get("env", {})
     assert install_env["CI_PLAN_CONTEXT"] == "${{ inputs.execution_plan_context }}"
+    evidence = next(
+        step
+        for step in job["steps"]
+        if step.get("name") == "Retain native-host build and conformance evidence"
+    )
+    assert (
+        evidence["with"]["path"]
+        == "${{ env.TORCH_FL_NATIVE_HOST_JOB_DIR || runner.temp }}/torch-fl-native-host-evidence/"
+    )
 
 
 @pytest.mark.parametrize("name", ["build-wheel-common.yml", "integration-tests.yml"])
