@@ -320,6 +320,12 @@ class _MetaxStreamShim:
         # current_stream() on entry and restores it on exit, so a live view would
         # restore whatever became current in between -- i.e. never restore at all.
         self._real = _real_stream(index)
+        # Also snapshot the selected handle now. `cuda_stream`/`stream_id` used
+        # to read `_selected_handles()` (the live per-thread/per-device selection)
+        # on every access, so a shim saved as `src_prev_stream` on entering an
+        # outer context would report the *inner* context's stream after the inner
+        # context selected a different one -- restoring the wrong stream on exit.
+        self._selected = _selected_handles().get(index)
 
     @property
     def cuda_stream(self):
@@ -332,15 +338,9 @@ class _MetaxStreamShim:
         ``torch.cuda.stream(...)`` block a constant 0 would launch onto the default
         stream while the caller believes it selected another one -- unordered
         against the surrounding work, which corrupts results silently.
-
-        ``set_stream`` records the handle per thread and device because the
-        flagos runtime has no setter of its own; report that selection here so
-        ``torch.cuda.current_stream()`` agrees with the stream the kernels run
-        on (``torch.cuda.graph`` makes its capture stream current this way).
         """
-        selected = _selected_handles().get(self.device_index)
-        if selected:
-            return selected
+        if self._selected:
+            return self._selected
         return 0 if self._real is None else self._real.cuda_stream
 
     @property
@@ -356,9 +356,8 @@ class _MetaxStreamShim:
 
     @property
     def stream_id(self):
-        selected = _selected_handles().get(self.device_index)
-        if selected:
-            return selected
+        if self._selected:
+            return self._selected
         return 0 if self._real is None else self._real.stream_id
 
     @property
@@ -594,7 +593,10 @@ def patch_torch_cuda_for_metax():
         _flagos_mem = torch.flagos
 
         def _memory_stats(device=None):
-            stats = dict(_flagos_mem.memory_stats(_device_index(device)))
+            # Pass `device` through unchanged: flagos resolves None to the
+            # current device. _device_index(None) would pin it to device 0 and
+            # feed the wrong peak into Inductor's autotuner budget.
+            stats = dict(_flagos_mem.memory_stats(device))
             for flat, nested in (
                 ("allocated_bytes", "allocated_bytes.all.current"),
                 ("peak_allocated_bytes", "allocated_bytes.all.peak"),
@@ -606,10 +608,10 @@ def patch_torch_cuda_for_metax():
             return stats
 
         torch.cuda.memory_allocated = lambda device=None: _flagos_mem.memory_allocated(
-            _device_index(device)
+            device
         )
         torch.cuda.memory_reserved = lambda device=None: _flagos_mem.memory_reserved(
-            _device_index(device)
+            device
         )
         torch.cuda.memory_stats = _memory_stats
         torch.cuda.max_memory_allocated = lambda device=None: _memory_stats(device).get(
@@ -620,7 +622,7 @@ def patch_torch_cuda_for_metax():
         )
         torch.cuda.empty_cache = _flagos_mem.empty_cache
         torch.cuda.reset_peak_memory_stats = lambda device=None: (
-            _flagos_mem.reset_peak_memory_stats(_device_index(device))
+            _flagos_mem.reset_peak_memory_stats(device)
         )
         torch.cuda.reset_max_memory_allocated = torch.cuda.reset_peak_memory_stats
 

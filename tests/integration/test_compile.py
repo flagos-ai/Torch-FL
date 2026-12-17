@@ -344,17 +344,6 @@ def test_metax_inductor_launches_on_the_selected_native_stream(device, monkeypat
 
 
 @metax_only
-@pytest.mark.xfail(
-    reason=(
-        "Capturing a compiled model records kernels, but replay returns the "
-        "capture-time values: the driver reports a device synchronize during "
-        "capture (mcErrorStreamCaptureUnsupported) and the recorded graph does "
-        "not follow the updated static inputs. Compiled eager execution and a "
-        "captured eager mm are both correct, so the gap is specific to "
-        "capturing Inductor-generated kernels on this build."
-    ),
-    strict=False,
-)
 def test_metax_reduce_overhead_captures_and_replays(device):
     """mode="reduce-overhead" must actually capture, not silently run eager.
 
@@ -372,6 +361,11 @@ def test_metax_reduce_overhead_captures_and_replays(device):
     ``none``, so a CPU fallback runs inside the capture, synchronizes the device
     (the driver reports ``mcErrorStreamCaptureUnsupported``) and the recorded
     values are wrong. ``mm`` is on the FlagGems route, so it records and replays.
+
+    With ``triton.cudagraph_trees=False`` Inductor returns the same static output
+    storage on every replay, so the first output must be copied before running the
+    second input: otherwise ``compiled(a2, b2)`` overwrites ``out`` before it is
+    compared against ``eager``.
     """
     from torch_fl.flagos.cuda_graph import cudagraph_available
 
@@ -405,12 +399,17 @@ def test_metax_reduce_overhead_captures_and_replays(device):
         # PyTorch 2.10 rejects torch.compile(..., mode=..., options=...) -- the
         # two arguments are mutually exclusive. Keep the mode and turn the
         # "cudagraph skipped" hint into an exception through a config context.
-        with inductor_config.patch({"triton.cudagraph_or_error": True}):
+        with inductor_config.patch(
+            {"triton.cudagraph_or_error": True, "triton.cudagraph_trees": False}
+        ):
             compiled = torch.compile(model, backend="flagos", mode="reduce-overhead")
             # First call warms up and records the graph; later calls replay it.
             out = compiled(a, b)
             for _ in range(3):
                 out = compiled(a, b)
+            # Snapshot the first output before the next replay overwrites the
+            # shared static output storage.
+            out_snapshot = out.clone()
             # Same shapes, new values: replay must read the new inputs rather
             # than the values that were captured on the first call.
             out2 = compiled(a2, b2)
@@ -420,7 +419,7 @@ def test_metax_reduce_overhead_captures_and_replays(device):
     assert_on_flagos(out)
     assert_on_flagos(out2)
     torch_fl.flagos.synchronize()
-    torch.testing.assert_close(out.cpu(), eager.cpu(), rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(out_snapshot.cpu(), eager.cpu(), rtol=1e-3, atol=1e-3)
     torch.testing.assert_close(out2.cpu(), eager2.cpu(), rtol=1e-3, atol=1e-3)
     assert captures, "mode=reduce-overhead did not enter torch.cuda.graph"
 

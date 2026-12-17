@@ -620,11 +620,16 @@ def patch_torch_cuda_for_dcu() -> bool:
     # from_pretrained, before any model work happens.
     flagos_mod = getattr(torch, "flagos", None)
     if flagos_mod is not None and hasattr(flagos_mod, "memory_stats"):
+        # Pass `device` through unchanged: flagos's own allocator APIs resolve
+        # None to the *current* device. Resolving it here via _device_index would
+        # pin None to device 0, so a query with device 1 current would read and
+        # reset device 0's peak and feed the wrong budget into Inductor's
+        # autotuner.
         torch.cuda.memory_allocated = lambda device=None: flagos_mod.memory_allocated(
-            _device_index(device)
+            device
         )
         torch.cuda.memory_reserved = lambda device=None: flagos_mod.memory_reserved(
-            _device_index(device)
+            device
         )
 
         def _memory_stats(device=None):
@@ -634,7 +639,7 @@ def patch_torch_cuda_for_dcu() -> bool:
             schema is ``allocated_bytes.all.peak``. Emit both so either style of
             lookup resolves.
             """
-            stats = dict(flagos_mod.memory_stats(_device_index(device)))
+            stats = dict(flagos_mod.memory_stats(device))
             for flat, nested in (
                 ("allocated_bytes", "allocated_bytes.all.current"),
                 ("peak_allocated_bytes", "allocated_bytes.all.peak"),
@@ -654,7 +659,7 @@ def patch_torch_cuda_for_dcu() -> bool:
         )
         torch.cuda.empty_cache = flagos_mod.empty_cache
         torch.cuda.reset_peak_memory_stats = lambda device=None: (
-            flagos_mod.reset_peak_memory_stats(_device_index(device))
+            flagos_mod.reset_peak_memory_stats(device)
         )
         torch.cuda.reset_max_memory_allocated = torch.cuda.reset_peak_memory_stats
 
