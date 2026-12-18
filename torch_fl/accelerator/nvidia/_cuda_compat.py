@@ -690,6 +690,13 @@ def patch_torch_cuda_for_flagos():
     ):
         torch.cuda.is_current_stream_capturing = _flagos.is_current_stream_capturing
 
+    if _flagos is not None and hasattr(_C, "_get_native_current_raw_stream"):
+        # Native Host has a real PrivateUse1 stream guard even on CPU PyTorch.
+        # Preserve the selected stream when a timer holds it across a switch.
+        torch.cuda.current_stream = _flagos.current_stream
+        torch.cuda.set_stream = _flagos._streams.set_stream
+        torch.cuda.stream = _flagos.stream
+
     # torch.cuda.Event/Stream are dummy base classes in the CPU wheel and raise
     # on construction. flagos ships working ones over the same physical GPU
     # (its Event does real elapsed_time), so hand those out instead. inductor's

@@ -31,6 +31,15 @@ def main():
     assert torch.empty(0, device="cuda").device == device
     assert torch.nn.Linear(1, 1).to("cuda").weight.device == device
     assert torch.ones(1).cuda().device == device
+    current = torch.cuda.current_stream()
+    start = current.record_event(torch.cuda.Event(enable_timing=True))
+    with torch.cuda.stream(torch.Stream(device=device)):
+        assert torch.cuda.current_stream().stream_id != current.stream_id
+        torch.cuda.current_stream().wait_event(start)
+    assert torch.cuda.current_stream().stream_id == current.stream_id
+    end = current.record_event(torch.cuda.Event(enable_timing=True))
+    end.synchronize()
+    assert start.elapsed_time(end) >= 0
     dist.init_process_group("nccl")
     try:
         n = dist.get_world_size()
@@ -39,6 +48,11 @@ def main():
         assert dist.get_backend() == "nccl"
         host = dist.new_group(backend="gloo")
         assert dist.get_backend(host) == "gloo"
+        mask = torch.tensor([i == 0, i != 0], device=device)
+        dist.broadcast(mask, 0)
+        assert mask.cpu().tolist() == [True, False]
+        dist.all_reduce(mask)
+        assert mask.cpu().view(torch.uint8).tolist() == [1, 0]
         for op, expected in [
             (dist.ReduceOp.MIN, 1),
             (dist.ReduceOp.MAX, n),

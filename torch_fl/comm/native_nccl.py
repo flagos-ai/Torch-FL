@@ -35,6 +35,7 @@ class _Uid(c.Structure):
 _TYPES = {
     torch.int8: 0,
     torch.uint8: 1,
+    torch.bool: 1,
     torch.int32: 2,
     torch.int64: 4,
     torch.float16: 6,
@@ -159,12 +160,19 @@ class NativeNccl:
         return _completed_work([y])
 
     @staticmethod
-    def _op(opts):
-        return _OPS[getattr(opts.reduceOp, "op", opts.reduceOp)]
+    def _op(opts, tensor):
+        op = getattr(opts.reduceOp, "op", opts.reduceOp)
+        if tensor.dtype == torch.bool:
+            # NCCL sees bytes. Keep boolean SUM canonical even for >255 ranks.
+            if op == dist.ReduceOp.SUM:
+                op = dist.ReduceOp.MAX
+            elif op == dist.ReduceOp.AVG:
+                raise ValueError("Cannot use ReduceOp.AVG with bool")
+        return _OPS[op]
 
     def allreduce(self, tensors, opts):
         for tensor in tensors:
-            self._run("AllReduce", tensor, tensor, self._op(opts))
+            self._run("AllReduce", tensor, tensor, self._op(opts, tensor))
         return _completed_work(tensors)
 
     allreduce_coalesced = allreduce
@@ -177,13 +185,13 @@ class NativeNccl:
 
     def reduce(self, tensors, opts):
         (x,) = tensors
-        return self._run("Reduce", x, x, self._op(opts), opts.rootRank)
+        return self._run("Reduce", x, x, self._op(opts, x), opts.rootRank)
 
     def _allgather_base(self, output, source, opts):
         return self._run("AllGather", source, output)
 
     def _reduce_scatter_base(self, output, source, opts):
-        return self._run("ReduceScatter", source, output, self._op(opts))
+        return self._run("ReduceScatter", source, output, self._op(opts, source))
 
     def _validate_list(self, parts, example):
         self._validate(example)
