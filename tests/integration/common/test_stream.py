@@ -98,6 +98,30 @@ def test_event_wait_orders_work_across_streams():
     torch.testing.assert_close(out.cpu(), reference, rtol=1e-3, atol=1e-3)
 
 
+@pytest.mark.anyplatform
+def test_event_rerecord_orders_repeated_stream_handoffs():
+    first, second = torch_fl.flagos.Stream(), torch_fl.flagos.Stream()
+    event = torch_fl.flagos.Event()
+    host = torch.linspace(-2.0, 2.0, 4097)
+    with torch_fl.flagos.stream(first):
+        value = host.to(DEVICE)
+        event.record()
+        x = torch.cos(value)
+        event.record()
+    with torch_fl.flagos.stream(second):
+        event.wait()
+        y = torch.cos(x)
+        event.record()
+    with torch_fl.flagos.stream(first):
+        event.wait()
+        result = torch.cos(y)
+        event.record()
+    event.synchronize()
+    assert event.query()
+    assert result.device == value.device
+    torch.testing.assert_close(result.cpu(), torch.cos(torch.cos(torch.cos(host))))
+
+
 def _assert_compiled_stream_chain():
     from torch._inductor import metrics
 
