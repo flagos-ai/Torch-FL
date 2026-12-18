@@ -76,6 +76,16 @@ on:
         required: false
         type: string
         default: ''
+      codegen_coverage_artifact:
+        description: Optional Codegen line coverage artifact from this run
+        required: false
+        type: string
+        default: ''
+      agnostic_coverage_artifact:
+        description: Optional platform-agnostic line coverage artifact from this run
+        required: false
+        type: string
+        default: ''
       hygon_native_host_seed_run:
         description: Trusted main CI run containing a Hygon compiler cache
         required: false
@@ -609,6 +619,8 @@ jobs:
         id: coverage-setup
         continue-on-error: true
         timeout-minutes: 1
+        env:
+          REPORT_PLATFORM: ${{ inputs.platform }}
         run: |
           COVERAGE_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/torch-fl-coverage.XXXXXX")
           python .github/scripts/python_coverage.py prepare --report-dir "$COVERAGE_DIR" --env-file "$GITHUB_ENV"
@@ -842,6 +854,24 @@ jobs:
           overwrite: true
           if-no-files-found: ${{ steps.merge-report.outcome == 'success' && 'error' || 'warn' }}
 
+      - name: Download Codegen line coverage
+        if: ${{ !cancelled() && inputs.codegen_coverage_artifact != '' && steps.coverage-setup.outcome == 'success' }}
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: ${{ inputs.codegen_coverage_artifact }}
+          path: ${{ env.FLAGCICD_COVERAGE_DIR }}/codegen
+
+      - name: Download platform-agnostic line coverage
+        if: ${{ !cancelled() && inputs.agnostic_coverage_artifact != '' && steps.coverage-setup.outcome == 'success' }}
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: ${{ inputs.agnostic_coverage_artifact }}
+          path: ${{ env.FLAGCICD_COVERAGE_DIR }}/agnostic
+
       - name: Merge Python line coverage
         id: merge-coverage
         if: ${{ !cancelled() && steps.coverage-setup.outcome == 'success' && steps.integration-tests.outcome != 'skipped' }}
@@ -853,12 +883,45 @@ jobs:
           SOURCE_REPOSITORY: ${{ inputs.checkout_repository || github.repository }}
           SOURCE_REF: ${{ inputs.checkout_ref || github.sha }}
           CI_PLAN_CONTEXT: ${{ inputs.execution_plan_context }}
-        run: >-
-          python .github/scripts/python_coverage.py merge
-          --report-dir "$FLAGCICD_COVERAGE_DIR"
-          --output "$GITHUB_WORKSPACE/coverage-${REPORT_PLATFORM}.json"
-          --platform "$REPORT_PLATFORM" --outcome "$TEST_OUTCOME"
-          --source-repository "$SOURCE_REPOSITORY" --source-ref "$SOURCE_REF"
+          CODEGEN_COVERAGE_ARTIFACT: ${{ inputs.codegen_coverage_artifact }}
+          AGNOSTIC_COVERAGE_ARTIFACT: ${{ inputs.agnostic_coverage_artifact }}
+        run: |
+          python .github/scripts/python_coverage.py merge \
+            --report-dir "$FLAGCICD_COVERAGE_DIR" \
+            --output "$GITHUB_WORKSPACE/coverage-${REPORT_PLATFORM}.json" \
+            --platform "$REPORT_PLATFORM" --outcome "$TEST_OUTCOME" \
+            --source-repository "$SOURCE_REPOSITORY" --source-ref "$SOURCE_REF"
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import math
+          import os
+          import re
+          from pathlib import Path
+
+          metadata = json.loads(Path(os.environ["FLAGCICD_COVERAGE_DIR"], "metadata.json").read_text())
+          platform = os.environ["REPORT_PLATFORM"]
+          scope_version = metadata.get("scope_version")
+          # A legacy source checkout can call a full-wheel report complete.
+          complete = (
+              metadata.get("complete") is True
+              and metadata.get("platform") == platform
+              and isinstance(scope_version, str)
+              and re.fullmatch(rf"{re.escape(platform)}-v[1-9][0-9]*", scope_version) is not None
+          )
+          if complete:
+              report = Path(os.environ["GITHUB_WORKSPACE"], f"coverage-{platform}.json")
+              totals = json.loads(report.read_text())["totals"]
+              covered = totals.get("covered_lines")
+              total = totals.get("num_statements")
+              percent = totals.get("percent_covered")
+              complete = (
+                  type(covered) is int and type(total) is int and total > 0
+                  and 0 <= covered <= total and type(percent) in (int, float)
+                  and 0 <= percent <= 100
+                  and math.isclose(percent, 100 * (covered / total), abs_tol=1e-9)
+              )
+          print(f"complete={json.dumps(complete)}")
+          PY
 
       - name: Retain Python coverage
         if: ${{ !cancelled() && steps.coverage-setup.outcome == 'success' && steps.integration-tests.outcome != 'skipped' }}
@@ -924,8 +987,12 @@ jobs:
           job_name: integration-tests-${{ inputs.platform }}
           fail_on_error: 'false'
 
+      # Keep incomplete coverage in the diagnostic artifact on every ref.
       - name: Upload Python coverage to FlagCICD
-        if: ${{ !cancelled() && steps.merge-coverage.outcome == 'success' && steps.flagcicd-auth.outputs.available == 'true' }}
+        if: >-
+          ${{ !cancelled() && steps.merge-coverage.outcome == 'success' &&
+              steps.flagcicd-auth.outputs.available == 'true' &&
+              steps.merge-coverage.outputs.complete == 'true' }}
         uses: flagos-ai/FlagOps/actions/post-pytest-report@v2
         continue-on-error: true
         timeout-minutes: 2

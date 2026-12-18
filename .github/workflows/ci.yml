@@ -204,6 +204,8 @@ jobs:
       context: ${{ steps.detect.outputs.context }}
       plan_artifact: ${{ steps.detect.outputs.artifact_name }}
       hygon_native_host_seed_run: ${{ steps.hygon-seed.outputs.run_id }}
+      codegen_coverage_artifact: ${{ needs.codegen-checks.outputs.coverage_artifact }}
+      agnostic_coverage_artifact: ${{ needs.agnostic-checks.outputs.coverage_artifact }}
     steps:
       - name: Checkout trusted plan code
         uses: actions/checkout@v4
@@ -273,6 +275,8 @@ jobs:
       checkout_ref: ${{ needs.resolve-checkout.outputs.ref }}
       execution_plan_artifact: ${{ needs.discover-platforms.outputs.plan_artifact || 'missing-required-execution-plan' }}
       execution_plan_context: ${{ needs.discover-platforms.outputs.context }}
+      codegen_coverage_artifact: ${{ needs.discover-platforms.outputs.codegen_coverage_artifact }}
+      agnostic_coverage_artifact: ${{ needs.discover-platforms.outputs.agnostic_coverage_artifact }}
       hygon_native_host_seed_run: ${{ needs.discover-platforms.outputs.hygon_native_host_seed_run }}
 
   # Single required-check gate for branch protection.
