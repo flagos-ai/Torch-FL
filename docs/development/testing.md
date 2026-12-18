@@ -449,10 +449,12 @@ including the worker's exit status. Collection measures Python in the selected
 installed package. C/C++ extensions, external dependencies and device kernels
 require their own measurements.
 
-When NVIDIA, Ascend, or Kunlunxin uses a separate Native Host wheel, the
-collector measures the applicable regression groups and common-regression
-children against that verified installation. The artifact retains their
-coverage and provenance under `native-host/`.
+When Linux jobs install a separate Native Host wheel, the collector measures
+groups that import it, including eager regression, vendor conformance and
+common-regression children. Enflame, Iluvatar, Kunlunxin, MetaX, and Moore
+Threads currently use this layout. The artifact retains the verified wheel's
+coverage and provenance under `native-host/`. Apple ships the runtime in its
+ordinary wheel.
 
 Each published platform report uses the applicable Python files in its installed
 wheel. NVIDIA and T-Head collect the common regression child against the
@@ -466,10 +468,8 @@ probes in the wheel-only workspace and pass their results to the merger.
 
 The Codegen job measures its Native Host semantics and vendor precision
 contract tests as they run on CPU PyTorch. In main CI and FlagCICD L2 runs, all
-hardware lanes download Codegen coverage. Apple, Ascend, Enflame, Hygon,
-Iluvatar, Kunlunxin, MetaX, Moore Threads, and T-Head also use coverage from
-the platform-agnostic unit-test job. The
-repository, source commit, and run ID must match. The attempt must match the
+hardware lanes use both Codegen and platform-agnostic coverage.
+The repository, source commit, and run ID must match. The attempt must match the
 name provided by the producing job, which can retain its artifact from a
 previous successful attempt in the same run.
 
@@ -480,9 +480,13 @@ The `coverage_inputs` field in `metadata.json` lists the verified inputs used.
 When a workflow schedules wheel probes, it passes their step outcomes to the
 merger. An attempted probe is a required input, and a skipped probe is omitted.
 An unsuccessful probe or a missing probe report makes coverage incomplete.
-NVIDIA and Kunlunxin also expect coverage from a separate Native Host wheel in
-planned runs when the default wheel is a different installation. Runs with an
-execution plan also expect the applicable CPU coverage artifacts.
+Planned runs require both CPU reports and the separate Native Host report
+when that installation is used. Each input must contain matching execution
+evidence. Fully overlapping hits are valid and add zero lines.
+The diagnostic report distinguishes missing producer artifacts, download
+failures, invalid data, and execution with no matching wheel source. A failed
+integration run or incomplete primary session blocks merging valid inputs
+without reporting those inputs as missing.
 
 `python_coverage.py merge` combines executed-line sets with coverage.py. JSON
 filenames use portable `torch_fl/...` paths. NVIDIA's published report uses the

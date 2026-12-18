@@ -552,28 +552,36 @@ def test_matrix_failure_with_a_passing_report_is_infrastructure(tmp_path):
     assert REPORTER.aggregate(plan(), results, tmp_path, 1)["status"] == "infra_error"
 
 
+@pytest.fixture(scope="module")
+def upload_validation():
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/integration-tests.yml").read_text()
+    )
+    steps = workflow["jobs"]["integration-tests"]["steps"]
+    merge = next(step for step in steps if step.get("id") == "merge-coverage")
+    return (
+        merge["run"]
+        .split("<<'PY' >> \"$GITHUB_OUTPUT\"\n", 1)[1]
+        .removesuffix("\nPY\n")
+    )
+
+
 @pytest.mark.parametrize(
-    ("complete", "scope_version", "available"),
+    ("overrides", "covered", "total", "percent", "available"),
     [
-        (True, None, False),
-        (True, "ascend-v2", False),
-        (True, "nvidia-v1", True),
-        (True, "nvidia-v2", True),
-        (False, "nvidia-v2", False),
+        ({}, 5, 20, 25.0, True),
+        ({"scope_version": "nvidia-v1"}, 1, 3, 100 / 3, True),
+        ({"platform": "ascend"}, 5, 20, 25.0, False),
+        ({"scope_version": None}, 5, 20, 25.0, False),
+        ({"scope_version": "ascend-v2"}, 5, 20, 25.0, False),
+        ({"complete": False}, 5, 20, 25.0, False),
+        ({}, 0, 0, 0.0, False),
+        ({}, 1, 4, 99.0, False),
+        ({}, 1, 100, True, False),
     ],
 )
-@pytest.mark.parametrize(
-    ("covered", "total", "percent", "valid_counts"),
-    [
-        (5, 20, 25.0, True),
-        (1, 3, 100 / 3, True),
-        (0, 0, 0.0, False),
-        (1, 4, 99.0, False),
-        (1, 100, True, False),
-    ],
-)
-def test_coverage_is_per_platform_and_partial_data_is_unavailable(
-    tmp_path, complete, scope_version, available, covered, total, percent, valid_counts
+def test_upload_and_platform_report_agree_on_coverage(
+    tmp_path, upload_validation, overrides, covered, total, percent, available
 ):
     raw_reports(tmp_path)
     directory = tmp_path / "coverage"
@@ -593,19 +601,31 @@ def test_coverage_is_per_platform_and_partial_data_is_unavailable(
         "source_repository": "flagos-ai/Torch-FL",
         "source_ref": SHA,
         "platform": "nvidia",
-        "complete": complete,
+        "complete": True,
         "context": plan(),
         "run_attempt": 1,
-        "scope": "installed torch_fl Python files; line coverage",
+        "scope": "installed torch_fl Python files applicable to NVIDIA",
+        "scope_version": "nvidia-v2",
+        **overrides,
     }
-    if scope_version:
-        metadata["scope"] = "installed torch_fl Python files applicable to NVIDIA"
-        metadata["scope_version"] = scope_version
     (directory / "metadata.json").write_text(json.dumps(metadata))
+    # Upload runs on the hardware runner. The platform report runs separately
+    # from a trusted checkout and also checks the plan and attempt identity.
+    output = subprocess.check_output(
+        [sys.executable, "-c", upload_validation],
+        env={
+            **os.environ,
+            "FLAGCICD_COVERAGE_DIR": str(directory),
+            "GITHUB_WORKSPACE": str(directory),
+            "REPORT_PLATFORM": "nvidia",
+        },
+        text=True,
+    )
+    assert output == f"complete={json.dumps(available)}\n"
     report = REPORTER.platform_report(plan(), "nvidia", jobs(), tmp_path, 1)
     assert report["status"] == "passed"
     metrics = report["metrics"]["coverage"]
-    assert metrics["available"] is (available and valid_counts)
+    assert metrics["available"] is available
     if metrics["available"]:
         assert metrics["scope"] == metadata["scope"].removesuffix("; line coverage")
         assert metrics.get("scope_version") == metadata.get("scope_version")

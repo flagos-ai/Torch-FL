@@ -28,10 +28,13 @@ import pytest
 
 
 NATIVE_HOST_COVERAGE_DIR = "FLAGCICD_NATIVE_HOST_COVERAGE_DIR"
+# Groups that prepend the verified Native Host installation to PYTHONPATH.
 NATIVE_HOST_WHEEL_GROUPS = {
-    "nvidia": {"eager_ops_regression"},
-    "ascend": {"eager_ops_regression", "native_source_hosts"},
-    "kunlunxin": {"eager_ops_regression"},
+    "eager_ops_regression",
+    "nvidia_native_training",
+    "native_source_hosts",
+    "native_source_hosts_metax",
+    "native_source_hosts_hygon",
 }
 WHEEL_UNIT_PROBE_DIRECTORIES = {
     "1": "unit-probe",
@@ -244,8 +247,7 @@ def pytest_load_initial_conftests(early_config):
         group_id = os.environ.get("FLAGCICD_GROUP_ID")
         group = os.environ.get("FLAGCICD_TEST_GROUP", "")
         platform = os.environ.get("REPORT_PLATFORM")
-        native_groups = NATIVE_HOST_WHEEL_GROUPS.get(platform, ())
-        uses_native_wheel = group_id in native_groups
+        uses_native_wheel = group_id in NATIVE_HOST_WHEEL_GROUPS
         if unit_probe:
             try:
                 probe_directory = WHEEL_UNIT_PROBE_DIRECTORIES[unit_probe]
@@ -266,7 +268,11 @@ def pytest_load_initial_conftests(early_config):
                 return
             if platform in {"nvidia", "thead"} and group_id == "common_regression":
                 os.environ[NATIVE_HOST_COVERAGE_DIR] = str(directory)
-        elif native_groups and (uses_native_wheel or group_id == "common_regression"):
+        elif (
+            platform
+            and platform != "apple"
+            and (uses_native_wheel or group_id == "common_regression")
+        ):
             try:
                 native, native_package = native_host_directory(directory, package)
                 if uses_native_wheel:

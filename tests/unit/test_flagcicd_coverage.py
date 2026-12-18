@@ -17,6 +17,7 @@
 import importlib.util
 import json
 import os
+import runpy
 import shlex
 import subprocess
 import sys
@@ -171,6 +172,18 @@ def _package_root(reports):
     ).parent
 
 
+def test_separate_wheel_collection_tracks_manifest_groups():
+    steps = yaml.safe_load((ROOT / ".github/integration-manifest.yml").read_text())[
+        "steps"
+    ]
+    plugin = runpy.run_path(str(SCRIPTS / "pytest_reporting/flagcicd_coverage.py"))
+    assert plugin["NATIVE_HOST_WHEEL_GROUPS"] == {
+        step["id"]
+        for step in steps
+        if "torch-fl-native-host-install" in step["command"]
+    }
+
+
 @pytest.fixture
 def native_host_wheel(tmp_path):
     workdir, reports, environment, site = _setup(tmp_path)
@@ -202,7 +215,10 @@ def native_host_wheel(tmp_path):
     return workdir, reports, environment, install
 
 
-@pytest.mark.parametrize("platform", ["nvidia", "ascend", "kunlunxin"])
+@pytest.mark.parametrize(
+    "platform",
+    ["nvidia", "ascend", "kunlunxin", "metax", "enflame", "iluvatar", "mthreads"],
+)
 def test_native_host_collects_selected_groups_and_common_child_in_their_own_wheel(
     native_host_wheel, platform
 ):
@@ -246,7 +262,7 @@ def test_native_host_collects_selected_groups_and_common_child_in_their_own_whee
         },
     }
     groups = [common, eager]
-    if platform == "ascend":
+    if platform in {"ascend", "metax"}:
         (workdir / "test_conformance.py").write_text(
             "from torch_fl import conformance\n"
             "def test_conformance(): assert conformance.conformance() == 'verified'\n"
@@ -254,7 +270,9 @@ def test_native_host_collects_selected_groups_and_common_child_in_their_own_whee
         groups.append(
             {
                 **_group("Native FlagGems host conformance", "test_conformance.py"),
-                "group_id": "native_source_hosts",
+                "group_id": "native_source_hosts_metax"
+                if platform == "metax"
+                else "native_source_hosts",
                 "environment": eager["environment"],
             }
         )
@@ -278,16 +296,12 @@ def test_native_host_collects_selected_groups_and_common_child_in_their_own_whee
     assert published["files"]["torch_fl/model.py"]["missing_lines"] == [4, 7]
     assert [s["group"] for s in _metadata(reports)["sessions"]] == ["Common regression"]
     assert _metadata(reports)["coverage_inputs"] == ["ordinary", "native_host"]
-    if platform in {"ascend", "kunlunxin"}:
-        path = "torch_fl/conformance.py"
-        assert ordinary["files"][path]["executed_lines"] == []
-        assert published["files"][path]["executed_lines"] == [1, 2]
-        experiment = json.loads((reports / f"{platform}-experiment.json").read_text())
-        assert experiment["native_host"]["new_lines_by_file"] == {path: [1, 2]}
-        assert (
-            published["totals"]["num_statements"]
-            == ordinary["totals"]["num_statements"]
-        )
+    path = "torch_fl/conformance.py"
+    assert ordinary["files"][path]["executed_lines"] == []
+    assert published["files"][path]["executed_lines"] == [1, 2]
+    experiment = json.loads((reports / f"{platform}-experiment.json").read_text())
+    assert experiment["native_host"]["new_lines_by_file"] == {path: [1, 2]}
+    assert published["totals"]["num_statements"] == ordinary["totals"]["num_statements"]
     assert list(reports.rglob("metadata.json")) == [reports / "metadata.json"]
 
     warning = "Common regression: Native-host child uses a different wheel"
@@ -296,7 +310,8 @@ def test_native_host_collects_selected_groups_and_common_child_in_their_own_whee
     metadata = json.loads((native / "native-host-metadata.json").read_text())
     assert not metadata["complete"]
     assert metadata["collection_warnings"] == [warning]
-    assert _metadata(reports)["complete"]
+    assert not _metadata(reports)["complete"]
+    assert _metadata(reports)["missing_coverage_inputs"] == ["native_host"]
     assert _metadata(reports)["coverage_inputs"] == ["ordinary"]
 
 
@@ -357,15 +372,7 @@ def test_default_native_host_wheel_is_the_primary_coverage_source(
     assert report["files"]["torch_fl/model.py"]["missing_lines"] == [6]
     metadata = _metadata(reports)
     assert metadata["wheel_variant"] == "native-host"
-    assert (
-        metadata["missing_coverage_inputs"]
-        == {
-            "nvidia": ["codegen"],
-            "ascend": ["codegen", "agnostic"],
-            "hygon": ["codegen", "agnostic"],
-            "thead": ["codegen", "agnostic"],
-        }[platform]
-    )
+    assert metadata["missing_coverage_inputs"] == ["codegen", "agnostic"]
     assert not (reports / "native-host").exists()
 
 
@@ -402,7 +409,8 @@ def test_rejects_wrong_native_wheel_without_losing_ordinary_coverage(
     assert "Cannot report native-host Python coverage" in capsys.readouterr().err
     assert not (reports / "native-host/coverage-native-host.json").exists()
     metadata = _metadata(reports)
-    assert metadata["complete"]
+    assert not metadata["complete"]
+    assert metadata["missing_coverage_inputs"] == ["native_host"]
     assert [s["group"] for s in metadata["sessions"]] == ["Ordinary regression"]
 
 
@@ -551,9 +559,7 @@ def test_nvidia_experiment_counts_matching_lines_once_and_isolates_unit_probe(
     from coverage import CoverageData
 
     workdir, reports, environment, install = native_host_wheel
-    ordinary_package = Path(
-        json.loads((reports / "manifest.json").read_text())["package_root"]
-    )
+    ordinary_package = _package_root(reports) / "torch_fl"
     native_package = install / "torch_fl"
     shared = (
         "def baseline():\n    return 1\n"
@@ -613,7 +619,14 @@ def test_nvidia_experiment_counts_matching_lines_once_and_isolates_unit_probe(
     data.add_lines({str(ordinary_package / "shared.py"): {7}})
     data.write()
 
-    published = _merge(reports, platform="nvidia", codegen_artifact="")
+    published = _merge(
+        reports,
+        platform="nvidia",
+        wheel_probe_outcomes={
+            "unit_probe": "success",
+            "extended_unit_probe": "success",
+        },
+    )
     assert _metadata(reports)["complete"]
     baseline = json.loads((reports / "coverage-ordinary-wheel.json").read_text())
     path = "torch_fl/shared.py"
@@ -674,11 +687,14 @@ def test_nvidia_experiment_counts_matching_lines_once_and_isolates_unit_probe(
     assert _metadata(reports)["missing_coverage_inputs"] == [
         "extended_unit_probe",
         "codegen",
+        "agnostic",
     ]
     assert not json.loads(summary.read_text())["extended_unit_probe"]["available"]
     complete = next((reports / "unit-probe").glob("coverage-*.complete"))
     complete.write_text('{"exitcode":1}')
-    partial = _merge(reports, platform="nvidia")
+    partial = _merge(
+        reports, platform="nvidia", wheel_probe_outcomes={"unit_probe": "success"}
+    )
     assert partial["totals"]["covered_lines"] == covered + 1
     assert _metadata(reports)["coverage_inputs"] == ["ordinary", "native_host"]
     experiment = json.loads(summary.read_text())
@@ -689,31 +705,11 @@ def test_nvidia_experiment_counts_matching_lines_once_and_isolates_unit_probe(
     }
 
 
-@pytest.mark.parametrize(
-    ("platform", "variant"),
-    [
-        ("nvidia", "codegen"),
-        ("ascend", "codegen"),
-        ("ascend", "agnostic"),
-        ("hygon", "codegen"),
-        ("hygon", "agnostic"),
-        ("thead", "codegen"),
-        ("thead", "agnostic"),
-        ("apple", "codegen"),
-        ("enflame", "agnostic"),
-        ("iluvatar", "codegen"),
-        ("kunlunxin", "agnostic"),
-        ("metax", "codegen"),
-        ("mthreads", "agnostic"),
-    ],
-)
-def test_platform_accepts_cpu_coverage_only_for_matching_run_and_source(
-    tmp_path, monkeypatch, platform, variant
-):
+@pytest.fixture
+def cpu_coverage(tmp_path, monkeypatch):
+    """Collect two branches from independent wheel and source checkouts."""
     workdir, reports, environment, _ = _setup(tmp_path)
-    installed = Path(
-        json.loads((reports / "manifest.json").read_text())["package_root"]
-    )
+    installed = _package_root(reports) / "torch_fl"
     write_scope_retained_stubs(_package_root(reports))
     (workdir / "test_ordinary.py").write_text(
         "from torch_fl import model\ndef test_ordinary(): assert model.choose(True)\n"
@@ -776,11 +772,32 @@ def test_platform_accepts_cpu_coverage_only_for_matching_run_and_source(
     monkeypatch.setenv("GITHUB_RUN_ID", "812")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
     monkeypatch.setattr(REPORTING, "ROOT", checkout)
+    return reports, report
+
+
+def install_cpu_report(reports, report, variant):
     evidence = reports / variant
     evidence.mkdir()
     artifact = evidence / f"{variant}-coverage.json"
     REPORTING.pack_source_coverage(report, artifact, "flagos-ai/Torch-FL", "a" * 40)
+    return artifact
 
+
+@pytest.mark.parametrize(
+    ("platform", "variant"),
+    [
+        ("nvidia", "codegen"),
+        ("nvidia", "agnostic"),
+        ("ascend", "agnostic"),
+        ("kunlunxin", "codegen"),
+        ("apple", "codegen"),
+    ],
+)
+def test_platform_accepts_cpu_coverage_only_for_matching_run_and_source(
+    cpu_coverage, monkeypatch, platform, variant
+):
+    reports, report = cpu_coverage
+    artifact = install_cpu_report(reports, report, variant)
     published = _merge(reports, platform=platform)
     ordinary_path = reports / "coverage-ordinary-wheel.json"
     ordinary = json.loads(ordinary_path.read_text())
@@ -803,9 +820,11 @@ def test_platform_accepts_cpu_coverage_only_for_matching_run_and_source(
     partial = _merge(reports, outcome="failure", platform=platform)
     assert partial["files"]["torch_fl/model.py"]["missing_lines"] == [4, 7]
     assert _metadata(reports)["coverage_inputs"] == ["ordinary"]
-    assert json.loads(experiment_path.read_text())[variant]["reason"] == (
-        "incomplete_evidence"
+    assert (
+        json.loads(experiment_path.read_text())[variant]["reason"]
+        == "integration_failed"
     )
+    assert variant not in _metadata(reports).get("missing_coverage_inputs", [])
 
     payload = json.loads(artifact.read_text())
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "3")
@@ -824,22 +843,17 @@ def test_platform_accepts_cpu_coverage_only_for_matching_run_and_source(
     assert rerun["totals"] == published["totals"]
     metadata = _metadata(reports)
     assert metadata["coverage_inputs"] == ["ordinary", variant]
+    missing = [] if platform == "apple" else ["native_host"]
     if platform == "nvidia":
-        assert not metadata["complete"]
-        assert metadata["missing_coverage_inputs"] == [
-            "native_host",
-            "extended_unit_probe",
-        ]
-    elif platform == "ascend":
-        assert not metadata["complete"]
-        assert metadata["missing_coverage_inputs"] == ["unit_probe"]
-    elif platform == "kunlunxin":
-        assert not metadata["complete"]
-        assert metadata["missing_coverage_inputs"] == ["native_host"]
-    else:
-        assert metadata["complete"]
+        missing.append("extended_unit_probe")
+    if platform == "ascend":
+        missing.append("unit_probe")
+    missing.append("agnostic" if variant == "codegen" else "codegen")
+    assert not metadata["complete"]
+    assert metadata["missing_coverage_inputs"] == missing
 
     if platform == "apple":
+        monkeypatch.delenv("CI_PLAN_CONTEXT")
 
         def fail_merge(*args):
             assert not _metadata(reports)["complete"]
@@ -890,9 +904,73 @@ def test_platform_accepts_cpu_coverage_only_for_matching_run_and_source(
         ordinary = _merge(reports, platform=platform)
         assert ordinary["files"]["torch_fl/model.py"]["missing_lines"] == [4, 7]
         assert _metadata(reports)["coverage_inputs"] == ["ordinary"]
-        assert json.loads(experiment_path.read_text())[variant]["reason"] == (
-            "report_unavailable"
+        assert (
+            json.loads(experiment_path.read_text())[variant]["reason"]
+            == "invalid_report"
         )
+
+
+def test_planned_cpu_inputs_require_matching_execution_but_allow_overlap(cpu_coverage):
+    reports, source = cpu_coverage
+    # Both inputs hit the same statements. Only the first can raise coverage.
+    install_cpu_report(reports, source, "codegen")
+    artifact = install_cpu_report(reports, source, "agnostic")
+    kwargs = dict(
+        platform="nvidia",
+        codegen_artifact="codegen-coverage-2",
+        agnostic_artifact="agnostic-coverage-2",
+    )
+    manifest = reports / "manifest.json"
+    manifest.write_text(
+        json.dumps({**json.loads(manifest.read_text()), "default_native_host": True})
+    )
+    report = _merge(reports, **kwargs)
+    assert _metadata(reports)["complete"]
+    assert _metadata(reports)["coverage_inputs"] == ["ordinary", "codegen", "agnostic"]
+    assert report["files"]["torch_fl/model.py"]["missing_lines"] == [7]
+    experiment = reports / "nvidia-experiment.json"
+    assert json.loads(experiment.read_text())["agnostic"]["added_lines"] == 0
+
+    payload = json.loads(artifact.read_text())
+    hashes = payload["source_sha256"]
+    zero_hashes = dict.fromkeys(hashes, "0" * 64)
+    empty = {**payload["report"], "files": {}}
+    for changes, reason in (
+        ({"report": empty, "source_sha256": {}}, "invalid_report"),
+        ({"source_sha256": zero_hashes}, "no_matching_execution"),
+    ):
+        artifact.write_text(json.dumps({**payload, **changes}))
+        _merge(reports, **kwargs)
+        metadata = _metadata(reports)
+        assert not metadata["complete"]
+        assert metadata["missing_coverage_inputs"] == ["agnostic"]
+        assert json.loads(experiment.read_text())["agnostic"]["reason"] == reason
+
+    artifact.unlink()
+    artifact.parent.rmdir()
+    for name, reason in (
+        ("agnostic-coverage-2", "artifact_not_downloaded"),
+        ("", "artifact_not_produced"),
+    ):
+        _merge(reports, **{**kwargs, "agnostic_artifact": name})
+        assert not _metadata(reports)["complete"]
+        assert json.loads(experiment.read_text())["agnostic"]["reason"] == reason
+
+
+def test_invalid_session_completion_blocks_publication(cpu_coverage):
+    reports, source = cpu_coverage
+    for variant in ("codegen", "agnostic"):
+        install_cpu_report(reports, source, variant)
+    marker = next(reports.glob("*.complete"))
+    for completion in ({}, {"exitcode": False}, {"exitcode": "0"}):
+        marker.write_text(json.dumps(completion))
+        _merge(reports, platform="apple")
+        metadata = _metadata(reports)
+        assert not metadata["complete"]
+        assert metadata["incomplete_sessions"] == [marker.with_suffix(".data").name]
+        assert "missing_coverage_inputs" not in metadata
+        experiment = json.loads((reports / "apple-experiment.json").read_text())
+        assert experiment["codegen"]["reason"] == "incomplete_primary"
 
 
 @pytest.fixture
@@ -1132,7 +1210,7 @@ def test_workflow_merger_and_uploader_use_same_container_relative_report(
     )
     agnostic = steps["Download platform-agnostic line coverage"]
     assert agnostic["if"] == (
-        "${{ !cancelled() && inputs.platform != 'nvidia' && "
+        "${{ !cancelled() && "
         "inputs.agnostic_coverage_artifact != '' && "
         "steps.coverage-setup.outcome == 'success' }}"
     )
@@ -1242,9 +1320,13 @@ def test_workflow_merger_and_uploader_use_same_container_relative_report(
     assert result.returncode == 0, result.stdout + result.stderr
     assert output.is_file()
     assert step_output.read_text() == "complete=false\n"
-    assert _metadata(reports)["missing_coverage_inputs"] == list(
-        REPORTING.EXTRA_COVERAGE_INPUTS["nvidia"]
-    )
+    assert _metadata(reports)["missing_coverage_inputs"] == [
+        "native_host",
+        "unit_probe",
+        "extended_unit_probe",
+        "codegen",
+        "agnostic",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1259,72 +1341,6 @@ def test_nvidia_replay_rejects_incomplete_or_wrong_metadata(change):
     }
     with pytest.raises(ValueError, match="Expected complete NVIDIA line coverage"):
         REPORTING.summarize_scope({}, metadata, "b" * 40, "nvidia")
-
-
-@pytest.mark.parametrize(
-    ("metadata", "expected"),
-    [
-        ({"platform": "ascend", "complete": True}, "false"),
-        (
-            {"platform": "nvidia", "complete": True, "scope_version": "nvidia-v2"},
-            "false",
-        ),
-        (
-            {"platform": "ascend", "complete": True, "scope_version": "nvidia-v2"},
-            "false",
-        ),
-        (
-            {"platform": "ascend", "complete": False, "scope_version": "ascend-v2"},
-            "false",
-        ),
-        (
-            {"platform": "ascend", "complete": True, "scope_version": "ascend-v2"},
-            "true",
-        ),
-    ],
-)
-@pytest.mark.parametrize(
-    ("covered", "total", "percent", "valid_counts"),
-    [(1, 4, 25, True), (0, 0, 0, False), (1, 4, 99, False), (1, 100, True, False)],
-)
-def test_workflow_publication_requires_complete_platform_scope(
-    tmp_path, metadata, expected, covered, total, percent, valid_counts
-):
-    (tmp_path / "metadata.json").write_text(json.dumps(metadata))
-    (tmp_path / "coverage-ascend.json").write_text(
-        json.dumps(
-            {
-                "totals": {
-                    "covered_lines": covered,
-                    "num_statements": total,
-                    "percent_covered": percent,
-                }
-            }
-        )
-    )
-    workflow = yaml.safe_load(
-        (ROOT / ".github/workflows/integration-tests.yml").read_text()
-    )
-    merge = next(
-        step
-        for step in workflow["jobs"]["integration-tests"]["steps"]
-        if step.get("id") == "merge-coverage"
-    )
-    validation = merge["run"].split("<<'PY' >> \"$GITHUB_OUTPUT\"\n", 1)[1]
-    assert validation.endswith("\nPY\n")
-    result = subprocess.run(
-        [sys.executable, "-c", validation.removesuffix("\nPY\n")],
-        env={
-            **os.environ,
-            "FLAGCICD_COVERAGE_DIR": str(tmp_path),
-            "GITHUB_WORKSPACE": str(tmp_path),
-            "REPORT_PLATFORM": "ascend",
-        },
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert result.stdout == f"complete={expected if valid_counts else 'false'}\n"
 
 
 def test_unscoped_platform_requires_explicit_full_wheel_diagnostics(scoped_wheel):

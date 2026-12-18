@@ -146,7 +146,7 @@ jobs:
           SOURCE_REPOSITORY: ${{ inputs.checkout_repository || github.repository }}
         run: |
           python3 -m coverage json --rcfile=/dev/null -o "$RUNNER_TEMP/codegen-lines.json"
-          python3 .github/scripts/python_coverage.py pack-codegen \
+          python3 .github/scripts/python_coverage.py pack-source-coverage \
             --report "$RUNNER_TEMP/codegen-lines.json" --output "$RUNNER_TEMP/codegen-coverage.json" \
             --source-repository "$SOURCE_REPOSITORY" --source-ref "$(git rev-parse HEAD)"
 

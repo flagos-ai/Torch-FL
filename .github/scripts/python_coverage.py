@@ -122,12 +122,6 @@ SCOPE_RETAINED_MODULES = {
         "torch_fl/accelerator/tsingmicro/_tsingmicro_compat.py",
     },
 }
-EXTRA_COVERAGE_INPUTS = {
-    **dict.fromkeys(COVERAGE_SCOPES, ("codegen", "agnostic")),
-    "nvidia": ("native_host", "unit_probe", "extended_unit_probe", "codegen"),
-    "ascend": ("codegen", "native_host", "agnostic", "unit_probe"),
-    "kunlunxin": ("codegen", "native_host", "agnostic"),
-}
 SOURCE_COVERAGE_SCHEMA = 1
 SOURCE_COVERAGE_IDENTITY = ("source_repository", "source_ref", "run_id")
 SOURCE_COVERAGE_INPUTS = {"codegen": "Codegen", "agnostic": "Platform-agnostic"}
@@ -245,8 +239,6 @@ def merge(
     allow_unscoped=False,
 ):
     """Report the installed wheel and verified additional executions."""
-    from coverage.exceptions import CoverageException
-
     platform = canonical_platform(platform)
     directory = Path(directory).resolve()
     output = Path(output).resolve()
@@ -263,89 +255,33 @@ def merge(
     (directory / "metadata.json").write_text(
         json.dumps({**run, "complete": False}), encoding="utf-8"
     )
-    if platform not in COVERAGE_SCOPES and not allow_unscoped:
-        raise ValueError(
-            f"No Python coverage scope for {platform!r}; "
-            "use --full-wheel for a diagnostic report"
-        )
-    variants = EXTRA_COVERAGE_INPUTS.get(platform, ())
-    if variants:
-        manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-        if manifest.get("default_native_host"):
-            variants = tuple(name for name in variants if name != "native_host")
-    wheel_probe_outcomes = wheel_probe_outcomes or {}
-    if wheel_probe_outcomes:
-        run["wheel_probe_outcomes"] = wheel_probe_outcomes
-    variants = tuple(
-        name
-        for name in variants
-        if wheel_probe_outcomes.get(name) not in ("", "skipped")
-    )
-    # Offline callers without step outcomes can still infer NVIDIA's fallback.
-    if (
-        platform == "nvidia"
-        and codegen_artifact
-        and "unit_probe" not in wheel_probe_outcomes
-    ):
-        variants = tuple(name for name in variants if name != "unit_probe")
-    artifacts = {"codegen": codegen_artifact, "agnostic": agnostic_artifact}
-    requires_native_host = (
-        platform in {"nvidia", "kunlunxin"}
-        and run["context"].get("schema_version") == "flagcicd.plan/v1"
-        and any(artifact is not None for artifact in artifacts.values())
-    )
-    required_inputs = tuple(
-        variant
-        for variant in variants
-        if variant in wheel_probe_outcomes
-        or (variant == "native_host" and requires_native_host)
-        or (
-            artifacts.get(variant) is not None
-            and (artifacts[variant] or run["context"])
-        )
-    )
-    inputs = {}
-    for variant in variants:
-        label = variant.replace("_", "-")
-        evidence = directory / label
-        if not evidence.is_dir():
-            continue
-        inputs[variant] = None
-        try:
-            if variant in SOURCE_COVERAGE_INPUTS:
-                inputs[variant] = read_source_coverage(
-                    evidence, run, variant, artifacts[variant]
-                )
-            else:
-                report, metadata, package = merge_wheel(
-                    evidence,
-                    evidence / f"coverage-{label}.json",
-                    {**run, "outcome": wheel_probe_outcomes.get(variant, outcome)},
-                    variant=variant,
-                )
-                inputs[variant] = (
-                    report,
-                    metadata,
-                    source_hashes(report["files"], package),
-                )
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            TypeError,
-            CoverageException,
-        ) as error:
-            print(
-                f"::warning::Cannot report {label} Python coverage: {error}",
-                file=sys.stderr,
+    if platform not in COVERAGE_SCOPES:
+        if not allow_unscoped:
+            raise ValueError(
+                f"No Python coverage scope for {platform!r}; "
+                "use --full-wheel for a diagnostic report"
             )
-    merge_inputs = bool(inputs or required_inputs or platform in COVERAGE_SCOPES)
-    ordinary = merge_wheel(directory, output, run, publish_complete=not merge_inputs)
-    if merge_inputs:
-        shutil.copyfile(output, directory / "coverage-ordinary-wheel.json")
-        merge_coverage_inputs(
-            directory, output, ordinary, run, inputs, variants, required_inputs
-        )
+        merge_wheel(directory, output, run)
+        return
+
+    probes = {
+        name: status
+        for name, status in (wheel_probe_outcomes or {}).items()
+        if name in WHEEL_PROBE_OUTCOME_ENV and status not in ("", "skipped")
+    }
+    if probes:
+        run["wheel_probe_outcomes"] = probes
+    ordinary = merge_wheel(directory, output, run, publish_complete=False)
+    shutil.copyfile(output, directory / "coverage-ordinary-wheel.json")
+    # Apple ships its runtime in the ordinary wheel. On Linux the verified
+    # Native Host installation can be either the primary or a separate wheel.
+    variants = []
+    if platform != "apple" and not ordinary[1].get("wheel_variant"):
+        variants.append("native_host")
+    artifacts = {"codegen": codegen_artifact, "agnostic": agnostic_artifact}
+    variants.extend(probes)
+    variants.extend(artifacts)
+    merge_coverage_inputs(directory, output, ordinary, run, variants, artifacts)
 
 
 def source_hashes(files, package):
@@ -381,6 +317,29 @@ def pack_source_coverage(report_path, output, source_repository, source_ref):
     output.write_text(json.dumps(payload), encoding="utf-8")
 
 
+def valid_source_lines(file):
+    """Validate coverage.py line data before treating it as execution evidence."""
+    summary = file["summary"]
+    total, covered = summary["num_statements"], summary["covered_lines"]
+    if type(total) is not int or type(covered) is not int or not 0 <= covered <= total:
+        return False
+    for key in ("executed_lines", "missing_lines", "excluded_lines"):
+        lines = file[key]
+        # CPython can emit a line-zero trace for an empty __init__.py.
+        minimum = 0 if key == "executed_lines" else 1
+        if not isinstance(lines, list) or any(
+            type(n) is not int or n < minimum for n in lines
+        ):
+            return False
+    executed = set(file["executed_lines"]) - {0}
+    missing = set(file["missing_lines"])
+    return (
+        len(missing) == total - covered
+        and len(executed) >= covered
+        and executed.isdisjoint(missing)
+    )
+
+
 def read_source_coverage(directory, run, variant, artifact=None):
     """Check the run identity and the attempt named by the producing job."""
     producer_attempt = run["run_attempt"]
@@ -406,14 +365,14 @@ def read_source_coverage(directory, run, variant, artifact=None):
     if (
         report["meta"]["branch_coverage"] is not False
         or not isinstance(files, dict)
+        or not files
         or not isinstance(hashes, dict)
         or files.keys() != hashes.keys()
         or any(
-            type(file["summary"]["num_statements"]) is not int
-            or not isinstance(file["executed_lines"], list)
-            or not isinstance(file["excluded_lines"], list)
-            or any(type(line) is not int for line in file["executed_lines"])
-            for file in files.values()
+            not isinstance(hashes[name], str)
+            or not re.fullmatch(r"[a-f0-9]{64}", hashes[name])
+            or not valid_source_lines(file)
+            for name, file in files.items()
         )
     ):
         raise ValueError(f"{label} coverage requires line data and source hashes")
@@ -423,6 +382,7 @@ def read_source_coverage(directory, run, variant, artifact=None):
 def coverage_delta(base_files, extra_files, base_hashes, extra_hashes, remaining):
     """Find executed lines that are still missing in the ordinary wheel."""
     omitted, new_lines = {}, {}
+    matched = False
     for name, extra in extra_files.items():
         if name not in base_files:
             omitted[name] = "outside_ordinary_wheel"
@@ -437,12 +397,27 @@ def coverage_delta(base_files, extra_files, base_hashes, extra_hashes, remaining
         ):
             omitted[name] = "different_statements"
             continue
+        if not extra["summary"]["covered_lines"]:
+            continue
+        if not set(extra["executed_lines"]).intersection(
+            set(base["missing_lines"]).union(base["executed_lines"]) - {0}
+        ):
+            omitted[name] = "different_statements"
+            continue
+        # Repeated execution is valid evidence even when it adds no new lines.
+        matched = True
         # Traced lines can include non-statements. Missing lines are drawn from
         # coverage.py's executable statement set.
         added = remaining[name].intersection(extra["executed_lines"])
         if added:
             new_lines[name] = sorted(added)
             remaining[name].difference_update(added)
+    if not matched:
+        return {
+            "available": False,
+            "reason": "no_matching_execution",
+            "omitted_files": omitted,
+        }
     return {
         "available": True,
         "added_lines": sum(map(len, new_lines.values())),
@@ -451,9 +426,22 @@ def coverage_delta(base_files, extra_files, base_hashes, extra_hashes, remaining
     }
 
 
-def merge_coverage_inputs(
-    directory, output, ordinary, run, inputs, variants, required_inputs
-):
+def read_input(evidence, run, variant, artifact):
+    if variant in SOURCE_COVERAGE_INPUTS:
+        return read_source_coverage(evidence, run, variant, artifact)
+    outcome = run.get("wheel_probe_outcomes", {}).get(variant, run["outcome"])
+    report, metadata, package = merge_wheel(
+        evidence,
+        evidence / f"coverage-{evidence.name}.json",
+        {**run, "outcome": outcome},
+        variant=variant,
+    )
+    return report, metadata, source_hashes(report["files"], package)
+
+
+def merge_coverage_inputs(directory, output, ordinary, run, variants, artifacts):
+    from coverage.exceptions import CoverageException
+
     report, metadata, package = ordinary
     files = report["files"]
     remaining = {name: set(data["missing_lines"]) for name, data in files.items()}
@@ -471,38 +459,69 @@ def merge_coverage_inputs(
     previous = "ordinary"
     coverage_inputs = [previous]
     platform = run["platform"]
+    missing_inputs = []
     for variant in variants:
-        if inputs.get(variant) is None:
-            result[variant] = {"available": False, "reason": "report_unavailable"}
+        evidence = directory / variant.replace("_", "-")
+        artifact = artifacts.get(variant)
+        if not evidence.is_dir():
+            reason = "report_unavailable"
+            if artifact:
+                reason = "artifact_not_downloaded"
+            elif artifact == "":
+                reason = "artifact_not_produced"
+            result[variant] = {"available": False, "reason": reason}
+            if (
+                run["context"]
+                or artifact
+                or variant in run.get("wheel_probe_outcomes", {})
+            ):
+                missing_inputs.append(variant)
             continue
-        extra, extra_metadata, extra_hashes = inputs[variant]
-        if not metadata["complete"] or not extra_metadata["complete"]:
+        try:
+            extra, extra_metadata, extra_hashes = read_input(
+                evidence, run, variant, artifact
+            )
+        except (OSError, ValueError, KeyError, TypeError, CoverageException) as error:
+            print(
+                f"::warning::Cannot report {evidence.name} Python coverage: {error}",
+                file=sys.stderr,
+            )
+            result[variant] = {"available": False, "reason": "invalid_report"}
+            missing_inputs.append(variant)
+            continue
+        if not metadata["complete"]:
+            reason = (
+                "integration_failed"
+                if run["outcome"] != "success"
+                else "incomplete_primary"
+            )
+            result[variant] = {"available": False, "reason": reason}
+            continue
+        if extra_metadata["complete"]:
+            result["source_sha256"][variant] = extra_hashes
+            result[variant] = coverage_delta(
+                files, extra["files"], hashes, extra_hashes, remaining
+            )
+        else:
             result[variant] = {"available": False, "reason": "incomplete_evidence"}
+        if not result[variant]["available"]:
+            missing_inputs.append(variant)
             continue
-        extra_files = extra["files"]
-        result["source_sha256"][variant] = extra_hashes
-        result[variant] = {
-            "relative_to": previous,
-            **coverage_delta(files, extra_files, hashes, extra_hashes, remaining),
-            "covered_lines": report["totals"]["num_statements"]
-            - sum(map(len, remaining.values())),
-        }
+        result[variant]["relative_to"] = previous
+        result[variant]["covered_lines"] = report["totals"]["num_statements"] - sum(
+            map(len, remaining.values())
+        )
         previous = variant
         coverage_inputs.append(variant)
     if len(coverage_inputs) > 1:
         write_merged_coverage(directory, output, package, report, metadata, remaining)
     metadata["coverage_inputs"] = coverage_inputs
-    missing_inputs = [
-        variant for variant in required_inputs if variant not in coverage_inputs
-    ]
     if missing_inputs:
         metadata["complete"] = False
         metadata["missing_coverage_inputs"] = missing_inputs
-        reasons = {
-            name: result.get(name, {}).get("reason", "report_unavailable")
-            for name in missing_inputs
-        }
-        detail = ", ".join(f"{name} ({reasons[name]})" for name in missing_inputs)
+        detail = ", ".join(
+            f"{name} ({result[name]['reason']})" for name in missing_inputs
+        )
         print(
             f"::warning::{COVERAGE_SCOPES[platform][0]} coverage is partial; "
             f"unusable inputs: {detail}"
@@ -579,7 +598,10 @@ def merge_wheel(directory, output, run, *, variant="", publish_complete=True):
         data_file = marker.with_suffix(".data")
         session = {"data_file": data_file.name}
         try:
-            session.update(json.loads(marker.read_text(encoding="utf-8")))
+            group = json.loads(marker.read_text(encoding="utf-8"))["group"]
+            if not isinstance(group, str):
+                raise ValueError("Invalid coverage session group")
+            session["group"] = group
             if not data_file.is_file():
                 raise ValueError("Coverage process did not save its data")
             data = coverage.CoverageData(basename=str(data_file))
@@ -587,10 +609,14 @@ def merge_wheel(directory, output, run, *, variant="", publish_complete=True):
             if data.has_arcs():
                 raise ValueError("Expected line coverage, found branch coverage")
             data_files.append(str(data_file))
-            session.update(
-                json.loads(marker.with_suffix(".complete").read_text(encoding="utf-8"))
+            completion = json.loads(
+                marker.with_suffix(".complete").read_text(encoding="utf-8")
             )
+            if type(completion["exitcode"]) is not int:
+                raise ValueError("Invalid coverage session exit status")
+            session["exitcode"] = completion["exitcode"]
         except (
+            KeyError,
             OSError,
             ValueError,
             TypeError,
