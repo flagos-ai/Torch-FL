@@ -426,6 +426,23 @@ def _load_cudart():
     return _cudart
 
 
+def _dcp_cudart():
+    """Provide DCP shared-memory registration on CPU builds of PyTorch."""
+    runtime = _load_cudart()
+    if runtime is None:
+        raise RuntimeError("CUDA host memory registration requires libcudart")
+    # ctypes defaults to 32-bit integers, truncating host pointers and sizes.
+    runtime.cudaHostRegister.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_uint,
+    ]
+    runtime.cudaHostRegister.restype = ctypes.c_int
+    runtime.cudaHostUnregister.argtypes = [ctypes.c_void_p]
+    runtime.cudaHostUnregister.restype = ctypes.c_int
+    return runtime
+
+
 def cuda_runtime_version() -> str | None:
     """Return the CUDA Toolkit runtime version available to the NVIDIA shim."""
     runtime = _load_cudart()
@@ -761,6 +778,9 @@ def patch_torch_cuda_for_flagos():
             _flagos.reset_peak_memory_stats(_device_index(device))
         )
         torch.cuda.reset_max_memory_allocated = torch.cuda.reset_peak_memory_stats
+
+    if not torch._C._has_cuda:
+        torch.cuda.cudart = _dcp_cudart
 
     # triton reads torch._C._cuda_getCurrentRawStream(idx) -> raw handle.
     native_stream = getattr(
