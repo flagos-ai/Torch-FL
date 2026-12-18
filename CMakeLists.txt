@@ -81,6 +81,10 @@ option(FLAGOS_BUILD_FLAGGEMS "Build FlagGems Python kernel wrappers (calls via P
 option(FLAGOS_BUILD_FLAGGEMS_CPP "Build FlagGems C++ kernel wrappers (requires liboperators.so)" ON)
 option(FLAGOS_BUILD_TILEOPS "Build TileOPs kernel wrappers (calls via Python, no C++ linking)" ON)
 option(FLAGOS_NATIVE_HOSTS "Enable compiled original FlagGems host routing" OFF)
+option(FLAGOS_HYGON_SDK_ONLY "Use Hygon Native Host with the DTK SDK and CPU PyTorch" OFF)
+if(FLAGOS_HYGON_SDK_ONLY AND (NOT _flagos_is_dcu OR NOT FLAGOS_NATIVE_HOSTS))
+  message(FATAL_ERROR "FLAGOS_HYGON_SDK_ONLY requires a Hygon Native Host build")
+endif()
 
 # Pin one kernel build switch for the accelerator selected below.
 #

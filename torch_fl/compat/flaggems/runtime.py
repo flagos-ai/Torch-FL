@@ -56,23 +56,21 @@ def routes_to_flaggems() -> bool:
 
 
 def _restore_dcu_hip_version() -> None:
-    """Set torch.version.hip/rocm for a self-contained DCU wheel.
-
-    See the DCU branch of configure_vendor() for why this matters:
-    the bundled libtorch is DTK's HIP build, but torch/version.py comes from the
-    stock torch+cpu wheel in front and reports hip=None, which switches triton's
-    hcu backend off. scripts/vendor/bundle_hygon_libtorch.sh copies the vendor torch's own
-    version.py next to the bundled .so as vendor_version.py; read the strings
-    back from there. No-op when a real vendor torch is in front.
-    """
+    """Identify HIP to the HCU driver when the front end is CPU PyTorch."""
     import torch
+
+    from ... import _platform
 
     if getattr(torch.version, "hip", None):
         return  # a real DTK torch is in front; leave its values alone.
 
     hip_ver = _env.value("FLAGOS_DCU_HIP_VERSION", "")
     rocm_ver = ""
-    if not hip_ver:
+    if not hip_ver and _platform.build_info().hygon_sdk_only:
+        from torch_fl.accelerator.hygon._dcu_compat import hip_runtime_version
+
+        hip_ver = hip_runtime_version()
+    elif not hip_ver:
         ver_py = os.path.join(
             Path(__file__).parents[2], "lib_hygon", "vendor_version.py"
         )
@@ -231,17 +229,8 @@ def configure_vendor(accelerator: str, flagos) -> None:
     # fallback. setdefault so an explicit GEMS_VENDOR still wins.
     if accelerator == "hygon" and os.environ.get("GEMS_VENDOR") != "ascend":
         _env.set_foreign("GEMS_VENDOR", "hygon")
-        # torch.version is pure Python (torch/version.py), generated when the
-        # wheel is built -- swapping the bundled DTK .so files cannot change it.
-        # A self-contained DCU wheel therefore front-ends a stock torch+cpu whose
-        # torch.version.hip is None, while the DTK torch it replaces reports
-        # e.g. "6.3.26113". triton's hcu backend gates on exactly that value
-        # (backends/hcu/driver.py is_active(): torch.cuda.is_available() and
-        # torch.version.hip is not None), so with None the driver never activates
-        # and any flag_gems op dies in triton's driver factory with
-        # "0 active drivers ([]). There should only be one." Restore the attribute
-        # from the bundled libtorch's own version so triton sees a HIP torch,
-        # matching what the vendor wheel reported.
+        # The HCU driver requires a HIP version and an available device.
+        # CPU PyTorch obtains the version from DTK before FlagGems imports it.
         _restore_dcu_hip_version()
         from torch_fl.accelerator.hygon._dcu_compat import (
             install_dcu_rng_bridge,
