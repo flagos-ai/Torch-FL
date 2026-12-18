@@ -790,3 +790,25 @@ def patch_layer_norm_backward(accelerator: str) -> None:
         # FlagGems remains optional; a missing or renamed entry point must not
         # make torch_fl unimportable.
         pass
+
+
+def patch_cat_out():
+    """Keep ATen's composite _chunk_cat.out on-device during FSDP reductions."""
+    if not build_info().uses_nvidia_sdk:
+        return
+
+    def cat_out(tensors, dim=0, *, out):
+        if any(t.device != out.device for t in tensors):
+            raise RuntimeError("cat.out requires all tensors on the same device")
+        if any(torch._C._overlaps(t, out) for t in tensors):
+            raise RuntimeError("cat.out does not support overlapping input and output")
+        value = torch.cat(tensors, dim=dim)
+        if not torch.can_cast(value.dtype, out.dtype):
+            raise RuntimeError(f"cat.out cannot cast {value.dtype} to {out.dtype}")
+        if out.shape != value.shape:
+            out.resize_(value.shape)
+        return out.copy_(value)
+
+    library = torch.library.Library("aten", "IMPL", "PrivateUse1")
+    library.impl("cat.out", cat_out)
+    _PATCH_LIBS.append(library)

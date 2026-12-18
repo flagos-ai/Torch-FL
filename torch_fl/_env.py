@@ -544,6 +544,16 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "a route switch",
     ),
     # --- Distributed -----------------------------------------------------
+    "FLAGOS_COMPAT_COSMOS": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Enable Cosmos architecture detection for Native Host NVIDIA FlashAttention 3",
+    ),
+    "FLAGOS_DIST_NATIVE_NCCL": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Use the NCCL C API on Native Host NVIDIA multi-rank process groups",
+    ),
     "FLAGOS_DIST_REDIRECT_GLOO": (
         SCOPE_RUNTIME,
         "1 (on)",

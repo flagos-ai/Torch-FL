@@ -606,6 +606,12 @@ def _phase_ecosystem() -> None:
     from . import native_host
 
     native_host._activate()
+    if _platform.build_info().uses_nvidia_sdk and _env.flag(
+        "FLAGOS_COMPAT_COSMOS", False
+    ):
+        from .compat import cosmos
+
+        cosmos.install()
 
 
 def __getattr__(name: str):

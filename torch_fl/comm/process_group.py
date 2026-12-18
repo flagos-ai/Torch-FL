@@ -684,6 +684,12 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
             self._inner = _SingleRankCollectives(store, timeout)
             return None
 
+        if independent_nvidia and _env.flag("FLAGOS_DIST_NATIVE_NCCL", False):
+            from .native_nccl import NativeNccl
+
+            self._inner = NativeNccl(store, rank, world_size, timeout)
+            return None
+
         # --- Try FlagCX first (heterogeneous unified comm) ---
         # FlagCX self-registers the "flagcx" backend for prof.flagcx_dev on
         # ``import flagcx`` (Backend.register_backend, extended_api=True). Its

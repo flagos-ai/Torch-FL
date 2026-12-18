@@ -215,7 +215,10 @@ def install_alias(flagos) -> None:
 
     _flagos_type = torch._C._get_privateuse1_backend_name()
     _native_cuda_tensor_transfers = False
-    if has_real_cuda():
+    # The Native Host driver probe reports hardware, not an ATen CUDA allocator.
+    if has_real_cuda() and not (
+        _platform.build_info().uses_nvidia_sdk and not torch._C._has_cuda
+    ):
         _native_cuda_tensor_transfers = _cuda_allocator_registered()
         if (
             _env.flag("FLAGOS_ALIAS_CUDA_TRANSFERS", False)
@@ -321,6 +324,10 @@ def install_alias(flagos) -> None:
     _keep_device_identity_checks_working(_orig_device, device)
 
     _install_tensor_cuda_alias(_flagos_type)
+    if _platform.build_info().uses_nvidia_sdk:
+        # Serialization resolves a CUDA location via this helper before constructing
+        # a device. The CUDA helper rejects the already aliased device type.
+        torch.cuda._utils._get_device_index = flagos._utils._get_device_index
 
     # `torch.cuda.is_available()` is the ecosystem's "have I got an accelerator"
     # probe, and gating on it is what sends code down the CPU path. Report the

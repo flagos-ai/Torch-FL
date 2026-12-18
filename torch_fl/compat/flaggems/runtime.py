@@ -659,6 +659,7 @@ def prepare_launches(accelerator: str) -> None:
     # function for the measurement.
     ops.patch_index_put(accelerator)
     ops.patch_normal(accelerator)
+    ops.patch_cat_out()
 
     # Same window again: these replace the launch path every FlagGems pointwise
     # op goes through, so they have to be in place before the first one runs.
