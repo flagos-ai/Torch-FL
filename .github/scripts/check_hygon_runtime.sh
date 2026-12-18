@@ -35,7 +35,25 @@ PY
 # the wheel would shadow the official core through RPATH order, i.e. silently
 # fall back to the old coupled layout; the shim's absence means the DTK device
 # libraries have nothing to satisfy their DTK-private imports with.
-if [[ "${FLAGOS_DCU_VENDOR_CORE:-0}" != "1" ]]; then
+if [[ "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" == 1 ]]; then
+  python - <<'PY'
+from pathlib import Path
+import torch_fl
+import torch
+
+assert torch.__version__.endswith("+cpu"), torch.__version__
+for name in ("libtorch*.so*", "libc10*.so*"):
+    leaked = [p for p in Path("torch_fl").rglob(name) if not p.name.startswith("libtorch_fl")]
+    assert not leaked, leaked
+assert torch_fl.flagos.is_available()
+for op in ("aten::mm", "aten::add.Tensor", "aten::_softmax", "aten::bmm"):
+    assert torch._C._dispatch_has_kernel_for_dispatch_key(op, "PrivateUse1"), op
+a = torch.randn(64, 64, device="flagos")
+b = torch.randn(64, 64, device="flagos")
+err = (a @ b).cpu() - (a.cpu() @ b.cpu())
+assert err.abs().max().item() < 1e-3, err.abs().max().item()
+PY
+elif [[ "${FLAGOS_DCU_VENDOR_CORE:-0}" != "1" ]]; then
   python - <<'PY'
 from pathlib import Path
 import sys
