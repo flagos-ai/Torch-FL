@@ -25,6 +25,7 @@
 #include <torch/library.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 
@@ -489,6 +490,28 @@ at::Tensor& ScatterInplace(at::Tensor& input, int64_t dim, const at::Tensor& ind
 
 namespace {
 
+struct AssertMessage {
+  char text[256]{};
+};
+
+__global__ void CheckCondition(const bool* condition, AssertMessage message) {
+  CUDA_KERNEL_ASSERT_MSG(*condition, message.text);
+}
+
+void AssertAsyncMessage(const at::Tensor& input, c10::string_view message) {
+  TORCH_CHECK(input.numel() == 1, "Boolean value of Tensor with ",
+              input.numel(), " elements is ambiguous");
+  TORCH_CHECK(input.layout() == at::kStrided, "_assert_async requires a strided tensor");
+  AssertMessage buffer;
+  TORCH_CHECK(message.size() < sizeof(buffer.text), "_assert_async message is too long");
+  if (!message.empty()) std::memcpy(buffer.text, message.data(), message.size());
+  const c10::DeviceGuard guard(input.device());
+  const auto condition = input.to(at::kBool);
+  auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+  CheckCondition<<<1, 1, 0, stream>>>(condition.const_data_ptr<bool>(), buffer);
+  CheckCuda(cudaGetLastError(), "async assertion");
+}
+
 at::Tensor ScatterValue(const at::Tensor& input, int64_t dim, const at::Tensor& index,
                         const at::Scalar& value) {
   const auto source = at::full({}, value, input.options()).expand(index.sizes());
@@ -514,6 +537,7 @@ at::Tensor& ScatterValueOut(const at::Tensor& input, int64_t dim, const at::Tens
 }  // namespace
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+  m.impl("_assert_async.msg", AssertAsyncMessage);
   m.impl("scatter.value", ScatterValue);
   m.impl("scatter.value_out", ScatterValueOut);
 }

@@ -18,6 +18,9 @@
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
 #include "generated/register_native_vendor_nvidia.inc"
 #include "native_host/backends/nvidia/indexing.h"
+#ifdef FLAGOS_NVIDIA_CUDNN_CONV3D
+#include "native_host/backends/nvidia/conv3d.h"
+#endif
 #include "native_host/backends/nvidia/pointwise.h"
 #include "native_host/backends/nvidia/reduction.h"
 #endif
@@ -1011,6 +1014,22 @@ std::optional<float> NvidiaScalarReciprocal(const at::Tensor& self,
   return NvidiaScalarReciprocal(self, divisor.item(), op);
 }
 
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+at::Tensor& NativeLogOut(const at::Tensor& self, at::Tensor& out) {
+  TORCH_CHECK(self.device() == out.device() && at::isFloatingType(out.scalar_type()),
+              "log.out requires a floating output on the input device");
+  TORCH_CHECK(!self.is_complex() && self.scalar_type() != at::kDouble,
+              "Native Host log.out does not support complex or double inputs");
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(self, out);
+  auto value = ::flagos::nvidia::TryPointwise(
+      ::flagos::nvidia::PointwiseOp::Log, self.to(at::kFloat).contiguous());
+  TORCH_CHECK(value.defined(), "Unsupported log.out input");
+  at::native::resize_output(out, self.sizes());
+  return out.copy_(value);
+}
+#endif
+
 at::Tensor ScaleByReciprocal(const at::Tensor& self, float reciprocal) {
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
   // Adam's bias correction changes every step. Pass the rounded reciprocal
@@ -1151,6 +1170,14 @@ at::Tensor FlagosNvidiaConvolutionOverrideable(
       input.dim() <= 5 && input.dim() == weight.dim() && input.numel() && weight.numel() &&
       input.layout() == at::kStrided && weight.layout() == at::kStrided &&
       input.device() == weight.device() && dtype == weight.scalar_type()) {
+#ifdef FLAGOS_NVIDIA_CUDNN_CONV3D
+    if (!at::GradMode::is_enabled() && groups.expect_int() == 1) {
+      auto result = ::flagos::nvidia::TryConv3d(input, weight, bias,
+          C10_AS_INTARRAYREF_SLOW(stride), C10_AS_INTARRAYREF_SLOW(padding),
+          C10_AS_INTARRAYREF_SLOW(dilation));
+      if (result.defined()) return result;
+    }
+#endif
     return at::native::flagos::convolution_overrideable_dispatcher(
         input, weight, bias, C10_AS_INTARRAYREF_SLOW(stride),
         C10_AS_INTARRAYREF_SLOW(padding), C10_AS_INTARRAYREF_SLOW(dilation),
@@ -1546,6 +1573,9 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 #if defined(FLAGOS_ACCEL_CUDA)
   m.impl("_upsample_nearest_exact2d.out", DeviceUpsampleNearestExact2dOut);
   m.impl("index_copy.out", DeviceIndexCopyOut);
+#if defined(FLAGOS_NATIVE_HOSTS)
+  m.impl("log.out", NativeLogOut);
+#endif
   m.impl("prod.int_out", DeviceProdDimOut);
 #if defined(FLAGOS_FLAGGEMS_PYTHON) && defined(FLAGOS_NATIVE_HOSTS)
   m.impl("_conj_physical.out", DeviceConjPhysicalOut);

@@ -183,6 +183,14 @@ operation. It changes the identity of these functions and misses previously
 captured references and other APIs accepting a CUDA device. Keep the
 default mode for applications that rely on those calls or graph tracing.
 
+For the frozen video encoder, set `FLAGOS_NVIDIA_CUDNN_CONV3D=1` at build
+time with `CUDNN_INCLUDE_DIR` and `CUDNN_LIBRARY_DIR` pointing to the cuDNN
+headers and libraries. This enables BF16 2D and 3D convolution under
+`no_grad` for ungrouped, non-transposed inputs. Set `CUTLASS_PATH` to the
+CUTLASS source root to enable the existing wide-head attention kernel.
+At runtime `FLAGOS_COMPAT_COSMOS=1` with CUDA aliases redirects CUDA
+autocast scopes to PrivateUse1, including explicit FP32 timestep projection.
+
 Use the pinned v1.0.3 source checkout.
 
 ```bash

@@ -28,6 +28,58 @@ import torch.distributed as dist
 from torch_fl import _env
 
 _TARGET = "cosmos_framework.model.attention.utils"
+_SMALL_ATTENTION = "cosmos_framework.model.generator.mot.small_action_attention"
+
+
+def _bind_compiled_attention(module):
+    # CPU PyTorch reports is_cuda=False on PrivateUse1. At production sequence
+    # lengths the eager FlexAttention decomposition materializes the dense
+    # attention matrix. Use the same compiled function as the CUDA path.
+    import triton
+    from torch._inductor.runtime import triton_helpers
+
+    original = triton_helpers.set_driver_to_gpu
+    if not getattr(original, "_flagos_cuda_driver", False):
+
+        @wraps(original)
+        def select_gpu():
+            driver = triton.runtime.driver.active
+            if driver.get_current_target().backend == "cuda":
+                return
+            return original()
+
+        select_gpu._flagos_cuda_driver = True
+        triton_helpers.set_driver_to_gpu = select_gpu
+
+    eager = module.flex_attention
+
+    @wraps(eager)
+    def attention(query, *args, **kwargs):
+        if query.device.type == "flagos":
+            # Inductor selects conservative tiles for PrivateUse1. Match the
+            # PyTorch 2.10 Hopper BF16 template's reduction order.
+            if (
+                query.dtype == torch.bfloat16
+                and query.size(-1) == 64
+                and torch.cuda.get_device_capability(query.device.index) == (9, 0)
+                and "kernel_options" not in kwargs
+            ):
+                kwargs["kernel_options"] = dict(
+                    fwd_BLOCK_M=128,
+                    fwd_BLOCK_N=128,
+                    fwd_num_warps=4,
+                    fwd_num_stages=3,
+                    bwd_BLOCK_M1=64,
+                    bwd_BLOCK_N1=128,
+                    bwd_BLOCK_M2=128,
+                    bwd_BLOCK_N2=64,
+                    bwd_num_warps=8,
+                    bwd_num_stages=3,
+                )
+            return module._compiled_attention(query, *args, **kwargs)
+        return eager(query, *args, **kwargs)
+
+    module.flex_attention = attention
 
 
 def _extend(module):
@@ -87,7 +139,10 @@ class _ArchitectureFinder:
 
     @classmethod
     def find_spec(cls, fullname, path=None, target=None):
-        if fullname != _TARGET and fullname not in _ADAM_MODULES:
+        if (
+            fullname not in (_TARGET, _SMALL_ATTENTION)
+            and fullname not in _ADAM_MODULES
+        ):
             return None
         if fullname in _ADAM_MODULES and find_spec("_native_te_adam") is None:
             return None
@@ -99,6 +154,9 @@ class _ArchitectureFinder:
         def load(module):
             if fullname in _ADAM_MODULES:
                 _load_adam(module, execute)
+            elif fullname == _SMALL_ATTENTION:
+                execute(module)
+                _bind_compiled_attention(module)
             else:
                 execute(module)
                 _extend(module)

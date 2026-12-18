@@ -314,3 +314,58 @@ def test_packed_rows_and_single_gradient_buffer():
                 assert torch.equal(result.cpu(), expected.float() * (1.0 / divisor))
     finally:
         torch.ops.flagos.strict_host_routes(not was_allowed)
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+@pytest.mark.parametrize("spatial", [(9, 13), (5, 9, 13)])
+@torch.no_grad()
+def test_bf16_vae_convolution(spatial):
+    conv = F.conv2d if len(spatial) == 2 else F.conv3d
+    x = torch.ones(1, 16, *spatial, dtype=torch.bfloat16)
+    weight = torch.ones(16, 16, *([3] * len(spatial)), dtype=x.dtype)
+    bias = torch.arange(16).to(x.dtype)
+    expected = conv(x.float(), weight.float(), bias.float(), stride=2, padding=1)
+    device = torch.device("flagos", 0)
+    with torch.Stream(device=device):
+        actual = conv(
+            x.to(device), weight.to(device), bias.to(device), stride=2, padding=1
+        )
+        assert torch.equal(actual.cpu(), expected.bfloat16())
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+def test_async_assert_on_side_stream():
+    device = torch.device("flagos", 0)
+    with torch.Stream(device=device) as stream:
+        mask = torch.ones(8, dtype=torch.bool, device=device)
+        torch._assert_async(mask.all(), "conditioning mask")
+        with pytest.raises(RuntimeError, match="ambiguous"):
+            torch._assert_async(mask, "invalid shape")
+        stream.synchronize()
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+def test_block_mask_cast_and_log_out():
+    device = torch.device("flagos", 0)
+    x = torch.tensor([0, 1, 2, 127, 128, 255], dtype=torch.uint8).to(device)
+    assert x.view(torch.bool).to(torch.int8).cpu().tolist() == [0, 1, 1, 1, 1, 1]
+    assert x.view(torch.int8).int().cpu().tolist() == [0, 1, 2, 127, -128, -1]
+    values = torch.tensor([0.0, 0.5, 1.0, 2.0])
+    actual = values.to(device)
+    torch.log(actual, out=actual)
+    torch.testing.assert_close(actual.cpu(), values.log())
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+def test_explicit_philox_normal_replay():
+    gen = torch.ops.torch_fl_rng.make(0)
+    gen.manual_seed(32768)
+    first = torch.randn(48, 1, 30, 53, device="flagos:0", generator=gen)
+    state = gen.get_state()
+    assert gen.get_offset() == 4
+    second = torch.randn_like(first, generator=gen)
+    assert not torch.equal(first.cpu(), second.cpu())
+    gen.set_state(state)
+    assert torch.equal(torch.randn_like(first, generator=gen).cpu(), second.cpu())
+    gen.manual_seed(32768)
+    assert torch.equal(torch.randn_like(first, generator=gen).cpu(), first.cpu())

@@ -19,6 +19,7 @@ __device__ float Evaluate(float value, float scalar) {
   if constexpr (Op == PointwiseOp::Silu) return __fdiv_rn(value, 1.0f + expf(-value));
   if constexpr (Op == PointwiseOp::Sqrt) return sqrtf(value);
   if constexpr (Op == PointwiseOp::Scale) return __fmul_rn(value, scalar);
+  if constexpr (Op == PointwiseOp::Log) return logf(value);
 }
 
 template <PointwiseOp Op, typename T>
@@ -152,6 +153,9 @@ cudaError_t LaunchPointwise(PointwiseOp op, bool bf16, const void* input, void* 
         break;
       case PointwiseOp::Scale:
         Launch<PointwiseOp::Scale, float>(blocks, threads, stream, input, output, size, scalar);
+        break;
+      case PointwiseOp::Log:
+        Launch<PointwiseOp::Log, float>(blocks, threads, stream, input, output, size, scalar);
         break;
     }
   }

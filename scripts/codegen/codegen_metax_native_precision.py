@@ -25,6 +25,7 @@ NVIDIA_POINTWISE = {
     "Silu": "__fdiv_rn(value, 1.0f + expf(-value))",
     "Sqrt": "sqrtf(value)",
     "Scale": "__fmul_rn(value, scalar)",
+    "Log": "logf(value)",
 }
 
 NVIDIA_CUDA_POINTWISE = """\

@@ -565,6 +565,15 @@ def patch_normal(accelerator: str) -> None:
             raise RuntimeError("normal_ expects a nonnegative standard deviation")
         if not self.numel():
             return self
+        if (
+            accelerator == "nvidia"
+            and generator is not None
+            and self.dtype == torch.float32
+            and self.is_contiguous()
+            and hasattr(torch.ops.torch_fl_rng, "normal_")
+            and torch.ops.torch_fl_rng.normal_(self, generator, mean, std)
+        ):
+            return self
         sample = normal_distribution
         transform = transform_func_float_float
         if native_host._hosts is not None:

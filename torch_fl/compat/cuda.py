@@ -370,6 +370,43 @@ def install_alias(flagos) -> None:
         # Serialization resolves a CUDA location via this helper before constructing
         # a device. The CUDA helper rejects the already aliased device type.
         torch.cuda._utils._get_device_index = flagos._utils._get_device_index
+        if _env.flag("FLAGOS_COMPAT_COSMOS"):
+            # Cosmos uses explicit FP32 autocast for its timestep MLP. Keep
+            # CUDA's dtype checks, then enter the PrivateUse1 dispatch key.
+            from functools import wraps
+
+            init_amp = torch.amp.autocast.__init__
+
+            @wraps(init_amp)
+            def init_alias_amp(self, device_type, *args, **kwargs):
+                init_amp(self, device_type, *args, **kwargs)
+                if device_type == "cuda":
+                    self.device = _flagos_type
+
+            torch.amp.autocast.__init__ = init_alias_amp
+
+            # Generator parses its device in C++ outside TorchFunctionMode.
+            # Return the actual generator so random operators consume its
+            # Philox offset and CPU callers retain their usual state format.
+            original_generator = torch.Generator
+
+            class _GeneratorMeta(type):
+                def __instancecheck__(cls, obj):
+                    return isinstance(obj, original_generator)
+
+            class Generator(metaclass=_GeneratorMeta):
+                def __new__(cls, device="cpu"):
+                    target = _remap(device)
+                    if target is not device:
+                        index = _orig_device(target).index
+                        return torch.ops.torch_fl_rng.make(
+                            flagos.current_device() if index is None else index
+                        )
+                    return original_generator(device=target)
+
+            Generator.__module__ = "torch"
+            Generator.__qualname__ = "Generator"
+            torch.Generator = Generator
 
     # `torch.cuda.is_available()` is the ecosystem's "have I got an accelerator"
     # probe, and gating on it is what sends code down the CPU path. Report the
