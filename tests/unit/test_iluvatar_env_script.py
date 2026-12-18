@@ -40,6 +40,7 @@ def test_hook_clears_legacy_vendor_core_for_build_and_later_steps(tmp_path):
     script = r"""
 set -euo pipefail
 source "$1/.github/scripts/lib/set_env_common.sh"
+pip_retry() { echo "$*"; }
 build_flagos_inplace() {
   test -z "$FLAGOS_VENDOR_TORCH_LIB"
   test -z "$FLAGOS_VENDOR_TORCH_VERSION"
@@ -60,6 +61,10 @@ source "$2"
             FLAGTREE_VERSION_iluvatar="test-tree",
             FLAGTREE_INDEX_URL_DEFAULT="https://example.invalid/tree",
             FLAGGEMS_VERSION_DEFAULT="test-gems",
+            FLAGCX_VERSION_iluvatar="test-cx",
+            TORCH_FL_FLAGCX_VERSION="",
+            TORCH_FL_FLAGGEMS_INDEX_URL="",
+            TORCH_FL_CPU_TORCH_WHEELHOUSE="",
             FLAGOS_WHEEL_ROOT_DEFAULT="https://example.invalid",
             PIP_CONSTRAINT="checkout-constraints",
             LIBRARY_PATH="",
@@ -71,7 +76,9 @@ source "$2"
     )
     assert done.returncode == 0, done.stderr
     assert "CPU-core-build" in done.stdout
+    assert "--index-url https://example.invalid/tree flagcx===test-cx" in done.stdout
     rows = github_env.read_text().splitlines()
+    assert "FLAGCX_TORCH_BACKEND=flagos" in rows
     assert "FLAGOS_VENDOR_TORCH_LIB=" in rows
     assert "FLAGOS_VENDOR_TORCH_VERSION=" in rows
 

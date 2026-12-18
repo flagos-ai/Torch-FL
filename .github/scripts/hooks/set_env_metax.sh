@@ -87,7 +87,7 @@ PY
 CPU_TORCH_INDEX_URL="${TORCH_FL_CPU_TORCH_INDEX_URL:-$CPU_TORCH_INDEX_URL_DEFAULT}"
 CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
 VENV_PYTHON=/opt/venv/bin/python
-if [[ ! -x /opt/venv/bin/python && -x /flagos/bin/python ]]; then
+if [[ -x /flagos/bin/python ]]; then
   FLAGOS_VENDOR_TORCH_LIB="$(/flagos/bin/python - <<'PY'
 from pathlib import Path
 import torch
@@ -97,6 +97,8 @@ print(Path(torch.__file__).resolve().parent / "lib")
 PY
 )"
   export FLAGOS_VENDOR_TORCH_LIB
+  TORCH_FL_VENDOR_TORCH_VERSION="$(/flagos/bin/python -c 'from importlib.metadata import version; print(version("torch"))')"
+  export TORCH_FL_VENDOR_TORCH_VERSION
   if ! /flagos/bin/python -m venv /opt/venv; then
     uv venv --clear --seed --python /flagos/bin/python /opt/venv
   fi
@@ -110,14 +112,6 @@ else
   # The image's vendor core is built against the pinned 2.10.0 Python wheel.
   export TORCH_FL_VENDOR_TORCH_VERSION=2.10.0
 fi
-# FLAGOS_WHEEL_LOCAL is deliberately not set here. The wheel's local segment is
-# the vendor name ("metax"), taken from the wheel_local column of
-# cmake/flagos_platforms.json, so the two images above produce the same
-# artifact name and it stays a property of the source rather than of whichever
-# image happens to build it. The distinction these lines used to encode -- MACA
-# 3.8.1.3 against 3.8.0 -- belongs in FLAGOS_SDK_VERSION, which
-# torch_fl/compatibility.json records; nothing sets it today, so the manifest
-# reports the SDK as unknown for both. See docs/reference/environment-variables.md.
 export PATH="/opt/venv/bin:/opt/maca/tools/cu-bridge/bin:/opt/maca/mxgpu_llvm/bin:/opt/maca/bin:$PATH"
 export VIRTUAL_ENV=/opt/venv
 export PYTHONNOUSERSITE=1
@@ -238,7 +232,7 @@ PY
   # A generated kernel resolves each flag_gems.<name> at dispatch time. Keep
   # the cohort-gap probe at the end of this script, after torch_fl is built.
   FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
-  FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-metax/simple}"
+  FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
   # Older images linked a vendor source checkout into this venv. A matching
   # dist-info alone would otherwise make that link look like the wheel.
   if [[ -L "$VENV_SITE/flag_gems" ]]; then
@@ -249,8 +243,7 @@ PY
   done
   install_flag_gems
 
-  # The published FlagCX wheel requires MACA 3.8.1.3. The current 3.8.0 CI
-  # image remains in use until the runner driver is confirmed compatible.
+  # The FlagOS runtime provides MACA 3.8.1.3 for the pinned FlagCX wheel.
   if [[ "$FLAGOS_VENDOR_TORCH_LIB" == /flagos/* ]]; then
     FLAGCX_VERSION="${TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_metax}"
     pip_retry --no-deps --only-binary=:all: --index-url "$FLAGGEMS_INDEX_URL" \
@@ -274,7 +267,7 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
   printf '%s=%s\n' PATH "$PATH" >> "$GITHUB_ENV"
 
   : "${FLAGOS_BACKEND_CONFIG:=}"
-  export_ci_env VIRTUAL_ENV PYTHONNOUSERSITE FLAGOS_ACCELERATOR FLAGOS_BACKEND_CONFIG MACA_PATH MACA_HOME FLAGOS_BUILD_VENDOR FLAGOS_METAX_CUDART_SHIM FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_FLAGGEMS FLAGOS_VENDOR_TORCH_LIB TORCH_FL_VENDOR_TORCH_VERSION LD_LIBRARY_PATH LIBRARY_PATH CPATH
+  export_ci_env VIRTUAL_ENV PYTHONNOUSERSITE FLAGOS_ACCELERATOR FLAGOS_BACKEND_CONFIG MACA_PATH MACA_HOME FLAGOS_BUILD_VENDOR FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_FLAGGEMS FLAGOS_VENDOR_TORCH_LIB TORCH_FL_VENDOR_TORCH_VERSION LD_LIBRARY_PATH LIBRARY_PATH CPATH
   if [[ -n "${FLAGCX_TORCH_BACKEND:-}" ]]; then
     printf 'FLAGCX_TORCH_BACKEND=%s\n' "$FLAGCX_TORCH_BACKEND" >> "$GITHUB_ENV"
   fi
