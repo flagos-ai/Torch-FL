@@ -57,6 +57,8 @@ fi
 # shellcheck source=.github/scripts/lib/iluvatar_packages.sh
 source "$REPO_ROOT/.github/scripts/lib/iluvatar_packages.sh"
 prepare_iluvatar_packages
+FLAGCX_VERSION="${TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_iluvatar}"
+install_flagcx
 
 # Use the checkout's verifier and pins, not the older copy baked into Harbor.
 TORCH_FL_VERSION_PINS="$REPO_ROOT/.github/version-pins.env" \
@@ -65,7 +67,7 @@ TORCH_FL_VERSION_PINS="$REPO_ROOT/.github/version-pins.env" \
 if [[ -n "${GITHUB_PATH:-}" ]]; then
   printf '%s\n' /opt/torch-fl-iluvatar-venv/bin /usr/local/corex/bin >> "$GITHUB_PATH"
 fi
-export_ci_env PATH VIRTUAL_ENV PYTHONPATH PYTHONNOUSERSITE COREX_PATH \
+export_ci_env FLAGCX_TORCH_BACKEND PATH VIRTUAL_ENV PYTHONPATH PYTHONNOUSERSITE COREX_PATH \
   FLAGOS_ACCELERATOR FLAGOS_BUILD_VENDOR FLAGOS_BUILD_FLAGGEMS \
   FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_TILEOPS \
   FLAGOS_SKIP_CUDA_ASSETS FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_JOBS \

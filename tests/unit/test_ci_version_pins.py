@@ -49,6 +49,7 @@ PLATFORMS = [
     "hygon",
     "enflame",
     "iluvatar",
+    "kunlunxin",
     "metax",
     "mthreads",
     "thead",
@@ -103,21 +104,21 @@ def test_rc_install_matrix_matches_hardware_defaults():
     )
     assert env["GEMS"] == pins["FLAGGEMS_VERSION_DEFAULT"]
     rows = job["strategy"]["matrix"]["include"]
-    assert {row["vendor"] for row in rows} == {*PLATFORMS, "kunlunxin"}
+    assert {row["vendor"] for row in rows} == set(PLATFORMS)
     platforms = {_table_vendor(p): p for p in _platforms_in_the_table()}
     for row in rows:
         vendor = row["vendor"]
         platform = platforms[vendor]
         tree = env["TREE"].replace("${{ matrix.tree }}", row["tree"])
-        if vendor == "kunlunxin":
-            hook = (HOOKS_DIR / "set_env_kunlunxin.sh").read_text()
-            assert f":-{tree}}}" in hook
-        else:
-            assert tree == pins[f"FLAGTREE_VERSION_{vendor}"]
-            assert row["python"] == pins[f"FLAGTREE_PYTHON_VERSION_{platform}"].replace(
-                ".", ""
-            )
-        assert row["cx"] == pins.get(f"FLAGCX_VERSION_{platform}", "")
+        assert tree == pins[f"FLAGTREE_VERSION_{vendor}"]
+        assert row["python"] == pins[f"FLAGTREE_PYTHON_VERSION_{platform}"].replace(
+            ".", ""
+        )
+        assert row["cx"] == pins[f"FLAGCX_VERSION_{platform}"]
+        if vendor in {"iluvatar", "kunlunxin", "thead"}:
+            hook = (HOOKS_DIR / f"set_env_{vendor}.sh").read_text()
+            assert f"TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_{platform}" in hook
+            assert re.search(r"(?m)^ *install_flagcx$", hook)
 
 
 def test_pin_file_defines_every_shared_pin():

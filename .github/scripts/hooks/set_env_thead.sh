@@ -268,15 +268,10 @@ if [[ "$CI_STAGE" == "integration" ]]; then
     "packaging>=26.0" "PyYAML==6.0.1" "sqlalchemy==2.0.48"
 fi
 
-# Keep the vendor FlagCX runtime available without copying the vendor torch
-# package; the active torch package remains the CPU wheel installed above.
-# `flag_gems` and `triton` are deliberately NOT in this list: the image's
-# flag_gems is a PEP 660 editable install pointing at /workspace/FlagGems (the
-# mount this script no longer requires), and its triton is the vendor build
-# (3.5.0+v0.2.0.ppu2.1.0, backends ['amd','nvidia']). Copying either would
-# shadow the FlagTree triton and the FlagGems wheel installed below.
+# Keep only the vendor Triton helpers. Install FlagCX from the RC index
+# in the clean venv so image metadata cannot shadow the pinned wheel.
 VENV_SITE="$("$VENV_PYTHON" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-for package in triton_kernels flagcx; do
+for package in triton_kernels; do
   if [[ -d "$VENDOR_SITE/$package" ]]; then
     cp -a "$VENDOR_SITE/$package" "$VENV_SITE/"
   fi
@@ -327,6 +322,10 @@ if [[ "$CI_STAGE" == "integration" ]]; then
   install_flagtree
   install_flag_gems
 fi
+prefer_direct_route "$FLAGGEMS_INDEX_URL" "FlagCX wheel"
+export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+FLAGCX_VERSION="${TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_ppu}"
+install_flagcx
 
 CPU_TORCH_ROOT="$("$VENV_PYTHON" - <<'PY'
 from pathlib import Path
@@ -405,5 +404,5 @@ fi
 if [[ -n "${GITHUB_ENV:-}" ]]; then
 
   : "${FLAGOS_BACKEND_CONFIG:=}"
-  export_ci_env PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR FLAGOS_BACKEND_CONFIG CUDA_HOME CUDA_PATH PPU_SDK FLAGOS_VENDOR_TORCH_LIB FLAGOS_SKIP_CUDA_ASSETS FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_FLAGGEMS_CPP FLAGCX_PATH CMAKE_PREFIX_PATH CPATH LIBRARY_PATH LD_LIBRARY_PATH
+  export_ci_env FLAGCX_TORCH_BACKEND TORCH_DEVICE_BACKEND_AUTOLOAD PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR FLAGOS_BACKEND_CONFIG CUDA_HOME CUDA_PATH PPU_SDK FLAGOS_VENDOR_TORCH_LIB FLAGOS_SKIP_CUDA_ASSETS FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_FLAGGEMS_CPP FLAGCX_PATH CMAKE_PREFIX_PATH CPATH LIBRARY_PATH LD_LIBRARY_PATH
 fi
