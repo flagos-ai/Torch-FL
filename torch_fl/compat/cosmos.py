@@ -14,13 +14,10 @@
 
 """Extend Cosmos' architecture probe for the Native Host FA3 implementation."""
 
-import builtins
 import os
 import sys
 from functools import wraps
 from importlib.machinery import PathFinder
-from importlib.util import find_spec
-from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
@@ -95,56 +92,12 @@ def _extend(module):
     module.get_arch_tag = get_arch_tag
 
 
-_ADAM_MODULES = {
-    "cosmos_framework.utils.generator.fused_adam",
-    "cosmos_framework.utils.reasoner.fused_adam",
-}
-
-
-def _load_adam(module, execute):
-    """Bind the original optimizer to the TE C API only inside this module."""
-    from _native_te_adam import adam
-
-    def unsupported(*args):
-        raise NotImplementedError("Native TE Adam requires capturable=True")
-
-    def apply(op, overflow, tensors, *args):
-        return op(tensors, overflow, *args)
-
-    optimizers = SimpleNamespace(
-        multi_tensor_applier=apply,
-        multi_tensor_adam=unsupported,
-        multi_tensor_adam_capturable=adam,
-        multi_tensor_adam_capturable_master=adam,
-    )
-    te = SimpleNamespace(pytorch=SimpleNamespace(optimizers=optimizers))
-
-    def optimizer_import(name, globals=None, locals=None, fromlist=(), level=0):
-        if level == 0:
-            if name == "transformer_engine":
-                return te
-            if name == "transformer_engine_torch":
-                return optimizers
-        return builtins.__import__(name, globals, locals, fromlist, level)
-
-    module.__builtins__ = dict(vars(builtins), __import__=optimizer_import)
-    try:
-        execute(module)
-    finally:
-        module.__builtins__["__import__"] = builtins.__import__
-
-
 class _ArchitectureFinder:
     """Install before Cosmos binds get_arch_tag in its backend modules."""
 
     @classmethod
     def find_spec(cls, fullname, path=None, target=None):
-        if (
-            fullname not in (_TARGET, _SMALL_ATTENTION)
-            and fullname not in _ADAM_MODULES
-        ):
-            return None
-        if fullname in _ADAM_MODULES and find_spec("_native_te_adam") is None:
+        if fullname not in (_TARGET, _SMALL_ATTENTION):
             return None
         spec = PathFinder.find_spec(fullname, path, target)
         if spec is None or spec.loader is None:
@@ -152,13 +105,10 @@ class _ArchitectureFinder:
         execute = spec.loader.exec_module
 
         def load(module):
-            if fullname in _ADAM_MODULES:
-                _load_adam(module, execute)
-            elif fullname == _SMALL_ATTENTION:
-                execute(module)
+            execute(module)
+            if fullname == _SMALL_ATTENTION:
                 _bind_compiled_attention(module)
             else:
-                execute(module)
                 _extend(module)
 
         spec.loader.exec_module = load
