@@ -6493,6 +6493,20 @@ at::Tensor & IndexSelectOutAdapter(const at::Tensor & self, int64_t dim, const a
 }
 REGISTER_IMPL_TO_DISPATCHER(IndexSelectOutFn, index_select_out_dispatcher, Backend::kFlagGems, IndexSelectOutAdapter)
 #endif
+#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+at::Tensor & AnyAllOutAdapter(const at::Tensor & self, at::Tensor & out) {
+  return TheadAnyDimsOut(self, std::nullopt, false, out);
+}
+REGISTER_IMPL_TO_DISPATCHER(AnyAllOutFn, any_all_out_dispatcher, Backend::kFlagGems, AnyAllOutAdapter)
+at::Tensor & AnyDimsOutAdapter(const at::Tensor & self, at::OptionalIntArrayRef dim, bool keepdim, at::Tensor & out) {
+  return TheadAnyDimsOut(self, dim, keepdim, out);
+}
+REGISTER_IMPL_TO_DISPATCHER(AnyDimsOutFn, any_dims_out_dispatcher, Backend::kFlagGems, AnyDimsOutAdapter)
+at::Tensor & AnyOutAdapter(const at::Tensor & self, int64_t dim, bool keepdim, at::Tensor & out) {
+  return TheadAnyDimsOut(self, at::IntArrayRef{dim}, keepdim, out);
+}
+REGISTER_IMPL_TO_DISPATCHER(AnyOutFn, any_out_dispatcher, Backend::kFlagGems, AnyOutAdapter)
+#endif
 } // namespace at::native::flagos
 #endif
 #if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN) || (defined(USE_MACA) && defined(FLAGOS_NATIVE_HOSTS)))

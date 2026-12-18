@@ -584,6 +584,19 @@ def test_every_platform_covers_the_same_op_set():
     }
 
 
+def test_thead_any_out_routes_are_native_only():
+    ordinary = g.parse_conf(CONF_DIR / "backends_thead.conf")
+    native = g.native_host_routes("thead", ordinary)
+    generated = REPO_ROOT / "csrc/aten/generated"
+    claims = g.registered_impls(generated / "register_flaggems_thead_native_host.inc")
+    base = g.registered_impls(generated / "register_flaggems_thead.inc")
+    assert native["any.dim"] == "flaggems"
+    for op in ("any.all_out", "any.dims_out", "any.out"):
+        assert ordinary[op] == "none"
+        assert native[op] == "flaggems"
+        assert op in claims and op not in base
+
+
 def test_hygon_reference_routes_are_staged_with_native_hosts():
     ordinary = g.build_all(CONF_DIR)["hygon"][1]
     native = g.native_host_routes("hygon", ordinary)

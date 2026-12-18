@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <ATen/MemoryOverlap.h>
 #include <ATen/native/ReduceOpsUtils.h>
+#include <ATen/native/Resize.h>
 #include <ATen/ops/any.h>
 #include <ATen/ops/zeros.h>
 #include <c10/util/accumulate.h>
@@ -37,6 +39,23 @@ inline at::Tensor TheadAnyDims(
   return at::any(self.permute(order).reshape(shape), /*dim=*/-1)
       .reshape(output_shape)
       .to(dtype);
+}
+
+inline at::Tensor& TheadAnyDimsOut(
+    const at::Tensor& self, at::OptionalIntArrayRef dims, bool keepdim, at::Tensor& out) {
+  // ATen accepts either logical output type, even Byte input with Bool output.
+  TORCH_CHECK(out.scalar_type() == at::kBool || out.scalar_type() == at::kByte,
+              "any only supports bool tensor for result, got: ", out.scalar_type());
+  TORCH_CHECK(out.device() == self.device(), "any(): out must be on the input device");
+  at::assert_no_internal_overlap(out);
+  // ATen's non-CUDA iterator converts to the output type before reducing.
+  // A single element instead goes through Bool, even for a Byte result.
+  const bool cast_to_byte = out.scalar_type() == at::kByte && self.numel() > 1 &&
+      self.scalar_type() != at::kBool && self.scalar_type() != at::kByte;
+  const auto result = TheadAnyDims(cast_to_byte ? self.to(at::kByte) : self, dims, keepdim);
+  at::native::resize_output(out, result.sizes());
+  if (result.numel() != 0) out.copy_(result);
+  return out;
 }
 
 }  // namespace at::native::flagos
