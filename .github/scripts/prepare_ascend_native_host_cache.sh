@@ -18,7 +18,7 @@ python3 .github/scripts/prepare_cpu_torch.py download \
   --python-version "$FLAGTREE_PYTHON_VERSION_ascend" --torch-wheel "$CPU_TORCH_WHEEL_ascend" \
   --release-wheel flagtree "$FLAGTREE_VERSION_ascend" "$FLAGTREE_INDEX_URL_DEFAULT" \
     "$FLAGTREE_WHEEL_ascend" "$FLAGTREE_WHEEL_SHA256_ascend" \
-  --release-wheel flag-gems "$FLAGGEMS_VERSION_DEFAULT" "$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-ascend/simple" \
+  --release-wheel flag-gems "$FLAGGEMS_VERSION_DEFAULT" "$FLAGTREE_INDEX_URL_DEFAULT" \
     "$FLAGGEMS_WHEEL_ascend" "$FLAGGEMS_WHEEL_SHA256_ascend" &
 wheels_pid=$!
 

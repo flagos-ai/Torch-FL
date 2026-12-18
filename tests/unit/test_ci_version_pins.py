@@ -89,6 +89,37 @@ def _pins() -> dict[str, str]:
     return values
 
 
+def test_rc_install_matrix_matches_hardware_defaults():
+    import yaml
+
+    workflow = REPO_ROOT / ".github/workflows/flagos-rc-wheels.yml"
+    job = yaml.safe_load(workflow.read_text())["jobs"]["install"]
+    env = job["steps"][0]["env"]
+    pins = _pins()
+    assert (
+        env["INDEX"]
+        == pins["FLAGTREE_INDEX_URL_DEFAULT"]
+        == pins["HYGON_INDEX_URL_DEFAULT"]
+    )
+    assert env["GEMS"] == pins["FLAGGEMS_VERSION_DEFAULT"]
+    rows = job["strategy"]["matrix"]["include"]
+    assert {row["vendor"] for row in rows} == {*PLATFORMS, "kunlunxin"}
+    platforms = {_table_vendor(p): p for p in _platforms_in_the_table()}
+    for row in rows:
+        vendor = row["vendor"]
+        platform = platforms[vendor]
+        tree = env["TREE"].replace("${{ matrix.tree }}", row["tree"])
+        if vendor == "kunlunxin":
+            hook = (HOOKS_DIR / "set_env_kunlunxin.sh").read_text()
+            assert f":-{tree}}}" in hook
+        else:
+            assert tree == pins[f"FLAGTREE_VERSION_{vendor}"]
+            assert row["python"] == pins[f"FLAGTREE_PYTHON_VERSION_{platform}"].replace(
+                ".", ""
+            )
+        assert row["cx"] == pins.get(f"FLAGCX_VERSION_{platform}", "")
+
+
 def test_pin_file_defines_every_shared_pin():
     pins = _pins()
     for key in SHARED_PINS:

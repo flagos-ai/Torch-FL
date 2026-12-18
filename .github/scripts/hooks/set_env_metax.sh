@@ -238,7 +238,7 @@ PY
   # A generated kernel resolves each flag_gems.<name> at dispatch time. Keep
   # the cohort-gap probe at the end of this script, after torch_fl is built.
   FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
-  FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-metax/simple}"
+  FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
   # Older images linked a vendor source checkout into this venv. A matching
   # dist-info alone would otherwise make that link look like the wheel.
   if [[ -L "$VENV_SITE/flag_gems" ]]; then

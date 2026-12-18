@@ -42,17 +42,20 @@ PIP_INDEX_URL="${TORCH_FL_PIP_INDEX_URL:-$PIP_INDEX_URL_DEFAULT}"
 # FlagTree is the FlagOS Triton distribution, and its `ppu` variant *is* the
 # `triton` package: the wheel ships triton/ (with triton/FLAGTREE_BACKEND =
 # ppu), not a triton plugin, so it replaces the vendor triton rather than
-# sitting beside it. cp312 only, hosted on the FlagOS index. The runner's HTTP
+# sitting beside it. cp312 only, hosted on the FlagOS RC index (the
+# flagos-pypi-230 default in $FLAGTREE_INDEX_URL_DEFAULT). The runner's HTTP
 # proxy does not allowlist that index (it answers CONNECT with 500), so the
-# install below reaches it directly -- see prefer_direct_route. Install it as:
-#   python3.12 -m pip install flagtree===0.7.0+ppu3.6 \
-#     --index-url=https://resource.flagos.net/repository/flagos-pypi-hosted/simple
+# install below reaches it directly -- see prefer_direct_route. After sourcing
+# .github/version-pins.env, install it as:
+#   python3.12 -m pip install "flagtree===$FLAGTREE_VERSION_thead" \
+#     --index-url="$FLAGTREE_INDEX_URL_DEFAULT"
 FLAGTREE_VERSION="${TORCH_FL_FLAGTREE_VERSION:-$FLAGTREE_VERSION_thead}"
 FLAGTREE_INDEX_URL="${TORCH_FL_FLAGTREE_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 
-# The T-Head index publishes a Python wheel for the pinned FlagGems release.
+# The shared FlagOS RC index publishes a Python wheel for the pinned FlagGems
+# release.
 FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
-FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-thead/simple}"
+FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 
 # PPU SDK lives under either /usr/local/PPU-SDK (hyphen, host-mounted on the
 # CI runner via container_volumes) or /usr/local/PPU_SDK (underscore, in-image

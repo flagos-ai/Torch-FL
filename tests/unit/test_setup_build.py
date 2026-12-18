@@ -1046,7 +1046,7 @@ def test_native_vendor_records_the_verified_cohort(
     globals_ = namespace["_write_compatibility_manifest"].__globals__
     record = {
         "version": "2.10.0+cu130",
-        "flag_gems": "5.4.0",
+        "flag_gems": "5.5.0rc1.post20261218",
         "requirements": ["nvidia-cublas==13.1.0.3"],
     }
     cohort = SimpleNamespace(bundle_directory=lambda vendor: Path("lib"))
@@ -1075,8 +1075,8 @@ def test_native_vendor_records_the_verified_cohort(
     assert manifest["build"]["bundle_libdir"] == "lib"
     requirements = namespace["_install_requires"]()
     assert "torch==2.10.0+cpu" in requirements
-    assert "flag_gems==5.4.0" in requirements
-    assert requirements.count("flag_gems==5.4.0") == 1
+    assert "flag_gems==5.5.0rc1.post20261218" in requirements
+    assert requirements.count("flag_gems==5.5.0rc1.post20261218") == 1
     assert "nvidia-cublas==13.1.0.3" in requirements
     assert not any("cu12" in value for value in requirements)
     record["flag_gems"] = "5.4.1"

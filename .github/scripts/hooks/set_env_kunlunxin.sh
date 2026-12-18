@@ -265,22 +265,22 @@ while "$VENV_PYTHON" -m pip show triton >/dev/null 2>&1; do
 done
 "$VENV_PYTHON" -m pip uninstall -y torch_xmlir 2>/dev/null || true
 
-# flagtree is the Triton build carrying the "xpu" backend. The version is local
-# to this hook rather than a FLAGTREE_VERSION_kunlunxin row in the pin table:
+# flagtree is the Triton build carrying the "xpu" backend, pinned to the
+# 0.8.0rc1.post20261217+xpu3.6 build for this hook. The version is local to
+# this hook rather than a FLAGTREE_VERSION_kunlunxin row in the pin table:
 # only platforms with a wheel segment carry an interpreter pin beside their
 # FlagTree pin, and kunlunxin publishes no wheel segment. Adding either row
 # without the other breaks the pin table's invariants, and adding both would
 # make setup.py declare a cp310-only FlagTree as a runtime requirement of a
 # wheel that builds and runs on a stock CPU torch.
-FLAGTREE_VERSION="${TORCH_FL_FLAGTREE_VERSION:-0.7.0+xpu3.6}"
+FLAGTREE_VERSION="${TORCH_FL_FLAGTREE_VERSION:-0.8.0rc1.post20261217+xpu3.6}"
 FLAGTREE_INDEX_URL="${TORCH_FL_FLAGTREE_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 install_flagtree
 
-# FlagTree is published to flagos-pypi-hosted for every platform; FlagGems sits
-# in the per-vendor lane. Select the Kunlunxin lane so this job never needs a
-# GitHub source checkout for either.
+# FlagTree uses its shared default index and FlagGems uses the shared FlagOS RC
+# index default, so this job never needs a GitHub source checkout for either.
 FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
-FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-kunlunxin/simple}"
+FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 install_flag_gems
 
 # FlagGems' own runtime deps, installed one at a time for the same

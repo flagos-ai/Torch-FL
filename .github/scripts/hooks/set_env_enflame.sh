@@ -215,17 +215,17 @@ install_flagtree
 # Uninstall it again to keep the isolated venv free of the vendor ABI.
 "$VENV_PYTHON" -m pip uninstall -y torch_gcu 2>/dev/null || true
 
-# The Hygon, Ascend and Enflame indexes publish the same 5.4.0 Python wheel.
-# Select the Enflame index so this job never needs a GitHub source checkout.
+# The shared FlagOS RC index publishes the pinned FlagGems wheel, so this job
+# never needs a GitHub source checkout.
 FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
-FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-enflame/simple}"
+FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 install_flag_gems
 
-# The FlagOS runtime supplies the vendor Python tree. The TOPS 1.9.29
-# FlagCX candidate is published separately from the stable FlagGems wheel.
+# The FlagOS runtime supplies the vendor Python tree. The TOPS 1.9.29 FlagCX
+# candidate is published to the same shared FlagOS RC index.
 if [[ "$VENDOR_PYTHON" == /flagos/* ]]; then
   FLAGCX_VERSION="${TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_gcu}"
-  FLAGCX_INDEX_URL="${TORCH_FL_FLAGCX_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-230/simple}"
+  FLAGCX_INDEX_URL="${TORCH_FL_FLAGCX_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
   pip_retry --no-deps --only-binary=:all: --index-url "$FLAGCX_INDEX_URL" \
     "flagcx===$FLAGCX_VERSION"
   export FLAGCX_TORCH_BACKEND=flagos

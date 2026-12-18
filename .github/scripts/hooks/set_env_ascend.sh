@@ -35,7 +35,7 @@ CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
 export PIP_INDEX_URL="${TORCH_FL_PIP_INDEX_URL:-https://repo.huaweicloud.com/repository/pypi/simple}"
 export PIP_DEFAULT_TIMEOUT="${TORCH_FL_PIP_DEFAULT_TIMEOUT:-300}"
 export PIP_RETRIES="${TORCH_FL_PIP_RETRIES:-20}"
-# FlagTree and FlagGems both come from the FlagOS index.
+# FlagTree and FlagGems both come from the shared FlagOS indexes.
 FLAGTREE_INDEX_URL="${TORCH_FL_FLAGTREE_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 
 # --- CANN toolkit root -------------------------------------------------------
@@ -267,7 +267,7 @@ install_flagtree
 
 # Install the published Python wheel; avoid a GitHub checkout on the runner.
 FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
-FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-ascend/simple}"
+FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 install_flag_gems
 
 # The isolated venv cannot see FlagCX installed in the image's system Python.

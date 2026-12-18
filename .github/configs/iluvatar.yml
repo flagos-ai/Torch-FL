@@ -94,5 +94,5 @@ environment_check:
   require_torch_backends_hook: true
   flagtree:
     version_env: FLAGTREE_VERSION
-    version_default: 0.7.0+iluvatar3.6
+    version_default: 0.8.0rc1.post20261217+iluvatar3.6
     triton_prefix: "3.6."
