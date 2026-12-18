@@ -333,6 +333,7 @@ jobs:
         id: setup
         env:
           CI_STAGE: ${{ needs.configuration.outputs.setup_stage }}
+          TORCH_FL_JOB_IMAGE: ${{ needs.configuration.outputs.ci_image }}
           TORCH_FL_CPU_TORCH_WHEELHOUSE: ${{ steps.wheelhouse.outputs.path }}
         run: bash "${{ needs.configuration.outputs.setup_script }}" --platform "${{ needs.configuration.outputs.setup_platform }}"
 

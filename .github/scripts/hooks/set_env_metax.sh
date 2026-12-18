@@ -25,10 +25,6 @@
 # that is where the generated kernels are.
 #
 # $2, when "torch_fl", imports torch_fl in the probe process before flag_gems.
-# Only the venv call passes it; see the cohort check at the end of this script
-# for why the ordering is load-bearing on MetaX. The vendor interpreter must not
-# get it: it has its own MetaX torch, and this checkout's build-tree torch_fl is
-# not built for that interpreter.
 gems_cohort_gap() {
   (
     cd "$REPO_ROOT" || exit 1
@@ -39,7 +35,7 @@ import re
 from pathlib import Path
 
 if os.environ.get("GEMS_COHORT_PRELUDE") == "torch_fl":
-    # Must precede flag_gems: torch_fl selects the MetaX core via a private facade.
+    # Must precede flag_gems: torch_fl registers the MetaX device.
     # Without that, MetaX FlagTree Triton resolves no
     # active driver, so flag_gems raises at import. See the cohort check below.
     import torch_fl  # noqa: F401, E402
@@ -73,32 +69,10 @@ PY
   )
 }
 
-# The published MACA 3.8.1.3 build image carries vendor torch in /flagos,
-# whereas the older CI image carries a prebuilt CPU venv in /opt/venv. Prepare
-# the same isolated layout when the image is upgraded; keep vendor libtorch as
-# a link input and never import its Python package in the build/test venv.
-#
-# MetaX provisions the CPU torch through the shared install_cpu_torch phase like
-# every other platform, so the mirror probe and the index-route check apply here
-# too. VENV_PYTHON names the image's /opt/venv interpreter that the shared
-# helpers use: this script does not create a job-local venv, and the venv is not
-# on PATH yet at this point, so the bare `python` they would otherwise fall back
-# to is the image's own interpreter rather than the one being provisioned.
 CPU_TORCH_INDEX_URL="${TORCH_FL_CPU_TORCH_INDEX_URL:-$CPU_TORCH_INDEX_URL_DEFAULT}"
 CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
 VENV_PYTHON=/opt/venv/bin/python
 if [[ -x /flagos/bin/python ]]; then
-  FLAGOS_VENDOR_TORCH_LIB="$(/flagos/bin/python - <<'PY'
-from pathlib import Path
-import torch
-
-assert torch.__version__.split("+", 1)[0] == "2.10.0", torch.__version__
-print(Path(torch.__file__).resolve().parent / "lib")
-PY
-)"
-  export FLAGOS_VENDOR_TORCH_LIB
-  TORCH_FL_VENDOR_TORCH_VERSION="$(/flagos/bin/python -c 'from importlib.metadata import version; print(version("torch"))')"
-  export TORCH_FL_VENDOR_TORCH_VERSION
   if ! /flagos/bin/python -m venv /opt/venv; then
     uv venv --clear --seed --python /flagos/bin/python /opt/venv
   fi
@@ -106,11 +80,6 @@ PY
   pip_retry --index-url "$PIP_INDEX_URL_DEFAULT" \
     build cmake ninja setuptools wheel pytest patchelf
   export PYTHONPATH=""
-else
-  export FLAGOS_VENDOR_TORCH_LIB=/opt/vendor-libtorch/lib
-  # This image stages only the shared libraries, without torch/version.py.
-  # The image's vendor core is built against the pinned 2.10.0 Python wheel.
-  export TORCH_FL_VENDOR_TORCH_VERSION=2.10.0
 fi
 export PATH="/opt/venv/bin:/opt/maca/tools/cu-bridge/bin:/opt/maca/mxgpu_llvm/bin:/opt/maca/bin:$PATH"
 export VIRTUAL_ENV=/opt/venv
@@ -129,21 +98,7 @@ export LD_LIBRARY_PATH="/opt/maca/lib:/opt/maca/tools/cu-bridge/lib:/opt/maca/mx
 export LIBRARY_PATH="/opt/maca/lib:/opt/maca/tools/cu-bridge/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export CPATH="/opt/maca/tools/cu-bridge/include:/opt/maca/include:/opt/maca/include/mcr${CPATH:+:$CPATH}"
 
-for path in \
-  /opt/venv/bin/python \
-  "$FLAGOS_VENDOR_TORCH_LIB/libc10.so" \
-  "$FLAGOS_VENDOR_TORCH_LIB/libtorch_cpu.so" \
-  "$FLAGOS_VENDOR_TORCH_LIB/libtorch.so" \
-  "$FLAGOS_VENDOR_TORCH_LIB/libtorch_global_deps.so" \
-  "$FLAGOS_VENDOR_TORCH_LIB/libtorch_python.so" \
-  "$FLAGOS_VENDOR_TORCH_LIB/libc10_cuda.so" \
-  "$FLAGOS_VENDOR_TORCH_LIB/libtorch_cuda.so" \
-  "$FLAGOS_VENDOR_TORCH_LIB/libtorch_cuda_linalg.so"; do
-  if [[ ! -e "$path" ]]; then
-    echo "::error::Required MetaX image asset is missing: $path"
-    exit 1
-  fi
-done
+export FLAGOS_DISABLE_CUDA_ASSETS=1 FLAGOS_SKIP_CUDA_ASSETS=1
 
 if [[ ! -c /dev/mxcd ]]; then
   echo "::error::MetaX device node /dev/mxcd is unavailable"
@@ -202,11 +157,6 @@ if [[ "$CI_STAGE" == "integration" ]]; then
   # triton test running on a Triton the conf was not generated against --
   # silently, since both import as `triton`.
   #
-  # Nothing is uninstalled first. If the venv inherits system site-packages, a
-  # `pip uninstall triton` would reach into the image's own MetaX torch install,
-  # and this script deliberately consumes only libtorch from it. flagtree's files
-  # win on their own: the venv's site-packages precede the system one on
-  # sys.path, which is what the assertion below checks.
   python - <<'PY'
 from pathlib import Path
 import sysconfig
@@ -244,7 +194,7 @@ PY
   install_flag_gems
 
   # The FlagOS runtime provides MACA 3.8.1.3 for the pinned FlagCX wheel.
-  if [[ "$FLAGOS_VENDOR_TORCH_LIB" == /flagos/* ]]; then
+  if [[ -x /flagos/bin/python ]]; then
     FLAGCX_VERSION="${TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_metax}"
     pip_retry --no-deps --only-binary=:all: --index-url "$FLAGGEMS_INDEX_URL" \
       "flagcx===$FLAGCX_VERSION"
@@ -267,7 +217,7 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
   printf '%s=%s\n' PATH "$PATH" >> "$GITHUB_ENV"
 
   : "${FLAGOS_BACKEND_CONFIG:=}"
-  export_ci_env VIRTUAL_ENV PYTHONNOUSERSITE FLAGOS_ACCELERATOR FLAGOS_BACKEND_CONFIG MACA_PATH MACA_HOME FLAGOS_BUILD_VENDOR FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_FLAGGEMS FLAGOS_VENDOR_TORCH_LIB TORCH_FL_VENDOR_TORCH_VERSION LD_LIBRARY_PATH LIBRARY_PATH CPATH
+  export_ci_env VIRTUAL_ENV PYTHONNOUSERSITE FLAGOS_ACCELERATOR FLAGOS_BACKEND_CONFIG MACA_PATH MACA_HOME FLAGOS_BUILD_VENDOR FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_FLAGGEMS FLAGOS_SKIP_CUDA_ASSETS LD_LIBRARY_PATH LIBRARY_PATH CPATH
   if [[ -n "${FLAGCX_TORCH_BACKEND:-}" ]]; then
     printf 'FLAGCX_TORCH_BACKEND=%s\n' "$FLAGCX_TORCH_BACKEND" >> "$GITHUB_ENV"
   fi
@@ -286,49 +236,6 @@ if [[ "$CI_STAGE" == "build" || "$CI_STAGE" == "integration" ]]; then
   build_flagos_inplace
 fi
 
-# Populate the ignored package-data directory after the optional native
-# prebuild. This also normalizes the native RPATHs before wheel/editable install.
-bash scripts/vendor/bundle_metax_libtorch.sh
-
-# --- FlagGems cohort ---------------------------------------------------------
-#
-# Confirm the vendor packages actually import against the CPU torch wheel, and
-# that the FlagGems the venv resolves is the one that will answer dispatch.
-# Failing here names the gap once instead of as a dispatch error per op.
-#
-# This runs after the native build, and not with the FlagGems install above,
-# because on MetaX flag_gems cannot be imported by a process that has not
-# imported torch_fl first -- set_env_mthreads.sh documents the same ordering for
-# MThreads, for a different reason. Both halves are load-bearing:
-#
-#   * the venv's torch is the stock +cpu wheel, and a stock +cpu torch/lib has no
-#     libtorch_cuda.so at all, so torch.cuda.is_available() is False there. The
-#     MetaX FlagTree Triton then resolves zero active drivers.
-#   * flag_gems reaches that resolution during its own import:
-#     flag_gems/__init__.py -> flag_gems.fused -> fused/beam_search_score.py ->
-#     utils/pointwise_dynamic.py (scalar_fn.cache_key) -> triton.runtime.jit
-#     .parse -> triton/compiler/hint_manager.py:hint_get_flagtree_backend ->
-#     hasattr(triton.runtime.driver, "active"). That attribute is a property
-#     that builds the driver, and the hint manager catches only ImportError, so
-#     the RuntimeError escapes the import:
-#
-#       RuntimeError: 0 active drivers ([]). There should only be one.
-#         triton/spec/metax/triton/runtime/driver.py:14, in _create_driver
-#
-#     Seen in this job with flagtree 0.6.1+metax3.6 and torch 2.10.0+cpu in
-#     /opt/venv, and reproduced on the C550 host by hiding the device
-#     (CUDA_VISIBLE_DEVICES="" python -c "import flag_gems"). The shared input
-#     is triton/backends/metax/driver.py:515 is_active() ->
-#     torch.cuda.is_available(); it is False for a torch/lib with no
-#     libtorch_cuda.so and for a device that is not visible alike.
-#
-#     Importing torch_fl is what removes that condition: it selects the MetaX
-#     libtorch through a private facade (the bundle
-#     bundle_metax_libtorch.sh just wrote, or FLAGOS_VENDOR_TORCH_LIB), and it has
-#     to happen before `import torch` -- which is exactly the order the probe
-#     uses. Child interpreters inherit the facade through PYTHONPATH; other
-#     processes select it independently when they import torch_fl first.
-#
 # torch_fl._C is what makes torch_fl importable at all, and build_ext has just
 # built it. The gate mirrors set_env_mthreads.sh's `import torch_fl._C` guard: on a
 # tree without the extension there is nothing to probe, and that is not a
