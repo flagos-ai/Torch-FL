@@ -22,7 +22,10 @@ from torch_fl._platform import build_info, detect_platform
 
 @pytest.fixture
 def graph_device():
-    if detect_platform() in {"cuda", "ppu"} and build_info().native_hosts:
+    build = build_info()
+    if (detect_platform() in {"cuda", "ppu"} and build.native_hosts) or getattr(
+        build, "hygon_sdk_only", False
+    ):
         return torch.device("flagos", torch.flagos.current_device())
     with pytest.raises(NotImplementedError, match="NVIDIA or T-Head Native Host"):
         torch.flagos.CUDAGraph()
@@ -234,3 +237,44 @@ def test_cuda_graph_copy_keeps_buffers_from_another_stream(graph_device):
     finally:
         for ref in storage_refs:
             torch.UntypedStorage._free_weak_ref(ref)
+
+
+def _check_hygon_graph_replays_native_bf16_pointwise():
+    from torch_fl.native_host import enqueue_origins, require_native_enqueues
+
+    require_native_enqueues()
+    device = torch.device("flagos", torch.flagos.current_device())
+    capture_stream = torch.Stream(device=device)
+    replay_stream = torch.Stream(device=device)
+    expected = torch.arange(257, dtype=torch.bfloat16)
+    graph = torch.flagos.CUDAGraph()
+
+    with capture_stream:
+        inputs = expected.to(device)
+
+        def forward():
+            return inputs.neg().neg()
+
+        forward()
+        capture_stream.synchronize()
+        output = graph.capture(forward)
+
+    torch.flagos.empty_cache()
+    for index, stream in enumerate((replay_stream, capture_stream) * 2, start=1):
+        values = expected + index
+        with stream:
+            inputs.copy_(values)
+            graph.replay()
+            stream.synchronize()
+        torch.testing.assert_close(output.cpu(), values, rtol=0, atol=0)
+    graph.reset()
+
+    origins = enqueue_origins()
+    assert origins["native"]
+    assert not origins["python"]
+
+
+@pytest.mark.anyplatform
+def test_hygon_graph_replays_native_bf16_pointwise(run_on_wheel):
+    if getattr(build_info(), "hygon_sdk_only", False):
+        run_on_wheel(_check_hygon_graph_replays_native_bf16_pointwise)
