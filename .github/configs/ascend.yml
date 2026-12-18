@@ -23,9 +23,9 @@ setup_platform: ascend
 # `integration`, so this is the one stage that is not the default.
 setup_stage: build
 
-# FlagOS 2.3.0 supplies Ubuntu 24.04 (FlagTree needs glibc >= 2.38),
+# FlagOS 2.3.0rc1 supplies Ubuntu 24.04 (FlagTree needs glibc >= 2.38),
 # CANN 9.0.0 for 910C and CPython 3.11. The hosted build shares its layers.
-ci_image: harbor.baai.ac.cn/flagos-base/flagos-base-ascend-cann9.0.0-910c@sha256:36dda765b53dad028f974a7b551651c35d33cd1ea485ad7f478c02221351724d
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c:2.3.0rc1@sha256:74ca87f28f34670dbe08b54a52f8a60f6362f07b660587dab0fbac99fcbdfe59
 
 # Self-hosted Huawei (Ascend) runner registered by the teacher. The job is
 # dispatched only to a runner carrying this label.

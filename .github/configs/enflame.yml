@@ -18,9 +18,9 @@ display_name: Enflame GCU
 setup_script: .github/scripts/set_env.sh
 setup_platform: enflame
 
-# FlagOS runtime 2.3.0 for S60, requiring host driver 1.9.29. The hook
+# FlagOS runtime 2.3.0rc1 for S60, requiring host driver 1.9.29. The hook
 # bootstraps an isolated CPU PyTorch 2.10 environment from /flagos.
-ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-enflame-tops1.9.29@sha256:80c4857c9640a49da49e6e8a7670ecebee346f662538668903016cb3901eb2eb
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-enflame-tops1.9.29:2.3.0rc1@sha256:d3a0cbb8c64e6037f95f1f7655e4716270d23d653e06fd923dbe7671c28ffbcb
 
 runner_labels:
   - sy-8g-cicd-pytorch

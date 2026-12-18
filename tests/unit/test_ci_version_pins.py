@@ -37,6 +37,22 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.parametrize(
+    "vendor",
+    "ascend enflame hygon iluvatar kunlunxin metax mthreads nvidia thead".split(),
+)
+def test_official_runtime_image(vendor):
+    config = (REPO_ROOT / ".github/configs" / f"{vendor}.yml").read_text()
+    assert re.search(
+        rf"^ci_image: harbor\.baai\.ac\.cn/flagos-runtime/flagos-runtime-{vendor}-"
+        r"[\w.-]+:2\.3\.0rc1@sha256:[0-9a-f]{64}$",
+        config,
+        re.MULTILINE,
+    )
+
+
 SCRIPTS_DIR = REPO_ROOT / ".github" / "scripts"
 PINS = REPO_ROOT / ".github" / "version-pins.env"
 PLATFORM_TABLE = REPO_ROOT / "cmake" / "flagos_platforms.json"

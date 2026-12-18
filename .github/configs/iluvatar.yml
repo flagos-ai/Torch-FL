@@ -7,8 +7,7 @@ setup_script: .github/scripts/set_env.sh
 setup_platform: iluvatar
 setup_stage: integration
 
-# Operator-published manual-20261016-iluvatar-cpu-dev, confirmed 2026-10-17.
-ci_image: harbor.baai.ac.cn/flagos-dev/pytorch-plugin-fl@sha256:bc1b3c0beb22b301ec501896ea1c77903879526fb7303358669321d609458023
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex4.5.0:2.3.0rc1@sha256:aa53958eb3eabb41bc3cd44c700eb1ae9b57656d0c03eac1d895b4c9a5d79786
 runner_labels:
   - ts-v150-cicd-pytorch
 

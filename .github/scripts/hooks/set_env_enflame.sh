@@ -28,6 +28,25 @@ CPU_TORCH_INDEX_URL="${TORCH_FL_CPU_TORCH_INDEX_URL:-$CPU_TORCH_INDEX_URL_DEFAUL
 CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
 PIP_INDEX_URL_ARG="${TORCH_FL_PIP_INDEX_URL:-$PIP_INDEX_URL_DEFAULT}"
 
+# Print the include prefix containing gcu/topsaten/topsaten.h for a TopsRider
+# root. The runtime libraries live under the SDK root, but the topsaten headers
+# may be installed system-wide at /usr/include/gcu instead of $root/include/gcu.
+find_topsaten_include_root() {
+  local root="$1" candidate
+  local -a candidates=(
+    "$root/include"
+    "/usr/include"
+  )
+
+  for candidate in "${candidates[@]}"; do
+    if [[ -f "$candidate/gcu/topsaten/topsaten.h" ]]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
 discover_tops_root() {
   local candidate found
   local -a candidates=(
@@ -40,8 +59,8 @@ discover_tops_root() {
 
   for candidate in "${candidates[@]}"; do
     [[ -z "$candidate" ]] && continue
-    if [[ -f "$candidate/lib/libtopsrt.so" &&
-          -f "$candidate/include/gcu/topsaten/topsaten.h" ]]; then
+    if [[ -f "$candidate/lib/libtopsrt.so" ]] &&
+       find_topsaten_include_root "$candidate" >/dev/null; then
       printf '%s' "$candidate"
       return 0
     fi
@@ -51,7 +70,8 @@ discover_tops_root() {
     -print -quit 2>/dev/null || true)"
   if [[ -n "$found" ]]; then
     candidate="$(dirname "$(dirname "$found")")"
-    if [[ -f "$candidate/include/gcu/topsaten/topsaten.h" ]]; then
+    if [[ -f "$candidate/lib/libtopsrt.so" ]] &&
+       find_topsaten_include_root "$candidate" >/dev/null; then
       printf '%s' "$candidate"
       return 0
     fi
@@ -60,11 +80,16 @@ discover_tops_root() {
 }
 
 if ! TOPS_HOME="$(discover_tops_root)"; then
-  echo "::error::TopsRider SDK not found; expected lib/libtopsrt.so and include/gcu/topsaten/topsaten.h" >&2
+  echo "::error::TopsRider SDK not found; expected lib/libtopsrt.so and topsaten/topsaten.h under include/gcu or /usr/include/gcu" >&2
   exit 1
 fi
 export TOPS_HOME
 echo "TOPS_HOME=$TOPS_HOME"
+
+if ! TOPSATEN_INCLUDE_ROOT="$(find_topsaten_include_root "$TOPS_HOME")"; then
+  echo "::error::topsaten/topsaten.h was not found under $TOPS_HOME/include/gcu or /usr/include/gcu" >&2
+  exit 1
+fi
 
 TOPSATEN_LIB="${TOPSATEN_LIB:-}"
 if [[ -z "$TOPSATEN_LIB" ]]; then
@@ -105,7 +130,11 @@ export FLAGOS_DISABLE_CUDA_ASSETS=1
 unset CUDA_HOME 2>/dev/null || true
 unset CUDA_PATH 2>/dev/null || true
 
-export CPATH="$TOPS_HOME/include/gcu:$TOPS_HOME/include${CPATH:+:$CPATH}"
+TOPS_GCU_CPATH="$TOPS_HOME/include/gcu"
+if [[ "$TOPSATEN_INCLUDE_ROOT" != "$TOPS_HOME/include" ]]; then
+  TOPS_GCU_CPATH="$TOPSATEN_INCLUDE_ROOT/gcu:$TOPS_GCU_CPATH"
+fi
+export CPATH="$TOPS_GCU_CPATH:$TOPS_HOME/include${CPATH:+:$CPATH}"
 export LIBRARY_PATH="$TOPS_HOME/lib:$TOPSATEN_LIB_DIR${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$TOPS_HOME/lib:$TOPSATEN_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 

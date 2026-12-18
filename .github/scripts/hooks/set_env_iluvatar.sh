@@ -2,22 +2,29 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Official CPU torch core with the independent CoreX C-ABI runtime.
-if [[ ! -x /opt/torch-fl-iluvatar-venv/bin/python || ! -f /opt/torch-fl-ci/verify.py ]]; then
-  echo "::error::The Iluvatar CI image is required (/opt/torch-fl-iluvatar-venv and /opt/torch-fl-ci)" >&2
-  exit 1
-fi
-
-export VIRTUAL_ENV=/opt/torch-fl-iluvatar-venv
-VENV_PYTHON="$VIRTUAL_ENV/bin/python"
-export PATH="/opt/torch-fl-iluvatar-venv/bin:/usr/local/corex/bin:$PATH"
+VENV_ROOT=/opt/torch-fl-iluvatar-venv
+VENV_PYTHON="$VENV_ROOT/bin/python"
 export PYTHONPATH=""
 export PYTHONNOUSERSITE=1
+export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+if [[ ! -x "$VENV_PYTHON" ]]; then
+  # The official runtime supplies vendor PyTorch in /flagos.
+  if ! /flagos/bin/python -m venv "$VENV_ROOT"; then
+    uv venv --clear --seed --python /flagos/bin/python "$VENV_ROOT"
+  fi
+  CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
+  CPU_TORCH_INDEX_URL="${TORCH_FL_CPU_TORCH_INDEX_URL:-$CPU_TORCH_INDEX_URL_DEFAULT}"
+  pip_retry --upgrade pip setuptools wheel build ninja cmake==3.31.10
+  install_cpu_torch
+  pip_retry pytest 'numpy<2' pybind11 'packaging>=26.0' 'PyYAML==6.0.1' 'sqlalchemy==2.0.48'
+fi
+export VIRTUAL_ENV="$VENV_ROOT"
+export PATH="/opt/torch-fl-iluvatar-venv/bin:/usr/local/corex/bin:$PATH"
 export COREX_PATH=/usr/local/corex
 # Clear legacy image defaults in this shell and subsequent Actions steps.
 # The independent runtime must never select a vendor torch facade.
 export FLAGOS_VENDOR_TORCH_LIB=""
 export FLAGOS_VENDOR_TORCH_VERSION=""
-export TORCH_DEVICE_BACKEND_AUTOLOAD=0
 export FLAGOS_ACCELERATOR=iluvatar
 export FLAGOS_BUILD_VENDOR=1
 export FLAGOS_BUILD_FLAGGEMS=1
@@ -30,7 +37,7 @@ export FLAGTREE_VERSION="${TORCH_FL_FLAGTREE_VERSION:-$FLAGTREE_VERSION_iluvatar
 FLAGTREE_INDEX_URL="${TORCH_FL_FLAGTREE_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 export FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
 FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
-# The pinned development image supplies CoreX 4.5.0 independently of the
+# The pinned runtime image supplies CoreX 4.5.0 independently of the
 # host kernel driver's version. Record that SDK, not the host's driver 5.0.0.
 export FLAGOS_SDK_VERSION=4.5.0
 

@@ -7,7 +7,7 @@ cd "${GITHUB_WORKSPACE:?}"
 source .github/version-pins.env
 
 ci_image="$(awk '$1 == "ci_image:" { print $2 }' .github/configs/thead.yml)"
-if [[ "$ci_image" != harbor.baai.ac.cn/flagos-dev/pytorch-plugin-fl:manual-20260811-ppu-dev ||
+if [[ "$ci_image" != harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.1.0:2.3.0rc1@sha256:408120289f8b101c79afd38a2d854c3d1a7debc9bb602321cf847461c2d3f73a ||
       "$CPU_TORCH_VERSION_DEFAULT" != 2.10.0 ||
       "$FLAGGEMS_VERSION_DEFAULT" != 5.5.0rc1.post20261218 ||
       "$FLAGTREE_VERSION_thead" != 0.8.0rc1.post20261217+ppu3.6 ]]; then

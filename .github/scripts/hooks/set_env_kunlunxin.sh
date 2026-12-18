@@ -279,8 +279,8 @@ FLAGCX_VERSION="${TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_kunlunxin}"
 install_flagcx
 
 # FlagGems' own runtime deps, installed one at a time for the same
-# IncompleteRead reason pip_retry exists for. numpy is deliberately not listed:
-# the CPU torch wheel does not pull it in, and nothing on this path imports it.
+# IncompleteRead reason pip_retry exists for. Portable tests import NumPy.
+pip_retry --index-url "$PIP_INDEX_URL_ARG" 'numpy<2'
 pip_retry --index-url "$PIP_INDEX_URL_ARG" 'packaging>=26.0'
 pip_retry --index-url "$PIP_INDEX_URL_ARG" 'PyYAML==6.0.1'
 pip_retry --index-url "$PIP_INDEX_URL_ARG" 'sqlalchemy==2.0.48'

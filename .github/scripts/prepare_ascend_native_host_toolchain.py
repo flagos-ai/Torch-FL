@@ -14,8 +14,8 @@ from urllib.request import Request, urlopen
 
 
 REGISTRY = "harbor.baai.ac.cn"
-REPOSITORY = "flagos-base/flagos-base-ascend-cann9.0.0-910c"
-IMAGE = "sha256:36dda765b53dad028f974a7b551651c35d33cd1ea485ad7f478c02221351724d"
+REPOSITORY = "flagos-runtime/flagos-runtime-ascend-cann9.0.0-910c"
+IMAGE = "sha256:74ca87f28f34670dbe08b54a52f8a60f6362f07b660587dab0fbac99fcbdfe59"
 # Ubuntu 24.04 and the GCC / Python 3.11 development layer precede CANN.
 LAYERS = (
     "sha256:9d294370662d7b00e52afa80381870891db8ea73a1c3de0aab6e3e3e05ed9167",
@@ -24,7 +24,7 @@ LAYERS = (
 
 
 def download_layers(image, directory):
-    if image != f"{REGISTRY}/{REPOSITORY}@{IMAGE}":
+    if image != f"{REGISTRY}/{REPOSITORY}:2.3.0rc1@{IMAGE}":
         raise ValueError(
             "No ARM64 compiler layer pins match the current Ascend CI image"
         )
