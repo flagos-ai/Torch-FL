@@ -3,15 +3,23 @@
 
 #pragma once
 
+#include <ATen/core/ATen_fwd.h>
 #include <cstdint>
 
 namespace at { class Tensor; }
 
 namespace flagos::nvidia {
 
+at::Tensor TryNonzero(const at::Tensor& input);
+at::Tensor TryIsinScalar(const at::Tensor& elements, const at::Scalar& test, bool invert);
+at::Tensor TryScalarIsin(const at::Scalar& element, const at::Tensor& tests, bool invert);
+at::Tensor TryIsin(const at::Tensor& elements, const at::Tensor& tests, bool invert);
+
 at::Tensor TryOrderedEmbeddingBackward(const at::Tensor& gradient, const at::Tensor& indices,
                                        int64_t num_weights, int64_t padding_idx, bool scale_by_freq);
 void GatherRows(const at::Tensor& input, const at::Tensor& index, at::Tensor& out);
+at::Tensor TryAddPositions(const at::Tensor& input, int64_t dim, const at::Tensor& index,
+                           const at::Tensor& values);
 bool TryAddRows(at::Tensor& output, const at::Tensor& indices, const at::Tensor& values);
 at::Tensor Gather(const at::Tensor& input, int64_t dim, const at::Tensor& index,
                   bool sparse_grad);

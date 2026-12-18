@@ -350,9 +350,13 @@ at::Tensor& WrapperIndexPut_(
     const at::Tensor& values,
     bool accumulate) {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_NATIVE_HOSTS)
+  return DeviceAdvancedIndexPut(self, indices, values, accumulate);
+#else
   if (!at::native::flagos::CpuFallbackAllowed()) {
     return DeviceAdvancedIndexPut(self, indices, values, accumulate);
   }
+#endif
 #endif
   TORCH_CHECK(at::native::flagos::CpuFallbackAllowed(),
               "native FlagGems hosts do not permit CPU fallback: aten::index_put_");
@@ -744,6 +748,12 @@ at::Tensor SelectDevicePositions(const at::Tensor& self, int64_t dim,
   if (std::find(shape.begin(), shape.end(), 0) != shape.end()) {
     return at::empty(shape, self.options());
   }
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  // Broadcast the validated positions as a zero-stride view, never a dense index.
+  at::DimVector view(self.dim(), 1);
+  view[dim] = positions.numel();
+  return ::flagos::nvidia::Gather(self, dim, positions.reshape(view).expand(shape), false);
+#else
 #if defined(FLAGOS_ACCEL_DCU)
   const auto source = self.is_complex() ? ComplexComponents(self) : self;
 #else
@@ -757,6 +767,7 @@ at::Tensor SelectDevicePositions(const at::Tensor& self, int64_t dim,
   if (self.is_complex()) return at::native::view_as_complex(result.contiguous());
 #endif
   return result;
+#endif
 }
 
 at::Tensor DeviceIndexSelect(const at::Tensor& self, int64_t dim,
@@ -877,6 +888,12 @@ at::Tensor& DeviceAdvancedIndexOut(const at::Tensor& self,
 
 at::Tensor ReplaceDevicePositions(const at::Tensor& input, int64_t dim,
                                   const at::Tensor& positions, const at::Tensor& updates) {
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+  at::DimVector view(input.dim(), 1);
+  view[dim] = positions.numel();
+  return ::flagos::nvidia::Scatter(
+      input, dim, positions.reshape(view).expand(updates.sizes()), updates);
+#else
   // Pick the last value for repeated positions using an integer max. The
   // remaining operations only gather or copy the original value bits.
   auto extent = input.size(dim);
@@ -887,6 +904,7 @@ at::Tensor ReplaceDevicePositions(const at::Tensor& input, int64_t dim,
   std::vector<int64_t> broadcast_shape(input.dim(), 1);
   broadcast_shape[dim] = extent;
   return at::where(mapping.ge(0).reshape(broadcast_shape), selected, input);
+#endif
 }
 
 at::Tensor& DeviceIndexCopyOut(const at::Tensor& self, int64_t dim,
@@ -948,6 +966,13 @@ at::Tensor& DeviceAdvancedIndexPut(
 
   at::Tensor result;
   if (accumulate) {
+#if defined(FLAGOS_NATIVE_HOSTS)
+    result = ::flagos::nvidia::TryAddPositions(plan.flattened, plan.axis, plan.positions, updates);
+    if (result.defined()) {
+      plan.input.copy_(result.reshape(plan.input.sizes()));
+      return self;
+    }
+#endif
     std::vector<int64_t> index_shape(plan.flattened.dim(), 1);
     index_shape[plan.axis] = plan.positions.numel();
     auto scatter_indices = plan.positions.reshape(index_shape).expand(update_shape);

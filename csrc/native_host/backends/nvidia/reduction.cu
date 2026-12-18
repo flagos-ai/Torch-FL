@@ -18,6 +18,7 @@
 #include <cooperative_groups/reduce.h>
 #include <cuda_bf16.h>
 #include <cub/device/device_reduce.cuh>
+#include <cub/block/block_reduce.cuh>
 #include <cub/device/device_segmented_reduce.cuh>
 #include <cub/version.cuh>
 #if CUB_VERSION < 300000
@@ -1153,11 +1154,56 @@ at::Tensor TryChannelNorm(const at::Tensor& input, bool keepdim) {
   return result;
 }
 
+namespace {
+template <typename T>
+__global__ void SumRows(const T* input, int64_t rows, int64_t columns, int64_t* out) {
+  using Block = cub::BlockReduce<uint64_t, 256>;
+  __shared__ typename Block::TempStorage storage;
+  for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    uint64_t value = 0;
+    for (int64_t i = threadIdx.x; i < columns; i += blockDim.x)
+      value += static_cast<uint64_t>(input[row * columns + i]);
+    auto total = Block(storage).Sum(value);
+    if (threadIdx.x == 0) out[row] = static_cast<int64_t>(total);
+    __syncthreads();
+  }
+}
+}  // namespace
+
+at::Tensor TryIntegralSum(const at::Tensor& input, at::OptionalIntArrayRef dims,
+                          bool keepdim, std::optional<at::ScalarType> dtype) {
+  if (!input.is_privateuseone() || !at::isIntegralType(input.scalar_type(), true) ||
+      input.layout() != at::kStrided || input.is_neg() || input.has_names() ||
+      (dtype && *dtype != at::kLong)) return {};
+  const c10::DeviceGuard guard(input.device());
+  auto out = at::native::create_reduction_result(input, dims, keepdim, at::kLong);
+  if (!out.numel()) return out;
+  if (!input.numel()) return out.zero_();
+  at::DimVector order;
+  std::vector<bool> reduced(input.dim(), !dims || dims->empty());
+  if (dims && input.dim())
+    for (auto axis : *dims) reduced[at::maybe_wrap_dim(axis, input.dim())] = true;
+  for (bool selected : {false, true})
+    for (int64_t d = 0; d < input.dim(); ++d)
+      if (reduced[d] == selected) order.push_back(d);
+  auto data = input.permute(order).contiguous();
+  auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+  AT_DISPATCH_INTEGRAL_TYPES_AND(at::kBool, input.scalar_type(), "native_integral_sum", [&] {
+    SumRows<<<std::min<int64_t>(65535, out.numel()), 256, 0, stream>>>(
+        data.const_data_ptr<scalar_t>(), out.numel(), input.numel() / out.numel(),
+        out.mutable_data_ptr<int64_t>());
+  });
+  CheckCuda(cudaGetLastError(), "integral sum");
+  return out;
+}
+
 at::Tensor TryOrderedReduction(const at::Tensor& input, at::OptionalIntArrayRef dims,
                                bool keepdim, Fp32Reduction op) {
   const auto dtype = input.scalar_type();
-  if (!at::globalContext().deterministicAlgorithms() || !input.is_privateuseone() ||
-      (dtype != at::kFloat && (dtype != at::kHalf || op == Fp32Reduction::Mean)) ||
+  if ((!at::globalContext().deterministicAlgorithms() && op != Fp32Reduction::Sum) ||
+      !input.is_privateuseone() ||
+      (dtype != at::kFloat && !(dtype == at::kHalf && op != Fp32Reduction::Mean) &&
+       !(dtype == at::kBFloat16 && op == Fp32Reduction::Sum)) ||
       input.layout() != at::kStrided ||
       input.is_neg() || input.has_names() || input.numel() == 0 ||
       input.numel() > std::numeric_limits<int>::max() / 4) return {};
@@ -1177,6 +1223,7 @@ at::Tensor TryOrderedReduction(const at::Tensor& input, at::OptionalIntArrayRef 
       LaunchOrderedReductionByWidth<T, false>(iter, plan, block, stream);
   };
   if (dtype == at::kHalf) launch(c10::Half{});
+  else if (dtype == at::kBFloat16) launch(c10::BFloat16{});
   else launch(float{});
   return output;
 }

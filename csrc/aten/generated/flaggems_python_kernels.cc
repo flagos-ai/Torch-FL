@@ -14,6 +14,7 @@
 #include "native_host/backends/nvidia/normalization.h"
 #include "native_host/backends/nvidia/pointwise.h"
 #include "native_host/backends/nvidia/reduction.h"
+#include "native_host/backends/nvidia/indexing.h"
 #endif
 #include <ATen/ScalarOps.h>
 #include <ATen/ops/full_native.h>
@@ -2720,6 +2721,10 @@ at::Tensor IndexSelectKernelPython(const at::Tensor & self, int64_t dim, const a
 
 static TypedSourceSlot IsinScalarTensorFnSource("aten::isin.Scalar_Tensor", "flag_gems.isin", "3f3aae6cfd208dc653679ae9db7f09a68c8f7417588098a2c8ac6cd3410efa52", "{\"abi\": \"3f3aae6cfd208dc653679ae9db7f09a68c8f7417588098a2c8ac6cd3410efa52\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Scalar\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"assume_unique\", \"type\": \"bool\"}, {\"keyword\": \"invert\", \"type\": \"bool\"}], \"host\": \"flag_gems.isin\", \"op\": \"aten::isin.Scalar_Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor IsinScalarTensorKernelPython(const at::Scalar & element, const at::Tensor & test_elements, bool assume_unique, bool invert) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryScalarIsin(element, test_elements, invert); result.defined())
+    return result;
+#endif
   auto result = IsinScalarTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.isin", {element, test_elements}, {PyKwarg{"assume_unique", assume_unique}, PyKwarg{"invert", invert}}); }, static_cast<const at::Scalar&>(element), static_cast<const at::Tensor&>(test_elements), static_cast<const bool&>(assume_unique), static_cast<const bool&>(invert));
   UnboxToFlagos(result);
   return result;
@@ -2727,6 +2732,10 @@ at::Tensor IsinScalarTensorKernelPython(const at::Scalar & element, const at::Te
 
 static TypedSourceSlot IsinTensorScalarFnSource("aten::isin.Tensor_Scalar", "flag_gems.isin", "e16e25a985d0ddb43e661373d5c53260a23475f3431bd793f871fb454b120e18", "{\"abi\": \"e16e25a985d0ddb43e661373d5c53260a23475f3431bd793f871fb454b120e18\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}, {\"keyword\": \"assume_unique\", \"type\": \"bool\"}, {\"keyword\": \"invert\", \"type\": \"bool\"}], \"host\": \"flag_gems.isin\", \"op\": \"aten::isin.Tensor_Scalar\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor IsinTensorScalarKernelPython(const at::Tensor & elements, const at::Scalar & test_element, bool assume_unique, bool invert) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryIsinScalar(elements, test_element, invert); result.defined())
+    return result;
+#endif
   auto result = IsinTensorScalarFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.isin", {elements, test_element}, {PyKwarg{"assume_unique", assume_unique}, PyKwarg{"invert", invert}}); }, static_cast<const at::Tensor&>(elements), static_cast<const at::Scalar&>(test_element), static_cast<const bool&>(assume_unique), static_cast<const bool&>(invert));
   UnboxToFlagos(result);
   return result;
@@ -2734,6 +2743,10 @@ at::Tensor IsinTensorScalarKernelPython(const at::Tensor & elements, const at::S
 
 static TypedSourceSlot IsinTensorTensorFnSource("aten::isin.Tensor_Tensor", "flag_gems.isin", "de3ca6349232c23ef39a3a2c3f867d9b6c53cc01397b5cec0681b27090008b9f", "{\"abi\": \"de3ca6349232c23ef39a3a2c3f867d9b6c53cc01397b5cec0681b27090008b9f\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"assume_unique\", \"type\": \"bool\"}, {\"keyword\": \"invert\", \"type\": \"bool\"}], \"host\": \"flag_gems.isin\", \"op\": \"aten::isin.Tensor_Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor IsinTensorTensorKernelPython(const at::Tensor & elements, const at::Tensor & test_elements, bool assume_unique, bool invert) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryIsin(elements, test_elements, invert); result.defined())
+    return result;
+#endif
   auto result = IsinTensorTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.isin", {elements, test_elements}, {PyKwarg{"assume_unique", assume_unique}, PyKwarg{"invert", invert}}); }, static_cast<const at::Tensor&>(elements), static_cast<const at::Tensor&>(test_elements), static_cast<const bool&>(assume_unique), static_cast<const bool&>(invert));
   UnboxToFlagos(result);
   return result;
@@ -4008,6 +4021,10 @@ static TypedSourceSlot NllLossForwardFnSource("aten::nll_loss_forward", "flag_ge
 
 static TypedSourceSlot NonzeroFnSource("aten::nonzero", "flag_gems.nonzero", "93ab30f762b178906fe086c4e9a6b202461bde0b3fa79e4eac7efb944e84a15e", "{\"abi\": \"93ab30f762b178906fe086c4e9a6b202461bde0b3fa79e4eac7efb944e84a15e\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.nonzero\", \"op\": \"aten::nonzero\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor NonzeroKernelPython(const at::Tensor & self) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryNonzero(self); result.defined())
+    return result;
+#endif
   auto result = NonzeroFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.nonzero", {self}); }, static_cast<const at::Tensor&>(self));
   UnboxToFlagos(result);
   return result;
@@ -5143,6 +5160,11 @@ at::Tensor & SubInplaceTensorKernelPython(at::Tensor & self, const at::Tensor & 
 static TypedSourceSlot SumFnSource("aten::sum", "flag_gems.sum", "74aa7650eff39ee2904fc5bb68796faa884bc70b1cbf1b8cf29fe236cf1209a2", "{\"abi\": \"74aa7650eff39ee2904fc5bb68796faa884bc70b1cbf1b8cf29fe236cf1209a2\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"dtype\", \"type\": \"::std::optional<at::ScalarType>\"}], \"host\": \"flag_gems.sum\", \"op\": \"aten::sum\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor SumKernelPython(const at::Tensor & self, ::std::optional<at::ScalarType> dtype) {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryIntegralSum(
+          self, std::nullopt, false, dtype); result.defined())
+    return result;
+#endif
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (!dtype || *dtype == self.scalar_type()) {
     if (auto result = ::flagos::nvidia::TryOrderedReduction(
             self, std::nullopt, false, ::flagos::nvidia::Fp32Reduction::Sum); result.defined())
@@ -5203,6 +5225,11 @@ at::Tensor SumDimIntlistKernelPython(const at::Tensor & self, at::OptionalIntArr
   const at::OptionalIntArrayRef reduced_axes = collapsed.defined()
       ? at::OptionalIntArrayRef(at::IntArrayRef(leading_axis)) : dim;
   const bool reduction_keepdim = keepdim && !collapsed.defined();
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryIntegralSum(
+          self, dim, keepdim, dtype); result.defined())
+    return result;
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (!dtype || *dtype == self.scalar_type()) {
     if (auto result = ::flagos::nvidia::TryOrderedReduction(
