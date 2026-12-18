@@ -61,6 +61,7 @@
 #endif
 
 #if defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || \
+    (defined(USE_TSINGMICRO) && defined(FLAGOS_NATIVE_HOSTS)) || \
     defined(USE_CUDA) || defined(USE_MACA) || defined(USE_DCU) || defined(USE_MUSA)
 #define FLAGOS_GUARD_HAS_OWNED_STREAM 1
 #include <c10/core/DeviceGuard.h>

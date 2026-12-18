@@ -186,6 +186,7 @@ class _GuardStream(torch.Stream):
 
     cuda_stream = handle
     musa_stream = handle
+    txda_stream = handle
 
     def record_event(self, event=None):
         from . import Event

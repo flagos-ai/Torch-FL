@@ -22,7 +22,7 @@ from torch_fl._platform import build_info, detect_platform
 
 @pytest.fixture
 def graph_device():
-    if detect_platform() in {"cuda", "ppu"} and build_info().native_hosts:
+    if detect_platform() in {"cuda", "ppu", "tsingmicro"} and build_info().native_hosts:
         return torch.device("flagos", torch.flagos.current_device())
     with pytest.raises(NotImplementedError, match="NVIDIA or T-Head Native Host"):
         torch.flagos.CUDAGraph()
@@ -198,6 +198,11 @@ def test_cuda_graph_copy_keeps_buffers_from_another_stream(graph_device):
     buffers = [expected.to(graph_device)]
     buffers.append(torch.empty_like(buffers[0]))
     updated = (expected + 5).to(graph_device)
+    # TX only supports capture with pre-existing storage. Other runtimes
+    # still exercise the allocation made by clone() during capture.
+    preallocated = (
+        torch.empty_like(buffers[0]) if detect_platform() == "tsingmicro" else None
+    )
     capture_stream = torch.Stream(device=graph_device)
     capture_stream.wait_stream(torch.accelerator.current_stream(graph_device))
     graph = torch.flagos.CUDAGraph()
@@ -215,12 +220,25 @@ def test_cuda_graph_copy_keeps_buffers_from_another_stream(graph_device):
         )
         source, staging = buffers
         staging.copy_(source)
+        if preallocated is not None:
+            assert torch.flagos.is_current_stream_capturing() == capturing
+            preallocated.copy_(staging)
+            return preallocated
         return staging.clone()
 
     try:
         with capture_stream:
             work()
             capture_stream.synchronize()
+            if preallocated is not None:
+                assert (
+                    torch.flagos.current_stream().txda_stream
+                    == capture_stream.stream_id
+                    != 0
+                )
+                with pytest.raises(RuntimeError, match="preallocated"):
+                    graph.capture(lambda: torch.empty_like(buffers[0]))
+                assert not torch.flagos.is_current_stream_capturing()
             output = graph.capture(lambda: work(capturing=True))
             buffers[0].copy_(updated)
         buffers.clear()

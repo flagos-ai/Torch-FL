@@ -55,19 +55,26 @@ _CUPTI_BUILD = torch_fl._build_accelerator() in ("", "cuda", "nvidia", "metax")
 # one of these builds -- the Hygon lane ran the test and failed on the
 # synthetic id the comment above predicts, which is how the omission surfaced
 # (run 40818353562, job artifact pytest-hygon-1).
-_GUARD_STREAM_IS_SYNTHETIC = torch_fl._build_accelerator() in (
-    "tsingmicro",
-    "gcu",
-    "enflame",
-    "musa",
-    "mthreads",
-    "bpu",
-    "drobotics",
-    "mps",
-    "apple",
-) or (
-    torch_fl._build_accelerator() in ("dcu", "hygon")
-    and "boxing" in torch_fl._build_config.KERNELS
+_GUARD_STREAM_IS_SYNTHETIC = (
+    torch_fl._build_accelerator()
+    in (
+        "gcu",
+        "enflame",
+        "musa",
+        "mthreads",
+        "bpu",
+        "drobotics",
+        "mps",
+        "apple",
+    )
+    or (
+        torch_fl._build_accelerator() == "tsingmicro"
+        and not hasattr(torch_fl._C, "_get_native_current_raw_stream")
+    )
+    or (
+        torch_fl._build_accelerator() in ("dcu", "hygon")
+        and "boxing" in torch_fl._build_config.KERNELS
+    )
 )
 
 
