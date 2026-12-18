@@ -607,11 +607,11 @@ def _phase_ecosystem() -> None:
 
     native_host._activate()
     if _platform.build_info().uses_nvidia_sdk and _env.flag(
-        "FLAGOS_COMPAT_COSMOS", False
+        "FLAGOS_NVIDIA_NATIVE_RUNTIME", False
     ):
-        from .compat import cosmos
+        from .compat import nvidia_runtime
 
-        cosmos.install()
+        nvidia_runtime.install()
 
 
 def __getattr__(name: str):

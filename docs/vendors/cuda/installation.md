@@ -188,8 +188,9 @@ time with `CUDNN_INCLUDE_DIR` and `CUDNN_LIBRARY_DIR` pointing to the cuDNN
 headers and libraries. This enables BF16 2D and 3D convolution under
 `no_grad` for ungrouped, non-transposed inputs. Set `CUTLASS_PATH` to the
 CUTLASS source root to enable the existing wide-head attention kernel.
-At runtime `FLAGOS_COMPAT_COSMOS=1` with CUDA aliases redirects CUDA
-autocast scopes to PrivateUse1, including explicit FP32 timestep projection.
+At runtime `FLAGOS_NVIDIA_NATIVE_RUNTIME=1` with CUDA aliases redirects CUDA
+autocast and generators to PrivateUse1. It also enables device-aware checkpoint
+staging and reuses the active CUDA driver for Triton compilation.
 
 Use the pinned v1.0.3 source checkout.
 

@@ -549,10 +549,10 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "a route switch",
     ),
     # --- Distributed -----------------------------------------------------
-    "FLAGOS_COMPAT_COSMOS": (
+    "FLAGOS_NVIDIA_NATIVE_RUNTIME": (
         SCOPE_RUNTIME,
         "0 (off)",
-        "Enable Cosmos architecture detection for Native Host NVIDIA FlashAttention 3",
+        "Enable NVIDIA Native Host support for AMP, generators, Inductor and checkpoint staging",
     ),
     "FLAGOS_DIST_NATIVE_NCCL": (
         SCOPE_RUNTIME,

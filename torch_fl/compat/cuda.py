@@ -370,9 +370,8 @@ def install_alias(flagos) -> None:
         # Serialization resolves a CUDA location via this helper before constructing
         # a device. The CUDA helper rejects the already aliased device type.
         torch.cuda._utils._get_device_index = flagos._utils._get_device_index
-        if _env.flag("FLAGOS_COMPAT_COSMOS"):
-            # Cosmos uses explicit FP32 autocast for its timestep MLP. Keep
-            # CUDA's dtype checks, then enter the PrivateUse1 dispatch key.
+        if _env.flag("FLAGOS_NVIDIA_NATIVE_RUNTIME"):
+            # Keep CUDA dtype checks and enter the PrivateUse1 dispatch key.
             from functools import wraps
 
             init_amp = torch.amp.autocast.__init__
