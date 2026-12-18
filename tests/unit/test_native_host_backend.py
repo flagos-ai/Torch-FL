@@ -353,6 +353,42 @@ def test_musa_launcher_packs_the_published_target_and_descriptors(
         musa._prepare(source, metadata, driver)
 
 
+@pytest.mark.parametrize("profile_size", [None, 0, 64])
+def test_musa_driver_does_not_drop_profile_scratch(monkeypatch, profile_size):
+    class Driver:
+        def __init__(self):
+            self.launcher_cls = module.MusaLauncher
+
+    module = SimpleNamespace(MusaDriver=Driver)
+    active = SimpleNamespace()
+    monkeypatch.setattr(driver_binding, "active_drivers", lambda: (active,))
+    launches = []
+    backend.get_backend("mthreads").bind_driver(
+        module, object(), lambda src, meta: launches.append(meta), lambda device: 0
+    )
+    source = SimpleNamespace(fn=object(), signature={0: "*fp32"})
+    metadata = SimpleNamespace(
+        global_scratch_size=128,
+        global_scratch_align=64,
+        profile_scratch_size=profile_size,
+        profile_scratch_align=16,
+    )
+    for driver in (active, Driver()):
+        if profile_size:
+            with pytest.raises(ValueError, match="MUSA.*profile scratch"):
+                driver.launcher_cls(source, metadata)
+            assert not launches
+        else:
+            driver.launcher_cls(source, metadata)
+            fields = launches.pop()
+            assert (fields.global_scratch_size, fields.global_scratch_align) == (
+                128,
+                64,
+            )
+            assert (fields.profile_scratch_size, fields.profile_scratch_align) == (0, 1)
+    assert metadata.profile_scratch_size == profile_size
+
+
 @pytest.mark.parametrize("contract", ["metax"], indirect=True)
 def test_metax_metadata_packing_is_part_of_the_backend_contract(contract):
     adapter, root, record, compiled = contract
