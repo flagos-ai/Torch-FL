@@ -622,7 +622,7 @@ if(FLAGOS_TORCH_LINKS_LIBTORCH_CUDA)
 endif()
 
 set(_torch_fl_link_libs torch_cpu_library torch_python_library flagos ${CUDA_RUNTIME_LIB})
-if(FLAGOS_NATIVE_HOSTS AND (_flagos_is_cuda OR _flagos_is_ppu))
+if(FLAGOS_NATIVE_HOSTS AND (_flagos_is_cuda OR _flagos_is_ppu OR _flagos_is_gcu))
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_CUDA_GRAPHS=1)
   target_sources(${LIBRARY_NAME} PRIVATE native_host/cuda_graph.cc)
 endif()
