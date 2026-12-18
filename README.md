@@ -72,6 +72,8 @@ Capability availability and validation status vary by platform. A feature existi
 
 ## Hardware Support
 
+torch-fl supports **13 accelerator platforms**, including D-Robotics BPU for graph compilation only.
+
 | Platform | Execution path | Validated capabilities | Status | Guide |
 |---|---|---|---|---|
 | NVIDIA CUDA | FlagGems with optional native precision | Eager, autograd, distributed (FlagCX/NCCL), profiler (CUPTI), FlagGems (Python + C++) | **Stable** | [CUDA](docs/vendors/cuda/installation.md) |
@@ -84,6 +86,9 @@ Capability availability and validation status vary by platform. A feature existi
 | Moore Threads MUSA | FlagGems-first Triton kernels, native mudnn fallback, CPU fallback for unrouted ops | Eager, FP16/BF16 AMP | **Experimental** | [MUSA](docs/vendors/musa/installation.md) |
 | D-Robotics BPU | No eager kernels; `torch.compile` graph path via hbdk4 | Graph compilation only | **Runtime only** | [BPU](docs/vendors/bpu/installation.md) |
 | TsingMicro | FlagGems-primary over the Kuiper TX runtime; no vendor-native operator library | Eager (FlagGems routes), RNG (host-draw kernels), Qwen-Image-2.1 rotary embedding | **Experimental** | [TsingMicro](docs/vendors/tsingmicro/installation.md) |
+| Iluvatar BI-V150 | FlagGems with native CoreX kernels | Eager | **Experimental** | [Iluvatar](docs/vendors/iluvatar/installation.md) |
+| Cambricon MLU | FlagGems with native CNNL kernels | Validation results pending | **Experimental** | — |
+| Apple Silicon (MPS) | Metal / MPSGraph | Selected eager operators | **Experimental** | [MPS](docs/vendors/mps/installation.md) |
 
 **Status definitions:**
 
@@ -403,6 +408,9 @@ uses the Apple wheel's compiled operator hosts for inference. See the
 - [Enflame GCU](docs/vendors/gcu/installation.md)
 - [Moore Threads MUSA](docs/vendors/musa/installation.md)
 - [D-Robotics BPU](docs/vendors/bpu/installation.md)
+- [TsingMicro](docs/vendors/tsingmicro/installation.md)
+- [Iluvatar BI-V150](docs/vendors/iluvatar/installation.md)
+- [Apple Silicon (MPS)](docs/vendors/mps/installation.md)
 
 ### Development
 

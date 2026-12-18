@@ -89,6 +89,8 @@ torch-fl 在项目层面提供以下能力：
 
 ## 硬件支持
 
+torch-fl 已适配 **13 个加速器平台**，其中地平线 BPU 仅支持图编译。
+
 | 平台 | 执行路径 | 已验证能力 | 状态 | 指南 |
 |---|---|---|---|---|
 | NVIDIA CUDA | FlagGems with optional native precision | Eager、autograd、分布式（FlagCX/NCCL）、profiler（CUPTI）、FlagGems（Python + C++） | **稳定** | [CUDA](docs/vendors/cuda/installation.md) |
@@ -101,6 +103,9 @@ torch-fl 在项目层面提供以下能力：
 | 摩尔线程 MUSA | FlagGems 优先的 Triton 内核，原生 mudnn 回退，未路由算子使用 CPU 回退 | Eager、FP16/BF16 AMP | **实验性** | [MUSA](docs/vendors/musa/installation.md) |
 | 地平线 BPU | 无 eager 内核；通过 hbdk4 使用 `torch.compile` 图执行路径 | 仅图编译 | **仅运行时** | [BPU](docs/vendors/bpu/installation.md) |
 | 清微智能 | 基于 Kuiper TX 运行时的 FlagGems-primary；无厂商原生算子库 | Eager（FlagGems 路由）、RNG（主机抽样内核）、Qwen-Image-2.1 旋转位置编码 | **实验性** | [TsingMicro](docs/vendors/tsingmicro/installation.md) |
+| 天数智芯 BI-V150 | FlagGems 优先，辅以 CoreX 原生内核 | Eager | **实验性** | [Iluvatar](docs/vendors/iluvatar/installation.md) |
+| 寒武纪 MLU | FlagGems 优先，辅以 CNNL 原生内核 | 暂无公开验证结果 | **实验性** | — |
+| Apple Silicon (MPS) | Metal / MPSGraph | 部分 Eager 算子 | **实验性** | [MPS](docs/vendors/mps/installation.md) |
 
 **状态定义：**
 
@@ -179,6 +184,9 @@ print(y.cpu())
 - [燧原 GCU](docs/vendors/gcu/installation.md)
 - [摩尔线程 MUSA](docs/vendors/musa/installation.md)
 - [地平线 BPU](docs/vendors/bpu/installation.md)
+- [清微智能](docs/vendors/tsingmicro/installation.md)
+- [天数智芯 BI-V150](docs/vendors/iluvatar/installation.md)
+- [Apple Silicon (MPS)](docs/vendors/mps/installation.md)
 
 ## 参与贡献
 
