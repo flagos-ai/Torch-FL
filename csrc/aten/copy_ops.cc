@@ -35,6 +35,9 @@
 #define FLAGOS_ASYNC_CONTIGUOUS_COPY 1
 #include "runtime/allocator/caching_device_allocator.h"
 #endif
+#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+#include <cuda_runtime_api.h>
+#endif
 #if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
 #include <ATen/detail/PrivateUse1HooksInterface.h>
 #include "runtime/host_allocator.h"
@@ -372,8 +375,9 @@ bool TryAsyncPinnedCopy(
 #endif
 
 #if defined(FLAGOS_ASYNC_CONTIGUOUS_COPY)
-bool TryAsyncContiguousCopy(
-    const at::Tensor& dst, const at::Tensor& src, size_t nbytes) {
+template <typename Enqueue>
+bool TryAsyncDeviceCopy(
+    const at::Tensor& dst, const at::Tensor& src, Enqueue enqueue) {
   if (dst.device() != src.device() || dst.is_alias_of(src) ||
       !c10::flagos::CachingDeviceAllocator::is_enabled()) {
     return false;
@@ -393,10 +397,7 @@ bool TryAsyncContiguousCopy(
   const bool captured =
       allocator->retain_copy_during_capture(src.device().index(), stream, src.storage(), dst.storage());
 #endif
-  TORCH_CHECK(
-      ::MemcpyAsync(dst.data_ptr(), src.data_ptr(), nbytes, MemcpyDeviceToDevice,
-                    stream) == Success,
-      "flagos: asynchronous device-to-device copy failed");
+  enqueue(stream);
 #if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
   if (captured) return true;
 #endif
@@ -409,6 +410,59 @@ bool TryAsyncContiguousCopy(
     throw;
   }
   return true;
+}
+
+bool TryAsyncContiguousCopy(
+    const at::Tensor& dst, const at::Tensor& src, size_t nbytes) {
+  return TryAsyncDeviceCopy(dst, src, [&](Stream_t stream) {
+    TORCH_CHECK(
+        ::MemcpyAsync(dst.data_ptr(), src.data_ptr(), nbytes,
+                      MemcpyDeviceToDevice, stream) == Success,
+        "flagos: asynchronous device-to-device copy failed");
+  });
+}
+#endif
+
+#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+bool TryAsyncPitchedCopy(const at::Tensor& dst, const at::Tensor& src) {
+  if (src.layout() != at::kStrided || dst.layout() != at::kStrided ||
+      src.numel() == 0 || !src.sizes().equals(dst.sizes()) ||
+      src.scalar_type() != dst.scalar_type() || src.is_quantized() ||
+      src.is_conj() || src.is_neg() || dst.is_conj() || dst.is_neg()) {
+    return false;
+  }
+
+  // Ignore singleton axes. A strided vector also fits as one element per row.
+  int64_t outer = -1;
+  int64_t inner = -1;
+  for (int64_t dim = 0; dim < src.dim(); ++dim) {
+    if (src.size(dim) == 1) continue;
+    if (outer >= 0) return false;
+    outer = inner;
+    inner = dim;
+  }
+  if (inner < 0) return false;
+  if (outer >= 0 && (src.stride(inner) != 1 || dst.stride(inner) != 1)) {
+    return false;
+  }
+  const auto row_axis = outer >= 0 ? outer : inner;
+  const auto row_elements = outer >= 0 ? src.size(inner) : 1;
+  if (src.stride(row_axis) < row_elements ||
+      dst.stride(row_axis) < row_elements) {
+    return false;
+  }
+
+  return TryAsyncDeviceCopy(dst, src, [&](Stream_t stream) {
+    const auto element_size = src.element_size();
+    const auto status = cudaMemcpy2DAsync(
+        dst.data_ptr(), dst.stride(row_axis) * element_size,
+        src.const_data_ptr(), src.stride(row_axis) * element_size,
+        row_elements * element_size, src.size(row_axis), cudaMemcpyDeviceToDevice,
+        reinterpret_cast<cudaStream_t>(stream));
+    TORCH_CHECK(status == cudaSuccess,
+                "flagos: asynchronous pitched device-to-device copy failed: ",
+                cudaGetErrorString(status));
+  });
 }
 #endif
 
@@ -872,6 +926,9 @@ at::Tensor _copy_from(
             self.numel() * self.element_size(), self, dst);
       }
     } else {
+#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+      if (TryAsyncPitchedCopy(dst, self)) return dst;
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
       if (TryGemsDeviceCopy(self, dst)) return dst;
 #endif
