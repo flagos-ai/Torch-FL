@@ -1,6 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+import itertools
 import sys
 from pathlib import Path
 
@@ -112,8 +113,37 @@ def test_positions_and_reductions(native_only, dtype):
     for host in (x, x[:0], x[0, 0, 0], torch.zeros(5, dtype=dtype)):
         a = host.to("flagos:0")
         check(a.nonzero(), host.nonzero())
-        if host.numel() or not dtype.is_floating_point:
-            check(a.sum(), host.sum())
-            if host.ndim == 3:
-                for dims in ((0, -1), (1,), ()):
-                    check(a.sum(dims, keepdim=True), host.sum(dims, keepdim=True))
+        check(a.sum(), host.sum())
+        if host.ndim == 3:
+            for dims in ((0, -1), (1,), ()):
+                check(a.sum(dims, keepdim=True), host.sum(dims, keepdim=True))
+
+
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_bf16_l2_norm(native_only, deterministic):
+    previous = torch.are_deterministic_algorithms_enabled()
+    previous_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(deterministic, warn_only=False)
+    try:
+        shape = (2, 4, 128)
+        for axis in range(len(shape)):
+            host = torch.zeros(shape, dtype=torch.bfloat16)
+            host.select(axis, 0).fill_(3)
+            host.select(axis, 1).fill_(4)
+            for permutation in itertools.permutations(range(len(shape))):
+                transposed = host.permute(permutation)
+                x = transposed.to("flagos:0")
+                dim = permutation.index(axis)
+                expected = torch.full(
+                    transposed.shape[:dim] + transposed.shape[dim + 1 :],
+                    5,
+                    dtype=torch.bfloat16,
+                )
+                for norm_dim in (dim, dim - x.ndim):
+                    check(torch.linalg.vector_norm(x, ord=2, dim=norm_dim), expected)
+        for x in (host[:0], host.reshape(-1)[:513], host.transpose(1, 2)):
+            check(
+                torch.linalg.vector_norm(x.to("flagos:0")), torch.linalg.vector_norm(x)
+            )
+    finally:
+        torch.use_deterministic_algorithms(previous, warn_only=previous_warn_only)

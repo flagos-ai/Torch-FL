@@ -1200,15 +1200,16 @@ at::Tensor TryIntegralSum(const at::Tensor& input, at::OptionalIntArrayRef dims,
 at::Tensor TryOrderedReduction(const at::Tensor& input, at::OptionalIntArrayRef dims,
                                bool keepdim, Fp32Reduction op) {
   const auto dtype = input.scalar_type();
-  if ((!at::globalContext().deterministicAlgorithms() && op != Fp32Reduction::Sum) ||
+  const bool mean = op == Fp32Reduction::Mean;
+  if ((mean && !at::globalContext().deterministicAlgorithms()) ||
       !input.is_privateuseone() ||
-      (dtype != at::kFloat && !(dtype == at::kHalf && op != Fp32Reduction::Mean) &&
-       !(dtype == at::kBFloat16 && op == Fp32Reduction::Sum)) ||
+      (dtype != at::kFloat && (mean || (dtype != at::kHalf && dtype != at::kBFloat16))) ||
       input.layout() != at::kStrided ||
-      input.is_neg() || input.has_names() || input.numel() == 0 ||
+      input.is_neg() || input.has_names() || (mean && !input.numel()) ||
       input.numel() > std::numeric_limits<int>::max() / 4) return {};
   const c10::DeviceGuard guard(input.device());
   auto output = at::native::create_reduction_result(input, dims, keepdim, dtype);
+  if (!input.numel()) return output.zero_();
   const auto iter = at::meta::make_reduction(input, output, dims, keepdim, dtype);
   if (iter.ndim() > MAX_DIMS || !iter.can_use_32bit_indexing()) return {};
   dim3 block;
