@@ -70,7 +70,7 @@ wheel records its kernel sets in `torch_fl/_build_config.py`, and the
 integration conftest collects those tests exactly when `flaggems_cpp` is in that
 record — see [Testing](../../development/testing.md).
 
-### FlashAttention 3 inference
+### FlashAttention for PyTorch SDPA and explicit FA3 calls
 
 The NVIDIA Native Host wheel builds against CPU PyTorch. Native hosts run
 published FlagGems kernels and use cuBLAS and cuBLASLt for matrix products,
@@ -107,12 +107,48 @@ sum, mean, L2 norm, and embedding backward inputs. The published FlagGems
 kernels remain available through Native Host. These routes work with CPU
 PyTorch and `FLAGOS_DISABLE_CPU_FALLBACK=1`.
 
+#### PyTorch 2.10 SDPA
+
+On Hopper, set `FLAGOS_NVIDIA_FA2_PYTORCH_SOURCE` to a PyTorch v2.10.0
+source checkout when building Native Host. Initialize its
+`third_party/flash-attention` and `third_party/cutlass` submodules.
+The build checks the PyTorch host source and FlashAttention kernel digests.
+It uses CPU PyTorch and the CUDA SDK. The kernels run on the current FlagOS
+stream. The optional FA2 and FA3 builds can be enabled together.
+
+```bash
+export FLAGOS_NVIDIA_FA2_PYTORCH_SOURCE=/path/to/pytorch
+export CPATH="/usr/local/cuda/include${CPATH:+:$CPATH}"
+FLAGOS_ACCELERATOR=nvidia FLAGOS_BUILD_NATIVE_HOST=1 FLAGOS_BUILD_VENDOR=0 \
+  python -m build --wheel --no-isolation
+```
+
+The NVIDIA SDPA route accepts dense BF16 inputs with head width 64 or 128,
+unit last stride, matching batch and head counts, zero dropout, no mask
+and no GQA expansion. Causal calls require equal query and key lengths.
+Other cases retain existing dispatch. Use `FLAGOS_LOG=dispatch` to check
+for `scaled_dot_product_attention -> nvidia (FA2)`. Match the PyTorch
+deterministic algorithms setting when comparing backward results.
+
+Run the first command in the CUDA PyTorch environment on H100 and the
+second in the CPU PyTorch environment on the same GPU. The reference
+contains digests of the outputs and gradients, plus 100 AdamW updates.
+
+```bash
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python tests/manual/test_nvidia_flash_sdpa.py --reference sdpa.json
+FLAGOS_DISABLE_CPU_FALLBACK=1 python tests/manual/test_nvidia_flash_sdpa.py --check sdpa.json
+```
+
+#### Explicit FlashAttention 3
+
 An optional Hopper build compiles the published NVIDIA FlashAttention 3 v1.0.3
-forward kernels and their CUTLASS headers. The generated host calls those
-kernels with FlagOS tensor storage, its allocator and its current stream. The
-wheel uses CPU PyTorch and links the CUDA runtime. The supported scope is
-read-only FP16 and BF16 forward inference, including dense and packed
-variable-length attention.
+kernels and their CUTLASS headers. The generated host calls those kernels with
+FlagOS tensor storage, its allocator and its current stream. The wheel uses CPU
+PyTorch and links the CUDA runtime. Supported training and inference cover
+deterministic dense and packed variable-length attention for FP16 and BF16 with
+equal Q/K/V width and head dimensions 64, 96, 128, 192, and 256.
+
+Use the pinned v1.0.3 source checkout.
 
 ```bash
 git clone --depth 1 --branch v1.0.3 --recurse-submodules \
@@ -122,16 +158,17 @@ FLAGOS_ACCELERATOR=nvidia FLAGOS_BUILD_NATIVE_HOST=1 \
   python -m build --wheel --no-isolation
 ```
 
-The wheel supplies the `flash_attn_3_nv` Python forward API when Torch-FL
-initializes under CPU PyTorch. Import PyTorch and Torch-FL before using that API
-with tensors on `flagos`. On a stock CUDA PyTorch installation, the original
-NVIDIA provider remains the CUDA reference.
+The wheel registers `torch.ops.torch_fl_fa3` for explicit FA3 calls independently
+of SDPA dispatch. It exposes the `flash_attn_3_nv`
+Python API when Torch-FL initializes under CPU PyTorch. Import PyTorch
+and Torch-FL before using that API with tensors on `flagos`. On a stock CUDA
+PyTorch installation, the original NVIDIA provider remains the CUDA reference.
 
 With the bundled provider enabled, Torch-FL exposes the SDK runtime version as
 `torch.version.cuda` for applications that use it as a capability probe. The
 CPU PyTorch build still reports false for `torch._C._has_cuda`.
 
-Generate a reference on Hopper in the CUDA PyTorch environment.
+Regenerate the test reference on Hopper in the CUDA PyTorch environment.
 
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 python tests/manual/test_nvidia_flash_attention_3.py /tmp/fa3-cuda.pt

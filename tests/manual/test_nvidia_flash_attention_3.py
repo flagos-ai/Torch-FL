@@ -53,7 +53,7 @@ def _forward(device, varlen, dtype, causal, side_stream):
         torch.randn((42, 2, 64), dtype=dtype, generator=rng),
     ]
     provider = _provider()
-    options = dict(causal=causal, return_attn_probs=True)
+    options = dict(causal=causal, return_attn_probs=True, deterministic=True)
     with torch.Stream(device=device) if side_stream else nullcontext():
         if varlen:
             attention = provider.flash_attn_varlen_func
@@ -66,9 +66,22 @@ def _forward(device, varlen, dtype, causal, side_stream):
         else:
             attention = provider.flash_attn_func
             inputs = [tensor.unsqueeze(0) for tensor in inputs]
-        result = attention(*(tensor.to(device) for tensor in inputs), **options)
+        inputs = [tensor.to(device).requires_grad_() for tensor in inputs]
+        result = attention(*inputs, **options)
         assert all(tensor.device == device for tensor in result)
-        return [(tensor.stride(), tensor.cpu()) for tensor in result]
+        forward = [(tensor.stride(), tensor.detach().cpu()) for tensor in result]
+        grad_output = torch.randn(result[0].shape, dtype=dtype, generator=rng).to(
+            device
+        )
+        result[0].backward(grad_output)
+        assert all(
+            tensor.grad is not None and tensor.grad.device == device
+            for tensor in inputs
+        )
+        backward = [
+            (tensor.grad.stride(), tensor.grad.detach().cpu()) for tensor in inputs
+        ]
+        return forward, backward
 
 
 def _assert_exact(actual, expected):
@@ -87,11 +100,14 @@ def _assert_exact(actual, expected):
 @pytest.mark.parametrize("causal", [False, True], ids=["noncausal", "causal"])
 @pytest.mark.parametrize("dtype", _DTYPES)
 @pytest.mark.parametrize("varlen", [False, True], ids=["dense", "packed-varlen"])
-@torch.inference_mode()
 def test_flash_attention_3_forward(reference, varlen, dtype, causal, side_stream):
     device = torch.device("flagos:0")
-    result = _forward(device, varlen, dtype, causal, side_stream)
-    _assert_exact(result, reference[(varlen, str(dtype), causal, side_stream)])
+    result, gradients = _forward(device, varlen, dtype, causal, side_stream)
+    reference_result, reference_gradients = reference[
+        (varlen, str(dtype), causal, side_stream)
+    ]
+    _assert_exact(result, reference_result)
+    _assert_exact(gradients, reference_gradients)
 
 
 def _lifetime_inputs():
@@ -125,7 +141,6 @@ def test_flash_attention_3_keeps_inputs_alive_across_streams(reference):
     assert all(not tensor.cpu().any() for tensor in replacements)
 
 
-@torch.inference_mode()
 def _write_reference(output):
     assert torch._C._has_cuda and torch.cuda.get_device_capability(0)[0] == 9
     device = torch.device("cuda:0")

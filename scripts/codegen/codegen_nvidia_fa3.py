@@ -17,7 +17,17 @@ _SOURCE_DIGESTS = {
     ),
     "__init__.py": "da997374411bdb814b8c4d88d97c8105c2443d858771c34be1282d2c2ffa7ab8",
 }
-_DISABLED = ("BACKWARD", "SPLIT", "PAGEDKV", "APPENDKV", "SOFTCAP", "FP8", "SM8x")
+_DISABLED = ("SPLIT", "PAGEDKV", "APPENDKV", "SOFTCAP", "FP8", "SM8x")
+
+_CHECK_BACKWARD = """\
+    stream = torch.accelerator.current_stream(q.device.index)
+    for tensor in (dout, q, k, v, out, softmax_lse, dq, dk, dv,
+                   cu_seqlens_q, cu_seqlens_k, sequed_q, sequed_k):
+        if tensor is not None:
+            if tensor.device != q.device:
+                raise ValueError("FlagOS FA3 expects all gradients and inputs on the query device")
+            tensor.record_stream(stream)
+"""
 
 _CHECK_FORWARD = """\
     if any(x is not None for x in (k_new, v_new, out_, scheduler_metadata)):
@@ -89,11 +99,21 @@ def generate(source_root: Path, output: Path) -> None:
     interface = interface.replace('device_types="cuda"', 'device_types="privateuseone"')
     forward_body = interface.index("    q, k, k_new, v_new =")
     interface = interface[:forward_body] + _CHECK_FORWARD + interface[forward_body:]
+    backward_body = interface.index("    # dq, dk, dv are allocated by us")
+    interface = interface[:backward_body] + _CHECK_BACKWARD + interface[backward_body:]
     _write(package / "flash_attn_interface.py", interface)
     _write(package / "__init__.py", _read(source, "__init__.py"))
     config = {
         f"FLASHATTENTION_DISABLE_{flag}": flag in _DISABLED
-        for flag in ("HDIM64", "HDIM96", "HDIM128", "HDIM192", "HDIM256", *_DISABLED)
+        for flag in (
+            "BACKWARD",
+            "HDIM64",
+            "HDIM96",
+            "HDIM128",
+            "HDIM192",
+            "HDIM256",
+            *_DISABLED,
+        )
     }
     _write(
         package / "flash_attn_config.py", f"CONFIG = {{'build_flags': {config!r}}}\n"
