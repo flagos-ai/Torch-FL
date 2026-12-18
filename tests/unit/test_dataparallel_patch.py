@@ -286,3 +286,77 @@ def test_dataparallel_init_keeps_the_stock_path_for_non_flagos_modules():
     # And the flagos path must not run the CUDA-only balance probe, which is both
     # meaningless there and, on MetaX, a side effect on the current device.
     assert "_check_balance" not in calls, sorted(calls)
+
+
+def test_flagos_ddp_uses_native_group_for_gradient_reduction(monkeypatch):
+    from importlib.util import module_from_spec, spec_from_file_location
+    from unittest.mock import Mock
+
+    import pytest
+
+    torch = pytest.importorskip("torch")
+    from torch._dynamo import utils
+
+    spec = spec_from_file_location("_flagos_parallel_runtime_test", PARALLEL)
+    parallel = module_from_spec(spec)
+    spec.loader.exec_module(parallel)
+    removed = Mock()
+    reduce = Mock()
+    parameter = types.SimpleNamespace(
+        device=types.SimpleNamespace(type="flagos"),
+        requires_grad=True,
+        grad=torch.tensor([12.0, -8.0]),
+        register_post_accumulate_grad_hook=Mock(return_value=object()),
+    )
+    frozen_parameter = types.SimpleNamespace(
+        device=types.SimpleNamespace(type="flagos"),
+        requires_grad=False,
+        register_post_accumulate_grad_hook=Mock(),
+    )
+    group = types.SimpleNamespace(size=lambda: 4)
+    observed_modes = []
+
+    class DDP:
+        def __init__(self, module, **kwargs):
+            observed_modes.append((utils.get_optimize_ddp_mode(), kwargs))
+            self._accum_grad_hooks = [types.SimpleNamespace(remove=removed)]
+            self._module_parameters = list(module.parameters())
+            self.require_backward_grad_sync = True
+            self.process_group = group
+            self._comm_hooks = []
+
+    original_mode = utils.get_optimize_ddp_mode
+    monkeypatch.setattr(torch.nn.parallel, "DistributedDataParallel", DDP)
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    parallel.install_ddp()
+    model = types.SimpleNamespace(parameters=lambda: [parameter, frozen_parameter])
+    ddp = DDP(model, broadcast_buffers=True)
+    assert observed_modes == [
+        ("python_reducer", {"broadcast_buffers": True, "gradient_as_bucket_view": True})
+    ]
+    assert utils.get_optimize_ddp_mode is original_mode
+    removed.assert_called_once()
+    frozen_parameter.register_post_accumulate_grad_hook.assert_not_called()
+    assert ddp._accum_grad_hooks == [
+        parameter.register_post_accumulate_grad_hook.return_value
+    ]
+    hook = parameter.register_post_accumulate_grad_hook.call_args.args[0]
+
+    ddp.require_backward_grad_sync = False
+    hook(parameter)
+    reduce.assert_not_called()
+    ddp.require_backward_grad_sync = True
+    hook(parameter)
+    torch.testing.assert_close(parameter.grad, torch.tensor([3.0, -2.0]))
+    reduce.assert_called_once_with(
+        parameter.grad, op=torch.distributed.ReduceOp.SUM, group=group
+    )
+
+    custom = Mock()
+    ddp._comm_hooks = [(custom, "runtime-state")]
+    hook(parameter)
+    custom.assert_called_once_with("runtime-state", (parameter.grad, parameter))
+    assert reduce.call_count == 1
+    parameter.grad = None
+    hook(parameter)
+    assert custom.call_count == 1

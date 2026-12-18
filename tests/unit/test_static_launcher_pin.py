@@ -147,3 +147,81 @@ def test_the_config_scoped_patch_agrees_with_the_pin(monkeypatch):
 
     patches = backend._resolve_config_patches(None, None, None)
     assert patches["use_static_cuda_launcher"] is False
+
+
+def test_cuda_compile_passes_the_graph_and_scopes_wheel_options(monkeypatch):
+    torch = pytest.importorskip("torch")
+    backend = _backend()
+    from torch_fl.compile import device_interface, platform_profile
+
+    monkeypatch.delenv("TORCHINDUCTOR_COMPILE_THREADS", raising=False)
+    monkeypatch.setattr(
+        platform_profile, "platform_profile", lambda: platform_profile._CUDA_PROFILE
+    )
+    monkeypatch.setattr(device_interface, "is_native_accelerator", lambda: False)
+    monkeypatch.setattr(device_interface, "_torch_has_cuda_kernels", lambda: False)
+    monkeypatch.setattr(backend, "_static_cuda_launcher_available", lambda: False)
+    monkeypatch.setattr(backend, "_prepare_triton", backend._patch_cuda_compile_workers)
+    events = []
+    monkeypatch.setattr(
+        backend, "register_inductor_device", lambda: events.append("register")
+    )
+    graph = torch.fx.symbolic_trace(lambda x: x + 1)
+    inputs = [torch.arange(3)]
+
+    def compile_fx(gm, examples, *, config_patches):
+        assert gm is graph and examples is inputs
+        events.append("compile")
+        assert config_patches["triton.cudagraphs"] is False
+        assert config_patches["use_static_cuda_launcher"] is False
+        assert config_patches["compile_threads"] == 1
+        assert config_patches["max_autotune"] is True
+        assert config_patches["max_autotune_pointwise"] is False
+        return gm.forward
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch._inductor.compile_fx",
+        SimpleNamespace(compile_fx=compile_fx),
+    )
+    compiled = backend.flagos_compile_backend(
+        graph, inputs, mode="max-autotune", options={"max-autotune-pointwise": False}
+    )
+    assert events == ["register", "compile"]
+    torch.testing.assert_close(compiled(*inputs), inputs[0] + 1)
+
+
+@pytest.mark.parametrize("allow_fallback", [False, True])
+def test_cuda_compile_failure_returns_eager_only_when_requested(
+    monkeypatch, allow_fallback
+):
+    torch = pytest.importorskip("torch")
+    backend = _backend()
+    from torch_fl.compile import device_interface, platform_profile
+
+    monkeypatch.setattr(
+        platform_profile, "platform_profile", lambda: platform_profile._CUDA_PROFILE
+    )
+    monkeypatch.setattr(device_interface, "is_native_accelerator", lambda: False)
+    monkeypatch.setattr(backend, "_prepare_triton", lambda patches: None)
+    monkeypatch.setattr(backend, "register_inductor_device", lambda: None)
+    monkeypatch.setenv("FLAGOS_COMPILE_FALLBACK_EAGER", "1" if allow_fallback else "0")
+    graph = torch.fx.symbolic_trace(lambda x: x + 1)
+    inputs = [torch.arange(3)]
+
+    def compilation_failed(*args, **kwargs):
+        raise ValueError("driver rejected the compiled graph")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch._inductor.compile_fx",
+        SimpleNamespace(compile_fx=compilation_failed),
+    )
+    if allow_fallback:
+        with pytest.warns(UserWarning, match="driver rejected the compiled graph"):
+            compiled = backend.flagos_compile_backend(graph, inputs)
+        assert compiled == graph.forward
+        torch.testing.assert_close(compiled(*inputs), inputs[0] + 1)
+    else:
+        with pytest.raises(ValueError, match="driver rejected the compiled graph"):
+            backend.flagos_compile_backend(graph, inputs)

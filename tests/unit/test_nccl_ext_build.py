@@ -21,9 +21,9 @@ from types import SimpleNamespace
 
 import pytest
 
-_BUILD_PATH = (
-    Path(__file__).resolve().parents[2] / "torch_fl" / "comm" / "_nccl_ext" / "build.py"
-)
+from native_host_test_utils import torch_fl_source
+
+_BUILD_PATH = torch_fl_source("comm/_nccl_ext/build.py")
 _SPEC = importlib.util.spec_from_file_location("torch_fl_nccl_ext_build", _BUILD_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
 build = importlib.util.module_from_spec(_SPEC)

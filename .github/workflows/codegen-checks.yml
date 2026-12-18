@@ -40,6 +40,10 @@ on:
         required: false
         type: string
         default: ''
+    outputs:
+      coverage_artifact:
+        description: Coverage artifact from the native host semantics tests
+        value: ${{ jobs.codegen-checks.outputs.coverage_artifact }}
   workflow_dispatch:
 
 jobs:
@@ -47,6 +51,8 @@ jobs:
     name: Codegen staleness and conf consistency
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      coverage_artifact: ${{ steps.upload-codegen-coverage.outcome == 'success' && format('codegen-coverage-{0}', github.run_attempt) || '' }}
     defaults:
       run:
         shell: bash
@@ -71,15 +77,56 @@ jobs:
           pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.10.0"
           pip install pyyaml pytest setuptools wheel
 
+      - name: Install Codegen coverage tool
+        id: codegen-coverage-tools
+        continue-on-error: true
+        timeout-minutes: 1
+        run: python3 -m pip install coverage==7.10.7
+
       - name: Verify generated native host semantics
         env:
           TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
-        run: >-
-          python3 -m pytest tests/unit/test_native_host_ir.py
-          tests/unit/test_native_host_constants.py tests/unit/test_native_source_bridges.py
-          tests/unit/test_native_continuation_ir.py tests/unit/test_pointwise_type_promotion.py
-          tests/unit/test_native_source_variants.py
-          -q --tb=short
+          COLLECT_COVERAGE: ${{ steps.codegen-coverage-tools.outcome == 'success' }}
+          COVERAGE_FILE: ${{ runner.temp }}/torch-fl-codegen.coverage
+        run: |
+          tests=(
+            tests/unit/test_native_host_ir.py
+            tests/unit/test_native_host_backend.py
+            tests/unit/test_native_host_bundle.py
+            tests/unit/test_native_host_constants.py
+            tests/unit/test_native_source_bridges.py
+            tests/unit/test_native_continuation_ir.py
+            tests/unit/test_pointwise_type_promotion.py
+            tests/unit/test_native_source_variants.py
+            tests/unit/test_cuda_shim_runtime.py
+            tests/unit/test_dataparallel_patch.py
+            tests/unit/test_env_registry.py
+            tests/unit/test_platform_detect.py
+            tests/unit/test_startup_lifecycle.py
+            tests/unit/test_native_host_build_manifest.py
+            tests/unit/test_native_host_runtime.py
+            tests/unit/test_host_compiler_metadata.py
+            tests/unit/test_nvidia_cudnn.py
+            tests/unit/test_cuda_alias_current_device.py
+            tests/unit/test_device_capability_signal.py
+            tests/unit/test_nvidia_cuda_alias_mode.py
+            tests/unit/test_flagos_utils_device_index.py
+            tests/unit/test_flaggems_reduction_schedule.py
+            tests/unit/test_nvidia_stream_routing.py
+            tests/unit/test_host_program_admission.py
+            tests/unit/test_native_host_audit.py
+            tests/unit/test_native_host_continuations.py
+            tests/unit/test_native_host_coverage.py
+            tests/unit/test_native_host_dtype_specialization.py
+            tests/unit/test_native_host_entries.py
+            tests/unit/test_native_host_source.py
+            tests/unit/test_native_scalar_bindings.py
+          )
+          if [[ "$COLLECT_COVERAGE" == true ]]; then
+            python3 -m coverage run --rcfile=/dev/null --include "$PWD/torch_fl/*" -m pytest "${tests[@]}" -q --tb=short
+          else
+            python3 -m pytest "${tests[@]}" -q --tb=short
+          fi
 
       - name: Verify model logit acceptance checks
         env:
@@ -89,11 +136,46 @@ jobs:
       - name: Verify native vendor precision contracts
         env:
           TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
-        run: >-
-          python3 -m pytest tests/unit/test_native_vendor_codegen.py
-          tests/unit/test_native_vendor_cohort.py tests/unit/test_kernel_provenance.py
-          tests/unit/test_metax_native_vendor.py
-          tests/unit/test_configured_dtype_routes.py -q --tb=short
+          COLLECT_COVERAGE: ${{ steps.codegen-coverage-tools.outcome == 'success' }}
+          COVERAGE_FILE: ${{ runner.temp }}/torch-fl-codegen.coverage
+        run: |
+          tests=(
+            tests/unit/test_native_vendor_codegen.py
+            tests/unit/test_native_vendor_cohort.py
+            tests/unit/test_kernel_provenance.py
+            tests/unit/test_metax_native_vendor.py
+            tests/unit/test_configured_dtype_routes.py
+          )
+          if [[ "$COLLECT_COVERAGE" == true ]]; then
+            python3 -m coverage run --append --rcfile=/dev/null --include "$PWD/torch_fl/*" -m pytest "${tests[@]}" -q --tb=short
+          else
+            python3 -m pytest "${tests[@]}" -q --tb=short
+          fi
+
+      - name: Package Codegen line coverage
+        id: package-codegen-coverage
+        if: steps.codegen-coverage-tools.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          COVERAGE_FILE: ${{ runner.temp }}/torch-fl-codegen.coverage
+          SOURCE_REPOSITORY: ${{ inputs.checkout_repository || github.repository }}
+        run: |
+          python3 -m coverage json --rcfile=/dev/null -o "$RUNNER_TEMP/codegen-lines.json"
+          python3 .github/scripts/python_coverage.py pack-codegen \
+            --report "$RUNNER_TEMP/codegen-lines.json" --output "$RUNNER_TEMP/codegen-coverage.json" \
+            --source-repository "$SOURCE_REPOSITORY" --source-ref "$(git rev-parse HEAD)"
+
+      - name: Retain Codegen line coverage
+        id: upload-codegen-coverage
+        if: steps.package-codegen-coverage.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          name: codegen-coverage-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/codegen-coverage.json
+          if-no-files-found: error
 
       - name: Verify runtime probe precision boundaries
         env:
