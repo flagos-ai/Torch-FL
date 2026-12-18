@@ -17,7 +17,8 @@ display_name: MetaX
 setup_script: .github/scripts/set_env.sh
 setup_platform: metax
 
-ci_image: harbor.baai.ac.cn/flagos-dev/pytorch-plugin-fl:manual-20260731-metax-dev
+# C550 runtime requires host driver 3.9.6.
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-metax-maca3.8.1.3:2.3.0@sha256:2c768266721660de3457d6cf7994f06e84e918b47cf72bfb4d0e85d53da87ee0
 
 runner_labels:
   - mx-8g-cicd-pytorch

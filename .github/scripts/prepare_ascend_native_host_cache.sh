@@ -30,16 +30,38 @@ printf '%s  %s\n' 4b0ecece7929cbaf548ff1ab9a24074b240132ab8176bc3865a27d88c457a0
   "$state/inputs/$archive" | sha256sum --check
 wait "$toolchain_pid"
 
-for layer in "$state"/inputs/layer-*.tar.gz; do
-  tar -tzf "$layer" > "$state/layer-files"
-  if grep -Eq '(^|/)\.wh\.' "$state/layer-files"; then
-    echo '::error::Unexpected deletion marker in the Ascend toolchain layers.'
-    exit 1
-  fi
-  sudo tar -xzf "$layer" --numeric-owner -C "$state/rootfs"
-done
-sudo tar --numeric-owner -C "$state/rootfs" -cf - . \
-  | docker import --platform linux/arm64 - ascend-native-host:cpu
+# Let Docker apply the image whiteouts. Only the two digest-verified CPU
+# layers are needed, without the CANN payload.
+(
+  cd "$state/rootfs"
+  for n in 1 2; do
+    gzip -dc "../inputs/layer-$n.tar.gz" > "layer-$n.tar"
+  done
+  python3 - <<'PY'
+import hashlib
+import json
+from pathlib import Path
+
+layers = ["layer-1.tar", "layer-2.tar"]
+ids = []
+for layer in layers:
+    with open(layer, "rb") as stream:
+        digest = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+        ids.append("sha256:" + digest.hexdigest())
+config = json.dumps({
+    "architecture": "arm64", "os": "linux",
+    "rootfs": {"type": "layers", "diff_ids": ids},
+}).encode()
+name = hashlib.sha256(config).hexdigest() + ".json"
+Path(name).write_bytes(config)
+Path("manifest.json").write_text(json.dumps([{
+    "Config": name, "RepoTags": ["ascend-native-host:cpu"], "Layers": layers,
+}]))
+PY
+  tar -cf - *.json layer-*.tar | docker load
+)
 wait "$wheels_pid"
 
 docker run --pull=never --rm -i \
@@ -52,13 +74,13 @@ docker run --pull=never --rm -i \
 set -euo pipefail
 source .github/version-pins.env
 test "$(uname -m)" = aarch64
-printf '%s  %s\n' \
-  6c3baa3d21eea32b960de4ad2d366d484ce1dd837eb85f4904e656758bfa1a6b "$(command -v gcc)" \
-  e9821f99072309d8679fc7c07716bdefd183672a47c9450c99c388011ebe644b "$(gcc -print-prog-name=cc1)" \
-  | sha256sum --check
-/usr/local/python3.11.15/bin/python3.11 -m venv /state/venv
+# The verified Ubuntu toolchain layer supplies GCC and CPython headers.
+test "$(gcc -dumpmachine)" = aarch64-linux-gnu
+test -x "$(gcc -print-prog-name=cc1)"
+source .github/scripts/lib/ascend_venv.sh
+create_ascend_venv /usr/bin/python3.11 /state/venv
 export PATH="/state/venv/bin:$PATH"
-python -c 'import sys; assert sys.version_info[:3] == (3, 11, 15)'
+python -c 'import sys; assert sys.version_info[:2] == (3, 11)'
 python -m pip install --only-binary=:all: --no-cache-dir --no-deps --no-compile \
   /state/wheels/*.whl "setuptools==$ASCEND_NATIVE_HOST_SETUPTOOLS_VERSION" \
   "packaging==$ASCEND_NATIVE_HOST_PACKAGING_VERSION" "Cython==$NATIVE_HOST_CYTHON_VERSION" \

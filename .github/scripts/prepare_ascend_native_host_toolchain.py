@@ -14,12 +14,12 @@ from urllib.request import Request, urlopen
 
 
 REGISTRY = "harbor.baai.ac.cn"
-REPOSITORY = "flagos-dev/torch-fl"
-IMAGE = "sha256:cae0a29a76ff926604981e8d00ed00f6e44edac8e0d449d8ab25328d5a3c3abb"
+REPOSITORY = "flagos-base/flagos-base-ascend-cann9.0.0-910c"
+IMAGE = "sha256:36dda765b53dad028f974a7b551651c35d33cd1ea485ad7f478c02221351724d"
+# Ubuntu 24.04 and the GCC / Python 3.11 development layer precede CANN.
 LAYERS = (
-    "sha256:967c17987c9901ad8198035350f5c74cef815f06cf0e6771e1f5116449221e55",
-    "sha256:21c60188e9091074504a44c5d06a3071b8c6b17b3f6e134f5474855c7b8bf4b2",
-    "sha256:01b5e0702745f7bdb41c68b2b2a50e7076bbb7e249dd763cd57baf27df41d8e3",
+    "sha256:9d294370662d7b00e52afa80381870891db8ea73a1c3de0aab6e3e3e05ed9167",
+    "sha256:4ee2aea78451149a988a16a03251f4c9df0a03879e222bbfd3477c73d4ef2ee5",
 )
 
 
