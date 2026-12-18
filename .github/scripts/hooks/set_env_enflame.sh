@@ -221,12 +221,12 @@ FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
 FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-enflame/simple}"
 install_flag_gems
 
-# The GCU host's TopsRider toolkit measures 1.9.10, the version the pinned
-# FlagCX wheel is built for. That wheel's _C extension links torch_gcu, so only
-# the FlagOS vendor-Python tree at /flagos -- which carries it -- can load it.
+# The FlagOS runtime supplies the vendor Python tree. The TOPS 1.9.29
+# FlagCX candidate is published separately from the stable FlagGems wheel.
 if [[ "$VENDOR_PYTHON" == /flagos/* ]]; then
   FLAGCX_VERSION="${TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_gcu}"
-  pip_retry --no-deps --only-binary=:all: --index-url "$FLAGGEMS_INDEX_URL" \
+  FLAGCX_INDEX_URL="${TORCH_FL_FLAGCX_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-230/simple}"
+  pip_retry --no-deps --only-binary=:all: --index-url "$FLAGCX_INDEX_URL" \
     "flagcx===$FLAGCX_VERSION"
   export FLAGCX_TORCH_BACKEND=flagos
   # torch_fl._C is built after this script provisions the environment.
