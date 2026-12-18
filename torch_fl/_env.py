@@ -480,6 +480,11 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "Alias the cuda device string to flagos for drop-in compatibility. Set "
         "0 to opt out",
     ),
+    "FLAGOS_ALIAS_CUDA_FACTORIES": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Limit Native Host NVIDIA CUDA aliasing to factories and tensor transfers",
+    ),
     "FLAGOS_ALIAS_CUDA_TRANSFERS": (
         SCOPE_RUNTIME,
         "0 (off)",

@@ -11,6 +11,8 @@ namespace flagos::nvidia {
 
 at::Tensor TryOrderedEmbeddingBackward(const at::Tensor& gradient, const at::Tensor& indices,
                                        int64_t num_weights, int64_t padding_idx, bool scale_by_freq);
+void GatherRows(const at::Tensor& input, const at::Tensor& index, at::Tensor& out);
+bool TryAddRows(at::Tensor& output, const at::Tensor& indices, const at::Tensor& values);
 at::Tensor Gather(const at::Tensor& input, int64_t dim, const at::Tensor& index,
                   bool sparse_grad);
 at::Tensor Scatter(const at::Tensor& input, int64_t dim, const at::Tensor& index,

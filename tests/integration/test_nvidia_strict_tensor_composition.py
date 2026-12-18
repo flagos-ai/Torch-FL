@@ -280,3 +280,37 @@ def test_nearest_exact_uses_device_indices(layout):
         torch.ops.flagos.strict_host_routes(not was_allowed)
     expected = F.interpolate(host, scale_factor=(2.0, 1.5), mode="nearest-exact")
     torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+def test_packed_rows_and_single_gradient_buffer():
+    host = torch.arange(17 * 3 * 17).reshape(17, 3, 17).bfloat16()
+    rows = torch.tensor([-1, 0, 16, -17, 5, 0])
+    updates = torch.randn(
+        6, 3, 17, generator=torch.Generator().manual_seed(314)
+    ).bfloat16()
+    expected = torch.zeros_like(host)
+    for row, delta in zip(rows, updates):
+        expected[row] += delta
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        device = torch.device("flagos", 0)
+        with torch.Stream(device=device):
+            src = host.to(device).requires_grad_()
+            selected = src[rows.to(device)]
+            selected.backward(updates.to(device))
+            assert torch.equal(selected.detach().cpu(), host[rows])
+            assert torch.equal(src.grad.cpu(), expected)
+            out = torch.empty_like(src.grad)
+            assert torch.cat([src.grad], dim=-1, out=out) is out
+            assert torch.equal(out.cpu(), expected)
+            with pytest.raises(RuntimeError, match="overlap"):
+                torch.cat([out], out=out)
+            with pytest.raises(IndexError):
+                torch.cat([src.grad], dim=3, out=out)
+            for divisor in (0.123, 0.9, 1.01, -1.23):
+                result = out.float() / divisor
+                assert torch.equal(result.cpu(), expected.float() * (1.0 / divisor))
+    finally:
+        torch.ops.flagos.strict_host_routes(not was_allowed)

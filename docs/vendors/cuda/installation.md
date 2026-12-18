@@ -148,6 +148,41 @@ PyTorch and links the CUDA runtime. Supported training and inference cover
 deterministic dense and packed variable-length attention for FP16 and BF16 with
 equal Q/K/V width and head dimensions 64, 96, 128, 192, and 256.
 
+Set `FLASH_ATTENTION_DETERMINISTIC=1` before importing the bundled provider
+to force deterministic FA3 backward. By default the caller controls this
+setting. For a matched comparison, pass `deterministic=True` to the CUDA
+reference too. The upstream v1.0.3 interface ignores this environment
+variable. For applications that omit the argument, generate an isolated
+copy of the reference package from the installed CUDA wheel as follows.
+
+```bash
+export REF_ROOT="$(mktemp -d)"
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python - <<'PY'
+import os
+import shutil
+from importlib.util import find_spec
+from pathlib import Path
+from scripts.codegen.codegen_nvidia_fa3 import deterministic_interface
+
+source = Path(find_spec("flash_attn_3_nv").origin).parent
+target = Path(os.environ["REF_ROOT"]) / source.name
+interface = deterministic_interface(source)
+shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__"))
+(target / "flash_attn_interface.py").write_text(interface)
+PY
+```
+
+Add `$REF_ROOT` to the front of `PYTHONPATH` only for the CUDA reference
+process. Set the same environment variable for both runs. This controls
+FA3 backward only. Verify end-to-end reproducibility separately.
+
+For eager workloads, `FLAGOS_ALIAS_CUDA_FACTORIES=1` limits CUDA alias
+handling to PyTorch's device constructors, public `*_like` factories,
+tensor `new_*` factories and `Tensor.to`. This avoids a Python mode on every
+operation. It changes the identity of these functions and misses previously
+captured references and other APIs accepting a CUDA device. Keep the
+default mode for applications that rely on those calls or graph tracing.
+
 Use the pinned v1.0.3 source checkout.
 
 ```bash

@@ -152,10 +152,11 @@ constexpr int kEmbeddingPartSize = 10;
 
 template <typename Index>
 __global__ void PrepareEmbeddingSort(const Index* indices, int* keys, int* positions,
-                                     int count, int num_weights) {
+                                     int count, int num_weights, bool wrap_negative) {
   const int position = blockIdx.x * blockDim.x + threadIdx.x;
   if (position >= count) return;
-  const auto token = indices[position];
+  auto token = indices[position];
+  if (wrap_negative && token < 0) token += num_weights;
   CUDA_KERNEL_ASSERT(token >= 0 && token < num_weights);
   keys[position] = static_cast<int>(token);
   positions[position] = position;
@@ -224,7 +225,8 @@ __global__ void FinishEmbedding(const T* gradient, const int* tokens, const int*
   output[int64_t(token) * width + feature] = result;
 }
 
-SortedOffsets SortEmbeddingIndices(const at::Tensor& indices, int num_weights, cudaStream_t stream) {
+SortedOffsets SortEmbeddingIndices(const at::Tensor& indices, int num_weights, cudaStream_t stream,
+                                   bool wrap_negative = false) {
   const int count = indices.numel();
   const auto options = indices.options().dtype(at::kInt);
   auto keys = at::empty({count}, options);
@@ -234,7 +236,7 @@ SortedOffsets SortEmbeddingIndices(const at::Tensor& indices, int num_weights, c
   const int blocks = (count - 1) / threads + 1;
   const auto prepare = [&](const auto* data) {
     PrepareEmbeddingSort<<<blocks, threads, 0, stream>>>(
-        data, keys.mutable_data_ptr<int>(), positions.mutable_data_ptr<int>(), count, num_weights);
+        data, keys.mutable_data_ptr<int>(), positions.mutable_data_ptr<int>(), count, num_weights, wrap_negative);
   };
   if (indices.scalar_type() == at::kLong) prepare(indices.const_data_ptr<int64_t>());
   else prepare(indices.const_data_ptr<int>());
@@ -330,6 +332,34 @@ void ScatterChecked(at::Tensor& input, int64_t axis, const at::Tensor& index,
   });
 }
 
+// Stable sort preserves the order in which CUDA index_put_ rounds each
+// duplicate contribution to BF16. Only the first block in a run writes.
+__global__ void AccumulateRows(const int* sorted, const int* positions, int count,
+                               const at::BFloat16* values, at::BFloat16* output,
+                               int64_t rows, int64_t width) {
+  const int i = blockIdx.x;
+  const int row = sorted[i];
+  if (row < 0 || row >= rows || (i && sorted[i - 1] == row)) return;
+  for (int64_t j = threadIdx.x; j < width; j += blockDim.x) {
+    auto value = output[row * width + j];
+    for (int k = i; k < count && sorted[k] == row; ++k)
+      value += values[positions[k] * width + j];
+    output[row * width + j] = value;
+  }
+}
+
+__global__ void IndexedRows(const int64_t* indices, const at::BFloat16* input,
+                            at::BFloat16* output, int64_t rows, int64_t width) {
+  const int64_t i = blockIdx.x;
+  auto row = indices[i];
+  if (row < 0) row += rows;
+  CUDA_KERNEL_ASSERT(row >= 0 && row < rows);
+  if (row < 0 || row >= rows) return;
+  for (int64_t j = threadIdx.x; j < width; j += blockDim.x) {
+    output[i * width + j] = input[row * width + j];
+  }
+}
+
 }  // namespace
 
 at::Tensor TryOrderedEmbeddingBackward(const at::Tensor& gradient, const at::Tensor& indices,
@@ -381,6 +411,32 @@ at::Tensor TryOrderedEmbeddingBackward(const at::Tensor& gradient, const at::Ten
   if (dtype == at::kHalf) launch(c10::Half{});
   else launch(float{});
   return output;
+}
+
+void GatherRows(const at::Tensor& input, const at::Tensor& index, at::Tensor& out) {
+  const c10::DeviceGuard guard(input.device());
+  auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+  IndexedRows<<<index.numel(), 256, 0, stream>>>(index.const_data_ptr<int64_t>(),
+      input.const_data_ptr<at::BFloat16>(), out.mutable_data_ptr<at::BFloat16>(),
+      input.size(0), input.numel() / input.size(0));
+  CheckCuda(cudaGetLastError(), "gather indexed rows");
+}
+
+bool TryAddRows(at::Tensor& output, const at::Tensor& indices, const at::Tensor& values) {
+  const auto rows = output.size(0);
+  const auto count = indices.numel();
+  if (rows > INT_MAX || output.numel() / rows <= 32 || !values.is_contiguous() ||
+      values.is_neg() || values.dim() != 3 || values.size(0) != count ||
+      values.size(1) != output.size(1) || values.size(2) != output.size(2)) return false;
+  const c10::DeviceGuard guard(output.device());
+  auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(output.device().index()));
+  auto order = SortEmbeddingIndices(indices, rows, stream, /*wrap_negative=*/true);
+  AccumulateRows<<<count, 256, 0, stream>>>(
+      order.offsets.const_data_ptr<int>(), order.positions.const_data_ptr<int>(), count,
+      values.const_data_ptr<at::BFloat16>(), output.mutable_data_ptr<at::BFloat16>(),
+      rows, output.numel() / rows);
+  CheckCuda(cudaGetLastError(), "accumulate indexed rows");
+  return true;
 }
 
 at::Tensor Gather(const at::Tensor& input, int64_t dim, const at::Tensor& index,

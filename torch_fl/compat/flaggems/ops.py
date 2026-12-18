@@ -802,6 +802,23 @@ def patch_cat_out():
             raise RuntimeError("cat.out requires all tensors on the same device")
         if any(torch._C._overlaps(t, out) for t in tensors):
             raise RuntimeError("cat.out does not support overlapping input and output")
+        # FSDP can pack a single contiguous gradient into its reduction buffer.
+        # Avoid allocating and copying a second buffer for this identity cat.
+        if len(tensors) == 1:
+            src = tensors[0]
+            if src.ndim and not -src.ndim <= dim < src.ndim:
+                raise IndexError(
+                    f"cat.out dimension {dim} out of range for rank {src.ndim}"
+                )
+            if (
+                src.ndim
+                and src.shape == out.shape
+                and src.dtype == out.dtype
+                and src.numel()
+                and src.is_contiguous()
+                and out.is_contiguous()
+            ):
+                return out.copy_(src)
         value = torch.cat(tensors, dim=dim)
         if not torch.can_cast(value.dtype, out.dtype):
             raise RuntimeError(f"cat.out cannot cast {value.dtype} to {out.dtype}")

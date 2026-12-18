@@ -290,7 +290,49 @@ def install_alias(flagos) -> None:
                     args = (args[0], remapped) + args[2:]
             return func(*args, **kwargs)
 
-    torch._C._push_on_torch_function_stack(_CudaAliasMode())
+    if _platform.build_info().uses_nvidia_sdk and _env.flag(
+        "FLAGOS_ALIAS_CUDA_FACTORIES"
+    ):
+        from functools import wraps
+
+        from torch.utils._device import _device_constructors
+
+        def wrap_device(fn, positional=False):
+            @wraps(fn)
+            def call(*args, **kwargs):
+                if "device" in kwargs:
+                    kwargs["device"] = _remap(kwargs["device"])
+                elif positional and len(args) > 1:
+                    dev = _remap(args[1])
+                    if dev is not args[1]:
+                        args = (args[0], dev, *args[2:])
+                return fn(*args, **kwargs)
+
+            return call
+
+        # Populate PyTorch's identity-based set before wrapping the public
+        # factories. Default-device contexts still see the original functions.
+        constructors = _device_constructors()
+        for module in (torch, torch.fft, torch.nested):
+            for name, fn in list(vars(module).items()):
+                if (
+                    not name.startswith("_")
+                    and callable(fn)
+                    and (fn in constructors or name.endswith("_like"))
+                ):
+                    setattr(module, name, wrap_device(fn))
+        for name in (
+            "new_empty",
+            "new_empty_strided",
+            "new_ones",
+            "new_zeros",
+            "new_full",
+            "new_tensor",
+        ):
+            setattr(torch.Tensor, name, wrap_device(getattr(torch.Tensor, name)))
+        torch.Tensor.to = wrap_device(torch.Tensor.to, positional=True)
+    else:
+        torch._C._push_on_torch_function_stack(_CudaAliasMode())
 
     # torch.device("cuda") itself, for code that builds the device object first
     # and only later passes it to a factory (transformers' device_map does this).

@@ -58,6 +58,20 @@ def _write(path: Path, content: str) -> None:
         path.write_text(content)
 
 
+def deterministic_interface(source: Path) -> str:
+    """Apply the same opt-in backward policy to both pinned FA3 providers."""
+    interface = _read(source, "flash_attn_interface.py")
+    interface = interface.replace(
+        "import torch\n",
+        'import os\nimport torch\n\n_FORCE_DETERMINISTIC = os.getenv("FLASH_ATTENTION_DETERMINISTIC") == "1"\n',
+        1,
+    )
+    return interface.replace(
+        "ctx.deterministic = deterministic",
+        "ctx.deterministic = deterministic or _FORCE_DETERMINISTIC",
+    )
+
+
 def generate(source_root: Path, output: Path) -> None:
     source = source_root / "src" / "flash_attn_3_nv"
     package = output / "flash_attn_3_nv"
@@ -89,7 +103,7 @@ def generate(source_root: Path, output: Path) -> None:
     )
     _write(output / "flash_api_flagos.cpp", host)
 
-    interface = _read(source, "flash_attn_interface.py")
+    interface = deterministic_interface(source)
     start = interface.index("# isort: off")
     end = interface.index("flash_attn_3_cuda =", start)
     interface = interface[:start] + interface[end:]

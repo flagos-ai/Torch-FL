@@ -18,6 +18,7 @@
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
 #include "generated/register_native_vendor_nvidia.inc"
 #include "native_host/backends/nvidia/indexing.h"
+#include "native_host/backends/nvidia/pointwise.h"
 #include "native_host/backends/nvidia/reduction.h"
 #endif
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(USE_DCU)
@@ -833,6 +834,20 @@ IndexedAxes PrepareDeviceIndices(
           std::move(shape)};
 }
 
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+std::optional<at::Tensor> RowIndices(
+    const at::Tensor& self, const c10::List<std::optional<at::Tensor>>& raw) {
+  if (raw.size() != 1 || self.scalar_type() != at::kBFloat16 || self.dim() != 3 ||
+      !self.is_contiguous() || !self.numel() || self.is_neg()) return {};
+  auto index = raw.get(0);
+  if (!index || !index->defined() || index->device() != self.device() ||
+      index->scalar_type() != at::kLong || index->dim() != 1 ||
+      !index->is_contiguous() || !index->numel() || index->is_neg() ||
+      index->numel() > INT_MAX) return {};
+  return index;
+}
+#endif
+
 at::Tensor& DeviceAdvancedIndexOut(const at::Tensor& self,
                                    const c10::List<std::optional<at::Tensor>>& raw,
                                    at::Tensor& out) {
@@ -840,6 +855,16 @@ at::Tensor& DeviceAdvancedIndexOut(const at::Tensor& self,
               "index(): output must match input device and dtype");
   at::assert_no_internal_overlap(out);
   at::assert_no_overlap(out, self);
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+  if (out.is_contiguous() && !out.is_neg()) {
+    if (auto index = RowIndices(self, raw)) {
+      at::assert_no_overlap(out, *index);
+      at::native::resize_output(out, {index->numel(), self.size(1), self.size(2)});
+      ::flagos::nvidia::GatherRows(self, *index, out);
+      return out;
+    }
+  }
+#endif
   auto plan = PrepareDeviceIndices(self, raw, out);
   at::native::resize_output(out, plan.output_shape);
   if (!plan.positions.defined()) return out.copy_(plan.input);
@@ -900,6 +925,14 @@ at::Tensor& DeviceAdvancedIndexPut(
               "index_put(): values must be on the input device or a CPU scalar");
   at::assert_no_internal_overlap(self);
   at::assert_no_overlap(self, values);
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+  if (accumulate && values.device() == self.device()) {
+    if (auto index = RowIndices(self, raw)) {
+      at::assert_no_overlap(self, *index);
+      if (::flagos::nvidia::TryAddRows(self, *index, values)) return self;
+    }
+  }
+#endif
   auto plan = PrepareDeviceIndices(self, raw, self);
   auto expanded = values.to(self.device()).expand(plan.output_shape);
   if (!plan.positions.defined()) {
@@ -978,30 +1011,41 @@ std::optional<float> NvidiaScalarReciprocal(const at::Tensor& self,
   return NvidiaScalarReciprocal(self, divisor.item(), op);
 }
 
+at::Tensor ScaleByReciprocal(const at::Tensor& self, float reciprocal) {
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+  // Adam's bias correction changes every step. Pass the rounded reciprocal
+  // as a kernel argument instead of specializing on its value.
+  auto result = ::flagos::nvidia::TryPointwise(
+      ::flagos::nvidia::PointwiseOp::Scale, self, reciprocal);
+  if (result.defined()) return result;
+#endif
+  return at::mul(self, at::Scalar(reciprocal));
+}
+
 at::Tensor FlagosNvidiaDivScalar(const at::Tensor& self, const at::Scalar& divisor) {
   if (const auto reciprocal = NvidiaScalarReciprocal(self, divisor, "div.Scalar")) {
-    return at::mul(self, at::Scalar(*reciprocal));
+    return ScaleByReciprocal(self, *reciprocal);
   }
   return at::native::flagos::div_scalar_dispatcher(self, divisor);
 }
 
 at::Tensor FlagosNvidiaDivTensor(const at::Tensor& self, const at::Tensor& divisor) {
   if (const auto reciprocal = NvidiaScalarReciprocal(self, divisor, "div.Tensor")) {
-    return at::mul(self, at::Scalar(*reciprocal));
+    return ScaleByReciprocal(self, *reciprocal);
   }
   return at::native::flagos::div_tensor_dispatcher(self, divisor);
 }
 
 at::Tensor& FlagosNvidiaDivInplaceScalar(at::Tensor& self, const at::Scalar& divisor) {
   if (const auto reciprocal = NvidiaScalarReciprocal(self, divisor, "div_.Scalar")) {
-    return self.copy_(at::mul(self, at::Scalar(*reciprocal)));
+    return self.copy_(ScaleByReciprocal(self, *reciprocal));
   }
   return at::native::flagos::div_inplace_scalar_dispatcher(self, divisor);
 }
 
 at::Tensor& FlagosNvidiaDivInplaceTensor(at::Tensor& self, const at::Tensor& divisor) {
   if (const auto reciprocal = NvidiaScalarReciprocal(self, divisor, "div_.Tensor")) {
-    return self.copy_(at::mul(self, at::Scalar(*reciprocal)));
+    return self.copy_(ScaleByReciprocal(self, *reciprocal));
   }
   return at::native::flagos::div_inplace_tensor_dispatcher(self, divisor);
 }
