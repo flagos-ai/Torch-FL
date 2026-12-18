@@ -728,9 +728,12 @@ elseif(_flagos_is_kunlunxin)
   # Kunlunxin is native, not CUDA-boxing: aten/backends/kunlunxin/ wraps the
   # vendor xdnn op library directly, so no tensor reaches the CUDA dispatch key
   # and the generated boxing kernels are not built. The runtime dependency is
-  # libxpurt (via ${CUDA_RUNTIME_LIB} in ${_torch_fl_link_libs}), not libcudart's
-  # kernels -- cudart is on that line only for hooks.h's pinned-pointer probe.
+  # libxpurt; the SDK's cudart shim provides graph control and pointer queries.
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
+  if(FLAGOS_NATIVE_HOSTS AND FLAGOS_XRE_GRAPH_API)
+    target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_CUDA_GRAPHS=1)
+    target_sources(${LIBRARY_NAME} PRIVATE native_host/cuda_graph.cc)
+  endif()
   if(FLAGOS_BUILD_VENDOR)
     target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_KUNLUNXIN_KERNEL=1)
     target_include_directories(${LIBRARY_NAME} PRIVATE

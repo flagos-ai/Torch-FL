@@ -17,14 +17,17 @@
 import pytest
 import torch
 
+from torch_fl import _C
 from torch_fl._platform import build_info, detect_platform
 
 
 @pytest.fixture
 def graph_device():
-    if detect_platform() in {"cuda", "ppu"} and build_info().native_hosts:
+    platform = detect_platform()
+    xre_graph = platform == "kunlunxin" and hasattr(_C, "_capture_cuda_graph")
+    if build_info().native_hosts and (platform in {"cuda", "ppu"} or xre_graph):
         return torch.device("flagos", torch.flagos.current_device())
-    with pytest.raises(NotImplementedError, match="NVIDIA or T-Head Native Host"):
+    with pytest.raises(NotImplementedError, match="Native Host"):
         torch.flagos.CUDAGraph()
     return None
 
@@ -234,3 +237,34 @@ def test_cuda_graph_copy_keeps_buffers_from_another_stream(graph_device):
     finally:
         for ref in storage_refs:
             torch.UntypedStorage._free_weak_ref(ref)
+
+
+@pytest.mark.anyplatform
+def test_xre_graph_rejects_blocking_copy_and_recovers(graph_device):
+    if graph_device is None or detect_platform() != "kunlunxin":
+        return
+    graph = torch.flagos.CUDAGraph()
+    stream = torch.Stream(device=graph_device)
+    with stream:
+        expected = torch.arange(16, dtype=torch.float32)
+        inputs = expected.to(graph_device)
+        updated = (expected + 1).to(graph_device)
+        stream.synchronize()
+        with pytest.raises(RuntimeError, match="blocking copies"):
+            graph.capture(inputs.cpu)
+        assert not torch.flagos.is_current_stream_capturing()
+
+        def work():
+            assert torch.flagos.is_current_stream_capturing()
+            return inputs.clone()
+
+        result = graph.capture(work)
+        assert not torch.flagos.is_current_stream_capturing()
+        graph.replay()
+        inputs.copy_(updated)
+    other = torch.Stream(device=graph_device)
+    other.wait_stream(stream)
+    with other:
+        graph.replay()
+    graph.reset()
+    torch.testing.assert_close(result.cpu(), expected + 1, rtol=0, atol=0)
