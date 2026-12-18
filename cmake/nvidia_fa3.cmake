@@ -21,6 +21,10 @@ function(flagos_add_nvidia_fa3 torch_fl_target source_root)
       list(APPEND kernels
         "${provider}/instantiations/flash_fwd_hdim${width}_${dtype}_sm90.cu"
         "${provider}/instantiations/flash_fwd_hdim${width}_${dtype}_packgqa_sm90.cu")
+      if(width MATCHES "^[0-9]+$")
+        list(APPEND kernels
+          "${provider}/instantiations/flash_bwd_hdim${width}_${dtype}_sm90.cu")
+      endif()
     endforeach()
   endforeach()
   add_library(torch_fl_fa3_objects OBJECT "${output}/flash_api_flagos.cpp" ${kernels})

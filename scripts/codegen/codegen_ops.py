@@ -1431,6 +1431,24 @@ def gen_flaggems_python_kernel(
                 "    return self;\n"
                 "#endif\n"
             )
+        if op in (
+            "nonzero",
+            "isin.Tensor_Tensor",
+            "isin.Tensor_Scalar",
+            "isin.Scalar_Tensor",
+        ):
+            native = {
+                "nonzero": "TryNonzero(self)",
+                "isin.Tensor_Tensor": "TryIsin(elements, test_elements, invert)",
+                "isin.Tensor_Scalar": "TryIsinScalar(elements, test_element, invert)",
+                "isin.Scalar_Tensor": "TryScalarIsin(element, test_elements, invert)",
+            }[op]
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                f"  if (auto result = ::flagos::nvidia::{native}; result.defined())\n"
+                "    return result;\n"
+                "#endif\n"
+            )
         if op in ("sum", "sum.dim_IntList", "mean", "mean.dim", "linalg_vector_norm"):
             reduction = (
                 "L2Norm"
@@ -1451,6 +1469,13 @@ def gen_flaggems_python_kernel(
                 )
             elif op.startswith("sum"):
                 dtype_guard = "!dtype || *dtype == self.scalar_type()"
+                prelude += (
+                    "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                    "  if (auto result = ::flagos::nvidia::TryIntegralSum(\n"
+                    f"          self, {reduction_args}, dtype); result.defined())\n"
+                    "    return result;\n"
+                    "#endif\n"
+                )
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 f"  if ({dtype_guard}) {{\n"
@@ -3073,13 +3098,17 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
     nvidia_reduction_include = nvidia_pointwise_include.replace(
         "#endif", '#include "native_host/backends/nvidia/reduction.h"\n#endif'
     )
-    nvidia_sdk_include = nvidia_reduction_include.replace(
+    nvidia_norm_include = nvidia_reduction_include.replace(
         '#include "native_host/backends/nvidia/pointwise.h"',
         '#include "native_host/backends/nvidia/normalization.h"\n'
         '#include "native_host/backends/nvidia/pointwise.h"',
     )
+    nvidia_sdk_include = nvidia_norm_include.replace(
+        "#endif", '#include "native_host/backends/nvidia/indexing.h"\n#endif'
+    )
     if nvidia_sdk_include not in refreshed:
         for previous in (
+            nvidia_norm_include,
             nvidia_reduction_include,
             nvidia_pointwise_include,
             old_nvidia_sdk_include,
@@ -3149,6 +3178,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("sort.stable", "tuple_return", {"stable", "dim", "descending"}),
         ("add_.Tensor", "inplace", {"alpha"}),
         ("sub.Tensor", "functional_pure", {"alpha"}),
+        ("nonzero", "functional_pure", set()),
+        ("isin.Tensor_Tensor", "functional_pure", {"assume_unique", "invert"}),
+        ("isin.Tensor_Scalar", "functional_pure", {"assume_unique", "invert"}),
+        ("isin.Scalar_Tensor", "functional_pure", {"assume_unique", "invert"}),
+        ("sum", "functional_pure", {"dtype"}),
         ("sum.dim_IntList", "functional_pure", {"dtype"}),
         ("cat", "tensorlist_dim", set()),
         ("mm", "functional_pure", set()),
@@ -3207,6 +3241,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "sort.stable": "sort_stable",
                 "add_.Tensor": "add_",
                 "sub.Tensor": "sub",
+                "nonzero": "nonzero",
+                "isin.Tensor_Tensor": "isin",
+                "isin.Tensor_Scalar": "isin",
+                "isin.Scalar_Tensor": "isin",
+                "sum": "sum",
                 "sum.dim_IntList": "sum_dim",
                 "cat": "cat",
                 "mm": "mm",

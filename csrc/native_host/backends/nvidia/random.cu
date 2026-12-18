@@ -22,6 +22,8 @@
 #include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
 #include <curand_kernel.h>
+#include <cstring>
+#include <torch/library.h>
 #include <flagos.h>
 
 #include <algorithm>
@@ -33,6 +35,98 @@
 
 namespace at::native::flagos {
 namespace {
+
+// Explicit CUDA aliases use a per-generator Philox counter. Keep unrelated
+// PrivateUse1 generators and the default RNG on their existing paths.
+class ExplicitPhilox final : public c10::flagos::GeneratorImpl {
+ public:
+  explicit ExplicitPhilox(c10::DeviceIndex index) : c10::flagos::GeneratorImpl(index) {}
+  void set_current_seed(uint64_t seed) override {
+    at::CPUGeneratorImpl::set_current_seed(seed);
+    offset_ = 0;
+  }
+  void set_offset(uint64_t value) override {
+    TORCH_CHECK(value % 4 == 0, "Philox offset must be a multiple of four");
+    offset_ = value;
+  }
+  uint64_t get_offset() const override { return offset_; }
+  c10::intrusive_ptr<c10::TensorImpl> get_state() const override {
+    auto state = at::empty({16}, at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+    uint64_t words[] = {current_seed(), offset_};
+    std::memcpy(state.mutable_data_ptr(), words, sizeof(words));
+    return state.getIntrusivePtr();
+  }
+  void set_state(const c10::TensorImpl& state) override {
+    TORCH_CHECK(state.device().is_cpu() && state.dtype() == caffe2::TypeMeta::Make<uint8_t>() &&
+                state.is_contiguous() && state.numel() == 16, "Expected 16 Philox state bytes");
+    uint64_t words[2];
+    std::memcpy(words, state.data(), sizeof(words));
+    set_current_seed(words[0]);
+    set_offset(words[1]);
+  }
+ private:
+  ExplicitPhilox* clone_impl() const override {
+    auto* copy = new ExplicitPhilox(device_.index());
+    copy->set_current_seed(current_seed());
+    copy->set_offset(offset_);
+    return copy;
+  }
+  uint64_t offset_ = 0;
+};
+
+at::Generator MakeExplicitPhilox(int64_t device) {
+  TORCH_CHECK(device >= 0 && device < c10::flagos::DeviceCount(), "Invalid generator device");
+  return at::make_generator<ExplicitPhilox>(device);
+}
+
+__global__ void PhiloxNormal4(float* out, int64_t count, uint64_t seed, uint64_t offset,
+                              float mean, float stddev) {
+  const auto lane = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const auto lanes = int64_t(blockDim.x) * gridDim.x;
+  curandStatePhilox4_32_10_t rng;
+  curand_init(seed, lane, offset, &rng);
+  for (auto i = lane; i < count; i += lanes * 4) {
+    auto samples = curand_normal4(&rng);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (i + lanes * j < count) out[i + lanes * j] = (&samples.x)[j] * stddev + mean;
+    }
+  }
+}
+
+bool FillExplicitPhilox(at::Tensor out, at::Generator generator, double mean, double stddev) {
+  auto* rng = dynamic_cast<ExplicitPhilox*>(generator.unsafeGetGeneratorImpl());
+  if (!rng) return false;
+  TORCH_CHECK(out.device() == generator.device(), "Generator and tensor devices differ");
+  TORCH_CHECK(out.scalar_type() == at::kFloat && out.is_contiguous(), "Expected contiguous FP32 noise");
+  if (!out.numel()) return true;
+  const c10::DeviceGuard guard(out.device());
+  const int device = out.device().index();
+  int sms, threads;
+  TORCH_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
+              cudaDeviceGetAttribute(&threads, cudaDevAttrMaxThreadsPerMultiProcessor, device) == cudaSuccess,
+              "Could not query Philox launch limits");
+  const int blocks = std::min<int64_t>(sms * (threads / 256), (out.numel() - 1) / 256 + 1);
+  const uint64_t span = ((out.numel() - 1) / (blocks * 1024LL) + 1) * 4;
+  uint64_t seed, offset;
+  {
+    std::lock_guard<std::mutex> lock(generator.mutex());
+    seed = rng->current_seed();
+    offset = rng->get_offset();
+    rng->set_offset(offset + span);
+  }
+  const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(device));
+  PhiloxNormal4<<<blocks, 256, 0, stream>>>(out.mutable_data_ptr<float>(), out.numel(),
+                                           seed, offset, mean, stddev);
+  TORCH_CHECK(cudaGetLastError() == cudaSuccess, "CUDA Philox normal launch failed");
+  return true;
+}
+
+TORCH_LIBRARY_FRAGMENT(torch_fl_rng, m) {
+  m.def("make(int device) -> Generator?", MakeExplicitPhilox);
+  m.def("normal_(Tensor(a!) out, Generator? generator, float mean, float stddev) -> bool",
+        FillExplicitPhilox);
+}
 
 enum class RandomRange { Default, Bounded, Full };
 enum class ScalarDistribution { Cauchy, Geometric, LogNormal };

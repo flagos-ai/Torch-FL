@@ -1235,6 +1235,10 @@ class BuildExtWithCmake(_build_ext):
             "include/flagos.h",
         ]
         patterns = ["lib/*.so*", "lib/*.dylib*", "lib/*.dll", "lib/*.lib"]
+        if FLAGOS_ACCELERATOR == "cuda" and os.environ.get(
+            "FLAGOS_NVIDIA_FA2_PYTORCH_SOURCE"
+        ):
+            patterns.extend(["lib/LICENSE.FA2*", "lib/LICENSE.PYTORCH"])
         if FLAGOS_ACCELERATOR == "cuda" and os.environ.get("FLAGOS_NVIDIA_FA3_SOURCE"):
             patterns.append("lib/flash_attn_3_nv/*")
         if FLAGOS_ACCELERATOR == "metax":

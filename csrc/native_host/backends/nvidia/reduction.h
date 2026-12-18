@@ -17,6 +17,8 @@ enum class Fp32Reduction { Sum, Mean, L2Norm };
 at::Tensor TryAllLast(const at::Tensor& input, int64_t dim, bool keepdim);
 at::Tensor TryMeanLastDim(const at::Tensor& input, bool keepdim);
 at::Tensor TryChannelNorm(const at::Tensor& input, bool keepdim);
+at::Tensor TryIntegralSum(const at::Tensor& input, at::OptionalIntArrayRef dims,
+                          bool keepdim, std::optional<at::ScalarType> dtype);
 at::Tensor TryOrderedReduction(const at::Tensor& input, at::OptionalIntArrayRef dims,
                                bool keepdim, Fp32Reduction op);
 std::tuple<at::Tensor, at::Tensor> MaxDim(const at::Tensor& input, int64_t dim, bool keepdim);

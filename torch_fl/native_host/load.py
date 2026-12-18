@@ -765,7 +765,14 @@ class Hosts:
                         "from flag_gems.utils.pointwise_dynamic import pointwise_dynamic\n",
                     )
             digest = hashlib.sha256(text.encode()).hexdigest()
-            path = pointwise.code_cache_dir() / f"native_host_kernel_{digest}.py"
+            directory = pointwise.code_cache_dir()
+            # Separate torchrun writers. Triton reads the source again while
+            # decorating JIT functions, even after exec_module opens the file.
+            if self.pointwise_build_outputs is None and "RANK" in os.environ:
+                rank = int(os.environ["RANK"])
+                directory = directory / f"rank_{rank}"
+                directory.mkdir(parents=True, exist_ok=True)
+            path = directory / f"native_host_kernel_{digest}.py"
             cache_writer = (
                 self.originals["flag_gems.utils.pointwise_dynamic"]
                 if kunlunxin

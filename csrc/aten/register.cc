@@ -18,6 +18,10 @@
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
 #include "generated/register_native_vendor_nvidia.inc"
 #include "native_host/backends/nvidia/indexing.h"
+#ifdef FLAGOS_NVIDIA_CUDNN_CONV3D
+#include "native_host/backends/nvidia/conv3d.h"
+#endif
+#include "native_host/backends/nvidia/pointwise.h"
 #include "native_host/backends/nvidia/reduction.h"
 #endif
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(USE_DCU)
@@ -346,9 +350,13 @@ at::Tensor& WrapperIndexPut_(
     const at::Tensor& values,
     bool accumulate) {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_NATIVE_HOSTS)
+  return DeviceAdvancedIndexPut(self, indices, values, accumulate);
+#else
   if (!at::native::flagos::CpuFallbackAllowed()) {
     return DeviceAdvancedIndexPut(self, indices, values, accumulate);
   }
+#endif
 #endif
   TORCH_CHECK(at::native::flagos::CpuFallbackAllowed(),
               "native FlagGems hosts do not permit CPU fallback: aten::index_put_");
@@ -740,6 +748,12 @@ at::Tensor SelectDevicePositions(const at::Tensor& self, int64_t dim,
   if (std::find(shape.begin(), shape.end(), 0) != shape.end()) {
     return at::empty(shape, self.options());
   }
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  // Broadcast the validated positions as a zero-stride view, never a dense index.
+  at::DimVector view(self.dim(), 1);
+  view[dim] = positions.numel();
+  return ::flagos::nvidia::Gather(self, dim, positions.reshape(view).expand(shape), false);
+#else
 #if defined(FLAGOS_ACCEL_DCU)
   const auto source = self.is_complex() ? ComplexComponents(self) : self;
 #else
@@ -753,6 +767,7 @@ at::Tensor SelectDevicePositions(const at::Tensor& self, int64_t dim,
   if (self.is_complex()) return at::native::view_as_complex(result.contiguous());
 #endif
   return result;
+#endif
 }
 
 at::Tensor DeviceIndexSelect(const at::Tensor& self, int64_t dim,
@@ -833,6 +848,20 @@ IndexedAxes PrepareDeviceIndices(
           std::move(shape)};
 }
 
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+std::optional<at::Tensor> RowIndices(
+    const at::Tensor& self, const c10::List<std::optional<at::Tensor>>& raw) {
+  if (raw.size() != 1 || self.scalar_type() != at::kBFloat16 || self.dim() != 3 ||
+      !self.is_contiguous() || !self.numel() || self.is_neg()) return {};
+  auto index = raw.get(0);
+  if (!index || !index->defined() || index->device() != self.device() ||
+      index->scalar_type() != at::kLong || index->dim() != 1 ||
+      !index->is_contiguous() || !index->numel() || index->is_neg() ||
+      index->numel() > INT_MAX) return {};
+  return index;
+}
+#endif
+
 at::Tensor& DeviceAdvancedIndexOut(const at::Tensor& self,
                                    const c10::List<std::optional<at::Tensor>>& raw,
                                    at::Tensor& out) {
@@ -840,6 +869,16 @@ at::Tensor& DeviceAdvancedIndexOut(const at::Tensor& self,
               "index(): output must match input device and dtype");
   at::assert_no_internal_overlap(out);
   at::assert_no_overlap(out, self);
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+  if (out.is_contiguous() && !out.is_neg()) {
+    if (auto index = RowIndices(self, raw)) {
+      at::assert_no_overlap(out, *index);
+      at::native::resize_output(out, {index->numel(), self.size(1), self.size(2)});
+      ::flagos::nvidia::GatherRows(self, *index, out);
+      return out;
+    }
+  }
+#endif
   auto plan = PrepareDeviceIndices(self, raw, out);
   at::native::resize_output(out, plan.output_shape);
   if (!plan.positions.defined()) return out.copy_(plan.input);
@@ -849,6 +888,12 @@ at::Tensor& DeviceAdvancedIndexOut(const at::Tensor& self,
 
 at::Tensor ReplaceDevicePositions(const at::Tensor& input, int64_t dim,
                                   const at::Tensor& positions, const at::Tensor& updates) {
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+  at::DimVector view(input.dim(), 1);
+  view[dim] = positions.numel();
+  return ::flagos::nvidia::Scatter(
+      input, dim, positions.reshape(view).expand(updates.sizes()), updates);
+#else
   // Pick the last value for repeated positions using an integer max. The
   // remaining operations only gather or copy the original value bits.
   auto extent = input.size(dim);
@@ -859,6 +904,7 @@ at::Tensor ReplaceDevicePositions(const at::Tensor& input, int64_t dim,
   std::vector<int64_t> broadcast_shape(input.dim(), 1);
   broadcast_shape[dim] = extent;
   return at::where(mapping.ge(0).reshape(broadcast_shape), selected, input);
+#endif
 }
 
 at::Tensor& DeviceIndexCopyOut(const at::Tensor& self, int64_t dim,
@@ -900,6 +946,14 @@ at::Tensor& DeviceAdvancedIndexPut(
               "index_put(): values must be on the input device or a CPU scalar");
   at::assert_no_internal_overlap(self);
   at::assert_no_overlap(self, values);
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+  if (accumulate && values.device() == self.device()) {
+    if (auto index = RowIndices(self, raw)) {
+      at::assert_no_overlap(self, *index);
+      if (::flagos::nvidia::TryAddRows(self, *index, values)) return self;
+    }
+  }
+#endif
   auto plan = PrepareDeviceIndices(self, raw, self);
   auto expanded = values.to(self.device()).expand(plan.output_shape);
   if (!plan.positions.defined()) {
@@ -912,6 +966,13 @@ at::Tensor& DeviceAdvancedIndexPut(
 
   at::Tensor result;
   if (accumulate) {
+#if defined(FLAGOS_NATIVE_HOSTS)
+    result = ::flagos::nvidia::TryAddPositions(plan.flattened, plan.axis, plan.positions, updates);
+    if (result.defined()) {
+      plan.input.copy_(result.reshape(plan.input.sizes()));
+      return self;
+    }
+#endif
     std::vector<int64_t> index_shape(plan.flattened.dim(), 1);
     index_shape[plan.axis] = plan.positions.numel();
     auto scatter_indices = plan.positions.reshape(index_shape).expand(update_shape);
@@ -978,30 +1039,57 @@ std::optional<float> NvidiaScalarReciprocal(const at::Tensor& self,
   return NvidiaScalarReciprocal(self, divisor.item(), op);
 }
 
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+at::Tensor& NativeLogOut(const at::Tensor& self, at::Tensor& out) {
+  TORCH_CHECK(self.device() == out.device() && at::isFloatingType(out.scalar_type()),
+              "log.out requires a floating output on the input device");
+  TORCH_CHECK(!self.is_complex() && self.scalar_type() != at::kDouble,
+              "Native Host log.out does not support complex or double inputs");
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(self, out);
+  auto value = ::flagos::nvidia::TryPointwise(
+      ::flagos::nvidia::PointwiseOp::Log, self.to(at::kFloat).contiguous());
+  TORCH_CHECK(value.defined(), "Unsupported log.out input");
+  at::native::resize_output(out, self.sizes());
+  return out.copy_(value);
+}
+#endif
+
+at::Tensor ScaleByReciprocal(const at::Tensor& self, float reciprocal) {
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+  // Adam's bias correction changes every step. Pass the rounded reciprocal
+  // as a kernel argument instead of specializing on its value.
+  auto result = ::flagos::nvidia::TryPointwise(
+      ::flagos::nvidia::PointwiseOp::Scale, self, reciprocal);
+  if (result.defined()) return result;
+#endif
+  return at::mul(self, at::Scalar(reciprocal));
+}
+
 at::Tensor FlagosNvidiaDivScalar(const at::Tensor& self, const at::Scalar& divisor) {
   if (const auto reciprocal = NvidiaScalarReciprocal(self, divisor, "div.Scalar")) {
-    return at::mul(self, at::Scalar(*reciprocal));
+    return ScaleByReciprocal(self, *reciprocal);
   }
   return at::native::flagos::div_scalar_dispatcher(self, divisor);
 }
 
 at::Tensor FlagosNvidiaDivTensor(const at::Tensor& self, const at::Tensor& divisor) {
   if (const auto reciprocal = NvidiaScalarReciprocal(self, divisor, "div.Tensor")) {
-    return at::mul(self, at::Scalar(*reciprocal));
+    return ScaleByReciprocal(self, *reciprocal);
   }
   return at::native::flagos::div_tensor_dispatcher(self, divisor);
 }
 
 at::Tensor& FlagosNvidiaDivInplaceScalar(at::Tensor& self, const at::Scalar& divisor) {
   if (const auto reciprocal = NvidiaScalarReciprocal(self, divisor, "div_.Scalar")) {
-    return self.copy_(at::mul(self, at::Scalar(*reciprocal)));
+    return self.copy_(ScaleByReciprocal(self, *reciprocal));
   }
   return at::native::flagos::div_inplace_scalar_dispatcher(self, divisor);
 }
 
 at::Tensor& FlagosNvidiaDivInplaceTensor(at::Tensor& self, const at::Tensor& divisor) {
   if (const auto reciprocal = NvidiaScalarReciprocal(self, divisor, "div_.Tensor")) {
-    return self.copy_(at::mul(self, at::Scalar(*reciprocal)));
+    return self.copy_(ScaleByReciprocal(self, *reciprocal));
   }
   return at::native::flagos::div_inplace_tensor_dispatcher(self, divisor);
 }
@@ -1107,6 +1195,14 @@ at::Tensor FlagosNvidiaConvolutionOverrideable(
       input.dim() <= 5 && input.dim() == weight.dim() && input.numel() && weight.numel() &&
       input.layout() == at::kStrided && weight.layout() == at::kStrided &&
       input.device() == weight.device() && dtype == weight.scalar_type()) {
+#ifdef FLAGOS_NVIDIA_CUDNN_CONV3D
+    if (!at::GradMode::is_enabled() && groups.expect_int() == 1) {
+      auto result = ::flagos::nvidia::TryConv3d(input, weight, bias,
+          C10_AS_INTARRAYREF_SLOW(stride), C10_AS_INTARRAYREF_SLOW(padding),
+          C10_AS_INTARRAYREF_SLOW(dilation));
+      if (result.defined()) return result;
+    }
+#endif
     return at::native::flagos::convolution_overrideable_dispatcher(
         input, weight, bias, C10_AS_INTARRAYREF_SLOW(stride),
         C10_AS_INTARRAYREF_SLOW(padding), C10_AS_INTARRAYREF_SLOW(dilation),
@@ -1502,6 +1598,9 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 #if defined(FLAGOS_ACCEL_CUDA)
   m.impl("_upsample_nearest_exact2d.out", DeviceUpsampleNearestExact2dOut);
   m.impl("index_copy.out", DeviceIndexCopyOut);
+#if defined(FLAGOS_NATIVE_HOSTS)
+  m.impl("log.out", NativeLogOut);
+#endif
   m.impl("prod.int_out", DeviceProdDimOut);
 #if defined(FLAGOS_FLAGGEMS_PYTHON) && defined(FLAGOS_NATIVE_HOSTS)
   m.impl("_conj_physical.out", DeviceConjPhysicalOut);

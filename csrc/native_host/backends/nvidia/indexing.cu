@@ -4,6 +4,7 @@
 #include "indexing.h"
 
 #include <ATen/Context.h>
+#include <ATen/Dispatch.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/WrapDimUtils.h>
 #include <ATen/native/Resize.h>
@@ -16,6 +17,8 @@
 #include <cuda_runtime.h>
 #include <flagos.h>
 #include <thrust/gather.h>
+#include <thrust/copy.h>
+#include <thrust/sort.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
 #include <thrust/scatter.h>
@@ -25,6 +28,7 @@
 #include <torch/library.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 
@@ -152,10 +156,11 @@ constexpr int kEmbeddingPartSize = 10;
 
 template <typename Index>
 __global__ void PrepareEmbeddingSort(const Index* indices, int* keys, int* positions,
-                                     int count, int num_weights) {
+                                     int count, int num_weights, bool wrap_negative) {
   const int position = blockIdx.x * blockDim.x + threadIdx.x;
   if (position >= count) return;
-  const auto token = indices[position];
+  auto token = indices[position];
+  if (wrap_negative && token < 0) token += num_weights;
   CUDA_KERNEL_ASSERT(token >= 0 && token < num_weights);
   keys[position] = static_cast<int>(token);
   positions[position] = position;
@@ -224,7 +229,8 @@ __global__ void FinishEmbedding(const T* gradient, const int* tokens, const int*
   output[int64_t(token) * width + feature] = result;
 }
 
-SortedOffsets SortEmbeddingIndices(const at::Tensor& indices, int num_weights, cudaStream_t stream) {
+SortedOffsets SortEmbeddingIndices(const at::Tensor& indices, int num_weights, cudaStream_t stream,
+                                   bool wrap_negative = false) {
   const int count = indices.numel();
   const auto options = indices.options().dtype(at::kInt);
   auto keys = at::empty({count}, options);
@@ -234,7 +240,7 @@ SortedOffsets SortEmbeddingIndices(const at::Tensor& indices, int num_weights, c
   const int blocks = (count - 1) / threads + 1;
   const auto prepare = [&](const auto* data) {
     PrepareEmbeddingSort<<<blocks, threads, 0, stream>>>(
-        data, keys.mutable_data_ptr<int>(), positions.mutable_data_ptr<int>(), count, num_weights);
+        data, keys.mutable_data_ptr<int>(), positions.mutable_data_ptr<int>(), count, num_weights, wrap_negative);
   };
   if (indices.scalar_type() == at::kLong) prepare(indices.const_data_ptr<int64_t>());
   else prepare(indices.const_data_ptr<int>());
@@ -330,6 +336,42 @@ void ScatterChecked(at::Tensor& input, int64_t axis, const at::Tensor& index,
   });
 }
 
+// Stable sort preserves the order in which CUDA index_put_ rounds each
+// duplicate contribution to BF16. Only the first block in a run writes.
+template <typename T>
+__global__ void AccumulateRows(const int* sorted, const int* positions, int count,
+                               const T* values, T* output,
+                               int64_t rows, int64_t width) {
+  const int i = blockIdx.x;
+  const int row = sorted[i];
+  if (row < 0 || row >= rows || (i && sorted[i - 1] == row)) return;
+  for (int64_t j = threadIdx.x; j < width; j += blockDim.x) {
+    auto value = output[row * width + j];
+    for (int k = i; k < count && sorted[k] == row; ++k) {
+      const auto delta = values[positions[k] * width + j];
+      if constexpr (std::is_integral_v<T> && std::is_signed_v<T>) {
+        using U = std::make_unsigned_t<T>;
+        value = static_cast<T>(static_cast<U>(value) + static_cast<U>(delta));
+      } else {
+        value += delta;
+      }
+    }
+    output[row * width + j] = value;
+  }
+}
+
+__global__ void IndexedRows(const int64_t* indices, const at::BFloat16* input,
+                            at::BFloat16* output, int64_t rows, int64_t width) {
+  const int64_t i = blockIdx.x;
+  auto row = indices[i];
+  if (row < 0) row += rows;
+  CUDA_KERNEL_ASSERT(row >= 0 && row < rows);
+  if (row < 0 || row >= rows) return;
+  for (int64_t j = threadIdx.x; j < width; j += blockDim.x) {
+    output[i * width + j] = input[row * width + j];
+  }
+}
+
 }  // namespace
 
 at::Tensor TryOrderedEmbeddingBackward(const at::Tensor& gradient, const at::Tensor& indices,
@@ -383,6 +425,154 @@ at::Tensor TryOrderedEmbeddingBackward(const at::Tensor& gradient, const at::Ten
   return output;
 }
 
+namespace {
+template <typename T>
+struct IsNonzero {
+  __host__ __device__ bool operator()(T x) const { return static_cast<double>(x) != 0.0; }
+};
+
+__global__ void Unravel(const int64_t* positions, int64_t* output, int64_t count,
+                        IndexLayout layout) {
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+       i += int64_t(gridDim.x) * blockDim.x) {
+    auto value = positions[i];
+    for (int d = layout.rank - 1; d >= 0; --d) {
+      output[int64_t(d) * count + i] = value % layout.shape[d];
+      value /= layout.shape[d];
+    }
+  }
+}
+
+__global__ void Contains(const int64_t* input, int64_t count, const int64_t* tests,
+                         int64_t size, bool invert, bool* output) {
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+       i += int64_t(gridDim.x) * blockDim.x) {
+    int64_t lo = 0, hi = size;
+    while (lo < hi) {
+      const auto mid = lo + (hi - lo) / 2;
+      if (tests[mid] < input[i]) lo = mid + 1;
+      else hi = mid;
+    }
+    output[i] = invert != (lo < size && tests[lo] == input[i]);
+  }
+}
+}  // namespace
+
+at::Tensor TryNonzero(const at::Tensor& input) {
+  if (!input.is_privateuseone() || input.layout() != at::kStrided ||
+      input.dim() > kMaxRank || input.is_complex() || input.is_quantized() ||
+      !(at::isIntegralType(input.scalar_type(), true) || input.scalar_type() == at::kFloat ||
+        input.scalar_type() == at::kDouble || input.scalar_type() == at::kHalf ||
+        input.scalar_type() == at::kBFloat16)) return {};
+  const c10::DeviceGuard guard(input.device());
+  auto options = input.options().dtype(at::kLong);
+  if (!input.numel()) return at::empty({0, input.dim()}, options);
+  auto data = input.contiguous();
+  auto indices = at::empty({input.numel()}, options);
+  auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+  auto first = thrust::make_counting_iterator(int64_t{0});
+  auto* positions = indices.mutable_data_ptr<int64_t>();
+  // Stable device compaction. Only the output extent is needed by the host.
+  int64_t count = 0;
+  AT_DISPATCH_ALL_TYPES_AND3(at::kBool, at::kHalf, at::kBFloat16, data.scalar_type(),
+      "native_nonzero", [&] {
+        count = thrust::copy_if(thrust::cuda::par.on(stream), first, first + input.numel(),
+                                data.const_data_ptr<scalar_t>(), positions,
+                                IsNonzero<scalar_t>{}) - positions;
+      });
+  auto result = at::empty({input.dim(), count}, options);
+  if (count && input.dim()) {
+    IndexLayout layout{};
+    layout.rank = input.dim();
+    std::copy(input.sizes().begin(), input.sizes().end(), layout.shape);
+    Unravel<<<std::min<int64_t>(65535, (count + 255) / 256), 256, 0, stream>>>(
+        positions, result.mutable_data_ptr<int64_t>(), count, layout);
+    CheckCuda(cudaGetLastError(), "nonzero coordinates");
+  }
+  return result.transpose(0, 1);
+}
+
+at::Tensor TryIsinScalar(const at::Tensor& elements, const at::Scalar& test, bool invert) {
+  if (!test.isIntegral(false) || !at::isIntegralType(elements.scalar_type(), false)) return {};
+  return TryIsin(elements, at::full({}, test, elements.options().dtype(at::kLong)), invert);
+}
+
+at::Tensor TryScalarIsin(const at::Scalar& element, const at::Tensor& tests, bool invert) {
+  if (!element.isIntegral(false) || !at::isIntegralType(tests.scalar_type(), false)) return {};
+  return TryIsin(at::full({}, element, tests.options().dtype(at::kLong)), tests, invert);
+}
+
+at::Tensor TryIsin(const at::Tensor& elements, const at::Tensor& tests, bool invert) {
+  if (!elements.is_privateuseone() || elements.device() != tests.device() ||
+      elements.layout() != at::kStrided || tests.layout() != at::kStrided ||
+      !at::isIntegralType(elements.scalar_type(), false) ||
+      !at::isIntegralType(tests.scalar_type(), false)) return {};
+  const c10::DeviceGuard guard(elements.device());
+  auto result = at::empty(elements.sizes(), elements.options().dtype(at::kBool));
+  if (!elements.numel()) return result;
+  auto data = elements.to(at::kLong).contiguous();
+  auto sorted = tests.to(at::kLong).clone(at::MemoryFormat::Contiguous);
+  auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(elements.device().index()));
+  auto* keys = sorted.mutable_data_ptr<int64_t>();
+  if (tests.numel() > 1)
+    thrust::sort(thrust::cuda::par_nosync.on(stream), keys, keys + tests.numel());
+  Contains<<<std::min<int64_t>(65535, (elements.numel() + 255) / 256), 256, 0, stream>>>(
+      data.const_data_ptr<int64_t>(), elements.numel(), keys, tests.numel(), invert,
+      result.mutable_data_ptr<bool>());
+  CheckCuda(cudaGetLastError(), "isin");
+  return result;
+}
+
+void GatherRows(const at::Tensor& input, const at::Tensor& index, at::Tensor& out) {
+  const c10::DeviceGuard guard(input.device());
+  auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+  IndexedRows<<<index.numel(), 256, 0, stream>>>(index.const_data_ptr<int64_t>(),
+      input.const_data_ptr<at::BFloat16>(), out.mutable_data_ptr<at::BFloat16>(),
+      input.size(0), input.numel() / input.size(0));
+  CheckCuda(cudaGetLastError(), "gather indexed rows");
+}
+
+at::Tensor TryAddPositions(const at::Tensor& input, int64_t dim, const at::Tensor& index,
+                           const at::Tensor& values) {
+  // Transpose the updated axis to the front so equal keys can be processed
+  // in their original order without atomics, including for broadcast updates.
+  const auto rows = input.size(dim);
+  const auto count = index.numel();
+  if (!rows || !count || rows > INT_MAX || count > INT_MAX || input.is_complex() ||
+      input.is_quantized() || !values.numel()) return {};
+  const c10::DeviceGuard guard(input.device());
+  auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+  auto output = input.transpose(0, dim).clone(at::MemoryFormat::Contiguous);
+  auto source = values.transpose(0, dim).contiguous();
+  auto order = SortEmbeddingIndices(index.contiguous(), rows, stream);
+  AT_DISPATCH_ALL_TYPES_AND3(at::kBool, at::kHalf, at::kBFloat16, input.scalar_type(),
+      "native_index_put_add", [&] {
+        AccumulateRows<<<count, 256, 0, stream>>>(
+            order.offsets.const_data_ptr<int>(), order.positions.const_data_ptr<int>(), count,
+            source.const_data_ptr<scalar_t>(), output.mutable_data_ptr<scalar_t>(),
+            rows, output.numel() / rows);
+      });
+  CheckCuda(cudaGetLastError(), "accumulate indexed positions");
+  return output.transpose(0, dim);
+}
+
+bool TryAddRows(at::Tensor& output, const at::Tensor& indices, const at::Tensor& values) {
+  const auto rows = output.size(0);
+  const auto count = indices.numel();
+  if (rows > INT_MAX || output.numel() / rows <= 32 || !values.is_contiguous() ||
+      values.is_neg() || values.dim() != 3 || values.size(0) != count ||
+      values.size(1) != output.size(1) || values.size(2) != output.size(2)) return false;
+  const c10::DeviceGuard guard(output.device());
+  auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(output.device().index()));
+  auto order = SortEmbeddingIndices(indices, rows, stream, /*wrap_negative=*/true);
+  AccumulateRows<<<count, 256, 0, stream>>>(
+      order.offsets.const_data_ptr<int>(), order.positions.const_data_ptr<int>(), count,
+      values.const_data_ptr<at::BFloat16>(), output.mutable_data_ptr<at::BFloat16>(),
+      rows, output.numel() / rows);
+  CheckCuda(cudaGetLastError(), "accumulate indexed rows");
+  return true;
+}
+
 at::Tensor Gather(const at::Tensor& input, int64_t dim, const at::Tensor& index,
                   bool /*sparse_grad*/) {
   CheckTensor(input, input.device(), "gather");
@@ -433,6 +623,28 @@ at::Tensor& ScatterInplace(at::Tensor& input, int64_t dim, const at::Tensor& ind
 
 namespace {
 
+struct AssertMessage {
+  char text[256]{};
+};
+
+__global__ void CheckCondition(const bool* condition, AssertMessage message) {
+  CUDA_KERNEL_ASSERT_MSG(*condition, message.text);
+}
+
+void AssertAsyncMessage(const at::Tensor& input, c10::string_view message) {
+  TORCH_CHECK(input.numel() == 1, "Boolean value of Tensor with ",
+              input.numel(), " elements is ambiguous");
+  TORCH_CHECK(input.layout() == at::kStrided, "_assert_async requires a strided tensor");
+  AssertMessage buffer;
+  TORCH_CHECK(message.size() < sizeof(buffer.text), "_assert_async message is too long");
+  if (!message.empty()) std::memcpy(buffer.text, message.data(), message.size());
+  const c10::DeviceGuard guard(input.device());
+  const auto condition = input.to(at::kBool);
+  auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+  CheckCondition<<<1, 1, 0, stream>>>(condition.const_data_ptr<bool>(), buffer);
+  CheckCuda(cudaGetLastError(), "async assertion");
+}
+
 at::Tensor ScatterValue(const at::Tensor& input, int64_t dim, const at::Tensor& index,
                         const at::Scalar& value) {
   const auto source = at::full({}, value, input.options()).expand(index.sizes());
@@ -458,6 +670,7 @@ at::Tensor& ScatterValueOut(const at::Tensor& input, int64_t dim, const at::Tens
 }  // namespace
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+  m.impl("_assert_async.msg", AssertAsyncMessage);
   m.impl("scatter.value", ScatterValue);
   m.impl("scatter.value_out", ScatterValueOut);
 }

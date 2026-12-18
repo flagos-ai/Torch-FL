@@ -145,6 +145,7 @@ static bool GemsCopyType(at::ScalarType type) {
 
 static bool CanCopyTypesOnDevice(at::ScalarType src, at::ScalarType dst) {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (src == at::kChar && dst == at::kInt) return true;
   if (dst == at::kDouble) {
     // Mixed-dtype extrema need to promote device operands to the ATen result dtype.
     return GemsCopyType(src);
@@ -200,6 +201,13 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
       MayOverlapForGemsCopy(src, dst)) return false;
   const auto src_type = src.scalar_type();
   const auto dst_type = dst.scalar_type();
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (src_type == at::kBool && dst_type == at::kChar) {
+    // A true Bool can contain any nonzero byte. Normalize before writing
+    // the 0/1 block mask through the destination's unsigned byte view.
+    return TryGemsDeviceCopy(src.view(at::kByte).ne(0), dst.view(at::kByte));
+  }
+#endif
   if (src.is_complex() || dst.is_complex()) {
 #if defined(FLAGOS_NATIVE_HOSTS) && (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU))
     if (src_type == dst_type) {

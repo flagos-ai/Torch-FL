@@ -66,6 +66,11 @@
 #include "native_host/backends/nvidia/cudnn_attention.h"
 #endif
 
+#ifdef FLAGOS_HAVE_NVIDIA_FA2
+#include <ATen/Context.h>
+#include "native_host/backends/nvidia/fa2.h"
+#endif
+
 // Cambricon and Iluvatar are in the compiled set despite being FlagGems-primary:
 // each has a fused attention of its own (cnnlFlashAttentionForward_v2 on
 // Cambricon, libixattnbkd on Iluvatar), and without an override on this
@@ -465,6 +470,40 @@ at::Tensor WrapperScaledDotProductAttention(
         query, key, value, resolved_scale, is_causal);
   }
 #endif
+  using at::native::flagos::Backend;
+  [[maybe_unused]] static const auto backend =
+      at::native::flagos::HasBackendForOp(kSdpaOp)
+      ? at::native::flagos::GetBackendForOp(kSdpaOp)
+      : Backend::kNone;
+#ifdef FLAGOS_HAVE_NVIDIA_FA2
+  // BF16 FA2 supports the backward itself, so this route sits ahead of the
+  // training fall-through to the composite. Only the dense 4-D layout the
+  // kernel was built for is admitted; every other call keeps its old route.
+  if (backend == Backend::kNvidia &&
+      at::globalContext().userEnabledFlashSDP() && !attn_mask &&
+      dropout_p == 0.0 && !enable_gqa && query.dim() == 4 &&
+      key.dim() == 4 && value.dim() == 4 && !query.is_nested() &&
+      !key.is_nested() && !value.is_nested() && query.numel() && key.numel() &&
+      query.device() == key.device() && query.device() == value.device() &&
+      query.scalar_type() == at::kBFloat16 &&
+      key.scalar_type() == at::kBFloat16 &&
+      value.scalar_type() == at::kBFloat16 &&
+      query.size(0) == key.size(0) && query.size(0) == value.size(0) &&
+      query.size(1) == key.size(1) && query.size(1) == value.size(1) &&
+      key.sizes() == value.sizes() && query.size(2) > 0 &&
+      key.size(2) > 0 && query.size(3) == key.size(3) &&
+      query.size(3) == value.size(3) &&
+      (query.size(3) == 64 || query.size(3) == 128) &&
+      query.stride(3) == 1 && key.stride(3) == 1 && value.stride(3) == 1 &&
+      !(is_causal && query.size(2) != key.size(2))) {
+    auto output = at::native::flagos::nvidia::FlashAttention(
+        query, key, value, is_causal, scale);
+    if (output.defined()) {
+      LogAttentionDispatch("nvidia (FA2)");
+      return output;
+    }
+  }
+#endif
   // Training calls the composite body directly so backward records the
   // autograd-aware PrivateUse1 leaf operations on the original tensors.
   if (at::GradMode::is_enabled() &&
@@ -472,11 +511,6 @@ at::Tensor WrapperScaledDotProductAttention(
     return at::native::scaled_dot_product_attention(
         query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa);
   }
-  using at::native::flagos::Backend;
-  [[maybe_unused]] static const auto backend =
-      at::native::flagos::HasBackendForOp(kSdpaOp)
-      ? at::native::flagos::GetBackendForOp(kSdpaOp)
-      : Backend::kNone;
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (backend == Backend::kNvidia && !attn_mask && dropout_p == 0) {
 #if defined(FLAGOS_HAVE_NVIDIA_CUDNN)

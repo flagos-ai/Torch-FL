@@ -10,7 +10,7 @@ namespace c10 { class Scalar; }
 
 namespace flagos::nvidia {
 
-enum class PointwiseOp { PowScalar, Reciprocal, Rsqrt, Silu, Sqrt };
+enum class PointwiseOp { PowScalar, Reciprocal, Rsqrt, Silu, Sqrt, Scale, Log };
 
 at::Tensor TryPointwise(PointwiseOp op, const at::Tensor& input,
                        float scalar = 0);

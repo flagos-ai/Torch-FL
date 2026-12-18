@@ -280,3 +280,92 @@ def test_nearest_exact_uses_device_indices(layout):
         torch.ops.flagos.strict_host_routes(not was_allowed)
     expected = F.interpolate(host, scale_factor=(2.0, 1.5), mode="nearest-exact")
     torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+def test_packed_rows_and_single_gradient_buffer():
+    host = torch.arange(17 * 3 * 17).reshape(17, 3, 17).bfloat16()
+    rows = torch.tensor([-1, 0, 16, -17, 5, 0])
+    updates = torch.randn(
+        6, 3, 17, generator=torch.Generator().manual_seed(314)
+    ).bfloat16()
+    expected = torch.zeros_like(host)
+    for row, delta in zip(rows, updates):
+        expected[row] += delta
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        device = torch.device("flagos", 0)
+        with torch.Stream(device=device):
+            src = host.to(device).requires_grad_()
+            selected = src[rows.to(device)]
+            selected.backward(updates.to(device))
+            assert torch.equal(selected.detach().cpu(), host[rows])
+            assert torch.equal(src.grad.cpu(), expected)
+            out = torch.empty_like(src.grad)
+            assert torch.cat([src.grad], dim=-1, out=out) is out
+            assert torch.equal(out.cpu(), expected)
+            with pytest.raises(RuntimeError, match="overlap"):
+                torch.cat([out], out=out)
+            with pytest.raises(IndexError):
+                torch.cat([src.grad], dim=3, out=out)
+            for divisor in (0.123, 0.9, 1.01, -1.23):
+                result = out.float() / divisor
+                assert torch.equal(result.cpu(), expected.float() * (1.0 / divisor))
+    finally:
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+@pytest.mark.parametrize("spatial", [(9, 13), (5, 9, 13)])
+@torch.no_grad()
+def test_bf16_vae_convolution(spatial):
+    conv = F.conv2d if len(spatial) == 2 else F.conv3d
+    x = torch.ones(1, 16, *spatial, dtype=torch.bfloat16)
+    weight = torch.ones(16, 16, *([3] * len(spatial)), dtype=x.dtype)
+    bias = torch.arange(16).to(x.dtype)
+    expected = conv(x.float(), weight.float(), bias.float(), stride=2, padding=1)
+    device = torch.device("flagos", 0)
+    with torch.Stream(device=device):
+        actual = conv(
+            x.to(device), weight.to(device), bias.to(device), stride=2, padding=1
+        )
+        assert torch.equal(actual.cpu(), expected.bfloat16())
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+def test_async_assert_on_side_stream():
+    device = torch.device("flagos", 0)
+    with torch.Stream(device=device) as stream:
+        mask = torch.ones(8, dtype=torch.bool, device=device)
+        torch._assert_async(mask.all(), "conditioning mask")
+        with pytest.raises(RuntimeError, match="ambiguous"):
+            torch._assert_async(mask, "invalid shape")
+        stream.synchronize()
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+def test_block_mask_cast_and_log_out():
+    device = torch.device("flagos", 0)
+    x = torch.tensor([0, 1, 2, 127, 128, 255], dtype=torch.uint8).to(device)
+    assert x.view(torch.bool).to(torch.int8).cpu().tolist() == [0, 1, 1, 1, 1, 1]
+    assert x.view(torch.int8).int().cpu().tolist() == [0, 1, 2, 127, -128, -1]
+    values = torch.tensor([0.0, 0.5, 1.0, 2.0])
+    actual = values.to(device)
+    torch.log(actual, out=actual)
+    torch.testing.assert_close(actual.cpu(), values.log())
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+def test_explicit_philox_normal_replay():
+    gen = torch.ops.torch_fl_rng.make(0)
+    gen.manual_seed(32768)
+    first = torch.randn(48, 1, 30, 53, device="flagos:0", generator=gen)
+    state = gen.get_state()
+    assert gen.get_offset() == 4
+    second = torch.randn_like(first, generator=gen)
+    assert not torch.equal(first.cpu(), second.cpu())
+    gen.set_state(state)
+    assert torch.equal(torch.randn_like(first, generator=gen).cpu(), second.cpu())
+    gen.manual_seed(32768)
+    assert torch.equal(torch.randn_like(first, generator=gen).cpu(), first.cpu())
