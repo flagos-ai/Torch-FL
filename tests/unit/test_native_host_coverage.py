@@ -7,14 +7,13 @@ import hashlib
 import importlib.util
 import inspect
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-SOURCE = (
-    Path(__file__).resolve().parents[2] / "torch_fl/native_host/compiler/coverage.py"
-)
+from native_host_test_utils import torch_fl_source
+
+SOURCE = torch_fl_source("native_host/compiler/coverage.py")
 SPEC = importlib.util.spec_from_file_location("native_host_coverage", SOURCE)
 coverage = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(coverage)

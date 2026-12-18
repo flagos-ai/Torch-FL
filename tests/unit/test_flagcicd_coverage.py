@@ -1202,6 +1202,16 @@ def test_workflow_merger_and_uploader_use_same_container_relative_report(
         (ROOT / ".github/workflows/integration-tests.yml").read_text()
     )["jobs"]["integration-tests"]
     steps = {s.get("id", s.get("name")): s for s in job["steps"]}
+    ascend_probe = steps["ascend-wheel-unit-probe"]
+    assert ascend_probe["env"]["FLAGCICD_WHEEL_UNIT_PROBE"] == "1"
+    assert ascend_probe["env"]["REPORT_PLATFORM"] == "${{ inputs.platform }}"
+    assert "codegen_coverage_artifact" not in ascend_probe["if"]
+    probe_commands = shlex.split(ascend_probe["run"])
+    assert "tests/unit/test_process_group_collectives.py" not in probe_commands
+    assert (
+        "tests/unit/test_process_group_collectives.py::test_staged_gloo_preserves_cpu_tensor_collectives"
+        in probe_commands
+    )
     download = steps["Download Codegen line coverage"]
     # Coverage still runs if retaining the pytest reports fails.
     assert download["if"] == (
@@ -1248,6 +1258,13 @@ def test_workflow_merger_and_uploader_use_same_container_relative_report(
         "SOURCE_REF": "b" * 40,
     }
     merge_environment.pop("CODEGEN_COVERAGE_ARTIFACT", None)
+    merge_step = steps["merge-coverage"]
+    assert merge_step["env"]["WHEEL_UNIT_PROBE_OUTCOME"] == (
+        "${{ steps.ascend-wheel-unit-probe.outcome }}"
+    )
+    assert merge_step["env"]["EXTENDED_WHEEL_UNIT_PROBE_OUTCOME"] == (
+        "${{ steps.nvidia-extended-wheel-unit-probe.outcome }}"
+    )
     result = subprocess.run(
         ["bash", "-e", "-c", steps["merge-coverage"]["run"]],
         cwd=ROOT,

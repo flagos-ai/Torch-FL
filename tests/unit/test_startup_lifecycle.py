@@ -15,8 +15,10 @@
 """Exercise the startup contract without importing the native extension."""
 
 import ast
+import importlib.util
+import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -206,3 +208,67 @@ def test_profile_selection_is_part_of_the_first_phase():
         and node.args[0].value == "FLAGOS_STARTUP_PROFILE"
         for node in ast.walk(conf)
     )
+
+
+def test_nvidia_preload_orders_cpu_and_device_libraries_before_torch(
+    monkeypatch, tmp_path
+):
+    root = SOURCE.parent
+    package = ModuleType("torch_fl")
+    package.__path__ = [str(root)]
+    package._env = SimpleNamespace(flag=lambda name: False)
+    package._platform = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "torch_fl", package)
+    spec = importlib.util.spec_from_file_location(
+        "_test_cuda_asset_loader", root / "accelerator" / "_loader.py"
+    )
+    loader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loader)
+
+    wheel = tmp_path / "wheel"
+    wheel_libs = wheel / "lib"
+    torch_root = tmp_path / "torch"
+    nvidia = tmp_path / "nvidia"
+    cudart = nvidia / "cuda_runtime/lib/libcudart.so.12"
+    cudnn = nvidia / "cudnn/lib/libcudnn.so.9"
+    for path in (
+        cudart,
+        cudnn,
+        wheel_libs / "libc10_cuda.so",
+        wheel_libs / "libtorch_cuda.so",
+        wheel_libs / "libtorch_cuda_linalg.so",
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    specs = {"torch": torch_root, "nvidia": nvidia}
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: SimpleNamespace(submodule_search_locations=[str(specs[name])]),
+    )
+    monkeypatch.setattr(loader, "_PACKAGE_DIR", str(wheel))
+    loaded = []
+
+    def dlopen(path, *, mode):
+        assert mode == loader.ctypes.RTLD_GLOBAL
+        loaded.append(Path(path))
+        if Path(path) == cudnn:
+            raise OSError("optional runtime is unavailable")
+
+    monkeypatch.setattr(loader.ctypes, "CDLL", dlopen)
+
+    loader._preload_cuda_assets()
+
+    assert loaded == [
+        cudart,
+        cudnn,
+        torch_root / "lib/libc10.so",
+        torch_root / "lib/libtorch_cpu.so",
+        wheel_libs / "libc10_cuda.so",
+        wheel_libs / "libtorch_cuda.so",
+        wheel_libs / "libtorch_cuda_linalg.so",
+    ]
+    loaded.clear()
+    package._env.flag = lambda name: name == "FLAGOS_DISABLE_CUDA_ASSETS"
+    loader._preload_cuda_assets()
+    assert loaded == []

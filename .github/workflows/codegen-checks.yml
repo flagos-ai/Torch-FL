@@ -106,6 +106,42 @@ jobs:
             tests/unit/test_pointwise_type_promotion.py
             tests/unit/test_native_source_variants.py
           )
+          if [[ -f tests/unit/run_cpu_runtime_tests.py ]]; then
+            tests+=(
+              tests/unit/test_native_host_backend.py
+              tests/unit/test_native_host_bundle.py
+              tests/unit/test_cuda_shim_runtime.py
+              tests/unit/test_dataparallel_patch.py
+              tests/unit/test_env_registry.py
+              tests/unit/test_platform_detect.py
+              tests/unit/test_startup_lifecycle.py
+              tests/unit/test_native_host_build_manifest.py
+              tests/unit/test_native_host_runtime.py
+              tests/unit/test_host_compiler_metadata.py
+              tests/unit/test_nvidia_cudnn.py
+              tests/unit/test_cuda_alias_current_device.py
+              tests/unit/test_device_capability_signal.py
+              tests/unit/test_nvidia_cuda_alias_mode.py
+              tests/unit/test_flagos_utils_device_index.py
+              tests/unit/test_flaggems_reduction_schedule.py
+              tests/unit/test_nvidia_stream_routing.py
+              tests/unit/test_host_program_admission.py
+              tests/unit/test_native_host_audit.py
+              tests/unit/test_native_host_continuations.py
+              tests/unit/test_native_host_coverage.py
+              tests/unit/test_native_host_dtype_specialization.py
+              tests/unit/test_native_host_entries.py
+              tests/unit/test_native_host_source.py
+              tests/unit/test_native_scalar_bindings.py
+              tests/unit/test_fast_launch.py
+              tests/unit/test_native_device_artifacts.py
+              tests/unit/test_nccl_ext_build.py
+              tests/unit/test_dcu_runtime_check.py
+              tests/unit/test_enflame_tops_jit.py
+              tests/unit/test_kunlunxin_libcudart_preload.py
+              tests/unit/test_kunlunxin_triton_stream.py
+            )
+          fi
           if [[ "$COLLECT_COVERAGE" == true ]]; then
             python3 -m coverage run --rcfile=/dev/null --include "$PWD/torch_fl/*" -m pytest "${tests[@]}" -q --tb=short
           else
@@ -134,6 +170,26 @@ jobs:
             python3 -m coverage run --append --rcfile=/dev/null --include "$PWD/torch_fl/*" -m pytest "${tests[@]}" -q --tb=short
           else
             python3 -m pytest "${tests[@]}" -q --tb=short
+          fi
+
+      - name: Verify Python runtime contracts on CPU
+        if: hashFiles('tests/unit/run_cpu_runtime_tests.py') != ''
+        env:
+          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+          COLLECT_COVERAGE: ${{ steps.codegen-coverage-tools.outcome == 'success' }}
+          COVERAGE_FILE: ${{ runner.temp }}/torch-fl-codegen.coverage
+        run: |
+          tests=(
+            tests/unit/test_tileops_runtime.py
+            tests/unit/test_gloo_redirect.py
+            tests/unit/test_vendor_routing.py
+            tests/unit/test_nccl_extension_fallback.py
+            tests/unit/test_ascend_double_collectives.py
+          )
+          if [[ "$COLLECT_COVERAGE" == true ]]; then
+            python3 -m coverage run --append --rcfile=/dev/null --include "$PWD/torch_fl/*" tests/unit/run_cpu_runtime_tests.py "${tests[@]}" -q --tb=short
+          else
+            python3 tests/unit/run_cpu_runtime_tests.py "${tests[@]}" -q --tb=short
           fi
 
       - name: Package Codegen line coverage

@@ -211,6 +211,19 @@ def test_a_real_failure_still_fails_the_run(monkeypatch, tmp_path):
             "python -m coverage run --rcfile=/dev/null -m pytest tests/unit/test_cpu.py -k smoke",
             False,
         ),
+        (
+            "python3 tests/unit/run_cpu_runtime_tests.py tests/unit/test_cpu.py -q",
+            True,
+        ),
+        (
+            'python3 -m coverage run --append --rcfile=/dev/null --include "$PWD/torch_fl/*" '
+            "tests/unit/run_cpu_runtime_tests.py tests/unit/test_cpu.py -q",
+            True,
+        ),
+        (
+            "python3 tests/unit/run_cpu_runtime_tests.py tests/unit/test_cpu.py -k smoke",
+            False,
+        ),
         ("python3 -m pytest tests/unit/test_cpu.py -k smoke", False),
         ("python -m pytest tests/unit/test_cpu.py::test_one", False),
         ("python -m pytest tests/unit/test_cpu.py --deselect x", False),
@@ -239,6 +252,8 @@ def test_array_based_pytest_command_has_a_shared_cpu_owner(tmp_path):
     command = """set -euo pipefail
 tests=(
   tests/unit/test_cpu.py
+)
+tests+=(
   tests/unit/test_runtime.py
 )
 python -m pytest "${tests[@]}" -v --tb=short -p no:cacheprovider
@@ -374,6 +389,17 @@ def test_cpu_ownership_keeps_hardware_variants_explicit():
     assert (
         root / "tests/unit/test_conf_registration_consistency.py"
     ).resolve() in owned
+    for filename in (
+        "test_native_host_constants.py",
+        "test_native_vendor_cohort.py",
+        "test_host_program_admission.py",
+        "test_tileops_runtime.py",
+        "test_gloo_redirect.py",
+        "test_vendor_routing.py",
+        "test_nccl_extension_fallback.py",
+        "test_ascend_double_collectives.py",
+    ):
+        assert (root / "tests/unit" / filename).resolve() in owned
     manifest = yaml.safe_load((root / ".github/integration-manifest.yml").read_text())
     command = next(
         s["command"] for s in manifest["steps"] if s["id"] == "unit_tests_per_file"

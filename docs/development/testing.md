@@ -462,9 +462,13 @@ verified default Native Host wheel when that wheel is installed. Reports add
 missing executable lines from separate inputs when the relative path and
 source SHA-256 match. Each executable line counts once.
 Coverage.py exports the updated per-file and total summaries.
-Coverage wraps existing CPU checks and hardware test groups. It preserves the
-test selection for each profile. A caller can also collect selected unit
-probes in the wheel-only workspace and pass their results to the merger.
+Ascend and NVIDIA run selected tests in the wheel-only workspace, including
+collectives, quantization and vendor LibTorch overlays. Their reports are
+stored under `unit-probe/` and `extended-unit-probe/`, respectively.
+Codegen runs source-based tests for Native Host compilation, admission, scalar
+bindings, Fast Launch, device artifacts, NCCL extension configuration and
+vendor runtime adapters. A separate CPU process exercises TileOPs and
+collective fallback contracts.
 
 The Codegen job measures its Native Host semantics and vendor precision
 contract tests as they run on CPU PyTorch. In main CI and FlagCICD L2 runs, all
@@ -477,8 +481,8 @@ The coverage artifact retains the primary wheel's scoped report as
 `coverage-ordinary-wheel.json` and records line gains by input in
 `<platform>-experiment.json`.
 The `coverage_inputs` field in `metadata.json` lists the verified inputs used.
-When a workflow schedules wheel probes, it passes their step outcomes to the
-merger. An attempted probe is a required input, and a skipped probe is omitted.
+The workflow passes each wheel probe's step outcome to the merger. An attempted
+probe is a required input, and a skipped probe is omitted from the report.
 An unsuccessful probe or a missing probe report makes coverage incomplete.
 Planned runs require both CPU reports and the separate Native Host report
 when that installation is used. Each input must contain matching execution

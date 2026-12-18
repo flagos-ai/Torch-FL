@@ -792,6 +792,55 @@ jobs:
           compression-level: 0
           retention-days: 14
 
+      - name: Measure extended NVIDIA wheel unit tests
+        id: nvidia-extended-wheel-unit-probe
+        if: >-
+          inputs.platform == 'nvidia' && hashFiles('tests/unit/run_cpu_runtime_tests.py') != '' &&
+          steps.coverage-setup.outcome == 'success' && steps.integration-tests.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          REPORT_PLATFORM: ${{ inputs.platform }}
+          FLAGCICD_NVIDIA_UNIT_PROBE: extended
+          FLAGCICD_TEST_GROUP: NVIDIA extended installed-wheel unit probe
+          TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+        run: >-
+          cd "$INTEGRATION_WORKDIR" &&
+          PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts/pytest_reporting${PYTHONPATH:+:$PYTHONPATH}"
+          PYTEST_PLUGINS=flagcicd_coverage
+          python -m pytest -q --tb=short -p no:cacheprovider
+          tests/unit/test_apex_compat.py
+          tests/unit/test_flaggems_vector_norm_composite.py
+          tests/unit/test_process_group_collectives.py
+          tests/unit/test_quantization_convert.py
+          tests/unit/test_soft_lowp_formats.py
+          tests/unit/test_static_launcher_pin.py::test_cuda_compile_passes_the_graph_and_scopes_wheel_options
+          tests/unit/test_static_launcher_pin.py::test_cuda_compile_failure_returns_eager_only_when_requested
+          tests/unit/test_vendor_libtorch_overlay.py
+
+      # Reuse existing wheel unit tests that exercise shared Python runtime
+      # modules. Merge their coverage only when the probe finishes successfully.
+      - name: Measure selected Ascend wheel unit tests
+        id: ascend-wheel-unit-probe
+        if: >-
+          inputs.platform == 'ascend' && hashFiles('tests/unit/run_cpu_runtime_tests.py') != '' &&
+          steps.coverage-setup.outcome == 'success' && steps.integration-tests.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          REPORT_PLATFORM: ${{ inputs.platform }}
+          FLAGCICD_WHEEL_UNIT_PROBE: '1'
+          FLAGCICD_TEST_GROUP: Ascend installed-wheel unit probe
+          TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+        run: >-
+          cd "$INTEGRATION_WORKDIR" &&
+          PYTHONPATH="$GITHUB_WORKSPACE/.github/scripts/pytest_reporting${PYTHONPATH:+:$PYTHONPATH}"
+          PYTEST_PLUGINS=flagcicd_coverage
+          python -m pytest -q --tb=short -p no:cacheprovider
+          tests/unit/test_process_group_collectives.py::test_staged_gloo_preserves_cpu_tensor_collectives
+          tests/unit/test_vendor_libtorch_overlay.py
+          tests/unit/test_quantization_convert.py
+
       # Preserve failed sessions too; reporting never changes the test verdict.
       - name: Merge pytest reports
         id: merge-report
@@ -885,6 +934,8 @@ jobs:
           CI_PLAN_CONTEXT: ${{ inputs.execution_plan_context }}
           CODEGEN_COVERAGE_ARTIFACT: ${{ inputs.codegen_coverage_artifact }}
           AGNOSTIC_COVERAGE_ARTIFACT: ${{ inputs.agnostic_coverage_artifact }}
+          WHEEL_UNIT_PROBE_OUTCOME: ${{ steps.ascend-wheel-unit-probe.outcome }}
+          EXTENDED_WHEEL_UNIT_PROBE_OUTCOME: ${{ steps.nvidia-extended-wheel-unit-probe.outcome }}
         run: |
           python .github/scripts/python_coverage.py merge \
             --report-dir "$FLAGCICD_COVERAGE_DIR" \

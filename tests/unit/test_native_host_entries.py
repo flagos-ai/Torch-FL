@@ -11,18 +11,20 @@ from types import SimpleNamespace
 
 import pytest
 
+from native_host_test_utils import torch_fl_source
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def load(relative, name):
-    spec = importlib.util.spec_from_file_location(name, ROOT / relative)
+def load(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-entries = load("torch_fl/native_host/compiler/entries.py", "typed_host_entries")
-codegen = load("scripts/codegen/native_source_entries.py", "typed_host_codegen")
+entries = load(torch_fl_source("native_host/compiler/entries.py"), "typed_host_entries")
+codegen = load(ROOT / "scripts/codegen/native_source_entries.py", "typed_host_codegen")
 
 
 class Type:

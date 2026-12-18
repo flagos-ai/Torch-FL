@@ -6,13 +6,13 @@
 import ast
 import copy
 import importlib.util
-from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
+from native_host_test_utils import torch_fl_source
+
 SPEC = importlib.util.spec_from_file_location(
-    "continuation_source_build", ROOT / "torch_fl/native_host/build.py"
+    "continuation_source_build", torch_fl_source("native_host/build.py")
 )
 build = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(build)

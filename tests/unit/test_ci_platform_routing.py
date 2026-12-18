@@ -78,8 +78,11 @@ def _shared_test_files(workflow):
         token
         for job in workflow["jobs"].values()
         for step in job.get("steps", [])
+        if step.get("id") != "legacy-shared-unit-tests"
         for token in shlex.split(step.get("run", ""), comments=True)
-        if token.startswith("tests/") and token.endswith(".py")
+        if token.startswith("tests/")
+        and Path(token).name.startswith("test_")
+        and token.endswith(".py")
     ]
 
 
@@ -90,7 +93,22 @@ def test_cpu_workflows_do_not_schedule_the_same_explicit_test_file_twice():
     assert len(codegen) == len(set(codegen))
     assert not set(agnostic) & set(codegen)
     assert "tests/unit/test_gen_vendor_confs.py" in agnostic
-    assert "tests/unit/test_host_program_admission.py" in agnostic
+    assert "tests/unit/test_host_program_admission.py" in codegen
+
+
+def test_wheel_probes_only_repeat_the_libtorch_overlay_contract():
+    import re
+
+    codegen = set(_shared_test_files(_workflow("codegen-checks.yml")))
+    cpu = set(_shared_test_files(_workflow("agnostic-checks.yml"))) | codegen
+    steps = _workflow("integration-tests.yml")["jobs"]["integration-tests"]["steps"]
+    probes = set()
+    for step in steps:
+        if "wheel unit tests" in step.get("name", ""):
+            assert "codegen_coverage_artifact" not in step["if"]
+            assert "codegen_coverage_artifact" not in step["run"]
+            probes.update(re.findall(r"tests/unit/[\w/]+\.py", step["run"]))
+    assert cpu & probes <= {"tests/unit/test_vendor_libtorch_overlay.py"}
 
 
 def test_stdlib_vendor_conf_check_has_one_lightweight_owner():
@@ -718,3 +736,20 @@ def test_only_complete_coverage_is_published():
         "steps.flagcicd-auth.outputs.available == 'true' && "
         "steps.merge-coverage.outputs.complete == 'true' }}"
     )
+
+
+def test_wheel_unit_probes_report_their_platform():
+    steps = _workflow("integration-tests.yml")["jobs"]["integration-tests"]["steps"]
+    names = {
+        step["name"]
+        for step in steps
+        if step.get("name", "").startswith("Measure ")
+        and "wheel unit tests" in step.get("name", "")
+    }
+    assert names == {
+        "Measure extended NVIDIA wheel unit tests",
+        "Measure selected Ascend wheel unit tests",
+    }
+    for step in steps:
+        if step.get("name") in names:
+            assert step["env"]["REPORT_PLATFORM"] == "${{ inputs.platform }}"

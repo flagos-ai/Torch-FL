@@ -14,6 +14,7 @@
 
 """Unit tests for the optional Apex multi-tensor compatibility shim."""
 
+import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -194,3 +195,57 @@ def test_disabled_import_hook_is_removed(monkeypatch):
     monkeypatch.setattr(compat, "is_apex_compat_available", lambda: False)
     assert not compat.install_apex_compat()
     assert compat._import_hook is None
+
+
+def test_installed_apex_is_patched_once_when_loaded_late(monkeypatch):
+    module, cls = _fake_apex_module({})
+    monkeypatch.setattr(compat, "is_apex_compat_available", lambda: True)
+    monkeypatch.delitem(sys.modules, "apex", raising=False)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    apex = ModuleType("apex")
+    real_import = compat.builtins.__import__
+    real_find_spec = compat.importlib.util.find_spec
+
+    def importer(name, *args):
+        if name == "apex":
+            monkeypatch.setitem(sys.modules, "apex", apex)
+            return apex
+        return real_import(name, *args)
+
+    monkeypatch.setattr(compat.builtins, "__import__", importer)
+    monkeypatch.setattr(
+        compat.importlib.util,
+        "find_spec",
+        lambda name: object() if name == "apex" else real_find_spec(name),
+    )
+    original = cls.__call__
+    try:
+        assert compat.install_apex_compat()
+        assert compat.builtins.__import__ is compat._apex_import
+        assert cls.__call__ is original
+        assert compat.builtins.__import__("apex") is apex
+        first = cls.__call__
+        assert first.__wrapped__ is original
+        assert compat.builtins.__import__ is importer
+        assert compat.install_apex_compat()
+        assert cls.__call__ is first
+    finally:
+        compat._remove_import_hook()
+
+
+@pytest.mark.parametrize("exported", ["missing", "partial", "complete"])
+def test_apex_requires_both_tensor_view_directions(monkeypatch, exported):
+    extension = ModuleType("torch_fl._C")
+    to_cuda = object()
+    to_flagos = object()
+    if exported != "missing":
+        extension._flagos_to_cuda_view = to_cuda
+    if exported == "complete":
+        extension._cuda_to_flagos_view = to_flagos
+    monkeypatch.setitem(
+        sys.modules, "torch_fl._C", None if exported == "missing" else extension
+    )
+    monkeypatch.setattr(sys.modules["torch_fl"], "_C", extension, raising=False)
+
+    expected = (to_cuda, to_flagos) if exported == "complete" else (None, None)
+    assert compat._get_view_functions() == expected
