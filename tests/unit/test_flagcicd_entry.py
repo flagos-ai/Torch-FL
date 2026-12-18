@@ -552,9 +552,28 @@ def test_matrix_failure_with_a_passing_report_is_infrastructure(tmp_path):
     assert REPORTER.aggregate(plan(), results, tmp_path, 1)["status"] == "infra_error"
 
 
-@pytest.mark.parametrize("complete,available", [(True, True), (False, False)])
+@pytest.mark.parametrize(
+    ("complete", "scope_version", "available"),
+    [
+        (True, None, False),
+        (True, "ascend-v2", False),
+        (True, "nvidia-v1", True),
+        (True, "nvidia-v2", True),
+        (False, "nvidia-v2", False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("covered", "total", "percent", "valid_counts"),
+    [
+        (5, 20, 25.0, True),
+        (1, 3, 100 / 3, True),
+        (0, 0, 0.0, False),
+        (1, 4, 99.0, False),
+        (1, 100, True, False),
+    ],
+)
 def test_coverage_is_per_platform_and_partial_data_is_unavailable(
-    tmp_path, complete, available
+    tmp_path, complete, scope_version, available, covered, total, percent, valid_counts
 ):
     raw_reports(tmp_path)
     directory = tmp_path / "coverage"
@@ -563,28 +582,33 @@ def test_coverage_is_per_platform_and_partial_data_is_unavailable(
         json.dumps(
             {
                 "totals": {
-                    "covered_lines": 5,
-                    "num_statements": 20,
-                    "percent_covered": 25.0,
+                    "covered_lines": covered,
+                    "num_statements": total,
+                    "percent_covered": percent,
                 }
             }
         )
     )
-    (directory / "metadata.json").write_text(
-        json.dumps(
-            {
-                "source_repository": "flagos-ai/Torch-FL",
-                "source_ref": SHA,
-                "platform": "nvidia",
-                "complete": complete,
-                "context": plan(),
-                "run_attempt": 1,
-            }
-        )
-    )
+    metadata = {
+        "source_repository": "flagos-ai/Torch-FL",
+        "source_ref": SHA,
+        "platform": "nvidia",
+        "complete": complete,
+        "context": plan(),
+        "run_attempt": 1,
+        "scope": "installed torch_fl Python files; line coverage",
+    }
+    if scope_version:
+        metadata["scope"] = "installed torch_fl Python files applicable to NVIDIA"
+        metadata["scope_version"] = scope_version
+    (directory / "metadata.json").write_text(json.dumps(metadata))
     report = REPORTER.platform_report(plan(), "nvidia", jobs(), tmp_path, 1)
     assert report["status"] == "passed"
-    assert report["metrics"]["coverage"]["available"] is available
+    metrics = report["metrics"]["coverage"]
+    assert metrics["available"] is (available and valid_counts)
+    if metrics["available"]:
+        assert metrics["scope"] == metadata["scope"].removesuffix("; line coverage")
+        assert metrics.get("scope_version") == metadata.get("scope_version")
 
 
 def test_duplicate_report_in_the_latest_attempt_blocks_success(tmp_path):

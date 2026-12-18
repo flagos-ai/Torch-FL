@@ -145,10 +145,22 @@ def shared_cpu_files(root):
                         else:
                             expanded.append(arg)
                     args = expanded
-                    if args[:3] not in (
-                        ["python", "-m", "pytest"],
-                        ["python3", "-m", "pytest"],
-                    ):
+                    if not args or args[0] not in ("python", "python3"):
+                        continue
+                    if args[1:4] == ["-m", "coverage", "run"]:
+                        index = 4
+                        while index < len(args):
+                            option = args[index]
+                            if option == "--append" or option.startswith(
+                                ("--rcfile=", "--include=")
+                            ):
+                                index += 1
+                            elif option in ("--rcfile", "--include"):
+                                index += 2
+                            else:
+                                break
+                        args = args[:1] + args[index:]
+                    if args[1:3] != ["-m", "pytest"]:
                         continue
                     paths, index = set(), 3
                     while index < len(args):

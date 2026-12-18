@@ -19,6 +19,7 @@ from collections import Counter
 import json
 import math
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -213,23 +214,32 @@ def platform_report(plan, platform, jobs, raw, attempt):
             or any(metadata["context"].get(k) != plan[k] for k in IDENTITY)
         ):
             raise ValueError("coverage is incomplete or belongs to another source")
+        scope_version = metadata.get("scope_version")
+        if not isinstance(scope_version, str) or not re.fullmatch(
+            rf"{re.escape(platform)}-v[1-9][0-9]*", scope_version
+        ):
+            raise ValueError("coverage has no versioned scope for this platform")
         totals = coverage["totals"]
         covered, total = totals["covered_lines"], totals["num_statements"]
         if (
             not all(type(value) is int for value in (covered, total))
+            or total <= 0
             or not 0 <= covered <= total
         ):
             raise ValueError("invalid coverage line counts")
         percent = totals["percent_covered"]
         if (
-            not isinstance(percent, (int, float))
-            or not math.isfinite(percent)
+            type(percent) not in (int, float)
             or not 0 <= percent <= 100
+            or not math.isclose(percent, 100 * (covered / total), abs_tol=1e-9)
         ):
-            raise ValueError("invalid coverage percentage")
+            raise ValueError("coverage percentage does not match line counts")
         metrics["coverage"] = {
             "available": True,
-            "scope": "installed torch_fl Python files",
+            "scope": metadata.get(
+                "scope", "installed torch_fl Python files"
+            ).removesuffix("; line coverage"),
+            "scope_version": scope_version,
             "metric_type": "line",
             "covered": covered,
             "total": total,

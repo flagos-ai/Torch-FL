@@ -704,3 +704,17 @@ def test_gate_import_remains_isolated_when_hardware_reporting_plugin_is_loaded(
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "6 passed" in result.stdout
+
+
+def test_only_complete_coverage_is_published():
+    steps = _workflow("integration-tests.yml")["jobs"]["integration-tests"]["steps"]
+    upload = next(
+        step
+        for step in steps
+        if step.get("name") == "Upload Python coverage to FlagCICD"
+    )
+    assert " ".join(upload["if"].split()) == (
+        "${{ !cancelled() && steps.merge-coverage.outcome == 'success' && "
+        "steps.flagcicd-auth.outputs.available == 'true' && "
+        "steps.merge-coverage.outputs.complete == 'true' }}"
+    )
