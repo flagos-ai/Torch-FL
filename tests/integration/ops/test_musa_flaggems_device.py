@@ -23,6 +23,18 @@ pytestmark = [pytest.mark.musa, pytest.mark.flaggems, pytest.mark.main_ops]
 DEVICE = torch.device("flagos:0")
 
 
+def _multinomial_registration():
+    table = torch._C._dispatch_dump_table("aten::multinomial")
+    return next(line for line in table.splitlines() if line.startswith("PrivateUse1:"))
+
+
+@pytest.fixture(autouse=True)
+def _preserve_multinomial_registration():
+    before = _multinomial_registration()
+    yield
+    assert _multinomial_registration() == before
+
+
 def _require_flaggems_mthreads():
     if torch_fl.flagos.device_count() < 1:
         pytest.skip("MUSA device is unavailable")

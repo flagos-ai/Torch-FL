@@ -282,7 +282,7 @@
     },
     "tests/integration/ops/test_rng_dispatch.py": {
       "pytest.mark.skipif": 1,
-      "pytest.mark.xfail": 2,
+      "pytest.mark.xfail": 1,
       "pytest.skip": 5
     },
     "tests/integration/ops/test_rsqrt_dispatch.py": {
@@ -322,7 +322,7 @@
     "pytest.importorskip": 3,
     "pytest.mark.skip": 1,
     "pytest.mark.skipif": 55,
-    "pytest.mark.xfail": 6,
+    "pytest.mark.xfail": 5,
     "pytest.skip": 98
   },
   "roots": [
