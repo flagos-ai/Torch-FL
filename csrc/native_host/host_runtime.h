@@ -20,6 +20,7 @@
 #include <cmath>
 #include <limits>
 #include <sstream>
+#include <utility>
 
 #include "host_abi.h"
 namespace py = pybind11;
@@ -322,11 +323,17 @@ inline c10::List<c10::IValue> AnyList(std::initializer_list<c10::IValue> values)
   for (const auto& v : values) out.push_back(v);
   return out;
 }
-inline c10::IValue Invoke(const std::string& name, std::vector<c10::IValue> stack,
-                          const std::string& overload = "") {
+inline std::vector<c10::IValue> InvokeStack(const std::string& name,
+                                          std::vector<c10::IValue> stack,
+                                          const std::string& overload) {
   auto op = c10::Dispatcher::singleton().findSchemaOrThrow(name.c_str(), overload.c_str());
   op.callBoxed(&stack);
-  return stack.empty() ? c10::IValue() : stack.back();
+  return stack;
+}
+inline c10::IValue Invoke(const std::string& name, std::vector<c10::IValue> stack,
+                          const std::string& overload = "") {
+  auto results = InvokeStack(name, std::move(stack), overload);
+  return results.empty() ? c10::IValue() : std::move(results.back());
 }
 template <class T>
 T Get(const c10::List<T>& values, int64_t index) {

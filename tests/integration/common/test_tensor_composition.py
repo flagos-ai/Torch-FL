@@ -57,6 +57,27 @@ def test_index_copy_preserves_output_layout():
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("norm_type", [1.0, 2.0])
+def test_embedding_renorm_mutates_only_selected_rows(norm_type):
+    host = torch.arange(-17, 18, dtype=torch.float32).reshape(5, 7) / 4
+    host[4].mul_(0.01)
+    indices = torch.tensor([[2, 0, 2], [4, 0, 2]])
+    expected = host.clone()
+    torch.embedding_renorm_(expected, indices, 1.0, norm_type)
+
+    device = host.to("flagos:0")
+    device_indices = indices.to(device.device)
+    original_ptr = device.data_ptr()
+    result = torch.embedding_renorm_(device, device_indices, 1.0, norm_type)
+    assert result.device == device.device
+    assert result.data_ptr() == original_ptr
+    actual = device.cpu()
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
+    torch.testing.assert_close(actual[[1, 3, 4]], host[[1, 3, 4]], rtol=0, atol=0)
+    torch.testing.assert_close(device_indices.cpu(), indices, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_linear_solve_accepts_vector_and_matrix_rhs():
     matrix = torch.tensor([[2.0, 1.0], [1.0, -1.0]])
     vector = torch.tensor([3.0, 0.0])

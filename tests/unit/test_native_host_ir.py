@@ -10,6 +10,7 @@ import shutil
 import sys
 from types import ModuleType, SimpleNamespace
 from typing import Optional
+from unittest.mock import patch
 
 import pytest
 
@@ -174,6 +175,17 @@ class TupleIndex(torch.nn.Module):
     def forward(self, x: torch.Tensor, index: int) -> int:
         shape = (x.size(0), x.size(1))
         return shape[index]
+
+
+class SortOutputs(torch.nn.Module):
+    def forward(self, value: torch.Tensor, descending: bool):
+        values, indices = torch.sort(value, dim=-1, descending=descending, stable=True)
+        return values, indices
+
+
+class SortOutBuffers(torch.nn.Module):
+    def forward(self, value: torch.Tensor, values: torch.Tensor, indices: torch.Tensor):
+        return torch.ops.aten.sort(value, -1, True, values=values, indices=indices)
 
 
 class Identity(torch.nn.Module):
@@ -367,6 +379,8 @@ PROGRAMS = (
     Nested,
     Copied,
     TupleIndex,
+    SortOutputs,
+    SortOutBuffers,
     Identity,
     Nonfinite,
     MutatingCopy,
@@ -395,6 +409,7 @@ def compiled_hosts(tmp_path_factory):
     spec.loader.exec_module(module)
     ir = importlib.import_module(package + ".ir")
     frontend = importlib.import_module(package + ".frontend")
+    aten_calls = importlib.import_module(package + ".aten_calls")
     schema = torch.library.Library("flagos_script_host", "FRAGMENT")
     schema.define("global_int(int slot) -> int")
     schema.define("data_ptr(Tensor value) -> int")
@@ -405,6 +420,14 @@ def compiled_hosts(tmp_path_factory):
         graph = torch.jit.script(program()).forward.graph.copy()
         torch._C._jit_pass_inline(graph)
         pieces.append(ir.emit(graph, function_name=program.__name__, binding=False))
+    boxed_names = []
+    with patch.object(aten_calls, "native_call", side_effect=NotImplementedError):
+        for program in (SortOutputs, SortOutBuffers):
+            graph = torch.jit.script(program()).forward.graph.copy()
+            torch._C._jit_pass_inline(graph)
+            name = "Boxed" + program.__name__
+            pieces.append(ir.emit(graph, function_name=name, binding=False))
+            boxed_names.append(name)
     hosts = SimpleNamespace(
         originals={__name__: sys.modules[__name__]}, resolve=lambda fn: fn
     )
@@ -563,6 +586,7 @@ void BindGridLookup(py::module_& module) {
     pieces.append(
         "PYBIND11_MODULE(native_host_ir_test, m) {"
         + "".join(f'm.def("{p.__name__}", &{p.__name__});' for p in PROGRAMS)
+        + "".join(f'm.def("{name}", &{name});' for name in boxed_names)
         + "".join(f'BindMetadataHost(m,"{name}",&{name});' for name in generated_names)
         + "BindGridLookup(m);"
         + 'm.def("bind_global", [](int64_t value){module_globals={c10::IValue(value)};});}'
@@ -716,6 +740,32 @@ def test_tuple_runtime_indices_and_bounds(compiled_hosts):
     for index in (2, -3):
         with pytest.raises(IndexError, match="tuple index out of range"):
             compiled_hosts.TupleIndex(value, index)
+
+
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("prefix", ["", "Boxed"], ids=["typed", "boxed"])
+def test_multi_output_aten_call_keeps_value_and_index_order(
+    compiled_hosts, descending, prefix
+):
+    value = torch.tensor([[2.0, 0.0, 2.0], [-1.0, 0.0, -1.0]]).t()
+    sort = getattr(compiled_hosts, prefix + "SortOutputs")
+    torch.testing.assert_close(
+        sort(value, descending), SortOutputs()(value, descending)
+    )
+
+
+@pytest.mark.parametrize("prefix", ["", "Boxed"], ids=["typed", "boxed"])
+def test_multi_output_aten_out_call_keeps_both_writes_and_aliases(
+    compiled_hosts, prefix
+):
+    value = torch.tensor([[3.0, 2.0, 1.0], [1.0, 3.0, 2.0]])
+    values = torch.empty_like(value)
+    indices = torch.empty_like(value, dtype=torch.int64)
+    sort = getattr(compiled_hosts, prefix + "SortOutBuffers")
+    sorted_values, sorted_indices = sort(value, values, indices)
+    assert sorted_values.data_ptr() == values.data_ptr()
+    assert sorted_indices.data_ptr() == indices.data_ptr()
+    torch.testing.assert_close((values, indices), torch.sort(value, descending=True))
 
 
 def test_tensor_identity_is_not_storage_or_value_equality(compiled_hosts):
