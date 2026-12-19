@@ -59,16 +59,19 @@ while len(stages) > 0:
     definition.body = loops.body
 
 
+_TSINGMICRO_SLICE_SHA256 = (
+    "19d11798f69926ce594b8320d6f0ef315385bc50cbb6646c930db1a46d7361d7"
+)
+
+
 def lower_tsingmicro_slice_grids(function, definition):
-    if (
-        function.__module__ != "_tsingmicro.ops.slice_backward"
-        or function.__name__ != "slice_backward"
-    ):
+    if function.__name__ != "slice_backward" or function.__module__ not in {
+        "_tsingmicro.ops.slice_backward",
+        "flag_gems.runtime.backend._tsingmicro.ops.slice_backward",
+    }:
         return
     payload = Path(inspect.getsourcefile(function)).read_bytes()
-    if hashlib.sha256(payload).hexdigest() != (
-        "19d11798f69926ce594b8320d6f0ef315385bc50cbb6646c930db1a46d7361d7"
-    ):
+    if hashlib.sha256(payload).hexdigest() != _TSINGMICRO_SLICE_SHA256:
         return
 
     # The published grid helpers return tuples of integer metadata directly
