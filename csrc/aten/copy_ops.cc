@@ -611,6 +611,21 @@ void SyncPeerCopyVisibility(const at::Tensor& src, const at::Tensor& dst) {
 // a `BlockingMemcpy` followed by a separate device sync would drain whatever
 // device happened to be ambient before rather than the one that owns the
 // transfer.
+// An unsuccessful copy leaves the destination buffer unwritten. The caller
+// already holds the appropriate stream/device guard for this copy.
+void CheckedMemcpy(void* dst, const void* src, size_t nbytes, MemcpyKind kind) {
+  if (nbytes == 0) {
+    return;
+  }
+  TORCH_CHECK(
+      Memcpy(dst, src, nbytes, kind) == Success,
+      "flagos: device memcpy failed (",
+      nbytes,
+      " bytes, kind ",
+      static_cast<int>(kind),
+      "); the destination buffer would have been left unwritten");
+}
+
 void CrossDeviceMemcpy(
     void* dst_ptr,
     const void* src_ptr,
@@ -652,7 +667,7 @@ void CrossDeviceMemcpy(
   }
 #endif
   BlockingCopyGuard barrier(src);
-  Memcpy(dst_ptr, src_ptr, nbytes, MemcpyDeviceToDevice);
+  CheckedMemcpy(dst_ptr, src_ptr, nbytes, MemcpyDeviceToDevice);
   SyncPeerCopyVisibility(src, dst);
 }
 
@@ -756,20 +771,7 @@ void BlockingMemcpy(
     MemcpyKind kind,
     const at::Tensor& on_device) {
   BlockingCopyGuard barrier(on_device);
-  // The result used to be dropped. A copy that fails leaves the destination
-  // holding whatever the allocator handed back, and every caller here treats the
-  // buffer as if it had been written -- so the failure surfaced later, as wrong
-  // numbers or a NaN loss, with nothing pointing at the copy. Measured on
-  // Cambricon (`cnrtMemcpy` returning CN_MEMORY_ERROR_INVALID_ADDRESS during a
-  // Qwen3 backward): the step completed, the gradients stayed finite, and the
-  // loss went NaN a few steps later. Report it where it happens instead.
-  TORCH_CHECK(
-      Memcpy(dst, src, nbytes, kind) == Success,
-      "flagos: device memcpy failed (",
-      nbytes,
-      " bytes, kind ",
-      static_cast<int>(kind),
-      "); the destination buffer would have been left unwritten");
+  CheckedMemcpy(dst, src, nbytes, kind);
 }
 
 void CopySameDevice(const at::Tensor& src, const at::Tensor& dst) {
@@ -1022,10 +1024,12 @@ at::Tensor _copy_from(
 
   if (self.is_cpu() && dst.is_privateuseone()) {
     if (dst.is_contiguous()) {
-      Memcpy(dst.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyHostToDevice);
+      CheckedMemcpy(
+          dst.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyHostToDevice);
     } else {
       auto tmp = at::empty(self_contig.sizes(), dst.options());
-      Memcpy(tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyHostToDevice);
+      CheckedMemcpy(
+          tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyHostToDevice);
 #if defined(USE_ASCEND) || defined(USE_TSINGMICRO) || defined(USE_GCU) || \
     defined(USE_MUSA) || defined(USE_BPU) || defined(USE_KUNLUNXIN) || \
     defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON)
@@ -1039,10 +1043,12 @@ at::Tensor _copy_from(
     }
   } else if (self.is_privateuseone() && dst.is_cuda()) {
     if (dst.is_contiguous()) {
-      Memcpy(dst.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
+      CheckedMemcpy(
+          dst.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
     } else {
       auto tmp = at::empty(self_contig.sizes(), dst.options());
-      Memcpy(tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
+      CheckedMemcpy(
+          tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
       at::native::copy_(const_cast<at::Tensor&>(dst), tmp, false);
     }
 #if defined(USE_MPS)
@@ -1052,20 +1058,24 @@ at::Tensor _copy_from(
     at::native::copy_(cpu_src, self_contig, false);
     if (dst.is_contiguous()) {
       BlockingCopyGuard barrier(dst);
-      Memcpy(dst.data_ptr(), cpu_src.data_ptr(), nbytes, MemcpyHostToDevice);
+      CheckedMemcpy(
+          dst.data_ptr(), cpu_src.data_ptr(), nbytes, MemcpyHostToDevice);
     } else {
       at::Tensor tmp = at::empty(self_contig.sizes(), dst.options());
       BlockingCopyGuard barrier(dst);
-      Memcpy(tmp.data_ptr(), cpu_src.data_ptr(), nbytes, MemcpyHostToDevice);
+      CheckedMemcpy(
+          tmp.data_ptr(), cpu_src.data_ptr(), nbytes, MemcpyHostToDevice);
       at::native::flagos::_copy_from(tmp, dst, false);
     }
 #endif
   } else if (self.is_cuda() && dst.is_privateuseone()) {
     if (dst.is_contiguous()) {
-      Memcpy(dst.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
+      CheckedMemcpy(
+          dst.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
     } else {
       auto tmp = at::empty(self_contig.sizes(), dst.options());
-      Memcpy(tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
+      CheckedMemcpy(
+          tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
 #if defined(USE_ASCEND) || defined(USE_TSINGMICRO) || defined(USE_GCU) || \
     defined(USE_MUSA) || defined(USE_BPU) || defined(USE_KUNLUNXIN) || \
     defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON)
@@ -1431,9 +1441,11 @@ at::Tensor _to_copy(
 #endif
       BlockingCopyGuard barrier(result);
       if (src.is_cpu()) {
-        Memcpy(result.data_ptr(), src_contig.data_ptr(), nbytes, MemcpyHostToDevice);
+        CheckedMemcpy(
+            result.data_ptr(), src_contig.data_ptr(), nbytes, MemcpyHostToDevice);
       } else if (src.is_cuda()) {
-        Memcpy(result.data_ptr(), src_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
+        CheckedMemcpy(
+            result.data_ptr(), src_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
       } else {
         TORCH_CHECK(false, "_to_copy: unsupported source device ", self.device());
       }

@@ -34,7 +34,8 @@ inline XPUStream GetCurrentXpuStream() {
   return reinterpret_cast<XPUStream>(GetCurrentStreamForDevice(device));
 }
 
-// Wait for every per-device default stream created so far.
+// Wait for every per-device default stream under its owning device. Restore
+// the caller's device before returning and report a failed wait or switch.
 //
 // Called before a blocking (non-stream-ordered) transfer that touches device
 // memory. The caller does not always know which device owns the pointer, so all
@@ -49,7 +50,7 @@ inline XPUStream GetCurrentXpuStream() {
 // single exterior-linkage definition in stream.cc -- an `inline` function-local
 // static would give each shared object its own copy under
 // -fvisibility=hidden.
-FLAGOS_EXPORT void DrainDefaultXpuStreams();
+FLAGOS_EXPORT Error_t DrainDefaultXpuStreams();
 
 Error_t SynchronizeXpuDevice(int device);
 
