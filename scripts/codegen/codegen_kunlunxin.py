@@ -1130,15 +1130,24 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kKunlunxin, {kernel})
 
 T_COMPARE = """\
 at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other) {{
+  const auto self_device = self.device();
+  const auto other_device = other.device();
+  TORCH_CHECK(self_device == other_device ||
+                  (self_device.is_cpu() && self.dim() == 0) ||
+                  (other_device.is_cpu() && other.dim() == 0),
+              "Expected all tensors to be on the same device, but found at least two devices, ",
+              self_device, " and ", other_device);
   const auto dtype = at::result_type(self, other);
   if (!kunlunxin::{supports}(dtype)) {{
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::{aten_op}>::call(
         self, other);
   }}
-  auto left = self.to(dtype);
-  auto right = other.to(self.device(), dtype);
+  const auto& device_tensor = self_device.is_cpu() ? other : self;
+  const auto device = device_tensor.device();
+  auto left = self.to(device, dtype);
+  auto right = other.to(device, dtype);
   auto shape = at::infer_size(left.sizes(), right.sizes());
-  auto out = at::empty(shape, self.options().dtype(at::kBool));
+  auto out = at::empty(shape, device_tensor.options().dtype(at::kBool));
   if (!out.numel()) return out;
   left = left.expand(shape).contiguous();
   right = right.expand(shape).contiguous();

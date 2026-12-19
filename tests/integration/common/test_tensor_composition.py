@@ -28,6 +28,25 @@ def test_nonzero_resolves_grid_for_expanded_mask():
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_tensor_equality_preserves_dtype_semantics(dtype):
+    nan, inf = float("nan"), float("inf")
+    left = [nan, nan, 1.0, -0.0, inf, -inf, 1.0, -2.0]
+    right = [nan, 1.0, nan, 0.0, inf, inf, 1.0, 2.0]
+    host_left = torch.tensor([[0, value] for value in left], dtype=dtype).repeat(
+        2, 1, 1
+    )
+    host_right = torch.tensor(right, dtype=dtype)
+    device_left = host_left.to("flagos:0")[:, :, 1]
+    device_right = host_right.to("flagos:0")
+    expected = torch.eq(host_left[:, :, 1], host_right)
+    actual = torch.eq(device_left, device_right)
+    assert actual.device == device_left.device
+    assert actual.dtype == torch.bool
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize(
     "dtype", [torch.float32, torch.bfloat16, torch.int32, torch.int64]
 )
