@@ -14,6 +14,8 @@
 #include <flagos.h>
 
 #include <cstdint>
+#include <optional>
+#include <tuple>
 #include <vector>
 
 namespace at::native::flagos {
@@ -180,6 +182,16 @@ bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs);
 
 bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
                     int64_t rank, at::Tensor& result);
+
+// Device composition for the ATen fused LSTM cell workspace contract.
+std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellForward(
+    const at::Tensor& input_gates, const at::Tensor& hidden_gates,
+    const at::Tensor& cx, const std::optional<at::Tensor>& input_bias,
+    const std::optional<at::Tensor>& hidden_bias);
+std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellBackward(
+    const std::optional<at::Tensor>& grad_hy,
+    const std::optional<at::Tensor>& grad_cy, const at::Tensor& cx,
+    const at::Tensor& cy, const at::Tensor& workspace, bool has_bias);
 
 // Native MetaX FP32 outer products honor the caller's TF32 policy using the
 // published pointwise kernels. Other builds/contracts retain their bmm path.
