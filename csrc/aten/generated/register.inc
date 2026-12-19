@@ -1901,15 +1901,33 @@ at::Tensor & WrapperAliasCopyOut(const at::Tensor & self, at::Tensor & out) {
   return at::native::flagos::alias_copy_out_dispatcher(self, out);
 }
 at::Tensor WrapperAll(const at::Tensor & self) {
+#if !defined(USE_MPS)
+  if (self.numel() == 0 && self.layout() == at::kStrided &&
+      !self.is_quantized() && !self.has_names()) {
+    return at::native::flagos::EmptyAll(self, std::nullopt, false);
+  }
+#endif
   return at::native::flagos::all_dispatcher(self);
 }
 at::Tensor & WrapperAllAllOut(const at::Tensor & self, at::Tensor & out) {
   return at::native::flagos::all_all_out_dispatcher(self, out);
 }
 at::Tensor WrapperAllDim(const at::Tensor & self, int64_t dim, bool keepdim) {
+#if !defined(USE_MPS)
+  if (self.numel() == 0 && self.layout() == at::kStrided &&
+      !self.is_quantized() && !self.has_names()) {
+    return at::native::flagos::EmptyAll(self, at::IntArrayRef(&dim, 1), keepdim);
+  }
+#endif
   return at::native::flagos::all_dim_dispatcher(self, dim, keepdim);
 }
 at::Tensor WrapperAllDims(const at::Tensor & self, at::OptionalIntArrayRef dim, bool keepdim) {
+#if !defined(USE_MPS)
+  if (self.numel() == 0 && self.layout() == at::kStrided &&
+      !self.is_quantized() && !self.has_names()) {
+    return at::native::flagos::EmptyAll(self, dim, keepdim);
+  }
+#endif
   return at::native::flagos::all_dims_dispatcher(self, dim, keepdim);
 }
 at::Tensor & WrapperAllDimsOut(const at::Tensor & self, at::OptionalIntArrayRef dim, bool keepdim, at::Tensor & out) {
