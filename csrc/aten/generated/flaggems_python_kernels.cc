@@ -2687,7 +2687,7 @@ at::Tensor GatherKernelPython(const at::Tensor & self, int64_t dim, const at::Te
 }
 static TypedSourceSlot IndexSelectFnSource("aten::index_select", "flag_gems.index_select", "af78f329cf01652caea1a4449340142c3e8cbead1efd1eab03b287ae65b35849", "{\"abi\": \"af78f329cf01652caea1a4449340142c3e8cbead1efd1eab03b287ae65b35849\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.index_select\", \"op\": \"aten::index_select\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor IndexSelectKernelPython(const at::Tensor & self, int64_t dim, const at::Tensor & index) {
-#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+#if (defined(FLAGOS_ACCEL_PPU) || defined(USE_ILUVATAR)) && defined(FLAGOS_NATIVE_HOSTS)
   dim = at::maybe_wrap_dim(dim, self.dim());
   TORCH_CHECK_INDEX(index.dim() <= 1, "index_select(): index must be a vector");
   TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,
@@ -2713,7 +2713,14 @@ at::Tensor IndexSelectKernelPython(const at::Tensor & self, int64_t dim, const a
   const auto& source = self;
   const auto& positions = index;
 #endif
-  auto result = IndexSelectFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.index_select", {source, dim, positions}); }, static_cast<const at::Tensor&>(source), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(positions));
+  auto on_miss = [&]() -> at::Tensor {
+#if defined(USE_ILUVATAR) && defined(FLAGOS_NATIVE_HOSTS)
+    TORCH_CHECK(false, "index_select(): Iluvatar requires a typed Native Host");
+#else
+    return CallPythonOp_Generic("flag_gems.index_select", {source, dim, positions});
+#endif
+  };
+  auto result = IndexSelectFnSource.Call<at::Tensor>([&]() { return on_miss(); }, static_cast<const at::Tensor&>(source), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(positions));
   UnboxToFlagos(result);
   return result;
 }
@@ -6477,7 +6484,7 @@ at::Tensor & GatherOutAdapter(const at::Tensor & self, int64_t dim, const at::Te
 }
 REGISTER_IMPL_TO_DISPATCHER(GatherOutFn, gather_out_dispatcher, Backend::kFlagGems, GatherOutAdapter)
 #endif
-#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+#if (defined(FLAGOS_ACCEL_PPU) || defined(USE_ILUVATAR)) && defined(FLAGOS_NATIVE_HOSTS)
 at::Tensor & IndexSelectOutAdapter(const at::Tensor & self, int64_t dim, const at::Tensor & index, at::Tensor & out) {
   at::assert_no_internal_overlap(out);
   at::assert_no_overlap(out, self);
