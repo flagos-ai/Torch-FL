@@ -481,10 +481,6 @@ steps:
   # no device activity was registered and every trace carried CPU records only.
   # Measured on a 16x PPU-ZW810E host: 10 passed, 1 skipped, 1 xpassed.
   #
-  # All 12 cases skip on MetaX: the suite's platform table gates them on "MetaX
-  # profiler trace export is currently unstable". The group is kept so the gate is
-  # exercised and its removal is what unblocks real coverage there.
-  #
   # GCU and Kunlunxin withhold the group, and neither is waiting on this file:
   # GCU's TOPSPTI collects activities on S60 (229 for a three-iteration matmul
   # loop) but none reach the profiler as device events on a CPU-only
