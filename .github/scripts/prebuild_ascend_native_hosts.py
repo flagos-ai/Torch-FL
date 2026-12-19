@@ -3,7 +3,6 @@
 
 """Populate the Ascend Native Host CPython compiler cache without an NPU."""
 
-from importlib.util import module_from_spec, spec_from_file_location
 import os
 from pathlib import Path
 import sys
@@ -11,16 +10,16 @@ import sysconfig
 from types import ModuleType
 
 
-def main(root):
+def _register_build_device(source):
     import torch
 
-    source = Path.cwd()
     if "torch_fl" in sys.modules:
         raise RuntimeError("The host prebuild requires a fresh interpreter")
     package = ModuleType("torch_fl")
     package.__path__ = [str(source / "torch_fl")]
     config = source / "torch_fl/configs/backends_ascend.conf"
     package.backend_config_path = lambda: str(config)
+    package._build_accelerator = lambda: "ascend"
     record = ModuleType("torch_fl._build_config")
     record.PLATFORM = "ascend"
     record.ACCELERATOR = "ascend"
@@ -31,9 +30,9 @@ def main(root):
     sys.modules["torch_fl"] = package
     sys.modules[record.__name__] = record
 
-    # Supply the device API used by FlagGems to choose its published provider.
-    # A hardware-dependent call remains unavailable during this build.
-    module = ModuleType("torch.npu")
+    # Register the device identity used by the published FlagGems provider.
+    # The hosted compiler still has no accelerator.
+    module = ModuleType("torch.flagos")
     module.is_available = lambda: False
     module.device_count = lambda: 0
 
@@ -41,17 +40,14 @@ def main(root):
         raise RuntimeError("The CPU build has no Ascend device")
 
     module.get_device_properties = unavailable
-    torch.npu = module
+    package.flagos = module
+    torch.utils.rename_privateuse1_backend("flagos")
+    torch._register_device_module("flagos", module)
 
-    # The compile package initializer needs the installed C++ runtime. The TLE
-    # import bootstrap itself only depends on the standard library.
-    spec = spec_from_file_location(
-        "ascend_tle_bootstrap", source / "torch_fl/compile/flagtree_ascend_tle.py"
-    )
-    bootstrap = module_from_spec(spec)
-    spec.loader.exec_module(bootstrap)
-    bootstrap.ensure_tle_importable()
 
+def main(root):
+    source = Path.cwd()
+    _register_build_device(source)
     import flag_gems
     from torch_fl.compat.flaggems import ops
     from torch_fl.compat.flaggems.runtime import prepare_launches
@@ -64,6 +60,8 @@ def main(root):
 
     if flag_gems.vendor_name != "ascend":
         raise RuntimeError(f"FlagGems selected {flag_gems.vendor_name}")
+    if flag_gems.runtime.torch_device_fn is not sys.modules["torch_fl"].flagos:
+        raise RuntimeError("FlagGems did not bind the registered FlagOS build device")
     ops.patch_layer_norm_backward("ascend")
     prepare_launches("ascend")
     platform = f"{sysconfig.get_platform()}-{sys.implementation.cache_tag}"
