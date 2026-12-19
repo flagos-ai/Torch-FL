@@ -6265,7 +6265,7 @@ REGISTER_IMPL_TO_DISPATCHER(ZerosLikeFn, zeros_like_dispatcher, Backend::kFlagGe
 #endif  // FLAGOS_FLAGGEMS_PYTHON
 
 // BEGIN GENERATED FLAGGEMS OUT ADAPTERS
-#if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(USE_DCU) || defined(USE_ILUVATAR) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)) || (defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)))
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(USE_DCU) || defined(USE_ILUVATAR) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)) || (defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)) || (defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)))
 #include <ATen/MemoryOverlap.h>
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/Resize.h>
@@ -6276,7 +6276,7 @@ REGISTER_IMPL_TO_DISPATCHER(ZerosLikeFn, zeros_like_dispatcher, Backend::kFlagGe
 #endif
 #include "../fallback.h"
 namespace at::native::flagos {
-#if defined(USE_DCU) || defined(USE_ILUVATAR)
+#if defined(USE_DCU) || defined(USE_ILUVATAR) || (defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS))
 at::Tensor & AddOutAdapter(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha, at::Tensor & out) {
   at::assert_no_internal_overlap(out);
   at::assert_no_partial_overlap(out, self);
@@ -6332,7 +6332,7 @@ at::Tensor & MeanOutAdapter(const at::Tensor & self, at::OptionalIntArrayRef dim
 }
 REGISTER_IMPL_TO_DISPATCHER(MeanOutFn, mean_out_dispatcher, Backend::kFlagGems, MeanOutAdapter)
 #endif
-#if defined(USE_DCU)
+#if defined(USE_DCU) || (defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS))
 at::Tensor & CatOutAdapter(const at::ITensorListRef & tensors, int64_t dim, at::Tensor & out) {
   at::assert_no_internal_overlap(out);
   for (const auto& input : tensors) at::assert_no_overlap(out, input);

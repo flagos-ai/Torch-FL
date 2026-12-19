@@ -2685,9 +2685,11 @@ NATIVE_HOST_FLAGGEMS_OPS = {
     "metax": frozenset(
         {
             "add.Tensor",
+            "add.out",
             "bmm",
             "bmm.out",
             "cat",
+            "cat.out",
             "embedding_dense_backward",
             "mean.dim",
             "mul.Tensor",

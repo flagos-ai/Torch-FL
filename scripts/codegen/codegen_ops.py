@@ -2681,10 +2681,11 @@ def gen_flaggems_out_adapters(funcs):
 
     nvidia_native = "defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)"
     thead_native = "defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)"
+    metax_native = "defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)"
     lines = [
         _OUT_ADAPTER_MARKER,
         "#if defined(FLAGOS_FLAGGEMS_PYTHON) && "
-        f"(defined(USE_DCU) || defined(USE_ILUVATAR) || ({nvidia_native}) || ({thead_native}))",
+        f"(defined(USE_DCU) || defined(USE_ILUVATAR) || ({nvidia_native}) || ({thead_native}) || ({metax_native}))",
         "#include <ATen/MemoryOverlap.h>",
         "#include <ATen/native/CPUFallback.h>",
         "#include <ATen/native/Resize.h>",
@@ -2748,7 +2749,11 @@ def gen_flaggems_out_adapters(funcs):
         elif vendor == "thead":
             lines.append(f"#if {thead_native}")
         elif op == "add.out":
-            lines.append("#if defined(USE_DCU) || defined(USE_ILUVATAR)")
+            lines.append(
+                f"#if defined(USE_DCU) || defined(USE_ILUVATAR) || ({metax_native})"
+            )
+        elif op == "cat.out":
+            lines.append(f"#if defined(USE_DCU) || ({metax_native})")
         else:
             lines.append("#if defined(USE_DCU)")
         if extrema:
