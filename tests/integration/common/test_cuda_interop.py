@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CUDA interoperability with the NVIDIA Native Host extension."""
+"""CUDA interoperability with the NVIDIA and T-Head Native Host runtimes."""
 
 import ctypes
 
@@ -82,37 +82,44 @@ def test_cuda_dlpack_storage_and_metadata(native_device):
 
 
 @pytest.mark.anyplatform
-def test_cuda_capture_status_and_raw_stream(native_device):
-    if native_device is None:
-        with pytest.raises(NotImplementedError, match="NVIDIA Native Host"):
+def test_cuda_capture_status_and_raw_stream():
+    platform = detect_platform()
+    if platform not in {"cuda", "ppu"} or not build_info().native_hosts:
+        with pytest.raises(NotImplementedError, match="NVIDIA or T-Head Native Host"):
             torch.flagos.is_current_stream_capturing()
         return
 
+    native_device = torch.device("flagos", torch.flagos.current_device())
     graph = torch.flagos.CUDAGraph()
     capture_stream = torch.Stream(device=native_device)
     original_stream = torch.flagos.get_raw_stream(native_device)
     assert torch.flagos.is_current_stream_capturing() is False
+    expected = torch.full((8,), 3.0)
     with capture_stream:
-        x = torch.ones(8, device=native_device)
-        x.add_(1)
+        source = torch.ones(8, device=native_device)
+        result = torch.empty_like(source)
+        result.copy_(source)
         capture_stream.synchronize()
         raw = torch.flagos.get_raw_stream(native_device)
         assert raw != original_stream
-        assert raw == torch.cuda.current_stream().cuda_stream
+        assert raw == capture_stream.stream_id
+        if platform == "cuda":
+            assert raw == torch.cuda.current_stream().cuda_stream
         assert torch.flagos.is_current_stream_capturing() is False
 
         def work():
             assert torch.flagos.get_raw_stream(native_device) == raw
             assert torch.flagos.is_current_stream_capturing() is True
-            if torch.version.cuda is None:
+            if platform == "cuda" and torch.version.cuda is None:
                 assert torch.cuda.is_current_stream_capturing() is True
-            x.add_(1)
+            result.copy_(source)
 
         graph.capture(work)
         assert torch.flagos.is_current_stream_capturing() is False
-        if torch.version.cuda is None:
+        if platform == "cuda" and torch.version.cuda is None:
             assert torch.cuda.is_current_stream_capturing() is False
+        source.copy_(expected.to(native_device))
         graph.replay()
         graph.reset()
     assert torch.flagos.get_raw_stream(native_device) == original_stream
-    torch.testing.assert_close(x.cpu(), torch.full((8,), 3.0))
+    torch.testing.assert_close(result.cpu(), expected)
