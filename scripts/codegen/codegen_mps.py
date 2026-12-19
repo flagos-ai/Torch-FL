@@ -1672,7 +1672,9 @@ FINISH = {
 # already that wide: a (4, 5) float32 tensor has 20-byte rows, which MPSNDArray
 # reads as 32. See the row-pitch note in mps_common.h.
 # These unary wrappers can use a dense kernel from PyTorch's bundled library.
-METAL_UNARY = {"cos", "rsqrt"}
+# Keep the rotary pair and rotate-half negation on the current Metal queue
+# even where MPSGraph is unavailable. Integral neg still uses the graph.
+METAL_UNARY = {"cos", "neg", "rsqrt", "sin"}
 
 T_UNARY = """\
 at::Tensor {kernel}(const at::Tensor& self) {{
