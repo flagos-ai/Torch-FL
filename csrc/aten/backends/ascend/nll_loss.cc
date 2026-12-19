@@ -2,6 +2,7 @@
 
 #include "../../generated/ops.h"
 #include <ATen/core/Tensor.h>
+#include <ATen/core/op_registration/adaption.h>
 #include "op_preparation.h"
 #include "op_api_common.h"
 
@@ -11,6 +12,10 @@ std::tuple<at::Tensor, at::Tensor> NllLossForwardKernelAscend(
     const at::Tensor& self, const at::Tensor& target,
     const std::optional<at::Tensor>& weight,
     int64_t reduction, int64_t ignore_index) {
+  std::optional<c10::Device> device = self.device();
+  c10::impl::check_and_update_common_device(device, target, "nll_loss_forward", "target");
+  c10::impl::check_and_update_common_device(device, weight, "nll_loss_forward", "weight");
+
   // Issue #326: aclnn reads the ambient device, so make the one
   // this kernel actually operates on current.
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
@@ -58,6 +63,12 @@ at::Tensor NllLossBackwardKernelAscend(
     const at::Tensor& grad_output, const at::Tensor& self,
     const at::Tensor& target, const std::optional<at::Tensor>& weight,
     int64_t reduction, int64_t ignore_index, const at::Tensor& total_weight) {
+  std::optional<c10::Device> device = self.device();
+  c10::impl::check_and_update_common_device(device, grad_output, "nll_loss_backward", "grad_output");
+  c10::impl::check_and_update_common_device(device, target, "nll_loss_backward", "target");
+  c10::impl::check_and_update_common_device(device, weight, "nll_loss_backward", "weight");
+  c10::impl::check_and_update_common_device(device, total_weight, "nll_loss_backward", "total_weight");
+
   // Issue #326: aclnn reads the ambient device, so make the one
   // this kernel actually operates on current.
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(

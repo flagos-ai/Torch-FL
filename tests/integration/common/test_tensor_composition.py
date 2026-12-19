@@ -57,6 +57,35 @@ def test_index_copy_preserves_output_layout():
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "index",
+    [[2, 0], [True, False, True, False], [False] * 4],
+    ids=["integer", "boolean", "empty-boolean"],
+)
+def test_advanced_index_accepts_cpu_indices(index):
+    host = torch.arange(24, dtype=torch.float32).reshape(2, 4, 3)
+    device = host.to("flagos:0")
+    index = torch.tensor(index)
+    actual = device[:, index]
+    assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), host[:, index], rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_nll_loss_forward_and_backward_preserve_device():
+    host = torch.linspace(-2, 1, 40).reshape(4, 10).log_softmax(1).requires_grad_()
+    targets = torch.tensor([0, -100, 5, 9])
+    device = host.detach().to("flagos:0").requires_grad_()
+    expected = F.nll_loss(host, targets)
+    actual = F.nll_loss(device, targets.to(device.device))
+    (expected_grad,) = torch.autograd.grad(expected, host)
+    (actual_grad,) = torch.autograd.grad(actual, device)
+    for result, reference in ((actual, expected), (actual_grad, expected_grad)):
+        assert result.device == device.device
+        torch.testing.assert_close(result.cpu(), reference)
+
+
+@pytest.mark.anyplatform
 def test_linear_solve_accepts_vector_and_matrix_rhs():
     matrix = torch.tensor([[2.0, 1.0], [1.0, -1.0]])
     vector = torch.tensor([3.0, 0.0])
