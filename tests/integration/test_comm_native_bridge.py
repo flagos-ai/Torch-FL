@@ -39,9 +39,9 @@ Two things are asserted, in the order they can break:
    that failure *is* an ImportError out of ``importlib``.
 
 2. **The tier.** A world-size-1 ``flagos`` group must resolve its inner backend
-   to ``nccl`` when FlagCX is unavailable, with neither the native nor the
-   staged-gloo skip reason set. The test verifies the bridge through a
-   collective on a device tensor.
+   to ``nccl`` when FlagCX is unavailable, including when a concrete FlagOS
+   device is supplied for eager connection. The test verifies the bridge
+   through a collective on a device tensor.
 
 This is the completion bar issue #366 states -- an installed wheel reaches RCCL
 with no source checkout -- and it runs in CI's wheel-only workspace, where the
@@ -60,6 +60,7 @@ Usage:
 from __future__ import annotations
 
 import socket
+from datetime import timedelta
 from pathlib import Path
 import sys
 
@@ -108,7 +109,8 @@ def test_the_installed_package_carries_the_native_comm_bridge():
     print(f"bridge: {bridge}")
 
 
-def test_the_rccl_tier_resolves_to_that_bridge(monkeypatch):
+@pytest.mark.parametrize("bind_device", [False, True], ids=["unbound", "bound"])
+def test_the_rccl_tier_resolves_to_that_bridge(monkeypatch, bind_device):
     _skip_unless_dcu()
     monkeypatch.setitem(sys.modules, "flagcx", None)
 
@@ -117,6 +119,8 @@ def test_the_rccl_tier_resolves_to_that_bridge(monkeypatch):
         init_method=f"tcp://127.0.0.1:{_free_port()}",
         rank=0,
         world_size=1,
+        device_id=torch.device("flagos:0") if bind_device else None,
+        timeout=timedelta(seconds=30),
     )
     try:
         group = dist.distributed_c10d._get_default_group()
@@ -125,6 +129,7 @@ def test_the_rccl_tier_resolves_to_that_bridge(monkeypatch):
 
         backend_name = inner._get_backend_name()
         assert backend_name == "nccl", backend_name
+        assert inner.supports_splitting
 
         for reason in ("_nccl_skip_reason", "_staged_skip_reason"):
             assert getattr(group, reason, None) is None, (
