@@ -70,6 +70,31 @@ def test_matmul_on_non_default_stream_matches_default():
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("op", ["index_select", "index_add"])
+def test_indexing_reads_indices_produced_on_current_stream(dtype, op):
+    source = torch.arange(64, dtype=torch.float32).reshape(16, 4)
+    indices = torch.tensor([8, 2, 8, 0], dtype=dtype)
+    updates = torch.ones((4, 4))
+    device_source = source.to(DEVICE)
+    device_indices = indices.to(DEVICE)
+    device_updates = updates.to(DEVICE)
+    stream = torch_fl.flagos.Stream()
+    with torch_fl.flagos.stream(stream):
+        shifted = device_indices + 1
+        if op == "index_select":
+            actual = device_source.index_select(0, shifted)
+            expected = source.index_select(0, indices + 1)
+        else:
+            actual = device_source.index_add(0, shifted, device_updates)
+            expected = source.index_add(0, indices + 1, updates)
+    stream.synchronize()
+
+    assert actual.device == device_source.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_event_elapsed_time_is_non_negative():
     torch_fl.flagos.synchronize()
     start = torch_fl.flagos.Event(enable_timing=True)
