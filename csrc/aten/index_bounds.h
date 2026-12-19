@@ -31,6 +31,8 @@
 
 #pragma once
 
+#include <flagos.h>
+
 #include <ATen/core/List.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/ops/aminmax.h>
@@ -117,6 +119,34 @@ inline void CheckIndexTensorInRangeImpl(
     int64_t dim,
     const at::Tensor& index,
     int64_t message_dim) {
+  // During HIP stream capture the device kernels that compute `index` are only
+  // recorded, not executed, so reading its min/max back to the host below would
+  // observe uninitialized memory and raise a spurious out-of-range error. But
+  // skipping the check entirely is also wrong: the index tensor's *values* are
+  // read again at replay time (only its shape is fixed), so an out-of-range
+  // value could drive a read or write outside `self`. There is no capture-safe
+  // way to validate the values here -- the check is itself a device reduction,
+  // and it reads an uninitialized reduction buffer while capturing, whether or
+  // not the index tensor itself is a valid, pre-populated static input. So
+  // refuse to capture an index-family op rather than replay it unchecked.
+  //
+  // This is a deliberate capability cut: an eager model that writes a KV cache
+  // through ``index_copy_`` (Qwen3 decode on a StaticCache) can no longer be
+  // captured as-is. Capturing such a model needs a workaround that does not
+  // route an index-family op inside the capture (for example an ``out=`` copy or
+  // a vendor-native write), or a capture-compatible bounds check in the DTK
+  // kernels themselves. Until one exists, eager execution is unaffected and the
+  // capture fails with the message below rather than silently risking an
+  // out-of-bounds replay.
+  if (GetStreamCapturing() != nullptr) {
+    TORCH_CHECK(
+        false,
+        "index-family ops (index, index_select, index_fill, index_add, "
+        "index_copy, index_reduce) cannot run inside a CUDA/HIP graph capture: "
+        "their index values are validated by a device reduction that capture "
+        "cannot perform, and replay would re-read the index without a bounds "
+        "check");
+  }
   // An entry past self.dim() is not an addressable dimension; ATen rejects the
   // call itself ("too many indices for tensor of dimension N"), and it does so
   // on every route, so there is nothing to add here. A `dim` outside

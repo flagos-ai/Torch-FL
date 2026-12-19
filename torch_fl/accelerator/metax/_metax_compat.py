@@ -36,6 +36,7 @@ Environment:
 
 import ctypes
 import os
+import threading
 import warnings
 from dataclasses import dataclass
 from typing import Union
@@ -275,6 +276,24 @@ def _real_stream(device_index=0):
         return None
 
 
+_selected_raw_stream = threading.local()
+
+
+def _selected_handles() -> dict:
+    handles = getattr(_selected_raw_stream, "handles", None)
+    if handles is None:
+        handles = {}
+        _selected_raw_stream.handles = handles
+    return handles
+
+
+def _stream_index(stream) -> int:
+    index = getattr(stream, "device_index", None)
+    if index is None:
+        index = _device_index(getattr(stream, "device", None))
+    return int(index or 0)
+
+
 class _MetaxStreamShim:
     """Stream stand-in for the CPU torch wheel, where torch.cuda.Stream is a
     dummy base class that raises on construction.
@@ -301,6 +320,12 @@ class _MetaxStreamShim:
         # current_stream() on entry and restores it on exit, so a live view would
         # restore whatever became current in between -- i.e. never restore at all.
         self._real = _real_stream(index)
+        # Also snapshot the selected handle now. `cuda_stream`/`stream_id` used
+        # to read `_selected_handles()` (the live per-thread/per-device selection)
+        # on every access, so a shim saved as `src_prev_stream` on entering an
+        # outer context would report the *inner* context's stream after the inner
+        # context selected a different one -- restoring the wrong stream on exit.
+        self._selected = _selected_handles().get(index)
 
     @property
     def cuda_stream(self):
@@ -314,6 +339,8 @@ class _MetaxStreamShim:
         stream while the caller believes it selected another one -- unordered
         against the surrounding work, which corrupts results silently.
         """
+        if self._selected:
+            return self._selected
         return 0 if self._real is None else self._real.cuda_stream
 
     @property
@@ -329,12 +356,18 @@ class _MetaxStreamShim:
 
     @property
     def stream_id(self):
+        if self._selected:
+            return self._selected
         return 0 if self._real is None else self._real.stream_id
 
     @property
     def device_type(self):
-        # DeviceType::CUDA; only reachable when there is a real CUDA stream.
-        return 1 if self._real is None else self._real.device_type
+        # DeviceType::CUDA. The underlying object is a MetaX (CUDA-ABI) stream
+        # whose own device_type is PrivateUse1; reporting that makes
+        # torch.cuda.graph's stream restore fail in _cuda_setStream, which
+        # requires DeviceType::CUDA. Callers of a torch.cuda.Stream shim expect
+        # a CUDA stream, and maca's runtime accepts its handles as one.
+        return 1
 
     def record_event(self, event=None):
         if self._real is None:
@@ -358,6 +391,15 @@ class _MetaxStreamShim:
 
     def wait_stream(self, other):
         if self._real is None:
+            return None
+        if getattr(getattr(other, "device", None), "type", None) == "cuda":
+            # torch's Stream.wait_stream records an event on `other` and waits
+            # for it here. A CUDA-typed event cannot be waited by a flagos
+            # stream ("Event device type CUDA does not match blocking stream's
+            # device type FLAGOS"), and Inductor's cudagraph warmup takes
+            # exactly this path. A device synchronize orders against the same
+            # work, it is just the superset of the stream wait.
+            torch.cuda.synchronize()
             return None
         return self._real.wait_stream(other)
 
@@ -541,6 +583,48 @@ def patch_torch_cuda_for_metax():
     torch.cuda.default_stream = lambda device=None: _MetaxStreamShim(
         _device_index(device)
     )
+    # Memory stats. The CPU torch wheel builds neither torch._C._cuda_memoryStats
+    # nor _cuda_emptyCache, so every torch.cuda.memory_* query raises on a wheel
+    # that does not load the vendor libtorch (the native-host build). flagos
+    # delegates its allocator to the same CUDACachingAllocator pool, so route the
+    # queries there. Inductor's autotuner needs max_memory_allocated to size its
+    # benchmark scratch budget.
+    if not hasattr(torch._C, "_cuda_memoryStats") and hasattr(torch, "flagos"):
+        _flagos_mem = torch.flagos
+
+        def _memory_stats(device=None):
+            # Pass `device` through unchanged: flagos resolves None to the
+            # current device. _device_index(None) would pin it to device 0 and
+            # feed the wrong peak into Inductor's autotuner budget.
+            stats = dict(_flagos_mem.memory_stats(device))
+            for flat, nested in (
+                ("allocated_bytes", "allocated_bytes.all.current"),
+                ("peak_allocated_bytes", "allocated_bytes.all.peak"),
+                ("reserved_bytes", "reserved_bytes.all.current"),
+                ("peak_reserved_bytes", "reserved_bytes.all.peak"),
+            ):
+                if flat in stats:
+                    stats[nested] = stats[flat]
+            return stats
+
+        torch.cuda.memory_allocated = lambda device=None: _flagos_mem.memory_allocated(
+            device
+        )
+        torch.cuda.memory_reserved = lambda device=None: _flagos_mem.memory_reserved(
+            device
+        )
+        torch.cuda.memory_stats = _memory_stats
+        torch.cuda.max_memory_allocated = lambda device=None: _memory_stats(device).get(
+            "peak_allocated_bytes", 0
+        )
+        torch.cuda.max_memory_reserved = lambda device=None: _memory_stats(device).get(
+            "peak_reserved_bytes", 0
+        )
+        torch.cuda.empty_cache = _flagos_mem.empty_cache
+        torch.cuda.reset_peak_memory_stats = lambda device=None: (
+            _flagos_mem.reset_peak_memory_stats(device)
+        )
+        torch.cuda.reset_max_memory_allocated = torch.cuda.reset_peak_memory_stats
 
     # Inductor's autotuner constructs torch.cuda.Event directly. Its default
     # record path rejects the lightweight stream shim above, while flagos.Event
@@ -558,6 +642,40 @@ def patch_torch_cuda_for_metax():
     torch.cuda._exchange_device = _exchange_device
     torch.cuda._maybe_exchange_device = _exchange_device
 
+    # Track the stream selected through torch.cuda.set_stream. The flagos
+    # runtime has no setter of its own, so without this the raw-stream getter
+    # below keeps answering with the default stream while torch.cuda.graph has
+    # already made its capture stream current -- and every kernel is recorded
+    # outside the graph (an empty capture).
+    _prev_set_stream = torch.cuda.set_stream
+
+    def _metax_set_stream(stream):
+        index = _stream_index(stream)
+        if isinstance(stream, _MetaxStreamShim):
+            # Restoring a shim: read the stream it stands for, not the
+            # ``cuda_stream`` property (which now reports the current
+            # selection). Give the vendor side a CUDA-typed external stream
+            # over the same handle, so the graph replay (which launches on
+            # torch.cuda's current stream) and the kernels (which launch on the
+            # handle) stay ordered together; the bare flagos id would be
+            # misread as a CUDA pool id.
+            real = stream._real
+            handle = 0 if real is None else real.cuda_stream
+            if handle:
+                try:
+                    external = torch.cuda.ExternalStream(
+                        handle, device=torch.device("cuda", index)
+                    )
+                    _prev_set_stream(external)
+                except Exception:  # noqa: BLE001 - best effort, the handle stays
+                    pass
+            _selected_handles()[index] = handle
+            return
+        _prev_set_stream(stream)
+        _selected_handles()[index] = getattr(stream, "cuda_stream", None)
+
+    torch.cuda.set_stream = _metax_set_stream
+
     # triton reads torch._C._cuda_getCurrentRawStream(idx) -> raw handle.
     #
     # Ask the C++ runtime first and only fall back to the default stream when it
@@ -569,6 +687,15 @@ def patch_torch_cuda_for_metax():
     _orig_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
     def _current_raw_stream(idx=0):
+        # A stream selected through torch.cuda.set_stream wins: that is the
+        # capture stream inside torch.cuda.graph(). The selection is kept per
+        # thread and per device, like torch's own current-stream state; one
+        # process-wide handle would answer a query for another device or from
+        # another thread with the wrong stream.
+        index = 0 if idx is None else int(idx)
+        selected = _selected_handles().get(index)
+        if selected:
+            return selected
         # The optional MetaX shim can be installed before _C is loaded.
         native_stream = getattr(
             getattr(getattr(torch, "flagos", None), "_C", None),
@@ -576,10 +703,10 @@ def patch_torch_cuda_for_metax():
             None,
         )
         if native_stream is not None:
-            return native_stream(idx)
+            return native_stream(index)
         if _orig_raw_stream is not None:
             try:
-                return _orig_raw_stream(idx)
+                return _orig_raw_stream(index)
             except Exception:
                 pass
         return 0  # null/default stream, which the maca cu-bridge accepts
@@ -797,7 +924,23 @@ def _patch_cuda_tensor_ops(metax_path):
 
     _orig_zero = torch.Tensor.zero_
 
+    def _is_fake(tensor):
+        """True for FakeTensor, whose storage does not exist.
+
+        Inductor calls ``zero_()`` / ``fill_()`` on such tensors while lowering
+        (``torch._inductor/ir.py: ir_node_to_tensor``); the stock kernels handle
+        them through meta dispatch, while the data-pointer shims below raise
+        "Cannot access data pointer of Tensor (e.g. FakeTensor, ...)".
+        """
+        try:
+            from torch._subclasses.fake_tensor import FakeTensor
+        except ImportError:
+            return False
+        return isinstance(tensor, FakeTensor)
+
     def _is_metax_device_tensor(tensor):
+        if tensor.is_meta or _is_fake(tensor):
+            return False
         return tensor.is_cuda or tensor.device.type in ("flagos", "privateuseone")
 
     def _metax_zero_(self):
