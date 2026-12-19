@@ -42,6 +42,29 @@ def test_zero_pad_strided_tensor(dtype):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("spatial_dims", [1, 2], ids=["1d", "2d"])
+@pytest.mark.parametrize("all_zero", [False, True], ids=["asymmetric", "zero"])
+def test_reflection_pad_preserves_values_from_a_strided_input(spatial_dims, all_zero):
+    shape = (5, 2) if spatial_dims == 1 else (2, 5, 4)
+    base = torch.arange(torch.Size(shape).numel(), dtype=torch.float32).reshape(shape)
+    source = base.transpose(-1, -2)
+    padding = (1, 2) if spatial_dims == 1 else (2, 1, 1, 0)
+    if all_zero:
+        padding = (0,) * len(padding)
+
+    device = base.to("flagos:0").transpose(-1, -2)
+    assert not device.is_contiguous()
+    expected = F.pad(source, padding, mode="reflect")
+    actual = F.pad(device, padding, mode="reflect")
+
+    assert actual.device == device.device
+    assert actual.dtype == expected.dtype
+    assert actual.shape == expected.shape
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(device.cpu(), source, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_index_copy_preserves_output_layout():
     host = torch.arange(24, dtype=torch.float32).reshape(4, 6).t()
     device = host.to("flagos:0")
