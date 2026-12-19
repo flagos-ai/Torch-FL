@@ -1781,7 +1781,36 @@ at::Tensor PrivSoftmaxKernelMps(
       {self_c},
       out,
       ^MPSGraphTensor*(MPSGraph* graph, NSArray<MPSGraphTensor*>* args) {
-        return [graph softMaxWithTensor:args[0] axis:axis name:nil];
+        MPSGraphTensor* softmax = [graph softMaxWithTensor:args[0] axis:axis name:nil];
+        MPSGraphTensor* maximum =
+            [graph reductionMaximumPropagateNaNWithTensor:args[0] axis:axis name:nil];
+        if (softmax == nil || maximum == nil) {
+          return nil;
+        }
+        // Keep the reduction dimension as a singleton for broadcasting.
+        NSMutableArray<NSNumber*>* row_shape =
+            [NSMutableArray arrayWithArray:args[0].shape];
+        [row_shape replaceObjectAtIndex:axis withObject:@1];
+        maximum = [graph reshapeTensor:maximum
+                              withShape:row_shape
+                                   name:nil];
+        if (maximum == nil) {
+          return nil;
+        }
+        // Subtracting a non-finite maximum from itself produces the NaN.
+        MPSGraphTensor* difference =
+            [graph subtractionWithPrimaryTensor:maximum secondaryTensor:maximum name:nil];
+        if (difference == nil) {
+          return nil;
+        }
+        MPSGraphTensor* invalid_row = [graph isNaNWithTensor:difference name:nil];
+        if (invalid_row == nil) {
+          return nil;
+        }
+        return [graph selectWithPredicateTensor:invalid_row
+                           truePredicateTensor:difference
+                          falsePredicateTensor:softmax
+                                          name:nil];
       });
   if (!ran) {
     return mps::MpsSoftmaxOnHost(self, dim, half_to_float);
