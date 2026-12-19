@@ -19,6 +19,27 @@ def test_concat_strided_tensors(dtype):
 
 
 @pytest.mark.anyplatform
+def test_sdpa_propagates_fake_tensor_metadata():
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+
+    host = torch.zeros((1, 2, 17, 64), dtype=torch.bfloat16)
+    device = host.to("flagos:0")
+    expected = F.scaled_dot_product_attention(host, host, host)
+    expected = expected.transpose(1, 2).contiguous()
+
+    with FakeTensorMode() as mode:
+        fake = mode.from_tensor(device)
+        actual = F.scaled_dot_product_attention(fake, fake, fake)
+        actual = actual.transpose(1, 2).contiguous()
+
+    assert isinstance(actual, FakeTensor)
+    assert actual.device == device.device
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    assert actual.stride() == expected.stride()
+
+
+@pytest.mark.anyplatform
 def test_nonzero_resolves_grid_for_expanded_mask():
     host = (torch.arange(31) % 7 == 0).reshape(1, 31, 1)
     device = host.to("flagos:0").expand(1, 31, 257)

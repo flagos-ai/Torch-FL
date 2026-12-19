@@ -435,6 +435,13 @@ bool FusedAttentionEligible(
 }
 #endif
 
+bool RequiresComposite(const at::Tensor& tensor) {
+  const auto keys = tensor.key_set();
+  return keys.has(c10::DispatchKey::Python) ||
+      keys.has(c10::DispatchKey::Functionalize) ||
+      tensor.unsafeGetTensorImpl()->has_symbolic_sizes_strides();
+}
+
 at::Tensor WrapperScaledDotProductAttention(
     const at::Tensor& query,
     const at::Tensor& key,
@@ -444,6 +451,14 @@ at::Tensor WrapperScaledDotProductAttention(
     bool is_causal,
     std::optional<double> scale,
     bool enable_gqa) {
+  // The fused kernels require concrete shapes and storage. Keep symbolic or
+  // Python-dispatched tensors in the ATen composite, whose leaves can dispatch
+  // to FakeTensor and functionalization before touching data.
+  if (RequiresComposite(query) || RequiresComposite(key) ||
+      RequiresComposite(value) || (attn_mask && RequiresComposite(*attn_mask))) {
+    return at::native::scaled_dot_product_attention(
+        query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa);
+  }
 #if defined(USE_CAMBRICON) && defined(FLAGOS_CAMBRICON_CNNL_EXTRA)
   // Cambricon's fused kernel, ahead of the training-path check below.
   //
