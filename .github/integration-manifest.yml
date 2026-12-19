@@ -169,9 +169,7 @@ steps:
       python -m pytest tests/integration/ops/
       -m "(dcu or main_ops) and not flaggems and not flaggems_python and not flaggems_cpp"
       -k "not test_zeros_keeps_complex_dtype
-      and not test_abs_of_complex_is_real_and_correct
       and not test_ones_and_fill_keep_complex_dtype
-      and not test_complex_escape_leaves_the_float_route_alone
       and not test_running_statistics_are_updated_in_place"
       -v -s --tb=short
 

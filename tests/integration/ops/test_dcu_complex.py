@@ -12,21 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DCU complex-dtype routing and device-residency regression tests (issue #540).
-
-Two separate defects met on the shipped DCU wheel:
-
-* the wheel's dtype converter had no complex arm, so a factory that asked for
-  ``complex64``/``complex128`` reached FlagGems with ``dtype=None`` and came
-  back as ``float32`` -- a silent wrong answer, not an error;
-* FlagGems' HCU Triton backend has no complex pointer type, so even with the
-  dtype preserved the call fails inside the compiler.
-
-The fix names complex in the converter and adds DCU to the runtime dtype
-escape, which reroutes the complex call to the CUDA boxing kernels. The other
-half of the contract is that the escape must be *dtype-scoped*: the float route
-stays exactly where the conf put it.
-"""
+"""Hygon complex-dtype routing and device-residency regressions."""
 
 import os
 import subprocess
@@ -36,13 +22,15 @@ import pytest
 import torch
 import torch_fl
 
+from tests.integration.ops.backend_conf import routed_backend
+
 
 pytestmark = pytest.mark.main_ops
 
 
 def _require_dcu() -> None:
     if not torch_fl.backend_config_path().endswith("backends_hygon.conf"):
-        pytest.skip("requires the DCU boxing runtime")
+        pytest.skip("requires the Hygon runtime")
     if torch_fl.flagos.device_count() < 1:
         pytest.skip("DCU device is unavailable")
 
@@ -80,6 +68,53 @@ def test_abs_of_complex_is_real_and_correct(dtype, real_dtype):
     torch.testing.assert_close(result.cpu(), torch.abs(host))
 
 
+@pytest.mark.parametrize(
+    "dtype,exponent,rtol",
+    [(torch.complex64, 80, 2e-6), (torch.complex128, 600, 2e-12)],
+)
+@pytest.mark.parametrize("layout", ["transposed", "stepped-offset", "empty"])
+def test_complex_abs_preserves_special_values_and_layout(dtype, exponent, rtol, layout):
+    _require_dcu()
+    large, small = 2.0**exponent, 2.0**-exponent
+    inf, nan = float("inf"), float("nan")
+    host = torch.tensor(
+        [
+            [
+                3 + 4j,
+                complex(-0.0, -0.0),
+                complex(large, -large),
+                complex(small, small),
+            ],
+            [
+                complex(inf, -inf),
+                complex(inf, nan),
+                complex(nan, -inf),
+                complex(-inf, 4),
+            ],
+            [complex(nan, 0), complex(0, nan), complex(nan, nan), 1 - 1j],
+        ],
+        dtype=dtype,
+    )
+    if layout == "stepped-offset":
+        host = torch.stack((torch.zeros_like(host), host), dim=-1).flatten(1)
+    device = host.to("flagos:0")
+
+    def view(tensor):
+        if layout == "transposed":
+            return tensor.as_strided((4, 3), (1, 4))
+        if layout == "stepped-offset":
+            return tensor.as_strided((3, 4), (8, 2), 1)
+        return tensor.as_strided((4, 0), (1, 4))
+
+    expected = view(host).abs()
+    result = view(device).abs()
+    assert result.device == device.device
+    assert result.stride() == expected.stride()
+    actual = result.cpu()
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=0, equal_nan=True)
+    assert not torch.signbit(actual[expected == 0]).any()
+
+
 @pytest.mark.parametrize("dtype", (torch.complex64, torch.complex128))
 def test_ones_and_fill_keep_complex_dtype(dtype):
     """`ones` composes through `fill_`; both divert through the same escape."""
@@ -94,30 +129,31 @@ def test_ones_and_fill_keep_complex_dtype(dtype):
     torch.testing.assert_close(filled.cpu(), torch.full((3,), 1 + 2j, dtype=dtype))
 
 
-def test_complex_escape_leaves_the_float_route_alone():
-    """The runtime dtype escape must be dtype-scoped, not route-wide."""
+def test_complex_abs_keeps_the_configured_route():
     _require_dcu()
     code = """
 import torch_fl
 import torch
 
-for dtype in (torch.float32, torch.complex64):
-    value = torch.ones(4, dtype=dtype, device="flagos:0")
-    torch.abs(value)
+torch.ops.flagos.strict_host_routes(True)
+torch.abs(torch.tensor([-3., 4.]).to("flagos:0"))
+torch.abs(torch.tensor([3 + 4j], dtype=torch.complex64).to("flagos:0"))
 """
     result = subprocess.run(
         [sys.executable, "-c", code],
-        env={**os.environ, "FLAGOS_LOG": "dispatch"},
+        env={**os.environ, "FLAGOS_LOG": "dispatch,fallback"},
         capture_output=True,
         text=True,
     )
     assert result.returncode == 0, result.stderr
+    assert "[flagos cpu_fallback]" not in result.stderr, result.stderr
     routes = [
         line
         for line in result.stderr.splitlines()
         if line.startswith("[flagos dispatch] abs -> ")
     ]
-    assert routes == [
-        "[flagos dispatch] abs -> flagos_python",
-        "[flagos dispatch] abs -> boxing",
-    ], result.stderr
+    expected = [
+        f"[flagos dispatch] abs -> {routed_backend('abs', dtype=dtype)}"
+        for dtype in ("Float", "ComplexFloat")
+    ]
+    assert routes == expected, result.stderr
