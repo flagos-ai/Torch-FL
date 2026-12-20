@@ -19,6 +19,11 @@
 #include <mutex>
 #include <unordered_map>
 
+#if defined(FLAGOS_NATIVE_CUDA_CONTEXT) && !defined(FLAGOS_ACCEL_PPU)
+#include "owned_stream.h"
+#define FLAGOS_TRACK_NVIDIA_STREAMS 1
+#endif
+
 // The CUDA stream registry.
 //
 // Everything else in this file talks to CUDA's C runtime and to nothing else, and the
@@ -44,6 +49,31 @@
 namespace {
 
 thread_local std::unordered_map<int, cudaStream_t> current_streams;
+
+#ifdef FLAGOS_TRACK_NVIDIA_STREAMS
+struct OwnedStreams {
+  std::mutex mutex;
+  std::unordered_map<Stream_t, uint64_t> streams;
+  uint64_t next = 2;  // 1 is reserved for the permanent default stream.
+};
+
+OwnedStreams& owned_streams() {
+  static auto* state = new OwnedStreams;
+  return *state;
+}
+
+void track_stream(Stream_t stream) {
+  auto& state = owned_streams();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  state.streams[stream] = state.next++;
+}
+
+uint64_t generation_locked(const OwnedStreams& state, Stream_t stream) {
+  if (reinterpret_cast<cudaStream_t>(stream) == cudaStreamLegacy) return 1;
+  auto it = state.streams.find(stream);
+  return it == state.streams.end() ? 0 : it->second;
+}
+#endif
 
 #if !defined(FLAGOS_NATIVE_CUDA_CONTEXT)
 std::mutex stream_mutex;
@@ -103,6 +133,25 @@ cudaStream_t get_default_stream(int device) {
 
 }  // namespace
 
+#ifdef FLAGOS_TRACK_NVIDIA_STREAMS
+namespace c10::flagos::nvidia {
+uint64_t StreamGeneration(Stream_t stream) {
+  auto& state = owned_streams();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  return generation_locked(state, stream);
+}
+
+Error_t RecordOwnedEvent(Stream_t stream, uint64_t generation, Event_t event) {
+  auto& state = owned_streams();
+  // Hold the lifetime lock from the check through enqueue. StreamDestroy
+  // cannot invalidate the handle in between.
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (!generation || generation_locked(state, stream) != generation) return ErrorNotSupported;
+  return ::EventRecord(event, stream);
+}
+}  // namespace c10::flagos::nvidia
+#endif
+
 Stream_t GetDefaultStreamForDevice(int device) {
   return reinterpret_cast<Stream_t>(get_default_stream(device));
 }
@@ -128,11 +177,17 @@ Error_t StreamCreateWithPriority(
     int priority) {
   cudaError_t err = cudaStreamCreateWithPriority(
       (cudaStream_t*)stream, flags, priority);
+#ifdef FLAGOS_TRACK_NVIDIA_STREAMS
+  if (err == cudaSuccess) track_stream(*stream);
+#endif
   return (err == cudaSuccess) ? Success : ErrorUnknown;
 }
 
 Error_t StreamCreate(Stream_t* stream) {
   cudaError_t err = cudaStreamCreate((cudaStream_t*)stream);
+#ifdef FLAGOS_TRACK_NVIDIA_STREAMS
+  if (err == cudaSuccess) track_stream(*stream);
+#endif
   return (err == cudaSuccess) ? Success : ErrorUnknown;
 }
 
@@ -142,6 +197,13 @@ Error_t StreamGetPriority(Stream_t stream, int* priority) {
 }
 
 Error_t StreamDestroy(Stream_t stream) {
+#ifdef FLAGOS_TRACK_NVIDIA_STREAMS
+  {
+    auto& state = owned_streams();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.streams.erase(stream);
+  }
+#endif
   cudaError_t err = cudaStreamDestroy((cudaStream_t)stream);
   return (err == cudaSuccess) ? Success : ErrorUnknown;
 }

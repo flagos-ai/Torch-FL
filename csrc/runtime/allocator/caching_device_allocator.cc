@@ -54,11 +54,68 @@
 #include <limits>
 #include <flagos_env.h>
 
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+#include <runtime/accelerator/nvidia/owned_stream.h>
+#endif
+
 namespace c10::flagos {
 
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 namespace {
 constexpr size_t kMaxSplitSize = 128ull << 20;
+
+// On the last allocation attempt before flushing, allow bounded internal
+// fragmentation. A larger tail is useful only if try_split_block can keep it.
+bool pressure_fit(const Block& block, size_t size) {
+  if (block.allocated || block.is_split() || block.size < size) return false;
+  const size_t tail = block.size - size;
+  return tail <= std::max(kLargeBuffer, size / 4) ||
+      (size >= kMaxSplitSize && tail >= kMaxSplitSize);
+}
+
+// Prefer one segment that covers the deficit. Otherwise release the largest
+// eligible segment first to minimize synchronous driver calls.
+Block* find_releasable_segment(const BlockPool& pool, size_t deficit) {
+  Block* fit = nullptr;
+  Block* largest = nullptr;
+  for (Block* block : pool.blocks) {
+    if (block->allocated || block->event_count || block->is_split()) continue;
+    if (block->size >= deficit) {
+      if (!fit || block->size < fit->size) fit = block;
+    } else if (!largest || block->size > largest->size) {
+      largest = block;
+    }
+  }
+  return fit ? fit : largest;
+}
+
+Block* take_whole_segment(BlockPool& pool, Stream_t stream, size_t size) {
+  Block* best = nullptr;
+  for (Block* block : pool.blocks) {
+    if (block->event_count || !pressure_fit(*block, size)) continue;
+    if (block->stream == stream) {
+      best = block;
+      break;  // pool is ordered by stream, size and address
+    }
+    if (block->stream_generation && (!best || block->size < best->size)) best = block;
+  }
+  if (!best) return nullptr;
+  if (best->stream != stream) {
+    Event_t ready = nullptr;
+    TORCH_CHECK(::EventCreateWithFlags(&ready, cudaEventDisableTiming) == Success,
+                "CUDA allocator event creation failed");
+    auto status = nvidia::RecordOwnedEvent(best->stream, best->stream_generation, ready);
+    if (status == Success) status = ::StreamWaitEvent(stream, ready, 0);
+    const auto destroyed = ::EventDestroy(ready);
+    TORCH_CHECK(destroyed == Success, "CUDA allocator event destruction failed");
+    if (status == ErrorNotSupported) return nullptr;
+    TORCH_CHECK(status == Success, "CUDA allocator stream transfer failed");
+    best->stream_generation = nvidia::StreamGeneration(stream);
+  }
+  pool.blocks.erase(best);
+  best->stream = stream;
+  return best;
+}
 }
 #endif
 
@@ -492,7 +549,56 @@ bool CachingDeviceAllocator::alloc_from_device(
     size_t available = 0, total = 0;
     if (backend_->get_memory_info(&available, &total) == Success &&
         available < alloc_size + std::min<size_t>(total / 32, 1ull << 30)) {
-      release_cached_blocks(state);
+      if (size >= kLargeBuffer && &pool == &state.large_blocks) {
+        if ((*out = take_whole_segment(pool, stream, size))) return true;
+      }
+      // A released segment may still have consumers on other streams.
+      // Order reuse after all of them on its owning stream.
+      if (size >= kMaxSplitSize && &pool == &state.large_blocks) {
+        auto& pending = state.outstanding_events;
+        auto found = std::find_if(pending.begin(), pending.end(), [&](const auto& entry) {
+          const Block* block = entry.second;
+          return block->pool == &pool && block->stream == stream && pressure_fit(*block, size);
+        });
+        if (found != pending.end()) {
+          Block* block = found->second;
+          for (const auto& [event, owner] : pending) {
+            if (owner != block) continue;
+            auto status = cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(stream),
+                                              reinterpret_cast<cudaEvent_t>(event), 0);
+            TORCH_CHECK(status == cudaSuccess, "CUDA allocator event wait failed: ",
+                        cudaGetErrorString(status));
+          }
+          auto end = std::remove_if(pending.begin(), pending.end(), [&](const auto& entry) {
+            if (entry.second != block) return false;
+            backend_->event_destroy(entry.first);
+            --block->event_count;
+            return true;
+          });
+          pending.erase(end, pending.end());
+          TORCH_INTERNAL_ASSERT(block->event_count == 0);
+          pool.blocks.erase(block);
+          *out = block;
+          return true;
+        }
+      }
+      // Keep unrelated cached segments hot. Purging the entire cache here
+      // forces the next iteration to repeat every malloc and device fence.
+      const size_t target = alloc_size + std::min<size_t>(total / 32, 1ull << 30);
+      while (available < target) {
+        auto* block = find_releasable_segment(state.large_blocks, target - available);
+        if (!block) {
+          release_cached_blocks(state);
+          break;
+        }
+        TORCH_CHECK(backend_->device_free(block->ptr) == Success,
+                    "CUDA allocator failed to release a cached segment");
+        state.large_blocks.blocks.erase(block);
+        state.stats.bytes_reserved -= block->size;
+        state.stats.num_device_free++;
+        available += block->size;
+        delete block;
+      }
     }
   }
 #endif
@@ -517,6 +623,10 @@ bool CachingDeviceAllocator::alloc_from_device(
       std::max(state.stats.peak_reserved, state.stats.bytes_reserved);
 
   Block* block = new Block(device, stream, alloc_size, &pool, ptr);
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (alloc_size >= kLargeBuffer && &pool == &state.large_blocks)
+    block->stream_generation = nvidia::StreamGeneration(stream);
+#endif
   *out = block;
   return true;
 }
@@ -546,6 +656,10 @@ void CachingDeviceAllocator::try_split_block(Block* block, size_t size) {
       block->pool,
       static_cast<char*>(block->ptr) + size);
 
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  // Only whole segments migrate, so all fragments share one lifetime.
+  remaining_block->stream_generation = block->stream_generation;
+#endif
   remaining_block->prev = block;
   remaining_block->next = block->next;
   if (block->next) {
