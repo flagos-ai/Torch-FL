@@ -535,6 +535,54 @@ def test_bf16_vae_convolution(spatial):
 
 
 @pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+@pytest.mark.parametrize("spatial", [(16, 24), (4, 16, 24)])
+@torch.no_grad()
+def test_benchmark_convolution_reuses_layout_without_reusing_input(spatial):
+    conv = F.conv2d if len(spatial) == 2 else F.conv3d
+    weight = torch.ones(16, 16, *([3] * len(spatial)), dtype=torch.bfloat16)
+    bias = torch.arange(16, dtype=torch.bfloat16)
+    with torch.Stream(device="flagos:0"):
+        w, b = weight.to("flagos:0"), bias.to("flagos:0")
+        for benchmark, deterministic, scale in (
+            (True, False, 1),
+            (True, False, -1),
+            (True, True, 2),
+            (False, False, -2),
+        ):
+            x = torch.full((1, 16, *spatial), scale, dtype=torch.bfloat16)
+            expected = conv(x.float(), weight.float(), stride=2, padding=1).bfloat16()
+            expected.add_(bias.view(1, -1, *([1] * len(spatial))))
+            with torch.backends.cudnn.flags(
+                enabled=True, benchmark=benchmark, deterministic=deterministic
+            ):
+                actual = conv(x.to("flagos:0"), w, b, stride=2, padding=1)
+                assert torch.equal(actual.cpu(), expected)
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+@pytest.mark.parametrize("spatial", [(9, 13), (3, 9, 13)])
+@torch.no_grad()
+def test_benchmark_convolution_singleton_strides(spatial):
+    conv = F.conv2d if len(spatial) == 2 else F.conv3d
+    weight = torch.ones(16, 16, *([1] * len(spatial)), dtype=torch.bfloat16)
+    with torch.Stream(device="flagos:0"):
+        w = weight.to("flagos:0")
+        for leading, value in ((100000, 1), (0, 2), (30000, -1)):
+            x = torch.full(
+                (1, 16, *spatial), value, dtype=torch.bfloat16, device="flagos:0"
+            )
+            if len(spatial) == 2:
+                x = x.contiguous(memory_format=torch.channels_last)
+            x = x.as_strided(x.shape, (leading, *x.stride()[1:]))
+            with torch.backends.cudnn.flags(
+                enabled=True, benchmark=True, deterministic=False
+            ):
+                result = conv(x, w)
+            reference = torch.full((1, 16, *spatial), 16 * value, dtype=weight.dtype)
+            assert torch.equal(result.cpu(), reference)
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
 def test_async_assert_on_side_stream():
     device = torch.device("flagos", 0)
     with torch.Stream(device=device) as stream:
@@ -555,6 +603,70 @@ def test_block_mask_cast_and_log_out():
     actual = values.to(device)
     torch.log(actual, out=actual)
     torch.testing.assert_close(actual.cpu(), values.log())
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+@pytest.mark.parametrize("variant", ["broadcast", "dense", "empty", "transpose"])
+def test_where_preserves_broadcast_and_float_bits(variant):
+    lhs = torch.tensor([-(1 << 31), 0x7FC00009, -1, 0], dtype=torch.int32).view(
+        torch.float32
+    )
+    mask = torch.tensor([True, True, False, False])
+    rhs = torch.tensor(-2.0)
+    if variant == "broadcast":
+        mask = mask.reshape(1, 4, 1, 1, 1)
+        lhs = lhs.expand(3, 1, 5, 3, 4)
+        rhs = torch.randn(1, 4, 1, 3, 1)
+    elif variant == "dense":
+        rhs = lhs.flip(0)
+    elif variant == "empty":
+        lhs = lhs.expand(0, 4)
+    else:
+        lhs = lhs.repeat(9, 1).t()
+        mask = mask[:, None]
+    expected = torch.where(mask, lhs, rhs)
+    with torch.Stream(device="flagos:0"):
+        args = [x.to("flagos:0") for x in (mask, lhs, rhs)]
+        before = enqueue_origins()
+        result = torch.where(*args)
+        assert enqueue_origins() == before
+        assert result.stride() == expected.stride()
+        assert torch.equal(result.cpu().view(torch.int32), expected.view(torch.int32))
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("widths", [(320, 3072, 8192), (5, 113, 7)])
+def test_split_with_sizes_copy_out_on_side_stream(dtype, widths):
+    host = torch.arange(8 * sum(widths)).reshape(8, -1).to(dtype)
+    expected = host.split(widths, dim=1)
+    with torch.flagos.device(0), torch.flagos.stream(torch.flagos.Stream()):
+        src = host.to("flagos:0")
+        pieces = [src.new_empty((8, width)) for width in widths]
+        torch.split_with_sizes_copy(src, widths, dim=-1, out=pieces)
+        for got, ref in zip(pieces, expected, strict=True):
+            assert torch.equal(got.cpu(), ref)
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("width", [5, 2048])
+def test_chunk_cat_out_pads_each_tensor(out_dtype, width):
+    inputs = [
+        torch.arange(5 * width).reshape(5, width).bfloat16(),
+        torch.arange(4 * width).reshape(2, 2, width).bfloat16(),
+    ]
+    expected = torch.empty(3, 4 * width, dtype=out_dtype)
+    torch._chunk_cat(inputs, dim=0, num_chunks=3, out=expected)
+    with torch.flagos.device(0), torch.flagos.stream(torch.flagos.Stream()):
+        actual = torch.ones_like(expected, device="flagos:0")
+        before = actual._version
+        returned = torch._chunk_cat(
+            [x.to("flagos:0") for x in inputs], dim=0, num_chunks=3, out=actual
+        )
+        assert returned is actual
+        assert actual._version == before + 1
+        assert torch.equal(actual.cpu(), expected)
 
 
 @pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")

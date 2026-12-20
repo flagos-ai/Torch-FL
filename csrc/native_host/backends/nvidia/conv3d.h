@@ -9,6 +9,8 @@
 #include <flagos.h>
 #include <map>
 
+#include "conv_benchmark.h"
+
 namespace flagos::nvidia {
 namespace {
 
@@ -82,14 +84,25 @@ at::Tensor TryConv3d(const at::Tensor& input, const at::Tensor& weight,
       bytes > static_cast<size_t>(INT64_MAX)) return {};
   const auto a = input.contiguous(memory_format);
   const auto b = weight.contiguous(memory_format);
-  auto workspace = at::empty({static_cast<int64_t>(bytes)}, input.options().dtype(at::kByte));
   std::vector<int64_t> shape(out, out + rank);
-  auto result = at::empty(shape, input.options().memory_format(memory_format));
-  const float alpha = 1, beta = 0;
-  auto status = cudnnConvolutionForward(handle, &alpha, x, a.const_data_ptr(), w, b.const_data_ptr(),
-      conv, algo, workspace.mutable_data_ptr(), bytes, &beta, y, result.mutable_data_ptr());
-  if (status == CUDNN_STATUS_NOT_SUPPORTED) return {};
-  TORCH_CHECK(status == CUDNN_STATUS_SUCCESS, "cuDNN Conv3d: ", cudnnGetErrorString(status));
+  at::Tensor result;
+  bool executed = false;
+#if CUDNN_MAJOR >= 9
+  if (conv_benchmark::Enabled()) {
+    result = at::empty(shape, input.options().memory_format(memory_format));
+    executed = conv_benchmark::Execute(
+        handle, stream, a, b, result, padding, stride, dilation, channels_last, bytes);
+  }
+#endif
+  if (!executed) {
+    auto workspace = at::empty({static_cast<int64_t>(bytes)}, input.options().dtype(at::kByte));
+    if (!result.defined()) result = at::empty(shape, input.options().memory_format(memory_format));
+    const float alpha = 1, beta = 0;
+    auto status = cudnnConvolutionForward(handle, &alpha, x, a.const_data_ptr(), w, b.const_data_ptr(),
+        conv, algo, workspace.mutable_data_ptr(), bytes, &beta, y, result.mutable_data_ptr());
+    if (status == CUDNN_STATUS_NOT_SUPPORTED) return {};
+    TORCH_CHECK(status == CUDNN_STATUS_SUCCESS, "cuDNN Conv3d: ", cudnnGetErrorString(status));
+  }
   if (bias && bias->defined()) {
     std::vector<int64_t> broadcast(rank, 1);
     broadcast[1] = out[1];
