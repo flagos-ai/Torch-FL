@@ -818,10 +818,26 @@ def get_device_properties(device=None):
         device: device index, `torch.device`, `"<type>[:<index>]"` string, or
             None for the current device. Matches `torch.cuda.get_device_properties`.
     """
-    return _get_device_properties(_device_index(device))
+    index = _device_index(device)
+    if torch.compiler.is_dynamo_compiling():
+        # Folding the object itself gives it a ConstantSource. Dynamo cannot
+        # install the HASATTR guard used by getattr(props, name, default) on
+        # that source. Fold only the hardware query and build the property
+        # object in the traced frame, keeping the device index guarded.
+        cls, fields = _device_property_fields(index)
+        props = object.__new__(cls)
+        for name, value in fields:
+            setattr(props, name, value)
+        return props
+    return _get_device_properties(index)
 
 
 @torch.compiler.assume_constant_result
+def _device_property_fields(index: int):
+    props = _get_device_properties(index)
+    return type(props), tuple(vars(props).items())
+
+
 def _get_device_properties(index: int):
     _ensure_accelerator_ready()
     if build_info().vendor == "nvidia":
