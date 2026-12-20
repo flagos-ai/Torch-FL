@@ -35,6 +35,12 @@ cudaError_t LaunchDivide(const void* left, const void* right, void* output, int6
                          bool fp16, PointwiseLayout layout, cudaStream_t stream);
 cudaError_t LaunchBinary(BinaryOp op, const void* left, const void* right, void* output,
                           int64_t count, bool bf16, PointwiseLayout layout, cudaStream_t stream);
+cudaError_t LaunchWhere(const void* condition, const void* left, const void* right, void* output,
+                         int64_t count, WhereLayout layout, cudaStream_t stream);
+cudaError_t LaunchIntegerScale(const void* input, void* output, int64_t count, int64_t scale,
+                               bool wide, cudaStream_t stream);
+cudaError_t LaunchFloatProduct(const void* input, const void* mask, float scale, void* output,
+                               int64_t count, PointwiseLayout layout, cudaStream_t stream);
 cudaError_t LaunchOrderedGelu(const void* input, const void* gradient, void* output,
                                int64_t count, bool fp16, cudaStream_t stream);
 cudaError_t LaunchOrderedAddProduct(float* input, const float* left, const float* right,
@@ -50,7 +56,7 @@ at::Tensor TryPointwise(PointwiseOp op, const at::Tensor& input, float scalar) {
   const auto dtype = input.scalar_type();
   const bool bf16 = dtype == at::kBFloat16;
   const bool sdk_dtype = dtype == at::kFloat ||
-      (bf16 && (op == PointwiseOp::Silu || op == PointwiseOp::Sqrt));
+      (bf16 && (op == PointwiseOp::Silu || op == PointwiseOp::Sqrt || op == PointwiseOp::Scale));
   if (!input.device().is_privateuseone() || input.layout() != at::kStrided ||
       input.is_neg() || input.has_names() || !input.is_non_overlapping_and_dense() ||
       !sdk_dtype) {
@@ -109,8 +115,82 @@ at::Tensor TryDivide(const at::Tensor& left, const at::Tensor& right) {
   return iter.output();
 }
 
+namespace {
+// Multiplying a floating-point value by a mask differs from selecting
+// zero for a false lane (negative zero, infinity and NaN). Keep both
+// operands in their original storage and use FP32 arithmetic.
+at::Tensor FloatProduct(const at::Tensor& input, const at::Tensor& mask, float scale,
+                        bool mask_first = false) {
+  const auto device = input.device();
+  if (!OrderedTensor(input, device) || input.is_nested() || input._is_zerotensor() ||
+      (mask.defined() && (!OrderedTensor(mask, device, at::kBool) ||
+                          mask.is_nested() || mask._is_zerotensor()))) return {};
+  const c10::DeviceGuard guard(device);
+  auto result = at::empty({0}, input.options());
+  at::TensorIteratorConfig config;
+  config.check_all_same_dtype(false).add_output(result);
+  if (mask_first) config.add_const_input(mask);
+  config.add_const_input(input);
+  if (mask.defined() && !mask_first) config.add_const_input(mask);
+  auto iter = config.build();
+  if (!iter.numel()) return iter.output();
+  if (iter.ndim() > PointwiseLayout::max_dimensions || !iter.can_use_32bit_indexing()) return {};
+  const int input_arg = mask_first ? 2 : 1;
+  const int mask_arg = mask_first ? 1 : 2;
+  PointwiseLayout layout{};
+  if (!iter.is_contiguous()) {
+    layout.dimensions = iter.ndim();
+    for (int dim = 0; dim < iter.ndim(); ++dim) {
+      layout.sizes[dim] = iter.shape()[dim];
+      layout.strides[0][dim] = iter.strides(0)[dim] / sizeof(float);
+      layout.strides[1][dim] = iter.strides(input_arg)[dim] / sizeof(float);
+      if (mask.defined()) layout.strides[2][dim] = iter.strides(mask_arg)[dim];
+    }
+  }
+  auto status = LaunchFloatProduct(iter.data_ptr(input_arg),
+      mask.defined() ? iter.data_ptr(mask_arg) : nullptr, scale, iter.data_ptr(0),
+      iter.numel(), layout, CurrentStream(device));
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA FP32 product failed: ", cudaGetErrorString(status));
+  return iter.output();
+}
+}  // namespace
+
 at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& right) {
+  // Python literals arrive as wrapped CPU numbers. Pass the
+  // value directly to the device kernel, without specializing on its value.
+  if (op == BinaryOp::Multiply && (left.is_cpu() || right.is_cpu())) {
+    const auto& scalar = left.is_cpu() ? left : right;
+    const auto& input = left.is_cpu() ? right : left;
+    if (scalar.dim() != 0 || !scalar.unsafeGetTensorImpl()->is_wrapped_number() ||
+        !input.is_privateuseone() || input.is_nested() || input._is_zerotensor()) return {};
+    const auto dtype = input.scalar_type();
+    const bool integer = scalar.scalar_type() == at::kLong;
+    if ((dtype == at::kFloat || dtype == at::kBFloat16) && (integer || scalar.is_floating_point())) {
+      const float value = integer ? static_cast<float>(scalar.item<int64_t>()) :
+                                    static_cast<float>(scalar.item<double>());
+      if (dtype == at::kFloat && !input.is_non_overlapping_and_dense())
+        return FloatProduct(input, {}, value);
+      return TryPointwise(PointwiseOp::Scale, input, value);
+    }
+    if (!integer || (dtype != at::kInt && dtype != at::kLong) ||
+        input.layout() != at::kStrided || input.is_neg() || input.has_names() ||
+        !input.is_non_overlapping_and_dense()) return {};
+    const c10::DeviceGuard guard(input.device());
+    auto result = at::empty_like(input, {}, c10::MemoryFormat::Preserve);
+    if (!input.numel()) return result;
+    auto status = LaunchIntegerScale(input.const_data_ptr(), result.mutable_data_ptr(),
+                                     input.numel(), scalar.item<int64_t>(), dtype == at::kLong,
+                                     CurrentStream(input.device()));
+    TORCH_CHECK(status == cudaSuccess, "NVIDIA integer scale failed: ", cudaGetErrorString(status));
+    return result;
+  }
   const auto dtype = left.scalar_type();
+  if (op == BinaryOp::Multiply) {
+    if (dtype == at::kFloat && right.scalar_type() == at::kBool)
+      return FloatProduct(left, right, 0);
+    if (dtype == at::kBool && right.scalar_type() == at::kFloat)
+      return FloatProduct(right, left, 0, true);
+  }
   const bool high_rank_bf16 = HighRankBFloat16(left, right);
   if (op != BinaryOp::Multiply && !high_rank_bf16) return {};
   const auto device = left.device();
@@ -132,11 +212,15 @@ at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& righ
   } else {
     auto iterator = at::TensorIterator::binary_op(output, left, right);
     if (!iterator.is_contiguous()) {
-      // High-rank broadcasts use the same precompiled kernel for every
-      // shape. Keep the tiled path for other large unordered products.
-      const bool ordered = dtype == at::kFloat && at::globalContext().deterministicAlgorithms();
+      // FP32 broadcasts use the same precompiled layout kernel in both
+      // modes. Specializing a Triton kernel on each new stride tuple is
+      // expensive when sequence lengths vary between batches.
+      const bool dense_rows = iterator.shape()[0] % 8 == 0 &&
+          iterator.strides(0)[0] == 2 && iterator.strides(1)[0] == 2 &&
+          iterator.strides(2)[0] == 2;
       if (iterator.ndim() > PointwiseLayout::max_dimensions ||
-          (!ordered && !high_rank_bf16 && iterator.numel() > (1 << 20)) ||
+          (dtype != at::kFloat && !high_rank_bf16 && !dense_rows &&
+           iterator.numel() > (1 << 20)) ||
           !iterator.can_use_32bit_indexing()) {
         return {};
       }
@@ -158,6 +242,42 @@ at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& righ
   TORCH_CHECK(status == cudaSuccess, "NVIDIA SDK binary operation failed: ",
               cudaGetErrorString(status));
   return output;
+}
+
+at::Tensor TryWhere(const at::Tensor& condition, const at::Tensor& self, const at::Tensor& other) {
+  const auto device = self.device();
+  if (!OrderedTensor(condition, device, at::kBool) || !OrderedTensor(self, device) ||
+      !OrderedTensor(other, device)) return {};
+  for (const auto* t : {&condition, &self, &other}) {
+    if (t->is_nested() || t->_is_zerotensor()) return {};
+  }
+  const c10::DeviceGuard guard(device);
+  auto result = at::empty({0}, self.options());
+  auto iter = at::TensorIteratorConfig()
+      .check_all_same_dtype(false)
+      .add_output(result)
+      .add_const_input(condition)
+      .add_const_input(self)
+      .add_const_input(other)
+      .build();
+  if (iter.numel() == 0) return iter.output();
+  if (iter.ndim() > PointwiseLayout::max_dimensions || !iter.can_use_32bit_indexing()) return {};
+  WhereLayout layout{};
+  if (!iter.is_contiguous()) {
+    layout.dimensions = iter.ndim();
+    for (int d = 0; d < iter.ndim(); ++d) {
+      layout.sizes[d] = static_cast<int>(iter.shape()[d]);
+      for (int i = 0; i < 4; ++i) {
+        const auto stride = iter.strides(i)[d] / iter.element_size(i);
+        if (stride < 0 || stride > INT32_MAX) return {};
+        layout.strides[i][d] = static_cast<int>(stride);
+      }
+    }
+  }
+  const auto status = LaunchWhere(iter.data_ptr(1), iter.data_ptr(2), iter.data_ptr(3),
+                                  iter.data_ptr(0), iter.numel(), layout, CurrentStream(device));
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA where launch failed: ", cudaGetErrorString(status));
+  return iter.output();
 }
 
 at::Tensor TryOrderedGelu(const at::Tensor& input, const at::Tensor& gradient) {

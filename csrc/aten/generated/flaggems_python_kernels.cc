@@ -5519,6 +5519,10 @@ at::Tensor ViewAsComplexKernelPython(const at::Tensor & self) {
 
 static TypedSourceSlot WhereSelfFnSource("aten::where.self", "flag_gems.where_self", "f69f3ba394d3daae50d5ef5aa0345e3078530a74d0092b35cdb1ff2483b99393", "{\"abi\": \"f69f3ba394d3daae50d5ef5aa0345e3078530a74d0092b35cdb1ff2483b99393\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.where_self\", \"op\": \"aten::where.self\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor WhereSelfKernelPython(const at::Tensor & condition, const at::Tensor & self, const at::Tensor & other) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryWhere(condition, self, other); result.defined())
+    return result;
+#endif
   auto result = WhereSelfFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.where_self", {condition, self, other}); }, static_cast<const at::Tensor&>(condition), static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other));
   UnboxToFlagos(result);
   return result;

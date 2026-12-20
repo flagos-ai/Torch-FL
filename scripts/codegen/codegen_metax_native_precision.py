@@ -61,6 +61,60 @@ void Launch(int blocks, int threads, cudaStream_t stream, const void* input,
       static_cast<const T*>(input), static_cast<T*>(output), size, scalar);
 }
 
+// Multiplication modulo the element width also handles signed overflow.
+template <typename Word>
+__global__ void IntegerScale(const Word* input, Word* output, int64_t count, Word scale) {
+  const int64_t step = int64_t(blockDim.x) * gridDim.x;
+  for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step)
+    output[i] = input[i] * scale;
+}
+
+template <bool Masked>
+__global__ void FloatProductKernel(const float* input, const uint8_t* mask, float scale,
+                                   float* output, int64_t count, PointwiseLayout layout) {
+  const auto step = int64_t(blockDim.x) * gridDim.x;
+  for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step) {
+    int out = 0, in = 0, m = 0;
+    int index = static_cast<int>(i);
+    if (!layout.dimensions) {
+      out = in = m = index;
+    } else {
+      for (int dim = 0; dim < layout.dimensions; ++dim) {
+        const auto size = static_cast<int>(layout.sizes[dim]);
+        const bool last = dim + 1 == layout.dimensions;
+        const int coord = last ? index : index % size;
+        if (!last) index /= size;
+        out += coord * static_cast<int>(layout.strides[0][dim]);
+        in += coord * static_cast<int>(layout.strides[1][dim]);
+        if constexpr (Masked) m += coord * static_cast<int>(layout.strides[2][dim]);
+      }
+    }
+    output[out] = __fmul_rn(input[in], Masked ? float(mask[m] != 0) : scale);
+  }
+}
+
+// Select the original bits, including signed zeros and NaN payloads.
+__global__ void SelectWords(const uint8_t* mask, const uint32_t* left, const uint32_t* right,
+                            uint32_t* output, int64_t count, WhereLayout layout) {
+  const auto step = int64_t(blockDim.x) * gridDim.x;
+  for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step) {
+    if (!layout.dimensions) {
+      output[i] = mask[i] ? left[i] : right[i];
+      continue;
+    }
+    int offsets[4]{};
+    int index = static_cast<int>(i);
+    for (int dim = 0; dim < layout.dimensions; ++dim) {
+      const int coordinate = index % layout.sizes[dim];
+      index /= layout.sizes[dim];
+#pragma unroll
+      for (int arg = 0; arg < 4; ++arg)
+        offsets[arg] += coordinate * layout.strides[arg][dim];
+    }
+    output[offsets[0]] = mask[offsets[1]] ? left[offsets[2]] : right[offsets[3]];
+  }
+}
+
 // Evaluate with float opmath and round only once when storing BF16.
 template <BinaryOp Op, typename T>
 __device__ __forceinline__ T BinaryValue(T left, T right) {
@@ -473,6 +527,8 @@ cudaError_t LaunchPointwise(PointwiseOp op, bool bf16, const void* input, void* 
   const auto blocks = std::min<int64_t>(65535, (size - 1) / threads + 1);
   if (bf16 && op == PointwiseOp::Sqrt) {
     Launch<PointwiseOp::Sqrt, __nv_bfloat16>(blocks, threads, stream, input, output, size, scalar);
+  } else if (bf16 && op == PointwiseOp::Scale) {
+    Launch<PointwiseOp::Scale, __nv_bfloat16>(blocks, threads, stream, input, output, size, scalar);
   } else if (bf16) {
     constexpr int lanes = static_cast<int>(kMultiplyVectorBytes / sizeof(__nv_bfloat16));
     static_assert(sizeof(MultiplyPack<__nv_bfloat16, lanes>) == kMultiplyVectorBytes,
@@ -517,6 +573,45 @@ cudaError_t LaunchDivide(const void* left, const void* right, void* output, int6
   }
   return DivideOnStream(static_cast<const float*>(left), static_cast<const float*>(right),
                         static_cast<float*>(output), size, layout, stream);
+}
+
+cudaError_t LaunchIntegerScale(const void* input, void* output, int64_t count, int64_t scale,
+                               bool wide, cudaStream_t stream) {
+  constexpr int threads = 256;
+  const int blocks = static_cast<int>(std::min<int64_t>(65535, (count - 1) / threads + 1));
+  if (wide) {
+    IntegerScale<<<blocks, threads, 0, stream>>>(static_cast<const uint64_t*>(input),
+        static_cast<uint64_t*>(output), count, static_cast<uint64_t>(scale));
+  } else {
+    IntegerScale<<<blocks, threads, 0, stream>>>(static_cast<const uint32_t*>(input),
+        static_cast<uint32_t*>(output), count, static_cast<uint32_t>(scale));
+  }
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchFloatProduct(const void* input, const void* mask, float scale, void* output,
+                               int64_t count, PointwiseLayout layout, cudaStream_t stream) {
+  constexpr int threads = 256;
+  const int blocks = static_cast<int>(std::min<int64_t>(65535, (count - 1) / threads + 1));
+  auto* out = static_cast<float*>(output);
+  const auto* in = static_cast<const float*>(input);
+  if (mask) {
+    FloatProductKernel<true><<<blocks, threads, 0, stream>>>(
+        in, static_cast<const uint8_t*>(mask), scale, out, count, layout);
+  } else {
+    FloatProductKernel<false><<<blocks, threads, 0, stream>>>(in, nullptr, scale, out, count, layout);
+  }
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchWhere(const void* condition, const void* left, const void* right,
+                         void* output, int64_t count, WhereLayout layout, cudaStream_t stream) {
+  constexpr int threads = 256;
+  const int blocks = static_cast<int>(std::min<int64_t>(65535, (count - 1) / threads + 1));
+  SelectWords<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(condition),
+      static_cast<const uint32_t*>(left), static_cast<const uint32_t*>(right),
+      static_cast<uint32_t*>(output), count, layout);
+  return cudaGetLastError();
 }
 
 cudaError_t LaunchBinary(BinaryOp op, const void* left, const void* right, void* output,

@@ -81,6 +81,40 @@ def test_dense_multiply_matches_cpu_bits(dtype, shape):
     _assert_bits(actual, expected)
 
 
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("scalar", [-7, 0, 257])
+def test_multiply_wrapped_integer_overflow(dtype, scalar):
+    bounds = torch.iinfo(dtype)
+    host = (
+        torch.tensor([bounds.min, bounds.max, 0, 1, -1, 37], dtype=dtype).view(2, 3).t()
+    )
+    expected = host * scalar
+    with torch.Stream(device=DEVICE):
+        device = host.to(DEVICE)
+        before = torch_fl.native_host.enqueue_origins()
+        products = (scalar * device, device * scalar)
+        assert torch_fl.native_host.enqueue_origins() == before
+        for actual in products:
+            assert actual.dtype == expected.dtype
+            assert actual.stride() == expected.stride()
+            assert torch.equal(actual.cpu(), expected)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("scalar", [0.1, -1.75, 0.0, -0.0, -17])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_dense_multiply_python_float(dtype, scalar, reverse):
+    with torch.Stream(device=DEVICE):
+        for length in (3, 17, 64):
+            host = torch.linspace(-1, 1, length * 5).view(length, 5).to(dtype).t()
+            device = host.to(DEVICE)
+            expected = scalar * host if reverse else host * scalar
+            before = torch_fl.native_host.enqueue_origins()
+            result = scalar * device if reverse else device * scalar
+            assert torch_fl.native_host.enqueue_origins() == before
+            _assert_bits(result, expected)
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("shape", [(0,), (4, 0)])
 def test_empty_multiply_matches_cpu_bits(dtype, shape):
@@ -118,6 +152,8 @@ def test_nonzero_offset_unaligned_views_match_cpu_bits(
 @pytest.mark.parametrize(
     ("base_shapes", "layout"),
     [
+        (((43, 383, 64), (1, 383, 1)), "broadcast"),
+        (((7, 71, 2113), (7, 1, 2113)), "transpose"),
         (((9, 7, 64), (9, 7, 1)), "broadcast"),
         (((9, 7, 64), (9, 1, 64)), "broadcast"),
         (((7, 9, 64), (7, 9, 1)), "transpose"),
@@ -201,6 +237,40 @@ def test_high_rank_bfloat16_binary(op, reverse, layout):
         out = op(left, right)
     assert torch_fl.native_host.enqueue_origins() == before
     _assert_bits(out, ref)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_multiply_float_mask_broadcast(reverse):
+    values = torch.tensor([-3.25, 0.0, -0.0, 2.0]).view(4, 1, 1)
+    bits = torch.tensor([0, 1, 2, 255, 0], dtype=torch.uint8)
+    mask = bits.repeat(4, 13, 1).transpose(1, 2).view(torch.bool)
+    with torch.Stream(device=DEVICE):
+        x, y = values.to(DEVICE), mask.to(DEVICE)
+        before = torch_fl.native_host.enqueue_origins()
+        result = _strict_multiply(y, x) if reverse else _strict_multiply(x, y)
+        assert torch_fl.native_host.enqueue_origins() == before
+        reference = mask * values if reverse else values * mask
+        _assert_bits(result, reference)
+
+
+def test_multiply_expanded_float_by_number():
+    source = torch.tensor([-0.0, -1.25, 3.0, 0.0])
+    view = source[:, None].expand(-1, 1280)
+    device = source.to(DEVICE)[:, None].expand(-1, 1280)
+    before = torch_fl.native_host.enqueue_origins()
+    result = device * 0.1
+    assert torch_fl.native_host.enqueue_origins() == before
+    _assert_bits(result, view * 0.1)
+
+
+def test_large_bfloat16_channel_multiply():
+    x = torch.arange(1025 * 1024).remainder(13).view(1025, 1024).bfloat16()
+    y = torch.arange(1024).remainder(7).bfloat16()
+    a, b = x.to(DEVICE), y.to(DEVICE)
+    before = torch_fl.native_host.enqueue_origins()
+    out = _strict_multiply(a, b)
+    assert torch_fl.native_host.enqueue_origins() == before
+    _assert_bits(out, x * y)
 
 
 def test_high_rank_bfloat16_add_respects_alpha():

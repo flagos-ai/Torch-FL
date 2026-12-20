@@ -18,6 +18,7 @@ at::Tensor TryDivide(const at::Tensor& left, const at::Tensor& right);
 enum class BinaryOp { Add, Multiply, Divide };
 bool HighRankBFloat16(const at::Tensor& left, const at::Tensor& right);
 at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& right);
+at::Tensor TryWhere(const at::Tensor& condition, const at::Tensor& self, const at::Tensor& other);
 at::Tensor TryOrderedGelu(const at::Tensor& input, const at::Tensor& gradient);
 bool TryOrderedAddProduct(at::Tensor& input, const at::Tensor& left, const at::Tensor& right,
                           const c10::Scalar& value, bool divide);
@@ -33,6 +34,12 @@ struct PointwiseLayout {
   int dimensions;
   int64_t sizes[max_dimensions];
   int64_t strides[3][max_dimensions];
+};
+
+struct WhereLayout {
+  int dimensions;
+  int sizes[PointwiseLayout::max_dimensions];
+  int strides[4][PointwiseLayout::max_dimensions];
 };
 
 // The BF16 negation and SiLU-backward routes must serve every shape ATen can

@@ -1849,6 +1849,13 @@ def gen_flaggems_python_kernel(
                 "    return at::mul(self, self);\n"
                 "#endif\n"
             )
+        elif typed and op == "where.self":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (auto result = ::flagos::nvidia::TryWhere(condition, self, other); result.defined())\n"
+                "    return result;\n"
+                "#endif\n"
+            )
         elif op == "cat":
             if typed:
                 prelude += (
