@@ -15,7 +15,9 @@ enum class PointwiseOp { PowScalar, Reciprocal, Rsqrt, Silu, Sqrt, Scale, Log };
 at::Tensor TryPointwise(PointwiseOp op, const at::Tensor& input,
                        float scalar = 0);
 at::Tensor TryDivide(const at::Tensor& left, const at::Tensor& right);
-at::Tensor TryMultiply(const at::Tensor& left, const at::Tensor& right);
+enum class BinaryOp { Add, Multiply, Divide };
+bool HighRankBFloat16(const at::Tensor& left, const at::Tensor& right);
+at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& right);
 at::Tensor TryOrderedGelu(const at::Tensor& input, const at::Tensor& gradient);
 bool TryOrderedAddProduct(at::Tensor& input, const at::Tensor& left, const at::Tensor& right,
                           const c10::Scalar& value, bool divide);

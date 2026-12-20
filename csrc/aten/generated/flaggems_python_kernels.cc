@@ -662,6 +662,14 @@ at::Tensor AdaptiveMaxPool3dBackwardKernelPython(const at::Tensor & grad_output,
 
 static TypedSourceSlot AddTensorFnSource("aten::add.Tensor", "flag_gems.add", "fb0edf418eebcfa98e41dff7d746ec8e1dc6d2742c252afbcb38a995ca5f3a72", "{\"abi\": \"fb0edf418eebcfa98e41dff7d746ec8e1dc6d2742c252afbcb38a995ca5f3a72\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"alpha\", \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.add\", \"op\": \"aten::add.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AddTensorKernelPython(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (::flagos::nvidia::HighRankBFloat16(self, other) &&
+      !alpha.isBoolean() && !alpha.isComplex() && alpha.equal(1)) {
+    if (auto result = ::flagos::nvidia::TryBinary(
+            ::flagos::nvidia::BinaryOp::Add, self, other); result.defined())
+      return result;
+  }
+#endif
 #if defined(USE_DCU)
   if (!alpha.isIntegral(false))
     at::native::alpha_check(at::result_type(self, other), alpha);
@@ -3693,8 +3701,9 @@ at::Tensor MseLossBackwardKernelPython(const at::Tensor & grad_output, const at:
 static TypedSourceSlot MulTensorFnSource("aten::mul.Tensor", "flag_gems.mul", "8101128c7200897c8e10a3deebc523678c14898916831d2b4c3af03763d0f1a2", "{\"abi\": \"8101128c7200897c8e10a3deebc523678c14898916831d2b4c3af03763d0f1a2\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.mul\", \"op\": \"aten::mul.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor MulTensorKernelPython(const at::Tensor & self, const at::Tensor & other) {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
-  if (!PreferHostPrograms()) {
-    if (auto result = ::flagos::nvidia::TryMultiply(self, other); result.defined())
+  if (!PreferHostPrograms() || ::flagos::nvidia::HighRankBFloat16(self, other)) {
+    if (auto result = ::flagos::nvidia::TryBinary(
+            ::flagos::nvidia::BinaryOp::Multiply, self, other); result.defined())
       return result;
   }
 #endif

@@ -149,3 +149,25 @@ def test_padded_copy_broadcast_mul_negation_preserves_signed_zero():
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
     assert torch.equal(torch.signbit(result), torch.signbit(expected))
     torch.testing.assert_close(device[:, 4:].cpu(), padded[:, 4:], rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("op", [torch.add, torch.mul, torch.div])
+def test_bfloat16_channel_broadcast_with_spatial_padding(op):
+    # Powers of two keep the values and gradients exactly representable.
+    values = (torch.arange(2 * 4 * 3 * 2 * 9) % 8 + 1).to(torch.bfloat16)
+    scale = torch.tensor([1, 2, 4, 8], dtype=torch.bfloat16).view(4, 1, 1, 1)
+
+    def evaluate(flat, factor):
+        x = flat.reshape(2, 4, 3, 2, 9)[..., :8].requires_grad_()
+        result = op(x, factor)
+        gradient = torch.autograd.grad(result, x, torch.ones_like(result))[0]
+        return result.detach(), gradient
+
+    expected = evaluate(values, scale)
+    device = values.to("flagos:0")
+    actual = evaluate(device, scale.to(device.device))
+    for got, ref in zip(actual, expected, strict=True):
+        assert got.device == device.device
+        assert got.shape == ref.shape and got.dtype == ref.dtype
+        torch.testing.assert_close(got.cpu(), ref, rtol=0, atol=0)

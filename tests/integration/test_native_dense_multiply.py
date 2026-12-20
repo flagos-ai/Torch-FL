@@ -175,3 +175,45 @@ def test_strided_and_broadcast_multiply_matches_cpu_bits(dtype, layout):
     expected = host_left * host_right
     actual = _strict_multiply(device_left, device_right)
     _assert_bits(actual, expected)
+
+
+@pytest.mark.parametrize("op", [torch.add, torch.mul, torch.div])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("layout", ["channel", "expanded", "offset", "channels_last"])
+def test_high_rank_bfloat16_binary(op, reverse, layout):
+    shape = (2, 16, 4, 64, 136)
+    host = (torch.arange(math.prod(shape)) % 31 + 1).reshape(shape).bfloat16()
+    channel = torch.tensor([1.0, 2.0, 4.0, 8.0] * 4).bfloat16().view(16, 1, 1, 1)
+    if layout == "channels_last":
+        host = host.contiguous(memory_format=torch.channels_last_3d)
+    left, right = host.to(DEVICE), channel.to(DEVICE)
+    if layout == "offset":
+        host, left = host[..., 1:], left[..., 1:]
+    if layout == "expanded":
+        channel = channel.expand_as(host)
+        right = right.expand_as(left)
+    if reverse:
+        host, channel = channel, host
+        left, right = right, left
+    ref = op(host, channel)
+    before = torch_fl.native_host.enqueue_origins()
+    with torch.no_grad():
+        out = op(left, right)
+    assert torch_fl.native_host.enqueue_origins() == before
+    _assert_bits(out, ref)
+
+
+def test_high_rank_bfloat16_add_respects_alpha():
+    host = torch.arange(48).reshape(1, 3, 2, 8).bfloat16()
+    rhs = torch.tensor([1, 2, 4]).view(3, 1, 1).bfloat16()
+    result = torch.add(host.to(DEVICE), rhs.to(DEVICE), alpha=2)
+    _assert_bits(result, torch.add(host, rhs, alpha=2))
+
+
+def test_high_rank_bfloat16_binary_singleton_stride():
+    view = ((4, 1, 1, 5), (5, 100, 20, 1))
+    host = torch.arange(20).bfloat16()
+    left = host.as_strided(*view)
+    device = host.to(DEVICE).as_strided(*view)
+    for op in (torch.add, torch.mul):
+        _assert_bits(op(device, device), op(left, left))

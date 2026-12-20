@@ -61,13 +61,22 @@ void Launch(int blocks, int threads, cudaStream_t stream, const void* input,
       static_cast<const T*>(input), static_cast<T*>(output), size, scalar);
 }
 
-template <typename T, bool Dense>
-__global__ void Multiply(const T* left, const T* right, T* output, int64_t count,
-                         PointwiseLayout layout) {
+// Evaluate with float opmath and round only once when storing BF16.
+template <BinaryOp Op, typename T>
+__device__ __forceinline__ T BinaryValue(T left, T right) {
+  const float a = float(left), b = float(right);
+  if constexpr (Op == BinaryOp::Add) return T(__fadd_rn(a, b));
+  if constexpr (Op == BinaryOp::Divide) return T(__fdiv_rn(a, b));
+  return T(__fmul_rn(a, b));
+}
+
+template <BinaryOp Op, typename T, bool Dense>
+__global__ void Binary(const T* left, const T* right, T* output, int64_t count,
+                       PointwiseLayout layout) {
   const auto step = int64_t(blockDim.x) * gridDim.x;
   for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step) {
     if constexpr (Dense) {
-      output[i] = T(float(left[i]) * float(right[i]));
+      output[i] = BinaryValue<Op>(left[i], right[i]);
     } else {
       int offsets[3]{};
       auto linear = static_cast<int>(i);
@@ -78,7 +87,7 @@ __global__ void Multiply(const T* left, const T* right, T* output, int64_t count
         for (int argument = 0; argument < 3; ++argument)
           offsets[argument] += coordinate * static_cast<int>(layout.strides[argument][dim]);
       }
-      output[offsets[0]] = T(float(left[offsets[1]]) * float(right[offsets[2]]));
+      output[offsets[0]] = BinaryValue<Op>(left[offsets[1]], right[offsets[2]]);
     }
   }
 }
@@ -112,11 +121,11 @@ inline bool MultiplyVectorSafe(const void* left, const void* right, const void* 
   return !overlaps(a, o) && !overlaps(b, o);
 }
 
-// Same per-element expression and order as Multiply<T, true>, widened to one
+// Same arithmetic as the scalar kernel, widened to one
 // 16-byte load per operand and one 16-byte store per thread. Every index is
 // still written by exactly one thread.
-template <typename T, int N>
-__global__ void MultiplyDenseVector(const T* left, const T* right, T* output, int64_t vectors,
+template <BinaryOp Op, typename T, int N>
+__global__ void BinaryDenseVector(const T* left, const T* right, T* output, int64_t vectors,
                                     int64_t count) {
   const auto step = int64_t(blockDim.x) * gridDim.x;
   const auto first = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -125,19 +134,19 @@ __global__ void MultiplyDenseVector(const T* left, const T* right, T* output, in
     const MultiplyPack<T, N> b = *reinterpret_cast<const MultiplyPack<T, N>*>(right + i * N);
     MultiplyPack<T, N> c;
 #pragma unroll
-    for (int k = 0; k < N; ++k) c.items[k] = T(float(a.items[k]) * float(b.items[k]));
+    for (int k = 0; k < N; ++k) c.items[k] = BinaryValue<Op>(a.items[k], b.items[k]);
     *reinterpret_cast<MultiplyPack<T, N>*>(output + i * N) = c;
   }
   // Remaining elements start after the last complete pack.
   for (auto i = vectors * N + first; i < count; i += step)
-    output[i] = T(float(left[i]) * float(right[i]));
+    output[i] = BinaryValue<Op>(left[i], right[i]);
 }
 
-// Aligned 16-byte strided FP32 pack: four output-contiguous lanes per thread,
+// Aligned 16-byte strided pack with consecutive output lanes,
 // packed loads for unit-stride operands and one scalar per pack for zero-stride
 // operands. Outer coordinates are 32-bit, offsets 64-bit, final axis undivided.
-template <typename T, int N>
-__global__ void MultiplyStridedVector(const T* left, const T* right, T* output, uint32_t packs,
+template <BinaryOp Op, typename T, int N>
+__global__ void BinaryStridedVector(const T* left, const T* right, T* output, uint32_t packs,
                                       PointwiseLayout layout) {
   const uint32_t step = blockDim.x * gridDim.x;
   const uint32_t row_packs = static_cast<uint32_t>(layout.sizes[0] / N);
@@ -159,6 +168,9 @@ __global__ void MultiplyStridedVector(const T* left, const T* right, T* output, 
       const T value = left[offsets[1]];
 #pragma unroll
       for (int k = 0; k < N; ++k) a.items[k] = value;
+    } else if (layout.strides[1][0] == 2) {
+#pragma unroll
+      for (int k = 0; k < N; ++k) a.items[k] = left[offsets[1] + 2 * k];
     } else {
       a = *reinterpret_cast<const MultiplyPack<T, N>*>(left + offsets[1]);
     }
@@ -166,29 +178,36 @@ __global__ void MultiplyStridedVector(const T* left, const T* right, T* output, 
       const T value = right[offsets[2]];
 #pragma unroll
       for (int k = 0; k < N; ++k) b.items[k] = value;
+    } else if (layout.strides[2][0] == 2) {
+#pragma unroll
+      for (int k = 0; k < N; ++k) b.items[k] = right[offsets[2] + 2 * k];
     } else {
       b = *reinterpret_cast<const MultiplyPack<T, N>*>(right + offsets[2]);
     }
 #pragma unroll
-    for (int k = 0; k < N; ++k) c.items[k] = T(float(a.items[k]) * float(b.items[k]));
+    for (int k = 0; k < N; ++k) c.items[k] = BinaryValue<Op>(a.items[k], b.items[k]);
     *reinterpret_cast<MultiplyPack<T, N>*>(output + offsets[0]) = c;
   }
 }
 
 // Every packed row must be aligned. Broadcast scalar loads have no
 // outer-stride alignment requirement.
-inline bool MultiplyStridedVectorLayout(const PointwiseLayout& layout, const void* left,
-                                        const void* right, const void* output, int64_t count) {
-  constexpr int lanes = static_cast<int>(kMultiplyVectorBytes / sizeof(float));
+template <int lanes>
+inline bool BinaryStridedVectorLayout(const PointwiseLayout& layout, const void* left,
+                                      const void* right, const void* output, int64_t count) {
   if (layout.dimensions == 0 || count <= 0 || count > INT32_MAX || layout.sizes[0] <= 0 ||
       layout.sizes[0] % lanes != 0 || layout.strides[0][0] != 1)
     return false;
-  if (reinterpret_cast<uintptr_t>(left) % kMultiplyVectorBytes != 0 ||
-      reinterpret_cast<uintptr_t>(right) % kMultiplyVectorBytes != 0 ||
-      reinterpret_cast<uintptr_t>(output) % kMultiplyVectorBytes != 0)
-    return false;
-  for (int argument = 1; argument < 3; ++argument)
-    if (layout.strides[argument][0] != 0 && layout.strides[argument][0] != 1) return false;
+  if (reinterpret_cast<uintptr_t>(output) % kMultiplyVectorBytes != 0) return false;
+  for (int argument = 1; argument < 3; ++argument) {
+    const auto stride = layout.strides[argument][0];
+    // Only unit-stride inputs are loaded as a vector. Broadcast and
+    // interleaved BF16 inputs use scalar loads into the packed result.
+    if (stride == 0 || (lanes == 8 && stride == 2)) continue;
+    const void* base = argument == 1 ? left : right;
+    if (stride != 1 || reinterpret_cast<uintptr_t>(base) % kMultiplyVectorBytes != 0)
+      return false;
+  }
   for (int dim = 1; dim < layout.dimensions; ++dim)
     for (int argument = 0; argument < 3; ++argument)
       if ((argument == 0 || layout.strides[argument][0] == 1) &&
@@ -197,39 +216,36 @@ inline bool MultiplyStridedVectorLayout(const PointwiseLayout& layout, const voi
   return true;
 }
 
-template <typename T>
-void MultiplyOnStream(int blocks, int threads, cudaStream_t stream, const void* left,
+template <BinaryOp Op, typename T>
+void BinaryOnStream(int blocks, int threads, cudaStream_t stream, const void* left,
                       const void* right, void* output, int64_t count, PointwiseLayout layout) {
   const auto* a = static_cast<const T*>(left);
   const auto* b = static_cast<const T*>(right);
   auto* out = static_cast<T*>(output);
+  constexpr int lanes = static_cast<int>(kMultiplyVectorBytes / sizeof(T));
   if (layout.dimensions != 0) {
-    if constexpr (sizeof(T) == sizeof(float)) {
-      constexpr int lanes = static_cast<int>(kMultiplyVectorBytes / sizeof(float));
-      if (MultiplyStridedVectorLayout(layout, left, right, output, count)) {
-        const uint32_t packs = static_cast<uint32_t>(count / lanes);
-        const auto vector_blocks =
-            std::min<int64_t>((packs - 1) / kMultiplyThreads + 1, kMultiplyMaxBlocks);
-        MultiplyStridedVector<T, lanes><<<static_cast<int>(vector_blocks), kMultiplyThreads,
-                                          0, stream>>>(a, b, out, packs, layout);
-        return;
-      }
+    if (BinaryStridedVectorLayout<lanes>(layout, left, right, output, count)) {
+      const uint32_t packs = static_cast<uint32_t>(count / lanes);
+      const auto vector_blocks =
+          std::min<int64_t>((packs - 1) / kMultiplyThreads + 1, kMultiplyMaxBlocks);
+      BinaryStridedVector<Op, T, lanes><<<static_cast<int>(vector_blocks), kMultiplyThreads,
+                                         0, stream>>>(a, b, out, packs, layout);
+      return;
     }
-    Multiply<T, false><<<blocks, threads, 0, stream>>>(a, b, out, count, layout);
+    Binary<Op, T, false><<<blocks, threads, 0, stream>>>(a, b, out, count, layout);
     return;
   }
-  constexpr int lanes = static_cast<int>(kMultiplyVectorBytes / sizeof(T));
-  static_assert(sizeof(MultiplyPack<T, lanes>) == kMultiplyVectorBytes, "packed multiply lane size");
+  static_assert(sizeof(MultiplyPack<T, lanes>) == kMultiplyVectorBytes, "packed binary lane size");
   if (count >= lanes && MultiplyVectorSafe(left, right, output, count, sizeof(T))) {
     const int64_t vectors = count / lanes;
     const int64_t work = vectors + (count - vectors * lanes);
     const auto vector_blocks =
         std::min<int64_t>((work - 1) / kMultiplyThreads + 1, kMultiplyMaxBlocks);
-    MultiplyDenseVector<T, lanes><<<static_cast<int>(vector_blocks), kMultiplyThreads, 0, stream>>>(
+    BinaryDenseVector<Op, T, lanes><<<static_cast<int>(vector_blocks), kMultiplyThreads, 0, stream>>>(
         a, b, out, vectors, count);
     return;
   }
-  Multiply<T, true><<<blocks, threads, 0, stream>>>(a, b, out, count, layout);
+  Binary<Op, T, true><<<blocks, threads, 0, stream>>>(a, b, out, count, layout);
 }
 
 // Same opmath order as the published CUDA kernel: s = 1/(1+exp(-x)) and
@@ -503,14 +519,23 @@ cudaError_t LaunchDivide(const void* left, const void* right, void* output, int6
                         static_cast<float*>(output), size, layout, stream);
 }
 
-cudaError_t LaunchMultiply(const void* left, const void* right, void* output,
-                           int64_t count, bool bf16, PointwiseLayout layout, cudaStream_t stream) {
+cudaError_t LaunchBinary(BinaryOp op, const void* left, const void* right, void* output,
+                          int64_t count, bool bf16, PointwiseLayout layout, cudaStream_t stream) {
   constexpr int threads = 256;
-  const auto blocks = std::min<int64_t>(65535, (count - 1) / threads + 1);
-  if (bf16) {
-    MultiplyOnStream<__nv_bfloat16>(blocks, threads, stream, left, right, output, count, layout);
+  const int blocks = static_cast<int>(std::min<int64_t>(65535, (count - 1) / threads + 1));
+  if (!bf16) {
+    if (op != BinaryOp::Multiply) return cudaErrorInvalidValue;
+    BinaryOnStream<BinaryOp::Multiply, float>(
+        blocks, threads, stream, left, right, output, count, layout);
+  } else if (op == BinaryOp::Add) {
+    BinaryOnStream<BinaryOp::Add, __nv_bfloat16>(
+        blocks, threads, stream, left, right, output, count, layout);
+  } else if (op == BinaryOp::Divide) {
+    BinaryOnStream<BinaryOp::Divide, __nv_bfloat16>(
+        blocks, threads, stream, left, right, output, count, layout);
   } else {
-    MultiplyOnStream<float>(blocks, threads, stream, left, right, output, count, layout);
+    BinaryOnStream<BinaryOp::Multiply, __nv_bfloat16>(
+        blocks, threads, stream, left, right, output, count, layout);
   }
   return cudaGetLastError();
 }

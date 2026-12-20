@@ -1548,6 +1548,14 @@ def gen_flaggems_python_kernel(
             )
         elif op == "add.Tensor":
             prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (::flagos::nvidia::HighRankBFloat16(self, other) &&\n"
+                "      !alpha.isBoolean() && !alpha.isComplex() && alpha.equal(1)) {\n"
+                "    if (auto result = ::flagos::nvidia::TryBinary(\n"
+                "            ::flagos::nvidia::BinaryOp::Add, self, other); result.defined())\n"
+                "      return result;\n"
+                "  }\n"
+                "#endif\n"
                 "#if defined(USE_DCU)\n"
                 "  if (!alpha.isIntegral(false))\n"
                 "    at::native::alpha_check(at::result_type(self, other), alpha);\n"
@@ -1689,8 +1697,9 @@ def gen_flaggems_python_kernel(
             # accumulation precision and output layout in either order.
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
-                "  if (!PreferHostPrograms()) {\n"
-                "    if (auto result = ::flagos::nvidia::TryMultiply(self, other); result.defined())\n"
+                "  if (!PreferHostPrograms() || ::flagos::nvidia::HighRankBFloat16(self, other)) {\n"
+                "    if (auto result = ::flagos::nvidia::TryBinary(\n"
+                "            ::flagos::nvidia::BinaryOp::Multiply, self, other); result.defined())\n"
                 "      return result;\n"
                 "  }\n"
                 "#endif\n"

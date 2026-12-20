@@ -33,8 +33,8 @@ cudaError_t LaunchPointwise(PointwiseOp op, bool bf16, const void* input, void* 
                             const int64_t size, float scalar, cudaStream_t stream);
 cudaError_t LaunchDivide(const void* left, const void* right, void* output, int64_t size,
                          bool fp16, PointwiseLayout layout, cudaStream_t stream);
-cudaError_t LaunchMultiply(const void* left, const void* right, void* output, int64_t count,
-                            bool bf16, PointwiseLayout layout, cudaStream_t stream);
+cudaError_t LaunchBinary(BinaryOp op, const void* left, const void* right, void* output,
+                          int64_t count, bool bf16, PointwiseLayout layout, cudaStream_t stream);
 cudaError_t LaunchOrderedGelu(const void* input, const void* gradient, void* output,
                                int64_t count, bool fp16, cudaStream_t stream);
 cudaError_t LaunchOrderedAddProduct(float* input, const float* left, const float* right,
@@ -67,8 +67,14 @@ at::Tensor TryPointwise(PointwiseOp op, const at::Tensor& input, float scalar) {
   return output;
 }
 
+bool HighRankBFloat16(const at::Tensor& left, const at::Tensor& right) {
+  return left.scalar_type() == at::kBFloat16 && right.scalar_type() == at::kBFloat16 &&
+      (left.dim() >= 4 || right.dim() >= 4);
+}
+
 at::Tensor TryDivide(const at::Tensor& left, const at::Tensor& right) {
   const auto dtype = left.scalar_type();
+  if (HighRankBFloat16(left, right)) return TryBinary(BinaryOp::Divide, left, right);
   const bool deterministic = at::globalContext().deterministicAlgorithms();
   const bool fp16 = dtype == at::kHalf && deterministic;
   const bool promote = dtype == at::kFloat && deterministic &&
@@ -103,8 +109,10 @@ at::Tensor TryDivide(const at::Tensor& left, const at::Tensor& right) {
   return iter.output();
 }
 
-at::Tensor TryMultiply(const at::Tensor& left, const at::Tensor& right) {
+at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& right) {
   const auto dtype = left.scalar_type();
+  const bool high_rank_bf16 = HighRankBFloat16(left, right);
+  if (op != BinaryOp::Multiply && !high_rank_bf16) return {};
   const auto device = left.device();
   if ((dtype != at::kFloat && dtype != at::kBFloat16) ||
       right.scalar_type() != dtype || !device.is_privateuseone() ||
@@ -118,16 +126,18 @@ at::Tensor TryMultiply(const at::Tensor& left, const at::Tensor& right) {
   PointwiseLayout layout{};
   const void* a = left.const_data_ptr();
   const void* b = right.const_data_ptr();
-  if (left.sizes().equals(right.sizes()) && left.strides().equals(right.strides()) &&
-      left.is_non_overlapping_and_dense()) {
+  if (!high_rank_bf16 && left.sizes().equals(right.sizes()) &&
+      left.strides().equals(right.strides()) && left.is_non_overlapping_and_dense()) {
     output = at::empty_strided(left.sizes(), left.strides(), left.options());
   } else {
     auto iterator = at::TensorIterator::binary_op(output, left, right);
     if (!iterator.is_contiguous()) {
-      // Leave large strided products to the published tiled FlagGems kernels.
+      // High-rank broadcasts use the same precompiled kernel for every
+      // shape. Keep the tiled path for other large unordered products.
       const bool ordered = dtype == at::kFloat && at::globalContext().deterministicAlgorithms();
       if (iterator.ndim() > PointwiseLayout::max_dimensions ||
-          (!ordered && iterator.numel() > (1 << 20)) || !iterator.can_use_32bit_indexing()) {
+          (!ordered && !high_rank_bf16 && iterator.numel() > (1 << 20)) ||
+          !iterator.can_use_32bit_indexing()) {
         return {};
       }
       layout.dimensions = iterator.ndim();
@@ -143,9 +153,9 @@ at::Tensor TryMultiply(const at::Tensor& left, const at::Tensor& right) {
   }
   if (!output.numel()) return output;
   const auto queue = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(device.index()));
-  const auto status = LaunchMultiply(a, b, output.mutable_data_ptr(), output.numel(),
-                                    dtype == at::kBFloat16, layout, queue);
-  TORCH_CHECK(status == cudaSuccess, "NVIDIA SDK multiply failed: ",
+  const auto status = LaunchBinary(op, a, b, output.mutable_data_ptr(), output.numel(),
+                                   dtype == at::kBFloat16, layout, queue);
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA SDK binary operation failed: ",
               cudaGetErrorString(status));
   return output;
 }
