@@ -3940,6 +3940,8 @@ at::Tensor & NeInplaceTensorKernelPython(at::Tensor & self, const at::Tensor & o
 static TypedSourceSlot NegFnSource("aten::neg", "flag_gems.neg", "f3cc47c2b25dfc9fde8df0b32381893f431cdad210c5b6aabe2d4a2b8d22c3f2", "{\"abi\": \"f3cc47c2b25dfc9fde8df0b32381893f431cdad210c5b6aabe2d4a2b8d22c3f2\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.neg\", \"op\": \"aten::neg\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor NegKernelPython(const at::Tensor & self) {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryBFloat16Neg(self); result.defined())
+    return result;
   if (auto result = ::flagos::nvidia::TryOrderedNeg(self); result.defined())
     return result;
 #endif
@@ -4696,6 +4698,10 @@ at::Tensor & SiluInplaceKernelPython(at::Tensor & self) {
 
 static TypedSourceSlot SiluBackwardFnSource("aten::silu_backward", "flag_gems.silu_backward", "1091931221f058998a2c72b4d5d59194b754bede4dcd6ca451abba8a740b956f", "{\"abi\": \"1091931221f058998a2c72b4d5d59194b754bede4dcd6ca451abba8a740b956f\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.silu_backward\", \"op\": \"aten::silu_backward\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor SiluBackwardKernelPython(const at::Tensor & grad_output, const at::Tensor & self) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TrySiluBackward(grad_output, self); result.defined())
+    return result;
+#endif
   auto result = SiluBackwardFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.silu_backward", {grad_output, self}); }, static_cast<const at::Tensor&>(grad_output), static_cast<const at::Tensor&>(self));
   UnboxToFlagos(result);
   return result;

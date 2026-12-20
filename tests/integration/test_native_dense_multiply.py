@@ -1,0 +1,177 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+"""Bit-exact NVIDIA Native Host tensor multiplication regressions."""
+
+import math
+
+import pytest
+
+torch = pytest.importorskip("torch")
+torch_fl = pytest.importorskip("torch_fl")
+
+_build_info = torch_fl._platform.build_info
+_detect_platform = torch_fl._platform.detect_platform
+
+DEVICE = "flagos:0"
+DTYPES = (torch.float32, torch.bfloat16)
+_LEFT_SPECIALS = (-0.0, 0.0, 1.5, -1.5, 0.0, -0.0)
+_RIGHT_SPECIALS = (2.0, 2.0, -0.25, 0.0, -2.0, -2.0)
+
+pytestmark = pytest.mark.skipif(
+    _detect_platform() != "cuda" or not _build_info().native_hosts,
+    reason="requires NVIDIA Native Host",
+)
+
+
+def _host_values(shape, dtype, side):
+    count = math.prod(shape)
+    if side == "left":
+        values = torch.linspace(-1.0, 1.0, count, dtype=dtype).reshape(shape)
+        specials = _LEFT_SPECIALS
+    else:
+        values = torch.linspace(-0.75, 0.75, count, dtype=dtype).reshape(shape)
+        specials = _RIGHT_SPECIALS
+    if count:
+        flat = values.view(-1)
+        prefix = torch.tensor(specials, dtype=dtype)
+        used = min(count, prefix.numel())
+        flat[:used] = prefix[:used]
+    return values
+
+
+def _strict_multiply(left, right):
+    allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        return torch.mul(left, right)
+    finally:
+        torch.ops.flagos.strict_host_routes(not allowed)
+
+
+def _assert_bits(actual, expected):
+    assert actual.device.type == "flagos"
+    assert actual.dtype == expected.dtype
+    assert actual.shape == expected.shape
+    assert actual.stride() == expected.stride()
+    # Comparing the storage-width integer view checks every IEEE bit, including
+    # the sign bit of zero.
+    bits = torch.int16 if expected.dtype == torch.bfloat16 else torch.int32
+    assert torch.equal(
+        actual.cpu().contiguous().view(bits), expected.contiguous().view(bits)
+    )
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        pytest.param((1 << 20,), id="large_dense"),
+        pytest.param(((1 << 20) + 7,), id="large_odd_tail"),
+        pytest.param((1,), id="short_one"),
+        pytest.param((3,), id="short_three"),
+        pytest.param((7,), id="short_tail"),
+    ],
+)
+def test_dense_multiply_matches_cpu_bits(dtype, shape):
+    host_left = _host_values(shape, dtype, "left")
+    host_right = _host_values(shape, dtype, "right")
+    expected = host_left * host_right
+    actual = _strict_multiply(host_left.to(DEVICE), host_right.to(DEVICE))
+    _assert_bits(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("shape", [(0,), (4, 0)])
+def test_empty_multiply_matches_cpu_bits(dtype, shape):
+    host_left = _host_values(shape, dtype, "left")
+    host_right = _host_values(shape, dtype, "right")
+    expected = host_left * host_right
+    actual = _strict_multiply(host_left.to(DEVICE), host_right.to(DEVICE))
+    _assert_bits(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize(
+    ("left_offset", "right_offset", "length"),
+    [(1, 3, 2051), (3, 1, 1031), (5, 2, 7)],
+)
+def test_nonzero_offset_unaligned_views_match_cpu_bits(
+    dtype, left_offset, right_offset, length
+):
+    left_base = _host_values((left_offset + length,), dtype, "left")
+    right_base = _host_values((right_offset + length,), dtype, "right")
+    host_left = left_base[left_offset:]
+    host_right = right_base[right_offset:]
+    device_left = left_base.to(DEVICE)[left_offset:]
+    device_right = right_base.to(DEVICE)[right_offset:]
+    assert device_left.storage_offset() == left_offset
+    assert device_right.storage_offset() == right_offset
+    assert device_left.data_ptr() % 16 != 0
+    assert device_right.data_ptr() % 16 != 0
+    expected = host_left * host_right
+    actual = _strict_multiply(device_left, device_right)
+    _assert_bits(actual, expected)
+
+
+@pytest.mark.parametrize("order", ["left", "right"])
+@pytest.mark.parametrize(
+    ("base_shapes", "layout"),
+    [
+        (((9, 7, 64), (9, 7, 1)), "broadcast"),
+        (((9, 7, 64), (9, 1, 64)), "broadcast"),
+        (((7, 9, 64), (7, 9, 1)), "transpose"),
+        (((7, 9, 64), (1, 9, 64)), "transpose"),
+        (((9, 7, 65), (9, 7, 1)), "slice"),
+    ],
+)
+def test_packed_strided_fp32_multiply_matches_cpu_bits(order, base_shapes, layout):
+    dtype = torch.float32
+    host = [
+        _host_values(shape, dtype, side)
+        for shape, side in zip(base_shapes, ("left", "right"), strict=True)
+    ]
+    device = [tensor.to(DEVICE) for tensor in host]
+    if layout == "transpose":
+        host = [tensor.transpose(0, 1) for tensor in host]
+        device = [tensor.transpose(0, 1) for tensor in device]
+    elif layout == "slice":
+        assert device[0].data_ptr() % 16 == 0
+        host[0] = host[0][:, :, :64]
+        device[0] = device[0][:, :, :64]
+    if order == "right":
+        host.reverse()
+        device.reverse()
+    assert [t.stride() for t in device] == [t.stride() for t in host]
+    expected = host[0] * host[1]
+    actual = _strict_multiply(device[0], device[1])
+    _assert_bits(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("layout", ["strided", "broadcast", "transposed_broadcast"])
+def test_strided_and_broadcast_multiply_matches_cpu_bits(dtype, layout):
+    if layout == "strided":
+        left_base = _host_values((37, 54), dtype, "left")
+        right_base = _host_values((37, 27), dtype, "right")
+        host_left = left_base[:, 1::2]
+        host_right = right_base
+        device_left = left_base.to(DEVICE)[:, 1::2]
+        device_right = right_base.to(DEVICE)
+    elif layout == "broadcast":
+        left_base = _host_values((17, 1, 31), dtype, "left")
+        right_base = _host_values((1, 19, 1), dtype, "right")
+        host_left = left_base.expand(17, 19, 31)
+        host_right = right_base.expand(17, 19, 31)
+        device_left = left_base.to(DEVICE).expand(17, 19, 31)
+        device_right = right_base.to(DEVICE).expand(17, 19, 31)
+    else:
+        left_base = _host_values((11, 23), dtype, "left")
+        right_base = _host_values((23,), dtype, "right")
+        host_left = left_base.t()
+        host_right = right_base.view(23, 1).expand(23, 11)
+        device_left = left_base.to(DEVICE).t()
+        device_right = right_base.to(DEVICE).view(23, 1).expand(23, 11)
+    expected = host_left * host_right
+    actual = _strict_multiply(device_left, device_right)
+    _assert_bits(actual, expected)

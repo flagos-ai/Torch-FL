@@ -20,8 +20,25 @@ at::Tensor TryOrderedGelu(const at::Tensor& input, const at::Tensor& gradient);
 bool TryOrderedAddProduct(at::Tensor& input, const at::Tensor& left, const at::Tensor& right,
                           const c10::Scalar& value, bool divide);
 at::Tensor TryOrderedNeg(const at::Tensor& input);
+// BF16 negation canonicalizes every NaN encoding to 0x7fff and otherwise
+// flips the sign bit, matching ATen's CUDA kernel bit for bit.
+at::Tensor TryBFloat16Neg(const at::Tensor& input);
+// BF16 silu_backward in ATen's opmath order: s = 1/(1+exp(-x));
+// dy * s * (1 + x * (1 - s)), with the device's default FMA contraction.
+at::Tensor TrySiluBackward(const at::Tensor& grad_output, const at::Tensor& self);
 struct PointwiseLayout {
   static constexpr int max_dimensions = 8;
+  int dimensions;
+  int64_t sizes[max_dimensions];
+  int64_t strides[3][max_dimensions];
+};
+
+// The BF16 negation and SiLU-backward routes must serve every shape ATen can
+// express -- a slice or a transpose of a rank-9+ tensor is still a legal
+// operand -- so they carry ATen's own dimension ceiling instead of the smaller
+// budget the published tiled kernels were sized for.
+struct WidePointwiseLayout {
+  static constexpr int max_dimensions = 25;
   int dimensions;
   int64_t sizes[max_dimensions];
   int64_t strides[3][max_dimensions];

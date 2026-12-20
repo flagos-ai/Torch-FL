@@ -127,3 +127,25 @@ def test_complex_views_reject_invalid_inputs():
         torch.view_as_real(real)
     with pytest.raises(RuntimeError, match="stride.*1"):
         torch.view_as_complex(real.as_strided((3, 2), (4, 2)))
+
+
+@pytest.mark.anyplatform
+def test_padded_copy_broadcast_mul_negation_preserves_signed_zero():
+    host = torch.tensor(
+        [[0.0, -0.0, 1.0, -2.0], [4.0, -0.0, 0.0, 2.0]], dtype=torch.float32
+    )
+    scale = torch.tensor([[1.0], [-2.0]], dtype=torch.float32)
+    padded = torch.full((2, 8), 7.0, dtype=torch.float32)
+    device = padded.to("flagos:0")
+    padded[:, :4].copy_(host)
+    device[:, :4].copy_(host.to(device.device))
+
+    expected = -(padded[:, :4] * scale)
+    actual = -(device[:, :4] * scale.to(device.device))
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    assert actual.device == device.device
+    result = actual.cpu()
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    assert torch.equal(torch.signbit(result), torch.signbit(expected))
+    torch.testing.assert_close(device[:, 4:].cpu(), padded[:, 4:], rtol=0, atol=0)

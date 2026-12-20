@@ -1405,12 +1405,26 @@ def gen_flaggems_python_kernel(
                 "#endif\n"
             )
         if op == "neg":
+            # The BF16 route flips the sign bit exactly as ATen's CUDA kernel
+            # does, so it runs ahead of the ordered half/float route and is not
+            # held back by the host-program preference; the artifact this
+            # generates has always called both unguarded.
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
-                "  if (!PreferHostPrograms()) {\n"
-                "    if (auto result = ::flagos::nvidia::TryOrderedNeg(self); result.defined())\n"
-                "      return result;\n"
-                "  }\n"
+                "  if (auto result = ::flagos::nvidia::TryBFloat16Neg(self); result.defined())\n"
+                "    return result;\n"
+                "  if (auto result = ::flagos::nvidia::TryOrderedNeg(self); result.defined())\n"
+                "    return result;\n"
+                "#endif\n"
+            )
+        if op == "silu_backward":
+            # ATen's CUDA kernel evaluates s = 1/(1+exp(-x)) in float and
+            # returns dy * s * (1 + x * (1 - s)); the native route keeps that
+            # order and the default FMA contraction for a bit-exact result.
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (auto result = ::flagos::nvidia::TrySiluBackward(grad_output, self); result.defined())\n"
+                "    return result;\n"
                 "#endif\n"
             )
         if op in ("gelu", "gelu_backward"):

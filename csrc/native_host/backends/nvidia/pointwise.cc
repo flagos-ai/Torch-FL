@@ -41,6 +41,10 @@ cudaError_t LaunchOrderedAddProduct(float* input, const float* left, const float
                                      int64_t count, float value, bool divide, cudaStream_t stream);
 cudaError_t LaunchOrderedNeg(const void* input, void* output, int64_t count, bool fp16,
                               cudaStream_t stream);
+cudaError_t LaunchBFloat16Neg(const void* input, void* output, int64_t count,
+                              WidePointwiseLayout layout, cudaStream_t stream);
+cudaError_t LaunchSiluBackward(const void* grad_output, const void* self, void* output,
+                               int64_t count, bool bf16, WidePointwiseLayout layout, cudaStream_t stream);
 
 at::Tensor TryPointwise(PointwiseOp op, const at::Tensor& input, float scalar) {
   const auto dtype = input.scalar_type();
@@ -188,9 +192,11 @@ bool TryOrderedAddProduct(at::Tensor& input, const at::Tensor& left, const at::T
 at::Tensor TryOrderedNeg(const at::Tensor& input) {
   const auto device = input.device();
   const auto dtype = input.scalar_type();
-  if (!at::globalContext().deterministicAlgorithms() || !OrderedTensor(input, device, dtype) ||
+  // The generated CUDA kernel flips the sign even when the FP32 input is zero.
+  if (!OrderedTensor(input, device, dtype) ||
       (dtype != at::kHalf && dtype != at::kFloat) ||
-      !input.is_non_overlapping_and_dense() || (dtype == at::kFloat && input.is_contiguous())) return {};
+      !input.is_non_overlapping_and_dense()) return {};
+  if (dtype == at::kHalf && !at::globalContext().deterministicAlgorithms()) return {};
   const c10::OptionalDeviceGuard guard(device);
   auto output = at::empty_strided(input.sizes(), input.strides(), input.options());
   if (!output.numel()) return output;
@@ -198,6 +204,73 @@ at::Tensor TryOrderedNeg(const at::Tensor& input) {
                                        output.numel(), dtype == at::kHalf, CurrentStream(device));
   TORCH_CHECK(status == cudaSuccess, "NVIDIA ordered negation failed: ", cudaGetErrorString(status));
   return output;
+}
+
+namespace {
+
+// TensorIterator supplies ATen's own output layout and the coalesced shape /
+// strides, so a slice or a transpose is walked element by element exactly as
+// the CUDA kernel walks it. Returns false when the iteration cannot be
+// expressed by the generated kernels.
+bool WideLayout(at::TensorIteratorBase& iter, WidePointwiseLayout& layout) {
+  if (iter.ndim() > WidePointwiseLayout::max_dimensions) return false;
+  layout = WidePointwiseLayout{};
+  if (iter.is_contiguous()) return true;
+  layout.dimensions = iter.ndim();
+  const auto bytes = iter.element_size(0);
+  for (int dim = 0; dim < iter.ndim(); ++dim) {
+    layout.sizes[dim] = iter.shape()[dim];
+    for (int argument = 0; argument < iter.ntensors(); ++argument)
+      layout.strides[argument][dim] = iter.strides(argument)[dim] / bytes;
+  }
+  return true;
+}
+
+}  // namespace
+
+at::Tensor TryBFloat16Neg(const at::Tensor& input) {
+  if (!input.defined() || !input.device().is_privateuseone() ||
+      input.scalar_type() != at::kBFloat16 || input.layout() != at::kStrided ||
+      input.is_neg() || input.has_names()) {
+    return {};
+  }
+  const c10::OptionalDeviceGuard guard(input.device());
+  at::Tensor output;
+  auto iter = at::TensorIterator::unary_op(output, input);
+  if (iter.numel() == 0) return iter.output();
+  WidePointwiseLayout layout{};
+  if (!WideLayout(iter, layout)) return {};
+  const auto status = LaunchBFloat16Neg(iter.data_ptr(1), iter.data_ptr(0), iter.numel(),
+                                        layout, CurrentStream(input.device()));
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA BF16 negation failed: ", cudaGetErrorString(status));
+  return iter.output();
+}
+
+at::Tensor TrySiluBackward(const at::Tensor& grad_output, const at::Tensor& self) {
+  if (!self.defined() || !grad_output.defined()) return {};
+  const auto device = self.device();
+  // ATen's CUDA kernel runs a broadcast-capable binary TensorIterator, so the
+  // shapes are not required to match; the iterator owns the broadcast shape,
+  // the output allocation and the stride-0 operands.
+  if (!device.is_privateuseone() || grad_output.device() != device ||
+      (self.scalar_type() != at::kBFloat16 && self.scalar_type() != at::kFloat) ||
+      grad_output.scalar_type() != self.scalar_type() ||
+      self.layout() != at::kStrided || grad_output.layout() != at::kStrided ||
+      self.is_neg() || grad_output.is_neg() || self.has_names() || grad_output.has_names()) {
+    return {};
+  }
+  const c10::OptionalDeviceGuard guard(device);
+  at::Tensor output;
+  auto iter = at::TensorIterator::binary_op(output, grad_output, self);
+  if (iter.numel() == 0) return iter.output();
+  WidePointwiseLayout layout{};
+  if (!WideLayout(iter, layout)) return {};
+  const auto status = LaunchSiluBackward(iter.data_ptr(1), iter.data_ptr(2), iter.data_ptr(0),
+                                         iter.numel(), self.scalar_type() == at::kBFloat16,
+                                         layout, CurrentStream(device));
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA SiLU backward failed: ",
+              cudaGetErrorString(status));
+  return iter.output();
 }
 
 }  // namespace flagos::nvidia

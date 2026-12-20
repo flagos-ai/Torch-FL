@@ -250,6 +250,207 @@ def test_fp32_addmm_with_vector_bias(use_out):
 
 
 @pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_bf16_silu_backward_matches_cuda_bits(deterministic):
+    x = torch.tensor([-7.9375], dtype=torch.bfloat16)
+    grad = torch.tensor([2.015625], dtype=torch.bfloat16)
+    device_x = x.to("flagos:0")
+    device_grad = grad.to("flagos:0")
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    was_deterministic = torch.are_deterministic_algorithms_enabled()
+    was_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.ops.flagos.strict_host_routes(True)
+    torch.use_deterministic_algorithms(deterministic)
+    try:
+        actual = torch.ops.aten.silu_backward(device_grad, device_x)
+    finally:
+        torch.use_deterministic_algorithms(was_deterministic, warn_only=was_warn_only)
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+    assert actual.device == device_x.device
+    assert actual.dtype == torch.bfloat16
+    assert actual.shape == x.shape
+    assert actual.cpu().tolist() == [-0.0050048828125]
+
+
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
+@pytest.mark.parametrize("deterministic", [False, True])
+@pytest.mark.parametrize("noncontiguous", [False, True])
+def test_bf16_neg_preserves_zero_sign_bits(deterministic, noncontiguous):
+    base = torch.tensor([[0.0, -0.0, 2.5], [-3.0, 0.0, -0.0]], dtype=torch.bfloat16)
+    host = base.t() if noncontiguous else base
+    if noncontiguous:
+        assert not host.is_contiguous()
+    sign_mask = torch.tensor(-32768, dtype=torch.int16)
+    expected_base = (base.view(torch.int16) ^ sign_mask).view(torch.bfloat16)
+    expected = expected_base.t() if noncontiguous else expected_base
+    device = host.to("flagos:0")
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    was_deterministic = torch.are_deterministic_algorithms_enabled()
+    was_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.ops.flagos.strict_host_routes(True)
+    torch.use_deterministic_algorithms(deterministic)
+    try:
+        actual = torch.neg(device)
+    finally:
+        torch.use_deterministic_algorithms(was_deterministic, warn_only=was_warn_only)
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+    assert actual.device == device.device
+    assert actual.dtype == torch.bfloat16
+    actual_cpu = actual.cpu()
+    assert torch.equal(
+        actual_cpu.contiguous().view(torch.int16),
+        expected.contiguous().view(torch.int16),
+    )
+    assert torch.equal(torch.signbit(actual_cpu), torch.signbit(expected))
+
+
+def _bf16_neg_bits(raw):
+    bits = raw.to(torch.int32) & 0xFFFF
+    flipped = bits ^ 0x8000
+    nan = (flipped & 0x7FFF) > 0x7F80
+    return flipped.masked_fill(nan, 0x7FFF).to(torch.int16)
+
+
+def _bf16_pointwise_probe(length, seed):
+    raw = torch.arange(length, dtype=torch.int32) * 40503 + seed
+    bits = (raw % 65536 - 32768).to(torch.int16)
+    normal = torch.linspace(-9.0, 9.0, length, dtype=torch.bfloat16).view(torch.int16)
+    bits[::2] = normal[::2]
+    bits[::5] = 0
+    bits[1::5] = -32768
+    specials = torch.tensor(
+        [
+            0x0000,
+            0x8000,
+            0x0001,
+            0x8001,
+            0x3F80,
+            0xBF80,
+            0x7F7F,
+            0xFF7F,
+            0x7F80,
+            0xFF80,
+            0x7FC0,
+            0xFFC0,
+            0x7F81,
+            0xFFFF,
+        ],
+        dtype=torch.int32,
+    ).to(torch.int16)
+    count = min(length, specials.numel())
+    bits[:count] = specials[:count]
+    return bits
+
+
+def _bf16_device_pair(bits):
+    padded = torch.cat((torch.zeros(1, dtype=torch.int16), bits))
+    aligned = bits.to("flagos:0").view(torch.bfloat16)
+    offset = padded.to("flagos:0").view(torch.bfloat16)[1:]
+    return aligned, offset
+
+
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
+@pytest.mark.parametrize("length", [64, 63, 2640, 2643])
+def test_bf16_silu_aligned_and_offset_slice_match_bits(length):
+    aligned, offset = _bf16_device_pair(_bf16_pointwise_probe(length, 0x51A))
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        expected = torch.ops.aten.silu(aligned)
+        actual = torch.ops.aten.silu(offset)
+    finally:
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+    assert actual.device == offset.device
+    assert actual.dtype == torch.bfloat16
+    assert actual.shape == aligned.shape
+    assert torch.equal(
+        actual.cpu().contiguous().view(torch.int16),
+        expected.cpu().contiguous().view(torch.int16),
+    )
+
+
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
+@pytest.mark.parametrize("length", [64, 63, 2640, 2643])
+def test_bf16_silu_backward_aligned_and_offset_slice_match_bits(length):
+    x_aligned, x_offset = _bf16_device_pair(_bf16_pointwise_probe(length, 0x51B))
+    grad_aligned, grad_offset = _bf16_device_pair(_bf16_pointwise_probe(length, 0x51C))
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        expected = torch.ops.aten.silu_backward(grad_aligned, x_aligned)
+        actual = torch.ops.aten.silu_backward(grad_offset, x_offset)
+    finally:
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+    assert actual.device == x_offset.device
+    assert actual.dtype == torch.bfloat16
+    assert actual.shape == x_aligned.shape
+    assert torch.equal(
+        actual.cpu().contiguous().view(torch.int16),
+        expected.cpu().contiguous().view(torch.int16),
+    )
+
+
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
+@pytest.mark.parametrize("deterministic", [False, True])
+@pytest.mark.parametrize(("start", "width"), [(0, 64), (1, 63)])
+def test_bf16_neg_padded_transposed_bits(deterministic, start, width):
+    raw = _bf16_pointwise_probe(2 * 3 * 80, 0x5A17).view(2, 3, 80)
+    host_bits = raw[:, :, start : start + width].transpose(0, 1)
+    device = raw.to("flagos:0").view(torch.bfloat16)
+    device = device[:, :, start : start + width].transpose(0, 1)
+    expected = _bf16_neg_bits(host_bits).contiguous()
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    was_deterministic = torch.are_deterministic_algorithms_enabled()
+    was_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.ops.flagos.strict_host_routes(True)
+    torch.use_deterministic_algorithms(deterministic)
+    try:
+        actual = torch.neg(device)
+    finally:
+        torch.use_deterministic_algorithms(was_deterministic, warn_only=was_warn_only)
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+    assert actual.device == device.device
+    assert actual.dtype == torch.bfloat16
+    assert actual.shape == host_bits.shape
+    assert torch.equal(actual.cpu().contiguous().view(torch.int16), expected)
+
+
+def _bf16_neg_layout(layout):
+    raw = torch.arange(65536, dtype=torch.int32).to(torch.int16).reshape(1024, 64)
+    if layout == "contiguous":
+        device = raw.to("flagos:0").view(torch.bfloat16)
+    elif layout == "nonunit":
+        base = torch.zeros(1024, 128, dtype=torch.int16)
+        base[:, ::2] = raw
+        device = base.to("flagos:0").view(torch.bfloat16)[:, ::2]
+    else:
+        stride = 72 if layout == "padded_aligned" else 65
+        base = torch.zeros(1024, stride, dtype=torch.int16)
+        base[:, :64] = raw
+        device = base.to("flagos:0").view(torch.bfloat16)[:, :64]
+    return raw, device
+
+
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
+@pytest.mark.parametrize(
+    "layout", ["contiguous", "padded_aligned", "padded_misaligned", "nonunit"]
+)
+def test_bf16_neg_exhaustive_encodings_match_canonical_bits(layout):
+    raw, device = _bf16_neg_layout(layout)
+    expected = _bf16_neg_bits(raw)
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        actual = torch.neg(device)
+    finally:
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+    assert actual.device == device.device
+    assert actual.dtype == torch.bfloat16
+    assert actual.shape == raw.shape
+    assert torch.equal(actual.cpu().contiguous().view(torch.int16), expected)
+
+
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
 def test_fp32_addmm_with_single_output_uses_cublas():
     bias = torch.tensor([2.0])
     left = torch.arange(32 * 1024, dtype=torch.float32).reshape(32, 1024).remainder(7)
@@ -369,3 +570,155 @@ def test_explicit_philox_normal_replay():
     assert torch.equal(torch.randn_like(first, generator=gen).cpu(), second.cpu())
     gen.manual_seed(32768)
     assert torch.equal(torch.randn_like(first, generator=gen).cpu(), first.cpu())
+
+
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
+@pytest.mark.parametrize(
+    ("dtype", "expected_value"),
+    [(torch.bfloat16, 0.5), (torch.float32, 0.505859375)],
+)
+def test_deterministic_embedding_dense_backward_chunked_reduction(
+    dtype, expected_value
+):
+    width = 163840
+    num_weights = 3
+    target = 1
+    host_grad = torch.zeros((65, width), dtype=dtype)
+    # 32-row float group sums are 1 + 2**-8, -1 + 2**-9, and 0.5.
+    host_grad[0] = 1.0
+    host_grad[1] = 2.0**-8
+    host_grad[32] = -1.0
+    host_grad[33] = 2.0**-9
+    host_grad[64] = 0.5
+    indices = torch.full((65,), target, dtype=torch.long)
+    device_grad = host_grad.to("flagos:0")
+    device_indices = indices.to(device_grad.device)
+    expected = torch.zeros((num_weights, width), dtype=dtype)
+    expected[target] = expected_value
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    was_deterministic = torch.are_deterministic_algorithms_enabled()
+    was_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.ops.flagos.strict_host_routes(True)
+    torch.use_deterministic_algorithms(True)
+    try:
+        actual = torch.ops.aten.embedding_dense_backward(
+            device_grad, device_indices, num_weights, -1, False
+        )
+    finally:
+        torch.use_deterministic_algorithms(was_deterministic, warn_only=was_warn_only)
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+    assert actual.device == device_grad.device
+    assert actual.dtype == dtype
+    assert actual.shape == expected.shape
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+def _dense_cast_probe(dtype):
+    if dtype == torch.float32:
+        overflow_tie = (2.0 - 2.0**-8) * 2.0**127
+        specials = [
+            0.0,
+            -0.0,
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+            2.0**-149,
+            2.0**-134,
+            2.0**-134 + 2.0**-149,
+            3.0 * 2.0**-134,
+            2.0**-126 - 2.0**-134,
+            1.0 + 2.0**-8 - 2.0**-23,
+            1.0 + 2.0**-8,
+            1.0 + 2.0**-8 + 2.0**-23,
+            1.0 + 3.0 * 2.0**-8,
+            -(1.0 + 2.0**-8),
+            torch.finfo(torch.float32).tiny,
+            torch.finfo(torch.float32).max,
+            (2.0 - 2.0**-7) * 2.0**127,
+            overflow_tie - 2.0**104,
+            overflow_tie,
+            overflow_tie + 2.0**104,
+            -overflow_tie,
+        ]
+    else:
+        max_value = torch.finfo(torch.bfloat16).max
+        specials = [
+            0.0,
+            -0.0,
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+            2.0**-133,
+            -(2.0**-133),
+            127.0 * 2.0**-133,
+            -(127.0 * 2.0**-133),
+            2.0**-126,
+            -(2.0**-126),
+            max_value,
+            -max_value,
+            1.0,
+            -1.0,
+            1.0 + 2.0**-7,
+            -(1.0 + 2.0**-7),
+        ]
+    values = torch.linspace(-4.0, 4.0, 37 * 53, dtype=dtype)
+    values[: len(specials)] = torch.tensor(specials, dtype=dtype)
+    return values
+
+
+def _assert_dense_cast_bits(actual, expected):
+    actual_cpu = actual.cpu().contiguous()
+    expected = expected.contiguous()
+    nan_mask = torch.isnan(expected)
+    assert torch.equal(torch.isnan(actual_cpu), nan_mask)
+    bits = torch.int16 if expected.dtype == torch.bfloat16 else torch.int32
+    assert torch.equal(actual_cpu.view(bits)[~nan_mask], expected.view(bits)[~nan_mask])
+
+
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
+@pytest.mark.parametrize(
+    ("source_dtype", "target_dtype"),
+    [(torch.float32, torch.bfloat16), (torch.bfloat16, torch.float32)],
+)
+@pytest.mark.parametrize(
+    "layout", ["contiguous", "slice", "transpose", "slice_transpose"]
+)
+def test_dense_bidirectional_cast_matches_bits(source_dtype, target_dtype, layout):
+    values = _dense_cast_probe(source_dtype)
+    expected_host = values.reshape(37, 53).t() if "transpose" in layout else values
+    expected = expected_host.to(target_dtype)
+    base = torch.cat((values[:1], values)) if "slice" in layout else values
+    device = base.to("flagos:0")
+    if "slice" in layout:
+        device = device[1:]
+    if "transpose" in layout:
+        device = device.reshape(37, 53).t()
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        actual = device.to(target_dtype)
+    finally:
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+    assert actual.device == device.device
+    assert actual.dtype == target_dtype
+    assert actual.stride() == expected.stride()
+    _assert_dense_cast_bits(actual, expected)
+
+
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
+@pytest.mark.parametrize(
+    ("source_dtype", "target_dtype"),
+    [(torch.float32, torch.bfloat16), (torch.bfloat16, torch.float32)],
+)
+def test_dense_cast_into_unaligned_slice_matches_bits(source_dtype, target_dtype):
+    host = _dense_cast_probe(source_dtype)
+    expected = host.to(target_dtype)
+    device = host.to("flagos:0")
+    out = torch.empty(expected.numel() + 1, dtype=target_dtype, device="flagos:0")[1:]
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        assert out.copy_(device) is out
+    finally:
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+    _assert_dense_cast_bits(out, expected)
