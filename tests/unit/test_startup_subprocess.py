@@ -262,7 +262,8 @@ assert torch._C._get_privateuse1_backend_name() == 'flagos'
 
 
 @pytest.mark.parametrize(
-    "first_use", ["factory", "alias", "transfer", "aten", "strided", "audit", "threads"]
+    "first_use",
+    ["factory", "alias", "transfer", "aten", "strided", "audit", "threads", "compile"],
 )
 def test_nvidia_lazy_native_host_first_use(monkeypatch, first_use):
     _require_torch()
@@ -273,6 +274,8 @@ def test_nvidia_lazy_native_host_first_use(monkeypatch, first_use):
     monkeypatch.setenv("FLAGOS_ALIAS_CUDA", "1")
     monkeypatch.setenv("FLAGOS_ALIAS_CUDA_FACTORIES", "1")
     monkeypatch.setenv("FLAGOS_DISABLE_CPU_FALLBACK", "1")
+    if first_use == "compile":
+        monkeypatch.setenv("FLAGOS_NVIDIA_NATIVE_RUNTIME", "1")
     _run(
         f"mode = {first_use!r}\n"
         """
@@ -294,6 +297,12 @@ if mode == "threads":
         return source.to("flagos:0")
     with ThreadPoolExecutor(max_workers=4) as pool:
         tensors = list(pool.map(transfer, range(4)))
+elif mode == "compile":
+    assert torch.cuda.is_available() and torch.cuda.device_count() > 0
+    assert "flag_gems" not in sys.modules
+    fn = torch.compile(lambda x: x + 1, fullgraph=True)
+    tensors = [fn(source.to("flagos:0"))]
+    assert tensors[0].cpu().tolist() == [3., 4.]
 elif mode == "aten":
     tensors = [torch.ops.aten.empty.memory_format([2], device=torch.device("flagos:0"))]
 elif mode == "strided":

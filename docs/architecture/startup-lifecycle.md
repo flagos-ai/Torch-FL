@@ -112,9 +112,11 @@ x = torch.empty(4, device="flagos:0")
 ```
 
 Import still claims the device and registers aliases, dispatch, the distributed
-backend and the launcher. The first device query, allocation or explicit
-`torch_fl.native_host.audit()` completes compiler integration and activates
-the precompiled hosts. Direct ATen factories use the same initializer.
+backend and the launcher. Counting devices and probing `torch.cuda.is_available()`
+through the CUDA alias can contact the driver without activating the compiler
+integration. A device properties query, an allocation or an explicit
+`torch_fl.native_host.audit()` activates the compiler and precompiled hosts.
+Direct ATen factories use the same initializer.
 The first caller pays the setup cost, so warm up before timing device work.
 Strict routing stays in effect throughout initialization. An activation failure
 is remembered for the lifetime of the interpreter. Restart it to retry.

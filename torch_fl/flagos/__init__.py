@@ -125,7 +125,9 @@ def is_available() -> bool:
 
 
 def device_count() -> int:
-    _ensure_accelerator_ready()
+    # Inductor probes torch.cuda.is_available() while importing its IR. The
+    # CUDA alias calls this function, so activating the compiler integration
+    # here would import the scheduler before the IR classes exist.
     return _C._get_device_count()
 
 
