@@ -23,13 +23,13 @@
 
 [文档](docs/) · [安装](docs/getting-started/installation.md) · [快速开始](docs/getting-started/quickstart.md) · [兼容性](docs/reference/compatibility.md) · [English](README.md)
 
-FlagOS 软件栈的 PyTorch 设备插件。torch-fl 对外提供统一的 `flagos` 设备，并在可复用原生内核、可移植编译器内核、厂商原生实现和显式 CPU 回退之间路由算子。
+## 什么是 FlagOS 设备？
 
-## 概览
+FlagOS 是面向多种硬件架构的开源 AI 系统软件栈。**FlagOS 设备（`flagos`）** 是它为 PyTorch 提供的统一设备抽象。
 
-不同加速器厂商提供的运行时、编译器栈和 PyTorch 集成方式各不相同。torch-fl 通过统一的运行时和算子路由层屏蔽这些差异，提供符合 PyTorch 使用习惯的设备接口。
+通过 torch-fl，开发者可以在标准 PyTorch API 中统一使用 `device="flagos"`。FlagOS 负责处理底层硬件差异。只要目标平台支持相应的工作负载，同一份 PyTorch 代码就能直接运行，无需针对不同厂商修改。
 
-用户只需使用标准 PyTorch API 和 `flagos` 设备。插件根据平台能力和配置为每个算子选择内核实现，无需将不同厂商暴露为不同设备名称，也无需在迁移加速器时修改工作负载。
+FlagOS 设备已适配 **13 个加速器平台**，包括 NVIDIA、华为昇腾、沐曦、海光、平头哥 PPU、昆仑芯、燧原、摩尔线程、清微智能、天数智芯、寒武纪、Apple Silicon 和地平线 BPU。各平台支持程度不同，详见[硬件支持](#硬件支持)和[兼容性矩阵](docs/reference/compatibility.md)。
 
 ## 设计理念
 
@@ -49,9 +49,9 @@ torch-fl 遵循五项原则：
 
 torch-fl 主要支持三类算子执行策略：
 
-- **厂商原生内核**：直接调用厂商运行时和算子库（ACLNN、mudnn、topsaten），由插件生成对应厂商 C/C++ API 的绑定代码。
+- **跨芯片可移植内核**：FlagGems 内核使用 Triton 编写，经 FlagTree 或其他兼容的编译器后端编译，可在多种加速器架构上复用，无需针对不同硬件重写。
 
-- **可移植编译器内核**：使用 Triton 或兼容编译器后端生成的 FlagGems 内核，在多个加速器系列之间复用，无需逐平台重写。
+- **厂商原生内核**：直接调用厂商运行时和算子库（ACLNN、mudnn、topsaten），由插件生成对应厂商 C/C++ API 的绑定代码。
 
 - **CPU 回退**：由 CPU 执行当前配置中没有加速路由的算子。
 
@@ -154,6 +154,12 @@ print(y.cpu())
 算子具体路由到 FlagGems、厂商内核 或 CPU 回退，由平台检测和运行时配置决定。以上代码在所有受支持加速器上保持不变。
 
 设备查询、同步和多设备用法请参阅[快速开始指南](docs/getting-started/quickstart.md)。
+
+### 实验性 FlagGems 原生 Host
+
+各后端的构建方式、验证结果和限制见英文版对应小节。
+
+[NVIDIA](README.md#nvidia) · [海光](README.md#hygon) · [沐曦](README.md#metax) · [华为昇腾](README.md#huawei-ascend) · [燧原](README.md#enflame) · [Apple Silicon](README.md#apple-silicon)
 
 ## 文档
 
