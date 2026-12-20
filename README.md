@@ -3,57 +3,46 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.8%2B-blue.svg)](https://www.python.org/downloads/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.10.x-orange.svg)](https://pytorch.org/)
-[![CI](https://github.com/flagos-ai/PyTorch-Plugin-FL/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/flagos-ai/PyTorch-Plugin-FL/actions/workflows/ci.yml?query=branch%3Amain)
+[![CI](https://github.com/flagos-ai/Torch-FL/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/flagos-ai/Torch-FL/actions/workflows/ci.yml?query=branch%3Amain)
 
-[Documentation](docs/) · [Installation](docs/getting-started/installation.md) · [Quick Start](docs/getting-started/quickstart.md) · [Compatibility](docs/reference/compatibility.md)
+**One PyTorch device type across 13 accelerator platforms.**
 
-A PyTorch device plugin for the FlagOS software stack. torch-fl exposes a single `flagos` device that routes operators among reusable native kernels, portable compiler kernels, vendor-native implementations, and explicit CPU fallback.
+[Install](docs/getting-started/installation.md) · [Quick Start](#quick-start) · [Hardware Support](#hardware-support) · [Native Hosts](#experimental-native-flaggems-hosts) · [Docs](docs/) · [简体中文](README_zh.md)
 
-## Overview
+## What is the FlagOS Device?
 
-Accelerator vendors provide different runtimes, compiler stacks, and PyTorch integration strategies. torch-fl offers a PyTorch-native device interface that isolates these differences behind a unified runtime and operator-routing layer.
+The **FlagOS device** (`flagos`) is a unified device abstraction provided by FlagOS, an open-source AI system software stack designed for diverse hardware architectures.
 
-Users program against standard PyTorch APIs and the `flagos` device. The plugin selects kernel implementations per operator based on platform capabilities and configuration, without exposing vendor differences as distinct device names or requiring workload changes when moving between accelerators.
+With torch-fl, developers can use `device="flagos"` in standard PyTorch APIs across supported accelerators. FlagOS handles the underlying hardware differences, so the same PyTorch code runs without vendor-specific changes wherever the workload is supported.
 
-## Design Philosophy
+Supported platforms include NVIDIA, Huawei Ascend, MetaX, Hygon, T-Head PPU, Kunlunxin, Enflame, Moore Threads, TsingMicro, Iluvatar, Cambricon, Apple Silicon, and D-Robotics BPU. Support varies by platform. See [Hardware Support](#hardware-support) and the [Compatibility Matrix](docs/reference/compatibility.md).
 
-torch-fl is built on five principles:
+![One PyTorch device type across 13 platforms](docs/assets/flagos-device.svg)
 
-1. **PyTorch-native interface** — Standard PyTorch APIs work unchanged; users target the `flagos` device rather than vendor-specific extensions.
+In eager mode, torch-fl [selects a route for each operator](docs/architecture/), so one model can use both FlagGems and vendor kernels. D-Robotics BPU supports [graph compilation only](docs/vendors/bpu/installation.md).
 
-2. **One logical device** — A single device name (`flagos`) abstracts vendor differences. Platform-specific routing happens transparently at the operator level.
+## Quick Start
 
-3. **Layered operator backends** — Each operation may dispatch to a different implementation. Routing decisions are per-operator, not per-device or per-model.
+[Install torch-fl](docs/getting-started/installation.md) with the PyTorch 2.10.x build for your platform. On an eager-capable device, run a matrix multiplication followed by ReLU and check the output.
 
-4. **Reuse before reimplementation** — Established kernels and compiler stacks are integrated where their dispatch and ABI boundaries permit, rather than rewriting functionality that already exists.
+```python
+import torch
+import torch_fl
 
-5. **Explicit capability boundaries** — Unsupported operations and CPU fallback paths are documented rather than presented as complete native coverage. Status levels distinguish validated support from experimental integrations.
-
-### Execution Paths
-
-torch-fl implements two accelerated operator execution strategies:
-
-- **Native vendor kernels**: Direct calls into vendor runtime and operator libraries (ACLNN, mudnn, topsaten). The plugin generates bindings to each vendor's C/C++ API.
-
-- **Portable compiler kernels**: FlagGems kernels generated through Triton or a compatible compiler backend. These kernels target multiple accelerator families without per-platform rewrites.
-
-A platform may combine execution paths. These are implementation strategies, not user-selectable product tiers.
-
-## Architecture
-
-```text
-PyTorch API
-    |
-flagos device (PrivateUse1)
-    |
-device runtime + per-operator routing
-    |
-FlagGems/compiler kernels | native vendor kernels | CPU fallback
-    |
-accelerator runtime
+x = torch.tensor([[1., -2.], [3., 4.]], device="flagos:0")
+y = torch.relu(x @ x)
+print(y.cpu().tolist())  # [[0.0, 0.0], [15.0, 10.0]]
 ```
 
-This diagram is conceptual. Detailed component architecture, dispatch internals, distributed collectives, compilation integration, and profiler design are documented under [docs/architecture/](docs/architecture/).
+See the [device selection and synchronization examples](docs/getting-started/quickstart.md). For graph-only D-Robotics BPU, follow the [BPU guide](docs/vendors/bpu/installation.md).
+
+## Recent additions
+
+| Task | Platform | How to get started |
+|---|---|---|
+| Capture and replay deterministic inference | Huawei Ascend | Record a forward pass on a dedicated stream with [ACLGraph](docs/getting-started/quickstart.md#aclgraph-on-ascend). |
+| Replay a fixed sequence of GPU operations | NVIDIA and T-Head PPU Native Host builds | Use [CUDAGraph](docs/getting-started/quickstart.md#cuda-graphs-on-native-host) with CPU-only PyTorch. |
+| Reuse projection weights and apply positional embeddings | Huawei Ascend | Try [packed BF16 projections](docs/vendors/ascend/installation.md#packed-bf16-projection) and [rotary position embeddings](docs/vendors/ascend/installation.md#rotary-position-embedding). |
 
 ## Capabilities
 
@@ -77,13 +66,16 @@ Capability availability and validation status vary by platform. A feature existi
 | NVIDIA CUDA | FlagGems with optional native precision | Eager, autograd, distributed (FlagCX/NCCL), profiler (CUPTI), FlagGems (Python + C++) | **Stable** | [CUDA](docs/vendors/cuda/installation.md) |
 | MetaX | FlagGems with experimental native-host precision | Eager, autograd | **Stable** | [MetaX](docs/vendors/metax/installation.md) |
 | Ascend | Native ACLNN backend, FlagGems via FlagTree (Triton 3.5) | Eager, autograd, RNG suite | **Beta** | [Ascend](docs/vendors/ascend/installation.md) |
-| PPU | FlagGems on the PPU SDK runtime | Eager, autograd | **Experimental** | [PPU](docs/vendors/ppu/installation.md) |
+| T-Head PPU | FlagGems on the PPU SDK runtime | Eager, autograd | **Experimental** | [PPU](docs/vendors/ppu/installation.md) |
 | Hygon DCU | FlagGems with optional HCU native precision | Eager, autograd, FP16/BF16 AMP, profiler | **Beta** | [DCU](docs/vendors/dcu/installation.md) |
 | Kunlunxin (Kunlun P800) | Native XPU backend over the vendor xdnn operator library | Eager, autograd | **Experimental** | [Kunlunxin](docs/vendors/kunlunxin/installation.md) |
 | Enflame GCU | Native topsaten backend, CPU fallback for unrouted ops and unsupported dtypes | Eager | **Experimental** | [GCU](docs/vendors/gcu/installation.md) |
 | Moore Threads MUSA | FlagGems-first Triton kernels, native mudnn fallback, CPU fallback for unrouted ops | Eager, FP16/BF16 AMP | **Experimental** | [MUSA](docs/vendors/musa/installation.md) |
 | D-Robotics BPU | No eager kernels; `torch.compile` graph path via hbdk4 | Graph compilation only | **Runtime only** | [BPU](docs/vendors/bpu/installation.md) |
 | TsingMicro | FlagGems-primary over the Kuiper TX runtime; no vendor-native operator library | Eager (FlagGems routes), RNG (host-draw kernels), Qwen-Image-2.1 rotary embedding | **Experimental** | [TsingMicro](docs/vendors/tsingmicro/installation.md) |
+| Iluvatar BI-V150 | FlagGems with native CoreX kernels | Eager | **Experimental** | [Iluvatar](docs/vendors/iluvatar/installation.md) |
+| Cambricon MLU | FlagGems with native CNNL kernels | Validation results pending | **Experimental** | — |
+| Apple Silicon (MPS) | Metal / MPSGraph | Selected eager operators | **Experimental** | [MPS](docs/vendors/mps/installation.md) |
 
 **Status definitions:**
 
@@ -93,6 +85,30 @@ Capability availability and validation status vary by platform. A feature existi
 - **Runtime only**: Device runtime support exists, but the platform is not a general eager operator backend.
 
 Detailed capability breakdowns (eager execution, training, compile, distributed, profiler, FlagGems) and on-hardware validation evidence are in the [Compatibility Matrix](docs/reference/compatibility.md).
+
+## Design Philosophy
+
+torch-fl is built on five principles:
+
+1. **PyTorch-native interface** — Standard PyTorch APIs work unchanged; users target the `flagos` device rather than vendor-specific extensions.
+
+2. **One logical device** — A single device name (`flagos`) abstracts vendor differences. Platform-specific routing happens transparently at the operator level.
+
+3. **Layered operator backends** — Each operation may dispatch to a different implementation. Routing decisions are per-operator, not per-device or per-model.
+
+4. **Reuse before reimplementation** — Established kernels and compiler stacks are integrated where their dispatch and ABI boundaries permit, rather than rewriting functionality that already exists.
+
+5. **Explicit capability boundaries** — Unsupported operations and CPU fallback paths are documented rather than presented as complete native coverage. Status levels distinguish validated support from experimental integrations.
+
+### Execution Paths
+
+torch-fl implements two accelerated operator execution strategies:
+
+- **Cross-chip portable kernels**: FlagGems kernels written in Triton and compiled through FlagTree or other compatible compiler backends, enabling kernel reuse across diverse accelerator architectures without hardware-specific rewrites.
+
+- **Native vendor kernels**: Direct calls into vendor runtime and operator libraries (ACLNN, mudnn, topsaten). The plugin generates bindings to each vendor's C/C++ API.
+
+A platform may combine execution paths. These are implementation strategies, not user-selectable product tiers.
 
 ## Compatibility
 
@@ -111,37 +127,38 @@ Using a different PyTorch minor version (e.g., 2.11.x) will result in build or r
 
 Vendor SDK versions, CUDA toolkit versions, and other platform-specific requirements are documented in each platform's installation guide.
 
-Ascend supports [packed BF16 projections](docs/vendors/ascend/installation.md#packed-bf16-projection)
-for inference with reusable weights.
+## Experimental native FlagGems hosts
 
-## Quick Start
+[NVIDIA](#nvidia) · [T-Head PPU](#t-head-ppu) · [Hygon](#hygon) · [MetaX](#metax) · [Huawei Ascend](#huawei-ascend) · [Enflame](#enflame) · [Apple Silicon](#apple-silicon)
 
-Choose your platform in the [Installation Guide](docs/getting-started/installation.md), then try the following:
+Native-host builds write `native_host/_generated/typed/coverage.json`, accounting
+for every FlagGems registry row, excluded signatures and lowering outcomes.
+Its counts describe build coverage, not operator correctness or performance.
+The [generalization project](https://github.com/orgs/flagos-ai/projects/14)
+tracks broader eager and accelerator support. Domestic accelerator acceptance
+compares against the manufacturer's native PyTorch on the same card and workload:
+at least 80% of its throughput, or at most 1.25 times its latency for fixed work.
+The shared host launcher uses a versioned backend contract. NVIDIA, T-Head, Hygon, MetaX,
+Ascend and Enflame adapters are available; other vendors require
+separate validation.
 
-```python
-import torch
-import torch_fl
+New native-host wheels fingerprint their adapter, published compiler driver and native ABI before
+activation. See the [backend launch contract](docs/design/flaggems-build-time-hosts.md#backend-launch-contract)
+for its boundary and wheel preflight command.
 
-# Create a tensor on the flagos device
-x = torch.randn(4, 4, device="flagos:0")
+Call `torch_fl.native_host.require_native_enqueues()` before inference to
+reject Python-argument submissions through the Native Host launcher for the
+life of the process. The error names the blocked kernel. The function
+`torch_fl.native_host.enqueue_origins()` reports prior submissions by origin.
 
-# Operations route to platform-appropriate kernels
-y = torch.relu(x @ x)
+### NVIDIA
 
-# Move result back to CPU
-print(y.cpu())
-```
+Build a Native Host wheel for CPU-only PyTorch and compare eager inference with graph capture on H100.
 
-Operator routing (FlagGems, vendor kernels, or CPU fallback) is determined by platform detection and runtime configuration. The code above works unchanged across all supported accelerators.
+<details>
+<summary>NVIDIA build and validation details</summary>
 
-For device queries, synchronization, and multi-device usage patterns, see the [Quick Start Guide](docs/getting-started/quickstart.md).
-
-Ascend inference can record and replay deterministic forwards with [ACLGraph](docs/getting-started/quickstart.md#aclgraph-on-ascend).
-It can also apply [BF16 rotary position embeddings](docs/vendors/ascend/installation.md#rotary-position-embedding).
-
-### Experimental native FlagGems hosts
-
-To compile source-derived hosts into a NVIDIA CPU-Torch wheel, build with the
+To compile source-derived hosts into an NVIDIA CPU-Torch wheel, build with the
 published, pinned FlagGems/FlagTree wheels already installed:
 
 ```bash
@@ -193,6 +210,8 @@ Use the strict-eager benchmark's
 `--check-logits --reference <vendor-reference.pt>` to enforce it; see the
 [paired validation procedure](docs/design/flaggems-build-time-hosts.md#vendor-logit-acceptance).
 
+#### Precision and validation
+
 An optional native-host build adds measured vendor precision exceptions. Set
 `FLAGOS_VENDOR_TORCH_LIB` to the `torch/lib` directory from the published vendor
 Torch wheel when running the build command above. The build validates the exact
@@ -214,16 +233,75 @@ on both sides. See the [recorded acceptance evidence in issue #840](https://gith
 See the [precision policy](docs/design/flaggems-build-time-hosts.md#native-vendor-precision-exceptions)
 for cohort requirements, audit evidence and limitations.
 
-Native-host builds write `native_host/_generated/typed/coverage.json`, accounting
-for every FlagGems registry row, excluded signatures and lowering outcomes.
-Its counts describe build coverage, not operator correctness or performance.
-The [generalization project](https://github.com/orgs/flagos-ai/projects/14)
-tracks broader eager and accelerator support. Domestic accelerator acceptance
-compares against the manufacturer's native PyTorch on the same card and workload:
-at least 80% of its throughput, or at most 1.25 times its latency for fixed work.
-The shared host launcher uses a versioned backend contract. NVIDIA, Hygon, MetaX,
-Ascend and Enflame adapters are available; other vendors require
-separate validation. Hygon's non-boxing adapter passes its installed-wheel
+#### Graph-mode comparison
+
+An optional graph-mode comparison uses Dynamo to capture the model and
+TorchScript to execute its ATen graph:
+
+```python
+model = torch_fl.native_host.compile(model.eval().to("flagos"))
+with torch.no_grad():
+    output = model(inputs)
+```
+
+This backend runs the graph through ATen and FlagGems with numerical fusers
+disabled. It generates no Inductor or replacement Triton kernels. Runtime
+operator misses compile only original FlagGems device kernels, including its
+pointwise generator's kernels; they do not compile host C/C++ libraries.
+Kernel provenance is checked and CPU fallback is rejected. Its measured
+approximately 26 ms latency depends on model graph capture and does not satisfy
+the eager acceptance requirement. Eager and graph-mode results are reported
+separately.
+See the
+[build-time host design and validation](docs/design/flaggems-build-time-hosts.md)
+for the current H100 evidence, compatibility requirements and performance tradeoffs.
+
+#### Earlier capture-based experiment
+
+The earlier capture-based experiment remains available on ordinary wheels:
+
+The NVIDIA CPU-Torch build can generate native host programs from the installed
+FlagGems implementations. The model remains ordinary eager Python:
+
+```python
+from torch_fl import host_compiler
+
+host_compiler.enable("/path/to/host-program-cache")
+with torch.no_grad():
+    output = model(inputs)
+```
+
+This experimental path requires PyTorch 2.10.0, the NVIDIA toolkit and a C++
+compiler. It is currently validated on H100 inference. Initial compilation is
+expensive: a separate process captures metadata, compiles the original Triton
+kernels and validates outputs before admission. Warm calls use native guards,
+allocation and launches; guard misses keep the original FlagGems route. Use
+`mode="load"` to prohibit further compilation, or `host_compiler.disable()` to
+disable native lookup. Programs are bounded and remain resident until process
+exit. Use a fresh cache after changing dependencies or the host compiler.
+
+See the [native host design](docs/design/flaggems-native-host-programs.md)
+and `benchmarks/host_compiler/qwen_eager.py` for full-model validation and its
+limitations. The feature does not enable boxing or replace uncovered operations
+with Inductor-generated kernels.
+
+</details>
+
+### T-Head PPU
+
+With a T-Head Native Host wheel and CPU-only PyTorch, use
+[`torch.flagos.CUDAGraph`](docs/getting-started/quickstart.md#cuda-graphs-on-native-host)
+to replay deterministic operations. Warm up on a non-default stream and keep
+input tensors at the same addresses across replays.
+
+### Hygon
+
+Check DTK stream handling, numerical agreement and the remaining latency regressions.
+
+<details>
+<summary>Hygon build and validation details</summary>
+
+Hygon's non-boxing adapter passes its installed-wheel
 operator and stream checks. Its generated out adapters complete the recorded
 Qwen3 device routes. Measured BF16 matrix and FP32 normalization/softmax precision
 entries call published DTK implementations on PrivateUse1 storage. On BW1101,
@@ -235,10 +313,16 @@ performance gate remains open. Both records are retained. Non-boxing HCU builds 
 PrivateUse1-to-CUDA tensor metadata conversions. The benchmark uses
 `torch_fl.native_host.execution_scope(0)` to bind the current DTK stream during
 ordinary eager execution. See paired correctness and performance evidence in the
-[Hygon validation report](docs/design/hygon-native-host-validation.md). New native-host
-wheels fingerprint their adapter, published compiler driver and native ABI before
-activation. See the [backend launch contract](docs/design/flaggems-build-time-hosts.md#backend-launch-contract)
-for its boundary and wheel preflight command.
+[Hygon validation report](docs/design/hygon-native-host-validation.md).
+
+</details>
+
+### MetaX
+
+Configure MACA and inspect the optional precision results on C550.
+
+<details>
+<summary>MetaX build and validation details</summary>
 
 For the MetaX pilot, use the same native-host build switches with
 `FLAGOS_ACCELERATOR=metax` and `MACA_PATH` pointing at the installed MACA SDK.
@@ -293,6 +377,15 @@ and [issue #832](https://github.com/flagos-ai/Torch-FL/issues/832) for scope.
 These results apply to this exact optional cohort. NVIDIA's existing precision
 policy is unchanged.
 
+</details>
+
+### Huawei Ascend
+
+Run FlagGems kernels through CANN. Full-model accuracy and performance validation remain open.
+
+<details>
+<summary>Huawei Ascend build and validation details</summary>
+
 The Ascend pilot uses the same native-host switches with
 `FLAGOS_ACCELERATOR=ascend` and `ASCEND_HOME` pointing at the installed CANN SDK.
 It builds the original published FlagTree module-loader utility and submits
@@ -307,6 +400,15 @@ The paired benchmark accepts `--device npu:0` for the separate original
 wheel. Both use the same BF16 checkpoint, inputs and math settings; HF32 matmul
 is rejected by this acceptance harness.
 
+</details>
+
+### Enflame
+
+Review the TOPS build and the Qwen3 performance measurements.
+
+<details>
+<summary>Enflame build and validation details</summary>
+
 Enflame builds use `FLAGOS_ACCELERATOR=enflame FLAGOS_BUILD_NATIVE_HOST=1`
 with CPU Torch and the pinned published FlagGems/FlagTree wheels. The adapter
 packages the TOPS module loader at build time and preserves Enflame's pointwise
@@ -319,58 +421,9 @@ prefill/decode performance with bitwise-identical logits. Post-rebase validation
 preserves exact logits but has not stably reproduced the 80% performance gate;
 the linked record includes all current measurements.
 
-An optional graph-mode comparison uses Dynamo to capture the model and
-TorchScript to execute its ATen graph:
+</details>
 
-```python
-model = torch_fl.native_host.compile(model.eval().to("flagos"))
-with torch.no_grad():
-    output = model(inputs)
-```
-
-This backend runs the graph through ATen and FlagGems with numerical fusers
-disabled. It generates no Inductor or replacement Triton kernels. Runtime
-operator misses compile only original FlagGems device kernels, including its
-pointwise generator's kernels; they do not compile host C/C++ libraries.
-Kernel provenance is checked and CPU fallback is rejected. Its measured
-approximately 26 ms latency depends on model graph capture and does not satisfy
-the eager acceptance requirement. Eager and graph-mode results are reported
-separately.
-See the
-[build-time host design and validation](docs/design/flaggems-build-time-hosts.md)
-for the current H100 evidence, compatibility requirements and performance tradeoffs.
-
-Call `torch_fl.native_host.require_native_enqueues()` before inference to
-reject Python-argument submissions through the Native Host launcher for the
-life of the process. The error names the blocked kernel. The function
-`torch_fl.native_host.enqueue_origins()` reports prior submissions by origin.
-
-The earlier capture-based experiment remains available on ordinary wheels:
-
-The NVIDIA CPU-Torch build can generate native host programs from the installed
-FlagGems implementations. The model remains ordinary eager Python:
-
-```python
-from torch_fl import host_compiler
-
-host_compiler.enable("/path/to/host-program-cache")
-with torch.no_grad():
-    output = model(inputs)
-```
-
-This experimental path requires PyTorch 2.10.0, the NVIDIA toolkit and a C++
-compiler. It is currently validated on H100 inference. Initial compilation is
-expensive: a separate process captures metadata, compiles the original Triton
-kernels and validates outputs before admission. Warm calls use native guards,
-allocation and launches; guard misses keep the original FlagGems route. Use
-`mode="load"` to prohibit further compilation, or `host_compiler.disable()` to
-disable native lookup. Programs are bounded and remain resident until process
-exit. Use a fresh cache after changing dependencies or the host compiler.
-
-See the [native host design](docs/design/flaggems-native-host-programs.md)
-and `benchmarks/host_compiler/qwen_eager.py` for full-model validation and its
-limitations. The feature does not enable boxing or replace uncovered operations
-with Inductor-generated kernels.
+### Apple Silicon
 
 On Apple, `torch.compile(model, backend="flagos")` uses Inductor's Metal
 codegen and submits to the current FlagOS stream. `torch_fl.native_host.compile`
@@ -408,6 +461,9 @@ uses the Apple wheel's compiled operator hosts for inference. See the
 - [Enflame GCU](docs/vendors/gcu/installation.md)
 - [Moore Threads MUSA](docs/vendors/musa/installation.md)
 - [D-Robotics BPU](docs/vendors/bpu/installation.md)
+- [TsingMicro](docs/vendors/tsingmicro/installation.md)
+- [Iluvatar BI-V150](docs/vendors/iluvatar/installation.md)
+- [Apple Silicon (MPS)](docs/vendors/mps/installation.md)
 
 ### Development
 

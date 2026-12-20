@@ -17,7 +17,7 @@ display_name: PPU
 setup_script: .github/scripts/set_env.sh
 setup_platform: thead
 
-ci_image: harbor.baai.ac.cn/flagos-dev/pytorch-plugin-fl:manual-20260811-ppu-dev
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.1.0:2.3.0rc1@sha256:408120289f8b101c79afd38a2d854c3d1a7debc9bb602321cf847461c2d3f73a
 
 runner_labels:
   - flagcicd-810e

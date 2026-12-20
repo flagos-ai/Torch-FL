@@ -1534,12 +1534,8 @@ def _get_setup_kwargs():
 #     a plain `triton` requirement is the wrong shape. Declaring triton next to a
 #     vendor FlagTree is what produces Ascend's "0 active drivers" failure.
 #
-# Resolution needs an index that carries both locations: FlagTree is published to
-# flagos-pypi-hosted while flag_gems and flagcx sit in the per-vendor lane
-# (flagos-pypi-<vendor>), which is exactly how the CI scripts are configured
-# (FLAGTREE_INDEX_URL and FLAGGEMS_INDEX_URL in .github/scripts/hooks/set_env_*.sh).
-# A single --index-url therefore has to name a group repository containing both,
-# plus a proxy for PyPI and one for download.pytorch.org/whl/cpu.
+# The RC wheels share the flagos-pypi-230 index. Install torch_fl from the
+# vendor lane and CPU PyTorch from its upstream CPU index.
 VERSION_PINS = os.path.join(SOURCE_DIR, ".github", "version-pins.env")
 
 
