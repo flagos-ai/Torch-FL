@@ -638,6 +638,7 @@ if(_flagos_is_cuda)
       flagos_add_nvidia_fa3(${LIBRARY_NAME} "$ENV{FLAGOS_NVIDIA_FA3_SOURCE}")
     endif()
     target_sources(${LIBRARY_NAME} PRIVATE
+      native_host/backends/nvidia/dense_cast.cu
       native_host/backends/nvidia/indexing.cu
       native_host/backends/nvidia/linalg.cc
       native_host/backends/nvidia/normalization.cu
@@ -649,6 +650,13 @@ if(_flagos_is_cuda)
       native_host/backends/nvidia/random.cu
       native_host/backends/nvidia/reduction.cu
       PROPERTIES COMPILE_OPTIONS "--expt-relaxed-constexpr")
+    # AOTInductor external runner for the "flagos" device (torch 2.10), plus the
+    # flagos_aoti_* guard/stream entry points a compiled model calls. It rides
+    # the CPU torch AOTI runner API and the FlagOS stream registry, so it is
+    # built only when this wheel does not link libtorch_cuda.so.
+    if(NOT FLAGOS_TORCH_LINKS_LIBTORCH_CUDA)
+      target_sources(${LIBRARY_NAME} PRIVATE native_host/backends/nvidia/aoti.cc)
+    endif()
     include("${CMAKE_SOURCE_DIR}/cmake/nvidia_native_host.cmake")
     flagos_configure_nvidia_native_host_architectures(${LIBRARY_NAME})
     list(APPEND _torch_fl_link_libs ${CMAKE_DL_LIBS})

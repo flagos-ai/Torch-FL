@@ -1423,6 +1423,7 @@ def _get_setup_kwargs():
             "lib_thead/*.so*",
             "lib_thead/vendor_version.py",
             "include/*.h",
+            "compat/include/torch/csrc/inductor/aoti_include/*.h",
             # The native comm bridge's source, so the standalone builder
             # (comm/_nccl_ext/build.py) can still rebuild the extension from an
             # installed wheel. build.py itself ships with the package; the .cpp

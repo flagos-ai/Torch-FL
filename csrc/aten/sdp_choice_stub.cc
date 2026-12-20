@@ -32,6 +32,7 @@
 #include <ATen/Context.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/core/grad_mode.h>
+#include <ATen/ops/_scaled_dot_product_efficient_attention.h>
 #include <ATen/ops/full_like.h>
 #include <ATen/ops/scaled_dot_product_attention_native.h>
 #include <ATen/ops/where.h>
@@ -41,6 +42,7 @@
 #include <cmath>
 #include <cstdio>
 #include <optional>
+#include <tuple>
 
 #include "common.h"
 #include "device_boxing.h"
@@ -440,6 +442,80 @@ bool FusedAttentionEligible(
 }
 #endif
 
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS) && \
+    defined(FLAGOS_HAVE_NVIDIA_CUTLASS)
+// Whether export may hand this call to ATen's mem-efficient attention rather
+// than to the composite.
+//
+// It is the CUTLASS route's class of call described by size and stride alone:
+// TryCutlassAttention reads the operands' data pointers, so it cannot be asked
+// while export is still dispatching through FakeTensor, and nothing here reads
+// one either. On top of the route's own guard (no bias, no dropout, not causal,
+// no GQA expansion, no grad) it takes static operands only -- a symbolic size or
+// stride has no concrete value to compare, so those calls keep the composite,
+// which propagates them -- and the head dim band this route serves above the
+// 256 the other fused backends take.
+bool CutlassExportEligible(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const std::optional<at::Tensor>& attn_mask,
+    double dropout_p,
+    bool is_causal,
+    bool enable_gqa) {
+  if (at::GradMode::is_enabled() &&
+      (query.requires_grad() || key.requires_grad() || value.requires_grad())) {
+    return false;
+  }
+  if (attn_mask.has_value() || dropout_p != 0.0 || is_causal || enable_gqa) {
+    return false;
+  }
+  if (!at::globalContext().userEnabledMemEfficientSDP()) {
+    return false;
+  }
+  if (query.dim() != 4 || key.dim() != 4 || value.dim() != 4 ||
+      query.is_nested() || key.is_nested() || value.is_nested()) {
+    return false;
+  }
+  if (query.scalar_type() != at::kBFloat16 ||
+      key.scalar_type() != at::kBFloat16 ||
+      value.scalar_type() != at::kBFloat16 ||
+      query.device() != key.device() || query.device() != value.device()) {
+    return false;
+  }
+  const auto is_static = [](const at::Tensor& t) {
+    for (int64_t i = 0; i < t.dim(); ++i) {
+      if (t.sym_size(i).is_symbolic() || t.sym_stride(i).is_symbolic()) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!is_static(query) || !is_static(key) || !is_static(value)) {
+    return false;
+  }
+  if (query.size(0) <= 0 || query.size(1) <= 0 || query.size(2) <= 0 ||
+      key.size(2) <= 0 || query.size(0) != key.size(0) ||
+      query.size(0) != value.size(0) || query.size(1) != key.size(1) ||
+      query.size(1) != value.size(1) || key.sizes() != value.sizes() ||
+      query.size(3) != key.size(3) || query.size(3) != value.size(3)) {
+    return false;
+  }
+  // widest mem-efficient attention serves.
+  if (query.size(3) <= 256 || query.size(3) > 1024) {
+    return false;
+  }
+  const auto aligned = [](const at::Tensor& t) {
+    return t.layout() == at::kStrided && t.stride(3) == 1 &&
+        t.stride(0) % 8 == 0 && t.stride(1) % 8 == 0 && t.stride(2) % 8 == 0 &&
+        t.stride(1) <= INT_MAX && t.stride(2) <= INT_MAX;
+  };
+  return query.size(3) % 8 == 0 && query.size(0) <= 65535 && query.size(1) <= 65535 &&
+      query.size(2) <= INT_MAX && key.size(2) <= INT_MAX &&
+      aligned(query) && aligned(key) && aligned(value);
+}
+#endif
+
 at::Tensor WrapperScaledDotProductAttention(
     const at::Tensor& query,
     const at::Tensor& key,
@@ -449,6 +525,25 @@ at::Tensor WrapperScaledDotProductAttention(
     bool is_causal,
     std::optional<double> scale,
     bool enable_gqa) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  // Export dispatches through FakeTensor before generating concrete storage.
+  // The composite implementation can propagate symbolic shapes and strides.
+  if (query.key_set().has(c10::DispatchKey::Python) ||
+      query.key_set().has(c10::DispatchKey::Functionalize) || query.is_meta()) {
+#if defined(FLAGOS_HAVE_NVIDIA_CUTLASS)
+    // A large-head-dim call the composite answers with a math decomposition:
+    // record the ATen op itself, so AOT captures one
+    // _scaled_dot_product_efficient_attention instead of the mm/bmm chain.
+    if (CutlassExportEligible(query, key, value, attn_mask, dropout_p, is_causal,
+                              enable_gqa)) {
+      return std::get<0>(at::_scaled_dot_product_efficient_attention(
+          query, key, value, std::nullopt, false, 0.0, false, scale));
+    }
+#endif
+    return at::native::scaled_dot_product_attention(
+        query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa);
+  }
+#endif
 #if defined(USE_CAMBRICON) && defined(FLAGOS_CAMBRICON_CNNL_EXTRA)
   // Cambricon's fused kernel, ahead of the training-path check below.
   //

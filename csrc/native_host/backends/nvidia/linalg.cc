@@ -33,6 +33,11 @@
 #include <type_traits>
 
 namespace flagos::nvidia {
+
+// dense_cast.cu: FP32 <-> BF16 kernels for the cast path; TryScale keeps TransformDense.
+cudaError_t LaunchDenseCast(const void* input, void* output, int64_t count, bool to_bfloat16,
+                            cudaStream_t stream);
+
 namespace {
 
 namespace sdk_blas = at::native::flagos::sdk_blas;
@@ -636,7 +641,12 @@ bool TryCastDense(const at::Tensor& input, const at::Tensor& output) {
       input.numel() == 0 || input.numel() > std::numeric_limits<int>::max()) {
     return false;
   }
-  return TransformDense(input, output, 1.0f);
+  const c10::DeviceGuard guard(input.device());
+  const auto status = LaunchDenseCast(
+      input.const_data_ptr(), output.mutable_data_ptr(), input.numel(), source == at::kFloat,
+      reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index())));
+  TORCH_CHECK(status == cudaSuccess, "dense cast launch failed: ", cudaGetErrorString(status));
+  return true;
 }
 
 at::Tensor TryMatrixProduct(const at::Tensor& left, const at::Tensor& right,

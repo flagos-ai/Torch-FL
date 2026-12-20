@@ -111,7 +111,14 @@
 #endif
 
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+#include <cuda_runtime_api.h>
 #include "native_host/backends/nvidia/linalg.h"
+
+namespace flagos::nvidia {
+cudaError_t LaunchStridedCopy(const void* src, void* dst, int bytes, int dims, int64_t count,
+                              const int64_t* shape, const int64_t* src_bytes,
+                              const int64_t* dst_bytes, cudaStream_t stream);
+}  // namespace flagos::nvidia
 #endif
 
 namespace at::native::flagos {
@@ -145,6 +152,7 @@ static bool GemsCopyType(at::ScalarType type) {
 
 static bool CanCopyTypesOnDevice(at::ScalarType src, at::ScalarType dst) {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (src == at::kShort && dst == at::kShort) return true;
   if (src == at::kChar && dst == at::kInt) return true;
   if (dst == at::kDouble) {
     // Mixed-dtype extrema need to promote device operands to the ATen result dtype.
@@ -254,13 +262,6 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
     source = src.view(storage_type);
     destination = dst.view(storage_type);
   }
-  if (source.is_alias_of(destination)) {
-    // The published FlagGems copy declines shared storage even for disjoint
-    // views. A temporary tensor keeps both launches on the device.
-    auto buffer = at::empty(source.sizes(), source.options());
-    CopyInplaceSourceHost(buffer, source, /*non_blocking=*/false);
-    source = std::move(buffer);
-  }
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_METAX)
   // The published MACA compiler lowers Bool -> BF16 to uitofp with an i16
   // result. Two original GPU copies through FP32 preserve both Boolean values.
@@ -272,11 +273,12 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
   }
 #endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
-  if (::flagos::nvidia::TryCastDense(source, destination)) return true;
+  const bool aliased = source.is_alias_of(destination);
+  if (!aliased && ::flagos::nvidia::TryCastDense(source, destination)) return true;
   // The copy visits TensorIterator's physical dimensions. Collapsing adjacent
   // strides lets the native FlagGems host launch its lower-rank copy kernel.
   if (destination.dim() > 1 && !source.has_names() && !destination.has_names()) {
-    if (source.is_contiguous() && destination.is_contiguous() &&
+    if (!aliased && source.is_contiguous() && destination.is_contiguous() &&
         source.sizes().equals(destination.sizes())) {
       CopyInplaceSourceHost(destination.as_strided({destination.numel()}, {1}),
                             source.as_strided({source.numel()}, {1}),
@@ -290,7 +292,42 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
         .add_output(destination)
         .add_const_input(source)
         .build();
-    if (iterator.ndim() > 0 && iterator.ndim() < destination.dim()) {
+    const auto ndim = iterator.ndim();
+    const bool supported_dtype = src_type == dst_type &&
+        (src_type == at::kByte || src_type == at::kShort || src_type == at::kInt ||
+         src_type == at::kLong || src_type == at::kBFloat16 || src_type == at::kHalf ||
+         src_type == at::kFloat || src_type == at::kDouble);
+    // Index logical elements in 32 bits and address their byte offsets in
+    // 64 bits. Keep large, high-rank copies on the tiled Native Host path.
+    constexpr int64_t kMaxHighRankStridedCopyElems = 4 * 1024 * 1024;
+    // MayOverlapForGemsCopy has already excluded overlapping byte ranges.
+    if (ndim >= 2 && ndim <= 7 && supported_dtype &&
+        iterator.numel() <= INT32_MAX &&
+        (ndim <= 3 || iterator.numel() <= kMaxHighRankStridedCopyElems)) {
+      bool non_negative_strides = true;
+      for (int64_t dim = 0; dim < ndim; ++dim) {
+        if (iterator.strides(0)[dim] < 0 || iterator.strides(1)[dim] < 0) {
+          non_negative_strides = false;
+          break;
+        }
+      }
+      if (non_negative_strides) {
+        // Launch the precompiled same-dtype strided copy directly on the
+        // current stream, preserving broadcasting and CUDA graph capture.
+        const c10::DeviceGuard guard(source.device());
+        const auto stream =
+            reinterpret_cast<cudaStream_t>(::GetCurrentStreamForDevice(source.device().index()));
+        const auto status = ::flagos::nvidia::LaunchStridedCopy(
+            source.const_data_ptr(), destination.mutable_data_ptr(),
+            static_cast<int>(source.element_size()), static_cast<int>(ndim), iterator.numel(),
+            iterator.shape().data(), iterator.strides(1).data(), iterator.strides(0).data(),
+            stream);
+        TORCH_CHECK(status == cudaSuccess,
+                    "strided copy launch failed: ", cudaGetErrorString(status));
+        return true;
+      }
+    }
+    if (!aliased && iterator.ndim() > 0 && iterator.ndim() < destination.dim()) {
       c10::SmallVector<int64_t, 5> sizes, src_strides, dst_strides;
       for (int dim = iterator.ndim() - 1; dim >= 0; --dim) {
         sizes.push_back(iterator.shape()[dim]);
@@ -302,6 +339,13 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
     }
   }
 #endif
+  if (source.is_alias_of(destination)) {
+    // Only the published host requires a temporary for disjoint views
+    // sharing a storage. The native strided kernel handles these directly.
+    auto buffer = at::empty(source.sizes(), source.options());
+    CopyInplaceSourceHost(buffer, source, /*non_blocking=*/false);
+    source = std::move(buffer);
+  }
   CopyInplaceSourceHost(destination, source, /*non_blocking=*/false);
   return true;
 #else

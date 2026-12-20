@@ -59,26 +59,32 @@ at::Tensor TryConv3d(const at::Tensor& input, const at::Tensor& weight,
     in[i] = input.size(i);
     filter[i] = weight.size(i);
   }
+  const bool channels_last =
+      rank == 4 && (input.suggest_memory_format() == at::MemoryFormat::ChannelsLast ||
+                    weight.suggest_memory_format() == at::MemoryFormat::ChannelsLast);
+  const auto memory_format =
+      channels_last ? at::MemoryFormat::ChannelsLast : at::MemoryFormat::Contiguous;
+  const auto tensor_format = channels_last ? CUDNN_TENSOR_NHWC : CUDNN_TENSOR_NCHW;
   TensorDesc x, y;
   FilterDesc w;
   ConvDesc conv;
   if (cudnnSetStream(handle, stream) != CUDNN_STATUS_SUCCESS ||
-      cudnnSetTensorNdDescriptorEx(x, CUDNN_TENSOR_NCHW, CUDNN_DATA_BFLOAT16, rank, in) ||
-      cudnnSetFilterNdDescriptor(w, CUDNN_DATA_BFLOAT16, CUDNN_TENSOR_NCHW, rank, filter) ||
+      cudnnSetTensorNdDescriptorEx(x, tensor_format, CUDNN_DATA_BFLOAT16, rank, in) ||
+      cudnnSetFilterNdDescriptor(w, CUDNN_DATA_BFLOAT16, tensor_format, rank, filter) ||
       cudnnSetConvolutionNdDescriptor(conv, spatial, p, s, d, CUDNN_CROSS_CORRELATION, CUDNN_DATA_FLOAT) ||
       cudnnSetConvolutionMathType(conv, CUDNN_TENSOR_OP_MATH) ||
       cudnnGetConvolutionNdForwardOutputDim(conv, x, w, rank, out) ||
-      cudnnSetTensorNdDescriptorEx(y, CUDNN_TENSOR_NCHW, CUDNN_DATA_BFLOAT16, rank, out))
+      cudnnSetTensorNdDescriptorEx(y, tensor_format, CUDNN_DATA_BFLOAT16, rank, out))
     return {};
   constexpr auto algo = CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_PRECOMP_GEMM;
   size_t bytes = 0;
   if (cudnnGetConvolutionForwardWorkspaceSize(handle, x, w, conv, y, algo, &bytes) ||
       bytes > static_cast<size_t>(INT64_MAX)) return {};
-  const auto a = input.contiguous();
-  const auto b = weight.contiguous();
+  const auto a = input.contiguous(memory_format);
+  const auto b = weight.contiguous(memory_format);
   auto workspace = at::empty({static_cast<int64_t>(bytes)}, input.options().dtype(at::kByte));
   std::vector<int64_t> shape(out, out + rank);
-  auto result = at::empty(shape, input.options());
+  auto result = at::empty(shape, input.options().memory_format(memory_format));
   const float alpha = 1, beta = 0;
   auto status = cudnnConvolutionForward(handle, &alpha, x, a.const_data_ptr(), w, b.const_data_ptr(),
       conv, algo, workspace.mutable_data_ptr(), bytes, &beta, y, result.mutable_data_ptr());
