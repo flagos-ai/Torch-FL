@@ -725,6 +725,15 @@ at::Tensor NormalizeDeviceIndex(const at::Tensor& index, int64_t extent,
                                 bool allow_negative, int64_t message_dim = -1) {
   auto positions = index.to(at::kLong).contiguous();
   if (!positions.numel()) return positions;
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  // Native runtime uses CUDA-style asynchronous bounds assertions.
+  const char* runtime = std::getenv("FLAGOS_NVIDIA_NATIVE_RUNTIME");
+  if (runtime && runtime[0] == '1' && runtime[1] == '\0' &&
+      positions.device().is_privateuseone()) {
+    TORCH_CHECK_INDEX(extent >= 0, "index out of range for dimension of size ", extent);
+    return ::flagos::nvidia::NormalizeIndices(positions, extent, allow_negative);
+  }
+#endif
   const auto [minimum, maximum] = at::aminmax(positions);
   const auto lower = minimum.item<int64_t>();
   const auto upper = maximum.item<int64_t>();

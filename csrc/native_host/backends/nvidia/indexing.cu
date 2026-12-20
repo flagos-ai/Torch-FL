@@ -36,7 +36,10 @@ namespace flagos::nvidia {
 namespace {
 
 constexpr int kMaxRank = 64;
+constexpr int kSmallRank = 6;
+constexpr int kSmallThreads = 256;
 constexpr int64_t kScatterChunkSize = 1 << 20;
+constexpr int64_t kScatterSmallMaxNumel = int64_t{64} << 20;
 
 // Copy storage words without converting the tensor's dtype or losing payload bits.
 struct Word16 { uint64_t first, second; };
@@ -49,6 +52,207 @@ struct IndexLayout {
   int64_t input_stride[kMaxRank];
   int64_t index_stride[kMaxRank];
 };
+
+// Unsigned 32-bit division without hardware div. Valid for dividends and
+// divisors up to INT_MAX and divisors greater than one.
+struct FastDivmod {
+  uint32_t divisor = 1;
+  uint32_t magic = 0;
+
+  FastDivmod() = default;
+  __host__ explicit FastDivmod(uint32_t d)
+      : divisor(d), magic(static_cast<uint32_t>(((uint64_t{1} << 32) + d - 1) / d)) {}
+
+  __device__ __forceinline__ void divmod(uint32_t n, uint32_t& q, uint32_t& r) const {
+#if defined(__CUDA_ARCH__)
+    uint32_t approx = __umulhi(n, magic);
+#else
+    uint32_t approx = static_cast<uint32_t>((static_cast<uint64_t>(n) * magic) >> 32);
+#endif
+    uint32_t product = approx * divisor;
+    if (product > n) {
+      --approx;
+      product -= divisor;
+    }
+    q = approx;
+    r = n - product;
+  }
+};
+
+struct SmallLayout {
+  int rank = 0;
+  int axis = 0;
+  int64_t axis_size = 0;
+  uint32_t shape[kSmallRank]{};
+  int64_t input_stride[kSmallRank]{};
+  int64_t index_stride[kSmallRank]{};
+  int64_t source_stride[kSmallRank]{};
+  FastDivmod div[kSmallRank];
+};
+
+bool CanUseSmallLayout(const IndexLayout& layout, int64_t count) {
+  if (layout.rank > kSmallRank || count <= 0 ||
+      count > std::numeric_limits<int>::max()) return false;
+  for (int dim = 0; dim < layout.rank; ++dim) {
+    if (layout.shape[dim] <= 0 ||
+        layout.shape[dim] > std::numeric_limits<int>::max()) return false;
+  }
+  return true;
+}
+
+SmallLayout MakeSmallLayout(const IndexLayout& layout) {
+  SmallLayout small;
+  small.rank = layout.rank;
+  small.axis = layout.axis;
+  small.axis_size = layout.axis_size;
+  for (int dim = 0; dim < layout.rank; ++dim) {
+    small.shape[dim] = static_cast<uint32_t>(layout.shape[dim]);
+    small.input_stride[dim] = layout.input_stride[dim];
+    small.index_stride[dim] = layout.index_stride[dim];
+    if (small.shape[dim] > 1) small.div[dim] = FastDivmod(small.shape[dim]);
+  }
+  return small;
+}
+
+int SmallGridBlocks(int64_t count) {
+  return static_cast<int>(std::min<int64_t>(65535, (count + kSmallThreads - 1) / kSmallThreads));
+}
+
+template <typename Word, typename Index>
+__global__ void GatherSmallKernel(const Index* indices, const Word* input, Word* output,
+                                  SmallLayout layout, uint32_t count) {
+  const uint32_t step = gridDim.x * blockDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += step) {
+    uint32_t linear = i;
+    int64_t input_offset = 0;
+    int64_t index_offset = 0;
+    for (int dim = layout.rank - 1; dim >= 0; --dim) {
+      if (layout.shape[dim] == 1) continue;
+      uint32_t next, coordinate;
+      layout.div[dim].divmod(linear, next, coordinate);
+      linear = next;
+      if (dim != layout.axis)
+        input_offset += static_cast<int64_t>(coordinate) * layout.input_stride[dim];
+      index_offset += static_cast<int64_t>(coordinate) * layout.index_stride[dim];
+    }
+    const int64_t selected = static_cast<int64_t>(indices[index_offset]);
+    CUDA_KERNEL_ASSERT(selected >= 0 && selected < layout.axis_size);
+    output[i] = input[input_offset + selected * layout.input_stride[layout.axis]];
+  }
+}
+
+template <typename Index, bool WithSource>
+__device__ __forceinline__ int64_t ScatterSmallOffset(const Index* indices, const SmallLayout& layout,
+                                                      uint32_t linear, int64_t& source_offset) {
+  int64_t input_offset = 0;
+  int64_t index_offset = 0;
+  for (int dim = layout.rank - 1; dim >= 0; --dim) {
+    if (layout.shape[dim] == 1) continue;
+    uint32_t next, coordinate;
+    layout.div[dim].divmod(linear, next, coordinate);
+    linear = next;
+    if constexpr (WithSource)
+      source_offset += static_cast<int64_t>(coordinate) * layout.source_stride[dim];
+    if (dim != layout.axis)
+      input_offset += static_cast<int64_t>(coordinate) * layout.input_stride[dim];
+    index_offset += static_cast<int64_t>(coordinate) * layout.index_stride[dim];
+  }
+  const int64_t selected = static_cast<int64_t>(indices[index_offset]);
+  CUDA_KERNEL_ASSERT(selected >= 0 && selected < layout.axis_size);
+  return input_offset + selected * layout.input_stride[layout.axis];
+}
+
+template <typename Word, typename Index>
+__global__ void ScatterSmallKernel(const Index* indices, const Word* source, Word* output,
+                                   SmallLayout layout, uint32_t count) {
+  const uint32_t step = gridDim.x * blockDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += step) {
+    int64_t source_offset = 0;
+    const int64_t output_offset = ScatterSmallOffset<Index, true>(indices, layout, i, source_offset);
+    output[output_offset] = source[source_offset];
+  }
+}
+
+template <typename Index>
+__global__ void RecordScatterOwnersKernel(const Index* indices, int* owners, SmallLayout layout,
+                                          uint32_t count) {
+  const uint32_t step = gridDim.x * blockDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += step) {
+    int64_t unused_source_offset = 0;
+    const int64_t output_offset =
+        ScatterSmallOffset<Index, false>(indices, layout, i, unused_source_offset);
+    atomicMax(owners + output_offset, static_cast<int>(i + 1));
+  }
+}
+
+template <typename Word, typename Index>
+__global__ void WriteScatterWinnersKernel(const Index* indices, const Word* source, Word* output,
+                                          const int* owners, SmallLayout layout, uint32_t count) {
+  const uint32_t step = gridDim.x * blockDim.x;
+  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += step) {
+    int64_t source_offset = 0;
+    const int64_t output_offset = ScatterSmallOffset<Index, true>(indices, layout, i, source_offset);
+    if (owners[output_offset] == static_cast<int>(i + 1))
+      output[output_offset] = source[source_offset];
+  }
+}
+
+// Expanded row indices make every entry of an index row address the same
+// destination row, so a single source row owns a whole output row. Recording
+// the largest source row per output row reproduces the last-write order of the
+// generic path without sorting or a per-element owner table.
+constexpr int64_t kScatterRowMinWidth = 32;
+constexpr int64_t kScatterRowOwnerMaxRows = int64_t{4} << 20;
+constexpr int kScatterRowThreads = 256;
+constexpr int kScatterRowMaxBlocks = 65535;
+
+// A fixed number of storage words copied as one aligned unit. The host only
+// selects a wide pack when every row start is aligned to it and the row length
+// divides evenly, so no tail and no unaligned access is possible. A pack of one
+// word keeps the natural alignment of the word itself.
+template <typename Word, int kWords>
+struct alignas(kWords > 1 ? sizeof(Word) * kWords : alignof(Word)) WordPack {
+  Word words[kWords];
+};
+
+template <typename Word>
+constexpr int RowPackWords() {
+  return sizeof(Word) >= 16 ? 1 : static_cast<int>(16 / sizeof(Word));
+}
+
+template <typename Index>
+__global__ void RecordRowOwnersKernel(const Index* indices, int64_t index_row_stride, int* owners,
+                                      int64_t update_rows, int64_t rows) {
+  const int64_t step = int64_t{gridDim.x} * blockDim.x;
+  for (int64_t i = int64_t{blockIdx.x} * blockDim.x + threadIdx.x; i < update_rows; i += step) {
+    const int64_t row = static_cast<int64_t>(indices[i * index_row_stride]);
+    CUDA_KERNEL_ASSERT(row >= 0 && row < rows);
+    // Re-checked so an out-of-range index cannot address memory when the
+    // assertion is compiled out.
+    if (row < 0 || row >= rows) continue;
+    atomicMax(owners + row, static_cast<int>(i + 1));
+  }
+}
+
+template <typename Word, typename Index, int kWords>
+__global__ void WriteRowWinnersKernel(const Index* indices, int64_t index_row_stride,
+                                      const Word* source, int64_t source_row_stride, Word* output,
+                                      int64_t output_row_stride, const int* owners,
+                                      int64_t update_rows, int64_t rows, int64_t width) {
+  using Pack = WordPack<Word, kWords>;
+  const int64_t packs = width / kWords;
+  const auto* from_rows = reinterpret_cast<const Pack*>(source);
+  auto* to_rows = reinterpret_cast<Pack*>(output);
+  for (int64_t i = blockIdx.x; i < update_rows; i += gridDim.x) {
+    const int64_t row = static_cast<int64_t>(indices[i * index_row_stride]);
+    CUDA_KERNEL_ASSERT(row >= 0 && row < rows);
+    if (row < 0 || row >= rows) continue;
+    if (owners[row] != static_cast<int>(i + 1)) continue;
+    const Pack* from = from_rows + i * (source_row_stride / kWords);
+    Pack* to = to_rows + row * (output_row_stride / kWords);
+    for (int64_t j = threadIdx.x; j < packs; j += blockDim.x) to[j] = from[j];
+  }
+}
 
 template <typename Index>
 struct IndexedOffset {
@@ -146,6 +350,69 @@ void DispatchCopy(const at::Tensor& input, const at::Tensor& index, Function lau
   CheckCuda(cudaGetLastError(), "NVIDIA indexing");
 }
 
+bool CanScatterExpandedRows(const at::Tensor& input, int64_t axis, const at::Tensor& index,
+                            const at::Tensor& source) {
+  if (axis != 0 || input.dim() != 2 || index.dim() != 2 || source.dim() != 2) return false;
+  const auto rows = input.size(0);
+  const auto width = input.size(1);
+  const auto update_rows = index.size(0);
+  if (width < kScatterRowMinWidth || rows <= 0 || rows > kScatterRowOwnerMaxRows) return false;
+  if (update_rows <= 0 || update_rows > std::numeric_limits<int>::max()) return false;
+  if (!input.is_contiguous() || index.stride(1) != 0 || index.size(1) != width) return false;
+  if (source.size(0) != update_rows || source.size(1) != width || source.stride(1) != 1)
+    return false;
+  return index.scalar_type() == at::kInt || index.scalar_type() == at::kLong;
+}
+
+// Returns false without touching any tensor when the shape guard does not hold.
+bool ScatterExpandedRows(at::Tensor& input, int64_t axis, const at::Tensor& index,
+                         const at::Tensor& source) {
+  if (!CanScatterExpandedRows(input, axis, index, source)) return false;
+  const auto rows = input.size(0);
+  const auto width = input.size(1);
+  const auto update_rows = index.size(0);
+  const auto stream =
+      reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+  // One owner per destination row, zeroed on the same stream as both kernels.
+  auto owners = at::empty({rows}, input.options().dtype(at::kInt));
+  CheckCuda(cudaMemsetAsync(owners.mutable_data_ptr(), 0, owners.nbytes(), stream),
+            "initialize scatter row owners");
+  auto* owner = owners.mutable_data_ptr<int>();
+  const auto owner_blocks = static_cast<int>(std::min<int64_t>(
+      kScatterRowMaxBlocks, (update_rows + kScatterRowThreads - 1) / kScatterRowThreads));
+  const auto row_blocks = static_cast<int>(std::min<int64_t>(kScatterRowMaxBlocks, update_rows));
+  const auto element_size = static_cast<uint64_t>(input.element_size());
+  const auto aligned_bytes = [&](int64_t words) {
+    return (static_cast<uint64_t>(words) * element_size) % 16 == 0;
+  };
+  const bool packed = reinterpret_cast<uintptr_t>(input.const_data_ptr()) % 16 == 0 &&
+                      reinterpret_cast<uintptr_t>(source.const_data_ptr()) % 16 == 0 &&
+                      aligned_bytes(width) && aligned_bytes(input.stride(0)) &&
+                      aligned_bytes(source.stride(0));
+  DispatchCopy(input, index, [&](auto word, const auto* indices) {
+    using Word = std::remove_pointer_t<decltype(word)>;
+    using Index = std::remove_cv_t<std::remove_pointer_t<decltype(indices)>>;
+    RecordRowOwnersKernel<Index><<<owner_blocks, kScatterRowThreads, 0, stream>>>(
+        indices, index.stride(0), owner, update_rows, rows);
+    CheckCuda(cudaGetLastError(), "record scatter row owners");
+    auto* out = static_cast<Word*>(input.mutable_data_ptr());
+    const auto* src = static_cast<const Word*>(source.const_data_ptr());
+    const auto launch = [&](auto pack) {
+      constexpr int kWords = decltype(pack)::value;
+      const int64_t packs = width / kWords;
+      int threads = 32;
+      while (threads < kScatterRowThreads && threads * 2 <= packs) threads *= 2;
+      WriteRowWinnersKernel<Word, Index, kWords><<<row_blocks, threads, 0, stream>>>(
+          indices, index.stride(0), src, source.stride(0), out, input.stride(0), owner,
+          update_rows, rows, width);
+      CheckCuda(cudaGetLastError(), "write scatter row winners");
+    };
+    if (packed) launch(std::integral_constant<int, RowPackWords<Word>()>{});
+    else launch(std::integral_constant<int, 1>{});
+  });
+  return true;
+}
+
 struct SortedOffsets {
   at::Tensor offsets;
   at::Tensor positions;
@@ -175,58 +442,43 @@ __device__ int EmbeddingBoundary(const int* tokens, int begin, int end, int targ
   return begin;
 }
 
-template <typename T>
-__global__ void EmbeddingPartials(const T* gradient, const int* tokens, const int* positions,
-                                  float* partials, int count, int width, int64_t padding_idx) {
-  const int start = blockIdx.x;
-  const int token = tokens[start];
-  if (token == padding_idx) return;
-  __shared__ int length;
-  if (threadIdx.x == 0) {
-    const int first = EmbeddingBoundary(tokens, 0, start, token);
-    length = (start - first) % kEmbeddingPartSize == 0
-        ? EmbeddingBoundary(tokens, start + 1, min(start + kEmbeddingPartSize, count), token + 1) - start
-        : 0;
-  }
-  __syncthreads();
-  if (!length) return;
-  for (int feature = threadIdx.x; feature < width; feature += blockDim.x) {
-    float partial = 0;
-    for (int row = start; row < start + length; ++row)
-      partial += static_cast<float>(gradient[int64_t(positions[row]) * width + feature]);
-    partials[int64_t(start) * width + feature] = partial;
-  }
-}
-
 template <typename T, bool Small>
 __global__ void FinishEmbedding(const T* gradient, const int* tokens, const int* positions,
-                                 const float* partials, T* output, int count, int width,
-                                 int64_t padding_idx) {
+                                 T* output, int count, int64_t width, int64_t padding_idx) {
   const int first = blockIdx.x;
   const int token = tokens[first];
   if (token == padding_idx || (first && tokens[first - 1] == token)) return;
-  const int feature = blockIdx.y * blockDim.x + threadIdx.x;
-  if (feature >= width) return;
   const int end = EmbeddingBoundary(tokens, first + 1, count, token + 1);
-  T result = static_cast<T>(0.0f);
-  if constexpr (Small) {
-    // CUDA rounds each 32-row tile's partial to the output dtype before
-    // adding it to the embedding row, whose accumulator has that same dtype.
-    for (int row = first; row < end;) {
-      const int tile = positions[row] / kEmbeddingTile;
-      float partial = static_cast<float>(gradient[int64_t(positions[row]) * width + feature]);
-      ++row;
-      for (; row < end && positions[row] / kEmbeddingTile == tile; ++row)
-        partial += static_cast<float>(gradient[int64_t(positions[row]) * width + feature]);
-      result = result + static_cast<T>(partial);
+  for (int64_t feature = int64_t(blockIdx.y) * blockDim.x + threadIdx.x; feature < width;
+       feature += int64_t(gridDim.y) * blockDim.x) {
+    T result = static_cast<T>(0.0f);
+    if constexpr (Small) {
+      // CUDA rounds each 32-row tile's partial to the output dtype before
+      // adding it to the embedding row, whose accumulator has that same dtype.
+      for (int row = first; row < end;) {
+        const int tile = positions[row] / kEmbeddingTile;
+        float partial = static_cast<float>(gradient[int64_t(positions[row]) * width + feature]);
+        ++row;
+        for (; row < end && positions[row] / kEmbeddingTile == tile; ++row)
+          partial += static_cast<float>(gradient[int64_t(positions[row]) * width + feature]);
+        result = result + static_cast<T>(partial);
+      }
+    } else {
+      // Accumulate each 10-row partial in registers to avoid a count-by-width
+      // temporary buffer.
+      float sum = 0;
+      for (int row = first; row < end;) {
+        const int stop = row + min(kEmbeddingPartSize, end - row);
+        float partial = 0;
+        for (int k = row; k < stop; ++k)
+          partial += static_cast<float>(gradient[int64_t(positions[k]) * width + feature]);
+        sum += partial;
+        row = stop;
+      }
+      result = static_cast<T>(sum);
     }
-  } else {
-    float sum = 0;
-    for (int row = first; row < end; row += kEmbeddingPartSize)
-      sum += partials[int64_t(row) * width + feature];
-    result = static_cast<T>(sum);
+    output[int64_t(token) * width + feature] = result;
   }
-  output[int64_t(token) * width + feature] = result;
 }
 
 SortedOffsets SortEmbeddingIndices(const at::Tensor& indices, int num_weights, cudaStream_t stream,
@@ -300,15 +552,56 @@ int64_t CheckScatter(const at::Tensor& input, int64_t dim, const at::Tensor& ind
 void ScatterChecked(at::Tensor& input, int64_t axis, const at::Tensor& index,
                     const at::Tensor& source) {
   if (!index.numel()) return;
+  // Whole-row expanded indices need neither the per-element owner table nor the
+  // offset sort, so resolve them before any temporary is allocated.
+  if (ScatterExpandedRows(input, axis, index, source)) return;
   const auto layout = MakeLayout(input, axis, index);
   const auto count = index.numel();
+  const bool use_small = CanUseSmallLayout(layout, count);
+  const bool small_single = layout.shape[axis] == 1 && use_small;
+  const bool small_scatter = use_small && layout.shape[axis] > 1 &&
+      input.is_contiguous() && input.numel() <= 4 * count &&
+      input.numel() <= kScatterSmallMaxNumel;
+  SmallLayout small;
+  if (small_single || small_scatter) {
+    small = MakeSmallLayout(layout);
+    for (int dim = 0; dim < small.rank; ++dim)
+      small.source_stride[dim] = source.dim() ? source.stride(dim) : 0;
+  }
   const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+  at::Tensor owners;
+  if (small_scatter) {
+    owners = at::empty({input.numel()}, input.options().dtype(at::kInt));
+    CheckCuda(cudaMemsetAsync(owners.mutable_data_ptr(), 0, owners.nbytes(), stream),
+              "initialize scatter owners");
+  }
   const auto policy = thrust::cuda::par_nosync.on(stream);
   const auto first = thrust::make_counting_iterator(int64_t{0});
   DispatchCopy(input, index, [&](auto word, const auto* indices) {
     using Word = std::remove_pointer_t<decltype(word)>;
     using Index = std::remove_cv_t<std::remove_pointer_t<decltype(indices)>>;
     auto* out = static_cast<Word*>(input.mutable_data_ptr());
+    if (small_single) {
+      // Separate slices address distinct destinations without sorting.
+      ScatterSmallKernel<Word, Index><<<SmallGridBlocks(count), kSmallThreads, 0, stream>>>(
+          indices, static_cast<const Word*>(source.const_data_ptr()), out, small,
+          static_cast<uint32_t>(count));
+      CheckCuda(cudaGetLastError(), "indexed copy");
+      return;
+    }
+    if (small_scatter) {
+      auto* owner = owners.mutable_data_ptr<int>();
+      const auto blocks = SmallGridBlocks(count);
+      const auto kernel_count = static_cast<uint32_t>(count);
+      RecordScatterOwnersKernel<Index><<<blocks, kSmallThreads, 0, stream>>>(
+          indices, owner, small, kernel_count);
+      CheckCuda(cudaGetLastError(), "record scatter owners");
+      WriteScatterWinnersKernel<Word, Index><<<blocks, kSmallThreads, 0, stream>>>(
+          indices, static_cast<const Word*>(source.const_data_ptr()), out, owner, small,
+          kernel_count);
+      CheckCuda(cudaGetLastError(), "write scatter winners");
+      return;
+    }
     SourceAt<Word> read{static_cast<const Word*>(source.const_data_ptr()), nullptr, layout.rank};
     for (int dim = 0; dim < layout.rank; ++dim) {
       read.shape[dim] = layout.shape[dim];
@@ -372,7 +665,49 @@ __global__ void IndexedRows(const int64_t* indices, const at::BFloat16* input,
   }
 }
 
+// Bounds are enforced on the device so out-of-range positions surface with
+// CUDA's assertion semantics. `output` is null when only validation is asked
+// for, and an extent of zero simply fails the assertion for every position.
+__global__ void NormalizeIndicesKernel(const int64_t* positions, int64_t* output,
+                                       int64_t count, int64_t extent, bool allow_negative) {
+  const int64_t step = int64_t{gridDim.x} * blockDim.x;
+  for (int64_t i = int64_t{blockIdx.x} * blockDim.x + threadIdx.x; i < count; i += step) {
+    int64_t value = positions[i];
+    if (allow_negative && value < 0) {
+      // Checked before the add so an extreme negative value cannot overflow.
+      CUDA_KERNEL_ASSERT(value >= -extent);
+      value += extent;
+    }
+    CUDA_KERNEL_ASSERT(value >= 0 && value < extent);
+    if (output) output[i] = value;
+  }
+}
+
 }  // namespace
+
+at::Tensor NormalizeIndices(const at::Tensor& positions, int64_t extent, bool allow_negative) {
+  TORCH_CHECK(positions.defined() && positions.device().is_privateuseone() &&
+                  positions.layout() == at::kStrided && positions.scalar_type() == at::kLong &&
+                  positions.is_contiguous() && positions.numel() > 0 && extent >= 0,
+              "NormalizeIndices(): expected a non-empty contiguous int64 FlagOS tensor "
+              "and a non-negative extent");
+  const c10::DeviceGuard guard(positions.device());
+  const auto count = positions.numel();
+  const auto stream =
+      reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(positions.device().index()));
+  at::Tensor normalized;
+  int64_t* output = nullptr;
+  if (allow_negative) {
+    normalized = at::empty(positions.sizes(), positions.options());
+    output = normalized.mutable_data_ptr<int64_t>();
+  }
+  constexpr int threads = 256;
+  const auto blocks = static_cast<int>(std::min<int64_t>(65535, (count + threads - 1) / threads));
+  NormalizeIndicesKernel<<<blocks, threads, 0, stream>>>(
+      positions.const_data_ptr<int64_t>(), output, count, extent, allow_negative);
+  CheckCuda(cudaGetLastError(), "normalize indices");
+  return allow_negative ? normalized : positions;
+}
 
 at::Tensor TryOrderedEmbeddingBackward(const at::Tensor& gradient, const at::Tensor& indices,
                                        int64_t num_weights, int64_t padding_idx, bool scale_by_freq) {
@@ -380,13 +715,15 @@ at::Tensor TryOrderedEmbeddingBackward(const at::Tensor& gradient, const at::Ten
   const auto dtype = gradient.scalar_type();
   if (!at::globalContext().deterministicAlgorithms() || scale_by_freq ||
       !device.is_privateuseone() || device != indices.device() ||
-      (dtype != at::kFloat && dtype != at::kHalf) || gradient.layout() != at::kStrided ||
+      (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16) ||
+      gradient.layout() != at::kStrided ||
       (indices.scalar_type() != at::kInt && indices.scalar_type() != at::kLong) ||
       indices.layout() != at::kStrided || gradient.is_neg() || indices.is_neg() ||
       gradient.has_names() || indices.has_names() || gradient.dim() != indices.dim() + 1 ||
       !gradient.sizes().slice(0, indices.dim()).equals(indices.sizes()) ||
       num_weights <= 0 || num_weights > std::numeric_limits<int>::max() ||
-      indices.numel() > 65536 || gradient.size(-1) > 65536) return {};
+      indices.numel() > 65536 ||
+      gradient.size(-1) > std::numeric_limits<int>::max()) return {};
   const c10::DeviceGuard guard(device);
   const auto width = gradient.size(-1);
   const auto count = indices.numel();
@@ -401,26 +738,23 @@ at::Tensor TryOrderedEmbeddingBackward(const at::Tensor& gradient, const at::Ten
   const auto* tables = sorted.offsets.const_data_ptr<int>();
   const auto* positions = sorted.positions.const_data_ptr<int>();
   constexpr int threads = 128;
-  const dim3 grid(count, (width - 1) / threads + 1);
+  const int64_t feature_blocks = (width - 1) / threads + 1;
+  const dim3 grid(count, static_cast<int>(std::min<int64_t>(feature_blocks, 65535)));
   auto launch = [&](auto scalar) {
     using T = decltype(scalar);
     const auto* values = data.const_data_ptr<T>();
     auto* out = output.mutable_data_ptr<T>();
     if (count <= 3072) {
       FinishEmbedding<T, true><<<grid, threads, 0, stream>>>(
-          values, tables, positions, nullptr, out, count, width, padding_idx);
+          values, tables, positions, out, count, width, padding_idx);
     } else {
-      auto storage = at::empty({count, width}, data.options().dtype(at::kFloat));
-      auto* partials = storage.mutable_data_ptr<float>();
-      EmbeddingPartials<<<count, 256, 0, stream>>>(
-          values, tables, positions, partials, count, width, padding_idx);
-      CheckCuda(cudaGetLastError(), "ordered embedding gradient partial sums");
       FinishEmbedding<T, false><<<grid, threads, 0, stream>>>(
-          values, tables, positions, partials, out, count, width, padding_idx);
+          values, tables, positions, out, count, width, padding_idx);
     }
     CheckCuda(cudaGetLastError(), "ordered embedding gradient");
   };
   if (dtype == at::kHalf) launch(c10::Half{});
+  else if (dtype == at::kBFloat16) launch(c10::BFloat16{});
   else launch(float{});
   return output;
 }
@@ -583,6 +917,9 @@ at::Tensor Gather(const at::Tensor& input, int64_t dim, const at::Tensor& index,
   at::native::scatter_gather_dtype_check("gather", input, index);
   at::native::gather_shape_check(input, axis, index);
   const auto layout = MakeLayout(input, axis, index);
+  const auto count = index.numel();
+  const bool use_small = CanUseSmallLayout(layout, count);
+  const SmallLayout small = use_small ? MakeSmallLayout(layout) : SmallLayout{};
   auto output = at::empty(index.sizes(), input.options());
   const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
   const auto policy = thrust::cuda::par_nosync.on(stream);
@@ -590,8 +927,16 @@ at::Tensor Gather(const at::Tensor& input, int64_t dim, const at::Tensor& index,
   DispatchCopy(input, index, [&](auto word, const auto* indices) {
     using Word = std::remove_pointer_t<decltype(word)>;
     using Index = std::remove_cv_t<std::remove_pointer_t<decltype(indices)>>;
+    if (use_small) {
+      GatherSmallKernel<Word, Index><<<SmallGridBlocks(count), kSmallThreads, 0, stream>>>(
+          indices, static_cast<const Word*>(input.const_data_ptr()),
+          static_cast<Word*>(output.mutable_data_ptr()), small,
+          static_cast<uint32_t>(count));
+      CheckCuda(cudaGetLastError(), "indexed copy");
+      return;
+    }
     const auto gather_indices = thrust::make_transform_iterator(first, IndexedOffset<Index>{indices, layout});
-    thrust::gather(policy, gather_indices, gather_indices + index.numel(),
+    thrust::gather(policy, gather_indices, gather_indices + count,
                    static_cast<const Word*>(input.const_data_ptr()),
                    static_cast<Word*>(output.mutable_data_ptr()));
   });

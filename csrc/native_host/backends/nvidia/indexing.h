@@ -10,6 +10,12 @@ namespace at { class Tensor; }
 
 namespace flagos::nvidia {
 
+// Validates int64 positions against [0, extent) on the device, asserting with
+// CUDA_KERNEL_ASSERT, and normalizes negative positions by `extent` when
+// allow_negative is set. Returns the input unchanged when it is not allowed,
+// otherwise a new contiguous tensor. The input is never written.
+at::Tensor NormalizeIndices(const at::Tensor& positions, int64_t extent, bool allow_negative);
+
 at::Tensor TryNonzero(const at::Tensor& input);
 at::Tensor TryIsinScalar(const at::Tensor& elements, const at::Scalar& test, bool invert);
 at::Tensor TryScalarIsin(const at::Scalar& element, const at::Tensor& tests, bool invert);

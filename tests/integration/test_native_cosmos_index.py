@@ -89,6 +89,94 @@ def test_index_select(native_only):
                     )
 
 
+def test_index_positive_negative(native_only):
+    host = torch.arange(24).reshape(3, 4, 2)
+    x = host.to("flagos:0")
+    for index in (
+        torch.tensor([2, 0, 2]),
+        torch.tensor([-1, -3, 0]),
+        torch.tensor([2, -3, 1]),
+    ):
+        idx = index.to(x.device)
+        check(x[idx], host[index])
+        check(x[:, idx], host[:, index])
+
+
+def test_index_broadcast(native_only):
+    host = torch.arange(24).reshape(3, 4, 2)
+    x = host.to("flagos:0")
+    rows = torch.tensor([[2], [-3], [0]])
+    cols = torch.tensor([3, -1])
+    check(x[rows.to(x.device), cols.to(x.device)], host[rows, cols])
+    index = torch.tensor([[2], [-1]])
+    check(x[index.to(x.device)], host[index])
+
+
+def test_index_transpose(native_only):
+    base = torch.arange(24).reshape(4, 3, 2)
+    host = base.transpose(0, 1)
+    x = base.to("flagos:0").transpose(0, 1)
+    assert not x.is_contiguous()
+    for index in (
+        torch.tensor([2, 0, -1]),
+        torch.tensor([-3, 1, 0]),
+    ):
+        idx = index.to(x.device)
+        check(x[idx], host[index])
+        check(x[:, idx], host[:, index])
+    rows = torch.tensor([[2], [-3]])
+    cols = torch.tensor([3, -2, 0])
+    check(x[rows.to(x.device), cols.to(x.device)], host[rows, cols])
+    row = torch.tensor([2, -3])
+    col = torch.tensor([1, -1])
+    check(x[row.to(x.device), :, col.to(x.device)], host[row, :, col])
+
+
+@pytest.mark.parametrize("accumulate", [False, True])
+def test_index_put_broadcast_transpose(native_only, accumulate):
+    for dtype in (torch.float32, torch.int64):
+        base = torch.arange(24, dtype=dtype).reshape(4, 3, 2)
+        host = base.transpose(0, 1)
+        rows = torch.tensor([[2], [-3]])
+        cols = torch.tensor([3, -2, 0])
+        values = torch.arange(12, dtype=dtype).reshape(2, 3, 2) + 50
+        expected = host.clone()
+        expected.index_put_((rows, cols), values, accumulate=accumulate)
+        x = base.to("flagos:0").transpose(0, 1)
+        assert not x.is_contiguous()
+        actual = x.index_put_(
+            (rows.to(x.device), cols.to(x.device)),
+            values.to(x.device),
+            accumulate=accumulate,
+        )
+        assert actual is x
+        check(x, expected)
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+def test_index_copy_preserves_source(native_only, inplace):
+    for dtype in (torch.float32, torch.int64):
+        base = torch.arange(24, dtype=dtype).reshape(4, 3, 2)
+        source_base = torch.arange(100, 112, dtype=dtype).reshape(2, 3, 2)
+        host = base.transpose(0, 1)
+        source_host = source_base.transpose(0, 1)
+        index = torch.tensor([2, 0])
+        expected = host.clone()
+        expected.index_copy_(1, index, source_host)
+        x = base.to("flagos:0").transpose(0, 1)
+        source = source_base.to("flagos:0").transpose(0, 1)
+        idx = index.to(x.device)
+        if inplace:
+            actual = x.index_copy_(1, idx, source)
+            assert actual is x
+            check(x, expected)
+        else:
+            actual = x.index_copy(1, idx, source)
+            check(actual, expected)
+            check(x, host)
+        check(source, source_host)
+
+
 def test_isin(native_only):
     x = torch.tensor([[3, -1], [2**45, 7]]).t()
     a = x.to("flagos:0")
