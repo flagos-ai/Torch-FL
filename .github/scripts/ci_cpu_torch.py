@@ -4,16 +4,23 @@
 """Keep accelerator SDKs but remove the image's PyTorch stack from CI."""
 
 import importlib.metadata
-import importlib.util
+from importlib.machinery import PathFinder
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import sysconfig
 
 
-EXTENSIONS = {"torch-npu", "torch-gcu", "torch-musa", "torch-xmlir", "torch-mlu"}
+EXTENSIONS = {
+    "torch-npu",
+    "torch-gcu",
+    "torch-musa",
+    "torch-xmlir",
+    "torch-mlu",
+    "torch-xray",
+    "torch-xray-import-hook",
+}
 IMAGE_PACKAGES = EXTENSIONS | {"torch", "torchvision", "torchaudio", "torchtext"}
 
 
@@ -22,21 +29,6 @@ def installed():
         dist.name.lower().replace("_", "-")
         for dist in importlib.metadata.distributions()
     }
-
-
-def stage_xdnn(source, target):
-    # The XPU image distributes the SDK headers and library inside torch_xmlir.
-    library = next(
-        p
-        for p in (source / "libxdnn_pytorch.so", source / "lib/libxdnn_pytorch.so")
-        if p.is_file()
-    )
-    shutil.copytree(
-        source / "include/xdnn_pytorch",
-        target / "include/xdnn_pytorch",
-        dirs_exist_ok=True,
-    )
-    shutil.copy2(library, target / library.name)
 
 
 def remove():
@@ -49,17 +41,20 @@ def remove():
     site = Path(sysconfig.get_path("purelib"))
     if not site.resolve().is_relative_to("/flagos"):
         raise RuntimeError(f"Unexpected image package directory: {site}")
-    if "-kunlunxin-" in os.environ["TORCH_FL_JOB_IMAGE"] and not os.environ.get(
-        "XDNN_ROOT"
-    ):
-        stage_xdnn(site / "torch_xmlir", Path(os.environ["RUNNER_TEMP"]) / "xdnn")
     packages = installed() & IMAGE_PACKAGES
     if packages:
         subprocess.run(
             [sys.executable, "-I", "-m", "pip", "uninstall", "-y", *sorted(packages)],
             check=True,
         )
-    if installed() & IMAGE_PACKAGES or importlib.util.find_spec("torch") is not None:
+    if installed() & IMAGE_PACKAGES or any(
+        PathFinder.find_spec(name) is not None
+        for name in (
+            "torch",
+            "torch_xray_import_hook",
+            *(pkg.replace("-", "_") for pkg in EXTENSIONS),
+        )
+    ):
         raise RuntimeError("Image Torch packages remain after uninstall")
 
 

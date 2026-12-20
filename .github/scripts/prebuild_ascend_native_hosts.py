@@ -26,7 +26,7 @@ def main(root):
     record.ACCELERATOR = "ascend"
     record.KERNELS = ("flaggems", "vendor")
     record.NATIVE_HOSTS = True
-    record.NATIVE_VENDOR = True
+    record.NATIVE_VENDOR = False
     package._build_config = record
     sys.modules["torch_fl"] = package
     sys.modules[record.__name__] = record
@@ -42,6 +42,9 @@ def main(root):
 
     module.get_device_properties = unavailable
     torch.npu = module
+    from torch_fl._cann_version import install_version_api
+
+    install_version_api(module)
 
     # The compile package initializer needs the installed C++ runtime. The TLE
     # import bootstrap itself only depends on the standard library.

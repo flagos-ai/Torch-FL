@@ -55,9 +55,17 @@ def test_remove_only_image_torch(monkeypatch):
     monkeypatch.setattr(
         ci.sysconfig, "get_path", lambda key: "/flagos/lib/site-packages"
     )
-    packages = {"torch", "torch-npu", "torchvision", "flagtree", "flagcx"}
+    packages = {
+        "torch",
+        "torch-npu",
+        "torch-xray",
+        "torch-xmlir",
+        "torchvision",
+        "flagtree",
+        "flagcx",
+    }
     monkeypatch.setattr(ci, "installed", lambda: packages)
-    monkeypatch.setattr(ci.importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(ci.PathFinder, "find_spec", lambda name: None)
 
     def uninstall(command, check):
         assert check and command[1:6] == ["-I", "-m", "pip", "uninstall", "-y"]
@@ -84,15 +92,35 @@ def test_cpu_only(monkeypatch, version):
             ci.verify("2.10.0")
 
 
-def test_xdnn_staging_excludes_python_and_libtorch(tmp_path):
-    source, target = tmp_path / "source", tmp_path / "sdk"
-    headers = source / "include/xdnn_pytorch"
-    headers.mkdir(parents=True)
-    (headers / "xdnn_pytorch.h").touch()
-    for name in ("libxdnn_pytorch.so", "libtorch.so", "__init__.py"):
-        (source / name).touch()
-    ci.stage_xdnn(source, target)
-    assert {p.name for p in target.rglob("*") if p.is_file()} == {
-        "xdnn_pytorch.h",
-        "libxdnn_pytorch.so",
-    }
+def test_untracked_image_torch_rejected(monkeypatch):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setattr(sys, "prefix", "/flagos")
+    monkeypatch.setattr(
+        ci.sysconfig, "get_path", lambda key: "/flagos/lib/site-packages"
+    )
+    monkeypatch.setattr(ci, "installed", set)
+    monkeypatch.setattr(
+        ci.PathFinder, "find_spec", lambda name: object() if name == "torch" else None
+    )
+    with pytest.raises(RuntimeError, match="remain"):
+        ci.remove()
+
+
+def test_cann_version_without_torch_npu(monkeypatch, tmp_path):
+    spec = importlib.util.spec_from_file_location(
+        "cann_version", ROOT / "torch_fl/_cann_version.py"
+    )
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(tmp_path))
+    assert api.get_cann_version() is None
+    (tmp_path / "version.cfg").write_text("version=9.0.0\n")
+    from unittest.mock import patch
+
+    with patch.dict(sys.modules):
+        sys.modules.pop("torch_npu", None)
+        api.install_version_api(SimpleNamespace())
+        from torch_npu.npu.utils import get_cann_version
+
+        assert get_cann_version() == "9.0.0"
+        assert sys.modules["torch_npu.utils"].get_cann_version(module="CANN") == "9.0.0"

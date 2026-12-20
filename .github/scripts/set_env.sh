@@ -120,9 +120,7 @@ if [[ "${GITHUB_ACTIONS:-}" == true &&
   printf '\ntorch==%s+cpu\n' "$CPU_TORCH_VERSION_DEFAULT" >> "$cpu_constraints"
   export PIP_CONSTRAINT="$cpu_constraints"
   export_ci_env PIP_CONSTRAINT
-  if [[ "$PLATFORM" == kunlunxin && -z "${XDNN_ROOT:-}" ]]; then
-    export XDNN_ROOT="$RUNNER_TEMP/xdnn"
-  fi
+
 fi
 
 # shellcheck source=/dev/null
@@ -130,5 +128,8 @@ source "$HOOK"
 
 if [[ "${GITHUB_ACTIONS:-}" == true &&
       "${TORCH_FL_JOB_IMAGE:-}" == harbor.baai.ac.cn/flagos-runtime/* ]]; then
+  export TORCH_FL_CPU_PYTHON="$VENV_PYTHON"
+  export_ci_env TORCH_FL_CPU_PYTHON TORCH_DEVICE_BACKEND_AUTOLOAD
+  printf '%s\n' "$(dirname "$VENV_PYTHON")" >> "${GITHUB_PATH:?}"
   "$VENV_PYTHON" -I "$REPO_ROOT/.github/scripts/ci_cpu_torch.py" verify "$CPU_TORCH_VERSION_DEFAULT"
 fi

@@ -1,5 +1,17 @@
 # Installation
 
+Linux builds require the official CPU PyTorch wheel and the accelerator SDK.
+Install PyTorch from the CPU index before building. Remove legacy
+`FLAGOS_VENDOR_TORCH_LIB` settings and start with a clean build directory.
+The macOS build uses the standard PyTorch wheel.
+
+When FlagCX is installed, set `TORCH_DEVICE_BACKEND_AUTOLOAD=0` before starting
+Python and explicitly import `torch_fl`. This prevents PyTorch from loading
+FlagCX's vendor-linked extension through its backend entry point. Torch-FL
+loads the wheel's ctypes API and `libflagcx.so` directly for device all-reduce,
+broadcast, reduce, tensor all-gather and tensor reduce-scatter. These calls
+synchronize before returning. Other operations use host-staged Gloo.
+
 ## Choose a Platform
 
 | Platform | Build selector | Execution path | Installation guide |

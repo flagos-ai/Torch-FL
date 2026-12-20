@@ -6,7 +6,7 @@
 set -euo pipefail
 mode="${1:-}"
 case "$mode" in
-  ""|--metax-precision|--test-install|--check-installed|--build-default|--install-default) ;;
+  ""|--test-install|--check-installed|--build-default|--install-default) ;;
   *) echo "Unknown Native Host CI operation: $mode" >&2; exit 2 ;;
 esac
 if (( $# > 1 )); then
@@ -15,18 +15,13 @@ if (( $# > 1 )); then
 fi
 
 cd "${GITHUB_WORKSPACE:?}"
-if [[ "$mode" == --metax-precision ]]; then
-  if [[ "${FLAGOS_ACCELERATOR:?}" != metax ]]; then
-    echo "--metax-precision requires FLAGOS_ACCELERATOR=metax" >&2
-    exit 2
-  fi
-  : "${FLAGOS_VENDOR_TORCH_LIB:?MetaX precision requires the published vendor Torch libraries}"
-  : "${FLAGOS_VENDOR_TORCH_VERSION:?Set the verified MetaX vendor Torch version}"
-  evidence="$(mktemp -d "${RUNNER_TEMP:?}/torch-fl-metax-precision-evidence.XXXXXX")"
-else
-  evidence="${RUNNER_TEMP:?}/torch-fl-native-host-evidence"
-  mkdir -p "$evidence"
+unset FLAGOS_VENDOR_TORCH_LIB FLAGOS_VENDOR_TORCH_VERSION
+if [[ -n "${TORCH_FL_CPU_PYTHON:-}" ]]; then
+  export PATH="$(dirname "$TORCH_FL_CPU_PYTHON"):$PATH"
+  export VIRTUAL_ENV="$(dirname "$(dirname "$TORCH_FL_CPU_PYTHON")")"
 fi
+evidence="${RUNNER_TEMP:?}/torch-fl-native-host-evidence"
+mkdir -p "$evidence"
 echo "Native host evidence: $evidence"
 preflight="$GITHUB_WORKSPACE/scripts/tools/torch-fl-preflight"
 record_wheel="$GITHUB_WORKSPACE/.github/scripts/record_native_host_wheel.py"
@@ -73,14 +68,8 @@ fi
 export FLAGOS_BUILD_FLAGGEMS=1 FLAGOS_BUILD_FLAGGEMS_CPP=0 FLAGOS_BUILD_TILEOPS=0
 if [[ "$FLAGOS_ACCELERATOR" == metax ]]; then
   export FLAGOS_BUILD_VENDOR=1
-  # Default CI stages link inputs without the optional precision cohort's
-  # published package/headers. This lane tests the SDK-only native artifact.
-  if [[ "$mode" != --metax-precision ]]; then
-    unset FLAGOS_VENDOR_TORCH_LIB FLAGOS_VENDOR_TORCH_VERSION
-  fi
 elif [[ "$FLAGOS_ACCELERATOR" == hygon || "$FLAGOS_ACCELERATOR" == dcu ]]; then
   export FLAGOS_BUILD_VENDOR=1
-  unset FLAGOS_VENDOR_TORCH_LIB FLAGOS_VENDOR_TORCH_VERSION
 elif [[ "$mode" == --build-default &&
         ( "$FLAGOS_ACCELERATOR" == thead || "$FLAGOS_ACCELERATOR" == ppu ) ]]; then
   # Provider source discovery also runs on builders without attached PPUs.
@@ -140,19 +129,3 @@ if [[ "$mode" == --test-install ]]; then
 fi
 python -m pip install --force-reinstall --no-deps "$evidence"/*.whl
 python "$record_wheel" --wheel "$evidence"/*.whl --evidence "$evidence"
-
-if [[ "$mode" == --metax-precision ]]; then
-  # Copy the tests into a wheel-only test root so pytest cannot import the
-  # source package. Exercise the same native suites as CI and the vendor cohort.
-  unset FLAGOS_VENDOR_TORCH_LIB FLAGOS_VENDOR_TORCH_VERSION
-  test_root="$(mktemp -d "$RUNNER_TEMP/torch-fl-metax-precision-tests.XXXXXX")"
-  cp -a tests pyproject.toml "$test_root/"
-  cd "$test_root"
-  torch-fl-preflight --installed --platform metax --check-build-env \
-    --check-native-host-backend | tee "$evidence/installed-preflight.log"
-  python -c 'from torch_fl import _build_config; assert _build_config.NATIVE_VENDOR'
-  python -m pytest tests/integration/ops/test_native_metax_hosts.py \
-    tests/integration/ops/test_native_metax_qwen_routes.py \
-    tests/manual/test_native_metax_vendor_precision.py -v --tb=short \
-    --junitxml="$evidence/conformance.xml" | tee "$evidence/conformance.log"
-fi
