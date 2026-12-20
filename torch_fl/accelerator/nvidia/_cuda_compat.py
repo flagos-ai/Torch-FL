@@ -584,6 +584,17 @@ class _StreamShim:
 
 
 def _synchronize(device=None):
+    from torch_fl import _platform
+
+    if _platform.build_info().uses_nvidia_sdk:
+        # Surface asynchronous failures at the launch being timed. The native
+        # binding checks the runtime status and restores the selected device.
+        if device is None:
+            return torch.flagos.synchronize()
+        if isinstance(device, torch.cuda.device):
+            device = device.idx
+        return torch.flagos.synchronize(torch.flagos._device_index(device))
+
     cudart = _load_cudart()
     if cudart is not None:
         try:

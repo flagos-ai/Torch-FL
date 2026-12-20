@@ -925,7 +925,18 @@ def _patch_benchmarker() -> None:
     if getattr(obj, "_flagos_patched", False):
         return
 
-    if isinstance(obj, benchmarking.InductorBenchmarker):
+    from torch_fl import _env
+
+    # The SDK supplies timed events. With factory aliases the benchmarker's
+    # CUDA scratch buffer also lives on flagos, even inside compile workers
+    # without a TorchFunctionMode. Keep Inductor's L2 flush and device time.
+    native_timing = (
+        _platform.build_info().uses_nvidia_sdk
+        and _env.flag("FLAGOS_ALIAS_CUDA", True)
+        and _env.flag("FLAGOS_ALIAS_CUDA_FACTORIES")
+        and torch.cuda.Event is torch.flagos.Event
+    )
+    if not native_timing and isinstance(obj, benchmarking.InductorBenchmarker):
         obj.benchmark_gpu = benchmarking.TritonBenchmarker.benchmark_gpu.__get__(obj)
 
     triton_device_type, _ = _triton_backend()

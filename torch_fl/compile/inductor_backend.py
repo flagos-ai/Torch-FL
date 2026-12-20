@@ -596,6 +596,109 @@ def _install_triton_lowerings() -> None:
     patch_triton_64bit_guard()
 
 
+def _patch_flagtree_mix_order_pipeline() -> None:
+    """Keep FlagTree 0.7.0's CUDA mix-order loops on a single stage."""
+    from copy import copy
+    from functools import wraps
+    from importlib.metadata import PackageNotFoundError, version
+
+    from torch._inductor.runtime import triton_heuristics
+
+    from torch_fl.compile.flagtree_shim import is_flagtree_active
+
+    try:
+        if version("flagtree").split("+")[0] != "0.7.0" or not is_flagtree_active():
+            return
+    except PackageNotFoundError:
+        return
+
+    original = triton_heuristics.cached_autotune
+
+    @wraps(original)
+    def cached_autotune(
+        size_hints,
+        configs,
+        triton_meta,
+        heuristic_type,
+        filename=None,
+        inductor_meta=None,
+        custom_kernel=False,
+    ):
+        if (
+            not custom_kernel
+            and inductor_meta
+            and inductor_meta.get("RSPLIT_SIZE")
+            and triton_meta["device"].type == "cuda"
+        ):
+            # Multi-stage tl.range in this reduction can emit an illegal
+            # instruction on Hopper. Adjust the loop constexpr before
+            # hashing candidates, preserving the launch and reduction grid.
+            configs = [copy(c) for c in configs]
+            for c in configs:
+                if "NUM_STAGES" in c.kwargs:
+                    c.kwargs = {**c.kwargs, "NUM_STAGES": 1}
+        return original(
+            size_hints,
+            configs,
+            triton_meta,
+            heuristic_type,
+            filename,
+            inductor_meta,
+            custom_kernel,
+        )
+
+    triton_heuristics.cached_autotune = cached_autotune
+
+
+def _enable_nvidia_mix_order_reductions() -> None:
+    """Use Inductor's CUDA Triton eligibility check on the NVIDIA SDK."""
+    if not _platform.build_info().uses_nvidia_sdk or not torch.__version__.startswith(
+        "2.10."
+    ):
+        return
+
+    from copy import copy
+    from functools import wraps
+
+    from torch._inductor import config
+    from torch._inductor.scheduler import MixOrderReduction
+
+    from torch_fl.compile.device_interface import DEVICE_TYPE, _triton_backend
+
+    original = MixOrderReduction.can_fuse.__func__
+    if getattr(original, "_flagos_nvidia", False) or _triton_backend()[0] != "cuda":
+        return
+
+    _patch_flagtree_mix_order_pipeline()
+
+    # In 2.10 the scheduler checks the first node's device against a literal
+    # CUDA/XPU list before considering two reductions over the same input.
+    # Our backend uses CUDACombinedScheduling. Expose its hardware target
+    # only to this predicate, keeping graph nodes and allocations on flagos.
+    @wraps(original)
+    def can_fuse(cls, node1, node2):
+        if (
+            config.triton.mix_order_reduction
+            and config.cuda_backend == "triton"
+            and node1.is_reduction()
+            and node2.is_reduction()
+        ):
+            device = node1.get_device()
+            if (
+                device is not None
+                and device.type == DEVICE_TYPE
+                and node2.get_device() == device
+            ):
+                node1 = copy(node1)
+                # The public constructor can be aliased back to flagos.
+                target = type(device)("cuda", device.index)
+                node1.get_device = lambda: target
+        return original(cls, node1, node2)
+
+    can_fuse._flagos_nvidia = True
+    MixOrderReduction.can_fuse = classmethod(can_fuse)
+
+
 def register_inductor_device() -> None:
     from torch_fl.compile.device_interface import register_flagos_device_interface
     from torch_fl.compile.inductor_codegen import (
@@ -609,6 +712,7 @@ def register_inductor_device() -> None:
     register_flagos_codegen()
     if platform_profile().compiler == "triton":
         _install_triton_lowerings()
+        _enable_nvidia_mix_order_reductions()
 
 
 def flagos_compile_backend(

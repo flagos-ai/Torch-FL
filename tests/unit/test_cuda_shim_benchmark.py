@@ -94,6 +94,8 @@ def sentinel_benchmarker(monkeypatch):
 def test_wall_clock_benchmarker_replaces_the_graph_one_without_graphs(
     monkeypatch, sentinel_benchmarker, native_binding
 ):
+    calls = []
+    monkeypatch.setattr(_cuda_compat, "_synchronize", lambda: calls.append("sync"))
     if native_binding:
         monkeypatch.setattr(torch_fl._C, "_capture_cuda_graph", object(), raising=False)
         monkeypatch.setenv("FLAGOS_USE_CACHING_ALLOCATOR", "0")
@@ -106,9 +108,10 @@ def test_wall_clock_benchmarker_replaces_the_graph_one_without_graphs(
     # The replacement has to answer the call the resolver makes, which passes the
     # replay protocol's own keyword arguments.
     result = triton.testing.do_bench_cudagraph(
-        lambda: None, rep=10, n_retries=10, quantiles=[0.5]
+        lambda: calls.append("fn"), rep=10, n_retries=10, quantiles=[0.5]
     )
     assert isinstance(result, float)
+    assert calls and calls == ["fn", "sync"] * calls.count("fn")
 
 
 def test_graph_benchmarker_is_kept_where_torch_can_capture(

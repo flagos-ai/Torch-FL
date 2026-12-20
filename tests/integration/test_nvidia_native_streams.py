@@ -76,6 +76,39 @@ def test_public_streams_are_new_independent_and_nonblocking():
         assert _raw(torch.flagos.current_stream(DEVICE)) == _raw(current)
 
 
+def test_sdk_synchronize_reports_the_timed_kernel_failure(monkeypatch):
+    from torch_fl.accelerator.nvidia import _cuda_compat
+
+    def failed(device=None):
+        assert device is None
+        raise RuntimeError("simulated device synchronization failure")
+
+    monkeypatch.setattr(torch.flagos, "synchronize", failed)
+    with pytest.raises(RuntimeError, match="simulated device synchronization failure"):
+        _cuda_compat._synchronize()
+
+
+def test_sdk_synchronize_restores_device(monkeypatch):
+    from torch_fl.accelerator.nvidia import _cuda_compat
+
+    if torch.flagos.device_count() < 2:
+        pytest.skip("requires two GPUs")
+    seen = []
+    sync = torch.flagos._C._synchronize
+
+    def record():
+        seen.append(torch.flagos.current_device())
+        sync()
+
+    monkeypatch.setattr(torch.flagos._C, "_synchronize", record)
+    with torch.flagos.device(1):
+        _cuda_compat._synchronize("cuda:0")
+        assert torch.flagos.current_device() == 1
+        _cuda_compat._synchronize("flagos")
+        assert torch.flagos.current_device() == 1
+    assert seen == [0, 1]
+
+
 def test_stream_scope_nests_and_restores_raw_stream():
     with torch.flagos.device(0):
         original = torch.flagos.current_stream(DEVICE)
