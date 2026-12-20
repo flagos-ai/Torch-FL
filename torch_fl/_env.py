@@ -554,6 +554,11 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "0 (off)",
         "Enable NVIDIA Native Host support for AMP, generators, Inductor and checkpoint staging",
     ),
+    "FLAGOS_NVIDIA_LAZY_INIT": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Defer NVIDIA Native Host activation and compiler setup until first accelerator use",
+    ),
     "FLAGOS_DIST_NATIVE_NCCL": (
         SCOPE_RUNTIME,
         "0 (off)",

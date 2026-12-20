@@ -19,6 +19,7 @@ import types
 import torch
 
 from .. import _C  # type: ignore[misc]
+from .. import _ensure_accelerator_ready
 from .._platform import build_info, detect_platform
 from ..compat import triton as _triton_compat
 
@@ -119,10 +120,12 @@ class device:
 
 @torch.compiler.assume_constant_result
 def is_available() -> bool:
+    _ensure_accelerator_ready()
     return _C._get_device_count() > 0
 
 
 def device_count() -> int:
+    _ensure_accelerator_ready()
     return _C._get_device_count()
 
 
@@ -169,6 +172,7 @@ def is_initialized():
 
 def _lazy_init():
     global _initialized
+    _ensure_accelerator_ready()
     if is_initialized():
         from ..compat.flaggems.autotune import refresh_tune_space
 
@@ -316,19 +320,25 @@ def reset_peak_memory_stats(device=None):
 class Stream(torch.cuda.Stream):
     """Create a stream for the wheel's device runtime.
 
-    On Hygon and MUSA, the public constructor returns a ``torch.Stream`` backed
-    by the PrivateUse1 guard for use with APIs such as ``Tensor.record_stream``.
+    On Hygon, MUSA and NVIDIA Native Host SDK builds that expose the native
+    raw-current binding, the public constructor returns a fresh ``torch.Stream``
+    backed by the PrivateUse1 guard for use with APIs such as
+    ``Tensor.record_stream``.
     """
 
     def __new__(cls, device=None, priority=0, **kwargs):
         if (
             cls is Stream
             and not kwargs
-            and _platform() in {"dcu", "musa"}
             and hasattr(_C, "_get_native_current_raw_stream")
+            and (
+                _platform() in {"dcu", "musa"}
+                or (_platform() == "cuda" and build_info().uses_nvidia_sdk)
+            )
         ):
             # FSDP passes the object directly to Tensor.record_stream. The
-            # CUDA-derived facade cannot supply a PrivateUse1 c10 stream.
+            # CUDA-derived facade cannot supply a PrivateUse1 c10 stream, and
+            # the generic path borrows the current queue.
             return _streams.create_guard_stream(_device_index(device), priority)
         if device is None:
             device = current_device()
@@ -813,6 +823,7 @@ def get_device_properties(device=None):
 
 @torch.compiler.assume_constant_result
 def _get_device_properties(index: int):
+    _ensure_accelerator_ready()
     if build_info().vendor == "nvidia":
         from ..accelerator.nvidia._cuda_compat import _get_props
 

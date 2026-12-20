@@ -160,11 +160,16 @@ binaries to the toolchain's architecture list.
 Use [CUDA Graphs on Native Host](docs/getting-started/quickstart.md#cuda-graphs-on-native-host)
 to capture and replay deterministic inference with CPU-only PyTorch.
 
-This opt-in build uses Cython 3.2.4 and a CUDA toolkit. The generated hosts and
-the common launcher are installed with the wheel and activated on import.
+This opt-in build uses Cython 3.2.4 and a CUDA toolkit. The wheel installs the
+generated hosts and the common launcher. By default they activate on import.
+For training jobs that also start CPU-only workers, set
+`FLAGOS_NVIDIA_LAZY_INIT=1` before importing PyTorch. The NVIDIA SDK build
+keeps device registration active and defers host and compiler setup until
+first accelerator use. See the [startup lifecycle](docs/architecture/startup-lifecycle.md).
+
 Eager inference uses the generated operator hosts under `torch.no_grad()`.
-Generated ATen entries bind directly to matching typed hosts at import time;
-warm admitted calls avoid generic argument packing and host-name lookup.
+Generated ATen entries bind directly to matching typed hosts at activation.
+Subsequent calls avoid generic argument packing and host-name lookup.
 Tensor and fixed Tensor-tuple results, scalar/optional/list inputs and existing
 out/in-place adapters are supported. Other signatures retain the original
 FlagGems path and are reported as compiler gaps, not vendor coverage.

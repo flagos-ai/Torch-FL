@@ -135,7 +135,10 @@ def has_real_cuda() -> bool:
     The answer is captured while it still means that, not read live: by the time
     anything else asks, torch_fl may own the attribute.
     """
-    return bool(_cuda_probe())
+    probe = _cuda_probe
+    if _platform.build_info().uses_nvidia_sdk and not torch._C._has_cuda:
+        probe = getattr(probe, "_flagos_aten_probe", probe)
+    return bool(probe())
 
 
 def _install_tensor_cuda_alias(flagos_type: str) -> None:
@@ -216,9 +219,7 @@ def install_alias(flagos) -> None:
     _flagos_type = torch._C._get_privateuse1_backend_name()
     _native_cuda_tensor_transfers = False
     # The Native Host driver probe reports hardware, not an ATen CUDA allocator.
-    if has_real_cuda() and not (
-        _platform.build_info().uses_nvidia_sdk and not torch._C._has_cuda
-    ):
+    if has_real_cuda():
         _native_cuda_tensor_transfers = _cuda_allocator_registered()
         if (
             _env.flag("FLAGOS_ALIAS_CUDA_TRANSFERS", False)

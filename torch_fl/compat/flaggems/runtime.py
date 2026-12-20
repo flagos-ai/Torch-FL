@@ -374,13 +374,19 @@ def configure_vendor(accelerator: str, flagos) -> None:
             patch_torch_cuda_for_flagos,
         )
 
-        if is_nvidia_cuda_available():
+        from torch_fl import _defer_nvidia_init
+
+        deferred = accelerator == "nvidia" and _defer_nvidia_init()
+        if deferred or is_nvidia_cuda_available():
             _env.set_foreign("GEMS_VENDOR", "nvidia")
             # patch_torch_cuda_for_flagos installs per-device CUDA generators as
             # torch.cuda.default_generators and routes cuda seeding to them, so
             # flag_gems' philox_backend_seed_offset finds a real, seedable
             # generator on its own -- no philox monkeypatch needed.
-            patch_torch_cuda_for_flagos()
+            if deferred:
+                patch_torch_cuda_for_flagos(defer_probe=True)
+            else:
+                patch_torch_cuda_for_flagos()
             return
 
     # --- Ascend branch, or the detection-failure guard ---

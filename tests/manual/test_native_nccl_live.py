@@ -45,7 +45,7 @@ def main():
         n = dist.get_world_size()
         i = dist.get_rank()
         assert n >= 2
-        assert dist.get_backend() == "nccl"
+        assert dist.get_backend() == "flagos"
         host = dist.new_group(backend="gloo")
         assert dist.get_backend(host) == "gloo"
         mask = torch.tensor([i == 0, i != 0], device=device)
@@ -61,6 +61,22 @@ def main():
             x = torch.tensor([i + 1.0], device=device)
             dist.all_reduce(x, op=op, async_op=True).wait()
             assert x.item() == expected
+        producer = torch.flagos.Stream()
+        consumer = torch.flagos.Stream(priority=-1)
+        with torch.flagos.stream(producer):
+            value = torch.full((1 << 18,), float(i + 1), device=device)
+            work = dist.all_reduce(value, async_op=True)
+        with torch.flagos.stream(consumer):
+            assert work.wait()
+            observed = value.clone()
+            value.record_stream(consumer)
+            assert torch.equal(
+                observed.cpu(), torch.full((1 << 18,), float(n * (n + 1) // 2))
+            )
+        assert work.is_completed()
+        value = torch.full((1,), float(i + 1), device=device)
+        future = dist.all_reduce(value, async_op=True).get_future()
+        assert future.wait()[0].item() == n * (n + 1) // 2
         x = torch.tensor([i + 1.0], device=device)
         y = x.new_empty(n)
         dist.all_gather_into_tensor(y, x)

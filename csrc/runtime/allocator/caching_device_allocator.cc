@@ -51,9 +51,16 @@
 #include <c10/util/Exception.h>
 
 #include <algorithm>
+#include <limits>
 #include <flagos_env.h>
 
 namespace c10::flagos {
+
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+namespace {
+constexpr size_t kMaxSplitSize = 128ull << 20;
+}
+#endif
 
 #if defined(USE_ASCEND)
 namespace {
@@ -348,7 +355,12 @@ Block* CachingDeviceAllocator::alloc_block(
       state.stats.num_alloc_retries++;
 
       if (!alloc_from_device(alloc_size, stream, device, state, pool, &block)) {
-        // Still OOM after releasing cache.
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+        TORCH_CHECK(false, "CachingDeviceAllocator: failed to allocate ", size,
+                    " bytes on device ", device, ", active ", state.stats.bytes_allocated,
+                    ", reserved ", state.stats.bytes_reserved,
+                    ", pending events ", state.outstanding_events.size());
+#endif
         return nullptr;
       }
     }
@@ -433,6 +445,31 @@ Block* CachingDeviceAllocator::find_free_block(
     return nullptr;
   }
 
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (block->size >= kMaxSplitSize) {
+    // Keep large segments available for subsequent activations. A tiny live
+    // allocation would otherwise pin an entire segment through an OOM retry.
+    if (size < kMaxSplitSize) {
+      return nullptr;
+    }
+    const size_t remainder = block->size - size;
+    const size_t max_waste =
+        std::max(kLargeBuffer, std::min<size_t>(kMaxSplitSize, size / 4));
+    if (remainder >= max_waste && remainder < kMaxSplitSize) {
+      // This block would waste too much space but cannot be split. Look
+      // for the smallest same-stream block with a reusable large tail.
+      if (size > std::numeric_limits<size_t>::max() - kMaxSplitSize) {
+        return nullptr;
+      }
+      Block split_key(device, stream, size + kMaxSplitSize);
+      it = pool.blocks.lower_bound(&split_key);
+      if (it == pool.blocks.end() || (*it)->stream != stream) {
+        return nullptr;
+      }
+      block = *it;
+    }
+  }
+#endif
   pool.blocks.erase(it);
   return block;
 }
@@ -448,6 +485,18 @@ bool CachingDeviceAllocator::alloc_from_device(
 
   // Ensure device is set correctly.
   backend_->set_device(device);
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  // cuBLAS and cuDNN also allocate outside the tensor pool. Release unused
+  // segments before a new segment consumes the last device memory.
+  if (state.captures_underway == 0 && state.stats.bytes_reserved > state.stats.bytes_allocated) {
+    size_t available = 0, total = 0;
+    if (backend_->get_memory_info(&available, &total) == Success &&
+        available < alloc_size + std::min<size_t>(total / 32, 1ull << 30)) {
+      release_cached_blocks(state);
+    }
+  }
+#endif
+
 
   void* ptr = nullptr;
 #if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
@@ -477,6 +526,13 @@ void CachingDeviceAllocator::try_split_block(Block* block, size_t size) {
     return;
   }
 
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  // Large blocks can split only when both halves remain large.
+  if (block->size >= kMaxSplitSize &&
+      (size < kMaxSplitSize || block->size - size < kMaxSplitSize)) {
+    return;
+  }
+#endif
   size_t remaining = block->size - size;
   if (remaining < kMinBlockSize) {
     return;

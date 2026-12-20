@@ -70,7 +70,7 @@ class _StreamWork(dist.Work):
         self.device = output.device
         self.done = torch.Event(device=self.device)
         self.done.record(stream)
-        self.buffers = (source, output)
+        self.buffers = (output,) if source is output else (source, output)
         for tensor in self.buffers:
             tensor.record_stream(stream)
 
@@ -86,6 +86,18 @@ class _StreamWork(dist.Work):
 
     def is_completed(self):
         return self.done.query()
+
+    def result(self):
+        self.wait()
+        return [self.buffers[-1]]
+
+    def get_future(self):
+        # CPU-backed Futures cannot fence a callback's device stream. Only
+        # callers asking for a Future need the event to complete on the host.
+        self.done.synchronize()
+        future = torch.futures.Future()
+        future.set_result([self.buffers[-1]])
+        return future
 
 
 class NativeNccl:
@@ -130,7 +142,7 @@ class NativeNccl:
         if t.dtype not in _TYPES:
             raise TypeError(f"Unsupported NCCL dtype: {t.dtype}")
 
-    def _run(self, name, x, y, *options):
+    def _run(self, name, x, y, *options, stream_ordered=False):
         self._validate(x)
         self._validate(y)
         if torch.flagos.current_device() != self.device.index:
@@ -154,7 +166,7 @@ class NativeNccl:
                 c.c_void_p(torch.flagos.get_raw_stream(self.device)),
             )
         )
-        if name in ("AllGather", "ReduceScatter"):
+        if stream_ordered or name in ("AllGather", "ReduceScatter"):
             return _StreamWork(stream, x, y)
         stream.synchronize()
         return _completed_work([y])
@@ -171,6 +183,14 @@ class NativeNccl:
         return _OPS[op]
 
     def allreduce(self, tensors, opts):
+        # FSDP launches reductions on its own stream. Work.wait orders the
+        # consumer without making the host wait for the whole gradient bucket.
+        # The barrier's direct call to _run must still block the host.
+        if len(tensors) == 1:
+            (tensor,) = tensors
+            return self._run(
+                "AllReduce", tensor, tensor, self._op(opts, tensor), stream_ordered=True
+            )
         for tensor in tensors:
             self._run("AllReduce", tensor, tensor, self._op(opts, tensor))
         return _completed_work(tensors)

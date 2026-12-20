@@ -593,7 +593,7 @@ def _synchronize(device=None):
             pass
 
 
-def patch_torch_cuda_for_flagos():
+def patch_torch_cuda_for_flagos(*, defer_probe=False):
     """Monkey-patch torch.cuda probes to report a real NVIDIA GPU.
 
     Must be called before importing flag_gems (which reads
@@ -603,7 +603,7 @@ def patch_torch_cuda_for_flagos():
     if _patched:
         return True
 
-    if not is_nvidia_cuda_available():
+    if not defer_probe and not is_nvidia_cuda_available():
         warnings.warn(
             "torch_fl: no NVIDIA GPU reachable via libcuda.so; skipping torch.cuda shim"
         )
@@ -639,7 +639,13 @@ def patch_torch_cuda_for_flagos():
                 pass
 
     # --- probes ---
-    torch.cuda.is_available = lambda: True
+    def _driver_available():
+        return is_nvidia_cuda_available() if defer_probe else True
+
+    # Keep the ATen probe for the transfer alias. The driver can be present
+    # even when the CPU build of PyTorch has no CUDA tensor implementation.
+    _driver_available._flagos_aten_probe = torch.cuda.is_available
+    torch.cuda.is_available = _driver_available
     torch.cuda.device_count = _device_count
     torch.cuda.current_device = _current_device
     torch.cuda.set_device = _set_device
@@ -859,7 +865,8 @@ def patch_torch_cuda_for_flagos():
         _flagos.get_rng_state = _flagos_get_rng_state
         _flagos.set_rng_state = _flagos_set_rng_state
 
-    _patch_triton_do_bench()
+    if not defer_probe:
+        _patch_triton_do_bench()
 
     _patched = True
     return True

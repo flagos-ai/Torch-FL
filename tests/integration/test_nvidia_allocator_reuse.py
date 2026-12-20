@@ -1,0 +1,170 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+import pytest
+import torch
+
+import torch_fl  # noqa: F401
+from torch_fl._platform import build_info
+
+DEVICE = torch.device("flagos:0")
+MIB = 1 << 20
+
+pytestmark = pytest.mark.skipif(
+    not build_info().uses_nvidia_sdk or not torch.flagos.is_available(),
+    reason="requires NVIDIA SDK Native Host with a flagos device",
+)
+
+
+@pytest.fixture(autouse=True)
+def _clean_cache():
+    torch.flagos.empty_cache()
+    yield
+    torch.flagos.empty_cache()
+
+
+@pytest.mark.parametrize(
+    ("request_mib", "reused"),
+    [(224, True), (192, False), (112, False)],
+)
+def test_nvidia_large_block_reuse_bounds(request_mib, reused):
+    with torch.flagos.device(0):
+        stream = torch.flagos.Stream()
+        with torch.flagos.stream(stream):
+            before = torch.flagos.memory_stats()
+            cached = torch.empty(256 * MIB, dtype=torch.uint8, device=DEVICE)
+            cached_ptr = cached.data_ptr()
+            del cached
+            cached_stats = torch.flagos.memory_stats()
+            assert cached_stats["allocated_bytes"] == before["allocated_bytes"]
+
+            target = torch.empty(request_mib * MIB, dtype=torch.uint8, device=DEVICE)
+            target_ptr = target.data_ptr()
+            during = torch.flagos.memory_stats()
+            del target
+
+            assert (target_ptr == cached_ptr) is reused
+            assert during["num_device_malloc"] - cached_stats["num_device_malloc"] == (
+                0 if reused else 1
+            )
+            assert during["num_alloc_retries"] == before["num_alloc_retries"]
+            expected = 256 * MIB if reused else request_mib * MIB
+            assert (
+                during["allocated_bytes"] - cached_stats["allocated_bytes"] == expected
+            )
+
+
+def test_nvidia_large_block_not_reused_across_streams():
+    with torch.flagos.device(0):
+        producer = torch.flagos.Stream()
+        consumer = torch.flagos.Stream()
+        with torch.flagos.stream(producer):
+            before = torch.flagos.memory_stats()
+            cached = torch.empty(256 * MIB, dtype=torch.uint8, device=DEVICE)
+            cached_ptr = cached.data_ptr()
+            del cached
+            cached_stats = torch.flagos.memory_stats()
+
+        with torch.flagos.stream(consumer):
+            target = torch.empty(224 * MIB, dtype=torch.uint8, device=DEVICE)
+            target_ptr = target.data_ptr()
+            during = torch.flagos.memory_stats()
+            del target
+
+        assert target_ptr != cached_ptr
+        assert during["num_device_malloc"] - cached_stats["num_device_malloc"] == 1
+        assert during["num_alloc_retries"] == before["num_alloc_retries"]
+        assert during["allocated_bytes"] - cached_stats["allocated_bytes"] == 224 * MIB
+
+
+def _assert_stats(stats, baseline, *, allocated_delta, malloc_delta=0, free_delta=0):
+    assert stats["allocated_bytes"] - baseline["allocated_bytes"] == allocated_delta
+    assert stats["num_device_malloc"] - baseline["num_device_malloc"] == malloc_delta
+    assert stats["num_device_free"] - baseline["num_device_free"] == free_delta
+    assert stats["num_alloc_retries"] == baseline["num_alloc_retries"]
+
+
+def test_nvidia_320mib_early_split_coalesce_and_merged_reuse():
+    with torch.flagos.device(0):
+        stream = torch.flagos.Stream()
+        with torch.flagos.stream(stream):
+            before = torch.flagos.memory_stats()
+            cached = torch.empty(320 * MIB, dtype=torch.uint8, device=DEVICE)
+            cached_ptr = cached.data_ptr()
+            del cached
+            cached_stats = torch.flagos.memory_stats()
+            _assert_stats(cached_stats, before, allocated_delta=0, malloc_delta=1)
+
+            first = torch.empty(192 * MIB, dtype=torch.uint8, device=DEVICE)
+            first_ptr = first.data_ptr()
+            assert first_ptr == cached_ptr
+            _assert_stats(
+                torch.flagos.memory_stats(), cached_stats, allocated_delta=192 * MIB
+            )
+
+            rest = torch.empty(128 * MIB, dtype=torch.uint8, device=DEVICE)
+            rest_ptr = rest.data_ptr()
+            assert rest_ptr == cached_ptr + 192 * MIB
+            _assert_stats(
+                torch.flagos.memory_stats(), cached_stats, allocated_delta=320 * MIB
+            )
+
+            del first
+            del rest
+            _assert_stats(torch.flagos.memory_stats(), cached_stats, allocated_delta=0)
+
+            merged = torch.empty(320 * MIB, dtype=torch.uint8, device=DEVICE)
+            merged_ptr = merged.data_ptr()
+            assert merged_ptr == cached_ptr
+            _assert_stats(
+                torch.flagos.memory_stats(), cached_stats, allocated_delta=320 * MIB
+            )
+            del merged
+
+
+def test_nvidia_dual_candidate_rejects_256mib_and_splits_320mib_in_order():
+    with torch.flagos.device(0):
+        stream = torch.flagos.Stream()
+        with torch.flagos.stream(stream):
+            before = torch.flagos.memory_stats()
+            small = torch.empty(256 * MIB, dtype=torch.uint8, device=DEVICE)
+            small_ptr = small.data_ptr()
+            large = torch.empty(320 * MIB, dtype=torch.uint8, device=DEVICE)
+            large_ptr = large.data_ptr()
+            _assert_stats(
+                torch.flagos.memory_stats(),
+                before,
+                allocated_delta=576 * MIB,
+                malloc_delta=2,
+            )
+            del small
+            del large
+            cached_stats = torch.flagos.memory_stats()
+            _assert_stats(cached_stats, before, allocated_delta=0, malloc_delta=2)
+
+            target = torch.empty(192 * MIB, dtype=torch.uint8, device=DEVICE)
+            target_ptr = target.data_ptr()
+            assert target_ptr == large_ptr
+            assert target_ptr != small_ptr
+            _assert_stats(
+                torch.flagos.memory_stats(), cached_stats, allocated_delta=192 * MIB
+            )
+
+            tail = torch.empty(128 * MIB, dtype=torch.uint8, device=DEVICE)
+            tail_ptr = tail.data_ptr()
+            assert tail_ptr == large_ptr + 192 * MIB
+            _assert_stats(
+                torch.flagos.memory_stats(), cached_stats, allocated_delta=320 * MIB
+            )
+
+            del tail
+            del target
+            _assert_stats(torch.flagos.memory_stats(), cached_stats, allocated_delta=0)
+
+            reused = torch.empty(256 * MIB, dtype=torch.uint8, device=DEVICE)
+            reused_ptr = reused.data_ptr()
+            assert reused_ptr == small_ptr
+            _assert_stats(
+                torch.flagos.memory_stats(), cached_stats, allocated_delta=256 * MIB
+            )
+            del reused

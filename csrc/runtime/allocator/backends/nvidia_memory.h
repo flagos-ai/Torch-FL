@@ -16,6 +16,12 @@ class CudaDeviceMemory final : public DeviceMemoryInterface {
     cudaError_t err = cudaMalloc(ptr, size);
     if (err != cudaSuccess) {
       *ptr = nullptr;
+      if (err == cudaErrorMemoryAllocation) {
+        // cudaMalloc records the OOM in the thread's CUDA error state. Consume
+        // it here so the allocator's retry and later CUDA launches do not fail
+        // with this stale error. Non-OOM errors are left untouched.
+        cudaGetLastError();
+      }
       return ErrorMemoryAllocation;
     }
     return Success;

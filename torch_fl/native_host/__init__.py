@@ -6,6 +6,8 @@
 import os
 from pathlib import Path
 
+from torch_fl import _ensure_accelerator_ready
+
 _hosts = None
 _prepared = False
 
@@ -52,6 +54,7 @@ def _activate():
 
 def audit():
     """Return source and artifact evidence for the active precompiled hosts."""
+    _ensure_accelerator_ready()
     if _hosts is None:
         raise RuntimeError("the wheel was built without native FlagGems hosts")
     return _hosts.audit()
@@ -59,6 +62,7 @@ def audit():
 
 def collect_device_build_outputs():
     """Record generated pointwise sources for an isolated device build."""
+    _ensure_accelerator_ready()
     if _hosts is None:
         raise RuntimeError("the wheel was built without native FlagGems hosts")
     _hosts.pointwise_build_outputs = {}
@@ -86,6 +90,7 @@ def require_native_enqueues():
 
 def execution_scope(device=None):
     """Bind the current device-library stream while ordinary eager code runs."""
+    _ensure_accelerator_ready()
     from .vendor import stream_scope
 
     return stream_scope(device)
@@ -93,6 +98,7 @@ def execution_scope(device=None):
 
 def _model_runtime():
     """Return the installed runtime for precompiled operator hosts."""
+    _ensure_accelerator_ready()
     from torch_fl import _C
 
     if _hosts is not None and hasattr(_hosts, "typed"):
@@ -104,6 +110,7 @@ def _model_runtime():
 
 def compile(model, *, dynamic=True, fullgraph=True):
     """Compile an inference host graph over the wheel's precompiled operators."""
+    _ensure_accelerator_ready()
     from .model import compile_model
 
     return compile_model(model, dynamic=dynamic, fullgraph=fullgraph)
