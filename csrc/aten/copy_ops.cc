@@ -111,14 +111,8 @@
 #endif
 
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
-#include <cuda_runtime_api.h>
+#include "native_host/backends/nvidia/copy.h"
 #include "native_host/backends/nvidia/linalg.h"
-
-namespace flagos::nvidia {
-cudaError_t LaunchStridedCopy(const void* src, void* dst, int bytes, int dims, int64_t count,
-                              const int64_t* shape, const int64_t* src_bytes,
-                              const int64_t* dst_bytes, cudaStream_t stream);
-}  // namespace flagos::nvidia
 #endif
 
 namespace at::native::flagos {
@@ -297,16 +291,21 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
         (src_type == at::kByte || src_type == at::kShort || src_type == at::kInt ||
          src_type == at::kLong || src_type == at::kBFloat16 || src_type == at::kHalf ||
          src_type == at::kFloat || src_type == at::kDouble);
-    // Large BF16 views with a contiguous innermost row can use a
-    // coalesced kernel even when the outer strides differ on every axis.
-    const bool dense_rows = ndim >= 4 && src_type == at::kBFloat16 &&
-        iterator.shape()[0] >= 64 && iterator.strides(0)[0] == 2 &&
-        iterator.strides(1)[0] == 2;
+    using ::flagos::nvidia::CopyCast;
+    auto cast = CopyCast::None;
+    if (src_type == at::kFloat && dst_type == at::kBool &&
+        reinterpret_cast<uintptr_t>(source.const_data_ptr()) % alignof(float) == 0)
+      cast = CopyCast::FloatToBool;
+    if (src_type == at::kBFloat16 && dst_type == at::kFloat &&
+        reinterpret_cast<uintptr_t>(source.const_data_ptr()) % 2 == 0 &&
+        reinterpret_cast<uintptr_t>(destination.const_data_ptr()) % alignof(float) == 0)
+      cast = CopyCast::BFloat16ToFloat;
     constexpr int64_t kMaxHighRankStridedCopyElems = 4 * 1024 * 1024;
     // MayOverlapForGemsCopy has already excluded overlapping byte ranges.
-    if (ndim >= 2 && ndim <= 7 && supported_dtype &&
+    if (ndim >= 2 && ndim <= 7 && (supported_dtype || cast != CopyCast::None) &&
         iterator.numel() <= INT32_MAX &&
-        (ndim <= 3 || dense_rows || iterator.numel() <= kMaxHighRankStridedCopyElems)) {
+        (ndim <= 3 || src_type == at::kBFloat16 ||
+         iterator.numel() <= kMaxHighRankStridedCopyElems)) {
       bool non_negative_strides = true;
       for (int64_t dim = 0; dim < ndim; ++dim) {
         if (iterator.strides(0)[dim] < 0 || iterator.strides(1)[dim] < 0) {
@@ -315,8 +314,8 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
         }
       }
       if (non_negative_strides) {
-        // Launch the precompiled same-dtype strided copy directly on the
-        // current stream, preserving broadcasting and CUDA graph capture.
+        // Runtime byte strides let one compiled kernel handle variable views
+        // on the current stream, including broadcast masks.
         const c10::DeviceGuard guard(source.device());
         const auto stream =
             reinterpret_cast<cudaStream_t>(::GetCurrentStreamForDevice(source.device().index()));
@@ -324,7 +323,7 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
             source.const_data_ptr(), destination.mutable_data_ptr(),
             static_cast<int>(source.element_size()), static_cast<int>(ndim), iterator.numel(),
             iterator.shape().data(), iterator.strides(1).data(), iterator.strides(0).data(),
-            stream);
+            stream, cast);
         TORCH_CHECK(status == cudaSuccess,
                     "strided copy launch failed: ", cudaGetErrorString(status));
         return true;
@@ -358,6 +357,8 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
 
 at::Tensor TryGemsStridedCat(const at::ITensorListRef& tensors, int64_t dim) {
 #if defined(FLAGOS_GEMS_DEVICE_COPY) && defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto packed = ::flagos::nvidia::TryPackedCat(tensors, dim); packed.defined())
+    return packed;
   if (tensors.size() != 2) return {};
   auto input = tensors.begin();
   const auto& first = *input++;

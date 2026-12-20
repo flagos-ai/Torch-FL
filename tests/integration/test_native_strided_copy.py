@@ -345,3 +345,122 @@ def test_host_transfer_preserves_dense_layout_and_offset(layout):
     packed = source.to(DEVICE, memory_format=torch.contiguous_format)
     assert packed.is_contiguous()
     _check(packed, source, torch.int16)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.bool,
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+    ],
+)
+@pytest.mark.parametrize("axis", [0, 1, -1])
+def test_contiguous_variable_width_cat(dtype, axis):
+    parts = []
+    for n in (1, 5, 8, 3, 31):
+        shape = [3, 5, 8]
+        shape[axis] = n
+        part = torch.arange(1 + torch.Size(shape).numel())[1:].reshape(shape)
+        if dtype == torch.int64:
+            part += 1 << 43
+        if dtype == torch.bool:
+            part = part % 3
+        if dtype == torch.int32:
+            part.flatten()[:2] = torch.tensor([-(1 << 31), (1 << 31) - 1])
+        if dtype == torch.float64:
+            part.flatten()[:2] = torch.tensor([-(1 << 63), 0x7FF8000000000009])
+            part = part.view(torch.float64)
+        parts.append(part.to(dtype))
+    with torch.Stream(device=DEVICE):
+        values = [p.to(DEVICE) for p in parts]
+        before = torch_fl.native_host.enqueue_origins()
+        actual = torch.cat(values, dim=axis)
+        assert torch_fl.native_host.enqueue_origins() == before
+        assert actual.is_contiguous()
+        words = torch.int64 if dtype == torch.float64 else None
+        _check(actual, torch.cat(parts, dim=axis), words)
+
+
+@pytest.mark.parametrize("rows", [65535, 65536, 67065])
+def test_tall_concat_strides_over_grid_height(rows):
+    parts = [torch.arange(rows * k, dtype=torch.float32).view(rows, k) for k in (5, 8)]
+    with torch.Stream(device=DEVICE):
+        inputs = [x.to(DEVICE) for x in parts]
+        before = torch_fl.native_host.enqueue_origins()
+        result = torch.cat(inputs, dim=-1)
+        assert torch_fl.native_host.enqueue_origins() == before
+        _check(result, torch.cat(parts, dim=-1))
+
+
+def test_concat_strided_and_expanded_vectors():
+    host = torch.arange(249, dtype=torch.long) + (1 << 43)
+
+    def parts(x):
+        return [x[1].expand(60), x[2::4], x[2:63], x[2:122:2]] * 2
+
+    with torch.Stream(device=DEVICE):
+        inputs = parts(host.to(DEVICE))
+        before = torch_fl.native_host.enqueue_origins()
+        result = torch.cat(inputs)
+        assert torch_fl.native_host.enqueue_origins() == before
+        _check(result, torch.cat(parts(host)))
+
+
+@pytest.mark.parametrize("count", [65, 511, 811])
+def test_concat_multiple_descriptor_batches(count):
+    host = torch.arange(count).bfloat16()
+    with torch.Stream(device=DEVICE):
+        parts = host.to(DEVICE).split(1)
+        before = torch_fl.native_host.enqueue_origins()
+        result = torch.cat(parts, dim=0)
+        assert torch_fl.native_host.enqueue_origins() == before
+        _check(result, host)
+
+
+@pytest.mark.parametrize("broadcast", [False, True])
+def test_strided_bfloat16_to_float_copy(broadcast):
+    words = torch.tensor([0, -32768, 1, -32767, 0x3F80, 0x7F80], dtype=torch.int16)
+    source = words.view(torch.bfloat16).repeat(37, 1)
+    with torch.Stream(device=DEVICE):
+        view = source.to(DEVICE)[1::3]
+        expected = source[1::3]
+        if broadcast:
+            view, expected = view[:1], expected[:1]
+        target = torch.empty((12, 14), dtype=torch.float32, device=DEVICE)[:, 1:13:2]
+        before = torch_fl.native_host.enqueue_origins()
+        target.copy_(view)
+        assert torch_fl.native_host.enqueue_origins() == before
+        _check(target, expected.float().expand(12, 6), torch.int32)
+
+
+def test_strided_float_to_bool_preserves_all_nonzero_values():
+    words = torch.tensor([0, -(1 << 31), 1, -1, 0x7F800000, 0x7FC00001, 0x3F800000])
+    source = words.int().view(torch.float32)
+    with torch.Stream(device=DEVICE):
+        src = source.to(DEVICE)
+        dst = torch.empty((7, 13), dtype=torch.bool, device=DEVICE).t()
+        before = torch_fl.native_host.enqueue_origins()
+        dst.copy_(src)
+        assert torch_fl.native_host.enqueue_origins() == before
+        _check(dst, source.bool().expand(13, -1))
+
+
+def test_large_permuted_bfloat16_copy():
+    raw = torch.empty((8, 16, 17, 32, 65), dtype=torch.int16).random_(-32768, 32768)
+    order = (2, 4, 0, 3, 1)
+    expected = raw.permute(order)
+    with torch.Stream(device=DEVICE):
+        src = raw.view(torch.bfloat16).to(DEVICE).permute(order)
+        dst = torch.empty(expected.shape, dtype=torch.bfloat16, device=DEVICE)
+        before = torch_fl.native_host.enqueue_origins()
+        dst.copy_(src)
+        assert torch_fl.native_host.enqueue_origins() == before
+        _check(dst, expected.view(torch.bfloat16), torch.int16)

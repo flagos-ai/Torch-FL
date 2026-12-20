@@ -3,6 +3,8 @@
 //
 // Matching physical strides let us traverse both tensors as flat arrays.
 
+#include "copy.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -82,7 +84,7 @@ struct Axes {
 // dtype of that width. Byte strides keep broadcasting (stride 0) exact. The
 // linear index is 32-bit (count <= INT32_MAX) while byte offsets stay 64-bit,
 // so a span past 2GiB still addresses correctly.
-template <typename W>
+template <typename W, CopyCast Cast = CopyCast::None>
 __global__ void StridedCopyKernel(const char* src, char* dst, Axes axes, int dims,
                                   int64_t count) {
   const int64_t step = static_cast<int64_t>(blockDim.x) * gridDim.x;
@@ -98,7 +100,14 @@ __global__ void StridedCopyKernel(const char* src, char* dst, Axes axes, int dim
     }
     const char* from = src + in + rest * axes.src[dims - 1];
     char* to = dst + out + rest * axes.dst[dims - 1];
-    if ((reinterpret_cast<uintptr_t>(from) | reinterpret_cast<uintptr_t>(to)) % sizeof(W) == 0) {
+    if constexpr (Cast == CopyCast::BFloat16ToFloat) {
+      *reinterpret_cast<float*>(to) =
+          __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(from));
+    } else if constexpr (Cast == CopyCast::FloatToBool) {
+      // Both signed zeros are false. Preserve subnormals and NaNs even if
+      // the compiler enables flush-to-zero for floating-point comparisons.
+      *to = (*reinterpret_cast<const uint32_t*>(from) & 0x7fffffffU) != 0;
+    } else if ((reinterpret_cast<uintptr_t>(from) | reinterpret_cast<uintptr_t>(to)) % sizeof(W) == 0) {
       *reinterpret_cast<W*>(to) = *reinterpret_cast<const W*>(from);
     } else {
       // A row that does not sit on a word boundary still copies byte by byte.
@@ -183,14 +192,14 @@ cudaError_t LaunchDenseCast(const void* input, void* output, int64_t count, bool
   return cudaGetLastError();
 }
 
-// One launch on `stream` for a 2- to 7-axis same-dtype copy. `shape` counts
+// One launch on `stream` for a 2- to 7-axis strided copy. `shape` counts
 // elements, `src_bytes`/`dst_bytes` are non-negative byte strides, axis 0
 // fastest; all three arrays are read here and handed to the kernel by value.
 // The caller only reaches this with 32-bit indexing, so the coordinate math
 // stays 32-bit while the byte offsets stay 64-bit. Returns the launch status.
 cudaError_t LaunchStridedCopy(const void* src, void* dst, int bytes, int dims, int64_t count,
                               const int64_t* shape, const int64_t* src_bytes,
-                              const int64_t* dst_bytes, cudaStream_t stream) {
+                              const int64_t* dst_bytes, cudaStream_t stream, CopyCast cast) {
   if (count <= 0) return cudaSuccess;
   if (dims < 2 || dims > kMaxAxes || src == nullptr || dst == nullptr || shape == nullptr ||
       src_bytes == nullptr || dst_bytes == nullptr || count > INT32_MAX ||
@@ -227,6 +236,25 @@ cudaError_t LaunchStridedCopy(const void* src, void* dst, int bytes, int dims, i
   const auto* source = static_cast<const char*>(src);
   auto* target = static_cast<char*>(dst);
   const int64_t vector_bytes = static_cast<int64_t>(kVectorBytes);
+
+  if (cast != CopyCast::None) {
+    const int read_bytes = cast == CopyCast::FloatToBool ? 4 : 2;
+    const int write_bytes = cast == CopyCast::FloatToBool ? 1 : 4;
+    if (bytes != read_bytes || reinterpret_cast<uintptr_t>(src) % read_bytes != 0 ||
+        reinterpret_cast<uintptr_t>(dst) % write_bytes != 0) return cudaErrorInvalidValue;
+    for (int axis = 0; axis < dims; ++axis)
+      if (src_bytes[axis] % read_bytes != 0 || dst_bytes[axis] % write_bytes != 0)
+        return cudaErrorInvalidValue;
+    const int64_t blocks = (count + kThreads - 1) / kThreads;
+    const int grid = static_cast<int>(blocks > kMaxBlocks ? kMaxBlocks : blocks);
+    if (cast == CopyCast::FloatToBool)
+      StridedCopyKernel<uint32_t, CopyCast::FloatToBool><<<grid, kThreads, 0, stream>>>(
+          source, target, axes, dims, count);
+    else
+      StridedCopyKernel<uint16_t, CopyCast::BFloat16ToFloat><<<grid, kThreads, 0, stream>>>(
+          source, target, axes, dims, count);
+    return cudaGetLastError();
+  }
 
   if (dims >= 4 && bytes == 2 && shape[0] >= 64 && src_bytes[0] == 2 && dst_bytes[0] == 2) {
     bool word_aligned = (reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) % 2 == 0;
