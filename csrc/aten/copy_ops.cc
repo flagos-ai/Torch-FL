@@ -297,13 +297,16 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
         (src_type == at::kByte || src_type == at::kShort || src_type == at::kInt ||
          src_type == at::kLong || src_type == at::kBFloat16 || src_type == at::kHalf ||
          src_type == at::kFloat || src_type == at::kDouble);
-    // Index logical elements in 32 bits and address their byte offsets in
-    // 64 bits. Keep large, high-rank copies on the tiled Native Host path.
+    // Large BF16 views with a contiguous innermost row can use a
+    // coalesced kernel even when the outer strides differ on every axis.
+    const bool dense_rows = ndim >= 4 && src_type == at::kBFloat16 &&
+        iterator.shape()[0] >= 64 && iterator.strides(0)[0] == 2 &&
+        iterator.strides(1)[0] == 2;
     constexpr int64_t kMaxHighRankStridedCopyElems = 4 * 1024 * 1024;
     // MayOverlapForGemsCopy has already excluded overlapping byte ranges.
     if (ndim >= 2 && ndim <= 7 && supported_dtype &&
         iterator.numel() <= INT32_MAX &&
-        (ndim <= 3 || iterator.numel() <= kMaxHighRankStridedCopyElems)) {
+        (ndim <= 3 || dense_rows || iterator.numel() <= kMaxHighRankStridedCopyElems)) {
       bool non_negative_strides = true;
       for (int64_t dim = 0; dim < ndim; ++dim) {
         if (iterator.strides(0)[dim] < 0 || iterator.strides(1)[dim] < 0) {
@@ -1465,6 +1468,21 @@ at::Tensor _to_copy(
     const at::Tensor& src = self.is_mps() ? mps_source_to_cpu(self) : self;
 #else
     const at::Tensor& src = self;
+#endif
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+    // Preserve a dense CPU view's physical order across the transfer.
+    // Both data pointers include the storage offset. A gapped source
+    // still needs the packing path below.
+    if (src.is_cpu() && dtype == src.scalar_type() && !src.is_contiguous() &&
+        memory_format == c10::MemoryFormat::Preserve && src.is_non_overlapping_and_dense() &&
+        !src.is_neg() && !src.is_conj() && !src.has_names() && !src._is_zerotensor()) {
+      auto dense = empty_for_copy(src, src.options().device(device), memory_format);
+      if (src.numel() != 0) {
+        BlockingMemcpy(dense.mutable_data_ptr(), src.const_data_ptr(), src.nbytes(),
+                       MemcpyHostToDevice, dense);
+      }
+      return dense;
+    }
 #endif
     at::Tensor src_contig = src.contiguous();
     if (dtype != src.scalar_type()) {

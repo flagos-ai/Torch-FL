@@ -306,3 +306,42 @@ def test_strided_copy_overlapping_dense_shifts_raise():
     _, base = _same_storage_transposed(127)
     with pytest.raises(RuntimeError):
         base[0, ..., 1:61].copy_(base[0, ..., 2:62])
+
+
+@pytest.mark.parametrize("shape", [(8, 32, 128, 160), (4, 8, 8, 4, 4, 4, 257)])
+def test_large_padded_word_rows(shape):
+    # The last dimension has unit stride. Gaps in every outer dimension
+    # keep TensorIterator from folding the layout into a matrix.
+    padded = (shape[0], *(n + 1 for n in shape[1:]))
+    region = tuple(slice(n) for n in shape)
+    host = torch.empty(shape, dtype=torch.int16).random_(-32768, 32768)
+    host.flatten()[:4] = torch.tensor([-32768, 0, 0x7F81, 0x7FC1], dtype=torch.int16)
+    expected = torch.full(padded, 0x1234, dtype=torch.int16)
+    with torch.Stream(device=DEVICE):
+        src = host.view(torch.bfloat16).to(DEVICE)
+        dst = expected.view(torch.bfloat16).to(DEVICE)
+        before = torch_fl.native_host.enqueue_origins()
+        dst[region].copy_(src)
+        assert torch_fl.native_host.enqueue_origins() == before
+        expected[region] = host
+        _check(dst, expected.view(torch.bfloat16), torch.int16)
+
+
+@pytest.mark.parametrize("layout", ["channels_last", "channels_last_3d", "transpose"])
+def test_host_transfer_preserves_dense_layout_and_offset(layout):
+    words = torch.arange(1 + 2 * 3 * 4 * 5 * 6, dtype=torch.int16)
+    words[1:4] = torch.tensor([-32768, 0x7F81, 0x7FC1], dtype=torch.int16)
+    raw = words[1:].view(torch.bfloat16)
+    if layout == "transpose":
+        source = raw.view(20, 36).t()
+    elif layout == "channels_last":
+        source = raw.view(2, 4, 30, 3).permute(0, 3, 1, 2)
+    else:
+        source = raw.view(2, 4, 5, 6, 3).permute(0, 4, 1, 2, 3)
+    assert source.storage_offset() == 1 and not source.is_contiguous()
+    actual = source.to(DEVICE)
+    assert actual.stride() == source.stride()
+    _check(actual, source, torch.int16)
+    packed = source.to(DEVICE, memory_format=torch.contiguous_format)
+    assert packed.is_contiguous()
+    _check(packed, source, torch.int16)

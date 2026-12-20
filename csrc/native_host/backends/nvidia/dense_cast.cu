@@ -107,6 +107,40 @@ __global__ void StridedCopyKernel(const char* src, char* dst, Axes axes, int dim
   }
 }
 
+// One warp covers up to 256 adjacent 16-bit words. A padded row can
+// start unaligned for uint4 even when the previous row was aligned.
+constexpr uint32_t kRowTile = 256;
+
+__global__ void CopyWordRows(const char* src, char* dst, Axes axes, int dims,
+                             uint32_t tiles_per_row, uint32_t tiles) {
+  const uint32_t step = (blockDim.x / 32) * gridDim.x;
+  const uint32_t lane = threadIdx.x % 32;
+  for (uint32_t tile = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+       tile < tiles; tile += step) {
+    uint32_t row = tile / tiles_per_row;
+    const uint32_t col = (tile - row * tiles_per_row) * kRowTile;
+    const uint32_t length = min(kRowTile, axes.n[0] - col);
+    int64_t in = int64_t(col) * 2;
+    int64_t out = in;
+    for (int axis = 1; axis < dims - 1; ++axis) {
+      const uint32_t coordinate = row % axes.n[axis];
+      row /= axes.n[axis];
+      in += coordinate * axes.src[axis];
+      out += coordinate * axes.dst[axis];
+    }
+    const auto* from = src + in + row * axes.src[dims - 1];
+    auto* to = dst + out + row * axes.dst[dims - 1];
+    if (length % 8 == 0 &&
+        ((reinterpret_cast<uintptr_t>(from) | reinterpret_cast<uintptr_t>(to)) & 15) == 0) {
+      if (lane < length / 8)
+        reinterpret_cast<uint4*>(to)[lane] = reinterpret_cast<const uint4*>(from)[lane];
+    } else {
+      for (uint32_t i = lane; i < length; i += 32)
+        reinterpret_cast<uint16_t*>(to)[i] = reinterpret_cast<const uint16_t*>(from)[i];
+    }
+  }
+}
+
 // Each lane transfers one 16-byte word. Adjacent lanes walk adjacent
 // addresses even when a warp spans several rows of a padded tensor.
 template <bool ThreeAxes>
@@ -193,6 +227,22 @@ cudaError_t LaunchStridedCopy(const void* src, void* dst, int bytes, int dims, i
   const auto* source = static_cast<const char*>(src);
   auto* target = static_cast<char*>(dst);
   const int64_t vector_bytes = static_cast<int64_t>(kVectorBytes);
+
+  if (dims >= 4 && bytes == 2 && shape[0] >= 64 && src_bytes[0] == 2 && dst_bytes[0] == 2) {
+    bool word_aligned = (reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) % 2 == 0;
+    for (int axis = 1; word_aligned && axis < dims; ++axis)
+      word_aligned = (src_bytes[axis] | dst_bytes[axis]) % 2 == 0;
+    if (word_aligned) {
+      const auto per_row = static_cast<uint32_t>((shape[0] + kRowTile - 1) / kRowTile);
+      const auto tiles = static_cast<uint32_t>(count / shape[0] * per_row);
+      constexpr int warps = kThreads / 32;
+      int64_t blocks = (tiles + warps - 1) / warps;
+      if (blocks > kMaxBlocks) blocks = kMaxBlocks;
+      CopyWordRows<<<static_cast<int>(blocks), kThreads, 0, stream>>>(
+          source, target, axes, dims, per_row, tiles);
+      return cudaGetLastError();
+    }
+  }
 
   // 2- and 3-axis copies whose innermost axis is dense on both sides collapse
   // to 16-byte vectors once every row start is vector aligned.
