@@ -136,6 +136,7 @@ caller does *not* ask for it by name. See
 
 | Variable | Scope | Default | Purpose |
 |----------|-------|---------|---------|
+| `FLAGOS_DIST_NATIVE_NCCL` | Runtime | `0` (off) | Use the NCCL C API on Native Host NVIDIA multi-rank process groups |
 | `FLAGOS_DIST_REDIRECT_GLOO` | Runtime | `1` (on) | Answer a plain `init_process_group(backend="gloo")` or `new_group` request with the flagos backend when the process accelerator is the flagos device. `torch.distributed` routes any device type it does not recognise to gloo, and a `ProcessGroupGloo` rejects flagos tensors with `unsupported device type flagos` ([#263](https://github.com/flagos-ai/Torch-FL/issues/263)). Set `0` to keep the requested backend |
 | `FLAGOS_DIST_REDIRECT_NCCL` | Runtime | `0` (off) | Serve plain NCCL requests through the FlagOS process group on an active FlagOS device. Explicit CUDA device requests keep native NCCL |
 | `FLAGOS_DIST_STAGED_GLOO` | Runtime | `1` (on) | Allow the host-staged gloo inner backend: the last fallback tier of the `"flagos"` backend when no vendor communicator is available. It needs no vendor library at all but copies every flagos operand device->host->device per collective. Set `0` to fail loudly instead of staging. One warning is emitted the first time a group is built on this tier |
@@ -148,6 +149,7 @@ None is needed on a stock CUDA box; each platform guide states which apply.
 | Variable | Scope | Default | Purpose |
 |----------|-------|---------|---------|
 | `FLAGOS_ALIAS_CUDA` | Runtime | `1` (on) | Alias the `cuda` device string to `flagos` for drop-in compatibility. Set `0` to opt out |
+| `FLAGOS_ALIAS_CUDA_FACTORIES` | Runtime | `0` (off) | Limit NVIDIA Native Host CUDA aliasing to factories and tensor transfers |
 | `FLAGOS_ALIAS_CUDA_TRANSFERS` | Runtime | `0` (off) | Redirect `Tensor.cuda()` and `Module.cuda()` to FlagOS on stacks with native CUDA allocation. Requires `FLAGOS_ALIAS_CUDA=1`. Explicit `to("cuda")`, CUDA factories, and `torch.cuda` APIs retain their native behavior. |
 | `FLAGOS_DISABLE_CUDA_SHIM` | Runtime | `0` (off) | Skip registering the `torch.cuda` compatibility shim for generic GPU operations |
 | `FLAGOS_METAX_CUDART_SHIM` | Runtime | `0` (off) | Preload the libcudart version-tag shim before `import torch`. Required for MetaX with generic PyTorch wheels |
@@ -157,6 +159,8 @@ None is needed on a stock CUDA box; each platform guide states which apply.
 | `FLAGOS_DCU_SDPA_FLASH` | Runtime | `1` (on) | Allow the DTK compatibility layer to use its CUTLASS flash adapter for CUDA SDPA when available. Set `0` to use DTK's math path. FlagOS tensor routes are set by `backends_hygon.conf` |
 | `FLAGOS_DISABLE_APEX_COMPAT` | Runtime | `0` (off) | Disable the optional Apex multi-tensor compatibility layer; see the Apex note below |
 | `FLAGOS_DISABLE_QWENIMAGE_ROPE` | Runtime | `0` (off) | Leave `diffusers`' Qwen-Image rotary-embedding table alone. `torch_fl` registers the `flagos` device there at import on GCU and on Ascend, which is what keeps the rotation off the complex exponential `diffusers` would otherwise fall back to; set `1` to measure that difference. This is a capability switch, not a route switch: it changes which rotation `diffusers` calls, not which backend serves any operator — see the Qwen-Image note below |
+| `FLAGOS_NVIDIA_NATIVE_RUNTIME` | Runtime | `0` (off) | Enable NVIDIA Native Host support for AMP, generators, Inductor and checkpoint staging |
+| `FLAGOS_NVIDIA_LAZY_INIT` | Runtime | `0` (off) | Defer NVIDIA Native Host activation and compiler setup until first accelerator use |
 | `FLAGOS_DIST_FORCE_NCCL` | Test | `0` (off) | In the manual MetaX distributed tests, skip FlagCX and use NCCL |
 | `FLAGOS_DCU_SKIP_LEGACY_SMOKE` | Test | `0` (off) | In `.github/scripts/set_env_hygon.sh`, skip the legacy-mode smoke path (`FLAGOS_DCU_VENDOR_CORE=1`) after the decoupled gates have run |
 
