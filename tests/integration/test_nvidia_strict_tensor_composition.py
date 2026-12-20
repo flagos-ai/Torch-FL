@@ -572,6 +572,39 @@ def test_explicit_philox_normal_replay():
     assert torch.equal(torch.randn_like(first, generator=gen).cpu(), first.cpu())
 
 
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+def test_implicit_philox_normal_replay():
+    from torch_fl import _env
+
+    if not _env.flag("FLAGOS_NVIDIA_NATIVE_RUNTIME"):
+        pytest.skip("requires the NVIDIA Native Host runtime")
+    for index in range(min(2, torch.flagos.device_count())):
+        device = torch.device("flagos", index)
+        with torch.flagos.device(device):
+            saved = torch.flagos.get_rng_state(index)
+            zero = torch.flagos.get_rng_state(0)
+            try:
+                gen = torch.ops.torch_fl_rng.make(index).manual_seed(37 + index)
+                torch.flagos.set_rng_state(gen.get_state())
+                for shape in ((3,), (257,), (1280, 1024)):
+                    expected = torch.randn(shape, generator=gen, device=device)
+                    state = torch.cuda.get_rng_state()
+                    actual = torch.randn(shape, device=device)
+                    assert torch.equal(actual.cpu(), expected.cpu())
+                    assert torch.equal(
+                        torch.flagos.get_rng_state(index), gen.get_state()
+                    )
+                    torch.cuda.set_rng_state(state, device=device)
+                    assert torch.equal(torch.randn_like(actual).cpu(), expected.cpu())
+                    assert torch.equal(torch.flagos.get_rng_state(), gen.get_state())
+                if index:
+                    assert torch.equal(torch.flagos.get_rng_state(0), zero)
+            finally:
+                torch.flagos.set_rng_state(saved, index)
+                if index:
+                    torch.flagos.set_rng_state(zero, 0)
+
+
 @pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
 @pytest.mark.parametrize(
     ("dtype", "expected_value"),

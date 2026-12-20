@@ -227,6 +227,15 @@ def _patch_cuda_rng_for_cpu_torch():
     # CPU torch detected - patch CUDA RNG functions
     import torch.cuda as cuda_module
 
+    if _platform.build_info().uses_nvidia_sdk and _env.flag(
+        "FLAGOS_NVIDIA_NATIVE_RUNTIME"
+    ):
+        # Dynamo snapshots the CUDA alias while tracing. Preserve the same
+        # per-device generator that subsequent eager draws will consume.
+        cuda_module.get_rng_state = torch_module.flagos.get_rng_state
+        cuda_module.set_rng_state = torch_module.flagos.set_rng_state
+        return
+
     # Stub implementations that won't be called (dynamo just needs them callable)
     def _stub_get_rng_state(device=None):
         # Return empty tensor as placeholder (dynamo won't execute this)

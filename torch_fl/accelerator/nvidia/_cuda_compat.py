@@ -160,14 +160,21 @@ def _get_cuda_generator(idx):
     ``torch.manual_seed(...)`` issued before first use is honoured.
 
     On a boxing wheel the real ATen generator is used (it is the object the CUDA
-    kernels and the C++ bridge share). On the default FlagGems-primary wheel
-    there is no ATen CUDA library to build one from, so the Python
-    ``_CudaPhiloxGenerator`` above stands in for it.
+    kernels and the C++ bridge share). The SDK Native Host runtime uses
+    the same Philox generator implementation as explicit CUDA aliases.
+    Other non-boxing builds use the Python ``_CudaPhiloxGenerator``.
     """
     gen = _cuda_generators.get(idx)
     if gen is None:
+        from torch_fl import _env
+
         if _boxing_built():
             gen = torch.Generator(device="cuda")
+            gen.manual_seed(torch.initial_seed())
+        elif _env.flag("FLAGOS_NVIDIA_NATIVE_RUNTIME") and hasattr(
+            torch.ops.torch_fl_rng, "make"
+        ):
+            gen = torch.ops.torch_fl_rng.make(idx)
             gen.manual_seed(torch.initial_seed())
         else:
             gen = _CudaPhiloxGenerator(torch.initial_seed())
@@ -855,10 +862,10 @@ def patch_torch_cuda_for_flagos(*, defer_probe=False):
             _manual_seed_all(seed)
 
         def _flagos_get_rng_state(device="flagos"):
-            return _get_cuda_generator(_device_index(device)).get_state()
+            return _get_cuda_generator(_flagos._device_index(device)).get_state()
 
-        def _flagos_set_rng_state(state, device="flagos"):
-            _get_cuda_generator(_device_index(device)).set_state(state)
+        def _flagos_set_rng_state(new_state, device="flagos"):
+            _get_cuda_generator(_flagos._device_index(device)).set_state(new_state)
 
         _flagos.manual_seed = _flagos_manual_seed
         _flagos.manual_seed_all = _flagos_manual_seed_all
