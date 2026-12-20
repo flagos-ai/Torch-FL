@@ -714,7 +714,7 @@ steps:
     command: >-
       PYTHONPATH="$RUNNER_TEMP/torch-fl-native-host-install${PYTHONPATH:+:$PYTHONPATH}"
       python -m pytest tests/integration/ops/test_nvidia_training_indexing.py
-      tests/integration/test_native_cosmos_index.py
+      tests/integration/test_native_index_ops.py
       tests/integration/test_native_dense_multiply.py
       tests/integration/test_native_expanded_scatter.py
       tests/integration/test_native_strided_copy.py
