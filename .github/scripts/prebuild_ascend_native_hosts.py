@@ -42,7 +42,7 @@ def main(root):
 
     module.get_device_properties = unavailable
     torch.npu = module
-    from torch_fl._cann_version import install_version_api
+    from torch_fl._cann_version import ascend_registrations, install_version_api
 
     install_version_api(module)
 
@@ -55,7 +55,8 @@ def main(root):
     spec.loader.exec_module(bootstrap)
     bootstrap.ensure_tle_importable()
 
-    import flag_gems
+    with ascend_registrations(torch):
+        import flag_gems
     from torch_fl.compat.flaggems import ops
     from torch_fl.compat.flaggems.runtime import prepare_launches
     from torch_fl.native_host.backend import WHEEL_PACKAGE

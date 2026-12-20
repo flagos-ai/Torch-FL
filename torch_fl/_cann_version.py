@@ -3,6 +3,7 @@
 
 """CANN version queries used by FlagGems during compilation and execution."""
 
+from contextlib import contextmanager
 from importlib.machinery import ModuleSpec
 import os
 from pathlib import Path
@@ -48,3 +49,23 @@ def install_version_api(npu):
     package.utils = npu.utils = utils
     sys.modules["torch_npu.npu"] = npu
     sys.modules["torch_npu.npu.utils"] = sys.modules["torch_npu.utils"] = utils
+
+
+@contextmanager
+def ascend_registrations(torch):
+    """Route FlagGems' NPU-only custom op to the current PrivateUse1 name."""
+    register = torch.library.custom_op
+
+    def custom_op(name, *args, **kwargs):
+        if (
+            name == "flag_gems::_dyn_quant_matmul_4bit_ascend"
+            and kwargs.get("device_types") == "npu"
+        ):
+            kwargs["device_types"] = torch._C._get_privateuse1_backend_name()
+        return register(name, *args, **kwargs)
+
+    torch.library.custom_op = custom_op
+    try:
+        yield
+    finally:
+        torch.library.custom_op = register

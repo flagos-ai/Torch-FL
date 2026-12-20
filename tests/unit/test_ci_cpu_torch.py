@@ -124,3 +124,28 @@ def test_cann_version_without_torch_npu(monkeypatch, tmp_path):
 
         assert get_cann_version() == "9.0.0"
         assert sys.modules["torch_npu.utils"].get_cann_version(module="CANN") == "9.0.0"
+
+
+@pytest.mark.parametrize("backend", ["privateuseone", "flagos"])
+def test_ascend_registration_scope(backend):
+    spec = importlib.util.spec_from_file_location(
+        "cann_version", ROOT / "torch_fl/_cann_version.py"
+    )
+    api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(api)
+
+    def register(name, **kwargs):
+        return kwargs["device_types"]
+
+    torch = SimpleNamespace(
+        library=SimpleNamespace(custom_op=register),
+        _C=SimpleNamespace(_get_privateuse1_backend_name=lambda: backend),
+    )
+    target = "flag_gems::_dyn_quant_matmul_4bit_ascend"
+    with pytest.raises(ImportError):
+        with api.ascend_registrations(torch):
+            assert torch.library.custom_op(target, device_types="npu") == backend
+            assert torch.library.custom_op(target, device_types="cpu") == "cpu"
+            assert torch.library.custom_op("other::op", device_types="npu") == "npu"
+            raise ImportError()
+    assert torch.library.custom_op is register

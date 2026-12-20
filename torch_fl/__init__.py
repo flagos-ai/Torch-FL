@@ -560,13 +560,17 @@ def _phase_ecosystem() -> None:
     # going through them (`cat` among them) then fail with `module 'flag_gems'
     # has no attribute 'vendor_name'` for the life of the process.
     triton.stand_down_foreign_drivers(cuda.is_active())
-    random.patch_philox(accelerator, flagos)
+    from contextlib import nullcontext
+    from ._cann_version import ascend_registrations
 
-    # Correct flag_gems' layer-norm backward for 3-D+ inputs; must precede the
-    # first op call, which is where the generated kernel resolves the callable.
-    ops.patch_layer_norm_backward(accelerator)
+    with ascend_registrations(torch) if accelerator == "ascend" else nullcontext():
+        random.patch_philox(accelerator, flagos)
 
-    runtime.prepare_dispatch(accelerator)
+        # Correct flag_gems' layer-norm backward for 3-D+ inputs; must precede the
+        # first op call, which is where the generated kernel resolves the callable.
+        ops.patch_layer_norm_backward(accelerator)
+
+        runtime.prepare_dispatch(accelerator)
     # Dispatch preparation can import op modules with their own copy of the
     # seed function the bridge replaced above.
     random.refresh_philox_bindings()
