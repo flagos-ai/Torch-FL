@@ -43,6 +43,9 @@ def install_version_api(npu):
         sys.modules["torch_npu"] = package
     if not getattr(package, "__torch_fl_shim__", False):
         raise RuntimeError("Another PrivateUse1 provider has already loaded torch_npu")
+    # FlagGems probes optional stream helpers with getattr during CPU prebuild.
+    if not hasattr(package, "_C"):
+        package._C = sys.modules["torch_npu._C"] = ModuleType("torch_npu._C")
     utils = ModuleType("torch_npu.npu.utils")
     utils.get_cann_version = get_cann_version
     package.npu = npu

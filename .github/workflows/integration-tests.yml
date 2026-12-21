@@ -574,6 +574,12 @@ jobs:
         if: needs.configuration.outputs.integration_test_dependencies != ''
         run: ${{ needs.configuration.outputs.integration_test_dependencies }}
 
+      - name: Verify installed Torch-FL and clean Torch environment
+        run: |
+          source .github/version-pins.env
+          python -I .github/scripts/ci_cpu_torch.py verify "$CPU_TORCH_VERSION_DEFAULT"
+          python -I -c 'import torch_fl; print("Verified installed Torch-FL", torch_fl.__file__)'
+
       - name: Prepare wheel-only test workspace
         run: |
           TEST_ROOT=$(mktemp -d "${RUNNER_TEMP:-/tmp}/torch-fl-${{ inputs.platform }}.XXXXXX")

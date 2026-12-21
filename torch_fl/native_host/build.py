@@ -858,7 +858,8 @@ def stage_python_hosts(
     source_root, source_dir, package, namespace, manifest, seed_functions=None
 ):
     """Emit the FlagGems host extensions and their Python provider inventory."""
-    import flag_gems
+    from contextlib import nullcontext
+
     import torch
     from setuptools import Extension
     from torch_fl import _build_config
@@ -866,6 +867,11 @@ def stage_python_hosts(
     from torch_fl.native_host.vendor_cohort import source_policy_for_build
 
     vendor = _build_config.ACCELERATOR
+    from torch_fl._cann_version import ascend_registrations
+
+    with ascend_registrations(torch) if vendor == "ascend" else nullcontext():
+        import flag_gems
+
     if vendor == "kunlunxin":
         from flag_gems.runtime.backend import SpecOpRegistrar
 

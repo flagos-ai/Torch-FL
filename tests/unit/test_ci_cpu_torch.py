@@ -52,6 +52,7 @@ def test_remove_only_image_torch(monkeypatch):
         "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann",
     )
     monkeypatch.setattr(sys, "prefix", "/flagos")
+    monkeypatch.setattr(ci, "purge_orphans", lambda site: None)
     monkeypatch.setattr(
         ci.sysconfig, "get_path", lambda key: "/flagos/lib/site-packages"
     )
@@ -95,6 +96,7 @@ def test_cpu_only(monkeypatch, version):
 def test_untracked_image_torch_rejected(monkeypatch):
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setattr(sys, "prefix", "/flagos")
+    monkeypatch.setattr(ci, "purge_orphans", lambda site: None)
     monkeypatch.setattr(
         ci.sysconfig, "get_path", lambda key: "/flagos/lib/site-packages"
     )
@@ -121,6 +123,11 @@ def test_cann_version_without_torch_npu(monkeypatch, tmp_path):
         sys.modules.pop("torch_npu", None)
         api.install_version_api(SimpleNamespace())
         from torch_npu.npu.utils import get_cann_version
+
+        assert (
+            getattr(sys.modules["torch_npu"]._C, "_npu_getCurrentRawStreamNoWait", None)
+            is None
+        )
 
         assert get_cann_version() == "9.0.0"
         assert sys.modules["torch_npu.utils"].get_cann_version(module="CANN") == "9.0.0"
@@ -149,3 +156,27 @@ def test_ascend_registration_scope(backend):
             assert torch.library.custom_op("other::op", device_types="npu") == "npu"
             raise ImportError()
     assert torch.library.custom_op is register
+
+
+def test_purge_only_torch_orphans(tmp_path):
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    (sdk / "lib.so").touch()
+    (tmp_path / "torch_npu").symlink_to(sdk, target_is_directory=True)
+    (tmp_path / "torch").mkdir()
+    (tmp_path / "torch/lib.so").touch()
+    (tmp_path / "torch_xray_import_hook.py").touch()
+    ci.purge_orphans(tmp_path)
+    assert list(tmp_path.iterdir()) == [sdk]
+    assert (sdk / "lib.so").exists()
+
+
+def test_reintroduced_untracked_plugin(monkeypatch):
+    monkeypatch.setattr(ci, "installed", set)
+    monkeypatch.setattr(
+        ci.PathFinder,
+        "find_spec",
+        lambda name: object() if name == "torch_xmlir" else None,
+    )
+    with pytest.raises(RuntimeError, match="torch-xmlir"):
+        ci.verify("2.10.0")

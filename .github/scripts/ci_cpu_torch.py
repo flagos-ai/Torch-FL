@@ -3,10 +3,12 @@
 
 """Keep accelerator SDKs but remove the image's PyTorch stack from CI."""
 
+import importlib
 import importlib.metadata
 from importlib.machinery import PathFinder
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -31,6 +33,29 @@ def installed():
     }
 
 
+def remnants(names):
+    importlib.invalidate_caches()
+    return sorted(
+        (installed() & names)
+        | {
+            name
+            for name in names
+            if PathFinder.find_spec(name.replace("-", "_")) is not None
+        }
+    )
+
+
+def purge_orphans(site):
+    # pip leaves files outside RECORD behind, including namespace directories.
+    for name in IMAGE_PACKAGES:
+        module = name.replace("-", "_")
+        for path in (site / module, site / (module + ".py")):
+            if path.is_symlink() or path.is_file():
+                path.unlink()
+            elif path.is_dir():
+                shutil.rmtree(path)
+
+
 def remove():
     if (
         sys.prefix != "/flagos"
@@ -47,24 +72,22 @@ def remove():
             [sys.executable, "-I", "-m", "pip", "uninstall", "-y", *sorted(packages)],
             check=True,
         )
-    if installed() & IMAGE_PACKAGES or any(
-        PathFinder.find_spec(name) is not None
-        for name in (
-            "torch",
-            "torch_xray_import_hook",
-            *(pkg.replace("-", "_") for pkg in EXTENSIONS),
-        )
-    ):
-        raise RuntimeError("Image Torch packages remain after uninstall")
+    purge_orphans(site)
+    if remaining := remnants(IMAGE_PACKAGES):
+        raise RuntimeError(f"Image Torch packages remain after uninstall: {remaining}")
+    print("Verified image Torch packages removed")
 
 
 def verify(version):
-    if installed() & EXTENSIONS:
-        raise RuntimeError("Vendor PyTorch extension in the job environment")
+    if remaining := remnants(EXTENSIONS):
+        raise RuntimeError(
+            f"Vendor PyTorch extension in the job environment: {remaining}"
+        )
     import torch
 
+    expected = version if sys.platform == "darwin" else version + "+cpu"
     if (
-        torch.__version__ != version + "+cpu"
+        torch.__version__ != expected
         or torch.version.cuda is not None
         or torch.version.hip is not None
         or not Path(torch.__file__).resolve().is_relative_to(sys.prefix)
