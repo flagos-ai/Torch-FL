@@ -45,7 +45,12 @@ def _activate():
     global _hosts
     if not _prepared:
         return
-    from torch_fl import _build_config
+    from torch_fl import _build_config, flagos
+
+    # A device-masked worker can still import Torch-FL for seeding. Its
+    # runtime has no device properties for the compiled host closures.
+    if flagos.device_count() == 0:
+        return
     from .backend import get_backend
     from .load import Hosts
 

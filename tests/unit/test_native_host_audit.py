@@ -17,8 +17,9 @@ SPEC.loader.exec_module(loader)
 
 
 @pytest.mark.parametrize("prepare_hook", [False, True])
+@pytest.mark.parametrize("device_count", [0, 1])
 def test_native_startup_prepares_platform_and_launcher_before_device_init(
-    tmp_path, monkeypatch, prepare_hook
+    tmp_path, monkeypatch, prepare_hook, device_count
 ):
     path = PATH.with_name("__init__.py")
     spec = importlib.util.spec_from_file_location("native_startup_fixture", path)
@@ -66,7 +67,9 @@ def test_native_startup_prepares_platform_and_launcher_before_device_init(
     torch_fl._build_config = SimpleNamespace(
         ACCELERATOR="ascend", NATIVE_HOSTS=True, KERNELS=("flaggems",)
     )
-    torch_fl.flagos = SimpleNamespace(init=initialize)
+    torch_fl.flagos = SimpleNamespace(
+        init=initialize, device_count=lambda: device_count
+    )
     for name, value in (
         (backend.__name__, backend),
         (load.__name__, load),
@@ -76,6 +79,9 @@ def test_native_startup_prepares_platform_and_launcher_before_device_init(
         monkeypatch.setitem(sys.modules, name, value)
     module._bootstrap_launcher()
     module._activate()
+    if device_count == 0:
+        assert calls == (["compat", "launcher"] if prepare_hook else ["launcher"])
+        return
     expected = ["launcher", "hosts", "activate", "vendor"]
     assert calls == (
         ["compat", "launcher", "device", *expected[1:]] if prepare_hook else expected
