@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bit-exact NVIDIA Native Host tensor multiplication regressions."""
+"""Bit-exact NVIDIA Native Host binary operation regressions."""
 
 import math
 
@@ -211,6 +211,51 @@ def test_strided_and_broadcast_multiply_matches_cpu_bits(dtype, layout):
     expected = host_left * host_right
     actual = _strict_multiply(device_left, device_right)
     _assert_bits(actual, expected)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("op", [torch.add, torch.sub])
+@pytest.mark.parametrize("n", [0, 1, 16, 77, 1025])
+def test_binary_offsets_preserve_bits_and_layout(dtype, op, n):
+    lhs = _host_values((n, 16), dtype, "left")
+    rhs = _host_values((n, 1), dtype, "right")
+    a = lhs.to(DEVICE)
+    b = rhs.to(DEVICE)
+    expected = [
+        op(lhs, rhs),
+        op(rhs, lhs),
+        op(lhs.t(), -0.125),
+        op(lhs, 7),
+        0.5 - lhs,
+        op(lhs, lhs),
+    ]
+    before = torch_fl.native_host.enqueue_origins()
+    actual = [op(a, b), op(b, a), op(a.t(), -0.125), op(a, 7), 0.5 - a, op(a, a)]
+    assert torch_fl.native_host.enqueue_origins() == before
+    for out, ref in zip(actual, expected, strict=True):
+        _assert_bits(out, ref)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("op", [torch.add, torch.sub])
+def test_binary_alpha_and_type_promotion(dtype, op):
+    lhs = torch.arange(128, dtype=dtype).view(8, 16)
+    rhs = torch.arange(16, dtype=torch.float32)
+    ref = op(lhs, rhs, alpha=-2)
+    _assert_bits(op(lhs.to(DEVICE), rhs.to(DEVICE), alpha=-2), ref)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("op", [torch.add, torch.sub, torch.mul])
+def test_binary_singleton_transpose_uses_contiguous_output_strides(dtype, op):
+    lhs = _host_values((77, 1), dtype, "left")
+    rhs = _host_values((77, 1), dtype, "right")
+    left = lhs.to(DEVICE).t()
+    right = rhs.to(DEVICE).t()
+    assert left.is_contiguous() and left.stride() == (1, 1)
+    ref = op(lhs.t(), rhs.t())
+    assert ref.stride() == (77, 1)
+    _assert_bits(op(left, right), ref)
 
 
 @pytest.mark.parametrize("op", [torch.add, torch.mul, torch.div])

@@ -207,6 +207,17 @@ def test_positions_and_reductions(native_only, dtype):
                 check(a.sum(dims, keepdim=True), host.sum(dims, keepdim=True))
 
 
+@pytest.mark.parametrize("length", [1, 15, 16, 257, 32768, 262144])
+def test_full_float_mean_uses_native_reduction(native_only, length):
+    # The sum of consecutive small integers in each period is zero.
+    data = torch.arange(-3, 4, dtype=torch.float32).repeat(length) + 2.0
+    x = data.to("flagos:0")
+    before = enqueue_origins()
+    out = x.mean()
+    assert enqueue_origins() == before
+    check(out, torch.tensor(2.0))
+
+
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_bf16_l2_norm(native_only, deterministic):
     previous = torch.are_deterministic_algorithms_enabled()

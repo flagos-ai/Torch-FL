@@ -10,12 +10,12 @@ namespace c10 { class Scalar; }
 
 namespace flagos::nvidia {
 
-enum class PointwiseOp { PowScalar, Reciprocal, Rsqrt, Silu, Sqrt, Scale, Log };
+enum class PointwiseOp { PowScalar, Reciprocal, Rsqrt, Silu, Sqrt, Scale, Log, Offset, ReverseSubtract };
 
 at::Tensor TryPointwise(PointwiseOp op, const at::Tensor& input,
                        float scalar = 0);
 at::Tensor TryDivide(const at::Tensor& left, const at::Tensor& right);
-enum class BinaryOp { Add, Multiply, Divide };
+enum class BinaryOp { Add, Multiply, Divide, Subtract };
 bool HighRankBFloat16(const at::Tensor& left, const at::Tensor& right);
 at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& right);
 at::Tensor TryWhere(const at::Tensor& condition, const at::Tensor& self, const at::Tensor& other);

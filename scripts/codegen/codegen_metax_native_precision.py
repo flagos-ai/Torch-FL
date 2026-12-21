@@ -25,6 +25,8 @@ NVIDIA_POINTWISE = {
     "Silu": "__fdiv_rn(value, 1.0f + expf(-value))",
     "Sqrt": "sqrtf(value)",
     "Scale": "__fmul_rn(value, scalar)",
+    "Offset": "__fadd_rn(value, scalar)",
+    "ReverseSubtract": "__fsub_rn(scalar, value)",
     "Log": "logf(value)",
 }
 
@@ -120,6 +122,7 @@ template <BinaryOp Op, typename T>
 __device__ __forceinline__ T BinaryValue(T left, T right) {
   const float a = float(left), b = float(right);
   if constexpr (Op == BinaryOp::Add) return T(__fadd_rn(a, b));
+  if constexpr (Op == BinaryOp::Subtract) return T(__fsub_rn(a, b));
   if constexpr (Op == BinaryOp::Divide) return T(__fdiv_rn(a, b));
   return T(__fmul_rn(a, b));
 }
@@ -529,6 +532,11 @@ cudaError_t LaunchPointwise(PointwiseOp op, bool bf16, const void* input, void* 
     Launch<PointwiseOp::Sqrt, __nv_bfloat16>(blocks, threads, stream, input, output, size, scalar);
   } else if (bf16 && op == PointwiseOp::Scale) {
     Launch<PointwiseOp::Scale, __nv_bfloat16>(blocks, threads, stream, input, output, size, scalar);
+  } else if (bf16 && op == PointwiseOp::Offset) {
+    Launch<PointwiseOp::Offset, __nv_bfloat16>(blocks, threads, stream, input, output, size, scalar);
+  } else if (bf16 && op == PointwiseOp::ReverseSubtract) {
+    Launch<PointwiseOp::ReverseSubtract, __nv_bfloat16>(
+        blocks, threads, stream, input, output, size, scalar);
   } else if (bf16) {
     constexpr int lanes = static_cast<int>(kMultiplyVectorBytes / sizeof(__nv_bfloat16));
     static_assert(sizeof(MultiplyPack<__nv_bfloat16, lanes>) == kMultiplyVectorBytes,
@@ -618,12 +626,21 @@ cudaError_t LaunchBinary(BinaryOp op, const void* left, const void* right, void*
                           int64_t count, bool bf16, PointwiseLayout layout, cudaStream_t stream) {
   constexpr int threads = 256;
   const int blocks = static_cast<int>(std::min<int64_t>(65535, (count - 1) / threads + 1));
-  if (!bf16) {
+  if (!bf16 && op == BinaryOp::Add) {
+    BinaryOnStream<BinaryOp::Add, float>(
+        blocks, threads, stream, left, right, output, count, layout);
+  } else if (!bf16 && op == BinaryOp::Subtract) {
+    BinaryOnStream<BinaryOp::Subtract, float>(
+        blocks, threads, stream, left, right, output, count, layout);
+  } else if (!bf16) {
     if (op != BinaryOp::Multiply) return cudaErrorInvalidValue;
     BinaryOnStream<BinaryOp::Multiply, float>(
         blocks, threads, stream, left, right, output, count, layout);
   } else if (op == BinaryOp::Add) {
     BinaryOnStream<BinaryOp::Add, __nv_bfloat16>(
+        blocks, threads, stream, left, right, output, count, layout);
+  } else if (op == BinaryOp::Subtract) {
+    BinaryOnStream<BinaryOp::Subtract, __nv_bfloat16>(
         blocks, threads, stream, left, right, output, count, layout);
   } else if (op == BinaryOp::Divide) {
     BinaryOnStream<BinaryOp::Divide, __nv_bfloat16>(

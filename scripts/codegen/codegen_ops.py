@@ -1549,7 +1549,7 @@ def gen_flaggems_python_kernel(
         elif op == "add.Tensor":
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
-                "  if (::flagos::nvidia::HighRankBFloat16(self, other) &&\n"
+                "  if ((!PreferHostPrograms() || ::flagos::nvidia::HighRankBFloat16(self, other)) &&\n"
                 "      !alpha.isBoolean() && !alpha.isComplex() && alpha.equal(1)) {\n"
                 "    if (auto result = ::flagos::nvidia::TryBinary(\n"
                 "            ::flagos::nvidia::BinaryOp::Add, self, other); result.defined())\n"
@@ -1747,10 +1747,29 @@ def gen_flaggems_python_kernel(
                 "  at::native::resize_output(out, shape);\n"
                 "#endif\n"
             )
+        elif op == "rsub.Scalar":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms() && (self.scalar_type() == at::kFloat || self.scalar_type() == at::kBFloat16) &&\n"
+                "      !self.is_nested() && !self._is_zerotensor() && (other.isIntegral(false) || other.isFloatingPoint()) &&\n"
+                "      !alpha.isBoolean() && !alpha.isComplex() && alpha.equal(1)) {\n"
+                "    if (auto result = ::flagos::nvidia::TryPointwise(\n"
+                "            ::flagos::nvidia::PointwiseOp::ReverseSubtract, self, other.toFloat()); result.defined())\n"
+                "      return result;\n"
+                "  }\n"
+                "#endif\n"
+            )
         elif op == "sub.Tensor":
             # Pass the CPU scalar value to the published scalar variants
             # while preserving alpha and operand order.
             prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms() && !alpha.isBoolean() && !alpha.isComplex() && alpha.equal(1)) {\n"
+                "    if (auto result = ::flagos::nvidia::TryBinary(\n"
+                "            ::flagos::nvidia::BinaryOp::Subtract, self, other); result.defined())\n"
+                "      return result;\n"
+                "  }\n"
+                "#endif\n"
                 "#if defined(USE_DCU)\n"
                 "  at::native::sub_check(self, other);\n"
                 "  at::native::alpha_check(at::result_type(self, other), alpha);\n"

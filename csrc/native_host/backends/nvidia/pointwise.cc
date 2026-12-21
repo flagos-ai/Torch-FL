@@ -56,7 +56,8 @@ at::Tensor TryPointwise(PointwiseOp op, const at::Tensor& input, float scalar) {
   const auto dtype = input.scalar_type();
   const bool bf16 = dtype == at::kBFloat16;
   const bool sdk_dtype = dtype == at::kFloat ||
-      (bf16 && (op == PointwiseOp::Silu || op == PointwiseOp::Sqrt || op == PointwiseOp::Scale));
+      (bf16 && (op == PointwiseOp::Silu || op == PointwiseOp::Sqrt || op == PointwiseOp::Scale ||
+                op == PointwiseOp::Offset || op == PointwiseOp::ReverseSubtract));
   if (!input.device().is_privateuseone() || input.layout() != at::kStrided ||
       input.is_neg() || input.has_names() || !input.is_non_overlapping_and_dense() ||
       !sdk_dtype) {
@@ -158,7 +159,7 @@ at::Tensor FloatProduct(const at::Tensor& input, const at::Tensor& mask, float s
 at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& right) {
   // Python literals arrive as wrapped CPU numbers. Pass the
   // value directly to the device kernel, without specializing on its value.
-  if (op == BinaryOp::Multiply && (left.is_cpu() || right.is_cpu())) {
+  if (op != BinaryOp::Divide && (left.is_cpu() || right.is_cpu())) {
     const auto& scalar = left.is_cpu() ? left : right;
     const auto& input = left.is_cpu() ? right : left;
     if (scalar.dim() != 0 || !scalar.unsafeGetTensorImpl()->is_wrapped_number() ||
@@ -168,11 +169,16 @@ at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& righ
     if ((dtype == at::kFloat || dtype == at::kBFloat16) && (integer || scalar.is_floating_point())) {
       const float value = integer ? static_cast<float>(scalar.item<int64_t>()) :
                                     static_cast<float>(scalar.item<double>());
+      if (op == BinaryOp::Add)
+        return TryPointwise(PointwiseOp::Offset, input, value);
+      if (op == BinaryOp::Subtract)
+        return left.is_cpu() ? TryPointwise(PointwiseOp::ReverseSubtract, input, value) :
+                               TryPointwise(PointwiseOp::Offset, input, -value);
       if (dtype == at::kFloat && !input.is_non_overlapping_and_dense())
         return FloatProduct(input, {}, value);
       return TryPointwise(PointwiseOp::Scale, input, value);
     }
-    if (!integer || (dtype != at::kInt && dtype != at::kLong) ||
+    if (op != BinaryOp::Multiply || !integer || (dtype != at::kInt && dtype != at::kLong) ||
         input.layout() != at::kStrided || input.is_neg() || input.has_names() ||
         !input.is_non_overlapping_and_dense()) return {};
     const c10::DeviceGuard guard(input.device());
@@ -192,13 +198,14 @@ at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& righ
       return FloatProduct(right, left, 0, true);
   }
   const bool high_rank_bf16 = HighRankBFloat16(left, right);
-  if (op != BinaryOp::Multiply && !high_rank_bf16) return {};
+  if (op == BinaryOp::Divide && !high_rank_bf16) return {};
   const auto device = left.device();
   if ((dtype != at::kFloat && dtype != at::kBFloat16) ||
       right.scalar_type() != dtype || !device.is_privateuseone() ||
       right.device() != device || left.layout() != at::kStrided ||
       right.layout() != at::kStrided || left.is_neg() || right.is_neg() ||
-      left.has_names() || right.has_names()) {
+      left.has_names() || right.has_names() || left.is_nested() || right.is_nested() ||
+      left._is_zerotensor() || right._is_zerotensor()) {
     return {};
   }
   const c10::OptionalDeviceGuard guard(device);
@@ -208,7 +215,10 @@ at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& righ
   const void* b = right.const_data_ptr();
   if (!high_rank_bf16 && left.sizes().equals(right.sizes()) &&
       left.strides().equals(right.strides()) && left.is_non_overlapping_and_dense()) {
-    output = at::empty_strided(left.sizes(), left.strides(), left.options());
+    // TensorIterator gives contiguous outputs canonical strides even if
+    // both inputs have the same noncanonical singleton stride.
+    output = left.is_contiguous() ? at::empty(left.sizes(), left.options()) :
+                                    at::empty_strided(left.sizes(), left.strides(), left.options());
   } else {
     auto iterator = at::TensorIterator::binary_op(output, left, right);
     if (!iterator.is_contiguous()) {
