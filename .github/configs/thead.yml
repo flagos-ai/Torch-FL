@@ -67,7 +67,10 @@ integration_environment:
 # not SysV IPC, so --ipc=host is not needed. GitHub Actions container.options
 # passes these verbatim to docker create, so the list must be static (no shell
 # $(ls ...) expansion).
+# Hide the image's stale FlagTree distribution from compiler subprocesses.
+# The pinned wheel and Triton helpers live in the job's isolated venv.
 container_options: >-
+  --tmpfs /opt/flagtree:ro,size=1m
   --shm-size=4g
   --device=/dev/alixpu
   --device=/dev/alixpu_ctl
