@@ -2190,7 +2190,7 @@ def gen_flaggems_python_kernel(
         layout_names.update(self="source", index="positions")
     if op == "index_select":
         layout_prelude += (
-            "#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            "#if (defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_METAX)) && defined(FLAGOS_NATIVE_HOSTS)\n"
             "  dim = at::maybe_wrap_dim(dim, self.dim());\n"
             '  TORCH_CHECK_INDEX(index.dim() <= 1, "index_select(): index must be a vector");\n'
             "  TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,\n"
@@ -2211,7 +2211,12 @@ def gen_flaggems_python_kernel(
             "    shape[dim] = index.numel();\n"
             "    return at::empty(shape, self.options());\n"
             "  }\n"
+            "#if defined(FLAGOS_ACCEL_METAX)\n"
+            "  // The published two-dimensional row kernel assumes dense input.\n"
+            "  const auto source = self.dim() == 2 && dim == 0 ? self.contiguous() : self;\n"
+            "#else\n"
             "  const auto& source = self;\n"
+            "#endif\n"
             "#else\n"
             "  const auto& source = self;\n"
             "  const auto& positions = index;\n"
@@ -3320,6 +3325,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("zeros", "factory", {"size"}),
         ("zeros_like", "like_factory", {"self"}),
         ("index_copy_", "inplace", set()),
+        ("index_select", "functional_pure", set()),
         ("nll_loss_backward", "functional_pure", set()),
         ("_log_softmax_backward_data", "functional_pure", {"input_dtype"}),
         ("slice_backward", "functional_pure", set()),
@@ -3388,6 +3394,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "zeros": "zeros",
                 "zeros_like": "zeros_like",
                 "index_copy_": "index_copy_",
+                "index_select": "index_select",
                 "nll_loss_backward": "nll_loss_backward",
                 "_log_softmax_backward_data": "log_softmax_backward",
                 "slice_backward": "slice_backward",

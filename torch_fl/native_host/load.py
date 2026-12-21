@@ -438,7 +438,7 @@ class Hosts:
                 self.package + "." + module_name(name)
             )
         for name, (module, function) in self.manifest["ops"].items():
-            if name not in self.original_ops:
+            if name not in self.original_ops or module == "flag_gems.ops.index_add":
                 self.original_ops[name] = getattr(self.originals[module], function)
         for module in self.modules.values():
             module._bind(self.resolve)
@@ -541,6 +541,9 @@ class Hosts:
                 eager_config=eager_configs.get(key, _PUBLISHED_EAGER_CONFIGS.get(key)),
                 power_of_two_heuristics=_POWER_OF_TWO_HEURISTICS.get(key, ()),
             )
+        elif type(value).__name__ == "_lru_cache_wrapper":
+            module = self.modules.get(value.__module__)
+            found = getattr(module, value.__name__, value)
         elif isinstance(value, types.FunctionType):
             identity = function_identity(value)
             if identity in self.closures:

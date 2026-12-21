@@ -224,9 +224,15 @@ def _install_musa_flaggems_compat(flagos) -> None:
         torch_musa.get_device_properties = flagos.get_device_properties
         torch_musa.get_device_name = musa.get_device_name
         torch_musa.get_device_capability = musa.get_device_capability
-        torch_musa._MUSAC = types.SimpleNamespace(
-            _musa_getCurrentRawStream=flagos._C._get_musa_current_raw_stream
+        # FlagGems 5.5 imports the stream getter from the submodule directly.
+        # Keep that import on the same shim as attribute access.
+        musac = types.ModuleType("torch_musa._MUSAC")
+        musac.__spec__ = importlib.machinery.ModuleSpec(
+            musac.__name__, loader=None, origin="torch_fl_shim"
         )
+        musac._musa_getCurrentRawStream = flagos._C._get_musa_current_raw_stream
+        torch_musa._MUSAC = musac
+        sys.modules[musac.__name__] = musac
         torch_musa.musa = musa
         torch_musa.__path__ = list(search_locations or ())
         torch_musa.__spec__ = importlib.machinery.ModuleSpec(
