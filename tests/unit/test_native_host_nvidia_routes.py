@@ -24,7 +24,7 @@ def test_native_host_routes_keep_ordinary_and_optional_precision_configs():
     generator = load_codegen("gen_vendor_confs")
     base = registration.conf_routes("nvidia")
     native = generator.native_host_routes("nvidia", base)
-    existing_flaggems = {"argmin", "max.dim", "min.dim", "view_as_complex"}
+    existing_flaggems = {"argmin", "max.dim", "min.dim"}
     for op in generator.NVIDIA_NATIVE_HOST_SDK_OPS:
         assert native[op] == "nvidia"
         assert base[op] == ("flaggems" if op in existing_flaggems else "none")
@@ -99,6 +99,7 @@ def test_native_host_claims_do_not_duplicate_an_existing_nvidia_wrapper():
         "special_scaled_modified_bessel_k1",
         "special_scaled_modified_bessel_k1.out",
         "topk",
+        "view_as_complex",
     }
     for name in ("register_flaggems_nvidia.inc", "register_native_vendor_nvidia.inc"):
         existing = (generated / name).read_text()

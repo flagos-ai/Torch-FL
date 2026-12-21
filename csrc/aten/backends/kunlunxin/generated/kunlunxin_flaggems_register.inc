@@ -20,18 +20,16 @@
 //
 // Do not hand-edit. Regenerate after changing that set:
 //   python3 scripts/codegen/codegen_kunlunxin_flaggems.py
-// Total: 251 ops registered here, 39 further FlagGems ops already claimed by kunlunxin_register.inc.
+// Total: 246 ops registered here, 39 further FlagGems ops already claimed by kunlunxin_register.inc.
 
   m.impl("_linalg_eigvals", WrapperPrivLinalgEigvals);
   m.impl("_prelu_kernel", WrapperPrivPreluKernel);
-  m.impl("_unsafe_view", WrapperPrivUnsafeView);
   m.impl("abs", WrapperAbs);
   m.impl("abs_", WrapperAbsInplace);
   m.impl("addcdiv", WrapperAddcdiv);
   m.impl("addcdiv_", WrapperAddcdivInplace);
   m.impl("addcmul", WrapperAddcmul);
   m.impl("addcmul_", WrapperAddcmulInplace);
-  m.impl("alias", WrapperAlias);
   m.impl("all", WrapperAll);
   m.impl("all.dim", WrapperAllDim);
   m.impl("all.dims", WrapperAllDims);
@@ -147,8 +145,6 @@
   m.impl("lerp.Tensor", WrapperLerpTensor);
   m.impl("lerp_.Scalar", WrapperLerpInplaceScalar);
   m.impl("lerp_.Tensor", WrapperLerpInplaceTensor);
-  m.impl("lift", WrapperLift);
-  m.impl("lift.out", WrapperLiftOut);
   m.impl("linalg_ldl_factor_ex", WrapperLinalgLdlFactorEx);
   m.impl("linalg_vector_norm", WrapperLinalgVectorNorm);
   m.impl("linspace", WrapperLinspace);
@@ -259,7 +255,6 @@
   m.impl("threshold_", WrapperThresholdInplace);
   m.impl("threshold_backward", WrapperThresholdBackward);
   m.impl("trace", WrapperTrace);
-  m.impl("transpose.int", WrapperTransposeInt);
   m.impl("tril", WrapperTril);
   m.impl("tril.out", WrapperTrilOut);
   m.impl("tril_", WrapperTrilInplace);

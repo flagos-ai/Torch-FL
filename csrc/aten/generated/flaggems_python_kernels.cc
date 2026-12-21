@@ -507,16 +507,6 @@ static TypedSourceSlot PrivUnique2FnSource("aten::_unique2", "flag_gems._unique2
   return {result[0], result[1], result[2]};
 }
 
-static TypedSourceSlot PrivUnsafeViewFnSource("aten::_unsafe_view", "flag_gems._unsafe_view", "873830181b5714c67e350022f6af9c25ee23b38520076ef324e0058c891e2356", "{\"abi\": \"873830181b5714c67e350022f6af9c25ee23b38520076ef324e0058c891e2356\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}], \"host\": \"flag_gems._unsafe_view\", \"op\": \"aten::_unsafe_view\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
-at::Tensor PrivUnsafeViewKernelPython(const at::Tensor & self, at::IntArrayRef size) {
-#if defined(USE_DCU)
-  return at::native::flagos::unsafe_view(self, size);
-#endif
-  auto result = PrivUnsafeViewFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems._unsafe_view", {self, size}); }, static_cast<const at::Tensor&>(self), static_cast<const at::IntArrayRef&>(size));
-  UnboxToFlagos(result);
-  return result;
-}
-
 static TypedSourceSlot PrivUpsampleBicubic2dAaBackwardFnSource("aten::_upsample_bicubic2d_aa_backward", "flag_gems._upsample_bicubic2d_aa_backward", "f4be2c2a5af1afcb7fa71223307ba03c37ac585739a0b1755e10af8e3ffaa67d", "{\"abi\": \"f4be2c2a5af1afcb7fa71223307ba03c37ac585739a0b1755e10af8e3ffaa67d\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": null, \"type\": \"::std::optional<double>\"}, {\"keyword\": null, \"type\": \"::std::optional<double>\"}], \"host\": \"flag_gems._upsample_bicubic2d_aa_backward\", \"op\": \"aten::_upsample_bicubic2d_aa_backward\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor PrivUpsampleBicubic2dAaBackwardKernelPython(const at::Tensor & grad_output, at::IntArrayRef output_size, at::IntArrayRef input_size, bool align_corners, ::std::optional<double> scales_h, ::std::optional<double> scales_w) {
   auto result = PrivUpsampleBicubic2dAaBackwardFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems._upsample_bicubic2d_aa_backward", {grad_output, output_size, input_size, align_corners, scales_h, scales_w}); }, static_cast<const at::Tensor&>(grad_output), static_cast<const at::IntArrayRef&>(output_size), static_cast<const at::IntArrayRef&>(input_size), static_cast<const bool&>(align_corners), static_cast<const ::std::optional<double>&>(scales_h), static_cast<const ::std::optional<double>&>(scales_w));
@@ -661,7 +651,7 @@ at::Tensor AdaptiveMaxPool3dBackwardKernelPython(const at::Tensor & grad_output,
 
 static TypedSourceSlot AddTensorFnSource("aten::add.Tensor", "flag_gems.add", "fb0edf418eebcfa98e41dff7d746ec8e1dc6d2742c252afbcb38a995ca5f3a72", "{\"abi\": \"fb0edf418eebcfa98e41dff7d746ec8e1dc6d2742c252afbcb38a995ca5f3a72\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"alpha\", \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.add\", \"op\": \"aten::add.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AddTensorKernelPython(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha) {
-#if defined(USE_DCU)
+#if defined(USE_DCU) || defined(USE_MACA)
   if (!alpha.isIntegral(false))
     at::native::alpha_check(at::result_type(self, other), alpha);
 #endif
@@ -851,13 +841,6 @@ at::Tensor & AddrInplaceKernelPython(at::Tensor & self, const at::Tensor & vec1,
 static TypedSourceSlot AffineGridGeneratorFnSource("aten::affine_grid_generator", "flag_gems.affine_grid_generator", "cc072571415b0d8c80b8e076d4fa2345851cfdf49f993b10d8c2da66ddee2f9e", "{\"abi\": \"cc072571415b0d8c80b8e076d4fa2345851cfdf49f993b10d8c2da66ddee2f9e\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.affine_grid_generator\", \"op\": \"aten::affine_grid_generator\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AffineGridGeneratorKernelPython(const at::Tensor & theta, at::IntArrayRef size, bool align_corners) {
   auto result = AffineGridGeneratorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.affine_grid_generator", {theta, size, align_corners}); }, static_cast<const at::Tensor&>(theta), static_cast<const at::IntArrayRef&>(size), static_cast<const bool&>(align_corners));
-  UnboxToFlagos(result);
-  return result;
-}
-
-static TypedSourceSlot AliasFnSource("aten::alias", "flag_gems.alias", "58fa63fbc838c8c81a98722faa88edc47d704b7a0e034baa2d5a989904d2f264", "{\"abi\": \"58fa63fbc838c8c81a98722faa88edc47d704b7a0e034baa2d5a989904d2f264\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.alias\", \"op\": \"aten::alias\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
-at::Tensor AliasKernelPython(const at::Tensor & self) {
-  auto result = AliasFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.alias", {self}); }, static_cast<const at::Tensor&>(self));
   UnboxToFlagos(result);
   return result;
 }
@@ -2894,20 +2877,6 @@ at::Tensor & LgammaInplaceKernelPython(at::Tensor & self) {
   return self;
 }
 
-static TypedSourceSlot LiftFnSource("aten::lift", "flag_gems.lift", "a8263c076dc26894a49e185f1d0a02fe87106ffbfc7f2f717e3b95ca0199e1a1", "{\"abi\": \"a8263c076dc26894a49e185f1d0a02fe87106ffbfc7f2f717e3b95ca0199e1a1\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.lift\", \"op\": \"aten::lift\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
-at::Tensor LiftKernelPython(const at::Tensor & self) {
-  auto result = LiftFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.lift", {self}); }, static_cast<const at::Tensor&>(self));
-  UnboxToFlagos(result);
-  return result;
-}
-
-static TypedSourceSlot LiftOutFnSource("aten::lift.out", "flag_gems.lift_out", "86a67ba87b0b27a7cdca251b776116c527c8ce3b548259071653f6de4c1cd073", "{\"abi\": \"86a67ba87b0b27a7cdca251b776116c527c8ce3b548259071653f6de4c1cd073\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.lift_out\", \"op\": \"aten::lift.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
-at::Tensor & LiftOutKernelPython(const at::Tensor & self, at::Tensor & out) {
-  auto result = LiftOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.lift_out", {self}); }, static_cast<const at::Tensor&>(self));
-  out.copy_(result);
-  return out;
-}
-
 static TypedSourceSlot LinalgCrossFnSource("aten::linalg_cross", "flag_gems.linalg_cross", "0b46cb981befae5948fb21090a5359c548a12faafa414bb0b32b3e8847424230", "{\"abi\": \"0b46cb981befae5948fb21090a5359c548a12faafa414bb0b32b3e8847424230\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"dim\", \"type\": \"int64_t\"}], \"host\": \"flag_gems.linalg_cross\", \"op\": \"aten::linalg_cross\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor LinalgCrossKernelPython(const at::Tensor & self, const at::Tensor & other, int64_t dim) {
   auto result = LinalgCrossFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.linalg_cross", {self, other}, {PyKwarg{"dim", dim}}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other), static_cast<const int64_t&>(dim));
@@ -3672,6 +3641,13 @@ at::Tensor MseLossKernelPython(const at::Tensor & self, const at::Tensor & targe
 
 static TypedSourceSlot MseLossBackwardFnSource("aten::mse_loss_backward", "flag_gems.mse_loss_backward", "3adbfd49eb53fc0249ccc48007f13574bef183275e264bd2bc028a7e2a44545d", "{\"abi\": \"3adbfd49eb53fc0249ccc48007f13574bef183275e264bd2bc028a7e2a44545d\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}], \"host\": \"flag_gems.mse_loss_backward\", \"op\": \"aten::mse_loss_backward\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor MseLossBackwardKernelPython(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, int64_t reduction) {
+#if defined(USE_MACA)
+  if (self.numel() == 0) return at::empty_like(self);
+  if (grad_output.numel() == 1 && self.numel() != 1) {
+    auto dense = grad_output.expand(self.sizes()).contiguous();
+    return CallPythonOp_Generic("flag_gems.mse_loss_backward", {dense, self, target, reduction});
+  }
+#endif
   auto result = MseLossBackwardFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.mse_loss_backward", {grad_output, self, target, reduction}); }, static_cast<const at::Tensor&>(grad_output), static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(target), static_cast<const int64_t&>(reduction));
   UnboxToFlagos(result);
   return result;
@@ -4310,6 +4286,10 @@ at::Tensor ReflectionPad3dBackwardKernelPython(const at::Tensor & grad_output, c
 
 static TypedSourceSlot ReluFnSource("aten::relu", "flag_gems.relu", "29d234501d214a447abe2b6051572dd9801cb041a7ebb25ba5c467f0b069aa49", "{\"abi\": \"29d234501d214a447abe2b6051572dd9801cb041a7ebb25ba5c467f0b069aa49\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.relu\", \"op\": \"aten::relu\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ReluKernelPython(const at::Tensor & self) {
+#if defined(USE_MACA)
+  if (self.is_floating_point())
+    return at::where(self.lt(0), at::zeros_like(self), self);
+#endif
   auto result = ReluFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.relu", {self}); }, static_cast<const at::Tensor&>(self));
   UnboxToFlagos(result);
   return result;
@@ -4724,16 +4704,6 @@ at::Tensor & SinhInplaceKernelPython(at::Tensor & self) {
   auto result = SinhInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.sinh_", {self}); }, static_cast<const at::Tensor&>(self));
   self.copy_(result);
   return self;
-}
-
-static TypedSourceSlot SliceTensorFnSource("aten::slice.Tensor", "flag_gems.slice", "b95c118341a68b6e0f60b4953ab5d4593f864f5b4a243dd4ce31b0c8d4d2bf40", "{\"abi\": \"b95c118341a68b6e0f60b4953ab5d4593f864f5b4a243dd4ce31b0c8d4d2bf40\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"::std::optional<int64_t>\"}, {\"keyword\": null, \"type\": \"::std::optional<int64_t>\"}, {\"keyword\": null, \"type\": \"int64_t\"}], \"host\": \"flag_gems.slice\", \"op\": \"aten::slice.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
-at::Tensor SliceTensorKernelPython(const at::Tensor & self, int64_t dim, ::std::optional<int64_t> start, ::std::optional<int64_t> end, int64_t step) {
-#if defined(USE_DCU)
-  return at::native::flagos::slice_tensor(self, dim, start, end, step);
-#endif
-  auto result = SliceTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.slice", {self, dim, start, end, step}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const ::std::optional<int64_t>&>(start), static_cast<const ::std::optional<int64_t>&>(end), static_cast<const int64_t&>(step));
-  UnboxToFlagos(result);
-  return result;
 }
 
 static TypedSourceSlot SliceBackwardFnSource("aten::slice_backward", "flag_gems.slice_backward", "2631da573a97281058a3e65106f2acafb5754fc0d2ec98d886e984dc1c018126", "{\"abi\": \"2631da573a97281058a3e65106f2acafb5754fc0d2ec98d886e984dc1c018126\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"int64_t\"}], \"host\": \"flag_gems.slice_backward\", \"op\": \"aten::slice_backward\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
@@ -5310,16 +5280,6 @@ at::Tensor TraceKernelPython(const at::Tensor & self) {
   return result;
 }
 
-static TypedSourceSlot TransposeIntFnSource("aten::transpose.int", "flag_gems.transpose", "a691b511b3e6d9f9bc96631cd111e1473c3e822396c2a765a4fc013ee9c6d56d", "{\"abi\": \"a691b511b3e6d9f9bc96631cd111e1473c3e822396c2a765a4fc013ee9c6d56d\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"int64_t\"}], \"host\": \"flag_gems.transpose\", \"op\": \"aten::transpose.int\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
-at::Tensor TransposeIntKernelPython(const at::Tensor & self, int64_t dim0, int64_t dim1) {
-#if defined(USE_DCU)
-  return at::native::flagos::transpose_int(self, dim0, dim1);
-#endif
-  auto result = TransposeIntFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.transpose", {self, dim0, dim1}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim0), static_cast<const int64_t&>(dim1));
-  UnboxToFlagos(result);
-  return result;
-}
-
 static TypedSourceSlot TrilFnSource("aten::tril", "flag_gems.tril", "63bee90e5cfe417400d33130851d37e9ced9cf63e06918c8c91a89d054e9c30b", "{\"abi\": \"63bee90e5cfe417400d33130851d37e9ced9cf63e06918c8c91a89d054e9c30b\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}], \"host\": \"flag_gems.tril\", \"op\": \"aten::tril\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor TrilKernelPython(const at::Tensor & self, int64_t diagonal) {
   auto result = TrilFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.tril", {self, diagonal}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(diagonal));
@@ -5401,23 +5361,6 @@ static TypedSourceSlot UniqueDimFnSource("aten::unique_dim", "flag_gems.unique_d
   return {result[0], result[1], result[2]};
 }
 
-static TypedSourceSlot UnsqueezeFnSource("aten::unsqueeze", "flag_gems.unsqueeze", "90ed4ac6933e2d84868d6938fb7180aa58dc4b8e8e8a14759e01722fe81e9ac2", "{\"abi\": \"90ed4ac6933e2d84868d6938fb7180aa58dc4b8e8e8a14759e01722fe81e9ac2\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}], \"host\": \"flag_gems.unsqueeze\", \"op\": \"aten::unsqueeze\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
-at::Tensor UnsqueezeKernelPython(const at::Tensor & self, int64_t dim) {
-#if defined(USE_DCU)
-  return at::native::flagos::unsqueeze(self, dim);
-#endif
-  auto result = UnsqueezeFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.unsqueeze", {self, dim}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim));
-  UnboxToFlagos(result);
-  return result;
-}
-
-static TypedSourceSlot UnsqueezeInplaceFnSource("aten::unsqueeze_", "flag_gems.unsqueeze_", "12a44eeac8ee93064c5645069d7c30cabcb24a8d8c7de788f5380fcfa75729c9", "{\"abi\": \"12a44eeac8ee93064c5645069d7c30cabcb24a8d8c7de788f5380fcfa75729c9\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}], \"host\": \"flag_gems.unsqueeze_\", \"op\": \"aten::unsqueeze_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
-at::Tensor & UnsqueezeInplaceKernelPython(at::Tensor & self, int64_t dim) {
-  auto result = UnsqueezeInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.unsqueeze_", {self, dim}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim));
-  self.copy_(result);
-  return self;
-}
-
 static TypedSourceSlot UpsampleBicubic2dFnSource("aten::upsample_bicubic2d", "flag_gems.upsample_bicubic2d", "cf7ffbbd794317d9fbf2896df1a7969fa7b662a7e0a31922ed9f1a2170a7ac1d", "{\"abi\": \"cf7ffbbd794317d9fbf2896df1a7969fa7b662a7e0a31922ed9f1a2170a7ac1d\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": null, \"type\": \"::std::optional<double>\"}, {\"keyword\": null, \"type\": \"::std::optional<double>\"}], \"host\": \"flag_gems.upsample_bicubic2d\", \"op\": \"aten::upsample_bicubic2d\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor UpsampleBicubic2dKernelPython(const at::Tensor & self, at::IntArrayRef output_size, bool align_corners, ::std::optional<double> scales_h, ::std::optional<double> scales_w) {
   auto result = UpsampleBicubic2dFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.upsample_bicubic2d", {self, output_size, align_corners, scales_h, scales_w}); }, static_cast<const at::Tensor&>(self), static_cast<const at::IntArrayRef&>(output_size), static_cast<const bool&>(align_corners), static_cast<const ::std::optional<double>&>(scales_h), static_cast<const ::std::optional<double>&>(scales_w));
@@ -5464,13 +5407,6 @@ static TypedSourceSlot VarMeanCorrectionFnSource("aten::var_mean.correction", "f
 static TypedSourceSlot VdotFnSource("aten::vdot", "flag_gems.vdot", "3a89725663e60af3faaf2881730d62087044dc7dcaad51b6abace286c9ed3dce", "{\"abi\": \"3a89725663e60af3faaf2881730d62087044dc7dcaad51b6abace286c9ed3dce\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.vdot\", \"op\": \"aten::vdot\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor VdotKernelPython(const at::Tensor & self, const at::Tensor & other) {
   auto result = VdotFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.vdot", {self, other}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other));
-  UnboxToFlagos(result);
-  return result;
-}
-
-static TypedSourceSlot ViewAsComplexFnSource("aten::view_as_complex", "flag_gems.view_as_complex", "b33fc94f774667e78a9ce50663f4c07084409717ffc2b63472482c59164f6b10", "{\"abi\": \"b33fc94f774667e78a9ce50663f4c07084409717ffc2b63472482c59164f6b10\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.view_as_complex\", \"op\": \"aten::view_as_complex\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
-at::Tensor ViewAsComplexKernelPython(const at::Tensor & self) {
-  auto result = ViewAsComplexFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.view_as_complex", {self}); }, static_cast<const at::Tensor&>(self));
   UnboxToFlagos(result);
   return result;
 }
@@ -5624,7 +5560,6 @@ REGISTER_IMPL_TO_DISPATCHER(PrivSparseSemiStructuredMmFn, priv_sparse_semi_struc
 REGISTER_IMPL_TO_DISPATCHER(PrivThnnFusedLstmCellFn, priv_thnn_fused_lstm_cell_dispatcher, Backend::kFlagGems, PrivThnnFusedLstmCellKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(PrivThnnFusedLstmCellBackwardImplFn, priv_thnn_fused_lstm_cell_backward_impl_dispatcher, Backend::kFlagGems, PrivThnnFusedLstmCellBackwardImplKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(PrivUnique2Fn, priv_unique2_dispatcher, Backend::kFlagGems, PrivUnique2KernelPython)
-REGISTER_IMPL_TO_DISPATCHER(PrivUnsafeViewFn, priv_unsafe_view_dispatcher, Backend::kFlagGems, PrivUnsafeViewKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(PrivUpsampleBicubic2dAaBackwardFn, priv_upsample_bicubic2d_aa_backward_dispatcher, Backend::kFlagGems, PrivUpsampleBicubic2dAaBackwardKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(PrivUpsampleBilinear2dAaFn, priv_upsample_bilinear2d_aa_dispatcher, Backend::kFlagGems, PrivUpsampleBilinear2dAaKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(PrivUpsampleBilinear2dAaBackwardFn, priv_upsample_bilinear2d_aa_backward_dispatcher, Backend::kFlagGems, PrivUpsampleBilinear2dAaBackwardKernelPython)
@@ -5666,7 +5601,6 @@ REGISTER_IMPL_TO_DISPATCHER(AddmvInplaceFn, addmv_inplace_dispatcher, Backend::k
 REGISTER_IMPL_TO_DISPATCHER(AddrFn, addr_dispatcher, Backend::kFlagGems, AddrKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(AddrInplaceFn, addr_inplace_dispatcher, Backend::kFlagGems, AddrInplaceKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(AffineGridGeneratorFn, affine_grid_generator_dispatcher, Backend::kFlagGems, AffineGridGeneratorKernelPython)
-REGISTER_IMPL_TO_DISPATCHER(AliasFn, alias_dispatcher, Backend::kFlagGems, AliasKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(AllFn, all_dispatcher, Backend::kFlagGems, AllKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(AllDimFn, all_dim_dispatcher, Backend::kFlagGems, AllDimKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(AllDimsFn, all_dims_dispatcher, Backend::kFlagGems, AllDimsKernelPython)
@@ -5929,8 +5863,6 @@ REGISTER_IMPL_TO_DISPATCHER(LerpInplaceScalarFn, lerp_inplace_scalar_dispatcher,
 REGISTER_IMPL_TO_DISPATCHER(LerpInplaceTensorFn, lerp_inplace_tensor_dispatcher, Backend::kFlagGems, LerpInplaceTensorKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(LgammaFn, lgamma_dispatcher, Backend::kFlagGems, LgammaKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(LgammaInplaceFn, lgamma_inplace_dispatcher, Backend::kFlagGems, LgammaInplaceKernelPython)
-REGISTER_IMPL_TO_DISPATCHER(LiftFn, lift_dispatcher, Backend::kFlagGems, LiftKernelPython)
-REGISTER_IMPL_TO_DISPATCHER(LiftOutFn, lift_out_dispatcher, Backend::kFlagGems, LiftOutKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(LinalgCrossFn, linalg_cross_dispatcher, Backend::kFlagGems, LinalgCrossKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(LinalgCrossOutFn, linalg_cross_out_dispatcher, Backend::kFlagGems, LinalgCrossOutKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(LinalgEigFn, linalg_eig_dispatcher, Backend::kFlagGems, LinalgEigKernelPython)
@@ -6152,7 +6084,6 @@ REGISTER_IMPL_TO_DISPATCHER(SincFn, sinc_dispatcher, Backend::kFlagGems, SincKer
 REGISTER_IMPL_TO_DISPATCHER(SincInplaceFn, sinc_inplace_dispatcher, Backend::kFlagGems, SincInplaceKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(SinhFn, sinh_dispatcher, Backend::kFlagGems, SinhKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(SinhInplaceFn, sinh_inplace_dispatcher, Backend::kFlagGems, SinhInplaceKernelPython)
-REGISTER_IMPL_TO_DISPATCHER(SliceTensorFn, slice_tensor_dispatcher, Backend::kFlagGems, SliceTensorKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(SliceBackwardFn, slice_backward_dispatcher, Backend::kFlagGems, SliceBackwardKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(SmoothL1LossFn, smooth_l1_loss_dispatcher, Backend::kFlagGems, SmoothL1LossKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(SmoothL1LossOutFn, smooth_l1_loss_out_dispatcher, Backend::kFlagGems, SmoothL1LossOutKernelPython)
@@ -6224,7 +6155,6 @@ REGISTER_IMPL_TO_DISPATCHER(ThresholdInplaceFn, threshold_inplace_dispatcher, Ba
 REGISTER_IMPL_TO_DISPATCHER(ThresholdBackwardFn, threshold_backward_dispatcher, Backend::kFlagGems, ThresholdBackwardKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(TopkFn, topk_dispatcher, Backend::kFlagGems, TopkKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(TraceFn, trace_dispatcher, Backend::kFlagGems, TraceKernelPython)
-REGISTER_IMPL_TO_DISPATCHER(TransposeIntFn, transpose_int_dispatcher, Backend::kFlagGems, TransposeIntKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(TrilFn, tril_dispatcher, Backend::kFlagGems, TrilKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(TrilOutFn, tril_out_dispatcher, Backend::kFlagGems, TrilOutKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(TrilInplaceFn, tril_inplace_dispatcher, Backend::kFlagGems, TrilInplaceKernelPython)
@@ -6236,8 +6166,6 @@ REGISTER_IMPL_TO_DISPATCHER(UnfoldBackwardFn, unfold_backward_dispatcher, Backen
 REGISTER_IMPL_TO_DISPATCHER(UniformInplaceFn, uniform_inplace_dispatcher, Backend::kFlagGems, UniformInplaceKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(UniqueConsecutiveFn, unique_consecutive_dispatcher, Backend::kFlagGems, UniqueConsecutiveKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(UniqueDimFn, unique_dim_dispatcher, Backend::kFlagGems, UniqueDimKernelPython)
-REGISTER_IMPL_TO_DISPATCHER(UnsqueezeFn, unsqueeze_dispatcher, Backend::kFlagGems, UnsqueezeKernelPython)
-REGISTER_IMPL_TO_DISPATCHER(UnsqueezeInplaceFn, unsqueeze_inplace_dispatcher, Backend::kFlagGems, UnsqueezeInplaceKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(UpsampleBicubic2dFn, upsample_bicubic2d_dispatcher, Backend::kFlagGems, UpsampleBicubic2dKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(UpsampleBilinear2dFn, upsample_bilinear2d_dispatcher, Backend::kFlagGems, UpsampleBilinear2dKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(UpsampleLinear1dBackwardFn, upsample_linear1d_backward_dispatcher, Backend::kFlagGems, UpsampleLinear1dBackwardKernelPython)
@@ -6245,7 +6173,6 @@ REGISTER_IMPL_TO_DISPATCHER(UpsampleTrilinear3dFn, upsample_trilinear3d_dispatch
 REGISTER_IMPL_TO_DISPATCHER(VarCorrectionFn, var_correction_dispatcher, Backend::kFlagGems, VarCorrectionKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(VarMeanCorrectionFn, var_mean_correction_dispatcher, Backend::kFlagGems, VarMeanCorrectionKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(VdotFn, vdot_dispatcher, Backend::kFlagGems, VdotKernelPython)
-REGISTER_IMPL_TO_DISPATCHER(ViewAsComplexFn, view_as_complex_dispatcher, Backend::kFlagGems, ViewAsComplexKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(WhereSelfFn, where_self_dispatcher, Backend::kFlagGems, WhereSelfKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(WhereSelfOutFn, where_self_out_dispatcher, Backend::kFlagGems, WhereSelfOutKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(XlogyOutscalarOtherFn, xlogy_outscalar_other_dispatcher, Backend::kFlagGems, XlogyOutscalarOtherKernelPython)
@@ -6265,7 +6192,7 @@ REGISTER_IMPL_TO_DISPATCHER(ZerosLikeFn, zeros_like_dispatcher, Backend::kFlagGe
 #endif  // FLAGOS_FLAGGEMS_PYTHON
 
 // BEGIN GENERATED FLAGGEMS OUT ADAPTERS
-#if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(USE_DCU) || defined(USE_ILUVATAR) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)) || (defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)))
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(USE_DCU) || defined(USE_ILUVATAR) || defined(USE_MACA) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)) || (defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)))
 #include <ATen/MemoryOverlap.h>
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/Resize.h>
@@ -6276,7 +6203,7 @@ REGISTER_IMPL_TO_DISPATCHER(ZerosLikeFn, zeros_like_dispatcher, Backend::kFlagGe
 #endif
 #include "../fallback.h"
 namespace at::native::flagos {
-#if defined(USE_DCU) || defined(USE_ILUVATAR)
+#if defined(USE_DCU) || defined(USE_ILUVATAR) || defined(USE_MACA)
 at::Tensor & AddOutAdapter(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha, at::Tensor & out) {
   at::assert_no_internal_overlap(out);
   at::assert_no_partial_overlap(out, self);
@@ -6304,7 +6231,7 @@ at::Tensor & SubOutAdapter(const at::Tensor & self, const at::Tensor & other, co
 }
 REGISTER_IMPL_TO_DISPATCHER(SubOutFn, sub_out_dispatcher, Backend::kFlagGems, SubOutAdapter)
 #endif
-#if defined(USE_DCU)
+#if defined(USE_DCU) || (defined(USE_MACA) && !defined(FLAGOS_NATIVE_HOSTS))
 at::Tensor & MulOutAdapter(const at::Tensor & self, const at::Tensor & other, at::Tensor & out) {
   at::assert_no_internal_overlap(out);
   at::assert_no_partial_overlap(out, self);

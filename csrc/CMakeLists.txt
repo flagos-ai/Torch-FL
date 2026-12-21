@@ -417,8 +417,8 @@ else()
   message(STATUS "fast plan replay: stubbed (not a CUDA build)")
 endif()
 
-# Native hosts use the generated copy bridge when a runtime has no strided copy.
-if(FLAGOS_BUILD_FLAGGEMS AND (_flagos_is_cuda OR _flagos_is_dcu OR FLAGOS_NATIVE_HOSTS))
+# Use the generated device copy bridge for strided views on these runtimes.
+if(FLAGOS_BUILD_FLAGGEMS AND (_flagos_is_cuda OR _flagos_is_dcu OR _flagos_is_metax OR FLAGOS_NATIVE_HOSTS))
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_GEMS_DEVICE_COPY=1)
 endif()
 
