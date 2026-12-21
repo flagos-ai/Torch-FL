@@ -3,6 +3,7 @@
 
 """Exercise the CI-only Torch cleanup without modifying any interpreter."""
 
+import importlib.metadata
 import importlib.util
 from pathlib import Path
 import subprocess
@@ -180,3 +181,30 @@ def test_reintroduced_untracked_plugin(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="torch-xmlir"):
         ci.verify("2.10.0")
+
+
+@pytest.mark.parametrize("shadow", ["", "metadata", "triton", "version"])
+def test_ppu_rejects_image_flagtree(monkeypatch, shadow):
+    hook = (ROOT / ".github/scripts/hooks/set_env_thead.sh").read_text()
+    check = (
+        hook.split('"$VENV_SITE" "$FLAGTREE_VERSION"', 1)[1]
+        .split("\n", 1)[1]
+        .split("\nPY\n", 1)[0]
+    )
+    site = Path("/venv/site-packages")
+    stale = Path("/opt/flagtree")
+    monkeypatch.setattr(sys, "argv", ["-", str(site), "1.2.3"])
+    dist = SimpleNamespace(
+        version="1.2.2" if shadow == "version" else "1.2.3",
+        locate_file=lambda _: stale if shadow == "metadata" else site,
+    )
+    monkeypatch.setattr(importlib.metadata, "distribution", lambda name: dist)
+    triton = (stale if shadow == "triton" else site) / "triton/__init__.py"
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name: SimpleNamespace(origin=triton)
+    )
+    if shadow:
+        with pytest.raises(RuntimeError, match="Unexpected FlagTree"):
+            exec(check, {})
+    else:
+        exec(check, {})
