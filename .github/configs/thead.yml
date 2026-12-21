@@ -71,6 +71,7 @@ integration_environment:
 # The pinned wheel and Triton helpers live in the job's isolated venv.
 container_options: >-
   --tmpfs /opt/flagtree:ro,size=1m
+  --tmpfs /opt/triton:ro,size=1m
   --shm-size=4g
   --device=/dev/alixpu
   --device=/dev/alixpu_ctl

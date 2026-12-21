@@ -77,8 +77,8 @@ def verify():
         ["c++", "-fsyntax-only", "-x", "c++", "-I", str(sdk / "include"), "-"],
         input=(
             "#include <cublas_v2.h>\n#include <cudnn.h>\n"
-            "int main() { cublasStatus_t s = CUBLAS_STATUS_SUCCESS; "
-            "decltype(CUDA_R_32F) d = CUDA_R_16BF; return int(s) + int(d); }\n"
+            "int main() { ixblasStatus_t s = IXBLAS_STATUS_SUCCESS; "
+            "ixblasDataType_t d = IX_R_16BF; return int(s) + int(d); }\n"
         ),
         text=True,
         check=True,

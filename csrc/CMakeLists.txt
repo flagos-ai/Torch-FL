@@ -366,7 +366,10 @@ find_path(CUPTI_INCLUDE_DIR cupti_activity.h
   PATHS /usr/local/cuda-13.0/targets/x86_64-linux/include
         /usr/local/cuda/extras/CUPTI/include)
 if(CUPTI_INCLUDE_DIR)
-  target_include_directories(${LIBRARY_NAME} PRIVATE ${CUPTI_INCLUDE_DIR})
+  # A profiler toolkit can contain a different cublas_v2.h than CoreX.
+  # Keep both profiler search paths local to the only translation unit using them.
+  set_property(SOURCE profiler/cupti_device_tracer.cc APPEND PROPERTY
+    INCLUDE_DIRECTORIES "${CUPTI_INCLUDE_DIR}")
 endif()
 
 # cuda_occupancy.h -- CUDA's occupancy calculator, used by the device tracer to
@@ -395,8 +398,10 @@ endif()
 find_path(CUDA_OCCUPANCY_INCLUDE_DIR cuda_occupancy.h
   PATHS ${CUDA_OCCUPANCY_SEARCH_PATHS})
 if(CUDA_OCCUPANCY_INCLUDE_DIR)
-  target_include_directories(${LIBRARY_NAME} PRIVATE ${CUDA_OCCUPANCY_INCLUDE_DIR})
-  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_HAVE_CUDA_OCCUPANCY=1)
+  set_property(SOURCE profiler/cupti_device_tracer.cc APPEND PROPERTY
+    INCLUDE_DIRECTORIES "${CUDA_OCCUPANCY_INCLUDE_DIR}")
+  set_property(SOURCE profiler/cupti_device_tracer.cc APPEND PROPERTY
+    COMPILE_DEFINITIONS FLAGOS_HAVE_CUDA_OCCUPANCY=1)
   message(STATUS "cuda_occupancy.h found: ${CUDA_OCCUPANCY_INCLUDE_DIR}")
 else()
   message(STATUS "cuda_occupancy.h NOT found; kernel occupancy fields will be omitted")
