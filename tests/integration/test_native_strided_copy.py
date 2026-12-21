@@ -117,6 +117,27 @@ def test_precompiled_casts_preserve_bits(layout, src, dst):
     _check(out, view(host).to(dst))
 
 
+@pytest.mark.parametrize("layout", ["offset", "transpose", "broadcast"])
+def test_double_to_bfloat16_rounding(layout):
+    midpoint = 1.0 + 2**-8
+    host = torch.tensor(
+        [-0.0, 0.0, midpoint - 2**-30, midpoint, midpoint + 2**-30, -midpoint, 19.0],
+        dtype=torch.float64,
+    ).repeat(13, 1)
+    device = host.to(DEVICE)
+    if layout == "offset":
+        device, host = device.view(-1)[1:], host.view(-1)[1:]
+    elif layout == "transpose":
+        device, host = device.t(), host.t()
+    else:
+        device, host = device[0].expand(7, -1), host[0].expand(7, -1)
+    out = torch.empty(device.shape, dtype=torch.bfloat16, device=DEVICE)
+    before = torch_fl.native_host.enqueue_origins()
+    out.copy_(device)
+    assert torch_fl.native_host.enqueue_origins() == before
+    _check(out, host.float().bfloat16(), torch.int16)
+
+
 def test_bfloat16_nan_and_sign_bits_preserved():
     bits = torch.tensor(
         [[0x0000, 0x8000, 0x7FC1, 0xFFC1], [0x3F80, 0xBF80, 0x0001, 0x807F]],

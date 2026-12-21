@@ -103,6 +103,10 @@ __global__ void StridedCopyKernel(const char* src, char* dst, Axes axes, int dim
     if constexpr (Cast == CopyCast::BFloat16ToFloat) {
       *reinterpret_cast<float*>(to) =
           __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(from));
+    } else if constexpr (Cast == CopyCast::DoubleToBFloat16) {
+      // Match ATen's conversion through FP32, including double rounding.
+      *reinterpret_cast<__nv_bfloat16*>(to) =
+          __float2bfloat16(__double2float_rn(*reinterpret_cast<const double*>(from)));
     } else if constexpr (Cast == CopyCast::FloatToBool) {
       // Both signed zeros are false. Preserve subnormals and NaNs even if
       // the compiler enables flush-to-zero for floating-point comparisons.
@@ -243,10 +247,15 @@ cudaError_t LaunchStridedCopy(const void* src, void* dst, int bytes, int dims, i
   const int64_t vector_bytes = static_cast<int64_t>(kVectorBytes);
 
   if (cast != CopyCast::None) {
-    const int read_bytes = cast == CopyCast::Int64ToInt32 ? 8 :
-                           cast == CopyCast::BFloat16ToFloat ? 2 : 4;
-    const int write_bytes = cast == CopyCast::Int32ToInt64 ? 8 :
-                            cast == CopyCast::FloatToBool ? 1 : 4;
+    int read_bytes = 0, write_bytes = 0;
+    switch (cast) {
+      case CopyCast::FloatToBool: read_bytes = 4; write_bytes = 1; break;
+      case CopyCast::Int64ToInt32: read_bytes = 8; write_bytes = 4; break;
+      case CopyCast::Int32ToInt64: read_bytes = 4; write_bytes = 8; break;
+      case CopyCast::BFloat16ToFloat: read_bytes = 2; write_bytes = 4; break;
+      case CopyCast::DoubleToBFloat16: read_bytes = 8; write_bytes = 2; break;
+      default: return cudaErrorInvalidValue;
+    }
     if (bytes != read_bytes || reinterpret_cast<uintptr_t>(src) % read_bytes != 0 ||
         reinterpret_cast<uintptr_t>(dst) % write_bytes != 0) return cudaErrorInvalidValue;
     for (int axis = 0; axis < dims; ++axis)
@@ -262,6 +271,9 @@ cudaError_t LaunchStridedCopy(const void* src, void* dst, int bytes, int dims, i
           source, target, axes, dims, count);
     else if (cast == CopyCast::Int32ToInt64)
       StridedCopyKernel<uint32_t, CopyCast::Int32ToInt64><<<grid, kThreads, 0, stream>>>(
+          source, target, axes, dims, count);
+    else if (cast == CopyCast::DoubleToBFloat16)
+      StridedCopyKernel<uint64_t, CopyCast::DoubleToBFloat16><<<grid, kThreads, 0, stream>>>(
           source, target, axes, dims, count);
     else
       StridedCopyKernel<uint16_t, CopyCast::BFloat16ToFloat><<<grid, kThreads, 0, stream>>>(

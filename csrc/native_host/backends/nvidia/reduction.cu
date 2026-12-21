@@ -1201,9 +1201,13 @@ at::Tensor TryOrderedReduction(const at::Tensor& input, at::OptionalIntArrayRef 
                                bool keepdim, Fp32Reduction op) {
   const auto dtype = input.scalar_type();
   const bool mean = op == Fp32Reduction::Mean;
-  // A full FP32 mean uses the same CUDA reduction tree in both modes.
-  if ((mean && dims && !dims->empty() && !at::globalContext().deterministicAlgorithms()) ||
-      !input.is_privateuseone() ||
+  // Full and singleton last-axis means use the same tree in both modes.
+  if (mean && dims && !dims->empty() && !at::globalContext().deterministicAlgorithms()) {
+    if (dims->size() != 1 || !input.dim() || input.is_nested() ||
+        (dims->front() != -1 && dims->front() != input.dim() - 1) ||
+        input.size(-1) != 1) return {};
+  }
+  if (!input.is_privateuseone() ||
       (dtype != at::kFloat && (mean || (dtype != at::kHalf && dtype != at::kBFloat16))) ||
       input.layout() != at::kStrided ||
       input.is_neg() || input.has_names() || (mean && !input.numel()) ||

@@ -275,6 +275,7 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
   if (src_type == at::kBFloat16 && dst_type == at::kFloat) cast = CopyCast::BFloat16ToFloat;
   if (src_type == at::kLong && dst_type == at::kInt) cast = CopyCast::Int64ToInt32;
   if (src_type == at::kInt && dst_type == at::kLong) cast = CopyCast::Int32ToInt64;
+  if (src_type == at::kDouble && dst_type == at::kBFloat16) cast = CopyCast::DoubleToBFloat16;
   if (cast != CopyCast::None &&
       (reinterpret_cast<uintptr_t>(source.const_data_ptr()) % source.element_size() != 0 ||
        reinterpret_cast<uintptr_t>(destination.const_data_ptr()) % destination.element_size() != 0))

@@ -218,6 +218,17 @@ def test_full_float_mean_uses_native_reduction(native_only, length):
     check(out, torch.tensor(2.0))
 
 
+@pytest.mark.parametrize("keepdim", [True, False])
+def test_singleton_mean_owns_output(native_only, keepdim):
+    host = torch.arange(121, dtype=torch.float32).view(121, 1)
+    x = host.to("flagos:0")
+    before = enqueue_origins()
+    result = x.mean(-1, keepdim=keepdim)
+    assert enqueue_origins() == before
+    assert result.data_ptr() != x.data_ptr()
+    check(result, host.mean(-1, keepdim=keepdim))
+
+
 @pytest.mark.parametrize("deterministic", [False, True])
 def test_bf16_l2_norm(native_only, deterministic):
     previous = torch.are_deterministic_algorithms_enabled()
