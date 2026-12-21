@@ -62,7 +62,7 @@ namespace c10::flagos {
 
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
 namespace {
-constexpr size_t kMaxSplitSize = 128ull << 20;
+constexpr size_t kLargeReuseThreshold = 128ull << 20;
 
 // On the last allocation attempt before flushing, allow bounded internal
 // fragmentation. A larger tail is useful only if try_split_block can keep it.
@@ -70,7 +70,7 @@ bool pressure_fit(const Block& block, size_t size) {
   if (block.allocated || block.is_split() || block.size < size) return false;
   const size_t tail = block.size - size;
   return tail <= std::max(kLargeBuffer, size / 4) ||
-      (size >= kMaxSplitSize && tail >= kMaxSplitSize);
+      (size >= kLargeReuseThreshold && tail >= kLargeReuseThreshold);
 }
 
 // Prefer one segment that covers the deficit. Otherwise release the largest
@@ -364,6 +364,10 @@ Block* CachingDeviceAllocator::alloc_block(
     size_t size,
     Stream_t stream,
     int device) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  TORCH_CHECK(size <= std::numeric_limits<size_t>::max() - (kRoundLarge - 1),
+              "NVIDIA allocation size overflow");
+#endif
   size_t alloc_size = round_size(size);
   auto& state = get_device_state(device);
   std::lock_guard<std::recursive_mutex> lock(state.mutex);
@@ -388,6 +392,13 @@ Block* CachingDeviceAllocator::alloc_block(
   }
 
   BlockPool& pool = *selected;
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  // Keep the driver segment granularity separate from the user allocation.
+  // A 2 MiB rounding gap per live tensor cannot be reused by the pool.
+  if (&pool == &state.large_blocks && state.captures_underway == 0) {
+    alloc_size = ((size + kMinBlockSize - 1) / kMinBlockSize) * kMinBlockSize;
+  }
+#endif
   // Try to find a free block in the pool.
   Block* block = find_free_block(alloc_size, stream, pool, device);
 
@@ -502,31 +513,8 @@ Block* CachingDeviceAllocator::find_free_block(
     return nullptr;
   }
 
-#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
-  if (block->size >= kMaxSplitSize) {
-    // Keep large segments available for subsequent activations. A tiny live
-    // allocation would otherwise pin an entire segment through an OOM retry.
-    if (size < kMaxSplitSize) {
-      return nullptr;
-    }
-    const size_t remainder = block->size - size;
-    const size_t max_waste =
-        std::max(kLargeBuffer, std::min<size_t>(kMaxSplitSize, size / 4));
-    if (remainder >= max_waste && remainder < kMaxSplitSize) {
-      // This block would waste too much space but cannot be split. Look
-      // for the smallest same-stream block with a reusable large tail.
-      if (size > std::numeric_limits<size_t>::max() - kMaxSplitSize) {
-        return nullptr;
-      }
-      Block split_key(device, stream, size + kMaxSplitSize);
-      it = pool.blocks.lower_bound(&split_key);
-      if (it == pool.blocks.end() || (*it)->stream != stream) {
-        return nullptr;
-      }
-      block = *it;
-    }
-  }
-#endif
+  // The smallest same-stream fit may have a useful tail even when the
+  // request is much smaller than the original driver segment.
   pool.blocks.erase(it);
   return block;
 }
@@ -543,6 +531,41 @@ bool CachingDeviceAllocator::alloc_from_device(
   // Ensure device is set correctly.
   backend_->set_device(device);
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  // Reuse a whole buffer on its original stream once the last tensor
+  // reference is gone. Consumers can still be active on other streams:
+  // queue their event dependencies before returning the block to its owner.
+  auto reclaim_pending = [&](bool exact) {
+    if (&pool != &state.large_blocks || size < kLargeReuseThreshold) return false;
+    auto& pending = state.outstanding_events;
+    auto it = std::find_if(pending.begin(), pending.end(), [&](const auto& entry) {
+      const Block* b = entry.second;
+      return b->pool == &pool && b->stream == stream && b->device == device &&
+             (!exact || b->size == alloc_size) && pressure_fit(*b, size);
+    });
+    if (it == pending.end()) return false;
+    Block* block = it->second;
+    for (const auto& [event, owner] : pending) {
+      if (owner != block) continue;
+      const auto status = cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(stream),
+                                              reinterpret_cast<cudaEvent_t>(event), 0);
+      TORCH_CHECK(status == cudaSuccess, "CUDA allocator event wait failed: ",
+                  cudaGetErrorString(status));
+    }
+    auto last = std::remove_if(pending.begin(), pending.end(), [&](const auto& entry) {
+      if (entry.second != block) return false;
+      backend_->event_destroy(entry.first);
+      --block->event_count;
+      return true;
+    });
+    pending.erase(last, pending.end());
+    TORCH_INTERNAL_ASSERT(block->event_count == 0);
+    pool.blocks.erase(block);
+    *out = block;
+    return true;
+  };
+  // A fresh allocation here would create another identical large buffer
+  // every time the host runs ahead of a collective.
+  if (state.captures_underway == 0 && reclaim_pending(true)) return true;
   // cuBLAS and cuDNN also allocate outside the tensor pool. Release unused
   // segments before a new segment consumes the last device memory.
   if (state.captures_underway == 0 && state.stats.bytes_reserved > state.stats.bytes_allocated) {
@@ -552,36 +575,7 @@ bool CachingDeviceAllocator::alloc_from_device(
       if (size >= kLargeBuffer && &pool == &state.large_blocks) {
         if ((*out = take_whole_segment(pool, stream, size))) return true;
       }
-      // A released segment may still have consumers on other streams.
-      // Order reuse after all of them on its owning stream.
-      if (size >= kMaxSplitSize && &pool == &state.large_blocks) {
-        auto& pending = state.outstanding_events;
-        auto found = std::find_if(pending.begin(), pending.end(), [&](const auto& entry) {
-          const Block* block = entry.second;
-          return block->pool == &pool && block->stream == stream && pressure_fit(*block, size);
-        });
-        if (found != pending.end()) {
-          Block* block = found->second;
-          for (const auto& [event, owner] : pending) {
-            if (owner != block) continue;
-            auto status = cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(stream),
-                                              reinterpret_cast<cudaEvent_t>(event), 0);
-            TORCH_CHECK(status == cudaSuccess, "CUDA allocator event wait failed: ",
-                        cudaGetErrorString(status));
-          }
-          auto end = std::remove_if(pending.begin(), pending.end(), [&](const auto& entry) {
-            if (entry.second != block) return false;
-            backend_->event_destroy(entry.first);
-            --block->event_count;
-            return true;
-          });
-          pending.erase(end, pending.end());
-          TORCH_INTERNAL_ASSERT(block->event_count == 0);
-          pool.blocks.erase(block);
-          *out = block;
-          return true;
-        }
-      }
+      if (reclaim_pending(false)) return true;
       // Keep unrelated cached segments hot. Purging the entire cache here
       // forces the next iteration to repeat every malloc and device fence.
       const size_t target = alloc_size + std::min<size_t>(total / 32, 1ull << 30);
@@ -637,11 +631,8 @@ void CachingDeviceAllocator::try_split_block(Block* block, size_t size) {
   }
 
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
-  // Large blocks can split only when both halves remain large.
-  if (block->size >= kMaxSplitSize &&
-      (size < kMaxSplitSize || block->size - size < kMaxSplitSize)) {
-    return;
-  }
+  // The large pool serves only requests greater than 1 MiB.
+  if (size > kSmallSize && block->size - size <= kSmallSize) return;
 #endif
   size_t remaining = block->size - size;
   if (remaining < kMinBlockSize) {
