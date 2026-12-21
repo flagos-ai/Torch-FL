@@ -27,6 +27,7 @@ at::Tensor TryIsin(const at::Tensor& elements, const at::Tensor& tests, bool inv
 
 at::Tensor TryOrderedEmbeddingBackward(const at::Tensor& gradient, const at::Tensor& indices,
                                        int64_t num_weights, int64_t padding_idx, bool scale_by_freq);
+at::Tensor TryWideEmbedding(const at::Tensor& weight, const at::Tensor& indices);
 void GatherRows(const at::Tensor& input, const at::Tensor& index, at::Tensor& out);
 at::Tensor TryAddPositions(const at::Tensor& input, int64_t dim, const at::Tensor& index,
                            const at::Tensor& values);

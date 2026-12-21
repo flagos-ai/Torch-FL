@@ -1408,6 +1408,7 @@ def gen_flaggems_python_kernel(
                 "TryOrderedSoftmaxBackward(grad_output, output, dim, input_dtype, true)"
             ),
             "all.dim": "TryAllLast(self, dim, keepdim)",
+            "embedding": "TryWideEmbedding(weight, indices)",
             "repeat_interleave.Tensor": "TryRepeatInterleave(repeats, output_size)",
             "index_fill.int_Scalar": "TryIndexFillRows(self, dim, index, value)",
         }

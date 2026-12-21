@@ -1869,6 +1869,10 @@ at::Tensor EluBackwardKernelPython(const at::Tensor & grad_output, const at::Sca
 
 static TypedSourceSlot EmbeddingFnSource("aten::embedding", "flag_gems.embedding", "157cbaea7d61b8fa54fdf6f7bd5025024aed8c9d64489a3854ecbdbe9c470613", "{\"abi\": \"157cbaea7d61b8fa54fdf6f7bd5025024aed8c9d64489a3854ecbdbe9c470613\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.embedding\", \"op\": \"aten::embedding\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor EmbeddingKernelPython(const at::Tensor & weight, const at::Tensor & indices, int64_t padding_idx, bool scale_grad_by_freq, bool sparse) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryWideEmbedding(weight, indices); result.defined())
+    return result;
+#endif
   auto result = EmbeddingFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.embedding", {weight, indices, padding_idx, scale_grad_by_freq, false}); }, static_cast<const at::Tensor&>(weight), static_cast<const at::Tensor&>(indices), static_cast<const int64_t&>(padding_idx), static_cast<const bool&>(scale_grad_by_freq), static_cast<const bool&>(false));
   UnboxToFlagos(result);
   return result;

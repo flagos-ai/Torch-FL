@@ -1018,3 +1018,33 @@ def test_dense_cast_into_unaligned_slice_matches_bits(source_dtype, target_dtype
     finally:
         torch.ops.flagos.strict_host_routes(not was_allowed)
     _assert_dense_cast_bits(out, expected)
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+@pytest.mark.parametrize("width", [32768, 65539])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_wide_embedding_preserves_bits_shape_and_padding_gradient(width, dtype):
+    # Include signed zero, subnormals and NaN payloads in every row.
+    bits = torch.arange(6 * width).to(torch.int16).reshape(6, width)
+    bits[:, :4] = torch.tensor([0, -32768, 1, 32705], dtype=torch.int16)
+    base = bits.view(torch.bfloat16)
+    host = base[1:].requires_grad_()
+    weight = base.to("flagos:0")[1:].requires_grad_()
+    ids = torch.tensor([[1, 2, 1], [2, 4, 0]], dtype=dtype)
+    for index in (ids.t(), ids[0, 1], ids[:, :0]):
+        device_index = index.to(weight.device)
+        expected = F.embedding(index, host, padding_idx=2)
+        before = enqueue_origins()["python"]
+        out = F.embedding(device_index, weight, padding_idx=2)
+        assert enqueue_origins()["python"] == before
+        assert out.shape == expected.shape and out.device == weight.device
+        assert torch.equal(
+            out.detach().cpu().view(torch.int16), expected.detach().view(torch.int16)
+        )
+    # The forward copies the padding row verbatim. Backward must skip it.
+    ref = F.embedding(ids, host, padding_idx=2)
+    actual = F.embedding(ids.to(weight.device), weight, padding_idx=2)
+    grad = torch.ones_like(ref)
+    ref.backward(grad)
+    actual.backward(grad.to(weight.device))
+    assert torch.equal(weight.grad.cpu(), host.grad)

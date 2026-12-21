@@ -653,14 +653,16 @@ __global__ void AccumulateRows(const int* sorted, const int* positions, int coun
   }
 }
 
-__global__ void IndexedRows(const int64_t* indices, const at::BFloat16* input,
-                            at::BFloat16* output, int64_t rows, int64_t width) {
+template <bool WrapNegative = true, typename Index, typename Word>
+__global__ void IndexedRows(const Index* indices, const Word* input,
+                            Word* output, int64_t rows, int64_t width) {
   const int64_t i = blockIdx.x;
-  auto row = indices[i];
-  if (row < 0) row += rows;
+  int64_t row = indices[i];
+  if (WrapNegative && row < 0) row += rows;
   CUDA_KERNEL_ASSERT(row >= 0 && row < rows);
   if (row < 0 || row >= rows) return;
-  for (int64_t j = threadIdx.x; j < width; j += blockDim.x) {
+  for (int64_t j = int64_t{blockIdx.y} * blockDim.x + threadIdx.x;
+       j < width; j += int64_t{gridDim.y} * blockDim.x) {
     output[i * width + j] = input[row * width + j];
   }
 }
@@ -932,6 +934,47 @@ at::Tensor TryIsin(const at::Tensor& elements, const at::Tensor& tests, bool inv
       result.mutable_data_ptr<bool>());
   CheckCuda(cudaGetLastError(), "isin");
   return result;
+}
+
+at::Tensor TryWideEmbedding(const at::Tensor& weight, const at::Tensor& indices) {
+  // A program spanning an entire wide row can spill enough local memory to
+  // grow the CUDA context's stack for the rest of the job. Tile the columns
+  // instead, using raw storage words to preserve all floating-point bits.
+  if (!weight.device().is_privateuseone() || weight.device() != indices.device() ||
+      weight.layout() != at::kStrided || indices.layout() != at::kStrided ||
+      weight.is_nested() || indices.is_nested() || weight.is_quantized() ||
+      weight.is_neg() || weight.is_conj() || indices.is_neg() ||
+      weight._is_zerotensor() || indices._is_zerotensor() ||
+      weight.has_names() || indices.has_names() || !weight.is_contiguous() ||
+      weight.dim() != 2 || weight.size(0) == 0 || weight.size(1) < 16384 ||
+      (indices.scalar_type() != at::kInt && indices.scalar_type() != at::kLong) ||
+      indices.numel() > INT_MAX) return {};
+  const c10::DeviceGuard guard(weight.device());
+  const auto width = weight.size(1);
+  auto shape = indices.sizes().vec();
+  shape.push_back(width);
+  auto out = at::empty(shape, weight.options());
+  if (!indices.numel()) return out;
+  auto positions = indices.contiguous();
+  auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(weight.device().index()));
+  DispatchCopy(weight, positions, [&](auto word, const auto* ids) {
+    using Word = std::remove_pointer_t<decltype(word)>;
+    auto launch = [&](auto* dst, int64_t columns) {
+      using Unit = std::remove_pointer_t<decltype(dst)>;
+      const auto tiles = std::min<int64_t>(65535, 1 + (columns - 1) / (4 * kSmallThreads));
+      const dim3 grid(static_cast<unsigned>(positions.numel()), static_cast<unsigned>(tiles));
+      IndexedRows<false><<<grid, kSmallThreads, 0, stream>>>(
+          ids, static_cast<const Unit*>(weight.const_data_ptr()), dst, weight.size(0), columns);
+    };
+    constexpr int pack = RowPackWords<Word>();
+    if (width % pack == 0 && reinterpret_cast<uintptr_t>(weight.const_data_ptr()) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(out.mutable_data_ptr()) % 16 == 0) {
+      launch(static_cast<uint4*>(out.mutable_data_ptr()), width / pack);
+    } else {
+      launch(static_cast<Word*>(out.mutable_data_ptr()), width);
+    }
+  });
+  return out;
 }
 
 void GatherRows(const at::Tensor& input, const at::Tensor& index, at::Tensor& out) {
