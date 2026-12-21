@@ -8,6 +8,8 @@
 #include <cudnn.h>
 
 #if CUDNN_MAJOR >= 9
+#include <ATen/native/ConvUtils.h>
+#include <runtime/allocator/caching_device_allocator.h>
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -230,6 +232,13 @@ inline bool Execute(cudnnHandle_t handle, cudaStream_t stream, const at::Tensor&
   if (it == cache.end()) {
     auto plan = Tune(handle, stream, input, filter, output, padding, stride, dilation,
                      channels_last, limit, std::max<size_t>(legacy_bytes, 64 << 20));
+    // Match ATen's post-search policy. Candidate workspaces are no longer
+    // needed here. A cached plan, deterministic execution and stream capture
+    // never enter this branch.
+    if (at::native::_cudnn_get_conv_benchmark_empty_cache() &&
+        c10::flagos::CachingDeviceAllocator::is_enabled()) {
+      c10::flagos::GetCachingAllocator()->empty_cache();
+    }
     if (cache.size() == 2048) {
       cache.erase(recent.back());
       recent.pop_back();

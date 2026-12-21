@@ -1,6 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -649,6 +651,38 @@ def test_bf16_vae_convolution(spatial):
             x.to(device), weight.to(device), bias.to(device), stride=2, padding=1
         )
         assert torch.equal(actual.cpu(), expected.bfloat16())
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+@pytest.mark.skipif(
+    os.environ.get("FLAGOS_NVIDIA_CUDNN_CONV3D") != "1",
+    reason="requires the optional cuDNN benchmark build",
+)
+@torch.no_grad()
+def test_benchmark_convolution_reclaims_cache_only_after_search():
+    device = torch.device("flagos:0")
+    x = torch.ones((1, 16, 3, 19, 23), dtype=torch.bfloat16, device=device)
+    w = torch.ones((16, 16, 1, 1, 1), dtype=x.dtype, device=device)
+    other = torch.flagos.Stream()
+
+    def run(benchmark, deterministic):
+        # A free whole segment on another stream cannot satisfy the convolution.
+        with torch.flagos.stream(other):
+            scratch = torch.empty(32 << 20, dtype=torch.uint8, device=device)
+            del scratch
+        with torch.backends.cudnn.flags(
+            enabled=True, benchmark=benchmark, deterministic=deterministic
+        ):
+            before = torch.flagos.memory_stats()["num_device_free"]
+            y = F.conv3d(x, w)
+            after = torch.flagos.memory_stats()["num_device_free"]
+        assert torch.equal(y.cpu(), torch.full(x.shape, 16, dtype=x.dtype))
+        return after - before
+
+    assert run(False, False) == 0
+    assert run(True, True) == 0
+    assert run(True, False) > 0
+    assert run(True, False) == 0
 
 
 @pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
