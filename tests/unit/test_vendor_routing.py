@@ -243,6 +243,7 @@ def test_native_used_when_flagcx_unavailable(monkeypatch):
 
 @pytest.mark.parametrize("world_size", (1, 2))
 def test_nvidia_native_host_skips_torch_nccl(monkeypatch, world_size):
+    monkeypatch.delenv("FLAGOS_DIST_NATIVE_NCCL", raising=False)
     obj, calls, _ = _make(monkeypatch, "nvidia", flagcx_ok=False, native_ok=True)
     build = pg._platform.BuildInfo(platform="cuda", native_hosts=True)
     monkeypatch.setattr(pg._platform, "build_info", lambda: build)
@@ -256,6 +257,35 @@ def test_nvidia_native_host_skips_torch_nccl(monkeypatch, world_size):
         with pytest.raises(RuntimeError, match="require FlagCX"):
             obj._build_inner(None, 0, world_size, None)
         assert calls["flagcx"]
+    assert not calls["native"]
+
+
+@pytest.mark.parametrize("world_size", (1, 2))
+def test_nvidia_sdk_native_nccl_opt_in(monkeypatch, world_size):
+    from unittest.mock import Mock
+
+    from torch_fl.comm import native_nccl
+
+    obj, calls, _ = _make(monkeypatch, "nvidia", flagcx_ok=True, native_ok=True)
+    build = pg._platform.BuildInfo(platform="cuda", native_hosts=True)
+    monkeypatch.setattr(pg._platform, "build_info", lambda: build)
+    monkeypatch.setenv("FLAGOS_DIST_NATIVE_NCCL", "1")
+    local, nccl = Mock(), Mock()
+    monkeypatch.setattr(pg, "_SingleRankCollectives", local)
+    monkeypatch.setattr(native_nccl, "NativeNccl", nccl)
+
+    store, timeout = object(), object()
+    rank = world_size - 1
+    assert obj._build_inner(store, rank, world_size, timeout) is None
+    if world_size == 1:
+        local.assert_called_once_with(store, timeout)
+        nccl.assert_not_called()
+        assert obj._inner is local.return_value
+    else:
+        nccl.assert_called_once_with(store, rank, world_size, timeout)
+        local.assert_not_called()
+        assert obj._inner is nccl.return_value
+    assert not calls["flagcx"]
     assert not calls["native"]
 
 
