@@ -2100,6 +2100,9 @@ at::Tensor & FillTensorOutKernelPython(const at::Tensor & self, const at::Tensor
 
 static TypedSourceSlot FillInplaceScalarFnSource("aten::fill_.Scalar", "flag_gems.fill_scalar_", "c43fa1092efd7ee41c539dabfb87cd1b004e7818884d6947dd6310221504a0ed", "{\"abi\": \"c43fa1092efd7ee41c539dabfb87cd1b004e7818884d6947dd6310221504a0ed\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.fill_scalar_\", \"op\": \"aten::fill_.Scalar\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & FillInplaceScalarKernelPython(at::Tensor & self, const at::Scalar & value) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (!PreferHostPrograms() && ::flagos::nvidia::TryFillLong(self, value)) return self;
+#endif
   auto result = FillInplaceScalarFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.fill_scalar_", {self, value}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(value));
   self.copy_(result);
   return self;
@@ -2631,6 +2634,10 @@ at::Tensor & IndexCopyInplaceKernelPython(at::Tensor & self, int64_t dim, const 
 
 static TypedSourceSlot IndexFillIntScalarFnSource("aten::index_fill.int_Scalar", "flag_gems.index_fill", "7ec23c01811e6e15b73ae55016c9ae3a663136b2f6b8ff16b8931591f0fb7efa", "{\"abi\": \"7ec23c01811e6e15b73ae55016c9ae3a663136b2f6b8ff16b8931591f0fb7efa\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.index_fill\", \"op\": \"aten::index_fill.int_Scalar\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor IndexFillIntScalarKernelPython(const at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Scalar & value) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryIndexFillRows(self, dim, index, value); result.defined())
+    return result;
+#endif
   auto result = IndexFillIntScalarFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.index_fill", {self, dim, index, value}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(index), static_cast<const at::Scalar&>(value));
   UnboxToFlagos(result);
   return result;
@@ -4413,6 +4420,10 @@ at::Tensor & RenormInplaceKernelPython(at::Tensor & self, const at::Scalar & p, 
 
 static TypedSourceSlot RepeatInterleaveTensorFnSource("aten::repeat_interleave.Tensor", "flag_gems.repeat_interleave_tensor", "f7b9c2a92fe37006ab6e05b1b6c9496a13b42b178619a40f4fe19a55baed6fbf", "{\"abi\": \"f7b9c2a92fe37006ab6e05b1b6c9496a13b42b178619a40f4fe19a55baed6fbf\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"output_size\", \"type\": \"::std::optional<int64_t>\"}], \"host\": \"flag_gems.repeat_interleave_tensor\", \"op\": \"aten::repeat_interleave.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor RepeatInterleaveTensorKernelPython(const at::Tensor & repeats, ::std::optional<int64_t> output_size) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto result = ::flagos::nvidia::TryRepeatInterleave(repeats, output_size); result.defined())
+    return result;
+#endif
   auto result = RepeatInterleaveTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.repeat_interleave_tensor", {repeats}, {PyKwarg{"output_size", output_size}}); }, static_cast<const at::Tensor&>(repeats), static_cast<const ::std::optional<int64_t>&>(output_size));
   UnboxToFlagos(result);
   return result;
@@ -4557,6 +4568,13 @@ at::Tensor RsubTensorKernelPython(const at::Tensor & self, const at::Tensor & ot
 
 static TypedSourceSlot ScalarTensorFnSource("aten::scalar_tensor", "flag_gems.scalar_tensor", "1aa8bd7952fa7dd7bb94a03e0302b6b9358fa01d9ccc955511b619d25689ff48", "{\"abi\": \"1aa8bd7952fa7dd7bb94a03e0302b6b9358fa01d9ccc955511b619d25689ff48\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Scalar\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.scalar_tensor\", \"op\": \"aten::scalar_tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ScalarTensorKernelPython(const at::Scalar & s, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (!PreferHostPrograms() && dtype == at::kLong && device && device->is_privateuseone() &&
+      layout.value_or(at::kStrided) == at::kStrided && !pin_memory.value_or(false) && s.isIntegral(false)) {
+    auto result = at::empty({}, at::TensorOptions().device(*device).dtype(at::kLong));
+    if (::flagos::nvidia::TryFillLong(result, s)) return result;
+  }
+#endif
   auto result = ([&]() { if (!ScalarTensorFnSource.Available()) return CallPythonOp_Factory("flag_gems.scalar_tensor", {s}, dtype, device); const auto _native_target = TypedSourceFactoryDevice(device); return ScalarTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Factory("flag_gems.scalar_tensor", {s}, dtype, device); }, static_cast<const at::Scalar&>(s), static_cast<const std::optional<at::ScalarType>&>(dtype), static_cast<const c10::Device&>(_native_target), static_cast<const at::Layout&>(at::kStrided), static_cast<const std::nullopt_t&>(std::nullopt)); }());
   UnboxToFlagos(result);
   return result;

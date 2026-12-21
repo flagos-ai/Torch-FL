@@ -1396,6 +1396,8 @@ def gen_flaggems_python_kernel(
                 "TryOrderedSoftmaxBackward(grad_output, output, dim, input_dtype, true)"
             ),
             "all.dim": "TryAllLast(self, dim, keepdim)",
+            "repeat_interleave.Tensor": "TryRepeatInterleave(repeats, output_size)",
+            "index_fill.int_Scalar": "TryIndexFillRows(self, dim, index, value)",
         }
         if op in nvidia_training_calls:
             prelude += (
@@ -1568,6 +1570,22 @@ def gen_flaggems_python_kernel(
                 "      !self.is_contiguous() && other.is_contiguous() && self.is_non_overlapping_and_dense()) {\n"
                 "    if (const auto native = add_tensor_dispatcher.KernelFor(Backend::kAscend))\n"
                 "      return native(self, other, alpha);\n"
+                "  }\n"
+                "#endif\n"
+            )
+        elif op == "fill_.Scalar":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms() && ::flagos::nvidia::TryFillLong(self, value)) return self;\n"
+                "#endif\n"
+            )
+        elif op == "scalar_tensor":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms() && dtype == at::kLong && device && device->is_privateuseone() &&\n"
+                "      layout.value_or(at::kStrided) == at::kStrided && !pin_memory.value_or(false) && s.isIntegral(false)) {\n"
+                "    auto result = at::empty({}, at::TensorOptions().device(*device).dtype(at::kLong));\n"
+                "    if (::flagos::nvidia::TryFillLong(result, s)) return result;\n"
                 "  }\n"
                 "#endif\n"
             )

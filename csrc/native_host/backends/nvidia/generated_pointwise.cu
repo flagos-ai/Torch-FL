@@ -46,6 +46,12 @@ __global__ void IntegerScalar(const Word* input, Word* output, int64_t count, Wo
     output[i] = Add ? input[i] + scalar : input[i] * scalar;
 }
 
+__global__ void FillLong(int64_t* output, int64_t count, int64_t value) {
+  const int64_t step = int64_t(blockDim.x) * gridDim.x;
+  for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step)
+    output[i] = value;
+}
+
 __global__ void EqualFloat(const uint32_t* input, uint8_t* output, int64_t count, float scalar) {
   const int64_t step = int64_t(blockDim.x) * gridDim.x;
   const auto bits = __float_as_uint(scalar);
@@ -616,6 +622,13 @@ cudaError_t LaunchIntegerScalar(const void* input, void* output, int64_t count, 
     IntegerScalar<false><<<blocks, threads, 0, stream>>>(static_cast<const uint32_t*>(input),
         static_cast<uint32_t*>(output), count, static_cast<uint32_t>(scalar));
   }
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchFillLong(int64_t* output, int64_t count, int64_t value, cudaStream_t stream) {
+  constexpr int threads = 256;
+  const int blocks = static_cast<int>(std::min<int64_t>(65535, (count - 1) / threads + 1));
+  FillLong<<<blocks, threads, 0, stream>>>(output, count, value);
   return cudaGetLastError();
 }
 

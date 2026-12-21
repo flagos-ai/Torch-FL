@@ -42,6 +42,7 @@ cudaError_t LaunchWhere(const void* condition, const void* left, const void* rig
                          int64_t count, WhereLayout layout, cudaStream_t stream);
 cudaError_t LaunchIntegerScalar(const void* input, void* output, int64_t count, int64_t scalar,
                                 bool wide, bool add, cudaStream_t stream);
+cudaError_t LaunchFillLong(int64_t* output, int64_t count, int64_t value, cudaStream_t stream);
 cudaError_t LaunchFloatEq(const void* input, void* output, int64_t count, float scalar,
                           cudaStream_t stream);
 cudaError_t LaunchFloatProduct(const void* input, const void* mask, float scale, void* output,
@@ -283,6 +284,19 @@ bool TryAddInplace(at::Tensor& self, const at::Tensor& other) {
       other.layout() != at::kStrided || !self.is_non_overlapping_and_dense() ||
       self.is_alias_of(other)) return false;
   return BinaryImpl(BinaryOp::Add, self, other, true).defined();
+}
+
+bool TryFillLong(at::Tensor& output, const c10::Scalar& value) {
+  const auto device = output.device();
+  if (!value.isIntegral(false) || !OrderedTensor(output, device, at::kLong) ||
+      output.is_nested() || output._is_zerotensor() ||
+      !output.is_non_overlapping_and_dense()) return false;
+  if (!output.numel()) return true;
+  const c10::DeviceGuard guard(device);
+  const auto status = LaunchFillLong(output.mutable_data_ptr<int64_t>(), output.numel(),
+                                     value.toLong(), CurrentStream(device));
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA int64 fill failed: ", cudaGetErrorString(status));
+  return true;
 }
 
 at::Tensor TryFloatEq(const at::Tensor& input, const c10::Scalar& scalar) {

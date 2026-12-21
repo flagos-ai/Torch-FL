@@ -17,6 +17,65 @@ pytestmark = [
 ]
 
 
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+@pytest.mark.parametrize("width", [32, 37, 4096])
+@pytest.mark.parametrize("dim", [0, -2])
+def test_native_index_fill_rows(width, dim):
+    source = (torch.arange(11 * width) % 97).bfloat16().reshape(11, width)
+    x = source.to("flagos:0")
+    for ids in ([2, -1, 2, 0, -11], []):
+        idx = torch.tensor(ids, dtype=torch.int64)
+        positions = idx.to(x.device)
+        before = enqueue_origins()["python"]
+        result = x.index_fill(dim, positions, -1.125)
+        assert enqueue_origins()["python"] == before
+        assert result.device == x.device and result.data_ptr() != x.data_ptr()
+        assert torch.equal(result.cpu(), source.index_fill(dim, idx, -1.125))
+        assert torch.equal(x.cpu(), source)
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+@pytest.mark.parametrize("n", [0, 1, 15, 16, 121, 256])
+@pytest.mark.parametrize("known_size", [False, True])
+def test_small_repeat_interleave(n, known_size):
+    host = torch.arange(n, dtype=torch.int64) % 7
+    if n == 16:
+        host[3] = 63268
+    ref = torch.repeat_interleave(host)
+    counts = host.to("flagos:0")
+    before = enqueue_origins()
+    result = torch.repeat_interleave(
+        counts, output_size=ref.numel() if known_size else None
+    )
+    assert enqueue_origins() == before
+    assert result.device == counts.device and result.dtype == counts.dtype
+    assert torch.equal(result.cpu(), ref)
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+def test_repeat_interleave_rejects_negative_counts():
+    counts = torch.tensor([2, -1, 4], dtype=torch.int64).to("flagos:0")
+    with pytest.raises(RuntimeError, match="negative"):
+        torch.repeat_interleave(counts)
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+@pytest.mark.parametrize("value", [-(2**63), -7, 0, 2**63 - 1])
+def test_dense_long_fill_and_scalar_factory(value):
+    stream = torch.flagos.Stream()
+    with torch.flagos.stream(stream):
+        dest = torch.empty((16, 737), device="flagos:0", dtype=torch.int64).t()
+        ptr = dest.data_ptr()
+        before = enqueue_origins()
+        assert dest.fill_(value) is dest
+        scalar = torch.scalar_tensor(value, dtype=dest.dtype, device=dest.device)
+        assert enqueue_origins() == before
+        assert dest.data_ptr() == ptr and scalar.device == dest.device
+        assert scalar.dtype == dest.dtype and scalar.ndim == 0
+        assert scalar.item() == value
+        assert torch.equal(dest.cpu(), torch.full(dest.shape, value, dtype=dest.dtype))
+
+
 def test_equal_and_mul_out_without_cpu_fallback():
     source = torch.arange(24, dtype=torch.float32).reshape(4, 6)[:, ::2]
     left = source.to("flagos:0")

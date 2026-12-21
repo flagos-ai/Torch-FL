@@ -792,6 +792,83 @@ __global__ void Contains(const int64_t* input, int64_t count, const int64_t* tes
 }
 }  // namespace
 
+namespace {
+
+// For short vectors the scan fits in one warp. Read the counts in parallel
+// and let the first lane accumulate them with signed overflow checks.
+__global__ void RepeatEnds(const int64_t* counts, int64_t* ends, int n) {
+  __shared__ int64_t values[256];
+  for (int i = threadIdx.x; i < n; i += blockDim.x) values[i] = counts[i];
+  __syncthreads();
+  if (threadIdx.x != 0) return;
+  int64_t total = 0;
+  for (int i = 0; i < n; ++i) {
+    const int64_t count = values[i];
+    if (count < 0 || count > INT64_MAX - total) {
+      ends[n - 1] = -1;
+      return;
+    }
+    total += count;
+    ends[i] = total;
+  }
+}
+
+__global__ void RepeatRanges(const int64_t* ends, int64_t* out, int n, int64_t total) {
+  const bool valid = ends[n - 1] == total;
+  CUDA_KERNEL_ASSERT(valid);
+  if (!valid) return;
+  const int i = blockIdx.x;
+  const int64_t start = i == 0 ? 0 : ends[i - 1];
+  for (int64_t j = start + threadIdx.x; j < ends[i]; j += blockDim.x) out[j] = i;
+}
+
+}  // namespace
+
+at::Tensor TryRepeatInterleave(const at::Tensor& repeats, std::optional<int64_t> output_size) {
+  if (!repeats.is_privateuseone() || repeats.is_nested() || repeats._is_zerotensor() ||
+      repeats.layout() != at::kStrided || repeats.scalar_type() != at::kLong ||
+      repeats.dim() != 1 || !repeats.is_contiguous() || repeats.is_neg() ||
+      repeats.has_names() || repeats.numel() > 256) return {};
+  const c10::DeviceGuard guard(repeats.device());
+  const auto n = static_cast<int>(repeats.numel());
+  auto ends = at::empty({n}, repeats.options());
+  if (n == 0) return ends;
+  const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(repeats.device().index()));
+  RepeatEnds<<<1, 32, 0, stream>>>(repeats.const_data_ptr<int64_t>(), ends.mutable_data_ptr<int64_t>(), n);
+  CheckCuda(cudaGetLastError(), "repeat_interleave prefix sum");
+  // Match ATen's dynamic allocation contract. Supplying output_size keeps
+  // the entire operation asynchronous, including validation of the total.
+  const auto total = output_size ? *output_size : ends.select(0, n - 1).item<int64_t>();
+  TORCH_CHECK(total >= 0, "repeat_interleave: negative repeat or invalid output size");
+  auto output = at::empty({total}, repeats.options());
+  RepeatRanges<<<n, 256, 0, stream>>>(ends.const_data_ptr<int64_t>(),
+                                     output.mutable_data_ptr<int64_t>(), n, total);
+  CheckCuda(cudaGetLastError(), "repeat_interleave output");
+  return output;
+}
+
+at::Tensor TryIndexFillRows(const at::Tensor& input, int64_t dim, const at::Tensor& index,
+                            const at::Scalar& value) {
+  if (!input.is_privateuseone() || input.device() != index.device() ||
+      input.layout() != at::kStrided || index.layout() != at::kStrided ||
+      input.is_nested() || index.is_nested() || input._is_zerotensor() || index._is_zerotensor() ||
+      input.scalar_type() != at::kBFloat16 || index.scalar_type() != at::kLong ||
+      input.dim() != 2 || (dim != 0 && dim != -2) || index.dim() != 1 ||
+      !input.is_contiguous() || !index.is_contiguous() || input.is_neg() || index.is_neg() ||
+      input.has_names() || index.has_names() || value.isComplex() ||
+      input.size(1) < kScatterRowMinWidth || input.size(0) <= 0 ||
+      input.size(0) > kScatterRowOwnerMaxRows || index.numel() > std::numeric_limits<int>::max()) return {};
+  const c10::DeviceGuard guard(input.device());
+  if (!index.numel()) return input.clone();
+  // Expand one constant row. The existing scatter implementation handles
+  // repeated indices with one owner per destination row.
+  const auto rows = NormalizeIndices(index, input.size(0), true);
+  const auto columns = input.size(1);
+  const auto positions = rows.view({-1, 1}).expand({index.numel(), columns});
+  const auto source = at::full({columns}, value, input.options()).expand_as(positions);
+  return Scatter(input, 0, positions, source);
+}
+
 at::Tensor TryNonzero(const at::Tensor& input) {
   if (!input.is_privateuseone() || input.layout() != at::kStrided ||
       input.dim() > kMaxRank || input.is_complex() || input.is_quantized() ||
