@@ -1048,3 +1048,113 @@ def test_wide_embedding_preserves_bits_shape_and_padding_gradient(width, dtype):
     ref.backward(grad)
     actual.backward(grad.to(weight.device))
     assert torch.equal(weight.grad.cpu(), host.grad)
+
+
+@pytest.fixture
+def strict_routes():
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    yield
+    torch.ops.flagos.strict_host_routes(not was_allowed)
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+@torch.no_grad()
+def test_amp_foreach_non_finite_check_and_unscale_strided_groups(strict_routes):
+    op = torch._amp_foreach_non_finite_check_and_unscale_
+
+    def run(device):
+        strided = torch.tensor([[1.0, 2.0, 4.0], [8.0, 16.0, 32.0]]).to(device).t()
+        bad = torch.tensor([float("inf"), float("-inf")]).to(device)
+        later = torch.zeros(2, 2).to(device)
+        found, inv = torch.zeros(1).to(device), torch.tensor([0.25]).to(device)
+        layout = strided.data_ptr(), strided.stride()
+        assert not strided.is_contiguous()
+        for tensor, expected in ((strided, 0.0), (bad, 1.0), (later, 1.0)):
+            op([tensor], found, inv)
+            assert found.item() == expected
+        assert (strided.data_ptr(), strided.stride()) == layout
+        return strided, bad, later, found
+
+    reference = run("cpu")
+    actual = run("flagos:0")
+    assert all(t.device == torch.device("flagos:0") for t in actual)
+    assert all(torch.equal(a.cpu(), b) for a, b in zip(actual, reference, strict=True))
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+@torch.no_grad()
+def test_amp_update_scale_growth_backoff_overflow(strict_routes):
+    host = (torch.tensor([1.0]), torch.zeros(1, dtype=torch.int32), torch.zeros(1))
+    ref = tuple(t.clone() for t in host)
+    dev = tuple(t.to("flagos:0") for t in host)
+    states = ((1.0, 1), (2.0, 0), (0.5, 0), (0.5, 1), (0.125, 0))
+    for flag, state in zip((0.0, 0.0, 1.0, 0.0, 1.0), states, strict=True):
+        for scale, tracker, found in (ref, dev):
+            found.fill_(flag)
+            result = torch._amp_update_scale_(scale, tracker, found, 2.0, 0.25, 2)
+            assert result is scale and (scale.item(), tracker.item()) == state
+    for scale, tracker, found in (ref, dev):
+        for value, tensor in ((2.0**100, scale), (1, tracker), (0.0, found)):
+            tensor.fill_(value)
+        result = torch._amp_update_scale_(scale, tracker, found, 2.0**32, 0.25, 2)
+        assert result is scale and (scale.item(), tracker.item()) == (2.0**100, 0)
+    assert all(t.device == torch.device("flagos:0") for t in dev)
+    assert all(torch.equal(a.cpu(), b) for a, b in zip(dev, ref, strict=True))
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+@torch.no_grad()
+@pytest.mark.parametrize(("reduction", "scalar"), [(0, False), (1, True), (2, True)])
+def test_mse_loss_backward_reductions_match_cpu(reduction, scalar, strict_routes):
+    op = torch.ops.aten.mse_loss_backward
+    host = torch.tensor([[1.0, -2.0, 3.0, -4.0], [0.5, -1.5, 2.5, -3.5]])
+    target = torch.tensor([[0.0, 1.0, -1.0, 2.0], [-0.5, 0.5, 0.0, 1.0]])
+    grad_host = torch.tensor(0.25) if scalar else torch.full_like(host, 0.5)
+    expected = op(grad_host, host, target, reduction)
+    inputs = (grad_host.to("flagos:0"), host.to("flagos:0"), target.to("flagos:0"))
+    actual = op(*inputs, reduction)
+    assert actual.device == inputs[1].device == torch.device("flagos:0")
+    assert all(actual.data_ptr() != tensor.data_ptr() for tensor in inputs)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+@torch.no_grad()
+def test_add_out_alias_and_overlap(strict_routes):
+    host = torch.arange(12, dtype=torch.float32).reshape(3, 4).t()
+    value = host.to("flagos:0")
+    initial = value.data_ptr(), value.stride()
+    scalar = torch.tensor(1.5)
+    assert torch.add(value, scalar, alpha=-2, out=value) is value
+    assert (value.data_ptr(), value.stride()) == initial
+    torch.testing.assert_close(value.cpu(), host - 3, rtol=0, atol=0)
+
+    flat = value.t().contiguous().view(-1)
+    with pytest.raises(RuntimeError):
+        torch.add(flat[:-1], flat[:-1], out=flat[1:])
+    with pytest.raises(RuntimeError):
+        torch.add(value, value, out=torch.empty_like(value, dtype=torch.int32))
+    torch.testing.assert_close(value.cpu(), host - 3, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+def test_explicit_philox_aborted_capture_preserves_offset(strict_routes):
+    rng = torch.ops.torch_fl_rng
+    generator = rng.make(0).manual_seed(17)
+    stream = torch.Stream(device="flagos:0")
+    graph = torch.flagos.CUDAGraph()
+    with stream:
+        out = torch.empty(64, device="flagos:0")
+        assert rng.normal_(out, generator, 0.0, 1.0)
+        stream.synchronize()
+        state = generator.get_state()
+        with pytest.raises(RuntimeError, match="generator state"):
+            graph.capture(generator.get_state)
+        with pytest.raises(RuntimeError, match="generator state"):
+            graph.capture(lambda: rng.normal_(out, generator, 0.0, 1.0))
+        assert torch.equal(generator.get_state(), state)
+        assert rng.normal_(out, generator, 0.0, 1.0)
+        stream.synchronize()
+        assert not torch.equal(generator.get_state(), state)
+    graph.reset()
