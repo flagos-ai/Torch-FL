@@ -120,8 +120,12 @@ class device:
 
 @torch.compiler.assume_constant_result
 def is_available() -> bool:
+    # CPU graphs also probe the registered accelerator. With no visible GPU,
+    # loading device-specific Native Host modules would fail during tracing.
+    if device_count() == 0:
+        return False
     _ensure_accelerator_ready()
-    return _C._get_device_count() > 0
+    return True
 
 
 def device_count() -> int:

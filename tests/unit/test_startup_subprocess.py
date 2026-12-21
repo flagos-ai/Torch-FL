@@ -261,6 +261,29 @@ assert torch._C._get_privateuse1_backend_name() == 'flagos'
     )
 
 
+def test_nvidia_lazy_native_host_without_visible_devices(monkeypatch):
+    _require_torch()
+    if not _installed_platform_module()["build_info"]().uses_nvidia_sdk:
+        pytest.skip("requires an NVIDIA SDK Native Host build")
+    _require_declared_entry_point()
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setenv("FLAGOS_NVIDIA_LAZY_INIT", "1")
+    _run(
+        """
+import sys
+import torch
+
+assert torch._C._get_privateuse1_backend_name() == "flagos"
+assert not torch.flagos.is_available()
+assert not torch.accelerator.is_available()
+assert "flag_gems" not in sys.modules
+assert (torch.tensor([1.0]) + 2).item() == 3
+""",
+        "full",
+        autoload="1",
+    )
+
+
 @pytest.mark.parametrize(
     "first_use",
     ["factory", "alias", "transfer", "aten", "strided", "audit", "threads", "compile"],
