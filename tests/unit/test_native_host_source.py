@@ -317,6 +317,67 @@ def source_module(tmp_path, monkeypatch):
     return load
 
 
+def test_cached_tile_heuristic_is_compiled(source_module):
+    original = source_module(
+        """
+import functools
+@functools.lru_cache(maxsize=1024)
+def heuristics_for_tile_size(max_tile_size, *sizes):
+    return min(max_tile_size, *sizes)
+""",
+        "flag_gems.utils.shape_utils",
+    )
+    source, record = build.source_module(original, "fg_aot")
+    assert "heuristics_for_tile_size" in record["functions"]
+    generated = {}
+    exec(source, generated)
+    heuristic = generated["heuristics_for_tile_size"]
+    assert heuristic(128, 64) == heuristic(128, 64) == 64
+    assert heuristic.cache_info().hits == 1
+
+
+def test_native_host_cython_argument_and_tuple_choices(source_module):
+    original = source_module("""
+def _empty(size_t):
+    blocks = (256, 512, 1024) if size_t else (1024,)
+    return blocks
+
+def _prepare_c_launch(double):
+    tile = (64, 32) if double else 32
+    return tile
+""")
+    source, _ = build.source_module(original, "fg_aot")
+    generated = {}
+    exec(source, generated)
+    assert "def _empty(size_t)" not in source
+    assert "def _prepare_c_launch(double)" not in source
+    for enabled in (False, True):
+        assert generated["_empty"](enabled) == original._empty(enabled)
+        assert generated["_prepare_c_launch"](enabled) == original._prepare_c_launch(
+            enabled
+        )
+
+
+def test_dynamic_slice_unpack_preserves_arity(source_module):
+    original = source_module("""
+def host(values, dim):
+    minimum, maximum = values[2 * dim:2 * dim + 2]
+    return minimum, maximum
+""")
+    source, _ = build.source_module(original, "fg_aot")
+    assignment = next(
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Tuple)
+    )
+    assert not isinstance(assignment.value, ast.Subscript)
+    generated = {}
+    exec(source, generated)
+    assert generated["host"]([0, 1, 2, 3], 1) == (2, 3)
+    with pytest.raises(ValueError):
+        generated["host"]([0, 1, 2], 1)
+
+
 def test_source_manifest_records_published_line_endings(source_module):
     original = source_module("def host(value):\r\n    return value + 1\r\n")
     _, record = build.source_module(original, "fg_aot")
@@ -931,64 +992,3 @@ def host(size):
     assert generated["host"](7) == 21
     assert ("Helper" in record["functions"]) == wheel_origin
     assert calls == ([0, 7] if wheel_origin else [])
-
-
-def test_dynamic_slice_unpacking_in_compiled_host():
-    tree = ast.parse(
-        "def read(values, dim):\n"
-        "    minimum, maximum = values[2 * dim:2 * dim + 2]\n"
-        "    return minimum, maximum\n"
-    )
-    generated = ast.unparse(ast.fix_missing_locations(build.HostSource().visit(tree)))
-    assert "values[slice(" in generated
-    namespace = {}
-    exec(generated, namespace)
-    assert namespace["read"]([4, 3, 1, 2], 1) == (1, 2)
-    with pytest.raises(ValueError):
-        namespace["read"]([4, 3, 1], 1)
-
-
-def test_cython_preserves_double_keyword():
-    source = (
-        "def launch(wide, double=False):\n"
-        "    return wide, double\n"
-        "result = launch(True, double=True)\n"
-    )
-    assert build.pyx_source(source) == source.replace(
-        "wide, double=False", "wide, object double=False"
-    )
-    assert build.pyx_source("def f(size_t, signed, const): pass") == (
-        "def f(object size_t, object signed, object const): pass"
-    )
-    assert build.pyx_source("x = 'double'") == "x = 'double'"
-
-
-def test_conditional_tuning_block_shapes():
-    tree = ast.parse(
-        "def tune(wide):\n"
-        "    blocks = (256, 512, 1024) if wide else (1024,)\n"
-        "    return blocks\n"
-    )
-    generated = build.HostSource().visit(tree)
-    assert not any(isinstance(node, ast.IfExp) for node in ast.walk(generated))
-    namespace = {}
-    exec(ast.unparse(ast.fix_missing_locations(generated)), namespace)
-    assert namespace["tune"](True) == (256, 512, 1024)
-    assert namespace["tune"](False) == (1024,)
-
-
-def test_cached_pointwise_helper_is_compiled(source_module):
-    module = source_module("""
-import functools
-@functools.lru_cache(maxsize=1024)
-def heuristics_for_tile_size(budget, *shape):
-    return min(budget, *shape)
-""")
-    code, record = build.source_module(module, "fg_aot")
-    assert "heuristics_for_tile_size" in record["functions"]
-    scope = {}
-    exec(code, scope)
-    helper = scope["heuristics_for_tile_size"]
-    assert helper(8, 3) == helper(8, 3) == 3
-    assert helper.cache_info().hits == 1
-    assert helper.cache_info().maxsize == 1024

@@ -147,6 +147,24 @@ def test_complex_views_share_device_storage(shape, stride, offset):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_complex_out_broadcast_preserves_strided_storage(dtype):
+    real = torch.arange(6, dtype=dtype).reshape(2, 3)[:, :1]
+    imag = torch.arange(3, dtype=dtype)
+    expected = torch.complex(real, imag)
+    storage = torch.zeros((3, 4), dtype=expected.dtype).to("flagos:0")
+    out = storage[:, 1::2].t()
+    pointer = out.data_ptr()
+    result = torch.complex(real.to(out.device), imag.to(out.device), out=out)
+    assert result is out and result.data_ptr() == pointer
+    assert result.device == storage.device and result.stride() == (2, 4)
+    torch.testing.assert_close(result.cpu(), expected)
+    torch.testing.assert_close(
+        storage[:, ::2].cpu(), torch.zeros(3, 2, dtype=out.dtype)
+    )
+
+
+@pytest.mark.anyplatform
 def test_complex_views_preserve_gradients():
     host = torch.arange(12, dtype=torch.float32).reshape(2, 3, 2)
     weights = (host - 5) / 4

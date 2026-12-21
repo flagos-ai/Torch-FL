@@ -6,5 +6,6 @@
 
   m.impl("cat", WrapperCat);
   m.impl("embedding_dense_backward", WrapperEmbeddingDenseBackward);
+  m.impl("index_select", WrapperIndexSelect);
   m.impl("mean.dim", WrapperMeanDim);
   m.impl("mul_.Tensor", WrapperMulInplaceTensor);
