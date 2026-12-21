@@ -1368,7 +1368,7 @@ def gen_flaggems_python_kernel(
         if op == "relu":
             # FlagGems 5.5 selects zero for NaN. Preserve NaNs and signed zero.
             prelude += (
-                "#if defined(USE_MACA)\n"
+                "#if defined(USE_MACA) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))\n"
                 "  if (self.is_floating_point())\n"
                 "    return at::where(self.lt(0), at::zeros_like(self), self);\n"
                 "#endif\n"
@@ -1563,6 +1563,10 @@ def gen_flaggems_python_kernel(
             )
         elif op == "add.Tensor":
             prelude += (
+                "#if defined(USE_DCU) || defined(USE_MACA) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))\n"
+                "  if (!alpha.isIntegral(false))\n"
+                "    at::native::alpha_check(at::result_type(self, other), alpha);\n"
+                "#endif\n"
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 "  if ((!PreferHostPrograms() || ::flagos::nvidia::HighRankBFloat16(self, other)) &&\n"
                 "      (self.scalar_type() != at::kLong || alpha.isIntegral(false)) &&\n"
@@ -1571,10 +1575,6 @@ def gen_flaggems_python_kernel(
                 "            ::flagos::nvidia::BinaryOp::Add, self, other); result.defined())\n"
                 "      return result;\n"
                 "  }\n"
-                "#endif\n"
-                "#if defined(USE_DCU) || defined(USE_MACA)\n"
-                "  if (!alpha.isIntegral(false))\n"
-                "    at::native::alpha_check(at::result_type(self, other), alpha);\n"
                 "#endif\n"
                 "#if defined(USE_ASCEND) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 "  // The published BF16 add corrupts values for dense matrices with different strides.\n"
