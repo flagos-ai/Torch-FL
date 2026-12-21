@@ -144,6 +144,12 @@ static bool GemsCopyType(at::ScalarType type) {
 }
 
 static bool CanCopyTypesOnDevice(at::ScalarType src, at::ScalarType dst) {
+#if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (src == at::kDouble || dst == at::kDouble) {
+    return (src == at::kFloat || src == at::kDouble) &&
+        (dst == at::kFloat || dst == at::kDouble);
+  }
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (dst == at::kDouble) {
     // Mixed-dtype extrema need to promote device operands to the ATen result dtype.
@@ -211,6 +217,12 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
        (dst_type != at::kFloat && dst_type != at::kHalf))) return false;
 #endif
   if (src.is_complex() || dst.is_complex()) {
+#if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)
+    // Cast both interleaved components with the same device copy kernel.
+    if (src.is_complex() && dst.is_complex()) {
+      return TryGemsDeviceCopy(at::native::view_as_real(src), at::native::view_as_real(dst));
+    }
+#endif
 #if defined(FLAGOS_NATIVE_HOSTS) && (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU))
     if (src_type == dst_type) {
       return TryGemsDeviceCopy(at::native::view_as_real(src), at::native::view_as_real(dst));

@@ -45,6 +45,12 @@
 #include "index_bounds.h"
 #include "backends/soft_lowp/format.h"
 #include "backends/soft_lowp/ops.h"
+#if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)
+#include <ATen/ExpandUtils.h>
+#include <ATen/MemoryOverlap.h>
+#include <ATen/native/Resize.h>
+#include <ATen/ops/view_as_real_native.h>
+#endif
 #if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(FLAGOS_ACCEL_CUDA) || \
     (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)))
 #include <ATen/Context.h>
@@ -1353,6 +1359,29 @@ at::Tensor FlagosPrivAddScalar(
 }
 #endif
 
+#if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)
+at::Tensor& DeviceComplexOut(
+    const at::Tensor& real, const at::Tensor& imag, at::Tensor& out) {
+  const auto dtype = real.scalar_type();
+  TORCH_CHECK(dtype == at::kFloat || dtype == at::kDouble || dtype == at::kHalf,
+              "complex expects Half, Float or Double inputs");
+  TORCH_CHECK(imag.scalar_type() == dtype && out.scalar_type() == c10::toComplexType(dtype),
+              "complex expects matching real and imaginary dtypes and corresponding complex output");
+  TORCH_CHECK(real.device() == imag.device() && real.device() == out.device(),
+              "complex expects all tensors on the same device");
+  const auto shape = at::infer_size(real.sizes(), imag.sizes());
+  at::assert_no_overlap(out, real);
+  at::assert_no_overlap(out, imag);
+  at::native::resize_output(out, shape);
+  at::assert_no_internal_overlap(out);
+  if (out.numel() == 0) return out;
+  auto parts = at::native::view_as_real(out);
+  parts.select(-1, 0).copy_(real.expand(shape));
+  parts.select(-1, 1).copy_(imag.expand(shape));
+  return out;
+}
+#endif
+
 bool HasCompatibleShallowCopyType(
     const at::Tensor& self, const at::Tensor& from) {
   const auto self_keys = self.key_set();
@@ -1393,6 +1422,9 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("unfold", WrapperUnfold);
   m.impl("contiguous", WrapperContiguous);
   m.impl("clone", WrapperClone);
+#if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)
+  m.impl("complex.out", DeviceComplexOut);
+#endif
   m.impl("_to_copy", WrapperToCopy);
   m.impl("index_put_", WrapperIndexPut_);
   m.impl("_index_put_impl_", WrapperIndexPutImpl_);
