@@ -215,10 +215,6 @@
         "FLAGOS_BUILD_TILEOPS": false
       },
       "pins": {
-        "FLAGOS_BUILD_VENDOR": {
-          "value": true,
-          "reason": "xdnn_pytorch is the only operator library the XPU SDK provides"
-        },
         "FLAGOS_BUILD_FLAGGEMS_CPP": {
           "value": false,
           "reason": "no FlagGems liboperators.so exists for the XPU SDK"

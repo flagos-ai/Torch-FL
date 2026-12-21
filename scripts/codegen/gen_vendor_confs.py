@@ -4212,6 +4212,17 @@ def build_all(conf_dir: Path) -> dict:
     return out
 
 
+def render_kunlunxin_without_xdnn(base: dict) -> str:
+    """Only the standalone FlagGems fragment is compiled without XDNN."""
+    fragment = CSRC_DIR / "backends/kunlunxin/generated/kunlunxin_flaggems_register.inc"
+    available = registered_impls(fragment) & native_measured_python_ops("kunlunxin")
+    routes = {
+        op: "flaggems" if op in available and route == "flaggems" else "none"
+        for op, route in base.items()
+    }
+    return render("kunlunxin", "", routes, include_gap_notes=False)
+
+
 def native_host_routes(platform: str, base: dict) -> dict:
     """Derive native-host routes from the ordinary platform's generated table."""
     python_ops = flaggems_python_ops_for(platform)

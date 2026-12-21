@@ -3,7 +3,9 @@
 
 """Exercise the CI-only Torch cleanup without modifying any interpreter."""
 
+import importlib.metadata
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -180,3 +182,51 @@ def test_reintroduced_untracked_plugin(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="torch-xmlir"):
         ci.verify("2.10.0")
+
+
+@pytest.mark.parametrize("shadow", ["", "metadata", "triton", "version"])
+def test_ppu_rejects_image_flagtree(monkeypatch, shadow):
+    hook = (ROOT / ".github/scripts/hooks/set_env_thead.sh").read_text()
+    check = (
+        hook.split('"$VENV_SITE" "$FLAGTREE_VERSION"', 1)[1]
+        .split("\n", 1)[1]
+        .split("\nPY\n", 1)[0]
+    )
+    site = Path("/venv/site-packages")
+    stale = Path("/opt/flagtree")
+    monkeypatch.setattr(sys, "argv", ["-", str(site), "1.2.3"])
+    dist = SimpleNamespace(
+        version="1.2.2" if shadow == "version" else "1.2.3",
+        locate_file=lambda _: stale if shadow == "metadata" else site,
+    )
+    monkeypatch.setattr(importlib.metadata, "distribution", lambda name: dist)
+    triton = (stale if shadow == "triton" else site) / "triton/__init__.py"
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name: SimpleNamespace(origin=triton)
+    )
+    if shadow:
+        with pytest.raises(RuntimeError, match="Unexpected FlagTree"):
+            exec(check, {})
+    else:
+        exec(check, {})
+
+
+def test_later_bash_steps_keep_cpu_interpreter_and_target(tmp_path):
+    python = tmp_path / "cpu env/bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    env = dict(
+        os.environ,
+        BASH_ENV=str(ROOT / ".github/scripts/lib/ci_python_env.sh"),
+        TORCH_FL_PREVIOUS_BASH_ENV="",
+        TORCH_FL_CPU_PYTHON=str(python),
+        PYTHONPATH="/test-target",
+        PATH="/flagos/bin:/usr/bin:/bin",
+    )
+    probe = ["bash", "-ec", 'command -v python; echo "$PYTHONPATH"']
+    result = subprocess.run(probe, env=env, capture_output=True, text=True, check=True)
+    assert result.stdout.splitlines() == [str(python), "/test-target"]
+    python.unlink()
+    missing = subprocess.run(probe, env=env, capture_output=True, text=True)
+    assert missing.returncode != 0
+    assert "Missing CPU Torch interpreter" in missing.stderr
