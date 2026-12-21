@@ -286,7 +286,28 @@ bool TryAddInplace(at::Tensor& self, const at::Tensor& other) {
   return BinaryImpl(BinaryOp::Add, self, other, true).defined();
 }
 
-bool TryFillLong(at::Tensor& output, const c10::Scalar& value) {
+bool TryZeroDense(at::Tensor& output) {
+  const auto device = output.device();
+  const auto dtype = output.scalar_type();
+  if (!OrderedTensor(output, device, dtype) || output.is_nested() || output.is_conj() ||
+      output._is_zerotensor() || !output.is_non_overlapping_and_dense()) return false;
+  if (dtype != at::kHalf && dtype != at::kBFloat16 && dtype != at::kFloat &&
+      dtype != at::kDouble && !c10::isIntegralType(dtype, true)) return false;
+  if (!output.numel()) return true;
+  const c10::DeviceGuard guard(device);
+  // data_ptr includes the storage offset. Dense permutations cover the same
+  // byte range as a contiguous view, including a narrow of a larger allocation.
+  const auto status = cudaMemsetAsync(output.mutable_data_ptr(), 0, output.nbytes(),
+                                      CurrentStream(device));
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA dense zero failed: ", cudaGetErrorString(status));
+  return true;
+}
+
+bool TryFillScalar(at::Tensor& output, const c10::Scalar& value) {
+  if (value.isIntegral(true) || value.isFloatingPoint()) {
+    const auto scalar = value.toDouble();
+    if (scalar == 0 && !std::signbit(scalar)) return TryZeroDense(output);
+  }
   const auto device = output.device();
   if (!value.isIntegral(false) || !OrderedTensor(output, device, at::kLong) ||
       output.is_nested() || output._is_zerotensor() ||

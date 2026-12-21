@@ -2101,7 +2101,7 @@ at::Tensor & FillTensorOutKernelPython(const at::Tensor & self, const at::Tensor
 static TypedSourceSlot FillInplaceScalarFnSource("aten::fill_.Scalar", "flag_gems.fill_scalar_", "c43fa1092efd7ee41c539dabfb87cd1b004e7818884d6947dd6310221504a0ed", "{\"abi\": \"c43fa1092efd7ee41c539dabfb87cd1b004e7818884d6947dd6310221504a0ed\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.fill_scalar_\", \"op\": \"aten::fill_.Scalar\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & FillInplaceScalarKernelPython(at::Tensor & self, const at::Scalar & value) {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
-  if (!PreferHostPrograms() && ::flagos::nvidia::TryFillLong(self, value)) return self;
+  if (!PreferHostPrograms() && ::flagos::nvidia::TryFillScalar(self, value)) return self;
 #endif
   auto result = FillInplaceScalarFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.fill_scalar_", {self, value}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(value));
   self.copy_(result);
@@ -4572,7 +4572,7 @@ at::Tensor ScalarTensorKernelPython(const at::Scalar & s, ::std::optional<at::Sc
   if (!PreferHostPrograms() && dtype == at::kLong && device && device->is_privateuseone() &&
       layout.value_or(at::kStrided) == at::kStrided && !pin_memory.value_or(false) && s.isIntegral(false)) {
     auto result = at::empty({}, at::TensorOptions().device(*device).dtype(at::kLong));
-    if (::flagos::nvidia::TryFillLong(result, s)) return result;
+    if (::flagos::nvidia::TryFillScalar(result, s)) return result;
   }
 #endif
   auto result = ([&]() { if (!ScalarTensorFnSource.Available()) return CallPythonOp_Factory("flag_gems.scalar_tensor", {s}, dtype, device); const auto _native_target = TypedSourceFactoryDevice(device); return ScalarTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Factory("flag_gems.scalar_tensor", {s}, dtype, device); }, static_cast<const at::Scalar&>(s), static_cast<const std::optional<at::ScalarType>&>(dtype), static_cast<const c10::Device&>(_native_target), static_cast<const at::Layout&>(at::kStrided), static_cast<const std::nullopt_t&>(std::nullopt)); }());
@@ -5635,6 +5635,9 @@ at::Tensor & XlogyInplaceTensorKernelPython(at::Tensor & self, const at::Tensor 
 
 static TypedSourceSlot ZeroInplaceFnSource("aten::zero_", "flag_gems.zero_", "a3d9de42982b9569f962739a097f8e9a4711621f4375de5532eb264328e77274", "{\"abi\": \"a3d9de42982b9569f962739a097f8e9a4711621f4375de5532eb264328e77274\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.zero_\", \"op\": \"aten::zero_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & ZeroInplaceKernelPython(at::Tensor & self) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (!PreferHostPrograms() && ::flagos::nvidia::TryZeroDense(self)) return self;
+#endif
   auto result = ZeroInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.zero_", {self}); }, static_cast<const at::Tensor&>(self));
   self.copy_(result);
   return self;
@@ -5642,6 +5645,11 @@ at::Tensor & ZeroInplaceKernelPython(at::Tensor & self) {
 
 static TypedSourceSlot ZerosFnSource("aten::zeros", "flag_gems.zeros", "17ad9a8e1a7bb68f2b1fe9e30d03d06d5bbc37fcf9618d17b6ba89a85b34ee81", "{\"abi\": \"17ad9a8e1a7bb68f2b1fe9e30d03d06d5bbc37fcf9618d17b6ba89a85b34ee81\", \"arguments\": [{\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.zeros\", \"op\": \"aten::zeros\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ZerosKernelPython(at::IntArrayRef size, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (!PreferHostPrograms() && device && device->is_privateuseone() &&
+      layout.value_or(at::kStrided) == at::kStrided && !pin_memory.value_or(false))
+    return at::empty(size, dtype, layout, device, pin_memory, std::nullopt).zero_();
+#endif
   auto result = ([&]() { if (!ZerosFnSource.Available()) return CallPythonOp_Factory("flag_gems.zeros", {size}, dtype, device); const auto _native_target = TypedSourceFactoryDevice(device); return ZerosFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Factory("flag_gems.zeros", {size}, dtype, device); }, static_cast<const at::IntArrayRef&>(size), static_cast<const std::optional<at::ScalarType>&>(dtype), static_cast<const c10::Device&>(_native_target), static_cast<const at::Layout&>(at::kStrided), static_cast<const std::nullopt_t&>(std::nullopt)); }());
   UnboxToFlagos(result);
   return result;
@@ -5649,6 +5657,12 @@ at::Tensor ZerosKernelPython(at::IntArrayRef size, ::std::optional<at::ScalarTyp
 
 static TypedSourceSlot ZerosLikeFnSource("aten::zeros_like", "flag_gems.zeros_like", "4d8a2054626b536ce9c041db710bebc549925a104f3820fdca81a6e097e21147", "{\"abi\": \"4d8a2054626b536ce9c041db710bebc549925a104f3820fdca81a6e097e21147\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}, {\"keyword\": \"memory_format\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.zeros_like\", \"op\": \"aten::zeros_like\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ZerosLikeKernelPython(const at::Tensor & self, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory, ::std::optional<at::MemoryFormat> memory_format) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (!PreferHostPrograms() && device.value_or(self.device()).is_privateuseone() &&
+      self.layout() == at::kStrided && !self.is_nested() && !self.has_names() &&
+      layout.value_or(at::kStrided) == at::kStrided && !pin_memory.value_or(false))
+    return at::empty_like(self, dtype, layout, device, pin_memory, memory_format).zero_();
+#endif
   auto result = ([&]() { if (!ZerosLikeFnSource.Available()) return CallPythonOp_LikeFactory("flag_gems.zeros_like", {self}, dtype, device); const auto _native_target = TypedSourceFactoryDevice(device, &self); return ZerosLikeFnSource.Call<at::Tensor>([&]() { return CallPythonOp_LikeFactory("flag_gems.zeros_like", {self}, dtype, device); }, static_cast<const at::Tensor&>(self), static_cast<const std::optional<at::ScalarType>&>(dtype), static_cast<const c10::Device&>(_native_target), static_cast<const at::Layout&>(at::kStrided), static_cast<const std::nullopt_t&>(std::nullopt), static_cast<const std::nullopt_t&>(std::nullopt)); }());
   UnboxToFlagos(result);
   return result;

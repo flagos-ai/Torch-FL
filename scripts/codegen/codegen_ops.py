@@ -1573,10 +1573,33 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        elif op == "zero_":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms() && ::flagos::nvidia::TryZeroDense(self)) return self;\n"
+                "#endif\n"
+            )
+        elif op == "zeros":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms() && device && device->is_privateuseone() &&\n"
+                "      layout.value_or(at::kStrided) == at::kStrided && !pin_memory.value_or(false))\n"
+                "    return at::empty(size, dtype, layout, device, pin_memory, std::nullopt).zero_();\n"
+                "#endif\n"
+            )
+        elif op == "zeros_like":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms() && device.value_or(self.device()).is_privateuseone() &&\n"
+                "      self.layout() == at::kStrided && !self.is_nested() && !self.has_names() &&\n"
+                "      layout.value_or(at::kStrided) == at::kStrided && !pin_memory.value_or(false))\n"
+                "    return at::empty_like(self, dtype, layout, device, pin_memory, memory_format).zero_();\n"
+                "#endif\n"
+            )
         elif op == "fill_.Scalar":
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
-                "  if (!PreferHostPrograms() && ::flagos::nvidia::TryFillLong(self, value)) return self;\n"
+                "  if (!PreferHostPrograms() && ::flagos::nvidia::TryFillScalar(self, value)) return self;\n"
                 "#endif\n"
             )
         elif op == "scalar_tensor":
@@ -1585,7 +1608,7 @@ def gen_flaggems_python_kernel(
                 "  if (!PreferHostPrograms() && dtype == at::kLong && device && device->is_privateuseone() &&\n"
                 "      layout.value_or(at::kStrided) == at::kStrided && !pin_memory.value_or(false) && s.isIntegral(false)) {\n"
                 "    auto result = at::empty({}, at::TensorOptions().device(*device).dtype(at::kLong));\n"
-                "    if (::flagos::nvidia::TryFillLong(result, s)) return result;\n"
+                "    if (::flagos::nvidia::TryFillScalar(result, s)) return result;\n"
                 "  }\n"
                 "#endif\n"
             )
@@ -3280,6 +3303,10 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("silu", "functional_pure", set()),
         ("sqrt", "functional_pure", set()),
         ("full", "factory", {"size", "fill_value"}),
+        ("zero_", "inplace", set()),
+        ("fill_.Scalar", "inplace", set()),
+        ("zeros", "factory", {"size"}),
+        ("zeros_like", "like_factory", {"self"}),
         ("index_copy_", "inplace", set()),
         ("nll_loss_backward", "functional_pure", set()),
         ("_log_softmax_backward_data", "functional_pure", {"input_dtype"}),
@@ -3343,6 +3370,10 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "silu": "silu",
                 "sqrt": "sqrt",
                 "full": "full",
+                "zero_": "zero_",
+                "fill_.Scalar": "fill_scalar_",
+                "zeros": "zeros",
+                "zeros_like": "zeros_like",
                 "index_copy_": "index_copy_",
                 "nll_loss_backward": "nll_loss_backward",
                 "_log_softmax_backward_data": "log_softmax_backward",

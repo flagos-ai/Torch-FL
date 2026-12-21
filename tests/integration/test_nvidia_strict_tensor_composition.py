@@ -60,6 +60,64 @@ def test_repeat_interleave_rejects_negative_counts():
 
 
 @pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.float,
+        torch.bfloat16,
+        torch.half,
+        torch.double,
+        torch.long,
+        torch.int,
+        torch.bool,
+    ],
+)
+def test_dense_zero_views_and_factories(dtype):
+    host = torch.ones((9, 7), dtype=dtype)
+    stream = torch.flagos.Stream()
+    with torch.flagos.stream(stream):
+        base = host.to("flagos:0")
+        view = base[1:4].t()
+        other = base[5:8]
+        ptr = view.data_ptr()
+        before = enqueue_origins()
+        assert view.zero_() is view
+        assert other.fill_(0.0) is other
+        assert base[:0].zero_().numel() == 0
+        like = torch.zeros_like(view)
+        plain = torch.zeros((5, 7), device=base.device, dtype=dtype)
+        assert enqueue_origins() == before
+        assert view.data_ptr() == ptr and view.storage_offset() == 7
+        assert like.device == plain.device == base.device
+        assert like.dtype == plain.dtype == dtype
+        assert like.stride() == view.stride() and like.data_ptr() != ptr
+        host[1:4].zero_()
+        host[5:8].zero_()
+        # Check the entire allocation, including the three rows outside both views.
+        assert torch.equal(base.cpu(), host)
+        for x in (like, plain):
+            assert not x.cpu().contiguous().view(torch.uint8).any()
+        if dtype.is_floating_point:
+            view.fill_(-0.0)
+            assert torch.signbit(view.cpu()).all()
+            view.fill_(0.0)
+            assert not torch.signbit(view.cpu()).any()
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
+def test_zero_factory_memory_format():
+    x = torch.empty((2, 3, 4, 5), device="flagos:0")
+    before = enqueue_origins()
+    y = torch.zeros_like(x, dtype=torch.bfloat16, memory_format=torch.channels_last)
+    z = torch.zeros_like(y, memory_format=torch.contiguous_format)
+    assert enqueue_origins() == before
+    assert y.dtype == z.dtype == torch.bfloat16
+    assert y.is_contiguous(memory_format=torch.channels_last) and z.is_contiguous()
+    for out in (y, z):
+        assert not out.cpu().contiguous().view(torch.uint8).any()
+
+
+@pytest.mark.skipif(not build_info().uses_nvidia_sdk, reason="requires NVIDIA SDK")
 @pytest.mark.parametrize("value", [-(2**63), -7, 0, 2**63 - 1])
 def test_dense_long_fill_and_scalar_factory(value):
     stream = torch.flagos.Stream()
