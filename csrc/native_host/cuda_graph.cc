@@ -65,10 +65,21 @@ Error_t cuda_graph_device_malloc(void** ptr, size_t size) {
   cudaStreamCaptureMode previous = cudaStreamCaptureModeRelaxed;
   check_cuda(cudaThreadExchangeStreamCaptureMode(&previous),
              "Failed to enable allocation in CUDA Graph capture");
-  const auto allocation = cudaMalloc(ptr, size);
+#if defined(USE_KUNLUNXIN)
+  // The XPU allocator can only free addresses registered by ::Malloc.
+  Error_t allocation;
+  try {
+    allocation = ::Malloc(ptr, size);
+  } catch (...) {
+    cudaThreadExchangeStreamCaptureMode(&previous);
+    throw;
+  }
+#else
+  const auto allocation = cudaMalloc(ptr, size) == cudaSuccess ? Success : ErrorMemoryAllocation;
+#endif
   check_cuda(cudaThreadExchangeStreamCaptureMode(&previous),
              "Failed to restore CUDA stream capture mode");
-  return allocation == cudaSuccess ? Success : ErrorMemoryAllocation;
+  return allocation;
 }
 
 bool cuda_graph_capture_active() noexcept {
@@ -95,7 +106,7 @@ void check_cuda_graph_rng() {
 struct NativeCudaGraph::State {
   int device{-1};
   cudaStream_t capture_stream{nullptr};
-#if defined(FLAGOS_ACCEL_PPU)
+#if defined(FLAGOS_ACCEL_PPU) || defined(USE_KUNLUNXIN)
   cudaStream_t last_replay_stream{nullptr};
 #endif
   cudaGraphExec_t executable{nullptr};
@@ -197,8 +208,13 @@ void NativeCudaGraph::end_capture() {
   const std::unique_ptr<std::remove_pointer_t<cudaGraph_t>, decltype(&cudaGraphDestroy)>
       owned_graph(graph, &cudaGraphDestroy);
   check_cuda(status, "Failed to end CUDA Graph capture");
+#if defined(USE_KUNLUNXIN)
+  check_cuda(cudaGraphInstantiate(&state.executable, graph, nullptr, nullptr, 0),
+             "Failed to instantiate XRE graph");
+#else
   check_cuda(cudaGraphInstantiateWithFlags(&state.executable, graph, 0),
              "Failed to instantiate CUDA Graph");
+#endif
   check_cuda(cudaEventCreateWithFlags(&state.completion, cudaEventDisableTiming),
              "Failed to create CUDA Graph completion event");
 }
@@ -212,7 +228,7 @@ void NativeCudaGraph::replay() {
   const auto stream = current_cuda_stream(state.device);
   TORCH_CHECK(!cuda_stream_capture_id(reinterpret_cast<Stream_t>(stream)),
               "CUDA Graph replay requires a stream outside capture");
-#if defined(FLAGOS_ACCEL_PPU)
+#if defined(FLAGOS_ACCEL_PPU) || defined(USE_KUNLUNXIN)
   // Keep one ordered replay chain when the caller changes SDK streams.
   if (state.launched && stream != state.last_replay_stream) {
     check_cuda(cudaStreamWaitEvent(stream, state.completion, 0),
@@ -227,7 +243,7 @@ void NativeCudaGraph::replay() {
     check_cuda(recorded, "Failed to record CUDA Graph replay completion");
   }
   state.launched = true;
-#if defined(FLAGOS_ACCEL_PPU)
+#if defined(FLAGOS_ACCEL_PPU) || defined(USE_KUNLUNXIN)
   state.last_replay_stream = stream;
 #endif
 }

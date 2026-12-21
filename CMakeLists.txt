@@ -413,12 +413,8 @@ elseif(_flagos_is_kunlunxin)
   # so no tensor is ever re-dispatched onto the CUDA dispatch key. XPU_ROOT is
   # therefore resolved for the xpu/ headers (never copied into the wheel).
   #
-  # The SDK's CUDA-shaped surface is kept for exactly one caller and one reason:
-  # csrc/runtime/hooks.h's isPinnedPtr() probes cudaPointerGetAttributes as the
-  # DDP fallback for pointers the flagos host allocator did not register, and
-  # that is why cuda_runtime.h and the libcudart shim are still on the include
-  # path and the link line. Neither carries a kernel and neither is reachable
-  # from the routing layer, so neither can re-introduce boxing.
+  # The SDK's CUDA-compatible runtime supplies the pinned-pointer probe and
+  # Native Host graph control. It does not dispatch ATen kernels to CUDA.
   flagos_resolve_sdk_root(XPU_ROOT "/usr/local/xpu" XPU_ROOT)
   flagos_resolve_sdk_root(XCUDART_ROOT "${XPU_ROOT}/so" XCUDART_ROOT)
   if(NOT EXISTS "${XPU_ROOT}/include/xpu/runtime.h")
@@ -459,10 +455,46 @@ elseif(_flagos_is_kunlunxin)
   )
   target_link_directories(cuda_runtime_compat INTERFACE
       "${_kunlun_cudart_dir}" "${XPU_LIB_DIR}")
-  # xpurt is the native runtime the kunlunxin/ sources and the xdnn op library
-  # actually call; cudart is the pinned-pointer probe in hooks.h. libxpurt.so
-  # carries SONAME libxpurt.so.2, so plain `xpurt` resolves against the SDK.
   target_link_libraries(cuda_runtime_compat INTERFACE cudart xpurt)
+
+  if(FLAGOS_NATIVE_HOSTS)
+    # Header declarations alone do not guarantee XRE exports the graph API.
+    # Use the selected SDK, never a system CUDA toolkit. Do not run device code.
+    include(CheckCXXSourceCompiles)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_INCLUDES "${XPU_ROOT}/include")
+    set(CMAKE_REQUIRED_LIBRARIES "${_kunlun_cudart_lib}")
+    unset(FLAGOS_XRE_GRAPH_API CACHE)
+    check_cxx_source_compiles([=[
+      #include <cuda_runtime_api.h>
+      int main() {
+        cudaStream_t s = nullptr;
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        cudaEvent_t event = nullptr;
+        cudaStreamCaptureStatus status;
+        unsigned long long id;
+        auto mode = cudaStreamCaptureModeThreadLocal;
+        cudaStreamBeginCapture(s, mode);
+        cudaStreamIsCapturing(s, &status);
+        cudaStreamGetCaptureInfo(s, &status, &id);
+        cudaThreadExchangeStreamCaptureMode(&mode);
+        cudaStreamEndCapture(s, &g);
+        cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0);
+        cudaGraphDestroy(g);
+        cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
+        cudaGraphLaunch(exec, s);
+        cudaEventRecord(event, s);
+        cudaStreamWaitEvent(s, event, 0);
+        cudaStreamSynchronize(s);
+        cudaEventSynchronize(event);
+        cudaEventDestroy(event);
+        return cudaGraphExecDestroy(exec);
+      }
+    ]=] FLAGOS_XRE_GRAPH_API)
+    cmake_pop_check_state()
+  endif()
 
   set(CUDA_RUNTIME_LIB cuda_runtime_compat)
 

@@ -77,12 +77,16 @@ For an in-place source checkout, use `setup.py build_ext --inplace` instead of
 - **`XDNN_ROOT`** must contain `libxdnn_pytorch.so` (directly or one level down
   in `lib/`) and `include/xdnn_pytorch/xdnn_pytorch.h`. It defaults to `XPU_ROOT`.
 - **`XCUDART_ROOT`** locates the CUDA-compat `libcudart.so*` shim (the SDK's own
-  `so/` directory on a P800 install). This is the *only* remaining CUDA-shaped
-  build input: `csrc/runtime/hooks.h`'s `isPinnedPtr()` probes
-  `cudaPointerGetAttributes` as the DDP fallback for pointers the flagos host
-  allocator did not register. Neither the header nor the shim carries a kernel
-  and neither is reachable from the routing layer, so neither can re-introduce
-  boxing.
+  `so/` directory on a P800 install). It supplies the pinned-pointer probe and
+  the CUDA-compatible graph API, not CUDA ATen dispatch.
+- With **`FLAGOS_BUILD_NATIVE_HOST=1`**, CMake checks whether the XRE headers
+  and runtime link the graph functions. If the probe succeeds,
+  `torch.flagos.CUDAGraph` can record warmed Native Host kernels and asynchronous
+  same-device copies on an explicit FlagOS stream. Keep input tensors alive
+  through replay and call `reset()` before releasing them. Blocking copies and
+  XDNN calls that use the SDK default queue are rejected during capture. This
+  does not imply graph support for every operator. Without these APIs, eager
+  execution remains available.
 - **`FLAGOS_BUILD_VENDOR=ON`** (pinned): xdnn is the only operator library the
   XPU SDK provides.
 - **`FLAGOS_BUILD_FLAGGEMS_CPP=OFF`** (pinned): no FlagGems `liboperators.so`
