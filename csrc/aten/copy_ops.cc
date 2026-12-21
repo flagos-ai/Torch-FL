@@ -31,7 +31,7 @@
 #include "device_boxing.h"
 #if defined(FLAGOS_NATIVE_HOSTS) && ( \
     defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU) || \
-    defined(USE_KUNLUNXIN) || defined(USE_ILUVATAR))
+    defined(USE_KUNLUNXIN) || defined(USE_ILUVATAR) || defined(USE_TSINGMICRO))
 #define FLAGOS_ASYNC_CONTIGUOUS_COPY 1
 #include "runtime/allocator/caching_device_allocator.h"
 #endif
@@ -416,6 +416,10 @@ bool TryAsyncContiguousCopy(
 #if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
   const bool captured =
       allocator->retain_copy_during_capture(src.device().index(), stream, src.storage(), dst.storage());
+#if defined(USE_TSINGMICRO)
+  TORCH_CHECK(captured || !c10::flagos::cuda_graph_capture_active(),
+              "TsingMicro graph copies must use the capture stream");
+#endif
 #endif
   TORCH_CHECK(
       ::MemcpyAsync(dst.data_ptr(), src.data_ptr(), nbytes, MemcpyDeviceToDevice,
@@ -488,6 +492,9 @@ class BlockingCopyGuard {
 #if defined(USE_ASCEND)
     TORCH_CHECK(!c10::flagos::AscendGraphAllocations::capturing(),
                 "Blocking copies are unavailable during ACLGraph capture");
+#elif defined(USE_TSINGMICRO) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+    TORCH_CHECK(!c10::flagos::cuda_graph_capture_active(),
+                "Blocking copies are unavailable during TsingMicro graph capture");
 #endif
     const auto device = on_device.device();
     if (device.is_privateuseone() && device.has_index()) {
@@ -556,6 +563,13 @@ class BlockingCopyGuard {
                 "flagos: could not resolve the device for a blocking copy");
     TORCH_CHECK(::StreamSynchronize(GetCurrentStreamForDevice(device)) == Success,
                 "flagos: could not synchronize the current copy stream");
+#elif defined(USE_TSINGMICRO) && defined(FLAGOS_NATIVE_HOSTS)
+    // Even the default FlagOS queue is an explicitly created TX stream.
+    int device = -1;
+    TORCH_CHECK(::GetDevice(&device) == Success, "Failed to resolve TX copy device");
+    auto stream = ::GetCurrentStreamForDevice(device);
+    TORCH_CHECK(stream && ::StreamSynchronize(stream) == Success,
+                "Failed to synchronize the TX copy stream");
 #elif defined(USE_ILUVATAR) || defined(USE_CAMBRICON)
     // These runtimes own the device queues used by native operators. Cambricon
     // creates an explicit CNRT queue even for its default FlagOS stream, so a
@@ -857,6 +871,15 @@ at::Tensor _copy_from(
     bool non_blocking) {
   TORCH_CHECK(self.defined(), "Source tensor (self) is not defined.");
   TORCH_CHECK(dst.defined(), "Destination tensor (dst) is not defined.");
+#if defined(USE_TSINGMICRO) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  if (c10::flagos::cuda_graph_capture_active()) {
+    TORCH_CHECK(self.is_privateuseone() && self.device() == dst.device() &&
+                    self.is_contiguous() && dst.is_contiguous() &&
+                    self.sizes().equals(dst.sizes()) && self.scalar_type() == dst.scalar_type() &&
+                    !self.is_neg() && !self.is_conj() && !dst.is_neg() && !dst.is_conj(),
+                "TsingMicro graph capture requires a contiguous same-device copy");
+  }
+#endif
 
   // Raw memcpy copies storage bytes and therefore bypasses lazy Conjugate and
   // Negative math bits. Materialize those bits once before entering any of the

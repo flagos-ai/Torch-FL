@@ -234,6 +234,12 @@ at::DataPtr CachingDeviceAllocator::allocate(size_t nbytes) {
       nbytes,
       " byte allocation");
 
+#if defined(USE_TSINGMICRO) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  // Reject even a cache hit after a stream switch inside the capture callback.
+  TORCH_CHECK(!cuda_graph_capture_active(),
+              "TsingMicro graph capture requires preallocated device buffers");
+#endif
+
   // Delegation path: the backend ships its own caching allocator (e.g. CUDA).
   // Route the allocation through it so flagos `empty` and boxed-kernel outputs
   // share one pool. We skip the built-in block pool entirely.
@@ -256,7 +262,8 @@ at::DataPtr CachingDeviceAllocator::allocate(size_t nbytes) {
       at::native::flagos::ascend::GetCurrentAclStreamForDevice(device));
 #elif defined(FLAGOS_ACCEL_CUDA) || defined(USE_CUDA) || defined(USE_MACA) || \
     defined(USE_MUSA) || \
-    ((defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_PPU)) && \
+    ((defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_PPU) || \
+      defined(USE_TSINGMICRO)) && \
      defined(FLAGOS_NATIVE_HOSTS))
   // Keep native runtime pools separate per stream. Same-stream reuse is ordered by
   // the queue; a free block must not be handed to a different queue prematurely.
@@ -815,7 +822,7 @@ void CachingDeviceAllocator::record_stream(
 
 #if defined(USE_ASCEND) || (defined(FLAGOS_NATIVE_HOSTS) && \
     (defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || \
-     defined(USE_KUNLUNXIN) || defined(USE_ILUVATAR)))
+     defined(USE_KUNLUNXIN) || defined(USE_ILUVATAR) || defined(USE_TSINGMICRO)))
   // Free blocks stay in their allocation stream's pool. The queue
   // orders reuse there, so only users on other streams need an event.
   if (block->stream == stream) return;

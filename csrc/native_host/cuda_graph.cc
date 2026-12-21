@@ -17,7 +17,11 @@
 #include <c10/core/DeviceGuard.h>
 #include <c10/util/Exception.h>
 #include <torch/library.h>
+#if defined(USE_TSINGMICRO)
+#include "backends/tsingmicro/tx_graph_runtime.h"
+#else
 #include <cuda_runtime_api.h>
+#endif
 #include <type_traits>
 
 #include <runtime/allocator/caching_device_allocator.h>
@@ -60,6 +64,11 @@ std::optional<uint64_t> cuda_stream_capture_id(Stream_t stream) {
 }
 
 Error_t cuda_graph_device_malloc(void** ptr, size_t size) {
+#if defined(USE_TSINGMICRO)
+  // Kuiper declares relaxed capture unsupported. Never fall back to an
+  // ordinary block whose address could be recycled before replay.
+  TORCH_CHECK(false, "TsingMicro graph capture requires preallocated device buffers");
+#else
   // The allocation itself is a host call. Its address belongs to the private
   // graph pool until every launch of the executable has completed.
   cudaStreamCaptureMode previous = cudaStreamCaptureModeRelaxed;
@@ -69,6 +78,7 @@ Error_t cuda_graph_device_malloc(void** ptr, size_t size) {
   check_cuda(cudaThreadExchangeStreamCaptureMode(&previous),
              "Failed to restore CUDA stream capture mode");
   return allocation == cudaSuccess ? Success : ErrorMemoryAllocation;
+#endif
 }
 
 bool cuda_graph_capture_active() noexcept {
@@ -95,7 +105,7 @@ void check_cuda_graph_rng() {
 struct NativeCudaGraph::State {
   int device{-1};
   cudaStream_t capture_stream{nullptr};
-#if defined(FLAGOS_ACCEL_PPU)
+#if defined(FLAGOS_ACCEL_PPU) || defined(USE_TSINGMICRO)
   cudaStream_t last_replay_stream{nullptr};
 #endif
   cudaGraphExec_t executable{nullptr};
@@ -197,10 +207,17 @@ void NativeCudaGraph::end_capture() {
   const std::unique_ptr<std::remove_pointer_t<cudaGraph_t>, decltype(&cudaGraphDestroy)>
       owned_graph(graph, &cudaGraphDestroy);
   check_cuda(status, "Failed to end CUDA Graph capture");
+#if defined(USE_TSINGMICRO)
+  check_cuda(txGraphInstantiate(&state.executable, graph),
+             "Failed to instantiate TsingMicro graph");
+  check_cuda(txEventCreate(&state.completion),
+             "Failed to create TsingMicro graph completion event");
+#else
   check_cuda(cudaGraphInstantiateWithFlags(&state.executable, graph, 0),
              "Failed to instantiate CUDA Graph");
   check_cuda(cudaEventCreateWithFlags(&state.completion, cudaEventDisableTiming),
              "Failed to create CUDA Graph completion event");
+#endif
 }
 
 void NativeCudaGraph::replay() {
@@ -212,10 +229,14 @@ void NativeCudaGraph::replay() {
   const auto stream = current_cuda_stream(state.device);
   TORCH_CHECK(!cuda_stream_capture_id(reinterpret_cast<Stream_t>(stream)),
               "CUDA Graph replay requires a stream outside capture");
-#if defined(FLAGOS_ACCEL_PPU)
+#if defined(FLAGOS_ACCEL_PPU) || defined(USE_TSINGMICRO)
   // Keep one ordered replay chain when the caller changes SDK streams.
   if (state.launched && stream != state.last_replay_stream) {
+#if defined(USE_TSINGMICRO)
+    check_cuda(txStreamWaitEvent(stream, state.completion),
+#else
     check_cuda(cudaStreamWaitEvent(stream, state.completion, 0),
+#endif
                "Failed to order CUDA Graph replays across streams");
   }
 #endif
@@ -227,7 +248,7 @@ void NativeCudaGraph::replay() {
     check_cuda(recorded, "Failed to record CUDA Graph replay completion");
   }
   state.launched = true;
-#if defined(FLAGOS_ACCEL_PPU)
+#if defined(FLAGOS_ACCEL_PPU) || defined(USE_TSINGMICRO)
   state.last_replay_stream = stream;
 #endif
 }
