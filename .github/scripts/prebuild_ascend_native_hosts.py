@@ -55,6 +55,13 @@ def main(root):
     spec.loader.exec_module(bootstrap)
     bootstrap.ensure_tle_importable()
 
+    # FlagGems binds the stream getter at import time. No driver or stream
+    # exists on the CPU builder, so an actual launch must still fail.
+    from types import SimpleNamespace
+
+    import triton
+
+    triton.runtime.driver.set_active(SimpleNamespace(get_current_stream=unavailable))
     with ascend_registrations(torch):
         import flag_gems
     from torch_fl.compat.flaggems import ops

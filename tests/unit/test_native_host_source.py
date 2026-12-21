@@ -246,6 +246,9 @@ def test_builder_initializes_only_platforms_that_require_early_setup(
     (package / "_build_config.py").write_text(
         f"ACCELERATOR = {accelerator!r}\nKERNELS = ('flaggems',)\n"
     )
+    (package / "_cann_version.py").write_text(
+        (SOURCE.parents[1] / "_cann_version.py").read_text()
+    )
     (backend / "__init__.py").write_text("")
     (backend / "vendor_cohort.py").write_text(
         (SOURCE.parent / "vendor_cohort.py").read_text()
@@ -268,6 +271,7 @@ def test_builder_initializes_only_platforms_that_require_early_setup(
     )
     (tmp_path / "torch.py").write_text(
         "from types import SimpleNamespace\n"
+        "library = SimpleNamespace(custom_op=None)\n"
         "__version__ = '2.10.0+cpu'\n"
         "version = SimpleNamespace(git_version='test-revision')\n"
         "def compiled_with_cxx11_abi(): return True\n"
