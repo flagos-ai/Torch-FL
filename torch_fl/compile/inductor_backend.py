@@ -559,13 +559,8 @@ def _patch_cuda_compile_workers(config_patches: Dict[str, Any]) -> None:
 def _prepare_triton(config_patches: Dict[str, Any]) -> None:
     if _env.flag("FLAGOS_USE_FLAGTREE"):
         from torch_fl.compile.flagtree_shim import require_flagtree
-        from torch_fl.compile.platform_profile import platform_profile
 
         require_flagtree()
-        if platform_profile().vendor == "ascend":
-            from torch_fl.compile.flagtree_ascend_policy import install_policy
-
-            install_policy()
 
     _bind_musa_flagtree_runtime()
     _patch_vendor_flagtree_compile_workers(config_patches)

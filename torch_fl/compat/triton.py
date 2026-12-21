@@ -42,9 +42,8 @@ def stand_down_foreign_drivers(cuda_alias_active: bool) -> None:
     down, and only when the CUDA Triton sees is the alias rather than real
     hardware, so a CUDA build never reaches the assignment. Idempotent.
 
-    Must run after ``import torch_fl`` -- importing the Ascend driver at all
-    reaches ``triton/backends/ascend/testing.py``, which imports ``torch_npu``
-    unconditionally and relies on the stub torch_fl publishes.
+    Run after Torch-FL registers its device module so FlagTree can select its
+    Ascend host policy before the first launch.
     """
     if not cuda_alias_active:
         # torch.cuda is real here, so whatever it reports to Triton is true.
@@ -170,55 +169,6 @@ def _bind_stream_on_driver(driver, device_module):
 
     driver.get_current_stream = _current_raw_stream
     return driver
-
-
-def install_ascend_policy():
-    """Point FlagTree's Ascend backend at torch_fl instead of at torch_npu.
-
-    FlagTree's Ascend backend answers its host-runtime questions -- the version
-    hash in the compile cache key, the JIT'd launcher's compiler flags and
-    includes, current device and current stream -- from a strategy registry
-    keyed by a "backend policy" string, and it selects that policy by trying
-    ``import torch_npu``. torch_fl publishes a torch_npu stub for FlagGems'
-    benefit, so the import succeeds, the ``torch_npu`` policy is selected, and
-    the first FlagGems kernel dies on the stub's missing surface
-    (``torch_npu.version``) -- or, one step further in, on
-    ``#include <torch_npu/...>`` and ``-ltorch_npu`` in the generated launcher,
-    neither of which exists without the real extension.
-
-    torch_fl carries a ``flagos`` policy for exactly this
-    (``torch_fl.compile.flagtree_ascend_policy``), but it was only installed on
-    the ``torch.compile`` path. FlagGems launches Triton kernels eagerly, so it
-    has to be installed here as well, before any kernel runs.
-
-    No-op unless the active Triton is FlagTree's Ascend build *and* FlagGems is
-    installed -- the policy exists only for FlagGems' kernels, and a build whose
-    registry no longer matches this shim must not take down device init for
-    someone who never imports FlagGems.
-
-    Raises:
-        RuntimeError: on a FlagTree Ascend build that has FlagGems but whose
-            backend cannot take the flagos policy. FlagGems could not run
-            there at all, and the message from ``install_policy`` names the
-            reason, unlike the torch_npu AttributeError it would otherwise
-            surface as, per op.
-    """
-    import importlib.util
-
-    try:
-        if importlib.util.find_spec("flag_gems") is None:
-            return
-    except (ImportError, ValueError):
-        return
-
-    from torch_fl.compile.flagtree_shim import flagtree_backend
-
-    if flagtree_backend() != "ascend":
-        return
-
-    from torch_fl.compile.flagtree_ascend_policy import install_policy
-
-    install_policy()
 
 
 def preload_kunlunxin_runtime(platform: str) -> None:

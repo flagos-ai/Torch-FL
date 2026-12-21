@@ -262,8 +262,7 @@ registration and vendor target selection but do not establish MUSA compiler
 support.
 ### Ascend (FlagTree, formerly triton-ascend)
 
-Ascend's FlagGems route now runs on **FlagTree** (`0.6.2a1+ascend3.5`, Triton
-3.5), which installs itself as the `triton` package and registers an
+Ascend's FlagGems route runs on **FlagTree** (Triton 3.5), which installs itself as the `triton` package and registers an
 `AscendBackend`. `FLAGOS_USE_FLAGTREE=1` asserts that the active `triton` really
 is FlagTree — it cannot switch anything on, because the wheel replaces `triton`
 at install time — so on a FlagTree environment
@@ -276,60 +275,11 @@ workarounds as unvalidated on the current toolchain. The rest of this section
 explains why a torch_npu-free policy is needed at all, and that part is
 toolchain-independent.
 
-FlagTree's Ascend backend routes its host runtime through `torch_npu`, which
-claims PrivateUse1 on import, after which `torch_fl` cannot register `flagos` —
-the same conflict documented under vendor setup. This is a genuine
-incompatibility with the plugin model, not a packaging detail.
-
-  The coupling is deeper than the `import torch_npu` lines suggest
-  (`driver.py:231`, `utils.py:48`, `backend_register.py:87`). FlagTree dispatches
-  these operations through a *backend policy*, and the `torch_npu` policy also
-  decides generated C++ and link flags: `get_cc_cmd` emits `-ltorch_npu`,
-  `header_file` includes `<torch_npu/csrc/core/npu/NPUWorkspaceAllocator.h>`, and
-  `allocate_sync_block_lock`/`async_launch` emit `at_npu::native::` calls
-  (`backend_register.py:227`, `:293`, `:316`, `:340`). So stubbing `sys.modules`
-  cannot fix it — the launcher `.so` needs real headers and `libtorch_npu.so`.
-  Upstream's own `allocate_memory` allocates on `at::kPrivateUse1`
-  (`backend_register.py:305`), i.e. it wants exactly the slot `flagos` needs.
-
-  The seam that does work is the registry itself: `register(category, method)`
-  accepts any category string, and `mindspore` already exists as a second,
-  non-torch_npu policy. `torch_fl/compile/flagtree_ascend_policy.py` registers a
-  third, `flagos`, backed by `torch.flagos` and the ACL stream registry, emitting
-  plain ATen against PrivateUse1. It has to set `utils.backend_policy` directly,
-  because `get_backend_func` only honours `TRITON_BACKEND` when it names
-  `torch_npu` or `mindspore` (`utils.py:42-44`), and it forces
-  `TRITON_ENABLE_TASKQUEUE=false` since the task queue is torch_npu-only.
-  Upstream request to make this unnecessary:
-  https://github.com/flagos-ai/FlagTree/issues/1046
-
-  Verified against a real FlagTree build (`triton_v3.5.x` @ `d2063b06`,
-  `flagtree-0.6.0+ascend`, built with the prebuilt LLVM `7d5de303` and
-  `TRITON_CODEGEN_BACKENDS=nvidia;amd;ascend` on aarch64/Python 3.10, and again
-  against the `flagtree-0.6.2a1+ascend3.5` wheel the Ascend FlagGems route now
-  runs on): after
-  `install_policy()`, the registry reports `['flagos', 'mindspore', 'torch_npu']`,
-  `flagos` covers all 15 required strategies with no parity gap against
-  `torch_npu`, and each signature matches upstream's. The generated output is
-  clean: `header_file` emits `<ATen/ATen.h>` with no `torch_npu`/`at_npu`
-  reference, and `get_cc_cmd` does not link `-ltorch_npu`. `torch_fl.flagos`
-  calls `install_policy()` during device init, ahead of the first FlagGems
-  kernel, so eagerly launched kernels take the `flagos` policy too.
-
-  The build also exposed a second, import-order-dependent coupling, separate from
-  the policy: `backends/ascend/__init__.py:24` imports `do_bench_npu`, and
-  `testing.py:28` imports `torch_npu` at module scope. Only profiling needs it,
-  but it runs during backend *discovery*, before any policy can be selected. With
-  `torch_fl` holding PrivateUse1, a real torch_npu refuses to load
-  (`Two accelerators cannot be used at the same time`). In practice this is
-  already absorbed: `torch_fl/__init__.py:828` installs a `torch_npu` stub for
-  FlagGems' sake, and that stub satisfies FlagTree's import too — verified on the
-  real build, where `import torch_fl` first yields `backend_policy = flagos` with
-  PrivateUse1 named `flagos`. The failure only appears if `triton` is imported
-  *before* `torch_fl`, which the stub-ordering guard already exists to prevent.
-  Making the upstream import lazy would remove the ordering constraint
-  altogether; `install_policy()` reports this case with an actionable message
-  rather than letting the bare "npu and npu" error through.
+FlagTree selects the built-in `flagos` launcher policy after Torch-FL registers
+PrivateUse1. The policy obtains the current ACL stream from Torch-FL, allocates
+workspace through ATen on `flagos`, and uses the official CPU libtorch.
+FlagTree leaves its Torch-NPU task queue disabled for `flagos`.
+See [the FlagTree launcher change](https://github.com/flagos-ai/FlagTree/pull/1906).
 
 The naming side, at least, is already compatible: FlagTree's Ascend backend
 reports `name.conf` = `ascend` and `supports_target` accepts only
@@ -703,17 +653,12 @@ tests live alongside it:
       `test_compile.py` passes 30/32 with a cold cache, the two skips being the
       FlagTree-only and MetaX-only cases. Superseded for the FlagGems route by
       FlagTree, and not re-measured there
-- [x] FlagTree on Ascend, for the FlagGems eager route — `flagtree_ascend_policy.py`
-      gives FlagTree's Ascend backend a torch_npu-free policy and `torch_fl.flagos`
-      installs it during device init, so eagerly launched FlagGems kernels run on
-      FlagTree `0.6.2a1+ascend3.5`; the route table was re-measured op by op on
-      that stack (see
-      [`docs/reference/operator-support.md`](../reference/operator-support.md))
-- [ ] FlagTree on Ascend, for the `torch.compile` path — the policy is in place
-      and the emitted C++ compiles against ATen with every strategy resolving
-      through FlagTree's real registry, but the compile suite itself has not been
-      run on FlagTree, so the three workarounds above are unverified there
-      ([#1046](https://github.com/flagos-ai/FlagTree/issues/1046))
+- [x] FlagTree on Ascend, for the FlagGems eager route using the built-in
+      `flagos` launcher policy. See
+      [operator coverage](../reference/operator-support.md) for measured routes.
+- [ ] FlagTree on Ascend, for the `torch.compile` path. Run the compile suite
+      against the pinned wheel pair to verify the documented workarounds.
+
 - [ ] Benchmark fusion gains vs. stock inductor+triton on cuda
 - [ ] Benchmark Ascend compile vs. the aclnn eager path
 - [ ] Re-run the Ascend compile suite on FlagTree and retire the workarounds once

@@ -20,10 +20,9 @@ FlagGems' Triton RNG kernels never draw from ATen's generator: they call
     generator = torch_device_fn.default_generators[device]
     c0, c1 = generator.get_state().view(torch.int64)
 
-i.e. it unpacks the state as exactly two int64s -- a CUDA philox state of
-(seed, offset) -- then advances the offset and writes the state back. On this
-vendor ``torch_device_fn`` is ``torch.npu``, which torch_fl provides as a shim
-over ``torch.flagos``, so the generator it reads is
+i.e. it unpacks the state as exactly two int64s -- a CUDA Philox state of
+(seed, offset) -- then advances the offset and writes the state back. FlagGems
+reads that state from the registered ``torch.flagos`` device module at
 ``torch.flagos.default_generators[device]``.
 
 Every other vendor arranges for that object to be philox-shaped: CUDA, MetaX and
@@ -160,16 +159,7 @@ def install_ascend_rng_generators():
     _installed = True
 
     generators = _AscendDefaultGenerators()
-    native_proxy = flagos.default_generators
     flagos.default_generators = generators
-
-    # torch_fl's torch.npu shim is built with default_generators bound to the
-    # native proxy; rebind it when it is still pointing there. A real torch_npu
-    # (never installed by us, and forbidden as a dependency) would not be, and
-    # is left alone.
-    npu = getattr(torch, "npu", None)
-    if npu is not None and getattr(npu, "default_generators", None) is native_proxy:
-        npu.default_generators = generators
 
     native_manual_seed = flagos.manual_seed
     native_manual_seed_all = flagos.manual_seed_all

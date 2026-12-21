@@ -35,6 +35,36 @@ def test_prepare_runtime_configures_flaggems_for_the_ascend_device(monkeypatch):
     assert calls == [("ascend", torch_fl.flagos)]
 
 
+def test_host_prebuild_registers_its_cpu_only_flagos_device():
+    pytest.importorskip("torch")
+    source = """
+import os
+import runpy
+import sys
+from pathlib import Path
+
+os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+import torch
+
+root = Path(sys.argv[1])
+script = runpy.run_path(root / ".github/scripts/prebuild_ascend_native_hosts.py")
+script["_register_build_device"](root)
+import torch_fl
+
+assert torch._C._get_privateuse1_backend_name() == "flagos"
+assert torch.flagos is torch_fl.flagos
+assert torch_fl._build_accelerator() == "ascend"
+assert torch.flagos.device_count() == 0
+assert not torch.flagos.is_available()
+assert not hasattr(torch, "npu")
+assert "torch_npu" not in sys.modules
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", source, str(ROOT)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.fixture
 def inputs(monkeypatch):
     for name in (

@@ -16,7 +16,6 @@
 
 import os
 import re
-import sys
 from pathlib import Path
 
 from ... import _env, _vendor
@@ -125,13 +124,8 @@ def configure_vendor(accelerator: str, flagos) -> None:
       GEMS_VENDOR=ascend -- which also breaks the comm layer, since that vendor
       selects the HCCL profile (see comm/process_group.py _VENDOR_PROFILES).
 
-    - Ascend: set GEMS_VENDOR=ascend so FlagGems uses the ASCEND codegen
-      config (prefer_block_pointer=False, avoiding the Ascend Triton backend's
-      tl.make_block_ptr bug), and register torch.flagos as a torch.npu shim so
-      FlagGems' gen_torch_device_object('ascend') resolves correctly. This
-      branch is taken only for an Ascend build or an explicit
-      GEMS_VENDOR=ascend; any other accelerator reaching this point had vendor
-      detection fail, which raises rather than silently selecting Ascend.
+    - Ascend: select the Ascend kernel configuration and initialize the
+      per-device Philox state. FlagGems binds the registered torch.flagos module.
 
     - Iluvatar (corex): set GEMS_VENDOR=iluvatar so FlagGems uses its _iluvatar
       codegen tree. Iluvatar is FlagGems-primary -- every covered op routes to
@@ -140,8 +134,6 @@ def configure_vendor(accelerator: str, flagos) -> None:
       runtime probe cannot separate iluvatar from a real NVIDIA GPU and
       GEMS_VENDOR=nvidia would select FlagGems' NVIDIA backend instead.
     """
-    import torch
-
     # An explicitly exported GEMS_VENDOR that torch_fl cannot configure is a
     # mistake to surface now, not to hand to FlagGems and the comm layer: the
     # branches below would leave it in place (set_foreign never overrides an
@@ -416,80 +408,12 @@ def configure_vendor(accelerator: str, flagos) -> None:
     # FlagGems' RNG ops (rand/randn/uniform_/exponential_/bernoulli_/
     # multinomial/native_dropout) unpack the generator state as a CUDA philox
     # (seed, offset) pair. torch_fl's flagos generator is a CPU mt19937, so
-    # install per-device philox state objects for them -- the same bridge GCU
-    # uses, and for the same reason. Must run before the torch.npu shim below,
-    # which copies default_generators off the flagos module.
+    # install per-device Philox state objects before FlagGems binds the runtime.
     from torch_fl.accelerator.ascend._ascend_compat import (
         install_ascend_rng_generators,
     )
 
     install_ascend_rng_generators()
-
-    # FlagGems' ASCEND backend expects torch.npu to exist (device_name="npu").
-    # Provide torch.flagos as a shim so gen_torch_device_object() succeeds.
-    # Mark is_available()=False so transformers/accelerate don't think real
-    # NPU hardware is present and try to import npu_fusion_attention etc.
-    if not hasattr(torch, "npu"):
-        import types
-
-        _npu_device_shim = types.ModuleType("torch.npu")
-        _npu_device_shim.is_available = lambda: False
-        _npu_device_shim.device_count = flagos.device_count
-        _npu_device_shim.current_device = flagos.current_device
-        _npu_device_shim.set_device = flagos.set_device
-        _npu_device_shim.synchronize = flagos.synchronize
-        _npu_device_shim.device = flagos.device
-        _npu_device_shim.Stream = flagos.Stream
-        _npu_device_shim.Event = flagos.Event
-        _npu_device_shim.current_stream = flagos.current_stream
-        _npu_device_shim.default_generators = flagos.default_generators
-        # FlagGems' utils/triton_driver_helper.py captures
-        # torch_device_fn.get_device_properties at import time and falls back to
-        # triton's driver on AttributeError -- and the Ascend backend's version
-        # returns a plain dict, so gems' `get_device_properties(idx).multi_processor_count`
-        # raises AttributeError deep inside a kernel launch. cumsum hit this on the
-        # (1, 151936) logits of Qwen3's sampler, failing every generate() on the
-        # gems path while smaller shapes took a branch that never queried it.
-        _npu_device_shim.get_device_properties = flagos.get_device_properties
-        torch.npu = _npu_device_shim
-
-    # The Ascend Triton backend (FlagTree and triton-ascend alike) imports
-    # torch_npu in _get_vendor_from_quick_cmd. Provide a minimal shim module so
-    # the import doesn't fail.
-    # Also set __spec__ to satisfy importlib.util.find_spec() checks (used by
-    # accelerate.utils.imports.is_npu_available).
-    # backend_register.py also checks torch_npu._C for stream APIs.
-    if "torch_npu" not in sys.modules:
-        import types
-        import importlib.machinery
-
-        _npu_shim = types.ModuleType("torch_npu")
-        _npu_shim.npu = _npu_device_shim
-        _npu_shim.__spec__ = importlib.machinery.ModuleSpec(
-            name="torch_npu",
-            loader=None,
-            origin="torch_fl_shim",
-        )
-        # backend_register.py checks hasattr(torch_npu._C, "_npu_getCurrentRawStreamNoWait")
-        # Provide a minimal _C shim with mock stream functions
-        _npu_c_shim = types.ModuleType("torch_npu._C")
-
-        # Mock stream API - return flagos stream handle
-        def _mock_get_current_stream(device_index=0):
-            from torch_fl.flagos._streams import get_raw_stream
-
-            return get_raw_stream(device_index)
-
-        _npu_c_shim._npu_getCurrentRawStreamNoWait = _mock_get_current_stream
-        _npu_shim._C = _npu_c_shim
-        # Marks this as torch_fl's stub rather than the real extension. The
-        # real torch_npu owns PrivateUse1 and would lock flagos out, so code
-        # that has to tell them apart (FlagTree's Ascend backend policy, which
-        # uses a torch_npu-backed implementation only if torch_npu is real)
-        # cannot go by presence or by `_C` alone.
-        _npu_shim.__torch_fl_shim__ = True
-        sys.modules["torch_npu"] = _npu_shim
-        sys.modules["torch_npu._C"] = _npu_c_shim
 
     # diffusers keys the Qwen-Image rotary embedding on device type and knows
     # only `cuda` (complex exponential) and `neuron` (rotation angles). An
@@ -569,25 +493,6 @@ def initialize(accelerator: str, cuda_alias_active: bool) -> None:
     # while two backends claim to be active, and on a FlagTree wheel the CUDA
     # alias above makes the nvidia backend claim exactly that.
     triton.stand_down_foreign_drivers(cuda_alias_active)
-
-    # FlagGems' kernels are Triton kernels, and on a FlagTree Ascend build the
-    # host side of every one of them is generated by FlagTree's policy layer,
-    # which needs to be pointed at torch_fl before the first launch.
-    triton.install_ascend_policy()
-
-    # FlagGems reads a FlagTree autotuning knob by a name 0.7.0 removed, and
-    # raises on the read instead of falling through. Restore the name before the
-    # first FlagGems kernel; see the function for the exact build mapping.
-    autotune.align_flagtree_knobs(accelerator)
-
-    # FlagGems' Ascend backend imports triton.experimental.tle.language at module
-    # scope, and on FlagTree that import cannot complete without AscendSHMEM,
-    # which no FlagTree wheel ships. Left alone, `import flag_gems` fails and
-    # with it every FlagGems kernel on Ascend; see the module for why a
-    # placeholder is the right answer here.
-    from torch_fl.compile.flagtree_ascend_tle import ensure_tle_importable
-
-    ensure_tle_importable()
 
     # FlagGems' autotuned kernels ask Triton for their config on the first call
     # of every process, and Triton's persisted autotune cache is off by default.

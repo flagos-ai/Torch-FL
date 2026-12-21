@@ -20,15 +20,9 @@
 # built against a stock CPU PyTorch (2.10.0+cpu); the ACLNN shared libraries
 # from the CANN toolkit are linked at runtime via LD_LIBRARY_PATH.
 #
-# FlagGems runs here on FlagTree, not on triton-ascend. triton-ascend 3.2.x was
-# the previous provider and is gone: it lags the Triton APIs current FlagGems
-# uses, its task-queue launch path calls at_npu::native::OpCommand (a torch_npu
-# symbol torch_fl must not link), and the exact-string patch that used to strip
-# those calls stopped matching on 3.2.2 and silently no-opped, which broke 11
-# operator tests in run 34786387238. FlagTree's ascend3.5 wheel is the Triton
-# 3.5 build for this backend, and torch_fl carries a torch_npu-free backend
-# policy for it (torch_fl/compile/flagtree_ascend_policy.py), so no torch_npu
-# appears anywhere in this environment. See docs/vendors/ascend/installation.md.
+# FlagGems uses FlagTree's Ascend 3.5 build. FlagTree selects its flagos
+# policy once Torch-FL registers PrivateUse1. The launcher uses ATen
+# and the current ACL stream supplied by the registered device.
 
 # Thin wrapper: the parameterized entrypoint is set_env.sh.
 exec bash "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/set_env.sh" --platform ascend
