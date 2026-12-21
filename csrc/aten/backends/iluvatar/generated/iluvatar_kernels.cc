@@ -24,6 +24,9 @@
 // m.impl is rejected at load. Whatever routes here without a kernel falls
 // through to cpu_fallback.
 
+// Match the standalone CoreX probe before other headers include CUDA aliases.
+#include <cublas_v2.h>
+#include <cudnn.h>
 #include "../../../common.h"
 #include "../../../generated/ops.h"
 #include <ATen/core/Tensor.h>
@@ -870,9 +873,9 @@ at::Tensor MmKernelIluvatar(const at::Tensor& self, const at::Tensor& mat2) {
   const int device = iluvatar::IluvatarDeviceIndex(a);
   cublasHandle_t handle = iluvatar::GetCublasHandle(device);
   at::Tensor out = at::empty({m, n}, a.options());
-  const ixblasDataType_t ab_type = iluvatar::ToBlasDataType(a.scalar_type());
-  const ixblasDataType_t c_type = iluvatar::ToBlasDataType(out.scalar_type());
-  const ixblasDataType_t compute_type =
+  const auto ab_type = iluvatar::ToBlasDataType(a.scalar_type());
+  const auto c_type = iluvatar::ToBlasDataType(out.scalar_type());
+  const auto compute_type =
       iluvatar::IluvatarGemmComputeType(a.scalar_type());
   const float alpha = 1.0f;
   const float beta = 0.0f;
@@ -951,9 +954,9 @@ at::Tensor BmmKernelIluvatar(const at::Tensor& self, const at::Tensor& mat2) {
   const int device = iluvatar::IluvatarDeviceIndex(a);
   cublasHandle_t handle = iluvatar::GetCublasHandle(device);
   at::Tensor out = at::empty({batch, m, n}, a.options());
-  const ixblasDataType_t ab_type = iluvatar::ToBlasDataType(a.scalar_type());
-  const ixblasDataType_t c_type = iluvatar::ToBlasDataType(out.scalar_type());
-  const ixblasDataType_t compute_type =
+  const auto ab_type = iluvatar::ToBlasDataType(a.scalar_type());
+  const auto c_type = iluvatar::ToBlasDataType(out.scalar_type());
+  const auto compute_type =
       iluvatar::IluvatarGemmComputeType(a.scalar_type());
   const float alpha = 1.0f;
   const float beta = 0.0f;
@@ -1008,15 +1011,15 @@ at::Tensor BaddbmmKernelIluvatar(
   const int64_t n = b.size(2);
   const int device = iluvatar::IluvatarDeviceIndex(a);
   cublasHandle_t handle = iluvatar::GetCublasHandle(device);
-  const ixblasDataType_t ab_type = iluvatar::ToBlasDataType(a.scalar_type());
-  const ixblasDataType_t compute_type =
+  const auto ab_type = iluvatar::ToBlasDataType(a.scalar_type());
+  const auto compute_type =
       iluvatar::IluvatarGemmComputeType(a.scalar_type());
   // beta*self is folded in first, by broadcasting self into the output and
   // then calling the GEMM with beta = 1 so it accumulates onto that. `self`
   // broadcasts over the batch dim in this schema, so expand before copying.
   at::Tensor out = at::empty({batch, m, n}, a.options());
   out.copy_(self.expand({batch, m, n}));
-  const ixblasDataType_t c_type = iluvatar::ToBlasDataType(out.scalar_type());
+  const auto c_type = iluvatar::ToBlasDataType(out.scalar_type());
   const double beta_v = beta.to<double>();
   if (beta_v != 1.0) {
     out.mul_(beta);
@@ -1082,9 +1085,9 @@ at::Tensor& BaddbmmInplaceKernelIluvatar(
   const int64_t n = b.size(2);
   const int device = iluvatar::IluvatarDeviceIndex(a);
   cublasHandle_t handle = iluvatar::GetCublasHandle(device);
-  const ixblasDataType_t ab_type = iluvatar::ToBlasDataType(a.scalar_type());
-  const ixblasDataType_t c_type = iluvatar::ToBlasDataType(self.scalar_type());
-  const ixblasDataType_t compute_type =
+  const auto ab_type = iluvatar::ToBlasDataType(a.scalar_type());
+  const auto c_type = iluvatar::ToBlasDataType(self.scalar_type());
+  const auto compute_type =
       iluvatar::IluvatarGemmComputeType(a.scalar_type());
   const double beta_v = beta.to<double>();
   if (beta_v != 1.0) {
@@ -1151,9 +1154,9 @@ at::Tensor AddmmKernelIluvatar(
   const int device = iluvatar::IluvatarDeviceIndex(a);
   cublasHandle_t handle = iluvatar::GetCublasHandle(device);
   at::Tensor out = at::empty({m, n}, a.options());
-  const ixblasDataType_t ab_type = iluvatar::ToBlasDataType(a.scalar_type());
-  const ixblasDataType_t c_type = iluvatar::ToBlasDataType(out.scalar_type());
-  const ixblasDataType_t compute_type =
+  const auto ab_type = iluvatar::ToBlasDataType(a.scalar_type());
+  const auto c_type = iluvatar::ToBlasDataType(out.scalar_type());
+  const auto compute_type =
       iluvatar::IluvatarGemmComputeType(a.scalar_type());
   // beta*self is folded in first, by broadcasting self into the output and then
   // calling the GEMM with beta = 1 so it accumulates onto that.

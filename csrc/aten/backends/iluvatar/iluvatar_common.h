@@ -306,24 +306,15 @@ inline cudnnDataType_t ToCudnnDataType(at::ScalarType type) {
   }
 }
 
-// The same mapping into the ixblas data type. Deliberately *not* called
-// cudaDataType_t: cublas_v2.h names its enum cudaDataType_t only because
-// mapping_cublas.h #defines it to ixblasDataType_t, and cudnn.h's umbrella pulls
-// mapping_cudnn.h into the same translation unit, so the two vendor mapping
-// headers see each other's renames. The vendor type names are used directly
-// instead, so this file does not depend on which mapping header was included
-// first -- which is exactly how the aliased spelling failed to compile. ixblasGemmEx takes its A/B/C type and its computeType as
-// this enum, which is why gemm needs it in addition to cudnnDataType_t.
-//
-// The enum values are the vendor's own (IX_R_32F, IX_R_16F, ...), used by their
-// names rather than raw integers so a change in the vendor enum does not
-// silently pick the wrong type.
-inline ixblasDataType_t ToBlasDataType(at::ScalarType type) {
+// Use the public CoreX BLAS interface, including on SDKs where the
+// compatibility header maps the public enum to a private ixblas type.
+using BlasDataType = decltype(CUDA_R_32F);
+inline BlasDataType ToBlasDataType(at::ScalarType type) {
   switch (type) {
-    case at::kFloat:    return IX_R_32F;
-    case at::kDouble:   return IX_R_64F;
-    case at::kHalf:     return IX_R_16F;
-    case at::kBFloat16: return IX_R_16BF;
+    case at::kFloat:    return CUDA_R_32F;
+    case at::kDouble:   return CUDA_R_64F;
+    case at::kHalf:     return CUDA_R_16F;
+    case at::kBFloat16: return CUDA_R_16BF;
     default:
       TORCH_CHECK(
           false, "iluvatar: unsupported dtype for the corex backend: ", type);
@@ -335,11 +326,11 @@ inline ixblasDataType_t ToBlasDataType(at::ScalarType type) {
 // input's type otherwise. torch's matmul keeps TF32 off by default, so this
 // names the full-precision float path rather than a tensor-op variant; a
 // kernel that wants TF32 has to ask for it explicitly, as it would on CUDA.
-inline ixblasDataType_t IluvatarGemmComputeType(at::ScalarType type) {
+inline BlasDataType IluvatarGemmComputeType(at::ScalarType type) {
   switch (type) {
     case at::kHalf:
     case at::kBFloat16:
-      return IX_R_32F;
+      return CUDA_R_32F;
     default:
       return ToBlasDataType(type);
   }
@@ -347,11 +338,11 @@ inline ixblasDataType_t IluvatarGemmComputeType(at::ScalarType type) {
 
 // Resolve the optional CoreX entry at runtime. Older runtimes can continue
 // using the individual GemmEx calls, and do not need a newer BLAS symbol.
-using StridedBatchedGemm = ixblasStatus_t (*)(
-    ixblasHandle_t, ixblasOperation_t, ixblasOperation_t, int, int, int,
-    const void*, const void*, ixblasDataType_t, int, long long,
-    const void*, ixblasDataType_t, int, long long, const void*, void*,
-    ixblasDataType_t, int, long long, int, ixblasDataType_t, ixblasGemmAlgo_t);
+using StridedBatchedGemm = cublasStatus_t (*)(
+    cublasHandle_t, cublasOperation_t, cublasOperation_t, int, int, int,
+    const void*, const void*, BlasDataType, int, long long,
+    const void*, BlasDataType, int, long long, const void*, void*,
+    BlasDataType, int, long long, int, BlasDataType, cublasGemmAlgo_t);
 
 inline StridedBatchedGemm GetStridedBatchedGemm() {
   static const auto function = reinterpret_cast<StridedBatchedGemm>(
@@ -381,8 +372,8 @@ inline bool IluvatarStatusOk(ixdnnStatus_t status) {
   return status == IXDNN_STATUS_SUCCESS;
 }
 
-inline bool IluvatarStatusOk(ixblasStatus_t status) {
-  return status == IXBLAS_STATUS_SUCCESS;
+inline bool IluvatarStatusOk(cublasStatus_t status) {
+  return status == CUBLAS_STATUS_SUCCESS;
 }
 
 // The vendor's own error string, plus the numeric code so an unnamed status is
@@ -394,8 +385,8 @@ inline std::string IluvatarStatusName(ixdnnStatus_t status) {
       std::to_string(static_cast<int>(status)) + ")";
 }
 
-inline std::string IluvatarStatusName(ixblasStatus_t status) {
-  const char* name = ixblasGetStatusString(status);
+inline std::string IluvatarStatusName(cublasStatus_t status) {
+  const char* name = cublasGetStatusString(status);
   return std::string(name != nullptr ? name : "IXBLAS_STATUS_UNKNOWN") + " (" +
       std::to_string(static_cast<int>(status)) + ")";
 }
@@ -404,7 +395,7 @@ inline std::string IluvatarStatusName(ixblasStatus_t status) {
 
 // Issues one vendor call and raises on failure with the status enum's name.
 //
-// `status` is the expression returning an ixdnnStatus_t or ixblasStatus_t and
+// `status` is the expression returning an ixdnnStatus_t or cublasStatus_t and
 // `opname` is a string literal naming the vendor entry point (adjacent-literal
 // concatenated into the message). The status types are different enums, so the
 // comparison and the stringification are dispatched by overload on the status

@@ -59,7 +59,7 @@ Omitting `/dev/itrctl` caused initialization error 1001 even with compute nodes
 mapped. The base's zero-byte ixsmi placeholder caused Triton's matmul clock
 query to fail; the real host tool is required. These mounts remain necessary
 with the independent runtime. The SDK header probe uses native
-`ixblasDataType_t` and `IX_R_16BF`, matching upstream's corrected type handling.
+`decltype(CUDA_R_32F)` and `CUDA_R_16BF` from the CoreX compatibility headers.
 
 ## CI image and runtime acceptance
 

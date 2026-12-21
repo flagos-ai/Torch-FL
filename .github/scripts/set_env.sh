@@ -129,7 +129,11 @@ source "$HOOK"
 if [[ "${GITHUB_ACTIONS:-}" == true &&
       "${TORCH_FL_JOB_IMAGE:-}" == harbor.baai.ac.cn/flagos-runtime/* ]]; then
   export TORCH_FL_CPU_PYTHON="$VENV_PYTHON"
-  export_ci_env TORCH_FL_CPU_PYTHON TORCH_DEVICE_BACKEND_AUTOLOAD
+  # Container runners may restore the image PATH before each bash step.
+  # Apply the same interpreter selection to preflight, installation and tests.
+  export TORCH_FL_PREVIOUS_BASH_ENV="${BASH_ENV:-}"
+  export BASH_ENV="$REPO_ROOT/.github/scripts/lib/ci_python_env.sh"
+  export_ci_env TORCH_FL_CPU_PYTHON TORCH_DEVICE_BACKEND_AUTOLOAD BASH_ENV TORCH_FL_PREVIOUS_BASH_ENV
   printf '%s\n' "$(dirname "$VENV_PYTHON")" >> "${GITHUB_PATH:?}"
   "$VENV_PYTHON" -I "$REPO_ROOT/.github/scripts/ci_cpu_torch.py" verify "$CPU_TORCH_VERSION_DEFAULT"
 fi

@@ -543,9 +543,9 @@ jobs:
         run: |
           if [[ "$FLAGCICD_NATIVE_HOST_DEFAULT" == 1 ]]; then
             evidence="$RUNNER_TEMP/torch-fl-native-host-evidence"
-            python scripts/tools/torch-fl-preflight --wheel "$evidence"/*.whl \
+            "${TORCH_FL_CPU_PYTHON:?}" -I scripts/tools/torch-fl-preflight --wheel "$evidence"/*.whl \
               --platform "$FLAGOS_ACCELERATOR" --check-build-env --check-native-host-backend \
-              | tee "$evidence/preflight.log"
+              2>&1 | tee "$evidence/preflight.log"
           else
             python scripts/tools/torch-fl-preflight --wheel dist/*.whl --platform "$FLAGOS_ACCELERATOR" --check-build-env
           fi
