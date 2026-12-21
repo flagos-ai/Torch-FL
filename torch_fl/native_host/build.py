@@ -489,6 +489,36 @@ class HostSource(ast.NodeTransformer):
     def __init__(self, modules=()):
         self.modules = modules
 
+    def visit_Assign(self, node):
+        value = node.value
+        # Published tuners choose different tuple arities or a scalar.
+        # Separate assignments avoid Cython's incompatible C tuple inference.
+        if (
+            isinstance(value, ast.IfExp)
+            and (
+                isinstance(value.body, ast.Tuple) or isinstance(value.orelse, ast.Tuple)
+            )
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            return ast.If(
+                value.test,
+                [ast.Assign(node.targets, value.body)],
+                [ast.Assign(copy.deepcopy(node.targets), value.orelse)],
+            )
+        # Cython 3.2.4 crashes in MarkParallelAssignments on the dynamic
+        # statistics slice in FlagGems 5.5's sparse COO validator. Evaluate
+        # the slice once before unpacking, preserving Python's arity checks.
+        if (
+            len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Tuple)
+            and isinstance(node.value, ast.Subscript)
+            and isinstance(node.value.slice, ast.Slice)
+            and any(isinstance(n, ast.Name) for n in ast.walk(node.value.slice))
+        ):
+            node.value = ast.Call(ast.Name("tuple", ast.Load()), [node.value], [])
+        return self.generic_visit(node)
+
     def visit_ImportFrom(self, node):
         if node.level or node.module not in self.modules:
             return node
@@ -504,6 +534,19 @@ class HostSource(ast.NodeTransformer):
         return assignments
 
     def visit_FunctionDef(self, node):
+        # These private helpers take positional arguments whose names
+        # Cython parses as C types in .pyx files.
+        reserved = {
+            "_prepare_c_launch": "double",
+            "_empty": "size_t",
+            "_dispatch": "const",
+        }.get(node.name)
+        if reserved and any(arg.arg == reserved for arg in node.args.args):
+            for item in ast.walk(node):
+                if isinstance(item, ast.arg) and item.arg == reserved:
+                    item.arg = "_" + reserved
+                elif isinstance(item, ast.Name) and item.id == reserved:
+                    item.id = "_" + reserved
         node.returns = None
         for argument in ast.walk(node.args):
             if isinstance(argument, ast.arg):
@@ -544,6 +587,14 @@ def source_module(module, package, modules=()):
             continue
         value = vars(module).get(getattr(node, "name", ""))
         function = value.fn if type(value).__name__ == "ConstexprFunction" else value
+        # FlagGems 5.5 caches tile selection. Compile the wrapped definition
+        # and retain its lru_cache decorator on the compiled function.
+        if (
+            module.__name__ == "flag_gems.utils.shape_utils"
+            and getattr(node, "name", None) == "heuristics_for_tile_size"
+            and type(value).__name__ == "_lru_cache_wrapper"
+        ):
+            function = value.__wrapped__
         if isinstance(node, ast.FunctionDef) and isinstance(
             function, types.FunctionType
         ):
@@ -677,6 +728,9 @@ if _native_result is not None:
         "_dataclass_missing = object()",
         f"_original = _import_module({module.__name__!r})",
     ]
+    if module.__name__.endswith("_mthreads.ops.multiply_"):
+        # The scalar branch accepts None, int and float in one local.
+        header.insert(0, "# cython: infer_types=False")
     header.extend(f"{name} = _original.__dict__[{name!r}]" for name in globals_used)
     # Binding is performed after every module has loaded, so import cycles do
     # not return a mixture of Python and compiled host functions.
@@ -901,7 +955,18 @@ def stage_python_hosts(
         seed_functions = sorted(
             {*seed_functions, "batch_norm", "poisson", "scaled_dot_product_attention"}
         )
-    functions = [getattr(flag_gems, name) for name in seed_functions]
+    # The Hygon and Cambricon in-place kernels derive destination offsets
+    # from physical source strides. Hygon also uses aminmax.out for bounds.
+    # Compile the wheel's stride-aware common hosts for these paths (#895).
+    providers = {}
+    if vendor in ("hygon", "cambricon"):
+        common = importlib.import_module("flag_gems.ops.index_add")
+        providers["index_add_"] = common.index_add_
+        if vendor == "hygon":
+            providers["index_add"] = common.index_add
+    functions = [
+        providers.get(name) or getattr(flag_gems, name) for name in seed_functions
+    ]
     registry_functions = [
         function
         for _, function, *_ in flag_gems._FULL_CONFIG
@@ -958,9 +1023,12 @@ def stage_python_hosts(
         ("pad", "flag_gems.ops.pad", "padding_ranks"),
         ("index_copy", "flag_gems.ops.index_copy_", "index_copy_ranks"),
     )
-    if vendor == "thead":
+    if vendor in ("cambricon", "hygon", "iluvatar", "metax", "thead"):
         ranked_providers += (
             ("index_add", "flag_gems.ops.index_add", "index_add_ranks"),
+        )
+    if vendor == "thead":
+        ranked_providers += (
             ("gather", "flag_gems.ops.gather", "gather_ranks"),
             ("scatter", "flag_gems.ops.scatter", "scatter_ranks"),
         )
@@ -1043,7 +1111,7 @@ def stage_python_hosts(
         if not isinstance(function, types.FunctionType):
             continue
         name = function.__name__
-        resolved = getattr(flag_gems, name, function)
+        resolved = providers.get(name) or getattr(flag_gems, name, function)
         record = manifest["modules"].get(resolved.__module__)
         if record and resolved.__name__ in record["functions"]:
             manifest["ops"][name] = [resolved.__module__, resolved.__name__]
