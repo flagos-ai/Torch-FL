@@ -71,6 +71,40 @@ def test_linear_solve_accepts_vector_and_matrix_rhs():
 
 
 @pytest.mark.anyplatform
+def test_transpose_preserves_strided_storage():
+    host = torch.arange(24, dtype=torch.float32).reshape(4, 6) / 16
+    device = host.to("flagos:0")
+    expected = host.as_strided((2, 3), (12, 2), 7).transpose(-2, -1)
+    actual = device.as_strided((2, 3), (12, 2), 7).transpose(-2, -1)
+
+    assert actual.device == device.device
+    assert actual.stride() == expected.stride()
+    assert actual.storage_offset() == expected.storage_offset()
+    assert actual.untyped_storage().data_ptr() == device.untyped_storage().data_ptr()
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_linear_preserves_transpose_gradients():
+    cpu_input = torch.arange(-8, 8, dtype=torch.float32).reshape(2, 8) / 16
+    cpu_weight = torch.arange(24, dtype=torch.float32).reshape(3, 8) / 16
+    cpu_bias = torch.arange(3, dtype=torch.float32) / 16
+    host_args = (cpu_input, cpu_weight, cpu_bias)
+    device_args = tuple(t.to("flagos:0").requires_grad_() for t in host_args)
+    expected = F.linear(*(t.requires_grad_() for t in host_args))
+    actual = F.linear(*device_args)
+
+    assert actual.device == device_args[0].device
+    torch.testing.assert_close(actual.cpu(), expected)
+    gradient = torch.arange(1, 7, dtype=torch.float32).reshape(2, 3) / 16
+    expected.backward(gradient)
+    actual.backward(gradient.to(actual.device))
+    for result, reference in zip(device_args, host_args, strict=True):
+        assert result.grad.device == result.device
+        torch.testing.assert_close(result.grad.cpu(), reference.grad)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize(
     "shape,stride,offset",
     [

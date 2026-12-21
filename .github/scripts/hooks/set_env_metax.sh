@@ -45,12 +45,14 @@ if os.environ.get("GEMS_COHORT_PRELUDE") == "torch_fl":
     import torch_fl  # noqa: F401, E402
 
 source = Path("csrc/aten/generated/flaggems_python_kernels.cc").read_text()
-names = sorted(set(re.findall(r'"(flag_gems\.[A-Za-z0-9_.]+)"', source)))
+names = set(re.findall(r'"(flag_gems\.[A-Za-z0-9_.]+)"', source))
+# MetaX's transpose wrapper returns an ATen metadata view directly.
+names.discard("flag_gems.transpose")
 
 import flag_gems  # noqa: E402  -- the cohort under test
 
 missing = []
-for qualname in names:
+for qualname in sorted(names):
     func = qualname.split(".", 1)[1]
     try:
         getattr(flag_gems, func)
