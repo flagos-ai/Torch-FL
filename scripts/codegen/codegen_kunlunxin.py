@@ -510,36 +510,47 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kKunlunxin, {kernel})
 T_CAT = """\
 at::Tensor {kernel}(const at::ITensorListRef& tensors, int64_t dim) {{
   std::vector<at::Tensor> inputs;
-  bool cpu_path = false;
   for (const at::Tensor& t : tensors) {{
     if (t.numel() == 0 && t.dim() == 1) {{
       continue;
     }}
-    if (!kunlunxin::{supports}(t.scalar_type())) {{
-      cpu_path = true;
-    }}
     inputs.push_back(t);
   }}
   TORCH_CHECK(!inputs.empty(), "kunlunxin: cat expects at least one tensor");
-  if (cpu_path) {{
-    std::vector<at::Tensor> host;
-    host.reserve(inputs.size());
-    for (const auto& t : inputs) {{
-      host.push_back(t.cpu());
-    }}
-    return at::cat(host, dim).to(inputs[0].device());
-  }}
 
   const int64_t ndim = inputs[0].dim();
-  const int64_t d = dim < 0 ? dim + ndim : dim;
+  TORCH_CHECK(ndim > 0, "zero-dimensional tensor cannot be concatenated");
+  const int64_t d = at::maybe_wrap_dim(dim, ndim);
   std::vector<int64_t> out_shape = inputs[0].sizes().vec();
   int64_t total = 0;
+  bool dense_rows = d == 0;
   for (const auto& t : inputs) {{
+    TORCH_CHECK(t.dim() == ndim, "cat: tensors must have the same rank");
+    for (int64_t axis = 0; axis < ndim; ++axis) {{
+      TORCH_CHECK(axis == d || t.size(axis) == out_shape[axis],
+                  "cat: sizes must match except in the concatenation dimension");
+    }}
+    dense_rows &= t.is_contiguous() && t.scalar_type() == inputs[0].scalar_type();
     total += t.size(d);
   }}
   out_shape[d] = total;
 
   kunlunxin::KunlunxinDeviceGuard guard(inputs[0]);
+  // Leading-dimension concatenation is a sequence of device copies. Avoid
+  // creating an XDNN context for a transfer that needs no compute kernel.
+  if (dense_rows) {{
+    at::Tensor out = at::empty(out_shape, inputs[0].options());
+    int64_t offset = 0;
+    for (const auto& t : inputs) {{
+      CopySameDevice(t, out.narrow(0, offset, t.size(0)));
+      offset += t.size(0);
+    }}
+    return out;
+  }}
+  for (const auto& t : inputs) {{
+    TORCH_CHECK(kunlunxin::{supports}(t.scalar_type()),
+                "kunlunxin: unsupported cat dtype ", t.scalar_type());
+  }}
   xpytorch::xpu::api::Context* const context =
       kunlunxin::GetKunlunxinContext(inputs[0]);
   at::Tensor out = at::empty(out_shape, inputs[0].options());
@@ -1456,6 +1467,7 @@ FILE_HEADER = """\
 #include "../../../fallback.h"
 #include "../../../foreach_utils.h"
 #include "../kunlunxin_common.h"
+#include "aten/copy_ops.h"
 #include <xpu/refactor/xpukernel_math.h>
 #if defined(FLAGOS_KUNLUNXIN_XBLASLT)
 #include <xblas_lt_api.h>
