@@ -399,6 +399,11 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "Use DTK's forked core libraries instead of the official PyTorch core. "
         "Must match at build and import time",
     ),
+    "FLAGOS_HYGON_SDK_ONLY": (
+        SCOPE_BUILD,
+        "OFF",
+        "Build Hygon Native Host against CPU PyTorch and the DTK SDK alone",
+    ),
     "FLAGOS_PPU_MKL_DIR": (
         SCOPE_BUILD,
         "/usr/local/lib",

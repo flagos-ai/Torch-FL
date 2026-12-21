@@ -46,6 +46,24 @@ FLAGOS_ACCELERATOR=dcu pip install --no-build-isolation -vvv -e .
 - **No `nvcc` or `hipcc` needed:** CUDA runtime sources compile with plain `g++` using DTK's CUDA compatibility toolkit headers.
 - **MIOpen CMake config fix:** DTK's exported MIOpen config bakes in `/usr/lib/x86_64-linux-gnu/librt.so`, which no longer exists on glibc ≥ 2.34 (librt was folded into libc). The `FLAGOS_ACCELERATOR=dcu` branch rewrites that dangling path to `-lrt`.
 
+### Native Host with the DTK SDK
+
+In a clean checkout and a build environment with official CPU PyTorch and
+the pinned Hygon FlagGems and FlagTree wheels, build the single-device
+Native Host wheel with the DTK SDK:
+
+```bash
+source /opt/dtk/env.sh
+FLAGOS_ACCELERATOR=hygon FLAGOS_BUILD_NATIVE_HOST=1 FLAGOS_HYGON_SDK_ONLY=1 \
+  pip wheel --no-deps --no-build-isolation .
+```
+
+This build uses the Torch-FL caching allocator. Its wheel omits the DTK Torch
+bundle and the vendor Torch-backed RCCL bridge. The installed build record
+selects SDK-only startup, so the build switch is only needed at build time.
+For native-only inference call `torch_fl.native_host.require_native_enqueues()`
+before running the model.
+
 ## Vendor core libraries
 
 The DCU wheel bundles DTK's **device** libraries (`libtorch_hip.so`,
