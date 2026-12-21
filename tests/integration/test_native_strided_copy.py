@@ -80,6 +80,43 @@ def test_strided_copy_layouts(kind, dtype):
     _check(actual, expected)
 
 
+@pytest.mark.parametrize("layout", ["flat", "offset", "transpose", "expand"])
+@pytest.mark.parametrize(
+    ("src", "dst"),
+    [
+        (torch.int64, torch.int32),
+        (torch.int32, torch.int64),
+        (torch.float32, torch.bool),
+    ],
+)
+def test_precompiled_casts_preserve_bits(layout, src, dst):
+    if src == torch.float32:
+        values = torch.tensor(
+            [0, -(2**31), 1, -1, 0x7F800000, 0x7FC12345, 0x00800000], dtype=torch.int32
+        ).view(src)
+    else:
+        info = torch.iinfo(src)
+        values = torch.tensor([info.min, info.max, -1, 0, 1, -77, 42], dtype=src)
+    host = values.repeat(13, 1)
+    device = host.to(DEVICE)
+
+    def view(x):
+        if layout == "offset":
+            return x[:, 1::2]
+        if layout == "transpose":
+            return x.t()
+        if layout == "expand":
+            return x[0].expand_as(x)
+        return x.flatten()
+
+    source = view(device)
+    out = torch.empty(source.shape, dtype=dst, device=DEVICE)
+    before = torch_fl.native_host.enqueue_origins()
+    out.copy_(source)
+    assert torch_fl.native_host.enqueue_origins() == before
+    _check(out, view(host).to(dst))
+
+
 def test_bfloat16_nan_and_sign_bits_preserved():
     bits = torch.tensor(
         [[0x0000, 0x8000, 0x7FC1, 0xFFC1], [0x3F80, 0xBF80, 0x0001, 0x807F]],

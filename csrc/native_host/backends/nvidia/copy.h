@@ -9,7 +9,7 @@
 
 namespace flagos::nvidia {
 
-enum class CopyCast { None, FloatToBool, BFloat16ToFloat };
+enum class CopyCast { None, FloatToBool, BFloat16ToFloat, Int64ToInt32, Int32ToInt64 };
 
 at::Tensor TryPackedCat(const at::ITensorListRef& tensors, int64_t dim);
 cudaError_t LaunchStridedCopy(const void* src, void* dst, int bytes, int dims, int64_t count,

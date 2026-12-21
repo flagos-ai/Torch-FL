@@ -269,10 +269,21 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   const bool aliased = source.is_alias_of(destination);
   if (!aliased && ::flagos::nvidia::TryCastDense(source, destination)) return true;
+  using ::flagos::nvidia::CopyCast;
+  auto cast = CopyCast::None;
+  if (src_type == at::kFloat && dst_type == at::kBool) cast = CopyCast::FloatToBool;
+  if (src_type == at::kBFloat16 && dst_type == at::kFloat) cast = CopyCast::BFloat16ToFloat;
+  if (src_type == at::kLong && dst_type == at::kInt) cast = CopyCast::Int64ToInt32;
+  if (src_type == at::kInt && dst_type == at::kLong) cast = CopyCast::Int32ToInt64;
+  if (cast != CopyCast::None &&
+      (reinterpret_cast<uintptr_t>(source.const_data_ptr()) % source.element_size() != 0 ||
+       reinterpret_cast<uintptr_t>(destination.const_data_ptr()) % destination.element_size() != 0))
+    cast = CopyCast::None;
   // The copy visits TensorIterator's physical dimensions. Collapsing adjacent
   // strides lets the native FlagGems host launch its lower-rank copy kernel.
-  if (destination.dim() > 1 && !source.has_names() && !destination.has_names()) {
-    if (!aliased && source.is_contiguous() && destination.is_contiguous() &&
+  if ((destination.dim() > 1 || cast != CopyCast::None) &&
+      !source.has_names() && !destination.has_names()) {
+    if (cast == CopyCast::None && !aliased && source.is_contiguous() && destination.is_contiguous() &&
         source.sizes().equals(destination.sizes())) {
       CopyInplaceSourceHost(destination.as_strided({destination.numel()}, {1}),
                             source.as_strided({source.numel()}, {1}),
@@ -291,18 +302,10 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
         (src_type == at::kByte || src_type == at::kShort || src_type == at::kInt ||
          src_type == at::kLong || src_type == at::kBFloat16 || src_type == at::kHalf ||
          src_type == at::kFloat || src_type == at::kDouble);
-    using ::flagos::nvidia::CopyCast;
-    auto cast = CopyCast::None;
-    if (src_type == at::kFloat && dst_type == at::kBool &&
-        reinterpret_cast<uintptr_t>(source.const_data_ptr()) % alignof(float) == 0)
-      cast = CopyCast::FloatToBool;
-    if (src_type == at::kBFloat16 && dst_type == at::kFloat &&
-        reinterpret_cast<uintptr_t>(source.const_data_ptr()) % 2 == 0 &&
-        reinterpret_cast<uintptr_t>(destination.const_data_ptr()) % alignof(float) == 0)
-      cast = CopyCast::BFloat16ToFloat;
     constexpr int64_t kMaxHighRankStridedCopyElems = 4 * 1024 * 1024;
     // MayOverlapForGemsCopy has already excluded overlapping byte ranges.
-    if (ndim >= 2 && ndim <= 7 && (supported_dtype || cast != CopyCast::None) &&
+    if (ndim >= (cast == CopyCast::None ? 2 : 1) && ndim <= 7 &&
+        (supported_dtype || cast != CopyCast::None) &&
         iterator.numel() <= INT32_MAX &&
         (ndim <= 3 || src_type == at::kBFloat16 ||
          iterator.numel() <= kMaxHighRankStridedCopyElems)) {

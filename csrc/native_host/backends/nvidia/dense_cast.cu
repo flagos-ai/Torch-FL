@@ -107,6 +107,10 @@ __global__ void StridedCopyKernel(const char* src, char* dst, Axes axes, int dim
       // Both signed zeros are false. Preserve subnormals and NaNs even if
       // the compiler enables flush-to-zero for floating-point comparisons.
       *to = (*reinterpret_cast<const uint32_t*>(from) & 0x7fffffffU) != 0;
+    } else if constexpr (Cast == CopyCast::Int64ToInt32) {
+      *reinterpret_cast<uint32_t*>(to) = static_cast<uint32_t>(*reinterpret_cast<const uint64_t*>(from));
+    } else if constexpr (Cast == CopyCast::Int32ToInt64) {
+      *reinterpret_cast<int64_t*>(to) = *reinterpret_cast<const int32_t*>(from);
     } else if ((reinterpret_cast<uintptr_t>(from) | reinterpret_cast<uintptr_t>(to)) % sizeof(W) == 0) {
       *reinterpret_cast<W*>(to) = *reinterpret_cast<const W*>(from);
     } else {
@@ -192,7 +196,7 @@ cudaError_t LaunchDenseCast(const void* input, void* output, int64_t count, bool
   return cudaGetLastError();
 }
 
-// One launch on `stream` for a 2- to 7-axis strided copy. `shape` counts
+// One launch on `stream` for a strided copy or cast of up to 7 axes. `shape` counts
 // elements, `src_bytes`/`dst_bytes` are non-negative byte strides, axis 0
 // fastest; all three arrays are read here and handed to the kernel by value.
 // The caller only reaches this with 32-bit indexing, so the coordinate math
@@ -201,7 +205,8 @@ cudaError_t LaunchStridedCopy(const void* src, void* dst, int bytes, int dims, i
                               const int64_t* shape, const int64_t* src_bytes,
                               const int64_t* dst_bytes, cudaStream_t stream, CopyCast cast) {
   if (count <= 0) return cudaSuccess;
-  if (dims < 2 || dims > kMaxAxes || src == nullptr || dst == nullptr || shape == nullptr ||
+  if (dims < (cast == CopyCast::None ? 2 : 1) || dims > kMaxAxes ||
+      src == nullptr || dst == nullptr || shape == nullptr ||
       src_bytes == nullptr || dst_bytes == nullptr || count > INT32_MAX ||
       (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8)) {
     return cudaErrorInvalidValue;
@@ -238,8 +243,10 @@ cudaError_t LaunchStridedCopy(const void* src, void* dst, int bytes, int dims, i
   const int64_t vector_bytes = static_cast<int64_t>(kVectorBytes);
 
   if (cast != CopyCast::None) {
-    const int read_bytes = cast == CopyCast::FloatToBool ? 4 : 2;
-    const int write_bytes = cast == CopyCast::FloatToBool ? 1 : 4;
+    const int read_bytes = cast == CopyCast::Int64ToInt32 ? 8 :
+                           cast == CopyCast::BFloat16ToFloat ? 2 : 4;
+    const int write_bytes = cast == CopyCast::Int32ToInt64 ? 8 :
+                            cast == CopyCast::FloatToBool ? 1 : 4;
     if (bytes != read_bytes || reinterpret_cast<uintptr_t>(src) % read_bytes != 0 ||
         reinterpret_cast<uintptr_t>(dst) % write_bytes != 0) return cudaErrorInvalidValue;
     for (int axis = 0; axis < dims; ++axis)
@@ -249,6 +256,12 @@ cudaError_t LaunchStridedCopy(const void* src, void* dst, int bytes, int dims, i
     const int grid = static_cast<int>(blocks > kMaxBlocks ? kMaxBlocks : blocks);
     if (cast == CopyCast::FloatToBool)
       StridedCopyKernel<uint32_t, CopyCast::FloatToBool><<<grid, kThreads, 0, stream>>>(
+          source, target, axes, dims, count);
+    else if (cast == CopyCast::Int64ToInt32)
+      StridedCopyKernel<uint64_t, CopyCast::Int64ToInt32><<<grid, kThreads, 0, stream>>>(
+          source, target, axes, dims, count);
+    else if (cast == CopyCast::Int32ToInt64)
+      StridedCopyKernel<uint32_t, CopyCast::Int32ToInt64><<<grid, kThreads, 0, stream>>>(
           source, target, axes, dims, count);
     else
       StridedCopyKernel<uint16_t, CopyCast::BFloat16ToFloat><<<grid, kThreads, 0, stream>>>(
