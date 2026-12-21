@@ -95,6 +95,8 @@ FLAGGEMS_ROUTING_CALLS = {
     "where.self": "torch.where(a > 0, a, b)",
     "masked_fill.Tensor": "a.masked_fill(a > 0, zero)",
     "embedding": "torch.nn.functional.embedding(idx, w)",
+    "index_select": "torch.index_select(a, 0, idx)",
+    "index_select.out": "torch.index_select(a, 0, idx, out=torch.empty_like(src))",
     "index_add_": "x = a.clone()\nx.index_add_(0, idx, src)",
     "linspace": "torch.linspace(0.0, 1.0, 8, device=DEVICE)",
     "full": "torch.full((4, 4), 3.0, device=DEVICE)",
@@ -214,6 +216,8 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # now expresses at run time instead. `add.Scalar` stays on `none` -- FlagGems
     # 5.4.0 ships no kernel for that overload.
     "iluvatar": 587,
+    # The Native Host wheel adds index_select and its out overload.
+    "iluvatar_native_host": 589,
     # 256: two screens on a P800. The whole 618-op cohort first, at one profile
     # with the survey's default tolerance; then every survivor over ten profiles
     # (the survey's seven plus 13x7, 3x5x7 and 64x3) compared at atol=rtol=1e-4,
@@ -249,6 +253,7 @@ EXPECTED_SDPA_ROUTE: dict[str, str | None] = {
     # The Iluvatar route calls CoreX's fused kernel for the shapes and dtypes
     # admitted by backends/iluvatar/fused_attention.h.
     "iluvatar": "iluvatar",
+    "iluvatar_native_host": "iluvatar",
     "kunlunxin": "none",
     "metax": "flaggems",
     "apple": "none",

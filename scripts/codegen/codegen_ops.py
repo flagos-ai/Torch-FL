@@ -1291,6 +1291,9 @@ def _flaggems_kwarg_cpp(kwargs):
     return "{" + ", ".join(parts) + "}"
 
 
+_NATIVE_INDEX_SELECT = "(defined(FLAGOS_ACCEL_PPU) || defined(USE_ILUVATAR)) && defined(FLAGOS_NATIVE_HOSTS)"
+
+
 def gen_flaggems_python_kernel(
     op,
     fn_type,
@@ -2045,7 +2048,7 @@ def gen_flaggems_python_kernel(
         layout_names.update(self="source", index="positions")
     if op == "index_select":
         layout_prelude += (
-            "#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            f"#if {_NATIVE_INDEX_SELECT}\n"
             "  dim = at::maybe_wrap_dim(dim, self.dim());\n"
             '  TORCH_CHECK_INDEX(index.dim() <= 1, "index_select(): index must be a vector");\n'
             "  TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,\n"
@@ -2212,6 +2215,20 @@ def gen_flaggems_python_kernel(
 
         def tuple_call(n):
             return f'CallPythonOp_GenericTuple("{gems_func}", {ivalues}, {n})'
+
+    if op == "index_select" and typed:
+        # The ordinary FlagGems launch is not stream-ordered here (issue #120).
+        # A missing CoreX typed host must not silently take that path.
+        layout_prelude += (
+            "  auto on_miss = [&]() -> at::Tensor {\n"
+            "#if defined(USE_ILUVATAR) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            '    TORCH_CHECK(false, "index_select(): Iluvatar requires a typed Native Host");\n'
+            "#else\n"
+            f"    return {gen_call};\n"
+            "#endif\n"
+            "  };\n"
+        )
+        gen_call = "on_miss()"
 
     if category == "source_call":
         # Composite plumbing already owns the device and alias contract. A
@@ -2745,6 +2762,8 @@ def gen_flaggems_out_adapters(funcs):
             ]
         elif vendor == "nvidia":
             lines.append(f"#if {nvidia_native}")
+        elif op == "index_select.out":
+            lines.append(f"#if {_NATIVE_INDEX_SELECT}")
         elif vendor == "thead":
             lines.append(f"#if {thead_native}")
         elif op == "add.out":
@@ -3162,6 +3181,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("sqrt", "functional_pure", set()),
         ("full", "factory", {"size", "fill_value"}),
         ("index_copy_", "inplace", set()),
+        ("index_select", "functional_pure", set()),
         ("nll_loss_backward", "functional_pure", set()),
         ("_log_softmax_backward_data", "functional_pure", {"input_dtype"}),
         ("slice_backward", "functional_pure", set()),
@@ -3220,6 +3240,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "sqrt": "sqrt",
                 "full": "full",
                 "index_copy_": "index_copy_",
+                "index_select": "index_select",
                 "nll_loss_backward": "nll_loss_backward",
                 "_log_softmax_backward_data": "log_softmax_backward",
                 "slice_backward": "slice_backward",

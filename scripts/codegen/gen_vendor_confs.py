@@ -2659,6 +2659,9 @@ METAX_FLAGGEMS_MEASURED = {
 # This is launch/layout evidence, not full-model precision or general vendor
 # coverage. Keep the ordinary conf's historical holds separate.
 NATIVE_HOST_FLAGGEMS_OPS = {
+    # Only the CoreX Native Host launcher binds these kernels to the current
+    # FlagOS stream. Keep the ordinary wheel's index_select holds intact.
+    "iluvatar": frozenset({"index_select", "index_select.out"}),
     "thead": frozenset(
         {
             "bmm.out",

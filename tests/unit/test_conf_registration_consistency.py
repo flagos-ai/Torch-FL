@@ -400,6 +400,27 @@ def test_accelerated_routes_are_registered(platform):
 
 
 @pytest.mark.anyplatform
+def test_iluvatar_index_select_routes_are_native_host_only(monkeypatch):
+    monkeypatch.syspath_prepend(REPO_ROOT / "scripts/codegen")
+    import codegen_flaggems_register as claims
+    import gen_vendor_confs as confs
+
+    ordinary = claims.conf_routes("iluvatar")
+    native = confs.native_host_routes("iluvatar", ordinary)
+    registration = PLATFORM_REGISTRATION["iluvatar"]
+    fragment = ATEN_DIR / registration["native_host"]
+    assert fragment.read_text() == claims.render_native_hosts(
+        "iluvatar", claims.wrapper_map(), claims.flaggems_kernel_ops()
+    )
+    for op in ("index_select", "index_select.out"):
+        assert ordinary[op] == "none"
+        assert native[op] == "flaggems"
+        assert op in _registered_ops(fragment)
+        for kind in ("vendor", "flaggems"):
+            assert op not in _registered_ops(ATEN_DIR / registration[kind])
+
+
+@pytest.mark.anyplatform
 def test_hygon_random_range_has_one_native_host_claim():
     op = "random_.from"
     fragments = PLATFORM_REGISTRATION["hygon"]["native_host"].split(";")
@@ -469,6 +490,22 @@ def test_metax_tileops_experiment_registration_matches_its_conf():
         ("nvidia", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
         ("hygon", {}, ["flaggems"]),
         ("hygon", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
+        ("iluvatar", {}, ["vendor", "flaggems"]),
+        (
+            "iluvatar",
+            {"FLAGOS_NATIVE_HOSTS": "ON"},
+            ["vendor", "flaggems", "native_host"],
+        ),
+        (
+            "iluvatar",
+            {"FLAGOS_NATIVE_HOSTS": "ON", "FLAGOS_BUILD_VENDOR": "OFF"},
+            ["flaggems", "native_host"],
+        ),
+        (
+            "iluvatar",
+            {"FLAGOS_NATIVE_HOSTS": "ON", "FLAGOS_BUILD_FLAGGEMS": "OFF"},
+            ["vendor"],
+        ),
         ("thead", {}, ["flaggems"]),
         ("thead", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
         ("metax", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
