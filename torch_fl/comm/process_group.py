@@ -61,6 +61,7 @@ Device-scoped vendors
 """
 
 import functools
+import sys
 import os
 import warnings
 
@@ -135,11 +136,6 @@ _VENDOR_PROFILES = {
     # a vendor-adapted libnccl.so.2 and its torch wheel is a real CUDA build, so
     # ProcessGroupNCCL works on the zero-copy cuda view unchanged.
     "thead": _VendorProfile("cuda", "_flagos_to_cuda_view", "_try_build_nccl"),
-    # Hygon DCU (DTK). torch is a hipified CUDA build, so flagos IS a cuda alias
-    # and the zero-copy view applies unchanged. Its ProcessGroupNCCL is RCCL
-    # under the hood (dist.is_nccl_available() True, torch.cuda.nccl.version()
-    # -> (2, 22, 3)); measured working for all_reduce / broadcast / all_gather /
-    # all_gather_into_tensor / reduce_scatter_tensor and DDP on 2 cards.
     "hygon": _VendorProfile("cuda", "_flagos_to_cuda_view", "_try_build_nccl"),
     # The FlagCX CANN adaptor accepts flagos storage directly.
     "ascend": _VendorProfile("cann", None, None, flagcx_native=True),
@@ -502,6 +498,51 @@ class _HostStagedGloo:
 _STAGED_GLOO_WARNED = False
 
 
+class _FlagCXCollectives(_HostStagedGloo):
+    """Use FlagCX for device buffers and Gloo for other c10d operations."""
+
+    def __init__(self, group, device_ops):
+        super().__init__(group)
+        self.device_ops = device_ops
+
+    def name(self):
+        return "flagcx"
+
+    _get_backend_name = name
+
+    def _run(self, op, *args, **kwargs):
+        if not _env.flag("FLAGOS_DIST_STAGED_GLOO", True):
+            raise RuntimeError("This FlagCX operation requires host-staged Gloo")
+        return super()._run(op, *args, **kwargs)
+
+    def _inplace(self, operation, method, tensors, opts):
+        if len(tensors) != 1 or tensors[0].device.type not in _HOST_STAGED_TYPES:
+            return self.__getattr__(method)(tensors, opts)
+        self.device_ops.run(operation, tensors[0], tensors[0], opts)
+        return _completed_work(tensors)
+
+    def allreduce(self, tensors, opts):
+        return self._inplace("AllReduce", "allreduce", tensors, opts)
+
+    def broadcast(self, tensors, opts):
+        return self._inplace("Broadcast", "broadcast", tensors, opts)
+
+    def reduce(self, tensors, opts):
+        return self._inplace("Reduce", "reduce", tensors, opts)
+
+    def _allgather_base(self, output, source, opts):
+        if source.device.type not in _HOST_STAGED_TYPES:
+            return self.group._allgather_base(output, source, opts)
+        self.device_ops.run("AllGather", source, output, opts)
+        return _completed_work([output])
+
+    def _reduce_scatter_base(self, output, source, opts):
+        if source.device.type not in _HOST_STAGED_TYPES:
+            return self.group._reduce_scatter_base(output, source, opts)
+        self.device_ops.run("ReduceScatter", source, output, opts)
+        return _completed_work([output])
+
+
 def _warn_staged_gloo() -> None:
     """Report that collectives are being staged through host memory.
 
@@ -620,11 +661,6 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         super().__init__(rank, world_size)
         self._store = store
         self._timeout = timeout
-        # Why the native NCCL fallback declined, filled in by _load_nccl_extension
-        # so the "no suitable inner backend" error can carry the real cause
-        # instead of leaving the user with a bare NoneType failure. None until
-        # that path runs.
-        self._nccl_skip_reason = None
         self._view_fn = self._build_inner(store, rank, world_size, timeout)
         self._register_inner_backend()
 
@@ -691,12 +727,9 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
             return None
 
         # --- Try FlagCX first (heterogeneous unified comm) ---
-        # FlagCX self-registers the "flagcx" backend for prof.flagcx_dev on
-        # ``import flagcx`` (Backend.register_backend, extended_api=True). Its
-        # ProcessGroup is created via createFlagcxBackend(opts, extra), NOT a
-        # plain (store, rank, world_size) ctor, so we build the
-        # _DistributedBackendOptions the same way c10d does.
         if self._try_build_flagcx(store, rank, world_size, timeout):
+            if isinstance(self._inner, _FlagCXCollectives):
+                return None
             return self._resolve_view(prof, vendor, backend="flagcx")
 
         if independent_nvidia:
@@ -717,16 +750,12 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
 
         # getattr because the unit tests drive _build_inner on __new__ instances
         # that never ran __init__ (see tests/unit/test_vendor_routing.py).
-        reason = getattr(self, "_nccl_skip_reason", None)
         staged_reason = getattr(self, "_staged_skip_reason", None)
         raise RuntimeError(
             f"ProcessGroupFlagOS: no suitable inner backend for "
-            f"GEMS_VENDOR={vendor!r}. Install/import flagcx (heterogeneous), or "
-            f"provide the vendor-native backend "
-            f"({'none wired' if prof.native is None else prof.native}). For a "
-            f"CPU-only torch wheel + external libtorch_cuda, build the "
-            f"_flagos_nccl extension (torch_fl/comm/_nccl_ext/build.py)."
-            + (f"\nNative NCCL fallback unavailable: {reason}." if reason else "")
+            f"GEMS_VENDOR={vendor!r}. Native fallback: {prof.native or 'none wired'}. "
+            "Install the FlagCX runtime or "
+            "enable host-staged Gloo."
             + (
                 f"\nHost-staged gloo unavailable: {staged_reason}."
                 if staged_reason
@@ -774,7 +803,7 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
     # ------------------------------------------------------------------
 
     def _try_build_nccl(self, store, rank, world_size, timeout) -> bool:
-        """Build a ProcessGroupNCCL (native binding, else _flagos_nccl ext).
+        """Build a ProcessGroupNCCL from an existing binding.
 
         Returns True and sets self._inner on success. Covers all CUDA-ABI
         vendors (nvidia/metax/iluvatar/du/thead).
@@ -787,102 +816,35 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
             self._inner = nccl_cls(store, rank, world_size, opts)
             return True
 
-        # A CPU-only torch wheel does not expose ProcessGroupNCCL (built without
-        # USE_C10D_NCCL), but an externally preloaded libtorch_cuda.so still
-        # carries the full NCCL backend. The _flagos_nccl extension constructs
-        # one and returns it as a c10d.Backend (see torch_fl/comm/_nccl_ext/).
-        ext = self._load_nccl_extension()
-        if ext is None:
-            return False
-        timeout_ms = 0
-        if timeout is not None:
-            timeout_ms = (
-                int(timeout.total_seconds() * 1000)
-                if hasattr(timeout, "total_seconds")
-                else int(timeout)
-            )
-        self._inner = ext.make_nccl_backend(store, rank, world_size, timeout_ms, False)
-        return True
-
-    def _load_nccl_extension(self):
-        """Return the _flagos_nccl extension module, or None when unavailable.
-
-        Sets ``self._nccl_skip_reason`` when it returns None, so _build_inner can
-        report the loader failure in the final diagnostic.
-
-        The package attribute is a None sentinel rather than missing when the
-        extension is not built, so the absence has to be tested explicitly:
-        importing the sentinel succeeds, and the old code then called
-        ``make_nccl_backend`` on it, failing as
-        ``'NoneType' object has no attribute 'make_nccl_backend'`` while
-        discarding the ImportError that explained why the extension was missing.
-        See torch_fl/comm/_nccl_ext/__init__.py.
-        """
-        from torch_fl.comm import _nccl_ext
-
-        ext = _nccl_ext.get_extension()
-        if ext is not None:
-            return ext
-
-        try:
-            import _flagos_nccl as ext  # loose build layout
-        except ImportError as loose_exc:
-            self._nccl_skip_reason = (
-                f"_flagos_nccl is not built "
-                f"(package import: {_nccl_ext.load_error()!r}; "
-                f"loose module import: {loose_exc!r})"
-            )
-            return None
-        return ext
+        return False
 
     def _try_build_mccl(self, store, rank, world_size, timeout) -> bool:
-        """Build a ProcessGroupMCCL via torch_musa (MUSA native fallback).
-
-        Returns True and sets self._inner on success, False if torch_musa / MCCL
-        is unavailable. MCCL is Moore Threads' collective communication library,
-        analogous to NCCL for CUDA. Combined with the identity view, this provides
-        a pure-MUSA distributed path without requiring FlagCX.
-        """
-        try:
-            import torch_musa.distributed  # noqa: F401
-        except ImportError:
-            return False
-        mccl_cls = getattr(torch.distributed, "ProcessGroupMCCL", None) or getattr(
-            torch_musa.distributed, "ProcessGroupMCCL", None
-        )
+        """Use an existing binding without importing another PrivateUse1 backend."""
+        mccl_cls = getattr(torch.distributed, "ProcessGroupMCCL", None)
         if mccl_cls is None:
             return False
         self._inner = mccl_cls(store, rank, world_size)
         return True
 
     def _try_build_flagcx(self, store, rank, world_size, timeout) -> bool:
-        """Instantiate a FlagCX inner backend if flagcx is importable.
+        """Load the wheel's SDK API without triggering flagcx._C imports."""
+        from ._flagcx import DeviceCollectives
 
-        Returns True and sets ``self._inner`` on success, False if flagcx is
-        unavailable. Any hard failure is surfaced as a
-        warning and treated as unavailable so we can try the next backend.
+        flagcx = sys.modules.get("flagcx")
+        if flagcx is None:
+            try:
+                device_ops = DeviceCollectives(store, rank, world_size)
+            except (ImportError, FileNotFoundError):
+                return False
+            except OSError as exc:
+                warnings.warn(f"FlagCX runtime unavailable: {exc}")
+                return False
+            options = {} if timeout is None else {"timeout": timeout}
+            group = dist.ProcessGroupGloo(store, rank, world_size, **options)
+            self._inner = _FlagCXCollectives(group, device_ops)
+            return True
 
-        Two creator signatures exist upstream. FlagCX only compiles the
-        extended_api form for the NVIDIA and MetaX adaptors (see the
-        ``#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&
-        defined(TORCH_VER_GE_250)`` guards in backend_flagcx.cpp); every other
-        adaptor -- ppu, du, kunlunxin, ascend, enflame, ... -- exports the plain
-        c10d form instead:
-
-            extended: createFlagcxBackend(_DistributedBackendOptions, Options)
-            plain:    createFlagcxBackend(store, rank, size, timeout)
-
-        We try extended first and fall back to plain, otherwise those adaptors
-        raise "incompatible function arguments" and silently degrade to NCCL.
-        """
-        vendor = os.environ.get("GEMS_VENDOR", _DEFAULT_VENDOR)
-        _configure_flagcx_torch_backend(vendor)
-
-        try:
-            import flagcx  # noqa: F401 — self-registers "flagcx" backend
-        except ImportError:
-            return False
-
+        # Respect a process group provider already registered by the application.
         # createFlagcxBackend is the extended_api creator exposed by flagcx._C.
         creator = getattr(flagcx, "createFlagcxBackend", None)
         if creator is None:

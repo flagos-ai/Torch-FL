@@ -49,12 +49,23 @@ for directory in "$COREX_PATH/lib64" "$COREX_PATH/lib"; do
 done
 export CPATH="$COREX_PATH/include${CPATH:+:$CPATH}"
 
+if [[ -d /opt/host-corex ]]; then
+  for library in libcuda.so.1 libixml.so; do
+    if [[ -f "/opt/host-corex/lib64/$library" ]]; then
+      ln -sfn "/opt/host-corex/lib64/$library" "$COREX_PATH/lib64/$library"
+    fi
+  done
+  if [[ -x /opt/host-corex/bin/ixsmi && -f /opt/host-corex/bin/ixsmi ]]; then
+    ln -sfn /opt/host-corex/bin/ixsmi "$COREX_PATH/bin/ixsmi"
+  fi
+fi
+
 # The development base leaves an empty ixsmi placeholder. Triton matmul tuning
 # needs the host driver tool, even when the basic CUDA/Triton add probe passes.
 if [[ "$CI_STAGE" == integration ]]; then
   ixsmi_path="$(command -v ixsmi || true)"
   if [[ ! -s "$ixsmi_path" || ! -x "$ixsmi_path" ]]; then
-    echo "::error::Mount the host CoreX bin/ixsmi read-only at /usr/local/corex/bin/ixsmi" >&2
+    echo "::error::Mount the host CoreX bin/ixsmi read-only at /opt/host-corex/bin/ixsmi" >&2
     exit 1
   fi
 fi

@@ -589,16 +589,8 @@ steps:
       python -m pytest tests/integration/test_qwen3_train.py --model "$MODEL_PATH"
       -v -s --tb=short
 
-  # Issue #366: the native RCCL bridge has to be inside the installed wheel. This
-  # group runs in the wheel-only workspace, so it is the completion bar stated in
-  # that issue -- an installed wheel reaches RCCL with no source checkout. It is
-  # named rather than left to a sweep because nothing else in this job touches the
-  # bridge, and a wheel that loses it fails nothing: the group falls through to
-  # host-staged gloo and keeps working. The assertions, including the one for the
-  # `PyInit` symbol that a wheel built without -DTORCH_EXTENSION_NAME=... silently
-  # gets wrong, are in the test.
   - id: native_comm_bridge
-    name: Native comm bridge
+    name: Hygon FlagCX collective
     platforms: [hygon]
     command: python -m pytest tests/integration/test_comm_native_bridge.py -v -s --tb=short
 

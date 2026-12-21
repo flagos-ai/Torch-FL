@@ -8,6 +8,45 @@ import torch_fl  # noqa: F401
 
 
 @pytest.mark.anyplatform
+def test_metadata_views_keep_device_storage():
+    host = torch.arange(24, dtype=torch.float32)
+    device = host.to("flagos:0")
+
+    def views(base):
+        matrix = torch.ops.aten._unsafe_view.default(base, [3, 4, 2])
+        rows = matrix[1:]
+        transposed = rows.transpose(0, 1)
+        return matrix, rows, transposed, torch.view_as_complex(transposed)
+
+    for actual, expected in zip(views(device), views(host)):
+        assert actual.device == device.device
+        assert actual.stride() == expected.stride()
+        assert actual.storage_offset() == expected.storage_offset()
+        assert (
+            actual.untyped_storage().data_ptr() == device.untyped_storage().data_ptr()
+        )
+        torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.anyplatform
+def test_transpose_view_and_linear():
+    host = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+    device = host.to("flagos:0")
+    weight = device[1:5:2]
+    view = weight.transpose(-1, -2)
+    expected = host[1:5:2].transpose(-1, -2)
+    assert view.device == device.device
+    assert view.stride() == expected.stride()
+    assert view.storage_offset() == expected.storage_offset()
+    assert view.untyped_storage().data_ptr() == device.untyped_storage().data_ptr()
+    torch.testing.assert_close(view.cpu(), expected)
+
+    actual = F.linear(device, weight)
+    assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), F.linear(host, host[1:5:2]))
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_concat_strided_tensors(dtype):
     host = torch.arange(24, dtype=dtype).reshape(4, 6)
@@ -108,6 +147,24 @@ def test_complex_views_share_device_storage(shape, stride, offset):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_complex_out_broadcast_preserves_strided_storage(dtype):
+    real = torch.arange(6, dtype=dtype).reshape(2, 3)[:, :1]
+    imag = torch.arange(3, dtype=dtype)
+    expected = torch.complex(real, imag)
+    storage = torch.zeros((3, 4), dtype=expected.dtype).to("flagos:0")
+    out = storage[:, 1::2].t()
+    pointer = out.data_ptr()
+    result = torch.complex(real.to(out.device), imag.to(out.device), out=out)
+    assert result is out and result.data_ptr() == pointer
+    assert result.device == storage.device and result.stride() == (2, 4)
+    torch.testing.assert_close(result.cpu(), expected)
+    torch.testing.assert_close(
+        storage[:, ::2].cpu(), torch.zeros(3, 2, dtype=out.dtype)
+    )
+
+
+@pytest.mark.anyplatform
 def test_complex_views_preserve_gradients():
     host = torch.arange(12, dtype=torch.float32).reshape(2, 3, 2)
     weights = (host - 5) / 4
@@ -171,3 +228,123 @@ def test_bfloat16_channel_broadcast_with_spatial_padding(op):
         assert got.device == device.device
         assert got.shape == ref.shape and got.dtype == ref.dtype
         torch.testing.assert_close(got.cpu(), ref, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_relu_and_pointwise_out_on_strided_storage():
+    host = torch.tensor([[-1.0, 0.0], [float("nan"), 2.0]])
+    x = host.to("flagos:0")
+    actual = F.relu(x)
+    assert actual.device == x.device
+    torch.testing.assert_close(actual.cpu(), F.relu(host), equal_nan=True)
+
+    integers = torch.tensor([1, 2], dtype=torch.int32).to(x.device)
+    with pytest.raises(RuntimeError):
+        torch.add(integers, integers, alpha=0.5)
+
+    for op, kwargs in [(torch.add, {"alpha": -2}), (torch.mul, {})]:
+        target = torch.empty_like(x).t()
+        before = target.data_ptr()
+        result = op(x, x[1], out=target, **kwargs)
+        assert result is target
+        assert result.data_ptr() == before
+        assert result.stride() == (1, 2)
+        expected = op(host, host[1], **kwargs)
+        torch.testing.assert_close(result.cpu(), expected, equal_nan=True)
+
+
+@pytest.mark.anyplatform
+def test_amp_scaler_updates_finite_gradients_and_skips_overflow():
+    param = torch.nn.Parameter(torch.tensor([1.0, -2.0], device="flagos:0"))
+    optimizer = torch.optim.SGD([param], lr=0.25)
+    scaler = torch.amp.GradScaler("flagos", init_scale=8.0, growth_interval=1)
+    for value, scale in [(2.0, 16.0), (float("inf"), 8.0)]:
+        optimizer.zero_grad(set_to_none=True)
+        loss = (param * value).sum()
+        scaler.scale(loss).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        assert scaler.get_scale() == scale
+        torch.testing.assert_close(param.detach().cpu(), torch.tensor([0.5, -2.5]))
+
+
+@pytest.mark.anyplatform
+def test_amp_linear_optimizer_step():
+    x = torch.ones(2, 8)
+    weight = torch.nn.Parameter(torch.zeros(4, 8, device="flagos:0"))
+    bias = torch.nn.Parameter(torch.zeros(4, device=weight.device))
+    optimizer = torch.optim.SGD([weight, bias], lr=0.25)
+    scaler = torch.amp.GradScaler("flagos", init_scale=8.0)
+    with torch.autocast("flagos", dtype=torch.float16):
+        output = F.linear(x.to(weight.device), weight, bias)
+        loss = F.mse_loss(output, torch.ones_like(output))
+    assert output.device == weight.device
+    assert output.dtype == torch.float16
+    scaler.scale(loss).backward()
+    scaler.step(optimizer)
+    scaler.update()
+    # Each output contributes -2 / 8 twice. Both gradients are -0.5.
+    for param in (weight, bias):
+        torch.testing.assert_close(param.grad.cpu(), torch.full(param.shape, -0.5))
+        torch.testing.assert_close(param.detach().cpu(), torch.full(param.shape, 0.125))
+
+
+@pytest.mark.anyplatform
+def test_device_dependency_tokens():
+    device = torch.device("flagos:0")
+    token = torch.ops.aten._make_dep_token(device=device, dtype=torch.float32)
+    assert token.shape == ()
+    assert token.device == device
+    token.fill_(3)
+    result = torch.ops.aten._functional_assert_async.msg(token, "expected true", token)
+    assert result.device == device
+    assert result.data_ptr() != token.data_ptr()
+    torch.testing.assert_close(result.cpu(), torch.tensor(3.0))
+
+
+@pytest.mark.anyplatform
+def test_retired_host_views_preserve_device_storage():
+    host = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    device = host.to("flagos:0")
+
+    def views(x):
+        yield torch.ops.aten.alias(x)
+        yield torch.ops.aten.lift(x)
+        yield torch.ops.aten.lift_fresh(x)
+        yield torch.ops.aten._reshape_alias(x, [2, 12], [12, 1])
+        yield x.detach().t_()
+        yield x.detach().unsqueeze_(1)
+        yield x.unsqueeze(0)
+        yield x.narrow(1, 1, 2)
+        yield x.unfold(1, 3, 2)
+        yield x.flatten()
+        yield x.unflatten(0, (2, 2))
+        yield x.expand(2, 4, 6)
+        yield x[:1].expand_as(x)
+        yield torch.broadcast_to(x, (2, 4, 6))
+        yield from torch.broadcast_tensors(x, x[:1])
+        yield from x.unbind(0)
+        yield from torch.tensor_split(x, 2)
+        yield from torch.dsplit(x.unsqueeze(0), 2)
+        yield from torch.hsplit(x, 2)
+        yield from torch.vsplit(x, 2)
+        yield from x.chunk(2)
+        yield from torch.unsafe_chunk(x, 2)
+        yield from x.split([1, 3])
+        yield from torch.ops.aten.unsafe_split_with_sizes(x, [1, 3])
+
+    for actual, expected in zip(views(device), views(host), strict=True):
+        assert actual.device == device.device
+        assert actual.dtype == expected.dtype
+        assert actual.shape == expected.shape
+        assert (
+            actual.untyped_storage().data_ptr() == device.untyped_storage().data_ptr()
+        )
+        assert torch.ops.aten.sym_numel(actual) == expected.numel()
+        assert torch.ops.aten.sym_storage_offset(actual) == expected.storage_offset()
+        for dim, stride in enumerate(expected.stride()):
+            assert torch.ops.aten.sym_stride.int(actual, dim) == stride
+
+    out = torch.empty_like(device)
+    assert torch.ops.aten.lift.out(device, out=out) is out
+    torch.testing.assert_close(out.cpu(), host)

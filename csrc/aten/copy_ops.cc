@@ -145,6 +145,12 @@ static bool GemsCopyType(at::ScalarType type) {
 }
 
 static bool CanCopyTypesOnDevice(at::ScalarType src, at::ScalarType dst) {
+#if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (src == at::kDouble || dst == at::kDouble) {
+    return (src == at::kFloat || src == at::kDouble) &&
+        (dst == at::kFloat || dst == at::kDouble);
+  }
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (src == at::kShort && dst == at::kShort) return true;
   if (src == at::kChar && dst == at::kInt) return true;
@@ -210,7 +216,23 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
     return TryGemsDeviceCopy(src.view(at::kByte).ne(0), dst.view(at::kByte));
   }
 #endif
+#if defined(FLAGOS_ACCEL_METAX) && !defined(FLAGOS_NATIVE_HOSTS)
+  // GradScaler computes the reciprocal of its scalar scale in FP64.
+  const bool scale_cast = src.numel() == 1 &&
+      ((src_type == at::kFloat && dst_type == at::kDouble) ||
+       (src_type == at::kDouble && dst_type == at::kFloat));
+  if (!src.sizes().equals(dst.sizes())) return false;
+  if (!scale_cast &&
+      ((src_type != at::kFloat && src_type != at::kHalf) ||
+       (dst_type != at::kFloat && dst_type != at::kHalf))) return false;
+#endif
   if (src.is_complex() || dst.is_complex()) {
+#if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)
+    // Cast both interleaved components with the same device copy kernel.
+    if (src.is_complex() && dst.is_complex()) {
+      return TryGemsDeviceCopy(at::native::view_as_real(src), at::native::view_as_real(dst));
+    }
+#endif
 #if defined(FLAGOS_NATIVE_HOSTS) && (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU))
     if (src_type == dst_type) {
       return TryGemsDeviceCopy(at::native::view_as_real(src), at::native::view_as_real(dst));
@@ -235,9 +257,11 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
     if (src_type == at::kDouble) storage_type = at::kLong;
 #endif
   }
+#if !defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_NATIVE_HOSTS)
   if (storage_type == src_type && !CanCopyTypesOnDevice(src_type, dst_type)) {
     return false;
   }
+#endif
   at::assert_no_internal_overlap(dst);
 #if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
   if (auto kernel = HygonFp64CopyFor(src_type, dst_type)) {

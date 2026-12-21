@@ -460,7 +460,7 @@ def _phase_conf() -> None:
 
 
 def _phase_preload() -> None:
-    """Select/preload the vendor libtorch and CUDA assets before `import torch`.
+    """Configure backend autoload before `import torch`.
 
     One phase of the import-time pipeline below; the order is
     load-bearing, so the constraints are documented at the runner.
@@ -476,21 +476,6 @@ def _phase_claim() -> None:
     """
     global torch, flagos
     import torch  # noqa: E402
-
-    # Immediately after `import torch`, and before anything relies on CUDA dispatch:
-    # confirm the DTK device libraries actually bound to the official core.
-    _loader.validate_dcu_runtime()
-
-    # A self-contained PPU build may front its bundled CUDA-enabled libtorch with
-    # the official torch+cpu Python wheel. The actual runtime then supports CUDA
-    # dispatch while torch/version.py still reports cuda=None. Restore that build
-    # metadata before optional packages inspect it and select a native library.
-    if _platform.build_info().platform == "ppu":
-        from torch_fl.accelerator.thead._ppu_libtorch_link import (  # noqa: E402
-            restore_ppu_cuda_version,
-        )
-
-        restore_ppu_cuda_version()
 
     if sys.platform == "win32":
         from ._utils import _load_dll_libraries
@@ -627,13 +612,17 @@ def _phase_ecosystem() -> None:
     # going through them (`cat` among them) then fail with `module 'flag_gems'
     # has no attribute 'vendor_name'` for the life of the process.
     triton.stand_down_foreign_drivers(cuda.is_active())
-    random.patch_philox(accelerator, flagos)
+    from contextlib import nullcontext
+    from ._cann_version import ascend_registrations
 
-    # Correct flag_gems' layer-norm backward for 3-D+ inputs; must precede the
-    # first op call, which is where the generated kernel resolves the callable.
-    ops.patch_layer_norm_backward(accelerator)
+    with ascend_registrations(torch) if accelerator == "ascend" else nullcontext():
+        random.patch_philox(accelerator, flagos)
 
-    runtime.prepare_dispatch(accelerator)
+        # Correct flag_gems' layer-norm backward for 3-D+ inputs; must precede the
+        # first op call, which is where the generated kernel resolves the callable.
+        ops.patch_layer_norm_backward(accelerator)
+
+        runtime.prepare_dispatch(accelerator)
     # Dispatch preparation can import op modules with their own copy of the
     # seed function the bridge replaced above.
     random.refresh_philox_bindings()
@@ -695,14 +684,13 @@ def __getattr__(name: str):
 # being implied by where each statement happens to sit in the file.
 #
 #   1. conf          pick the op-routing config and stage the MetaX shim
-#   2. preload       select/preload the vendor libtorch and CUDA assets
+#   2. preload       configure backend autoload
 #   3. claim         import torch, free PrivateUse1, load _C, install the device
 #   4. vendor_compat install the vendor runtime shims and resolve GEMS_VENDOR
 #   5. ecosystem     mandatory FlagGems/distributed setup, then optional hooks
 #
 # Constraints, each next to the phase it constrains:
-#   * preload before claim: the vendor libtorch has to be in place before
-#     `import torch`, and the CUDA assets before _C is dlopened.
+#   * Configure backend autoload before importing torch.
 #   * within claim, the PrivateUse1 check precedes `import torch_fl._C`: the .so
 #     registers the AutogradPrivateUse1 fallback at dlopen time, and a vendor
 #     plugin that already claimed the key turns that into an uncatchable abort.
