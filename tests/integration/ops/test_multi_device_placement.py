@@ -11,13 +11,15 @@ import torch
 import torch_fl
 
 
-pytestmark = pytest.mark.anyplatform
+pytestmark = [
+    pytest.mark.anyplatform,
+    pytest.mark.multi_device,
+    pytest.mark.min_devices(2),
+]
 
 
 @pytest.fixture
 def devices():
-    if torch_fl.flagos.device_count() < 2:
-        pytest.skip("Requires two visible devices")
     return torch.device("flagos:0"), torch.device("flagos:1")
 
 
