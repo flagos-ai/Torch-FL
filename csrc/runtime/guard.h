@@ -88,7 +88,9 @@
 
 namespace c10::flagos {
 
-#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#if defined(USE_MUSA) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+constexpr unsigned kOwnedStreamFlags = musaStreamNonBlocking;
+#elif defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
 constexpr unsigned kOwnedStreamFlags = cudaStreamNonBlocking;
 #else
 constexpr unsigned kOwnedStreamFlags = 0;
