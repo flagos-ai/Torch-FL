@@ -802,7 +802,9 @@ def _write_build_config(build_config: dict, *, inplace=False) -> None:
             "FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES", default=True
         )
         content += f"NATIVE_HOST_STRICT_ROUTES = {strict_routes}\n"
-    if native_hosts and vendor in _NATIVE_HOST_CONFIG_VENDORS:
+    if (native_hosts and vendor in _NATIVE_HOST_CONFIG_VENDORS) or (
+        vendor == "kunlunxin" and "vendor" not in compiled
+    ):
         path_value = _native_host_config_path(vendor, inplace).as_posix()
         content += f"BACKEND_CONFIG = {path_value!r}\n"
     with open(path, "w", encoding="utf-8") as f:
@@ -899,7 +901,11 @@ class BuildExtWithCmake(_build_ext):
         if not self.inplace and vendor == "metax":
             # An existing build tree may still carry the old variant filename.
             (target.parent / "backends_metax_native_host.conf").unlink(missing_ok=True)
-        if not native:
+        xpu_only = (
+            vendor == FLAGOS_ACCELERATOR == "kunlunxin"
+            and not _kernel_switches(FLAGOS_ACCELERATOR)["FLAGOS_BUILD_VENDOR"]
+        )
+        if not native and not xpu_only:
             if self.inplace:
                 target.unlink(missing_ok=True)
             elif target.is_file():
@@ -913,6 +919,13 @@ class BuildExtWithCmake(_build_ext):
         )
         generator = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(generator)
+        if xpu_only:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(
+                generator.render_kunlunxin_without_xdnn(generator.parse_conf(source)),
+                encoding="utf-8",
+            )
+            return
         text = generator.render_native_host_config(
             vendor,
             generator.parse_conf(source),
@@ -926,6 +939,7 @@ class BuildExtWithCmake(_build_ext):
 
     def _build_native_hosts(self):
         destination = os.path.abspath(BASE_DIR if self.inplace else self.build_lib)
+        self._stage_native_host_config(destination, "kunlunxin", native=False)
         if not _env_module().flag("FLAGOS_BUILD_NATIVE_HOST"):
             for vendor in _NATIVE_HOST_CONFIG_VENDORS:
                 self._stage_native_host_config(destination, vendor, native=False)

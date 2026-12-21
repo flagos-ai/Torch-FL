@@ -32,6 +32,17 @@ harness to run it is
 The FlagGems cohort has **not** been revalidated on the P800 — its route is a
 follow-up (see [FlagGems on Kunlunxin](#flaggems-on-kunlunxin)).
 
+## Building without XDNN
+
+Set `FLAGOS_BUILD_VENDOR=0` to build with the XPU runtime, official CPU
+PyTorch and FlagGems when a standalone XDNN installation is unavailable.
+CI selects this mode automatically when the SDK lacks the header or library.
+The wheel keeps the measured operators registered by the independent FlagGems
+fragment. Operators registered by XDNN, including mixed dtype routes, use
+`none` and the standard CPU fallback. The XPU runtime remains required.
+Set `FLAGOS_BUILD_VENDOR=1` and provide `XDNN_ROOT` for the full operator set.
+Neither mode uses a vendor PyTorch package.
+
 ## Prerequisites
 
 - Kunlun P800 hardware and the XPU-RT driver
@@ -39,7 +50,7 @@ follow-up (see [FlagGems on Kunlunxin](#flaggems-on-kunlunxin)).
   runtime headers (`include/xpu/runtime.h`) and the CUDA-shaped surface
   (`include/cuda_runtime.h`) — see [Build Notes](#build-notes) for why the
   latter is still needed on a de-boxed backend.
-- The vendor xdnn op library (`libxdnn_pytorch.so` plus
+- For builds with `FLAGOS_BUILD_VENDOR=1`, the vendor xdnn op library (`libxdnn_pytorch.so` plus
   `include/xdnn_pytorch/xdnn_pytorch.h`) from a standalone SDK
 - Official CPU PyTorch 2.10.x
 - Python 3.8 or later, matching the FlagTree XPU wheel's interpreter (cp310 in
@@ -83,14 +94,17 @@ For an in-place source checkout, use `setup.py build_ext --inplace` instead of
   allocator did not register. Neither the header nor the shim carries a kernel
   and neither is reachable from the routing layer, so neither can re-introduce
   boxing.
-- **`FLAGOS_BUILD_VENDOR=ON`** (pinned): xdnn is the only operator library the
-  XPU SDK provides.
+- **`FLAGOS_BUILD_VENDOR=ON`** enables standalone XDNN by default.
 - **`FLAGOS_BUILD_FLAGGEMS_CPP=OFF`** (pinned): no FlagGems `liboperators.so`
   exists for the XPU SDK.
 
 ## Runtime Environment
 
-Expose the directory containing XDNN component libraries before starting Python.
+For XDNN builds, expose the component libraries before starting the interpreter.
+The standalone SDK must supply `libxpu_blas.so`, `libxpu_dnn.so` and
+`libxpu_flash_attention.so`. The runtime loads `libxpucuda.so`,
+`libcudart.so.12` and `libxpurt.so.2` first. Importing the
+`torch_xmlir` Python package is *not* required. Keep it out of the environment.
 Adjust the paths to match the standalone SDK layout.
 
 ```bash
@@ -329,7 +343,7 @@ for the pinned-pointer probe. Both live under `$XPU_ROOT/include`.
 
 ### The vendor xdnn op library is not found
 
-`FLAGOS_BUILD_VENDOR` is pinned on for this platform, so the build needs
+A build with `FLAGOS_BUILD_VENDOR=1` needs
 `libxdnn_pytorch.so` and `include/xdnn_pytorch/xdnn_pytorch.h`. Set `XDNN_ROOT` to
 the standalone SDK directory holding them.
 The configure step fails early instead of falling back to CPU for compute ops.

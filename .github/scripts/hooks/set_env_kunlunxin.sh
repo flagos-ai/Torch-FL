@@ -28,12 +28,8 @@
 # presence, so a stock CPU PyTorch wheel is enough to build and run the backend.
 # See docs/vendors/kunlunxin/installation.md.
 #
-# The isolated venv needs a Triton build carrying the "xpu" backend (flagtree)
-# for the XPU kernels. Kunlunxin is not yet in the FlagGems Python platform
-# allowlist, so the generated configs/backends_kunlunxin.conf routes nothing to
-# FlagGems; the FlagGems wheel is provisioned here the way every other vendor
-# hook provisions it, so the fleet keeps one FlagGems release and a single
-# --check-build-env contract across platforms.
+# The isolated venv uses the XPU FlagTree backend. Without standalone
+# XDNN the wheel retains only the independently registered FlagGems routes.
 CPU_TORCH_INDEX_URL="${TORCH_FL_CPU_TORCH_INDEX_URL:-$CPU_TORCH_INDEX_URL_DEFAULT}"
 CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
 PIP_INDEX_URL_ARG="${TORCH_FL_PIP_INDEX_URL:-$PIP_INDEX_URL_DEFAULT}"
@@ -194,13 +190,15 @@ PY
 
 # Validate the interpreter independently of operator SDK availability.
 "$VENV_PYTHON" -I "$REPO_ROOT/.github/scripts/ci_cpu_torch.py" verify "$CPU_TORCH_VERSION_DEFAULT"
-if ! xdnn_root_is_complete "$XDNN_ROOT"; then
-  echo "::error::Set XDNN_ROOT to a standalone SDK containing libxdnn_pytorch.so and include/xdnn_pytorch/xdnn_pytorch.h" >&2
-  exit 1
-fi
 export CPATH="$XPU_ROOT/include${CPATH:+:$CPATH}"
 export LIBRARY_PATH="$XCUDART_DIR${LIBRARY_PATH:+:$LIBRARY_PATH}"
-export LD_LIBRARY_PATH="$XCUDART_DIR:$XDNN_ROOT:$XDNN_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$XCUDART_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if xdnn_root_is_complete "$XDNN_ROOT"; then
+  export LD_LIBRARY_PATH="$XDNN_ROOT:$XDNN_ROOT/lib:$LD_LIBRARY_PATH"
+else
+  echo "Standalone XDNN unavailable. Building the XPU runtime with FlagGems only."
+  export FLAGOS_BUILD_VENDOR=0
+fi
 
 # --- Kunlun Triton (flagtree) + FlagGems -------------------------------------
 # Installed for both stages, not just integration: build and integration share

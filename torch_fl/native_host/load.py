@@ -880,7 +880,6 @@ class Hosts:
 
     def activate(self):
         import flag_gems
-        import flag_gems.ops
         import torch
         from torch_fl import _build_config
 
@@ -899,11 +898,14 @@ class Hosts:
             torch.ops.flagos.strict_host_routes(True)
         if _device_artifacts is not None and _device_artifacts.required:
             _device_artifacts.block_tuning_writes()
+        # The published backend may cache the submodule without retaining
+        # an ops attribute on its parent package.
+        ops = importlib.import_module("flag_gems.ops")
         for name in self.manifest["ops"]:
             function = self.op(name)
             setattr(flag_gems, name, function)
-            if hasattr(flag_gems.ops, name):
-                setattr(flag_gems.ops, name, function)
+            if hasattr(ops, name):
+                setattr(ops, name, function)
         reductions = self.originals.get(_INDEXED_REDUCTIONS)
         if reductions is not None and _INDEXED_REDUCTIONS not in self.compatibility_ops:
             for name in ("argmin", "max_dim", "min_dim"):

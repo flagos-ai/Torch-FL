@@ -992,3 +992,30 @@ def host(size):
     assert generated["host"](7) == 21
     assert ("Helper" in record["functions"]) == wheel_origin
     assert calls == ([0, 7] if wheel_origin else [])
+
+
+def test_typed_host_checks_optional_tensor_lists():
+    torch = pytest.importorskip("torch")
+    # Load only the type emitter, without importing the hardware FlagGems package.
+    path = SOURCE.parent / "compiler/bundle.py"
+    tree = ast.parse(path.read_text())
+    tree.body = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "argument_check"
+    ]
+    namespace = {}
+    exec(compile(tree, str(path), "exec"), namespace)
+    check = namespace["argument_check"]
+    for arg, expected in (
+        ("Tensor?[]", "isOptionalTensorList"),
+        ("Tensor[]", "isTensorList"),
+        ("int[]", "isIntList"),
+    ):
+        schema = torch._C.parse_schema(f"test({arg} indices) -> Tensor")
+        assert check(schema.arguments[0].type, "a0") == f"a0.{expected}()"
+    with pytest.raises(KeyError):
+        check(
+            torch._C.parse_schema("test(int?[] indices) -> Tensor").arguments[0].type,
+            "a0",
+        )
