@@ -39,6 +39,9 @@
 #include <c10/core/ScalarType.h>
 #include <c10/util/Optional.h>
 #include "common.h"
+#if defined(USE_MACA) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#include "backends/flagos/python_op_caller.h"
+#endif
 #include "index_bounds.h"
 #include "backends/soft_lowp/format.h"
 #include "backends/soft_lowp/ops.h"
@@ -1406,7 +1409,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("matmul_backward", WrapperMatmulBackward);
 #endif
 
-  // The generated list selects this build's routes and adds the complex
+  // The generated list selects this build's routes and adds the shared
   // metadata views where a selected fragment does not claim them.
 #define FLAGOS_GEN_IMPLS
 #include "register_ops.inc"

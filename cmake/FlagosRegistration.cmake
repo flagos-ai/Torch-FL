@@ -41,7 +41,12 @@ function(flagos_write_registration aten_dir output)
     endif()
   endif()
 
-  set(_unclaimed_views view_as_real view_as_complex)
+  set(_unclaimed_views view_as_real view_as_complex _unsafe_view slice.Tensor transpose.int)
+  set(_kernel_view_as_real view_as_real)
+  set(_kernel_view_as_complex view_as_complex)
+  set(_kernel__unsafe_view unsafe_view)
+  set(_kernel_slice.Tensor slice_tensor)
+  set(_kernel_transpose.int transpose_int)
   foreach(_fragment IN LISTS _fragments)
     set(_fragment_path "${aten_dir}/${_fragment}")
     if(NOT EXISTS "${_fragment_path}")
@@ -50,17 +55,33 @@ function(flagos_write_registration aten_dir output)
     string(APPEND _content "#include \"aten/${_fragment}\"\n")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_fragment_path}")
     file(STRINGS "${_fragment_path}" _claimed_views
-         REGEX "^[ \t]*m\\.impl\\(\"view_as_(real|complex)\",")
+         REGEX "^[ \t]*m\\.impl\\(\"(view_as_real|view_as_complex|_unsafe_view|slice[.]Tensor|transpose[.]int)\",")
     foreach(_claim IN LISTS _claimed_views)
-      string(REGEX MATCH "view_as_(real|complex)" _view "${_claim}")
+      string(REGEX MATCH "\"([^\"]+)\"" _quoted "${_claim}")
+      set(_view "${CMAKE_MATCH_1}")
       list(REMOVE_ITEM _unclaimed_views "${_view}")
     endforeach()
   endforeach()
 
-  # The real and complex interpretations must share the input's device storage.
+  # Views must alias device storage even in builds without a vendor kernel.
   # Provide ATen's metadata kernels where the selected fragments leave a gap.
   foreach(_view IN LISTS _unclaimed_views)
-    string(APPEND _content "  m.impl(\"${_view}\", at::native::flagos::${_view});\n")
+    string(APPEND _content "  m.impl(\"${_view}\", at::native::flagos::${_kernel_${_view}});\n")
   endforeach()
+  # Dependency tokens use the selected allocator. The assertion observes a
+  # single scalar through PrivateUse1 and returns a distinct device token.
+  string(APPEND _content [=[
+  m.impl("_make_dep_token", [](std::optional<at::ScalarType> dtype,
+      std::optional<at::Layout> layout, std::optional<at::Device> device,
+      std::optional<bool> pin_memory, std::optional<at::MemoryFormat> format) {
+    return WrapperEmptyMemoryFormat({}, dtype, layout, device, pin_memory, format);
+  });
+  m.impl("_functional_assert_async.msg", [](const at::Tensor& condition,
+      c10::string_view message, const at::Tensor& token) {
+    TORCH_CHECK(condition.device() == token.device(), "assertion and token must share a device");
+    TORCH_CHECK(condition.is_nonzero(), message);
+    return token.clone();
+  });
+]=])
   file(CONFIGURE OUTPUT "${output}" CONTENT "${_content}" @ONLY)
 endfunction()

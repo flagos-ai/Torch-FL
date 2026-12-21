@@ -4,11 +4,7 @@
 // Additional claims for the metax native-host routes.
 // Included only with FLAGOS_NATIVE_HOSTS; ordinary claims remain separate.
 
-  m.impl("add.Tensor", WrapperAddTensor);
   m.impl("cat", WrapperCat);
   m.impl("embedding_dense_backward", WrapperEmbeddingDenseBackward);
   m.impl("mean.dim", WrapperMeanDim);
-  m.impl("mul.Tensor", WrapperMulTensor);
-  m.impl("mul.out", WrapperMulOut);
   m.impl("mul_.Tensor", WrapperMulInplaceTensor);
-  m.impl("slice.Tensor", WrapperSliceTensor);

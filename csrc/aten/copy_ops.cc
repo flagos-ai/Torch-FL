@@ -200,6 +200,16 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
       MayOverlapForGemsCopy(src, dst)) return false;
   const auto src_type = src.scalar_type();
   const auto dst_type = dst.scalar_type();
+#if defined(FLAGOS_ACCEL_METAX) && !defined(FLAGOS_NATIVE_HOSTS)
+  // GradScaler computes the reciprocal of its scalar scale in FP64.
+  const bool scale_cast = src.numel() == 1 &&
+      ((src_type == at::kFloat && dst_type == at::kDouble) ||
+       (src_type == at::kDouble && dst_type == at::kFloat));
+  if (!src.sizes().equals(dst.sizes())) return false;
+  if (!scale_cast &&
+      ((src_type != at::kFloat && src_type != at::kHalf) ||
+       (dst_type != at::kFloat && dst_type != at::kHalf))) return false;
+#endif
   if (src.is_complex() || dst.is_complex()) {
 #if defined(FLAGOS_NATIVE_HOSTS) && (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU))
     if (src_type == dst_type) {
@@ -225,9 +235,11 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
     if (src_type == at::kDouble) storage_type = at::kLong;
 #endif
   }
+#if !defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_NATIVE_HOSTS)
   if (storage_type == src_type && !CanCopyTypesOnDevice(src_type, dst_type)) {
     return false;
   }
+#endif
   at::assert_no_internal_overlap(dst);
 #if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
   if (auto kernel = HygonFp64CopyFor(src_type, dst_type)) {
