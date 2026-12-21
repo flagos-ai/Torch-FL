@@ -32,6 +32,9 @@
 
 #include "aten/generated/ops.h"
 #include "runtime/generator.h"
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#include "native_host/cuda_graph.h"
+#endif
 
 namespace at::native::flagos {
 namespace {
@@ -51,6 +54,9 @@ class ExplicitPhilox final : public c10::flagos::GeneratorImpl {
   }
   uint64_t get_offset() const override { return offset_; }
   c10::intrusive_ptr<c10::TensorImpl> get_state() const override {
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+    c10::flagos::check_cuda_graph_rng();
+#endif
     auto state = at::empty({16}, at::TensorOptions().dtype(at::kByte).device(at::kCPU));
     uint64_t words[] = {current_seed(), offset_};
     std::memcpy(state.mutable_data_ptr(), words, sizeof(words));
@@ -111,6 +117,9 @@ bool FillExplicitPhilox(at::Tensor out, at::Generator generator, double mean, do
   uint64_t seed, offset;
   {
     std::lock_guard<std::mutex> lock(generator.mutex());
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+    c10::flagos::check_cuda_graph_rng();
+#endif
     seed = rng->current_seed();
     offset = rng->get_offset();
     rng->set_offset(offset + span);
