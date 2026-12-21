@@ -845,11 +845,13 @@ def _device_property_fields(index: int):
 
 
 def _get_device_properties(index: int):
-    _ensure_accelerator_ready()
     if build_info().vendor == "nvidia":
         from ..accelerator.nvidia._cuda_compat import _get_props
 
+        # FlagGems probes the architecture while importing its runtime.
+        # Loading the host modules here would re-enter that import.
         return _get_props(index)
+    _ensure_accelerator_ready()
     return _DeviceProperties(index)
 
 

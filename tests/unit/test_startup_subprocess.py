@@ -286,7 +286,18 @@ assert (torch.tensor([1.0]) + 2).item() == 3
 
 @pytest.mark.parametrize(
     "first_use",
-    ["factory", "alias", "transfer", "aten", "strided", "audit", "threads", "compile"],
+    [
+        "factory",
+        "alias",
+        "transfer",
+        "aten",
+        "strided",
+        "audit",
+        "threads",
+        "compile",
+        "properties",
+        "gems",
+    ],
 )
 def test_nvidia_lazy_native_host_first_use(monkeypatch, first_use):
     _require_torch()
@@ -297,7 +308,7 @@ def test_nvidia_lazy_native_host_first_use(monkeypatch, first_use):
     monkeypatch.setenv("FLAGOS_ALIAS_CUDA", "1")
     monkeypatch.setenv("FLAGOS_ALIAS_CUDA_FACTORIES", "1")
     monkeypatch.setenv("FLAGOS_DISABLE_CPU_FALLBACK", "1")
-    if first_use == "compile":
+    if first_use in ("compile", "gems", "properties"):
         monkeypatch.setenv("FLAGOS_NVIDIA_NATIVE_RUNTIME", "1")
     _run(
         f"mode = {first_use!r}\n"
@@ -332,6 +343,16 @@ elif mode == "strided":
     tensors = [torch.ops.aten.empty_strided([2], [2], device=torch.device("flagos:0"))]
 elif mode in ("factory", "alias"):
     tensors = [torch.empty(2, device="cuda:0" if mode == "alias" else "flagos:0")]
+elif mode in ("properties", "gems"):
+    if mode == "properties":
+        props = torch.flagos.get_device_properties(0)
+        assert isinstance(props.name, str) and props.name
+        assert props.multi_processor_count > 0
+        assert props.total_memory > 0
+        assert props.major > 0
+        assert "flag_gems" not in sys.modules
+    import flag_gems
+    tensors = [source.to("flagos:0")]
 else:
     if mode == "audit":
         torch_fl.native_host.audit()
