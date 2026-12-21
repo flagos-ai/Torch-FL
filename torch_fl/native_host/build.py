@@ -32,6 +32,25 @@ def function_identity(function):
     return f"{function.__module__}:{function.__qualname__}:{Path(code.co_filename).name}:{code.co_firstlineno}"
 
 
+def pyx_source(text):
+    """Disambiguate Python argument names that Cython parses as C types."""
+    if "double" not in text:
+        return text
+    # FlagGems AdamW uses double as a boolean keyword. An explicit object
+    # declaration keeps the public name and accepts the original Python value.
+    lines = text.encode().splitlines(keepends=True)
+    for node in ast.walk(ast.parse(text)):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+            if arg.arg == "double":
+                line = lines[arg.lineno - 1]
+                lines[arg.lineno - 1] = (
+                    line[: arg.col_offset] + b"object " + line[arg.col_offset :]
+                )
+    return b"".join(lines).decode()
+
+
 def write_changed(path, text):
     if not path.exists() or path.read_text() != text:
         path.write_text(text)
@@ -514,6 +533,21 @@ class HostSource(ast.NodeTransformer):
         # Cython 3.2.4 attempts to count slice elements at compile time in
         # MarkParallelAssignments. Keep runtime bounds and Python unpacking.
         value = node.value
+        # Cython infers incompatible C tuples for Hygon tuning blocks of
+        # different lengths. Split the assignment to keep the Python tuples.
+        if (
+            isinstance(value, ast.IfExp)
+            and isinstance(value.body, ast.Tuple)
+            and isinstance(value.orelse, ast.Tuple)
+            and len(value.body.elts) != len(value.orelse.elts)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            return ast.If(
+                value.test,
+                [ast.Assign(node.targets, value.body)],
+                [ast.Assign(copy.deepcopy(node.targets), value.orelse)],
+            )
         if (
             any(isinstance(t, (ast.Tuple, ast.List)) for t in node.targets)
             and isinstance(value, ast.Subscript)
@@ -1010,7 +1044,7 @@ def stage_python_hosts(
     for name, module in sorted(modules.items()):
         code, record = source_module(module, namespace, modules)
         generated = source_dir / (module_name(name) + ".pyx")
-        write_changed(generated, code)
+        write_changed(generated, pyx_source(code))
         manifest["modules"][name] = record
         cython_extensions.append(
             Extension(namespace + "." + generated.stem, [str(generated)])
@@ -1023,7 +1057,7 @@ def stage_python_hosts(
                 continue
             closure_name = module_name(identity)
             closure = source_dir / (closure_name + ".pyx")
-            write_changed(closure, closure_source(value, name, attribute))
+            write_changed(closure, pyx_source(closure_source(value, name, attribute)))
             manifest["closures"][identity] = {
                 "module": closure_name,
                 "provider": name,
@@ -1042,7 +1076,9 @@ def stage_python_hosts(
             continue
         closure_name = module_name(identity)
         closure = source_dir / (closure_name + ".pyx")
-        write_changed(closure, closure_source(function, "flag_gems", public_name))
+        write_changed(
+            closure, pyx_source(closure_source(function, "flag_gems", public_name))
+        )
         manifest["closures"][identity] = {
             "module": closure_name,
             "provider": "flag_gems",

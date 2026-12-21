@@ -946,3 +946,29 @@ def test_dynamic_slice_unpacking_in_compiled_host():
     assert namespace["read"]([4, 3, 1, 2], 1) == (1, 2)
     with pytest.raises(ValueError):
         namespace["read"]([4, 3, 1], 1)
+
+
+def test_cython_preserves_double_keyword():
+    source = (
+        "def launch(wide, double=False):\n"
+        "    return wide, double\n"
+        "result = launch(True, double=True)\n"
+    )
+    assert build.pyx_source(source) == source.replace(
+        "wide, double=False", "wide, object double=False"
+    )
+    assert build.pyx_source("x = 'double'") == "x = 'double'"
+
+
+def test_conditional_tuning_block_shapes():
+    tree = ast.parse(
+        "def tune(wide):\n"
+        "    blocks = (256, 512, 1024) if wide else (1024,)\n"
+        "    return blocks\n"
+    )
+    generated = build.HostSource().visit(tree)
+    assert not any(isinstance(node, ast.IfExp) for node in ast.walk(generated))
+    namespace = {}
+    exec(ast.unparse(ast.fix_missing_locations(generated)), namespace)
+    assert namespace["tune"](True) == (256, 512, 1024)
+    assert namespace["tune"](False) == (1024,)
