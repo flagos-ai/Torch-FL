@@ -63,12 +63,23 @@ void Launch(int blocks, int threads, cudaStream_t stream, const void* input,
       static_cast<const T*>(input), static_cast<T*>(output), size, scalar);
 }
 
-// Multiplication modulo the element width also handles signed overflow.
-template <typename Word>
-__global__ void IntegerScale(const Word* input, Word* output, int64_t count, Word scale) {
+// Arithmetic modulo the element width also handles signed overflow.
+template <bool Add, typename Word>
+__global__ void IntegerScalar(const Word* input, Word* output, int64_t count, Word scalar) {
   const int64_t step = int64_t(blockDim.x) * gridDim.x;
   for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step)
-    output[i] = input[i] * scale;
+    output[i] = Add ? input[i] + scalar : input[i] * scalar;
+}
+
+__global__ void EqualFloat(const uint32_t* input, uint8_t* output, int64_t count, float scalar) {
+  const int64_t step = int64_t(blockDim.x) * gridDim.x;
+  const auto bits = __float_as_uint(scalar);
+  // The scalar is finite. Compare bits to keep subnormals distinct from
+  // zero even when the compiler is configured to flush floating inputs.
+  for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step) {
+    const uint32_t word = input[i];
+    output[i] = word == bits || ((word | bits) & 0x7fffffffU) == 0;
+  }
 }
 
 template <bool Masked>
@@ -127,6 +138,13 @@ __device__ __forceinline__ T BinaryValue(T left, T right) {
   return T(__fmul_rn(a, b));
 }
 
+// Two's-complement addition modulo the word width, including overflow.
+template <>
+__device__ __forceinline__ uint64_t BinaryValue<BinaryOp::Add, uint64_t>(
+    uint64_t left, uint64_t right) {
+  return left + right;
+}
+
 template <BinaryOp Op, typename T, bool Dense>
 __global__ void Binary(const T* left, const T* right, T* output, int64_t count,
                        PointwiseLayout layout) {
@@ -149,8 +167,7 @@ __global__ void Binary(const T* left, const T* right, T* output, int64_t count,
   }
 }
 
-// Sixteen bytes per thread: four FP32 lanes or eight BF16 lanes, 128-bit either
-// way, so consecutive threads touch consecutive 128-bit transactions.
+// Consecutive threads touch consecutive 16-byte transactions.
 template <typename T, int N>
 struct alignas(16) MultiplyPack {
   T items[N];
@@ -160,11 +177,10 @@ constexpr int kMultiplyThreads = 256;
 constexpr int64_t kMultiplyMaxBlocks = 65535;
 constexpr uintptr_t kMultiplyVectorBytes = 16;
 
-// The packed path needs all three pointers on a 16-byte boundary, and it must
-// never reorder a store against a neighbouring load, so it is only taken when
-// the output range is disjoint from both input ranges.
+// In-place add reads the entire left pack before writing the same pack.
+// All other inputs must be disjoint from the aligned output range.
 inline bool MultiplyVectorSafe(const void* left, const void* right, const void* output,
-                               int64_t count, int64_t element_size) {
+                               int64_t count, int64_t element_size, bool inplace_add = false) {
   const auto a = reinterpret_cast<uintptr_t>(left);
   const auto b = reinterpret_cast<uintptr_t>(right);
   const auto o = reinterpret_cast<uintptr_t>(output);
@@ -175,7 +191,7 @@ inline bool MultiplyVectorSafe(const void* left, const void* right, const void* 
   const auto overlaps = [bytes](uintptr_t x, uintptr_t y) {
     return bytes != 0 && x < y + bytes && y < x + bytes;
   };
-  return !overlaps(a, o) && !overlaps(b, o);
+  return ((inplace_add && a == o) || !overlaps(a, o)) && !overlaps(b, o);
 }
 
 // Same arithmetic as the scalar kernel, widened to one
@@ -293,7 +309,8 @@ void BinaryOnStream(int blocks, int threads, cudaStream_t stream, const void* le
     return;
   }
   static_assert(sizeof(MultiplyPack<T, lanes>) == kMultiplyVectorBytes, "packed binary lane size");
-  if (count >= lanes && MultiplyVectorSafe(left, right, output, count, sizeof(T))) {
+  if (count >= lanes && MultiplyVectorSafe(
+          left, right, output, count, sizeof(T), Op == BinaryOp::Add)) {
     const int64_t vectors = count / lanes;
     const int64_t work = vectors + (count - vectors * lanes);
     const auto vector_blocks =
@@ -583,17 +600,30 @@ cudaError_t LaunchDivide(const void* left, const void* right, void* output, int6
                         static_cast<float*>(output), size, layout, stream);
 }
 
-cudaError_t LaunchIntegerScale(const void* input, void* output, int64_t count, int64_t scale,
-                               bool wide, cudaStream_t stream) {
+cudaError_t LaunchIntegerScalar(const void* input, void* output, int64_t count, int64_t scalar,
+                                bool wide, bool add, cudaStream_t stream) {
   constexpr int threads = 256;
   const int blocks = static_cast<int>(std::min<int64_t>(65535, (count - 1) / threads + 1));
-  if (wide) {
-    IntegerScale<<<blocks, threads, 0, stream>>>(static_cast<const uint64_t*>(input),
-        static_cast<uint64_t*>(output), count, static_cast<uint64_t>(scale));
+  if (add) {
+    if (!wide) return cudaErrorInvalidValue;
+    IntegerScalar<true><<<blocks, threads, 0, stream>>>(static_cast<const uint64_t*>(input),
+        static_cast<uint64_t*>(output), count, static_cast<uint64_t>(scalar));
+  } else if (wide) {
+    IntegerScalar<false><<<blocks, threads, 0, stream>>>(static_cast<const uint64_t*>(input),
+        static_cast<uint64_t*>(output), count, static_cast<uint64_t>(scalar));
   } else {
-    IntegerScale<<<blocks, threads, 0, stream>>>(static_cast<const uint32_t*>(input),
-        static_cast<uint32_t*>(output), count, static_cast<uint32_t>(scale));
+    IntegerScalar<false><<<blocks, threads, 0, stream>>>(static_cast<const uint32_t*>(input),
+        static_cast<uint32_t*>(output), count, static_cast<uint32_t>(scalar));
   }
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchFloatEq(const void* input, void* output, int64_t count, float scalar,
+                          cudaStream_t stream) {
+  constexpr int threads = 256;
+  const int blocks = static_cast<int>(std::min<int64_t>(65535, (count - 1) / threads + 1));
+  EqualFloat<<<blocks, threads, 0, stream>>>(static_cast<const uint32_t*>(input),
+      static_cast<uint8_t*>(output), count, scalar);
   return cudaGetLastError();
 }
 
@@ -619,6 +649,15 @@ cudaError_t LaunchWhere(const void* condition, const void* left, const void* rig
   SelectWords<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(condition),
       static_cast<const uint32_t*>(left), static_cast<const uint32_t*>(right),
       static_cast<uint32_t*>(output), count, layout);
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchLongAdd(const void* left, const void* right, void* output, int64_t count,
+                          PointwiseLayout layout, cudaStream_t stream) {
+  constexpr int threads = 256;
+  const int blocks = static_cast<int>(std::min<int64_t>(65535, (count - 1) / threads + 1));
+  BinaryOnStream<BinaryOp::Add, uint64_t>(
+      blocks, threads, stream, left, right, output, count, layout);
   return cudaGetLastError();
 }
 

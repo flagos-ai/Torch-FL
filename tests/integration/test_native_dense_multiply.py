@@ -258,6 +258,87 @@ def test_binary_singleton_transpose_uses_contiguous_output_strides(dtype, op):
     _assert_bits(op(left, right), ref)
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize(
+    "layout", ["contiguous", "transpose", "channel", "last", "empty"]
+)
+def test_inplace_add_preserves_storage_and_bits(dtype, layout):
+    shape = (2, 16, 4, 8, 16)
+    lhs = _host_values(shape, dtype, "left")
+    rhs = _host_values(shape, dtype, "right")
+    if layout == "transpose":
+        lhs = lhs.transpose(0, 3)
+        rhs = rhs.transpose(0, 3)
+    elif layout in ("channel", "last"):
+        rhs = _host_values((1, 16, 1, 1, 1), dtype, "right")
+        if layout == "last":
+            lhs = lhs.contiguous(memory_format=torch.channels_last_3d)
+    elif layout == "empty":
+        lhs, rhs = lhs[:0], rhs[:0]
+    a, b = lhs.to(DEVICE), rhs.to(DEVICE)
+    before = torch_fl.native_host.enqueue_origins()
+    address = a.data_ptr()
+    assert a.add_(b) is a
+    assert a.data_ptr() == address
+    assert torch_fl.native_host.enqueue_origins() == before
+    _assert_bits(a, lhs.add_(rhs))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_inplace_add_alias_and_nonunit_alpha(dtype):
+    x = _host_values((9, 17), dtype, "left")
+    y = _host_values((1, 17), dtype, "right")
+    a = x.to(DEVICE)
+    a.add_(a)
+    _assert_bits(a, x.add_(x))
+    a.add_(y.to(DEVICE), alpha=-2)
+    _assert_bits(a, x.add_(y, alpha=-2))
+
+
+@pytest.mark.parametrize("columns", [1, 15, 16, 405, 600])
+def test_int64_add_broadcast_wraps_exactly(columns):
+    bounds = torch.iinfo(torch.int64)
+    lhs = torch.tensor([bounds.max, bounds.min, -5, 8], dtype=torch.int64)[:, None]
+    rhs = torch.arange(columns, dtype=torch.int64) - 3
+    x, y = lhs.to(DEVICE), rhs.to(DEVICE)
+    before = torch_fl.native_host.enqueue_origins()
+    actual = x + y
+    assert torch_fl.native_host.enqueue_origins() == before
+    ref = lhs + rhs
+    assert actual.device.type == "flagos"
+    assert actual.dtype == ref.dtype and actual.stride() == ref.stride()
+    assert torch.equal(actual.cpu(), ref)
+
+
+@pytest.mark.parametrize("delta", [-7, 1, 2**44 + 1])
+def test_int64_offset_preserves_high_bits(delta):
+    limits = torch.iinfo(torch.int64)
+    a = torch.tensor([limits.min, -1, 0, 1, limits.max]).repeat(24).view(120, 1)
+    x = a.to(DEVICE)
+    before = torch_fl.native_host.enqueue_origins()
+    values = [x + delta, delta + x]
+    assert torch_fl.native_host.enqueue_origins() == before
+    for out in values:
+        assert out.device.type == "flagos" and out.dtype == a.dtype
+        assert torch.equal(out.cpu(), a + delta)
+
+
+@pytest.mark.parametrize("value", [0, -0.0, 0.125, -12, 1.0])
+def test_dense_float_scalar_eq(value):
+    raw = torch.tensor(
+        [0, -(2**31), 1, -1, 0x7F800000, 0x7FC01234], dtype=torch.int32
+    ).view(torch.float32)
+    a = torch.cat([raw, torch.tensor([0.125, 1.0, -12.0])]).repeat(13, 1).t()
+    x = a.to(DEVICE)
+    before = torch_fl.native_host.enqueue_origins()
+    out = x == value
+    assert torch_fl.native_host.enqueue_origins() == before
+    expected = a == value
+    assert out.device.type == "flagos" and out.dtype == torch.bool
+    assert out.stride() == expected.stride()
+    assert torch.equal(out.cpu(), expected)
+
+
 @pytest.mark.parametrize("op", [torch.add, torch.mul, torch.div])
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("layout", ["channel", "expanded", "offset", "channels_last"])

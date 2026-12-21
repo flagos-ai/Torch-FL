@@ -1550,6 +1550,7 @@ def gen_flaggems_python_kernel(
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 "  if ((!PreferHostPrograms() || ::flagos::nvidia::HighRankBFloat16(self, other)) &&\n"
+                "      (self.scalar_type() != at::kLong || alpha.isIntegral(false)) &&\n"
                 "      !alpha.isBoolean() && !alpha.isComplex() && alpha.equal(1)) {\n"
                 "    if (auto result = ::flagos::nvidia::TryBinary(\n"
                 "            ::flagos::nvidia::BinaryOp::Add, self, other); result.defined())\n"
@@ -1568,6 +1569,23 @@ def gen_flaggems_python_kernel(
                 "    if (const auto native = add_tensor_dispatcher.KernelFor(Backend::kAscend))\n"
                 "      return native(self, other, alpha);\n"
                 "  }\n"
+                "#endif\n"
+            )
+        elif op == "eq.Scalar":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms()) {\n"
+                "    if (auto result = ::flagos::nvidia::TryFloatEq(self, other); result.defined())\n"
+                "      return result;\n"
+                "  }\n"
+                "#endif\n"
+            )
+        elif op == "add_.Tensor":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms() && !alpha.isBoolean() && !alpha.isComplex() && alpha.equal(1) &&\n"
+                "      ::flagos::nvidia::TryAddInplace(self, other))\n"
+                "    return self;\n"
                 "#endif\n"
             )
         elif op in ("addmm", "addmm.out"):

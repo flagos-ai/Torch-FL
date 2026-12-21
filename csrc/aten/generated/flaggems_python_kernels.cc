@@ -664,6 +664,7 @@ static TypedSourceSlot AddTensorFnSource("aten::add.Tensor", "flag_gems.add", "f
 at::Tensor AddTensorKernelPython(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha) {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if ((!PreferHostPrograms() || ::flagos::nvidia::HighRankBFloat16(self, other)) &&
+      (self.scalar_type() != at::kLong || alpha.isIntegral(false)) &&
       !alpha.isBoolean() && !alpha.isComplex() && alpha.equal(1)) {
     if (auto result = ::flagos::nvidia::TryBinary(
             ::flagos::nvidia::BinaryOp::Add, self, other); result.defined())
@@ -690,6 +691,11 @@ at::Tensor AddTensorKernelPython(const at::Tensor & self, const at::Tensor & oth
 
 static TypedSourceSlot AddInplaceTensorFnSource("aten::add_.Tensor", "flag_gems.add_", "1b351573d35e2a3323b644364e80e318cbda91d54b694c8ac662239a73e6d0d7", "{\"abi\": \"1b351573d35e2a3323b644364e80e318cbda91d54b694c8ac662239a73e6d0d7\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"alpha\", \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.add_\", \"op\": \"aten::add_.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & AddInplaceTensorKernelPython(at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (!PreferHostPrograms() && !alpha.isBoolean() && !alpha.isComplex() && alpha.equal(1) &&
+      ::flagos::nvidia::TryAddInplace(self, other))
+    return self;
+#endif
   auto result = AddInplaceTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.add_", {self, other}, {PyKwarg{"alpha", alpha}}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other), static_cast<const at::Scalar&>(alpha));
   if (!result.is_same(self)) self.copy_(result);
   return self;
@@ -1901,6 +1907,12 @@ at::Tensor EmptyPermutedKernelPython(at::IntArrayRef size, at::IntArrayRef physi
 
 static TypedSourceSlot EqScalarFnSource("aten::eq.Scalar", "flag_gems.eq_scalar", "6c831353b1752233d7c3dec97f42d7e5223f167ff241f89587014e52f0976e38", "{\"abi\": \"6c831353b1752233d7c3dec97f42d7e5223f167ff241f89587014e52f0976e38\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.eq_scalar\", \"op\": \"aten::eq.Scalar\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor EqScalarKernelPython(const at::Tensor & self, const at::Scalar & other) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (!PreferHostPrograms()) {
+    if (auto result = ::flagos::nvidia::TryFloatEq(self, other); result.defined())
+      return result;
+  }
+#endif
   auto result = EqScalarFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.eq_scalar", {self, other}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(other));
   UnboxToFlagos(result);
   return result;

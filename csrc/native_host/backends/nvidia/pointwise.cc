@@ -10,6 +10,7 @@
 #include <ATen/ops/empty_like.h>
 #include <ATen/ops/empty_strided.h>
 #include <c10/core/DeviceGuard.h>
+#include <cmath>
 #include <cuda_runtime_api.h>
 #include <flagos.h>
 
@@ -35,10 +36,14 @@ cudaError_t LaunchDivide(const void* left, const void* right, void* output, int6
                          bool fp16, PointwiseLayout layout, cudaStream_t stream);
 cudaError_t LaunchBinary(BinaryOp op, const void* left, const void* right, void* output,
                           int64_t count, bool bf16, PointwiseLayout layout, cudaStream_t stream);
+cudaError_t LaunchLongAdd(const void* left, const void* right, void* output, int64_t count,
+                          PointwiseLayout layout, cudaStream_t stream);
 cudaError_t LaunchWhere(const void* condition, const void* left, const void* right, void* output,
                          int64_t count, WhereLayout layout, cudaStream_t stream);
-cudaError_t LaunchIntegerScale(const void* input, void* output, int64_t count, int64_t scale,
-                               bool wide, cudaStream_t stream);
+cudaError_t LaunchIntegerScalar(const void* input, void* output, int64_t count, int64_t scalar,
+                                bool wide, bool add, cudaStream_t stream);
+cudaError_t LaunchFloatEq(const void* input, void* output, int64_t count, float scalar,
+                          cudaStream_t stream);
 cudaError_t LaunchFloatProduct(const void* input, const void* mask, float scale, void* output,
                                int64_t count, PointwiseLayout layout, cudaStream_t stream);
 cudaError_t LaunchOrderedGelu(const void* input, const void* gradient, void* output,
@@ -154,9 +159,9 @@ at::Tensor FloatProduct(const at::Tensor& input, const at::Tensor& mask, float s
   TORCH_CHECK(status == cudaSuccess, "NVIDIA FP32 product failed: ", cudaGetErrorString(status));
   return iter.output();
 }
-}  // namespace
 
-at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& right) {
+at::Tensor BinaryImpl(BinaryOp op, const at::Tensor& left, const at::Tensor& right,
+                      bool inplace) {
   // Python literals arrive as wrapped CPU numbers. Pass the
   // value directly to the device kernel, without specializing on its value.
   if (op != BinaryOp::Divide && (left.is_cpu() || right.is_cpu())) {
@@ -178,16 +183,18 @@ at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& righ
         return FloatProduct(input, {}, value);
       return TryPointwise(PointwiseOp::Scale, input, value);
     }
-    if (op != BinaryOp::Multiply || !integer || (dtype != at::kInt && dtype != at::kLong) ||
+    const bool add = op == BinaryOp::Add && dtype == at::kLong;
+    if ((!add && op != BinaryOp::Multiply) || !integer ||
+        (dtype != at::kInt && dtype != at::kLong) ||
         input.layout() != at::kStrided || input.is_neg() || input.has_names() ||
         !input.is_non_overlapping_and_dense()) return {};
     const c10::DeviceGuard guard(input.device());
     auto result = at::empty_like(input, {}, c10::MemoryFormat::Preserve);
     if (!input.numel()) return result;
-    auto status = LaunchIntegerScale(input.const_data_ptr(), result.mutable_data_ptr(),
-                                     input.numel(), scalar.item<int64_t>(), dtype == at::kLong,
-                                     CurrentStream(input.device()));
-    TORCH_CHECK(status == cudaSuccess, "NVIDIA integer scale failed: ", cudaGetErrorString(status));
+    auto status = LaunchIntegerScalar(input.const_data_ptr(), result.mutable_data_ptr(),
+                                      input.numel(), scalar.item<int64_t>(), dtype == at::kLong,
+                                      add, CurrentStream(input.device()));
+    TORCH_CHECK(status == cudaSuccess, "NVIDIA integer operation failed: ", cudaGetErrorString(status));
     return result;
   }
   const auto dtype = left.scalar_type();
@@ -198,9 +205,10 @@ at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& righ
       return FloatProduct(right, left, 0, true);
   }
   const bool high_rank_bf16 = HighRankBFloat16(left, right);
+  const bool long_add = op == BinaryOp::Add && dtype == at::kLong;
   if (op == BinaryOp::Divide && !high_rank_bf16) return {};
   const auto device = left.device();
-  if ((dtype != at::kFloat && dtype != at::kBFloat16) ||
+  if ((!long_add && dtype != at::kFloat && dtype != at::kBFloat16) ||
       right.scalar_type() != dtype || !device.is_privateuseone() ||
       right.device() != device || left.layout() != at::kStrided ||
       right.layout() != at::kStrided || left.is_neg() || right.is_neg() ||
@@ -209,7 +217,7 @@ at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& righ
     return {};
   }
   const c10::OptionalDeviceGuard guard(device);
-  at::Tensor output;
+  at::Tensor output = inplace ? left : at::Tensor();
   PointwiseLayout layout{};
   const void* a = left.const_data_ptr();
   const void* b = right.const_data_ptr();
@@ -217,10 +225,15 @@ at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& righ
       left.strides().equals(right.strides()) && left.is_non_overlapping_and_dense()) {
     // TensorIterator gives contiguous outputs canonical strides even if
     // both inputs have the same noncanonical singleton stride.
-    output = left.is_contiguous() ? at::empty(left.sizes(), left.options()) :
-                                    at::empty_strided(left.sizes(), left.strides(), left.options());
+    if (!inplace) {
+      output = left.is_contiguous() ? at::empty(left.sizes(), left.options()) :
+                                      at::empty_strided(left.sizes(), left.strides(), left.options());
+    }
   } else {
-    auto iterator = at::TensorIterator::binary_op(output, left, right);
+    auto iterator = inplace
+        ? at::TensorIteratorConfig().resize_outputs(false)
+              .add_output(output).add_const_input(left).add_const_input(right).build()
+        : at::TensorIterator::binary_op(output, left, right);
     if (!iterator.is_contiguous()) {
       // FP32 broadcasts use the same precompiled layout kernel in both
       // modes. Specializing a Triton kernel on each new stride tuple is
@@ -229,7 +242,7 @@ at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& righ
           iterator.strides(0)[0] == 2 && iterator.strides(1)[0] == 2 &&
           iterator.strides(2)[0] == 2;
       if (iterator.ndim() > PointwiseLayout::max_dimensions ||
-          (dtype != at::kFloat && !high_rank_bf16 && !dense_rows &&
+          (dtype == at::kBFloat16 && !high_rank_bf16 && !dense_rows &&
            iterator.numel() > (1 << 20)) ||
           !iterator.can_use_32bit_indexing()) {
         return {};
@@ -247,10 +260,44 @@ at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& righ
   }
   if (!output.numel()) return output;
   const auto queue = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(device.index()));
-  const auto status = LaunchBinary(op, a, b, output.mutable_data_ptr(), output.numel(),
-                                   dtype == at::kBFloat16, layout, queue);
+  const auto status = long_add
+      ? LaunchLongAdd(a, b, output.mutable_data_ptr(), output.numel(), layout, queue)
+      : LaunchBinary(op, a, b, output.mutable_data_ptr(), output.numel(),
+                     dtype == at::kBFloat16, layout, queue);
   TORCH_CHECK(status == cudaSuccess, "NVIDIA SDK binary operation failed: ",
               cudaGetErrorString(status));
+  return output;
+}
+}  // namespace
+
+at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& right) {
+  return BinaryImpl(op, left, right, false);
+}
+
+bool TryAddInplace(at::Tensor& self, const at::Tensor& other) {
+  const auto dtype = self.scalar_type();
+  if ((dtype != at::kFloat && dtype != at::kBFloat16) ||
+      !self.is_privateuseone() || self.device() != other.device() ||
+      other.scalar_type() != dtype || self._is_zerotensor() || other._is_zerotensor() ||
+      self.is_nested() || other.is_nested() || self.layout() != at::kStrided ||
+      other.layout() != at::kStrided || !self.is_non_overlapping_and_dense() ||
+      self.is_alias_of(other)) return false;
+  return BinaryImpl(BinaryOp::Add, self, other, true).defined();
+}
+
+at::Tensor TryFloatEq(const at::Tensor& input, const c10::Scalar& scalar) {
+  const auto device = input.device();
+  if (!OrderedTensor(input, device) || input.is_nested() || input._is_zerotensor() ||
+      !input.is_non_overlapping_and_dense() ||
+      !(scalar.isIntegral(false) || scalar.isFloatingPoint())) return {};
+  const auto value = static_cast<float>(scalar.toDouble());
+  if (!std::isfinite(value)) return {};
+  const c10::DeviceGuard guard(device);
+  auto output = at::empty_like(input, input.options().dtype(at::kBool), c10::MemoryFormat::Preserve);
+  if (!input.numel()) return output;
+  const auto status = LaunchFloatEq(input.const_data_ptr(), output.mutable_data_ptr(),
+                                    input.numel(), value, CurrentStream(device));
+  TORCH_CHECK(status == cudaSuccess, "NVIDIA scalar equality failed: ", cudaGetErrorString(status));
   return output;
 }
 

@@ -18,6 +18,8 @@ at::Tensor TryDivide(const at::Tensor& left, const at::Tensor& right);
 enum class BinaryOp { Add, Multiply, Divide, Subtract };
 bool HighRankBFloat16(const at::Tensor& left, const at::Tensor& right);
 at::Tensor TryBinary(BinaryOp op, const at::Tensor& left, const at::Tensor& right);
+bool TryAddInplace(at::Tensor& self, const at::Tensor& other);
+at::Tensor TryFloatEq(const at::Tensor& input, const c10::Scalar& scalar);
 at::Tensor TryWhere(const at::Tensor& condition, const at::Tensor& self, const at::Tensor& other);
 at::Tensor TryOrderedGelu(const at::Tensor& input, const at::Tensor& gradient);
 bool TryOrderedAddProduct(at::Tensor& input, const at::Tensor& left, const at::Tensor& right,
