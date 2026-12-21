@@ -305,3 +305,56 @@ def test_nvidia_split_tail_stays_on_its_stream():
         torch.flagos.synchronize()
         for x, expected in [(first, 31), (other, 47), (again, 73)]:
             assert (x.cpu() == expected).all()
+
+
+@pytest.mark.parametrize("mode", ["released", "live", "foreign"])
+def test_pending_split_reuse_respects_readers_and_stream_ownership(mode):
+    size = 32 * MIB
+    with torch.flagos.device(0):
+        owner = torch.flagos.Stream()
+        readers = [torch.flagos.Stream(), torch.flagos.Stream()]
+        with torch.flagos.stream(owner):
+            whole = torch.empty(2 * size, dtype=torch.uint8, device=DEVICE)
+            ptr = whole.data_ptr()
+            del whole
+            head = torch.full((size,), 23, dtype=torch.uint8, device=DEVICE)
+            tail = torch.full((size,), 59, dtype=torch.uint8, device=DEVICE)
+            assert head.data_ptr() == ptr
+            assert tail.data_ptr() == ptr + size
+
+        copies = []
+        for reader in readers:
+            with torch.flagos.stream(reader):
+                reader.wait_stream(owner)
+                copies.append(head.clone())
+                head.record_stream(reader)
+        if mode != "live":
+            del head
+        before = torch.flagos.memory_stats()
+        stream = torch.flagos.Stream() if mode == "foreign" else owner
+        with torch.flagos.stream(stream):
+            target = torch.full((size,), 71, dtype=torch.uint8, device=DEVICE)
+        during = torch.flagos.memory_stats()
+        reused = mode == "released"
+        assert (target.data_ptr() == ptr) is reused
+        _assert_stats(
+            during, before, allocated_delta=size, malloc_delta=int(not reused)
+        )
+        assert during["reserved_bytes"] - before["reserved_bytes"] == (
+            0 if reused else size
+        )
+        torch.flagos.synchronize()
+        assert all((copy.cpu() == 23).all() for copy in copies)
+        assert (tail.cpu() == 59).all()
+        assert (target.cpu() == 71).all()
+        if mode == "live":
+            assert (head.cpu() == 23).all()
+            del head
+        del target, tail
+        before_merge = torch.flagos.memory_stats()
+        with torch.flagos.stream(owner):
+            merged = torch.empty(2 * size, dtype=torch.uint8, device=DEVICE)
+        assert merged.data_ptr() == ptr
+        _assert_stats(
+            torch.flagos.memory_stats(), before_merge, allocated_delta=2 * size
+        )

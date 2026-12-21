@@ -531,16 +531,19 @@ bool CachingDeviceAllocator::alloc_from_device(
   // Ensure device is set correctly.
   backend_->set_device(device);
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
-  // Reuse a whole buffer on its original stream once the last tensor
-  // reference is gone. Consumers can still be active on other streams:
-  // queue their event dependencies before returning the block to its owner.
+  // Exact reuse can also take a released fragment on its original stream.
+  // Wait for every recorded consumer of that block. Neighbouring fragments
+  // keep their own event dependencies and are never moved between streams.
   auto reclaim_pending = [&](bool exact) {
-    if (&pool != &state.large_blocks || size < kLargeReuseThreshold) return false;
+    const size_t threshold = exact ? kLargeBuffer : kLargeReuseThreshold;
+    if (&pool != &state.large_blocks || size < threshold) return false;
     auto& pending = state.outstanding_events;
     auto it = std::find_if(pending.begin(), pending.end(), [&](const auto& entry) {
       const Block* b = entry.second;
-      return b->pool == &pool && b->stream == stream && b->device == device &&
-             (!exact || b->size == alloc_size) && pressure_fit(*b, size);
+      if (b->pool != &pool || b->stream != stream || b->device != device) return false;
+      if (!exact) return pressure_fit(*b, size);
+      return !b->allocated && b->size >= size &&
+          (b->size == size || b->size == alloc_size);
     });
     if (it == pending.end()) return false;
     Block* block = it->second;
@@ -559,7 +562,6 @@ bool CachingDeviceAllocator::alloc_from_device(
     });
     pending.erase(last, pending.end());
     TORCH_INTERNAL_ASSERT(block->event_count == 0);
-    pool.blocks.erase(block);
     *out = block;
     return true;
   };
