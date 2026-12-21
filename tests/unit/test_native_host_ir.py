@@ -288,6 +288,10 @@ def qualified_extrema_host(first, second, third):
     return builtins.min(first, second, third), builtins.max(first, second, third)
 
 
+def mixed_tile_bound(limit, quotient):
+    return min(limit, max(1, quotient))
+
+
 def optional_device_index_host(requested):
     if requested is None:
         requested = torch.device("cuda:2")
@@ -486,6 +490,11 @@ def compiled_hosts(tmp_path_factory):
             "def f(first: int, second: int, third: int) -> Tuple[int, int]: pass",
         ),
         (
+            "MixedTileBound",
+            mixed_tile_bound,
+            "def f(limit: int, quotient: float) -> float: pass",
+        ),
+        (
             "OptionalDeviceIndex",
             optional_device_index_host,
             "def f(requested: Optional[torch.device]) -> Optional[int]: pass",
@@ -618,6 +627,11 @@ def test_variadic_metadata_predicate_keeps_all_arguments(compiled_hosts, first, 
 
 def test_qualified_extrema_keeps_all_arguments(compiled_hosts):
     assert compiled_hosts.QualifiedExtrema(7, 3, 11) == (3, 11)
+
+
+@pytest.mark.parametrize("quotient", [0.5, 3.5, 15.0])
+def test_mixed_tile_bound(compiled_hosts, quotient):
+    assert compiled_hosts.MixedTileBound(8, quotient) == mixed_tile_bound(8, quotient)
 
 
 @pytest.mark.parametrize(
