@@ -95,10 +95,6 @@ xdnn_root_is_complete() {
   [[ -f "$root/libxdnn_pytorch.so" || -f "$root/lib/libxdnn_pytorch.so" ]]
 }
 
-if ! xdnn_root_is_complete "$XDNN_ROOT"; then
-  echo "::error::Set XDNN_ROOT to a standalone SDK containing libxdnn_pytorch.so and include/xdnn_pytorch/xdnn_pytorch.h" >&2
-  exit 1
-fi
 export XDNN_ROOT
 echo "XDNN_ROOT=$XDNN_ROOT"
 
@@ -113,14 +109,6 @@ export FLAGOS_BUILD_FLAGGEMS=1
 export FLAGOS_DISABLE_CUDA_ASSETS=1
 unset CUDA_HOME 2>/dev/null || true
 unset CUDA_PATH 2>/dev/null || true
-
-# The same paths setup.py::_setup_kunlunxin_build_env() prepends for the build
-# subprocess, exported here so the wheel finds libxpurt and libxdnn_pytorch.so
-# when it is imported and run. The SDK carries no kernel and neither does the
-# shim, so neither can re-introduce a CUDA dispatch path.
-export CPATH="$XPU_ROOT/include${CPATH:+:$CPATH}"
-export LIBRARY_PATH="$XCUDART_DIR${LIBRARY_PATH:+:$LIBRARY_PATH}"
-export LD_LIBRARY_PATH="$XCUDART_DIR:$XDNN_ROOT:$XDNN_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 # --- Isolated interpreter ----------------------------------------------------
 # 3.10 specifically: the FlagTree XPU wheel is published for cp310 only, so a
@@ -203,6 +191,16 @@ print(f"CPU torch path: {torch_path}")
 print(f"XPU SDK: {os.environ['XPU_ROOT']}")
 print(f"xdnn op library root: {os.environ['XDNN_ROOT']}")
 PY
+
+# Validate the interpreter independently of operator SDK availability.
+"$VENV_PYTHON" -I "$REPO_ROOT/.github/scripts/ci_cpu_torch.py" verify "$CPU_TORCH_VERSION_DEFAULT"
+if ! xdnn_root_is_complete "$XDNN_ROOT"; then
+  echo "::error::Set XDNN_ROOT to a standalone SDK containing libxdnn_pytorch.so and include/xdnn_pytorch/xdnn_pytorch.h" >&2
+  exit 1
+fi
+export CPATH="$XPU_ROOT/include${CPATH:+:$CPATH}"
+export LIBRARY_PATH="$XCUDART_DIR${LIBRARY_PATH:+:$LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$XCUDART_DIR:$XDNN_ROOT:$XDNN_ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 # --- Kunlun Triton (flagtree) + FlagGems -------------------------------------
 # Installed for both stages, not just integration: build and integration share
