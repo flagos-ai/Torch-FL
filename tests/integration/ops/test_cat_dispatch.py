@@ -38,7 +38,6 @@ from backend_conf import (
     _OVERRIDE_UNSERVED,
     override_is_logged,
     route_is_served,
-    routed_backend,
     routed_backend_or_none,
 )
 
@@ -84,8 +83,8 @@ def _run_cat_subprocess(
     env.update(extra_env)
     code = (
         "import torch_fl, torch; "
-        "a = torch.randn(4,4,device='flagos:0'); "
-        "b = torch.randn(4,4,device='flagos:0'); "
+        "a = torch.randn(4,4,device='flagos:0',dtype=torch.float32); "
+        "b = torch.randn(4,4,device='flagos:0',dtype=torch.float32); "
         "torch.cat([a, b], dim=0)"
     )
     result = subprocess.run(
@@ -473,34 +472,12 @@ class TestCatDispatchLog:
     @pytest.mark.flaggems
     @pytest.mark.main_ops
     def test_dispatch_log_flaggems_runtime(self):
-        """cat dispatches to whatever backend this platform's conf lists.
-
-        The conf decides the route and it differs per platform -- ``cuda`` on
-        CUDA/DCU/MetaX, ``gcu`` on GCU, ``kunlunxin`` on Kunlunxin, the native
-        ``ascend`` kernel on Ascend, and the FlagGems Python path on
-        MUSA/PPU/Iluvatar/TsingMicro -- so reading the conf keeps the assertion
-        true on all of them and still checks the real property: the runtime
-        honours the table it was given.
-
-        MPS writes no vendor cat kernel at all and routes it to ``none``, so
-        there is no dispatch line to assert and the case skips rather than fails
-        -- the same shape ``mean.dim`` takes on kunlunxin.
-
-        Skipped where this wheel did not compile the backend the conf names. The
-        default FlagGems-primary wheel is that case for the ``cuda`` route: it
-        links no CUDA boxing kernels, so ``cat`` is never claimed on PrivateUse1,
-        reaches cpu_fallback and logs no dispatch at all. That gap is what this
-        lane's follow-up re-wires to a vendor or FlagGems route.
-        """
-        expected = routed_backend_or_none("cat")
+        """cat with FP32 inputs uses the route declared for Float."""
+        expected = routed_backend_or_none("cat", dtype="Float")
         if expected is None:
             pytest.skip("cat is routed to 'none' on this platform")
-        if not route_is_served("cat"):
-            pytest.skip(
-                f"the conf routes cat to {routed_backend('cat')}, a backend this "
-                "wheel did not compile (see KERNELS in torch_fl/_build_config.py): "
-                "the call reaches cpu_fallback and logs no dispatch"
-            )
+        if not route_is_served("cat", dtype="Float"):
+            pytest.skip(f"this wheel did not compile the {expected} route for Float")
         result = _run_cat_subprocess({"FLAGOS_LOG": "dispatch"})
         assert f"[flagos dispatch] cat -> {expected}" in result.stderr, (
             f"Expected {expected} dispatch log, got:\n{result.stderr}"

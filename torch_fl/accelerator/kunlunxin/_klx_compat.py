@@ -187,3 +187,17 @@ def patch_klx_flag_gems_device_name():
         for attr in ("device", "_DEVICE_NAME"):
             if getattr(module, attr, None) == _VENDOR_DEVICE_NAME:
                 setattr(module, attr, _FLAGGEMS_DEVICE_NAME)
+
+
+def restore_klx_torch_randperm():
+    """Keep the Kunlunxin wheel's native ATen randperm and generator handling."""
+    for name in (
+        "_kunlunxin.ops.randperm",
+        "flag_gems.runtime.backend._kunlunxin.ops.randperm",
+    ):
+        module = sys.modules.get(name)
+        wrapper = getattr(module, "_kunlunxin_randperm_dispatch", None)
+        original = getattr(module, "_torch_randperm", None)
+        if torch.randperm is wrapper and callable(original):
+            torch.randperm = original
+            return

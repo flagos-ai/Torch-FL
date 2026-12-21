@@ -31,6 +31,9 @@ file(GLOB _runtime_sources
 )
 list(APPEND SOURCE_FILES ${_runtime_sources})
 list(SORT SOURCE_FILES)
+if(NOT _flagos_is_dcu)
+  list(FILTER SOURCE_FILES EXCLUDE REGEX ".*/runtime/allocator/backends/hygon_allocator[.]cc$")
+endif()
 
 list(FILTER SOURCE_FILES EXCLUDE REGEX ".*/cuda_bfloat16_silu\\.cu$")
 if(_flagos_is_ppu AND FLAGOS_NATIVE_HOSTS AND FLAGOS_BUILD_VENDOR)
@@ -280,12 +283,21 @@ add_library(${LIBRARY_NAME} SHARED ${_torch_fl_sources})
 if(_flagos_is_musa AND FLAGOS_BUILD_VENDOR)
   find_program(FLAGOS_MUSA_COMPILER NAMES mcc
     HINTS "$ENV{MUSA_HOME}/bin" "/usr/local/musa/bin" REQUIRED)
+  # The device compiler can select a different GCC installation from CMake's
+  # host compiler. Use the host compiler's C++ headers for the generated object.
+  set(_musa_host_include_flags)
+  foreach(_host_include IN LISTS CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
+    if(_host_include MATCHES "/c[+][+](/|$)")
+      list(APPEND _musa_host_include_flags -isystem "${_host_include}")
+    endif()
+  endforeach()
   set(_musa_foreach_dir "${CMAKE_CURRENT_SOURCE_DIR}/aten/backends/mthreads/generated")
   set(_musa_foreach_object "${CMAKE_CURRENT_BINARY_DIR}/musa_foreach_device.o")
   add_custom_command(
     OUTPUT "${_musa_foreach_object}"
     COMMAND "${FLAGOS_MUSA_COMPILER}" -x musa -std=c++17 -O3 -fPIC
       --offload-arch=mp_22 --offload-arch=mp_31 -ffp-contract=off
+      ${_musa_host_include_flags}
       -c "${_musa_foreach_dir}/musa_foreach.mu" -o "${_musa_foreach_object}"
     DEPENDS "${_musa_foreach_dir}/musa_foreach.mu" "${_musa_foreach_dir}/musa_foreach.h"
     VERBATIM)
@@ -462,6 +474,10 @@ if(_flagos_is_dcu)
   endif()
 endif()
 
+if(_flagos_is_ascend)
+  target_sources(${LIBRARY_NAME} PRIVATE aten/backends/ascend/acl_graph.cc)
+endif()
+
 # Build stream_api as a standalone shared lib so liboperators.so can resolve it at runtime
 if(FLAGOS_BUILD_FLAGGEMS_CPP AND _flagos_is_ascend)
   add_library(stream_api SHARED "${CMAKE_CURRENT_SOURCE_DIR}/runtime/accelerator/ascend/stream_api.cc")
@@ -479,7 +495,7 @@ if(FLAGOS_BUILD_FLAGGEMS_CPP AND _flagos_is_ascend)
 endif()
 
 target_compile_definitions(${LIBRARY_NAME} PRIVATE
-    FLAGOS_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+    "$<$<COMPILE_LANGUAGE:CXX>:FLAGOS_SOURCE_ROOT=\"${CMAKE_SOURCE_DIR}\">"
 )
 
 # Compile the generated FlagGems Python-path kernels (guarded by this macro) and
@@ -606,19 +622,31 @@ if(FLAGOS_TORCH_LINKS_LIBTORCH_CUDA)
 endif()
 
 set(_torch_fl_link_libs torch_cpu_library torch_python_library flagos ${CUDA_RUNTIME_LIB})
+if(FLAGOS_NATIVE_HOSTS AND (_flagos_is_cuda OR _flagos_is_ppu))
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_CUDA_GRAPHS=1)
+  target_sources(${LIBRARY_NAME} PRIVATE native_host/cuda_graph.cc)
+endif()
 if(_flagos_is_cuda)
   if(FLAGOS_NATIVE_HOSTS)
+    target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_NVIDIA_GRAPHS=1)
     if(NOT "$ENV{FLAGOS_NVIDIA_FA3_SOURCE}" STREQUAL "")
       include("${CMAKE_SOURCE_DIR}/cmake/nvidia_fa3.cmake")
       flagos_add_nvidia_fa3(${LIBRARY_NAME} "$ENV{FLAGOS_NVIDIA_FA3_SOURCE}")
     endif()
     target_sources(${LIBRARY_NAME} PRIVATE
+      native_host/backends/nvidia/indexing.cu
       native_host/backends/nvidia/linalg.cc
+      native_host/backends/nvidia/normalization.cu
       native_host/backends/nvidia/pointwise.cc
-      native_host/backends/nvidia/generated_pointwise.cu)
-    # Carry device binaries for Ampere and Hopper. A CUDA minor
-    # compatibility driver can load these without compiling newer-toolkit PTX.
-    set_property(TARGET ${LIBRARY_NAME} APPEND PROPERTY CUDA_ARCHITECTURES 80-real 90-real)
+      native_host/backends/nvidia/generated_pointwise.cu
+      native_host/backends/nvidia/random.cu
+      native_host/backends/nvidia/reduction.cu)
+    set_source_files_properties(
+      native_host/backends/nvidia/random.cu
+      native_host/backends/nvidia/reduction.cu
+      PROPERTIES COMPILE_OPTIONS "--expt-relaxed-constexpr")
+    include("${CMAKE_SOURCE_DIR}/cmake/nvidia_native_host.cmake")
+    flagos_configure_nvidia_native_host_architectures(${LIBRARY_NAME})
     list(APPEND _torch_fl_link_libs ${CMAKE_DL_LIBS})
     find_path(FLAGOS_NVIDIA_CUDNN_FRONTEND_INCLUDE_DIR cudnn_frontend.h
       HINTS ENV CUDNN_FRONTEND_INCLUDE_DIR PATH_SUFFIXES cudnn_frontend include)
@@ -674,9 +702,24 @@ if(_flagos_is_ascend)
 elseif(_flagos_is_tsingmicro)
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
 elseif(_flagos_is_dcu)
-  # Selects backends/hygon_memory.h (CUDA-compat runtime, no c10::cuda caching
-  # delegation -- the DCU wheel exports c10::hip, not c10::cuda).
-  target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
+  # Build allocator initialization separately so the DTK HIP and CUDA
+  # compatibility headers are never included in the same translation unit.
+  set(_hygon_torch_lib "$ENV{FLAGOS_VENDOR_TORCH_LIB}")
+  if(NOT _hygon_torch_lib)
+    set(_hygon_torch_lib "${PYTORCH_INSTALL_DIR}/lib")
+  endif()
+  get_filename_component(_hygon_torch_root "${_hygon_torch_lib}" DIRECTORY)
+  set(_hygon_torch_include "${_hygon_torch_root}/include")
+  set(_hygon_c10_hip "${_hygon_torch_lib}/libc10_hip.so")
+  if(NOT EXISTS "${_hygon_torch_include}/c10/hip/HIPCachingAllocator.h"
+     OR NOT EXISTS "${_hygon_c10_hip}")
+    message(FATAL_ERROR "Hygon allocator requires the DTK Torch headers and libraries. "
+      "Set FLAGOS_VENDOR_TORCH_LIB to the vendor Torch package's lib directory.")
+  endif()
+  set_source_files_properties(runtime/allocator/backends/hygon_allocator.cc PROPERTIES
+    INCLUDE_DIRECTORIES "${_hygon_torch_include};${ROCM_PATH}/include"
+    COMPILE_DEFINITIONS "USE_ROCM;__HIP_PLATFORM_AMD__=1")
+  target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs} "${_hygon_c10_hip}")
   # Link roctracer library for profiler support
   if(ROCTRACER_LIBRARY)
     target_link_libraries(${LIBRARY_NAME} PRIVATE ${ROCTRACER_LIBRARY})

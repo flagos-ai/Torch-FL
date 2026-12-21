@@ -42,17 +42,20 @@ PIP_INDEX_URL="${TORCH_FL_PIP_INDEX_URL:-$PIP_INDEX_URL_DEFAULT}"
 # FlagTree is the FlagOS Triton distribution, and its `ppu` variant *is* the
 # `triton` package: the wheel ships triton/ (with triton/FLAGTREE_BACKEND =
 # ppu), not a triton plugin, so it replaces the vendor triton rather than
-# sitting beside it. cp312 only, hosted on the FlagOS index. The runner's HTTP
+# sitting beside it. cp312 only, hosted on the FlagOS RC index (the
+# flagos-pypi-230 default in $FLAGTREE_INDEX_URL_DEFAULT). The runner's HTTP
 # proxy does not allowlist that index (it answers CONNECT with 500), so the
-# install below reaches it directly -- see prefer_direct_route. Install it as:
-#   python3.12 -m pip install flagtree===0.7.0+ppu3.6 \
-#     --index-url=https://resource.flagos.net/repository/flagos-pypi-hosted/simple
+# install below reaches it directly -- see prefer_direct_route. After sourcing
+# .github/version-pins.env, install it as:
+#   python3.12 -m pip install "flagtree===$FLAGTREE_VERSION_thead" \
+#     --index-url="$FLAGTREE_INDEX_URL_DEFAULT"
 FLAGTREE_VERSION="${TORCH_FL_FLAGTREE_VERSION:-$FLAGTREE_VERSION_thead}"
 FLAGTREE_INDEX_URL="${TORCH_FL_FLAGTREE_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 
-# The T-Head index publishes a Python wheel for the pinned FlagGems release.
+# The shared FlagOS RC index publishes a Python wheel for the pinned FlagGems
+# release.
 FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
-FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-thead/simple}"
+FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 
 # PPU SDK lives under either /usr/local/PPU-SDK (hyphen, host-mounted on the
 # CI runner via container_volumes) or /usr/local/PPU_SDK (underscore, in-image
@@ -184,7 +187,7 @@ done
 # /dev/alixpu_ctl (control), /dev/alixpu_ppu0-15 (compute). The CI container
 # mounts all of them via container_options --device=...; probe alixpu_ppu0 as
 # the "devices are visible" canary.
-if [[ ! -c /dev/alixpu_ppu0 ]]; then
+if [[ "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" != 1 && ! -c /dev/alixpu_ppu0 ]]; then
   echo "::error::PPU device node /dev/alixpu_ppu0 is unavailable"
   exit 1
 fi
@@ -265,15 +268,10 @@ if [[ "$CI_STAGE" == "integration" ]]; then
     "packaging>=26.0" "PyYAML==6.0.1" "sqlalchemy==2.0.48"
 fi
 
-# Keep the vendor FlagCX runtime available without copying the vendor torch
-# package; the active torch package remains the CPU wheel installed above.
-# `flag_gems` and `triton` are deliberately NOT in this list: the image's
-# flag_gems is a PEP 660 editable install pointing at /workspace/FlagGems (the
-# mount this script no longer requires), and its triton is the vendor build
-# (3.5.0+v0.2.0.ppu2.1.0, backends ['amd','nvidia']). Copying either would
-# shadow the FlagTree triton and the FlagGems wheel installed below.
+# Keep only the vendor Triton helpers. Install FlagCX from the RC index
+# in the clean venv so image metadata cannot shadow the pinned wheel.
 VENV_SITE="$("$VENV_PYTHON" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-for package in triton_kernels flagcx; do
+for package in triton_kernels; do
   if [[ -d "$VENDOR_SITE/$package" ]]; then
     cp -a "$VENDOR_SITE/$package" "$VENV_SITE/"
   fi
@@ -324,6 +322,10 @@ if [[ "$CI_STAGE" == "integration" ]]; then
   install_flagtree
   install_flag_gems
 fi
+prefer_direct_route "$FLAGGEMS_INDEX_URL" "FlagCX wheel"
+export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+FLAGCX_VERSION="${TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_ppu}"
+install_flagcx
 
 CPU_TORCH_ROOT="$("$VENV_PYTHON" - <<'PY'
 from pathlib import Path
@@ -367,17 +369,13 @@ export LIBRARY_PATH="$CUDA_HOME/lib64:$PPU_SDK/lib:$PPU_SDK/lib64${CLEAN_LIBRARY
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64:$PPU_SDK/lib:$PPU_SDK/lib64${VENDOR_NVIDIA_LIBS:+:$VENDOR_NVIDIA_LIBS}:$CPU_TORCH_ROOT/lib${CLEAN_LD_LIBRARY_PATH:+:$CLEAN_LD_LIBRARY_PATH}"
 
 cd "$REPO_ROOT"
-if [[ "$CI_STAGE" == "build" || "$CI_STAGE" == "integration" ]]; then
-  # Prebuild so package_data sees libtorch_fl.so
-  # before the common workflow invokes python -m build.
-  build_flagos_inplace
+if [[ "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" != 1 ]]; then
+  if [[ "$CI_STAGE" == build || "$CI_STAGE" == integration ]]; then
+    # Prebuild so package_data sees libtorch_fl.so before wheel creation.
+    build_flagos_inplace
+  fi
+  bash "$REPO_ROOT/.github/scripts/check_thead_runtime.sh" --devices
 fi
-
-if ! command -v nvidia-smi >/dev/null 2>&1; then
-  echo "::error::nvidia-smi is unavailable"
-  exit 1
-fi
-nvidia-smi
 
 python - <<'PY'
 import os
@@ -396,56 +394,8 @@ print(f"CPU PyTorch: {torch.__version__}")
 print(f"CPU torch path: {torch_path}")
 PY
 
-# Prove the installed FlagGems stack is importable and wired to PPU, so a broken
-# install fails here instead of turning into a wall of identical failures in the
-# FlagGems runtime step. Import torch_fl first to initialize the PPU runtime,
-# then check the published wheels provisioned for integration tests.
-#
-# The three assertions are the ones that actually went wrong while bringing this
-# up: the installed `triton` must be FlagTree's (its registry exposes the `ppu`
-# backend, the vendor build exposes ['amd', 'nvidia']), flag_gems must have picked
-# the `thead` vendor from PPU_SDK rather than falling back to nvidia, and it must
-# resolve to the venv rather than the image's editable-install path.
-if [[ "$CI_STAGE" == "integration" ]]; then
-  python - <<'PY'
-import hashlib
-import importlib.util
-import os
-from pathlib import Path
-import sys
-
-lib = Path(importlib.util.find_spec("torch").submodule_search_locations[0]) / "lib"
-before = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-          for path in lib.iterdir() if path.is_file()}
-import torch_fl  # noqa: F401  (selects the bundled PPU libtorch core)
-import flag_gems
-import triton
-import triton.backends
-
-venv = sys.prefix
-assert str(Path(triton.__file__).resolve()).startswith(venv), triton.__file__
-assert "ppu" in triton.backends.backends, list(triton.backends.backends)
-assert str(Path(flag_gems.__file__).resolve()).startswith(venv), flag_gems.__file__
-
-vendor = flag_gems.runtime.backend.device_finder.DeviceDetector()._get_vendor_from_env()
-assert vendor == "thead", f"flag_gems selected vendor {vendor!r}; PPU_SDK={os.environ.get('PPU_SDK')!r}"
-
-after = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-         for path in lib.iterdir() if path.is_file()}
-assert after == before, "PPU import changed the installed torch/lib"
-
-import torch_fl._env as _env
-
-kernels = _env.build_kernels()
-conf = torch_fl.backend_config_path()
-assert "boxing" not in kernels, kernels
-assert conf.endswith("backends_thead.conf"), conf
-assert "flaggems" in kernels, kernels
-print(f"triton (FlagTree): {triton.__version__} -> {triton.__file__}")
-print(f"triton backends: {sorted(triton.backends.backends)}")
-print(f"flag_gems: {flag_gems.__version__} -> {flag_gems.__file__}")
-print(f"flag_gems vendor: {vendor}")
-PY
+if [[ "$CI_STAGE" == integration && "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" != 1 ]]; then
+  bash "$REPO_ROOT/.github/scripts/check_thead_runtime.sh" --inplace
 fi
 
 if [[ -n "${GITHUB_PATH:-}" ]]; then
@@ -454,5 +404,5 @@ fi
 if [[ -n "${GITHUB_ENV:-}" ]]; then
 
   : "${FLAGOS_BACKEND_CONFIG:=}"
-  export_ci_env PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR FLAGOS_BACKEND_CONFIG CUDA_HOME CUDA_PATH PPU_SDK FLAGOS_VENDOR_TORCH_LIB FLAGOS_SKIP_CUDA_ASSETS FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_FLAGGEMS_CPP FLAGCX_PATH CMAKE_PREFIX_PATH CPATH LIBRARY_PATH LD_LIBRARY_PATH
+  export_ci_env FLAGCX_TORCH_BACKEND TORCH_DEVICE_BACKEND_AUTOLOAD PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR FLAGOS_BACKEND_CONFIG CUDA_HOME CUDA_PATH PPU_SDK FLAGOS_VENDOR_TORCH_LIB FLAGOS_SKIP_CUDA_ASSETS FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_FLAGGEMS_CPP FLAGCX_PATH CMAKE_PREFIX_PATH CPATH LIBRARY_PATH LD_LIBRARY_PATH
 fi

@@ -38,7 +38,7 @@
     "",
     "wheel_local: the wheel's PEP 440 local version segment -- the SDK it was",
     "built against, in the same spelling the vendor's own wheels use",
-    "(cuda13.3, dtk2604, tops1.9.10, musa5.2.0, cann9.0.0, ppu2.0.0,",
+    "(cuda13.3, dtk2604, tops1.9.29, musa5.2.0, cann9.0.0, ppu2.1.0,",
     "maca3.8.1.3). It is the build variant, not the publishing target: the",
     "artifact goes to exactly one lane, flagos-pypi-<vendor>, so the lane is",
     "already implied by the platform and does not belong in the filename. That",
@@ -85,7 +85,7 @@
       "vendor": "nvidia",
       "registration": {
         "flaggems": "generated/register_flaggems_nvidia.inc",
-        "native_host": "generated/register_native_vendor_nvidia.inc"
+        "native_host": "generated/register_flaggems_nvidia_native_host.inc"
       },
       "_comment": [
         "NVIDIA CUDA. FlagGems serves the default operator routes. Optional",
@@ -116,7 +116,7 @@
       "vendor": "thead",
       "registration": {
         "flaggems": "generated/register_flaggems_thead.inc",
-        "native_host": "generated/register_native_vendor_thead.inc"
+        "native_host": "generated/register_native_vendor_thead.inc;generated/register_flaggems_thead_native_host.inc"
       },
       "_comment": [
         "T-Head PPU uses the PPU SDK CUDA-compatible runtime and FlagGems.",
@@ -130,7 +130,7 @@
       "runtime_dir": "nvidia",
       "bundle_libdir": "lib_thead",
       "vendor_torch_libraries": false,
-      "wheel_local": "ppu2.0.0",
+      "wheel_local": "ppu2.1.0",
       "pypi_lane": "thead",
       "use_macro": "",
       "writes_platform_marker": false,
@@ -203,7 +203,7 @@
       "runtime_dir": "kunlunxin",
       "bundle_libdir": "lib",
       "vendor_torch_libraries": true,
-      "wheel_local": "",
+      "wheel_local": "xre5.37.1",
       "pypi_lane": "",
       "use_macro": "USE_KUNLUNXIN",
       "writes_platform_marker": false,
@@ -358,7 +358,7 @@
       "vendor": "hygon",
       "registration": {
         "flaggems": "generated/register_flaggems_hygon.inc",
-        "native_host": "generated/register_native_vendor_hygon.inc"
+        "native_host": "generated/register_native_vendor_hygon.inc;generated/register_flaggems_hygon_native_host.inc"
       },
       "_comment": [
         "Hygon uses the DTK device runtime and FlagGems with the official",
@@ -407,7 +407,7 @@
       "runtime_dir": "enflame",
       "bundle_libdir": "lib",
       "vendor_torch_libraries": false,
-      "wheel_local": "tops1.9.10",
+      "wheel_local": "tops1.9.29",
       "pypi_lane": "enflame",
       "use_macro": "USE_GCU",
       "writes_platform_marker": true,

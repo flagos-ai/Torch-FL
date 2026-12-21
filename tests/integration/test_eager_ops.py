@@ -100,6 +100,45 @@ def test_bf16_add_handles_transposed_input(require_ops, alpha):
     assert_exact(actual, torch.add(first.T, second, alpha=alpha))
 
 
+@pytest.mark.parametrize(
+    "dtype,aten_dtype", [(torch.int32, "Int"), (torch.int64, "Long")]
+)
+@pytest.mark.parametrize("output_size", [None, 6])
+def test_repeat_interleave_counts_handles_strided_input(
+    require_ops, dtype, aten_dtype, output_size
+):
+    require_ops(aten_dtype, "repeat_interleave.Tensor")
+    values = torch.tensor([-1, 3, -1, 0, -1, 1, -1, 2], dtype=dtype)
+    op = torch.ops.aten.repeat_interleave.Tensor
+    expected = op(values[1::2], output_size=output_size)
+    assert_exact(op(values.to(DEVICE)[1::2], output_size=output_size), expected)
+
+
+@pytest.mark.parametrize("repeats", [[], [0, 0], [3]])
+def test_repeat_interleave_counts_handles_small_inputs(require_ops, repeats):
+    require_ops("Long", "repeat_interleave.Tensor")
+    values = torch.tensor(repeats, dtype=torch.int64)
+    op = torch.ops.aten.repeat_interleave.Tensor
+    assert_exact(op(values.to(DEVICE)), op(values))
+
+
+@pytest.mark.parametrize(
+    "repeats,output_size,match",
+    [
+        ([2, -1], 1, "negative"),
+        ([0, 2, 1], 2, "allocated size does not match"),
+        ([(1 << 63) - 1, 1], 0, "overflow"),
+    ],
+)
+def test_repeat_interleave_counts_rejects_invalid_sizes(
+    require_ops, repeats, output_size, match
+):
+    require_ops("Long", "repeat_interleave.Tensor")
+    counts = torch.tensor(repeats, dtype=torch.int64).to(DEVICE)
+    with pytest.raises(RuntimeError, match=match):
+        torch.ops.aten.repeat_interleave.Tensor(counts, output_size=output_size)
+
+
 def test_bf16_broadcast_multiply_preserves_layout(require_ops):
     require_ops("BFloat16", "mul.Tensor")
     lhs = torch.arange(16, dtype=BF16).reshape(1, 1, 1, 16)
@@ -283,6 +322,35 @@ def test_sum_handles_strides_and_empty_inputs(require_ops, dtype, aten_dtype, ke
     reference = cpu.transpose(0, 1)
     assert_exact(source.sum((0, 1), keepdim), reference.sum((0, 1), keepdim))
     assert_exact(source[..., :0].sum(-1, keepdim), reference[..., :0].sum(-1, keepdim))
+
+
+@pytest.mark.parametrize("keepdim", [False, True])
+@pytest.mark.parametrize(
+    "dtype,aten_dtype", [(torch.int64, "Long"), (BF16, "BFloat16")]
+)
+def test_prod_dim_out_writes_strided_storage(require_ops, keepdim, dtype, aten_dtype):
+    require_ops(aten_dtype, "prod.int_out")
+    cpu = torch.tensor([[3, 4, 5], [2, 3, -1]], dtype=dtype)
+    if dtype == torch.int64:
+        cpu[0, 0] = (1 << 54) + 3
+    source = cpu.to(DEVICE).T
+    expected = cpu.T.prod(-1, keepdim=keepdim, dtype=dtype)
+    out = torch.empty((*expected.shape, 2), dtype=dtype, device=DEVICE)[..., 1]
+    pointer = out.data_ptr()
+    assert torch.ops.aten.prod.int_out(source, -1, keepdim, dtype=dtype, out=out) is out
+    assert out.data_ptr() == pointer
+    assert_exact(out, expected)
+
+
+@pytest.mark.parametrize("shape", [(), (2, 0), (0, 2)])
+def test_prod_dim_out_resizes_and_uses_output_dtype(require_ops, shape):
+    require_ops("BFloat16", "prod.int_out")
+    cpu = torch.full(shape, 3, dtype=BF16)
+    op = torch.ops.aten.prod.int_out
+    expected = op(cpu, -1, True, out=torch.empty(0, dtype=torch.int64))
+    out = torch.empty(0, dtype=torch.int64, device=DEVICE)
+    assert op(cpu.to(DEVICE), -1, True, out=out) is out
+    assert_exact(out, expected)
 
 
 @pytest.mark.parametrize(
@@ -526,6 +594,32 @@ def test_advanced_indexing_broadcasts_adjacent_and_separated_indices(
     assert_exact(
         apply(cpu.to(DEVICE), (row.to(DEVICE), col.to(DEVICE))), apply(cpu, (row, col))
     )
+
+
+def test_masked_scatter_inplace_updates_a_strided_view(require_ops):
+    require_ops("BFloat16", "masked_scatter_")
+    base = torch.arange(30, dtype=BF16).reshape(6, 5)
+    mask = torch.tensor([[True, False, False], [False, True, True]])
+    source = torch.arange(20, dtype=BF16).reshape(4, 5)
+
+    def apply(device):
+        value = base.to(device, copy=True)
+        view = value[:, 1:4].T
+        source_view = source.to(device).T[:, 1:3]
+        broadcast_mask = mask.to(device).T[:, :1]
+        assert view.masked_scatter_(broadcast_mask, source_view) is view
+        return value
+
+    assert_exact(apply(DEVICE), apply("cpu"))
+
+
+def test_masked_scatter_inplace_rejects_an_undersized_source(require_ops):
+    require_ops("BFloat16", "masked_scatter_")
+    value = torch.zeros((2, 3), dtype=BF16, device=DEVICE)
+    mask = torch.tensor([[True, False, True]]).to(DEVICE)
+    source = torch.ones(3, dtype=BF16, device=DEVICE)
+    with pytest.raises(RuntimeError, match="Number of elements of source"):
+        value.masked_scatter_(mask, source)
 
 
 def test_fp32_to_bf16_preserves_subnormals_and_rounds_ties():

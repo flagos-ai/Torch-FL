@@ -4409,10 +4409,22 @@ REGISTER_IMPL_TO_DISPATCHER(TopkFn, topk_dispatcher, Backend::kMthreads, TopkKer
     const at::Tensor& self,
     int64_t dim,
     bool descending) {
-  if (!musa_ops::MudnnSupportsDtype(self.scalar_type())) {
+  const auto strides = self.is_non_overlapping_and_dense()
+      ? self.strides().vec()
+      : at::infer_dense_strides(self.sizes(), self.strides());
+  auto restore_layout = [&](const at::Tensor& tensor) {
+    if (tensor.device() == self.device() && tensor.strides().equals(strides)) {
+      return tensor;
+    }
+    auto out = at::empty_strided(tensor.sizes(), strides, tensor.options().device(self.device()));
+    out.copy_(tensor);
+    return out;
+  };
+
+  if (self.scalar_type() == at::kBool ||
+      !musa_ops::MudnnSupportsDtype(self.scalar_type())) {
     auto r = at::sort(self.cpu(), dim, descending);
-    return std::make_tuple(
-        std::get<0>(r).to(self.device()), std::get<1>(r).to(self.device()));
+    return {restore_layout(std::get<0>(r)), restore_layout(std::get<1>(r))};
   }
   int64_t d = dim < 0 ? dim + self.dim() : dim;
   auto self_c = self.contiguous();
@@ -4430,7 +4442,8 @@ REGISTER_IMPL_TO_DISPATCHER(TopkFn, topk_dispatcher, Backend::kMthreads, TopkKer
       "sort", self,
       op.Run(_mudnn_h, t_values.get(), t_indices.get(), t_self.get(),
              musa_ops::MudnnWorkspaceFor(values)));
-  return std::make_tuple(values, indices);
+
+  return {restore_layout(values), restore_layout(indices)};
 }
 
 REGISTER_IMPL_TO_DISPATCHER(SortFn, sort_dispatcher, Backend::kMthreads, SortKernelMusa)
@@ -4440,10 +4453,22 @@ REGISTER_IMPL_TO_DISPATCHER(SortFn, sort_dispatcher, Backend::kMthreads, SortKer
     ::std::optional<bool> stable,
     int64_t dim,
     bool descending) {
-  if (!musa_ops::MudnnSupportsDtype(self.scalar_type())) {
+  const auto strides = self.is_non_overlapping_and_dense()
+      ? self.strides().vec()
+      : at::infer_dense_strides(self.sizes(), self.strides());
+  auto restore_layout = [&](const at::Tensor& tensor) {
+    if (tensor.device() == self.device() && tensor.strides().equals(strides)) {
+      return tensor;
+    }
+    auto out = at::empty_strided(tensor.sizes(), strides, tensor.options().device(self.device()));
+    out.copy_(tensor);
+    return out;
+  };
+
+  if (self.scalar_type() == at::kBool ||
+      !musa_ops::MudnnSupportsDtype(self.scalar_type())) {
     auto r = at::sort(self.cpu(), stable, dim, descending);
-    return std::make_tuple(
-        std::get<0>(r).to(self.device()), std::get<1>(r).to(self.device()));
+    return {restore_layout(std::get<0>(r)), restore_layout(std::get<1>(r))};
   }
   int64_t d = dim < 0 ? dim + self.dim() : dim;
   auto self_c = self.contiguous();
@@ -4461,7 +4486,8 @@ REGISTER_IMPL_TO_DISPATCHER(SortFn, sort_dispatcher, Backend::kMthreads, SortKer
       "sort", self,
       op.Run(_mudnn_h, t_values.get(), t_indices.get(), t_self.get(),
              musa_ops::MudnnWorkspaceFor(values)));
-  return std::make_tuple(values, indices);
+
+  return {restore_layout(values), restore_layout(indices)};
 }
 
 REGISTER_IMPL_TO_DISPATCHER(SortStableFn, sort_stable_dispatcher, Backend::kMthreads, SortStableKernelMusa)

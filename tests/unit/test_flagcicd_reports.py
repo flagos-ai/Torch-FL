@@ -370,7 +370,15 @@ def test_merger_cli_writes_the_report_path_used_by_the_workflow(tmp_path):
     report = json.loads(output.read_text())
     assert report["exitcode"] == 0
     assert report["flagcicd"]["source_ref"] == "a" * 40
-    artifact_paths = steps["Retain pytest reports"]["with"]["path"].splitlines()
+    upload = steps["retain-pytest-reports"]
+    retry = steps["Retry pytest report upload"]
+    assert upload["continue-on-error"] is True
+    assert "steps.retain-pytest-reports.outcome == 'failure'" in retry["if"]
+    assert "continue-on-error" not in retry
+    assert retry["with"]["name"] == upload["with"]["name"]
+    assert retry["with"]["path"] == upload["with"]["path"]
+    assert retry["with"]["if-no-files-found"] == upload["with"]["if-no-files-found"]
+    artifact_paths = upload["with"]["path"].splitlines()
     assert any(
         container_path(path) == output
         for path in artifact_paths

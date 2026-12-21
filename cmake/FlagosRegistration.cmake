@@ -41,11 +41,26 @@ function(flagos_write_registration aten_dir output)
     endif()
   endif()
 
+  set(_unclaimed_views view_as_real view_as_complex)
   foreach(_fragment IN LISTS _fragments)
-    if(NOT EXISTS "${aten_dir}/${_fragment}")
+    set(_fragment_path "${aten_dir}/${_fragment}")
+    if(NOT EXISTS "${_fragment_path}")
       message(FATAL_ERROR "${FLAGOS_PLATFORM_ID}: missing ATen registration fragment ${_fragment}")
     endif()
     string(APPEND _content "#include \"aten/${_fragment}\"\n")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_fragment_path}")
+    file(STRINGS "${_fragment_path}" _claimed_views
+         REGEX "^[ \t]*m\\.impl\\(\"view_as_(real|complex)\",")
+    foreach(_claim IN LISTS _claimed_views)
+      string(REGEX MATCH "view_as_(real|complex)" _view "${_claim}")
+      list(REMOVE_ITEM _unclaimed_views "${_view}")
+    endforeach()
+  endforeach()
+
+  # The real and complex interpretations must share the input's device storage.
+  # Provide ATen's metadata kernels where the selected fragments leave a gap.
+  foreach(_view IN LISTS _unclaimed_views)
+    string(APPEND _content "  m.impl(\"${_view}\", at::native::flagos::${_view});\n")
   endforeach()
   file(CONFIGURE OUTPUT "${output}" CONTENT "${_content}" @ONLY)
 endfunction()

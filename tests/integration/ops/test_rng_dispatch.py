@@ -366,7 +366,11 @@ class TestRngSeedSource:
     @pytest.mark.main_ops
     def test_flagos_generator_device_contract(self):
         gen = torch.Generator(device="flagos").manual_seed(99)
-        if _supports_flagos_generator():
+        build = torch_fl._platform.build_info()
+        hygon_native_rng = (
+            build.vendor == "hygon" and build.native_hosts and "vendor" in build.kernels
+        )
+        if _supports_flagos_generator() or hygon_native_rng:
             first = _empty().normal_(generator=gen).cpu()
             gen.manual_seed(99)
             second = _empty().normal_(generator=gen).cpu()
@@ -400,6 +404,47 @@ class TestRngSeedSource:
             _skip_if_generator_is_accepted(_generator_device_rejection())
             with pytest.raises(RuntimeError, match="device type for generator"):
                 torch.rand(8, device=DEVICE, generator=gen)
+
+    @pytest.mark.dcu
+    @pytest.mark.main_ops
+    @pytest.mark.parametrize("dtype", [torch.float64, torch.complex64])
+    def test_hygon_randn_generator_preserves_dtype_and_scale(self, dtype):
+        device = torch.device(DEVICE)
+        gen = torch.Generator(device=device).manual_seed(17)
+        state = gen.get_state()
+        empty = torch.randn(0, device=device, dtype=dtype, generator=gen)
+        assert empty.device == device
+        assert empty.dtype == dtype
+        assert empty.shape == (0,)
+        assert torch.equal(gen.get_state(), state)
+
+        draw = torch.randn(8193, device=device, dtype=dtype, generator=gen)
+        reference = torch.randn(
+            8193, dtype=dtype, generator=torch.Generator().manual_seed(17)
+        )
+        assert draw.device == device
+        assert draw.dtype == dtype
+        sample = draw.cpu()
+        if dtype.is_complex:
+            sample = torch.view_as_real(sample)
+            reference = torch.view_as_real(reference)
+        torch.testing.assert_close(
+            sample.std(dim=0), reference.std(dim=0), rtol=0, atol=0.075
+        )
+
+    @pytest.mark.dcu
+    @pytest.mark.main_ops
+    @pytest.mark.min_devices(2)
+    def test_hygon_randn_rejects_a_generator_for_another_device(self):
+        gen = torch.Generator(device="flagos:1").manual_seed(17)
+        state = gen.get_state()
+        for size in (0, 5):
+            with pytest.raises(
+                RuntimeError,
+                match="Expected a generator for flagos:0, but found flagos:1",
+            ):
+                torch.randn(size, device=DEVICE, generator=gen)
+            assert torch.equal(gen.get_state(), state)
 
     @pytest.mark.anyplatform
     @pytest.mark.main_ops
