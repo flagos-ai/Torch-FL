@@ -57,7 +57,10 @@ integration_environment:
 
 # DCU is non-NVIDIA: expose the /dev/kfd and /dev/dri device nodes through
 # --privileged (mirrors the MetaX layout) instead of --gpus all.
+# Hide the image's editable compiler copies from the isolated wheel build.
 container_options: >-
+  --tmpfs /opt/flagtree:ro,size=1m
+  --tmpfs /opt/triton:ro,size=1m
   --privileged
   --ipc=host
   --shm-size=512g
