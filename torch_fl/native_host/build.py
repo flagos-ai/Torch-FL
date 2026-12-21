@@ -510,6 +510,24 @@ class HostSource(ast.NodeTransformer):
                 argument.annotation = None
         return self.generic_visit(node)
 
+    def visit_Assign(self, node):
+        # Cython 3.2.4 attempts to count slice elements at compile time in
+        # MarkParallelAssignments. Keep runtime bounds and Python unpacking.
+        value = node.value
+        if (
+            any(isinstance(t, (ast.Tuple, ast.List)) for t in node.targets)
+            and isinstance(value, ast.Subscript)
+            and isinstance(value.slice, ast.Slice)
+        ):
+            bounds = (value.slice.lower, value.slice.upper, value.slice.step)
+            if any(b is not None and not isinstance(b, ast.Constant) for b in bounds):
+                value.slice = ast.Call(
+                    ast.Name("slice", ast.Load()),
+                    [b if b is not None else ast.Constant(None) for b in bounds],
+                    [],
+                )
+        return self.generic_visit(node)
+
     def visit_AnnAssign(self, node):
         if node.value is None:
             return None
@@ -1189,9 +1207,12 @@ def main():
         from torch_fl.native_host.vendor_cohort import digest
 
         for dependency in ("flag_gems", "flagtree"):
-            if importlib.metadata.version(dependency) != sdk_policy[dependency]:
+            installed = importlib.metadata.distribution(dependency)
+            if installed.version != sdk_policy[dependency]:
                 raise RuntimeError(
-                    f"unmeasured {vendor} SDK precision dependency cohort"
+                    f"unmeasured {vendor} SDK precision dependency cohort: "
+                    f"{dependency} {installed.version} at {installed.locate_file('')} "
+                    f"expected {sdk_policy[dependency]}"
                 )
         catalog = json.loads(
             getattr(torch.ops.flagos, f"native_{vendor}_sdk_catalog")()

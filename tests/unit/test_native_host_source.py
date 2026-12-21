@@ -931,3 +931,18 @@ def host(size):
     assert generated["host"](7) == 21
     assert ("Helper" in record["functions"]) == wheel_origin
     assert calls == ([0, 7] if wheel_origin else [])
+
+
+def test_dynamic_slice_unpacking_in_compiled_host():
+    tree = ast.parse(
+        "def read(values, dim):\n"
+        "    minimum, maximum = values[2 * dim:2 * dim + 2]\n"
+        "    return minimum, maximum\n"
+    )
+    generated = ast.unparse(ast.fix_missing_locations(build.HostSource().visit(tree)))
+    assert "values[slice(" in generated
+    namespace = {}
+    exec(generated, namespace)
+    assert namespace["read"]([4, 3, 1, 2], 1) == (1, 2)
+    with pytest.raises(ValueError):
+        namespace["read"]([4, 3, 1], 1)

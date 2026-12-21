@@ -1373,3 +1373,35 @@ def test_an_unusable_pre_release_value_is_refused(monkeypatch, clean_kernel_env,
         return
     with pytest.raises(ValueError, match="PEP 440 pre-release"):
         _load_setup(monkeypatch)
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+def test_kunlunxin_without_xdnn(monkeypatch, tmp_path, clean_kernel_env, inplace):
+    monkeypatch.setenv("FLAGOS_ACCELERATOR", "kunlunxin")
+    monkeypatch.setenv("FLAGOS_BUILD_VENDOR", "0")
+    namespace, kwargs = _load_setup(monkeypatch)
+    assert not _switches(namespace, "kunlunxin")["FLAGOS_BUILD_VENDOR"]
+    write = namespace["_write_build_config"]
+    monkeypatch.setitem(write.__globals__, "BASE_DIR", str(tmp_path))
+    package = tmp_path / "torch_fl"
+    package.mkdir()
+    write(_build_config("kunlunxin", "flaggems"), inplace=inplace)
+    command = kwargs["cmdclass"]["build_ext"](Distribution(kwargs))
+    command.ensure_finalized()
+    command.inplace = inplace
+    command._stage_native_host_config(tmp_path, "kunlunxin", native=False)
+    record = runpy.run_path(str(package / "_build_config.py"))
+    staged = package / record["BACKEND_CONFIG"]
+    routes = staged.read_text()
+    assert " = kunlunxin" not in routes and ":kunlunxin" not in routes
+    assert "add_.Tensor = none" in routes
+    assert " = flaggems" in routes
+    monkeypatch.setenv("FLAGOS_BUILD_VENDOR", "1")
+    command._stage_native_host_config(tmp_path, "kunlunxin", native=False)
+    if inplace:
+        assert not staged.exists()
+    else:
+        assert (
+            staged.read_bytes()
+            == (ROOT / "torch_fl/configs/backends_kunlunxin.conf").read_bytes()
+        )
