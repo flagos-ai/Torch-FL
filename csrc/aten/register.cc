@@ -1122,10 +1122,12 @@ at::Tensor& DeviceAddOut(const at::Tensor& self, const at::Tensor& other,
                          const at::Scalar& alpha, at::Tensor& out) {
   TORCH_CHECK(out.device() == self.device() ||
                   (self.is_cpu() && self.dim() == 0),
-              "add.out(): output device must match input device");
+              "add.out(): expected tensors on the same device, but got ",
+              self.device(), " and ", out.device());
   TORCH_CHECK(out.device() == other.device() ||
                   (other.is_cpu() && other.dim() == 0),
-              "add.out(): output device must match input device");
+              "add.out(): expected tensors on the same device, but got ",
+              other.device(), " and ", out.device());
   const auto result_dtype = at::result_type(self, other);
   at::native::alpha_check(result_dtype, alpha);
   TORCH_CHECK(c10::canCast(result_dtype, out.scalar_type()),
