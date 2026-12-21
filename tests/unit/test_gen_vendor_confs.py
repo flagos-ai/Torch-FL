@@ -262,7 +262,6 @@ def test_musa_registers_all_flaggems_ops_except_known_failures():
         op for op, key in routes.items() if policy.route_backends(key)[0] == "flaggems"
     }
 
-    # The cohort minus the gaps above is registered and routed to flaggems.
     short = sorted(expected_registered_from_flaggems - flaggems_routes)
     extra = sorted(flaggems_routes - expected_registered_from_flaggems)
     assert not short and not extra, (
@@ -306,7 +305,9 @@ def test_musa_registers_all_flaggems_ops_except_known_failures():
     # invariant, so that adding an op to either coverage set never needs an edit.
     mudnn_only = native - flaggems_py
     assert mudnn_only, "mudnn must still back the ops FlagGems does not cover"
-    unrouted = sorted(op for op in cohort - gaps if routes.get(op) == "none")
+    unrouted = sorted(
+        op for op in expected_registered_from_flaggems if routes.get(op) == "none"
+    )
     assert not unrouted, f"FlagGems ops left with no route: {unrouted}"
 
 
@@ -955,5 +956,48 @@ def test_default_confs_route_only_measured_flaggems(platform):
 
 
 # ---------------------------------------------------------------------------
-# Day-0 boxing-only variants (BOXING_VARIANT_PLATFORMS)
+# Retired FlagGems host APIs
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("vendor", sorted(g.PLATFORM_REGISTRATIONS))
+def test_retired_hosts_never_select_flaggems(vendor):
+    path = CONF_DIR / f"backends_{vendor}.conf"
+    base = g.parse_conf(path)
+    assert base
+    variants = [base, g.native_host_routes(vendor, base)]
+    tileops = path.with_stem(f"backends_{vendor}_tileops")
+    if tileops.exists():
+        variants.append(g.parse_conf(tileops))
+    for routes in variants:
+        for op, route in routes.items():
+            if g.vendor_only(op):
+                assert set(policy.route_backends(route)) <= {vendor, "none"}, (
+                    vendor,
+                    op,
+                )
+
+
+@pytest.mark.parametrize(
+    "route", ["flaggems", "flaggems_cpp", "none; Half:flaggems", "tileops"]
+)
+def test_retired_hosts_cannot_be_reintroduced_by_a_route_clause(route):
+    with pytest.raises(SystemExit, match="retired host"):
+        g._reject_boxing_routes("example", {"transpose.int": route})
+
+
+@pytest.mark.parametrize(
+    "op", ["lift.out", "unsqueeze_", "slice.Tensor", "vsplit.int", "_make_dep_token"]
+)
+def test_retired_host_overloads_are_vendor_only(op):
+    assert g.route(op, "example", {op}, {op}, {op}, {op}) == "example"
+    assert g.route(op, "example", {op}, {op}, set(), {op}) == "none"
+    assert g.route_tileops(op, "example", {op}, {op}, {op}) == "example"
+    assert g.route_metax_tileops(op, {op}, {op}) == "none"
+
+
+@pytest.mark.parametrize(
+    "op", ["slice_scatter", "alias_copy.out", "transpose_copy.int", "unfold_backward"]
+)
+def test_retired_hosts_do_not_match_other_operators(op):
+    assert not g.vendor_only(op)

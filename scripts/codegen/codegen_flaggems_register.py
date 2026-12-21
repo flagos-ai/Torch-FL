@@ -171,6 +171,45 @@ def conf_routes(platform):
     return routes
 
 
+# These two mutating APIs return void or an aliased scale. They cannot use
+# the generic out-of-place Python wrapper. The wheel exports both functions.
+METAX_AMP = {
+    "_amp_foreach_non_finite_check_and_unscale_": """[](at::TensorList grads, at::Tensor& found, const at::Tensor& inverse) {
+    using namespace at::native::flagos;
+    TORCH_CHECK(GetBackendForOp("_amp_foreach_non_finite_check_and_unscale_") == Backend::kFlagGems,
+                "AMP unscale requires the FlagGems route");
+    TORCH_CHECK(found.device() == inverse.device() && found.numel() == 1 && inverse.numel() == 1 &&
+                found.scalar_type() == at::kFloat && inverse.scalar_type() == at::kFloat,
+                "AMP unscale expects single-element float tensors on the same device");
+    std::vector<at::Tensor> dense;
+    for (const auto& grad : grads) {
+      TORCH_CHECK(grad.device() == found.device() && grad.layout() == at::kStrided &&
+                  (grad.scalar_type() == at::kFloat || grad.scalar_type() == at::kHalf ||
+                   grad.scalar_type() == at::kBFloat16), "unsupported AMP gradient");
+      dense.push_back(grad.contiguous());
+    }
+    CallPythonOp_Generic("flag_gems.ops._amp_foreach_non_finite_check_and_unscale_",
+                         {dense, found, inverse});
+    for (size_t i = 0; i < dense.size(); ++i) {
+      if (!dense[i].is_same(grads[i])) grads[i].copy_(dense[i]);
+    }
+  }""",
+    "_amp_update_scale_": """[](at::Tensor& scale, at::Tensor& tracker, const at::Tensor& found,
+      double growth, double backoff, int64_t interval) -> at::Tensor& {
+    using namespace at::native::flagos;
+    TORCH_CHECK(GetBackendForOp("_amp_update_scale_") == Backend::kFlagGems,
+                "AMP scale update requires the FlagGems route");
+    TORCH_CHECK(scale.device() == tracker.device() && scale.device() == found.device() &&
+                scale.numel() == 1 && tracker.numel() == 1 && found.numel() == 1 &&
+                scale.scalar_type() == at::kFloat && tracker.scalar_type() == at::kInt &&
+                found.scalar_type() == at::kFloat, "invalid AMP scale, tracker or found_inf");
+    CallPythonOp_Generic("flag_gems.ops._amp_update_scale_",
+                         {scale, tracker, found, growth, backoff, interval});
+    return scale;
+  }""",
+}
+
+
 def target_ops(platform, wrappers, kernel_ops):
     """(sorted registered ops, sorted FlagGems-routed ops with no kernel)."""
     if platform == "ascend":
@@ -189,6 +228,9 @@ def target_ops(platform, wrappers, kernel_ops):
     # Claimed by register.cc, not here: neither registered nor excluded (see
     # HAND_REGISTERED_CLAIMS).
     flaggems_routed -= HAND_REGISTERED_CLAIMS.get(platform, set())
+    if platform == "metax":
+        wrappers = {**wrappers, **METAX_AMP}
+        kernel_ops = kernel_ops | METAX_AMP.keys()
     registered = sorted(flaggems_routed & set(wrappers) & kernel_ops)
     unserved = sorted(flaggems_routed & kernel_ops - set(wrappers))
     no_kernel = sorted(flaggems_routed - kernel_ops)
@@ -255,6 +297,8 @@ def render(platform, wrappers, kernel_ops):
             "div_.Scalar": "FlagosNvidiaDivInplaceScalar",
             "div_.Tensor": "FlagosNvidiaDivInplaceTensor",
         }
+    if platform == "metax":
+        wrappers = {**wrappers, **METAX_AMP}
     lines.extend(f'  m.impl("{op}", {wrappers[op]});\n' for op in ops)
     if paired:
         lines.append(

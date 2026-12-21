@@ -100,5 +100,36 @@ if [[ ! -f "$HOOK" ]]; then
   exit 2
 fi
 
+# Only modify the disposable job container. Local setup and macOS never
+# uninstall anything from the caller's interpreter.
+if [[ "${GITHUB_ACTIONS:-}" == true &&
+      "${TORCH_FL_JOB_IMAGE:-}" == harbor.baai.ac.cn/flagos-runtime/* ]]; then
+  export TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONNOUSERSITE=1 PYTHONPATH=""
+  export FLAGOS_DISABLE_CUDA_ASSETS=1 FLAGOS_SKIP_CUDA_ASSETS=1
+  export_ci_env FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_SKIP_CUDA_ASSETS
+  export FLAGOS_VENDOR_TORCH_LIB="" FLAGOS_VENDOR_TORCH_VERSION="" TORCH_FL_VENDOR_TORCH_VERSION=""
+  export_ci_env FLAGOS_VENDOR_TORCH_LIB FLAGOS_VENDOR_TORCH_VERSION TORCH_FL_VENDOR_TORCH_VERSION
+  for key in LD_LIBRARY_PATH LIBRARY_PATH CMAKE_PREFIX_PATH; do
+    printf -v "$key" '%s' "$(strip_vendor_paths "${!key:-}")"
+    export "$key"
+  done
+  /flagos/bin/python -I "$REPO_ROOT/.github/scripts/ci_cpu_torch.py" remove
+  # Keep later dependency installations on the same CPU build.
+  cpu_constraints="$RUNNER_TEMP/torch-fl-cpu-constraints.txt"
+  grep -v '^torch==' "$PIP_CONSTRAINT" > "$cpu_constraints"
+  printf '\ntorch==%s+cpu\n' "$CPU_TORCH_VERSION_DEFAULT" >> "$cpu_constraints"
+  export PIP_CONSTRAINT="$cpu_constraints"
+  export_ci_env PIP_CONSTRAINT
+
+fi
+
 # shellcheck source=/dev/null
 source "$HOOK"
+
+if [[ "${GITHUB_ACTIONS:-}" == true &&
+      "${TORCH_FL_JOB_IMAGE:-}" == harbor.baai.ac.cn/flagos-runtime/* ]]; then
+  export TORCH_FL_CPU_PYTHON="$VENV_PYTHON"
+  export_ci_env TORCH_FL_CPU_PYTHON TORCH_DEVICE_BACKEND_AUTOLOAD
+  printf '%s\n' "$(dirname "$VENV_PYTHON")" >> "${GITHUB_PATH:?}"
+  "$VENV_PYTHON" -I "$REPO_ROOT/.github/scripts/ci_cpu_torch.py" verify "$CPU_TORCH_VERSION_DEFAULT"
+fi
