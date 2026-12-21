@@ -584,7 +584,9 @@ def _patch_device_properties() -> None:
             # the type reported onward becomes `maca`/`cuda`. The non-CUDA
             # runtimes keep the flagos device here: there is no torch.cuda to
             # look up, and our own interface is registered for flagos.
-            device = torch.device("cuda", device.index or 0)
+            # Use the concrete device type. A public CUDA factory alias
+            # would direct this physical-device query back to flagos.
+            device = type(torch.device("cpu"))("cuda", device.index or 0)
         elif is_flagos and vendor in (
             "mthreads",
             "enflame",

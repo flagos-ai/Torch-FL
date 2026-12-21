@@ -610,9 +610,11 @@ def test_device_properties_avoid_torch_cuda_on_a_cpu_torch(as_cuda, monkeypatch)
 
 
 @pytest.mark.anyplatform
-@pytest.mark.parametrize("torch_cuda_kernels", [False, True])
+@pytest.mark.parametrize(
+    ("torch_cuda_kernels", "cuda_alias"), [(False, False), (True, False), (True, True)]
+)
 def test_device_properties_follow_the_torch_cuda_availability(
-    as_cuda, monkeypatch, torch_cuda_kernels
+    as_cuda, monkeypatch, torch_cuda_kernels, cuda_alias
 ):
     """A CUDA profile routes property lookup by the torch build it is running on.
 
@@ -662,7 +664,15 @@ def test_device_properties_follow_the_torch_cuda_availability(
 
     di._patch_device_properties()
 
-    record = DeviceProperties.create(torch.device("flagos", 0))
+    with monkeypatch.context() as alias:
+        if cuda_alias:
+            constructor = torch.device
+
+            def remap(kind, *args):
+                return constructor("flagos" if kind == "cuda" else kind, *args)
+
+            alias.setattr(torch, "device", remap)
+        record = DeviceProperties.create(torch.device("flagos", 0))
     if torch_cuda_kernels:
         # CUDA-enabled vendor builds receive the equivalent torch.cuda device,
         # whose index must match the flagos device.
@@ -726,6 +736,9 @@ def _capture_registrations(di, monkeypatch):
 
     import torch._dynamo.device_interface as dyn_di
 
+    # Dynamo populates the table lazily using the same registration function
+    # that this test replaces. Preserve its built-in entries first.
+    dyn_di.get_interface_for_device("cpu")
     monkeypatch.setattr(
         dyn_di,
         "register_interface_for_device",
