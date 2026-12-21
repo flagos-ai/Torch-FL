@@ -192,6 +192,11 @@ At runtime `FLAGOS_NVIDIA_NATIVE_RUNTIME=1` with CUDA aliases redirects CUDA
 autocast and generators to PrivateUse1. It also enables device-aware checkpoint
 staging and reuses the active CUDA driver for Triton compilation.
 
+The Native Host build imports the extension during packaging.
+When the cuDNN directory is not in the default linker search path, keep it
+discoverable before the build and at runtime. With `CUDNN_LIBRARY_DIR` set, run
+`export LD_LIBRARY_PATH="${CUDNN_LIBRARY_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"`.
+
 Use the pinned v1.0.3 source checkout.
 
 ```bash
