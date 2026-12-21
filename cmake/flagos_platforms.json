@@ -202,7 +202,7 @@
       ],
       "runtime_dir": "kunlunxin",
       "bundle_libdir": "lib",
-      "vendor_torch_libraries": true,
+      "vendor_torch_libraries": false,
       "wheel_local": "xre5.37.1",
       "pypi_lane": "",
       "use_macro": "USE_KUNLUNXIN",

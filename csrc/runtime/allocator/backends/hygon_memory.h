@@ -4,29 +4,11 @@
 
 #include "../device_memory_interface.h"
 
-#include <c10/core/CachingDeviceAllocator.h>
-#include <c10/core/StreamGuard.h>
-#include <c10/core/impl/VirtualGuardImpl.h>
-
-#include <optional>
-
 #include <cuda_runtime.h>
 
 namespace c10::flagos {
 
-c10::DeviceAllocator* GetHygonCachingAllocator();
-
-// DCU (Hygon, DTK) implementation of DeviceMemoryInterface.
-//
-// DTK ships a CUDA compatibility toolkit ($ROCM_PATH/cuda/cuda-12) whose
-// libcudart.so.12 is a thin shim over libgalaxyhip.so -- the very same runtime
-// libtorch_hip.so is built against. So the plain CUDA runtime calls below reach
-// the same driver state the vendor's HIP kernels use, and no hipify is needed
-// for raw memory ops.
-//
-// Delegate caching and memory statistics to the DTK allocator. The allocator
-// initializes in a separate translation unit because the CUDA compatibility
-// headers conflict with the HIP headers.
+// Torch-FL owns caching and stream tracking over the DTK runtime.
 class DcuDeviceMemory final : public DeviceMemoryInterface {
  public:
   Error_t device_malloc(void** ptr, size_t size) override {
@@ -123,70 +105,6 @@ class DcuDeviceMemory final : public DeviceMemoryInterface {
     return (err == cudaSuccess) ? Success : ErrorUnknown;
   }
 
-  // --- Caching delegation to torch's own (HIP) device allocator ---
-
-  bool provides_caching() const override { return true; }
-
-  void* caching_alloc(size_t nbytes, Stream_t stream) override {
-    const auto physical = physical_stream(stream);
-    c10::impl::VirtualGuardImpl implementation(c10::DeviceType::HIP);
-    std::optional<c10::StreamGuard> guard;
-    if (implementation.getStream(physical.device()) != physical) guard.emplace(physical);
-    return GetHygonCachingAllocator()->raw_allocate(nbytes);
-  }
-
-  void caching_free(void* ptr) override { GetHygonCachingAllocator()->raw_deallocate(ptr); }
-
-  void caching_empty_cache() override { GetHygonCachingAllocator()->emptyCache(); }
-
-  void caching_record_stream(void* ptr, Stream_t stream) override {
-    if (!ptr) return;
-    const auto physical = physical_stream(stream);
-    // Preserve the allocator's expected deleter identity while borrowing the
-    // pointer solely for dependency tracking. Ownership stays with the tensor.
-    auto* allocator = GetHygonCachingAllocator();
-    at::DataPtr borrowed(ptr, ptr, allocator->raw_deleter(), physical.device());
-    try {
-      allocator->recordStream(borrowed, physical);
-    } catch (...) {
-      borrowed.release_context();
-      throw;
-    }
-    borrowed.release_context();
-  }
-
-  bool caching_get_stats(int device, AllocatorStats* out) override {
-    auto st = GetHygonCachingAllocator()->getDeviceStats(static_cast<c10::DeviceIndex>(device));
-    constexpr auto kAgg =
-        static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
-    out->bytes_allocated =
-        static_cast<size_t>(st.allocated_bytes[kAgg].current);
-    out->bytes_reserved = static_cast<size_t>(st.reserved_bytes[kAgg].current);
-    out->peak_allocated = static_cast<size_t>(st.allocated_bytes[kAgg].peak);
-    out->peak_reserved = static_cast<size_t>(st.reserved_bytes[kAgg].peak);
-    out->num_alloc_calls = static_cast<size_t>(st.allocation[kAgg].allocated);
-    out->num_free_calls = static_cast<size_t>(st.allocation[kAgg].freed);
-    out->num_device_malloc = static_cast<size_t>(st.num_device_alloc);
-    out->num_device_free = static_cast<size_t>(st.num_device_free);
-    out->num_alloc_retries = static_cast<size_t>(st.num_alloc_retries);
-    return true;
-  }
-
-  void caching_reset_peak_stats(int device) override {
-    GetHygonCachingAllocator()->resetPeakStats(static_cast<c10::DeviceIndex>(device));
-  }
-
- private:
-  static c10::Stream physical_stream(Stream_t stream) {
-    int device = 0;
-    TORCH_CHECK(cudaGetDevice(&device) == cudaSuccess, "cannot read HCU allocation device");
-    if (!stream) stream = ::GetCurrentStreamForDevice(device);
-    // DTK's generic device allocator accepts HIP external-stream descriptors.
-    // Their IDs carry aligned raw handles. No TensorImpl or dispatch key changes.
-    return c10::Stream(c10::Stream::UNSAFE,
-        c10::Device(c10::DeviceType::HIP, static_cast<c10::DeviceIndex>(device)),
-        static_cast<c10::StreamId>(reinterpret_cast<uintptr_t>(stream)));
-  }
 };
 
 } // namespace c10::flagos

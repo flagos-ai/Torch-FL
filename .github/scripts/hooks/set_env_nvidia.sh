@@ -13,16 +13,13 @@
 # limitations under the License.
 
 
-# CUDA's pip calls target several interpreters (PIP_RETRY_PYTHON at each call).
-# Cache ordinary and CPU-torch downloads; the multi-GB vendor install opts out.
 export PIP_RETRY_TIMEOUT=600
 export PIP_RETRY_NO_CACHE=0
 CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
 CPU_TORCH_INDEX_URL="${TORCH_FL_CPU_TORCH_INDEX_URL:-$CPU_TORCH_INDEX_URL_DEFAULT}"
 # FlagTree provides Triton support. The pinned RC wheel pairs with
 # Triton 3.6 and is published as cp312 only, so the isolated test environment
-# below has to run on Python 3.12. The accelerator interpreter resolved further
-# down must be the same interpreter for the staged accelerator PyTorch assets.
+# below has to run on Python 3.12.
 FLAGTREE_INDEX_URL="${TORCH_FL_FLAGTREE_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 FLAGTREE_VERSION="${TORCH_FL_FLAGTREE_VERSION:-$FLAGTREE_VERSION_nvidia}"
 FLAGTREE_PYTHON_VERSION="${TORCH_FL_FLAGTREE_PYTHON_VERSION:-$FLAGTREE_PYTHON_VERSION_cuda}"
@@ -30,30 +27,6 @@ FLAGTREE_MIN_GLIBC="${TORCH_FL_FLAGTREE_MIN_GLIBC:-$FLAGTREE_MIN_GLIBC_DEFAULT}"
 FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
 FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 FLAGCX_VERSION="${TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_cuda}"
-
-# An image may supply a matching CUDA PyTorch and FlagGems C++ library.
-VENDOR_MODE="${TORCH_FL_CUDA_VENDOR_MODE:-auto}"
-
-find_image_vendor_python() {
-  local candidate="${TORCH_FL_VENDOR_PYTHON:-}"
-  if [[ -n "$candidate" && "$candidate" != */* ]]; then
-    candidate="$(command -v "$candidate" 2>/dev/null || true)"
-  fi
-  if [[ -z "$candidate" ]]; then
-    candidate="$(command -v python3 2>/dev/null || true)"
-  fi
-  if [[ -n "$candidate" && -x "$candidate" ]] \
-    && "$candidate" - "$CPU_TORCH_VERSION" <<'PY' >/dev/null 2>&1
-import sys
-import torch
-
-assert torch.__version__.split("+", 1)[0] == sys.argv[1]
-assert torch.version.cuda == "13.0"
-PY
-  then
-    printf '%s' "$candidate"
-  fi
-}
 
 python_matches_version() {
   "$1" - "$FLAGTREE_PYTHON_VERSION" <<'PY'
@@ -88,140 +61,9 @@ python_has_headers() {
     >/dev/null 2>&1
 }
 
-resolve_vendor_torch() {
-  if [[ ! -x "$VENDOR_PYTHON" ]]; then
-    echo "::error::The accelerator interpreter resolved to '$VENDOR_PYTHON', which is not an executable file"
-    exit 1
-  fi
-  VENDOR_INFO="$("$VENDOR_PYTHON" - <<'PY'
-import json
-from pathlib import Path
-import site
-import sys
+export FLAGOS_BUILD_FLAGGEMS_CPP=0
+export FLAGOS_SKIP_CUDA_ASSETS=1 FLAGOS_DISABLE_CUDA_ASSETS=1
 
-import torch
-
-print(json.dumps({
-    "version": torch.__version__,
-    "base_version": torch.__version__.split("+", 1)[0],
-    "cuda": torch.version.cuda,
-    "root": str(Path(torch.__file__).resolve().parent),
-    "site": site.getsitepackages()[0],
-    "python": sys.version.split()[0],
-}, sort_keys=True))
-PY
-)"
-
-  readarray -t VENDOR_FIELDS < <(
-    VENDOR_INFO="$VENDOR_INFO" "$VENDOR_PYTHON" - <<'PY'
-import json
-import os
-
-info = json.loads(os.environ["VENDOR_INFO"])
-for key in ("version", "base_version", "cuda", "root", "site", "python"):
-    print(info.get(key) or "")
-PY
-  )
-  VENDOR_TORCH_VERSION="${VENDOR_FIELDS[0]}"
-  VENDOR_TORCH_BASE_VERSION="${VENDOR_FIELDS[1]}"
-  VENDOR_CUDA_VERSION="${VENDOR_FIELDS[2]}"
-  VENDOR_TORCH_ROOT="${VENDOR_FIELDS[3]}"
-  VENDOR_SITE="${VENDOR_FIELDS[4]}"
-  VENDOR_PYTHON_VERSION="${VENDOR_FIELDS[5]}"
-  VENDOR_TORCH_LIB="$VENDOR_TORCH_ROOT/lib"
-
-  for nvidia_lib in "$VENDOR_SITE"/nvidia/*/lib; do
-    [[ -d "$nvidia_lib" ]] || continue
-    VENDOR_NVIDIA_LIBS="${VENDOR_NVIDIA_LIBS:+$VENDOR_NVIDIA_LIBS:}$nvidia_lib"
-  done
-
-  if [[ "$VENDOR_TORCH_BASE_VERSION" != "$CPU_TORCH_VERSION" ]]; then
-    echo "::error::Vendor torch is $VENDOR_TORCH_VERSION; expected $CPU_TORCH_VERSION"
-    exit 1
-  fi
-  if [[ "$VENDOR_CUDA_VERSION" != "13.0" ]]; then
-    echo "::error::Vendor torch CUDA runtime is $VENDOR_CUDA_VERSION; expected 13.0"
-    exit 1
-  fi
-
-  echo "Vendor Python: $VENDOR_PYTHON ($VENDOR_PYTHON_VERSION)"
-  echo "Vendor PyTorch: $VENDOR_TORCH_VERSION"
-  echo "Vendor torch root: $VENDOR_TORCH_ROOT"
-}
-
-VENDOR_PYTHON="$(find_image_vendor_python)"
-case "$VENDOR_MODE" in
-  image)
-    if [[ -z "$VENDOR_PYTHON" ]]; then
-      echo "::error::This image provides no accelerator PyTorch and TORCH_FL_CUDA_VENDOR_MODE=image"
-      exit 1
-    fi
-    ;;
-  bootstrap)
-    echo "::error::TORCH_FL_CUDA_VENDOR_MODE=bootstrap has been removed. Use auto or an image with the vendor libraries."
-    exit 1
-    ;;
-  auto) ;;
-  *)
-    echo "::error::TORCH_FL_CUDA_VENDOR_MODE must be auto or image (got '$VENDOR_MODE')"
-    exit 1
-    ;;
-esac
-if [[ -n "$VENDOR_PYTHON" ]]; then
-  VENDOR_SOURCE="image"
-else
-  # The vendor lane: no accelerator torch is installed, and none is read below.
-  VENDOR_SOURCE="none"
-fi
-echo "Accelerator PyTorch source: $VENDOR_SOURCE ($VENDOR_PYTHON)"
-# The optional image supplies FlagGems C++ and CUDA runtime libraries.
-VENDOR_TORCH_VERSION=""
-VENDOR_TORCH_BASE_VERSION=""
-VENDOR_CUDA_VERSION=""
-VENDOR_TORCH_ROOT=""
-VENDOR_SITE=""
-VENDOR_PYTHON_VERSION=""
-VENDOR_TORCH_LIB=""
-VENDOR_NVIDIA_LIBS=""
-if [[ "$VENDOR_SOURCE" != "none" ]]; then
-  resolve_vendor_torch
-fi
-
-# A matching prebuilt image may carry the FlagGems C++ operators. The only
-# published CUDA native wheel has a libtriton_jit.so built against a different
-# PyTorch C++ ABI and cannot be loaded with this job's torch 2.10.0, so the
-# bootstrapped path uses the Python FlagGems wheel without the C++ route.
-VENDOR_FLAGGEMS_DIR=""
-VENDOR_FLAGGEMS_LIB=""
-if [[ "$VENDOR_SOURCE" == "image" ]]; then
-  export FLAGOS_BUILD_FLAGGEMS_CPP=1
-  VENDOR_FLAGGEMS_DIR="$("$VENDOR_PYTHON" - <<'PY'
-import importlib.util
-from pathlib import Path
-
-spec = importlib.util.find_spec("flag_gems")
-if spec is None or not spec.submodule_search_locations:
-    print("")
-else:
-    root = Path(next(iter(spec.submodule_search_locations))).resolve()
-    candidate = root / "lib" / "cmake" / "FlagGems"
-    print(candidate if (candidate / "FlagGemsConfig.cmake").is_file() else "")
-PY
-)"
-  if [[ -z "$VENDOR_FLAGGEMS_DIR" ]]; then
-    echo "::error::FlagGems C++ package was not found in the vendor image"
-    exit 1
-  fi
-  VENDOR_FLAGGEMS_LIB="$(cd "$VENDOR_FLAGGEMS_DIR/../.." && pwd)"
-  if ! compgen -G "$VENDOR_FLAGGEMS_LIB/liboperators.so*" >/dev/null; then
-    echo "::error::FlagGems liboperators.so was not found under $VENDOR_FLAGGEMS_LIB"
-    exit 1
-  fi
-else
-  export FLAGOS_BUILD_FLAGGEMS_CPP=0
-fi
-
-# Sets TEST_PYTHON, after installing the interpreter through uv or the distribution.
 install_test_python() {
   if command -v uv >/dev/null 2>&1; then
     echo "Installing Python $FLAGTREE_PYTHON_VERSION with uv..."
@@ -269,7 +111,6 @@ if [[ ! -x "$VENV_PYTHON" ]]; then
 fi
 
 "$VENV_PYTHON" -m pip install --upgrade pip "setuptools>=64,<77" "setuptools-scm>=8,<10" "wheel==0.46.2" cmake build
-# Cache the small CPU wheel; the multi-GB vendor install stays out of this cache.
 install_cpu_torch
 
 # FlagTree ships its own Triton provider; nothing else in the environment may
@@ -358,7 +199,7 @@ export PYTHONPATH=""
 export FLAGOS_ACCELERATOR=cuda
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 export CUDA_PATH="${CUDA_PATH:-$CUDA_HOME}"
-export FLAGGEMS_DIR="$VENDOR_FLAGGEMS_DIR"
+export FLAGGEMS_DIR=""
 export FLAGCX_PATH="${FLAGCX_PATH:-/opt/FlagCX}"
 export FLAGTREE_VERSION
 export GEMS_VENDOR="${GEMS_VENDOR:-nvidia}"
@@ -378,12 +219,12 @@ export USE_FLAGTUNE=0
 CLEAN_CMAKE_PREFIX_PATH="$(strip_vendor_paths "${CMAKE_PREFIX_PATH:-}")"
 CLEAN_LIBRARY_PATH="$(strip_vendor_paths "${LIBRARY_PATH:-}")"
 CLEAN_LD_LIBRARY_PATH="$(strip_vendor_paths "${LD_LIBRARY_PATH:-}")"
-export CMAKE_PREFIX_PATH="$CPU_TORCH_ROOT/share/cmake${VENDOR_FLAGGEMS_DIR:+:$VENDOR_FLAGGEMS_DIR}${CLEAN_CMAKE_PREFIX_PATH:+:$CLEAN_CMAKE_PREFIX_PATH}"
+export CMAKE_PREFIX_PATH="$CPU_TORCH_ROOT/share/cmake${CLEAN_CMAKE_PREFIX_PATH:+:$CLEAN_CMAKE_PREFIX_PATH}"
 export CPATH="$CUDA_HOME/include${CPATH:+:$CPATH}"
 export LIBRARY_PATH="$CUDA_HOME/targets/x86_64-linux/lib/stubs:$CUDA_HOME/lib64${CLEAN_LIBRARY_PATH:+:$CLEAN_LIBRARY_PATH}"
 # Load the CPU wheel's core. Putting the accelerator torch's entire lib/ on
 # this path can load its libtorch_cpu first and duplicate dispatcher registrations.
-export LD_LIBRARY_PATH="${VENDOR_NVIDIA_LIBS:+$VENDOR_NVIDIA_LIBS:}$CPU_TORCH_ROOT/lib${VENDOR_FLAGGEMS_LIB:+:$VENDOR_FLAGGEMS_LIB}:$CUDA_HOME/lib64${CLEAN_LD_LIBRARY_PATH:+:$CLEAN_LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$CPU_TORCH_ROOT/lib:$CUDA_HOME/lib64${CLEAN_LD_LIBRARY_PATH:+:$CLEAN_LD_LIBRARY_PATH}"
 
 cd "$REPO_ROOT"
 # Verify that the source-free wheel installed the Triton provider it ships,
@@ -476,8 +317,8 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
   : "${FLAGOS_CUDA_ASSETS_DIR:=}"
   : "${FLAGOS_SKIP_CUDA_ASSETS:=}"
   : "${FLAGOS_DISABLE_CUDA_ASSETS:=}"
-  : "${FLAGOS_VENDOR_TORCH_LIB:=}"
-  : "${TORCH_FL_VENDOR_TORCH_VERSION:=}"
+  export FLAGOS_VENDOR_TORCH_LIB=""
+  export TORCH_FL_VENDOR_TORCH_VERSION=""
   export_ci_env PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR CUDA_HOME CUDA_PATH FLAGGEMS_DIR FLAGCX_PATH FLAGCX_TORCH_BACKEND FLAGTREE_VERSION GEMS_VENDOR FLAGOS_BUILD_FLAGGEMS_CPP USE_FLAGTUNE CMAKE_PREFIX_PATH CPATH LIBRARY_PATH LD_LIBRARY_PATH FLAGOS_BACKEND_CONFIG FLAGOS_CUDA_ASSETS_DIR FLAGOS_SKIP_CUDA_ASSETS FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_VENDOR_TORCH_LIB TORCH_FL_VENDOR_TORCH_VERSION
   if [[ -n "${TORCH_DEVICE_BACKEND_AUTOLOAD:-}" ]]; then
     printf 'TORCH_DEVICE_BACKEND_AUTOLOAD=%s\n' "$TORCH_DEVICE_BACKEND_AUTOLOAD" >> "$GITHUB_ENV"
