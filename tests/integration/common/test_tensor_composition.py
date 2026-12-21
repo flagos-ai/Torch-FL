@@ -28,6 +28,34 @@ def test_nonzero_resolves_grid_for_expanded_mask():
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("inplace", [False, True])
+def test_index_add_reads_logical_strides(inplace):
+    device = torch.device("flagos:0")
+    destination = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+    source = (torch.arange(16, dtype=torch.float32) + 1).reshape(4, 4)
+    index = torch.tensor([0, 97, 2, 97, 0, 97, 1, 97], dtype=torch.int64)
+    dest_view, source_view, index_view = destination.T, source.T, index[::2]
+    expected = dest_view.index_add(0, index_view, source_view, alpha=2)
+
+    actual_dest = destination.to(device).as_strided(dest_view.shape, dest_view.stride())
+    actual_source = source.to(device).as_strided(
+        source_view.shape, source_view.stride()
+    )
+    actual_index = index.to(device).as_strided(index_view.shape, index_view.stride())
+    if inplace:
+        result = actual_dest.index_add_(0, actual_index, actual_source, alpha=2)
+        assert result is actual_dest
+        assert result.stride() == dest_view.stride()
+    else:
+        result = actual_dest.index_add(0, actual_index, actual_source, alpha=2)
+        torch.testing.assert_close(actual_dest.cpu(), dest_view, rtol=0, atol=0)
+
+    assert result.device == device
+    assert result.dtype == dest_view.dtype
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize(
     "dtype", [torch.float32, torch.bfloat16, torch.int32, torch.int64]
 )
