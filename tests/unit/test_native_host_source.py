@@ -12,6 +12,7 @@ import subprocess
 import sys
 import types
 from contextlib import nullcontext
+from enum import Enum
 
 import pytest
 
@@ -21,30 +22,29 @@ build = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(build)
 
 
-@pytest.mark.parametrize("grid_kind", ["tuple", "callable"])
-@pytest.mark.parametrize("entry_method", ["prepare", "run"])
-def test_native_warmup_passes_serializable_grid_metadata(
-    monkeypatch, grid_kind, entry_method
-):
-    expected = (3, 1, 1)
-    launches = []
-    prepared = False
-    result = object()
-
-    def prepare(*_):
-        nonlocal prepared
-        prepared = True
-
-    def launch(*_):
-        if not prepared:
-            return b"compile"
-        launches.append(result)
-        return result
-
-    cache = types.SimpleNamespace(
-        missing_key=lambda *_: b"compile", prepare=prepare, run=launch
+@pytest.mark.parametrize("compact", [False, True])
+def test_generated_hosts_omit_debug_data_only_in_compact_ci(monkeypatch, compact):
+    monkeypatch.setitem(
+        sys.modules,
+        "Cython.Build",
+        types.SimpleNamespace(cythonize=lambda hosts, **_: hosts),
     )
-    launcher = types.SimpleNamespace(KernelCache=lambda *_: cache)
+    monkeypatch.setitem(
+        sys.modules,
+        "Cython.Compiler",
+        types.SimpleNamespace(Options=types.SimpleNamespace()),
+    )
+    monkeypatch.delenv("CYTHON_CACHE_DIR", raising=False)
+    monkeypatch.setenv("_TORCH_FL_CI_STRIP_CYTHON_DEBUG", "1" if compact else "0")
+    extension = types.SimpleNamespace(extra_compile_args=["-Wextra"])
+    (compiled,) = build.translate_python_hosts([extension], 1)
+    expected = ["-Wextra", "-g0"] if compact else ["-Wextra"]
+    assert compiled.extra_compile_args == expected
+
+
+@pytest.fixture
+def native_kernel_runtime(monkeypatch):
+    launcher = types.SimpleNamespace(KernelCache=lambda *_: None)
     core = types.SimpleNamespace(_get_device=lambda: 0, _get_device_count=lambda: 1)
     monkeypatch.setitem(
         sys.modules, "fg_aot", types.SimpleNamespace(_launcher=launcher)
@@ -63,6 +63,34 @@ def test_native_warmup_passes_serializable_grid_metadata(
     )
     runtime = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runtime)
+    return runtime
+
+
+@pytest.mark.parametrize("grid_kind", ["tuple", "callable"])
+@pytest.mark.parametrize("entry_method", ["prepare", "run"])
+def test_native_warmup_passes_serializable_grid_metadata(
+    native_kernel_runtime, grid_kind, entry_method
+):
+    runtime = native_kernel_runtime
+    expected = (3, 1, 1)
+    launches = []
+    prepared = False
+    result = object()
+
+    def prepare(*_):
+        nonlocal prepared
+        prepared = True
+
+    def launch(*_):
+        if not prepared:
+            return b"compile"
+        launches.append(result)
+        return result
+
+    cache = types.SimpleNamespace(
+        missing_key=lambda *_: b"compile", prepare=prepare, run=launch
+    )
+    runtime._launcher.KernelCache = lambda *_: cache
     calls = []
 
     def compile_only(**options):
@@ -91,6 +119,59 @@ def test_native_warmup_passes_serializable_grid_metadata(
         assert kernel.prepare_native(grid=grid)
         assert not launches
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("single", 64),
+        ("cached", 128),
+        ("cache_miss", None),
+        ("config_hook", None),
+        ("tuner_hook", None),
+        ("other_vendor", None),
+    ],
+)
+def test_nvidia_plain_autotuner_reuses_only_known_configs(
+    monkeypatch, native_kernel_runtime, scenario, expected
+):
+    runtime = native_kernel_runtime
+    vendor = "metax" if scenario == "other_vendor" else "nvidia"
+    runtime._launcher.backend_contract = lambda: {"vendor": vendor}
+    libentry = types.SimpleNamespace(
+        LibTuner=type("LibTuner", (), {}),
+        LibTunerRunMode=Enum("LibTunerRunMode", "NORMAL"),
+    )
+    monkeypatch.setitem(
+        sys.modules, "flag_gems.flagtune", types.SimpleNamespace(cost_model=None)
+    )
+    monkeypatch.setitem(
+        sys.modules, "flag_gems.runtime", types.SimpleNamespace(TuningMode=None)
+    )
+    monkeypatch.setitem(sys.modules, "flag_gems.utils.libentry", libentry)
+
+    tuner = sys.modules["triton.runtime"].Autotuner()
+    tuner.arg_names = ("input", "N", "BLOCK_SIZE")
+    tuner.keys = ["N"]
+    first = types.SimpleNamespace(tile=64, pre_hook=None)
+    second = types.SimpleNamespace(
+        tile=128, pre_hook=(lambda _: None) if scenario == "config_hook" else None
+    )
+    tuner.configs = [first] if scenario == "single" else [first, second]
+    tuner.cache = {
+        (113, "torch.float32"): first,
+        (113, "torch.bfloat16"): second,
+    }
+    tuner.user_defined_pre_hook = scenario == "tuner_hook"
+    width = 127 if scenario == "cache_miss" else 113
+    tensor = types.SimpleNamespace(dtype="torch.bfloat16")
+    entry = types.SimpleNamespace(
+        arg_names=tuner.arg_names, jit_function=types.SimpleNamespace(params=())
+    )
+    kernel = runtime.KernelEntry(entry, entry)
+
+    config = kernel.autotuner_config(tuner, (tensor,), {"N": width, "grid": (1,)})
+    assert getattr(config, "tile", None) == expected
 
 
 @pytest.mark.parametrize("accelerator", ["metax", "cuda", "ascend"])
@@ -326,6 +407,48 @@ wrapped = decorate(target)
     )
     assert closure(5) == 22
     assert closure(8) == 31
+
+
+def test_device_query_closure_identity_survives_a_change_of_provider(source_module):
+    compat = SOURCE.parents[1] / "accelerator/nvidia/_cuda_compat.py"
+    text = compat.read_text()
+    adapter = next(
+        node
+        for node in ast.parse(text).body
+        if isinstance(node, ast.FunctionDef) and node.name == "_accept_plugin_device"
+    )
+    original = source_module(
+        ast.get_source_segment(text, adapter)
+        + """
+
+import functools
+
+def _plugin_device_index(device):
+    return 2 if device == "flagos" else None
+
+def build_query(device):
+    return ("build", device)
+
+def runtime_query(device):
+    return ("runtime", device)
+
+get_device_properties = _accept_plugin_device(build_query)
+"""
+    )
+    before = original.get_device_properties
+    source = build.closure_source(before, original.__name__, "get_device_properties")
+    after = original._accept_plugin_device(original.runtime_query)
+    original.get_device_properties = after
+
+    assert before.__wrapped__ is original.build_query
+    assert after.__wrapped__ is original.runtime_query
+    assert build.function_identity(before) == build.function_identity(after)
+    generated = {}
+    exec(source, generated)
+    generated["_bind"](lambda value: value)
+    closure = generated["make"]({"fn": after.__wrapped__})
+    assert closure("flagos") == ("runtime", 2)
+    assert closure(3) == ("runtime", 3)
 
 
 def test_source_generation_keeps_provider_behind_a_compatibility_wrapper(source_module):

@@ -313,7 +313,7 @@ PY
 # Install only the binary release, never a source distribution or Git checkout.
 install_flag_gems() {
   if [[ -n "${TORCH_FL_CPU_TORCH_WHEELHOUSE:-}" ]]; then
-    install_ci_release flag-gems "$FLAGGEMS_VERSION" FLAGGEMS || return 1
+    install_ci_release FLAGGEMS || return 1
   elif flag_gems_installed; then
     echo "Using preinstalled FlagGems $FLAGGEMS_VERSION"
     return 0
@@ -496,29 +496,35 @@ faster_cpu_torch_index() {
 # Verify original release bytes before any offline install, including when a
 # same-version package is already present in a prebuilt environment.
 verify_ci_wheelhouse() {
-  local checksum_var="" verifier=""
+  local wheel_var="" checksum_var="" verifier=""
+  wheel_var="CPU_TORCH_WHEEL_${FLAGOS_ACCELERATOR:?accelerator is required}"
   checksum_var="CPU_TORCH_WHEEL_SHA256_${FLAGOS_ACCELERATOR:?accelerator is required}"
   verifier="$(dirname "${BASH_SOURCE[0]}")/../prepare_cpu_torch.py"
   "${PIP_RETRY_PYTHON:-${VENV_PYTHON:-python}}" "$verifier" verify \
     --directory "$TORCH_FL_CPU_TORCH_WHEELHOUSE" \
     --version "$CPU_TORCH_VERSION" --index-url "$CPU_TORCH_INDEX_URL" \
-    --sha256 "${!checksum_var:?CPU Torch artifact checksum is required}" "$@"
+    --sha256 "${!checksum_var:?CPU Torch artifact checksum is required}" \
+    --pinned-wheel "${!wheel_var:?CPU Torch artifact filename is required}" "${!checksum_var}" \
+    "$@"
 }
 
 install_ci_release() {
   local wheel_var="" checksum_var=""
-  wheel_var="${3}_WHEEL_${FLAGOS_ACCELERATOR:?}"
-  checksum_var="${3}_WHEEL_SHA256_${FLAGOS_ACCELERATOR}"
+  wheel_var="${1}_WHEEL_${FLAGOS_ACCELERATOR:?}"
+  checksum_var="${1}_WHEEL_SHA256_${FLAGOS_ACCELERATOR}"
   verify_ci_wheelhouse --pinned-wheel "${!wheel_var:?}" "${!checksum_var:?}" || return 1
   pip_retry --no-index --find-links "$TORCH_FL_CPU_TORCH_WHEELHOUSE" \
-    --force-reinstall --no-deps --only-binary=:all: "${1}===${2}"
+    --force-reinstall --no-deps --only-binary=:all: \
+    "$TORCH_FL_CPU_TORCH_WHEELHOUSE/${!wheel_var}"
 }
 
 install_cpu_torch() {
+  local wheel_var=""
   if [[ -n "${TORCH_FL_CPU_TORCH_WHEELHOUSE:-}" ]]; then
+    wheel_var="CPU_TORCH_WHEEL_${FLAGOS_ACCELERATOR:?accelerator is required}"
     verify_ci_wheelhouse || return 1
-    pip_retry --no-index --find-links "$TORCH_FL_CPU_TORCH_WHEELHOUSE" \
-      "$@" "torch==${CPU_TORCH_VERSION}"
+    pip_retry --no-index --find-links "$TORCH_FL_CPU_TORCH_WHEELHOUSE" --force-reinstall \
+      "$@" "$TORCH_FL_CPU_TORCH_WHEELHOUSE/${!wheel_var}"
     return $?
   fi
   local mirror="${TORCH_FL_CPU_TORCH_MIRROR_INDEX_URL-${CPU_TORCH_MIRROR_INDEX_URL_DEFAULT:-}}"
@@ -588,7 +594,7 @@ install_with_pypi_fallback() {
 # Install the published FlagTree wheel for this platform (its Triton build).
 install_flagtree() {
   if [[ -n "${TORCH_FL_CPU_TORCH_WHEELHOUSE:-}" ]]; then
-    install_ci_release flagtree "$FLAGTREE_VERSION" FLAGTREE
+    install_ci_release FLAGTREE
     return $?
   fi
   # resource.flagos.net is not on every vendor pod's proxy allowlist, and the
@@ -620,7 +626,7 @@ install_flagtree() {
 # Install the published FlagCX wheel and point torch at the flagos backend.
 install_flagcx() {
   if [[ -n "${TORCH_FL_CPU_TORCH_WHEELHOUSE:-}" ]]; then
-    install_ci_release flagcx "$FLAGCX_VERSION" FLAGCX || return 1
+    install_ci_release FLAGCX || return 1
   else
     pip_retry --no-deps --only-binary=:all: --index-url "$FLAGGEMS_INDEX_URL" \
       "flagcx===${FLAGCX_VERSION}" || return 1

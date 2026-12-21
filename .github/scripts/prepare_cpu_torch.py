@@ -8,8 +8,21 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
+import tempfile
+import time
+
+
+TRANSIENT_DOWNLOAD_ERROR = re.compile(
+    r"\b(?:ConnectTimeoutError|ReadTimeoutError|ConnectionResetError|"
+    r"RemoteDisconnected|IncompleteRead)\b|"
+    r"Temporary failure in name resolution|"
+    r"\b(?:502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b|"
+    r"\btoo many (?:502|503|504) error responses\b",
+    re.IGNORECASE,
+)
 
 
 def digest(path):
@@ -56,6 +69,28 @@ def verify(directory, version, expected_sha=None, index_url=None, pinned_wheels=
     return record
 
 
+def download_wheel(command, requirement):
+    # Pip may report a missing version after exhausting its connection retries.
+    # Keep the transport diagnostics separately while streaming the CI log.
+    with tempfile.TemporaryDirectory(prefix="torch-fl-wheel-download-") as scratch:
+        log = Path(scratch) / "pip.log"
+        argv = [*command, "--log", str(log), requirement]
+        try:
+            subprocess.run(argv, check=True)
+        except subprocess.CalledProcessError:
+            if not log.is_file() or not TRANSIENT_DOWNLOAD_ERROR.search(
+                log.read_text(errors="replace")
+            ):
+                raise
+            print(
+                f"::warning::Transient network error downloading {requirement}. "
+                "Retrying the same pinned requirement once.",
+                flush=True,
+            )
+            time.sleep(5)
+            subprocess.run(argv, check=True)
+
+
 def download(
     directory,
     version,
@@ -89,20 +124,11 @@ def download(
         "--dest",
         str(directory),
     ]
-    subprocess.run(
-        [*command, "--index-url", index_url, "torch==" + version],
-        check=True,
-    )
+    download_wheel([*command, "--index-url", index_url], "torch==" + version)
     for distribution, release, index, _wheel, _checksum in release_wheels:
-        subprocess.run(
-            [
-                *command,
-                "--no-deps",
-                "--index-url",
-                index,
-                distribution + "===" + release,
-            ],
-            check=True,
+        download_wheel(
+            [*command, "--no-deps", "--index-url", index],
+            distribution + "===" + release,
         )
     record = {
         "schema_version": 1,

@@ -19,7 +19,7 @@ export PIP_RETRY_TIMEOUT=600
 export PIP_RETRY_NO_CACHE=0
 CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
 CPU_TORCH_INDEX_URL="${TORCH_FL_CPU_TORCH_INDEX_URL:-$CPU_TORCH_INDEX_URL_DEFAULT}"
-# FlagTree provides Triton support. The source-free 0.7.0 RC wheel pairs with
+# FlagTree provides Triton support. The pinned RC wheel pairs with
 # Triton 3.6 and is published as cp312 only, so the isolated test environment
 # below has to run on Python 3.12. The accelerator interpreter resolved further
 # down must be the same interpreter for the staged accelerator PyTorch assets.
@@ -28,7 +28,7 @@ FLAGTREE_VERSION="${TORCH_FL_FLAGTREE_VERSION:-$FLAGTREE_VERSION_nvidia}"
 FLAGTREE_PYTHON_VERSION="${TORCH_FL_FLAGTREE_PYTHON_VERSION:-$FLAGTREE_PYTHON_VERSION_cuda}"
 FLAGTREE_MIN_GLIBC="${TORCH_FL_FLAGTREE_MIN_GLIBC:-$FLAGTREE_MIN_GLIBC_DEFAULT}"
 FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
-FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-nvidia/simple}"
+FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 FLAGCX_VERSION="${TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_cuda}"
 
 # An image may supply a matching CUDA PyTorch and FlagGems C++ library.
@@ -414,22 +414,21 @@ print(f"Triton module: {triton_root}")
 print(f"Triton version: {triton.__version__}")
 PY
 
-if [[ "$CI_STAGE" == "build" || "$CI_STAGE" == "integration" ]]; then
-  # Prebuild so package_data sees libtorch_fl.so before the common workflow
-  # invokes python -m build.
-  build_flagos_inplace
+if [[ "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" != 1 ]]; then
+  if [[ "$CI_STAGE" == "build" || "$CI_STAGE" == "integration" ]]; then
+    # Prebuild so package_data sees libtorch_fl.so before python -m build.
+    build_flagos_inplace
+  fi
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    echo "::error::nvidia-smi is unavailable"
+    exit 1
+  fi
+  nvidia-smi
 fi
 
-if ! command -v nvidia-smi >/dev/null 2>&1; then
-  echo "::error::nvidia-smi is unavailable"
-  exit 1
-fi
-nvidia-smi
-
-python - <<'PY'
+python - "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" <<'PY'
 import importlib.machinery
 import importlib.util
-import os
 import sys
 from pathlib import Path
 
@@ -441,24 +440,22 @@ assert torch.__version__.split("+", 1)[0] == "2.10.0", torch.__version__
 assert torch.version.cuda is None, torch.version.cuda
 assert "/opt/conda/" not in str(torch_path), torch_path
 
-# Each lane's premise is the build it just made, so assert it from the
-# record the build wrote rather than from an environment variable this script
-# could itself have set. torch_fl/_env.py is loaded by path for the same reason
-# setup.py does: importing the package would run torch_fl/__init__.py, which
-# claims the flagos device before the tests are ready for it.
-_record = Path("torch_fl/_build_config.py")
-assert _record.is_file(), _record
-_loader = importlib.machinery.SourceFileLoader("_flagos_build_config", str(_record))
-_spec = importlib.util.spec_from_loader(_loader.name, _loader)
-_config = importlib.util.module_from_spec(_spec)
-_loader.exec_module(_config)
-assert "boxing" not in tuple(_config.KERNELS), _config.KERNELS
-assert "flaggems" in tuple(_config.KERNELS), _config.KERNELS
-
 print(f"Isolated Python: {sys.executable}")
 print(f"CPU PyTorch: {torch.__version__}")
 print(f"CPU torch path: {torch_path}")
-print(f"Kernel sets: {tuple(_config.KERNELS)}")
+
+# The default Native Host wheel is verified after it is installed. For
+# the in-place build, inspect its record without importing torch_fl.
+if sys.argv[1] != "1":
+    record = Path("torch_fl/_build_config.py")
+    assert record.is_file(), record
+    loader = importlib.machinery.SourceFileLoader("_flagos_build_config", str(record))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    config = importlib.util.module_from_spec(spec)
+    loader.exec_module(config)
+    assert "boxing" not in config.KERNELS, config.KERNELS
+    assert "flaggems" in config.KERNELS, config.KERNELS
+    print(f"Kernel sets: {tuple(config.KERNELS)}")
 PY
 
 if [[ -n "${GITHUB_PATH:-}" ]]; then

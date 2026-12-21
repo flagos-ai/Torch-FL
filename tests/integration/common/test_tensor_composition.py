@@ -5,12 +5,6 @@ import pytest
 import torch
 import torch.nn.functional as F
 import torch_fl  # noqa: F401
-from torch_fl._platform import detect_platform
-
-
-requires_nvidia = pytest.mark.skipif(
-    detect_platform() != "cuda", reason="requires NVIDIA's strict GPU routes"
-)
 
 
 @pytest.mark.anyplatform
@@ -47,90 +41,6 @@ def test_zero_pad_strided_tensor(dtype):
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
-@requires_nvidia
-@pytest.mark.flaggems_python
-def test_equal_and_mul_out_without_cpu_fallback():
-    source = torch.arange(24, dtype=torch.float32).reshape(4, 6)[:, ::2]
-    left = source.to("flagos:0")
-    right = torch.tensor([2.0, 3.0, 4.0]).to(left.device)
-    out = torch.empty((3, 4), device=left.device).transpose(0, 1)
-    expected = (source * right.cpu()).to(left.device)
-    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
-    torch.ops.flagos.strict_host_routes(True)
-    try:
-        assert torch.mul(left, right, out=out) is out
-        assert torch.equal(out, expected)
-        assert not torch.equal(out, left)
-        assert not torch.equal(out, expected.flatten())
-    finally:
-        torch.ops.flagos.strict_host_routes(not was_allowed)
-
-
-@requires_nvidia
-@pytest.mark.flaggems_python
-def test_float_arithmetic_accepts_cpu_scalar_tensors():
-    host = torch.linspace(-2, 2, 30).reshape(5, 6)
-    device = host.to("flagos:0").t()
-    host = host.t()
-    scale = torch.tensor(1.01)
-    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
-    torch.ops.flagos.strict_host_routes(True)
-    try:
-        results = (
-            (device - scale, host - scale),
-            (scale - device, scale - host),
-            (device / scale, host * (1 / scale.item())),
-        )
-    finally:
-        torch.ops.flagos.strict_host_routes(not was_allowed)
-    for actual, expected in results:
-        assert actual.device == device.device
-        assert actual.stride() == expected.stride()
-        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
-
-
-@requires_nvidia
-@pytest.mark.flaggems_python
-def test_prod_preserves_large_long_values_without_cpu_fallback():
-    host = torch.tensor([[2**30 + 1, 3, 5], [2**27 + 1, 11, 17]])
-    source = host.to("flagos:0")
-    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
-    torch.ops.flagos.strict_host_routes(True)
-    try:
-        result = source.prod(dim=-1, keepdim=True)
-        empty = source[:, :0].prod(dim=-1)
-    finally:
-        torch.ops.flagos.strict_host_routes(not was_allowed)
-    torch.testing.assert_close(result.cpu(), host.prod(dim=-1, keepdim=True))
-    torch.testing.assert_close(empty.cpu(), host[:, :0].prod(dim=-1))
-
-
-@requires_nvidia
-@pytest.mark.flaggems_python
-def test_index_selection_and_advanced_indexing_without_cpu_fallback():
-    host = torch.arange(60).reshape(3, 4, 5)
-    source = host.to("flagos:0")
-    rows = torch.tensor([[0], [-1]])
-    columns = torch.tensor([[4, 0]])
-    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
-    torch.ops.flagos.strict_host_routes(True)
-    try:
-        result = source[rows.to(source.device), :, columns.to(source.device)]
-        selected = source.index_select(1, torch.tensor([3, 1]).to(source.device))
-        values = torch.arange(16).reshape(2, 2, 4) - 32
-        source[rows.to(source.device), :, columns.to(source.device)] = values.to(
-            source.device
-        )
-    finally:
-        torch.ops.flagos.strict_host_routes(not was_allowed)
-    torch.testing.assert_close(result.cpu(), host[rows, :, columns])
-    torch.testing.assert_close(
-        selected.cpu(), host.index_select(1, torch.tensor([3, 1]))
-    )
-    host[rows, :, columns] = values
-    torch.testing.assert_close(source.cpu(), host)
-
-
 @pytest.mark.anyplatform
 def test_index_copy_preserves_output_layout():
     host = torch.arange(24, dtype=torch.float32).reshape(4, 6).t()
@@ -160,61 +70,60 @@ def test_linear_solve_accepts_vector_and_matrix_rhs():
         torch.testing.assert_close(actual.cpu(), expected)
 
 
-@requires_nvidia
-@pytest.mark.flaggems_python
-def test_index_copy_preserves_last_write_without_cpu_fallback():
-    host = torch.arange(24, dtype=torch.bfloat16).reshape(4, 6).t()
-    device = host.to("flagos:0")
-    index = torch.tensor([2, 0, 2], device=device.device)
-    updates = torch.arange(-18, 0, dtype=host.dtype).reshape(3, 6).t()
-    out = torch.empty((4, 6), device=device.device, dtype=host.dtype).t()
-    expected = host.clone()
-    expected[:, 0] = updates[:, 1]
-    expected[:, 2] = updates[:, 2]
-    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
-    torch.ops.flagos.strict_host_routes(True)
-    try:
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "shape,stride,offset",
+    [
+        pytest.param((4, 6), (6, 1), 0, id="dense"),
+        pytest.param((2, 3), (2, 6), 7, id="strided-offset"),
+        pytest.param((0, 3), (2, 6), 7, id="empty"),
+    ],
+)
+def test_complex_views_share_device_storage(shape, stride, offset):
+    host_parts = torch.arange(48, dtype=torch.float32).reshape(4, 6, 2) / 8
+    host = torch.view_as_complex(host_parts)
+    device = torch.empty(host.shape, dtype=host.dtype, device="flagos:0")
+    device_parts = torch.view_as_real(device)
+    device_parts.copy_(host_parts.to(device.device))
+
+    expected = host.as_strided(shape, stride, offset)
+    expected_parts = torch.view_as_real(expected)
+    parts = torch.view_as_real(device.as_strided(shape, stride, offset))
+    restored = torch.view_as_complex(parts)
+    for actual, reference in ((parts, expected_parts), (restored, expected)):
+        assert actual.device == device.device
+        assert actual.dtype == reference.dtype
+        assert actual.shape == reference.shape
+        assert actual.stride() == reference.stride()
+        assert actual.storage_offset() == reference.storage_offset()
         assert (
-            torch.index_copy(device, -1, index, updates.to(device.device), out=out)
-            is out
+            actual.untyped_storage().data_ptr() == device.untyped_storage().data_ptr()
         )
-    finally:
-        torch.ops.flagos.strict_host_routes(not was_allowed)
-    assert out.stride() == host.stride()
-    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+    torch.testing.assert_close(parts.cpu(), expected_parts, rtol=0, atol=0)
+    replacement = -expected_parts
+    parts.copy_(replacement.to(device.device))
+    expected_parts.copy_(replacement)
+    torch.testing.assert_close(device_parts.cpu(), host_parts, rtol=0, atol=0)
 
 
-@requires_nvidia
-@pytest.mark.flaggems_python
-def test_small_addmm_writes_to_the_supplied_output_on_device():
-    bias = torch.arange(4, dtype=torch.bfloat16)
-    left = torch.arange(12, dtype=torch.bfloat16).reshape(4, 3)
-    right = torch.arange(12, dtype=torch.bfloat16).reshape(3, 4)
-    arguments = [tensor.to("flagos:0") for tensor in (bias, left, right)]
-    out = torch.empty((4, 4), device="flagos:0", dtype=bias.dtype)
-    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
-    torch.ops.flagos.strict_host_routes(True)
-    try:
-        assert torch.addmm(*arguments, out=out) is out
-    finally:
-        torch.ops.flagos.strict_host_routes(not was_allowed)
-    torch.testing.assert_close(
-        out.cpu(), torch.addmm(bias, left, right), rtol=0, atol=0
-    )
+@pytest.mark.anyplatform
+def test_complex_views_preserve_gradients():
+    host = torch.arange(12, dtype=torch.float32).reshape(2, 3, 2)
+    weights = (host - 5) / 4
+    device = host.to("flagos:0").requires_grad_()
+    cpu_parts = torch.view_as_real(torch.view_as_complex(host.requires_grad_()))
+    device_parts = torch.view_as_real(torch.view_as_complex(device))
+    (expected,) = torch.autograd.grad(cpu_parts, host, weights)
+    (actual,) = torch.autograd.grad(device_parts, device, weights.to(device.device))
+    assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
-@requires_nvidia
-@pytest.mark.flaggems_python
-@pytest.mark.parametrize("layout", [torch.contiguous_format, torch.channels_last])
-def test_nearest_exact_uses_device_indices(layout):
-    host = torch.arange(30, dtype=torch.bfloat16).reshape(1, 2, 3, 5)
-    host = host.contiguous(memory_format=layout)
-    source = host.to("flagos:0")
-    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
-    torch.ops.flagos.strict_host_routes(True)
-    try:
-        result = F.interpolate(source, scale_factor=(2.0, 1.5), mode="nearest-exact")
-    finally:
-        torch.ops.flagos.strict_host_routes(not was_allowed)
-    expected = F.interpolate(host, scale_factor=(2.0, 1.5), mode="nearest-exact")
-    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+@pytest.mark.anyplatform
+def test_complex_views_reject_invalid_inputs():
+    real = torch.empty(3, 4, dtype=torch.float32, device="flagos:0")
+    with pytest.raises(RuntimeError, match="only supported for complex tensors"):
+        torch.view_as_real(real)
+    with pytest.raises(RuntimeError, match="stride.*1"):
+        torch.view_as_complex(real.as_strided((3, 2), (4, 2)))

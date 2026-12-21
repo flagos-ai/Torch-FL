@@ -17,6 +17,8 @@
 
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
 #include "generated/register_native_vendor_nvidia.inc"
+#include "native_host/backends/nvidia/indexing.h"
+#include "native_host/backends/nvidia/reduction.h"
 #endif
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(USE_DCU)
 #include "generated/register_native_vendor_hygon.inc"
@@ -29,7 +31,6 @@
 #include <ATen/core/grad_mode.h>
 #include <ATen/ops/matmul_native.h>
 #include <ATen/ops/_conj_native.h>
-#include <ATen/ops/view_as_real_native.h>
 #include <ATen/Functions.h>
 #include <ATen/ops/add_native.h>
 #include <ATen/ops/div_native.h>
@@ -41,13 +42,28 @@
 #include "index_bounds.h"
 #include "backends/soft_lowp/format.h"
 #include "backends/soft_lowp/ops.h"
-#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(FLAGOS_ACCEL_CUDA) || \
+    (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)))
+#include <ATen/Context.h>
 #include <ATen/MemoryOverlap.h>
-#include <ATen/NamedTensorUtils.h>
 #include <ATen/native/IndexingUtils.h>
 #include <ATen/native/Resize.h>
-#include <ATen/native/UpSample.h>
 #include "backends/flagos/python_op_caller.h"
+#include "device_equal.h"
+#if defined(FLAGOS_ACCEL_CUDA)
+#include <ATen/native/UpSample.h>
+#if defined(FLAGOS_NATIVE_HOSTS)
+#include <ATen/TensorIterator.h>
+#include <ATen/ops/view_as_real_native.h>
+#endif
+#else
+#include <ATen/Dispatch.h>
+#include <ATen/TensorIterator.h>
+#include <ATen/native/DistributionTemplates.h>
+#include <ATen/native/ScatterGatherChecks.h>
+#include <ATen/ops/view_as_complex_native.h>
+#include <ATen/ops/view_as_real_native.h>
+#endif
 #endif
 // TsingMicro's RNG kernels are claimed directly below rather than through a
 // generated list, so their declarations have to be visible here.
@@ -64,6 +80,25 @@
 #include <cmath>
 #include <cstdlib>
 #include <string>
+
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+namespace at::native::flagos {
+REGISTER_IMPL_TO_DISPATCHER(GatherFn, gather_dispatcher, Backend::kNvidia,
+                            ::flagos::nvidia::Gather)
+REGISTER_IMPL_TO_DISPATCHER(MaxDimFn, max_dim_dispatcher, Backend::kNvidia,
+                            ::flagos::nvidia::MaxDim)
+REGISTER_IMPL_TO_DISPATCHER(MinDimFn, min_dim_dispatcher, Backend::kNvidia,
+                            ::flagos::nvidia::MinDim)
+REGISTER_IMPL_TO_DISPATCHER(ArgminFn, argmin_dispatcher, Backend::kNvidia,
+                            ::flagos::nvidia::ArgMin)
+REGISTER_IMPL_TO_DISPATCHER(ViewAsComplexFn, view_as_complex_dispatcher,
+                            Backend::kNvidia, view_as_complex)
+REGISTER_IMPL_TO_DISPATCHER(ScatterSrcFn, scatter_src_dispatcher, Backend::kNvidia,
+                            ::flagos::nvidia::Scatter)
+REGISTER_IMPL_TO_DISPATCHER(ScatterInplaceSrcFn, scatter_inplace_src_dispatcher,
+                            Backend::kNvidia, ::flagos::nvidia::ScatterInplace)
+}  // namespace at::native::flagos
+#endif
 
 // True when a convolution cannot be served by either a native kernel or a
 // FlagGems route, so it has to take the CPU crossing from
@@ -95,6 +130,7 @@
 // at dlopen, so an unguarded reference here builds a CUDA wheel that dies on
 // `import torch_fl` with "undefined symbol: ...MatmulKernelAscend...".
 #if defined(USE_ASCEND)
+#include "backends/ascend/generated/ascend_register.inc"
 namespace at::native::flagos {
   at::Tensor MatmulKernelAscend(const at::Tensor& self, const at::Tensor& other);
   std::tuple<at::Tensor, at::Tensor> MatmulBackwardKernelAscend(
@@ -274,6 +310,31 @@ at::Tensor WrapperToCopy(
 }
 
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_NATIVE_HOSTS)
+at::Tensor& DeviceConjPhysicalOut(const at::Tensor& self, at::Tensor& out) {
+  at::TensorIterator::unary_op(out, self);
+  if (!self.is_complex()) return out.copy_(self);
+
+  // Read the physical storage through an alias with both math bits cleared.
+  const bool conjugate = !self.is_conj();
+  const bool negative = self.is_neg();
+  auto source = self.is_conj() ? self.conj() : self;
+  if (negative) source = source._neg_view();
+
+  auto result = source.clone();
+  auto components = at::native::view_as_real(result);
+  if (negative) {
+    auto real = components.select(-1, 0);
+    real.copy_(at::neg(real));
+  }
+  if (conjugate != negative) {
+    auto imaginary = components.select(-1, 1);
+    imaginary.copy_(at::neg(imaginary));
+  }
+  return out.copy_(result);
+}
+#endif
+
 at::Tensor& DeviceAdvancedIndexPut(
     at::Tensor& self, const c10::List<std::optional<at::Tensor>>& indices,
     const at::Tensor& values, bool accumulate);
@@ -336,7 +397,255 @@ void WrapperRecordStream(at::Tensor& self, at::Stream s) {
   alloc->record_stream(self.storage().data_ptr(), stream);
 }
 
-#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(FLAGOS_ACCEL_CUDA) || \
+    (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)))
+#if defined(FLAGOS_ACCEL_DCU)
+at::Tensor ComplexComponents(const at::Tensor& self) {
+  return at::native::view_as_real(self.resolve_conj().resolve_neg());
+}
+
+at::Tensor& HygonConjPhysicalOut(const at::Tensor& self, at::Tensor& out) {
+  // Apply ATen's unary output checks and resize before writing to out.
+  at::TensorIterator::unary_op(out, self);
+  if (!self.is_complex()) return out.copy_(self);
+
+  const bool negative = self.is_neg();
+  const bool conjugate = !self.is_conj();
+  auto source = self.is_conj() ? self.conj() : self;
+  if (negative) source = source._neg_view();
+  auto result = source.clone();
+  at::native::flagos::ApplyHygonComplexMathBits(result, conjugate, negative);
+  return out.copy_(result);
+}
+
+at::Tensor& HygonScatterAddOut(
+    const at::Tensor& self, int64_t dim, const at::Tensor& index,
+    const at::Tensor& source, at::Tensor& out) {
+  TORCH_CHECK(index.device() == self.device() && source.device() == self.device() &&
+                  out.device() == self.device(),
+              "scatter_add(): tensors must share the input device");
+  TORCH_CHECK(out.scalar_type() == self.scalar_type(),
+              "scatter_add(): output dtype must match the input");
+  dim = at::maybe_wrap_dim(dim, self.dim());
+  at::native::scatter_gather_dtype_check("scatter", self, index, source);
+  at::native::scatter_shape_check(self, dim, index, source);
+  at::assert_no_internal_overlap(out);
+  at::assert_no_overlap(out, index);
+  at::assert_no_overlap(out, source);
+  at::assert_no_partial_overlap(out, self);
+  if (index.numel() == 0) {
+    at::native::resize_output(out, self.sizes());
+    return out.copy_(self);
+  }
+
+  auto input = self.dim() == 0 ? self.unsqueeze(0) : self;
+  auto updates = source.dim() == 0 ? source.unsqueeze(0) : source;
+  auto positions = index.dim() == 0 ? index.unsqueeze(0) : index;
+  positions = positions.to(at::kLong).contiguous();
+  const auto [minimum, maximum] = at::aminmax(positions);
+  const auto lower = minimum.item<int64_t>();
+  const auto upper = maximum.item<int64_t>();
+  const auto extent = input.size(dim);
+  TORCH_CHECK(lower >= 0 && upper < extent,
+              at::native::flagos::IndexBoundsMessage(
+                  lower < 0 ? lower : upper, dim, extent));
+  if (self.is_floating_point() || self.is_complex()) {
+    at::globalContext().alertNotDeterministic("scatter_add_hygon");
+  }
+
+  if (self.is_complex()) {
+    input = ComplexComponents(input);
+    updates = ComplexComponents(updates);
+    auto shape = positions.sizes().vec();
+    shape.push_back(2);
+    positions = positions.unsqueeze(-1).expand(shape).contiguous();
+  }
+  auto dtype = input.scalar_type();
+  // The Hygon compiler rejects the packed BF16 atomic used by the small
+  // scatter kernel. Accumulate reduced floats in FP32 before casting back.
+  if (at::isReducedFloatingType(dtype)) dtype = at::kFloat;
+  if (dtype == at::kBool || dtype == at::kByte ||
+      dtype == at::kChar || dtype == at::kShort) {
+    dtype = at::kInt;
+  }
+  auto result = at::native::flagos::CallPythonOp_Generic(
+      "flag_gems.scatter_add",
+      {input.to(dtype).contiguous(), dim, positions, updates.to(dtype).contiguous()});
+  TORCH_CHECK(result.device() == self.device(),
+              "scatter_add(): FlagGems changed the output device");
+  if (self.is_complex()) result = at::native::view_as_complex(result);
+  at::native::resize_output(out, self.sizes());
+  return out.copy_(result.reshape(self.sizes()));
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> HygonBatchNorm(
+    const at::Tensor& input, const std::optional<at::Tensor>& weight,
+    const std::optional<at::Tensor>& bias,
+    const std::optional<at::Tensor>& running_mean,
+    const std::optional<at::Tensor>& running_var,
+    bool training, double momentum, double eps) {
+  TORCH_CHECK(input.dim() >= 2, "batch_norm(): expected at least two dimensions");
+  const auto channels = input.size(1);
+  const auto input_dtype = input.scalar_type();
+  const bool reduced = input_dtype == at::kHalf || input_dtype == at::kBFloat16;
+  TORCH_CHECK(input_dtype == at::kFloat || reduced,
+              "batch_norm(): the Hygon host requires float32, float16 or bfloat16");
+  std::array<at::Tensor, 4> parameters{
+      weight.value_or(at::Tensor()), bias.value_or(at::Tensor()),
+      running_mean.value_or(at::Tensor()), running_var.value_or(at::Tensor())};
+  const bool mixed = reduced &&
+      std::any_of(parameters.begin(), parameters.end(), [](const auto& tensor) {
+        return tensor.defined() && tensor.scalar_type() == at::kFloat;
+      });
+  const auto dtype = mixed ? at::kFloat : input_dtype;
+  for (auto& parameter : parameters) {
+    if (!parameter.defined()) continue;
+    TORCH_CHECK(parameter.device() == input.device() && parameter.scalar_type() == dtype,
+                "batch_norm(): parameters must match the input device and parameter dtype");
+    TORCH_CHECK(parameter.dim() == 1 && parameter.numel() == channels,
+                "batch_norm(): parameters must contain one value per channel");
+    parameter = parameter.contiguous();
+  }
+  auto options = input.options().dtype(dtype);
+  if (training) {
+    TORCH_CHECK(input.numel() != 0, "batch_norm(): training requires a nonempty input");
+    // The published host uses the input tensor as writable storage when
+    // statistics are omitted. Use independent buffers for untracked stats.
+    if (!parameters[2].defined()) parameters[2] = at::zeros({channels}, options);
+    if (!parameters[3].defined()) parameters[3] = at::ones({channels}, options);
+  } else {
+    TORCH_CHECK(parameters[2].defined() && parameters[3].defined(),
+                "batch_norm(): evaluation requires running mean and variance");
+    if (input.numel() == 0) {
+      return {at::empty_like(input), at::empty({0}, options), at::empty({0}, options)};
+    }
+  }
+
+  auto outputs = at::native::flagos::CallPythonOp_GenericTuple(
+      "flag_gems.batch_norm",
+      {input.to(dtype), parameters[0], parameters[1], parameters[2], parameters[3],
+       training, momentum, eps}, 3);
+  auto output = outputs[0].to(input_dtype);
+  if (!training) {
+    return {output, at::empty({0}, options), at::empty({0}, options)};
+  }
+  if (running_mean && running_mean->defined() && !parameters[2].is_same(*running_mean)) {
+    running_mean->copy_(parameters[2]);
+  }
+  if (running_var && running_var->defined() && !parameters[3].is_same(*running_var)) {
+    running_var->copy_(parameters[3]);
+  }
+  return {output, outputs[1], outputs[2]};
+}
+
+std::tuple<at::Tensor&, at::Tensor&> HygonAminmaxOut(
+    const at::Tensor& self, std::optional<int64_t> dim, bool keepdim,
+    at::Tensor& min, at::Tensor& max) {
+  TORCH_CHECK(min.device() == self.device() && max.device() == self.device(),
+              "aminmax(): output devices must match the input");
+  TORCH_CHECK(min.scalar_type() == self.scalar_type() && max.scalar_type() == self.scalar_type(),
+              "aminmax(): output dtypes must match the input");
+  at::assert_no_internal_overlap(min);
+  at::assert_no_internal_overlap(max);
+  at::assert_no_overlap(min, max);
+
+  const auto [minimum, maximum] = at::aminmax(self, dim, keepdim);
+  at::native::resize_output(min, minimum.sizes());
+  at::native::resize_output(max, maximum.sizes());
+  min.copy_(minimum);
+  max.copy_(maximum);
+  return {min, max};
+}
+
+at::Scalar HygonIndexFillValue(const at::Scalar& value, at::ScalarType dtype) {
+  return AT_DISPATCH_ALL_TYPES_AND3(
+      at::kHalf, at::kBFloat16, at::kBool, dtype, "hygon_index_fill", [&] {
+        return at::Scalar(value.to<scalar_t>());
+      });
+}
+
+void HygonFillIndexedView(const at::Tensor& output, int64_t dim,
+                         const at::Tensor& index, const at::Scalar& value) {
+  const auto result = at::native::flagos::CallPythonOp_Generic(
+      "flag_gems.index_fill_", {output, dim, index, value});
+  TORCH_CHECK(result.is_same(output), "index_fill_(): FlagGems changed the output");
+}
+
+at::Tensor& HygonIndexFillScalar(at::Tensor& self, int64_t dim,
+                               const at::Tensor& index, const at::Scalar& value) {
+  at::NoNamesGuard guard;
+  TORCH_CHECK_INDEX(index.scalar_type() == at::kLong,
+                    "index_fill_(): Expected dtype int64 for index.");
+  at::assert_no_overlap(self, index);
+  if (at::has_internal_overlap(self) == at::MemOverlap::Yes) {
+    TORCH_WARN("Use of index_fill_ on expanded tensors is deprecated. "
+               "Please clone() the tensor before performing this operation.");
+  }
+  TORCH_CHECK(self.is_complex() || !value.isComplex(),
+              "index_fill_(): Converting complex Scalar to non-complex type is not supported");
+  auto output = self.dim() == 0 ? self.unsqueeze(0) : self;
+  dim = at::maybe_wrap_dim(dim, output.dim());
+  TORCH_CHECK(index.dim() <= 1, "Index has to be a vector/scalar");
+  TORCH_CHECK(index.is_cpu() || index.device() == self.device(),
+              "index_fill_(): index must be on the CPU or input device");
+  const auto positions = index.to(self.device()).contiguous();
+  // The published device kernel masks out-of-range stores. Preserve ATen's
+  // error before launching it and check the index against the addressed axis.
+  at::native::flagos::CheckIndexTensorInRange(output, dim, positions);
+  if (self.is_complex()) {
+    const auto number = value.toComplexDouble();
+    auto components = at::native::view_as_real(output.is_conj() ? output.conj() : output);
+    const auto real = HygonIndexFillValue(number.real(), components.scalar_type());
+    const auto imag = HygonIndexFillValue(
+        output.is_conj() ? -number.imag() : number.imag(), components.scalar_type());
+    HygonFillIndexedView(components.select(-1, 0), dim, positions, real);
+    HygonFillIndexedView(components.select(-1, 1), dim, positions, imag);
+  } else {
+    HygonFillIndexedView(output, dim, positions, HygonIndexFillValue(value, self.scalar_type()));
+  }
+  return self;
+}
+
+at::Tensor& HygonIndexFillTensor(at::Tensor& self, int64_t dim, const at::Tensor& index,
+                               const at::Tensor& value) {
+  TORCH_CHECK(value.dim() == 0,
+              "index_fill_ only supports a 0-dimensional value tensor, but got tensor ",
+              "with ", value.dim(), " dimension(s).");
+  return HygonIndexFillScalar(self, dim, index, value.item());
+}
+
+at::Tensor& HygonRandom(at::Tensor& self, std::optional<at::Generator> generator) {
+  return self.random_(0, std::nullopt, generator);
+}
+
+at::Tensor& HygonRandomTo(at::Tensor& self, int64_t to,
+                          std::optional<at::Generator> generator) {
+  return self.random_(0, to, generator);
+}
+
+template <typename Generator>
+struct HygonNormalDraw {
+  void operator()(at::Tensor& out, double mean, double stddev,
+                  const std::optional<Generator>& generator) const {
+    out.normal_(mean, stddev, generator);
+  }
+};
+
+at::Tensor HygonNormalTensorFloat(const at::Tensor& mean, double stddev,
+                                  std::optional<at::Generator> generator) {
+  return at::native::templates::normal_impl<HygonNormalDraw, at::Generator>(
+      mean, stddev, generator);
+}
+
+at::Tensor HygonNormalTensorTensor(const at::Tensor& mean,
+                                   const at::Tensor& stddev,
+                                   std::optional<at::Generator> generator) {
+  return at::native::templates::normal_impl<HygonNormalDraw, at::Generator>(
+      mean, stddev, generator);
+}
+#endif
+
+#if defined(FLAGOS_ACCEL_DCU)
 bool WrapperEqual(const at::Tensor& self, const at::Tensor& other) {
   if (!at::namedinference::are_names_equal(self.unsafeGetTensorImpl(),
                                          other.unsafeGetTensorImpl())) {
@@ -348,9 +657,22 @@ bool WrapperEqual(const at::Tensor& self, const at::Tensor& other) {
   if (!self.sizes().equals(other.sizes())) return false;
   if (self.numel() == 0) return true;
   at::NoNamesGuard guard;
+  if (self.is_complex() && other.is_complex()) {
+    return at::eq(ComplexComponents(self), ComplexComponents(other))
+        .all().item<bool>();
+  }
+  if (self.is_complex() || other.is_complex()) {
+    const auto parts = ComplexComponents(self.is_complex() ? self : other);
+    const auto& real = self.is_complex() ? other : self;
+    return at::eq(parts.select(-1, 0), real)
+        .logical_and(parts.select(-1, 1).eq(0)).all().item<bool>();
+  }
   return at::eq(self, other).all().item<bool>();
 }
 
+#endif
+
+#if defined(FLAGOS_ACCEL_CUDA)
 at::Tensor& DeviceProdDimOut(const at::Tensor& self, int64_t dim, bool keepdim,
                             std::optional<at::ScalarType> dtype, at::Tensor& out) {
   TORCH_CHECK(self.device() == out.device(),
@@ -389,16 +711,23 @@ at::Tensor& DeviceProdDimOut(const at::Tensor& self, int64_t dim, bool keepdim,
   }
   return out.copy_(keepdim ? values : values.squeeze(dim));
 }
+#endif
 
 at::Tensor NormalizeDeviceIndex(const at::Tensor& index, int64_t extent,
-                                bool allow_negative) {
+                                bool allow_negative, int64_t message_dim = -1) {
   auto positions = index.to(at::kLong).contiguous();
   if (!positions.numel()) return positions;
   const auto [minimum, maximum] = at::aminmax(positions);
-  auto lower = minimum.item<int64_t>();
-  TORCH_CHECK_INDEX(lower >= (allow_negative ? -extent : 0) &&
-                    maximum.item<int64_t>() < extent,
-                    "index out of range for dimension of size ", extent);
+  const auto lower = minimum.item<int64_t>();
+  const auto upper = maximum.item<int64_t>();
+  if (lower < (allow_negative ? -extent : 0) || upper >= extent) {
+    if (message_dim >= 0) {
+      TORCH_CHECK_INDEX(
+          false, at::native::flagos::IndexBoundsMessage(
+                     upper >= extent ? upper : lower, message_dim, extent));
+    }
+    TORCH_CHECK_INDEX(false, "index out of range for dimension of size ", extent);
+  }
   return lower < 0
       ? at::where(positions.lt(0), positions.add(extent), positions)
       : positions;
@@ -411,10 +740,18 @@ at::Tensor SelectDevicePositions(const at::Tensor& self, int64_t dim,
   if (std::find(shape.begin(), shape.end(), 0) != shape.end()) {
     return at::empty(shape, self.options());
   }
+#if defined(FLAGOS_ACCEL_DCU)
+  const auto source = self.is_complex() ? ComplexComponents(self) : self;
+#else
+  const auto& source = self;
+#endif
   auto result = at::native::flagos::CallPythonOp_Generic(
-      "flag_gems.index_select", {self, dim, positions.contiguous()});
+      "flag_gems.index_select", {source, dim, positions.contiguous()});
   TORCH_CHECK(result.device() == self.device(),
               "index_select(): FlagGems changed the device");
+#if defined(FLAGOS_ACCEL_DCU)
+  if (self.is_complex()) return at::native::view_as_complex(result.contiguous());
+#endif
   return result;
 }
 
@@ -476,7 +813,13 @@ IndexedAxes PrepareDeviceIndices(
   at::Tensor linear;
   while (end < input.dim() && indices[end].defined()) {
     auto extent = input.size(end);
-    auto current = NormalizeDeviceIndex(indices[end], extent, true);
+#if defined(FLAGOS_ACCEL_DCU)
+    // ATen counts the advanced axes when reporting an index value error.
+    const auto message_dim = end - before;
+#else
+    const int64_t message_dim = -1;
+#endif
+    auto current = NormalizeDeviceIndex(indices[end], extent, true, message_dim);
     linear = linear.defined() ? linear.mul(extent).add(current) : current;
     ++end;
   }
@@ -546,6 +889,7 @@ at::Tensor& DeviceIndexCopyOut(const at::Tensor& self, int64_t dim,
   return out.copy_(result.reshape(self.sizes()));
 }
 
+#if defined(FLAGOS_ACCEL_CUDA)
 at::Tensor& DeviceAdvancedIndexPut(
     at::Tensor& self, const c10::List<std::optional<at::Tensor>>& raw,
     const at::Tensor& values, bool accumulate) {
@@ -661,6 +1005,7 @@ at::Tensor& FlagosNvidiaDivInplaceTensor(at::Tensor& self, const at::Tensor& div
   }
   return at::native::flagos::div_inplace_tensor_dispatcher(self, divisor);
 }
+#endif
 #endif
 
 // _fused_sdp_choice: tells PyTorch's scaled_dot_product_attention which fused
@@ -828,7 +1173,6 @@ FlagosWrapperConvolutionBackwardOverrideable(
 #undef FLAGOS_GEN_WRAPPERS
 
 // matmul: intercept aten::matmul at PrivateUse1 for the Ascend backend so it
-// matmul: intercept aten::matmul at PrivateUse1 for the Ascend backend so it
 // routes to aclnnMatmul directly instead of decomposing via
 // CompositeImplicitAutograd into mm + bmm + view. Non-Ascend backends (MetaX
 // etc.) call at::native::matmul directly so PyTorch's composite decomposition
@@ -923,19 +1267,6 @@ at::Tensor& FlagosWrapperPrivConjCopyOut(
     const at::Tensor& self, at::Tensor& out) {
   out.copy_(at::conj_physical(self));
   return out;
-}
-
-// view_as_real is the other view FlagGems cannot supply here, and it is the
-// op flag_gems' complex elementwise path decomposes both operands with
-// (flag_gems/ops/add.py). Its route was `none`, which a view cannot take: the
-// ViewOp key refuses every view, so the call warned and returned zero-filled
-// storage. Measured on u180, `torch.view_as_real` read back exactly once
-// answered from ATen here, for f64, f32, complex64 and complex128 sources --
-// while `complex128 + 0` still returned zeros, which is flag_gems' complex add
-// path and not this view (see the view_as_real entry in NATIVE_TRITON_GAPS).
-// Same contract as _conj above: metadata only, no kernel, dtype or device.
-at::Tensor FlagosWrapperPrivViewAsReal(const at::Tensor& self) {
-  return at::native::view_as_real(self);
 }
 
 // add/div are the consumer ops the Conjugate contract measures in
@@ -1075,8 +1406,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("matmul_backward", WrapperMatmulBackward);
 #endif
 
-  // The selected generated fragments claim the operators with a route in
-  // this build. Unclaimed operators can reach the boxed CPU fallback.
+  // The generated list selects this build's routes and adds the complex
+  // metadata views where a selected fragment does not claim them.
 #define FLAGOS_GEN_IMPLS
 #include "register_ops.inc"
 #undef FLAGOS_GEN_IMPLS
@@ -1100,7 +1431,6 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   // op names carry no CPU fallback to reach instead.
   m.impl("_conj", FlagosWrapperPrivConj);
   m.impl("_conj_copy.out", FlagosWrapperPrivConjCopyOut);
-  m.impl("view_as_real", FlagosWrapperPrivViewAsReal);
   // See FlagosWrapperPrivAddTensorInplace above: FlagGems' complex kernel is
   // wrong for add (complex128) and raises for div (complex64) here, so these
   // run ATen's kernels instead.
@@ -1159,14 +1489,37 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
       FlagosWrapperConvolutionBackwardOverrideable);
 #endif
 #if defined(FLAGOS_ACCEL_CUDA)
-  m.impl("_upsample_nearest_exact2d.out", DeviceUpsampleNearestExact2dOut);
+  m.impl("equal", at::native::flagos::DeviceTensorEqual);
+#elif defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+  // Hygon's Native Host driver binds the FlagGems launches to the active stream.
   m.impl("equal", WrapperEqual);
-  m.impl("index.Tensor_out", DeviceAdvancedIndexOut);
-#if defined(FLAGOS_FLAGGEMS_PYTHON)
-  m.impl("index_copy.out", DeviceIndexCopyOut);
 #endif
+#if defined(FLAGOS_ACCEL_CUDA) || \
+    (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS))
+  m.impl("index.Tensor_out", DeviceAdvancedIndexOut);
   m.impl("index_select", DeviceIndexSelect);
+#endif
+#if defined(FLAGOS_ACCEL_CUDA)
+  m.impl("_upsample_nearest_exact2d.out", DeviceUpsampleNearestExact2dOut);
+  m.impl("index_copy.out", DeviceIndexCopyOut);
   m.impl("prod.int_out", DeviceProdDimOut);
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && defined(FLAGOS_NATIVE_HOSTS)
+  m.impl("_conj_physical.out", DeviceConjPhysicalOut);
+  m.impl("conj_physical.out", DeviceConjPhysicalOut);
+#endif
+#endif
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+  m.impl("aminmax.out", HygonAminmaxOut);
+  m.impl("conj_physical.out", HygonConjPhysicalOut);
+  m.impl("scatter_add.out", HygonScatterAddOut);
+  m.impl("native_batch_norm", HygonBatchNorm);
+  m.impl("index_copy.out", DeviceIndexCopyOut);
+  m.impl("index_fill_.int_Scalar", HygonIndexFillScalar);
+  m.impl("index_fill_.int_Tensor", HygonIndexFillTensor);
+  m.impl("random_", HygonRandom);
+  m.impl("random_.to", HygonRandomTo);
+  m.impl("normal.Tensor_float", HygonNormalTensorFloat);
+  m.impl("normal.Tensor_Tensor", HygonNormalTensorTensor);
 #endif
 
 #if defined(USE_TSINGMICRO)
@@ -1222,6 +1575,13 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 #endif
 #endif
 }
+
+#if defined(FLAGOS_SOFT_LOWP) && defined(FLAGOS_FLAGGEMS_PYTHON) && \
+    !defined(FLAGOS_REGISTER_TILEOPS)
+TORCH_LIBRARY_FRAGMENT(flagos, m) {
+  m.def("_has_software_scaled_mm() -> bool", [] { return true; });
+}
+#endif
 
 // Register fallback for all unimplemented operators
 TORCH_LIBRARY_IMPL(_, PrivateUse1, m) {

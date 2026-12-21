@@ -1357,16 +1357,18 @@ at::Tensor WrapperPrivScaledGroupedMmV2(const at::Tensor & self, const at::Tenso
 }
 at::Tensor WrapperPrivScaledMm(const at::Tensor & self, const at::Tensor & mat2, const at::Tensor & scale_a, const at::Tensor & scale_b, const ::std::optional<at::Tensor> & bias, const ::std::optional<at::Tensor> & scale_result, ::std::optional<at::ScalarType> out_dtype, bool use_fast_accum) {
 #if defined(FLAGOS_SOFT_LOWP)
-  if (at::native::flagos::soft_lowp::IsLowPrecision(self.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(mat2.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(scale_a.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(scale_b.scalar_type())) {
-    TORCH_CHECK(false, "soft-lowp _scaled_mm requires a device kernel for the requested dtype; CPU fallback is disabled");
+  if (!at::native::flagos::soft_lowp::IsDispatchSuppressed() &&
+      (at::native::flagos::soft_lowp::IsLowPrecision(self.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(mat2.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(scale_a.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(scale_b.scalar_type()))) {
+    return at::native::flagos::soft_lowp::ScaledMm(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum);
   }
 #endif
   return at::native::flagos::priv_scaled_mm_dispatcher(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum);
 }
 at::Tensor & WrapperPrivScaledMmOut(const at::Tensor & self, const at::Tensor & mat2, const at::Tensor & scale_a, const at::Tensor & scale_b, const ::std::optional<at::Tensor> & bias, const ::std::optional<at::Tensor> & scale_result, ::std::optional<at::ScalarType> out_dtype, bool use_fast_accum, at::Tensor & out) {
 #if defined(FLAGOS_SOFT_LOWP)
-  if (at::native::flagos::soft_lowp::IsLowPrecision(self.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(mat2.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(scale_a.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(scale_b.scalar_type())) {
-    TORCH_CHECK(false, "soft-lowp _scaled_mm.out requires a device kernel for the requested dtype; CPU fallback is disabled");
+  if (!at::native::flagos::soft_lowp::IsDispatchSuppressed() &&
+      (at::native::flagos::soft_lowp::IsLowPrecision(self.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(mat2.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(scale_a.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(scale_b.scalar_type()))) {
+    return at::native::flagos::soft_lowp::ScaledMmOut(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum, out);
   }
 #endif
   return at::native::flagos::priv_scaled_mm_out_dispatcher(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum, out);
