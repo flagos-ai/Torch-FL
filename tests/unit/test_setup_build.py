@@ -591,6 +591,9 @@ def test_native_host_ci_build_excludes_the_default_build(
         f"#!{sys.executable}\n"
         "import hashlib, json, os, sys, zipfile\n"
         "from pathlib import Path\n"
+        "if sys.argv[1] == '-I':\n"
+        "    assert sys.argv[2].endswith('torch-fl-preflight')\n"
+        "    del sys.argv[1]\n"
         "overlap = os.environ.get('FLAGCICD_HYGON_OVERLAP_NATIVE_HOST') == '1'\n"
         "if sys.argv[1] == '.github/scripts/native_host_ci_cache.py':\n"
         "    assert Path(sys.argv[1]).is_file()\n"
@@ -694,6 +697,7 @@ def test_native_host_ci_build_excludes_the_default_build(
     thead_default = vendor in {"thead", "ppu"}
     env = {
         **git_environment,
+        "TORCH_FL_CPU_PYTHON": str(python),
         "GITHUB_WORKSPACE": str(workspace),
         "GITHUB_ENV": str(github_env),
         "CI_PLAN_CONTEXT": json.dumps(plan),
