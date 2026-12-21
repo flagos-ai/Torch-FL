@@ -31,10 +31,6 @@ file(GLOB _runtime_sources
 )
 list(APPEND SOURCE_FILES ${_runtime_sources})
 list(SORT SOURCE_FILES)
-if(NOT _flagos_is_dcu)
-  list(FILTER SOURCE_FILES EXCLUDE REGEX ".*/runtime/allocator/backends/hygon_allocator[.]cc$")
-endif()
-
 list(FILTER SOURCE_FILES EXCLUDE REGEX ".*/cuda_bfloat16_silu\\.cu$")
 if(_flagos_is_ppu AND FLAGOS_NATIVE_HOSTS AND FLAGOS_BUILD_VENDOR)
   # The PPU SDK driver requires its explicit compile form for a device object.
@@ -417,8 +413,8 @@ else()
   message(STATUS "fast plan replay: stubbed (not a CUDA build)")
 endif()
 
-# Native hosts use the generated copy bridge when a runtime has no strided copy.
-if(FLAGOS_BUILD_FLAGGEMS AND (_flagos_is_cuda OR _flagos_is_dcu OR FLAGOS_NATIVE_HOSTS))
+# Use the generated device copy bridge for strided views on these runtimes.
+if(FLAGOS_BUILD_FLAGGEMS AND (_flagos_is_cuda OR _flagos_is_dcu OR _flagos_is_metax OR _flagos_is_ppu OR FLAGOS_NATIVE_HOSTS))
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_GEMS_DEVICE_COPY=1)
 endif()
 
@@ -615,10 +611,7 @@ if("torch" IN_LIST _flagos_torch_links AND TARGET torch_cuda)
 endif()
 message(STATUS "torch_fl: torch links libtorch_cuda.so: ${FLAGOS_TORCH_LINKS_LIBTORCH_CUDA}")
 if(FLAGOS_TORCH_LINKS_LIBTORCH_CUDA)
-  if(_flagos_is_cuda AND FLAGOS_NATIVE_HOSTS)
-    message(FATAL_ERROR "Build NVIDIA native hosts against CPU-only PyTorch to keep Torch-FL independent of libtorch_cuda.so.")
-  endif()
-  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_TORCH_LINKS_LIBTORCH_CUDA=1)
+  message(FATAL_ERROR "Build Torch-FL against CPU-only PyTorch.")
 endif()
 
 set(_torch_fl_link_libs torch_cpu_library torch_python_library flagos ${CUDA_RUNTIME_LIB})
@@ -702,24 +695,7 @@ if(_flagos_is_ascend)
 elseif(_flagos_is_tsingmicro)
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
 elseif(_flagos_is_dcu)
-  # Build allocator initialization separately so the DTK HIP and CUDA
-  # compatibility headers are never included in the same translation unit.
-  set(_hygon_torch_lib "$ENV{FLAGOS_VENDOR_TORCH_LIB}")
-  if(NOT _hygon_torch_lib)
-    set(_hygon_torch_lib "${PYTORCH_INSTALL_DIR}/lib")
-  endif()
-  get_filename_component(_hygon_torch_root "${_hygon_torch_lib}" DIRECTORY)
-  set(_hygon_torch_include "${_hygon_torch_root}/include")
-  set(_hygon_c10_hip "${_hygon_torch_lib}/libc10_hip.so")
-  if(NOT EXISTS "${_hygon_torch_include}/c10/hip/HIPCachingAllocator.h"
-     OR NOT EXISTS "${_hygon_c10_hip}")
-    message(FATAL_ERROR "Hygon allocator requires the DTK Torch headers and libraries. "
-      "Set FLAGOS_VENDOR_TORCH_LIB to the vendor Torch package's lib directory.")
-  endif()
-  set_source_files_properties(runtime/allocator/backends/hygon_allocator.cc PROPERTIES
-    INCLUDE_DIRECTORIES "${_hygon_torch_include};${ROCM_PATH}/include"
-    COMPILE_DEFINITIONS "USE_ROCM;__HIP_PLATFORM_AMD__=1")
-  target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs} "${_hygon_c10_hip}")
+  target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
   # Link roctracer library for profiler support
   if(ROCTRACER_LIBRARY)
     target_link_libraries(${LIBRARY_NAME} PRIVATE ${ROCTRACER_LIBRARY})

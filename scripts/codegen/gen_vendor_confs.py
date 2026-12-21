@@ -102,6 +102,7 @@ from backend_coverage import (  # noqa: E402
     FLAGGEMS_CPP_OPS,
     FLAGGEMS_PYTHON_OPS,
     FLAGGEMS_HOLDS,
+    vendor_only,
     FLAGGEMS_PYTHON_OPS_FROZEN,
     TILEOPS_OPS,
 )
@@ -2642,15 +2643,22 @@ METAX_CPP_MEASURED = {
 # matmul is below that. _DOT_CONTRACT_PADDED_OPS in codegen_ops.py widens the
 # contracted axis in the FlagGems kernel itself to pay for it; see
 # TritonMinDotContractExtent in csrc/aten/common.h.
+# C550 with 5.5.0rc1.post20261218 also passes the linear, pointwise out
+# and GradScaler regressions with FLAGOS_DISABLE_CPU_FALLBACK=1.
 METAX_FLAGGEMS_MEASURED = {
+    "_amp_foreach_non_finite_check_and_unscale_",
+    "_amp_update_scale_",
     "_embedding_bag_per_sample_weights_backward",
-    "mm",
     "_native_batch_norm_legit_functional",
+    "add.Tensor",
+    "add.out",
     "binary_cross_entropy_with_logits",
     "linalg_ldl_solve",
+    "mm",
+    "mul.Tensor",
+    "mul.out",
+    "relu",
     "special_bessel_j1",
-    "unsqueeze",
-    "unsqueeze_",
 }
 
 # Original published hosts measured on C550 with CPU Torch 2.10.0, FlagGems
@@ -2693,7 +2701,6 @@ NATIVE_HOST_FLAGGEMS_OPS = {
             "mul.Tensor",
             "mul.out",
             "mul_.Tensor",
-            "slice.Tensor",
         }
     ),
     "nvidia": frozenset(
@@ -2960,7 +2967,6 @@ KUNLUNXIN_FLAGGEMS_MEASURED = {
     "min.dim",
     "_linalg_eigvals",
     "_prelu_kernel",
-    "_unsafe_view",
     "abs",
     "abs_",
     "add_.Tensor",
@@ -2968,7 +2974,6 @@ KUNLUNXIN_FLAGGEMS_MEASURED = {
     "addcdiv_",
     "addcmul",
     "addcmul_",
-    "alias",
     "all",
     "all.dim",
     "all.dims",
@@ -3087,8 +3092,6 @@ KUNLUNXIN_FLAGGEMS_MEASURED = {
     "lerp.Tensor",
     "lerp_.Scalar",
     "lerp_.Tensor",
-    "lift",
-    "lift.out",
     "linalg_ldl_factor_ex",
     "linalg_vector_norm",
     "linspace",
@@ -3201,7 +3204,6 @@ KUNLUNXIN_FLAGGEMS_MEASURED = {
     "threshold_",
     "threshold_backward",
     "trace",
-    "transpose.int",
     "tril",
     "tril.out",
     "tril_",
@@ -3359,7 +3361,7 @@ def flaggems_python_ops(conf_dir: Path = None) -> set:
     set, so it is now data (see backend_coverage.py) and the argument is kept so
     callers do not all have to change at once.
     """
-    return set(FLAGGEMS_PYTHON_OPS)
+    return {op for op in FLAGGEMS_PYTHON_OPS if not vendor_only(op)}
 
 
 # Platforms whose conf may claim every op the current FlagGems has a kernel for,
@@ -3399,13 +3401,13 @@ def flaggems_python_ops_for(platform: str) -> set:
         ops = set(FLAGGEMS_PYTHON_OPS)
         if platform == "iluvatar":
             ops.update(("add.out", "embedding_dense_backward", "mean.out", "mul.out"))
-        return ops
+        return {op for op in ops if not vendor_only(op)}
     ops = set(FLAGGEMS_PYTHON_OPS_FROZEN)
     if platform == "mthreads":
         ops |= NATIVE_FLAGGEMS_MEASURED["mthreads"]
     if platform == "kunlunxin":
         ops.update(("embedding_dense_backward", "mul.out"))
-    return ops
+    return {op for op in ops if not vendor_only(op)}
 
 
 def flaggems_cpp_ops(conf_dir: Path = None) -> set:
@@ -3760,7 +3762,7 @@ def route(
         return "none"
     # Same hold rule as route_boxing: a FlagGems hold outranks the coverage
     # sets. The op keeps its vendor kernel (or `none`), never the Python path.
-    if op in flaggems_holds():
+    if vendor_only(op) or op in flaggems_holds():
         return vendor if op in native else "none"
     if op in fg_cpp:
         return f"flaggems_cpp  # {vendor}" if op in native else "flaggems_cpp"
@@ -3790,7 +3792,7 @@ def route_tileops(
     """
     if op not in registered:
         return "none"
-    if op in tileops:
+    if op in tileops and not vendor_only(op):
         return f"tileops  # {vendor}" if op in native else "tileops"
     if op in native:
         return vendor
@@ -3810,7 +3812,7 @@ def route_metax_tileops(
     """
     if op not in registered:
         return "none"
-    if op in tileops:
+    if op in tileops and not vendor_only(op):
         return "tileops"
     return "none"
 
@@ -4235,6 +4237,9 @@ def native_host_routes(platform: str, base: dict) -> dict:
         routes.update({op: platform for op in NVIDIA_NATIVE_HOST_SDK_OPS})
     operators = NATIVE_HOST_FLAGGEMS_OPS.get(platform, frozenset())
     # A sparse ordinary config can omit operations backed by common wrappers.
+    retired = sorted(op for op in operators if vendor_only(op))
+    if retired:
+        raise ValueError(f"{platform} cannot restore retired FlagGems hosts: {retired}")
     missing = operators - routes.keys() - python_ops
     if missing:
         raise SystemExit(f"native host routes have no wrapper: {sorted(missing)}")
@@ -4331,8 +4336,16 @@ def _read_conf_routes(path: Path) -> dict:
 
 
 def _reject_boxing_routes(name: str, routes: dict) -> None:
-    """Reject the retired route keys ``boxing`` and ``cuda`` in every clause."""
+    """Reject boxing and retired host routes, including dtype overrides."""
     from native_host_policy import route_backends
+
+    for op, value in routes.items():
+        if vendor_only(op) and any(
+            key.lower()
+            in {"flaggems", "flaggems_cpp", "flagos_python", "flagos", "tileops"}
+            for key in route_backends(value)
+        ):
+            raise SystemExit(f"error: {name} selects a retired host for {op}: {value}")
 
     boxed = sorted(
         op

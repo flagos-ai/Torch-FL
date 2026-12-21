@@ -338,8 +338,12 @@ strip_vendor_paths() {
   IFS=: read -ra entries <<< "$value"
   for entry in "${entries[@]}"; do
     [[ -z "$entry" ]] && continue
+    if [[ -n "${VENDOR_TORCH_ROOT:-}" &&
+          ( "$entry" == "$VENDOR_TORCH_ROOT" || "$entry" == "$VENDOR_TORCH_ROOT"/* ) ]]; then
+      continue
+    fi
     case "$entry" in
-      "$VENDOR_TORCH_ROOT"|"$VENDOR_TORCH_ROOT"/*) ;;
+      /flagos/lib/python*/site-packages/torch|/flagos/lib/python*/site-packages/torch/*) ;;
       *) kept+=("$entry") ;;
     esac
   done
