@@ -8,6 +8,7 @@ import ast
 import copy
 import dataclasses
 from enum import Enum
+import functools
 import hashlib
 import importlib
 import importlib.metadata
@@ -598,6 +599,10 @@ def source_module(module, package, modules=()):
             continue
         value = vars(module).get(getattr(node, "name", ""))
         function = value.fn if type(value).__name__ == "ConstexprFunction" else value
+        # FlagGems caches pointwise tiling decisions. Inspect the wrapped
+        # function for ownership, retaining the decorator on the compiled host.
+        if isinstance(value, functools._lru_cache_wrapper):
+            function = value.__wrapped__
         if isinstance(node, ast.FunctionDef) and isinstance(
             function, types.FunctionType
         ):

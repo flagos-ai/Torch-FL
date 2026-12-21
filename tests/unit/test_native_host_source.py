@@ -975,3 +975,20 @@ def test_conditional_tuning_block_shapes():
     exec(ast.unparse(ast.fix_missing_locations(generated)), namespace)
     assert namespace["tune"](True) == (256, 512, 1024)
     assert namespace["tune"](False) == (1024,)
+
+
+def test_cached_pointwise_helper_is_compiled(source_module):
+    module = source_module("""
+import functools
+@functools.lru_cache(maxsize=1024)
+def heuristics_for_tile_size(budget, *shape):
+    return min(budget, *shape)
+""")
+    code, record = build.source_module(module, "fg_aot")
+    assert "heuristics_for_tile_size" in record["functions"]
+    scope = {}
+    exec(code, scope)
+    helper = scope["heuristics_for_tile_size"]
+    assert helper(8, 3) == helper(8, 3) == 3
+    assert helper.cache_info().hits == 1
+    assert helper.cache_info().maxsize == 1024
