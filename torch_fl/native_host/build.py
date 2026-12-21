@@ -34,16 +34,18 @@ def function_identity(function):
 
 def pyx_source(text):
     """Disambiguate Python argument names that Cython parses as C types."""
-    if "double" not in text:
+    ambiguous = {"double", "size_t", "signed", "const"}
+    if not any(name in text for name in ambiguous):
         return text
-    # FlagGems AdamW uses double as a boolean keyword. An explicit object
-    # declaration keeps the public name and accepts the original Python value.
+    # AdamW uses double as a boolean and new_zeros uses size_t as a shape.
+    # An explicit object declaration preserves the Python keyword and value.
     lines = text.encode().splitlines(keepends=True)
     for node in ast.walk(ast.parse(text)):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
-            if arg.arg == "double":
+        args = node.args
+        for arg in reversed([*args.posonlyargs, *args.args, *args.kwonlyargs]):
+            if arg.arg in ambiguous:
                 line = lines[arg.lineno - 1]
                 lines[arg.lineno - 1] = (
                     line[: arg.col_offset] + b"object " + line[arg.col_offset :]

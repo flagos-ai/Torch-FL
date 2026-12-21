@@ -957,6 +957,9 @@ def test_cython_preserves_double_keyword():
     assert build.pyx_source(source) == source.replace(
         "wide, double=False", "wide, object double=False"
     )
+    assert build.pyx_source("def f(size_t, signed, const): pass") == (
+        "def f(object size_t, object signed, object const): pass"
+    )
     assert build.pyx_source("x = 'double'") == "x = 'double'"
 
 
