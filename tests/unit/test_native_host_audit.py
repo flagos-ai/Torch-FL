@@ -369,3 +369,30 @@ def test_inductor_launcher_admits_only_its_generated_kernel(monkeypatch, method)
     )
     with pytest.raises(RuntimeError, match="JIT source changed after admission"):
         bind(source)
+
+
+def test_activation_uses_loaded_ops_without_parent_attribute(monkeypatch):
+    gems = ModuleType("flag_gems")
+    gems.__path__ = []
+    ops = ModuleType("flag_gems.ops")
+    ops.add = object()
+    torch = SimpleNamespace(
+        __version__="2.10.0+cpu", _C=SimpleNamespace(_has_cuda=False)
+    )
+    package = SimpleNamespace(_build_config=SimpleNamespace(KERNELS=("flaggems",)))
+    for name, module in (
+        ("torch", torch),
+        ("torch_fl", package),
+        ("flag_gems", gems),
+        ("flag_gems.ops", ops),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    compiled = object()
+    hosts = SimpleNamespace(
+        manifest={"torch": torch.__version__, "ops": {"add": ()}},
+        originals={},
+        compatibility_ops={},
+        op=lambda name: compiled,
+    )
+    loader.Hosts.activate(hosts)
+    assert gems.add is ops.add is compiled
