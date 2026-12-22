@@ -304,3 +304,29 @@ def test_retired_host_views_preserve_device_storage():
     out = torch.empty_like(device)
     assert torch.ops.aten.lift.out(device, out=out) is out
     torch.testing.assert_close(out.cpu(), host)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("strided", [False, True], ids=["contiguous", "strided"])
+def test_cosh_out_preserves_explicit_output(strided):
+    host = torch.linspace(-2.0, 2.0, 12).reshape(3, 4)
+    device = host.to("flagos:0")
+    expected = torch.full((3, 7) if strided else host.shape, -1.0)
+    storage = expected.to(device.device)
+    out = storage[:, ::2] if strided else storage
+    pointer = out.data_ptr()
+    torch.cosh(host, out=expected[:, ::2] if strided else expected)
+    assert torch.cosh(device, out=out) is out
+    assert out.device == device.device
+    assert out.data_ptr() == pointer
+    torch.testing.assert_close(storage.cpu(), expected)
+
+
+@pytest.mark.anyplatform
+def test_count_nonzero_dim_zero():
+    # The Kunlunxin implementation transposes the input for this reduction.
+    host = torch.tensor([[0.0, 1.0, -2.0], [0.0, 2.0, 0.0]])
+    device = host.to("flagos:0")
+    actual = torch.count_nonzero(device, dim=0)
+    assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), torch.count_nonzero(host, dim=0))
