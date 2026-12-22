@@ -2,3 +2,4 @@
   m.impl("_linalg_eigvals", WrapperPrivLinalgEigvals);
   m.impl("erfinv_", WrapperErfinvInplace);
   m.impl("linalg_ldl_factor_ex", WrapperLinalgLdlFactorEx);
+  m.impl("sum", WrapperSum);

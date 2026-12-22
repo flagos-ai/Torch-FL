@@ -96,6 +96,18 @@ def test_index_copy_preserves_output_layout():
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("count", [0, 64, 79])
+def test_double_sum_strided_and_accumulation(count):
+    host = torch.arange(count * 2, dtype=torch.float64) / 8
+    if count:
+        host[0:6:2] = torch.tensor([2**30, 1, -(2**30)], dtype=torch.float64)
+    device = host.to("flagos:0")
+    result = device[::2].sum()
+    assert result.device == device.device
+    torch.testing.assert_close(result.cpu(), host[::2].sum(), atol=0, rtol=0)
+
+
+@pytest.mark.anyplatform
 def test_eigvals_complex_conjugate_pair():
     host = torch.tensor([[0.0, -2.0], [2.0, 0.0]])
     matrix = host.to("flagos:0")

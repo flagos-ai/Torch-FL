@@ -20,7 +20,7 @@
 //
 // Do not hand-edit. Regenerate after changing that set:
 //   python3 scripts/codegen/codegen_kunlunxin_flaggems.py
-// Total: 243 ops registered here, 42 further FlagGems ops already claimed by kunlunxin_register.inc.
+// Total: 242 ops registered here, 43 further FlagGems ops already claimed by kunlunxin_register.inc.
 
   m.impl("_prelu_kernel", WrapperPrivPreluKernel);
   m.impl("abs", WrapperAbs);
@@ -239,7 +239,6 @@
   m.impl("std.correction", WrapperStdCorrection);
   m.impl("sub.Tensor", WrapperSubTensor);
   m.impl("sub_.Tensor", WrapperSubInplaceTensor);
-  m.impl("sum", WrapperSum);
   m.impl("sum.IntList_out", WrapperSumIntlistOut);
   m.impl("take", WrapperTake);
   m.impl("take.out", WrapperTakeOut);

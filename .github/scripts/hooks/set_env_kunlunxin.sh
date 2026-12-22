@@ -28,8 +28,7 @@
 # presence, so a stock CPU PyTorch wheel is enough to build and run the backend.
 # See docs/vendors/kunlunxin/installation.md.
 #
-# The isolated venv uses the XPU FlagTree backend. Without standalone
-# XDNN the wheel retains only the independently registered FlagGems routes.
+# The isolated venv uses the XPU FlagTree backend and official CPU PyTorch.
 CPU_TORCH_INDEX_URL="${TORCH_FL_CPU_TORCH_INDEX_URL:-$CPU_TORCH_INDEX_URL_DEFAULT}"
 CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
 PIP_INDEX_URL_ARG="${TORCH_FL_PIP_INDEX_URL:-$PIP_INDEX_URL_DEFAULT}"
@@ -82,8 +81,8 @@ fi
 export XCUDART_ROOT
 echo "XCUDART_ROOT=$XCUDART_ROOT"
 
-# Use the standalone XDNN SDK and never search Python packages.
-XDNN_ROOT="${XDNN_ROOT:-$XPU_ROOT}"
+# Prefer an explicit standalone SDK. The pinned CI image also ships the native
+# XDNN development files alongside XMLIR, outside the isolated interpreter.
 xdnn_root_is_complete() {
   local root="${1:-}"
   [[ -n "$root" ]] || return 1
@@ -91,6 +90,17 @@ xdnn_root_is_complete() {
   [[ -f "$root/libxdnn_pytorch.so" || -f "$root/lib/libxdnn_pytorch.so" ]]
 }
 
+if [[ -z "${XDNN_ROOT:-}" ]]; then
+  XDNN_ROOT="$XPU_ROOT"
+  if ! xdnn_root_is_complete "$XDNN_ROOT" && [[ -d /flagos/lib/python3.10/site-packages/torch_xmlir ]]; then
+    XDNN_ROOT="$(bash "$REPO_ROOT/.github/scripts/stage_kunlunxin_xdnn.sh" \
+      /flagos/lib/python3.10/site-packages/torch_xmlir)"
+  fi
+fi
+if ! xdnn_root_is_complete "$XDNN_ROOT"; then
+  echo "::error::Kunlunxin CI requires XDNN. Set XDNN_ROOT to a complete SDK." >&2
+  exit 1
+fi
 export XDNN_ROOT
 echo "XDNN_ROOT=$XDNN_ROOT"
 
@@ -193,12 +203,7 @@ PY
 export CPATH="$XPU_ROOT/include${CPATH:+:$CPATH}"
 export LIBRARY_PATH="$XCUDART_DIR${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$XCUDART_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-if xdnn_root_is_complete "$XDNN_ROOT"; then
-  export LD_LIBRARY_PATH="$XDNN_ROOT:$XDNN_ROOT/lib:$LD_LIBRARY_PATH"
-else
-  echo "Standalone XDNN unavailable. Building the XPU runtime with FlagGems only."
-  export FLAGOS_BUILD_VENDOR=0
-fi
+export LD_LIBRARY_PATH="$XDNN_ROOT:$XDNN_ROOT/lib:$LD_LIBRARY_PATH"
 
 # --- Kunlun Triton (flagtree) + FlagGems -------------------------------------
 # Installed for both stages, not just integration: build and integration share

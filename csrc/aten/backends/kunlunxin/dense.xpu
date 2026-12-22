@@ -7,6 +7,63 @@
 #include <xpu/runtime.h>
 
 namespace {
+// XDNN rejects FP64 output and the published FlagGems TLE reduction has no
+// double path. Use the cluster's shared memory for a fixed-order reduction.
+template <class Output, class Acc>
+__global__ void sum_double(const __global_ptr__ double *input,
+                           __global_ptr__ Output *output, long long count,
+                           const __global_ptr__ long long *layout, int rank) {
+  __shared__ Acc partial[64];
+  const int lane = core_id();
+  Acc value = 0;
+  for (long long i = lane; i < count; i += 64) {
+    long long offset = i;
+    if (rank) {
+      long long index = i;
+      offset = 0;
+      for (int dim = rank - 1; dim >= 0; --dim) {
+        offset += (index % layout[dim]) * layout[rank + dim];
+        index /= layout[dim];
+      }
+    }
+    // XPU Clang lowers FP64 to BF16 through FP32.
+    if constexpr (__is_same(Acc, float))
+      value += static_cast<Output>(static_cast<float>(input[offset]));
+    else
+      value += static_cast<Output>(input[offset]);
+  }
+  partial[lane] = value;
+  sync_cluster();
+  if (lane == 0) {
+    Acc result = 0;
+    for (int i = 0; i < 64; ++i)
+      result += partial[i];
+    *output = result;
+  }
+}
+} // namespace
+
+#define DEFINE_SUM(name, type, acc)                                            \
+  extern "C" void klx_sum_##name(const double *input, void *output,            \
+                                 long long count, const long *layout,          \
+                                 int rank, XPUStream stream) {                 \
+    sum_double<type, acc><<<1, 64, stream>>>(                                  \
+        (const __global_ptr__ double *)input, (__global_ptr__ type *)output,   \
+        count, (const __global_ptr__ long long *)layout, rank);                \
+  }
+DEFINE_SUM(double, double, double)
+DEFINE_SUM(float, float, float)
+DEFINE_SUM(half, _Float16, float)
+DEFINE_SUM(bfloat16, __bf16, float)
+DEFINE_SUM(long, long long, unsigned long long)
+DEFINE_SUM(int, int, unsigned int)
+DEFINE_SUM(short, short, unsigned int)
+DEFINE_SUM(char, signed char, unsigned int)
+DEFINE_SUM(byte, unsigned char, unsigned int)
+DEFINE_SUM(bool, bool, unsigned int)
+#undef DEFINE_SUM
+
+namespace {
 template <typename T> __device__ inline T magnitude(T x) {
   return x < 0 ? -x : x;
 }

@@ -32,14 +32,25 @@ harness to run it is
 The FlagGems cohort has **not** been revalidated on the P800 — its route is a
 follow-up (see [FlagGems on Kunlunxin](#flaggems-on-kunlunxin)).
 
+## XDNN in CI
+
+The P800 job prefers an explicit `XDNN_ROOT` or a complete SDK under
+`XPU_ROOT`. The pinned image also supplies XDNN alongside XMLIR. The CI
+hook verifies a digest of two header trees and six shared libraries, then
+stages just those files under the job's temporary directory. The isolated
+interpreter uses official CPU PyTorch. Neither Python modules nor vendor
+PyTorch libraries are added to its search paths. When changing the image,
+review the native dependency list and update the digest in
+`.github/scripts/stage_kunlunxin_xdnn.sh`. Missing or mismatched SDK files
+fail setup.
+
 ## Building without XDNN
 
 Set `FLAGOS_BUILD_VENDOR=0` to build with the XPU runtime, official CPU
 PyTorch and FlagGems when a standalone XDNN installation is unavailable.
-CI selects this mode automatically when the SDK lacks the header or library.
 The wheel keeps the measured operators registered by the independent FlagGems
-fragment and the XRE kernels for real FP32/FP64 eigenvalues, LDL factorization
-and FP64 in-place inverse erf. Building these kernels requires the XPU Clang
+fragment and the XRE kernels for real FP32/FP64 eigenvalues, LDL factorization,
+FP64 full-tensor sum and FP64 in-place inverse erf. Building these kernels requires the XPU Clang
 included in the pinned FlagTree wheel. Set the CMake cache variable
 `FLAGOS_XPU_CLANG` to select an equivalent compiler explicitly. The solvers
 use one core per matrix and target small dense problems. Complex inputs are

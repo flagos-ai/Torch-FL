@@ -372,8 +372,9 @@ def test_kunlunxin_linalg_uses_xpu_with_and_without_xdnn():
         assert f"{op} = kunlunxin" in conf
         staged = g.render_kunlunxin_without_xdnn({op: "kunlunxin"})
         assert f"{op} = kunlunxin" in staged.splitlines()
-    assert "erfinv_" not in claims
-    assert "erfinv_ = flaggems; Double:kunlunxin  # kunlunxin" in conf
+    for op in ("erfinv_", "sum"):
+        assert op not in claims
+        assert f"{op} = flaggems; Double:kunlunxin  # kunlunxin" in conf
 
 
 def test_native_measured_python_ops_is_bounded_by_the_ceiling(monkeypatch):

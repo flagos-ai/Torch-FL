@@ -5,6 +5,7 @@
 
 #include <ATen/MemoryOverlap.h>
 #include <ATen/ops/empty.h>
+#include <ATen/ops/tensor.h>
 #include <c10/core/DeviceGuard.h>
 
 namespace at::native::flagos {
@@ -12,6 +13,71 @@ namespace {
 
 // XPU Clang records the asynchronous launch status in this thread-local.
 extern "C" __thread int g_xpu_launch_error;
+using SumLauncher = void(const double *, void *, long long, const int64_t *,
+                         int, XPUStream);
+extern "C" {
+SumLauncher klx_sum_double;
+SumLauncher klx_sum_float;
+SumLauncher klx_sum_half;
+SumLauncher klx_sum_bfloat16;
+SumLauncher klx_sum_long;
+SumLauncher klx_sum_int;
+SumLauncher klx_sum_short;
+SumLauncher klx_sum_char;
+SumLauncher klx_sum_byte;
+SumLauncher klx_sum_bool;
+}
+
+SumLauncher *sum_launcher(ScalarType dtype) {
+  switch (dtype) {
+  case kDouble:
+    return klx_sum_double;
+  case kFloat:
+    return klx_sum_float;
+  case kHalf:
+    return klx_sum_half;
+  case kBFloat16:
+    return klx_sum_bfloat16;
+  case kLong:
+    return klx_sum_long;
+  case kInt:
+    return klx_sum_int;
+  case kShort:
+    return klx_sum_short;
+  case kChar:
+    return klx_sum_char;
+  case kByte:
+    return klx_sum_byte;
+  case kBool:
+    return klx_sum_bool;
+  default:
+    TORCH_CHECK(false, "Unsupported Kunlunxin sum output dtype: ", dtype);
+  }
+}
+
+Tensor XpuSum(const Tensor &self, std::optional<ScalarType> dtype) {
+  const c10::DeviceGuard guard(self.device());
+  TORCH_CHECK(self.scalar_type() == kDouble, "Native XPU sum expects float64");
+  const auto out_dtype = dtype.value_or(kDouble);
+  auto result = at::empty({}, self.options().dtype(out_dtype));
+  // Dense transposes can reduce in storage order. Slices and expanded views
+  // need the original sizes and strides to find each logical element.
+  Tensor layout;
+  if (self.numel() && !self.is_non_overlapping_and_dense()) {
+    auto geometry = self.sizes().vec();
+    geometry.insert(geometry.end(), self.strides().begin(),
+                    self.strides().end());
+    layout = at::tensor(geometry, at::dtype(kLong)).to(self.device());
+  }
+  sum_launcher(out_dtype)(
+      self.const_data_ptr<double>(), result.data_ptr(), self.numel(),
+      layout.defined() ? layout.const_data_ptr<int64_t>() : nullptr,
+      layout.defined() ? self.dim() : 0, kunlunxin::GetCurrentXpuStream());
+  TORCH_CHECK(!g_xpu_launch_error,
+              "XPU sum launch failed: ", g_xpu_launch_error);
+  return result;
+}
+
 extern "C" void klx_ldl(const void *, long long, long long, void *, int *,
                         int *, int, bool, XPUStream);
 extern "C" void klx_eig(const void *, long long, long long, void *, double *,
@@ -126,6 +192,7 @@ Tensor &XpuErfinvInplace(Tensor &self) {
 }
 } // namespace
 
+REGISTER_IMPL_TO_DISPATCHER(SumFn, sum_dispatcher, Backend::kKunlunxin, XpuSum)
 REGISTER_IMPL_TO_DISPATCHER(ErfinvInplaceFn, erfinv_inplace_dispatcher,
                             Backend::kKunlunxin, XpuErfinvInplace)
 REGISTER_IMPL_TO_DISPATCHER(PrivLinalgEigvalsFn, priv_linalg_eigvals_dispatcher,

@@ -1405,6 +1405,7 @@ def test_kunlunxin_without_xdnn(monkeypatch, tmp_path, clean_kernel_env, inplace
         "_linalg_eigvals = kunlunxin",
         "linalg_ldl_factor_ex = kunlunxin",
         "erfinv_ = flaggems; Double:kunlunxin",
+        "sum = flaggems; Double:kunlunxin",
     }
     assert "add_.Tensor = none" in routes
     assert " = flaggems" in routes

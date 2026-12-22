@@ -2478,6 +2478,7 @@ NATIVE_KERNEL_PREFERRED = {"iluvatar", "cambricon", "kunlunxin"}
 KUNLUNXIN_LONG_COMPARISONS = frozenset({"eq.Tensor", "le.Tensor", "ne.Tensor"})
 KUNLUNXIN_DTYPE_ROUTES = {
     "erfinv_": "Double:kunlunxin",
+    "sum": "Double:kunlunxin",
     **{op: "Long:kunlunxin" for op in KUNLUNXIN_LONG_COMPARISONS},
     "add_.Tensor": "BFloat16:kunlunxin",
     "embedding_dense_backward": "BFloat16:kunlunxin",

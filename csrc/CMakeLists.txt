@@ -717,7 +717,7 @@ elseif(_flagos_is_kunlunxin)
   set(_dense_dir "${CMAKE_CURRENT_SOURCE_DIR}/aten/backends/kunlunxin")
   set(_dense_obj "${CMAKE_CURRENT_BINARY_DIR}/kunlunxin_dense.o")
   add_custom_command(OUTPUT "${_dense_obj}"
-    COMMAND "${FLAGOS_XPU_CLANG}" -x xpu --xpu-arch=xpu3 -O2 -fPIC
+    COMMAND "${FLAGOS_XPU_CLANG}" -x xpu --xpu-arch=xpu3 -std=c++17 -O2 -fPIC
       "-I${XPU_ROOT}/include" -c "${_dense_dir}/dense.xpu" -o "${_dense_obj}"
     DEPENDS "${_dense_dir}/dense.xpu" "${FLAGOS_XPU_CLANG}" VERBATIM)
   target_sources(${LIBRARY_NAME} PRIVATE "${_dense_obj}")

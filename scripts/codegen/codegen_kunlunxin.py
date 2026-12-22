@@ -42,7 +42,7 @@ REPO = Path(__file__).resolve().parent.parent.parent
 OUT_CC = REPO / "csrc/aten/backends/kunlunxin/generated/kunlunxin_kernels.cc"
 OUT_INC = REPO / "csrc/aten/backends/kunlunxin/generated/kunlunxin_register.inc"
 OUT_BASE = OUT_INC.with_name("kunlunxin_base_register.inc")
-XPU_RUNTIME_OPS = ("_linalg_eigvals", "erfinv_", "linalg_ldl_factor_ex")
+XPU_RUNTIME_OPS = ("_linalg_eigvals", "erfinv_", "linalg_ldl_factor_ex", "sum")
 REGISTER_INC = REPO / "csrc/aten/generated/register.inc"
 
 # ---------------------------------------------------------------------------
