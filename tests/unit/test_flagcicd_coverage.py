@@ -910,6 +910,64 @@ def test_platform_accepts_cpu_coverage_only_for_matching_run_and_source(
         )
 
 
+@pytest.mark.parametrize("variant", ["codegen", "agnostic"])
+def test_inconsistent_cpu_lines_reject_the_entire_input(cpu_coverage, variant):
+    reports, source = cpu_coverage
+    artifact = install_cpu_report(reports, source, variant)
+    payload = json.loads(artifact.read_text())
+    files = payload["report"]["files"]
+    # Put a valid gain before a corrupt record to check atomic rejection.
+    init = files["torch_fl/__init__.py"] = files.pop("torch_fl/__init__.py")
+    init["missing_lines"] = [999]
+    init["summary"]["covered_lines"] = 0
+    artifact.write_text(json.dumps(payload))
+    report = _merge(reports, platform="apple")
+    assert report["files"]["torch_fl/model.py"]["missing_lines"] == [4, 7]
+    assert not _metadata(reports)["complete"]
+    assert variant in _metadata(reports)["missing_coverage_inputs"]
+
+    # Preserve the summary counts while inventing a hit and a missing line.
+    init["missing_lines"] = []
+    init["summary"]["covered_lines"] = 1
+    model = files["torch_fl/model.py"]
+    model["executed_lines"].append(7)
+    model["missing_lines"].remove(7)
+    model["missing_lines"].append(999)
+    artifact.write_text(json.dumps(payload))
+    report = _merge(reports, platform="apple")
+    assert report["files"]["torch_fl/model.py"]["missing_lines"] == [4, 7]
+    assert variant not in _metadata(reports)["coverage_inputs"]
+    assert not _metadata(reports)["complete"]
+    diagnostic = json.loads((reports / "apple-experiment.json").read_text())
+    assert diagnostic[variant]["reason"] == "invalid_report"
+
+    other = "agnostic" if variant == "codegen" else "codegen"
+    install_cpu_report(reports, source, other)
+    report = _merge(reports, platform="apple")
+    assert report["files"]["torch_fl/model.py"]["missing_lines"] == [7]
+    assert _metadata(reports)["coverage_inputs"] == ["ordinary", other]
+    assert not _metadata(reports)["complete"]
+
+
+def test_coverage_delta_ignores_non_statement_traces(tmp_path):
+    package = tmp_path / "torch_fl"
+    package.mkdir()
+    (package / "model.py").write_text("a = 1\n\nb = 2\n")
+    name = "torch_fl/model.py"
+    base = {
+        "summary": {"num_statements": 2, "covered_lines": 1},
+        "executed_lines": [0, 1, 2],
+        "missing_lines": [3],
+        "excluded_lines": [],
+    }
+    extra = {**base, "executed_lines": [0, 2, 3], "missing_lines": [1]}
+    hashes = REPORTING.source_hashes([name], package)
+    delta = REPORTING.coverage_delta(
+        {name: base}, {name: extra}, hashes, hashes, {name: {3}}, package=package
+    )
+    assert delta["new_lines_by_file"] == {name: [3]}
+
+
 def test_planned_cpu_inputs_require_matching_execution_but_allow_overlap(cpu_coverage):
     reports, source = cpu_coverage
     # Both inputs hit the same statements. Only the first can raise coverage.

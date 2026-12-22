@@ -379,7 +379,9 @@ def read_source_coverage(directory, run, variant, artifact=None):
     return report, {"complete": True, "sessions": []}, hashes
 
 
-def coverage_delta(base_files, extra_files, base_hashes, extra_hashes, remaining):
+def coverage_delta(
+    base_files, extra_files, base_hashes, extra_hashes, remaining, *, package
+):
     """Find executed lines that are still missing in the ordinary wheel."""
     omitted, new_lines = {}, {}
     matched = False
@@ -397,27 +399,35 @@ def coverage_delta(base_files, extra_files, base_hashes, extra_hashes, remaining
         ):
             omitted[name] = "different_statements"
             continue
-        if not extra["summary"]["covered_lines"]:
-            continue
-        if not set(extra["executed_lines"]).intersection(
-            set(base["missing_lines"]).union(base["executed_lines"]) - {0}
+        # Coverage.py can trace non-statements (including line zero). Only
+        # the installed wheel can resolve an ambiguous statement inventory.
+        statements = set(base["missing_lines"]).union(base["executed_lines"]) - {0}
+        if len(statements) != base["summary"]["num_statements"]:
+            import coverage
+
+            analyzer = coverage.Coverage(config_file=False)
+            statements = set(analyzer.analysis2(str(package.parent / name))[1])
+        hits = statements.intersection(extra["executed_lines"])
+        if len(hits) != extra["summary"]["covered_lines"] or statements - hits != set(
+            extra["missing_lines"]
         ):
-            omitted[name] = "different_statements"
+            return {"available": False, "reason": "invalid_report", "file": name}
+        if not hits:
             continue
         # Repeated execution is valid evidence even when it adds no new lines.
         matched = True
-        # Traced lines can include non-statements. Missing lines are drawn from
-        # coverage.py's executable statement set.
-        added = remaining[name].intersection(extra["executed_lines"])
+        added = remaining[name].intersection(hits)
         if added:
             new_lines[name] = sorted(added)
-            remaining[name].difference_update(added)
     if not matched:
         return {
             "available": False,
             "reason": "no_matching_execution",
             "omitted_files": omitted,
         }
+    # Commit the delta only after every matching file passed validation.
+    for name, lines in new_lines.items():
+        remaining[name].difference_update(lines)
     return {
         "available": True,
         "added_lines": sum(map(len, new_lines.values())),
@@ -500,7 +510,7 @@ def merge_coverage_inputs(directory, output, ordinary, run, variants, artifacts)
         if extra_metadata["complete"]:
             result["source_sha256"][variant] = extra_hashes
             result[variant] = coverage_delta(
-                files, extra["files"], hashes, extra_hashes, remaining
+                files, extra["files"], hashes, extra_hashes, remaining, package=package
             )
         else:
             result[variant] = {"available": False, "reason": "incomplete_evidence"}
