@@ -5433,6 +5433,10 @@ at::Tensor WhereSelfKernelPython(const at::Tensor & condition, const at::Tensor 
 
 static TypedSourceSlot WhereSelfOutFnSource("aten::where.self_out", "flag_gems.where_self_out", "3d862b5014f81770d835d342474cce501c0f4c71af21a9cc37bf93ab92b255b1", "{\"abi\": \"3d862b5014f81770d835d342474cce501c0f4c71af21a9cc37bf93ab92b255b1\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.where_self_out\", \"op\": \"aten::where.self_out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & WhereSelfOutKernelPython(const at::Tensor & condition, const at::Tensor & self, const at::Tensor & other, at::Tensor & out) {
+  if (out.numel() == 0) {
+    const auto values = at::infer_size(self.sizes(), other.sizes());
+    at::native::resize_output(out, at::infer_size(condition.sizes(), values));
+  }
   WhereSelfOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.where_self_out", {condition, self, other, out}); }, static_cast<const at::Tensor&>(condition), static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other), static_cast<const at::Tensor&>(out));
   return out;
 }

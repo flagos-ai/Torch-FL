@@ -8,6 +8,22 @@ import torch_fl  # noqa: F401
 
 
 @pytest.mark.anyplatform
+def test_where_broadcast_resizes_empty_out():
+    condition = torch.tensor([True, False]).reshape(2, 1, 1)
+    left = torch.arange(3, dtype=torch.float32).reshape(3, 1)
+    right = torch.arange(4, dtype=torch.float32) + 10
+    expected = torch.where(condition, left, right)
+    out = torch.empty(0, device="flagos:0", dtype=left.dtype)
+    inputs = [tensor.to(out.device) for tensor in (condition, left, right)]
+    result = torch.where(*inputs, out=out)
+    assert result is out
+    assert result.device == inputs[0].device
+    assert result.shape == expected.shape
+    assert result.dtype == expected.dtype
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_metadata_views_keep_device_storage():
     host = torch.arange(24, dtype=torch.float32)
     device = host.to("flagos:0")
