@@ -12,13 +12,21 @@ if [[ "${GITHUB_ACTIONS:-}" != true ||
   exit 1
 fi
 
+probe="$(mktemp -d)"
+trap 'rm -rf "$probe"' EXIT
+cat > "$probe/check.cu" <<'CUDA'
+#include <cuda_runtime.h>
+#include <cub/version.cuh>
+#include <cublas_v2.h>
+#include <curand_kernel.h>
+#include <cusolverDn.h>
+#include <cusparse.h>
+__global__ void check_toolkit() {}
+CUDA
+
 toolkit_ready() {
-  local header
   [[ -x "$CUDA_HOME/bin/nvcc" ]] || return 1
-  command -v g++ >/dev/null || return 1
-  for header in cuda_runtime.h cub/version.cuh cublas_v2.h curand_kernel.h cusolverDn.h cusparse.h; do
-    [[ -f "$CUDA_HOME/include/$header" ]] || return 1
-  done
+  "$CUDA_HOME/bin/nvcc" -std=c++17 -arch=sm_80 -c "$probe/check.cu" -o "$probe/check.o"
 }
 
 if ! toolkit_ready; then
@@ -37,9 +45,10 @@ if ! toolkit_ready; then
   apt-get -o Acquire::Retries=2 install -y --no-install-recommends \
     g++ cuda-nvcc-13-3 cuda-cudart-dev-13-3 cuda-cccl-13-3 cuda-cupti-dev-13-3 \
     "${math_deps[@]}"
+  toolkit_ready
 fi
 
-if ! toolkit_ready || ! "$CUDA_HOME/bin/nvcc" --version | grep -E 'release 13\.3,'; then
+if ! "$CUDA_HOME/bin/nvcc" --version | grep -E 'release 13\.3,'; then
   echo "::error::Missing or incompatible CUDA 13.3 development toolkit at $CUDA_HOME" >&2
   exit 1
 fi

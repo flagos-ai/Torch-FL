@@ -208,20 +208,13 @@ def test_nvidia_toolkit_provisioning(tmp_path, case):
     apt.chmod(0o755)
     version = "12.9" if case == "wrong" else "13.3"
     compiler = home / "compiler" if case == "missing" else tools / "nvcc"
-    compiler.write_text(f"#!/bin/sh\necho 'release {version}, V{version}.0'\n")
+    compiler.write_text(
+        "#!/bin/bash\n"
+        f'if [[ "$1" == --version ]]; then echo "release {version}, V{version}.0"; exit; fi\n'
+        '[[ "$3" == -c ]] && grep -q "cub/version.cuh" "$4" || exit 2\n'
+        + ("exit 1\n" if case == "incomplete" else "exit 0\n")
+    )
     compiler.chmod(0o755)
-    for header in (
-        "cuda_runtime.h",
-        "cub/version.cuh",
-        "cublas_v2.h",
-        "curand_kernel.h",
-        "cusolverDn.h",
-        "cusparse.h",
-    ):
-        path = home / "include" / header
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if case != "incomplete":
-            path.touch()
     result = subprocess.run(
         ["bash", str(ROOT / ".github/scripts/prepare_nvidia_toolkit.sh")],
         env={
