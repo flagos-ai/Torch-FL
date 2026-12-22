@@ -184,6 +184,61 @@ def test_reintroduced_untracked_plugin(monkeypatch):
         ci.verify("2.10.0")
 
 
+@pytest.mark.parametrize("case", ["ready", "missing", "wrong", "outside", "incomplete"])
+def test_nvidia_toolkit_provisioning(tmp_path, case):
+    import yaml
+
+    image = yaml.safe_load((ROOT / ".github/configs/nvidia.yml").read_text())[
+        "ci_image"
+    ]
+    home = tmp_path / "cuda"
+    tools = home / "bin"
+    tools.mkdir(parents=True)
+    apt = tools / "apt-get"
+    apt.write_text(
+        '#!/bin/bash\necho "$*" >> "$CUDA_HOME/calls"\n'
+        'if [[ "$*" == *install* && -e "$CUDA_HOME/compiler" ]]; then\n'
+        '  mv "$CUDA_HOME/compiler" "$CUDA_HOME/bin/nvcc"\nfi\n'
+    )
+    apt.chmod(0o755)
+    version = "12.9" if case == "wrong" else "13.3"
+    compiler = home / "compiler" if case == "missing" else tools / "nvcc"
+    compiler.write_text(f"#!/bin/sh\necho 'release {version}, V{version}.0'\n")
+    compiler.chmod(0o755)
+    for header in (
+        "cuda_runtime.h",
+        "cub/version.cuh",
+        "cublas_v2.h",
+        "curand_kernel.h",
+        "cusolverDn.h",
+        "cusparse.h",
+    ):
+        path = home / "include" / header
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if case != "incomplete":
+            path.touch()
+    result = subprocess.run(
+        ["bash", str(ROOT / ".github/scripts/prepare_nvidia_toolkit.sh")],
+        env={
+            "PATH": f"{tools}:/usr/bin:/bin",
+            "GITHUB_ACTIONS": "false" if case == "outside" else "true",
+            "TORCH_FL_CI_IMAGE": image,
+            "CUDA_HOME": str(home),
+            "CUDA_VERSION": "13.3.0",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) == (case in ("ready", "missing")), result.stderr
+    calls = home / "calls"
+    if case in ("missing", "incomplete"):
+        packages = calls.read_text()
+        assert "cuda-nvcc-13-3" in packages
+        assert "torch" not in packages and "cuda-drivers" not in packages
+    else:
+        assert not calls.exists()
+
+
 def test_nvidia_uses_project_pin_after_setup():
     import yaml
 

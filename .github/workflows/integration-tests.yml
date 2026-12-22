@@ -355,6 +355,12 @@ jobs:
             exit "$status"
           }
 
+      - name: Prepare NVIDIA CUDA build tools
+        if: inputs.platform == 'nvidia' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
+        env:
+          TORCH_FL_CI_IMAGE: ${{ needs.configuration.outputs.ci_image }}
+        run: bash .github/scripts/prepare_nvidia_toolkit.sh
+
       # Kunlunxin's image ships no `build` module, and a missing one does not
       # fail cleanly: the checkout's own CMake `build/` directory shadows it as
       # a namespace package. Empty for every other platform.
