@@ -194,6 +194,11 @@ def test_nvidia_toolkit_provisioning(tmp_path, case):
     home = tmp_path / "cuda"
     tools = home / "bin"
     tools.mkdir(parents=True)
+    query = tools / "dpkg-query"
+    query.write_text(
+        '#!/bin/bash\n[[ "${!#}" == libcublas-13-3 ]] || exit 1\necho 13.5.1.27-1\n'
+    )
+    query.chmod(0o755)
     apt = tools / "apt-get"
     apt.write_text(
         '#!/bin/bash\necho "$*" >> "$CUDA_HOME/calls"\n'
@@ -234,6 +239,8 @@ def test_nvidia_toolkit_provisioning(tmp_path, case):
     if case in ("missing", "incomplete"):
         packages = calls.read_text()
         assert "cuda-nvcc-13-3" in packages
+        assert "libcublas-dev-13-3=13.5.1.27-1" in packages.split()
+        assert "libcurand-dev-13-3" in packages.split()
         assert "torch" not in packages and "cuda-drivers" not in packages
     else:
         assert not calls.exists()

@@ -23,10 +23,20 @@ toolkit_ready() {
 
 if ! toolkit_ready; then
   export DEBIAN_FRONTEND=noninteractive
+  # The runtime image holds cuBLAS. Newer development packages in the same
+  # CUDA minor line can require a different runtime revision.
+  math_deps=()
+  for library in libcublas libcurand libcusolver libcusparse; do
+    package="${library}-dev-13-3"
+    if version="$(dpkg-query -W -f='${Version}' "${library}-13-3" 2>/dev/null)" && [[ -n "$version" ]]; then
+      package+="=$version"
+    fi
+    math_deps+=("$package")
+  done
   apt-get -o Acquire::Retries=2 update -qq
   apt-get -o Acquire::Retries=2 install -y --no-install-recommends \
     g++ cuda-nvcc-13-3 cuda-cudart-dev-13-3 cuda-cccl-13-3 cuda-cupti-dev-13-3 \
-    libcublas-dev-13-3 libcurand-dev-13-3 libcusolver-dev-13-3 libcusparse-dev-13-3
+    "${math_deps[@]}"
 fi
 
 if ! toolkit_ready || ! "$CUDA_HOME/bin/nvcc" --version | grep -E 'release 13\.3,'; then
