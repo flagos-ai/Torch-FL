@@ -58,6 +58,20 @@ def test_concat_strided_tensors(dtype):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("step", [1, 2])
+def test_slice_backward_restores_interior_and_padding(step):
+    shape = (2, 8, 5)
+    values = torch.arange(1, 81, dtype=torch.float32).reshape(shape)
+    grad = values[:, 1:7:step, :].contiguous()
+    device_grad = grad.to("flagos:0")
+    args = (shape, 1, 1, 7, step)
+    op = torch.ops.aten.slice_backward.default
+    actual = op(device_grad, *args)
+    assert actual.device == device_grad.device
+    torch.testing.assert_close(actual.cpu(), op(grad, *args), rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_nonzero_resolves_grid_for_expanded_mask():
     host = (torch.arange(31) % 7 == 0).reshape(1, 31, 1)
     device = host.to("flagos:0").expand(1, 31, 257)
