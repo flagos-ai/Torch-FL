@@ -40,6 +40,15 @@ def test_strip_image_torch_paths_without_vendor_python():
     assert result.stdout == "/opt/sdk:/usr/lib"
 
 
+def test_kunlunxin_sdk_is_staged_before_image_cleanup():
+    scripts = ROOT / ".github/scripts"
+    setup = (scripts / "set_env.sh").read_text()
+    sdk = (scripts / "lib/kunlunxin_sdk.sh").read_text()
+    stage = setup.index('source "$REPO_ROOT/.github/scripts/lib/kunlunxin_sdk.sh"')
+    assert stage < setup.index('ci_cpu_torch.py" remove')
+    assert "stage_kunlunxin_xdnn.sh" in sdk
+
+
 def test_remove_rejects_host(monkeypatch):
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setattr(sys, "prefix", "/usr")

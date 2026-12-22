@@ -959,6 +959,9 @@ def stage_python_hosts(
     # from physical source strides. Hygon also uses aminmax.out for bounds.
     # Compile the wheel's stride-aware common hosts for these paths (#895).
     providers = {}
+    if vendor == "kunlunxin" and "erfinv_" in seed_functions:
+        # Match the generic provider selected by the eager wrapper (#1141).
+        providers["erfinv_"] = importlib.import_module("flag_gems.ops.erfinv_").erfinv_
     if vendor in ("hygon", "cambricon"):
         common = importlib.import_module("flag_gems.ops.index_add")
         providers["index_add_"] = common.index_add_

@@ -20,9 +20,8 @@
 //
 // Do not hand-edit. Regenerate after changing that set:
 //   python3 scripts/codegen/codegen_kunlunxin_flaggems.py
-// Total: 246 ops registered here, 39 further FlagGems ops already claimed by kunlunxin_register.inc.
+// Total: 242 ops registered here, 43 further FlagGems ops already claimed by kunlunxin_register.inc.
 
-  m.impl("_linalg_eigvals", WrapperPrivLinalgEigvals);
   m.impl("_prelu_kernel", WrapperPrivPreluKernel);
   m.impl("abs", WrapperAbs);
   m.impl("abs_", WrapperAbsInplace);
@@ -87,7 +86,6 @@
   m.impl("eq_.Scalar", WrapperEqInplaceScalar);
   m.impl("eq_.Tensor", WrapperEqInplaceTensor);
   m.impl("erf_", WrapperErfInplace);
-  m.impl("erfinv_", WrapperErfinvInplace);
   m.impl("exp.out", WrapperExpOut);
   m.impl("exp2", WrapperExp2);
   m.impl("exp2_", WrapperExp2Inplace);
@@ -145,7 +143,6 @@
   m.impl("lerp.Tensor", WrapperLerpTensor);
   m.impl("lerp_.Scalar", WrapperLerpInplaceScalar);
   m.impl("lerp_.Tensor", WrapperLerpInplaceTensor);
-  m.impl("linalg_ldl_factor_ex", WrapperLinalgLdlFactorEx);
   m.impl("linalg_vector_norm", WrapperLinalgVectorNorm);
   m.impl("linspace", WrapperLinspace);
   m.impl("log10", WrapperLog10);
@@ -242,7 +239,6 @@
   m.impl("std.correction", WrapperStdCorrection);
   m.impl("sub.Tensor", WrapperSubTensor);
   m.impl("sub_.Tensor", WrapperSubInplaceTensor);
-  m.impl("sum", WrapperSum);
   m.impl("sum.IntList_out", WrapperSumIntlistOut);
   m.impl("take", WrapperTake);
   m.impl("take.out", WrapperTakeOut);

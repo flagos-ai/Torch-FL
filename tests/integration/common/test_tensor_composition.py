@@ -96,6 +96,109 @@ def test_index_copy_preserves_output_layout():
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("count", [0, 64, 79])
+def test_double_sum_strided_and_accumulation(count):
+    host = torch.arange(count * 2, dtype=torch.float64) / 8
+    if count:
+        host[0:6:2] = torch.tensor([2**30, 1, -(2**30)], dtype=torch.float64)
+    device = host.to("flagos:0")
+    result = device[::2].sum()
+    assert result.device == device.device
+    torch.testing.assert_close(result.cpu(), host[::2].sum(), atol=0, rtol=0)
+
+
+@pytest.mark.anyplatform
+def test_eigvals_complex_conjugate_pair():
+    host = torch.tensor([[0.0, -2.0], [2.0, 0.0]])
+    matrix = host.to("flagos:0")
+    actual = torch.linalg.eigvals(matrix)
+    assert actual.device == matrix.device
+    expected = torch.linalg.eigvals(host)
+    # Eigenvalue order is unspecified.
+    values = actual.cpu()
+    torch.testing.assert_close(
+        values[values.imag.argsort()], expected[expected.imag.argsort()]
+    )
+
+
+@pytest.mark.anyplatform
+def test_eigvals_batched_transposed_dense():
+    # Known real spectrum, including a repeated eigenvalue in the second batch.
+    host = torch.tensor(
+        [
+            [[2.0, 1.0, 0.0], [1.0, 2.0, 1.0], [0.0, 1.0, 2.0]],
+            [[3.0, 1.0, 1.0], [1.0, 3.0, 1.0], [1.0, 1.0, 3.0]],
+        ]
+    )
+    matrix = host.to("flagos:0").transpose(-1, -2)
+    result = torch.linalg.eigvals(matrix)
+    assert result.device == matrix.device
+    expected = torch.linalg.eigvals(host.mT)
+    assert result.dtype == expected.dtype
+    actual = result.cpu()
+    torch.testing.assert_close(
+        actual.imag, torch.zeros_like(expected.imag), atol=2e-6, rtol=0
+    )
+    torch.testing.assert_close(actual.real.sort().values, expected.real.sort().values)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("step", [1, 2], ids=["contiguous", "strided"])
+def test_erfinv_inplace_domain_and_alias(step):
+    host = torch.tensor([-1.5, -1.0, -0.9980577, -0.5, 0.0, 0.5, 0.99999, 1.0, 2.0])
+    storage = torch.full((host.numel() * step,), -7.0)
+    storage[::step] = host
+    device = storage.to("flagos:0")
+    values = device[::step]
+    assert values.erfinv_() is values
+    storage[::step].erfinv_()
+    torch.testing.assert_close(device.cpu(), storage, equal_nan=True)
+
+
+@pytest.mark.anyplatform
+def test_ldl_factor_ex_batched_singular():
+    host = torch.stack([torch.eye(3), torch.zeros(3, 3)])
+    matrix = host.to("flagos:0").transpose(-1, -2)
+    result = torch.linalg.ldl_factor_ex(matrix)
+    torch.testing.assert_close(result.info.cpu(), torch.linalg.ldl_factor_ex(host).info)
+    with pytest.raises(RuntimeError):
+        torch.linalg.ldl_factor_ex(matrix, check_errors=True)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("n", [6, 32])
+@pytest.mark.parametrize("indefinite", [False, True], ids=["spd", "indefinite"])
+def test_ldl_factor_ex_solve_residual(n, indefinite):
+    host = torch.diag(torch.arange(1, n + 1, dtype=torch.float32))
+    if indefinite:
+        # Force a 2x2 pivot with a row interchange.
+        host[0, 0] = host[-1, -1] = 0
+        host[0, -1] = host[-1, 0] = 2
+    matrix = host.to("flagos:0")
+    result = torch.linalg.ldl_factor_ex(matrix)
+    reference = torch.linalg.ldl_factor_ex(host)
+    for actual, expected in zip(result, reference, strict=True):
+        assert actual.device == matrix.device
+        assert actual.dtype == expected.dtype
+        assert actual.shape == expected.shape
+    ld, pivots, info = (t.cpu() for t in result)
+    torch.testing.assert_close(info, reference.info)
+    # Validate the LAPACK pivot encoding before giving it to the CPU solver.
+    indices = pivots.tolist()
+    i = 0
+    while i < n:
+        pivot = indices[i]
+        if pivot < 0:
+            assert i + 1 < n and indices[i + 1] == pivot
+            i += 1
+        assert i + 1 <= abs(pivot) <= n
+        i += 1
+    identity = torch.eye(n)
+    inverse = torch.linalg.ldl_solve(ld, pivots, identity)
+    torch.testing.assert_close(host @ inverse, identity)
+
+
+@pytest.mark.anyplatform
 def test_linear_solve_accepts_vector_and_matrix_rhs():
     matrix = torch.tensor([[2.0, 1.0], [1.0, -1.0]])
     vector = torch.tensor([3.0, 0.0])

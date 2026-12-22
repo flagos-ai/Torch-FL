@@ -362,6 +362,21 @@ def test_native_measured_python_ops_is_not_gated_on_the_platform_set(monkeypatch
     assert g.native_measured_python_ops("kunlunxin") == measured
 
 
+def test_kunlunxin_linalg_uses_xpu_with_and_without_xdnn():
+    directory = REPO_ROOT / "csrc/aten/backends/kunlunxin/generated"
+    claims = g.registered_impls(directory / "kunlunxin_flaggems_register.inc")
+    conf = (CONF_DIR / "backends_kunlunxin.conf").read_text().splitlines()
+    for op in ("_linalg_eigvals", "linalg_ldl_factor_ex"):
+        assert op not in claims
+        assert op in g.vendor_native_ops("kunlunxin")
+        assert f"{op} = kunlunxin" in conf
+        staged = g.render_kunlunxin_without_xdnn({op: "kunlunxin"})
+        assert f"{op} = kunlunxin" in staged.splitlines()
+    for op in ("erfinv_", "sum"):
+        assert op not in claims
+        assert f"{op} = flaggems; Double:kunlunxin  # kunlunxin" in conf
+
+
 def test_native_measured_python_ops_is_bounded_by_the_ceiling(monkeypatch):
     """An op dropped from FLAGGEMS_PYTHON_OPS cannot linger on a measured route.
 

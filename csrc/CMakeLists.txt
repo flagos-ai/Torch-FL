@@ -706,6 +706,24 @@ elseif(_flagos_is_dcu)
     target_link_libraries(${LIBRARY_NAME} PRIVATE ${ROCTRACER_LIBRARY})
   endif()
 elseif(_flagos_is_kunlunxin)
+  # These solvers depend only on XRE and the XPU compiler shipped by FlagTree.
+  execute_process(COMMAND "${PYTHON_EXECUTABLE}" -c
+    "from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec('triton').origin).parent / 'backends/xpu/llvm19/bin/clang')"
+    OUTPUT_VARIABLE _xpu_clang OUTPUT_STRIP_TRAILING_WHITESPACE)
+  set(FLAGOS_XPU_CLANG "${_xpu_clang}" CACHE FILEPATH "Kunlunxin XPU Clang")
+  if(NOT EXISTS "${FLAGOS_XPU_CLANG}")
+    message(FATAL_ERROR "Install the Kunlunxin FlagTree wheel or set FLAGOS_XPU_CLANG")
+  endif()
+  set(_dense_dir "${CMAKE_CURRENT_SOURCE_DIR}/aten/backends/kunlunxin")
+  set(_dense_obj "${CMAKE_CURRENT_BINARY_DIR}/kunlunxin_dense.o")
+  add_custom_command(OUTPUT "${_dense_obj}"
+    COMMAND "${FLAGOS_XPU_CLANG}" -x xpu --xpu-arch=xpu3 -std=c++17 -O2 -fPIC
+      "-I${XPU_ROOT}/include" -c "${_dense_dir}/dense.xpu" -o "${_dense_obj}"
+    DEPENDS "${_dense_dir}/dense.xpu" "${FLAGOS_XPU_CLANG}" VERBATIM)
+  target_sources(${LIBRARY_NAME} PRIVATE "${_dense_obj}")
+  if(NOT FLAGOS_BUILD_VENDOR)
+    target_sources(${LIBRARY_NAME} PRIVATE "${_dense_dir}/dense.cc")
+  endif()
   # Kunlunxin is native, not CUDA-boxing: aten/backends/kunlunxin/ wraps the
   # vendor xdnn op library directly, so no tensor reaches the CUDA dispatch key
   # and the generated boxing kernels are not built. The runtime dependency is
