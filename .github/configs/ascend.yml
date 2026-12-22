@@ -53,7 +53,10 @@ integration_environment:
   FLAGCICD_NATIVE_HOST_DEFAULT: "1"
   FLAGCICD_ASCEND_PARALLEL_TESTS: "1"
 
+# Keep the image's editable compiler trees out of the Native Host wheel.
 container_options: >-
+  --tmpfs /opt/flagtree:ro,size=1m
+  --tmpfs /opt/triton:ro,size=1m
   --privileged
   --ipc=host
   --shm-size=512g

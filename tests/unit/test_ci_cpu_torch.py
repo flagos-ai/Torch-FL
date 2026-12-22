@@ -184,6 +184,37 @@ def test_reintroduced_untracked_plugin(monkeypatch):
         ci.verify("2.10.0")
 
 
+@pytest.mark.parametrize("actions", ["true", "false"])
+def test_setup_failure_preserves_status_and_hides_command(tmp_path, actions):
+    setup = (ROOT / ".github/scripts/set_env.sh").read_text()
+    hook = tmp_path / "hook.sh"
+    hook.write_text("fail() { bash -c 'exit 2' private-argument; }\nfail\n")
+    script = tmp_path / "setup.sh"
+    script.write_text(setup.split('PLATFORM=""', 1)[0] + 'source "$1"\n')
+    result = subprocess.run(
+        ["bash", str(script), str(hook)],
+        env={"PATH": "/usr/bin:/bin", "GITHUB_ACTIONS": actions},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert "private-argument" not in result.stderr
+    assert ("::error::CI setup failed at hook.sh:1 (exit 2)" in result.stderr) == (
+        actions == "true"
+    )
+
+
+@pytest.mark.parametrize("vendor", ["ascend", "hygon", "thead"])
+def test_native_host_masks_image_compilers(vendor):
+    import yaml
+
+    config = yaml.safe_load((ROOT / f".github/configs/{vendor}.yml").read_text())
+    options = config["container_options"].split()
+    mounts = {arg for flag, arg in zip(options, options[1:]) if flag == "--tmpfs"}
+    for path in ("/opt/flagtree", "/opt/triton"):
+        assert f"{path}:ro,size=1m" in mounts
+
+
 @pytest.mark.parametrize("shadow", ["", "metadata", "triton", "version"])
 def test_ppu_rejects_image_flagtree(monkeypatch, shadow):
     hook = (ROOT / ".github/scripts/hooks/set_env_thead.sh").read_text()

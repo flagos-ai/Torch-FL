@@ -29,6 +29,13 @@
 
 set -euo pipefail
 
+# Job logs can expire independently of check annotations. Report the source
+# location without exposing pip arguments or environment values.
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  set -E
+  trap 'echo "::error::CI setup failed at ${BASH_SOURCE[0]##*/}:$LINENO (exit $?)" >&2' ERR
+fi
+
 PLATFORM=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
