@@ -981,6 +981,23 @@ def discover_flaggems_ops(codegen_ops, funcs):
         # Respect version-condition (item[2]) if present.
         if len(item) > 2 and callable(item[2]) and not item[2]():
             continue
+        if op == "cosh.out":
+            # Both generic cosh_out(A, out) and Kunlunxin cosh_out(x, *, out=None)
+            # accept the output by name. Discovery may see either implementation.
+            import inspect
+
+            try:
+                inspect.signature(fn).bind(None, out=None)
+            except (TypeError, ValueError):
+                continue
+            if "out" not in _flaggems_gems_byname_params(fn):
+                continue
+            result[op] = (
+                _normalize_flaggems_qualname(fn),
+                "out_variant_gemskwout",
+                [("Tensor", "out")],
+            )
+            continue
         if op == "gather":
             # Published gather inserts optional out before sparse_grad. Forward
             # sparse_grad by name rather than into the out tensor slot.
@@ -3193,6 +3210,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("addmm", "functional_pure", {"beta", "alpha"}),
         ("addmm.out", "out_variant_gemskwout", {"beta", "alpha", "out"}),
         ("constant_pad_nd", "functional_pure", set()),
+        ("cosh.out", "out_variant_gemskwout", {"out"}),
         ("convolution_overrideable", "functional_pure", set()),
         ("mean.dim", "functional_pure", {"dtype"}),
         ("linalg_vector_norm", "functional_pure", {"dtype"}),
@@ -3252,6 +3270,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "addmm": "addmm",
                 "addmm.out": "addmm_out",
                 "constant_pad_nd": "constant_pad_nd",
+                "cosh.out": "cosh_out",
                 "convolution_overrideable": "convolution_overrideable",
                 "mean.dim": "mean_dim",
                 "min": "min",
