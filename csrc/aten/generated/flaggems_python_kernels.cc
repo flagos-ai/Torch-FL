@@ -683,9 +683,9 @@ at::Tensor AddbmmKernelPython(const at::Tensor & self, const at::Tensor & batch1
   return result;
 }
 
-static TypedSourceSlot AddbmmInplaceFnSource("aten::addbmm_", "flag_gems.addbmm_", "80d0f8b50bc3a6d35447078a3981c67800dbd8696e16a58b9959c84574d9f0ff", "{\"abi\": \"80d0f8b50bc3a6d35447078a3981c67800dbd8696e16a58b9959c84574d9f0ff\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.addbmm_\", \"op\": \"aten::addbmm_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
+static TypedSourceSlot AddbmmInplaceFnSource("aten::addbmm_", "flag_gems.addbmm_", "0d2600bd2fef0599496ea7578b67f1c7e7a55f5bcded8ac131ea60c069f7258a", "{\"abi\": \"0d2600bd2fef0599496ea7578b67f1c7e7a55f5bcded8ac131ea60c069f7258a\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"beta\", \"type\": \"at::Scalar\"}, {\"keyword\": \"alpha\", \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.addbmm_\", \"op\": \"aten::addbmm_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & AddbmmInplaceKernelPython(at::Tensor & self, const at::Tensor & batch1, const at::Tensor & batch2, const at::Scalar & beta, const at::Scalar & alpha) {
-  auto result = AddbmmInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.addbmm_", {self, batch1, batch2, beta, alpha}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(batch1), static_cast<const at::Tensor&>(batch2), static_cast<const at::Scalar&>(beta), static_cast<const at::Scalar&>(alpha));
+  auto result = AddbmmInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.addbmm_", {self, batch1, batch2}, {PyKwarg{"beta", beta}, PyKwarg{"alpha", alpha}}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(batch1), static_cast<const at::Tensor&>(batch2), static_cast<const at::Scalar&>(beta), static_cast<const at::Scalar&>(alpha));
   self.copy_(result);
   return self;
 }
@@ -1318,7 +1318,7 @@ at::Tensor BmmKernelPython(const at::Tensor & self, const at::Tensor & mat2) {
   return result;
 }
 
-static TypedSourceSlot BmmOutFnSource("aten::bmm.out", "flag_gems.bmm_out", "f5ebf2a91a07c2f05a3d1fc2a0946ca866fbb95122eca50e006ae433bee43ba1", "{\"abi\": \"f5ebf2a91a07c2f05a3d1fc2a0946ca866fbb95122eca50e006ae433bee43ba1\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.bmm_out\", \"op\": \"aten::bmm.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
+static TypedSourceSlot BmmOutFnSource("aten::bmm.out", "flag_gems.bmm_out", "f19077eadc07cf26eb5f47a0a6f6a1bec7cb02372f75d37c19d013a49793f42b", "{\"abi\": \"f19077eadc07cf26eb5f47a0a6f6a1bec7cb02372f75d37c19d013a49793f42b\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"out\", \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.bmm_out\", \"op\": \"aten::bmm.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & BmmOutKernelPython(const at::Tensor & self, const at::Tensor & mat2, at::Tensor & out) {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (auto result = ::flagos::nvidia::TryMatrixProduct(self, mat2, &out); result.defined())
@@ -1345,7 +1345,7 @@ at::Tensor & BmmOutKernelPython(const at::Tensor & self, const at::Tensor & mat2
   at::Tensor self_dotpad = self;
   at::Tensor mat2_dotpad = mat2;
   at::native::flagos::PadMatmulPairForDot(self_dotpad, mat2_dotpad);
-  BmmOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.bmm_out", {self_dotpad, mat2_dotpad, out}); }, static_cast<const at::Tensor&>(self_dotpad), static_cast<const at::Tensor&>(mat2_dotpad), static_cast<const at::Tensor&>(out));
+  BmmOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.bmm_out", {self_dotpad, mat2_dotpad}, {PyKwarg{"out", out}}); }, static_cast<const at::Tensor&>(self_dotpad), static_cast<const at::Tensor&>(mat2_dotpad), static_cast<const at::Tensor&>(out));
   return out;
 #endif
 }
@@ -1587,9 +1587,9 @@ at::Tensor CoshKernelPython(const at::Tensor & self) {
   return result;
 }
 
-static TypedSourceSlot CoshOutFnSource("aten::cosh.out", "flag_gems.cosh_out", "abe17487adf8283a23e1fa31d1d9d6cb899e5c150a24be5fbe467ca687b37b31", "{\"abi\": \"abe17487adf8283a23e1fa31d1d9d6cb899e5c150a24be5fbe467ca687b37b31\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.cosh_out\", \"op\": \"aten::cosh.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
+static TypedSourceSlot CoshOutFnSource("aten::cosh.out", "flag_gems.cosh_out", "0c7a32db8aca29b13aabc4bbc76b40dfc70adcb30996e8cf1516cdcc3fc8fc9a", "{\"abi\": \"0c7a32db8aca29b13aabc4bbc76b40dfc70adcb30996e8cf1516cdcc3fc8fc9a\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"out\", \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.cosh_out\", \"op\": \"aten::cosh.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & CoshOutKernelPython(const at::Tensor & self, at::Tensor & out) {
-  CoshOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.cosh_out", {self, out}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(out));
+  CoshOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.cosh_out", {self}, {PyKwarg{"out", out}}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(out));
   return out;
 }
 
@@ -2910,9 +2910,9 @@ at::Tensor LinalgHouseholderProductKernelPython(const at::Tensor & input, const 
   return result;
 }
 
-static TypedSourceSlot LinalgLdlFactorExFnSource("aten::linalg_ldl_factor_ex", "flag_gems.ldl_factor_ex", "54b6cddfcb21fe971abdcb66ecbc06fd67fa13b57591fd5405f28da662b615a2", "{\"abi\": \"54b6cddfcb21fe971abdcb66ecbc06fd67fa13b57591fd5405f28da662b615a2\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.ldl_factor_ex\", \"op\": \"aten::linalg_ldl_factor_ex\", \"outputs\": 3, \"result_type\": \"std::vector<at::Tensor>\"}");
+static TypedSourceSlot LinalgLdlFactorExFnSource("aten::linalg_ldl_factor_ex", "flag_gems.ldl_factor_ex", "ba6d704e39ba2dd18d1063a6cac9cd47b44ea54b87f58830687d011e5f82be78", "{\"abi\": \"ba6d704e39ba2dd18d1063a6cac9cd47b44ea54b87f58830687d011e5f82be78\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"hermitian\", \"type\": \"bool\"}, {\"keyword\": \"check_errors\", \"type\": \"bool\"}], \"host\": \"flag_gems.ldl_factor_ex\", \"op\": \"aten::linalg_ldl_factor_ex\", \"outputs\": 3, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor,at::Tensor> LinalgLdlFactorExKernelPython(const at::Tensor & self, bool hermitian, bool check_errors) {
-  auto result = LinalgLdlFactorExFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems.ldl_factor_ex", {self, hermitian, check_errors}, 3); }, static_cast<const at::Tensor&>(self), static_cast<const bool&>(hermitian), static_cast<const bool&>(check_errors));
+  auto result = LinalgLdlFactorExFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericKwTuple("flag_gems.ldl_factor_ex", {self}, {PyKwarg{"hermitian", hermitian}, PyKwarg{"check_errors", check_errors}}, 3); }, static_cast<const at::Tensor&>(self), static_cast<const bool&>(hermitian), static_cast<const bool&>(check_errors));
   UnboxToFlagos(result[0]);
   UnboxToFlagos(result[1]);
   UnboxToFlagos(result[2]);

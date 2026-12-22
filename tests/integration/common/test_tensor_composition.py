@@ -8,6 +8,19 @@ import torch_fl  # noqa: F401
 
 
 @pytest.mark.anyplatform
+def test_bmm_and_cosh_write_caller_outputs():
+    host = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4) / 16
+    device = host.to("flagos:0")
+    out = torch.empty((2, 3, 3), device=device.device, dtype=device.dtype)
+    result = torch.bmm(device, device.transpose(1, 2), out=out)
+    assert result is out
+    torch.testing.assert_close(out.cpu(), torch.bmm(host, host.transpose(1, 2)))
+    out = torch.empty_like(device)
+    assert torch.cosh(device, out=out) is out
+    torch.testing.assert_close(out.cpu(), torch.cosh(host))
+
+
+@pytest.mark.anyplatform
 def test_metadata_views_keep_device_storage():
     host = torch.arange(24, dtype=torch.float32)
     device = host.to("flagos:0")

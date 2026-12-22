@@ -38,8 +38,8 @@ _COMPILE_BEFORE_ENQUEUE = frozenset(
 )
 _INDEXED_REDUCTIONS = "torch_fl.compat.flaggems.reductions"
 _SINGLETON_TUNER_SOURCES = {
-    "flag_gems.flagtune.cost_model": "e50a33b2950f5170041ab03a54a19d355a7ac3b4610254e9f15b04f57e280a62",
-    "flag_gems.utils.libentry": "a6bcda6d615748d4ec1be4119f245e62002d5347a4b5e983a21cb6dff933d720",
+    "flag_gems.flagtune.inference.cost_model": "d3f2c358d5519871376087c3fb413e5cf34bb239dc817f348d53b73d9bd34ee2",
+    "flag_gems.utils.libentry": "aec5b31bc381486380c47a23d2c6c3200c33f58aeefb88a61530dad79793e34e",
 }
 
 # These configurations are shared by the published kernels. The launcher
