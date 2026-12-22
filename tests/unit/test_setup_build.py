@@ -1397,7 +1397,15 @@ def test_kunlunxin_without_xdnn(monkeypatch, tmp_path, clean_kernel_env, inplace
     record = runpy.run_path(str(package / "_build_config.py"))
     staged = package / record["BACKEND_CONFIG"]
     routes = staged.read_text()
-    assert " = kunlunxin" not in routes and ":kunlunxin" not in routes
+    assert {
+        line
+        for line in routes.splitlines()
+        if "kunlunxin" in line and not line.startswith("#")
+    } == {
+        "_linalg_eigvals = kunlunxin",
+        "linalg_ldl_factor_ex = kunlunxin",
+        "erfinv_ = flaggems; Double:kunlunxin",
+    }
     assert "add_.Tensor = none" in routes
     assert " = flaggems" in routes
     monkeypatch.setenv("FLAGOS_BUILD_VENDOR", "1")

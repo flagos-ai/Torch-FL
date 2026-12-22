@@ -117,7 +117,7 @@ PLATFORM_REGISTRATIONS = {
 }
 VENDORS = {}
 for _vendor, _registration in PLATFORM_REGISTRATIONS.items():
-    _native = _registration.get("base") or _registration.get("vendor")
+    _native = _registration.get("vendor") or _registration.get("base")
     # TsingMicro maintains its own sparse routing config.
     if _native and _vendor != "tsingmicro":
         _flaggems = _registration.get("flaggems")
@@ -2477,6 +2477,7 @@ NATIVE_KERNEL_PREFERRED = {"iluvatar", "cambricon", "kunlunxin"}
 # Other input dtypes keep the measured FlagGems routes.
 KUNLUNXIN_LONG_COMPARISONS = frozenset({"eq.Tensor", "le.Tensor", "ne.Tensor"})
 KUNLUNXIN_DTYPE_ROUTES = {
+    "erfinv_": "Double:kunlunxin",
     **{op: "Long:kunlunxin" for op in KUNLUNXIN_LONG_COMPARISONS},
     "add_.Tensor": "BFloat16:kunlunxin",
     "embedding_dense_backward": "BFloat16:kunlunxin",
@@ -3465,6 +3466,9 @@ def vendor_native_ops(vendor: str) -> set:
     """
     native_inc, _ = VENDORS[vendor]
     ops = registered_impls(CSRC_DIR / native_inc) | EXTRA_NATIVE.get(vendor, set())
+    base = PLATFORM_REGISTRATIONS[vendor].get("base")
+    if base and base != native_inc:
+        ops |= registered_impls(CSRC_DIR / base)
     if vendor == "mthreads":
         # Composite kernels register both eager dispatch keys in the generated TU.
         for name in ("musa_kernels.cc", "musa_foreach.cc"):
@@ -4215,13 +4219,19 @@ def build_all(conf_dir: Path) -> dict:
 
 
 def render_kunlunxin_without_xdnn(base: dict) -> str:
-    """Only the standalone FlagGems fragment is compiled without XDNN."""
+    """Keep the XRE kernels and standalone FlagGems fragment without XDNN."""
+    runtime = registered_impls(CSRC_DIR / PLATFORM_REGISTRATIONS["kunlunxin"]["base"])
     fragment = CSRC_DIR / "backends/kunlunxin/generated/kunlunxin_flaggems_register.inc"
     available = registered_impls(fragment) & native_measured_python_ops("kunlunxin")
-    routes = {
-        op: "flaggems" if op in available and route == "flaggems" else "none"
-        for op, route in base.items()
-    }
+    routes = {}
+    for op, route in base.items():
+        if op in runtime:
+            clause = KUNLUNXIN_DTYPE_ROUTES.get(op)
+            routes[op] = f"flaggems; {clause}" if clause else "kunlunxin"
+        else:
+            routes[op] = (
+                "flaggems" if op in available and route == "flaggems" else "none"
+            )
     return render("kunlunxin", "", routes, include_gap_notes=False)
 
 

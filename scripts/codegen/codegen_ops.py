@@ -2290,7 +2290,7 @@ def gen_flaggems_python_kernel(
                 "#if defined(USE_KUNLUNXIN)\n"
                 "  const auto dtype = self.scalar_type();\n"
                 "  if (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16)\n"
-                "    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::erfinv_>::call(self);\n"
+                '    TORCH_CHECK(false, "Kunlunxin FlagGems erfinv_ requires Float, Half or BFloat16");\n'
                 '  constexpr auto provider = "erfinv_";\n'
                 "#else\n"
                 f'  constexpr auto provider = "{gems_func}";\n'

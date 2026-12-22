@@ -110,6 +110,27 @@ def test_eigvals_complex_conjugate_pair():
 
 
 @pytest.mark.anyplatform
+def test_eigvals_batched_transposed_dense():
+    # Known real spectrum, including a repeated eigenvalue in the second batch.
+    host = torch.tensor(
+        [
+            [[2.0, 1.0, 0.0], [1.0, 2.0, 1.0], [0.0, 1.0, 2.0]],
+            [[3.0, 1.0, 1.0], [1.0, 3.0, 1.0], [1.0, 1.0, 3.0]],
+        ]
+    )
+    matrix = host.to("flagos:0").transpose(-1, -2)
+    result = torch.linalg.eigvals(matrix)
+    assert result.device == matrix.device
+    expected = torch.linalg.eigvals(host.mT)
+    assert result.dtype == expected.dtype
+    actual = result.cpu()
+    torch.testing.assert_close(
+        actual.imag, torch.zeros_like(expected.imag), atol=2e-6, rtol=0
+    )
+    torch.testing.assert_close(actual.real.sort().values, expected.real.sort().values)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("step", [1, 2], ids=["contiguous", "strided"])
 def test_erfinv_inplace_domain_and_alias(step):
     host = torch.tensor([-1.5, -1.0, -0.9980577, -0.5, 0.0, 0.5, 0.99999, 1.0, 2.0])
@@ -120,6 +141,16 @@ def test_erfinv_inplace_domain_and_alias(step):
     assert values.erfinv_() is values
     storage[::step].erfinv_()
     torch.testing.assert_close(device.cpu(), storage, equal_nan=True)
+
+
+@pytest.mark.anyplatform
+def test_ldl_factor_ex_batched_singular():
+    host = torch.stack([torch.eye(3), torch.zeros(3, 3)])
+    matrix = host.to("flagos:0").transpose(-1, -2)
+    result = torch.linalg.ldl_factor_ex(matrix)
+    torch.testing.assert_close(result.info.cpu(), torch.linalg.ldl_factor_ex(host).info)
+    with pytest.raises(RuntimeError):
+        torch.linalg.ldl_factor_ex(matrix, check_errors=True)
 
 
 @pytest.mark.anyplatform

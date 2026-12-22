@@ -1941,7 +1941,7 @@ at::Tensor & ErfinvInplaceKernelPython(at::Tensor & self) {
 #if defined(USE_KUNLUNXIN)
   const auto dtype = self.scalar_type();
   if (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16)
-    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::erfinv_>::call(self);
+    TORCH_CHECK(false, "Kunlunxin FlagGems erfinv_ requires Float, Half or BFloat16");
   constexpr auto provider = "erfinv_";
 #else
   constexpr auto provider = "flag_gems.erfinv_";

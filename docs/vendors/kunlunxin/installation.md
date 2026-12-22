@@ -38,7 +38,12 @@ Set `FLAGOS_BUILD_VENDOR=0` to build with the XPU runtime, official CPU
 PyTorch and FlagGems when a standalone XDNN installation is unavailable.
 CI selects this mode automatically when the SDK lacks the header or library.
 The wheel keeps the measured operators registered by the independent FlagGems
-fragment. Operators registered by XDNN, including mixed dtype routes, use
+fragment and the XRE kernels for real FP32/FP64 eigenvalues, LDL factorization
+and FP64 in-place inverse erf. Building these kernels requires the XPU Clang
+included in the pinned FlagTree wheel. Set the CMake cache variable
+`FLAGOS_XPU_CLANG` to select an equivalent compiler explicitly. The solvers
+use one core per matrix and target small dense problems. Complex inputs are
+unsupported. Operators requiring XDNN, including its mixed dtype routes, use
 `none` and the standard CPU fallback. The XPU runtime remains required.
 Set `FLAGOS_BUILD_VENDOR=1` and provide `XDNN_ROOT` for the full operator set.
 Neither mode uses a vendor PyTorch package.
