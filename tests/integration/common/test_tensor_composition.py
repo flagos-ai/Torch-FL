@@ -8,16 +8,13 @@ import torch_fl  # noqa: F401
 
 
 @pytest.mark.anyplatform
-def test_bmm_and_cosh_write_caller_outputs():
+def test_bmm_writes_caller_output():
     host = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4) / 16
     device = host.to("flagos:0")
     out = torch.empty((2, 3, 3), device=device.device, dtype=device.dtype)
     result = torch.bmm(device, device.transpose(1, 2), out=out)
     assert result is out
     torch.testing.assert_close(out.cpu(), torch.bmm(host, host.transpose(1, 2)))
-    out = torch.empty_like(device)
-    assert torch.cosh(device, out=out) is out
-    torch.testing.assert_close(out.cpu(), torch.cosh(host))
 
 
 @pytest.mark.anyplatform
@@ -106,6 +103,109 @@ def test_index_copy_preserves_output_layout():
     assert actual is out
     assert out.stride() == host.stride()
     torch.testing.assert_close(out.cpu(), host.index_copy(-1, index, updates))
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("count", [0, 64, 79])
+def test_double_sum_strided_and_accumulation(count):
+    host = torch.arange(count * 2, dtype=torch.float64) / 8
+    if count:
+        host[0:6:2] = torch.tensor([2**30, 1, -(2**30)], dtype=torch.float64)
+    device = host.to("flagos:0")
+    result = device[::2].sum()
+    assert result.device == device.device
+    torch.testing.assert_close(result.cpu(), host[::2].sum(), atol=0, rtol=0)
+
+
+@pytest.mark.anyplatform
+def test_eigvals_complex_conjugate_pair():
+    host = torch.tensor([[0.0, -2.0], [2.0, 0.0]])
+    matrix = host.to("flagos:0")
+    actual = torch.linalg.eigvals(matrix)
+    assert actual.device == matrix.device
+    expected = torch.linalg.eigvals(host)
+    # Eigenvalue order is unspecified.
+    values = actual.cpu()
+    torch.testing.assert_close(
+        values[values.imag.argsort()], expected[expected.imag.argsort()]
+    )
+
+
+@pytest.mark.anyplatform
+def test_eigvals_batched_transposed_dense():
+    # Known real spectrum, including a repeated eigenvalue in the second batch.
+    host = torch.tensor(
+        [
+            [[2.0, 1.0, 0.0], [1.0, 2.0, 1.0], [0.0, 1.0, 2.0]],
+            [[3.0, 1.0, 1.0], [1.0, 3.0, 1.0], [1.0, 1.0, 3.0]],
+        ]
+    )
+    matrix = host.to("flagos:0").transpose(-1, -2)
+    result = torch.linalg.eigvals(matrix)
+    assert result.device == matrix.device
+    expected = torch.linalg.eigvals(host.mT)
+    assert result.dtype == expected.dtype
+    actual = result.cpu()
+    torch.testing.assert_close(
+        actual.imag, torch.zeros_like(expected.imag), atol=2e-6, rtol=0
+    )
+    torch.testing.assert_close(actual.real.sort().values, expected.real.sort().values)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("step", [1, 2], ids=["contiguous", "strided"])
+def test_erfinv_inplace_domain_and_alias(step):
+    host = torch.tensor([-1.5, -1.0, -0.9980577, -0.5, 0.0, 0.5, 0.99999, 1.0, 2.0])
+    storage = torch.full((host.numel() * step,), -7.0)
+    storage[::step] = host
+    device = storage.to("flagos:0")
+    values = device[::step]
+    assert values.erfinv_() is values
+    storage[::step].erfinv_()
+    torch.testing.assert_close(device.cpu(), storage, equal_nan=True)
+
+
+@pytest.mark.anyplatform
+def test_ldl_factor_ex_batched_singular():
+    host = torch.stack([torch.eye(3), torch.zeros(3, 3)])
+    matrix = host.to("flagos:0").transpose(-1, -2)
+    result = torch.linalg.ldl_factor_ex(matrix)
+    torch.testing.assert_close(result.info.cpu(), torch.linalg.ldl_factor_ex(host).info)
+    with pytest.raises(RuntimeError):
+        torch.linalg.ldl_factor_ex(matrix, check_errors=True)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("n", [6, 32])
+@pytest.mark.parametrize("indefinite", [False, True], ids=["spd", "indefinite"])
+def test_ldl_factor_ex_solve_residual(n, indefinite):
+    host = torch.diag(torch.arange(1, n + 1, dtype=torch.float32))
+    if indefinite:
+        # Force a 2x2 pivot with a row interchange.
+        host[0, 0] = host[-1, -1] = 0
+        host[0, -1] = host[-1, 0] = 2
+    matrix = host.to("flagos:0")
+    result = torch.linalg.ldl_factor_ex(matrix)
+    reference = torch.linalg.ldl_factor_ex(host)
+    for actual, expected in zip(result, reference, strict=True):
+        assert actual.device == matrix.device
+        assert actual.dtype == expected.dtype
+        assert actual.shape == expected.shape
+    ld, pivots, info = (t.cpu() for t in result)
+    torch.testing.assert_close(info, reference.info)
+    # Validate the LAPACK pivot encoding before giving it to the CPU solver.
+    indices = pivots.tolist()
+    i = 0
+    while i < n:
+        pivot = indices[i]
+        if pivot < 0:
+            assert i + 1 < n and indices[i + 1] == pivot
+            i += 1
+        assert i + 1 <= abs(pivot) <= n
+        i += 1
+    identity = torch.eye(n)
+    inverse = torch.linalg.ldl_solve(ld, pivots, identity)
+    torch.testing.assert_close(host @ inverse, identity)
 
 
 @pytest.mark.anyplatform
@@ -317,3 +417,29 @@ def test_retired_host_views_preserve_device_storage():
     out = torch.empty_like(device)
     assert torch.ops.aten.lift.out(device, out=out) is out
     torch.testing.assert_close(out.cpu(), host)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("strided", [False, True], ids=["contiguous", "strided"])
+def test_cosh_out_preserves_explicit_output(strided):
+    host = torch.linspace(-2.0, 2.0, 12).reshape(3, 4)
+    device = host.to("flagos:0")
+    expected = torch.full((3, 7) if strided else host.shape, -1.0)
+    storage = expected.to(device.device)
+    out = storage[:, ::2] if strided else storage
+    pointer = out.data_ptr()
+    torch.cosh(host, out=expected[:, ::2] if strided else expected)
+    assert torch.cosh(device, out=out) is out
+    assert out.device == device.device
+    assert out.data_ptr() == pointer
+    torch.testing.assert_close(storage.cpu(), expected)
+
+
+@pytest.mark.anyplatform
+def test_count_nonzero_dim_zero():
+    # The Kunlunxin implementation transposes the input for this reduction.
+    host = torch.tensor([[0.0, 1.0, -2.0], [0.0, 2.0, 0.0]])
+    device = host.to("flagos:0")
+    actual = torch.count_nonzero(device, dim=0)
+    assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), torch.count_nonzero(host, dim=0))

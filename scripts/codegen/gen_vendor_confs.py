@@ -117,7 +117,7 @@ PLATFORM_REGISTRATIONS = {
 }
 VENDORS = {}
 for _vendor, _registration in PLATFORM_REGISTRATIONS.items():
-    _native = _registration.get("base") or _registration.get("vendor")
+    _native = _registration.get("vendor") or _registration.get("base")
     # TsingMicro maintains its own sparse routing config.
     if _native and _vendor != "tsingmicro":
         _flaggems = _registration.get("flaggems")
@@ -2477,6 +2477,8 @@ NATIVE_KERNEL_PREFERRED = {"iluvatar", "cambricon", "kunlunxin"}
 # Other input dtypes keep the measured FlagGems routes.
 KUNLUNXIN_LONG_COMPARISONS = frozenset({"eq.Tensor", "le.Tensor", "ne.Tensor"})
 KUNLUNXIN_DTYPE_ROUTES = {
+    "erfinv_": "Double:kunlunxin",
+    "sum": "Double:kunlunxin",
     **{op: "Long:kunlunxin" for op in KUNLUNXIN_LONG_COMPARISONS},
     "add_.Tensor": "BFloat16:kunlunxin",
     "embedding_dense_backward": "BFloat16:kunlunxin",
@@ -2958,7 +2960,11 @@ SOFT_LOWP_CLAIMED_OPS = {
 # 2x3x16x16 and a reduction kernel can be right there and wrong for a prime
 # extent -- comparing with atol=rtol=1e-4, the tolerance this repository's
 # integration tests assert with. 270 reached stage 2, 14 came back WRONG, and
-# 256 remain.
+# 256 survived that survey.
+#
+# On the FlagOS 2.3 wheels, _linalg_eigvals re-enters its own dispatcher
+# through torch.linalg.eigvals. linalg_ldl_factor_ex underallocates workspace
+# for n=6 and returns invalid pivots for indefinite matrices (#1140, #1141).
 #
 # The route set is therefore smaller than "the ops FlagGems covers", because the
 # screen had to be tightened twice before the chip stopped finding defects it had
@@ -2966,7 +2972,6 @@ SOFT_LOWP_CLAIMED_OPS = {
 KUNLUNXIN_FLAGGEMS_MEASURED = {
     "argmin",
     "min.dim",
-    "_linalg_eigvals",
     "_prelu_kernel",
     "abs",
     "abs_",
@@ -3093,7 +3098,6 @@ KUNLUNXIN_FLAGGEMS_MEASURED = {
     "lerp.Tensor",
     "lerp_.Scalar",
     "lerp_.Tensor",
-    "linalg_ldl_factor_ex",
     "linalg_vector_norm",
     "linspace",
     "log10",
@@ -3463,6 +3467,9 @@ def vendor_native_ops(vendor: str) -> set:
     """
     native_inc, _ = VENDORS[vendor]
     ops = registered_impls(CSRC_DIR / native_inc) | EXTRA_NATIVE.get(vendor, set())
+    base = PLATFORM_REGISTRATIONS[vendor].get("base")
+    if base and base != native_inc:
+        ops |= registered_impls(CSRC_DIR / base)
     if vendor == "mthreads":
         # Composite kernels register both eager dispatch keys in the generated TU.
         for name in ("musa_kernels.cc", "musa_foreach.cc"):
@@ -4213,13 +4220,19 @@ def build_all(conf_dir: Path) -> dict:
 
 
 def render_kunlunxin_without_xdnn(base: dict) -> str:
-    """Only the standalone FlagGems fragment is compiled without XDNN."""
+    """Keep the XRE kernels and standalone FlagGems fragment without XDNN."""
+    runtime = registered_impls(CSRC_DIR / PLATFORM_REGISTRATIONS["kunlunxin"]["base"])
     fragment = CSRC_DIR / "backends/kunlunxin/generated/kunlunxin_flaggems_register.inc"
     available = registered_impls(fragment) & native_measured_python_ops("kunlunxin")
-    routes = {
-        op: "flaggems" if op in available and route == "flaggems" else "none"
-        for op, route in base.items()
-    }
+    routes = {}
+    for op, route in base.items():
+        if op in runtime:
+            clause = KUNLUNXIN_DTYPE_ROUTES.get(op)
+            routes[op] = f"flaggems; {clause}" if clause else "kunlunxin"
+        else:
+            routes[op] = (
+                "flaggems" if op in available and route == "flaggems" else "none"
+            )
     return render("kunlunxin", "", routes, include_gap_notes=False)
 
 

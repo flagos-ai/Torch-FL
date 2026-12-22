@@ -981,6 +981,23 @@ def discover_flaggems_ops(codegen_ops, funcs):
         # Respect version-condition (item[2]) if present.
         if len(item) > 2 and callable(item[2]) and not item[2]():
             continue
+        if op == "cosh.out":
+            # Both generic cosh_out(A, out) and Kunlunxin cosh_out(x, *, out=None)
+            # accept the output by name. Discovery may see either implementation.
+            import inspect
+
+            try:
+                inspect.signature(fn).bind(None, out=None)
+            except (TypeError, ValueError):
+                continue
+            if "out" not in _flaggems_gems_byname_params(fn):
+                continue
+            result[op] = (
+                _normalize_flaggems_qualname(fn),
+                "out_variant_gemskwout",
+                [("Tensor", "out")],
+            )
+            continue
         if op == "gather":
             # Published gather inserts optional out before sparse_grad. Forward
             # sparse_grad by name rather than into the out tensor slot.
@@ -2265,6 +2282,21 @@ def gen_flaggems_python_kernel(
             )
     else:
         gen_call = f'CallPythonOp_Generic("{gems_func}", {ivalues})'
+        if op == "erfinv_":
+            # A bare name selects flag_gems.ops directly. The Kunlunxin
+            # override clamps out-of-domain inputs to finite values (#1141).
+            # The common kernel computes in FP32 even for double inputs.
+            layout_prelude += (
+                "#if defined(USE_KUNLUNXIN)\n"
+                "  const auto dtype = self.scalar_type();\n"
+                "  if (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16)\n"
+                '    TORCH_CHECK(false, "Kunlunxin FlagGems erfinv_ requires Float, Half or BFloat16");\n'
+                '  constexpr auto provider = "erfinv_";\n'
+                "#else\n"
+                f'  constexpr auto provider = "{gems_func}";\n'
+                "#endif\n"
+            )
+            gen_call = f"CallPythonOp_Generic(provider, {ivalues})"
 
         def tuple_call(n):
             return f'CallPythonOp_GenericTuple("{gems_func}", {ivalues}, {n})'
@@ -3190,9 +3222,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("any.dims", "functional_pure", set()),
         ("div.Tensor", "functional_pure", set()),
         ("div.out", "out_variant_gemsout", set()),
+        ("erfinv_", "inplace", set()),
         ("addmm", "functional_pure", {"beta", "alpha"}),
         ("addmm.out", "out_variant_gemskwout", {"beta", "alpha", "out"}),
         ("constant_pad_nd", "functional_pure", set()),
+        ("cosh.out", "out_variant_gemskwout", {"out"}),
         ("convolution_overrideable", "functional_pure", set()),
         ("mean.dim", "functional_pure", {"dtype"}),
         ("linalg_vector_norm", "functional_pure", {"dtype"}),
@@ -3211,7 +3245,6 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("bmm", "functional_pure", set()),
         # Vendor overrides can make these generic trailing arguments keyword-only.
         ("bmm.out", "out_variant_gemskwout", {"out"}),
-        ("cosh.out", "out_variant_gemskwout", {"out"}),
         ("addbmm_", "inplace", {"beta", "alpha"}),
         ("linalg_ldl_factor_ex", "tuple_return", {"hermitian", "check_errors"}),
         ("pow.Scalar", "functional_pure", set()),
@@ -3253,9 +3286,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "any.dims": "any_dims",
                 "div.Tensor": "true_divide",
                 "div.out": "true_divide_out",
+                "erfinv_": "erfinv_",
                 "addmm": "addmm",
                 "addmm.out": "addmm_out",
                 "constant_pad_nd": "constant_pad_nd",
+                "cosh.out": "cosh_out",
                 "convolution_overrideable": "convolution_overrideable",
                 "mean.dim": "mean_dim",
                 "min": "min",
@@ -3274,7 +3309,6 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "mm": "mm",
                 "bmm": "bmm",
                 "bmm.out": "bmm_out",
-                "cosh.out": "cosh_out",
                 "addbmm_": "addbmm_",
                 "linalg_ldl_factor_ex": "ldl_factor_ex",
                 "pow.Scalar": "pow_scalar",

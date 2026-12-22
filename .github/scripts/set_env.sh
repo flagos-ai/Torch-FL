@@ -107,6 +107,12 @@ if [[ ! -f "$HOOK" ]]; then
   exit 2
 fi
 
+# Preserve the native XDNN files before image cleanup removes torch_xmlir.
+if [[ "$PLATFORM" == kunlunxin ]]; then
+  # shellcheck source=.github/scripts/lib/kunlunxin_sdk.sh
+  source "$REPO_ROOT/.github/scripts/lib/kunlunxin_sdk.sh"
+fi
+
 # Only modify the disposable job container. Local setup and macOS never
 # uninstall anything from the caller's interpreter.
 if [[ "${GITHUB_ACTIONS:-}" == true &&

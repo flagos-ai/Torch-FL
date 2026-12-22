@@ -182,6 +182,7 @@
     "kunlunxin": {
       "vendor": "kunlunxin",
       "registration": {
+        "base": "backends/kunlunxin/generated/kunlunxin_base_register.inc",
         "vendor": "backends/kunlunxin/generated/kunlunxin_register.inc",
         "flaggems": "backends/kunlunxin/generated/kunlunxin_flaggems_register.inc"
       },
