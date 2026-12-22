@@ -96,6 +96,66 @@ def test_index_copy_preserves_output_layout():
 
 
 @pytest.mark.anyplatform
+def test_eigvals_complex_conjugate_pair():
+    host = torch.tensor([[0.0, -2.0], [2.0, 0.0]])
+    matrix = host.to("flagos:0")
+    actual = torch.linalg.eigvals(matrix)
+    assert actual.device == matrix.device
+    expected = torch.linalg.eigvals(host)
+    # Eigenvalue order is unspecified.
+    values = actual.cpu()
+    torch.testing.assert_close(
+        values[values.imag.argsort()], expected[expected.imag.argsort()]
+    )
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("step", [1, 2], ids=["contiguous", "strided"])
+def test_erfinv_inplace_domain_and_alias(step):
+    host = torch.tensor([-1.5, -1.0, -0.9980577, -0.5, 0.0, 0.5, 0.99999, 1.0, 2.0])
+    storage = torch.full((host.numel() * step,), -7.0)
+    storage[::step] = host
+    device = storage.to("flagos:0")
+    values = device[::step]
+    assert values.erfinv_() is values
+    storage[::step].erfinv_()
+    torch.testing.assert_close(device.cpu(), storage, equal_nan=True)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("n", [6, 32])
+@pytest.mark.parametrize("indefinite", [False, True], ids=["spd", "indefinite"])
+def test_ldl_factor_ex_solve_residual(n, indefinite):
+    host = torch.diag(torch.arange(1, n + 1, dtype=torch.float32))
+    if indefinite:
+        # Force a 2x2 pivot with a row interchange.
+        host[0, 0] = host[-1, -1] = 0
+        host[0, -1] = host[-1, 0] = 2
+    matrix = host.to("flagos:0")
+    result = torch.linalg.ldl_factor_ex(matrix)
+    reference = torch.linalg.ldl_factor_ex(host)
+    for actual, expected in zip(result, reference, strict=True):
+        assert actual.device == matrix.device
+        assert actual.dtype == expected.dtype
+        assert actual.shape == expected.shape
+    ld, pivots, info = (t.cpu() for t in result)
+    torch.testing.assert_close(info, reference.info)
+    # Validate the LAPACK pivot encoding before giving it to the CPU solver.
+    indices = pivots.tolist()
+    i = 0
+    while i < n:
+        pivot = indices[i]
+        if pivot < 0:
+            assert i + 1 < n and indices[i + 1] == pivot
+            i += 1
+        assert i + 1 <= abs(pivot) <= n
+        i += 1
+    identity = torch.eye(n)
+    inverse = torch.linalg.ldl_solve(ld, pivots, identity)
+    torch.testing.assert_close(host @ inverse, identity)
+
+
+@pytest.mark.anyplatform
 def test_linear_solve_accepts_vector_and_matrix_rhs():
     matrix = torch.tensor([[2.0, 1.0], [1.0, -1.0]])
     vector = torch.tensor([3.0, 0.0])

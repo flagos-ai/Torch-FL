@@ -214,12 +214,9 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # now expresses at run time instead. `add.Scalar` stays on `none` -- FlagGems
     # 5.4.0 ships no kernel for that overload.
     "iluvatar": 580,
-    # 256: two screens on a P800. The whole 618-op cohort first, at one profile
-    # with the survey's default tolerance; then every survivor over ten profiles
-    # (the survey's seven plus 13x7, 3x5x7 and 64x3) compared at atol=rtol=1e-4,
-    # which is the tolerance these tests assert with. The number is a
-    # measurement, not the cohort size -- see KUNLUNXIN_FLAGGEMS_MEASURED.
-    "kunlunxin": 254,
+    # The P800 survey excludes recursive eigvals and invalid LDL factors.
+    # See KUNLUNXIN_FLAGGEMS_MEASURED for the admission criteria.
+    "kunlunxin": 252,
     # Includes the C550 AMP, ReLU and functional/out pointwise routes.
     "metax": 587,
     # 0: the apple conf routes no operator to FlagGems -- its native MPSGraph

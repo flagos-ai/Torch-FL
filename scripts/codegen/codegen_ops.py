@@ -2282,6 +2282,21 @@ def gen_flaggems_python_kernel(
             )
     else:
         gen_call = f'CallPythonOp_Generic("{gems_func}", {ivalues})'
+        if op == "erfinv_":
+            # A bare name selects flag_gems.ops directly. The Kunlunxin
+            # override clamps out-of-domain inputs to finite values (#1141).
+            # The common kernel computes in FP32 even for double inputs.
+            layout_prelude += (
+                "#if defined(USE_KUNLUNXIN)\n"
+                "  const auto dtype = self.scalar_type();\n"
+                "  if (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16)\n"
+                "    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::erfinv_>::call(self);\n"
+                '  constexpr auto provider = "erfinv_";\n'
+                "#else\n"
+                f'  constexpr auto provider = "{gems_func}";\n'
+                "#endif\n"
+            )
+            gen_call = f"CallPythonOp_Generic(provider, {ivalues})"
 
         def tuple_call(n):
             return f'CallPythonOp_GenericTuple("{gems_func}", {ivalues}, {n})'
@@ -3207,6 +3222,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("any.dims", "functional_pure", set()),
         ("div.Tensor", "functional_pure", set()),
         ("div.out", "out_variant_gemsout", set()),
+        ("erfinv_", "inplace", set()),
         ("addmm", "functional_pure", {"beta", "alpha"}),
         ("addmm.out", "out_variant_gemskwout", {"beta", "alpha", "out"}),
         ("constant_pad_nd", "functional_pure", set()),
@@ -3267,6 +3283,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "any.dims": "any_dims",
                 "div.Tensor": "true_divide",
                 "div.out": "true_divide_out",
+                "erfinv_": "erfinv_",
                 "addmm": "addmm",
                 "addmm.out": "addmm_out",
                 "constant_pad_nd": "constant_pad_nd",

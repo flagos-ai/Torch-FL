@@ -2958,7 +2958,11 @@ SOFT_LOWP_CLAIMED_OPS = {
 # 2x3x16x16 and a reduction kernel can be right there and wrong for a prime
 # extent -- comparing with atol=rtol=1e-4, the tolerance this repository's
 # integration tests assert with. 270 reached stage 2, 14 came back WRONG, and
-# 256 remain.
+# 256 survived that survey.
+#
+# On the FlagOS 2.3 wheels, _linalg_eigvals re-enters its own dispatcher
+# through torch.linalg.eigvals. linalg_ldl_factor_ex underallocates workspace
+# for n=6 and returns invalid pivots for indefinite matrices (#1140, #1141).
 #
 # The route set is therefore smaller than "the ops FlagGems covers", because the
 # screen had to be tightened twice before the chip stopped finding defects it had
@@ -2966,7 +2970,6 @@ SOFT_LOWP_CLAIMED_OPS = {
 KUNLUNXIN_FLAGGEMS_MEASURED = {
     "argmin",
     "min.dim",
-    "_linalg_eigvals",
     "_prelu_kernel",
     "abs",
     "abs_",
@@ -3093,7 +3096,6 @@ KUNLUNXIN_FLAGGEMS_MEASURED = {
     "lerp.Tensor",
     "lerp_.Scalar",
     "lerp_.Tensor",
-    "linalg_ldl_factor_ex",
     "linalg_vector_norm",
     "linspace",
     "log10",
