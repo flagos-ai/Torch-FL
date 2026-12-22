@@ -42,6 +42,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CONF_DIR = REPO_ROOT / "torch_fl" / "configs"
 ATEN_DIR = REPO_ROOT / "csrc" / "aten"
 GEN_DIR = ATEN_DIR / "generated"
+METADATA_VIEWS = {
+    "_unsafe_view": "unsafe_view",
+    "slice.Tensor": "slice_tensor",
+    "transpose.int": "transpose_int",
+    "view_as_complex": "view_as_complex",
+}
 BACKENDS_DIR = ATEN_DIR / "backends"
 
 # Routed ops registered outside the checked-in fragments, invisible
@@ -413,7 +419,7 @@ def test_hygon_random_range_has_one_native_host_claim():
 def test_registered_ops_are_never_left_at_none(platform):
     """A registered op left at ``none`` sends a real kernel to ``cpu_fallback``.
 
-    ``none`` is only correct for ops the platform *skips* on PrivateUse1.
+    Shared metadata kernels are selected separately by CMake.
     Registration claiming an op and the conf leaving it at ``none`` is drift:
     the kernel exists but no call reaches it.
     """
@@ -462,7 +468,29 @@ def test_metax_tileops_experiment_registration_matches_its_conf():
     "platform,overrides,expected",
     [
         ("apple", {}, ["base"]),
+        ("metax", {}, ["flaggems"]),
+        *[
+            (
+                vendor,
+                {},
+                [
+                    key
+                    for key in ("base", "vendor", "flaggems")
+                    if PLATFORM_REGISTRATION[vendor].get(key)
+                ],
+            )
+            for vendor in (
+                "ascend",
+                "enflame",
+                "iluvatar",
+                "kunlunxin",
+                "cambricon",
+                "tsingmicro",
+                "drobotics",
+            )
+        ],
         ("enflame", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["flaggems"]),
+        ("kunlunxin", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["base", "flaggems"]),
         ("mthreads", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["flaggems"]),
         ("mthreads", {}, ["vendor", "flaggems"]),
         ("nvidia", {}, ["flaggems"]),
@@ -510,12 +538,12 @@ def test_cmake_selects_registration_fragments(tmp_path, platform, overrides, exp
     ]
     assert paths == expected_paths
     assert ("#define FLAGOS_REGISTER_TILEOPS" in generated) == ("tileops" in expected)
-    for view in ("view_as_real", "view_as_complex"):
+    for view, kernel in {"view_as_real": "view_as_real", **METADATA_VIEWS}.items():
         selected_claims = sum(
             view in _registered_ops(ATEN_DIR / path) for path in paths
         )
         shared_claims = generated.count(
-            f'm.impl("{view}", at::native::flagos::{view});'
+            f'm.impl("{view}", at::native::flagos::{kernel});'
         )
         assert selected_claims + shared_claims == 1, view
 
@@ -721,7 +749,7 @@ def test_conf_route_counts_are_stable():
         # aliases now have measured Ascend implementations. Five aliases extend
         # the global op universe and remain none on unrelated vendor builds.
         # Native indexing and the SDPA mask out variant use ACLNN.
-        "ascend": {"ascend": 219, "flaggems": 217, "none": 1609},
+        "ascend": {"ascend": 221, "flaggems": 215, "none": 1609},
         # The BPU is native: 34 ops route to the generated kernel layer, the
         # rest to `none`. Those kernels submit .hbm artifacts from
         # FLAGOS_BPU_OPLIB; without it each takes its own CPU round-trip, which
@@ -741,13 +769,13 @@ def test_conf_route_counts_are_stable():
         # instead of cpu_fallback. Both effects apply: 549/1485.
         #
         # SDPA names the NVIDIA SDK route registered by sdp_choice_stub.cc.
-        "nvidia": {"flaggems": 560, "none": 1474, "nvidia": 1},
+        "nvidia": {"flaggems": 555, "none": 1479, "nvidia": 1},
         # dcu/metax/ppu are CUDA-ABI platforms with no vendor kernel of their
         # own on this tree, and a default conf never routes boxing (AGENTS.md,
         # "Day-0 boxing confs"): what FlagGems does not cover -- including each
         # platform's measured triton gaps -- is `none` (cpu_fallback). The
         # boxing routes live in backends_<platform>_boxing.conf.
-        "hygon": {"none": 1576, "flaggems": 469},
+        "hygon": {"none": 1579, "flaggems": 466},
         # embedding and embedding.out gained a native topsaten kernel and now
         # route to gcu instead of falling through to none; see
         # NATIVE_TRITON_GAPS in scripts/codegen/gen_vendor_confs.py.
@@ -762,7 +790,7 @@ def test_conf_route_counts_are_stable():
         # instead. See NATIVE_TRITON_GAPS["enflame"].
         # Native argmax/default+out close two CPU routes. Isolated precision
         # checks restore SiLU to FlagGems and retain the vendor mean.dim path.
-        "enflame": {"none": 1595, "enflame": 197, "flaggems": 253},
+        "enflame": {"none": 1599, "enflame": 197, "flaggems": 249},
         # kunlunxin is a native vendor backend: every op routes to the vendor
         # XPU SDK (``kunlunxin``), to FlagGems, or is left at ``none`` -- there
         # is no ``cuda`` route.  The ``kunlunxin`` count is exactly what
@@ -782,7 +810,8 @@ def test_conf_route_counts_are_stable():
         # the three this lane itself rejected on the first attempt, and they are
         # why the screen was tightened.  See KUNLUNXIN_FLAGGEMS_MEASURED.
         # The native SDK serves six additional eager foreach overloads.
-        "kunlunxin": {"none": 1704, "kunlunxin": 82, "flaggems": 259},
+        # Exclude recursive eigvals and incorrect LDL factorization (#1140, #1141).
+        "kunlunxin": {"none": 1709, "kunlunxin": 84, "flaggems": 252},
         # metax: _softmax/embedding moved off flaggems_cpp to flaggems (#501).
         # 8 ops moved flaggems -> boxing (594 -> 586 / 1433 -> 1441) because
         # route_boxing now consults codegen_ops.py's FlagGems holds. These were
@@ -805,10 +834,10 @@ def test_conf_route_counts_are_stable():
         # matrix claim needs the key registered, and a default conf may not route
         # boxing. The day-0 variant keeps `boxing`. Measured on a C550; see
         # METAX_FLAGGEMS_MEASURED in gen_vendor_confs.py.
-        "metax": {"flaggems": 588, "none": 1443, "flaggems_cpp": 14},
+        "metax": {"flaggems": 589, "none": 1442, "flaggems_cpp": 14},
         # muDNN supplies the eager class-index loss and in-place scalar mul.
-        "mthreads": {"none": 1519, "flaggems": 468, "mthreads": 58},
-        "thead": {"none": 1449, "flaggems": 596},
+        "mthreads": {"none": 1523, "flaggems": 464, "mthreads": 58},
+        "thead": {"none": 1454, "flaggems": 591},
         # Iluvatar adds a native, non-boxing vendor slot on top of FlagGems
         # (scripts/codegen/codegen_iluvatar.py). Its counts are DERIVED, not
         # pinned: the native cohort is a moving measurement -- the first landing

@@ -249,6 +249,9 @@ def test_builder_initializes_only_platforms_that_require_early_setup(
     (package / "_build_config.py").write_text(
         f"ACCELERATOR = {accelerator!r}\nKERNELS = ('flaggems',)\n"
     )
+    (package / "_cann_version.py").write_text(
+        (SOURCE.parents[1] / "_cann_version.py").read_text()
+    )
     (backend / "__init__.py").write_text("")
     (backend / "vendor_cohort.py").write_text(
         (SOURCE.parent / "vendor_cohort.py").read_text()
@@ -271,6 +274,7 @@ def test_builder_initializes_only_platforms_that_require_early_setup(
     )
     (tmp_path / "torch.py").write_text(
         "from types import SimpleNamespace\n"
+        "library = SimpleNamespace(custom_op=None)\n"
         "__version__ = '2.10.0+cpu'\n"
         "version = SimpleNamespace(git_version='test-revision')\n"
         "def compiled_with_cxx11_abi(): return True\n"
@@ -321,6 +325,67 @@ def source_module(tmp_path, monkeypatch):
     package.runtime = types.SimpleNamespace()
     monkeypatch.setitem(sys.modules, "fg_aot", package)
     return load
+
+
+def test_cached_tile_heuristic_is_compiled(source_module):
+    original = source_module(
+        """
+import functools
+@functools.lru_cache(maxsize=1024)
+def heuristics_for_tile_size(max_tile_size, *sizes):
+    return min(max_tile_size, *sizes)
+""",
+        "flag_gems.utils.shape_utils",
+    )
+    source, record = build.source_module(original, "fg_aot")
+    assert "heuristics_for_tile_size" in record["functions"]
+    generated = {}
+    exec(source, generated)
+    heuristic = generated["heuristics_for_tile_size"]
+    assert heuristic(128, 64) == heuristic(128, 64) == 64
+    assert heuristic.cache_info().hits == 1
+
+
+def test_native_host_cython_argument_and_tuple_choices(source_module):
+    original = source_module("""
+def _empty(size_t):
+    blocks = (256, 512, 1024) if size_t else (1024,)
+    return blocks
+
+def _prepare_c_launch(double):
+    tile = (64, 32) if double else 32
+    return tile
+""")
+    source, _ = build.source_module(original, "fg_aot")
+    generated = {}
+    exec(source, generated)
+    assert "def _empty(size_t)" not in source
+    assert "def _prepare_c_launch(double)" not in source
+    for enabled in (False, True):
+        assert generated["_empty"](enabled) == original._empty(enabled)
+        assert generated["_prepare_c_launch"](enabled) == original._prepare_c_launch(
+            enabled
+        )
+
+
+def test_dynamic_slice_unpack_preserves_arity(source_module):
+    original = source_module("""
+def host(values, dim):
+    minimum, maximum = values[2 * dim:2 * dim + 2]
+    return minimum, maximum
+""")
+    source, _ = build.source_module(original, "fg_aot")
+    assignment = next(
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Tuple)
+    )
+    assert not isinstance(assignment.value, ast.Subscript)
+    generated = {}
+    exec(source, generated)
+    assert generated["host"]([0, 1, 2, 3], 1) == (2, 3)
+    with pytest.raises(ValueError):
+        generated["host"]([0, 1, 2], 1)
 
 
 def test_source_manifest_records_published_line_endings(source_module):
@@ -937,3 +1002,30 @@ def host(size):
     assert generated["host"](7) == 21
     assert ("Helper" in record["functions"]) == wheel_origin
     assert calls == ([0, 7] if wheel_origin else [])
+
+
+def test_typed_host_checks_optional_tensor_lists():
+    torch = pytest.importorskip("torch")
+    # Load only the type emitter, without importing the hardware FlagGems package.
+    path = SOURCE.parent / "compiler/bundle.py"
+    tree = ast.parse(path.read_text())
+    tree.body = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "argument_check"
+    ]
+    namespace = {}
+    exec(compile(tree, str(path), "exec"), namespace)
+    check = namespace["argument_check"]
+    for arg, expected in (
+        ("Tensor?[]", "isOptionalTensorList"),
+        ("Tensor[]", "isTensorList"),
+        ("int[]", "isIntList"),
+    ):
+        schema = torch._C.parse_schema(f"test({arg} indices) -> Tensor")
+        assert check(schema.arguments[0].type, "a0") == f"a0.{expected}()"
+    with pytest.raises(KeyError):
+        check(
+            torch._C.parse_schema("test(int?[] indices) -> Tensor").arguments[0].type,
+            "a0",
+        )

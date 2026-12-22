@@ -31,14 +31,19 @@ def test_single_rank_allreduce_without_external_communicator(monkeypatch):
 
     import_module = builtins.__import__
 
-    def import_without_vendor_npu(name, *args, **kwargs):
-        if name.partition(".")[0] == "torch_npu":
+    def import_without_vendor_torch(name, *args, **kwargs):
+        if name.partition(".")[0] in {
+            "torch_npu",
+            "torch_musa",
+            "torch_gcu",
+            "torch_xmlir",
+            "_flagos_nccl",
+        }:
             pytest.fail(f"Collective setup attempted to import {name}")
         return import_module(name, *args, **kwargs)
 
-    for method in ("_try_build_flagcx", "_try_build_nccl", "_try_build_mccl"):
-        monkeypatch.setattr(ProcessGroupFlagOS, method, unavailable)
-    monkeypatch.setattr(builtins, "__import__", import_without_vendor_npu)
+    monkeypatch.setattr(ProcessGroupFlagOS, "_try_build_flagcx", unavailable)
+    monkeypatch.setattr(builtins, "__import__", import_without_vendor_torch)
     monkeypatch.setenv("FLAGOS_DIST_STAGED_GLOO", "1")
 
     with torch_fl.flagos.device(0):

@@ -438,7 +438,7 @@ class Hosts:
                 self.package + "." + module_name(name)
             )
         for name, (module, function) in self.manifest["ops"].items():
-            if name not in self.original_ops:
+            if name not in self.original_ops or module == "flag_gems.ops.index_add":
                 self.original_ops[name] = getattr(self.originals[module], function)
         for module in self.modules.values():
             module._bind(self.resolve)
@@ -541,6 +541,9 @@ class Hosts:
                 eager_config=eager_configs.get(key, _PUBLISHED_EAGER_CONFIGS.get(key)),
                 power_of_two_heuristics=_POWER_OF_TWO_HEURISTICS.get(key, ()),
             )
+        elif type(value).__name__ == "_lru_cache_wrapper":
+            module = self.modules.get(value.__module__)
+            found = getattr(module, value.__name__, value)
         elif isinstance(value, types.FunctionType):
             identity = function_identity(value)
             if identity in self.closures:
@@ -870,7 +873,6 @@ class Hosts:
 
     def activate(self):
         import flag_gems
-        import flag_gems.ops
         import torch
         from torch_fl import _build_config
 
@@ -889,11 +891,14 @@ class Hosts:
             torch.ops.flagos.strict_host_routes(True)
         if _device_artifacts is not None and _device_artifacts.required:
             _device_artifacts.block_tuning_writes()
+        # The published backend may cache the submodule without retaining
+        # an ops attribute on its parent package.
+        ops = importlib.import_module("flag_gems.ops")
         for name in self.manifest["ops"]:
             function = self.op(name)
             setattr(flag_gems, name, function)
-            if hasattr(flag_gems.ops, name):
-                setattr(flag_gems.ops, name, function)
+            if hasattr(ops, name):
+                setattr(ops, name, function)
         reductions = self.originals.get(_INDEXED_REDUCTIONS)
         if reductions is not None and _INDEXED_REDUCTIONS not in self.compatibility_ops:
             for name in ("argmin", "max_dim", "min_dim"):

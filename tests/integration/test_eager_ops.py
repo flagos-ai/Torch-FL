@@ -208,6 +208,24 @@ def test_cat_preserves_narrow_views_and_layout(require_ops, repeated):
     assert_exact(actual, expected)
 
 
+@pytest.mark.parametrize("host_shape", [(0,), (2, 4)])
+@pytest.mark.parametrize("host_first", [False, True])
+def test_kunlunxin_cat_rejects_mixed_devices(routes, host_shape, host_first):
+    if routes("Float").get("cat") != "kunlunxin":
+        pytest.skip("Requires the installed Kunlunxin cat kernel")
+    reference = values((2, 4))
+    device_value = reference.to(DEVICE)
+    host_value = torch.empty(host_shape, dtype=FP32)
+    inputs = (host_value, device_value) if host_first else (device_value, host_value)
+    with pytest.raises(
+        RuntimeError, match="Expected all tensors to be on the same device"
+    ):
+        torch.cat(inputs)
+    assert_exact(
+        torch.cat((device_value, device_value)), torch.cat((reference, reference))
+    )
+
+
 @pytest.mark.parametrize("shape", [(2, 37, 64, 32), (3, 17, 33, 65)])
 def test_bf16_bmm_with_transposed_rhs(require_ops, shape):
     require_ops("BFloat16", "bmm")
@@ -575,6 +593,23 @@ def test_where_scalar_branch_preserves_gradient(require_ops):
         actual, value, torch.ones(37, dtype=BF16).to(DEVICE)
     )
     assert gradient.item() == cpu_mask.sum().item()
+
+
+@pytest.mark.parametrize(
+    "index",
+    [[2, 0], [True, False, True, False], [False] * 4],
+    ids=["integer", "boolean", "empty-boolean"],
+)
+def test_advanced_index_accepts_cpu_indices(index, require_ops):
+    # ATen also implements the functional call via a registered out kernel.
+    if not torch._C._dispatch_has_kernel_for_dispatch_key(
+        "aten::index.Tensor_out", "PrivateUse1"
+    ):
+        require_ops("Float", "index.Tensor")
+    host = torch.arange(24, dtype=torch.float32).reshape(2, 4, 3)
+    device = host.to(DEVICE)
+    index = torch.tensor(index)
+    assert_exact(device[:, index], host[:, index])
 
 
 @pytest.mark.parametrize("separated", [False, True])

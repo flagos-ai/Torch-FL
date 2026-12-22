@@ -182,6 +182,7 @@
     "kunlunxin": {
       "vendor": "kunlunxin",
       "registration": {
+        "base": "backends/kunlunxin/generated/kunlunxin_base_register.inc",
         "vendor": "backends/kunlunxin/generated/kunlunxin_register.inc",
         "flaggems": "backends/kunlunxin/generated/kunlunxin_flaggems_register.inc"
       },
@@ -202,7 +203,7 @@
       ],
       "runtime_dir": "kunlunxin",
       "bundle_libdir": "lib",
-      "vendor_torch_libraries": true,
+      "vendor_torch_libraries": false,
       "wheel_local": "xre5.37.1",
       "pypi_lane": "",
       "use_macro": "USE_KUNLUNXIN",
@@ -215,10 +216,6 @@
         "FLAGOS_BUILD_TILEOPS": false
       },
       "pins": {
-        "FLAGOS_BUILD_VENDOR": {
-          "value": true,
-          "reason": "xdnn_pytorch is the only operator library the XPU SDK provides"
-        },
         "FLAGOS_BUILD_FLAGGEMS_CPP": {
           "value": false,
           "reason": "no FlagGems liboperators.so exists for the XPU SDK"

@@ -60,7 +60,7 @@ from collections import defaultdict
 # backends_nvidia.conf with `# tileops`; see the conf emission below for why the
 # key is an annotation rather than a default route.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from backend_coverage import TILEOPS_OPS  # noqa: E402
+from backend_coverage import TILEOPS_OPS, vendor_only  # noqa: E402
 from native_source_entries import wrap_call as wrap_native_source_call  # noqa: E402
 from native_host_policy import (  # noqa: E402
     NATIVE_BMM_ADAPTATIONS,
@@ -287,6 +287,45 @@ _INDEX_RANGE_CHECKED_OPS = {
 _INDEX_RANGE_CHECKED_LIST_OPS = {
     "index.Tensor",
 }
+
+# These add overloads accept multiple tensors, but not multiple indexed flagos
+# devices. Check before backend dispatch so FlagGems and native
+# vendor routes obey the same PyTorch contract. CPU scalar operands remain legal.
+_SAME_DEVICE_CHECK_PAIRS = {
+    "add.Tensor": (("self", "other"),),
+    "add_.Tensor": (("self", "other"),),
+    "add.out": (("self", "other"), ("self", "out"), ("other", "out")),
+    "add.Scalar_out": (("self", "out"),),
+}
+
+
+def _same_device_prelude(op, args):
+    if op in {"cat", "cat.out"}:
+        return (
+            '  TORCH_CHECK(!tensors.empty(), "cat expects at least one tensor");\n'
+            "  std::optional<c10::Device> device = (*tensors.begin()).device();\n"
+            "  for (const auto& tensor : tensors) {\n"
+            '    c10::impl::check_and_update_common_device(device, tensor, "cat", "tensors");\n'
+            "  }\n"
+        ) + (
+            '  c10::impl::check_and_update_common_device(device, out, "cat", "out");\n'
+            if op == "cat.out"
+            else ""
+        )
+    if op.startswith(("nll_loss_", "nll_loss2d_")):
+        return "  std::optional<c10::Device> device = self.device();\n" + "".join(
+            f'  c10::impl::check_and_update_common_device(device, {name}, "{op}", "{name}");\n'
+            for cpp_type, name in args
+            if "at::Tensor" in cpp_type and name != "self"
+        )
+    pairs = _SAME_DEVICE_CHECK_PAIRS.get(op, ())
+    names = {name for _, name in args}
+    for first, second in pairs:
+        if first not in names or second not in names:
+            raise SystemExit(f"{op}: device check needs {first} and {second}")
+    return "".join(
+        f"  CheckSameFlagosDevice({first}, {second});\n" for first, second in pairs
+    )
 
 
 def _index_bounds_prelude(op, args):
@@ -870,7 +909,7 @@ def render_flaggems_coverage(ops, excluded) -> Path:
     ceiling, the ceiling bounds the confs, and test_flaggems_conf_consistency.py
     checks the three against each other.
     """
-    ops = sorted(set(ops) - set(excluded))
+    ops = sorted(op for op in set(ops) - set(excluded) if not vendor_only(op))
     body = "\n".join(_wrap_quoted(ops, indent="    "))
     new = f"FLAGGEMS_PYTHON_OPS = frozenset({{\n{body}\n}})  # fmt: skip"
     path = Path(__file__).resolve().parent / "backend_coverage.py"
@@ -935,12 +974,29 @@ def discover_flaggems_ops(codegen_ops, funcs):
         if len(item) < 2:
             continue
         op, fn = item[0], item[1]
-        if op in FLAGGEMS_PYTHON_SKIP:
+        if vendor_only(op) or op in FLAGGEMS_PYTHON_SKIP:
             continue
         if op not in codegen_ops or op not in funcs:
             continue
         # Respect version-condition (item[2]) if present.
         if len(item) > 2 and callable(item[2]) and not item[2]():
+            continue
+        if op == "cosh.out":
+            # Both generic cosh_out(A, out) and Kunlunxin cosh_out(x, *, out=None)
+            # accept the output by name. Discovery may see either implementation.
+            import inspect
+
+            try:
+                inspect.signature(fn).bind(None, out=None)
+            except (TypeError, ValueError):
+                continue
+            if "out" not in _flaggems_gems_byname_params(fn):
+                continue
+            result[op] = (
+                _normalize_flaggems_qualname(fn),
+                "out_variant_gemskwout",
+                [("Tensor", "out")],
+            )
             continue
         if op == "gather":
             # Published gather inserts optional out before sparse_grad. Forward
@@ -1354,6 +1410,25 @@ def gen_flaggems_python_kernel(
                 "  return TheadAnyDims(self, dim, keepdim);\n"
                 "#endif\n"
             )
+        if op == "mse_loss_backward":
+            # 5.5.0rc1 indexes grad_output by input offset even for a scalar loss.
+            prelude += (
+                "#if defined(USE_MACA)\n"
+                "  if (self.numel() == 0) return at::empty_like(self);\n"
+                "  if (grad_output.numel() == 1 && self.numel() != 1) {\n"
+                "    auto dense = grad_output.expand(self.sizes()).contiguous();\n"
+                '    return CallPythonOp_Generic("flag_gems.mse_loss_backward", {dense, self, target, reduction});\n'
+                "  }\n"
+                "#endif\n"
+            )
+        if op == "relu":
+            # FlagGems 5.5 selects zero for NaN. Preserve NaNs and signed zero.
+            prelude += (
+                "#if defined(USE_MACA)\n"
+                "  if (self.is_floating_point())\n"
+                "    return at::where(self.lt(0), at::zeros_like(self), self);\n"
+                "#endif\n"
+            )
         if op == "argmin":
             prelude += (
                 '  TORCH_CHECK(!self.is_complex(), "argmin(): does not support complex input");\n'
@@ -1378,13 +1453,6 @@ def gen_flaggems_python_kernel(
                 f'  if (FlagGemsRejectsOpDtype("{op}", self.scalar_type())) {{\n'
                 f"    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::{schema}>::call(self, dim, keepdim);\n"
                 "  }\n"
-            )
-        if op in FLAGGEMS_HCU_METADATA_ADAPTERS:
-            target = FLAGGEMS_HCU_METADATA_ADAPTERS[op]
-            prelude += (
-                "#if defined(USE_DCU)\n"
-                f"  return at::native::flagos::{target}({', '.join(n for _, n in args)});\n"
-                "#endif\n"
             )
         nvidia_training_calls = {
             "_softmax": "TryOrderedSoftmax(self, dim, half_to_float, false)",
@@ -1509,7 +1577,7 @@ def gen_flaggems_python_kernel(
             )
         elif op == "add.Tensor":
             prelude += (
-                "#if defined(USE_DCU)\n"
+                "#if defined(USE_DCU) || defined(USE_MACA)\n"
                 "  if (!alpha.isIntegral(false))\n"
                 "    at::native::alpha_check(at::result_type(self, other), alpha);\n"
                 "#endif\n"
@@ -2045,7 +2113,7 @@ def gen_flaggems_python_kernel(
         layout_names.update(self="source", index="positions")
     if op == "index_select":
         layout_prelude += (
-            "#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            "#if (defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_METAX)) && defined(FLAGOS_NATIVE_HOSTS)\n"
             "  dim = at::maybe_wrap_dim(dim, self.dim());\n"
             '  TORCH_CHECK_INDEX(index.dim() <= 1, "index_select(): index must be a vector");\n'
             "  TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,\n"
@@ -2066,7 +2134,12 @@ def gen_flaggems_python_kernel(
             "    shape[dim] = index.numel();\n"
             "    return at::empty(shape, self.options());\n"
             "  }\n"
+            "#if defined(FLAGOS_ACCEL_METAX)\n"
+            "  // The published two-dimensional row kernel assumes dense input.\n"
+            "  const auto source = self.dim() == 2 && dim == 0 ? self.contiguous() : self;\n"
+            "#else\n"
             "  const auto& source = self;\n"
+            "#endif\n"
             "#else\n"
             "  const auto& source = self;\n"
             "  const auto& positions = index;\n"
@@ -2209,6 +2282,21 @@ def gen_flaggems_python_kernel(
             )
     else:
         gen_call = f'CallPythonOp_Generic("{gems_func}", {ivalues})'
+        if op == "erfinv_":
+            # A bare name selects flag_gems.ops directly. The Kunlunxin
+            # override clamps out-of-domain inputs to finite values (#1141).
+            # The common kernel computes in FP32 even for double inputs.
+            layout_prelude += (
+                "#if defined(USE_KUNLUNXIN)\n"
+                "  const auto dtype = self.scalar_type();\n"
+                "  if (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16)\n"
+                '    TORCH_CHECK(false, "Kunlunxin FlagGems erfinv_ requires Float, Half or BFloat16");\n'
+                '  constexpr auto provider = "erfinv_";\n'
+                "#else\n"
+                f'  constexpr auto provider = "{gems_func}";\n'
+                "#endif\n"
+            )
+            gen_call = f"CallPythonOp_Generic(provider, {ivalues})"
 
         def tuple_call(n):
             return f'CallPythonOp_GenericTuple("{gems_func}", {ivalues}, {n})'
@@ -2419,14 +2507,6 @@ NVIDIA_NATIVE_TRAINING_ADAPTERS = (
     "nll_loss_backward.grad_input",
     "sum.IntList_out",
 )
-# Reuse the existing ATen metadata primitives. These allocate no device data
-# and introduce no numerical implementation or vendor dispatch.
-FLAGGEMS_HCU_METADATA_ADAPTERS = {
-    "_unsafe_view": "unsafe_view",
-    "transpose.int": "transpose_int",
-    "unsqueeze": "unsqueeze",
-    "slice.Tensor": "slice_tensor",
-}
 FLAGGEMS_REDUCTION_ADAPTERS = {
     "argmin": "argmin",
     "max.dim": "max_dim",
@@ -2684,7 +2764,7 @@ def gen_flaggems_out_adapters(funcs):
     lines = [
         _OUT_ADAPTER_MARKER,
         "#if defined(FLAGOS_FLAGGEMS_PYTHON) && "
-        f"(defined(USE_DCU) || defined(USE_ILUVATAR) || ({nvidia_native}) || ({thead_native}))",
+        f"(defined(USE_DCU) || defined(USE_ILUVATAR) || defined(USE_MACA) || ({nvidia_native}) || ({thead_native}))",
         "#include <ATen/MemoryOverlap.h>",
         "#include <ATen/native/CPUFallback.h>",
         "#include <ATen/native/Resize.h>",
@@ -2748,7 +2828,13 @@ def gen_flaggems_out_adapters(funcs):
         elif vendor == "thead":
             lines.append(f"#if {thead_native}")
         elif op == "add.out":
-            lines.append("#if defined(USE_DCU) || defined(USE_ILUVATAR)")
+            lines.append(
+                "#if defined(USE_DCU) || defined(USE_ILUVATAR) || defined(USE_MACA)"
+            )
+        elif op == "mul.out":
+            lines.append(
+                "#if defined(USE_DCU) || (defined(USE_MACA) && !defined(FLAGOS_NATIVE_HOSTS))"
+            )
         else:
             lines.append("#if defined(USE_DCU)")
         if extrema:
@@ -3131,12 +3217,16 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             )
     for op, category, keywords in (
         ("add.Tensor", "functional_pure", {"alpha"}),
+        ("mse_loss_backward", "functional_pure", set()),
+        ("relu", "functional_pure", set()),
         ("any.dims", "functional_pure", set()),
         ("div.Tensor", "functional_pure", set()),
         ("div.out", "out_variant_gemsout", set()),
+        ("erfinv_", "inplace", set()),
         ("addmm", "functional_pure", {"beta", "alpha"}),
         ("addmm.out", "out_variant_gemskwout", {"beta", "alpha", "out"}),
         ("constant_pad_nd", "functional_pure", set()),
+        ("cosh.out", "out_variant_gemskwout", {"out"}),
         ("convolution_overrideable", "functional_pure", set()),
         ("mean.dim", "functional_pure", {"dtype"}),
         ("linalg_vector_norm", "functional_pure", {"dtype"}),
@@ -3162,11 +3252,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("sqrt", "functional_pure", set()),
         ("full", "factory", {"size", "fill_value"}),
         ("index_copy_", "inplace", set()),
+        ("index_select", "functional_pure", set()),
         ("nll_loss_backward", "functional_pure", set()),
         ("_log_softmax_backward_data", "functional_pure", {"input_dtype"}),
         ("slice_backward", "functional_pure", set()),
         ("where.self", "functional_pure", set()),
-        *((op, "functional_pure", set()) for op in FLAGGEMS_HCU_METADATA_ADAPTERS),
         ("argmin", "functional_pure", set()),
         ("max.dim", "tuple_return", set()),
         ("min", "functional_pure", set()),
@@ -3188,12 +3278,16 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             "flag_gems."
             + {
                 "add.Tensor": "add",
+                "mse_loss_backward": "mse_loss_backward",
+                "relu": "relu",
                 "any.dims": "any_dims",
                 "div.Tensor": "true_divide",
                 "div.out": "true_divide_out",
+                "erfinv_": "erfinv_",
                 "addmm": "addmm",
                 "addmm.out": "addmm_out",
                 "constant_pad_nd": "constant_pad_nd",
+                "cosh.out": "cosh_out",
                 "convolution_overrideable": "convolution_overrideable",
                 "mean.dim": "mean_dim",
                 "min": "min",
@@ -3220,14 +3314,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "sqrt": "sqrt",
                 "full": "full",
                 "index_copy_": "index_copy_",
+                "index_select": "index_select",
                 "nll_loss_backward": "nll_loss_backward",
                 "_log_softmax_backward_data": "log_softmax_backward",
                 "slice_backward": "slice_backward",
                 "where.self": "where_self",
-                "_unsafe_view": "_unsafe_view",
-                "transpose.int": "transpose",
-                "unsqueeze": "unsqueeze",
-                "slice.Tensor": "slice",
                 **FLAGGEMS_REDUCTION_ADAPTERS,
             }[op]
         )
@@ -3275,6 +3366,8 @@ def gen_flaggems_source_bridges(funcs, discovered):
     """
     declarations, definitions = [], []
     for op in sorted(MANUAL_REGISTERED_OPS & discovered.keys()):
+        if vendor_only(op):
+            continue
         host, category, kwargs = discovered[op]
         func = funcs[op]
         if category not in ("functional_pure", "inplace") or (
@@ -3537,7 +3630,7 @@ def gen_wrapper(op, fn_type, dispatcher, ret_type, args):
     # Runs before the dispatcher call, so on a platform that compiles the check
     # in the backend kernel never sees an out-of-range index. See
     # csrc/aten/index_bounds.h.
-    prelude = _index_bounds_prelude(op, args)
+    prelude = _index_bounds_prelude(op, args) + _same_device_prelude(op, args)
     return (
         f"{ret_type} {wname}({args_decl(args)}) {{\n{prelude}{body}\n}}",
         wname,
@@ -3696,11 +3789,10 @@ FLAGGEMS_RUNTIME_BROKEN = {
     # (5) the recorded qualname names a gems callable that no longer
     # exists. Discovery freezes `flag_gems.<fn.__name__>` into the
     # generated kernel, so a config is only valid against the exact
-    # FlagGems cohort it was generated from -- these 10 were present in
+    # FlagGems cohort it was generated from -- these entries were present in
     # the 7fb49bad cohort but not in 5.3.5. PythonOpCache::GetFunc then
     # fails the package lookup and the op raises AttributeError on first
     # call rather than degrading.
-    # `unsqueeze` is the worst of these: plain `x[None]` breaks.
     "_embedding_bag_per_sample_weights_backward",
     "_native_batch_norm_legit_functional",
     "binary_cross_entropy_with_logits",
@@ -3709,8 +3801,6 @@ FLAGGEMS_RUNTIME_BROKEN = {
     "linalg_ldl_solve",
     "max_unpool3d",
     "special_bessel_j1",
-    "unsqueeze",
-    "unsqueeze_",
     # (6) gems takes the `device.type != _DEVICE_NAME` guard and the
     # branch it lands in has nowhere to go. ops/mul.py:579
     # mul_broadcast_func selects the device of its inputs and, for a
@@ -3817,12 +3907,14 @@ def main():
         first_op = next(
             index for index, line in enumerate(lines) if "=" in line.split("#", 1)[0]
         )
-        base_routes = [
-            f"{sdpa_op} = {sdpa_backend}"
-            if line.partition("=")[0].strip() == sdpa_op
-            else line
-            for line in lines[first_op:]
-        ]
+        base_routes = []
+        for line in lines[first_op:]:
+            op = line.partition("=")[0].strip()
+            if op == sdpa_op:
+                line = f"{op} = {sdpa_backend}"
+            elif vendor_only(op):
+                line = f"{op} = none"
+            base_routes.append(line)
         expected = render_config_routes(
             "\n".join(nvidia_conf_header() + base_routes) + "\n", "nvidia"
         )
@@ -4443,7 +4535,7 @@ def main():
                 backend = sdpa_backend
             elif op in NVIDIA_NATIVE_TRAINING_ADAPTERS:
                 backend = "flaggems"
-            elif op in metadata_route_overrides:
+            elif op in metadata_route_overrides or vendor_only(op):
                 backend = fallback_key
                 if op in flaggems_py:
                     n_metadata_override += 1

@@ -179,18 +179,18 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # 221 - 8 + 2: _conj, abs, fill_.Scalar, multinomial, neg,
     # pow.Tensor_Scalar, uniform_ and where.self use the native Ascend paths;
     # eye and eye.m now have FlagGems routes. Counted from the shipped conf.
-    "ascend": 217,
+    "ascend": 215,
     # The default Native Host wheel stages the measured ACLNN routes.
-    "ascend_native_host": 189,
+    "ascend_native_host": 187,
     # 454: #672 routed DCU's `mm` and `bmm` to FlagGems (the soft-lowp matrix
     # claim carries every dtype through the prelude, so the key cannot box), and
     # left this count at the pre-reroute 452. The hygon lane reported the two it
     # had gained as `assert 454 == 452`.
-    "dcu": 467,
+    "dcu": 464,
     # The staged Hygon Native Host wheel has 476 FlagGems base routes.
-    "dcu_native_host": 474,
+    "dcu_native_host": 471,
     # Isolated full-model precision checks restore SiLU to FlagGems.
-    "gcu": 253,
+    "gcu": 249,
     # The iluvatar lane's landing: the conf routes 583 ops to FlagGems, thirteen
     # to the native slot (eight ixdnn/ixblas kernels -- `_convolution`, `addmm`,
     # `baddbmm`, `baddbmm_`, `bmm`, `convolution`, `mm`, `native_batch_norm` --
@@ -213,24 +213,20 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # FlagGems' complex `add` is wrong on this chip, which `FlagGemsRejectsDtype`
     # now expresses at run time instead. `add.Scalar` stays on `none` -- FlagGems
     # 5.4.0 ships no kernel for that overload.
-    "iluvatar": 587,
-    # 256: two screens on a P800. The whole 618-op cohort first, at one profile
-    # with the survey's default tolerance; then every survivor over ten profiles
-    # (the survey's seven plus 13x7, 3x5x7 and 64x3) compared at atol=rtol=1e-4,
-    # which is the tolerance these tests assert with. The number is a
-    # measurement, not the cohort size -- see KUNLUNXIN_FLAGGEMS_MEASURED.
-    "kunlunxin": 259,
-    # 585 since `mm` joined: the default conf routes it to FlagGems so the
-    # soft-lowp matrix claim has a registered key to follow.
-    "metax": 586,
+    "iluvatar": 580,
+    # The P800 survey excludes recursive eigvals and invalid LDL factors.
+    # See KUNLUNXIN_FLAGGEMS_MEASURED for the admission criteria.
+    "kunlunxin": 252,
+    # Includes the C550 AMP, ReLU and functional/out pointwise routes.
+    "metax": 587,
     # 0: the apple conf routes no operator to FlagGems -- its native MPSGraph
     # kernels serve what it accelerates and the rest reaches cpu_fallback.
     "apple": 0,
-    "musa": 466,
-    "ppu": 594,
-    "ppu_native_host": 600,
-    "nvidia": 559,
-    "nvidia_native_host": 574,
+    "musa": 462,
+    "ppu": 589,
+    "ppu_native_host": 595,
+    "nvidia": 554,
+    "nvidia_native_host": 570,
     # The sparse TsingMicro config also spells two aliases `flagos_python`.
     "tsingmicro": 63,
 }

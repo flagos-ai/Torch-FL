@@ -135,7 +135,6 @@ jobs:
               tests/unit/test_native_scalar_bindings.py
               tests/unit/test_fast_launch.py
               tests/unit/test_native_device_artifacts.py
-              tests/unit/test_nccl_ext_build.py
               tests/unit/test_dcu_runtime_check.py
               tests/unit/test_enflame_tops_jit.py
               tests/unit/test_kunlunxin_libcudart_preload.py

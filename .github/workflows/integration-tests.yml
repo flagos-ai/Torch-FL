@@ -343,6 +343,7 @@ jobs:
         id: setup
         env:
           CI_STAGE: ${{ needs.configuration.outputs.setup_stage }}
+          TORCH_FL_JOB_IMAGE: ${{ needs.configuration.outputs.ci_image }}
           TORCH_FL_CPU_TORCH_WHEELHOUSE: ${{ steps.wheelhouse.outputs.path }}
         run: bash "${{ needs.configuration.outputs.setup_script }}" --platform "${{ needs.configuration.outputs.setup_platform }}"
 
@@ -552,9 +553,9 @@ jobs:
         run: |
           if [[ "$FLAGCICD_NATIVE_HOST_DEFAULT" == 1 ]]; then
             evidence="$RUNNER_TEMP/torch-fl-native-host-evidence"
-            python scripts/tools/torch-fl-preflight --wheel "$evidence"/*.whl \
+            "${TORCH_FL_CPU_PYTHON:?}" -I scripts/tools/torch-fl-preflight --wheel "$evidence"/*.whl \
               --platform "$FLAGOS_ACCELERATOR" --check-build-env --check-native-host-backend \
-              | tee "$evidence/preflight.log"
+              2>&1 | tee "$evidence/preflight.log"
           else
             python scripts/tools/torch-fl-preflight --wheel dist/*.whl --platform "$FLAGOS_ACCELERATOR" --check-build-env
           fi
@@ -582,6 +583,15 @@ jobs:
       - name: Install test dependencies
         if: needs.configuration.outputs.integration_test_dependencies != ''
         run: ${{ needs.configuration.outputs.integration_test_dependencies }}
+
+      - name: Verify installed Torch-FL and clean Torch environment
+        run: |
+          source .github/version-pins.env
+          python -I .github/scripts/ci_cpu_torch.py verify "$CPU_TORCH_VERSION_DEFAULT"
+          # Native Host wheels use pip --target and are selected by PYTHONPATH.
+          cd "$RUNNER_TEMP"
+          python "$GITHUB_WORKSPACE/.github/scripts/ci_cpu_torch.py" verify "$CPU_TORCH_VERSION_DEFAULT"
+          python -c 'import torch_fl; print("Verified installed Torch-FL", torch_fl.__file__)'
 
       - name: Prepare wheel-only test workspace
         run: |

@@ -240,6 +240,7 @@ jobs:
       - name: Prepare platform environment
         env:
           CI_STAGE: build
+          TORCH_FL_JOB_IMAGE: ${{ inputs.image }}
           TORCH_FL_CPU_TORCH_WHEELHOUSE: ${{ steps.wheelhouse.outputs.path }}
         run: bash "${{ inputs.setup_script }}" --platform "${{ inputs.setup_platform }}"
 

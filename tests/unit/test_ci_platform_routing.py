@@ -108,6 +108,8 @@ def test_wheel_probes_only_repeat_the_libtorch_overlay_contract():
             assert "codegen_coverage_artifact" not in step["if"]
             assert "codegen_coverage_artifact" not in step["run"]
             probes.update(re.findall(r"tests/unit/[\w/]+\.py", step["run"]))
+    missing = sorted(path for path in cpu | probes if not (ROOT / path).is_file())
+    assert not missing, f"Scheduled test files do not exist: {missing}"
     assert cpu & probes <= {"tests/unit/test_vendor_libtorch_overlay.py"}
 
 

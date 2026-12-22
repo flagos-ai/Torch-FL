@@ -38,6 +38,7 @@ paths_watch:
   - csrc/runtime/accelerator/kunlunxin/
   - csrc/runtime/allocator/backends/kunlunxin_memory.h
   - .github/scripts/hooks/set_env_kunlunxin.sh
+  - .github/scripts/stage_kunlunxin_xdnn.sh
   - .github/scripts/set_env_kunlunxin.sh
   - scripts/codegen/codegen_kunlunxin.py
 
