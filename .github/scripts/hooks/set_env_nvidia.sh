@@ -13,7 +13,10 @@
 # limitations under the License.
 
 
-export PIP_RETRY_TIMEOUT=600
+# Keep pip's nested network retries within the hardware job budget.
+PIP_RETRY_TIMEOUT=60
+PIP_RETRY_RETRIES=2
+PIP_RETRY_MAX_ATTEMPTS=2
 export PIP_RETRY_NO_CACHE=0
 CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
 CPU_TORCH_INDEX_URL="${TORCH_FL_CPU_TORCH_INDEX_URL:-$CPU_TORCH_INDEX_URL_DEFAULT}"
@@ -110,7 +113,7 @@ if [[ ! -x "$VENV_PYTHON" ]]; then
   exit 1
 fi
 
-"$VENV_PYTHON" -m pip install --upgrade pip "setuptools>=64,<77" "setuptools-scm>=8,<10" "wheel==0.46.2" cmake build
+PIP_RETRY_PYTHON="$VENV_PYTHON" pip_retry --upgrade pip "setuptools>=64,<77" "setuptools-scm>=8,<10" "wheel==0.46.2" cmake build
 install_cpu_torch
 
 # FlagTree ships its own Triton provider; nothing else in the environment may
