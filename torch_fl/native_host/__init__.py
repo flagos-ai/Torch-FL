@@ -3,6 +3,7 @@
 
 """Build-time compiled FlagGems hosts, enabled by the wheel's build record."""
 
+from contextlib import nullcontext
 import os
 from pathlib import Path
 
@@ -48,7 +49,15 @@ def _activate():
     from .load import Hosts
 
     get_backend(_build_config.ACCELERATOR).initialize_runtime()
-    _hosts = Hosts(Path(__file__).parent / "_generated")
+    # Hosts can be the first importer of FlagGems after dispatch preparation.
+    registrations = nullcontext()
+    if _build_config.ACCELERATOR == "ascend":
+        import torch
+        from torch_fl._cann_version import ascend_registrations
+
+        registrations = ascend_registrations(torch)
+    with registrations:
+        _hosts = Hosts(Path(__file__).parent / "_generated")
     _hosts.activate()
     from . import vendor
 
