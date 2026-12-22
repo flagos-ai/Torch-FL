@@ -22,9 +22,11 @@ from torch_fl._platform import build_info, detect_platform
 
 @pytest.fixture
 def graph_device():
-    if detect_platform() in {"cuda", "ppu"} and build_info().native_hosts:
+    if detect_platform() in {"cuda", "ppu", "metax"} and build_info().native_hosts:
         return torch.device("flagos", torch.flagos.current_device())
-    with pytest.raises(NotImplementedError, match="NVIDIA or T-Head Native Host"):
+    with pytest.raises(
+        NotImplementedError, match="NVIDIA, T-Head, or MetaX Native Host"
+    ):
         torch.flagos.CUDAGraph()
     return None
 
@@ -32,6 +34,31 @@ def graph_device():
 @pytest.fixture
 def nvidia_graph_device(graph_device):
     return graph_device if detect_platform() == "cuda" else None
+
+
+@pytest.mark.anyplatform
+def test_cuda_graph_pool_isolates_temporary_storage(graph_device):
+    if graph_device is None:
+        return
+    expected = torch.arange(32, dtype=torch.bfloat16)
+    stream = torch.Stream(device=graph_device)
+    graph = torch.flagos.CUDAGraph()
+    with stream:
+        inputs = expected.to(graph_device)
+
+        def inference():
+            temporary = inputs + inputs
+            return temporary + inputs
+
+        inference()
+        stream.synchronize()
+        output = graph.capture(inference)
+        eager = expected.neg().to(graph_device)
+        graph.replay()
+
+    graph.reset()
+    torch.testing.assert_close(output.cpu(), expected * 3, rtol=0, atol=0)
+    torch.testing.assert_close(eager.cpu(), -expected, rtol=0, atol=0)
 
 
 @pytest.mark.anyplatform
