@@ -56,7 +56,17 @@ def test_non_blocking_pinned_round_trip_keeps_copy_buffers():
     try:
         with side:
             device.copy_(host_src, non_blocking=True)
+            if native_nvidia:
+                pinned = torch.cuda.memory.host_memory_stats()[
+                    "allocated_bytes.current"
+                ]
+                assert pinned >= host_src.nbytes + host_dst.nbytes
             del host_src
+            if native_nvidia:
+                assert (
+                    torch.cuda.memory.host_memory_stats()["allocated_bytes.current"]
+                    == pinned
+                )
             assert not torch.UntypedStorage._expired(refs[0])
             host_dst.copy_(device, non_blocking=True)
             del device

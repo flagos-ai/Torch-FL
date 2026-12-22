@@ -805,6 +805,19 @@ def patch_torch_cuda_for_flagos(*, defer_probe=False):
 
     if not torch._C._has_cuda:
         torch.cuda.cudart = _dcp_cudart
+        # Keep torch.cuda.memory's public wrappers, including imports made
+        # before activation. Only provide the missing CPU-wheel bindings.
+        native = getattr(_flagos, "_C", None)
+        for name, method in (
+            ("_cuda_hostMemoryStats", "_host_memory_stats"),
+            (
+                "_cuda_resetAccumulatedHostMemoryStats",
+                "_reset_accumulated_host_memory_stats",
+            ),
+            ("_cuda_resetPeakHostMemoryStats", "_reset_peak_host_memory_stats"),
+        ):
+            if hasattr(native, method) and not hasattr(torch._C, name):
+                setattr(torch._C, name, getattr(native, method))
 
     # triton reads torch._C._cuda_getCurrentRawStream(idx) -> raw handle.
     native_stream = getattr(

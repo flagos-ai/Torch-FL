@@ -15,12 +15,33 @@
 #include <flagos.h>
 #include <cuda_runtime.h>
 
+#include "host_stats.h"
+
+#include <algorithm>
+#include <chrono>
 #include <map>
 #include <mutex>
 #include <cstring>
 #include <cstdio>
 
 namespace {
+
+using Clock = std::chrono::steady_clock;
+
+void recordTime(c10::flagos::nvidia::HostTiming& timing, Clock::time_point start) {
+  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+      Clock::now() - start).count();
+  timing.total += us;
+  timing.max = std::max<int64_t>(timing.max, us);
+  timing.min = timing.min ? std::min<int64_t>(timing.min, us) : us;
+  ++timing.count;
+}
+
+void increase(c10::flagos::nvidia::HostCounter& counter, int64_t amount) {
+  counter.current += amount;
+  counter.allocated += amount;
+  counter.peak = std::max(counter.peak, counter.current);
+}
 
 struct Block {
   MemoryType type = MemoryType::MemoryTypeUnmanaged;
@@ -63,9 +84,13 @@ class MemoryManager {
         return ErrorMemoryAllocation;
       }
     } else {
+      const auto start = Clock::now();
       cudaError_t err = cudaMallocHost(&mem, size);
       if (err != cudaSuccess || mem == nullptr)
         return ErrorMemoryAllocation;
+      recordTime(host_.alloc_time, start);
+      increase(host_.blocks, 1);
+      increase(host_.bytes, size);
     }
 
     m_registry[mem] = {type, current_device, mem, size};
@@ -87,11 +112,40 @@ class MemoryManager {
     if (info.type == MemoryType::MemoryTypeDevice) {
       err = cudaFree(info.pointer);
     } else {
+      const auto start = Clock::now();
       err = cudaFreeHost(info.pointer);
+      if (err == cudaSuccess) {
+        recordTime(host_.free_time, start);
+        --host_.blocks.current;
+        ++host_.blocks.freed;
+        host_.bytes.current -= info.size;
+        host_.bytes.freed += info.size;
+      }
     }
 
     m_registry.erase(it);
     return (err == cudaSuccess) ? Success : ErrorUnknown;
+  }
+
+  c10::flagos::nvidia::HostStats hostStats() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return host_;
+  }
+
+  void resetHostStats(bool peak) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (auto* stat : {&host_.blocks, &host_.bytes}) {
+      if (peak)
+        stat->peak = stat->current;
+      else
+        stat->allocated = stat->freed = 0;
+    }
+    for (auto* time : {&host_.alloc_time, &host_.free_time}) {
+      if (peak)
+        time->min = time->max = 0;
+      else
+        time->total = time->count = 0;
+    }
   }
 
   Error_t memcpy(
@@ -204,11 +258,28 @@ class MemoryManager {
     return nullptr;
   }
 
+  c10::flagos::nvidia::HostStats host_;
   std::map<void*, Block> m_registry;
   std::mutex m_mutex;
 };
 
 } // namespace
+
+namespace c10::flagos::nvidia {
+
+HostStats GetHostStats() {
+  return MemoryManager::getInstance().hostStats();
+}
+
+void ResetAccumulatedHostStats() {
+  MemoryManager::getInstance().resetHostStats(false);
+}
+
+void ResetPeakHostStats() {
+  MemoryManager::getInstance().resetHostStats(true);
+}
+
+} // namespace c10::flagos::nvidia
 
 Error_t Malloc(void** devPtr, size_t size) {
   return MemoryManager::getInstance().allocate(

@@ -77,6 +77,9 @@
 #include <aten/cuda_tensor_view.h>
 
 #include "dataparallel.h"
+#ifdef FLAGOS_NATIVE_NVIDIA_STREAM
+#include "nvidia_host_stats.h"
+#endif
 
 #ifdef FLAGOS_METAL_BINDINGS
 int InitMetalBindings(PyObject* mod);
@@ -888,6 +891,10 @@ static PyMethodDef methods[] = {
     {"_get_default_generator", _getDefaultGenerator, METH_O, nullptr},
     {"_reserve_rng_seed", _reserveRngSeed, METH_VARARGS, nullptr},
 #ifdef FLAGOS_NATIVE_NVIDIA_STREAM
+    {"_host_memory_stats", HostMemoryStats, METH_NOARGS, nullptr},
+    {"_reset_accumulated_host_memory_stats", ResetAccumulatedHostMemoryStats,
+     METH_NOARGS, nullptr},
+    {"_reset_peak_host_memory_stats", ResetPeakHostMemoryStats, METH_NOARGS, nullptr},
     {"_get_nvidia_current_raw_stream", _getNativeCurrentRawStream, METH_O, nullptr},
     {"_get_nvidia_default_raw_stream", _getNativeDefaultRawStream, METH_O, nullptr},
 #endif

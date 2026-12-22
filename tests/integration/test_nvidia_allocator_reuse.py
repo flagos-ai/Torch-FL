@@ -358,3 +358,55 @@ def test_pending_split_reuse_respects_readers_and_stream_ownership(mode):
         _assert_stats(
             torch.flagos.memory_stats(), before_merge, allocated_delta=2 * size
         )
+
+
+def test_host_memory_stats():
+    assert torch.version.cuda is None
+    memory = torch.cuda.memory
+    host_memory_stats = memory.host_memory_stats
+    memory.reset_accumulated_host_memory_stats()
+    memory.reset_peak_host_memory_stats()
+    initial = host_memory_stats()
+    base = initial["allocated_bytes.current"]
+    blocks = initial["allocations.current"]
+    empty = torch.empty(0, pin_memory=True)
+    assert empty.numel() == 0
+    assert host_memory_stats() == initial
+
+    pinned = torch.empty(4096, dtype=torch.uint8, pin_memory=True)
+    assert pinned.is_pinned()
+    view = pinned[:1]
+    del pinned
+    stats = memory.host_memory_stats_as_nested_dict()
+    assert (
+        stats["allocated_bytes"]
+        == stats["active_bytes"]
+        == {
+            "current": base + 4096,
+            "peak": base + 4096,
+            "allocated": 4096,
+            "freed": 0,
+        }
+    )
+    assert stats["allocations"] == stats["active_requests"]
+    assert stats["allocations"]["current"] == blocks + 1
+    assert stats["host_alloc_time"]["count"] == stats["num_host_alloc"] == 1
+    assert stats["host_alloc_time"]["avg"] == stats["host_alloc_time"]["total"]
+    assert stats["host_free_time"]["count"] == stats["num_host_free"] == 0
+
+    memory.reset_accumulated_host_memory_stats()
+    assert host_memory_stats()["allocated_bytes.current"] == base + 4096
+    del view
+    released = host_memory_stats()
+    assert released["allocated_bytes.current"] == base
+    assert released["allocated_bytes.peak"] == base + 4096
+    assert released["allocated_bytes.allocated"] == released["num_host_alloc"] == 0
+    assert released["allocated_bytes.freed"] == 4096
+    assert released["allocations.current"] == blocks
+    assert released["host_free_time.count"] == released["num_host_free"] == 1
+    memory.reset_peak_host_memory_stats()
+    reset = host_memory_stats()
+    assert reset["allocated_bytes.peak"] == base
+    assert reset["allocations.peak"] == blocks
+    assert reset["allocated_bytes.freed"] == 4096
+    assert reset["host_free_time.max"] == 0
