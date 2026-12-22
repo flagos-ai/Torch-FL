@@ -606,6 +606,22 @@ def test_the_floor_reaches_the_ordinary_flaggems_matmul_too():
     )
 
 
+def test_metax_double_bmm_uses_device_blas_before_dot_padding():
+    kernels = (REPO_ROOT / "csrc/aten/generated/flaggems_python_kernels.cc").read_text(
+        encoding="utf-8"
+    )
+    for signature, target in (
+        ("at::Tensor BmmKernelPython(", "nullptr"),
+        ("at::Tensor & BmmOutKernelPython(", "&out"),
+    ):
+        body = _function_body(kernels, signature)
+        assert "#if defined(FLAGOS_HAS_MCBLAS)" in body
+        assert "self.scalar_type() == at::kDouble" in body
+        call = f"MetaXDoubleBmm(self, mat2, {target})"
+        assert body.index(call) < body.index("PadMatmulPairForDot(")
+        assert "cpu_fallback" not in body
+
+
 def test_a_dtype_this_route_cannot_serve_leaves_the_device():
     """float64 `mm` on MetaX must not reach FlagGems at all.
 
@@ -646,18 +662,6 @@ def test_a_dtype_this_route_cannot_serve_leaves_the_device():
     host_at = body.find("FlagGemsMatmulNeedsHost(")
     pad_at = body.find("PadMatmulPairForDot(")
     assert host_at < pad_at, "the host escape must return before the pad runs:\n" + body
-
-    for signature, schema, arguments in (
-        ("at::Tensor BmmKernelPython(", "bmm", "self, mat2"),
-        ("at::Tensor & BmmOutKernelPython(", "bmm_out", "self, mat2, out"),
-    ):
-        batched = _function_body(kernels, signature)
-        fallback = (
-            f"call_fallback_fn<&cpu_fallback, at::_ops::{schema}>::call({arguments})"
-        )
-        assert "FlagGemsMatmulNeedsHost(self.scalar_type())" in batched
-        assert fallback in batched
-        assert batched.index(fallback) < batched.index("PadMatmulPairForDot(")
 
     common = (REPO_ROOT / "csrc/aten/common.cc").read_text(encoding="utf-8")
     needs_host = _function_body(common, "bool FlagGemsMatmulNeedsHost(")

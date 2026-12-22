@@ -107,14 +107,14 @@ def _flaggems_cpp_enabled() -> bool:
 def _host_compiler_enabled() -> bool:
     """The experimental compiler targets NVIDIA's CPU-Torch FlagGems build."""
     import torch
-    from torch_fl import _env, _build_config
+    from torch_fl import _env
 
     kernels = _env.build_kernels()
     return (
         torch.__version__.split("+")[0] == "2.10.0"
         and torch.version.cuda is None
         and "flaggems" in kernels
-        and not getattr(_build_config, "NATIVE_HOSTS", False)
+        and "boxing" not in kernels
     )
 
 

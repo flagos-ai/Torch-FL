@@ -90,9 +90,15 @@ def sentinel_benchmarker(monkeypatch):
     return sentinel
 
 
+@pytest.mark.parametrize("native_binding", [False, True])
 def test_wall_clock_benchmarker_replaces_the_graph_one_without_graphs(
-    monkeypatch, sentinel_benchmarker
+    monkeypatch, sentinel_benchmarker, native_binding
 ):
+    if native_binding:
+        monkeypatch.setattr(torch_fl._C, "_capture_cuda_graph", object(), raising=False)
+        monkeypatch.setenv("FLAGOS_USE_CACHING_ALLOCATOR", "0")
+    else:
+        monkeypatch.delattr(torch_fl._C, "_capture_cuda_graph", raising=False)
     monkeypatch.setattr(_cuda_compat, "cuda_graph_supported", lambda: False)
     _cuda_compat._patch_triton_do_bench()
 
@@ -112,6 +118,17 @@ def test_graph_benchmarker_is_kept_where_torch_can_capture(
     _cuda_compat._patch_triton_do_bench()
 
     assert triton.testing.do_bench_cudagraph is sentinel_benchmarker
+
+
+def test_native_host_supplies_the_replay_benchmarker(monkeypatch, sentinel_benchmarker):
+    monkeypatch.delenv("FLAGOS_USE_CACHING_ALLOCATOR", raising=False)
+    monkeypatch.setattr(_cuda_compat, "cuda_graph_supported", lambda: False)
+    monkeypatch.setattr(torch_fl._C, "_capture_cuda_graph", object(), raising=False)
+    _cuda_compat._patch_triton_do_bench()
+
+    assert triton.testing.do_bench_cudagraph is _cuda_compat._do_bench_native_cudagraph
+    with pytest.raises(ValueError, match="positive integer"):
+        triton.testing.do_bench_cudagraph(lambda: None, n_retries=0)
 
 
 def test_stream_shim_answers_under_the_name_the_vendor_streams_use(monkeypatch):

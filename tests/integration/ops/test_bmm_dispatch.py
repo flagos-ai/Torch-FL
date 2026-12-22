@@ -347,6 +347,15 @@ def test_metax_float64_bmm_preserves_precision_and_out():
     host_storage[:, :, 1::2] = expected
     torch.testing.assert_close(storage.cpu(), host_storage, rtol=1e-12, atol=1e-12)
 
+    empty = torch.empty(0, device=left.device, dtype=left.dtype)
+    assert torch.bmm(left, right, out=empty) is empty
+    torch.testing.assert_close(empty.cpu(), expected, rtol=1e-12, atol=1e-12)
+    lhs, rhs = left[:, :, :0], right[:, :0, :]
+    torch.testing.assert_close(torch.bmm(lhs, rhs).cpu(), torch.zeros_like(expected))
+    zeros = torch.bmm(lhs, rhs, out=empty)
+    assert zeros is empty
+    torch.testing.assert_close(zeros.cpu(), torch.zeros_like(expected))
+
 
 class TestBmmAscendDispatch:
     """Verify Ascend backend correctness."""
