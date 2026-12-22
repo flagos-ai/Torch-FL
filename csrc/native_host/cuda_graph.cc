@@ -17,10 +17,15 @@
 #include <c10/core/DeviceGuard.h>
 #include <c10/util/Exception.h>
 #include <torch/library.h>
-#include <cuda_runtime_api.h>
 #include <type_traits>
 
 #include <runtime/allocator/caching_device_allocator.h>
+
+#if defined(FLAGOS_ACCEL_GCU)
+#include "backends/enflame/tops_graph_runtime.h"
+#else
+#include <cuda_runtime_api.h>
+#endif
 
 namespace c10::flagos {
 namespace {
@@ -95,7 +100,7 @@ void check_cuda_graph_rng() {
 struct NativeCudaGraph::State {
   int device{-1};
   cudaStream_t capture_stream{nullptr};
-#if defined(FLAGOS_ACCEL_PPU)
+#if defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_GCU)
   cudaStream_t last_replay_stream{nullptr};
 #endif
   cudaGraphExec_t executable{nullptr};
@@ -212,7 +217,7 @@ void NativeCudaGraph::replay() {
   const auto stream = current_cuda_stream(state.device);
   TORCH_CHECK(!cuda_stream_capture_id(reinterpret_cast<Stream_t>(stream)),
               "CUDA Graph replay requires a stream outside capture");
-#if defined(FLAGOS_ACCEL_PPU)
+#if defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_GCU)
   // Keep one ordered replay chain when the caller changes SDK streams.
   if (state.launched && stream != state.last_replay_stream) {
     check_cuda(cudaStreamWaitEvent(stream, state.completion, 0),
@@ -227,7 +232,7 @@ void NativeCudaGraph::replay() {
     check_cuda(recorded, "Failed to record CUDA Graph replay completion");
   }
   state.launched = true;
-#if defined(FLAGOS_ACCEL_PPU)
+#if defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_GCU)
   state.last_replay_stream = stream;
 #endif
 }
