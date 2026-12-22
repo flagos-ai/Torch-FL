@@ -201,7 +201,9 @@ export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 export CUDA_PATH="${CUDA_PATH:-$CUDA_HOME}"
 export FLAGGEMS_DIR=""
 export FLAGCX_PATH="${FLAGCX_PATH:-/opt/FlagCX}"
-export FLAGTREE_VERSION
+# The image startup hook interprets FLAGTREE_VERSION as a reinstall request.
+# Keep the checkout's resolved pin separate in every subsequent shell.
+export TORCH_FL_FLAGTREE_VERSION="$FLAGTREE_VERSION"
 export GEMS_VENDOR="${GEMS_VENDOR:-nvidia}"
 # Keep the CUDA FlagTune workaround until the new FlagTree wheel has passed an
 # on-device autotune run. The old wheel lacked the manifest machinery; without
@@ -240,7 +242,7 @@ if os.environ.get("USE_TLE_DIST") == "0":
     # Check the import that FlagGems triggers before spending time on build_ext.
     from triton.experimental.tle import language  # noqa: F401
 
-expected = os.environ["FLAGTREE_VERSION"]
+expected = os.environ["TORCH_FL_FLAGTREE_VERSION"]
 flagtree_version = importlib.metadata.version("flagtree")
 assert flagtree_version == expected, (flagtree_version, expected)
 
@@ -319,7 +321,7 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
   : "${FLAGOS_DISABLE_CUDA_ASSETS:=}"
   export FLAGOS_VENDOR_TORCH_LIB=""
   export TORCH_FL_VENDOR_TORCH_VERSION=""
-  export_ci_env PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR CUDA_HOME CUDA_PATH FLAGGEMS_DIR FLAGCX_PATH FLAGCX_TORCH_BACKEND FLAGTREE_VERSION GEMS_VENDOR FLAGOS_BUILD_FLAGGEMS_CPP USE_FLAGTUNE CMAKE_PREFIX_PATH CPATH LIBRARY_PATH LD_LIBRARY_PATH FLAGOS_BACKEND_CONFIG FLAGOS_CUDA_ASSETS_DIR FLAGOS_SKIP_CUDA_ASSETS FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_VENDOR_TORCH_LIB TORCH_FL_VENDOR_TORCH_VERSION
+  export_ci_env PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR CUDA_HOME CUDA_PATH FLAGGEMS_DIR FLAGCX_PATH FLAGCX_TORCH_BACKEND TORCH_FL_FLAGTREE_VERSION GEMS_VENDOR FLAGOS_BUILD_FLAGGEMS_CPP USE_FLAGTUNE CMAKE_PREFIX_PATH CPATH LIBRARY_PATH LD_LIBRARY_PATH FLAGOS_BACKEND_CONFIG FLAGOS_CUDA_ASSETS_DIR FLAGOS_SKIP_CUDA_ASSETS FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_VENDOR_TORCH_LIB TORCH_FL_VENDOR_TORCH_VERSION
   if [[ -n "${TORCH_DEVICE_BACKEND_AUTOLOAD:-}" ]]; then
     printf 'TORCH_DEVICE_BACKEND_AUTOLOAD=%s\n' "$TORCH_DEVICE_BACKEND_AUTOLOAD" >> "$GITHUB_ENV"
   fi

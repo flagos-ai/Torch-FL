@@ -76,7 +76,7 @@ environment_check:
   forbid_build_kernels:
     - boxing
   flagtree:
-    version_env: FLAGTREE_VERSION
+    version_env: TORCH_FL_FLAGTREE_VERSION
     version_default: 0.8.0rc1.post20261217
     triton_prefix: "3.6."
   model_dir: true

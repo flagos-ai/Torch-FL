@@ -184,6 +184,47 @@ def test_reintroduced_untracked_plugin(monkeypatch):
         ci.verify("2.10.0")
 
 
+def test_nvidia_uses_project_pin_after_setup():
+    import yaml
+
+    hook = (ROOT / ".github/scripts/hooks/set_env_nvidia.sh").read_text()
+    config = yaml.safe_load((ROOT / ".github/configs/nvidia.yml").read_text())
+    version = config["environment_check"]["flagtree"]["version_env"]
+    assert version == "TORCH_FL_FLAGTREE_VERSION"
+    exports = {
+        name
+        for line in hook.splitlines()
+        if line.strip().startswith("export_ci_env ")
+        for name in line.split()[1:]
+    }
+    assert version in exports
+    assert "FLAGTREE_VERSION" not in exports
+
+
+@pytest.mark.parametrize("status", [0, 9])
+def test_nvidia_device_check_preserves_exit_code(tmp_path, status):
+    import yaml
+
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/integration-tests.yml").read_text()
+    )
+    steps = workflow["jobs"]["integration-tests"]["steps"]
+    check = next(s for s in steps if s["name"] == "Check NVIDIA runner devices")
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text(f"#!/bin/sh\necho probe-ran\nexit {status}\n")
+    smi.chmod(0o755)
+    result = subprocess.run(
+        ["/bin/bash", "-eo", "pipefail", "-c", check["run"]],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == status
+    output = result.stdout + result.stderr
+    assert "probe-ran" in output
+    assert ("::error" in output) == bool(status)
+
+
 @pytest.mark.parametrize("actions", ["true", "false"])
 def test_setup_failure_preserves_status_and_hides_command(tmp_path, actions):
     setup = (ROOT / ".github/scripts/set_env.sh").read_text()

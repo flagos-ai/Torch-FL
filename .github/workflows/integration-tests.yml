@@ -348,7 +348,12 @@ jobs:
 
       - name: Check NVIDIA runner devices
         if: inputs.platform == 'nvidia' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
-        run: nvidia-smi
+        run: |
+          nvidia-smi || {
+            status=$?
+            echo "::error::nvidia-smi failed on the NVIDIA runner (exit $status)" >&2
+            exit "$status"
+          }
 
       # Kunlunxin's image ships no `build` module, and a missing one does not
       # fail cleanly: the checkout's own CMake `build/` directory shadows it as
