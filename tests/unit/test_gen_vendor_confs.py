@@ -171,6 +171,11 @@ def test_vendor_registered_ops_includes_the_flaggems_inc():
     assert native < registered
 
 
+def test_musa_eigvals_does_not_recursively_dispatch_to_flaggems():
+    assert "_linalg_eigvals" not in g.vendor_registered_ops("mthreads")
+    assert g.build_all(CONF_DIR)["mthreads"][1]["_linalg_eigvals"] == "none"
+
+
 def test_musa_complex_views_use_native_metadata_kernels():
     """Complex rotary views cannot fall through to CPU because they alias storage."""
     routes = g.build_all(CONF_DIR)["mthreads"][1]
@@ -270,6 +275,7 @@ def test_musa_registers_all_flaggems_ops_except_known_failures():
     )
     assert gaps == {
         "_conj",
+        "_linalg_eigvals",
         "add.Tensor",
         "add_.Tensor",
         "addmm",

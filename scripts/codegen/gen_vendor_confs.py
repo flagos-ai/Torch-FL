@@ -2077,6 +2077,9 @@ NATIVE_TRITON_GAPS = {
     },
     "mthreads": {
         "_conj",
+        # FlagGems 5.5 RC1 captures our PrivateUse1 wrapper, so call_boxed
+        # re-enters the same dispatcher. There is no mudnn eigvals kernel.
+        "_linalg_eigvals",
         "add.Tensor",
         "add_.Tensor",
         # addmm/baddbmm: FlagGems' MThreads matmul kernels lose fp64, and they
