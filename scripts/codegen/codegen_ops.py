@@ -488,6 +488,48 @@ except ImportError:
 # ============================================================================
 
 
+def index_add_out_template(backend, scatter):
+    """ATen delegates both index_add and index_add_ to this structured out op."""
+    return """\
+at::Tensor& {kernel}(const at::Tensor& self, int64_t dim, const at::Tensor& index,
+                    const at::Tensor& source, const at::Scalar& alpha, at::Tensor& out) {{
+  TORCH_CHECK(self.device() == source.device() && self.device() == index.device() &&
+              self.device() == out.device(), "index_add expects tensors on the same device");
+  TORCH_CHECK(self.scalar_type() == source.scalar_type() && self.scalar_type() == out.scalar_type(),
+              "index_add expects matching input, source and output dtypes");
+  TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,
+              "index_add expects int32 or int64 indices");
+  TORCH_CHECK_INDEX(index.dim() <= 1, "index_add expects a scalar or vector index");
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  const auto input = self.dim() ? self : self.unsqueeze(0);
+  const auto values = source.dim() ? source : source.unsqueeze(0);
+  auto sizes = input.sizes().vec();
+  sizes[axis] = index.numel();
+  TORCH_CHECK(values.sizes().equals(sizes), "index_add source shape does not match index and input");
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_overlap(out, index);
+  at::assert_no_overlap(out, source);
+  at::native::resize_output(out, self.sizes());
+  if (!values.numel()) {{
+    if (!out.is_same(self)) out.copy_(self);
+    return out;
+  }}
+  // Keep the destination separate until duplicate indices have been accumulated.
+  at::DimVector shape(input.dim(), 1);
+  shape[axis] = index.numel();
+  auto indices = index.to(at::kLong).reshape(shape).expand(sizes).contiguous();
+  auto updates = values.contiguous();
+  if (!alpha.equal(1)) updates = updates.mul(alpha).to(self.scalar_type());
+  @SCATTER@
+  out.copy_(result.reshape(self.sizes()));
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::@BACKEND@, {kernel})
+""".replace("@BACKEND@", backend).replace("@SCATTER@", scatter)
+
+
 def schema_to_cpp_name(op_name: str) -> Tuple[str, str]:
     """
     (fn_type PascalCase, dispatcher_name snake_case) from a schema op name.
@@ -1435,21 +1477,10 @@ def gen_flaggems_python_kernel(
                 "  return TheadAnyDims(self, dim, keepdim);\n"
                 "#endif\n"
             )
-        if op == "mse_loss_backward":
-            # 5.5.0rc1 indexes grad_output by input offset even for a scalar loss.
-            prelude += (
-                "#if defined(USE_MACA)\n"
-                "  if (self.numel() == 0) return at::empty_like(self);\n"
-                "  if (grad_output.numel() == 1 && self.numel() != 1) {\n"
-                "    auto dense = grad_output.expand(self.sizes()).contiguous();\n"
-                '    return CallPythonOp_Generic("flag_gems.mse_loss_backward", {dense, self, target, reduction});\n'
-                "  }\n"
-                "#endif\n"
-            )
         if op == "relu":
             # FlagGems 5.5 selects zero for NaN. Preserve NaNs and signed zero.
             prelude += (
-                "#if defined(USE_MACA)\n"
+                "#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA)\n"
                 "  if (self.is_floating_point())\n"
                 "    return at::where(self.lt(0), at::zeros_like(self), self);\n"
                 "#endif\n"
@@ -1550,6 +1581,19 @@ def gen_flaggems_python_kernel(
                 "    if (auto result = ::flagos::nvidia::TryOrderedReduction(\n"
                 f"            self, {reduction_args}, ::flagos::nvidia::Fp32Reduction::{reduction}); result.defined())\n"
                 "      return result;\n"
+                "  }\n"
+                "#endif\n"
+            )
+        if op == "sum":
+            # Kunlunxin's flat sum copies its input into one scalar; an empty
+            # input has no element to copy. Preserve ATen's reduction dtype.
+            prelude += (
+                "#if defined(USE_KUNLUNXIN)\n"
+                "  if (self.numel() == 0) {\n"
+                "    const auto reduction_dtype = dtype.value_or(\n"
+                "        c10::isIntegralType(self.scalar_type(), true)\n"
+                "            ? at::kLong : self.scalar_type());\n"
+                "    return at::zeros({}, self.options().dtype(reduction_dtype));\n"
                 "  }\n"
                 "#endif\n"
             )
@@ -2230,6 +2274,17 @@ def gen_flaggems_python_kernel(
         # The published kernel uses linear source offsets, including when
         # CatBackward provides a gradient view with gaps between rows.
         layout_prelude += "  const auto grad_output_c = grad_output.contiguous();\n"
+        layout_names["grad_output"] = "grad_output_c"
+    if op == "mse_loss_backward":
+        # All published kernels index grad_output by input offset, including
+        # for a scalar loss; empty inputs need only their metadata.
+        layout_prelude += (
+            "  if (self.numel() == 0) return at::empty_like(self);\n"
+            "  const auto grad_output_c =\n"
+            "      grad_output.numel() == 1 && self.numel() != 1\n"
+            "          ? grad_output.expand(self.sizes()).contiguous()\n"
+            "          : grad_output;\n"
+        )
         layout_names["grad_output"] = "grad_output_c"
     if op == "sum.dim_IntList" and typed:
         layout_prelude += (

@@ -222,7 +222,7 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # 0: the apple conf routes no operator to FlagGems -- its native MPSGraph
     # kernels serve what it accelerates and the rest reaches cpu_fallback.
     "apple": 0,
-    "musa": 462,
+    "musa": 461,
     "ppu": 589,
     "ppu_native_host": 595,
     "nvidia": 554,

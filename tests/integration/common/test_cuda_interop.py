@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CUDA interoperability with the NVIDIA Native Host extension."""
+"""CUDA interoperability and graph capture on Native Host wheels."""
 
 import ctypes
 
@@ -82,12 +82,15 @@ def test_cuda_dlpack_storage_and_metadata(native_device):
 
 
 @pytest.mark.anyplatform
-def test_cuda_capture_status_and_raw_stream(native_device):
-    if native_device is None:
-        with pytest.raises(NotImplementedError, match="NVIDIA Native Host"):
+def test_cuda_capture_status_and_raw_stream():
+    platform = detect_platform()
+    if platform not in {"cuda", "ppu"} or not build_info().native_hosts:
+        with pytest.raises(NotImplementedError, match="NVIDIA or T-Head Native Host"):
             torch.flagos.is_current_stream_capturing()
         return
 
+    native_device = torch.device("flagos", torch.flagos.current_device())
+    check_cuda_alias = platform == "cuda" and torch.version.cuda is None
     graph = torch.flagos.CUDAGraph()
     capture_stream = torch.Stream(device=native_device)
     original_stream = torch.flagos.get_raw_stream(native_device)
@@ -98,19 +101,20 @@ def test_cuda_capture_status_and_raw_stream(native_device):
         capture_stream.synchronize()
         raw = torch.flagos.get_raw_stream(native_device)
         assert raw != original_stream
-        assert raw == torch.cuda.current_stream().cuda_stream
+        if platform == "cuda":
+            assert raw == torch.cuda.current_stream().cuda_stream
         assert torch.flagos.is_current_stream_capturing() is False
 
         def work():
             assert torch.flagos.get_raw_stream(native_device) == raw
             assert torch.flagos.is_current_stream_capturing() is True
-            if torch.version.cuda is None:
+            if check_cuda_alias:
                 assert torch.cuda.is_current_stream_capturing() is True
             x.add_(1)
 
         graph.capture(work)
         assert torch.flagos.is_current_stream_capturing() is False
-        if torch.version.cuda is None:
+        if check_cuda_alias:
             assert torch.cuda.is_current_stream_capturing() is False
         graph.replay()
         graph.reset()

@@ -3672,14 +3672,12 @@ at::Tensor MseLossKernelPython(const at::Tensor & self, const at::Tensor & targe
 
 static TypedSourceSlot MseLossBackwardFnSource("aten::mse_loss_backward", "flag_gems.mse_loss_backward", "3adbfd49eb53fc0249ccc48007f13574bef183275e264bd2bc028a7e2a44545d", "{\"abi\": \"3adbfd49eb53fc0249ccc48007f13574bef183275e264bd2bc028a7e2a44545d\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}], \"host\": \"flag_gems.mse_loss_backward\", \"op\": \"aten::mse_loss_backward\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor MseLossBackwardKernelPython(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, int64_t reduction) {
-#if defined(USE_MACA)
   if (self.numel() == 0) return at::empty_like(self);
-  if (grad_output.numel() == 1 && self.numel() != 1) {
-    auto dense = grad_output.expand(self.sizes()).contiguous();
-    return CallPythonOp_Generic("flag_gems.mse_loss_backward", {dense, self, target, reduction});
-  }
-#endif
-  auto result = MseLossBackwardFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.mse_loss_backward", {grad_output, self, target, reduction}); }, static_cast<const at::Tensor&>(grad_output), static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(target), static_cast<const int64_t&>(reduction));
+  const auto grad_output_c =
+      grad_output.numel() == 1 && self.numel() != 1
+          ? grad_output.expand(self.sizes()).contiguous()
+          : grad_output;
+  auto result = MseLossBackwardFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.mse_loss_backward", {grad_output_c, self, target, reduction}); }, static_cast<const at::Tensor&>(grad_output_c), static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(target), static_cast<const int64_t&>(reduction));
   UnboxToFlagos(result);
   return result;
 }
@@ -4317,7 +4315,7 @@ at::Tensor ReflectionPad3dBackwardKernelPython(const at::Tensor & grad_output, c
 
 static TypedSourceSlot ReluFnSource("aten::relu", "flag_gems.relu", "29d234501d214a447abe2b6051572dd9801cb041a7ebb25ba5c467f0b069aa49", "{\"abi\": \"29d234501d214a447abe2b6051572dd9801cb041a7ebb25ba5c467f0b069aa49\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.relu\", \"op\": \"aten::relu\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ReluKernelPython(const at::Tensor & self) {
-#if defined(USE_MACA)
+#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA)
   if (self.is_floating_point())
     return at::where(self.lt(0), at::zeros_like(self), self);
 #endif
@@ -5148,6 +5146,14 @@ at::Tensor SumKernelPython(const at::Tensor & self, ::std::optional<at::ScalarTy
     if (auto result = ::flagos::nvidia::TryOrderedReduction(
             self, std::nullopt, false, ::flagos::nvidia::Fp32Reduction::Sum); result.defined())
       return result;
+  }
+#endif
+#if defined(USE_KUNLUNXIN)
+  if (self.numel() == 0) {
+    const auto reduction_dtype = dtype.value_or(
+        c10::isIntegralType(self.scalar_type(), true)
+            ? at::kLong : self.scalar_type());
+    return at::zeros({}, self.options().dtype(reduction_dtype));
   }
 #endif
   auto result = SumFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.sum", {self}, {PyKwarg{"dtype", dtype.has_value() ? c10::IValue(static_cast<int64_t>(*dtype)) : c10::IValue(), /*is_dtype=*/true, /*is_none=*/!dtype.has_value()}}); }, static_cast<const at::Tensor&>(self), static_cast<const ::std::optional<at::ScalarType>&>(dtype));

@@ -5991,6 +5991,48 @@ at::Tensor IndexSelectKernelAscend(const at::Tensor& self, int64_t dim, const at
 
 REGISTER_IMPL_TO_DISPATCHER(IndexSelectFn, index_select_dispatcher, Backend::kAscend, IndexSelectKernelAscend)
 
+at::Tensor& IndexAddOutKernelAscend(const at::Tensor& self, int64_t dim, const at::Tensor& index,
+                    const at::Tensor& source, const at::Scalar& alpha, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  TORCH_CHECK(self.device() == source.device() && self.device() == index.device() &&
+              self.device() == out.device(), "index_add expects tensors on the same device");
+  TORCH_CHECK(self.scalar_type() == source.scalar_type() && self.scalar_type() == out.scalar_type(),
+              "index_add expects matching input, source and output dtypes");
+  TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,
+              "index_add expects int32 or int64 indices");
+  TORCH_CHECK_INDEX(index.dim() <= 1, "index_add expects a scalar or vector index");
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  const auto input = self.dim() ? self : self.unsqueeze(0);
+  const auto values = source.dim() ? source : source.unsqueeze(0);
+  auto sizes = input.sizes().vec();
+  sizes[axis] = index.numel();
+  TORCH_CHECK(values.sizes().equals(sizes), "index_add source shape does not match index and input");
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_overlap(out, index);
+  at::assert_no_overlap(out, source);
+  at::native::resize_output(out, self.sizes());
+  if (!values.numel()) {
+    if (!out.is_same(self)) out.copy_(self);
+    return out;
+  }
+  // Keep the destination separate until duplicate indices have been accumulated.
+  at::DimVector shape(input.dim(), 1);
+  shape[axis] = index.numel();
+  auto indices = index.to(at::kLong).reshape(shape).expand(sizes).contiguous();
+  auto updates = values.contiguous();
+  if (!alpha.equal(1)) updates = updates.mul(alpha).to(self.scalar_type());
+  auto result = at::empty(input.sizes(), input.options());
+  at::scatter_add_out(result, input, axis, indices, updates);
+  out.copy_(result.reshape(self.sizes()));
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(IndexAddOutFn, index_add_out_dispatcher, Backend::kAscend, IndexAddOutKernelAscend)
+
 at::Tensor& IndexCopyOutKernelAscend(const at::Tensor& self, int64_t dim, const at::Tensor& index,
                         const at::Tensor& source, at::Tensor& out) {
   // Issue #326: make the primary tensor's device current, so the

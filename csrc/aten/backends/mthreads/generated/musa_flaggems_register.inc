@@ -19,6 +19,7 @@
 // that set for the diagnosis behind every entry.
 // Excluded ops, routed back to mudnn or left to cpu_fallback:
 //   - _conj
+//   - _linalg_eigvals
 //   - add.Tensor
 //   - add_.Tensor
 //   - addmm
@@ -36,7 +37,7 @@
 //   - sub_.Tensor
 //   - where.self_out
 //
-// Total: 356 ops registered here, 123 further FlagGems ops already claimed by musa_register.inc.
+// Total: 355 ops registered here, 123 further FlagGems ops already claimed by musa_register.inc.
 
   m.impl("_adaptive_avg_pool2d", WrapperPrivAdaptiveAvgPool2d);
   m.impl("_batch_norm_no_update", WrapperPrivBatchNormNoUpdate);
@@ -46,7 +47,6 @@
   m.impl("_euclidean_dist", WrapperPrivEuclideanDist);
   m.impl("_flash_attention_backward", WrapperPrivFlashAttentionBackward);
   m.impl("_is_all_true", WrapperPrivIsAllTrue);
-  m.impl("_linalg_eigvals", WrapperPrivLinalgEigvals);
   m.impl("_masked_scale", WrapperPrivMaskedScale);
   m.impl("_pdist_backward", WrapperPrivPdistBackward);
   m.impl("_prelu_kernel", WrapperPrivPreluKernel);
