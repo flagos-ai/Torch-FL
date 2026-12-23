@@ -401,6 +401,14 @@ def _patch_registered_device():
     if getattr(flagos, "Stream", None) is not None:
         torch.cuda.Stream = flagos.Stream
 
+    # Only the native guard can select streams without calling back into CUDA.
+    if (
+        not hasattr(getattr(torch, "_C", None), "_cuda_setStream")
+        and hasattr(getattr(flagos, "_C", None), "_get_native_current_raw_stream")
+        and getattr(flagos, "set_stream", None) is not None
+    ):
+        torch.cuda.set_stream = flagos.set_stream
+
     memory_stats = getattr(flagos, "memory_stats", None)
     if memory_stats is not None:
 
