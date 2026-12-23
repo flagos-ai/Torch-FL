@@ -19,6 +19,11 @@
 // python_dtype_for_fp8 on the generic callers below.
 #include "../soft_lowp/format.h"
 #include "runtime/functions.h"
+#ifdef USE_DCU
+#include "runtime/generator.h"
+#include <c10/util/bit_cast.h>
+#include <limits>
+#endif
 
 #include <atomic>
 #include <cstdlib>
@@ -808,6 +813,38 @@ at::Tensor CallPythonOp_LikeFactory(const char* func_name,
       "memory_format"_a = py::none());
   return PythonToTensor(result);
 }
+
+#ifdef USE_DCU
+at::Tensor& HygonUniformWithGenerator(at::Tensor& self, double from, double to,
+                                       at::Generator generator) {
+  const auto source = generator.device();
+  TORCH_CHECK(source.is_privateuseone() || source.is_cuda(),
+              "Expected a CUDA or flagos generator, but found ", source);
+  TORCH_CHECK(!source.has_index() || source.index() == self.get_device(),
+              "Expected a generator for ", self.device(), ", but found ", source);
+  if (self.numel() == 0) return self;
+
+  uint64_t seed;
+  uint64_t offset = 0;
+  if (source.is_privateuseone()) {
+    seed = c10::flagos::ReserveSeed(generator, self.get_device());
+  } else {
+    // The published kernel generates four values per counter. CUDA generator
+    // offsets must advance in multiples of four, including for a partial block.
+    const uint64_t increment = ((static_cast<uint64_t>(self.numel()) + 15) / 16) * 4;
+    std::lock_guard<std::mutex> lock(generator.mutex());
+    seed = generator.current_seed();
+    offset = generator.get_offset();
+    TORCH_CHECK(offset <= std::numeric_limits<uint64_t>::max() - increment,
+                "Philox offset overflow");
+    generator.set_offset(offset + increment);
+  }
+  CallPythonOp_Generic("torch_fl.compat.flaggems.random.fill_uniform",
+                       {self, from, to, c10::bit_cast<int64_t>(seed),
+                        c10::bit_cast<int64_t>(offset)});
+  return self;
+}
+#endif
 
 at::Tensor CallPythonOp_RandomInplace(const char* func_name,
                                       const std::vector<c10::IValue>& args) {

@@ -5369,6 +5369,11 @@ at::Tensor UnfoldBackwardKernelPython(const at::Tensor & grad_in, at::IntArrayRe
 
 static TypedSourceSlot UniformInplaceFnSource("aten::uniform_", "flag_gems.uniform_", "d41f1754b6c50e1c88f820029f15072fad0fd4750d4497caab1452f336671a2d", "{\"abi\": \"d41f1754b6c50e1c88f820029f15072fad0fd4750d4497caab1452f336671a2d\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"double\"}, {\"keyword\": null, \"type\": \"double\"}], \"host\": \"flag_gems.uniform_\", \"op\": \"aten::uniform_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & UniformInplaceKernelPython(at::Tensor & self, double from, double to, ::std::optional<at::Generator> generator) {
+#if defined(USE_DCU)
+  if (generator && generator->defined()) {
+    return HygonUniformWithGenerator(self, from, to, *generator);
+  }
+#endif
   auto result = UniformInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_RandomInplace("flag_gems.uniform_", {self, from, to}); }, static_cast<const at::Tensor&>(self), static_cast<const double&>(from), static_cast<const double&>(to));
   self.copy_(result);
   return self;
