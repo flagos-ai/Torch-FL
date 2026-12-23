@@ -86,6 +86,7 @@ class _MetaxDeviceProperties:
     is_multi_gpu_board: bool = False
     warp_size: int = 64
     max_threads_per_multi_processor: int = 0
+    max_threads_per_block: int = 0
     regs_per_multiprocessor: int = 0
     shared_memory_per_block: int = 0
     shared_memory_per_block_optin: int = 0
@@ -127,6 +128,7 @@ def _query_metax_device_properties(mcruntime, device_index):
     props.L2_cache_size = get_attr(38)
     props.warp_size = get_attr(10)
     props.max_threads_per_multi_processor = get_attr(39)
+    props.max_threads_per_block = get_attr(1)
     props.shared_memory_per_block = get_attr(8)
     props.shared_memory_per_multiprocessor = get_attr(81)
 
@@ -297,6 +299,8 @@ class _MetaxStreamShim:
         # current_stream() on entry and restores it on exit, so a live view would
         # restore whatever became current in between -- i.e. never restore at all.
         self._real = _real_stream(index)
+        # Guard streams unwrap this field before calling torch.Stream.wait_stream.
+        self._stream = self._real
 
     @property
     def cuda_stream(self):
@@ -383,15 +387,55 @@ def is_metax_available():
 
 
 def _patch_registered_device():
-    """Bind device queries and events after the public runtime is registered."""
+    """Bind device queries, events, streams and memory stats after registration."""
     flagos = getattr(torch, "flagos", None)
     if flagos is None:
         return
     # CPU Torch reports zero CUDA devices. FlagGems snapshots this count before
     # allocating its per-device kernel caches, so it must use MACA's count.
-    torch.cuda.device_count = flagos.device_count
+    device_count = getattr(flagos, "device_count", None)
+    if device_count is not None:
+        torch.cuda.device_count = device_count
     if getattr(flagos, "Event", None) is not None:
         torch.cuda.Event = flagos.Event
+    if getattr(flagos, "Stream", None) is not None:
+        torch.cuda.Stream = flagos.Stream
+
+    memory_stats = getattr(flagos, "memory_stats", None)
+    if memory_stats is not None:
+
+        def _device_arg(device):
+            return None if device is None else _device_index(device)
+
+        def _metax_memory_stats(device=None):
+            stats = dict(memory_stats(_device_arg(device)))
+            stats["allocated_bytes.all.current"] = stats["allocated_bytes"]
+            stats["allocated_bytes.all.peak"] = stats["peak_allocated_bytes"]
+            stats["reserved_bytes.all.current"] = stats["reserved_bytes"]
+            stats["reserved_bytes.all.peak"] = stats["peak_reserved_bytes"]
+            return stats
+
+        def _memory_allocated(device=None):
+            stats = dict(memory_stats(_device_arg(device)))
+            return stats["allocated_bytes"]
+
+        def _max_memory_allocated(device=None):
+            stats = dict(memory_stats(_device_arg(device)))
+            return stats["peak_allocated_bytes"]
+
+        def _memory_reserved(device=None):
+            stats = dict(memory_stats(_device_arg(device)))
+            return stats["reserved_bytes"]
+
+        def _max_memory_reserved(device=None):
+            stats = dict(memory_stats(_device_arg(device)))
+            return stats["peak_reserved_bytes"]
+
+        torch.cuda.memory_stats = _metax_memory_stats
+        torch.cuda.memory_allocated = _memory_allocated
+        torch.cuda.max_memory_allocated = _max_memory_allocated
+        torch.cuda.memory_reserved = _memory_reserved
+        torch.cuda.max_memory_reserved = _max_memory_reserved
 
 
 def patch_torch_cuda_for_metax():
