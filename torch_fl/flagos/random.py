@@ -55,6 +55,8 @@ def initial_seed() -> int:
 
 def manual_seed(seed: int) -> None:
     seed = int(seed)
+    if device_count() == 0:
+        return
 
     idx = current_device()
     default_generator = _C._get_default_generator(idx)

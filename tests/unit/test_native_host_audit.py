@@ -17,8 +17,10 @@ SPEC.loader.exec_module(loader)
 
 
 @pytest.mark.parametrize("prepare_hook", [False, True])
+@pytest.mark.parametrize("device_count", [0, 1])
+@pytest.mark.parametrize("accelerator", ["ascend", "nvidia"])
 def test_native_startup_prepares_platform_and_launcher_before_device_init(
-    tmp_path, monkeypatch, prepare_hook
+    tmp_path, monkeypatch, prepare_hook, device_count, accelerator
 ):
     path = PATH.with_name("__init__.py")
     spec = importlib.util.spec_from_file_location("native_startup_fixture", path)
@@ -49,12 +51,32 @@ def test_native_startup_prepares_platform_and_launcher_before_device_init(
     if prepare_hook:
         adapter.initialize_runtime = initialize
 
+    def register(name, *, device_types):
+        return device_types
+
+    torch = SimpleNamespace(
+        library=SimpleNamespace(custom_op=register),
+        _C=SimpleNamespace(_get_privateuse1_backend_name=lambda: "flagos"),
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    cann = importlib.util.spec_from_file_location(
+        "torch_fl._cann_version", PATH.parents[1] / "_cann_version.py"
+    )
+    api = importlib.util.module_from_spec(cann)
+    cann.loader.exec_module(api)
+    monkeypatch.setitem(sys.modules, cann.name, api)
+
     class Hosts:
         def __init__(self, path):
+            device = torch.library.custom_op(
+                "flag_gems::_dyn_quant_matmul_4bit_ascend", device_types="npu"
+            )
+            assert device == ("flagos" if accelerator == "ascend" else "npu")
             assert calls[-1] == ("device" if prepare_hook else "launcher")
             calls.append("hosts")
 
         def activate(self):
+            assert torch.library.custom_op is register
             calls.append("activate")
 
     load = ModuleType(spec.name + ".load")
@@ -64,9 +86,11 @@ def test_native_startup_prepares_platform_and_launcher_before_device_init(
     vendor.activate = lambda: calls.append("vendor")
     torch_fl = ModuleType("torch_fl")
     torch_fl._build_config = SimpleNamespace(
-        ACCELERATOR="ascend", NATIVE_HOSTS=True, KERNELS=("flaggems",)
+        ACCELERATOR=accelerator, NATIVE_HOSTS=True, KERNELS=("flaggems",)
     )
-    torch_fl.flagos = SimpleNamespace(init=initialize)
+    torch_fl.flagos = SimpleNamespace(
+        init=initialize, device_count=lambda: device_count
+    )
     for name, value in (
         (backend.__name__, backend),
         (load.__name__, load),
@@ -76,6 +100,9 @@ def test_native_startup_prepares_platform_and_launcher_before_device_init(
         monkeypatch.setitem(sys.modules, name, value)
     module._bootstrap_launcher()
     module._activate()
+    if device_count == 0:
+        assert calls == (["compat", "launcher"] if prepare_hook else ["launcher"])
+        return
     expected = ["launcher", "hosts", "activate", "vendor"]
     assert calls == (
         ["compat", "launcher", "device", *expected[1:]] if prepare_hook else expected
@@ -369,3 +396,30 @@ def test_inductor_launcher_admits_only_its_generated_kernel(monkeypatch, method)
     )
     with pytest.raises(RuntimeError, match="JIT source changed after admission"):
         bind(source)
+
+
+def test_activation_uses_loaded_ops_without_parent_attribute(monkeypatch):
+    gems = ModuleType("flag_gems")
+    gems.__path__ = []
+    ops = ModuleType("flag_gems.ops")
+    ops.add = object()
+    torch = SimpleNamespace(
+        __version__="2.10.0+cpu", _C=SimpleNamespace(_has_cuda=False)
+    )
+    package = SimpleNamespace(_build_config=SimpleNamespace(KERNELS=("flaggems",)))
+    for name, module in (
+        ("torch", torch),
+        ("torch_fl", package),
+        ("flag_gems", gems),
+        ("flag_gems.ops", ops),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    compiled = object()
+    hosts = SimpleNamespace(
+        manifest={"torch": torch.__version__, "ops": {"add": ()}},
+        originals={},
+        compatibility_ops={},
+        op=lambda name: compiled,
+    )
+    loader.Hosts.activate(hosts)
+    assert gems.add is ops.add is compiled

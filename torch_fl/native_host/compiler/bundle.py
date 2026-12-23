@@ -145,12 +145,16 @@ def argument_check(t, value):
             + ")"
         )
     if t.kind() == "ListType":
+        element = t.getElementType()
+        if (
+            element.kind() == "OptionalType"
+            and element.getElementType().kind() == "TensorType"
+        ):
+            return value + ".isOptionalTensorList()"
         return (
             value
             + "."
-            + {"TensorType": "isTensorList", "IntType": "isIntList"}[
-                t.getElementType().kind()
-            ]
+            + {"TensorType": "isTensorList", "IntType": "isIntList"}[element.kind()]
             + "()"
         )
     return (

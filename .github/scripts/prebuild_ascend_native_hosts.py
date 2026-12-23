@@ -26,7 +26,7 @@ def main(root):
     record.ACCELERATOR = "ascend"
     record.KERNELS = ("flaggems", "vendor")
     record.NATIVE_HOSTS = True
-    record.NATIVE_VENDOR = True
+    record.NATIVE_VENDOR = False
     package._build_config = record
     sys.modules["torch_fl"] = package
     sys.modules[record.__name__] = record
@@ -42,6 +42,9 @@ def main(root):
 
     module.get_device_properties = unavailable
     torch.npu = module
+    from torch_fl._cann_version import ascend_registrations, install_version_api
+
+    install_version_api(module)
 
     # The compile package initializer needs the installed C++ runtime. The TLE
     # import bootstrap itself only depends on the standard library.
@@ -52,7 +55,15 @@ def main(root):
     spec.loader.exec_module(bootstrap)
     bootstrap.ensure_tle_importable()
 
-    import flag_gems
+    # FlagGems binds the stream getter at import time. No driver or stream
+    # exists on the CPU builder, so an actual launch must still fail.
+    from types import SimpleNamespace
+
+    import triton
+
+    triton.runtime.driver.set_active(SimpleNamespace(get_current_stream=unavailable))
+    with ascend_registrations(torch):
+        import flag_gems
     from torch_fl.compat.flaggems import ops
     from torch_fl.compat.flaggems.runtime import prepare_launches
     from torch_fl.native_host.backend import WHEEL_PACKAGE

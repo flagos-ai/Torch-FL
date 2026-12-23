@@ -26,6 +26,8 @@ These checks are static on purpose: they must run on any host, without a DCU or
 a network.
 """
 
+import os
+import sys
 import re
 import shutil
 import subprocess
@@ -130,68 +132,17 @@ def test_native_host_hardware_checks_bracket_the_build():
         assert "env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'" in gate
 
 
-def test_installed_runtime_smoke_keeps_the_legacy_bundle_private(tmp_path, monkeypatch):
-    runner = tmp_path / "temp"
-    installed = runner / "torch-fl-native-host-install/torch_fl"
-    (installed / "lib_hygon").mkdir(parents=True)
-    (installed / "lib").mkdir()
-    (installed / "lib_hygon/libtorch_hip.so").write_text("wheel bundle")
-    (installed / "lib/libtorch_fl.so").write_text("wheel core")
-
-    repo = tmp_path / "checkout"
-    script = repo / ".github/scripts/check_hygon_runtime.sh"
-    script.parent.mkdir(parents=True)
-    shutil.copyfile(_ROOT / ".github/scripts/check_hygon_runtime.sh", script)
-    bundle = repo / "scripts/vendor/bundle_hygon_libtorch.sh"
-    bundle.parent.mkdir(parents=True)
-    bundle.write_text("""
-test "$FLAGOS_DCU_VENDOR_CORE" = 1 || exit 1
-test "$(cat "$1/lib/libtorch_fl.so")" = "wheel core" || exit 1
-test ! -e "$1/lib_hygon" || exit 1
-mkdir "$1/lib_hygon" || exit 1
-echo changed > "$1/lib_hygon/libtorch_hip.so"
-echo changed > "$1/lib/libtorch_fl.so"
-""")
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    fake_python = bin_dir / "python"
-    fake_python.write_text("""#!/usr/bin/env bash
-case "$(cat)" in
-  *"Decoupled DCU runtime OK"*)
-    test -z "${_TORCH_FL_BUILDING_NATIVE_HOST:-}" || exit 1
-    printf 'decoupled\\t%s\\n' "$PWD" ;;
-  *"Legacy mode correctly refused"*)
-    printf 'rejected\\t%s\\n' "$PWD" ;;
-  *"Legacy DCU runtime OK"*)
-    test "$_TORCH_FL_BUILDING_NATIVE_HOST" = 1 || exit 1
-    test "$(cat torch_fl/lib/libtorch_fl.so)" = changed || exit 1
-    printf 'legacy\\t%s\\n' "$PWD" ;;
-  *"assert flag_gems.vendor_name"*)
-    printf 'flaggems\\t%s\\n' "$PWD" ;;
-esac
-""")
-    fake_python.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
-    monkeypatch.setenv("RUNNER_TEMP", str(runner))
-    for variable in (
-        "FLAGOS_DCU_VENDOR_CORE",
-        "FLAGOS_DCU_SKIP_LEGACY_SMOKE",
-        "_TORCH_FL_BUILDING_NATIVE_HOST",
-    ):
-        monkeypatch.delenv(variable, raising=False)
+def test_runtime_rejects_bundled_torch_without_loading_it(tmp_path):
+    root = tmp_path / "torch-fl-native-host-install/torch_fl"
+    (root / "lib_hygon").mkdir(parents=True)
+    (root / "_build_config.py").write_text("KERNELS = ('flaggems',)\n")
+    (root / "__init__.py").write_text("raise RuntimeError('must reject before import')")
+    (root / "lib_hygon/libtorch_hip.so").touch()
     result = subprocess.run(
-        ["bash", str(script), "--installed"],
+        ["bash", str(_ROOT / ".github/scripts/check_hygon_runtime.sh"), "--installed"],
+        env={**os.environ, "PYTHON": sys.executable, "RUNNER_TEMP": str(tmp_path)},
         capture_output=True,
         text=True,
-        check=True,
     )
-    observed = dict(
-        line.split("\t", 1) for line in result.stdout.splitlines() if "\t" in line
-    )
-    for phase in ("decoupled", "rejected", "flaggems"):
-        assert Path(observed[phase]) == installed.parent
-    legacy = Path(observed["legacy"])
-    assert legacy.parent == runner and legacy != installed.parent
-    assert not legacy.exists()
-    assert (installed / "lib/libtorch_fl.so").read_text() == "wheel core"
-    assert (installed / "lib_hygon/libtorch_hip.so").read_text() == "wheel bundle"
+    assert result.returncode != 0
+    assert "libtorch_hip.so" in result.stderr

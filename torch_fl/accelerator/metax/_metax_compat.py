@@ -190,20 +190,14 @@ _cuda_generators = {}
 
 
 def _get_cuda_generator(idx):
-    """Lazily build one CUDA generator per device (the flaggems RNG source).
+    """Keep one Philox state per device without an ATen CUDA generator."""
+    import torch
 
-    MetaX's flag_gems backend uses ``device_name="cuda"``, so its
-    ``philox_backend_seed_offset`` reads ``torch.cuda.default_generators[dev]``
-    and unpacks the state as 2x int64 ``(seed, offset)`` -- the CUDA generator's
-    philox layout. The flagos PrivateUse1 generator is a CPUGeneratorImpl whose
-    state is the ~5KB mt19937 blob (632x int64), which would blow up that unpack
-    with "too many values to unpack". So we must expose CUDA generators here,
-    NOT the flagos ones, and seed those.
-    """
     gen = _cuda_generators.get(idx)
     if gen is None:
-        gen = torch.Generator(device="cuda")
-        gen.manual_seed(torch.initial_seed())
+        from torch_fl.accelerator.nvidia._cuda_compat import _CudaPhiloxGenerator
+
+        gen = _CudaPhiloxGenerator(torch.initial_seed())
         _cuda_generators[idx] = gen
     return gen
 
