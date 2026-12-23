@@ -50,6 +50,7 @@ import runpy
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -149,6 +150,38 @@ def test_restores_only_the_kunlunxin_factory_wrapper(monkeypatch, module):
     torch.randperm = unrelated
     restore()
     assert torch.randperm is unrelated
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_restore_nested_randperm_imports(monkeypatch, reverse):
+    aliases = [
+        "_kunlunxin.ops.randperm",
+        "flag_gems.runtime.backend._kunlunxin.ops.randperm",
+    ]
+    if reverse:
+        aliases.reverse()
+    original = Mock()
+    torch = SimpleNamespace(randperm=original)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    for name in aliases:
+        wrapper = Mock()
+        module = SimpleNamespace(
+            _kunlunxin_randperm_dispatch=wrapper, _torch_randperm=torch.randperm
+        )
+        monkeypatch.setitem(sys.modules, name, module)
+        torch.randperm = wrapper
+
+    restore = runpy.run_path(str(COMPAT))["restore_klx_torch_randperm"]
+    restore()
+    assert torch.randperm is original
+    restore()
+    assert torch.randperm is original
+
+    # A malformed import chain must never replace the public factory.
+    torch.randperm = wrapper
+    sys.modules[aliases[0]]._torch_randperm = wrapper
+    restore()
+    assert torch.randperm is wrapper
 
 
 def test_the_shim_forwards_only_the_entry_points_flaggems_calls():

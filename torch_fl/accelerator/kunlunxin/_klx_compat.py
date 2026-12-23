@@ -191,6 +191,8 @@ def patch_klx_flag_gems_device_name():
 
 def restore_klx_torch_randperm():
     """Keep the Kunlunxin wheel's native ATen randperm and generator handling."""
+    # Each import alias can wrap the factory installed by the previous import.
+    originals = {}
     for name in (
         "_kunlunxin.ops.randperm",
         "flag_gems.runtime.backend._kunlunxin.ops.randperm",
@@ -198,6 +200,15 @@ def restore_klx_torch_randperm():
         module = sys.modules.get(name)
         wrapper = getattr(module, "_kunlunxin_randperm_dispatch", None)
         original = getattr(module, "_torch_randperm", None)
-        if torch.randperm is wrapper and callable(original):
-            torch.randperm = original
+        if callable(wrapper) and callable(original):
+            originals[id(wrapper)] = original
+
+    factory = torch.randperm
+    seen = set()
+    while id(factory) in originals:
+        if id(factory) in seen:
             return
+        seen.add(id(factory))
+        factory = originals[id(factory)]
+    if seen:
+        torch.randperm = factory
