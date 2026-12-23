@@ -42,7 +42,7 @@
 // plus the two Metal side-door helpers the operator layer needs, the same way
 // every other vendor backend includes runtime/accelerator/<vendor>/.
 #include "runtime/accelerator/apple/mps.h"
-#include "native_host/enqueue_trace.h"
+#include "metal.h"
 // and the C++ runtime surface: DrainAll, the host-read barrier the staging
 // copies live behind.
 #include "runtime/accelerator/apple/mps_runtime.h"
@@ -2478,8 +2478,7 @@ bool RunGraphImpl(
     }
   }
   if (ran) {
-    ::flagos::native_host::EnqueueTrace::record(
-        reinterpret_cast<uintptr_t>(stream), true);
+    RecordGraphEnqueue(reinterpret_cast<uintptr_t>(stream));
 
     // The committed buffer makes the stream report the work. The allocator's
     // block-reuse check compares stream pointers and never queries the stream.
