@@ -20,6 +20,23 @@ import types
 from . import runtime
 
 
+def fill_uniform(out, low, high, seed: int, offset: int):
+    """Use the caller's reservation without touching the default generator."""
+    import triton
+    from flag_gems.ops.uniform import UNROLL, uniform_kernel
+
+    target = out if out.is_contiguous() else out.contiguous()
+    count = target.numel()
+
+    def grid(meta):
+        return (triton.cdiv(count, meta["BLOCK"] * UNROLL),)
+
+    uniform_kernel[grid](target, count, seed, offset, low, high)
+    if target is not out:
+        out.copy_(target)
+    return out
+
+
 def fill_randn(out, seed: int):
     """Fill a Hygon tensor using a seed reserved from the caller's generator."""
     import torch

@@ -374,12 +374,8 @@ def _fitting_stages(config, tile, element_size, limit):
     compiler sizes it, and the ask only shrinks with it. Sizing the declared tile
     is therefore the conservative reading, and it is the one that is sound -- a
     lower bound on the ask could let through a config that lands exactly on the
-    limit the way the float64 4-stage row of the table above does. What keeps that
-    conservatism cheap is *when* this is called: only after the device has refused
-    the declared space at the shape in hand, where the tile it refused is the one
-    the compiler saw (see ``patch_tune_space``). Sizing a space up front
-    instead would shrink stages at shapes AABS was about to narrow below the limit
-    on its own, and those shapes do not need it.
+    limit the way the float64 4-stage row of the table above does. Narrow
+    shapes keep their original space unless the device refuses the launch.
     """
     stages = config.num_stages
     while stages > 1 and _pipeline_shared_memory(stages, tile, element_size) >= limit:
@@ -473,15 +469,26 @@ def _launch_in_fitted_space(original_run, tuner, configs, args, kwargs):
 
 
 def _tune_space_run(original_run):
-    """``LibTuner.run`` with the refused-space repair in front of ``original_run``.
-
-    The repair is applied to the class rather than to an instance, so a tuner
-    built later (a kernel module imported after this patch ran) is covered too.
-    See ``patch_tune_space`` for why the repair only runs after a
-    refusal.
-    """
+    """Fit wide FP64 mm before benchmarking, retry other spaces on refusal."""
 
     def run(self, *args, **kwargs):
+        # Both published MUSA mm kernels pass A, B, C, M, N, K positionally.
+        # Newer LibTuner versions swallow individual compile errors in bench().
+        if (
+            kwargs.get("IS_FP64") is True
+            and len(args) >= 6
+            and tuple(getattr(self, "arg_names", ())[:6])
+            == ("A", "B", "C", "M", "N", "K")
+            and all(isinstance(size, int) and size > 32 for size in args[3:6])
+        ):
+            limit = _musa_shared_memory_limit()
+            if limit is not None:
+                configs = _fitted_tune_space(self.configs, args, kwargs, limit)
+                if configs is not None:
+                    return _launch_in_fitted_space(
+                        original_run, self, configs, args, kwargs
+                    )
+
         try:
             return original_run(self, *args, **kwargs)
         except Exception as refused:
@@ -611,54 +618,19 @@ _TUNING_MODULE_PATCHED = "_flagos_tune_space_runtime"
 
 
 def patch_tune_space(accelerator: str):
-    """Repair a FlagGems tune space the MUSA device has refused, and only then.
+    """Keep MUSA dot configurations within the device's shared-memory limit.
 
-    Also installed on every later device bring-up (``refresh_tune_space``),
-    because the kernels that matter are imported after the first one -- dispatch
-    imports ``flag_gems.ops`` lazily, and ``mm`` with it -- and their entries are
-    built then.
+    FlagGems 5.5 can catch a rejected candidate and continue tuning, so a
+    successful return no longer implies the declared space was safe. Fit FP64
+    mm before benchmarking when M, N and K all exceed 32. On S5000 the
+    64x64x64 tile asks 262144 or 196608 bytes at five or four stages, while
+    the 196608-byte limit is exclusive.
 
-    ``mm`` on float64 fails on this hardware for every shape whose M, K and N all
-    exceed 32 -- ``OutOfResources: out of resource: shared memory, Required:
-    262144, Hardware limit: 196608`` -- and the tune space is why: the mthreads
-    backend ships one ``mm`` entry, two 64x64x64 tiles at ``num_stages`` 5 and 4,
-    and at 8 bytes per element those two ask 262144 B and 196608 B against a
-    196608 B limit. The element size is the whole difference; the same space on
-    float32 asks 131072 B and 98304 B and runs (measured, err 0.0e+00).
-
-    A shape with a dimension at or under 32 survives only because FlagTree's AABS
-    narrows the tile to the extent first, which shrinks the ask below the limit;
-    that is also why the defect looks shape-dependent rather than dtype-wide. A
-    refusal is not something the tuner can absorb: ``LibTuner.run``'s ``bench``
-    catches ``RuntimeError``, and the compiler's rejection is a ``TritonError``,
-    which is an ``Exception`` and not a ``RuntimeError`` -- so the first config
-    that cannot compile ends the whole tuning pass instead of being scored out.
-    The launch-time half of the defect is caught, and that is why the exact-limit
-    case is survivable at all: an ask that lands exactly on 196608 B compiles and
-    is then rejected at launch with a bare ``RuntimeError: Triton Error [MUSA]:
-    invalid argument``, which ``bench`` does catch, so at a narrowed shape the
-    tuner quietly moves on to the next config. Neither half can be fixed from the
-    error side, and both are the tune space asking for more than the device has.
-
-    So the space *is* replaced, but only for the call that was refused. Doing it
-    up front was measured to be wrong: AABS narrows a declared 64x64x64 tile to
-    the operand extents, and a fit that runs before the first launch sizes the
-    declared tile, takes the only remaining config down to ``num_stages`` 3, and
-    leaves a one-config space -- which never reaches the benchmark at all, so the
-    narrowing is lost with the stages. On float64 that costs 5.9x at
-    ``2048x2048x16`` (9.251 ms against 1.579 ms), 6.2x at ``4096x4096x16``
-    (32.212 against 5.211) and 1.8x at ``512x512x32`` (2.369 against 1.294), all
-    measured on S5000 with a synchronized timer, against errors that stay at
-    1e-13 either way. Repairing after the refusal leaves every one of those calls
-    alone -- same winning configuration, same median -- and still fixes
-    ``(64, 64, 64)`` float64, which raises on the unmodified tree and runs at
-    0.324 ms, err 7.1e-15, with the repair.
-
-    Fitting is arithmetic against the backend's own limit (see
-    ``_pipeline_shared_memory``) rather than trial compilation, which keeps it
-    deterministic and cache-stable. If the repaired space does not take either,
-    the caller is shown the refusal of the declared space rather than a
-    replacement's failure: the retry is a repair, not a redefinition of the call.
+    For narrow matrices FlagTree's AABS can shrink the tile to the actual
+    extent. Prefitting these shapes cost up to 6.2x at 4096x4096x16 on S5000.
+    Keep the original space there and for other kernels, retrying only when
+    the device refuses it. Restore the declared configs after every fitted
+    launch, including failures. Refresh the patch after lazy imports.
 
     Best-effort, like the patches around it: this must not be able to take down
     device init, and an unfitted tune space is the status quo, not a new failure.
