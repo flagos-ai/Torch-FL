@@ -749,7 +749,7 @@ def test_conf_route_counts_are_stable():
         # aliases now have measured Ascend implementations. Five aliases extend
         # the global op universe and remain none on unrelated vendor builds.
         # Native indexing and the SDPA mask out variant use ACLNN.
-        "ascend": {"ascend": 221, "flaggems": 215, "none": 1609},
+        "ascend": {"ascend": 222, "flaggems": 215, "none": 1608},
         # The BPU is native: 34 ops route to the generated kernel layer, the
         # rest to `none`. Those kernels submit .hbm artifacts from
         # FLAGOS_BPU_OPLIB; without it each takes its own CPU round-trip, which
@@ -790,7 +790,7 @@ def test_conf_route_counts_are_stable():
         # instead. See NATIVE_TRITON_GAPS["enflame"].
         # Native argmax/default+out close two CPU routes. Isolated precision
         # checks restore SiLU to FlagGems and retain the vendor mean.dim path.
-        "enflame": {"none": 1599, "enflame": 197, "flaggems": 249},
+        "enflame": {"none": 1598, "enflame": 198, "flaggems": 249},
         # kunlunxin is a native vendor backend: every op routes to the vendor
         # XPU SDK (``kunlunxin``), to FlagGems, or is left at ``none`` -- there
         # is no ``cuda`` route.  The ``kunlunxin`` count is exactly what
@@ -837,7 +837,7 @@ def test_conf_route_counts_are_stable():
         # The ordinary MetaX BCE adapter adds one FlagGems route.
         "metax": {"flaggems": 590, "none": 1441, "flaggems_cpp": 14},
         # muDNN supplies the eager class-index loss and in-place scalar mul.
-        "mthreads": {"none": 1523, "flaggems": 464, "mthreads": 58},
+        "mthreads": {"none": 1524, "flaggems": 463, "mthreads": 58},
         "thead": {"none": 1454, "flaggems": 591},
         # Iluvatar adds a native, non-boxing vendor slot on top of FlagGems
         # (scripts/codegen/codegen_iluvatar.py). Its counts are DERIVED, not
