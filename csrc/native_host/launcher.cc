@@ -92,8 +92,21 @@ struct EnqueueCounts {
   uint64_t python = 0;
 };
 
+using RuntimeEnqueueCount = uint64_t (*)();
+RuntimeEnqueueCount aclnn_enqueue_count = nullptr;
+RuntimeEnqueueCount topsaten_enqueue_count = nullptr;
+
 std::unordered_map<std::string, EnqueueCounts> EnqueuesByKernel() {
   std::unordered_map<std::string, EnqueueCounts> counts;
+  // SDK submissions bypass the Triton launcher and its per-kernel counters.
+  if (aclnn_enqueue_count) {
+    const auto n = aclnn_enqueue_count();
+    if (n) counts["ascend.aclnn"].native = n;
+  }
+  if (topsaten_enqueue_count) {
+    const auto n = topsaten_enqueue_count();
+    if (n) counts["enflame.topsaten"].native = n;
+  }
   std::lock_guard<std::mutex> lock(enqueue_counter_mutex);
   for (const auto& counter : EnqueueCounters()) {
     const auto native = counter->native.load(std::memory_order_relaxed);
@@ -2930,6 +2943,10 @@ PYBIND11_MODULE(_launcher, module) {
     if (!library) throw std::runtime_error(dlerror());
     current_stream = reinterpret_cast<CurrentStream>(dlsym(library, "GetCurrentStreamForDevice"));
     if (!current_stream) throw std::runtime_error("missing FlagOS stream provider");
+    aclnn_enqueue_count = reinterpret_cast<RuntimeEnqueueCount>(
+        dlsym(library, "FlagosAscendAclnnEnqueueCount"));
+    topsaten_enqueue_count = reinterpret_cast<RuntimeEnqueueCount>(
+        dlsym(library, "FlagosEnflameTopsatenEnqueueCount"));
   });
   module.def("current_stream", &Stream);
   module.def("enqueue_stats", &EnqueueStats);

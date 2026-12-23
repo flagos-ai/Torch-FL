@@ -488,9 +488,17 @@ except ImportError:
 # ============================================================================
 
 
-def index_add_out_template(backend, scatter):
+def index_add_out_template(backend, scatter, *, expand_indices=True):
     """ATen delegates both index_add and index_add_ to this structured out op."""
-    return """\
+    indices = ""
+    if expand_indices:
+        indices = (
+            "  at::DimVector shape(input.dim(), 1);\n"
+            "  shape[axis] = index.numel();\n"
+            "  auto indices = index.to(at::kLong).reshape(shape).expand(sizes).contiguous();\n"
+        )
+    return (
+        """\
 at::Tensor& {kernel}(const at::Tensor& self, int64_t dim, const at::Tensor& index,
                     const at::Tensor& source, const at::Scalar& alpha, at::Tensor& out) {{
   TORCH_CHECK(self.device() == source.device() && self.device() == index.device() &&
@@ -516,10 +524,7 @@ at::Tensor& {kernel}(const at::Tensor& self, int64_t dim, const at::Tensor& inde
     return out;
   }}
   // Keep the destination separate until duplicate indices have been accumulated.
-  at::DimVector shape(input.dim(), 1);
-  shape[axis] = index.numel();
-  auto indices = index.to(at::kLong).reshape(shape).expand(sizes).contiguous();
-  auto updates = values.contiguous();
+@INDICES@  auto updates = values.contiguous();
   if (!alpha.equal(1)) updates = updates.mul(alpha).to(self.scalar_type());
   @SCATTER@
   out.copy_(result.reshape(self.sizes()));
@@ -527,7 +532,10 @@ at::Tensor& {kernel}(const at::Tensor& self, int64_t dim, const at::Tensor& inde
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::@BACKEND@, {kernel})
-""".replace("@BACKEND@", backend).replace("@SCATTER@", scatter)
+""".replace("@BACKEND@", backend)
+        .replace("@INDICES@", indices)
+        .replace("@SCATTER@", scatter)
+    )
 
 
 def schema_to_cpp_name(op_name: str) -> Tuple[str, str]:
@@ -1656,7 +1664,7 @@ def gen_flaggems_python_kernel(
         if op == "relu":
             # FlagGems 5.5 selects zero for NaN. Preserve NaNs and signed zero.
             prelude += (
-                "#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA)\n"
+                "#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA) || defined(USE_ILUVATAR)\n"
                 "  if (self.is_floating_point())\n"
                 "    return at::where(self.lt(0), at::zeros_like(self), self);\n"
                 "#endif\n"
@@ -1761,10 +1769,10 @@ def gen_flaggems_python_kernel(
                 "#endif\n"
             )
         if op == "sum":
-            # Kunlunxin's flat sum copies its input into one scalar; an empty
-            # input has no element to copy. Preserve ATen's reduction dtype.
+            # An empty reduction needs both the additive identity and ATen's
+            # integral promotion, even when the backend returns the input dtype.
             prelude += (
-                "#if defined(USE_KUNLUNXIN)\n"
+                "#if defined(USE_KUNLUNXIN) || defined(USE_MUSA) || defined(USE_ILUVATAR)\n"
                 "  if (self.numel() == 0) {\n"
                 "    const auto reduction_dtype = dtype.value_or(\n"
                 "        c10::isIntegralType(self.scalar_type(), true)\n"
@@ -1849,7 +1857,7 @@ def gen_flaggems_python_kernel(
             )
         elif op == "add.Tensor":
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_MACA)\n"
+                "#if defined(USE_DCU) || defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_ILUVATAR)\n"
                 "  if (!alpha.isIntegral(false))\n"
                 "    at::native::alpha_check(at::result_type(self, other), alpha);\n"
                 "#endif\n"
@@ -2601,6 +2609,29 @@ def gen_flaggems_python_kernel(
             "    return at::native::constant_pad_nd(self, pad, value);\n"
             "  }\n"
             "#endif\n"
+            "#if defined(FLAGOS_ACCEL_ILUVATAR)\n"
+            "  // FlagGems 5.5 uses min(output rows, 2048 / COLS) for tl.arange.\n"
+            "  // When the row count wins it must itself be a power of two.\n"
+            "  if (self.dim() > 1 && pad.size() % 2 == 0 && pad.size() / 2 <= self.sizes().size()) {\n"
+            "    const auto extent = [&](size_t axis) -> __int128 {\n"
+            "      const size_t i = 2 * (self.sizes().size() - 1 - axis);\n"
+            "      __int128 size = self.size(axis);\n"
+            "      if (i < pad.size()) size += static_cast<__int128>(pad[i]) + pad[i + 1];\n"
+            "      return size;\n"
+            "    };\n"
+            "    const auto width = extent(self.dim() - 1);\n"
+            "    int64_t cols = 64;\n"
+            "    while (cols < 1024 && 4 * cols < width) cols *= 2;\n"
+            "    const int64_t limit = 2048 / cols;\n"
+            "    __int128 rows = 1;\n"
+            "    for (int64_t d = 0; d < self.dim() - 1 && rows > 0 && rows < limit; ++d) {\n"
+            "      rows *= extent(d);\n"
+            "    }\n"
+            "    if (width > 0 && rows > 0 && rows < limit && (rows & (rows - 1))) {\n"
+            "      return at::native::constant_pad_nd(self, pad, value);\n"
+            "    }\n"
+            "  }\n"
+            "#endif\n"
         )
     passed_names = [layout_names.get(n, n) for n in passed_names]
     if op == "embedding":
@@ -2626,6 +2657,17 @@ def gen_flaggems_python_kernel(
             # override clamps out-of-domain inputs to finite values (#1141).
             # The common kernel computes in FP32 even for double inputs.
             layout_prelude += (
+                "#if defined(USE_ASCEND)\n"
+                "  // The published FP32 kernel loses precision near +/-1 and writes dense storage.\n"
+                "  if (self.scalar_type() == at::kFloat) {\n"
+                "    if (const auto native = erfinv_inplace_dispatcher.KernelFor(Backend::kAscend)) {\n"
+                "      auto dense = self.contiguous();\n"
+                "      native(dense);\n"
+                "      if (!dense.is_same(self)) self.copy_(dense);\n"
+                "      return self;\n"
+                "    }\n"
+                "  }\n"
+                "#endif\n"
                 "#if defined(USE_KUNLUNXIN)\n"
                 "  const auto dtype = self.scalar_type();\n"
                 "  if (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16)\n"
@@ -3607,6 +3649,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("sort.stable", "tuple_return", {"stable", "dim", "descending"}),
         ("add_.Tensor", "inplace", {"alpha"}),
         ("sub.Tensor", "functional_pure", {"alpha"}),
+        ("sum", "functional_pure", {"dtype"}),
         ("sum.dim_IntList", "functional_pure", {"dtype"}),
         ("cat", "tensorlist_dim", set()),
         ("mm", "functional_pure", set()),
@@ -3687,6 +3730,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "sort.stable": "sort_stable",
                 "add_.Tensor": "add_",
                 "sub.Tensor": "sub",
+                "sum": "sum",
                 "sum.dim_IntList": "sum_dim",
                 "cat": "cat",
                 "mm": "mm",

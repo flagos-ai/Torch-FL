@@ -213,7 +213,8 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # FlagGems' complex `add` is wrong on this chip, which `FlagGemsRejectsDtype`
     # now expresses at run time instead. `add.Scalar` stays on `none` -- FlagGems
     # 5.4.0 ships no kernel for that overload.
-    "iluvatar": 580,
+    # Exclude recursive eigvals and invalid LDL factors on the RC wheel.
+    "iluvatar": 578,
     # The P800 survey excludes recursive eigvals and invalid LDL factors.
     # See KUNLUNXIN_FLAGGEMS_MEASURED for the admission criteria.
     "kunlunxin": 252,

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import types
 from contextlib import nullcontext
 from enum import Enum
@@ -176,7 +177,7 @@ def test_nvidia_plain_autotuner_reuses_only_known_configs(
 def test_flagtune_inference_candidates(native_kernel_runtime, monkeypatch, count):
     mode = Enum("TuningMode", "DEFAULT COST_MODEL")
     libentry = types.SimpleNamespace(
-        LibTuner=type("LibTuner", (), {}),
+        LibTuner=type("LibTuner", (sys.modules["triton.runtime"].Autotuner,), {}),
         LibTunerRunMode=Enum("LibTunerRunMode", "NORMAL"),
     )
     monkeypatch.setitem(sys.modules, "flag_gems.utils.libentry", libentry)
@@ -190,12 +191,25 @@ def test_flagtune_inference_candidates(native_kernel_runtime, monkeypatch, count
     tuner.get_key = lambda named: named["N"]
     tuner._flagtune_op_name = "mm"
     tuner._flagtune_mode = mode.DEFAULT
-    args, options = (object(),), {"N": 32, "grid": (1,)}
-    configs = [types.SimpleNamespace(pre_hook=None) for _ in range(count)]
+    args, options = (object(),), {"N": 32, "grid": (1,), "warmup": False}
+    configs = [
+        types.SimpleNamespace(
+            pre_hook=None, kwargs={"BLOCK": 32}, all_kwargs=lambda: {"BLOCK": 32}
+        )
+        for _ in range(count)
+    ]
+    lock = threading.Lock()
+    calls = []
 
     def apply(device, values, kwargs):
         assert (device, values, kwargs) == (0, args, options)
-        tuner._flagtune_mode = mode.COST_MODEL
+        # The published LibEntry takes this same non-reentrant lock.
+        assert lock.acquire(blocking=False), "recursive FlagTune entry lock"
+        try:
+            calls.append("tune")
+            tuner._flagtune_mode = mode.COST_MODEL
+        finally:
+            lock.release()
 
     def candidates(wrapper, op, kwargs):
         assert (wrapper, op, kwargs) == (tuner, "mm", options)
@@ -209,15 +223,33 @@ def test_flagtune_inference_candidates(native_kernel_runtime, monkeypatch, count
         "flag_gems.flagtune.inference",
         types.SimpleNamespace(cost_model=model),
     )
+
+    def compile_only(*values, **kwargs):
+        assert lock.locked() and kwargs["warmup"] and kwargs["BLOCK"] == 32
+        calls.append("compile")
+        return types.SimpleNamespace(run=None, function=None, packed_metadata=None)
+
+    tuner.fn = types.SimpleNamespace(params=(), run=compile_only)
     entry = types.SimpleNamespace(
         arg_names=tuner.arg_names,
-        jit_function=types.SimpleNamespace(params=()),
+        jit_function=tuner.fn,
+        fn=tuner,
+        lock=lock,
         _has_flagtune_tuner=True,
         _apply_flagtune=apply,
     )
-    kernel = native_kernel_runtime.KernelEntry(entry, entry, permit_single_config=True)
-    result = kernel.autotuner_config(tuner, args, options)
-    assert result is (configs[0] if count == 1 else None)
+    kernel = native_kernel_runtime.KernelEntry(
+        entry, entry, permit_single_config=True, compile_before_enqueue=True
+    )
+    kernel.native_cache = types.SimpleNamespace(
+        missing_key=lambda *_: b"cold", prepare=lambda *_: calls.append("cache")
+    )
+    assert kernel.prepare_native(*args, **options) is (count == 1)
+    assert calls == (["tune", "compile", "cache"] if count == 1 else ["tune"])
+    calls.clear()
+    kernel.native_cache.missing_key = lambda *_: None
+    assert kernel.prepare_native(*args, **options)
+    assert calls == []
 
 
 @pytest.mark.parametrize("accelerator", ["metax", "cuda", "ascend"])
@@ -402,6 +434,26 @@ def _prepare_c_launch(double):
         assert generated["_prepare_c_launch"](enabled) == original._prepare_c_launch(
             enabled
         )
+
+
+def test_unequal_tuple_choices_in_generator(source_module):
+    original = source_module("""
+def choose(M, is_fp32):
+    return next((m for m in ((128, 64, 32, 16, 8, 4) if not is_fp32 else (32, 16, 64, 8, 4)) if M % m == 0), None)
+""")
+    source, _ = build.source_module(original, "fg_aot")
+    generated = {}
+    exec(source, generated)
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.IfExp):
+            assert not (
+                isinstance(node.body, ast.Tuple)
+                and isinstance(node.orelse, ast.Tuple)
+                and len(node.body.elts) != len(node.orelse.elts)
+            )
+    for size in (128, 64, 12, 7):
+        for fp32 in (False, True):
+            assert generated["choose"](size, fp32) == original.choose(size, fp32)
 
 
 def test_dynamic_slice_unpack_preserves_arity(source_module):

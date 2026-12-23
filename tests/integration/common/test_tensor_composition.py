@@ -286,6 +286,24 @@ def test_zero_pad_strided_tensor(dtype):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "shape,pad,value",
+    [
+        pytest.param((2, 3, 4), (1, 1, 2, 2), -1.0, id="negative-fill"),
+        pytest.param((3, 5, 7), (1, 2, 0, 1), 0.5, id="positive-fill"),
+    ],
+)
+def test_constant_pad_nd_non_power_of_two_rows(shape, pad, value):
+    host = torch.arange(torch.Size(shape).numel(), dtype=torch.float32).reshape(shape)
+    device = host.to("flagos:0")
+    expected = F.pad(host, pad, value=value)
+    actual = F.pad(device, pad, value=value)
+    assert actual.device == device.device
+    assert actual.dtype == expected.dtype
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_index_copy_preserves_output_layout():
     host = torch.arange(24, dtype=torch.float32).reshape(4, 6).t()
     device = host.to("flagos:0")

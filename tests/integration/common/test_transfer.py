@@ -40,6 +40,32 @@ def test_host_to_device_round_trip():
 
 
 @pytest.mark.anyplatform
+def test_blocking_round_trip_across_devices():
+    previous_device = torch_fl.flagos.current_device()
+    device_count = torch_fl.flagos.device_count()
+    assert device_count > 0
+    try:
+        base = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+        for index in range(device_count):
+            torch_fl.flagos.set_device(index)
+            # Initialize each default stream before checking blocking copies.
+            torch.neg(base.to(f"flagos:{index}"))
+
+        for index in range(device_count):
+            expected = base + index + 1
+            device = torch.device("flagos", index)
+            torch_fl.flagos.set_device(index)
+            device_tensor = expected.to(device)
+            assert device_tensor.device == device
+            assert torch_fl.flagos.current_device() == index
+            host_tensor = device_tensor.cpu()
+            assert torch_fl.flagos.current_device() == index
+            torch.testing.assert_close(host_tensor, expected, rtol=0, atol=0)
+    finally:
+        torch_fl.flagos.set_device(previous_device)
+
+
+@pytest.mark.anyplatform
 def test_non_blocking_pinned_round_trip_keeps_copy_buffers():
     wheel = build_info()
     native_nvidia = wheel.platform == "cuda" and wheel.native_hosts

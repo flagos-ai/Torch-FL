@@ -3959,7 +3959,14 @@ CATEGORIES = {
     "index_select": T_INDEX_SELECT,
     "index_add_out": index_add_out_template(
         "kEnflame",
-        'auto result = at::scatter_reduce(input.contiguous(), axis, indices, updates, "sum", true);',
+        # GCU300 cannot lower scatter_reduce's Triton atomic add. Embedding
+        # backward sums repeated rows without duplicating the index per feature.
+        """const auto rows = updates.movedim(axis, 0).contiguous();
+  const auto sums = at::embedding_dense_backward(
+      rows.reshape({{index.numel(), -1}}), index.reshape({{-1}}), input.size(axis), -1, false);
+  const auto delta = sums.reshape(input.movedim(axis, 0).sizes()).movedim(0, axis);
+  auto result = at::add(input, delta);""",
+        expand_indices=False,
     ),
     "index_select_out": T_INDEX_SELECT_OUT,
     "index_fill_inplace_scalar": T_INDEX_FILL_INPLACE_SCALAR,
