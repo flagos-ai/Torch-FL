@@ -5148,6 +5148,14 @@ at::Tensor SumKernelPython(const at::Tensor & self, ::std::optional<at::ScalarTy
       return result;
   }
 #endif
+#if defined(USE_KUNLUNXIN)
+  if (self.numel() == 0) {
+    const auto reduction_dtype = dtype.value_or(
+        c10::isIntegralType(self.scalar_type(), true)
+            ? at::kLong : self.scalar_type());
+    return at::zeros({}, self.options().dtype(reduction_dtype));
+  }
+#endif
   auto result = SumFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.sum", {self}, {PyKwarg{"dtype", dtype.has_value() ? c10::IValue(static_cast<int64_t>(*dtype)) : c10::IValue(), /*is_dtype=*/true, /*is_none=*/!dtype.has_value()}}); }, static_cast<const at::Tensor&>(self), static_cast<const ::std::optional<at::ScalarType>&>(dtype));
   UnboxToFlagos(result);
   return result;

@@ -1542,6 +1542,19 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        if op == "sum":
+            # Kunlunxin's flat sum copies its input into one scalar; an empty
+            # input has no element to copy. Preserve ATen's reduction dtype.
+            prelude += (
+                "#if defined(USE_KUNLUNXIN)\n"
+                "  if (self.numel() == 0) {\n"
+                "    const auto reduction_dtype = dtype.value_or(\n"
+                "        c10::isIntegralType(self.scalar_type(), true)\n"
+                "            ? at::kLong : self.scalar_type());\n"
+                "    return at::zeros({}, self.options().dtype(reduction_dtype));\n"
+                "  }\n"
+                "#endif\n"
+            )
         if op in ("mm", "mm.out", "bmm", "bmm.out"):
             out_arg = ", &out" if op.endswith(".out") else ""
             returned = "out" if out_arg else "result"

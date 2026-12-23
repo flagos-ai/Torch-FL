@@ -168,6 +168,34 @@ def test_double_sum_strided_and_accumulation(count):
 
 
 @pytest.mark.anyplatform
+def test_empty_sliced_square_sum_dtype_and_backward():
+    host = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    expected_input = host.clone().requires_grad_()
+    expected = expected_input.narrow(1, 2, 0).square().sum()
+    expected.backward()
+    actual_input = host.to("flagos:0").requires_grad_()
+    actual = actual_input.narrow(1, 2, 0).square().sum()
+    assert actual.device == actual_input.device
+    assert actual.dtype == expected.dtype and actual.shape == ()
+    actual.backward()
+    torch.testing.assert_close(actual.detach().cpu(), expected.detach(), rtol=0, atol=0)
+    torch.testing.assert_close(
+        actual_input.grad.cpu(), expected_input.grad, rtol=0, atol=0
+    )
+    assert actual_input.grad.device == actual_input.device
+
+    integers = torch.tensor([], dtype=torch.int32, device=actual_input.device)
+    default_sum = integers.sum()
+    assert default_sum.device == integers.device
+    assert default_sum.dtype == torch.int64 and default_sum.shape == ()
+    assert default_sum.item() == 0
+    explicit_sum = integers.sum(dtype=torch.float32)
+    assert explicit_sum.device == integers.device
+    assert explicit_sum.dtype == torch.float32 and explicit_sum.shape == ()
+    assert explicit_sum.item() == 0
+
+
+@pytest.mark.anyplatform
 def test_eigvals_complex_conjugate_pair():
     host = torch.tensor([[0.0, -2.0], [2.0, 0.0]])
     matrix = host.to("flagos:0")
