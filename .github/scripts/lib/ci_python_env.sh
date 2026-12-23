@@ -3,7 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Sourced by noninteractive bash in the disposable job container.
-if [[ -n "${TORCH_FL_PREVIOUS_BASH_ENV:-}" && "$TORCH_FL_PREVIOUS_BASH_ENV" != "$BASH_ENV" && -f "$TORCH_FL_PREVIOUS_BASH_ENV" ]]; then
+# Iluvatar's image startup hook can reselect its bundled FlagTree after
+# setup has verified the pinned wheel. Keep the checkout's exported SDK paths.
+if [[ "${FLAGOS_ACCELERATOR:-}" != iluvatar &&
+      -n "${TORCH_FL_PREVIOUS_BASH_ENV:-}" && "$TORCH_FL_PREVIOUS_BASH_ENV" != "$BASH_ENV" && -f "$TORCH_FL_PREVIOUS_BASH_ENV" ]]; then
   # shellcheck source=/dev/null
   source "$TORCH_FL_PREVIOUS_BASH_ENV"
 fi
