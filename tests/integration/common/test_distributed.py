@@ -21,7 +21,7 @@ import torch
 import torch.distributed as dist
 
 import torch_fl
-from torch_fl.comm.process_group import ProcessGroupFlagOS
+from torch_fl.comm.process_group import ProcessGroupFlagOS, _FlagCXCollectives
 
 
 @pytest.mark.anyplatform
@@ -57,3 +57,35 @@ def test_single_rank_allreduce_without_external_communicator(monkeypatch):
             torch.testing.assert_close(value.cpu(), expected, rtol=0, atol=0)
         finally:
             dist.destroy_process_group()
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    ("method", "expected"),
+    [
+        ("allgather_into_tensor_coalesced", "AllGather"),
+        ("reduce_scatter_tensor_coalesced", "ReduceScatter"),
+    ],
+)
+def test_flagcx_coalesced_device_dispatch(monkeypatch, method, expected):
+    monkeypatch.setenv("FLAGOS_DIST_STAGED_GLOO", "0")
+    calls = []
+    options = object()
+
+    class DeviceOps:
+        def run(self, operation, source, output, opts):
+            assert opts is options
+            calls.append(operation)
+            output.copy_(source)
+
+    group = _FlagCXCollectives(object(), DeviceOps())
+    collective = getattr(group, method)
+    inputs = [torch.tensor(values).to("flagos:0") for values in ([1.0], [2.0, 3.0])]
+    outputs = [torch.empty_like(source) for source in inputs]
+    with pytest.raises(RuntimeError, match="matching"):
+        collective(outputs, inputs[:1], options)
+    assert not calls
+    collective(outputs, inputs, options).wait()
+    assert calls == [expected, expected]
+    for output, source in zip(outputs, inputs, strict=True):
+        torch.testing.assert_close(output.cpu(), source.cpu(), rtol=0, atol=0)
