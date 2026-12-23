@@ -2317,6 +2317,37 @@ def gen_flaggems_python_kernel(
         # CatBackward provides a gradient view with gaps between rows.
         layout_prelude += "  const auto grad_output_c = grad_output.contiguous();\n"
         layout_names["grad_output"] = "grad_output_c"
+    if op == "isin.Tensor_Tensor":
+        layout_prelude += (
+            "  at::Tensor padded_tests;\n"
+            "#if !defined(USE_ASCEND) && !defined(USE_DCU)\n"
+            "  // The generic comparison clears earlier matches on masked lanes.\n"
+            "  // Fill the final tile with existing members to preserve both invert modes.\n"
+            "  const auto rows = elements.numel();\n"
+            "  const auto columns = test_elements.numel();\n"
+            "#if defined(USE_KUNLUNXIN)\n"
+            "  constexpr int64_t comparison_limit = 2048;\n"
+            "  constexpr int64_t tile_columns = 256;\n"
+            "#else\n"
+            "  constexpr int64_t comparison_limit = 12288;\n"
+            "  const int64_t tile_columns = rows <= 3072 || (rows > 6144 && rows <= 9216)\n"
+            "      ? 256 : 128;\n"
+            "#endif\n"
+            "  const auto remainder = columns % tile_columns;\n"
+            "  if (rows > 0 && rows <= comparison_limit && columns > tile_columns &&\n"
+            "      columns <= comparison_limit && remainder && elements.is_privateuseone() &&\n"
+            "      elements.device() == test_elements.device() &&\n"
+            "      elements.layout() == at::kStrided && test_elements.layout() == at::kStrided) {\n"
+            "    const auto flat = test_elements.contiguous().view({columns});\n"
+            "    const auto padding = tile_columns - remainder;\n"
+            "    padded_tests = at::empty({columns + padding}, test_elements.options());\n"
+            "    padded_tests.as_strided({columns}, {1}).copy_(flat);\n"
+            "    padded_tests.as_strided({padding}, {1}, columns).copy_(flat.as_strided({padding}, {1}));\n"
+            "  }\n"
+            "#endif\n"
+            "  const auto& comparison_tests = padded_tests.defined() ? padded_tests : test_elements;\n"
+        )
+        layout_names["test_elements"] = "comparison_tests"
     if op == "mse_loss_backward":
         # All published kernels index grad_output by input offset, including
         # for a scalar loss; empty inputs need only their metadata.
@@ -3360,6 +3391,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("relu", "functional_pure", set()),
         ("any.dims", "functional_pure", set()),
         ("div.Tensor", "functional_pure", set()),
+        ("isin.Tensor_Tensor", "functional_pure", {"assume_unique", "invert"}),
         ("div.out", "out_variant_gemsout", set()),
         ("where.self_out", "out_variant_gemsout", set()),
         ("erfinv_", "inplace", set()),
@@ -3427,6 +3459,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "relu": "relu",
                 "any.dims": "any_dims",
                 "div.Tensor": "true_divide",
+                "isin.Tensor_Tensor": "isin",
                 "div.out": "true_divide_out",
                 "where.self_out": "where_self_out",
                 "erfinv_": "erfinv_",
