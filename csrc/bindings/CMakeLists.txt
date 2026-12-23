@@ -30,6 +30,14 @@ if(_flagos_is_cuda)
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_NVIDIA_STREAM=1)
 endif()
 
+if(FLAGOS_NATIVE_HOSTS AND (_flagos_is_cuda OR _flagos_is_ppu))
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_CUDA_GRAPHS=1)
+endif()
+
+if(_flagos_is_ascend)
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_ASCEND_GRAPHS=1)
+endif()
+
 if(FLAGOS_ACCELERATOR STREQUAL "bpu")
   # module.cc's _flagos_from_blob is the only caller of the runtime's Borrow,
   # which the BPU memory manager implements and no other platform defines. The
