@@ -5182,7 +5182,7 @@ at::Tensor SumKernelPython(const at::Tensor & self, ::std::optional<at::ScalarTy
       return result;
   }
 #endif
-#if defined(USE_KUNLUNXIN)
+#if defined(USE_KUNLUNXIN) || defined(USE_MUSA)
   if (self.numel() == 0) {
     const auto reduction_dtype = dtype.value_or(
         c10::isIntegralType(self.scalar_type(), true)

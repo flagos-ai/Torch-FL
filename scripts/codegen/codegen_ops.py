@@ -1593,10 +1593,10 @@ def gen_flaggems_python_kernel(
                 "#endif\n"
             )
         if op == "sum":
-            # Kunlunxin's flat sum copies its input into one scalar; an empty
-            # input has no element to copy. Preserve ATen's reduction dtype.
+            # An empty reduction needs both the additive identity and ATen's
+            # integral promotion, even when the backend returns the input dtype.
             prelude += (
-                "#if defined(USE_KUNLUNXIN)\n"
+                "#if defined(USE_KUNLUNXIN) || defined(USE_MUSA)\n"
                 "  if (self.numel() == 0) {\n"
                 "    const auto reduction_dtype = dtype.value_or(\n"
                 "        c10::isIntegralType(self.scalar_type(), true)\n"
@@ -3378,6 +3378,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("sort.stable", "tuple_return", {"stable", "dim", "descending"}),
         ("add_.Tensor", "inplace", {"alpha"}),
         ("sub.Tensor", "functional_pure", {"alpha"}),
+        ("sum", "functional_pure", {"dtype"}),
         ("sum.dim_IntList", "functional_pure", {"dtype"}),
         ("cat", "tensorlist_dim", set()),
         ("mm", "functional_pure", set()),
@@ -3444,6 +3445,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "sort.stable": "sort_stable",
                 "add_.Tensor": "add_",
                 "sub.Tensor": "sub",
+                "sum": "sum",
                 "sum.dim_IntList": "sum_dim",
                 "cat": "cat",
                 "mm": "mm",
