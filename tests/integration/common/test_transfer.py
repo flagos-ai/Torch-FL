@@ -20,7 +20,7 @@ import pytest
 import torch
 
 import torch_fl  # noqa: F401 -- importing claims the flagos device
-from torch_fl import _env
+from torch_fl._platform import build_info
 from torch_fl.compat import cuda
 
 DEVICE = "flagos:0"
@@ -40,17 +40,67 @@ def test_host_to_device_round_trip():
 
 
 @pytest.mark.anyplatform
+def test_blocking_round_trip_across_devices():
+    previous_device = torch_fl.flagos.current_device()
+    device_count = torch_fl.flagos.device_count()
+    assert device_count > 0
+    try:
+        base = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+        for index in range(device_count):
+            torch_fl.flagos.set_device(index)
+            # Initialize each default stream before checking blocking copies.
+            torch.neg(base.to(f"flagos:{index}"))
+
+        for index in range(device_count):
+            expected = base + index + 1
+            device = torch.device("flagos", index)
+            torch_fl.flagos.set_device(index)
+            device_tensor = expected.to(device)
+            assert device_tensor.device == device
+            assert torch_fl.flagos.current_device() == index
+            host_tensor = device_tensor.cpu()
+            assert torch_fl.flagos.current_device() == index
+            torch.testing.assert_close(host_tensor, expected, rtol=0, atol=0)
+    finally:
+        torch_fl.flagos.set_device(previous_device)
+
+
+@pytest.mark.anyplatform
+def test_non_blocking_pinned_round_trip_keeps_copy_buffers():
+    wheel = build_info()
+    native_nvidia = wheel.platform == "cuda" and wheel.native_hosts
+    if wheel.platform != "ascend" and not native_nvidia:
+        return
+    expected = torch.arange(257, dtype=torch.int64)
+    host_src = torch.empty_like(expected, pin_memory=True).copy_(expected)
+    host_dst = torch.empty_like(expected, pin_memory=True)
+    device = torch.empty_like(expected, device=DEVICE)
+    side = torch.Stream(device=device.device)
+    side.wait_stream(torch.accelerator.current_stream(device.device))
+    refs = [tensor.untyped_storage()._weak_ref() for tensor in (host_src, device)]
+
+    try:
+        with side:
+            device.copy_(host_src, non_blocking=True)
+            del host_src
+            assert not torch.UntypedStorage._expired(refs[0])
+            host_dst.copy_(device, non_blocking=True)
+            del device
+            assert not torch.UntypedStorage._expired(refs[1])
+        side.synchronize()
+        torch.testing.assert_close(host_dst, expected, rtol=0, atol=0)
+        torch.flagos.empty_cache()
+        assert all(torch.UntypedStorage._expired(ref) for ref in refs)
+    finally:
+        for ref in refs:
+            torch.UntypedStorage._free_weak_ref(ref)
+
+
+@pytest.mark.anyplatform
 def test_tensor_cuda_round_trip():
     cpu = torch.arange(120, dtype=torch.float32).reshape(2, 3, 4, 5)
-    native_cuda = (
-        cuda.has_real_cuda()
-        and torch._C._dispatch_has_kernel_for_dispatch_key(
-            "aten::empty.memory_format", "CUDA"
-        )
-    )
     device = cpu.cuda(memory_format=torch.channels_last)
-    transfer_alias = _env.flag("FLAGOS_ALIAS_CUDA_TRANSFERS", False)
-    expected = "cuda" if native_cuda and not transfer_alias else "flagos"
+    expected = "flagos" if cuda.tensor_transfers_are_aliased() else "cuda"
     assert device.device.type == expected
     assert device.is_contiguous(memory_format=torch.channels_last)
     torch.testing.assert_close(device.cpu(), cpu, rtol=0, atol=0)
@@ -58,7 +108,9 @@ def test_tensor_cuda_round_trip():
     weight = module.weight.detach().clone()
     assert module.cuda().weight.device.type == expected
     torch.testing.assert_close(module.weight.cpu(), weight, rtol=0, atol=0)
-    if native_cuda:
+    if cuda.is_active():
+        assert cpu.to("cuda").device.type == "flagos"
+    elif cuda.has_native_cuda_tensor_transfers():
         assert cpu.to("cuda").device.type == "cuda"
 
 
@@ -78,6 +130,82 @@ def test_non_contiguous_source_round_trip():
     assert not transposed_cpu.is_contiguous()
     device = transposed_cpu.to(DEVICE)
     torch.testing.assert_close(device.cpu(), transposed_cpu)
+
+
+def _check_to_bool_copy(cpu):
+    storage = torch.cat((torch.zeros_like(cpu[:1]), cpu), dim=0)
+    cpu_view = storage[1:].t()
+    value = storage.to(DEVICE)[1:].t()
+    assert value.storage_offset() == cpu_view.storage_offset()
+    converted = value.to(torch.bool)
+    expected = cpu_view.to(torch.bool)
+    assert converted.device == value.device
+    assert converted.data_ptr() != value.data_ptr()
+    assert converted.stride() == expected.stride()
+    copied = converted.cpu()
+    torch.testing.assert_close(copied, expected)
+    torch.testing.assert_close(copied.view(torch.uint8), expected.view(torch.uint8))
+
+    reference_storage = torch.ones((4, 13), dtype=torch.bool)
+    device_storage = reference_storage.to(DEVICE)
+    reference = reference_storage[1:-1, 1::2].t()
+    destination = device_storage[1:-1, 1::2].t()
+    for source, source_cpu in ((value, cpu_view), (value[:, :1], cpu_view[:, :1])):
+        assert destination.copy_(source) is destination
+        reference.copy_(source_cpu)
+        copied = device_storage.cpu()
+        torch.testing.assert_close(copied, reference_storage)
+        torch.testing.assert_close(
+            copied.view(torch.uint8), reference_storage.view(torch.uint8)
+        )
+    torch.testing.assert_close(value.cpu(), cpu_view, equal_nan=True)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_floating_to_bool_copy_is_nonzero(dtype):
+    cpu = torch.tensor(
+        [
+            [-0.5, -0.0, 0.125, 0.0, float("nan"), float("inf")],
+            [-0.125, 0.0, 0.5, -1.0, float("-inf"), -0.0],
+        ],
+        dtype=dtype,
+    )
+    _check_to_bool_copy(cpu)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "dtype,values",
+    [
+        (torch.uint8, [2, 0, 128, 255, 1, 0]),
+        (torch.int32, [-256, 0, 256, -1, 1 << 24, 0]),
+        (torch.int64, [-256, 0, 256, -1, 1 << 60, 0]),
+    ],
+)
+def test_integral_to_bool_copy_is_nonzero(dtype, values):
+    cpu = torch.tensor([values, values[::-1]], dtype=dtype)
+    _check_to_bool_copy(cpu)
+
+
+@pytest.mark.anyplatform
+def test_pitched_copy_between_token_banks():
+    host_src = torch.arange(8 * 96).reshape(8, 96).bfloat16()
+    expected = torch.full((8, 128), -1, dtype=host_src.dtype)
+    expected[:, 32:64].copy_(host_src[:, 16:48])
+    source = host_src.to(DEVICE)
+    target = torch.full_like(expected, -1, device=DEVICE)
+    side = torch.Stream(device=target.device)
+    side.wait_stream(torch.accelerator.current_stream(target.device))
+
+    with side:
+        exported = torch.empty((8, 32), device=source.device, dtype=source.dtype)
+        exported.copy_(source[:, 16:48])
+        target[:, 32:64].copy_(exported)
+        del exported, source
+    side.synchronize()
+
+    torch.testing.assert_close(target.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.fixture(params=("ordinary", "native"))

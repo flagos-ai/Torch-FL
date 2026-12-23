@@ -29,9 +29,8 @@ from platform_support import detect_platform
 #: Device used by every AMP contract test.
 AMP_DEVICE = "flagos:0"
 
-#: Backends whose device AMP kernels are their own: the autocast policy lists
-#: dispatch straight to vendor operator libraries (aclnn, topsaten, mudnn).
-AMP_NATIVE_DEVICE_PLATFORMS = frozenset({"ascend", "gcu", "musa"})
+#: Backends with a measured device AMP contract.
+AMP_NATIVE_DEVICE_PLATFORMS = frozenset({"ascend", "gcu", "musa", "metax"})
 
 
 @dataclass(frozen=True)
