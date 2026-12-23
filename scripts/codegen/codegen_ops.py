@@ -173,6 +173,16 @@ def _dot_contract_prelude(op, args):
             f"  if (at::native::flagos::TryEmptyMatmul({lhs}, {rhs}, {rank}, empty_product)) "
             "{ return empty_product; }\n"
         )
+    precision = ""
+    if op in ("bmm", "bmm.out"):
+        target = "&out" if op == "bmm.out" else "nullptr"
+        call = f"at::native::flagos::MetaXDoubleBmm({lhs}, {rhs}, {target})"
+        action = f"{call}; return out;" if op == "bmm.out" else f"return {call};"
+        precision = (
+            "#if defined(FLAGOS_HAS_MCBLAS)\n"
+            f"  if ({lhs}.scalar_type() == at::kDouble) {{ {action} }}\n"
+            "#endif\n"
+        )
     native = ""
     if op in NATIVE_BMM_ADAPTATIONS["metax"]["operators"]:
         condition = f"at::native::flagos::TryNativeHostBmmOuterProduct({lhs}, {rhs}, native_product)"
@@ -189,7 +199,7 @@ def _dot_contract_prelude(op, args):
             result = "out.copy_(native_product); return out;"
         native = f"  at::Tensor native_product;\n  if ({condition}) {{ {result} }}\n"
     lines = (
-        empty + native + f"  at::Tensor {lhs}_dotpad = {lhs};\n"
+        precision + empty + native + f"  at::Tensor {lhs}_dotpad = {lhs};\n"
         f"  at::Tensor {rhs}_dotpad = {rhs};\n"
         f"  at::native::flagos::PadMatmulPairForDot({lhs}_dotpad, {rhs}_dotpad);\n"
     )
