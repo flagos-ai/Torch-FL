@@ -446,6 +446,20 @@ def test_properties_expose_gcn_arch_name_for_inductor(shim, monkeypatch):
     assert props.total_memory == 68702699520
 
 
+@pytest.mark.parametrize("status", [0, 1])
+def test_hip_total_memory_queries_by_index_without_switching_devices(status):
+    class Hip:
+        def hipSetDevice(self, index):
+            pytest.fail("property queries must preserve the active device")
+
+        def hipDeviceTotalMem(self, out, index):
+            assert index == 1
+            ctypes.cast(out, ctypes.POINTER(ctypes.c_size_t))[0] = 64 << 30
+            return status
+
+    assert _dcu_compat._hip_total_memory(Hip(), 1) == (0 if status else 64 << 30)
+
+
 def test_properties_are_cached_per_device(shim, monkeypatch):
     queries = []
     real = _dcu_compat._query_device_properties

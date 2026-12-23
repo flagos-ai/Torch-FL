@@ -147,11 +147,10 @@ def _hip_gcn_arch_name(hip, device_index):
 
 
 def _hip_total_memory(hip, device_index):
-    free, total = ctypes.c_size_t(), ctypes.c_size_t()
+    total = ctypes.c_size_t()
     try:
-        # hipMemGetInfo reports the *current* device, so bind it first.
-        hip.hipSetDevice(device_index)
-        if hip.hipMemGetInfo(ctypes.byref(free), ctypes.byref(total)) != 0:
+        # Inductor probes every visible device while warming the caller's stream.
+        if hip.hipDeviceTotalMem(ctypes.byref(total), device_index) != 0:
             return 0
     except (AttributeError, OSError):
         return 0
