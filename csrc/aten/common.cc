@@ -7,6 +7,16 @@
 #include <ATen/OpMathType.h>
 #include <flagos_env.h>
 
+#if defined(FLAGOS_HAS_MCBLAS)
+#include "backends/flagos/metax_native_precision.h"
+#include <ATen/MemoryOverlap.h>
+#include <ATen/native/Resize.h>
+#endif
+
+#if defined(USE_ASCEND)
+#include <runtime/allocator/acl_graph_allocations.h>
+#endif
+
 #include <atomic>
 #include <cstring>
 
@@ -414,6 +424,111 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellBackward(
   auto grad_bias = has_bias ? grad_gates.sum(at::IntArrayRef{0}) : at::Tensor{};
   return {std::move(grad_gates), std::move(grad_cx), std::move(grad_bias)};
 }
+#if defined(FLAGOS_HAS_MCBLAS)
+at::Tensor TryMetaXTf32(const at::Tensor& lhs, const at::Tensor& rhs, int rank,
+                       const at::Tensor* bias, const at::Scalar& beta,
+                       const at::Scalar& alpha) {
+  // The published FlagGems kernels opt out of TF32. Select the SDK compute
+  // type per call so other products sharing this stream retain their policy.
+  if (lhs.scalar_type() != at::kFloat || rhs.scalar_type() != at::kFloat ||
+      !at::globalContext().allowTF32CuBLAS()) return {};
+  TORCH_CHECK(lhs.dim() == rank && rhs.dim() == rank && lhs.device() == rhs.device() &&
+              lhs.size(-1) == rhs.size(-2) && (rank == 2 || lhs.size(0) == rhs.size(0)),
+              "incompatible matrix product inputs");
+  c10::DeviceGuard guard(lhs.device());
+  const int m = sdk_blas::Dimension(lhs.size(-2));
+  const int n = sdk_blas::Dimension(rhs.size(-1));
+  const int k = sdk_blas::Dimension(lhs.size(-1));
+  auto shape = lhs.sizes().vec();
+  shape.back() = n;
+  auto result = at::empty(shape, lhs.options());
+  const float scale = alpha.toFloat(), weight = beta.toFloat();
+  if (bias) {
+    TORCH_CHECK(bias->device() == lhs.device() && bias->scalar_type() == at::kFloat,
+                "addmm: self must match matrix device and dtype");
+    auto expanded = bias->expand(shape);
+    if (weight != 0 && result.numel()) result.copy_(expanded);
+  }
+  if (!result.numel()) return result;
+  if (!k) {
+    if (weight == 0) return result.zero_();
+    return result.mul_(weight);
+  }
+  const auto [a, b] = sdk_blas::ColumnMajorOperands(lhs, rhs, m, n, k);
+  const auto ta = a.transpose ? MCBLAS_OP_T : MCBLAS_OP_N;
+  const auto tb = b.transpose ? MCBLAS_OP_T : MCBLAS_OP_N;
+  auto handle = metax_precision::StreamState(lhs).handle;
+  if (rank == 2) {
+    metax_precision::Check(mcblasGemmEx(handle, ta, tb, n, m, k,
+        &scale, a.tensor.data_ptr(), MACA_R_32F, a.leading,
+        b.tensor.data_ptr(), MACA_R_32F, b.leading, &weight,
+        result.data_ptr(), MACA_R_32F, n, MCBLAS_COMPUTE_32F_FAST_TF32,
+        MCBLAS_GEMM_DEFAULT_TENSOR_OP), "mcblasGemmEx");
+  } else {
+    metax_precision::Check(mcblasGemmStridedBatchedEx(handle, ta, tb, n, m, k,
+        &scale, a.tensor.data_ptr(), MACA_R_32F, a.leading, a.tensor.stride(0),
+        b.tensor.data_ptr(), MACA_R_32F, b.leading, b.tensor.stride(0), &weight,
+        result.data_ptr(), MACA_R_32F, n, result.stride(0),
+        sdk_blas::Dimension(lhs.size(0)), MCBLAS_COMPUTE_32F_FAST_TF32,
+        MCBLAS_GEMM_DEFAULT_TENSOR_OP), "mcblasGemmStridedBatchedEx");
+  }
+  return result;
+}
+
+at::Tensor MetaXDoubleBmm(const at::Tensor& lhs, const at::Tensor& rhs,
+                          at::Tensor* out) {
+  TORCH_CHECK(lhs.dim() == 3 && rhs.dim() == 3 && lhs.size(0) == rhs.size(0) &&
+              lhs.size(2) == rhs.size(1), "bmm(): incompatible batch matrix sizes");
+  TORCH_CHECK(lhs.device() == rhs.device() && rhs.scalar_type() == at::kDouble,
+              "bmm(): inputs must have matching devices and dtypes");
+  if (out) {
+    TORCH_CHECK(out->device() == lhs.device() && out->scalar_type() == at::kDouble,
+                "bmm(): out must match the input device and dtype");
+    at::assert_no_internal_overlap(*out);
+    at::assert_no_partial_overlap(*out, lhs);
+    at::assert_no_partial_overlap(*out, rhs);
+  }
+  c10::DeviceGuard guard(lhs.device());
+  const int batch = sdk_blas::Dimension(lhs.size(0));
+  const int m = sdk_blas::Dimension(lhs.size(1));
+  const int k = sdk_blas::Dimension(lhs.size(2));
+  const int n = sdk_blas::Dimension(rhs.size(2));
+  auto result = at::empty({batch, m, n}, lhs.options());
+  if (result.numel() && k) {
+    const auto [a, b] = sdk_blas::ColumnMajorOperands(lhs, rhs, m, n, k);
+    const double alpha = 1.0, beta = 0.0;
+    metax_precision::Check(mcblasDgemmStridedBatched(
+        metax_precision::StreamState(lhs).handle,
+        a.transpose ? MCBLAS_OP_T : MCBLAS_OP_N,
+        b.transpose ? MCBLAS_OP_T : MCBLAS_OP_N, n, m, k, &alpha,
+        a.tensor.data_ptr<double>(), a.leading, a.tensor.stride(0),
+        b.tensor.data_ptr<double>(), b.leading, b.tensor.stride(0), &beta,
+        result.data_ptr<double>(), n, result.stride(0), batch),
+        "mcblasDgemmStridedBatched");
+  } else if (result.numel()) {
+    auto stream = reinterpret_cast<mcStream_t>(GetCurrentStreamForDevice(lhs.device().index()));
+    TORCH_CHECK(mcMemsetAsync(result.data_ptr(), 0, result.nbytes(), stream) == mcSuccess,
+                "bmm(): failed to zero the empty contraction on MetaX");
+  }
+  if (!out) return result;
+  at::native::resize_output(*out, result.sizes());
+  if (!result.numel()) return *out;
+  if (out->is_contiguous()) return out->copy_(result);
+  // Generic strided device copies can require a host round trip on MetaX.
+  const auto handle = metax_precision::StreamState(lhs).handle;
+  const int step = n == 1 ? 1 : sdk_blas::Dimension(out->stride(2));
+  auto* dst = out->data_ptr<double>();
+  const auto* src = result.data_ptr<double>();
+  for (int i = 0; i < batch; ++i) {
+    for (int j = 0; j < m; ++j) {
+      metax_precision::Check(mcblasDcopy(
+          handle, n, src + i * result.stride(0) + j * result.stride(1), 1,
+          dst + i * out->stride(0) + j * out->stride(1), step), "mcblasDcopy");
+    }
+  }
+  return *out;
+}
+#endif
 
 bool TryNativeHostBmmOuterProduct(const at::Tensor& lhs, const at::Tensor& rhs,
                                   at::Tensor& result) {
@@ -458,6 +573,9 @@ at::Tensor RestorePointwiseLayout(const at::Tensor& input, at::Tensor result) {
 }
 
 bool CpuFallbackAllowed() {
+#if defined(USE_ASCEND)
+  if (c10::flagos::AscendGraphAllocations::capturing()) return false;
+#endif
   static const bool disabled = flagos_env::EnvFlag("FLAGOS_DISABLE_CPU_FALLBACK");
   return !disabled && !strict_host_routes.load(std::memory_order_relaxed);
 }
