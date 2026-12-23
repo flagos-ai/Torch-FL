@@ -325,73 +325,71 @@ MetaX carries FSDP2 and Qwen3 training parity work in repository history, but th
 
 ## fp32 Matmul Precision (TF32)
 
-`TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1` enables PyTorch's CUDA BLAS TF32 setting
-at process startup. The precision of an operation depends on the kernel that
-the installed wheel selects.
+The ordinary MetaX wheel checks PyTorch's TF32 setting on each FP32
+`mm`, `bmm` and `addmm` call. Matrix products composed from these operations,
+including two-dimensional `matmul`, inherit the same policy. With TF32 disabled,
+the published FlagGems kernels use FP32 dot products. With TF32 enabled and
+mcBLAS linked, the bridge requests `MCBLAS_COMPUTE_32F_FAST_TF32` on the
+current stream. The SDK chooses the kernel for each shape. This policy does
+not cover Native Host builds or separate output overloads.
 
-The default MetaX configuration selects `flaggems` for `mm` and
-`flaggems_cpp` for `addmm` and `bmm`. The ordinary CI wheel runs all three
-through FlagGems Python kernels because it is built without FlagGems C++.
-These kernels explicitly disable TF32 for FP32 dot products in the pinned
-FlagGems release. Matrix and batched `matmul` inherit the precision of the
-`mm` and `bmm` calls they decompose into.
-
-### Checking the default wheel
-
-Run the same inputs in two fresh processes and enable dispatch logging to
-identify the selected route.
+The CI image exports `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1`. Compare both startup
+settings in fresh processes using the same inputs.
 
 ```bash
-for tf32 in 0 1; do
-    FLAGOS_LOG=dispatch TORCH_ALLOW_TF32_CUBLAS_OVERRIDE="$tf32" python - <<'PYTHON'
+for mode in 0 1; do
+  TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=$mode python - <<'PYTHON'
 import torch_fl
 import torch
 
 torch.manual_seed(0)
-a = torch.randn(64, 128)
-b = torch.randn(128, 32)
-result = torch.mm(a.to("flagos:0"), b.to("flagos:0")).cpu().double()
-reference = torch.mm(a.double(), b.double())
-error = ((result - reference).norm() / reference.norm()).item()
-print(f"allow_tf32={torch.backends.cuda.matmul.allow_tf32}, relative_error={error:.3g}")
+a, b = torch.randn(64, 128), torch.randn(128, 32)
+got = torch.mm(a.to("flagos:0"), b.to("flagos:0")).cpu().double()
+ref = torch.mm(a.double(), b.double())
+print(torch.backends.cuda.matmul.allow_tf32, ((got - ref).norm() / ref.norm()).item())
 PYTHON
 done
 ```
 
-On a MetaX C550 with CI-pinned FlagGems 5.4.0, both processes logged
-`mm -> flagos_python`. PyTorch's `allow_tf32` changed from `False` to
-`True`, and the relative Frobenius error against the FP64 CPU reference
-stayed at about `2.11e-07`. The paired `addmm`, `bmm`, and batched
-`matmul` checks also produced identical results across both settings.
-
-### Routes that use the PyTorch TF32 setting
-
-MACA GEMM kernels reached through PyTorch's CUDA BLAS path can honor the
-setting. Measurements on that earlier route on a C550 across five shapes and
-20 seeds gave relative errors of `6.0e-08` to `2.9e-07` with FP32 and
-`2.6e-04` to `3.3e-04` with TF32. [Measurement details](https://github.com/flagos-ai/PyTorch-Plugin-FL/pull/427).
-
-The optional MetaX Native Host build also reads the caller's TF32 setting
-for matching-batch FP32 `bmm` and `bmm.out` outer products with contraction
-dimension `K=1`. With TF32 enabled, this path rounds the inputs to TF32
-with ties to even before multiplying.
+With MACA 3.8.1.3 on a C550 the relative errors were 2.11e-7 for FP32
+and 2.84e-4 for TF32. Both results have FP32 storage.
 
 ### Turning it off
 
-To clear an inherited startup override of `1`, set the variable to `0`
-when launching the process.
+Set the variable to `0` (or leave it unset) **before the process starts** — `0` is
+the explicit-off spelling, and it is what cancels an inherited `1`. Unset and `0`
+are numerically identical; a non-numeric value such as `false` or an empty string
+raises a `UserWarning` and is treated as off.
 
 ```bash
 TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0 python your_script.py
 ```
 
-For in-process control through PyTorch's legacy API, set
-`torch.backends.cuda.matmul.allow_tf32 = False` before calling a kernel
-that reads the setting.
+For a process that cannot change its environment, the setting is reachable
+in-process, and the legacy accessor is the one to use:
 
-MetaX CI pins the startup override to `0` in `.github/configs/metax.yml`.
-`tests/integration/test_dtype_coverage.py` checks FP32 `mm` and `bmm`
-against an FP64 CPU reference with a relative error bound of `1e-5`.
+```python
+torch.backends.cuda.matmul.allow_tf32 = False   # clean: no warning, both accessors stay readable
+```
+
+`torch.backends.cuda.matmul.fp32_precision = "ieee"` also takes effect, but it
+moves the object to the new API alone, and reading `allow_tf32` afterwards then
+raises `RuntimeError: ... mix of the legacy and new APIs to set the TF32 status
+for cublas matmul`. Setting `allow_tf32` repairs that state, so it is the setter
+to reach for if either API has already been touched.
+
+`torch_fl`'s own CI pins `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0` in
+`.github/configs/metax.yml` (`integration_environment`), so the MetaX
+integration job measures fp32 rather than TF32.
+`tests/integration/test_dtype_coverage.py` holds the resulting precision to 1e-5
+relative, which fails if that pin is dropped. MetaX is the platform those two
+cases were measured on. Ascend is the one backend that cannot meet the bound and
+does not claim to — its cube takes HF32 by request, the switch the
+`MM_RTOL`/`MM_ATOL` comment in `tests/integration/test_ops.py` and issue #409 are
+about — so they are xfailed there. No other platform was measured; what the
+cases rest on for them is their own code, not a routing table: the FlagGems
+`mm`/`bmm` pass `allow_tf32=False` to `tl.dot` explicitly, and MUSA's `mudnn`
+handle is refreshed from `at::globalContext().allowTF32CuBLAS()` on every call.
 
 ## Troubleshooting
 
