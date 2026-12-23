@@ -249,13 +249,17 @@ Error_t SynchronizeXpuDevice(int device) {
 }
 
 FLAGOS_EXPORT Error_t DrainDefaultXpuStreams() {
+  // Snapshot every default stream together with its owner device. An XPUStream
+  // is bound to the device that was current when it was created, and xpu_wait
+  // rejects a stream belonging to a non-current device as an invalid stream,
+  // so each wait must run with its owner device current.
   std::vector<std::pair<int, XPUStream>> streams;
   {
     std::lock_guard<std::mutex> lock(stream_mutex);
     streams.reserve(default_streams.size());
-    for (const auto& [device, stream] : default_streams) {
-      if (stream) {
-        streams.emplace_back(device, stream);
+    for (const auto& entry : default_streams) {
+      if (entry.second) {
+        streams.emplace_back(entry.first, entry.second);
       }
     }
   }
@@ -264,30 +268,26 @@ FLAGOS_EXPORT Error_t DrainDefaultXpuStreams() {
   }
 
   int previous_device = 0;
-  if (xpu_current_device(&previous_device) != XPU_SUCCESS) {
+  if (xpu_current_device(&previous_device) != 0) {
     return ErrorUnknown;
   }
 
-  // The SDK only accepts a stream handle while its owning device is current.
-  int current_device = previous_device;
-  bool restore_device = false;
   Error_t result = Success;
+  int current_device = previous_device;
   for (const auto& [device, stream] : streams) {
-    if (current_device != device) {
-      restore_device = true;
-      if (xpu_set_device(device) != XPU_SUCCESS) {
+    if (device != current_device) {
+      if (xpu_set_device(device) != 0) {
         result = ErrorUnknown;
-        break;
+        continue;
       }
       current_device = device;
-      restore_device = current_device != previous_device;
     }
-    if (xpu_wait(stream) != XPU_SUCCESS) {
+
+    if (xpu_wait(stream) != 0) {
       result = ErrorUnknown;
-      break;
     }
   }
-  if (restore_device && xpu_set_device(previous_device) != XPU_SUCCESS) {
+  if (current_device != previous_device && xpu_set_device(previous_device) != 0) {
     return ErrorUnknown;
   }
   return result;

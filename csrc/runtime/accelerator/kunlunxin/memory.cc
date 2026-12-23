@@ -173,9 +173,10 @@ class MemoryManager {
     // layer drains its stream after every dispatch and this blocking copy
     // normally has nothing to wait for. Draining anyway keeps the ordering
     // guarantee independent of that call-site discipline -- see xpu_stream.h.
-    const auto drain = at::native::flagos::kunlunxin::DrainDefaultXpuStreams();
-    if (drain != Success) {
-      return drain;
+    const Error_t drain_err =
+        at::native::flagos::kunlunxin::DrainDefaultXpuStreams();
+    if (drain_err != Success) {
+      return drain_err;
     }
 
     return (xpu_memcpy(dst, src, count, xpu_kind) == 0) ? Success : ErrorUnknown;
@@ -362,9 +363,10 @@ Error_t MemcpyPeer(int dst_device, void* dst, int src_device, const void* src,
   // pointers that live on different XPUs it returns -801 and writes nothing.
   // The SDK's peer form takes both device ids explicitly, so neither side has
   // to be current for the transfer to land.
-  const auto drain = at::native::flagos::kunlunxin::DrainDefaultXpuStreams();
-  if (drain != Success) {
-    return drain;
+  const Error_t drain_err =
+      at::native::flagos::kunlunxin::DrainDefaultXpuStreams();
+  if (drain_err != Success) {
+    return drain_err;
   }
   return (xpu_memcpy_peer(dst_device, dst, src_device, src, count) == 0)
              ? Success

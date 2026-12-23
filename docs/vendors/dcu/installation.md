@@ -16,11 +16,7 @@ DTK supplies the HIP runtime and CUDA-compatible toolkit under
 
 - Hygon DCU hardware with driver installed
 - DTK (Hygon Deep Learning Toolkit) installed at `/opt/dtk` (or `$ROCM_PATH`)
-- DTK torch wheel (hipified, registers kernels under CUDA dispatch key) — its
-  device libraries are bundled at build time; see [Vendor core libraries](#vendor-core-libraries)
-- The **official** `torch` wheel of the same minor version installed in the build
-  and runtime environment (the `+cpu` build is enough)
-- Python 3.8 or later matching the DTK torch build
+- Official CPU PyTorch 2.10.x and Python 3.10
 - `cmake >= 3.18`, `ninja`, `patchelf`
 
 ## Installation
@@ -46,47 +42,11 @@ FLAGOS_ACCELERATOR=dcu pip install --no-build-isolation -vvv -e .
 - **No `nvcc` or `hipcc` needed:** CUDA runtime sources compile with plain `g++` using DTK's CUDA compatibility toolkit headers.
 - **MIOpen CMake config fix:** DTK's exported MIOpen config bakes in `/usr/lib/x86_64-linux-gnu/librt.so`, which no longer exists on glibc ≥ 2.34 (librt was folded into libc). The `FLAGOS_ACCELERATOR=dcu` branch rewrites that dangling path to `-lrt`.
 
-## Vendor core libraries
+## Runtime libraries
 
-The DCU wheel bundles DTK's **device** libraries (`libtorch_hip.so`,
-`libc10_hip.so`, `libmagma.so`) and runs them on the **official** PyTorch core.
-`torch_fl` dlopens them before `import torch`; your torch installation is not
-modified. Operator coverage is unchanged — the HIP kernels still register under
-the `CUDA` dispatch key.
-
-Two consequences worth knowing:
-
-- The installed torch must match the minor version the bundle was built against.
-  A mismatch is rejected at import with the required version named, because
-  `dlopen` accepts it silently (the symbol names match) and the failure would
-  otherwise appear as a wrong-looking result much later.
-- Import order matters: `import torch_fl` **before** `torch` in a fresh process.
-  PyTorch caches its CUDA hooks on first import, so a later preload registers
-  kernels that device init cannot reach.
-
-To build the bundle:
-
-```bash
-FLAGOS_ACCELERATOR=dcu python setup.py build_ext --inplace   # builds the ABI shim
-bash scripts/vendor/bundle_hygon_libtorch.sh                    # stages DTK's device libs
-```
-
-`FLAGOS_DCU_VENDOR_CORE=1` on both commands selects the legacy mode, which
-bundles DTK's full core set and selects it through a private torch facade,
-leaving the installed wheel unchanged. Use it if you need DTK's private
-fused ops, which are unreachable in the default mode. The two bundle layouts are
-not interchangeable: selecting a mode that does not match the bundle on disk
-fails at import rather than half-wiring the process.
-
-The vendor-core path checks the vendor and front-end PyTorch three-part versions
-before loading any libraries. Import `torch_fl` before `torch` so the private
-facade can select the matching runtime.
-
-Full measurements and rationale: [vendor-free-core-libs.md](vendor-free-core-libs.md).
-
-With the pinned Native Host precision bundle, BF16 and FP32 `cat` use the DTK
-eager kernel on the selected HCU stream. The generated adapter uses ATen's
-structured metadata to allocate the result on FlagOS storage.
+Torch-FL uses the DTK runtime directly. Start from a clean checkout without
+legacy Torch bundles. Install the official CPU wheel in the same environment
+used to build Torch-FL.
 
 ## Verification
 
@@ -340,21 +300,13 @@ project, so it stays opt-in instead of being assumed either way.
 
 ## Multi-Card on DCU
 
-Multi-card works with FlagGems enabled, over FlagCX or the RCCL fallback. The automatic `GEMS_VENDOR=hygon` routes `ProcessGroupFlagOS` to the CUDA-ABI profile (zero-copy `_flagos_to_cuda_view` + `ProcessGroupNCCL`, which on DTK is RCCL: `dist.is_nccl_available() == True` and `torch.cuda.nccl.version()` reports `(2, 22, 3)`).
-
-The RCCL tier needs `ProcessGroupNCCL`, which the CPU-only `torch==2.10.0+cpu` core this wheel front-ends does not export — `torch.distributed.ProcessGroupNCCL` is absent, so without the bridge the tier cannot be built at all and the group falls through to host-staged gloo. On DCU that class is supplied by `_flagos_nccl`, a pybind factory built against the bundled `lib_hygon` (`libc10_hip` / `libtorch_hip`) plus `librccl`; since #366 the wheel packages it at `torch_fl/comm/_nccl_ext/`, so an installed wheel reaches RCCL with no source checkout and no `build.py` run. Confirm what the installed package actually carries before relying on the tier:
+Use FlagCX for device collectives. The old PyTorch RCCL bridge required
+DTK PyTorch and has been removed. Host-staged Gloo remains available when
+a compatible device backend is unavailable. Check the selected backend
+before measuring multi-card throughput.
 
 ```bash
 python -m pytest tests/integration/test_comm_native_bridge.py -v
-```
-
-That file is what CI runs for this tier (`.github/configs/hygon.yml`, the `Native comm bridge` group) in its wheel-only workspace, so a released wheel cannot silently lose the tier again. It asserts two things: the factory loads from inside the installed `torch_fl`, and a world-size-1 `flagos` group resolves its inner backend to `nccl` — with neither the FlagCX nor the staged-gloo skip reason set — and completes a collective. `torch.distributed.ProcessGroupNCCL` being absent from the CPU-only torch is expected and is the reason the bridge exists; the test does not assert it either way. FlagCX is tried first when `flagcx` is importable, so this tier is what remains when it is not.
-
-```bash
-export HSA_FORCE_FINE_GRAIN_PCIE=1  # RCCL warns when unset; affects
-                                    # multi-card throughput and stability
-
-# Collectives + DDP (FlagGems can be on or off)
 python tests/manual/test_flagos_dist_live.py --world-size 2
 ```
 
@@ -364,7 +316,8 @@ python tests/manual/test_flagos_dist_live.py --world-size 2
 
 ### Memory Pool
 
-flagos tensors and boxed kernels' outputs share one pool. `hygon_memory.h` delegates caching to torch's own allocator through the device-generic registry (`c10::getDeviceAllocator(kCUDA)`) rather than the `c10::cuda::` namespace — the DCU wheel exports `c10::hip::HIPCachingAllocator` and has zero `c10::cuda` symbols, and `cuda_runtime.h` cannot share a translation unit with `hip/hip_runtime.h`. So `memory_allocated()` / `memory_reserved()` / `empty_cache()` report and act on real usage.
+Torch-FL manages its own caching allocator over DTK memory and event APIs.
+The allocator tracks per-device allocation, reservation and stream use.
 
 ### `.cuda()` Autograd and torch_fl Cannot Share a Process
 

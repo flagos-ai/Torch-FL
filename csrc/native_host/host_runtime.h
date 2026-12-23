@@ -128,16 +128,17 @@ inline HostIntList Slice(const HostIntList& values, std::optional<int64_t> start
     result.push_back(values.get(i));
   return result;
 }
-std::vector<std::string> dtype_names;
-std::vector<c10::IValue> module_globals;
-std::vector<int64_t> kernel_slots, pointwise_slots, foreign_slots;
+// The generated binding and host bodies share one set of slots per module.
+inline std::vector<std::string> dtype_names;
+inline std::vector<c10::IValue> module_globals;
+inline std::vector<int64_t> kernel_slots, pointwise_slots, foreign_slots;
 using LaunchApi = flagos::native_host::Launch;
-LaunchApi launch_api = nullptr;
+inline LaunchApi launch_api = nullptr;
 using PointwiseApi = flagos::native_host::Pointwise;
-PointwiseApi pointwise_api = nullptr;
-flagos::native_host::PointwiseAt pointwise_at_api = nullptr;
-flagos::native_host::PointwiseLaunch pointwise_launch_api = nullptr;
-flagos::native_host::Foreign foreign_api = nullptr;
+inline PointwiseApi pointwise_api = nullptr;
+inline flagos::native_host::PointwiseAt pointwise_at_api = nullptr;
+inline flagos::native_host::PointwiseLaunch pointwise_launch_api = nullptr;
+inline flagos::native_host::Foreign foreign_api = nullptr;
 inline c10::IValue ForeignPacked(int64_t slot, std::initializer_list<c10::IValue> args,
                                  std::initializer_list<flagos::native_host::Keyword> kwargs) {
   TORCH_CHECK(foreign_api, "foreign host ABI is not bound");
