@@ -105,6 +105,120 @@ def test_concat_strided_tensors(dtype):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "name,bounds",
+    [
+        ("clamp", {"min": -0.5, "max": 0.5}),
+        ("clamp_min", {"min": -0.5}),
+        ("clamp_max", {"max": 0.5}),
+    ],
+)
+def test_clamp_preserves_input_nans_on_a_strided_view(dtype, name, bounds):
+    storage = torch.tensor(
+        [float("nan"), -float("inf"), -2, -0.0, 0.0, 0.25, 2, float("inf")],
+        dtype=dtype,
+    )
+    host = storage.as_strided((4, 2), (1, 4))
+    device = storage.to("flagos:0").as_strided((4, 2), (1, 4))
+    operation = getattr(torch, name)
+
+    expected = operation(host, **bounds)
+    actual = operation(device, **bounds)
+    assert actual.device == device.device
+    actual = actual.cpu()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    zeros = expected == 0
+    assert torch.equal(actual[zeros].signbit(), expected[zeros].signbit())
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "name,bounds",
+    [
+        pytest.param("clamp", {"min": float("nan")}, id="generic-lower-only"),
+        pytest.param("clamp", {"max": -float("nan")}, id="generic-upper-only"),
+        pytest.param(
+            "clamp", {"min": -float("nan"), "max": 1.0}, id="generic-nan-lower"
+        ),
+        pytest.param(
+            "clamp", {"min": -1.0, "max": float("nan")}, id="generic-nan-upper"
+        ),
+        pytest.param(
+            "clamp", {"min": -float("nan"), "max": -float("nan")}, id="generic-both-nan"
+        ),
+        pytest.param("clamp_min", {"min": -float("nan")}, id="named-lower"),
+        pytest.param("clamp_max", {"max": -float("nan")}, id="named-upper"),
+    ],
+)
+def test_clamp_nan_scalar_bounds_match_pytorch(name, bounds):
+    host = torch.tensor([-float("inf"), -2, -0.0, 0.0, float("nan"), 2, float("inf")])
+    device = host.to("flagos:0")
+    operation = getattr(torch, name)
+    expected = operation(host, **bounds)
+    actual = operation(device, **bounds)
+
+    assert actual.device == device.device
+    actual = actual.cpu()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    zeros = expected == 0
+    assert torch.equal(actual[zeros].signbit(), expected[zeros].signbit())
+    nans = expected.isnan()
+    assert torch.equal(actual[nans].signbit(), expected[nans].signbit())
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("mode", ["both", "lower", "upper"])
+def test_clamp_propagates_nans_from_broadcast_tensor_bounds(dtype, mode):
+    host = torch.tensor([[float("nan"), -2, 4], [2, 7, -1]], dtype=dtype)
+    bounds = {}
+    if mode in ("both", "lower"):
+        bounds["min"] = torch.tensor([[0], [float("nan")]], dtype=dtype)
+    if mode in ("both", "upper"):
+        bounds["max"] = torch.tensor([[1, float("nan"), 2]], dtype=dtype)
+    device = host.to("flagos:0")
+    expected = torch.clamp(host, **bounds)
+    actual = torch.clamp(
+        device, **{name: x.to(device.device) for name, x in bounds.items()}
+    )
+    assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("mode", ["scalar", "tensor", "min", "max"])
+def test_clamp_inplace_preserves_nans_and_unselected_storage(mode):
+    host = torch.tensor(
+        [99, float("nan"), 99, -2, 99, 4, 99, 2, 99, 7, 99, -1],
+        dtype=torch.float32,
+    )
+    device = host.to("flagos:0")
+    reference = host.as_strided((2, 3), (6, 2), 1)
+    target = device.as_strided((2, 3), (6, 2), 1)
+    if mode == "tensor":
+        lower = torch.tensor([[0.0], [float("nan")]])
+        upper = torch.tensor([[1.0, float("nan"), 2.0]])
+        reference.clamp_(min=lower, max=upper)
+        returned = target.clamp_(
+            min=lower.to(device.device), max=upper.to(device.device)
+        )
+    elif mode == "scalar":
+        reference.clamp_(min=-0.5, max=0.5)
+        returned = target.clamp_(min=-0.5, max=0.5)
+    elif mode == "min":
+        reference.clamp_min_(-0.5)
+        returned = target.clamp_min_(-0.5)
+    else:
+        reference.clamp_max_(0.5)
+        returned = target.clamp_max_(0.5)
+    assert returned is target
+    assert target.device == device.device
+    assert target.stride() == reference.stride()
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.anyplatform
 def test_silu_and_sum_match_shared_cpu_input():
     host = torch.arange(-512, 512, dtype=torch.float32, device="cpu") / 128
     device = torch.device("flagos:0")
@@ -127,6 +241,37 @@ def test_nonzero_resolves_grid_for_expanded_mask():
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("invert", [False, True], ids=["contains", "excludes"])
+@pytest.mark.parametrize(
+    "count,key_count,step,dtype,assume_unique",
+    [
+        (9000, 1000, 9, torch.int64, False),
+        (1024, 257, 3, torch.float32, True),
+        (9000, 257, 3, torch.int64, True),
+    ],
+    ids=["reported-shape", "small-comparison-tile", "vendor-tile-width"],
+)
+def test_isin_keeps_matches_from_earlier_tiles(
+    count, key_count, step, dtype, assume_unique, invert
+):
+    elements = torch.arange(count, dtype=dtype)
+    device = elements.to("flagos:0")
+    keys = slice(None, key_count * step, step)
+    expected = torch.isin(
+        elements, elements[keys], assume_unique=assume_unique, invert=invert
+    )
+    actual = torch.isin(
+        device,
+        device.as_strided((key_count,), (step,)),
+        assume_unique=assume_unique,
+        invert=invert,
+    )
+    assert actual.device == device.device
+    assert actual.dtype == torch.bool
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize(
     "dtype", [torch.float32, torch.bfloat16, torch.int32, torch.int64]
 )
@@ -137,6 +282,24 @@ def test_zero_pad_strided_tensor(dtype):
     expected = F.pad(host[:, ::2], pad, value=0.0)
     actual = F.pad(device[:, ::2], pad, value=0.0)
     assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "shape,pad,value",
+    [
+        pytest.param((2, 3, 4), (1, 1, 2, 2), -1.0, id="negative-fill"),
+        pytest.param((3, 5, 7), (1, 2, 0, 1), 0.5, id="positive-fill"),
+    ],
+)
+def test_constant_pad_nd_non_power_of_two_rows(shape, pad, value):
+    host = torch.arange(torch.Size(shape).numel(), dtype=torch.float32).reshape(shape)
+    device = host.to("flagos:0")
+    expected = F.pad(host, pad, value=value)
+    actual = F.pad(device, pad, value=value)
+    assert actual.device == device.device
+    assert actual.dtype == expected.dtype
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
@@ -165,6 +328,34 @@ def test_double_sum_strided_and_accumulation(count):
     result = device[::2].sum()
     assert result.device == device.device
     torch.testing.assert_close(result.cpu(), host[::2].sum(), atol=0, rtol=0)
+
+
+@pytest.mark.anyplatform
+def test_empty_sliced_square_sum_dtype_and_backward():
+    host = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    expected_input = host.clone().requires_grad_()
+    expected = expected_input.narrow(1, 2, 0).square().sum()
+    expected.backward()
+    actual_input = host.to("flagos:0").requires_grad_()
+    actual = actual_input.narrow(1, 2, 0).square().sum()
+    assert actual.device == actual_input.device
+    assert actual.dtype == expected.dtype and actual.shape == ()
+    actual.backward()
+    torch.testing.assert_close(actual.detach().cpu(), expected.detach(), rtol=0, atol=0)
+    torch.testing.assert_close(
+        actual_input.grad.cpu(), expected_input.grad, rtol=0, atol=0
+    )
+    assert actual_input.grad.device == actual_input.device
+
+    integers = torch.tensor([], dtype=torch.int32, device=actual_input.device)
+    default_sum = integers.sum()
+    assert default_sum.device == integers.device
+    assert default_sum.dtype == torch.int64 and default_sum.shape == ()
+    assert default_sum.item() == 0
+    explicit_sum = integers.sum(dtype=torch.float32)
+    assert explicit_sum.device == integers.device
+    assert explicit_sum.dtype == torch.float32 and explicit_sum.shape == ()
+    assert explicit_sum.item() == 0
 
 
 @pytest.mark.anyplatform
@@ -381,12 +572,31 @@ def test_complex_views_reject_invalid_inputs():
 
 
 @pytest.mark.anyplatform
+def test_isinf_classifies_special_values():
+    largest = torch.finfo(torch.float32).max
+    host = torch.tensor(
+        [float("inf"), -float("inf"), float("nan"), largest, -largest, 0.0, -0.0, 1.0],
+        dtype=torch.float32,
+    ).reshape(2, 4)
+    source = host.to("flagos:0").T
+    actual = torch.isinf(source)
+    assert actual.device == source.device
+    assert actual.dtype == torch.bool
+    torch.testing.assert_close(actual.cpu(), torch.isinf(host.T), rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_relu_and_pointwise_out_on_strided_storage():
-    host = torch.tensor([[-1.0, 0.0], [float("nan"), 2.0]])
+    host = torch.tensor([[-1.0, -0.0], [float("nan"), 2.0]])
     x = host.to("flagos:0")
     actual = F.relu(x)
     assert actual.device == x.device
-    torch.testing.assert_close(actual.cpu(), F.relu(host), equal_nan=True)
+    actual_cpu = actual.cpu()
+    expected = F.relu(host)
+    torch.testing.assert_close(actual_cpu, expected, equal_nan=True)
+    assert (
+        torch.signbit(actual_cpu[0, 1]).item() == torch.signbit(expected[0, 1]).item()
+    )
 
     integers = torch.tensor([1, 2], dtype=torch.int32).to(x.device)
     with pytest.raises(RuntimeError):
@@ -567,3 +777,30 @@ def test_addmm_vector_with_partial_reduction_tile(transpose):
     actual = torch.addmm(*args)
     assert actual.device == args[0].device
     torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
+def test_mse_loss_backward_matches_cpu(reduction):
+    # All values are exact in float32 so the comparison can be exact.
+    host_input = torch.tensor([[0.5, -1.0], [1.5, 2.0]], dtype=torch.float32)
+    host_target = torch.tensor([[0.0, -0.5], [1.0, 2.5]], dtype=torch.float32)
+    if reduction == "none":
+        host_grad = torch.tensor([[2.5, -0.5], [0.25, 1.5]], dtype=torch.float32)
+    else:
+        host_grad = torch.tensor(2.5, dtype=torch.float32)
+    reduction_value = {"none": 0, "mean": 1, "sum": 2}[reduction]
+    device = torch.device("flagos:0")
+    actual = torch.ops.aten.mse_loss_backward(
+        host_grad.to(device),
+        host_input.to(device),
+        host_target.to(device),
+        reduction_value,
+    )
+    expected = torch.ops.aten.mse_loss_backward(
+        host_grad, host_input, host_target, reduction_value
+    )
+    assert actual.device == device
+    assert actual.dtype == torch.float32
+    assert actual.shape == host_input.shape
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)

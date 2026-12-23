@@ -196,6 +196,16 @@ static bool TsingMicroGemsCast(at::ScalarType source, at::ScalarType target) {
 #endif
 #endif
 
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+static void RetainHygonGraphCopyStorage(const at::Tensor& src, const at::Tensor& dst) {
+  if (!c10::flagos::cuda_graph_capture_active()) return;
+  const auto device = src.device().index();
+  auto stream = ::GetCurrentStreamForDevice(device);
+  c10::flagos::GetCachingAllocator()->retain_copy_during_capture(
+      device, stream, src.storage(), dst.storage());
+}
+#endif
+
 bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
 #if defined(FLAGOS_GEMS_DEVICE_COPY)
   static thread_local bool active = false;
@@ -253,6 +263,10 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
   }
 #endif
   at::assert_no_internal_overlap(dst);
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  // The generated copy host submits directly, before the runtime copy path.
+  RetainHygonGraphCopyStorage(src, dst);
+#endif
 #if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
   if (auto kernel = HygonFp64CopyFor(src_type, dst_type)) {
     kernel(src, dst);
@@ -269,6 +283,11 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
   if (storage_type != src_type) {
     source = src.view(storage_type);
     destination = dst.view(storage_type);
+  }
+  // The published copy can lower Bool stores as i8 conversions. Compute
+  // the Boolean value first to preserve nonzero values and canonical bytes.
+  if (dst_type == at::kBool && src_type != at::kBool) {
+    source = source.ne(0);
   }
   if (source.is_alias_of(destination)) {
     // The published FlagGems copy declines shared storage even for disjoint
@@ -809,6 +828,9 @@ void CopySameDevice(const at::Tensor& src, const at::Tensor& dst) {
   // Put the copy between its producer and consumer on the tensor's stream.
   const c10::DeviceGuard guard(src.device());
   const auto stream = GetCurrentStreamForDevice(src.device().index());
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  RetainHygonGraphCopyStorage(src, dst);
+#endif
   TORCH_CHECK(
       MemcpyAsync(dst.data_ptr(), src.data_ptr(), nbytes,
                   MemcpyDeviceToDevice, stream) == Success,
@@ -1294,7 +1316,14 @@ at::Tensor _to_copy(
 #endif
   } else if (src_is_flagos && dst_is_flagos) {
     int device_index = device.index() >= 0 ? device.index() : 0;
-    at::Tensor self_contig = self.contiguous();
+    // Dense views cover a single storage interval. Cast in physical order
+    // when the caller requests Preserve, then restore the original shape.
+    const bool preserve_strides = device == self.device() &&
+        memory_format == c10::MemoryFormat::Preserve && !self.is_contiguous() &&
+        self.is_non_overlapping_and_dense() && !self.is_conj() && !self.is_neg() &&
+        !self.has_names();
+    at::Tensor self_contig = preserve_strides
+        ? self.as_strided({self.numel()}, {1}) : self.contiguous();
     if (dtype != self.scalar_type()) {
 #if defined(USE_ASCEND) || defined(USE_TSINGMICRO) || defined(USE_GCU) || \
     defined(USE_MUSA) || defined(USE_BPU) || defined(USE_KUNLUNXIN) || \
@@ -1426,6 +1455,9 @@ at::Tensor _to_copy(
         CrossDeviceMemcpy(
             result.data_ptr(), self_contig.data_ptr(), nbytes, self_contig, result);
       }
+    }
+    if (preserve_strides) {
+      result = result.as_strided(self.sizes(), self.strides());
     }
   } else if (src_is_flagos && dst_is_cpu) {
     result = empty_for_copy(

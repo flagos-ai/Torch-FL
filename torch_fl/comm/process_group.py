@@ -542,6 +542,43 @@ class _FlagCXCollectives(_HostStagedGloo):
         self.device_ops.run("ReduceScatter", source, output, opts)
         return _completed_work([output])
 
+    def _coalesced_tensors(
+        self, method, host_method, output_tensors, input_tensors, opts
+    ):
+        if len(output_tensors) != len(input_tensors):
+            raise RuntimeError(
+                "coalesced collective requires matching output and input tensor counts"
+            )
+        if not any(
+            tensor.device.type in _HOST_STAGED_TYPES for tensor in input_tensors
+        ):
+            return self.__getattr__(host_method)(output_tensors, input_tensors, opts)
+        works = [
+            method(output, source, opts)
+            for output, source in zip(output_tensors, input_tensors, strict=True)
+        ]
+        for work in works:
+            work.wait()
+        return _completed_work(output_tensors)
+
+    def allgather_into_tensor_coalesced(self, output_tensors, input_tensors, opts):
+        return self._coalesced_tensors(
+            self._allgather_base,
+            "allgather_into_tensor_coalesced",
+            output_tensors,
+            input_tensors,
+            opts,
+        )
+
+    def reduce_scatter_tensor_coalesced(self, output_tensors, input_tensors, opts):
+        return self._coalesced_tensors(
+            self._reduce_scatter_base,
+            "reduce_scatter_tensor_coalesced",
+            output_tensors,
+            input_tensors,
+            opts,
+        )
+
 
 def _warn_staged_gloo() -> None:
     """Report that collectives are being staged through host memory.

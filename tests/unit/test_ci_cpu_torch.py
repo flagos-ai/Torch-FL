@@ -309,7 +309,7 @@ def test_setup_failure_preserves_status_and_hides_command(tmp_path, actions):
     )
 
 
-@pytest.mark.parametrize("vendor", ["ascend", "hygon", "nvidia", "thead"])
+@pytest.mark.parametrize("vendor", ["ascend", "hygon", "metax", "nvidia", "thead"])
 def test_native_host_masks_image_compilers(vendor):
     import yaml
 
@@ -347,21 +347,27 @@ def test_ppu_rejects_image_flagtree(monkeypatch, shadow):
         exec(check, {})
 
 
-def test_later_bash_steps_keep_cpu_interpreter_and_target(tmp_path):
+@pytest.mark.parametrize(
+    ("platform", "target"), [("iluvatar", "/test-target"), ("cuda", "/image")]
+)
+def test_later_bash_steps_keep_cpu_interpreter_and_target(tmp_path, platform, target):
+    hook = tmp_path / "image.sh"
+    hook.write_text("export PYTHONPATH=/image\n")
     python = tmp_path / "cpu env/bin/python"
     python.parent.mkdir(parents=True)
     python.symlink_to(sys.executable)
     env = dict(
         os.environ,
         BASH_ENV=str(ROOT / ".github/scripts/lib/ci_python_env.sh"),
-        TORCH_FL_PREVIOUS_BASH_ENV="",
+        FLAGOS_ACCELERATOR=platform,
+        TORCH_FL_PREVIOUS_BASH_ENV=str(hook),
         TORCH_FL_CPU_PYTHON=str(python),
         PYTHONPATH="/test-target",
         PATH="/flagos/bin:/usr/bin:/bin",
     )
     probe = ["bash", "-ec", 'command -v python; echo "$PYTHONPATH"']
     result = subprocess.run(probe, env=env, capture_output=True, text=True, check=True)
-    assert result.stdout.splitlines() == [str(python), "/test-target"]
+    assert result.stdout.splitlines() == [str(python), target]
     python.unlink()
     missing = subprocess.run(probe, env=env, capture_output=True, text=True)
     assert missing.returncode != 0

@@ -2077,6 +2077,9 @@ NATIVE_TRITON_GAPS = {
     },
     "mthreads": {
         "_conj",
+        # FlagGems 5.5 RC1 captures our PrivateUse1 wrapper, so call_boxed
+        # re-enters the same dispatcher. There is no mudnn eigvals kernel.
+        "_linalg_eigvals",
         "add.Tensor",
         "add_.Tensor",
         # addmm/baddbmm: FlagGems' MThreads matmul kernels lose fp64, and they
@@ -2207,6 +2210,10 @@ NATIVE_TRITON_GAPS = {
     # Both are FlagGems-claimed, so `none` sends them to cpu_fallback, which is
     # the reference for each.
     "iluvatar": {
+        # FlagGems 5.5 re-enters eigvals and returns invalid pivots or
+        # misses singularity checks on the shared indefinite LDL cases.
+        "_linalg_eigvals",
+        "linalg_ldl_factor_ex",
         # device-guard mismatch (cuda vs flagos)
         "i0",
         "i0.out",
@@ -3585,6 +3592,7 @@ def cuda_abi_cpp_ops(conf_dir: Path, filename: str, fg_cpp: set) -> set:
 # Paired HCU measurements with the pinned published cohort. These default
 # routes are independent of the temporary day-0 configuration.
 HYGON_HOST_FLAGGEMS_MEASURED = {
+    "native_layer_norm_backward",
     "add.Tensor",
     "sub.Tensor",
     "mul.Tensor",
@@ -3769,6 +3777,9 @@ def route(
     """
     if op not in registered:
         return "none"
+    # The Hygon adapter flattens leading dimensions before launching the provider.
+    if vendor == "hygon" and op == "native_layer_norm_backward" and op in fg_py:
+        return "flaggems"
     # The ordinary MetaX adapter launches the published BCE kernels directly.
     if vendor == "metax" and op == "binary_cross_entropy" and op in fg_py:
         return "flaggems"

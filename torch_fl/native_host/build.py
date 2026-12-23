@@ -489,6 +489,21 @@ class HostSource(ast.NodeTransformer):
     def __init__(self, modules=()):
         self.modules = modules
 
+    def visit_IfExp(self, node):
+        self.generic_visit(node)
+        # Inline tuner choices also appear inside generator expressions.
+        # Materialize Python tuples so Cython cannot infer incompatible C tuples.
+        if (
+            isinstance(node.body, ast.Tuple)
+            and isinstance(node.orelse, ast.Tuple)
+            and len(node.body.elts) != len(node.orelse.elts)
+        ):
+            for branch in ("body", "orelse"):
+                items = ast.List(getattr(node, branch).elts, ast.Load())
+                call = ast.Call(ast.Name("tuple", ast.Load()), [items], [])
+                setattr(node, branch, call)
+        return node
+
     def visit_Assign(self, node):
         value = node.value
         # Published tuners choose different tuple arities or a scalar.

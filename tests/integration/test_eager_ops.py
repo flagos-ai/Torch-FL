@@ -187,11 +187,89 @@ def test_pow_preserves_values_and_allocates_output(require_ops, exponent):
     assert_exact(output, cpu.pow(exponent))
 
 
+@pytest.mark.parametrize(
+    ("dtype", "aten_dtype", "levels"),
+    [(torch.float16, "Half", 2048), (BF16, "BFloat16", 256)],
+)
+def test_flaggems_uniform_factories_use_the_dtype_grid(
+    routes, dtype, aten_dtype, levels
+):
+    active = routes(aten_dtype)
+    if any(active.get(op) != "flaggems" for op in ("rand", "rand_like")):
+        pytest.skip(f"No FlagGems {dtype} route for both uniform factories")
+
+    source = torch.empty((256, 256), device=DEVICE, dtype=dtype).t()
+    for result in (
+        torch.rand(source.shape, device=DEVICE, dtype=dtype),
+        torch.rand_like(source),
+    ):
+        grid = result.cpu().float().flatten() * levels
+        assert result.device == DEVICE
+        assert result.dtype == dtype
+        assert ((0 <= grid) & (grid < levels)).all()
+        torch.testing.assert_close(grid, grid.round(), rtol=0, atol=0)
+        assert torch.unique(grid).numel() == levels
+
+
 def test_bf16_silu_rounding(require_ops, round_bf16_intermediates):
     require_ops("BFloat16", "silu")
     cpu = torch.tensor([-5.9375, -0.25, 0.0, 0.25, 5.9375], dtype=BF16)
     expected = cpu * cpu.sigmoid() if round_bf16_intermediates else F.silu(cpu)
     assert_exact(F.silu(cpu.to(DEVICE)), expected)
+
+
+@pytest.mark.parametrize(
+    "dtype,shape,normalized_shape,affine",
+    [
+        pytest.param(torch.float16, (2, 2048), (2048,), "weight", id="half-weight"),
+        pytest.param(BF16, (2, 3, 16), (3, 16), "both", id="bf16-rank-three"),
+        pytest.param(torch.float16, (2, 3, 16), (16,), "bias", id="half-bias"),
+        pytest.param(torch.float16, (0, 16), (16,), "weight", id="empty-rows"),
+        pytest.param(torch.float16, (2, 0), (0,), "weight", id="empty-normalized-axis"),
+    ],
+)
+def test_mixed_layer_norm_retains_float32_saved_statistics(
+    require_ops, dtype, shape, normalized_shape, affine
+):
+    if torch_fl._platform.build_info().vendor not in {"hygon", "nvidia"}:
+        pytest.skip("Mixed LayerNorm coverage for the Hygon and NVIDIA FlagGems routes")
+    aten_dtype = "Half" if dtype == torch.float16 else "BFloat16"
+    require_ops(aten_dtype, "native_layer_norm")
+    require_ops("Float", "native_layer_norm")
+    if routed_backend_or_none("native_layer_norm", dtype=aten_dtype) != "flagos_python":
+        pytest.skip("LayerNorm is not configured for FlagGems")
+
+    rng = torch.Generator().manual_seed(0)
+    source = torch.randn(shape, dtype=dtype, generator=rng)
+    weight = (
+        torch.randn(normalized_shape, dtype=FP32, generator=rng)
+        if affine in {"weight", "both"}
+        else None
+    )
+    bias = (
+        torch.randn(normalized_shape, dtype=FP32, generator=rng)
+        if affine in {"bias", "both"}
+        else None
+    )
+    expected = torch.native_layer_norm(source, normalized_shape, weight, bias, 1e-5)
+    actual = torch.native_layer_norm(
+        source.to(DEVICE),
+        normalized_shape,
+        weight.to(DEVICE) if weight is not None else None,
+        bias.to(DEVICE) if bias is not None else None,
+        1e-5,
+    )
+
+    assert actual[0].dtype == dtype
+    assert actual[1].dtype == actual[2].dtype == FP32
+    for result, reference in zip(actual, expected, strict=True):
+        assert result.device == DEVICE
+        if result.dtype == FP32:
+            torch.testing.assert_close(
+                result.cpu(), reference, rtol=2e-5, atol=3e-6, equal_nan=True
+            )
+        else:
+            torch.testing.assert_close(result.cpu(), reference)
 
 
 @pytest.mark.parametrize("repeated", [False, True])
@@ -726,3 +804,46 @@ def test_queued_ops_keep_view_storage_alive(require_ops, use_side_stream):
     stream.synchronize()
     for index, output in enumerate(results):
         assert_exact(output, -(cpu + index).reshape(8, 16))
+
+
+@pytest.mark.skipif(
+    torch_fl._platform.build_info().vendor != "hygon",
+    reason="Checks the Hygon FP64 infinity classification route",
+)
+@pytest.mark.parametrize(
+    "view",
+    [
+        pytest.param(lambda t: t[1], id="dense"),
+        pytest.param(lambda t: t[1].T, id="transposed"),
+        pytest.param(lambda t: t[..., 1], id="offset-strided"),
+        pytest.param(lambda t: t[1, 1:2].expand(3, -1), id="expanded"),
+        pytest.param(lambda t: t[1, 1, 0], id="scalar"),
+        pytest.param(lambda t: t[1, :0], id="empty"),
+        pytest.param(lambda t: torch._neg_view(t[1]), id="lazy-negative"),
+    ],
+)
+def test_hygon_isinf_preserves_fp64_classification(view):
+    largest = torch.finfo(torch.float64).max
+    special = torch.tensor(
+        [
+            float("inf"),
+            -float("inf"),
+            float("nan"),
+            -0.0,
+            1e100,
+            -1e100,
+            largest,
+            -largest,
+        ],
+        dtype=torch.float64,
+    )
+    # The low mantissa bits distinguish these NaNs from infinity.
+    payloads = torch.tensor(
+        [0x7FF0000000000001, -0x000FFFFFFFFFFFFF], dtype=torch.int64
+    ).view(torch.float64)
+    values = torch.cat((special, payloads, torch.zeros(2, dtype=torch.float64)))
+    host = values.reshape(1, 3, 4).repeat(2, 1, 1)
+    expected = torch.isinf(view(host))
+    actual = torch.isinf(view(host.to(DEVICE)))
+    assert actual.stride() == expected.stride()
+    assert_exact(actual, expected)
