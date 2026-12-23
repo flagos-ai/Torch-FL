@@ -168,16 +168,18 @@ scaler.step(optimizer)
 scaler.update()
 ```
 
-Run the complete autocast and GradScaler contract on MetaX hardware:
+Run the ordinary wheel's AMP contract on the C550 with CPU fallback disabled.
 
 ```bash
-pytest tests/integration/test_amp_contract.py -m amp -v --tb=short
+FLAGOS_DISABLE_CPU_FALLBACK=1 python -m pytest tests/integration/test_amp_contract.py -m amp -v --tb=short
 ```
 
-The measured C550/MACA 3.8.0 coverage includes FP16 and BF16 lower-precision,
-FP32, optional-dtype, and promote autocast policies; nested state; non-finite
-unscale; finite scale growth; overflow backoff; and a forward/backward optimizer
-step. These measurements were taken on the former boxing wheel.
+The MACA 3.8.1.3 run covers FP16 and BF16 autocast, convolution, the FP32
+and promotion policies, GradScaler growth and overflow, and an optimizer
+step. The ordinary wheel uses the FlagGems device copy kernel for BF16
+casts and the published 2D convolution kernel for low-precision inputs.
+The BCE adapter launches the FlagGems reduction and elementwise kernels
+on PrivateUse1 tensors.
 
 ### Low-Precision Matrix Operations
 

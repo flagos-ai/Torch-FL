@@ -834,7 +834,8 @@ def test_conf_route_counts_are_stable():
         # matrix claim needs the key registered, and a default conf may not route
         # boxing. The day-0 variant keeps `boxing`. Measured on a C550; see
         # METAX_FLAGGEMS_MEASURED in gen_vendor_confs.py.
-        "metax": {"flaggems": 589, "none": 1442, "flaggems_cpp": 14},
+        # The ordinary MetaX BCE adapter adds one FlagGems route.
+        "metax": {"flaggems": 590, "none": 1441, "flaggems_cpp": 14},
         # muDNN supplies the eager class-index loss and in-place scalar mul.
         "mthreads": {"none": 1523, "flaggems": 464, "mthreads": 58},
         "thead": {"none": 1454, "flaggems": 591},

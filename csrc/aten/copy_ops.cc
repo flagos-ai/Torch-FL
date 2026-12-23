@@ -213,8 +213,8 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
        (src_type == at::kDouble && dst_type == at::kFloat));
   if (!src.sizes().equals(dst.sizes())) return false;
   if (!scale_cast &&
-      ((src_type != at::kFloat && src_type != at::kHalf) ||
-       (dst_type != at::kFloat && dst_type != at::kHalf))) return false;
+      ((src_type != at::kFloat && src_type != at::kHalf && src_type != at::kBFloat16) ||
+       (dst_type != at::kFloat && dst_type != at::kHalf && dst_type != at::kBFloat16))) return false;
 #endif
   if (src.is_complex() || dst.is_complex()) {
 #if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)

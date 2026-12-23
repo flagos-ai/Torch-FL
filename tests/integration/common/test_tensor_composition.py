@@ -524,3 +524,30 @@ def test_count_nonzero_dim_zero():
     actual = torch.count_nonzero(device, dim=0)
     assert actual.device == device.device
     torch.testing.assert_close(actual.cpu(), torch.count_nonzero(host, dim=0))
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_amp_convolution_and_bce_device_values(dtype):
+    x = torch.arange(384, dtype=torch.float32).reshape(2, 3, 8, 8) / 512
+    w = torch.arange(108, dtype=torch.float32).reshape(4, 3, 3, 3) / 128
+    device = torch.device("flagos:0")
+    with torch.autocast("flagos", dtype=dtype):
+        actual = F.conv2d(x.to(device), w.to(device))
+    assert actual.device == device
+    assert actual.dtype == dtype
+    expected = F.conv2d(x.to(dtype).float(), w.to(dtype).float())
+    torch.testing.assert_close(actual.cpu().float(), expected, rtol=0.01, atol=0.01)
+
+    probabilities = torch.tensor([0.125, 0.25, 0.5, 0.75], dtype=dtype)
+    targets = torch.tensor([0, 1, 0, 1], dtype=dtype)
+    for reduction in ("none", "mean", "sum"):
+        loss = F.binary_cross_entropy(
+            probabilities.to(device), targets.to(device), reduction=reduction
+        )
+        ref = F.binary_cross_entropy(
+            probabilities.float(), targets.float(), reduction=reduction
+        )
+        assert loss.device == device
+        assert loss.dtype == dtype
+        torch.testing.assert_close(loss.cpu().float(), ref, rtol=0.01, atol=0.001)
