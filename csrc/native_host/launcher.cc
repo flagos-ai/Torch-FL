@@ -1555,7 +1555,12 @@ class PointwiseSpec {
   }
   py::object Prepare(py::tuple args, py::dict kwargs, int device, py::object owner = py::none()) {
     if (args.size() != inputs_.size()) return py::none();
-    if (IsCapturing(Stream(device))) return py::none();
+    // A warmed Hygon pointwise call can allocate outputs in the active graph pool.
+    const auto stream = Stream(device);
+    const bool capturing = IsCapturing(stream);
+    if (capturing && (owner.is_none() || std::string_view(Backend().vendor) != "hygon" ||
+                      !HasActiveGraphPool(device, stream)))
+      return py::none();
     std::vector<py::object> outputs(keys_.size(), py::none());
     std::vector<py::object> tensors;
     for (size_t i = 0; i < keys_.size(); ++i) {
@@ -1650,6 +1655,7 @@ class PointwiseSpec {
         if (found != dtypes_.end())
           dtype = found->second;
         else {
+          TORCH_CHECK(!capturing, "Warm the Native Host pointwise dtype before HIPGraph capture");
           py::dict options;
           options["type_promotion"] = rule[rule.size() - 1];
           auto result = py::cast<py::tuple>(promotion_(*promote, **options));
