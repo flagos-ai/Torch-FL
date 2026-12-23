@@ -54,6 +54,24 @@ def test_current_stream_exposes_the_protocol():
 
 
 @pytest.mark.anyplatform
+def test_set_stream_selects_current_stream():
+    flagos = torch.flagos
+    previous = flagos.current_stream(DEVICE)
+    side = flagos.Stream(device=0)
+    with flagos.stream(side):
+        expected = flagos.current_stream(DEVICE).stream_id
+
+    try:
+        flagos.set_stream(side)
+        assert flagos.current_stream(DEVICE).stream_id == expected
+        flagos.set_stream(None)
+        assert flagos.current_stream(DEVICE).stream_id == expected
+    finally:
+        flagos.set_stream(previous)
+    assert flagos.current_stream(DEVICE).stream_id == previous.stream_id
+
+
+@pytest.mark.anyplatform
 def test_matmul_on_non_default_stream_matches_default():
     a, b = _operands()
     reference = torch.mm(a, b)
