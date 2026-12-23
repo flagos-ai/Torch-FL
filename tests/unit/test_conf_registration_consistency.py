@@ -538,14 +538,17 @@ def test_cmake_selects_registration_fragments(tmp_path, platform, overrides, exp
     ]
     assert paths == expected_paths
     assert ("#define FLAGOS_REGISTER_TILEOPS" in generated) == ("tileops" in expected)
-    for view, kernel in {"view_as_real": "view_as_real", **METADATA_VIEWS}.items():
-        selected_claims = sum(
-            view in _registered_ops(ATEN_DIR / path) for path in paths
-        )
+    for op, kernel in {
+        "view_as_real": "view_as_real",
+        **METADATA_VIEWS,
+        "_thnn_fused_lstm_cell": "LstmCellForward",
+        "_thnn_fused_lstm_cell_backward_impl": "LstmCellBackward",
+    }.items():
+        selected_claims = sum(op in _registered_ops(ATEN_DIR / path) for path in paths)
         shared_claims = generated.count(
-            f'm.impl("{view}", at::native::flagos::{kernel});'
+            f'm.impl("{op}", at::native::flagos::{kernel});'
         )
-        assert selected_claims + shared_claims == 1, view
+        assert selected_claims + shared_claims == 1, op
 
 
 # ---------------------------------------------------------------------------

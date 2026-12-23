@@ -1414,6 +1414,11 @@ def _flaggems_kwarg_cpp(kwargs):
     return "{" + ", ".join(parts) + "}"
 
 
+_LSTM_CELL_COMPOSITIONS = {
+    "_thnn_fused_lstm_cell": "LstmCellForward",
+    "_thnn_fused_lstm_cell_backward_impl": "LstmCellBackward",
+}
+
 FLAGGEMS_CLAMP_NAN_ADAPTER = """// BEGIN GENERATED FLAGGEMS CLAMP NAN ADAPTER
 bool ClampScalarIsNaN(const std::optional<at::Scalar>& bound) {
   return bound && bound->isFloatingPoint() && std::isnan(bound->toDouble());
@@ -1515,6 +1520,14 @@ def gen_flaggems_python_kernel(
       tuple_return    -> GenericTuple(...); unbox each; return make_tuple(...)
       out_variant     -> Generic/GenericTuple over NON-out args; out_i.copy_(res_i)
     """
+    lstm_composition = _LSTM_CELL_COMPOSITIONS.get(op)
+    if lstm_composition is not None:
+        kernel = function_name or python_kernel_name(fn_type)
+        return (
+            f"{ret_type} {kernel}({args_decl(args)}) {{\n"
+            f"  return {lstm_composition}({call_args(args)});\n}}"
+        )
+
     if op in FLAGGEMS_REDUCTION_ADAPTERS:
         gems_func = (
             "torch_fl.compat.flaggems.reductions." + FLAGGEMS_REDUCTION_ADAPTERS[op]
@@ -3576,6 +3589,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("cosh.out", "out_variant_gemskwout", {"out"}),
         ("convolution_overrideable", "functional_pure", set()),
         ("mean.dim", "functional_pure", {"dtype"}),
+        *((op, "tuple_return", set()) for op in _LSTM_CELL_COMPOSITIONS),
         ("linalg_vector_norm", "functional_pure", {"dtype"}),
         ("mm.out", "out_variant_gemskwout", {"out"}),
         ("scatter_add", "functional_pure", set()),
@@ -3700,6 +3714,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "where.self": "where_self",
                 "argmax": "argmax",
                 **FLAGGEMS_REDUCTION_ADAPTERS,
+                **{op: op for op in _LSTM_CELL_COMPOSITIONS},
             }[op]
         )
         kernel = gen_flaggems_python_kernel(
