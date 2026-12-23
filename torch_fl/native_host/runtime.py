@@ -169,25 +169,29 @@ class KernelEntry:
         return values, options
 
     def autotuner_config(self, wrapper, args, options):
-        from flag_gems.flagtune import cost_model
         from flag_gems.runtime import TuningMode
         from flag_gems.utils.libentry import LibTuner, LibTunerRunMode
+        from triton.runtime import Autotuner
 
         fixed = self.eager_config
         lib_tuner = isinstance(wrapper, LibTuner)
+        nvidia_autotuner = (
+            type(wrapper) is Autotuner
+            and _launcher.backend_contract()["vendor"] == "nvidia"
+        )
         if (lib_tuner and not self.permit_single_config) or (
-            not lib_tuner and fixed is None
+            not lib_tuner and fixed is None and not nvidia_autotuner
         ):
             return None
         if lib_tuner and self.entry._has_flagtune_tuner:
-            self.entry._apply_flagtune()
+            self.entry._apply_flagtune(_C._get_device(), args, options)
         if (
             LibTunerRunMode(getattr(wrapper, "_run_mode", LibTunerRunMode.NORMAL))
             is not LibTunerRunMode.NORMAL
             or getattr(wrapper, "shared_config_pre_hook", None) is not None
         ):
             return None
-        if fixed is not None and (
+        if (fixed is not None or nvidia_autotuner) and (
             getattr(wrapper, "user_defined_pre_hook", False)
             or getattr(wrapper, "user_defined_post_hook", False)
             or getattr(wrapper, "reset_to_zero", ())
@@ -199,6 +203,8 @@ class KernelEntry:
         configs = wrapper.configs
         cost_model_mode = lib_tuner and wrapper._flagtune_mode is TuningMode.COST_MODEL
         if cost_model_mode:
+            from flag_gems.flagtune.inference import cost_model
+
             # Use the published tuner's legal runtime candidate domain.
             if getattr(wrapper, "early_config_prune", None) is not None:
                 return None
@@ -217,6 +223,21 @@ class KernelEntry:
                 ),
                 None,
             )
+        if nvidia_autotuner and len(configs) > 1:
+            # Use the same shape and dtype key as Autotuner.run. A miss still
+            # belongs to Triton so it can benchmark and select a configuration.
+            named = {**dict(zip(wrapper.arg_names, args)), **options}
+            named = {
+                name: value
+                for name, value in named.items()
+                if name in wrapper.arg_names
+            }
+            key = tuple(named[name] for name in wrapper.keys if name in named)
+            key += tuple(
+                str(value.dtype) for value in named.values() if hasattr(value, "dtype")
+            )
+            config = wrapper.cache.get(key)
+            return config if config is not None and config.pre_hook is None else None
         if cost_model_mode:
             # The cost model skips prediction for a singleton. Preserve
             # existing tuning when it could select another configuration.

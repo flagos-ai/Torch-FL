@@ -30,7 +30,9 @@ class _StreamHandle:
         return torch.device("flagos", self.device_index)
 
     def synchronize(self):
-        pass
+        from . import synchronize
+
+        synchronize(self.device_index)
 
     def query(self):
         return True
@@ -320,7 +322,7 @@ def cuda_event_stream(stream):
 
 
 def get_raw_stream(device=None) -> int:
-    """Return the current device-library stream for a compiled launch."""
+    """Return the borrowed current device-library stream handle for a compiled launch."""
     from . import _device_index
 
     index = _device_index(device)

@@ -79,6 +79,9 @@ def shared_lerp_source(path, *, filename=None):
         "import triton\n"
         "import triton.language as tl\n"
         "from flag_gems.utils.pointwise_dynamic import pointwise_dynamic\n"
+        # The published XPU decorators refer to this launch configuration.
+        # None lets the shared generator select the active backend's defaults.
+        "config_scalar_ = None\n"
         "logger = logging.getLogger(__name__)\n"
     )
     names = {"lerp_scalar_kernel_head", "lerp_scalar_kernel_tail", "lerp_scalar_"}
