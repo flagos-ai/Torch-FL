@@ -2684,6 +2684,7 @@ METAX_FLAGGEMS_MEASURED = {
 # This is launch/layout evidence, not full-model precision or general vendor
 # coverage. Keep the ordinary conf's historical holds separate.
 NATIVE_HOST_FLAGGEMS_OPS = {
+    "iluvatar": frozenset({"index_select"}),
     "thead": frozenset(
         {
             "bmm.out",
