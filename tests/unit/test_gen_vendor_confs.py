@@ -171,6 +171,11 @@ def test_vendor_registered_ops_includes_the_flaggems_inc():
     assert native < registered
 
 
+def test_musa_eigvals_does_not_recursively_dispatch_to_flaggems():
+    assert "_linalg_eigvals" not in g.vendor_registered_ops("mthreads")
+    assert g.build_all(CONF_DIR)["mthreads"][1]["_linalg_eigvals"] == "none"
+
+
 def test_musa_complex_views_use_native_metadata_kernels():
     """Complex rotary views cannot fall through to CPU because they alias storage."""
     routes = g.build_all(CONF_DIR)["mthreads"][1]
@@ -262,7 +267,6 @@ def test_musa_registers_all_flaggems_ops_except_known_failures():
         op for op, key in routes.items() if policy.route_backends(key)[0] == "flaggems"
     }
 
-    # The cohort minus the gaps above is registered and routed to flaggems.
     short = sorted(expected_registered_from_flaggems - flaggems_routes)
     extra = sorted(flaggems_routes - expected_registered_from_flaggems)
     assert not short and not extra, (
@@ -271,6 +275,7 @@ def test_musa_registers_all_flaggems_ops_except_known_failures():
     )
     assert gaps == {
         "_conj",
+        "_linalg_eigvals",
         "add.Tensor",
         "add_.Tensor",
         "addmm",
@@ -306,7 +311,9 @@ def test_musa_registers_all_flaggems_ops_except_known_failures():
     # invariant, so that adding an op to either coverage set never needs an edit.
     mudnn_only = native - flaggems_py
     assert mudnn_only, "mudnn must still back the ops FlagGems does not cover"
-    unrouted = sorted(op for op in cohort - gaps if routes.get(op) == "none")
+    unrouted = sorted(
+        op for op in expected_registered_from_flaggems if routes.get(op) == "none"
+    )
     assert not unrouted, f"FlagGems ops left with no route: {unrouted}"
 
 
@@ -359,6 +366,21 @@ def test_native_measured_python_ops_is_not_gated_on_the_platform_set(monkeypatch
     assert measured <= g.flaggems_python_ops_for("kunlunxin")
     monkeypatch.setitem(g.NATIVE_FLAGGEMS_MEASURED, "kunlunxin", measured)
     assert g.native_measured_python_ops("kunlunxin") == measured
+
+
+def test_kunlunxin_linalg_uses_xpu_with_and_without_xdnn():
+    directory = REPO_ROOT / "csrc/aten/backends/kunlunxin/generated"
+    claims = g.registered_impls(directory / "kunlunxin_flaggems_register.inc")
+    conf = (CONF_DIR / "backends_kunlunxin.conf").read_text().splitlines()
+    for op in ("_linalg_eigvals", "linalg_ldl_factor_ex"):
+        assert op not in claims
+        assert op in g.vendor_native_ops("kunlunxin")
+        assert f"{op} = kunlunxin" in conf
+        staged = g.render_kunlunxin_without_xdnn({op: "kunlunxin"})
+        assert f"{op} = kunlunxin" in staged.splitlines()
+    for op in ("erfinv_", "sum"):
+        assert op not in claims
+        assert f"{op} = flaggems; Double:kunlunxin  # kunlunxin" in conf
 
 
 def test_native_measured_python_ops_is_bounded_by_the_ceiling(monkeypatch):
@@ -584,6 +606,22 @@ def test_every_platform_covers_the_same_op_set():
     }
 
 
+def test_hygon_reference_routes_are_staged_with_native_hosts():
+    ordinary = g.build_all(CONF_DIR)["hygon"][1]
+    native = g.native_host_routes("hygon", ordinary)
+    for op in (
+        "div.out",
+        "erfc.out",
+        "maximum.out",
+        "minimum.out",
+        "relu",
+        "relu_",
+        "sign.out",
+    ):
+        assert ordinary[op] == "none"
+        assert native[op] == "flaggems"
+
+
 def test_flaggems_cpp_only_appears_where_the_slot_is_compiled_in():
     """`flaggems_cpp` is Backend::kFlagGemsCpp, registered in flaggems_cpp_kernels.cc
     behind `#ifdef FLAGOS_FLAGGEMS_CPP` -- which csrc/CMakeLists.txt defines only
@@ -634,9 +672,9 @@ def test_tileops_set_survived_the_conf_deletion():
 def test_tileops_experiment_confs_are_closed_and_exclude_flaggems():
     """The request-specific confs contain only their stated backend sets."""
     expected = {
-        "ascend": {"tileops": 49, "ascend": 372, "none": 1622},
-        "mthreads": {"tileops": 59, "mthreads": 114, "none": 1870},
-        "metax": {"tileops": 60, "none": 1983},
+        "ascend": {"tileops": 49, "ascend": 387, "none": 1609},
+        "mthreads": {"tileops": 59, "mthreads": 114, "none": 1872},
+        "metax": {"tileops": 60, "none": 1985},
     }
     for platform, counts in expected.items():
         path = CONF_DIR / f"backends_{platform}_tileops.conf"
@@ -939,5 +977,48 @@ def test_default_confs_route_only_measured_flaggems(platform):
 
 
 # ---------------------------------------------------------------------------
-# Day-0 boxing-only variants (BOXING_VARIANT_PLATFORMS)
+# Retired FlagGems host APIs
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("vendor", sorted(g.PLATFORM_REGISTRATIONS))
+def test_retired_hosts_never_select_flaggems(vendor):
+    path = CONF_DIR / f"backends_{vendor}.conf"
+    base = g.parse_conf(path)
+    assert base
+    variants = [base, g.native_host_routes(vendor, base)]
+    tileops = path.with_stem(f"backends_{vendor}_tileops")
+    if tileops.exists():
+        variants.append(g.parse_conf(tileops))
+    for routes in variants:
+        for op, route in routes.items():
+            if g.vendor_only(op):
+                assert set(policy.route_backends(route)) <= {vendor, "none"}, (
+                    vendor,
+                    op,
+                )
+
+
+@pytest.mark.parametrize(
+    "route", ["flaggems", "flaggems_cpp", "none; Half:flaggems", "tileops"]
+)
+def test_retired_hosts_cannot_be_reintroduced_by_a_route_clause(route):
+    with pytest.raises(SystemExit, match="retired host"):
+        g._reject_boxing_routes("example", {"transpose.int": route})
+
+
+@pytest.mark.parametrize(
+    "op", ["lift.out", "unsqueeze_", "slice.Tensor", "vsplit.int", "_make_dep_token"]
+)
+def test_retired_host_overloads_are_vendor_only(op):
+    assert g.route(op, "example", {op}, {op}, {op}, {op}) == "example"
+    assert g.route(op, "example", {op}, {op}, set(), {op}) == "none"
+    assert g.route_tileops(op, "example", {op}, {op}, {op}) == "example"
+    assert g.route_metax_tileops(op, {op}, {op}) == "none"
+
+
+@pytest.mark.parametrize(
+    "op", ["slice_scatter", "alias_copy.out", "transpose_copy.int", "unfold_backward"]
+)
+def test_retired_hosts_do_not_match_other_operators(op):
+    assert not g.vendor_only(op)

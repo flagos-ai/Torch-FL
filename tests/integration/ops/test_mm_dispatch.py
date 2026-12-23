@@ -263,3 +263,31 @@ class TestMmAscendDispatch:
             use_out=True,
         )
         assert result.returncode == 0
+
+
+@pytest.mark.main_ops
+@pytest.mark.metax_runtime
+def test_metax_tf32_switch_changes_ordinary_matrix_products():
+    gen = torch.Generator().manual_seed(0)
+    a = torch.randn(64, 128, generator=gen)
+    b = torch.randn(128, 32, generator=gen)
+    x, y = a.to(DEVICE), b.to(DEVICE)
+    bias = torch.zeros(32, device=DEVICE)
+    ref = a.double() @ b.double()
+    previous = torch.backends.cuda.matmul.allow_tf32
+    try:
+        for enabled in (False, True, False):
+            torch.backends.cuda.matmul.allow_tf32 = enabled
+            for actual in (
+                torch.mm(x, y),
+                torch.bmm(x[None], y[None])[0],
+                torch.matmul(x, y),
+                torch.addmm(bias, x, y),
+            ):
+                error = (actual.cpu().double() - ref).norm() / ref.norm()
+                if enabled:
+                    assert 1e-5 < error < 1e-3
+                else:
+                    assert error < 1e-5
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous
