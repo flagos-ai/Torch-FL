@@ -404,6 +404,26 @@ def _prepare_c_launch(double):
         )
 
 
+def test_unequal_tuple_choices_in_generator(source_module):
+    original = source_module("""
+def choose(M, is_fp32):
+    return next((m for m in ((128, 64, 32, 16, 8, 4) if not is_fp32 else (32, 16, 64, 8, 4)) if M % m == 0), None)
+""")
+    source, _ = build.source_module(original, "fg_aot")
+    generated = {}
+    exec(source, generated)
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.IfExp):
+            assert not (
+                isinstance(node.body, ast.Tuple)
+                and isinstance(node.orelse, ast.Tuple)
+                and len(node.body.elts) != len(node.orelse.elts)
+            )
+    for size in (128, 64, 12, 7):
+        for fp32 in (False, True):
+            assert generated["choose"](size, fp32) == original.choose(size, fp32)
+
+
 def test_dynamic_slice_unpack_preserves_arity(source_module):
     original = source_module("""
 def host(values, dim):
