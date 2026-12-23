@@ -425,6 +425,22 @@ def _configure_dcu_sdpa_backends():
         pass
 
 
+def _patch_benchmark_cache():
+    """Keep FlagTree's HCU autotuning buffer on the current FlagOS device."""
+    try:
+        from triton.backends.hcu.driver import HIPDriver
+    except ImportError:
+        return
+
+    import torch
+
+    def get_empty_cache_for_benchmark(self):
+        # Match FlagTree's 256 MiB int32 buffer without requiring CUDA ATen.
+        return torch.empty(64 * 1024 * 1024, dtype=torch.int32, device="flagos")
+
+    HIPDriver.get_empty_cache_for_benchmark = get_empty_cache_for_benchmark
+
+
 def patch_torch_cuda_for_dcu() -> bool:
     """Make the official wheel's ``torch.cuda`` usable on DCU.
 
@@ -657,6 +673,7 @@ def patch_torch_cuda_for_dcu() -> bool:
     except Exception:
         pass
 
+    _patch_benchmark_cache()
     _cuda_patched = True
     return True
 
