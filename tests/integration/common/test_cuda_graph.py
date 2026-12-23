@@ -22,10 +22,7 @@ from torch_fl._platform import build_info, detect_platform
 
 @pytest.fixture
 def graph_device():
-    build = build_info()
-    if (detect_platform() in {"cuda", "ppu"} and build.native_hosts) or getattr(
-        build, "hygon_sdk_only", False
-    ):
+    if detect_platform() in {"cuda", "ppu", "dcu"} and build_info().native_hosts:
         return torch.device("flagos", torch.flagos.current_device())
     with pytest.raises(NotImplementedError, match="NVIDIA or T-Head Native Host"):
         torch.flagos.CUDAGraph()
@@ -275,6 +272,10 @@ def _check_hygon_graph_replays_native_bf16_pointwise():
 
 
 @pytest.mark.anyplatform
-def test_hygon_graph_replays_native_bf16_pointwise(run_on_wheel):
-    if getattr(build_info(), "hygon_sdk_only", False):
-        run_on_wheel(_check_hygon_graph_replays_native_bf16_pointwise)
+def test_hygon_graph_replays_native_bf16_pointwise(pytestconfig):
+    from ._native_host import run_native_host_case
+
+    if detect_platform() == "dcu" and build_info().native_hosts:
+        run_native_host_case(
+            _check_hygon_graph_replays_native_bf16_pointwise, pytestconfig
+        )

@@ -92,7 +92,7 @@ are unavailable during capture.
 
 ## CUDA Graphs on Native Host
 
-CPU-only PyTorch builds with NVIDIA, T-Head, or Hygon SDK-only Native Host
+CPU-only PyTorch builds with NVIDIA, T-Head, or Hygon Native Host
 expose `torch.flagos.CUDAGraph`. Hygon records a HIPGraph through the
 DTK runtime. Run any lazy initialization before capture and keep
 the graph's input tensors alive at their original addresses. Capture runs on
