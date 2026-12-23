@@ -1953,6 +1953,8 @@ def gen_flaggems_python_kernel(
             )
         elif op == "native_layer_norm":
             prelude += (
+                "  auto mixed = TryEmptyMixedLayerNorm(input, normalized_shape, weight, bias);\n"
+                "  if (std::get<0>(mixed).defined()) return mixed;\n"
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 "  if (weight && bias) {\n"
                 "    auto result = ::flagos::nvidia::TryLayerNorm(input, normalized_shape, *weight, *bias, eps);\n"
@@ -2437,6 +2439,8 @@ def gen_flaggems_python_kernel(
             "    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::native_layer_norm_backward>::call(\n"
             "        grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask);\n"
             "  }\n"
+            "#endif\n"
+            "#if defined(USE_DCU) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))\n"
             "  const auto affine_weight = weight.value_or(at::Tensor());\n"
             "  const auto affine_bias = bias.value_or(at::Tensor());\n"
             "  const auto [rows, width] =\n"
@@ -2450,10 +2454,12 @@ def gen_flaggems_python_kernel(
             "            output_mask[2] ? at::zeros(affine_bias.sizes(), affine_bias.options()) : at::Tensor()};\n"
             "  }\n"
             '  TORCH_CHECK(mean.numel() == rows && rstd.numel() == rows, "layer norm backward requires one mean and rstd per row");\n'
+            "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
             "  if (auto result = ::flagos::nvidia::TryOrderedLayerNormBackward(\n"
             "          grad_out, input, mean, rstd, affine_weight, affine_bias, output_mask, rows, width))\n"
             "    return std::move(*result);\n"
-            "  // The published host takes its row count from input.shape[0].\n"
+            "#endif\n"
+            "  // Older providers derive the row count from input.shape[0].\n"
             "  input_rows = input.reshape({rows, width});\n"
             "  grad_rows = grad_out.reshape({rows, width});\n"
             "  row_shape = at::IntArrayRef(width);\n"
@@ -2655,7 +2661,7 @@ def gen_flaggems_python_kernel(
         unbox = "\n".join(f"  UnboxToFlagos(result[{i}]);" for i in range(n))
         if op == "native_layer_norm_backward":
             unbox += (
-                "\n#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "\n#if defined(USE_DCU) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))\n"
                 "  if (result[0].defined()) result[0] = result[0].view(input.sizes());\n"
                 "#endif"
             )
