@@ -229,6 +229,18 @@ def test_linear_solve_accepts_vector_and_matrix_rhs():
 
 
 @pytest.mark.anyplatform
+def test_float64_mm_wide_tiles():
+    left = torch.arange(67 * 65, dtype=torch.float64).reshape(67, 65) % 17
+    right = torch.arange(65 * 69, dtype=torch.float64).reshape(65, 69) % 13
+    left = left / 16 + 2**-35
+    right = right / 8 - 2**-37
+    expected = torch.mm(left, right)
+    result = torch.mm(left.to("flagos:0"), right.to("flagos:0"))
+    assert result.device == torch.device("flagos:0")
+    torch.testing.assert_close(result.cpu(), expected, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.anyplatform
 def test_bmm_preserves_strided_operands_and_out():
     host_left = torch.arange(2 * 7 * 16, dtype=torch.float32).reshape(2, 7, 16) % 11 / 8
     host_right = (
