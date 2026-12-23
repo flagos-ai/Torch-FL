@@ -13,7 +13,10 @@
 # limitations under the License.
 
 
-export PIP_RETRY_TIMEOUT=600
+# Keep pip's nested network retries within the hardware job budget.
+PIP_RETRY_TIMEOUT=60
+PIP_RETRY_RETRIES=2
+PIP_RETRY_MAX_ATTEMPTS=2
 export PIP_RETRY_NO_CACHE=0
 CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
 CPU_TORCH_INDEX_URL="${TORCH_FL_CPU_TORCH_INDEX_URL:-$CPU_TORCH_INDEX_URL_DEFAULT}"
@@ -110,7 +113,7 @@ if [[ ! -x "$VENV_PYTHON" ]]; then
   exit 1
 fi
 
-"$VENV_PYTHON" -m pip install --upgrade pip "setuptools>=64,<77" "setuptools-scm>=8,<10" "wheel==0.46.2" cmake build
+PIP_RETRY_PYTHON="$VENV_PYTHON" pip_retry --upgrade pip "setuptools>=64,<77" "setuptools-scm>=8,<10" "wheel==0.46.2" cmake build
 install_cpu_torch
 
 # FlagTree ships its own Triton provider; nothing else in the environment may
@@ -201,7 +204,9 @@ export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 export CUDA_PATH="${CUDA_PATH:-$CUDA_HOME}"
 export FLAGGEMS_DIR=""
 export FLAGCX_PATH="${FLAGCX_PATH:-/opt/FlagCX}"
-export FLAGTREE_VERSION
+# The image startup hook interprets FLAGTREE_VERSION as a reinstall request.
+# Keep the checkout's resolved pin separate in every subsequent shell.
+export TORCH_FL_FLAGTREE_VERSION="$FLAGTREE_VERSION"
 export GEMS_VENDOR="${GEMS_VENDOR:-nvidia}"
 # Keep the CUDA FlagTune workaround until the new FlagTree wheel has passed an
 # on-device autotune run. The old wheel lacked the manifest machinery; without
@@ -240,7 +245,7 @@ if os.environ.get("USE_TLE_DIST") == "0":
     # Check the import that FlagGems triggers before spending time on build_ext.
     from triton.experimental.tle import language  # noqa: F401
 
-expected = os.environ["FLAGTREE_VERSION"]
+expected = os.environ["TORCH_FL_FLAGTREE_VERSION"]
 flagtree_version = importlib.metadata.version("flagtree")
 assert flagtree_version == expected, (flagtree_version, expected)
 
@@ -319,7 +324,7 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
   : "${FLAGOS_DISABLE_CUDA_ASSETS:=}"
   export FLAGOS_VENDOR_TORCH_LIB=""
   export TORCH_FL_VENDOR_TORCH_VERSION=""
-  export_ci_env PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR CUDA_HOME CUDA_PATH FLAGGEMS_DIR FLAGCX_PATH FLAGCX_TORCH_BACKEND FLAGTREE_VERSION GEMS_VENDOR FLAGOS_BUILD_FLAGGEMS_CPP USE_FLAGTUNE CMAKE_PREFIX_PATH CPATH LIBRARY_PATH LD_LIBRARY_PATH FLAGOS_BACKEND_CONFIG FLAGOS_CUDA_ASSETS_DIR FLAGOS_SKIP_CUDA_ASSETS FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_VENDOR_TORCH_LIB TORCH_FL_VENDOR_TORCH_VERSION
+  export_ci_env PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR CUDA_HOME CUDA_PATH FLAGGEMS_DIR FLAGCX_PATH FLAGCX_TORCH_BACKEND TORCH_FL_FLAGTREE_VERSION GEMS_VENDOR FLAGOS_BUILD_FLAGGEMS_CPP USE_FLAGTUNE CMAKE_PREFIX_PATH CPATH LIBRARY_PATH LD_LIBRARY_PATH FLAGOS_BACKEND_CONFIG FLAGOS_CUDA_ASSETS_DIR FLAGOS_SKIP_CUDA_ASSETS FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_VENDOR_TORCH_LIB TORCH_FL_VENDOR_TORCH_VERSION
   if [[ -n "${TORCH_DEVICE_BACKEND_AUTOLOAD:-}" ]]; then
     printf 'TORCH_DEVICE_BACKEND_AUTOLOAD=%s\n' "$TORCH_DEVICE_BACKEND_AUTOLOAD" >> "$GITHUB_ENV"
   fi
