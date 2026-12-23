@@ -1026,14 +1026,34 @@ def test_native_host_build_selects_the_platform_launch_adapter(
 
 
 @pytest.mark.parametrize(
-    "library", ["libtorch_hip.so", "libc10_cuda.so.1", "libtorch_cpu.so"]
+    "library",
+    [
+        "libtorch_hip.so",
+        "libc10_cuda.so.1",
+        "libtorch_cpu.so",
+        "lib/libtorch_fl_profiler.so.1",
+        "lib/libtorch_fl_profiler_extra.so",
+        "libtorch_fl_profiler.so",
+    ],
 )
 def test_build_rejects_bundled_torch(monkeypatch, tmp_path, clean_kernel_env, library):
     namespace, _ = _load_setup(monkeypatch)
     for own in ("libtorch_bindings.so", "libtorch_fl.so"):
         (tmp_path / own).touch()
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib/libtorch_fl_profiler.so").touch()
     namespace["_check_cpu_torch_tree"](tmp_path)
     (tmp_path / library).touch()
+    with pytest.raises(RuntimeError, match="Unexpected bundled PyTorch"):
+        namespace["_check_cpu_torch_tree"](tmp_path)
+
+
+def test_build_rejects_symlinked_profiler(monkeypatch, tmp_path, clean_kernel_env):
+    namespace, _ = _load_setup(monkeypatch)
+    (tmp_path / "lib").mkdir()
+    target = tmp_path / "other.so"
+    target.touch()
+    (tmp_path / "lib/libtorch_fl_profiler.so").symlink_to(target)
     with pytest.raises(RuntimeError, match="Unexpected bundled PyTorch"):
         namespace["_check_cpu_torch_tree"](tmp_path)
 
