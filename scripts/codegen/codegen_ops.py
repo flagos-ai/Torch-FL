@@ -1624,6 +1624,22 @@ def gen_flaggems_python_kernel(
                 call = "at::addmm_out(out, self, left, right, beta, alpha)"
             out = "&out" if op.endswith(".out") else "nullptr"
             returned = "out" if op.endswith(".out") else "product"
+            if op == "addmm":
+                prelude += """\
+#if defined(USE_DCU)
+  // Long vector contractions need a wider accumulator. Bound partial storage
+  // to 512 * 4096 doubles and leave ordinary GEMMs on the published path.
+  if (self.scalar_type() == at::kFloat && mat1.scalar_type() == at::kFloat &&
+      mat2.scalar_type() == at::kFloat && self.device() == mat1.device() &&
+      self.device() == mat2.device() && mat1.dim() == 2 && mat2.dim() == 2 &&
+      mat1.size(1) == mat2.size(0) && mat1.size(1) >= 4096 && mat1.size(1) <= 4194304 &&
+      ((mat1.size(0) == 1 && mat2.size(1) > 0 && mat2.size(1) <= 512) ||
+       (mat2.size(1) == 1 && mat1.size(0) > 0 && mat1.size(0) <= 512)) &&
+      !alpha.isComplex() && !beta.isComplex() && alpha.toDouble() == 1 && beta.toDouble() == 1) {
+    return CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_addmm.addmm_vector", {self, mat1, mat2});
+  }
+#endif
+"""
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 "  if (!beta.isComplex() && !alpha.isComplex()) {\n"

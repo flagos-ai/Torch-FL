@@ -291,3 +291,40 @@ def test_metax_tf32_switch_changes_ordinary_matrix_products():
                     assert error < 1e-5
     finally:
         torch.backends.cuda.matmul.allow_tf32 = previous
+
+
+@pytest.mark.dcu
+@pytest.mark.main_ops
+@pytest.mark.parametrize(
+    "rows,k,seed,left_stride,right_stride",
+    [
+        (512, 8192, 10178000, (8192, 1), (1, 128)),
+        (1, 3145728, 10186000, (48, 1), (1, 48)),
+    ],
+)
+def test_hygon_long_addmm_precision(rows, k, seed, left_stride, right_stride):
+    def samples(size, offset):
+        gen = torch.Generator().manual_seed(seed + offset)
+        return torch.empty(size, dtype=torch.float32).normal_(0, 0.25, generator=gen)
+
+    bias = samples(1, 1)
+    left = samples(rows * k, 2)
+    right = samples(k, 3)
+
+    def operands(device):
+        return (
+            bias.to(device),
+            left.to(device).as_strided((rows, k), left_stride),
+            right.to(device).as_strided((k, 1), right_stride),
+        )
+
+    cpu = operands("cpu")
+    args = operands(DEVICE)
+    assert args[1].stride() == left_stride and args[2].stride() == right_stride
+    actual = torch.addmm(*args)
+    assert actual.device == args[0].device and actual.dtype == torch.float32
+    # The long scalar dot loses significant digits even in CPU FP32.
+    reference = torch.addmm(*(t.double() for t in cpu)).float()
+    torch.testing.assert_close(actual.cpu(), reference, rtol=0, atol=0)
+    if rows > 1:
+        torch.testing.assert_close(actual.cpu(), torch.addmm(*cpu))
