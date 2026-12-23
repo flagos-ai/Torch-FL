@@ -169,7 +169,6 @@ class KernelEntry:
         return values, options
 
     def autotuner_config(self, wrapper, args, options):
-        from flag_gems.flagtune import cost_model
         from flag_gems.runtime import TuningMode
         from flag_gems.utils.libentry import LibTuner, LibTunerRunMode
         from triton.runtime import Autotuner
@@ -185,7 +184,7 @@ class KernelEntry:
         ):
             return None
         if lib_tuner and self.entry._has_flagtune_tuner:
-            self.entry._apply_flagtune()
+            self.entry._apply_flagtune(_C._get_device(), args, options)
         if (
             LibTunerRunMode(getattr(wrapper, "_run_mode", LibTunerRunMode.NORMAL))
             is not LibTunerRunMode.NORMAL
@@ -204,6 +203,8 @@ class KernelEntry:
         configs = wrapper.configs
         cost_model_mode = lib_tuner and wrapper._flagtune_mode is TuningMode.COST_MODEL
         if cost_model_mode:
+            from flag_gems.flagtune.inference import cost_model
+
             # Use the published tuner's legal runtime candidate domain.
             if getattr(wrapper, "early_config_prune", None) is not None:
                 return None

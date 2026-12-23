@@ -950,9 +950,7 @@ CachingDeviceAllocator* GetCachingAllocator() {
     auto backend = std::make_unique<TsingMicroDeviceMemory>();
     alloc = std::make_unique<CachingDeviceAllocator>(std::move(backend));
 #elif defined(USE_DCU)
-    // DCU: DTK's CUDA compatibility layer supplies the runtime API, and caching
-    // delegates to torch's own allocator via the device-generic registry --
-    // c10::hip under the hood, no c10::cuda symbols (see backends/hygon_memory.h).
+    // Use the shared caching allocator over DTK runtime primitives.
     auto backend = std::make_unique<DcuDeviceMemory>();
     alloc = std::make_unique<CachingDeviceAllocator>(std::move(backend));
 #elif defined(USE_ILUVATAR)

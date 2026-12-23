@@ -15,9 +15,7 @@
 """Prepare the FlagGems runtime for the selected wheel and device."""
 
 import os
-import re
 import sys
-from pathlib import Path
 
 from ... import _env, _vendor
 
@@ -56,42 +54,29 @@ def routes_to_flaggems() -> bool:
 
 
 def _restore_dcu_hip_version() -> None:
-    """Set torch.version.hip/rocm for a self-contained DCU wheel.
-
-    See the DCU branch of configure_vendor() for why this matters:
-    the bundled libtorch is DTK's HIP build, but torch/version.py comes from the
-    stock torch+cpu wheel in front and reports hip=None, which switches triton's
-    hcu backend off. scripts/vendor/bundle_hygon_libtorch.sh copies the vendor torch's own
-    version.py next to the bundled .so as vendor_version.py; read the strings
-    back from there. No-op when a real vendor torch is in front.
-    """
+    """Expose the DTK runtime version required by FlagTree's HCU driver."""
+    import ctypes
     import torch
+    from torch_fl.accelerator.hygon._dcu_compat import _load_hip
 
-    if getattr(torch.version, "hip", None):
-        return  # a real DTK torch is in front; leave its values alone.
-
-    hip_ver = _env.value("FLAGOS_DCU_HIP_VERSION", "")
-    rocm_ver = ""
-    if not hip_ver:
-        ver_py = os.path.join(
-            Path(__file__).parents[2], "lib_hygon", "vendor_version.py"
-        )
-        try:
-            with open(ver_py, encoding="utf-8") as f:
-                for line in f:
-                    m = re.match(r"\s*hip\s*(?::[^=]*)?=\s*'([^']+)'", line)
-                    if m:
-                        hip_ver = m.group(1)
-                        continue
-                    m = re.match(r"\s*rocm\s*(?::[^=]*)?=\s*'([^']+)'", line)
-                    if m:
-                        rocm_ver = m.group(1)
-        except OSError:
-            return  # not a bundled build (source checkout); nothing to restore.
-    if hip_ver:
-        torch.version.hip = hip_ver
-        if rocm_ver:
-            torch.version.rocm = rocm_ver
+    if torch.version.hip:
+        return
+    version = _env.value("FLAGOS_DCU_HIP_VERSION", "")
+    if not version:
+        hip = _load_hip()
+        value = ctypes.c_int()
+        if (
+            hip is None
+            or not hasattr(hip, "hipRuntimeGetVersion")
+            or hip.hipRuntimeGetVersion(ctypes.byref(value)) != 0
+        ):
+            return
+        major, rest = divmod(value.value, 10_000_000)
+        minor, patch = divmod(rest, 100_000)
+        if not major:
+            return
+        version = f"{major}.{minor}.{patch}"
+    torch.version.hip = version
 
 
 def configure_vendor(accelerator: str, flagos) -> None:
@@ -231,17 +216,6 @@ def configure_vendor(accelerator: str, flagos) -> None:
     # fallback. setdefault so an explicit GEMS_VENDOR still wins.
     if accelerator == "hygon" and os.environ.get("GEMS_VENDOR") != "ascend":
         _env.set_foreign("GEMS_VENDOR", "hygon")
-        # torch.version is pure Python (torch/version.py), generated when the
-        # wheel is built -- swapping the bundled DTK .so files cannot change it.
-        # A self-contained DCU wheel therefore front-ends a stock torch+cpu whose
-        # torch.version.hip is None, while the DTK torch it replaces reports
-        # e.g. "6.3.26113". triton's hcu backend gates on exactly that value
-        # (backends/hcu/driver.py is_active(): torch.cuda.is_available() and
-        # torch.version.hip is not None), so with None the driver never activates
-        # and any flag_gems op dies in triton's driver factory with
-        # "0 active drivers ([]). There should only be one." Restore the attribute
-        # from the bundled libtorch's own version so triton sees a HIP torch,
-        # matching what the vendor wheel reported.
         _restore_dcu_hip_version()
         from torch_fl.accelerator.hygon._dcu_compat import (
             install_dcu_rng_bridge,
@@ -464,7 +438,7 @@ def configure_vendor(accelerator: str, flagos) -> None:
         import importlib.machinery
 
         _npu_shim = types.ModuleType("torch_npu")
-        _npu_shim.npu = _npu_device_shim
+        _npu_shim.npu = torch.npu
         _npu_shim.__spec__ = importlib.machinery.ModuleSpec(
             name="torch_npu",
             loader=None,
@@ -490,6 +464,10 @@ def configure_vendor(accelerator: str, flagos) -> None:
         _npu_shim.__torch_fl_shim__ = True
         sys.modules["torch_npu"] = _npu_shim
         sys.modules["torch_npu._C"] = _npu_c_shim
+
+    from torch_fl._cann_version import install_version_api
+
+    install_version_api(torch.npu)
 
     # diffusers keys the Qwen-Image rotary embedding on device type and knows
     # only `cuda` (complex exponential) and `neuron` (rotation angles). An
@@ -647,6 +625,7 @@ def prepare_launches(accelerator: str) -> None:
     # the function for the measurement. No-op outside the vendors it was
     # measured on.
     ops.patch_vector_norm(accelerator)
+    ops.patch_metax_amp(accelerator)
 
     # Same window and the same caching rule: these two pick a better FlagGems
     # kernel for a square and for a short last-dim mean, which is what the q/k

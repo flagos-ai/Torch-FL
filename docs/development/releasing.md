@@ -48,9 +48,9 @@ git push upstream v2.10.0
    |---|---|---|
    | nvidia | `flagos-pypi-nvidia` | `torch_fl-2.10.0+cuda13.3-cp312-cp312-linux_x86_64.whl` |
    | hygon | `flagos-pypi-hygon` | `torch_fl-2.10.0+dtk2604-cp310-cp310-linux_x86_64.whl` |
-   | enflame | `flagos-pypi-enflame` | `torch_fl-2.10.0+tops1.9.10-cp312-cp312-linux_x86_64.whl` |
+   | enflame | `flagos-pypi-enflame` | `torch_fl-2.10.0+tops1.9.29-cp312-cp312-linux_x86_64.whl` |
    | mthreads | `flagos-pypi-mthreads` | `torch_fl-2.10.0+musa5.2.0-cp310-cp310-linux_x86_64.whl` |
-   | thead | `flagos-pypi-thead` | `torch_fl-2.10.0+ppu2.0.0-cp312-cp312-linux_x86_64.whl` |
+   | thead | `flagos-pypi-thead` | `torch_fl-2.10.0+ppu2.1.0-cp312-cp312-linux_x86_64.whl` |
    | ascend | `flagos-pypi-ascend` | `torch_fl-2.10.0+cann9.0.0-cp311-cp311-linux_aarch64.whl` |
    | metax | `flagos-pypi-metax` | `torch_fl-2.10.0+maca3.8.1.3-cp312-cp312-linux_x86_64.whl` |
 

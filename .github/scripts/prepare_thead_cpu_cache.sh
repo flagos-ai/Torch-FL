@@ -7,10 +7,10 @@ cd "${GITHUB_WORKSPACE:?}"
 source .github/version-pins.env
 
 ci_image="$(awk '$1 == "ci_image:" { print $2 }' .github/configs/thead.yml)"
-if [[ "$ci_image" != harbor.baai.ac.cn/flagos-dev/pytorch-plugin-fl:manual-20260811-ppu-dev ||
+if [[ "$ci_image" != harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.1.0:2.3.0rc1@sha256:408120289f8b101c79afd38a2d854c3d1a7debc9bb602321cf847461c2d3f73a ||
       "$CPU_TORCH_VERSION_DEFAULT" != 2.10.0 ||
-      "$FLAGGEMS_VERSION_DEFAULT" != 5.4.0 ||
-      "$FLAGTREE_VERSION_thead" != 0.7.0+ppu3.6 ]]; then
+      "$FLAGGEMS_VERSION_DEFAULT" != 5.5.0rc1.post20261218 ||
+      "$FLAGTREE_VERSION_thead" != 0.8.0rc1.post20261217+ppu3.6 ]]; then
   echo '::warning::No Ubuntu compiler pin matches the current T-Head CI cohort.'
   exit 1
 fi
@@ -38,19 +38,23 @@ archive_pid=$!
 download "https://download-r2.pytorch.org/whl/cpu/$torch" "$torch" \
   ee40b8a4b4b2cf0670c6fd4f35a7ef23871af956fecb238fbf5da15a72650b1d &
 torch_pid=$!
-download "$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-thead/packages/flag-gems/$FLAGGEMS_VERSION_DEFAULT/$gems" "$gems" \
-  833883a2f005f0f69765cbf00134ac7855ed53d030c5143ea5669bb8717d8fb7 &
+download "${FLAGTREE_INDEX_URL_DEFAULT%/simple}/packages/flag-gems/$FLAGGEMS_VERSION_DEFAULT/$gems" "$gems" \
+  7d3385bf613a9d2e1ea720d5dbf33dd9acae8da8310af60afcda6bf436bb0954 &
 gems_pid=$!
 download "${FLAGTREE_INDEX_URL_DEFAULT%/simple}/packages/flagtree/$FLAGTREE_VERSION_thead/$tree" "$tree" \
-  98fa0c4488e06c904adfb55a8059ef64f2c1bddf5938f6faa7edfc8650dead09 &
+  ac6e822ca1ce02206a4db1cbc907027a8ff1f7718df1eaa4c58f27362d8e7938 &
 tree_pid=$!
 download "https://github.com/ccache/ccache/releases/download/v4.14.3/$ccache" "$ccache" \
   e4583fd653b794a480b9915358679a75cdd7a7010dd865eaf4cbdc61e665a3f0 &
 ccache_pid=$!
 
-sudo apt-get update -qq
-sudo apt-get install -y --no-install-recommends \
-  gcc-13 g++-13 make pkg-config python3.12-venv \
+# Keep the package indexes, exact GCC package versions, and executable digests
+# in sync. The live noble-security pocket can replace GCC between workflow runs.
+gcc_snapshot=20261214T071500Z
+gcc_package_version='13.3.0-6ubuntu2~24.04.2'
+sudo apt-get --snapshot "$gcc_snapshot" update -qq
+sudo apt-get --snapshot "$gcc_snapshot" install -y --no-install-recommends \
+  "gcc-13=$gcc_package_version" "g++-13=$gcc_package_version" make pkg-config python3.12-venv \
   libbluetooth-dev libbz2-dev libexpat1-dev libffi-dev libgdbm-dev \
   libgdbm-compat-dev liblzma-dev libncurses-dev libreadline-dev libsqlite3-dev \
   libssl-dev uuid-dev zlib1g-dev
@@ -60,8 +64,10 @@ ln -s /usr/bin/gcc-13 "$state/compiler/gcc"
 ln -s /usr/bin/g++-13 "$state/compiler/g++"
 export PATH="$state/compiler:/usr/bin:$PATH"
 printf '%s  %s\n' \
-  1b99826121ae6682a634e5efe09bd3e3df58ce58e0b28f849114ab5b89139c26 "$(command -v gcc)" \
-  5d1679131184e2de4435b426eb264bf13472fe026db8e5c6bc97445814e8e2f4 "$(gcc -print-prog-name=cc1)" \
+  d32b775cee11c3940d0ae8ca0cac87a0ff7d0506792b036100172134e8c0337c "$(command -v gcc)" \
+  ad9c7cecc1abde5f9da20189dad25b53bf0ff1c6abd7cfed5545455bbd7b1fc7 "$(command -v g++)" \
+  c87315fd12a233defa1fbab18ccec8eb47b621e392e16ecb4dd87d323459df50 "$(gcc -print-prog-name=cc1)" \
+  c532b1934378fc6526caa247656a2fe3d699a2a8c3c4fab7e3531a0a8d0c41a6 "$(g++ -print-prog-name=cc1plus)" \
   | sha256sum --check
 python3.12 -c 'import sys; assert sys.version_info[:3] == (3, 12, 3)'
 

@@ -443,6 +443,10 @@ def emit(
                 expr = f"{a[0]}.is_quantized()"
             elif op in ("prim::min", "prim::max"):
                 operation = op.split("::")[1]
+                # FlagGems tile selection compares integer bounds with a
+                # floating quotient. C++ cannot deduce one template type.
+                if len(a) == 2 and {kind(v) for v in ins} == {"int64_t", "double"}:
+                    operation += f"<{kind(outs[0])}>"
                 expr = (
                     "std::" + operation + "(" + ", ".join(a) + ")"
                     if len(a) == 2
