@@ -18,6 +18,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 import torch_fl  # noqa: F401
+from tests.integration.ops.backend_conf import routed_backend_or_none
 
 
 DEVICE = "flagos:0"
@@ -142,8 +143,14 @@ class TestReductionNewOps:
 
 @pytest.mark.parametrize(
     "shape,normalized_shape,use_bias",
-    [((2, 2048), (2048,), False), ((2, 3, 16), (3, 16), True)],
-    ids=["weight-only", "rank-three-with-bias"],
+    [
+        ((2, 2048), (2048,), False),
+        ((2, 3, 16), (3, 16), True),
+        ((2, 3, 16), (16,), True),
+        ((0, 16), (16,), True),
+        ((2, 0), (0,), False),
+    ],
+    ids=["weight-only", "rank-three-with-bias", "six-rows", "empty-rows", "empty-axis"],
 )
 def test_mixed_layer_norm_backward_matches_cpu(shape, normalized_shape, use_bias):
     rng = torch.Generator().manual_seed(0)
@@ -160,6 +167,12 @@ def test_mixed_layer_norm_backward_matches_cpu(shape, normalized_shape, use_bias
     actual = F.layer_norm(device[0], normalized_shape, *device[1:])
     grad = torch.ones_like(source)
     expected_grads = torch.autograd.grad(expected, host, grad)
+    if routed_backend_or_none("native_layer_norm_backward") == "flagos_python":
+        # CPU mixed backward rounds normalized values to Half before the
+        # affine reduction. The device kernel accumulates those gradients in FP32.
+        fp32 = F.layer_norm(source.float(), normalized_shape, *host[1:])
+        affine_grads = torch.autograd.grad(fp32, host[1:], grad.float())
+        expected_grads = (expected_grads[0], *affine_grads)
     actual_grads = torch.autograd.grad(actual, device, grad.to(DEVICE))
 
     for result, reference in zip(actual_grads, expected_grads, strict=True):

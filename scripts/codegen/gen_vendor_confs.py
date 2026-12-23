@@ -3588,6 +3588,7 @@ def cuda_abi_cpp_ops(conf_dir: Path, filename: str, fg_cpp: set) -> set:
 # Paired HCU measurements with the pinned published cohort. These default
 # routes are independent of the temporary day-0 configuration.
 HYGON_HOST_FLAGGEMS_MEASURED = {
+    "native_layer_norm_backward",
     "add.Tensor",
     "sub.Tensor",
     "mul.Tensor",
@@ -3772,6 +3773,9 @@ def route(
     """
     if op not in registered:
         return "none"
+    # The Hygon adapter flattens leading dimensions before launching the provider.
+    if vendor == "hygon" and op == "native_layer_norm_backward" and op in fg_py:
+        return "flaggems"
     # The ordinary MetaX adapter launches the published BCE kernels directly.
     if vendor == "metax" and op == "binary_cross_entropy" and op in fg_py:
         return "flaggems"

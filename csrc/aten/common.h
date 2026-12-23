@@ -183,12 +183,12 @@ bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs);
 bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
                     int64_t rank, at::Tensor& result);
 
-// Preserve FP32 saved statistics for a reduced-precision input with FP32
+// Preserve FP32 saved statistics for empty low-precision inputs with FP32
 // affine parameters. An undefined output leaves the regular provider path.
-std::tuple<at::Tensor, at::Tensor, at::Tensor> TryFlagGemsMixedLayerNorm(
+std::tuple<at::Tensor, at::Tensor, at::Tensor> TryEmptyMixedLayerNorm(
     const at::Tensor& input, at::IntArrayRef normalized_shape,
     const std::optional<at::Tensor>& weight,
-    const std::optional<at::Tensor>& bias, double eps);
+    const std::optional<at::Tensor>& bias);
 #if defined(FLAGOS_HAS_MCBLAS)
 at::Tensor TryMetaXTf32(const at::Tensor& lhs, const at::Tensor& rhs, int rank,
                        const at::Tensor* bias = nullptr, const at::Scalar& beta = 0,

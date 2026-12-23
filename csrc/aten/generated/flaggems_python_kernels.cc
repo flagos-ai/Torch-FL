@@ -4007,7 +4007,7 @@ static TypedSourceSlot NativeGroupNormBackwardFnSource("aten::native_group_norm_
 
 static TypedSourceSlot NativeLayerNormFnSource("aten::native_layer_norm", "flag_gems.native_layer_norm", "95743593c99762af62cdf694b89a49df0ec3bfd396851fd5ec28c23b17b140dd", "{\"abi\": \"95743593c99762af62cdf694b89a49df0ec3bfd396851fd5ec28c23b17b140dd\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"::std::optional<at::Tensor>\"}, {\"keyword\": null, \"type\": \"double\"}], \"host\": \"flag_gems.native_layer_norm\", \"op\": \"aten::native_layer_norm\", \"outputs\": 3, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor,at::Tensor> NativeLayerNormKernelPython(const at::Tensor & input, at::IntArrayRef normalized_shape, const ::std::optional<at::Tensor> & weight, const ::std::optional<at::Tensor> & bias, double eps) {
-  auto mixed = TryFlagGemsMixedLayerNorm(input, normalized_shape, weight, bias, eps);
+  auto mixed = TryEmptyMixedLayerNorm(input, normalized_shape, weight, bias);
   if (std::get<0>(mixed).defined()) return mixed;
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (weight && bias) {
@@ -4033,6 +4033,8 @@ static TypedSourceSlot NativeLayerNormBackwardFnSource("aten::native_layer_norm_
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::native_layer_norm_backward>::call(
         grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask);
   }
+#endif
+#if defined(USE_DCU) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))
   const auto affine_weight = weight.value_or(at::Tensor());
   const auto affine_bias = bias.value_or(at::Tensor());
   const auto [rows, width] =
@@ -4046,10 +4048,12 @@ static TypedSourceSlot NativeLayerNormBackwardFnSource("aten::native_layer_norm_
             output_mask[2] ? at::zeros(affine_bias.sizes(), affine_bias.options()) : at::Tensor()};
   }
   TORCH_CHECK(mean.numel() == rows && rstd.numel() == rows, "layer norm backward requires one mean and rstd per row");
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (auto result = ::flagos::nvidia::TryOrderedLayerNormBackward(
           grad_out, input, mean, rstd, affine_weight, affine_bias, output_mask, rows, width))
     return std::move(*result);
-  // The published host takes its row count from input.shape[0].
+#endif
+  // Older providers derive the row count from input.shape[0].
   input_rows = input.reshape({rows, width});
   grad_rows = grad_out.reshape({rows, width});
   row_shape = at::IntArrayRef(width);
@@ -4058,7 +4062,7 @@ static TypedSourceSlot NativeLayerNormBackwardFnSource("aten::native_layer_norm_
   UnboxToFlagos(result[0]);
   UnboxToFlagos(result[1]);
   UnboxToFlagos(result[2]);
-#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+#if defined(USE_DCU) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))
   if (result[0].defined()) result[0] = result[0].view(input.sizes());
 #endif
   return {result[0], result[1], result[2]};
