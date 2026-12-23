@@ -746,9 +746,20 @@ def test_native_host_ci_build_excludes_the_default_build(
             for step in workflow["jobs"]["integration-tests"]["steps"]
             if "id" in step and "run" in step
         }
+        # A reused runner can retain another release and a previous pip target.
+        evidence = runner_temp / "torch-fl-native-host-evidence"
+        stale_install = runner_temp / "torch-fl-native-host-install"
+        if vendor == "nvidia":
+            evidence.mkdir()
+            (evidence / "previous.whl").touch()
+            (evidence / "wheel.json").write_text("{}")
+            stale_install.mkdir()
+            (stale_install / "previous.so").touch()
         run("-e", "-o", "pipefail", "-c", steps["build"])
+        assert list(evidence.glob("*.whl")) == [evidence / "native.whl"]
+        assert not (evidence / "wheel.json").exists()
         assert not preflight_receipt.exists()
-        assert not (runner_temp / "torch-fl-native-host-install").exists()
+        assert not stale_install.exists()
         run("-e", "-o", "pipefail", "-c", steps["validate"])
         run("-e", "-o", "pipefail", "-c", steps["install"])
         env["PYTHONPATH"] = github_env.read_text().removeprefix("PYTHONPATH=").strip()
@@ -1026,14 +1037,34 @@ def test_native_host_build_selects_the_platform_launch_adapter(
 
 
 @pytest.mark.parametrize(
-    "library", ["libtorch_hip.so", "libc10_cuda.so.1", "libtorch_cpu.so"]
+    "library",
+    [
+        "libtorch_hip.so",
+        "libc10_cuda.so.1",
+        "libtorch_cpu.so",
+        "lib/libtorch_fl_profiler.so.1",
+        "lib/libtorch_fl_profiler_extra.so",
+        "libtorch_fl_profiler.so",
+    ],
 )
 def test_build_rejects_bundled_torch(monkeypatch, tmp_path, clean_kernel_env, library):
     namespace, _ = _load_setup(monkeypatch)
     for own in ("libtorch_bindings.so", "libtorch_fl.so"):
         (tmp_path / own).touch()
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib/libtorch_fl_profiler.so").touch()
     namespace["_check_cpu_torch_tree"](tmp_path)
     (tmp_path / library).touch()
+    with pytest.raises(RuntimeError, match="Unexpected bundled PyTorch"):
+        namespace["_check_cpu_torch_tree"](tmp_path)
+
+
+def test_build_rejects_symlinked_profiler(monkeypatch, tmp_path, clean_kernel_env):
+    namespace, _ = _load_setup(monkeypatch)
+    (tmp_path / "lib").mkdir()
+    target = tmp_path / "other.so"
+    target.touch()
+    (tmp_path / "lib/libtorch_fl_profiler.so").symlink_to(target)
     with pytest.raises(RuntimeError, match="Unexpected bundled PyTorch"):
         namespace["_check_cpu_torch_tree"](tmp_path)
 

@@ -22,7 +22,7 @@ from torch_fl._platform import build_info, detect_platform
 
 @pytest.fixture
 def graph_device():
-    if detect_platform() in {"cuda", "ppu"} and build_info().native_hosts:
+    if detect_platform() in {"cuda", "ppu", "dcu"} and build_info().native_hosts:
         return torch.device("flagos", torch.flagos.current_device())
     with pytest.raises(NotImplementedError, match="NVIDIA or T-Head Native Host"):
         torch.flagos.CUDAGraph()
@@ -234,3 +234,48 @@ def test_cuda_graph_copy_keeps_buffers_from_another_stream(graph_device):
     finally:
         for ref in storage_refs:
             torch.UntypedStorage._free_weak_ref(ref)
+
+
+def _check_hygon_graph_replays_native_bf16_pointwise():
+    from torch_fl.native_host import enqueue_origins, require_native_enqueues
+
+    require_native_enqueues()
+    device = torch.device("flagos", torch.flagos.current_device())
+    capture_stream = torch.Stream(device=device)
+    replay_stream = torch.Stream(device=device)
+    expected = torch.arange(257, dtype=torch.bfloat16)
+    graph = torch.flagos.CUDAGraph()
+
+    with capture_stream:
+        inputs = expected.to(device)
+
+        def forward():
+            return inputs.neg().neg()
+
+        forward()
+        capture_stream.synchronize()
+        output = graph.capture(forward)
+
+    torch.flagos.empty_cache()
+    for index, stream in enumerate((replay_stream, capture_stream) * 2, start=1):
+        values = expected + index
+        with stream:
+            inputs.copy_(values)
+            graph.replay()
+            stream.synchronize()
+        torch.testing.assert_close(output.cpu(), values, rtol=0, atol=0)
+    graph.reset()
+
+    origins = enqueue_origins()
+    assert origins["native"]
+    assert not origins["python"]
+
+
+@pytest.mark.anyplatform
+def test_hygon_graph_replays_native_bf16_pointwise(pytestconfig):
+    from ._native_host import run_native_host_case
+
+    if detect_platform() == "dcu" and build_info().native_hosts:
+        run_native_host_case(
+            _check_hygon_graph_replays_native_bf16_pointwise, pytestconfig
+        )

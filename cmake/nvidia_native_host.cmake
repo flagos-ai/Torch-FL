@@ -13,6 +13,8 @@
 # limitations under the License.
 
 function(flagos_configure_nvidia_native_host_architectures target)
+  # ATen List_inl.h uses implicit typename in a dependent type in CUDA sources.
+  set_property(TARGET ${target} PROPERTY CUDA_STANDARD 20)
   set(architectures "$ENV{FLAGOS_NVIDIA_CUDA_ARCHITECTURES}")
   if(DEFINED FLAGOS_NVIDIA_CUDA_ARCHITECTURES)
     set(architectures "${FLAGOS_NVIDIA_CUDA_ARCHITECTURES}")

@@ -104,10 +104,11 @@ steps:
     command: python -m pytest tests/unit/test_startup_subprocess.py -v --tb=short
 
   # Keep device-index and restoration coverage on the installed wheel.
+  # Dump Python stacks for slow cases before the group timeout kills pytest.
   - id: multi_device_contracts
     name: Multi-device contracts
     platforms: [hygon, metax, nvidia, thead]
-    command: python -m pytest tests/integration/ -m "multi_device" -v -s --tb=short
+    command: python -m pytest tests/integration/ -m "multi_device" -v -s --tb=short -o faulthandler_timeout=300
 
   # The MUSA runtime preflight. It is deliberately a required check rather than
   # a capability skip, and it runs before the suites it gates so a broken
@@ -139,7 +140,7 @@ steps:
     command: >-
       python -m pytest tests/integration/test_clone_dispatch_case.py
       tests/integration/test_dtype_coverage.py tests/integration/test_ops.py
-      -v -s --tb=short
+      -v -s --tb=short -o faulthandler_timeout=300
 
   # The vendor-backend group: eight selections for nine platforms today.
   #

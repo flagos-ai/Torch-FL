@@ -379,7 +379,7 @@ def test_autotuner_metadata_matches_the_runtime_cache(
         return wrapper.configs
 
     modules = {
-        "flag_gems.flagtune": SimpleNamespace(
+        "flag_gems.flagtune.inference": SimpleNamespace(
             cost_model=SimpleNamespace(runtime_candidates=runtime_candidates)
         ),
         "flag_gems.runtime": SimpleNamespace(TuningMode=TuningMode),

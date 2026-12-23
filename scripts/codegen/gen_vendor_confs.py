@@ -2077,6 +2077,9 @@ NATIVE_TRITON_GAPS = {
     },
     "mthreads": {
         "_conj",
+        # FlagGems 5.5 RC1 captures our PrivateUse1 wrapper, so call_boxed
+        # re-enters the same dispatcher. There is no mudnn eigvals kernel.
+        "_linalg_eigvals",
         "add.Tensor",
         "add_.Tensor",
         # addmm/baddbmm: FlagGems' MThreads matmul kernels lose fp64, and they
@@ -2654,6 +2657,7 @@ METAX_FLAGGEMS_MEASURED = {
     "_native_batch_norm_legit_functional",
     "add.Tensor",
     "add.out",
+    "binary_cross_entropy",
     "binary_cross_entropy_with_logits",
     "linalg_ldl_solve",
     "mm",
@@ -3768,8 +3772,9 @@ def route(
     """
     if op not in registered:
         return "none"
-    # Same hold rule as route_boxing: a FlagGems hold outranks the coverage
-    # sets. The op keeps its vendor kernel (or `none`), never the Python path.
+    # The ordinary MetaX adapter launches the published BCE kernels directly.
+    if vendor == "metax" and op == "binary_cross_entropy" and op in fg_py:
+        return "flaggems"
     if vendor_only(op) or op in flaggems_holds():
         return vendor if op in native else "none"
     if op in fg_cpp:
@@ -4248,7 +4253,9 @@ def native_host_routes(platform: str, base: dict) -> dict:
     # MetaX's ordinary composite measurement does not establish native-host
     # lowering. Qwen's eager attention uses its explicit ops.
     if platform == "metax":
-        routes.update({op: "none" for op in METAX_COMPOSITE_FLAGGEMS})
+        # The BCE launch adapter is specific to ordinary Python hosts.
+        ordinary_only = METAX_COMPOSITE_FLAGGEMS | {"binary_cross_entropy"}
+        routes.update({op: "none" for op in ordinary_only if op in base})
     elif platform == "ascend":
         missing = ASCEND_NATIVE_HOST_ACLNN - (
             routes.keys() & vendor_native_ops(platform)

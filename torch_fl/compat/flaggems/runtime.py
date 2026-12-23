@@ -625,6 +625,7 @@ def prepare_launches(accelerator: str) -> None:
     # the function for the measurement. No-op outside the vendors it was
     # measured on.
     ops.patch_vector_norm(accelerator)
+    ops.patch_metax_amp(accelerator)
 
     # Same window and the same caching rule: these two pick a better FlagGems
     # kernel for a square and for a short last-dim mean, which is what the q/k

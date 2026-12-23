@@ -187,6 +187,30 @@ def test_pow_preserves_values_and_allocates_output(require_ops, exponent):
     assert_exact(output, cpu.pow(exponent))
 
 
+@pytest.mark.parametrize(
+    ("dtype", "aten_dtype", "levels"),
+    [(torch.float16, "Half", 2048), (BF16, "BFloat16", 256)],
+)
+def test_flaggems_uniform_factories_use_the_dtype_grid(
+    routes, dtype, aten_dtype, levels
+):
+    active = routes(aten_dtype)
+    if any(active.get(op) != "flaggems" for op in ("rand", "rand_like")):
+        pytest.skip(f"No FlagGems {dtype} route for both uniform factories")
+
+    source = torch.empty((256, 256), device=DEVICE, dtype=dtype).t()
+    for result in (
+        torch.rand(source.shape, device=DEVICE, dtype=dtype),
+        torch.rand_like(source),
+    ):
+        grid = result.cpu().float().flatten() * levels
+        assert result.device == DEVICE
+        assert result.dtype == dtype
+        assert ((0 <= grid) & (grid < levels)).all()
+        torch.testing.assert_close(grid, grid.round(), rtol=0, atol=0)
+        assert torch.unique(grid).numel() == levels
+
+
 def test_bf16_silu_rounding(require_ops, round_bf16_intermediates):
     require_ops("BFloat16", "silu")
     cpu = torch.tensor([-5.9375, -0.25, 0.0, 0.25, 5.9375], dtype=BF16)
@@ -726,3 +750,46 @@ def test_queued_ops_keep_view_storage_alive(require_ops, use_side_stream):
     stream.synchronize()
     for index, output in enumerate(results):
         assert_exact(output, -(cpu + index).reshape(8, 16))
+
+
+@pytest.mark.skipif(
+    torch_fl._platform.build_info().vendor != "hygon",
+    reason="Checks the Hygon FP64 infinity classification route",
+)
+@pytest.mark.parametrize(
+    "view",
+    [
+        pytest.param(lambda t: t[1], id="dense"),
+        pytest.param(lambda t: t[1].T, id="transposed"),
+        pytest.param(lambda t: t[..., 1], id="offset-strided"),
+        pytest.param(lambda t: t[1, 1:2].expand(3, -1), id="expanded"),
+        pytest.param(lambda t: t[1, 1, 0], id="scalar"),
+        pytest.param(lambda t: t[1, :0], id="empty"),
+        pytest.param(lambda t: torch._neg_view(t[1]), id="lazy-negative"),
+    ],
+)
+def test_hygon_isinf_preserves_fp64_classification(view):
+    largest = torch.finfo(torch.float64).max
+    special = torch.tensor(
+        [
+            float("inf"),
+            -float("inf"),
+            float("nan"),
+            -0.0,
+            1e100,
+            -1e100,
+            largest,
+            -largest,
+        ],
+        dtype=torch.float64,
+    )
+    # The low mantissa bits distinguish these NaNs from infinity.
+    payloads = torch.tensor(
+        [0x7FF0000000000001, -0x000FFFFFFFFFFFFF], dtype=torch.int64
+    ).view(torch.float64)
+    values = torch.cat((special, payloads, torch.zeros(2, dtype=torch.float64)))
+    host = values.reshape(1, 3, 4).repeat(2, 1, 1)
+    expected = torch.isinf(view(host))
+    actual = torch.isinf(view(host.to(DEVICE)))
+    assert actual.stride() == expected.stride()
+    assert_exact(actual, expected)

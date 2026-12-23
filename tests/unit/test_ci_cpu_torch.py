@@ -193,6 +193,102 @@ def test_reintroduced_untracked_plugin(monkeypatch):
         ci.verify("2.10.0")
 
 
+@pytest.mark.parametrize("case", ["ready", "missing", "wrong", "outside", "incomplete"])
+def test_nvidia_toolkit_provisioning(tmp_path, case):
+    import yaml
+
+    image = yaml.safe_load((ROOT / ".github/configs/nvidia.yml").read_text())[
+        "ci_image"
+    ]
+    home = tmp_path / "cuda"
+    tools = home / "bin"
+    tools.mkdir(parents=True)
+    query = tools / "dpkg-query"
+    query.write_text(
+        '#!/bin/bash\n[[ "${!#}" == libcublas-13-3 ]] || exit 1\necho 13.5.1.27-1\n'
+    )
+    query.chmod(0o755)
+    apt = tools / "apt-get"
+    apt.write_text(
+        '#!/bin/bash\necho "$*" >> "$CUDA_HOME/calls"\n'
+        'if [[ "$*" == *install* && -e "$CUDA_HOME/compiler" ]]; then\n'
+        '  mv "$CUDA_HOME/compiler" "$CUDA_HOME/bin/nvcc"\nfi\n'
+    )
+    apt.chmod(0o755)
+    version = "12.9" if case == "wrong" else "13.3"
+    compiler = home / "compiler" if case == "missing" else tools / "nvcc"
+    compiler.write_text(
+        "#!/bin/bash\n"
+        f'if [[ "$1" == --version ]]; then echo "release {version}, V{version}.0"; exit; fi\n'
+        '[[ "$3" == -c ]] && grep -q "cub/version.cuh" "$4" || exit 2\n'
+        + ("exit 1\n" if case == "incomplete" else "exit 0\n")
+    )
+    compiler.chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(ROOT / ".github/scripts/prepare_nvidia_toolkit.sh")],
+        env={
+            "PATH": f"{tools}:/usr/bin:/bin",
+            "GITHUB_ACTIONS": "false" if case == "outside" else "true",
+            "TORCH_FL_CI_IMAGE": image,
+            "CUDA_HOME": str(home),
+            "CUDA_VERSION": "13.3.0",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) == (case in ("ready", "missing")), result.stderr
+    calls = home / "calls"
+    if case in ("missing", "incomplete"):
+        packages = calls.read_text()
+        assert "cuda-nvcc-13-3" in packages
+        assert "libcublas-dev-13-3=13.5.1.27-1" in packages.split()
+        assert "libcurand-dev-13-3" in packages.split()
+        assert "torch" not in packages and "cuda-drivers" not in packages
+    else:
+        assert not calls.exists()
+
+
+def test_nvidia_uses_project_pin_after_setup():
+    import yaml
+
+    hook = (ROOT / ".github/scripts/hooks/set_env_nvidia.sh").read_text()
+    config = yaml.safe_load((ROOT / ".github/configs/nvidia.yml").read_text())
+    version = config["environment_check"]["flagtree"]["version_env"]
+    assert version == "TORCH_FL_FLAGTREE_VERSION"
+    exports = {
+        name
+        for line in hook.splitlines()
+        if line.strip().startswith("export_ci_env ")
+        for name in line.split()[1:]
+    }
+    assert version in exports
+    assert "FLAGTREE_VERSION" not in exports
+
+
+@pytest.mark.parametrize("status", [0, 9])
+def test_nvidia_device_check_preserves_exit_code(tmp_path, status):
+    import yaml
+
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/integration-tests.yml").read_text()
+    )
+    steps = workflow["jobs"]["integration-tests"]["steps"]
+    check = next(s for s in steps if s["name"] == "Check NVIDIA runner devices")
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text(f"#!/bin/sh\necho probe-ran\nexit {status}\n")
+    smi.chmod(0o755)
+    result = subprocess.run(
+        ["/bin/bash", "-eo", "pipefail", "-c", check["run"]],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == status
+    output = result.stdout + result.stderr
+    assert "probe-ran" in output
+    assert ("::error" in output) == bool(status)
+
+
 @pytest.mark.parametrize("actions", ["true", "false"])
 def test_setup_failure_preserves_status_and_hides_command(tmp_path, actions):
     setup = (ROOT / ".github/scripts/set_env.sh").read_text()
@@ -213,7 +309,7 @@ def test_setup_failure_preserves_status_and_hides_command(tmp_path, actions):
     )
 
 
-@pytest.mark.parametrize("vendor", ["ascend", "hygon", "thead"])
+@pytest.mark.parametrize("vendor", ["ascend", "hygon", "metax", "nvidia", "thead"])
 def test_native_host_masks_image_compilers(vendor):
     import yaml
 
