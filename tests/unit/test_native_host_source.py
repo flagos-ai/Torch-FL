@@ -395,6 +395,28 @@ def source_module(tmp_path, monkeypatch):
     return load
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_tensorview_host_binds_device_kernel(source_module, enabled):
+    original = source_module(f"""
+HAS_TENSORVIEW = {enabled}
+if HAS_TENSORVIEW:
+    kernel = object()
+    def helper():
+        return kernel()
+
+def invoke():
+    return helper() if HAS_TENSORVIEW else None
+""")
+    source, _ = build.source_module(original, "fg_aot")
+    generated = {}
+    exec(source, generated)
+    assert ("helper" in generated) == enabled
+    generated["_bind"](
+        lambda value: (lambda: 42) if enabled and value is original.kernel else value
+    )
+    assert generated["invoke"]() == (42 if enabled else None)
+
+
 def test_cached_tile_heuristic_is_compiled(source_module):
     original = source_module(
         """
