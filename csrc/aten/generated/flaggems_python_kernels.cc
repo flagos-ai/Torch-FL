@@ -1536,6 +1536,29 @@ at::Tensor ConstantPadNdKernelPython(const at::Tensor & self, at::IntArrayRef pa
     return at::native::constant_pad_nd(self, pad, value);
   }
 #endif
+#if defined(FLAGOS_ACCEL_ILUVATAR)
+  // FlagGems 5.5 uses min(output rows, 2048 / COLS) for tl.arange.
+  // When the row count wins it must itself be a power of two.
+  if (self.dim() > 1 && pad.size() % 2 == 0 && pad.size() / 2 <= self.sizes().size()) {
+    const auto extent = [&](size_t axis) -> __int128 {
+      const size_t i = 2 * (self.sizes().size() - 1 - axis);
+      __int128 size = self.size(axis);
+      if (i < pad.size()) size += static_cast<__int128>(pad[i]) + pad[i + 1];
+      return size;
+    };
+    const auto width = extent(self.dim() - 1);
+    int64_t cols = 64;
+    while (cols < 1024 && 4 * cols < width) cols *= 2;
+    const int64_t limit = 2048 / cols;
+    __int128 rows = 1;
+    for (int64_t d = 0; d < self.dim() - 1 && rows > 0 && rows < limit; ++d) {
+      rows *= extent(d);
+    }
+    if (width > 0 && rows > 0 && rows < limit && (rows & (rows - 1))) {
+      return at::native::constant_pad_nd(self, pad, value);
+    }
+  }
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   return at::native::constant_pad_nd(self, pad, value);
 #else
