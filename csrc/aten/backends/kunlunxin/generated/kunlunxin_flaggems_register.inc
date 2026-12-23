@@ -20,7 +20,7 @@
 //
 // Do not hand-edit. Regenerate after changing that set:
 //   python3 scripts/codegen/codegen_kunlunxin_flaggems.py
-// Total: 242 ops registered here, 43 further FlagGems ops already claimed by kunlunxin_register.inc.
+// Total: 242 ops registered here, 44 further FlagGems ops already claimed by kunlunxin_register.inc.
 
   m.impl("_prelu_kernel", WrapperPrivPreluKernel);
   m.impl("abs", WrapperAbs);
