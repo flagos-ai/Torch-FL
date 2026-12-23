@@ -901,6 +901,14 @@ at::Tensor AngleKernelPython(const at::Tensor & self) {
 
 static TypedSourceSlot AnyFnSource("aten::any", "flag_gems.any", "b503a66f726a79002af2cf9d064c07d715950ae8dd5160cff717e14db2f95d86", "{\"abi\": \"b503a66f726a79002af2cf9d064c07d715950ae8dd5160cff717e14db2f95d86\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.any\", \"op\": \"aten::any\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AnyKernelPython(const at::Tensor & self) {
+#if defined(USE_DCU)
+  if (self.numel() == 0) {
+    auto mask = at::native::make_dim_mask(std::nullopt, self.dim(), true);
+    auto shape = at::native::shape_from_dim_mask(self, mask, false);
+    auto dtype = self.scalar_type() == at::kByte ? at::kByte : at::kBool;
+    return at::zeros(shape, self.options().dtype(dtype));
+  }
+#endif
   auto result = AnyFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.any", {self}); }, static_cast<const at::Tensor&>(self));
   UnboxToFlagos(result);
   return result;
@@ -908,6 +916,14 @@ at::Tensor AnyKernelPython(const at::Tensor & self) {
 
 static TypedSourceSlot AnyDimFnSource("aten::any.dim", "flag_gems.any_dim", "8721580fb6f17f487c034e58c0cc11965b6ee9d8d5b3d971a425d26581defd69", "{\"abi\": \"8721580fb6f17f487c034e58c0cc11965b6ee9d8d5b3d971a425d26581defd69\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.any_dim\", \"op\": \"aten::any.dim\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AnyDimKernelPython(const at::Tensor & self, int64_t dim, bool keepdim) {
+#if defined(USE_DCU)
+  if (self.numel() == 0) {
+    auto mask = at::native::make_dim_mask(at::IntArrayRef(dim), self.dim(), true);
+    auto shape = at::native::shape_from_dim_mask(self, mask, keepdim);
+    auto dtype = self.scalar_type() == at::kByte ? at::kByte : at::kBool;
+    return at::zeros(shape, self.options().dtype(dtype));
+  }
+#endif
   auto result = AnyDimFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.any_dim", {self, dim, keepdim}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const bool&>(keepdim));
   UnboxToFlagos(result);
   return result;
@@ -915,6 +931,14 @@ at::Tensor AnyDimKernelPython(const at::Tensor & self, int64_t dim, bool keepdim
 
 static TypedSourceSlot AnyDimsFnSource("aten::any.dims", "flag_gems.any_dims", "f4dc575594897fd21d5dcdb2cc9aa58de7c18e12b06244d73addfa246fe9d2c3", "{\"abi\": \"f4dc575594897fd21d5dcdb2cc9aa58de7c18e12b06244d73addfa246fe9d2c3\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::OptionalIntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.any_dims\", \"op\": \"aten::any.dims\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AnyDimsKernelPython(const at::Tensor & self, at::OptionalIntArrayRef dim, bool keepdim) {
+#if defined(USE_DCU)
+  if (self.numel() == 0) {
+    auto mask = at::native::make_dim_mask(dim, self.dim(), true);
+    auto shape = at::native::shape_from_dim_mask(self, mask, keepdim);
+    auto dtype = self.scalar_type() == at::kByte ? at::kByte : at::kBool;
+    return at::zeros(shape, self.options().dtype(dtype));
+  }
+#endif
 #if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
   return TheadAnyDims(self, dim, keepdim);
 #endif
@@ -4214,6 +4238,9 @@ static TypedSourceSlot NllLossForwardFnSource("aten::nll_loss_forward", "flag_ge
 
 static TypedSourceSlot NonzeroFnSource("aten::nonzero", "flag_gems.nonzero", "93ab30f762b178906fe086c4e9a6b202461bde0b3fa79e4eac7efb944e84a15e", "{\"abi\": \"93ab30f762b178906fe086c4e9a6b202461bde0b3fa79e4eac7efb944e84a15e\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.nonzero\", \"op\": \"aten::nonzero\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor NonzeroKernelPython(const at::Tensor & self) {
+#if defined(USE_DCU)
+  if (self.numel() == 0) return at::empty({0, self.dim()}, self.options().dtype(at::kLong));
+#endif
   auto result = NonzeroFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.nonzero", {self}); }, static_cast<const at::Tensor&>(self));
   UnboxToFlagos(result);
   return result;
@@ -5529,6 +5556,18 @@ at::Tensor ThresholdBackwardKernelPython(const at::Tensor & grad_output, const a
 
 static TypedSourceSlot TopkFnSource("aten::topk", "flag_gems.topk", "74df9c68c31d90e5a9288f13f37f9f16ab65d4db2fcef5f2a57eb5322532aa96", "{\"abi\": \"74df9c68c31d90e5a9288f13f37f9f16ab65d4db2fcef5f2a57eb5322532aa96\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.topk\", \"op\": \"aten::topk\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor> TopkKernelPython(const at::Tensor & self, int64_t k, int64_t dim, bool largest, bool sorted) {
+#if defined(USE_DCU)
+  // Padding can tie real infinities in the published FP32 selector.
+  if (self.dim() > 0 && self.scalar_type() == at::kFloat && k > 0) {
+    const auto width = self.size(dim);
+    TORCH_CHECK(k <= width, "selected index k out of range");
+    if ((width & (width - 1)) != 0) {
+      auto [values, indices] = at::sort(self, dim, largest);
+      if (k == width) return {values, indices};
+      return {values.narrow(dim, 0, k).clone(), indices.narrow(dim, 0, k).clone()};
+    }
+  }
+#endif
   auto result = TopkFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems.topk", {self, k, dim, largest, sorted}, 2); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(k), static_cast<const int64_t&>(dim), static_cast<const bool&>(largest), static_cast<const bool&>(sorted));
   UnboxToFlagos(result[0]);
   UnboxToFlagos(result[1]);

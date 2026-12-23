@@ -31,6 +31,53 @@ OPERATORS = {"argmin": "argmin", "max": "max.dim", "min": "min.dim"}
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("width,k", [(100, 100), (100, 7), (128, 128), (257, 65)])
+@pytest.mark.parametrize("largest", [True, False])
+def test_topk_infinite_ties_use_real_indices(width, k, largest):
+    host = torch.full((1, width), -math.inf if largest else math.inf)
+    host[0, :3] = torch.tensor([0.3, 2.0, 1.0])
+    values, indices = host.to(DEVICE).topk(k, largest=largest)
+    assert values.device == indices.device == DEVICE
+    assert indices.dtype == torch.long and indices.shape == (1, k)
+    # Tied elements may appear in any order. Each index must name a real lane.
+    ids = indices.cpu()
+    assert ((ids >= 0) & (ids < width)).all()
+    assert ids.unique().numel() == k
+    torch.testing.assert_close(values.cpu(), host.gather(1, ids))
+    torch.testing.assert_close(values.cpu(), host.topk(k, largest=largest).values)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.bool, torch.uint8])
+def test_empty_any_reduction_identity(dtype):
+    host = torch.empty((2, 0, 3), dtype=dtype)
+    data = host.to(DEVICE)
+    for kwargs in ({}, {"dim": -2}, {"dim": (0, 1), "keepdim": True}, {"dim": ()}):
+        result = data.any(**kwargs)
+        assert result.device == DEVICE
+        torch.testing.assert_close(result.cpu(), host.any(**kwargs))
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("shape", [(0,), (2, 0), (2, 0, 3)])
+def test_empty_nonzero_rank(shape):
+    host = torch.empty(shape, dtype=torch.bool)
+    result = host.to(DEVICE).nonzero()
+    assert result.device == DEVICE
+    torch.testing.assert_close(result.cpu(), host.nonzero())
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("stable", [False, True])
+def test_empty_sort_dimension(stable):
+    host = torch.empty((2, 0), dtype=torch.long)
+    result = host.to(DEVICE).sort(stable=stable)
+    for actual, expected in zip(result, host.sort(stable=stable), strict=True):
+        assert actual.device == DEVICE
+        torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("transpose", [False, True])
 def test_full_min_preserves_multidimensional_values(transpose):
     host = torch.arange(-12, 12, dtype=torch.float32).reshape(4, 6) / 4

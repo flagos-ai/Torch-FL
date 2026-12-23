@@ -1640,6 +1640,28 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        if op in ("any", "any.dim", "any.dims"):
+            dims, keep = {
+                "any": ("std::nullopt", "false"),
+                "any.dim": ("at::IntArrayRef(dim)", "keepdim"),
+                "any.dims": ("dim", "keepdim"),
+            }[op]
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  if (self.numel() == 0) {\n"
+                f"    auto mask = at::native::make_dim_mask({dims}, self.dim(), true);\n"
+                f"    auto shape = at::native::shape_from_dim_mask(self, mask, {keep});\n"
+                "    auto dtype = self.scalar_type() == at::kByte ? at::kByte : at::kBool;\n"
+                "    return at::zeros(shape, self.options().dtype(dtype));\n"
+                "  }\n"
+                "#endif\n"
+            )
+        if op == "nonzero":
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  if (self.numel() == 0) return at::empty({0, self.dim()}, self.options().dtype(at::kLong));\n"
+                "#endif\n"
+            )
         if op == "any.dims":
             prelude += (
                 "#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)\n"
@@ -2087,6 +2109,21 @@ def gen_flaggems_python_kernel(
                 "    const auto reciprocal = 1.0 / other.item<double>();\n"
                 "    auto result = at::mul(self.to(accumulation), reciprocal).to(dtype);\n"
                 "    return RestorePointwiseLayout(self, std::move(result));\n"
+                "  }\n"
+                "#endif\n"
+            )
+        elif op == "topk":
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  // Padding can tie real infinities in the published FP32 selector.\n"
+                "  if (self.dim() > 0 && self.scalar_type() == at::kFloat && k > 0) {\n"
+                "    const auto width = self.size(dim);\n"
+                '    TORCH_CHECK(k <= width, "selected index k out of range");\n'
+                "    if ((width & (width - 1)) != 0) {\n"
+                "      auto [values, indices] = at::sort(self, dim, largest);\n"
+                "      if (k == width) return {values, indices};\n"
+                "      return {values.narrow(dim, 0, k).clone(), indices.narrow(dim, 0, k).clone()};\n"
+                "    }\n"
                 "  }\n"
                 "#endif\n"
             )
@@ -3625,7 +3662,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("add.Tensor", "functional_pure", {"alpha"}),
         ("mse_loss_backward", "functional_pure", set()),
         ("relu", "functional_pure", set()),
+        ("any", "functional_pure", set()),
+        ("any.dim", "functional_pure", set()),
         ("any.dims", "functional_pure", set()),
+        ("nonzero", "functional_pure", set()),
+        ("topk", "tuple_return", set()),
         ("div.Tensor", "functional_pure", set()),
         ("isin.Tensor_Tensor", "functional_pure", {"assume_unique", "invert"}),
         ("div.out", "out_variant_gemsout", set()),
@@ -3706,7 +3747,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "add.Tensor": "add",
                 "mse_loss_backward": "mse_loss_backward",
                 "relu": "relu",
+                "any": "any",
+                "any.dim": "any_dim",
                 "any.dims": "any_dims",
+                "nonzero": "nonzero",
+                "topk": "topk",
                 "div.Tensor": "true_divide",
                 "isin.Tensor_Tensor": "isin",
                 "div.out": "true_divide_out",
