@@ -14,6 +14,7 @@
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -245,9 +246,12 @@ bool MpsSupportsClampDtype(
   if (!MpsSupportsUnaryDtype(dtype)) {
     return false;
   }
+  // The graph cache key uses NaN for a missing bound. Explicit NaN bounds
+  // use the existing ATen result so their behavior cannot depend on the cache.
   for (const auto& bound : {min, max}) {
     if (bound.has_value() &&
         (bound->isComplex() ||
+         (bound->isFloatingPoint() && std::isnan(bound->toDouble())) ||
          (c10::isIntegralType(dtype, /*includeBool=*/false) &&
           !c10::isIntegralType(bound->type(), /*includeBool=*/false)))) {
       return false;
