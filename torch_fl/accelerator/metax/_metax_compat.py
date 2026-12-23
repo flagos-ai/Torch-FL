@@ -66,7 +66,9 @@ def _load_mcruntime(metax_path):
     if not os.path.isfile(lib_path):
         return None
     try:
-        return ctypes.CDLL(lib_path)
+        # Expose libmcruntime.so globally so Triton's dynamically loaded launcher
+        # DSOs can resolve mcModuleLaunchKernel under CPU Torch.
+        return ctypes.CDLL(lib_path, mode=ctypes.RTLD_GLOBAL)
     except OSError:
         return None
 
