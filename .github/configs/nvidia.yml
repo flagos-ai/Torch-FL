@@ -47,8 +47,11 @@ integration_environment:
   FLAGCICD_NATIVE_HOST_DEFAULT: "1"
   TORCH_FL_CI_NATIVE_HOST_CACHE: "1"
 
+# Keep image startup hooks from shadowing the pinned FlagTree wheel during builds.
 container_options: >-
   --gpus all
+  --tmpfs /opt/flagtree:ro,size=1m
+  --tmpfs /opt/triton:ro,size=1m
   --ipc=host
   --shm-size=512g
   --ulimit memlock=-1

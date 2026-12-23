@@ -309,7 +309,7 @@ def test_setup_failure_preserves_status_and_hides_command(tmp_path, actions):
     )
 
 
-@pytest.mark.parametrize("vendor", ["ascend", "hygon", "thead"])
+@pytest.mark.parametrize("vendor", ["ascend", "hygon", "nvidia", "thead"])
 def test_native_host_masks_image_compilers(vendor):
     import yaml
 
