@@ -85,6 +85,7 @@ FLAGGEMS_ROUTING_CALLS = {
     "sigmoid": "torch.sigmoid(a)",
     "gelu": "torch.nn.functional.gelu(a)",
     "silu": "torch.nn.functional.silu(a)",
+    "binary_cross_entropy": "torch.nn.functional.binary_cross_entropy(p, q)",
     "all": "torch.all(a)",
     "any": "torch.any(a)",
     "amax": "torch.amax(a, 1)",
@@ -117,7 +118,6 @@ _HYGON_FLAGGEMS_PINNED_OFF = ("scatter_add_", "mean", "native_batch_norm")
 #: ``tests/integration/ops/test_dcu_flaggems_pinned_routes.py``.
 FLAGGEMS_PINNED_OFF: dict[str, tuple[str, ...]] = {
     "metax": (
-        "binary_cross_entropy",
         "binary_cross_entropy.out",
         "hardtanh_backward",
         "igammac",
@@ -217,8 +217,8 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # The P800 survey excludes recursive eigvals and invalid LDL factors.
     # See KUNLUNXIN_FLAGGEMS_MEASURED for the admission criteria.
     "kunlunxin": 252,
-    # Includes the C550 AMP, ReLU and functional/out pointwise routes.
-    "metax": 587,
+    # Includes the C550 AMP routes (including BCE), ReLU and pointwise routes.
+    "metax": 588,
     # 0: the apple conf routes no operator to FlagGems -- its native MPSGraph
     # kernels serve what it accelerates and the rest reaches cpu_fallback.
     "apple": 0,
