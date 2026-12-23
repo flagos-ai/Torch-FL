@@ -20,6 +20,43 @@ import types
 from . import runtime
 
 
+def fill_uniform(out, low, high, seed: int, offset: int):
+    """Use the caller's reservation without touching the default generator."""
+    import triton
+    from flag_gems.ops.uniform import UNROLL, uniform_kernel
+
+    target = out if out.is_contiguous() else out.contiguous()
+    count = target.numel()
+
+    def grid(meta):
+        return (triton.cdiv(count, meta["BLOCK"] * UNROLL),)
+
+    uniform_kernel[grid](target, count, seed, offset, low, high)
+    if target is not out:
+        out.copy_(target)
+    return out
+
+
+def fill_randn(out, seed: int):
+    """Fill a Hygon tensor using a seed reserved from the caller's generator."""
+    import torch
+    import triton
+    from flag_gems.ops.randn import UNROLL, randn_kernel
+
+    complex_output = out.is_complex()
+    parts = torch.view_as_real(out) if complex_output else out
+    count = parts.numel()
+
+    def grid(meta):
+        return (triton.cdiv(count, meta["BLOCK"] * UNROLL),)
+
+    randn_kernel[grid](parts, count, seed, 0)
+    if complex_output:
+        # PyTorch's complex standard normal has variance 1/2 per component.
+        return torch.view_as_complex(parts * (2**-0.5))
+    return out
+
+
 def _is_philox_binding(func) -> bool:
     """Is ``func`` the bridge's patched seed function, from any torch_fl copy?"""
     handle = getattr(func, "__self__", None)

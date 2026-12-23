@@ -46,7 +46,12 @@ reported `vendor='kunlunxin' name='flagos'`.
 
 import ast
 import re
+import runpy
+import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = REPO_ROOT / "torch_fl/compat/flaggems/runtime.py"
@@ -111,6 +116,39 @@ def test_the_realignment_runs_only_after_importing_flag_gems():
     called = body.index("patch_klx_flag_gems_device_name()")
     assert imported < called
     assert "else:" in body[imported:called]
+
+
+@pytest.mark.parametrize(
+    "module",
+    ["_kunlunxin.ops.randperm", "flag_gems.runtime.backend._kunlunxin.ops.randperm"],
+)
+def test_restores_only_the_kunlunxin_factory_wrapper(monkeypatch, module):
+    def native():
+        return "native"
+
+    def specialized():
+        return "specialized"
+
+    torch = SimpleNamespace(randperm=specialized)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(
+        sys.modules,
+        module,
+        SimpleNamespace(
+            _kunlunxin_randperm_dispatch=specialized,
+            _torch_randperm=native,
+        ),
+    )
+    restore = runpy.run_path(str(COMPAT))["restore_klx_torch_randperm"]
+    restore()
+    assert torch.randperm is native
+
+    def unrelated():
+        return "user factory"
+
+    torch.randperm = unrelated
+    restore()
+    assert torch.randperm is unrelated
 
 
 def test_the_shim_forwards_only_the_entry_points_flaggems_calls():

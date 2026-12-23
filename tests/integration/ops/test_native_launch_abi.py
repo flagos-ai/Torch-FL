@@ -38,6 +38,42 @@ def test_installed_backend_contract_matches_the_built_adapter():
     assert torch_fl.native_host.audit()["backend"] == record
 
 
+def test_cached_vector_norm_config_enqueues_natively_on_first_specialization(
+    monkeypatch,
+):
+    from triton import cdiv
+
+    native_host = torch_fl.native_host
+    hosts = native_host._hosts
+    provider = importlib.import_module("flag_gems.ops.vector_norm")
+    entry = provider.l2_norm_kernel
+    # Admit the published kernel and give the test an independent launch cache.
+    hosts.resolve(entry)
+    kernel = hosts.runtime.KernelEntry(entry, entry, compile_before_enqueue=True)
+    rows, columns = 13, 127
+    source = torch.arange(rows * columns, dtype=torch.float32).reshape(rows, columns)
+    source = (source.remainder(17) / 8).bfloat16()
+    value = source.to("flagos")
+    output = torch.empty(rows, dtype=value.dtype, device=value.device)
+    tuner = entry.fn
+    config = tuner.configs[-1]
+    tuning_key = (rows, columns, str(value.dtype), str(output.dtype))
+    monkeypatch.setitem(tuner.cache, tuning_key, config)
+
+    before = native_host.enqueue_origins()
+    kernel.run(
+        value, output, rows, columns, grid=lambda meta: (cdiv(rows, meta["BLOCK_M"]),)
+    )
+    after = native_host.enqueue_origins()
+
+    torch.testing.assert_close(output.cpu(), torch.linalg.vector_norm(source, dim=-1))
+    assert after["python"] == before["python"]
+    assert (
+        after["native"]["l2_norm_kernel"]
+        == before["native"].get("l2_norm_kernel", 0) + 1
+    )
+
+
 @pytest.mark.parametrize(
     "kind,value",
     [
@@ -182,7 +218,11 @@ def _cache(signature, args, kwargs):
         raise RuntimeError("unexpected native key miss")
 
     return launcher.register_script_kernel(
-        SimpleNamespace(native_cache=cache, run=miss)
+        SimpleNamespace(
+            native_cache=cache,
+            prepare_native=lambda *_args, **_kwargs: False,
+            run=miss,
+        )
     )
 
 
@@ -256,9 +296,20 @@ def test_zero_grid_descriptor_representations_match_the_original_key(packed):
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_mm_uses_current_shapes_addresses_and_streams(dtype):
+def test_mm_uses_current_shapes_addresses_and_streams(dtype, request):
     hosts = torch_fl.native_host._hosts
     before = torch_fl.native_host.audit()["host_artifacts"]
+    # Select the typed FlagGems host through a reduction policy that rules
+    # out the native cuBLAS adapter.
+    matmul = torch.backends.cuda.matmul
+    precision = "bf16" if dtype == torch.bfloat16 else "fp16"
+    reduction = f"allow_{precision}_reduced_precision_reduction"
+    previous_policy = (
+        getattr(matmul, reduction),
+        getattr(matmul, f"{reduction}_split_k"),
+    )
+    request.addfinalizer(lambda: setattr(matmul, reduction, previous_policy))
+    setattr(matmul, reduction, (False, False))
     stream = torch.Stream(device="flagos:0")
     retained = []
     with torch.no_grad(), stream:
