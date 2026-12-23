@@ -102,7 +102,8 @@ at::Tensor DecodeFp4Nibbles(const at::Tensor& raw, bool rhs) {
   return at::stack({decoded_low, decoded_high}, rhs ? -2 : -1);
 }
 
-#if defined(USE_DCU)
+#if defined(USE_DCU) || defined(USE_MACA)
+// CPU Torch has no CUDA copy stub for FP8. Decode on the original device.
 at::Tensor DecodeFp8OnDevice(const at::Tensor& input) {
   const auto format = GetFormatSpec(*FormatForDtype(input.scalar_type()));
   const auto raw = input.view(c10::kByte);
@@ -151,7 +152,7 @@ at::Tensor DecodeFp8OnDevice(const at::Tensor& input) {
 #endif
 
 at::Tensor CastMatrixToBfloat16(const at::Tensor& input) {
-#if defined(USE_DCU)
+#if defined(USE_DCU) || defined(USE_MACA)
   if (IsFp8(input.scalar_type())) {
     return DecodeFp8OnDevice(input);
   }
