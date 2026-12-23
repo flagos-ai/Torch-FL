@@ -3248,12 +3248,13 @@ at::Tensor& IndexAddOutKernelGcu(const at::Tensor& self, int64_t dim, const at::
     return out;
   }
   // Keep the destination separate until duplicate indices have been accumulated.
-  at::DimVector shape(input.dim(), 1);
-  shape[axis] = index.numel();
-  auto indices = index.to(at::kLong).reshape(shape).expand(sizes).contiguous();
   auto updates = values.contiguous();
   if (!alpha.equal(1)) updates = updates.mul(alpha).to(self.scalar_type());
-  auto result = at::scatter_reduce(input.contiguous(), axis, indices, updates, "sum", true);
+  const auto rows = updates.movedim(axis, 0).contiguous();
+  const auto sums = at::embedding_dense_backward(
+      rows.reshape({index.numel(), -1}), index.reshape({-1}), input.size(axis), -1, false);
+  const auto delta = sums.reshape(input.movedim(axis, 0).sizes()).movedim(0, axis);
+  auto result = at::add(input, delta);
   out.copy_(result.reshape(self.sizes()));
   return out;
 }

@@ -488,9 +488,17 @@ except ImportError:
 # ============================================================================
 
 
-def index_add_out_template(backend, scatter):
+def index_add_out_template(backend, scatter, *, expand_indices=True):
     """ATen delegates both index_add and index_add_ to this structured out op."""
-    return """\
+    indices = ""
+    if expand_indices:
+        indices = (
+            "  at::DimVector shape(input.dim(), 1);\n"
+            "  shape[axis] = index.numel();\n"
+            "  auto indices = index.to(at::kLong).reshape(shape).expand(sizes).contiguous();\n"
+        )
+    return (
+        """\
 at::Tensor& {kernel}(const at::Tensor& self, int64_t dim, const at::Tensor& index,
                     const at::Tensor& source, const at::Scalar& alpha, at::Tensor& out) {{
   TORCH_CHECK(self.device() == source.device() && self.device() == index.device() &&
@@ -516,10 +524,7 @@ at::Tensor& {kernel}(const at::Tensor& self, int64_t dim, const at::Tensor& inde
     return out;
   }}
   // Keep the destination separate until duplicate indices have been accumulated.
-  at::DimVector shape(input.dim(), 1);
-  shape[axis] = index.numel();
-  auto indices = index.to(at::kLong).reshape(shape).expand(sizes).contiguous();
-  auto updates = values.contiguous();
+@INDICES@  auto updates = values.contiguous();
   if (!alpha.equal(1)) updates = updates.mul(alpha).to(self.scalar_type());
   @SCATTER@
   out.copy_(result.reshape(self.sizes()));
@@ -527,7 +532,10 @@ at::Tensor& {kernel}(const at::Tensor& self, int64_t dim, const at::Tensor& inde
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::@BACKEND@, {kernel})
-""".replace("@BACKEND@", backend).replace("@SCATTER@", scatter)
+""".replace("@BACKEND@", backend)
+        .replace("@INDICES@", indices)
+        .replace("@SCATTER@", scatter)
+    )
 
 
 def schema_to_cpp_name(op_name: str) -> Tuple[str, str]:
