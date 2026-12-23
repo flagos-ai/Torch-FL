@@ -116,6 +116,10 @@ fi
 # still-progressing download is not killed early; this is independent of the
 # index-url choice and applies regardless of which index ends up serving it.
 export PIP_DEFAULT_TIMEOUT=120
+# Keep pip's nested network retries within the hardware job budget.
+PIP_RETRY_TIMEOUT=60
+PIP_RETRY_RETRIES=2
+PIP_RETRY_MAX_ATTEMPTS=2
 
 # --- Reaching a host around the runner's HTTP proxy --------------------------
 # This pod's proxy refuses the CONNECT to resource.flagos.net, which is why the
@@ -128,7 +132,7 @@ export PIP_DEFAULT_TIMEOUT=120
 # and wheel (the setuptools wheel-build backend used by `python -m build
 # --wheel --no-isolation` requires it; ensurepip on this image does not
 # provide it).
-"$VENV_PYTHON" -m pip install --index-url "$PIP_INDEX_URL" cmake patchelf build wheel
+pip_retry --index-url "$PIP_INDEX_URL" cmake patchelf build wheel
 install_cpu_torch
 if [[ "$CI_STAGE" == "integration" ]]; then
   # sentencepiece + tiktoken: the Qwen3 inference/training tests load the model
@@ -148,14 +152,14 @@ if [[ "$CI_STAGE" == "integration" ]]; then
   # picks whichever of those two failure modes is currently latest on PyPI, so
   # both ends must stay pinned. Revisit the upper bound once upstream ships a
   # fix for the 5.x regression.
-  "$VENV_PYTHON" -m pip install --index-url "$PIP_INDEX_URL" \
+  pip_retry --index-url "$PIP_INDEX_URL" \
     pytest "transformers>=4.51,<5" sentencepiece tiktoken protobuf
   # FlagGems' pure Python deps. The CI image lacks them (sqlalchemy/PyYAML/
   # packaging -- not in the image site-packages, verified by import failure).
   # numpy ships with the stock +cpu torch wheel installed above, so it is not
   # re-pinned here to avoid a numpy/torch version clash. Versions follow
   # FlagGems' pyproject.toml dependencies.
-  "$VENV_PYTHON" -m pip install --index-url "$PIP_INDEX_URL" \
+  pip_retry --index-url "$PIP_INDEX_URL" \
     "packaging>=26.0" "PyYAML==6.0.1" "sqlalchemy==2.0.48"
 fi
 

@@ -242,6 +242,12 @@ pip_retry() {
   local python_exe="${PIP_RETRY_PYTHON:-${VENV_PYTHON:-python}}"
   local timeout="${PIP_RETRY_TIMEOUT:-300}"
   local max_attempts="${PIP_RETRY_MAX_ATTEMPTS:-5}"
+  local retries="${PIP_RETRY_RETRIES:-10}"
+  local origin="${BASH_SOURCE[1]:-shell}" detail=""
+  origin="${origin##*/}:${BASH_LINENO[0]}"
+  if [[ "${GITHUB_ACTIONS:-}" == true && -n "${PIP_RETRY_RETRIES:-}" ]]; then
+    echo "::notice::Starting pip install at $origin"
+  fi
   local -a extra=()
   if [[ "${PIP_RETRY_NO_CACHE:-1}" == "1" ]]; then
     extra+=(--no-cache-dir)
@@ -271,21 +277,31 @@ pip_retry() {
     # networks: the FlagTree wheel is hundreds of MB, and pip's default timeout
     # (15s) and retries (5) are not enough when the mirror link drops
     # mid-download.
-    if "$python_exe" -m pip install --retries 10 --timeout "$timeout" \
+    if "$python_exe" -m pip install --retries "$retries" --timeout "$timeout" \
       ${extra[@]+"${extra[@]}"} "$@" 2>&1 | tee "$log_file"; then
       break
     fi
+    # Keep annotations useful even when the runner loses its log archive.
+    # Only emit fixed categories, never package arguments or index URLs.
+    detail="$origin"
+    if grep -qiE 'ReadTimeout|timed out|TimeoutError' "$log_file"; then
+      detail="$origin (network timeout)"
+    elif grep -qiE 'No space left on device' "$log_file"; then
+      detail="$origin (disk full)"
+    elif grep -qiE 'No matching distribution|ResolutionImpossible' "$log_file"; then
+      detail="$origin (dependency resolution)"
+    fi
     if pip_error_is_permanent "$log_file"; then
-      echo "::error::pip install hit an error that retrying cannot fix ($(pip_permanent_error_reason "$log_file")), and gave up after ${attempt} attempt(s): $*"
+      echo "::error::pip install hit an error that retrying cannot fix ($(pip_permanent_error_reason "$log_file")), and gave up after ${attempt} attempt(s): $detail"
       rm -f "$log_file"
       return 1
     fi
     if (( attempt >= max_attempts )); then
-      echo "::error::pip install failed after $attempt attempts: $*"
+      echo "::error::pip install failed after $attempt attempts: $detail"
       rm -f "$log_file"
       return 1
     fi
-    echo "::warning::pip install attempt $attempt failed; retrying: $*"
+    echo "::warning::pip install attempt $attempt failed; retrying: $detail"
     attempt=$((attempt + 1))
     sleep 10
   done

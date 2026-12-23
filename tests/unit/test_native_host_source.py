@@ -142,9 +142,7 @@ def test_nvidia_plain_autotuner_reuses_only_known_configs(
         LibTuner=type("LibTuner", (), {}),
         LibTunerRunMode=Enum("LibTunerRunMode", "NORMAL"),
     )
-    monkeypatch.setitem(
-        sys.modules, "flag_gems.flagtune", types.SimpleNamespace(cost_model=None)
-    )
+    monkeypatch.setitem(sys.modules, "flag_gems.flagtune.inference", None)
     monkeypatch.setitem(
         sys.modules, "flag_gems.runtime", types.SimpleNamespace(TuningMode=None)
     )
@@ -172,6 +170,54 @@ def test_nvidia_plain_autotuner_reuses_only_known_configs(
 
     config = kernel.autotuner_config(tuner, (tensor,), {"N": width, "grid": (1,)})
     assert getattr(config, "tile", None) == expected
+
+
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_flagtune_inference_candidates(native_kernel_runtime, monkeypatch, count):
+    mode = Enum("TuningMode", "DEFAULT COST_MODEL")
+    libentry = types.SimpleNamespace(
+        LibTuner=type("LibTuner", (), {}),
+        LibTunerRunMode=Enum("LibTunerRunMode", "NORMAL"),
+    )
+    monkeypatch.setitem(sys.modules, "flag_gems.utils.libentry", libentry)
+    monkeypatch.setitem(
+        sys.modules, "flag_gems.runtime", types.SimpleNamespace(TuningMode=mode)
+    )
+    tuner = libentry.LibTuner()
+    tuner.arg_names = ("x", "N")
+    tuner.configs = []
+    tuner.cache = {}
+    tuner.get_key = lambda named: named["N"]
+    tuner._flagtune_op_name = "mm"
+    tuner._flagtune_mode = mode.DEFAULT
+    args, options = (object(),), {"N": 32, "grid": (1,)}
+    configs = [types.SimpleNamespace(pre_hook=None) for _ in range(count)]
+
+    def apply(device, values, kwargs):
+        assert (device, values, kwargs) == (0, args, options)
+        tuner._flagtune_mode = mode.COST_MODEL
+
+    def candidates(wrapper, op, kwargs):
+        assert (wrapper, op, kwargs) == (tuner, "mm", options)
+        if not configs:
+            raise RuntimeError("empty candidate domain")
+        return configs
+
+    model = types.SimpleNamespace(runtime_candidates=candidates)
+    monkeypatch.setitem(
+        sys.modules,
+        "flag_gems.flagtune.inference",
+        types.SimpleNamespace(cost_model=model),
+    )
+    entry = types.SimpleNamespace(
+        arg_names=tuner.arg_names,
+        jit_function=types.SimpleNamespace(params=()),
+        _has_flagtune_tuner=True,
+        _apply_flagtune=apply,
+    )
+    kernel = native_kernel_runtime.KernelEntry(entry, entry, permit_single_config=True)
+    result = kernel.autotuner_config(tuner, args, options)
+    assert result is (configs[0] if count == 1 else None)
 
 
 @pytest.mark.parametrize("accelerator", ["metax", "cuda", "ascend"])
