@@ -62,8 +62,11 @@ container_volumes: []
 integration_environment:
   TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: "0"
 
+# Keep integration steps on the FlagTree wheel verified in the virtual environment.
 container_options: >-
   --privileged
+  --tmpfs /opt/flagtree:ro,size=1m
+  --tmpfs /opt/triton:ro,size=1m
   --ipc=host
   --shm-size=512g
   --ulimit memlock=-1
