@@ -1435,21 +1435,10 @@ def gen_flaggems_python_kernel(
                 "  return TheadAnyDims(self, dim, keepdim);\n"
                 "#endif\n"
             )
-        if op == "mse_loss_backward":
-            # 5.5.0rc1 indexes grad_output by input offset even for a scalar loss.
-            prelude += (
-                "#if defined(USE_MACA)\n"
-                "  if (self.numel() == 0) return at::empty_like(self);\n"
-                "  if (grad_output.numel() == 1 && self.numel() != 1) {\n"
-                "    auto dense = grad_output.expand(self.sizes()).contiguous();\n"
-                '    return CallPythonOp_Generic("flag_gems.mse_loss_backward", {dense, self, target, reduction});\n'
-                "  }\n"
-                "#endif\n"
-            )
         if op == "relu":
             # FlagGems 5.5 selects zero for NaN. Preserve NaNs and signed zero.
             prelude += (
-                "#if defined(USE_MACA)\n"
+                "#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA)\n"
                 "  if (self.is_floating_point())\n"
                 "    return at::where(self.lt(0), at::zeros_like(self), self);\n"
                 "#endif\n"
@@ -2230,6 +2219,17 @@ def gen_flaggems_python_kernel(
         # The published kernel uses linear source offsets, including when
         # CatBackward provides a gradient view with gaps between rows.
         layout_prelude += "  const auto grad_output_c = grad_output.contiguous();\n"
+        layout_names["grad_output"] = "grad_output_c"
+    if op == "mse_loss_backward":
+        # All published kernels index grad_output by input offset, including
+        # for a scalar loss; empty inputs need only their metadata.
+        layout_prelude += (
+            "  if (self.numel() == 0) return at::empty_like(self);\n"
+            "  const auto grad_output_c =\n"
+            "      grad_output.numel() == 1 && self.numel() != 1\n"
+            "          ? grad_output.expand(self.sizes()).contiguous()\n"
+            "          : grad_output;\n"
+        )
         layout_names["grad_output"] = "grad_output_c"
     if op == "sum.dim_IntList" and typed:
         layout_prelude += (

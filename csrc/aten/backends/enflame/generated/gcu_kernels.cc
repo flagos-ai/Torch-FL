@@ -394,6 +394,9 @@ at::Tensor SiluKernelGcu(const at::Tensor& self) {
 REGISTER_IMPL_TO_DISPATCHER(SiluFn, silu_dispatcher, Backend::kEnflame, SiluKernelGcu)
 
 at::Tensor ReluKernelGcu(const at::Tensor& self) {
+  if (self.is_floating_point()) {
+    return at::where(self.lt(0), at::zeros_like(self), self);
+  }
   if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {
     return at::relu(self.cpu()).to(self.device());
   }

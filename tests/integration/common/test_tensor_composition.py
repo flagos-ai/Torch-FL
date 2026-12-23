@@ -382,11 +382,16 @@ def test_complex_views_reject_invalid_inputs():
 
 @pytest.mark.anyplatform
 def test_relu_and_pointwise_out_on_strided_storage():
-    host = torch.tensor([[-1.0, 0.0], [float("nan"), 2.0]])
+    host = torch.tensor([[-1.0, -0.0], [float("nan"), 2.0]])
     x = host.to("flagos:0")
     actual = F.relu(x)
     assert actual.device == x.device
-    torch.testing.assert_close(actual.cpu(), F.relu(host), equal_nan=True)
+    actual_cpu = actual.cpu()
+    expected = F.relu(host)
+    torch.testing.assert_close(actual_cpu, expected, equal_nan=True)
+    assert (
+        torch.signbit(actual_cpu[0, 1]).item() == torch.signbit(expected[0, 1]).item()
+    )
 
     integers = torch.tensor([1, 2], dtype=torch.int32).to(x.device)
     with pytest.raises(RuntimeError):
@@ -551,3 +556,30 @@ def test_amp_convolution_and_bce_device_values(dtype):
         assert loss.device == device
         assert loss.dtype == dtype
         torch.testing.assert_close(loss.cpu().float(), ref, rtol=0.01, atol=0.001)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
+def test_mse_loss_backward_matches_cpu(reduction):
+    # All values are exact in float32 so the comparison can be exact.
+    host_input = torch.tensor([[0.5, -1.0], [1.5, 2.0]], dtype=torch.float32)
+    host_target = torch.tensor([[0.0, -0.5], [1.0, 2.5]], dtype=torch.float32)
+    if reduction == "none":
+        host_grad = torch.tensor([[2.5, -0.5], [0.25, 1.5]], dtype=torch.float32)
+    else:
+        host_grad = torch.tensor(2.5, dtype=torch.float32)
+    reduction_value = {"none": 0, "mean": 1, "sum": 2}[reduction]
+    device = torch.device("flagos:0")
+    actual = torch.ops.aten.mse_loss_backward(
+        host_grad.to(device),
+        host_input.to(device),
+        host_target.to(device),
+        reduction_value,
+    )
+    expected = torch.ops.aten.mse_loss_backward(
+        host_grad, host_input, host_target, reduction_value
+    )
+    assert actual.device == device
+    assert actual.dtype == torch.float32
+    assert actual.shape == host_input.shape
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
