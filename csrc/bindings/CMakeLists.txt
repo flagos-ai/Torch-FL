@@ -25,6 +25,7 @@ if(FLAGOS_PLATFORM_VENDOR STREQUAL "apple" AND FLAGOS_BUILD_VENDOR)
 endif()
 
 if(_flagos_is_cuda)
+  target_link_libraries(${LIBRARY_NAME} PRIVATE flagos)
   # Runtime target defines do not propagate to these Python bindings. Expose
   # the native registry to the CPU-Torch CUDA shim on this build only.
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_NVIDIA_STREAM=1)

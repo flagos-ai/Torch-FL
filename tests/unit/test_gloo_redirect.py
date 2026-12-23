@@ -567,6 +567,8 @@ def test_build_inner_returns_no_view_on_the_staged_tier(monkeypatch, fake_gloo, 
 def test_staged_reason_appears_in_the_final_diagnostic(monkeypatch):
     monkeypatch.setenv("GEMS_VENDOR", "nvidia")
     monkeypatch.setenv("FLAGOS_DIST_STAGED_GLOO", "0")
+    # Exercise the staged Gloo diagnostic independently of the installed SDK.
+    monkeypatch.setattr(pg._platform, "build_info", pg._platform.BuildInfo)
     monkeypatch.setattr(
         pg.ProcessGroupFlagOS, "_try_build_flagcx", lambda self, *a: False
     )

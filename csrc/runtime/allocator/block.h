@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <set>
 
 #include <flagos.h>
@@ -27,6 +28,9 @@ struct Block {
   Block* next;           // next block in segment (for merging)
 
   int event_count;       // number of outstanding events (stream safety)
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  uint64_t stream_generation{0};
+#endif
 #if defined(USE_MPS)
   Event_t mps_default_snapshot = nullptr;
 #endif

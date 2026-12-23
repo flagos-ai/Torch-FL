@@ -261,6 +261,119 @@ assert torch._C._get_privateuse1_backend_name() == 'flagos'
     )
 
 
+def test_nvidia_lazy_native_host_without_visible_devices(monkeypatch):
+    _require_torch()
+    if not _installed_platform_module()["build_info"]().uses_nvidia_sdk:
+        pytest.skip("requires an NVIDIA SDK Native Host build")
+    _require_declared_entry_point()
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setenv("FLAGOS_NVIDIA_LAZY_INIT", "1")
+    _run(
+        """
+import sys
+import torch
+
+assert torch._C._get_privateuse1_backend_name() == "flagos"
+assert not torch.flagos.is_available()
+assert not torch.accelerator.is_available()
+assert "flag_gems" not in sys.modules
+assert (torch.tensor([1.0]) + 2).item() == 3
+""",
+        "full",
+        autoload="1",
+    )
+
+
+@pytest.mark.parametrize(
+    "first_use",
+    [
+        "factory",
+        "alias",
+        "transfer",
+        "aten",
+        "strided",
+        "audit",
+        "threads",
+        "compile",
+        "properties",
+        "gems",
+    ],
+)
+def test_nvidia_lazy_native_host_first_use(monkeypatch, first_use):
+    _require_torch()
+    if not _installed_platform_module()["build_info"]().uses_nvidia_sdk:
+        pytest.skip("requires an NVIDIA SDK Native Host build")
+    _require_declared_entry_point()
+    monkeypatch.setenv("FLAGOS_NVIDIA_LAZY_INIT", "1")
+    monkeypatch.setenv("FLAGOS_ALIAS_CUDA", "1")
+    monkeypatch.setenv("FLAGOS_ALIAS_CUDA_FACTORIES", "1")
+    monkeypatch.setenv("FLAGOS_DISABLE_CPU_FALLBACK", "1")
+    if first_use in ("compile", "gems", "properties"):
+        monkeypatch.setenv("FLAGOS_NVIDIA_NATIVE_RUNTIME", "1")
+    _run(
+        f"mode = {first_use!r}\n"
+        """
+import sys
+import torch
+
+assert torch._C._get_privateuse1_backend_name() == "flagos"
+torch_fl = sys.modules["torch_fl"]
+source = torch.tensor([1., 2.]) + 1
+assert source.device.type == "cpu"
+assert "flag_gems" not in sys.modules
+
+if mode == "threads":
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    barrier = threading.Barrier(4)
+    def transfer(_):
+        barrier.wait(timeout=30)
+        return source.to("flagos:0")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        tensors = list(pool.map(transfer, range(4)))
+elif mode == "compile":
+    assert torch.cuda.is_available() and torch.cuda.device_count() > 0
+    assert "flag_gems" not in sys.modules
+    fn = torch.compile(lambda x: x + 1, fullgraph=True)
+    tensors = [fn(source.to("flagos:0"))]
+    assert tensors[0].cpu().tolist() == [3., 4.]
+elif mode == "aten":
+    tensors = [torch.ops.aten.empty.memory_format([2], device=torch.device("flagos:0"))]
+elif mode == "strided":
+    tensors = [torch.ops.aten.empty_strided([2], [2], device=torch.device("flagos:0"))]
+elif mode in ("factory", "alias"):
+    tensors = [torch.empty(2, device="cuda:0" if mode == "alias" else "flagos:0")]
+elif mode in ("properties", "gems"):
+    if mode == "properties":
+        props = torch.flagos.get_device_properties(0)
+        assert isinstance(props.name, str) and props.name
+        assert props.multi_processor_count > 0
+        assert props.total_memory > 0
+        assert props.major > 0
+        assert "flag_gems" not in sys.modules
+    import flag_gems
+    tensors = [source.to("flagos:0")]
+else:
+    if mode == "audit":
+        torch_fl.native_host.audit()
+        assert "flag_gems" in sys.modules
+    tensors = [source.to("flagos:0")]
+
+assert "flag_gems" in sys.modules
+assert not torch.ops.flagos.cpu_fallback_allowed()
+torch_fl.native_host.audit()
+for tensor in tensors:
+    assert tensor.device == torch.device("flagos:0")
+    tensor.fill_(2)
+    assert (tensor * 3 + 1).cpu().tolist() == [7., 7.]
+with open("/proc/self/maps", encoding="utf-8") as maps:
+    assert "libtorch_cuda.so" not in maps.read()
+""",
+        "full",
+        autoload="1",
+    )
+
+
 def test_foreign_privateuse1_plugin_has_actionable_diagnostic_on_cuda():
     _require_torch_first_supported()
     _run(

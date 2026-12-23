@@ -17,7 +17,12 @@
 
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
 #include "generated/register_native_vendor_nvidia.inc"
+#include <ATen/native/BinaryOps.h>
 #include "native_host/backends/nvidia/indexing.h"
+#ifdef FLAGOS_NVIDIA_CUDNN_CONV3D
+#include "native_host/backends/nvidia/conv3d.h"
+#endif
+#include "native_host/backends/nvidia/pointwise.h"
 #include "native_host/backends/nvidia/reduction.h"
 #endif
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(USE_DCU)
@@ -46,7 +51,8 @@
 #include "index_bounds.h"
 #include "backends/soft_lowp/format.h"
 #include "backends/soft_lowp/ops.h"
-#if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)
+#if (defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)) || \
+    (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))
 #include <ATen/ExpandUtils.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/native/Resize.h>
@@ -356,9 +362,13 @@ at::Tensor& WrapperIndexPut_(
     const at::Tensor& values,
     bool accumulate) {
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_NATIVE_HOSTS)
+  return DeviceAdvancedIndexPut(self, indices, values, accumulate);
+#else
   if (!at::native::flagos::CpuFallbackAllowed()) {
     return DeviceAdvancedIndexPut(self, indices, values, accumulate);
   }
+#endif
 #endif
   TORCH_CHECK(at::native::flagos::CpuFallbackAllowed(),
               "native FlagGems hosts do not permit CPU fallback: aten::index_put_");
@@ -727,6 +737,15 @@ at::Tensor NormalizeDeviceIndex(const at::Tensor& index, int64_t extent,
                                 bool allow_negative, int64_t message_dim = -1) {
   auto positions = index.to(at::kLong).contiguous();
   if (!positions.numel()) return positions;
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  // Native runtime uses CUDA-style asynchronous bounds assertions.
+  const char* runtime = std::getenv("FLAGOS_NVIDIA_NATIVE_RUNTIME");
+  if (runtime && runtime[0] == '1' && runtime[1] == '\0' &&
+      positions.device().is_privateuseone()) {
+    TORCH_CHECK_INDEX(extent >= 0, "index out of range for dimension of size ", extent);
+    return ::flagos::nvidia::NormalizeIndices(positions, extent, allow_negative);
+  }
+#endif
   const auto [minimum, maximum] = at::aminmax(positions);
   const auto lower = minimum.item<int64_t>();
   const auto upper = maximum.item<int64_t>();
@@ -750,6 +769,12 @@ at::Tensor SelectDevicePositions(const at::Tensor& self, int64_t dim,
   if (std::find(shape.begin(), shape.end(), 0) != shape.end()) {
     return at::empty(shape, self.options());
   }
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  // Broadcast the validated positions as a zero-stride view, never a dense index.
+  at::DimVector view(self.dim(), 1);
+  view[dim] = positions.numel();
+  return ::flagos::nvidia::Gather(self, dim, positions.reshape(view).expand(shape), false);
+#else
 #if defined(FLAGOS_ACCEL_DCU)
   const auto source = self.is_complex() ? ComplexComponents(self) : self;
 #else
@@ -763,6 +788,7 @@ at::Tensor SelectDevicePositions(const at::Tensor& self, int64_t dim,
   if (self.is_complex()) return at::native::view_as_complex(result.contiguous());
 #endif
   return result;
+#endif
 }
 
 at::Tensor DeviceIndexSelect(const at::Tensor& self, int64_t dim,
@@ -843,6 +869,20 @@ IndexedAxes PrepareDeviceIndices(
           std::move(shape)};
 }
 
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+std::optional<at::Tensor> RowIndices(
+    const at::Tensor& self, const c10::List<std::optional<at::Tensor>>& raw) {
+  if (raw.size() != 1 || self.scalar_type() != at::kBFloat16 || self.dim() != 3 ||
+      !self.is_contiguous() || !self.numel() || self.is_neg()) return {};
+  auto index = raw.get(0);
+  if (!index || !index->defined() || index->device() != self.device() ||
+      index->scalar_type() != at::kLong || index->dim() != 1 ||
+      !index->is_contiguous() || !index->numel() || index->is_neg() ||
+      index->numel() > INT_MAX) return {};
+  return index;
+}
+#endif
+
 at::Tensor& DeviceAdvancedIndexOut(const at::Tensor& self,
                                    const c10::List<std::optional<at::Tensor>>& raw,
                                    at::Tensor& out) {
@@ -850,6 +890,16 @@ at::Tensor& DeviceAdvancedIndexOut(const at::Tensor& self,
               "index(): output must match input device and dtype");
   at::assert_no_internal_overlap(out);
   at::assert_no_overlap(out, self);
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+  if (out.is_contiguous() && !out.is_neg()) {
+    if (auto index = RowIndices(self, raw)) {
+      at::assert_no_overlap(out, *index);
+      at::native::resize_output(out, {index->numel(), self.size(1), self.size(2)});
+      ::flagos::nvidia::GatherRows(self, *index, out);
+      return out;
+    }
+  }
+#endif
   auto plan = PrepareDeviceIndices(self, raw, out);
   at::native::resize_output(out, plan.output_shape);
   if (!plan.positions.defined()) return out.copy_(plan.input);
@@ -863,6 +913,12 @@ at::Tensor& DeviceAdvancedIndexOut(const at::Tensor& self,
 
 at::Tensor ReplaceDevicePositions(const at::Tensor& input, int64_t dim,
                                   const at::Tensor& positions, const at::Tensor& updates) {
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+  at::DimVector view(input.dim(), 1);
+  view[dim] = positions.numel();
+  return ::flagos::nvidia::Scatter(
+      input, dim, positions.reshape(view).expand(updates.sizes()), updates);
+#else
   // Pick the last value for repeated positions using an integer max. The
   // remaining operations only gather or copy the original value bits.
   auto extent = input.size(dim);
@@ -873,7 +929,47 @@ at::Tensor ReplaceDevicePositions(const at::Tensor& input, int64_t dim,
   std::vector<int64_t> broadcast_shape(input.dim(), 1);
   broadcast_shape[dim] = extent;
   return at::where(mapping.ge(0).reshape(broadcast_shape), selected, input);
+#endif
 }
+
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+at::Tensor& DeviceIndexAddOut(const at::Tensor& self, int64_t dim, const at::Tensor& index,
+                             const at::Tensor& source, const at::Scalar& alpha, at::Tensor& out) {
+  TORCH_CHECK(self.device() == index.device() && self.device() == source.device() &&
+              self.device() == out.device(), "index_add(): tensors must share a device");
+  TORCH_CHECK(self.scalar_type() == source.scalar_type() && self.scalar_type() == out.scalar_type(),
+              "index_add(): input, source and output must have the same dtype");
+  TORCH_CHECK_INDEX(index.dim() <= 1 &&
+                    (index.scalar_type() == at::kLong || index.scalar_type() == at::kInt),
+                    "index_add(): expected a scalar or vector of int32 or int64 indices");
+  at::native::alpha_check(self.scalar_type(), alpha);
+  dim = at::maybe_wrap_dim(dim, self.dim());
+  auto input = self.dim() ? self : self.unsqueeze(0);
+  auto updates = source.dim() ? source : source.unsqueeze(0);
+  auto expected = input.sizes().vec();
+  expected[dim] = index.numel();
+  TORCH_CHECK_INDEX(updates.sizes().equals(expected),
+                    "index_add(): source must match the indexed slice shape");
+  if (!out.is_same(self)) at::assert_no_overlap(out, self);
+  at::assert_no_overlap(out, source);
+  at::assert_no_overlap(out, index);
+  at::native::resize_output(out, self.sizes());
+  at::assert_no_internal_overlap(out);
+  if (!source.numel()) return out.copy_(self);
+  TORCH_CHECK_INDEX(input.size(dim) > 0, "index_add(): cannot index an empty dimension");
+  if (!alpha.equal(1)) updates = updates.mul(alpha);
+  // Sort equal destinations stably, accumulate each row once and write back
+  // through the original strides, including the in-place and out variants.
+  auto result = ::flagos::nvidia::TryAddPositions(input, dim, index, updates);
+  TORCH_CHECK(result.defined(), "index_add(): unsupported NVIDIA dtype or index extent");
+  return out.copy_(result.reshape(self.sizes()));
+}
+
+at::Tensor& DeviceIndexAddInplace(at::Tensor& self, int64_t dim, const at::Tensor& index,
+                                 const at::Tensor& source, const at::Scalar& alpha) {
+  return DeviceIndexAddOut(self, dim, index, source, alpha, self);
+}
+#endif
 
 at::Tensor& DeviceIndexCopyOut(const at::Tensor& self, int64_t dim,
                                const at::Tensor& index, const at::Tensor& source,
@@ -914,6 +1010,14 @@ at::Tensor& DeviceAdvancedIndexPut(
               "index_put(): values must be on the input device or a CPU scalar");
   at::assert_no_internal_overlap(self);
   at::assert_no_overlap(self, values);
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+  if (accumulate && values.device() == self.device()) {
+    if (auto index = RowIndices(self, raw)) {
+      at::assert_no_overlap(self, *index);
+      if (::flagos::nvidia::TryAddRows(self, *index, values)) return self;
+    }
+  }
+#endif
   auto plan = PrepareDeviceIndices(self, raw, self);
   auto expanded = values.to(self.device()).expand(plan.output_shape);
   if (!plan.positions.defined()) {
@@ -926,6 +1030,13 @@ at::Tensor& DeviceAdvancedIndexPut(
 
   at::Tensor result;
   if (accumulate) {
+#if defined(FLAGOS_NATIVE_HOSTS)
+    result = ::flagos::nvidia::TryAddPositions(plan.flattened, plan.axis, plan.positions, updates);
+    if (result.defined()) {
+      plan.input.copy_(result.reshape(plan.input.sizes()));
+      return self;
+    }
+#endif
     std::vector<int64_t> index_shape(plan.flattened.dim(), 1);
     index_shape[plan.axis] = plan.positions.numel();
     auto scatter_indices = plan.positions.reshape(index_shape).expand(update_shape);
@@ -992,30 +1103,89 @@ std::optional<float> NvidiaScalarReciprocal(const at::Tensor& self,
   return NvidiaScalarReciprocal(self, divisor.item(), op);
 }
 
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+at::Tensor& NativeLogOut(const at::Tensor& self, at::Tensor& out) {
+  TORCH_CHECK(self.device() == out.device() && at::isFloatingType(out.scalar_type()),
+              "log.out requires a floating output on the input device");
+  TORCH_CHECK(!self.is_complex() && self.scalar_type() != at::kDouble,
+              "Native Host log.out does not support complex or double inputs");
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(self, out);
+  auto value = ::flagos::nvidia::TryPointwise(
+      ::flagos::nvidia::PointwiseOp::Log, self.to(at::kFloat).contiguous());
+  TORCH_CHECK(value.defined(), "Unsupported log.out input");
+  at::native::resize_output(out, self.sizes());
+  return out.copy_(value);
+}
+
+at::Tensor& DeviceAddOut(const at::Tensor& self, const at::Tensor& other,
+                         const at::Scalar& alpha, at::Tensor& out) {
+  TORCH_CHECK(out.device() == self.device() ||
+                  (self.is_cpu() && self.dim() == 0),
+              "add.out(): expected tensors on the same device, but got ",
+              self.device(), " and ", out.device());
+  TORCH_CHECK(out.device() == other.device() ||
+                  (other.is_cpu() && other.dim() == 0),
+              "add.out(): expected tensors on the same device, but got ",
+              other.device(), " and ", out.device());
+  const auto result_dtype = at::result_type(self, other);
+  at::native::alpha_check(result_dtype, alpha);
+  TORCH_CHECK(c10::canCast(result_dtype, out.scalar_type()),
+              "result type ", result_dtype,
+              " can't be cast to the desired output type ",
+              out.scalar_type());
+  const auto shape = at::infer_size(self.sizes(), other.sizes());
+  if (out.is_same(self) || out.is_same(other)) {
+    TORCH_CHECK(out.sizes().equals(shape),
+                "add.out(): broadcast output cannot resize an input tensor");
+  }
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  const auto lhs = self.device() == out.device() ? self : self.to(out.device());
+  const auto rhs = other.device() == out.device() ? other : other.to(out.device());
+  auto result = at::add(lhs, rhs, alpha);
+  // The temporary result supports non-contiguous out storage.
+  at::native::resize_output(out, shape);
+  return out.copy_(result);
+}
+#endif
+
+at::Tensor ScaleByReciprocal(const at::Tensor& self, float reciprocal) {
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+  // Adam's bias correction changes every step. Pass the rounded reciprocal
+  // as a kernel argument instead of specializing on its value.
+  auto result = ::flagos::nvidia::TryPointwise(
+      ::flagos::nvidia::PointwiseOp::Scale, self, reciprocal);
+  if (result.defined()) return result;
+#endif
+  return at::mul(self, at::Scalar(reciprocal));
+}
+
 at::Tensor FlagosNvidiaDivScalar(const at::Tensor& self, const at::Scalar& divisor) {
   if (const auto reciprocal = NvidiaScalarReciprocal(self, divisor, "div.Scalar")) {
-    return at::mul(self, at::Scalar(*reciprocal));
+    return ScaleByReciprocal(self, *reciprocal);
   }
   return at::native::flagos::div_scalar_dispatcher(self, divisor);
 }
 
 at::Tensor FlagosNvidiaDivTensor(const at::Tensor& self, const at::Tensor& divisor) {
   if (const auto reciprocal = NvidiaScalarReciprocal(self, divisor, "div.Tensor")) {
-    return at::mul(self, at::Scalar(*reciprocal));
+    return ScaleByReciprocal(self, *reciprocal);
   }
   return at::native::flagos::div_tensor_dispatcher(self, divisor);
 }
 
 at::Tensor& FlagosNvidiaDivInplaceScalar(at::Tensor& self, const at::Scalar& divisor) {
   if (const auto reciprocal = NvidiaScalarReciprocal(self, divisor, "div_.Scalar")) {
-    return self.copy_(at::mul(self, at::Scalar(*reciprocal)));
+    return self.copy_(ScaleByReciprocal(self, *reciprocal));
   }
   return at::native::flagos::div_inplace_scalar_dispatcher(self, divisor);
 }
 
 at::Tensor& FlagosNvidiaDivInplaceTensor(at::Tensor& self, const at::Tensor& divisor) {
   if (const auto reciprocal = NvidiaScalarReciprocal(self, divisor, "div_.Tensor")) {
-    return self.copy_(at::mul(self, at::Scalar(*reciprocal)));
+    return self.copy_(ScaleByReciprocal(self, *reciprocal));
   }
   return at::native::flagos::div_inplace_tensor_dispatcher(self, divisor);
 }
@@ -1121,6 +1291,14 @@ at::Tensor FlagosNvidiaConvolutionOverrideable(
       input.dim() <= 5 && input.dim() == weight.dim() && input.numel() && weight.numel() &&
       input.layout() == at::kStrided && weight.layout() == at::kStrided &&
       input.device() == weight.device() && dtype == weight.scalar_type()) {
+#ifdef FLAGOS_NVIDIA_CUDNN_CONV3D
+    if (!at::GradMode::is_enabled() && groups.expect_int() == 1) {
+      auto result = ::flagos::nvidia::TryConv3d(input, weight, bias,
+          C10_AS_INTARRAYREF_SLOW(stride), C10_AS_INTARRAYREF_SLOW(padding),
+          C10_AS_INTARRAYREF_SLOW(dilation));
+      if (result.defined()) return result;
+    }
+#endif
     return at::native::flagos::convolution_overrideable_dispatcher(
         input, weight, bias, C10_AS_INTARRAYREF_SLOW(stride),
         C10_AS_INTARRAYREF_SLOW(padding), C10_AS_INTARRAYREF_SLOW(dilation),
@@ -1380,7 +1558,8 @@ at::Tensor FlagosPrivAddScalar(
 }
 #endif
 
-#if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)
+#if (defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)) || \
+    (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))
 at::Tensor& DeviceComplexOut(
     const at::Tensor& real, const at::Tensor& imag, at::Tensor& out) {
   const auto dtype = real.scalar_type();
@@ -1400,6 +1579,58 @@ at::Tensor& DeviceComplexOut(
   parts.select(-1, 0).copy_(real.expand(shape));
   parts.select(-1, 1).copy_(imag.expand(shape));
   return out;
+}
+#endif
+
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+at::Tensor DeviceMseLossBackward(const at::Tensor& grad, const at::Tensor& input,
+                                 const at::Tensor& target, int64_t reduction) {
+  TORCH_CHECK(input.device() == target.device() && input.device() == grad.device(),
+              "mse_loss_backward expects all inputs on the same device");
+  TORCH_CHECK(input.is_floating_point() && input.scalar_type() == target.scalar_type() &&
+              input.scalar_type() == grad.scalar_type(), "mse_loss_backward expects matching floating dtypes");
+  if (!input.numel()) return at::empty_like(input);
+  const double norm = reduction == at::Reduction::Mean ? 2.0 / input.numel() : 2.0;
+  return input.sub(target.expand_as(input)).mul(norm).mul(grad.expand_as(input));
+}
+
+void CheckAmpScalar(const at::Tensor& value, at::Device device, at::ScalarType dtype) {
+  TORCH_CHECK(value.device() == device && value.scalar_type() == dtype && value.numel() == 1,
+              "expected one ", dtype, " AMP value on ", device);
+}
+
+// Keep the non-finite flag and scale entirely on device, including the
+// overflow decision. Multiple gradient groups share the same flag.
+void DeviceAmpUnscale(at::TensorList grads, at::Tensor& found_inf, const at::Tensor& inv_scale) {
+  CheckAmpScalar(found_inf, inv_scale.device(), at::kFloat);
+  CheckAmpScalar(inv_scale, found_inf.device(), at::kFloat);
+  auto inverse = inv_scale.reshape({});
+  for (const auto& grad : grads) {
+    TORCH_CHECK(grad.device() == found_inf.device() && grad.is_floating_point(),
+                "AMP gradients must be floating point tensors on the scale device");
+    if (!grad.numel()) continue;
+    auto values = grad.scalar_type() == at::kHalf || grad.scalar_type() == at::kBFloat16
+        ? grad.to(at::kFloat) : grad;
+    auto finite = at::isfinite(values).all();
+    found_inf.copy_(at::where(finite, found_inf, at::ones_like(found_inf)));
+    grad.copy_(values.mul(inverse));
+  }
+}
+
+at::Tensor& DeviceAmpUpdate(at::Tensor& scale, at::Tensor& tracker, const at::Tensor& found_inf,
+                            double growth, double backoff, int64_t interval) {
+  CheckAmpScalar(scale, scale.device(), at::kFloat);
+  CheckAmpScalar(tracker, scale.device(), at::kInt);
+  CheckAmpScalar(found_inf, scale.device(), at::kFloat);
+  auto overflow = found_inf.reshape({}).ne(0);
+  auto count = tracker.add(1);
+  auto ready = count.reshape({}).eq(interval);
+  auto grown = scale.mul(growth);
+  auto next = at::where(ready, at::where(at::isfinite(grown), grown, scale), scale);
+  scale.copy_(at::where(overflow, scale.mul(backoff), next));
+  auto zero = at::zeros_like(tracker);
+  tracker.copy_(at::where(overflow, zero, at::where(ready, zero, count)));
+  return scale;
 }
 #endif
 
@@ -1443,8 +1674,14 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("unfold", WrapperUnfold);
   m.impl("contiguous", WrapperContiguous);
   m.impl("clone", WrapperClone);
-#if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)
+#if (defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)) || \
+    (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))
   m.impl("complex.out", DeviceComplexOut);
+#endif
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  m.impl("mse_loss_backward", DeviceMseLossBackward);
+  m.impl("_amp_foreach_non_finite_check_and_unscale_", DeviceAmpUnscale);
+  m.impl("_amp_update_scale_", DeviceAmpUpdate);
 #endif
   m.impl("_to_copy", WrapperToCopy);
   m.impl("index_put_", WrapperIndexPut_);
@@ -1560,6 +1797,12 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
 #if defined(FLAGOS_ACCEL_CUDA)
   m.impl("_upsample_nearest_exact2d.out", DeviceUpsampleNearestExact2dOut);
   m.impl("index_copy.out", DeviceIndexCopyOut);
+#if defined(FLAGOS_NATIVE_HOSTS)
+  m.impl("index_add.out", DeviceIndexAddOut);
+  m.impl("index_add_", DeviceIndexAddInplace);
+  m.impl("log.out", NativeLogOut);
+  m.impl("add.out", DeviceAddOut);
+#endif
   m.impl("prod.int_out", DeviceProdDimOut);
 #if defined(FLAGOS_FLAGGEMS_PYTHON) && defined(FLAGOS_NATIVE_HOSTS)
   m.impl("_conj_physical.out", DeviceConjPhysicalOut);

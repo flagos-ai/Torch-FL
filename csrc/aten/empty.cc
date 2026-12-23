@@ -9,7 +9,39 @@
 #include <ATen/native/Resize.h>
 #include <flagos.h>
 
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#include <atomic>
+#include <pybind11/pybind11.h>
+#include <torch/library.h>
+#endif
+
 namespace at::native::flagos {
+
+namespace {
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_FLAGGEMS_PYTHON)
+std::atomic<bool> native_host_pending{false};
+
+TORCH_LIBRARY_FRAGMENT(flagos, m) {
+  m.def("_defer_native_host(bool pending) -> ()", [](bool pending) {
+    native_host_pending.store(pending, std::memory_order_release);
+  });
+}
+
+// Direct ATen factories can bypass Python's device_lazy_init. Enter the same
+// initializer before acquiring any allocator lock. Once registration has
+// succeeded, the warm path no longer needs the GIL.
+inline void EnsureFactoryReady() {
+  if (C10_UNLIKELY(native_host_pending.load(std::memory_order_acquire))) {
+    pybind11::gil_scoped_acquire gil;
+    if (native_host_pending.load(std::memory_order_acquire)) {
+      pybind11::module_::import("torch_fl").attr("_ensure_accelerator_ready")();
+    }
+  }
+}
+#else
+inline void EnsureFactoryReady() {}
+#endif
+}  // namespace
 
 at::Tensor empty_memory_format(
     c10::IntArrayRef size,
@@ -35,6 +67,7 @@ at::Tensor empty_memory_format(
   // through the guard registry; skipping it when the device already matches
   // removes that cost for the overwhelmingly common single-device case while
   // preserving multi-device correctness.
+  EnsureFactoryReady();
   int cur_device = -1;
   ::GetDevice(&cur_device);
   std::optional<c10::DeviceGuard> device_guard;
@@ -65,6 +98,7 @@ at::Tensor empty_strided(
       "Pin memory can only be on CPU");
   // Match empty_memory_format: preserve the current device when it already
   // owns the allocation, including an unindexed current-device request.
+  EnsureFactoryReady();
   int current_device = -1;
   ::GetDevice(&current_device);
   std::optional<c10::DeviceGuard> device_guard;

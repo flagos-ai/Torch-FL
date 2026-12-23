@@ -706,6 +706,12 @@ steps:
     command: >-
       PYTHONPATH="$RUNNER_TEMP/torch-fl-native-host-install${PYTHONPATH:+:$PYTHONPATH}"
       python -m pytest tests/integration/ops/test_nvidia_training_indexing.py
+      tests/integration/test_native_index_ops.py
+      tests/integration/test_native_dense_multiply.py
+      tests/integration/test_native_expanded_scatter.py
+      tests/integration/test_native_strided_copy.py
+      tests/integration/test_nvidia_allocator_reuse.py
+      tests/integration/test_nvidia_native_streams.py
       tests/integration/test_nvidia_strict_tensor_composition.py::test_float_division_by_broadcast_long_without_cpu_fallback
       tests/integration/test_nvidia_strict_tensor_composition.py::test_layer_norm_backward_flattens_rows_without_cpu_fallback
       tests/integration/test_nvidia_strict_tensor_composition.py::test_fp32_addmm_with_vector_bias

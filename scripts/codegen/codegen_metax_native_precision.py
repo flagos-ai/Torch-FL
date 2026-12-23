@@ -24,6 +24,10 @@ NVIDIA_POINTWISE = {
     "Rsqrt": "rsqrtf(value)",
     "Silu": "__fdiv_rn(value, 1.0f + expf(-value))",
     "Sqrt": "sqrtf(value)",
+    "Scale": "__fmul_rn(value, scalar)",
+    "Offset": "__fadd_rn(value, scalar)",
+    "ReverseSubtract": "__fsub_rn(scalar, value)",
+    "Log": "logf(value)",
 }
 
 NVIDIA_CUDA_POINTWISE = """\
@@ -59,13 +63,101 @@ void Launch(int blocks, int threads, cudaStream_t stream, const void* input,
       static_cast<const T*>(input), static_cast<T*>(output), size, scalar);
 }
 
-template <typename T, bool Dense>
-__global__ void Multiply(const T* left, const T* right, T* output, int64_t count,
-                         PointwiseLayout layout) {
+// Arithmetic modulo the element width also handles signed overflow.
+template <bool Add, typename Word>
+__global__ void IntegerScalar(const Word* input, Word* output, int64_t count, Word scalar) {
+  const int64_t step = int64_t(blockDim.x) * gridDim.x;
+  for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step)
+    output[i] = Add ? input[i] + scalar : input[i] * scalar;
+}
+
+__global__ void FillLong(int64_t* output, int64_t count, int64_t value) {
+  const int64_t step = int64_t(blockDim.x) * gridDim.x;
+  for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step)
+    output[i] = value;
+}
+
+__global__ void EqualFloat(const uint32_t* input, uint8_t* output, int64_t count, float scalar) {
+  const int64_t step = int64_t(blockDim.x) * gridDim.x;
+  const auto bits = __float_as_uint(scalar);
+  // The scalar is finite. Compare bits to keep subnormals distinct from
+  // zero even when the compiler is configured to flush floating inputs.
+  for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step) {
+    const uint32_t word = input[i];
+    output[i] = word == bits || ((word | bits) & 0x7fffffffU) == 0;
+  }
+}
+
+template <bool Masked>
+__global__ void FloatProductKernel(const float* input, const uint8_t* mask, float scale,
+                                   float* output, int64_t count, PointwiseLayout layout) {
+  const auto step = int64_t(blockDim.x) * gridDim.x;
+  for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step) {
+    int out = 0, in = 0, m = 0;
+    int index = static_cast<int>(i);
+    if (!layout.dimensions) {
+      out = in = m = index;
+    } else {
+      for (int dim = 0; dim < layout.dimensions; ++dim) {
+        const auto size = static_cast<int>(layout.sizes[dim]);
+        const bool last = dim + 1 == layout.dimensions;
+        const int coord = last ? index : index % size;
+        if (!last) index /= size;
+        out += coord * static_cast<int>(layout.strides[0][dim]);
+        in += coord * static_cast<int>(layout.strides[1][dim]);
+        if constexpr (Masked) m += coord * static_cast<int>(layout.strides[2][dim]);
+      }
+    }
+    output[out] = __fmul_rn(input[in], Masked ? float(mask[m] != 0) : scale);
+  }
+}
+
+// Select the original bits, including signed zeros and NaN payloads.
+__global__ void SelectWords(const uint8_t* mask, const uint32_t* left, const uint32_t* right,
+                            uint32_t* output, int64_t count, WhereLayout layout) {
+  const auto step = int64_t(blockDim.x) * gridDim.x;
+  for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step) {
+    if (!layout.dimensions) {
+      output[i] = mask[i] ? left[i] : right[i];
+      continue;
+    }
+    int offsets[4]{};
+    int index = static_cast<int>(i);
+    for (int dim = 0; dim < layout.dimensions; ++dim) {
+      const int coordinate = index % layout.sizes[dim];
+      index /= layout.sizes[dim];
+#pragma unroll
+      for (int arg = 0; arg < 4; ++arg)
+        offsets[arg] += coordinate * layout.strides[arg][dim];
+    }
+    output[offsets[0]] = mask[offsets[1]] ? left[offsets[2]] : right[offsets[3]];
+  }
+}
+
+// Evaluate with float opmath and round only once when storing BF16.
+template <BinaryOp Op, typename T>
+__device__ __forceinline__ T BinaryValue(T left, T right) {
+  const float a = float(left), b = float(right);
+  if constexpr (Op == BinaryOp::Add) return T(__fadd_rn(a, b));
+  if constexpr (Op == BinaryOp::Subtract) return T(__fsub_rn(a, b));
+  if constexpr (Op == BinaryOp::Divide) return T(__fdiv_rn(a, b));
+  return T(__fmul_rn(a, b));
+}
+
+// Two's-complement addition modulo the word width, including overflow.
+template <>
+__device__ __forceinline__ uint64_t BinaryValue<BinaryOp::Add, uint64_t>(
+    uint64_t left, uint64_t right) {
+  return left + right;
+}
+
+template <BinaryOp Op, typename T, bool Dense>
+__global__ void Binary(const T* left, const T* right, T* output, int64_t count,
+                       PointwiseLayout layout) {
   const auto step = int64_t(blockDim.x) * gridDim.x;
   for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step) {
     if constexpr (Dense) {
-      output[i] = T(float(left[i]) * float(right[i]));
+      output[i] = BinaryValue<Op>(left[i], right[i]);
     } else {
       int offsets[3]{};
       auto linear = static_cast<int>(i);
@@ -76,21 +168,202 @@ __global__ void Multiply(const T* left, const T* right, T* output, int64_t count
         for (int argument = 0; argument < 3; ++argument)
           offsets[argument] += coordinate * static_cast<int>(layout.strides[argument][dim]);
       }
-      output[offsets[0]] = T(float(left[offsets[1]]) * float(right[offsets[2]]));
+      output[offsets[0]] = BinaryValue<Op>(left[offsets[1]], right[offsets[2]]);
     }
   }
 }
 
-template <typename T>
-void MultiplyOnStream(int blocks, int threads, cudaStream_t stream, const void* left,
+// Consecutive threads touch consecutive 16-byte transactions.
+template <typename T, int N>
+struct alignas(16) MultiplyPack {
+  T items[N];
+};
+
+constexpr int kMultiplyThreads = 256;
+constexpr int64_t kMultiplyMaxBlocks = 65535;
+constexpr uintptr_t kMultiplyVectorBytes = 16;
+
+// In-place add reads the entire left pack before writing the same pack.
+// All other inputs must be disjoint from the aligned output range.
+inline bool MultiplyVectorSafe(const void* left, const void* right, const void* output,
+                               int64_t count, int64_t element_size, bool inplace_add = false) {
+  const auto a = reinterpret_cast<uintptr_t>(left);
+  const auto b = reinterpret_cast<uintptr_t>(right);
+  const auto o = reinterpret_cast<uintptr_t>(output);
+  if (a % kMultiplyVectorBytes != 0 || b % kMultiplyVectorBytes != 0 ||
+      o % kMultiplyVectorBytes != 0)
+    return false;
+  const auto bytes = static_cast<uintptr_t>(count) * static_cast<uintptr_t>(element_size);
+  const auto overlaps = [bytes](uintptr_t x, uintptr_t y) {
+    return bytes != 0 && x < y + bytes && y < x + bytes;
+  };
+  return ((inplace_add && a == o) || !overlaps(a, o)) && !overlaps(b, o);
+}
+
+// Same arithmetic as the scalar kernel, widened to one
+// 16-byte load per operand and one 16-byte store per thread. Every index is
+// still written by exactly one thread.
+template <BinaryOp Op, typename T, int N>
+__global__ void BinaryDenseVector(const T* left, const T* right, T* output, int64_t vectors,
+                                    int64_t count) {
+  const auto step = int64_t(blockDim.x) * gridDim.x;
+  const auto first = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  for (auto i = first; i < vectors; i += step) {
+    const MultiplyPack<T, N> a = *reinterpret_cast<const MultiplyPack<T, N>*>(left + i * N);
+    const MultiplyPack<T, N> b = *reinterpret_cast<const MultiplyPack<T, N>*>(right + i * N);
+    MultiplyPack<T, N> c;
+#pragma unroll
+    for (int k = 0; k < N; ++k) c.items[k] = BinaryValue<Op>(a.items[k], b.items[k]);
+    *reinterpret_cast<MultiplyPack<T, N>*>(output + i * N) = c;
+  }
+  // Remaining elements start after the last complete pack.
+  for (auto i = vectors * N + first; i < count; i += step)
+    output[i] = BinaryValue<Op>(left[i], right[i]);
+}
+
+// Aligned 16-byte strided pack with consecutive output lanes,
+// packed loads for unit-stride operands and one scalar per pack for zero-stride
+// operands. Outer coordinates are 32-bit, offsets 64-bit, final axis undivided.
+template <BinaryOp Op, typename T, int N>
+__global__ void BinaryStridedVector(const T* left, const T* right, T* output, uint32_t packs,
+                                      PointwiseLayout layout) {
+  const uint32_t step = blockDim.x * gridDim.x;
+  const uint32_t row_packs = static_cast<uint32_t>(layout.sizes[0] / N);
+  for (uint32_t index = blockIdx.x * blockDim.x + threadIdx.x; index < packs; index += step) {
+    const uint32_t row = index / row_packs;
+    const int64_t lane = static_cast<int64_t>(index - row * row_packs) * N;
+    int64_t offsets[3]{lane, layout.strides[1][0] * lane, layout.strides[2][0] * lane};
+    uint32_t linear = row;
+    for (int dim = 1; dim < layout.dimensions; ++dim) {
+      const auto size = static_cast<uint32_t>(layout.sizes[dim]);
+      const bool last = dim + 1 == layout.dimensions;
+      const uint32_t coordinate = last ? linear : linear % size;
+      if (!last) linear /= size;
+      for (int argument = 0; argument < 3; ++argument)
+        offsets[argument] += static_cast<int64_t>(coordinate) * layout.strides[argument][dim];
+    }
+    MultiplyPack<T, N> a, b, c;
+    if (layout.strides[1][0] == 0) {
+      const T value = left[offsets[1]];
+#pragma unroll
+      for (int k = 0; k < N; ++k) a.items[k] = value;
+    } else if (layout.strides[1][0] == 2) {
+#pragma unroll
+      for (int k = 0; k < N; ++k) a.items[k] = left[offsets[1] + 2 * k];
+    } else {
+      a = *reinterpret_cast<const MultiplyPack<T, N>*>(left + offsets[1]);
+    }
+    if (layout.strides[2][0] == 0) {
+      const T value = right[offsets[2]];
+#pragma unroll
+      for (int k = 0; k < N; ++k) b.items[k] = value;
+    } else if (layout.strides[2][0] == 2) {
+#pragma unroll
+      for (int k = 0; k < N; ++k) b.items[k] = right[offsets[2] + 2 * k];
+    } else {
+      b = *reinterpret_cast<const MultiplyPack<T, N>*>(right + offsets[2]);
+    }
+#pragma unroll
+    for (int k = 0; k < N; ++k) c.items[k] = BinaryValue<Op>(a.items[k], b.items[k]);
+    *reinterpret_cast<MultiplyPack<T, N>*>(output + offsets[0]) = c;
+  }
+}
+
+// Every packed row must be aligned. Broadcast scalar loads have no
+// outer-stride alignment requirement.
+template <int lanes>
+inline bool BinaryStridedVectorLayout(const PointwiseLayout& layout, const void* left,
+                                      const void* right, const void* output, int64_t count) {
+  if (layout.dimensions == 0 || count <= 0 || count > INT32_MAX || layout.sizes[0] <= 0 ||
+      layout.sizes[0] % lanes != 0 || layout.strides[0][0] != 1)
+    return false;
+  if (reinterpret_cast<uintptr_t>(output) % kMultiplyVectorBytes != 0) return false;
+  for (int argument = 1; argument < 3; ++argument) {
+    const auto stride = layout.strides[argument][0];
+    // Only unit-stride inputs are loaded as a vector. Broadcast and
+    // interleaved BF16 inputs use scalar loads into the packed result.
+    if (stride == 0 || (lanes == 8 && stride == 2)) continue;
+    const void* base = argument == 1 ? left : right;
+    if (stride != 1 || reinterpret_cast<uintptr_t>(base) % kMultiplyVectorBytes != 0)
+      return false;
+  }
+  for (int dim = 1; dim < layout.dimensions; ++dim)
+    for (int argument = 0; argument < 3; ++argument)
+      if ((argument == 0 || layout.strides[argument][0] == 1) &&
+          layout.strides[argument][dim] % lanes != 0)
+        return false;
+  return true;
+}
+
+template <BinaryOp Op, typename T>
+void BinaryOnStream(int blocks, int threads, cudaStream_t stream, const void* left,
                       const void* right, void* output, int64_t count, PointwiseLayout layout) {
   const auto* a = static_cast<const T*>(left);
   const auto* b = static_cast<const T*>(right);
   auto* out = static_cast<T*>(output);
-  if (layout.dimensions == 0)
-    Multiply<T, true><<<blocks, threads, 0, stream>>>(a, b, out, count, layout);
-  else
-    Multiply<T, false><<<blocks, threads, 0, stream>>>(a, b, out, count, layout);
+  constexpr int lanes = static_cast<int>(kMultiplyVectorBytes / sizeof(T));
+  if (layout.dimensions != 0) {
+    if (BinaryStridedVectorLayout<lanes>(layout, left, right, output, count)) {
+      const uint32_t packs = static_cast<uint32_t>(count / lanes);
+      const auto vector_blocks =
+          std::min<int64_t>((packs - 1) / kMultiplyThreads + 1, kMultiplyMaxBlocks);
+      BinaryStridedVector<Op, T, lanes><<<static_cast<int>(vector_blocks), kMultiplyThreads,
+                                         0, stream>>>(a, b, out, packs, layout);
+      return;
+    }
+    Binary<Op, T, false><<<blocks, threads, 0, stream>>>(a, b, out, count, layout);
+    return;
+  }
+  static_assert(sizeof(MultiplyPack<T, lanes>) == kMultiplyVectorBytes, "packed binary lane size");
+  if (count >= lanes && MultiplyVectorSafe(
+          left, right, output, count, sizeof(T), Op == BinaryOp::Add)) {
+    const int64_t vectors = count / lanes;
+    const int64_t work = vectors + (count - vectors * lanes);
+    const auto vector_blocks =
+        std::min<int64_t>((work - 1) / kMultiplyThreads + 1, kMultiplyMaxBlocks);
+    BinaryDenseVector<Op, T, lanes><<<static_cast<int>(vector_blocks), kMultiplyThreads, 0, stream>>>(
+        a, b, out, vectors, count);
+    return;
+  }
+  Binary<Op, T, true><<<blocks, threads, 0, stream>>>(a, b, out, count, layout);
+}
+
+// Same opmath order as the published CUDA kernel: s = 1/(1+exp(-x)) and
+// dy * s * (1 + x * (1 - s)) with the device's default FMA contraction.
+__device__ __forceinline__ float SiluBackwardValue(float dy, float x) {
+  const float s = 1.f / (1.f + expf(-x));
+  return dy * s * (1.f + x * (1.f - s));
+}
+
+// Same per-element expression as Pointwise<Op>, widened to one 16-byte load
+// and one 16-byte store per thread.
+template <PointwiseOp Op, typename T, int N>
+__global__ void PointwiseDenseVector(const T* input, T* output, int64_t vectors, float scalar) {
+  const auto step = int64_t(blockDim.x) * gridDim.x;
+  for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < vectors; i += step) {
+    const MultiplyPack<T, N> a = *reinterpret_cast<const MultiplyPack<T, N>*>(input + i * N);
+    MultiplyPack<T, N> c;
+#pragma unroll
+    for (int k = 0; k < N; ++k) c.items[k] = T(Evaluate<Op>(float(a.items[k]), scalar));
+    *reinterpret_cast<MultiplyPack<T, N>*>(output + i * N) = c;
+  }
+}
+
+// Same per-element expression as SiluBackward<true, T>, widened to 16-byte
+// loads and stores. Every index is still written by exactly one thread.
+template <typename T, int N>
+__global__ void SiluBackwardDenseVector(const T* grad_output, const T* self, T* output,
+                                        int64_t vectors) {
+  const auto step = int64_t(blockDim.x) * gridDim.x;
+  for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < vectors; i += step) {
+    const MultiplyPack<T, N> a = *reinterpret_cast<const MultiplyPack<T, N>*>(grad_output + i * N);
+    const MultiplyPack<T, N> b = *reinterpret_cast<const MultiplyPack<T, N>*>(self + i * N);
+    MultiplyPack<T, N> c;
+#pragma unroll
+    for (int k = 0; k < N; ++k)
+      c.items[k] = T(SiluBackwardValue(float(a.items[k]), float(b.items[k])));
+    *reinterpret_cast<MultiplyPack<T, N>*>(output + i * N) = c;
+  }
 }
 
 template <typename T, bool Dense>
@@ -115,6 +388,131 @@ __global__ void Divide(const T* left, const T* right, T* result,
 }
 
 enum class OrderedPointwiseOp { Gelu, GeluBackward, Addcmul, Addcdiv, Neg };
+
+// ATen's CUDA BF16 negation canonicalizes every NaN encoding to 0x7fff and
+// otherwise flips only the sign bit, including infinities and signed zeros.
+__device__ __forceinline__ unsigned short NegateBFloat16Value(unsigned short bits) {
+  return (bits & 0x7fffu) > 0x7f80u ? 0x7fffu : static_cast<unsigned short>(bits ^ 0x8000u);
+}
+
+// Two independent BF16 lanes per 32-bit word, reassembled with shifts and OR.
+__device__ __forceinline__ uint32_t NegateBFloat16Word(uint32_t bits) {
+  const uint32_t low = NegateBFloat16Value(static_cast<unsigned short>(bits & 0xffffu));
+  const uint32_t high = NegateBFloat16Value(static_cast<unsigned short>(bits >> 16));
+  return low | (high << 16);
+}
+
+template <bool Dense>
+__global__ void NegateBFloat16(const unsigned short* input, unsigned short* output,
+                               int64_t count, WidePointwiseLayout layout) {
+  const auto step = int64_t(blockDim.x) * gridDim.x;
+  for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step) {
+    int64_t output_offset = i;
+    int64_t input_offset = i;
+    if constexpr (!Dense) {
+      output_offset = input_offset = 0;
+      auto linear = i;
+      for (int dim = 0; dim < layout.dimensions; ++dim) {
+        const auto coordinate = linear % layout.sizes[dim];
+        linear /= layout.sizes[dim];
+        output_offset += coordinate * layout.strides[0][dim];
+        input_offset += coordinate * layout.strides[1][dim];
+      }
+    }
+    output[output_offset] = NegateBFloat16Value(input[input_offset]);
+  }
+}
+
+constexpr int kNegateLanes = static_cast<int>(kMultiplyVectorBytes / sizeof(unsigned short));
+
+// Rewrites a strided layout as rows of unit-stride packs: one dimension must
+// have unit stride on both operands and a length that is a multiple of eight,
+// every remaining stride must keep each row 16-byte aligned, and both pointers
+// must already sit on a 16-byte boundary. Returns false when the vector route
+// does not apply, which leaves the scalar route in charge.
+inline bool NegateVectorLayout(const WidePointwiseLayout& layout, const void* input,
+                               const void* output, int64_t count, WidePointwiseLayout& rows,
+                               uint32_t& row_packs) {
+  if (layout.dimensions == 0 || count <= 0 || count > INT32_MAX) return false;
+  if (reinterpret_cast<uintptr_t>(input) % kMultiplyVectorBytes != 0 ||
+      reinterpret_cast<uintptr_t>(output) % kMultiplyVectorBytes != 0)
+    return false;
+  int inner = -1;
+  for (int dim = 0; dim < layout.dimensions; ++dim) {
+    if (layout.strides[0][dim] == 1 && layout.strides[1][dim] == 1 &&
+        layout.sizes[dim] % kNegateLanes == 0) {
+      inner = dim;
+      break;
+    }
+  }
+  if (inner < 0) return false;
+  rows = WidePointwiseLayout{};
+  for (int dim = 0; dim < layout.dimensions; ++dim) {
+    if (dim == inner) continue;
+    if (layout.strides[0][dim] % kNegateLanes != 0 || layout.strides[1][dim] % kNegateLanes != 0)
+      return false;
+    rows.sizes[rows.dimensions] = layout.sizes[dim];
+    rows.strides[0][rows.dimensions] = layout.strides[0][dim];
+    rows.strides[1][rows.dimensions] = layout.strides[1][dim];
+    ++rows.dimensions;
+  }
+  row_packs = static_cast<uint32_t>(layout.sizes[inner] / kNegateLanes);
+  return true;
+}
+
+// One 16-byte pack per thread: each 32-bit word negates two independent BF16
+// lanes through NegateBFloat16Word, so every NaN becomes 0x7fff while all other
+// encodings flip only their sign bit. Row offsets stay in 64-bit arithmetic,
+// exactly as the scalar route walks them.
+__global__ void NegateBFloat16Vector(const unsigned short* input, unsigned short* output,
+                                     uint32_t packs, uint32_t row_packs,
+                                     WidePointwiseLayout layout) {
+  const uint32_t step = blockDim.x * gridDim.x;
+  for (uint32_t index = blockIdx.x * blockDim.x + threadIdx.x; index < packs; index += step) {
+    const uint32_t row = index / row_packs;
+    int64_t output_offset = static_cast<int64_t>(index - row * row_packs) * kNegateLanes;
+    int64_t input_offset = output_offset;
+    uint32_t linear = row;
+    for (int dim = 0; dim < layout.dimensions; ++dim) {
+      const auto size = static_cast<uint32_t>(layout.sizes[dim]);
+      const uint32_t coordinate = linear % size;
+      linear /= size;
+      output_offset += static_cast<int64_t>(coordinate) * layout.strides[0][dim];
+      input_offset += static_cast<int64_t>(coordinate) * layout.strides[1][dim];
+    }
+    uint4 lanes = *reinterpret_cast<const uint4*>(input + input_offset);
+    lanes.x = NegateBFloat16Word(lanes.x);
+    lanes.y = NegateBFloat16Word(lanes.y);
+    lanes.z = NegateBFloat16Word(lanes.z);
+    lanes.w = NegateBFloat16Word(lanes.w);
+    *reinterpret_cast<uint4*>(output + output_offset) = lanes;
+  }
+}
+
+template <bool Dense, typename T>
+__global__ void SiluBackward(const T* grad_output, const T* self,
+                                     T* output, int64_t count, WidePointwiseLayout layout) {
+  const auto step = int64_t(blockDim.x) * gridDim.x;
+  for (auto i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; i < count; i += step) {
+    int64_t output_offset = i;
+    int64_t grad_offset = i;
+    int64_t self_offset = i;
+    if constexpr (!Dense) {
+      output_offset = grad_offset = self_offset = 0;
+      auto linear = i;
+      for (int dim = 0; dim < layout.dimensions; ++dim) {
+        const auto coordinate = linear % layout.sizes[dim];
+        linear /= layout.sizes[dim];
+        output_offset += coordinate * layout.strides[0][dim];
+        grad_offset += coordinate * layout.strides[1][dim];
+        self_offset += coordinate * layout.strides[2][dim];
+      }
+    }
+    const float dy = float(grad_output[grad_offset]);
+    const float x = float(self[self_offset]);
+    output[output_offset] = T(SiluBackwardValue(dy, x));
+  }
+}
 
 template <OrderedPointwiseOp Op, typename T>
 __global__ void OrderedPointwise(const T* input, const T* left, const T* right,
@@ -155,8 +553,28 @@ cudaError_t LaunchPointwise(PointwiseOp op, bool bf16, const void* input, void* 
   const auto blocks = std::min<int64_t>(65535, (size - 1) / threads + 1);
   if (bf16 && op == PointwiseOp::Sqrt) {
     Launch<PointwiseOp::Sqrt, __nv_bfloat16>(blocks, threads, stream, input, output, size, scalar);
+  } else if (bf16 && op == PointwiseOp::Scale) {
+    Launch<PointwiseOp::Scale, __nv_bfloat16>(blocks, threads, stream, input, output, size, scalar);
+  } else if (bf16 && op == PointwiseOp::Offset) {
+    Launch<PointwiseOp::Offset, __nv_bfloat16>(blocks, threads, stream, input, output, size, scalar);
+  } else if (bf16 && op == PointwiseOp::ReverseSubtract) {
+    Launch<PointwiseOp::ReverseSubtract, __nv_bfloat16>(
+        blocks, threads, stream, input, output, size, scalar);
   } else if (bf16) {
-    Launch<PointwiseOp::Silu, __nv_bfloat16>(blocks, threads, stream, input, output, size, scalar);
+    constexpr int lanes = static_cast<int>(kMultiplyVectorBytes / sizeof(__nv_bfloat16));
+    static_assert(sizeof(MultiplyPack<__nv_bfloat16, lanes>) == kMultiplyVectorBytes,
+                  "packed SiLU lane size");
+    if (size % lanes == 0 &&
+        MultiplyVectorSafe(input, input, output, size, sizeof(__nv_bfloat16))) {
+      const int64_t vectors = size / lanes;
+      const auto vector_blocks = std::min<int64_t>((vectors - 1) / threads + 1, 65535);
+      PointwiseDenseVector<PointwiseOp::Silu, __nv_bfloat16, lanes>
+          <<<static_cast<int>(vector_blocks), threads, 0, stream>>>(
+              static_cast<const __nv_bfloat16*>(input), static_cast<__nv_bfloat16*>(output),
+              vectors, scalar);
+    } else {
+      Launch<PointwiseOp::Silu, __nv_bfloat16>(blocks, threads, stream, input, output, size, scalar);
+    }
   } else {
     switch (op) {
 @launches@
@@ -188,15 +606,160 @@ cudaError_t LaunchDivide(const void* left, const void* right, void* output, int6
                         static_cast<float*>(output), size, layout, stream);
 }
 
-cudaError_t LaunchMultiply(const void* left, const void* right, void* output,
-                           int64_t count, bool bf16, PointwiseLayout layout, cudaStream_t stream) {
+cudaError_t LaunchIntegerScalar(const void* input, void* output, int64_t count, int64_t scalar,
+                                bool wide, bool add, cudaStream_t stream) {
+  constexpr int threads = 256;
+  const int blocks = static_cast<int>(std::min<int64_t>(65535, (count - 1) / threads + 1));
+  if (add) {
+    if (!wide) return cudaErrorInvalidValue;
+    IntegerScalar<true><<<blocks, threads, 0, stream>>>(static_cast<const uint64_t*>(input),
+        static_cast<uint64_t*>(output), count, static_cast<uint64_t>(scalar));
+  } else if (wide) {
+    IntegerScalar<false><<<blocks, threads, 0, stream>>>(static_cast<const uint64_t*>(input),
+        static_cast<uint64_t*>(output), count, static_cast<uint64_t>(scalar));
+  } else {
+    IntegerScalar<false><<<blocks, threads, 0, stream>>>(static_cast<const uint32_t*>(input),
+        static_cast<uint32_t*>(output), count, static_cast<uint32_t>(scalar));
+  }
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchFillLong(int64_t* output, int64_t count, int64_t value, cudaStream_t stream) {
+  constexpr int threads = 256;
+  const int blocks = static_cast<int>(std::min<int64_t>(65535, (count - 1) / threads + 1));
+  FillLong<<<blocks, threads, 0, stream>>>(output, count, value);
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchFloatEq(const void* input, void* output, int64_t count, float scalar,
+                          cudaStream_t stream) {
+  constexpr int threads = 256;
+  const int blocks = static_cast<int>(std::min<int64_t>(65535, (count - 1) / threads + 1));
+  EqualFloat<<<blocks, threads, 0, stream>>>(static_cast<const uint32_t*>(input),
+      static_cast<uint8_t*>(output), count, scalar);
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchFloatProduct(const void* input, const void* mask, float scale, void* output,
+                               int64_t count, PointwiseLayout layout, cudaStream_t stream) {
+  constexpr int threads = 256;
+  const int blocks = static_cast<int>(std::min<int64_t>(65535, (count - 1) / threads + 1));
+  auto* out = static_cast<float*>(output);
+  const auto* in = static_cast<const float*>(input);
+  if (mask) {
+    FloatProductKernel<true><<<blocks, threads, 0, stream>>>(
+        in, static_cast<const uint8_t*>(mask), scale, out, count, layout);
+  } else {
+    FloatProductKernel<false><<<blocks, threads, 0, stream>>>(in, nullptr, scale, out, count, layout);
+  }
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchWhere(const void* condition, const void* left, const void* right,
+                         void* output, int64_t count, WhereLayout layout, cudaStream_t stream) {
+  constexpr int threads = 256;
+  const int blocks = static_cast<int>(std::min<int64_t>(65535, (count - 1) / threads + 1));
+  SelectWords<<<blocks, threads, 0, stream>>>(static_cast<const uint8_t*>(condition),
+      static_cast<const uint32_t*>(left), static_cast<const uint32_t*>(right),
+      static_cast<uint32_t*>(output), count, layout);
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchLongAdd(const void* left, const void* right, void* output, int64_t count,
+                          PointwiseLayout layout, cudaStream_t stream) {
+  constexpr int threads = 256;
+  const int blocks = static_cast<int>(std::min<int64_t>(65535, (count - 1) / threads + 1));
+  BinaryOnStream<BinaryOp::Add, uint64_t>(
+      blocks, threads, stream, left, right, output, count, layout);
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchBinary(BinaryOp op, const void* left, const void* right, void* output,
+                          int64_t count, bool bf16, PointwiseLayout layout, cudaStream_t stream) {
+  constexpr int threads = 256;
+  const int blocks = static_cast<int>(std::min<int64_t>(65535, (count - 1) / threads + 1));
+  if (!bf16 && op == BinaryOp::Add) {
+    BinaryOnStream<BinaryOp::Add, float>(
+        blocks, threads, stream, left, right, output, count, layout);
+  } else if (!bf16 && op == BinaryOp::Subtract) {
+    BinaryOnStream<BinaryOp::Subtract, float>(
+        blocks, threads, stream, left, right, output, count, layout);
+  } else if (!bf16) {
+    if (op != BinaryOp::Multiply) return cudaErrorInvalidValue;
+    BinaryOnStream<BinaryOp::Multiply, float>(
+        blocks, threads, stream, left, right, output, count, layout);
+  } else if (op == BinaryOp::Add) {
+    BinaryOnStream<BinaryOp::Add, __nv_bfloat16>(
+        blocks, threads, stream, left, right, output, count, layout);
+  } else if (op == BinaryOp::Subtract) {
+    BinaryOnStream<BinaryOp::Subtract, __nv_bfloat16>(
+        blocks, threads, stream, left, right, output, count, layout);
+  } else if (op == BinaryOp::Divide) {
+    BinaryOnStream<BinaryOp::Divide, __nv_bfloat16>(
+        blocks, threads, stream, left, right, output, count, layout);
+  } else {
+    BinaryOnStream<BinaryOp::Multiply, __nv_bfloat16>(
+        blocks, threads, stream, left, right, output, count, layout);
+  }
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchBFloat16Neg(const void* input, void* output, int64_t count,
+                              WidePointwiseLayout layout, cudaStream_t stream) {
   constexpr int threads = 256;
   const auto blocks = std::min<int64_t>(65535, (count - 1) / threads + 1);
-  if (bf16) {
-    MultiplyOnStream<__nv_bfloat16>(blocks, threads, stream, left, right, output, count, layout);
+  const auto* in = static_cast<const unsigned short*>(input);
+  auto* out = static_cast<unsigned short*>(output);
+  if (layout.dimensions == 0) {
+    NegateBFloat16<true><<<blocks, threads, 0, stream>>>(in, out, count, layout);
   } else {
-    MultiplyOnStream<float>(blocks, threads, stream, left, right, output, count, layout);
+    WidePointwiseLayout rows{};
+    uint32_t row_packs = 0;
+    if (NegateVectorLayout(layout, input, output, count, rows, row_packs)) {
+      const uint32_t packs = static_cast<uint32_t>(count / kNegateLanes);
+      const auto vector_blocks = std::min<int64_t>((packs - 1) / threads + 1, 65535);
+      NegateBFloat16Vector<<<static_cast<int>(vector_blocks), threads, 0, stream>>>(
+          in, out, packs, row_packs, rows);
+    } else {
+      NegateBFloat16<false><<<blocks, threads, 0, stream>>>(in, out, count, layout);
+    }
   }
+  return cudaGetLastError();
+}
+
+cudaError_t LaunchSiluBackward(const void* grad_output, const void* self, void* output,
+                               int64_t count, bool bf16, WidePointwiseLayout layout, cudaStream_t stream) {
+  constexpr int threads = 256;
+  const auto blocks = std::min<int64_t>(65535, (count - 1) / threads + 1);
+  if (bf16 && layout.dimensions == 0) {
+    constexpr int lanes = static_cast<int>(kMultiplyVectorBytes / sizeof(__nv_bfloat16));
+    static_assert(sizeof(MultiplyPack<__nv_bfloat16, lanes>) == kMultiplyVectorBytes,
+                  "packed SiLU backward lane size");
+    if (count % lanes == 0 &&
+        MultiplyVectorSafe(grad_output, self, output, count, sizeof(__nv_bfloat16))) {
+      const int64_t vectors = count / lanes;
+      const auto vector_blocks = std::min<int64_t>((vectors - 1) / threads + 1, 65535);
+      SiluBackwardDenseVector<__nv_bfloat16, lanes>
+          <<<static_cast<int>(vector_blocks), threads, 0, stream>>>(
+              static_cast<const __nv_bfloat16*>(grad_output),
+              static_cast<const __nv_bfloat16*>(self),
+              static_cast<__nv_bfloat16*>(output), vectors);
+      return cudaGetLastError();
+    }
+  }
+  auto launch = [&](auto scalar) {
+    using T = decltype(scalar);
+    const auto* dy = static_cast<const T*>(grad_output);
+    const auto* x = static_cast<const T*>(self);
+    auto* out = static_cast<T*>(output);
+    if (layout.dimensions == 0) {
+      SiluBackward<true><<<blocks, threads, 0, stream>>>(dy, x, out, count, layout);
+    } else {
+      SiluBackward<false><<<blocks, threads, 0, stream>>>(dy, x, out, count, layout);
+    }
+  };
+  if (bf16) launch(__nv_bfloat16{});
+  else launch(float{});
   return cudaGetLastError();
 }
 

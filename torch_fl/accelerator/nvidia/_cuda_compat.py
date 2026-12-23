@@ -160,14 +160,21 @@ def _get_cuda_generator(idx):
     ``torch.manual_seed(...)`` issued before first use is honoured.
 
     On a boxing wheel the real ATen generator is used (it is the object the CUDA
-    kernels and the C++ bridge share). On the default FlagGems-primary wheel
-    there is no ATen CUDA library to build one from, so the Python
-    ``_CudaPhiloxGenerator`` above stands in for it.
+    kernels and the C++ bridge share). The SDK Native Host runtime uses
+    the same Philox generator implementation as explicit CUDA aliases.
+    Other non-boxing builds use the Python ``_CudaPhiloxGenerator``.
     """
     gen = _cuda_generators.get(idx)
     if gen is None:
+        from torch_fl import _env
+
         if _boxing_built():
             gen = torch.Generator(device="cuda")
+            gen.manual_seed(torch.initial_seed())
+        elif _env.flag("FLAGOS_NVIDIA_NATIVE_RUNTIME") and hasattr(
+            torch.ops.torch_fl_rng, "make"
+        ):
+            gen = torch.ops.torch_fl_rng.make(idx)
             gen.manual_seed(torch.initial_seed())
         else:
             gen = _CudaPhiloxGenerator(torch.initial_seed())
@@ -426,6 +433,23 @@ def _load_cudart():
     return _cudart
 
 
+def _dcp_cudart():
+    """Provide DCP shared-memory registration on CPU builds of PyTorch."""
+    runtime = _load_cudart()
+    if runtime is None:
+        raise RuntimeError("CUDA host memory registration requires libcudart")
+    # ctypes defaults to 32-bit integers, truncating host pointers and sizes.
+    runtime.cudaHostRegister.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_uint,
+    ]
+    runtime.cudaHostRegister.restype = ctypes.c_int
+    runtime.cudaHostUnregister.argtypes = [ctypes.c_void_p]
+    runtime.cudaHostUnregister.restype = ctypes.c_int
+    return runtime
+
+
 def cuda_runtime_version() -> str | None:
     """Return the CUDA Toolkit runtime version available to the NVIDIA shim."""
     runtime = _load_cudart()
@@ -560,6 +584,17 @@ class _StreamShim:
 
 
 def _synchronize(device=None):
+    from torch_fl import _platform
+
+    if _platform.build_info().uses_nvidia_sdk:
+        # Surface asynchronous failures at the launch being timed. The native
+        # binding checks the runtime status and restores the selected device.
+        if device is None:
+            return torch.flagos.synchronize()
+        if isinstance(device, torch.cuda.device):
+            device = device.idx
+        return torch.flagos.synchronize(torch.flagos._device_index(device))
+
     cudart = _load_cudart()
     if cudart is not None:
         try:
@@ -576,7 +611,7 @@ def _synchronize(device=None):
             pass
 
 
-def patch_torch_cuda_for_flagos():
+def patch_torch_cuda_for_flagos(*, defer_probe=False):
     """Monkey-patch torch.cuda probes to report a real NVIDIA GPU.
 
     Must be called before importing flag_gems (which reads
@@ -586,7 +621,7 @@ def patch_torch_cuda_for_flagos():
     if _patched:
         return True
 
-    if not is_nvidia_cuda_available():
+    if not defer_probe and not is_nvidia_cuda_available():
         warnings.warn(
             "torch_fl: no NVIDIA GPU reachable via libcuda.so; skipping torch.cuda shim"
         )
@@ -622,7 +657,13 @@ def patch_torch_cuda_for_flagos():
                 pass
 
     # --- probes ---
-    torch.cuda.is_available = lambda: True
+    def _driver_available():
+        return is_nvidia_cuda_available() if defer_probe else True
+
+    # Keep the ATen probe for the transfer alias. The driver can be present
+    # even when the CPU build of PyTorch has no CUDA tensor implementation.
+    _driver_available._flagos_aten_probe = torch.cuda.is_available
+    torch.cuda.is_available = _driver_available
     torch.cuda.device_count = _device_count
     torch.cuda.current_device = _current_device
     torch.cuda.set_device = _set_device
@@ -690,6 +731,13 @@ def patch_torch_cuda_for_flagos():
     ):
         torch.cuda.is_current_stream_capturing = _flagos.is_current_stream_capturing
 
+    if _flagos is not None and hasattr(_C, "_get_native_current_raw_stream"):
+        # Native Host has a real PrivateUse1 stream guard even on CPU PyTorch.
+        # Preserve the selected stream when a timer holds it across a switch.
+        torch.cuda.current_stream = _flagos.current_stream
+        torch.cuda.set_stream = _flagos._streams.set_stream
+        torch.cuda.stream = _flagos.stream
+
     # torch.cuda.Event/Stream are dummy base classes in the CPU wheel and raise
     # on construction. flagos ships working ones over the same physical GPU
     # (its Event does real elapsed_time), so hand those out instead. inductor's
@@ -754,6 +802,22 @@ def patch_torch_cuda_for_flagos():
             _flagos.reset_peak_memory_stats(_device_index(device))
         )
         torch.cuda.reset_max_memory_allocated = torch.cuda.reset_peak_memory_stats
+
+    if not torch._C._has_cuda:
+        torch.cuda.cudart = _dcp_cudart
+        # Keep torch.cuda.memory's public wrappers, including imports made
+        # before activation. Only provide the missing CPU-wheel bindings.
+        native = getattr(_flagos, "_C", None)
+        for name, method in (
+            ("_cuda_hostMemoryStats", "_host_memory_stats"),
+            (
+                "_cuda_resetAccumulatedHostMemoryStats",
+                "_reset_accumulated_host_memory_stats",
+            ),
+            ("_cuda_resetPeakHostMemoryStats", "_reset_peak_host_memory_stats"),
+        ):
+            if hasattr(native, method) and not hasattr(torch._C, name):
+                setattr(torch._C, name, getattr(native, method))
 
     # triton reads torch._C._cuda_getCurrentRawStream(idx) -> raw handle.
     native_stream = getattr(
@@ -822,17 +886,18 @@ def patch_torch_cuda_for_flagos():
             _manual_seed_all(seed)
 
         def _flagos_get_rng_state(device="flagos"):
-            return _get_cuda_generator(_device_index(device)).get_state()
+            return _get_cuda_generator(_flagos._device_index(device)).get_state()
 
-        def _flagos_set_rng_state(state, device="flagos"):
-            _get_cuda_generator(_device_index(device)).set_state(state)
+        def _flagos_set_rng_state(new_state, device="flagos"):
+            _get_cuda_generator(_flagos._device_index(device)).set_state(new_state)
 
         _flagos.manual_seed = _flagos_manual_seed
         _flagos.manual_seed_all = _flagos_manual_seed_all
         _flagos.get_rng_state = _flagos_get_rng_state
         _flagos.set_rng_state = _flagos_set_rng_state
 
-    _patch_triton_do_bench()
+    if not defer_probe:
+        _patch_triton_do_bench()
 
     _patched = True
     return True

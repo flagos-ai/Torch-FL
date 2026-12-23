@@ -480,6 +480,11 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "Alias the cuda device string to flagos for drop-in compatibility. Set "
         "0 to opt out",
     ),
+    "FLAGOS_ALIAS_CUDA_FACTORIES": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Limit Native Host NVIDIA CUDA aliasing to factories and tensor transfers",
+    ),
     "FLAGOS_ALIAS_CUDA_TRANSFERS": (
         SCOPE_RUNTIME,
         "0 (off)",
@@ -544,6 +549,21 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "a route switch",
     ),
     # --- Distributed -----------------------------------------------------
+    "FLAGOS_NVIDIA_NATIVE_RUNTIME": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Enable NVIDIA Native Host support for AMP, generators, Inductor and checkpoint staging",
+    ),
+    "FLAGOS_NVIDIA_LAZY_INIT": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Defer NVIDIA Native Host activation and compiler setup until first accelerator use",
+    ),
+    "FLAGOS_DIST_NATIVE_NCCL": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Use the NCCL C API on Native Host NVIDIA multi-rank process groups",
+    ),
     "FLAGOS_DIST_REDIRECT_GLOO": (
         SCOPE_RUNTIME,
         "1 (on)",

@@ -428,7 +428,7 @@ def install_metax_cuda_shim() -> None:
         patch_torch_cuda_for_metax()
 
 
-def prepare_cuda(accelerator: str) -> None:
+def prepare_cuda(accelerator: str, *, defer_init: bool = False) -> None:
     """
     Prepare torch.cuda for the FlagGems Python runtime.
 
@@ -457,6 +457,7 @@ def prepare_cuda(accelerator: str) -> None:
     if (
         not _env.flag("FLAGOS_DISABLE_FLAGGEMS_PY")
         and accelerator in ("nvidia", "", "thead")
+        and not defer_init
         and torch.cuda.is_available()
     ):
         torch.cuda.init()

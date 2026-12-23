@@ -38,6 +38,10 @@ import torch
 from torch_fl import _platform
 from torch_fl.compile import platform_profile as pp
 
+# Import consumers before patching the provider. A lazy first import would
+# otherwise keep a reference to the first test's simulated platform.
+_PROFILE_MODULES = ("device_interface", "inductor_codegen", "platform_profile")
+
 
 def _set_accelerator(monkeypatch, accelerator):
     build = _platform.BuildInfo(
@@ -49,7 +53,7 @@ def _set_accelerator(monkeypatch, accelerator):
 @pytest.fixture
 def as_ascend(monkeypatch):
     """Force every profile consumer onto the Ascend (non-CUDA) profile."""
-    for module in ("platform_profile", "device_interface", "inductor_codegen"):
+    for module in _PROFILE_MODULES:
         monkeypatch.setattr(
             f"torch_fl.compile.{module}.platform_profile",
             lambda: pp._ASCEND_PROFILE,
@@ -61,7 +65,7 @@ def as_ascend(monkeypatch):
 
 @pytest.fixture
 def as_cuda(monkeypatch):
-    for module in ("platform_profile", "device_interface", "inductor_codegen"):
+    for module in _PROFILE_MODULES:
         monkeypatch.setattr(
             f"torch_fl.compile.{module}.platform_profile",
             lambda: pp._CUDA_PROFILE,
@@ -80,7 +84,7 @@ def as_musa(monkeypatch):
     profile because the generated-code snippets branch on it directly, so a run
     on any other platform's CI would otherwise take the wrong branch.
     """
-    for module in ("platform_profile", "device_interface", "inductor_codegen"):
+    for module in _PROFILE_MODULES:
         monkeypatch.setattr(
             f"torch_fl.compile.{module}.platform_profile",
             lambda: pp._MUSA_PROFILE,
@@ -102,7 +106,7 @@ def as_kunlunxin(monkeypatch):
     target that way), so it is the only accelerator that lands on a name the
     stock CudaInterface also claims.
     """
-    for module in ("platform_profile", "device_interface", "inductor_codegen"):
+    for module in _PROFILE_MODULES:
         monkeypatch.setattr(
             f"torch_fl.compile.{module}.platform_profile",
             lambda: pp._KUNLUNXIN_PROFILE,
@@ -140,7 +144,7 @@ def as_iluvatar(monkeypatch):
     opposite reason: iluvatar's *runtime* is CUDA, and what it lacks is a CUDA
     torch. It links the CPU wheel and answers streams from its own registry.
     """
-    for module in ("platform_profile", "device_interface", "inductor_codegen"):
+    for module in _PROFILE_MODULES:
         monkeypatch.setattr(
             f"torch_fl.compile.{module}.platform_profile",
             lambda: pp._ILUVATAR_PROFILE,
@@ -159,7 +163,7 @@ def as_tsingmicro(monkeypatch):
     CudaInterface. ACCELERATOR is patched alongside the profile because the
     generated-code snippets branch on it directly.
     """
-    for module in ("platform_profile", "device_interface", "inductor_codegen"):
+    for module in _PROFILE_MODULES:
         monkeypatch.setattr(
             f"torch_fl.compile.{module}.platform_profile",
             lambda: pp._TSINGMICRO_PROFILE,
@@ -317,7 +321,7 @@ def test_dcu_passes_the_gfx_arch_to_the_hcu_compiler(monkeypatch):
     class _DCUProperties:
         gcnArchName = "gfx936:sramecc+:xnack-"
 
-    for module in ("platform_profile", "device_interface", "inductor_codegen"):
+    for module in _PROFILE_MODULES:
         monkeypatch.setattr(
             f"torch_fl.compile.{module}.platform_profile",
             lambda: pp._DCU_PROFILE,
@@ -610,9 +614,11 @@ def test_device_properties_avoid_torch_cuda_on_a_cpu_torch(as_cuda, monkeypatch)
 
 
 @pytest.mark.anyplatform
-@pytest.mark.parametrize("torch_cuda_kernels", [False, True])
+@pytest.mark.parametrize(
+    ("torch_cuda_kernels", "cuda_alias"), [(False, False), (True, False), (True, True)]
+)
 def test_device_properties_follow_the_torch_cuda_availability(
-    as_cuda, monkeypatch, torch_cuda_kernels
+    as_cuda, monkeypatch, torch_cuda_kernels, cuda_alias
 ):
     """A CUDA profile routes property lookup by the torch build it is running on.
 
@@ -662,7 +668,15 @@ def test_device_properties_follow_the_torch_cuda_availability(
 
     di._patch_device_properties()
 
-    record = DeviceProperties.create(torch.device("flagos", 0))
+    with monkeypatch.context() as alias:
+        if cuda_alias:
+            constructor = torch.device
+
+            def remap(kind, *args):
+                return constructor("flagos" if kind == "cuda" else kind, *args)
+
+            alias.setattr(torch, "device", remap)
+        record = DeviceProperties.create(torch.device("flagos", 0))
     if torch_cuda_kernels:
         # CUDA-enabled vendor builds receive the equivalent torch.cuda device,
         # whose index must match the flagos device.
@@ -726,6 +740,9 @@ def _capture_registrations(di, monkeypatch):
 
     import torch._dynamo.device_interface as dyn_di
 
+    # Dynamo populates the table lazily using the same registration function
+    # that this test replaces. Preserve its built-in entries first.
+    dyn_di.get_interface_for_device("cpu")
     monkeypatch.setattr(
         dyn_di,
         "register_interface_for_device",

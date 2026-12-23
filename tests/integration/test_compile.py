@@ -112,6 +112,106 @@ class MatMulModel(torch.nn.Module):
         return d + 1.0
 
 
+@pytest.mark.skipif(
+    not _platform.build_info().uses_nvidia_sdk
+    or not torch.__version__.startswith("2.10."),
+    reason="requires NVIDIA SDK and torch 2.10 Inductor",
+)
+def test_nvidia_mix_order_reductions():
+    from torch._inductor import config, metrics
+
+    def reduce_both(x):
+        return x.sum(1), x.sum(0)
+
+    x = (torch.arange(8192 * 1024).remainder(11).float().view(8192, 1024)).to(
+        "flagos:0"
+    )
+    ref = reduce_both(x.cpu())
+    for enabled in (True, False):
+        with config.patch(
+            {"triton.mix_order_reduction": enabled, "force_disable_caches": True}
+        ):
+            torch._dynamo.reset_code(reduce_both.__code__)
+            before = metrics.codegen_mix_order_reduction
+            actual = torch.compile(reduce_both, fullgraph=True, dynamic=False)(x)
+            assert (metrics.codegen_mix_order_reduction > before) == enabled
+            for output, expected in zip(actual, ref, strict=True):
+                assert output.device == x.device
+                assert torch.equal(output.cpu(), expected)
+
+
+@pytest.mark.skipif(
+    not _platform.build_info().uses_nvidia_sdk
+    or not torch.__version__.startswith("2.10."),
+    reason="requires NVIDIA SDK and torch 2.10 Inductor",
+)
+def test_nvidia_mix_order_rms_backward():
+    """Cover the pipelined, wide-row BF16 reduction in compiled backward."""
+    from torch._inductor import config, metrics
+
+    def rmsnorm(x, weight):
+        xf = x.float()
+        inv = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6)
+        return (xf * inv * weight.float()).to(x.dtype)
+
+    rows, cols = 8192, 4096
+    x = torch.ones(
+        (rows, cols), dtype=torch.bfloat16, device="flagos:0", requires_grad=True
+    )
+    weight = torch.ones(cols, dtype=x.dtype, device=x.device, requires_grad=True)
+    # Zero row dot products and a power-of-two column sum give exact
+    # gradients after BF16 rounding, independently of the reduction order.
+    grad = torch.tensor([1, -1], dtype=x.dtype).repeat(rows, cols // 2)
+    with config.patch(
+        {"triton.mix_order_reduction": True, "force_disable_caches": True}
+    ):
+        before = metrics.codegen_mix_order_reduction
+        y = torch.compile(rmsnorm, fullgraph=True, dynamic=False)(x, weight)
+        dx, dw = torch.autograd.grad(y, (x, weight), grad.to(x.device))
+        assert metrics.codegen_mix_order_reduction > before
+        assert dx.device == dw.device == x.device
+        assert torch.equal(dx.cpu(), grad)
+        assert torch.equal(dw.cpu(), grad[0] * rows)
+
+
+@pytest.mark.skipif(
+    not _platform.build_info().uses_nvidia_sdk
+    or not torch.__version__.startswith("2.10."),
+    reason="requires NVIDIA SDK and torch 2.10 Inductor",
+)
+def test_nvidia_inductor_event_timing(device):
+    import math
+
+    from torch._inductor.runtime import benchmarking
+
+    from torch_fl import _env
+    from torch_fl.compile.device_interface import register_flagos_device_interface
+
+    if not (
+        _env.flag("FLAGOS_ALIAS_CUDA", True)
+        and _env.flag("FLAGOS_ALIAS_CUDA_FACTORIES")
+    ):
+        pytest.skip("requires CUDA factory aliases")
+    x = torch.ones(65536, device=device)
+    register_flagos_device_interface()
+    timer = benchmarking.benchmarker
+    if not isinstance(timer, benchmarking.InductorBenchmarker):
+        pytest.skip("Inductor event timing disabled by PyTorch")
+    assert (
+        timer.benchmark_gpu.__func__ is benchmarking.InductorBenchmarker.benchmark_gpu
+    )
+    ms = timer.benchmark(
+        fn=x.zero_,
+        device="cuda",
+        estimation_iters=2,
+        benchmark_iters=3,
+        memory_warmup_iters=1,
+        is_vetted_benchmarking=True,
+    )
+    assert 0 < ms and math.isfinite(ms)
+    assert x.device.type == "flagos" and not x.cpu().any()
+
+
 def test_compile_backend_registered():
     """Test that 'flagos' backend is registered with dynamo."""
     import torch._dynamo

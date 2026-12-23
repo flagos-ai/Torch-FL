@@ -40,7 +40,9 @@ def stand_down_foreign_drivers(cuda_alias_active: bool) -> None:
     The Ascend driver is left alone: it activates on its own, through
     ``bishengir-compile -print-targets``. Only the stock-CUDA driver is stood
     down, and only when the CUDA Triton sees is the alias rather than real
-    hardware, so a CUDA build never reaches the assignment. Idempotent.
+    hardware, so a CUDA build never reaches the assignment. On the NVIDIA
+    Native Host SDK, NVIDIA is the selected backend and its driver is left
+    alone, to be resolved at the first op. Idempotent.
 
     Must run after ``import torch_fl`` -- importing the Ascend driver at all
     reaches ``triton/backends/ascend/testing.py``, which imports ``torch_npu``
@@ -48,6 +50,11 @@ def stand_down_foreign_drivers(cuda_alias_active: bool) -> None:
     """
     if not cuda_alias_active:
         # torch.cuda is real here, so whatever it reports to Triton is true.
+        return
+    from torch_fl._platform import build_info
+
+    if build_info().uses_nvidia_sdk:
+        # Triton may resolve the NVIDIA driver on the first device operation.
         return
     try:
         import triton.backends

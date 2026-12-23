@@ -1062,6 +1062,10 @@ class BuildExtWithCmake(_build_ext):
             "include/flagos.h",
         ]
         patterns = ["lib/*.so*", "lib/*.dylib*", "lib/*.dll", "lib/*.lib"]
+        if FLAGOS_ACCELERATOR == "cuda" and os.environ.get(
+            "FLAGOS_NVIDIA_FA2_PYTORCH_SOURCE"
+        ):
+            patterns.extend(["lib/LICENSE.FA2*", "lib/LICENSE.PYTORCH"])
         if FLAGOS_ACCELERATOR == "cuda" and os.environ.get("FLAGOS_NVIDIA_FA3_SOURCE"):
             patterns.append("lib/flash_attn_3_nv/*")
         for pattern in patterns:
@@ -1205,6 +1209,7 @@ def _get_setup_kwargs():
             "lib/*.dll",
             "lib/*.lib",
             "include/*.h",
+            "compat/include/torch/csrc/inductor/aoti_include/*.h",
             # All backend configs, not just the default: per-op routing tables
             # read by torch_fl at import (backends_nvidia.conf /
             # backends_metax.conf, ...). Now consolidated under configs/.

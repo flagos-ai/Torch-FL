@@ -19,6 +19,7 @@ import types
 import torch
 
 from .. import _C  # type: ignore[misc]
+from .. import _ensure_accelerator_ready
 from .._platform import build_info, detect_platform
 from ..compat import triton as _triton_compat
 
@@ -119,10 +120,18 @@ class device:
 
 @torch.compiler.assume_constant_result
 def is_available() -> bool:
-    return _C._get_device_count() > 0
+    # CPU graphs also probe the registered accelerator. With no visible GPU,
+    # loading device-specific Native Host modules would fail during tracing.
+    if device_count() == 0:
+        return False
+    _ensure_accelerator_ready()
+    return True
 
 
 def device_count() -> int:
+    # Inductor probes torch.cuda.is_available() while importing its IR. The
+    # CUDA alias calls this function, so activating the compiler integration
+    # here would import the scheduler before the IR classes exist.
     return _C._get_device_count()
 
 
@@ -169,6 +178,7 @@ def is_initialized():
 
 def _lazy_init():
     global _initialized
+    _ensure_accelerator_ready()
     if is_initialized():
         from ..compat.flaggems.autotune import refresh_tune_space
 
@@ -316,19 +326,25 @@ def reset_peak_memory_stats(device=None):
 class Stream(torch.cuda.Stream):
     """Create a stream for the wheel's device runtime.
 
-    On Hygon and MUSA, the public constructor returns a ``torch.Stream`` backed
-    by the PrivateUse1 guard for use with APIs such as ``Tensor.record_stream``.
+    On Hygon, MUSA and NVIDIA Native Host SDK builds that expose the native
+    raw-current binding, the public constructor returns a fresh ``torch.Stream``
+    backed by the PrivateUse1 guard for use with APIs such as
+    ``Tensor.record_stream``.
     """
 
     def __new__(cls, device=None, priority=0, **kwargs):
         if (
             cls is Stream
             and not kwargs
-            and _platform() in {"dcu", "musa"}
             and hasattr(_C, "_get_native_current_raw_stream")
+            and (
+                _platform() in {"dcu", "musa"}
+                or (_platform() == "cuda" and build_info().uses_nvidia_sdk)
+            )
         ):
             # FSDP passes the object directly to Tensor.record_stream. The
-            # CUDA-derived facade cannot supply a PrivateUse1 c10 stream.
+            # CUDA-derived facade cannot supply a PrivateUse1 c10 stream, and
+            # the generic path borrows the current queue.
             return _streams.create_guard_stream(_device_index(device), priority)
         if device is None:
             device = current_device()
@@ -808,15 +824,34 @@ def get_device_properties(device=None):
         device: device index, `torch.device`, `"<type>[:<index>]"` string, or
             None for the current device. Matches `torch.cuda.get_device_properties`.
     """
-    return _get_device_properties(_device_index(device))
+    index = _device_index(device)
+    if torch.compiler.is_dynamo_compiling():
+        # Folding the object itself gives it a ConstantSource. Dynamo cannot
+        # install the HASATTR guard used by getattr(props, name, default) on
+        # that source. Fold only the hardware query and build the property
+        # object in the traced frame, keeping the device index guarded.
+        cls, fields = _device_property_fields(index)
+        props = object.__new__(cls)
+        for name, value in fields:
+            setattr(props, name, value)
+        return props
+    return _get_device_properties(index)
 
 
 @torch.compiler.assume_constant_result
+def _device_property_fields(index: int):
+    props = _get_device_properties(index)
+    return type(props), tuple(vars(props).items())
+
+
 def _get_device_properties(index: int):
     if build_info().vendor == "nvidia":
         from ..accelerator.nvidia._cuda_compat import _get_props
 
+        # FlagGems probes the architecture while importing its runtime.
+        # Loading the host modules here would re-enter that import.
         return _get_props(index)
+    _ensure_accelerator_ready()
     return _DeviceProperties(index)
 
 

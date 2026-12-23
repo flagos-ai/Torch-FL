@@ -14,6 +14,7 @@
 
 import os
 import sys
+import threading
 
 # Single access point for every FLAGOS_* variable (see torch_fl/_env.py). Imported
 # for its side effect as well: it scans the environment once and warns about a
@@ -34,6 +35,52 @@ _build_accelerator = _platform.build_accelerator
 # the C++ routing table right after _C loads; read through backend_config_path().
 _BACKEND_CONFIG_PATH = ""
 _STARTUP_PROFILE = "full"
+_activation_lock = threading.RLock()
+_activation_pending = False
+_activation_started = False
+_activation_error = None
+
+
+def _defer_nvidia_init():
+    return (
+        _STARTUP_PROFILE == "full"
+        and _env.flag("FLAGOS_NVIDIA_LAZY_INIT", False)
+        and _platform.build_info().uses_nvidia_sdk
+        and not torch._C._has_cuda
+        and hasattr(torch.ops.flagos, "_defer_native_host")
+    )
+
+
+def _ensure_accelerator_ready():
+    """Complete the optional device setup once, including for concurrent first use."""
+    global _activation_pending, _activation_started, _activation_error
+    if not _activation_pending:
+        return
+    with _activation_lock:
+        if _activation_error is not None:
+            raise RuntimeError(
+                "NVIDIA Native Host activation failed"
+            ) from _activation_error
+        if not _activation_pending or _activation_started:
+            # The launcher queries device properties while importing FlagGems.
+            return
+        _activation_started = True
+        try:
+            from .accelerator.nvidia import _cuda_compat
+
+            if _cuda_compat.cuda_shim_active():
+                # Access to Triton's active driver probes the physical devices.
+                _cuda_compat._patch_triton_do_bench()
+            activate_optional_integrations("compile", "flex_attention", strict=False)
+            _activate_native_host()
+            torch.ops.flagos._defer_native_host(False)
+        except BaseException as exc:
+            _activation_error = exc
+            raise
+        else:
+            _activation_pending = False
+        finally:
+            _activation_started = False
 
 
 def _mps_shutdown_allocator() -> None:
@@ -248,16 +295,21 @@ def _register_distributed_backend():
     register_flagos_backend()
 
 
+def _register_compile_backend_name():
+    """Publish the Dynamo backend name without initializing the GPU compiler."""
+    from torch_fl.compile.inductor_backend import register_backend
+
+    register_backend()
+
+
 # Register torch.compile backend for flagos device (torch 2.0+)
 def _register_compile_backend():
     """Register the 'flagos' backend with torch._dynamo if available."""
     try:
-        from torch_fl.compile.inductor_backend import (
-            register_backend,
-            register_inductor_device,
-        )
+        from torch_fl.compile.inductor_backend import register_inductor_device
 
-        register_backend()
+        if not _activation_pending:
+            _register_compile_backend_name()
 
         # The default Inductor backend also needs the FlagOS device entry.
         register_inductor_device()
@@ -533,7 +585,7 @@ def _phase_ecosystem() -> None:
     from .compat.flaggems import device, ops, random, runtime
 
     accelerator = _platform.build_info().vendor
-    device.prepare_cuda(accelerator)
+    device.prepare_cuda(accelerator, defer_init=_defer_nvidia_init())
 
     cuda.install_alias(flagos)
 
@@ -581,20 +633,37 @@ def _phase_ecosystem() -> None:
 
     if _STARTUP_PROFILE == "full":
         activate_optional_integrations(
-            "ddp",
-            "parallel_comm",
-            "dataparallel",
-            "data_parallel",
-            "compile",
-            "flex_attention",
-            strict=False,
+            "ddp", "parallel_comm", "dataparallel", "data_parallel", strict=False
         )
+        if _defer_nvidia_init():
+            from . import _build_config
+
+            if getattr(_build_config, "NATIVE_HOST_STRICT_ROUTES", True):
+                torch.ops.flagos.strict_host_routes(True)
+            global _activation_pending
+            _activation_pending = True
+            torch.ops.flagos._defer_native_host(True)
+            _register_compile_backend_name()
+            if flagos.is_initialized():
+                _ensure_accelerator_ready()
+            return
+        activate_optional_integrations("compile", "flex_attention", strict=False)
         if _platform.build_info().platform == "bpu":
             activate_optional_integrations("bpu", strict=False)
 
+    _activate_native_host()
+
+
+def _activate_native_host():
     from . import native_host
 
     native_host._activate()
+    if _platform.build_info().uses_nvidia_sdk and _env.flag(
+        "FLAGOS_NVIDIA_NATIVE_RUNTIME", False
+    ):
+        from .compat import nvidia_runtime
+
+        nvidia_runtime.install()
 
 
 def __getattr__(name: str):

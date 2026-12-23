@@ -135,7 +135,10 @@ def has_real_cuda() -> bool:
     The answer is captured while it still means that, not read live: by the time
     anything else asks, torch_fl may own the attribute.
     """
-    return bool(_cuda_probe())
+    probe = _cuda_probe
+    if _platform.build_info().uses_nvidia_sdk and not torch._C._has_cuda:
+        probe = getattr(probe, "_flagos_aten_probe", probe)
+    return bool(probe())
 
 
 def _install_tensor_cuda_alias(flagos_type: str) -> None:
@@ -215,6 +218,7 @@ def install_alias(flagos) -> None:
 
     _flagos_type = torch._C._get_privateuse1_backend_name()
     _native_cuda_tensor_transfers = False
+    # The Native Host driver probe reports hardware, not an ATen CUDA allocator.
     if has_real_cuda():
         _native_cuda_tensor_transfers = _cuda_allocator_registered()
         if (
@@ -287,7 +291,49 @@ def install_alias(flagos) -> None:
                     args = (args[0], remapped) + args[2:]
             return func(*args, **kwargs)
 
-    torch._C._push_on_torch_function_stack(_CudaAliasMode())
+    if _platform.build_info().uses_nvidia_sdk and _env.flag(
+        "FLAGOS_ALIAS_CUDA_FACTORIES"
+    ):
+        from functools import wraps
+
+        from torch.utils._device import _device_constructors
+
+        def wrap_device(fn, positional=False):
+            @wraps(fn)
+            def call(*args, **kwargs):
+                if "device" in kwargs:
+                    kwargs["device"] = _remap(kwargs["device"])
+                elif positional and len(args) > 1:
+                    dev = _remap(args[1])
+                    if dev is not args[1]:
+                        args = (args[0], dev, *args[2:])
+                return fn(*args, **kwargs)
+
+            return call
+
+        # Populate PyTorch's identity-based set before wrapping the public
+        # factories. Default-device contexts still see the original functions.
+        constructors = _device_constructors()
+        for module in (torch, torch.fft, torch.nested):
+            for name, fn in list(vars(module).items()):
+                if (
+                    not name.startswith("_")
+                    and callable(fn)
+                    and (fn in constructors or name.endswith("_like"))
+                ):
+                    setattr(module, name, wrap_device(fn))
+        for name in (
+            "new_empty",
+            "new_empty_strided",
+            "new_ones",
+            "new_zeros",
+            "new_full",
+            "new_tensor",
+        ):
+            setattr(torch.Tensor, name, wrap_device(getattr(torch.Tensor, name)))
+        torch.Tensor.to = wrap_device(torch.Tensor.to, positional=True)
+    else:
+        torch._C._push_on_torch_function_stack(_CudaAliasMode())
 
     # torch.device("cuda") itself, for code that builds the device object first
     # and only later passes it to a factory (transformers' device_map does this).
@@ -321,6 +367,46 @@ def install_alias(flagos) -> None:
     _keep_device_identity_checks_working(_orig_device, device)
 
     _install_tensor_cuda_alias(_flagos_type)
+    if _platform.build_info().uses_nvidia_sdk:
+        # Serialization resolves a CUDA location via this helper before constructing
+        # a device. The CUDA helper rejects the already aliased device type.
+        torch.cuda._utils._get_device_index = flagos._utils._get_device_index
+        if _env.flag("FLAGOS_NVIDIA_NATIVE_RUNTIME"):
+            # Keep CUDA dtype checks and enter the PrivateUse1 dispatch key.
+            from functools import wraps
+
+            init_amp = torch.amp.autocast.__init__
+
+            @wraps(init_amp)
+            def init_alias_amp(self, device_type, *args, **kwargs):
+                init_amp(self, device_type, *args, **kwargs)
+                if device_type == "cuda":
+                    self.device = _flagos_type
+
+            torch.amp.autocast.__init__ = init_alias_amp
+
+            # Generator parses its device in C++ outside TorchFunctionMode.
+            # Return the actual generator so random operators consume its
+            # Philox offset and CPU callers retain their usual state format.
+            original_generator = torch.Generator
+
+            class _GeneratorMeta(type):
+                def __instancecheck__(cls, obj):
+                    return isinstance(obj, original_generator)
+
+            class Generator(metaclass=_GeneratorMeta):
+                def __new__(cls, device="cpu"):
+                    target = _remap(device)
+                    if target is not device:
+                        index = _orig_device(target).index
+                        return torch.ops.torch_fl_rng.make(
+                            flagos.current_device() if index is None else index
+                        )
+                    return original_generator(device=target)
+
+            Generator.__module__ = "torch"
+            Generator.__qualname__ = "Generator"
+            torch.Generator = Generator
 
     # `torch.cuda.is_available()` is the ecosystem's "have I got an accelerator"
     # probe, and gating on it is what sends code down the CPU path. Report the

@@ -11,7 +11,8 @@
 
 #include <flagos.h>
 
-#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#if (defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)) || \
+    (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))
 #include <cuda_runtime_api.h>
 #endif
 
@@ -88,7 +89,9 @@
 
 namespace c10::flagos {
 
-#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#if (defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)) || \
+    (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))
+// Owned streams must not implicitly serialize with cudaStreamLegacy.
 constexpr unsigned kOwnedStreamFlags = cudaStreamNonBlocking;
 #else
 constexpr unsigned kOwnedStreamFlags = 0;

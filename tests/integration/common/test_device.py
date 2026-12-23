@@ -65,6 +65,8 @@ def test_device_queries_inside_fullgraph_compile():
         if backend.is_available():
             explicit = backend.get_device_properties(tensor.device)
             current = backend.get_device_properties()
+            if not getattr(explicit, "name", "") or hasattr(current, "_missing_field"):
+                return tensor - 1
             return tensor + explicit.major * 10 + current.minor
         return tensor
 

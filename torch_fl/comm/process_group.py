@@ -720,6 +720,12 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
             self._inner = _SingleRankCollectives(store, timeout)
             return None
 
+        if independent_nvidia and _env.flag("FLAGOS_DIST_NATIVE_NCCL", False):
+            from .native_nccl import NativeNccl
+
+            self._inner = NativeNccl(store, rank, world_size, timeout)
+            return None
+
         # --- Try FlagCX first (heterogeneous unified comm) ---
         if self._try_build_flagcx(store, rank, world_size, timeout):
             if isinstance(self._inner, _FlagCXCollectives):

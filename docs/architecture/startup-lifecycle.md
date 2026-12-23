@@ -37,7 +37,7 @@ The import pipeline has five ordered phases:
 | `_phase_preload` | Select vendor libtorch and preload CUDA assets | No; precedes PyTorch import |
 | `_phase_claim` | Import PyTorch, load the native extension, claim PrivateUse1 | No |
 | `_phase_vendor_compat` | Install vendor shims and FlagGems codegen preparation | No |
-| `_phase_ecosystem` | Set up FlagGems operators, CUDA alias and the FlagOS distributed backend | No |
+| `_phase_ecosystem` | Register operator routes, the CUDA alias and the FlagOS distributed backend | NVIDIA SDK builds can defer host and compiler activation |
 
 The build writes the platform ID and vendor name into `torch_fl/_build_config.py`
 as `PLATFORM` and `ACCELERATOR`. The same record carries the compiled kernel
@@ -93,3 +93,30 @@ modified global PyTorch state. Status values are `inactive`, `active`, or a
 
 Set the startup profile before importing `torch_fl`. Changing the environment
 after import does not undo process-wide patches or replay the bootstrap.
+
+### Lazy initialization for NVIDIA Native Host
+
+Set `FLAGOS_NVIDIA_LAZY_INIT=1` before importing PyTorch to avoid initializing
+the GPU driver and FlagGems in CPU-only workers. This option applies to the
+NVIDIA SDK Native Host build on CPU PyTorch with the default `full` profile.
+It leaves PyTorch backend autoload enabled. The `minimal` profile and other
+vendors keep their existing initialization order.
+
+```python
+import os
+
+os.environ["FLAGOS_NVIDIA_LAZY_INIT"] = "1"
+import torch
+
+x = torch.empty(4, device="flagos:0")
+```
+
+Import still claims the device and registers aliases, dispatch, the distributed
+backend and the launcher. Counting devices and probing `torch.cuda.is_available()`
+through the CUDA alias can contact the driver without activating the compiler
+integration. A device properties query, an allocation or an explicit
+`torch_fl.native_host.audit()` activates the compiler and precompiled hosts.
+Direct ATen factories use the same initializer.
+The first caller pays the setup cost, so warm up before timing device work.
+Strict routing stays in effect throughout initialization. An activation failure
+is remembered for the lifetime of the interpreter. Restart it to retry.

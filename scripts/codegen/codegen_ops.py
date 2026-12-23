@@ -1424,7 +1424,7 @@ def gen_flaggems_python_kernel(
         if op == "relu":
             # FlagGems 5.5 selects zero for NaN. Preserve NaNs and signed zero.
             prelude += (
-                "#if defined(USE_MACA)\n"
+                "#if defined(USE_MACA) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))\n"
                 "  if (self.is_floating_point())\n"
                 "    return at::where(self.lt(0), at::zeros_like(self), self);\n"
                 "#endif\n"
@@ -1464,6 +1464,9 @@ def gen_flaggems_python_kernel(
                 "TryOrderedSoftmaxBackward(grad_output, output, dim, input_dtype, true)"
             ),
             "all.dim": "TryAllLast(self, dim, keepdim)",
+            "embedding": "TryWideEmbedding(weight, indices)",
+            "repeat_interleave.Tensor": "TryRepeatInterleave(repeats, output_size)",
+            "index_fill.int_Scalar": "TryIndexFillRows(self, dim, index, value)",
         }
         if op in nvidia_training_calls:
             prelude += (
@@ -1473,12 +1476,26 @@ def gen_flaggems_python_kernel(
                 "#endif\n"
             )
         if op == "neg":
+            # The BF16 route flips the sign bit exactly as ATen's CUDA kernel
+            # does, so it runs ahead of the ordered half/float route and is not
+            # held back by the host-program preference; the artifact this
+            # generates has always called both unguarded.
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
-                "  if (!PreferHostPrograms()) {\n"
-                "    if (auto result = ::flagos::nvidia::TryOrderedNeg(self); result.defined())\n"
-                "      return result;\n"
-                "  }\n"
+                "  if (auto result = ::flagos::nvidia::TryBFloat16Neg(self); result.defined())\n"
+                "    return result;\n"
+                "  if (auto result = ::flagos::nvidia::TryOrderedNeg(self); result.defined())\n"
+                "    return result;\n"
+                "#endif\n"
+            )
+        if op == "silu_backward":
+            # ATen's CUDA kernel evaluates s = 1/(1+exp(-x)) in float and
+            # returns dy * s * (1 + x * (1 - s)); the native route keeps that
+            # order and the default FMA contraction for a bit-exact result.
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (auto result = ::flagos::nvidia::TrySiluBackward(grad_output, self); result.defined())\n"
+                "    return result;\n"
                 "#endif\n"
             )
         if op in ("gelu", "gelu_backward"):
@@ -1497,6 +1514,24 @@ def gen_flaggems_python_kernel(
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 f"  if (::flagos::nvidia::TryOrderedAddProduct(self, tensor1, tensor2, value, {divide}))\n"
                 "    return self;\n"
+                "#endif\n"
+            )
+        if op in (
+            "nonzero",
+            "isin.Tensor_Tensor",
+            "isin.Tensor_Scalar",
+            "isin.Scalar_Tensor",
+        ):
+            native = {
+                "nonzero": "TryNonzero(self)",
+                "isin.Tensor_Tensor": "TryIsin(elements, test_elements, invert)",
+                "isin.Tensor_Scalar": "TryIsinScalar(elements, test_element, invert)",
+                "isin.Scalar_Tensor": "TryScalarIsin(element, test_elements, invert)",
+            }[op]
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                f"  if (auto result = ::flagos::nvidia::{native}; result.defined())\n"
+                "    return result;\n"
                 "#endif\n"
             )
         if op in ("sum", "sum.dim_IntList", "mean", "mean.dim", "linalg_vector_norm"):
@@ -1519,6 +1554,13 @@ def gen_flaggems_python_kernel(
                 )
             elif op.startswith("sum"):
                 dtype_guard = "!dtype || *dtype == self.scalar_type()"
+                prelude += (
+                    "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                    "  if (auto result = ::flagos::nvidia::TryIntegralSum(\n"
+                    f"          self, {reduction_args}, dtype); result.defined())\n"
+                    "    return result;\n"
+                    "#endif\n"
+                )
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 f"  if ({dtype_guard}) {{\n"
@@ -1577,9 +1619,18 @@ def gen_flaggems_python_kernel(
             )
         elif op == "add.Tensor":
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_MACA)\n"
+                "#if defined(USE_DCU) || defined(USE_MACA) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))\n"
                 "  if (!alpha.isIntegral(false))\n"
                 "    at::native::alpha_check(at::result_type(self, other), alpha);\n"
+                "#endif\n"
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if ((!PreferHostPrograms() || ::flagos::nvidia::HighRankBFloat16(self, other)) &&\n"
+                "      (self.scalar_type() != at::kLong || alpha.isIntegral(false)) &&\n"
+                "      !alpha.isBoolean() && !alpha.isComplex() && alpha.equal(1)) {\n"
+                "    if (auto result = ::flagos::nvidia::TryBinary(\n"
+                "            ::flagos::nvidia::BinaryOp::Add, self, other); result.defined())\n"
+                "      return result;\n"
+                "  }\n"
                 "#endif\n"
                 "#if defined(USE_ASCEND) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 "  // The published BF16 add corrupts values for dense matrices with different strides.\n"
@@ -1589,6 +1640,62 @@ def gen_flaggems_python_kernel(
                 "    if (const auto native = add_tensor_dispatcher.KernelFor(Backend::kAscend))\n"
                 "      return native(self, other, alpha);\n"
                 "  }\n"
+                "#endif\n"
+            )
+        elif op == "zero_":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms() && ::flagos::nvidia::TryZeroDense(self)) return self;\n"
+                "#endif\n"
+            )
+        elif op == "zeros":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms() && device && device->is_privateuseone() &&\n"
+                "      layout.value_or(at::kStrided) == at::kStrided && !pin_memory.value_or(false))\n"
+                "    return at::empty(size, dtype, layout, device, pin_memory, std::nullopt).zero_();\n"
+                "#endif\n"
+            )
+        elif op == "zeros_like":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms() && device.value_or(self.device()).is_privateuseone() &&\n"
+                "      self.layout() == at::kStrided && !self.is_nested() && !self.has_names() &&\n"
+                "      layout.value_or(at::kStrided) == at::kStrided && !pin_memory.value_or(false))\n"
+                "    return at::empty_like(self, dtype, layout, device, pin_memory, memory_format).zero_();\n"
+                "#endif\n"
+            )
+        elif op == "fill_.Scalar":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms() && ::flagos::nvidia::TryFillScalar(self, value)) return self;\n"
+                "#endif\n"
+            )
+        elif op == "scalar_tensor":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms() && dtype == at::kLong && device && device->is_privateuseone() &&\n"
+                "      layout.value_or(at::kStrided) == at::kStrided && !pin_memory.value_or(false) && s.isIntegral(false)) {\n"
+                "    auto result = at::empty({}, at::TensorOptions().device(*device).dtype(at::kLong));\n"
+                "    if (::flagos::nvidia::TryFillScalar(result, s)) return result;\n"
+                "  }\n"
+                "#endif\n"
+            )
+        elif op == "eq.Scalar":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms()) {\n"
+                "    if (auto result = ::flagos::nvidia::TryFloatEq(self, other); result.defined())\n"
+                "      return result;\n"
+                "  }\n"
+                "#endif\n"
+            )
+        elif op == "add_.Tensor":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms() && !alpha.isBoolean() && !alpha.isComplex() && alpha.equal(1) &&\n"
+                "      ::flagos::nvidia::TryAddInplace(self, other))\n"
+                "    return self;\n"
                 "#endif\n"
             )
         elif op in ("addmm", "addmm.out"):
@@ -1718,8 +1825,9 @@ def gen_flaggems_python_kernel(
             # accumulation precision and output layout in either order.
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
-                "  if (!PreferHostPrograms()) {\n"
-                "    if (auto result = ::flagos::nvidia::TryMultiply(self, other); result.defined())\n"
+                "  if (!PreferHostPrograms() || ::flagos::nvidia::HighRankBFloat16(self, other)) {\n"
+                "    if (auto result = ::flagos::nvidia::TryBinary(\n"
+                "            ::flagos::nvidia::BinaryOp::Multiply, self, other); result.defined())\n"
                 "      return result;\n"
                 "  }\n"
                 "#endif\n"
@@ -1767,10 +1875,29 @@ def gen_flaggems_python_kernel(
                 "  at::native::resize_output(out, shape);\n"
                 "#endif\n"
             )
+        elif op == "rsub.Scalar":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms() && (self.scalar_type() == at::kFloat || self.scalar_type() == at::kBFloat16) &&\n"
+                "      !self.is_nested() && !self._is_zerotensor() && (other.isIntegral(false) || other.isFloatingPoint()) &&\n"
+                "      !alpha.isBoolean() && !alpha.isComplex() && alpha.equal(1)) {\n"
+                "    if (auto result = ::flagos::nvidia::TryPointwise(\n"
+                "            ::flagos::nvidia::PointwiseOp::ReverseSubtract, self, other.toFloat()); result.defined())\n"
+                "      return result;\n"
+                "  }\n"
+                "#endif\n"
+            )
         elif op == "sub.Tensor":
             # Pass the CPU scalar value to the published scalar variants
             # while preserving alpha and operand order.
             prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (!PreferHostPrograms() && !alpha.isBoolean() && !alpha.isComplex() && alpha.equal(1)) {\n"
+                "    if (auto result = ::flagos::nvidia::TryBinary(\n"
+                "            ::flagos::nvidia::BinaryOp::Subtract, self, other); result.defined())\n"
+                "      return result;\n"
+                "  }\n"
+                "#endif\n"
                 "#if defined(USE_DCU)\n"
                 "  at::native::sub_check(self, other);\n"
                 "  at::native::alpha_check(at::result_type(self, other), alpha);\n"
@@ -1867,6 +1994,13 @@ def gen_flaggems_python_kernel(
                 "  if (MulTensorFnSource.Available() && c10::isFloatingType(self.scalar_type()) &&\n"
                 "      (exponent.isIntegral(false) || exponent.isFloatingPoint()) && exponent.toDouble() == 2.0)\n"
                 "    return at::mul(self, self);\n"
+                "#endif\n"
+            )
+        elif typed and op == "where.self":
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (auto result = ::flagos::nvidia::TryWhere(condition, self, other); result.defined())\n"
+                "    return result;\n"
                 "#endif\n"
             )
         elif op == "cat":
@@ -3167,13 +3301,17 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
     nvidia_reduction_include = nvidia_pointwise_include.replace(
         "#endif", '#include "native_host/backends/nvidia/reduction.h"\n#endif'
     )
-    nvidia_sdk_include = nvidia_reduction_include.replace(
+    nvidia_norm_include = nvidia_reduction_include.replace(
         '#include "native_host/backends/nvidia/pointwise.h"',
         '#include "native_host/backends/nvidia/normalization.h"\n'
         '#include "native_host/backends/nvidia/pointwise.h"',
     )
+    nvidia_sdk_include = nvidia_norm_include.replace(
+        "#endif", '#include "native_host/backends/nvidia/indexing.h"\n#endif'
+    )
     if nvidia_sdk_include not in refreshed:
         for previous in (
+            nvidia_norm_include,
             nvidia_reduction_include,
             nvidia_pointwise_include,
             old_nvidia_sdk_include,
@@ -3248,6 +3386,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("sort.stable", "tuple_return", {"stable", "dim", "descending"}),
         ("add_.Tensor", "inplace", {"alpha"}),
         ("sub.Tensor", "functional_pure", {"alpha"}),
+        ("nonzero", "functional_pure", set()),
+        ("isin.Tensor_Tensor", "functional_pure", {"assume_unique", "invert"}),
+        ("isin.Tensor_Scalar", "functional_pure", {"assume_unique", "invert"}),
+        ("isin.Scalar_Tensor", "functional_pure", {"assume_unique", "invert"}),
+        ("sum", "functional_pure", {"dtype"}),
         ("sum.dim_IntList", "functional_pure", {"dtype"}),
         ("cat", "tensorlist_dim", set()),
         ("mm", "functional_pure", set()),
@@ -3260,6 +3403,10 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("silu", "functional_pure", set()),
         ("sqrt", "functional_pure", set()),
         ("full", "factory", {"size", "fill_value"}),
+        ("zero_", "inplace", set()),
+        ("fill_.Scalar", "inplace", set()),
+        ("zeros", "factory", {"size"}),
+        ("zeros_like", "like_factory", {"self"}),
         ("index_copy_", "inplace", set()),
         ("index_select", "functional_pure", set()),
         ("nll_loss_backward", "functional_pure", set()),
@@ -3311,6 +3458,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "sort.stable": "sort_stable",
                 "add_.Tensor": "add_",
                 "sub.Tensor": "sub",
+                "nonzero": "nonzero",
+                "isin.Tensor_Tensor": "isin",
+                "isin.Tensor_Scalar": "isin",
+                "isin.Scalar_Tensor": "isin",
+                "sum": "sum",
                 "sum.dim_IntList": "sum_dim",
                 "cat": "cat",
                 "mm": "mm",
@@ -3323,6 +3475,10 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "silu": "silu",
                 "sqrt": "sqrt",
                 "full": "full",
+                "zero_": "zero_",
+                "fill_.Scalar": "fill_scalar_",
+                "zeros": "zeros",
+                "zeros_like": "zeros_like",
                 "index_copy_": "index_copy_",
                 "index_select": "index_select",
                 "nll_loss_backward": "nll_loss_backward",
