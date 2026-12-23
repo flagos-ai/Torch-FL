@@ -1646,7 +1646,7 @@ def gen_flaggems_python_kernel(
             )
         elif op == "add.Tensor":
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_MACA)\n"
+                "#if defined(USE_DCU) || defined(USE_MACA) || defined(USE_ASCEND)\n"
                 "  if (!alpha.isIntegral(false))\n"
                 "    at::native::alpha_check(at::result_type(self, other), alpha);\n"
                 "#endif\n"
@@ -2398,6 +2398,17 @@ def gen_flaggems_python_kernel(
             # override clamps out-of-domain inputs to finite values (#1141).
             # The common kernel computes in FP32 even for double inputs.
             layout_prelude += (
+                "#if defined(USE_ASCEND)\n"
+                "  // The published FP32 kernel loses precision near +/-1 and writes dense storage.\n"
+                "  if (self.scalar_type() == at::kFloat) {\n"
+                "    if (const auto native = erfinv_inplace_dispatcher.KernelFor(Backend::kAscend)) {\n"
+                "      auto dense = self.contiguous();\n"
+                "      native(dense);\n"
+                "      if (!dense.is_same(self)) self.copy_(dense);\n"
+                "      return self;\n"
+                "    }\n"
+                "  }\n"
+                "#endif\n"
                 "#if defined(USE_KUNLUNXIN)\n"
                 "  const auto dtype = self.scalar_type();\n"
                 "  if (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16)\n"
