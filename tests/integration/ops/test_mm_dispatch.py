@@ -265,12 +265,9 @@ class TestMmAscendDispatch:
         assert result.returncode == 0
 
 
+@pytest.mark.main_ops
 @pytest.mark.metax_runtime
 def test_metax_tf32_switch_changes_ordinary_matrix_products():
-    from platform_support import detect_platform
-
-    if detect_platform() != "metax" or torch_fl._build_config.NATIVE_HOSTS:
-        pytest.skip("requires the ordinary MetaX wheel")
     gen = torch.Generator().manual_seed(0)
     a = torch.randn(64, 128, generator=gen)
     b = torch.randn(128, 32, generator=gen)
