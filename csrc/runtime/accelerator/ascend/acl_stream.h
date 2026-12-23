@@ -39,13 +39,9 @@ namespace at::native::flagos::ascend {
 FLAGOS_EXPORT aclrtStream GetDefaultAclStream();
 FLAGOS_EXPORT aclrtStream GetDefaultAclStreamForDevice(int device_index);
 
-// Wait for every per-device default stream that has been created so far.
-//
-// Called before a blocking (non-stream-ordered) transfer that touches device
-// memory. The caller does not always know which device owns the pointer, so
-// all of them are drained; only devices that actually ran an op have a stream
-// here, which in practice is the one or two devices in use.
-FLAGOS_EXPORT void DrainDefaultAclStreams();
+// Flush eager submissions and wait for the known per-device default streams
+// and the calling thread's selected streams before a blocking device copy.
+FLAGOS_EXPORT void DrainAclStreamsForBlockingCopy();
 
 // An ACLNN task carries the arguments for one eager operator. The caller
 // prepares descriptors and workspace before queuing the SDK execute call.

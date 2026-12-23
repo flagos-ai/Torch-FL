@@ -58,6 +58,24 @@ _ATTRS = {
 }
 
 
+def test_launcher_can_resolve_sdk_symbols():
+    with patch.object(metax.os.path, "isfile", return_value=True), patch.object(
+        ctypes, "CDLL"
+    ) as load:
+        assert metax._load_mcruntime("/opt/maca") is load.return_value
+        load.assert_called_once_with(
+            "/opt/maca/lib/libmcruntime.so", mode=ctypes.RTLD_GLOBAL
+        )
+
+
+def test_missing_runtime_does_not_search_other_libraries():
+    with patch.object(metax.os.path, "isfile", return_value=False), patch.object(
+        ctypes, "CDLL"
+    ) as load:
+        assert metax._load_mcruntime("/opt/maca") is None
+        load.assert_not_called()
+
+
 class _Fn:
     """A ctypes function stand-in: assignable argtypes/restype, callable."""
 
