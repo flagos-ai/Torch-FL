@@ -234,3 +234,19 @@ def test_current_device_is_restored():
     assert torch_fl.flagos.current_device() == 0, (
         "an op on flagos:1 leaked the device switch to the caller"
     )
+
+
+def test_cpu_round_trips_with_two_default_streams(capfd):
+    torch.accelerator.current_stream(0)
+    torch.accelerator.current_stream(INDEX)
+    capfd.readouterr()
+
+    cpu = torch.arange(12, dtype=torch.float32)
+    for device in ("flagos:0", DEVICE):
+        actual = cpu.to(device).cpu()
+        torch.testing.assert_close(actual, cpu, rtol=0, atol=0)
+        assert torch_fl.flagos.current_device() == 0
+
+    # XPU reports a foreign-device wait through its native logging.
+    output = capfd.readouterr()
+    assert "cuapi_xpu_wait() failed" not in output.out + output.err
