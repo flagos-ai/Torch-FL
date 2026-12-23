@@ -29,9 +29,8 @@ from platform_support import detect_platform
 #: Device used by every AMP contract test.
 AMP_DEVICE = "flagos:0"
 
-#: Backends whose device AMP kernels are their own: the autocast policy lists
-#: dispatch straight to vendor operator libraries (aclnn, topsaten, mudnn).
-AMP_NATIVE_DEVICE_PLATFORMS = frozenset({"ascend", "gcu", "musa"})
+#: Backends with a measured device AMP contract.
+AMP_NATIVE_DEVICE_PLATFORMS = frozenset({"ascend", "gcu", "musa", "metax"})
 
 
 @dataclass(frozen=True)
@@ -44,9 +43,7 @@ class AmpCapabilities:
     grad_scaler: bool
 
 
-def capabilities_for_platform(
-    platform: str, *, cpu_fallback_allowed: bool = False
-) -> AmpCapabilities:
+def capabilities_for_platform(platform: str) -> AmpCapabilities:
     """Describe the AMP features each backend actually provides.
 
     The autocast policy lists are shared by every backend, so what differs is
@@ -56,12 +53,9 @@ def capabilities_for_platform(
     convolution policy could run at all, while MUSA reaches the unscale and
     scale-update ops through the fallback rather than native routes.
 
-    The ordinary MetaX wheel passes this contract with CPU fallback enabled.
     Policy-state tests also run on platforms outside the measured device cohort.
     """
-    device = platform in AMP_NATIVE_DEVICE_PLATFORMS or (
-        platform == "metax" and cpu_fallback_allowed
-    )
+    device = platform in AMP_NATIVE_DEVICE_PLATFORMS
     return AmpCapabilities(
         platform=platform,
         device=device,
@@ -73,14 +67,7 @@ def capabilities_for_platform(
 @pytest.fixture(scope="session")
 def amp_capabilities():
     """AMP capabilities for the active hardware/backend."""
-    platform = detect_platform()
-    if platform == "metax":
-        import torch
-
-        return capabilities_for_platform(
-            platform, cpu_fallback_allowed=torch.ops.flagos.cpu_fallback_allowed()
-        )
-    return capabilities_for_platform(platform)
+    return capabilities_for_platform(detect_platform())
 
 
 @pytest.fixture(scope="session")
@@ -92,8 +79,4 @@ def amp_device():
 def require(capabilities: AmpCapabilities, feature: str) -> None:
     """Skip the calling test when the backend does not provide `feature`."""
     if not getattr(capabilities, feature):
-        if capabilities.platform == "metax":
-            pytest.skip(
-                f"MetaX's measured AMP {feature} contract requires CPU fallback"
-            )
         pytest.skip(f"{capabilities.platform} has no AMP {feature} routes")

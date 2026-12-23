@@ -101,6 +101,9 @@ FLAGGEMS_ROUTING_CALLS = {
     "ones": "torch.ones((4, 4), device=DEVICE)",
 }
 
+_HYGON_FLAGGEMS_PINNED_OFF = ("scatter_add_", "mean", "native_batch_norm")
+
+
 #: Operators each platform's conf pins OFF the FlagGems path, because a FlagGems
 #: kernel was measured to answer wrongly, to raise, or to refuse a dtype its own
 #: implementation does not need. Every entry is read from the conf: the test
@@ -110,8 +113,8 @@ FLAGGEMS_ROUTING_CALLS = {
 #: Keyed by the accelerator the conf names. ``metax`` carries the set the MetaX
 #: re-measurement and its differential survey landed (see the ``CUDA_ABI_GAP_NOTES
 #: ["metax"]`` note in ``scripts/codegen/gen_vendor_confs.py`` for the per-op
-#: diagnosis); ``dcu`` carries the remaining regressions ``tests/integration/ops/
-#: test_dcu_flaggems_pinned_routes.py`` reproduces on hardware.
+#: diagnosis). Both Hygon build profiles use the holds reproduced in
+#: ``tests/integration/ops/test_dcu_flaggems_pinned_routes.py``.
 FLAGGEMS_PINNED_OFF: dict[str, tuple[str, ...]] = {
     "metax": (
         "binary_cross_entropy",
@@ -145,13 +148,8 @@ FLAGGEMS_PINNED_OFF: dict[str, tuple[str, ...]] = {
         "special_shifted_chebyshev_polynomial_t",
         "slice.Tensor",
     ),
-    "dcu": (
-        "scatter_add_",
-        "mean",
-        # Hygon native-host policy restored the FlagGems base for mean.dim.
-        # TestEmptyMeanIsNan covers the empty-reduction contract on ordinary wheels.
-        "native_batch_norm",
-    ),
+    "dcu": _HYGON_FLAGGEMS_PINNED_OFF,
+    "dcu_native_host": _HYGON_FLAGGEMS_PINNED_OFF,
 }
 
 #: Seeded dropout routes are tracked separately.
@@ -181,14 +179,18 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # 221 - 8 + 2: _conj, abs, fill_.Scalar, multinomial, neg,
     # pow.Tensor_Scalar, uniform_ and where.self use the native Ascend paths;
     # eye and eye.m now have FlagGems routes. Counted from the shipped conf.
-    "ascend": 217,
+    "ascend": 215,
+    # The default Native Host wheel stages the measured ACLNN routes.
+    "ascend_native_host": 187,
     # 454: #672 routed DCU's `mm` and `bmm` to FlagGems (the soft-lowp matrix
     # claim carries every dtype through the prelude, so the key cannot box), and
     # left this count at the pre-reroute 452. The hygon lane reported the two it
     # had gained as `assert 454 == 452`.
-    "dcu": 467,
+    "dcu": 464,
+    # The staged Hygon Native Host wheel has 476 FlagGems base routes.
+    "dcu_native_host": 471,
     # Isolated full-model precision checks restore SiLU to FlagGems.
-    "gcu": 253,
+    "gcu": 249,
     # The iluvatar lane's landing: the conf routes 583 ops to FlagGems, thirteen
     # to the native slot (eight ixdnn/ixblas kernels -- `_convolution`, `addmm`,
     # `baddbmm`, `baddbmm_`, `bmm`, `convolution`, `mm`, `native_batch_norm` --
@@ -211,22 +213,20 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # FlagGems' complex `add` is wrong on this chip, which `FlagGemsRejectsDtype`
     # now expresses at run time instead. `add.Scalar` stays on `none` -- FlagGems
     # 5.4.0 ships no kernel for that overload.
-    "iluvatar": 587,
-    # 256: two screens on a P800. The whole 618-op cohort first, at one profile
-    # with the survey's default tolerance; then every survivor over ten profiles
-    # (the survey's seven plus 13x7, 3x5x7 and 64x3) compared at atol=rtol=1e-4,
-    # which is the tolerance these tests assert with. The number is a
-    # measurement, not the cohort size -- see KUNLUNXIN_FLAGGEMS_MEASURED.
-    "kunlunxin": 259,
-    # 585 since `mm` joined: the default conf routes it to FlagGems so the
-    # soft-lowp matrix claim has a registered key to follow.
-    "metax": 586,
+    "iluvatar": 580,
+    # The P800 survey excludes recursive eigvals and invalid LDL factors.
+    # See KUNLUNXIN_FLAGGEMS_MEASURED for the admission criteria.
+    "kunlunxin": 252,
+    # Includes the C550 AMP, ReLU and functional/out pointwise routes.
+    "metax": 587,
     # 0: the apple conf routes no operator to FlagGems -- its native MPSGraph
     # kernels serve what it accelerates and the rest reaches cpu_fallback.
     "apple": 0,
-    "musa": 466,
-    "ppu": 594,
-    "nvidia": 559,
+    "musa": 462,
+    "ppu": 589,
+    "ppu_native_host": 595,
+    "nvidia": 554,
+    "nvidia_native_host": 570,
     # The sparse TsingMicro config also spells two aliases `flagos_python`.
     "tsingmicro": 63,
 }
@@ -238,7 +238,9 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
 #: route directly, so this table also pins its configured value.
 EXPECTED_SDPA_ROUTE: dict[str, str | None] = {
     "ascend": "none",
+    "ascend_native_host": "none",
     "dcu": "flaggems",
+    "dcu_native_host": "flaggems",
     "gcu": "none",
     # The Iluvatar route calls CoreX's fused kernel for the shapes and dtypes
     # admitted by backends/iluvatar/fused_attention.h.
@@ -248,7 +250,9 @@ EXPECTED_SDPA_ROUTE: dict[str, str | None] = {
     "apple": "none",
     "musa": "none",
     "ppu": "none",
+    "ppu_native_host": "none",
     "nvidia": "nvidia",
+    "nvidia_native_host": "nvidia",
     # The sparse TsingMicro conf omits the composite.
     "tsingmicro": None,
 }

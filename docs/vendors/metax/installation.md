@@ -147,9 +147,7 @@ pytest tests/integration/test_factory_ops.py -v --tb=short
 
 ### Automatic Mixed Precision
 
-Use the PyTorch AMP API with the `flagos` device name. Run this training
-example on the ordinary MetaX wheel with CPU fallback enabled. GradScaler's
-gradient unscale and scale update use CPU fallback on this wheel.
+Use the PyTorch AMP API with the `flagos` device name:
 
 ```python
 import torch_fl  # Import first on MetaX.
@@ -170,18 +168,18 @@ scaler.step(optimizer)
 scaler.update()
 ```
 
-Run the unified AMP contract on MetaX hardware and show any skips.
+Run the ordinary wheel's AMP contract on the C550 with CPU fallback disabled.
 
 ```bash
-python -m pytest tests/integration/test_amp_contract.py -m amp -v -rs --tb=short
+FLAGOS_DISABLE_CPU_FALLBACK=1 python -m pytest tests/integration/test_amp_contract.py -m amp -v --tb=short
 ```
 
-With CPU fallback enabled, all 27 cases ran on a C550 with the CI-pinned
-FlagGems wheel. They cover FP16 and BF16 autocast, convolution, non-finite
-unscale, finite scale growth, overflow backoff, and a training step. When
-CPU fallback is disabled, the suite skips the 23 cases gated on these
-measured routes. The three shared API-state checks still run. The independent
-FP32 Linear check reports that its BF16-to-FP32 cast requires CPU fallback.
+The MACA 3.8.1.3 run covers FP16 and BF16 autocast, convolution, the FP32
+and promotion policies, GradScaler growth and overflow, and an optimizer
+step. The ordinary wheel uses the FlagGems device copy kernel for BF16
+casts and the published 2D convolution kernel for low-precision inputs.
+The BCE adapter launches the FlagGems reduction and elementwise kernels
+on PrivateUse1 tensors.
 
 ### Low-Precision Matrix Operations
 

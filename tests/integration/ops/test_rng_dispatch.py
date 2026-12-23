@@ -366,7 +366,11 @@ class TestRngSeedSource:
     @pytest.mark.main_ops
     def test_flagos_generator_device_contract(self):
         gen = torch.Generator(device="flagos").manual_seed(99)
-        if _supports_flagos_generator():
+        build = torch_fl._platform.build_info()
+        hygon_native_rng = (
+            build.vendor == "hygon" and build.native_hosts and "vendor" in build.kernels
+        )
+        if _supports_flagos_generator() or hygon_native_rng:
             first = _empty().normal_(generator=gen).cpu()
             gen.manual_seed(99)
             second = _empty().normal_(generator=gen).cpu()

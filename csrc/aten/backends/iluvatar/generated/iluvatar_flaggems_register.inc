@@ -122,7 +122,7 @@
 //   - view_as_real
 //   - where.self_out
 //
-// Total: 589 ops registered here, 9 further FlagGems ops already claimed by iluvatar_register.inc.
+// Total: 582 ops registered here, 9 further FlagGems ops already claimed by iluvatar_register.inc.
 
   m.impl("_adaptive_avg_pool2d", WrapperPrivAdaptiveAvgPool2d);
   m.impl("_adaptive_avg_pool2d_backward", WrapperPrivAdaptiveAvgPool2dBackward);
@@ -168,7 +168,6 @@
   m.impl("_thnn_fused_lstm_cell", WrapperPrivThnnFusedLstmCell);
   m.impl("_thnn_fused_lstm_cell_backward_impl", WrapperPrivThnnFusedLstmCellBackwardImpl);
   m.impl("_unique2", WrapperPrivUnique2);
-  m.impl("_unsafe_view", WrapperPrivUnsafeView);
   m.impl("_upsample_bicubic2d_aa_backward", WrapperPrivUpsampleBicubic2dAaBackward);
   m.impl("_upsample_bilinear2d_aa_backward", WrapperPrivUpsampleBilinear2dAaBackward);
   m.impl("_upsample_nearest_exact1d_backward", WrapperPrivUpsampleNearestExact1dBackward);
@@ -200,7 +199,6 @@
   m.impl("addr", WrapperAddr);
   m.impl("addr_", WrapperAddrInplace);
   m.impl("affine_grid_generator", WrapperAffineGridGenerator);
-  m.impl("alias", WrapperAlias);
   m.impl("all", WrapperAll);
   m.impl("all.dim", WrapperAllDim);
   m.impl("all.dims", WrapperAllDims);
@@ -439,8 +437,6 @@
   m.impl("lerp_.Tensor", WrapperLerpInplaceTensor);
   m.impl("lgamma", WrapperLgamma);
   m.impl("lgamma_", WrapperLgammaInplace);
-  m.impl("lift", WrapperLift);
-  m.impl("lift.out", WrapperLiftOut);
   m.impl("linalg_cross", WrapperLinalgCross);
   m.impl("linalg_cross.out", WrapperLinalgCrossOut);
   m.impl("linalg_eig", WrapperLinalgEig);
@@ -641,7 +637,6 @@
   m.impl("sinc_", WrapperSincInplace);
   m.impl("sinh", WrapperSinh);
   m.impl("sinh_", WrapperSinhInplace);
-  m.impl("slice.Tensor", WrapperSliceTensor);
   m.impl("soft_margin_loss_backward", WrapperSoftMarginLossBackward);
   m.impl("softplus", WrapperSoftplus);
   m.impl("softplus_backward", WrapperSoftplusBackward);
@@ -685,7 +680,6 @@
   m.impl("threshold_backward", WrapperThresholdBackward);
   m.impl("topk", WrapperTopk);
   m.impl("trace", WrapperTrace);
-  m.impl("transpose.int", WrapperTransposeInt);
   m.impl("tril", WrapperTril);
   m.impl("tril.out", WrapperTrilOut);
   m.impl("tril_", WrapperTrilInplace);
@@ -700,7 +694,6 @@
   m.impl("var.correction", WrapperVarCorrection);
   m.impl("var_mean.correction", WrapperVarMeanCorrection);
   m.impl("vdot", WrapperVdot);
-  m.impl("view_as_complex", WrapperViewAsComplex);
   m.impl("where.self", WrapperWhereSelf);
   m.impl("xlogy.OutScalar_Other", WrapperXlogyOutscalarOther);
   m.impl("xlogy.OutScalar_Self", WrapperXlogyOutscalarSelf);
