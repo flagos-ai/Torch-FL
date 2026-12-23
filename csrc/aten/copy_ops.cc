@@ -488,6 +488,9 @@ class BlockingCopyGuard {
 #if defined(USE_ASCEND)
     TORCH_CHECK(!c10::flagos::AscendGraphAllocations::capturing(),
                 "Blocking copies are unavailable during ACLGraph capture");
+#elif defined(FLAGOS_NATIVE_CUDA_GRAPHS) && defined(USE_ILUVATAR)
+    TORCH_CHECK(!c10::flagos::cuda_graph_capture_active(),
+                "Blocking copies are unavailable during CoreX graph capture");
 #endif
     const auto device = on_device.device();
     if (device.is_privateuseone() && device.has_index()) {

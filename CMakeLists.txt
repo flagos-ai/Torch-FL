@@ -950,6 +950,14 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/csrc/include)
 include(${PROJECT_SOURCE_DIR}/cmake/TorchPythonTargets.cmake)
 include(${PROJECT_SOURCE_DIR}/cmake/FlagosRpath.cmake)
 
+# Keep graph support and its Python bindings in lockstep. Older CoreX
+# installations can still build the Native Host wheel without graph support.
+set(_flagos_corex_graphs OFF)
+if(_flagos_is_iluvatar AND FLAGOS_NATIVE_HOSTS)
+  include(${PROJECT_SOURCE_DIR}/cmake/IluvatarGraph.cmake)
+  flagos_check_iluvatar_graph("${COREX_PATH}" "${_iluvatar_cudart_lib}" _flagos_corex_graphs)
+endif()
+
 add_subdirectory(${PROJECT_SOURCE_DIR}/csrc/runtime/accelerator)
 add_subdirectory(${PROJECT_SOURCE_DIR}/csrc)
 add_subdirectory(${PROJECT_SOURCE_DIR}/csrc/bindings)
