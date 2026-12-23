@@ -8,6 +8,16 @@ import torch_fl  # noqa: F401
 
 
 @pytest.mark.anyplatform
+def test_bmm_writes_caller_output():
+    host = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4) / 16
+    device = host.to("flagos:0")
+    out = torch.empty((2, 3, 3), device=device.device, dtype=device.dtype)
+    result = torch.bmm(device, device.transpose(1, 2), out=out)
+    assert result is out
+    torch.testing.assert_close(out.cpu(), torch.bmm(host, host.transpose(1, 2)))
+
+
+@pytest.mark.anyplatform
 def test_where_broadcast_resizes_empty_out():
     condition = torch.tensor([True, False]).reshape(2, 1, 1)
     left = torch.arange(3, dtype=torch.float32).reshape(3, 1)

@@ -746,9 +746,20 @@ def test_native_host_ci_build_excludes_the_default_build(
             for step in workflow["jobs"]["integration-tests"]["steps"]
             if "id" in step and "run" in step
         }
+        # A reused runner can retain another release and a previous pip target.
+        evidence = runner_temp / "torch-fl-native-host-evidence"
+        stale_install = runner_temp / "torch-fl-native-host-install"
+        if vendor == "nvidia":
+            evidence.mkdir()
+            (evidence / "previous.whl").touch()
+            (evidence / "wheel.json").write_text("{}")
+            stale_install.mkdir()
+            (stale_install / "previous.so").touch()
         run("-e", "-o", "pipefail", "-c", steps["build"])
+        assert list(evidence.glob("*.whl")) == [evidence / "native.whl"]
+        assert not (evidence / "wheel.json").exists()
         assert not preflight_receipt.exists()
-        assert not (runner_temp / "torch-fl-native-host-install").exists()
+        assert not stale_install.exists()
         run("-e", "-o", "pipefail", "-c", steps["validate"])
         run("-e", "-o", "pipefail", "-c", steps["install"])
         env["PYTHONPATH"] = github_env.read_text().removeprefix("PYTHONPATH=").strip()

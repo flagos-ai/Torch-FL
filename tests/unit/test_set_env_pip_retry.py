@@ -675,6 +675,28 @@ def test_install_cpu_torch_gives_the_mirror_one_attempt():
     ]
 
 
+@pytest.mark.parametrize("vendor", ["nvidia", "thead"])
+def test_hardware_pip_retry_budget_and_diagnostics(tmp_path, vendor):
+    hook = LIB.parent.parent / "hooks" / f"set_env_{vendor}.sh"
+    settings = [
+        line
+        for line in hook.read_text().splitlines()
+        if line.startswith("PIP_RETRY_") and not line.startswith("PIP_RETRY_PYTHON=")
+    ]
+    fake, recorder = _fake_interpreter(tmp_path, "echo ReadTimeoutError\nexit 2\n")
+    done = _run_bash(
+        "\n".join(settings) + "\nsleep() { :; }\npip_retry private-package\n",
+        env={"GITHUB_ACTIONS": "true", "PIP_RETRY_PYTHON": str(fake)},
+    )
+    assert done.returncode == 1, done.stderr
+    attempts = recorder.read_text().splitlines()
+    assert len(attempts) == 2
+    assert all("--retries 2 --timeout 60" in args for args in attempts)
+    assert "::notice::Starting pip install" in done.stdout
+    assert "network timeout" in done.stdout
+    assert "private-package" not in done.stdout
+
+
 def test_pip_retry_honours_the_attempt_cap(tmp_path):
     """PIP_RETRY_MAX_ATTEMPTS bounds the loop, and 1 means a single try.
 
