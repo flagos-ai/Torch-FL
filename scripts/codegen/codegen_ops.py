@@ -1477,6 +1477,21 @@ def gen_flaggems_python_kernel(
                 "  return TheadAnyDims(self, dim, keepdim);\n"
                 "#endif\n"
             )
+        if op == "isinf":
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  // FlagGems 5.4.0 narrows Double before classification. Keep this\n"
+                "  // path until a published wheel with the FP64 fix passes the Hygon tests.\n"
+                "  if (self.scalar_type() == at::kDouble) {\n"
+                "    constexpr int64_t signless = 0x7fff'ffff'ffff'ffff;\n"
+                "    constexpr int64_t infinity_bits = 0x7ff0'0000'0000'0000;\n"
+                "    const auto source = self.is_neg() ? self._neg_view() : self;\n"
+                "    const auto magnitude = source.view(at::kLong).bitwise_and(signless);\n"
+                "    // Comparing with zero remains exact if FlagGems narrows the residual.\n"
+                "    return magnitude.bitwise_xor(infinity_bits).eq(0);\n"
+                "  }\n"
+                "#endif\n"
+            )
         if op == "relu":
             # FlagGems 5.5 selects zero for NaN. Preserve NaNs and signed zero.
             prelude += (
@@ -3361,6 +3376,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("max.dim", "tuple_return", set()),
         ("min", "functional_pure", set()),
         ("min.dim", "tuple_return", set()),
+        ("isinf", "functional_pure", set()),
     ):
         func = funcs[op]
         with local.parametrize(
@@ -3420,6 +3436,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "index_select": "index_select",
                 "nll_loss_backward": "nll_loss_backward",
                 "_log_softmax_backward_data": "log_softmax_backward",
+                "isinf": "isinf",
                 "slice_backward": "slice_backward",
                 "where.self": "where_self",
                 **FLAGGEMS_REDUCTION_ADAPTERS,

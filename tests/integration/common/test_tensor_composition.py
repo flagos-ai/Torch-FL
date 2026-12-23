@@ -409,6 +409,20 @@ def test_complex_views_reject_invalid_inputs():
 
 
 @pytest.mark.anyplatform
+def test_isinf_classifies_special_values():
+    largest = torch.finfo(torch.float32).max
+    host = torch.tensor(
+        [float("inf"), -float("inf"), float("nan"), largest, -largest, 0.0, -0.0, 1.0],
+        dtype=torch.float32,
+    ).reshape(2, 4)
+    source = host.to("flagos:0").T
+    actual = torch.isinf(source)
+    assert actual.device == source.device
+    assert actual.dtype == torch.bool
+    torch.testing.assert_close(actual.cpu(), torch.isinf(host.T), rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_relu_and_pointwise_out_on_strided_storage():
     host = torch.tensor([[-1.0, -0.0], [float("nan"), 2.0]])
     x = host.to("flagos:0")
