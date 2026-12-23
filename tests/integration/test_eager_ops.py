@@ -70,6 +70,22 @@ def assert_exact(actual, expected):
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("index_on_device", [False, True])
+def test_native_advanced_index_out_preserves_strided_output(index_on_device):
+    build = torch_fl._platform.build_info()
+    if not build.native_hosts or build.vendor not in {"nvidia", "hygon", "iluvatar"}:
+        return
+    cpu = values((7, 9), BF16)
+    rows = torch.tensor([3, -1, 1, 3])
+    dst = torch.empty((9, 4), dtype=BF16, device=DEVICE).t()
+    pointer, stride = dst.data_ptr(), dst.stride()
+    index = rows.to(DEVICE) if index_on_device else rows
+    result = torch.ops.aten.index.Tensor_out(cpu.to(DEVICE), [index], out=dst)
+    assert result is dst
+    assert result.data_ptr() == pointer and result.stride() == stride
+    assert_exact(result, cpu[rows])
+
+
 @pytest.mark.parametrize("scale", [128**-0.5, -0.18731])
 def test_bf16_multiply_with_python_scalar(require_ops, scale, round_bf16_intermediates):
     require_ops("BFloat16", "mul.Tensor")
