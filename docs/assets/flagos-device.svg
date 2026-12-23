@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="514" viewBox="0 0 1120 514" role="img" aria-labelledby="title desc">
+  <title id="title">One PyTorch interface across 13 accelerator platforms</title>
+  <desc id="desc">Torch-FL exposes the flagos device. Each eager operator uses a portable FlagGems kernel, a vendor kernel or an allowed CPU fallback. D-Robotics BPU uses graph compilation only.</desc>
+  <defs>
+    <linearGradient id="blue" x2="1" y2="1">
+      <stop stop-color="#235ee9"/><stop offset="1" stop-color="#303bb9"/>
+    </linearGradient>
+    <pattern id="dots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#bfdbfe"/>
+    </pattern>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+      <path d="M0 0 7 4 0 8Z" fill="#5074bc"/>
+    </marker>
+  </defs>
+  <rect width="1120" height="514" rx="24" fill="#f4f7fc"/>
+  <rect x="338" y="29" width="350" height="295" fill="url(#dots)"/>
+  <g font-family="Inter, 'Segoe UI', Arial, sans-serif" fill="#142444">
+    <g font-size="15" font-weight="bold" letter-spacing="2" fill="#496181">
+      <text x="36" y="44">PYTORCH</text>
+      <text x="405" y="44">TORCH-FL</text>
+      <text x="710" y="44">EAGER EXECUTION</text>
+    </g>
+    <g fill="none" stroke="#5074bc" stroke-width="2.5" marker-end="url(#arrow)">
+      <path d="M340 196H398"/>
+      <path d="M625 196H663V108Q663 96 675 96H702"/>
+      <path d="M625 196H702"/>
+      <path d="M663 196V281Q663 293 675 293H702" stroke-dasharray="5 5"/>
+    </g>
+    <rect x="36" y="111" width="304" height="170" rx="15" fill="#101e39"/>
+    <g fill="#8196bc">
+      <circle cx="59" cy="134" r="4"/><circle cx="73" cy="134" r="4"/><circle cx="87" cy="134" r="4"/>
+    </g>
+    <g font-family="Consolas, 'Liberation Mono', monospace" font-size="15" fill="#edf4ff">
+      <text x="56" y="171"><tspan fill="#b9adff">import</tspan> torch, torch_fl</text>
+      <text x="56" y="200">x = torch.ones(4)</text>
+      <text x="56" y="229">x = x.to(<tspan fill="#74efd2">"flagos"</tspan>)</text>
+      <text x="56" y="258">y = x.relu()</text>
+    </g>
+    <rect x="405" y="95" width="220" height="202" rx="21" fill="url(#blue)"/>
+    <g transform="translate(515 139)" fill="none" stroke="#b9eaff" stroke-width="2.5" stroke-linejoin="round">
+      <path d="M-25 0 0-13 25 0 0 13Z" fill="#7de8d9" stroke="#7de8d9"/>
+      <path d="M-25 9 0 22 25 9M-25 18 0 31 25 18"/>
+    </g>
+    <g text-anchor="middle" fill="white">
+      <text x="515" y="222" font-size="44" font-weight="bold">flagos</text>
+      <text x="515" y="257" font-size="18">One device type</text>
+    </g>
+    <rect x="710" y="60" width="374" height="80" rx="13" fill="#dcf7ef" stroke="#90d7c6"/>
+    <rect x="710" y="156" width="374" height="80" rx="13" fill="#fff" stroke="#c6d3e6"/>
+    <rect x="710" y="252" width="374" height="80" rx="13" fill="#fff" stroke="#c6d3e6" stroke-dasharray="6 4"/>
+    <g font-size="22" font-weight="bold">
+      <text x="732" y="93" fill="#075e52">FlagGems</text>
+      <text x="732" y="189">Vendor kernels</text>
+      <text x="732" y="285">CPU fallback</text>
+    </g>
+    <g font-size="17" fill="#415578">
+      <text x="732" y="119">Portable Triton kernels across chips</text>
+      <text x="732" y="215">ACLNN, mudnn, topsaten and more</text>
+      <text x="732" y="311">Only where the operation allows it</text>
+    </g>
+    <path d="M36 361H1084" stroke="#ccd9e9"/>
+    <text x="36" y="430" fill="#2553ca" font-size="58" font-weight="bold">13</text>
+    <text x="38" y="463" fill="#496181" font-size="15" font-weight="bold" letter-spacing="1.5">PLATFORMS</text>
+    <g font-size="19" font-weight="600">
+      <text x="197" y="404">NVIDIA</text><text x="197" y="440">T-Head PPU</text>
+      <text x="365" y="404">Huawei Ascend</text><text x="365" y="440">Moore Threads</text>
+      <text x="550" y="404">MetaX</text><text x="550" y="440">TsingMicro</text>
+      <text x="695" y="404">Hygon</text><text x="695" y="440">Iluvatar</text>
+      <text x="815" y="404">Kunlunxin</text><text x="815" y="440">Cambricon</text>
+      <text x="955" y="404">Enflame</text><text x="955" y="440">Apple Silicon</text>
+    </g>
+    <text x="197" y="482" font-size="18" fill="#415578"><tspan font-weight="bold">D-Robotics BPU</tspan>  ·  Graph compilation only</text>
+  </g>
+</svg>

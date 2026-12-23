@@ -304,9 +304,33 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
     "FLAGOS_BUILD_NATIVE_HOST": (
         SCOPE_BUILD,
         "OFF",
-        "Generate and compile FlagGems host source into the NVIDIA CPU-Torch "
-        "wheel. Experimental; requires FlagGems, Cython and the CUDA toolkit at "
-        "build time. FlagGems C++ and TileOPs must be disabled",
+        "Generate and compile FlagGems host source into a supported CPU-Torch "
+        "wheel. Requires FlagGems, Cython and the platform SDK at build time. "
+        "FlagGems C++ and TileOPs must be disabled",
+    ),
+    "FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES": (
+        SCOPE_BUILD,
+        "ON for Native Host builds",
+        "Reject numerical CPU fallback when a Native Host wheel loads. Set 0 "
+        "to keep the platform's CPU fallback for uncovered operations",
+    ),
+    "FLAGOS_NVIDIA_FA3_SOURCE": (
+        SCOPE_BUILD,
+        "Unset",
+        "Source checkout of the published NVIDIA FlashAttention 3 v1.0.3 provider, "
+        "including its CUTLASS submodule, for a Hopper Native Host wheel",
+    ),
+    "FLAGOS_NATIVE_HOST_DEVICE_BUNDLE": (
+        SCOPE_BUILD,
+        "Unset",
+        "Directory of precompiled device binaries and launch metadata to stage into "
+        "the Native Host wheel",
+    ),
+    "FLAGOS_NATIVE_HOST_REQUIRE_DEVICE_ARTIFACTS": (
+        SCOPE_RUNTIME,
+        "OFF",
+        "Require packaged Native Host device kernels and reject a missing "
+        "specialization before runtime code generation",
     ),
     "FLAGOS_BUILD_BOXING": (
         SCOPE_BUILD,
@@ -456,6 +480,12 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "Alias the cuda device string to flagos for drop-in compatibility. Set "
         "0 to opt out",
     ),
+    "FLAGOS_ALIAS_CUDA_TRANSFERS": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Redirect Tensor.cuda() and Module.cuda() to FlagOS when native CUDA "
+        "tensor allocation is available. Requires FLAGOS_ALIAS_CUDA",
+    ),
     "FLAGOS_DISABLE_CUDA_SHIM": (
         SCOPE_RUNTIME,
         "0 (off)",
@@ -522,11 +552,17 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "device. Set 0 to keep the requested backend, which then rejects flagos "
         "tensors. See torch_fl/comm/process_group.py",
     ),
+    "FLAGOS_DIST_REDIRECT_NCCL": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Route plain NCCL requests through the flagos process group when FlagOS "
+        "is the active accelerator and the caller has not selected a CUDA device",
+    ),
     "FLAGOS_DIST_STAGED_GLOO": (
         SCOPE_RUNTIME,
         "1 (on)",
         "Allow the host-staged gloo inner backend: the last fallback tier when no "
-        "vendor communicator (FlagCX/NCCL/HCCL/MCCL) is available. It needs no "
+        "vendor communicator is available. It needs no "
         "vendor library but copies every flagos operand device->host->device. Set "
         "0 to fail loudly instead of staging",
     ),
@@ -560,6 +596,11 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "1 (on)",
         "Caching device allocator. Set 0 to hand every allocation straight to "
         "the vendor runtime",
+    ),
+    "FLAGOS_DISABLE_CPU_FALLBACK": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Raise when a FlagOS operator would compute on the CPU",
     ),
     # --- Compiler and feature backends -----------------------------------
     "FLAGOS_USE_FLAGTREE": (

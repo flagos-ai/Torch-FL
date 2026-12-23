@@ -30,6 +30,14 @@ if(_flagos_is_cuda)
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_NVIDIA_STREAM=1)
 endif()
 
+if(FLAGOS_NATIVE_HOSTS AND (_flagos_is_cuda OR _flagos_is_ppu OR _flagos_is_dcu))
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_CUDA_GRAPHS=1)
+endif()
+
+if(_flagos_is_ascend)
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_ASCEND_GRAPHS=1)
+endif()
+
 if(FLAGOS_ACCELERATOR STREQUAL "bpu")
   # module.cc's _flagos_from_blob is the only caller of the runtime's Borrow,
   # which the BPU memory manager implements and no other platform defines. The
@@ -39,6 +47,9 @@ if(FLAGOS_ACCELERATOR STREQUAL "bpu")
 elseif(FLAGOS_ACCELERATOR STREQUAL "metax")
   # maca torch headers are gated on USE_MACA (see csrc/CMakeLists.txt).
   target_compile_definitions(${LIBRARY_NAME} PRIVATE USE_MACA=1)
+elseif(_flagos_is_gcu)
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE USE_GCU=1)
+  target_link_libraries(${LIBRARY_NAME} PRIVATE cuda_runtime_compat)
 elseif(FLAGOS_ACCELERATOR STREQUAL "iluvatar")
   # The device-properties / current-stream / priority-range bindings in
   # module.cc read corex directly: this build links the CPU torch wheel, so

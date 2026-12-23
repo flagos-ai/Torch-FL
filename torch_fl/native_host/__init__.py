@@ -3,6 +3,7 @@
 
 """Build-time compiled FlagGems hosts, enabled by the wheel's build record."""
 
+from contextlib import nullcontext
 import os
 from pathlib import Path
 
@@ -38,12 +39,25 @@ def _activate():
     global _hosts
     if not _prepared:
         return
-    from torch_fl import _build_config
+    from torch_fl import _build_config, flagos
+
+    # A device-masked worker can still import Torch-FL for seeding. Its
+    # runtime has no device properties for the compiled host closures.
+    if flagos.device_count() == 0:
+        return
     from .backend import get_backend
     from .load import Hosts
 
     get_backend(_build_config.ACCELERATOR).initialize_runtime()
-    _hosts = Hosts(Path(__file__).parent / "_generated")
+    # Hosts can be the first importer of FlagGems after dispatch preparation.
+    registrations = nullcontext()
+    if _build_config.ACCELERATOR == "ascend":
+        import torch
+        from torch_fl._cann_version import ascend_registrations
+
+        registrations = ascend_registrations(torch)
+    with registrations:
+        _hosts = Hosts(Path(__file__).parent / "_generated")
     _hosts.activate()
     from . import vendor
 
@@ -55,6 +69,33 @@ def audit():
     if _hosts is None:
         raise RuntimeError("the wheel was built without native FlagGems hosts")
     return _hosts.audit()
+
+
+def collect_device_build_outputs():
+    """Record generated pointwise sources for an isolated device build."""
+    if _hosts is None:
+        raise RuntimeError("the wheel was built without native FlagGems hosts")
+    _hosts.pointwise_build_outputs = {}
+
+
+def enqueue_origins():
+    """Return process-wide C++ and Python-argument enqueues by kernel name."""
+    launcher = _model_runtime()
+    if launcher is None or not hasattr(launcher, "enqueue_origins"):
+        raise RuntimeError("install a Native Host wheel with enqueue-origin counters")
+    return launcher.enqueue_origins()
+
+
+def require_native_enqueues():
+    """Reject Python-argument enqueues from the installed Native Host launcher.
+
+    Enable this process-wide policy before starting inference. It stays enabled
+    until process exit. Use :func:`enqueue_origins` to inspect prior submissions.
+    """
+    launcher = _model_runtime()
+    if launcher is None or not hasattr(launcher, "require_native_enqueues"):
+        raise RuntimeError("install a Native Host wheel with strict enqueue support")
+    launcher.require_native_enqueues()
 
 
 def execution_scope(device=None):

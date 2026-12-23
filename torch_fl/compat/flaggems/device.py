@@ -224,9 +224,15 @@ def _install_musa_flaggems_compat(flagos) -> None:
         torch_musa.get_device_properties = flagos.get_device_properties
         torch_musa.get_device_name = musa.get_device_name
         torch_musa.get_device_capability = musa.get_device_capability
-        torch_musa._MUSAC = types.SimpleNamespace(
-            _musa_getCurrentRawStream=flagos._C._get_musa_current_raw_stream
+        # FlagGems 5.5 imports the stream getter from the submodule directly.
+        # Keep that import on the same shim as attribute access.
+        musac = types.ModuleType("torch_musa._MUSAC")
+        musac.__spec__ = importlib.machinery.ModuleSpec(
+            musac.__name__, loader=None, origin="torch_fl_shim"
         )
+        musac._musa_getCurrentRawStream = flagos._C._get_musa_current_raw_stream
+        torch_musa._MUSAC = musac
+        sys.modules[musac.__name__] = musac
         torch_musa.musa = musa
         torch_musa.__path__ = list(search_locations or ())
         torch_musa.__spec__ = importlib.machinery.ModuleSpec(
@@ -252,7 +258,7 @@ def _install_musa_flaggems_compat(flagos) -> None:
         sys.modules["torch_musa"].distributed = distributed
 
 
-def _install_tsingmicro_flaggems_compat(flagos) -> None:
+def install_tsingmicro_runtime_alias(flagos) -> None:
     """Expose the ``torch.txda`` surface FlagGems' TSINGMICRO backend needs.
 
     Only built for a TsingMicro wheel that routes at least one op to FlagGems
@@ -273,6 +279,9 @@ def _install_tsingmicro_flaggems_compat(flagos) -> None:
     import importlib.machinery
     import types
 
+    installed = getattr(torch, "txda", None)
+    if getattr(getattr(installed, "__spec__", None), "origin", None) == "torch_fl_shim":
+        return
     txda = types.ModuleType("torch.txda")
 
     # Straight proxies to the flagos device module.
@@ -337,6 +346,10 @@ def _install_tsingmicro_flaggems_compat(flagos) -> None:
         name="torch.txda", loader=None, origin="torch_fl_shim"
     )
     torch.txda = txda
+
+
+def _install_tsingmicro_flaggems_compat(flagos) -> None:
+    install_tsingmicro_runtime_alias(flagos)
 
     # Qwen-Image-2.1's rope puts a complex64 operand on the device, and FlagGems'
     # Triton kernels have no complex pointer type for the cat/mul it feeds. Patch

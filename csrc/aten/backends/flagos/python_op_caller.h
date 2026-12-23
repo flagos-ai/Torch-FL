@@ -152,6 +152,11 @@ at::Tensor CallPythonOp_LikeFactory(const char* func_name,
                                     std::optional<at::ScalarType> dtype,
                                     std::optional<at::Device> device = std::nullopt);
 
+#ifdef USE_DCU
+at::Tensor& HygonUniformWithGenerator(at::Tensor& self, double from, double to,
+                                       at::Generator generator);
+#endif
+
 // Random in-place caller (uniform_/exponential_/bernoulli_.float). `args` are
 // the aten positionals with the trailing `Generator?` arg dropped (self, plus
 // scalar params like from/to/lambd/p). We call gems with generator=None; gems'

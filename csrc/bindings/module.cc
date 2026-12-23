@@ -14,6 +14,7 @@
 
 #include <ATen/Context.h>
 #include <ATen/ops/from_blob.h>
+#include <algorithm>
 #include <vector>
 #include <ATen/core/TensorBase.h>
 #include <c10/core/Storage.h>
@@ -24,10 +25,15 @@
 #include <torch/csrc/autograd/generated/variable_factories.h>
 
 #include <memory>
+#include <mutex>
 #include <flagos.h>
 
 #ifdef USE_MUSA
 #include <musa_runtime.h>
+#endif
+
+#ifdef USE_GCU
+#include <tops_runtime_api.h>
 #endif
 
 #ifdef USE_ILUVATAR
@@ -59,7 +65,16 @@
 #include <macros.h>
 #include <runtime/allocator/caching_device_allocator.h>
 
+#ifdef FLAGOS_NATIVE_CUDA_GRAPHS
+#include <native_host/cuda_graph.h>
+#endif
+
+#ifdef FLAGOS_NATIVE_ASCEND_GRAPHS
+#include <aten/backends/ascend/acl_graph.h>
+#endif
+
 #include <aten/route.h>
+#include <aten/cuda_tensor_view.h>
 
 #include "dataparallel.h"
 
@@ -68,65 +83,6 @@ int InitMetalBindings(PyObject* mod);
 #endif
 
 namespace {
-
-// Forward declarations
-at::Tensor flagos_to_cuda_view_impl(const at::Tensor& self);
-at::Tensor cuda_to_flagos_view_impl(const at::Tensor& self, int device_index);
-
-
-// Zero-copy view conversion: flagos -> CUDA
-// This version keeps a reference to the original flagos tensor to prevent memory from being freed
-at::Tensor flagos_to_cuda_view_impl(const at::Tensor& self) {
-  TORCH_CHECK(self.is_privateuseone(), "Expected flagos tensor, got ", self.device());
-
-  int device_index = self.device().index();
-  if (device_index < 0) device_index = 0;
-
-  // Get storage info from the original tensor directly (no contiguous call to avoid recursion)
-  auto storage_impl = self.storage().unsafeGetStorageImpl();
-  auto data_ptr = storage_impl->data_ptr().get();
-  auto nbytes = storage_impl->nbytes();
-
-  // Keep a copy of the original tensor to prevent its storage from being freed
-  auto flagos_tensor_holder = std::make_shared<at::Tensor>(self);
-
-  // Create CUDA storage sharing the same data pointer
-  // The deleter captures the shared_ptr to keep the flagos tensor alive
-  auto storage = c10::Storage(
-      c10::Storage::use_byte_size_t(),
-      nbytes,
-      c10::DataPtr(
-          data_ptr,
-          new std::shared_ptr<at::Tensor>(flagos_tensor_holder),
-          [](void* ctx) {
-            // Release the reference to the flagos tensor
-            delete static_cast<std::shared_ptr<at::Tensor>*>(ctx);
-          },
-          c10::Device(c10::kCUDA, device_index)
-      ),
-      nullptr,
-      false
-  );
-
-  // Get the correct TypeMeta from the source tensor
-  auto dtype = self.scalar_type();
-  auto meta = c10::scalarTypeToTypeMeta(dtype);
-
-  // Use at::detail::make_tensor_base to create a tensor directly with storage
-  // This avoids the set_() call which has issues on flagos device
-  auto cuda_tensor = at::detail::make_tensor_base<c10::TensorImpl>(
-      std::move(storage),
-      c10::DispatchKeySet(c10::DispatchKey::CUDA),
-      meta
-  );
-
-  // Set the correct offset, sizes and strides
-  cuda_tensor.unsafeGetTensorImpl()->set_storage_offset(self.storage_offset());
-  cuda_tensor.unsafeGetTensorImpl()->set_sizes_and_strides(
-      self.sizes().vec(), self.strides().vec());
-
-  return cuda_tensor;
-}
 
 // Zero-copy view conversion: CUDA -> flagos
 // This version keeps a reference to the original CUDA tensor to prevent memory from being freed
@@ -239,7 +195,8 @@ static PyObject* _reserveRngSeed(PyObject* self, PyObject* args) {
   HANDLE_TH_ERRORS
   int device_index;
   PyObject* generator_obj = Py_None;
-  if (!PyArg_ParseTuple(args, "i|O", &device_index, &generator_obj)) {
+  int allow_cpu_generator = 0;
+  if (!PyArg_ParseTuple(args, "i|Op", &device_index, &generator_obj, &allow_cpu_generator)) {
     return nullptr;
   }
 
@@ -250,6 +207,15 @@ static PyObject* _reserveRngSeed(PyObject* self, PyObject* args) {
         "_reserve_rng_seed expects a torch.Generator or None, but got ",
         THPUtils_typename(generator_obj));
     generator = THPGenerator_Unwrap(generator_obj);
+  }
+  if (allow_cpu_generator && generator && generator->device().is_cpu()) {
+#ifdef FLAGOS_NATIVE_CUDA_GRAPHS
+    c10::flagos::check_cuda_graph_rng();
+#elif defined(FLAGOS_NATIVE_ASCEND_GRAPHS)
+    c10::flagos::check_ascend_graph_rng();
+#endif
+    std::lock_guard<std::mutex> lock(generator->mutex());
+    return PyLong_FromUnsignedLongLong(generator->get<at::CPUGeneratorImpl>()->random64());
   }
   auto seed = c10::flagos::ReserveSeed(generator, device_index);
   return PyLong_FromUnsignedLongLong(seed);
@@ -320,6 +286,27 @@ static PyObject* _getOwnedRawStream(PyObject* arg, bool use_default) {
 static PyObject* _getNativeCurrentRawStream(PyObject*, PyObject* arg) {
   return _getOwnedRawStream(arg, false);
 }
+
+#ifdef USE_GCU
+static PyObject* _getEnflameDeviceIdentity(PyObject*, PyObject* arg) {
+  HANDLE_TH_ERRORS
+  TORCH_CHECK(THPUtils_checkLong(arg), "Enflame device identity expects a device index");
+  const auto index = static_cast<int>(THPUtils_unpackLong(arg));
+  topsDevice_t device{};
+  const auto status = topsDeviceGet(&device, index);
+  TORCH_CHECK(status == topsSuccess, "topsDeviceGet failed for device ", index,
+              ": ", topsGetErrorString(status));
+
+  char name[256] = {};
+  char bus_id[32] = {};
+  if (topsDeviceGetName(name, sizeof(name), device) != topsSuccess)
+    name[0] = '\0';
+  if (topsDeviceGetPCIBusId(bus_id, sizeof(bus_id), index) != topsSuccess)
+    bus_id[0] = '\0';
+  return Py_BuildValue("(ss)", name, bus_id);
+  END_HANDLE_TH_ERRORS
+}
+#endif
 
 static PyObject* _getNativeDefaultRawStream(PyObject*, PyObject* arg) {
   return _getOwnedRawStream(arg, true);
@@ -542,7 +529,10 @@ PyObject* _getDeviceCount(PyObject* self, PyObject* noargs) {
 
 PyObject* _synchronize(PyObject* self, PyObject* noargs) {
   HANDLE_TH_ERRORS
-  DeviceSynchronize();
+  const auto status = ::DeviceSynchronize();
+  TORCH_CHECK(
+      status == Success, "flagos: device synchronization failed (",
+      static_cast<int>(status), ")");
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -551,7 +541,7 @@ PyObject* _flagos_to_cuda_view(PyObject* self, PyObject* arg) {
   HANDLE_TH_ERRORS
   TORCH_CHECK(THPVariable_Check(arg), "Expected a tensor argument");
   auto tensor = THPVariable_Unpack(arg);
-  auto result = flagos_to_cuda_view_impl(tensor);
+  auto result = at::native::flagos::FlagosToCudaView(tensor);
   return THPVariable_Wrap(result);
   END_HANDLE_TH_ERRORS
 }
@@ -636,6 +626,130 @@ PyObject* _flagos_from_blob(PyObject* self, PyObject* args) {
   END_HANDLE_TH_ERRORS
 }
 #endif  // USE_BPU
+
+#ifdef FLAGOS_NATIVE_CUDA_GRAPHS
+namespace {
+constexpr auto kCudaGraphCapsule = "torch_fl.NativeCudaGraph";
+
+c10::flagos::NativeCudaGraph* getCudaGraph(PyObject* capsule) {
+  return static_cast<c10::flagos::NativeCudaGraph*>(
+      PyCapsule_GetPointer(capsule, kCudaGraphCapsule));
+}
+
+void destroyCudaGraph(PyObject* capsule) {
+  delete getCudaGraph(capsule);
+}
+}  // namespace
+
+PyObject* _is_current_cuda_stream_capturing(PyObject*, PyObject*) {
+  HANDLE_TH_ERRORS
+  return PyBool_FromLong(c10::flagos::is_current_cuda_stream_capturing());
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _capture_cuda_graph(PyObject*, PyObject* operation) {
+  HANDLE_TH_ERRORS
+  TORCH_CHECK(PyCallable_Check(operation), "CUDA Graph capture expects a callable");
+  auto graph = std::make_unique<c10::flagos::NativeCudaGraph>();
+  THPObjectPtr result(PyObject_CallNoArgs(operation));
+  if (!result) {
+    return nullptr;
+  }
+  graph->end_capture();
+  PyObject* capsule = PyCapsule_New(graph.get(), kCudaGraphCapsule, destroyCudaGraph);
+  if (capsule == nullptr) {
+    return nullptr;
+  }
+  graph.release();
+  return Py_BuildValue("NN", capsule, result.release());
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _replay_cuda_graph(PyObject*, PyObject* capsule) {
+  HANDLE_TH_ERRORS
+  auto* graph = getCudaGraph(capsule);
+  if (!graph) {
+    return nullptr;
+  }
+  graph->replay();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _reset_cuda_graph(PyObject*, PyObject* capsule) {
+  HANDLE_TH_ERRORS
+  auto* graph = getCudaGraph(capsule);
+  if (!graph) {
+    return nullptr;
+  }
+  graph->reset();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _check_cuda_graph_rng(PyObject*, PyObject*) {
+  HANDLE_TH_ERRORS
+  c10::flagos::check_cuda_graph_rng();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+#endif
+
+#ifdef FLAGOS_NATIVE_ASCEND_GRAPHS
+namespace {
+constexpr auto kAscendGraphCapsule = "torch_fl.NativeAscendGraph";
+
+c10::flagos::NativeAscendGraph* getAscendGraph(PyObject* capsule) {
+  return static_cast<c10::flagos::NativeAscendGraph*>(
+      PyCapsule_GetPointer(capsule, kAscendGraphCapsule));
+}
+
+void destroyAscendGraph(PyObject* capsule) {
+  delete getAscendGraph(capsule);
+}
+}  // namespace
+
+PyObject* _capture_acl_graph(PyObject*, PyObject* operation) {
+  HANDLE_TH_ERRORS
+  TORCH_CHECK(PyCallable_Check(operation), "ACLGraph capture expects a callable");
+  auto graph = std::make_unique<c10::flagos::NativeAscendGraph>();
+  THPObjectPtr result(PyObject_CallNoArgs(operation));
+  if (!result) {
+    return nullptr;
+  }
+  graph->end_capture();
+  PyObject* capsule = PyCapsule_New(graph.get(), kAscendGraphCapsule, destroyAscendGraph);
+  if (capsule == nullptr) {
+    return nullptr;
+  }
+  graph.release();
+  return Py_BuildValue("NN", capsule, result.release());
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _replay_acl_graph(PyObject*, PyObject* capsule) {
+  HANDLE_TH_ERRORS
+  auto* graph = getAscendGraph(capsule);
+  if (!graph) {
+    return nullptr;
+  }
+  graph->replay();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _reset_acl_graph(PyObject*, PyObject* capsule) {
+  HANDLE_TH_ERRORS
+  auto* graph = getAscendGraph(capsule);
+  if (!graph) {
+    return nullptr;
+  }
+  graph->reset();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+#endif
 
 // --- Caching Allocator APIs ---
 
@@ -781,6 +895,9 @@ static PyMethodDef methods[] = {
     {"_get_musa_device_properties", _getMusaDeviceProperties, METH_O, nullptr},
     {"_get_musa_current_raw_stream", _getCurrentRawStream, METH_O, nullptr},
 #endif
+#ifdef USE_GCU
+    {"_get_enflame_device_identity", _getEnflameDeviceIdentity, METH_O, nullptr},
+#endif
 #ifdef USE_ILUVATAR
     {"_get_iluvatar_device_properties", _getIluvatarDeviceProperties, METH_O,
      nullptr},
@@ -805,6 +922,18 @@ static PyMethodDef methods[] = {
     {"_flagos_identity_view", _flagos_identity_view, METH_O, nullptr},
 #ifdef USE_BPU
     {"_flagos_from_blob", _flagos_from_blob, METH_VARARGS, nullptr},
+#endif
+#ifdef FLAGOS_NATIVE_CUDA_GRAPHS
+    {"_is_current_cuda_stream_capturing", _is_current_cuda_stream_capturing, METH_NOARGS, nullptr},
+    {"_capture_cuda_graph", _capture_cuda_graph, METH_O, nullptr},
+    {"_replay_cuda_graph", _replay_cuda_graph, METH_O, nullptr},
+    {"_reset_cuda_graph", _reset_cuda_graph, METH_O, nullptr},
+    {"_check_cuda_graph_rng", _check_cuda_graph_rng, METH_NOARGS, nullptr},
+#endif
+#ifdef FLAGOS_NATIVE_ASCEND_GRAPHS
+    {"_capture_acl_graph", _capture_acl_graph, METH_O, nullptr},
+    {"_replay_acl_graph", _replay_acl_graph, METH_O, nullptr},
+    {"_reset_acl_graph", _reset_acl_graph, METH_O, nullptr},
 #endif
     {"_empty_cache", _empty_cache, METH_NOARGS, nullptr},
     {"_shutdown_allocator", _shutdown_allocator, METH_NOARGS, nullptr},

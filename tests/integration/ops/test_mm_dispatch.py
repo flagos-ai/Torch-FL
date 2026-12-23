@@ -191,14 +191,8 @@ class TestMmDispatchLog:
     def test_dispatch_log_flaggems_runtime(self):
         """With the FlagGems runtime path available, mm keeps the route its conf selects.
 
-        ``FLAGOS_USE_FLAGGEMS`` no longer selects a conf, so on a platform whose
-        conf keeps mm on the vendor kernel (DCU and PPU route it there -- DCU's
-        FlagGems mm kernel hangs on the HCU backend, FlagGems issue #6227, and
-        FlagGems' mm passes a matmul kwarg the PPU Triton rejects -- and GCU,
-        whose matmul overloads are in its gap set) the FlagGems route this case
-        is named for does not exist and there is nothing to assert. Skips
-        instead of failing, so the case stays honest on the platforms where the
-        conf does route mm to FlagGems.
+        The test exercises the default FlagGems route on platforms that select
+        it. Platform-specific routing exceptions have their own checks.
         """
         if routed_backend_or_none("mm") != "flagos_python":
             pytest.skip("mm does not route through FlagGems on this platform")
@@ -269,3 +263,31 @@ class TestMmAscendDispatch:
             use_out=True,
         )
         assert result.returncode == 0
+
+
+@pytest.mark.main_ops
+@pytest.mark.metax_runtime
+def test_metax_tf32_switch_changes_ordinary_matrix_products():
+    gen = torch.Generator().manual_seed(0)
+    a = torch.randn(64, 128, generator=gen)
+    b = torch.randn(128, 32, generator=gen)
+    x, y = a.to(DEVICE), b.to(DEVICE)
+    bias = torch.zeros(32, device=DEVICE)
+    ref = a.double() @ b.double()
+    previous = torch.backends.cuda.matmul.allow_tf32
+    try:
+        for enabled in (False, True, False):
+            torch.backends.cuda.matmul.allow_tf32 = enabled
+            for actual in (
+                torch.mm(x, y),
+                torch.bmm(x[None], y[None])[0],
+                torch.matmul(x, y),
+                torch.addmm(bias, x, y),
+            ):
+                error = (actual.cpu().double() - ref).norm() / ref.norm()
+                if enabled:
+                    assert 1e-5 < error < 1e-3
+                else:
+                    assert error < 1e-5
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous

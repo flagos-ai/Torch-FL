@@ -88,15 +88,30 @@ or deliberately selecting a different worker configuration.
 
 ### AOT stream chain
 
-Hardware CI also builds a `FLAGOS_BUILD_NATIVE_HOST=1` wheel using the
+Hardware CI builds one `FLAGOS_BUILD_NATIVE_HOST=1` wheel using the
 published PPU FlagTree wheel pinned in `.github/version-pins.env`. The AOT
 build packages the published HGGC binary loader and submits kernels through
 the PPU SDK on the current FlagOS stream. It supports software tensor
 descriptors as provided by the published compiler.
 
-CI preflights the AOT wheel and installs it in a separate import directory.
+CI preflights and installs the wheel before running all integration groups.
+The wheel preserves the configured CPU fallback for uncovered operators.
 The common `test_compiled_stream_chain` exercises eager, Inductor and native
-host submissions on one non-default stream from that installation.
+host submissions on one non-default stream with strict routing enabled.
+
+### Native Host for eager execution
+
+Build with the official PyTorch 2.10.0 CPU wheel and the pinned PPU FlagTree
+and FlagGems wheels. Set `FLAGOS_BUILD_NATIVE_HOST=1` and
+`FLAGOS_VENDOR_TORCH_LIB` to the `torch/lib` directory of the validated T-Head
+PyTorch 2.10.0 distribution. The build verifies the vendor wheel's revision,
+CUDA ABI and device libraries before packaging `libc10_cuda.so` and
+`libtorch_cuda.so` under `native_host/_generated/thead_vendor`. The installed
+wheel uses the official CPU PyTorch core.
+
+Set `FLAGOS_NATIVE_HOST_DEVICE_BUNDLE` to the directory of prebuilt device
+kernels at build time. Use `FLAGOS_NATIVE_HOST_REQUIRE_DEVICE_ARTIFACTS=1`
+when running eager workloads to require those artifacts for FlagGems launches.
 
 ### AMP and GradScaler
 

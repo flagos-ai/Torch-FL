@@ -23,10 +23,42 @@ from .._platform import build_info, detect_platform
 from ..compat import triton as _triton_compat
 
 from . import _streams
+from ._acl_graph import ACLGraph
+from ._cuda_graph import CUDAGraph
 from . import meta  # noqa: F401
+from ._cuda_graph import is_current_stream_capturing
+from ._streams import get_raw_stream
 
 
 _initialized = False
+
+
+def to_cuda_dlpack(tensor: torch.Tensor):
+    """Export a zero-copy CUDA DLPack capsule on NVIDIA Native Host.
+
+    The capsule owns the tensor's storage and preserves shape, strides and the
+    data address. Consume it once. Order the consumer on the producing stream,
+    available through `torch.flagos.get_raw_stream(tensor.device)`, or use
+    events to order work on a different stream. Keep the consumer's tensor live
+    until its asynchronous work has completed and avoid resizing the shared storage.
+    """
+    if detect_platform() != "cuda" or not hasattr(
+        _C, "_is_current_cuda_stream_capturing"
+    ):
+        raise NotImplementedError("CUDA DLPack export requires NVIDIA Native Host")
+    if not isinstance(tensor, torch.Tensor) or tensor.device.type != "flagos":
+        raise TypeError("CUDA DLPack export expects a FlagOS tensor")
+    if (
+        tensor.layout != torch.strided
+        or tensor.is_quantized
+        or tensor.requires_grad
+        or tensor.is_conj()
+        or tensor.is_neg()
+    ):
+        raise ValueError(
+            "CUDA DLPack export requires a detached strided tensor without view bits"
+        )
+    return torch.utils.dlpack.to_dlpack(_C._flagos_to_cuda_view(tensor))
 
 
 def _platform() -> str:
@@ -85,7 +117,8 @@ class device:
         return False
 
 
-def is_available():
+@torch.compiler.assume_constant_result
+def is_available() -> bool:
     return _C._get_device_count() > 0
 
 
@@ -93,7 +126,10 @@ def device_count() -> int:
     return _C._get_device_count()
 
 
-def current_device():
+def current_device() -> int:
+    if torch.compiler.is_dynamo_compiling():
+        # Dynamo guards this public query on the selected accelerator index.
+        return torch.accelerator.current_device_index()
     return _C._get_device()
 
 
@@ -280,7 +316,7 @@ def reset_peak_memory_stats(device=None):
 class Stream(torch.cuda.Stream):
     """Create a stream for the wheel's device runtime.
 
-    On Hygon and MUSA, the public constructor returns a ``torch.Stream`` backed
+    On Hygon, MetaX and MUSA, the public constructor returns a ``torch.Stream`` backed
     by the PrivateUse1 guard for use with APIs such as ``Tensor.record_stream``.
     """
 
@@ -288,7 +324,7 @@ class Stream(torch.cuda.Stream):
         if (
             cls is Stream
             and not kwargs
-            and _platform() in {"dcu", "musa"}
+            and _platform() in {"dcu", "metax", "musa"}
             and hasattr(_C, "_get_native_current_raw_stream")
         ):
             # FSDP passes the object directly to Tensor.record_stream. The
@@ -458,7 +494,7 @@ class _HostTimedEvent:
 
 
 class Event(torch.cuda.Event):
-    """Flagos event: a real CUDA event where there is a CUDA runtime.
+    """A FlagOS event backed by the device runtime when available.
 
     Other runtimes use the device's event when available and the host clock as
     a fallback.
@@ -467,12 +503,14 @@ class Event(torch.cuda.Event):
     def __new__(
         cls, enable_timing=False, blocking=False, interprocess=False, external=False
     ):
+        platform = _platform()
+        native_event = hasattr(_C, "_get_native_current_raw_stream") and not (
+            blocking or interprocess or external
+        )
+        if platform == "cuda" and native_event:
+            return torch.Event(device="flagos", enable_timing=enable_timing)
         if not _has_cuda_runtime():
-            if (
-                _platform() == "musa"
-                and hasattr(_C, "_get_native_current_raw_stream")
-                and not (blocking or interprocess or external)
-            ):
+            if platform == "musa" and native_event:
                 return torch.Event(device="flagos", enable_timing=enable_timing)
             # One spelling of the host-clock fallback for the arms below, so they
             # differ only in which vendor class they try first.
@@ -579,17 +617,23 @@ def current_stream(device=None):
     return _real_current_stream(device)
 
 
+def set_stream(stream) -> None:
+    """Select the current stream for its device. Passing None is a no-op."""
+    _streams.set_stream(stream)
+
+
 def stream(s):
     """Select a stream for the region and restore the previous stream on exit."""
     return _streams.stream_scope(s)
 
 
 def get_amp_supported_dtype():
-    """Return list of supported dtypes for AMP (Automatic Mixed Precision).
+    """Return the supported autocast targets for the FlagOS device.
 
-    Required by torch.autocast for custom device backends.
+    Applications can explicitly select float32 for compute that combines
+    lower-precision model weights with float32 inputs.
     """
-    return [torch.float16, torch.bfloat16]
+    return [torch.float16, torch.bfloat16, torch.float32]
 
 
 class _DeviceProperties:
@@ -694,9 +738,14 @@ class _DeviceProperties:
             self.gcnArchName = self.name
             return
 
-        # Ascend analogue: use the AICore count reported by the Ascend Triton
-        # backend. The module path is the same on FlagTree and triton-ascend.
-        self.name = f"Ascend NPU {device_id}"
+        if _platform() == "gcu":
+            from ..accelerator.enflame._device import get_device_name
+
+            self.name = get_device_name(device_id)
+        else:
+            self.name = f"Ascend NPU {device_id}"
+        # Preserve the existing core-count and capability defaults on backends
+        # that do not yet supply the full compiler-facing property set.
         self.multi_processor_count = _aicore_count()
         self.total_memory = mem_get_info(device_id)[1]
         # CUDA-style sentinels required by torch.utils._triton probes.
@@ -764,7 +813,16 @@ def get_device_properties(device=None):
         device: device index, `torch.device`, `"<type>[:<index>]"` string, or
             None for the current device. Matches `torch.cuda.get_device_properties`.
     """
-    return _DeviceProperties(_device_index(device))
+    return _get_device_properties(_device_index(device))
+
+
+@torch.compiler.assume_constant_result
+def _get_device_properties(index: int):
+    if build_info().vendor == "nvidia":
+        from ..accelerator.nvidia._cuda_compat import _get_props
+
+        return _get_props(index)
+    return _DeviceProperties(index)
 
 
 def _utils_get_device_index(device, optional=False, allow_cpu=False):
@@ -833,7 +891,10 @@ __all__ = [
     "get_amp_supported_dtype",
     "Stream",
     "Event",
+    "CUDAGraph",
+    "ACLGraph",
     "current_stream",
+    "set_stream",
     "stream",
     "default_generators",
     "empty_cache",
@@ -843,6 +904,9 @@ __all__ = [
     "mem_get_info",
     "reset_peak_memory_stats",
     "get_device_properties",
+    "get_raw_stream",
+    "is_current_stream_capturing",
+    "to_cuda_dlpack",
     "_utils",
 ]
 

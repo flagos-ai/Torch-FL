@@ -3,13 +3,25 @@
 #include "common.h"
 
 #include <ATen/Context.h>
+#include <ATen/OpMathType.h>
+#include <ATen/ExpandUtils.h>
+#include <ATen/native/layer_norm.h>
+#include <flagos_env.h>
+
+#include <algorithm>
+#if defined(FLAGOS_HAS_MCBLAS)
+#include "backends/flagos/metax_native_precision.h"
+#include <ATen/MemoryOverlap.h>
+#include <ATen/native/Resize.h>
+#endif
+
+#if defined(USE_ASCEND)
+#include <runtime/allocator/acl_graph_allocations.h>
+#endif
 
 #include <atomic>
 #include <cstring>
-
-#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_METAX)
-#include "backends/flagos/python_op_caller.h"
-#endif
+#include <limits>
 
 namespace at::native::flagos {
 
@@ -285,24 +297,277 @@ bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs) {
   return true;
 }
 
-bool TryNativeHostMean(const at::Tensor& input, at::OptionalIntArrayRef dims,
-                       bool keepdim, std::optional<at::ScalarType> dtype,
-                       at::Tensor& result) {
-#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_METAX)
-  if (!input.device().is_privateuseone() || input.scalar_type() != at::kFloat ||
-      (dtype.has_value() && *dtype != at::kFloat) || !input.is_contiguous() ||
-      input.dim() == 0 || input.numel() == 0 || !dims.has_value() || dims->size() != 1)
-    return false;
-  const auto dim = (*dims)[0];
-  if (dim != -1 && dim != input.dim() - 1) return false;
-  result = CallPythonOp_Generic("torch_fl.native_host._generated.runtime.metax_mean",
-                                {input, keepdim});
-  return true;
-#else
-  (void)input; (void)dims; (void)keepdim; (void)dtype; (void)result;
-  return false;
-#endif
+namespace {
+bool HasLstmTensor(const std::optional<at::Tensor>& tensor) {
+  return tensor.has_value() && tensor->defined();
 }
+
+void CheckLstmOptions(const at::Tensor& tensor, const at::Tensor& like,
+                      const char* name) {
+  TORCH_CHECK(tensor.layout() == at::kStrided && tensor.device() == like.device() &&
+                  tensor.scalar_type() == like.scalar_type(),
+              "LSTM ", name, " must be strided and match the cell device and dtype");
+}
+
+void CheckLstmGateShape(const at::Tensor& gates, const at::Tensor& cx) {
+  TORCH_CHECK(cx.dim() == 2 && gates.dim() == 2 && gates.size(0) == cx.size(0) &&
+                  gates.size(1) % 4 == 0 && gates.size(1) / 4 == cx.size(1),
+              "LSTM expected four gates for each cell element");
+  const auto dtype = cx.scalar_type();
+  TORCH_CHECK(dtype == at::kHalf || dtype == at::kBFloat16 || dtype == at::kFloat ||
+                  dtype == at::kDouble,
+              "LSTM expected a floating-point cell dtype");
+}
+}  // namespace
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellForward(
+    const at::Tensor& input_gates, const at::Tensor& hidden_gates,
+    const at::Tensor& cx, const std::optional<at::Tensor>& input_bias,
+    const std::optional<at::Tensor>& hidden_bias) {
+  CheckLstmGateShape(input_gates, cx);
+  CheckLstmOptions(input_gates, cx, "input gates");
+  CheckLstmOptions(hidden_gates, cx, "hidden gates");
+  TORCH_CHECK(hidden_gates.sizes() == input_gates.sizes(),
+              "LSTM input and hidden gates must have the same shape");
+  for (const auto* bias : {&input_bias, &hidden_bias}) {
+    if (HasLstmTensor(*bias)) {
+      CheckLstmOptions(**bias, cx, "bias");
+      TORCH_CHECK((*bias)->dim() == 1 && (*bias)->size(0) == input_gates.size(1),
+                  "LSTM bias must have one element per gate column");
+    }
+  }
+  if (cx.numel() == 0) {
+    return {at::empty(cx.sizes(), cx.options()), at::empty(cx.sizes(), cx.options()),
+            at::empty(input_gates.sizes(), input_gates.options())};
+  }
+
+  // Derive the saved gate activations and both outputs from the same sums.
+  // The published fused kernel saves rounded preactivations instead.
+  const auto dtype = cx.scalar_type();
+  const auto math_dtype = at::toOpMathType(dtype);
+  auto gates = at::add(input_gates.to(math_dtype), hidden_gates.to(math_dtype));
+  if (HasLstmTensor(input_bias)) gates = at::add(gates, input_bias->to(math_dtype));
+  if (HasLstmTensor(hidden_bias)) gates = at::add(gates, hidden_bias->to(math_dtype));
+  const auto width = cx.size(1);
+  const auto i = gates.narrow(1, 0, width).sigmoid();
+  const auto f = gates.narrow(1, width, width).sigmoid();
+  const auto g = gates.narrow(1, 2 * width, width).tanh();
+  const auto o = gates.narrow(1, 3 * width, width).sigmoid();
+  const auto cy = at::add(at::mul(f, cx.to(math_dtype)), at::mul(i, g));
+  const auto hy = at::mul(o, cy.tanh());
+  return {hy.to(dtype).contiguous(), cy.to(dtype).contiguous(),
+          at::cat({i, f, g, o}, 1).to(dtype)};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellBackward(
+    const std::optional<at::Tensor>& grad_hy,
+    const std::optional<at::Tensor>& grad_cy, const at::Tensor& cx,
+    const at::Tensor& cy, const at::Tensor& workspace, bool has_bias) {
+  const auto has_hy = HasLstmTensor(grad_hy);
+  const auto has_cy = HasLstmTensor(grad_cy);
+  if (!has_hy && !has_cy) return {};
+
+  CheckLstmGateShape(workspace, cx);
+  CheckLstmOptions(workspace, cx, "workspace");
+  CheckLstmOptions(cy, cx, "cell output");
+  TORCH_CHECK(cy.sizes() == cx.sizes(), "LSTM cell states must have the same shape");
+  for (const auto* grad : {&grad_hy, &grad_cy}) {
+    if (HasLstmTensor(*grad)) {
+      CheckLstmOptions(**grad, cx, "output gradient");
+      TORCH_CHECK((*grad)->sizes() == cx.sizes(),
+                  "LSTM output gradients must match the cell shape");
+    }
+  }
+  if (cx.numel() == 0) {
+    auto bias = has_bias ? at::zeros({workspace.size(1)}, workspace.options()) : at::Tensor{};
+    return {at::empty(workspace.sizes(), workspace.options()),
+            at::empty(cx.sizes(), cx.options()), std::move(bias)};
+  }
+
+  const auto dtype = cx.scalar_type();
+  const auto math_dtype = at::toOpMathType(dtype);
+  const auto gh = has_hy ? grad_hy->to(math_dtype) : at::Tensor{};
+  const auto width = cx.size(1);
+  const auto gates = workspace.to(math_dtype);
+  const auto i = gates.narrow(1, 0, width);
+  const auto f = gates.narrow(1, width, width);
+  const auto g = gates.narrow(1, 2 * width, width);
+  const auto o = gates.narrow(1, 3 * width, width);
+  const auto tanh_cy = cy.to(math_dtype).tanh();
+  const auto dh_o = has_hy ? at::mul(gh, o) : at::mul(o, 0);
+  const auto dh_tanh = has_hy ? at::mul(gh, tanh_cy) : at::mul(tanh_cy, 0);
+  auto dc = at::mul(dh_o, at::rsub(at::mul(tanh_cy, tanh_cy), 1));
+  if (has_cy) dc = at::add(dc, grad_cy->to(math_dtype));
+  const auto di = at::mul(at::mul(at::mul(dc, g), i), at::rsub(i, 1));
+  const auto df = at::mul(at::mul(at::mul(dc, cx.to(math_dtype)), f), at::rsub(f, 1));
+  const auto dg = at::mul(at::mul(dc, i), at::rsub(at::mul(g, g), 1));
+  const auto dout = at::mul(at::mul(dh_tanh, o), at::rsub(o, 1));
+  auto grad_gates = at::cat({di, df, dg, dout}, 1).to(dtype);
+  auto grad_cx = at::mul(dc, f).to(dtype).contiguous();
+  auto grad_bias = has_bias ? grad_gates.sum(at::IntArrayRef{0}) : at::Tensor{};
+  return {std::move(grad_gates), std::move(grad_cx), std::move(grad_bias)};
+}
+
+bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
+                    int64_t rank, at::Tensor& result) {
+  if (lhs.numel() != 0 && rhs.numel() != 0) return false;
+  TORCH_CHECK(lhs.dim() == rank && rhs.dim() == rank,
+              "expected two rank-", rank, " matmul operands");
+  TORCH_CHECK(lhs.device() == rhs.device(), "matmul operands must use the same device");
+  TORCH_CHECK(lhs.scalar_type() == rhs.scalar_type(),
+              "matmul operands must have the same dtype");
+  TORCH_CHECK(lhs.size(-1) == rhs.size(-2),
+              "matmul contraction dimensions do not match");
+  TORCH_CHECK(rank == 2 || lhs.size(0) == rhs.size(0),
+              "bmm batch dimensions do not match");
+
+  auto shape = lhs.sizes().vec();
+  shape.back() = rhs.size(-1);
+  result = at::empty(shape, lhs.options());
+  if (result.numel() > 0) result.zero_();
+  return true;
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> TryEmptyMixedLayerNorm(
+    const at::Tensor& input, at::IntArrayRef normalized_shape,
+    const std::optional<at::Tensor>& weight,
+    const std::optional<at::Tensor>& bias) {
+  if (input.numel() != 0) return {};
+  const auto dtype = input.scalar_type();
+  if (dtype != at::kHalf && dtype != at::kBFloat16) return {};
+  const at::Tensor undefined;
+  const auto& gamma = weight ? *weight : undefined;
+  const auto& beta = bias ? *bias : undefined;
+  const auto is_float = [](const at::Tensor& tensor) {
+    return tensor.defined() && tensor.scalar_type() == at::kFloat;
+  };
+  if (!is_float(gamma) && !is_float(beta)) return {};
+
+  TORCH_CHECK((!gamma.defined() || is_float(gamma)) && (!beta.defined() || is_float(beta)),
+              "mixed layer_norm requires FP32 affine parameters");
+  TORCH_CHECK((!gamma.defined() || gamma.device() == input.device()) &&
+              (!beta.defined() || beta.device() == input.device()),
+              "layer_norm inputs must use the same device");
+  const auto rows = at::native::_check_layer_norm_inputs(
+      input, normalized_shape, gamma, beta).first;
+  auto stats_shape = input.sizes().vec();
+  std::fill(stats_shape.end() - normalized_shape.size(), stats_shape.end(), 1);
+
+  const auto stats_options = input.options().dtype(at::kFloat);
+  auto output = at::empty(input.sizes(), input.options());
+  if (rows == 0) {
+    return {output, at::empty(stats_shape, stats_options),
+            at::empty(stats_shape, stats_options)};
+  }
+  return {output, at::zeros(stats_shape, stats_options),
+          at::full(stats_shape, std::numeric_limits<float>::quiet_NaN(), stats_options)};
+}
+
+#if defined(FLAGOS_HAS_MCBLAS)
+at::Tensor TryMetaXTf32(const at::Tensor& lhs, const at::Tensor& rhs, int rank,
+                       const at::Tensor* bias, const at::Scalar& beta,
+                       const at::Scalar& alpha) {
+  // The published FlagGems kernels opt out of TF32. Select the SDK compute
+  // type per call so other products sharing this stream retain their policy.
+  if (lhs.scalar_type() != at::kFloat || rhs.scalar_type() != at::kFloat ||
+      !at::globalContext().allowTF32CuBLAS()) return {};
+  TORCH_CHECK(lhs.dim() == rank && rhs.dim() == rank && lhs.device() == rhs.device() &&
+              lhs.size(-1) == rhs.size(-2) && (rank == 2 || lhs.size(0) == rhs.size(0)),
+              "incompatible matrix product inputs");
+  c10::DeviceGuard guard(lhs.device());
+  const int m = sdk_blas::Dimension(lhs.size(-2));
+  const int n = sdk_blas::Dimension(rhs.size(-1));
+  const int k = sdk_blas::Dimension(lhs.size(-1));
+  auto shape = lhs.sizes().vec();
+  shape.back() = n;
+  auto result = at::empty(shape, lhs.options());
+  const float scale = alpha.toFloat(), weight = beta.toFloat();
+  if (bias) {
+    TORCH_CHECK(bias->device() == lhs.device() && bias->scalar_type() == at::kFloat,
+                "addmm: self must match matrix device and dtype");
+    auto expanded = bias->expand(shape);
+    if (weight != 0 && result.numel()) result.copy_(expanded);
+  }
+  if (!result.numel()) return result;
+  if (!k) {
+    if (weight == 0) return result.zero_();
+    return result.mul_(weight);
+  }
+  const auto [a, b] = sdk_blas::ColumnMajorOperands(lhs, rhs, m, n, k);
+  const auto ta = a.transpose ? MCBLAS_OP_T : MCBLAS_OP_N;
+  const auto tb = b.transpose ? MCBLAS_OP_T : MCBLAS_OP_N;
+  auto handle = metax_precision::StreamState(lhs).handle;
+  if (rank == 2) {
+    metax_precision::Check(mcblasGemmEx(handle, ta, tb, n, m, k,
+        &scale, a.tensor.data_ptr(), MACA_R_32F, a.leading,
+        b.tensor.data_ptr(), MACA_R_32F, b.leading, &weight,
+        result.data_ptr(), MACA_R_32F, n, MCBLAS_COMPUTE_32F_FAST_TF32,
+        MCBLAS_GEMM_DEFAULT_TENSOR_OP), "mcblasGemmEx");
+  } else {
+    metax_precision::Check(mcblasGemmStridedBatchedEx(handle, ta, tb, n, m, k,
+        &scale, a.tensor.data_ptr(), MACA_R_32F, a.leading, a.tensor.stride(0),
+        b.tensor.data_ptr(), MACA_R_32F, b.leading, b.tensor.stride(0), &weight,
+        result.data_ptr(), MACA_R_32F, n, result.stride(0),
+        sdk_blas::Dimension(lhs.size(0)), MCBLAS_COMPUTE_32F_FAST_TF32,
+        MCBLAS_GEMM_DEFAULT_TENSOR_OP), "mcblasGemmStridedBatchedEx");
+  }
+  return result;
+}
+
+at::Tensor MetaXDoubleBmm(const at::Tensor& lhs, const at::Tensor& rhs,
+                          at::Tensor* out) {
+  TORCH_CHECK(lhs.dim() == 3 && rhs.dim() == 3 && lhs.size(0) == rhs.size(0) &&
+              lhs.size(2) == rhs.size(1), "bmm(): incompatible batch matrix sizes");
+  TORCH_CHECK(lhs.device() == rhs.device() && rhs.scalar_type() == at::kDouble,
+              "bmm(): inputs must have matching devices and dtypes");
+  if (out) {
+    TORCH_CHECK(out->device() == lhs.device() && out->scalar_type() == at::kDouble,
+                "bmm(): out must match the input device and dtype");
+    at::assert_no_internal_overlap(*out);
+    at::assert_no_partial_overlap(*out, lhs);
+    at::assert_no_partial_overlap(*out, rhs);
+  }
+  c10::DeviceGuard guard(lhs.device());
+  const int batch = sdk_blas::Dimension(lhs.size(0));
+  const int m = sdk_blas::Dimension(lhs.size(1));
+  const int k = sdk_blas::Dimension(lhs.size(2));
+  const int n = sdk_blas::Dimension(rhs.size(2));
+  auto result = at::empty({batch, m, n}, lhs.options());
+  if (result.numel() && k) {
+    const auto [a, b] = sdk_blas::ColumnMajorOperands(lhs, rhs, m, n, k);
+    const double alpha = 1.0, beta = 0.0;
+    metax_precision::Check(mcblasDgemmStridedBatched(
+        metax_precision::StreamState(lhs).handle,
+        a.transpose ? MCBLAS_OP_T : MCBLAS_OP_N,
+        b.transpose ? MCBLAS_OP_T : MCBLAS_OP_N, n, m, k, &alpha,
+        a.tensor.data_ptr<double>(), a.leading, a.tensor.stride(0),
+        b.tensor.data_ptr<double>(), b.leading, b.tensor.stride(0), &beta,
+        result.data_ptr<double>(), n, result.stride(0), batch),
+        "mcblasDgemmStridedBatched");
+  } else if (result.numel()) {
+    auto stream = reinterpret_cast<mcStream_t>(GetCurrentStreamForDevice(lhs.device().index()));
+    TORCH_CHECK(mcMemsetAsync(result.data_ptr(), 0, result.nbytes(), stream) == mcSuccess,
+                "bmm(): failed to zero the empty contraction on MetaX");
+  }
+  if (!out) return result;
+  at::native::resize_output(*out, result.sizes());
+  if (!result.numel()) return *out;
+  if (out->is_contiguous()) return out->copy_(result);
+  // Generic strided device copies can require a host round trip on MetaX.
+  const auto handle = metax_precision::StreamState(lhs).handle;
+  const int step = n == 1 ? 1 : sdk_blas::Dimension(out->stride(2));
+  auto* dst = out->data_ptr<double>();
+  const auto* src = result.data_ptr<double>();
+  for (int i = 0; i < batch; ++i) {
+    for (int j = 0; j < m; ++j) {
+      metax_precision::Check(mcblasDcopy(
+          handle, n, src + i * result.stride(0) + j * result.stride(1), 1,
+          dst + i * out->stride(0) + j * out->stride(1), step), "mcblasDcopy");
+    }
+  }
+  return *out;
+}
+#endif
 
 bool TryNativeHostBmmOuterProduct(const at::Tensor& lhs, const at::Tensor& rhs,
                                   at::Tensor& result) {
@@ -337,8 +602,21 @@ void SetStrictHostRoutes(bool enabled) {
   strict_host_routes.store(enabled, std::memory_order_relaxed);
 }
 
+at::Tensor RestorePointwiseLayout(const at::Tensor& input, at::Tensor result) {
+  if (input.is_contiguous()) return result;
+  const auto strides = at::infer_dense_strides(input.sizes(), input.strides());
+  if (result.strides().equals(strides)) return result;
+  auto out = at::empty_strided(result.sizes(), strides, result.options());
+  out.copy_(result);
+  return out;
+}
+
 bool CpuFallbackAllowed() {
-  return !strict_host_routes.load(std::memory_order_relaxed);
+#if defined(USE_ASCEND)
+  if (c10::flagos::AscendGraphAllocations::capturing()) return false;
+#endif
+  static const bool disabled = flagos_env::EnvFlag("FLAGOS_DISABLE_CPU_FALLBACK");
+  return !disabled && !strict_host_routes.load(std::memory_order_relaxed);
 }
 
 bool FlagGemsMatmulNeedsHost(at::ScalarType dtype) {

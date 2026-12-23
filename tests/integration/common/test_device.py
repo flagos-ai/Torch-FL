@@ -30,6 +30,20 @@ DEVICE = "flagos:0"
 
 
 @pytest.mark.anyplatform
+def test_property_queries_preserve_current_device():
+    previous = torch_fl.flagos.current_device()
+    try:
+        for index in range(torch_fl.flagos.device_count()):
+            torch_fl.flagos.get_device_properties(index)
+            if torch_fl._platform.build_info().vendor == "hygon":
+                torch.cuda.get_device_properties(index)
+            assert torch_fl.flagos.current_device() == previous
+    finally:
+        if torch_fl.flagos.current_device() != previous:
+            torch_fl.flagos.set_device(previous)
+
+
+@pytest.mark.anyplatform
 def test_properties_name_is_a_nonempty_string():
     props = torch_fl.flagos.get_device_properties(0)
     assert isinstance(props.name, str)
@@ -56,3 +70,19 @@ def test_properties_accept_device_object_and_index():
     by_device = torch_fl.flagos.get_device_properties(torch.device(DEVICE))
     assert by_index.name == by_device.name
     assert by_index.total_memory == by_device.total_memory
+
+
+@pytest.mark.anyplatform
+def test_device_queries_inside_fullgraph_compile():
+    def add_device_capability(tensor):
+        backend = torch.get_device_module(tensor.device)
+        if backend.is_available():
+            explicit = backend.get_device_properties(tensor.device)
+            current = backend.get_device_properties()
+            return tensor + explicit.major * 10 + current.minor
+        return tensor
+
+    with torch_fl.flagos.device(DEVICE):
+        tensor = torch.zeros(1, device=DEVICE)
+        compiled = torch.compile(add_device_capability, backend="eager", fullgraph=True)
+        torch.testing.assert_close(compiled(tensor), add_device_capability(tensor))

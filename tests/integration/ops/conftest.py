@@ -107,14 +107,14 @@ def _flaggems_cpp_enabled() -> bool:
 def _host_compiler_enabled() -> bool:
     """The experimental compiler targets NVIDIA's CPU-Torch FlagGems build."""
     import torch
-    from torch_fl import _env, _build_config
+    from torch_fl import _env
 
     kernels = _env.build_kernels()
     return (
         torch.__version__.split("+")[0] == "2.10.0"
         and torch.version.cuda is None
         and "flaggems" in kernels
-        and not getattr(_build_config, "NATIVE_HOSTS", False)
+        and "boxing" not in kernels
     )
 
 
@@ -135,6 +135,8 @@ def pytest_collection_modifyitems(
 ) -> None:
     platform = _platform.detect_platform()
     markers_to_skip = _PLATFORM_SKIP_MARKERS.get(platform, ())
+    if platform != "gcu" and "gcu" not in markers_to_skip:
+        markers_to_skip += ("gcu",)
     flaggems_cpp_on = _flaggems_cpp_enabled()
     for item in items:
         # Legacy @metax cases assert the unbuilt handwritten mxcc operator
@@ -150,6 +152,14 @@ def pytest_collection_modifyitems(
                 gate="backend_marker",
                 detail="handwritten MetaX operator backend is not built",
                 reason="requires handwritten MetaX operator backend",
+            )
+            continue
+        if item.get_closest_marker("metax_runtime") and platform != "metax":
+            add_platform_skip(
+                item,
+                gate="platform_support",
+                detail="case requires the MetaX runtime",
+                reason="MetaX runtime contract",
             )
             continue
         if item.get_closest_marker("enflame_native_host"):
@@ -301,6 +311,9 @@ def pytest_configure(config):
         "markers", "cpython_dict_watchers: requires CPython 3.12 dictionary watchers"
     )
     config.addinivalue_line("markers", "metax: requires MetaX platform")
+    config.addinivalue_line(
+        "markers", "metax_runtime: requires the MetaX runtime and its installed wheel"
+    )
     config.addinivalue_line("markers", "ascend: requires Ascend platform")
     config.addinivalue_line("markers", "musa: requires Moore Threads MUSA platform")
     config.addinivalue_line("markers", "dcu: requires Hygon DCU platform")

@@ -58,7 +58,7 @@ def enable(cache_dir: Union[str, os.PathLike], *, mode: str = "compile") -> None
         raise RuntimeError("host compiler requires the NVIDIA FlagGems build")
     if torch.__version__.split("+")[0] != "2.10.0":
         raise RuntimeError("host compiler currently requires PyTorch 2.10.0")
-    if "boxing" in _build_config.KERNELS or torch.version.cuda is not None:
+    if "boxing" in _build_config.KERNELS or torch._C._has_cuda:
         raise RuntimeError(
             "host compiler validation requires the CPU-Torch vendor build"
         )
@@ -208,6 +208,9 @@ def _observe(key, func, args, kwargs, outputs):
 def _compile(request):
     env = dict(os.environ)
     env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+    # The isolated compiler traces the original FlagGems JIT functions. The
+    # calling process keeps the installed Native Host dispatch and launcher.
+    env["_TORCH_FL_BUILDING_NATIVE_HOST"] = "1"
     env["TORCHINDUCTOR_CACHE_DIR"] = str(request.parent / "inductor")
     env["TORCH_EXTENSIONS_DIR"] = str(request.parent / "extensions")
     env["MAX_JOBS"] = "4"

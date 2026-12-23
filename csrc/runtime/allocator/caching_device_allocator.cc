@@ -3,7 +3,9 @@
 #include "caching_device_allocator.h"
 
 #if defined(USE_ASCEND)
+#include "acl_graph_allocations.h"
 #include "backends/ascend_memory.h"
+#include "runtime/accelerator/ascend/acl_stream.h"
 #endif
 #if defined(USE_DCU)
 #include "backends/hygon_memory.h"
@@ -39,12 +41,89 @@
 #include "backends/cambricon_memory.h"
 #endif
 
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#include <native_host/cuda_graph.h>
+#endif
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
+#include <runtime/host_allocator.h>
+#endif
+
 #include <c10/util/Exception.h>
 
 #include <algorithm>
 #include <flagos_env.h>
 
 namespace c10::flagos {
+
+#if defined(USE_ASCEND)
+namespace {
+
+thread_local AscendGraphAllocations* active_acl_graph = nullptr;
+std::mutex acl_graph_blocks_mutex;
+std::unordered_map<Block*, bool> acl_graph_blocks;
+std::atomic<size_t> acl_graph_block_count{0};
+
+} // namespace
+
+AscendGraphAllocations::AscendGraphAllocations(int device, Stream_t stream)
+    : device_(device), stream_(stream) {
+  TORCH_INTERNAL_ASSERT(active_acl_graph == nullptr);
+  active_acl_graph = this;
+}
+
+void AscendGraphAllocations::end_capture() noexcept {
+  if (active_acl_graph == this) active_acl_graph = nullptr;
+}
+
+bool AscendGraphAllocations::capturing() noexcept {
+  return active_acl_graph != nullptr;
+}
+
+void AscendGraphAllocations::retain(Block* block, c10::DeleterFnPtr deleter) {
+  auto* graph = active_acl_graph;
+  if (graph == nullptr) return;
+  TORCH_CHECK(block->device == graph->device_ && block->stream == graph->stream_,
+              "ACLGraph allocations must use the capture device and stream");
+  std::lock_guard<std::mutex> lock(acl_graph_blocks_mutex);
+  graph->blocks_.push_back(block);
+  try {
+    acl_graph_blocks.emplace(block, false);
+  } catch (...) {
+    graph->blocks_.pop_back();
+    throw;
+  }
+  graph->deleter_ = deleter;
+  acl_graph_block_count.fetch_add(1, std::memory_order_release);
+}
+
+bool AscendGraphAllocations::defer_free(Block* block) {
+  if (acl_graph_block_count.load(std::memory_order_acquire) == 0) return false;
+  std::lock_guard<std::mutex> lock(acl_graph_blocks_mutex);
+  auto item = acl_graph_blocks.find(block);
+  if (item == acl_graph_blocks.end()) return false;
+  item->second = true;
+  return true;
+}
+
+void AscendGraphAllocations::release() {
+  TORCH_INTERNAL_ASSERT(active_acl_graph != this);
+  while (!blocks_.empty()) {
+    auto* block = blocks_.back();
+    blocks_.pop_back();
+    bool pending_free;
+    {
+      std::lock_guard<std::mutex> lock(acl_graph_blocks_mutex);
+      auto item = acl_graph_blocks.find(block);
+      TORCH_INTERNAL_ASSERT(item != acl_graph_blocks.end());
+      pending_free = item->second;
+      acl_graph_blocks.erase(item);
+      acl_graph_block_count.fetch_sub(1, std::memory_order_release);
+    }
+    if (pending_free) deleter_(block);
+  }
+}
+#endif
+
 
 // Static singleton pointer for the deleter callback.
 CachingDeviceAllocator* CachingDeviceAllocator::instance_ = nullptr;
@@ -64,8 +143,11 @@ CachingDeviceAllocator::CachingDeviceAllocator(
 }
 
 CachingDeviceAllocator::~CachingDeviceAllocator() {
+  // On MUSA, musaFree can reach a torn-down context from this static destructor
+  // and crash in muCtxGetCurrent. Process exit reclaims the remaining device
+  // allocations. Live cache release via empty_cache() still uses musaFree.
 #if !defined(USE_TSINGMICRO) && !defined(USE_BPU) && !defined(USE_GCU) && \
-    !defined(USE_KUNLUNXIN) && !defined(USE_MPS)
+    !defined(USE_KUNLUNXIN) && !defined(USE_MPS) && !defined(USE_MUSA)
   // Release all cached memory on destruction.
   // On TsingMicro, skip this — the TX runtime may already be shut down
   // at process exit, causing segfaults in txFree.
@@ -169,8 +251,13 @@ at::DataPtr CachingDeviceAllocator::allocate(size_t nbytes) {
   }
 
   Stream_t stream = nullptr;
-#if defined(FLAGOS_ACCEL_CUDA) || defined(USE_CUDA) || defined(USE_MACA) || \
-    defined(USE_ASCEND) || defined(USE_MUSA)
+#if defined(USE_ASCEND)
+  stream = reinterpret_cast<Stream_t>(
+      at::native::flagos::ascend::GetCurrentAclStreamForDevice(device));
+#elif defined(FLAGOS_ACCEL_CUDA) || defined(USE_CUDA) || defined(USE_DCU) || \
+    defined(USE_MACA) || defined(USE_MUSA) || \
+    ((defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_PPU)) && \
+     defined(FLAGOS_NATIVE_HOSTS))
   // Keep native runtime pools separate per stream. Same-stream reuse is ordered by
   // the queue; a free block must not be handed to a different queue prematurely.
   stream = ::GetCurrentStreamForDevice(device);
@@ -189,7 +276,11 @@ at::DataPtr CachingDeviceAllocator::allocate(size_t nbytes) {
   // Stash the Block* as the DataPtr context so the deleter can recover it in
   // O(1) with no side map / lock. The data pointer and context differ (data =
   // device memory, context = Block metadata), which DataPtr supports directly.
-  return {block->ptr, block, &block_deleter, curr_device};
+  at::DataPtr result{block->ptr, block, &block_deleter, curr_device};
+#if defined(USE_ASCEND)
+  AscendGraphAllocations::retain(block, &block_deleter);
+#endif
+  return result;
 }
 
 at::DeleterFnPtr CachingDeviceAllocator::raw_deleter() const {
@@ -213,26 +304,50 @@ Block* CachingDeviceAllocator::alloc_block(
   auto& state = get_device_state(device);
   std::lock_guard<std::recursive_mutex> lock(state.mutex);
 
-  // Process any completed events first to reclaim blocks.
-  process_events(state);
+  BlockPool* selected =
+      (alloc_size <= kSmallSize) ? &state.small_blocks : &state.large_blocks;
 
-  // Select pool based on size.
-  BlockPool& pool =
-      (alloc_size <= kSmallSize) ? state.small_blocks : state.large_blocks;
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  if (state.captures_underway != 0) {
+    if (const auto capture = cuda_stream_capture_id(stream)) {
+      const auto graph = state.graph_pools.find(*capture);
+      TORCH_CHECK(graph != state.graph_pools.end() && graph->second->capturing,
+                  "CUDA capture must use a Torch-FL graph pool");
+      auto& pools = *graph->second;
+      selected = (alloc_size <= kSmallSize) ? &pools.small_blocks : &pools.large_blocks;
+    }
+  } else
+#endif
+  {
+    // Querying an event from a capturing stream is invalid.
+    process_events(state);
+  }
 
+  BlockPool& pool = *selected;
   // Try to find a free block in the pool.
   Block* block = find_free_block(alloc_size, stream, pool, device);
 
   if (!block) {
     // No suitable cached block found, allocate from device.
     // First attempt:
-    if (!alloc_from_device(alloc_size, stream, device, &block)) {
+    if (!alloc_from_device(alloc_size, stream, device, state, pool, &block)) {
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+      // Device frees during capture may invalidate the capturing stream.
+      if (state.captures_underway != 0) {
+        return nullptr;
+      }
+#endif
+#if defined(USE_ASCEND)
+      if (AscendGraphAllocations::capturing()) {
+        return nullptr;
+      }
+#endif
       // OOM - try to free cached blocks and retry.
       process_events(state);
       release_cached_blocks(state);
       state.stats.num_alloc_retries++;
 
-      if (!alloc_from_device(alloc_size, stream, device, &block)) {
+      if (!alloc_from_device(alloc_size, stream, device, state, pool, &block)) {
         // Still OOM after releasing cache.
         return nullptr;
       }
@@ -273,6 +388,14 @@ void CachingDeviceAllocator::free_block(Block* block) {
   // Update stats.
   state.stats.bytes_allocated -= block->size;
   state.stats.num_free_calls++;
+
+#if defined(USE_MPS)
+  if (block->mps_default_snapshot) {
+    state.outstanding_events.emplace_back(block->mps_default_snapshot, block);
+    block->mps_default_snapshot = nullptr;
+    ++block->event_count;
+  }
+#endif
 
   // If there are outstanding events on other streams, defer the free.
   if (block->event_count > 0) {
@@ -318,6 +441,8 @@ bool CachingDeviceAllocator::alloc_from_device(
     size_t size,
     Stream_t stream,
     int device,
+    DeviceState& state,
+    BlockPool& pool,
     Block** out) {
   size_t alloc_size = get_allocation_size(size);
 
@@ -325,20 +450,23 @@ bool CachingDeviceAllocator::alloc_from_device(
   backend_->set_device(device);
 
   void* ptr = nullptr;
-  Error_t err = backend_->device_malloc(&ptr, alloc_size);
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  const bool graph_pool = &pool != &state.small_blocks && &pool != &state.large_blocks;
+  const Error_t err = graph_pool ? cuda_graph_device_malloc(&ptr, alloc_size)
+                                 : backend_->device_malloc(&ptr, alloc_size);
+#else
+  const Error_t err = backend_->device_malloc(&ptr, alloc_size);
+#endif
   if (err != Success || ptr == nullptr) {
     *out = nullptr;
     return false;
   }
 
-  auto& state = get_device_state(device);
   state.stats.num_device_malloc++;
   state.stats.bytes_reserved += alloc_size;
   state.stats.peak_reserved =
       std::max(state.stats.peak_reserved, state.stats.bytes_reserved);
 
-  BlockPool& pool =
-      (size <= kSmallSize) ? state.small_blocks : state.large_blocks;
   Block* block = new Block(device, stream, alloc_size, &pool, ptr);
   *out = block;
   return true;
@@ -440,6 +568,12 @@ bool CachingDeviceAllocator::release_cached_blocks(DeviceState& state) {
       pool.blocks.insert(block);
     }
 
+#if defined(USE_ASCEND)
+    if (!to_release.empty()) {
+      // The SDK free can wait for device work only after the host has sent it.
+      at::native::flagos::ascend::WaitForAscendEagerSubmissions();
+    }
+#endif
     for (auto* block : to_release) {
       backend_->device_free(block->ptr);
       state.stats.bytes_reserved -= block->size;
@@ -482,7 +616,111 @@ void CachingDeviceAllocator::process_events(DeviceState& state) {
 
 // --- Public API ---
 
+void CachingDeviceAllocator::begin_graph_pool(int device, uint64_t capture_id) {
+  TORCH_CHECK(is_enabled() && !backend_->provides_caching() &&
+                  !shut_down_.load(std::memory_order_relaxed),
+              "CUDA Graph capture requires the Torch-FL caching allocator");
+  auto& state = get_device_state(device);
+  std::lock_guard<std::recursive_mutex> lock(state.mutex);
+  const auto inserted = state.graph_pools.emplace(capture_id, std::make_unique<GraphPool>());
+  TORCH_CHECK(inserted.second, "A CUDA Graph pool already exists for this capture");
+  ++state.captures_underway;
+  active_captures_.fetch_add(1, std::memory_order_release);
+}
+
+void CachingDeviceAllocator::end_graph_pool(int device, uint64_t capture_id) {
+  auto& state = get_device_state(device);
+  std::lock_guard<std::recursive_mutex> lock(state.mutex);
+  auto& pool = *state.graph_pools.at(capture_id);
+  TORCH_INTERNAL_ASSERT(pool.capturing);
+  pool.capturing = false;
+  --state.captures_underway;
+  active_captures_.fetch_sub(1, std::memory_order_release);
+}
+
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+bool CachingDeviceAllocator::has_active_graph_pool(int device, Stream_t stream) {
+  if (active_captures_.load(std::memory_order_acquire) == 0) return false;
+  auto& state = get_device_state(device);
+  std::lock_guard<std::recursive_mutex> lock(state.mutex);
+  if (state.captures_underway == 0) return false;
+  const auto capture = cuda_stream_capture_id(stream);
+  if (!capture) return false;
+  const auto graph = state.graph_pools.find(*capture);
+  return graph != state.graph_pools.end() && graph->second->capturing;
+}
+
+bool CachingDeviceAllocator::retain_copy_during_capture(
+    int device, Stream_t stream, const c10::Storage& src, const c10::Storage& dst) {
+  if (active_captures_.load(std::memory_order_acquire) == 0) return false;
+  auto& state = get_device_state(device);
+  std::lock_guard<std::recursive_mutex> lock(state.mutex);
+  if (state.captures_underway == 0) return false;
+  const auto capture = cuda_stream_capture_id(stream);
+  if (!capture) return false;
+  const auto graph = state.graph_pools.find(*capture);
+  TORCH_CHECK(graph != state.graph_pools.end() && graph->second->capturing,
+              "CUDA capture must use a Torch-FL graph pool");
+  auto& pool = *graph->second;
+  const auto retain = [&](const c10::Storage& storage) {
+    const auto& data = storage.data_ptr();
+    const auto* block = owns_data_ptr(data) ? static_cast<Block*>(data.get_context()) : nullptr;
+    if (block && block->stream == stream &&
+        (block->pool == &pool.small_blocks || block->pool == &pool.large_blocks)) {
+      // FIFO reuse on this capture stream is already ordered with the copy.
+      return;
+    }
+    pool.copy_storages.try_emplace(storage.unsafeGetStorageImpl(), storage);
+  };
+  retain(src);
+  retain(dst);
+  return true;
+}
+#endif
+
+void CachingDeviceAllocator::release_graph_pool(int device, uint64_t capture_id) {
+  if (shut_down_.load(std::memory_order_relaxed)) {
+    return;
+  }
+  auto& state = get_device_state(device);
+  // Storage deleters can reenter the allocator. Run them after unlocking.
+  std::unique_ptr<GraphPool> released;
+  std::lock_guard<std::recursive_mutex> lock(state.mutex);
+  const auto graph = state.graph_pools.find(capture_id);
+  TORCH_INTERNAL_ASSERT(graph != state.graph_pools.end() && !graph->second->capturing);
+  auto& pool = *graph->second;
+
+  // The executable has completed. Surviving tensors and outstanding uses
+  // still own their blocks, which now belong to the ordinary allocator pools.
+  const auto move_block = [&](Block* block) {
+    if (block->pool == &pool.small_blocks) {
+      block->pool = &state.small_blocks;
+    } else if (block->pool == &pool.large_blocks) {
+      block->pool = &state.large_blocks;
+    }
+  };
+  for (auto* block : state.active_blocks) {
+    move_block(block);
+  }
+  for (const auto& pending : state.outstanding_events) {
+    move_block(pending.second);
+  }
+  for (auto* block : pool.small_blocks.blocks) {
+    move_block(block);
+  }
+  for (auto* block : pool.large_blocks.blocks) {
+    move_block(block);
+  }
+  state.small_blocks.blocks.merge(pool.small_blocks.blocks);
+  state.large_blocks.blocks.merge(pool.large_blocks.blocks);
+  released = std::move(graph->second);
+  state.graph_pools.erase(graph);
+}
+
 void CachingDeviceAllocator::empty_cache() {
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
+  ReleaseCompletedPinnedCopies();
+#endif
   if (backend_->provides_caching()) {
     backend_->caching_empty_cache();
     return;
@@ -491,6 +729,11 @@ void CachingDeviceAllocator::empty_cache() {
   for (auto& state_ptr : device_states_) {
     if (state_ptr) {
       std::lock_guard<std::recursive_mutex> dev_lock(state_ptr->mutex);
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+      if (state_ptr->captures_underway != 0) {
+        continue;
+      }
+#endif
       process_events(*state_ptr);
       release_cached_blocks(*state_ptr);
     }
@@ -498,6 +741,9 @@ void CachingDeviceAllocator::empty_cache() {
 }
 
 void CachingDeviceAllocator::shutdown() {
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
+  ReleaseCompletedPinnedCopies();
+#endif
   std::lock_guard<std::recursive_mutex> lock(device_states_mutex_);
   // A C++ destructor may free the final tensor after Python's exit hooks have
   // run. Once this allocator is down, every later insertion in the block pools
@@ -512,6 +758,14 @@ void CachingDeviceAllocator::shutdown() {
     for (auto& state_ptr : device_states_) {
       if (state_ptr) {
         std::lock_guard<std::recursive_mutex> dev_lock(state_ptr->mutex);
+#if defined(USE_MPS)
+        for (auto* block : state_ptr->active_blocks) {
+          if (block->mps_default_snapshot) {
+            backend_->event_destroy(block->mps_default_snapshot);
+            block->mps_default_snapshot = nullptr;
+          }
+        }
+#endif
         process_events(*state_ptr);
         release_cached_blocks(*state_ptr);
       }
@@ -521,6 +775,20 @@ void CachingDeviceAllocator::shutdown() {
   // above, so the remaining device states hold no reusable or releasable data.
   device_states_.clear();
 }
+
+bool CachingDeviceAllocator::owns_data_ptr(const at::DataPtr& ptr) const {
+  return ptr.get_deleter() ==
+      (backend_->provides_caching() ? &delegated_deleter : &block_deleter);
+}
+
+#if defined(USE_ASCEND)
+bool CachingDeviceAllocator::owns_data_ptr_on_stream(
+    const at::DataPtr& ptr, Stream_t stream) const {
+  if (ptr.get_deleter() != &block_deleter) return false;
+  const auto* block = static_cast<const Block*>(ptr.get_context());
+  return block && block->stream == stream;
+}
+#endif
 
 void CachingDeviceAllocator::record_stream(
     const at::DataPtr& ptr,
@@ -545,9 +813,43 @@ void CachingDeviceAllocator::record_stream(
     return;
   }
 
+#if defined(USE_ASCEND) || (defined(FLAGOS_NATIVE_HOSTS) && \
+    (defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || \
+     defined(USE_KUNLUNXIN) || defined(USE_ILUVATAR)))
+  // Free blocks stay in their allocation stream's pool. The queue
+  // orders reuse there, so only users on other streams need an event.
+  if (block->stream == stream) return;
+#endif
+
+#if defined(USE_ASCEND)
+  // A cross-stream event must follow any pending enqueue on the source stream.
+  at::native::flagos::ascend::FlushAscendEager();
+#endif
   auto& state = get_device_state(block->device);
   std::lock_guard<std::recursive_mutex> lock(state.mutex);
 
+#if defined(USE_MPS)
+  // The latest command buffer on the default Metal queue orders all earlier
+  // uses. Keep one snapshot per live block and queue it when the block is freed.
+  if (block->allocated &&
+      (!stream || stream == ::GetDefaultStreamForDevice(block->device))) {
+    auto& snapshot = block->mps_default_snapshot;
+    if (!snapshot) {
+      TORCH_CHECK(backend_->event_create(&snapshot) == Success,
+                  "MPS default stream snapshot allocation failed");
+    }
+    TORCH_CHECK(backend_->event_record(snapshot, stream) == Success,
+                "MPS default stream snapshot recording failed");
+    return;
+  }
+#endif
+
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  if (state.captures_underway != 0) {
+    TORCH_CHECK(!cuda_stream_capture_id(stream),
+                "record_stream on a capturing stream cannot extend a tensor's lifetime");
+  }
+#endif
   // Record an event on the given stream. When the event completes,
   // we know the stream is done using this block.
   Event_t event = nullptr;
@@ -572,7 +874,8 @@ std::pair<size_t, size_t> CachingDeviceAllocator::get_memory_info(int device) {
   const auto restore_status = backend_->set_device(previous);
   TORCH_CHECK(status == Success, "Failed to query physical device memory");
   TORCH_CHECK(restore_status == Success, "Failed to restore device after memory query");
-  return {free, total};
+  // The device SDK can report an advisory free count above its capacity.
+  return {std::min(free, total), total};
 }
 
 AllocatorStats CachingDeviceAllocator::get_stats(int device) {
@@ -617,7 +920,11 @@ void CachingDeviceAllocator::block_deleter(void* ctx) {
   if (!ctx || !instance_) {
     return;
   }
-  instance_->free_block(static_cast<Block*>(ctx));
+  auto* block = static_cast<Block*>(ctx);
+#if defined(USE_ASCEND)
+  if (AscendGraphAllocations::defer_free(block)) return;
+#endif
+  instance_->free_block(block);
 }
 
 // Deleter for the delegation path: free straight back to the backend's caching
@@ -643,9 +950,7 @@ CachingDeviceAllocator* GetCachingAllocator() {
     auto backend = std::make_unique<TsingMicroDeviceMemory>();
     alloc = std::make_unique<CachingDeviceAllocator>(std::move(backend));
 #elif defined(USE_DCU)
-    // DCU: DTK's CUDA compatibility layer supplies the runtime API, and caching
-    // delegates to torch's own allocator via the device-generic registry --
-    // c10::hip under the hood, no c10::cuda symbols (see backends/hygon_memory.h).
+    // Use the shared caching allocator over DTK runtime primitives.
     auto backend = std::make_unique<DcuDeviceMemory>();
     alloc = std::make_unique<CachingDeviceAllocator>(std::move(backend));
 #elif defined(USE_ILUVATAR)

@@ -249,14 +249,13 @@
 //   - zeros
 //   - zeros_like
 //
-// Total: 247 ops registered here, 107 further FlagGems ops already claimed by gcu_register.inc.
+// Total: 242 ops registered here, 113 further FlagGems ops already claimed by gcu_register.inc.
 
   m.impl("_conv_depthwise2d", WrapperPrivConvDepthwise2d);
   m.impl("_efficient_attention_backward", WrapperPrivEfficientAttentionBackward);
   m.impl("_embedding_bag_dense_backward", WrapperPrivEmbeddingBagDenseBackward);
   m.impl("_flash_attention_backward", WrapperPrivFlashAttentionBackward);
   m.impl("_is_all_true", WrapperPrivIsAllTrue);
-  m.impl("_log_softmax", WrapperPrivLogSoftmax);
   m.impl("_masked_scale", WrapperPrivMaskedScale);
   m.impl("_prelu_kernel", WrapperPrivPreluKernel);
   m.impl("_scaled_dot_product_cudnn_attention_backward", WrapperPrivScaledDotProductCudnnAttentionBackward);
@@ -265,7 +264,6 @@
   m.impl("_sparse_semi_structured_mm", WrapperPrivSparseSemiStructuredMm);
   m.impl("_thnn_fused_lstm_cell", WrapperPrivThnnFusedLstmCell);
   m.impl("_thnn_fused_lstm_cell_backward_impl", WrapperPrivThnnFusedLstmCellBackwardImpl);
-  m.impl("_unsafe_view", WrapperPrivUnsafeView);
   m.impl("_upsample_bicubic2d_aa_backward", WrapperPrivUpsampleBicubic2dAaBackward);
   m.impl("abs_", WrapperAbsInplace);
   m.impl("acosh", WrapperAcosh);
@@ -372,8 +370,6 @@
   m.impl("lerp.Tensor", WrapperLerpTensor);
   m.impl("lerp_.Scalar", WrapperLerpInplaceScalar);
   m.impl("lerp_.Tensor", WrapperLerpInplaceTensor);
-  m.impl("lift", WrapperLift);
-  m.impl("lift.out", WrapperLiftOut);
   m.impl("linalg_ldl_factor_ex", WrapperLinalgLdlFactorEx);
   m.impl("log10.out", WrapperLog10Out);
   m.impl("log10_", WrapperLog10Inplace);
@@ -489,7 +485,6 @@
   m.impl("threshold_", WrapperThresholdInplace);
   m.impl("threshold_backward", WrapperThresholdBackward);
   m.impl("trace", WrapperTrace);
-  m.impl("transpose.int", WrapperTransposeInt);
   m.impl("trunc_", WrapperTruncInplace);
   m.impl("upsample_linear1d_backward", WrapperUpsampleLinear1dBackward);
   m.impl("xlogy.OutScalar_Other", WrapperXlogyOutscalarOther);

@@ -194,8 +194,16 @@ All commits should follow this format:
 
 <body>
 
-Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+Co-Authored-By: <harness> (<model>) <email>
 ```
+
+For AI-assisted commits, use the actual harness and model that produced the
+change. Include one trailer per contributing harness and model pair. Use the
+provider's documented attribution email when available. If the email is
+unknown, use `AI-Assisted-By: <harness> (<model>)` instead. Omit an unknown
+model name instead of guessing. Never copy the
+example's attribution unless it matches the current session. Human-only
+commits omit AI attribution.
 
 **Valid types:**
 - `feat:` - New feature
@@ -219,7 +227,7 @@ Tested: pytest tests/integration/test_profiler.py - all pass
 
 Fixes #123
 
-Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+AI-Assisted-By: Codex (GPT-6)
 ```
 
 ## Code Quality Requirements
@@ -279,6 +287,12 @@ per-operator kernels.
   - `@pytest.mark.cuda` - CUDA specific
   - `@pytest.mark.ascend` - Ascend NPU specific
   - `@pytest.mark.flaggems` - FlagGems backend required
+
+Use shared cases for new operator and runtime regressions across chips.
+Parameterize inputs, dtypes, layouts, and launch ABI data in the shared test.
+Place eager operator checks in `tests/integration/test_eager_ops.py` and use
+the installed wheel's capabilities to determine applicability. Run the same
+suite on each hardware lane.
 
 ### Verification Before Completion
 

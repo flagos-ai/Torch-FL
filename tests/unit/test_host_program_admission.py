@@ -142,7 +142,8 @@ def enabled_compiler(compiler, monkeypatch):
     monkeypatch.setitem(sys.modules, "torch_fl", package)
     monkeypatch.setitem(sys.modules, "torch_fl._platform", platform)
     compiler.torch.__version__ = "2.10.0+cpu"
-    compiler.torch.version = SimpleNamespace(cuda=None)
+    compiler.torch._C = SimpleNamespace(_has_cuda=False)
+    compiler.torch.version = SimpleNamespace(cuda="13.0")
     compiler.torch.ops.flagos.host_program_enable = lambda enabled: None
     monkeypatch.setattr(compiler, "_encode", lambda value: [])
     with patch.object(compiler.ctypes, "CDLL"):
@@ -160,6 +161,19 @@ def test_collection_does_not_consume_a_compilation_attempt(enabled_compiler, tmp
         compiler._observe("key", function, (), {}, 1)
         compiler._observe("key", function, (), {}, 1)
         compile_request.assert_called_once()
+
+
+def test_capture_worker_leaves_native_host_active_in_parent(
+    compiler, monkeypatch, tmp_path
+):
+    monkeypatch.delenv("_TORCH_FL_BUILDING_NATIVE_HOST", raising=False)
+    request = tmp_path / "request.json"
+    with patch.object(
+        compiler.subprocess, "run", return_value=SimpleNamespace(returncode=0)
+    ) as run:
+        assert compiler._compile(request) == 0
+    assert run.call_args.kwargs["env"]["_TORCH_FL_BUILDING_NATIVE_HOST"] == "1"
+    assert "_TORCH_FL_BUILDING_NATIVE_HOST" not in compiler.os.environ
 
 
 def test_collection_tracks_the_selected_cache_directory(enabled_compiler, tmp_path):

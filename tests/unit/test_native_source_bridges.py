@@ -7,6 +7,8 @@ import importlib.util
 import json
 from pathlib import Path
 import re
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,6 +28,25 @@ def functions():
         str(directory / "native_functions.yaml"), str(directory / "tags.yaml")
     )
     return {str(f.func.name): f for f in parsed.native_functions}
+
+
+def test_cosh_out_uses_one_keyword_abi(functions, monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch_fl", SimpleNamespace())
+    gems = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "flag_gems", gems)
+
+    def discover(fn):
+        fn.__name__ = "cosh_out"
+        gems._FULL_CONFIG = [("cosh.out", fn)]
+        return codegen.discover_flaggems_ops({"cosh.out"}, functions)
+
+    expected = {
+        "cosh.out": ("flag_gems.cosh_out", "out_variant_gemskwout", [("Tensor", "out")])
+    }
+    assert discover(lambda x, out: out) == expected
+    assert discover(lambda x, *, out=None: out) == expected
+    assert discover(lambda x, out, /: out) == {}
+    assert discover(lambda x, scale, *, out=None: out) == {}
 
 
 def test_copy_bridge_borrows_handles_and_calls_source_once(functions):
@@ -53,9 +74,8 @@ def test_source_bridges_do_not_duplicate_dispatcher_registration(functions):
         },
     )
     assert "AddTensor" not in header + source
-    assert "PrivReshapeAliasSourceHost" in header
-    assert "at::IntArrayRef size, at::IntArrayRef stride" in header
-    assert '"aten::_reshape_alias"' in source
+    assert "PrivReshapeAliasSourceHost" not in header
+    assert "_reshape_alias" not in source
     assert "REGISTER_IMPL_TO_DISPATCHER" not in source
 
 
@@ -86,19 +106,68 @@ def test_committed_bridges_match_their_catalog_and_faithful_schemas(functions):
     assert generated == source
 
 
+def test_mul_with_host_scalar_retains_layout_after_flaggems_call():
+    source = (ROOT / "csrc/aten/generated/flaggems_python_kernels.cc").read_text()
+    wrapper = re.search(
+        r"^at::Tensor MulTensorKernelPython\(.*?^\}", source, re.M | re.S
+    )
+    assert wrapper is not None
+    call = wrapper.group().split("MulTensorFnSource.Call", 1)[1]
+    assert (
+        "if (host_scalar) return RestorePointwiseLayout(tensor, std::move(result));"
+        in call
+    )
+
+
 def test_out_adapters_preserve_storage_and_use_configured_functional_routes(functions):
     source = codegen.gen_flaggems_out_adapters(functions)
-    assert source.count("resize_output(") == 4
-    assert source.count("assert_no_internal_overlap(") == 4
-    assert "assert_no_overlap(out, input)" in source
-    for call in (
-        "add_tensor_dispatcher(self, other, alpha)",
-        "mul_tensor_dispatcher(self, other)",
-        "mean_dim_dispatcher(self, dim, keepdim, dtype.value_or(out.scalar_type()))",
-        "cat_dispatcher(tensors, dim)",
+    adapters = dict(
+        re.findall(r"^at::Tensor & (\w+)\([^\n]*\) \{\n(.*?)^\}", source, re.M | re.S)
+    )
+    for name, call in (
+        ("AddOutAdapter", "add_tensor_dispatcher(self, other, alpha)"),
+        ("SubOutAdapter", "sub_tensor_dispatcher(self, other, alpha)"),
+        ("MulOutAdapter", "mul_tensor_dispatcher(self, other)"),
+        (
+            "MeanOutAdapter",
+            "mean_dim_dispatcher(self, dim, keepdim, dtype.value_or(out.scalar_type()))",
+        ),
+        ("CatOutAdapter", "cat_dispatcher(tensors, dim)"),
     ):
-        assert call in source
+        adapter = adapters[name]
+        assert "at::assert_no_internal_overlap(out);" in adapter
+        assert f"auto result = {call};" in adapter
+        assert (
+            "at::native::resize_output(out, result.sizes());\n"
+            "  out.copy_(result);\n"
+            "  return out;" in adapter
+        )
+    assert "assert_no_overlap(out, input)" in adapters["CatOutAdapter"]
+    for name, output in (
+        ("LogSoftmaxBackwardOutNvidia", "out"),
+        ("SoftmaxBackwardOutNvidia", "grad_input"),
+    ):
+        adapter = adapters[name]
+        assert f"at::assert_no_internal_overlap({output});" in adapter
+        assert (
+            f"at::native::resize_output({output}, buffer.sizes());\n"
+            f"    return {output}.copy_(buffer);" in adapter
+        )
+    sum_adapter = adapters["SumIntlistOutNvidia"]
+    assert (
+        "at::native::resize_reduction_result(out, self, axes, keepdim, output_dtype);"
+        in sum_adapter
+    )
     assert "USE_DCU" in source
+    assert "Backend::kFlagGems, MeanOutIluvatar" in source
+    assert "Backend::kFlagGems, NllLossForwardOutNvidia" in source
+    assert "Backend::kFlagGems, NllLossBackwardOutNvidia" in source
+    assert "OrderedNllLossForward(self, target, mean, ignore_index" in source
+    assert "else at::native::resize_output(output, {self.size(0)});" in source
+    assert "Backend::kFlagGems, LogSoftmaxBackwardOutNvidia" in source
+    assert "Backend::kFlagGems, SoftmaxBackwardOutNvidia" in source
+    assert "Backend::kFlagGems, SumIntlistOutNvidia" in source
+    assert "Backend::kFlagGems, MulOutFlagGems" in source
     assert "DeviceBoxingGuard" not in source and "redispatch" not in source
     committed = (ROOT / "csrc/aten/generated/flaggems_python_kernels.cc").read_text()
     assert committed.endswith(source)
@@ -134,35 +203,14 @@ def test_hcu_floating_square_keeps_the_configured_mul_dispatcher(functions):
     )
 
 
-@pytest.mark.parametrize("op", codegen.FLAGGEMS_HCU_METADATA_ADAPTERS)
-def test_hcu_metadata_adapters_reuse_existing_aten_primitives(functions, op):
-    func = functions[op]
-    with codegen.local.parametrize(
-        use_const_ref_for_mutable_tensors=func.use_const_ref_for_mutable_tensors,
-        use_ilistref_for_tensor_lists=not codegen.should_use_arrayref(func),
+def test_retired_hosts_have_no_python_dispatcher():
+    generated = ROOT / "csrc/aten/generated"
+    kernels = (generated / "flaggems_python_kernels.cc").read_text()
+    for op in re.findall(
+        r'ADD_IMPL_TO_DISPATCHER\(\w+, \w+, "([^"]+)"',
+        (generated / "ops.cc").read_text(),
     ):
-        _, result, args = codegen.unified_sig(func)
-    fn_type, _ = codegen.schema_to_cpp_name(op)
-    host = {
-        "_unsafe_view": "_unsafe_view",
-        "transpose.int": "transpose",
-        "unsqueeze": "unsqueeze",
-        "slice.Tensor": "slice",
-    }[op]
-    source = codegen.gen_flaggems_python_kernel(
-        op,
-        fn_type,
-        result,
-        args,
-        "flag_gems." + host,
-        "functional_pure",
-        func,
-        typed=True,
-    )
-    target = codegen.FLAGGEMS_HCU_METADATA_ADAPTERS[op]
-    assert f"return at::native::flagos::{target}(" in source
-    assert "#if defined(USE_DCU)" in source
-    assert "DeviceBoxingGuard" not in source
-    assert (
-        source in (ROOT / "csrc/aten/generated/flaggems_python_kernels.cc").read_text()
-    )
+        if codegen.vendor_only(op):
+            fn, dispatcher = codegen.schema_to_cpp_name(op)
+            assert f"REGISTER_IMPL_TO_DISPATCHER({fn}, {dispatcher}," not in kernels
+            assert f'"aten::{op}"' not in kernels

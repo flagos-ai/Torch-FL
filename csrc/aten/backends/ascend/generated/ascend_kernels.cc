@@ -10,7 +10,14 @@
 #include "../../../generated/ops.h"
 #include <ATen/core/Tensor.h>
 #include <ATen/ATen.h>
+#include <ATen/MemoryOverlap.h>
+#include <array>
 #include <ATen/WrapDimUtils.h>
+#include <ATen/native/CPUFallback.h>
+#include <ATen/native/LinearAlgebraUtils.h>
+#include <ATen/native/ReduceOpsUtils.h>
+#include <ATen/native/Resize.h>
+#include <ATen/native/ScatterGatherChecks.h>
 #include <ATen/ops/_conj_native.h>
 #include <ATen/ops/_neg_view_native.h>
 #include <ATen/ops/diagonal_native.h>
@@ -57,13 +64,18 @@
 #include <ATen/ops/trunc.h>
 #include <c10/core/Scalar.h>
 #include <c10/core/DefaultDtype.h>
+#include <c10/util/SmallVector.h>
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <vector>
 #include "../op_preparation.h"
 #include "../op_api_common.h"
 #include "../dtype_support.h"
+#include "../../../device_equal.h"
+#include "../../../fallback.h"
+#include "../../../foreach_utils.h"
 #include "runtime/generator.h"
 
 namespace at::native::flagos {
@@ -100,6 +112,15 @@ static at::Tensor PackComplex(const at::Tensor& real, const at::Tensor& imag) {
   parts.select(-1, 0).copy_(real.expand(shape));
   parts.select(-1, 1).copy_(imag.expand(shape));
   return output;
+}
+
+static at::Tensor PhysicalConj(const at::Tensor& tensor) {
+  // The ACLNN real negation used for the imaginary component has a rank limit.
+  const bool flatten = tensor.dim() > 8;
+  auto input = flatten ? tensor.reshape({-1}) : tensor;
+  auto [real, imag] = ComplexParts(input);
+  auto output = PackComplex(real, -imag);
+  return flatten ? output.reshape(tensor.sizes()) : output;
 }
 
 static at::Tensor ComplexMagnitude(const at::Tensor& real, const at::Tensor& imag) {
@@ -275,6 +296,119 @@ static at::Tensor MatrixExp(const at::Tensor& input) {
   }
   return at::stack(outputs).reshape(input.sizes()).to(original_dtype);
 }
+
+static at::Tensor PivotSwap(const at::Tensor& rows, const at::Tensor& pivot,
+                            int64_t column) {
+  const auto pivot_row = pivot.unsqueeze(1);
+  return at::where(rows.eq(column), pivot_row,
+                   at::where(rows.eq(pivot_row), column, rows));
+}
+
+static at::Tensor GatherMatrix(const at::Tensor& matrix, int64_t dim,
+                               const at::Tensor& order) {
+  const auto indices = order.unsqueeze(dim == 1 ? 2 : 1).expand(matrix.sizes());
+  if (!matrix.is_complex()) return at::gather(matrix, dim, indices);
+  const auto components = at::view_as_real(matrix.resolve_conj().resolve_neg());
+  return at::view_as_complex(at::gather(
+      components, dim, indices.unsqueeze(-1).expand(components.sizes())));
+}
+
+static at::Tensor PivotIndex(const at::Tensor& magnitude) {
+  if (magnitude.scalar_type() != at::kDouble) return magnitude.argmax(1);
+  // Keep the FP64 comparison in its original dtype. The index reduction only
+  // needs the first matching position and can use a float mask.
+  const auto peak = at::amax(magnitude, {1}, true);
+  const auto matches = at::where(peak.ne(peak), magnitude.ne(magnitude), magnitude.eq(peak));
+  return matches.to(at::kFloat).argmax(1);
+}
+
+static at::Tensor NonzeroDiagonal(const at::Tensor& diagonal, const at::Tensor& zero) {
+  if (!diagonal.is_complex()) return at::where(zero, 1, diagonal);
+  const auto components = at::view_as_real(diagonal);
+  return at::complex(at::where(zero, 1, components.select(-1, 0)), components.select(-1, 1));
+}
+
+static std::tuple<at::Tensor, at::Tensor, at::Tensor> PivotedLU(const at::Tensor& matrix) {
+  const int64_t n = matrix.size(-1);
+  const auto pivot_shape = matrix.sizes().slice(0, matrix.dim() - 1);
+  const auto batch_shape = matrix.sizes().slice(0, matrix.dim() - 2);
+  auto pivots = at::empty(pivot_shape, matrix.options().dtype(at::kInt));
+  auto info = at::zeros(batch_shape, pivots.options());
+  if (!matrix.numel()) return {matrix.clone(), pivots, info};
+
+  auto lu = matrix.reshape({-1, n, n}).clone(at::MemoryFormat::Contiguous);
+  auto flat_pivots = pivots.reshape({-1, n});
+  auto flat_info = info.reshape({-1});
+  const auto rows = at::arange(n, flat_pivots.options().dtype(at::kLong));
+  for (int64_t column = 0; column < n; ++column) {
+    const auto tail = lu.select(2, column).slice(1, column);
+    at::Tensor score;
+    if (tail.is_complex()) {
+      // LAPACK complex pivoting uses |real| + |imag|.
+      const auto components = at::view_as_real(tail);
+      score = components.select(-1, 0).abs() + components.select(-1, 1).abs();
+    } else {
+      score = tail.abs();
+    }
+    const auto index = PivotIndex(score);
+    const auto row = index + column;
+    flat_pivots.select(1, column).copy_(row + 1);
+    lu = GatherMatrix(lu, 1, PivotSwap(rows, row, column));
+
+    const auto zero = score.gather(1, index.unsqueeze(1)).squeeze(1).eq(0);
+    flat_info.copy_(at::where(zero & flat_info.eq(0), column + 1, flat_info));
+    if (column + 1 == n) break;
+
+    const auto diagonal = lu.select(1, column).select(1, column);
+    auto entries = lu.select(2, column).slice(1, column + 1);
+    const auto multipliers = entries / NonzeroDiagonal(diagonal, zero).unsqueeze(1);
+    entries.copy_(multipliers);
+    const auto pivot_tail = lu.narrow(1, column, 1).slice(2, column + 1);
+    auto trailing = lu.slice(1, column + 1).slice(2, column + 1);
+    trailing.copy_(trailing - multipliers.unsqueeze(2) * pivot_tail);
+  }
+  return {lu.reshape(matrix.sizes()), pivots, info};
+}
+
+static at::Tensor SolvePivotedLU(const at::Tensor& lu, const at::Tensor& pivots,
+                                  const at::Tensor& rhs, bool left, bool adjoint) {
+  at::native::checkInputsSolver(lu, rhs, left, "linalg.lu_solve");
+  at::native::checkFloatingOrComplex(lu, "linalg.lu_solve", false);
+  TORCH_CHECK(lu.scalar_type() == rhs.scalar_type(), "linalg.lu_solve: dtypes must match");
+  TORCH_CHECK(lu.device() == rhs.device() && lu.device() == pivots.device(),
+              "linalg.lu_solve: devices must match");
+  const int64_t n = lu.size(-1);
+  TORCH_CHECK(pivots.scalar_type() == at::kInt &&
+                  pivots.sizes().equals(lu.sizes().slice(0, lu.dim() - 1)),
+              "linalg.lu_solve: expected int32 pivots with shape LU.shape[:-1]");
+  const auto b = adjoint ? rhs.mH() : rhs;
+  const bool solve_left = left != adjoint;
+  auto [shape, lu_shape] = at::native::_linalg_broadcast_batch_dims(b, lu);
+  auto result = b.expand(shape);
+  if (!result.numel()) {
+    auto empty = at::empty(shape, b.options());
+    return adjoint ? empty.mH() : empty;
+  }
+  result = result.reshape({-1, b.size(-2), b.size(-1)});
+  auto pivot_shape = lu_shape;
+  pivot_shape.pop_back();
+  const auto flat_lu = lu.expand(lu_shape).reshape({-1, n, n});
+  const auto flat_pivots = pivots.expand(pivot_shape).reshape({-1, n}).to(at::kLong) - 1;
+  const auto rows = at::arange(n, flat_pivots.options());
+  auto order = rows.expand(flat_pivots.sizes());
+  // Right solves apply the inverse row permutation to their output columns.
+  for (int64_t step = 0; step < n; ++step) {
+    const int64_t column = solve_left ? step : n - 1 - step;
+    order = order.gather(1, PivotSwap(rows, flat_pivots.select(1, column), column));
+  }
+  if (solve_left) result = GatherMatrix(result, 1, order);
+  result = at::linalg_solve_triangular(flat_lu, result, !solve_left, solve_left, solve_left);
+  result = at::linalg_solve_triangular(flat_lu, result, solve_left, solve_left, !solve_left);
+  if (!solve_left) result = GatherMatrix(result, 2, order);
+  result = result.reshape(shape);
+  return adjoint ? result.mH() : result;
+}
+
 } // namespace ascend
 
 
@@ -343,8 +477,7 @@ at::Tensor PrivConjPhysicalKernelAscend(const at::Tensor& self) {
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   if (!self.is_complex()) return self.clone();
-  auto [real, imag] = ascend::ComplexParts(self);
-  return ascend::PackComplex(real, -imag);
+  return ascend::PhysicalConj(self);
 }
 REGISTER_IMPL_TO_DISPATCHER(PrivConjPhysicalFn, priv_conj_physical_dispatcher, Backend::kAscend, PrivConjPhysicalKernelAscend)
 
@@ -354,8 +487,7 @@ at::Tensor& PrivConjPhysicalOutKernelAscend(const at::Tensor& self, at::Tensor& 
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   if (!self.is_complex()) { out.copy_(self); return out; }
-  auto [real, imag] = ascend::ComplexParts(self);
-  out.copy_(ascend::PackComplex(real, -imag));
+  out.copy_(ascend::PhysicalConj(self));
   return out;
 }
 REGISTER_IMPL_TO_DISPATCHER(PrivConjPhysicalOutFn, priv_conj_physical_out_dispatcher, Backend::kAscend, PrivConjPhysicalOutKernelAscend)
@@ -366,8 +498,7 @@ at::Tensor& ConjPhysicalOutKernelAscend(const at::Tensor& self, at::Tensor& out)
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   if (!self.is_complex()) { out.copy_(self); return out; }
-  auto [real, imag] = ascend::ComplexParts(self);
-  out.copy_(ascend::PackComplex(real, -imag));
+  out.copy_(ascend::PhysicalConj(self));
   return out;
 }
 REGISTER_IMPL_TO_DISPATCHER(ConjPhysicalOutFn, conj_physical_out_dispatcher, Backend::kAscend, ConjPhysicalOutKernelAscend)
@@ -378,8 +509,7 @@ at::Tensor& PrivConjCopyOutKernelAscend(const at::Tensor& self, at::Tensor& out)
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   if (!self.is_complex()) { out.copy_(self); return out; }
-  auto [real, imag] = ascend::ComplexParts(self);
-  out.copy_(ascend::PackComplex(real, -imag));
+  out.copy_(ascend::PhysicalConj(self));
   return out;
 }
 REGISTER_IMPL_TO_DISPATCHER(PrivConjCopyOutFn, priv_conj_copy_out_dispatcher, Backend::kAscend, PrivConjCopyOutKernelAscend)
@@ -406,7 +536,12 @@ at::Tensor BitwiseRightShiftTensorKernelAscend(const at::Tensor& self, const at:
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -434,8 +569,8 @@ at::Tensor BitwiseRightShiftTensorKernelAscend(const at::Tensor& self, const at:
   ascend::ExecAscendCached(
       "aclnnRightShift", "aclnnRightShiftGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   auto saturated = at::zeros_like(out);
@@ -460,7 +595,12 @@ at::Tensor BitwiseLeftShiftTensorKernelAscend(const at::Tensor& self, const at::
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -488,8 +628,8 @@ at::Tensor BitwiseLeftShiftTensorKernelAscend(const at::Tensor& self, const at::
   ascend::ExecAscendCached(
       "aclnnLeftShift", "aclnnLeftShiftGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   auto saturated = at::zeros_like(out);
@@ -831,6 +971,70 @@ at::Tensor& LinalgSolveTriangularOutKernelAscend(const at::Tensor& self, const a
 }
 REGISTER_IMPL_TO_DISPATCHER(LinalgSolveTriangularOutFn, linalg_solve_triangular_out_dispatcher, Backend::kAscend, LinalgSolveTriangularOutKernelAscend)
 
+std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> PrivLinalgSolveExResultKernelAscend(
+    const at::Tensor& A, const at::Tensor& B, bool left, bool check_errors,
+    at::Tensor& result, at::Tensor& lu, at::Tensor& pivots, at::Tensor& info) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(A));
+  at::native::squareCheckInputs(A, "linalg.solve");
+  at::native::checkFloatingOrComplex(A, "linalg.solve", false);
+  TORCH_CHECK(A.device() == B.device() && result.device() == A.device() &&
+                  lu.device() == A.device() && pivots.device() == A.device() && info.device() == A.device(),
+              "linalg.solve: devices must match");
+  TORCH_CHECK(A.scalar_type() == B.scalar_type() && result.scalar_type() == A.scalar_type() &&
+                  lu.scalar_type() == A.scalar_type() && pivots.scalar_type() == at::kInt &&
+                  info.scalar_type() == at::kInt,
+              "linalg.solve: expected matching dtypes and int32 pivots and info");
+  const bool vector = at::native::linalg_solve_is_vector_rhs(A, B);
+  TORCH_CHECK(left || !vector, "linalg.solve: vector broadcasting requires left=True");
+  const auto rhs = vector ? B.unsqueeze(-1) : B;
+  at::native::checkInputsSolver(A, rhs, left, "linalg.solve");
+  // Autograd consumes the same factors as ATen, including its transposed
+  // factorization convention for contiguous real matrices.
+  const bool use_transpose = A.is_contiguous() && !A.is_complex();
+  auto [factors, row_pivots, status] = ascend::PivotedLU(use_transpose ? A.mT() : A);
+  if (check_errors) at::_linalg_check_errors(status, "torch.linalg.solve_ex", A.dim() == 2);
+  auto solved = ascend::SolvePivotedLU(factors, row_pivots, rhs, left, use_transpose);
+  if (vector) solved = solved.squeeze(-1);
+  at::native::resize_output(result, solved.sizes());
+  at::native::resize_output(lu, factors.sizes());
+  at::native::resize_output(pivots, row_pivots.sizes());
+  at::native::resize_output(info, status.sizes());
+  result.copy_(solved);
+  lu.copy_(factors);
+  pivots.copy_(row_pivots);
+  info.copy_(status);
+  return std::tie(result, lu, pivots, info);
+}
+REGISTER_IMPL_TO_DISPATCHER(PrivLinalgSolveExResultFn, priv_linalg_solve_ex_result_dispatcher, Backend::kAscend, PrivLinalgSolveExResultKernelAscend)
+
+at::Tensor LinalgLuSolveKernelAscend(const at::Tensor& lu, const at::Tensor& pivots,
+    const at::Tensor& B, bool left, bool adjoint) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(lu));
+  return ascend::SolvePivotedLU(lu, pivots, B, left, adjoint);
+}
+REGISTER_IMPL_TO_DISPATCHER(LinalgLuSolveFn, linalg_lu_solve_dispatcher, Backend::kAscend, LinalgLuSolveKernelAscend)
+
+at::Tensor& LinalgLuSolveOutKernelAscend(const at::Tensor& lu, const at::Tensor& pivots,
+    const at::Tensor& B, bool left, bool adjoint, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(lu));
+  TORCH_CHECK(out.device() == B.device() && out.scalar_type() == B.scalar_type(),
+              "linalg.lu_solve: out dtype and device must match B");
+  auto result = ascend::SolvePivotedLU(lu, pivots, B, left, adjoint);
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}
+REGISTER_IMPL_TO_DISPATCHER(LinalgLuSolveOutFn, linalg_lu_solve_out_dispatcher, Backend::kAscend, LinalgLuSolveOutKernelAscend)
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> PrivLinalgSvdKernelAscend(
     const at::Tensor& A, bool full_matrices, bool compute_uv,
     std::optional<c10::string_view> driver) {
@@ -890,8 +1094,8 @@ at::Tensor SqrtKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnSqrt", "aclnnSqrtGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -924,8 +1128,8 @@ at::Tensor ExpKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnExp", "aclnnExpGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -952,8 +1156,8 @@ at::Tensor TanhKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnTanh", "aclnnTanhGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -980,8 +1184,8 @@ at::Tensor SigmoidKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnSigmoid", "aclnnSigmoidGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1008,8 +1212,8 @@ at::Tensor ReciprocalKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnReciprocal", "aclnnReciprocalGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1036,8 +1240,8 @@ at::Tensor LogKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnLog", "aclnnLogGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1064,8 +1268,8 @@ at::Tensor FloorKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnFloor", "aclnnFloorGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1092,8 +1296,8 @@ at::Tensor CeilKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnCeil", "aclnnCeilGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1120,8 +1324,8 @@ at::Tensor ErfKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnErf", "aclnnErfGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1148,8 +1352,8 @@ at::Tensor ErfcKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnErfc", "aclnnErfcGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1176,8 +1380,8 @@ at::Tensor Expm1KernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnExpm1", "aclnnExpm1GetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1204,8 +1408,8 @@ at::Tensor Log2KernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnLog2", "aclnnLog2GetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1232,8 +1436,8 @@ at::Tensor Log10KernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnLog10", "aclnnLog10GetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1260,8 +1464,8 @@ at::Tensor Log1pKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnLog1p", "aclnnLog1pGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1288,8 +1492,8 @@ at::Tensor RoundKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnRound", "aclnnRoundGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1316,8 +1520,8 @@ at::Tensor TruncKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnTrunc", "aclnnTruncGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1344,8 +1548,8 @@ at::Tensor FracKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnFrac", "aclnnFracGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1372,8 +1576,8 @@ at::Tensor SignKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnSign", "aclnnSignGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1407,8 +1611,8 @@ at::Tensor SgnKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnSign", "aclnnSignGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1435,8 +1639,8 @@ at::Tensor ReluKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnRelu", "aclnnReluGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1463,8 +1667,8 @@ at::Tensor CoshKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnCosh", "aclnnCoshGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1491,8 +1695,8 @@ at::Tensor SinhKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnSinh", "aclnnSinhGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1519,8 +1723,8 @@ at::Tensor AsinKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnAsin", "aclnnAsinGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1547,8 +1751,8 @@ at::Tensor AtanKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnAtan", "aclnnAtanGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1575,8 +1779,8 @@ at::Tensor TanKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnTan", "aclnnTanGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1603,8 +1807,8 @@ at::Tensor AsinhKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnAsinh", "aclnnAsinhGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1631,8 +1835,8 @@ at::Tensor AcoshKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnAcosh", "aclnnAcoshGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1659,8 +1863,8 @@ at::Tensor AtanhKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnAtanh", "aclnnAtanhGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1687,8 +1891,8 @@ at::Tensor LogicalNotKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnLogicalNot", "aclnnLogicalNotGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1715,8 +1919,8 @@ at::Tensor BitwiseNotKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnBitwiseNot", "aclnnBitwiseNotGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1749,8 +1953,8 @@ at::Tensor AbsKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnAbs", "aclnnAbsGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1777,8 +1981,8 @@ at::Tensor AcosKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnAcos", "aclnnAcosGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1811,8 +2015,8 @@ at::Tensor CosKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnCos", "aclnnCosGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1845,8 +2049,8 @@ at::Tensor SinKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnSin", "aclnnSinGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1879,8 +2083,8 @@ at::Tensor NegKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnNeg", "aclnnNegGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1907,8 +2111,8 @@ at::Tensor RsqrtKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnRsqrt", "aclnnRsqrtGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1935,8 +2139,8 @@ at::Tensor SiluKernelAscend(const at::Tensor& self) {
   ascend::ExecAscendCached(
       "aclnnSilu", "aclnnSiluGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -1976,16 +2180,17 @@ at::Tensor DivTensorKernelAscend(const at::Tensor& self, const at::Tensor& other
     // Match the vendor BF16 scalar path without rounding the scalar to BF16.
     auto scalar_dtype = self.scalar_type() == at::kBFloat16
         ? at::kFloat : self.scalar_type();
-    ascend::AclScalarWrapper acl_sc(sc, scalar_dtype);
+    std::optional<ascend::AclScalarWrapper> acl_sc;
     static void* sOpAddr = nullptr; static void* sWsAddr = nullptr;
     ascend::SigHasher hsh; hsh.tensor(self);
     { double sv = sc.toDouble(); hsh.val(sv); }
     ascend::ExecAscendCached(
         "aclnnDivs", "aclnnDivsGetWorkspaceSize", sOpAddr, sWsAddr, hsh.h,
         {&self}, {&out},
-        [&](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-            std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
-          return gws(in[0].acl_tensor, acl_sc.get(), out_t[0].acl_tensor, pws, pex);
+        [&](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+            ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
+          acl_sc.emplace(sc, scalar_dtype);
+          return gws(in[0].acl_tensor, acl_sc->get(), out_t[0].acl_tensor, pws, pex);
         });
     return out;
   }
@@ -1996,7 +2201,12 @@ at::Tensor DivTensorKernelAscend(const at::Tensor& self, const at::Tensor& other
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -2016,8 +2226,8 @@ at::Tensor DivTensorKernelAscend(const at::Tensor& self, const at::Tensor& other
   ascend::ExecAscendCached(
       "aclnnDiv", "aclnnDivGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -2054,16 +2264,17 @@ at::Tensor MulTensorKernelAscend(const at::Tensor& self, const at::Tensor& other
     // Match the vendor BF16 scalar path without rounding the scalar to BF16.
     auto scalar_dtype = self.scalar_type() == at::kBFloat16
         ? at::kFloat : self.scalar_type();
-    ascend::AclScalarWrapper acl_sc(sc, scalar_dtype);
+    std::optional<ascend::AclScalarWrapper> acl_sc;
     static void* sOpAddr = nullptr; static void* sWsAddr = nullptr;
     ascend::SigHasher hsh; hsh.tensor(self);
     { double sv = sc.toDouble(); hsh.val(sv); }
     ascend::ExecAscendCached(
         "aclnnMuls", "aclnnMulsGetWorkspaceSize", sOpAddr, sWsAddr, hsh.h,
         {&self}, {&out},
-        [&](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-            std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
-          return gws(in[0].acl_tensor, acl_sc.get(), out_t[0].acl_tensor, pws, pex);
+        [&](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+            ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
+          acl_sc.emplace(sc, scalar_dtype);
+          return gws(in[0].acl_tensor, acl_sc->get(), out_t[0].acl_tensor, pws, pex);
         });
     return out;
   }
@@ -2074,7 +2285,12 @@ at::Tensor MulTensorKernelAscend(const at::Tensor& self, const at::Tensor& other
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -2094,8 +2310,8 @@ at::Tensor MulTensorKernelAscend(const at::Tensor& self, const at::Tensor& other
   ascend::ExecAscendCached(
       "aclnnMul", "aclnnMulGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -2116,7 +2332,12 @@ at::Tensor BitwiseAndTensorKernelAscend(const at::Tensor& self, const at::Tensor
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -2136,8 +2357,8 @@ at::Tensor BitwiseAndTensorKernelAscend(const at::Tensor& self, const at::Tensor
   ascend::ExecAscendCached(
       "aclnnBitwiseAndTensor", "aclnnBitwiseAndTensorGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -2158,7 +2379,12 @@ at::Tensor PowTensorTensorKernelAscend(const at::Tensor& self, const at::Tensor&
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -2178,8 +2404,8 @@ at::Tensor PowTensorTensorKernelAscend(const at::Tensor& self, const at::Tensor&
   ascend::ExecAscendCached(
       "aclnnPowTensorTensor", "aclnnPowTensorTensorGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -2200,7 +2426,12 @@ at::Tensor Atan2KernelAscend(const at::Tensor& self, const at::Tensor& other) {
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -2220,8 +2451,8 @@ at::Tensor Atan2KernelAscend(const at::Tensor& self, const at::Tensor& other) {
   ascend::ExecAscendCached(
       "aclnnAtan2", "aclnnAtan2GetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -2242,7 +2473,12 @@ at::Tensor MaximumKernelAscend(const at::Tensor& self, const at::Tensor& other) 
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -2262,8 +2498,8 @@ at::Tensor MaximumKernelAscend(const at::Tensor& self, const at::Tensor& other) 
   ascend::ExecAscendCached(
       "aclnnMaximum", "aclnnMaximumGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -2284,7 +2520,12 @@ at::Tensor MinimumKernelAscend(const at::Tensor& self, const at::Tensor& other) 
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -2304,8 +2545,8 @@ at::Tensor MinimumKernelAscend(const at::Tensor& self, const at::Tensor& other) 
   ascend::ExecAscendCached(
       "aclnnMinimum", "aclnnMinimumGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -2326,7 +2567,12 @@ at::Tensor BitwiseOrTensorKernelAscend(const at::Tensor& self, const at::Tensor&
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -2346,8 +2592,8 @@ at::Tensor BitwiseOrTensorKernelAscend(const at::Tensor& self, const at::Tensor&
   ascend::ExecAscendCached(
       "aclnnBitwiseOrTensor", "aclnnBitwiseOrTensorGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -2368,7 +2614,12 @@ at::Tensor BitwiseXorTensorKernelAscend(const at::Tensor& self, const at::Tensor
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -2388,8 +2639,8 @@ at::Tensor BitwiseXorTensorKernelAscend(const at::Tensor& self, const at::Tensor
   ascend::ExecAscendCached(
       "aclnnBitwiseXorTensor", "aclnnBitwiseXorTensorGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -2424,17 +2675,18 @@ at::Tensor SubTensorKernelAscend(const at::Tensor& self, const at::Tensor& other
     at::Scalar sc = other.item();
     auto out = ascend::OpPreparation::apply_tensor_without_format(
         self.sizes(), self.options());
-    ascend::AclScalarWrapper acl_sc(sc, self.scalar_type());
-    ascend::AclScalarWrapper acl_alpha_s(alpha, self.scalar_type());
+    std::optional<ascend::AclScalarWrapper> acl_sc, acl_alpha_s;
     static void* sOpAddr = nullptr; static void* sWsAddr = nullptr;
     ascend::SigHasher hsh; hsh.tensor(self);
     { double sv = sc.toDouble(); hsh.val(sv); double av = alpha.toDouble(); hsh.val(av); }
     ascend::ExecAscendCached(
         "aclnnSubs", "aclnnSubsGetWorkspaceSize", sOpAddr, sWsAddr, hsh.h,
         {&self}, {&out},
-        [&](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-            std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
-          return gws(in[0].acl_tensor, acl_sc.get(), acl_alpha_s.get(), out_t[0].acl_tensor, pws, pex);
+        [&](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+            ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
+          acl_sc.emplace(sc, self.scalar_type());
+          acl_alpha_s.emplace(alpha, self.scalar_type());
+          return gws(in[0].acl_tensor, acl_sc->get(), acl_alpha_s->get(), out_t[0].acl_tensor, pws, pex);
         });
     return out;
   }
@@ -2445,7 +2697,12 @@ at::Tensor SubTensorKernelAscend(const at::Tensor& self, const at::Tensor& other
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -2458,18 +2715,18 @@ at::Tensor SubTensorKernelAscend(const at::Tensor& self, const at::Tensor& other
   const at::Tensor& other_b = other_c;
   auto out = ascend::OpPreparation::apply_tensor_without_format(
       out_shape, result_options);
-  ascend::AclScalarWrapper acl_alpha(alpha, result_dtype);
 
   static void* opApiFuncAddr = nullptr;
   static void* getWsFuncAddr = nullptr;
   ascend::SigHasher hsh; hsh.tensor(self_b); hsh.tensor(other_b);
-  { double av = alpha.toDouble(); hsh.val(av); }
-  ascend::ExecAscendCached(
+  hsh.scalar(alpha);
+  ascend::ExecAscendCached<true>(
       "aclnnSub", "aclnnSubGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [&](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-          std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
-        return gws(in[0].acl_tensor, in[1].acl_tensor, acl_alpha.get(), out_t[0].acl_tensor, pws, pex);
+      [alpha, result_dtype, acl_alpha = std::shared_ptr<ascend::AclScalarWrapper>{}](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+          ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) mutable {
+        acl_alpha = std::make_shared<ascend::AclScalarWrapper>(alpha, result_dtype);
+        return gws(in[0].acl_tensor, in[1].acl_tensor, acl_alpha->get(), out_t[0].acl_tensor, pws, pex);
       });
   return out;
 }
@@ -2503,17 +2760,18 @@ at::Tensor AddTensorKernelAscend(const at::Tensor& self, const at::Tensor& other
     at::Scalar sc = other.item();
     auto out = ascend::OpPreparation::apply_tensor_without_format(
         self.sizes(), self.options());
-    ascend::AclScalarWrapper acl_sc(sc, self.scalar_type());
-    ascend::AclScalarWrapper acl_alpha_s(alpha, self.scalar_type());
+    std::optional<ascend::AclScalarWrapper> acl_sc, acl_alpha_s;
     static void* sOpAddr = nullptr; static void* sWsAddr = nullptr;
     ascend::SigHasher hsh; hsh.tensor(self);
     { double sv = sc.toDouble(); hsh.val(sv); double av = alpha.toDouble(); hsh.val(av); }
     ascend::ExecAscendCached(
         "aclnnAdds", "aclnnAddsGetWorkspaceSize", sOpAddr, sWsAddr, hsh.h,
         {&self}, {&out},
-        [&](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-            std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
-          return gws(in[0].acl_tensor, acl_sc.get(), acl_alpha_s.get(), out_t[0].acl_tensor, pws, pex);
+        [&](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+            ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
+          acl_sc.emplace(sc, self.scalar_type());
+          acl_alpha_s.emplace(alpha, self.scalar_type());
+          return gws(in[0].acl_tensor, acl_sc->get(), acl_alpha_s->get(), out_t[0].acl_tensor, pws, pex);
         });
     return out;
   }
@@ -2524,7 +2782,12 @@ at::Tensor AddTensorKernelAscend(const at::Tensor& self, const at::Tensor& other
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -2537,18 +2800,18 @@ at::Tensor AddTensorKernelAscend(const at::Tensor& self, const at::Tensor& other
   const at::Tensor& other_b = other_c;
   auto out = ascend::OpPreparation::apply_tensor_without_format(
       out_shape, result_options);
-  ascend::AclScalarWrapper acl_alpha(alpha, result_dtype);
 
   static void* opApiFuncAddr = nullptr;
   static void* getWsFuncAddr = nullptr;
   ascend::SigHasher hsh; hsh.tensor(self_b); hsh.tensor(other_b);
-  { double av = alpha.toDouble(); hsh.val(av); }
-  ascend::ExecAscendCached(
+  hsh.scalar(alpha);
+  ascend::ExecAscendCached<true>(
       "aclnnAdd", "aclnnAddGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [&](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-          std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
-        return gws(in[0].acl_tensor, in[1].acl_tensor, acl_alpha.get(), out_t[0].acl_tensor, pws, pex);
+      [alpha, result_dtype, acl_alpha = std::shared_ptr<ascend::AclScalarWrapper>{}](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+          ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) mutable {
+        acl_alpha = std::make_shared<ascend::AclScalarWrapper>(alpha, result_dtype);
+        return gws(in[0].acl_tensor, in[1].acl_tensor, acl_alpha->get(), out_t[0].acl_tensor, pws, pex);
       });
   return out;
 }
@@ -2690,7 +2953,12 @@ at::Tensor EqTensorKernelAscend(const at::Tensor& self, const at::Tensor& other)
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -2710,14 +2978,25 @@ at::Tensor EqTensorKernelAscend(const at::Tensor& self, const at::Tensor& other)
   ascend::ExecAscendCached(
       "aclnnEqTensor", "aclnnEqTensorGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
 }
 
 REGISTER_IMPL_TO_DISPATCHER(EqTensorFn, eq_tensor_dispatcher, Backend::kAscend, EqTensorKernelAscend)
+
+bool EqualKernelAscend(const at::Tensor& self, const at::Tensor& other) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  if (GetBackendForOp("equal") == Backend::kNone) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::equal>::call(self, other);
+  }
+  return DeviceTensorEqual(self, other);
+}
 
 at::Tensor NeTensorKernelAscend(const at::Tensor& self, const at::Tensor& other) {
   // Issue #326: make the primary tensor's device current, so the
@@ -2732,7 +3011,12 @@ at::Tensor NeTensorKernelAscend(const at::Tensor& self, const at::Tensor& other)
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -2752,8 +3036,8 @@ at::Tensor NeTensorKernelAscend(const at::Tensor& self, const at::Tensor& other)
   ascend::ExecAscendCached(
       "aclnnNeTensor", "aclnnNeTensorGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -2774,7 +3058,12 @@ at::Tensor GtTensorKernelAscend(const at::Tensor& self, const at::Tensor& other)
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -2794,8 +3083,8 @@ at::Tensor GtTensorKernelAscend(const at::Tensor& self, const at::Tensor& other)
   ascend::ExecAscendCached(
       "aclnnGtTensor", "aclnnGtTensorGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -2816,7 +3105,12 @@ at::Tensor LtTensorKernelAscend(const at::Tensor& self, const at::Tensor& other)
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -2836,8 +3130,8 @@ at::Tensor LtTensorKernelAscend(const at::Tensor& self, const at::Tensor& other)
   ascend::ExecAscendCached(
       "aclnnLtTensor", "aclnnLtTensorGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -2858,7 +3152,12 @@ at::Tensor GeTensorKernelAscend(const at::Tensor& self, const at::Tensor& other)
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -2878,8 +3177,8 @@ at::Tensor GeTensorKernelAscend(const at::Tensor& self, const at::Tensor& other)
   ascend::ExecAscendCached(
       "aclnnGeTensor", "aclnnGeTensorGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -2900,7 +3199,12 @@ at::Tensor LogicalAndKernelAscend(const at::Tensor& self, const at::Tensor& othe
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -2920,8 +3224,8 @@ at::Tensor LogicalAndKernelAscend(const at::Tensor& self, const at::Tensor& othe
   ascend::ExecAscendCached(
       "aclnnLogicalAnd", "aclnnLogicalAndGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -2942,7 +3246,12 @@ at::Tensor LogicalOrKernelAscend(const at::Tensor& self, const at::Tensor& other
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -2962,8 +3271,8 @@ at::Tensor LogicalOrKernelAscend(const at::Tensor& self, const at::Tensor& other
   ascend::ExecAscendCached(
       "aclnnLogicalOr", "aclnnLogicalOrGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -3256,6 +3565,43 @@ at::Tensor AnyDimKernelAscend(const at::Tensor& self, int64_t dim, bool keepdim)
 
 REGISTER_IMPL_TO_DISPATCHER(AnyDimFn, any_dim_dispatcher, Backend::kAscend, AnyDimKernelAscend)
 
+at::Tensor& AllOutKernelAscend(const at::Tensor& self, int64_t dim, bool keepdim, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  namespace ascend = at::native::flagos::ascend;
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  TORCH_CHECK((out.scalar_type() == at::kBool || out.scalar_type() == at::kByte) &&
+                  out.device() == self.device(),
+              "all.out expects a bool or byte output on the input device");
+  auto shape = self.sizes().vec();
+  if (!shape.empty()) {
+    if (keepdim) shape[axis] = 1;
+    else shape.erase(shape.begin() + axis);
+  }
+  auto input = self.to(at::kBool);
+  if (input.is_alias_of(out)) input = input.clone();
+  at::native::resize_output(out, shape);
+  at::assert_no_internal_overlap(out);
+  if (!out.numel()) return out;
+  if (!input.numel()) return out.fill_(true);
+  if (!input.dim()) {
+    out.copy_(input);
+    return out;
+  }
+  auto result = out.scalar_type() == at::kBool
+      ? out : at::empty(shape, out.options().dtype(at::kBool));
+  ascend::AclTensorWrapper acl_in(input), acl_out(result);
+  const std::vector<int64_t> axes{axis};
+  ascend::AclIntArrayWrapper acl_axes(axes);
+  EXEC_ASCEND_CMD(aclnnAll, acl_in.get(), acl_axes.get(), keepdim, acl_out.acl_tensor);
+  if (!result.is_same(out)) out.copy_(result);
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(AllOutFn, all_out_dispatcher, Backend::kAscend, AllOutKernelAscend)
+
 at::Tensor CumsumKernelAscend(const at::Tensor& self, int64_t dim, ::std::optional<at::ScalarType> dtype) {
   // Issue #326: make the primary tensor's device current, so the
   // workspace, launch stream and executor cache below all agree on it.
@@ -3279,6 +3625,56 @@ at::Tensor CumsumKernelAscend(const at::Tensor& self, int64_t dim, ::std::option
 }
 
 REGISTER_IMPL_TO_DISPATCHER(CumsumFn, cumsum_dispatcher, Backend::kAscend, CumsumKernelAscend)
+
+at::Tensor RepeatInterleaveTensorKernelAscend(const at::Tensor& repeats, std::optional<int64_t> output_size) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(repeats));
+  namespace ascend = at::native::flagos::ascend;
+  TORCH_CHECK(repeats.dim() == 1, "repeat_interleave only accepts a 1D vector as repeats");
+  const auto size = repeats.numel();
+  if (!size) return at::empty({0}, repeats.options());
+  const auto dtype = repeats.scalar_type();
+  TORCH_CHECK(dtype == at::kInt || dtype == at::kLong,
+              "repeat_interleave expects int32 or int64 repeats");
+  if (!ascend::IsAtlasA2A3OrAscend950()) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::repeat_interleave_Tensor>::call(
+        repeats, output_size);
+  }
+
+  int64_t length;
+  if (size == 1) {
+    length = repeats.item<int64_t>();
+    TORCH_CHECK(length >= 0, "repeat_interleave: repeats can not be negative");
+  } else {
+    // ACLNN requires valid counts and a correctly sized output. Check that
+    // prefix sums never decrease, which detects negative counts and overflow.
+    // Read only scalar metadata from the device in one transfer.
+    const auto prefix = at::cumsum(repeats, 0, at::kLong);
+    const auto decreasing = at::lt(prefix.slice(0, 1), prefix.slice(0, 0, size - 1));
+    const auto decreases = at::sum(decreasing, at::IntArrayRef{0}, false, at::kLong);
+    const auto metadata = at::stack({prefix.select(0, 0), prefix.select(0, -1), decreases}).cpu();
+    const auto* values = metadata.const_data_ptr<int64_t>();
+    TORCH_CHECK(values[0] >= 0 && values[2] == 0,
+                "repeat_interleave: repeats can not be negative or overflow int64");
+    length = values[1];
+  }
+  TORCH_CHECK(!output_size || *output_size == length, "allocated size does not match required size");
+  if (!length) return at::empty({0}, repeats.options());
+  if (size == 1) return at::zeros({length}, repeats.options());
+
+  const auto indices = arange_dispatcher.DispatchBackend(
+      Backend::kAscend, at::Scalar(size), dtype, repeats.layout(), repeats.device(), false);
+  auto out = at::empty({length}, repeats.options());
+  ascend::AclTensorWrapper acl_indices(indices), acl_repeats(repeats), acl_out(out);
+  EXEC_ASCEND_CMD_SIG(aclnnRepeatInterleave,
+      (const aclTensor*, const aclTensor*, int64_t, aclTensor*, uint64_t*, aclOpExecutor**),
+      acl_indices.get(), acl_repeats.get(), length, acl_out.acl_tensor);
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(RepeatInterleaveTensorFn, repeat_interleave_tensor_dispatcher, Backend::kAscend, RepeatInterleaveTensorKernelAscend)
 
 at::Tensor CumprodKernelAscend(const at::Tensor& self, int64_t dim, ::std::optional<at::ScalarType> dtype) {
   // Issue #326: make the primary tensor's device current, so the
@@ -3332,6 +3728,31 @@ at::Tensor IsinfKernelAscend(const at::Tensor& self) {
 
 REGISTER_IMPL_TO_DISPATCHER(IsinfFn, isinf_dispatcher, Backend::kAscend, IsinfKernelAscend)
 
+at::Tensor& IsneginfOutKernelAscend(const at::Tensor& self, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  namespace ascend = at::native::flagos::ascend;
+  TORCH_CHECK(!self.is_complex(), "isneginf does not support complex input");
+  TORCH_CHECK(out.scalar_type() == at::kBool && out.device() == self.device(),
+              "isneginf.out expects a bool output on the input device");
+  at::native::resize_output(out, self.sizes());
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  if (!out.numel()) return out;
+  if (!self.is_floating_point()) return out.zero_();
+  if (self.scalar_type() == at::kDouble) {
+    out.copy_(at::eq(self, -std::numeric_limits<double>::infinity()));
+    return out;
+  }
+  ascend::AclTensorWrapper acl_self(self), acl_out(out);
+  EXEC_ASCEND_CMD(aclnnIsNegInf, acl_self.get(), acl_out.acl_tensor);
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(IsneginfOutFn, isneginf_out_dispatcher, Backend::kAscend, IsneginfOutKernelAscend)
+
 at::Tensor LeakyReluKernelAscend(const at::Tensor& self, const at::Scalar& s) {
   // Issue #326: make the primary tensor's device current, so the
   // workspace, launch stream and executor cache below all agree on it.
@@ -3340,18 +3761,18 @@ at::Tensor LeakyReluKernelAscend(const at::Tensor& self, const at::Scalar& s) {
   namespace ascend = at::native::flagos::ascend;
   auto out = ascend::OpPreparation::apply_tensor_without_format(
       self.sizes(), self.options());
-  ascend::AclScalarWrapper acl_s(s, self.scalar_type());
 
   static void* opApiFuncAddr = nullptr;
   static void* getWsFuncAddr = nullptr;
   ascend::SigHasher hsh; hsh.tensor(self);
-  { double sv = s.toDouble(); hsh.val(sv); }
-  ascend::ExecAscendCached(
+  hsh.scalar(s);
+  ascend::ExecAscendCached<true>(
       "aclnnLeakyRelu", "aclnnLeakyReluGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [&](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-          std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
-        return gws(in[0].acl_tensor, acl_s.get(), out_t[0].acl_tensor, pws, pex);
+      [s, input_dtype = self.scalar_type(), acl_s = std::shared_ptr<ascend::AclScalarWrapper>{}](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+          ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) mutable {
+        acl_s = std::make_shared<ascend::AclScalarWrapper>(s, input_dtype);
+        return gws(in[0].acl_tensor, acl_s->get(), out_t[0].acl_tensor, pws, pex);
       });
   return out;
 }
@@ -3366,18 +3787,18 @@ at::Tensor ClampMinKernelAscend(const at::Tensor& self, const at::Scalar& s) {
   namespace ascend = at::native::flagos::ascend;
   auto out = ascend::OpPreparation::apply_tensor_without_format(
       self.sizes(), self.options());
-  ascend::AclScalarWrapper acl_s(s, self.scalar_type());
 
   static void* opApiFuncAddr = nullptr;
   static void* getWsFuncAddr = nullptr;
   ascend::SigHasher hsh; hsh.tensor(self);
-  { double sv = s.toDouble(); hsh.val(sv); }
-  ascend::ExecAscendCached(
+  hsh.scalar(s);
+  ascend::ExecAscendCached<true>(
       "aclnnClampMin", "aclnnClampMinGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [&](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-          std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
-        return gws(in[0].acl_tensor, acl_s.get(), out_t[0].acl_tensor, pws, pex);
+      [s, input_dtype = self.scalar_type(), acl_s = std::shared_ptr<ascend::AclScalarWrapper>{}](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+          ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) mutable {
+        acl_s = std::make_shared<ascend::AclScalarWrapper>(s, input_dtype);
+        return gws(in[0].acl_tensor, acl_s->get(), out_t[0].acl_tensor, pws, pex);
       });
   return out;
 }
@@ -3392,18 +3813,18 @@ at::Tensor ClampMaxKernelAscend(const at::Tensor& self, const at::Scalar& s) {
   namespace ascend = at::native::flagos::ascend;
   auto out = ascend::OpPreparation::apply_tensor_without_format(
       self.sizes(), self.options());
-  ascend::AclScalarWrapper acl_s(s, self.scalar_type());
 
   static void* opApiFuncAddr = nullptr;
   static void* getWsFuncAddr = nullptr;
   ascend::SigHasher hsh; hsh.tensor(self);
-  { double sv = s.toDouble(); hsh.val(sv); }
-  ascend::ExecAscendCached(
+  hsh.scalar(s);
+  ascend::ExecAscendCached<true>(
       "aclnnClampMax", "aclnnClampMaxGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [&](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-          std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
-        return gws(in[0].acl_tensor, acl_s.get(), out_t[0].acl_tensor, pws, pex);
+      [s, input_dtype = self.scalar_type(), acl_s = std::shared_ptr<ascend::AclScalarWrapper>{}](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+          ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) mutable {
+        acl_s = std::make_shared<ascend::AclScalarWrapper>(s, input_dtype);
+        return gws(in[0].acl_tensor, acl_s->get(), out_t[0].acl_tensor, pws, pex);
       });
   return out;
 }
@@ -3418,18 +3839,18 @@ at::Tensor FmodScalarKernelAscend(const at::Tensor& self, const at::Scalar& s) {
   namespace ascend = at::native::flagos::ascend;
   auto out = ascend::OpPreparation::apply_tensor_without_format(
       self.sizes(), self.options());
-  ascend::AclScalarWrapper acl_s(s, self.scalar_type());
 
   static void* opApiFuncAddr = nullptr;
   static void* getWsFuncAddr = nullptr;
   ascend::SigHasher hsh; hsh.tensor(self);
-  { double sv = s.toDouble(); hsh.val(sv); }
-  ascend::ExecAscendCached(
+  hsh.scalar(s);
+  ascend::ExecAscendCached<true>(
       "aclnnFmodScalar", "aclnnFmodScalarGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [&](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-          std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
-        return gws(in[0].acl_tensor, acl_s.get(), out_t[0].acl_tensor, pws, pex);
+      [s, input_dtype = self.scalar_type(), acl_s = std::shared_ptr<ascend::AclScalarWrapper>{}](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+          ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) mutable {
+        acl_s = std::make_shared<ascend::AclScalarWrapper>(s, input_dtype);
+        return gws(in[0].acl_tensor, acl_s->get(), out_t[0].acl_tensor, pws, pex);
       });
   return out;
 }
@@ -3480,18 +3901,18 @@ at::Tensor PowTensorScalarKernelAscend(const at::Tensor& self, const at::Scalar&
   namespace ascend = at::native::flagos::ascend;
   auto out = ascend::OpPreparation::apply_tensor_without_format(
       self.sizes(), self.options());
-  ascend::AclScalarWrapper acl_s(s, self.scalar_type());
 
   static void* opApiFuncAddr = nullptr;
   static void* getWsFuncAddr = nullptr;
   ascend::SigHasher hsh; hsh.tensor(self);
-  { double sv = s.toDouble(); hsh.val(sv); }
-  ascend::ExecAscendCached(
+  hsh.scalar(s);
+  ascend::ExecAscendCached<true>(
       "aclnnPowTensorScalar", "aclnnPowTensorScalarGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [&](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-          std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
-        return gws(in[0].acl_tensor, acl_s.get(), out_t[0].acl_tensor, pws, pex);
+      [s, input_dtype = self.scalar_type(), acl_s = std::shared_ptr<ascend::AclScalarWrapper>{}](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+          ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) mutable {
+        acl_s = std::make_shared<ascend::AclScalarWrapper>(s, input_dtype);
+        return gws(in[0].acl_tensor, acl_s->get(), out_t[0].acl_tensor, pws, pex);
       });
   return out;
 }
@@ -3678,7 +4099,12 @@ at::Tensor FmodTensorKernelAscend(const at::Tensor& self, const at::Tensor& othe
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -3698,8 +4124,8 @@ at::Tensor FmodTensorKernelAscend(const at::Tensor& self, const at::Tensor& othe
   ascend::ExecAscendCached(
       "aclnnFmodTensor", "aclnnFmodTensorGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -3720,7 +4146,12 @@ at::Tensor FloorDivideKernelAscend(const at::Tensor& self, const at::Tensor& oth
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -3740,8 +4171,8 @@ at::Tensor FloorDivideKernelAscend(const at::Tensor& self, const at::Tensor& oth
   ascend::ExecAscendCached(
       "aclnnFloorDivide", "aclnnFloorDivideGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -3762,7 +4193,12 @@ at::Tensor LogicalXorKernelAscend(const at::Tensor& self, const at::Tensor& othe
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -3782,8 +4218,8 @@ at::Tensor LogicalXorKernelAscend(const at::Tensor& self, const at::Tensor& othe
   ascend::ExecAscendCached(
       "aclnnLogicalXor", "aclnnLogicalXorGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -4000,7 +4436,12 @@ at::Tensor PrivPreluKernelKernelAscend(const at::Tensor& self, const at::Tensor&
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == result_dtype ? other : other.to(result_dtype))
       : other.to(self.options().dtype(result_dtype));
-  auto out_shape = at::infer_size(self_c.sizes(), other_c.sizes());
+  auto out_shape = self_c.sizes();
+  at::DimVector broadcast_shape;
+  if (out_shape != other_c.sizes()) {
+    broadcast_shape = at::infer_size_dimvector(out_shape, other_c.sizes());
+    out_shape = broadcast_shape;
+  }
   auto result_options = self.options().dtype(result_dtype);
   // aclnn binary ops broadcast and honor strides internally (verified), so we
   // pass self/other_c straight through instead of expand().contiguous(). This
@@ -4020,8 +4461,8 @@ at::Tensor PrivPreluKernelKernelAscend(const at::Tensor& self, const at::Tensor&
   ascend::ExecAscendCached(
       "aclnnPrelu", "aclnnPreluGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self_b, &other_b}, {&out},
-      [](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-         std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+         ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, in[1].acl_tensor, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -4097,7 +4538,12 @@ REGISTER_IMPL_TO_DISPATCHER(PowScalarFn, pow_scalar_dispatcher, Backend::kAscend
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   namespace ascend = at::native::flagos::ascend;
-  int64_t d = dim < 0 ? dim + self.dim() : dim;
+  const auto d = c10::maybe_wrap_dim(dim, self.dim());
+  const auto index_options = self.options().dtype(at::kLong);
+  if (!self.dim()) {
+    return std::make_tuple(self.clone(), at::zeros({}, index_options));
+  }
+  at::native::zero_numel_check_dims(self, d, "max()");
   auto out_shape = self.sizes().vec();
   if (keepdim) out_shape[d] = 1;
   else out_shape.erase(out_shape.begin() + d);
@@ -4105,13 +4551,14 @@ REGISTER_IMPL_TO_DISPATCHER(PowScalarFn, pow_scalar_dispatcher, Backend::kAscend
   auto values = ascend::OpPreparation::apply_tensor_without_format(
       out_shape, self.options());
   auto indices = ascend::OpPreparation::apply_tensor_without_format(
-      out_shape, self.options().dtype(at::kLong));
+      out_shape, index_options);
 
-  ascend::AclTensorWrapper acl_self(self);
-  ascend::AclTensorWrapper acl_values(values);
-  ascend::AclTensorWrapper acl_indices(indices);
-
-  EXEC_ASCEND_CMD(aclnnMaxDim, acl_self.get(), d, keepdim, acl_values.get(), acl_indices.get());
+  if (values.numel()) {
+    ascend::AclTensorWrapper acl_self(self);
+    ascend::AclTensorWrapper acl_values(values);
+    ascend::AclTensorWrapper acl_indices(indices);
+    EXEC_ASCEND_CMD(aclnnMaxDim, acl_self.get(), d, keepdim, acl_values.get(), acl_indices.get());
+  }
   return std::make_tuple(values, indices);
 }
 
@@ -4123,7 +4570,12 @@ REGISTER_IMPL_TO_DISPATCHER(MaxDimFn, max_dim_dispatcher, Backend::kAscend, MaxD
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   namespace ascend = at::native::flagos::ascend;
-  int64_t d = dim < 0 ? dim + self.dim() : dim;
+  const auto d = c10::maybe_wrap_dim(dim, self.dim());
+  const auto index_options = self.options().dtype(at::kLong);
+  if (!self.dim()) {
+    return std::make_tuple(self.clone(), at::zeros({}, index_options));
+  }
+  at::native::zero_numel_check_dims(self, d, "min()");
   auto out_shape = self.sizes().vec();
   if (keepdim) out_shape[d] = 1;
   else out_shape.erase(out_shape.begin() + d);
@@ -4131,17 +4583,52 @@ REGISTER_IMPL_TO_DISPATCHER(MaxDimFn, max_dim_dispatcher, Backend::kAscend, MaxD
   auto values = ascend::OpPreparation::apply_tensor_without_format(
       out_shape, self.options());
   auto indices = ascend::OpPreparation::apply_tensor_without_format(
-      out_shape, self.options().dtype(at::kLong));
+      out_shape, index_options);
 
-  ascend::AclTensorWrapper acl_self(self);
-  ascend::AclTensorWrapper acl_values(values);
-  ascend::AclTensorWrapper acl_indices(indices);
-
-  EXEC_ASCEND_CMD(aclnnMinDim, acl_self.get(), d, keepdim, acl_values.get(), acl_indices.get());
+  if (values.numel()) {
+    ascend::AclTensorWrapper acl_self(self);
+    ascend::AclTensorWrapper acl_values(values);
+    ascend::AclTensorWrapper acl_indices(indices);
+    EXEC_ASCEND_CMD(aclnnMinDim, acl_self.get(), d, keepdim, acl_values.get(), acl_indices.get());
+  }
   return std::make_tuple(values, indices);
 }
 
 REGISTER_IMPL_TO_DISPATCHER(MinDimFn, min_dim_dispatcher, Backend::kAscend, MinDimKernelAscend)
+
+at::Tensor ArgmaxKernelAscend(const at::Tensor& self, std::optional<int64_t> dim, bool keepdim) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  namespace ascend = at::native::flagos::ascend;
+  if (self.scalar_type() != at::kFloat && self.scalar_type() != at::kHalf) {
+    return argmax_dispatcher.DispatchBackend(Backend::kFlagGems, self, dim, keepdim);
+  }
+  auto options = self.options().dtype(at::kLong);
+  if (!self.dim()) {
+    if (dim) c10::maybe_wrap_dim(*dim, self.dim());
+    return at::zeros({}, options);
+  }
+  if (!dim) TORCH_CHECK(self.numel(), "argmax: an empty tensor requires a dimension");
+  const auto input = dim ? self : self.reshape({-1});
+  const auto axis = c10::maybe_wrap_dim(dim.value_or(0), input.dim());
+  TORCH_CHECK_INDEX(input.size(axis), "argmax: expected a non-empty reduction dimension");
+  auto shape = input.sizes().vec();
+  if (keepdim) shape[axis] = 1;
+  else shape.erase(shape.begin() + axis);
+  auto out = ascend::OpPreparation::apply_tensor_without_format(shape, options);
+  if (out.numel()) {
+    ascend::AclTensorWrapper in(input), result(out);
+    EXEC_ASCEND_CMD_SIG(aclnnArgMax,
+        (const aclTensor*, int64_t, bool, aclTensor*, uint64_t*, aclOpExecutor**),
+        in.get(), axis, keepdim, result.acl_tensor);
+  }
+  if (!dim && keepdim) return out.reshape(c10::SmallVector<int64_t, 8>(self.dim(), 1));
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(ArgmaxFn, argmax_dispatcher, Backend::kAscend, ArgmaxKernelAscend)
 
 at::Tensor CeluKernelAscend(const at::Tensor& self, const at::Scalar& s) {
   // Issue #326: make the primary tensor's device current, so the
@@ -4151,18 +4638,18 @@ at::Tensor CeluKernelAscend(const at::Tensor& self, const at::Scalar& s) {
   namespace ascend = at::native::flagos::ascend;
   auto out = ascend::OpPreparation::apply_tensor_without_format(
       self.sizes(), self.options());
-  ascend::AclScalarWrapper acl_s(s, self.scalar_type());
 
   static void* opApiFuncAddr = nullptr;
   static void* getWsFuncAddr = nullptr;
   ascend::SigHasher hsh; hsh.tensor(self);
-  { double sv = s.toDouble(); hsh.val(sv); }
-  ascend::ExecAscendCached(
+  hsh.scalar(s);
+  ascend::ExecAscendCached<true>(
       "aclnnCelu", "aclnnCeluGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [&](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-          std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
-        return gws(in[0].acl_tensor, acl_s.get(), out_t[0].acl_tensor, pws, pex);
+      [s, input_dtype = self.scalar_type(), acl_s = std::shared_ptr<ascend::AclScalarWrapper>{}](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+          ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) mutable {
+        acl_s = std::make_shared<ascend::AclScalarWrapper>(s, input_dtype);
+        return gws(in[0].acl_tensor, acl_s->get(), out_t[0].acl_tensor, pws, pex);
       });
   return out;
 }
@@ -4177,18 +4664,18 @@ at::Tensor SoftshrinkKernelAscend(const at::Tensor& self, const at::Scalar& s) {
   namespace ascend = at::native::flagos::ascend;
   auto out = ascend::OpPreparation::apply_tensor_without_format(
       self.sizes(), self.options());
-  ascend::AclScalarWrapper acl_s(s, self.scalar_type());
 
   static void* opApiFuncAddr = nullptr;
   static void* getWsFuncAddr = nullptr;
   ascend::SigHasher hsh; hsh.tensor(self);
-  { double sv = s.toDouble(); hsh.val(sv); }
-  ascend::ExecAscendCached(
+  hsh.scalar(s);
+  ascend::ExecAscendCached<true>(
       "aclnnSoftshrink", "aclnnSoftshrinkGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [&](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-          std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
-        return gws(in[0].acl_tensor, acl_s.get(), out_t[0].acl_tensor, pws, pex);
+      [s, input_dtype = self.scalar_type(), acl_s = std::shared_ptr<ascend::AclScalarWrapper>{}](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+          ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) mutable {
+        acl_s = std::make_shared<ascend::AclScalarWrapper>(s, input_dtype);
+        return gws(in[0].acl_tensor, acl_s->get(), out_t[0].acl_tensor, pws, pex);
       });
   return out;
 }
@@ -4203,18 +4690,18 @@ at::Tensor HardshrinkKernelAscend(const at::Tensor& self, const at::Scalar& s) {
   namespace ascend = at::native::flagos::ascend;
   auto out = ascend::OpPreparation::apply_tensor_without_format(
       self.sizes(), self.options());
-  ascend::AclScalarWrapper acl_s(s, self.scalar_type());
 
   static void* opApiFuncAddr = nullptr;
   static void* getWsFuncAddr = nullptr;
   ascend::SigHasher hsh; hsh.tensor(self);
-  { double sv = s.toDouble(); hsh.val(sv); }
-  ascend::ExecAscendCached(
+  hsh.scalar(s);
+  ascend::ExecAscendCached<true>(
       "aclnnHardshrink", "aclnnHardshrinkGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [&](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-          std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
-        return gws(in[0].acl_tensor, acl_s.get(), out_t[0].acl_tensor, pws, pex);
+      [s, input_dtype = self.scalar_type(), acl_s = std::shared_ptr<ascend::AclScalarWrapper>{}](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+          ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) mutable {
+        acl_s = std::make_shared<ascend::AclScalarWrapper>(s, input_dtype);
+        return gws(in[0].acl_tensor, acl_s->get(), out_t[0].acl_tensor, pws, pex);
       });
   return out;
 }
@@ -4377,6 +4864,41 @@ at::Tensor ProdKernelAscend(const at::Tensor& self, ::std::optional<at::ScalarTy
 }
 
 REGISTER_IMPL_TO_DISPATCHER(ProdFn, prod_dispatcher, Backend::kAscend, ProdKernelAscend)
+
+at::Tensor& ProdIntOutKernelAscend(const at::Tensor& self, int64_t dim, bool keepdim,
+                     std::optional<at::ScalarType> dtype, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  namespace ascend = at::native::flagos::ascend;
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  const auto out_dtype = at::native::get_dtype_from_result(out, dtype);
+  TORCH_CHECK(out.scalar_type() == out_dtype, "prod expected out tensor to have dtype ",
+              out_dtype, ", but got ", out.scalar_type());
+  TORCH_CHECK(out.device() == self.device(), "prod expects out on the input device");
+  if (self.dim() > 8) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::prod_int_out>::call(
+        self, dim, keepdim, dtype, out);
+  }
+
+  const auto shape = at::meta::get_reduction_shape(self, {axis}, keepdim);
+  auto input = self.to(out_dtype);
+  if (input.is_alias_of(out)) input = input.clone();
+  at::native::resize_output(out, shape);
+  at::assert_no_internal_overlap(out);
+  if (!out.numel()) return out;
+  if (!input.numel()) return out.fill_(1);
+  if (!input.dim()) return out.copy_(input);
+
+  ascend::AclTensorWrapper acl_in(input), acl_out(out);
+  EXEC_ASCEND_CMD_SIG(aclnnProdDim,
+      (const aclTensor*, int64_t, bool, aclDataType, aclTensor*, uint64_t*, aclOpExecutor**),
+      acl_in.get(), axis, keepdim, ascend::ToAclDataType(out_dtype), acl_out.acl_tensor);
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(ProdIntOutFn, prod_int_out_dispatcher, Backend::kAscend, ProdIntOutKernelAscend)
 
 at::Tensor MmKernelAscend(const at::Tensor& self, const at::Tensor& mat2) {
   // Issue #326: make the primary tensor's device current, so the
@@ -4548,18 +5070,17 @@ at::Tensor CatKernelAscend(const at::ITensorListRef& tensors, int64_t dim) {
 
   namespace ascend = at::native::flagos::ascend;
 
-  auto materialized = tensors.materialize();
-  TORCH_CHECK(!materialized.empty(), "cat: expected a non-empty list of tensors");
+  TORCH_CHECK(!tensors.empty(), "cat: expected a non-empty list of tensors");
 
-  std::vector<at::Tensor> valid_tensors;
-  for (const auto& t : materialized) {
-    if (t.get().numel() > 0) {
-      valid_tensors.push_back(t.get());
+  c10::SmallVector<at::Tensor, 4> valid_tensors;
+  for (const auto& t : tensors) {
+    if (t.numel() > 0) {
+      valid_tensors.push_back(t);
     }
   }
 
   if (valid_tensors.empty()) {
-    return materialized[0].get().clone();
+    return (*tensors.begin()).clone();
   }
   if (valid_tensors.size() == 1) {
     return valid_tensors[0].clone();
@@ -4569,7 +5090,7 @@ at::Tensor CatKernelAscend(const at::ITensorListRef& tensors, int64_t dim) {
   auto ndim = first.dim();
   if (dim < 0) dim += ndim;
 
-  std::vector<int64_t> out_sizes(first.sizes().begin(), first.sizes().end());
+  c10::SmallVector<int64_t, 8> out_sizes(first.sizes().begin(), first.sizes().end());
   for (size_t i = 1; i < valid_tensors.size(); ++i) {
     out_sizes[dim] += valid_tensors[i].size(dim);
   }
@@ -4577,13 +5098,35 @@ at::Tensor CatKernelAscend(const at::ITensorListRef& tensors, int64_t dim) {
   auto out = ascend::OpPreparation::apply_tensor_without_format(
       out_sizes, first.options());
 
-  std::vector<ascend::AclTensorWrapper> wrappers;
+#if defined(FLAGOS_NATIVE_HOSTS)
+  if (valid_tensors.size() == 2) {
+    static void* opApiFuncAddr = nullptr;
+    static void* getWsFuncAddr = nullptr;
+    ascend::SigHasher hash;
+    hash.val(dim);
+    hash.tensor(valid_tensors[0]);
+    hash.tensor(valid_tensors[1]);
+    ascend::ExecAscendCached<true>(
+        "aclnnCat", "aclnnCatGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hash.h,
+        {&valid_tensors[0], &valid_tensors[1]}, {&out},
+        [dim, list = std::array<const aclTensor*, 2>{}](
+            ascend::GwsFunc gws, ascend::AclTensorArgs& in, ascend::AclTensorArgs& out_t,
+            uint64_t* workspace, aclOpExecutor** executor) mutable {
+          list = {in[0].get(), in[1].get()};
+          auto* tensors = aclCreateTensorList(list.data(), list.size());
+          return gws(tensors, dim, out_t[0].get(), workspace, executor);
+        });
+    return out;
+  }
+#endif
+
+  c10::SmallVector<ascend::AclTensorWrapper, 4> wrappers;
   wrappers.reserve(valid_tensors.size());
   for (auto& t : valid_tensors) {
     wrappers.emplace_back(t);
   }
 
-  std::vector<const aclTensor*> acl_tensors;
+  c10::SmallVector<const aclTensor*, 4> acl_tensors;
   acl_tensors.reserve(valid_tensors.size());
   for (auto& w : wrappers) {
     acl_tensors.push_back(w.get());
@@ -5447,6 +5990,188 @@ at::Tensor IndexSelectKernelAscend(const at::Tensor& self, int64_t dim, const at
 }
 
 REGISTER_IMPL_TO_DISPATCHER(IndexSelectFn, index_select_dispatcher, Backend::kAscend, IndexSelectKernelAscend)
+
+at::Tensor& IndexAddOutKernelAscend(const at::Tensor& self, int64_t dim, const at::Tensor& index,
+                    const at::Tensor& source, const at::Scalar& alpha, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  TORCH_CHECK(self.device() == source.device() && self.device() == index.device() &&
+              self.device() == out.device(), "index_add expects tensors on the same device");
+  TORCH_CHECK(self.scalar_type() == source.scalar_type() && self.scalar_type() == out.scalar_type(),
+              "index_add expects matching input, source and output dtypes");
+  TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,
+              "index_add expects int32 or int64 indices");
+  TORCH_CHECK_INDEX(index.dim() <= 1, "index_add expects a scalar or vector index");
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  const auto input = self.dim() ? self : self.unsqueeze(0);
+  const auto values = source.dim() ? source : source.unsqueeze(0);
+  auto sizes = input.sizes().vec();
+  sizes[axis] = index.numel();
+  TORCH_CHECK(values.sizes().equals(sizes), "index_add source shape does not match index and input");
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_overlap(out, index);
+  at::assert_no_overlap(out, source);
+  at::native::resize_output(out, self.sizes());
+  if (!values.numel()) {
+    if (!out.is_same(self)) out.copy_(self);
+    return out;
+  }
+  // Keep the destination separate until duplicate indices have been accumulated.
+  at::DimVector shape(input.dim(), 1);
+  shape[axis] = index.numel();
+  auto indices = index.to(at::kLong).reshape(shape).expand(sizes).contiguous();
+  auto updates = values.contiguous();
+  if (!alpha.equal(1)) updates = updates.mul(alpha).to(self.scalar_type());
+  auto result = at::empty(input.sizes(), input.options());
+  at::scatter_add_out(result, input, axis, indices, updates);
+  out.copy_(result.reshape(self.sizes()));
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(IndexAddOutFn, index_add_out_dispatcher, Backend::kAscend, IndexAddOutKernelAscend)
+
+at::Tensor& IndexCopyOutKernelAscend(const at::Tensor& self, int64_t dim, const at::Tensor& index,
+                        const at::Tensor& source, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  namespace ascend = at::native::flagos::ascend;
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  TORCH_CHECK_INDEX(index.dim() <= 1, "index_copy expects a scalar or vector index");
+  TORCH_CHECK(index.scalar_type() == at::kLong, "index_copy expects an int64 index");
+  TORCH_CHECK(self.device() == index.device() && self.device() == source.device() &&
+                  self.device() == out.device(),
+              "index_copy expects all tensors on the same device");
+  TORCH_CHECK(self.scalar_type() == source.scalar_type() &&
+                  self.scalar_type() == out.scalar_type(),
+              "index_copy expects matching input, source and output dtypes");
+
+  const auto input = self.dim() ? self : self.unsqueeze(0);
+  const auto updates = source.dim() ? source : source.unsqueeze(0);
+  TORCH_CHECK_INDEX(input.dim() == updates.dim(), "index_copy expects matching ranks");
+  auto selected_sizes = input.sizes().vec();
+  selected_sizes[axis] = index.numel();
+  TORCH_CHECK_INDEX(updates.sizes().equals(selected_sizes), "index_copy source has shape ",
+                    updates.sizes(), " but the indexed slices have shape ",
+                    at::IntArrayRef(selected_sizes));
+
+  at::native::resize_output(out, self.sizes());
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_overlap(out, index);
+  at::assert_no_overlap(out, source);
+  auto result = out.is_contiguous() ? out : at::empty(self.sizes(), self.options());
+  if (!result.is_same(self)) result.copy_(self);
+  if (index.numel() && result.numel()) {
+    const auto indices = (index.dim() ? index : index.unsqueeze(0)).contiguous();
+    const auto destination = result.dim() ? result : result.unsqueeze(0);
+    ascend::AclTensorWrapper acl_dst(destination), acl_index(indices), acl_updates(updates);
+    EXEC_ASCEND_CMD(aclnnInplaceIndexCopy, acl_dst.acl_tensor, axis, acl_index.get(), acl_updates.get());
+  }
+  if (!result.is_same(out)) out.copy_(result);
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(IndexCopyOutFn, index_copy_out_dispatcher, Backend::kAscend, IndexCopyOutKernelAscend)
+
+at::Tensor& ScatterAddOutKernelAscend(const at::Tensor& self, int64_t dim, const at::Tensor& index,
+                        const at::Tensor& src, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  namespace ascend = at::native::flagos::ascend;
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  TORCH_CHECK(self.device() == index.device() && self.device() == src.device() &&
+                  self.device() == out.device(),
+              "scatter_add expects all tensors on the same device");
+  TORCH_CHECK(self.scalar_type() == out.scalar_type(), "scatter_add output dtype must match self");
+  at::native::scatter_gather_dtype_check("scatter_add", self, index, src);
+  at::native::scatter_shape_check(self, axis, index, src);
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_overlap(out, index);
+  at::assert_no_overlap(out, src);
+  at::native::resize_output(out, self.sizes());
+  if (!index.numel()) {
+    if (!out.is_same(self)) out.copy_(self);
+    return out;
+  }
+
+  const auto input = self.dim() ? self : self.unsqueeze(0);
+  const auto indices = (index.dim() ? index : index.unsqueeze(0)).contiguous();
+  const auto values = src.dim() ? src : src.unsqueeze(0);
+  const auto updates = values.as_strided(indices.sizes(), values.strides());
+  auto result = out.is_contiguous() && !out.is_alias_of(self)
+      ? out : at::empty(self.sizes(), self.options());
+  const auto destination = result.dim() ? result : result.unsqueeze(0);
+  ascend::AclTensorWrapper acl_self(input), acl_index(indices), acl_updates(updates),
+      acl_dst(destination);
+  constexpr int64_t add = 1;
+  EXEC_ASCEND_CMD(aclnnScatter, acl_self.get(), axis, acl_index.get(), acl_updates.get(),
+                  add, acl_dst.acl_tensor);
+  if (!result.is_same(out)) out.copy_(result);
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(ScatterAddOutFn, scatter_add_out_dispatcher, Backend::kAscend, ScatterAddOutKernelAscend)
+
+at::Tensor NonzeroKernelAscend(const at::Tensor& self) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  namespace ascend = at::native::flagos::ascend;
+  const auto dims = self.dim();
+  const auto options = self.options().dtype(at::kLong);
+  if (!dims) return at::empty({at::is_nonzero(self) ? 1 : 0, 0}, options);
+  if (!self.numel()) return at::empty({0, dims}, options);
+
+  // ACLNN Nonzero supports at most eight dimensions. Use linear indices for
+  // higher ranks, then recover the coordinates in logical row-major order.
+  constexpr int64_t max_acl_rank = 8;
+  const bool flatten = dims > max_acl_rank;
+  auto input = flatten ? self.reshape({-1}) : self;
+  if (input.is_complex()) {
+    const auto components = at::view_as_real(input.is_conj() ? input.conj() : input);
+    input = at::logical_or(at::ne(components.select(-1, 0), 0),
+                           at::ne(components.select(-1, 1), 0));
+  } else if (input.scalar_type() == at::kBFloat16) {
+    input = input.to(at::kFloat);
+  }
+  const auto acl_dims = input.dim();
+  auto out = at::empty({self.numel(), acl_dims}, options);
+  ascend::AclTensorWrapper acl_self(input), acl_out(out);
+  EXEC_ASCEND_CMD(aclnnNonzero, acl_self.get(), acl_out.acl_tensor);
+  auto status = aclrtSynchronizeStream(ascend::GetCurrentAclStream());
+  TORCH_CHECK(status == ACL_SUCCESS, "nonzero: stream synchronization failed (", status, ")");
+  int64_t* shape = nullptr;
+  uint64_t rank = 0;
+  status = aclGetViewShape(acl_out.get(), &shape, &rank);
+  const std::unique_ptr<int64_t[]> sizes(shape);
+  TORCH_CHECK(status == ACL_SUCCESS && sizes && rank == 2 && sizes[1] == acl_dims &&
+                  sizes[0] >= 0 && sizes[0] <= self.numel(),
+              "nonzero: invalid ACLNN output shape (status ", status, ")");
+  out = out.narrow(0, 0, sizes[0]);
+  if (!flatten) return out;
+  if (!out.size(0)) return at::empty({0, dims}, options);
+
+  auto indices = out.squeeze(1);
+  std::vector<at::Tensor> coordinates(dims);
+  for (int64_t dim = dims - 1; dim > 0; --dim) {
+    const auto size = self.size(dim);
+    coordinates[dim] = indices.remainder(size);
+    indices.floor_divide_(size);
+  }
+  coordinates[0] = indices;
+  return at::stack(coordinates, 1);
+}
+
+REGISTER_IMPL_TO_DISPATCHER(NonzeroFn, nonzero_dispatcher, Backend::kAscend, NonzeroKernelAscend)
 
 at::Tensor& ZeroInplaceKernelAscend(at::Tensor& self) {
   // Issue #326: make the primary tensor's device current, so the
@@ -6792,6 +7517,50 @@ at::Tensor& MaskedFillInplaceTensorKernelAscend(at::Tensor& self, const at::Tens
 
 REGISTER_IMPL_TO_DISPATCHER(MaskedFillInplaceTensorFn, masked_fill_inplace_tensor_dispatcher, Backend::kAscend, MaskedFillInplaceTensorKernelAscend)
 
+at::Tensor& MaskedScatterInplaceKernelAscend(at::Tensor& self, const at::Tensor& mask, const at::Tensor& source) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  namespace ascend = at::native::flagos::ascend;
+  TORCH_CHECK(self.device() == mask.device() && self.device() == source.device(),
+              "masked_scatter_ expects all tensors on the same device");
+  TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ only supports boolean masks");
+  TORCH_CHECK(self.scalar_type() == source.scalar_type(),
+              "masked_scatter_ expects self and source to have the same dtype");
+  at::assert_no_internal_overlap(self);
+  const auto expanded_mask = at::expand_inplace(self, mask, "masked_scatter_");
+  if (!self.numel()) return self;
+
+  // CANN's in-place kernel is available on Atlas A2/A3 and Ascend 950.
+  // Preserve the existing fallback for complex and overlapping operands.
+  if (!ascend::IsAtlasA2A3OrAscend950() || self.is_complex() ||
+      (self.is_alias_of(mask) && at::get_overlap_status(self, mask) != at::MemOverlapStatus::No) ||
+      (self.is_alias_of(source) && at::get_overlap_status(self, source) != at::MemOverlapStatus::No)) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::masked_scatter_>::call(
+        self, mask, source);
+  }
+  auto contiguous_mask = (mask.dim() ? mask : mask.unsqueeze(0)).contiguous();
+  if (source.numel() < self.numel()) {
+    const auto broadcast_factor = expanded_mask->numel() / contiguous_mask.numel();
+    const auto count = at::sum(
+        contiguous_mask.view({-1}), at::IntArrayRef{0}, false, at::kLong)
+        .item<int64_t>() * broadcast_factor;
+    TORCH_CHECK(count <= source.numel(), "Number of elements of source < number of ones in mask");
+    if (!count) return self;
+  }
+
+  auto destination = self.dim() ? self : self.unsqueeze(0);
+  auto values = source.contiguous().view({-1});
+  ascend::AclTensorWrapper acl_self(destination), acl_mask(contiguous_mask), acl_src(values);
+  EXEC_ASCEND_CMD_SIG(aclnnInplaceMaskedScatter,
+      (aclTensor*, const aclTensor*, const aclTensor*, uint64_t*, aclOpExecutor**),
+      acl_self.acl_tensor, acl_mask.get(), acl_src.get());
+  return self;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(MaskedScatterInplaceFn, masked_scatter_inplace_dispatcher, Backend::kAscend, MaskedScatterInplaceKernelAscend)
+
 at::Tensor& ClampInplaceKernelAscend(at::Tensor& self, const ::std::optional<at::Scalar>& min, const ::std::optional<at::Scalar>& max) {
   // Issue #326: make the primary tensor's device current, so the
   // workspace, launch stream and executor cache below all agree on it.
@@ -7046,6 +7815,7 @@ void ForeachMulInplaceScalarKernelAscend(at::TensorList self, const at::Scalar& 
   for (size_t off = 0; off < self.size(); off += 32) {
     size_t n = std::min<size_t>(32, self.size() - off);
     ForeachMulInplaceScalarKernelAscendChunk(self.slice(off, n), scalar);
+    BumpForeachVersions(self.slice(off, n));
   }
 }
 
@@ -7089,6 +7859,7 @@ void ForeachAddInplaceScalarKernelAscend(at::TensorList self, const at::Scalar& 
   for (size_t off = 0; off < self.size(); off += 32) {
     size_t n = std::min<size_t>(32, self.size() - off);
     ForeachAddInplaceScalarKernelAscendChunk(self.slice(off, n), scalar);
+    BumpForeachVersions(self.slice(off, n));
   }
 }
 
@@ -7157,6 +7928,7 @@ void ForeachLerpInplaceScalarKernelAscend(at::TensorList self, at::TensorList te
   for (size_t off = 0; off < self.size(); off += 32) {
     size_t n = std::min<size_t>(32, self.size() - off);
     ForeachLerpInplaceScalarKernelAscendChunk(self.slice(off, n), tensors1.slice(off, n), weight);
+    BumpForeachVersions(self.slice(off, n));
   }
 }
 
@@ -7212,6 +7984,7 @@ void ForeachAddcmulInplaceScalarKernelAscend(at::TensorList self, at::TensorList
   for (size_t off = 0; off < self.size(); off += 32) {
     size_t n = std::min<size_t>(32, self.size() - off);
     ForeachAddcmulInplaceScalarKernelAscendChunk(self.slice(off, n), tensor1.slice(off, n), tensor2.slice(off, n), value);
+    BumpForeachVersions(self.slice(off, n));
   }
 }
 
@@ -7310,6 +8083,7 @@ void ForeachDivInplaceScalarlistKernelAscend(at::TensorList self, at::ArrayRef<a
   for (size_t off = 0; off < self.size(); off += 32) {
     size_t n = std::min<size_t>(32, self.size() - off);
     ForeachDivInplaceScalarlistKernelAscendChunk(self.slice(off, n), scalars.slice(off, n));
+    BumpForeachVersions(self.slice(off, n));
   }
 }
 
@@ -7337,6 +8111,42 @@ static void ForeachAddcdivInplaceScalarlistKernelAscendChunk(at::TensorList self
   aclTensorList* self_list = aclCreateTensorList(self_ptrs.data(), self_ptrs.size());
   aclTensorList* t1_list = aclCreateTensorList(t1_ptrs.data(), t1_ptrs.size());
   aclTensorList* t2_list = aclCreateTensorList(t2_ptrs.data(), t2_ptrs.size());
+
+#if defined(FLAGOS_NATIVE_HOSTS)
+  if (self.front().scalar_type() == at::kBFloat16 && scalars.front().isFloatingPoint()) {
+    // Match the BF16 rounding of the scalar-list input while using the
+    // FP32 scalar descriptor supported by CANN for BF16 tensors.
+    const auto value = scalars.front().toDouble();
+    if (std::isfinite(value) && value != 0.0 &&
+        std::all_of(scalars.begin(), scalars.end(), [value](const at::Scalar& scalar) {
+          return scalar.isFloatingPoint() && scalar.toDouble() == value;
+        })) {
+      bool dense = true;
+      for (size_t i = 0; i < self.size() && dense; ++i) {
+        for (const auto* tensor : {&self[i], &tensor1[i], &tensor2[i]}) {
+          dense &= tensor->device() == self.front().device() &&
+              tensor->scalar_type() == at::kBFloat16 && tensor->is_contiguous() &&
+              tensor->numel() > 0 && tensor->dim() <= 8 &&
+              tensor->sizes() == self[i].sizes();
+        }
+      }
+      static const bool scalar_v2_available = [] {
+        void* launch = nullptr;
+        void* workspace = nullptr;
+        ascend::GetApiFunc("aclnnForeachAddcdivScalarV2",
+            "aclnnForeachAddcdivScalarV2GetWorkspaceSize", launch, workspace);
+        return launch && workspace;
+      }();
+      if (dense && scalar_v2_available) {
+        const auto rounded = scalars.front().to<at::BFloat16>();
+        ascend::AclScalarWrapper scalar(static_cast<float>(rounded), at::kFloat);
+        EXEC_ASCEND_CMD(aclnnForeachAddcdivScalarV2,
+            self_list, t1_list, t2_list, scalar.get(), self_list);
+        return;
+      }
+    }
+  }
+#endif
 
   // aclnnForeachAddcdivScalarList's "scalars" param is a plain device aclTensor
   // (1-D, one element per list entry), NOT an aclScalarList -- unlike div's
@@ -7381,6 +8191,7 @@ void ForeachAddcdivInplaceScalarlistKernelAscend(at::TensorList self, at::Tensor
     size_t n = std::min<size_t>(32, self.size() - off);
     ForeachAddcdivInplaceScalarlistKernelAscendChunk(self.slice(off, n), tensor1.slice(off, n), tensor2.slice(off, n),
         scalars.slice(off, n));
+    BumpForeachVersions(self.slice(off, n));
   }
 }
 
@@ -7477,6 +8288,7 @@ void ForeachClampMinInplaceScalarKernelAscend(at::TensorList self, const at::Sca
   for (size_t off = 0; off < self.size(); off += 32) {
     size_t n = std::min<size_t>(32, self.size() - off);
     ForeachClampMinInplaceScalarKernelAscendChunk(self.slice(off, n), scalar);
+    BumpForeachVersions(self.slice(off, n));
   }
 }
 
@@ -7518,6 +8330,7 @@ void ForeachClampMaxInplaceScalarKernelAscend(at::TensorList self, const at::Sca
   for (size_t off = 0; off < self.size(); off += 32) {
     size_t n = std::min<size_t>(32, self.size() - off);
     ForeachClampMaxInplaceScalarKernelAscendChunk(self.slice(off, n), scalar);
+    BumpForeachVersions(self.slice(off, n));
   }
 }
 
@@ -7616,6 +8429,7 @@ void ForeachMulInplaceTensorKernelAscend(at::TensorList self, const at::Tensor& 
   for (size_t off = 0; off < self.size(); off += 32) {
     size_t n = std::min<size_t>(32, self.size() - off);
     ForeachMulInplaceTensorKernelAscendChunk(self.slice(off, n), other);
+    BumpForeachVersions(self.slice(off, n));
   }
 }
 
@@ -7977,6 +8791,34 @@ at::Tensor WhereSelfKernelAscend(const at::Tensor& condition, const at::Tensor& 
 
 REGISTER_IMPL_TO_DISPATCHER(WhereSelfFn, where_self_dispatcher, Backend::kAscend, WhereSelfKernelAscend)
 
+at::Tensor& WhereSelfOutKernelAscend(const at::Tensor& condition, const at::Tensor& self,
+                        const at::Tensor& other, at::Tensor& out) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  const auto dtype = at::result_type(self, other);
+  TORCH_CHECK(out.scalar_type() == dtype, "where.out output must have the promoted dtype");
+  TORCH_CHECK(condition.scalar_type() == at::kBool || condition.scalar_type() == at::kByte,
+              "where expects a bool condition");
+  const auto on_output_device = [&](const at::Tensor& tensor, at::ScalarType type) {
+    TORCH_CHECK(tensor.device() == out.device() || (tensor.device().is_cpu() && !tensor.dim()),
+                "where.out inputs and output must be on the same device");
+    return tensor.to(out.device(), type);
+  };
+  at::assert_no_partial_overlap(out, condition);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  const auto result = at::where(on_output_device(condition, at::kBool),
+                                on_output_device(self, dtype), on_output_device(other, dtype));
+  at::native::resize_output(out, result.sizes());
+  at::assert_no_internal_overlap(out);
+  out.copy_(result);
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(WhereSelfOutFn, where_self_out_dispatcher, Backend::kAscend, WhereSelfOutKernelAscend)
+
 at::Tensor PrivSoftmaxKernelAscend(const at::Tensor& self, int64_t dim, bool half_to_float) {
   // Issue #326: make the primary tensor's device current, so the
   // workspace, launch stream and executor cache below all agree on it.
@@ -7994,8 +8836,8 @@ at::Tensor PrivSoftmaxKernelAscend(const at::Tensor& self, int64_t dim, bool hal
   ascend::ExecAscendCached(
       "aclnnSoftmax", "aclnnSoftmaxGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [&](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-          std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
+      [&](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+          ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
         return gws(in[0].acl_tensor, dim, out_t[0].acl_tensor, pws, pex);
       });
   return out;
@@ -8071,26 +8913,19 @@ at::Tensor SumDimIntlistKernelAscend(const at::Tensor& self, at::OptionalIntArra
       ? dtype.value()
       : (c10::isIntegralType(self.scalar_type(), /*includeBool=*/true)
              ? at::kLong : self.scalar_type());
-  int64_t ndim = self.dim();
-  std::vector<int64_t> norm_dims;
-  if (dim.has_value() && !dim.value().empty()) {
+  const int64_t ndim = self.dim();
+  const auto dim_mask = at::native::make_dim_mask(dim, ndim);
+  c10::SmallVector<int64_t, 8> norm_dims;
+  if (ndim != 0 && dim.has_value() && !dim.value().empty()) {
     for (int64_t d : dim.value()) norm_dims.push_back(d < 0 ? d + ndim : d);
   } else {
     for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
   }
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  for (int64_t d : sorted_dims) {
-    if (keepdim) out_shape[d] = 1;
-    else out_shape.erase(out_shape.begin() + d);
-  }
+  const auto out_shape = at::native::shape_from_dim_mask(self, dim_mask, keepdim);
   auto out = ascend::OpPreparation::apply_tensor_without_format(
       out_shape, self.options().dtype(out_dtype));
-  ascend::AclTensorWrapper acl_self(self);
-  ascend::AclTensorWrapper acl_out(out);
-  ascend::AclIntArrayWrapper acl_dim(norm_dims);
   aclDataType acl_dtype = ascend::ToAclDataType(out_dtype);
+  std::optional<ascend::AclIntArrayWrapper> acl_dim;
 
   static void* opApiFuncAddr = nullptr;
   static void* getWsFuncAddr = nullptr;
@@ -8101,9 +8936,10 @@ at::Tensor SumDimIntlistKernelAscend(const at::Tensor& self, at::OptionalIntArra
   ascend::ExecAscendCached(
       "aclnnReduceSum", "aclnnReduceSumGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [&](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-          std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
-        return gws(in[0].acl_tensor, acl_dim.get(), keepdim, acl_dtype, out_t[0].acl_tensor, pws, pex);
+      [&](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+          ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) {
+        acl_dim.emplace(norm_dims);
+        return gws(in[0].acl_tensor, acl_dim->get(), keepdim, acl_dtype, out_t[0].acl_tensor, pws, pex);
       });
   return out;
 }
@@ -8188,26 +9024,18 @@ at::Tensor MeanDimKernelAscend(const at::Tensor& self, at::OptionalIntArrayRef d
       ::at::native::flagos::ascend::DeviceOf(self));
   namespace ascend = at::native::flagos::ascend;
   auto out_dtype = dtype.has_value() ? dtype.value() : self.scalar_type();
-  int64_t ndim = self.dim();
-  std::vector<int64_t> norm_dims;
-  if (dim.has_value() && !dim.value().empty()) {
+  const int64_t ndim = self.dim();
+  const auto dim_mask = at::native::make_dim_mask(dim, ndim);
+  c10::SmallVector<int64_t, 8> norm_dims;
+  if (ndim != 0 && dim.has_value() && !dim.value().empty()) {
     for (int64_t d : dim.value()) norm_dims.push_back(d < 0 ? d + ndim : d);
   } else {
     for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
   }
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  for (int64_t d : sorted_dims) {
-    if (keepdim) out_shape[d] = 1;
-    else out_shape.erase(out_shape.begin() + d);
-  }
+  const auto out_shape = at::native::shape_from_dim_mask(self, dim_mask, keepdim);
   auto out = ascend::OpPreparation::apply_tensor_without_format(
       out_shape, self.options().dtype(out_dtype));
-  ascend::AclTensorWrapper acl_self(self);
-  ascend::AclTensorWrapper acl_out(out);
-  ascend::AclIntArrayWrapper acl_dim(norm_dims);
-  auto acl_dtype = static_cast<int32_t>(ascend::ToAclDataType(out_dtype));
+  const auto acl_dtype = ascend::ToAclDataType(out_dtype);
 
   static void* opApiFuncAddr = nullptr;
   static void* getWsFuncAddr = nullptr;
@@ -8215,12 +9043,18 @@ at::Tensor MeanDimKernelAscend(const at::Tensor& self, at::OptionalIntArrayRef d
   for (int64_t d : norm_dims) hsh.val(d);
   hsh.val(keepdim);
   hsh.val(acl_dtype);
-  ascend::ExecAscendCached(
-      "aclnnMeanV2", "aclnnMeanV2GetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
+  ascend::ExecAscendCached<true>(
+      "aclnnMean", "aclnnMeanGetWorkspaceSize", opApiFuncAddr, getWsFuncAddr, hsh.h,
       {&self}, {&out},
-      [&](ascend::GwsFunc gws, std::vector<ascend::AclTensorWrapper>& in,
-          std::vector<ascend::AclTensorWrapper>& out_t, uint64_t* pws, aclOpExecutor** pex) {
-        return gws(in[0].acl_tensor, acl_dim.get(), keepdim, acl_dtype, out_t[0].acl_tensor, pws, pex);
+      [dims = std::move(norm_dims), keepdim, acl_dtype,
+       acl_dim = std::shared_ptr<ascend::AclIntArrayWrapper>{}](ascend::GwsFunc gws, ascend::AclTensorArgs& in,
+          ascend::AclTensorArgs& out_t, uint64_t* pws, aclOpExecutor** pex) mutable {
+        acl_dim = std::make_shared<ascend::AclIntArrayWrapper>(dims);
+        using GetWorkspaceSize = int (*)(const aclTensor*, const aclIntArray*, bool,
+                                         aclDataType, aclTensor*, uint64_t*, aclOpExecutor**);
+        auto prepare = reinterpret_cast<GetWorkspaceSize>(gws);
+        return prepare(in[0].get(), acl_dim->get(), keepdim, acl_dtype,
+                       out_t[0].acl_tensor, pws, pex);
       });
   return out;
 }
@@ -8545,5 +9379,40 @@ void PrivAmpForeachNonFiniteCheckAndUnscaleOutKernelAscend(at::TensorList self, 
 }
 
 REGISTER_IMPL_TO_DISPATCHER(PrivAmpForeachNonFiniteCheckAndUnscaleOutFn, priv_amp_foreach_non_finite_check_and_unscale_out_dispatcher, Backend::kAscend, PrivAmpForeachNonFiniteCheckAndUnscaleOutKernelAscend)
+
+at::Tensor& PrivAmpUpdateScaleInplaceKernelAscend(at::Tensor& self, at::Tensor& growth_tracker,
+    const at::Tensor& found_inf, double growth_factor, double backoff_factor,
+    int64_t growth_interval) {
+  // Issue #326: make the primary tensor's device current, so the
+  // workspace, launch stream and executor cache below all agree on it.
+  ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
+      ::at::native::flagos::ascend::DeviceOf(self));
+  if (GetBackendForOp("_amp_update_scale_") == Backend::kNone) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::_amp_update_scale_>::call(
+        self, growth_tracker, found_inf, growth_factor, backoff_factor, growth_interval);
+  }
+  TORCH_CHECK(self.device() == growth_tracker.device() && self.device() == found_inf.device(),
+              "_amp_update_scale_: tensors must be on the same device");
+  TORCH_CHECK(self.numel() == 1 && growth_tracker.numel() == 1 && found_inf.numel() == 1,
+              "_amp_update_scale_: tensors must each have one element");
+  TORCH_CHECK(self.scalar_type() == at::kFloat && found_inf.scalar_type() == at::kFloat &&
+                  growth_tracker.scalar_type() == at::kInt,
+              "_amp_update_scale_: scale and found_inf must be float and growth_tracker int");
+
+  auto scale = self.reshape({});
+  auto tracker = growth_tracker.reshape({});
+  const auto overflow = found_inf.reshape({}).ne(0);
+  const auto count = tracker + 1;
+  const auto grow = count.eq(growth_interval);
+  // Match ATen's double factor multiplication and float overflow check.
+  const auto wide_scale = scale.to(at::kDouble);
+  const auto candidate = (wide_scale * growth_factor).to(at::kFloat);
+  const auto backed_off = (wide_scale * backoff_factor).to(at::kFloat);
+  const auto updated = at::where(grow & candidate.isfinite(), candidate, scale);
+  const auto updated_tracker = at::where(overflow | grow, at::zeros_like(count), count);
+  scale.copy_(at::where(overflow, backed_off, updated));
+  tracker.copy_(updated_tracker);
+  return self;
+}
 
 } // namespace at::native::flagos
