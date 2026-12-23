@@ -850,7 +850,11 @@ def _write_compatibility_manifest(wheel_version: str, build_config: dict) -> Non
 
 def _check_cpu_torch_tree(package):
     """Reject stale bundles before setuptools can include them in a wheel."""
-    for path in Path(package).rglob("*.so*"):
+    package = Path(package)
+    profiler = package / "lib" / "libtorch_fl_profiler.so"
+    for path in package.rglob("*.so*"):
+        if path == profiler and not path.is_symlink():
+            continue
         if path.name.startswith(("libtorch", "libc10")) and not path.name.startswith(
             ("libtorch_fl.", "libtorch_bindings.")
         ):
