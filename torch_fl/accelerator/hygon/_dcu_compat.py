@@ -468,13 +468,13 @@ def patch_torch_cuda_for_dcu() -> bool:
         return False
 
     def _device_index(device=None):
-        if device is None:
-            return _current_device()
+        # An unindexed device follows the live guard, even when the same
+        # descriptor is reused across devices during Native Host warmup.
         if isinstance(device, torch.device):
-            return 0 if device.index is None else device.index
-        if isinstance(device, str):
-            return int(device.rsplit(":", 1)[1]) if ":" in device else 0
-        return int(device)
+            device = device.index
+        elif isinstance(device, str):
+            device = device.rpartition(":")[2] if ":" in device else None
+        return _current_device() if device is None else int(device)
 
     def _current_device():
         try:
@@ -564,7 +564,9 @@ def patch_torch_cuda_for_dcu() -> bool:
     torch.cuda.default_stream = lambda device=None: _stream_view(device, default_stream)
     # Both Triton entry points resolve the same current queue.
     try:
-        torch._C._cuda_getCurrentRawStream = lambda idx=0: current_stream(idx)
+        torch._C._cuda_getCurrentRawStream = lambda idx=None: current_stream(
+            _current_device() if idx is None else idx
+        )
     except Exception:
         pass
 
