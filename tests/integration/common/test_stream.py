@@ -122,7 +122,9 @@ def _assert_compiled_stream_chain():
         backend="flagos",
         fullgraph=True,
         options={
-            "triton.autotune_pointwise": False,
+            # HCU must benchmark candidates without allocating CUDA storage.
+            "triton.autotune_pointwise": torch_fl._platform.build_info().vendor
+            == "hygon",
             "max_autotune": False,
             "max_autotune_pointwise": False,
             "fx_graph_cache": False,
