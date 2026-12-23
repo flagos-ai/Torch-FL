@@ -314,6 +314,56 @@ bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
 }
 
 #if defined(FLAGOS_HAS_MCBLAS)
+at::Tensor TryMetaXTf32(const at::Tensor& lhs, const at::Tensor& rhs, int rank,
+                       const at::Tensor* bias, const at::Scalar& beta,
+                       const at::Scalar& alpha) {
+  // The published FlagGems kernels opt out of TF32. Select the SDK compute
+  // type per call so other products sharing this stream retain their policy.
+  if (lhs.scalar_type() != at::kFloat || rhs.scalar_type() != at::kFloat ||
+      !at::globalContext().allowTF32CuBLAS()) return {};
+  TORCH_CHECK(lhs.dim() == rank && rhs.dim() == rank && lhs.device() == rhs.device() &&
+              lhs.size(-1) == rhs.size(-2) && (rank == 2 || lhs.size(0) == rhs.size(0)),
+              "incompatible matrix product inputs");
+  c10::DeviceGuard guard(lhs.device());
+  const int m = sdk_blas::Dimension(lhs.size(-2));
+  const int n = sdk_blas::Dimension(rhs.size(-1));
+  const int k = sdk_blas::Dimension(lhs.size(-1));
+  auto shape = lhs.sizes().vec();
+  shape.back() = n;
+  auto result = at::empty(shape, lhs.options());
+  const float scale = alpha.toFloat(), weight = beta.toFloat();
+  if (bias) {
+    TORCH_CHECK(bias->device() == lhs.device() && bias->scalar_type() == at::kFloat,
+                "addmm: self must match matrix device and dtype");
+    auto expanded = bias->expand(shape);
+    if (weight != 0 && result.numel()) result.copy_(expanded);
+  }
+  if (!result.numel()) return result;
+  if (!k) {
+    if (weight == 0) return result.zero_();
+    return result.mul_(weight);
+  }
+  const auto [a, b] = sdk_blas::ColumnMajorOperands(lhs, rhs, m, n, k);
+  const auto ta = a.transpose ? MCBLAS_OP_T : MCBLAS_OP_N;
+  const auto tb = b.transpose ? MCBLAS_OP_T : MCBLAS_OP_N;
+  auto handle = metax_precision::StreamState(lhs).handle;
+  if (rank == 2) {
+    metax_precision::Check(mcblasGemmEx(handle, ta, tb, n, m, k,
+        &scale, a.tensor.data_ptr(), MACA_R_32F, a.leading,
+        b.tensor.data_ptr(), MACA_R_32F, b.leading, &weight,
+        result.data_ptr(), MACA_R_32F, n, MCBLAS_COMPUTE_32F_FAST_TF32,
+        MCBLAS_GEMM_DEFAULT_TENSOR_OP), "mcblasGemmEx");
+  } else {
+    metax_precision::Check(mcblasGemmStridedBatchedEx(handle, ta, tb, n, m, k,
+        &scale, a.tensor.data_ptr(), MACA_R_32F, a.leading, a.tensor.stride(0),
+        b.tensor.data_ptr(), MACA_R_32F, b.leading, b.tensor.stride(0), &weight,
+        result.data_ptr(), MACA_R_32F, n, result.stride(0),
+        sdk_blas::Dimension(lhs.size(0)), MCBLAS_COMPUTE_32F_FAST_TF32,
+        MCBLAS_GEMM_DEFAULT_TENSOR_OP), "mcblasGemmStridedBatchedEx");
+  }
+  return result;
+}
+
 at::Tensor MetaXDoubleBmm(const at::Tensor& lhs, const at::Tensor& rhs,
                           at::Tensor* out) {
   TORCH_CHECK(lhs.dim() == 3 && rhs.dim() == 3 && lhs.size(0) == rhs.size(0) &&

@@ -8,6 +8,27 @@ import torch_fl  # noqa: F401
 
 
 @pytest.mark.anyplatform
+def test_fp32_matrix_products_with_shared_operands():
+    gen = torch.Generator().manual_seed(0)
+    a = torch.randn(64, 128, generator=gen)
+    b = torch.randn(32, 128, generator=gen).t()
+    bias = torch.randn(32, generator=gen)
+    x, y, z = (t.to("flagos:0") for t in (a, b, bias))
+    ref = a.double() @ b.double()
+    for actual, expected in (
+        (torch.mm(x, y), ref),
+        (torch.matmul(x, y), ref),
+        (torch.bmm(x.unsqueeze(0), y.unsqueeze(0)), ref.unsqueeze(0)),
+        (torch.addmm(z, x, y, beta=-0.5, alpha=2), 2 * ref - 0.5 * bias.double()),
+    ):
+        assert actual.device == x.device
+        assert actual.dtype == torch.float32
+        assert actual.shape == expected.shape
+        error = (actual.cpu().double() - expected).norm() / expected.norm()
+        assert error < 1e-3
+
+
+@pytest.mark.anyplatform
 def test_bmm_writes_caller_output():
     host = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4) / 16
     device = host.to("flagos:0")

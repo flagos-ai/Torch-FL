@@ -740,6 +740,10 @@ at::Tensor & AddcmulInplaceKernelPython(at::Tensor & self, const at::Tensor & te
 
 static TypedSourceSlot AddmmFnSource("aten::addmm", "flag_gems.addmm", "b3c7331b92ae21c60eb406f10f1905182dbab0e9790ae3e32f48783ddeec21c8", "{\"abi\": \"b3c7331b92ae21c60eb406f10f1905182dbab0e9790ae3e32f48783ddeec21c8\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"beta\", \"type\": \"at::Scalar\"}, {\"keyword\": \"alpha\", \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.addmm\", \"op\": \"aten::addmm\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AddmmKernelPython(const at::Tensor & self, const at::Tensor & mat1, const at::Tensor & mat2, const at::Scalar & beta, const at::Scalar & alpha) {
+#if defined(FLAGOS_HAS_MCBLAS) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (auto product = at::native::flagos::TryMetaXTf32(mat1, mat2, 2, &self, beta, alpha); product.defined())
+    return product;
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (!beta.isComplex() && !alpha.isComplex()) {
     auto product = ::flagos::nvidia::TryMatrixProduct(mat1, mat2, nullptr,
@@ -1302,6 +1306,10 @@ at::Tensor BlackmanWindowPeriodicKernelPython(int64_t window_length, bool period
 
 static TypedSourceSlot BmmFnSource("aten::bmm", "flag_gems.bmm", "e98d9aff9b884e037186f0fef320f25f6968209d004bfebc0be655a0e3c6e268", "{\"abi\": \"e98d9aff9b884e037186f0fef320f25f6968209d004bfebc0be655a0e3c6e268\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.bmm\", \"op\": \"aten::bmm\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor BmmKernelPython(const at::Tensor & self, const at::Tensor & mat2) {
+#if defined(FLAGOS_HAS_MCBLAS) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (auto product = at::native::flagos::TryMetaXTf32(self, mat2, 3); product.defined())
+    return product;
+#endif
 #if defined(FLAGOS_HAS_MCBLAS)
   if (self.scalar_type() == at::kDouble) { return at::native::flagos::MetaXDoubleBmm(self, mat2, nullptr); }
 #endif
@@ -3603,6 +3611,10 @@ at::Tensor MmKernelPython(const at::Tensor & self, const at::Tensor & mat2) {
   if (at::native::flagos::FlagGemsMatmulNeedsHost(self.scalar_type())) {
     return at::native::flagos::MatmulOnHost(self, mat2);
   }
+#if defined(FLAGOS_HAS_MCBLAS) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (auto product = at::native::flagos::TryMetaXTf32(self, mat2, 2); product.defined())
+    return product;
+#endif
   at::Tensor empty_product;
   if (at::native::flagos::TryEmptyMatmul(self, mat2, 2, empty_product)) { return empty_product; }
   at::Tensor self_dotpad = self;

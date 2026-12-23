@@ -341,51 +341,34 @@ MetaX carries FSDP2 and Qwen3 training parity work in repository history, but th
 
 ## fp32 Matmul Precision (TF32)
 
-An fp32 `mm`/`bmm` on MetaX computes in fp32 by default. The MetaX container
-image used by this project's CI does not: it exports
+The ordinary MetaX wheel checks PyTorch's TF32 setting on each FP32
+`mm`, `bmm` and `addmm` call. Matrix products composed from these operations,
+including two-dimensional `matmul`, inherit the same policy. With TF32 disabled,
+the published FlagGems kernels use FP32 dot products. With TF32 enabled and
+mcBLAS linked, the bridge requests `MCBLAS_COMPUTE_32F_FAST_TF32` on the
+current stream. The SDK chooses the kernel for each shape. This policy does
+not cover Native Host builds or separate output overloads.
+
+The CI image exports `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1`. Compare both startup
+settings in fresh processes using the same inputs.
 
 ```bash
-TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1
-```
+for mode in 0 1; do
+  TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=$mode python - <<'PYTHON'
+import torch_fl
+import torch
 
-ATen reads that variable while it initialises its TF32 state, so it is applied
-before any user code runs and before the device is touched:
-
-```python
-torch.backends.cuda.matmul.allow_tf32      # True
-torch.backends.cuda.matmul.fp32_precision  # 'tf32'
-```
-
-MACA's GEMM then takes its TF32 kernel for an fp32 product — profiling an fp32
-`addmm` in that process names `mcblas__Mck_tf32gemm_tn_..._tf32_...` — which is
-the documented meaning of the variable and is what PyTorch asked for. The vendor
-kernel is faithful to that setting; `torch_fl` never changes it, and no routing
-change recovers the bits, because the same setting is inherited by every other
-vendor GEMM the process reaches (fp32 `scaled_dot_product_attention` on the
-MetaX build is served from the vendor path and loses precision the same way).
-This is a property of the deployment environment, not of the wheel.
-
-The loss is ~900x, whatever the op and shape. Relative Frobenius error against an
-fp64 CPU reference, 5 shapes × 20 seeds on a C550:
-
-| computation | relative error |
-| --- | --- |
-| fp32 (`TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0`) | 6.0e-08 .. 2.9e-07 |
-| TF32 (image default) | 2.6e-04 .. 3.3e-04 |
-
-Check it in one line:
-
-```bash
-python -c "
-import torch_fl, torch
 torch.manual_seed(0)
 a, b = torch.randn(64, 128), torch.randn(128, 32)
-got = torch.mm(a.to('flagos:0'), b.to('flagos:0')).cpu().double()
+got = torch.mm(a.to("flagos:0"), b.to("flagos:0")).cpu().double()
 ref = torch.mm(a.double(), b.double())
-print('relative error:', ((got - ref).norm() / ref.norm()).item())
-# ~3e-07 is fp32, ~3e-04 is TF32
-"
+print(torch.backends.cuda.matmul.allow_tf32, ((got - ref).norm() / ref.norm()).item())
+PYTHON
+done
 ```
+
+With MACA 3.8.1.3 on a C550 the relative errors were 2.11e-7 for FP32
+and 2.84e-4 for TF32. Both results have FP32 storage.
 
 ### Turning it off
 

@@ -146,6 +146,22 @@ _DOT_CONTRACT_PADDED_OPS = {
 }
 
 
+def _metax_tf32_prelude(op):
+    operands = {
+        "mm": "self, mat2, 2",
+        "bmm": "self, mat2, 3",
+        "addmm": "mat1, mat2, 2, &self, beta, alpha",
+    }
+    if op not in operands:
+        return ""
+    return (
+        "#if defined(FLAGOS_HAS_MCBLAS) && !defined(FLAGOS_NATIVE_HOSTS)\n"
+        f"  if (auto product = at::native::flagos::TryMetaXTf32({operands[op]}); product.defined())\n"
+        "    return product;\n"
+        "#endif\n"
+    )
+
+
 def _dot_contract_prelude(op, args):
     """Return (prelude_lines, rename_map) widening K for _DOT_CONTRACT_PADDED_OPS.
 
@@ -2085,6 +2101,7 @@ def gen_flaggems_python_kernel(
     # Normalize layouts before either the typed or boxed FlagGems call.
     native_names = passed_names[:]
     layout_prelude, layout_names = _dot_contract_prelude(op, args)
+    layout_prelude = _metax_tf32_prelude(op) + layout_prelude
     if op == "gather":
         layout_prelude += (
             "#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)\n"

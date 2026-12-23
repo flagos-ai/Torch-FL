@@ -182,6 +182,9 @@ bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
                     int64_t rank, at::Tensor& result);
 
 #if defined(FLAGOS_HAS_MCBLAS)
+at::Tensor TryMetaXTf32(const at::Tensor& lhs, const at::Tensor& rhs, int rank,
+                       const at::Tensor* bias = nullptr, const at::Scalar& beta = 0,
+                       const at::Scalar& alpha = 1);
 at::Tensor MetaXDoubleBmm(const at::Tensor& lhs, const at::Tensor& rhs,
                           at::Tensor* out);
 #endif
