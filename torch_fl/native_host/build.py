@@ -555,6 +555,7 @@ class HostSource(ast.NodeTransformer):
             "_prepare_c_launch": "double",
             "_empty": "size_t",
             "_dispatch": "const",
+            "_launch": "signed",
         }.get(node.name)
         if reserved and any(arg.arg == reserved for arg in node.args.args):
             for item in ast.walk(node):

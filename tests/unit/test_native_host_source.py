@@ -423,13 +423,19 @@ def _empty(size_t):
 def _prepare_c_launch(double):
     tile = (64, 32) if double else 32
     return tile
+
+def _launch(src, dst, signed, s_re, s_im):
+    return signed, s_re, s_im
 """)
     source, _ = build.source_module(original, "fg_aot")
     generated = {}
     exec(source, generated)
     assert "def _empty(size_t)" not in source
     assert "def _prepare_c_launch(double)" not in source
+    assert "def _launch(src, dst, _signed, s_re, s_im)" in source
     for enabled in (False, True):
+        args = (None, None, enabled, 1.0, -1.0)
+        assert generated["_launch"](*args) == original._launch(*args)
         assert generated["_empty"](enabled) == original._empty(enabled)
         assert generated["_prepare_c_launch"](enabled) == original._prepare_c_launch(
             enabled
