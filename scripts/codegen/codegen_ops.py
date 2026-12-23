@@ -1111,8 +1111,7 @@ def discover_flaggems_ops(codegen_ops, funcs):
             result[op] = (qualname, "like_factory", positional)
             continue
         # Random in-place: whitelisted inplace op with a trailing Generator? arg.
-        # The RandomInplace caller drops the generator positional and injects a
-        # CUDA generator by name; only self + scalar positionals are passed.
+        # Keep the optional generator separate from the scalar positionals.
         if cat == "inplace" and op in _FLAGGEMS_RANDOM_INPLACE:
             all_pairs = [(str(a.type), a.name) for a in aten_args]
             positional = [(t, n) for t, n in all_pairs if t != "Generator?"]
@@ -2051,9 +2050,7 @@ def gen_flaggems_python_kernel(
         return finish(body)
 
     if category == "random_inplace":
-        # Random in-place: pass self + scalar params (generator dropped); the
-        # caller injects a CUDA generator by name. gems writes into self and
-        # returns it; copy_ the result back to self for the aten alias contract.
+        # The typed source ABI carries only the tensor and scalar parameters.
         positional = kwargs or []
         pos_names = [n for _t, n in positional]
         self_name = pos_names[0]
@@ -2064,7 +2061,16 @@ def gen_flaggems_python_kernel(
             [(n, n) for n in pos_names],
         )
         body = f"  auto result = {call};\n  {self_name}.copy_(result);{ret_line}"
-        return finish(body)
+        prelude = ""
+        if op == "uniform_":
+            prelude = (
+                "#if defined(USE_DCU)\n"
+                "  if (generator && generator->defined()) {\n"
+                "    return HygonUniformWithGenerator(self, from, to, *generator);\n"
+                "  }\n"
+                "#endif\n"
+            )
+        return finish(body, prelude)
 
     if category == "rng_dropgen":
         # RNG functional with the aten Generator? dropped: pass the remaining
