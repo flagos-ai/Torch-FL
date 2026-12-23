@@ -10,8 +10,10 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import types
 from contextlib import nullcontext
+from enum import Enum
 
 import pytest
 
@@ -21,30 +23,29 @@ build = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(build)
 
 
-@pytest.mark.parametrize("grid_kind", ["tuple", "callable"])
-@pytest.mark.parametrize("entry_method", ["prepare", "run"])
-def test_native_warmup_passes_serializable_grid_metadata(
-    monkeypatch, grid_kind, entry_method
-):
-    expected = (3, 1, 1)
-    launches = []
-    prepared = False
-    result = object()
-
-    def prepare(*_):
-        nonlocal prepared
-        prepared = True
-
-    def launch(*_):
-        if not prepared:
-            return b"compile"
-        launches.append(result)
-        return result
-
-    cache = types.SimpleNamespace(
-        missing_key=lambda *_: b"compile", prepare=prepare, run=launch
+@pytest.mark.parametrize("compact", [False, True])
+def test_generated_hosts_omit_debug_data_only_in_compact_ci(monkeypatch, compact):
+    monkeypatch.setitem(
+        sys.modules,
+        "Cython.Build",
+        types.SimpleNamespace(cythonize=lambda hosts, **_: hosts),
     )
-    launcher = types.SimpleNamespace(KernelCache=lambda *_: cache)
+    monkeypatch.setitem(
+        sys.modules,
+        "Cython.Compiler",
+        types.SimpleNamespace(Options=types.SimpleNamespace()),
+    )
+    monkeypatch.delenv("CYTHON_CACHE_DIR", raising=False)
+    monkeypatch.setenv("_TORCH_FL_CI_STRIP_CYTHON_DEBUG", "1" if compact else "0")
+    extension = types.SimpleNamespace(extra_compile_args=["-Wextra"])
+    (compiled,) = build.translate_python_hosts([extension], 1)
+    expected = ["-Wextra", "-g0"] if compact else ["-Wextra"]
+    assert compiled.extra_compile_args == expected
+
+
+@pytest.fixture
+def native_kernel_runtime(monkeypatch):
+    launcher = types.SimpleNamespace(KernelCache=lambda *_: None)
     core = types.SimpleNamespace(_get_device=lambda: 0, _get_device_count=lambda: 1)
     monkeypatch.setitem(
         sys.modules, "fg_aot", types.SimpleNamespace(_launcher=launcher)
@@ -63,6 +64,34 @@ def test_native_warmup_passes_serializable_grid_metadata(
     )
     runtime = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runtime)
+    return runtime
+
+
+@pytest.mark.parametrize("grid_kind", ["tuple", "callable"])
+@pytest.mark.parametrize("entry_method", ["prepare", "run"])
+def test_native_warmup_passes_serializable_grid_metadata(
+    native_kernel_runtime, grid_kind, entry_method
+):
+    runtime = native_kernel_runtime
+    expected = (3, 1, 1)
+    launches = []
+    prepared = False
+    result = object()
+
+    def prepare(*_):
+        nonlocal prepared
+        prepared = True
+
+    def launch(*_):
+        if not prepared:
+            return b"compile"
+        launches.append(result)
+        return result
+
+    cache = types.SimpleNamespace(
+        missing_key=lambda *_: b"compile", prepare=prepare, run=launch
+    )
+    runtime._launcher.KernelCache = lambda *_: cache
     calls = []
 
     def compile_only(**options):
@@ -91,6 +120,136 @@ def test_native_warmup_passes_serializable_grid_metadata(
         assert kernel.prepare_native(grid=grid)
         assert not launches
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("single", 64),
+        ("cached", 128),
+        ("cache_miss", None),
+        ("config_hook", None),
+        ("tuner_hook", None),
+        ("other_vendor", None),
+    ],
+)
+def test_nvidia_plain_autotuner_reuses_only_known_configs(
+    monkeypatch, native_kernel_runtime, scenario, expected
+):
+    runtime = native_kernel_runtime
+    vendor = "metax" if scenario == "other_vendor" else "nvidia"
+    runtime._launcher.backend_contract = lambda: {"vendor": vendor}
+    libentry = types.SimpleNamespace(
+        LibTuner=type("LibTuner", (), {}),
+        LibTunerRunMode=Enum("LibTunerRunMode", "NORMAL"),
+    )
+    monkeypatch.setitem(sys.modules, "flag_gems.flagtune.inference", None)
+    monkeypatch.setitem(
+        sys.modules, "flag_gems.runtime", types.SimpleNamespace(TuningMode=None)
+    )
+    monkeypatch.setitem(sys.modules, "flag_gems.utils.libentry", libentry)
+
+    tuner = sys.modules["triton.runtime"].Autotuner()
+    tuner.arg_names = ("input", "N", "BLOCK_SIZE")
+    tuner.keys = ["N"]
+    first = types.SimpleNamespace(tile=64, pre_hook=None)
+    second = types.SimpleNamespace(
+        tile=128, pre_hook=(lambda _: None) if scenario == "config_hook" else None
+    )
+    tuner.configs = [first] if scenario == "single" else [first, second]
+    tuner.cache = {
+        (113, "torch.float32"): first,
+        (113, "torch.bfloat16"): second,
+    }
+    tuner.user_defined_pre_hook = scenario == "tuner_hook"
+    width = 127 if scenario == "cache_miss" else 113
+    tensor = types.SimpleNamespace(dtype="torch.bfloat16")
+    entry = types.SimpleNamespace(
+        arg_names=tuner.arg_names, jit_function=types.SimpleNamespace(params=())
+    )
+    kernel = runtime.KernelEntry(entry, entry)
+
+    config = kernel.autotuner_config(tuner, (tensor,), {"N": width, "grid": (1,)})
+    assert getattr(config, "tile", None) == expected
+
+
+@pytest.mark.parametrize("count", [0, 1, 2])
+def test_flagtune_inference_candidates(native_kernel_runtime, monkeypatch, count):
+    mode = Enum("TuningMode", "DEFAULT COST_MODEL")
+    libentry = types.SimpleNamespace(
+        LibTuner=type("LibTuner", (sys.modules["triton.runtime"].Autotuner,), {}),
+        LibTunerRunMode=Enum("LibTunerRunMode", "NORMAL"),
+    )
+    monkeypatch.setitem(sys.modules, "flag_gems.utils.libentry", libentry)
+    monkeypatch.setitem(
+        sys.modules, "flag_gems.runtime", types.SimpleNamespace(TuningMode=mode)
+    )
+    tuner = libentry.LibTuner()
+    tuner.arg_names = ("x", "N")
+    tuner.configs = []
+    tuner.cache = {}
+    tuner.get_key = lambda named: named["N"]
+    tuner._flagtune_op_name = "mm"
+    tuner._flagtune_mode = mode.DEFAULT
+    args, options = (object(),), {"N": 32, "grid": (1,), "warmup": False}
+    configs = [
+        types.SimpleNamespace(
+            pre_hook=None, kwargs={"BLOCK": 32}, all_kwargs=lambda: {"BLOCK": 32}
+        )
+        for _ in range(count)
+    ]
+    lock = threading.Lock()
+    calls = []
+
+    def apply(device, values, kwargs):
+        assert (device, values, kwargs) == (0, args, options)
+        # The published LibEntry takes this same non-reentrant lock.
+        assert lock.acquire(blocking=False), "recursive FlagTune entry lock"
+        try:
+            calls.append("tune")
+            tuner._flagtune_mode = mode.COST_MODEL
+        finally:
+            lock.release()
+
+    def candidates(wrapper, op, kwargs):
+        assert (wrapper, op, kwargs) == (tuner, "mm", options)
+        if not configs:
+            raise RuntimeError("empty candidate domain")
+        return configs
+
+    model = types.SimpleNamespace(runtime_candidates=candidates)
+    monkeypatch.setitem(
+        sys.modules,
+        "flag_gems.flagtune.inference",
+        types.SimpleNamespace(cost_model=model),
+    )
+
+    def compile_only(*values, **kwargs):
+        assert lock.locked() and kwargs["warmup"] and kwargs["BLOCK"] == 32
+        calls.append("compile")
+        return types.SimpleNamespace(run=None, function=None, packed_metadata=None)
+
+    tuner.fn = types.SimpleNamespace(params=(), run=compile_only)
+    entry = types.SimpleNamespace(
+        arg_names=tuner.arg_names,
+        jit_function=tuner.fn,
+        fn=tuner,
+        lock=lock,
+        _has_flagtune_tuner=True,
+        _apply_flagtune=apply,
+    )
+    kernel = native_kernel_runtime.KernelEntry(
+        entry, entry, permit_single_config=True, compile_before_enqueue=True
+    )
+    kernel.native_cache = types.SimpleNamespace(
+        missing_key=lambda *_: b"cold", prepare=lambda *_: calls.append("cache")
+    )
+    assert kernel.prepare_native(*args, **options) is (count == 1)
+    assert calls == (["tune", "compile", "cache"] if count == 1 else ["tune"])
+    calls.clear()
+    kernel.native_cache.missing_key = lambda *_: None
+    assert kernel.prepare_native(*args, **options)
+    assert calls == []
 
 
 @pytest.mark.parametrize("accelerator", ["metax", "cuda", "ascend"])
@@ -165,6 +324,9 @@ def test_builder_initializes_only_platforms_that_require_early_setup(
     (package / "_build_config.py").write_text(
         f"ACCELERATOR = {accelerator!r}\nKERNELS = ('flaggems',)\n"
     )
+    (package / "_cann_version.py").write_text(
+        (SOURCE.parents[1] / "_cann_version.py").read_text()
+    )
     (backend / "__init__.py").write_text("")
     (backend / "vendor_cohort.py").write_text(
         (SOURCE.parent / "vendor_cohort.py").read_text()
@@ -187,6 +349,7 @@ def test_builder_initializes_only_platforms_that_require_early_setup(
     )
     (tmp_path / "torch.py").write_text(
         "from types import SimpleNamespace\n"
+        "library = SimpleNamespace(custom_op=None)\n"
         "__version__ = '2.10.0+cpu'\n"
         "version = SimpleNamespace(git_version='test-revision')\n"
         "def compiled_with_cxx11_abi(): return True\n"
@@ -230,6 +393,87 @@ def source_module(tmp_path, monkeypatch):
     package.runtime = types.SimpleNamespace()
     monkeypatch.setitem(sys.modules, "fg_aot", package)
     return load
+
+
+def test_cached_tile_heuristic_is_compiled(source_module):
+    original = source_module(
+        """
+import functools
+@functools.lru_cache(maxsize=1024)
+def heuristics_for_tile_size(max_tile_size, *sizes):
+    return min(max_tile_size, *sizes)
+""",
+        "flag_gems.utils.shape_utils",
+    )
+    source, record = build.source_module(original, "fg_aot")
+    assert "heuristics_for_tile_size" in record["functions"]
+    generated = {}
+    exec(source, generated)
+    heuristic = generated["heuristics_for_tile_size"]
+    assert heuristic(128, 64) == heuristic(128, 64) == 64
+    assert heuristic.cache_info().hits == 1
+
+
+def test_native_host_cython_argument_and_tuple_choices(source_module):
+    original = source_module("""
+def _empty(size_t):
+    blocks = (256, 512, 1024) if size_t else (1024,)
+    return blocks
+
+def _prepare_c_launch(double):
+    tile = (64, 32) if double else 32
+    return tile
+""")
+    source, _ = build.source_module(original, "fg_aot")
+    generated = {}
+    exec(source, generated)
+    assert "def _empty(size_t)" not in source
+    assert "def _prepare_c_launch(double)" not in source
+    for enabled in (False, True):
+        assert generated["_empty"](enabled) == original._empty(enabled)
+        assert generated["_prepare_c_launch"](enabled) == original._prepare_c_launch(
+            enabled
+        )
+
+
+def test_unequal_tuple_choices_in_generator(source_module):
+    original = source_module("""
+def choose(M, is_fp32):
+    return next((m for m in ((128, 64, 32, 16, 8, 4) if not is_fp32 else (32, 16, 64, 8, 4)) if M % m == 0), None)
+""")
+    source, _ = build.source_module(original, "fg_aot")
+    generated = {}
+    exec(source, generated)
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.IfExp):
+            assert not (
+                isinstance(node.body, ast.Tuple)
+                and isinstance(node.orelse, ast.Tuple)
+                and len(node.body.elts) != len(node.orelse.elts)
+            )
+    for size in (128, 64, 12, 7):
+        for fp32 in (False, True):
+            assert generated["choose"](size, fp32) == original.choose(size, fp32)
+
+
+def test_dynamic_slice_unpack_preserves_arity(source_module):
+    original = source_module("""
+def host(values, dim):
+    minimum, maximum = values[2 * dim:2 * dim + 2]
+    return minimum, maximum
+""")
+    source, _ = build.source_module(original, "fg_aot")
+    assignment = next(
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Tuple)
+    )
+    assert not isinstance(assignment.value, ast.Subscript)
+    generated = {}
+    exec(source, generated)
+    assert generated["host"]([0, 1, 2, 3], 1) == (2, 3)
+    with pytest.raises(ValueError):
+        generated["host"]([0, 1, 2], 1)
 
 
 def test_source_manifest_records_published_line_endings(source_module):
@@ -326,6 +570,48 @@ wrapped = decorate(target)
     )
     assert closure(5) == 22
     assert closure(8) == 31
+
+
+def test_device_query_closure_identity_survives_a_change_of_provider(source_module):
+    compat = SOURCE.parents[1] / "accelerator/nvidia/_cuda_compat.py"
+    text = compat.read_text()
+    adapter = next(
+        node
+        for node in ast.parse(text).body
+        if isinstance(node, ast.FunctionDef) and node.name == "_accept_plugin_device"
+    )
+    original = source_module(
+        ast.get_source_segment(text, adapter)
+        + """
+
+import functools
+
+def _plugin_device_index(device):
+    return 2 if device == "flagos" else None
+
+def build_query(device):
+    return ("build", device)
+
+def runtime_query(device):
+    return ("runtime", device)
+
+get_device_properties = _accept_plugin_device(build_query)
+"""
+    )
+    before = original.get_device_properties
+    source = build.closure_source(before, original.__name__, "get_device_properties")
+    after = original._accept_plugin_device(original.runtime_query)
+    original.get_device_properties = after
+
+    assert before.__wrapped__ is original.build_query
+    assert after.__wrapped__ is original.runtime_query
+    assert build.function_identity(before) == build.function_identity(after)
+    generated = {}
+    exec(source, generated)
+    generated["_bind"](lambda value: value)
+    closure = generated["make"]({"fn": after.__wrapped__})
+    assert closure("flagos") == ("runtime", 2)
+    assert closure(3) == ("runtime", 3)
 
 
 def test_source_generation_keeps_provider_behind_a_compatibility_wrapper(source_module):
@@ -804,3 +1090,30 @@ def host(size):
     assert generated["host"](7) == 21
     assert ("Helper" in record["functions"]) == wheel_origin
     assert calls == ([0, 7] if wheel_origin else [])
+
+
+def test_typed_host_checks_optional_tensor_lists():
+    torch = pytest.importorskip("torch")
+    # Load only the type emitter, without importing the hardware FlagGems package.
+    path = SOURCE.parent / "compiler/bundle.py"
+    tree = ast.parse(path.read_text())
+    tree.body = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "argument_check"
+    ]
+    namespace = {}
+    exec(compile(tree, str(path), "exec"), namespace)
+    check = namespace["argument_check"]
+    for arg, expected in (
+        ("Tensor?[]", "isOptionalTensorList"),
+        ("Tensor[]", "isTensorList"),
+        ("int[]", "isIntList"),
+    ):
+        schema = torch._C.parse_schema(f"test({arg} indices) -> Tensor")
+        assert check(schema.arguments[0].type, "a0") == f"a0.{expected}()"
+    with pytest.raises(KeyError):
+        check(
+            torch._C.parse_schema("test(int?[] indices) -> Tensor").arguments[0].type,
+            "a0",
+        )
