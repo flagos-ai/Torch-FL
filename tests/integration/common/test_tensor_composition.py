@@ -18,6 +18,22 @@ def test_bmm_writes_caller_output():
 
 
 @pytest.mark.anyplatform
+def test_where_broadcast_resizes_empty_out():
+    condition = torch.tensor([True, False]).reshape(2, 1, 1)
+    left = torch.arange(3, dtype=torch.float32).reshape(3, 1)
+    right = torch.arange(4, dtype=torch.float32) + 10
+    expected = torch.where(condition, left, right)
+    out = torch.empty(0, device="flagos:0", dtype=left.dtype)
+    inputs = [tensor.to(out.device) for tensor in (condition, left, right)]
+    result = torch.where(*inputs, out=out)
+    assert result is out
+    assert result.device == inputs[0].device
+    assert result.shape == expected.shape
+    assert result.dtype == expected.dtype
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_metadata_views_keep_device_storage():
     host = torch.arange(24, dtype=torch.float32)
     device = host.to("flagos:0")
@@ -220,6 +236,25 @@ def test_linear_solve_accepts_vector_and_matrix_rhs():
         actual = torch.linalg.solve(gpu_lhs, rhs.to(gpu_lhs.device))
         assert actual.device == gpu_lhs.device
         torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.anyplatform
+def test_bmm_preserves_strided_operands_and_out():
+    host_left = torch.arange(2 * 7 * 16, dtype=torch.float32).reshape(2, 7, 16) % 11 / 8
+    host_right = (
+        torch.arange(2 * 9 * 16, dtype=torch.float32).reshape(2, 9, 16) % 13 / 8
+    )
+    left, right = (x.to("flagos:0") for x in (host_left, host_right))
+    expected = torch.bmm(host_left, host_right.transpose(1, 2))
+    right = right.transpose(1, 2)
+
+    result = torch.bmm(left, right)
+    assert result.device == left.device
+    torch.testing.assert_close(result.cpu(), expected, rtol=1e-6, atol=1e-6)
+
+    out = torch.empty(expected.shape, dtype=expected.dtype, device=left.device)
+    assert torch.bmm(left, right, out=out) is out
+    torch.testing.assert_close(out.cpu(), expected, rtol=1e-6, atol=1e-6)
 
 
 @pytest.mark.anyplatform

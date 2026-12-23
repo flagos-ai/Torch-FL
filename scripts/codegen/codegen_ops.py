@@ -173,6 +173,16 @@ def _dot_contract_prelude(op, args):
             f"  if (at::native::flagos::TryEmptyMatmul({lhs}, {rhs}, {rank}, empty_product)) "
             "{ return empty_product; }\n"
         )
+    precision = ""
+    if op in ("bmm", "bmm.out"):
+        target = "&out" if op == "bmm.out" else "nullptr"
+        call = f"at::native::flagos::MetaXDoubleBmm({lhs}, {rhs}, {target})"
+        action = f"{call}; return out;" if op == "bmm.out" else f"return {call};"
+        precision = (
+            "#if defined(FLAGOS_HAS_MCBLAS)\n"
+            f"  if ({lhs}.scalar_type() == at::kDouble) {{ {action} }}\n"
+            "#endif\n"
+        )
     native = ""
     if op in NATIVE_BMM_ADAPTATIONS["metax"]["operators"]:
         condition = f"at::native::flagos::TryNativeHostBmmOuterProduct({lhs}, {rhs}, native_product)"
@@ -189,7 +199,7 @@ def _dot_contract_prelude(op, args):
             result = "out.copy_(native_product); return out;"
         native = f"  at::Tensor native_product;\n  if ({condition}) {{ {result} }}\n"
     lines = (
-        empty + native + f"  at::Tensor {lhs}_dotpad = {lhs};\n"
+        precision + empty + native + f"  at::Tensor {lhs}_dotpad = {lhs};\n"
         f"  at::Tensor {rhs}_dotpad = {rhs};\n"
         f"  at::native::flagos::PadMatmulPairForDot({lhs}_dotpad, {rhs}_dotpad);\n"
     )
@@ -2350,6 +2360,14 @@ def gen_flaggems_python_kernel(
         # the aten out arg(s). (Only single-out ops reach here today.)
         out_name = [a.name for a in out_args][0]
         body = f"  {gen_call};\n  return {out_name};"
+        if op == "where.self_out":
+            # FlagGems validates the destination before launching the pointwise kernel.
+            body = (
+                "  if (out.numel() == 0) {\n"
+                "    const auto values = at::infer_size(self.sizes(), other.sizes());\n"
+                "    at::native::resize_output(out, at::infer_size(condition.sizes(), values));\n"
+                "  }\n"
+            ) + body
     elif category == "out_variant_gemskwout":
         # gems declares the out tensor(s) as REQUIRED keyword-only params and
         # writes into them in place (see the kwout branch in
@@ -3222,6 +3240,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("any.dims", "functional_pure", set()),
         ("div.Tensor", "functional_pure", set()),
         ("div.out", "out_variant_gemsout", set()),
+        ("where.self_out", "out_variant_gemsout", set()),
         ("erfinv_", "inplace", set()),
         ("addmm", "functional_pure", {"beta", "alpha"}),
         ("addmm.out", "out_variant_gemskwout", {"beta", "alpha", "out"}),
@@ -3286,6 +3305,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "any.dims": "any_dims",
                 "div.Tensor": "true_divide",
                 "div.out": "true_divide_out",
+                "where.self_out": "where_self_out",
                 "erfinv_": "erfinv_",
                 "addmm": "addmm",
                 "addmm.out": "addmm_out",
