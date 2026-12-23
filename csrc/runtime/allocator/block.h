@@ -10,6 +10,7 @@
 namespace c10::flagos {
 
 struct BlockPool;
+struct ExpandableSegment;
 
 // A memory block managed by the caching allocator.
 // Blocks form a doubly-linked list within a segment (contiguous device
@@ -27,6 +28,7 @@ struct Block {
   Block* next;           // next block in segment (for merging)
 
   int event_count;       // number of outstanding events (stream safety)
+  ExpandableSegment* segment = nullptr;  // non-null if backed by expandable VA segment
 #if defined(USE_MPS)
   Event_t mps_default_snapshot = nullptr;
 #endif

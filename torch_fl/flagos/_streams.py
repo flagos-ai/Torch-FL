@@ -209,9 +209,9 @@ class _GuardStreams:
     """Stream identity and selection through the registered PyTorch guard."""
 
     def create(self, index, priority):
-        # The flagos facade on these builds has always been a borrowed view.
-        # torch.Stream(device="flagos") requests a separate runtime stream.
-        return self.current(index)
+        # Allocate a real separate runtime stream so FSDP2/NCCL can overlap
+        # communication and compute concurrently.
+        return create_guard_stream(index, priority)
 
     def current(self, index):
         return _GuardStream(torch.accelerator.current_stream(index))
@@ -315,8 +315,18 @@ def cuda_event_stream(stream):
         and isinstance(stream, torch.Stream)
         and stream.device.type == "flagos"
     ):
-        # CUDA events need a CUDA stream object. The guard's ID is the raw
-        # handle, which ExternalStream borrows with the correct CUDA metadata.
+        # CUDA events need a CUDA stream object. libflagos uses
+        # cudaStreamLegacy (0x1) for the default stream, which ExternalStream
+        # rejects as invalid StreamId1; map default-stream sentinels (0, 1, 2)
+        # to PyTorch CUDA's default stream (stream_id=0).
+        if stream.stream_id in (0, 1, 2):
+            from torch.cuda.streams import Stream as CudaStream
+
+            return CudaStream(
+                stream_id=0, device_index=stream.device_index, device_type=1
+            )
+        # The guard's ID is the raw handle, which ExternalStream borrows with
+        # the correct CUDA metadata.
         return torch.cuda.ExternalStream(stream.stream_id, device=stream.device_index)
     return stream
 

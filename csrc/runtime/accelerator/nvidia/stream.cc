@@ -16,6 +16,8 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+#include <dlfcn.h>
+
 #include <mutex>
 #include <unordered_map>
 
@@ -117,8 +119,56 @@ Stream_t GetCurrentStreamForDevice(int device) {
   return stream;
 }
 
+namespace {
+
+#if defined(FLAGOS_NATIVE_CUDA_CONTEXT)
+// Mirror active flagos CUDA stream into PyTorch's c10::cuda current stream
+// via lazy dlsym so ProcessGroupNCCL (and work.wait()) enqueue and wait on
+// the exact same stream without introducing a link-time dependency on
+// libc10_cuda.so (keeping CPU-only torch wheels compatible).
+struct C10CudaStreamAbi {
+  int8_t device_type;
+  int8_t device_index;
+  int64_t id;
+};
+static_assert(
+    sizeof(C10CudaStreamAbi) == 16,
+    "Unexpected c10::cuda::CUDAStream ABI size");
+
+inline void MirrorToC10CudaStream(int device, cudaStream_t stream) noexcept {
+  using GetDefaultFn = C10CudaStreamAbi (*)(int8_t);
+  using FromExternalFn = C10CudaStreamAbi (*)(cudaStream_t, int8_t);
+  using SetCurrentFn = void (*)(C10CudaStreamAbi);
+  static GetDefaultFn fn_default = nullptr;
+  static FromExternalFn fn_external = nullptr;
+  static SetCurrentFn fn_set = nullptr;
+  if (!fn_set) {
+    fn_default = reinterpret_cast<GetDefaultFn>(
+        dlsym(RTLD_DEFAULT, "_ZN3c104cuda20getDefaultCUDAStreamEa"));
+    fn_external = reinterpret_cast<FromExternalFn>(
+        dlsym(RTLD_DEFAULT, "_ZN3c104cuda21getStreamFromExternalEP11CUstream_sta"));
+    fn_set = reinterpret_cast<SetCurrentFn>(
+        dlsym(RTLD_DEFAULT, "_ZN3c104cuda20setCurrentCUDAStreamENS0_10CUDAStreamE"));
+  }
+  if (!fn_set || !fn_default || !fn_external) return;
+  const int8_t dev_i8 = static_cast<int8_t>(device);
+  if (stream == nullptr || stream == cudaStreamLegacy ||
+      stream == cudaStreamPerThread) {
+    fn_set(fn_default(dev_i8));
+  } else {
+    fn_set(fn_external(stream, dev_i8));
+  }
+}
+#endif
+
+}  // namespace
+
 Error_t SetCurrentStreamForDevice(int device, Stream_t stream) {
-  current_streams[device] = reinterpret_cast<cudaStream_t>(stream);
+  auto cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+  current_streams[device] = cuda_stream;
+#if defined(FLAGOS_NATIVE_CUDA_CONTEXT)
+  MirrorToC10CudaStream(device, cuda_stream);
+#endif
   return Success;
 }
 
@@ -126,13 +176,23 @@ Error_t StreamCreateWithPriority(
     Stream_t* stream,
     unsigned int flags,
     int priority) {
+#if defined(FLAGOS_NATIVE_CUDA_CONTEXT)
+  // Always create non-blocking streams so they do not implicitly serialize
+  // against cudaStreamLegacy (the default stream), matching PyTorch CUDA.
+  flags |= cudaStreamNonBlocking;
+#endif
   cudaError_t err = cudaStreamCreateWithPriority(
       (cudaStream_t*)stream, flags, priority);
   return (err == cudaSuccess) ? Success : ErrorUnknown;
 }
 
 Error_t StreamCreate(Stream_t* stream) {
+#if defined(FLAGOS_NATIVE_CUDA_CONTEXT)
+  cudaError_t err = cudaStreamCreateWithFlags(
+      (cudaStream_t*)stream, cudaStreamNonBlocking);
+#else
   cudaError_t err = cudaStreamCreate((cudaStream_t*)stream);
+#endif
   return (err == cudaSuccess) ? Success : ErrorUnknown;
 }
 
