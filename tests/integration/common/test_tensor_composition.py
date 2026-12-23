@@ -764,6 +764,22 @@ def test_amp_convolution_and_bce_device_values(dtype):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("transpose", [False, True])
+def test_addmm_vector_with_partial_reduction_tile(transpose):
+    # Dyadic values keep the reference exact across different reduction orders.
+    left = (torch.arange(3 * 4097, dtype=torch.float32).view(3, 4097) % 13 - 6) / 8
+    right = (torch.arange(4097, dtype=torch.float32).view(4097, 1) % 7 - 3) / 4
+    if transpose:
+        left, right = right.t(), left.t()
+    bias = torch.tensor([0.25, -0.5, 0.75]).view(left.size(0), right.size(1))
+    expected = torch.addmm(bias, left, right)
+    args = [t.to("flagos:0") for t in (bias, left, right)]
+    actual = torch.addmm(*args)
+    assert actual.device == args[0].device
+    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
 def test_mse_loss_backward_matches_cpu(reduction):
     # All values are exact in float32 so the comparison can be exact.
