@@ -3,8 +3,8 @@
 #include "common.h"
 
 #include <ATen/Context.h>
-#include <ATen/ExpandUtils.h>
 #include <ATen/OpMathType.h>
+#include <ATen/ExpandUtils.h>
 #include <flagos_env.h>
 
 #if defined(FLAGOS_HAS_MCBLAS)
@@ -294,26 +294,6 @@ bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs) {
   return true;
 }
 
-bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
-                    int64_t rank, at::Tensor& result) {
-  if (lhs.numel() != 0 && rhs.numel() != 0) return false;
-  TORCH_CHECK(lhs.dim() == rank && rhs.dim() == rank,
-              "expected two rank-", rank, " matmul operands");
-  TORCH_CHECK(lhs.device() == rhs.device(), "matmul operands must use the same device");
-  TORCH_CHECK(lhs.scalar_type() == rhs.scalar_type(),
-              "matmul operands must have the same dtype");
-  TORCH_CHECK(lhs.size(-1) == rhs.size(-2),
-              "matmul contraction dimensions do not match");
-  TORCH_CHECK(rank == 2 || lhs.size(0) == rhs.size(0),
-              "bmm batch dimensions do not match");
-
-  auto shape = lhs.sizes().vec();
-  shape.back() = rhs.size(-1);
-  result = at::empty(shape, lhs.options());
-  if (result.numel() > 0) result.zero_();
-  return true;
-}
-
 namespace {
 bool HasLstmTensor(const std::optional<at::Tensor>& tensor) {
   return tensor.has_value() && tensor->defined();
@@ -424,6 +404,27 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellBackward(
   auto grad_bias = has_bias ? grad_gates.sum(at::IntArrayRef{0}) : at::Tensor{};
   return {std::move(grad_gates), std::move(grad_cx), std::move(grad_bias)};
 }
+
+bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
+                    int64_t rank, at::Tensor& result) {
+  if (lhs.numel() != 0 && rhs.numel() != 0) return false;
+  TORCH_CHECK(lhs.dim() == rank && rhs.dim() == rank,
+              "expected two rank-", rank, " matmul operands");
+  TORCH_CHECK(lhs.device() == rhs.device(), "matmul operands must use the same device");
+  TORCH_CHECK(lhs.scalar_type() == rhs.scalar_type(),
+              "matmul operands must have the same dtype");
+  TORCH_CHECK(lhs.size(-1) == rhs.size(-2),
+              "matmul contraction dimensions do not match");
+  TORCH_CHECK(rank == 2 || lhs.size(0) == rhs.size(0),
+              "bmm batch dimensions do not match");
+
+  auto shape = lhs.sizes().vec();
+  shape.back() = rhs.size(-1);
+  result = at::empty(shape, lhs.options());
+  if (result.numel() > 0) result.zero_();
+  return true;
+}
+
 #if defined(FLAGOS_HAS_MCBLAS)
 at::Tensor TryMetaXTf32(const at::Tensor& lhs, const at::Tensor& rhs, int rank,
                        const at::Tensor* bias, const at::Scalar& beta,

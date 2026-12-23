@@ -180,9 +180,6 @@ at::Tensor PadMatmulContractDim(const at::Tensor& operand, bool is_rhs,
 // with the same small K. See TritonMinDotContractExtent above.
 bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs);
 
-bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
-                    int64_t rank, at::Tensor& result);
-
 // Device composition for the ATen fused LSTM cell workspace contract.
 std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellForward(
     const at::Tensor& input_gates, const at::Tensor& hidden_gates,
@@ -192,6 +189,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellBackward(
     const std::optional<at::Tensor>& grad_hy,
     const std::optional<at::Tensor>& grad_cy, const at::Tensor& cx,
     const at::Tensor& cy, const at::Tensor& workspace, bool has_bias);
+
+bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
+                    int64_t rank, at::Tensor& result);
+
 #if defined(FLAGOS_HAS_MCBLAS)
 at::Tensor TryMetaXTf32(const at::Tensor& lhs, const at::Tensor& rhs, int rank,
                        const at::Tensor* bias = nullptr, const at::Scalar& beta = 0,
