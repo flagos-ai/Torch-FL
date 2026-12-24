@@ -54,7 +54,7 @@ from pathlib import Path
 # REGISTER_IMPL_TO_DISPATCHER(FnType, dispatcher, ...) matches the
 # DECLARE_DISPATCHER in generated/ops.h exactly (else the build won't link).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from codegen_ops import schema_to_cpp_name
+from codegen_ops import index_add_out_template, schema_to_cpp_name
 
 REPO = Path(__file__).resolve().parent.parent.parent
 OUT_CC = REPO / "csrc/aten/backends/enflame/generated/gcu_kernels.cc"
@@ -252,6 +252,7 @@ OPS = {
     # this order: the three non-in-place spellings are thin wrappers around
     # IndexFillInplace*KernelGcu, and a definition has to precede its use.
     "index_select": ("index_select", None),
+    "index_add.out": ("index_add_out", None),
     "index_select.out": ("index_select_out", None),
     "index_fill_.int_Scalar": ("index_fill_inplace_scalar", None),
     "index_fill_.int_Tensor": ("index_fill_inplace_tensor", None),
@@ -456,7 +457,7 @@ AT_OP_OVERRIDES = {
 
 T_UNARY = """\
 at::Tensor {kernel}(const at::Tensor& self) {{
-  if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {{
+{relu_guard}  if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {{
     return at::{at_op}(self.cpu()).to(self.device());
   }}
   auto out = at::empty(self.sizes(), self.options());
@@ -3956,6 +3957,17 @@ CATEGORIES = {
     "masked_fill_inplace_scalar": T_MASKED_FILL_INPLACE_SCALAR,
     "masked_fill_inplace_tensor": T_MASKED_FILL_INPLACE_TENSOR,
     "index_select": T_INDEX_SELECT,
+    "index_add_out": index_add_out_template(
+        "kEnflame",
+        # GCU300 cannot lower scatter_reduce's Triton atomic add. Embedding
+        # backward sums repeated rows without duplicating the index per feature.
+        """const auto rows = updates.movedim(axis, 0).contiguous();
+  const auto sums = at::embedding_dense_backward(
+      rows.reshape({{index.numel(), -1}}), index.reshape({{-1}}), input.size(axis), -1, false);
+  const auto delta = sums.reshape(input.movedim(axis, 0).sizes()).movedim(0, axis);
+  auto result = at::add(input, delta);""",
+        expand_indices=False,
+    ),
     "index_select_out": T_INDEX_SELECT_OUT,
     "index_fill_inplace_scalar": T_INDEX_FILL_INPLACE_SCALAR,
     "index_fill_inplace_tensor": T_INDEX_FILL_INPLACE_TENSOR,
@@ -4261,7 +4273,8 @@ def main():
             continue
         base = op.split(".")[0]
         tops = topsaten_name(base, override)
-        if syms is not None and tops not in syms:
+        # index_add.out composes device operators without a topsatenIndexAdd symbol.
+        if cat != "index_add_out" and syms is not None and tops not in syms:
             skipped.append((op, f"{tops} not in {libtopsaten_path().name}"))
             continue
         if op not in wrappers:
@@ -4279,6 +4292,13 @@ def main():
                 tops=tops,
                 fn=fn,
                 disp=disp,
+                relu_guard=(
+                    "  if (self.is_floating_point()) {\n"
+                    "    return at::where(self.lt(0), at::zeros_like(self), self);\n"
+                    "  }\n"
+                    if op == "relu"
+                    else ""
+                ),
                 base_disp=schema_to_cpp_name(base)[1],
                 at_op=AT_OP_OVERRIDES.get(op, base),
                 aten_op=op.replace(".", "_"),

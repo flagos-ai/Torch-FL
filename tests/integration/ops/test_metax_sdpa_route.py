@@ -162,7 +162,7 @@ _SDPA_CASES = (
     "        for _ in range(3))\n"
     "def key_row(n):\n"
     "    row = torch.ones(1, 1, 1, n, device=DEVICE, dtype=torch.bool)\n"
-    "    row[..., -128:] = False\n"
+    "    row[..., -128:].fill_(False)\n"
     "    return row\n"
     'run_case("masked", joint_masked, {"attn_mask": key_row(1024)})\n'
     'run_case("head_dim64", lambda: tuple(\n'
