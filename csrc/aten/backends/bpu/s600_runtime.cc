@@ -384,7 +384,7 @@ class Runtime {
   CloseFn close_ = nullptr;
   RunExtFn run_ext_ = nullptr;
   RunCopyFn run_copy_ = nullptr;
-  size_t copy_max_ = 64 * 1024;
+  size_t copy_max_ = 16 * 1024;
   MakeNFn make_n_ = nullptr;
   LeakyFn leaky_ = nullptr;
   BucketFn bucket_n_ = nullptr;

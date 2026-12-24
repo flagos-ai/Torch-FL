@@ -581,6 +581,24 @@ def test_f16_silu_when_the_vpu_kernel_is_available():
         _close(F.silu(x.to(DEV)), F.silu(x), rtol=5e-3, atol=5e-3)
 
 
+def test_clone_expanded_view_matches_cpu():
+    # GQA repeat_kv pattern: [1,8,1,17,128].expand(1,8,2,17,128).clone().
+    # The source's unique data is dense; the BPU strided copy fills the
+    # contiguous result with 8.7 KB runs instead of a CPU round-trip.
+    torch.manual_seed(0)
+    for dtype in (torch.float32, torch.float16):
+        x = torch.randn(1, 8, 1, 17, 128, dtype=dtype)
+        view = x.expand(1, 8, 2, 17, 128)
+        got = view.to(DEV).clone()
+        assert got.is_contiguous()
+        assert torch.equal(got.cpu(), view.clone())
+        # A transposed source still has to match (falls back to the generic
+        # strided path, which is fine).
+        t = torch.randn(1, 4, 16, 32, dtype=dtype)
+        tv = t.transpose(2, 3).to(DEV)
+        assert torch.equal(tv.clone().cpu(), t.transpose(2, 3).clone())
+
+
 def test_mm_when_tae_symbols_are_available():
     if not _lib_has("s600_tae_mm_f16_supported"):
         pytest.skip("libs600ops has no s600_tae_mm_f16 symbols yet")
