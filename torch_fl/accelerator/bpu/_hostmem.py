@@ -30,6 +30,8 @@ tensor of that size twice per layer.
 
 from __future__ import annotations
 
+import ctypes
+
 import numpy as np
 import torch
 
@@ -64,6 +66,13 @@ def as_array(tensor: torch.Tensor) -> np.ndarray:
     ptr = flat.data_ptr()
     if ptr == 0:
         raise ValueError("tensor has no storage")
+    if dtype is np.float16:
+        # numpy has no ctypes counterpart for half, so view the same bytes as
+        # uint16 and reinterpret; the storage is shared either way.
+        buf = (ctypes.c_uint16 * flat.numel()).from_address(ptr)
+        return np.ctypeslib.as_array(buf).view(np.float16).reshape(
+            tuple(flat.shape)
+        )
     ctype = np.ctypeslib.as_ctypes_type(dtype)
     buf = (ctype * flat.numel()).from_address(ptr)
     return np.ctypeslib.as_array(buf).reshape(tuple(flat.shape))

@@ -23,8 +23,12 @@ import torch_fl
 
 # BPU unit tests exercise the board-specific runtime/compiler contract. A CPU,
 # CUDA, or other vendor build must not collect them as ordinary unit tests.
+# The build record names this accelerator "drobotics" (the vendor id in the
+# platform table); older wheels recorded "bpu". Accept both so the directory
+# is not silently skipped on the board.
+BPU_ACCELERATORS = ("bpu", "drobotics")
 requires_bpu = pytest.mark.skipif(
-    torch_fl._build_accelerator() != "bpu",
+    torch_fl._build_accelerator() not in BPU_ACCELERATORS,
     reason="BPU unit tests require a D-Robotics S600 build (FLAGOS_ACCELERATOR=bpu)",
 )
 

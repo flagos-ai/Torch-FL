@@ -131,6 +131,19 @@ through hbrt4, which claims BPU memory; off-board that read-back throws
 `ResourceExhausted` *after* a complete file has been written, and the script
 treats any complete file as success.
 
+## s600ops eager backend (no hbdk)
+
+The eager path can also be served by the
+[`s600-ops`](https://github.com/lvyufeng/s600-ops) VPU kernel library instead
+of hbdk4 artifacts. `FLAGOS_BPU_BACKEND=s600ops` selects it; it uses only
+`libs600ops.so` and libbpu, imports no hbdk/hbm module, and covers f32
+`relu neg exp sin cos sqrt reciprocal add sub mul maximum minimum div` plus the
+f16 versions the kernel families implement. Everything else, and any shape
+past the bucket ladder, falls back to the NumPy reference and is counted in
+`S600OpsDispatcher.summary()`. See [s600ops.md](s600ops.md) for the op table,
+precision contract, data path (why `s600_run` rather than the zero-copy
+`s600_run_ext`) and test commands.
+
 ## Compile pipeline
 
 ```

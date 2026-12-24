@@ -511,16 +511,19 @@ def _offload(
 def register() -> None:
     """Register the backend so torch.compile(backend="bpu") resolves.
 
-    Also installs the eager operator library when FLAGOS_BPU_OPLIB names one.
-    The two paths are independent: the compile backend handles whole graphs,
-    the operator library serves individual aten ops, and a board with neither
-    keeps its cpu_fallback behaviour.
+    Also installs the eager operator backend when one is requested:
+    FLAGOS_BPU_BACKEND=s600ops (the s600-ops VPU library, no hbdk4), or
+    FLAGOS_BPU_OPLIB naming an hbdk4 artifact directory (the original oplib
+    path; FLAGOS_BPU_BACKEND=oplib does the same). The two paths are
+    independent: the compile backend handles whole graphs, the operator library
+    serves individual aten ops, and a board with neither keeps its
+    cpu_fallback behaviour.
     """
     from torch._dynamo import register_backend
 
     register_backend(name="bpu", compiler_fn=bpu_backend)
 
-    from .eager import oplib_root, register_eager
+    from .eager import eager_backend, register_eager
 
-    if oplib_root() is not None:
+    if eager_backend() is not None:
         register_eager()

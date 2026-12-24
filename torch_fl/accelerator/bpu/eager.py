@@ -46,7 +46,6 @@ except ImportError:  # pragma: no cover - the board always has torch
     torch = None
 
 from ._hostmem import as_array, wrap_in_place  # noqa: E402
-from .param_ops import ParamKernelCache  # noqa: E402
 
 log = logging.getLogger("torch_fl.bpu")
 
@@ -135,6 +134,17 @@ _BINARY = {
     "aten.pow.Tensor_Tensor": "pow",
     "aten.remainder.Tensor": "mod",
     "aten.fmod.Tensor": "mod",
+}
+
+# The inplace spellings of the binary ops, mapped to the functional target.
+# `x.add_(y)` and `x.mul_(2.0)` are a distinct aten name from `aten.add`; the
+# dispatcher computes the functional result and `_write_back` stores it into
+# the first operand.
+_BINARY_INPLACE = {
+    "aten.add_.Tensor": "aten.add.Tensor",
+    "aten.sub_.Tensor": "aten.sub.Tensor",
+    "aten.mul_.Tensor": "aten.mul.Tensor",
+    "aten.div_.Tensor": "aten.div.Tensor",
 }
 
 
@@ -402,6 +412,19 @@ class KernelLibrary:
         return result[: int(np.prod(arrays[0].shape))]
 
 
+def reference(op: str | None, arrays: list) -> np.ndarray:
+    """Run the plain-NumPy reference for `op` over `arrays`.
+
+    A scalar operand is left as a Python number: numpy broadcasts it, which
+    is both correct and cheaper than materialising it at the tensor's shape
+    for a request the device would have refused anyway.
+    """
+    if op is None or op not in _REFERENCE:
+        raise NotImplementedError(f"no reference for {op}")
+    fn = _REFERENCE[op]
+    return fn(*arrays) if len(arrays) == 2 else fn(arrays[0], None)
+
+
 class EagerDispatcher:
     """Routes aten calls to the operator library, falling back to NumPy.
 
@@ -411,12 +434,24 @@ class EagerDispatcher:
     a miss.
     """
 
+    backend = "oplib"
+    # The oplib runtime hands back a view over its own UCP allocation, which
+    # `wrap_in_place` can adopt without a copy. Dispatchers whose output is a
+    # plain host array override this.
+    adopts_output = True
+
     def __init__(self, root: str | Path | None, enabled: bool = True):
         self.enabled = enabled and root is not None
         self.library = KernelLibrary(root) if self.enabled else None
         if self.library is not None and os.environ.get("FLAGOS_BPU_CORES"):
             self._enable_core_pool(os.environ["FLAGOS_BPU_CORES"])
-        self.params = ParamKernelCache() if self.enabled else None
+        self.params = None
+        if self.enabled:
+            # Imported lazily: the s600ops backend must not even load the
+            # hbdk4-facing module tree.
+            from .param_ops import ParamKernelCache
+
+            self.params = ParamKernelCache()
         self.stats = {
             "hit": 0,
             "hit_param": 0,
@@ -521,13 +556,26 @@ class EagerDispatcher:
             return self._fallback(op, arrays)
 
         try:
-            out = self.library.run(
-                entry,
-                [
-                    np.ascontiguousarray(a, dtype=self.library.numpy_dtype)
-                    for a in arrays
-                ],
-            )
+            # A Python scalar (`t * 2.0`) reaches the aten.Tensor overload as a
+            # number in the operand list. The artifact is a flat, same-width
+            # family with no broadcast, so the scalar has to be materialised
+            # at the operand's shape -- once the bucket lookup has succeeded,
+            # so a shape miss does not allocate a tensor-sized array.
+            dense = []
+            for a in arrays:
+                if isinstance(a, np.ndarray):
+                    dense.append(
+                        np.ascontiguousarray(a, dtype=self.library.numpy_dtype)
+                    )
+                else:
+                    dense.append(
+                        np.full(
+                            tuple(int(d) for d in arrays[0].shape),
+                            a,
+                            dtype=self.library.numpy_dtype,
+                        )
+                    )
+            out = self.library.run(entry, dense)
         except Exception as exc:  # noqa: BLE001 - a broken artifact must not crash the graph
             log.warning("bpu oplib %s failed, falling back: %s", entry["name"], exc)
             self._tally("miss_op")
@@ -538,10 +586,7 @@ class EagerDispatcher:
 
     @staticmethod
     def _fallback(op: str | None, arrays: list[np.ndarray]) -> np.ndarray:
-        if op is None or op not in _REFERENCE:
-            raise NotImplementedError(f"no reference for {op}")
-        fn = _REFERENCE[op]
-        return fn(*arrays) if len(arrays) == 2 else fn(arrays[0], None)
+        return reference(op, arrays)
 
     def summary(self) -> str:
         total = sum(self.stats.values())
@@ -576,12 +621,35 @@ def active() -> EagerDispatcher | None:
     return _ACTIVE
 
 
-def register_eager(root: str | Path | None = None) -> EagerDispatcher | None:
-    """Route the library's aten ops on PrivateUse1 through the oplib.
+def eager_backend() -> str | None:
+    """Which eager backend is requested, or None for the CPU fallback.
 
-    Called by `torch_fl` on a BPU build when FLAGOS_BPU_OPLIB is set. Without
-    it every op keeps reaching `cpu_fallback`, which is the previous behaviour,
-    so a board that ships no operator library is unaffected.
+    `FLAGOS_BPU_BACKEND` names one explicitly (`oplib` or `s600ops`). When it
+    is unset, `FLAGOS_BPU_OPLIB` still means the original oplib backend, so a
+    board that sets only that variable keeps its previous behaviour.
+    """
+    kind = os.environ.get("FLAGOS_BPU_BACKEND", "").strip().lower()
+    if kind:
+        return kind
+    if oplib_root() is not None:
+        return "oplib"
+    return None
+
+
+def register_eager(
+    root: str | Path | None = None, backend: str | None = None
+) -> EagerDispatcher | None:
+    """Route the library's aten ops on PrivateUse1 through an eager backend.
+
+    Called by `torch_fl` on a BPU build when `FLAGOS_BPU_BACKEND` names one
+    (`s600ops`, or `oplib` for the hbdk4 artifact library) or, for backwards
+    compatibility, when `FLAGOS_BPU_OPLIB` is set. Without either every op
+    keeps reaching `cpu_fallback`, which is the previous behaviour, so a board
+    that ships no operator library is unaffected.
+
+    `s600ops` substitutes `S600OpsDispatcher` and skips the parameterised
+    impls: those compile artifacts with hbdk4, and this backend must not touch
+    hbdk or the hbm runtime at all.
 
     The registration is deliberately narrow: only the ops this module knows how
     to serve *and* has a reference for are claimed. Claiming an op and then
@@ -590,25 +658,68 @@ def register_eager(root: str | Path | None = None) -> EagerDispatcher | None:
     """
     global _ACTIVE
 
-    resolved = root if root is not None else oplib_root()
-    if resolved is None:
+    kind = (backend or "").strip().lower()
+    if not kind:
+        kind = os.environ.get("FLAGOS_BPU_BACKEND", "").strip().lower()
+    if kind and kind not in ("oplib", "s600ops"):
+        raise ValueError(
+            f"unknown FLAGOS_BPU_BACKEND={kind!r}; expected 'oplib' or 's600ops'"
+        )
+    if not kind and (root is not None or oplib_root() is not None):
+        kind = "oplib"
+    if not kind:
         return None
     if _ACTIVE is not None:
+        installed = getattr(_ACTIVE, "backend", "oplib")
+        if installed != kind:
+            log.warning(
+                "bpu eager: %s backend already installed; ignoring request for %s",
+                installed,
+                kind,
+            )
         return _ACTIVE
 
     import torch
 
-    dispatcher = EagerDispatcher(resolved)
+    if kind == "s600ops":
+        from .s600ops import S600OpsDispatcher
+
+        dispatcher = S600OpsDispatcher(root)
+    else:
+        resolved = root if root is not None else oplib_root()
+        if resolved is None:
+            return None
+        dispatcher = EagerDispatcher(resolved)
     library = torch.library.Library("aten", "IMPL")
 
-    def _make(target: str, nargs: int):
+    def _write_back(tensor, out):
+        """Store `out` into `tensor`'s own memory without a device round trip.
+
+        Device memory is host-mapped, so a contiguous operand is updated
+        through the same numpy view the functional path reads. A strided one
+        falls back to `copy_`, which knows how to scatter.
+        """
+        out_arr = np.ascontiguousarray(out)
+        if tensor.is_contiguous():
+            try:
+                view = as_array(tensor)
+            except (TypeError, ValueError):
+                view = None
+            if view is not None and view.shape == out_arr.shape:
+                view[...] = out_arr
+                return tensor
+        return tensor.copy_(torch.from_numpy(out_arr))
+
+    def _make(target: str, nargs: int, inplace: bool = False):
         def _impl(*args, **kwargs):
             # Read the operands where they already live. `detach().cpu().numpy()`
             # and `.to(device)` on the way back cost two device copies per op,
             # and an eager forward issues dozens of ops per layer: profiling a
             # single conv block counted 45 aten::_to_copy calls, 3.7 ms of the
             # 23 ms it took. The device memory is host-mapped, so a pointer wrap
-            # replaces both directions.
+            # replaces both directions. A python scalar (`t * 2.0` arrives as
+            # the second operand of aten.mul.Tensor) is passed through as a
+            # number; each dispatcher materialises it only if it can run the op.
             tensors = [a for a in args[:nargs] if isinstance(a, torch.Tensor)]
             device = tensors[0].device if tensors else torch.device("cpu")
             arrays = []
@@ -620,8 +731,18 @@ def register_eager(root: str | Path | None = None) -> EagerDispatcher | None:
                     arrays.append(as_array(a))
                 except (TypeError, ValueError):
                     arrays.append(a.detach().cpu().numpy())
+            alpha = kwargs.get("alpha", 1)
+            if alpha != 1 and target in ("aten.add.Tensor", "aten.sub.Tensor"):
+                # aten::add/sub carry a scaling factor for the second operand.
+                arrays[1] = arrays[1] * alpha
             out = dispatcher.dispatch(target, arrays)
-            if device.type == "flagos":
+            if inplace:
+                # aten::relu_ and friends must leave the result in the operand
+                # the caller handed over: the dispatcher returns a new array,
+                # so without this the result is computed and then dropped and
+                # self keeps its old values (every ResNet ReLU is inplace).
+                return _write_back(tensors[0], out)
+            if getattr(dispatcher, "adopts_output", True) and device.type == "flagos":
                 try:
                     # Already a flagos tensor: `.to(device)` on it would copy.
                     return wrap_in_place(out)
@@ -635,7 +756,9 @@ def register_eager(root: str | Path | None = None) -> EagerDispatcher | None:
     # not a legal overload name for aten operators"), so the registrations use
     # the bare names the dispatcher actually keys on. The ".default" entries in
     # the tables are for dispatch(), which does see that spelling.
-    def _claim(schema_name: str, nargs: int, target: str) -> None:
+    def _claim(
+        schema_name: str, nargs: int, target: str, inplace: bool = False
+    ) -> None:
         """Register one aten name, skipping it if something already claimed it.
 
         nn.ReLU(inplace=True) calls the trailing-underscore variant, a distinct
@@ -645,7 +768,9 @@ def register_eager(root: str | Path | None = None) -> EagerDispatcher | None:
         duplicate raises, so each claim is attempted independently.
         """
         try:
-            library.impl(schema_name, _make(target, nargs), "PrivateUse1")
+            library.impl(
+                schema_name, _make(target, nargs, inplace), "PrivateUse1"
+            )
         except RuntimeError as exc:
             log.debug("bpu eager: leaving aten::%s alone (%s)", schema_name, exc)
 
@@ -656,21 +781,31 @@ def register_eager(root: str | Path | None = None) -> EagerDispatcher | None:
         _claim(name, 1, target)
         op = _UNARY[target]
         if op in _INPLACE_OPS:
-            _claim(f"{op}_", 1, target)
+            _claim(f"{op}_", 1, target, inplace=True)
     for target in _BINARY:
         if not target.endswith(".default"):
             _claim(target[len("aten.") :], 2, target)
+    for schema_name, target in _BINARY_INPLACE.items():
+        _claim(schema_name[len("aten.") :], 2, target, inplace=True)
 
     # Keep the Library alive: it unregisters on garbage collection.
     dispatcher._torch_library = library  # noqa: SLF001
     _ACTIVE = dispatcher
 
-    # conv, batch norm and pooling carry weights, so they cannot be bucketed
-    # the way the elementwise table is: the artifact bakes the parameters in.
-    # param_impls rebuilds a module per call and compiles it on first use.
-    # Installed after _ACTIVE is set so a nested dispatch sees a live one.
-    from .param_impls import build_impls
+    if kind == "oplib":
+        # conv, batch norm and pooling carry weights, so they cannot be bucketed
+        # the way the elementwise table is: the artifact bakes the parameters in.
+        # param_impls rebuilds a module per call and compiles it on first use.
+        # Installed after _ACTIVE is set so a nested dispatch sees a live one.
+        from .param_impls import build_impls
 
-    build_impls(library, dispatcher)
-    log.info("bpu eager: %d ops from %s", len(_UNARY) + len(_BINARY), resolved)
+        build_impls(library, dispatcher)
+    log.info(
+        "bpu eager: %d ops from the %s backend (%s)",
+        len(_UNARY) + len(_BINARY) + len(_BINARY_INPLACE),
+        kind,
+        getattr(dispatcher, "runtime", None).path
+        if kind == "s600ops"
+        else dispatcher.library.root,
+    )
     return dispatcher
