@@ -217,7 +217,7 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     "iluvatar": 578,
     # The P800 survey excludes recursive eigvals and invalid LDL factors.
     # See KUNLUNXIN_FLAGGEMS_MEASURED for the admission criteria.
-    "kunlunxin": 252,
+    "kunlunxin": 256,
     # Includes the C550 AMP routes (including BCE), ReLU and pointwise routes.
     "metax": 588,
     # 0: the apple conf routes no operator to FlagGems -- its native MPSGraph
