@@ -20,6 +20,76 @@ import types
 from . import runtime
 
 
+def fill_uniform(out, low, high, seed: int, offset: int):
+    """Use the caller's reservation without touching the default generator."""
+    import triton
+    from flag_gems.ops.uniform import UNROLL, uniform_kernel
+
+    target = out if out.is_contiguous() else out.contiguous()
+    count = target.numel()
+
+    def grid(meta):
+        return (triton.cdiv(count, meta["BLOCK"] * UNROLL),)
+
+    uniform_kernel[grid](target, count, seed, offset, low, high)
+    if target is not out:
+        out.copy_(target)
+    return out
+
+
+def fill_randn(out, seed: int):
+    """Fill a Hygon tensor using a seed reserved from the caller's generator."""
+    import torch
+    import triton
+    from flag_gems.ops.randn import UNROLL, randn_kernel
+
+    complex_output = out.is_complex()
+    parts = torch.view_as_real(out) if complex_output else out
+    count = parts.numel()
+
+    def grid(meta):
+        return (triton.cdiv(count, meta["BLOCK"] * UNROLL),)
+
+    randn_kernel[grid](parts, count, seed, 0)
+    if complex_output:
+        # PyTorch's complex standard normal has variance 1/2 per component.
+        return torch.view_as_complex(parts * (2**-0.5))
+    return out
+
+
+def fill_low_precision_uniform(samples, levels):
+    """Fill a flat view with a uniform grid of exactly representable values."""
+    import torch
+    import triton
+    from flag_gems.ops.mul import _launch_scalar
+    from flag_gems.ops.randint import randint_kernel
+    from flag_gems.runtime import torch_device_fn
+    from flag_gems.utils.random_utils import philox_backend_seed_offset
+
+    from torch_fl.native_host import _hosts
+
+    count = samples.numel()
+    block = 128
+    with torch_device_fn.device(samples.device):
+        if not count:
+            philox_backend_seed_offset(0)
+            return samples
+        integers = torch.empty_like(samples)
+        draw = _hosts.resolve(randint_kernel) if _hosts is not None else randint_kernel
+        scale = _hosts.resolve(_launch_scalar) if _hosts is not None else _launch_scalar
+        # Keep the published rand/randint reservation of one counter per group of four samples.
+        seed, offset = philox_backend_seed_offset(triton.cdiv(count, 4))
+        draw[(triton.cdiv(count, block * 4),)](
+            integers, count, levels, seed, offset, block
+        )
+        # A power-of-two modulus is unbiased. Both the integers and their
+        # scaled values are exactly representable in the destination type.
+        # Both buffers are flat device tensors. Launch directly because PPU's
+        # public multiply rejects the FlagOS device alias.
+        scale(integers, 1.0 / levels, samples, samples.dtype)
+    return samples
+
+
 def _is_philox_binding(func) -> bool:
     """Is ``func`` the bridge's patched seed function, from any torch_fl copy?"""
     handle = getattr(func, "__self__", None)

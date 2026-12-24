@@ -22,10 +22,7 @@ Covers three invariants required for ``FSDP + torch.compile`` on ``flagos``:
    ``CUDADeviceVariable.create`` accepts ``flagos`` / ``privateuseone`` devices
    without raising ``ValueError: Expected a cuda device, but got: flagos:0`` or
    introducing graph breaks.
-2. ``torch_fl.accelerator.hygon._dcu_compat._hip_total_memory`` restores the
-   caller's active HIP device after calling ``hipSetDevice(device_index)`` for
-   ``hipMemGetInfo``, so ``FlagOSDeviceInterface.Worker.get_device_properties``
-   probing ``range(device_count())`` never leaves rank 0 bound to device N-1.
+2. HIP memory probes use the requested index without switching devices.
 3. ``ProcessGroupFlagOS`` collective entrypoints and ``_HostStagedGloo._run``
    are marked ``@torch._dynamo.disable`` so skipped FSDP runtime hooks never
    trigger Dynamo tracing inside collective staging/view helpers.
@@ -327,82 +324,21 @@ class TestCudaGetDeviceIndexForFlagos:
         torch.testing.assert_close(compiled(inp), inp * 2.0)
 
 
-class _FakeHipDriver:
-    def __init__(
-        self,
-        current_device: int = 0,
-        has_get_device: bool = True,
-        get_device_ret: int = 0,
-        meminfo_ret: int = 0,
-        meminfo_raises: bool = False,
-        total_bytes: int = 64 * 1024**3,
-    ):
-        self.current_device = current_device
-        self.set_device_calls = []
-        self._has_get_device = has_get_device
-        self._get_device_ret = get_device_ret
-        self._meminfo_ret = meminfo_ret
-        self._meminfo_raises = meminfo_raises
-        self._total_bytes = total_bytes
-        if has_get_device:
-            self.hipGetDevice = self._hip_get_device
+def test_hip_memory_scan_preserves_current_device():
+    dcu = _load_dcu_compat_isolated()
 
-    def _hip_get_device(self, dev_ptr):
-        ctypes.cast(
-            dev_ptr, ctypes.POINTER(ctypes.c_int)
-        ).contents.value = self.current_device
-        return self._get_device_ret
+    class Hip:
+        def hipSetDevice(self, index):
+            pytest.fail("memory probes must not switch devices")
 
-    def hipSetDevice(self, idx):
-        self.set_device_calls.append(idx)
-        self.current_device = idx
-        return 0
+        def hipDeviceTotalMem(self, out, index):
+            if index == 2:
+                raise OSError("device unavailable")
+            ctypes.cast(out, ctypes.POINTER(ctypes.c_size_t))[0] = (index + 1) << 30
+            return 0
 
-    def hipMemGetInfo(self, free_ptr, total_ptr):
-        if self._meminfo_raises:
-            raise OSError("hipMemGetInfo failed")
-        ctypes.cast(free_ptr, ctypes.POINTER(ctypes.c_size_t)).contents.value = (
-            self._total_bytes // 2
-        )
-        ctypes.cast(
-            total_ptr, ctypes.POINTER(ctypes.c_size_t)
-        ).contents.value = self._total_bytes
-        return self._meminfo_ret
-
-
-class TestDcuHipTotalMemoryDeviceRestore:
-    def test_probe_restores_previous_device_across_multi_device_scan(self):
-        dcu = _load_dcu_compat_isolated()
-        hip = _FakeHipDriver(current_device=0)
-        for i in range(2):
-            total = dcu._hip_total_memory(hip, i)
-            assert total == 64 * 1024**3
-        assert hip.current_device == 0
-        assert hip.set_device_calls == [0, 0, 1, 0]
-
-    def test_probe_restores_previous_device_when_meminfo_fails_or_raises(self):
-        dcu = _load_dcu_compat_isolated()
-
-        hip_err = _FakeHipDriver(current_device=0, meminfo_ret=1)
-        assert dcu._hip_total_memory(hip_err, 1) == 0
-        assert hip_err.current_device == 0
-        assert hip_err.set_device_calls == [1, 0]
-
-        hip_exc = _FakeHipDriver(current_device=0, meminfo_raises=True)
-        assert dcu._hip_total_memory(hip_exc, 1) == 0
-        assert hip_exc.current_device == 0
-        assert hip_exc.set_device_calls == [1, 0]
-
-    def test_probe_skips_restore_when_get_device_unavailable_or_fails(self):
-        dcu = _load_dcu_compat_isolated()
-
-        hip_no_getter = _FakeHipDriver(current_device=3, has_get_device=False)
-        assert dcu._hip_total_memory(hip_no_getter, 1) == 64 * 1024**3
-        assert hip_no_getter.set_device_calls == [1]
-
-        hip_bad_getter = _FakeHipDriver(current_device=3, get_device_ret=1)
-        assert dcu._hip_total_memory(hip_bad_getter, 1) == 64 * 1024**3
-        assert hip_bad_getter.set_device_calls == [1]
+    hip = Hip()
+    assert [dcu._hip_total_memory(hip, i) for i in range(3)] == [1 << 30, 2 << 30, 0]
 
 
 def test_process_group_flagos_collectives_are_dynamo_disabled():

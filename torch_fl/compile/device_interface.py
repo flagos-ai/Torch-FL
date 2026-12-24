@@ -1036,13 +1036,9 @@ def register_flagos_device_interface() -> None:
     has_cuda_runtime = platform_profile().is_cuda_like and _torch_has_cuda_kernels()
     if device_type != "cuda" or not has_cuda_runtime:
         register_interface_for_device(device_type, FlagOSDeviceInterface)
-    # Inductor's runtime launcher (`triton_heuristics.get_device_interface`)
-    # rewrites `"hip"` -> `"cuda"` before calling `get_interface_for_device`,
-    # so a DCU wheel over a CPU-only torch (`device_type == "hip"`,
-    # `_torch_has_cuda_kernels() == False`) resolves `"cuda"` too.
-    launcher_device_type = device_type.replace("hip", "cuda")
-    if launcher_device_type != device_type and not has_cuda_runtime:
-        register_interface_for_device(launcher_device_type, FlagOSDeviceInterface)
+    # Inductor resolves HIP launchers through its CUDA interface alias.
+    if device_type == "hip" and not _torch_has_cuda_kernels():
+        register_interface_for_device("cuda", FlagOSDeviceInterface)
 
     # torch.utils._triton caches this result and may have been queried during
     # torch import, before torch_fl registered PrivateUse1. Invalidate it after

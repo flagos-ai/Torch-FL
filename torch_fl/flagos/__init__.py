@@ -23,10 +23,42 @@ from .._platform import build_info, detect_platform
 from ..compat import triton as _triton_compat
 
 from . import _streams
+from ._acl_graph import ACLGraph
+from ._cuda_graph import CUDAGraph
 from . import meta  # noqa: F401
+from ._cuda_graph import is_current_stream_capturing
+from ._streams import get_raw_stream
 
 
 _initialized = False
+
+
+def to_cuda_dlpack(tensor: torch.Tensor):
+    """Export a zero-copy CUDA DLPack capsule on NVIDIA Native Host.
+
+    The capsule owns the tensor's storage and preserves shape, strides and the
+    data address. Consume it once. Order the consumer on the producing stream,
+    available through `torch.flagos.get_raw_stream(tensor.device)`, or use
+    events to order work on a different stream. Keep the consumer's tensor live
+    until its asynchronous work has completed and avoid resizing the shared storage.
+    """
+    if detect_platform() != "cuda" or not hasattr(
+        _C, "_is_current_cuda_stream_capturing"
+    ):
+        raise NotImplementedError("CUDA DLPack export requires NVIDIA Native Host")
+    if not isinstance(tensor, torch.Tensor) or tensor.device.type != "flagos":
+        raise TypeError("CUDA DLPack export expects a FlagOS tensor")
+    if (
+        tensor.layout != torch.strided
+        or tensor.is_quantized
+        or tensor.requires_grad
+        or tensor.is_conj()
+        or tensor.is_neg()
+    ):
+        raise ValueError(
+            "CUDA DLPack export requires a detached strided tensor without view bits"
+        )
+    return torch.utils.dlpack.to_dlpack(_C._flagos_to_cuda_view(tensor))
 
 
 def _platform() -> str:
@@ -284,7 +316,7 @@ def reset_peak_memory_stats(device=None):
 class Stream(torch.cuda.Stream):
     """Create a stream for the wheel's device runtime.
 
-    On Hygon and MUSA, the public constructor returns a ``torch.Stream`` backed
+    On Hygon, MetaX and MUSA, the public constructor returns a ``torch.Stream`` backed
     by the PrivateUse1 guard for use with APIs such as ``Tensor.record_stream``.
     """
 
@@ -292,7 +324,7 @@ class Stream(torch.cuda.Stream):
         if (
             cls is Stream
             and not kwargs
-            and _platform() in {"dcu", "musa"}
+            and _platform() in {"dcu", "metax", "musa"}
             and hasattr(_C, "_get_native_current_raw_stream")
         ):
             # FSDP passes the object directly to Tensor.record_stream. The
@@ -618,6 +650,11 @@ def current_stream(device=None):
     return _real_current_stream(device)
 
 
+def set_stream(stream) -> None:
+    """Select the current stream for its device. Passing None is a no-op."""
+    _streams.set_stream(stream)
+
+
 def stream(s):
     """Select a stream for the region and restore the previous stream on exit."""
     return _streams.stream_scope(s)
@@ -887,7 +924,10 @@ __all__ = [
     "get_amp_supported_dtype",
     "Stream",
     "Event",
+    "CUDAGraph",
+    "ACLGraph",
     "current_stream",
+    "set_stream",
     "stream",
     "default_generators",
     "empty_cache",
@@ -897,6 +937,9 @@ __all__ = [
     "mem_get_info",
     "reset_peak_memory_stats",
     "get_device_properties",
+    "get_raw_stream",
+    "is_current_stream_capturing",
+    "to_cuda_dlpack",
     "_utils",
 ]
 

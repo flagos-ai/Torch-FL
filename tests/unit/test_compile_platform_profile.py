@@ -798,6 +798,26 @@ def test_cuda_wheel_without_cuda_kernels_claims_the_reported_cuda_name(
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("has_cuda_kernels", [False, True])
+def test_hygon_registers_the_inductor_cuda_alias_on_cpu_torch(
+    monkeypatch, has_cuda_kernels
+):
+    from torch_fl.compile import device_interface as di
+
+    _set_accelerator(monkeypatch, "hygon")
+    monkeypatch.setattr(di, "platform_profile", lambda: pp._DCU_PROFILE)
+    monkeypatch.setattr(di, "_torch_has_cuda_kernels", lambda: has_cuda_kernels)
+    registered = _capture_registrations(di, monkeypatch)
+    di.register_flagos_device_interface()
+
+    assert registered["hip"] is di.FlagOSDeviceInterface
+    if has_cuda_kernels:
+        assert "cuda" not in registered
+    else:
+        assert registered["cuda"] is di.FlagOSDeviceInterface
+
+
+@pytest.mark.anyplatform
 def test_stock_cuda_interface_leaves_exchange_device_on_cuda(as_cuda, monkeypatch):
     """On a CUDA build the stock `exchange_device` is correct and stays untouched.
 

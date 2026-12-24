@@ -134,8 +134,8 @@ def test_the_space_the_tuner_is_given_fits_the_device():
 
     The fit is spied on rather than ``LibTuner.run``: the wrapper hands the
     declared list back before it returns, so a repaired space is visible only on
-    the way in, and the declared list on the way in is what says whether the
-    refusal this shape raises was computed to be repairable. The arithmetic is
+    the way in. A successful tuner can still discard failed candidates, so
+    check the space even when no exception escapes. The arithmetic is
     written out here rather than called from the module under test, so "fits" is
     not being asserted in the fix's own terms.
     """
