@@ -50,6 +50,17 @@ Each contract has a support module (`profiler_support.py`, `amp_support.py`) hol
 
 Both support modules share `platform_support.detect_platform()` and must not import torch at module scope: they are loaded as pytest plugins before `torch_fl` preloads its device assets, and importing torch first breaks the required library initialization order.
 
+### Device backend smoke contract
+
+Run `python -m pytest tests/integration/common/test_device_backend_contract.py`
+on each installed wheel. The public-method smoke case checks only that calls
+return. The other cases gate placement, metadata, transfers, indexing,
+mutation and gradients against deterministic CPU inputs. A missing device
+is an environment prerequisite failure, never evidence of a passing operator.
+On two-card hosts also run `tests/integration/ops/test_multi_device_placement.py`
+for nonzero allocation and mixed-device rejection. Record unavailable second
+cards separately. Optional dtype surveys are diagnostics outside this gate.
+
 ### Platform Detection
 
 Test filtering is automatic: `conftest.py` detects the active platform from the wheel's build record (`_build_config.py`, plus the `PPU_SDK` environment or the `lib_thead/` bundle for wheels that predate PPU's own record value), `lib/flagos_platform`, or the name of the conf `torch_fl.backend_config_path()` reports, and skips tests marked for unavailable backends.
