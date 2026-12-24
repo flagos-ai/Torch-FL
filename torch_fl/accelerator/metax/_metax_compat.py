@@ -400,6 +400,12 @@ def _patch_registered_device():
         torch.cuda.Event = flagos.Event
     if getattr(flagos, "Stream", None) is not None:
         torch.cuda.Stream = flagos.Stream
+    # CPU PyTorch's CUDA StreamContext calls set_stream on entry and exit.
+    # Use the guard-backed setter for both the side stream and saved view.
+    if not hasattr(getattr(torch, "_C", None), "_cuda_setStream") and hasattr(
+        getattr(flagos, "_C", None), "_get_native_current_raw_stream"
+    ):
+        torch.cuda.set_stream = flagos.set_stream
 
     memory_stats = getattr(flagos, "memory_stats", None)
     if memory_stats is not None:
@@ -576,10 +582,10 @@ def patch_torch_cuda_for_metax():
 
     torch.cuda.synchronize = _metax_synchronize
     torch.cuda.current_stream = lambda device=None: _MetaxStreamShim(
-        _device_index(device)
+        _current_device() if device is None else _device_index(device)
     )
     torch.cuda.default_stream = lambda device=None: _MetaxStreamShim(
-        _device_index(device)
+        _current_device() if device is None else _device_index(device)
     )
 
     # Inductor's autotuner constructs torch.cuda.Event directly. Its default
