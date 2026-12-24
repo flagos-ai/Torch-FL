@@ -393,16 +393,13 @@ Group 7's three failures are `test_flaggems_conf_consistency.py`
 `backends_mthreads.conf` on the same tree, so they are pre-existing and unrelated to
 integer division or to the promoted routes.
 
-Group 8 needs the manifest's own `-k` filter. Without it the suite reports 8
-`TestRngSeedSource` failures on this host, all from the runner's broken muRAND:
-`torch.empty(8).normal_()` raises `murandGenerateNormal failed: LAUNCH_FAILURE`,
-the generator path raises `murand normal stream sync failed`, and `randperm`
-raises err 700 (illegal memory access). The device RNG itself is healthy
-(`torch.randn(1024, device='flagos:0')` has `std ≈ 1.0` on all 8 devices), the
-same 8 failures appear with the previous conf stashed in, and the upstream MUSA CI
-job reports the identical "80 passed, 37 deselected" on the same image. The
-manifest already documents this as a driver/toolkit/image regression rather than a
-`torch_fl` defect.
+Group 8 used a manifest `-k` filter. In the historical run without it,
+`TestRngSeedSource` reported 8 failures, including `murand normal stream sync
+failed` for a CPU tensor with a FlagOS generator. The device control
+(`torch.randn(1024, device='flagos:0')`) had `std ≈ 1.0` on all 8 devices.
+The native MUSA RNG now checks the tensor device before reserving a FlagOS
+seed, and the manifest runs the shared RNG selection. See
+[#482](https://github.com/flagos-ai/Torch-FL/issues/482).
 
 Group 7 is run with `FLAGOS_USE_FLAGGEMS=1`, matching
 `.github/scripts/set_env_mthreads.sh`: the group's marker expression does not

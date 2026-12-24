@@ -6,6 +6,7 @@
 #include <ATen/Context.h>
 #include <ATen/EmptyTensor.h>
 #include <ATen/Operators.h>
+#include <ATen/TensorIndexing.h>
 #include <ATen/ops/empty_ops.h>
 #include <ATen/ops/contiguous_ops.h>
 #include <c10/core/GradMode.h>
@@ -20,6 +21,7 @@
 #include <cmath>
 #include <limits>
 #include <sstream>
+#include <utility>
 
 #include "host_abi.h"
 namespace py = pybind11;
@@ -128,16 +130,17 @@ inline HostIntList Slice(const HostIntList& values, std::optional<int64_t> start
     result.push_back(values.get(i));
   return result;
 }
-std::vector<std::string> dtype_names;
-std::vector<c10::IValue> module_globals;
-std::vector<int64_t> kernel_slots, pointwise_slots, foreign_slots;
+// The generated binding and host bodies share one set of slots per module.
+inline std::vector<std::string> dtype_names;
+inline std::vector<c10::IValue> module_globals;
+inline std::vector<int64_t> kernel_slots, pointwise_slots, foreign_slots;
 using LaunchApi = flagos::native_host::Launch;
-LaunchApi launch_api = nullptr;
+inline LaunchApi launch_api = nullptr;
 using PointwiseApi = flagos::native_host::Pointwise;
-PointwiseApi pointwise_api = nullptr;
-flagos::native_host::PointwiseAt pointwise_at_api = nullptr;
-flagos::native_host::PointwiseLaunch pointwise_launch_api = nullptr;
-flagos::native_host::Foreign foreign_api = nullptr;
+inline PointwiseApi pointwise_api = nullptr;
+inline flagos::native_host::PointwiseAt pointwise_at_api = nullptr;
+inline flagos::native_host::PointwiseLaunch pointwise_launch_api = nullptr;
+inline flagos::native_host::Foreign foreign_api = nullptr;
 inline c10::IValue ForeignPacked(int64_t slot, std::initializer_list<c10::IValue> args,
                                  std::initializer_list<flagos::native_host::Keyword> kwargs) {
   TORCH_CHECK(foreign_api, "foreign host ABI is not bound");
@@ -288,6 +291,23 @@ inline at::Tensor TensorValue(const HostIntList& value, std::optional<int64_t> d
                               std::optional<c10::Device> device, bool requires_grad) {
   return TensorValue(value.vec(), dtype, device, requires_grad);
 }
+inline double ScalarFloat(const at::Scalar& value) {
+  TORCH_CHECK_TYPE(!value.isComplex(), "float() argument must be a real number");
+  return value.toDouble();
+}
+inline int64_t ScalarInt(const at::Scalar& value) {
+  TORCH_CHECK_TYPE(!value.isComplex(), "int() argument must be a real number");
+  TORCH_CHECK(!value.isFloatingPoint() || !(value.toDouble() >= 0x1p63),
+              "int() argument is outside the int64 range");
+  return value.toLong();
+}
+inline bool Truth(const at::Scalar& value) {
+  return value.isComplex() ? value.toComplexDouble() != c10::complex<double>{}
+                           : value.toBool();
+}
+inline void AssignFullSlice(at::Tensor target, const at::Scalar& value) {
+  target.index_put_({at::indexing::Ellipsis}, value);
+}
 using HostGridMeta = flagos::native_host::GridMetadata;
 inline std::optional<int64_t> FindGridMetadata(const HostGridMeta& meta,
                                                const std::string& key) {
@@ -321,11 +341,17 @@ inline c10::List<c10::IValue> AnyList(std::initializer_list<c10::IValue> values)
   for (const auto& v : values) out.push_back(v);
   return out;
 }
-inline c10::IValue Invoke(const std::string& name, std::vector<c10::IValue> stack,
-                          const std::string& overload = "") {
+inline std::vector<c10::IValue> InvokeStack(const std::string& name,
+                                          std::vector<c10::IValue> stack,
+                                          const std::string& overload) {
   auto op = c10::Dispatcher::singleton().findSchemaOrThrow(name.c_str(), overload.c_str());
   op.callBoxed(&stack);
-  return stack.empty() ? c10::IValue() : stack.back();
+  return stack;
+}
+inline c10::IValue Invoke(const std::string& name, std::vector<c10::IValue> stack,
+                          const std::string& overload = "") {
+  auto results = InvokeStack(name, std::move(stack), overload);
+  return results.empty() ? c10::IValue() : std::move(results.back());
 }
 template <class T>
 T Get(const c10::List<T>& values, int64_t index) {
