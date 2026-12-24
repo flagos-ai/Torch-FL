@@ -319,7 +319,7 @@ def install_ilu_cuda_shim():
     # flagos owns real event and stream objects over the same runtime.
     cuda.Event = flagos.Event
     cuda.Stream = flagos.Stream
-    capture_query = getattr(flagos, "is_current_stream_capturing", lambda: False)
+    capture_query = getattr(flagos, "_compat_stream_capture", lambda: False)
     cuda.is_current_stream_capturing = capture_query
     graphs_mod = getattr(cuda, "graphs", None)
     if graphs_mod is not None:

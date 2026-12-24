@@ -526,18 +526,18 @@ PrivScaledDotProductEfficientAttentionKernelGcu(
   // the honest answer.
   auto logsumexp =
       at::empty({batch, heads, 0}, query.options().dtype(at::kFloat));
-  // The output slots the vendor op does not write -- logsumexp (it is left
-  // untouched in the `compute_log_sumexp=false` configuration that reaches here),
-  // cum_seq_q, cum_seq_k, philox_seed, philox_offset and debug_attn_mask on the
-  // Flash entry point, seed and offset on the Efficient one -- still have to be
-  // described, and a shared 1-element scratch is what the vendor op was measured
-  // accepting (measured: it does not validate the shape of a slot it does not
-  // write, and a `(1,)` fp32 scratch in the logsumexp position changes neither
-  // the status nor the output of either entry point).
+  auto logsumexp_scratch =
+      at::empty({batch, heads, seq}, query.options().dtype(at::kFloat));
+  // The output slots the vendor op does not write still have to be described.
+  // gcu400 topsop checks that the logsumexp slot is rank 3 or 4 even when
+  // `compute_log_sumexp=false` leaves it untouched, so that slot gets a
+  // canonical `(B, H, S)` fp32 tensor; the others keep the shared 1-element
+  // scratch.
   auto scratch = at::empty({1}, query.options());
 
   TopsatenTensorWrapper t_q(query), t_k(key), t_v(value);
   TopsatenTensorWrapper t_out(out), t_scratch(scratch);
+  TopsatenTensorWrapper t_logsumexp_scratch(logsumexp_scratch);
 
   topsatenScalar_t scale_arg = ToTopsatenScalar(scale_value, at::kFloat);
   topsatenPhiloxState_t philox{};
@@ -562,7 +562,8 @@ PrivScaledDotProductEfficientAttentionKernelGcu(
     std::tuple<
         topsatenTensor&, topsatenTensor&, topsatenTensor&, topsatenTensor&>
         outs{
-            t_out.get(), t_scratch.get(), t_scratch.get(), t_scratch.get()};
+            t_out.get(), t_logsumexp_scratch.get(), t_scratch.get(),
+            t_scratch.get()};
     EXEC_TOPSATEN_CMD(
         topsatenScaledDotProductEfficientAttention,
         out,
@@ -590,8 +591,8 @@ PrivScaledDotProductEfficientAttentionKernelGcu(
         topsatenTensor&, topsatenTensor&, topsatenTensor&, topsatenTensor&,
         int64_t&, int64_t&, topsatenTensor&, topsatenTensor&, topsatenTensor&>
         outs{
-            t_out.get(),     t_scratch.get(), t_scratch.get(), t_scratch.get(),
-            max_q,           max_k,           t_scratch.get(), t_scratch.get(),
+            t_out.get(), t_logsumexp_scratch.get(), t_scratch.get(),
+            t_scratch.get(), max_q, max_k, t_scratch.get(), t_scratch.get(),
             t_scratch.get()};
 
     EXEC_TOPSATEN_CMD(

@@ -89,7 +89,7 @@ def _install_musa_flaggems_compat(flagos) -> None:
     ):
         setattr(musa, name, getattr(flagos, name))
     musa.is_current_stream_capturing = getattr(
-        flagos, "is_current_stream_capturing", lambda: False
+        flagos, "_compat_stream_capture", lambda: False
     )
 
     def _get_device_capability(device=None):
@@ -227,9 +227,15 @@ def _install_musa_flaggems_compat(flagos) -> None:
         torch_musa.get_device_properties = flagos.get_device_properties
         torch_musa.get_device_name = musa.get_device_name
         torch_musa.get_device_capability = musa.get_device_capability
-        torch_musa._MUSAC = types.SimpleNamespace(
-            _musa_getCurrentRawStream=flagos._C._get_musa_current_raw_stream
+        # FlagGems 5.5 imports the stream getter from the submodule directly.
+        # Keep that import on the same shim as attribute access.
+        musac = types.ModuleType("torch_musa._MUSAC")
+        musac.__spec__ = importlib.machinery.ModuleSpec(
+            musac.__name__, loader=None, origin="torch_fl_shim"
         )
+        musac._musa_getCurrentRawStream = flagos._C._get_musa_current_raw_stream
+        torch_musa._MUSAC = musac
+        sys.modules[musac.__name__] = musac
         torch_musa.musa = musa
         torch_musa.__path__ = list(search_locations or ())
         torch_musa.__spec__ = importlib.machinery.ModuleSpec(
@@ -280,6 +286,9 @@ def install_tsingmicro_runtime_alias(flagos) -> None:
     if getattr(getattr(installed, "__spec__", None), "origin", None) == "torch_fl_shim":
         return
     txda = types.ModuleType("torch.txda")
+    txda.is_current_stream_capturing = getattr(
+        flagos, "_compat_stream_capture", lambda: False
+    )
 
     # Straight proxies to the flagos device module.
     for name in (
@@ -294,7 +303,6 @@ def install_tsingmicro_runtime_alias(flagos) -> None:
         "stream",
         "Stream",
         "Event",
-        "is_current_stream_capturing",
         "default_generators",
         "empty_cache",
         "mem_get_info",
@@ -413,7 +421,7 @@ def install_gcu_device_probes(flagos) -> None:
     torch.cuda.get_device_properties = flagos.get_device_properties
     torch.cuda.get_device_capability = device_capability
     torch.cuda._lazy_init = lambda: None
-    capture_query = getattr(flagos, "is_current_stream_capturing", lambda: False)
+    capture_query = getattr(flagos, "_compat_stream_capture", lambda: False)
     torch.cuda.is_current_stream_capturing = capture_query
     graphs_mod = getattr(torch.cuda, "graphs", None)
     if graphs_mod is not None:

@@ -34,6 +34,15 @@ static at::Tensor PackComplex(const at::Tensor& real, const at::Tensor& imag) {
   return output;
 }
 
+static at::Tensor PhysicalConj(const at::Tensor& tensor) {
+  // The ACLNN real negation used for the imaginary component has a rank limit.
+  const bool flatten = tensor.dim() > 8;
+  auto input = flatten ? tensor.reshape({-1}) : tensor;
+  auto [real, imag] = ComplexParts(input);
+  auto output = PackComplex(real, -imag);
+  return flatten ? output.reshape(tensor.sizes()) : output;
+}
+
 static at::Tensor ComplexMagnitude(const at::Tensor& real, const at::Tensor& imag) {
   auto high = at::maximum(at::abs(real), at::abs(imag));
   auto low = at::minimum(at::abs(real), at::abs(imag));

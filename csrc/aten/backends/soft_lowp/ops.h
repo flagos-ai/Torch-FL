@@ -30,6 +30,21 @@ class DispatchSuppressionGuard {
   bool previous_;
 };
 
+at::Tensor ScaledMm(
+    const at::Tensor& self, const at::Tensor& mat2,
+    const at::Tensor& scale_a, const at::Tensor& scale_b,
+    const std::optional<at::Tensor>& bias,
+    const std::optional<at::Tensor>& scale_result,
+    std::optional<at::ScalarType> out_dtype, bool use_fast_accum);
+
+at::Tensor& ScaledMmOut(
+    const at::Tensor& self, const at::Tensor& mat2,
+    const at::Tensor& scale_a, const at::Tensor& scale_b,
+    const std::optional<at::Tensor>& bias,
+    const std::optional<at::Tensor>& scale_result,
+    std::optional<at::ScalarType> out_dtype, bool use_fast_accum,
+    at::Tensor& out);
+
 at::Tensor Mm(const at::Tensor& self, const at::Tensor& mat2);
 
 // The ordinary-dtype mm/bmm computation, with the conf out of the loop:
