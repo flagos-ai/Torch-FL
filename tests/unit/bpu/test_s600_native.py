@@ -294,9 +294,10 @@ def test_f16_unsupported_ops_raise_instead_of_falling_back():
 
 
 def test_shape_past_the_largest_bucket_raises():
-    # The current s600-ops tables stop at 49152 elements; stay well past that
-    # so the test keeps exercising the strict bucket error as tables grow.
-    x = torch.randn(131072, dtype=torch.float32)
+    # s600-ops 5a9fde5 added a 131072 bucket for some kernels; stay well past
+    # any current table so the test keeps exercising the strict bucket error
+    # as tables grow.
+    x = torch.randn(1 << 20, dtype=torch.float32)
     with pytest.raises(RuntimeError, match="exceeds the largest"):
         torch.relu(_dev(x))
     with pytest.raises(RuntimeError, match="exceeds the largest"):

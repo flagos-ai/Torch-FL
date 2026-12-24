@@ -328,7 +328,9 @@ fp16 mm, runtime shared-image fix, VPU reduce/softmax/bmm helpers):
   `bmm`, `_safe_softmax`, plus the view/copy metadata ops.
 - **First-call cost:** with `s600-ops f8ab819`+ the TAE fast
   `weight_prepare` (168 s → 0.63 s) and the runtime capacity fix
-  (`3fe1f56`), first prefill dropped from 171 s to **1.92 s**. The LRU-256
+  (`3fe1f56`), first prefill dropped from 171 s to **1.70–1.72 s** on
+  `5a9fde5` (the VPU bmm/softmax/reduce optimizations also cut warm prefill
+  and decode; see the performance section). The LRU-256
   cache keeps a full model's weights, so subsequent prefill/decode steps
   reuse them.
 - **Prompt length > 16:** `mm` now chunks any M into 16-row blocks
@@ -342,16 +344,18 @@ Before this layer (only the 34 elementwise ops), the strict path stopped at
 
 ## Tests
 
-Board result with `s600-ops 3fe1f56`:
+Board result with `s600-ops 5a9fde5`:
 
 ```
 pytest tests/unit/bpu/test_s600_native.py -q
-250 passed, 14 warnings in 5.48s
+250 passed, 14 warnings in 5.49s
 
 pytest tests/unit/bpu/ -q        # clean HOME/PYTHONPATH (see note)
-338 passed, 15 skipped, 32 warnings in 13.12s
+338 passed, 15 skipped, 32 warnings in 13.10s
 ```
 
+`test_shape_past_the_largest_bucket_raises` uses 1<<20 elements because
+`s600-ops 5a9fde5` added a 131072 bucket for some kernels.
 `test_s600_native.py` includes the 228 elementwise tests, all small ops
 (embedding/index_select, cat, factories, mask/where/compare, any/all,
 isin/bitwise/cumsum, sampling reductions, int64 and bool binary, mixed
@@ -371,77 +375,82 @@ Host pure-Python tests (`test_conf_registration_consistency`,
 ## Performance (Qwen3-0.6B, board)
 
 All numbers below are unprofiled `time.perf_counter` around a Qwen3-0.6B
-fp16 prefill(16 tokens) / decode step on the board with `s600-ops 3fe1f56`
-(runtime task-budgeted binding cache: 640 bindings/900 tasks) and the
-default settings (`FLAGOS_S600_HOST_MAX_ELEMS=0`, copy threshold 16 KB).
-The per-op table is a `TorchDispatchMode` profile; its total is ~20% higher
-than unprofiled wall time because it measures every top-level op in Python.
+fp16 prefill(16 tokens) / decode step on the board with `s600-ops 5a9fde5`
+(runtime task-budgeted binding cache: 640 bindings/900 tasks; faster bmm,
+fused softmax and cacheable reduce) and the default settings
+(`FLAGOS_S600_HOST_MAX_ELEMS=0`, copy threshold 16 KB). The per-op table is
+a `TorchDispatchMode` profile; its total is ~20% higher than unprofiled wall
+time because it measures every top-level op in Python.
 
-| phase | before elementwise work | final default | opt-in host fast path (`HOST_MAX=4096`) |
+| phase | before elementwise work | `3fe1f56` default | `5a9fde5` default |
 |---|---|---|---|
-| first prefill (TAE weight prepare) | 171.3 s | **1.93–1.99 s** | 1.86 s |
-| warm prefill (16 tokens) | 4.02 s | **1.19–1.33 s** (run-to-run noise) | 1.23 s |
-| decode step | 1.54–1.70 s | **0.63–0.65 s** | **0.50–0.51 s** |
-| `argmax` [1,151936] f32 | 12.8 ms | **0.57 ms** isolated | 0.57 ms isolated |
+| first prefill (TAE weight prepare) | 171.3 s | 1.92 s | **1.70–1.72 s** |
+| warm prefill (16 tokens) | 4.02 s | 1.19–1.33 s | **0.94–1.05 s** |
+| decode step | 1.54–1.70 s | 0.63–0.65 s | **0.566–0.587 s** (first step ~0.67–0.70 s) |
+| `argmax` [1,151936] f32 | 12.8 ms | 0.57 ms isolated | 0.57 ms isolated |
 
-The 0.63–0.65 s decode has a first-step ~0.74 s (allocator warm-up) and
-steady-state 0.630–0.645 s. The `s600-ops f8ab819` TAE `weight_prepare` cut
-the first-call cost 168 s → 0.63 s; `3fe1f56` fixed the 4-binding limit so
-decode `mm` moved from 529 ms (old `f8ab819`) to **~172–196 ms** (197 calls,
-~0.9–1.0 ms/call), while prefill `mm` is ~285–295 ms (~1.45 ms/call).
+The `s600-ops f8ab819` TAE `weight_prepare` cut the first-call cost
+168 s → 0.63 s; `3fe1f56` fixed the 4-binding limit; `5a9fde5` made the VPU
+`bmm` / fused softmax / cacheable reduce much faster:
+`bmm` prefill 294 → 84 ms, decode 71 → 35 ms; `_safe_softmax` prefill 48 →
+9 ms, decode 34 → 7 ms; `mean.dim` 42 → 35 ms prefill / 31 → 27 ms decode.
+OP-level decode `mm` remains ~180 ms (197 calls, ~0.9 ms/call).
 
-### Copy path threshold (with the binding fix)
+### Copy path threshold (with the `5a9fde5` library)
 
 | `FLAGOS_S600_COPY_MAX_BYTES` | warm prefill | decode |
 |---|---:|---:|
-| `0` (all ext) | 1.25–1.37 s | 0.75–0.81 s |
-| `16384` (16 KB, default) | **1.19–1.24 s** | **0.63–0.66 s** |
-| `32768` (32 KB) | 1.22–1.26 s | 0.64–0.66 s |
-| `65536` (64 KB) | 1.25–1.31 s | 0.64–0.68 s |
-| `262144` (256 KB) | 1.38–1.41 s | 0.66–0.70 s |
+| `0` (all ext) | 1.06 s | 0.67–0.72 s |
+| `16384` (16 KB, default) | **0.94 s** | **0.566–0.587 s** |
+| `32768` (32 KB) | 0.964 s | 0.569–0.592 s |
 
-The runtime capacity fix made ext fast for large buckets, but small decode
-tensors still win with the copy path (fixed session buffers, no per-call
-cache maintenance/rebind), while 32 KB+ tensors (prefill activations) stay on
-the zero-copy ext path. 16 KB is the default after this sweep (16/32 KB are
-within run-to-run noise; both beat 64 KB and ext).
+16 KB remains optimal: small decode buckets use the copy path (fixed session
+buffers, no per-call cache maintenance/rebind) while 32 KB+ tensors stay on
+the zero-copy ext path. `0` (all ext) is consistently 0.10–0.15 s slower on
+decode. `64 KB`/`256 KB` were 0.04–0.28 s slower on prefill.
 
-### Default decode profile (`TorchDispatchMode`, 794 ms; unprofiled 634 ms)
+### `5a9fde5` decode profile (`TorchDispatchMode`, 701 ms; unprofiled 569 ms)
 
 | op | n | total | avg |
 |---|---:|---:|---:|
-| `mm` | 197 | 189.0 ms | 960 µs |
-| `mul.Tensor` | 369 | 106.9 ms | 290 µs |
-| `bmm` | 56 | 71.2 ms | 1.27 ms |
-| `add.Tensor` | 226 | 62.1 ms | 275 µs |
-| `_safe_softmax` | 28 | 33.9 ms | 1.21 ms |
-| `mean.dim` | 113 | 31.2 ms | 276 µs |
-| `pow.Tensor_Scalar` | 113 | 30.3 ms | 268 µs |
-| `mul.Scalar` | 56 | 30.0 ms | 535 µs |
-| `_to_copy` (native cast) | 369 | 28.6 ms | 77 µs |
-| `rsqrt` | 113 | 27.4 ms | 243 µs |
-| `neg` | 56 | 16.6 ms | 297 µs |
-| views (`view`/`_unsafe_view`/`expand`/`t`) | 1123 | ~24 ms | ~21 µs |
-| `cat` | 113 | 7.7 ms | 68 µs |
-| `silu` (f16) | 28 | 7.6 ms | 270 µs |
-| `clone` (native copy) | 56 | **7.4 ms** | 132 µs |
+| `mm` | 197 | 179.7 ms | 912 µs |
+| `mul.Tensor` | 369 | 105.6 ms | 286 µs |
+| `add.Tensor` | 226 | 60.0 ms | 266 µs |
+| `bmm` | 56 | **34.5 ms** | 617 µs |
+| `pow.Tensor_Scalar` | 113 | 30.2 ms | 267 µs |
+| `mul.Scalar` | 56 | 29.6 ms | 529 µs |
+| `_to_copy` (native cast) | 369 | 27.0 ms | 73 µs |
+| `mean.dim` | 113 | 26.8 ms | 237 µs |
+| `rsqrt` | 113 | 26.3 ms | 233 µs |
+| `neg` | 56 | 16.3 ms | 290 µs |
+| views (`view`/`_unsafe_view`/`expand`/`t`) | 1123 | ~23 ms | ~20 µs |
+| `cat` | 113 | 7.5 ms | 67 µs |
+| `silu` (f16) | 28 | 7.5 ms | 268 µs |
+| `clone` (native copy) | 56 | 7.3 ms | 130 µs |
+| `_safe_softmax` (fused) | 28 | **7.1 ms** | 255 µs |
 
-Warm prefill profile (~1410 ms): `bmm` 300 ms, `mm` 293 ms, `mul.Tensor`
-264 ms, `add` 83 ms, `_safe_softmax` 49 ms, `_to_copy` 48 ms, `mean` 42 ms,
-`mul.Scalar` 33 ms, `pow` 32 ms, `neg` 31 ms, `rsqrt` 29 ms, `cat` 13 ms,
-`view` 10 ms, `clone` **9.8 ms**, `silu` 9 ms.
+Warm prefill profile (1110 ms): `mm` 288 ms, `mul.Tensor` 260 ms, `bmm`
+**84 ms**, `add` 78 ms, `_to_copy` 45 ms, `mean` 35 ms, `mul.Scalar` 31 ms,
+`pow` 31 ms, `neg` 29 ms, `rsqrt` 28 ms, `cat` 13 ms, `clone` 9.6 ms,
+`_safe_softmax` **9.1 ms**, `silu` 8.5 ms, `view` 10 ms.
+
+`mm` (180 ms) is now the single largest decode item, followed by
+`mul.Tensor` (106 ms) and `add` (60 ms); `bmm`/softmax/reduce are down to
+~35/7/27 ms. Remaining candidates are the same as the previous round:
+`_to_copy` (~27 ms, D2H+CPU cast+H2D), `mul.Scalar`'s transposed key
+materialisation (~30 ms, FillScratch over uncached flag0), and the
+elementwise VPU floor.
 
 **Clone fast path.** `clone` was 28.4 ms/decode (56 × 507 µs) because Qwen3
 GQA produces `[1,8,1,17,128].expand(1,8,2,17,128)` (stride 0 on dim 2): the
 non-contiguous clone path did a full host round-trip (`copy_strided_via_host`:
 D2H the 139 KB storage, CPU gather, H2D result). `bpu_copy.h::StridedCopy`
-now merges the dense trailing dims into one contiguous run and copies
-16 × 8.7 KB runs directly on the mapped memory, with one source
-invalidate and one destination clean per allocation (calling `::Memcpy` per
-run made the prefill variant slower because it flushed the whole allocation
-each time). Expanded clone dropped 742 µs → **107 µs** in isolation
-(contiguous clone is 100 µs); profile `clone` is 7.4 ms/decode and 9.8 ms
-warm prefill.
+now merges the dense trailing dims into one contiguous run and copies the
+runs directly on the mapped memory, with one source invalidate and one
+destination clean per allocation (calling `::Memcpy` per run made the prefill
+variant slower because it flushed the whole allocation each time). Expanded
+clone dropped 742 µs → **107 µs** in isolation (contiguous clone is 100 µs);
+profile `clone` is 7.3 ms/decode and 9.6 ms warm prefill.
 
 **`_to_copy` investigation.** `_to_copy` on BPU is not a scalar loop over
 flag0 memory: it is `self.contiguous()` (no-op for these contiguous inputs)
@@ -456,11 +465,11 @@ reads it strided from uncached flag0 memory (~0.5 ms of the 0.74 ms call);
 cache-staged transpose would save ~8–10 ms, left as future work.
 
 With the opt-in tiny-tensor host path the decode profile total was 659 ms
-(before the clone fast path; `clone` is now ~7 ms): `mm` 195 ms, `bmm`
-73 ms, `mul.Tensor` 55 ms, `_safe_softmax` 35 ms, `mean` 33 ms, `_to_copy`
-29 ms, `mul.Scalar` 26 ms, `add` 13 ms, `pow` 12 ms, views 24 ms, `silu`
-9 ms, `cat` 7 ms, `neg` 4 ms, `rsqrt` 3 ms (the last three drop because
-n≤4096 runs in C++).
+(before the clone/bmm/softmax fixes; `clone` is now ~7 ms): `mm` 195 ms,
+`bmm` 73 ms, `mul.Tensor` 55 ms, `_safe_softmax` 35 ms, `mean` 33 ms,
+`_to_copy` 29 ms, `mul.Scalar` 26 ms, `add` 13 ms, `pow` 12 ms, views
+24 ms, `silu` 9 ms, `cat` 7 ms, `neg` 4 ms, `rsqrt` 3 ms (the last three
+drop because n≤4096 runs in C++).
 
 What changed on the elementwise/small-op side:
 
@@ -479,7 +488,7 @@ What changed on the elementwise/small-op side:
   rotate; ext keeps its 640-binding cache for large buckets. Default
   `FLAGOS_S600_COPY_MAX_BYTES=16 KB`; see the threshold table above. This
   plus the runtime fix and the expanded-clone fast path took decode from
-  ~1.55 s (old TAE/runtime) to the 0.63–0.65 s range.
+  ~1.55 s (old TAE/runtime) to the 0.57 s range on `5a9fde5`.
 - **Native scalar overloads.** `mul.Scalar`, `add.Scalar`, `sub.Scalar`,
   `div.Scalar`, `rsub.Scalar` are registered on `PrivateUse1`; they no
   longer go composite `scalar_tensor -> broadcast -> mul.Tensor`. The scalar
@@ -500,9 +509,7 @@ What changed on the elementwise/small-op side:
 
 Host-side allocation is already handled by `CachingDeviceAllocator`
 (`at::empty` measured ~6 µs in steady state), so no separate device-buffer
-pool was added. Remaining decode cost after the above is the library
-`mm`/`bmm`/reduce/softmax plus native `_to_copy` (~29 ms), `mul.Scalar`'s
-transposed materialisation (~30 ms) and the elementwise VPU floor.
+pool was added.
 
 ## Previous integration (historical)
 
