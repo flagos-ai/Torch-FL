@@ -568,6 +568,247 @@ bool CanUseDirectly(const at::Tensor& t, const at::Tensor& ref,
   return avail >= shape.nbytes;
 }
 
+// --- tiny-tensor host fast path -------------------------------------------
+//
+// The VPU submits a 1024-element op in ~155 us (task/config/cache overhead),
+// while a C++ loop over the same host-mapped BPU memory costs ~10-20 ns per
+// element. For the tiny tensors Qwen3's decode emits (1..4096 elements,
+// especially broadcasts like (1,1,1024)*(1,1,1)), doing the arithmetic in
+// C++ on the flagos buffers is native (no torch CPU op, no CPU tensor) and
+// much faster than a VPU submission. Larger tensors stay on the VPU.
+
+struct HostSrc {
+  const void* ptr = nullptr;
+  std::vector<int64_t> eff;
+  std::vector<int64_t> coords;
+  int64_t off = 0;
+  float scalar = 0.0f;
+  double scale = 1.0;
+  bool is_zero = false;
+  bool is_scalar = false;
+  bool same = false;
+  bool f32 = true;
+};
+
+int HostOpCode(const std::string& kind, const std::string& op,
+               const std::string& unys) {
+  if (kind == "binary" || kind == "f16.binary") {
+    if (op == "add") return 1;
+    if (op == "sub") return 2;
+    if (op == "mul") return 3;
+    if (op == "max") return 4;
+    if (op == "min") return 5;
+    return 0;
+  }
+  if (kind == "736" && op == "mul" && unys == "rec") return 6;  // div
+  if (kind == "pow" && op == "pow") return 7;
+  if (kind == "mod" && op == "mod") return 8;
+  return 0;
+}
+
+bool InitHostSrc(const at::Tensor* t, double scale,
+                 const std::vector<int64_t>& out_shape, at::ScalarType dtype,
+                 HostSrc* out) {
+  out->scale = scale;
+  out->f32 = dtype == at::kFloat;
+  if (t == nullptr) {
+    out->is_zero = true;
+    return true;
+  }
+  if (t->scalar_type() != dtype) {
+    if (!(t->device().is_cpu() && t->numel() == 1 && !t->is_complex())) {
+      return false;
+    }
+    out->is_scalar = true;
+    out->scalar = static_cast<float>(t->item<double>() * scale);
+    return true;
+  }
+  if (t->numel() == 1) {
+    // A 0-dim or 1-element device tensor acts as a scalar; read it once.
+    out->is_scalar = true;
+    const double v = dtype == at::kFloat
+                         ? static_cast<double>(*static_cast<const float*>(
+                               t->const_data_ptr()))
+                         : static_cast<double>(*static_cast<const c10::Half*>(
+                               t->const_data_ptr()));
+    out->scalar = static_cast<float>(v * scale);
+    return true;
+  }
+  out->ptr = t->const_data_ptr();
+  out->same = t->sizes().vec() == out_shape && t->is_contiguous();
+  if (!out->same) {
+    out->eff = elem::EffStrides(*t, out_shape);
+    out->coords.assign(out_shape.size(), 0);
+  }
+  return true;
+}
+
+inline float HostRead(const HostSrc& s, int64_t i) {
+  if (s.is_zero) return 0.0f;
+  if (s.is_scalar) return s.scalar;
+  if (s.f32) {
+    return static_cast<const float*>(s.ptr)[s.same ? i : s.off] *
+           static_cast<float>(s.scale);
+  }
+  return static_cast<float>(
+             static_cast<const c10::Half*>(s.ptr)[s.same ? i : s.off]) *
+         static_cast<float>(s.scale);
+}
+
+inline void HostAdvance(HostSrc& s, const std::vector<int64_t>& out_shape) {
+  if (s.same || s.is_scalar || s.is_zero) return;
+  const size_t nd = out_shape.size();
+  for (size_t d = nd; d-- > 0;) {
+    if (++s.coords[d] < out_shape[d]) {
+      s.off += s.eff[d];
+      return;
+    }
+    s.off -= (s.coords[d] - 1) * s.eff[d];
+    s.coords[d] = 0;
+  }
+}
+
+inline float HostApply(int op, float a, float b) {
+  switch (op) {
+    case 1:
+      return a + b;
+    case 2:
+      return a - b;
+    case 3:
+      return a * b;
+    case 4:
+      return (std::isnan(a) || std::isnan(b)) ? a + b : (a > b ? a : b);
+    case 5:
+      return (std::isnan(a) || std::isnan(b)) ? a + b : (a < b ? a : b);
+    case 6:
+      return a / b;
+    case 7:
+      return std::pow(a, b);
+    case 8: {
+      float r = std::fmod(a, b);
+      if (r != 0.0f && ((r < 0.0f) != (b < 0.0f))) r += b;
+      return r;
+    }
+    default:
+      return 0.0f;
+  }
+}
+
+int HostUnaryCode(const std::string& op) {
+  if (op == "relu") return 1;
+  if (op == "neg") return 2;
+  if (op == "rsqrt") return 3;
+  if (op == "silu" || op == "swish") return 4;
+  if (op == "sigmoid") return 5;
+  if (op == "abs") return 6;
+  if (op == "exp") return 7;
+  if (op == "log") return 8;
+  if (op == "sqrt") return 9;
+  if (op == "rec") return 10;
+  if (op == "tanh") return 11;
+  return 0;
+}
+
+inline float HostUnaryApply(int op, float x) {
+  switch (op) {
+    case 1:
+      return x > 0.0f ? x : 0.0f;
+    case 2:
+      return -x;
+    case 3:
+      return 1.0f / std::sqrt(x);
+    case 4:
+      return x / (1.0f + std::exp(-x));
+    case 5:
+      return 1.0f / (1.0f + std::exp(-x));
+    case 6:
+      return std::fabs(x);
+    case 7:
+      return std::exp(x);
+    case 8:
+      return std::log(x);
+    case 9:
+      return std::sqrt(x);
+    case 10:
+      return 1.0f / x;
+    case 11:
+      return std::tanh(x);
+    default:
+      return x;
+  }
+}
+
+bool TryRunUnaryHost(const at::Tensor& ref, const std::string& op,
+                     const std::vector<const at::Tensor*>& inputs,
+                     const std::vector<double>& scales,
+                     const std::vector<int64_t>& out_shape, int64_t n,
+                     at::ScalarType dtype, at::Tensor* out_tensor) {
+  if (inputs.size() != 1) return false;
+  const int opcode = HostUnaryCode(op);
+  if (opcode == 0) return false;
+  // Transcendental unary ops are slower per element than the VPU at ~3K
+  // elements (silu n=3072: 0.55 ms host vs 0.37 ms VPU); keep the host path
+  // for the tiny/cheap ones.
+  if (n > 1024 && (opcode == 4 || opcode == 5 || opcode == 7 || opcode == 8 ||
+                   opcode == 11)) {
+    return false;
+  }
+  HostSrc a;
+  if (!InitHostSrc(inputs[0], scales[0], out_shape, dtype, &a)) return false;
+  at::Tensor out = at::empty(out_shape, ref.options());
+  const bool f32 = dtype == at::kFloat;
+  float* out_f = f32 ? static_cast<float*>(out.data_ptr()) : nullptr;
+  c10::Half* out_h = f32 ? nullptr : static_cast<c10::Half*>(out.data_ptr());
+  for (int64_t i = 0; i < n; ++i) {
+    const float r = HostUnaryApply(opcode, HostRead(a, i));
+    if (f32) {
+      out_f[i] = r;
+    } else {
+      out_h[i] = static_cast<c10::Half>(r);
+    }
+    HostAdvance(a, out_shape);
+  }
+  *out_tensor = std::move(out);
+  return true;
+}
+
+bool TryRunBinaryHost(const at::Tensor& ref, const std::string& kind,
+                      const std::string& op, const std::string& unys,
+                      const std::vector<const at::Tensor*>& inputs,
+                      const std::vector<double>& scales,
+                      const std::vector<int64_t>& out_shape, int64_t n,
+                      at::ScalarType dtype, const char* op_label,
+                      at::Tensor* out_tensor) {
+  if (inputs.size() != 2) return false;
+  const int opcode = HostOpCode(kind, op, unys);
+  if (opcode == 0) return false;
+  HostSrc a, b;
+  if (!InitHostSrc(inputs[0], scales[0], out_shape, dtype, &a) ||
+      !InitHostSrc(inputs[1], scales[1], out_shape, dtype, &b)) {
+    return false;
+  }
+  at::Tensor out = at::empty(out_shape, ref.options());
+  const bool f32 = dtype == at::kFloat;
+  float* out_f = f32 ? static_cast<float*>(out.data_ptr()) : nullptr;
+  c10::Half* out_h =
+      f32 ? nullptr : static_cast<c10::Half*>(out.data_ptr());
+  for (int64_t i = 0; i < n; ++i) {
+    const float va = HostRead(a, i);
+    const float vb = HostRead(b, i);
+    const float r = HostApply(opcode, va, vb);
+    if (f32) {
+      out_f[i] = r;
+    } else {
+      out_h[i] = static_cast<c10::Half>(r);
+    }
+    HostAdvance(a, out_shape);
+    HostAdvance(b, out_shape);
+  }
+  (void)op_label;
+  *out_tensor = std::move(out);
+  return true;
+}
+
 at::Tensor RunElementwise(const at::Tensor& ref_in, const OpSignature& f32,
                           const OpSignature& f16,
                           const std::vector<const at::Tensor*>& inputs,
@@ -633,6 +874,24 @@ at::Tensor RunElementwise(const at::Tensor& ref_in, const OpSignature& f32,
   const int64_t n = Numel(out_shape);
   if (n == 0) {
     return at::empty(out_shape, ref.options());
+  }
+  {
+    const char* host_env = std::getenv("FLAGOS_S600_HOST_MAX_ELEMS");
+    const long long host_max =
+        host_env ? std::strtoll(host_env, nullptr, 10) : 4096;
+    if (host_max > 0 && n <= host_max) {
+      at::Tensor host_out;
+      if (inputs.size() == 1) {
+        if (!has_slope &&
+            TryRunUnaryHost(ref, op, inputs, scales, out_shape, n, dtype,
+                            &host_out)) {
+          return host_out;
+        }
+      } else if (TryRunBinaryHost(ref, kind, op, unys, inputs, scales,
+                                  out_shape, n, dtype, op_label, &host_out)) {
+        return host_out;
+      }
+    }
   }
   Runtime& rt = Runtime::Get();
   const Runtime::Shape shape = rt.ShapeFor(kind, n, op_label, ref);
@@ -873,6 +1132,43 @@ at::Tensor BinaryScalar(const at::Tensor& self, const at::Scalar& other,
   const int64_t n = self.numel();
   const auto out_shape = self.sizes().vec();
   if (n == 0) return at::empty(out_shape, self.options());
+  {
+    const char* host_env = std::getenv("FLAGOS_S600_HOST_MAX_ELEMS");
+    const long long host_max =
+        host_env ? std::strtoll(host_env, nullptr, 10) : 4096;
+    const int opcode = HostOpCode(kind, op, unys);
+    if (host_max > 0 && n <= host_max && opcode != 0) {
+      HostSrc a, b;
+      bool ok = false;
+      if (scalar_first) {
+        a.is_scalar = true;
+        a.scalar = static_cast<float>(other.toDouble());
+        ok = InitHostSrc(&self, alpha.toDouble(), out_shape, dtype, &b);
+      } else {
+        ok = InitHostSrc(&self, 1.0, out_shape, dtype, &a);
+        b.is_scalar = true;
+        b.scalar = static_cast<float>(other.toDouble() * alpha.toDouble());
+      }
+      if (ok) {
+        at::Tensor out = at::empty(out_shape, self.options());
+        const bool f32 = dtype == at::kFloat;
+        float* out_f = f32 ? static_cast<float*>(out.data_ptr()) : nullptr;
+        c10::Half* out_h =
+            f32 ? nullptr : static_cast<c10::Half*>(out.data_ptr());
+        for (int64_t i = 0; i < n; ++i) {
+          const float r = HostApply(opcode, HostRead(a, i), HostRead(b, i));
+          if (f32) {
+            out_f[i] = r;
+          } else {
+            out_h[i] = static_cast<c10::Half>(r);
+          }
+          HostAdvance(a, out_shape);
+          HostAdvance(b, out_shape);
+        }
+        return out;
+      }
+    }
+  }
   Runtime& rt = Runtime::Get();
   const Runtime::Shape shape = rt.ShapeFor(kind, n, label, self);
   const size_t nbytes = shape.nbytes;

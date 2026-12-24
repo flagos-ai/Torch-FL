@@ -372,32 +372,46 @@ fp16 prefill(16 tokens) / decode step on the board, `s600-ops 09e3399`
 per-op table is a `TorchDispatchMode` profile; its total is ~15% higher than
 the unprofiled wall time because it measures every top-level op in Python.
 
-| phase | before elementwise work | after (this branch) |
+| phase | before elementwise work | after (this branch, f8ab819) |
 |---|---|---|
-| first prefill (TAE weight prepare) | 171.3 s | 169.2 s (TAE side, unchanged) |
-| warm prefill (16 tokens) | 4.02 s | **1.88 s** |
-| decode step | 1.54–1.70 s | **0.85–0.87 s** |
+| first prefill (TAE weight prepare) | 171.3 s (old TAE) | **2.18 s** |
+| warm prefill (16 tokens) | 4.02 s | **1.55 s** |
+| decode step | 1.54–1.70 s | **0.88 s** (mm still binding-limited, see below) |
 | `argmax` [1,151936] f32 | 12.8 ms | **0.57 ms** |
 
-Decode profile after the changes (`mm`/`bmm` are library-side and still
-being optimized by their owners):
+The `s600-ops f8ab819` TAE `weight_prepare` dropped the first-call cost from
+168 s to 0.63 s and the warm prefill `mm` total to 609 ms (3.09 ms/call), but
+its new default-ext `mm` path currently hits the 4-binding limit and rebinds
+on decode: `mm` decode is 509 ms (2.59 ms/call) until the runtime capacity
+update lands (it was 350 ms with the pre-f8ab819 library). The table below
+was captured on f8ab819 with that limitation; `runtime`/`tae` owners are
+working on it.
+
+Decode profile after the elementwise + host-fast-path work
+(`TorchDispatchMode`, total 984 ms; unprofiled wall 883 ms):
 
 | op | n | total | avg |
 |---|---:|---:|---:|
-| `mm` | 197 | 350.0 ms | 1.78 ms |
-| `mul.Tensor` | 369 | 110.4 ms | 299 µs |
-| `bmm` | 56 | 74.4 ms | 1.33 ms |
-| `add.Tensor` | 226 | 61.7 ms | 273 µs |
-| `mul.Scalar` | 56 | 41.8 ms | 747 µs |
-| `_safe_softmax` | 28 | 37.9 ms | 1.35 ms |
-| `mean.dim` | 113 | 34.0 ms | 301 µs |
-| `clone` (native copy) | 56 | 31.8 ms | 568 µs |
-| `pow.Tensor_Scalar` | 113 | 29.8 ms | 264 µs |
-| `_to_copy` (native cast) | 369 | 29.1 ms | 79 µs |
-| `rsqrt` | 113 | 27.3 ms | 242 µs |
-| `neg` | 56 | 18.1 ms | 324 µs |
-| `silu` (f16) | 28 | 9.5 ms | 341 µs |
-| `cat` | 113 | 7.9 ms | 70 µs |
+| `mm` | 197 | 509.5 ms | 2.59 ms |
+| `bmm` | 56 | 69.4 ms | 1.24 ms |
+| `mul.Tensor` | 369 | 54.7 ms | 148 µs |
+| `mul.Scalar` | 56 | 38.0 ms | 678 µs |
+| `mean.dim` | 113 | 31.4 ms | 278 µs |
+| `_safe_softmax` | 28 | 30.8 ms | 1.10 ms |
+| `clone` (native copy) | 56 | 29.1 ms | 520 µs |
+| `_to_copy` (native cast) | 369 | 27.9 ms | 76 µs |
+| `add.Tensor` | 226 | 19.9 ms | 88 µs |
+| `silu` (f16) | 28 | 15.3 ms | 547 µs |
+| `pow.Tensor_Scalar` | 113 | 11.3 ms | 100 µs |
+| views (`view`/`_unsafe_view`/`expand`/`t`) | 1123 | 24.1 ms | ~21 µs |
+| `cat` | 113 | 7.1 ms | 63 µs |
+| `neg` | 56 | 4.3 ms | 77 µs |
+| `rsqrt` | 113 | 3.0 ms | 27 µs |
+
+Warm prefill profile (total 1716 ms): `mm` 609 ms, `bmm` 292 ms,
+`mul.Tensor` 289 ms, `add` 55 ms, `_safe_softmax` 47 ms, `_to_copy` 47 ms,
+`pow` 46 ms, `mul.Scalar` 42 ms, `mean` 39 ms, `neg` 29 ms, `clone` 26 ms,
+`cat` 14 ms, `silu` 11 ms, `view` 10 ms.
 
 What changed on the elementwise/small-op side:
 
@@ -427,6 +441,18 @@ What changed on the elementwise/small-op side:
   `[1,151936]` logits row).
 - `pow.Tensor_Scalar(x, 2)` is the existing single binary `mul` kernel
   (`{self, self}`), not an extra dispatch.
+- **Tiny-tensor host fast path.** A 1024-element VPU submission has a ~155 µs
+  floor, while a C++ loop over the same flag0-mapped memory costs ~10–20 ns
+  per element. `RunElementwise` therefore evaluates binary `add/sub/mul/
+  max/min/div/remainder` and cheap unary `relu/neg/rsqrt/abs/sqrt/rec` (and
+  `silu`/`sigmoid`/`exp`/`log`/`tanh` up to 1024 elements) directly in C++
+  when `n <= FLAGOS_S600_HOST_MAX_ELEMS` (default 4096); larger tensors, and
+  all 16K–49K prefill activations, stay on the VPU. No torch CPU op and no
+  CPU tensor is involved: this is the same host-mapped flagos memory the
+  small-op layer already uses. `FLAGOS_S600_HOST_MAX_ELEMS=0` disables the
+  path for A/B checks. It covers the Qwen3 decode RMSNorm/QK-norm/RoPE scalar
+  tensors `(1,1,1)`, `(1,1,1024)`, `(1,16,1,128)`, etc., and does not change
+  the "no fallback" contract.
 
 Host-side allocation is already handled by `CachingDeviceAllocator`
 (`at::empty` measured ~6 µs in steady state), so no separate device-buffer
