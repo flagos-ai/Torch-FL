@@ -25,8 +25,7 @@ on:
   push:
     branches: [main, dev, devops, dev-hygon, dev-thead, dev-musa, iluvatar_build_and_test]
   pull_request:
-    branches: [main, dev, devops, dev-hygon]
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   workflow_dispatch:
     inputs:
       profile:
@@ -162,6 +161,39 @@ jobs:
     secrets:
       GH_TOKEN: ${{ github.token }}
 
+  ascend-cpu-prebuild:
+    name: Prepare Ascend Native Host while hardware queues
+    needs: resolve-checkout
+    if: >-
+      ${{ github.run_attempt == 1 &&
+          needs.resolve-checkout.outputs.repository == github.repository &&
+          needs.resolve-checkout.outputs.ref == github.sha &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'pull_request' && github.event.pull_request.draft == false)) }}
+    uses: ./.github/workflows/prepare-ascend-native-host-cache.yml
+
+  thead-profiler-cpu-cache:
+    name: Prepare the T-Head profiler cache on CPU
+    needs: resolve-checkout
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' ||
+       github.event_name == 'pull_request' && github.event.pull_request.draft == false)
+      && github.run_attempt == 1
+      && needs.resolve-checkout.outputs.repository == github.repository
+      && needs.resolve-checkout.outputs.ref == github.sha
+    uses: ./.github/workflows/prepare-thead-profiler-cache.yml
+
+  thead-native-host-cpu-cache:
+    name: Prepare the T-Head Native Host compiler cache on CPU
+    needs: resolve-checkout
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' ||
+       github.event_name == 'pull_request' && github.event.pull_request.draft == false)
+      && github.run_attempt == 1
+      && needs.resolve-checkout.outputs.repository == github.repository
+      && needs.resolve-checkout.outputs.ref == github.sha
+    uses: ./.github/workflows/prepare-thead-native-host-cache.yml
+
   discover-platforms:
     name: Discover platforms
     needs: [resolve-checkout, lint, agnostic-checks, codegen-checks, case-gap-issues]
@@ -171,6 +203,7 @@ jobs:
       platforms: ${{ steps.detect.outputs.platforms }}
       context: ${{ steps.detect.outputs.context }}
       plan_artifact: ${{ steps.detect.outputs.artifact_name }}
+      hygon_native_host_seed_run: ${{ steps.hygon-seed.outputs.run_id }}
     steps:
       - name: Checkout trusted plan code
         uses: actions/checkout@v4
@@ -192,7 +225,6 @@ jobs:
         id: detect
         env:
           SOURCE_REPOSITORY: ${{ needs.resolve-checkout.outputs.repository }}
-          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           DISPATCH_PLATFORMS: ${{ inputs.platforms || '' }}
           EVENT_NAME: ${{ github.event_name }}
           TEST_PROFILE: ${{ github.event_name == 'schedule' && 'nightly' || inputs.profile || 'pr' }}
@@ -209,23 +241,24 @@ jobs:
           path: flagcicd-plan.json
           if-no-files-found: error
           retention-days: 14
+      - name: Find the latest main Hygon compiler cache
+        id: hygon-seed
+        if: contains(fromJSON(steps.detect.outputs.platforms), 'hygon')
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python control/.github/scripts/ci/find_hygon_cache_seed.py
 
   # One hardware pipeline per configured platform. The reusable workflow reads
   # runner, image, timeout, and test groups from the validated plan snapshot.
   #
-  # fail-fast is off on purpose. The PR is red whatever the other lanes do, so
-  # cancelling them on the first failure saves accelerator time only when the
-  # failure is the *only* one -- and that is exactly the case that is not true
-  # here. A cancelling matrix reports the first red and nothing else: fix it,
-  # push, wait a full round, and the next run reports the next. The cost is paid
-  # on every lane that turned out to be fine anyway (a cancelled lane is not a
-  # measurement), which is why the platform set stays as narrow as the diff
-  # allows (paths_watch in .github/configs/<platform>.yml). Letting every
-  # selected lane finish turns N rounds into one and still fails `CI complete`
-  # for any lane that did not pass -- see tests/unit/test_ci_fail_fast.py.
+  # Let all hardware lanes finish so the PR gate can compare their results.
   platform-pipeline:
     name: Platform pipeline (${{ matrix.platform }})
     needs: [resolve-checkout, discover-platforms]
+    # Check admission before expanding the matrix and requesting any runners.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     strategy:
       fail-fast: false
       matrix:
@@ -240,18 +273,21 @@ jobs:
       checkout_ref: ${{ needs.resolve-checkout.outputs.ref }}
       execution_plan_artifact: ${{ needs.discover-platforms.outputs.plan_artifact || 'missing-required-execution-plan' }}
       execution_plan_context: ${{ needs.discover-platforms.outputs.context }}
+      hygon_native_host_seed_run: ${{ needs.discover-platforms.outputs.hygon_native_host_seed_run }}
 
   # Single required-check gate for branch protection.
   ci-complete:
-    name: CI complete
-    # Not on a cancelled run. This job is the gate, so it runs even when its
-    # dependencies failed -- that is the whole point of always(). Cancellation
-    # is different: the run measured nothing, and every input here reads
-    # "cancelled", which the gate counts as a failure. A superseded run (a new
-    # push, or the label events a PR gets on creation) then leaves a failing
-    # "CI complete" check on the pull request next to a run the UI already
-    # shows as Cancelled. Nothing is being reported by failing here.
-    if: always() && !cancelled()
+    # GitHub treats skipped jobs as satisfying required contexts. Give the
+    # deferred check its own name so the required context stays pending.
+    name: >-
+      ${{ github.event_name != 'pull_request' && 'CI complete' ||
+          github.event.pull_request.draft == true && 'Draft hardware deferred' ||
+          'PR hardware parity' }}
+    # A ready PR still needs a failing verdict when a required lane is cancelled.
+    if: >-
+      ${{ always() &&
+          (github.event_name == 'pull_request' && github.event.pull_request.draft != true ||
+           github.event_name != 'pull_request' && !cancelled()) }}
     outputs:
       base_sha: ${{ needs.resolve-checkout.outputs.base_ref }}
     needs:

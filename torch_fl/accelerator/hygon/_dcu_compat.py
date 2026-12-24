@@ -90,6 +90,39 @@ def _device_index(device) -> int:
     return int(device)
 
 
+def _resolve_rng_device_index(device, current_device_fn, device_count_fn) -> int:
+    """Resolve and bounds-check a flagos RNG device argument."""
+    import torch
+
+    if device is None:
+        idx = current_device_fn()
+    elif isinstance(device, int) and not isinstance(device, bool):
+        if device < 0:
+            raise RuntimeError(f"Device index must not be negative, got {device}")
+        idx = device
+    elif isinstance(device, torch.device):
+        if device.type not in ("flagos", "privateuseone", "cuda"):
+            raise ValueError(f"Expected a 'flagos' device, but got {device}")
+        idx = current_device_fn() if device.index is None else device.index
+    elif isinstance(device, str):
+        dev = torch.device(device)
+        if dev.type not in ("flagos", "privateuseone", "cuda"):
+            raise ValueError(f"Expected a 'flagos' device, but got {dev}")
+        idx = current_device_fn() if dev.index is None else dev.index
+    else:
+        dev = torch.device("flagos", device)
+        idx = current_device_fn() if dev.index is None else dev.index
+
+    count = int(device_count_fn())
+    if count <= 0:
+        raise RuntimeError(
+            "Cannot get default flagos generator when no flagos devices are available."
+        )
+    if idx < 0 or idx >= count:
+        raise RuntimeError(f"Invalid device index {idx} for {count} flagos device(s).")
+    return idx
+
+
 def _load_hip():
     """The HIP driver, for device queries torch.cuda cannot answer here."""
     global _hip
@@ -147,15 +180,70 @@ def _hip_gcn_arch_name(hip, device_index):
 
 
 def _hip_total_memory(hip, device_index):
-    free, total = ctypes.c_size_t(), ctypes.c_size_t()
+    total = ctypes.c_size_t()
     try:
-        # hipMemGetInfo reports the *current* device, so bind it first.
-        hip.hipSetDevice(device_index)
-        if hip.hipMemGetInfo(ctypes.byref(free), ctypes.byref(total)) != 0:
+        # Inductor probes every visible device while warming the caller's stream.
+        if hip.hipDeviceTotalMem(ctypes.byref(total), device_index) != 0:
             return 0
     except (AttributeError, OSError):
         return 0
     return total.value
+
+
+def _hip_is_stream_capturing(hip, raw_stream: int) -> bool:
+    """Query ``hipStreamIsCapturing`` on ``raw_stream`` without raising.
+
+    ``hipStreamCaptureStatusNone`` is 0; ``Active`` (1) and ``Invalidated`` (2)
+    report an active capture sequence. Returns ``False`` when no driver is
+    loaded or when the stream is not capturing.
+    """
+    if hip is None:
+        return False
+    status = ctypes.c_int(0)
+    try:
+        if (
+            hip.hipStreamIsCapturing(ctypes.c_void_p(raw_stream), ctypes.byref(status))
+            != 0
+        ):
+            return False
+    except (AttributeError, OSError):
+        return False
+    return status.value != 0
+
+
+def _is_native_c_capture_binding(obj) -> bool:
+    """True only for a genuine C++ ``torch._C._cuda_isCurrentStreamCapturing`` builtin."""
+    import types
+
+    return (
+        isinstance(obj, types.BuiltinFunctionType)
+        and getattr(obj, "__module__", None) == "torch._C"
+    )
+
+
+def _bind_cuda_stream_capture_query(torch_mod, query_fn) -> None:
+    """Install ``query_fn`` across ``torch.cuda``, ``torch.cuda.graphs``, and ``torch._C``."""
+    import importlib
+
+    try:
+        importlib.import_module("torch.cuda.graphs")
+    except Exception:
+        pass
+    torch_mod.cuda.is_current_stream_capturing = query_fn
+    graphs_mod = getattr(torch_mod.cuda, "graphs", None)
+    if graphs_mod is not None:
+        graphs_mod.is_current_stream_capturing = query_fn
+        if not _is_native_c_capture_binding(
+            getattr(graphs_mod, "_cuda_isCurrentStreamCapturing", None)
+        ):
+            graphs_mod._cuda_isCurrentStreamCapturing = query_fn
+    if not _is_native_c_capture_binding(
+        getattr(torch_mod._C, "_cuda_isCurrentStreamCapturing", None)
+    ):
+        try:
+            torch_mod._C._cuda_isCurrentStreamCapturing = query_fn
+        except Exception:
+            pass
 
 
 @dataclass
@@ -177,6 +265,10 @@ class _DcuDeviceProperties:
     warp_size: int = 64
     L2_cache_size: int = 0
     max_threads_per_multi_processor: int = 2560
+    # Inductor's coordinate-descent tuner (`get_max_numwarps`) reads this off
+    # `torch.cuda.get_device_properties()` under `mode="max-autotune"`. Every
+    # Hygon/ROCm wavefront architecture caps one workgroup at 1024 threads.
+    max_threads_per_block: int = 1024
     regs_per_multiprocessor: int = 196608
     shared_memory_per_block: int = 65536
     shared_memory_per_block_optin: int = 65536
@@ -251,23 +343,14 @@ def _query_device_properties(device_index):
 
 
 def _get_cuda_generator(idx):
-    """One CUDA generator per device -- the FlagGems RNG source.
-
-    FlagGems' hygon backend uses ``device_name="cuda"``, so its
-    ``philox_backend_seed_offset`` reads ``torch.cuda.default_generators[dev]``
-    and unpacks the state as 2x int64 ``(seed, offset)`` -- the CUDA generator's
-    philox layout. The flagos PrivateUse1 generator is a CPUGeneratorImpl whose
-    state is the ~5KB mt19937 blob, which would blow that unpack up with "too
-    many values to unpack". So expose CUDA generators here, not the flagos ones.
-    Constructing one requires libcaffe2_nvrtc.so to be preloaded; see
-    _dcu_libtorch_link._DEVICE_LOAD_ORDER.
-    """
+    """Keep one Philox state per device without an ATen CUDA generator."""
     import torch
 
     gen = _cuda_generators.get(idx)
     if gen is None:
-        gen = torch.Generator(device="cuda")
-        gen.manual_seed(torch.initial_seed())
+        from torch_fl.accelerator.nvidia._cuda_compat import _CudaPhiloxGenerator
+
+        gen = _CudaPhiloxGenerator(torch.initial_seed())
         _cuda_generators[idx] = gen
     return gen
 
@@ -308,30 +391,86 @@ class _CudaDefaultGenerators:
 
 
 class _DcuStreamShim:
-    """Minimal stream object exposing ``.cuda_stream`` for triton-hcu.
+    """Stream stand-in exposing the ``torch.cuda.Stream`` surface on DCU.
 
-    Handle 0 is the default/null stream, consistent with the boxing path, where
-    the caching allocator is handed ``stream=nullptr`` and the DTK kernels run on
-    the default stream. Triton's GPUDriver reads either
-    ``torch._C._cuda_getCurrentRawStream(idx)`` or
-    ``torch.cuda.current_stream(idx).cuda_stream``; both are patched to agree
-    with this.
+    Native builds read the device runtime's queue; boxing uses the null queue.
+    Triton's GPUDriver reads ``.cuda_stream`` or
+    ``torch._C._cuda_getCurrentRawStream(idx)``, while ``torch.cuda.stream(...)``
+    (``StreamContext``) and ``torch_fl.flagos.Stream`` read ``.device``,
+    ``.stream_id``, ``.handle``, ``.device_type``, and the event/wait methods.
     """
 
-    def __init__(self, index=0):
-        self.cuda_stream = 0
+    def __init__(self, index=0, handle=0):
+        self.cuda_stream = handle
         self.device_index = index
+
+    @property
+    def device(self):
+        import torch
+
+        return torch.device("cuda", self.device_index)
+
+    @property
+    def stream_id(self):
+        return self.cuda_stream
+
+    @property
+    def handle(self):
+        return self.cuda_stream
+
+    @property
+    def device_type(self):
+        # DeviceType::CUDA, matching torch.cuda.Stream on CUDA-ABI shims.
+        return 1
 
     def synchronize(self):
         import torch
 
-        torch.flagos.synchronize()
+        if self.cuda_stream != 0:
+            hip = _load_hip()
+            if hip is not None:
+                try:
+                    if hip.hipStreamSynchronize(ctypes.c_void_p(self.cuda_stream)) == 0:
+                        return
+                except (AttributeError, OSError):
+                    pass
+        torch.flagos.synchronize(self.device_index)
+
+    def record_event(self, event=None):
+        import torch
+
+        if event is None:
+            event = torch.cuda.Event()
+        event.record(self)
+        return event
+
+    def wait_event(self, event):
+        if event is None:
+            return None
+        return event.wait(self)
 
     def wait_stream(self, other):
-        return None
+        if other is None:
+            return None
+        return self.wait_event(other.record_event())
 
     def query(self):
+        if self.cuda_stream != 0:
+            hip = _load_hip()
+            if hip is not None:
+                try:
+                    return hip.hipStreamQuery(ctypes.c_void_p(self.cuda_stream)) == 0
+                except (AttributeError, OSError):
+                    pass
         return True
+
+    def __eq__(self, other):
+        if not hasattr(other, "cuda_stream") or not hasattr(other, "device_index"):
+            return NotImplemented
+        return (
+            self.device_index == other.device_index
+            and self.cuda_stream == other.cuda_stream
+        )
 
 
 def is_dcu_available() -> bool:
@@ -437,6 +576,22 @@ def _configure_dcu_sdpa_backends():
         pass
 
 
+def _patch_benchmark_cache():
+    """Keep FlagTree's HCU autotuning buffer on the current FlagOS device."""
+    try:
+        from triton.backends.hcu.driver import HIPDriver
+    except ImportError:
+        return
+
+    import torch
+
+    def get_empty_cache_for_benchmark(self):
+        # Match FlagTree's 256 MiB int32 buffer without requiring CUDA ATen.
+        return torch.empty(64 * 1024 * 1024, dtype=torch.int32, device="flagos")
+
+    HIPDriver.get_empty_cache_for_benchmark = get_empty_cache_for_benchmark
+
+
 def patch_torch_cuda_for_dcu() -> bool:
     """Make the official wheel's ``torch.cuda`` usable on DCU.
 
@@ -445,7 +600,7 @@ def patch_torch_cuda_for_dcu() -> bool:
     the native implementation is strictly better and must not be shadowed.
 
     Must be called before FlagGems / triton import anything that captures
-    ``torch.cuda`` attributes, which is why ``_patch_flaggems_codegen_config()``
+    ``torch.cuda`` attributes, which is why ``configure_vendor()``
     in ``torch_fl/__init__.py`` calls it ahead of ``install_dcu_rng_bridge()``.
     """
     global _cuda_patched
@@ -504,16 +659,35 @@ def patch_torch_cuda_for_dcu() -> bool:
     # raises "Tried to instantiate dummy base class Event". flagos.Event provides
     # the host-timed fallback when no native CUDA event is available (and uses the
     # native event in legacy DTK mode), so expose it through the CUDA namespace.
-    flagos_event = getattr(torch, "flagos", None)
-    flagos_event = getattr(flagos_event, "Event", None)
+    flagos_mod = getattr(torch, "flagos", None)
+    flagos_event = getattr(flagos_mod, "Event", None)
     if flagos_event is not None:
         torch.cuda.Event = flagos_event
+    flagos_stream = getattr(flagos_mod, "Stream", None)
+    if flagos_stream is not None:
+        torch.cuda.Stream = flagos_stream
     torch.cuda._lazy_init = lambda: None
     torch.cuda.device_count = lambda: max(torch.flagos.device_count(), 1)
     if hasattr(torch.cuda, "_initialized"):
         torch.cuda._initialized = True
     if hasattr(torch.cuda, "_queued_calls"):
         torch.cuda._queued_calls.clear()
+
+    # Accept flagos/privateuseone torch.device objects in torch.cuda.device(...),
+    # which StreamContext enters when switching to a flagos-typed guard stream.
+    _orig_device_ctx_init = torch.cuda.device.__init__
+
+    def _patched_device_ctx_init(self, device):
+        if hasattr(device, "type") and hasattr(device, "index"):
+            if device.type in ("privateuseone", "flagos"):
+                device = 0 if device.index is None else device.index
+        try:
+            return _orig_device_ctx_init(self, device)
+        except Exception:
+            self.idx = _device_index(device)
+            self.prev_idx = -1
+
+    torch.cuda.device.__init__ = _patched_device_ctx_init
 
     # Route set_device/current_device to the flagos runtime. Stock
     # torch.cuda.set_device calls torch._C._cuda_setDevice, which does not exist
@@ -548,18 +722,93 @@ def patch_torch_cuda_for_dcu() -> bool:
     torch.cuda._exchange_device = _exchange_device
     torch.cuda._maybe_exchange_device = _exchange_device
 
-    torch.cuda.current_stream = lambda device=None: _DcuStreamShim(
-        _device_index(device)
-    )
-    torch.cuda.default_stream = lambda device=None: _DcuStreamShim(
-        _device_index(device)
-    )
-    # triton's GPUDriver prefers torch._C._cuda_getCurrentRawStream when it
-    # imports; keep the two answers identical (the DTK default stream, handle 0).
+    core = getattr(torch.flagos, "_C", None)
+    current_stream = getattr(core, "_get_native_current_raw_stream", lambda index: 0)
+    default_stream = getattr(core, "_get_native_default_raw_stream", lambda index: 0)
+
+    def _stream_view(device, get_handle):
+        index = _device_index(device)
+        return _DcuStreamShim(index, get_handle(index))
+
+    torch.cuda.current_stream = lambda device=None: _stream_view(device, current_stream)
+    torch.cuda.default_stream = lambda device=None: _stream_view(device, default_stream)
+
+    if not hasattr(torch._C, "_cuda_setStream"):
+        # CPU wheels omit torch._C._cuda_setStream, which StreamContext calls on
+        # entry and exit via torch.cuda.set_stream / _set_stream_by_id. Route
+        # non-null handles through the flagos stream registry so `with
+        # torch.cuda.stream(s):` genuinely switches and restores the DCU queue.
+        def _set_stream_by_id(stream_id=0, device_index=0, device_type=1):
+            del device_type
+            if not stream_id:
+                return
+            streams_mod = getattr(getattr(torch, "flagos", None), "_streams", None)
+            if streams_mod is None:
+                return
+            try:
+                cur = streams_mod.current_stream(device_index)
+                flagos_dev_type = getattr(cur, "device_type", None)
+                if isinstance(flagos_dev_type, int):
+                    streams_mod.set_stream_by_id(
+                        stream_id, device_index, flagos_dev_type
+                    )
+            except Exception:
+                pass
+
+        def _set_stream(stream):
+            if stream is None:
+                return
+            streams_mod = getattr(getattr(torch, "flagos", None), "_streams", None)
+            dev = getattr(stream, "device", None)
+            if streams_mod is not None and getattr(dev, "type", None) in (
+                "flagos",
+                "privateuseone",
+            ):
+                try:
+                    streams_mod.set_stream(stream)
+                    return
+                except Exception:
+                    pass
+            _set_stream_by_id(
+                stream_id=getattr(
+                    stream, "stream_id", getattr(stream, "cuda_stream", 0)
+                ),
+                device_index=getattr(stream, "device_index", _current_device()),
+                device_type=getattr(stream, "device_type", 1),
+            )
+
+        torch.cuda._set_stream_by_id = _set_stream_by_id
+        torch.cuda.set_stream = _set_stream
+
+    # Both Triton entry points resolve the same current queue.
     try:
-        torch._C._cuda_getCurrentRawStream = lambda idx=0: 0
+        torch._C._cuda_getCurrentRawStream = lambda idx=0: current_stream(idx)
     except Exception:
         pass
+
+    # Stream-capture query (issue #661). On the +cpu wheel,
+    # torch.cuda.is_current_stream_capturing() calls the dummy base class
+    # _cuda_isCurrentStreamCapturing and raises RuntimeError inside callers such
+    # as SyncBatchNorm.forward. Answer from hipStreamIsCapturing when the flagos
+    # runtime has initialized a context, and False before any context exists.
+    flagos_capture_mod = getattr(torch, "flagos", None)
+
+    def _is_current_stream_capturing() -> bool:
+        if flagos_capture_mod is not None:
+            is_init = getattr(flagos_capture_mod, "is_initialized", None)
+            if callable(is_init) and not is_init():
+                return False
+        try:
+            raw = current_stream(_current_device())
+        except Exception:
+            return False
+        return _hip_is_stream_capturing(_load_hip(), raw)
+
+    _bind_cuda_stream_capture_query(torch, _is_current_stream_capturing)
+    if flagos_capture_mod is not None and not hasattr(
+        flagos_capture_mod, "is_current_stream_capturing"
+    ):
+        flagos_capture_mod.is_current_stream_capturing = _is_current_stream_capturing
 
     # Memory queries. Every torch.cuda.memory_* entry point, plus empty_cache and
     # the peak resets, reaches torch._C._cuda_*/_cuda_memoryStats, none of which
@@ -647,17 +896,23 @@ def patch_torch_cuda_for_dcu() -> bool:
     # CUDA seeding to them.
     def _manual_seed_all(seed):
         seed = int(seed)
-        for i in range(max(torch.flagos.device_count(), 1)):
+        for i in range(torch.flagos.device_count()):
             try:
                 _get_cuda_generator(i).manual_seed(seed)
             except Exception:
                 pass
 
     def _manual_seed(seed):
-        try:
-            _get_cuda_generator(_current_device()).manual_seed(int(seed))
-        except Exception:
-            pass
+        seed = int(seed)
+        count = torch.flagos.device_count()
+        if count <= 0:
+            return
+        idx = _current_device()
+        if 0 <= idx < count:
+            try:
+                _get_cuda_generator(idx).manual_seed(seed)
+            except Exception:
+                pass
 
     torch.cuda.manual_seed_all = _manual_seed_all
     torch.cuda.manual_seed = _manual_seed
@@ -666,6 +921,7 @@ def patch_torch_cuda_for_dcu() -> bool:
     except Exception:
         pass
 
+    _patch_benchmark_cache()
     _cuda_patched = True
     return True
 
@@ -717,11 +973,24 @@ def install_dcu_rng_bridge() -> bool:
         native_manual_seed_all(seed)
         torch.cuda.manual_seed_all(seed)
 
+    def _rng_current_device():
+        try:
+            cur = flagos.current_device()
+        except Exception:
+            return 0
+        return cur if cur >= 0 else 0
+
     def get_rng_state(device="flagos"):
-        return generators[_device_index(device)].get_state()
+        idx = _resolve_rng_device_index(
+            device, _rng_current_device, lambda: len(generators)
+        )
+        return generators[idx].get_state()
 
     def set_rng_state(state, device="flagos"):
-        generators[_device_index(device)].set_state(state)
+        idx = _resolve_rng_device_index(
+            device, _rng_current_device, lambda: len(generators)
+        )
+        generators[idx].set_state(state)
 
     # Keep the native PrivateUse1 seed bookkeeping in sync while exposing the
     # state object that the actual DCU CUDA kernels consume.

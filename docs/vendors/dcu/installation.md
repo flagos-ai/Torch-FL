@@ -2,12 +2,13 @@
 
 ## Overview
 
-Hygon DCU (DTK) is **FlagGems-primary by default** and additionally supports an opt-in **CUDA boxing route** through its dedicated `FLAGOS_ACCELERATOR=dcu` branch. Two properties of the vendor stack make the boxing route possible:
+The Hygon wheel runs FlagGems through DTK. For measured dtype exceptions, an
+optional native-host build calls HCU kernels on FlagOS tensors. Operators left
+on the `none` route use CPU fallback.
 
-- The DCU `torch` wheel is a **hipified** build: it registers HIP kernels under the `CUDA` dispatch key and its tensors report `DeviceType::CUDA` (`torch.version.cuda is None`, `torch.version.hip == '6.3.x'`). Generated PrivateUse1 → CUDA boxing kernels dispatch into `libtorch_hip.so` unchanged.
-- DTK ships a **CUDA compatibility toolkit** at `$ROCM_PATH/cuda/cuda-*` whose `libcudart.so.12` is a thin shim over `libgalaxyhip.so` — the same runtime `libtorch_hip.so` uses. Runtime sources compile as-is with plain host `g++`; no `nvcc`, no `hipcc`, no hipify pass.
-
-The default build compiles the FlagGems Python path and leaves the rest of the conf on `cpu_fallback`, with no vendor torch package. Setting `FLAGOS_BUILD_BOXING=1` builds the **boxing** wheel instead: the generated PrivateUse1 → CUDA boxing kernels compile and dispatch into `libtorch_hip.so`. `FLAGOS_BUILD_VENDOR` stays a no-op either way (there is no DCU backend directory to enable) and the FlagGems C++ path stays off (`FLAGOS_BUILD_FLAGGEMS_CPP=OFF`, since DTK ships no liboperators.so). Unless a section says otherwise, the rest of this guide describes the boxing build.
+The compatibility layer also exposes the CUDA API shape needed by vendor tools.
+DTK supplies the HIP runtime and CUDA-compatible toolkit under
+`$ROCM_PATH/cuda/cuda-*`. The runtime builds with the host C++ compiler.
 
 **Status:** Beta. CI validates vendor-backend and FlagGems-runtime operator suites, general tests, and profiler parity on DCU runners. Inference and training smoke tests are deferred pending model mount and card-count confirmation.
 
@@ -15,11 +16,7 @@ The default build compiles the FlagGems Python path and leaves the rest of the c
 
 - Hygon DCU hardware with driver installed
 - DTK (Hygon Deep Learning Toolkit) installed at `/opt/dtk` (or `$ROCM_PATH`)
-- DTK torch wheel (hipified, registers kernels under CUDA dispatch key) — its
-  device libraries are bundled at build time; see [Vendor core libraries](#vendor-core-libraries)
-- The **official** `torch` wheel of the same minor version installed in the build
-  and runtime environment (the `+cpu` build is enough)
-- Python 3.8 or later matching the DTK torch build
+- Official CPU PyTorch 2.10.x and Python 3.10
 - `cmake >= 3.18`, `ninja`, `patchelf`
 
 ## Installation
@@ -33,59 +30,23 @@ cd PyTorch-Plugin-FL
 # Source DTK environment (exports ROCM_PATH and other variables)
 source /opt/dtk/env.sh
 
-# Default build: FlagGems-primary, no boxing kernels, no vendor libtorch
+# Build the ordinary Hygon wheel
 FLAGOS_ACCELERATOR=dcu pip install --no-build-isolation -vvv -e .
 
-# Boxing build (opt-in): generated CUDA boxing kernels + bundled DTK libtorch
-FLAGOS_ACCELERATOR=dcu FLAGOS_BUILD_BOXING=1 \
-  pip install --no-build-isolation -vvv -e .
 ```
 
 `ROCM_PATH` (what DTK's `env.sh` exports) selects the DTK root; the default is `/opt/dtk`. Pass it explicitly if DTK lives elsewhere.
 
 ### Build Notes
 
-- **Boxing is opt-in:** the default `FLAGOS_ACCELERATOR=dcu` build compiles the FlagGems Python path and no boxing kernels. `FLAGOS_BUILD_BOXING=1` adds the generated PrivateUse1 → CUDA boxing kernels (`csrc/aten/generated/cuda_kernels.cc`). `FLAGOS_BUILD_VENDOR` has no DCU backend directory and `FLAGOS_BUILD_FLAGGEMS_CPP=OFF` in `setup.py` in both builds.
 - **No `nvcc` or `hipcc` needed:** CUDA runtime sources compile with plain `g++` using DTK's CUDA compatibility toolkit headers.
 - **MIOpen CMake config fix:** DTK's exported MIOpen config bakes in `/usr/lib/x86_64-linux-gnu/librt.so`, which no longer exists on glibc ≥ 2.34 (librt was folded into libc). The `FLAGOS_ACCELERATOR=dcu` branch rewrites that dangling path to `-lrt`.
 
-## Vendor core libraries
+## Runtime libraries
 
-The DCU wheel bundles DTK's **device** libraries (`libtorch_hip.so`,
-`libc10_hip.so`, `libmagma.so`) and runs them on the **official** PyTorch core.
-`torch_fl` dlopens them before `import torch`; your torch installation is not
-modified. Operator coverage is unchanged — the HIP kernels still register under
-the `CUDA` dispatch key.
-
-Two consequences worth knowing:
-
-- The installed torch must match the minor version the bundle was built against.
-  A mismatch is rejected at import with the required version named, because
-  `dlopen` accepts it silently (the symbol names match) and the failure would
-  otherwise appear as a wrong-looking result much later.
-- Import order matters: `import torch_fl` **before** `torch` in a fresh process.
-  PyTorch caches its CUDA hooks on first import, so a later preload registers
-  kernels that device init cannot reach.
-
-To build the bundle:
-
-```bash
-FLAGOS_ACCELERATOR=dcu python setup.py build_ext --inplace   # builds the ABI shim
-bash scripts/vendor/bundle_hygon_libtorch.sh                    # stages DTK's device libs
-```
-
-`FLAGOS_DCU_VENDOR_CORE=1` on both commands selects the legacy mode, which
-bundles DTK's full core set and selects it through a private torch facade,
-leaving the installed wheel unchanged. Use it if you need DTK's private
-fused ops, which are unreachable in the default mode. The two bundle layouts are
-not interchangeable: selecting a mode that does not match the bundle on disk
-fails at import rather than half-wiring the process.
-
-The vendor-core path checks the vendor and front-end PyTorch three-part versions
-before loading any libraries. Import `torch_fl` before `torch` so the private
-facade can select the matching runtime.
-
-Full measurements and rationale: [vendor-free-core-libs.md](vendor-free-core-libs.md).
+Torch-FL uses the DTK runtime directly. Start from a clean checkout without
+legacy Torch bundles. Install the official CPU wheel in the same environment
+used to build Torch-FL.
 
 ## Verification
 
@@ -185,7 +146,7 @@ sourcing FlagTree to build the kernels is validated separately from
 
 ### Operator Tests (Vendor Backend)
 
-Run the main operator suite against the DCU boxing backend:
+Run device and operator checks on the installed Hygon wheel:
 
 ```bash
 pytest tests/integration/test_allocator.py \
@@ -214,7 +175,7 @@ See [Profiler Architecture](../../architecture/profiler.md) for details on devic
 ## Enabling FlagGems on DCU
 
 FlagGems runs on the `hcu` backend of the FlagTree Triton build, whose `hygon`
-vendor declares `device_name="cuda"` — exactly what the boxing route expects. The
+vendor declares `device_name="cuda"` for DTK compatibility. The
 kernel path is Python (Triton), not the C++ wrapped FlagGems library, so
 `FLAGOS_BUILD_FLAGGEMS_CPP=0` and `FLAGOS_BUILD_FLAGGEMS=1` are the build switches.
 
@@ -279,12 +240,12 @@ PY
 
 ### FlagGems Configuration
 
-`backends_hygon.conf` routes FlagGems, and holds a few ops off that path entirely -- in the default conf they stay `none` (`cpu_fallback`), never a boxing kernel, because a default conf does not route boxing (see `AGENTS.md`, "Day-0 boxing confs"). Most are `hcu` Triton gaps; `_conj` and `relu`/`relu_` are contract cases:
+`backends_hygon.conf` records the measured FlagGems routes. Its fallback routes
+include known compiler and layout gaps:
 
-- `silu_backward`: `tl.math.div_rn` has no `create_precise_divf` lowering
-- `slice_backward`: output is correct standalone, but feeding that grad to MIOpen's `convolution_backward` triggers a hardware VMFault
-- `_conj`: FlagGems' `_conj` materializes the conjugated values, while ATen's `conj` is a lazy view that only sets the Conjugate bit; `tests/integration/test_math_bits_contract.py` pins that, and only the boxing kernel keeps the view lazy
-- `relu`/`relu_`: FlagGems' `relu_forward_kernel_rank_1` displaces ATen's `at::native::vectorized_elementwise_kernel` from the profiler-parity workload's trace, and `tests/integration/test_profiler_parity.py` requires that trace to carry an `at::native` template kernel; only the boxing kernel launches one
+- `silu_backward`: HCU Triton lacks lowering for `tl.math.div_rn`.
+- `slice_backward`: passing the result to MIOpen convolution backward has triggered a device fault.
+- `_conj`: ATen must preserve a lazy conjugate view.
 
 The complete pinned set, with its per-op diagnosis, is in `backends_hygon.conf`'s own
 header note (`mse_loss` #6221, `transpose.int` #6219, and the rest).
@@ -300,7 +261,7 @@ that on DTK 26.04 with flag_gems 5.4.0. The FlagGems `mm` kernel also rejects
 `float64` (`CompilationError`, fp32 accumulator re-assigned fp64), so a float64
 `mm` fails on this platform until a route that takes it exists.
 
-Override per-op routing with `FLAGOS_OP_<name>=flagos_python|cuda`. A DCU boxing wheel that needs the held ops on the CUDA kernel (rather than CPU) selects the opt-in day-0 table: `FLAGOS_BACKEND_CONFIG=<install>/torch_fl/configs/backends_hygon_boxing.conf`.
+Override individual routes with `FLAGOS_OP_<name>=flaggems` where a FlagGems kernel is registered.
 
 ### FlagGems Verification
 
@@ -339,21 +300,13 @@ project, so it stays opt-in instead of being assumed either way.
 
 ## Multi-Card on DCU
 
-Multi-card works with FlagGems enabled, over FlagCX or the RCCL fallback. The automatic `GEMS_VENDOR=hygon` routes `ProcessGroupFlagOS` to the CUDA-ABI profile (zero-copy `_flagos_to_cuda_view` + `ProcessGroupNCCL`, which on DTK is RCCL: `dist.is_nccl_available() == True` and `torch.cuda.nccl.version()` reports `(2, 22, 3)`).
-
-The RCCL tier needs `ProcessGroupNCCL`, which the CPU-only `torch==2.10.0+cpu` core this wheel front-ends does not export — `torch.distributed.ProcessGroupNCCL` is absent, so without the bridge the tier cannot be built at all and the group falls through to host-staged gloo. On DCU that class is supplied by `_flagos_nccl`, a pybind factory built against the bundled `lib_hygon` (`libc10_hip` / `libtorch_hip`) plus `librccl`; since #366 the wheel packages it at `torch_fl/comm/_nccl_ext/`, so an installed wheel reaches RCCL with no source checkout and no `build.py` run. Confirm what the installed package actually carries before relying on the tier:
+Use FlagCX for device collectives. The old PyTorch RCCL bridge required
+DTK PyTorch and has been removed. Host-staged Gloo remains available when
+a compatible device backend is unavailable. Check the selected backend
+before measuring multi-card throughput.
 
 ```bash
 python -m pytest tests/integration/test_comm_native_bridge.py -v
-```
-
-That file is what CI runs for this tier (`.github/configs/hygon.yml`, the `Native comm bridge` group) in its wheel-only workspace, so a released wheel cannot silently lose the tier again. It asserts two things: the factory loads from inside the installed `torch_fl`, and a world-size-1 `flagos` group resolves its inner backend to `nccl` — with neither the FlagCX nor the staged-gloo skip reason set — and completes a collective. `torch.distributed.ProcessGroupNCCL` being absent from the CPU-only torch is expected and is the reason the bridge exists; the test does not assert it either way. FlagCX is tried first when `flagcx` is importable, so this tier is what remains when it is not.
-
-```bash
-export HSA_FORCE_FINE_GRAIN_PCIE=1  # RCCL warns when unset; affects
-                                    # multi-card throughput and stability
-
-# Collectives + DDP (FlagGems can be on or off)
 python tests/manual/test_flagos_dist_live.py --world-size 2
 ```
 
@@ -363,7 +316,8 @@ python tests/manual/test_flagos_dist_live.py --world-size 2
 
 ### Memory Pool
 
-flagos tensors and boxed kernels' outputs share one pool. `hygon_memory.h` delegates caching to torch's own allocator through the device-generic registry (`c10::getDeviceAllocator(kCUDA)`) rather than the `c10::cuda::` namespace — the DCU wheel exports `c10::hip::HIPCachingAllocator` and has zero `c10::cuda` symbols, and `cuda_runtime.h` cannot share a translation unit with `hip/hip_runtime.h`. So `memory_allocated()` / `memory_reserved()` / `empty_cache()` report and act on real usage.
+Torch-FL manages its own caching allocator over DTK memory and event APIs.
+The allocator tracks per-device allocation, reservation and stream use.
 
 ### `.cuda()` Autograd and torch_fl Cannot Share a Process
 
@@ -408,7 +362,7 @@ environment resolve by import order.
 
 **Cause:** `hcu` Triton backend limitation or MIOpen interaction bug.
 
-**Expected behavior.** `backends_hygon.conf` holds these ops off the FlagGems path, so they reach `cpu_fallback` (or `boxing` if you selected `backends_hygon_boxing.conf`). If you see crashes, verify the config is being selected (e.g. `FLAGOS_LOG=dispatch` and check the `[flagos dispatch]` lines).
+**Expected behavior.** `backends_hygon.conf` holds these ops off the FlagGems path, so they reach `cpu_fallback`. If you see crashes, verify the config is being selected (e.g. `FLAGOS_LOG=dispatch` and check the `[flagos dispatch]` lines).
 
 ### Multi-card: GPU VMFault or device-side hang
 

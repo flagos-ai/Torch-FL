@@ -52,6 +52,9 @@ add_library(${LIBRARY_NAME} SHARED ${SOURCE_FILES})
 if(NOT FLAGOS_PLATFORM_USE_MACRO STREQUAL "")
   target_compile_definitions(${LIBRARY_NAME} PRIVATE ${FLAGOS_PLATFORM_USE_MACRO}=1)
 endif()
+if(FLAGOS_PLATFORM_VENDOR STREQUAL "hygon")
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_HYGON_NATIVE_STREAM=1)
+endif()
 
 # This cascade picks the SDK to find and what to link, and it compares both
 # spellings of the platform (the table id and its vendor): FLAGOS_ACCELERATOR is
@@ -102,7 +105,8 @@ if(_flagos_is_ascend)
       ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR} ${CANN_INCLUDE_DIR})
   # memory.cc drains the shared default ACL stream (acl_stream.h) before any
   # host-visible memcpy now that ops dispatch asynchronously.
-  target_link_libraries(${LIBRARY_NAME} PRIVATE ${ACL_LIB})
+  find_package(Threads REQUIRED)
+  target_link_libraries(${LIBRARY_NAME} PRIVATE ${ACL_LIB} Threads::Threads)
 elseif(_flagos_is_metax)
   target_include_directories(${LIBRARY_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR})
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${CUDA_RUNTIME_LIB})
@@ -111,18 +115,8 @@ elseif(_flagos_is_tsingmicro)
   target_link_directories(${LIBRARY_NAME} PRIVATE /usr/local/kuiper/lib)
   target_link_libraries(${LIBRARY_NAME} PRIVATE hpgr)
 elseif(_flagos_is_dcu)
-  # hygon/ holds only the DTK-core ABI shim below; the runtime sources
-  # themselves are the NVIDIA ones (FLAGOS_PLATFORM_RUNTIME_DIR == "nvidia").
   target_include_directories(${LIBRARY_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR})
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${CUDA_RUNTIME_LIB})
-
-  add_library(flagos_dtk_core_compat SHARED
-      "${CMAKE_CURRENT_SOURCE_DIR}/hygon/dtk_core_compat.cc")
-  set_target_properties(flagos_dtk_core_compat PROPERTIES
-      POSITION_INDEPENDENT_CODE ON)
-  flagos_set_portable_rpath(flagos_dtk_core_compat)
-  install(TARGETS flagos_dtk_core_compat
-      LIBRARY DESTINATION lib_hygon)
 elseif(_flagos_is_gcu)
   target_include_directories(${LIBRARY_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR} ${TOPS_ROOT}/include)
   target_link_directories(${LIBRARY_NAME} PRIVATE ${TOPS_ROOT}/lib)
@@ -202,6 +196,14 @@ else()
 
   find_package(CUDAToolkit REQUIRED)
   target_link_libraries(${LIBRARY_NAME} PRIVATE CUDA::cudart)
+  if(FLAGOS_NATIVE_HOSTS AND
+      (FLAGOS_PLATFORM_VENDOR STREQUAL "nvidia" OR FLAGOS_PLATFORM_VENDOR STREQUAL "thead"))
+    target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_CUDA_CONTEXT=1)
+    target_link_libraries(${LIBRARY_NAME} PRIVATE CUDA::cuda_driver)
+    if(FLAGOS_PLATFORM_VENDOR STREQUAL "thead")
+      target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_ACCEL_PPU=1)
+    endif()
+  endif()
 endif()
 
 # libflagos.so needs no torch symbols at all (only the vendor runtime), so the

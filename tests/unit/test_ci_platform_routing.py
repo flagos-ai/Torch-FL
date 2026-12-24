@@ -16,6 +16,7 @@
 
 import importlib.util
 import json
+from collections import Counter
 import os
 import shlex
 import subprocess
@@ -38,6 +39,8 @@ PLATFORMS = sorted(
 sys.path.insert(0, str(ROOT / ".github/scripts"))
 try:
     import flagcicd_plan as PLANNER
+    from ci.hardware_parity import GROUP_ID, REQUIRED_COMMON_CASES, TEST_PATH
+    from run_integration_tests import requires_pytest
 
     spec = importlib.util.spec_from_file_location(
         "routing_ci_gate", ROOT / ".github/scripts/flagcicd_report.py"
@@ -117,6 +120,63 @@ def test_both_entries_still_require_both_shared_cpu_jobs():
 
 def _workflow(name):
     return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+
+
+def test_ascend_installs_the_default_native_host_wheel_before_the_full_suite():
+    config = yaml.safe_load((CONFIGS / "ascend.yml").read_text())
+    assert config["integration_environment"]["FLAGCICD_NATIVE_HOST_DEFAULT"] == "1"
+    assert config["integration_environment"]["FLAGCICD_ASCEND_PARALLEL_TESTS"] == "1"
+    steps = _workflow("integration-tests.yml")["jobs"]["integration-tests"]["steps"]
+    order = {step["id"]: index for index, step in enumerate(steps) if "id" in step}
+    assert (
+        order["receive-wheelhouse"]
+        < order["setup"]
+        < order["build"]
+        < order["validate"]
+        < order["install"]
+        < order["integration-tests"]
+    )
+    assert "--build-default" in steps[order["build"]]["run"]
+    install = steps[order["install"]]["run"]
+    assert "build_native_hosts_ci.sh --install-default" in install
+    helper = (WORKFLOWS.parent / "scripts/build_native_hosts_ci.sh").read_text()
+    assert "--check-native-host-backend" in helper
+    assert 'python "$record_wheel" --wheel "$evidence"/*.whl' in helper
+    assert "torch-fl-native-host-install" in helper
+
+
+def test_thead_tests_start_after_the_default_native_host_install():
+    config = yaml.safe_load((CONFIGS / "thead.yml").read_text())
+    assert config["integration_environment"]["FLAGCICD_NATIVE_HOST_DEFAULT"] == "1"
+    steps = _workflow("integration-tests.yml")["jobs"]["integration-tests"]["steps"]
+    order = {
+        step.get("id", step["name"]): i
+        for i, step in enumerate(steps)
+        if "name" in step
+    }
+    assert (
+        order["setup"]
+        < order["Check T-Head runner devices"]
+        < order["thead-native-host-seed"]
+        < order["thead-native-host-download"]
+        < order["build"]
+        < order["validate"]
+        < order["install"]
+        < order["Verify T-Head runtime from the installed wheel"]
+        < order["integration-tests"]
+    )
+    for name in (
+        "Check T-Head runner devices",
+        "Verify T-Head runtime from the installed wheel",
+    ):
+        assert steps[order[name]]["if"] == (
+            "inputs.platform == 'thead' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'"
+        )
+    probe = steps[order["Check T-Head runner devices"]]
+    assert probe["timeout-minutes"] == 2
+    assert "check_thead_runtime.sh --devices" in probe["run"]
+    check = (WORKFLOWS.parent / "scripts/check_thead_runtime.sh").read_text()
+    assert "--check-runner-devices" in check.split("--inplace)", 1)[0]
 
 
 def test_case_gate_runs_the_trusted_controller_against_submitted_data():
@@ -257,7 +317,7 @@ def test_platform_tests_and_manifest_use_the_resolved_source():
     checkout = next(
         step
         for step in workflow["jobs"]["integration-tests"]["steps"]
-        if step.get("uses", "").startswith("actions/checkout@")
+        if step.get("name") == "Checkout resolved Torch-FL source"
     )["with"]
     assert checkout["repository"] == (
         "${{ inputs.checkout_repository || github.repository }}"
@@ -296,12 +356,7 @@ def test_dispatch_can_select_each_platform(platform):
         capture_output=True,
         check=True,
     )
-    # A boxing platform is one wheel built two ways, so naming it dispatches
-    # both of its lanes and never only one.
     scheduled = [platform]
-    config = yaml.safe_load((CONFIGS / f"{platform}.yml").read_text())
-    if config.get("boxing_lane") is True:
-        scheduled = [platform, f"{platform}-boxing"]
     assert json.loads(result.stdout.removeprefix("platforms=")) == scheduled
 
 
@@ -311,14 +366,156 @@ def test_required_gate_checks_platform_result(tmp_path, selected, result):
     gate = _workflow("ci.yml")["jobs"]["ci-complete"]
     results = {name: {"result": "success"} for name in gate["needs"]}
     results["platform-pipeline"]["result"] = result
-    report = REPORTER.aggregate(gate_plan(selected), results, tmp_path, 1)
-    assert (report["status"] == "passed") == (
-        not selected and result in ("success", "skipped")
+    plan = gate_plan(selected)
+    report = REPORTER.aggregate(
+        plan, results, tmp_path, 1, pr_sha=None if selected else plan["source_sha"]
     )
-    if selected and result == "success":
+    assert report["status"] != "passed"
+    if result == "success":
         assert any("missing platform report" in e for e in report["errors"])
-    elif result not in ("success", "skipped") or (selected and result == "skipped"):
+    else:
         assert any("platform-pipeline:" in e for e in report["errors"])
+
+
+def _parity_reports(plan, directory, *, defect=""):
+    """Write reports shaped like the outputs of all planned hardware jobs."""
+    context = {key: plan[key] for key in REPORTER.IDENTITY}
+    for lane in plan["execution_plan"]:
+        platform = lane["name"]
+        lane_defect = defect if platform == "metax" else ""
+        if lane_defect == "missing_report":
+            continue
+        groups, sessions = [], []
+        for group in lane["groups"]:
+            requires_report = requires_pytest(group["command"])
+            groups.append(
+                {
+                    **group,
+                    "requires_pytest": requires_report,
+                    "returncode": 0,
+                    "status": "passed",
+                }
+            )
+            if not requires_report:
+                continue
+            group_id = group["group_id"]
+            size = max(2, group.get("min_passed", 0))
+            cases = [f"{TEST_PATH}/test_device.py::test_case_{i}" for i in range(size)]
+            if group_id == GROUP_ID and defect != "missing_reductions":
+                cases = sorted(REQUIRED_COMMON_CASES) + cases
+            outcomes = ["passed"] * len(cases)
+            collectors = []
+            if group_id == GROUP_ID:
+                if lane_defect == "inventory":
+                    cases[-1] = f"{TEST_PATH}/test_device.py::test_platform_only"
+                elif lane_defect in {"skipped", "xfailed", "xpassed"}:
+                    outcomes[-1] = lane_defect
+                elif lane_defect == "collection_skip":
+                    collectors = [f"{TEST_PATH}/test_skipped.py"]
+            counts = dict(Counter(outcomes), total=len(cases), collected=len(cases))
+            if group_id == GROUP_ID and lane_defect == "deselected":
+                counts["deselected"] = 1
+            sessions.append(
+                {
+                    "report": group_id + ".json",
+                    "group_id": group_id,
+                    "group": group["name"],
+                    "context": context,
+                    "platform": platform,
+                    "run_attempt": 1,
+                    "selected_nodeids": cases,
+                    "observed_nodeids": cases,
+                    "exitcode": 0,
+                    "summary": counts,
+                    "collection_failures": collectors,
+                    "tests_details": [
+                        {"nodeid": case, "outcome": status}
+                        for case, status in zip(cases, outcomes)
+                    ],
+                }
+            )
+        execution = {
+            "groups": groups,
+            "expected": [group["name"] for group in groups],
+            "context": context,
+            "platform": platform,
+            "run_attempt": 1,
+            "environment": lane["environment"],
+        }
+        totals = Counter()
+        for session in sessions:
+            totals.update(session["summary"])
+        report = {
+            **REPORTER.identity(plan),
+            "schema_version": REPORTER.SCHEMA,
+            "report_type": "platform",
+            "platform": {"name": platform},
+            "run_attempt": 1,
+            "configuration_result": "success",
+            "execution_result": "success",
+            "execution_attempt": "1",
+            "status": "passed",
+            "stages": dict.fromkeys(REPORTER.REQUIRED_STAGES, "success"),
+            "evidence": {"execution": execution, "sessions": sessions},
+            "groups": REPORTER.summarize_groups(execution, sessions),
+            "metrics": {"tests": dict(totals)},
+        }
+        if lane_defect == "commit":
+            report["source_sha"] = "d" * 40
+        (directory / f"flagcicd-platform-{platform}-1.json").write_text(
+            json.dumps(report)
+        )
+
+
+@pytest.mark.parametrize(
+    "defect, message",
+    [
+        ("", ""),
+        ("nine_lanes", "PR plan is missing required platforms: thead"),
+        ("missing_group", "metax: expected the unfiltered common regression group"),
+        ("filtered_group", "metax: expected the unfiltered common regression group"),
+        ("missing_report", "missing platform report: metax"),
+        ("missing_reductions", "missing required common regression cases:"),
+        ("commit", "report identity does not match the plan"),
+        ("inventory", "common regression inventory differs from apple"),
+        ("skipped", "test_case_1 (skipped)"),
+        ("xfailed", "test_case_1 (xfailed)"),
+        ("xpassed", "test_case_1 (xpassed)"),
+        ("collection_skip", "test_skipped.py"),
+        ("deselected", "all common regression cases must be collected and pass"),
+        ("old_plan", "the PR plan belongs to another source revision"),
+    ],
+)
+def test_pr_hardware_gate_requires_identical_passing_common_cases(
+    tmp_path, defect, message
+):
+    plan = gate_plan()
+    if defect == "nine_lanes":
+        plan["expected_platforms"].remove("thead")
+        plan["execution_plan"] = [
+            lane for lane in plan["execution_plan"] if lane["name"] != "thead"
+        ]
+    if defect in {"missing_group", "filtered_group"}:
+        metax = next(lane for lane in plan["execution_plan"] if lane["name"] == "metax")
+        common = next(
+            group for group in metax["groups"] if group["group_id"] == GROUP_ID
+        )
+        if defect == "missing_group":
+            metax["groups"].remove(common)
+        else:
+            common["command"] += " -k test_case_0"
+    if defect in {"nine_lanes", "missing_group", "filtered_group"}:
+        plan["plan_hash"] = PLANNER.plan_hash(plan)
+    _parity_reports(plan, tmp_path, defect=defect)
+    jobs = {
+        name: {"result": "success"}
+        for name in [*plan["expected_shared_checks"], "platform-pipeline"]
+    }
+    source = "e" * 40 if defect == "old_plan" else plan["source_sha"]
+    report = REPORTER.aggregate(plan, jobs, tmp_path, 1, "ci", pr_sha=source)
+    assert (report["status"] == "passed") == (not defect)
+    if message:
+        assert any(message in error for error in report["errors"]), report["errors"]
 
 
 @pytest.mark.parametrize(
@@ -344,6 +541,24 @@ def test_required_gate_rejects_skipped_shared_checks(tmp_path, name):
 def _container_expression(name):
     job = next(j for j in _workflow(name)["jobs"].values() if "steps" in j)
     return job["container"]
+
+
+def test_nvidia_ci_builds_and_installs_one_default_native_host_wheel():
+    plan = gate_plan()
+    nvidia = next(lane for lane in plan["execution_plan"] if lane["name"] == "nvidia")
+    assert nvidia["environment"]["FLAGCICD_NATIVE_HOST_DEFAULT"] == "1"
+    assert nvidia["environment"]["TORCH_FL_CI_NATIVE_HOST_CACHE"] == "1"
+    setup = next(g for g in nvidia["groups"] if g["group_id"] == "native_host_build")
+    assert setup["command"].endswith("build_native_hosts_ci.sh --test-install")
+
+    job = _workflow("integration-tests.yml")["jobs"]["integration-tests"]
+    assert "integration_environment" in job["env"]["FLAGCICD_NATIVE_HOST_DEFAULT"]
+    steps = {step.get("id"): step for step in job["steps"]}
+    assert "build_native_hosts_ci.sh --build-default" in steps["build"]["run"]
+    assert "--check-native-host-backend" in steps["validate"]["run"]
+    assert "build_native_hosts_ci.sh --install-default" in steps["install"]["run"]
+    install_env = job["env"] | steps["install"].get("env", {})
+    assert install_env["CI_PLAN_CONTEXT"] == "${{ inputs.execution_plan_context }}"
 
 
 @pytest.mark.parametrize("name", ["build-wheel-common.yml", "integration-tests.yml"])

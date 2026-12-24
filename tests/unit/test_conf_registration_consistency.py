@@ -15,15 +15,13 @@
 """Conf-route / registration consistency checks.
 
 Every platform conf lists a route for every op the build can route, and each
-route names a backend family. The call only reaches a kernel if the platform's
-registration ``.inc`` also claims the op: an unregistered op with an
-accelerated route is a "backend not registered" raise at runtime, and a
-registered op left at ``none`` sends a real kernel to ``cpu_fallback``.
+route names a backend family. An accelerated route can run only when the
+platform registers its wrapper. An operator routed to ``none`` can reach
+the boxed CPU fallback when the platform leaves it unregistered.
 
-This is a pure text/parse check over the committed confs and generated
-``.inc`` files. It needs no GPU, no ``flag_gems`` install, and no built
-``torch_fl``, so it runs in milliseconds on any platform and is safe to wire
-into the platform-agnostic CI job.
+The coverage checks read the committed confs and generated ``.inc`` files.
+The selection check runs CMake in script mode. Neither needs a built wheel
+or an accelerator SDK.
 
 Run: pytest tests/unit/test_conf_registration_consistency.py -v
 """
@@ -33,6 +31,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import shutil
+import subprocess
 from collections import Counter
 from pathlib import Path
 
@@ -42,13 +42,20 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CONF_DIR = REPO_ROOT / "torch_fl" / "configs"
 ATEN_DIR = REPO_ROOT / "csrc" / "aten"
 GEN_DIR = ATEN_DIR / "generated"
+METADATA_VIEWS = {
+    "_unsafe_view": "unsafe_view",
+    "slice.Tensor": "slice_tensor",
+    "transpose.int": "transpose_int",
+    "view_as_complex": "view_as_complex",
+}
 BACKENDS_DIR = ATEN_DIR / "backends"
 
-# Ops registered straight from register.cc rather than an ``.inc``, invisible
+# Routed ops registered outside the checked-in fragments, invisible
 # to the ``m.impl`` scan. Mirrors ``EXTRA_NATIVE`` / ``EXTRA_ROUTED`` in
 # ``scripts/codegen/gen_vendor_confs.py``.
 EXTRA_NATIVE = {
     "ascend": {"matmul", "matmul_backward"},
+    "kunlunxin": {"scaled_dot_product_attention"},
     "iluvatar": {
         "_conj",
         "view_as_real",
@@ -72,87 +79,11 @@ EXTRA_NATIVE = {
 }
 EXTRA_ROUTED = {"scaled_dot_product_attention"}
 
-# Platform -> registration ``.inc`` set that ``csrc/aten/register.cc`` compiles
-# for that platform (the ``#include`` lines under each ``USE_*`` guard,
-# register.cc:549-614).  Paths are relative to ``csrc/aten``.
 PLATFORM_REGISTRATION = {
-    "ascend": ["backends/ascend/generated/ascend_register.inc"],
-    "enflame": [
-        "backends/enflame/generated/gcu_register.inc",
-        "backends/enflame/generated/gcu_flaggems_register.inc",
-    ],
-    "mthreads": [
-        "backends/mthreads/generated/musa_register.inc",
-        "backends/mthreads/generated/musa_flaggems_register.inc",
-    ],
-    # The BPU is native like apple, under the vendor's conf name: the generated
-    # kernels submit single-operator .hbm artifacts from FLAGOS_BPU_OPLIB.
-    "drobotics": ["backends/bpu/generated/bpu_register.inc"],
-    # Kunlunxin is a native vendor backend like musa/gcu/ascend: it compiles its
-    # own generated registration, which claims exactly the ops it routes to the
-    # vendor XPU SDK operator library.  It no longer falls through to
-    # generated/register.inc.
-    #
-    # The second file is the FlagGems half. It is empty until the P800 survey
-    # lands (KUNLUNXIN_FLAGGEMS_MEASURED), so it claims nothing today, but it is
-    # named here because VENDORS in gen_vendor_confs.py names it: an op promoted
-    # to a `flaggems` route goes into that file, and this replica has to describe
-    # the same registration surface the generator reads.
-    "kunlunxin": [
-        "backends/kunlunxin/generated/kunlunxin_register.inc",
-        "backends/kunlunxin/generated/kunlunxin_flaggems_register.inc",
-    ],
-    # Iluvatar is FlagGems-primary with a native, non-boxing vendor slot
-    # alongside it: the FlagGems dispatcher list is the default path, and a
-    # separate native .inc (the corex ixdnn/ixblas kernels) claims exactly the
-    # ops the conf routes to `iluvatar`. register.cc has an arm of its own
-    # precisely so it does not reach the generated/register.inc fallback below,
-    # which would claim every op and turn its `none` entries into "backend not
-    # registered" instead of cpu_fallback. The two .inc files are disjoint --
-    # both are included into the same PrivateUse1 TORCH_LIBRARY_IMPL body, so an
-    # op in both would be a duplicate m.impl compile error.
-    "iluvatar": [
-        "backends/iluvatar/generated/iluvatar_register.inc",
-        "backends/iluvatar/generated/iluvatar_flaggems_register.inc",
-    ],
-    # Boxing platforms (cuda, dcu, metax, ppu) and tsingmicro share the
-    # register.cc ``#else`` arm. With boxing ON it includes
-    # generated/register_boxing_<platform>.inc -- every op the conf routes
-    # somewhere other than ``none`` that this wheel has a kernel for; with
-    # boxing OFF -- the FlagGems-primary default -- it includes the matching
-    # generated/register_flaggems_<platform>.inc, which claims only the ops the
-    # conf routes to a FlagGems backend. Both are listed here because a build
-    # compiles one or the other. A boxing build also includes the full
-    # generated/register.inc after the boxed list, so the claimed set of that
-    # arm is the boxed list plus whatever register.inc adds; the checks below
-    # ask that the boxed list is a subset of it, which is what the claim gating
-    # guarantees.
-    "nvidia": [
-        "generated/register_boxing_nvidia.inc",
-        "generated/register_flaggems_nvidia.inc",
-    ],
-    "hygon": [
-        "generated/register_boxing_hygon.inc",
-        "generated/register_flaggems_hygon.inc",
-    ],
-    "metax": [
-        "generated/register_boxing_metax.inc",
-        "generated/register_flaggems_metax.inc",
-    ],
-    "thead": [
-        "generated/register_boxing_thead.inc",
-        "generated/register_flaggems_thead.inc",
-    ],
-    "tsingmicro": [
-        "generated/register_boxing_tsingmicro.inc",
-        "generated/register_flaggems_tsingmicro.inc",
-    ],
-    # MPS is a native vendor backend: register.cc's USE_MPS arm includes the
-    # codegen'd apple registration, which claims only the ops with a MPSGraph
-    # kernel (the `unary`, `binary`, `binary_scalar` and `reduce` categories so
-    # far).  Note this is a PrivateUse1-dispatched include, not built-in MPS --
-    # so the conf routes those ops to ``mps``, and the rest to ``none``.
-    "apple": ["backends/apple/generated/mps_register.inc"],
+    row["vendor"]: row["registration"]
+    for row in json.loads(
+        (REPO_ROOT / "cmake/flagos_platforms.json").read_text(encoding="utf-8")
+    )["accelerators"].values()
 }
 
 # CUDA-boxing platforms spell the fallback key ``cuda`` (BOXING_FALLBACK in
@@ -318,43 +249,6 @@ def _registered_ops(inc_path: Path) -> set[str]:
     return set(re.findall(r'm\.impl\("([^"]+)"', inc_path.read_text()))
 
 
-@pytest.mark.anyplatform
-@pytest.mark.parametrize("platform", sorted(BOXING_PLATFORMS))
-def test_a_boxing_claim_and_the_conf_route_agree_in_both_directions(platform):
-    """The boxed list is the conf's route set, not a superset or a subset.
-
-    register.cc's boxing arm claims exactly ``register_boxing_<platform>.inc``
-    (plus the matrix ops the soft-lowp prelude claims from source in the same
-    body, where that prelude's platform macro is defined).
-    A claim with no route is "routed to 'none' ... but the op is registered on
-    PrivateUse1", and a route with no claim -- an op the conf routes to
-    ``boxing`` that nothing registered -- is "backend not registered" the first
-    time a model calls it. Both directions are measured failures on DCU: mm
-    after the arm stopped claiming unlisted wrappers (run 40156011560), and
-    `empty_like` the other way round before the boxed list existed.
-    """
-    boxed = _registered_ops(GEN_DIR / f"register_boxing_{platform}.inc")
-    boxed |= _prelude_matrix_claims(platform)
-    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf")
-    assert boxed, f"{platform} claims no boxed op"
-    left_at_none = sorted(op for op in boxed if routes.get(op) == "none")
-    assert not left_at_none, (
-        f"{platform} claims ops its conf routes to none: {left_at_none[:10]}"
-    )
-    unlisted = sorted(op for op in boxed if op not in routes)
-    assert not unlisted, (
-        f"{platform} claims ops its conf does not list: {unlisted[:10]}"
-    )
-    routed_to_boxes = sorted(
-        op for op, value in routes.items() if value.split("#")[0].strip() == "boxing"
-    )
-    unclaimed = sorted(set(routed_to_boxes) - boxed)
-    assert not unclaimed, (
-        f"{platform} routes {len(unclaimed)} op(s) to boxing that its boxed list "
-        f"does not claim: {unclaimed[:10]}"
-    )
-
-
 def _platform_registered(platform: str) -> set[str]:
     """Union of ops registered by every ``.inc`` this platform compiles.
 
@@ -362,8 +256,13 @@ def _platform_registered(platform: str) -> set[str]:
     which are invisible to the ``m.impl`` scan of any ``.inc``.
     """
     ops: set[str] = set(EXTRA_NATIVE.get(platform, set()))
-    for rel in PLATFORM_REGISTRATION[platform]:
-        ops |= _registered_ops(ATEN_DIR / rel)
+    fragments = PLATFORM_REGISTRATION[platform]
+    for kind in ("base", "vendor", "flaggems"):
+        if kind in fragments:
+            ops |= _registered_ops(ATEN_DIR / fragments[kind])
+    if platform == "mthreads":
+        for name in ("musa_kernels.cc", "musa_foreach.cc"):
+            ops |= _registered_ops(BACKENDS_DIR / "mthreads/generated" / name)
     return ops
 
 
@@ -416,11 +315,10 @@ def test_full_coverage_confs_share_one_op_set():
 
 @pytest.mark.anyplatform
 def test_cuda_conf_is_the_generated_base_list():
-    """``backends_nvidia.conf`` is rewritten by ``codegen_ops.py`` and therefore
-    covers exactly the generated op list, without the widened vendor-only ops.
-    """
-    routes = _parse_conf(CONF_DIR / "backends_nvidia.conf")
-    widened = EXTRA_NATIVE["ascend"] | EXTRA_ROUTED
+    """The NVIDIA generator names the backend used by its SDPA composite."""
+    routes = _parse_conf(CONF_DIR / "backends_nvidia.conf", conditions=True)
+    assert routes.pop("scaled_dot_product_attention") == "nvidia"
+    widened = EXTRA_NATIVE["ascend"]
     assert not (set(routes) & widened), (
         f"backends_nvidia.conf should not list the widened vendor-only ops "
         f"{sorted(widened)}; it is the generated base list"
@@ -509,11 +407,20 @@ def test_accelerated_routes_are_registered(platform):
 
 
 @pytest.mark.anyplatform
+def test_hygon_random_range_has_one_native_host_claim():
+    op = "random_.from"
+    fragments = PLATFORM_REGISTRATION["hygon"]["native_host"].split(";")
+    claims = [path for path in fragments if op in _registered_ops(ATEN_DIR / path)]
+    assert len(claims) == 1
+    assert op not in _platform_registered("hygon")
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("platform", CONF_MATCHES_REGISTRATION_PLATFORMS)
 def test_registered_ops_are_never_left_at_none(platform):
     """A registered op left at ``none`` sends a real kernel to ``cpu_fallback``.
 
-    ``none`` is only correct for ops the platform *skips* on PrivateUse1.
+    Shared metadata kernels are selected separately by CMake.
     Registration claiming an op and the conf leaving it at ``none`` is drift:
     the kernel exists but no call reaches it.
     """
@@ -557,31 +464,97 @@ def test_metax_tileops_experiment_registration_matches_its_conf():
     )
 
 
-def test_metax_tileops_subset_requires_the_non_boxing_experiment_define():
-    """The subset include must never compile into a normal boxing wheel."""
-    register = (REPO_ROOT / "csrc/aten/register.cc").read_text()
-    assert "#if defined(FLAGOS_TILEOPS_METAX_NO_BOXING)" in register
-    assert register.index("FLAGOS_TILEOPS_METAX_NO_BOXING") < register.index(
-        "#elif defined(FLAGOS_BOXING_BUILD)"
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "platform,overrides,expected",
+    [
+        ("apple", {}, ["base"]),
+        ("metax", {}, ["flaggems"]),
+        *[
+            (
+                vendor,
+                {},
+                [
+                    key
+                    for key in ("base", "vendor", "flaggems")
+                    if PLATFORM_REGISTRATION[vendor].get(key)
+                ],
+            )
+            for vendor in (
+                "ascend",
+                "enflame",
+                "iluvatar",
+                "kunlunxin",
+                "cambricon",
+                "tsingmicro",
+                "drobotics",
+            )
+        ],
+        ("enflame", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["flaggems"]),
+        ("kunlunxin", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["base", "flaggems"]),
+        ("mthreads", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["flaggems"]),
+        ("mthreads", {}, ["vendor", "flaggems"]),
+        ("nvidia", {}, ["flaggems"]),
+        ("nvidia", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
+        ("hygon", {}, ["flaggems"]),
+        ("hygon", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
+        ("thead", {}, ["flaggems"]),
+        ("thead", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
+        ("metax", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
+        ("metax", {"FLAGOS_BUILD_TILEOPS": "ON"}, ["tileops"]),
+    ],
+)
+def test_cmake_selects_registration_fragments(tmp_path, platform, overrides, expected):
+    cmake = shutil.which("cmake")
+    if cmake is None:
+        pytest.skip("CMake is unavailable")
+    output = tmp_path / "register_ops.inc"
+    script = tmp_path / "registration.cmake"
+    script.write_text(
+        "cmake_minimum_required(VERSION 3.19)\n"
+        f'include("{REPO_ROOT}/cmake/FlagosPlatforms.cmake")\n'
+        f'include("{REPO_ROOT}/cmake/FlagosRegistration.cmake")\n'
+        f'flagos_write_registration("{ATEN_DIR}" "{output}")\n'
     )
+    switches = {"FLAGOS_BUILD_VENDOR": "ON", "FLAGOS_BUILD_FLAGGEMS": "ON", **overrides}
+    result = subprocess.run(
+        [
+            cmake,
+            f"-DFLAGOS_ACCELERATOR={platform}",
+            *(f"-D{name}={value}" for name, value in switches.items()),
+            "-P",
+            str(script),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    generated = output.read_text()
+    paths = re.findall(r'^#include "aten/(.*)"$', generated, re.M)
+    expected_paths = [
+        path
+        for kind in expected
+        for path in PLATFORM_REGISTRATION[platform][kind].split(";")
+    ]
+    assert paths == expected_paths
+    assert ("#define FLAGOS_REGISTER_TILEOPS" in generated) == ("tileops" in expected)
+    for op, kernel in {
+        "view_as_real": "view_as_real",
+        **METADATA_VIEWS,
+        "_thnn_fused_lstm_cell": "LstmCellForward",
+        "_thnn_fused_lstm_cell_backward_impl": "LstmCellBackward",
+    }.items():
+        selected_claims = sum(op in _registered_ops(ATEN_DIR / path) for path in paths)
+        shared_claims = generated.count(
+            f'm.impl("{op}", at::native::flagos::{kernel});'
+        )
+        assert selected_claims + shared_claims == 1, op
 
 
 # ---------------------------------------------------------------------------
 # Conf shape invariants
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.anyplatform
-@pytest.mark.parametrize("platform", sorted(BOXING_PLATFORMS))
-def test_boxing_platforms_have_no_none_entries(platform):
-    """The day-0 boxing variant boxes what it cannot accelerate, so ``none`` is
-    never the right answer there -- that is what makes it a day-0 file. The
-    default conf for the same platform is ``none``-based; see
-    test_gen_vendor_confs.test_default_confs_never_route_boxing.
-    """
-    routes = _parse_conf(CONF_DIR / f"backends_{platform}_boxing.conf")
-    none_ops = [op for op, v in routes.items() if v.split("#", 1)[0].strip() == "none"]
-    assert not none_ops, f"{platform} routes {none_ops[:5]} to none"
 
 
 @pytest.mark.anyplatform
@@ -716,8 +689,11 @@ def _derived_iluvatar_counts() -> dict[str, int]:
 
 
 @pytest.mark.anyplatform
-def test_flaggems_conformance_counts_match_committed_confs(monkeypatch):
+def test_flaggems_conformance_counts_match_committed_confs(monkeypatch, tmp_path):
     """Catch stale conformance records before building a hardware wheel."""
+    monkeypatch.syspath_prepend(REPO_ROOT / "scripts/codegen")
+    import gen_vendor_confs
+
     path = REPO_ROOT / "tests/integration/flaggems/flaggems_caps.py"
     spec = importlib.util.spec_from_file_location("flaggems_count_contract", path)
     assert spec is not None and spec.loader is not None
@@ -728,10 +704,15 @@ def test_flaggems_conformance_counts_match_committed_confs(monkeypatch):
     ]
     measured = {}
     for label in caps.EXPECTED_FLAGGEMS_ROUTES:
-        base = label.removesuffix("_boxing")
+        base = label.removesuffix("_native_host")
         vendor = platforms.get(base, {}).get("vendor", base)
-        suffix = "_boxing" if label.endswith("_boxing") else ""
-        conf = CONF_DIR / f"backends_{vendor}{suffix}.conf"
+        conf = CONF_DIR / f"backends_{vendor}.conf"
+        if label != base:
+            text = gen_vendor_confs.render_native_host_config(
+                vendor, gen_vendor_confs.parse_conf(conf)
+            )
+            conf = tmp_path / f"backends_{label}.conf"
+            conf.write_text(text, encoding="utf-8")
         monkeypatch.setattr(caps, "conf_path", lambda conf=conf: conf)
         measured[label] = caps.flaggems_coverage_count()
         assert (
@@ -739,6 +720,21 @@ def test_flaggems_conformance_counts_match_committed_confs(monkeypatch):
             == caps.EXPECTED_SDPA_ROUTE[label]
         ), f"{label}: SDPA route snapshot is stale"
     assert measured == caps.EXPECTED_FLAGGEMS_ROUTES
+
+
+@pytest.mark.parametrize(
+    "dtype,expected",
+    [(None, "none"), ("Float", "flaggems"), ("BFloat16", "flaggems"), ("Long", "none")],
+)
+def test_device_capabilities_include_configured_dtype_routes(
+    tmp_path, monkeypatch, dtype, expected
+):
+    from tests.integration.flaggems import flaggems_caps
+
+    conf = tmp_path / "backend.conf"
+    conf.write_text("sum.dim_IntList = none; Float, BFloat16:flaggems # typed route\n")
+    monkeypatch.setattr(flaggems_caps, "conf_path", lambda: conf)
+    assert flaggems_caps.load_routes(dtype) == {"sum.dim_IntList": expected}
 
 
 @pytest.mark.anyplatform
@@ -756,12 +752,13 @@ def test_conf_route_counts_are_stable():
         # Complex storage, spectral decomposition, seeded sampling and shift
         # aliases now have measured Ascend implementations. Five aliases extend
         # the global op universe and remain none on unrelated vendor builds.
-        "ascend": {"ascend": 206, "flaggems": 215, "none": 1621},
+        # Native indexing and the SDPA mask out variant use ACLNN.
+        "ascend": {"ascend": 222, "flaggems": 215, "none": 1608},
         # The BPU is native: 34 ops route to the generated kernel layer, the
         # rest to `none`. Those kernels submit .hbm artifacts from
         # FLAGOS_BPU_OPLIB; without it each takes its own CPU round-trip, which
         # a routing table cannot express.
-        "drobotics": {"none": 2008, "drobotics": 34},
+        "drobotics": {"none": 2011, "drobotics": 34},
         # Measured on H100 after rebasing onto the main that carries #340.
         # #340 added three exception groups (cuda_route_exceptions for
         # contract/compile defects -- since renamed flaggems_route_exceptions,
@@ -775,21 +772,14 @@ def test_conf_route_counts_are_stable():
         # trips per forward on the OCR-RM value head -- reach the FlagGems route
         # instead of cpu_fallback. Both effects apply: 549/1485.
         #
-        # The 1485 are `none`, not `nvidia`. That key parses to
-        # Backend::kBoxing (csrc/aten/common.cc), so the default NVIDIA conf was
-        # routing them to the boxing kernel -- the one thing a default conf may
-        # not do (AGENTS.md, "Default confs never route boxing"), and the same
-        # ops the other three CUDA-ABI platforms below already leave at `none`.
-        # The wheel's behaviour is unchanged: register_flaggems_nvidia.inc, the
-        # only registration a boxing-off build includes, claims the 549 FlagGems
-        # routes and none of these, so they already reached cpu_fallback.
-        "nvidia": {"flaggems": 550, "none": 1484},
+        # SDPA names the NVIDIA SDK route registered by sdp_choice_stub.cc.
+        "nvidia": {"flaggems": 555, "none": 1479, "nvidia": 1},
         # dcu/metax/ppu are CUDA-ABI platforms with no vendor kernel of their
         # own on this tree, and a default conf never routes boxing (AGENTS.md,
         # "Day-0 boxing confs"): what FlagGems does not cover -- including each
         # platform's measured triton gaps -- is `none` (cpu_fallback). The
         # boxing routes live in backends_<platform>_boxing.conf.
-        "hygon": {"none": 1586, "flaggems": 456},
+        "hygon": {"none": 1578, "flaggems": 467},
         # embedding and embedding.out gained a native topsaten kernel and now
         # route to gcu instead of falling through to none; see
         # NATIVE_TRITON_GAPS in scripts/codegen/gen_vendor_confs.py.
@@ -802,7 +792,9 @@ def test_conf_route_counts_are_stable():
         # kernel is rejected by the Enflame front end (64-bit data type not
         # supported on GCU300), so they are served by the native topsaten kernel
         # instead. See NATIVE_TRITON_GAPS["enflame"].
-        "enflame": {"none": 1608, "enflame": 183, "flaggems": 251},
+        # Native argmax/default+out close two CPU routes. Isolated precision
+        # checks restore SiLU to FlagGems and retain the vendor mean.dim path.
+        "enflame": {"none": 1598, "enflame": 198, "flaggems": 249},
         # kunlunxin is a native vendor backend: every op routes to the vendor
         # XPU SDK (``kunlunxin``), to FlagGems, or is left at ``none`` -- there
         # is no ``cuda`` route.  The ``kunlunxin`` count is exactly what
@@ -821,7 +813,9 @@ def test_conf_route_counts_are_stable():
         # only by the second screen.  `acos`, `_log_softmax` and `mean.dim` are
         # the three this lane itself rejected on the first attempt, and they are
         # why the screen was tightened.  See KUNLUNXIN_FLAGGEMS_MEASURED.
-        "kunlunxin": {"none": 1729, "kunlunxin": 57, "flaggems": 256},
+        # The native SDK serves six additional eager foreach overloads.
+        # Exclude recursive eigvals and incorrect LDL factorization (#1140, #1141).
+        "kunlunxin": {"none": 1703, "kunlunxin": 86, "flaggems": 256},
         # metax: _softmax/embedding moved off flaggems_cpp to flaggems (#501).
         # 8 ops moved flaggems -> boxing (594 -> 586 / 1433 -> 1441) because
         # route_boxing now consults codegen_ops.py's FlagGems holds. These were
@@ -844,10 +838,11 @@ def test_conf_route_counts_are_stable():
         # matrix claim needs the key registered, and a default conf may not route
         # boxing. The day-0 variant keeps `boxing`. Measured on a C550; see
         # METAX_FLAGGEMS_MEASURED in gen_vendor_confs.py.
-        "metax": {"flaggems": 587, "none": 1440, "flaggems_cpp": 15},
-        # cat moved to flaggems via the tensorlist_dim codegen category (#498).
-        "mthreads": {"none": 1523, "flaggems": 466, "mthreads": 53},
-        "thead": {"none": 1450, "flaggems": 592},
+        # The ordinary MetaX BCE adapter adds one FlagGems route.
+        "metax": {"flaggems": 590, "none": 1441, "flaggems_cpp": 14},
+        # muDNN supplies the eager class-index loss and in-place scalar mul.
+        "mthreads": {"none": 1524, "flaggems": 463, "mthreads": 58},
+        "thead": {"none": 1454, "flaggems": 591},
         # Iluvatar adds a native, non-boxing vendor slot on top of FlagGems
         # (scripts/codegen/codegen_iluvatar.py). Its counts are DERIVED, not
         # pinned: the native cohort is a moving measurement -- the first landing
@@ -892,14 +887,14 @@ def test_conf_route_counts_are_stable():
         # CompositeImplicitAutograd and never reaches a backend key, and the
         # ``conv`` category under ``convolution_overrideable`` alone for the same
         # reason about ``aten.convolution``; see scripts/codegen/codegen_mps.py.
-        "apple": {"none": 1932, "apple": 110},
+        "apple": {"none": 1927, "apple": 118},
         # Twelve ops that cpu_fallbacked in the Qwen-Image-2.1 census moved to
         # flaggems (all.dim, clamp_min, div.Tensor, gelu, gt.Scalar, gt.Tensor,
         # index_select, isneginf, nonzero, tanh, tril, zero_); 51 -> 63, then
         # native_batch_norm and where.self_out (the math-SDPA fallbacks) -> 65. The
         # survey's 12/12 STRICT result and the measurements behind the two
         # additions are recorded in docs/reference/operator-support.md.
-        "tsingmicro": {"flaggems": 65, "flagos_python": 2, "tsingmicro": 14},
+        "tsingmicro": {"flaggems": 63, "flagos_python": 2, "tsingmicro": 14, "none": 2},
     }
     for platform, exp in expected.items():
         routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf")
@@ -1110,12 +1105,10 @@ def test_soft_lowp_claims_do_not_duplicate_the_generated_list(platform):
 # not compile, and cpu_fallback re-dispatches the *same* op onto ATen's raising
 # CompositeExplicitAutograd stub. The forward and the backward are claimed
 # separately because what the generated list already covers differs: the
-# CUDA-ABI confs route conv to ``cuda`` on cuda/dcu (so the FlagGems list names
-# neither op) and to ``flaggems`` on metax/ppu (so it already names the
-# forward, and claiming it again would duplicate an m.impl in the same
-# TORCH_LIBRARY_IMPL body -- a compile error).
+# DCU list lacks both operators. NVIDIA, MetaX and PPU have a generated
+# forward registration, so their fallback covers backward only.
 CONV_CPU_CROSSING = {
-    "nvidia": {"convolution_overrideable", "convolution_backward_overrideable"},
+    "nvidia": {"convolution_backward_overrideable"},
     "hygon": {"convolution_overrideable", "convolution_backward_overrideable"},
     "tsingmicro": {
         "convolution_overrideable",
@@ -1123,6 +1116,13 @@ CONV_CPU_CROSSING = {
     },
     "metax": {"convolution_backward_overrideable"},
     "thead": {"convolution_backward_overrideable"},
+}
+CONV_ACCEL_MACROS = {
+    "nvidia": "FLAGOS_ACCEL_CUDA",
+    "hygon": "FLAGOS_ACCEL_DCU",
+    "metax": "FLAGOS_ACCEL_METAX",
+    "thead": "FLAGOS_ACCEL_PPU",
+    "tsingmicro": "FLAGOS_ACCEL_TSINGMICRO",
 }
 
 
@@ -1162,22 +1162,16 @@ def test_conv_claim_is_reachable_from_the_platform_arm(platform):
     kernel.
     """
     register_cc = (ATEN_DIR / "register.cc").read_text()
-    expected = {
-        "nvidia": "FLAGOS_ACCEL_CUDA",
-        "hygon": "FLAGOS_ACCEL_DCU",
-        "metax": "FLAGOS_ACCEL_METAX",
-        "thead": "FLAGOS_ACCEL_PPU",
-        "tsingmicro": "FLAGOS_ACCEL_TSINGMICRO",
-    }[platform]
+    expected = CONV_ACCEL_MACROS[platform]
 
     # The claim sits immediately after the "already claim(ed)" explanatory
     # comment in the CUDA-ABI arm; take the guard lines just above it.
     # rfind, not find: BPU and Kunlunxin claim these ops earlier in the file
     # from their own arms, and only the last claim of each is the CUDA-ABI one.
-    # metax/ppu claim the backward only, so anchor on that for them.
+    # NVIDIA, MetaX and PPU claim the backward only, so anchor on that for them.
     op = (
         "convolution_backward_overrideable"
-        if platform in ("metax", "thead")
+        if platform in ("nvidia", "metax", "thead")
         else "convolution_overrideable"
     )
     # Match on the op name only: the backward claim is wrapped across two
@@ -1193,14 +1187,9 @@ def test_conv_claim_is_reachable_from_the_platform_arm(platform):
 
 
 @pytest.mark.anyplatform
-@pytest.mark.parametrize("platform", ["metax", "thead"])
-def test_flaggems_list_already_covers_the_forward_on_metax_and_ppu(platform):
-    """These two must NOT claim the forward twice.
-
-    Their conf routes conv to ``flaggems``, so the generated list claims
-    ``convolution_overrideable``. A second ``m.impl`` for the same op inside
-    the same ``TORCH_LIBRARY_IMPL`` body does not compile.
-    """
+@pytest.mark.parametrize("platform", ["nvidia", "metax", "thead"])
+def test_flaggems_forward_convolution_is_not_shadowed(platform):
+    """The forward must reach the generated GPU route."""
     inc = _registered_ops(GEN_DIR / f"register_flaggems_{platform}.inc")
     assert "convolution_overrideable" in inc, (
         f"{platform}: the generated FlagGems list no longer names "
@@ -1211,6 +1200,10 @@ def test_flaggems_list_already_covers_the_forward_on_metax_and_ppu(platform):
         f"{platform}: the generated list now claims the backward, so "
         "register.cc's wrapper claim would duplicate it"
     )
+    register_cc = (ATEN_DIR / "register.cc").read_text()
+    guard = register_cc.rsplit('m.impl("convolution_overrideable",', 1)[0]
+    guard = guard.rsplit("#if ", 1)[-1]
+    assert CONV_ACCEL_MACROS[platform] not in guard
 
 
 def test_default_cuda_cast_keeps_native_and_unsigned_fallback_paths():

@@ -2,616 +2,32 @@
 
 #include "common.h"
 
-#include <algorithm>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <fstream>
-#include <sstream>
-#include <string>
-#include <unordered_map>
-#include <vector>
-
+#include <ATen/Context.h>
+#include <ATen/OpMathType.h>
+#include <ATen/ExpandUtils.h>
+#include <ATen/native/layer_norm.h>
 #include <flagos_env.h>
 
-#ifndef _WIN32
-#include <dlfcn.h>
+#include <algorithm>
+#if defined(FLAGOS_HAS_MCBLAS)
+#include "backends/flagos/metax_native_precision.h"
+#include <ATen/MemoryOverlap.h>
+#include <ATen/native/Resize.h>
 #endif
+
+#if defined(USE_ASCEND)
+#include <runtime/allocator/acl_graph_allocations.h>
+#endif
+
+#include <atomic>
+#include <cstring>
+#include <limits>
 
 namespace at::native::flagos {
 
 namespace {
-
-std::string& BackendConfigPathOverride() {
-  static std::string path;
-  return path;
-}
-
-std::string DefaultConfigPath() {
-#ifndef _WIN32
-  Dl_info info;
-  if (dladdr(reinterpret_cast<void*>(GetBackendForOp), &info) && info.dli_fname) {
-    std::string lib_path(info.dli_fname);
-    auto pos = lib_path.rfind('/');
-    if (pos != std::string::npos) {
-      std::string dir = lib_path.substr(0, pos);
-
-      // Try platform-specific config first (e.g. backends_tsingmicro.conf)
-      const char* platform = nullptr;
-#if defined(USE_TSINGMICRO)
-      platform = "tsingmicro";
-#elif defined(USE_GCU)
-      platform = "enflame";
-#elif defined(USE_KUNLUNXIN)
-      platform = "kunlunxin";
-#elif defined(USE_ASCEND)
-      platform = "ascend";
-#elif defined(USE_MUSA)
-      platform = "mthreads";
-#elif defined(USE_BPU)
-      // The vendor name, matching backends_drobotics.conf: AGENTS.md spells a
-      // conf after the vendor, and the BPU is D-Robotics' part, not a vendor.
-      platform = "drobotics";
-#elif defined(USE_ILUVATAR)
-      platform = "iluvatar";
-#elif defined(USE_MPS)
-      platform = "apple";
-#elif defined(USE_CAMBRICON)
-      platform = "cambricon";
-#endif
-      if (platform) {
-        // dir is <prefix>/torch_fl/lib, configs are at <prefix>/torch_fl/configs/
-        std::string candidate =
-            dir + "/../configs/backends_" + platform + ".conf";
-        std::ifstream test(candidate);
-        if (test.is_open()) return candidate;
-      }
-
-      // No platform-specific conf (metax, or a CUDA-ABI vendor whose conf was
-      // not found): the nvidia conf is the base list those builds inherit.
-      // Python normally sets the path via SetBackendConfigPath(); this is only
-      // the last-resort default.
-      //
-      // A conf is named after the build's vendor (see cmake/flagos_platforms.json);
-      // only platforms that compile a vendor op library have one, which is why
-      // this arm names the ones with a USE_* macro.
-      std::string candidate = dir + "/../configs/backends_nvidia.conf";
-      std::ifstream test(candidate);
-      if (test.is_open()) return candidate;
-      // Try: <dir>/configs/backends_nvidia.conf
-      candidate = dir + "/configs/backends_nvidia.conf";
-      test.open(candidate);
-      if (test.is_open()) return candidate;
-    }
-  }
-#endif
-  // Fallback to build-time path
-  return FLAGOS_SOURCE_ROOT "/torch_fl/configs/backends_nvidia.conf";
-}
-
-std::string TrimStr(std::string s) {
-  size_t l = s.find_first_not_of(" \t\r\n");
-  size_t r = s.find_last_not_of(" \t\r\n");
-  return (l == std::string::npos) ? "" : s.substr(l, r - l + 1);
-}
-
-// Backend names are matched case-insensitively so a per-op override can be
-// spelled the way it reads in docs (FLAGOS_OP_mm=FLAGGEMS) as well as the way
-// the conf files write it (mm = flaggems).
-std::string LowerStr(std::string s) {
-  for (char& c : s) {
-    if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-  }
-  return s;
-}
-
-// Maps a conf/env backend name to its enum slot. Returns false for an
-// unrecognized name so the caller can warn and pick its own default.
-//
-// The five names a vendor conf uses are "flaggems_cpp", "flaggems", "tileops",
-// "<vendor>" and "none". Legacy spellings "flagos" (for flaggems_cpp),
-// "flaggems_python" and "flagos_python" (for flaggems) stay accepted so an
-// out-of-tree conf or a pinned script keeps working.
-bool ParseBackendName(const std::string& raw, Backend* out) {
-  const std::string val = LowerStr(raw);
-  if (val == "boxing") {
-    *out = Backend::kBoxing;
-  } else if (val == "nvidia") {
-    *out = Backend::kNvidia;
-  } else if (val == "cuda") {
-    // Legacy spelling: the boxing kernel used to be named for the CUDA runtime
-    // it borrows. Still accepted so an older conf or FLAGOS_OP_override keeps
-    // working; BackendName() reports the canonical "boxing".
-    *out = Backend::kBoxing;
-  } else if (val == "metax") {
-    *out = Backend::kMetax;
-  } else if (val == "hygon" || val == "thead") {
-    // This CUDA-ABI vendor's kernel slot was retired with the mxcc backend, so
-    // there is no Backend for it. Before the vendor rename a conf could not name
-    // it either; the two spellings are accepted only so an out-of-tree conf (or a
-    // FLAGOS_OP_* override written earlier) does not fail to parse. They resolve
-    // to kNone, the same answer the tree used to give the op.
-    *out = Backend::kNone;
-  } else if (val == "tsingmicro") {
-    *out = Backend::kTsingMicro;
-  } else if (val == "enflame" || val == "gcu") {  // gcu: the SDK-era spelling
-    *out = Backend::kEnflame;
-  } else if (val == "kunlunxin") {
-    *out = Backend::kKunlunxin;
-  } else if (val == "iluvatar") {
-    *out = Backend::kIluvatar;
-  } else if (val == "cambricon") {
-    *out = Backend::kCambricon;
-  } else if (val == "ascend") {
-    *out = Backend::kAscend;
-  } else if (val == "mthreads" || val == "musa") {  // musa: the SDK-era spelling
-    *out = Backend::kMthreads;
-  } else if (val == "tileops") {
-    *out = Backend::kTileOps;
-  } else if (val == "apple" || val == "mps") {  // mps: the SDK-era spelling
-    *out = Backend::kApple;
-  } else if (val == "drobotics" || val == "bpu") {  // bpu: the platform id
-    *out = Backend::kDrobotics;
-  } else if (val == "flaggems_cpp" || val == "flagos") {
-    *out = Backend::kFlagGemsCpp;
-  } else if (val == "flaggems" || val == "flaggems_python" ||
-             val == "flagos_python") {
-    *out = Backend::kFlagGems;
-  } else if (val == "none") {
-    *out = Backend::kNone;
-  } else {
-    return false;
-  }
-  return true;
-}
-
-const char* BackendName(Backend b) {
-  switch (b) {
-    case Backend::kBoxing:       return "boxing";
-    case Backend::kFlagGemsCpp:  return "flaggems_cpp";
-    case Backend::kFlagGems:     return "flaggems";
-    case Backend::kAscend:       return "ascend";
-    case Backend::kMthreads:     return "mthreads";
-    case Backend::kMetax:        return "metax";
-    case Backend::kTsingMicro:   return "tsingmicro";
-    case Backend::kEnflame:      return "enflame";
-    case Backend::kKunlunxin:    return "kunlunxin";
-    case Backend::kIluvatar:     return "iluvatar";
-    case Backend::kCambricon:    return "cambricon";
-    case Backend::kTileOps:      return "tileops";
-    case Backend::kApple:        return "apple";
-    case Backend::kDrobotics:    return "drobotics";
-    case Backend::kNvidia:       return "nvidia";
-    case Backend::kNone:         return "none";
-    default:                     return "unknown";
-  }
-}
-
-bool ParseConfiguredBackend(const std::string& text, BackendConfigEntry* result) {
-  const auto first = text.find(';');
-  if (!ParseBackendName(TrimStr(text.substr(0, first)), &result->backend)) return false;
-  result->dtypes.clear();
-  uint64_t seen = 0;
-  auto pos = first;
-  while (pos != std::string::npos) {
-    const auto end = text.find(';', pos + 1);
-    const auto clause = TrimStr(text.substr(pos + 1, end - pos - 1));
-    const auto colon = clause.find(':');
-    TORCH_CHECK(colon != std::string::npos && clause.find(':', colon + 1) == std::string::npos,
-                "flagos: invalid dtype route '", clause, "'");
-    Backend backend;
-    TORCH_CHECK(ParseBackendName(TrimStr(clause.substr(colon + 1)), &backend),
-                "flagos: unknown dtype-route backend in '", clause, "'");
-    TORCH_CHECK(backend != Backend::kNone,
-                "flagos: a dtype route requires a kernel backend, not none");
-    uint64_t mask = 0;
-    const auto type_names = TrimStr(clause.substr(0, colon));
-    TORCH_CHECK(!type_names.empty() && type_names.back() != ',',
-                "flagos: empty route dtype in '", clause, "'");
-    std::istringstream names(type_names);
-    std::string name;
-    while (std::getline(names, name, ',')) {
-      name = LowerStr(TrimStr(name));
-      uint64_t bit = 0;
-      for (unsigned i = 0; i < static_cast<unsigned>(at::ScalarType::NumOptions) && i < 64; ++i) {
-        if (i != static_cast<unsigned>(at::ScalarType::Undefined) &&
-            LowerStr(c10::toString(static_cast<at::ScalarType>(i))) == name) {
-          bit = uint64_t{1} << i;
-          break;
-        }
-      }
-      TORCH_CHECK(bit && !(mask & bit) && !(seen & bit),
-                  "flagos: unknown or repeated route dtype '", name, "'");
-      mask |= bit;
-    }
-    TORCH_CHECK(mask, "flagos: empty route dtype in '", clause, "'");
-    seen |= mask;
-    result->dtypes.push_back({mask, backend});
-    pos = end;
-  }
-  return true;
-}
-
-// Parse one conf file into `table`. Later assignments win, so a caller that
-// wants to override an inherited route just restates the op after the
-// `include`.
-//
-// A line of the form `include <path>` splices another conf in at that point.
-// Relative paths resolve against the including file's directory. This lets a
-// conf inherit another's baseline and state only its own overrides, instead of
-// duplicating every op. Duplicating was the previous arrangement and it
-// silently rotted: the Ascend baseline grew to 223 ops via codegen while the
-// hand-maintained hybrid conf stayed at 55, so 168 ops fell through to
-// Backend::kFlagGemsCpp -- which has no kernel registered in an Ascend build,
-// surfacing as "<op>: backend not registered" at runtime. The generated vendor
-// confs now state all four keys per op directly and need no include.
-//
-// `depth` bounds include recursion so a cyclic include can't hang import.
-// `alt` collects trailing `# <backend>` annotations: a generated vendor conf
-// writes `abs = flaggems  # musa` to record that the vendor also implements the
-// op even though priority routed it to FlagGems. Runtime routing ignores the
-// annotation; FLAGOS_FORCE_BACKEND=vendor needs it to know which ops may
-// legally be pinned back to the vendor kernel.
-void ParseConfigInto(const std::string& path,
-                     std::unordered_map<std::string, BackendConfigEntry>& table,
-                     std::unordered_map<std::string, Backend>& alt,
-                     int depth = 0) {
-  if (depth > 8) {
-    fprintf(stderr, "[flagos] include nesting too deep at %s, skipping\n",
-            path.c_str());
-    return;
-  }
-
-  std::ifstream f(path);
-  if (!f.is_open()) {
-    fprintf(stderr, "[flagos] cannot open backend config %s\n", path.c_str());
-    return;
-  }
-
-  fprintf(stderr, "[flagos] loading backend config from %s\n", path.c_str());
-
-  std::string line;
-  while (std::getline(f, line)) {
-    // strip comments, keeping the text for the `# <backend>` annotation below
-    std::string comment_text;
-    auto comment = line.find('#');
-    if (comment != std::string::npos) {
-      comment_text = TrimStr(line.substr(comment + 1));
-      line = line.substr(0, comment);
-    }
-
-    auto eq = line.find('=');
-    if (eq == std::string::npos) {
-      // `include <path>` -- the only non-assignment directive. Anything else
-      // without an '=' stays silently ignored, as before.
-      std::string t = TrimStr(line);
-      if (t.rfind("include", 0) == 0 && t.size() > 7 &&
-          (t[7] == ' ' || t[7] == '\t')) {
-        std::string inc = TrimStr(t.substr(7));
-        if (inc.empty()) continue;
-        if (inc[0] != '/') {
-          auto slash = path.rfind('/');
-          if (slash != std::string::npos) {
-            inc = path.substr(0, slash + 1) + inc;
-          }
-        }
-        ParseConfigInto(inc, table, alt, depth + 1);
-      }
-      continue;
-    }
-
-    auto trim = [](std::string s) { return TrimStr(std::move(s)); };
-
-    std::string op = trim(line.substr(0, eq));
-    std::string val = trim(line.substr(eq + 1));
-
-    if (op.empty() || val.empty()) continue;
-
-    BackendConfigEntry parsed;
-    if (ParseConfiguredBackend(val, &parsed)) {
-      table[op] = parsed;
-    } else {
-      fprintf(stderr, "[flagos] unknown backend '%s' for op '%s', using flaggems\n", val.c_str(), op.c_str());
-      table[op] = {};
-    }
-
-    Backend annotated;
-    if (!comment_text.empty() && ParseBackendName(comment_text, &annotated)) {
-      alt[op] = annotated;
-    } else {
-      alt.erase(op);
-    }
-  }
-}
-
-// The last boolean reader in this file was EnvIsOn, a thin forwarder onto
-// flagos_env::EnvFlag that existed only to keep the truth table in one place
-// (csrc/include/flagos_env.h) while its call sites were migrated. It had two --
-// both table-collapse switches -- and FLAGOS_FORCE_BACKEND is an enum rather
-// than a flag, so the forwarder is gone and every read now names flagos_env
-// directly.
-
-bool IsFlagGems(Backend b) {
-  return b == Backend::kFlagGemsCpp || b == Backend::kFlagGems;
-}
-
-// FLAGOS_FORCE_BACKEND=<flaggems|vendor|tileops> collapses the whole table onto
-// one backend family, for A/B measurement against the default mixed routing.
-// One name rather than the three it replaces (ALL_USE_FLAGGEMS, ALL_USE_VENDOR,
-// FLAGOS_USE_TILEOPS), because "two of them at once" was a state the old code
-// had to detect and reject at runtime -- here it is unrepresentable.
-//
-// An op is only movable if the target backend actually implements it -- known
-// from the routed value plus the `# <backend>` annotation. Ops that are not are
-// reported and left on their configured backend; nothing is silently rerouted to
-// a kernel that does not exist, which would surface much later as "backend not
-// registered" mid-model. That is also why the flaggems and vendor modes raise on
-// a miss inside Dispatcher (dispatcher.h) rather than falling through: the user
-// asked for that backend across the whole table.
-//
-// The vendor mode is partial by nature -- a vendor implements far fewer ops than
-// FlagGems -- and an op routed to tileops already counts as a vendor-side
-// target, so it is left where it is.
-//
-// The tileops mode is an opt-in path in a different sense: it needs the
-// `tileops` package, an SM90 device and a FLAGOS_BUILD_TILEOPS=ON build, so the
-// default routing must not name it. Its op set is the one the conf annotates
-// `# tileops` -- keeping the set in the conf as an annotation rather than in a
-// separate backends_tileops.conf means the per-op default and the TileOPs
-// candidate are stated on one line, and the same `alt` map the other modes read
-// carries it. Ops it misses are simply not TileOPs candidates; there is nothing
-// to report.
-void ApplyForcedBackend(std::unordered_map<std::string, BackendConfigEntry>& table,
-                        const std::unordered_map<std::string, Backend>& alt) {
-  const std::string& mode = ForcedBackendMode();
-  if (mode.empty()) return;
-
-  const bool to_tileops = mode == "tileops";
-  const bool to_flaggems = mode == "flaggems";
-
-  std::vector<std::string> unsupported;
-  size_t moved = 0;
-  for (auto& [op, route] : table) {
-    auto& backend = route.backend;
-    auto it = alt.find(op);
-    Backend annotated = it != alt.end() ? it->second : Backend::kNone;
-
-    if (to_tileops) {
-      if (annotated != Backend::kTileOps || backend == Backend::kTileOps) continue;
-      backend = Backend::kTileOps;
-      route.dtypes.clear();
-      ++moved;
-      continue;
-    }
-
-    // The op's candidates are its routed backend and its annotation.
-    Backend target = Backend::kNone;
-    if (to_flaggems) {
-      if (IsFlagGems(backend)) target = backend;
-      else if (IsFlagGems(annotated)) target = annotated;
-    } else {
-      if (!IsFlagGems(backend) && backend != Backend::kNone) target = backend;
-      else if (!IsFlagGems(annotated) && annotated != Backend::kNone) target = annotated;
-    }
-
-    if (target == Backend::kNone) {
-      if (!to_flaggems && std::any_of(route.dtypes.begin(), route.dtypes.end(),
-                                    [](const auto& candidate) {
-          return !IsFlagGems(candidate.backend) && candidate.backend != Backend::kNone;
-        })) continue;  // Keep measured dtype limits instead of widening them.
-      unsupported.push_back(op);
-      continue;
-    }
-    if (to_flaggems) route.dtypes.clear();
-    if (target != backend) {
-      backend = target;
-      route.dtypes.clear();
-      ++moved;
-    }
-  }
-
-  if (to_tileops) {
-    fprintf(stderr, "[flagos] FLAGOS_FORCE_BACKEND=tileops: %zu ops repinned\n",
-            moved);
-    return;
-  }
-
-  const char* which = to_flaggems ? "flaggems" : "vendor";
-  fprintf(stderr,
-          "[flagos] FLAGOS_FORCE_BACKEND=%s: %zu ops repinned, %zu left as "
-          "configured\n",
-          which, moved, unsupported.size());
-  if (!unsupported.empty()) {
-    std::sort(unsupported.begin(), unsupported.end());
-    fprintf(stderr, "[flagos] FLAGOS_FORCE_BACKEND=%s: no implementation for",
-            which);
-    for (size_t i = 0; i < unsupported.size() && i < 12; ++i) {
-      fprintf(stderr, " %s", unsupported[i].c_str());
-    }
-    if (unsupported.size() > 12) {
-      fprintf(stderr, " ... (+%zu more)", unsupported.size() - 12);
-    }
-    fprintf(stderr, "\n");
-  }
-}
-
-// One decision point, three sources in order: the path Python resolved at
-// import time, then an explicitly set FLAGOS_BACKEND_CONFIG, then the path
-// derived from where this library was loaded from.
-//
-// The first used to be an environment write -- _select_backend_config() set
-// FLAGOS_BACKEND_CONFIG so this function would read it back. That made the
-// wheel's own choice indistinguishable from a user's: once written, a test
-// asking "is the user overriding the conf?" got the answer "yes" on every
-// install, and a stale export in the shell of a CI job could not be told apart
-// from the build's own selection. The setter keeps the value here, in the one
-// place that consumes it.
-//
-// An explicitly set but empty FLAGOS_BACKEND_CONFIG means "unset", so a shell
-// idiom like FLAGOS_BACKEND_CONFIG=$EXTRA_CONF falls back to auto-detection
-// rather than failing to open "".
-std::string ResolveBackendConfigPath() {
-  std::string path = BackendConfigPathOverride();
-  if (path.empty()) path = flagos_env::EnvValue("FLAGOS_BACKEND_CONFIG");
-  if (path.empty()) path = DefaultConfigPath();
-  return path;
-}
-
-std::unordered_map<std::string, BackendConfigEntry> LoadBackendConfig() {
-  std::unordered_map<std::string, BackendConfigEntry> table;
-
-  std::string path = ResolveBackendConfigPath();
-
-  // A conf that will not open is fatal, because the failure is otherwise
-  // indistinguishable from a working configuration. ParseConfigInto leaves the
-  // table empty, and an empty table makes GetBackendForOp answer
-  // Backend::kFlagGems for every op -- so one stderr line is all that separates
-  // a typo from a run where the whole workload takes the slowest route. Measured
-  // on A100: FLAGOS_BACKEND_CONFIG=/nonexistent/nope.conf sends every dispatch
-  // to flagos_python, including the ~1600 ops the conf routes to CUDA boxing,
-  // and it also silences the Python-side FlagGems setup that reads this same
-  // file (_conf_routes_to_flaggems in torch_fl/__init__.py).
-  //
-  // Only the top-level file is fatal. A missing `include` inside a conf still
-  // warns and continues: the generated confs state every op directly and need
-  // no include, so that path is legacy, and a failed include drops fewer routes
-  // than the file the caller named.
-  {
-    std::ifstream probe(path);
-    TORCH_CHECK(probe.good(), "flagos: cannot open backend config '", path,
-                "'. Unset FLAGOS_BACKEND_CONFIG to let torch_fl select the conf "
-                "for this build, or point it at a file that exists.");
-  }
-
-  std::unordered_map<std::string, Backend> alt;
-  ParseConfigInto(path, table, alt);
-  ApplyForcedBackend(table, alt);
-
-  // Per-op env var overrides: FLAGOS_OP_<op_name>=cuda|metax|flaggems|tileops
-  // e.g. FLAGOS_OP_mm=cuda  or  FLAGOS_OP_mm__out=cuda
-  // Dots in op names are replaced with double underscores to avoid ambiguity
-  // with ops that already contain underscores (e.g. mm_out vs mm.out).
-  for (auto& [op, _] : table) {
-    std::string key = "FLAGOS_OP_";
-    for (char c : op) {
-      if (c == '.') key += "__";
-      else key += c;
-    }
-    std::string override_val = flagos_env::EnvValue(key.c_str());
-    if (override_val.empty()) continue;
-    BackendConfigEntry parsed;
-    if (ParseConfiguredBackend(override_val, &parsed)) {
-      table[op] = parsed;
-      fprintf(stderr, "[flagos] env override: %s -> %s\n", op.c_str(),
-              BackendName(parsed.backend));
-    } else {
-      fprintf(stderr, "[flagos] env override: unknown backend '%s' for op '%s', ignored\n",
-              override_val.c_str(), op.c_str());
-    }
-  }
-
-  return table;
-}
-
-const std::unordered_map<std::string, BackendConfigEntry>& BackendTable() {
-  // Dispatchers retain entry pointers. Keep the immutable table alive through
-  // native-library teardown rather than depending on static destructor order.
-  static const auto* table =
-      new std::unordered_map<std::string, BackendConfigEntry>(LoadBackendConfig());
-  return *table;
-}
-
+std::atomic<bool> strict_host_routes{false};
 } // namespace
-
-// Set once by torch_fl._select_backend_config() through
-// torch_fl._C._set_backend_config_path(), before the first op dispatch builds
-// the table. Called from Python rather than written to os.environ so the
-// wheel's own choice stays distinguishable from a user's -- see
-// ResolveBackendConfigPath() above.
-FLAGOS_EXPORT void SetBackendConfigPath(const std::string& path) {
-  BackendConfigPathOverride() = path;
-}
-
-// Declared in common.h and read from dispatcher.h's inline dispatch path, so it
-// lives outside the anonymous namespace above.
-const std::string& ForcedBackendMode() {
-  // Resolved once: the routing table is built once and the environment cannot
-  // change under a running process, and the dispatch-miss path must not pay for
-  // a getenv per op.
-  static const std::string mode = [] {
-    std::string out;
-    flagos_env::EnvChoice("FLAGOS_FORCE_BACKEND", {"flaggems", "vendor", "tileops"},
-                          "", &out);
-    return out;
-  }();
-  return mode;
-}
-
-// The items FLAGOS_LOG honors. Kept beside the reader rather than in
-// flagos_env.h because this is the only translation unit that reads the
-// variable, and EnvListed/ListedIn there stay generic.
-constexpr const char* kLogItems[] = {"dispatch", "fallback", "op_cache"};
-
-bool LogEnabled(const char* item) {
-  // The list is parsed once per process, on the first lookup, which is also
-  // where it is validated: every item the list names must be one we honor.
-  // Anything else would turn its diagnostic off with no sign that the setting
-  // was wrong, so it is reported instead. The three booleans this replaced each
-  // warned about a bad value; FLAGOS_LOG must not be the one that does not.
-  static const std::string list = [] {
-    const std::string raw = flagos_env::EnvValue("FLAGOS_LOG");
-    size_t pos = 0;
-    while (pos <= raw.size()) {
-      const size_t comma = raw.find(',', pos);
-      const size_t end = comma == std::string::npos ? raw.size() : comma;
-      const std::string word = TrimStr(raw.substr(pos, end - pos));
-
-      bool known = word.empty();
-      for (const char* candidate : kLogItems) {
-        if (flagos_env::EnvIs(word.c_str(), candidate)) {
-          known = true;
-          break;
-        }
-      }
-      if (!known) {
-        flagos_env::EnvWarn("FLAGOS_LOG=\"" + raw + "\": \"" + word +
-                            "\" is not one of dispatch, fallback, op_cache");
-      }
-
-      if (comma == std::string::npos) break;
-      pos = comma + 1;
-    }
-    return raw;
-  }();
-
-  return flagos_env::ListedIn(list.c_str(), item);
-}
-
-Backend GetBackendForOp(const std::string& op_name) {
-  return GetBackendConfigForOp(op_name).backend;
-}
-
-const BackendConfigEntry& GetBackendConfigForOp(const std::string& op_name) {
-  const auto& table = BackendTable();
-  auto it = table.find(op_name);
-  // kFlagGems is the answer for an op the conf does not mention. In a healthy
-  // process that never happens: registration and routing are both generated from
-  // the same conf, so an op absent from the table has no m.impl either and the
-  // call reaches cpu_fallback without ever arriving here. Reaching this line
-  // therefore means the running conf and the compiled registration disagree --
-  // most often because FLAGOS_BACKEND_CONFIG named a file other than the one the
-  // build was generated from. FlagGems is the deliberate choice for that case
-  // (it is the broadest route, so the op usually still runs), and
-  // LoadBackendConfig above makes the one disagreement it can detect -- an
-  // unreadable file -- fatal instead of silent.
-  static const auto* unlisted = new BackendConfigEntry;
-  return it != table.end() ? it->second : *unlisted;
-}
-
-bool HasBackendForOp(const std::string& op_name) {
-  const auto& table = BackendTable();
-  return table.find(op_name) != table.end();
-}
 
 bool FlagGemsRejectsDtype(at::ScalarType dtype) {
 #if defined(FLAGOS_ACCEL_METAX)
@@ -881,6 +297,328 @@ bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs) {
   return true;
 }
 
+namespace {
+bool HasLstmTensor(const std::optional<at::Tensor>& tensor) {
+  return tensor.has_value() && tensor->defined();
+}
+
+void CheckLstmOptions(const at::Tensor& tensor, const at::Tensor& like,
+                      const char* name) {
+  TORCH_CHECK(tensor.layout() == at::kStrided && tensor.device() == like.device() &&
+                  tensor.scalar_type() == like.scalar_type(),
+              "LSTM ", name, " must be strided and match the cell device and dtype");
+}
+
+void CheckLstmGateShape(const at::Tensor& gates, const at::Tensor& cx) {
+  TORCH_CHECK(cx.dim() == 2 && gates.dim() == 2 && gates.size(0) == cx.size(0) &&
+                  gates.size(1) % 4 == 0 && gates.size(1) / 4 == cx.size(1),
+              "LSTM expected four gates for each cell element");
+  const auto dtype = cx.scalar_type();
+  TORCH_CHECK(dtype == at::kHalf || dtype == at::kBFloat16 || dtype == at::kFloat ||
+                  dtype == at::kDouble,
+              "LSTM expected a floating-point cell dtype");
+}
+}  // namespace
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellForward(
+    const at::Tensor& input_gates, const at::Tensor& hidden_gates,
+    const at::Tensor& cx, const std::optional<at::Tensor>& input_bias,
+    const std::optional<at::Tensor>& hidden_bias) {
+  CheckLstmGateShape(input_gates, cx);
+  CheckLstmOptions(input_gates, cx, "input gates");
+  CheckLstmOptions(hidden_gates, cx, "hidden gates");
+  TORCH_CHECK(hidden_gates.sizes() == input_gates.sizes(),
+              "LSTM input and hidden gates must have the same shape");
+  for (const auto* bias : {&input_bias, &hidden_bias}) {
+    if (HasLstmTensor(*bias)) {
+      CheckLstmOptions(**bias, cx, "bias");
+      TORCH_CHECK((*bias)->dim() == 1 && (*bias)->size(0) == input_gates.size(1),
+                  "LSTM bias must have one element per gate column");
+    }
+  }
+  if (cx.numel() == 0) {
+    return {at::empty(cx.sizes(), cx.options()), at::empty(cx.sizes(), cx.options()),
+            at::empty(input_gates.sizes(), input_gates.options())};
+  }
+
+  // Derive the saved gate activations and both outputs from the same sums.
+  // The published fused kernel saves rounded preactivations instead.
+  const auto dtype = cx.scalar_type();
+  const auto math_dtype = at::toOpMathType(dtype);
+  auto gates = at::add(input_gates.to(math_dtype), hidden_gates.to(math_dtype));
+  if (HasLstmTensor(input_bias)) gates = at::add(gates, input_bias->to(math_dtype));
+  if (HasLstmTensor(hidden_bias)) gates = at::add(gates, hidden_bias->to(math_dtype));
+  const auto width = cx.size(1);
+  const auto i = gates.narrow(1, 0, width).sigmoid();
+  const auto f = gates.narrow(1, width, width).sigmoid();
+  const auto g = gates.narrow(1, 2 * width, width).tanh();
+  const auto o = gates.narrow(1, 3 * width, width).sigmoid();
+  const auto cy = at::add(at::mul(f, cx.to(math_dtype)), at::mul(i, g));
+  const auto hy = at::mul(o, cy.tanh());
+  return {hy.to(dtype).contiguous(), cy.to(dtype).contiguous(),
+          at::cat({i, f, g, o}, 1).to(dtype)};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellBackward(
+    const std::optional<at::Tensor>& grad_hy,
+    const std::optional<at::Tensor>& grad_cy, const at::Tensor& cx,
+    const at::Tensor& cy, const at::Tensor& workspace, bool has_bias) {
+  const auto has_hy = HasLstmTensor(grad_hy);
+  const auto has_cy = HasLstmTensor(grad_cy);
+  if (!has_hy && !has_cy) return {};
+
+  CheckLstmGateShape(workspace, cx);
+  CheckLstmOptions(workspace, cx, "workspace");
+  CheckLstmOptions(cy, cx, "cell output");
+  TORCH_CHECK(cy.sizes() == cx.sizes(), "LSTM cell states must have the same shape");
+  for (const auto* grad : {&grad_hy, &grad_cy}) {
+    if (HasLstmTensor(*grad)) {
+      CheckLstmOptions(**grad, cx, "output gradient");
+      TORCH_CHECK((*grad)->sizes() == cx.sizes(),
+                  "LSTM output gradients must match the cell shape");
+    }
+  }
+  if (cx.numel() == 0) {
+    auto bias = has_bias ? at::zeros({workspace.size(1)}, workspace.options()) : at::Tensor{};
+    return {at::empty(workspace.sizes(), workspace.options()),
+            at::empty(cx.sizes(), cx.options()), std::move(bias)};
+  }
+
+  const auto dtype = cx.scalar_type();
+  const auto math_dtype = at::toOpMathType(dtype);
+  const auto gh = has_hy ? grad_hy->to(math_dtype) : at::Tensor{};
+  const auto width = cx.size(1);
+  const auto gates = workspace.to(math_dtype);
+  const auto i = gates.narrow(1, 0, width);
+  const auto f = gates.narrow(1, width, width);
+  const auto g = gates.narrow(1, 2 * width, width);
+  const auto o = gates.narrow(1, 3 * width, width);
+  const auto tanh_cy = cy.to(math_dtype).tanh();
+  const auto dh_o = has_hy ? at::mul(gh, o) : at::mul(o, 0);
+  const auto dh_tanh = has_hy ? at::mul(gh, tanh_cy) : at::mul(tanh_cy, 0);
+  auto dc = at::mul(dh_o, at::rsub(at::mul(tanh_cy, tanh_cy), 1));
+  if (has_cy) dc = at::add(dc, grad_cy->to(math_dtype));
+  const auto di = at::mul(at::mul(at::mul(dc, g), i), at::rsub(i, 1));
+  const auto df = at::mul(at::mul(at::mul(dc, cx.to(math_dtype)), f), at::rsub(f, 1));
+  const auto dg = at::mul(at::mul(dc, i), at::rsub(at::mul(g, g), 1));
+  const auto dout = at::mul(at::mul(dh_tanh, o), at::rsub(o, 1));
+  auto grad_gates = at::cat({di, df, dg, dout}, 1).to(dtype);
+  auto grad_cx = at::mul(dc, f).to(dtype).contiguous();
+  auto grad_bias = has_bias ? grad_gates.sum(at::IntArrayRef{0}) : at::Tensor{};
+  return {std::move(grad_gates), std::move(grad_cx), std::move(grad_bias)};
+}
+
+bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
+                    int64_t rank, at::Tensor& result) {
+  if (lhs.numel() != 0 && rhs.numel() != 0) return false;
+  TORCH_CHECK(lhs.dim() == rank && rhs.dim() == rank,
+              "expected two rank-", rank, " matmul operands");
+  TORCH_CHECK(lhs.device() == rhs.device(), "matmul operands must use the same device");
+  TORCH_CHECK(lhs.scalar_type() == rhs.scalar_type(),
+              "matmul operands must have the same dtype");
+  TORCH_CHECK(lhs.size(-1) == rhs.size(-2),
+              "matmul contraction dimensions do not match");
+  TORCH_CHECK(rank == 2 || lhs.size(0) == rhs.size(0),
+              "bmm batch dimensions do not match");
+
+  auto shape = lhs.sizes().vec();
+  shape.back() = rhs.size(-1);
+  result = at::empty(shape, lhs.options());
+  if (result.numel() > 0) result.zero_();
+  return true;
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> TryEmptyMixedLayerNorm(
+    const at::Tensor& input, at::IntArrayRef normalized_shape,
+    const std::optional<at::Tensor>& weight,
+    const std::optional<at::Tensor>& bias) {
+  if (input.numel() != 0) return {};
+  const auto dtype = input.scalar_type();
+  if (dtype != at::kHalf && dtype != at::kBFloat16) return {};
+  const at::Tensor undefined;
+  const auto& gamma = weight ? *weight : undefined;
+  const auto& beta = bias ? *bias : undefined;
+  const auto is_float = [](const at::Tensor& tensor) {
+    return tensor.defined() && tensor.scalar_type() == at::kFloat;
+  };
+  if (!is_float(gamma) && !is_float(beta)) return {};
+
+  TORCH_CHECK((!gamma.defined() || is_float(gamma)) && (!beta.defined() || is_float(beta)),
+              "mixed layer_norm requires FP32 affine parameters");
+  TORCH_CHECK((!gamma.defined() || gamma.device() == input.device()) &&
+              (!beta.defined() || beta.device() == input.device()),
+              "layer_norm inputs must use the same device");
+  const auto rows = at::native::_check_layer_norm_inputs(
+      input, normalized_shape, gamma, beta).first;
+  auto stats_shape = input.sizes().vec();
+  std::fill(stats_shape.end() - normalized_shape.size(), stats_shape.end(), 1);
+
+  const auto stats_options = input.options().dtype(at::kFloat);
+  auto output = at::empty(input.sizes(), input.options());
+  if (rows == 0) {
+    return {output, at::empty(stats_shape, stats_options),
+            at::empty(stats_shape, stats_options)};
+  }
+  return {output, at::zeros(stats_shape, stats_options),
+          at::full(stats_shape, std::numeric_limits<float>::quiet_NaN(), stats_options)};
+}
+
+#if defined(FLAGOS_HAS_MCBLAS)
+at::Tensor TryMetaXTf32(const at::Tensor& lhs, const at::Tensor& rhs, int rank,
+                       const at::Tensor* bias, const at::Scalar& beta,
+                       const at::Scalar& alpha) {
+  // The published FlagGems kernels opt out of TF32. Select the SDK compute
+  // type per call so other products sharing this stream retain their policy.
+  if (lhs.scalar_type() != at::kFloat || rhs.scalar_type() != at::kFloat ||
+      !at::globalContext().allowTF32CuBLAS()) return {};
+  TORCH_CHECK(lhs.dim() == rank && rhs.dim() == rank && lhs.device() == rhs.device() &&
+              lhs.size(-1) == rhs.size(-2) && (rank == 2 || lhs.size(0) == rhs.size(0)),
+              "incompatible matrix product inputs");
+  c10::DeviceGuard guard(lhs.device());
+  const int m = sdk_blas::Dimension(lhs.size(-2));
+  const int n = sdk_blas::Dimension(rhs.size(-1));
+  const int k = sdk_blas::Dimension(lhs.size(-1));
+  auto shape = lhs.sizes().vec();
+  shape.back() = n;
+  auto result = at::empty(shape, lhs.options());
+  const float scale = alpha.toFloat(), weight = beta.toFloat();
+  if (bias) {
+    TORCH_CHECK(bias->device() == lhs.device() && bias->scalar_type() == at::kFloat,
+                "addmm: self must match matrix device and dtype");
+    auto expanded = bias->expand(shape);
+    if (weight != 0 && result.numel()) result.copy_(expanded);
+  }
+  if (!result.numel()) return result;
+  if (!k) {
+    if (weight == 0) return result.zero_();
+    return result.mul_(weight);
+  }
+  const auto [a, b] = sdk_blas::ColumnMajorOperands(lhs, rhs, m, n, k);
+  const auto ta = a.transpose ? MCBLAS_OP_T : MCBLAS_OP_N;
+  const auto tb = b.transpose ? MCBLAS_OP_T : MCBLAS_OP_N;
+  auto handle = metax_precision::StreamState(lhs).handle;
+  if (rank == 2) {
+    metax_precision::Check(mcblasGemmEx(handle, ta, tb, n, m, k,
+        &scale, a.tensor.data_ptr(), MACA_R_32F, a.leading,
+        b.tensor.data_ptr(), MACA_R_32F, b.leading, &weight,
+        result.data_ptr(), MACA_R_32F, n, MCBLAS_COMPUTE_32F_FAST_TF32,
+        MCBLAS_GEMM_DEFAULT_TENSOR_OP), "mcblasGemmEx");
+  } else {
+    metax_precision::Check(mcblasGemmStridedBatchedEx(handle, ta, tb, n, m, k,
+        &scale, a.tensor.data_ptr(), MACA_R_32F, a.leading, a.tensor.stride(0),
+        b.tensor.data_ptr(), MACA_R_32F, b.leading, b.tensor.stride(0), &weight,
+        result.data_ptr(), MACA_R_32F, n, result.stride(0),
+        sdk_blas::Dimension(lhs.size(0)), MCBLAS_COMPUTE_32F_FAST_TF32,
+        MCBLAS_GEMM_DEFAULT_TENSOR_OP), "mcblasGemmStridedBatchedEx");
+  }
+  return result;
+}
+
+at::Tensor MetaXDoubleBmm(const at::Tensor& lhs, const at::Tensor& rhs,
+                          at::Tensor* out) {
+  TORCH_CHECK(lhs.dim() == 3 && rhs.dim() == 3 && lhs.size(0) == rhs.size(0) &&
+              lhs.size(2) == rhs.size(1), "bmm(): incompatible batch matrix sizes");
+  TORCH_CHECK(lhs.device() == rhs.device() && rhs.scalar_type() == at::kDouble,
+              "bmm(): inputs must have matching devices and dtypes");
+  if (out) {
+    TORCH_CHECK(out->device() == lhs.device() && out->scalar_type() == at::kDouble,
+                "bmm(): out must match the input device and dtype");
+    at::assert_no_internal_overlap(*out);
+    at::assert_no_partial_overlap(*out, lhs);
+    at::assert_no_partial_overlap(*out, rhs);
+  }
+  c10::DeviceGuard guard(lhs.device());
+  const int batch = sdk_blas::Dimension(lhs.size(0));
+  const int m = sdk_blas::Dimension(lhs.size(1));
+  const int k = sdk_blas::Dimension(lhs.size(2));
+  const int n = sdk_blas::Dimension(rhs.size(2));
+  auto result = at::empty({batch, m, n}, lhs.options());
+  if (result.numel() && k) {
+    const auto [a, b] = sdk_blas::ColumnMajorOperands(lhs, rhs, m, n, k);
+    const double alpha = 1.0, beta = 0.0;
+    metax_precision::Check(mcblasDgemmStridedBatched(
+        metax_precision::StreamState(lhs).handle,
+        a.transpose ? MCBLAS_OP_T : MCBLAS_OP_N,
+        b.transpose ? MCBLAS_OP_T : MCBLAS_OP_N, n, m, k, &alpha,
+        a.tensor.data_ptr<double>(), a.leading, a.tensor.stride(0),
+        b.tensor.data_ptr<double>(), b.leading, b.tensor.stride(0), &beta,
+        result.data_ptr<double>(), n, result.stride(0), batch),
+        "mcblasDgemmStridedBatched");
+  } else if (result.numel()) {
+    auto stream = reinterpret_cast<mcStream_t>(GetCurrentStreamForDevice(lhs.device().index()));
+    TORCH_CHECK(mcMemsetAsync(result.data_ptr(), 0, result.nbytes(), stream) == mcSuccess,
+                "bmm(): failed to zero the empty contraction on MetaX");
+  }
+  if (!out) return result;
+  at::native::resize_output(*out, result.sizes());
+  if (!result.numel()) return *out;
+  if (out->is_contiguous()) return out->copy_(result);
+  // Generic strided device copies can require a host round trip on MetaX.
+  const auto handle = metax_precision::StreamState(lhs).handle;
+  const int step = n == 1 ? 1 : sdk_blas::Dimension(out->stride(2));
+  auto* dst = out->data_ptr<double>();
+  const auto* src = result.data_ptr<double>();
+  for (int i = 0; i < batch; ++i) {
+    for (int j = 0; j < m; ++j) {
+      metax_precision::Check(mcblasDcopy(
+          handle, n, src + i * result.stride(0) + j * result.stride(1), 1,
+          dst + i * out->stride(0) + j * out->stride(1), step), "mcblasDcopy");
+    }
+  }
+  return *out;
+}
+#endif
+
+bool TryNativeHostBmmOuterProduct(const at::Tensor& lhs, const at::Tensor& rhs,
+                                  at::Tensor& result) {
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_METAX)
+  if (lhs.dim() != 3 || rhs.dim() != 3 || lhs.size(0) != rhs.size(0) ||
+      lhs.size(2) != 1 || rhs.size(1) != 1 || lhs.device() != rhs.device() ||
+      lhs.scalar_type() != at::kFloat || rhs.scalar_type() != at::kFloat) {
+    return false;
+  }
+  auto operand = [](const at::Tensor& input) {
+    if (!at::globalContext().allowTF32CuBLAS()) return input;
+    auto bits = input.contiguous().view(at::kInt);
+    auto options = input.options().dtype(at::kInt);
+    auto shift = at::full(at::IntArrayRef{}, 13, options);
+    auto bias = at::full(at::IntArrayRef{}, 4095, options);
+    auto low_bit = at::bitwise_and(at::bitwise_right_shift(bits, shift), 1);
+    auto rounded = at::bitwise_and(at::add(at::add(bits, bias), low_bit), -8192).view(at::kFloat);
+    auto special = at::ge(at::bitwise_and(bits, 0x7fffffff), 0x7f800000);
+    return at::where(special, input, rounded);
+  };
+  result = at::mul(operand(lhs), operand(rhs));
+  return true;
+#else
+  (void)lhs;
+  (void)rhs;
+  (void)result;
+  return false;
+#endif
+}
+
+void SetStrictHostRoutes(bool enabled) {
+  strict_host_routes.store(enabled, std::memory_order_relaxed);
+}
+
+at::Tensor RestorePointwiseLayout(const at::Tensor& input, at::Tensor result) {
+  if (input.is_contiguous()) return result;
+  const auto strides = at::infer_dense_strides(input.sizes(), input.strides());
+  if (result.strides().equals(strides)) return result;
+  auto out = at::empty_strided(result.sizes(), strides, result.options());
+  out.copy_(result);
+  return out;
+}
+
+bool CpuFallbackAllowed() {
+#if defined(USE_ASCEND)
+  if (c10::flagos::AscendGraphAllocations::capturing()) return false;
+#endif
+  static const bool disabled = flagos_env::EnvFlag("FLAGOS_DISABLE_CPU_FALLBACK");
+  return !disabled && !strict_host_routes.load(std::memory_order_relaxed);
+}
+
 bool FlagGemsMatmulNeedsHost(at::ScalarType dtype) {
 #if defined(FLAGOS_ACCEL_METAX)
   // See the declaration in common.h for the compiler assertion, the silent
@@ -895,6 +633,8 @@ bool FlagGemsMatmulNeedsHost(at::ScalarType dtype) {
 }
 
 at::Tensor MatmulOnHost(const at::Tensor& lhs, const at::Tensor& rhs) {
+  TORCH_CHECK(CpuFallbackAllowed(),
+              "native FlagGems hosts do not permit CPU fallback: aten::mm (host matmul escape)");
   return at::mm(lhs.cpu(), rhs.cpu()).to(lhs.device());
 }
 

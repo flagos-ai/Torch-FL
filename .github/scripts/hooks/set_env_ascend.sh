@@ -35,7 +35,7 @@ CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
 export PIP_INDEX_URL="${TORCH_FL_PIP_INDEX_URL:-https://repo.huaweicloud.com/repository/pypi/simple}"
 export PIP_DEFAULT_TIMEOUT="${TORCH_FL_PIP_DEFAULT_TIMEOUT:-300}"
 export PIP_RETRIES="${TORCH_FL_PIP_RETRIES:-20}"
-# FlagTree and FlagGems both come from the FlagOS index.
+# FlagTree and FlagGems both come from the shared FlagOS indexes.
 FLAGTREE_INDEX_URL="${TORCH_FL_FLAGTREE_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 
 # --- CANN toolkit root -------------------------------------------------------
@@ -199,13 +199,8 @@ if [[ -z "${TORCH_FL_VENV_ROOT:-}" && -x "$PREBUILT_VENV/bin/python" ]]; then
   echo "Using prebuilt Ascend venv: $VENV_ROOT"
 else
   VENV_ROOT="${TORCH_FL_VENV_ROOT:-${RUNNER_TEMP:-$REPO_ROOT/.ci}/torch-fl-ascend-${CI_STAGE}}"
-  if ! "$VENDOR_PYTHON" -m venv --clear "$VENV_ROOT"; then
-    echo "::warning::Build Python cannot create a venv; trying uv"
-    if ! command -v uv >/dev/null 2>&1; then
-      "$VENDOR_PYTHON" -m pip install --index-url "$PIP_INDEX_URL" --upgrade uv
-    fi
-    uv venv --clear --seed --python "$VENDOR_PYTHON" "$VENV_ROOT"
-  fi
+  source "$REPO_ROOT/.github/scripts/lib/ascend_venv.sh"
+  create_ascend_venv "$VENDOR_PYTHON" "$VENV_ROOT"
 fi
 VENV_PYTHON="$VENV_ROOT/bin/python"
 if [[ ! -x "$VENV_PYTHON" ]]; then
@@ -220,8 +215,13 @@ if [[ "$VENV_ROOT" != "$PREBUILT_VENV" ]]; then
   # found first as a namespace package and the step dies with the misleading
   # "No module named build.__main__; 'build' is a package and cannot be directly
   # executed".
-  "$VENV_PYTHON" -m pip install --index-url "$PIP_INDEX_URL" --upgrade \
-    pip setuptools wheel cmake build
+  build_tools=(pip setuptools wheel cmake build)
+  if [[ "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" == 1 ]]; then
+    build_tools=(pip "setuptools==$ASCEND_NATIVE_HOST_SETUPTOOLS_VERSION"
+      "packaging==$ASCEND_NATIVE_HOST_PACKAGING_VERSION" wheel cmake build)
+  fi
+  PIP_RETRY_PYTHON="$VENV_PYTHON" pip_retry --index-url "$PIP_INDEX_URL" --upgrade \
+    "${build_tools[@]}"
   install_cpu_torch
   # Unconditional, unlike the other vendors: Ascend's job builds the wheel and
   # runs the tests under one CI_STAGE=build invocation, so gating pytest on
@@ -229,7 +229,7 @@ if [[ "$VENV_ROOT" != "$PREBUILT_VENV" ]]; then
   # this by shipping a prebuilt /opt/torch-fl-ascend-venv that already had it;
   # the FlagTree image does not, and the flagtree wheel is cp311-only anyway, so
   # that Python 3.12 venv could not have been reused here.
-  "$VENV_PYTHON" -m pip install --index-url "$PIP_INDEX_URL" pytest
+  PIP_RETRY_PYTHON="$VENV_PYTHON" pip_retry --index-url "$PIP_INDEX_URL" pytest
 fi
 
 export VIRTUAL_ENV="$VENV_ROOT"
@@ -262,7 +262,7 @@ install_flagtree
 
 # Install the published Python wheel; avoid a GitHub checkout on the runner.
 FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
-FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-ascend/simple}"
+FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 install_flag_gems
 
 # The isolated venv cannot see FlagCX installed in the image's system Python.
@@ -337,7 +337,7 @@ fi
 
 cd "$REPO_ROOT"
 
-if [[ "$CI_STAGE" == "build" ]]; then
+if [[ "$CI_STAGE" == "build" && "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" != 1 ]]; then
   # Prebuild so package_data sees libtorch_fl.so before the common workflow
   # invokes python -m build. The following wheel build is incremental. The
   # integration job downloads this artifact and must not rebuild from source.

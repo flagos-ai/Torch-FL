@@ -23,7 +23,7 @@ routing decision that allowed it.
 
 Two facts this file exists for:
 
-  * Kunlunxin's `_patch_flaggems_codegen_config` branch used to label the vendor
+  * Kunlunxin's `configure_vendor` branch used to label the vendor
     and return *before any shim ran* (`... only labels the vendor and returns
     before any shim runs`). That is correct about the generic-NVIDIA shim -- it
     installs CUDA-backed generators this CPU wheel cannot construct -- but it
@@ -46,23 +46,29 @@ reported `vendor='kunlunxin' name='flagos'`.
 
 import ast
 import re
+import runpy
+import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-INIT = REPO_ROOT / "torch_fl" / "__init__.py"
+RUNTIME = REPO_ROOT / "torch_fl/compat/flaggems/runtime.py"
 COMPAT = REPO_ROOT / "torch_fl" / "accelerator" / "kunlunxin" / "_klx_compat.py"
 
 
 def _kunlunxin_branch() -> str:
-    """The body of the kunlunxin arm of ``_patch_flaggems_codegen_config``.
+    """The body of the kunlunxin arm of ``configure_vendor``.
 
     Every branch in that chain opens with a ``# --- Name branch ---`` comment, so
     the arm ends at the next such comment. Cutting at the next same-indent `if`
     would instead run into the next branch's prologue -- MetaX's assigns
     ``_metax_requested`` before its ``if``.
     """
-    text = INIT.read_text()
-    start = text.index('if _build_accelerator() == "kunlunxin":')
+    text = RUNTIME.read_text()
+    start = text.index('if accelerator == "kunlunxin":')
     rest = text[start:]
     end = rest.index("\n    # --- ", 1)
     return rest[:end]
@@ -111,6 +117,71 @@ def test_the_realignment_runs_only_after_importing_flag_gems():
     called = body.index("patch_klx_flag_gems_device_name()")
     assert imported < called
     assert "else:" in body[imported:called]
+
+
+@pytest.mark.parametrize(
+    "module",
+    ["_kunlunxin.ops.randperm", "flag_gems.runtime.backend._kunlunxin.ops.randperm"],
+)
+def test_restores_only_the_kunlunxin_factory_wrapper(monkeypatch, module):
+    def native():
+        return "native"
+
+    def specialized():
+        return "specialized"
+
+    torch = SimpleNamespace(randperm=specialized)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(
+        sys.modules,
+        module,
+        SimpleNamespace(
+            _kunlunxin_randperm_dispatch=specialized,
+            _torch_randperm=native,
+        ),
+    )
+    restore = runpy.run_path(str(COMPAT))["restore_klx_torch_randperm"]
+    restore()
+    assert torch.randperm is native
+
+    def unrelated():
+        return "user factory"
+
+    torch.randperm = unrelated
+    restore()
+    assert torch.randperm is unrelated
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_restore_nested_randperm_imports(monkeypatch, reverse):
+    aliases = [
+        "_kunlunxin.ops.randperm",
+        "flag_gems.runtime.backend._kunlunxin.ops.randperm",
+    ]
+    if reverse:
+        aliases.reverse()
+    original = Mock()
+    torch = SimpleNamespace(randperm=original)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    for name in aliases:
+        wrapper = Mock()
+        module = SimpleNamespace(
+            _kunlunxin_randperm_dispatch=wrapper, _torch_randperm=torch.randperm
+        )
+        monkeypatch.setitem(sys.modules, name, module)
+        torch.randperm = wrapper
+
+    restore = runpy.run_path(str(COMPAT))["restore_klx_torch_randperm"]
+    restore()
+    assert torch.randperm is original
+    restore()
+    assert torch.randperm is original
+
+    # A malformed import chain must never replace the public factory.
+    torch.randperm = wrapper
+    sys.modules[aliases[0]]._torch_randperm = wrapper
+    restore()
+    assert torch.randperm is wrapper
 
 
 def test_the_shim_forwards_only_the_entry_points_flaggems_calls():

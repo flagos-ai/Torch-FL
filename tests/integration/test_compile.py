@@ -26,6 +26,7 @@ import pytest
 import torch_fl
 import torch
 
+from torch_fl import _platform
 from torch_fl._build_config import ACCELERATOR
 
 
@@ -194,15 +195,23 @@ def test_compile_with_max_autotune(device):
     torch_fl._build_accelerator() != "metax",
     reason="MetaX compatibility event regression",
 )
-def test_metax_inductor_event_uses_real_stream(device):
+@pytest.mark.parametrize("explicit_stream", [False, True], ids=["implicit", "explicit"])
+def test_metax_inductor_event_uses_real_stream(device, explicit_stream):
     """Inductor timing events must not record on the raw-stream-only shim."""
     assert torch.cuda.Event is torch.flagos.Event
 
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
-    start.record()
-    output = torch.ones(4096, device=device) + 1
-    end.record()
+    if hasattr(torch_fl._C, "_get_native_current_raw_stream"):
+        side = torch.Stream(device=device)
+    else:
+        side = torch.cuda.Stream()
+    with torch.flagos.stream(side):
+        stream = side if explicit_stream else None
+        start.record(stream)
+        output = torch.ones(4096, device=device) + 1
+        end.record(stream)
+    torch.flagos.current_stream().wait_event(end)
     end.synchronize()
 
     assert_on_flagos(output)
@@ -228,7 +237,9 @@ def test_metax_stream_shim_supports_event_ordering(device):
     current = torch.cuda.current_stream()
 
     # The launcher contract the shim exists for in the first place.
-    assert current.cuda_stream == 0
+    from torch_fl.flagos._streams import get_raw_stream
+
+    assert current.cuda_stream == get_raw_stream()
     assert current.device == torch.device("cuda", torch_fl.flagos.current_device())
 
     # The exact call from the traceback.
@@ -252,26 +263,113 @@ def test_metax_stream_shim_supports_event_ordering(device):
 
 
 @metax_only
-def test_metax_stream_context_selects_capture_stream(device):
-    """``get_raw_stream`` must follow the current stream, not always report 0.
-
-    Generated Inductor code launches every kernel on ``get_raw_stream(idx)``, and
-    ``torch.cuda.graph()`` makes its capture stream current before capturing. A
-    hardcoded 0 would send those launches to the default stream, silently leaving
-    them out of the captured graph rather than failing.
-    """
-    default_raw = torch._C._cuda_getCurrentRawStream(torch_fl.flagos.current_device())
-    assert default_raw == 0
-
+def test_metax_cuda_stream_context_restores_current_stream():
+    previous = torch.cuda.current_stream().cuda_stream
     side = torch.cuda.Stream()
+    assert side.cuda_stream != previous
     with torch.cuda.stream(side):
         assert torch.cuda.current_stream().cuda_stream == side.cuda_stream
-        assert torch._C._cuda_getCurrentRawStream(side.device_index) == side.cuda_stream
+    assert torch.cuda.current_stream().cuda_stream == previous
+
+
+@metax_only
+@pytest.mark.multi_device
+def test_metax_cuda_stream_context_on_second_device():
+    if torch.cuda.device_count() < 2:
+        pytest.skip("needs two MetaX devices")
+    previous = torch.cuda.current_device()
+    with torch.cuda.device(1):
+        assert torch.cuda.current_stream().device.index == 1
+        assert torch.cuda.default_stream().device.index == 1
+        assert torch.cuda.current_stream(0).device.index == 0
+        saved = torch.cuda.current_stream().cuda_stream
+        side = torch.cuda.Stream()
+        with torch.cuda.stream(side):
+            assert torch.cuda.current_stream().cuda_stream == side.cuda_stream
+        assert torch.cuda.current_stream().cuda_stream == saved
+        assert torch.cuda.current_device() == 1
+    assert torch.cuda.current_device() == previous
+
+
+@metax_only
+def test_metax_stream_context_selects_capture_stream(device):
+    """Launch stream queries follow the selected stream and restore the default."""
+    index = torch_fl.flagos.current_device()
+    default_raw = torch._C._cuda_getCurrentRawStream(index)
+    if hasattr(torch_fl._C, "_get_native_current_raw_stream"):
+        side = torch.Stream(device=device)
+        scope = torch_fl.flagos.stream(side)
+        expected = side.stream_id
+        assert expected != default_raw
+    else:
+        side = torch.cuda.Stream()
+        scope = torch.cuda.stream(side)
+        expected = side.cuda_stream
+
+    with scope:
+        assert torch.cuda.current_stream().cuda_stream == expected
+        assert torch._C._cuda_getCurrentRawStream(side.device_index) == expected
         output = torch.ones(1024, device=device) + 1
 
-    # The context manager has to put the default stream back.
-    assert torch._C._cuda_getCurrentRawStream(torch_fl.flagos.current_device()) == 0
+    assert torch._C._cuda_getCurrentRawStream(index) == default_raw
     assert_on_flagos(output)
+
+
+@metax_only
+def test_metax_inductor_launches_on_the_selected_native_stream(device, monkeypatch):
+    """A fused Inductor kernel consumes eager work on a non-default stream."""
+    from torch._inductor.utils import run_and_get_code
+
+    from torch_fl import _build_config
+    from torch_fl.compile.device_interface import FlagOSDeviceInterface
+    from torch_fl.flagos import _streams
+
+    if getattr(_build_config, "NATIVE_HOSTS", False):
+        pytest.skip("Requires the standard MetaX wheel")
+
+    cpu = torch.linspace(-1.0, 1.0, 2048)
+    value = cpu.to(device)
+    side = torch.Stream(device=device)
+    get_raw_stream = _streams.get_raw_stream
+    default = get_raw_stream(device)
+    assert side.stream_id != default
+
+    def fused(x):
+        return x.square() * 1.25 + 0.5
+
+    launches = []
+
+    def record_stream(index):
+        handle = get_raw_stream(index)
+        launches.append(handle)
+        return handle
+
+    # Exercise one launch configuration and capture the generated wrapper.
+    compiled = torch.compile(
+        fused,
+        backend="flagos",
+        fullgraph=True,
+        options={
+            "triton.autotune_pointwise": False,
+            "max_autotune": False,
+            "max_autotune_pointwise": False,
+            "fx_graph_cache": False,
+        },
+    )
+    with torch_fl.flagos.stream(side), torch.no_grad():
+        assert torch_fl.flagos.current_stream(device).cuda_stream == side.stream_id
+        assert FlagOSDeviceInterface.get_raw_stream(side.device_index) == side.stream_id
+        eager = value + 0.25
+        with monkeypatch.context() as patch:
+            patch.setattr(_streams, "get_raw_stream", record_stream)
+            result, code = run_and_get_code(compiled, eager)
+        actual = torch.cos(result)
+
+    assert get_raw_stream(device) == default
+    assert launches and set(launches) == {side.stream_id}
+    assert any("get_raw_stream(" in source for source in code)
+    side.synchronize()
+    torch.testing.assert_close(actual.cpu(), torch.cos(fused(cpu + 0.25)))
 
 
 def test_inductor_benchmark_accepts_triton_backend_name():
@@ -820,11 +918,17 @@ def test_torch_backends_entry_point_init_is_idempotent():
     assert torch.flagos.is_available()
 
 
+def _set_compile_platform(monkeypatch, platform):
+    build = _platform.BuildInfo(platform=platform)
+    monkeypatch.setattr(_platform, "build_info", lambda: build)
+
+
 def test_ppu_flagtree_defaults_to_serial_compile(monkeypatch):
     """PPU FlagTree must avoid CUDA initialization in forked compile workers."""
     from torch_fl.compile import inductor_backend
 
     monkeypatch.delenv("TORCHINDUCTOR_COMPILE_THREADS", raising=False)
+    _set_compile_platform(monkeypatch, "ppu")
     monkeypatch.setattr(
         "torch_fl.compile.flagtree_shim.flagtree_backend", lambda: "ppu"
     )
@@ -839,6 +943,7 @@ def test_ppu_flagtree_preserves_explicit_compile_threads(monkeypatch):
     """An explicit per-compile or environment setting remains authoritative."""
     from torch_fl.compile import inductor_backend
 
+    _set_compile_platform(monkeypatch, "ppu")
     monkeypatch.setattr(
         "torch_fl.compile.flagtree_shim.flagtree_backend", lambda: "ppu"
     )
@@ -865,7 +970,7 @@ def test_non_ppu_flagtree_keeps_default_compile_threads(monkeypatch):
     # backend, so pin it: on a GCU build the vendor driver serializes regardless
     # of the FlagTree backend name, which is a different rule than the one under
     # test here.
-    monkeypatch.setattr("torch_fl._build_config.ACCELERATOR", "cuda")
+    _set_compile_platform(monkeypatch, "cuda")
 
     patches = {}
     inductor_backend._patch_ppu_flagtree_compile_workers(patches)
@@ -881,7 +986,7 @@ def test_musa_flagtree_defaults_to_serial_compile(monkeypatch):
     monkeypatch.setattr(
         "torch_fl.compile.flagtree_shim.flagtree_backend", lambda: "mthreads"
     )
-    monkeypatch.setattr("torch_fl._build_config.ACCELERATOR", "mthreads")
+    _set_compile_platform(monkeypatch, "musa")
 
     patches = {}
     inductor_backend._patch_vendor_flagtree_compile_workers(patches)
@@ -896,7 +1001,7 @@ def test_musa_flagtree_preserves_explicit_compile_threads(monkeypatch):
     monkeypatch.setattr(
         "torch_fl.compile.flagtree_shim.flagtree_backend", lambda: "mthreads"
     )
-    monkeypatch.setattr("torch_fl._build_config.ACCELERATOR", "mthreads")
+    _set_compile_platform(monkeypatch, "musa")
 
     patches = {"compile_threads": 4}
     inductor_backend._patch_vendor_flagtree_compile_workers(patches)
@@ -991,7 +1096,8 @@ def test_musa_flagtree_binds_to_torch_fl_runtime():
     assert target is not None
     backend, capability, warp_size = target
     major, minor = flagtree_shim.get_musa_device_capability()
-    assert backend == "mthreads"
+    # The driver reports the device type, while FlagTree selects the vendor above.
+    assert backend == "musa"
     assert capability == major * 10 + minor
     assert warp_size == (32 if major > 2 else 128)
 
@@ -1297,7 +1403,6 @@ def test_gcu_guard_leaves_32bit_kernels_alone(device):
     torch.testing.assert_close(compiled, fn(x, y), rtol=1e-4, atol=1e-4)
 
 
-@pytest.mark.gcu
 def test_gcu_defaults_to_serial_compile(monkeypatch):
     """A tops pointer only resolves against the current device, so no forking.
 
@@ -1307,7 +1412,7 @@ def test_gcu_defaults_to_serial_compile(monkeypatch):
     from torch_fl.compile import inductor_backend
 
     monkeypatch.delenv("TORCHINDUCTOR_COMPILE_THREADS", raising=False)
-    monkeypatch.setattr("torch_fl._build_config.ACCELERATOR", "enflame")
+    _set_compile_platform(monkeypatch, "gcu")
 
     patches = {}
     inductor_backend._patch_vendor_flagtree_compile_workers(patches)
@@ -1317,8 +1422,6 @@ def test_gcu_defaults_to_serial_compile(monkeypatch):
     patches = {"compile_threads": 4}
     inductor_backend._patch_vendor_flagtree_compile_workers(patches)
     assert patches["compile_threads"] == 4
-
-    _skip_unless_gcu(needs_triton=False)
 
 
 # The generic FlagTree test above also covers the MThreads runtime when the
@@ -1532,6 +1635,373 @@ def test_compile_fallback_eager():
         assert output.shape == (10, 10)
     finally:
         os.environ.pop("FLAGOS_COMPILE_FALLBACK_EAGER", None)
+
+
+def test_compile_flaggems_cuda_device_context_fullgraph(device):
+    """``with torch.cuda.device(x.device):`` compiles fullgraph on flagos (#661).
+
+    FlagGems binds ``torch_device_fn = torch.cuda`` and enters
+    ``with torch_device_fn.device(tensor.device):`` inside operators such as
+    ``addmm``. TorchDynamo lowers ``torch.cuda.device`` through
+    ``CUDADeviceVariable.create`` -> ``torch.cuda._get_device_index``, which
+    must accept ``flagos`` devices without graph breaks or CUDA device errors.
+    """
+    if not HAS_TRITON:
+        pytest.skip("Triton required for compilation")
+
+    def scoped_pointwise(t):
+        with torch.cuda.device(t.device):
+            return (t * 1.5 + 0.25).tanh()
+
+    pt_in = torch.randn(4, 32, device=device)
+    explanation = torch._dynamo.explain(scoped_pointwise)(pt_in)
+    assert explanation.graph_break_count == 0
+    compiled_pt = torch.compile(scoped_pointwise, backend="flagos", fullgraph=True)
+    pt_out = compiled_pt(pt_in)
+    assert_on_flagos(pt_out, "scoped pointwise output")
+    torch.testing.assert_close(
+        pt_out.cpu(),
+        (pt_in.cpu() * 1.5 + 0.25).tanh(),
+        rtol=COMPILE_RTOL,
+        atol=COMPILE_ATOL,
+    )
+
+    class DeviceScopedMLP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc1 = torch.nn.Linear(32, 16)
+            self.act = torch.nn.ReLU()
+            self.fc2 = torch.nn.Linear(16, 4)
+
+        def forward(self, x):
+            if x.device.type == "cpu":
+                return self.fc2(self.act(self.fc1(x)))
+            with torch.cuda.device(x.device):
+                h = self.act(self.fc1(x))
+            with torch.cuda.device(h.device):
+                return self.fc2(h)
+
+    torch.manual_seed(2026)
+    cpu_model = DeviceScopedMLP()
+    cpu_x = torch.randn(4, 32, requires_grad=True)
+    cpu_out = cpu_model(cpu_x)
+    cpu_out.sum().backward()
+
+    model = DeviceScopedMLP().to(device)
+    with torch.no_grad():
+        for (_, p_dev), (_, p_cpu) in zip(
+            model.named_parameters(), cpu_model.named_parameters()
+        ):
+            p_dev.copy_(p_cpu.to(device))
+
+    x = cpu_x.detach().to(device).requires_grad_(True)
+    compiled = torch.compile(model, backend="flagos")
+    out = compiled(x)
+    out.sum().backward()
+
+    assert_on_flagos(out, "compiled output")
+    assert x.grad is not None
+    assert_on_flagos(x.grad, "input gradient")
+    torch.testing.assert_close(
+        out.detach().cpu(), cpu_out.detach(), rtol=COMPILE_RTOL, atol=COMPILE_ATOL
+    )
+    torch.testing.assert_close(
+        x.grad.detach().cpu(), cpu_x.grad.detach(), rtol=COMPILE_RTOL, atol=COMPILE_ATOL
+    )
+    for (name, p_dev), (_, p_cpu) in zip(
+        model.named_parameters(), cpu_model.named_parameters()
+    ):
+        assert p_dev.grad is not None, f"missing gradient for {name}"
+        assert_on_flagos(p_dev.grad, f"{name}.grad")
+        torch.testing.assert_close(
+            p_dev.grad.detach().cpu(),
+            p_cpu.grad.detach(),
+            rtol=COMPILE_RTOL,
+            atol=COMPILE_ATOL,
+        )
+
+
+def test_compile_flaggems_addmm_direct(device):
+    """Direct ``torch.compile`` over ``flag_gems.addmm`` and ``addmm.out`` (#661)."""
+    if not HAS_TRITON:
+        pytest.skip("Triton required for compilation")
+    flag_gems = pytest.importorskip("flag_gems")
+
+    for rows in (2, 6):
+        torch.manual_seed(661 + rows)
+        bias_cpu = torch.randn(4)
+        mat1_cpu = torch.randn(rows, 32)
+        mat2_cpu = torch.randn(32, 4)
+        ref_out = torch.addmm(bias_cpu, mat1_cpu, mat2_cpu)
+
+        bias = bias_cpu.to(device)
+        mat1 = mat1_cpu.to(device)
+        mat2 = mat2_cpu.to(device)
+
+        # Inductor lowers un-fused Linear layers to extern_kernels.addmm(..., out=buf);
+        # verify aten::addmm.out preserves bias, beta, and alpha on ordinary dtypes.
+        ref_scaled = torch.addmm(bias_cpu, mat1_cpu, mat2_cpu, beta=1.5, alpha=0.75)
+        out_buf = torch.empty((rows, 4), device=device, dtype=mat1.dtype)
+        torch.addmm(bias, mat1, mat2, beta=1.5, alpha=0.75, out=out_buf)
+        assert_on_flagos(out_buf, f"addmm.out output rows={rows}")
+        torch.testing.assert_close(
+            out_buf.cpu(), ref_scaled, rtol=COMPILE_RTOL, atol=COMPILE_ATOL
+        )
+
+        for backend in ("inductor", "flagos"):
+            compiled_addmm = torch.compile(flag_gems.addmm, backend=backend)
+            out = compiled_addmm(bias, mat1, mat2)
+            assert_on_flagos(out, f"addmm output rows={rows} backend={backend}")
+            torch.testing.assert_close(
+                out.cpu(), ref_out, rtol=COMPILE_RTOL, atol=COMPILE_ATOL
+            )
+
+
+def test_compile_fsdp_two_rank_forward_backward_parity(tmp_path):
+    """2-rank unadorned ``FSDP + torch.compile`` matches eager and CPU (#661)."""
+    if not HAS_TRITON:
+        pytest.skip("Triton required for compilation")
+    dev_count = torch_fl.flagos.device_count()
+    if dev_count < 2:
+        pytest.skip("2 flagos devices required for 2-rank FSDP compile test")
+
+    import gc as _gc
+    import subprocess
+    import textwrap
+
+    _gc.collect()
+    torch_fl.flagos.synchronize()
+    torch_fl.flagos.empty_cache()
+    # Earlier tests in this pytest session already hold an active vendor runtime
+    # context on device 0 (e.g. MetaX MACA). Use devices 1 and 2 whenever >=3
+    # accelerators are present so neither spawned rank shares device 0 with the
+    # parent pytest process.
+    dev_offset = 1 if dev_count >= 3 else 0
+
+    worker = tmp_path / "fsdp_compile_worker.py"
+    worker.write_text(
+        textwrap.dedent(
+            f"""
+            import faulthandler
+            import gc
+            import multiprocessing as mp
+            import os
+            import signal
+            import socket
+            import sys
+            from datetime import timedelta
+
+            RTOL = {COMPILE_RTOL!r}
+            ATOL = {COMPILE_ATOL!r}
+            ACCEL = {ACCELERATOR!r}
+
+
+            def _run_worker(local: int, master_port: int, cache_base: str, dev_offset: int) -> None:
+                faulthandler.enable(all_threads=True)
+                if hasattr(signal, "SIGTERM"):
+                    faulthandler.register(signal.SIGTERM, all_threads=True, chain=False)
+
+                os.environ["MASTER_ADDR"] = "127.0.0.1"
+                os.environ["MASTER_PORT"] = str(master_port)
+                os.environ["RANK"] = str(local)
+                os.environ["WORLD_SIZE"] = "2"
+                os.environ["LOCAL_RANK"] = str(local)
+                os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(
+                    cache_base, f"inductor_rank{{local}}"
+                )
+                os.environ["TRITON_CACHE_DIR"] = os.path.join(
+                    cache_base, f"triton_rank{{local}}"
+                )
+                os.environ["FLAGGEMS_CACHE_DIR"] = os.path.join(
+                    cache_base, f"flaggems_rank{{local}}"
+                )
+                os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
+                os.environ["FLAGOS_DIST_STAGED_GLOO"] = "1"
+                os.environ["FLAGOS_DIST_REDIRECT_GLOO"] = "0"
+
+                import torch_fl  # noqa: F401
+                import torch
+                import torch.distributed as dist
+                import torch.nn as nn
+                from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+                from torch.distributed.fsdp.wrap import always_wrap_policy
+                from torch_fl.comm.process_group import ProcessGroupFlagOS
+
+                class HostGroup(ProcessGroupFlagOS):
+                    def _get_backend_name(self):
+                        return "gloo"
+
+                    def _build_inner(self, store, rank, world_size, timeout):
+                        if not self._try_build_staged_gloo(store, rank, world_size, timeout):
+                            raise RuntimeError(self._staged_skip_reason)
+                        return None
+
+                class MLP(nn.Module):
+                    def __init__(self):
+                        super().__init__()
+                        self.fc1 = nn.Linear(32, 16)
+                        self.act = nn.ReLU()
+                        self.fc2 = nn.Linear(16, 4)
+
+                    def forward(self, x):
+                        return self.fc2(self.act(self.fc1(x)))
+
+                dev_idx = local + dev_offset
+                torch.flagos.set_device(dev_idx)
+                if ACCEL in ("metax", "nvidia", "thead") and torch.cuda.is_available():
+                    torch.cuda.set_device(dev_idx)
+
+                dist.Backend.register_backend("test_fsdp_host", HostGroup, devices=["flagos"])
+                dist.init_process_group(
+                    "test_fsdp_host",
+                    rank=local,
+                    world_size=2,
+                    timeout=timedelta(seconds=120),
+                )
+                rank = dist.get_rank()
+                device = torch.device("flagos", dev_idx)
+
+                try:
+                    torch.manual_seed(123)
+                    cpu_ref = MLP()
+                    ref_out = None
+                    ref_inp_grad = None
+                    for r in range(2):
+                        torch.manual_seed(500 + r)
+                        rx = torch.randn(4, 32, requires_grad=True)
+                        ro = cpu_ref(rx)
+                        ro.sum().backward()
+                        if r == rank:
+                            ref_out = ro.detach().clone()
+                            ref_inp_grad = rx.grad.detach().clone()
+                    cpu_grads = {{
+                        n: (p.grad.detach().clone() / 2.0)
+                        for n, p in cpu_ref.named_parameters()
+                    }}
+
+                    results = {{}}
+                    for mode_name, use_compile in (("eager", False), ("compile", True)):
+                        torch.manual_seed(123)
+                        fsdp_mod = FSDP(
+                            MLP().to(device),
+                            auto_wrap_policy=always_wrap_policy,
+                            use_orig_params=True,
+                            device_id=device,
+                        )
+                        runner = torch.compile(fsdp_mod) if use_compile else fsdp_mod
+                        torch.manual_seed(500 + rank)
+                        inp = torch.randn(4, 32).to(device).requires_grad_(True)
+                        out = runner(inp)
+                        out.sum().backward()
+
+                        assert torch.flagos.current_device() == dev_idx
+                        out_cpu = out.detach().cpu()
+                        in_grad_cpu = inp.grad.detach().cpu()
+                        torch.testing.assert_close(out_cpu, ref_out, rtol=RTOL, atol=ATOL)
+                        torch.testing.assert_close(
+                            in_grad_cpu, ref_inp_grad, rtol=RTOL, atol=ATOL
+                        )
+                        full_grads = {{}}
+                        with FSDP.summon_full_params(fsdp_mod, with_grads=True):
+                            for n, p in fsdp_mod.named_parameters():
+                                clean = n.replace("_fsdp_wrapped_module.", "")
+                                g = p.grad.detach().cpu().clone()
+                                torch.testing.assert_close(
+                                    g, cpu_grads[clean], rtol=RTOL, atol=ATOL
+                                )
+                                full_grads[clean] = g
+                        results[mode_name] = (out_cpu, in_grad_cpu, full_grads)
+                        del out, inp, runner, fsdp_mod
+                        gc.collect()
+                        torch.flagos.synchronize()
+                        dist.barrier()
+
+                    torch.testing.assert_close(
+                        results["compile"][0], results["eager"][0], rtol=RTOL, atol=ATOL
+                    )
+                    torch.testing.assert_close(
+                        results["compile"][1], results["eager"][1], rtol=RTOL, atol=ATOL
+                    )
+                    for k in results["eager"][2]:
+                        torch.testing.assert_close(
+                            results["compile"][2][k],
+                            results["eager"][2][k],
+                            rtol=RTOL,
+                            atol=ATOL,
+                        )
+                finally:
+                    dist.destroy_process_group()
+                    gc.collect()
+                    torch.flagos.empty_cache()
+
+
+            def _main() -> int:
+                cache_base = os.environ["FLAGOS_FSDP_TEST_CACHE_ROOT"]
+                dev_offset = int(os.environ.get("FLAGOS_FSDP_DEVICE_OFFSET", "0"))
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.bind(("127.0.0.1", 0))
+                    master_port = sock.getsockname()[1]
+
+                ctx = mp.get_context("spawn")
+                procs = [
+                    ctx.Process(
+                        target=_run_worker,
+                        args=(local, master_port, cache_base, dev_offset),
+                    )
+                    for local in range(2)
+                ]
+                for p in procs:
+                    p.start()
+                deadline_s = 240.0
+                import time
+
+                start = time.monotonic()
+                while any(p.is_alive() for p in procs):
+                    if any(p.exitcode not in (None, 0) for p in procs):
+                        break
+                    if time.monotonic() - start > deadline_s:
+                        break
+                    time.sleep(0.2)
+
+                rc = 0
+                for p in procs:
+                    if p.is_alive():
+                        rc = 1
+                        p.terminate()
+                for p in procs:
+                    p.join(timeout=15)
+                    if p.is_alive():
+                        p.kill()
+                        p.join(timeout=5)
+                    if p.exitcode != 0:
+                        rc = p.exitcode or 1
+                return rc
+
+
+            if __name__ == "__main__":
+                sys.exit(_main())
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    env = {
+        **os.environ,
+        "FLAGOS_FSDP_TEST_CACHE_ROOT": str(cache_root),
+        "FLAGOS_FSDP_DEVICE_OFFSET": str(dev_offset),
+        "TORCHINDUCTOR_COMPILE_THREADS": "1",
+        "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
+    }
+    proc = subprocess.run(
+        [sys.executable, str(worker)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=300,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
 if __name__ == "__main__":

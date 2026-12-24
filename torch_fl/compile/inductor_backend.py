@@ -36,24 +36,7 @@ import torch
 import torch.fx
 import torch.cuda
 
-from torch_fl import _env
-
-
-def _platform_of_record() -> str:
-    """The platform id a build record's accelerator names.
-
-    ``_build_config.ACCELERATOR`` carries the *vendor* spelling of a platform
-    (setup.py writes it), while the branches in this file name the platform id
-    CMake, the confs and the CI lanes use: "mthreads" for what they call "musa",
-    "enflame" for "gcu", "hygon" for "dcu". Resolving once here keeps those
-    branches in one vocabulary. A name the table does not know -- a test stub, a
-    record older than the table -- is returned as it is, so they answer for it
-    as they did before.
-    """
-    from torch_fl._build_config import ACCELERATOR as recorded
-    from torch_fl._platform import platform_for
-
-    return platform_for(recorded) or recorded
+from torch_fl import _env, _platform
 
 
 def _patch_native_triton_autotune() -> None:
@@ -65,7 +48,7 @@ def _patch_native_triton_autotune() -> None:
     configuration for each kernel. Selecting the first compiled configuration
     keeps execution native; it does not claim autotuning performance parity.
     """
-    platform = _platform_of_record()
+    platform = _platform.build_info().platform
     from torch_fl.compile.device_interface import is_native_accelerator
 
     if not is_native_accelerator():
@@ -118,11 +101,9 @@ def _patch_native_cuda_probe() -> None:
     initialization ("Torch not compiled with CUDA enabled"). The compiler still
     receives a ``flagos`` device and never executes a CUDA kernel.
 
-    What it replaces is kept as ``torch.cuda._flagos_original_is_available``,
-    which is torch_fl's only way to ask what torch itself answers once this has
-    run. `torch_fl._real_cuda_is_available` reads it, and the ``cuda`` device
-    alias installs only when torch reports no CUDA device -- which is what the
-    saved copy answers, and what the redirected probe no longer does.
+    Save the binding in ``torch.cuda._flagos_original_is_available`` for
+    diagnostics. The CUDA alias captures the runtime probe earlier, immediately
+    after vendor preparation.
     """
     from torch_fl.compile.device_interface import is_native_accelerator
 
@@ -135,15 +116,8 @@ def _patch_native_cuda_probe() -> None:
 
     original = torch.cuda.is_available
     torch.cuda.is_available = torch.flagos.is_available
-    # Read back by torch_fl._real_cuda_is_available, which has to tell this
-    # redirect from a real CUDA runtime; the alias's guard depends on it.
-    #
-    # An already-stashed copy wins: torch_fl's own earlier redirect (the
-    # ``torch.cuda.is_available = lambda: flagos.device_count() > 0`` in
-    # ``_alias_cuda_to_flagos``'s phase) has usually run by the time this does,
-    # and storing *that* keeps a torch_fl lambda rather than torch's answer --
-    # which is the one value the copy exists to preserve, and reading it back as
-    # "there is real CUDA" would mislabel every native accelerator.
+    # Preserve the first binding for diagnostics. It may already be the alias
+    # installed by compat.cuda.
     torch.cuda._flagos_original_is_available = getattr(
         torch.cuda, "_flagos_original_is_available", original
     )
@@ -160,7 +134,7 @@ def _bind_musa_flagtree_runtime() -> None:
     and one stream. This must run before any Triton driver instance exists, hence
     module load time.
     """
-    platform = _platform_of_record()
+    platform = _platform.build_info().platform
 
     if platform != "musa":
         return
@@ -202,7 +176,7 @@ def _patch_native_cache_system_key() -> None:
     import hashlib
     import json
 
-    platform = _platform_of_record()
+    platform = _platform.build_info().platform
 
     @staticmethod
     @functools.cache
@@ -361,17 +335,22 @@ def pin_compile_threads() -> bool:
     if os.environ.get(_COMPILE_THREADS_ENV) is not None:
         return False
 
-    platform = _platform_of_record()
+    platform = _platform.build_info().platform
     from torch_fl.compile.device_interface import _torch_has_cuda_kernels
     from torch_fl.compile.flagtree_shim import flagtree_backend
+    from torch_fl.compile.platform_profile import platform_profile
 
-    if platform == "gcu":
+    profile = platform_profile()
+    if profile.compiler == "triton" and not profile.is_cuda_like:
+        # Non-CUDA-like Triton platforms (Ascend, GCU, MUSA, Iluvatar,
+        # Kunlunxin, TsingMicro, Cambricon) link the CPU-only torch wheel and
+        # own their runtime state in-process; a spawned compile_worker imports
+        # torch+triton without torch_fl and either finds no active GPU backend
+        # (`set_driver_to_gpu()`) or crashes on worker-compiled binaries.
         vendor_pinned = True
     else:
         backend = flagtree_backend()
-        vendor_pinned = backend == "ppu" or (
-            platform == "musa" and backend == "mthreads"
-        )
+        vendor_pinned = backend == "ppu"
 
     # The default FlagGems-primary CUDA wheel links the CPU-only pip torch, where
     # `torch.cuda.is_available()` is torch_fl's own shim. The compile worker
@@ -457,7 +436,7 @@ def _resolve_config_patches(
         # turn it back off; the kernels still compile and run, just untuned.
         patches["coordinate_descent_tuning"] = False
 
-    platform = _platform_of_record()
+    platform = _platform.build_info().platform
 
     # 2D tiling is what makes Inductor emit a transposed load (`in_ptr0 + (y0 +
     # 128*x1)` against an x-major store), and Triton lowers that pair to
@@ -506,7 +485,7 @@ def _patch_vendor_flagtree_compile_workers(config_patches: Dict[str, Any]) -> No
     if os.environ.get("TORCHINDUCTOR_COMPILE_THREADS") is not None:
         return
 
-    platform = _platform_of_record()
+    platform = _platform.build_info().platform
     from torch_fl.compile.flagtree_shim import flagtree_backend
 
     if platform == "gcu":
@@ -582,6 +561,52 @@ def _patch_cuda_compile_workers(config_patches: Dict[str, Any]) -> None:
         config_patches["compile_threads"] = 1
 
 
+def _prepare_triton(config_patches: Dict[str, Any]) -> None:
+    if _env.flag("FLAGOS_USE_FLAGTREE"):
+        from torch_fl.compile.flagtree_shim import require_flagtree
+        from torch_fl.compile.platform_profile import platform_profile
+
+        require_flagtree()
+        if platform_profile().vendor == "ascend":
+            from torch_fl.compile.flagtree_ascend_policy import install_policy
+
+            install_policy()
+
+    _bind_musa_flagtree_runtime()
+    _patch_vendor_flagtree_compile_workers(config_patches)
+    _patch_ascend_compile_workers(config_patches)
+    _patch_cuda_compile_workers(config_patches)
+
+
+def _install_triton_lowerings() -> None:
+    from torch_fl.compile.triton_64bit_guard import patch_triton_64bit_guard
+    from torch_fl.compile.triton_byte_loads import patch_triton_byte_load_workarounds
+    from torch_fl.compile.triton_libdevice import patch_triton_libdevice_module_map
+    from torch_fl.compile.triton_resource_limits import (
+        patch_triton_resource_limit_errors,
+    )
+
+    patch_triton_libdevice_module_map()
+    patch_triton_resource_limit_errors()
+    patch_triton_byte_load_workarounds()
+    patch_triton_64bit_guard()
+
+
+def register_inductor_device() -> None:
+    from torch_fl.compile.device_interface import register_flagos_device_interface
+    from torch_fl.compile.inductor_codegen import (
+        publish_codegen_on_device_module,
+        register_flagos_codegen,
+    )
+    from torch_fl.compile.platform_profile import platform_profile
+
+    register_flagos_device_interface()
+    publish_codegen_on_device_module()
+    register_flagos_codegen()
+    if platform_profile().compiler == "triton":
+        _install_triton_lowerings()
+
+
 def flagos_compile_backend(
     gm: torch.fx.GraphModule,
     example_inputs: List[torch.Tensor],
@@ -593,7 +618,7 @@ def flagos_compile_backend(
     torch.compile backend for flagos device.
 
     Registers flagos as an inductor GPU device, then delegates the graph to
-    inductor unchanged. Generated Triton kernels run on flagos tensors directly.
+    inductor unchanged. Generated kernels run on flagos tensors directly.
 
     `mode` / `options` arrive as kwargs from dynamo's `_TorchCompileWrapper`
     (torch/__init__.py) whenever torch.compile is called with them on a named
@@ -620,57 +645,18 @@ def flagos_compile_backend(
         ) from e
 
     config_patches = _resolve_config_patches(mode, options, dynamic)
+    from torch_fl.compile.platform_profile import platform_profile
 
-    # FlagTree substitutes itself for triton at install time, so if it is
-    # installed inductor already compiles with it and there is nothing to switch
-    # on here. This only asserts that, so the flag cannot silently no-op.
-    if _env.flag("FLAGOS_USE_FLAGTREE"):
-        from torch_fl.compile.flagtree_shim import require_flagtree
-
-        require_flagtree()
-
-        # FlagTree's Ascend backend otherwise dispatches its host runtime
-        # through torch_npu, which would claim PrivateUse1 and lock torch_fl out
-        # of flagos. Swap in a policy backed by torch_fl's own runtime instead.
-        from torch_fl.compile.platform_profile import platform_profile
-
-        if platform_profile().vendor == "ascend":
-            from torch_fl.compile.flagtree_ascend_policy import install_policy
-
-            install_policy()
-
-    # Idempotent: module load already tried this, but a process that imported
-    # the backend before FlagTree was importable gets its second chance here.
-    _bind_musa_flagtree_runtime()
-    _patch_vendor_flagtree_compile_workers(config_patches)
-    _patch_ascend_compile_workers(config_patches)
-    _patch_cuda_compile_workers(config_patches)
+    uses_triton = platform_profile().compiler == "triton"
+    if uses_triton:
+        _prepare_triton(config_patches)
+    elif config_patches.get("cpp_wrapper"):
+        raise RuntimeError("FlagOS Metal requires Inductor's Python wrapper")
 
     # Make inductor treat flagos as a GPU device. Order matters: is_gpu() must
     # answer True and the device interface must be resolvable before the
     # codegen backend registration reads them.
-    from torch_fl.compile.device_interface import register_flagos_device_interface
-    from torch_fl.compile.inductor_codegen import (
-        publish_codegen_on_device_module,
-        register_flagos_codegen,
-    )
-    from torch_fl.compile.triton_64bit_guard import patch_triton_64bit_guard
-    from torch_fl.compile.triton_byte_loads import patch_triton_byte_load_workarounds
-    from torch_fl.compile.triton_libdevice import patch_triton_libdevice_module_map
-    from torch_fl.compile.triton_resource_limits import (
-        patch_triton_resource_limit_errors,
-    )
-
-    register_flagos_device_interface()
-    publish_codegen_on_device_module()
-    register_flagos_codegen()
-    patch_triton_libdevice_module_map()
-    patch_triton_resource_limit_errors()
-    patch_triton_byte_load_workarounds()
-
-    # A GCU300 64-bit kernel aborts the process inside the vendor pass manager,
-    # which no Python handler can catch, so it has to be refused beforehand.
-    patch_triton_64bit_guard()
+    register_inductor_device()
 
     # Hand the graph to inductor untouched -- it is on flagos and stays there.
     try:

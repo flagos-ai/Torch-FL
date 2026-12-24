@@ -8,6 +8,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 
 namespace at::native::flagos {
 namespace {
@@ -20,12 +21,28 @@ struct VendorEntry {
   uintptr_t address = 0;
 };
 
+Backend NativeVendorBackend(std::string_view vendor) {
+  if (vendor == "nvidia") return Backend::kNvidia;
+  if (vendor == "hygon") return Backend::kHygon;
+  if (vendor == "metax") return Backend::kMetax;
+  TORCH_INTERNAL_ASSERT(vendor == "thead");
+  return Backend::kThead;
+}
+
 #define NATIVE_VENDOR_ENTRY(vendor, op, abi, catalog, type, dispatcher) \
-  {vendor, op, abi, catalog, [](uintptr_t address) {                         \
-     dispatcher.RegisterKernel(Backend::kNvidia, reinterpret_cast<type>(address)); \
+  {vendor, op, abi, catalog, [](uintptr_t address) {                              \
+     dispatcher.RegisterKernel(NativeVendorBackend(vendor), reinterpret_cast<type>(address)); \
    }},
 VendorEntry entries[] = {
+#if defined(FLAGOS_NATIVE_METAX_VENDOR)
+#include "../../generated/metax_native_vendor_entries.inc"
+#else
 #include "../../generated/native_vendor_entries.inc"
+#include "../../generated/native_vendor_hygon_entries.inc"
+#if defined(FLAGOS_NATIVE_THEAD_VENDOR)
+#include "../../generated/native_vendor_thead_entries.inc"
+#endif
+#endif
 };
 #undef NATIVE_VENDOR_ENTRY
 
@@ -36,9 +53,10 @@ std::mutex& RegistryMutex() {
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(flagos, m) {
-  m.def("native_vendor_catalog() -> str", []() {
+  m.def("native_vendor_catalog(str vendor=\"nvidia\") -> str", [](const std::string& vendor) {
     std::string result = "[";
     for (const auto& entry : entries) {
+      if (vendor != entry.vendor) continue;
       if (result.size() > 1) result += ',';
       result += entry.catalog;
     }

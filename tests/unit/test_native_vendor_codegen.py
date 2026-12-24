@@ -23,26 +23,45 @@ def generator():
     return module
 
 
-def test_committed_entries_match_published_schemas(generator):
-    first = generator.render(generator.load_policy())
-    second = generator.render(generator.load_policy())
+@pytest.mark.parametrize("vendor", ["nvidia", "hygon", "thead"])
+def test_committed_entries_match_published_schemas(generator, vendor):
+    policy = generator.load_policy(vendor)
+    first = generator.render(policy)
+    second = generator.render(generator.load_policy(vendor))
     assert first == second
     for path, content in first[0].items():
         assert path.read_text() == content, path
+    assert {row["op"] for row in first[1]} == {row["op"] for row in policy["operators"]}
+    source = next(content for path, content in first[0].items() if path.suffix == ".cc")
+    assert 'module.def("bindings"' in source
+    assert "DeviceBoxingGuard" not in source
 
 
-def test_conf_dtype_routes_match_generated_vendor_capabilities(generator):
-    conf = (ROOT / "torch_fl/configs/backends_nvidia.conf").read_text()
+@pytest.mark.parametrize("vendor", ["nvidia", "hygon"])
+def test_conf_dtype_routes_match_generated_vendor_capabilities(generator, vendor):
+    conf = (ROOT / f"torch_fl/configs/backends_{vendor}.conf").read_text()
+    outputs, catalog = generator.render(generator.load_policy(vendor))
+    native_only = {
+        row["op"]
+        for row in catalog
+        if "composite" in row or row["family"] == "random_from"
+    }
+    claims = outputs[
+        generator.ENTRY_PATH.with_name(f"register_native_vendor_{vendor}.inc")
+    ]
     clauses = {}
     for line in conf.splitlines():
         name, assignment, value = line.split("#", 1)[0].partition("=")
         if assignment and ";" in value:
             base, clause = value.split(";", 1)
             dtypes, backend = clause.strip().split(":")
-            assert base.strip() == "flaggems"
-            assert backend == "nvidia"
+            if name.strip() in native_only:
+                assert base.strip() == "none"
+                assert f'm.impl("{name.strip()}",' in claims
+            else:
+                assert base.strip() == "flaggems"
+            assert backend == vendor
             clauses[name.strip()] = sorted(dtypes.split(","))
-    catalog = generator.render(generator.load_policy())[1]
     assert clauses == {row["op"]: row["dtypes"] for row in catalog}
 
 
@@ -85,16 +104,27 @@ def test_policy_change_invalidates_all_entry_abis(generator):
     assert {row["abi"] for row in original}.isdisjoint(row["abi"] for row in changed)
 
 
-def test_wheel_builder_generates_catalog_without_source_json(generator, monkeypatch):
+@pytest.mark.parametrize("vendor", ["nvidia", "hygon", "metax"])
+def test_wheel_builder_generates_catalog_without_source_json(
+    generator, monkeypatch, vendor
+):
     monkeypatch.syspath_prepend(str(ROOT / "torch_fl/native_host"))
     spec = importlib.util.spec_from_file_location(
         "vendor_builder_test", ROOT / "torch_fl/native_host/vendor_build.py"
     )
     builder = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(builder)
-    assert (
-        builder.generate_catalog(ROOT) == generator.render(generator.load_policy())[1]
-    )
+    if vendor == "metax":
+        spec = importlib.util.spec_from_file_location(
+            "metax_vendor_codegen_test",
+            ROOT / "scripts/codegen/codegen_metax_native_vendor.py",
+        )
+        metax = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(metax)
+        expected = metax.render()[1]
+    else:
+        expected = generator.render(generator.load_policy(vendor))[1]
+    assert builder.generate_catalog(ROOT, vendor) == expected
     for name in (
         "source_variants.json",
         "vendor_precision.json",
@@ -106,7 +136,7 @@ def test_wheel_builder_generates_catalog_without_source_json(generator, monkeypa
 def test_catalog_emission_rejects_stale_core_sources(
     generator, monkeypatch, tmp_path, capsys
 ):
-    monkeypatch.setattr(generator, "SOURCE_PATH", tmp_path / "stale.cc")
+    monkeypatch.setattr(generator, "SOURCE_DIR", tmp_path)
     monkeypatch.setattr(generator, "ROOT", tmp_path)
     monkeypatch.setattr(
         generator.sys, "argv", ["codegen", "--check", "--print-catalog"]

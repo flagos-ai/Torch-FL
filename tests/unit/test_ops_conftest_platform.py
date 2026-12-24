@@ -15,17 +15,14 @@
 """Unit coverage for tests/integration/ops/conftest.py platform detection.
 
 The ops gate skips backend-specific tests per detected platform
-(_PLATFORM_SKIP_MARKERS). PPU is a CUDA-ABI boxing backend, but it has its own
-value in the wheel's build record like every other chip; wheels built before it
-had one report cuda there and are still recognised through the PPU_SDK
-environment or the lib_thead/ bundle directory. These tests pin the record
-mapping, the legacy PPU fallbacks, and the skip-set parity with cuda that
-keeps those changes behavior-neutral.
+(_PLATFORM_SKIP_MARKERS). These tests cover platform detection from the build
+record, older PPU wheels and backend-specific test selection.
 
 Run: pytest tests/unit/test_ops_conftest_platform.py -v
 """
 
 import importlib.util
+from importlib import import_module
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -78,6 +75,37 @@ def test_cuda_profiling_skips_other_platforms_before_runtime_access(
     module = importlib.util.module_from_spec(spec)
     with pytest.raises(pytest.skip.Exception, match=reason):
         spec.loader.exec_module(module)
+
+
+def test_enflame_hosts_collect_without_optional_backend_packages(monkeypatch):
+    torch = ModuleType("torch")
+    for name in (
+        "float32",
+        "float16",
+        "bfloat16",
+        "int64",
+        "add",
+        "sub",
+        "eq",
+        "ne",
+        "lt",
+        "le",
+        "gt",
+        "ge",
+    ):
+        setattr(torch, name, object())
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "torch_fl", ModuleType("torch_fl"))
+    for name in ("flag_gems", "triton"):
+        monkeypatch.setitem(sys.modules, name, None)
+    path = _OPS_CONFTEST_PATH.parent / "test_enflame_native_hosts.py"
+    spec = importlib.util.spec_from_file_location("enflame_hosts_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    # Collection needs no backend package, but executing an admitted GCU test
+    # must still report a missing FlagGems installation as an error.
+    with pytest.raises(ModuleNotFoundError, match="flag_gems"):
+        module.test_warm_silu_dispatch_uses_the_compiled_vendor_host()
 
 
 @pytest.fixture(autouse=True)
@@ -134,6 +162,8 @@ def _fake_torch_fl(
         (package / "lib_thead").mkdir()
     sys.path.insert(0, str(tmp_path))
     try:
+        if resolved_conf is not None:
+            import_module("torch_fl")
         yield package
     finally:
         sys.path.remove(str(tmp_path))
@@ -245,13 +275,10 @@ def test_ppu_skip_set_matches_cuda():
         ops_conftest._PLATFORM_SKIP_MARKERS["ppu"]
         == ops_conftest._PLATFORM_SKIP_MARKERS["cuda"]
     )
-    assert "cuda" not in ops_conftest._PLATFORM_SKIP_MARKERS["ppu"]
 
 
-def test_iluvatar_skips_boxing_assertions_and_keeps_flaggems():
-    """A CUDA-shaped SDK does not imply a CUDA boxing dispatch route."""
+def test_iluvatar_keeps_flaggems():
     markers = ops_conftest._PLATFORM_SKIP_MARKERS["iluvatar"]
-    assert "cuda" in markers
     assert "flaggems" not in markers
     assert "flaggems_python" not in markers
 
@@ -272,9 +299,7 @@ def test_every_non_mps_platform_skips_the_mps_mark():
     The migrated Apple files (tests/integration/ops/test_mps_*.py) keep a
     module-level `mps` mark and mark their portable contract cases
     `anyplatform`, so every other lane selects them into its shared cohort and
-    depends on this gate to skip them. The MUSA row was missing the entry, and
-    13 argmin/argmax NaN cases from test_mps_argmin_arpextreme.py ran on Moore
-    Threads hardware instead of being skipped.
+    depends on this gate to skip them.
     """
     for platform, markers in ops_conftest._PLATFORM_SKIP_MARKERS.items():
         if platform == "mps":
@@ -286,8 +311,8 @@ def test_every_non_mps_platform_skips_the_mps_mark():
     "version,cuda,kernels,expected",
     [
         ("2.10.0+cpu", None, ("flaggems", "vendor"), True),
-        ("2.10.0+cpu", None, ("flaggems", "boxing"), False),
         ("2.10.0+cpu", None, ("vendor",), False),
+        ("2.10.0+cpu", None, ("flaggems", "boxing"), False),
         ("2.10.0+cu130", "13.0", ("flaggems", "vendor"), False),
         ("2.9.0+cpu", None, ("flaggems", "vendor"), False),
     ],
@@ -304,7 +329,7 @@ def test_host_compiler_gate_reads_the_installed_build(
     package._build_config = SimpleNamespace(NATIVE_HOSTS=native_hosts)
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "torch_fl", package)
-    assert ops_conftest._host_compiler_enabled() is (expected and not native_hosts)
+    assert ops_conftest._host_compiler_enabled() is expected
     assert ops_conftest._native_source_host_enabled() is native_hosts
 
 
@@ -326,15 +351,38 @@ def test_native_vendor_precision_gate_reads_the_installed_build(monkeypatch, ena
         ("ppu", True, ("host_compiler",), "platform_support"),
         ("cuda", True, ("nvidia", "native_source_host"), None),
         ("cuda", False, ("nvidia", "native_source_host"), "build_record"),
+        ("metax", True, ("native_source_host",), None),
+        ("metax", False, ("native_source_host",), "build_record"),
+        ("metax", True, ("metax", "native_source_host"), None),
+        ("metax", False, ("metax", "native_source_host"), "build_record"),
+        ("metax", True, ("metax",), "backend_marker"),
+        ("metax", False, ("metax_runtime",), None),
+        ("metax", True, ("metax_runtime",), None),
+        ("mps", False, ("metax_runtime",), "platform_support"),
+        ("metax", True, ("nvidia", "native_source_host"), "platform_support"),
+        ("ascend", True, ("ascend", "native_source_host"), None),
+        ("ascend", False, ("ascend", "native_source_host"), "build_record"),
+        ("ascend", True, ("nvidia", "native_source_host"), "platform_support"),
         ("mps", True, ("native_source_host",), "platform_support"),
         ("ppu", True, ("native_source_host",), "platform_support"),
+        ("dcu", True, ("dcu", "native_source_host"), None),
+        ("dcu", False, ("dcu", "native_source_host"), "build_record"),
+        ("dcu", True, ("nvidia", "native_source_host"), "platform_support"),
+        ("gcu", False, ("gcu",), None),
+        ("cuda", False, ("gcu",), "backend_marker"),
+        ("gcu", True, ("native_source_host",), "platform_support"),
+        ("gcu", False, ("native_source_host",), "platform_support"),
+        ("gcu", True, ("enflame_native_host",), None),
+        ("gcu", False, ("enflame_native_host",), "build_record"),
+        ("cuda", True, ("enflame_native_host",), "platform_support"),
+        ("mps", False, ("enflame_native_host",), "platform_support"),
         ("cuda", True, ("native_vendor_precision",), None),
         ("cuda", False, ("native_vendor_precision",), "build_record"),
         ("mps", True, ("native_vendor_precision",), "platform_support"),
         ("ppu", True, ("native_vendor_precision",), "platform_support"),
     ],
 )
-def test_native_host_cases_keep_one_collection_shape(
+def test_backend_cases_keep_one_collection_shape(
     monkeypatch, platform, compiler, marks, gate
 ):
     class Item:
@@ -354,7 +402,6 @@ def test_native_host_cases_keep_one_collection_shape(
         ops_conftest, "_native_vendor_precision_enabled", lambda: compiler
     )
     monkeypatch.setattr(ops_conftest, "_flaggems_cpp_enabled", lambda: False)
-    monkeypatch.setattr(ops_conftest, "_boxing_enabled", lambda: False)
     item = Item()
     ops_conftest.pytest_collection_modifyitems(None, [item])
     marker = item.get_closest_marker("flagos_platform_gate")
@@ -398,7 +445,6 @@ def test_source_host_runtime_requirements_are_collection_gates(
     monkeypatch.setattr(ops_conftest._platform, "detect_platform", lambda: "cuda")
     monkeypatch.setattr(ops_conftest, "_native_source_host_enabled", lambda: enabled)
     monkeypatch.setattr(ops_conftest, "_flaggems_cpp_enabled", lambda: False)
-    monkeypatch.setattr(ops_conftest, "_boxing_enabled", lambda: False)
     monkeypatch.setattr(
         ops_conftest,
         "sys",

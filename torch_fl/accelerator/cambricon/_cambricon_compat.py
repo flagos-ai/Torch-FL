@@ -37,7 +37,7 @@ vendor names, in four places, all at import time or on the launch path:
 Synthesize exactly those attributes from ``torch_fl.flagos`` -- the same
 surface, backed by the cnrt runtime torch_fl owns -- and publish a stub module
 under ``torch_mlu`` so the imports succeed. The TsingMicro shim
-(``_install_tsingmicro_flaggems_compat`` in ``torch_fl/__init__.py``) solves the
+(``_install_tsingmicro_flaggems_compat`` in ``torch_fl/compat/flaggems/device.py``) solves the
 identical problem for its vendor.
 
 Measured on an MLU590 (neuware 4.6.7, torch 2.10.0+cpu, flag_gems 5.4.0,
@@ -232,7 +232,7 @@ def install_mlu_driver_device_strings() -> None:
     PrivateUse1 name; this build claims that name as ``flagos`` instead (torch
     allows exactly one), and a ``str`` device argument is resolved in C++ before
     any Python alias sees it -- which is why the device-alias entry in
-    ``torch_fl._VENDOR_DEVICE_ALIASES`` helps for direct ``torch.empty`` calls
+    The aliases in ``torch_fl.compat.cuda`` handle direct ``torch.empty`` calls
     but not once the call is made from inside FlagGems' dispatcher.
 
     Rebinding the two methods is the whole fix: the device object they should

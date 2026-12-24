@@ -29,6 +29,8 @@ are faked, so the decision table is asserted rather than the transport.
 Run: pytest tests/unit/test_gloo_redirect.py
 """
 
+import builtins
+
 import pytest
 
 pg = pytest.importorskip("torch_fl.comm.process_group")
@@ -143,6 +145,7 @@ def test_positional_wins_over_keyword(monkeypatch):
 
 def test_non_gloo_backend_is_left_verbatim(monkeypatch):
     _fake_accelerator(monkeypatch, "flagos")
+    monkeypatch.delenv("FLAGOS_DIST_REDIRECT_NCCL", raising=False)
     args, kwargs = pg._redirect_backend_argument(("nccl",), {}, 0, "backend")
     assert args == ("nccl",)
     assert pg._redirect_backend_argument((), {"backend": "nccl"}, 0, "backend")[1] == {
@@ -214,6 +217,30 @@ def test_redirect_serves_a_positional_gloo_new_group(monkeypatch, restore_dist):
 
     assert dist.new_group([0, 1], None, "gloo") == "new-result"
     assert log == [("new", ([0, 1], None, "flagos"), {})]
+
+
+@pytest.mark.parametrize(
+    ("accelerator", "device", "expected"),
+    [
+        ("flagos", None, "flagos"),
+        ("flagos", "flagos", "flagos"),
+        ("flagos", "cuda", "nccl"),
+        ("cuda", None, "nccl"),
+    ],
+)
+def test_nccl_redirect_opt_in(monkeypatch, restore_dist, accelerator, device, expected):
+    _fake_accelerator(monkeypatch, accelerator)
+    monkeypatch.setenv("FLAGOS_DIST_REDIRECT_NCCL", "1")
+    log = _record(monkeypatch)
+    pg.redirect_gloo_requests()
+    device_id = _FakeAccelerator(device) if device is not None else None
+
+    dist.init_process_group("nccl", device_id=device_id)
+    dist.new_group([0], None, "nccl", device_id=device_id)
+    assert log == [
+        ("init", (expected,), {"device_id": device_id}),
+        ("new", ([0], None, expected), {"device_id": device_id}),
+    ]
 
 
 def test_redirect_leaves_an_explicit_flagos_request_alone(monkeypatch, restore_dist):
@@ -511,10 +538,19 @@ def test_staged_warning_is_emitted_once(monkeypatch, fake_gloo):
         assert _bare_group()._try_build_staged_gloo(object(), 0, 1, None) is True
 
 
-def test_build_inner_returns_no_view_on_the_staged_tier(monkeypatch, fake_gloo):
-    # The facade converts flagos operands itself, so a device view would be both
-    # unnecessary and wrong (gloo wants cpu tensors, not cuda ones).
-    monkeypatch.setenv("GEMS_VENDOR", "mthreads")
+@pytest.mark.parametrize("vendor", ["mthreads", "ascend"])
+def test_build_inner_returns_no_view_on_the_staged_tier(monkeypatch, fake_gloo, vendor):
+    # The facade moves flagos operands to CPU for gloo.
+    import_module = builtins.__import__
+
+    def import_without_torch_npu(name, *args, **kwargs):
+        if name.split(".", 1)[0] == "torch_npu":
+            pytest.fail(f"{vendor} collective fallback attempted to import {name}")
+        return import_module(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", import_without_torch_npu)
+    monkeypatch.setenv("GEMS_VENDOR", vendor)
+    monkeypatch.setattr(pg._platform, "build_info", pg._platform.BuildInfo)
     monkeypatch.setattr(
         pg.ProcessGroupFlagOS, "_try_build_flagcx", lambda self, *a: False
     )

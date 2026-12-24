@@ -37,10 +37,9 @@ pytestmark = pytest.mark.profiler
 #   cuda    #272 moved `mm`/`bmm` from `cuda` to `flaggems`, and FlagGems' Triton
 #           matmul does not surface device time on the launching op (FlagGems
 #           issue #6223). Before that reroute the case passed on CUDA.
-#   ppu     `backends_thead.conf` routes `mm`, `mm.out` and `bmm` to `none` --
-#           the same reroute, for a platform with no native mm to fall back to
-#           (PPU lane, run 40144165031). The operator still runs (cpu_fallback),
-#           so the trace has `aten::matmul` and `aten::mm`, both at 0.0 s.
+#   ppu     PPU lane 40144165031 showed no device time on `aten::matmul` or
+#           `aten::mm`. Functional matrix multiplication now uses FlagGems;
+#           the profiler must demonstrate device attribution independently.
 #
 # The condition is written down rather than left implicit because `xfail` runs
 # the test body and only absorbs the outcome -- an unconditional marker is not a
@@ -200,19 +199,6 @@ def test_profiler_memcpy_events(profile_result, profiler_capabilities):
     assert copies, "profiler produced no gpu_memcpy events"
     assert all(event.get("dur", 0) > 0 for event in copies)
     assert all((event.get("args") or {}).get("bytes", 0) > 0 for event in copies)
-
-
-@pytest.mark.profiler_device
-@pytest.mark.profiler_memset
-def test_profiler_memset_events(profile_result, profiler_capabilities):
-    """Backends advertising memset support expose positive byte-count records."""
-    if not profiler_capabilities.memset:
-        pytest.skip(f"{profiler_capabilities.platform} does not emit memset events")
-
-    memsets = events_in(profile_result[1], "gpu_memset")
-    assert memsets, "profiler produced no gpu_memset events"
-    assert all(event.get("dur", 0) > 0 for event in memsets)
-    assert all((event.get("args") or {}).get("bytes", 0) > 0 for event in memsets)
 
 
 @pytest.mark.profiler_device

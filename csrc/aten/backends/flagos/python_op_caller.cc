@@ -19,6 +19,11 @@
 // python_dtype_for_fp8 on the generic callers below.
 #include "../soft_lowp/format.h"
 #include "runtime/functions.h"
+#ifdef USE_DCU
+#include "runtime/generator.h"
+#include <c10/util/bit_cast.h>
+#include <limits>
+#endif
 
 #include <atomic>
 #include <cstdlib>
@@ -125,6 +130,9 @@ struct PythonOpCache {
     if (dot == std::string::npos) {
       // Bare name: resolve from the flag_gems.ops module (legacy typed callers).
       func = OpsModule().attr(name);
+    } else if (qual.rfind("torch_fl.", 0) == 0) {
+      auto mod = py::module_::import(qual.substr(0, dot).c_str());
+      func = mod.attr(qual.substr(dot + 1).c_str());
     } else {
       // Dotted qualname "module.submodule.func". codegen freezes the *generic*
       // package path here -- _normalize_flaggems_qualname maps every discovery
@@ -546,6 +554,18 @@ py::object IValueToPython(const c10::IValue& val, const char* func_name) {
       t.append(TensorToPython(list.get(j)));
     }
     return std::move(t);
+  } else if (val.isOptionalTensorList()) {
+    auto list = val.toOptionalTensorList();
+    py::list t;
+    for (size_t j = 0; j < list.size(); ++j) {
+      const auto tensor = list.get(j);
+      if (tensor && tensor->defined()) {
+        t.append(TensorToPython(*tensor));
+      } else {
+        t.append(py::none());
+      }
+    }
+    return std::move(t);
   }
   TORCH_CHECK(false, "Unsupported IValue type in generic FlagGems caller for op: ",
               func_name);
@@ -794,6 +814,38 @@ at::Tensor CallPythonOp_LikeFactory(const char* func_name,
   return PythonToTensor(result);
 }
 
+#ifdef USE_DCU
+at::Tensor& HygonUniformWithGenerator(at::Tensor& self, double from, double to,
+                                       at::Generator generator) {
+  const auto source = generator.device();
+  TORCH_CHECK(source.is_privateuseone() || source.is_cuda(),
+              "Expected a CUDA or flagos generator, but found ", source);
+  TORCH_CHECK(!source.has_index() || source.index() == self.get_device(),
+              "Expected a generator for ", self.device(), ", but found ", source);
+  if (self.numel() == 0) return self;
+
+  uint64_t seed;
+  uint64_t offset = 0;
+  if (source.is_privateuseone()) {
+    seed = c10::flagos::ReserveSeed(generator, self.get_device());
+  } else {
+    // The published kernel generates four values per counter. CUDA generator
+    // offsets must advance in multiples of four, including for a partial block.
+    const uint64_t increment = ((static_cast<uint64_t>(self.numel()) + 15) / 16) * 4;
+    std::lock_guard<std::mutex> lock(generator.mutex());
+    seed = generator.current_seed();
+    offset = generator.get_offset();
+    TORCH_CHECK(offset <= std::numeric_limits<uint64_t>::max() - increment,
+                "Philox offset overflow");
+    generator.set_offset(offset + increment);
+  }
+  CallPythonOp_Generic("torch_fl.compat.flaggems.random.fill_uniform",
+                       {self, from, to, c10::bit_cast<int64_t>(seed),
+                        c10::bit_cast<int64_t>(offset)});
+  return self;
+}
+#endif
+
 at::Tensor CallPythonOp_RandomInplace(const char* func_name,
                                       const std::vector<c10::IValue>& args) {
   const CallScope call;
@@ -871,7 +923,7 @@ std::vector<at::Tensor> CallPythonOp_GenericTuple(
   return out;
 }
 
-at::Generator GetFlagosDefaultCudaGenerator(int64_t device_index) {
+FLAGOS_EXPORT at::Generator GetFlagosDefaultCudaGenerator(int64_t device_index) {
   static std::mutex cache_mu;
   static std::unordered_map<int64_t, at::Generator> gen_cache;
   {

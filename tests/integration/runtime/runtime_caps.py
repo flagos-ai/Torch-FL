@@ -62,15 +62,11 @@ _LOG_NAME = {
     "flaggems_python": "flagos_python",
     "flagos_python": "flagos_python",
     "flaggems_cpp": "flagos",
-    # A conf row in the vendor spelling, against the id the log prints. The
-    # NVIDIA rows print "boxing" (the slot they register into).
+    # Vendor spellings can differ from the dispatch log.
     "apple": "mps",
     "mthreads": "musa",
     "enflame": "gcu",
     "nvidia": "nvidia",
-    # The day-0 variant spells the same slot `boxing` (setup.py's day-0 name is
-    # the log name), and the log prints `boxing` for it.
-    "boxing": "boxing",
 }
 
 
@@ -103,7 +99,7 @@ def load_routes() -> dict[str, str]:
 
 
 def route_reason(op: str) -> tuple[str | None, str]:
-    """The backend ``op`` dispatches to, plus why it resolved that way.
+    """The base backend configured for ``op``, plus why it resolved that way.
 
     The backend is named the way ``[flagos dispatch]`` names it, so a caller can
     compare it to a log line without restating the conf/log vocabulary split.
@@ -121,7 +117,7 @@ def route_reason(op: str) -> tuple[str | None, str]:
 
 
 def effective_route(op: str) -> tuple[str | None, str]:
-    """The route this wheel can verify, or ``unimplemented`` for a ``none``.
+    """The base route to verify, or ``unimplemented`` for a ``none``.
 
     ``none`` remains visible in the conf and in the summary's ``ops_none``
     count. The second value states whether the dispatch probe has work to do,
@@ -146,7 +142,7 @@ def unimplemented_runtime_ops() -> list[str]:
 def build_kernels() -> frozenset[str]:
     """Kernel sets compiled into this wheel, from the build record.
 
-    Names are setup.py's (``vendor``, ``flaggems``, ``boxing``, ``flaggems_cpp``,
+    Names are setup.py's (``vendor``, ``flaggems``, ``flaggems_cpp``,
     ``tileops``); empty for an unbuilt source checkout.
     """
     from torch_fl import _env

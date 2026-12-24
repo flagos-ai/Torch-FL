@@ -37,6 +37,22 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.parametrize(
+    "vendor",
+    "ascend enflame hygon iluvatar kunlunxin metax mthreads nvidia thead".split(),
+)
+def test_official_runtime_image(vendor):
+    config = (REPO_ROOT / ".github/configs" / f"{vendor}.yml").read_text()
+    assert re.search(
+        rf"^ci_image: harbor\.baai\.ac\.cn/flagos-runtime/flagos-runtime-{vendor}-"
+        r"[\w.-]+:2\.3\.0rc1@sha256:[0-9a-f]{64}$",
+        config,
+        re.MULTILINE,
+    )
+
+
 SCRIPTS_DIR = REPO_ROOT / ".github" / "scripts"
 PINS = REPO_ROOT / ".github" / "version-pins.env"
 PLATFORM_TABLE = REPO_ROOT / "cmake" / "flagos_platforms.json"
@@ -49,6 +65,7 @@ PLATFORMS = [
     "hygon",
     "enflame",
     "iluvatar",
+    "kunlunxin",
     "metax",
     "mthreads",
     "thead",
@@ -87,6 +104,37 @@ def _pins() -> dict[str, str]:
         key, _, value = line.partition("=")
         values[key.strip()] = value.strip()
     return values
+
+
+def test_rc_install_matrix_matches_hardware_defaults():
+    import yaml
+
+    workflow = REPO_ROOT / ".github/workflows/flagos-rc-wheels.yml"
+    job = yaml.safe_load(workflow.read_text())["jobs"]["install"]
+    env = job["steps"][0]["env"]
+    pins = _pins()
+    assert (
+        env["INDEX"]
+        == pins["FLAGTREE_INDEX_URL_DEFAULT"]
+        == pins["HYGON_INDEX_URL_DEFAULT"]
+    )
+    assert env["GEMS"] == pins["FLAGGEMS_VERSION_DEFAULT"]
+    rows = job["strategy"]["matrix"]["include"]
+    assert {row["vendor"] for row in rows} == set(PLATFORMS)
+    platforms = {_table_vendor(p): p for p in _platforms_in_the_table()}
+    for row in rows:
+        vendor = row["vendor"]
+        platform = platforms[vendor]
+        tree = env["TREE"].replace("${{ matrix.tree }}", row["tree"])
+        assert tree == pins[f"FLAGTREE_VERSION_{vendor}"]
+        assert row["python"] == pins[f"FLAGTREE_PYTHON_VERSION_{platform}"].replace(
+            ".", ""
+        )
+        assert row["cx"] == pins[f"FLAGCX_VERSION_{platform}"]
+        if vendor in {"iluvatar", "kunlunxin", "thead"}:
+            hook = (HOOKS_DIR / f"set_env_{vendor}.sh").read_text()
+            assert f"TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_{platform}" in hook
+            assert re.search(r"(?m)^ *install_flagcx$", hook)
 
 
 def test_pin_file_defines_every_shared_pin():
@@ -388,72 +436,28 @@ def test_requires_python_is_the_platforms_pinned_interpreter():
             assert declared == ">=3.8", (platform, declared)
 
 
-def test_setup_kwargs_survive_a_boxing_lane_walking_the_table(monkeypatch):
-    """A boxing lane's FLAGOS_BUILD_BOXING=1 must not leak onto another platform.
+def test_sdk_segments_and_interpreter_pins_describe_published_artifacts():
+    """An SDK segment requires a pin. A wheel tag can be known on its own.
 
-    The DCU, MetaX and PPU lanes still export FLAGOS_BUILD_BOXING=1, because
-    their wheels keep the CUDA boxing path; the CUDA lane deliberately does not,
-    since it now tests the FlagGems-primary default. That value is inherited by
-    the unit tests, including the loop above, which points FLAGOS_ACCELERATOR at
-    every accelerator in the table. One of them -- iluvatar -- pins boxing off,
-    so resolving the switch while computing another platform's requirements
-    raises and fails the DCU lane. `_get_setup_kwargs()` describes the wheel for
-    the platform it is asked about, so it must not reject an environment value
-    that belongs to a different platform's build.
-    """
-    globals_ = _setup_globals()
-    monkeypatch.setenv("FLAGOS_BUILD_BOXING", "1")
-    for platform in _platforms_in_the_table():
-        globals_["FLAGOS_ACCELERATOR"] = globals_["_normalize_accelerator"](platform)
-        assert globals_["_get_setup_kwargs"]()["python_requires"], platform
-
-
-def test_cuda_runtime_wheels_still_follow_boxing(monkeypatch):
-    """The tolerant table walk must not drop the CUDA runtime-wheel policy.
-
-    Scoping the switch lookup to CUDA is what keeps the walk above working; the
-    cuda case itself has to keep pulling nvidia-*-cu12 in on the boxing opt-in
-    and leaving them out for the FlagGems-primary default.
-    """
-    globals_ = _setup_globals()
-    monkeypatch.setitem(globals_, "FLAGOS_ACCELERATOR", "cuda")
-    monkeypatch.delenv("FLAGOS_BUILD_BOXING", raising=False)
-    # A PPU-style environment exports this; it would hide the runtime wheels the
-    # boxing opt-in is supposed to pull in, so clear it before the two halves.
-    monkeypatch.delenv("FLAGOS_SKIP_CUDA_ASSETS", raising=False)
-    assert not [r for r in globals_["_install_requires"]() if r.startswith("nvidia-")]
-    monkeypatch.setenv("FLAGOS_BUILD_BOXING", "1")
-    assert [r for r in globals_["_install_requires"]() if r.startswith("nvidia-")]
-
-
-def test_only_an_sdk_segment_comes_with_an_interpreter_pin():
-    """The two travel together: both describe the one published artifact.
-
-    An SDK segment (``+cuda13.3``) names the FlagTree build the wheel links, so
-    it must come with that build's interpreter. A platform-id segment (``+mps``)
-    names the wheel's platform and nothing else -- MPS links no FlagTree -- so it
-    must not borrow a pin it does not have; ``Requires-Python`` then falls back
-    to the base builds' range.
+    The TsingMicro FlagTree wheel publishes a cp310 tag while the TX SDK
+    release is unknown. Platform-only wheel segments such as mps identify a
+    build without FlagTree.
     """
     pins = _pins()
     for platform in _platforms_in_the_table():
         segment = _wheel_local(platform)
+        interpreter = pins.get(f"FLAGTREE_PYTHON_VERSION_{platform}")
         if segment == platform:
-            assert f"FLAGTREE_PYTHON_VERSION_{platform}" not in pins, platform
-        else:
-            assert bool(segment) == bool(
-                pins.get(f"FLAGTREE_PYTHON_VERSION_{platform}")
-            ), platform
+            assert interpreter is None, platform
+            continue
+        if segment:
+            assert interpreter, platform
+        elif interpreter:
+            assert pins.get(f"FLAGTREE_VERSION_{platform}"), platform
 
 
-def test_the_wheel_segment_is_the_flagcx_pin_where_flagcx_exists():
-    """One SDK spelling, not two.
-
-    The segment names the SDK the wheel was built against, and for every
-    platform that has a FlagCX build that is the same token FlagCX is published
-    under (`+cuda13.3`, `+dtk2604`). Ascend was aligned to CANN for this reason.
-    PPU has no FlagCX build yet, so it has no counterpart to check against.
-    """
+def test_torch_fl_and_flagcx_use_the_same_sdk_segment():
+    """Match the build SDK and verify the pin for a target-qualified artifact."""
     pins = _pins()
     for platform in _platforms_in_the_table():
         flagcx = pins.get(f"FLAGCX_VERSION_{platform}")
@@ -461,6 +465,9 @@ def test_the_wheel_segment_is_the_flagcx_pin_where_flagcx_exists():
             continue
         _, _, sdk = flagcx.partition("+")
         assert sdk, (platform, flagcx)
+        if artifact := pins.get(f"FLAGCX_WHEEL_{platform}"):
+            assert artifact.startswith(f"flagcx-{flagcx}-"), (flagcx, artifact)
+            sdk = re.sub(r"\.\d+[a-z][a-z0-9]*$", "", sdk)
         assert _wheel_local(platform) == sdk, (platform, _wheel_local(platform), sdk)
 
 

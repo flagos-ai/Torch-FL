@@ -16,6 +16,7 @@ its own.
 import pytest
 import torch
 import torch_fl
+from torch_fl.compat.flaggems import autotune
 
 
 pytestmark = [pytest.mark.musa, pytest.mark.flaggems, pytest.mark.main_ops]
@@ -43,12 +44,11 @@ def _require_flaggems_mthreads():
         pytest.skip(f"FlagGems MThreads runtime is unavailable: {exc}")
     if "mthreads" not in triton.backends.backends:
         pytest.skip("the installed Triton does not provide the MThreads backend")
-    flag_gems.enable()
+    return flag_gems
 
 
 def test_flaggems_randn_shares_native_generator_reservations():
-    _require_flaggems_mthreads()
-    import flag_gems
+    flag_gems = _require_flaggems_mthreads()
 
     # The package-level name, not ``flag_gems.ops.randn``: that is what the
     # generated kernel resolves to, and on MUSA ``SpecOpRegistrar`` has rebound
@@ -134,25 +134,25 @@ def test_the_space_the_tuner_is_given_fits_the_device():
 
     The fit is spied on rather than ``LibTuner.run``: the wrapper hands the
     declared list back before it returns, so a repaired space is visible only on
-    the way in, and the declared list on the way in is what says whether the
-    refusal this shape raises was computed to be repairable. The arithmetic is
+    the way in. A successful tuner can still discard failed candidates, so
+    check the space even when no exception escapes. The arithmetic is
     written out here rather than called from the module under test, so "fits" is
     not being asserted in the fix's own terms.
     """
     _require_flaggems_mthreads()
-    limit = torch_fl.flagos._musa_shared_memory_limit()
+    limit = autotune._musa_shared_memory_limit()
     if limit is None:
         pytest.skip("this backend does not report a static shared-memory limit")
 
     seen = []
-    fit = torch_fl.flagos._fitted_tune_space
+    fit = autotune._fitted_tune_space
 
     def spy(configs, args, kwargs, limit_bytes):
         fitted = fit(configs, args, kwargs, limit_bytes)
         seen.append((list(configs), fitted, limit_bytes))
         return fitted
 
-    torch_fl.flagos._fitted_tune_space = spy
+    autotune._fitted_tune_space = spy
     try:
         # A shape no other test in the session uses, so the ConfigCache cannot
         # answer with a configuration tuned before the spy was installed.
@@ -160,7 +160,7 @@ def test_the_space_the_tuner_is_given_fits_the_device():
         b = torch.randn(95, 99, dtype=torch.float64)
         got = torch.mm(a.to(DEVICE), b.to(DEVICE)).cpu()
     finally:
-        torch_fl.flagos._fitted_tune_space = fit
+        autotune._fitted_tune_space = fit
 
     torch.testing.assert_close(got, torch.mm(a, b), rtol=1e-12, atol=1e-12)
 

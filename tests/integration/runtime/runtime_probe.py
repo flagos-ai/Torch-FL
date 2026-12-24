@@ -68,30 +68,31 @@ _CHILD_SRC = textwrap.dedent(
 
     def _randn(seed, shape):
         torch.manual_seed(seed)
-        return torch.randn(*shape)
+        return torch.randn(*shape, dtype=torch.float32, device="cpu")
 
 
     def _run_one(op):
         aten = torch.ops.aten
+        # FP16 also exercises the base route on wheels with FP32/BF16 clauses.
         if op == "add.Tensor":
-            a = _randn(0, (4, 4))
-            b = _randn(1, (4, 4))
+            a = _randn(0, (4, 4)).half()
+            b = _randn(1, (4, 4)).half()
             return (aten.add.Tensor(a.to(_DEVICE), b.to(_DEVICE)), aten.add.Tensor(a, b))
         if op == "mul.Tensor":
-            a = _randn(2, (4, 4))
-            b = _randn(3, (4, 4))
+            a = _randn(2, (4, 4)).to(torch.float16)
+            b = _randn(3, (4, 4)).to(torch.float16)
             return (aten.mul.Tensor(a.to(_DEVICE), b.to(_DEVICE)), aten.mul.Tensor(a, b))
         if op == "mm":
             a = _randn(4, (8, 8))
             b = _randn(5, (8, 8))
             return (aten.mm(a.to(_DEVICE), b.to(_DEVICE)), aten.mm(a, b))
         if op == "bmm":
-            a = _randn(6, (4, 8, 8))
-            b = _randn(7, (4, 8, 8))
+            a = _randn(6, (4, 8, 8)).half()
+            b = _randn(7, (4, 8, 8)).half()
             return (aten.bmm(a.to(_DEVICE), b.to(_DEVICE)), aten.bmm(a, b))
         if op == "cat":
-            a = _randn(8, (4, 4))
-            b = _randn(9, (4, 4))
+            a = _randn(8, (4, 4)).to(torch.float16)
+            b = _randn(9, (4, 4)).to(torch.float16)
             return (
                 aten.cat([a.to(_DEVICE), b.to(_DEVICE)], 0),
                 aten.cat([a, b], 0),
@@ -100,13 +101,15 @@ _CHILD_SRC = textwrap.dedent(
             a = _randn(10, (4, 4))
             return (aten.neg(a.to(_DEVICE)), aten.neg(a))
         if op == "sum.dim_IntList":
-            a = _randn(11, (4, 4))
+            a = _randn(11, (4, 4)).to(torch.float16)
             return (
                 aten.sum.dim_IntList(a.to(_DEVICE), [1], False),
                 aten.sum.dim_IntList(a, [1], False),
             )
         if op == "_softmax":
-            a = _randn(12, (4, 4))
+            # Probe the base route outside the measured FP32 precision clause.
+            # The operator suite separately checks FP32/BF16/FP16 and overrides.
+            a = _randn(12, (4, 4)).to(torch.float16)
             return (
                 aten._softmax(a.to(_DEVICE), -1, False),
                 aten._softmax(a, -1, False),

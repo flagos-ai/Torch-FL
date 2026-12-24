@@ -7,12 +7,16 @@ import ast
 from email.parser import Parser
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 
 from packaging.requirements import Requirement
 
 LIBRARIES = ("libtorch_nvshmem.so", "libc10_cuda.so", "libtorch_cuda.so")
+CUDA_DEVICE_LIBRARIES = ("libc10_cuda.so", "libtorch_cuda.so")
 
 
 def load_build_policy(source_root):
@@ -25,9 +29,18 @@ def load_build_policy(source_root):
 
 
 def source_policy_for_build(build_config, source_root):
-    if not getattr(build_config, "NATIVE_VENDOR", False):
+    native_vendor = getattr(build_config, "NATIVE_VENDOR", False)
+    if not native_vendor and not getattr(build_config, "NATIVE_HOSTS", False):
         return None
-    return load_build_policy(source_root).source_policy(build_config.ACCELERATOR)
+    try:
+        policy = load_build_policy(source_root).source_policy(build_config.ACCELERATOR)
+    except ValueError:
+        if native_vendor:
+            raise
+        return None
+    if policy["requires_native_vendor"] and not native_vendor:
+        return None
+    return policy if policy["entries"] else None
 
 
 def digest(path):
@@ -53,6 +66,7 @@ def version_fields(path):
                 "__version__",
                 "git_version",
                 "cuda",
+                "hip",
             }:
                 values[target.id] = ast.literal_eval(statement.value)
     return values
@@ -61,21 +75,43 @@ def version_fields(path):
 def describe(library_dir, policy):
     library_dir = Path(library_dir).resolve()
     fields = version_fields(library_dir.parent / "version.py")
+    vendor = policy.get("vendor", "nvidia")
+    hygon = vendor == "hygon"
+    cuda_device_only = vendor in {"metax", "thead"}
+    libraries = (
+        ("libc10_hip.so", "libtorch_hip.so")
+        if hygon
+        else CUDA_DEVICE_LIBRARIES
+        if cuda_device_only
+        else LIBRARIES
+    )
     if (
-        fields.get("__version__") != policy["vendor_torch"]
+        fields.get("__version__")
+        != policy.get("vendor_source_version", policy["vendor_torch"])
         or fields.get("git_version") != policy["torch_git_version"]
-        or fields.get("cuda") is None
+        or (fields.get("hip") != policy["hip"] if hygon else fields.get("cuda") is None)
+        or ("cuda" in policy and fields.get("cuda") != policy["cuda"])
     ):
         raise ValueError(
             "native vendor precision requires its validated published Torch cohort"
         )
-    for name in LIBRARIES:
+    for name in libraries:
         if not (library_dir / name).is_file():
             raise ValueError(f"missing published vendor library: {name}")
+    if vendor == "thead":
+        expected = policy["libraries"]
+        if expected.keys() != set(libraries):
+            raise ValueError("T-Head precision requires both CUDA device libraries")
+        for name, checksum in expected.items():
+            if digest(library_dir / name) != checksum:
+                raise ValueError(f"published T-Head device library changed: {name}")
     matches = []
     for candidate in library_dir.parent.parent.glob("torch-*.dist-info"):
         metadata = Parser().parsestr((candidate / "METADATA").read_text())
-        if metadata["Name"] == "torch" and metadata["Version"] == fields["__version__"]:
+        if (
+            metadata["Name"] == "torch"
+            and metadata["Version"] == policy["vendor_torch"]
+        ):
             matches.append((candidate, metadata))
     if len(matches) != 1:
         raise ValueError("published vendor Torch metadata is missing or ambiguous")
@@ -91,33 +127,75 @@ def describe(library_dir, policy):
                 "vendor runtime dependencies must have verified exact pins"
             )
         requirements.append(str(requirement))
-    if not requirements:
+    if not hygon and not cuda_device_only and not requirements:
         raise ValueError("vendor Torch declares no NVIDIA runtime dependencies")
-    licenses = sorted((distribution / "licenses").glob("*"))
-    if not any(path.is_file() for path in licenses):
+    headers = {}
+    for relative, expected in policy.get("host_headers", {}).items():
+        path = library_dir.parent / "include" / relative
+        if not path.is_file() or digest(path) != expected:
+            raise ValueError(f"published vendor host header changed: {relative}")
+        headers[relative] = {"path": str(path), "sha256": expected}
+    licenses = sorted(
+        path for path in (distribution / "licenses").glob("*") if path.is_file()
+    )
+    if not licenses:
+        licenses = [
+            distribution / name
+            for name in metadata.get_all("License-File", [])
+            if Path(name).name == name and (distribution / name).is_file()
+        ]
+    if not licenses:
         raise ValueError("published vendor Torch license files are missing")
     return {
-        "version": fields["__version__"],
+        "version": policy["vendor_torch"],
+        "vendor": vendor,
         "git_version": fields["git_version"],
-        "cuda": fields["cuda"],
+        "cuda": fields.get("cuda"),
+        "hip": fields.get("hip"),
         "flag_gems": policy["flag_gems"],
         "library_dir": str(library_dir),
         "metadata_sha256": digest(distribution / "METADATA"),
         "requirements": sorted(requirements),
-        "licenses": [str(path) for path in licenses if path.is_file()],
+        "licenses": [str(path) for path in licenses],
+        "libraries": libraries,
+        "host_headers": headers,
     }
 
 
-def bundle(cohort, package):
+def bundle_directory(vendor):
+    if vendor in {"metax", "thead"}:
+        return Path("native_host/_generated") / f"{vendor}_vendor"
+    return Path("lib_hygon" if vendor == "hygon" else "lib")
+
+
+def bundle(cohort, package, source_root=None):
     package = Path(package)
     source = Path(cohort["library_dir"])
-    destination = package / "lib"
+    destination = package / bundle_directory(cohort.get("vendor"))
     destination.mkdir(parents=True, exist_ok=True)
     hashes = {}
-    for name in LIBRARIES:
+    if cohort.get("vendor") == "hygon":
+        if source_root is None:
+            raise ValueError("HCU precision requires the existing DTK bundle builder")
+        source_root = Path(source_root).resolve()
+        subprocess.check_call(
+            ["bash", str(source_root / "scripts/vendor/bundle_hygon_libtorch.sh")],
+            env={
+                **os.environ,
+                "PYTHON": sys.executable,
+                "FLAGOS_VENDOR_TORCH_LIB": cohort["library_dir"],
+            },
+        )
+        source = source_root / "torch_fl/lib_hygon"
+        names = [path.name for path in source.iterdir() if path.is_file()]
+    else:
+        names = cohort.get("libraries", LIBRARIES)
+    for name in names:
         expected = digest(source / name)
         target = destination / name
-        if not target.exists() or digest(target) != expected:
+        if target.resolve() != (source / name).resolve() and (
+            not target.exists() or digest(target) != expected
+        ):
             shutil.copy2(source / name, target)
         hashes[name] = expected
     licenses = package / "native_host/_generated/licenses"

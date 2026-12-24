@@ -5,7 +5,8 @@
 
 import json
 import math
-from pathlib import Path
+
+HEADER = '#include "host_runtime.h"\n'
 
 
 def emit(
@@ -16,6 +17,7 @@ def emit(
         "int": "int64_t",
         "bool": "bool",
         "float": "double",
+        "number": "at::Scalar",
         "str": "std::string",
         "NoneType": "std::nullptr_t",
         "int[]": "std::vector<int64_t>",
@@ -101,6 +103,7 @@ def emit(
             "int": "toInt",
             "bool": "toBool",
             "float": "toDouble",
+            "number": "toScalar",
             "str": "toStringRef",
             "Device": "toDevice",
             "int[]": "toIntList",
@@ -247,9 +250,17 @@ def emit(
     def write(s, depth):
         lines.append("  " * depth + s)
 
+    def write_result(value, expr, depth):
+        result_type = kind(value)
+        if value.type().kind() == "ListType" and not function_name.startswith("Grid"):
+            expr = result_type + "(" + expr + ")"
+        write(f"{result_type} {name(value)} = {expr};", depth)
+
     def literal(value):
         if isinstance(value, tuple):
             return "std::make_tuple(" + ", ".join(literal(v) for v in value) + ")"
+        if isinstance(value, list):
+            return "{" + ", ".join(literal(v) for v in value) + "}"
         if value is None:
             return "std::nullopt"
         if isinstance(value, bool):
@@ -357,13 +368,14 @@ def emit(
                 else:
                     expr = kind(outs[0]) + "{" + ", ".join(a) + "}"
             elif op == "prim::unchecked_cast":
-                expr = (
-                    convert(outs[0], a[0])
-                    if str(ins[0].type()) == "Any"
-                    else (
+                if ins[0].type().kind() == "NumberType":
+                    expr = convert(outs[0], f"Box({a[0]})")
+                elif str(ins[0].type()) == "Any":
+                    expr = convert(outs[0], a[0])
+                else:
+                    expr = (
                         f"*{a[0]}" if ins[0].type().kind() == "OptionalType" else a[0]
                     )
-                )
             elif op == "prim::isinstance":
                 checks = {
                     "Tensor": "isTensor",
@@ -413,7 +425,10 @@ def emit(
                     )
                     return expr + "." + method + "()"
 
-                expr = "(" + " || ".join(check(t) for t in node.tys("types")) + ")"
+                value = f"Box({a[0]})" if ins[0].type().kind() == "NumberType" else a[0]
+                expr = (
+                    "(" + " || ".join(check(t, value) for t in node.tys("types")) + ")"
+                )
             elif op == "prim::DictConstruct":
                 expr = kind(outs[0]) + "(c10::StringType::get(), c10::AnyType::get())"
                 write(f"{kind(outs[0])} {name(outs[0])} = {expr};", depth)
@@ -428,6 +443,23 @@ def emit(
                 expr = f"int64_t({a[0]}.layout())"
             elif op == "prim::device":
                 expr = f"{a[0]}.device()"
+            elif (
+                op.startswith("aten::")
+                and op not in {"aten::Bool", "aten::Int", "aten::Float"}
+                and any(v.type().kind() == "NumberType" for v in ins)
+                and not any(v.type().kind() == "TensorType" for v in ins)
+            ):
+                from .aten_calls import native_call
+
+                # The primitive C++ arithmetic below assumes a statically
+                # known scalar type. Use a typed ATen call when available.
+                expr = native_call(node, a, {name(v) for v in ins if readonly_ints(v)})
+            elif op == "prim::index" and str(ins[0].type()) == "Device":
+                device = a[0]
+                expr = (
+                    f"({device}.has_index() ? std::optional<int64_t>({device}.index())"
+                    " : std::nullopt)"
+                )
             elif op == "prim::type":
                 expr = f"DeviceName({a[0]})"
             elif op in ("prim::is_cuda", "prim::is_cpu"):
@@ -436,6 +468,12 @@ def emit(
                 expr = f"{a[0]}.is_quantized()"
             elif op in ("prim::min", "prim::max"):
                 operation = op.split("::")[1]
+                if any(v.type().kind() == "NumberType" for v in ins):
+                    raise NotImplementedError(op + " with a runtime scalar")
+                # FlagGems tile selection compares integer bounds with a
+                # floating quotient. C++ cannot deduce one template type.
+                if len(a) == 2 and {kind(v) for v in ins} == {"int64_t", "double"}:
+                    operation += f"<{kind(outs[0])}>"
                 expr = (
                     "std::" + operation + "(" + ", ".join(a) + ")"
                     if len(a) == 2
@@ -518,7 +556,10 @@ def emit(
                 expr = a[0] + ".copy()"
             elif op == "aten::_set_item" and ins[0].type().kind() == "ListType":
                 expr = "SetItem(" + ", ".join(a) + ")"
-            elif op == "aten::pop" and ins[0].type().kind() == "ListType":
+            elif (
+                op in ("aten::pop", "aten::Delete")
+                and ins[0].type().kind() == "ListType"
+            ):
                 expr = "Pop(" + ", ".join(a) + ")"
             elif op == "aten::extend" and ins[0].type().kind() == "ListType":
                 expr = a[0] + ".append(" + a[1] + ")"
@@ -534,7 +575,7 @@ def emit(
                 expr = "(" + a[1] + " + " + a[0] + " * " + a[2] + ")"
             elif op in ("aten::ceil", "aten::sqrt"):
                 expr = "std::" + op.split("::")[1] + "(" + a[0] + ")"
-            elif op == "aten::element_size":
+            elif op in ("prim::itemsize", "aten::element_size"):
                 expr = a[0] + ".element_size()"
             elif op == "aten::len":
                 expr = f"int64_t({a[0]}.size())"
@@ -556,6 +597,14 @@ def emit(
                 expr = f"{a[0]}.is_contiguous({format_})"
             elif op == "aten::tensor":
                 expr = "TensorValue(" + ", ".join(a) + ")"
+            elif (
+                op == "aten::get"
+                and function_name.startswith("Grid")
+                and str(ins[0].type()) == "Dict[str, int]"
+            ):
+                expr = f"FindGridMetadata({a[0]}, {a[1]})"
+                if len(a) == 3:
+                    expr += f".value_or({a[2]})"
             elif op == "aten::__getitem__":
                 producer = pointwise_projections.get(ins[0].unique())
                 if producer is not None:
@@ -606,9 +655,17 @@ def emit(
             elif op == "aten::div" and ins[0].type().kind() != "TensorType":
                 expr = "(double(" + a[0] + ") / " + a[1] + ")"
             elif op == "aten::Int" and ins[0].type().kind() != "TensorType":
-                expr = "int64_t(" + a[0] + ")"
+                expr = (
+                    "ScalarInt(" + a[0] + ")"
+                    if ins[0].type().kind() == "NumberType"
+                    else "int64_t(" + a[0] + ")"
+                )
             elif op == "aten::Float" and ins[0].type().kind() != "TensorType":
-                expr = "double(" + a[0] + ")"
+                expr = (
+                    "ScalarFloat(" + a[0] + ")"
+                    if ins[0].type().kind() == "NumberType"
+                    else "double(" + a[0] + ")"
+                )
             elif op == "aten::neg" and ins[0].type().kind() != "TensorType":
                 expr = f"(-{a[0]})"
             elif op == "aten::remainder" and all(
@@ -695,8 +752,12 @@ def emit(
                 expr = "BroadcastShapes(" + a[0] + ")"
             elif op == "flagos_source_native::is_alias":
                 expr = f"{a[0]}.is_alias_of({a[1]})"
+            elif op == "flagos_source_native::view_dtype":
+                expr = f"{a[0]}.view(static_cast<at::ScalarType>({a[1]}))"
             elif op == "flagos_source_native::dtype_str":
                 expr = "dtype_names.at(" + a[0] + ")"
+            elif op == "flagos_source_native::factory_device":
+                expr = "c10::Device(c10::DeviceType::PrivateUse1)"
             elif op == "flagos_source_native::pointwise_apply":
                 slot = f"pointwise_slots.at({a[0]})" if slot_tables else a[0]
                 expr = (
@@ -725,6 +786,10 @@ def emit(
                     + outputs
                     + ")"
                 )
+            elif op == "flagos_script_host::assign_full_slice":
+                expr = "AssignFullSlice(" + ", ".join(a) + ")"
+            elif op == "flagos_script_host::scalar_truth":
+                expr = f"Truth({a[0]})"
             elif op.startswith("flagos_"):
                 if slot_tables and op.startswith("flagos_source_native::foreign_"):
                     a[0] = "foreign_slots.at(" + a[0] + ")"
@@ -745,6 +810,7 @@ def emit(
             elif op.startswith("aten::"):
                 from .aten_calls import native_call
 
+                boxed = False
                 try:
                     expr = native_call(
                         node, a, {name(v) for v in ins if readonly_ints(v)}
@@ -752,9 +818,12 @@ def emit(
                 except (NotImplementedError, AssertionError, ValueError):
                     import torch
 
+                    boxed = True
                     schema = torch._C.parse_schema(node.schema())
+                    invoke = "InvokeStack" if len(outs) > 1 else "Invoke"
                     expr = (
-                        "Invoke("
+                        invoke
+                        + "("
                         + json.dumps(op)
                         + ", {"
                         + ", ".join("Box(" + v + ")" for v in a)
@@ -762,16 +831,23 @@ def emit(
                         + json.dumps(schema.overload_name)
                         + ")"
                     )
-                    if outs:
+                    if len(outs) == 1:
                         expr = convert(outs[0], expr)
+                if len(outs) > 1:
+                    result = name(outs[0]) + "_results"
+                    write(f"auto {result} = {expr};", depth)
+                    for index, out in enumerate(outs):
+                        value = (
+                            convert(out, f"{result}.at({index})")
+                            if boxed
+                            else f"std::get<{index}>({result})"
+                        )
+                        write_result(out, value, depth)
+                    continue
             else:
                 raise NotImplementedError(op)
             if len(outs) == 1:
-                if outs[0].type().kind() == "ListType" and not function_name.startswith(
-                    "Grid"
-                ):
-                    expr = kind(outs[0]) + "(" + expr + ")"
-                write(f"{kind(outs[0])} {name(outs[0])} = {expr};", depth)
+                write_result(outs[0], expr, depth)
             elif not outs:
                 write(expr + ";", depth)
             else:
@@ -840,6 +916,3 @@ PYBIND11_MODULE(source_host_ir, module) {
 }
 """
     )
-
-
-HEADER = (Path(__file__).resolve().parents[1] / "csrc/host_runtime.h").read_text()

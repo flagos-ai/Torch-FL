@@ -168,8 +168,7 @@ bool MpsSupportsPredicateDtype(at::ScalarType dtype);
 bool MpsGatherIndex(
     const at::Tensor& out,
     const at::Tensor& source,
-    const at::Tensor& addresses,
-    at::IntArrayRef source_storage_shape);
+    const at::Tensor& addresses);
 
 // Resolve aten's cumsum axis against the operand rank. False for a rank-zero
 // tensor or an axis outside the rank, where the reference reports the error.
@@ -260,22 +259,6 @@ bool MpsSupportsScalarDtype(at::ScalarType self_dtype, const at::Scalar& other);
 // compared with zero; the graph reduces the comparison and selects an output
 // with the caller's bool dtype.
 bool MpsSupportsAllDtype(at::ScalarType dtype);
-
-// argmax is reduced through float32 coordinates, which exactly represent the
-// realistic axis lengths. The result is int64, as in the reference.
-bool MpsSupportsArgmaxDtype(at::ScalarType dtype);
-
-// MPSGraph constants of a float or integer type, including inf for the floats.
-// `out` receives a strong reference that the autorelease pool releases.
-bool MpsPositiveInfinity(
-    MPSGraph* graph, at::ScalarType dtype, MPSGraphTensor** out);
-
-// The negative counterpart. An arg minimum replaces a NaN with it so the NaN
-// loses the reduction, the same way an arg maximum uses the positive one. An
-// integral width has no infinity; both answer zero there, which is only reached
-// by a dtype the caller has already declined.
-bool MpsNegativeInfinity(
-    MPSGraph* graph, at::ScalarType dtype, MPSGraphTensor** out);
 
 // triu selects values without arithmetic, so it is available at every mapped
 // element type except uint8. A missing uint8 MPSGraph mapping is declined.
@@ -1203,6 +1186,9 @@ MPSGraphTensor* MpsPowByScalar(
     const at::Scalar& exponent,
     at::ScalarType dtype);
 
+// Initialize a newly allocated one-element float tensor in shared storage.
+bool MpsInitializeFloatScalar(const at::Tensor& scalar, float value);
+
 // One string naming a graph *body*: the op, plus every host value the body bakes
 // in as a constant (an `alpha`, the axes a reduction covers). The operands' own
 // signature -- dtype, shape and element count of every operand and of `out` --
@@ -1271,10 +1257,8 @@ std::string MpsGraphKey(const char* op, const Parts&... parts) {
 //     the same stream is already ordered behind the graph.
 //   * Reads that leave the device -- the CPU round-trip a declined op or
 //     `.cpu()` takes -- go through the runtime's copy path, which drains.
-//   * A sentinel command buffer is committed after the graph
-//     (FlagosMPSStreamSentinel), so StreamQuery and StreamSynchronize see this
-//     work rather than only what the runtime itself committed. That is what the
-//     caching allocator's block-reuse check reads.
+//   * The runtime commits the final graph command buffer. StreamQuery,
+//     StreamSynchronize and the caching allocator track that buffer.
 //
 // False when an operand or `out` is not backed by a buffer the runtime owns
 // (MpsBufferOf), or when `build` returns nil to decline, or when the graph does
@@ -1381,12 +1365,6 @@ MPSGraphTensorData* MpsTensorData(
     size_t byteOffset,
     int64_t count,
     MPSDataType dtype);
-
-// Whether this build and host can describe an MTLBuffer at a nonzero byte
-// offset. False under an SDK older than Xcode 16 or a macOS runtime older than
-// 15; a caller that cannot stage its own asynchronous operands should then take
-// its host fallback.
-bool MpsOffsetTensorDataAvailable();
 
 // The 1-D placeholder matching a MpsTensorData over `count` elements. This is
 // the only shape a buffer-backed tensor is given; `MpsReshape` turns it into the
