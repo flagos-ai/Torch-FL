@@ -815,7 +815,7 @@ def test_conf_route_counts_are_stable():
         # why the screen was tightened.  See KUNLUNXIN_FLAGGEMS_MEASURED.
         # The native SDK serves six additional eager foreach overloads.
         # Exclude recursive eigvals and incorrect LDL factorization (#1140, #1141).
-        "kunlunxin": {"none": 1707, "kunlunxin": 86, "flaggems": 252},
+        "kunlunxin": {"none": 1703, "kunlunxin": 86, "flaggems": 256},
         # metax: _softmax/embedding moved off flaggems_cpp to flaggems (#501).
         # 8 ops moved flaggems -> boxing (594 -> 586 / 1433 -> 1441) because
         # route_boxing now consults codegen_ops.py's FlagGems holds. These were
