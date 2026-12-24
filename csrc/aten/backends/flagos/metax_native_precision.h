@@ -51,12 +51,17 @@ struct BlasState {
   ~BlasState() { if (handle) mcblasDestroy(handle); }
 };
 
-inline BlasState& State(const at::Tensor& input) {
+inline BlasState& StreamState(const at::Tensor& input) {
   const auto device = input.device().index();
   const auto stream = reinterpret_cast<uint64_t>(GetCurrentStreamForDevice(device));
   thread_local std::map<std::pair<int, uint64_t>, std::unique_ptr<BlasState>> states;
   auto& state = states[{device, stream}];
   if (!state) state = std::make_unique<BlasState>(stream);
+  return *state;
+}
+
+inline BlasState& State(const at::Tensor& input) {
+  auto* state = &StreamState(input);
   const auto reduction = at::globalContext().allowBF16ReductionCuBLAS();
   TORCH_CHECK(reduction != at::CuBLASReductionOption::DisallowReducedPrecisionDisallowSplitK,
               "native MetaX SDK BLAS cannot enforce the requested split-K prohibition");
