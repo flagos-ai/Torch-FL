@@ -723,6 +723,7 @@ T_BINARY_MUL = T_BINARY.replace(
 T_BINARY_ALPHA = (
     """\
 at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {{
+  at::native::alpha_check(at::result_type(self, other), alpha);
   if (at::result_type(self, other) == at::kLong && alpha.isIntegral(false) &&
       alpha.toLong() == 1) {{
     return LongAddOrSubtract(self, other, {subtract});
@@ -867,6 +868,7 @@ BITWISE_AND_LONG_MASK = """\
 T_BINARY_ALPHA_OUT = (
     """\
 at::Tensor& {kernel}(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha, at::Tensor& out) {{
+  at::native::alpha_check(at::result_type(self, other), alpha);
 """
     + _OUT_DEVICE_GUARD
     + _out_cast_check("at::result_type(self, other)")
@@ -4036,6 +4038,7 @@ FILE_HEADER = """\
 #include <ATen/ops/bitwise_and_ops.h>
 #include <ATen/ops/bitwise_not_ops.h>
 #include <ATen/ops/bitwise_or_ops.h>
+#include <ATen/native/BinaryOps.h>
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/RangeUtils.h>
 #include <ATen/native/ReduceOpsUtils.h>
