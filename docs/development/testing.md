@@ -35,6 +35,15 @@ Operator tests (`tests/integration/ops/`) use markers to select backend-specific
 | `flaggems_python` | Requires FlagGems Python wrapper backend | Tests checking Python-layer integration (dispatch overhead, GIL behavior) |
 | `flaggems_cpp` | Requires FlagGems C++ runtime (wheel built with `FLAGOS_BUILD_FLAGGEMS_CPP=ON`, which the build record then reports) | Tests asserting `-> kFlagOs` (C++) dispatch |
 
+### Storage and view lifetime
+
+Run `python -m pytest tests/integration/common/test_storage_alias.py` on the
+installed wheel. These checks compare aliases within one FlagOS allocation.
+They require no CUDA view or cross-runtime pointer equality. Backends without
+a zero-copy CUDA bridge have the same public view and mutation contract.
+Releasing a tensor can leave memory in an allocator cache. Check object
+lifetime and subsequent allocations independently of reserved bytes.
+
 ### Cross-backend Contract Markers
 
 Public PyTorch APIs whose behavior must be identical on every backend are tested once, by a single contract module, rather than copied per vendor. These markers are registered in `tests/integration/conftest.py` so they work for direct `tests/integration/` invocation:
