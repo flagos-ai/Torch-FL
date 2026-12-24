@@ -19,8 +19,8 @@ from torch_fl.accelerator.nvidia import _cuda_compat
 from torch_fl.flagos import _streams
 
 
-@pytest.mark.parametrize("raw_sentinel", [0, 1, 2])
-def test_stream_shim_maps_default_stream_sentinels_to_zero(monkeypatch, raw_sentinel):
+@pytest.mark.parametrize("raw_sentinel", [0, 1])
+def test_stream_shim_maps_legacy_default_sentinels_to_zero(monkeypatch, raw_sentinel):
     monkeypatch.setattr(
         torch_fl._C,
         "_get_nvidia_current_raw_stream",
@@ -33,17 +33,20 @@ def test_stream_shim_maps_default_stream_sentinels_to_zero(monkeypatch, raw_sent
     assert shim.stream_id == 0
 
 
-def test_stream_shim_preserves_non_default_handle(monkeypatch):
+@pytest.mark.parametrize("raw_handle", [2, 0x7F001234])
+def test_stream_shim_preserves_per_thread_and_non_default_handles(
+    monkeypatch, raw_handle
+):
     monkeypatch.setattr(
         torch_fl._C,
         "_get_nvidia_current_raw_stream",
-        lambda index: 0x7F001234,
+        lambda index: raw_handle,
         raising=False,
     )
     monkeypatch.setattr(_cuda_compat, "_real_stream", lambda index: None)
     shim = _cuda_compat._StreamShim(0)
-    assert shim.cuda_stream == 0x7F001234
-    assert shim.stream_id == 0x7F001234
+    assert shim.cuda_stream == raw_handle
+    assert shim.stream_id == raw_handle
 
 
 def test_guard_streams_create_allocates_separate_runtime_stream(monkeypatch):

@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <set>
+#include <vector>
 
 #include <flagos.h>
 
@@ -28,6 +29,7 @@ struct Block {
   Block* next;           // next block in segment (for merging)
 
   int event_count;       // number of outstanding events (stream safety)
+  std::vector<Stream_t> stream_uses;  // cross-stream uses tracked until free
   ExpandableSegment* segment = nullptr;  // non-null if backed by expandable VA segment
 #if defined(USE_MPS)
   Event_t mps_default_snapshot = nullptr;

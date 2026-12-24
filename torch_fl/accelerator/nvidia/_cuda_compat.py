@@ -513,13 +513,14 @@ class _StreamShim:
     def stream_id(self):
         if self._real is not None:
             return self._real.stream_id
-        # c10::cuda::CUDAStream encodes the default stream as StreamId=0,
+        # c10::cuda::CUDAStream encodes the legacy default stream as StreamId=0,
         # whereas libflagos returns cudaStreamLegacy (0x1) so nullptr remains
-        # reserved for lookup failures. Passing StreamId=1 (or 2) into
+        # reserved for lookup failures. Passing StreamId=1 into
         # torch._C._cuda_setStream (e.g. via torch.cuda.StreamContext during
         # torch.distributed.checkpoint.save) corrupts c10::cuda current stream
         # and triggers `RuntimeError: invalid StreamId1` on the next NCCL/CUDA op.
-        if self.cuda_stream in (0, 1, 2):
+        # Keep cudaStreamPerThread (0x2) distinct from the legacy default stream.
+        if self.cuda_stream in (0, 1):
             return 0
         return self.cuda_stream
 

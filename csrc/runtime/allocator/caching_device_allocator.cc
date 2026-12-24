@@ -130,8 +130,80 @@ void AscendGraphAllocations::release() {
 #endif
 
 
+namespace {
+
+class ScopedBackendDevice {
+ public:
+  ScopedBackendDevice(DeviceMemoryInterface* backend, int target_device)
+      : backend_(backend) {
+    if (backend_->get_device_index(&prev_device_) != Success) {
+      prev_device_ = -1;
+      return;
+    }
+    if (prev_device_ != target_device &&
+        backend_->set_device(target_device) == Success) {
+      switched_ = true;
+    }
+  }
+
+  ~ScopedBackendDevice() {
+    if (switched_ && prev_device_ >= 0) {
+      (void)backend_->set_device(prev_device_);
+    }
+  }
+
+  ScopedBackendDevice(const ScopedBackendDevice&) = delete;
+  ScopedBackendDevice& operator=(const ScopedBackendDevice&) = delete;
+
+ private:
+  DeviceMemoryInterface* backend_;
+  int prev_device_ = -1;
+  bool switched_ = false;
+};
+
+}  // namespace
+
 #if defined(FLAGOS_ACCEL_CUDA)
 namespace {
+
+class ScopedCudaDevice {
+ public:
+  explicit ScopedCudaDevice(int target_device) {
+    if (cudaGetDevice(&prev_device_) != cudaSuccess) {
+      (void)cudaGetLastError();
+      prev_device_ = -1;
+      return;
+    }
+    if (prev_device_ == target_device) {
+      ok_ = true;
+      return;
+    }
+    if (cudaSetDevice(target_device) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return;
+    }
+    switched_ = true;
+    ok_ = true;
+  }
+
+  ~ScopedCudaDevice() {
+    if (switched_ && prev_device_ >= 0) {
+      if (cudaSetDevice(prev_device_) != cudaSuccess) {
+        (void)cudaGetLastError();
+      }
+    }
+  }
+
+  ScopedCudaDevice(const ScopedCudaDevice&) = delete;
+  ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
+
+  bool ok() const { return ok_; }
+
+ private:
+  int prev_device_ = -1;
+  bool switched_ = false;
+  bool ok_ = false;
+};
 
 struct CudaDriverVmmApi {
   using DeviceGetFn = CUresult (*)(CUdevice*, int);
@@ -207,11 +279,8 @@ struct ExpandableSegment {
   CUmemAccessDesc access_desc{};
 
   static bool is_enabled() {
-    static const bool enabled = []() {
-      const char* v = std::getenv("FLAGOS_EXPANDABLE_SEGMENTS");
-      return !(v && (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' ||
-                     v[0] == 'N'));
-    }();
+    static const bool enabled =
+        flagos_env::EnvFlag("FLAGOS_EXPANDABLE_SEGMENTS", true);
     return enabled;
   }
 
@@ -219,8 +288,8 @@ struct ExpandableSegment {
     if (!is_enabled()) return nullptr;
     const auto& api = CudaDriverVmmApi::instance();
     if (!api.available) return nullptr;
-    if (cudaSetDevice(device) != cudaSuccess) {
-      (void)cudaGetLastError();
+    ScopedCudaDevice dev_guard(device);
+    if (!dev_guard.ok()) {
       return nullptr;
     }
     // Ensure primary CUDA context is initialized before driver VMM calls.
@@ -262,12 +331,23 @@ struct ExpandableSegment {
       (void)cudaGetLastError();
       total_mem = 80ULL << 30;
     }
-    size_t target = std::max<size_t>(total_mem, 80ULL << 30);
-    seg->max_size =
-        ((target + seg->chunk_size - 1) / seg->chunk_size) * seg->chunk_size;
-
-    if (api.address_reserve(&seg->base_ptr, seg->max_size, gran, 0, 0) !=
-        CUDA_SUCCESS) {
+    // Reserve virtual address space significantly larger than physical memory
+    // (zero physical GPU cost) so unmapped fragmented holes do not exhaust the
+    // VA range before physical VRAM is full.
+    const size_t base_target = std::max<size_t>(total_mem, 80ULL << 30);
+    bool reserved = false;
+    for (size_t mult : {4ULL, 2ULL, 1ULL}) {
+      const size_t target = base_target * mult;
+      const size_t aligned =
+          ((target + seg->chunk_size - 1) / seg->chunk_size) * seg->chunk_size;
+      if (api.address_reserve(&seg->base_ptr, aligned, gran, 0, 0) ==
+          CUDA_SUCCESS) {
+        seg->max_size = aligned;
+        reserved = true;
+        break;
+      }
+    }
+    if (!reserved) {
       return nullptr;
     }
     seg->handles.assign(seg->max_size / seg->chunk_size, 0);
@@ -334,13 +414,32 @@ struct ExpandableSegment {
     for (size_t c = first_chunk; c < last_chunk; ++c) {
       if (handles[c] == 0) continue;
       if (!synced_stream) {
-        (void)cudaSetDevice(device);
-        (void)cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream));
+        ScopedCudaDevice dev_guard(device);
+        if (!dev_guard.ok()) {
+          return released;
+        }
+        if (cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(stream)) !=
+            cudaSuccess) {
+          (void)cudaGetLastError();
+          return released;
+        }
         synced_stream = true;
       }
       const CUdeviceptr va = base_ptr + c * chunk_size;
-      (void)api.mem_unmap(va, chunk_size);
-      (void)api.mem_release(handles[c]);
+      if (api.mem_unmap(va, chunk_size) != CUDA_SUCCESS) {
+        break;
+      }
+      const CUmemGenericAllocationHandle handle = handles[c];
+      if (api.mem_release(handle) != CUDA_SUCCESS) {
+        // Attempt to restore the mapping so accounting stays consistent.
+        if (api.mem_map(va, chunk_size, 0, handle, 0) == CUDA_SUCCESS &&
+            api.mem_set_access(va, chunk_size, &access_desc, 1) == CUDA_SUCCESS) {
+          break;
+        }
+        handles[c] = 0;
+        unmapped_bytes += chunk_size;
+        break;
+      }
       handles[c] = 0;
       stats.bytes_reserved -= chunk_size;
       stats.num_device_free++;
@@ -353,7 +452,7 @@ struct ExpandableSegment {
   void destroy() {
     if (base_ptr == 0) return;
     const auto& api = CudaDriverVmmApi::instance();
-    (void)cudaSetDevice(device);
+    ScopedCudaDevice dev_guard(device);
     for (size_t c = 0; c < handles.size(); ++c) {
       if (handles[c] != 0) {
         (void)api.mem_unmap(base_ptr + c * chunk_size, chunk_size);
@@ -667,6 +766,26 @@ void CachingDeviceAllocator::free_block(Block* block) {
   }
 #endif
 
+  // Record completion events for streams registered via record_stream() now
+  // that the producer/consumer ops have been enqueued and the tensor is freed.
+  if (!block->stream_uses.empty()) {
+    auto uses = std::move(block->stream_uses);
+    block->stream_uses.clear();
+    ScopedBackendDevice dev_guard(backend_.get(), block->device);
+    for (Stream_t use_stream : uses) {
+      Event_t event = nullptr;
+      Error_t err = backend_->event_create(&event);
+      TORCH_CHECK(err == Success, "Failed to create event for record_stream");
+      err = backend_->event_record(event, use_stream);
+      if (err != Success) {
+        backend_->event_destroy(event);
+        TORCH_CHECK(false, "Failed to record event for record_stream");
+      }
+      block->event_count++;
+      state.stream_events[use_stream].push_back({event, block});
+    }
+  }
+
   // If there are outstanding events on other streams, defer the free.
   if (block->event_count > 0) {
     // Block will be returned to pool when events complete.
@@ -724,49 +843,77 @@ bool CachingDeviceAllocator::alloc_from_device(
       it = state.expandable_segments.emplace(stream, std::move(seg)).first;
     }
     if (ExpandableSegment* seg = it->second.get()) {
-      // Fast-path: extend a free tail block in-place so adjacent blocks stay contiguous.
-      if (seg->tail_block && !seg->tail_block->allocated &&
-          seg->tail_block->event_count == 0) {
-        Block* tail = seg->tail_block;
-        const size_t tail_offset = reinterpret_cast<uintptr_t>(tail->ptr) -
-            static_cast<uintptr_t>(seg->base_ptr);
-        const size_t need_end = tail_offset + size;
-        const size_t new_frontier = std::max(
-            seg->mapped_frontier,
-            ((need_end + seg->chunk_size - 1) / seg->chunk_size) *
-                seg->chunk_size);
-        if (new_frontier <= seg->max_size &&
-            seg->ensure_mapped_range(
-                tail_offset, new_frontier - tail_offset, state.stats)) {
-          pool.blocks.erase(tail);
-          tail->size = new_frontier - tail_offset;
-          seg->mapped_frontier = new_frontier;
-          *out = tail;
+      auto va_exhausted = [&]() -> bool {
+        if (seg->tail_block && !seg->tail_block->allocated &&
+            seg->tail_block->event_count == 0) {
+          const size_t tail_offset =
+              reinterpret_cast<uintptr_t>(seg->tail_block->ptr) -
+              static_cast<uintptr_t>(seg->base_ptr);
+          const size_t need_end = tail_offset + size;
+          const size_t new_frontier = std::max(
+              seg->mapped_frontier,
+              ((need_end + seg->chunk_size - 1) / seg->chunk_size) *
+                  seg->chunk_size);
+          return new_frontier > seg->max_size;
+        }
+        const size_t alloc_chunks =
+            ((size + seg->chunk_size - 1) / seg->chunk_size) * seg->chunk_size;
+        return seg->mapped_frontier + alloc_chunks > seg->max_size;
+      };
+      if (va_exhausted()) {
+        state.retired_expandable_segments.push_back(std::move(it->second));
+        it->second = ExpandableSegment::create(device, stream);
+        seg = it->second.get();
+      }
+      if (!seg) {
+        // Fall through to standard device_malloc if a fresh VA segment cannot
+        // be reserved.
+      } else {
+        // Fast-path: extend a free tail block in-place so adjacent blocks stay
+        // contiguous.
+        if (seg->tail_block && !seg->tail_block->allocated &&
+            seg->tail_block->event_count == 0) {
+          Block* tail = seg->tail_block;
+          const size_t tail_offset = reinterpret_cast<uintptr_t>(tail->ptr) -
+              static_cast<uintptr_t>(seg->base_ptr);
+          const size_t need_end = tail_offset + size;
+          const size_t new_frontier = std::max(
+              seg->mapped_frontier,
+              ((need_end + seg->chunk_size - 1) / seg->chunk_size) *
+                  seg->chunk_size);
+          if (new_frontier <= seg->max_size &&
+              seg->ensure_mapped_range(
+                  tail_offset, new_frontier - tail_offset, state.stats)) {
+            pool.blocks.erase(tail);
+            tail->size = new_frontier - tail_offset;
+            seg->mapped_frontier = new_frontier;
+            *out = tail;
+            return true;
+          }
+          *out = nullptr;
+          return false;
+        }
+        // Otherwise append a fresh chunk-aligned block at the segment frontier.
+        const size_t start_offset = seg->mapped_frontier;
+        const size_t alloc_chunks =
+            ((size + seg->chunk_size - 1) / seg->chunk_size) * seg->chunk_size;
+        if (start_offset + alloc_chunks <= seg->max_size &&
+            seg->ensure_mapped_range(start_offset, alloc_chunks, state.stats)) {
+          void* ptr = reinterpret_cast<void*>(seg->base_ptr + start_offset);
+          Block* block = new Block(device, stream, alloc_chunks, &pool, ptr);
+          block->segment = seg;
+          block->prev = seg->tail_block;
+          if (seg->tail_block) {
+            seg->tail_block->next = block;
+          }
+          seg->tail_block = block;
+          seg->mapped_frontier = start_offset + alloc_chunks;
+          *out = block;
           return true;
         }
         *out = nullptr;
         return false;
       }
-      // Otherwise append a fresh chunk-aligned block at the segment frontier.
-      const size_t start_offset = seg->mapped_frontier;
-      const size_t alloc_chunks =
-          ((size + seg->chunk_size - 1) / seg->chunk_size) * seg->chunk_size;
-      if (start_offset + alloc_chunks <= seg->max_size &&
-          seg->ensure_mapped_range(start_offset, alloc_chunks, state.stats)) {
-        void* ptr = reinterpret_cast<void*>(seg->base_ptr + start_offset);
-        Block* block = new Block(device, stream, alloc_chunks, &pool, ptr);
-        block->segment = seg;
-        block->prev = seg->tail_block;
-        if (seg->tail_block) {
-          seg->tail_block->next = block;
-        }
-        seg->tail_block = block;
-        seg->mapped_frontier = start_offset + alloc_chunks;
-        *out = block;
-        return true;
-      }
-      *out = nullptr;
-      return false;
     }
   }
 #endif
@@ -968,8 +1115,13 @@ void CachingDeviceAllocator::process_events(DeviceState& state) {
     }
   };
   drain_deque(state.outstanding_events);
-  for (auto& kv : state.stream_events) {
-    drain_deque(kv.second);
+  for (auto it = state.stream_events.begin(); it != state.stream_events.end();) {
+    drain_deque(it->second);
+    if (it->second.empty()) {
+      it = state.stream_events.erase(it);
+    } else {
+      ++it;
+    }
   }
 }
 
@@ -991,8 +1143,13 @@ bool CachingDeviceAllocator::drain_pending_events(DeviceState& state) {
     }
   };
   sync_deque(state.outstanding_events);
-  for (auto& kv : state.stream_events) {
-    sync_deque(kv.second);
+  for (auto it = state.stream_events.begin(); it != state.stream_events.end();) {
+    sync_deque(it->second);
+    if (it->second.empty()) {
+      it = state.stream_events.erase(it);
+    } else {
+      ++it;
+    }
   }
   return drained;
 }
@@ -1087,6 +1244,11 @@ void CachingDeviceAllocator::release_graph_pool(int device, uint64_t capture_id)
   }
   for (const auto& pending : state.outstanding_events) {
     move_block(pending.second);
+  }
+  for (const auto& kv : state.stream_events) {
+    for (const auto& pending : kv.second) {
+      move_block(pending.second);
+    }
   }
   for (auto* block : pool.small_blocks.blocks) {
     move_block(block);
@@ -1233,15 +1395,31 @@ void CachingDeviceAllocator::record_stream(
                 "record_stream on a capturing stream cannot extend a tensor's lifetime");
   }
 #endif
-  // Record an event on the given stream. When the event completes,
-  // we know the stream is done using this block.
+  if (block->allocated) {
+    // Track stream usage until free_block() so work queued on `stream` after
+    // record_stream() completes before this block can be reused.
+    if (std::find(block->stream_uses.begin(), block->stream_uses.end(), stream) ==
+        block->stream_uses.end()) {
+      block->stream_uses.push_back(stream);
+    }
+    return;
+  }
+
+  // Fallback for blocks already outside active_blocks: record immediately.
+  ScopedBackendDevice dev_guard(backend_.get(), block->device);
   Event_t event = nullptr;
   Error_t err = backend_->event_create(&event);
   TORCH_CHECK(err == Success, "Failed to create event for record_stream");
 
   err = backend_->event_record(event, stream);
-  TORCH_CHECK(err == Success, "Failed to record event for record_stream");
+  if (err != Success) {
+    backend_->event_destroy(event);
+    TORCH_CHECK(false, "Failed to record event for record_stream");
+  }
 
+  if (block->event_count == 0 && block->pool != nullptr) {
+    block->pool->blocks.erase(block);
+  }
   block->event_count++;
   state.stream_events[stream].push_back({event, block});
 }

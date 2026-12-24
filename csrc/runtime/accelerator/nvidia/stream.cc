@@ -18,6 +18,7 @@
 
 #include <dlfcn.h>
 
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 
@@ -135,28 +136,54 @@ static_assert(
     sizeof(C10CudaStreamAbi) == 16,
     "Unexpected c10::cuda::CUDAStream ABI size");
 
-inline void MirrorToC10CudaStream(int device, cudaStream_t stream) noexcept {
+struct C10CudaStreamFns {
   using GetDefaultFn = C10CudaStreamAbi (*)(int8_t);
   using FromExternalFn = C10CudaStreamAbi (*)(cudaStream_t, int8_t);
   using SetCurrentFn = void (*)(C10CudaStreamAbi);
-  static GetDefaultFn fn_default = nullptr;
-  static FromExternalFn fn_external = nullptr;
-  static SetCurrentFn fn_set = nullptr;
-  if (!fn_set) {
-    fn_default = reinterpret_cast<GetDefaultFn>(
-        dlsym(RTLD_DEFAULT, "_ZN3c104cuda20getDefaultCUDAStreamEa"));
-    fn_external = reinterpret_cast<FromExternalFn>(
-        dlsym(RTLD_DEFAULT, "_ZN3c104cuda21getStreamFromExternalEP11CUstream_sta"));
-    fn_set = reinterpret_cast<SetCurrentFn>(
-        dlsym(RTLD_DEFAULT, "_ZN3c104cuda20setCurrentCUDAStreamENS0_10CUDAStreamE"));
+  GetDefaultFn get_default = nullptr;
+  FromExternalFn from_external = nullptr;
+  SetCurrentFn set_current = nullptr;
+};
+
+const C10CudaStreamFns* ResolveC10CudaStreamFns() {
+  static std::atomic<const C10CudaStreamFns*> cached{nullptr};
+  if (const auto* fns = cached.load(std::memory_order_acquire)) {
+    return fns;
   }
-  if (!fn_set || !fn_default || !fn_external) return;
+  static std::mutex resolve_mutex;
+  static C10CudaStreamFns resolved;
+  std::lock_guard<std::mutex> lock(resolve_mutex);
+  if (const auto* fns = cached.load(std::memory_order_relaxed)) {
+    return fns;
+  }
+  auto fn_default = reinterpret_cast<C10CudaStreamFns::GetDefaultFn>(
+      dlsym(RTLD_DEFAULT, "_ZN3c104cuda20getDefaultCUDAStreamEa"));
+  auto fn_external = reinterpret_cast<C10CudaStreamFns::FromExternalFn>(
+      dlsym(RTLD_DEFAULT, "_ZN3c104cuda21getStreamFromExternalEP11CUstream_sta"));
+  auto fn_set = reinterpret_cast<C10CudaStreamFns::SetCurrentFn>(
+      dlsym(RTLD_DEFAULT, "_ZN3c104cuda20setCurrentCUDAStreamENS0_10CUDAStreamE"));
+  if (!fn_default || !fn_external || !fn_set) {
+    // Keep cached null so later calls retry if libc10_cuda loads later.
+    return nullptr;
+  }
+  resolved.get_default = fn_default;
+  resolved.from_external = fn_external;
+  resolved.set_current = fn_set;
+  cached.store(&resolved, std::memory_order_release);
+  return &resolved;
+}
+
+inline void MirrorToC10CudaStream(int device, cudaStream_t stream) {
+  const auto* fns = ResolveC10CudaStreamFns();
+  if (!fns) return;
   const int8_t dev_i8 = static_cast<int8_t>(device);
-  if (stream == nullptr || stream == cudaStreamLegacy ||
-      stream == cudaStreamPerThread) {
-    fn_set(fn_default(dev_i8));
+  // Map nullptr and cudaStreamLegacy (0x1) to c10::cuda's default stream
+  // (StreamId 0). Do not silently map cudaStreamPerThread (0x2) onto the
+  // legacy default stream when they differ; pass it as an external stream.
+  if (stream == nullptr || stream == cudaStreamLegacy) {
+    fns->set_current(fns->get_default(dev_i8));
   } else {
-    fn_set(fn_external(stream, dev_i8));
+    fns->set_current(fns->from_external(stream, dev_i8));
   }
 }
 #endif

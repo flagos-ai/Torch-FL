@@ -103,6 +103,7 @@ class FLAGOS_EXPORT CachingDeviceAllocator final : public at::Allocator {
     std::unordered_map<Stream_t, std::deque<std::pair<Event_t, Block*>>> stream_events;
 #if defined(FLAGOS_ACCEL_CUDA)
     std::unordered_map<Stream_t, std::unique_ptr<ExpandableSegment>> expandable_segments;
+    std::vector<std::unique_ptr<ExpandableSegment>> retired_expandable_segments;
 #endif
     AllocatorStats stats;
     std::unordered_map<uint64_t, std::unique_ptr<GraphPool>> graph_pools;

@@ -317,9 +317,10 @@ def cuda_event_stream(stream):
     ):
         # CUDA events need a CUDA stream object. libflagos uses
         # cudaStreamLegacy (0x1) for the default stream, which ExternalStream
-        # rejects as invalid StreamId1; map default-stream sentinels (0, 1, 2)
-        # to PyTorch CUDA's default stream (stream_id=0).
-        if stream.stream_id in (0, 1, 2):
+        # rejects as invalid StreamId1; map legacy default-stream sentinels
+        # (0, 1) to PyTorch CUDA's default stream (stream_id=0) while keeping
+        # cudaStreamPerThread (0x2) as an explicit external stream.
+        if stream.stream_id in (0, 1):
             from torch.cuda.streams import Stream as CudaStream
 
             return CudaStream(

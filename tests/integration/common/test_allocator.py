@@ -110,3 +110,37 @@ def test_memory_reserved_matches_stats_after_a_live_allocation():
     assert torch_fl.flagos.memory_reserved() == stats["reserved_bytes"]
     assert stats["reserved_bytes"] >= stats["allocated_bytes"]
     del buffer
+
+
+@pytest.mark.anyplatform
+def test_record_stream_preserves_storage_lifetime_across_streams():
+    """record_stream must protect storage for consumer work queued after the call."""
+    producer = torch.Stream(device=DEVICE)
+    consumer = torch.Stream(device=DEVICE)
+    source = torch.ones((128, 128), dtype=torch.float32, device=DEVICE)
+    torch.accelerator.synchronize(DEVICE)
+
+    with producer:
+        buf = source * 2.0
+        # Register consumer before consumer kernels are enqueued; the allocator
+        # must track stream usage until free rather than recording an early event.
+        buf.record_stream(consumer)
+        ready = producer.record_event()
+
+    with consumer:
+        consumer.wait_event(ready)
+        busy = torch.ones((64, 64), dtype=torch.float32, device=DEVICE)
+        for _ in range(4):
+            busy = torch.mm(busy, busy) * (1.0 / 64.0)
+        result = buf.sum()
+
+    del buf
+
+    with producer:
+        overwrite = torch.full((128, 128), 9.0, dtype=torch.float32, device=DEVICE)
+
+    producer.synchronize()
+    consumer.synchronize()
+    assert float(result.cpu()) == pytest.approx(128 * 128 * 2.0, rel=1e-4)
+    assert float(overwrite[0, 0].cpu()) == pytest.approx(9.0)
+    del busy, overwrite, result
