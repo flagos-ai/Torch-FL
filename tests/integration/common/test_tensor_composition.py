@@ -8,6 +8,35 @@ import torch_fl  # noqa: F401
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("rhs_shape", [(8,), (4, 8)])
+def test_add_out_and_inplace_share_destination(rhs_shape):
+    left = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    right = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    if rhs_shape == (8,):
+        right = right[0]
+    x, y = left.to("flagos:0"), right.to("flagos:0")
+    expected = left + right
+    result = torch.add(x, y)
+    assert result.device == x.device
+    torch.testing.assert_close(result.cpu(), expected)
+
+    out = torch.empty_like(x)
+    ptr = out.data_ptr()
+    returned = torch.ops.aten.add.out(x, y, alpha=1, out=out)
+    assert returned is out and out.data_ptr() == ptr
+    torch.testing.assert_close(out.cpu(), expected)
+
+    ptr = x.data_ptr()
+    assert x.add_(y) is x
+    assert x.data_ptr() == ptr
+    torch.testing.assert_close(x.cpu(), expected)
+    x += y
+    assert x.data_ptr() == ptr
+    torch.testing.assert_close(x.cpu(), expected + right)
+    torch.testing.assert_close(y.cpu(), right)
+
+
+@pytest.mark.anyplatform
 def test_fp32_matrix_products_with_shared_operands():
     gen = torch.Generator().manual_seed(0)
     a = torch.randn(64, 128, generator=gen)
