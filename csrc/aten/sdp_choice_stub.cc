@@ -54,6 +54,14 @@
 #include "backends/flagos/python_op_caller.h"
 #endif
 
+#if defined(FLAGOS_KUNLUNXIN_XFA)
+namespace at::native::flagos {
+at::Tensor TryKunlunxinSdpa(const at::Tensor& query, const at::Tensor& key,
+    const at::Tensor& value, bool is_causal, std::optional<double> scale,
+    bool enable_gqa);
+}
+#endif
+
 #if defined(USE_ILUVATAR) && defined(FLAGOS_ILUVATAR_KERNEL)
 #include "backends/iluvatar/fused_attention.h"
 #endif
@@ -73,10 +81,11 @@
 // from query.device().type(), which sends PrivateUse1 to the CPU flash leaf no
 // matter what the leaf route says. On Iluvatar the arm below also requires the
 // conf to name `iluvatar`, so a conf that has not asked for it keeps the
-// pre-existing decomposition.
+// pre-existing decomposition. Kunlunxin also joins this shared wrapper when
+// the XFA SDK is available to serve its composite route.
 #if !defined(USE_ASCEND) && !defined(USE_TSINGMICRO) && !defined(USE_GCU) && \
-    !defined(USE_MUSA) && !defined(USE_BPU) && !defined(USE_KUNLUNXIN) && \
-    !defined(USE_MPS)
+    !defined(USE_MUSA) && !defined(USE_BPU) && !defined(USE_MPS) && \
+    (!defined(USE_KUNLUNXIN) || defined(FLAGOS_KUNLUNXIN_XFA))
 
 namespace at::flagos {
 namespace {
@@ -90,7 +99,7 @@ void LogAttentionDispatch(const char* route) {
   }
 }
 
-#ifdef FLAGOS_FLAGGEMS_PYTHON
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && !defined(USE_KUNLUNXIN)
 // The route below exists only when the FlagGems Python path is compiled in, so
 // the guard goes around the helpers as well: on a build without it there is no
 // route for them to describe, and an unguarded definition would be an unused
@@ -538,7 +547,18 @@ at::Tensor WrapperScaledDotProductAttention(
         query, key, value, resolved_scale, is_causal);
   }
 #endif
-#ifdef FLAGOS_FLAGGEMS_PYTHON
+#if defined(FLAGOS_KUNLUNXIN_XFA)
+  if (backend == Backend::kKunlunxin && !attn_mask && dropout_p == 0.0 &&
+      at::globalContext().userEnabledFlashSDP()) {
+    auto result = at::native::flagos::TryKunlunxinSdpa(
+        query, key, value, is_causal, scale, enable_gqa);
+    if (result.defined()) {
+      LogAttentionDispatch(at::native::flagos::BackendLogName(backend));
+      return result;
+    }
+  }
+#endif
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && !defined(USE_KUNLUNXIN)
   // An explicit FlagGems route uses the fused kernel for eligible inputs.
   if (backend == Backend::kFlagGems &&
       FlagGemsEligible(query, key, value, attn_mask, dropout_p, is_causal,
@@ -665,4 +685,4 @@ TORCH_LIBRARY_IMPL(aten, AutogradPrivateUse1, m) {
       TORCH_FN(at::flagos::WrapperScaledDotProductAttention));
 }
 
-#endif // CUDA-boxing builds
+#endif // Shared SDPA override

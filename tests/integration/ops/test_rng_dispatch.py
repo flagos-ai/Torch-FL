@@ -372,7 +372,11 @@ class TestRngSeedSource:
     @pytest.mark.main_ops
     def test_flagos_generator_device_contract(self):
         gen = torch.Generator(device="flagos").manual_seed(99)
-        if _supports_flagos_generator():
+        build = torch_fl._platform.build_info()
+        hygon_native_rng = (
+            build.vendor == "hygon" and build.native_hosts and "vendor" in build.kernels
+        )
+        if _supports_flagos_generator() or hygon_native_rng:
             first = _empty().normal_(generator=gen).cpu()
             gen.manual_seed(99)
             second = _empty().normal_(generator=gen).cpu()
@@ -600,6 +604,82 @@ class TestRngSeedSource:
         reservation_state = torch.flagos.get_rng_state()
         assert bridge_seed == first_seed
         assert torch.equal(mixed_state, reservation_state)
+
+
+@pytest.mark.dcu
+@pytest.mark.main_ops
+class TestFlagGemsUniformGenerator:
+    # Only the DTK PyTorch build provides ATen CUDA generators.
+    generator_devices = (
+        ("flagos:0", "cuda:0") if torch.backends.cuda.is_built() else ("flagos:0",)
+    )
+
+    @pytest.mark.parametrize("device", generator_devices)
+    def test_explicit_generator(self, device):
+        gen = torch.Generator(device=device)
+
+        def draw(local_seed, global_seed):
+            torch.manual_seed(global_seed)
+            gen.manual_seed(local_seed)
+            initial = gen.get_state()
+            default = torch.cuda.default_generators[0]
+            default_state = default.get_state()
+
+            first = _empty(1027).uniform_(-0.75, 0.75, generator=gen).cpu()
+            resume_state = gen.get_state()
+            second = _empty(1027).uniform_(-0.75, 0.75, generator=gen).cpu()
+
+            assert not torch.equal(initial, resume_state)
+            assert not torch.equal(resume_state, gen.get_state())
+            assert not torch.equal(first, second)
+            assert torch.equal(default_state, default.get_state())
+            assert ((first >= -0.75) & (first < 0.75)).all()
+            if device == "cuda:0":
+                # 1027 values consume 257 Philox counters, aligned to 260.
+                assert gen.get_offset() == 520
+            gen.set_state(resume_state)
+            assert torch.equal(
+                second, _empty(1027).uniform_(-0.75, 0.75, generator=gen).cpu()
+            )
+            return first
+
+        expected = draw(SEED, SEED)
+        assert torch.equal(expected, draw(SEED, OTHER_SEED))
+        assert not torch.equal(expected, draw(OTHER_SEED, SEED))
+
+    @pytest.mark.parametrize("device", generator_devices)
+    def test_empty_tensor_does_not_consume_generator(self, device):
+        gen = torch.Generator(device=device).manual_seed(SEED)
+        before = gen.get_state()
+        tensor = _empty(0)
+        assert tensor.uniform_(generator=gen) is tensor
+        assert torch.equal(before, gen.get_state())
+
+    def test_noncontiguous_view_preserves_other_elements(self):
+        gen = torch.Generator(device=DEVICE).manual_seed(SEED)
+        base = torch.zeros(66).to(DEVICE)
+        view = base[::2]
+        assert view.uniform_(generator=gen) is view
+        actual = base.cpu()
+        assert torch.count_nonzero(actual[1::2]) == 0
+        gen.manual_seed(SEED)
+        expected = _empty(33).uniform_(generator=gen).cpu()
+        torch.testing.assert_close(actual[::2], expected, rtol=0, atol=0)
+
+    @pytest.mark.min_devices(2)
+    def test_wrong_device_does_not_consume_generator(self):
+        gen = torch.Generator(device="flagos:1").manual_seed(SEED)
+        before = gen.get_state()
+        with pytest.raises(RuntimeError, match="Expected a generator for flagos:0"):
+            _empty().uniform_(generator=gen)
+        assert torch.equal(before, gen.get_state())
+
+    def test_cpu_generator_is_rejected(self):
+        gen = torch.Generator(device="cpu").manual_seed(SEED)
+        before = gen.get_state()
+        with pytest.raises(RuntimeError, match="Expected a CUDA or flagos generator"):
+            _empty().uniform_(generator=gen)
+        assert torch.equal(before, gen.get_state())
 
 
 class TestRngMultiDevice:
