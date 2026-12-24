@@ -83,6 +83,7 @@ def _close(got: np.ndarray, want: torch.Tensor) -> None:
 # ---------------------------------------------------------------------------
 
 _F32_UNARY = {
+    # legacy slot families
     "aten.relu": (torch.relu, lambda x: x),
     "aten.neg": (torch.neg, lambda x: x),
     "aten.exp": (torch.exp, lambda x: x.clamp(-3, 3)),
@@ -90,6 +91,21 @@ _F32_UNARY = {
     "aten.cos": (torch.cos, lambda x: x),
     "aten.sqrt": (torch.sqrt, lambda x: x.abs() + 0.01),
     "aten.reciprocal": (torch.reciprocal, lambda x: x.abs() + 0.1),
+    # elementwise program families
+    "aten.log": (torch.log, lambda x: x.abs() + 0.05),
+    "aten.sigmoid": (torch.sigmoid, lambda x: x),
+    "aten.rsqrt": (torch.rsqrt, lambda x: x.abs() + 0.05),
+    "aten.abs": (torch.abs, lambda x: x),
+    "aten.tanh": (torch.tanh, lambda x: x),
+    "aten.silu": (torch.nn.functional.silu, lambda x: x),
+    "aten.erf": (torch.erf, lambda x: x),
+    "aten.sinh": (torch.sinh, lambda x: x.clamp(-3, 3)),
+    "aten.cosh": (torch.cosh, lambda x: x.clamp(-3, 3)),
+    "aten.sign": (torch.sign, lambda x: x),
+    "aten.ceil": (torch.ceil, lambda x: x),
+    "aten.floor": (torch.floor, lambda x: x),
+    "aten.round": (torch.round, lambda x: x),
+    "aten.tan": (torch.tan, lambda x: x.clamp(-1.2, 1.2)),
 }
 
 _F32_BINARY = {
@@ -99,6 +115,8 @@ _F32_BINARY = {
     "aten.maximum": torch.maximum,
     "aten.minimum": torch.minimum,
     "aten.div.Tensor": torch.div,
+    "aten.pow.Tensor_Tensor": torch.pow,
+    "aten.remainder.Tensor": torch.remainder,
 }
 
 
@@ -119,9 +137,97 @@ def test_f32_binary_matches_cpu(dispatcher, target, shape):
     b = torch.randn(shape, dtype=torch.float32)
     if target == "aten.div.Tensor":
         b = b + torch.sign(b) * 1.5
+    elif target == "aten.pow.Tensor_Tensor":
+        a = a.abs() + 0.1
+        b = b * 1.5
+    elif target == "aten.remainder.Tensor":
+        b = b + torch.sign(b) * 1.5
     out = dispatcher.dispatch(target, [a.numpy(), b.numpy()])
     _close(out, _F32_BINARY[target](a, b))
     assert dispatcher.stats["hit"] == 1
+
+
+@pytest.mark.parametrize("slope", [0.01, 0.2, 0.5, 0.0])
+def test_f32_leaky_relu_runtime_slope(dispatcher, slope):
+    x = torch.randn(257, dtype=torch.float32)
+    out = dispatcher.dispatch("aten.leaky_relu", [x.numpy(), slope])
+    _close(out, torch.nn.functional.leaky_relu(x, slope))
+    assert dispatcher.stats["hit"] == 1
+
+
+@pytest.mark.parametrize(
+    "target, fn, param",
+    [
+        ("aten.elu", torch.nn.functional.elu, 1.0),
+        ("aten.gelu", torch.nn.functional.gelu, "none"),
+        ("aten.softplus", torch.nn.functional.softplus, (1.0, 20.0)),
+    ],
+)
+def test_f32_parameterised_ops_on_device(dispatcher, target, fn, param):
+    x = torch.randn(100, dtype=torch.float32) * 3
+    out = dispatcher.dispatch(target, [x.numpy(), param])
+    _close(out, fn(x))
+    assert dispatcher.stats["hit"] == 1
+
+
+def test_f32_non_default_parameters_fall_back_to_reference(dispatcher):
+    import torch.nn.functional as F
+
+    x = torch.randn(100, dtype=torch.float32) * 2
+    # elu alpha != 1
+    out = dispatcher.dispatch("aten.elu", [x.numpy(), 2.0])
+    _close(out, F.elu(x, 2.0))
+    # softplus beta != 1
+    out = dispatcher.dispatch("aten.softplus", [x.numpy(), (2.0, 20.0)])
+    _close(out, F.softplus(x, beta=2.0))
+    # gelu tanh approximation
+    out = dispatcher.dispatch("aten.gelu", [x.numpy(), "tanh"])
+    _close(out, F.gelu(x, approximate="tanh"))
+    assert dispatcher.stats["miss_param"] == 3
+    assert dispatcher.stats["hit"] == 0
+
+
+def test_f32_remainder_is_floor_mod_and_fmod_falls_back(dispatcher):
+    a = torch.tensor([-7.0, 7.0, -1.5, 1.5, -0.3], dtype=torch.float32)
+    b = torch.tensor([3.0, -3.0, 2.0, -2.0, 1.7], dtype=torch.float32)
+    out = dispatcher.dispatch("aten.remainder.Tensor", [a.numpy(), b.numpy()])
+    _close(out, torch.remainder(a, b))
+    assert dispatcher.stats["hit"] == 1
+    out = dispatcher.dispatch("aten.fmod.Tensor", [a.numpy(), b.numpy()])
+    _close(out, torch.fmod(a, b))
+    assert dispatcher.stats["miss_op"] == 1
+    # The two differ on mixed-sign inputs; the results above pin both.
+    assert not np.allclose(torch.remainder(a, b), torch.fmod(a, b))
+
+
+def test_f32_pow_tensor_and_scalar_operands(dispatcher):
+    a = torch.rand(100, dtype=torch.float32) + 0.1
+    b = torch.randn(100, dtype=torch.float32) * 1.5
+    out = dispatcher.dispatch("aten.pow.Tensor_Tensor", [a.numpy(), b.numpy()])
+    _close(out, torch.pow(a, b))
+    out = dispatcher.dispatch("aten.pow.Tensor_Scalar", [a.numpy(), 2.5])
+    _close(out, torch.pow(a, 2.5))
+    assert dispatcher.stats["hit"] == 2
+
+
+def test_f32_rounding_and_sign_follow_torch(dispatcher):
+    # Half-to-even for round and the sign of zero for sign. Non-finite inputs
+    # are deliberately not exercised here: the s600 VPU kernels do not follow
+    # IEEE on NaN/Inf (see docs/vendors/bpu/s600ops.md).
+    x = torch.tensor(
+        [-2.5, -1.5, -0.5, 0.5, 1.5, 2.5, -0.0, 0.0],
+        dtype=torch.float32,
+    )
+    out = dispatcher.dispatch("aten.round", [x.numpy()])
+    torch.testing.assert_close(torch.from_numpy(out), torch.round(x), rtol=0, atol=0)
+    out = dispatcher.dispatch("aten.sign", [x.numpy()])
+    torch.testing.assert_close(torch.from_numpy(out), torch.sign(x), rtol=0, atol=0)
+    out = dispatcher.dispatch("aten.ceil", [x.numpy()])
+    torch.testing.assert_close(torch.from_numpy(out), torch.ceil(x), rtol=0, atol=0)
+    out = dispatcher.dispatch("aten.floor", [x.numpy()])
+    torch.testing.assert_close(
+        torch.from_numpy(out), torch.floor(x), rtol=0, atol=0
+    )
 
 
 @pytest.mark.parametrize(
@@ -161,6 +267,42 @@ def test_f16_binary_on_device_matches_cpu(dispatcher, target, shape):
     # The f16 binary family is bit-exact against the CPU f16 result.
     assert np.array_equal(out, _F32_BINARY[target](a, b).numpy())
     assert dispatcher.stats["hit"] == 1
+
+
+@pytest.mark.parametrize(
+    "target, fn, make",
+    [
+        ("aten.log", torch.log, lambda x: x.abs() + 0.05),
+        ("aten.sigmoid", torch.sigmoid, lambda x: x),
+        ("aten.abs", torch.abs, lambda x: x),
+        ("aten.tanh", torch.tanh, lambda x: x),
+        ("aten.erf", torch.erf, lambda x: x),
+        ("aten.silu", torch.nn.functional.silu, lambda x: x),
+        ("aten.leaky_relu", lambda x: torch.nn.functional.leaky_relu(x, 0.2), lambda x: x),
+        ("aten.elu", torch.nn.functional.elu, lambda x: x),
+        ("aten.gelu", torch.nn.functional.gelu, lambda x: x),
+        ("aten.softplus", torch.nn.functional.softplus, lambda x: x),
+        ("aten.sign", torch.sign, lambda x: x),
+        ("aten.round", torch.round, lambda x: x),
+    ],
+)
+def test_f16_new_elementwise_ops_fall_back_to_reference(
+    dispatcher, target, fn, make
+):
+    x = make(torch.randn(100, dtype=torch.float16))
+    if target == "aten.leaky_relu":
+        out = dispatcher.dispatch(target, [x.numpy(), 0.2])
+    elif target == "aten.softplus":
+        out = dispatcher.dispatch(target, [x.numpy(), (1.0, 20.0)])
+    elif target == "aten.elu":
+        out = dispatcher.dispatch(target, [x.numpy(), 1.0])
+    elif target == "aten.gelu":
+        out = dispatcher.dispatch(target, [x.numpy(), "none"])
+    else:
+        out = dispatcher.dispatch(target, [x.numpy()])
+    _close(out, fn(x))
+    assert dispatcher.stats["hit"] == 0
+    assert dispatcher.stats["miss_dtype"] == 1
 
 
 @pytest.mark.parametrize("target", ["aten.exp", "aten.sin", "aten.cos"])
@@ -220,8 +362,8 @@ def test_f16_div_falls_back_to_reference(dispatcher):
 
 def test_unsupported_op_falls_back_to_reference(dispatcher):
     x = torch.randn(32, dtype=torch.float32)
-    out = dispatcher.dispatch("aten.sigmoid", [x.numpy()])
-    _close(out, torch.sigmoid(x))
+    out = dispatcher.dispatch("aten.mish", [x.numpy()])
+    _close(out, torch.nn.functional.mish(x))
     assert dispatcher.stats["miss_op"] == 1
 
 

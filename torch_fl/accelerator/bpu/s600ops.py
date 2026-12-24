@@ -56,7 +56,7 @@ from .eager import _BINARY, _UNARY, reference
 log = logging.getLogger("torch_fl.bpu")
 
 # Writable image size the VPU builders need (include/s600vpu.h).
-S600_VPU_IMAGE_LEN = 0xC000
+S600_VPU_IMAGE_LEN = 0x28000
 
 _F32 = np.dtype(np.float32)
 _F16 = np.dtype(np.float16)
@@ -215,6 +215,13 @@ class S600OpsRuntime:
         lib.s600_vpu_bucket_n.restype = ctypes.c_int
         lib.s600_vpu_buffer_size.argtypes = [ctypes.c_char_p, ctypes.c_int]
         lib.s600_vpu_buffer_size.restype = ctypes.c_size_t
+        lib.s600_vpu_leaky_relu_make_n_slope.argtypes = [
+            ctypes.c_float,
+            ctypes.c_int,
+            ctypes.POINTER(_KernelStruct),
+            ctypes.POINTER(ctypes.c_uint8),
+        ]
+        lib.s600_vpu_leaky_relu_make_n_slope.restype = ctypes.c_int
 
     def close(self) -> None:
         ctx, self._ctx = self._ctx, None
@@ -235,25 +242,46 @@ class S600OpsRuntime:
         """Per-buffer byte size of the selected bucket, or 0."""
         return int(self._lib.s600_vpu_buffer_size(kind.encode(), int(n)))
 
-    def make_kernel(self, kind: str, op: str, unys: str | None, n: int):
-        """Build a VPU kernel: kind, slot op(s), and bucket element count `n`."""
+    def make_kernel(
+        self, kind: str, op: str, unys: str | None, n: int, slope: float | None = None
+    ):
+        """Build a VPU kernel: kind, slot op(s), and bucket element count `n`.
+
+        `kind` is either a legacy slot family ("binary", "unary560", ...) or an
+        elementwise op name ("log", "sigmoid", ...). The elementwise builders
+        ignore the slot names; leaky_relu has a separate entry point because
+        its negative slope is written into the image at build time.
+        """
         img = (ctypes.c_uint8 * S600_VPU_IMAGE_LEN)()
         struct = _KernelStruct()
-        ops = (ctypes.c_char_p * 4)(*[op.encode()] * 4)
-        unys_arr = (
-            (ctypes.c_char_p * 4)(*[unys.encode()] * 4) if unys is not None else None
-        )
-        rc = self._lib.s600_vpu_kernel_make_n(
-            kind.encode(),
-            int(n),
-            ops,
-            unys_arr,
-            ctypes.byref(struct),
-            img,
-        )
+        ops = None
+        unys_arr = None
+        if kind == "leaky_relu":
+            rc = self._lib.s600_vpu_leaky_relu_make_n_slope(
+                ctypes.c_float(0.01 if slope is None else float(slope)),
+                int(n),
+                ctypes.byref(struct),
+                img,
+            )
+        else:
+            ops = (ctypes.c_char_p * 4)(*[op.encode()] * 4)
+            unys_arr = (
+                (ctypes.c_char_p * 4)(*[unys.encode()] * 4)
+                if unys is not None
+                else None
+            )
+            rc = self._lib.s600_vpu_kernel_make_n(
+                kind.encode(),
+                int(n),
+                ops,
+                unys_arr,
+                ctypes.byref(struct),
+                img,
+            )
         if rc != 0:
             raise S600OpsError(
-                f"s600_vpu_kernel_make_n({kind!r}, {op!r}, n={n}) failed: rc={rc}"
+                f"s600_vpu kernel build failed ({kind!r}, {op!r}, n={n}, "
+                f"slope={slope}): rc={rc}"
             )
         return struct, img, ops, unys_arr
 
@@ -285,8 +313,12 @@ class S600OpsRuntime:
 # op tables
 # ---------------------------------------------------------------------------
 
-# op -> (kind, slot op, second slot op for the 736 mixed family)
+# op -> (kind, slot op, second slot op for the 736 mixed family). Legacy
+# families still use their VPU slot names; the 21 elementwise program ops use
+# the op name as the kind (s600_vpu_kernel_make_n forwards unknown kinds to
+# s600_vpu_op_make_n).
 _F32_UNARY = {
+    # legacy slot families (kept from the first integration)
     "relu": ("unary528", "relu", None),
     "neg": ("unary528", "neg", None),
     "exp": ("unary560", "exp", None),
@@ -294,6 +326,25 @@ _F32_UNARY = {
     "cos": ("unary560", "cos", None),
     "sqrt": ("unary560", "sqrt", None),
     "reciprocal": ("unary560", "rec", None),
+    # elementwise program ops (f32, buckets 8..1024)
+    "log": ("log", "log", None),
+    "sigmoid": ("sigmoid", "sigmoid", None),
+    "rsqrt": ("rsqrt", "rsqrt", None),
+    "abs": ("abs", "abs", None),
+    "tanh": ("tanh", "tanh", None),
+    "swish": ("swish", "swish", None),
+    "leaky_relu": ("leaky_relu", "leaky_relu", None),
+    "elu": ("elu", "elu", None),
+    "gelu": ("gelu", "gelu", None),
+    "softplus": ("softplus", "softplus", None),
+    "erf": ("erf", "erf", None),
+    "sinh": ("sinh", "sinh", None),
+    "cosh": ("cosh", "cosh", None),
+    "sign": ("sign", "sign", None),
+    "ceil": ("ceil", "ceil", None),
+    "floor": ("floor", "floor", None),
+    "round": ("round", "round", None),
+    "tan": ("tan", "tan", None),
 }
 _F32_BINARY = {
     "add": ("binary", "add", None),
@@ -302,13 +353,24 @@ _F32_BINARY = {
     "max": ("binary", "max", None),
     "min": ("binary", "min", None),
     "div": ("736", "mul", "rec"),
+    "pow": ("pow", "pow", None),
+    # floor-mod (torch.remainder semantics); torch.fmod is intentionally not
+    # mapped here -- it is a different function and stays on the reference.
+    "mod": ("mod", "mod", None),
 }
+
+# Unary ops that carry a scalar parameter. The eager launcher appends it after
+# the tensor operand. leaky_relu's slope is a runtime image parameter; the
+# others are fixed in the s600-ops kernels and decline non-default values.
+_PARAM_UNARY = ("leaky_relu", "elu", "gelu", "softplus")
 
 # The 560 f16 unary family is accurate to a few 1e-3, not to one f16 ulp, so
 # sin/cos/exp miss the 1e-3 contract against a CPU f16 reference (measured:
 # sin/cos wrong by ~3.5e-3 absolute, exp by up to 2 ulp near 42). They stay on
 # the reference by default; sqrt and reciprocal round to the f16 result and
 # pass. FLAGOS_S600OPS_F16_APPROX=1 trades the contract for those three ops.
+# The 21 new elementwise families are f32-only, so every other f16 op falls
+# back to the reference as well.
 _F16_UNARY_STRICT = {
     "sqrt": ("f16.unary560", "sqrt", None),
     "reciprocal": ("f16.unary560", "rec", None),
@@ -342,7 +404,11 @@ class _Plan:
 
 
 def _plan_for(op: str, nargs: int, dtype: np.dtype, approximate_f16: bool) -> _Plan | None:
-    """Pick a kernel family for `op` at `dtype`, or None if unsupported."""
+    """Pick a kernel family for `op` at `dtype`, or None if unsupported.
+
+    `nargs` is the number of tensor operands (not including a trailing
+    parameter for the `_PARAM_UNARY` ops).
+    """
     if dtype == _F32:
         table = _F32_BINARY if nargs == 2 else _F32_UNARY
         entry = table.get(op)
@@ -350,6 +416,8 @@ def _plan_for(op: str, nargs: int, dtype: np.dtype, approximate_f16: bool) -> _P
             return None
         return _Plan(entry[0], entry[1], entry[2], None)
     if dtype == _F16:
+        if op in _PARAM_UNARY:
+            return None
         if nargs == 2:
             entry = _F16_BINARY.get(op)
             if entry is None:
@@ -370,7 +438,7 @@ def _plan_for(op: str, nargs: int, dtype: np.dtype, approximate_f16: bool) -> _P
 
 # Every op any s600ops family (or the derived f16 relu/neg) can serve. Used to
 # tell "this backend has no kernel for the op" (miss_op) apart from "it has one
-# for another dtype" (miss_dtype).
+# for another dtype" (miss_dtype) and "only for other parameters" (miss_param).
 _S600_OPS = frozenset(
     set(_F32_UNARY)
     | set(_F32_BINARY)
@@ -423,10 +491,11 @@ class S600OpsDispatcher:
             "miss_shape": 0,
             "miss_op": 0,
             "miss_dtype": 0,
+            "miss_param": 0,
             "disabled": 0,
         }
         self._lock = threading.Lock()
-        self._kernels: dict[tuple[str, str, str | None, int], tuple] = {}
+        self._kernels: dict[tuple, tuple] = {}
 
     def _tally(self, key: str) -> None:
         with self._lock:
@@ -435,15 +504,20 @@ class S600OpsDispatcher:
     def supported(self, target: str) -> str | None:
         return _UNARY.get(target) or _BINARY.get(target)
 
-    def _kernel(self, plan: _Plan, bucket: int):
-        key = (plan.kind, plan.op, plan.unys, bucket)
+    def _kernel(self, plan: _Plan, bucket: int, slope: float | None = None):
+        key = (plan.kind, plan.op, plan.unys, bucket, slope)
         kernel = self._kernels.get(key)
         if kernel is None:
             # Build at the bucket width so two requests that round to the same
             # bucket share one kernel (and one cached task on the BPU).
-            kernel = self.runtime.make_kernel(
-                plan.kind, plan.op, plan.unys, bucket
-            )
+            if slope is None:
+                kernel = self.runtime.make_kernel(
+                    plan.kind, plan.op, plan.unys, bucket
+                )
+            else:
+                kernel = self.runtime.make_kernel(
+                    plan.kind, plan.op, plan.unys, bucket, slope=slope
+                )
             keepalive = getattr(self.runtime, "_keepalive", None)
             if keepalive is not None:
                 keepalive.append(kernel)
@@ -490,9 +564,47 @@ class S600OpsDispatcher:
         if op not in _S600_OPS:
             self._tally("miss_op")
             return reference(op, arrays)
-        plan = _plan_for(op, len(arrays), first.dtype, self.approximate_f16)
+
+        # Separate tensor operands from the trailing scalar parameter the
+        # eager launcher appends for leaky_relu/elu/gelu/softplus.
+        operands = arrays
+        slope = None
+        unsupported_param = False
+        if op in _PARAM_UNARY:
+            operands = arrays[:1]
+            if op == "leaky_relu":
+                slope = (
+                    float(arrays[1])
+                    if len(arrays) > 1 and arrays[1] is not None
+                    else 0.01
+                )
+            elif op == "elu":
+                alpha = (
+                    float(arrays[1])
+                    if len(arrays) > 1 and arrays[1] is not None
+                    else 1.0
+                )
+                unsupported_param = alpha != 1.0
+            elif op == "gelu":
+                approximate = arrays[1] if len(arrays) > 1 else "none"
+                unsupported_param = approximate not in (None, "none")
+            elif op == "softplus":
+                params = (
+                    arrays[1]
+                    if len(arrays) > 1 and arrays[1] is not None
+                    else (1.0, 20.0)
+                )
+                beta, threshold = float(params[0]), float(params[1])
+                unsupported_param = beta != 1.0 or threshold != 20.0
+
+        plan = _plan_for(op, len(operands), first.dtype, self.approximate_f16)
         if plan is None:
             self._tally("miss_dtype")
+            return reference(op, arrays)
+        if unsupported_param:
+            # The s600-ops kernel hard-codes this op's parameter; the reference
+            # implements the requested variant.
+            self._tally("miss_param")
             return reference(op, arrays)
 
         n = _numel(shape)
@@ -514,15 +626,19 @@ class S600OpsDispatcher:
         dtype = first.dtype
         try:
             with runtime.lock:
-                kernel = self._kernel(plan, bucket)
+                kernel = self._kernel(plan, bucket, slope)
                 if plan.derived == "relu":
-                    ops = [self._pack(arrays[0], shape, dtype, nbytes),
-                           self._pack(0, shape, dtype, nbytes)]
+                    ops = [
+                        self._pack(operands[0], shape, dtype, nbytes),
+                        self._pack(0, shape, dtype, nbytes),
+                    ]
                 elif plan.derived == "neg":
-                    ops = [self._pack(0, shape, dtype, nbytes),
-                           self._pack(arrays[0], shape, dtype, nbytes)]
+                    ops = [
+                        self._pack(0, shape, dtype, nbytes),
+                        self._pack(operands[0], shape, dtype, nbytes),
+                    ]
                 else:
-                    ops = [self._pack(a, shape, dtype, nbytes) for a in arrays]
+                    ops = [self._pack(a, shape, dtype, nbytes) for a in operands]
                 out_buf = np.zeros(nbytes, dtype=np.uint8)
                 runtime.run(kernel, ops, out_buf)
             out = out_buf.view(dtype)[:n].reshape(shape).copy()
@@ -544,6 +660,7 @@ class S600OpsDispatcher:
             f"(miss_shape={self.stats['miss_shape']} "
             f"miss_op={self.stats['miss_op']} "
             f"miss_dtype={self.stats['miss_dtype']} "
+            f"miss_param={self.stats['miss_param']} "
             f"disabled={self.stats['disabled']})"
         )
 

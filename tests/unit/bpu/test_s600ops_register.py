@@ -83,6 +83,48 @@ for dtype in (torch.float32, torch.float16):
     acc.add_(b.to(dev))
     torch.testing.assert_close(acc.cpu(), a + b, rtol=1e-3, atol=1e-3)
 
+# The 21 elementwise program ops (f32 only). Pairs are (device, cpu) and must
+# match within the same 1e-3 contract.
+import torch.nn.functional as F
+
+p = torch.randn(100)
+dp = p.to(dev)
+sp = p.abs() + 0.05
+dsp = sp.to(dev)
+q = p.clamp(-3, 3)
+dq = q.to(dev)
+t = p.clamp(-1.2, 1.2)
+dt = t.to(dev)
+pair_checks = [
+    ("log", torch.log(dsp), torch.log(sp)),
+    ("sigmoid", torch.sigmoid(dp), torch.sigmoid(p)),
+    ("rsqrt", torch.rsqrt(dsp), torch.rsqrt(sp)),
+    ("abs", torch.abs(dp), torch.abs(p)),
+    ("tanh", torch.tanh(dp), torch.tanh(p)),
+    ("silu", F.silu(dp), F.silu(p)),
+    ("leaky_relu", F.leaky_relu(dp, 0.2), F.leaky_relu(p, 0.2)),
+    ("elu", F.elu(dp), F.elu(p)),
+    ("gelu", F.gelu(dp), F.gelu(p)),
+    ("softplus", F.softplus(dp), F.softplus(p)),
+    ("erf", torch.erf(dp), torch.erf(p)),
+    ("sinh", torch.sinh(dq), torch.sinh(q)),
+    ("cosh", torch.cosh(dq), torch.cosh(q)),
+    ("sign", torch.sign(dp), torch.sign(p)),
+    ("ceil", torch.ceil(dp), torch.ceil(p)),
+    ("floor", torch.floor(dp), torch.floor(p)),
+    ("round", torch.round(dp), torch.round(p)),
+    ("tan", torch.tan(dt), torch.tan(t)),
+    ("pow", torch.pow(dsp, 1.5), torch.pow(sp, 1.5)),
+    ("pow_scalar", dsp ** 2.5, sp ** 2.5),
+    (
+        "remainder",
+        torch.remainder(dp, torch.full((100,), 1.5).to(dev)),
+        torch.remainder(p, torch.full((100,), 1.5)),
+    ),
+]
+for name, got, want in pair_checks:
+    torch.testing.assert_close(got.cpu(), want, rtol=1e-3, atol=1e-3, msg=name)
+
 # A short chain, so several kernels and the UCP->s600ops output path run
 # back to back rather than one isolated call.
 a = torch.randn(64)
@@ -109,11 +151,13 @@ with torch.no_grad():
     got = model.to(dev)(inp.to(dev))
 torch.testing.assert_close(got.cpu(), want, rtol=1e-3, atol=1e-3)
 
-assert d.stats["hit"] > 0, d.stats
+assert d.stats["hit"] > 30, d.stats
 assert d.stats["miss_shape"] == 0, d.stats
 assert d.stats["miss_op"] == 0, d.stats
+assert d.stats["miss_param"] == 0, d.stats
 # f16 sin and f16 exp are the two deliberate reference fallbacks: the s600
-# f16 unary kernel is a few 1e-3 off and misses the 1e-3 contract.
+# f16 unary kernel is a few 1e-3 off and misses the 1e-3 contract. Everything
+# above is f32, so all 21 program ops land on the device.
 assert d.stats["miss_dtype"] == 2, d.stats
 hbdk = [m for m in sys.modules if "hbdk" in m or "hbm" in m or m == "hbm_runtime"]
 assert not hbdk, hbdk

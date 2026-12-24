@@ -83,6 +83,7 @@ _UNARY_OPS = (
     "gelu",
     "softplus",
     "elu",
+    "leaky_relu",
 )
 
 # The broadcast-free two-input ops. Broadcasting is not part of the library:
@@ -101,6 +102,11 @@ _UNARY.update(
         "aten.negative": "neg",
         "aten.negative.default": "neg",
         "aten.erf.default": "erf",
+        # torch spells SiLU's op `silu`; the operator table calls it swish.
+        "aten.silu": "swish",
+        "aten.silu.default": "swish",
+        "aten.leaky_relu": "leaky_relu",
+        "aten.leaky_relu.default": "leaky_relu",
     }
 )
 # The inplace spellings. nn.ReLU(inplace=True) reaches aten::relu_, a
@@ -132,8 +138,12 @@ _BINARY = {
     "aten.minimum": "min",
     "aten.minimum.default": "min",
     "aten.pow.Tensor_Tensor": "pow",
+    "aten.pow.Tensor_Scalar": "pow",
     "aten.remainder.Tensor": "mod",
-    "aten.fmod.Tensor": "mod",
+    # torch.remainder is floor-mod (sign of the divisor), which is what the
+    # s600ops `mod` kernel computes; fmod truncates towards zero and needs a
+    # separate reference entry so the two never share a kernel.
+    "aten.fmod.Tensor": "fmod",
 }
 
 # The inplace spellings of the binary ops, mapped to the functional target.
@@ -154,6 +164,39 @@ _BINARY_INPLACE = {
 def _erf(x):
     # np has no erf; math.erf vectorized is accurate and only runs on a miss.
     return np.vectorize(math.erf, otypes=[x.dtype])(x)
+
+
+def _np_gelu(a, approximate=None):
+    # math.sqrt is a Python float, so the f32/f16 dtype of `a` is preserved
+    # (a numpy float64 scalar would promote the result to float64).
+    if approximate in (None, "none"):
+        result = 0.5 * a * (1.0 + _erf(a / math.sqrt(2.0)))
+    else:
+        # torch's tanh approximation for F.gelu(..., approximate="tanh").
+        inner = math.sqrt(2.0 / math.pi) * (a + 0.044715 * a * a * a)
+        result = 0.5 * a * (1.0 + np.tanh(inner))
+    return np.asarray(result, dtype=a.dtype)
+
+
+def _np_softplus(a, params=None):
+    """softplus with optional (beta, threshold), torch's defaults when None."""
+    beta, threshold = (1.0, 20.0) if params is None else params
+    x = beta * a
+    # The threshold branch avoids exp overflow for large x, matching torch.
+    result = np.where(
+        x > threshold, a, np.log1p(np.exp(np.minimum(x, threshold))) / beta
+    )
+    return np.asarray(result, dtype=a.dtype)
+
+
+def _np_elu(a, alpha=None):
+    alpha = 1.0 if alpha is None else alpha
+    return np.asarray(np.where(a > 0, a, alpha * np.expm1(a)), dtype=a.dtype)
+
+
+def _np_leaky_relu(a, slope=None):
+    slope = 0.01 if slope is None else slope
+    return np.asarray(np.where(a > 0, a, slope * a), dtype=a.dtype)
 
 
 _REFERENCE = {
@@ -185,9 +228,10 @@ _REFERENCE = {
     "reciprocal": lambda a, b: 1.0 / a,
     "mish": lambda a, b: a * np.tanh(np.log1p(np.exp(a))),
     "swish": lambda a, b: a / (1.0 + np.exp(-a)),
-    "gelu": lambda a, b: 0.5 * a * (1.0 + _erf(a / np.sqrt(2.0))),
-    "softplus": lambda a, b: np.log1p(np.exp(a)),
-    "elu": lambda a, b: np.where(a > 0, a, np.expm1(a)),
+    "gelu": lambda a, b: _np_gelu(a, b),
+    "softplus": _np_softplus,
+    "elu": _np_elu,
+    "leaky_relu": _np_leaky_relu,
     "add": lambda a, b: a + b,
     "sub": lambda a, b: a - b,
     "mul": lambda a, b: a * b,
@@ -195,7 +239,10 @@ _REFERENCE = {
     "min": lambda a, b: np.minimum(a, b),
     "div": lambda a, b: a / b,
     "pow": lambda a, b: np.power(a, b),
-    "mod": lambda a, b: np.fmod(a, b),
+    # remainder/floor-mod: result takes the sign of the divisor. np.mod
+    # matches torch.remainder; torch.fmod is the truncating variant below.
+    "mod": lambda a, b: np.mod(a, b),
+    "fmod": lambda a, b: np.fmod(a, b),
 }
 
 
@@ -710,6 +757,19 @@ def register_eager(
                 return tensor
         return tensor.copy_(torch.from_numpy(out_arr))
 
+    def _param(args, kwargs, index, name, default):
+        """One scalar keyword/positional argument, unwrapped to a float."""
+        value = args[index] if len(args) > index else kwargs.get(name, default)
+        if value is None:
+            value = default
+        item = getattr(value, "item", None)
+        if callable(item):
+            try:
+                value = item()
+            except Exception:  # noqa: BLE001 - unusual scalar carrier
+                pass
+        return float(value)
+
     def _make(target: str, nargs: int, inplace: bool = False):
         def _impl(*args, **kwargs):
             # Read the operands where they already live. `detach().cpu().numpy()`
@@ -735,6 +795,25 @@ def register_eager(
             if alpha != 1 and target in ("aten.add.Tensor", "aten.sub.Tensor"):
                 # aten::add/sub carry a scaling factor for the second operand.
                 arrays[1] = arrays[1] * alpha
+            # These unary ops take parameters the kernel families cannot all
+            # express: leaky_relu's slope is runtime-settable, while s600ops'
+            # elu is fixed at alpha=1, gelu at approximate="none" and softplus
+            # at beta=1/threshold=20. Pass the parameter as a second element
+            # so the dispatcher can either apply it (leaky_relu, softplus and
+            # elu in the reference) or decline a variant it cannot compute.
+            if target == "aten.leaky_relu":
+                arrays.append(_param(args, kwargs, 1, "negative_slope", 0.01))
+            elif target == "aten.elu":
+                arrays.append(_param(args, kwargs, 1, "alpha", 1.0))
+            elif target == "aten.gelu":
+                arrays.append(kwargs.get("approximate", "none"))
+            elif target == "aten.softplus":
+                arrays.append(
+                    (
+                        _param(args, kwargs, 1, "beta", 1.0),
+                        _param(args, kwargs, 2, "threshold", 20.0),
+                    )
+                )
             out = dispatcher.dispatch(target, arrays)
             if inplace:
                 # aten::relu_ and friends must leave the result in the operand
