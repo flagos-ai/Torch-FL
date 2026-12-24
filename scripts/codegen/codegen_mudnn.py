@@ -2637,6 +2637,11 @@ T_SORT = """\
   const auto strides = self.is_non_overlapping_and_dense()
       ? self.strides().vec()
       : at::infer_dense_strides(self.sizes(), self.strides());
+  if (self.numel() == 0) {{
+    at::maybe_wrap_dim(dim, self.dim());
+    return {{at::empty_strided(self.sizes(), strides, self.options()),
+            at::empty_strided(self.sizes(), strides, self.options().dtype(at::kLong))}};
+  }}
   auto restore_layout = [&](const at::Tensor& tensor) {{
     if (tensor.device() == self.device() && tensor.strides().equals(strides)) {{
       return tensor;

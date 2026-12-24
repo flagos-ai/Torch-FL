@@ -1647,7 +1647,7 @@ def gen_flaggems_python_kernel(
                 "any.dims": ("dim", "keepdim"),
             }[op]
             prelude += (
-                "#if defined(USE_DCU)\n"
+                "#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA)\n"
                 "  if (self.numel() == 0) {\n"
                 f"    auto mask = at::native::make_dim_mask({dims}, self.dim(), true);\n"
                 f"    auto shape = at::native::shape_from_dim_mask(self, mask, {keep});\n"
@@ -1658,7 +1658,7 @@ def gen_flaggems_python_kernel(
             )
         if op == "nonzero":
             prelude += (
-                "#if defined(USE_DCU)\n"
+                "#if defined(USE_DCU) || defined(USE_MUSA)\n"
                 "  if (self.numel() == 0) return at::empty({0, self.dim()}, self.options().dtype(at::kLong));\n"
                 "#endif\n"
             )
