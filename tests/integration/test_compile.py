@@ -263,6 +263,16 @@ def test_metax_stream_shim_supports_event_ordering(device):
 
 
 @metax_only
+def test_metax_cuda_stream_context_restores_current_stream():
+    previous = torch.cuda.current_stream().cuda_stream
+    side = torch.cuda.Stream()
+    assert side.cuda_stream != previous
+    with torch.cuda.stream(side):
+        assert torch.cuda.current_stream().cuda_stream == side.cuda_stream
+    assert torch.cuda.current_stream().cuda_stream == previous
+
+
+@metax_only
 def test_metax_stream_context_selects_capture_stream(device):
     """Launch stream queries follow the selected stream and restore the default."""
     index = torch_fl.flagos.current_device()
