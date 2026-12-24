@@ -627,6 +627,14 @@ def stream(s):
     return _streams.stream_scope(s)
 
 
+def _compat_stream_capture() -> bool:
+    """CUDA-compatible callers query capture even on wheels without graphs."""
+    try:
+        return is_current_stream_capturing()
+    except NotImplementedError:
+        return False
+
+
 def get_amp_supported_dtype():
     """Return the supported autocast targets for the FlagOS device.
 
