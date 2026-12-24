@@ -190,10 +190,11 @@ was decided when the environment was built:
 FLAGOS_USE_FLAGTREE=1 python your_script.py
 ```
 
-Detection uses the FlagTree-only module `triton._flagtree_spec`. Note that
-`triton._flagtree_backend.FLAGTREE_BACKEND` is *not* a usable signal: it is the
-empty string on nvidia/amd builds, since upstream directs you not to set
-`FLAGTREE_BACKEND` for those.
+Detection checks the active Triton package for `triton._flagtree_spec` or the
+legacy `triton.flagtree_spec` marker. For markerless wheels, the file list of the
+`flagtree` or `flagtree_metax` distribution must point to the active
+`triton/__init__.py`. NVIDIA and AMD builds can leave the vendor marker
+`triton._flagtree_backend.FLAGTREE_BACKEND` empty.
 
 PPU FlagTree currently queries `torch.cuda.current_device()` while selecting
 compiler hints. Inductor's asynchronous compile workers can make that query
@@ -458,7 +459,7 @@ stream-less autograd nodes and AOT autograd's backward trace trips
 1. **Detection only** (`torch_fl/compile/flagtree_shim.py`)
    - No import patching: FlagTree *is* the `triton` module once installed, so
      inductor picks it up with no interception
-   - `is_flagtree_active()` tests for the FlagTree-only `triton._flagtree_spec`
+   - `is_flagtree_active()` checks the active Triton marker or wheel file list
    - `FLAGOS_USE_FLAGTREE=1` calls `require_flagtree()`, which errors if the
      active Triton is stock
 

@@ -1037,6 +1037,9 @@ def register_flagos_device_interface() -> None:
         platform_profile().is_cuda_like and _torch_has_cuda_kernels()
     ):
         register_interface_for_device(device_type, FlagOSDeviceInterface)
+    # Inductor resolves HIP launchers through its CUDA interface alias.
+    if device_type == "hip" and not _torch_has_cuda_kernels():
+        register_interface_for_device("cuda", FlagOSDeviceInterface)
 
     # torch.utils._triton caches this result and may have been queried during
     # torch import, before torch_fl registered PrivateUse1. Invalidate it after

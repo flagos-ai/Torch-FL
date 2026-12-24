@@ -8,10 +8,18 @@
 
 #include "generator.h"
 
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#include <native_host/cuda_graph.h>
+#endif
+
 #include <mutex>
 
 // Default, global generators, one per device.
 static std::vector<at::Generator> default_generators;
+
+#if defined(USE_ASCEND)
+#include <aten/backends/ascend/acl_graph.h>
+#endif
 
 namespace c10::flagos {
 
@@ -51,6 +59,11 @@ const at::Generator& GetDefaultGenerator(c10::DeviceIndex device_index) {
 uint64_t ReserveSeed(
     const std::optional<at::Generator>& generator,
     c10::DeviceIndex device_index) {
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  check_cuda_graph_rng();
+#elif defined(USE_ASCEND)
+  check_ascend_graph_rng();
+#endif
   at::Generator gen = generator.has_value() && generator->defined()
       ? *generator
       : GetDefaultGenerator(device_index);
@@ -62,7 +75,7 @@ uint64_t ReserveSeed(
     TORCH_CHECK(
         gen.device().index() == device_index,
         "Expected a generator for flagos:",
-        device_index,
+        static_cast<int>(device_index),
         ", but found ",
         gen.device());
   }

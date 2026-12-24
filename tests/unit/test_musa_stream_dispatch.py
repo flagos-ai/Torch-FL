@@ -103,8 +103,9 @@ def test_legacy_fsdp_streams_share_one_queue(vendor):
     assert not _ascend_was_imported()
 
 
-def test_musa_with_a_stream_registry_uses_the_pytorch_guard(vendor, monkeypatch):
-    vendor("musa")
+@pytest.mark.parametrize("platform", ["musa", "metax"])
+def test_stream_registry_uses_the_pytorch_guard(vendor, monkeypatch, platform):
+    vendor(platform)
     monkeypatch.setattr(
         _streams._C,
         "_get_native_current_raw_stream",

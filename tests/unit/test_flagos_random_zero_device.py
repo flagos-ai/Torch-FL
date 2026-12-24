@@ -241,6 +241,7 @@ def test_nvidia_and_metax_patch_flagos_rng_state_bounds(monkeypatch):
         default_generators=(),
     )
     fake_torch_nv = types.SimpleNamespace(
+        version=types.SimpleNamespace(cuda=None),
         cuda=fake_cuda_nv,
         flagos=fake_flagos_nv,
         _C=types.SimpleNamespace(),
