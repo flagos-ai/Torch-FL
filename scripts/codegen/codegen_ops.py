@@ -2382,6 +2382,61 @@ def gen_flaggems_python_kernel(
             )
         return finish(body, prelude)
 
+    if op == "logsumexp":
+        # Reuse the stable ATen reduction, with functional primitives so their
+        # device routes remain available on the installed wheel.
+        return finish(
+            "  const auto dtype = at::isIntegralType(self.scalar_type(), true)\n"
+            "      ? at::typeMetaToScalarType(c10::get_default_dtype()) : self.scalar_type();\n"
+            "  if (self.layout() != at::kStrided || self.has_names() ||\n"
+            "      (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16)) {\n"
+            "    auto out = at::empty({0}, self.options().dtype(dtype));\n"
+            "    return at::native::logsumexp_out(self, dim, keepdim, out);\n"
+            "  }\n"
+            "  const auto mask = at::native::make_dim_mask(dim, self.dim());\n"
+            "  const auto shape = at::native::shape_from_dim_mask(self, mask, keepdim);\n"
+            "  if (self.numel() == 0) {\n"
+            "    auto result = at::empty(shape, self.options().dtype(dtype));\n"
+            "    if (result.numel()) result.fill_(-std::numeric_limits<double>::infinity());\n"
+            "    return result;\n"
+            "  }\n"
+            "  if (self.dim() == 0) return self.to(dtype, /*non_blocking=*/false, /*copy=*/true);\n"
+            "  // ATen 2.10 reduces all axes for an empty axis list, then rejects\n"
+            "  // the kept maximum's broadcast into a nonempty scalar result.\n"
+            '  TORCH_CHECK(!dim.empty() || keepdim, "output with shape [] doesn\'t match "\n'
+            '      "the broadcast shape ", at::DimVector(self.dim(), 1));\n'
+            "  // Reduce an innermost axis so both primitives can use a contiguous tile.\n"
+            "  at::DimVector order;\n"
+            "  for (int64_t axis = 0; axis < self.dim(); ++axis) {\n"
+            "    if (!mask[axis]) order.push_back(axis);\n"
+            "  }\n"
+            "  int64_t width = 1;\n"
+            "  for (int64_t axis = 0; axis < self.dim(); ++axis) {\n"
+            "    if (mask[axis]) {\n"
+            "      order.push_back(axis);\n"
+            "      width *= self.size(axis);\n"
+            "    }\n"
+            "  }\n"
+            "  auto flat = self.permute(order).reshape({-1, width}).to(at::kFloat);\n"
+            "#if !defined(FLAGOS_NATIVE_HOSTS)\n"
+            "  // Padding can nearly double the elements in a packed row.\n"
+            "  if (flat.numel() <= std::numeric_limits<int32_t>::max() / 2) {\n"
+            '    auto result = CallPythonOp_Generic("torch_fl.compat.flaggems.reductions.logsumexp_inner", {flat});\n'
+            "    UnboxToFlagos(result);\n"
+            "    return result.reshape(shape).to(dtype);\n"
+            "  }\n"
+            "#endif\n"
+            "  const auto maximum = at::amax(flat, {1}, /*keepdim=*/true);\n"
+            "  const auto shift = maximum.masked_fill(\n"
+            "      maximum.abs().eq(std::numeric_limits<double>::infinity()), 0);\n"
+            "  auto values = (flat - shift).exp_().sum({1});\n"
+            "  // The installed vendor routes provide log10 and tensor multiply.\n"
+            "  const auto ln10 = at::scalar_tensor(std::log(10.0),\n"
+            "      at::TensorOptions().dtype(at::kFloat).device(at::kCPU));\n"
+            "  return (at::mul(values.log10_(), ln10) + shift.squeeze(1))\n"
+            "      .reshape(shape).to(dtype);"
+        )
+
     if category == "rng_dropgen":
         # RNG functional with the aten Generator? dropped: pass the remaining
         # positionals to gems; RNG state comes from the philox monkeypatch
@@ -3656,6 +3711,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         "#include <ATen/ExpandUtils.h>",
         "#include <ATen/native/CPUFallback.h>",
         "#include <ATen/native/ScatterGatherChecks.h>",
+        "#include <ATen/ops/logsumexp_native.h>",
         "#include <ATen/native/ReduceOpsUtils.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
         '#include "../fallback.h"',
@@ -3734,6 +3790,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("rand_like", "like_factory", {"self"}),
         ("index_copy_", "inplace", set()),
         ("index_select", "functional_pure", set()),
+        ("logsumexp", "functional_pure", set()),
         ("nll_loss_backward", "functional_pure", set()),
         ("_log_softmax_backward_data", "functional_pure", {"input_dtype"}),
         ("slice_backward", "functional_pure", set()),
@@ -3818,6 +3875,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "rand_like": "rand_like",
                 "index_copy_": "index_copy_",
                 "index_select": "index_select",
+                "logsumexp": "logsumexp",
                 "nll_loss_backward": "nll_loss_backward",
                 "_log_softmax_backward_data": "log_softmax_backward",
                 "isinf": "isinf",
@@ -4661,6 +4719,7 @@ def main():
         "#include <ATen/core/LegacyTypeDispatch.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
         "#include <ATen/ops/empty.h>",
+        "#include <ATen/ops/logsumexp_native.h>",
         "#include <cmath>",
         "#include <limits>",
         '#include "../device_boxing.h"',
