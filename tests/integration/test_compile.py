@@ -225,6 +225,32 @@ metax_only = pytest.mark.skipif(
 
 
 @metax_only
+def test_metax_compiled_bf16_intermediate_rounding(device):
+    def residual(x):
+        return (x + 0.002) - x
+
+    x = torch.ones(256, device=device, dtype=torch.bfloat16)
+    compiled = torch.compile(residual, backend="flagos", fullgraph=True)
+    actual = compiled(x)
+    assert_on_flagos(actual)
+    torch.testing.assert_close(actual.cpu(), residual(x.cpu()), rtol=0, atol=0)
+
+
+@metax_only
+def test_metax_compiled_vision_segment_lengths(device):
+    def lengths(grid):
+        areas = grid[:, 1] * grid[:, 2]
+        return torch.repeat_interleave(areas, grid[:, 0]).cumsum(0)
+
+    compiled = torch.compile(lengths, backend="flagos")
+    for grid in ([[1, 12, 28], [1, 12, 26]], [[2, 4, 6], [1, 8, 8]]):
+        host = torch.tensor(grid)
+        output = compiled(host.to(device))
+        assert_on_flagos(output)
+        torch.testing.assert_close(output.cpu(), lengths(host))
+
+
+@metax_only
 def test_metax_stream_shim_supports_event_ordering(device):
     """The stream shim must carry the event API, not just a raw handle.
 

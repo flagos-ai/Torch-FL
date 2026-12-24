@@ -966,6 +966,13 @@ def _patch_cuda_tensor_ops(metax_path):
     _orig_zero = torch.Tensor.zero_
 
     def _is_metax_device_tensor(tensor):
+        # Fake and functional tensors can advertise a real device during
+        # lowering. Keep storage access out of tracing and subclass dispatch.
+        if torch.compiler.is_compiling() or type(tensor) not in (
+            torch.Tensor,
+            torch.nn.Parameter,
+        ):
+            return False
         return tensor.is_cuda or tensor.device.type in ("flagos", "privateuseone")
 
     def _metax_zero_(self):
