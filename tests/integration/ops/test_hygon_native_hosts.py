@@ -327,20 +327,28 @@ def test_hcu_eager_cos_uses_current_values_and_retains_outputs(dtype, shape):
 @pytest.mark.parametrize(
     "operator,options", [("sort", {}), ("sort.stable", {"stable": True})]
 )
-def test_hcu_eager_sort_uses_typed_radix_host(operator, options):
+def test_hcu_eager_sort_uses_native_tiles(operator, options):
     cpu = torch.arange(33, dtype=torch.float32).reshape(1, 33)
     if options:
         cpu.remainder_(7)
     value = cpu.to("flagos")
     typed_hits = torch.ops.flagos.native_source_typed_hits
     hits = typed_hits(f"aten::{operator}")
+    before = torch_fl.native_host.enqueue_origins()
     with torch.no_grad():
         result = torch.sort(value, descending=True, **options)
     expected = torch.sort(cpu, descending=True, **options)
     for actual, reference in zip(result, expected):
         assert actual.device == value.device
         torch.testing.assert_close(actual.cpu(), reference, rtol=0, atol=0)
-    assert typed_hits(f"aten::{operator}") == hits + 1
+    after = torch_fl.native_host.enqueue_origins()
+    assert after["python"] == before["python"]
+    assert after["native"]["_stable_sort_tiles"] == (
+        before["native"].get("_stable_sort_tiles", 0) + 1
+    )
+    # Only the ordinary entry has a typed wrapper in the pinned Hygon wheel.
+    if operator == "sort":
+        assert typed_hits("aten::sort") == hits + 1
 
 
 @pytest.mark.parametrize(
