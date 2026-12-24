@@ -122,6 +122,34 @@ compiled in therefore runs them, and a wheel without it skips them, with no
 variable to keep in step by hand. Actual routing still follows the conf's
 `flaggems_cpp` keys.
 
+### Execution evidence
+
+Report each exact ATen overload, dtype, layout and execution path using the
+strongest evidence available for that case.
+
+| State | Evidence |
+| --- | --- |
+| Configured | A shipped configuration selects a route for these arguments. |
+| Registered | A runtime query confirms the relevant dispatch key or kernel in the installed build. |
+| Executed | The call returned a result. Attribute it to a backend only with a trace or equivalent runtime evidence. |
+| Validated | The observed result satisfies the stated reference checks, including mutation or gradient checks where applicable. |
+| CPU fallback | The host executed the operation. A correct result counts toward functional coverage only. |
+| Untested | No usable case was exercised. Mark historical evidence outside the current run as **not revalidated**. |
+
+Keep FlagGems, vendor-native and compiler paths separate. A successful graph
+capture alone proves compilation only. Run the compiled graph and compare its
+outputs before claiming correctness. Record historical CUDA boxing under its
+own path, even if it shares storage with a vendor kernel. For example, an
+Ascend trace through ACLNN and an archived boxed CUDA run need separate
+records with the same provenance fields below.
+
+For each published cohort retain the run date, hardware and SDK, source and
+dependency revisions, harness version and hash, effective configuration hash,
+selected overload list, profiles and raw results. Split cohorts whenever any
+of these inputs change. Count distinct overloads within each cohort. Never
+sum counts across overlapping cohorts. Include failures and untested cases
+alongside the denominator.
+
 ### Manual FlagGems Overload Survey
 
 `tests/manual/flaggems_overload_survey.py` measures active FlagGems routes as
@@ -134,8 +162,17 @@ each vendor has its own `backends_<platform>.conf`):
 ```bash
 python tests/manual/flaggems_overload_survey.py \
   --conf torch_fl/configs/backends_nvidia.conf \
+  --hardware "$GPU_MODEL_AND_SDK" --revision "$SOURCE_AND_WHEEL_IDS" \
   --out /tmp/flaggems-overloads.json
 ```
+
+Set both variables to the identities of the actual test environment. Runs
+without them are local diagnostics only. Version 7 replaces the misleading
+`registered` count with `configured`. Its `executed` count includes returned
+results that were incorrect or unverifiable. The `tested` count also includes
+failed attempts such as timeouts, and excludes unverifiable cases. Basic
+requires one passing case. Strict requires every comparable case to pass
+and at least one comparison. Neither count independently proves placement.
 
 The JSON output contains per-profile evidence and an overload-level summary.
 Running the same command resumes an interrupted survey; pass `--rerun` only when
