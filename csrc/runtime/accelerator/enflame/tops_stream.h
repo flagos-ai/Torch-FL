@@ -11,6 +11,8 @@
 
 namespace at::native::flagos::gcu {
 
+FLAGOS_EXPORT void CountTopsatenEnqueue();
+
 __attribute__((visibility("default"))) topsStream_t GetTopsStreamFromPool(int device);
 
 inline topsStream_t GetDefaultTopsStream() {

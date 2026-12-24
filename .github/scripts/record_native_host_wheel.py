@@ -12,6 +12,28 @@ from pathlib import Path
 import zipfile
 
 
+def installed_wheel():
+    installed = distribution("torch_fl")
+    direct_url = json.loads(installed.read_text("direct_url.json") or "{}")
+    archive = direct_url.get("archive_info", {})
+    expected = archive.get("hashes", {}).get("sha256")
+    if expected is None:
+        expected = archive.get("hash", "").removeprefix("sha256=")
+    return str(Path(installed.locate_file("torch_fl")).resolve()), expected
+
+
+def verify_install(evidence: Path):
+    record = json.loads((evidence / "wheel.json").read_text())
+    plan = json.loads(os.environ.get("CI_PLAN_CONTEXT") or "{}")
+    if record["plan"] != plan:
+        raise ValueError("the installed native host wheel belongs to a different plan")
+    package, sha256 = installed_wheel()
+    if not sha256 or (package, sha256) != (record["package"], record["sha256"]):
+        raise ValueError(
+            "the installed torch_fl package does not match the verified wheel"
+        )
+
+
 def record_wheel(wheel: Path, evidence: Path):
     digest = hashlib.sha256()
     with wheel.open("rb") as stream:
@@ -19,12 +41,7 @@ def record_wheel(wheel: Path, evidence: Path):
             digest.update(chunk)
     sha256 = digest.hexdigest()
 
-    installed = distribution("torch_fl")
-    direct_url = json.loads(installed.read_text("direct_url.json") or "{}")
-    archive = direct_url.get("archive_info", {})
-    expected = archive.get("hashes", {}).get("sha256")
-    if expected is None:
-        expected = archive.get("hash", "").removeprefix("sha256=")
+    package, expected = installed_wheel()
     if sha256 != expected:
         raise ValueError(
             "the installed torch_fl archive does not match the tested wheel"
@@ -47,7 +64,7 @@ def record_wheel(wheel: Path, evidence: Path):
     record = {
         "wheel": wheel.name,
         "sha256": sha256,
-        "package": str(Path(installed.locate_file("torch_fl")).resolve()),
+        "package": package,
         "plan": json.loads(os.environ.get("CI_PLAN_CONTEXT") or "{}"),
     }
     (evidence / "wheel.json").write_text(json.dumps(record, indent=2) + "\n")
@@ -55,7 +72,12 @@ def record_wheel(wheel: Path, evidence: Path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--wheel", required=True, type=Path)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--wheel", type=Path)
+    action.add_argument("--verify-installed", action="store_true")
     parser.add_argument("--evidence", required=True, type=Path)
     args = parser.parse_args()
-    record_wheel(args.wheel, args.evidence)
+    if args.verify_installed:
+        verify_install(args.evidence)
+    else:
+        record_wheel(args.wheel, args.evidence)
