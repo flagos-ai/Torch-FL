@@ -464,8 +464,10 @@ def emit(
                 operation = op.split("::")[1]
                 if any(v.type().kind() == "NumberType" for v in ins):
                     raise NotImplementedError(op + " with a runtime scalar")
-                if len(a) == 2 and {str(v.type()) for v in ins} == {"int", "float"}:
-                    operation += "<" + kind(outs[0]) + ">"
+                # FlagGems tile selection compares integer bounds with a
+                # floating quotient. C++ cannot deduce one template type.
+                if len(a) == 2 and {kind(v) for v in ins} == {"int64_t", "double"}:
+                    operation += f"<{kind(outs[0])}>"
                 expr = (
                     "std::" + operation + "(" + ", ".join(a) + ")"
                     if len(a) == 2
@@ -744,6 +746,8 @@ def emit(
                 expr = "BroadcastShapes(" + a[0] + ")"
             elif op == "flagos_source_native::is_alias":
                 expr = f"{a[0]}.is_alias_of({a[1]})"
+            elif op == "flagos_source_native::view_dtype":
+                expr = f"{a[0]}.view(static_cast<at::ScalarType>({a[1]}))"
             elif op == "flagos_source_native::dtype_str":
                 expr = "dtype_names.at(" + a[0] + ")"
             elif op == "flagos_source_native::factory_device":
