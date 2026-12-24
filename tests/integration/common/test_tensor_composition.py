@@ -134,6 +134,29 @@ def test_concat_strided_tensors(dtype):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("tensor_value", [False, True], ids=["scalar", "tensor"])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_masked_fill_preserves_the_runtime_value(tensor_value, inplace):
+    source = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    mask = torch.tensor([[False, True, True, False]])
+    value = torch.tensor(-0.75) if tensor_value else -0.75
+    expected = source.masked_fill(mask, value)
+
+    target = source.to("flagos:0")
+    device_mask = mask.to(target.device)
+    device_value = value.to(target.device) if tensor_value else value
+    op = target.masked_fill_ if inplace else target.masked_fill
+    actual = op(device_mask, device_value)
+
+    assert (actual is target) == inplace
+    assert actual.device == target.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        target.cpu(), expected if inplace else source, rtol=0, atol=0
+    )
+
+
+@pytest.mark.anyplatform
 def test_sdpa_propagates_fake_tensor_metadata():
     from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
