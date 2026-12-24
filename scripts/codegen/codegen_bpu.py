@@ -270,6 +270,21 @@ EXTRA = [
      "bool half_to_float);"),
     ("bmm", "BmmKernelBpu",
      "at::Tensor BmmKernelBpu(const at::Tensor& self, const at::Tensor& mat2);"),
+    ("mul.Scalar", "MulScalarKernelBpu",
+     "at::Tensor MulScalarKernelBpu(const at::Tensor& self, "
+     "const at::Scalar& other);"),
+    ("add.Scalar", "AddScalarKernelBpu",
+     "at::Tensor AddScalarKernelBpu(const at::Tensor& self, "
+     "const at::Scalar& other, const at::Scalar& alpha);"),
+    ("sub.Scalar", "SubScalarKernelBpu",
+     "at::Tensor SubScalarKernelBpu(const at::Tensor& self, "
+     "const at::Scalar& other, const at::Scalar& alpha);"),
+    ("div.Scalar", "DivScalarKernelBpu",
+     "at::Tensor DivScalarKernelBpu(const at::Tensor& self, "
+     "const at::Scalar& other);"),
+    ("rsub.Scalar", "RsubScalarKernelBpu",
+     "at::Tensor RsubScalarKernelBpu(const at::Tensor& self, "
+     "const at::Scalar& other, const at::Scalar& alpha);"),
 ]
 
 

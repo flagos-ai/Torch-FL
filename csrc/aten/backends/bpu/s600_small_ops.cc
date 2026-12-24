@@ -41,6 +41,7 @@
 #include <vector>
 
 #include "s600_elem.h"
+#include "s600_runtime.h"
 
 namespace at {
 namespace native {
@@ -65,15 +66,23 @@ void CopyElem(const Tensor& dst, int64_t doff, const Tensor& src,
 
 void FillConst(const Tensor& t, const at::Scalar& value) {
   const int64_t n = t.numel();
+  const auto shape = t.sizes().vec();
+  const auto eff = elem::EffStrides(t, shape);
   if (elem::IsFloatType(t.scalar_type())) {
     const double v = value.toDouble();
-    for (int64_t i = 0; i < n; ++i) elem::WriteD(t, i, v);
+    for (int64_t i = 0; i < n; ++i) {
+      elem::WriteD(t, elem::Offset(i, shape, eff), v);
+    }
   } else if (elem::IsBoolType(t.scalar_type())) {
     const bool v = value.toBool();
-    for (int64_t i = 0; i < n; ++i) elem::WriteB(t, i, v);
+    for (int64_t i = 0; i < n; ++i) {
+      elem::WriteB(t, elem::Offset(i, shape, eff), v);
+    }
   } else if (elem::IsIntType(t.scalar_type())) {
     const int64_t v = value.toLong();
-    for (int64_t i = 0; i < n; ++i) elem::WriteI(t, i, v);
+    for (int64_t i = 0; i < n; ++i) {
+      elem::WriteI(t, elem::Offset(i, shape, eff), v);
+    }
   } else {
     TORCH_CHECK(false, "s600ops: fill does not support dtype ",
                 t.scalar_type());
@@ -430,7 +439,7 @@ Tensor WhereSelfImpl(const Tensor& condition, const Tensor& self,
               "s600ops: where has no flagos value operand");
   at::ScalarType out_dtype;
   if (self.device().is_privateuseone() && other.device().is_privateuseone()) {
-    out_dtype = at::promote_types(self.scalar_type(), other.scalar_type());
+    out_dtype = c10::promoteTypes(self.scalar_type(), other.scalar_type());
   } else {
     out_dtype = dev_ref.scalar_type();
   }
@@ -621,29 +630,33 @@ Tensor BitwiseTensorImpl(const Tensor& self, const Tensor& other, int mode,
                          const char* op) {
   elem::CheckDevice(self, op);
   elem::CheckDevice(other, op);
-  TORCH_CHECK(elem::IsIntType(self.scalar_type()) ||
-                  elem::IsBoolType(self.scalar_type()),
-              "s600ops: ", op, " expects integer/bool, got ",
-              self.scalar_type());
-  TORCH_CHECK(self.scalar_type() == other.scalar_type() ||
-                  (other.device().is_cpu() && other.numel() <= 1),
-              "s600ops: ", op, " dtype mismatch: ", self.scalar_type(), " vs ",
-              other.scalar_type());
+  TORCH_CHECK((elem::IsIntType(self.scalar_type()) ||
+               elem::IsBoolType(self.scalar_type())) &&
+                  (elem::IsIntType(other.scalar_type()) ||
+                   elem::IsBoolType(other.scalar_type())),
+              "s600ops: ", op, " expects integer/bool operands, got ",
+              self.scalar_type(), " and ", other.scalar_type());
+  const Tensor& dev_ref =
+      self.device().is_privateuseone() ? self : other;
+  const at::ScalarType out_dtype =
+      c10::promoteTypes(self.scalar_type(), other.scalar_type());
   const auto out_shape = elem::BroadcastShape({&self, &other});
-  Tensor out = at::empty(out_shape, self.options());
+  Tensor out = at::empty(out_shape, dev_ref.options().dtype(out_dtype));
   const int64_t n = out.numel();
   if (n == 0) return out;
   const auto es = elem::EffStrides(self, out_shape);
   const auto eo = elem::EffStrides(other, out_shape);
-  const bool bl = elem::IsBoolType(self.scalar_type());
+  const bool out_bool = out_dtype == at::kBool;
   for (int64_t i = 0; i < n; ++i) {
     const int64_t os = elem::Offset(i, out_shape, es);
     const int64_t oo = elem::Offset(i, out_shape, eo);
-    if (bl) {
+    if (out_bool) {
       const bool a = elem::ReadB(self, os);
       const bool b = elem::ReadB(other, oo);
       elem::WriteB(out, i, mode == 0 ? (a | b) : (a & b));
     } else {
+      // Mixed int/bool (or int widths): bool reads as 0/1, then bitwise in
+      // the promoted integer type (torch: int64 & bool -> int64).
       const int64_t a = elem::ReadI(self, os);
       const int64_t b = elem::ReadI(other, oo);
       elem::WriteI(out, i, mode == 0 ? (a | b) : (a & b));
@@ -771,14 +784,42 @@ Tensor ArgmaxImpl(const Tensor& self, std::optional<int64_t> dim,
       }
     }
   }
-  auto better = [&](const Tensor& t, int64_t ia, int64_t ib) {
-    return flt ? elem::ReadD(t, ia) > elem::ReadD(t, ib)
-               : elem::ReadI(t, ia) > elem::ReadI(t, ib);
+  const void* data = src.const_data_ptr();
+  const auto st = src.scalar_type();
+  // Reading flag-0 (uncached) device memory element by element is ~85 ns per
+  // f32; stage large contiguous inputs through a cacheable buffer first.
+  std::vector<uint8_t> staged;
+  if (n > 1024 &&
+      (st == at::kFloat || st == at::kHalf || st == at::kLong ||
+       st == at::kInt)) {
+    staged.resize(static_cast<size_t>(n) *
+                  static_cast<size_t>(src.element_size()));
+    std::memcpy(staged.data(), data, staged.size());
+    data = staged.data();
+  }
+  auto better = [&](int64_t ia, int64_t ib) -> bool {
+    switch (st) {
+      case at::kFloat:
+        return static_cast<const float*>(data)[ia] >
+               static_cast<const float*>(data)[ib];
+      case at::kHalf:
+        return static_cast<const c10::Half*>(data)[ia] >
+               static_cast<const c10::Half*>(data)[ib];
+      case at::kLong:
+        return static_cast<const int64_t*>(data)[ia] >
+               static_cast<const int64_t*>(data)[ib];
+      case at::kInt:
+        return static_cast<const int32_t*>(data)[ia] >
+               static_cast<const int32_t*>(data)[ib];
+      default:
+        return flt ? elem::ReadD(src, ia) > elem::ReadD(src, ib)
+                   : elem::ReadI(src, ia) > elem::ReadI(src, ib);
+    }
   };
   if (!dim.has_value()) {
     int64_t best = 0;
     for (int64_t i = 1; i < n; ++i) {
-      if (better(src, i, best)) best = i;
+      if (better(i, best)) best = i;
     }
     Tensor out = at::empty(out_shape, src.options().dtype(at::kLong));
     elem::WriteI(out, 0, best);
@@ -796,7 +837,7 @@ Tensor ArgmaxImpl(const Tensor& self, std::optional<int64_t> dim,
       int64_t best_idx = o * dim_len * inner + k;
       for (int64_t j = 1; j < dim_len; ++j) {
         const int64_t idx = (o * dim_len + j) * inner + k;
-        if (better(src, idx, best_idx)) {
+        if (better(idx, best_idx)) {
           best_idx = idx;
           best = j;
         }
@@ -814,12 +855,39 @@ Tensor MaxImpl(const Tensor& self) {
   const int64_t n = src.numel();
   TORCH_CHECK(n > 0, "s600ops: max on an empty tensor");
   const bool flt = elem::IsFloatType(src.scalar_type());
+  const void* data = src.const_data_ptr();
+  const auto st = src.scalar_type();
+  std::vector<uint8_t> staged;
+  if (n > 1024 &&
+      (st == at::kFloat || st == at::kHalf || st == at::kLong ||
+       st == at::kInt)) {
+    staged.resize(static_cast<size_t>(n) *
+                  static_cast<size_t>(src.element_size()));
+    std::memcpy(staged.data(), data, staged.size());
+    data = staged.data();
+  }
+  auto better = [&](int64_t a, int64_t b) -> bool {
+    switch (st) {
+      case at::kFloat:
+        return static_cast<const float*>(data)[a] >
+               static_cast<const float*>(data)[b];
+      case at::kHalf:
+        return static_cast<const c10::Half*>(data)[a] >
+               static_cast<const c10::Half*>(data)[b];
+      case at::kLong:
+        return static_cast<const int64_t*>(data)[a] >
+               static_cast<const int64_t*>(data)[b];
+      case at::kInt:
+        return static_cast<const int32_t*>(data)[a] >
+               static_cast<const int32_t*>(data)[b];
+      default:
+        return flt ? elem::ReadD(src, a) > elem::ReadD(src, b)
+                   : elem::ReadI(src, a) > elem::ReadI(src, b);
+    }
+  };
   int64_t best = 0;
   for (int64_t i = 1; i < n; ++i) {
-    if (flt ? elem::ReadD(src, i) > elem::ReadD(src, best)
-            : elem::ReadI(src, i) > elem::ReadI(src, best)) {
-      best = i;
-    }
+    if (better(i, best)) best = i;
   }
   Tensor out = at::empty({}, src.options());
   if (flt) elem::WriteD(out, 0, elem::ReadD(src, best));
@@ -850,14 +918,44 @@ std::tuple<Tensor, Tensor> MaxDimImpl(const Tensor& self, int64_t dim,
   for (int64_t i = 0; i < d; ++i) outer *= shape[static_cast<size_t>(i)];
   const int64_t dim_len = shape[static_cast<size_t>(d)];
   const bool flt = elem::IsFloatType(src.scalar_type());
+  const void* data = src.const_data_ptr();
+  const auto st = src.scalar_type();
+  std::vector<uint8_t> staged;
+  const int64_t total = src.numel();
+  if (total > 1024 &&
+      (st == at::kFloat || st == at::kHalf || st == at::kLong ||
+       st == at::kInt)) {
+    staged.resize(static_cast<size_t>(total) *
+                  static_cast<size_t>(src.element_size()));
+    std::memcpy(staged.data(), data, staged.size());
+    data = staged.data();
+  }
+  auto better = [&](int64_t a, int64_t b) -> bool {
+    switch (st) {
+      case at::kFloat:
+        return static_cast<const float*>(data)[a] >
+               static_cast<const float*>(data)[b];
+      case at::kHalf:
+        return static_cast<const c10::Half*>(data)[a] >
+               static_cast<const c10::Half*>(data)[b];
+      case at::kLong:
+        return static_cast<const int64_t*>(data)[a] >
+               static_cast<const int64_t*>(data)[b];
+      case at::kInt:
+        return static_cast<const int32_t*>(data)[a] >
+               static_cast<const int32_t*>(data)[b];
+      default:
+        return flt ? elem::ReadD(src, a) > elem::ReadD(src, b)
+                   : elem::ReadI(src, a) > elem::ReadI(src, b);
+    }
+  };
   for (int64_t o = 0; o < outer; ++o) {
     for (int64_t k = 0; k < inner; ++k) {
       int64_t best_idx = o * dim_len * inner + k;
       int64_t best = 0;
       for (int64_t j = 1; j < dim_len; ++j) {
         const int64_t idx = (o * dim_len + j) * inner + k;
-        if (flt ? elem::ReadD(src, idx) > elem::ReadD(src, best_idx)
-                : elem::ReadI(src, idx) > elem::ReadI(src, best_idx)) {
+        if (better(idx, best_idx)) {
           best_idx = idx;
           best = j;
         }
@@ -1052,6 +1150,40 @@ Tensor SumDimIntlistKernelBpu(const Tensor& self,
                               at::OptionalIntArrayRef dim, bool keepdim,
                               std::optional<at::ScalarType> dtype) {
   return SumDimIntlistImpl(self, dim, keepdim, dtype);
+}
+
+at::Tensor MulScalarKernelBpu(const at::Tensor& self,
+                              const at::Scalar& other) {
+  return ::flagos::bpu::s600::BinaryScalar(
+      self, other, 1.0, false, {"binary", "mul", nullptr},
+      {"f16.binary", "mul", nullptr});
+}
+
+at::Tensor AddScalarKernelBpu(const at::Tensor& self, const at::Scalar& other,
+                              const at::Scalar& alpha) {
+  return ::flagos::bpu::s600::BinaryScalar(
+      self, other, alpha, false, {"binary", "add", nullptr},
+      {"f16.binary", "add", nullptr});
+}
+
+at::Tensor SubScalarKernelBpu(const at::Tensor& self, const at::Scalar& other,
+                              const at::Scalar& alpha) {
+  return ::flagos::bpu::s600::BinaryScalar(
+      self, other, alpha, false, {"binary", "sub", nullptr},
+      {"f16.binary", "sub", nullptr});
+}
+
+at::Tensor DivScalarKernelBpu(const at::Tensor& self,
+                              const at::Scalar& other) {
+  return ::flagos::bpu::s600::BinaryScalar(
+      self, other, 1.0, false, {"736", "mul", "rec"}, {nullptr, nullptr, nullptr});
+}
+
+at::Tensor RsubScalarKernelBpu(const at::Tensor& self, const at::Scalar& other,
+                               const at::Scalar& alpha) {
+  return ::flagos::bpu::s600::BinaryScalar(
+      self, other, alpha, true, {"binary", "sub", nullptr},
+      {"f16.binary", "sub", nullptr});
 }
 
 }  // namespace flagos

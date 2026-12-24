@@ -111,6 +111,11 @@ at::Tensor MeanDimKernelBpu(const at::Tensor& self, at::OptionalIntArrayRef dim,
 at::Tensor SafeSoftmaxKernelBpu(const at::Tensor& self, int64_t dim, std::optional<at::ScalarType> dtype);
 at::Tensor SoftmaxKernelBpu(const at::Tensor& self, int64_t dim, bool half_to_float);
 at::Tensor BmmKernelBpu(const at::Tensor& self, const at::Tensor& mat2);
+at::Tensor MulScalarKernelBpu(const at::Tensor& self, const at::Scalar& other);
+at::Tensor AddScalarKernelBpu(const at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha);
+at::Tensor SubScalarKernelBpu(const at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha);
+at::Tensor DivScalarKernelBpu(const at::Tensor& self, const at::Scalar& other);
+at::Tensor RsubScalarKernelBpu(const at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha);
 }  // namespace flagos
 }  // namespace native
 }  // namespace at

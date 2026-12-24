@@ -132,13 +132,15 @@ the kind/op.
 
 ## Coverage
 
-`codegen_bpu.py` currently emits **78 registered aten names**: 34 elementwise
-names (21 generic unary, 8 generic binary, 5 special), 40 small/native
-companion names (`EXTRA`), and 4 reduce/softmax/bmm names. The elementwise
+`codegen_bpu.py` currently emits **83 registered aten names**: 34 elementwise
+names (21 generic unary, 8 generic binary, 5 special), 45 small/native
+companion names (`EXTRA`: the 40 enum/index/copy/compare/reduction names, 5
+scalar overloads `mul/add/sub/div/rsub.Scalar`), and 4 reduce/softmax/bmm
+names. The elementwise
 f32 set is 33 ops; the 34th name is `pow.Tensor_Scalar` alongside
 `pow.Tensor_Tensor`. The full `EXTRA` list lives in
 `scripts/codegen/codegen_bpu.py`; `torch_fl/configs/backends_drobotics.conf`
-is regenerated from `bpu_register.inc` and routes all 78.
+is regenerated from `bpu_register.inc` and routes all 83.
 
 | op | f32 kind/op | f16 kind/op | notes |
 |---|---|---|---|
@@ -167,7 +169,7 @@ match.
 
 | group | aten names | implementation |
 |---|---|---|
-| matmul | `mm` | TAE fp16 hi/lo int8 `s600_tae_mm_f16`; M ∈ {1,16}; shapes from `s600_tae_mm_f16_supported` (Qwen3-0.6B projections + lm_head). `A` f16 contiguous; `B` either contiguous K×N (`b_nk=0`) or the transpose view of an N×K contiguous weight (`b_nk=1`, `nn.Linear`). The prepared weight is cached (LRU 64) by `(data_ptr, K, N, b_nk)` with a strong reference to the weight Tensor, so a freed weight cannot alias a later allocation; cache eviction calls `s600_tae_mm_f16_weight_free`. Non-f16, non-2D, M∉{1,16}, unsupported K/N or odd B strides raise. |
+| matmul | `mm` | TAE fp16 hi/lo int8 `s600_tae_mm_f16`; M ∈ {1,16}; shapes from `s600_tae_mm_f16_supported` (Qwen3-0.6B projections + lm_head). `A` f16 contiguous; `B` either contiguous K×N (`b_nk=0`) or the transpose view of an N×K contiguous weight (`b_nk=1`, `nn.Linear`). The prepared weight is cached (LRU 256, covering a full Qwen3-0.6B model's 196 projection weights plus lm_head) by `(data_ptr, K, N, b_nk)` with a strong reference to the weight Tensor, so a freed weight cannot alias a later allocation; cache eviction calls `s600_tae_mm_f16_weight_free`. Non-f16, non-2D, M∉{1,16}, unsupported K/N or odd B strides raise. |
 | embedding / gather | `embedding`, `index_select` | row copy from the f16/f32 table into `at::empty` on the device; i64/i32 indices; `index_select` dim=0 only; `embedding` ignores padding/grad flags (forward semantics). |
 | concat | `cat` | f16/f32/i64/bool, any dim; non-contiguous inputs are made contiguous via the native device copy; a legacy 1-D empty `(0,)` is skipped like torch does (Qwen3 prefill KV-cache update). |
 | constants | `arange` (+ `.start`, `.start_step`), `ones`, `zeros`, `full`, `scalar_tensor`, `lift_fresh`, `fill_.Scalar`, `zero_` | write host-mapped device memory directly; `arange` supports int64/int32/int16/floating, exact integer length; dtype/device defaults follow torch. |
@@ -175,7 +177,7 @@ match.
 | compare / bool | `le`/`lt`/`eq`/`ne` Tensor & Scalar, `any`, `any.dim`, `all`, `all.dim` | f16/f32/int64/int32/bool; broadcast; bool output; keepdim handled. |
 | set / bitwise / scan | `isin.Tensor_Tensor`, `bitwise_or.Tensor`, `bitwise_and.Tensor`, `bitwise_not`, `cumsum` | i64/f16/f32 for isin; bool/byte/int bitwise; cumsum supports i64/int32/f16/f32 with optional dtype. |
 | sampling reductions | `argmax`, `max`, `max.dim`, `sum`, `sum.dim_IntList` | linear scan in C++ over host-mapped device memory; `argmax`/`max`/`sum` handle the small Qwen3 sampling tensors (including `[1, 151936]` float32 argmax, ~1 ms); this is documented as a host-side native op, not a VPU kernel. |
-| integer elementwise | `add.Tensor`, `sub.Tensor`, `mul.Tensor`, `div.Tensor`, `maximum`, `minimum`, `remainder.Tensor` on integer dtypes | C++ loop in the binary path (`BinaryInt`); float dtypes keep using the VPU kernels. |
+| integer/bool elementwise | `add.Tensor`, `sub.Tensor`, `mul.Tensor`, `div.Tensor`, `maximum`, `minimum`, `remainder.Tensor` on integer/bool dtypes | C++ loop in the binary path (`BinaryInt`); promotes mixed int/bool operands like torch (`int64 & bool -> int64`, `int64 * bool -> int64`, bool add/mul/and/or); float dtypes keep using the VPU kernels. |
 
 These ops deliberately do not dispatch another torch op and never copy to a
 CPU tensor; they operate on the `flagos` storage directly (which is
@@ -293,55 +295,144 @@ Every failure mode raises `c10::Error` with the op, shape and dtype:
 Ops that have no native kernel (for example `mish`, `fmod`, `topk`, `sort`,
 `multinomial`, `lp_pool2d`, ...) are not claimed by this layer; they hit
 torch_fl's existing boxed `cpu_fallback`. The Qwen3 prefill/decode set is
-covered by the 78 registered names above; use the audit script to see whether
+covered by the 83 registered names above; use the audit script to see whether
 a new model emits something outside it.
 
 ## Qwen3-0.6B fp16 audit
 
-Board `s600-ops f86d681` (large buckets to 49152, f16 silu, TAE fp16 mm,
-runtime multi-session fix). The audit script is
-`~/s600native_work/native_gap_probe.py`; `--strict` stops at the first
-unregistered op or native `TORCH_CHECK` (no audit fallback), which is the
-strict no-CPU-fallback contract.
+The audit script is `~/s600native_work/native_gap_probe.py`. `--strict`
+stops at the first unregistered op or native `TORCH_CHECK` (no audit
+fallback), and the run is also checked with `FLAGOS_LOG=fallback` so any
+boxed `cpu_fallback` would be printed. The model is `Qwen3-0.6B` (fp16),
+prefill 16 tokens + one decode step, greedy.
 
-Progress on the strict path (prefill, 16 tokens):
+Board result with `s600-ops f8bc2cf` (large buckets to 49152, f16 silu, TAE
+fp16 mm, runtime shared-image fix, VPU reduce/softmax/bmm helpers):
 
-1. Before the 78-op layer (only elementwise), the first failures were
-   `embedding` (boxed fallback), `arange`, then int64 `add`, then bucket
-   limits on `pow`/`cos`/`silu`/`mm`.
-2. With this branch + `f86d681`, a strict prefill run reaches
-   **`mean.dim`** with every op before it native:
-   `embedding`, `arange`, int64 `add.Tensor`, `mul.Tensor`, `cat.default`,
-   `cos`, `sin`, `pow.Tensor_Scalar` (RMSNorm square), and then the RMSNorm
-   variance. `mm` and f16 `silu` are also covered (the earlier audit's
-   `mm`/`silu` gaps are gone); large buckets fixed the 16384/32768/49152
-   shapes.
-3. The remaining gap on `f86d681` is that the VPU reduce/softmax/bmm helpers
-   (`s600_vpu_reduce_f32`, `s600_vpu_row_softmax_f32`,
-   `s600_vpu_bmm_f32`) are not yet in the committed library; the runtime
-   raises `libs600ops is missing s600_vpu_reduce_f32 (needed by mean.dim)`.
-   `s600_reduce.cc` is wired and its tests are skipped until the symbol is
-   present. Once a library with those symbols is synced, the same strict probe
-   should move through `mean.dim` to `bmm`/`_safe_softmax`; the unregistered
-   `mean.dim`/`bmm`/`_safe_softmax` entries from the old audit are therefore
-   the only expected remaining items, plus anything the generate sampling
-   loop reveals.
+- **Strict prefill + decode + greedy generate(4) passes with zero CPU
+  fallback:** `error: None`, `FLAGOS_LOG=fallback` printed 0
+  `[flagos cpu_fallback]` lines. `prefill_top1=13`, `decode_top1=576`,
+  matching the CPU fp16 reference; generate produced
+  `[13, 576, 11652, 374]`. The generate loop exercised the native
+  `argmax`/`max`/`isin`/comparisons/bitwise/`any`/`all`/`cumsum`/
+  `masked_fill`/`rsub.Scalar`/int64-bool promotion paths as well
+  (`rsub.Scalar` and `mul.Scalar` were the only composite rows; both now
+  decompose to native kernels).
+- Top-level dispatch audit: 140 native rows + 7 composite rows
+  (`mul.Scalar`/`rsub.Scalar`, which decompose to native kernels). Every
+  Qwen3-0.6B prefill/decode op is now native:
+  `embedding`, `arange`, `cat`, `cos`/`sin`, `pow.Tensor_Scalar`,
+  `mean.dim`, `rsqrt`, `mul`/`add`/`neg`, `mm`, `silu` (f16),
+  `bmm`, `_safe_softmax`, plus the view/copy metadata ops.
+- **First-call cost:** prefill took **171 s**, almost entirely TAE weight
+  preparation inside the first `mm` of each of the 196 projection weights
+  (and 43.6 s for the `lm_head` weight alone). The LRU-256 cache keeps a full
+  model's weights, so the following decode step took ~7 s in the same
+  process. A second process pays the preparation again; a cached/warmed
+  process does not. This is a TAE `s600_tae_mm_f16_weight_prepare` cost, not
+  a kernel-run cost (warm `mm` is 5.7–6.9 ms for 1024×{1024,2048,3072} and
+  19 ms for lm_head at M=16).
+
+Before this layer (only the 34 elementwise ops), the strict path stopped at
+`embedding` (boxed fallback), then `arange`, int64 `add`, and the old
+1024/2048 bucket limits. Those are all covered now; f16 `silu` uses the fused
+`f16.unary560` silu program (buckets 3072/16384/49152).
 
 ## Tests
 
-Board result with `f86d681`:
+Board result with `f8bc2cf`:
 
 ```
 pytest tests/unit/bpu/test_s600_native.py -q
-240 passed, 3 skipped, 14 warnings in 5.69s
+248 passed, 14 warnings in 5.81s
+
+pytest tests/unit/bpu/ -q        # clean HOME/PYTHONPATH (see note)
+336 passed, 15 skipped, 32 warnings in 13.68s
 ```
 
-The 3 skips are `mean.dim`/`_safe_softmax`/`bmm`, which require the not-yet
-committed high-level VPU helpers; all small ops, `mm`, f16 `silu`, large
-buckets (f32 16384/32768, f16 3072/16384/49152) and the existing 228
-elementwise tests ran and passed. Host pure-Python tests
-(`test_conf_registration_consistency`, `test_gen_vendor_confs`, ...) pass with
-78 routes (`drobotics` 78 / `none` 1967).
+`test_s600_native.py` now includes the 228 elementwise tests, all small ops
+(embedding/index_select, cat, factories, mask/where/compare, any/all,
+isin/bitwise/cumsum, sampling reductions, int64 and bool binary), TAE `mm`
+(contiguous and transposed weights, cache hit, M=1/16, failure shapes), f16
+`silu` at 3072/16384/49152, large f32 buckets (16384/32768), `mean.dim`,
+`_safe_softmax`/`_softmax`, `bmm`, and the Qwen3 broadcast/non-contiguous
+shapes. `tests/unit/bpu/test_x86_env.py` assumes no `~/box64-src/x64lib` and
+no pre-set `PYTHONPATH`; the 2 environment-sensitive cases pass with a clean
+`HOME`/`PYTHONPATH`.
+
+Host pure-Python tests (`test_conf_registration_consistency`,
+`test_gen_vendor_confs`, `test_setup_build`, ...) pass with 83 routes
+(`drobotics` 83 / `none` 1962).
+
+## Performance (Qwen3-0.6B, board)
+
+All numbers below are unprofiled `time.perf_counter` around a Qwen3-0.6B
+fp16 prefill(16 tokens) / decode step on the board, `s600-ops 09e3399`
+(merged bmm) with the TAE `mm` optimization not yet in the library. The
+per-op table is a `TorchDispatchMode` profile; its total is ~15% higher than
+the unprofiled wall time because it measures every top-level op in Python.
+
+| phase | before elementwise work | after (this branch) |
+|---|---|---|
+| first prefill (TAE weight prepare) | 171.3 s | 169.2 s (TAE side, unchanged) |
+| warm prefill (16 tokens) | 4.02 s | **1.88 s** |
+| decode step | 1.54–1.70 s | **0.85–0.87 s** |
+| `argmax` [1,151936] f32 | 12.8 ms | **0.57 ms** |
+
+Decode profile after the changes (`mm`/`bmm` are library-side and still
+being optimized by their owners):
+
+| op | n | total | avg |
+|---|---:|---:|---:|
+| `mm` | 197 | 350.0 ms | 1.78 ms |
+| `mul.Tensor` | 369 | 110.4 ms | 299 µs |
+| `bmm` | 56 | 74.4 ms | 1.33 ms |
+| `add.Tensor` | 226 | 61.7 ms | 273 µs |
+| `mul.Scalar` | 56 | 41.8 ms | 747 µs |
+| `_safe_softmax` | 28 | 37.9 ms | 1.35 ms |
+| `mean.dim` | 113 | 34.0 ms | 301 µs |
+| `clone` (native copy) | 56 | 31.8 ms | 568 µs |
+| `pow.Tensor_Scalar` | 113 | 29.8 ms | 264 µs |
+| `_to_copy` (native cast) | 369 | 29.1 ms | 79 µs |
+| `rsqrt` | 113 | 27.3 ms | 242 µs |
+| `neg` | 56 | 18.1 ms | 324 µs |
+| `silu` (f16) | 28 | 9.5 ms | 341 µs |
+| `cat` | 113 | 7.9 ms | 70 µs |
+
+What changed on the elementwise/small-op side:
+
+- **Copy path for all elementwise buckets.** The largest VPU bucket is 49152
+  elements (192 KB f32). In a model-like rotating-output microbenchmark, ext
+  with 4 bindings missed and rebound on every op (~620–650 µs/op for
+  1024–49152 elements), while `s600_run` with its fixed device buffers cost
+  ~210 µs (4 KB), ~335 µs (64 KB), ~400 µs (96 KB) and ~600 µs (192 KB).
+  `s600_runtime` now defaults to the copy path when the bucket is
+  `<= FLAGOS_S600_COPY_MAX_BYTES` (default 256 KB, i.e. every current
+  elementwise op); set it to `0` to force ext. This alone cut decode from
+  ~1.55 s to ~1.25 s (old bmm).
+- **Native scalar overloads.** `mul.Scalar`, `add.Scalar`, `sub.Scalar`,
+  `div.Scalar`, `rsub.Scalar` are registered on `PrivateUse1`; they no longer
+  go composite `scalar_tensor -> broadcast -> mul.Tensor`. The scalar value is
+  materialised once into a cached bucket buffer (keyed by dtype, kernel,
+  bucket, value bits) and `rsub`/`alpha` handling is done by the C++ runtime.
+- **Faster broadcast/scalar materialisation.** `FillScratch` now walks an
+  odometer instead of doing `/` and `%` per element on the uncached BPU
+  mapping (~50 ns/element before); scratch no longer zeroes padding (only
+  pointwise element `i` is observable; `neg`'s implicit zero operand is still
+  zeroed); a contiguous input whose storage is bucket-padded is passed
+  directly to the kernel even when `n < bucket`.
+- **Argmax staging.** Reading a 608 KB flag-0 buffer element by element cost
+  ~85 ns/element. `argmax`/`max`/`max.dim` now `memcpy` large inputs into a
+  cacheable staging buffer before the scan (12.8 ms → 0.57 ms for the
+  `[1,151936]` logits row).
+- `pow.Tensor_Scalar(x, 2)` is the existing single binary `mul` kernel
+  (`{self, self}`), not an extra dispatch.
+
+Host-side allocation is already handled by `CachingDeviceAllocator`
+(`at::empty` measured ~6 µs in steady state), so no separate device-buffer
+pool was added; the remaining decode time is dominated by the per-op VPU
+kernel floor (~155 µs × ~1000 elementwise ops) plus the library `mm`/`bmm`
+and native `clone`/`_to_copy` copies.
 
 ## Previous integration (historical)
 

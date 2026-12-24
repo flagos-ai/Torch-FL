@@ -43,11 +43,12 @@ in `csrc/aten/backends/bpu/generated/bpu_register.inc`.
   therefore zero-copy. The old UCP allocator cannot be registered with libbpu
   (`hb_bpu_mem_register` fails to import the physical range); see
   [s600ops.md](s600ops.md) for the board probe.
-- **Coverage:** 78 aten names — 34 elementwise names (33 f32 ops plus
-  `pow.Tensor_Scalar`, with an f16 subset including f16 `silu`), 40 small
+- **Coverage:** 83 aten names — 34 elementwise names (33 f32 ops plus
+  `pow.Tensor_Scalar`, with an f16 subset including f16 `silu`), 45 small
   native ops (embedding/index_select, cat, factories, mask/where/compare,
-  bitwise/isin/cumsum, sampling reductions, integer binary), and `mm`,
-  `mean.dim`, `_safe_softmax`/`_softmax`, `bmm`. Unsupported
+  bitwise/isin/cumsum, sampling reductions, integer/bool binary, and native
+  `mul/add/sub/div/rsub.Scalar`), and `mm`, `mean.dim`,
+  `_safe_softmax`/`_softmax`, `bmm`. Unsupported
   dtype/shape/parameter combinations raise `TORCH_CHECK` instead of crossing
   to the CPU.
 - **Broadcast / non-contiguous:** handled in C++ by materialising into a

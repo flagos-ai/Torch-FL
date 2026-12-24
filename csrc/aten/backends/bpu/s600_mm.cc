@@ -85,7 +85,11 @@ struct CachedWeight {
 struct WeightCache {
   std::unordered_map<std::string, CachedWeight> entries;
   std::list<std::string> lru;
-  size_t max_entries = 64;
+  // Qwen3-0.6B has 196 projection weights + lm_head; keep a full model's
+  // worth so decode/generate reuse the prepared weights instead of
+  // re-quantising ~130 s per forward. Bounded so a long-running process with
+  // many distinct temporary weights still releases BPU memory.
+  size_t max_entries = 256;
 };
 
 WeightCache& GetCache() {

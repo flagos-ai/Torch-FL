@@ -58,6 +58,11 @@ at::Tensor Unary(const at::Tensor& self, const OpSignature& f32,
 at::Tensor Binary(const at::Tensor& self, const at::Tensor& other,
                   const at::Scalar& alpha, const OpSignature& f32,
                   const OpSignature& f16);
+// Scalar-second (or scalar-first for rsub) elementwise ops. Avoids the
+// composite scalar_tensor + broadcast materialisation for mul.Scalar etc.
+at::Tensor BinaryScalar(const at::Tensor& self, const at::Scalar& other,
+                        const at::Scalar& alpha, bool scalar_first,
+                        const OpSignature& f32, const OpSignature& f16);
 
 // Parameterised / special elementwise ops (the kernels are hand-written in
 // s600_special.cc and registered through the generated bpu_register.inc).

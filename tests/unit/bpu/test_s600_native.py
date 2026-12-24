@@ -503,6 +503,41 @@ def test_any_all_isin_bitwise_cumsum():
     assert torch.equal(torch.cumsum(x.to(DEV), 0).cpu(), torch.cumsum(x, 0))
 
 
+def test_bool_binary_ops():
+    a = torch.tensor([True, True, False, False])
+    b = torch.tensor([True, False, True, False])
+    assert torch.equal(torch.mul(a.to(DEV), b.to(DEV)).cpu(), a & b)
+    assert torch.equal(torch.add(a.to(DEV), b.to(DEV)).cpu(), a | b)
+    assert torch.equal(torch.maximum(a.to(DEV), b.to(DEV)).cpu(), a | b)
+    assert torch.equal(torch.minimum(a.to(DEV), b.to(DEV)).cpu(), a & b)
+    # 0-dim bool mul, the form HF generate uses for its stopping flags
+    assert torch.equal(
+        torch.mul(torch.tensor(True, device=DEV),
+                  torch.tensor(False, device=DEV)).cpu(),
+        torch.tensor(False),
+    )
+
+
+def test_mixed_int_bool_binary_promotion():
+    # HF generate multiplies an int64 tensor by a 0-dim bool tensor.
+    x = torch.arange(6, dtype=torch.int64).view(2, 3)
+    b = torch.tensor(True, dtype=torch.bool)
+    assert torch.equal(torch.mul(x.to(DEV), b.to(DEV)).cpu(), torch.mul(x, b))
+    assert torch.equal(
+        torch.mul(x.to(DEV), torch.tensor(False, dtype=torch.bool, device=DEV)).cpu(),
+        torch.zeros_like(x),
+    )
+
+
+def test_mixed_int_bool_bitwise():
+    x = torch.tensor([1, 2, 3], dtype=torch.int64)
+    b = torch.tensor([True, False, True])
+    assert torch.equal(torch.bitwise_and(x.to(DEV), b.to(DEV)).cpu(),
+                       torch.bitwise_and(x, b))
+    assert torch.equal(torch.bitwise_or(x.to(DEV), b.to(DEV)).cpu(),
+                       torch.bitwise_or(x, b))
+
+
 def test_sampling_reductions_and_int_binary():
     logits = torch.randn(1, 1000, dtype=torch.float32)
     dl = logits.to(DEV)
@@ -635,3 +670,29 @@ def test_large_buckets_up_to_49152():
     _close(torch.sin(x.to(DEV)), torch.sin(x), rtol=1e-5, atol=1e-5)
     q = torch.randn(1, 16, 16, 128, dtype=torch.float16)
     _close(torch.neg(q.to(DEV)), torch.neg(q), rtol=1e-3, atol=1e-3)
+
+
+def test_scalar_overloads_native():
+    for dtype in (torch.float32, torch.float16):
+        x = torch.randn(1, 16, 1024, dtype=dtype)
+        dx = x.to(DEV)
+        tol = 1e-5 if dtype == torch.float32 else 1e-3
+        _close(torch.mul(dx, 2.5), x * 2.5, rtol=tol, atol=tol)
+        _close(torch.add(dx, 2.5), x + 2.5, rtol=tol, atol=tol)
+        _close(torch.add(dx, 2.5, alpha=2), x + 5.0, rtol=tol, atol=tol)
+        _close(torch.sub(dx, 2.5), x - 2.5, rtol=tol, atol=tol)
+        _close(torch.sub(dx, 2.5, alpha=2), x - 5.0, rtol=tol, atol=tol)
+        _close(torch.rsub(dx, 2.5), 2.5 - x, rtol=tol, atol=tol)
+        _close(torch.rsub(dx, 2.5, alpha=2), 2.5 - 2.0 * x, rtol=tol, atol=tol)
+        if dtype == torch.float32:
+            _close(torch.div(dx, 2.0), x / 2.0, rtol=tol, atol=tol)
+        # small bucket (<= 64KB) uses the copy path; large uses ext
+        y = torch.randn(16384 * 2, dtype=dtype)
+        dy = y.to(DEV)
+        _close(torch.mul(dy, 2.5), y * 2.5, rtol=tol, atol=tol)
+    i = torch.arange(1, 9, dtype=torch.int64)
+    assert torch.equal(torch.mul(i.to(DEV), 3).cpu(), i * 3)
+    assert torch.equal(torch.add(i.to(DEV), 2).cpu(), i + 2)
+    assert torch.equal(torch.sub(i.to(DEV), 2).cpu(), i - 2)
+    assert torch.equal(torch.rsub(i.to(DEV), 10).cpu(), 10 - i)
+    assert torch.equal(torch.mul(i.to(DEV), True).cpu(), i)

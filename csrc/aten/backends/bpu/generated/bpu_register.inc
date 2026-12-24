@@ -101,3 +101,8 @@
   m.impl("_safe_softmax", ::at::native::flagos::SafeSoftmaxKernelBpu);
   m.impl("_softmax", ::at::native::flagos::SoftmaxKernelBpu);
   m.impl("bmm", ::at::native::flagos::BmmKernelBpu);
+  m.impl("mul.Scalar", ::at::native::flagos::MulScalarKernelBpu);
+  m.impl("add.Scalar", ::at::native::flagos::AddScalarKernelBpu);
+  m.impl("sub.Scalar", ::at::native::flagos::SubScalarKernelBpu);
+  m.impl("div.Scalar", ::at::native::flagos::DivScalarKernelBpu);
+  m.impl("rsub.Scalar", ::at::native::flagos::RsubScalarKernelBpu);
