@@ -206,6 +206,21 @@ def test_masked_fill_preserves_the_runtime_value(tensor_value, inplace):
 
 
 @pytest.mark.anyplatform
+def test_fake_fill_preserves_metadata():
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+
+    device = torch.ones((3, 4), device="flagos:0")
+    with FakeTensorMode() as mode:
+        fake = mode.from_tensor(device)
+        assert fake.zero_() is fake
+        assert fake.fill_(2) is fake
+        assert isinstance(fake, FakeTensor)
+        assert fake.device == device.device
+        assert fake.shape == device.shape
+    torch.testing.assert_close(device.cpu(), torch.ones(3, 4))
+
+
+@pytest.mark.anyplatform
 def test_sdpa_propagates_fake_tensor_metadata():
     from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 

@@ -452,6 +452,11 @@ def _resolve_config_patches(
     if platform == "gcu":
         patches.setdefault("triton.max_tiles", 1)
 
+    # Preserve eager BF16 rounding between fused pointwise operations. Keeping
+    # FP32 intermediates here changes MetaX sequence classification scores.
+    if platform == "metax":
+        patches.setdefault("emulate_precision_casts", True)
+
     # CUDA graphs need torch.cuda.CUDAGraph, a dummy base class in the CPU torch
     # wheel ("Tried to instantiate dummy base class CUDAGraph"). mode=
     # "max-autotune" turns them on, so force them back off.
