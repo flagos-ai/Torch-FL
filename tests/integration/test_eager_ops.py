@@ -73,7 +73,7 @@ def assert_exact(actual, expected):
 @pytest.mark.parametrize("shape", [(), (2, 3)], ids=["rank_zero", "rank_two"])
 @pytest.mark.parametrize("tensor_value", [False, True], ids=["scalar", "tensor"])
 @pytest.mark.parametrize("inplace", [False, True])
-def test_hygon_masked_fill_hits_typed_host(require_ops, shape, tensor_value, inplace):
+def test_hygon_masked_fill_hits_native_host(require_ops, shape, tensor_value, inplace):
     info = torch_fl._platform.build_info()
     if info.vendor != "hygon" or not info.native_hosts:
         pytest.skip("requires a Hygon Native Host wheel")
@@ -90,12 +90,34 @@ def test_hygon_masked_fill_hits_typed_host(require_ops, shape, tensor_value, inp
     expected = cpu.masked_fill(cpu_mask, cpu_value)
     hits = torch.ops.flagos.native_source_typed_hits
     before = hits("aten::" + schema)
+    launches = torch_fl.native_host.enqueue_origins()["native"]
     with torch.no_grad():
         actual = getattr(target, op)(mask, value)
 
-    assert hits("aten::" + schema) == before + 1
+    after = torch_fl.native_host.enqueue_origins()["native"]
+    assert any(
+        "masked_fill" in name and count > launches.get(name, 0)
+        for name, count in after.items()
+    )
+    if inplace and tensor_value:
+        assert hits("aten::" + schema) == before + 1
     assert (actual is target) == inplace
     assert_exact(actual, expected)
+
+
+@pytest.mark.parametrize("minlength", [0, 8])
+def test_hygon_bincount_hits_typed_host(minlength):
+    info = torch_fl._platform.build_info()
+    if info.vendor != "hygon" or not info.native_hosts:
+        pytest.skip("requires a Hygon Native Host wheel")
+    # The published host converts inp.max().item() to a runtime integer.
+    cpu = torch.tensor([0, 2, 2, 5])
+    value = cpu.to(DEVICE)
+    hits = torch.ops.flagos.native_source_typed_hits
+    before = hits("aten::bincount")
+    actual = torch.bincount(value, minlength=minlength)
+    assert hits("aten::bincount") == before + 1
+    assert_exact(actual, torch.bincount(cpu, minlength=minlength))
 
 
 @pytest.mark.skipif(
