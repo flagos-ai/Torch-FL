@@ -18,10 +18,7 @@ display_name: Hygon DCU
 setup_script: .github/scripts/set_env.sh
 setup_platform: hygon
 
-# Pinned CI image: DTK base plus the /opt/torch-fl-dcu-venv Python environment
-# used by set_env_hygon.sh. The script still falls back to creating a fresh venv
-# when the prebuilt one is absent, but the CI image should avoid network installs.
-ci_image: harbor.baai.ac.cn/flagos-dev/pytorch-plugin-fl:manual-20260816-dcu-ci
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-hygon-dtk26.04:2.3.0rc1@sha256:f9f8735f00c9719dbf731074a87cad95c72f2ef89116f7d4888f192e95701d3a
 
 runner_labels:
   - hg-8g-cicd-pytorch
@@ -36,6 +33,7 @@ paths_watch:
   - csrc/runtime/accelerator/nvidia/
   - csrc/runtime/allocator/backends/hygon_memory.h
   - .github/scripts/hooks/set_env_hygon.sh
+  - .github/scripts/check_hygon_runtime.sh
   - .github/scripts/set_env_hygon.sh
   - scripts/vendor/bundle_hygon_libtorch.sh
   - scripts/vendor/check_hygon_core_abi.py
@@ -50,19 +48,19 @@ paths_watch:
 container_volumes:
   - /usr/local/hyhal:/usr/local/hyhal:ro
 
-integration_environment: {}
-
-# The per-file unit suite executes CI checkout resolution with the real jq.
-# Reuse it when present; provision it before tests in older DCU images.
-integration_test_dependencies:
-  - >-
-    command -v jq >/dev/null 2>&1 ||
-    (apt-get update &&
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends jq)
+integration_environment:
+  FLAGCICD_NATIVE_HOST_DEFAULT: "1"
+  FLAGCICD_HYGON_FLAGGEMS_WORKERS: "8"
+  FLAGCICD_HYGON_OVERLAP_NATIVE_HOST: "1"
+  FLAGCICD_HYGON_PARALLEL_GROUPS: "1"
+  TORCH_FL_CI_NATIVE_HOST_CACHE: "1"
 
 # DCU is non-NVIDIA: expose the /dev/kfd and /dev/dri device nodes through
 # --privileged (mirrors the MetaX layout) instead of --gpus all.
+# Hide the image's editable compiler copies from the isolated wheel build.
 container_options: >-
+  --tmpfs /opt/flagtree:ro,size=1m
+  --tmpfs /opt/triton:ro,size=1m
   --privileged
   --ipc=host
   --shm-size=512g

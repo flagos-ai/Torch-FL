@@ -14,8 +14,23 @@
 
 #include <flagos.h>
 #include <acl/acl_rt.h>
+#include <atomic>
 
 #include "acl_stream.h"
+
+// The operator library and the native host launcher both use libflagos.
+// Keep one counter here even when the two callers load in separate scopes.
+namespace {
+std::atomic<uint64_t> aclnn_enqueues{0};
+}
+
+void at::native::flagos::ascend::CountAclnnEnqueue() {
+  aclnn_enqueues.fetch_add(1, std::memory_order_relaxed);
+}
+
+extern "C" FLAGOS_EXPORT uint64_t FlagosAscendAclnnEnqueueCount() {
+  return aclnn_enqueues.load(std::memory_order_relaxed);
+}
 
 Stream_t GetDefaultStreamForDevice(int device) {
   at::native::flagos::ascend::WaitForAscendEagerSubmissions();

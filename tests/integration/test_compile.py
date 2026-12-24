@@ -1067,7 +1067,8 @@ def test_musa_flagtree_binds_to_torch_fl_runtime():
     assert target is not None
     backend, capability, warp_size = target
     major, minor = flagtree_shim.get_musa_device_capability()
-    assert backend == "mthreads"
+    # The driver reports the device type, while FlagTree selects the vendor above.
+    assert backend == "musa"
     assert capability == major * 10 + minor
     assert warp_size == (32 if major > 2 else 128)
 
