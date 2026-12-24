@@ -22,3 +22,20 @@ def test_stable_sort_preserves_transposed_dense_layout(dtype):
         assert result.device == tensor.device
         assert result.stride() == baseline.stride()
         torch.testing.assert_close(result.cpu(), baseline, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("stable", [False, True])
+def test_sort_orders_float_values_and_indices(stable):
+    reference = torch.arange(66, dtype=torch.float32).reshape(2, 33)
+    if stable:
+        reference.remainder_(7)
+    tensor = reference.to("flagos")
+
+    options = {"stable": True} if stable else {}
+    expected = torch.sort(reference, dim=-1, descending=True, **options)
+    actual = torch.sort(tensor, dim=-1, descending=True, **options)
+    for result, baseline in zip(actual, expected):
+        assert result.device == tensor.device
+        torch.testing.assert_close(result.cpu(), baseline, rtol=0, atol=0)
+    torch.testing.assert_close(tensor.cpu(), reference, rtol=0, atol=0)
