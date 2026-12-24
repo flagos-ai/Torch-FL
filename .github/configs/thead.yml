@@ -1,0 +1,121 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+display_name: PPU
+
+setup_script: .github/scripts/set_env.sh
+setup_platform: thead
+
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.1.0:2.3.0rc1@sha256:408120289f8b101c79afd38a2d854c3d1a7debc9bb602321cf847461c2d3f73a
+
+runner_labels:
+  - flagcicd-810e
+
+# Platform-specific code selects this hardware lane on PRs.
+# Shared or unrecognized code selects every lane conservatively.
+paths_watch:
+  - torch_fl/accelerator/thead/
+  - torch_fl/configs/backends_thead.conf
+  # thead is a CUDA-ABI vendor: it ships no vendor kernel tree and no runtime of
+  # its own (FLAGOS_PLATFORM_RUNTIME_DIR is nvidia). The aten/backends/thead and
+  # runtime/accelerator/thead entries never matched a file; nvidia_memory.h is
+  # the allocator header it actually compiles.
+  - csrc/runtime/accelerator/nvidia/
+  - csrc/runtime/allocator/backends/nvidia_memory.h
+  - .github/scripts/check_thead_runtime.sh
+  - .github/scripts/ci/find_thead_cache_seed.py
+  - .github/scripts/prebuild_thead_profiler_cache.py
+  - .github/scripts/precompile_thead_hosts.py
+  - .github/scripts/precompile_thead_profiler.py
+  - .github/scripts/prepare_thead_cpu_cache.sh
+  - .github/scripts/run_thead_integration_groups.py
+  - .github/scripts/thead_profiler_cache.py
+  - .github/scripts/hooks/set_env_thead.sh
+  - .github/scripts/set_env_thead.sh
+  - scripts/vendor/bundle_thead_libtorch.sh
+
+container_volumes: []
+# The Qwen3 steps need a checkpoint, and the runner pod was the only place one
+# lived: this config mounted /mnt/cpfs/models/Qwen3-0.6B from the pod's host.
+# Every dsw-batch pod with that path is gone (the dsw-879514... run that still
+# carried it has no PPU result), so the mount now references nothing and the
+# job container comes up without /models at all. An empty list says so instead
+# of failing inside a runner-side docker create, where the error is invisible.
+# Restore the line -- and integration_environment's MODEL_PATH -- once the
+# checkpoint lives somewhere the pod can mount again.
+integration_environment:
+  FLAGCICD_NATIVE_HOST_DEFAULT: "1"
+  FLAGCICD_THEAD_OVERLAP_PROFILER: "1"
+
+# DSW authZ plugin denies --privileged / --ipc=host / --security-opt /
+# --cap-add (Aliyun DSW docs: "authorization denied by plugin authZ"). Mount
+# the AliXPU device nodes explicitly with --device instead (authZ allows it).
+# Three node classes: /dev/alixpu (base), /dev/alixpu_ctl (control),
+# /dev/alixpu_ppu0-15 (compute, 16 on the probed pod -- adjust if the runner
+# exposes a different count). Multi-card NCCL uses --shm-size shared memory,
+# not SysV IPC, so --ipc=host is not needed. GitHub Actions container.options
+# passes these verbatim to docker create, so the list must be static (no shell
+# $(ls ...) expansion).
+# Hide the image's stale FlagTree distribution from compiler subprocesses.
+# The pinned wheel and Triton helpers live in the job's isolated venv.
+container_options: >-
+  --tmpfs /opt/flagtree:ro,size=1m
+  --tmpfs /opt/triton:ro,size=1m
+  --shm-size=4g
+  --device=/dev/alixpu
+  --device=/dev/alixpu_ctl
+  --device=/dev/alixpu_ppu0
+  --device=/dev/alixpu_ppu1
+  --device=/dev/alixpu_ppu2
+  --device=/dev/alixpu_ppu3
+  --device=/dev/alixpu_ppu4
+  --device=/dev/alixpu_ppu5
+  --device=/dev/alixpu_ppu6
+  --device=/dev/alixpu_ppu7
+  --device=/dev/alixpu_ppu8
+  --device=/dev/alixpu_ppu9
+  --device=/dev/alixpu_ppu10
+  --device=/dev/alixpu_ppu11
+  --device=/dev/alixpu_ppu12
+  --device=/dev/alixpu_ppu13
+  --device=/dev/alixpu_ppu14
+  --device=/dev/alixpu_ppu15
+
+timeout_minutes: 60
+# The integration job also builds and tests the Native Host wheel.
+integration_timeout_minutes: 90
+# Release/manual wheel-build artifact; CI tests the wheel in the build job.
+wheel_artifact_name: wheel-ppu
+
+# What this platform's environment has to look like before any test runs, read
+# by the first step of .github/integration-manifest.yml through
+# .github/scripts/check_platform_environment.py. The vocabulary is documented on
+# that script; the values are this platform's.
+#
+environment_check:
+  torch_version_prefix: "2.10.0+cpu"
+  cuda_version: null
+  torch_path_forbidden:
+    - /opt/conda/
+  # The wheel uses CPU torch without the PPU libtorch bundle: that directory is how torch_fl
+  # identifies a PPU-core wheel, so a bundled one would make this stock +cpu
+  # wheel select the PPU libtorch and read cuda 13.0 (run 40168685639).
+  forbid_package_files:
+    - lib_thead/libtorch_cuda.so
+  require_build_kernels:
+    - flaggems
+  forbid_build_kernels:
+    - boxing
+  flagos_devices:
+    more_than: 0

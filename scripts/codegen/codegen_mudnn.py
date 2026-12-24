@@ -47,14 +47,14 @@ library rather than assumed:
     here only genuinely unmapped dtypes (complex, quantized) fall back.
 
 Generates:
-  - csrc/aten/backends/musa/generated/musa_kernels.cc
-      the kernels + REGISTER_IMPL_TO_DISPATCHER(..., Backend::kMusa, ...)
-  - csrc/aten/backends/musa/generated/musa_register.inc
+  - csrc/aten/backends/mthreads/generated/musa_kernels.cc
+      the kernels + REGISTER_IMPL_TO_DISPATCHER(..., Backend::kMthreads, ...)
+  - csrc/aten/backends/mthreads/generated/musa_register.inc
       the m.impl() subset for register.cc. MUSA registers PrivateUse1 ONLY for
       ops it has a kernel for; everything else stays unregistered and reaches
       the cpu_fallback (registering an op with no kernel behind it would instead
       hit the dispatcher's "backend not registered" check).
-  - appends `<op> = musa` to torch_fl/configs/backends_musa.conf
+  - appends `<op> = musa` to torch_fl/configs/backends_mthreads.conf
 """
 
 import argparse
@@ -69,12 +69,13 @@ from pathlib import Path
 # DECLARE_DISPATCHER in generated/ops.h exactly (else the build won't link).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from codegen_ops import schema_to_cpp_name  # noqa: E402
+from codegen_musa_foreach import emit as emit_foreach  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent.parent
-OUT_CC = REPO / "csrc/aten/backends/musa/generated/musa_kernels.cc"
-OUT_INC = REPO / "csrc/aten/backends/musa/generated/musa_register.inc"
+OUT_CC = REPO / "csrc/aten/backends/mthreads/generated/musa_kernels.cc"
+OUT_INC = REPO / "csrc/aten/backends/mthreads/generated/musa_register.inc"
 REGISTER_INC = REPO / "csrc/aten/generated/register.inc"
-CONF = REPO / "torch_fl/configs/backends_musa.conf"
+CONF = REPO / "torch_fl/configs/backends_mthreads.conf"
 
 # --------------------------------------------------------------------------
 # Op registry: schema op name -> (category, mudnn mode).
@@ -137,9 +138,9 @@ OPS = {
     # lowering only declares `float2bfloat16(float)`. Routed to `musa` in
     # NATIVE_TRITON_GAPS' spirit rather than patching FlagGems.
     #
-    # `mul_.Scalar` and `div_.Scalar` need no entry: ATen boxes the Scalar
-    # overloads into these Tensor ones, so a single kernel per op covers both
-    # forms -- measured, `a.mul_(2.0)` dispatches as `mul_.Tensor`.
+    # Scalar division can use the Tensor overload. Scalar multiplication has
+    # its own entry below so foreach weight decay can pass the multiplier
+    # directly to muDNN.
     "add_.Tensor": ("binary_alpha_inplace", "ADD_ALPHA"),
     "sub_.Tensor": ("binary_alpha_inplace", "SUB_ALPHA"),
     "mul_.Tensor": ("binary_inplace", "MUL"),
@@ -157,6 +158,7 @@ OPS = {
     # GCU has to stage these scalars into a full-size device tensor because the
     # topsaten scalar path fails in its driver; mudnn takes the scalar directly.
     "mul.Scalar": ("unary_scalar", "MUL"),
+    "mul_.Scalar": ("unary_scalar_inplace", "MUL"),
     "div.Scalar": ("unary_scalar", "TRUEDIV"),
     "pow.Tensor_Scalar": ("unary_scalar", "POW"),
     "remainder.Scalar": ("unary_scalar", "FLOORMOD"),
@@ -183,6 +185,7 @@ OPS = {
     # ---- reduce whole tensor ----
     "sum": ("reduce_all_dtype", "ADD"),
     "mean": ("reduce_all_dtype", "MEAN"),
+    "cross_entropy_loss": ("cross_entropy", "CrossEntropyLoss"),
     # ---- misc ----
     "gelu": ("gelu", "GELU"),
     "_softmax": ("softmax_fwd", "SOFTMAX"),
@@ -325,16 +328,20 @@ NO_MUDNN_EQUIVALENT = ["sinh", "cosh", "asin"]
 # kernel.
 SKIP: set = set()
 
+# These ops have no wrapper in the shared CUDA registration. Claim both
+# dispatch keys so the device kernel retains eager autograd.
+COMPOSITE_OPS = {"cross_entropy_loss"}
+
 # Handwritten kernels that still need an m.impl() line emitted into
 # musa_register.inc. The two `*_overrideable` convolution ops cannot be left to
 # the cpu_fallback like other uncovered ops -- ATen's default for them is a
 # raising TORCH_CHECK, not something boxable -- so mudnn_conv.cc implements them
 # and they are registered here. Kernel bodies live in
-# csrc/aten/backends/musa/mudnn_conv.cc, so they are absent from OPS.
+# csrc/aten/backends/mthreads/mudnn_conv.cc, so they are absent from OPS.
 HANDWRITTEN_REGISTRATIONS = [
     "convolution_overrideable",
     "convolution_backward_overrideable",
-    # Native muRAND/mudnn RNG kernels live in backends/musa/rng.cc.
+    # Native muRAND/mudnn RNG kernels live in backends/mthreads/rng.cc.
     "rand",
     "rand.generator",
     "rand.out",
@@ -394,7 +401,7 @@ at::Tensor {kernel}(const at::Tensor& self) {{
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # A unary aten op that mudnn only expresses as a mode plus a constant alpha
@@ -420,7 +427,7 @@ at::Tensor {kernel}(const at::Tensor& self) {{
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # Two mudnn passes for one aten op (expm1 = EXP then SUB alpha=1). The second
@@ -451,7 +458,7 @@ at::Tensor {kernel}(const at::Tensor& self) {{
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # Output dtype follows at::result_type, matching PyTorch's promotion.
@@ -483,6 +490,42 @@ _BINARY_PROLOGUE = """\
   auto self_b = self_c.expand(out_shape);
   auto other_b = other_c.expand(out_shape);
 """
+
+_HOST_SCALAR_ROUTES = {
+    "mul.Tensor": """\
+  const bool host_first = self.is_cpu();
+  const auto& tensor = host_first ? other : self;
+  const auto& host = host_first ? self : other;
+  if (auto scalar = HostFloatScalar(tensor, host, tensor.scalar_type())) {
+    auto out = at::empty(tensor.sizes(), tensor.options());
+    RunFloatScalar(tensor, out, *scalar, musa_ops::mudnn::Unary::Mode::MUL, "mul");
+    return out;
+  }
+""",
+    "add.Tensor": """\
+  if (IsUnitAlpha(alpha)) {
+    if (auto scalar = HostFloatScalar(self, other, self.scalar_type())) {
+      auto out = at::empty(self.sizes(), self.options());
+      RunFloatScalar(self, out, *scalar, musa_ops::mudnn::Unary::Mode::ADD, "add");
+      return out;
+    }
+  }
+""",
+    "add_.Tensor": """\
+  if (IsUnitAlpha(alpha) && self.is_non_overlapping_and_dense()) {
+    if (auto scalar = HostFloatScalar(self, other, result_dtype)) {
+      if (result_dtype == self.scalar_type()) {
+        RunFloatScalar(self, self, *scalar, musa_ops::mudnn::Unary::Mode::ADD, "add_");
+      } else {
+        auto wide = self.to(result_dtype);
+        RunFloatScalar(wide, wide, *scalar, musa_ops::mudnn::Unary::Mode::ADD, "add_");
+        self.copy_(wide);
+      }
+      return self;
+    }
+  }
+""",
+}
 
 # True division is the one binary op whose *result category* at::result_type gets
 # wrong: TensorIterator builds the div kernel with promote_integer_inputs_to_float,
@@ -534,13 +577,13 @@ _BINARY_TAIL = """\
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 T_BINARY = (
     """\
 at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other) {{
-  if (!musa_ops::{dtype_pred}(self.scalar_type()) ||
+{host_scalar_route}  if (!musa_ops::{dtype_pred}(self.scalar_type()) ||
       !musa_ops::{dtype_pred}(other.scalar_type())) {{
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
     return at::{at_op}(self.cpu(), other.cpu()).to(fallback_device);
@@ -574,7 +617,8 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other,
 T_BINARY_ALPHA = (
     """\
 at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {{
-  if (!musa_ops::{dtype_pred}(self.scalar_type()) ||
+  at::native::alpha_check(at::result_type(self, other), alpha);
+{host_scalar_route}  if (!musa_ops::{dtype_pred}(self.scalar_type()) ||
       !musa_ops::{dtype_pred}(other.scalar_type())) {{
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
     return at::{at_op}(self.cpu(), other.cpu(), alpha).to(fallback_device);
@@ -600,7 +644,7 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other, const at::S
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 )
 
@@ -647,6 +691,9 @@ _BINARY_INPLACE_PROLOGUE = """\
       c10::canCast(result_dtype, self.scalar_type()),
       "result type ", result_dtype,
       " can't be cast to the desired output type ", self.scalar_type());
+"""
+
+_BINARY_INPLACE_OPERAND = """\
   // A non-device operand (the wrapped number, a CPU tensor) has to be moved
   // before mudnn can read it; expand() to self's shape stays a view, and mudnn
   // reads 0-strides correctly, so broadcasting costs no allocation.
@@ -692,7 +739,7 @@ _BINARY_INPLACE_BODY = """\
   return self;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 T_BINARY_INPLACE = (
@@ -707,6 +754,7 @@ at::Tensor& {kernel}(at::Tensor& self, const at::Tensor& other) {{
   }}
 """
     + _BINARY_INPLACE_PROLOGUE
+    + _BINARY_INPLACE_OPERAND
     + _BINARY_INPLACE_MODE
     + _BINARY_INPLACE_BODY
 )
@@ -728,6 +776,7 @@ at::Tensor& {kernel}(at::Tensor& self, const at::Tensor& other,
   }}
 """
     + _BINARY_INPLACE_PROLOGUE
+    + _BINARY_INPLACE_OPERAND
     + _BINARY_INPLACE_MODE
     + _BINARY_INPLACE_BODY
 )
@@ -736,6 +785,7 @@ T_BINARY_ALPHA_INPLACE = (
     """\
 at::Tensor& {kernel}(at::Tensor& self, const at::Tensor& other,
                     const at::Scalar& alpha) {{
+  at::native::alpha_check(at::result_type(self, other), alpha);
   if (!musa_ops::{dtype_pred}(self.scalar_type()) ||
       !musa_ops::{dtype_pred}(other.scalar_type())) {{
     auto cpu = self.cpu();
@@ -745,6 +795,8 @@ at::Tensor& {kernel}(at::Tensor& self, const at::Tensor& other,
   }}
 """
     + _BINARY_INPLACE_PROLOGUE
+    + "{host_scalar_route}"
+    + _BINARY_INPLACE_OPERAND
     + _BINARY_INPLACE_MODE
     + """\
   // Before either arm runs `op`. mudnn's Binary carries the alpha as an untyped
@@ -783,7 +835,7 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other) {{
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 )
 
@@ -832,9 +884,24 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Scalar& other) {{
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 )
+
+# Keep the BF16 multiplier in the scalar argument until the device kernel
+# executes. The composite path remains available for the other ATen cases.
+T_UNARY_SCALAR_INPLACE = """\
+at::Tensor& {kernel}(at::Tensor& self, const at::Scalar& other) {{
+  if (self.scalar_type() != at::kBFloat16 || !other.isFloatingPoint() ||
+      self.is_conj() || self.is_neg() || !self.is_non_overlapping_and_dense()) {{
+    return at::compositeexplicitautograd::{at_op}(self, other);
+  }}
+  RunFloatScalar(self, self, other, musa_ops::mudnn::Unary::Mode::{mode}, "{at_op}");
+  return self;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
+"""
 
 # add.Scalar/sub.Scalar: aten's alpha scales the scalar operand, so
 # self + other*alpha folds into a single ADD/SUB alpha. Folded on the host in
@@ -864,7 +931,7 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Scalar& other, const at::S
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 )
 
@@ -894,7 +961,7 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Scalar& other) {{
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 )
 
@@ -902,9 +969,8 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
 # refuses on purpose -- see MATMUL_CATEGORIES. mudnn's MatMul and BatchMatMul
 # both want a workspace maintainer (the
 # query returned 0 bytes for the shapes probed, but the argument is mandatory).
-# Operands are made contiguous here: unlike the elementwise ops, a GEMM's inner
-# layout requirements are not something the stride descriptor alone guarantees,
-# so this keeps mm(a.t(), b) correct rather than fast.
+# Describe a dense transposed operand in storage order and use the SDK's
+# transpose flag. General strided operands still need a contiguous copy.
 T_MATMUL = """\
 at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& mat2) {{
   if (!musa_ops::{dtype_pred}(self.scalar_type())) {{
@@ -913,16 +979,22 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& mat2) {{
   if (!musa_ops::{dtype_pred}(mat2.scalar_type())) {{
     musa_ops::MusaRaiseUnsupportedMatmulDtype("{route_key}", mat2.scalar_type());
   }}
+  at::Tensor empty_product;
+  if (TryEmptyMatmul(self, mat2, {matmul_rank}, empty_product)) return empty_product;
   std::vector<int64_t> out_shape = self.sizes().vec();
   out_shape.back() = mat2.size(-1);
   auto out = at::empty(out_shape, self.options());
-{empty_guard}  auto self_c = self.contiguous();
-  auto mat2_c = mat2.contiguous();
+{empty_guard}  const auto [self_c, trans_self] = musa_ops::MudnnMatmulInput(self);
+  const auto [mat2_c, trans_mat2] = musa_ops::MudnnMatmulInput(mat2);
 
   musa_ops::MudnnTensorWrapper t_self(self_c);
   musa_ops::MudnnTensorWrapper t_mat2(mat2_c);
   musa_ops::MudnnTensorWrapper t_out(out);
   musa_ops::mudnn::{mode} op;
+  musa_ops::MudnnSetMatmulDeterminism(op, "{at_op}");
+  const auto trans_status = op.SetTranspose(trans_self, trans_mat2);
+  TORCH_CHECK(trans_status == musa_ops::mudnn::Status::SUCCESS,
+              "{at_op}: mudnn SetTranspose failed: ", musa_ops::MudnnStatusName(trans_status));
   EXEC_MUDNN_CMD(
       "{at_op}", self,
       op.Run(_mudnn_h, t_out.get(), t_self.get(), t_mat2.get(),
@@ -930,7 +1002,7 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& mat2) {{
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 T_MATMUL_OUT = """\
@@ -941,18 +1013,29 @@ at::Tensor& {kernel}(const at::Tensor& self, const at::Tensor& mat2, at::Tensor&
   if (!musa_ops::{dtype_pred}(mat2.scalar_type())) {{
     musa_ops::MusaRaiseUnsupportedMatmulDtype("{route_key}", mat2.scalar_type());
   }}
+  at::Tensor empty_product;
+  if (TryEmptyMatmul(self, mat2, {matmul_rank}, empty_product)) {{
+    TORCH_CHECK(out.device() == self.device() && out.scalar_type() == self.scalar_type(),
+                "matmul output must have the same device and dtype as its operands");
+    if (!out.sizes().equals(empty_product.sizes())) out.resize_(empty_product.sizes());
+    return out.copy_(empty_product);
+  }}
   std::vector<int64_t> out_shape = self.sizes().vec();
   out_shape.back() = mat2.size(-1);
   if (!out.sizes().equals(out_shape)) {{
     out.resize_(out_shape);
   }}
-  auto self_c = self.contiguous();
-  auto mat2_c = mat2.contiguous();
+  const auto [self_c, trans_self] = musa_ops::MudnnMatmulInput(self);
+  const auto [mat2_c, trans_mat2] = musa_ops::MudnnMatmulInput(mat2);
 
   musa_ops::MudnnTensorWrapper t_self(self_c);
   musa_ops::MudnnTensorWrapper t_mat2(mat2_c);
   musa_ops::MudnnTensorWrapper t_out(out);
   musa_ops::mudnn::{mode} op;
+  musa_ops::MudnnSetMatmulDeterminism(op, "{at_op}");
+  const auto trans_status = op.SetTranspose(trans_self, trans_mat2);
+  TORCH_CHECK(trans_status == musa_ops::mudnn::Status::SUCCESS,
+              "{at_op}: mudnn SetTranspose failed: ", musa_ops::MudnnStatusName(trans_status));
   EXEC_MUDNN_CMD(
       "{at_op}", self,
       op.Run(_mudnn_h, t_out.get(), t_self.get(), t_mat2.get(),
@@ -960,12 +1043,12 @@ at::Tensor& {kernel}(const at::Tensor& self, const at::Tensor& mat2, at::Tensor&
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # sum/mean over an optional dim list. An absent or empty list reduces every
-# dim; negative dims are wrapped. Dims are erased high-to-low so an earlier
-# erase does not shift a later index. sum promotes integral inputs to int64,
+# dim; ATen validates the dims and computes the reduction shape.
+# sum promotes integral inputs to int64,
 # matching PyTorch -- and unlike topsaten, mudnn *can* reduce in int64
 # (verified: ADD over int64 {1..6} by dim gives 6, 15), so integral sums stay
 # on device instead of taking a CPU fallback.
@@ -979,28 +1062,22 @@ at::Tensor {kernel}(
       (dtype.has_value() && !musa_ops::{dtype_pred}(dtype.value()))) {{
     return at::{at_op}(self.cpu(), dim, keepdim, dtype).to(self.device());
   }}
-  int64_t ndim = self.dim();
-  std::vector<int64_t> norm_dims;
-  if (dim.has_value() && !dim.value().empty()) {{
-    for (int64_t d : dim.value()) norm_dims.push_back(d < 0 ? d + ndim : d);
+  const int64_t ndim = self.dim();
+  const auto dim_mask = at::native::make_dim_mask(dim, ndim);
+  std::vector<int> mudnn_dims;
+  if (dim.has_value() && !dim->empty()) {{
+    mudnn_dims = musa_ops::ToMudnnDims(*dim, ndim);
   }} else {{
-    for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
+    // The mudnn descriptor represents a scalar as a one-element vector.
+    const int64_t rank = std::max(ndim, int64_t{{1}});
+    mudnn_dims.reserve(rank);
+    for (int64_t d = 0; d < rank; ++d) mudnn_dims.push_back(static_cast<int>(d));
   }}
-  // aten's answer shape, and the *squeezed* shape mudnn must be handed. mudnn
-  // silently drops all but the first output element when the output still
-  // carries the reduced axes as extent-1 dims and the input is non-contiguous
-  // (measured on v3300: (4,5) stride (0,1) reduced over dim 0 into a [1,5]
-  // output writes only out[0]). Reducing into the squeezed shape is correct in
-  // every configuration probed, so keepdim is restored with a view afterwards.
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  auto squeezed_shape = self.sizes().vec();
-  for (int64_t d : sorted_dims) {{
-    if (keepdim) out_shape[d] = 1;
-    else out_shape.erase(out_shape.begin() + d);
-    squeezed_shape.erase(squeezed_shape.begin() + d);
-  }}
+  // On a strided input, mudnn can write only the first output element when
+  // the output keeps the reduced axes. Restore those axes after reducing.
+  const auto squeezed_shape = at::native::shape_from_dim_mask(self, dim_mask, false);
+  const auto out_shape = keepdim ? at::native::shape_from_dim_mask(self, dim_mask, true)
+                                 : squeezed_shape;
 
   auto out_dtype = dtype.value_or(
       {promote_integral} && at::isIntegralType(self.scalar_type(), true)
@@ -1010,19 +1087,18 @@ at::Tensor {kernel}(
   // mudnn multi-dim Reduce (more than one axis at a time) silently ignores
   // strides and reads the input as if contiguous (verified: (4,5) stride (0,1)
   // reduced over all dims gives 210 = sum(1..20) instead of 60 = 4*sum(1..5)).
-  // Single-dim reduces honour strides correctly, except on a fully-broadcast
-  // input (a 0-stride view of one element), where a single-dim reduce
-  // intermittently writes only out[0]. MudnnReduceNeedsContiguous catches
-  // that; together the two branches cover the stride bug, the SIGFPE and the
-  // partial write.
-  if (norm_dims.size() > 1 && !self_c.is_contiguous()) {{
-    self_c = self_c.contiguous();
-  }} else if (musa_ops::MudnnReduceNeedsContiguous(self_c)) {{
+  // BF16 sums need the vendor Torch's contiguous input layout even for one
+  // axis. The strided kernel rounds some halfway values differently.
+  const bool contiguous_bf16_sum =
+      musa_ops::mudnn::Reduce::Mode::{mode} == musa_ops::mudnn::Reduce::Mode::ADD &&
+      out_dtype == at::kBFloat16;
+  if (!self_c.is_contiguous() &&
+      (mudnn_dims.size() > 1 || contiguous_bf16_sum ||
+       musa_ops::MudnnReduceNeedsContiguous(self_c))) {{
     self_c = self_c.contiguous();
   }}
   auto out = at::empty(squeezed_shape, self.options().dtype(out_dtype));
-{empty_guard}  std::vector<int> mudnn_dims = musa_ops::ToMudnnDims(norm_dims, ndim);
-
+{empty_guard}
   musa_ops::MudnnTensorWrapper t_self(self_c);
   musa_ops::MudnnTensorWrapper t_out(out);
   musa_ops::mudnn::Reduce op;
@@ -1035,7 +1111,7 @@ at::Tensor {kernel}(
   return keepdim ? out.view(out_shape) : out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 T_REDUCE_ALL_DTYPE = """\
@@ -1085,7 +1161,7 @@ at::Tensor {kernel}(
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # aten spells the variant as a string; mudnn has separate modes for it.
@@ -1106,7 +1182,7 @@ at::Tensor {kernel}(const at::Tensor& self, c10::string_view approximate) {{
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # `half_to_float` asks for a float output from a half input, which mudnn's
@@ -1141,7 +1217,7 @@ at::Tensor {kernel}(const at::Tensor& self, int64_t dim, bool half_to_float) {{
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # P2. Softmax/LogSoftmax backward. Probed on v3300: RunBwd's operands are
@@ -1188,7 +1264,7 @@ at::Tensor {kernel}(
   return grad_input;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # P2. Reduce over a single dim with no dtype argument (amax/amin), and the
@@ -1239,7 +1315,7 @@ at::Tensor {kernel}(
   return keepdim ? out.view(out_shape) : out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # P2. any.dim/all.dim: one int64 dim, bool output regardless of input dtype.
@@ -1274,7 +1350,7 @@ at::Tensor {kernel}(const at::Tensor& self, int64_t dim, bool keepdim) {{
   return keepdim ? out.view(out_shape) : out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # P2. prod.dim_int -- single int64 dim plus an out dtype.
@@ -1320,7 +1396,7 @@ at::Tensor {kernel}(
   return keepdim ? out.view(out_shape) : out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # P2. var/std with aten's `correction`. mudnn's VARIANCE/STD default to
@@ -1377,7 +1453,7 @@ at::Tensor {kernel}(
   return keepdim ? out.view(out_shape) : out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # P2. linalg_vector_norm. Reduce::NORM with SetNormOrd; verified ord=2 over
@@ -1435,7 +1511,7 @@ at::Tensor {kernel}(
   return keepdim ? out.view(out_shape) : out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # P2. native_layer_norm. mudnn's LayerNorm::Run emits (out, mean, inv_var) in
@@ -1508,7 +1584,7 @@ T_LAYER_NORM = """\
                            rstd.view(aten_stat_shape));
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # P2. native_layer_norm_backward. RunBwd emits (dX, dGamma, dBeta) from
@@ -1581,7 +1657,7 @@ T_LAYER_NORM_BWD = """\
                            output_mask[2] ? d_bias : at::Tensor());
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 #
@@ -1618,7 +1694,7 @@ at::Tensor {kernel}(const at::Tensor& grad_output, const at::Tensor& self) {{
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # gelu_backward: aten spells the variant as a string, mudnn as two modes.
@@ -1655,7 +1731,7 @@ at::Tensor {kernel}(
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # threshold_backward(grad_output, self, threshold). mudnn's THRESHOLD_BW takes
@@ -1697,7 +1773,7 @@ at::Tensor {kernel}(
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # leaky_relu_backward(grad_output, self, negative_slope, self_is_result).
@@ -1742,7 +1818,7 @@ at::Tensor {kernel}(
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # Ternary ops. Measured to map onto aten 1:1 with Run(out, self, t1, t2):
@@ -1790,7 +1866,7 @@ at::Tensor {kernel}(
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # where.self(condition, self, other) -> Ternary::SELECT(mask, x, y). The
@@ -1829,7 +1905,7 @@ at::Tensor {kernel}(
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # where.self_out is the out= variant. MUSA does not route it to FlagGems: that
@@ -1897,7 +1973,7 @@ at::Tensor& {kernel}(
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # addmm/baddbmm: out = beta*self + alpha*(mat1 @ mat2).
@@ -1940,6 +2016,7 @@ at::Tensor {kernel}(
   musa_ops::MudnnTensorWrapper t_mat2(mat2_c);
   musa_ops::MudnnTensorWrapper t_out(out);
   musa_ops::mudnn::{mode} op;
+  musa_ops::MudnnSetMatmulDeterminism(op, "{at_op}");
 
   const bool self_is_out_shaped = self.sizes().equals(out_shape);
   const bool self_is_vector =
@@ -1982,7 +2059,7 @@ at::Tensor {kernel}(
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # A unary predicate: same call shape as T_UNARY but the output is bool
@@ -2001,7 +2078,7 @@ at::Tensor {kernel}(const at::Tensor& self) {{
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # A unary mode configured by two fixed constants rather than by aten arguments.
@@ -2024,7 +2101,7 @@ at::Tensor {kernel}(const at::Tensor& self) {{
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # leaky_relu(self, negative_slope): one aten Scalar straight into alpha.
@@ -2043,7 +2120,7 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Scalar& {param}) {{
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # clamp_min / clamp_max map onto CLIP, whose alpha is the lower bound and beta
@@ -2065,7 +2142,7 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Scalar& {param}) {{
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # clamp(self, min?, max?) -- both bounds optional; an absent bound becomes the
@@ -2093,7 +2170,7 @@ at::Tensor {kernel}(
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # softplus(self, beta, threshold). mudnn's setter names are inverted relative
@@ -2118,7 +2195,7 @@ at::Tensor {kernel}(
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # elu(self, alpha, scale, input_scale) computes
@@ -2146,7 +2223,7 @@ at::Tensor {kernel}(
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # ==========================================================================
@@ -2236,7 +2313,7 @@ at::Tensor {kernel}({list_type} tensors, int64_t dim) {{
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # gather(self, dim, index, sparse_grad) -> GatherX::GATHER_ELEMENTS, which is
@@ -2272,7 +2349,7 @@ at::Tensor {kernel}(
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # index_select(self, dim, index) -> GatherX::GATHER: a 1-D index picks whole
@@ -2306,7 +2383,7 @@ at::Tensor {kernel}(
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # embedding(weight, indices, ...) is index_select along dim 0 with an
@@ -2351,7 +2428,7 @@ at::Tensor {kernel}(
   return out.view(out_shape);
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # scatter.src / scatter_add: out = self with index/src scattered along dim.
@@ -2397,7 +2474,7 @@ at::Tensor {kernel}(
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # scatter.value: same as above with a scalar `src`, expanded to the index shape.
@@ -2432,7 +2509,7 @@ at::Tensor {kernel}(
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # fill_.Scalar / zero_: in-place, no input tensor. Fill::SetValue is overloaded
@@ -2460,7 +2537,7 @@ at::Tensor& {kernel}(at::Tensor& self{value_param}) {{
   return self;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # masked_fill.Scalar -> Fill's masked Run, which writes `value` only where the
@@ -2494,7 +2571,7 @@ at::Tensor {kernel}(
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # topk -> (values, indices). mudnn's TopK matches aten's argument set exactly
@@ -2540,7 +2617,7 @@ T_TOPK = """\
   return std::make_tuple(values, indices);
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # sort / sort.stable -> (values, indices). aten's `stable` is an optional that
@@ -2557,10 +2634,22 @@ T_SORT = """\
     const at::Tensor& self,{stable_param}
     int64_t dim,
     bool descending) {{
-  if (!musa_ops::{dtype_pred}(self.scalar_type())) {{
+  const auto strides = self.is_non_overlapping_and_dense()
+      ? self.strides().vec()
+      : at::infer_dense_strides(self.sizes(), self.strides());
+  auto restore_layout = [&](const at::Tensor& tensor) {{
+    if (tensor.device() == self.device() && tensor.strides().equals(strides)) {{
+      return tensor;
+    }}
+    auto out = at::empty_strided(tensor.sizes(), strides, tensor.options().device(self.device()));
+    out.copy_(tensor);
+    return out;
+  }};
+
+  if (self.scalar_type() == at::kBool ||
+      !musa_ops::{dtype_pred}(self.scalar_type())) {{
     auto r = at::{at_op}(self.cpu(),{stable_cpu_arg} dim, descending);
-    return std::make_tuple(
-        std::get<0>(r).to(self.device()), std::get<1>(r).to(self.device()));
+    return {{restore_layout(std::get<0>(r)), restore_layout(std::get<1>(r))}};
   }}
   int64_t d = dim < 0 ? dim + self.dim() : dim;
   auto self_c = self.contiguous();
@@ -2578,10 +2667,11 @@ T_SORT = """\
       "{at_op}", self,
       op.Run(_mudnn_h, t_values.get(), t_indices.get(), t_self.get(),
              musa_ops::MudnnWorkspaceFor(values)));
-  return std::make_tuple(values, indices);
+
+  return {{restore_layout(values), restore_layout(indices)}};
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # cumsum / cumprod -> Cum::ADD / Cum::MUL. mudnn's Cum has only these two modes,
@@ -2612,7 +2702,7 @@ at::Tensor {kernel}(
   return out;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # max.dim / min.dim -> Reduce::RunWithIndices, which fills the values and the
@@ -2659,7 +2749,7 @@ T_REDUCE_WITH_INDICES = """\
   return std::make_tuple(values, indices);
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 # argmax / argmin -> Reduce::RunIndices, the indices-only form. aten allows a
@@ -2701,7 +2791,7 @@ at::Tensor {kernel}(
   return keepdim ? indices.view(out_shape) : indices;
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
 """
 
 T_METADATA_VIEW = """\
@@ -2709,7 +2799,89 @@ at::Tensor {kernel}(const at::Tensor& self) {{
   return at::native::{mode}(self);
 }}
 
-REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMusa, {kernel})
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
+"""
+
+T_CROSS_ENTROPY = """\
+namespace {{
+using MusaCrossEntropy = musa_ops::mudnn::CrossEntropyLoss;
+
+void ConfigureMusaCrossEntropy(MusaCrossEntropy& op) {{
+  using Status = musa_ops::mudnn::Status;
+  TORCH_CHECK(op.SetReductionMode(MusaCrossEntropy::ReductionMode::MEAN) == Status::SUCCESS &&
+              op.SetIgnoreIndex(-100) == Status::SUCCESS &&
+              op.SetLabelSmoothing(0.0) == Status::SUCCESS,
+              "cross_entropy_loss: muDNN configuration failed");
+}}
+
+at::Tensor MusaCrossEntropyForward(const at::Tensor& input, const at::Tensor& labels) {{
+  auto loss = at::empty({{}}, input.options());
+  musa_ops::MudnnTensorWrapper out(loss), source(input), target(labels);
+  musa_ops::mudnn::Tensor weight;
+  MusaCrossEntropy op;
+  ConfigureMusaCrossEntropy(op);
+  EXEC_MUDNN_CMD("cross_entropy_loss", input,
+                op.Run(_mudnn_h, out.get(), source.get(), target.get(),
+                       weight, musa_ops::MudnnWorkspaceFor(input)));
+  return loss;
+}}
+
+class MusaCrossEntropyFunction : public torch::autograd::Function<MusaCrossEntropyFunction> {{
+ public:
+  static at::Tensor forward(torch::autograd::AutogradContext* ctx,
+                            const at::Tensor& input, const at::Tensor& labels) {{
+    ctx->save_for_backward({{input, labels}});
+    return MusaCrossEntropyForward(input, labels);
+  }}
+
+  static torch::autograd::variable_list backward(
+      torch::autograd::AutogradContext* ctx, torch::autograd::variable_list grads) {{
+    const auto saved = ctx->get_saved_variables();
+    const auto& input = saved[0];
+    const auto& labels = saved[1];
+    if (at::GradMode::is_enabled()) {{
+      auto loss = at::compositeimplicitautograd::cross_entropy_loss(input, labels);
+      auto higher = torch::autograd::grad({{loss}}, {{input}}, grads,
+                                         /*retain_graph=*/true, /*create_graph=*/true);
+      return {{higher[0], at::Tensor()}};
+    }}
+    auto grad_input = at::empty(input.sizes(), input.options());
+    musa_ops::MudnnTensorWrapper out(grad_input), source(input), target(labels),
+        grad_output(grads[0]);
+    musa_ops::mudnn::Tensor weight;
+    MusaCrossEntropy op;
+    ConfigureMusaCrossEntropy(op);
+    EXEC_MUDNN_CMD("cross_entropy_loss_backward", input,
+                  op.RunBwd(_mudnn_h, out.get(), source.get(), grad_output.get(),
+                            target.get(), weight, musa_ops::MudnnWorkspaceFor(input)));
+    return {{grad_input, at::Tensor()}};
+  }}
+}};
+}}  // namespace
+
+at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& target,
+                    const std::optional<at::Tensor>& weight, int64_t reduction,
+                    c10::SymInt ignore_index, double label_smoothing) {{
+  // Match the vendor's eager fused class-index loss using original logits.
+  // Other layouts, weights and reductions use ATen's differentiable composite.
+  if (GetBackendForOp("{at_op}") != Backend::kMthreads ||
+      !self.is_privateuseone() || self.device() != target.device() ||
+      self.is_nested() || target.is_nested() || self.has_names() || target.has_names() ||
+      self.scalar_type() != at::kFloat || target.scalar_type() != at::kLong ||
+      self.dim() != 2 || target.dim() != 1 || self.numel() == 0 ||
+      self.size(0) != target.size(0) || !self.is_contiguous() || !target.is_contiguous() ||
+      self.is_neg() || target.is_neg() ||
+      (weight && weight->defined()) || reduction != at::Reduction::Mean ||
+      ignore_index.maybe_as_int() != -100 || label_smoothing != 0.0 ||
+      self._fw_grad(0).defined()) {{
+    return at::compositeimplicitautograd::cross_entropy_loss_symint(
+        self, target, weight, reduction, ignore_index, label_smoothing);
+  }}
+  if (at::GradMode::is_enabled() && self.requires_grad()) {{
+    return MusaCrossEntropyFunction::apply(self, target);
+  }}
+  return MusaCrossEntropyForward(self, target);
+}}
 """
 
 CATEGORIES = {
@@ -2725,12 +2897,14 @@ CATEGORIES = {
     "binary_alpha_inplace": T_BINARY_ALPHA_INPLACE,
     "binary_cmp": T_BINARY_CMP,
     "unary_scalar": T_UNARY_SCALAR,
+    "unary_scalar_inplace": T_UNARY_SCALAR_INPLACE,
     "unary_scalar_alpha": T_UNARY_SCALAR_ALPHA,
     "unary_scalar_cmp": T_UNARY_SCALAR_CMP,
     "matmul": T_MATMUL,
     "matmul_out": T_MATMUL_OUT,
     "reduce_dims_dtype": T_REDUCE_DIMS_DTYPE,
     "reduce_all_dtype": T_REDUCE_ALL_DTYPE,
+    "cross_entropy": T_CROSS_ENTROPY,
     "gelu": T_GELU,
     "softmax_fwd": T_SOFTMAX_FWD,
     "unary_cmp": T_UNARY_CMP,
@@ -2856,12 +3030,14 @@ CATEGORY_CLASS = {
     "binary_alpha_inplace": "Binary",
     "binary_cmp": "Binary",
     "unary_scalar": "Unary",
+    "unary_scalar_inplace": "Unary",
     "unary_scalar_alpha": "Unary",
     "unary_scalar_cmp": "Unary",
     "matmul": None,  # mode names the class itself (MatMul / BatchMatMul)
     "matmul_out": None,
     "reduce_dims_dtype": "Reduce",
     "reduce_all_dtype": "Reduce",
+    "cross_entropy": "CrossEntropyLoss",
     "gelu": "Unary",
     "softmax_fwd": "Softmax",
     "unary_cmp": "Unary",
@@ -2914,23 +3090,32 @@ FILE_HEADER = """\
 // Each kernel describes its aten tensors as musa::dnn::Tensors, configures a
 // mudnn op object and issues one Run via EXEC_MUDNN_CMD. Dispatchers are
 // declared in generated/ops.h (shared with the CUDA codegen); here we only fill
-// the Backend::kMusa slot.
+// the Backend::kMthreads slot.
 //
 // mudnn links against musart only -- no torch symbols -- so unlike the previous
 // at::musa::* passthroughs these kernels are independent of the torch version.
 
+#include "../../../common.h"
 #include "../../../generated/ops.h"
 #include <ATen/core/Tensor.h>
 #include <ATen/ExpandUtils.h>
+#include <ATen/native/ReduceOpsUtils.h>
+#include <ATen/ops/cross_entropy_loss_compositeimplicitautograd_dispatch.h>
 #include <ATen/ops/empty.h>
+#include <ATen/ops/mul_compositeexplicitautograd_dispatch.h>
+#include <ATen/native/BinaryOps.h>
 #include <ATen/ops/result_type.h>
 #include <ATen/ops/view_as_complex_native.h>
 #include <ATen/ops/view_as_real_native.h>
 #include <c10/core/DefaultDtype.h>
 #include <c10/core/Scalar.h>
 #include <c10/core/ScalarType.h>
+#include <torch/csrc/autograd/autograd.h>
+#include <torch/csrc/autograd/custom_function.h>
+#include <torch/library.h>
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 #include "../mudnn_common.h"
@@ -2938,6 +3123,39 @@ FILE_HEADER = """\
 namespace at::native::flagos {
 
 namespace musa_ops = at::native::flagos::musa_ops;
+
+namespace {
+std::optional<at::Scalar> HostFloatScalar(const at::Tensor& tensor,
+                                         const at::Tensor& other,
+                                         at::ScalarType compute_dtype) {
+  const auto dtype = tensor.scalar_type();
+  if (!tensor.is_privateuseone() || (dtype != at::kFloat && dtype != at::kBFloat16) ||
+      !other.is_cpu() || other.dim() != 0 || !other.is_floating_point() ||
+      tensor.is_conj() || tensor.is_neg() || at::result_type(tensor, other) != dtype) {
+    return std::nullopt;
+  }
+  // The Binary path would first convert the scalar to the compute dtype.
+  // Preserve that rounding before passing it to Unary::SetAlpha.
+  if (compute_dtype == at::kBFloat16) return at::Scalar(other.item<c10::BFloat16>());
+  if (compute_dtype == at::kFloat) return at::Scalar(other.item<float>());
+  return std::nullopt;
+}
+
+bool IsUnitAlpha(const at::Scalar& alpha) {
+  return (alpha.isFloatingPoint() || alpha.isIntegral(false)) &&
+      alpha.toDouble() == 1.0;
+}
+
+void RunFloatScalar(const at::Tensor& input, at::Tensor& out, const at::Scalar& value,
+                    musa_ops::mudnn::Unary::Mode mode, const char* tag) {
+  if (input.numel() == 0) return;
+  musa_ops::MudnnTensorWrapper source(input), destination(out);
+  musa_ops::mudnn::Unary op;
+  op.SetMode(mode);
+  op.SetAlpha(value.to<double>());
+  EXEC_MUDNN_CMD(tag, input, op.Run(_mudnn_h, destination.get(), source.get()));
+}
+}  // namespace
 
 """
 
@@ -3047,7 +3265,7 @@ def main():
     ap.add_argument(
         "--no-conf",
         action="store_true",
-        help="do not append covered ops to backends_musa.conf",
+        help="do not append covered ops to backends_mthreads.conf",
     )
     args = ap.parse_args()
 
@@ -3056,6 +3274,7 @@ def main():
 
     bodies = []
     covered = []  # (op, mode, category)
+    composite_impls = []
     skipped = []  # (op, reason)
 
     for op, (cat, mode) in OPS.items():
@@ -3074,7 +3293,7 @@ def main():
         if cat != "metadata_view" and syms is not None and cls not in syms:
             skipped.append((op, f"musa::dnn::{cls} not in {libmudnn_path().name}"))
             continue
-        if op not in wrappers:
+        if op not in wrappers and op not in COMPOSITE_OPS:
             skipped.append((op, "no wrapper in generated/register.inc"))
             continue
         fn, disp = schema_to_cpp_name(op)
@@ -3095,6 +3314,7 @@ def main():
             kernel=kernel,
             mode=mode_name,
             mode_set=mode_set,
+            host_scalar_route=_HOST_SCALAR_ROUTES.get(op, ""),
             promote_truediv=promote_truediv,
             fn=fn,
             disp=disp,
@@ -3106,6 +3326,7 @@ def main():
             route_key=op,
             empty_guard=empty_guard(EMPTY_GUARD_RETURN.get(cat, "out")),
             promote_integral="true" if base == "sum" else "false",
+            matmul_rank=3 if mode_name == "BatchMatMul" else 2,
             dtype_pred=(
                 "MudnnSupportsMatmulDtype"
                 if cat in MATMUL_CATEGORIES
@@ -3152,6 +3373,10 @@ def main():
             fmt["stable_expr"] = extra[2]
         bodies.append(CATEGORIES[cat].format(**fmt))
         covered.append((op, mode_name, cat))
+        if op in COMPOSITE_OPS:
+            composite_impls.append(
+                f'  m.impl("{op}", TORCH_FN(at::native::flagos::{kernel}));\n'
+            )
 
     for op in NO_MUDNN_EQUIVALENT:
         skipped.append((op, "no mudnn mode; stays on cpu_fallback"))
@@ -3166,11 +3391,20 @@ def main():
                 skipped.append((op, "handwritten, but no wrapper in register.inc"))
 
     OUT_CC.parent.mkdir(parents=True, exist_ok=True)
-    OUT_CC.write_text(FILE_HEADER + "\n".join(bodies) + FILE_FOOTER)
+    registration = "".join(
+        f"\nTORCH_LIBRARY_IMPL(aten, {key}, m) {{\n{''.join(composite_impls)}}}\n"
+        for key in ("PrivateUse1", "AutogradPrivateUse1")
+        if composite_impls
+    )
+    OUT_CC.write_text(FILE_HEADER + "\n".join(bodies) + FILE_FOOTER + registration)
 
-    impl_ops = sorted([op for op, _, _ in covered] + handwritten)
+    impl_ops = sorted(
+        [op for op, _, _ in covered if op not in COMPOSITE_OPS] + handwritten
+    )
     impls = "".join(f'  m.impl("{op}", {wrappers[op]});\n' for op in impl_ops)
     OUT_INC.write_text(INC_HEADER + impls)
+    if args.category == "all":
+        emit_foreach(OUT_CC.parent)
 
     print(f"[gen] {OUT_CC.relative_to(REPO)}  ({len(covered)} kernels)")
     print(f"[gen] {OUT_INC.relative_to(REPO)}  ({len(impl_ops)} m.impl lines)")

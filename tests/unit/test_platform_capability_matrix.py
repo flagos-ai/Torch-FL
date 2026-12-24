@@ -93,18 +93,24 @@ def _conf_route_count(platform: str) -> int:
 
 
 def test_matrix_covers_every_accelerator():
-    """One row per conf, and one conf per row."""
+    """One matrix row per canonical accelerator conf.
+
+    Boxing, TileOPs and native-host variants are routing tables for an existing
+    platform and do not add a matrix row. See AGENTS.md.
+    """
+    # Conf, row and lane are all named for the vendor.
     confs = {
         p.stem.removeprefix("backends_")
         for p in (REPO_ROOT / "torch_fl" / "configs").glob("backends_*.conf")
+        if not p.stem.endswith(("_boxing", "_tileops", "_native_host"))
     }
     assert set(_matrix_rows()) == confs
 
 
 def test_documented_conf_route_counts_match_the_confs():
-    for platform, cells in _matrix_rows().items():
+    for lane, cells in _matrix_rows().items():
         documented = int(cells[5])
-        assert documented == _conf_route_count(platform), platform
+        assert documented == _conf_route_count(lane), lane
 
 
 def test_documented_ci_coverage_matches_the_configs():

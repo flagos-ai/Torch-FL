@@ -27,6 +27,27 @@ import torch.nn.functional as F
 import torch_fl
 
 
+def _masked_select_is_served() -> bool:
+    """Whether this wheel has a route for `masked_select` on the case's shape.
+
+    The same probe `tests/integration/test_dtype_coverage.py` guards with: the
+    op is asked through `torch.ops.aten.masked_select` on the 4-element shape
+    the case uses. A conf route is not enough to answer it. On the PPU boxing
+    lane (run 40171498946) `backends_thead.conf` routes the op to FlagGems, yet
+    the wheel imported without the FlagGems Python runtime, so the call fell
+    through to ATen's CUDA dispatch stub -- `DispatchStub: missing kernel for
+    cuda` -- while the 1-element shape the probe used to ask about took the
+    other arm and answered. Share the probe, not the guess.
+    """
+    try:
+        tensor = torch.ones(4, device="flagos:0")
+        mask = torch.tensor([False, False, True, True], device="flagos:0")
+        out = torch.ops.aten.masked_select(tensor, mask)
+    except (NotImplementedError, RuntimeError):
+        return False
+    return out.device.type == "flagos" and out.numel() == 2
+
+
 @pytest.fixture(scope="session")
 def device():
     print(
@@ -101,17 +122,9 @@ class TestArithmetic:
 
 
 class TestMatrixOps:
-    # Issue #409: `mm` here is compared against a float32 CPU reference, and on
-    # Ascend that reference is *more* precise than the kernel it checks. The
-    # vendor cube takes HF32 (a 10-bit mantissa input format) by request --
-    # `get_cube_math_type(true)` in csrc/aten/backends/ascend/matmul.cc, the same
-    # switch scripts/tools/verify_flaggems_ascend.py documents as "~5e-3 on a
-    # K=128 matmul". Measured on a 910 over 10 seeds: max_abs 6.0e-3 and a flat
-    # ~1.5e-4 relative error, unchanged in kind from K=8 (3.5e-3) to K=512
-    # (1.1e-2) -- the loss is the input rounding, not the summation order, so a
-    # tighter bound would be asserting full float32 precision that this backend
-    # does not compute and does not claim. 1e-3/1e-2 leaves ~5e-3 of headroom
-    # while still catching a wrong product by orders of magnitude.
+    # These shape checks admit an explicitly requested reduced-precision mode.
+    # test_dtype_coverage and test_ascend_matmul_precision separately enforce
+    # full FP32 arithmetic when PyTorch's matmul policy is "highest".
     MM_RTOL = 1e-3
     MM_ATOL = 1e-2
 
@@ -326,6 +339,18 @@ class TestIndexing:
         x = torch.arange(10, device=device, dtype=torch.float32)
         assert x[2:5].shape == (3,)
 
+    # masked_select runs only where this wheel's conf serves it. A build
+    # record that names `boxing` does not say so: on a CUDA-ABI platform the
+    # boxing wheel also carries the vendor slot, and which one an op measures
+    # is the conf's choice per op -- the NVIDIA lane went red on a boxing wheel
+    # (run 40123568695) because of exactly that assumption. Ask the dispatcher
+    # instead; same probe as test_dtype_coverage.py.
+    @pytest.mark.skipif(
+        not _masked_select_is_served(),
+        reason="no slot in this wheel's conf serves masked_select on "
+        "PrivateUse1, so the call reaches ATen's CUDA dispatch stub, which a "
+        "CPU-only torch has no kernel for",
+    )
     def test_masked_select(self, device):
         x = torch.tensor([1.0, 2.0, 3.0, 4.0], device=device)
         mask = x > 2

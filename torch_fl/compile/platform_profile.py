@@ -13,9 +13,9 @@
 # limitations under the License.
 
 """
-Which compiler a flagos build actually talks to.
+Compiler selection for the installed FlagOS runtime.
 
-flagos has no Triton backend of its own, so the compile path has to name the
+Triton builds use the installed hardware backend, so the compile path names the
 *hardware's* backend at two boundaries:
 
 * ``DeviceProperties.type`` -- inductor forwards this to Triton as
@@ -44,6 +44,8 @@ snippets come from the ACL runtime rather than from torch.cuda. That is what
 
 from dataclasses import dataclass
 
+from torch_fl import _platform
+
 
 @dataclass(frozen=True)
 class PlatformProfile:
@@ -59,14 +61,16 @@ class PlatformProfile:
             code can go through torch.cuda / the CUDA codegen snippets. False on
             runtimes with no CUDA at all (Ascend, MUSA).
         vendor: the ``ACCELERATOR`` this profile describes, used to pick the
-            vendor runtime when ``is_cuda_like`` is False and the two non-CUDA
-            paths diverge (ACL streams on Ascend, musa streams on MThreads).
+            vendor runtime when ``is_cuda_like`` is False.
+        compiler: the Inductor compiler family for the runtime. Metal builds
+            use Inductor's Metal scheduler and leave the Triton names empty.
     """
 
     triton_device_type: str
     triton_backend_key: str
     is_cuda_like: bool
     vendor: str = ""
+    compiler: str = "triton"
 
 
 # NVIDIA and every CUDA-compatible vendor build (MetaX excepted, below): flagos
@@ -86,7 +90,7 @@ _DCU_PROFILE = PlatformProfile(
     triton_device_type="hip",
     triton_backend_key="hcu",
     is_cuda_like=True,
-    vendor="dcu",
+    vendor="hygon",
 )
 
 # MetaX: triton-metax's MACABackend.supports_target checks for "maca", and it is
@@ -113,7 +117,7 @@ _MUSA_PROFILE = PlatformProfile(
     triton_device_type="musa",
     triton_backend_key="mthreads",
     is_cuda_like=False,
-    vendor="musa",
+    vendor="mthreads",
 )
 
 # Enflame: triton_gcu names both the target and backend package "gcu". Like
@@ -123,7 +127,7 @@ _GCU_PROFILE = PlatformProfile(
     triton_device_type="gcu",
     triton_backend_key="gcu",
     is_cuda_like=False,
-    vendor="gcu",
+    vendor="enflame",
 )
 
 # Kunlunxin (Kunlun P800 XPU): the de-boxed native backend reaches Triton
@@ -143,17 +147,12 @@ _KUNLUNXIN_PROFILE = PlatformProfile(
     vendor="kunlunxin",
 )
 
-# Iluvatar (corex): the runtime is CUDA-shaped -- a real cuda_runtime.h and a
-# real libcudart -- so the target name is "cuda" and FlagTree's NVIDIA backend
-# compiles for it. It is nevertheless not *CUDA-like* in this table's sense:
-# that flag means "torch.cuda can answer hardware and stream queries", and this
-# build links the CPU torch wheel with its own stream registry instead (see
-# csrc/runtime/accelerator/iluvatar/stream.cc). Leaving it off the table would
-# fall back to _CUDA_PROFILE and emit torch._C._cuda_getCurrentRawStream, which
-# the CPU wheel does not have.
+# Iluvatar's FlagTree backend accepts Inductor's CUDA target alias and compiles
+# it as CoreX. The CPU torch wheel gets hardware and stream queries from the
+# FlagOS runtime.
 _ILUVATAR_PROFILE = PlatformProfile(
     triton_device_type="cuda",
-    triton_backend_key="nvidia",
+    triton_backend_key="iluvatar",
     is_cuda_like=False,
     vendor="iluvatar",
 )
@@ -170,6 +169,26 @@ _TSINGMICRO_PROFILE = PlatformProfile(
     vendor="tsingmicro",
 )
 
+# Cambricon (MLU): the lane's triton wheel registers exactly one backend, named
+# "mlu", so both the reported target and the backend key are that name. The
+# build links the CPU torch wheel, so is_cuda_like is false for the same reason
+# as iluvatar -- torch.cuda cannot answer hardware or stream queries here, and
+# the raw stream comes from torch_fl's own registry instead (see _raw_stream).
+_CAMBRICON_PROFILE = PlatformProfile(
+    triton_device_type="mlu",
+    triton_backend_key="mlu",
+    is_cuda_like=False,
+    vendor="cambricon",
+)
+
+_METAL_PROFILE = PlatformProfile(
+    triton_device_type="",
+    triton_backend_key="",
+    is_cuda_like=False,
+    vendor="apple",
+    compiler="metal",
+)
+
 _PROFILES = {
     "dcu": _DCU_PROFILE,
     "metax": _METAX_PROFILE,
@@ -179,11 +198,11 @@ _PROFILES = {
     "kunlunxin": _KUNLUNXIN_PROFILE,
     "iluvatar": _ILUVATAR_PROFILE,
     "tsingmicro": _TSINGMICRO_PROFILE,
+    "cambricon": _CAMBRICON_PROFILE,
+    "mps": _METAL_PROFILE,
 }
 
 
 def platform_profile() -> PlatformProfile:
-    """Return the compile profile for the accelerator this build targets."""
-    from torch_fl._build_config import ACCELERATOR
-
-    return _PROFILES.get(ACCELERATOR, _CUDA_PROFILE)
+    """Return the compiler profile for the installed platform ID."""
+    return _PROFILES.get(_platform.build_info().platform, _CUDA_PROFILE)

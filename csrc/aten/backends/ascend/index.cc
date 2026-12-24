@@ -5,6 +5,7 @@
 #include <ATen/core/List.h>
 #include <set>
 #include "op_preparation.h"
+#include "complex_ops.h"
 #include "op_api_common.h"
 
 namespace at::native::flagos {
@@ -96,6 +97,8 @@ at::Tensor IndexTensorKernelAscend(const at::Tensor& self,
       ::at::native::flagos::ascend::DeviceOf(self));
   namespace ascend = at::native::flagos::ascend;
 
+  if (self.is_complex()) return ascend::ComplexIndex(self, indices);
+
   // Collect defined index tensors and their positions.
   //
   // A dimension that is not indexed reaches this kernel in one of two ways:
@@ -107,10 +110,17 @@ at::Tensor IndexTensorKernelAscend(const at::Tensor& self,
   // every following position by one.
   std::vector<at::Tensor> defined_indices;
   std::vector<int64_t> defined_positions;
+  const auto index_device = self.device();
   for (size_t i = 0; i < indices.size(); ++i) {
     const auto& idx = indices.get(i);
     if (idx.has_value() && idx->defined()) {
-      defined_indices.push_back(idx.value());
+      const auto device = idx->device();
+      TORCH_CHECK(
+          device.is_cpu() || device == index_device,
+          "indices should be either on cpu or on the same device as the indexed tensor (",
+          index_device, ")");
+      // PyTorch accepts CPU indices, but ACLNN requires device storage.
+      defined_indices.push_back(device == index_device ? *idx : idx->to(index_device));
       defined_positions.push_back(static_cast<int64_t>(i));
     }
   }

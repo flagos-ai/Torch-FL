@@ -25,12 +25,12 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_DIR = ROOT / ".github/workflows"
-# The two reusable entrypoints that carry a pip download cache: the shared wheel
-# build, and the single parameterized integration pipeline that replaced the
-# per-platform integration-test-<platform>.yml files.
+# The reusable entrypoint that still uses a managed cache entry. The integration
+# pipeline keeps its downloads on the runner instead: its pods cannot reach
+# GitHub's cache blob storage, so a managed entry bought nothing and cost about
+# 110 s per lane. See tests/unit/test_ci_local_pip_cache.py.
 WORKFLOWS = [
     "build-wheel-common.yml",
-    "integration-tests.yml",
 ]
 
 
@@ -39,8 +39,12 @@ def _steps(workflow):
     return next(job["steps"] for job in document["jobs"].values() if "steps" in job)
 
 
-def _condition(expression, states, cancelled=False, success=True):
-    """Evaluate the workflow's boolean expression against recorded action outputs."""
+def _condition(expression, states, cancelled=False, success=True, event_name="push"):
+    """Evaluate the workflow's boolean expression against recorded action outputs.
+
+    `event_name` stands in for the context's `github.event_name`. It defaults to
+    `push`, the run that is allowed to write the cache.
+    """
 
     def output(match):
         step, field, name = match.groups()
@@ -56,6 +60,7 @@ def _condition(expression, states, cancelled=False, success=True):
     expression = re.sub(
         r"steps\.([a-z-]+)\.(outcome|outputs\.([a-z-]+))", output, expression
     )
+    expression = re.sub(r"github\.event_name", repr(event_name), expression)
     expression = expression.replace("cancelled()", repr(cancelled))
     expression = expression.replace("success()", repr(success))
     expression = expression.replace("failure()", repr(not success and not cancelled))
@@ -239,13 +244,37 @@ def test_cache_transfer_decisions(
         == "${{ steps.pip-cache-lookup.outputs.cache-primary-key }}"
     )
 
+    # A pull request restores exactly as a push does, but never writes: its
+    # cache would land in a refs/pull/<n>/merge scope no branch can read, while
+    # counting against the same 10 GB budget.
+    assert _condition(restore["if"], states, cancelled, success=job_success) is (
+        download and job_success
+    )
+    assert (
+        _condition(
+            upload["if"],
+            states,
+            cancelled,
+            success=job_success,
+            event_name="pull_request",
+        )
+        is False
+    )
+
 
 @pytest.mark.parametrize("workflow", WORKFLOWS)
 def test_cache_failure_budgets_do_not_gate_installation(workflow):
     # Every transfer is bounded so a stalled cache service cannot turn into an
     # unbounded wait before the install and the tests. Keep these caps explicit
     # so tuning stays visible.
-    restore_maximum, segment_maximum = 3, 2
+    #
+    # The restore cap is 10 minutes because a failed transfer is a cold miss, not
+    # a failure: at 3 minutes the largest cache (Ascend's, which holds the
+    # FlagTree wheel) timed out on every run of PRs #707/#712 and was then
+    # re-downloaded from the index, so the cap cost a second transfer instead of
+    # saving one. The wait is still bounded, and the segment stall detector is
+    # what catches a wedged transfer inside that budget.
+    restore_maximum, segment_maximum = 10, 5
     save_maximum = 3
     for step in _steps(workflow):
         if step.get("uses", "").startswith("actions/cache/"):
@@ -264,9 +293,15 @@ def test_cache_failure_budgets_do_not_gate_installation(workflow):
             assert "pip-cache" not in step.get("if", "")
 
 
-def test_every_routed_integration_workflow_is_covered():
-    # ci.yml dispatches one platform pipeline per discovered platform through the
-    # single integration-tests.yml; that file is what must carry the cache.
+def test_the_routed_integration_workflow_carries_no_managed_cache():
+    """ci.yml dispatches every platform through integration-tests.yml.
+
+    That file used to be the second workflow in WORKFLOWS. It is now excluded on
+    purpose: its pods cannot transfer a managed cache entry, so it keeps its
+    downloads on the runner instead. tests/unit/test_ci_local_pip_cache.py holds
+    that side of the arrangement -- this assertion is here so the workflow cannot
+    drift back into WORKFLOWS without someone noticing why it left.
+    """
     document = yaml.safe_load((WORKFLOW_DIR / "ci.yml").read_text())
     routed = {
         Path(job["uses"]).name
@@ -274,7 +309,9 @@ def test_every_routed_integration_workflow_is_covered():
         if job.get("uses", "").startswith("./.github/workflows/integration-tests")
     }
     assert routed == {"integration-tests.yml"}
-    assert routed <= set(WORKFLOWS)
+    assert routed.isdisjoint(WORKFLOWS)
+    steps = _steps("integration-tests.yml")
+    assert not [s for s in steps if s.get("uses", "").startswith("actions/cache")]
 
 
 @pytest.mark.parametrize("workflow", WORKFLOWS)
@@ -302,30 +339,14 @@ def test_cache_key_tracks_the_effective_dependencies(workflow):
         assert "inputs.setup_platform" in key
         assert "format('.github/configs/{0}.yml', inputs.setup_platform)" in key
     else:
-        assert "inputs.platform" in key
-        assert "format('.github/configs/{0}.yml', inputs.platform)" in key
-
-
-def test_gcu_can_reuse_caches_from_the_retired_split_jobs():
-    # GCU was the last platform on the shared common workflow, whose cache keys
-    # were built from the display name. The unified pipeline keeps those prefixes
-    # as restore-keys so the first run after the collapse still finds them.
-    lookup = next(
-        step
-        for step in _steps("integration-tests.yml")
-        if step.get("id") == "pip-cache-lookup"
-    )
-    assert lookup["with"]["key"].startswith("${{ inputs.platform }}-pip-")
-    for prefix in (
-        "${{ inputs.platform }}-pip-${{ runner.os }}-",
-        "${{ needs.configuration.outputs.display_name }}-pip-${{ runner.os }}-",
-        "${{ needs.configuration.outputs.display_name }}-build-pip-${{ runner.os }}-",
-        (
-            "${{ needs.configuration.outputs.display_name }}"
-            "-integration-pip-${{ runner.os }}-"
-        ),
-    ):
-        assert prefix in lookup["with"]["restore-keys"]
+        # The base platform, not the lane: a platform's two lanes install the
+        # same package set, so keying on the lane stored a duplicate entry.
+        assert "needs.configuration.outputs.platform" in key
+        assert (
+            "format('.github/configs/{0}.yml', needs.configuration.outputs.platform)"
+            in key
+        )
+        assert "${{ inputs.platform }}-pip-" not in key
 
 
 @pytest.mark.parametrize("workflow", WORKFLOWS)
@@ -375,9 +396,95 @@ def test_cache_cleanup_actions_and_setup_share_one_directory(
             assert step["with"]["path"] == "${{ env.PIP_CACHE_DIR }}"
 
 
-def test_cuda_caches_cpu_torch_without_the_vendor_wheel_set():
-    hook = (ROOT / ".github/scripts/hooks/set_env_cuda.sh").read_text()
+def test_cuda_installs_cpu_torch_without_bootstrapping_vendor_torch():
+    hook = (ROOT / ".github/scripts/hooks/set_env_nvidia.sh").read_text()
     assert re.search(r"^install_cpu_torch\s*$", hook, re.M)
-    assert re.search(
-        r"pip_retry --no-cache-dir --index-url \"\$VENDOR_TORCH_INDEX_URL\"", hook
+    assert "bootstrap_vendor_python" not in hook
+    assert "TORCH_FL_VENDOR_TORCH_LIB" in hook or "FLAGOS_VENDOR_TORCH_LIB" in hook
+
+
+def test_reporting_tools_install_through_the_pypi_fallback():
+    """A reporting tool must not fail a lane whose tests can still pass.
+
+    The vendor images inherit a pip index of their own (MUSA's is TUNA) and
+    those are VCS mirrors: TUNA listed pytest-json-report and then answered 403
+    for the wheel's own file, so PR #714's MUSA lane died before running any
+    test. The step installs through install_with_pypi_fallback, which retries on
+    the pinned index, rather than a bare `pip install` that lands on whatever
+    index the image configured.
+    """
+    steps = _steps(WORKFLOW_DIR / "integration-tests.yml")
+    step = next(
+        step for step in steps if step.get("name") == "Install pytest JSON reporting"
     )
+    run = step["run"]
+    assert "install_with_pypi_fallback" in run
+    assert ".github/version-pins.env" in run
+    assert re.search(r"^\s*python -m pip install\b", run, re.M) is None
+
+    # The helper falls back only when the caller did not pin an index itself.
+    common = (ROOT / ".github/scripts/lib/set_env_common.sh").read_text()
+    helper = re.search(
+        r"^install_with_pypi_fallback\(\) \{\n(.*?)^\}", common, re.M | re.S
+    )
+    assert helper
+    assert '--index-url "$pinned"' in helper.group(1)
+
+
+def test_every_platform_takes_flagtree_out_of_the_cache():
+    """FlagTree wheels are 190-3283 MB and restore slower than they download.
+
+    Measured across the platforms that install one: the cache restored at
+    5.8-7.7 MB/s (341 MB in 55 s up to 3348 MB in 435 s, run 41976848532),
+    while resource.flagos.net served at 54.7 MB/s (run 42084793856). Every
+    wheel is faster uncached -- 48-375 s per platform -- and together they were
+    holding ~2.4 GB of the 10 GB budget.
+
+    The opt-out lives in the shared install_flagtree rather than in each hook,
+    because there is no platform whose wheel is small enough for the cache to
+    win. Raising PIP_RETRY_NO_CACHE for that one call is what keeps every other
+    install in a hook cached.
+    """
+    common = (ROOT / ".github/scripts/lib/set_env_common.sh").read_text()
+    tree = re.search(r"^install_flagtree\(\) \{\n(.*?)^\}", common, re.M | re.S)
+    assert tree
+    assert "PIP_RETRY_NO_CACHE=1 pip_retry" in tree.group(1)
+    # The override is per-call, so the rest of the library still caches.
+    assert not re.search(r"^export PIP_RETRY_NO_CACHE=1", common, re.M)
+
+    # No hook re-implements it; the shared phase is the one place it is decided.
+    for name in (
+        "nvidia",
+        "ascend",
+        "mthreads",
+        "hygon",
+        "metax",
+        "enflame",
+        "kunlunxin",
+        "iluvatar",
+        "thead",
+    ):
+        hook = (ROOT / f".github/scripts/hooks/set_env_{name}.sh").read_text()
+        assert not re.search(r"PIP_RETRY_NO_CACHE=1", hook), name
+
+
+def test_a_platforms_two_lanes_share_one_cache_entry():
+    """Boxing changes the kernels compiled, not the packages downloaded.
+
+    Measured on run 41976848532: thead and thead-boxing install a byte-identical
+    package set, and their cache entries were both 619 MB -- duplicates of each
+    other. Keying on the lane cost about 2 GB of the 4.3 GB main held across
+    nvidia, metax, hygon and thead, which is what kept the 10 GB budget full.
+    """
+    step = next(
+        step
+        for step in _steps("integration-tests.yml")
+        if step.get("id") == "pip-cache"
+    )
+    key = step["env"]["PIP_CACHE_KEY"]
+    # `needs.configuration.outputs.platform` is the config basename with the
+    # -boxing suffix already stripped (load-platform-config.yml documents it), so
+    # both lanes of a platform derive the same directory and the same key.
+    assert "needs.configuration.outputs.platform" in key
+    assert "inputs.platform" not in key
+    assert step["env"]["PLATFORM"] == "${{ needs.configuration.outputs.platform }}"

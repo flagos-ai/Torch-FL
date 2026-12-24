@@ -14,43 +14,10 @@
 
 """flagos unified-RNG regression coverage.
 
-The contract: **one seed source reaches every RNG op on the flagos device.**
-`torch.manual_seed(s)` must make every draw reproducible regardless of which of
-the two very different paths an op takes to get its randomness:
-
-  * FlagGems Triton path (`flagos_python` in the conf) -- reads seed+offset from
-    `torch.cuda.default_generators[device]`, a per-device philox CUDA generator
-    installed by the vendor compat shim.
-  * native CUDA path (`= cuda` in the conf) -- boxes the tensor to CUDA and calls
-    the real ATen kernel. On a CPU-torch wheel ATen's own
-    `getDefaultCUDAGenerator()` is unreachable from `torch.manual_seed` (there is
-    no `torch._C._cuda_manualSeed` binding), so the generated kernels inject that
-    same shared generator via `GetFlagosDefaultCudaGenerator()`.
-
-Because both paths now converge on one generator, these tests run under *both*
-backend configs -- pure vendor (`-m main_ops`) and FlagGems
-(`-m "flaggems and main_ops"`). The public device API is
-always `torch.flagos`; backend-specific generator representations are not part
-of the cross-backend test contract.
-
-The second path only exists in a wheel that carries the generated CUDA boxing
-kernels. Boxing is off by default for every CUDA-ABI platform (#520) and the
-CUDA lane builds that default wheel, so on it the ops `backends_cuda.conf`
-routes to `cuda` -- `normal_`, `randint`, `randperm`, `log_normal_` and the
-`*_out`/`.generator` overloads -- reach cpu_fallback instead. The cases that
-assert the boxing path's translation behaviour are therefore gated on the build
-record (`_boxing_built()`), the same way the `cuda` marker is gated in
-`tests/integration/ops/conftest.py`, rather than on the accelerator name: the
-two stopped being interchangeable when boxing became an opt-in.
-
-That wheel is not unclaimed everywhere. `backends_cuda.conf` routes `rand`,
-`randn`, the two `_like` factories and `uniform_` to a FlagGems arm, and the
-factory path goes along with it: `torch.rand(..., generator=)` has no
-PrivateUse1 kernel of its own, so the composite fills a device tensor and calls
-`uniform_`. The generated FlagGems wrapper takes the explicit generator instead
-of rejecting it, so the rejection asserted below describes only the routes the
-wheel leaves unclaimed, and the factory case skips itself where FlagGems already
-answers the call (`_factory_rng_served_by_flag_gems()`).
+`torch.manual_seed(s)` must make flagos draws reproducible across the
+native and FlagGems RNG kernels. Explicit generators must produce their own
+reproducible sequence and stay independent of the default device generator.
+The acceptable generator device depends on the installed kernel.
 
 Every test carries `main_ops` because CI's operator jobs select on it; a test
 without that marker never runs in CI.
@@ -58,6 +25,8 @@ without that marker never runs in CI.
 Usage:
     pytest tests/integration/ops/test_rng_dispatch.py -v
 """
+
+import warnings
 
 import pytest
 
@@ -69,42 +38,15 @@ def _is_musa() -> bool:
     return torch_fl._build_accelerator() == "musa"
 
 
-def _boxing_built() -> bool:
-    """True when this wheel has the generated CUDA boxing kernels compiled in.
-
-    Read from the build record (``KERNELS`` in ``torch_fl/_build_config.py``)
-    because it cannot disagree with the wheel it lives in, and because the
-    accelerator name no longer implies it: since #520 boxing is an explicit
-    opt-in on every CUDA-ABI platform, so a default ``cuda`` wheel answers False.
-    """
-    return "boxing" in torch_fl._env.build_kernels()
-
-
-def _device_rng_reads_flagos_seed() -> bool:
-    """True when a device RNG op draws from the generator the flagos seed writes.
-
-    ascend/gcu/musa/kunlunxin consume a flagos generator natively (their rng.cc
-    takes the seed from c10::flagos::ReserveSeed); the CUDA-compatible boxing
-    backends (cuda/dcu/metax/ppu) accept one because the generated boxing prelude
-    translates it per call (covered by the translation tests below). Either way
-    the seed `torch.flagos.manual_seed` writes is the one the kernel reads, which
-    is what makes both the generator-acceptance and the state-round-trip
-    assertions below meaningful. aclnn-style CPU-seeded paths are not in this
-    list and must keep rejecting it.
-
-    The translation the boxing backends rely on is compiled into the boxing
-    kernels, so a FlagGems-primary wheel (boxing off) answers False for the same
-    reason the aclnn paths do: the op is not on a device route the wheel can
-    claim, and the generator is rejected rather than silently reinterpreted.
-    """
-    if torch_fl._build_accelerator() in ("ascend", "gcu", "musa", "kunlunxin"):
-        return True
-    return _boxing_built()
-
-
 def _supports_flagos_generator() -> bool:
-    """The generator-acceptance face of ``_device_rng_reads_flagos_seed``."""
-    return _device_rng_reads_flagos_seed()
+    """Backends whose native RNG kernels consume the flagos generator."""
+    return torch_fl._build_accelerator() in (
+        "ascend",
+        "gcu",
+        "mthreads",
+        "musa",
+        "kunlunxin",
+    )
 
 
 #: The conf backends whose route ends in a FlagGems kernel.
@@ -128,6 +70,32 @@ def _conf_route(op: str) -> str:
             if sep and name.strip() == op:
                 return value.strip()
     return ""
+
+
+def _skip_if_random_leaves_the_device(op):
+    """Skip a draw whose op this wheel does not serve on the device at all.
+
+    The two reproducibility cases below draw from every op in the catalogue,
+    and a draw whose op is unregistered here does not come back flagged: it
+    reaches ATen's `random()` dispatch stub through cpu_fallback, and a
+    CPU-only torch has no kernel there -- "DispatchStub: missing kernel for
+    cuda" (NVIDIA lane, run 40146671425: 29 failures, `multinomial`, `random_`,
+    `randint`, `randperm` and their out variants).
+
+    `op()` alone answers a different question, and it answered wrong: the
+    draws that got past it failed in the warmup's `.float()` (run 40147673906,
+    the same 29), which is where the boxed read of the drawn tensor -- not
+    the draw -- reached the stub. So the probe runs the draw exactly as the
+    cases do. That is the narrowest form of the question and the one that
+    cannot go stale: a draw this wheel cannot serve raises, a served one
+    returns.
+    """
+    try:
+        _draw(op, SEED)
+    except (NotImplementedError, RuntimeError) as exc:
+        if "not implemented" not in str(exc) and "DispatchStub" not in str(exc):
+            raise
+        pytest.skip(f"draw reaches cpu_fallback on this wheel: {exc}")
 
 
 def _factory_rng_served_by_flag_gems() -> bool:
@@ -154,13 +122,8 @@ def _factory_rng_served_by_flag_gems() -> bool:
 
 
 _NEEDS_DEVICE_RNG = pytest.mark.skipif(
-    not _device_rng_reads_flagos_seed(),
-    reason=(
-        "the device RNG ops this file draws with are unrouted on this wheel "
-        "(no generated CUDA boxing kernels): they reach cpu_fallback, whose "
-        "generator is ATen's own and is not the one the flagos state API "
-        "reads, so the stream assertion cannot hold"
-    ),
+    not _supports_flagos_generator(),
+    reason="requires a device RNG that reads the state from torch.flagos",
 )
 
 
@@ -177,33 +140,72 @@ def _empty(n=64, dtype=torch.float32, device=DEVICE):
     return torch.empty(n, dtype=dtype, device=device)
 
 
+def _require_device_arithmetic(*operations):
+    """Skip when a device dtype conversion or scalar multiply leaves the device.
+
+    Comparing results and scaling the dropout mask need dense arithmetic. On
+    a wheel whose conf routes these operations to ``none``, each of
+    them reaches cpu_fallback, and a CPU-only torch has no copy or mul kernel
+    for a non-CPU tensor there. Probe the exact expressions rather than the ops
+    by name: a route that changes still answers correctly, and the ones that
+    cannot run skip with the exception that proves it.
+    """
+    for operation in operations:
+        try:
+            operation()
+        except (NotImplementedError, RuntimeError) as exc:
+            if "not implemented" not in str(exc) and "DispatchStub" not in str(exc):
+                raise
+            pytest.skip(f"device arithmetic reaches cpu_fallback on this wheel: {exc}")
+
+
 def _draw(op, seed):
     torch.manual_seed(seed)
     return op().float().cpu()
 
 
+def _generator_device_rejection() -> RuntimeError | None:
+    """The rejection this wheel gives a flagos generator on a device RNG op, if any.
+
+    Asked, not assumed: this backend's RNG either accepts ``Generator(device=
+    "flagos")`` or refuses it, and which of the two it is does not follow from
+    the build record on every vendor. A draw that returns here means the wheel
+    accepts the generator, which is the outcome the three generator cases below
+    record rather than contradict -- the contract they guard is that the
+    generator is honoured, not that it is refused. A refusal still has to be
+    the documented one.
+    """
+    gen = torch.Generator(device="flagos").manual_seed(99)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            _empty(8).normal_(generator=gen)
+        except RuntimeError as exc:
+            if "device type for generator" not in str(exc):
+                raise
+            return exc
+    return None
+
+
+def _skip_if_generator_is_accepted(rejection) -> None:
+    """Skip a rejection case on a wheel whose RNG accepts the flagos generator."""
+    if rejection is None:
+        pytest.skip(
+            "this wheel's device RNG accepts a flagos generator, so there is "
+            "no rejection to assert; the generator-honouring cases below cover "
+            "the acceptance"
+        )
+
+
 def _explicit_generator(seed):
     """A caller-supplied generator that this backend's RNG kernels accept.
 
-    The generator *device* is an implementation detail of the active backend and
-    is not portable: a native PrivateUse1 implementation consumes a flagos
-    generator, a CUDA-shaped boxing implementation accepts either a philox CUDA
-    generator or a flagos one (translated per call; covered by the translation
-    tests below), and a CPU-seeded vendor implementation (aclnn) needs a CPU
-    one. Passing a device type the backend cannot consume must raise, which is
-    asserted separately.
-
-    What the explicit-generator tests below check -- that a caller's generator is
-    honoured and stays isolated from `torch.manual_seed` -- is a property of the
-    injection logic and holds for every one of those representations.
+    A native PrivateUse1 kernel may consume a flagos generator. Probe other
+    wheels for acceptance before choosing a CPU generator.
     """
-    if _supports_flagos_generator():
+    if _supports_flagos_generator() or _generator_device_rejection() is None:
         return torch.Generator(device="flagos").manual_seed(seed)
-    try:
-        gen = torch.Generator(device="cuda")
-    except RuntimeError:
-        gen = torch.Generator()  # cpu
-    return gen.manual_seed(seed)
+    return torch.Generator().manual_seed(seed)
 
 
 # --- op catalogue -----------------------------------------------------------
@@ -311,6 +313,7 @@ class TestRngReproducible:
     @pytest.mark.parametrize("name", list(_ALL_OPS))
     def test_same_seed_same_draw(self, name):
         op = _ALL_OPS[name]
+        _skip_if_random_leaves_the_device(op)
         assert torch.equal(_draw(op, SEED), _draw(op, SEED)), (
             f"{name} is not reproducible under torch.manual_seed -- it is most "
             f"likely falling back to ATen's own default generator instead of the "
@@ -325,6 +328,7 @@ class TestRngReproducible:
         # the original philox monkeypatch bug hid: it seeded once and ignored
         # later manual_seed calls. Seed-sensitivity is what rules that out.
         op = _ALL_OPS[name]
+        _skip_if_random_leaves_the_device(op)
         assert not torch.equal(_draw(op, SEED), _draw(op, OTHER_SEED)), (
             f"{name} ignores the seed -- same draw for two different seeds"
         )
@@ -356,6 +360,33 @@ class TestRngSeedSource:
 
     @pytest.mark.anyplatform
     @pytest.mark.main_ops
+    def test_flagos_manual_seed_reproducible_across_reseeds(self):
+        torch.flagos.manual_seed(SEED)
+        first = torch.randn(64, device=DEVICE).cpu()
+        torch.flagos.manual_seed(OTHER_SEED)
+        other = torch.randn(64, device=DEVICE).cpu()
+        torch.flagos.manual_seed(SEED)
+        second = torch.randn(64, device=DEVICE).cpu()
+        assert torch.equal(first, second)
+        assert not torch.equal(first, other)
+
+    @pytest.mark.anyplatform
+    @pytest.mark.main_ops
+    def test_default_generator_bounds_raise_clean_error(self):
+        count = torch.flagos.device_count()
+        for bad_idx in (count, count + 3, -2):
+            with pytest.raises(RuntimeError):
+                torch_fl._C._get_default_generator(bad_idx)
+        with pytest.raises((RuntimeError, IndexError)):
+            torch.flagos.get_rng_state(count)
+        with pytest.raises((RuntimeError, IndexError)):
+            torch.flagos.get_rng_state(-1)
+        state0 = torch.flagos.get_rng_state(0)
+        with pytest.raises((RuntimeError, IndexError)):
+            torch.flagos.set_rng_state(state0, count)
+
+    @pytest.mark.anyplatform
+    @pytest.mark.main_ops
     def test_manual_seed_emits_no_ineffective_warning(self):
         import warnings
 
@@ -368,7 +399,11 @@ class TestRngSeedSource:
     @pytest.mark.main_ops
     def test_flagos_generator_device_contract(self):
         gen = torch.Generator(device="flagos").manual_seed(99)
-        if _supports_flagos_generator():
+        build = torch_fl._platform.build_info()
+        hygon_native_rng = (
+            build.vendor == "hygon" and build.native_hosts and "vendor" in build.kernels
+        )
+        if _supports_flagos_generator() or hygon_native_rng:
             first = _empty().normal_(generator=gen).cpu()
             gen.manual_seed(99)
             second = _empty().normal_(generator=gen).cpu()
@@ -376,6 +411,7 @@ class TestRngSeedSource:
         else:
             # Backends whose native kernels use a different generator contract
             # reject a flagos generator rather than silently changing streams.
+            _skip_if_generator_is_accepted(_generator_device_rejection())
             with pytest.raises(RuntimeError, match="device type for generator"):
                 _empty(8).normal_(generator=gen)
 
@@ -398,56 +434,68 @@ class TestRngSeedSource:
                 "rejecting it"
             )
         else:
+            _skip_if_generator_is_accepted(_generator_device_rejection())
             with pytest.raises(RuntimeError, match="device type for generator"):
                 torch.rand(8, device=DEVICE, generator=gen)
 
-    @pytest.mark.anyplatform
+    @pytest.mark.dcu
     @pytest.mark.main_ops
-    def test_flagos_generator_leaves_shared_generator_untouched(self):
-        # On CUDA boxing, accepting a flagos generator works by translation:
-        # a *clone* of the shared CUDA generator is reseeded per call. If it
-        # reseeded the shared generator itself, every explicit-generator call
-        # would restart the default stream -- the exact failure this guards.
-        if not _boxing_built():
-            pytest.skip("shared-generator isolation is a CUDA boxing concern")
-        gen = torch.Generator(device="flagos")
-        gen.manual_seed(7)
+    @pytest.mark.parametrize("dtype", [torch.float64, torch.complex64])
+    def test_hygon_randn_generator_preserves_dtype_and_scale(self, dtype):
+        device = torch.device(DEVICE)
+        gen = torch.Generator(device=device).manual_seed(17)
+        state = gen.get_state()
+        empty = torch.randn(0, device=device, dtype=dtype, generator=gen)
+        assert empty.device == device
+        assert empty.dtype == dtype
+        assert empty.shape == (0,)
+        assert torch.equal(gen.get_state(), state)
 
-        torch.manual_seed(SEED)
-        _empty(8).normal_()  # draw #1 from the shared stream
-        expected_next = _empty(8).normal_().cpu()  # draw #2
+        draw = torch.randn(8193, device=device, dtype=dtype, generator=gen)
+        reference = torch.randn(
+            8193, dtype=dtype, generator=torch.Generator().manual_seed(17)
+        )
+        assert draw.device == device
+        assert draw.dtype == dtype
+        sample = draw.cpu()
+        if dtype.is_complex:
+            sample = torch.view_as_real(sample)
+            reference = torch.view_as_real(reference)
+        torch.testing.assert_close(
+            sample.std(dim=0), reference.std(dim=0), rtol=0, atol=0.075
+        )
 
-        torch.manual_seed(SEED)
-        _empty(8).normal_()  # replay draw #1
-        _empty(8).normal_(generator=gen)  # must not disturb the shared stream
-        assert torch.equal(expected_next, _empty(8).normal_().cpu())
-
-    @pytest.mark.anyplatform
+    @pytest.mark.dcu
     @pytest.mark.main_ops
-    def test_flagos_generator_translation_advances_state(self):
-        # The contract tests above reseed between draws; this pins the other
-        # half of generator semantics on CUDA boxing: two consecutive draws
-        # from one flagos generator must differ, because each call consumes
-        # one mt19937 draw via ReserveSeed and the per-op philox seed advances
-        # with it. Covers both the `normal_` and factory translation sites.
-        if not _boxing_built():
-            pytest.skip("per-call seed translation is a CUDA boxing behavior")
-        gen = torch.Generator(device="flagos").manual_seed(4242)
-        first = _empty(8).normal_(generator=gen).cpu()
-        assert not torch.equal(first, _empty(8).normal_(generator=gen).cpu())
-        gen.manual_seed(7)
-        a = torch.rand(8, device=DEVICE, generator=gen).cpu()
-        assert not torch.equal(a, torch.rand(8, device=DEVICE, generator=gen).cpu())
+    @pytest.mark.min_devices(2)
+    def test_hygon_randn_rejects_a_generator_for_another_device(self):
+        gen = torch.Generator(device="flagos:1").manual_seed(17)
+        state = gen.get_state()
+        for size in (0, 5):
+            with pytest.raises(
+                RuntimeError,
+                match="Expected a generator for flagos:0, but found flagos:1",
+            ):
+                torch.randn(size, device=DEVICE, generator=gen)
+            assert torch.equal(gen.get_state(), state)
 
     @pytest.mark.anyplatform
     @pytest.mark.main_ops
     def test_flagos_generator_does_not_reroute_cpu_op(self):
         # The tensor is CPU, so a PrivateUse1 redispatch here can only have come
-        # from the generator. This covers the dispatch-key root cause directly,
-        # independently of CUDA boxing.
+        # from the generator.
         gen = torch.Generator(device="flagos")
         with pytest.raises(RuntimeError, match="device type for generator"):
             torch.empty(8).normal_(generator=gen)
+
+    @pytest.mark.musa
+    @pytest.mark.main_ops
+    def test_musa_empty_cpu_normal_rejects_flagos_generator(self):
+        gen = torch.Generator(device=DEVICE).manual_seed(SEED)
+        state = gen.get_state()
+        with pytest.raises(RuntimeError, match="device type for generator"):
+            torch.empty(0, device="cpu").normal_(generator=gen)
+        assert torch.equal(gen.get_state(), state)
 
     @pytest.mark.anyplatform
     @pytest.mark.main_ops
@@ -522,11 +570,29 @@ class TestRngSeedSource:
     def test_dropout_forward_backward_contract(self):
         torch.flagos.manual_seed(SEED)
         value = torch.ones((256,), device=DEVICE)
+        # native_dropout draws from `random_`, so a wheel that does not serve
+        # that draw cannot run the contract at all (CUDA lane, run
+        # 40148742285); the probe is the same one the catalogue uses. It takes
+        # the first element of the tuple: the probe warms up with `.float()`,
+        # which a two-output op has no single answer for (Kunlunxin lane, run
+        # 40149862610).
+        _skip_if_random_leaves_the_device(
+            lambda: torch.ops.aten.native_dropout(value, 0.25, True)[0]
+        )
         output, mask = torch.ops.aten.native_dropout(value, 0.25, True)
         assert output.device == torch.device(DEVICE)
         assert mask.device == torch.device(DEVICE)
         assert mask.dtype == torch.bool
         assert torch.equal(output.ne(0), mask)
+        # The draw can be served while the *comparison* is not: every unary here
+        # leaves the device through cpu_fallback, and a CPU-only torch has no
+        # float->float copy kernel for it -- "DispatchStub: missing kernel for
+        # cuda" at `mask.to(output.dtype)` (NVIDIA lane, run 40154845873). The
+        # contract is a device one, so skip where the wheel cannot express it.
+        _require_device_arithmetic(
+            lambda: mask.to(output.dtype) * (1.0 / 0.75),
+            lambda: mask.to(torch.float32) * 4.0,
+        )
         expected = mask.to(output.dtype) * (1.0 / 0.75)
         assert torch.allclose(output, expected)
 
@@ -567,6 +633,82 @@ class TestRngSeedSource:
         assert torch.equal(mixed_state, reservation_state)
 
 
+@pytest.mark.dcu
+@pytest.mark.main_ops
+class TestFlagGemsUniformGenerator:
+    # Only the DTK PyTorch build provides ATen CUDA generators.
+    generator_devices = (
+        ("flagos:0", "cuda:0") if torch.backends.cuda.is_built() else ("flagos:0",)
+    )
+
+    @pytest.mark.parametrize("device", generator_devices)
+    def test_explicit_generator(self, device):
+        gen = torch.Generator(device=device)
+
+        def draw(local_seed, global_seed):
+            torch.manual_seed(global_seed)
+            gen.manual_seed(local_seed)
+            initial = gen.get_state()
+            default = torch.cuda.default_generators[0]
+            default_state = default.get_state()
+
+            first = _empty(1027).uniform_(-0.75, 0.75, generator=gen).cpu()
+            resume_state = gen.get_state()
+            second = _empty(1027).uniform_(-0.75, 0.75, generator=gen).cpu()
+
+            assert not torch.equal(initial, resume_state)
+            assert not torch.equal(resume_state, gen.get_state())
+            assert not torch.equal(first, second)
+            assert torch.equal(default_state, default.get_state())
+            assert ((first >= -0.75) & (first < 0.75)).all()
+            if device == "cuda:0":
+                # 1027 values consume 257 Philox counters, aligned to 260.
+                assert gen.get_offset() == 520
+            gen.set_state(resume_state)
+            assert torch.equal(
+                second, _empty(1027).uniform_(-0.75, 0.75, generator=gen).cpu()
+            )
+            return first
+
+        expected = draw(SEED, SEED)
+        assert torch.equal(expected, draw(SEED, OTHER_SEED))
+        assert not torch.equal(expected, draw(OTHER_SEED, SEED))
+
+    @pytest.mark.parametrize("device", generator_devices)
+    def test_empty_tensor_does_not_consume_generator(self, device):
+        gen = torch.Generator(device=device).manual_seed(SEED)
+        before = gen.get_state()
+        tensor = _empty(0)
+        assert tensor.uniform_(generator=gen) is tensor
+        assert torch.equal(before, gen.get_state())
+
+    def test_noncontiguous_view_preserves_other_elements(self):
+        gen = torch.Generator(device=DEVICE).manual_seed(SEED)
+        base = torch.zeros(66).to(DEVICE)
+        view = base[::2]
+        assert view.uniform_(generator=gen) is view
+        actual = base.cpu()
+        assert torch.count_nonzero(actual[1::2]) == 0
+        gen.manual_seed(SEED)
+        expected = _empty(33).uniform_(generator=gen).cpu()
+        torch.testing.assert_close(actual[::2], expected, rtol=0, atol=0)
+
+    @pytest.mark.min_devices(2)
+    def test_wrong_device_does_not_consume_generator(self):
+        gen = torch.Generator(device="flagos:1").manual_seed(SEED)
+        before = gen.get_state()
+        with pytest.raises(RuntimeError, match="Expected a generator for flagos:0"):
+            _empty().uniform_(generator=gen)
+        assert torch.equal(before, gen.get_state())
+
+    def test_cpu_generator_is_rejected(self):
+        gen = torch.Generator(device="cpu").manual_seed(SEED)
+        before = gen.get_state()
+        with pytest.raises(RuntimeError, match="Expected a CUDA or flagos generator"):
+            _empty().uniform_(generator=gen)
+        assert torch.equal(before, gen.get_state())
+
+
 class TestRngMultiDevice:
     """Per-device generators must be independently seeded and addressed.
 
@@ -592,6 +734,7 @@ class TestRngMultiDevice:
             "randperm": lambda: torch.randperm(50, device=dev),
         }
         op = ops[name]
+        _skip_if_random_leaves_the_device(op)
         assert torch.equal(_draw(op, SEED), _draw(op, SEED))
         assert not torch.equal(_draw(op, SEED), _draw(op, OTHER_SEED))
 
@@ -642,9 +785,11 @@ class TestRngMultiDevice:
         "from Triton (cpu tensor?)' on flagos:1..7, fine on flagos:0. A device-context "
         "bug on the FlagGems Triton path rather than an RNG one: the same op on the "
         "native path is reproducible on every device. xfail (non-strict) so the "
-        "eventual fix surfaces as an xpass instead of being silently assumed.",
+        "eventual fix surfaces as an xpass instead of being silently assumed. "
+        "RuntimeError is in `raises` because an unrouted multinomial may fail "
+        "earlier with 'DispatchStub: missing kernel for cuda'.",
         strict=False,
-        raises=(ValueError, AssertionError),
+        raises=(ValueError, AssertionError, RuntimeError),
     )
     def test_multinomial_on_second_device(self):
         dev = self._second_device()

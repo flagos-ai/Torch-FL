@@ -36,7 +36,7 @@ The installed torch wheel is never written to, including on interrupted startup.
 
 The CUDA backend is the one exception and does not use this module: the official
 ``+cpu`` wheel's core libs *are* the upstream ones, so only the extra CUDA libs
-are missing and a ctypes preload (``torch_fl.__init__._preload_cuda_assets``)
+are missing and a ctypes preload (``torch_fl.accelerator._loader``)
 suffices.
 
 Callers must invoke this from ``torch_fl/__init__.py`` BEFORE ``import torch``
@@ -373,7 +373,7 @@ def ensure_vendor_libtorch_links(
     """Select the vendor core through a private torch facade before importing torch.
 
     Args:
-        bundle_dirname: dir inside the wheel holding the bundle ("lib_maca", ...).
+        bundle_dirname: dir inside the wheel holding the bundle ("lib_metax", ...).
         core_so: .so that MUST be present; a missing one raises.
         extra_so: vendor libraries expected by the caller; retained for API
             compatibility. The facade contains every file in the vendor bundle.

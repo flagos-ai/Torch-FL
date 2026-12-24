@@ -196,8 +196,8 @@ PY
 }
 
 # True when pip's own output shows an error that a retry cannot fix: the pod
-# cannot resolve the index host, and that condition does not clear while the job
-# runs. Only name-resolution failures qualify.
+# cannot resolve the index host, or the runner's HTTP proxy refuses the CONNECT
+# to it, and neither condition clears while the job runs.
 #
 # pip's "Could not find a version that satisfies" / "No matching distribution
 # found" are deliberately *not* matched, even though a DNS failure prints them
@@ -205,18 +205,49 @@ PY
 # 502 can clear, so treating them as permanent would turn a recoverable outage
 # into a failed job. The host pre-check in pip_retry covers the static case; the
 # match below covers a failure that starts after the pre-check passed.
+#
+# "Tunnel connection failed" *is* matched, and is not the same thing as the 502
+# above. It is urllib3 reporting that the proxy answered the CONNECT and
+# declined: the request never reached the index, so the index's own health says
+# nothing about it, and the pod's proxy allowlist does not change inside a job.
+# Measured across PRs #712/#705/#708, every affected lane burned pip's ten
+# inner retries plus five outer rounds -- 35 minutes -- on the same 503 before
+# reporting it. The 5xx varies (500, 503), so only the tunnel line is matched;
+# the status is named in what this returns.
 pip_error_is_permanent() {
   grep -qE \
     -e 'Failed to resolve' \
     -e 'Temporary failure in name resolution' \
     -e 'NameResolutionError' \
+    -e 'Tunnel connection failed' \
     "$1"
+}
+
+# A one-line reason for pip_error_is_permanent's answer, for the error message.
+# Names the tunnel case explicitly, because "cannot reach the index" reads like
+# an outage while a refused CONNECT is a pod allowlist problem the index owner
+# cannot fix.
+pip_permanent_error_reason() {
+  local tunnel=""
+  tunnel="$(grep -aoE 'Tunnel connection failed: [0-9]+ [A-Za-z ]+' "$1" | head -n 1)"
+  if [[ -n "$tunnel" ]]; then
+    printf '%s (the runner proxy refused the CONNECT; add this index host to the proxy allowlist or the pod NO_PROXY, see .github/scripts/lib/proxy_route.sh)' "${tunnel% }"
+    return 0
+  fi
+  printf 'the pod cannot resolve the index host'
 }
 
 # pip install with retries for large wheels on unstable networks.
 pip_retry() {
   local python_exe="${PIP_RETRY_PYTHON:-${VENV_PYTHON:-python}}"
   local timeout="${PIP_RETRY_TIMEOUT:-300}"
+  local max_attempts="${PIP_RETRY_MAX_ATTEMPTS:-5}"
+  local retries="${PIP_RETRY_RETRIES:-10}"
+  local origin="${BASH_SOURCE[1]:-shell}" detail=""
+  origin="${origin##*/}:${BASH_LINENO[0]}"
+  if [[ "${GITHUB_ACTIONS:-}" == true && -n "${PIP_RETRY_RETRIES:-}" ]]; then
+    echo "::notice::Starting pip install at $origin"
+  fi
   local -a extra=()
   if [[ "${PIP_RETRY_NO_CACHE:-1}" == "1" ]]; then
     extra+=(--no-cache-dir)
@@ -246,21 +277,31 @@ pip_retry() {
     # networks: the FlagTree wheel is hundreds of MB, and pip's default timeout
     # (15s) and retries (5) are not enough when the mirror link drops
     # mid-download.
-    if "$python_exe" -m pip install --retries 10 --timeout "$timeout" \
+    if "$python_exe" -m pip install --retries "$retries" --timeout "$timeout" \
       ${extra[@]+"${extra[@]}"} "$@" 2>&1 | tee "$log_file"; then
       break
     fi
+    # Keep annotations useful even when the runner loses its log archive.
+    # Only emit fixed categories, never package arguments or index URLs.
+    detail="$origin"
+    if grep -qiE 'ReadTimeout|timed out|TimeoutError' "$log_file"; then
+      detail="$origin (network timeout)"
+    elif grep -qiE 'No space left on device' "$log_file"; then
+      detail="$origin (disk full)"
+    elif grep -qiE 'No matching distribution|ResolutionImpossible' "$log_file"; then
+      detail="$origin (dependency resolution)"
+    fi
     if pip_error_is_permanent "$log_file"; then
-      echo "::error::pip install hit an error that retrying cannot fix, and gave up after ${attempt} attempt(s): $*"
+      echo "::error::pip install hit an error that retrying cannot fix ($(pip_permanent_error_reason "$log_file")), and gave up after ${attempt} attempt(s): $detail"
       rm -f "$log_file"
       return 1
     fi
-    if (( attempt >= 5 )); then
-      echo "::error::pip install failed after $attempt attempts: $*"
+    if (( attempt >= max_attempts )); then
+      echo "::error::pip install failed after $attempt attempts: $detail"
       rm -f "$log_file"
       return 1
     fi
-    echo "::warning::pip install attempt $attempt failed; retrying: $*"
+    echo "::warning::pip install attempt $attempt failed; retrying: $detail"
     attempt=$((attempt + 1))
     sleep 10
   done
@@ -287,12 +328,16 @@ PY
 
 # Install only the binary release, never a source distribution or Git checkout.
 install_flag_gems() {
-  if flag_gems_installed; then
+  if [[ -n "${TORCH_FL_CPU_TORCH_WHEELHOUSE:-}" ]]; then
+    install_ci_release FLAGGEMS || return 1
+  elif flag_gems_installed; then
     echo "Using preinstalled FlagGems $FLAGGEMS_VERSION"
     return 0
+  else
+    prefer_direct_route "$FLAGGEMS_INDEX_URL" "FlagGems wheel"
+    pip_retry --no-deps --only-binary=:all: --index-url "$FLAGGEMS_INDEX_URL" \
+      "flag-gems===$FLAGGEMS_VERSION" || return 1
   fi
-  pip_retry --no-deps --only-binary=:all: --index-url "$FLAGGEMS_INDEX_URL" \
-    "flag-gems===$FLAGGEMS_VERSION"
   if ! flag_gems_installed; then
     echo "::error::FlagGems $FLAGGEMS_VERSION is not importable after wheel installation"
     return 1
@@ -309,8 +354,12 @@ strip_vendor_paths() {
   IFS=: read -ra entries <<< "$value"
   for entry in "${entries[@]}"; do
     [[ -z "$entry" ]] && continue
+    if [[ -n "${VENDOR_TORCH_ROOT:-}" &&
+          ( "$entry" == "$VENDOR_TORCH_ROOT" || "$entry" == "$VENDOR_TORCH_ROOT"/* ) ]]; then
+      continue
+    fi
     case "$entry" in
-      "$VENDOR_TORCH_ROOT"|"$VENDOR_TORCH_ROOT"/*) ;;
+      /flagos/lib/python*/site-packages/torch|/flagos/lib/python*/site-packages/torch/*) ;;
       *) kept+=("$entry") ;;
     esac
   done
@@ -335,51 +384,68 @@ venv_is_usable() {
 # are the steps that were byte-for-byte the same modulo the pins, so they live
 # here too; the platform scripts call them instead of repeating the command.
 
-# Throughput $1 delivers for a large wheel, in bytes per second, as pip's own
-# HTTP stack would see it: the probe inherits the probe process's proxy
-# environment and reads the wheel the interpreter in this venv would actually
-# install, so the number is comparable with the download it is choosing between.
-# Bounded to ${2:-12}s and ${3:-4000000} bytes, and prints 0 when the index does
-# not answer at all.
-index_download_bps() {
-  "${PIP_RETRY_PYTHON:-${VENV_PYTHON:-python}}" - "$1" "${2:-12}" "${3:-4000000}" <<'PY'
+# Resolve the pinned wheel rather than measuring an older index entry. Its
+# download host can differ from the index (download-r2.pytorch.org on torch.org).
+cpu_torch_wheel_url() {
+  "${PIP_RETRY_PYTHON:-${VENV_PYTHON:-python}}" - "$1" "${2:-12}" "${CPU_TORCH_VERSION:-}" <<'PY'
 import re
 import sys
 import sysconfig
-import time
 import urllib.parse
 import urllib.request
 
-index, budget, target = sys.argv[1], float(sys.argv[2]), int(sys.argv[3])
+index, budget, version = sys.argv[1], float(sys.argv[2]), sys.argv[3]
 listing_url = index.rstrip("/") + "/torch/"
-
-
-def open_url(url, headers=None):
-    request = urllib.request.Request(url, headers=headers or {})
-    return urllib.request.urlopen(request, timeout=budget)
-
-
 try:
-    with open_url(listing_url) as response:
+    with urllib.request.urlopen(listing_url, timeout=budget) as response:
         listing = response.read().decode("utf-8", "replace")
-    # A torch.org-style index appends a "#sha256=..." fragment and the mirror
-    # uses root-relative hrefs, so match the wheel path and resolve it against
-    # the listing URL rather than string-concatenating.
-    hrefs = re.findall(r'href="([^"]*torch-[^"]*\.whl)(?:#[^"]*)?"', listing)
+    hrefs = re.findall(r'href="([^"]*torch-[^"]*\.whl(?:#[^"]*)?)"', listing)
     wheels = [urllib.parse.urljoin(listing_url, href) for href in hrefs]
+    wheels = [
+        url for url in wheels
+        if urllib.parse.urlsplit(url).scheme in {"http", "https"}
+    ]
+    if version:
+
+        def matches(url):
+            name = urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1])
+            candidate = name.split("-", 2)[1]
+            if "+" in version:
+                return candidate == version
+            return candidate.split("+", 1)[0] == version
+
+        wheels = [url for url in wheels if matches(url)]
     if not wheels:
-        print(f"{index} lists no torch wheel", file=sys.stderr)
-        print(0)
-        sys.exit(0)
+        raise ValueError(f"no torch wheel for {version or 'this index'}")
     # Prefer the wheel for this interpreter and architecture; fall back to any
     # wheel, because the probe only needs a large file to read bytes from.
     cp_tag = "cp" + sysconfig.get_python_version().replace(".", "")
     machine = sysconfig.get_platform().split("-")[-1]
     preferred = [w for w in wheels if f"-{cp_tag}-" in w and machine in w]
-    url = preferred[0] if preferred else wheels[0]
+    print(preferred[0] if preferred else wheels[0])
+except Exception as exc:
+    print(f"{index} wheel lookup failed: {exc!r}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+# Throughput of a pinned wheel through the same environment pip will inherit.
+# Uses ${2:-12}s socket timeouts and a ${3:-4000000}-byte target; failures are 0.
+index_download_bps() {
+  local url=""
+  url="$(cpu_torch_wheel_url "$1" "${2:-12}")" || { echo 0; return 0; }
+  [[ -n "$url" ]] || { echo 0; return 0; }
+  "${PIP_RETRY_PYTHON:-${VENV_PYTHON:-python}}" - "$url" "${2:-12}" "${3:-4000000}" <<'PY'
+import sys
+import time
+import urllib.request
+
+url, budget, target = sys.argv[1], float(sys.argv[2]), int(sys.argv[3])
+try:
     started = time.monotonic()
     read = 0
-    with open_url(url, {"Range": f"bytes=0-{target - 1}"}) as response:
+    request = urllib.request.Request(url, headers={"Range": f"bytes=0-{target - 1}"})
+    with urllib.request.urlopen(request, timeout=budget) as response:
         while read < target and time.monotonic() - started < budget:
             chunk = response.read(262144)
             if not chunk:
@@ -388,9 +454,20 @@ try:
     elapsed = time.monotonic() - started
     print(int(read / elapsed) if elapsed > 0 and read else 0)
 except Exception as exc:  # any transport failure means "do not prefer this"
-    print(f"{index} probe failed: {exc!r}", file=sys.stderr)
+    print(f"{url} probe failed: {exc!r}", file=sys.stderr)
     print(0)
 PY
+}
+
+# Keep both index and artifact routes in the installing shell. The filename
+# stays index-resolved and pip still performs its normal wheel hash checks.
+prepare_cpu_torch_index_route() {
+  local index="$1" wheel=""
+  prefer_direct_route "$index" "CPU torch index" >&2
+  wheel="$(cpu_torch_wheel_url "$index")" || return 0
+  if [[ -n "$wheel" && "$(host_of_url "$wheel")" != "$(host_of_url "$index")" ]]; then
+    prefer_direct_route "$wheel" "CPU torch wheel" >&2
+  fi
 }
 
 # Print whichever of the two CPU-torch indexes measured faster. Both serve the
@@ -420,25 +497,160 @@ faster_cpu_torch_index() {
 # minutes on the GCU and Kunlunxin build jobs. A domestic mirror of the same
 # index was 10-100x faster. Either way the install is retried and either way an
 # unreachable index now fails in seconds rather than in five retry rounds.
+#
+# "Authoritative" is why a mirror failure falls back here rather than failing
+# the job. pip_retry deliberately re-sends one argv, so the index it is handed
+# is the only one it will ever ask: every attempt lands on the same host, and a
+# mirror that answers an HTTP error is not a name-resolution failure, so the
+# fast-fail classifier does not stop the rounds either. The mirror is a cache of
+# the pin, so when it does not serve the wheel the pin still can -- and the
+# alternative is a red lane for a file the pinned index has.
+#
+# The mirror itself has moved twice for this reason. mirror.sjtu.edu.cn does not
+# hold the blobs it indexes: it redirects to s3.jcloud.sjtu.edu.cn, which answers
+# 504 often enough that the ascend lane saw three inside one install, and it was
+# the older redirect target (mirrors.tuna.tsinghua.edu.cn) that answered 403 for
+# filelock and failed 6 of 14 consecutive thead runs. The default is now
+# mirror.nju.edu.cn, which serves the wheel directly; see version-pins.env for
+# the side-by-side measurement.
+# Verify original release bytes before any offline install, including when a
+# same-version package is already present in a prebuilt environment.
+verify_ci_wheelhouse() {
+  local wheel_var="" checksum_var="" verifier=""
+  wheel_var="CPU_TORCH_WHEEL_${FLAGOS_ACCELERATOR:?accelerator is required}"
+  checksum_var="CPU_TORCH_WHEEL_SHA256_${FLAGOS_ACCELERATOR:?accelerator is required}"
+  verifier="$(dirname "${BASH_SOURCE[0]}")/../prepare_cpu_torch.py"
+  "${PIP_RETRY_PYTHON:-${VENV_PYTHON:-python}}" "$verifier" verify \
+    --directory "$TORCH_FL_CPU_TORCH_WHEELHOUSE" \
+    --version "$CPU_TORCH_VERSION" --index-url "$CPU_TORCH_INDEX_URL" \
+    --sha256 "${!checksum_var:?CPU Torch artifact checksum is required}" \
+    --pinned-wheel "${!wheel_var:?CPU Torch artifact filename is required}" "${!checksum_var}" \
+    "$@"
+}
+
+install_ci_release() {
+  local wheel_var="" checksum_var=""
+  wheel_var="${1}_WHEEL_${FLAGOS_ACCELERATOR:?}"
+  checksum_var="${1}_WHEEL_SHA256_${FLAGOS_ACCELERATOR}"
+  verify_ci_wheelhouse --pinned-wheel "${!wheel_var:?}" "${!checksum_var:?}" || return 1
+  pip_retry --no-index --find-links "$TORCH_FL_CPU_TORCH_WHEELHOUSE" \
+    --force-reinstall --no-deps --only-binary=:all: \
+    "$TORCH_FL_CPU_TORCH_WHEELHOUSE/${!wheel_var}"
+}
+
 install_cpu_torch() {
-  local mirror="${TORCH_FL_CPU_TORCH_MIRROR_INDEX_URL:-${CPU_TORCH_MIRROR_INDEX_URL_DEFAULT:-}}"
+  local wheel_var=""
+  if [[ -n "${TORCH_FL_CPU_TORCH_WHEELHOUSE:-}" ]]; then
+    wheel_var="CPU_TORCH_WHEEL_${FLAGOS_ACCELERATOR:?accelerator is required}"
+    verify_ci_wheelhouse || return 1
+    pip_retry --no-index --find-links "$TORCH_FL_CPU_TORCH_WHEELHOUSE" --force-reinstall \
+      "$@" "$TORCH_FL_CPU_TORCH_WHEELHOUSE/${!wheel_var}"
+    return $?
+  fi
+  local mirror="${TORCH_FL_CPU_TORCH_MIRROR_INDEX_URL-${CPU_TORCH_MIRROR_INDEX_URL_DEFAULT:-}}"
   local index="$CPU_TORCH_INDEX_URL"
+  # The Ascend proxy moved only 9.9/146.5 MB before the two-hour timeout.
+  # Probe direct routes before measuring either index, as for FlagTree, and
+  # keep their NO_PROXY changes in this shell for pip and the pinned fallback.
+  prepare_cpu_torch_index_route "$CPU_TORCH_INDEX_URL"
   if [[ -n "$mirror" && "$mirror" != "$CPU_TORCH_INDEX_URL" ]]; then
+    prepare_cpu_torch_index_route "$mirror"
     index="$(faster_cpu_torch_index "$CPU_TORCH_INDEX_URL" "$mirror")"
   fi
-  pip_retry --index-url "$index" "$@" "torch==${CPU_TORCH_VERSION}"
+  if [[ "$index" != "$CPU_TORCH_INDEX_URL" ]]; then
+    # A mirror gets one attempt, not pip_retry's five. The five exist because a
+    # dropped connection on a 190 MB wheel is worth re-sending; a mirror that
+    # answers an HTTP 5xx is not, and every round costs ~70 s before the retry
+    # below can even start. Measured on the ascend lane (run 42728043989): the
+    # mirror answered 504 three times, 00:27:14 / 00:28:25 / 00:29:35, and the
+    # install only moved once pip fell through to the pin. The pin is
+    # authoritative, so one mirror attempt plus the fallback is the faster path.
+    PIP_RETRY_MAX_ATTEMPTS=1 pip_retry --index-url "$index" "$@" \
+      "torch==${CPU_TORCH_VERSION}" && return 0
+  elif pip_retry --index-url "$index" "$@" "torch==${CPU_TORCH_VERSION}"; then
+    return 0
+  fi
+  # Nothing to fall back to when the pin is what just failed: the probe picked
+  # it, or there is no mirror configured. Report the original failure.
+  if [[ "$index" == "$CPU_TORCH_INDEX_URL" ]]; then
+    return 1
+  fi
+  echo "::warning::CPU torch install failed from the mirror '${index}'; retrying from the pinned index '${CPU_TORCH_INDEX_URL}'. The mirror is a cache of the pin, so this is a slower install rather than a different wheel."
+  pip_retry --index-url "$CPU_TORCH_INDEX_URL" "$@" "torch==${CPU_TORCH_VERSION}"
+}
+
+# Install ordinary PyPI packages, retrying on the runner's configured index and
+# then on the pinned one.
+#
+# The runner pods inherit a pip index from the image (the MUSA image sets
+# pypi.tuna.tsinghua.edu.cn) and those images are VCS mirrors: TUNA serves its
+# simple index but answers 403 for individual files -- the same 403 that
+# install_cpu_torch's comment records for filelock-4.2.4 on the thead lane.
+# Measured on PR #714, run 41579196601: `pip install pytest-json-report==1.5.0`
+# from TUNA died on a 403 for the wheel's own file after the index had listed
+# it. A caller that passes no --index-url still lands on that index, so the
+# fallback has to name the pinned one explicitly.
+#
+# This is the shape install_cpu_torch uses; the difference is that the packages
+# are arbitrary and the caller may already be pinning its own index.
+install_with_pypi_fallback() {
+  local pinned="${PIP_INDEX_URL_DEFAULT:-https://pypi.org/simple}"
+  pip_retry "$@" && return 0
+  # A caller that pinned its own index gets that failure reported as-is: the
+  # pinned PyPI is not the same catalogue, and silently swapping it would
+  # install something the caller did not ask for.
+  local arg prev=""
+  for arg in "$@"; do
+    if [[ "$prev" == "--index-url" || "$prev" == "-i" ]] ||
+      [[ "$arg" == --index-url=* || "$arg" == -i=* ]]; then
+      return 1
+    fi
+    prev="$arg"
+  done
+  echo "::warning::Install failed on the runner's configured index; retrying from the pinned index '${pinned}'. The image's mirror answers 403 for some files it indexes (see PR #714)."
+  pip_retry --index-url "$pinned" "$@"
 }
 
 # Install the published FlagTree wheel for this platform (its Triton build).
 install_flagtree() {
-  pip_retry --no-deps --only-binary=:all: --index-url "$FLAGTREE_INDEX_URL" \
-    "flagtree===${FLAGTREE_VERSION}"
+  if [[ -n "${TORCH_FL_CPU_TORCH_WHEELHOUSE:-}" ]]; then
+    install_ci_release FLAGTREE
+    return $?
+  fi
+  # resource.flagos.net is not on every vendor pod's proxy allowlist, and the
+  # proxy answers a refused CONNECT with a tunnel 503 that pip retries for
+  # 35 minutes before reporting it as a missing wheel. Probing the unproxied
+  # route first is what keeps that from failing the lane; see proxy_route.sh.
+  # The probe lives here rather than at each call site because every platform
+  # installs FlagTree from this index.
+  prefer_direct_route "$FLAGTREE_INDEX_URL" "FlagTree wheel"
+  # FlagTree wheels are 190-3283 MB and the cache restores at about a tenth of
+  # the index's speed, so every one of them arrives faster uncached. Measured
+  # across the platforms that install one: the cache restored at 5.8-7.7 MB/s
+  # (6.5 MB/s mean, from 341 MB in 55 s up to 3348 MB in 435 s -- run
+  # 41976848532), while a fresh fetch from resource.flagos.net ran at 54.7 MB/s
+  # (the XPU wheel, 3283 MB in 60 s, run 42084793856) and 38.8 MB/s on the CUDA
+  # lane's 388 MB.
+  #
+  # Per platform that saves 48-375 s: kunlunxin 375 s, enflame 174 s, ascend
+  # 104 s, thead 99 s, mthreads 65 s, iluvatar 48 s. Holding them in the cache
+  # also spent ~2.4 GB of the repository's 10 GB budget on wheels the
+  # per-platform entries could use.
+  #
+  # FlagGems, torch and the rest of what a hook installs stay cached: at 9-189
+  # MB they are small enough for the cache to win.
+  PIP_RETRY_NO_CACHE=1 pip_retry --no-deps --only-binary=:all: \
+    --index-url "$FLAGTREE_INDEX_URL" "flagtree===${FLAGTREE_VERSION}"
 }
 
 # Install the published FlagCX wheel and point torch at the flagos backend.
 install_flagcx() {
-  pip_retry --no-deps --only-binary=:all: --index-url "$FLAGGEMS_INDEX_URL" \
-    "flagcx===${FLAGCX_VERSION}"
+  if [[ -n "${TORCH_FL_CPU_TORCH_WHEELHOUSE:-}" ]]; then
+    install_ci_release FLAGCX || return 1
+  else
+    pip_retry --no-deps --only-binary=:all: --index-url "$FLAGGEMS_INDEX_URL" \
+      "flagcx===${FLAGCX_VERSION}" || return 1
+  fi
   export FLAGCX_TORCH_BACKEND=flagos
 }
 

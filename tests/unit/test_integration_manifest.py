@@ -37,6 +37,7 @@ import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 from manifest_composer import (
     composed_steps,
@@ -51,17 +52,19 @@ from manifest_composer import (
 # The platforms this layer has to keep in step. Written out rather than taken
 # from the directory: a config that quietly disappeared would otherwise take its
 # platform out of every check below and leave the suite green.
+# The lane names: each platform's vendor, which is also the `<lane>` of the
+# flagos-pypi-<lane> it publishes to, and the basename of its config file.
 _PLATFORMS = (
+    "apple",
     "ascend",
-    "cuda",
-    "dcu",
-    "gcu",
+    "enflame",
+    "hygon",
     "iluvatar",
     "kunlunxin",
     "metax",
-    "mps",
-    "musa",
-    "ppu",
+    "mthreads",
+    "nvidia",
+    "thead",
 )
 
 _BOUND_KEYS = {"at_least", "more_than", "exactly"}
@@ -77,137 +80,157 @@ _CONFIG_DIR = _REPO / ".github/configs"
 # composition exactly, so wiring a platform in or out is a visible edit here,
 # and the check cannot quietly become a description of a pipeline nobody runs.
 _KNOWN_GAPS = {
+    "native_source_hosts": tuple(p for p in _PLATFORMS if p != "ascend"),
+    "native_source_hosts_metax": tuple(p for p in _PLATFORMS if p != "metax"),
+    "native_source_hosts_hygon": tuple(p for p in _PLATFORMS if p != "hygon"),
+    "nvidia_host_programs": tuple(p for p in _PLATFORMS if p != "nvidia"),
+    "nvidia_strict_tensor_composition": tuple(p for p in _PLATFORMS if p != "nvidia"),
+    "nvidia_native_training": tuple(p for p in _PLATFORMS if p != "nvidia"),
+    "cuda_flaggems_mul": tuple(p for p in _PLATFORMS if p != "nvidia"),
     "iluvatar_runtime": (
+        "apple",
         "ascend",
-        "cuda",
-        "dcu",
-        "gcu",
+        "enflame",
+        "hygon",
         "kunlunxin",
         "metax",
-        "mps",
-        "musa",
-        "ppu",
-    ),
-    "rng": ("mps", "ppu"),
-    "soft_lowp_matrix": (
-        "ascend",
-        "cuda",
-        "gcu",
-        "iluvatar",
-        "kunlunxin",
-        "mps",
-        "musa",
-        "ppu",
-    ),
-    "amp_contract": ("kunlunxin", "mps", "ppu"),
-    "profiler_contract": ("gcu", "kunlunxin", "mps"),
-    "profiler_parity": (
-        "ascend",
-        "gcu",
-        "kunlunxin",
-        "metax",
-        "mps",
-        "musa",
-        "ppu",
-    ),
-    "torch_compile": ("ascend", "dcu", "mps", "musa", "ppu"),
-    "inference": (
-        "ascend",
-        "dcu",
-        "gcu",
-        "iluvatar",
-        "kunlunxin",
-        "metax",
-        "mps",
-        "musa",
-    ),
-    "training": (
-        "ascend",
-        "dcu",
-        "gcu",
-        "iluvatar",
-        "kunlunxin",
-        "metax",
-        "mps",
-        "musa",
-    ),
-    "native_comm_bridge": (
-        "ascend",
-        "cuda",
-        "gcu",
-        "iluvatar",
-        "kunlunxin",
-        "metax",
-        "mps",
-        "musa",
-        "ppu",
-    ),
-    "musa_dispatch": (
-        "ascend",
-        "cuda",
-        "dcu",
-        "gcu",
-        "iluvatar",
-        "kunlunxin",
-        "metax",
-        "mps",
-        "ppu",
+        "mthreads",
+        "nvidia",
+        "thead",
     ),
     "musa_runtime": (
+        "apple",
         "ascend",
-        "cuda",
-        "dcu",
-        "gcu",
+        "enflame",
+        "hygon",
         "iluvatar",
         "kunlunxin",
         "metax",
-        "mps",
-        "ppu",
+        "nvidia",
+        "thead",
+    ),
+    "vendor_ops": ("apple",),
+    "reference_ops": tuple(
+        p for p in _PLATFORMS if p not in {"hygon", "metax", "nvidia", "thead"}
+    ),
+    "multi_device_contracts": (
+        "apple",
+        "ascend",
+        "enflame",
+        "iluvatar",
+        "kunlunxin",
+        "mthreads",
     ),
     "musa_flaggems_hybrid": (
+        "apple",
         "ascend",
-        "cuda",
-        "dcu",
-        "gcu",
+        "enflame",
+        "hygon",
         "iluvatar",
         "kunlunxin",
         "metax",
-        "mps",
-        "ppu",
+        "nvidia",
+        "thead",
     ),
-    "vendor_ops": ("mps",),
-    "unit_tests_per_file": (
+    "rng": ("apple", "thead"),
+    "soft_lowp_matrix": (
+        "apple",
         "ascend",
-        "cuda",
-        "gcu",
+        "enflame",
+        "iluvatar",
+        "kunlunxin",
+        "mthreads",
+        "nvidia",
+        "thead",
+    ),
+    "amp_contract": ("apple", "kunlunxin", "thead"),
+    "profiler_contract": ("apple", "enflame", "kunlunxin"),
+    "profiler_parity": (
+        "apple",
+        "ascend",
+        "enflame",
+        "kunlunxin",
+        "metax",
+        "mthreads",
+        "thead",
+    ),
+    "torch_compile": ("apple", "ascend", "hygon", "mthreads", "thead"),
+    "inference": (
+        "apple",
+        "ascend",
+        "enflame",
+        "hygon",
         "iluvatar",
         "kunlunxin",
         "metax",
-        "mps",
-        "musa",
-        "ppu",
+        "mthreads",
+        "thead",
+    ),
+    "training": (
+        "apple",
+        "ascend",
+        "enflame",
+        "hygon",
+        "iluvatar",
+        "kunlunxin",
+        "metax",
+        "mthreads",
+        "thead",
+    ),
+    "native_comm_bridge": (
+        "apple",
+        "ascend",
+        "enflame",
+        "iluvatar",
+        "kunlunxin",
+        "metax",
+        "mthreads",
+        "nvidia",
+        "thead",
+    ),
+    "musa_dispatch": (
+        "apple",
+        "ascend",
+        "enflame",
+        "hygon",
+        "iluvatar",
+        "kunlunxin",
+        "metax",
+        "nvidia",
+        "thead",
+    ),
+    "unit_tests_per_file": (
+        "apple",
+        "ascend",
+        "enflame",
+        "iluvatar",
+        "kunlunxin",
+        "metax",
+        "mthreads",
+        "nvidia",
+        "thead",
     ),
     "backend_ops": (
         "ascend",
-        "cuda",
-        "dcu",
-        "gcu",
+        "enflame",
+        "hygon",
         "iluvatar",
         "kunlunxin",
         "metax",
-        "musa",
-        "ppu",
+        "mthreads",
+        "nvidia",
+        "thead",
     ),
     "mps_runtime": (
         "ascend",
-        "cuda",
-        "dcu",
-        "gcu",
+        "enflame",
+        "hygon",
         "iluvatar",
         "kunlunxin",
         "metax",
-        "musa",
-        "ppu",
+        "mthreads",
+        "nvidia",
+        "thead",
     ),
 }
 
@@ -218,13 +241,7 @@ def _entries() -> list[dict]:
 
 
 def _assigned() -> dict[str, set[str]]:
-    """Each step id mapped to the platforms that run it, as composed."""
     return composer.validate_manifest(manifest(), platform_names())[2]
-
-
-def _expected_entry(platform: str, entry: dict) -> bool:
-    """Whether one manifest entry applies to a platform."""
-    return platform in (entry.get("platforms") or _PLATFORMS)
 
 
 def _environment_entry() -> dict:
@@ -280,7 +297,7 @@ def test_the_manifest_composes_at_all():
     )
     assert steps and seen_order and assigned
     assert set(seen_order) == set(assigned)
-    assert all(assigned.values()), "a step id was composed for no platform"
+    assert all(assigned.values())
 
 
 def test_the_manifest_still_records_which_steps_are_not_universal():
@@ -303,9 +320,12 @@ def test_the_manifest_still_records_which_steps_are_not_universal():
 
 @pytest.mark.parametrize("platform", _PLATFORMS)
 def test_each_platform_runs_the_manifest_in_manifest_order(platform):
-    """Order is the manifest's for every platform, and nothing is added or lost."""
     composed = composed_steps(platform)
-    expected = [entry for entry in _entries() if _expected_entry(platform, entry)]
+    expected = [
+        entry
+        for entry in _entries()
+        if platform in (entry.get("platforms") or _PLATFORMS)
+    ]
     assert [group["command"] for group in composed] == [
         entry["command"] for entry in expected
     ]
@@ -313,6 +333,112 @@ def test_each_platform_runs_the_manifest_in_manifest_order(platform):
     assert [group["name"] for group in composed] == [
         entry["name"].replace("{{display_name}}", display_name) for entry in expected
     ]
+
+
+@pytest.mark.parametrize("platform", ("hygon", "metax", "nvidia", "thead"))
+def test_portable_operator_contracts_run_on_the_ordinary_wheel(platform):
+    groups = [g for g in composed_steps(platform) if g["manifest_id"] == "vendor_ops"]
+    assert len(groups) == 1
+    assert "main_ops" in groups[0]["command"]
+    assert "not cuda" not in groups[0]["command"]
+
+
+@pytest.mark.parametrize("platform", _PLATFORMS)
+def test_native_host_wheel_is_ready_before_the_common_regression(platform):
+    groups = composed_steps(platform)
+    ids = [group["manifest_id"] for group in groups]
+    assert ids.count("native_host_build") == 1
+    index = ids.index("native_host_build")
+    assert index < ids.index("common_regression")
+    assert ids.count("eager_ops_regression") == 1
+    eager_index = ids.index("eager_ops_regression")
+    assert index < eager_index
+    shared_step = next(
+        step for step in manifest()["steps"] if step["id"] == "eager_ops_regression"
+    )
+    assert groups[eager_index]["command"] == shared_step["command"]
+    assert "tests/integration/test_eager_ops.py" in shared_step["command"]
+    command = groups[index]["command"]
+    mode = "--check-installed" if platform == "apple" else "--test-install"
+    assert command.endswith(f"build_native_hosts_ci.sh {mode}")
+
+
+def test_native_host_evidence_upload_follows_the_plan():
+    workflow = yaml.safe_load(
+        (_REPO / ".github/workflows/integration-tests.yml").read_text()
+    )
+    steps = workflow["jobs"]["integration-tests"]["steps"]
+    upload = next(
+        step
+        for step in steps
+        if step.get("with", {}).get("name", "").startswith("native-host-")
+    )
+    assert (
+        "contains(fromJSON(needs.configuration.outputs.integration_tests).*.group_id, 'native_host_build')"
+        in upload["if"]
+    )
+
+
+@pytest.mark.parametrize("profile", ["pr", "nightly"])
+def test_native_host_programs_run_in_the_default_nvidia_lane(profile):
+    config = platform_config("nvidia")
+    groups = composer.compose(
+        manifest(), config, "nvidia", platform_names(), profile=profile
+    )
+    selected = [g for g in groups if g["manifest_id"] == "nvidia_host_programs"]
+    assert len(selected) == 1
+    assert selected[0]["min_passed"] == 53
+    assert "test_nvidia_host_program.py" in selected[0]["command"]
+    assert "test_nvidia_metadata_views.py" in selected[0]["command"]
+
+
+@pytest.mark.parametrize("profile", ["pr", "nightly"])
+@pytest.mark.parametrize(
+    "vendor,group_id,minimum",
+    [
+        ("ascend", "native_source_hosts", 94),
+        ("metax", "native_source_hosts_metax", 72),
+        ("hygon", "native_source_hosts_hygon", 217),
+    ],
+)
+def test_native_source_hosts_require_the_installed_nonboxing_cohort(
+    profile, vendor, group_id, minimum
+):
+    config = platform_config(vendor)
+    groups = composer.compose(
+        manifest(), config, vendor, platform_names(), profile=profile
+    )
+    selected = [g for g in groups if g["manifest_id"] == group_id]
+    assert len(selected) == 1
+    assert selected[0]["min_passed"] == minimum
+    filename = (
+        "test_hygon_native_hosts.py"
+        if vendor == "hygon"
+        else f"test_native_{vendor}_hosts.py"
+    )
+    assert filename in selected[0]["command"]
+    if vendor == "metax":
+        assert "test_native_metax_qwen_routes.py" in selected[0]["command"]
+    if vendor == "ascend":
+        vendor_ops = next(g for g in groups if g["manifest_id"] == "vendor_ops")
+        assert '"ascend and not native_source_host"' in vendor_ops["command"]
+
+
+def test_ascend_keeps_flaggems_coverage_on_the_installed_wheel():
+    groups = {step["manifest_id"]: step for step in composed_steps("ascend")}
+    config = "${GITHUB_WORKSPACE}/torch_fl/configs/backends_ascend.conf"
+    for group_id, minimum in (("flaggems_ops", 18), ("flaggems_python_override", 22)):
+        assert groups[group_id]["min_passed"] == minimum
+        assert groups[group_id]["environment"] == {"FLAGOS_BACKEND_CONFIG": config}
+    conformance = groups["flaggems_conformance"]
+    assert conformance["min_passed"] == 33
+    default, flaggems = conformance["command"].split(" && ", 1)
+    assert "FLAGOS_BACKEND_CONFIG" not in default
+    assert 'FLAGOS_BACKEND_CONFIG="$GITHUB_WORKSPACE/torch_fl/' in flaggems
+    for name in ("test_flaggems_exclusions.py", "test_flaggems_route_table.py"):
+        path = f"tests/integration/flaggems/{name}"
+        assert path in default
+        assert f"--ignore={path}" in flaggems
 
 
 def test_the_only_substitution_is_the_display_name():
@@ -381,6 +507,39 @@ def test_every_expectation_key_is_one_the_check_script_reads(platform):
             assert isinstance(block[key], list) and block[key], (platform, key)
 
 
+_COMMAND_VARIABLE = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?")
+# Set by GitHub Actions for every runner and by the image for the python
+# toolchain; no config states them and none needs to.
+_RUNNER_VARIABLES = {"GITHUB_WORKSPACE", "HOME", "PATH", "PYTHONPATH", "RUNNER_TEMP"}
+
+
+@pytest.mark.parametrize("platform", _PLATFORMS)
+def test_every_command_variable_has_an_environment_supplier(platform):
+    """A group's `$NAME` must come from the config, or it cannot have run.
+
+    Groups execute under `set -u`, so a variable the platform's
+    `integration_environment` does not define ends the group with bash's
+    "unbound variable" -- a line that names neither the variable's owner nor
+    the configuration. That is how thead's two Qwen3 groups have been red
+    since its checkpoint mount went away: the manifest still lists them and
+    the config, correctly, has no MODEL_PATH to give them. Every `$NAME` a
+    command reads therefore has to be a key the runner puts in that group's
+    environment: the platform's `integration_environment` (which also carries
+    the caller's own environment through) plus the group's inline
+    `environment` mapping.
+    """
+    supplied = set(platform_config(platform).get("integration_environment") or {})
+    for group in composed_steps(platform):
+        supplied |= set(group.get("environment") or {})
+    for group in composed_steps(platform):
+        wanted = set(_COMMAND_VARIABLE.findall(group["command"]))
+        missing = sorted(wanted - supplied - _RUNNER_VARIABLES)
+        assert not missing, (
+            f"{platform} runs '{group['name']}', whose command expands "
+            f"{missing}, but its integration_environment defines none of them"
+        )
+
+
 @pytest.mark.parametrize("platform", _PLATFORMS)
 def test_no_platform_config_carries_a_step_list_of_its_own(platform):
     """The migration is complete, or the loader would refuse the config.
@@ -430,17 +589,26 @@ _REFUSED = [
         id="empty-platforms",
     ),
     pytest.param(
-        {"steps": [{"id": "a", "name": "N", "command": "c", "platforms": "cuda"}]},
+        {"steps": [{"id": "a", "name": "N", "command": "c", "platforms": "nvidia"}]},
         id="platforms-not-a-list",
     ),
     pytest.param(
-        {"steps": [{"id": "a", "name": "N", "command": "c", "platforms": ["nvidia"]}]},
+        {
+            "steps": [
+                {"id": "a", "name": "N", "command": "c", "platforms": ["nvidia_h100"]}
+            ]
+        },
         id="unknown-platform",
     ),
     pytest.param(
         {
             "steps": [
-                {"id": "a", "name": "N", "command": "c", "platforms": ["cuda", "cuda"]}
+                {
+                    "id": "a",
+                    "name": "N",
+                    "command": "c",
+                    "platforms": ["nvidia", "nvidia"],
+                }
             ]
         },
         id="repeated-platform",
@@ -505,9 +673,9 @@ def test_a_step_whose_variants_are_not_adjacent_is_refused():
     """Variants of one step sit together, so merging them is a local edit."""
     document = {
         "steps": [
-            {"id": "a", "name": "A", "command": "x", "platforms": ["cuda"]},
+            {"id": "a", "name": "A", "command": "x", "platforms": ["nvidia"]},
             {"id": "b", "name": "B", "command": "y"},
-            {"id": "a", "name": "A", "command": "x", "platforms": ["dcu"]},
+            {"id": "a", "name": "A", "command": "x", "platforms": ["hygon"]},
         ]
     }
     with pytest.raises(composer.ManifestError, match="not contiguous"):
@@ -518,8 +686,8 @@ def test_a_step_that_claims_a_platform_twice_is_refused():
     """Two variants covering one platform would run the step twice, silently."""
     document = {
         "steps": [
-            {"id": "a", "name": "A", "command": "x", "platforms": ["cuda"]},
-            {"id": "a", "name": "A", "command": "x", "platforms": ["cuda", "dcu"]},
+            {"id": "a", "name": "A", "command": "x", "platforms": ["nvidia"]},
+            {"id": "a", "name": "A", "command": "x", "platforms": ["nvidia", "hygon"]},
         ]
     }
     with pytest.raises(composer.ManifestError, match="would run it twice"):
@@ -529,21 +697,24 @@ def test_a_step_that_claims_a_platform_twice_is_refused():
 def test_an_unknown_platform_is_refused():
     with pytest.raises(composer.ManifestError, match="unknown platform"):
         composer.compose(
-            manifest(), platform_config("cuda"), "nvidia", platform_names()
+            manifest(),
+            platform_config("nvidia"),
+            "nvidia_h100",
+            platform_names(),
         )
 
 
 def test_a_platform_config_that_is_not_a_mapping_is_refused():
     with pytest.raises(composer.ManifestError, match="must be a mapping"):
-        composer.compose(manifest(), None, "cuda", platform_names())
+        composer.compose(manifest(), None, "nvidia", platform_names())
 
 
 def test_a_config_without_a_display_name_is_refused():
     """The display name reaches job and step names, so it cannot be blank."""
-    config = platform_config("cuda")
+    config = platform_config("nvidia")
     del config["display_name"]
     with pytest.raises(composer.ManifestError, match="display_name"):
-        composer.compose(manifest(), config, "cuda", platform_names())
+        composer.compose(manifest(), config, "nvidia", platform_names())
 
 
 def test_a_config_that_omits_the_block_a_step_reads_is_refused():
@@ -571,39 +742,75 @@ def test_a_config_whose_expectations_no_running_step_reads_is_refused():
     document = manifest()
     for entry in document["steps"]:
         if entry.get("environment_from_config"):
-            entry["platforms"] = ["cuda"]
+            entry["platforms"] = ["nvidia"]
     with pytest.raises(
         composer.ManifestError, match="no step that runs on this platform"
     ):
-        composer.compose(document, platform_config("metax"), "metax", platform_names())
+        composer.compose(
+            document,
+            platform_config("metax"),
+            "metax",
+            platform_names(),
+        )
 
 
 def test_a_manifest_that_leaves_a_platform_with_no_steps_is_refused():
     """An empty pipeline is a broken manifest, not a fast platform."""
     document = {
-        "steps": [{"id": "a", "name": "A", "command": "x", "platforms": ["cuda"]}]
+        "steps": [{"id": "a", "name": "A", "command": "x", "platforms": ["nvidia"]}]
     }
     with pytest.raises(composer.ManifestError, match="no steps apply"):
-        composer.compose(document, platform_config("dcu"), "dcu", platform_names())
+        composer.compose(
+            document,
+            platform_config("hygon"),
+            "hygon",
+            platform_names(),
+        )
 
 
-def test_the_loader_invocation_composes_the_same_groups(tmp_path, capsys):
-    """Exercise the loader's own invocation, not just the functions.
+def test_kunlunxin_group_timeout_preserves_group_selection():
+    config = platform_config("kunlunxin")
+    base = {k: v for k, v in config.items() if k != "integration_group_timeouts"}
+    for profile in composer.SUPPORTED_PROFILES:
+        original = composer.compose(
+            manifest(), base, "kunlunxin", platform_names(), profile
+        )
+        changed = composer.compose(
+            manifest(), config, "kunlunxin", platform_names(), profile
+        )
+        group = next(
+            step
+            for step in original
+            if step["manifest_id"] == "portable_top_level_contracts"
+        )
+        group["environment"] = {"FLAGCICD_CASE_TIMEOUT": "300"}
+        assert changed == original
 
-    `load-platform-config.yml` runs this script with `yq`-produced JSON and
-    takes the stdout as the pipeline's groups; a test that only called
-    `compose()` would not notice a broken CLI.
-    """
+
+@pytest.mark.parametrize(
+    "group_timeouts", [{"unknown": 300}, {"portable_top_level_contracts": 0}]
+)
+def test_group_timeout_rejects_unknown_groups_and_invalid_deadlines(group_timeouts):
+    config = platform_config("kunlunxin")
+    config["integration_group_timeouts"] = group_timeouts
+    with pytest.raises(composer.ManifestError):
+        composer.compose(manifest(), config, "kunlunxin", platform_names())
+
+
+def test_the_composer_json_cli_composes_the_same_groups(tmp_path, capsys):
+    """Keep the standalone JSON inspection CLI consistent with compose()."""
     manifest_json = tmp_path / "manifest.json"
     config_json = tmp_path / "cuda.json"
     manifest_json.write_text(json.dumps(manifest()))
-    config_json.write_text(json.dumps(platform_config("cuda")))
+    config_json.write_text(json.dumps(platform_config("nvidia")))
 
     assert (
         composer.main(
             [
+                "--profile",
+                "nightly",
                 "--platform",
-                "cuda",
+                "nvidia",
                 "--manifest",
                 str(manifest_json),
                 "--platform-config",
@@ -615,26 +822,30 @@ def test_the_loader_invocation_composes_the_same_groups(tmp_path, capsys):
         == 0
     )
     captured = capsys.readouterr()
-    assert json.loads(captured.out) == composed_steps("cuda")
+    assert json.loads(captured.out) == composed_steps("nvidia")
     # The loader prints how far the platforms still differ, once per platform.
-    assert "cuda:" in captured.err
+    assert "nvidia:" in captured.err
     assert "do not run on every platform yet" in captured.err
 
 
 def test_the_loader_refuses_a_platform_with_no_config(tmp_path, capsys):
     manifest_json = tmp_path / "manifest.json"
     manifest_json.write_text(json.dumps(manifest()))
-    (tmp_path / "nvidia.json").write_text(json.dumps(platform_config("cuda")))
+    # The config is handed over by path, but named for a platform the directory
+    # does not define, which is the case the loader must refuse.
+    (tmp_path / "nvidia_h100.json").write_text(json.dumps(platform_config("nvidia")))
 
     assert (
         composer.main(
             [
+                "--profile",
+                "nightly",
                 "--platform",
-                "nvidia",
+                "nvidia_h100",
                 "--manifest",
                 str(manifest_json),
                 "--platform-config",
-                str(tmp_path / "nvidia.json"),
+                str(tmp_path / "nvidia_h100.json"),
                 "--config-dir",
                 str(_CONFIG_DIR),
             ]

@@ -23,7 +23,10 @@ from pathlib import Path
 from urllib.parse import quote
 
 from github_api import GitHub, GitHubError
-from generate_matrix import _load_platforms, _platforms_from_dispatch
+from generate_matrix import (
+    _load_platforms,
+    _platforms_from_dispatch,
+)
 
 
 def parse_command(body, platforms):
@@ -157,7 +160,14 @@ def main():
     event = json.loads(Path(args.event_file).read_text())
     github = GitHub(event["repository"]["full_name"])
     try:
-        print(handle(event, _load_platforms(Path(args.configs_dir)), github))
+        platforms = _load_platforms(Path(args.configs_dir))
+        print(
+            handle(
+                event,
+                platforms,
+                github,
+            )
+        )
     except (GitHubError, ValueError) as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1

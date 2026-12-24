@@ -67,18 +67,14 @@ def platform_config(platform: str) -> dict:
 
 
 def composed_steps(platform: str) -> list[dict]:
-    """The groups one platform runs, in the order it runs them."""
     return composer.compose(
-        manifest(), platform_config(platform), platform, platform_names()
+        manifest(),
+        platform_config(platform),
+        platform,
+        platform_names(),
+        profile="nightly",
     )
 
 
 def step_ids(platform: str) -> list[str]:
-    """The manifest ids one platform's composed groups came from."""
-    return [
-        step_id
-        for step_id, platforms in composer.validate_manifest(
-            manifest(), platform_names()
-        )[2].items()
-        if platform in platforms
-    ]
+    return [step["manifest_id"] for step in composed_steps(platform)]

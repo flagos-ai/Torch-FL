@@ -25,7 +25,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COMMON_PATH = REPO_ROOT / ".github/scripts/lib/set_env_common.sh"
 COMMON = COMMON_PATH.read_text()
-SCRIPT = (REPO_ROOT / ".github/scripts/hooks/set_env_musa.sh").read_text()
+SCRIPT = (REPO_ROOT / ".github/scripts/hooks/set_env_mthreads.sh").read_text()
 VENDORED_BUILD_VERSION = "1.4.0"
 
 
@@ -148,7 +148,7 @@ def test_pip_cache_is_created_in_a_writable_location(tmp_path, mode):
     )
     if mode == "blocked":
         assert result.returncode != 0
-        assert "MUSA pip cache must be owned and writable" in result.stderr
+        assert "MUSA pip cache must be writable" in result.stderr
         return
     assert result.returncode == 0, result.stderr
     if mode == "disabled":
@@ -165,6 +165,34 @@ def test_pip_cache_is_created_in_a_writable_location(tmp_path, mode):
     assert expected.is_dir()
     assert expected.stat().st_uid == os.geteuid()
     assert os.access(expected, os.W_OK)
+
+
+def test_pip_cache_does_not_require_ownership(tmp_path):
+    """A runner-prepared cache dir may belong to another user (#786).
+
+    Since the pip downloads moved onto the runner instead of a managed cache
+    entry, the directory the workflow hands over at ``/__w/.pip-cache/<platform>``
+    is prepared by the runner and can be owned by a user this job is not. The
+    job only needs to write there, not to own it: requiring ``-O`` failed the
+    MUSA environment step before the build started on every run whose
+    persistent cache was reused.
+    """
+    function = shell_function("musa_prepare_pip_cache")
+    assert '[[ ! -O "$cache_dir"' not in function
+    assert '[[ ! -w "$cache_dir" ]]' in function
+
+    shared = tmp_path / "shared cache"
+    shared.mkdir()
+    result = run_shell(
+        shell_function("musa_prepare_pip_cache")
+        + '\nmusa_prepare_pip_cache\necho "CACHE=${PIP_CACHE_DIR:-}"',
+        RUNNER_TEMP=str(tmp_path / "job"),
+        REPO_ROOT=str(tmp_path / "repo"),
+        PIP_CACHE_DIR=str(shared),
+        PIP_RETRY_NO_CACHE="0",
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"CACHE={shared}" in result.stdout
 
 
 def test_cache_directory_is_persisted_to_later_ci_steps(tmp_path):
@@ -280,6 +308,9 @@ def test_flaggems_reuse_requires_published_version(
         (site / "flag_gems.py").touch()
 
     result = run_shell(
+        # install_flag_gems probes the unproxied route before it installs; the
+        # sandbox has no proxy_route.sh, so record it and carry on.
+        "prefer_direct_route() { printf 'ROUTE_PROBED %s\\n' \"$1\"; }\n"
         "pip_retry() {\n"
         '  printf "INSTALL_REQUESTED %s\\n" "$*"\n'
         '  printf "Name: flag_gems\\nVersion: 5.4.0\\n" > "$STUB_METADATA"\n'
@@ -306,6 +337,9 @@ def test_flaggems_reuse_requires_published_version(
 
 def test_flaggems_rejects_an_unusable_installed_wheel(tmp_path):
     result = run_shell(
+        # install_flag_gems probes the unproxied route first; the sandbox has no
+        # proxy_route.sh, so record it and carry on.
+        "prefer_direct_route() { printf 'ROUTE_PROBED %s\\n' \"$1\"; }\n"
         "pip_retry() { return 0; }\n"
         + shell_function("flag_gems_installed", COMMON)
         + "\n"
@@ -499,6 +533,7 @@ def test_isolated_setup_reconciles_existing_and_fresh_environments(
     assert marker.exists() == (scenario in ("reused", "prebuilt") or prebuilt)
     assert "--upgrade" not in result.stdout
     assert "ninja build" in result.stdout
+    assert "pip>=23.2.1" in result.stdout
     assert "setuptools>=64" in result.stdout
     assert "editable_wheel available" in result.stdout
     assert f"MUSA pip cache: {tmp_path / 'job/pip-cache/musa'}" in result.stdout
@@ -507,5 +542,8 @@ def test_isolated_setup_reconciles_existing_and_fresh_environments(
         scenario in ("fresh", "invalid_local", "stale_prebuilt", "noncpu_prebuilt")
     )
     if "CPU_TORCH_INSTALL" in result.stdout:
+        assert result.stdout.index("pip>=23.2.1") < result.stdout.index(
+            "CPU_TORCH_INSTALL"
+        )
         assert "CPU_TORCH_INSTALL 2.10.0+cpu" in result.stdout
     assert "AUTOLOAD=1" in result.stdout

@@ -85,6 +85,7 @@ FLAGGEMS_ROUTING_CALLS = {
     "sigmoid": "torch.sigmoid(a)",
     "gelu": "torch.nn.functional.gelu(a)",
     "silu": "torch.nn.functional.silu(a)",
+    "binary_cross_entropy": "torch.nn.functional.binary_cross_entropy(p, q)",
     "all": "torch.all(a)",
     "any": "torch.any(a)",
     "amax": "torch.amax(a, 1)",
@@ -101,6 +102,9 @@ FLAGGEMS_ROUTING_CALLS = {
     "ones": "torch.ones((4, 4), device=DEVICE)",
 }
 
+_HYGON_FLAGGEMS_PINNED_OFF = ("scatter_add_", "mean", "native_batch_norm")
+
+
 #: Operators each platform's conf pins OFF the FlagGems path, because a FlagGems
 #: kernel was measured to answer wrongly, to raise, or to refuse a dtype its own
 #: implementation does not need. Every entry is read from the conf: the test
@@ -108,13 +112,12 @@ FLAGGEMS_ROUTING_CALLS = {
 #: one is a deliberate conf edit and not a silent change.
 #:
 #: Keyed by the accelerator the conf names. ``metax`` carries the set the MetaX
-#: re-measurement and its differential survey landed (see the ``BOXING_GAP_NOTES
+#: re-measurement and its differential survey landed (see the ``CUDA_ABI_GAP_NOTES
 #: ["metax"]`` note in ``scripts/codegen/gen_vendor_confs.py`` for the per-op
-#: diagnosis); ``dcu`` carries the four shapes ``tests/integration/ops/
-#: test_dcu_flaggems_pinned_routes.py`` reproduces on hardware.
+#: diagnosis). Both Hygon build profiles use the holds reproduced in
+#: ``tests/integration/ops/test_dcu_flaggems_pinned_routes.py``.
 FLAGGEMS_PINNED_OFF: dict[str, tuple[str, ...]] = {
     "metax": (
-        "binary_cross_entropy",
         "binary_cross_entropy.out",
         "hardtanh_backward",
         "igammac",
@@ -145,16 +148,27 @@ FLAGGEMS_PINNED_OFF: dict[str, tuple[str, ...]] = {
         "special_shifted_chebyshev_polynomial_t",
         "slice.Tensor",
     ),
-    "dcu": (
-        "scatter_add_",
-        "argmin",
-        "mean",
-        "mean.dim",
-        "native_batch_norm",
-    ),
+    "dcu": _HYGON_FLAGGEMS_PINNED_OFF,
+    "dcu_native_host": _HYGON_FLAGGEMS_PINNED_OFF,
 }
 
-#: Number of ``flaggems`` routes each platform's conf is measured to hold.
+#: Seeded dropout routes are tracked separately.
+#:
+#: They are the one place where a conf's ``flaggems`` route is about the kernel
+#: rather than coverage, and not every conf routes them there -- NVIDIA's default
+#: conf sends ``native_dropout_backward`` to its own kernel. A count that folded
+#: them in would read that difference as coverage. ``flaggems_route_count`` still
+#: counts them, because the conf does route them; ``flaggems_coverage_count`` --
+#: the number ``EXPECTED_FLAGGEMS_ROUTES`` holds and the conformance test
+#: compares -- does not. Nor could it: neither op is in
+#: ``FLAGGEMS_ROUTING_CALLS``, so ``test_flaggems_routing.py``, the test that
+#: proves a route on device, never visits one.
+SEEDED_DRAWOPS = frozenset({"native_dropout", "native_dropout_backward"})
+
+#: Number of ``flaggems`` routes each platform's conf is measured to hold --
+#: as ``flaggems_coverage_count`` counts them: ``= flaggems`` less a ``flaggems``
+#: route for a ``SEEDED_DRAWOPS`` operator. A row is a number CI measured on the
+#: lane's own conf; the raw tally is two higher on the confs that route both.
 #:
 #: A regression guard rather than an exact contract: the count only moves when an
 #: operator is added, removed or re-measured, and each of those changes the
@@ -162,47 +176,86 @@ FLAGGEMS_PINNED_OFF: dict[str, tuple[str, ...]] = {
 #: narrow ones while every operator still reaches some backend -- the failure
 #: mode a per-operator route assertion cannot see.
 EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
-    "ascend": 221,
-    "cuda": 392,
-    "dcu": 454,
-    "gcu": 251,
-    # The iluvatar lane's landing: the conf routes 585 ops to FlagGems, eleven
-    # to the native slot (six ixdnn/ixblas kernels -- `_convolution`, `addmm`,
-    # `bmm`, `convolution`, `mm`, `native_batch_norm` -- plus `_conj`,
-    # `view_as_real`, `add_.Scalar`, `add_.Tensor` and `div_.Tensor` served
-    # from register.cc) and the rest to `none`. Recorded because the lane runs
-    # this suite on the platform and the count is what the conf states -- it is
-    # not an on-device measurement yet.
-    "iluvatar": 585,
-    "kunlunxin": 0,
-    "metax": 594,
-    "mps": 0,
-    "musa": 466,
-    "ppu": 592,
+    # 221 - 8 + 2: _conj, abs, fill_.Scalar, multinomial, neg,
+    # pow.Tensor_Scalar, uniform_ and where.self use the native Ascend paths;
+    # eye and eye.m now have FlagGems routes. Counted from the shipped conf.
+    "ascend": 215,
+    # The default Native Host wheel stages the measured ACLNN routes.
+    "ascend_native_host": 187,
+    # 454: #672 routed DCU's `mm` and `bmm` to FlagGems (the soft-lowp matrix
+    # claim carries every dtype through the prelude, so the key cannot box), and
+    # left this count at the pre-reroute 452. The hygon lane reported the two it
+    # had gained as `assert 454 == 452`.
+    "dcu": 465,
+    # The staged Hygon Native Host wheel has 476 FlagGems base routes.
+    "dcu_native_host": 472,
+    # Isolated full-model precision checks restore SiLU to FlagGems.
+    "gcu": 249,
+    # The iluvatar lane's landing: the conf routes 583 ops to FlagGems, thirteen
+    # to the native slot (eight ixdnn/ixblas kernels -- `_convolution`, `addmm`,
+    # `baddbmm`, `baddbmm_`, `bmm`, `convolution`, `mm`, `native_batch_norm` --
+    # plus `_conj`, `view_as_real`, `add_.Scalar`, `add_.Tensor` and
+    # `div_.Tensor` served from register.cc) and the rest to `none`. Recorded
+    # because the lane runs this suite on the platform and the count is what the
+    # conf states -- it is not an on-device measurement yet. 581 is that tally
+    # less the two ``SEEDED_DRAWOPS`` routes.
+    #
+    # 581 since `baddbmm`/`baddbmm_` left FlagGems: its batched GEMM is 61-84%
+    # wrong and nondeterministic on this chip whenever the output's row count
+    # leaves a partial tile, so both spellings now take the vendor route that
+    # `bmm` already took for the same reason.
+    #
+    # 582 since `mean` joined: the whole-tensor reduction re-measures clean on
+    # u180 after the #570 gap. `mean.dim` stays on `none` -- its FlagGems
+    # kernel returns NaN for a non-inner dimension ((8, 12), dim=0).
+    #
+    # 583 since `add.Tensor` joined (PR #808): it was gapped only because
+    # FlagGems' complex `add` is wrong on this chip, which `FlagGemsRejectsDtype`
+    # now expresses at run time instead. `add.Scalar` stays on `none` -- FlagGems
+    # 5.4.0 ships no kernel for that overload.
+    # Exclude recursive eigvals and invalid LDL factors on the RC wheel.
+    "iluvatar": 578,
+    # The P800 survey excludes recursive eigvals and invalid LDL factors.
+    # See KUNLUNXIN_FLAGGEMS_MEASURED for the admission criteria.
+    "kunlunxin": 256,
+    # Includes the C550 AMP routes (including BCE), ReLU and pointwise routes.
+    "metax": 588,
+    # 0: the apple conf routes no operator to FlagGems -- its native MPSGraph
+    # kernels serve what it accelerates and the rest reaches cpu_fallback.
+    "apple": 0,
+    "musa": 461,
+    "ppu": 589,
+    "ppu_native_host": 595,
+    "nvidia": 554,
+    "nvidia_native_host": 570,
+    # The sparse TsingMicro config also spells two aliases `flagos_python`.
+    "tsingmicro": 63,
 }
 
 #: The route ``scaled_dot_product_attention`` is expected to carry, per platform.
 #:
 #: ``None`` records that the conf does not name the operator at all, which the
-#: wrapper in ``csrc/aten/sdp_choice_stub.cc`` reads as "keep the boxed CUDA
-#: composite" -- a deliberate state, so it is spelled out rather than left to be
-#: inferred from a missing key. The operator is a composite whose route the
-#: dispatcher does not take on its own, which is why its text is pinned here as
-#: well as the leaf operators above.
+#: wrapper handles through ATen composition. The wrapper reads the composite
+#: route directly, so this table also pins its configured value.
 EXPECTED_SDPA_ROUTE: dict[str, str | None] = {
     "ascend": "none",
-    "cuda": None,
+    "ascend_native_host": "none",
     "dcu": "flaggems",
+    "dcu_native_host": "flaggems",
     "gcu": "none",
-    # The same `none` the other FlagGems-primary non-boxing platforms record:
-    # the composite reaches the privateuseone kernel on every platform, and on
-    # this conf it has no FlagGems route to branch to.
-    "iluvatar": "none",
-    "kunlunxin": "none",
+    # The Iluvatar route calls CoreX's fused kernel for the shapes and dtypes
+    # admitted by backends/iluvatar/fused_attention.h.
+    "iluvatar": "iluvatar",
+    "kunlunxin": "kunlunxin",
     "metax": "flaggems",
-    "mps": "none",
+    "apple": "none",
     "musa": "none",
-    "ppu": "cuda",
+    "ppu": "none",
+    "ppu_native_host": "none",
+    "nvidia": "nvidia",
+    "nvidia_native_host": "nvidia",
+    # The sparse TsingMicro conf omits the composite.
+    "tsingmicro": None,
 }
 
 #: conf value -> the name ``[flagos dispatch]`` prints for the same backend. The
@@ -213,6 +266,11 @@ _LOG_NAME = {
     "flaggems_python": "flagos_python",
     "flagos_python": "flagos_python",
     "flaggems_cpp": "flagos",
+    # Vendor spellings can differ from the dispatch log.
+    "apple": "mps",
+    "mthreads": "musa",
+    "enflame": "gcu",
+    "nvidia": "nvidia",
 }
 
 #: The backend names that mean "this operator took a FlagGems route".
@@ -226,19 +284,26 @@ def conf_path() -> Path:
     return Path(torch_fl.backend_config_path())
 
 
-def load_routes() -> dict[str, str]:
-    """Every ``op -> backend`` route in the conf, as written (``none`` included).
+def route_for_dtype(value: str, dtype: str | None = None) -> str:
+    """Resolve a backend conf value for the supplied ATen input dtype."""
+    base, *clauses = value.split(";")
+    if dtype is not None:
+        input_dtype = dtype.casefold()
+        for clause in clauses:
+            types, _, override = clause.partition(":")
+            if any(item.strip().casefold() == input_dtype for item in types.split(",")):
+                return override.strip()
+    return base.strip()
 
-    Parsed the same way the C++ reader does: drop anything after ``#`` and split
-    the remainder on the first ``=``. The value is the raw conf backend, before
-    the log-name mapping ``route_reason`` applies.
-    """
+
+def load_routes(dtype: str | None = None) -> dict[str, str]:
+    """Read the base routes or apply the clauses for the requested ATen dtype."""
     routes: dict[str, str] = {}
     with open(conf_path()) as f:
         for line in f:
             name, sep, value = line.split("#")[0].partition("=")
             if sep:
-                routes[name.strip()] = value.strip()
+                routes[name.strip()] = route_for_dtype(value, dtype)
     return routes
 
 
@@ -249,11 +314,42 @@ def accel_label() -> str:
     (or any vendor probe): it is the wheel's own statement of what it was built
     for, and it is the key the measurement tables above are stored under. A conf
     with a user-chosen path has no row and the data-driven tests skip it.
+
+    The label is the conf's basename, so the tables are keyed by the same string
+    the conf ships under. Five confs are named after the vendor while the tables
+    record the platform id (``backends_thead.conf`` is ``ppu``, ``hygon`` is
+    ``dcu``, ``enflame`` is ``gcu``, ``mthreads`` is ``musa``, ``nvidia`` is
+    The build record identifies a staged native-host conf that uses the
+    platform's ordinary basename.
     """
-    name = conf_path().name
-    if name.startswith("backends_") and name.endswith(".conf"):
-        return name[len("backends_") : -len(".conf")]
-    return ""
+    path = conf_path()
+    name = path.name
+    if not (name.startswith("backends_") and name.endswith(".conf")):
+        return ""
+    label = name[len("backends_") : -len(".conf")]
+    from torch_fl import _platform
+
+    build = _platform.build_info()
+    if build.native_hosts and build.backend_config:
+        recorded = Path(_platform.__file__).parent / build.backend_config
+        if path.resolve() == recorded.resolve():
+            return f"{_platform_id(label)}_native_host"
+    return _platform_id(label)
+
+
+def _platform_id(base: str) -> str:
+    """``base`` as the platform id the tables are keyed by.
+
+    Accepts either half of a platform's name: a conf basename that is also a
+    platform id (``ascend``, ``metax``, ``iluvatar``, ...) is returned unchanged,
+    and a vendor spelling (``thead``) resolves to its id (``ppu``). Unknown names
+    come back as given, so the data-driven tests report them as missing rows.
+    """
+    if base in EXPECTED_FLAGGEMS_ROUTES:
+        return base
+    from torch_fl._platform import platform_for
+
+    return platform_for(base) or base
 
 
 def route_reason(op: str) -> tuple[str | None, str]:
@@ -285,7 +381,7 @@ def routes_to_flaggems(op: str) -> bool:
 def build_kernels() -> frozenset[str]:
     """Kernel sets compiled into this wheel, from the build record.
 
-    Names are setup.py's (``vendor``, ``flaggems``, ``boxing``, ``flaggems_cpp``,
+    Names are setup.py's (``vendor``, ``flaggems``, ``flaggems_cpp``,
     ``tileops``); empty for an unbuilt source checkout.
     """
     from torch_fl import _env
@@ -301,6 +397,24 @@ def flaggems_kernel_compiled() -> bool:
 def flaggems_route_count() -> int:
     """How many operators this conf routes with the plain ``flaggems`` key."""
     return sum(1 for value in load_routes().values() if value == "flaggems")
+
+
+def flaggems_coverage_count() -> int:
+    """``flaggems_route_count()`` less the routes the call table cannot bill.
+
+    A ``SEEDED_DRAWOPS`` route is a statement about the kernel (the boxing kernel
+    cannot honour a seed), not about how much of the model FlagGems covers, and
+    no call in ``FLAGGEMS_ROUTING_CALLS`` exercises a dropout -- so
+    ``test_flaggems_routing.py``, which is what proves a route on device, never
+    visits one. This is the set it can reach: the conformance guard compares
+    this number, and the raw count stays available for the conf's own tally.
+    """
+    routes = load_routes()
+    return sum(
+        1
+        for op, value in routes.items()
+        if value == "flaggems" and op not in SEEDED_DRAWOPS
+    )
 
 
 def flaggems_runtime_unavailable() -> str:

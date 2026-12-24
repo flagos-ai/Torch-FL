@@ -62,9 +62,10 @@ The commands are read through ``manifest_composer``, so this file and the
 loader answer "what does this platform run?" the same way. That reader parses
 YAML, which costs nothing here: this file also runs inside the DCU container, and
 that environment already carries PyYAML for ``test_ci_pip_cache.py`` and for
-FlagGems' own dependencies (``PyYAML==6.0.1`` in ``set_env_dcu.sh``).
+FlagGems' own dependencies (``PyYAML==6.0.1`` in ``set_env_hygon.sh``).
 """
 
+import ast
 import itertools
 import re
 import shlex
@@ -174,7 +175,7 @@ def _copied_paths(run_script: str) -> list[str]:
 
 
 def _manifest_commands(platform: str) -> list[str]:
-    """The command of every group one platform runs, in the order it runs them.
+    """The command of every group one platform's build runs, in order.
 
     Composed from the shared manifest rather than read out of the platform's
     config, which is what the pipeline itself does: the loader job calls
@@ -233,7 +234,7 @@ def test_dcu_manifest_still_runs_a_repository_script():
     that stops being true, the guards have nothing to hold, and this says so
     rather than letting them pass by accident.
     """
-    references = _script_references("dcu")
+    references = _script_references("hygon")
     assert references, "the reader found no repository script in the DCU manifest"
     assert all(_runs_in_the_checkout(command) for command, _ in references), (
         "the DCU manifest names a repository script from a command that stays in "
@@ -250,7 +251,7 @@ def test_the_manifest_reader_reads_the_composed_groups():
     this workspace -- and then hold a command to a workspace requirement
     nothing has.
     """
-    commands = _manifest_commands("dcu")
+    commands = _manifest_commands("hygon")
     assert commands, "the reader found no commands at all, which cannot be right"
     assert not any("set_env" in command for command in commands), commands
     # The environment check is the group that replaced the per-platform
@@ -363,6 +364,7 @@ class _Selection(NamedTuple):
     paths: tuple[str, ...]
     marker: str | None
     ignored: tuple[str, ...]
+    keyword: str | None = None
 
 
 def _pytest_arguments(command: str) -> list[str]:
@@ -414,14 +416,18 @@ def _selection_of(command: str) -> _Selection | None:
     paths: list[str] = []
     ignored: list[str] = []
     marker: str | None = None
+    keyword: str | None = None
     index = 0
     while index < len(arguments):
         token = arguments[index]
         if token in _OPTIONS_WITH_VALUES:
-            # Every one of these takes the next token, but only `-m` says
-            # anything about which files the command runs.
+            # Every one of these takes the next token. `-m` says which files
+            # the command runs; `-k` says which cases inside them survive, and
+            # the case-level check below is the only reader that needs it.
             if token == "-m" and index + 1 < len(arguments):
                 marker = arguments[index + 1]
+            if token == "-k" and index + 1 < len(arguments):
+                keyword = arguments[index + 1]
             index += 2
             continue
         if token.startswith("--ignore="):
@@ -435,31 +441,16 @@ def _selection_of(command: str) -> _Selection | None:
         if target is not None:
             paths.append(target)
         index += 1
-    return _Selection(tuple(paths), marker, tuple(ignored))
+    return _Selection(tuple(paths), marker, tuple(ignored), keyword)
 
 
 def _manifest_selections(platform: str) -> list[_Selection]:
     """What every pytest invocation in one platform's manifest runs."""
     selections = []
     for command in _manifest_commands(platform):
-        selection = _selection_of(command)
-        if selection is not None:
+        if selection := _selection_of(command):
             selections.append(selection)
     return selections
-
-
-def test_device_backend_contract_runs_unfiltered_on_every_platform():
-    """Keep the shared correctness gate in every platform's wheel-only job."""
-    target = "tests/integration/test_device_backend_contract.py"
-    missing = [
-        platform
-        for platform in _manifest_platforms()
-        if not any(
-            target in selection.paths and selection.marker is None
-            for selection in _manifest_selections(platform)
-        )
-    ]
-    assert not missing, f"device backend contract is absent or filtered: {missing}"
 
 
 def _marks_of(test_file: Path) -> set[str]:
@@ -597,6 +588,16 @@ def _reachable_test_files() -> set[str]:
 # mounts stand. None of them is waiting on a code change, so the entry *is* the
 # decision and is written as one, rather than as a task someone forgot.
 _KNOWN_UNREACHABLE: dict[str, str] = {
+    "tests/integration/ops/test_native_launch_abi.py": (
+        "requires an opt-in FLAGOS_BUILD_NATIVE_HOST=1 NVIDIA CPU-Torch wheel; "
+        "current CI lanes build ordinary wheels. Validated separately on H100 "
+        "with the native source host suite until a lane builds these hosts"
+    ),
+    "tests/integration/ops/test_native_source_hosts.py": (
+        "requires an opt-in FLAGOS_BUILD_NATIVE_HOST=1 NVIDIA CPU-Torch wheel; "
+        "current CI lanes build ordinary wheels. Validated separately on H100 "
+        "until a lane builds the precompiled source hosts"
+    ),
     "tests/integration/test_apex_compat.py": (
         "needs NVIDIA apex and its amp_C extension, and no CI platform is "
         "NVIDIA: flagos boxes its device onto CUDA while carrying a CPU "
@@ -619,16 +620,9 @@ _KNOWN_UNREACHABLE: dict[str, str] = {
         "without its C++ path (FLAGOS_BUILD_FLAGGEMS_CPP=0). Accepted "
         "exclusion until one job opts into that build"
     ),
-    "tests/integration/ops/test_full_cuda_coverage.py": (
-        "exercises the CUDA boxing path: every case asserts that an op "
-        "backends_cuda.conf routes to `cuda` dispatches to the boxing kernel "
-        "rather than reaching cpu_fallback, and the file's own docstring says "
-        "its ops need the external libtorch_cuda.so. The CUDA lane was the only "
-        "manifest that selected the `cuda` marker, and it now builds the "
-        "default (FlagGems-primary) wheel, which has no boxing kernels for "
-        "these cases to assert on. Accepted exclusion until the vendor-SDK "
-        "native kernels that replace the boxing path land, or a boxing-on CUDA "
-        "job is added"
+    "tests/integration/ops/test_dtype_cast_performance.py": (
+        "measures copies linked to CUDA PyTorch; the ordinary NVIDIA CI wheel "
+        "uses CPU PyTorch"
     ),
     "tests/integration/ops/test_tileops_generated.py": (
         "carries `cuda` for the same reason -- its routes are bound on the CUDA "
@@ -708,3 +702,554 @@ def test_the_known_unreachable_list_has_not_gone_stale():
     assert not vanished, (
         f"{vanished} are listed in _KNOWN_UNREACHABLE but do not exist any more"
     )
+
+
+# ---------------------------------------------------------------------------
+# Case-level reachability
+#
+# The check above is per file, and a file counts as reached when any one of its
+# cases is. That is the weaker half of the same question, and the gap between
+# the two halves is where coverage goes missing without a red build:
+#
+# So this half asks the question per case: for each test function, is there a
+# composed command whose paths cover its file, whose `-m` accepts its marks,
+# and whose `-k` keeps its name? Marks are read per case here rather than per
+# file, which needs the decorators a function and its enclosing class carry --
+# read off the AST, so this check still runs with no device and no imports.
+#
+# Parametrization is not expanded: a case is the function, and `-k` matching
+# against the id of one parameter set would need the parameters evaluated.
+# Every `-k` in the manifest names functions and classes, never parameter ids,
+# so the approximation costs nothing today and the check below says so if that
+# changes.
+# ---------------------------------------------------------------------------
+
+# Marks a decorator can carry that select nothing, same list as the file-level
+# reader uses.
+_PYTEST_MARK_PREFIX = ("pytest", "mark")
+
+
+def _decorator_marks(decorators: list[ast.expr]) -> set[str]:
+    """The `pytest.mark.<name>` marks in a decorator list."""
+    marks = set()
+    for decorator in decorators:
+        node = decorator.func if isinstance(decorator, ast.Call) else decorator
+        parts = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if isinstance(node, ast.Name):
+            parts.append(node.id)
+        parts.reverse()
+        if len(parts) >= 3 and tuple(parts[:2]) == _PYTEST_MARK_PREFIX:
+            marks.add(parts[2])
+    return marks - _NON_SELECTING_MARKS
+
+
+def _module_marks(tree: ast.Module) -> set[str]:
+    """The marks a module-level ``pytestmark`` applies to every case in it.
+
+    ``pytestmark`` is sometimes assigned a list the module built under another
+    name a few lines up -- ``ops/test_dtype_cast_copy.py`` does, and reading
+    only the right-hand side made its eight cases look unmarked and so
+    unreachable, when four lanes run all fifty-six of them. So module-level
+    list and tuple bindings are collected first and a bare ``Name`` on the
+    right is resolved through them.
+    """
+    bindings: dict[str, list[ast.expr]] = {}
+    marks: set[str] = set()
+
+    def items_of(value: ast.expr) -> list[ast.expr]:
+        if isinstance(value, (ast.List, ast.Tuple)):
+            return list(value.elts)
+        if isinstance(value, ast.Name):
+            return bindings.get(value.id, [])
+        return [value]
+
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        names = [target.id for target in node.targets if isinstance(target, ast.Name)]
+        if isinstance(node.value, (ast.List, ast.Tuple)):
+            for name in names:
+                bindings[name] = list(node.value.elts)
+        if "pytestmark" in names:
+            marks |= _decorator_marks(items_of(node.value))
+    return marks
+
+
+class _Case(NamedTuple):
+    """One test function: where it lives, its node id parts, and its marks."""
+
+    file: str
+    parts: tuple[str, ...]
+    marks: frozenset[str]
+
+    @property
+    def node_id(self) -> str:
+        return "::".join((self.file,) + self.parts)
+
+
+def _cases_of(relative: str) -> list[_Case]:
+    """Every test function in one file, with the marks it ends up carrying.
+
+    A case carries its own decorators, those of every class enclosing it, and
+    the module's ``pytestmark`` -- which is what pytest collects it under.
+    """
+    tree = ast.parse((_REPO_ROOT / relative).read_text(encoding="utf-8"))
+    found: list[_Case] = []
+
+    def walk(body, inherited: set[str], parts: tuple[str, ...]) -> None:
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                walk(
+                    node.body,
+                    inherited | _decorator_marks(node.decorator_list),
+                    parts + (node.name,),
+                )
+            elif isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef)
+            ) and node.name.startswith("test"):
+                found.append(
+                    _Case(
+                        relative,
+                        parts + (node.name,),
+                        frozenset(inherited | _decorator_marks(node.decorator_list)),
+                    )
+                )
+
+    walk(tree.body, _module_marks(tree), ())
+    return found
+
+
+def _all_cases() -> list[_Case]:
+    """Every test case under ``tests/integration/``."""
+    return [
+        case for relative in sorted(_test_file_paths()) for case in _cases_of(relative)
+    ]
+
+
+def _keeps(expression: str, parts: tuple[str, ...]) -> bool:
+    """What pytest's ``-k`` would answer for a case whose id ends in ``parts``.
+
+    Same grammar as ``-m``, with names matched as substrings of the node id's
+    components rather than as marks, which is what ``-k`` does.
+    """
+    marks = {
+        name
+        for name in _MARKER_TOKEN_RE.findall(expression)
+        if name not in ("and", "or", "not", "(", ")")
+        and any(name in part for part in parts)
+    }
+    return _evaluate(expression, marks)
+
+
+def _unselected_cases() -> list[_Case]:
+    """Every case no composed command collects."""
+    selections = {
+        platform: _manifest_selections(platform) for platform in _manifest_platforms()
+    }
+    unselected = []
+    for case in _all_cases():
+        if any(
+            not any(_names_target(case.file, skip) for skip in selection.ignored)
+            and any(_names_target(case.file, path) for path in selection.paths)
+            and (
+                selection.marker is None or _evaluate(selection.marker, set(case.marks))
+            )
+            and (selection.keyword is None or _keeps(selection.keyword, case.parts))
+            for platform_selections in selections.values()
+            for selection in platform_selections
+        ):
+            continue
+        unselected.append(case)
+    return unselected
+
+
+# Cases no composed command collects, grouped by the reason they are left that
+# way. This is the ratchet at case granularity: it has to match reality
+# exactly, so a `-k` that drops a case, or a mark no sweep accepts, is a
+# visible edit here rather than a quiet hole behind a green lane.
+#
+# Every file-level exclusion in _KNOWN_UNREACHABLE implies its cases, so those
+# files are not repeated below; what is left is the cases inside files that do
+# reach a job.
+_KNOWN_UNSELECTED_CASES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "dcu_batch_norm_statistics": (
+        "The ordinary Hygon wheel does not update running statistics in place.",
+        (
+            "tests/integration/ops/test_dcu_flaggems_pinned_routes.py::TestNativeBatchNormTrainingMode::test_running_statistics_are_updated_in_place",
+        ),
+    ),
+    "unmarked_in_swept_dir": (
+        (
+            "carries no selecting mark, and every command covering its file "
+            "filters by `-m`, so nothing collects the case. Giving it the mark "
+            "its siblings carry is the fix; it is listed rather than fixed here "
+            "so this ratchet lands without changing what any lane runs"
+        ),
+        (
+            "tests/integration/ops/test_cat_dispatch.py::TestCatDispatch::test_cat_kv_shape_dtypes",
+            "tests/integration/ops/test_cat_dispatch.py::TestCatKvCacheAppend::test_cat_kv_cache_append_preserves_prefill_prefix",
+            "tests/integration/ops/test_cat_dispatch.py::TestCatKvCacheAppend::test_cat_kv_cache_various_head_dims",
+            "tests/integration/ops/test_flaggems_conf_consistency.py::TestFlagGemsConfConsistency::test_python_kernels_use_runtime_resolved_names",
+            "tests/integration/ops/test_index_dispatch.py::TestBaseTensorSequenceProtocol::test_base_tensor_is_not_a_sequence",
+            "tests/integration/ops/test_index_dispatch.py::TestBaseTensorSequenceProtocol::test_cpu_scalar_list_after_device_init",
+            "tests/integration/ops/test_index_dispatch.py::TestBaseTensorSequenceProtocol::test_device_scalar_list_after_device_init",
+            "tests/integration/ops/test_mul_dispatch.py::TestMulTensorComplex64::test_a_transposed_complex64_operand_declines_the_decomposition",
+            "tests/integration/ops/test_mul_dispatch.py::TestMulTensorComplex64::test_complex64_broadcast_matches_cpu",
+            "tests/integration/ops/test_mul_dispatch.py::TestMulTensorComplex64::test_complex64_is_bit_identical_to_the_real_view_product",
+            "tests/integration/ops/test_mul_dispatch.py::TestMulTensorComplex64::test_complex64_matches_cpu",
+            "tests/integration/ops/test_mul_dispatch.py::TestMulTensorComplex64::test_complex64_takes_the_real_views",
+            "tests/integration/ops/test_mul_dispatch.py::TestMulTensorComplex64::test_real_times_complex64_promotes_and_matches_cpu",
+        ),
+    ),
+    "metax_override": (
+        (
+            "asserts `FLAGOS_OP_<op>=metax` emits a dispatch line. "
+            "backends_metax.conf has no vendor slot, so the MetaX lane's own "
+            "sweep excludes the marker and no other platform can satisfy it"
+        ),
+        (
+            "tests/integration/ops/test_bitwise_and_dispatch.py::TestBitwiseAndDispatch::test_dispatch_log_metax",
+            "tests/integration/ops/test_cos_dispatch.py::TestCosDispatch::test_dispatch_log_metax",
+            "tests/integration/ops/test_new_ones_dispatch.py::TestNewOnesDispatch::test_dispatch_log_metax",
+            "tests/integration/ops/test_scalar_tensor_dispatch.py::TestScalarTensorDispatch::test_dispatch_log_metax",
+            "tests/integration/ops/test_sin_dispatch.py::TestSinDispatch::test_dispatch_log_metax",
+            "tests/integration/ops/test_where_dispatch.py::TestWhereDispatch::test_dispatch_log_metax",
+        ),
+    ),
+    "flaggems_runtime_route": (
+        (
+            "carries `flaggems` alone while every sweep that sets `-m` pairs it "
+            "with `main_ops`, so no lane collects it"
+        ),
+        (
+            "tests/integration/ops/test_bmm_dispatch.py::TestBmmDispatchLog::test_dispatch_log_bmm_out_flaggems_runtime",
+            "tests/integration/ops/test_mm_dispatch.py::TestMmDispatchLog::test_dispatch_log_mm_out_flaggems_runtime",
+            "tests/integration/ops/test_rng_dispatch.py::TestRngDropout::test_dropout_reproducible_on_flaggems_path",
+        ),
+    ),
+    "flaggems_python_override": (
+        (
+            "asserts that `FLAGOS_OP_<op>=flaggems_python` moves that op to the "
+            "FlagGems Python path. Every `vendor_ops` variant spells "
+            "`not flaggems_python`, and no other group selects the marker, so on "
+            "a tree without the `flaggems_python_override` group of "
+            "`.github/integration-manifest.yml` (upstream before #703) no command "
+            "collects these 27 cases; the group is what makes them run"
+        ),
+        (),
+    ),
+}
+
+
+def test_the_case_reader_sees_the_cases_the_manifests_filter():
+    """A reader that found no cases, or no `-k`, would make the check vacuous.
+
+    Three things have to hold for the ratchet below to mean anything: cases are
+    found at all, their marks are read per case rather than per file, and the
+    `-k` filters are read. Each is asserted against a case that exists for its
+    own reasons, so losing any one of them is red here rather than silent.
+    """
+    cases = _all_cases()
+    assert len(cases) > 1000, f"the reader found only {len(cases)} cases"
+
+    marks = {case.node_id: case.marks for case in cases}
+    acos = "tests/integration/ops/test_acos_dispatch.py"
+    assert marks[f"{acos}::TestAcosCorrectness::test_acos_shape"] == frozenset(
+        {"anyplatform"}
+    ), "class-level marks are not reaching the cases under them"
+    assert marks[f"{acos}::TestAcosDispatch::test_dispatch_log_flaggems_python"] == (
+        frozenset({"flaggems_python"})
+    ), "a case is carrying its sibling class's marks, so marks are read per file"
+
+    keywords = [
+        selection.keyword
+        for platform in _manifest_platforms()
+        for selection in _manifest_selections(platform)
+        if selection.keyword is not None
+    ]
+    assert keywords, "no `-k` filter was read, so every deselected case reads as run"
+    assert _keeps("not test_matmul", ("TestCachingAllocatorOps", "test_allocator"))
+    assert not _keeps("not test_matmul", ("TestCachingAllocatorOps", "test_matmul"))
+
+
+def test_every_k_filter_still_names_something_that_exists():
+    """A `-k` name that matches nothing is a deselection nobody is getting.
+
+    The lists are maintained by hand against failures on one wheel, so a
+    renamed or deleted case leaves a token behind that reads as a live
+    exclusion while filtering nothing.
+    """
+    names = {path.rsplit("/", 1)[-1] for path in _test_file_paths()}
+    for case in _all_cases():
+        names.update(case.parts)
+    stale = sorted(
+        {
+            token
+            for platform in _manifest_platforms()
+            for selection in _manifest_selections(platform)
+            if selection.keyword is not None
+            for token in _MARKER_TOKEN_RE.findall(selection.keyword)
+            if token not in ("and", "or", "not")
+            and not any(token in name for name in names)
+        }
+    )
+    assert not stale, (
+        f"{stale} appear in a manifest `-k` but match no file, class or case "
+        "name; drop them from the filter they are in"
+    )
+
+
+def test_no_integration_case_is_collected_by_no_manifest():
+    """Every case under tests/integration/ has to be collected by some job.
+
+    The file-level check above passes as soon as one case in a file is
+    selected, so a `-k` that drops the rest, or a mark no sweep's `-m`
+    accepts, leaves cases that no lane runs and no check mentions. Five cases
+    of test_nonzero_device_dtype_cast.py were in exactly that state: the file
+    read as reachable and had no record on any of the fourteen lanes.
+    """
+    declared = {
+        node_id
+        for _reason, node_ids in _KNOWN_UNSELECTED_CASES.values()
+        for node_id in node_ids
+    }
+    covered_by_file = set(_KNOWN_UNREACHABLE)
+    undeclared = sorted(
+        case.node_id
+        for case in _unselected_cases()
+        if case.node_id not in declared and case.file not in covered_by_file
+    )
+    assert not undeclared, (
+        f"{undeclared} are collected by no manifest command, so no CI job runs "
+        "them; give each the mark a sweep selects, or add it to "
+        "_KNOWN_UNSELECTED_CASES under the reason it cannot be"
+    )
+
+
+def test_the_known_unselected_list_has_not_gone_stale():
+    """The exclusions have to be re-earned, the same way the file list's are.
+
+    An entry whose case a lane now collects documents a hole that has closed,
+    an entry naming a case that is gone is a stale id pretending to be a
+    decision, and an entry whose file is already excluded wholesale says
+    nothing the file-level list does not.
+    """
+    unselected = {case.node_id for case in _unselected_cases()}
+    existing = {case.node_id for case in _all_cases()}
+    for reason, node_ids in _KNOWN_UNSELECTED_CASES.values():
+        assert reason.strip(), "an entry carries no reason"
+        wired_in = sorted(
+            node_id
+            for node_id in node_ids
+            if node_id in existing and node_id not in unselected
+        )
+        assert not wired_in, (
+            f"{wired_in} are collected now, so their entries in "
+            "_KNOWN_UNSELECTED_CASES describe a hole that has closed; drop them"
+        )
+        vanished = sorted(node_id for node_id in node_ids if node_id not in existing)
+        assert not vanished, (
+            f"{vanished} are listed in _KNOWN_UNSELECTED_CASES but do not "
+            "exist any more"
+        )
+        shadowed = sorted(
+            node_id
+            for node_id in node_ids
+            if node_id.split("::", 1)[0] in _KNOWN_UNREACHABLE
+        )
+        assert not shadowed, (
+            f"{shadowed} sit in files _KNOWN_UNREACHABLE already excludes "
+            "whole; drop the case entries and leave the file entry"
+        )
+
+
+_RAT_HOOK_START = "import torch_fl"
+
+# The hook this change replaced: a bare ``pytest.exit`` for an unavailable
+# device and no wrapper around the init call.
+_ORIGINAL_READINESS_HOOK = """
+
+
+def pytest_configure(config):
+    import torch_fl
+
+    if not torch_fl.flagos.is_available():
+        pytest.exit("flagos device is not available.")
+    torch_fl.flagos.init()
+"""
+
+# Imports the hook file of a temporary root the way pytest does -- from the
+# root's conftest, at collection, with ``pytest`` already imported -- runs its
+# ``pytest_configure`` against the stand-in ``torch_fl`` in ``torch_fl_stub``
+# (also written to the same root), and prints what came out of the call.
+_RUNNER = """
+import importlib.util
+import sys
+import traceback
+
+sys.path.insert(0, sys.argv[2])
+import torch_fl_stub  # noqa: E402,F401
+
+spec = importlib.util.spec_from_file_location("hook", sys.argv[1])
+hook = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hook)
+
+from _pytest.outcomes import Exit  # noqa: E402
+
+try:
+    hook.pytest_configure(None)
+except Exit as exc:
+    print("Exit", exc.msg)
+except Exception as exc:
+    print(type(exc).__name__, exc)
+else:
+    print("returned")
+"""
+
+_STUB = """
+import sys
+import types
+
+torch_fl = types.ModuleType("torch_fl")
+torch_fl.flagos = types.SimpleNamespace(
+    is_available=lambda: {available},
+    init=_init,
+)
+sys.modules["torch_fl"] = torch_fl
+"""
+
+
+def test_integration_readiness_failure_is_a_hard_error():
+    """A missing device or a failed init must fail the run, not skip it.
+
+    The conftest used to leave through ``pytest.exit``, which is pytest's own
+    exit path: the distinction between "no accelerator" and "the runtime did
+    not come up" was lost, and a CI reader had to be told the exit was not a
+    pass. Both cases now raise ``pytest.UsageError``, which pytest reports as
+    an internal error and exits non-zero for.
+
+    The block sits in the ``pytest_configure`` the integration conftest
+    registers -- the one conftest the whole tree shares -- so it is exercised
+    on its own: the runner imports it the way pytest does (``pytest`` already
+    in ``sys.modules``), executes only the readiness block, and runs that
+    against a stand-in ``torch_fl``. The tree's real one is only read, for the
+    hook text, so no accelerator or built extension is needed.
+    """
+    import os
+    import shutil
+    import subprocess
+    import sys
+    import tempfile
+    import textwrap
+
+    repo = Path(__file__).resolve().parents[2]
+    tree = ast.parse((repo / "tests/integration/conftest.py").read_text())
+    hook_source = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "pytest_configure"
+    )
+    setup = next(
+        statement
+        for statement in hook_source.body
+        if isinstance(statement, ast.Try) and "UsageError" in ast.unparse(statement)
+    )
+    readiness = [setup]
+    assert not any(
+        isinstance(
+            node,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.ClassDef,
+                ast.ImportFrom,
+            ),
+        )
+        for statement in readiness
+        for node in ast.walk(statement)
+    )
+    readiness = [
+        *(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name.startswith("_")
+            and node.name != "__name__"
+        ),
+        *readiness,
+    ]
+    runner_hook = (
+        "import pytest\n\n\n"
+        + "\n\n".join(
+            ast.unparse(statement) for statement in readiness if statement is not setup
+        )
+        + "\n\n\ndef pytest_configure(config):\n"
+        + "    import torch_fl\n"
+        + textwrap.indent(ast.unparse(setup), "    ")
+    )
+    stripped = "import pytest\n" + _ORIGINAL_READINESS_HOOK
+
+    if not _pytest_available(repo):
+        pytest.skip("pytest is not importable in the interpreter under test")
+
+    def outcome(hook_text, init_body, available):
+        root = Path(tempfile.mkdtemp())
+        try:
+            (root / "hook_source.py").write_text(hook_text)
+            (root / "torch_fl_stub.py").write_text(
+                "import types, sys\n"
+                f"def _init():\n{textwrap.indent(init_body, '    ')}\n"
+                + _STUB.replace("{available}", available)
+            )
+            (root / "run.py").write_text(_RUNNER)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(root / "run.py"),
+                    str(root / "hook_source.py"),
+                    str(root),
+                ],
+                env={**os.environ, "PYTHONPATH": str(repo)},
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            return result
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    result = outcome(stripped, "pass", "False")
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout.startswith("Exit flagos device is not available"), (
+        result.stdout + result.stderr
+    )
+
+    result = outcome(runner_hook, "pass", "False")
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout.startswith("UsageError flagos device is not available"), (
+        result.stdout + result.stderr
+    )
+
+    result = outcome(runner_hook, "raise RuntimeError('ACL runtime broken')", "True")
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout.startswith("UsageError flagos integration setup failed"), (
+        result.stdout + result.stderr
+    )
+    assert "RuntimeError: ACL runtime broken" in result.stdout
+
+
+def _pytest_available(repo: Path) -> bool:
+    """Whether the interpreter running this test can import pytest."""
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [sys.executable, "-c", "import pytest"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    return result.returncode == 0

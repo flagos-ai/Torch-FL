@@ -73,8 +73,20 @@ on:
         required: false
 
 jobs:
+  cpu-torch:
+    if: inputs.setup_platform == 'ascend'
+    uses: ./.github/workflows/prepare-cpu-torch.yml
+    with:
+      checkout_repository: ${{ inputs.checkout_repository }}
+      checkout_ref: ${{ inputs.checkout_ref }}
+
   build:
     name: Build wheel (${{ inputs.display_name }})
+    needs: cpu-torch
+    if: ${{ !cancelled() && (needs.cpu-torch.result == 'success' || needs.cpu-torch.result == 'skipped') }}
+    permissions:
+      contents: read
+      actions: read
     runs-on: ${{ fromJson(inputs.runs_on) }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     # A platform without a `ci_image` builds directly on its runner. MPS needs
@@ -85,12 +97,6 @@ jobs:
         shell: bash
 
     steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.checkout_repository || github.repository }}
-          ref: ${{ inputs.checkout_ref || github.ref }}
-          persist-credentials: false
-
       # Fail in seconds rather than after seven platform builds. An organization
       # secret that is not visible to this repository, or one of the `secrets:`
       # hops that carries it to a vendor runner, is otherwise only noticed when
@@ -106,6 +112,86 @@ jobs:
             exit 1
           fi
           echo "NEXUS_TOKEN is set (${#NEXUS_TOKEN} characters)"
+
+      - name: Prepare isolated published-wheel directory
+        id: wheelhouse
+        if: inputs.setup_platform == 'ascend'
+        run: |
+          set -euo pipefail
+          directory="$(mktemp -d "$RUNNER_TEMP/published-wheels.XXXXXX")"
+          printf 'path=%s\n' "$directory" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout wheelhouse receiver from the workflow revision
+        if: inputs.setup_platform == 'ascend'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          path: wheelhouse-control
+          sparse-checkout: .github/scripts/receive_cpu_torch.py
+          sparse-checkout-cone-mode: false
+
+      - name: Receive verified published wheels
+        id: receive-wheelhouse
+        if: inputs.setup_platform == 'ascend'
+        timeout-minutes: 45
+        env:
+          TORCH_FL_ARTIFACT_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.cpu-torch.outputs.artifact_id }}
+          ARTIFACT_NAME: ${{ needs.cpu-torch.outputs.artifact_name }}
+          ARTIFACT_DIGEST: ${{ needs.cpu-torch.outputs.artifact_digest }}
+          COHORT_SHA256: ${{ needs.cpu-torch.outputs.cohort_sha256 }}
+          CACHE_SEED_ALLOWED: >-
+            ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+                (inputs.checkout_repository == '' || inputs.checkout_repository == github.repository) &&
+                (inputs.checkout_ref == '' || inputs.checkout_ref == github.sha) }}
+          WHEELHOUSE_PATH: ${{ steps.wheelhouse.outputs.path }}
+        run: |
+          set -euo pipefail
+          runner_root=$(dirname "${RUNNER_WORKSPACE:-${GITHUB_WORKSPACE}/..}")
+          cache_args=(--cache-root "$runner_root/.torch-fl-ascend-wheelhouse/${GITHUB_REPOSITORY_ID:?}" --cohort-sha256 "$COHORT_SHA256")
+          if [[ "$CACHE_SEED_ALLOWED" == true ]]; then
+            cache_args+=(--seed-cache)
+          fi
+          python3.11 -I wheelhouse-control/.github/scripts/receive_cpu_torch.py \
+            --directory "$WHEELHOUSE_PATH" --repository "$GITHUB_REPOSITORY" \
+            --artifact-id "$ARTIFACT_ID" --run-id "$GITHUB_RUN_ID" \
+            --name "$ARTIFACT_NAME" --sha256 "$ARTIFACT_DIGEST" "${cache_args[@]}"
+          printf 'download-path=%s\n' "$WHEELHOUSE_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Require completed published-wheel download
+        if: inputs.setup_platform == 'ascend' && steps.receive-wheelhouse.outputs.download-path == ''
+        run: |
+          echo "::error::The Ascend published-wheel download did not complete."
+          exit 1
+
+      - name: Start Ascend source checkout with fresh Git metadata
+        if: inputs.setup_platform == 'ascend'
+        run: |
+          set -euo pipefail
+          stale_git="$GITHUB_WORKSPACE/.git"
+          [[ -e "$stale_git" || -L "$stale_git" ]] || exit 0
+          # checkout initializes a fresh repository when .git is absent.
+          # The verified wheelhouse already lives outside this workspace.
+          previous_git="$(mktemp -d "$RUNNER_TEMP/previous-source-git.XXXXXX")"
+          mv -- "$stale_git" "$previous_git/"
+
+      - name: Checkout resolved Torch-FL source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.checkout_repository || github.repository }}
+          ref: ${{ inputs.checkout_ref || github.ref }}
+          persist-credentials: false
+
+      - name: Verify the Ascend source checkout
+        if: inputs.setup_platform == 'ascend'
+        run: |
+          if [[ ! -f "$GITHUB_WORKSPACE/.github/scripts/set_env.sh" ]]; then
+            echo "::error::The Ascend source checkout is missing its environment script."
+            exit 1
+          fi
+          git -C "$GITHUB_WORKSPACE" -c safe.directory="$GITHUB_WORKSPACE" \
+            diff --exit-code --name-status HEAD --
 
       # Discard host leftovers before restoring the managed pip download cache.
       - name: Reset pip cache dir
@@ -133,14 +219,20 @@ jobs:
             ${{ inputs.display_name }}-integration-pip-${{ runner.os }}-
 
       # Cache downloads only; installation and tests always run.
+      #
+      # continue-on-error makes a failed transfer a cold miss, so the deadline
+      # below has to be long enough that a slow-but-working transfer is never
+      # turned into one. 3 minutes and a 2-minute stall detector timed out on
+      # the largest caches (see integration-tests.yml); this mirrors that job's
+      # 10-minute deadline so both halves of a platform's cache warm equally.
       - name: Restore pip downloads
         id: pip-cache
         if: ${{ steps.pip-cache-lookup.outcome == 'success' && steps.pip-cache-lookup.outputs.cache-matched-key != '' }}
         uses: actions/cache/restore@v4
         continue-on-error: true
-        timeout-minutes: 3
+        timeout-minutes: 10
         env:
-          SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2'
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: '5'
         with:
           path: ${{ env.PIP_CACHE_DIR }}
           key: ${{ steps.pip-cache-lookup.outputs.cache-matched-key }}
@@ -148,6 +240,8 @@ jobs:
       - name: Prepare platform environment
         env:
           CI_STAGE: build
+          TORCH_FL_JOB_IMAGE: ${{ inputs.image }}
+          TORCH_FL_CPU_TORCH_WHEELHOUSE: ${{ steps.wheelhouse.outputs.path }}
         run: bash "${{ inputs.setup_script }}" --platform "${{ inputs.setup_platform }}"
 
       - name: Install build tools
@@ -177,18 +271,46 @@ jobs:
 
       - name: Verify wheel
         run: |
-          python -m pip install --no-deps dist/*.whl
-          python - <<'PY'
-          from importlib.metadata import files, metadata
+          set -euo pipefail
+          python -m pip install --force-reinstall --no-deps dist/*.whl
+          export WHEEL_SOURCE_ROOT="$PWD"
+          wheel_verify_dir="$(mktemp -d)"
+          trap 'rm -rf "$wheel_verify_dir"' EXIT
+          cd "$wheel_verify_dir"
+          python -I - <<'PY'
+          import json
+          import os
+          from importlib.metadata import distribution
+          from pathlib import Path
 
-          package_metadata = metadata("torch_fl")
-          package_files = [str(path) for path in files("torch_fl")]
+          installed = distribution("torch_fl")
+          source_root = Path(os.environ["WHEEL_SOURCE_ROOT"]).resolve()
+          installed_root = Path(installed.locate_file("")).resolve()
+          assert installed_root != source_root and installed.read_text("WHEEL"), (
+              f"Expected an installed wheel, resolved metadata from {installed_root}"
+          )
+          package_metadata = installed.metadata
+          package_files = [str(path) for path in installed.files or ()]
+          manifest_path = Path(installed.locate_file("torch_fl/compatibility.json")).resolve()
+          assert manifest_path == installed_root / "torch_fl/compatibility.json", (
+              f"Wheel manifest resolves outside the installed distribution: {manifest_path}"
+          )
+          manifest = json.loads(manifest_path.read_text())
+          assert "boxing" not in manifest["build"]["kernels"], "Wheel contains a retired kernel set"
+          assert not any(path.endswith("_boxing.conf") for path in package_files), (
+              "Wheel contains a retired boxing configuration"
+          )
           assert any("torch_fl" in path for path in package_files), (
               "torch_fl module not found in wheel"
           )
-          assert any(path.endswith("torch-fl-preflight") for path in package_files), (
-              "Installed wheel is missing the preflight script"
-          )
+          assert "torch_fl/compatibility.json" in package_files, "Wheel RECORD omits its manifest"
+          assert any(
+              entry.group == "torch.backends" and entry.name == "torch_fl"
+              and entry.value == "torch_fl._autoload:init"
+              for entry in installed.entry_points
+          ), "Installed wheel is missing the torch.backends autoload hook"
+          print(f"Installed distribution: {installed_root}")
+          print(f"Compatibility manifest: {manifest_path}")
           print(f"Package: {package_metadata['Name']} {package_metadata['Version']}")
           print(f"Installed files: {len(package_files)}")
           PY
@@ -236,7 +358,7 @@ jobs:
           fi
           platform="${ARTIFACT_NAME#wheel-}"
           mkdir -p "wheels/wheel-$platform"
-          mv "${wheels[0]}" "wheels/wheel-$platform/"
+          cp "${wheels[0]}" "wheels/wheel-$platform/"
 
           python .github/scripts/publish_wheels.py \
             --wheels wheels \
@@ -272,8 +394,13 @@ jobs:
       # !cancelled() intentionally permits saving after failure (no success()).
       # Skip exact hits, failed lookups/transfers and cancelled jobs.
       # Cache errors must not change the build/test result.
+      #
+      # Only a push run writes the cache, for the reason integration-tests.yml
+      # gives at its own save step: a pull request's cache lands in a
+      # refs/pull/<n>/merge scope no branch can read, while counting against the
+      # same 10 GB repository budget.
       - name: Save pip downloads
-        if: ${{ !cancelled() && steps.pip-cache-lookup.outcome == 'success' && steps.pip-cache-lookup.outputs.cache-primary-key != '' && steps.pip-cache-lookup.outputs.cache-hit != 'true' && (steps.pip-cache-lookup.outputs.cache-matched-key == '' || (steps.pip-cache.outcome == 'success' && steps.pip-cache.outputs.cache-matched-key != '')) }}
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.pip-cache-lookup.outcome == 'success' && steps.pip-cache-lookup.outputs.cache-primary-key != '' && steps.pip-cache-lookup.outputs.cache-hit != 'true' && (steps.pip-cache-lookup.outputs.cache-matched-key == '' || (steps.pip-cache.outcome == 'success' && steps.pip-cache.outputs.cache-matched-key != '')) }}
         uses: actions/cache/save@v4
         continue-on-error: true
         timeout-minutes: 3

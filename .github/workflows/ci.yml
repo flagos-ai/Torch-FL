@@ -17,6 +17,7 @@ name: CI
 permissions:
   contents: read
   pull-requests: read
+  actions: read
 
 on:
   schedule:
@@ -24,10 +25,14 @@ on:
   push:
     branches: [main, dev, devops, dev-hygon, dev-thead, dev-musa, iluvatar_build_and_test]
   pull_request:
-    branches: [main, dev, devops, dev-hygon]
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   workflow_dispatch:
     inputs:
+      profile:
+        description: pr or full nightly; weekly is reserved
+        type: choice
+        default: pr
+        options: [pr, nightly, weekly]
       platforms:
         description: 'Comma-separated platforms to run, or all'
         required: false
@@ -55,6 +60,8 @@ jobs:
     outputs:
       repository: ${{ steps.resolve.outputs.repository }}
       ref: ${{ steps.resolve.outputs.ref }}
+      base_repository: ${{ steps.resolve.outputs.base_repository }}
+      base_ref: ${{ steps.resolve.outputs.base_ref }}
     steps:
       - name: Resolve trusted source
         id: resolve
@@ -63,6 +70,7 @@ jobs:
           EVENT_REPOSITORY: ${{ github.repository }}
           EVENT_REF: ${{ github.sha }}
           PR_NUMBER: ${{ inputs.pr_number || '' }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
         run: |
           set -euo pipefail
 
@@ -92,8 +100,22 @@ jobs:
             echo "Testing PR #${PR_NUMBER} from ${repository}@${ref}"
           fi
 
+          # The issue gate reads the trusted base. Keep it separate from the
+          # submitted ref, which still runs the PR's source contract.
+          base_repository="$EVENT_REPOSITORY"
+          base_ref="$PR_BASE_SHA"
+          if [[ -z "$base_ref" ]]; then
+            base_ref=$(gh api "repos/${EVENT_REPOSITORY}/commits/main" --jq .sha)
+          fi
+          if [[ ! "$base_ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::could not resolve the trusted main revision"
+            exit 1
+          fi
+
           printf 'repository=%s\n' "$repository" >> "$GITHUB_OUTPUT"
           printf 'ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
+          printf 'base_repository=%s\n' "$base_repository" >> "$GITHUB_OUTPUT"
+          printf 'base_ref=%s\n' "$base_ref" >> "$GITHUB_OUTPUT"
 
   lint:
     needs: resolve-checkout
@@ -121,57 +143,122 @@ jobs:
       checkout_repository: ${{ needs.resolve-checkout.outputs.repository }}
       checkout_ref: ${{ needs.resolve-checkout.outputs.ref }}
 
+  # The controller is pinned to the base revision. Submitted source and its
+  # registry are checked as data. The first commit introducing this gate has no
+  # reusable workflow in its base, so every follow-up run verifies that commit.
+  case-gap-issues:
+    name: Case gap issues
+    needs: resolve-checkout
+    permissions:
+      contents: read
+      issues: read
+    uses: ./.github/workflows/case-gap-issues.yml
+    with:
+      checkout_repository: ${{ needs.resolve-checkout.outputs.base_repository }}
+      checkout_ref: ${{ needs.resolve-checkout.outputs.base_ref }}
+      registry_repository: ${{ needs.resolve-checkout.outputs.repository }}
+      registry_ref: ${{ needs.resolve-checkout.outputs.ref }}
+    secrets:
+      GH_TOKEN: ${{ github.token }}
+
+  ascend-cpu-prebuild:
+    name: Prepare Ascend Native Host while hardware queues
+    needs: resolve-checkout
+    if: >-
+      ${{ github.run_attempt == 1 &&
+          needs.resolve-checkout.outputs.repository == github.repository &&
+          needs.resolve-checkout.outputs.ref == github.sha &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'pull_request' && github.event.pull_request.draft == false)) }}
+    uses: ./.github/workflows/prepare-ascend-native-host-cache.yml
+
+  thead-profiler-cpu-cache:
+    name: Prepare the T-Head profiler cache on CPU
+    needs: resolve-checkout
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' ||
+       github.event_name == 'pull_request' && github.event.pull_request.draft == false)
+      && github.run_attempt == 1
+      && needs.resolve-checkout.outputs.repository == github.repository
+      && needs.resolve-checkout.outputs.ref == github.sha
+    uses: ./.github/workflows/prepare-thead-profiler-cache.yml
+
+  thead-native-host-cpu-cache:
+    name: Prepare the T-Head Native Host compiler cache on CPU
+    needs: resolve-checkout
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' ||
+       github.event_name == 'pull_request' && github.event.pull_request.draft == false)
+      && github.run_attempt == 1
+      && needs.resolve-checkout.outputs.repository == github.repository
+      && needs.resolve-checkout.outputs.ref == github.sha
+    uses: ./.github/workflows/prepare-thead-native-host-cache.yml
+
   discover-platforms:
     name: Discover platforms
-    needs: [resolve-checkout, lint, agnostic-checks, codegen-checks]
+    needs: [resolve-checkout, lint, agnostic-checks, codegen-checks, case-gap-issues]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       platforms: ${{ steps.detect.outputs.platforms }}
+      context: ${{ steps.detect.outputs.context }}
+      plan_artifact: ${{ steps.detect.outputs.artifact_name }}
+      hygon_native_host_seed_run: ${{ steps.hygon-seed.outputs.run_id }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout trusted plan code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: control
+          persist-credentials: false
+      - name: Checkout source data
+        uses: actions/checkout@v4
         with:
           repository: ${{ needs.resolve-checkout.outputs.repository }}
           ref: ${{ needs.resolve-checkout.outputs.ref }}
+          path: source
           persist-credentials: false
           fetch-depth: 0
-
-      - name: Install matrix parser dependency
-        run: python -m pip install PyYAML
-
-      # Emits `platforms` as a JSON array of config basenames, narrowed to the
-      # platforms a pull request can affect. Labels take precedence over files.
-      - name: Detect configured platforms
+      - name: Install plan parser
+        run: python -m pip install "PyYAML==6.0.2"
+      - name: Plan selected platforms and execution
         id: detect
         env:
-          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          SOURCE_REPOSITORY: ${{ needs.resolve-checkout.outputs.repository }}
           DISPATCH_PLATFORMS: ${{ inputs.platforms || '' }}
           EVENT_NAME: ${{ github.event_name }}
+          TEST_PROFILE: ${{ github.event_name == 'schedule' && 'nightly' || inputs.profile || 'pr' }}
           BASE_REF: ${{ github.base_ref || 'main' }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          set -euo pipefail
-          PR_LABELS=""
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            PR_LABELS=$(jq -r 'join(",")' <<<"$PR_LABELS_JSON")
-          fi
-
-          python .github/scripts/ci/generate_matrix.py \
-            --event-name "$EVENT_NAME" \
-            --base-ref "$BASE_REF" \
-            --base-sha "$BASE_SHA" \
-            --head-sha "$HEAD_SHA" \
-            --configs-dir .github/configs \
-            --pr-labels "$PR_LABELS" \
-            --dispatch-platforms "$DISPATCH_PLATFORMS" \
-            >> "$GITHUB_OUTPUT"
+        run: >-
+          python control/.github/scripts/flagcicd_plan.py
+          --ci --source source --output flagcicd-plan.json
+      - name: Retain execution plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.detect.outputs.artifact_name }}
+          path: flagcicd-plan.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Find the latest main Hygon compiler cache
+        id: hygon-seed
+        if: contains(fromJSON(steps.detect.outputs.platforms), 'hygon')
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python control/.github/scripts/ci/find_hygon_cache_seed.py
 
   # One hardware pipeline per configured platform. The reusable workflow reads
-  # runner, image, timeout, and test manifest values from that platform config.
+  # runner, image, timeout, and test groups from the validated plan snapshot.
+  #
+  # Let all hardware lanes finish so the PR gate can compare their results.
   platform-pipeline:
     name: Platform pipeline (${{ matrix.platform }})
     needs: [resolve-checkout, discover-platforms]
+    # Check admission before expanding the matrix and requesting any runners.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     strategy:
       fail-fast: false
       matrix:
@@ -181,54 +268,70 @@ jobs:
       FLAGCICD_API_TOKEN: ${{ secrets.FLAGCICD_API_TOKEN }}
     with:
       platform: ${{ matrix.platform }}
+      test_profile: ${{ github.event_name == 'schedule' && 'nightly' || inputs.profile || 'pr' }}
       checkout_repository: ${{ needs.resolve-checkout.outputs.repository }}
       checkout_ref: ${{ needs.resolve-checkout.outputs.ref }}
+      execution_plan_artifact: ${{ needs.discover-platforms.outputs.plan_artifact || 'missing-required-execution-plan' }}
+      execution_plan_context: ${{ needs.discover-platforms.outputs.context }}
+      hygon_native_host_seed_run: ${{ needs.discover-platforms.outputs.hygon_native_host_seed_run }}
 
   # Single required-check gate for branch protection.
   ci-complete:
-    name: CI complete
-    if: always()
+    # GitHub treats skipped jobs as satisfying required contexts. Give the
+    # deferred check its own name so the required context stays pending.
+    name: >-
+      ${{ github.event_name != 'pull_request' && 'CI complete' ||
+          github.event.pull_request.draft == true && 'Draft hardware deferred' ||
+          'PR hardware parity' }}
+    # A ready PR still needs a failing verdict when a required lane is cancelled.
+    if: >-
+      ${{ always() &&
+          (github.event_name == 'pull_request' && github.event.pull_request.draft != true ||
+           github.event_name != 'pull_request' && !cancelled()) }}
+    outputs:
+      base_sha: ${{ needs.resolve-checkout.outputs.base_ref }}
     needs:
       - resolve-checkout
       - lint
       - agnostic-checks
       - codegen-checks
+      - case-gap-issues
       - discover-platforms
       - platform-pipeline
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Verify shared checks and selected platforms passed
+      - name: Checkout trusted report code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Download execution plan
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ${{ needs.discover-platforms.outputs.plan_artifact || 'missing-required-execution-plan' }}
+          path: execution-plan
+      - name: Download platform outcomes
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: flagcicd-platform-*
+          path: platform-reports
+      - name: Aggregate and check planned execution
         env:
-          RESULTS: ${{ toJSON(needs) }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import sys
-
-          jobs = json.loads(os.environ["RESULTS"])
-          errors = []
-          for name in ("resolve-checkout", "lint", "agnostic-checks", "codegen-checks", "discover-platforms"):
-              if jobs[name]["result"] != "success":
-                  errors.append(f"{name}: {jobs[name]['result']}")
-
-          try:
-              selected = json.loads(jobs["discover-platforms"]["outputs"]["platforms"])
-              if not isinstance(selected, list) or not all(isinstance(p, str) for p in selected):
-                  raise ValueError("platforms must be an array of strings")
-          except (KeyError, TypeError, ValueError) as exc:
-              errors.append(f"Invalid platform discovery: {exc}")
-              selected = []
-
-          platform_result = jobs["platform-pipeline"]["result"]
-          if selected and platform_result != "success":
-              errors.append(f"platform-pipeline: {platform_result}")
-          elif not selected and platform_result not in ("success", "skipped"):
-              errors.append(f"platform-pipeline: {platform_result}")
-
-          for error in errors:
-              print(f"::error::{error}")
-          if errors:
-              sys.exit(1)
-          print("Shared checks and all selected platforms passed.")
-          PY
+          GH_TOKEN: ${{ github.token }}
+          FLAGCICD_PLAN: ${{ needs.discover-platforms.outputs.context }}
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: >-
+          python .github/scripts/flagcicd_report.py summary --entry ci --diagnostics
+          --plan-file execution-plan/flagcicd-plan.json
+          --directory platform-reports --output flagcicd-run-summary.json
+      - name: Retain run summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flagcicd-run-summary-${{ github.run_attempt }}
+          path: flagcicd-run-summary.json
+          if-no-files-found: error
+          retention-days: 14

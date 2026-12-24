@@ -2,6 +2,10 @@
 
 #include "python_op_caller.h"
 
+#include "fast_plan.h"
+#include "host_program.h"
+#include "source_host.h"
+
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <torch/csrc/autograd/python_variable.h>
@@ -11,15 +15,44 @@
 #include <ATen/core/ivalue.h>
 #include <c10/core/DeviceGuard.h>
 
+// soft_lowp::Fp8PythonDtype, for the keyword dtypes a decoded FP8 pair carries:
+// python_dtype_for_fp8 on the generic callers below.
+#include "../soft_lowp/format.h"
 #include "runtime/functions.h"
+#ifdef USE_DCU
+#include "runtime/generator.h"
+#include <c10/util/bit_cast.h>
+#include <limits>
+#endif
 
+#include <atomic>
+#include <cstdlib>
 #include <mutex>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace py = pybind11;
 using namespace pybind11::literals;
 
 namespace at::native::flagos {
+
+namespace {
+
+// One counter for every Python op call this process makes; see
+// PythonOpCallsStarted in the header. Atomic because a caller runs on whatever
+// thread dispatched the op.
+std::atomic<uint64_t> python_op_calls{0};
+
+} // namespace
+
+uint64_t PythonOpCallsStarted() {
+  return python_op_calls.load(std::memory_order_relaxed);
+}
+
+void NotePythonOpCall() {
+  python_op_calls.fetch_add(1, std::memory_order_relaxed);
+}
 
 namespace {
 
@@ -84,6 +117,9 @@ struct PythonOpCache {
     return candidate;
   }
 
+  // `name` is a bare function name or a dotted "module.submodule.func", and it
+  // is also the cache key. Callers that reach one function through two
+  // spellings use GetFuncBare below, which keys it under the bare name.
   py::object GetFunc(const char* name) {
     std::lock_guard<std::mutex> lock(init_mutex);
     auto it = func_cache.find(name);
@@ -94,6 +130,9 @@ struct PythonOpCache {
     if (dot == std::string::npos) {
       // Bare name: resolve from the flag_gems.ops module (legacy typed callers).
       func = OpsModule().attr(name);
+    } else if (qual.rfind("torch_fl.", 0) == 0) {
+      auto mod = py::module_::import(qual.substr(0, dot).c_str());
+      func = mod.attr(qual.substr(dot + 1).c_str());
     } else {
       // Dotted qualname "module.submodule.func". codegen freezes the *generic*
       // package path here -- _normalize_flaggems_qualname maps every discovery
@@ -134,7 +173,123 @@ struct PythonOpCache {
     func_cache[name] = func;
     return func;
   }
+
+  // The callable for a keyword-arg call (CallPythonOp_GenericKw and the tuple
+  // form), keyed by the bare function name whichever spelling asks for it. The
+  // generated tables and a hand-written caller can name the same kernel more
+  // than one way ("flag_gems.mm_out" and "flag_gems.ops.mm.mm_out"), and GetFunc
+  // would cache those as separate entries that must be the same callable. Every
+  // caller in this tree passes a qualified name, and both qualifying spellings
+  // of a flag_gems kernel start with "flag_gems", so they take the same path
+  // below and the one cache entry stays right. A bare name carries no qualifier
+  // to classify -- this cache is shared with the TileOPs shims, which must not
+  // import flag_gems on a host that lacks it -- so it resolves from flag_gems.ops
+  // as before.
+  //
+  // A flag_gems target resolves through the active backend first, for the same
+  // reason GetFunc's dotted path does. The generated keyword-arg wrappers were
+  // discovered against the callable `_FULL_CONFIG` held, which is the
+  // vendor-resolved one, so their parameter names are the vendor's -- and the
+  // tuned META their op is handed is the vendor's too. Resolving to the stock
+  // flag_gems.ops implementation is then not "the generic kernel with the same
+  // arguments": it is the generic kernel with a config schema it does not
+  // declare. That is how `mm.out` dies on Ascend (CI 40656617119 at 0a2a74b3):
+  // the Ascend tune config for `mm` carries BLOCK_*/GROUP_M/SPLIT_K/EVEN_K, the
+  // vendor kernel `_ascend.ops.mm` declares them, and
+  // flag_gems/ops/mm.py:mm_kernel_general does not -- so the tuner's own
+  // benchmark run raises "KeyError: 'Keyword argument SPLIT_K was specified but
+  // unrecognised'" from triton's _pack_args before any kernel is compiled.
+  // `mm` itself is unaffected only because it is a dotted call and goes
+  // through GetFunc, which already asks VendorOpByName; the `.out` spelling is
+  // a keyword call and did not.
+  // It is not Ascend-specific: tsingmicro routes mm.out and bmm.out to FlagGems
+  // over the same kind of divergent kernel.
+  //
+  // flag_gems.ops stays the fallback (a few private helpers exist only there),
+  // and a non-flag_gems qualname -- the TileOPs shims -- is left alone, so a
+  // host with TileOPs but no FlagGems still never imports flag_gems here.
+  py::object GetFuncBare(const char* name) {
+    std::lock_guard<std::mutex> lock(init_mutex);
+    std::string qual(name);
+    auto dot = qual.rfind('.');
+    std::string bare = dot == std::string::npos ? qual : qual.substr(dot + 1);
+    auto it = func_cache.find(bare);
+    if (it != func_cache.end()) return it->second;
+    py::object func;
+    if (qual.rfind("flag_gems", 0) == 0) {
+      func = VendorOpByName(bare.c_str());
+    }
+    if (!func) func = OpsModule().attr(bare.c_str());
+    func_cache[bare] = func;
+    return func;
+  }
 };
+
+// torch.dtype objects for the four FP8 scalar types: the resolver the software
+// low-precision path installs (soft_lowp/format.h). It lives here because this
+// file is compiled only with the FlagGems route, is the file that has pybind11,
+// and holds the function cache a keyword-arg call is made through.
+//
+// The path handling exists because importing torch from C++ starts a fresh
+// interpreter into which torch has NOT been imported: `torch` is then whatever
+// sits first on the path, not the torch this process is running on. Its own
+// modules fail to import (`No module named 'torch._strobelight'`) or it is a
+// different build's copy. The sibling directories of torch_fl -- the
+// site-packages holding it and one level above, plus the interpreter home --
+// reach the same install the rest of the process uses. An entry already on the
+// path is left where it is, and the additions are taken back if the import
+// fails.
+namespace {
+
+std::vector<std::string> SiblingDirs(const std::string& module_file) {
+  std::vector<std::string> dirs;
+  auto end = module_file.size();
+  for (int up = 1; up <= 2; ++up) {
+    end = module_file.rfind('/', end == 0 ? 0 : end - 1);
+    if (end == std::string::npos) return dirs;
+    dirs.push_back(module_file.substr(0, end));
+  }
+  if (const char* home = std::getenv("PYTHONHOME")) {
+    dirs.push_back(std::string(home) + "/lib");
+  }
+  return dirs;
+}
+
+void* Fp8DtypeObjectImpl(c10::ScalarType dtype) {
+  const char* name = nullptr;
+  switch (dtype) {
+    case c10::kFloat8_e4m3fn:   name = "float8_e4m3fn"; break;
+    case c10::kFloat8_e5m2:     name = "float8_e5m2"; break;
+    case c10::kFloat8_e4m3fnuz: name = "float8_e4m3fnuz"; break;
+    case c10::kFloat8_e5m2fnuz: name = "float8_e5m2fnuz"; break;
+    default:                    return nullptr;
+  }
+  // Resolution of a dtype object is not a routed op, so it takes the GIL but
+  // does not count as a Python op call.
+  py::gil_scoped_acquire gil;
+  static py::object cached;
+  if (!cached) {
+    py::object torch_fl = py::module_::import("torch_fl");
+    py::object sys_path = py::module_::import("sys").attr("path");
+    std::size_t added = 0;
+    for (const auto& dir :
+         SiblingDirs(torch_fl.attr("__file__").cast<std::string>())) {
+      if (!sys_path.attr("__contains__")(dir).cast<bool>()) {
+        sys_path.attr("insert")(0, dir);
+        ++added;
+      }
+    }
+    try {
+      cached = py::module_::import("torch").attr(name);
+    } catch (...) {
+      sys_path.attr("__delitem__")(py::slice(0, static_cast<py::ssize_t>(added), 1));
+      throw;
+    }
+  }
+  return cached.ptr();
+}
+
+} // namespace
 
 PythonOpCache& GetCache() {
   // Intentionally leaked: prevent destructor from running after Python
@@ -142,6 +297,15 @@ PythonOpCache& GetCache() {
   static PythonOpCache* cache = new PythonOpCache();
   return *cache;
 }
+
+// Every caller below constructs one, which is what keeps PythonOpCallsStarted a
+// count of calls: a call can resolve a FlagGems callable (the lookup is cached
+// per process, on first use), so the count has to start before anything is
+// looked up, and it does not matter which caller did the looking.
+class CallScope {
+ public:
+  CallScope() { NotePythonOpCall(); }
+};
 
 // Resolve the flagos device a factory call should produce on.
 //
@@ -292,6 +456,13 @@ py::object OptionalIntArrayRefToPython(at::OptionalIntArrayRef arr) {
 // FlagGems instead of returning a real tensor for a complex request.
 py::object OptionalDtypeToPython(std::optional<at::ScalarType> dtype) {
   if (!dtype.has_value()) return py::none();
+  // A decoded low-precision pair carries one of the four FP8 dtypes to every
+  // route that takes its dtype -- a FlagGems keyword and the dedicated
+  // dtype-conversion callers alike -- so the FP8 objects are named here rather
+  // than at each of those calls.
+  if (void* fp8 = soft_lowp::Fp8PythonDtype(*dtype)) {
+    return py::reinterpret_borrow<py::object>(static_cast<PyObject*>(fp8));
+  }
   // Import torch and get the dtype object
   static py::module_ torch_mod = py::module_::import("torch");
   switch (*dtype) {
@@ -315,6 +486,23 @@ py::object OptionalDtypeToPython(std::optional<at::ScalarType> dtype) {
                   "default dtype");
       return py::none();  // unreachable: TORCH_CHECK above always throws
   }
+}
+
+// Registered at load rather than linked directly, so a build that compiles the
+// software path without this module still links: it keeps its ordinary dtypes,
+// and handing an FP8 dtype to Python is the error it was before.
+const bool fp8_dtype_resolver_registered = [] {
+  soft_lowp::RegisterFp8DtypeResolver(&Fp8DtypeObjectImpl);
+  return true;
+}();
+
+// The FP8 keyword dtype for a call that opted in (python_dtype_for_fp8): the
+// resolver above when it has one, the strict conversion otherwise.
+py::object KeywordDtype(at::ScalarType dtype, bool python_dtype_for_fp8) {
+  void* fp8 = python_dtype_for_fp8 ? soft_lowp::Fp8PythonDtype(dtype) : nullptr;
+  return fp8 != nullptr ? py::reinterpret_borrow<py::object>(
+                             static_cast<PyObject*>(fp8))
+                        : OptionalDtypeToPython(dtype);
 }
 
 // Convert a single IValue to a Python object, covering the argument types the
@@ -366,6 +554,18 @@ py::object IValueToPython(const c10::IValue& val, const char* func_name) {
       t.append(TensorToPython(list.get(j)));
     }
     return std::move(t);
+  } else if (val.isOptionalTensorList()) {
+    auto list = val.toOptionalTensorList();
+    py::list t;
+    for (size_t j = 0; j < list.size(); ++j) {
+      const auto tensor = list.get(j);
+      if (tensor && tensor->defined()) {
+        t.append(TensorToPython(*tensor));
+      } else {
+        t.append(py::none());
+      }
+    }
+    return std::move(t);
   }
   TORCH_CHECK(false, "Unsupported IValue type in generic FlagGems caller for op: ",
               func_name);
@@ -380,139 +580,108 @@ py::tuple BuildPyArgs(const std::vector<c10::IValue>& args, const char* func_nam
   return py_args;
 }
 
+// Called only on a native guard miss, after the original invocation succeeded.
+// The observer serializes metadata, never caller data or input pointers.
+void ObserveHostProgram(const char* name, const std::vector<c10::IValue>& args,
+                        const std::vector<PyKwarg>& kwargs, int64_t outputs,
+                        const py::object& func, const py::tuple& py_args,
+                        const py::dict& py_kwargs) {
+  if (!HostProgramsEnabled()) return;
+  auto key = HostProgramKey(name, args, kwargs, outputs);
+  if (key.empty()) return;
+  // Like PythonOpCache, this process-lifetime reference must not DECREF after
+  // CPython has finalized the interpreter.
+  static auto* observer = new py::object(
+      py::module_::import("torch_fl.host_compiler").attr("_observe"));
+  (*observer)(key, func, py_args, py_kwargs, outputs);
+}
+
 } // namespace
 
 at::Tensor CallPythonOp_T(const char* func_name, const at::Tensor& self) {
-  auto& cache = GetCache();
-  cache.EnsureInitialized();
-  const c10::OptionalDeviceGuard device_guard(DeviceOfFirst(self));
-  py::gil_scoped_acquire gil;
-  auto func = cache.GetFunc(func_name);
-  py::object result = func(TensorToPython(self));
-  return PythonToTensor(result);
+  return CallPythonOp_Generic(func_name, {self});
 }
 
 at::Tensor& CallPythonOp_T_inplace(const char* func_name, at::Tensor& self) {
-  auto& cache = GetCache();
-  cache.EnsureInitialized();
-  const c10::OptionalDeviceGuard device_guard(DeviceOfFirst(self));
-  py::gil_scoped_acquire gil;
-  auto func = cache.GetFunc(func_name);
-  func(TensorToPython(self));
+  CallPythonOp_Generic(func_name, {self});
   return self;
 }
 
 at::Tensor CallPythonOp_TT(const char* func_name, const at::Tensor& a, const at::Tensor& b) {
-  auto& cache = GetCache();
-  cache.EnsureInitialized();
-  const c10::OptionalDeviceGuard device_guard(DeviceOfFirst(a, b));
-  py::gil_scoped_acquire gil;
-  auto func = cache.GetFunc(func_name);
-  py::object result = func(TensorToPython(a), TensorToPython(b));
-  return PythonToTensor(result);
+  return CallPythonOp_Generic(func_name, {a, b});
 }
 
 at::Tensor CallPythonOp_TTS(const char* func_name, const at::Tensor& a, const at::Tensor& b, const at::Scalar& alpha) {
-  auto& cache = GetCache();
-  cache.EnsureInitialized();
-  const c10::OptionalDeviceGuard device_guard(DeviceOfFirst(a, b));
-  py::gil_scoped_acquire gil;
-  auto func = cache.GetFunc(func_name);
-  py::object result = func(TensorToPython(a), TensorToPython(b), "alpha"_a = ScalarToPython(alpha));
-  return PythonToTensor(result);
+  return CallPythonOp_GenericKw(func_name, {a, b}, {PyKwarg{"alpha", alpha}});
 }
 
 at::Tensor CallPythonOp_TS(const char* func_name, const at::Tensor& self, const at::Scalar& other) {
-  auto& cache = GetCache();
-  cache.EnsureInitialized();
-  const c10::OptionalDeviceGuard device_guard(DeviceOfFirst(self));
-  py::gil_scoped_acquire gil;
-  auto func = cache.GetFunc(func_name);
-  py::object result = func(TensorToPython(self), ScalarToPython(other));
-  return PythonToTensor(result);
+  return CallPythonOp_Generic(func_name, {self, other});
 }
 
 at::Tensor CallPythonOp_TIB(const char* func_name, const at::Tensor& self, int64_t dim, bool flag) {
-  auto& cache = GetCache();
-  cache.EnsureInitialized();
-  const c10::OptionalDeviceGuard device_guard(DeviceOfFirst(self));
-  py::gil_scoped_acquire gil;
-  auto func = cache.GetFunc(func_name);
-  py::object result = func(TensorToPython(self), py::int_(dim), py::bool_(flag));
-  return PythonToTensor(result);
+  return CallPythonOp_Generic(func_name, {self, dim, flag});
 }
 
 at::Tensor CallPythonOp_TOIB(const char* func_name, const at::Tensor& self,
                               at::OptionalIntArrayRef dim, bool keepdim,
                               std::optional<at::ScalarType> dtype) {
-  auto& cache = GetCache();
-  cache.EnsureInitialized();
-  const c10::OptionalDeviceGuard device_guard(DeviceOfFirst(self));
-  py::gil_scoped_acquire gil;
-  auto func = cache.GetFunc(func_name);
-  py::object result = func(
-      TensorToPython(self),
-      OptionalIntArrayRefToPython(dim),
-      py::bool_(keepdim),
-      "dtype"_a = OptionalDtypeToPython(dtype));
-  return PythonToTensor(result);
+  c10::IValue dims = dim ? c10::IValue(dim->vec()) : c10::IValue();
+  return CallPythonOp_GenericKw(func_name, {self, dims, keepdim},
+      {PyKwarg{"dtype", dtype ? c10::IValue(static_cast<int64_t>(*dtype)) : c10::IValue(), true, !dtype}});
 }
 
 at::Tensor CallPythonOp_TTT(const char* func_name, const at::Tensor& a, const at::Tensor& b, const at::Tensor& c) {
-  auto& cache = GetCache();
-  cache.EnsureInitialized();
-  const c10::OptionalDeviceGuard device_guard(DeviceOfFirst(a, b, c));
-  py::gil_scoped_acquire gil;
-  auto func = cache.GetFunc(func_name);
-  py::object result = func(TensorToPython(a), TensorToPython(b), TensorToPython(c));
-  return PythonToTensor(result);
+  return CallPythonOp_Generic(func_name, {a, b, c});
 }
 
 at::Tensor CallPythonOp_TD(const char* func_name, const at::Tensor& self,
                             std::optional<at::ScalarType> dtype) {
-  auto& cache = GetCache();
-  cache.EnsureInitialized();
-  const c10::OptionalDeviceGuard device_guard(DeviceOfFirst(self));
-  py::gil_scoped_acquire gil;
-  auto func = cache.GetFunc(func_name);
-  py::object result = func(TensorToPython(self), "dtype"_a = OptionalDtypeToPython(dtype));
-  return PythonToTensor(result);
+  return CallPythonOp_GenericKw(func_name, {self},
+      {PyKwarg{"dtype", dtype ? c10::IValue(static_cast<int64_t>(*dtype)) : c10::IValue(), true, !dtype}});
 }
 
 at::Tensor CallPythonOp_ListI(const char* func_name,
                               const at::ITensorListRef& tensors, int64_t dim) {
-  auto& cache = GetCache();
-  cache.EnsureInitialized();
-  std::optional<c10::Device> list_dev;
-  for (const auto& t : tensors) {
-    if ((list_dev = DeviceOfTensor(t))) break;
-  }
-  const c10::OptionalDeviceGuard device_guard(list_dev);
-  py::gil_scoped_acquire gil;
-  auto func = cache.GetFunc(func_name);
-  py::list py_tensors;
-  for (const auto& t : tensors) {
-    py_tensors.append(TensorToPython(t));
-  }
-  py::object result = func(py_tensors, py::int_(dim));
-  return PythonToTensor(result);
+  std::vector<at::Tensor> values;
+  for (const auto& t : tensors) values.push_back(t);
+  return CallPythonOp_Generic(func_name, {values, dim});
 }
 
 at::Tensor CallPythonOp_Embedding(const char* func_name, const at::Tensor& weight,
                                   const at::Tensor& indices, int64_t padding_idx,
                                   bool scale_grad_by_freq, bool sparse) {
-  auto& cache = GetCache();
-  cache.EnsureInitialized();
-  const c10::OptionalDeviceGuard device_guard(DeviceOfFirst(weight, indices));
-  py::gil_scoped_acquire gil;
-  auto func = cache.GetFunc(func_name);
-  py::object result = func(
-      TensorToPython(weight), TensorToPython(indices),
-      py::int_(padding_idx), py::bool_(scale_grad_by_freq), py::bool_(sparse));
-  return PythonToTensor(result);
+  return CallPythonOp_Generic(func_name, {weight, indices, padding_idx, scale_grad_by_freq, sparse});
+}
+
+at::Tensor CallPythonOp_Generic(const char* func_name,
+                                std::initializer_list<c10::IValue> args) {
+  at::Tensor result;
+  if(TrySourceHostTensor(func_name,c10::ArrayRef<c10::IValue>(args),{},result))return result;
+  return CallPythonOp_Generic(func_name,std::vector<c10::IValue>(args));
+}
+
+at::Tensor CallPythonOp_GenericKw(const char* func_name,
+                                  std::initializer_list<c10::IValue> args,
+                                  std::initializer_list<PyKwarg> kwargs,
+                                  bool python_dtype_for_fp8) {
+  at::Tensor result;
+  if(TrySourceHostTensor(func_name,c10::ArrayRef<c10::IValue>(args),c10::ArrayRef<PyKwarg>(kwargs),result))return result;
+  return CallPythonOp_GenericKw(func_name,std::vector<c10::IValue>(args),
+                                std::vector<PyKwarg>(kwargs),python_dtype_for_fp8);
 }
 
 at::Tensor CallPythonOp_Generic(const char* func_name, const std::vector<c10::IValue>& args) {
+  std::vector<at::Tensor> native;
+  if (TrySourceHost(func_name, args, {}, 1, native)) return native[0];
+  if (TryHostProgram(func_name, args, {}, 1, native)) return native[0];
+  // Preserve the older opt-in API outside host-compiler mode. Host compilation
+  // never consults captured plans, including on a native guard miss.
+  if (!HostProgramsEnabled() && HasFastPlan(func_name)) {
+    auto replayed = TryFastReplay(func_name, args);
+    if (replayed.defined()) return replayed;
+  }
+  const CallScope call;
   auto& cache = GetCache();
   cache.EnsureInitialized();
   const c10::OptionalDeviceGuard device_guard(DeviceOfArgs(args));
@@ -520,7 +689,9 @@ at::Tensor CallPythonOp_Generic(const char* func_name, const std::vector<c10::IV
   py::gil_scoped_acquire gil;
   auto func = cache.GetFunc(func_name);
   py::tuple py_args = BuildPyArgs(args, func_name);
-  return PythonToTensor(func(*py_args));
+  auto result = func(*py_args);
+  ObserveHostProgram(func_name, args, {}, 1, func, py_args, py::dict());
+  return PythonToTensor(result);
 }
 
 namespace {
@@ -528,14 +699,18 @@ namespace {
 // Build the **kwargs dict for a keyword-arg call. `is_dtype` kwargs convert the
 // int ScalarType payload to a torch.dtype (see PyKwarg); `is_none` kwargs pass
 // Python None (an absent optional the IValue can't otherwise represent).
-py::dict BuildPyKwargs(const std::vector<PyKwarg>& kwargs, const char* func_name) {
+//
+// `python_dtype_for_fp8` sends the four FP8 types to soft_lowp::Fp8PythonDtype
+// instead of raising; no other dtype is affected, and nothing else turns it on.
+py::dict BuildPyKwargs(const std::vector<PyKwarg>& kwargs, const char* func_name,
+                       bool python_dtype_for_fp8) {
   py::dict d;
   for (const auto& kw : kwargs) {
     if (kw.is_none) {
       d[kw.name] = py::none();
     } else if (kw.is_dtype) {
-      d[kw.name] = OptionalDtypeToPython(
-          static_cast<at::ScalarType>(kw.value.toInt()));
+      d[kw.name] = KeywordDtype(
+          static_cast<at::ScalarType>(kw.value.toInt()), python_dtype_for_fp8);
     } else {
       d[kw.name] = IValueToPython(kw.value, func_name);
     }
@@ -547,22 +722,30 @@ py::dict BuildPyKwargs(const std::vector<PyKwarg>& kwargs, const char* func_name
 
 at::Tensor CallPythonOp_GenericKw(const char* func_name,
                                   const std::vector<c10::IValue>& args,
-                                  const std::vector<PyKwarg>& kwargs) {
+                                  const std::vector<PyKwarg>& kwargs,
+                                  bool python_dtype_for_fp8) {
+  std::vector<at::Tensor> native;
+  if (TrySourceHost(func_name, args, kwargs, 1, native)) return native[0];
+  if (TryHostProgram(func_name, args, kwargs, 1, native)) return native[0];
+  const CallScope call;
   auto& cache = GetCache();
   cache.EnsureInitialized();
   const c10::OptionalDeviceGuard device_guard(DeviceOfArgs(args));
 
   py::gil_scoped_acquire gil;
-  auto func = cache.GetFunc(func_name);
+  auto func = cache.GetFuncBare(func_name);
   py::tuple py_args = BuildPyArgs(args, func_name);
-  py::dict py_kwargs = BuildPyKwargs(kwargs, func_name);
-  return PythonToTensor(func(*py_args, **py_kwargs));
+  py::dict py_kwargs = BuildPyKwargs(kwargs, func_name, python_dtype_for_fp8);
+  auto result = func(*py_args, **py_kwargs);
+  ObserveHostProgram(func_name, args, kwargs, 1, func, py_args, py_kwargs);
+  return PythonToTensor(result);
 }
 
 at::Tensor CallPythonOp_Factory(const char* func_name,
                                 const std::vector<c10::IValue>& args,
                                 std::optional<at::ScalarType> dtype,
                                 std::optional<at::Device> device) {
+  const CallScope call;
   auto& cache = GetCache();
   cache.EnsureInitialized();
   // Set the device before entering Python: gems' internal torch.empty and the
@@ -594,6 +777,7 @@ at::Tensor CallPythonOp_LikeFactory(const char* func_name,
                                     const std::vector<c10::IValue>& args,
                                     std::optional<at::ScalarType> dtype,
                                     std::optional<at::Device> device) {
+  const CallScope call;
   auto& cache = GetCache();
   cache.EnsureInitialized();
   // For *_like, an absent device means "same as self" (not "current device"), so
@@ -630,8 +814,41 @@ at::Tensor CallPythonOp_LikeFactory(const char* func_name,
   return PythonToTensor(result);
 }
 
+#ifdef USE_DCU
+at::Tensor& HygonUniformWithGenerator(at::Tensor& self, double from, double to,
+                                       at::Generator generator) {
+  const auto source = generator.device();
+  TORCH_CHECK(source.is_privateuseone() || source.is_cuda(),
+              "Expected a CUDA or flagos generator, but found ", source);
+  TORCH_CHECK(!source.has_index() || source.index() == self.get_device(),
+              "Expected a generator for ", self.device(), ", but found ", source);
+  if (self.numel() == 0) return self;
+
+  uint64_t seed;
+  uint64_t offset = 0;
+  if (source.is_privateuseone()) {
+    seed = c10::flagos::ReserveSeed(generator, self.get_device());
+  } else {
+    // The published kernel generates four values per counter. CUDA generator
+    // offsets must advance in multiples of four, including for a partial block.
+    const uint64_t increment = ((static_cast<uint64_t>(self.numel()) + 15) / 16) * 4;
+    std::lock_guard<std::mutex> lock(generator.mutex());
+    seed = generator.current_seed();
+    offset = generator.get_offset();
+    TORCH_CHECK(offset <= std::numeric_limits<uint64_t>::max() - increment,
+                "Philox offset overflow");
+    generator.set_offset(offset + increment);
+  }
+  CallPythonOp_Generic("torch_fl.compat.flaggems.random.fill_uniform",
+                       {self, from, to, c10::bit_cast<int64_t>(seed),
+                        c10::bit_cast<int64_t>(offset)});
+  return self;
+}
+#endif
+
 at::Tensor CallPythonOp_RandomInplace(const char* func_name,
                                       const std::vector<c10::IValue>& args) {
+  const CallScope call;
   auto& cache = GetCache();
   cache.EnsureInitialized();
   const c10::OptionalDeviceGuard device_guard(DeviceOfArgs(args));
@@ -648,16 +865,21 @@ at::Tensor CallPythonOp_RandomInplace(const char* func_name,
 
 std::vector<at::Tensor> CallPythonOp_GenericKwTuple(
     const char* func_name, const std::vector<c10::IValue>& args,
-    const std::vector<PyKwarg>& kwargs, int64_t n) {
+    const std::vector<PyKwarg>& kwargs, int64_t n, bool python_dtype_for_fp8) {
+  std::vector<at::Tensor> native;
+  if (TrySourceHost(func_name, args, kwargs, n, native)) return native;
+  if (TryHostProgram(func_name, args, kwargs, n, native)) return native;
+  const CallScope call;
   auto& cache = GetCache();
   cache.EnsureInitialized();
   const c10::OptionalDeviceGuard device_guard(DeviceOfArgs(args));
 
   py::gil_scoped_acquire gil;
-  auto func = cache.GetFunc(func_name);
+  auto func = cache.GetFuncBare(func_name);
   py::tuple py_args = BuildPyArgs(args, func_name);
-  py::dict py_kwargs = BuildPyKwargs(kwargs, func_name);
+  py::dict py_kwargs = BuildPyKwargs(kwargs, func_name, python_dtype_for_fp8);
   py::object result = func(*py_args, **py_kwargs);
+  ObserveHostProgram(func_name, args, kwargs, n, func, py_args, py_kwargs);
 
   py::sequence seq = py::reinterpret_borrow<py::sequence>(result);
   TORCH_CHECK(static_cast<int64_t>(py::len(seq)) == n,
@@ -673,6 +895,10 @@ std::vector<at::Tensor> CallPythonOp_GenericKwTuple(
 
 std::vector<at::Tensor> CallPythonOp_GenericTuple(
     const char* func_name, const std::vector<c10::IValue>& args, int64_t n) {
+  std::vector<at::Tensor> native;
+  if (TrySourceHost(func_name, args, {}, n, native)) return native;
+  if (TryHostProgram(func_name, args, {}, n, native)) return native;
+  const CallScope call;
   auto& cache = GetCache();
   cache.EnsureInitialized();
   const c10::OptionalDeviceGuard device_guard(DeviceOfArgs(args));
@@ -681,6 +907,7 @@ std::vector<at::Tensor> CallPythonOp_GenericTuple(
   auto func = cache.GetFunc(func_name);
   py::tuple py_args = BuildPyArgs(args, func_name);
   py::object result = func(*py_args);
+  ObserveHostProgram(func_name, args, {}, n, func, py_args, py::dict());
 
   // FlagGems tuple-returning ops give back a tuple/list of Tensors (some may be
   // None, e.g. an optional running-stats output); map None -> undefined Tensor.
@@ -696,7 +923,7 @@ std::vector<at::Tensor> CallPythonOp_GenericTuple(
   return out;
 }
 
-at::Generator GetFlagosDefaultCudaGenerator(int64_t device_index) {
+FLAGOS_EXPORT at::Generator GetFlagosDefaultCudaGenerator(int64_t device_index) {
   static std::mutex cache_mu;
   static std::unordered_map<int64_t, at::Generator> gen_cache;
   {

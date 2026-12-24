@@ -27,11 +27,13 @@ tests and stays silent when none of them ran.
 Run: pytest tests/unit/test_runtime_conformance_report.py -v
 """
 
+import ast
 import importlib.util
 import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -117,7 +119,7 @@ def test_count_outcomes_ignores_other_selections():
 
 
 def _load_runtime_caps(tmp_path, monkeypatch, routes):
-    conf = tmp_path / "backends_mps.conf"
+    conf = tmp_path / "backends_apple.conf"
     conf.write_text(
         "".join(f"{op} = {value}\n" for op, value in routes.items()),
         encoding="utf-8",
@@ -144,7 +146,7 @@ def test_effective_route_separates_an_unimplemented_op_from_a_missing_one(
     runtime_caps = _load_runtime_caps(
         tmp_path,
         monkeypatch,
-        {"add.Tensor": "mps", "cat": "none"},
+        {"add.Tensor": "apple", "cat": "none"},
     )
     assert runtime_caps.effective_route("add.Tensor") == ("mps", "routed")
     assert runtime_caps.effective_route("cat") == (None, "unimplemented")
@@ -156,7 +158,7 @@ def test_unimplemented_ops_retain_their_names_and_missing_routes_still_fail(
     tmp_path, monkeypatch
 ):
     routes = {
-        op: "none" if op in {"cat", "embedding", "where.self"} else "mps"
+        op: "none" if op in {"cat", "embedding", "where.self"} else "apple"
         for op in _RUNTIME_OPS
     }
     runtime_caps = _load_runtime_caps(tmp_path, monkeypatch, routes)
@@ -175,9 +177,83 @@ def test_effective_route_does_not_translate_an_empty_conf_value(tmp_path, monkey
     runtime_caps = _load_runtime_caps(
         tmp_path,
         monkeypatch,
-        {"add.Tensor": "mps", "cat": ""},
+        {"add.Tensor": "apple", "cat": ""},
     )
     assert runtime_caps.effective_route("cat") == ("", "routed")
+
+
+def test_base_route_probes_do_not_match_configured_dtype_clauses(monkeypatch):
+    """A base-route assertion must stay valid for every shipped precision policy."""
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    import torch
+    from torch.utils._pytree import tree_leaves
+
+    from runtime_probe import _CHILD_SRC
+
+    seen = set()
+
+    class RecordInputs:
+        def __init__(self, operation):
+            self.operation = operation
+
+        def __getattr__(self, name):
+            return RecordInputs(getattr(self.operation, name))
+
+        def __call__(self, *args, **kwargs):
+            for value in tree_leaves((args, kwargs)):
+                if isinstance(value, torch.Tensor):
+                    assert value.device.type == "cpu"
+                    type_name = value.type().rsplit(".", 1)[-1]
+                    seen.add(type_name[: -len("Tensor")].lower())
+            return self.operation(*args, **kwargs)
+
+    class CpuTorch:
+        ops = SimpleNamespace(aten=RecordInputs(torch.ops.aten))
+
+        def __getattr__(self, name):
+            return getattr(torch, name)
+
+        @staticmethod
+        def manual_seed(seed):
+            return torch.random.default_generator.manual_seed(seed)
+
+    program = ast.parse(_CHILD_SRC)
+    builders = ast.Module(
+        body=[
+            node
+            for node in program.body
+            if isinstance(node, ast.FunctionDef) and node.name in {"_randn", "_run_one"}
+        ],
+        type_ignores=[],
+    )
+    namespace = {"torch": CpuTorch(), "_DEVICE": "cpu"}
+    exec(compile(builders, "<runtime-probe-inputs>", "exec"), namespace)
+    inputs = {}
+    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+        for op in _RUNTIME_OPS:
+            seen.clear()
+            namespace["_run_one"](op)
+            assert seen, f"{op} did not expose any tensor operands"
+            inputs[op] = frozenset(seen)
+
+    conflicts = []
+    for conf in (_REPO_ROOT / "torch_fl" / "configs").glob("backends_*.conf"):
+        for line in conf.read_text().splitlines():
+            op, separator, spec = line.split("#", 1)[0].partition("=")
+            op = op.strip()
+            if not separator or op not in inputs:
+                continue
+            for clause in spec.split(";")[1:]:
+                dtypes, _, backend = clause.partition(":")
+                matched = inputs[op].intersection(
+                    dtype.strip().lower() for dtype in dtypes.split(",")
+                )
+                if matched:
+                    conflicts.append((conf.name, op, sorted(matched), backend.strip()))
+    assert not conflicts, (
+        "Base-route probes match dtype-specific precision clauses; exercise an "
+        f"unmatched dtype and retain the dedicated dtype-route tests: {conflicts}"
+    )
 
 
 def _write_tree(root, *, runtime_tests, other_tests):
@@ -192,7 +268,7 @@ def _write_tree(root, *, runtime_tests, other_tests):
     )
     (root / "stub_torch_fl.py").write_text(
         "def backend_config_path():\n"
-        "    return 'backends_mps.conf'\n"
+        "    return 'backends_apple.conf'\n"
         "\n"
         "\n"
         "class _env:\n"
@@ -212,7 +288,7 @@ def _write_tree(root, *, runtime_tests, other_tests):
     (root / "pyproject.toml").write_text(
         '[tool.pytest.ini_options]\nmarkers = ["multi_device: probe marker"]\n'
     )
-    conf = root / "backends_mps.conf"
+    conf = root / "backends_apple.conf"
     conf.write_text(
         "".join(
             f"{op} = {'none' if op in {'cat', 'embedding', 'where.self'} else 'mps'}\n"
@@ -321,11 +397,13 @@ def test_unimplemented_routes_are_named_in_the_report(conformance_tree):
     report = _run_pytest(conformance_tree, "tests/integration/runtime", "-s")
     assert report.returncode == 0, report.stdout + report.stderr
     line = next(row for row in report.stdout.splitlines() if row.startswith(_LINE))
-    assert "accel=mps" in line
+    assert "accel=apple" in line
     assert "ops_total=10 ops_routed=7 ops_none=3" in line
     assert "RUNTIME-COVERAGE unimplemented=cat,embedding,where.self" in (report.stdout)
     report_json = json.loads(
-        (conformance_tree / "runtime-conformance-mps.json").read_text(encoding="utf-8")
+        (conformance_tree / "runtime-conformance-apple.json").read_text(
+            encoding="utf-8"
+        )
     )
     assert report_json["ops_none"] == 3
     assert report_json["unimplemented_ops"] == ["cat", "embedding", "where.self"]

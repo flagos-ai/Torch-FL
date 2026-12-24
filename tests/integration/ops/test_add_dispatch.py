@@ -33,7 +33,13 @@ import pytest
 import torch
 import torch_fl  # noqa: F401
 
-from backend_conf import routed_backend, routed_backend_or_none
+from backend_conf import (
+    _OVERRIDE_UNSERVED,
+    override_is_logged,
+    route_is_served,
+    routed_backend,
+    routed_backend_or_none,
+)
 
 
 DEVICE = "flagos:0"
@@ -94,25 +100,14 @@ class TestAddTensorCorrectness:
         ref = a.cpu() + b.cpu()
         torch.testing.assert_close(out.cpu(), ref, rtol=1e-4, atol=1e-4)
 
-    @pytest.mark.cuda
-    def test_add_matches_cuda(self):
-        if not torch.cuda.is_available():
-            pytest.skip("CUDA not available")
-        torch.manual_seed(3)
-        a_cuda = torch.randn(64, 64, device="cuda:0")
-        b_cuda = torch.randn(64, 64, device="cuda:0")
-        ref = torch.add(a_cuda, b_cuda)
-        a = a_cuda.to(DEVICE)
-        b = b_cuda.to(DEVICE)
-        out = torch.add(a, b)
-        torch.testing.assert_close(out.cpu(), ref.cpu(), rtol=1e-4, atol=1e-4)
-
 
 class TestAddTensorDispatch:
     """Verify dispatch routing for add.Tensor op."""
 
     @pytest.mark.flaggems_python
     def test_dispatch_log_flaggems_python(self):
+        if not override_is_logged("add.Tensor", "flaggems_python"):
+            pytest.skip(_OVERRIDE_UNSERVED)
         result = _run_add_subprocess(
             {
                 "FLAGOS_LOG": "dispatch",
@@ -139,21 +134,18 @@ class TestAddTensorDispatch:
         conf deliberately leaves the op unaccelerated the case skips, the same
         containment ``test_bmm_dispatch.py`` uses.
         """
-        if routed_backend_or_none("add.Tensor") is None:
+        expected = routed_backend_or_none("add.Tensor")
+        if expected is None:
             pytest.skip("add.Tensor does not take an accelerated route here")
+        if not route_is_served("add.Tensor"):
+            pytest.skip(
+                f"this wheel did not compile the `{expected}` route the conf "
+                "names, so the op is unregistered and logs no dispatch"
+            )
         result = _run_add_subprocess({"FLAGOS_LOG": "dispatch"})
         assert result.returncode == 0, f"Failed:\n{result.stderr}"
         expected = routed_backend("add.Tensor")
         assert f"[flagos dispatch] add.Tensor -> {expected}" in result.stderr
-
-    @pytest.mark.cuda
-    @pytest.mark.main_ops
-    def test_dispatch_log_cuda_override(self):
-        result = _run_add_subprocess(
-            {"FLAGOS_LOG": "dispatch", "FLAGOS_OP_add__Tensor": "cuda"}
-        )
-        assert result.returncode == 0
-        assert "[flagos dispatch] add.Tensor -> cuda" in result.stderr
 
     @pytest.mark.ascend
     def test_dispatch_log_ascend(self):

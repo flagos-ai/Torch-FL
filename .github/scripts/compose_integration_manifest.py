@@ -27,11 +27,9 @@ one platform ran look like a step every platform ran; here the deviation is a
 `platforms:` key in one file, and how much is still per-platform is a number
 the loader prints on every run.
 
-Input is JSON, not YAML: this runs in the loader job on ubuntu-latest, where
-`yq` is already the YAML reader, and the vendor images are not required to
-carry a Python YAML module. The parsing side of the seam is `yq -o=json`; this
-side is the standard library alone, so it can also be imported by the unit
-tests that hold the manifest's invariants.
+The composer uses only the standard library. The shared platform parser calls
+it with decoded YAML data on a CPU runner; the JSON CLI remains useful for
+local inspection and boundary tests. Vendor images need no YAML dependency.
 """
 
 import argparse
@@ -43,6 +41,7 @@ from pathlib import Path
 # The one substitution the composer performs. Anything else that looks like a
 # variable belongs to the shell on the hardware runner.
 DISPLAY_NAME_TOKEN = "{{display_name}}"
+SUPPORTED_PROFILES = ("pr", "nightly")
 
 _ENTRY_KEYS = {
     "id",
@@ -51,11 +50,22 @@ _ENTRY_KEYS = {
     "platforms",
     "environment",
     "environment_from_config",
+    "profiles",
+    "min_passed",
 }
 
 
 class ManifestError(Exception):
     """A manifest or platform config that cannot be composed."""
+
+
+def validate_profile(profile):
+    """Apply the shared functional-profile policy before selecting work."""
+    if profile not in SUPPORTED_PROFILES:
+        raise ValueError(
+            "weekly is reserved; supported profiles are "
+            + " and ".join(SUPPORTED_PROFILES)
+        )
 
 
 def known_platforms(config_dir) -> list[str]:
@@ -84,6 +94,7 @@ def _require_string(value, field):
 
 
 def _entry_platforms(entry, known):
+    """The configured platforms for the step."""
     platforms = entry.get("platforms")
     if platforms is None:
         return list(known)
@@ -97,18 +108,11 @@ def _entry_platforms(entry, known):
                 f"step {entry.get('id')!r}: platforms names {platform!r}, which is "
                 f"not a platform config; known platforms are {', '.join(known)}"
             )
-    if len(set(platforms)) != len(platforms):
-        raise ManifestError(f"step {entry.get('id')!r}: platforms repeats a platform")
     return list(platforms)
 
 
 def validate_manifest(manifest, known):
-    """Check the manifest's shape and return its entries.
-
-    The invariants that matter: every entry is complete, a step's variants sit
-    together and never overlap (a platform that got the same step twice would
-    run it twice, silently), and every entry names a platform that exists.
-    """
+    """Check the entries and return their order and platform assignments."""
     if not isinstance(manifest, dict):
         raise ManifestError("the manifest must be a mapping with a steps list")
     steps = manifest.get("steps")
@@ -125,10 +129,32 @@ def validate_manifest(manifest, known):
             raise ManifestError(
                 f"steps[{index}] has unknown key(s): {', '.join(sorted(unknown))}"
             )
-        step_id = _require_string(entry.get("id"), f"steps[{index}].id")
+        step_id = _require_string(entry.get("id"), "id")
+        platform_list = entry.get("platforms")
+        if isinstance(platform_list, list) and len(set(platform_list)) != len(
+            platform_list
+        ):
+            raise ManifestError(
+                f"steps[{index}].platforms repeats {entry.get('id')!r}'s platform"
+            )
         _require_string(entry.get("name"), f"steps[{index}].name")
         _require_string(entry.get("command"), f"steps[{index}].command")
         platforms = _entry_platforms(entry, known)
+        minimum = entry.get("min_passed", 0)
+        if not isinstance(minimum, int) or isinstance(minimum, bool) or minimum < 0:
+            raise ManifestError(
+                f"step {step_id!r}: min_passed must be a nonnegative integer"
+            )
+        profiles = entry.get("profiles", list(SUPPORTED_PROFILES))
+        if (
+            not isinstance(profiles, list)
+            or not profiles
+            or any(profile not in SUPPORTED_PROFILES for profile in profiles)
+        ):
+            raise ManifestError(
+                f"step {step_id!r}: profiles must name "
+                + " or ".join(SUPPORTED_PROFILES)
+            )
 
         if entry.get("environment") is not None:
             _environment(entry, f"steps[{index}].environment")
@@ -145,23 +171,20 @@ def validate_manifest(manifest, known):
                     variable, f"steps[{index}].environment_from_config[{key}]"
                 )
 
-        if step_id in assigned:
-            previous = seen_order[-1] if seen_order else None
-            if previous != step_id:
-                raise ManifestError(
-                    f"step {step_id!r} is not contiguous: all of a step's variants "
-                    "belong together, so collapsing them into one is a local edit"
-                )
-            overlap = assigned[step_id] & set(platforms)
-            if overlap:
-                raise ManifestError(
-                    f"step {step_id!r} lists {', '.join(sorted(overlap))} in more "
-                    "than one variant, so those platforms would run it twice"
-                )
-            assigned[step_id].update(platforms)
-        else:
-            assigned[step_id] = set(platforms)
+        if step_id not in assigned:
+            assigned[step_id] = set()
             seen_order.append(step_id)
+        elif seen_order[-1] != step_id:
+            raise ManifestError(
+                f"step {step_id!r} is not contiguous: its variants belong together"
+            )
+        overlap = assigned[step_id].intersection(platforms)
+        if overlap:
+            raise ManifestError(
+                f"step {step_id!r} lists {', '.join(sorted(overlap))} in more "
+                "than one variant, so those platforms would run it twice"
+            )
+        assigned[step_id].update(platforms)
 
     return steps, seen_order, assigned
 
@@ -181,13 +204,13 @@ def _environment(entry, field):
     return {str(key): str(value) for key, value in environment.items()}
 
 
-def compose(manifest, config, platform, known):
-    """The `integration_tests` list for one platform.
-
-    Order is the manifest's, never the config's, so two platforms that run the
-    same steps run them in the same sequence.
-    """
-    steps, _ids, _assigned = validate_manifest(manifest, known)
+def compose(manifest, config, platform, known, profile="pr"):
+    """Select and render this platform's steps in manifest order."""
+    try:
+        validate_profile(profile)
+    except ValueError as error:
+        raise ManifestError(str(error)) from error
+    steps, _ids, assigned = validate_manifest(manifest, known)
     if platform not in known:
         raise ManifestError(
             f"unknown platform {platform!r}; known platforms are {', '.join(known)}"
@@ -196,17 +219,33 @@ def compose(manifest, config, platform, known):
         raise ManifestError("the platform config must be a mapping")
 
     display_name = _require_string(config.get("display_name"), "display_name")
+    group_timeouts = config.get("integration_group_timeouts", {})
+    if not isinstance(group_timeouts, dict):
+        raise ManifestError("integration_group_timeouts must be a mapping")
+    for group_id, seconds in group_timeouts.items():
+        if platform not in assigned.get(group_id, ()):
+            raise ManifestError(
+                f"unknown integration group {group_id!r} for {platform}"
+            )
+        if type(seconds) is not int or not 1 <= seconds <= 43200:
+            raise ManifestError(f"timeout for {group_id!r} must be 1 to 43200 seconds")
 
     consumed_from_config: set[str] = set()
     declared_from_config = {
-        key for entry in steps for key in (entry.get("environment_from_config") or {})
+        key
+        for declared_step in steps
+        for key in (declared_step.get("environment_from_config") or {})
     }
 
     composed = []
     for entry in steps:
+        if profile not in entry.get("profiles", SUPPORTED_PROFILES):
+            continue
         if platform not in _entry_platforms(entry, known):
             continue
         environment = _environment(entry, f"step {entry['id']}.environment")
+        if entry["id"] in group_timeouts:
+            environment["FLAGCICD_CASE_TIMEOUT"] = str(group_timeouts[entry["id"]])
         for key, variable in (entry.get("environment_from_config") or {}).items():
             block = config.get(key)
             if not block:
@@ -227,7 +266,10 @@ def compose(manifest, config, platform, known):
         step = {
             "name": entry["name"].replace(DISPLAY_NAME_TOKEN, display_name),
             "command": entry["command"],
+            "manifest_id": entry["id"],
         }
+        if entry.get("min_passed"):
+            step["min_passed"] = entry["min_passed"]
         if environment:
             step["environment"] = environment
         composed.append(step)
@@ -252,10 +294,10 @@ def compose(manifest, config, platform, known):
 
 
 def coverage_report(assigned, known):
-    """Lines describing how far the platforms still differ, worst first."""
+    """Report which platforms run each step."""
     lines = []
-    for step_id, platforms in assigned.items():
-        missing = [platform for platform in known if platform not in platforms]
+    for step_id, covered in assigned.items():
+        missing = [platform for platform in known if platform not in covered]
         if missing:
             lines.append(
                 f"  {step_id}: {len(known) - len(missing)}/{len(known)} platforms "
@@ -267,6 +309,7 @@ def coverage_report(assigned, known):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", required=True)
+    parser.add_argument("--profile", default="pr")
     parser.add_argument("--manifest", required=True, help="manifest as JSON")
     parser.add_argument("--platform-config", required=True, help="config as JSON")
     parser.add_argument(
@@ -281,7 +324,7 @@ def main(argv=None):
         config = json.loads(Path(args.platform_config).read_text())
         known = known_platforms(args.config_dir)
         steps, _ids, assigned = validate_manifest(manifest, known)
-        composed = compose(manifest, config, args.platform, known)
+        composed = compose(manifest, config, args.platform, known, profile=args.profile)
     except ManifestError as error:
         print(f"::error::{error}", file=sys.stderr)
         return 1

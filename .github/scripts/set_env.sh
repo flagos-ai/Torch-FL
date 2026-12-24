@@ -29,6 +29,13 @@
 
 set -euo pipefail
 
+# Job logs can expire independently of check annotations. Report the source
+# location without exposing pip arguments or environment values.
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  set -E
+  trap 'echo "::error::CI setup failed at ${BASH_SOURCE[0]##*/}:$LINENO (exit $?)" >&2' ERR
+fi
+
 PLATFORM=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -79,14 +86,16 @@ export PIP_RETRY_NO_CACHE=0
 # shellcheck source=.github/version-pins.env
 source "${REPO_ROOT}/.github/version-pins.env"
 
+# Reaching a host around the runner's HTTP proxy (prefer_direct_route). Shared
+# with the release upload step, which hits the same Nexus host from the same pod.
+# Sourced before set_env_common.sh because install_flagtree/install_flag_gems
+# call prefer_direct_route on every platform's FlagTree and FlagGems index.
+# shellcheck source=.github/scripts/lib/proxy_route.sh
+source "${REPO_ROOT}/.github/scripts/lib/proxy_route.sh"
+
 # Shared helpers and provisioning phases.
 # shellcheck source=.github/scripts/lib/set_env_common.sh
 source "${REPO_ROOT}/.github/scripts/lib/set_env_common.sh"
-
-# Reaching a host around the runner's HTTP proxy (prefer_direct_route). Shared
-# with the release upload step, which hits the same Nexus host from the same pod.
-# shellcheck source=.github/scripts/lib/proxy_route.sh
-source "${REPO_ROOT}/.github/scripts/lib/proxy_route.sh"
 
 # pip constraints for the provisioning venvs: the transitive pulls the pin table
 # cannot reach. Exported so every pip install in the platform hook honours it.
@@ -98,5 +107,46 @@ if [[ ! -f "$HOOK" ]]; then
   exit 2
 fi
 
+# Preserve the native XDNN files before image cleanup removes torch_xmlir.
+if [[ "$PLATFORM" == kunlunxin ]]; then
+  # shellcheck source=.github/scripts/lib/kunlunxin_sdk.sh
+  source "$REPO_ROOT/.github/scripts/lib/kunlunxin_sdk.sh"
+fi
+
+# Only modify the disposable job container. Local setup and macOS never
+# uninstall anything from the caller's interpreter.
+if [[ "${GITHUB_ACTIONS:-}" == true &&
+      "${TORCH_FL_JOB_IMAGE:-}" == harbor.baai.ac.cn/flagos-runtime/* ]]; then
+  export TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYTHONNOUSERSITE=1 PYTHONPATH=""
+  export FLAGOS_DISABLE_CUDA_ASSETS=1 FLAGOS_SKIP_CUDA_ASSETS=1
+  export_ci_env FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_SKIP_CUDA_ASSETS
+  export FLAGOS_VENDOR_TORCH_LIB="" FLAGOS_VENDOR_TORCH_VERSION="" TORCH_FL_VENDOR_TORCH_VERSION=""
+  export_ci_env FLAGOS_VENDOR_TORCH_LIB FLAGOS_VENDOR_TORCH_VERSION TORCH_FL_VENDOR_TORCH_VERSION
+  for key in LD_LIBRARY_PATH LIBRARY_PATH CMAKE_PREFIX_PATH; do
+    printf -v "$key" '%s' "$(strip_vendor_paths "${!key:-}")"
+    export "$key"
+  done
+  /flagos/bin/python -I "$REPO_ROOT/.github/scripts/ci_cpu_torch.py" remove
+  # Keep later dependency installations on the same CPU build.
+  cpu_constraints="$RUNNER_TEMP/torch-fl-cpu-constraints.txt"
+  grep -v '^torch==' "$PIP_CONSTRAINT" > "$cpu_constraints"
+  printf '\ntorch==%s+cpu\n' "$CPU_TORCH_VERSION_DEFAULT" >> "$cpu_constraints"
+  export PIP_CONSTRAINT="$cpu_constraints"
+  export_ci_env PIP_CONSTRAINT
+
+fi
+
 # shellcheck source=/dev/null
 source "$HOOK"
+
+if [[ "${GITHUB_ACTIONS:-}" == true &&
+      "${TORCH_FL_JOB_IMAGE:-}" == harbor.baai.ac.cn/flagos-runtime/* ]]; then
+  export TORCH_FL_CPU_PYTHON="$VENV_PYTHON"
+  # Container runners may restore the image PATH before each bash step.
+  # Apply the same interpreter selection to preflight, installation and tests.
+  export TORCH_FL_PREVIOUS_BASH_ENV="${BASH_ENV:-}"
+  export BASH_ENV="$REPO_ROOT/.github/scripts/lib/ci_python_env.sh"
+  export_ci_env TORCH_FL_CPU_PYTHON TORCH_DEVICE_BACKEND_AUTOLOAD BASH_ENV TORCH_FL_PREVIOUS_BASH_ENV
+  printf '%s\n' "$(dirname "$VENV_PYTHON")" >> "${GITHUB_PATH:?}"
+  "$VENV_PYTHON" -I "$REPO_ROOT/.github/scripts/ci_cpu_torch.py" verify "$CPU_TORCH_VERSION_DEFAULT"
+fi

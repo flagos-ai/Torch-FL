@@ -1,0 +1,85 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+display_name: CUDA
+
+# Platform-specific preparation is implemented outside the common workflows.
+setup_script: .github/scripts/set_env.sh
+setup_platform: nvidia
+
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-nvidia-cuda13.3:2.3.0rc1@sha256:8be01ad1ce444fa27ffd3dd7d289fcecf52ba4405562c0467da60fed01bcd94d
+
+# The fleet-wide label for the A100 40G host this lane builds on. The host is
+# shared with vllm-plugin-FL's `a100` lane, which is why the label is not
+# Torch-FL-specific; the older `torch-fl-nv` label was retired on 2026-11-09 and
+# no runner answers to it any more, which left both NVIDIA jobs queued forever.
+runner_labels:
+  - flagcicd-a100
+
+# Platform-specific code selects this hardware lane on PRs.
+# Shared or unrecognized code selects every lane conservatively.
+paths_watch:
+  - torch_fl/accelerator/nvidia/
+  - torch_fl/configs/backends_nvidia.conf
+  - csrc/aten/backends/nvidia/
+  - csrc/runtime/accelerator/nvidia/
+  - csrc/runtime/allocator/backends/nvidia_memory.h
+  - .github/scripts/hooks/set_env_nvidia.sh
+  - .github/scripts/set_env_nvidia.sh
+  - scripts/vendor/with_nvidia_libtorch.sh
+
+container_volumes:
+  - /data/models/Qwen/Qwen3-0.6B:/models/Qwen3-0.6B:ro
+
+integration_environment:
+  MODEL_PATH: /models/Qwen3-0.6B
+  FLAGCICD_NATIVE_HOST_DEFAULT: "1"
+  TORCH_FL_CI_NATIVE_HOST_CACHE: "1"
+
+# Keep image startup hooks from shadowing the pinned FlagTree wheel during builds.
+container_options: >-
+  --gpus all
+  --tmpfs /opt/flagtree:ro,size=1m
+  --tmpfs /opt/triton:ro,size=1m
+  --ipc=host
+  --shm-size=512g
+  --ulimit memlock=-1
+  --cap-add=SYS_PTRACE
+
+timeout_minutes: 60
+# Release/manual wheel-build artifact; CI tests the wheel in the build job.
+wheel_artifact_name: wheel-cuda
+
+# What this platform's environment has to look like before any test runs, read
+# by the first step of .github/integration-manifest.yml through
+# .github/scripts/check_platform_environment.py. The vocabulary is documented on
+# that script; the values are this platform's, and they assert the same things
+# the hand-written heredoc that used to sit here did.
+#
+environment_check:
+  torch_version_prefix: "2.10.0+cpu"
+  cuda_version: null
+  torch_path_forbidden:
+    - /opt/conda/
+  forbid_package_files:
+    - lib/libtorch_cuda.so
+  require_build_kernels:
+    - flaggems
+  forbid_build_kernels:
+    - boxing
+  flagtree:
+    version_env: TORCH_FL_FLAGTREE_VERSION
+    version_default: 0.8.0rc1.post20261217
+    triton_prefix: "3.6."
+  model_dir: true

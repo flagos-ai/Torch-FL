@@ -20,11 +20,13 @@ import multiprocessing
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import sysconfig
 from distutils.command.clean import clean
+from pathlib import Path
 
 from setuptools import Extension, find_packages, setup
 from setuptools.command.build_ext import build_ext as _build_ext
@@ -35,27 +37,15 @@ from setuptools.command.editable_wheel import editable_wheel as _editable_wheel
 IS_DARWIN = platform.system() == "Darwin"
 IS_WINDOWS = platform.system() == "Windows"
 
-# Accelerator platform: "cuda" (default), "ppu", "metax", "kunlunxin",
-# "iluvatar", "ascend", "tsingmicro", "dcu", "gcu", "musa", or "bpu"
-FLAGOS_ACCELERATOR = os.environ.get("FLAGOS_ACCELERATOR", "cuda").lower()
-
-# Where the sources live. Distinct from BASE_DIR, which is repointed at a
-# scratch tree when the generated files are redirected somewhere else -- the
-# files this build reads back (torch_fl/_env.py, cmake/flagos_platforms.json) do
-# not move with them.
+# Generated build files can be redirected to a staging tree.
 SOURCE_DIR = os.path.dirname(os.path.realpath(__file__))
-
 BASE_DIR = SOURCE_DIR
 
 _PLATFORM_TABLE = None
 
 
 def _platform_table() -> dict:
-    """cmake/flagos_platforms.json: the platform/build matrix shared with CMake.
-
-    CMakeLists.txt reads the same file, so the kernel switches, the
-    bundled-libtorch dir, the platform list and the pins have one definition.
-    """
+    """Read the platform and kernel matrix shared with CMake."""
     global _PLATFORM_TABLE
     if _PLATFORM_TABLE is None:
         path = os.path.join(SOURCE_DIR, "cmake", "flagos_platforms.json")
@@ -64,24 +54,54 @@ def _platform_table() -> dict:
     return _PLATFORM_TABLE
 
 
+_PLATFORM_TO_VENDOR = {
+    platform: row["vendor"]
+    for platform, row in _platform_table()["accelerators"].items()
+}
+_VENDOR_TO_PLATFORM = {
+    vendor: platform for platform, vendor in _PLATFORM_TO_VENDOR.items()
+}
+
+
+def _normalize_accelerator(raw: str) -> str:
+    """Resolve a build input to the platform row used by CMake."""
+    value = raw.strip().lower()
+    if value == "d-robotics":
+        value = "drobotics"
+    platform = _VENDOR_TO_PLATFORM.get(value, value)
+    if platform != value:
+        print(
+            f"[setup] FLAGOS_ACCELERATOR={value} is the vendor name; "
+            f"building the '{platform}' platform ({value})"
+        )
+    return platform
+
+
+FLAGOS_ACCELERATOR = _normalize_accelerator(
+    os.environ.get("FLAGOS_ACCELERATOR", "cuda")
+)
+
+
 def _platform_entry(accelerator: str) -> dict:
-    """One accelerator's row from the shared table (raises on an unknown id)."""
+    """One accelerator's row from the shared table (raises on an unknown id).
+
+    Accepts either half of the name: the table key (cuda, dcu, ...) or the
+    vendor (nvidia, hygon, ...), since both are legal FLAGOS_ACCELERATOR values
+    and callers pass whichever they have.
+    """
     table = _platform_table()
-    try:
-        return table["accelerators"][accelerator]
-    except KeyError:
-        known = ", ".join(sorted(table["accelerators"]))
-        raise ValueError(
-            f"Unknown FLAGOS_ACCELERATOR '{accelerator}'. Expected one of: {known}"
-        ) from None
+    rows = table["accelerators"]
+    platform = _VENDOR_TO_PLATFORM.get(accelerator, accelerator)
+    if platform in rows:
+        return rows[platform]
+    known = ", ".join(sorted(set(rows) | {r["vendor"] for r in rows.values()}))
+    raise ValueError(
+        f"Unknown FLAGOS_ACCELERATOR '{accelerator}'. Expected one of: {known}"
+    ) from None
 
 
-# The kernel sets a build can compile in, and their build-record names, from the
-# shared table. Each name is simultaneously an environment variable, a CMake
-# option() and one entry of the generated build_config.KERNELS, so no
-# env-name -> -D-name -> record-name translation exists to fall out of sync.
+# The environment variables and CMake options for requesting kernel sets.
 KERNEL_SWITCHES = tuple(_platform_table()["kernel_switches"])
-KERNEL_SET_NAME = dict(_platform_table()["kernel_set_names"])
 
 # Directory inside the wheel holding a bundled forked libtorch, for the backends
 # that ship one (see scripts/vendor/bundle_*_libtorch.sh). "lib" means "no separate
@@ -102,6 +122,10 @@ BUILD_COMMANDS = {
     "editable_wheel",
 }
 RUN_BUILD_DEPS = any(arg in BUILD_COMMANDS for arg in sys.argv)
+if RUN_BUILD_DEPS:
+    # The extension and its generated hosts are not ready while importing build
+    # dependencies. This private marker is propagated only to build children.
+    os.environ["_TORCH_FL_BUILDING_NATIVE_HOST"] = "1"
 
 
 def _ensure_metax_cudart_shim():
@@ -159,9 +183,41 @@ def make_relative_rpath_args(path):
         return ["-Wl,-rpath,$ORIGIN/" + path]
 
 
+def _drop_inherited_platform_marker() -> None:
+    """Delete a lib/flagos_platform this build does not own.
+
+    The marker is what torch_fl/__init__.py names the conf after, so one left by
+    another platform's build in the same (never cleaned) source tree sends this
+    wheel to a conf it cannot route through: a MetaX build that inherited an
+    "mps" marker read the empty backends_apple.conf and raised "routed to
+    'none'" on every op that conf does not list. CMake removes it at install
+    time for these platforms too; this also covers a build whose CMake install
+    step did not run, and an in-place editable install.
+    """
+    writes_marker = _platform_entry(FLAGOS_ACCELERATOR)["writes_platform_marker"]
+    marker = os.path.join(BASE_DIR, "torch_fl", "lib", "flagos_platform")
+    if not writes_marker and os.path.isfile(marker):
+        os.remove(marker)
+
+
+if RUN_BUILD_DEPS:
+    # Before CMake installs anything: the install step may leave an inherited
+    # marker in place until it runs, and a build that fails earlier must not
+    # leave the tree claiming another platform.
+    _drop_inherited_platform_marker()
+
+
 def get_pytorch_dir():
     import torch
 
+    if sys.platform.startswith("linux") and (
+        not torch.__version__.endswith("+cpu")
+        or torch.version.cuda is not None
+        or torch.version.hip is not None
+    ):
+        raise RuntimeError(
+            f"Torch-FL requires official CPU PyTorch, got {torch.__version__}"
+        )
     return os.path.dirname(os.path.realpath(torch.__file__))
 
 
@@ -298,10 +354,7 @@ def _metax_path_from_env() -> str:
 def _setup_metax_build_env(env: dict) -> str:
     """PATH/LD_LIBRARY_PATH for the MetaX SDK. Returns MACA_PATH.
 
-    MetaX is a CUDA-boxing build: host g++ compiles the generated boxing kernels
-    against maca's cu-bridge headers, so the SDK's include/lib directories have
-    to be reachable. The mxcc/cucc device compiler belonged to the retired
-    native-kernel path, so its absence is no longer an error here.
+    The MetaX runtime uses the SDK's cu-bridge headers and libraries.
     """
     metax_path = _metax_path_from_env()
     cu_bridge = os.path.join(metax_path, "tools", "cu-bridge")
@@ -454,16 +507,7 @@ def _setup_iluvatar_build_env(env: dict) -> str:
 
 
 def _kunlunxin_xdnn_root() -> str:
-    """Resolve XDNN_ROOT: the vendor xdnn_pytorch op-library package root.
-
-    Expected layout, matching what CMakeLists.txt's find_library/find_path
-    consume: ``libxdnn_pytorch.so`` (under the root or its ``lib/``) and
-    ``include/xdnn_pytorch/xdnn_pytorch.h``. This library does not ship in the
-    XPU SDK root -- it is installed inside the vendor torch package
-    (``torch_xmlir/``) -- so XDNN_ROOT has to be discovered rather than derived
-    from XPU_ROOT. Precedence: ``$XDNN_ROOT`` (validated), then
-    ``$FLAGOS_VENDOR_TORCH_LIB``, then the vendor torch package in site-packages.
-    """
+    """Locate a standalone XDNN SDK without searching Python packages."""
 
     def _valid(root: str) -> bool:
         return os.path.isfile(
@@ -473,36 +517,14 @@ def _kunlunxin_xdnn_root() -> str:
             for sub in ("", "lib")
         )
 
-    env_root = os.environ.get("XDNN_ROOT")
-    if env_root:
-        env_root = os.path.realpath(env_root)
-        if not _valid(env_root):
-            raise RuntimeError(
-                "XDNN_ROOT is set but does not contain libxdnn_pytorch.so and "
-                f"include/xdnn_pytorch/xdnn_pytorch.h: {env_root}"
-            )
-        return env_root
-
-    candidates: list[str] = []
-    hint = os.environ.get("FLAGOS_VENDOR_TORCH_LIB")
-    if hint:
-        hint = os.path.realpath(hint)
-        candidates.extend([hint, os.path.dirname(hint)])
-
-    import site
-
-    for sp in list(site.getsitepackages()) + [site.getusersitepackages()]:
-        if sp:
-            candidates.append(os.path.join(sp, "torch_xmlir"))
-    for root in candidates:
-        if _valid(root):
-            return os.path.realpath(root)
-    raise RuntimeError(
-        "FLAGOS_ACCELERATOR=kunlunxin needs the vendor xdnn op library "
-        "(libxdnn_pytorch.so + include/xdnn_pytorch/xdnn_pytorch.h), which ships "
-        "inside the vendor torch package (torch_xmlir/), not the XPU SDK. Set "
-        "XDNN_ROOT (or FLAGOS_VENDOR_TORCH_LIB) to that package root."
+    root = os.path.realpath(
+        os.environ.get("XDNN_ROOT") or os.environ.get("XPU_ROOT", "/usr/local/xpu")
     )
+    if not _valid(root) or "torch_xmlir" in Path(root).parts:
+        raise RuntimeError(
+            f"Set XDNN_ROOT to a standalone XDNN SDK with libxdnn_pytorch.so and include/xdnn_pytorch/xdnn_pytorch.h: {root}"
+        )
+    return root
 
 
 # The values an explicit environment variable may not contradict, from the
@@ -552,25 +574,18 @@ def _vendor_kernel_switches(accelerator: str) -> dict[str, bool]:
     """What one accelerator builds by default, before any explicit environment value.
 
     The middle of the three layers in _kernel_switches, and the only one that
-    differs per vendor. The values -- and the per-platform rationale (why MetaX
-    has no native kernels, why Ascend/GCU/MUSA turn boxing off, why BPU drops
-    FlagGems, ...) -- live in cmake/flagos_platforms.json, next to the CMake side
-    that consumes the same table.
+    differs per vendor. The defaults and their rationale live in
+    cmake/flagos_platforms.json, which CMake and setuptools both read.
     """
     return dict(_platform_entry(accelerator)["kernel_defaults"])
 
 
 def _kernel_switches(accelerator: str) -> dict[str, bool]:
-    """Resolve the five kernel-set switches for one accelerator.
-
-    The single place that decides what a build compiles in. Both the -D list
-    handed to CMake and the KERNELS tuple written into the build record come
-    from here, so the wheel cannot be described as something it is not.
+    """Resolve the requested kernel-set switches before CMake configures.
 
     Order: the CMake option() default, then what this accelerator builds by
-    default, then an explicit environment value, then a pin. An explicit value
-    that contradicts a pin raises rather than being dropped, because CMake would
-    ignore it and the resulting record would be wrong.
+    default, then an explicit environment value, then a pin. An explicit
+    request that contradicts a platform pin raises.
     """
     resolved = dict.fromkeys(KERNEL_SWITCHES, True)
     resolved.update(_vendor_kernel_switches(accelerator))
@@ -580,6 +595,11 @@ def _kernel_switches(accelerator: str) -> dict[str, bool]:
     # here for the same reason it does at run time, instead of the build
     # reading it as "on" and compiling a set the user never asked for.
     env = _env_module()
+    if env.flag("FLAGOS_BUILD_BOXING"):
+        raise ValueError(
+            "FLAGOS_BUILD_BOXING has been removed. "
+            "Use the platform's default FlagGems or vendor build."
+        )
     pinned = _pinned_kernel_switches(accelerator)
     for name in KERNEL_SWITCHES:
         requested = env.flag(name, resolved[name])
@@ -621,9 +641,18 @@ def _torch_cxx11_abi() -> str:
     return "1" if torch._C._GLIBCXX_USE_CXX11_ABI else "0"
 
 
-def build_deps():
+def build_deps(*, inplace=False):
     build_dir = os.path.join(BASE_DIR, "build")
     os.makedirs(build_dir, exist_ok=True)
+    # The MetaX cu-bridge shim, built at import and loaded RTLD_GLOBAL, has to be
+    # live in the process CMake runs as well: a rebuild also compiles the device
+    # sources against cu-bridge, and without the shim they fail at the first
+    # cuda* symbol. It is a separate process, so this is not the import-time load.
+    if FLAGOS_ACCELERATOR == "metax":
+        try:
+            _ensure_metax_cudart_shim()
+        except OSError as error:
+            print(f"[setup] no MetaX cudart shim for the CMake step: {error}")
 
     cmake_args = [
         "-DCMAKE_INSTALL_PREFIX="
@@ -648,16 +677,13 @@ def build_deps():
         cmake_args.append("-DFLAGOS_TORCH_CXX11_ABI=" + torch_cxx11_abi)
 
     cmake_args.append(f"-DFLAGOS_ACCELERATOR={FLAGOS_ACCELERATOR}")
-
-    # What gets compiled in, resolved in one place so the wheel can describe
-    # itself accurately. _kernel_switches() is also what _write_build_config()
-    # reads, so the -D list and the KERNELS record cannot disagree.
-    #
-    # The per-vendor rationale (why MetaX has no native kernels, why Ascend
-    # turns boxing off, ...) lives in cmake/flagos_platforms.json.
+    # Pass the requested switches. CMake checks SDK availability and records
+    # the effective kernel sets for packaging.
     kernels = _kernel_switches(FLAGOS_ACCELERATOR)
     for switch in KERNEL_SWITCHES:
         cmake_args.append(f"-D{switch}={'ON' if kernels[switch] else 'OFF'}")
+    native_hosts = _env_module().flag("FLAGOS_BUILD_NATIVE_HOST")
+    cmake_args.append(f"-DFLAGOS_NATIVE_HOSTS={'ON' if native_hosts else 'OFF'}")
 
     build_env = os.environ.copy()
     build_jobs = _cmake_build_jobs()
@@ -690,16 +716,29 @@ def build_deps():
         xpu_root, xcudart_dir = _setup_kunlunxin_build_env(build_env)
         cmake_args.append(f"-DXPU_ROOT={xpu_root}")
         cmake_args.append(f"-DXCUDART_ROOT={xcudart_dir}")
-        # The vendor op library (xdnn) lives in the vendor torch package, not the
-        # XPU SDK, so CMake cannot derive it from XPU_ROOT. Resolve and pass it;
-        # without it a vendor build FATAL_ERRORs at configure.
         if kernels["FLAGOS_BUILD_VENDOR"]:
             cmake_args.append(f"-DXDNN_ROOT={_kunlunxin_xdnn_root()}")
     elif FLAGOS_ACCELERATOR == "iluvatar":
         corex_root = _setup_iluvatar_build_env(build_env)
         cmake_args.append(f"-DCOREX_PATH={corex_root}")
 
-    subprocess.check_call([cmake, BASE_DIR] + cmake_args, cwd=build_dir, env=build_env)
+    configure = [cmake, BASE_DIR] + cmake_args
+    subprocess.check_call(configure, cwd=build_dir, env=build_env)
+
+    if "Ninja" in cmake_args:
+        # Ninja regenerates the build files when their source is newer than they
+        # are, and a second `cmake --build` does that check again on what the
+        # first one wrote: "manifest 'build.ninja' still dirty after 100 tries,
+        # perhaps system time is not set". Every OTHER source file is older
+        # than the manifest by now; build.ninja itself is the one new input a
+        # rebuild always sees, and its rule is CMAKE_SUPPRESS_REGENERATION.
+        # (Reconfiguring instead does not settle it -- the regen runs
+        # regardless.)
+        subprocess.check_call(
+            [cmake, "-DCMAKE_SUPPRESS_REGENERATION=ON", BASE_DIR],
+            cwd=build_dir,
+            env=build_env,
+        )
 
     build_args = [
         "--build",
@@ -718,49 +757,61 @@ def build_deps():
 
     subprocess.check_call([cmake] + build_args, cwd=build_dir, env=build_env)
     _verify_built_native_libs()
-    _bundle_cuda_assets()
-    _write_build_config()
+    with open(os.path.join(build_dir, "build-config.json"), encoding="utf-8") as f:
+        build_config = json.load(f)
+    _write_build_config(build_config, inplace=inplace)
+    return build_config
 
 
-def _write_build_config() -> None:
-    """Record what this wheel was built for.
+_NATIVE_HOST_CONFIG_VENDORS = (
+    "ascend",
+    "cambricon",
+    "hygon",
+    "iluvatar",
+    "metax",
+    "nvidia",
+    "thead",
+)
 
-    torch_fl._select_backend_config() runs at import time, before `import torch`,
-    so it cannot sniff torch.version.hip to tell a DCU build apart. Recording the
-    accelerator as ACCELERATOR here lets it pick backends_dcu.conf without the
-    user having to keep FLAGOS_ACCELERATOR set at run time.
 
-    The two attribute names are the record's own vocabulary, not the switches':
-    ACCELERATOR holds a platform value and KERNELS holds kernel-set values, while
-    the build inputs a user sets are FLAGOS_ACCELERATOR and the five
-    FLAGOS_BUILD_* flags.
+def _native_host_config_path(vendor: str, inplace: bool) -> Path:
+    # Leave the checked-in default intact for an in-place build.
+    return Path("lib" if inplace else "configs") / f"backends_{vendor}.conf"
 
-    KERNELS records the compiled kernel sets, because the accelerator alone does
-    not describe a wheel: two MetaX wheels built with different kernel-set flags
-    share a FLAGOS_ACCELERATOR and are not the same wheel. Run-time code that
-    used to infer the kernel set from an environment variable reads this
-    instead, so there is nothing left to keep in sync by hand.
 
-    Both values come from _kernel_switches(), the same function whose output
-    becomes the -D list handed to CMake, so this file cannot describe a build
-    other than the one that produced it.
-    """
-    kernels = _kernel_switches(FLAGOS_ACCELERATOR)
-    compiled = tuple(sorted(KERNEL_SET_NAME[s] for s in KERNEL_SWITCHES if kernels[s]))
+def _write_build_config(build_config: dict, *, inplace=False) -> None:
+    """Write the platform identity and kernel sets selected by CMake."""
+    platform = build_config["platform"]
+    vendor = build_config["vendor"]
+    compiled = sorted(build_config["kernels"])
     body = ", ".join(f'"{name}"' for name in compiled)
     if len(compiled) == 1:
         body += ","
+    native_hosts = build_config["native_hosts"]
     path = os.path.join(BASE_DIR, "torch_fl", "_build_config.py")
     content = (
         "# AUTO-GENERATED by setup.py at build time. Do not edit.\n"
-        f'ACCELERATOR = "{FLAGOS_ACCELERATOR}"\n'
+        f'PLATFORM = "{platform}"\n'
+        f'ACCELERATOR = "{vendor}"\n'
         f"KERNELS = ({body})\n"
+        f"NATIVE_HOSTS = {native_hosts}\n"
+        "NATIVE_VENDOR = False\n"
     )
+    if native_hosts:
+        strict_routes = _env_module().flag(
+            "FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES", default=True
+        )
+        content += f"NATIVE_HOST_STRICT_ROUTES = {strict_routes}\n"
+    if (native_hosts and vendor in _NATIVE_HOST_CONFIG_VENDORS) or (
+        vendor == "kunlunxin" and "vendor" not in compiled
+    ):
+        path_value = _native_host_config_path(vendor, inplace).as_posix()
+        content += f"BACKEND_CONFIG = {path_value!r}\n"
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
 
 
-def _write_compatibility_manifest(wheel_version: str) -> None:
+def _write_compatibility_manifest(wheel_version: str, build_config: dict) -> None:
     """Write artifact facts after the native build, before wheel staging."""
     import torch
 
@@ -775,27 +826,19 @@ def _write_compatibility_manifest(wheel_version: str) -> None:
     preflight = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(preflight)
 
-    kernels = _kernel_switches(FLAGOS_ACCELERATOR)
-    compiled = [KERNEL_SET_NAME[name] for name in KERNEL_SWITCHES if kernels[name]]
-    # vendor_torch_libraries is the platform's policy; a `vendor_torch_gate` names
-    # the kernel switch the build has to compile for the wheel to actually source
-    # and ship a vendor libtorch. CUDA-ABI platforms gate on boxing: the generated
-    # boxing kernels are the only consumer of a vendor libtorch there, so a
-    # FlagGems-primary wheel (the default) ships none and must not be asked for
-    # vendor provenance at release time.
-    entry = _platform_entry(FLAGOS_ACCELERATOR)
-    gate = entry.get("vendor_torch_gate")
+    platform = build_config["platform"]
+    bundle_libdir = build_config["bundle_libdir"]
+    entry = _platform_entry(platform)
     manifest = preflight.make_manifest(
-        platform=FLAGOS_ACCELERATOR,
+        platform=platform,
         wheel_version=wheel_version,
-        kernels=compiled,
-        bundle_libdir=_BUNDLE_LIBDIR,
-        vendor_torch_libraries=entry["vendor_torch_libraries"]
-        and (gate is None or kernels[gate]),
+        kernels=build_config["kernels"],
+        bundle_libdir=bundle_libdir,
+        vendor_torch_libraries=entry["vendor_torch_libraries"],
         requirements=_install_requires(),
         torch_abi=bool(torch._C._GLIBCXX_USE_CXX11_ABI),
         sdk_version=os.environ.get("FLAGOS_SDK_VERSION"),
-        vendor_torch_version=os.environ.get("FLAGOS_VENDOR_TORCH_VERSION"),
+        vendor_torch_version=None,
     )
     if manifest["build"]["distributions"]["torch"] is None:
         raise RuntimeError("Build-time PyTorch distribution is missing")
@@ -805,113 +848,17 @@ def _write_compatibility_manifest(wheel_version: str) -> None:
         handle.write("\n")
 
 
-def _bundle_cuda_assets() -> None:
-    """Copy the external CUDA .so assets into torch_fl/lib so the wheel is
-    self-contained.
-
-    torch_fl's CUDA backend reuses PyTorch's registered CUDA kernels via an
-    externally-supplied libtorch_cuda.so (CPU-only pip torch does not ship it).
-    Historically this was LD_PRELOAD-ed by scripts/vendor/with_cuda_libtorch.sh; for a
-    single self-contained wheel we bundle the assets and preload them from
-    torch_fl/__init__.py before `import torch` (see that doc, constraint 1).
-    CUDA only.
-
-    Set FLAGOS_SKIP_CUDA_ASSETS=1 to skip (e.g. a slim build for a machine that
-    supplies libtorch_cuda.so out-of-band).
-    """
-    if FLAGOS_ACCELERATOR != "cuda":
-        return
-    # A FlagGems-primary CUDA wheel is built with FLAGOS_BUILD_BOXING=OFF (the
-    # default). It compiles no boxing kernels and has no vendor torch to feed, so
-    # the bundled libtorch_cuda.so and its nvidia-*-cu12 runtime wheels are not
-    # part of it. An explicit boxing opt-in restores them.
-    if not _kernel_switches(FLAGOS_ACCELERATOR)["FLAGOS_BUILD_BOXING"]:
-        return
-    if os.environ.get("FLAGOS_SKIP_CUDA_ASSETS", "0") == "1":
-        return
-    assets_dir = os.environ.get(
-        "FLAGOS_CUDA_ASSETS_DIR",
-        os.path.join(BASE_DIR, ".libtorch_cuda_assets"),
-    )
-    if not os.path.isdir(assets_dir):
-        print(
-            f"[setup] warning: CUDA assets dir {assets_dir} not found; wheel "
-            "will require an externally-supplied libtorch_cuda.so at runtime."
-        )
-        return
-    dst_dir = os.path.join(BASE_DIR, "torch_fl", "lib")
-    os.makedirs(dst_dir, exist_ok=True)
-    import glob
-
-    copied = []
-    for src in sorted(glob.glob(os.path.join(assets_dir, "*.so*"))):
-        dst = os.path.join(dst_dir, os.path.basename(src))
-        # Skip if already present and identical size (avoid re-copying ~1GB).
-        if os.path.exists(dst) and os.path.getsize(dst) == os.path.getsize(src):
-            copied.append(os.path.basename(src))
+def _check_cpu_torch_tree(package):
+    """Reject stale bundles before setuptools can include them in a wheel."""
+    package = Path(package)
+    profiler = package / "lib" / "libtorch_fl_profiler.so"
+    for path in package.rglob("*.so*"):
+        if path == profiler and not path.is_symlink():
             continue
-        shutil.copy2(src, dst)
-        copied.append(os.path.basename(src))
-    if copied:
-        print(f"[setup] bundled CUDA assets into torch_fl/lib: {', '.join(copied)}")
-
-
-_NCCL_EXT_BUILD_PATH = os.path.join(
-    SOURCE_DIR, "torch_fl", "comm", "_nccl_ext", "build.py"
-)
-
-
-def _load_nccl_ext_builder():
-    """Import torch_fl/comm/_nccl_ext/build.py without importing torch_fl.
-
-    Loaded from its path rather than as ``torch_fl.comm._nccl_ext.build``: that
-    form imports torch_fl, which imports torch, which -- with device-backend
-    autoloading on -- imports the half-built native package this build is in the
-    middle of producing. build.py is stdlib-only at import time for exactly this
-    reason; tests/unit/test_nccl_ext_build.py loads it the same way.
-    """
-    spec = importlib.util.spec_from_file_location(
-        "torch_fl_nccl_ext_build", _NCCL_EXT_BUILD_PATH
-    )
-    if spec is None or spec.loader is None:
-        raise RuntimeError(
-            f"Cannot load the _flagos_nccl builder at {_NCCL_EXT_BUILD_PATH}"
-        )
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def _nccl_ext_extension():
-    """The ``_flagos_nccl`` Extension for this accelerator, or None.
-
-    None means the accelerator does not wire the native comm bridge into its
-    wheel (the builder's docstring names the DCU-only scope, and why); the
-    standalone builder still covers that platform. A configuration error on an
-    accelerator that *is* wired is raised instead of skipped: a released DCU
-    wheel without this extension is the defect, so an unresolvable DTK link set
-    has to stop the build rather than quietly ship a wheel whose
-    ProcessGroupFlagOS has no native RCCL fallback.
-
-    Called from _get_setup_kwargs() under RUN_BUILD_DEPS, so a real build pass
-    always reaches it. That is deliberate -- the DTK link set is resolvable
-    exactly when a DCU build is possible at all, and setup.py must not be able
-    to describe a DCU wheel it cannot build.
-    """
-    if not os.path.isfile(_NCCL_EXT_BUILD_PATH):
-        return None
-    builder = _load_nccl_ext_builder()
-    try:
-        extension = builder.wheel_extension()
-    except RuntimeError as exc:
-        raise RuntimeError(
-            f"FLAGOS_ACCELERATOR={FLAGOS_ACCELERATOR} selected, but the "
-            f"_flagos_nccl native comm bridge cannot be configured: {exc}"
-        ) from exc
-    if extension is not None:
-        print(f"[setup] native comm bridge target: {extension.name}")
-    return extension
+        if path.name.startswith(("libtorch", "libc10")) and not path.name.startswith(
+            ("libtorch_fl.", "libtorch_bindings.")
+        ):
+            raise RuntimeError(f"Unexpected bundled PyTorch library: {path}")
 
 
 def _verify_built_native_libs() -> None:
@@ -931,17 +878,7 @@ def _verify_built_native_libs() -> None:
             f"Native build finished but no libtorch_fl.(so|dylib) is present in "
             f"{lib_dir}. Check cmake/ninja output above."
         )
-    if FLAGOS_ACCELERATOR == "dcu":
-        shim = os.path.join(
-            BASE_DIR, "torch_fl", "lib_dcu", "libflagos_dtk_core_compat.so"
-        )
-        if not os.path.isfile(shim):
-            raise RuntimeError(
-                f"DCU native build finished but {shim} is missing. The shim is "
-                "required when DTK's device libraries run on the official "
-                "PyTorch core. Check the flagos_dtk_core_compat cmake target."
-            )
-        return
+    _check_cpu_torch_tree(Path(BASE_DIR) / "torch_fl")
     if FLAGOS_ACCELERATOR != "metax":
         return
     try:
@@ -960,39 +897,165 @@ def _verify_built_native_libs() -> None:
 class BuildExtWithCmake(_build_ext):
     """Run cmake before setuptools builds torch_fl._C."""
 
-    def _prepare_nccl_extension(self):
-        """Finish the torch_fl.comm._nccl_ext._flagos_nccl target in place.
+    def _stage_native_host_config(self, destination, vendor, *, native):
+        package = Path(destination) / "torch_fl"
+        target = package / _native_host_config_path(vendor, self.inplace)
+        source = Path(SOURCE_DIR) / "torch_fl" / _native_host_config_path(vendor, False)
 
-        The target itself is appended in _get_setup_kwargs() so setuptools'
-        bookkeeping (finalize_options' ext_map, _needs_stub, get_outputs) sees
-        it. What can only be added here is torch's own include and library
-        paths, which belong to the interpreter build_deps() has just run with.
-        """
-        builder = _load_nccl_ext_builder()
-        for extension in self.extensions:
-            if extension.name != builder.WHEEL_EXTENSION_NAME:
-                continue
-            from torch.utils.cpp_extension import include_paths, library_paths
-
-            # Torch's paths go last so DTK's cuda.h/nccl.h win over any
-            # torch-shipped copy, the ordering build.py's CppExtension gives.
-            extension.include_dirs += include_paths()
-            extension.library_dirs += library_paths()
-            # The c10/torch/torch_cpu the factory's pybind module links against,
-            # mirroring CppExtension in torch_fl/comm/_nccl_ext/build.py.
-            extension.libraries += ["c10", "torch", "torch_cpu"]
-            print(
-                "[setup] _flagos_nccl link set: "
-                + ", ".join(extension.libraries)
-                + " | "
-                + ", ".join(extension.extra_link_args)
-            )
+        if not self.inplace and vendor == "metax":
+            # An existing build tree may still carry the old variant filename.
+            (target.parent / "backends_metax_native_host.conf").unlink(missing_ok=True)
+        xpu_only = (
+            vendor == FLAGOS_ACCELERATOR == "kunlunxin"
+            and not _kernel_switches(FLAGOS_ACCELERATOR)["FLAGOS_BUILD_VENDOR"]
+        )
+        if not native and not xpu_only:
+            if self.inplace:
+                target.unlink(missing_ok=True)
+            elif target.is_file():
+                # build_py may keep newer data from an earlier native build.
+                shutil.copyfile(source, target)
             return
 
+        spec = importlib.util.spec_from_file_location(
+            "vendor_confs_build",
+            Path(SOURCE_DIR) / "scripts/codegen/gen_vendor_confs.py",
+        )
+        generator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(generator)
+        if xpu_only:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(
+                generator.render_kunlunxin_without_xdnn(generator.parse_conf(source)),
+                encoding="utf-8",
+            )
+            return
+        text = generator.render_native_host_config(
+            vendor,
+            generator.parse_conf(source),
+            vendor_kernels=_kernel_switches(FLAGOS_ACCELERATOR)["FLAGOS_BUILD_VENDOR"],
+            strict_routes=_env_module().flag(
+                "FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES", default=True
+            ),
+        )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+    def _build_native_hosts(self):
+        destination = os.path.abspath(BASE_DIR if self.inplace else self.build_lib)
+        self._stage_native_host_config(destination, "kunlunxin", native=False)
+        if not _env_module().flag("FLAGOS_BUILD_NATIVE_HOST"):
+            for vendor in _NATIVE_HOST_CONFIG_VENDORS:
+                self._stage_native_host_config(destination, vendor, native=False)
+            if not self.inplace:
+                # build_lib can be reused when switching back to an ordinary wheel.
+                for name in ("csrc", "_generated"):
+                    path = os.path.join(destination, "torch_fl", "native_host", name)
+                    if os.path.isdir(path):
+                        shutil.rmtree(path)
+            return
+        kernels = _kernel_switches(FLAGOS_ACCELERATOR)
+        if not kernels["FLAGOS_BUILD_FLAGGEMS"] or any(
+            kernels[key]
+            for key in (
+                "FLAGOS_BUILD_FLAGGEMS_CPP",
+                "FLAGOS_BUILD_TILEOPS",
+            )
+        ):
+            raise RuntimeError(
+                "native hosts require FlagGems with FlagGems C++ and TileOPs disabled"
+            )
+        spec = importlib.util.spec_from_file_location(
+            "native_host_backend_build",
+            os.path.join(SOURCE_DIR, "torch_fl/native_host/backend.py"),
+        )
+        backend_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(backend_module)
+        vendor = _platform_entry(FLAGOS_ACCELERATOR)["vendor"]
+        backend_module.require_backend(vendor)
+        if vendor == "metax" and os.path.isdir(
+            os.path.join(destination, "torch_fl", "lib_metax")
+        ):
+            raise RuntimeError(
+                "MetaX native hosts require a clean staging tree without bundled "
+                "vendor libtorch; build from a clean source tree"
+            )
+        if (
+            vendor == "thead"
+            and (Path(destination) / "torch_fl/lib_thead/libtorch_cuda.so").is_file()
+        ):
+            raise RuntimeError(
+                "T-Head Native Host cannot use the full vendor Torch boxing bundle"
+            )
+        for config_vendor in _NATIVE_HOST_CONFIG_VENDORS:
+            self._stage_native_host_config(
+                destination, config_vendor, native=config_vendor == vendor
+            )
+        env = os.environ.copy()
+        if vendor == "nvidia":
+            _setup_cuda_build_env(env)
+        env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+        env["_TORCH_FL_BUILDING_NATIVE_HOST"] = "1"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONPATH"] = destination + os.pathsep + env.get("PYTHONPATH", "")
+        if ccache := env.get("_TORCH_FL_NATIVE_HOST_CCACHE"):
+            if vendor == "ascend":
+                launchers = Path(self.build_temp).resolve() / "native-host-compilers"
+                launchers.mkdir(parents=True, exist_ok=True)
+                prefix_map = f"-ffile-prefix-map={BASE_DIR}=."
+                # FlagTree passes CC to subprocess as a single executable path.
+                for compiler in ("CC", "CXX"):
+                    if command := env.get(compiler) or sysconfig.get_config_var(
+                        compiler
+                    ):
+                        launcher = launchers / compiler.lower()
+                        arguments = shlex.join(
+                            [ccache, *shlex.split(command), prefix_map]
+                        )
+                        launcher.write_text(f'#!/bin/sh\nexec {arguments} "$@"\n')
+                        launcher.chmod(0o755)
+                        env[compiler] = str(launcher)
+            else:
+                prefix_map = shlex.quote(f"-ffile-prefix-map={BASE_DIR}=.")
+                # Layer the path remapping onto the tools. Setting CFLAGS or
+                # CXXFLAGS here would replace the interpreter's default flags.
+                for compiler in ("CC", "CXX"):
+                    if command := env.get(compiler) or sysconfig.get_config_var(
+                        compiler
+                    ):
+                        env[compiler] = f"{shlex.quote(ccache)} {command} {prefix_map}"
+        subprocess.check_call(
+            [
+                sys.executable,
+                os.path.join(BASE_DIR, "torch_fl/native_host/build.py"),
+                "--source-root",
+                SOURCE_DIR,
+                "--output",
+                destination,
+                "--package",
+                backend_module.WHEEL_PACKAGE,
+                "--jobs",
+                str(min(8, _cmake_build_jobs())),
+                "--build-temp",
+                os.path.abspath(os.path.join(self.build_temp, "native_hosts")),
+            ],
+            env=env,
+            cwd=destination,
+        )
+        # A previous build may have imported the staging tree before this flag
+        # was set. Bytecode is interpreter-local scratch, never a wheel artifact.
+        for current, directories, _ in os.walk(os.path.join(destination, "torch_fl")):
+            if "__pycache__" in directories:
+                shutil.rmtree(os.path.join(current, "__pycache__"))
+                directories.remove("__pycache__")
+
     def run(self):
-        build_deps()
-        _write_compatibility_manifest(self.distribution.get_version())
-        self._prepare_nccl_extension()
+        if os.environ.get("FLAGOS_VENDOR_TORCH_LIB"):
+            raise RuntimeError(
+                "FLAGOS_VENDOR_TORCH_LIB is unsupported. Use CPU PyTorch and standalone SDKs."
+            )
+        build_config = build_deps(inplace=self.inplace)
+        _write_compatibility_manifest(self.distribution.get_version(), build_config)
         # ``build`` runs build_py before build_ext, but CMake installs package
         # data into torch_fl/ during build_ext. Setuptools caches build_py's file
         # list, so copy late-generated files explicitly into wheel staging.
@@ -1003,16 +1066,8 @@ class BuildExtWithCmake(_build_ext):
             "include/flagos.h",
         ]
         patterns = ["lib/*.so*", "lib/*.dylib*", "lib/*.dll", "lib/*.lib"]
-        if FLAGOS_ACCELERATOR == "metax":
-            patterns.extend(("lib_maca/*.so*", "lib_maca/vendor_version.py"))
-        if FLAGOS_ACCELERATOR == "ppu":
-            patterns.extend(("lib_ppu/*.so*", "lib_ppu/vendor_version.py"))
-        if FLAGOS_ACCELERATOR == "dcu":
-            # cmake installs the core-ABI shim straight into lib_dcu during
-            # build_ext. build_py has already cached its file list by then, so
-            # copy it (and any pre-bundled device assets) into wheel staging just
-            # like the native libs under lib/.
-            patterns.extend(("lib_dcu/*.so*", "lib_dcu/vendor_version.py"))
+        if FLAGOS_ACCELERATOR == "cuda" and os.environ.get("FLAGOS_NVIDIA_FA3_SOURCE"):
+            patterns.append("lib/flash_attn_3_nv/*")
         for pattern in patterns:
             relative_paths.extend(
                 os.path.relpath(path, os.path.join(BASE_DIR, "torch_fl"))
@@ -1024,7 +1079,17 @@ class BuildExtWithCmake(_build_ext):
                 destination = os.path.join(self.build_lib, "torch_fl", relative_path)
                 self.mkpath(os.path.dirname(destination))
                 self.copy_file(source, destination)
+        wheel_package = Path(self.build_lib) / "torch_fl"
+        self.mkpath(str(wheel_package))
+        self.copy_file(
+            os.path.join(SOURCE_DIR, "cmake", "flagos_platforms.json"),
+            str(wheel_package / "_platforms.json"),
+        )
+        # build_py can stage a record left by an earlier in-place build.
+        (wheel_package / "_platform_alias.py").unlink(missing_ok=True)
         super().run()
+        self._build_native_hosts()
+        _check_cpu_torch_tree(wheel_package)
 
 
 class EditableWheelWithCmake(_editable_wheel):
@@ -1115,7 +1180,7 @@ def _get_setup_kwargs():
     ext_modules = [
         Extension(
             name="torch_fl._C",
-            sources=["torch_fl/csrc/stub.c"],
+            sources=["csrc/bindings/stub.c"],
             language="c",
             extra_compile_args=extra_compile_args,
             libraries=["torch_bindings"],
@@ -1123,57 +1188,29 @@ def _get_setup_kwargs():
             extra_link_args=extra_link_args,
         )
     ]
-    # torch_fl.comm._nccl_ext._flagos_nccl: the factory that exposes the
-    # vendor's ProcessGroupNCCL to a CPU-only torch wheel. Added to ext_modules
-    # here rather than at build_ext time so setuptools' own bookkeeping --
-    # finalize_options' ext_map/_needs_stub, get_outputs, and the inplace copy
-    # back into torch_fl/comm/_nccl_ext/ -- sees the target. torch's include and
-    # library paths are added later, in BuildExtWithCmake (they need the
-    # interpreter build_deps() runs with).
-    #
-    # Gated on RUN_BUILD_DEPS: resolving the DCU link set reads DTK paths that
-    # only a build environment has, so a metadata-only pass (egg_info, sdist,
-    # --version) must not need them.
-    if RUN_BUILD_DEPS:
-        nccl_ext = _nccl_ext_extension()
-        if nccl_ext is not None:
-            ext_modules.append(nccl_ext)
-
     package_data = {
         "torch_fl": [
+            "native_host/_generated/*.so",
+            "native_host/_generated/*.json",
+            "native_host/_generated/*.py",
+            "native_host/_generated/typed/*.so",
+            "native_host/_generated/typed/*.json",
+            "native_host/_generated/typed/*.py",
+            "native_host/_generated/licenses/*",
+            "native_host/_generated/device_kernels/index.json",
+            "native_host/_generated/device_kernels/*/*",
+            "native_host/_generated/published_sources/*.pyc",
+            "native_host/_generated/metax_vendor/*.so*",
+            "native_host/_generated/thead_vendor/*.so*",
+            "host_compiler/include/torch/csrc/inductor/cpp_wrapper/*.h",
+            "host_compiler/include/torch/csrc/inductor/cpp_wrapper/device_internal/*.h",
             "lib/*.so*",
             "lib/*.dylib*",
             "lib/*.dll",
             "lib/*.lib",
-            # Self-contained wheels: the vendor's forked libtorch C++ .so bundled
-            # here so the process loads that C++ runtime without a separate
-            # vendor torch wheel (see scripts/vendor/bundle_*_libtorch.sh, and
-            # torch_fl/accelerator/_vendor_libtorch.py for private selection).
-            # The trailing * matters for lib_dcu: DTK's auditwheel-mangled
-            # torch.libs deps end in a version suffix (libglog-6ed04f2c.so.0.0.0).
-            "lib_maca/*.so*",
-            "lib_maca/vendor_version.py",
-            "lib_dcu/*.so*",
-            # DTK torch's own version.py, carried so _restore_dcu_hip_version()
-            # can hand triton's hcu backend the hip/rocm strings the stock +cpu
-            # torch in front does not have. Needed explicitly: the globs above
-            # only match *.so*.
-            "lib_dcu/vendor_version.py",
-            "lib_ppu/*.so*",
-            "lib_ppu/vendor_version.py",
             "include/*.h",
-            # The native comm bridge's source, so the standalone builder
-            # (comm/_nccl_ext/build.py) can still rebuild the extension from an
-            # installed wheel. build.py itself ships with the package; the .cpp
-            # next to it does not, and a release that omitted it left users
-            # unable to rebuild _flagos_nccl in place.
-            "comm/_nccl_ext/*.cpp",
-            # The DTK-private symbol manifest that libflagos_dtk_core_compat.so
-            # must export, shipped so an installed wheel can be re-audited with
-            # scripts/vendor/check_dcu_core_abi.py against a different DTK release.
-            "accelerator/dcu/dtk_core_compat_symbols.txt",
             # All backend configs, not just the default: per-op routing tables
-            # read by torch_fl at import (backends_cuda.conf /
+            # read by torch_fl at import (backends_nvidia.conf /
             # backends_metax.conf, ...). Now consolidated under configs/.
             "configs/backends*.conf",
             "codegen_skip_ops.txt",
@@ -1187,7 +1224,7 @@ def _get_setup_kwargs():
     # wheel unusable on any other one; carrying the line in the version keeps
     # that visible from the filename alone. Bumping it is a deliberate act that
     # belongs with a codegen regeneration, not a routine edit.
-    version = "2.10.0"
+    version = "2.10.1"
     # A pre-release suffix, for cutting a release candidate before the release.
     # PEP 440 spells it without a separator -- 2.10.0rc1 sorts below 2.10.0, so
     # installing `torch_fl==2.10.0` does not pick the candidate up -- and the
@@ -1222,7 +1259,6 @@ def _get_setup_kwargs():
         packages=find_packages(
             include=["torch_fl*", "accelerator*", "csrc.runtime.accelerator*"]
         ),
-        scripts=["scripts/tools/torch-fl-preflight"],
         package_dir={"": "."},
         package_data=package_data,
         ext_modules=ext_modules,
@@ -1233,6 +1269,11 @@ def _get_setup_kwargs():
         },
         include_package_data=False,
         python_requires=_requires_python(),
+        # setuptools exposes these through PEP 517's build-requirements hook.
+        # Ordinary and non-NVIDIA wheels do not compile the optional hosts.
+        setup_requires=(
+            ["Cython==3.2.4"] if _env_module().flag("FLAGOS_BUILD_NATIVE_HOST") else []
+        ),
         install_requires=_install_requires(),
         # No extras_require here: pyproject.toml's
         # [project.optional-dependencies] owns that table and setuptools reports
@@ -1242,49 +1283,7 @@ def _get_setup_kwargs():
         # (_install_requires), and `pip install torch_fl[cuda]` is unaffected --
         # it never resolved to anything.
     )
-    if FLAGOS_ACCELERATOR == "mps":
-        # A bare import of PyTorch must leave torch.backends.mps as the active
-        # accelerator. The MPS build has no device-backend autoload consumer:
-        # it uses no FlagTree compile workers, and every user of the native
-        # flagos backend imports torch_fl explicitly. Omitting the entry point
-        # also keeps the two PrivateUse1 backends independent in a process that
-        # only asks for MPS. pyproject.toml lists entry-points as dynamic, so
-        # this omission is part of the wheel metadata rather than a runtime
-        # check.
-        kwargs["entry_points"] = {}
-    else:
-        # pyproject.toml must declare entry-points dynamic for the MPS branch
-        # above. An *empty* static table there still installs the `torch_fl`
-        # console script; restore the source's own table for every other wheel.
-        kwargs["entry_points"] = {
-            "torch.backends": [
-                "torch_fl = torch_fl._autoload:init",
-            ]
-        }
     return kwargs
-
-
-# NVIDIA CUDA runtime libs that the bundled libtorch_cuda.so (cu12.x) links
-# against. Pinned to the cu12 major sonames it needs (libcudart.so.12,
-# libcublas.so.12, libcudnn.so.9, libnvshmem_host.so.3, ...). Lower bounds keep
-# pip free to resolve a compatible patch; the bundled .so was built against the
-# cu12.8 wheels present in the build env.
-_CUDA_RUNTIME_DEPS = [
-    "nvidia-cuda-runtime-cu12>=12.8",
-    "nvidia-cublas-cu12>=12.8",
-    "nvidia-cudnn-cu12>=9.0",
-    "nvidia-cuda-nvrtc-cu12>=12.8",
-    "nvidia-cufft-cu12>=11.0",
-    "nvidia-curand-cu12>=10.0",
-    "nvidia-cusolver-cu12>=11.0",
-    "nvidia-cusparse-cu12>=12.0",
-    "nvidia-cusparselt-cu12>=0.7",
-    "nvidia-nccl-cu12>=2.20",
-    "nvidia-nvtx-cu12>=12.8",
-    "nvidia-cuda-cupti-cu12>=12.8",
-    "nvidia-nvjitlink-cu12>=12.8",
-    "nvidia-nvshmem-cu12>=3.0",
-]
 
 
 # torch_fl is a thin build on three packages that live outside this repository:
@@ -1293,6 +1292,8 @@ _CUDA_RUNTIME_DEPS = [
 # every import in the Python layer is guarded -- but the result is a flagos device
 # that routes no operator and a distributed path staged through the host, so the
 # wheel declares the exact versions it was built and measured against.
+# CUDA keeps FlagCX in the explicit cuda-comm extra because its base functional
+# workloads do not exercise collective communication.
 #
 # The versions come from .github/version-pins.env, the file the CI setup scripts
 # source, rather than a second copy here. Two things that file settles and a
@@ -1308,12 +1309,8 @@ _CUDA_RUNTIME_DEPS = [
 #     a plain `triton` requirement is the wrong shape. Declaring triton next to a
 #     vendor FlagTree is what produces Ascend's "0 active drivers" failure.
 #
-# Resolution needs an index that carries both locations: FlagTree is published to
-# flagos-pypi-hosted while flag_gems and flagcx sit in the per-vendor lane
-# (flagos-pypi-<vendor>), which is exactly how the CI scripts are configured
-# (FLAGTREE_INDEX_URL and FLAGGEMS_INDEX_URL in .github/scripts/hooks/set_env_*.sh).
-# A single --index-url therefore has to name a group repository containing both,
-# plus a proxy for PyPI and one for download.pytorch.org/whl/cpu.
+# The RC wheels share the flagos-pypi-230 index. Install torch_fl from the
+# vendor lane and CPU PyTorch from its upstream CPU index.
 VERSION_PINS = os.path.join(SOURCE_DIR, ".github", "version-pins.env")
 
 
@@ -1336,8 +1333,7 @@ def _requires_python() -> str:
     pins = _version_pins()
     version = pins.get(f"FLAGTREE_PYTHON_VERSION_{FLAGOS_ACCELERATOR}")
     if not version:
-        # tsingmicro and bpu build no FlagTree; they also publish no wheel, so
-        # this only affects a local build of one of them.
+        # A platform without an interpreter pin can still build locally.
         return ">=3.8"
     major, minor = version.split(".")[:2]
     return f">={major}.{minor},<{major}.{int(minor) + 1}"
@@ -1374,30 +1370,34 @@ def _flagos_sibling_requires() -> list:
     if FLAGOS_ACCELERATOR == "mps":
         # Apple Silicon (Metal) is a native backend with no vendor operator
         # library: no FlagTree/Triton line exists for Metal, and the platform
-        # table turns FlagGems and FlagCX off too (backends_mps.conf is empty).
+        # table turns FlagGems and FlagCX off too (backends_apple.conf is empty).
         # Declaring Triton here would be unsatisfiable -- it publishes no macOS
         # wheel -- so the MPS wheel ships with only torch and packaging.
         return []
     pins = _version_pins()
     reqs = []
-    flagtree = pins.get(f"FLAGTREE_VERSION_{FLAGOS_ACCELERATOR}")
+    vendor = _PLATFORM_TO_VENDOR.get(FLAGOS_ACCELERATOR, FLAGOS_ACCELERATOR)
+    flagtree = pins.get(f"FLAGTREE_VERSION_{vendor}")
+    triton = pins.get(f"TRITON_VERSION_{vendor}")
     if flagtree:
         # FlagTree *is* Triton -- it installs a `triton` distribution -- so
         # pinning it is what keeps a stock NVIDIA triton wheel out of the
         # environment on every platform that has a FlagTree build.
         reqs.append(f"flagtree=={flagtree}")
+    elif triton:
+        reqs.append(f"triton=={triton}")
     else:
-        # No FlagTree build is published for this platform, so Triton has to
-        # come from somewhere else. tsingmicro and bpu are the two.
         reqs.append("triton>=3.5.1")
     flag_gems = pins.get("FLAGGEMS_VERSION_DEFAULT")
     if not flag_gems:
         raise RuntimeError(f"{VERSION_PINS} defines no FLAGGEMS_VERSION_DEFAULT")
     reqs.append(f"flag_gems=={flag_gems}")
     flagcx = pins.get(f"FLAGCX_VERSION_{FLAGOS_ACCELERATOR}")
-    if flagcx:
+    if flagcx and FLAGOS_ACCELERATOR != "cuda":
         # Only the platforms whose vendor runtime FlagCX has a build for. The
         # others fall back to the NCCL-shaped path, so there is nothing to pin.
+        # CUDA functional workloads do not require collective communication;
+        # its pinned FlagCX dependency is opt-in via the cuda-comm extra.
         reqs.append(f"flagcx=={flagcx}")
     return reqs
 
@@ -1415,34 +1415,6 @@ TORCH_PIN = "torch>=2.10,<2.11"
 def _install_requires():
     reqs = [TORCH_PIN, "packaging>=23"]
     reqs += _flagos_sibling_requires()
-    # For a CUDA wheel we bundle libtorch_cuda.so and preload it at import; it
-    # needs the NVIDIA runtime libs present, so make them hard deps. Ascend/MetaX
-    # builds do not (they supply their own runtime), so keep it CUDA-only.
-    #
-    # FLAGOS_SKIP_CUDA_ASSETS=1 means we do NOT bundle libtorch_cuda.so (the same
-    # switch _bundle_cuda_assets() honors). That is the PPU case: the active torch
-    # is already a CUDA-enabled build (CUDA 13, PPU_SDK/CUDA_SDK supplies the
-    # runtime), so the pinned nvidia-*-cu12 wheels are both mismatched and
-    # unnecessary. Skip them so `pip install` does not drag in cu12 packages.
-    skip_assets = os.environ.get("FLAGOS_SKIP_CUDA_ASSETS", "0") == "1"
-    # A FlagGems-primary CUDA wheel (FLAGOS_BUILD_BOXING=OFF, the default) bundles
-    # no libtorch_cuda.so -- _bundle_cuda_assets() skips for the same reason -- so
-    # it must not pull the nvidia-*-cu12 runtime wheels either. Boxing is the
-    # opt-in that needs them.
-    #
-    # CUDA is the only accelerator asked, and it has to be asked first: these
-    # runtime wheels are a CUDA-only requirement, and _kernel_switches() raises
-    # for a platform whose pin contradicts an inherited environment value (say
-    # FLAGOS_BUILD_BOXING=1 in a lane that builds boxing, while the table is
-    # walked and reaches iluvatar). That objection is about the build's -D list,
-    # which still goes through _kernel_switches(), not about what this wheel's
-    # requirements are on a platform that never ships the runtime wheels anyway.
-    if (
-        FLAGOS_ACCELERATOR == "cuda"
-        and not skip_assets
-        and _kernel_switches(FLAGOS_ACCELERATOR)["FLAGOS_BUILD_BOXING"]
-    ):
-        reqs += _CUDA_RUNTIME_DEPS
     return reqs
 
 

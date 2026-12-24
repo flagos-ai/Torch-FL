@@ -4,15 +4,16 @@ dist/
 cmake-build*/
 torch_fl/lib/
 torch_fl/include/
-torch_fl/lib_maca/
-# DTK device-library bundle written by scripts/vendor/bundle_dcu_libtorch.sh; not source.
-torch_fl/lib_dcu/
+torch_fl/lib_metax/
+# DTK device-library bundle written by scripts/vendor/bundle_hygon_libtorch.sh; not source.
+torch_fl/lib_hygon/
 torch_fl/.nfs*
 # Machine-local staging dir/symlink for the external libtorch_cuda.so assets
-# (scripts/vendor/with_cuda_libtorch.sh, setup.py). Path differs per machine; not source.
+# (scripts/vendor/with_nvidia_libtorch.sh, setup.py). Path differs per machine; not source.
 .libtorch_cuda_assets
 # Written by setup.py at build time (records ACCELERATOR and KERNELS); not source.
 torch_fl/_build_config.py
+torch_fl/_platform_alias.py
 torch_fl/compatibility.json
 
 # Python
@@ -65,6 +66,11 @@ debug/
 
 # Transient agent worktrees
 .claude/worktrees/
+
+# Scratch space for agent exploration scripts. A throwaway under here was picked
+# up by a `git add -A` once and had to be removed from a branch afterwards; the
+# directory is for work in progress that is never meant to be committed.
+.scratch/
 
 # Empty hash-named lock files dropped in the repo root by tooling. Scoped to a
 # 64-hex-character basename rather than *.lock so real dependency lockfiles

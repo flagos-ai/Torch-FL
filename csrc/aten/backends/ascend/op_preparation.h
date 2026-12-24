@@ -3,7 +3,10 @@
 #pragma once
 
 #include <ATen/ATen.h>
+#include <ATen/Context.h>
 #include <c10/core/DeviceType.h>
+
+#include "../../empty.h"
 
 namespace at::native::flagos::ascend {
 
@@ -12,7 +15,12 @@ class OpPreparation {
   static at::Tensor apply_tensor_without_format(
       at::IntArrayRef sizes,
       const at::TensorOptions& options) {
-    return at::empty(sizes, RetargetToPrivateUse1(options));
+    const auto target = RetargetToPrivateUse1(options);
+    return at::native::flagos::empty_memory_format(
+        sizes, c10::optTypeMetaToScalarType(target.dtype_opt()),
+        target.layout_opt(), target.device_opt(), target.pinned_memory_opt(),
+        c10::impl::check_tensor_options_and_extract_memory_format(
+            target, std::nullopt));
   }
 
   static at::Tensor apply_tensor_with_format(
@@ -23,7 +31,10 @@ class OpPreparation {
   }
 
   static int8_t get_cube_math_type(bool allow_hf32 = false) {
-    return allow_hf32 ? 1 : 0;
+    // A kernel's HF32 capability is not permission to reduce FP32 precision.
+    // Share PyTorch's matmul policy with CUDA so "highest" applies to both
+    // the forward ACLNN call and the fused matmul backward.
+    return allow_hf32 && at::globalContext().allowTF32CuBLAS() ? 1 : 0;
   }
 
   static void check_tensor(

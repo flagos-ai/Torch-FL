@@ -15,8 +15,8 @@
 """Unit tests for the PrivateUse1 "flagos" profiler support work.
 
 Run (must go through the CUDA libtorch preload wrapper):
-    FLAGOS_BACKEND_CONFIG=torch_fl/configs/backends_cuda.conf \
-      bash scripts/vendor/with_cuda_libtorch.sh python -m pytest \
+    FLAGOS_BACKEND_CONFIG=torch_fl/configs/backends_nvidia.conf \
+      bash scripts/vendor/with_nvidia_libtorch.sh python -m pytest \
       tests/unit/test_profiler_privateuse1.py -v
 """
 
@@ -33,7 +33,7 @@ import pytest
 # the other order leaves torch's CUDAHooks cached against a process that has not
 # loaded them yet, and every later `torch.empty(..., device="flagos")` dies with
 # "Cannot initialize CUDA without ATen_cuda library". That is exactly the error
-# DCU's own import gate in .github/scripts/set_env_dcu.sh orders these two to
+# DCU's own import gate in .github/scripts/set_env_hygon.sh orders these two to
 # avoid, and exactly the one this file hit in CI (job 104244996282) on the
 # `torch.randn(512, 512, device="flagos")` inside test_stage_b_correlation_or_degrade.
 import torch_fl
@@ -41,23 +41,33 @@ import torch
 from torch.profiler import ProfilerActivity, profile
 
 
-_CUPTI_BUILD = torch_fl._build_accelerator() in ("", "cuda", "metax")
+# Both spellings of the build's platform: setup.py writes the vendor name
+# ("nvidia", "metax") and CMake the platform id ("cuda").
+_CUPTI_BUILD = torch_fl._build_accelerator() in ("", "cuda", "nvidia", "metax")
 
-# Mirrors csrc/runtime/guard.h. Three tail branches build a flagos stream, and
-# only two of them carry a real handle: USE_ASCEND wraps the aclrtStream pointer
-# into the stream id (MakeAscendStream), while every other accelerator macro --
-# USE_TSINGMICRO, USE_DCU, USE_GCU, USE_MUSA, USE_BPU, USE_MPS -- falls through to
-# `c10::Stream(UNSAFE, d, 0)`, an id of exactly zero. DCU is the clearest case:
-# its hipified wheel exports c10::hip::HIPCachingAllocator with zero c10::cuda
-# symbols, so the c10::cuda delegation at the top of that function cannot even
-# link there.
+# Mirrors the synthetic tail of csrc/runtime/guard.h. Non-boxing Hygon owns a
+# real stream registry and carries HIP handles through the PrivateUse1 stream
+# ID, without depending on c10::cuda symbols.
+#
+# Spelled with both halves for the same reason as _CUPTI_BUILD above: the
+# record holds the vendor, and only `tsingmicro` spells its platform id the
+# same way. Keyed on the platform id alone this gate answered False on every
+# one of these builds -- the Hygon lane ran the test and failed on the
+# synthetic id the comment above predicts, which is how the omission surfaced
+# (run 40818353562, job artifact pytest-hygon-1).
 _GUARD_STREAM_IS_SYNTHETIC = torch_fl._build_accelerator() in (
     "tsingmicro",
-    "dcu",
     "gcu",
+    "enflame",
     "musa",
+    "mthreads",
     "bpu",
+    "drobotics",
     "mps",
+    "apple",
+) or (
+    torch_fl._build_accelerator() in ("dcu", "hygon")
+    and "boxing" in torch_fl._build_config.KERNELS
 )
 
 
@@ -77,7 +87,7 @@ def test_guard_stream_is_real_not_synthetic():
     torch_fl/flagos/__init__.py aimed at FSDP compatibility -- they forward
     to ``torch.cuda.*``, which under the CPU-only torch wheel is either a
     dummy ``_StreamShim`` (unconditionally stream_id/cuda_stream=0, wired up
-    by torch_fl.accelerator.cuda._cuda_compat for triton) or, for
+    by torch_fl.accelerator.nvidia._cuda_compat for triton) or, for
     ``torch.cuda.Stream``, raises "Tried to instantiate dummy base class
     Stream" (the CPU wheel's native _CudaStreamBase is an unconditional
     stub). Neither path reaches c10::flagos::GuardImpl at all, so that
@@ -173,7 +183,8 @@ def test_stage_b_chrome_trace_has_gpu_kernels():
     CUPTI-decoded names and non-zero durations. This is the core Stage B goal --
     torch.profiler capturing the CUDA kernel timeline via our dlopen'd CUPTI
     child profiler, on the CPU-torch + external libtorch_cuda stack (no CUDA
-    wheel). Running N matmuls must surface N sgemm kernels, not just one.
+    wheel). Running N matmuls must surface at least N matmul kernels, including
+    FlagGems kernels on the default NVIDIA route.
     """
     N = 10
     x = torch.randn(1024, 1024, device="flagos")
@@ -218,9 +229,11 @@ def test_stage_b_chrome_trace_has_gpu_kernels():
         for e in named
         if "sgemm" in str(e.get("name", "")).lower()
         or "gemm" in str(e.get("name", "")).lower()
+        or "mm_kernel" in str(e.get("name", "")).lower()
+        or "matmul" in str(e.get("name", "")).lower()
     ]
     assert sgemm, (
-        f"no matmul (sgemm) kernel captured; names={[e.get('name') for e in named][:5]}"
+        f"no matmul kernel captured; names={[e.get('name') for e in named][:5]}"
     )
     # We launched N matmuls; expect roughly N sgemm launches (allow some slack).
     assert len(sgemm) >= N // 2, f"expected ~{N} sgemm kernels, got {len(sgemm)}"
@@ -270,6 +283,15 @@ def _load_loaded_libtorch_fl(lib_path):
     return ctypes.CDLL(lib_path)
 
 
+@pytest.mark.skipif(
+    torch_fl._build_accelerator()
+    not in ("", "cuda", "metax", "dcu", "musa", "ascend", "gcu"),
+    reason="the op<->kernel correlation bridge is driven by a device tracer, and "
+    "this accelerator compiles the unavailable one (csrc/profiler/, see "
+    "tests/unit/test_device_tracer_selection.py): with no activity API to hook, "
+    "pushCorrelationId has nothing to call it and a zero count is the documented "
+    "behavior rather than a regression",
+)
 def test_stage_b_correlation_or_degrade():
     """Stage B correlation test: verify pushCorrelationId/popCorrelationId are
     called when profiling PrivateUse1 activities.

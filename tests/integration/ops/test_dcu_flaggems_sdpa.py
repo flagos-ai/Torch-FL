@@ -14,7 +14,7 @@
 
 """DCU coverage for the FlagGems ``scaled_dot_product_attention`` route.
 
-``backends_dcu.conf`` routes ``scaled_dot_product_attention`` to FlagGems, which
+``backends_hygon.conf`` routes ``scaled_dot_product_attention`` to FlagGems, which
 means the composite reaches ``flag_gems``' Triton ``_attn_fwd`` instead of the
 boxing route's math decomposition. The route exists for one call in particular:
 Qwen-Image-2.1's prefill hands every one of its 32 blocks a ``(1, 1, 1, 4122)``
@@ -79,12 +79,12 @@ import torch_fl
 
 DEVICE = "flagos:0"
 
-pytestmark = pytest.mark.dcu
+pytestmark = [pytest.mark.dcu, pytest.mark.flaggems, pytest.mark.main_ops]
 
 # The FlagGems SDPA route is the one conf entry the dispatcher does not select
 # for itself. `csrc/aten/sdp_choice_stub.cc` registers one PrivateUse1 kernel for
 # the composite under every conf, and that kernel reads `GetBackendForOp` to
-# decide between the FlagGems callable and the boxing kernel -- so neither the
+# decide between FlagGems and the ATen composite -- so neither the
 # conf text nor the dispatch log says which arm a call took (both arms are served
 # by the same key; there is no route to print, the kernel *is* the route).
 #
@@ -315,9 +315,9 @@ def _active_conf() -> str:
 
 def _require_dcu_flaggems() -> None:
     """Skip unless this is a DCU boxing build with a usable FlagGems runtime."""
-    if not _active_conf().endswith("backends_dcu.conf"):
+    if not _active_conf().endswith("backends_hygon.conf"):
         pytest.skip(
-            "the DCU FlagGems routes are stated in backends_dcu.conf; this run "
+            "the DCU FlagGems routes are stated in backends_hygon.conf; this run "
             f"selected {_active_conf() or '<no conf>'}"
         )
     if torch_fl.flagos.device_count() < 1:
@@ -396,7 +396,7 @@ def _sdpa_report(result: subprocess.CompletedProcess):
 
 @pytest.fixture(scope="module")
 def sdpa_shipped():
-    """The shipped ``backends_dcu.conf``, with no environment override."""
+    """The shipped ``backends_hygon.conf``, with no environment override."""
     _require_dcu_flaggems()
     result = _run_sdpa_cases()
     assert result.returncode == 0, f"sdpa probe failed\n{result.stderr}"
@@ -407,7 +407,7 @@ def sdpa_shipped():
 def sdpa_switched_off():
     """The same cases with the documented runtime switch set."""
     _require_dcu_flaggems()
-    result = _run_sdpa_cases({"FLAGOS_OP_scaled_dot_product_attention": "cuda"})
+    result = _run_sdpa_cases({"FLAGOS_OP_scaled_dot_product_attention": "none"})
     assert result.returncode == 0, f"sdpa probe failed\n{result.stderr}"
     return _sdpa_report(result)
 
@@ -531,8 +531,8 @@ class TestDcuFlaggemsSdpaRoute:
             "the converted additive is not reaching the kernel"
         )
 
-    def test_off_switch_returns_every_call_to_the_boxing_route(self, sdpa_switched_off):
-        """``FLAGOS_OP_scaled_dot_product_attention=cuda`` is the whole switch.
+    def test_off_switch_uses_the_aten_composite(self, sdpa_switched_off):
+        """``FLAGOS_OP_scaled_dot_product_attention=none`` is the whole switch.
 
         The same conf is in use in both arms -- only this variable differs -- so
         this is also the check that the eligible cases' route came from the conf

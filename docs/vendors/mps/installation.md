@@ -57,13 +57,12 @@ and are not per-build choices:
 
 | Switch | Value | Why |
 |---|---|---|
-| `FLAGOS_BUILD_VENDOR` | on | The native operator tree lives in `csrc/aten/backends/mps/` and links `-framework MetalPerformanceShadersGraph` for the MPSGraph kernels. |
-| `FLAGOS_BUILD_BOXING` | **off** | This is a native backend. It never re-tags a `flagos` tensor onto `DispatchKey::MPS` or `DispatchKey::CUDA` and never builds the CUDA boxing kernels. |
+| `FLAGOS_BUILD_VENDOR` | on | The native operator tree lives in `csrc/aten/backends/apple/` and links `-framework MetalPerformanceShadersGraph` for the MPSGraph kernels. |
 | `FLAGOS_BUILD_FLAGGEMS` | **off** | No FlagGems/Triton line targets Metal. |
 | `FLAGOS_BUILD_FLAGGEMS_CPP` | **off** | No `liboperators.so` exists for the Metal stack. |
 | `FLAGOS_BUILD_TILEOPS` | **off** | No TileOps line for Metal. |
 
-The device runtime is Objective-C++ (`csrc/runtime/accelerator/mps/*.mm`)
+The device runtime is Objective-C++ (`csrc/runtime/accelerator/apple/*.mm`)
 because Metal is an Objective-C API; the runtime links `-framework Metal` and
 `-framework Foundation`. Metal is also why the `mps` entry is the only platform
 whose `project_languages` includes `OBJCXX`.
@@ -148,12 +147,12 @@ and `silu_backward` increments. The Qwen3.5 GatedDeltaNet checkpoint run then
 identified the two out-of-place `masked_fill` spellings as MPSGraph selects,
 bringing the native set to thirty-seven.
 Those thirty-seven are claimed on the `PrivateUse1` `mps` slot by
-`csrc/aten/register.cc`, and `torch_fl/configs/backends_mps.conf` routes exactly
+`csrc/aten/register.cc`, and `torch_fl/configs/backends_apple.conf` routes exactly
 them to `mps` and every other op to `none`, which is what sends the rest to
 `cpu_fallback`. The routes
-are generated from `csrc/aten/backends/mps/generated/mps_register.inc`, so the
+are generated from `csrc/aten/backends/apple/generated/mps_register.inc`, so the
 conf cannot name an op the operator library does not register.
-`torch_fl/accelerator/mps/` holds `mps_stream.py`, the stream/event wrappers
+`torch_fl/accelerator/apple/` holds `mps_stream.py`, the stream/event wrappers
 `torch.flagos.Stream` dispatches to.
 
 Results are correct on every op: the accelerated thirty-seven are compared
@@ -168,9 +167,9 @@ against the CPU reference in `tests/integration/ops/test_mps_unary.py`,
 `test_mps_index_select.py`, `test_mps_take.py`, `test_mps_gather.py`,
 `test_mps_layer_norm.py`, `test_mps_cat.py`, `test_mps_where.py` and
 `test_mps_batch_norm.py`, and `test_mps_masked_fill.py` for both out-of-place
-`masked_fill` spellings, plus `test_mps_contiguous.py` for the native copy
-paths these operators use, and a case their
-kernels decline takes the CPU round-trip rather than a wrong answer. The
+`masked_fill` spellings. The shared `tests/integration/common/test_transfer.py`
+exercises the copy paths these operators use on every hardware lane. A case the
+operator kernels decline takes the CPU round-trip. The
 `gemm` kernels serve `nn.Linear` by keeping `weight.t()` in the graph rather
 than copying it: a transposed last two axes over dense memory is recognised and
 handed to MPSGraph's transpose node, which measured free next to the copy it

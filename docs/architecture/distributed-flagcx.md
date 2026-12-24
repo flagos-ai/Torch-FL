@@ -22,9 +22,9 @@ backend:
   (allreduce / allgather / reduce_scatter / alltoall / broadcast / gather / scatter / reduce /
   send / recv / barrier, …). Each override converts privateuseone tensors into the device view
   the inner backend needs (`_C._flagos_to_cuda_view`), delegates to `self._inner`, and returns
-  the inner backend's Work. Inner backend priority: FlagCX → the vendor's native backend
-  (HCCL for ascend, NCCL for nvidia/metax, MCCL for MUSA) → host-staged gloo, the last tier
-  and the only one that needs no vendor library (§0.4).
+  the inner backend's Work. The general order is FlagCX, an available vendor-native
+  backend, and host-staged gloo. Ascend uses the FlagCX CANN adaptor first and goes
+  directly to host-staged gloo when the adaptor is unavailable.
 
 - **Registration**: `import torch_fl` calls `register_flagos_backend()`, which runs
   `Backend.register_backend("flagos", creator, devices=[torch._C._get_privateuse1_backend_name()])`
@@ -64,8 +64,8 @@ Integrate against this contract; do not guess:
 5. The FlagCX plugin's `__init__.py` also hacks PrefixStore via `replace_prefix`
    (`cuda→flagcx_dev`) and overrides `batch_isend_irecv` on torch>=2.7. These are flagcx's own
    behaviors and are unrelated to ProcessGroupFlagOS.
-6. When flagcx is not installed, `_try_build_flagcx` returns False and the code falls back to
-   HCCL/NCCL automatically.
+6. When FlagCX is unavailable, the wrapper tries the vendor-native backend if one is
+   configured, then tries host-staged gloo.
 
 ### 0.2 GCU integration status (verified on two Enflame S60 devices)
 
@@ -137,7 +137,7 @@ implementation (`torch_fl/accelerator/` had `ascend`, `gcu`, `metax`, `dcu`, `cu
 `ppu`), so those three were blocked on that work, not on the collective path.
 
 That work landed as PR #467 over `6b69999`, and with it the three nodeids are no longer blocked by
-it: MUSA now has `torch_fl/accelerator/musa/musa_stream.py`, and the vendor dispatches name their
+it: MUSA now has `torch_fl/accelerator/mthreads/musa_stream.py`, and the vendor dispatches name their
 arms rather than ending in an `else` that meant Ascend. On an MTT S5000 the failing frame
 (`FSDPCommContext.lazy_init`) and FSDP2 itself now run — `tests/manual/musa/test_fsdp2_musa.py
 --world-size 2` trained to a finite, non-increasing loss across two MTT S5000 devices. That run's
@@ -152,7 +152,7 @@ not re-run through the HF harness.
 ### 1.1 Zero-copy bridging
 
 flagos tensors and CUDA tensors share the same device memory. `flagos_to_cuda_view_impl` in
-`torch_fl/csrc/module.cc` builds a tensor carrying `DispatchKey::CUDA` over the same `data_ptr`
+`csrc/bindings/module.cc` builds a tensor carrying `DispatchKey::CUDA` over the same `data_ptr`
 (holding a reference to the original flagos tensor so the memory is not freed). The communication
 backend therefore receives what is, to it, a CUDA tensor, entirely unaware of flagos.
 
@@ -172,7 +172,7 @@ backend therefore receives what is, to it, a CUDA tensor, entirely unaware of fl
 
 ### 1.3 The authoritative source for vendor detection
 
-`_patch_flaggems_codegen_config()` in `torch_fl/__init__.py` sets the `GEMS_VENDOR` environment
+`configure_vendor()` in `torch_fl/compat/flaggems/runtime.py` sets the `GEMS_VENDOR` environment
 variable to one of `nvidia` / `metax` / `ascend` at import time. The distributed layer should
 **reuse that variable directly** rather than starting a second hardware detection scheme.
 

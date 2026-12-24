@@ -1,0 +1,334 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+# Keep pip's nested network retries within the hardware job budget.
+PIP_RETRY_TIMEOUT=60
+PIP_RETRY_RETRIES=2
+PIP_RETRY_MAX_ATTEMPTS=2
+export PIP_RETRY_NO_CACHE=0
+CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
+CPU_TORCH_INDEX_URL="${TORCH_FL_CPU_TORCH_INDEX_URL:-$CPU_TORCH_INDEX_URL_DEFAULT}"
+# FlagTree provides Triton support. The pinned RC wheel pairs with
+# Triton 3.6 and is published as cp312 only, so the isolated test environment
+# below has to run on Python 3.12.
+FLAGTREE_INDEX_URL="${TORCH_FL_FLAGTREE_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
+FLAGTREE_VERSION="${TORCH_FL_FLAGTREE_VERSION:-$FLAGTREE_VERSION_nvidia}"
+FLAGTREE_PYTHON_VERSION="${TORCH_FL_FLAGTREE_PYTHON_VERSION:-$FLAGTREE_PYTHON_VERSION_cuda}"
+FLAGTREE_MIN_GLIBC="${TORCH_FL_FLAGTREE_MIN_GLIBC:-$FLAGTREE_MIN_GLIBC_DEFAULT}"
+FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
+FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
+FLAGCX_VERSION="${TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_cuda}"
+
+python_matches_version() {
+  "$1" - "$FLAGTREE_PYTHON_VERSION" <<'PY'
+import sys
+
+expected = tuple(int(part) for part in sys.argv[1].split("."))
+raise SystemExit(0 if sys.version_info[:2] == expected else 1)
+PY
+}
+
+select_test_python() {
+  local candidate
+  for candidate in \
+    "${TORCH_FL_TEST_PYTHON:-}" \
+    "python$FLAGTREE_PYTHON_VERSION" \
+    "/usr/bin/python$FLAGTREE_PYTHON_VERSION"; do
+    [[ -n "$candidate" ]] || continue
+    if [[ "$candidate" != */* ]]; then
+      candidate="$(command -v "$candidate" 2>/dev/null || true)"
+      [[ -n "$candidate" ]] || continue
+    fi
+    if [[ -x "$candidate" ]] && python_matches_version "$candidate"; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+python_has_headers() {
+  "$1" -c 'import os, sysconfig; raise SystemExit(0 if os.path.exists(os.path.join(sysconfig.get_paths()["include"], "Python.h")) else 1)' \
+    >/dev/null 2>&1
+}
+
+export FLAGOS_BUILD_FLAGGEMS_CPP=0
+export FLAGOS_SKIP_CUDA_ASSETS=1 FLAGOS_DISABLE_CUDA_ASSETS=1
+
+install_test_python() {
+  if command -v uv >/dev/null 2>&1; then
+    echo "Installing Python $FLAGTREE_PYTHON_VERSION with uv..."
+    if uv python install "$FLAGTREE_PYTHON_VERSION"; then
+      local installed
+      installed="$(uv python find "$FLAGTREE_PYTHON_VERSION" 2>/dev/null || true)"
+      if [[ -n "$installed" && -x "$installed" ]] && python_matches_version "$installed"; then
+        TEST_PYTHON="$installed"
+        return 0
+      fi
+    fi
+  fi
+  echo "Installing Python $FLAGTREE_PYTHON_VERSION from the deadsnakes PPA..."
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq software-properties-common
+  add-apt-repository -y ppa:deadsnakes/ppa
+  apt-get update -qq
+  apt-get install -y -qq "python$FLAGTREE_PYTHON_VERSION" \
+    "python$FLAGTREE_PYTHON_VERSION-venv" "python$FLAGTREE_PYTHON_VERSION-dev"
+  TEST_PYTHON="$(command -v "python$FLAGTREE_PYTHON_VERSION")"
+}
+
+VENV_ROOT="${TORCH_FL_VENV_ROOT:-${RUNNER_TEMP:-$REPO_ROOT/.ci}/torch-fl-cuda-${CI_STAGE}}"
+TEST_PYTHON="$(select_test_python || true)"
+if [[ -z "$TEST_PYTHON" ]]; then
+  if ! install_test_python; then
+    echo "::error::Python $FLAGTREE_PYTHON_VERSION is required by FlagTree $FLAGTREE_VERSION"
+    exit 1
+  fi
+fi
+echo "Test Python: $TEST_PYTHON ($("$TEST_PYTHON" -c 'import sys; print(sys.version.split()[0])'))"
+
+if ! "$TEST_PYTHON" -m venv --clear "$VENV_ROOT"; then
+  echo "::warning::$TEST_PYTHON cannot create a venv; trying uv"
+  if ! command -v uv >/dev/null 2>&1; then
+    "$TEST_PYTHON" -m pip install --upgrade uv
+  fi
+  uv venv --clear --seed --python "$TEST_PYTHON" "$VENV_ROOT"
+fi
+VENV_PYTHON="$VENV_ROOT/bin/python"
+if [[ ! -x "$VENV_PYTHON" ]]; then
+  echo "::error::Isolated Python was not created at $VENV_ROOT"
+  exit 1
+fi
+
+PIP_RETRY_PYTHON="$VENV_PYTHON" pip_retry --upgrade pip "setuptools>=64,<77" "setuptools-scm>=8,<10" "wheel==0.46.2" cmake build
+install_cpu_torch
+
+# FlagTree ships its own Triton provider; nothing else in the environment may
+# shadow it, so it is installed last with --no-deps.
+#
+# The source-free NVIDIA FlagTree wheel links its bundled libtriton.so against
+# the glibc symbol versions of the distribution it was built on, and the current
+# wheels require GLIBC_2.38. An image older than that installs the wheel
+# successfully and then fails while importing triton, reporting the missing
+# symbol from a C extension instead of the actual image requirement. Check the
+# image up front so the failure names the requirement and its fix.
+detect_glibc_version() {
+  local version=""
+  if command -v getconf >/dev/null 2>&1; then
+    version="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $NF}')"
+  fi
+  if [[ -z "$version" ]] && command -v ldd >/dev/null 2>&1; then
+    version="$(ldd --version 2>/dev/null | head -n 1 | awk '{print $NF}')"
+  fi
+  printf '%s' "${version%%[^0-9.]*}"
+}
+
+IMAGE_GLIBC="$(detect_glibc_version)"
+if [[ -z "$IMAGE_GLIBC" ]]; then
+  echo "::error::Unable to determine the glibc version of this image"
+  exit 1
+fi
+if [[ "$(printf '%s\n%s\n' "$FLAGTREE_MIN_GLIBC" "$IMAGE_GLIBC" | sort -V | head -n 1)" != "$FLAGTREE_MIN_GLIBC" ]]; then
+  echo "::error::FlagTree $FLAGTREE_VERSION requires glibc >= $FLAGTREE_MIN_GLIBC; this image provides $IMAGE_GLIBC"
+  exit 1
+fi
+echo "Image glibc: $IMAGE_GLIBC (FlagTree requires >= $FLAGTREE_MIN_GLIBC)"
+
+install_flagtree
+
+# CUDA functional CI does not exercise FlagCX collectives. Keep the native
+# plugin out of the isolated environment unless communication is requested.
+export FLAGCX_TORCH_BACKEND="${FLAGCX_TORCH_BACKEND:-vendor}"
+if [[ "${TORCH_FL_CUDA_FLAGCX_WHEEL:-0}" == "1" ]]; then
+  if [[ "${CUDA_VERSION:-}" != 13.3.* ]]; then
+    echo "::error::CUDA FlagCX requires a verified CUDA 13.3 toolkit/driver environment" >&2
+    exit 1
+  fi
+  PIP_RETRY_PYTHON="$VENV_PYTHON" pip_retry --no-deps --only-binary=:all: \
+    --index-url "$FLAGGEMS_INDEX_URL" "flagcx===$FLAGCX_VERSION"
+  export FLAGCX_TORCH_BACKEND=flagos
+  # The wheel build runs in a separate step without an importable torch_fl;
+  # keep FlagCX auto-loading off across steps and import it on demand for comm.
+  export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+else
+  # FlagTree 0.7.0rc2 probes its TLE distributed runtime while FlagGems is
+  # imported. That probe can find a libflagcx.so even when no flagcx Python
+  # package was installed here. The library it finds needs
+  # libcudart.so.12, whereas this job uses CUDA 13.0; disable only TLE's
+  # optional distributed loader until a toolkit-matched FlagCX wheel is used.
+  export USE_TLE_DIST=0
+  echo "::notice::CUDA functional scope: FlagCX communication is not validated"
+fi
+
+# Install the published FlagGems wheel after FlagTree. --no-deps keeps the
+# CPU-only torch ABI intact; install its non-torch dependencies explicitly.
+PIP_RETRY_PYTHON="$VENV_PYTHON" pip_retry 'packaging>=26.0' 'PyYAML==6.0.1' 'sqlalchemy==2.0.48' numpy
+install_flag_gems
+
+if [[ "$CI_STAGE" == "integration" ]]; then
+  # The host-program tests use torch.utils.cpp_extension.load, which requires
+  # Ninja even though the wheel itself can be built with CMake/Make.
+  PIP_RETRY_PYTHON="$VENV_PYTHON" pip_retry pytest ninja \
+    "transformers==$QWEN3_TRANSFORMERS_VERSION_DEFAULT"
+fi
+
+CPU_TORCH_ROOT="$("$VENV_PYTHON" - <<'PY'
+from pathlib import Path
+import torch
+
+print(Path(torch.__file__).resolve().parent)
+assert torch.__version__.split("+", 1)[0] == "2.10.0", torch.__version__
+assert torch.version.cuda is None, torch.version.cuda
+PY
+)"
+
+export VIRTUAL_ENV="$VENV_ROOT"
+export PATH="$VENV_ROOT/bin:$PATH"
+export PYTHONNOUSERSITE=1
+export PYTHONPATH=""
+export FLAGOS_ACCELERATOR=cuda
+export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+export CUDA_PATH="${CUDA_PATH:-$CUDA_HOME}"
+export FLAGGEMS_DIR=""
+export FLAGCX_PATH="${FLAGCX_PATH:-/opt/FlagCX}"
+# The image startup hook interprets FLAGTREE_VERSION as a reinstall request.
+# Keep the checkout's resolved pin separate in every subsequent shell.
+export TORCH_FL_FLAGTREE_VERSION="$FLAGTREE_VERSION"
+export GEMS_VENDOR="${GEMS_VENDOR:-nvidia}"
+# Keep the CUDA FlagTune workaround until the new FlagTree wheel has passed an
+# on-device autotune run. The old wheel lacked the manifest machinery; without
+# this override, every FlagGems-routed kernel whose autotuner takes the
+# Cost Model path dies loading the model bundle: the old wheel has no
+# FLAGTUNE_MANIFEST_URL default and the runner provides none, so
+# model_sources raises ManifestFetchError (TestAutograd goes red on it).
+# USE_FLAGTUNE=0 forces TuningMode.DEFAULT in flag_gems.runtime.resolve_
+# tuning_mode, restoring the legacy default autotune policy -- the behavior
+# this CI was green with before FlagTune. Must read exactly 0/1.
+# CUDA-only exception: the other six wheels resolve the probe (their jobs are
+# green), so they keep tuning coverage; do NOT copy this export elsewhere.
+export USE_FLAGTUNE=0
+
+CLEAN_CMAKE_PREFIX_PATH="$(strip_vendor_paths "${CMAKE_PREFIX_PATH:-}")"
+CLEAN_LIBRARY_PATH="$(strip_vendor_paths "${LIBRARY_PATH:-}")"
+CLEAN_LD_LIBRARY_PATH="$(strip_vendor_paths "${LD_LIBRARY_PATH:-}")"
+export CMAKE_PREFIX_PATH="$CPU_TORCH_ROOT/share/cmake${CLEAN_CMAKE_PREFIX_PATH:+:$CLEAN_CMAKE_PREFIX_PATH}"
+export CPATH="$CUDA_HOME/include${CPATH:+:$CPATH}"
+export LIBRARY_PATH="$CUDA_HOME/targets/x86_64-linux/lib/stubs:$CUDA_HOME/lib64${CLEAN_LIBRARY_PATH:+:$CLEAN_LIBRARY_PATH}"
+# Load the CPU wheel's core. Putting the accelerator torch's entire lib/ on
+# this path can load its libtorch_cpu first and duplicate dispatcher registrations.
+export LD_LIBRARY_PATH="$CPU_TORCH_ROOT/lib:$CUDA_HOME/lib64${CLEAN_LD_LIBRARY_PATH:+:$CLEAN_LD_LIBRARY_PATH}"
+
+cd "$REPO_ROOT"
+# Verify that the source-free wheel installed the Triton provider it ships,
+# rather than a stock Triton left over in the environment.
+python - <<'PY'
+import importlib.metadata
+import os
+from pathlib import Path
+
+import triton
+
+if os.environ.get("USE_TLE_DIST") == "0":
+    # Check the import that FlagGems triggers before spending time on build_ext.
+    from triton.experimental.tle import language  # noqa: F401
+
+expected = os.environ["TORCH_FL_FLAGTREE_VERSION"]
+flagtree_version = importlib.metadata.version("flagtree")
+assert flagtree_version == expected, (flagtree_version, expected)
+
+distribution = importlib.metadata.distribution("flagtree")
+provided = {str(entry).split("/", 1)[0] for entry in distribution.files or ()}
+assert "triton" in provided, sorted(provided)
+
+triton_root = Path(triton.__file__).resolve().parent
+assert triton_root == Path(distribution.locate_file("triton")).resolve(), triton_root
+print(f"FlagTree: {flagtree_version}")
+print(f"Triton module: {triton_root}")
+print(f"Triton version: {triton.__version__}")
+PY
+
+if [[ "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" != 1 ]]; then
+  if [[ "$CI_STAGE" == "build" || "$CI_STAGE" == "integration" ]]; then
+    # Prebuild so package_data sees libtorch_fl.so before python -m build.
+    build_flagos_inplace
+  fi
+  if ! command -v nvidia-smi >/dev/null 2>&1; then
+    echo "::error::nvidia-smi is unavailable"
+    exit 1
+  fi
+  nvidia-smi
+fi
+
+python - "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" <<'PY'
+import importlib.machinery
+import importlib.util
+import sys
+from pathlib import Path
+
+import torch
+
+torch_path = Path(torch.__file__).resolve()
+assert sys.executable.startswith("/"), sys.executable
+assert torch.__version__.split("+", 1)[0] == "2.10.0", torch.__version__
+assert torch.version.cuda is None, torch.version.cuda
+assert "/opt/conda/" not in str(torch_path), torch_path
+
+print(f"Isolated Python: {sys.executable}")
+print(f"CPU PyTorch: {torch.__version__}")
+print(f"CPU torch path: {torch_path}")
+
+# The default Native Host wheel is verified after it is installed. For
+# the in-place build, inspect its record without importing torch_fl.
+if sys.argv[1] != "1":
+    record = Path("torch_fl/_build_config.py")
+    assert record.is_file(), record
+    loader = importlib.machinery.SourceFileLoader("_flagos_build_config", str(record))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    config = importlib.util.module_from_spec(spec)
+    loader.exec_module(config)
+    assert "boxing" not in config.KERNELS, config.KERNELS
+    assert "flaggems" in config.KERNELS, config.KERNELS
+    print(f"Kernel sets: {tuple(config.KERNELS)}")
+PY
+
+if [[ -n "${GITHUB_PATH:-}" ]]; then
+  # Later steps resolve `bash` and `python` through a PATH the runner assembles
+  # from these lines and from the image config:
+  #   PATH=<lines, reversed, ':'-joined>:<PATH reported by `docker inspect`>
+  # (actions/runner, Handlers/StepHost.cs). This job image declares no PATH in
+  # its image config, so whatever is written here becomes the whole PATH: a bare
+  # `$VENV_ROOT/bin` line would drop `/usr/bin` and `/bin`, and the next
+  # `docker exec` fails with `exec: "bash": executable file not found in $PATH`.
+  # Publish the interpreter's own PATH, venv first, so later steps resolve
+  # commands exactly as this script does.
+  printf '%s\n' "$PATH" >> "$GITHUB_PATH"
+fi
+if [[ -n "${GITHUB_ENV:-}" ]]; then
+
+  : "${FLAGOS_BACKEND_CONFIG:=}"
+  : "${FLAGOS_CUDA_ASSETS_DIR:=}"
+  : "${FLAGOS_SKIP_CUDA_ASSETS:=}"
+  : "${FLAGOS_DISABLE_CUDA_ASSETS:=}"
+  export FLAGOS_VENDOR_TORCH_LIB=""
+  export TORCH_FL_VENDOR_TORCH_VERSION=""
+  export_ci_env PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR CUDA_HOME CUDA_PATH FLAGGEMS_DIR FLAGCX_PATH FLAGCX_TORCH_BACKEND TORCH_FL_FLAGTREE_VERSION GEMS_VENDOR FLAGOS_BUILD_FLAGGEMS_CPP USE_FLAGTUNE CMAKE_PREFIX_PATH CPATH LIBRARY_PATH LD_LIBRARY_PATH FLAGOS_BACKEND_CONFIG FLAGOS_CUDA_ASSETS_DIR FLAGOS_SKIP_CUDA_ASSETS FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_VENDOR_TORCH_LIB TORCH_FL_VENDOR_TORCH_VERSION
+  if [[ -n "${TORCH_DEVICE_BACKEND_AUTOLOAD:-}" ]]; then
+    printf 'TORCH_DEVICE_BACKEND_AUTOLOAD=%s\n' "$TORCH_DEVICE_BACKEND_AUTOLOAD" >> "$GITHUB_ENV"
+  fi
+  if [[ -n "${USE_TLE_DIST:-}" ]]; then
+    printf 'USE_TLE_DIST=%s\n' "$USE_TLE_DIST" >> "$GITHUB_ENV"
+  fi
+fi

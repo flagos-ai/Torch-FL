@@ -3,7 +3,7 @@
 The twelve `FLAGOS_ACCELERATOR` values, what each is, and what it actually
 supports. The tree layout made this "obvious" to maintainers but hid the
 asymmetries — PPU is Python-only, TsingMicro's Python compat is a Qwen-Image-2.1
-rope shim only, `soft_lowp` is aten-only, and CI covers nine of the twelve — so
+rope shim only, `soft_lowp` is aten-only, and CI covers ten of the thirteen — so
 this page is the authoritative answer.
 
 The directory inventory at the end is machine-checked by
@@ -12,31 +12,29 @@ when a platform gains or loses one.
 
 ## Matrix
 
-| `FLAGOS_ACCELERATOR` | Kind | runtime dir | aten backend | Python compat | conf routes | CI |
+| lane (`FLAGOS_ACCELERATOR` id) | Kind | runtime dir | aten backend | Python compat | conf routes | CI |
 |---|---|---|---|---|---|---|
-| `cuda` | native CUDA (FlagGems-primary; CUDA boxing opt-in) | `cuda` | — (C++ / FlagGems / CUDA) | `cuda` | 2034 | yes |
-| `ppu` | CUDA-ABI (FlagGems-primary; PPU libtorch only in a boxing build) | `cuda` (+ `lib_ppu/` bundle) | — (FlagGems / boxing opt-in) | `ppu` | 2037 | yes |
-| `metax` | CUDA-ABI (FlagGems-primary; native retired; boxing opt-in) | `metax` | — (FlagGems / boxing opt-in) | `metax` | 2037 | yes |
-| `dcu` | CUDA-ABI (FlagGems-primary; DTK torch only in a boxing build) | `cuda` (+ `dcu` DTK-core shim) | — (FlagGems / boxing opt-in) | `dcu` | 2037 | yes |
-| `kunlunxin` | vendor-native (xdnn op library) | `kunlunxin` | `kunlunxin` | — (no dir) | 2037 | yes |
-| `ascend` | vendor-native (ACLNN) | `ascend` | `ascend` | `ascend` | 2037 | yes |
-| `gcu` | vendor-native (topsaten) | `gcu` | `gcu` | `gcu` | 2037 | yes |
-| `musa` | vendor-native (mudnn) | `musa` | `musa` | `musa` (stream/event only) | 2037 | yes |
-| `tsingmicro` | CUDA-ABI (FlagGems-primary; boxing opt-in) | `tsingmicro` | `tsingmicro` (RNG kernels only; ops otherwise FlagGems) | `tsingmicro` (Qwen-Image-2.1 rope shim only) | 81 | no |
-| `bpu` | no per-op kernels (graph compile) | `bpu` | — | `bpu` | 0 | no |
-| `iluvatar` | FlagGems-primary + native vendor kernels (no boxing) | `iluvatar` | `iluvatar` (FlagGems register + ixdnn/ixblas native kernels) | — (no dir) | 2037 | yes |
-| `mps` | vendor-native (Metal / MPSGraph) | `mps` | `mps` (MPSGraph-first: 37 native routes) | `mps` (stream/event only) | 2037 | yes |
+| `nvidia` | FlagGems-primary on CUDA | `nvidia` | FlagGems, optional native precision | `nvidia` | 2035 | yes |
+| `thead` | FlagGems-primary on the PPU runtime | `nvidia` | FlagGems | `thead` | 2045 | yes |
+| `metax` | FlagGems-primary on MACA | `metax` | FlagGems, optional AOT native hosts | `metax` | 2045 | yes |
+| `hygon` | FlagGems-primary on DTK | `nvidia` (+ DTK-core shim) | FlagGems, optional AOT native hosts | `hygon` | 2045 | yes |
+| `kunlunxin` | vendor-native (xdnn op library) | `kunlunxin` | `kunlunxin` | `kunlunxin` (FlagGems shim only) | 2045 | yes |
+| `ascend` | vendor-native (ACLNN) | `ascend` | `ascend` | `ascend` | 2045 | yes |
+| `enflame` | vendor-native (topsaten) | `enflame` | `enflame` | `enflame` | 2045 | yes |
+| `mthreads` | vendor-native (mudnn) | `mthreads` | `mthreads` | `mthreads` (stream/event only) | 2045 | yes |
+| `tsingmicro` | FlagGems-primary on the Kuiper TX runtime | `tsingmicro` | `tsingmicro` (RNG kernels only; ops otherwise FlagGems) | `tsingmicro` (Qwen-Image-2.1 rope shim only) | 81 | no |
+| `drobotics` | vendor-native (compiled single-op .hbm artifacts) + graph compile | `bpu` | `bpu` (generated elementwise kernels; needs `FLAGOS_BPU_OPLIB`) | `bpu` | 2045 | no |
+| `iluvatar` | FlagGems-primary + native vendor kernels | `iluvatar` | `iluvatar` (FlagGems register + ixdnn/ixblas native kernels) | — (no dir) | 2045 | yes |
+| `apple` | vendor-native (Metal / MPSGraph) | `apple` | `apple` (MPSGraph-first: 37 native routes) | `apple` (stream/event only) | 2045 | yes |
+| `cambricon` | vendor-native (cnrt runtime; FlagGems-primary, CNNL kernels pending) | `cambricon` | `cambricon` (FlagGems register only; CNNL kernels pending) | `cambricon` | 2045 | no |
 
 Column notes:
 
 - **Kind** is the operator path the build selects (see
   `cmake/flagos_platforms.json` for the per-platform kernel-switch defaults).
-  The CUDA-ABI platforms (`cuda`, `ppu`, `metax`, `dcu`, `tsingmicro`) are
-  **FlagGems-primary by default**: `FLAGOS_BUILD_BOXING` is off, so the wheel
-  compiles no CUDA boxing kernels, bundles no vendor libtorch, and routes the
-  ops its conf names to FlagGems with everything else on `cpu_fallback`. Boxing
-  is the explicit opt-in (`FLAGOS_BUILD_BOXING=1` / `-DFLAGOS_BUILD_BOXING=ON`)
-  that restores the vendor-libtorch build.
+  The ordinary CUDA, T-Head, MetaX and Hygon wheels use the FlagGems routes in
+  their shipped configuration. Operators with no device route reach
+  `cpu_fallback`.
 - **runtime dir** is the `csrc/runtime/accelerator/<dir>` whose sources the
   device runtime is built from. `dcu` reuses `cuda` (DTK's CUDA compatibility
 toolkit) and adds `dcu/` for its DTK-core ABI shim; `ppu` reuses `cuda` too.
@@ -61,35 +59,26 @@ toolkit) and adds `dcu/` for its DTK-core ABI shim; `ppu` reuses `cuda` too.
   runtime dtype escape has no `USE_ILUVATAR` arm), and the native kernels serve
   the ops FlagGems does not cover.
 - **conf routes** is the number of `op = backend` entries in
-  `torch_fl/configs/backends_<platform>.conf`. 2037 is the full-coverage set; 0
-  is the by-design BPU file and 81 the hand-written TsingMicro one. MPS reads
-  2037 routes: 37 reach its native kernels and the other 2000 resolve to `none`
-  (`cpu_fallback`).
+  `torch_fl/configs/backends_<platform>.conf`. The generated vendor set has
+  2042 entries, including five additional Ascend aliases that remain `none` on
+  other vendors. NVIDIA retains its 2034-entry base set and TsingMicro its
+  81-entry selection. These totals include `none`; they do not measure native
+  operator coverage.
 - **CI** is whether `.github/configs/<platform>.yml` and a platform pipeline job
   exist.
 
 ## Shared kernel sets
 
-`FLAGOS_BUILD_*` kernel switches (see `cmake/flagos_platforms.json`) decide which
-sets a wheel compiles: `vendor` (the platform's native tree), `flaggems`
-(FlagGems Python path), `flaggems_cpp` (FlagGems C++ path), `boxing` (generated
-CUDA boxing kernels) and `tileops`. Which are on by default is a property of the
-platform, not a per-build choice. `boxing` is off on every platform by default —
-a CUDA-ABI wheel is FlagGems-primary and carries no vendor libtorch unless a
-build opts into boxing.
+The platform table (`cmake/flagos_platforms.json`) defines the default
+`vendor`, `flaggems`, `flaggems_cpp`, and `tileops` kernel sets. The
+wheel's `_build_config.py` and `compatibility.json` record the sets CMake
+actually selected after checking the SDK.
 
 ## Known gaps
 
-- **CUDA** is where the gap between the conf and the default wheel is widest.
-  `backends_cuda.conf` routes 392 ops to `flaggems` and 1642 to `cuda`, and the
-  default wheel compiles the generated FlagGems register list only, so those
-  1642 ops are unregistered on PrivateUse1 and reach `cpu_fallback`. Of them,
-  258 are FlagGems-capable on at least one of `metax`/`dcu`/`ppu` (unchanged --
-  the same set -- when `tsingmicro` and `iluvatar` are counted) and are the
-  cheap re-wire candidates; the other 1384 have no FlagGems route on any
-  platform and need a native CUDA backend
-  (cuBLAS/cuDNN/ATen CUDA) or an opt-in boxing build. The CUDA lane builds and
-  tests the default wheel, so a case asserting a `-> cuda` route skips there.
+- **CUDA** routes operators through FlagGems according to
+  `backends_nvidia.conf`. An opt-in native precision module can serve the dtype
+  exceptions declared there. Unrouted operators use `cpu_fallback`.
 - **BPU** has no aten backend and an empty conf: its unit of execution is a whole
   compiled graph, so eager ops reach `cpu_fallback` and acceleration comes from
   the `torch.compile(backend="bpu")` path.
@@ -107,13 +96,12 @@ build opts into boxing.
   `cpu_fallback`. The operator layer is MPSGraph-first
   with a hand-written MSL fallback (see
   `docs/superpowers/specs/2026-10-14-apple-mps-native-backend-design.md`). It is
-  native — no dispatch re-tag onto `DispatchKey::MPS`/`CUDA` and no CUDA boxing
-  kernels (`FLAGOS_BUILD_BOXING` is pinned off). It has a
-  `torch_fl/accelerator/mps/` directory holding only `mps_stream.py` (the
+  native and operates on PrivateUse1 tensors. It has a
+  `torch_fl/accelerator/apple/` directory holding only `mps_stream.py` (the
   stream/event wrappers `torch.flagos.Stream` dispatches to), so the Python
   compat column reads "stream/event only". Its CI job runs on the free
   GitHub-hosted Apple Silicon `macos-15` runner
-  ([`.github/configs/mps.yml`](../../.github/configs/mps.yml)) rather than a
+  ([`.github/configs/apple.yml`](../../.github/configs/apple.yml)) rather than a
   vendor image, with no container so the Metal device is visible. The lane runs
   the native operator suite (`pytest tests/integration/ops -m mps`) and the MPS
   runtime contract, including fresh-process boundaries. MPS backward through
@@ -124,27 +112,31 @@ build opts into boxing.
   `torch_fl/accelerator/tsingmicro/` directory holds only the Qwen-Image-2.1
   rotation shim, not a device compat layer.
 - **MUSA** has no Python compat module and no compile-only CI job. It does have a
-  `torch_fl/accelerator/musa/` directory, but it holds only `musa_stream.py` (the
+  `torch_fl/accelerator/mthreads/` directory, but it holds only `musa_stream.py` (the
   stream/event wrappers `torch.flagos.Stream` dispatches to) — not a
   `_musa_compat.py`, so the "Python compat" column below reads "stream/event only"
   rather than naming a module.
 - **PPU** profiles through the CUPTI tracer but emits no `gpu_memset` activity, which is the
   capability `tests/integration/profiler_support.py` declares for it: a measured 512x512
   matmul trace carries the `kernel`, `gpu_memcpy` and `privateuse1_runtime` categories and no
-  `gpu_memset`. That keeps the CUDA-baseline parity group off in `.github/configs/ppu.yml` —
+  `gpu_memset`. That keeps the CUDA-baseline parity group off in `.github/configs/thead.yml` —
   two of its tests need the memset category and one needs a `::`-qualified kernel name, which
   the vendor's `gemm_ktype0_*`/`sum_kernel_*` kernel set does not produce. It also ships no
-  `lib/flagos_platform` marker (it uses the `lib_ppu/` bundle).
+  `lib/flagos_platform` marker (it uses the `lib_thead/` bundle).
 - **Kunlunxin** (Kunlun P800 XPU) is a native vendor backend: its
   `backends_kunlunxin.conf` routes ops to the `kunlunxin` key (the vendor xdnn
-  op library) and leaves the rest at `none`, with **no `cuda` boxing route**. It
-  has no `torch_fl/accelerator/` module. Its FlagGems cohort has
-  not been revalidated on the P800, so no `flaggems` route is enabled yet and the
-  platform is absent from `FLAGGEMS_PYTHON_PLATFORMS`; the allowlist is a
-  follow-up.
+  op library), FlagGems or `none`. Its
+  `torch_fl/accelerator/kunlunxin/` module is FlagGems glue only — a device-name
+  realignment and a `torch.cuda` shim, no operator kernels. Its FlagGems routes are
+  the 256 ops two P800 screens left standing (of a 618-op ceiling), listed in
+  `KUNLUNXIN_FLAGGEMS_MEASURED`; the platform stays out of
+  `FLAGGEMS_PYTHON_PLATFORMS`, because joining that set claims the whole cohort.
+  `kunlunxin_flaggems_register.inc` is generated from that same value, so the conf
+  and the `m.impl()` line move together. The measurement is the gate, and it is
+  what kept 22 silently-wrong and 9 device-poisoning operators off the conf, and
+  what rejected three more that a single-profile screen had passed.
 - **Iluvatar** (BI-V150 / Tianshu, corex 4.5.0) is FlagGems-primary with a
-  native, non-boxing vendor slot alongside it. Boxing with the CUDA kernels was
-  explicitly ruled out; instead the ops FlagGems does not cover route to
+  native vendor slot. Operators covered by the vendor slot run through
   `csrc/aten/backends/iluvatar/`, whose kernels call corex's CUDA-named C ABI
   (ixdnn/ixblas) directly. Everything FlagGems covers still routes to the
   FlagGems Python/Triton path through FlagTree's iluvatar backend, and the rest
@@ -162,18 +154,39 @@ build opts into boxing.
   `corex4.5.0`. The native kernel cohort is **not yet hardware-revalidated**: the
   ixdnn/ixblas path has a proven end-to-end conv2d result (bit-for-bit vs CPU on
   BI-V150) but the full cohort has not been re-measured.
-- **CI covers 9 of 12**: TsingMicro, BPU and Iluvatar have no
-  `.github/configs/` entry. MPS gained one with its operator lane, the first
+- **CI covers 10 of 13**: TsingMicro, BPU and Cambricon have no
+  `.github/configs/` entry. Cambricon's platform is complete and builds, but no
+  runner carries its hardware yet, so the lane is retired and `pypi_lane` is
+  empty — a release job reads its runner label and image from that config file,
+  so publishing waits on the runner rather than the code. Iluvatar has a lane of
+  its own. MPS gained one with its operator lane, the first
   platform whose hardware job runs on a GitHub-hosted macOS runner rather than a
   vendor image: its config leaves `ci_image` empty and the two consuming
   workflows omit the `container:` key for that value, because a macOS runner
   cannot start a container and the accelerator is the runner's own Metal GPU.
+- **Cambricon** (MLU590, neuware 4.6.7) is a native backend over libcnrt, run on
+  a stock `torch 2.10.0+cpu` wheel: the vendor plugin torch_mlu is deliberately
+  not installed, and the `torch.mlu` / `torch.backends.mlu` / `torch_mlu` surface
+  FlagGems and Triton's mlu driver read is synthesized at import time by
+  `torch_fl/accelerator/cambricon/_cambricon_compat.py`. Its Triton backend comes
+  from the lane's `triton` wheel, not from a `flagtree` package -- there is no
+  cambricon flagtree build. The conf routes the full shared FlagGems ceiling
+  (**640** `flaggems`) and **1402** `none`, because no CNNL operator kernels exist
+  yet: `csrc/aten/backends/cambricon/` holds only the generated FlagGems register,
+  and `FLAGOS_CAMBRICON_KERNEL` is deliberately undefined until they land. No
+  MLU overload survey has been run, so those 640 routes are "unmeasured", not
+  "known good". `torch.compile` has no profile entry, and strided copy and dtype
+  cast take the CPU round-trip arms the other native backends use before their
+  copy kernels land. There is no profiler tracer (the ladder's `else()` arm
+  selects the unavailable one) and no FlagCX pin: the lane publishes FlagCX only
+  for neuware 4.4.3 and 4.7.2 while this platform's wheel segment is
+  `neuware4.6.7`, and one SDK spelling per platform is the rule.
 
 ## Directory inventory
 
 Authoritative membership of the three per-platform trees. Machine-checked
 against `os.listdir` by `tests/unit/test_platform_capability_matrix.py`.
 
-- `csrc/runtime/accelerator/`: ascend, bpu, cuda, dcu, gcu, iluvatar, kunlunxin, metax, mps, musa, tsingmicro
-- `csrc/aten/backends/`: ascend, flagos, gcu, iluvatar, kunlunxin, mps, musa, soft_lowp, tsingmicro
-- `torch_fl/accelerator/`: ascend, bpu, cuda, dcu, gcu, iluvatar, metax, mps, musa, ppu, tsingmicro
+- `csrc/runtime/accelerator/`: apple, ascend, bpu, cambricon, enflame, hygon, iluvatar, kunlunxin, metax, mthreads, nvidia, tsingmicro
+- `csrc/aten/backends/`: apple, ascend, bpu, cambricon, enflame, flagos, iluvatar, kunlunxin, metax, mthreads, soft_lowp, tsingmicro
+- `torch_fl/accelerator/`: apple, ascend, bpu, cambricon, enflame, hygon, iluvatar, kunlunxin, metax, mthreads, nvidia, thead, tsingmicro

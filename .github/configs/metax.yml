@@ -17,7 +17,8 @@ display_name: MetaX
 setup_script: .github/scripts/set_env.sh
 setup_platform: metax
 
-ci_image: harbor.baai.ac.cn/flagos-dev/pytorch-plugin-fl:manual-20260731-metax-dev
+# C550 runtime requires host driver 3.9.6.
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-metax-maca3.8.1.3:2.3.0rc1@sha256:036b2d6f97f547f33ebe0ebe52094fcf974e7add76c9adb20a7a644d3af5fd2b
 
 runner_labels:
   - mx-8g-cicd-pytorch
@@ -29,11 +30,10 @@ paths_watch:
   - torch_fl/configs/backends_metax.conf
   - csrc/aten/backends/metax/
   - csrc/runtime/accelerator/metax/
-  - csrc/runtime/allocator/backends/metax_memory.h
-  - csrc/runtime/allocator/backends/cuda_memory.h
+  - csrc/runtime/allocator/backends/nvidia_memory.h
   - .github/scripts/hooks/set_env_metax.sh
   - .github/scripts/set_env_metax.sh
-  - scripts/vendor/bundle_maca_libtorch.sh
+  - scripts/vendor/bundle_metax_libtorch.sh
 
 container_volumes: []
 
@@ -62,29 +62,26 @@ container_volumes: []
 integration_environment:
   TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: "0"
 
+# Keep integration steps on the FlagTree wheel verified in the virtual environment.
 container_options: >-
   --privileged
+  --tmpfs /opt/flagtree:ro,size=1m
+  --tmpfs /opt/triton:ro,size=1m
   --ipc=host
   --shm-size=512g
   --ulimit memlock=-1
   --cap-add=SYS_PTRACE
 
 timeout_minutes: 60
+integration_timeout_minutes: 120
 # Release/manual wheel-build artifact; CI tests the wheel in the build job.
 wheel_artifact_name: wheel-metax
 
 # What this platform's environment has to look like before any test runs, read
 # by the first step of .github/integration-manifest.yml through
 # .github/scripts/check_platform_environment.py. The vocabulary is documented on
-# that script; the values are this platform's, and they assert the same things
-# the hand-written heredoc that used to sit here did.
+# that script; the values are this platform's.
 #
-# MetaX runs in an isolated /opt/venv with stock +cpu torch, and reads its
-# devices through BOTH surfaces: torch.cuda (the MACA shim) and the flagos
-# device. The FlagGems group cannot run without both halves -- the generated
-# kernels call flag_gems.<name>, and the Triton that compiles them has to be the
-# vendor one carrying the metax backend. `require_imports` is where that second
-# half is stated: the import itself is the check.
 environment_check:
   torch_version_prefix: "2.10.0+cpu"
   torch_path_prefix: /opt/venv/
@@ -98,3 +95,7 @@ environment_check:
   triton_backend: metax
   require_imports:
     - flag_gems
+  require_build_kernels:
+    - flaggems
+  forbid_build_kernels:
+    - boxing

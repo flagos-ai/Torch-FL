@@ -32,7 +32,13 @@ import pytest
 import torch
 import torch_fl  # noqa: F401
 
-from backend_conf import route_is_served, routed_backend
+from backend_conf import (
+    _OVERRIDE_UNSERVED,
+    override_is_logged,
+    route_is_served,
+    routed_backend,
+    routed_backend_or_none,
+)
 
 
 DEVICE = "flagos:0"
@@ -43,7 +49,7 @@ def _run_subprocess(extra_env: dict, check: bool = True) -> subprocess.Completed
     env.update(extra_env)
     code = (
         "import torch_fl, torch; "
-        "a = torch.randn(4,4,device='flagos:0'); "
+        "a = torch.randn(4,4,device='flagos:0',dtype=torch.float32); "
         "torch.sum(a, dim=0)"
     )
     return subprocess.run(
@@ -92,17 +98,6 @@ class TestSumDimCorrectness:
         assert out.shape == ref.shape
         torch.testing.assert_close(out.cpu(), ref, rtol=1e-4, atol=1e-4)
 
-    @pytest.mark.cuda
-    def test_sum_dim_matches_cuda(self):
-        if not torch.cuda.is_available():
-            pytest.skip("CUDA not available")
-        torch.manual_seed(3)
-        a_cuda = torch.randn(64, 64, device="cuda:0")
-        ref = torch.sum(a_cuda, dim=1)
-        a = a_cuda.to(DEVICE)
-        out = torch.sum(a, dim=1)
-        torch.testing.assert_close(out.cpu(), ref.cpu(), rtol=1e-4, atol=1e-4)
-
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
     @pytest.mark.anyplatform
     def test_sum_dim_dtype(self, dtype):
@@ -127,6 +122,8 @@ class TestSumDimDispatch:
 
     @pytest.mark.flaggems_python
     def test_dispatch_log_flaggems_python(self):
+        if not override_is_logged("sum.dim_IntList", "flaggems_python"):
+            pytest.skip(_OVERRIDE_UNSERVED)
         result = _run_subprocess(
             {
                 "FLAGOS_LOG": "dispatch",
@@ -139,50 +136,19 @@ class TestSumDimDispatch:
     @pytest.mark.flaggems
     @pytest.mark.main_ops
     def test_dispatch_log_flaggems_runtime(self):
-        """sum.dim_IntList dispatches to the backend this platform's conf routes it to.
-
-        FlagGems-first is the generated default, but it is not unconditional.
-        The CUDA conf returns ``sum.dim_IntList`` to CUDA boxing because the
-        FlagGems route exceeds the survey's per-op time budget on the ``2d-bool``
-        profile while the boxing route returns immediately (see
-        measured_flaggems_rollback in scripts/codegen/codegen_ops.py and
-        docs/reference/operator-support.md), GCU routes it to its native
-        ``gcu`` kernel because the FlagGems kernel carries a 64-bit type the
-        GCU300 front end rejects for an int64 operand (see
-        NATIVE_TRITON_GAPS["gcu"]), and MetaX keeps this overload on the cuda
-        boxing kernel while its activity handling in the profiler workload is
-        being stabilized (see BOXING_GAP_NOTES["metax"] in
-        scripts/codegen/gen_vendor_confs.py). Platforms whose conf keeps the
-        FlagGems route still log flagos_python, so asserting the conf's own value
-        keeps this test meaningful on every platform rather than pinning it to
-        the one it was written on.
-
-        Skipped where this wheel did not compile the backend the conf names: the
-        default FlagGems-primary wheel links no CUDA boxing kernels, so on the
-        platforms whose conf returns this overload to ``cuda`` the op is never
-        claimed on PrivateUse1, reaches cpu_fallback and logs nothing. That gap
-        is what this lane's follow-up re-wires to a vendor or FlagGems route.
-        """
-        if not route_is_served("sum.dim_IntList"):
+        """sum.dim_IntList with FP32 input uses the route declared for Float."""
+        if not route_is_served("sum.dim_IntList", dtype="Float"):
+            route = routed_backend_or_none("sum.dim_IntList", dtype="Float") or "none"
             pytest.skip(
-                f"the conf routes sum.dim_IntList to "
-                f"{routed_backend('sum.dim_IntList')}, a backend this wheel did "
-                "not compile (see KERNELS in torch_fl/_build_config.py): the call "
-                "reaches cpu_fallback and logs no dispatch"
+                f"the conf routes sum.dim_IntList to {route}, a backend this "
+                "wheel did not compile or a route deliberately left "
+                "unaccelerated (see KERNELS in torch_fl/_build_config.py): the "
+                "call reaches cpu_fallback and logs no dispatch"
             )
         result = _run_subprocess({"FLAGOS_LOG": "dispatch"})
         assert result.returncode == 0, f"Failed:\n{result.stderr}"
-        expected = routed_backend("sum.dim_IntList")
+        expected = routed_backend("sum.dim_IntList", dtype="Float")
         assert f"[flagos dispatch] sum.dim_IntList -> {expected}" in result.stderr
-
-    @pytest.mark.cuda
-    @pytest.mark.main_ops
-    def test_dispatch_log_cuda_override(self):
-        result = _run_subprocess(
-            {"FLAGOS_LOG": "dispatch", "FLAGOS_OP_sum__dim_IntList": "cuda"}
-        )
-        assert result.returncode == 0
-        assert "[flagos dispatch] sum.dim_IntList -> cuda" in result.stderr
 
 
 class TestSumDimAscendDispatch:

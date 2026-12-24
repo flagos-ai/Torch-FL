@@ -27,8 +27,8 @@ Operator tests (`tests/integration/ops/`) use markers to select backend-specific
 |--------|---------|-------------|
 | `main_ops` | Representative operator in the CI smoke subset | Applied to frequently-used ops (add, matmul, conv, etc.) for fast feedback |
 | `anyplatform` | Runs on any accelerator backend | Device-agnostic tests (operator registration, dispatch routing) |
-| `cuda` | Requires a CUDA boxing build (`FLAGOS_BUILD_BOXING=1`); the default FlagGems-primary wheel has no `cuda` route, so the CUDA lane skips these | Tests asserting `-> cuda` backend routing |
-| `metax` | Requires MetaX C++ (mxcc) backend | Tests asserting `-> metax` backend routing; skipped on MetaX (its lane builds the boxing wheel) |
+| `nvidia` | Requires the NVIDIA runtime | Tests for NVIDIA-specific behavior, such as native metadata views |
+| `native_source_host` | Requires a wheel built with precompiled FlagGems source hosts | Tests for source-host routing and launch behavior on supported platforms |
 | `ascend` | Requires Ascend ACL backend | Tests asserting `-> ascend` backend routing |
 | `musa` | Requires Moore Threads MUSA backend | Tests asserting `-> musa` backend routing |
 | `flaggems` | Asserts the FlagGems route from `backends_<platform>.conf` | Tests asserting `-> flagos_python` or vendor-fallback routing |
@@ -45,26 +45,25 @@ Public PyTorch APIs whose behavior must be identical on every backend are tested
 | `profiler_device`, `profiler_kernel`, `profiler_runtime`, `profiler_memcpy`, `profiler_memset`, `profiler_flow`, `profiler_linkage`, `profiler_metadata` | Individual tracer capabilities |
 | `amp` | Selects the whole `torch.amp` contract (`tests/integration/test_amp_contract.py`) |
 | `amp_device`, `amp_grad_scaler` | AMP device compute and GradScaler route capabilities |
-| `backend_contract` | Gating correctness cases in `test_device_backend_contract.py` |
-| `backend_smoke` | Non-raising public device API cases in the same file |
-| `backend_capability` | Non-gating capability observations, reported in the test log and JUnit properties |
 
-The profiler and AMP contracts have support modules (`profiler_support.py`,
-`amp_support.py`) holding frozen capability dataclasses resolved from the active
-platform. A test that needs a capability the backend does not provide skips with
-a reason naming the platform, so an unimplemented vendor route reports as an
-intentional skip instead of a fabricated pass. Adding a backend means extending
-one capability table, not adding a test file. The device backend contract gates
-only baseline behavior shared by all platforms; its separate complex-arithmetic
-diagnostic reports the observed support state without granting a silent skip to
-a baseline case. Mixed-index `add` rejection is part of the correctness gate and
-is enforced before selecting a vendor or FlagGems route.
+Each contract has a support module (`profiler_support.py`, `amp_support.py`) holding a frozen capability dataclass resolved from the active platform. A test that needs a capability the backend does not provide skips with a reason naming the platform, so an unimplemented vendor route reports as an intentional skip instead of a fabricated pass. Adding a backend means extending one capability table, not adding a test file.
 
 Both support modules share `platform_support.detect_platform()` and must not import torch at module scope: they are loaded as pytest plugins before `torch_fl` preloads its device assets, and importing torch first breaks the required library initialization order.
 
+### Device backend smoke contract
+
+Run `python -m pytest tests/integration/common/test_device_backend_contract.py`
+on each installed wheel. The public-method smoke case checks only that calls
+return. The other cases gate placement, metadata, transfers, indexing,
+mutation and gradients against deterministic CPU inputs. A missing device
+is an environment prerequisite failure, never evidence of a passing operator.
+On two-card hosts also run `tests/integration/ops/test_multi_device_placement.py`
+for nonzero allocation and mixed-device rejection. Record unavailable second
+cards separately. Optional dtype surveys are diagnostics outside this gate.
+
 ### Platform Detection
 
-Test filtering is automatic: `conftest.py` detects the active platform from the wheel's build record (`_build_config.py`, plus the `PPU_SDK` environment or the `lib_ppu/` bundle for wheels that predate PPU's own record value), `lib/flagos_platform`, or the name of the conf `torch_fl.backend_config_path()` reports, and skips tests marked for unavailable backends.
+Test filtering is automatic: `conftest.py` detects the active platform from the wheel's build record (`_build_config.py`, plus the `PPU_SDK` environment or the `lib_thead/` bundle for wheels that predate PPU's own record value), `lib/flagos_platform`, or the name of the conf `torch_fl.backend_config_path()` reports, and skips tests marked for unavailable backends.
 
 ## Running Tests
 
@@ -79,28 +78,6 @@ Test filtering is automatic: `conftest.py` detects the active platform from the 
 ```bash
 pytest tests/unit/ -v
 ```
-
-### Shared device backend contract
-
-Run the small cross-platform gate against an installed Torch-FL wheel and an
-available accelerator:
-
-```bash
-python -m pytest tests/integration/test_device_backend_contract.py -v -s --tb=short
-```
-
-Every platform manifest runs this same command after its environment check.
-`tests/integration/conftest.py` exits with `flagos device is not available`
-before collecting contract failures when the runner or runtime is unavailable.
-Core cases compare deterministic device results and metadata with CPU; the
-two-device cases skip only when the hardware exposes fewer than two devices.
-The mixed-device cases cover functional, in-place, and `out=` additions; a CPU
-scalar tensor remains a legal operand.
-
-The final `backend_capability` case prints the observed complex-arithmetic
-status and records it as a JUnit property without failing a platform that does
-not support that optional dtype path. Operator matrices, specialized dtype
-routes, and storage lifetime belong to their dedicated suites.
 
 ### Platform-filtered Operator Tests
 
@@ -142,12 +119,12 @@ variable to keep in step by hand. Actual routing still follows the conf's
 exact ATen overloads on real accelerator hardware. It is a manual survey, not a
 pytest test, and ordinary CI does not invoke it.
 
-Run it with the platform conf under test (`backends_cuda.conf` on a CUDA host;
+Run it with the platform conf under test (`backends_nvidia.conf` on a CUDA host;
 each vendor has its own `backends_<platform>.conf`):
 
 ```bash
 python tests/manual/flaggems_overload_survey.py \
-  --conf torch_fl/configs/backends_cuda.conf \
+  --conf torch_fl/configs/backends_nvidia.conf \
   --out /tmp/flaggems-overloads.json
 ```
 
@@ -327,20 +304,22 @@ torch_fl uses code generation to create operator bindings and backend-specific k
 
 ### Regenerating Operator Bindings
 
-When PyTorch's operator schema changes or new operators are added, regenerate the CUDA boxing kernels:
+When PyTorch's operator schema changes or operators are added, regenerate the
+shared dispatcher declarations, definitions, and registration wrappers.
 
 ```bash
 python scripts/codegen/codegen_ops.py
 ```
 
-This reads `torch._C._dispatch_tls_local_include()` and `native_functions.yaml` to generate `csrc/aten/generated/RegisterFlagOS.cpp` and related files.
+The generator reads PyTorch's `native_functions.yaml` through torchgen and
+writes `ops.h`, `ops.cc`, and `register.inc` under `csrc/aten/generated/`.
 
 ### Platform-specific Codegen
 
 | Script | Purpose | When to Run |
 |--------|---------|-------------|
-| `scripts/codegen/codegen_ops.py` | CUDA boxing kernels (kCUDA dispatch) | After PyTorch version bump or schema changes |
-| `scripts/codegen/codegen_boxing_flaggems_register.py` | Per-platform FlagGems register lists (`register_flaggems_<platform>.inc`) compiled by a FlagGems-primary CUDA-ABI build | After a conf route change on cuda/metax/dcu/ppu/tsingmicro, or a FlagGems op-table change |
+| `scripts/codegen/codegen_ops.py` | Shared dispatcher and registration wrappers | After PyTorch version bump or schema changes |
+| `scripts/codegen/codegen_flaggems_register.py` | Per-vendor FlagGems register lists (`register_flaggems_<vendor>.inc`) | After a route or FlagGems op-table change for a supported platform |
 | `scripts/codegen/codegen_autograd.py` | Autograd backward operator wrappers | After adding autograd support for new operators |
 | `scripts/codegen/codegen_ascend.py` | Ascend ACL kernel wrappers | After updating CANN version or adding Ascend ops |
 | `scripts/codegen/codegen_gcu.py` | GCU topsaten kernel wrappers | After updating TopsRider SDK or adding GCU ops |
@@ -384,23 +363,29 @@ ruff check --fix .
 
 GitHub Actions CI runs a subset of tests based on pytest marks:
 
-- **Smoke tests**: `-m main_ops` (CUDA boxing kernels only)
+- **Smoke tests** use `-m main_ops` to select representative operators on the ordinary wheel.
 - **FlagGems tests**: `-m "flaggems and main_ops"` (no env gate; the conf decides the route)
 - **Platform tests**: Vendor-specific runners filter by platform marker (e.g., `-m "ascend and main_ops"`)
 - **Cross-backend contracts**: platform manifests under `.github/configs/` run the same `-m amp` and `-m profiler` commands rather than per-vendor test files. A manifest omits a contract only when the gap is recorded in the file (GCU currently omits the profiler contract: its CPU-only PyTorch/Kineto image supplies no PrivateUse1 resolver, so TOPSPTI activities never surface as device events).
 
 To replicate CI behavior locally, use the same mark expressions shown above.
 
-`.github/configs/<platform>.yml` is the only place that defines what a platform runs. Ascend,
-cuda, dcu, gcu, metax, musa, ppu, and kunlunxin all use one parameterized pipeline,
-`integration-tests.yml`, dispatched as a matrix from `ci.yml` (one job per platform the discovery
-step reports). Each platform's job reads its config through `load-platform-config.yml`, an
-`ubuntu-latest` job that parses the config with `yq`, then builds, installs, and tests the wheel
-in the same hardware job without transferring a wheel artifact. The runner label, image, mounts,
-timeout, provisioning stage, and test manifest all come from the config, so adding or renaming a
-step means editing only the config: nothing lists tests inline, and there is no per-platform
-workflow to copy. Keeping `yq` off the vendor images is deliberate, so no accelerator container
-needs a YAML dependency.
+`.github/configs/<platform>.yml` defines platform-specific runner, image, mounts,
+timeouts and setup data; `.github/integration-manifest.yml` owns the ordered test
+groups. All platforms use `integration-tests.yml`, dispatched as a matrix from
+`ci.yml`. The plan job validates source configuration with the shared
+`platform_config.py` parser and snapshots final configuration and composed groups.
+`load-platform-config.yml` consumes that exact artifact on `ubuntu-latest`, then
+the hardware job builds, installs and tests the wheel without transferring a wheel
+artifact. Standalone integration and wheel builds use the same parser directly.
+There is no per-platform workflow to copy, and no YAML dependency is needed in
+accelerator images. See [execution plans](ci-controls.md#executable-plans) for
+identity checks, failed-job reruns and the remaining report-gate work.
+
+Each platform runs its ordinary wheel in one hardware job. The integration
+manifest selects the test groups applicable to that platform. On supported
+platforms the same job also builds and tests an opt-in native-host wheel.
+Both wheels run preflight before installation.
 
 There is no generic integration fallback. A selected platform without a config fails discovery
 instead of being silently omitted. `build-wheel.yml` -- the one parameterized wheel build, used by
