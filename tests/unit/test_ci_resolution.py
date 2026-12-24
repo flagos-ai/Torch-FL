@@ -28,6 +28,47 @@ RUN = WORKFLOW["jobs"]["resolve-checkout"]["steps"][0]["run"]
 SHA = "a" * 40
 
 
+@pytest.mark.parametrize("kind", ["profiler", "native-host"])
+def test_thead_cpu_prebuild_does_not_gate_hardware(kind):
+    jobs = WORKFLOW["jobs"]
+    name = f"thead-{kind}-cpu-cache"
+    producer = jobs[name]
+    assert producer["needs"] == "resolve-checkout"
+    assert producer["uses"] == f"./.github/workflows/prepare-thead-{kind}-cache.yml"
+    assert "github.event_name == 'push'" in producer["if"]
+    assert "github.ref == 'refs/heads/main'" in producer["if"]
+    assert "github.event.pull_request.draft == false" in producer["if"]
+    assert "needs.resolve-checkout.outputs.ref == github.sha" in producer["if"]
+    for downstream in ("discover-platforms", "platform-pipeline", "ci-complete"):
+        assert name not in jobs[downstream]["needs"]
+    integration = yaml.safe_load(
+        (ROOT / ".github/workflows/integration-tests.yml").read_text()
+    )
+    steps = {
+        step["id"]: step
+        for step in integration["jobs"]["integration-tests"]["steps"]
+        if "id" in step
+    }
+    lookup = steps[f"thead-{kind}-seed"]
+    assert lookup["continue-on-error"]
+    assert (
+        "(inputs.checkout_repository || github.repository) == github.repository"
+        in lookup["if"]
+    )
+    assert "(inputs.checkout_ref || github.sha) == github.sha" in lookup["if"]
+    assert (
+        lookup["env"]["PR_HEAD_SHA"]
+        == "${{ github.event.pull_request.head.sha || '' }}"
+    )
+    if kind == "native-host":
+        download = steps["thead-native-host-download"]
+        assert download["continue-on-error"] and download["timeout-minutes"] == 2
+        assert (
+            "thead-native-host-download.outcome == 'success'"
+            in steps["build"]["env"]["TORCH_FL_NATIVE_HOST_CACHE_DIR"]
+        )
+
+
 def _resolve(tmp_path, number="", pr=None, base_sha="", main_sha=None):
     binary = tmp_path / "bin"
     binary.mkdir()
@@ -149,6 +190,7 @@ def test_pr_ci_does_not_depend_on_labels_or_target_branch():
         "synchronize",
         "reopened",
         "ready_for_review",
+        "converted_to_draft",
     }
     assert "branches" not in events["pull_request"]
     assert "paths-ignore" not in events["push"]
