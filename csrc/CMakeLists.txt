@@ -798,9 +798,9 @@ elseif(_flagos_is_musa)
     target_link_libraries(${LIBRARY_NAME} PRIVATE ${MUDNN_LIB} ${MURAND_LIB})
   endif()
 elseif(_flagos_is_bpu)
-  # The operator layer (backends/bpu/bpu_oplib.cc) opens libdnn.so and
-  # libhbucp.so with dlopen rather than linking them: the board ships the
-  # libraries without headers, and a build host without them still links.
+  # The native operator layer (backends/bpu/s600_runtime.cc) dlopens
+  # libs600ops.so on first use; libbpu/libhbucp are linked through the runtime
+  # accelerator target. A build host without the board libraries still links.
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs} ${CMAKE_DL_LIBS})
 elseif(_flagos_is_cambricon)
   # Cambricon MLU is native and FlagGems-primary, with CNNL as the vendor slot:

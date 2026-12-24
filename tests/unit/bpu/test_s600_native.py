@@ -1,0 +1,332 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Native S600 eager kernels on the flagos device.
+
+These tests run real torch programs on ``device="flagos"`` and compare against
+the same CPU operation. There is no Python dispatcher and no numpy reference in
+the backend: every covered op is a C++ kernel registered on PrivateUse1 that
+calls libs600ops through s600_run_ext, and an unsupported dtype/shape/parameter
+raises instead of falling back.
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+torch_fl = pytest.importorskip("torch_fl")
+
+DEV = "flagos"
+RTOL = 1e-3
+ATOL = 1e-3
+
+
+def _dev(x: torch.Tensor) -> torch.Tensor:
+    return x.to(DEV)
+
+
+def _close(got: torch.Tensor, want: torch.Tensor, rtol: float = RTOL,
+           atol: float = ATOL) -> None:
+    assert got.device.type in ("privateuseone", "flagos"), got.device
+    torch.testing.assert_close(got.cpu(), want, rtol=rtol, atol=atol)
+
+
+# ---------------------------------------------------------------------------
+# generic elementwise coverage
+# ---------------------------------------------------------------------------
+
+_F32_UNARY = {
+    "relu": (torch.relu, lambda x: x),
+    "neg": (torch.neg, lambda x: x),
+    "exp": (torch.exp, lambda x: x.clamp(-3, 3)),
+    "sin": (torch.sin, lambda x: x),
+    "cos": (torch.cos, lambda x: x),
+    "sqrt": (torch.sqrt, lambda x: x.abs() + 0.01),
+    "reciprocal": (torch.reciprocal, lambda x: x.abs() + 0.1),
+    "log": (torch.log, lambda x: x.abs() + 0.05),
+    "sigmoid": (torch.sigmoid, lambda x: x),
+    "rsqrt": (torch.rsqrt, lambda x: x.abs() + 0.05),
+    "abs": (torch.abs, lambda x: x),
+    "tanh": (torch.tanh, lambda x: x),
+    "silu": (F.silu, lambda x: x),
+    "erf": (torch.erf, lambda x: x),
+    "sinh": (torch.sinh, lambda x: x.clamp(-3, 3)),
+    "cosh": (torch.cosh, lambda x: x.clamp(-3, 3)),
+    "sign": (torch.sign, lambda x: x),
+    "ceil": (torch.ceil, lambda x: x),
+    "floor": (torch.floor, lambda x: x),
+    "round": (torch.round, lambda x: x),
+    "tan": (torch.tan, lambda x: x.clamp(-1.2, 1.2)),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_F32_UNARY))
+@pytest.mark.parametrize("shape", [(1,), (7,), (100,), (257,), (4, 8, 8), (1024,)])
+def test_f32_unary_matches_cpu(name, shape):
+    fn, make = _F32_UNARY[name]
+    x = make(torch.randn(shape, dtype=torch.float32))
+    out = fn(_dev(x))
+    _close(out, fn(x))
+
+
+_F32_BINARY = {
+    "add": (torch.add, lambda a, b: (a, b)),
+    "sub": (torch.sub, lambda a, b: (a, b)),
+    "mul": (torch.mul, lambda a, b: (a, b)),
+    "maximum": (torch.maximum, lambda a, b: (a, b)),
+    "minimum": (torch.minimum, lambda a, b: (a, b)),
+    "div": (torch.div, lambda a, b: (a, b + torch.sign(b) * 1.5)),
+    "pow": (torch.pow, lambda a, b: (a.abs() + 0.1, b * 1.5)),
+    "remainder": (torch.remainder, lambda a, b: (a, b + torch.sign(b) * 1.5)),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_F32_BINARY))
+@pytest.mark.parametrize("shape", [(1,), (7,), (100,), (257,), (4, 8, 8), (1024,)])
+def test_f32_binary_matches_cpu(name, shape):
+    fn, make = _F32_BINARY[name]
+    a = torch.randn(shape, dtype=torch.float32)
+    b = torch.randn(shape, dtype=torch.float32)
+    a, b = make(a, b)
+    out = fn(_dev(a), _dev(b))
+    _close(out, fn(a, b))
+
+
+def test_broadcast_matches_torch_and_keeps_the_broadcast_shape():
+    torch.manual_seed(0)
+    cases = [
+        ((1, 16, 1), (64,), torch.mul),
+        ((1, 16, 1), (64,), torch.add),
+        ((1, 4, 32), (1, 4, 1), torch.mul),
+        ((1, 2, 2, 8), (1, 1, 2, 8), torch.mul),
+        ((1, 4, 4, 4), (4, 4), torch.add),
+        ((1, 8), (8,), torch.add),
+        ((), (3, 5), torch.add),
+        ((3, 1), (1, 5), torch.sub),
+    ]
+    for sa, sb, fn in cases:
+        a = torch.randn(sa, dtype=torch.float32)
+        b = torch.randn(sb, dtype=torch.float32)
+        out = fn(_dev(a), _dev(b))
+        assert tuple(out.shape) == tuple(torch.broadcast_shapes(sa, sb))
+        _close(out, fn(a, b))
+        # 0-dim tensor result keeps its 0-dim shape
+    a = torch.randn(8, dtype=torch.float32)
+    out = a.to(DEV) * torch.tensor(2.0, dtype=torch.float32).to(DEV)
+    _close(out, a * 2.0)
+
+
+def test_scalar_operands_and_alpha_match_torch():
+    x = torch.randn(64, dtype=torch.float32)
+    dx = _dev(x)
+    _close(dx * 2.0, x * 2.0)
+    _close(dx + 1.5, x + 1.5)
+    _close(dx - 0.25, x - 0.25)
+    _close(dx / 2.0, x / 2.0)
+    _close(2.0 - dx, 2.0 - x)
+    _close(torch.add(dx, dx, alpha=0.5), torch.add(x, x, alpha=0.5))
+    _close(torch.sub(dx, dx, alpha=-2.0), torch.sub(x, x, alpha=-2.0))
+    # Python-scalar tensor on the other side of a broadcast
+    _close(2.0 * dx, 2.0 * x)
+
+
+def test_broadcast_with_small_bucket_reference_point():
+    # (1,16,1) * (64,) is 1024 elements: exact f32 bucket, zero-copy path.
+    a = torch.randn(1, 16, 1, dtype=torch.float32)
+    b = torch.randn(64, dtype=torch.float32)
+    out = _dev(a) * _dev(b)
+    assert tuple(out.shape) == (1, 16, 64)
+    _close(out, a * b)
+
+
+def test_non_contiguous_operands_keep_their_shape():
+    x = torch.randn(8, 16, dtype=torch.float32)
+    dt = _dev(x).t()  # transpose view on the device, shape (16, 8)
+    assert not dt.is_contiguous()
+    out = torch.relu(dt)
+    assert tuple(out.shape) == (16, 8)
+    _close(out, torch.relu(x.t()))
+    out = dt * dt
+    assert tuple(out.shape) == (16, 8)
+    _close(out, x.t() * x.t())
+    # transposed activation multiplied by a broadcast row vector
+    q = torch.randn(2, 8, 4, dtype=torch.float32)
+    cos = torch.randn(2, 1, 8, dtype=torch.float32)
+    dq = _dev(q).transpose(1, 2)
+    dcos = _dev(cos)
+    assert not dq.is_contiguous()
+    out = dq * dcos
+    assert tuple(out.shape) == (2, 4, 8)
+    _close(out, q.transpose(1, 2) * cos)
+
+
+def test_pow_small_integer_exponents_handle_negative_bases():
+    x = torch.tensor([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 4.0], dtype=torch.float32)
+    dx = _dev(x)
+    _close(dx.pow(2), x.pow(2))
+    _close(dx ** 3, x ** 3)
+    _close(dx ** 1, x ** 1)
+    _close(dx ** 0, x ** 0)
+    pos = x.abs() + 0.5
+    dpos = _dev(pos)
+    _close(dpos.pow(-1), pos.pow(-1))
+    _close(dpos.pow(-2), pos.pow(-2))
+    _close(dpos.pow(-3), pos.pow(-3))
+    _close(dpos.pow(1.5), pos.pow(1.5))
+    # Qwen3 RMSNorm shape
+    r = torch.randn(1024, dtype=torch.float32)
+    _close(_dev(r).pow(2), r.pow(2))
+
+
+def test_parameterised_ops_defaults_and_errors():
+    x = torch.randn(257, dtype=torch.float32)
+    dx = _dev(x)
+    for slope in (0.01, 0.2, 0.5, 0.0):
+        _close(F.leaky_relu(dx, slope), F.leaky_relu(x, slope))
+    _close(F.elu(dx), F.elu(x))
+    _close(F.gelu(dx), F.gelu(x))
+    _close(F.softplus(dx), F.softplus(x))
+    with pytest.raises(RuntimeError, match="elu only implements alpha=1"):
+        F.elu(dx, alpha=2.0)
+    with pytest.raises(RuntimeError, match="gelu only implements approximate='none'"):
+        F.gelu(dx, approximate="tanh")
+    with pytest.raises(RuntimeError, match="softplus only implements beta=1"):
+        F.softplus(dx, beta=2.0)
+    with pytest.raises(RuntimeError, match="softplus only implements threshold=20"):
+        F.softplus(dx, threshold=10.0)
+
+
+def test_remainder_is_floor_mod_and_fmod_stays_unregistered():
+    a = torch.tensor([-7.0, 7.0, -1.5, 1.5, -0.3], dtype=torch.float32)
+    b = torch.tensor([3.0, -3.0, 2.0, -2.0, 1.7], dtype=torch.float32)
+    _close(torch.remainder(_dev(a), _dev(b)), torch.remainder(a, b))
+    # fmod is not registered on PrivateUse1; it still yields torch's result via
+    # the boxed fallback, and it is deliberately absent from the drobotics conf.
+    _close(torch.fmod(_dev(a), _dev(b)), torch.fmod(a, b))
+
+
+# ---------------------------------------------------------------------------
+# f16 subset
+# ---------------------------------------------------------------------------
+
+_F16_UNARY = [
+    ("sqrt", torch.sqrt, lambda x: x.abs() + 0.01),
+    ("reciprocal", torch.reciprocal, lambda x: x.abs() + 0.1),
+    ("relu", torch.relu, lambda x: x),
+    ("neg", torch.neg, lambda x: x),
+    ("exp", torch.exp, lambda x: x.clamp(-3, 3)),
+    ("sin", torch.sin, lambda x: x),
+    ("cos", torch.cos, lambda x: x),
+]
+
+
+@pytest.mark.parametrize("name,fn,make", _F16_UNARY)
+@pytest.mark.parametrize("shape", [(16,), (100,), (1024,)])
+def test_f16_unary(name, fn, make, shape):
+    x = make(torch.randn(shape, dtype=torch.float16))
+    out = fn(_dev(x))
+    assert out.dtype == torch.float16
+    if name in ("exp", "sin", "cos"):
+        # The f16 unary 560 hardware kernel is a few e-3 off; the f16 sin/cos/
+        # exp accuracy caveat is documented in s600ops.md.
+        _close(out, fn(x), rtol=1e-2, atol=5e-3)
+    else:
+        _close(out, fn(x))
+
+
+_F16_BINARY = [
+    ("add", torch.add),
+    ("sub", torch.sub),
+    ("mul", torch.mul),
+    ("maximum", torch.maximum),
+    ("minimum", torch.minimum),
+]
+
+
+@pytest.mark.parametrize("name,fn", _F16_BINARY)
+@pytest.mark.parametrize("shape", [(16,), (100,), (1024,), (2048,)])
+def test_f16_binary(name, fn, shape):
+    a = torch.randn(shape, dtype=torch.float16)
+    b = torch.randn(shape, dtype=torch.float16)
+    out = fn(_dev(a), _dev(b))
+    assert out.dtype == torch.float16
+    assert torch.equal(out.cpu(), fn(a, b))
+
+
+def test_f16_broadcast_and_pow_square():
+    a = torch.randn(1, 16, 1, dtype=torch.float16)
+    b = torch.randn(64, dtype=torch.float16)
+    out = _dev(a) * _dev(b)
+    assert tuple(out.shape) == (1, 16, 64)
+    _close(out, a * b)
+    x = torch.tensor([-3.0, -1.0, 0.0, 2.0], dtype=torch.float16)
+    _close(_dev(x).pow(2), x.pow(2))
+
+
+def test_f16_unsupported_ops_raise_instead_of_falling_back():
+    x = torch.randn(64, dtype=torch.float16)
+    dx = _dev(x)
+    for fn in (F.silu, torch.log, torch.abs, torch.tanh, F.gelu, F.elu):
+        with pytest.raises(RuntimeError, match="does not support dtype"):
+            fn(dx)
+    with pytest.raises(RuntimeError, match="does not support dtype"):
+        dx / _dev(x.abs() + 1.0)
+    with pytest.raises(RuntimeError, match="does not support dtype"):
+        F.leaky_relu(dx, 0.2)
+
+
+# ---------------------------------------------------------------------------
+# error contract and allocator smoke tests
+# ---------------------------------------------------------------------------
+
+
+def test_shape_past_the_largest_bucket_raises():
+    x = torch.randn(2048, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="exceeds the largest 'unary528' bucket"):
+        torch.relu(_dev(x))
+    with pytest.raises(RuntimeError, match="exceeds the largest 'binary' bucket"):
+        torch.add(_dev(x), _dev(x))
+
+
+def test_unsupported_dtype_raises():
+    x = torch.randn(16, dtype=torch.float64).to(DEV)
+    with pytest.raises(RuntimeError, match="does not support dtype"):
+        torch.relu(x)
+    y = torch.tensor([1, 2, 3], dtype=torch.int64).to(DEV)
+    with pytest.raises(RuntimeError, match="does not support dtype"):
+        torch.add(y, y)
+
+
+def test_empty_tensor_returns_empty_without_a_kernel_call():
+    x = torch.empty(0, dtype=torch.float32, device=DEV)
+    out = torch.relu(x)
+    assert tuple(out.shape) == (0,)
+    assert out.dtype == torch.float32
+    out = torch.add(x, x)
+    assert tuple(out.shape) == (0,)
+
+
+def test_device_allocator_and_copy_round_trip():
+    x = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    dx = _dev(x)
+    assert torch.equal(dx.cpu(), x)
+    y = torch.randn(4, 8, dtype=torch.float32)
+    dy = y.to(DEV)
+    dy.copy_(dx)
+    assert torch.equal(dy.cpu(), x)
+    # Reading a device tensor through the old UCP-style path is gone; a plain
+    # numpy conversion must go through the copy machinery and still work.
+    assert (dx.cpu().numpy() == x.numpy()).all()

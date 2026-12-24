@@ -756,7 +756,7 @@ def test_conf_route_counts_are_stable():
         "ascend": {"ascend": 222, "flaggems": 215, "none": 1608},
         # The BPU is native: 34 ops route to the generated kernel layer, the
         # rest to `none`. Those kernels submit .hbm artifacts from
-        # FLAGOS_BPU_OPLIB; without it each takes its own CPU round-trip, which
+        # S600OPS_LIB/S600OPS_ROOT; without the library the kernel raises, which
         # a routing table cannot express.
         "drobotics": {"none": 2011, "drobotics": 34},
         # Measured on H100 after rebasing onto the main that carries #340.

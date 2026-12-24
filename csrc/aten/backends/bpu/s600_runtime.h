@@ -1,0 +1,73 @@
+// Copyright 2026 FlagOS Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Native S600 VPU kernel runtime for the BPU aten kernels.
+//
+// The generated kernels in generated/bpu_kernels.cc describe each op as one
+// (or two) VPU kernel families -- a legacy slot family ("binary", "unary560",
+// "unary528", "736", "f16.binary", "f16.unary560") or an elementwise program
+// op name ("log", "sigmoid", ...). This layer:
+//
+//   * dlopens libs600ops.so (S600OPS_LIB / S600OPS_ROOT, or the loader path),
+//   * builds and caches a VPU kernel + its S600_VPU_IMAGE_LEN image per
+//     (kind, op, unys, bucket, slope); every cache entry owns its buffers,
+//   * implements aten's broadcasting / scalar / non-contiguous semantics in
+//     C++ over the host-mapped BPU memory and submits with s600_run_ext, so a
+//     contiguous same-shape bucket-sized tensor is used in place (zero copy)
+//     and anything else is materialised into a bucket-sized scratch,
+//   * throws a c10::Error (TORCH_CHECK) on every unsupported dtype, shape or
+//     parameter instead of falling back to the CPU.
+//
+// There is no Python and no NumPy in this path.
+
+#pragma once
+
+#include <ATen/core/Tensor.h>
+#include <c10/core/Scalar.h>
+
+#include <cstdint>
+#include <string>
+
+namespace flagos {
+namespace bpu {
+namespace s600 {
+
+// One kernel family selected for a dtype. kind == nullptr means the dtype is
+// not supported by that op (the runtime raises a clear TORCH_CHECK).
+struct OpSignature {
+  const char* kind;
+  const char* op;
+  const char* unys;
+};
+
+// Generic elementwise entry points used by generated/bpu_kernels.cc.
+at::Tensor Unary(const at::Tensor& self, const OpSignature& f32,
+                 const OpSignature& f16);
+at::Tensor Binary(const at::Tensor& self, const at::Tensor& other,
+                  const at::Scalar& alpha, const OpSignature& f32,
+                  const OpSignature& f16);
+
+// Parameterised / special elementwise ops (the kernels are hand-written in
+// s600_special.cc and registered through the generated bpu_register.inc).
+at::Tensor LeakyRelu(const at::Tensor& self, const at::Scalar& negative_slope);
+at::Tensor Elu(const at::Tensor& self, const at::Scalar& alpha,
+               const at::Scalar& scale, const at::Scalar& input_scale);
+at::Tensor Gelu(const at::Tensor& self, const std::string& approximate);
+at::Tensor Softplus(const at::Tensor& self, const at::Scalar& beta,
+                    const at::Scalar& threshold);
+at::Tensor PowTensorScalar(const at::Tensor& self, const at::Scalar& exponent);
+
+}  // namespace s600
+}  // namespace bpu
+}  // namespace flagos

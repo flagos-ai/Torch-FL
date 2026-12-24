@@ -1,0 +1,712 @@
+// Copyright 2026 FlagOS Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "s600_runtime.h"
+
+#include <ATen/ops/empty.h>
+#include <ATen/ops/narrow.h>
+#include <ATen/ops/view.h>
+#include <c10/util/Exception.h>
+#include <c10/util/Half.h>
+
+#include <dlfcn.h>
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace flagos {
+namespace bpu {
+namespace s600 {
+namespace {
+
+// Must match include/s600ops.h and include/s600vpu.h from s600-ops. They are
+// deliberately copied instead of included: the library is an external
+// dependency loaded with dlopen, so a build host needs no s600-ops headers.
+constexpr uint32_t kImageLen = 0x28000;  // S600_VPU_IMAGE_LEN
+constexpr int kUsageIn = 1;
+constexpr int kUsageOut = 2;
+
+struct BufDesc {
+  uint32_t idx;
+  uint64_t size;
+  int usage;
+};
+
+struct PatchDesc {
+  uint8_t kind;
+  uint32_t off;
+  int32_t buf;
+  uint64_t delta;
+};
+
+struct KernelDesc {
+  const char* name;
+  const uint8_t* blob;
+  size_t blob_len;
+  const uint8_t* image;
+  size_t image_len;
+  const BufDesc* bufs;
+  size_t nbufs;
+  const PatchDesc* patches;
+  size_t npatches;
+};
+
+using OpenFn = void* (*)();
+using CloseFn = void (*)(void*);
+using RunExtFn = int (*)(void*, const KernelDesc*, void* const*, size_t, double*);
+using MakeNFn = int (*)(const char*, int, const char* const*, const char* const*,
+                        KernelDesc*, uint8_t*);
+using LeakyFn = int (*)(float, int, KernelDesc*, uint8_t*);
+using BucketFn = int (*)(const char*, int);
+using BufSizeFn = size_t (*)(const char*, int);
+
+bool IsDirectory(const std::string& path) {
+  struct stat st {};
+  return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+std::string LibraryPath() {
+  if (const char* lib = std::getenv("S600OPS_LIB"); lib && *lib) {
+    std::string path(lib);
+    if (IsDirectory(path)) {
+      return path + "/libs600ops.so";
+    }
+    return path;
+  }
+  if (const char* root = std::getenv("S600OPS_ROOT"); root && *root) {
+    return std::string(root) + "/libs600ops.so";
+  }
+  return "libs600ops.so";
+}
+
+struct Entry {
+  KernelDesc kernel{};
+  std::vector<uint8_t> image;
+};
+
+class Runtime {
+ public:
+  static Runtime& Get() {
+    static Runtime runtime;
+    return runtime;
+  }
+
+  // Smallest VPU bucket for `n` elements and its per-buffer byte size.
+  struct Shape {
+    int bucket;
+    size_t nbytes;
+  };
+
+  Shape ShapeFor(const std::string& kind, int64_t n, const char* op,
+                 const at::Tensor& ref) {
+    TORCH_CHECK(n <= 2147483647LL,
+                "s600ops: op ", op, " tensor has ", n,
+                " elements, too large for a 32-bit VPU bucket");
+    std::lock_guard<std::mutex> lock(mutex_);
+    EnsureLoaded();
+    Shape shape{0, 0};
+    shape.bucket = bucket_n_(kind.c_str(), static_cast<int>(n));
+    if (shape.bucket > 0) {
+      shape.nbytes = buf_size_(kind.c_str(), static_cast<int>(n));
+    }
+    TORCH_CHECK(shape.bucket > 0,
+                "s600ops: op ", op, " shape ", ref.sizes(), " has ", n,
+                " elements, exceeds the largest '", kind, "' bucket (dtype ",
+                ref.scalar_type(), ")");
+    TORCH_CHECK(shape.nbytes > 0,
+                "s600ops: op ", op, " has no buffer size for '", kind,
+                "' at n=", n);
+    return shape;
+  }
+
+  // Build or fetch the cached kernel and submit it. `input_ptrs` are in the
+  // kernel's input order (the usage=IN buffers ordered by idx); `out_ptr` is
+  // the first usage=OUT buffer. The output must hold `nbytes` bytes.
+  void Submit(const std::string& kind, const std::string& op,
+              const std::string& unys, int bucket, bool has_slope, float slope,
+              const std::vector<void*>& input_ptrs, void* out_ptr,
+              const at::Tensor& ref, const char* op_label) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    EnsureLoaded();
+    if (!ctx_) {
+      ctx_ = open_();
+      TORCH_CHECK(ctx_ != nullptr, "s600ops: s600_open() failed");
+    }
+    std::string key = kind + "|" + op + "|" + unys + "|" +
+                      std::to_string(bucket);
+    if (has_slope) {
+      uint32_t bits = 0;
+      std::memcpy(&bits, &slope, sizeof(bits));
+      key += "|s" + std::to_string(bits);
+    }
+    auto it = kernels_.find(key);
+    Entry* entry = nullptr;
+    if (it == kernels_.end()) {
+      auto created = std::make_unique<Entry>();
+      created->image.resize(kImageLen);
+      const char* ops[4] = {op.c_str(), op.c_str(), op.c_str(), op.c_str()};
+      const char* unys_arr[4] = {nullptr, nullptr, nullptr, nullptr};
+      const char* const* unys_ptr = nullptr;
+      if (!unys.empty()) {
+        for (int i = 0; i < 4; ++i) {
+          unys_arr[i] = unys.c_str();
+        }
+        unys_ptr = unys_arr;
+      }
+      int rc = 0;
+      if (kind == "leaky_relu") {
+        rc = leaky_(has_slope ? slope : 0.01f, bucket, &created->kernel,
+                    created->image.data());
+      } else {
+        rc = make_n_(kind.c_str(), bucket, ops, unys_ptr, &created->kernel,
+                     created->image.data());
+      }
+      TORCH_CHECK(rc == 0, "s600ops: failed to build kernel (kind='", kind,
+                  "', op='", op, "', bucket=", bucket, ", slope=",
+                  has_slope ? std::to_string(slope) : std::string("-"), ")");
+      // Keep the image pointer owned by this entry's vector (the builder
+      // stores it in kernel.image; assert the invariant for clarity).
+      TORCH_CHECK(created->kernel.image == created->image.data(),
+                  "s600ops: builder did not keep the caller image buffer");
+      entry = created.get();
+      kernels_.emplace(key, std::move(created));
+    } else {
+      entry = it->second.get();
+    }
+
+    const KernelDesc& k = entry->kernel;
+    size_t max_idx = 0;
+    for (size_t i = 0; i < k.nbufs; ++i) {
+      max_idx = std::max<size_t>(max_idx, k.bufs[i].idx);
+    }
+    std::vector<void*> bufs(max_idx + 1, nullptr);
+    std::vector<at::Tensor> workspaces;
+    const int64_t itemsize = ref.element_size();
+    size_t in_i = 0;
+    bool out_set = false;
+    for (size_t i = 0; i < k.nbufs; ++i) {
+      const BufDesc& d = k.bufs[i];
+      if (d.usage & kUsageOut) {
+        TORCH_CHECK(!out_set, "s600ops: kernel has more than one output (", op,
+                    ")");
+        bufs[d.idx] = out_ptr;
+        out_set = true;
+      } else if (d.usage & kUsageIn) {
+        TORCH_CHECK(in_i < input_ptrs.size(), "s600ops: kernel expects more inputs (",
+                    op, ")");
+        bufs[d.idx] = input_ptrs[in_i++];
+      } else if (d.usage & 4) {  // S600_USAGE_WORKSPACE
+        // The copy path (s600_run) zeroes every workspace before each call;
+        // s600_run_ext expects the caller to supply and clean them. Allocate a
+        // fresh zeroed buffer per call so a previous call's scratch never leaks
+        // into this one.
+        const int64_t elems = static_cast<int64_t>(
+            (d.size + static_cast<size_t>(itemsize) - 1) /
+            static_cast<size_t>(itemsize));
+        at::Tensor ws = at::empty({std::max<int64_t>(elems, 1)}, ref.options());
+        std::memset(ws.data_ptr(), 0, static_cast<size_t>(d.size));
+        bufs[d.idx] = ws.data_ptr();
+        workspaces.push_back(std::move(ws));
+      } else {
+        TORCH_CHECK(false, "s600ops: unsupported buffer usage ", d.usage,
+                    " (", op, ")");
+      }
+    }
+    TORCH_CHECK(out_set, "s600ops: kernel has no output buffer (", op, ")");
+    TORCH_CHECK(in_i == input_ptrs.size(), "s600ops: kernel expects ", in_i,
+                " inputs, got ", input_ptrs.size(), " (", op, ")");
+    double time_us = 0.0;
+    int rc = run_ext_(ctx_, &k, bufs.data(), bufs.size(), &time_us);
+    TORCH_CHECK(rc == 0, "s600ops: s600_run_ext failed (rc=", rc, ") for ",
+                op_label ? op_label : op.c_str());
+  }
+
+  const char* LastLoadError() const { return load_error_.c_str(); }
+
+ private:
+  Runtime() = default;
+
+  void EnsureLoaded() {
+    if (lib_ != nullptr || load_attempted_) {
+      TORCH_CHECK(lib_ != nullptr, "s600ops: ", load_error_);
+      return;
+    }
+    load_attempted_ = true;
+    // dlopen with RTLD_GLOBAL so libs600ops' own libbpu symbol lookups resolve
+    // against the process's already-loaded libbpu (the BPU runtime links it).
+    const std::string path = LibraryPath();
+    lib_ = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+    if (!lib_) {
+      const char* err = dlerror();
+      load_error_ =
+          "cannot load " + path +
+          " (set S600OPS_LIB to libs600ops.so or S600OPS_ROOT to its "
+          "directory; the native S600 backend does not fall back to the CPU): " +
+          (err ? err : "unknown dlopen error");
+      return;
+    }
+    auto sym = [&](const char* name) -> void* { return dlsym(lib_, name); };
+    open_ = reinterpret_cast<OpenFn>(sym("s600_open"));
+    close_ = reinterpret_cast<CloseFn>(sym("s600_close"));
+    run_ext_ = reinterpret_cast<RunExtFn>(sym("s600_run_ext"));
+    make_n_ = reinterpret_cast<MakeNFn>(sym("s600_vpu_kernel_make_n"));
+    leaky_ = reinterpret_cast<LeakyFn>(sym("s600_vpu_leaky_relu_make_n_slope"));
+    bucket_n_ = reinterpret_cast<BucketFn>(sym("s600_vpu_bucket_n"));
+    buf_size_ = reinterpret_cast<BufSizeFn>(sym("s600_vpu_buffer_size"));
+    const char* missing = nullptr;
+    if (!open_) missing = "s600_open";
+    else if (!close_) missing = "s600_close";
+    else if (!run_ext_) missing = "s600_run_ext";
+    else if (!make_n_) missing = "s600_vpu_kernel_make_n";
+    else if (!leaky_) missing = "s600_vpu_leaky_relu_make_n_slope";
+    else if (!bucket_n_) missing = "s600_vpu_bucket_n";
+    else if (!buf_size_) missing = "s600_vpu_buffer_size";
+    (void)close_;
+    if (missing) {
+      dlclose(lib_);
+      lib_ = nullptr;
+      load_error_ = std::string("libs600ops is missing symbol ") + missing +
+                    " (from " + path + ")";
+    }
+  }
+
+  void* lib_ = nullptr;
+  bool load_attempted_ = false;
+  std::string load_error_;
+  OpenFn open_ = nullptr;
+  CloseFn close_ = nullptr;
+  RunExtFn run_ext_ = nullptr;
+  MakeNFn make_n_ = nullptr;
+  LeakyFn leaky_ = nullptr;
+  BucketFn bucket_n_ = nullptr;
+  BufSizeFn buf_size_ = nullptr;
+  void* ctx_ = nullptr;
+  std::mutex mutex_;
+  std::unordered_map<std::string, std::unique_ptr<Entry>> kernels_;
+};
+
+// --- shape / dtype helpers ------------------------------------------------
+
+std::string ShapeStr(const std::vector<int64_t>& shape) {
+  std::string s = "[";
+  for (size_t i = 0; i < shape.size(); ++i) {
+    if (i) s += ", ";
+    s += std::to_string(shape[i]);
+  }
+  s += "]";
+  return s;
+}
+
+std::vector<int64_t> BroadcastShape(
+    const std::vector<const at::Tensor*>& operands) {
+  std::vector<int64_t> out;
+  for (const at::Tensor* t : operands) {
+    if (t == nullptr) continue;
+    const auto sizes = t->sizes();
+    const size_t ndim = std::max(out.size(), sizes.size());
+    std::vector<int64_t> next(ndim, 1);
+    for (size_t i = 0; i < ndim; ++i) {
+      const int64_t a = i < ndim - out.size() ? 1 : out[i - (ndim - out.size())];
+      const int64_t b = i < ndim - sizes.size() ? 1 : sizes[i - (ndim - sizes.size())];
+      TORCH_CHECK(a == b || a == 1 || b == 1,
+                  "s600ops: shapes cannot be broadcast: ", ShapeStr(out),
+                  " and ", ShapeStr(sizes.vec()));
+      next[i] = a == 1 ? b : a;
+    }
+    out = next;
+  }
+  return out;
+}
+
+int64_t Numel(const std::vector<int64_t>& shape) {
+  int64_t n = 1;
+  for (int64_t d : shape) n *= d;
+  return n;
+}
+
+// Fill `dst` (already zeroed for `nbytes`) with `t` broadcast to `out_shape`,
+// multiplied by `scale`. Runs on the host over host-mapped BPU memory; the
+// caller submits with s600_run_ext, which cleans the buffers before the VPU
+// reads them.
+void FillScratch(const at::Tensor& t, double scale, void* dst,
+                 const std::vector<int64_t>& out_shape, int64_t n,
+                 size_t itemsize, at::ScalarType dst_dtype) {
+  if (n == 0) return;
+  // A CPU scalar may carry a promoted dtype (torch's wrapped scalar is a
+  // float64 0-dim tensor even when `self` is float32/float16). Convert it
+  // here instead of rejecting it; this is torch's scalar-promotion rule.
+  if (t.scalar_type() != dst_dtype) {
+    TORCH_CHECK(t.device().is_cpu() && t.numel() == 1 && !t.is_complex(),
+                "s600ops: non-scalar operand dtype ", t.scalar_type(),
+                " does not match ", dst_dtype);
+    const double value = t.item<double>() * scale;
+    if (dst_dtype == at::kFloat) {
+      float* outp = static_cast<float*>(dst);
+      for (int64_t i = 0; i < n; ++i) outp[i] = static_cast<float>(value);
+    } else {
+      auto* outp = static_cast<c10::Half*>(dst);
+      const c10::Half half = static_cast<c10::Half>(static_cast<float>(value));
+      for (int64_t i = 0; i < n; ++i) outp[i] = half;
+    }
+    return;
+  }
+  const auto sizes = t.sizes();
+  const auto strides = t.strides();
+  const bool same_shape = sizes.vec() == out_shape;
+  if (same_shape && t.is_contiguous() && scale == 1.0) {
+    std::memcpy(dst, t.const_data_ptr(), static_cast<size_t>(n) * itemsize);
+    return;
+  }
+  const size_t out_ndim = out_shape.size();
+  std::vector<int64_t> eff(out_ndim, 0);
+  const size_t ndim = sizes.size();
+  for (size_t d = 0; d < out_ndim; ++d) {
+    const size_t src_d = d - (out_ndim - ndim);
+    if (d < out_ndim - ndim) {
+      eff[d] = 0;
+    } else {
+      eff[d] = sizes[src_d] == 1 ? 0 : strides[src_d];
+    }
+  }
+  const bool f32 = t.scalar_type() == at::kFloat;
+  const void* srcp = t.const_data_ptr();
+  if (f32) {
+    const float* src = static_cast<const float*>(srcp);
+    float* outp = static_cast<float*>(dst);
+    const float scale_f = static_cast<float>(scale);
+    for (int64_t i = 0; i < n; ++i) {
+      int64_t rem = i;
+      int64_t off = 0;
+      for (size_t d = out_ndim; d-- > 0;) {
+        const int64_t idx = rem % out_shape[d];
+        rem /= out_shape[d];
+        off += idx * eff[d];
+      }
+      outp[i] = scale == 1.0 ? src[off] : src[off] * scale_f;
+    }
+  } else {
+    const c10::Half* src = static_cast<const c10::Half*>(srcp);
+    c10::Half* outp = static_cast<c10::Half*>(dst);
+    const float scale_f = static_cast<float>(scale);
+    for (int64_t i = 0; i < n; ++i) {
+      int64_t rem = i;
+      int64_t off = 0;
+      for (size_t d = out_ndim; d-- > 0;) {
+        const int64_t idx = rem % out_shape[d];
+        rem /= out_shape[d];
+        off += idx * eff[d];
+      }
+      outp[i] = scale == 1.0
+                    ? src[off]
+                    : static_cast<c10::Half>(static_cast<float>(src[off]) * scale_f);
+    }
+  }
+}
+
+// True when `t` can be handed to s600_run_ext without a copy: same device and
+// dtype, contiguous, exactly the broadcast shape, and its storage covers the
+// full bucket byte size (the VPU kernel may touch the whole bucket buffer).
+bool CanUseDirectly(const at::Tensor& t, const at::Tensor& ref,
+                    const std::vector<int64_t>& out_shape, int64_t n,
+                    const Runtime::Shape& shape, size_t itemsize) {
+  return t.defined() && t.device() == ref.device() &&
+         t.scalar_type() == ref.scalar_type() && t.is_contiguous() &&
+         t.sizes().vec() == out_shape && n == shape.bucket &&
+         static_cast<size_t>(n) * itemsize == shape.nbytes;
+}
+
+at::Tensor RunElementwise(const at::Tensor& ref_in, const OpSignature& f32,
+                          const OpSignature& f16,
+                          const std::vector<const at::Tensor*>& inputs,
+                          const std::vector<double>& scales, bool has_slope,
+                          float slope, const char* op_label) {
+  TORCH_CHECK(ref_in.defined(), "s600ops: op ", op_label, " received an undefined tensor");
+  // The destination always lives on the flagos device. A CPU 0-dim scalar may
+  // be the `self` argument of a binary op (e.g. torch.tensor(2.0) + x), so
+  // pick a device operand as the reference for dtype/device/options.
+  const at::Tensor* ref_ptr = ref_in.device().is_privateuseone() ? &ref_in : nullptr;
+  if (ref_ptr == nullptr) {
+    for (const at::Tensor* t : inputs) {
+      if (t != nullptr && t->defined() && t->device().is_privateuseone()) {
+        ref_ptr = t;
+        break;
+      }
+    }
+  }
+  TORCH_CHECK(ref_ptr != nullptr, "s600ops: op ", op_label,
+              " has no flagos device operand");
+  const at::Tensor& ref = *ref_ptr;
+  const at::ScalarType dtype = ref.scalar_type();
+  TORCH_CHECK(dtype == at::kFloat || dtype == at::kHalf,
+              "s600ops: op ", op_label, " does not support dtype ", dtype,
+              " (only float32 and float16 are mapped to VPU kernels)");
+  const size_t itemsize = dtype == at::kFloat ? 4 : 2;
+  const OpSignature& sig = dtype == at::kFloat ? f32 : f16;
+  TORCH_CHECK(sig.kind != nullptr, "s600ops: op ", op_label,
+              " does not support dtype ", dtype,
+              " (no ", (dtype == at::kFloat ? "f32" : "f16"),
+              " kernel is mapped; the native backend does not fall back to CPU)");
+  std::string kind = sig.kind;
+  std::string op = sig.op ? sig.op : "";
+  std::string unys = sig.unys ? sig.unys : "";
+  if (kind == "derived") {
+    // f16 relu/neg have no unary528 family: relu = max(x, 0), neg = sub(0, x).
+    kind = "f16.binary";
+    op = (op == "relu") ? "max" : "sub";
+  }
+
+  TORCH_CHECK(!inputs.empty() && inputs.size() <= 2,
+              "s600ops: internal error: op ", op_label, " has ", inputs.size(),
+              " operands");
+  TORCH_CHECK(scales.size() == inputs.size(),
+              "s600ops: internal error: scale count mismatch for ", op_label);
+  for (const at::Tensor* t : inputs) {
+    if (t == nullptr || !t->defined()) continue;
+    if (t->scalar_type() != dtype) {
+      TORCH_CHECK(t->device().is_cpu() && t->numel() <= 1 && !t->is_complex(),
+                  "s600ops: op ", op_label, " operand dtype ", t->scalar_type(),
+                  " does not match ", dtype,
+                  " (only a CPU scalar may carry a promoted dtype)");
+    }
+    if (t->device() != ref.device()) {
+      TORCH_CHECK(t->device().is_cpu() && t->numel() <= 1,
+                  "s600ops: op ", op_label, " operand is on ", t->device(),
+                  " but the output is on ", ref.device(),
+                  " (only a CPU scalar may cross devices)");
+    }
+  }
+
+  const std::vector<int64_t> out_shape = BroadcastShape(inputs);
+  const int64_t n = Numel(out_shape);
+  if (n == 0) {
+    return at::empty(out_shape, ref.options());
+  }
+  Runtime& rt = Runtime::Get();
+  const Runtime::Shape shape = rt.ShapeFor(kind, n, op_label, ref);
+  const size_t nbytes = shape.nbytes;
+  const int64_t bucket_elems = static_cast<int64_t>(nbytes / itemsize);
+  TORCH_CHECK(static_cast<size_t>(bucket_elems) * itemsize == nbytes,
+              "s600ops: bucket byte size is not a multiple of the element size");
+
+  // The output is always allocated at bucket width and handed straight to the
+  // kernel; the returned tensor is a view of it, so there is no copy-out.
+  at::Tensor out_buf = at::empty({bucket_elems}, ref.options());
+  void* out_ptr = out_buf.data_ptr();
+
+  std::vector<void*> in_ptrs;
+  std::vector<at::Tensor> scratch;  // keeps materialised inputs alive
+  in_ptrs.reserve(inputs.size());
+  scratch.reserve(inputs.size());
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const at::Tensor* t = inputs[i];
+    if (t == nullptr || !t->defined()) {
+      at::Tensor s = at::empty({bucket_elems}, ref.options());
+      std::memset(s.data_ptr(), 0, nbytes);
+      in_ptrs.push_back(s.data_ptr());
+      scratch.push_back(std::move(s));
+      continue;
+    }
+    const bool scalar_scale = scales[i] == 1.0;
+    if (scalar_scale && CanUseDirectly(*t, ref, out_shape, n, shape, itemsize)) {
+      in_ptrs.push_back(t->data_ptr());
+      continue;
+    }
+    at::Tensor s = at::empty({bucket_elems}, ref.options());
+    std::memset(s.data_ptr(), 0, nbytes);
+    FillScratch(*t, scales[i], s.data_ptr(), out_shape, n, itemsize, dtype);
+    in_ptrs.push_back(s.data_ptr());
+    scratch.push_back(std::move(s));
+  }
+
+  rt.Submit(kind, op, unys, shape.bucket, has_slope, slope, in_ptrs, out_ptr,
+            ref, op_label);
+
+  at::Tensor out;
+  if (n == bucket_elems) {
+    out = out_buf.view(out_shape);
+  } else {
+    out = out_buf.narrow(0, 0, n).view(out_shape);
+  }
+  return out;
+}
+
+std::string SigName(const OpSignature& f32, const OpSignature& f16,
+                    const at::Tensor& ref) {
+  const OpSignature& sig = ref.scalar_type() == at::kHalf ? f16 : f32;
+  if (sig.op) return sig.op;
+  if (sig.kind) return sig.kind;
+  return "s600ops";
+}
+
+}  // namespace
+
+at::Tensor Unary(const at::Tensor& self, const OpSignature& f32,
+                 const OpSignature& f16) {
+  const std::string name = SigName(f32, f16, self);
+  const OpSignature& sig = self.scalar_type() == at::kHalf ? f16 : f32;
+  if (sig.kind && std::string(sig.kind) == "derived") {
+    if (sig.op && std::string(sig.op) == "neg") {
+      return RunElementwise(self, f32, f16, {nullptr, &self}, {1.0, 1.0}, false,
+                            0.0f, name.c_str());
+    }
+    return RunElementwise(self, f32, f16, {&self, nullptr}, {1.0, 1.0}, false,
+                          0.0f, name.c_str());
+  }
+  return RunElementwise(self, f32, f16, {&self}, {1.0}, false, 0.0f,
+                        name.c_str());
+}
+
+at::Tensor Binary(const at::Tensor& self, const at::Tensor& other,
+                  const at::Scalar& alpha, const OpSignature& f32,
+                  const OpSignature& f16) {
+  const at::Tensor& ref =
+      self.device().is_privateuseone() || !other.device().is_privateuseone()
+          ? self
+          : other;
+  const std::string name = SigName(f32, f16, ref);
+  return RunElementwise(ref, f32, f16, {&self, &other},
+                        {1.0, alpha.toDouble()}, false, 0.0f, name.c_str());
+}
+
+// --- special elementwise ops ---------------------------------------------
+
+at::Tensor LeakyRelu(const at::Tensor& self, const at::Scalar& negative_slope) {
+  const OpSignature f32{"leaky_relu", "leaky_relu", nullptr};
+  const OpSignature f16{nullptr, nullptr, nullptr};
+  const float slope = static_cast<float>(negative_slope.toDouble());
+  return RunElementwise(self, f32, f16, {&self}, {1.0}, true, slope,
+                        "leaky_relu");
+}
+
+at::Tensor Elu(const at::Tensor& self, const at::Scalar& alpha,
+               const at::Scalar& scale, const at::Scalar& input_scale) {
+  TORCH_CHECK(alpha.toDouble() == 1.0, "s600ops: elu only implements alpha=1, got ",
+              alpha.toDouble());
+  TORCH_CHECK(scale.toDouble() == 1.0, "s600ops: elu only implements scale=1, got ",
+              scale.toDouble());
+  TORCH_CHECK(input_scale.toDouble() == 1.0,
+              "s600ops: elu only implements input_scale=1, got ",
+              input_scale.toDouble());
+  const OpSignature f32{"elu", "elu", nullptr};
+  const OpSignature f16{nullptr, nullptr, nullptr};
+  return RunElementwise(self, f32, f16, {&self}, {1.0}, false, 0.0f, "elu");
+}
+
+at::Tensor Gelu(const at::Tensor& self, const std::string& approximate) {
+  TORCH_CHECK(approximate.empty() || approximate == "none",
+              "s600ops: gelu only implements approximate='none', got '",
+              approximate, "'");
+  const OpSignature f32{"gelu", "gelu", nullptr};
+  const OpSignature f16{nullptr, nullptr, nullptr};
+  return RunElementwise(self, f32, f16, {&self}, {1.0}, false, 0.0f, "gelu");
+}
+
+at::Tensor Softplus(const at::Tensor& self, const at::Scalar& beta,
+                    const at::Scalar& threshold) {
+  TORCH_CHECK(beta.toDouble() == 1.0,
+              "s600ops: softplus only implements beta=1, got ", beta.toDouble());
+  TORCH_CHECK(threshold.toDouble() == 20.0,
+              "s600ops: softplus only implements threshold=20, got ",
+              threshold.toDouble());
+  const OpSignature f32{"softplus", "softplus", nullptr};
+  const OpSignature f16{nullptr, nullptr, nullptr};
+  return RunElementwise(self, f32, f16, {&self}, {1.0}, false, 0.0f,
+                        "softplus");
+}
+
+at::Tensor PowTensorScalar(const at::Tensor& self, const at::Scalar& exponent) {
+  const double dexp = exponent.toDouble();
+  const bool is_int = std::isfinite(dexp) && dexp == std::floor(dexp) &&
+                      std::fabs(dexp) <= 1e9;
+  if (is_int) {
+    const long long e = static_cast<long long>(dexp);
+    if (e == 0) {
+      // x**0 is 1 for every finite/infinite input; fill on the host over
+      // device memory (this is a constant fill, not a compute fallback).
+      at::Tensor out = at::empty(self.sizes(), self.options());
+      const int64_t n = out.numel();
+      if (out.scalar_type() == at::kHalf) {
+        auto* p = static_cast<c10::Half*>(out.data_ptr());
+        for (int64_t i = 0; i < n; ++i) p[i] = static_cast<c10::Half>(1.0f);
+      } else {
+        auto* p = static_cast<float*>(out.data_ptr());
+        for (int64_t i = 0; i < n; ++i) p[i] = 1.0f;
+      }
+      return out;
+    }
+    if (e >= 1 && e <= 3) {
+      OpSignature mul_f32{"binary", "mul", nullptr};
+      OpSignature mul_f16{"f16.binary", "mul", nullptr};
+      at::Tensor result = self;
+      for (long long i = 1; i < e; ++i) {
+        result = RunElementwise(self, mul_f32, mul_f16, {&result, &self},
+                                {1.0, 1.0}, false, 0.0f, "pow");
+      }
+      if (e == 1) {
+        return self.clone();
+      }
+      return result;
+    }
+    if (e < 0 && e >= -3) {
+      at::Tensor result = self;
+      if (e == -1) {
+        result = self;
+      } else if (e == -2) {
+        OpSignature mul_f32{"binary", "mul", nullptr};
+        OpSignature mul_f16{"f16.binary", "mul", nullptr};
+        result = RunElementwise(self, mul_f32, mul_f16, {&self, &self},
+                                {1.0, 1.0}, false, 0.0f, "pow");
+      } else {  // -3
+        OpSignature mul_f32{"binary", "mul", nullptr};
+        OpSignature mul_f16{"f16.binary", "mul", nullptr};
+        at::Tensor square = RunElementwise(self, mul_f32, mul_f16,
+                                           {&self, &self}, {1.0, 1.0}, false,
+                                           0.0f, "pow");
+        result = RunElementwise(self, mul_f32, mul_f16, {&square, &self},
+                                {1.0, 1.0}, false, 0.0f, "pow");
+      }
+      OpSignature rec_f32{"unary560", "rec", nullptr};
+      OpSignature rec_f16{"f16.unary560", "rec", nullptr};
+      return RunElementwise(self, rec_f32, rec_f16, {&result}, {1.0}, false,
+                            0.0f, "pow");
+    }
+  }
+  // Non-integer / large exponents keep the log/exp pow kernel; its negative-
+  // base limitation is documented in docs/vendors/bpu/s600ops.md.
+  at::Tensor exponent_tensor = at::empty({}, self.options());
+  if (self.scalar_type() == at::kHalf) {
+    *static_cast<c10::Half*>(exponent_tensor.data_ptr()) =
+        static_cast<c10::Half>(dexp);
+  } else {
+    *static_cast<float*>(exponent_tensor.data_ptr()) = static_cast<float>(dexp);
+  }
+  const OpSignature f32{"pow", "pow", nullptr};
+  const OpSignature f16{nullptr, nullptr, nullptr};
+  return RunElementwise(self, f32, f16, {&self, &exponent_tensor},
+                        {1.0, 1.0}, false, 0.0f, "pow");
+}
+
+}  // namespace s600
+}  // namespace bpu
+}  // namespace flagos
