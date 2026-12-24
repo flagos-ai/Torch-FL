@@ -438,7 +438,10 @@ class Hosts:
                 self.package + "." + module_name(name)
             )
         for name, (module, function) in self.manifest["ops"].items():
-            if name not in self.original_ops or module == "flag_gems.ops.index_add":
+            if name not in self.original_ops or module in (
+                "flag_gems.ops.index_add",
+                "torch_fl.compat.flaggems.wide_median",
+            ):
                 self.original_ops[name] = getattr(self.originals[module], function)
         for module in self.modules.values():
             module._bind(self.resolve)
