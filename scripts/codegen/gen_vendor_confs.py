@@ -4224,6 +4224,7 @@ def build_all(conf_dir: Path) -> dict:
     for platform, (_, routes, _) in out.items():
         name = f"backends_{platform}.conf"
         _reject_boxing_routes(name, routes)
+        _validate_optional_routes(platform, routes, fg_cpp, tileops)
         checked.add(name)
     # Every other shipped default conf, including the ones this script does not
     # write. Iterating only `out` is what let backends_nvidia.conf route 1485 ops
@@ -4379,6 +4380,25 @@ def _read_conf_routes(path: Path) -> dict:
         if sep:
             routes[name.strip()] = value.strip()
     return routes
+
+
+def _validate_optional_routes(platform: str, routes: dict, cpp: set, tileops: set):
+    """An optional route must have a generated implementation on this platform."""
+    from native_host_policy import route_backends
+
+    allowed = {
+        "flaggems_cpp": cpp if platform in FLAGGEMS_CPP_PLATFORMS else set(),
+        "tileops": tileops
+        if platform in TILEOPS_PLATFORMS
+        or platform
+        in {f"{p}_tileops" for p in (*TILEOPS_EXPERIMENT_PLATFORMS, "metax")}
+        else set(),
+    }
+    for op, value in routes.items():
+        for key in route_backends(value):
+            key = key.lower()
+            if key in allowed and op not in allowed[key]:
+                raise SystemExit(f"{platform}: missing {key} implementation for {op}")
 
 
 def _reject_boxing_routes(name: str, routes: dict) -> None:

@@ -119,8 +119,25 @@ Whether these tests are collected is decided by the build record, not by the
 environment: `conftest.py` reads `KERNELS` from `torch_fl/_build_config.py` and
 skips the mark when `flaggems_cpp` is not in it. A wheel with the C++ runtime
 compiled in therefore runs them, and a wheel without it skips them, with no
-variable to keep in step by hand. Actual routing still follows the conf's
-`flaggems_cpp` keys.
+variable to keep in step by hand.
+
+Use `FLAGOS_LOG=dispatch` to inspect the selected implementation. A
+`[flagos dispatch]` line names the effective backend. For a substitution,
+the companion `[flagos route]` line includes the operator, effective backend
+and a reason code. A dispatch log records selection, not successful execution.
+
+| Reason | Meaning |
+| --- | --- |
+| `dtype_override` | A configured dtype matched a registered kernel. |
+| `dtype_slot_missing` | The dtype matched but its kernel was absent. The base route was used. |
+| `optional_slot_missing` | The requested FlagGems slot was absent and its Python or C++ counterpart was available, or a missing TileOps slot selected FlagGems C++. |
+| `dtype_rejected` | The Python kernel rejected the input dtype and a vendor implementation was selected. |
+| `no_vendor_slot` | The dtype guard found no vendor alternative. The Python implementation remains responsible for reporting unsupported input. |
+
+Only the final selection reason is emitted. Exact kernel queries and decoded
+low-precision routes require the named slot. To exercise both optional builds
+and the Ascend dtype rules with test kernels, run
+`python -m pytest tests/unit/test_configured_dtype_routes.py`.
 
 ### Execution evidence
 
