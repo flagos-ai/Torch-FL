@@ -395,6 +395,28 @@ def source_module(tmp_path, monkeypatch):
     return load
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_tensorview_host_binds_device_kernel(source_module, enabled):
+    original = source_module(f"""
+HAS_TENSORVIEW = {enabled}
+if HAS_TENSORVIEW:
+    kernel = object()
+    def helper():
+        return kernel()
+
+def invoke():
+    return helper() if HAS_TENSORVIEW else None
+""")
+    source, _ = build.source_module(original, "fg_aot")
+    generated = {}
+    exec(source, generated)
+    assert ("helper" in generated) == enabled
+    generated["_bind"](
+        lambda value: (lambda: 42) if enabled and value is original.kernel else value
+    )
+    assert generated["invoke"]() == (42 if enabled else None)
+
+
 def test_cached_tile_heuristic_is_compiled(source_module):
     original = source_module(
         """
@@ -423,13 +445,19 @@ def _empty(size_t):
 def _prepare_c_launch(double):
     tile = (64, 32) if double else 32
     return tile
+
+def _launch(src, dst, signed, s_re, s_im):
+    return signed, s_re, s_im
 """)
     source, _ = build.source_module(original, "fg_aot")
     generated = {}
     exec(source, generated)
     assert "def _empty(size_t)" not in source
     assert "def _prepare_c_launch(double)" not in source
+    assert "def _launch(src, dst, _signed, s_re, s_im)" in source
     for enabled in (False, True):
+        args = (None, None, enabled, 1.0, -1.0)
+        assert generated["_launch"](*args) == original._launch(*args)
         assert generated["_empty"](enabled) == original._empty(enabled)
         assert generated["_prepare_c_launch"](enabled) == original._prepare_c_launch(
             enabled

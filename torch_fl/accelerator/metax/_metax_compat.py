@@ -257,6 +257,37 @@ def _device_index(device: Union[torch.device, int, str, None]) -> int:
     return int(device)
 
 
+def _resolve_rng_device_index(device, current_device_fn, device_count_fn) -> int:
+    """Resolve and bounds-check a flagos RNG device argument."""
+    if device is None:
+        idx = current_device_fn()
+    elif isinstance(device, int) and not isinstance(device, bool):
+        if device < 0:
+            raise RuntimeError(f"Device index must not be negative, got {device}")
+        idx = device
+    elif isinstance(device, torch.device):
+        if device.type not in ("flagos", "privateuseone", "cuda"):
+            raise ValueError(f"Expected a 'flagos' device, but got {device}")
+        idx = current_device_fn() if device.index is None else device.index
+    elif isinstance(device, str):
+        dev = torch.device(device)
+        if dev.type not in ("flagos", "privateuseone", "cuda"):
+            raise ValueError(f"Expected a 'flagos' device, but got {dev}")
+        idx = current_device_fn() if dev.index is None else dev.index
+    else:
+        dev = torch.device("flagos", device)
+        idx = current_device_fn() if dev.index is None else dev.index
+
+    count = int(device_count_fn())
+    if count <= 0:
+        raise RuntimeError(
+            "Cannot get default flagos generator when no flagos devices are available."
+        )
+    if idx < 0 or idx >= count:
+        raise RuntimeError(f"Invalid device index {idx} for {count} flagos device(s).")
+    return idx
+
+
 def _real_stream(device_index=0):
     """Resolve the true default stream as a real ``torch.cuda.Stream``.
 
@@ -400,6 +431,20 @@ def _patch_registered_device():
         torch.cuda.Event = flagos.Event
     if getattr(flagos, "Stream", None) is not None:
         torch.cuda.Stream = flagos.Stream
+    # CPU PyTorch's CUDA StreamContext calls set_stream on entry and exit.
+    # Use the guard-backed setter for both the side stream and saved view.
+    if not hasattr(getattr(torch, "_C", None), "_cuda_setStream") and hasattr(
+        getattr(flagos, "_C", None), "_get_native_current_raw_stream"
+    ):
+        torch.cuda.set_stream = flagos.set_stream
+
+    # Only the native guard can select streams without calling back into CUDA.
+    if (
+        not hasattr(getattr(torch, "_C", None), "_cuda_setStream")
+        and hasattr(getattr(flagos, "_C", None), "_get_native_current_raw_stream")
+        and getattr(flagos, "set_stream", None) is not None
+    ):
+        torch.cuda.set_stream = flagos.set_stream
 
     memory_stats = getattr(flagos, "memory_stats", None)
     if memory_stats is not None:
@@ -576,10 +621,10 @@ def patch_torch_cuda_for_metax():
 
     torch.cuda.synchronize = _metax_synchronize
     torch.cuda.current_stream = lambda device=None: _MetaxStreamShim(
-        _device_index(device)
+        _current_device() if device is None else _device_index(device)
     )
     torch.cuda.default_stream = lambda device=None: _MetaxStreamShim(
-        _device_index(device)
+        _current_device() if device is None else _device_index(device)
     )
 
     # Inductor's autotuner constructs torch.cuda.Event directly. Its default
@@ -629,6 +674,75 @@ def patch_torch_cuda_for_metax():
     except Exception:
         pass
 
+    def _is_current_stream_capturing() -> bool:
+        if _flagos is not None:
+            is_init = getattr(_flagos, "is_initialized", None)
+            if callable(is_init) and not is_init():
+                return False
+        try:
+            raw = _current_raw_stream(_current_device())
+        except Exception:
+            return False
+        status = ctypes.c_int(0)
+        if _mcruntime is not None:
+            try:
+                if (
+                    _mcruntime.mcStreamIsCapturing(
+                        ctypes.c_void_p(raw), ctypes.byref(status)
+                    )
+                    == 0
+                ):
+                    return status.value != 0
+            except (AttributeError, OSError):
+                pass
+        cudart = _get_cudart()
+        if cudart is not None:
+            try:
+                if (
+                    cudart.cudaStreamIsCapturing(
+                        ctypes.c_void_p(raw), ctypes.byref(status)
+                    )
+                    == 0
+                ):
+                    return status.value != 0
+            except (AttributeError, OSError):
+                pass
+        return False
+
+    import importlib
+
+    try:
+        importlib.import_module("torch.cuda.graphs")
+    except Exception:
+        pass
+    graphs_mod = getattr(torch.cuda, "graphs", None)
+    c_capture = getattr(torch._C, "_cuda_isCurrentStreamCapturing", None)
+    graphs_capture = (
+        getattr(graphs_mod, "_cuda_isCurrentStreamCapturing", None)
+        if graphs_mod is not None
+        else None
+    )
+    graph_cls = getattr(torch._C, "_CUDAGraph", None)
+    if (
+        graph_cls is None
+        or getattr(graph_cls, "__module__", None) != "torch._C"
+        or c_capture is None
+        or isinstance(c_capture, type)
+        or getattr(c_capture, "__module__", None) == "torch._utils"
+        or isinstance(graphs_capture, type)
+        or getattr(graphs_capture, "__module__", None) == "torch._utils"
+    ):
+        torch.cuda.is_current_stream_capturing = _is_current_stream_capturing
+        if graphs_mod is not None:
+            graphs_mod.is_current_stream_capturing = _is_current_stream_capturing
+            graphs_mod._cuda_isCurrentStreamCapturing = _is_current_stream_capturing
+        try:
+            torch._C._cuda_isCurrentStreamCapturing = _is_current_stream_capturing
+        except Exception:
+            pass
+        if _flagos is not None and not hasattr(_flagos, "is_current_stream_capturing"):
+            _flagos.is_current_stream_capturing = _is_current_stream_capturing
+
     # Seeding: with is_available()=True, torch.manual_seed() calls
     # torch.cuda.manual_seed_all(), which walks torch.cuda.default_generators
     # -- an empty tuple on the CPU wheel -> IndexError. Install per-device CUDA
@@ -638,22 +752,34 @@ def patch_torch_cuda_for_metax():
     # must be CUDA generators, NOT flagos.default_generators (CPUGeneratorImpl,
     # ~5KB mt19937 state) -- pointing default_generators at those would make
     # gems' `c0, c1 = state.view(int64)` fail with "too many values to unpack".
+    def _rng_device_count():
+        flagos_mod = getattr(torch, "flagos", _flagos)
+        if flagos_mod is not None and hasattr(flagos_mod, "device_count"):
+            return flagos_mod.device_count()
+        return 1
+
     def _manual_seed_all(seed):
         seed = int(seed)
+        count = _rng_device_count()
+        if count <= 0:
+            return
         try:
-            n = _flagos.device_count() if _flagos is not None else 1
-            for i in range(max(n, 1)):
+            for i in range(count):
                 _get_cuda_generator(i).manual_seed(seed)
         except Exception:
             pass
 
     def _manual_seed(seed):
         seed = int(seed)
+        count = _rng_device_count()
+        if count <= 0:
+            return
         idx = _current_device()
-        try:
-            _get_cuda_generator(idx).manual_seed(seed)
-        except Exception:
-            pass
+        if 0 <= idx < count:
+            try:
+                _get_cuda_generator(idx).manual_seed(seed)
+            except Exception:
+                pass
 
     torch.cuda.manual_seed_all = _manual_seed_all
     torch.cuda.manual_seed = _manual_seed
@@ -677,10 +803,12 @@ def patch_torch_cuda_for_metax():
             _manual_seed_all(seed)
 
         def _flagos_get_rng_state(device="flagos"):
-            return _get_cuda_generator(_device_index(device)).get_state()
+            idx = _resolve_rng_device_index(device, _current_device, _rng_device_count)
+            return _get_cuda_generator(idx).get_state()
 
         def _flagos_set_rng_state(state, device="flagos"):
-            _get_cuda_generator(_device_index(device)).set_state(state)
+            idx = _resolve_rng_device_index(device, _current_device, _rng_device_count)
+            _get_cuda_generator(idx).set_state(state)
 
         _flagos.manual_seed = _flagos_manual_seed
         _flagos.manual_seed_all = _flagos_manual_seed_all

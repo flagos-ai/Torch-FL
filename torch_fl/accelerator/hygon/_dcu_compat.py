@@ -90,6 +90,39 @@ def _device_index(device) -> int:
     return int(device)
 
 
+def _resolve_rng_device_index(device, current_device_fn, device_count_fn) -> int:
+    """Resolve and bounds-check a flagos RNG device argument."""
+    import torch
+
+    if device is None:
+        idx = current_device_fn()
+    elif isinstance(device, int) and not isinstance(device, bool):
+        if device < 0:
+            raise RuntimeError(f"Device index must not be negative, got {device}")
+        idx = device
+    elif isinstance(device, torch.device):
+        if device.type not in ("flagos", "privateuseone", "cuda"):
+            raise ValueError(f"Expected a 'flagos' device, but got {device}")
+        idx = current_device_fn() if device.index is None else device.index
+    elif isinstance(device, str):
+        dev = torch.device(device)
+        if dev.type not in ("flagos", "privateuseone", "cuda"):
+            raise ValueError(f"Expected a 'flagos' device, but got {dev}")
+        idx = current_device_fn() if dev.index is None else dev.index
+    else:
+        dev = torch.device("flagos", device)
+        idx = current_device_fn() if dev.index is None else dev.index
+
+    count = int(device_count_fn())
+    if count <= 0:
+        raise RuntimeError(
+            "Cannot get default flagos generator when no flagos devices are available."
+        )
+    if idx < 0 or idx >= count:
+        raise RuntimeError(f"Invalid device index {idx} for {count} flagos device(s).")
+    return idx
+
+
 def _load_hip():
     """The HIP driver, for device queries torch.cuda cannot answer here."""
     global _hip
@@ -157,6 +190,62 @@ def _hip_total_memory(hip, device_index):
     return total.value
 
 
+def _hip_is_stream_capturing(hip, raw_stream: int) -> bool:
+    """Query ``hipStreamIsCapturing`` on ``raw_stream`` without raising.
+
+    ``hipStreamCaptureStatusNone`` is 0; ``Active`` (1) and ``Invalidated`` (2)
+    report an active capture sequence. Returns ``False`` when no driver is
+    loaded or when the stream is not capturing.
+    """
+    if hip is None:
+        return False
+    status = ctypes.c_int(0)
+    try:
+        if (
+            hip.hipStreamIsCapturing(ctypes.c_void_p(raw_stream), ctypes.byref(status))
+            != 0
+        ):
+            return False
+    except (AttributeError, OSError):
+        return False
+    return status.value != 0
+
+
+def _is_native_c_capture_binding(obj) -> bool:
+    """True only for a genuine C++ ``torch._C._cuda_isCurrentStreamCapturing`` builtin."""
+    import types
+
+    return (
+        isinstance(obj, types.BuiltinFunctionType)
+        and getattr(obj, "__module__", None) == "torch._C"
+    )
+
+
+def _bind_cuda_stream_capture_query(torch_mod, query_fn) -> None:
+    """Install ``query_fn`` across ``torch.cuda``, ``torch.cuda.graphs``, and ``torch._C``."""
+    import importlib
+
+    try:
+        importlib.import_module("torch.cuda.graphs")
+    except Exception:
+        pass
+    torch_mod.cuda.is_current_stream_capturing = query_fn
+    graphs_mod = getattr(torch_mod.cuda, "graphs", None)
+    if graphs_mod is not None:
+        graphs_mod.is_current_stream_capturing = query_fn
+        if not _is_native_c_capture_binding(
+            getattr(graphs_mod, "_cuda_isCurrentStreamCapturing", None)
+        ):
+            graphs_mod._cuda_isCurrentStreamCapturing = query_fn
+    if not _is_native_c_capture_binding(
+        getattr(torch_mod._C, "_cuda_isCurrentStreamCapturing", None)
+    ):
+        try:
+            torch_mod._C._cuda_isCurrentStreamCapturing = query_fn
+        except Exception:
+            pass
+
+
 @dataclass
 class _DcuDeviceProperties:
     """torch.cuda._CudaDeviceProperties stand-in, filled from the HIP driver.
@@ -176,6 +265,10 @@ class _DcuDeviceProperties:
     warp_size: int = 64
     L2_cache_size: int = 0
     max_threads_per_multi_processor: int = 2560
+    # Inductor's coordinate-descent tuner (`get_max_numwarps`) reads this off
+    # `torch.cuda.get_device_properties()` under `mode="max-autotune"`. Every
+    # Hygon/ROCm wavefront architecture caps one workgroup at 1024 threads.
+    max_threads_per_block: int = 1024
     regs_per_multiprocessor: int = 196608
     shared_memory_per_block: int = 65536
     shared_memory_per_block_optin: int = 65536
@@ -693,6 +786,30 @@ def patch_torch_cuda_for_dcu() -> bool:
     except Exception:
         pass
 
+    # Stream-capture query (issue #661). On the +cpu wheel,
+    # torch.cuda.is_current_stream_capturing() calls the dummy base class
+    # _cuda_isCurrentStreamCapturing and raises RuntimeError inside callers such
+    # as SyncBatchNorm.forward. Answer from hipStreamIsCapturing when the flagos
+    # runtime has initialized a context, and False before any context exists.
+    flagos_capture_mod = getattr(torch, "flagos", None)
+
+    def _is_current_stream_capturing() -> bool:
+        if flagos_capture_mod is not None:
+            is_init = getattr(flagos_capture_mod, "is_initialized", None)
+            if callable(is_init) and not is_init():
+                return False
+        try:
+            raw = current_stream(_current_device())
+        except Exception:
+            return False
+        return _hip_is_stream_capturing(_load_hip(), raw)
+
+    _bind_cuda_stream_capture_query(torch, _is_current_stream_capturing)
+    if flagos_capture_mod is not None and not hasattr(
+        flagos_capture_mod, "is_current_stream_capturing"
+    ):
+        flagos_capture_mod.is_current_stream_capturing = _is_current_stream_capturing
+
     # Memory queries. Every torch.cuda.memory_* entry point, plus empty_cache and
     # the peak resets, reaches torch._C._cuda_*/_cuda_memoryStats, none of which
     # the CPU wheel builds -- they live in libtorch_cuda. flagos owns a caching
@@ -779,17 +896,23 @@ def patch_torch_cuda_for_dcu() -> bool:
     # CUDA seeding to them.
     def _manual_seed_all(seed):
         seed = int(seed)
-        for i in range(max(torch.flagos.device_count(), 1)):
+        for i in range(torch.flagos.device_count()):
             try:
                 _get_cuda_generator(i).manual_seed(seed)
             except Exception:
                 pass
 
     def _manual_seed(seed):
-        try:
-            _get_cuda_generator(_current_device()).manual_seed(int(seed))
-        except Exception:
-            pass
+        seed = int(seed)
+        count = torch.flagos.device_count()
+        if count <= 0:
+            return
+        idx = _current_device()
+        if 0 <= idx < count:
+            try:
+                _get_cuda_generator(idx).manual_seed(seed)
+            except Exception:
+                pass
 
     torch.cuda.manual_seed_all = _manual_seed_all
     torch.cuda.manual_seed = _manual_seed
@@ -850,11 +973,24 @@ def install_dcu_rng_bridge() -> bool:
         native_manual_seed_all(seed)
         torch.cuda.manual_seed_all(seed)
 
+    def _rng_current_device():
+        try:
+            cur = flagos.current_device()
+        except Exception:
+            return 0
+        return cur if cur >= 0 else 0
+
     def get_rng_state(device="flagos"):
-        return generators[_device_index(device)].get_state()
+        idx = _resolve_rng_device_index(
+            device, _rng_current_device, lambda: len(generators)
+        )
+        return generators[idx].get_state()
 
     def set_rng_state(state, device="flagos"):
-        generators[_device_index(device)].set_state(state)
+        idx = _resolve_rng_device_index(
+            device, _rng_current_device, lambda: len(generators)
+        )
+        generators[idx].set_state(state)
 
     # Keep the native PrivateUse1 seed bookkeeping in sync while exposing the
     # state object that the actual DCU CUDA kernels consume.

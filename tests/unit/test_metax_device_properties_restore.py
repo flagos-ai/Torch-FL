@@ -239,6 +239,32 @@ def test_cuda_device_count_uses_the_registered_runtime(
     assert cuda.device_count() == 3
 
 
+@pytest.mark.parametrize(
+    "has_cuda,owned", [(False, True), (True, True), (False, False)]
+)
+def test_stream_selection_requires_native_guard(monkeypatch, has_cuda, owned):
+    selected = []
+    original = object()
+    cuda = SimpleNamespace(set_stream=original)
+    core = SimpleNamespace()
+    flagos = SimpleNamespace(_C=SimpleNamespace(), set_stream=selected.append)
+    if owned:
+        flagos._C._get_native_current_raw_stream = lambda index: 0
+    if has_cuda:
+        core._cuda_setStream = original
+    monkeypatch.setattr(metax.torch, "_C", core, raising=False)
+    monkeypatch.setattr(metax.torch, "flagos", flagos, raising=False)
+    monkeypatch.setattr(metax.torch, "cuda", cuda, raising=False)
+    metax._patch_registered_device()
+    if has_cuda or not owned:
+        assert cuda.set_stream is original
+    else:
+        previous, target = object(), object()
+        cuda.set_stream(target)
+        cuda.set_stream(previous)
+        assert selected == [target, previous]
+
+
 def test_inductor_uses_registered_stream_and_allocator(monkeypatch):
     def stats(device):
         if device == 2:
