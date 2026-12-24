@@ -582,10 +582,10 @@ def patch_torch_cuda_for_metax():
 
     torch.cuda.synchronize = _metax_synchronize
     torch.cuda.current_stream = lambda device=None: _MetaxStreamShim(
-        _device_index(device)
+        _current_device() if device is None else _device_index(device)
     )
     torch.cuda.default_stream = lambda device=None: _MetaxStreamShim(
-        _device_index(device)
+        _current_device() if device is None else _device_index(device)
     )
 
     # Inductor's autotuner constructs torch.cuda.Event directly. Its default
