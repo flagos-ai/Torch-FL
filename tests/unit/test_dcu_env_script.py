@@ -26,6 +26,8 @@ These checks are static on purpose: they must run on any host, without a DCU or
 a network.
 """
 
+import os
+import sys
 import re
 import shutil
 import subprocess
@@ -34,9 +36,8 @@ from pathlib import Path
 import pytest
 
 
-_SCRIPT_PATH = (
-    Path(__file__).resolve().parents[2] / ".github/scripts/hooks/set_env_hygon.sh"
-)
+_ROOT = Path(__file__).resolve().parents[2]
+_SCRIPT_PATH = _ROOT / ".github/scripts/hooks/set_env_hygon.sh"
 _SCRIPT = _SCRIPT_PATH.read_text(encoding="utf-8")
 
 # A `while <condition>; do ... done` preamble, across continuation lines.
@@ -103,3 +104,45 @@ def test_uninstall_is_retried_at_most_once_per_present_metadata():
     loop = body[1].split("done", 1)[0]
     assert "pip uninstall" in loop
     assert "|| break" in loop
+
+
+def test_native_host_hardware_checks_bracket_the_build():
+    import yaml
+
+    workflow = yaml.safe_load(
+        (_ROOT / ".github/workflows/integration-tests.yml").read_text()
+    )
+    steps = workflow["jobs"]["integration-tests"]["steps"]
+    order = {step.get("id", step.get("name")): i for i, step in enumerate(steps)}
+    assert (
+        order["setup"]
+        < order["Check Hygon runner devices"]
+        < order["build"]
+        < order["validate"]
+        < order["install"]
+        < order["Verify Hygon runtime from the installed wheel"]
+        < order["integration-tests"]
+    )
+    for name in (
+        "Check Hygon runner devices",
+        "Verify Hygon runtime from the installed wheel",
+    ):
+        gate = steps[order[name]]["if"]
+        assert "inputs.platform == 'hygon'" in gate
+        assert "env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'" in gate
+
+
+def test_runtime_rejects_bundled_torch_without_loading_it(tmp_path):
+    root = tmp_path / "torch-fl-native-host-install/torch_fl"
+    (root / "lib_hygon").mkdir(parents=True)
+    (root / "_build_config.py").write_text("KERNELS = ('flaggems',)\n")
+    (root / "__init__.py").write_text("raise RuntimeError('must reject before import')")
+    (root / "lib_hygon/libtorch_hip.so").touch()
+    result = subprocess.run(
+        ["bash", str(_ROOT / ".github/scripts/check_hygon_runtime.sh"), "--installed"],
+        env={**os.environ, "PYTHON": sys.executable, "RUNNER_TEMP": str(tmp_path)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "libtorch_hip.so" in result.stderr

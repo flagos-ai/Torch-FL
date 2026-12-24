@@ -19,6 +19,16 @@
 
 namespace at::native::flagos::mps {
 
+struct EnqueueCounts {
+  uint64_t metal;
+  uint64_t graph;
+  uint64_t python;
+};
+
+FLAGOS_EXPORT EnqueueCounts GetEnqueueCounts();
+FLAGOS_EXPORT void RequireNativeEnqueues();
+void RecordGraphEnqueue(uint64_t stream);
+
 // Inline metadata is copied by the encoder before run returns.
 using MetalArg = std::variant<at::Tensor, int64_t, c10::IntArrayRef>;
 using MetalGrid = std::array<uint64_t, 3>;

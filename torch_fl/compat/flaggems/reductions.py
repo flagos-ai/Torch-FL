@@ -14,6 +14,9 @@ from flag_gems import runtime
 from torch_fl import flagos
 
 
+__all__ = ("argmin", "max_dim", "min_dim")
+
+
 @triton.jit
 def _offsets(positions, shape: tl.constexpr, strides: tl.constexpr):
     offsets = tl.full(positions.shape, 0, positions.dtype)
@@ -305,6 +308,10 @@ def _reduce(inp, dim, keepdim, *, minimum, return_values, op):
         if narrow_indices:
             indices = indices.to(torch.int64)
     return (values, indices) if return_values else indices
+
+
+def argmax(inp, dim, keepdim=False):
+    return _reduce(inp, dim, keepdim, minimum=False, return_values=False, op="argmax")
 
 
 def argmin(inp, dim=None, keepdim=False):

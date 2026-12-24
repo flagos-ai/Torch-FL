@@ -40,7 +40,13 @@ def _is_musa() -> bool:
 
 def _supports_flagos_generator() -> bool:
     """Backends whose native RNG kernels consume the flagos generator."""
-    return torch_fl._build_accelerator() in ("ascend", "gcu", "musa", "kunlunxin")
+    return torch_fl._build_accelerator() in (
+        "ascend",
+        "gcu",
+        "mthreads",
+        "musa",
+        "kunlunxin",
+    )
 
 
 #: The conf backends whose route ends in a FlagGems kernel.
@@ -354,6 +360,33 @@ class TestRngSeedSource:
 
     @pytest.mark.anyplatform
     @pytest.mark.main_ops
+    def test_flagos_manual_seed_reproducible_across_reseeds(self):
+        torch.flagos.manual_seed(SEED)
+        first = torch.randn(64, device=DEVICE).cpu()
+        torch.flagos.manual_seed(OTHER_SEED)
+        other = torch.randn(64, device=DEVICE).cpu()
+        torch.flagos.manual_seed(SEED)
+        second = torch.randn(64, device=DEVICE).cpu()
+        assert torch.equal(first, second)
+        assert not torch.equal(first, other)
+
+    @pytest.mark.anyplatform
+    @pytest.mark.main_ops
+    def test_default_generator_bounds_raise_clean_error(self):
+        count = torch.flagos.device_count()
+        for bad_idx in (count, count + 3, -2):
+            with pytest.raises(RuntimeError):
+                torch_fl._C._get_default_generator(bad_idx)
+        with pytest.raises((RuntimeError, IndexError)):
+            torch.flagos.get_rng_state(count)
+        with pytest.raises((RuntimeError, IndexError)):
+            torch.flagos.get_rng_state(-1)
+        state0 = torch.flagos.get_rng_state(0)
+        with pytest.raises((RuntimeError, IndexError)):
+            torch.flagos.set_rng_state(state0, count)
+
+    @pytest.mark.anyplatform
+    @pytest.mark.main_ops
     def test_manual_seed_emits_no_ineffective_warning(self):
         import warnings
 
@@ -366,7 +399,11 @@ class TestRngSeedSource:
     @pytest.mark.main_ops
     def test_flagos_generator_device_contract(self):
         gen = torch.Generator(device="flagos").manual_seed(99)
-        if _supports_flagos_generator():
+        build = torch_fl._platform.build_info()
+        hygon_native_rng = (
+            build.vendor == "hygon" and build.native_hosts and "vendor" in build.kernels
+        )
+        if _supports_flagos_generator() or hygon_native_rng:
             first = _empty().normal_(generator=gen).cpu()
             gen.manual_seed(99)
             second = _empty().normal_(generator=gen).cpu()
@@ -450,6 +487,15 @@ class TestRngSeedSource:
         gen = torch.Generator(device="flagos")
         with pytest.raises(RuntimeError, match="device type for generator"):
             torch.empty(8).normal_(generator=gen)
+
+    @pytest.mark.musa
+    @pytest.mark.main_ops
+    def test_musa_empty_cpu_normal_rejects_flagos_generator(self):
+        gen = torch.Generator(device=DEVICE).manual_seed(SEED)
+        state = gen.get_state()
+        with pytest.raises(RuntimeError, match="device type for generator"):
+            torch.empty(0, device="cpu").normal_(generator=gen)
+        assert torch.equal(gen.get_state(), state)
 
     @pytest.mark.anyplatform
     @pytest.mark.main_ops
@@ -585,6 +631,82 @@ class TestRngSeedSource:
         reservation_state = torch.flagos.get_rng_state()
         assert bridge_seed == first_seed
         assert torch.equal(mixed_state, reservation_state)
+
+
+@pytest.mark.dcu
+@pytest.mark.main_ops
+class TestFlagGemsUniformGenerator:
+    # Only the DTK PyTorch build provides ATen CUDA generators.
+    generator_devices = (
+        ("flagos:0", "cuda:0") if torch.backends.cuda.is_built() else ("flagos:0",)
+    )
+
+    @pytest.mark.parametrize("device", generator_devices)
+    def test_explicit_generator(self, device):
+        gen = torch.Generator(device=device)
+
+        def draw(local_seed, global_seed):
+            torch.manual_seed(global_seed)
+            gen.manual_seed(local_seed)
+            initial = gen.get_state()
+            default = torch.cuda.default_generators[0]
+            default_state = default.get_state()
+
+            first = _empty(1027).uniform_(-0.75, 0.75, generator=gen).cpu()
+            resume_state = gen.get_state()
+            second = _empty(1027).uniform_(-0.75, 0.75, generator=gen).cpu()
+
+            assert not torch.equal(initial, resume_state)
+            assert not torch.equal(resume_state, gen.get_state())
+            assert not torch.equal(first, second)
+            assert torch.equal(default_state, default.get_state())
+            assert ((first >= -0.75) & (first < 0.75)).all()
+            if device == "cuda:0":
+                # 1027 values consume 257 Philox counters, aligned to 260.
+                assert gen.get_offset() == 520
+            gen.set_state(resume_state)
+            assert torch.equal(
+                second, _empty(1027).uniform_(-0.75, 0.75, generator=gen).cpu()
+            )
+            return first
+
+        expected = draw(SEED, SEED)
+        assert torch.equal(expected, draw(SEED, OTHER_SEED))
+        assert not torch.equal(expected, draw(OTHER_SEED, SEED))
+
+    @pytest.mark.parametrize("device", generator_devices)
+    def test_empty_tensor_does_not_consume_generator(self, device):
+        gen = torch.Generator(device=device).manual_seed(SEED)
+        before = gen.get_state()
+        tensor = _empty(0)
+        assert tensor.uniform_(generator=gen) is tensor
+        assert torch.equal(before, gen.get_state())
+
+    def test_noncontiguous_view_preserves_other_elements(self):
+        gen = torch.Generator(device=DEVICE).manual_seed(SEED)
+        base = torch.zeros(66).to(DEVICE)
+        view = base[::2]
+        assert view.uniform_(generator=gen) is view
+        actual = base.cpu()
+        assert torch.count_nonzero(actual[1::2]) == 0
+        gen.manual_seed(SEED)
+        expected = _empty(33).uniform_(generator=gen).cpu()
+        torch.testing.assert_close(actual[::2], expected, rtol=0, atol=0)
+
+    @pytest.mark.min_devices(2)
+    def test_wrong_device_does_not_consume_generator(self):
+        gen = torch.Generator(device="flagos:1").manual_seed(SEED)
+        before = gen.get_state()
+        with pytest.raises(RuntimeError, match="Expected a generator for flagos:0"):
+            _empty().uniform_(generator=gen)
+        assert torch.equal(before, gen.get_state())
+
+    def test_cpu_generator_is_rejected(self):
+        gen = torch.Generator(device="cpu").manual_seed(SEED)
+        before = gen.get_state()
+        with pytest.raises(RuntimeError, match="Expected a CUDA or flagos generator"):
+            _empty().uniform_(generator=gen)
+        assert torch.equal(before, gen.get_state())
 
 
 class TestRngMultiDevice:
