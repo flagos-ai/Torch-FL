@@ -17,6 +17,7 @@
 
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "xpu_stream.h"
@@ -25,6 +26,7 @@ namespace {
 
 std::mutex stream_mutex;
 std::unordered_map<int, XPUStream> default_streams;
+std::unordered_map<XPUStream, int> explicit_streams;
 thread_local std::unordered_map<int, XPUStream> current_streams;
 
 XPUStream get_default_stream(int device) {
@@ -93,21 +95,22 @@ Error_t StreamCreateWithPriority(
   // priority nor a flags argument, so there is nothing to honour here. The
   // priority is dropped and an ordinary stream is returned; the caller pairs
   // this with DeviceGetStreamPriorityRange, which reports a single level.
-  if (!stream) {
-    return ErrorUnknown;
-  }
-  return (xpu_stream_create(reinterpret_cast<XPUStream*>(stream)) == 0)
-      ? Success
-      : ErrorUnknown;
+  return StreamCreate(stream);
 }
 
 Error_t StreamCreate(Stream_t* stream) {
-  if (!stream) {
+  int device = 0;
+  if (!stream || xpu_current_device(&device) != XPU_SUCCESS) {
     return ErrorUnknown;
   }
-  return (xpu_stream_create(reinterpret_cast<XPUStream*>(stream)) == 0)
-      ? Success
-      : ErrorUnknown;
+  std::lock_guard<std::mutex> lock(stream_mutex);
+  XPUStream created = nullptr;
+  if (xpu_stream_create(&created) != XPU_SUCCESS) {
+    return ErrorUnknown;
+  }
+  explicit_streams.emplace(created, device);
+  *stream = reinterpret_cast<Stream_t>(created);
+  return Success;
 }
 
 Error_t StreamGetPriority(Stream_t /*stream*/, int* priority) {
@@ -117,9 +120,13 @@ Error_t StreamGetPriority(Stream_t /*stream*/, int* priority) {
 }
 
 Error_t StreamDestroy(Stream_t stream) {
-  return (xpu_stream_destroy(reinterpret_cast<XPUStream>(stream)) == 0)
-      ? Success
-      : ErrorUnknown;
+  std::lock_guard<std::mutex> lock(stream_mutex);
+  auto handle = reinterpret_cast<XPUStream>(stream);
+  if (xpu_stream_destroy(handle) != XPU_SUCCESS) {
+    return ErrorUnknown;
+  }
+  explicit_streams.erase(handle);
+  return Success;
 }
 
 Error_t StreamQuery(Stream_t /*stream*/) {
@@ -221,20 +228,69 @@ Error_t EventElapsedTime(float* ms, Event_t start, Event_t end) {
 
 namespace at::native::flagos::kunlunxin {
 
-FLAGOS_EXPORT void DrainDefaultXpuStreams() {
-  std::vector<XPUStream> streams;
+Error_t SynchronizeXpuDevice(int device) {
+  // The SDK waits on one queue. The runtime null queue, FlagOS default queue,
+  // and every live FlagOS user queue on this device can all hold work.
+  std::lock_guard<std::mutex> lock(stream_mutex);
+  if (xpu_wait(nullptr) != XPU_SUCCESS) {
+    return ErrorUnknown;
+  }
+  const auto default_stream = default_streams.find(device);
+  if (default_stream != default_streams.end() &&
+      xpu_wait(default_stream->second) != XPU_SUCCESS) {
+    return ErrorUnknown;
+  }
+  for (const auto& [stream, owner] : explicit_streams) {
+    if (owner == device && xpu_wait(stream) != XPU_SUCCESS) {
+      return ErrorUnknown;
+    }
+  }
+  return Success;
+}
+
+FLAGOS_EXPORT Error_t DrainDefaultXpuStreams() {
+  // Snapshot every default stream together with its owner device. An XPUStream
+  // is bound to the device that was current when it was created, and xpu_wait
+  // rejects a stream belonging to a non-current device as an invalid stream,
+  // so each wait must run with its owner device current.
+  std::vector<std::pair<int, XPUStream>> streams;
   {
     std::lock_guard<std::mutex> lock(stream_mutex);
     streams.reserve(default_streams.size());
     for (const auto& entry : default_streams) {
-      streams.push_back(entry.second);
+      if (entry.second) {
+        streams.emplace_back(entry.first, entry.second);
+      }
     }
   }
-  for (XPUStream stream : streams) {
-    if (stream) {
-      xpu_wait(stream);
+  if (streams.empty()) {
+    return Success;
+  }
+
+  int previous_device = 0;
+  if (xpu_current_device(&previous_device) != 0) {
+    return ErrorUnknown;
+  }
+
+  Error_t result = Success;
+  int current_device = previous_device;
+  for (const auto& [device, stream] : streams) {
+    if (device != current_device) {
+      if (xpu_set_device(device) != 0) {
+        result = ErrorUnknown;
+        continue;
+      }
+      current_device = device;
+    }
+
+    if (xpu_wait(stream) != 0) {
+      result = ErrorUnknown;
     }
   }
+  if (current_device != previous_device && xpu_set_device(previous_device) != 0) {
+    return ErrorUnknown;
+  }
+  return result;
 }
 
 } // namespace at::native::flagos::kunlunxin

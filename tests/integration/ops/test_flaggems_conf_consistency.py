@@ -17,11 +17,9 @@ FlagGems routing consistency (full coverage)
 
 Every op in ``FLAGGEMS_PYTHON_OPS`` -- the FlagGems Python coverage ceiling the
 generator intersects each platform conf with -- must have a real
-``Backend::kFlagGems`` kernel generated in the C++ layer. Generated kernels
-intentionally retained for explicit per-op overrides are also allowed when the
-code generator lists them in ``flaggems_recursive_fallback``. This guards the
-whole FlagGems Python surface against drift between the coverage data and the
-codegen output.
+``Backend::kFlagGems`` kernel generated in the C++ layer. The generator also
+declares platform-specific adapters and kernels retained for explicit per-op
+overrides. The consistency checks account for all of these registrations.
 
 The coverage set lives in ``scripts/codegen/backend_coverage.py`` rather than in a
 ``backends_flaggems.conf``: the confs were unified on one full-coverage table
@@ -121,8 +119,12 @@ def _module_op_set(module_path: Path, name: str) -> set[str]:
 
 
 def _conf_flagos_python_ops() -> set[str]:
-    """Op names the generator treats as FlagGems-Python coverage."""
-    return _module_op_set(_COVERAGE, "FLAGGEMS_PYTHON_OPS")
+    """Provider coverage plus the explicit out and factory adapters."""
+    return (
+        _module_op_set(_COVERAGE, "FLAGGEMS_PYTHON_OPS")
+        | _codegen_op_set("FLAGGEMS_OUT_ADAPTERS")
+        | _codegen_op_set("FLAGGEMS_FACTORY_ADAPTERS")
+    )
 
 
 def _codegen_op_set(name: str) -> set[str]:
@@ -152,9 +154,9 @@ def _override_only_ops() -> set[str]:
     )
 
 
-def _op_to_wrapper() -> dict[str, str]:
-    """``m.impl("op", WrapperFoo);`` -> {op: WrapperFoo} from register.inc."""
-    return dict(re.findall(r'm\.impl\("([^"]+)",\s*(\w+)\);', _read(_REGISTER_INC)))
+def _op_to_wrapper(path: Path = _REGISTER_INC) -> dict[str, str]:
+    """Read ``m.impl("op", WrapperFoo);`` claims from a registration file."""
+    return dict(re.findall(r'm\.impl\("([^"]+)",\s*(\w+)\);', _read(path)))
 
 
 def _wrapper_to_dispatcher() -> dict[str, str]:
@@ -213,8 +215,22 @@ def _ops_to_dispatchers(ops: set[str]) -> tuple[set[str], list[str]]:
 
 
 def _conf_dispatchers() -> tuple[set[str], list[str]]:
-    """Map configured flagos_python ops to dispatcher names."""
-    return _ops_to_dispatchers(_conf_flagos_python_ops())
+    """Map shared and build-specific FlagGems routes to dispatchers."""
+    nvidia_sdk_ops = _module_op_set(
+        _CODEGEN.with_name("gen_vendor_confs.py"), "NVIDIA_NATIVE_HOST_SDK_OPS"
+    )
+    native_host_ops = set()
+    for path in _REGISTER_INC.parent.glob("register_flaggems_*_native_host.inc"):
+        ops = set(_op_to_wrapper(path))
+        if path.name == "register_flaggems_nvidia_native_host.inc":
+            ops.difference_update(nvidia_sdk_ops)
+        native_host_ops.update(ops)
+    return _ops_to_dispatchers(
+        _conf_flagos_python_ops()
+        | native_host_ops
+        | _codegen_op_set("NVIDIA_NATIVE_TRAINING_ADAPTERS")
+        | _codegen_op_set("NVIDIA_NATIVE_OUT_ADAPTERS")
+    )
 
 
 def _override_only_dispatchers() -> tuple[set[str], list[str]]:
@@ -223,7 +239,7 @@ def _override_only_dispatchers() -> tuple[set[str], list[str]]:
 
 
 class TestFlagGemsConfConsistency:
-    """backends_flaggems.conf <-> generated kFlagGems kernels must agree."""
+    """Configured FlagGems routes and generated kernels must agree."""
 
     @pytest.mark.anyplatform
     def test_conf_has_flagos_python_ops(self):
@@ -256,15 +272,15 @@ class TestFlagGemsConfConsistency:
 
     @pytest.mark.anyplatform
     def test_override_only_ops_are_not_default_routes(self):
-        """Recursive fallbacks keep kernels but must not use them by default."""
+        """The shared provider registry excludes kernels held for overrides."""
         overlap = sorted(_override_only_ops() & _conf_flagos_python_ops())
         assert not overlap, (
-            f"override-only ops are still routed to flagos_python by default: {overlap}"
+            f"override-only ops are in the shared FlagGems registry: {overlap}"
         )
 
     @pytest.mark.anyplatform
     def test_no_orphan_flagos_python_kernels(self):
-        """Every kernel is configured by default or retained for an override."""
+        """Every kernel has a configured route or an explicit override."""
         conf_disp, _ = _conf_dispatchers()
         override_disp, unmapped = _override_only_dispatchers()
         assert not unmapped, (
@@ -273,8 +289,7 @@ class TestFlagGemsConfConsistency:
         cc_disp = _cc_flagos_python_dispatchers()
         orphans = sorted(cc_disp - conf_disp - override_disp)
         assert not orphans, (
-            f"these kFlagGems kernels in {_KERNELS_CC.name} are not routed "
-            f"by {_COVERAGE.name} and are not listed as override-only kernels: {orphans}"
+            f"kFlagGems kernels without a configured or override route: {orphans}"
         )
 
     @pytest.mark.anyplatform
@@ -297,7 +312,7 @@ class TestFlagGemsConfConsistency:
         )
 
     def test_python_kernels_use_runtime_resolved_names(self):
-        """Generated calls must name the package-level FlagGems entry point.
+        """Resolve published operators through FlagGems and local adapters by path.
 
         ``flag_gems.<fn>`` is the name the active backend has already rebound to
         its vendor-specialized callable (``SpecOpRegistrar`` writes into the
@@ -310,21 +325,30 @@ class TestFlagGemsConfConsistency:
         raised ``TypeError: dynamic_func() missing 1 required positional
         argument: 'BLOCK_N'`` on MetaX hardware).
 
-        So the requirement is one dot: the ``flag_gems`` package, then the
-        operator name. ``PythonOpCache::GetFunc`` resolves that through its
-        dotted branch by importing the prefix and taking the attribute.
+        Torch-FL also supplies indexed reductions, random sampling adapters,
+        long Hygon vector products, and a cuDNN convolution adapter.
         """
         paths = re.findall(
-            r'CallPythonOp_\w+\("([^"]+)"',
+            r'CallPythonOp_\w+\(\s*"([^"]+)"',
             _read(_KERNELS_CC),
         )
         assert paths, f"no Python operation calls found in {_KERNELS_CC.name}"
+        adapters = {
+            f"torch_fl.compat.flaggems.reductions.{name}"
+            for name in ("argmax", "argmin", "max_dim", "min_dim")
+        }
+        adapters.add("torch_fl.compat.flaggems.hygon_addmm.addmm_vector")
+        adapters.add("torch_fl.compat.flaggems.random.fill_low_precision_uniform")
+        adapters.add("torch_fl.compat.flaggems.random.fill_randn")
+        adapters.add("torch_fl.accelerator.nvidia._cudnn.convolution")
+        assert adapters.issubset(paths), sorted(adapters.difference(paths))
         noncanonical = sorted(
             path
             for path in paths
-            if not path.startswith("flag_gems.") or path.count(".") != 1
+            if path not in adapters
+            and (not path.startswith("flag_gems.") or path.count(".") != 1)
         )
         assert not noncanonical, (
-            "generated FlagGems calls must be the two-component package-level "
-            f"name flag_gems.<op>, not a module path or vendor alias: {noncanonical}"
+            "generated Python calls must use flag_gems.<op> or a registered "
+            f"Torch-FL adapter: {noncanonical}"
         )

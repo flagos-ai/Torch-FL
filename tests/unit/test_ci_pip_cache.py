@@ -25,12 +25,12 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_DIR = ROOT / ".github/workflows"
-# The two reusable entrypoints that carry a pip download cache: the shared wheel
-# build, and the single parameterized integration pipeline that replaced the
-# per-platform integration-test-<platform>.yml files.
+# The reusable entrypoint that still uses a managed cache entry. The integration
+# pipeline keeps its downloads on the runner instead: its pods cannot reach
+# GitHub's cache blob storage, so a managed entry bought nothing and cost about
+# 110 s per lane. See tests/unit/test_ci_local_pip_cache.py.
 WORKFLOWS = [
     "build-wheel-common.yml",
-    "integration-tests.yml",
 ]
 
 
@@ -293,9 +293,15 @@ def test_cache_failure_budgets_do_not_gate_installation(workflow):
             assert "pip-cache" not in step.get("if", "")
 
 
-def test_every_routed_integration_workflow_is_covered():
-    # ci.yml dispatches one platform pipeline per discovered platform through the
-    # single integration-tests.yml; that file is what must carry the cache.
+def test_the_routed_integration_workflow_carries_no_managed_cache():
+    """ci.yml dispatches every platform through integration-tests.yml.
+
+    That file used to be the second workflow in WORKFLOWS. It is now excluded on
+    purpose: its pods cannot transfer a managed cache entry, so it keeps its
+    downloads on the runner instead. tests/unit/test_ci_local_pip_cache.py holds
+    that side of the arrangement -- this assertion is here so the workflow cannot
+    drift back into WORKFLOWS without someone noticing why it left.
+    """
     document = yaml.safe_load((WORKFLOW_DIR / "ci.yml").read_text())
     routed = {
         Path(job["uses"]).name
@@ -303,7 +309,9 @@ def test_every_routed_integration_workflow_is_covered():
         if job.get("uses", "").startswith("./.github/workflows/integration-tests")
     }
     assert routed == {"integration-tests.yml"}
-    assert routed <= set(WORKFLOWS)
+    assert routed.isdisjoint(WORKFLOWS)
+    steps = _steps("integration-tests.yml")
+    assert not [s for s in steps if s.get("uses", "").startswith("actions/cache")]
 
 
 @pytest.mark.parametrize("workflow", WORKFLOWS)
@@ -331,30 +339,14 @@ def test_cache_key_tracks_the_effective_dependencies(workflow):
         assert "inputs.setup_platform" in key
         assert "format('.github/configs/{0}.yml', inputs.setup_platform)" in key
     else:
-        assert "inputs.platform" in key
-        assert "format('.github/configs/{0}.yml', inputs.platform)" in key
-
-
-def test_gcu_can_reuse_caches_from_the_retired_split_jobs():
-    # GCU was the last platform on the shared common workflow, whose cache keys
-    # were built from the display name. The unified pipeline keeps those prefixes
-    # as restore-keys so the first run after the collapse still finds them.
-    lookup = next(
-        step
-        for step in _steps("integration-tests.yml")
-        if step.get("id") == "pip-cache-lookup"
-    )
-    assert lookup["with"]["key"].startswith("${{ inputs.platform }}-pip-")
-    for prefix in (
-        "${{ inputs.platform }}-pip-${{ runner.os }}-",
-        "${{ needs.configuration.outputs.display_name }}-pip-${{ runner.os }}-",
-        "${{ needs.configuration.outputs.display_name }}-build-pip-${{ runner.os }}-",
-        (
-            "${{ needs.configuration.outputs.display_name }}"
-            "-integration-pip-${{ runner.os }}-"
-        ),
-    ):
-        assert prefix in lookup["with"]["restore-keys"]
+        # The base platform, not the lane: a platform's two lanes install the
+        # same package set, so keying on the lane stored a duplicate entry.
+        assert "needs.configuration.outputs.platform" in key
+        assert (
+            "format('.github/configs/{0}.yml', needs.configuration.outputs.platform)"
+            in key
+        )
+        assert "${{ inputs.platform }}-pip-" not in key
 
 
 @pytest.mark.parametrize("workflow", WORKFLOWS)
@@ -404,50 +396,11 @@ def test_cache_cleanup_actions_and_setup_share_one_directory(
             assert step["with"]["path"] == "${{ env.PIP_CACHE_DIR }}"
 
 
-def test_cuda_caches_cpu_torch_without_the_vendor_wheel_set():
+def test_cuda_installs_cpu_torch_without_bootstrapping_vendor_torch():
     hook = (ROOT / ".github/scripts/hooks/set_env_nvidia.sh").read_text()
     assert re.search(r"^install_cpu_torch\s*$", hook, re.M)
-    assert re.search(
-        r"pip_retry --no-cache-dir --index-url \"\$VENDOR_TORCH_INDEX_URL\"", hook
-    )
-
-
-def test_cuda_bootstraps_the_vendor_torch_only_on_the_boxing_lane():
-    """The vendor lane runs on the +cpu torch; only boxing stages a libtorch_cuda.
-
-    The vendor lane builds the wheel whose premise is that it carries no
-    libtorch_cuda.so, and nothing downstream of the bootstrap reads
-    VENDOR_PYTHON there. Bootstrapping it anyway downloaded the multi-GB
-    torch+cu130 wheel for an unread path, and that download is what failed the
-    lane while the PyTorch index answered 503 through the runner proxy.
-    """
-    hook = (ROOT / ".github/scripts/hooks/set_env_nvidia.sh").read_text()
-
-    # The bootstrap is guarded by BOXING_LANE: the vendor lane resolves the
-    # source as "none" instead of installing one.
-    assert (
-        'elif [[ "${BOXING_LANE:-}" == "1" ]]; then\n'
-        '  VENDOR_SOURCE="bootstrap"\n'
-        "  ensure_system_prerequisites\n"
-        "  bootstrap_vendor_python\n"
-        "else\n"
-        "  # The vendor lane: no accelerator torch is installed, and none is read below.\n"
-        '  VENDOR_SOURCE="none"\n'
-        "fi" in hook
-    )
-
-    # The explicit mode override cannot smuggle a bootstrap onto the vendor lane.
-    assert "TORCH_FL_CUDA_VENDOR_MODE=bootstrap asks for an accelerator PyTorch" in hook
-
-    # The probe reads the accelerator torch, so it must not run without one.
-    assert (
-        'if [[ "$VENDOR_SOURCE" != "none" ]]; then\n'
-        "  resolve_vendor_torch\n"
-        "else\n"
-        '  echo "Vendor lane: no accelerator PyTorch is resolved or installed; '
-        'tests run on the +cpu torch"\n'
-        "fi" in hook
-    )
+    assert "bootstrap_vendor_python" not in hook
+    assert "TORCH_FL_VENDOR_TORCH_LIB" in hook or "FLAGOS_VENDOR_TORCH_LIB" in hook
 
 
 def test_reporting_tools_install_through_the_pypi_fallback():
@@ -478,25 +431,60 @@ def test_reporting_tools_install_through_the_pypi_fallback():
     assert '--index-url "$pinned"' in helper.group(1)
 
 
-def test_kunlunxin_keeps_its_oversized_flagtree_wheel_out_of_the_cache():
-    """The 3.2 GB XPU wheel is bigger than the cache can hold and slower from it.
+def test_every_platform_takes_flagtree_out_of_the_cache():
+    """FlagTree wheels are 190-3283 MB and restore slower than they download.
 
-    Restoring that wheel took 418 s to transfer at 8 MB/s (run 41972928483); the
-    same kind of wheel downloads from resource.flagos.net at 86 MB/s, so about
-    39 s. Holding it in the cache also evicted the other platforms' caches, so
-    the CUDA lane's restore fell through every restore-key and re-downloaded its
-    own wheels. Only this one install opts out; the hook's others still cache.
+    Measured across the platforms that install one: the cache restored at
+    5.8-7.7 MB/s (341 MB in 55 s up to 3348 MB in 435 s, run 41976848532),
+    while resource.flagos.net served at 54.7 MB/s (run 42084793856). Every
+    wheel is faster uncached -- 48-375 s per platform -- and together they were
+    holding ~2.4 GB of the 10 GB budget.
+
+    The opt-out lives in the shared install_flagtree rather than in each hook,
+    because there is no platform whose wheel is small enough for the cache to
+    win. Raising PIP_RETRY_NO_CACHE for that one call is what keeps every other
+    install in a hook cached.
     """
-    hook = (ROOT / ".github/scripts/hooks/set_env_kunlunxin.sh").read_text()
-    assert re.search(
-        r"^PIP_RETRY_NO_CACHE=1\ninstall_flagtree\nPIP_RETRY_NO_CACHE=0$", hook, re.M
+    common = (ROOT / ".github/scripts/lib/set_env_common.sh").read_text()
+    tree = re.search(r"^install_flagtree\(\) \{\n(.*?)^\}", common, re.M | re.S)
+    assert tree
+    assert "PIP_RETRY_NO_CACHE=1 pip_retry" in tree.group(1)
+    # The override is per-call, so the rest of the library still caches.
+    assert not re.search(r"^export PIP_RETRY_NO_CACHE=1", common, re.M)
+
+    # No hook re-implements it; the shared phase is the one place it is decided.
+    for name in (
+        "nvidia",
+        "ascend",
+        "mthreads",
+        "hygon",
+        "metax",
+        "enflame",
+        "kunlunxin",
+        "iluvatar",
+        "thead",
+    ):
+        hook = (ROOT / f".github/scripts/hooks/set_env_{name}.sh").read_text()
+        assert not re.search(r"PIP_RETRY_NO_CACHE=1", hook), name
+
+
+def test_a_platforms_two_lanes_share_one_cache_entry():
+    """Boxing changes the kernels compiled, not the packages downloaded.
+
+    Measured on run 41976848532: thead and thead-boxing install a byte-identical
+    package set, and their cache entries were both 619 MB -- duplicates of each
+    other. Keying on the lane cost about 2 GB of the 4.3 GB main held across
+    nvidia, metax, hygon and thead, which is what kept the 10 GB budget full.
+    """
+    step = next(
+        step
+        for step in _steps("integration-tests.yml")
+        if step.get("id") == "pip-cache"
     )
-
-    # The override is scoped to that one install, so the rest of the hook caches.
-    assert re.search(r"^install_flag_gems$", hook, re.M)
-    assert not re.search(r"^export PIP_RETRY_NO_CACHE=1", hook, re.M)
-
-    # Every other platform still installs FlagTree through the cached path.
-    for name in ("nvidia", "ascend", "mthreads", "hygon", "metax", "enflame"):
-        other = (ROOT / f".github/scripts/hooks/set_env_{name}.sh").read_text()
-        assert not re.search(r"PIP_RETRY_NO_CACHE=1", other), name
+    key = step["env"]["PIP_CACHE_KEY"]
+    # `needs.configuration.outputs.platform` is the config basename with the
+    # -boxing suffix already stripped (load-platform-config.yml documents it), so
+    # both lanes of a platform derive the same directory and the same key.
+    assert "needs.configuration.outputs.platform" in key
+    assert "inputs.platform" not in key
+    assert step["env"]["PLATFORM"] == "${{ needs.configuration.outputs.platform }}"

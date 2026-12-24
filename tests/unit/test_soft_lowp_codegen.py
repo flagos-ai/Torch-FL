@@ -377,10 +377,8 @@ def test_a_decoded_pair_is_not_routed_by_a_key_the_conf_has_no_route_for():
         "before asking the family's dispatcher"
     )
     factory = _function_body(source, "at::Tensor RunMatrix(")
-    start = factory.find("case OrdinaryRoute::kFactory:")
-    assert start != -1, factory
-    arm = factory[start:]
-    arm = arm[: arm.find("case OrdinaryRoute::kDtype:")]
+    start = factory.index("if (IsOrdinaryMatrixPair")
+    arm = factory[start : factory.index("  CheckMatrixInputs(", start)]
     assert "AnswerKeyHasRoute(" in arm, (
         "the factory arm must not take the plain key's kernel for a pair that "
         "was refused its own key:\n" + arm
@@ -606,6 +604,22 @@ def test_the_floor_reaches_the_ordinary_flaggems_matmul_too():
     assert "{self_dotpad, mat2_dotpad}" in body, (
         "the padded operands must be the ones passed to gems:\n" + body
     )
+
+
+def test_metax_double_bmm_uses_device_blas_before_dot_padding():
+    kernels = (REPO_ROOT / "csrc/aten/generated/flaggems_python_kernels.cc").read_text(
+        encoding="utf-8"
+    )
+    for signature, target in (
+        ("at::Tensor BmmKernelPython(", "nullptr"),
+        ("at::Tensor & BmmOutKernelPython(", "&out"),
+    ):
+        body = _function_body(kernels, signature)
+        assert "#if defined(FLAGOS_HAS_MCBLAS)" in body
+        assert "self.scalar_type() == at::kDouble" in body
+        call = f"MetaXDoubleBmm(self, mat2, {target})"
+        assert body.index(call) < body.index("PadMatmulPairForDot(")
+        assert "cpu_fallback" not in body
 
 
 def test_a_dtype_this_route_cannot_serve_leaves_the_device():

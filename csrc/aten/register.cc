@@ -15,11 +15,23 @@
 // Generated dispatcher headers
 #include "generated/ops.h"
 
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+#include "generated/register_native_vendor_nvidia.inc"
+#include "native_host/backends/nvidia/indexing.h"
+#include "native_host/backends/nvidia/reduction.h"
+#endif
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(USE_DCU)
+#include "generated/register_native_vendor_hygon.inc"
+#endif
+#if defined(FLAGOS_NATIVE_THEAD_VENDOR)
+#include "generated/register_native_vendor_thead.inc"
+#endif
+
 #include <ATen/core/LegacyTypeDispatch.h>
 #include <ATen/core/grad_mode.h>
+#include <ATen/core/op_registration/adaption.h>
 #include <ATen/ops/matmul_native.h>
 #include <ATen/ops/_conj_native.h>
-#include <ATen/ops/view_as_real_native.h>
 #include <ATen/Functions.h>
 #include <ATen/ops/add_native.h>
 #include <ATen/ops/div_native.h>
@@ -28,9 +40,41 @@
 #include <c10/core/ScalarType.h>
 #include <c10/util/Optional.h>
 #include "common.h"
+#if defined(USE_MACA) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#include "backends/flagos/python_op_caller.h"
+#endif
 #include "index_bounds.h"
 #include "backends/soft_lowp/format.h"
 #include "backends/soft_lowp/ops.h"
+#if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)
+#include <ATen/ExpandUtils.h>
+#include <ATen/MemoryOverlap.h>
+#include <ATen/native/Resize.h>
+#include <ATen/ops/view_as_real_native.h>
+#endif
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(FLAGOS_ACCEL_CUDA) || \
+    ((defined(FLAGOS_ACCEL_DCU) || defined(FLAGOS_ACCEL_PPU)) && defined(FLAGOS_NATIVE_HOSTS)))
+#include <ATen/Context.h>
+#include <ATen/MemoryOverlap.h>
+#include <ATen/native/IndexingUtils.h>
+#include <ATen/native/Resize.h>
+#include "backends/flagos/python_op_caller.h"
+#include "device_equal.h"
+#if defined(FLAGOS_ACCEL_CUDA)
+#include <ATen/native/UpSample.h>
+#if defined(FLAGOS_NATIVE_HOSTS)
+#include <ATen/TensorIterator.h>
+#include <ATen/ops/view_as_real_native.h>
+#endif
+#else
+#include <ATen/Dispatch.h>
+#include <ATen/TensorIterator.h>
+#include <ATen/native/DistributionTemplates.h>
+#include <ATen/native/ScatterGatherChecks.h>
+#include <ATen/ops/view_as_complex_native.h>
+#include <ATen/ops/view_as_real_native.h>
+#endif
+#endif
 // TsingMicro's RNG kernels are claimed directly below rather than through a
 // generated list, so their declarations have to be visible here.
 #if defined(USE_TSINGMICRO)
@@ -39,19 +83,32 @@
 #include "runtime/allocator/caching_device_allocator.h"
 #include "dispatcher.h"
 
-#if defined(USE_ILUVATAR)
-// For the in-place add kernels the arm below registers by name. Included here,
-// at file scope, and not inside the TORCH_LIBRARY_IMPL body: the header pulls
-// in torch and corex headers, which cannot be included from inside a function.
-#include "backends/iluvatar/iluvatar_common.h"
-#endif
-
 #include <c10/core/impl/LocalDispatchKeySet.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <string>
+
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
+namespace at::native::flagos {
+REGISTER_IMPL_TO_DISPATCHER(GatherFn, gather_dispatcher, Backend::kNvidia,
+                            ::flagos::nvidia::Gather)
+REGISTER_IMPL_TO_DISPATCHER(MaxDimFn, max_dim_dispatcher, Backend::kNvidia,
+                            ::flagos::nvidia::MaxDim)
+REGISTER_IMPL_TO_DISPATCHER(MinDimFn, min_dim_dispatcher, Backend::kNvidia,
+                            ::flagos::nvidia::MinDim)
+REGISTER_IMPL_TO_DISPATCHER(ArgminFn, argmin_dispatcher, Backend::kNvidia,
+                            ::flagos::nvidia::ArgMin)
+REGISTER_IMPL_TO_DISPATCHER(ViewAsComplexFn, view_as_complex_dispatcher,
+                            Backend::kNvidia, view_as_complex)
+REGISTER_IMPL_TO_DISPATCHER(ScatterSrcFn, scatter_src_dispatcher, Backend::kNvidia,
+                            ::flagos::nvidia::Scatter)
+REGISTER_IMPL_TO_DISPATCHER(ScatterInplaceSrcFn, scatter_inplace_src_dispatcher,
+                            Backend::kNvidia, ::flagos::nvidia::ScatterInplace)
+}  // namespace at::native::flagos
+#endif
 
 // True when a convolution cannot be served by either a native kernel or a
 // FlagGems route, so it has to take the CPU crossing from
@@ -63,13 +120,9 @@
 // for every platform (csrc/CMakeLists.txt), so it needs no other build state.
 //
 // The per-platform reasoning, all measured on the CUDA-ABI lanes:
-//   * cuda, dcu  -- their backends_<platform>.conf routes conv to `cuda`, and a
-//     FlagGems-primary build compiles no boxed kernels, so the route resolves
-//     to nothing and `convolution_overrideable` falls to ATen's raising
-//     CompositeExplicitAutograd stub. FlagGems has no conv kernel to route to on
-//     either platform (register_flaggems_nvidia.inc / _dcu.inc name none).
-//   * metax, ppu -- the conf routes conv to FlagGems, so the conf-derived list
-//     does claim `convolution_overrideable` and only the forward is served.
+//   * dcu -- the generated FlagGems list claims neither convolution direction.
+//   * cuda -- the conf-derived list claims a guarded FlagGems forward.
+//   * metax, ppu -- the conf-derived list claims the FlagGems forward.
 //     Nothing claims `convolution_backward_overrideable` that way, so the
 //     backward still needs the crossing (the same shape as the Iluvatar
 //     exception).
@@ -87,6 +140,7 @@
 // at dlopen, so an unguarded reference here builds a CUDA wheel that dies on
 // `import torch_fl` with "undefined symbol: ...MatmulKernelAscend...".
 #if defined(USE_ASCEND)
+#include "backends/ascend/generated/ascend_register.inc"
 namespace at::native::flagos {
   at::Tensor MatmulKernelAscend(const at::Tensor& self, const at::Tensor& other);
   std::tuple<at::Tensor, at::Tensor> MatmulBackwardKernelAscend(
@@ -101,6 +155,29 @@ namespace at::native::flagos {
 
 #if defined(USE_CAMBRICON) && defined(FLAGOS_CAMBRICON_KERNEL)
 #include "aten/backends/cambricon/attention.h"
+#endif
+
+// `clone` is served through this table by a vendor backend, and by ATen
+// everywhere else. It has no dispatcher slot of its own -- register.cc installs
+// WrapperClone unconditionally -- so a backend that can gather a view faster
+// installs its kernel here, from a static initialiser in its own object file.
+//
+// Global scope on purpose: inside at::flagos below, both names would get
+// internal linkage and no other object could set them.
+using CloneVendorFn = ::std::optional<at::Tensor> (*)(
+    const at::Tensor&, ::std::optional<at::MemoryFormat>);
+
+// A weak *definition*, not a weak declaration. On ELF `extern` plus `weak`
+// leaves an undefined-but-null symbol, which is what a backend overrides; on
+// Darwin (the MPS lane, clang) the same declaration is an ordinary undefined
+// symbol and the link fails outright when no backend defines it -- which is
+// exactly the MPS build, since Cambricon is the only platform that fills it in.
+// Defining it weak here costs one pointer-sized null and works on both.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak, visibility("default"))) CloneVendorFn g_clone_vendor =
+    nullptr;
+#else
+CloneVendorFn g_clone_vendor = nullptr;
 #endif
 
 namespace at::flagos {
@@ -214,6 +291,19 @@ at::Tensor WrapperContiguous(
 at::Tensor WrapperClone(
     const at::Tensor& self,
     ::std::optional<at::MemoryFormat> memory_format) {
+  // A vendor kernel may serve this for tensors it owns, which is why the hook
+  // exists at all: on Cambricon a clone of a transposed view is the gather
+  // sdpa's attention forward performs around its kernel, and aten's route
+  // through flagos::clone spends 14803 us on it against 1937 us for the same
+  // copy through cnnlCopy_v2. The hook is null everywhere else, so every other
+  // platform keeps the route it had.
+  if (self.is_privateuseone()) {
+    if (auto* vendor_clone = g_clone_vendor) {
+      if (auto vendored = vendor_clone(self, memory_format)) {
+        return *vendored;
+      }
+    }
+  }
   return at::native::flagos::clone(self, memory_format);
 }
 
@@ -229,11 +319,49 @@ at::Tensor WrapperToCopy(
       self, dtype, layout, device, pin_memory, non_blocking, memory_format);
 }
 
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_NATIVE_HOSTS)
+at::Tensor& DeviceConjPhysicalOut(const at::Tensor& self, at::Tensor& out) {
+  at::TensorIterator::unary_op(out, self);
+  if (!self.is_complex()) return out.copy_(self);
+
+  // Read the physical storage through an alias with both math bits cleared.
+  const bool conjugate = !self.is_conj();
+  const bool negative = self.is_neg();
+  auto source = self.is_conj() ? self.conj() : self;
+  if (negative) source = source._neg_view();
+
+  auto result = source.clone();
+  auto components = at::native::view_as_real(result);
+  if (negative) {
+    auto real = components.select(-1, 0);
+    real.copy_(at::neg(real));
+  }
+  if (conjugate != negative) {
+    auto imaginary = components.select(-1, 1);
+    imaginary.copy_(at::neg(imaginary));
+  }
+  return out.copy_(result);
+}
+#endif
+
+at::Tensor& DeviceAdvancedIndexPut(
+    at::Tensor& self, const c10::List<std::optional<at::Tensor>>& indices,
+    const at::Tensor& values, bool accumulate);
+#endif
+
 at::Tensor& WrapperIndexPut_(
     at::Tensor& self,
     const c10::List<::std::optional<at::Tensor>>& indices,
     const at::Tensor& values,
     bool accumulate) {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_FLAGGEMS_PYTHON)
+  if (!at::native::flagos::CpuFallbackAllowed()) {
+    return DeviceAdvancedIndexPut(self, indices, values, accumulate);
+  }
+#endif
+  TORCH_CHECK(at::native::flagos::CpuFallbackAllowed(),
+              "native FlagGems hosts do not permit CPU fallback: aten::index_put_");
   at::Tensor self_cpu = self.cpu();
   at::Tensor values_cpu = values.cpu();
   c10::List<::std::optional<at::Tensor>> indices_cpu;
@@ -255,7 +383,8 @@ at::Tensor& WrapperIndexPutImpl_(
     const c10::List<::std::optional<at::Tensor>>& indices,
     const at::Tensor& values,
     bool accumulate,
-    bool /*unsafe*/) {
+    bool unsafe) {
+  (void)unsafe;
   return WrapperIndexPut_(self, indices, values, accumulate);
 }
 
@@ -272,8 +401,626 @@ void WrapperRecordStream(at::Tensor& self, at::Stream s) {
   // Convert at::Stream to flagos Stream_t.
   // The stream id encodes the underlying device stream pointer.
   Stream_t stream = reinterpret_cast<Stream_t>(s.id());
+#if (defined(FLAGOS_ACCEL_CUDA) || defined(USE_CUDA) || defined(USE_DCU))
+  c10::OptionalDeviceGuard device_guard(s.device());
+#endif
   alloc->record_stream(self.storage().data_ptr(), stream);
 }
+
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(FLAGOS_ACCEL_CUDA) || \
+    ((defined(FLAGOS_ACCEL_DCU) || defined(FLAGOS_ACCEL_PPU)) && defined(FLAGOS_NATIVE_HOSTS)))
+#if defined(FLAGOS_ACCEL_DCU)
+at::Tensor ComplexComponents(const at::Tensor& self) {
+  return at::native::view_as_real(self.resolve_conj().resolve_neg());
+}
+
+at::Tensor& HygonConjPhysicalOut(const at::Tensor& self, at::Tensor& out) {
+  // Apply ATen's unary output checks and resize before writing to out.
+  at::TensorIterator::unary_op(out, self);
+  if (!self.is_complex()) return out.copy_(self);
+
+  const bool negative = self.is_neg();
+  const bool conjugate = !self.is_conj();
+  auto source = self.is_conj() ? self.conj() : self;
+  if (negative) source = source._neg_view();
+  auto result = source.clone();
+  at::native::flagos::ApplyHygonComplexMathBits(result, conjugate, negative);
+  return out.copy_(result);
+}
+
+at::Tensor& HygonScatterAddOut(
+    const at::Tensor& self, int64_t dim, const at::Tensor& index,
+    const at::Tensor& source, at::Tensor& out) {
+  TORCH_CHECK(index.device() == self.device() && source.device() == self.device() &&
+                  out.device() == self.device(),
+              "scatter_add(): tensors must share the input device");
+  TORCH_CHECK(out.scalar_type() == self.scalar_type(),
+              "scatter_add(): output dtype must match the input");
+  dim = at::maybe_wrap_dim(dim, self.dim());
+  at::native::scatter_gather_dtype_check("scatter", self, index, source);
+  at::native::scatter_shape_check(self, dim, index, source);
+  at::assert_no_internal_overlap(out);
+  at::assert_no_overlap(out, index);
+  at::assert_no_overlap(out, source);
+  at::assert_no_partial_overlap(out, self);
+  if (index.numel() == 0) {
+    at::native::resize_output(out, self.sizes());
+    return out.copy_(self);
+  }
+
+  auto input = self.dim() == 0 ? self.unsqueeze(0) : self;
+  auto updates = source.dim() == 0 ? source.unsqueeze(0) : source;
+  auto positions = index.dim() == 0 ? index.unsqueeze(0) : index;
+  positions = positions.to(at::kLong).contiguous();
+  const auto [minimum, maximum] = at::aminmax(positions);
+  const auto lower = minimum.item<int64_t>();
+  const auto upper = maximum.item<int64_t>();
+  const auto extent = input.size(dim);
+  TORCH_CHECK(lower >= 0 && upper < extent,
+              at::native::flagos::IndexBoundsMessage(
+                  lower < 0 ? lower : upper, dim, extent));
+  if (self.is_floating_point() || self.is_complex()) {
+    at::globalContext().alertNotDeterministic("scatter_add_hygon");
+  }
+
+  if (self.is_complex()) {
+    input = ComplexComponents(input);
+    updates = ComplexComponents(updates);
+    auto shape = positions.sizes().vec();
+    shape.push_back(2);
+    positions = positions.unsqueeze(-1).expand(shape).contiguous();
+  }
+  auto dtype = input.scalar_type();
+  // The Hygon compiler rejects the packed BF16 atomic used by the small
+  // scatter kernel. Accumulate reduced floats in FP32 before casting back.
+  if (at::isReducedFloatingType(dtype)) dtype = at::kFloat;
+  if (dtype == at::kBool || dtype == at::kByte ||
+      dtype == at::kChar || dtype == at::kShort) {
+    dtype = at::kInt;
+  }
+  auto result = at::native::flagos::CallPythonOp_Generic(
+      "flag_gems.scatter_add",
+      {input.to(dtype).contiguous(), dim, positions, updates.to(dtype).contiguous()});
+  TORCH_CHECK(result.device() == self.device(),
+              "scatter_add(): FlagGems changed the output device");
+  if (self.is_complex()) result = at::native::view_as_complex(result);
+  at::native::resize_output(out, self.sizes());
+  return out.copy_(result.reshape(self.sizes()));
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> HygonBatchNorm(
+    const at::Tensor& input, const std::optional<at::Tensor>& weight,
+    const std::optional<at::Tensor>& bias,
+    const std::optional<at::Tensor>& running_mean,
+    const std::optional<at::Tensor>& running_var,
+    bool training, double momentum, double eps) {
+  TORCH_CHECK(input.dim() >= 2, "batch_norm(): expected at least two dimensions");
+  const auto channels = input.size(1);
+  const auto input_dtype = input.scalar_type();
+  const bool reduced = input_dtype == at::kHalf || input_dtype == at::kBFloat16;
+  TORCH_CHECK(input_dtype == at::kFloat || reduced,
+              "batch_norm(): the Hygon host requires float32, float16 or bfloat16");
+  std::array<at::Tensor, 4> parameters{
+      weight.value_or(at::Tensor()), bias.value_or(at::Tensor()),
+      running_mean.value_or(at::Tensor()), running_var.value_or(at::Tensor())};
+  const bool mixed = reduced &&
+      std::any_of(parameters.begin(), parameters.end(), [](const auto& tensor) {
+        return tensor.defined() && tensor.scalar_type() == at::kFloat;
+      });
+  const auto dtype = mixed ? at::kFloat : input_dtype;
+  for (auto& parameter : parameters) {
+    if (!parameter.defined()) continue;
+    TORCH_CHECK(parameter.device() == input.device() && parameter.scalar_type() == dtype,
+                "batch_norm(): parameters must match the input device and parameter dtype");
+    TORCH_CHECK(parameter.dim() == 1 && parameter.numel() == channels,
+                "batch_norm(): parameters must contain one value per channel");
+    parameter = parameter.contiguous();
+  }
+  auto options = input.options().dtype(dtype);
+  if (training) {
+    TORCH_CHECK(input.numel() != 0, "batch_norm(): training requires a nonempty input");
+    // The published host uses the input tensor as writable storage when
+    // statistics are omitted. Use independent buffers for untracked stats.
+    if (!parameters[2].defined()) parameters[2] = at::zeros({channels}, options);
+    if (!parameters[3].defined()) parameters[3] = at::ones({channels}, options);
+  } else {
+    TORCH_CHECK(parameters[2].defined() && parameters[3].defined(),
+                "batch_norm(): evaluation requires running mean and variance");
+    if (input.numel() == 0) {
+      return {at::empty_like(input), at::empty({0}, options), at::empty({0}, options)};
+    }
+  }
+
+  auto outputs = at::native::flagos::CallPythonOp_GenericTuple(
+      "flag_gems.batch_norm",
+      {input.to(dtype), parameters[0], parameters[1], parameters[2], parameters[3],
+       training, momentum, eps}, 3);
+  auto output = outputs[0].to(input_dtype);
+  if (!training) {
+    return {output, at::empty({0}, options), at::empty({0}, options)};
+  }
+  if (running_mean && running_mean->defined() && !parameters[2].is_same(*running_mean)) {
+    running_mean->copy_(parameters[2]);
+  }
+  if (running_var && running_var->defined() && !parameters[3].is_same(*running_var)) {
+    running_var->copy_(parameters[3]);
+  }
+  return {output, outputs[1], outputs[2]};
+}
+
+std::tuple<at::Tensor&, at::Tensor&> HygonAminmaxOut(
+    const at::Tensor& self, std::optional<int64_t> dim, bool keepdim,
+    at::Tensor& min, at::Tensor& max) {
+  TORCH_CHECK(min.device() == self.device() && max.device() == self.device(),
+              "aminmax(): output devices must match the input");
+  TORCH_CHECK(min.scalar_type() == self.scalar_type() && max.scalar_type() == self.scalar_type(),
+              "aminmax(): output dtypes must match the input");
+  at::assert_no_internal_overlap(min);
+  at::assert_no_internal_overlap(max);
+  at::assert_no_overlap(min, max);
+
+  const auto [minimum, maximum] = at::aminmax(self, dim, keepdim);
+  at::native::resize_output(min, minimum.sizes());
+  at::native::resize_output(max, maximum.sizes());
+  min.copy_(minimum);
+  max.copy_(maximum);
+  return {min, max};
+}
+
+at::Scalar HygonIndexFillValue(const at::Scalar& value, at::ScalarType dtype) {
+  return AT_DISPATCH_ALL_TYPES_AND3(
+      at::kHalf, at::kBFloat16, at::kBool, dtype, "hygon_index_fill", [&] {
+        return at::Scalar(value.to<scalar_t>());
+      });
+}
+
+void HygonFillIndexedView(const at::Tensor& output, int64_t dim,
+                         const at::Tensor& index, const at::Scalar& value) {
+  const auto result = at::native::flagos::CallPythonOp_Generic(
+      "flag_gems.index_fill_", {output, dim, index, value});
+  TORCH_CHECK(result.is_same(output), "index_fill_(): FlagGems changed the output");
+}
+
+at::Tensor& HygonIndexFillScalar(at::Tensor& self, int64_t dim,
+                               const at::Tensor& index, const at::Scalar& value) {
+  at::NoNamesGuard guard;
+  TORCH_CHECK_INDEX(index.scalar_type() == at::kLong,
+                    "index_fill_(): Expected dtype int64 for index.");
+  at::assert_no_overlap(self, index);
+  if (at::has_internal_overlap(self) == at::MemOverlap::Yes) {
+    TORCH_WARN("Use of index_fill_ on expanded tensors is deprecated. "
+               "Please clone() the tensor before performing this operation.");
+  }
+  TORCH_CHECK(self.is_complex() || !value.isComplex(),
+              "index_fill_(): Converting complex Scalar to non-complex type is not supported");
+  auto output = self.dim() == 0 ? self.unsqueeze(0) : self;
+  dim = at::maybe_wrap_dim(dim, output.dim());
+  TORCH_CHECK(index.dim() <= 1, "Index has to be a vector/scalar");
+  TORCH_CHECK(index.is_cpu() || index.device() == self.device(),
+              "index_fill_(): index must be on the CPU or input device");
+  const auto positions = index.to(self.device()).contiguous();
+  // The published device kernel masks out-of-range stores. Preserve ATen's
+  // error before launching it and check the index against the addressed axis.
+  at::native::flagos::CheckIndexTensorInRange(output, dim, positions);
+  if (self.is_complex()) {
+    const auto number = value.toComplexDouble();
+    auto components = at::native::view_as_real(output.is_conj() ? output.conj() : output);
+    const auto real = HygonIndexFillValue(number.real(), components.scalar_type());
+    const auto imag = HygonIndexFillValue(
+        output.is_conj() ? -number.imag() : number.imag(), components.scalar_type());
+    HygonFillIndexedView(components.select(-1, 0), dim, positions, real);
+    HygonFillIndexedView(components.select(-1, 1), dim, positions, imag);
+  } else {
+    HygonFillIndexedView(output, dim, positions, HygonIndexFillValue(value, self.scalar_type()));
+  }
+  return self;
+}
+
+at::Tensor& HygonIndexFillTensor(at::Tensor& self, int64_t dim, const at::Tensor& index,
+                               const at::Tensor& value) {
+  TORCH_CHECK(value.dim() == 0,
+              "index_fill_ only supports a 0-dimensional value tensor, but got tensor ",
+              "with ", value.dim(), " dimension(s).");
+  return HygonIndexFillScalar(self, dim, index, value.item());
+}
+
+at::Tensor& HygonRandom(at::Tensor& self, std::optional<at::Generator> generator) {
+  return self.random_(0, std::nullopt, generator);
+}
+
+at::Tensor& HygonRandomTo(at::Tensor& self, int64_t to,
+                          std::optional<at::Generator> generator) {
+  return self.random_(0, to, generator);
+}
+
+template <typename Generator>
+struct HygonNormalDraw {
+  void operator()(at::Tensor& out, double mean, double stddev,
+                  const std::optional<Generator>& generator) const {
+    out.normal_(mean, stddev, generator);
+  }
+};
+
+at::Tensor HygonNormalTensorFloat(const at::Tensor& mean, double stddev,
+                                  std::optional<at::Generator> generator) {
+  return at::native::templates::normal_impl<HygonNormalDraw, at::Generator>(
+      mean, stddev, generator);
+}
+
+at::Tensor HygonNormalTensorTensor(const at::Tensor& mean,
+                                   const at::Tensor& stddev,
+                                   std::optional<at::Generator> generator) {
+  return at::native::templates::normal_impl<HygonNormalDraw, at::Generator>(
+      mean, stddev, generator);
+}
+#endif
+
+#if defined(FLAGOS_ACCEL_DCU)
+bool WrapperEqual(const at::Tensor& self, const at::Tensor& other) {
+  if (!at::namedinference::are_names_equal(self.unsafeGetTensorImpl(),
+                                         other.unsafeGetTensorImpl())) {
+    return false;
+  }
+  TORCH_CHECK(self.device() == other.device(),
+              "Cannot compare tensors on different devices: ", self.device(),
+              " and ", other.device());
+  if (!self.sizes().equals(other.sizes())) return false;
+  if (self.numel() == 0) return true;
+  at::NoNamesGuard guard;
+  if (self.is_complex() && other.is_complex()) {
+    return at::eq(ComplexComponents(self), ComplexComponents(other))
+        .all().item<bool>();
+  }
+  if (self.is_complex() || other.is_complex()) {
+    const auto parts = ComplexComponents(self.is_complex() ? self : other);
+    const auto& real = self.is_complex() ? other : self;
+    return at::eq(parts.select(-1, 0), real)
+        .logical_and(parts.select(-1, 1).eq(0)).all().item<bool>();
+  }
+  return at::eq(self, other).all().item<bool>();
+}
+
+#endif
+
+#if defined(FLAGOS_ACCEL_CUDA)
+at::Tensor& DeviceProdDimOut(const at::Tensor& self, int64_t dim, bool keepdim,
+                            std::optional<at::ScalarType> dtype, at::Tensor& out) {
+  TORCH_CHECK(self.device() == out.device(),
+              "prod(): output device must match the input");
+  TORCH_CHECK(!dtype || *dtype == out.scalar_type(),
+              "prod(): dtype must match the output tensor");
+  at::assert_no_internal_overlap(out);
+  at::assert_no_overlap(out, self);
+  dim = at::maybe_wrap_dim(dim, self.dim());
+  if (self.dim() == 0) {
+    at::native::resize_output(out, {});
+    return out.copy_(self);
+  }
+  auto shape = self.sizes().vec();
+  if (keepdim) shape[dim] = 1;
+  else shape.erase(shape.begin() + dim);
+  at::native::resize_output(out, shape);
+  if (out.numel() == 0) return out;
+  if (self.size(dim) == 0) return out.fill_(1);
+
+  // Reduce through FlagGems multiplication and keep the output's integer
+  // precision. The published reduction converts all inputs to float32.
+  auto dtype_out = out.scalar_type();
+  auto accumulation = dtype_out == at::kHalf || dtype_out == at::kBFloat16
+      ? at::kFloat : dtype_out;
+  auto values = self.to(accumulation);
+  while (values.size(dim) > 1) {
+    auto size = values.size(dim);
+    auto half = size / 2;
+    auto next = at::mul(values.narrow(dim, 0, half), values.narrow(dim, half, half));
+    if (size % 2) {
+      auto first = next.narrow(dim, 0, 1);
+      first.copy_(at::mul(first, values.narrow(dim, size - 1, 1)));
+    }
+    values = std::move(next);
+  }
+  return out.copy_(keepdim ? values : values.squeeze(dim));
+}
+#endif
+
+at::Tensor NormalizeDeviceIndex(const at::Tensor& index, int64_t extent,
+                                bool allow_negative, int64_t message_dim = -1) {
+  auto positions = index.to(at::kLong).contiguous();
+  if (!positions.numel()) return positions;
+  const auto [minimum, maximum] = at::aminmax(positions);
+  const auto lower = minimum.item<int64_t>();
+  const auto upper = maximum.item<int64_t>();
+  if (lower < (allow_negative ? -extent : 0) || upper >= extent) {
+    if (message_dim >= 0) {
+      TORCH_CHECK_INDEX(
+          false, at::native::flagos::IndexBoundsMessage(
+                     upper >= extent ? upper : lower, message_dim, extent));
+    }
+    TORCH_CHECK_INDEX(false, "index out of range for dimension of size ", extent);
+  }
+  return lower < 0
+      ? at::where(positions.lt(0), positions.add(extent), positions)
+      : positions;
+}
+
+at::Tensor SelectDevicePositions(const at::Tensor& self, int64_t dim,
+                                 const at::Tensor& positions) {
+  auto shape = self.sizes().vec();
+  shape[dim] = positions.numel();
+  if (std::find(shape.begin(), shape.end(), 0) != shape.end()) {
+    return at::empty(shape, self.options());
+  }
+#if defined(FLAGOS_ACCEL_DCU)
+  const auto source = self.is_complex() ? ComplexComponents(self) : self;
+#else
+  const auto& source = self;
+#endif
+  auto result = at::native::flagos::CallPythonOp_Generic(
+      "flag_gems.index_select", {source, dim, positions.contiguous()});
+  TORCH_CHECK(result.device() == self.device(),
+              "index_select(): FlagGems changed the device");
+#if defined(FLAGOS_ACCEL_DCU)
+  if (self.is_complex()) return at::native::view_as_complex(result.contiguous());
+#endif
+  return result;
+}
+
+at::Tensor DeviceIndexSelect(const at::Tensor& self, int64_t dim,
+                             const at::Tensor& index) {
+  TORCH_CHECK(index.device() == self.device(),
+              "index_select(): index device must match input");
+  const auto index_type = index.scalar_type();
+  TORCH_CHECK_INDEX(
+      index.dim() <= 1 && (index_type == at::kInt || index_type == at::kLong),
+      "index_select(): expected a vector of int32 or int64 indices");
+  dim = at::maybe_wrap_dim(dim, self.dim());
+  if (self.dim() == 0) {
+    TORCH_CHECK_INDEX(index.numel() == 1,
+                      "index_select(): scalar input requires one index");
+    NormalizeDeviceIndex(index, 1, false);
+    return self.clone();
+  }
+  return SelectDevicePositions(
+      self, dim, NormalizeDeviceIndex(index, self.size(dim), false));
+}
+
+struct IndexedAxes {
+  at::Tensor input;
+  at::Tensor flattened;
+  at::Tensor positions;
+  int64_t axis;
+  std::vector<int64_t> output_shape;
+};
+
+IndexedAxes PrepareDeviceIndices(
+    const at::Tensor& self, const c10::List<std::optional<at::Tensor>>& raw,
+    const at::Tensor& destination) {
+  auto indices_ref = at::IOptTensorListRef(raw);
+  at::native::checkIndexTensorTypes(indices_ref, /*allow_int=*/true);
+  for (const auto& index : indices_ref) {
+    if (!index || !index->defined()) continue;
+    TORCH_CHECK_INDEX(index->is_cpu() || index->device() == self.device(),
+                      "index(): indices must be on the CPU or input device");
+    at::assert_no_overlap(destination, *index);
+  }
+  auto indices = at::native::expandTensors(
+      self, indices_ref, /*ensure_same_device=*/true);
+  TORCH_CHECK_INDEX(static_cast<int64_t>(indices.size()) <= self.dim(),
+                    "too many indices for tensor of dimension ", self.dim());
+  indices = at::expand_outplace(indices);
+  indices.resize(self.dim());
+  auto input = self;
+  if (!at::native::hasContiguousSubspace(indices)) {
+    std::tie(input, indices) = at::native::transposeToFront(self, indices);
+  }
+  auto first = std::find_if(indices.begin(), indices.end(),
+                            [](const auto& tensor) { return tensor.defined(); });
+  if (first == indices.end()) {
+    return {input, input, {}, 0, input.sizes().vec()};
+  }
+  auto before = std::distance(indices.begin(), first);
+  auto end = before;
+  at::Tensor linear;
+  while (end < input.dim() && indices[end].defined()) {
+    auto extent = input.size(end);
+#if defined(FLAGOS_ACCEL_DCU)
+    // ATen counts the advanced axes when reporting an index value error.
+    const auto message_dim = end - before;
+#else
+    const int64_t message_dim = -1;
+#endif
+    auto current = NormalizeDeviceIndex(indices[end], extent, true, message_dim);
+    linear = linear.defined() ? linear.mul(extent).add(current) : current;
+    ++end;
+  }
+  // One gather along the flattened indexed axes also covers indices with
+  // different broadcast shapes and separates them from untouched axes.
+  auto flattened = input.flatten(before, end - 1);
+  auto shape = input.sizes().slice(0, before).vec();
+  shape.insert(shape.end(), linear.sizes().begin(), linear.sizes().end());
+  shape.insert(shape.end(), input.sizes().begin() + end, input.sizes().end());
+  return {std::move(input), std::move(flattened), linear.flatten(), before,
+          std::move(shape)};
+}
+
+at::Tensor& DeviceAdvancedIndexOut(const at::Tensor& self,
+                                   const c10::List<std::optional<at::Tensor>>& raw,
+                                   at::Tensor& out) {
+  TORCH_CHECK(out.device() == self.device() && out.scalar_type() == self.scalar_type(),
+              "index(): output must match input device and dtype");
+  at::assert_no_internal_overlap(out);
+  at::assert_no_overlap(out, self);
+  auto plan = PrepareDeviceIndices(self, raw, out);
+  at::native::resize_output(out, plan.output_shape);
+  if (!plan.positions.defined()) return out.copy_(plan.input);
+#if defined(FLAGOS_ACCEL_PPU)
+  auto selected = at::index_select(plan.flattened, plan.axis, plan.positions);
+#else
+  auto selected = SelectDevicePositions(plan.flattened, plan.axis, plan.positions);
+#endif
+  return out.copy_(selected.reshape(plan.output_shape));
+}
+
+at::Tensor ReplaceDevicePositions(const at::Tensor& input, int64_t dim,
+                                  const at::Tensor& positions, const at::Tensor& updates) {
+  // Pick the last value for repeated positions using an integer max. The
+  // remaining operations only gather or copy the original value bits.
+  auto extent = input.size(dim);
+  auto ordinals = at::arange(positions.numel(), positions.options());
+  auto missing = at::full({extent}, -1, positions.options());
+  auto mapping = at::scatter_reduce(missing, 0, positions, ordinals, "amax");
+  auto selected = SelectDevicePositions(updates, dim, mapping.clamp_min(0));
+  std::vector<int64_t> broadcast_shape(input.dim(), 1);
+  broadcast_shape[dim] = extent;
+  return at::where(mapping.ge(0).reshape(broadcast_shape), selected, input);
+}
+
+at::Tensor& DeviceIndexCopyOut(const at::Tensor& self, int64_t dim,
+                               const at::Tensor& index, const at::Tensor& source,
+                               at::Tensor& out) {
+  TORCH_CHECK(out.device() == self.device() && source.device() == self.device() &&
+              index.device() == self.device(), "index_copy(): tensors must share a device");
+  TORCH_CHECK(out.scalar_type() == self.scalar_type() &&
+              source.scalar_type() == self.scalar_type(),
+              "index_copy(): input, source and output must have the same dtype");
+  TORCH_CHECK_INDEX(index.dim() <= 1 && index.scalar_type() == at::kLong,
+                    "index_copy(): expected a scalar or vector of int64 indices");
+  dim = at::maybe_wrap_dim(dim, self.dim());
+  auto input = self.dim() == 0 ? self.unsqueeze(0) : self;
+  auto updates = source.dim() == 0 ? source.unsqueeze(0) : source;
+  auto expected = input.sizes().vec();
+  expected[dim] = index.numel();
+  TORCH_CHECK_INDEX(updates.sizes().equals(expected),
+                    "index_copy(): source must match the indexed slice shape");
+  at::native::resize_output(out, self.sizes());
+  at::assert_no_internal_overlap(out);
+  at::assert_no_overlap(out, index);
+  at::assert_no_overlap(out, source);
+  at::assert_no_partial_overlap(out, self);
+  auto positions = NormalizeDeviceIndex(index.reshape({-1}), input.size(dim), false);
+  if (updates.numel() == 0) return out.copy_(self);
+  auto result = ReplaceDevicePositions(input, dim, positions, updates);
+  return out.copy_(result.reshape(self.sizes()));
+}
+
+#if defined(FLAGOS_ACCEL_CUDA)
+at::Tensor& DeviceAdvancedIndexPut(
+    at::Tensor& self, const c10::List<std::optional<at::Tensor>>& raw,
+    const at::Tensor& values, bool accumulate) {
+  TORCH_CHECK(values.scalar_type() == self.scalar_type(),
+              "index_put(): input and assigned values must have the same dtype");
+  TORCH_CHECK(values.device() == self.device() ||
+              (values.is_cpu() && values.dim() == 0),
+              "index_put(): values must be on the input device or a CPU scalar");
+  at::assert_no_internal_overlap(self);
+  at::assert_no_overlap(self, values);
+  auto plan = PrepareDeviceIndices(self, raw, self);
+  auto expanded = values.to(self.device()).expand(plan.output_shape);
+  if (!plan.positions.defined()) {
+    return accumulate ? self.add_(expanded) : self.copy_(expanded);
+  }
+  auto update_shape = plan.flattened.sizes().vec();
+  update_shape[plan.axis] = plan.positions.numel();
+  auto updates = expanded.reshape(update_shape);
+  if (!updates.numel()) return self;
+
+  at::Tensor result;
+  if (accumulate) {
+    std::vector<int64_t> index_shape(plan.flattened.dim(), 1);
+    index_shape[plan.axis] = plan.positions.numel();
+    auto scatter_indices = plan.positions.reshape(index_shape).expand(update_shape);
+    result = at::native::flagos::CallPythonOp_Generic(
+        "flag_gems.scatter_reduce",
+        {plan.flattened, plan.axis, scatter_indices.contiguous(), updates, "sum"});
+  } else {
+    result = ReplaceDevicePositions(plan.flattened, plan.axis, plan.positions, updates);
+  }
+  plan.input.copy_(result.reshape(plan.input.sizes()));
+  return self;
+}
+
+at::Tensor& DeviceUpsampleNearestExact2dOut(
+    const at::Tensor& self, at::IntArrayRef size,
+    std::optional<double> scale_h, std::optional<double> scale_w, at::Tensor& out) {
+  const auto shape = at::native::upsample_2d_common_check(self.sizes(), size);
+  TORCH_CHECK(self.size(1) > 0,
+              "nearest-exact: input must have a nonempty channel dimension");
+  TORCH_CHECK(out.device() == self.device() && out.scalar_type() == self.scalar_type(),
+              "nearest-exact: output must match input device and dtype");
+  at::assert_no_internal_overlap(out);
+  at::assert_no_overlap(out, self);
+  auto result = self;
+  const auto resize_axis = [&](int64_t axis, std::optional<double> scale) {
+    if (shape[axis] == self.size(axis)) return;
+    const auto ratio = at::native::compute_scales_value<float>(
+        scale, self.size(axis), shape[axis]);
+    auto positions = at::arange(shape[axis], self.options().dtype(at::kFloat));
+    positions = positions.add(0.5f).mul(ratio).floor().to(at::kLong);
+    positions.clamp_max_(self.size(axis) - 1);
+    result = SelectDevicePositions(result, axis, positions);
+  };
+  resize_axis(2, scale_h);
+  resize_axis(3, scale_w);
+  at::native::resize_output(out, shape);
+  return out.copy_(result);
+}
+
+std::optional<float> NvidiaScalarReciprocal(const at::Tensor& self,
+                                             const at::Scalar& divisor,
+                                             const char* op) {
+  if (self.scalar_type() != at::kFloat || self.layout() != at::kStrided ||
+      divisor.isComplex() || at::native::flagos::GetBackendForOp(op) !=
+          at::native::flagos::Backend::kFlagGems) {
+    return std::nullopt;
+  }
+  const auto value = divisor.toDouble();
+  if (value == 0.0 || !std::isfinite(value)) return std::nullopt;
+  // Match NVIDIA true division by a host scalar. CUDA computes its reciprocal
+  // in double precision and rounds it to the FP32 multiplication type.
+  const auto reciprocal = static_cast<float>(1.0 / value);
+  return std::isnormal(reciprocal) ? std::optional(reciprocal) : std::nullopt;
+}
+
+std::optional<float> NvidiaScalarReciprocal(const at::Tensor& self,
+                                             const at::Tensor& divisor,
+                                             const char* op) {
+  if (self.scalar_type() != at::kFloat || !divisor.device().is_cpu() ||
+      divisor.dim() != 0 || divisor.is_complex() ||
+      at::result_type(self, divisor) != at::kFloat) {
+    return std::nullopt;
+  }
+  return NvidiaScalarReciprocal(self, divisor.item(), op);
+}
+
+at::Tensor FlagosNvidiaDivScalar(const at::Tensor& self, const at::Scalar& divisor) {
+  if (const auto reciprocal = NvidiaScalarReciprocal(self, divisor, "div.Scalar")) {
+    return at::mul(self, at::Scalar(*reciprocal));
+  }
+  return at::native::flagos::div_scalar_dispatcher(self, divisor);
+}
+
+at::Tensor FlagosNvidiaDivTensor(const at::Tensor& self, const at::Tensor& divisor) {
+  if (const auto reciprocal = NvidiaScalarReciprocal(self, divisor, "div.Tensor")) {
+    return at::mul(self, at::Scalar(*reciprocal));
+  }
+  return at::native::flagos::div_tensor_dispatcher(self, divisor);
+}
+
+at::Tensor& FlagosNvidiaDivInplaceScalar(at::Tensor& self, const at::Scalar& divisor) {
+  if (const auto reciprocal = NvidiaScalarReciprocal(self, divisor, "div_.Scalar")) {
+    return self.copy_(at::mul(self, at::Scalar(*reciprocal)));
+  }
+  return at::native::flagos::div_inplace_scalar_dispatcher(self, divisor);
+}
+
+at::Tensor& FlagosNvidiaDivInplaceTensor(at::Tensor& self, const at::Tensor& divisor) {
+  if (const auto reciprocal = NvidiaScalarReciprocal(self, divisor, "div_.Tensor")) {
+    return self.copy_(at::mul(self, at::Scalar(*reciprocal)));
+  }
+  return at::native::flagos::div_inplace_tensor_dispatcher(self, divisor);
+}
+#endif
+#endif
 
 // _fused_sdp_choice: tells PyTorch's scaled_dot_product_attention which fused
 // backend to use for PrivateUse1 tensors. Returning efficient_attention (2)
@@ -321,9 +1068,9 @@ int64_t WrapperFusedSdpChoice(
 // The CUDA-ABI platforms reach this through FLAGOS_ACCEL_*, not a USE_* macro:
 // their USE_* macro is empty (they re-tag a vendor CUDA build rather than own
 // one), and since CUDA boxing became opt-in (#520) their default wheel is
-// FlagGems-primary, which compiles the conf-derived FlagGems list. On cuda and
-// dcu that list names no conv, so the forward needs this wrapper too; metax and
-// ppu do route conv to FlagGems and only need it when that route is absent.
+// FlagGems-primary, which compiles the conf-derived FlagGems list. On dcu that
+// list names no conv, so the forward needs this wrapper too. NVIDIA uses it
+// for inputs outside the FlagGems forward contract.
 // FLAGOS_CONV_NEEDS_CPU_CROSSING below is the single place that decides.
 #if defined(USE_BPU) || defined(USE_KUNLUNXIN) || defined(USE_TSINGMICRO) || \
     defined(USE_ILUVATAR) || defined(FLAGOS_CONV_NEEDS_CPU_CROSSING)
@@ -337,6 +1084,8 @@ at::Tensor FlagosWrapperConvolutionOverrideable(
     bool transposed,
     c10::SymIntArrayRef output_padding,
     c10::SymInt groups) {
+  TORCH_CHECK(at::native::flagos::CpuFallbackAllowed(),
+              "native FlagGems hosts do not permit CPU fallback: aten::convolution_overrideable");
   auto out = at::convolution_symint(
       input.cpu(),
       weight.cpu(),
@@ -352,6 +1101,36 @@ at::Tensor FlagosWrapperConvolutionOverrideable(
   return out.to(input.device());
 }
 
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_FLAGGEMS_PYTHON)
+at::Tensor FlagosNvidiaConvolutionOverrideable(
+    const at::Tensor& input,
+    const at::Tensor& weight,
+    const std::optional<at::Tensor>& bias,
+    c10::SymIntArrayRef stride,
+    c10::SymIntArrayRef padding,
+    c10::SymIntArrayRef dilation,
+    bool transposed,
+    c10::SymIntArrayRef output_padding,
+    c10::SymInt groups) {
+  const auto dtype = input.scalar_type();
+  const bool supported_dtype =
+      dtype == at::kFloat || dtype == at::kHalf || dtype == at::kBFloat16;
+  const bool compatible_bias = !bias || !bias->defined() ||
+      (bias->device() == input.device() && bias->scalar_type() == dtype);
+  if (!transposed && supported_dtype && compatible_bias && input.dim() >= 3 &&
+      input.dim() <= 5 && input.dim() == weight.dim() && input.numel() && weight.numel() &&
+      input.layout() == at::kStrided && weight.layout() == at::kStrided &&
+      input.device() == weight.device() && dtype == weight.scalar_type()) {
+    return at::native::flagos::convolution_overrideable_dispatcher(
+        input, weight, bias, C10_AS_INTARRAYREF_SLOW(stride),
+        C10_AS_INTARRAYREF_SLOW(padding), C10_AS_INTARRAYREF_SLOW(dilation),
+        transposed, C10_AS_INTARRAYREF_SLOW(output_padding), groups.expect_int());
+  }
+  return FlagosWrapperConvolutionOverrideable(
+      input, weight, bias, stride, padding, dilation, transposed, output_padding, groups);
+}
+#endif
+
 ::std::tuple<at::Tensor, at::Tensor, at::Tensor>
 FlagosWrapperConvolutionBackwardOverrideable(
     const at::Tensor& grad_output,
@@ -364,6 +1143,8 @@ FlagosWrapperConvolutionBackwardOverrideable(
     c10::SymIntArrayRef output_padding,
     c10::SymInt groups,
     ::std::array<bool, 3> output_mask) {
+  TORCH_CHECK(at::native::flagos::CpuFallbackAllowed(),
+              "native FlagGems hosts do not permit CPU fallback: aten::convolution_backward_overrideable");
   // convolution_backward wants the forward bias *sizes*, not the bias, and only
   // to shape grad_bias -- which is a plain sum over the non-channel dims, so the
   // channel count is all it needs.
@@ -401,11 +1182,26 @@ FlagosWrapperConvolutionBackwardOverrideable(
 // ============================================================
 // Generated wrappers for 71 CUDA operators
 // ============================================================
+// Validate indexed PrivateUse1 operands before selecting a vendor or FlagGems
+// route. A backend may otherwise copy one operand onto the other's device (or
+// pass both to a kernel) and silently accept a call PyTorch must reject. Leave
+// CPU operands to the selected route: CPU scalar promotion is legal.
+void CheckSameFlagosDevice(const at::Tensor& first, const at::Tensor& second) {
+  if (!first.defined() || !second.defined() ||
+      !first.device().is_privateuseone() ||
+      !second.device().is_privateuseone()) {
+    return;
+  }
+  TORCH_CHECK(
+      first.device() == second.device(),
+      "Expected all tensors to be on the same device, but found ",
+      first.device(), " and ", second.device());
+}
+
 #define FLAGOS_GEN_WRAPPERS
 #include "generated/register.inc"
 #undef FLAGOS_GEN_WRAPPERS
 
-// matmul: intercept aten::matmul at PrivateUse1 for the Ascend backend so it
 // matmul: intercept aten::matmul at PrivateUse1 for the Ascend backend so it
 // routes to aclnnMatmul directly instead of decomposing via
 // CompositeImplicitAutograd into mm + bmm + view. Non-Ascend backends (MetaX
@@ -413,6 +1209,16 @@ FlagosWrapperConvolutionBackwardOverrideable(
 // runs and mm/bmm reach the appropriate backend kernels.
 static at::Tensor WrapperMatmul(
     const at::Tensor& self, const at::Tensor& other) {
+#if !defined(USE_ASCEND)
+  // Symbolic inference must reach Python/FakeTensor dispatch before the C++
+  // composite reads concrete sizes. Real tensors keep the existing path.
+  if (!c10::GradMode::is_enabled() &&
+      (self.unsafeGetTensorImpl()->has_symbolic_sizes_strides() ||
+       other.unsafeGetTensorImpl()->has_symbolic_sizes_strides())) {
+    c10::impl::ExcludeDispatchKeyGuard guard(c10::DispatchKey::AutogradPrivateUse1);
+    return at::matmul(self, other);
+  }
+#endif
 #if defined(USE_ASCEND)
   // aten::matmul is CompositeImplicitAutograd: normally it decomposes into
   // mm/bmm/view, and autograd records the backward through those sub-ops. Taking
@@ -493,19 +1299,6 @@ at::Tensor& FlagosWrapperPrivConjCopyOut(
   return out;
 }
 
-// view_as_real is the other view FlagGems cannot supply here, and it is the
-// op flag_gems' complex elementwise path decomposes both operands with
-// (flag_gems/ops/add.py). Its route was `none`, which a view cannot take: the
-// ViewOp key refuses every view, so the call warned and returned zero-filled
-// storage. Measured on u180, `torch.view_as_real` read back exactly once
-// answered from ATen here, for f64, f32, complex64 and complex128 sources --
-// while `complex128 + 0` still returned zeros, which is flag_gems' complex add
-// path and not this view (see the view_as_real entry in NATIVE_TRITON_GAPS).
-// Same contract as _conj above: metadata only, no kernel, dtype or device.
-at::Tensor FlagosWrapperPrivViewAsReal(const at::Tensor& self) {
-  return at::native::view_as_real(self);
-}
-
 // add/div are the consumer ops the Conjugate contract measures in
 // tests/integration/test_math_bits_contract.py. FlagGems' complex path
 // decomposes both operands with view_as_real and then runs its own kernel,
@@ -513,20 +1306,29 @@ at::Tensor FlagosWrapperPrivViewAsReal(const at::Tensor& self) {
 // raises for complex64 in `div`, so the conf routes these overloads here
 // instead (see the entries in NATIVE_TRITON_GAPS).
 //
-// The conf names these in-place schemas, not add.Tensor, for a registration
-// reason: the schema a kernel is bound to must have the kernel's own C++
-// signature, and add.Tensor's is the three-argument one. ATen's composite `add`
-// lowers the out-of-place spelling to add_.Tensor, whose structured delegate is
-// add.out, so `z + t`, `z + 1` and the conjugated `z + 0` reach the four-argument
-// kernel registered below (see add.out) through that lowering.
+// The conf names these three in-place schemas, not add.Tensor, for a
+// registration reason: an m.impl on the PrivateUse1 key belongs to the schema's
+// own C++ signature, so a four-argument out= kernel under add.Tensor aborts at
+// load with "Mismatch in kernel C++ signatures" (measured on u180). ATen's
+// `add` lowers the out-of-place spelling to add_.Tensor, so `z + t`, `z + 1`
+// and the conjugated `z + 0` reach these kernels through that lowering.
 //
-// Only div_ is registered here. The two add_ spellings had a wrapper of their
-// own (at::add_out, since `at::native::add_out` does not exist in this build),
-// and it served the complex dtypes the FlagGems route could not; the
-// FLAGOS_ILUVATAR_KERNEL arm of TORCH_LIBRARY_IMPL below now answers them from
-// IluvatarAdd / IluvatarAddScalar instead (one ixblas axpy on float32/float16,
-// the elementwise kernels for anything else), so the m.impl lines there are the
-// only ones and this file must not repeat them.
+// They return Tensor& because ATen's add_.Tensor family (CPU, meta) does, and
+// the registrar matches signatures exactly. add_ calls the operator
+// (at::add_out), not a lower-level kernel: ATen registers the complex out=
+// kernel through its structured meta/decomposition path, which only a call
+// through at:: picks up. `at::native::add_out` does not exist in this build
+// (measured: "not a member of at::native").
+at::Tensor& FlagosWrapperPrivAddTensorInplace(
+    at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+  return at::add_out(self, self, other, alpha);
+}
+
+at::Tensor& FlagosWrapperPrivAddScalarInplace(
+    at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) {
+  return at::add_out(self, self, other, alpha);
+}
+
 at::Tensor& FlagosWrapperPrivDivInplace(
     at::Tensor& self, const at::Tensor& other) {
   // ATen's complex div kernel writes its destination before it reads its
@@ -550,6 +1352,54 @@ at::Tensor& FlagosWrapperPrivDivInplace(
   const auto cpu_out = at::div(cpu_self, cpu_other);
   self.copy_(cpu_out);
   return self;
+}
+
+// The landing the runtime dtype escape sends `add.Tensor`/`add.Scalar`'s
+// complex operands to (FlagGemsRejectsDtype, USE_ILUVATAR): FlagGems' complex
+// `add` returns zeros for complex128. These are out-of-place kernels, not the
+// in-place pair above -- add.Tensor's schema returns a new tensor, and an out=
+// m.impl under it aborts at load with "Mismatch in kernel C++ signatures"
+// (measured on u180) -- so they compute on the host and copy the result back.
+// That is the answer cpu_fallback would have produced, reached without the
+// boxed fallback's problem of writing into a CPU copy.
+//
+// They are registered in the kIluvatar dispatcher slot rather than as an
+// m.impl: the op's m.impl on PrivateUse1 belongs to the FlagGems wrapper (the
+// conf routes it there), and a second one for the same op and key is a
+// duplicate registration.
+at::Tensor FlagosPrivAddTensor(
+    const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+  const auto cpu_out = at::add(self.to(c10::kCPU), other.to(c10::kCPU), alpha);
+  return cpu_out.to(self.device());
+}
+
+at::Tensor FlagosPrivAddScalar(
+    const at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) {
+  const auto cpu_out = at::add(self.to(c10::kCPU), other, alpha);
+  return cpu_out.to(self.device());
+}
+#endif
+
+#if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)
+at::Tensor& DeviceComplexOut(
+    const at::Tensor& real, const at::Tensor& imag, at::Tensor& out) {
+  const auto dtype = real.scalar_type();
+  TORCH_CHECK(dtype == at::kFloat || dtype == at::kDouble || dtype == at::kHalf,
+              "complex expects Half, Float or Double inputs");
+  TORCH_CHECK(imag.scalar_type() == dtype && out.scalar_type() == c10::toComplexType(dtype),
+              "complex expects matching real and imaginary dtypes and corresponding complex output");
+  TORCH_CHECK(real.device() == imag.device() && real.device() == out.device(),
+              "complex expects all tensors on the same device");
+  const auto shape = at::infer_size(real.sizes(), imag.sizes());
+  at::assert_no_overlap(out, real);
+  at::assert_no_overlap(out, imag);
+  at::native::resize_output(out, shape);
+  at::assert_no_internal_overlap(out);
+  if (out.numel() == 0) return out;
+  auto parts = at::native::view_as_real(out);
+  parts.select(-1, 0).copy_(real.expand(shape));
+  parts.select(-1, 1).copy_(imag.expand(shape));
+  return out;
 }
 #endif
 
@@ -593,6 +1443,9 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("unfold", WrapperUnfold);
   m.impl("contiguous", WrapperContiguous);
   m.impl("clone", WrapperClone);
+#if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)
+  m.impl("complex.out", DeviceComplexOut);
+#endif
   m.impl("_to_copy", WrapperToCopy);
   m.impl("index_put_", WrapperIndexPut_);
   m.impl("_index_put_impl_", WrapperIndexPutImpl_);
@@ -609,476 +1462,184 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("matmul_backward", WrapperMatmulBackward);
 #endif
 
-  // ============================================================
-  // Generated m.impl registrations for the generated operators
-  // ============================================================
-  // GCU registers only its topsaten coverage set. Claiming an op on PrivateUse1
-  // without a kernel behind it turns into the dispatcher's "backend not
-  // registered" error, whereas leaving it unregistered reaches the cpu_fallback
-  // below. FlagGems Python kernels are compiled alongside GCU, but only wrappers
-  // in this coverage set may select their kFlagGems dispatcher slot.
-  //
-  // MUSA is the same story: musa_register.inc lists exactly the ops with a mudnn
-  // kernel behind them, and no CUDA boxing kernels are compiled in
-  // (musa_runtime, not cudart), so uncovered ops must fall through rather than
-  // be claimed. The two convolution `*_overrideable` ops are the exception that
-  // proves the rule -- ATen's default for them raises instead of being boxable,
-  // so they get real kernels in backends/mthreads/mudnn_conv.cc.
-  //
-  // Ascend joined them: it used to fall through to the full register.inc below,
-  // claiming every generated op while owning aclnn kernels for a few hundred.
-  // That made `none` in backends_ascend.conf unreachable as a fallback -- the op
-  // was registered, so the call reached the dispatcher and raised on the empty
-  // slot instead of boxing to CPU. ascend_register.inc lists exactly the aclnn
-  // coverage set, generated and handwritten.
-  #if defined(USE_GCU)
-    #if defined(FLAGOS_GCU_KERNEL)
-    #include "backends/enflame/generated/gcu_register.inc"
-    #endif
-    // Registered whenever the FlagGems Python path is compiled in, not only
-    // under FLAGOS_GCU_KERNEL: backends_enflame.conf routes ops to FlagGems by
-    // default, so these kFlagGems dispatcher slots must exist or those routes
-    // raise "backend not registered". Same contract as the MUSA include below.
-    #if defined(FLAGOS_FLAGGEMS_PYTHON)
-    #include "backends/enflame/generated/gcu_flaggems_register.inc"
-    #endif
-  #elif defined(USE_KUNLUNXIN)
-    // Kunlunxin owns its ops natively: it registers the xdnn_pytorch coverage
-    // set into the kKunlunxin slot rather than claiming every generated op.
-    // Claiming an op on PrivateUse1 with no kernel behind it raises "backend
-    // not registered" instead of boxing to CPU, so the list has to be exactly
-    // the set of ops backends/kunlunxin/generated/kunlunxin_kernels.cc
-    // implements -- which is also what gen_vendor_confs.py routes to
-    // "kunlunxin"; everything else in the conf says "none" and reaches
-    // cpu_fallback.
-    #if defined(FLAGOS_KUNLUNXIN_KERNEL)
-    #include "backends/kunlunxin/generated/kunlunxin_register.inc"
-    #endif
-    // The vendor SDK exposes no conv operator, so the *_overrideable ops cannot
-    // be generated (see the wrapper block above) -- they are the one pair of
-    // ops claimed here without an xdnn kernel, and they take the CPU route.
-    m.impl("convolution_overrideable", FlagosWrapperConvolutionOverrideable);
-    m.impl("convolution_backward_overrideable",
-        FlagosWrapperConvolutionBackwardOverrideable);
-  #elif defined(USE_ASCEND)
-    #include "backends/ascend/generated/ascend_register.inc"
-  #elif defined(USE_MUSA)
-    #if defined(FLAGOS_MUSA_KERNEL)
-    #include "backends/mthreads/generated/musa_register.inc"
-    #endif
-    // Registered unconditionally when FlagGems is compiled in: backends_mthreads.conf
-    // routes ops to FlagGems by default, so these kFlagGems dispatcher slots must
-    // exist or those routes raise "backend not registered". Gating them on an
-    // opt-in env var was correct only while the default conf was mudnn-only.
-    #if defined(FLAGOS_FLAGGEMS_PYTHON)
-    #include "backends/mthreads/generated/musa_flaggems_register.inc"
-    #endif
-  #elif defined(USE_ILUVATAR)
-    // Iluvatar is FlagGems-primary, with a vendor-native slot alongside it: the
-    // corex ixdnn/ixblas libraries (the CUDA-named C API) back the ops the conf
-    // routes to "iluvatar", and FlagGems stays the default for everything else.
-    // The native set is claimed only under FLAGOS_ILUVATAR_KERNEL so a
-    // FlagGems-only build still compiles; the two .inc files are disjoint, as
-    // both are included into the same PrivateUse1 TORCH_LIBRARY_IMPL body and a
-    // duplicate m.impl for one op is a compile error.
-    //
-    // This arm must exist even when it claimed nothing else -- without it
-    // iluvatar would fall to the generic #else below, which includes the full
-    // generated register.inc and claims every generated op, making `none` in
-    // backends_iluvatar.conf a "backend not registered" raise instead of a
-    // cpu_fallback. That is the same defect the Ascend comment above records.
-    #if defined(FLAGOS_ILUVATAR_KERNEL)
-    #include "backends/iluvatar/generated/iluvatar_register.inc"
-    // The add family is registered here rather than through either .inc: its
-    // kernel lives in iluvatar_common.h (included above). The conf routes these
-    // spellings to `iluvatar`, where float32/float16 contiguous operands take
-    // one ixblas axpy instead of FlagGems' Python kernel and its full-size
-    // temporary -- on one of the hottest ops of the #667 forward pass.
-    //
-    // add.out is the one socket that covers the out-of-place spellings too:
-    // ATen's composite `add` lowers to add_.Tensor, whose structured_delegate
-    // is add.out, so `a + b` and `a.add(b)` reach it -- at the four-argument
-    // signature its schema declares. Registering a kernel under add.Tensor
-    // instead turns the three aten ops it delegates to (add.out, add_.Tensor,
-    // add_.Scalar) into backend-fallback calls, and the composite then runs
-    // only against the CPU dispatcher's tensors (measured on u180: `a + b` on
-    // an 8x8 pair failed with "The size of tensor a (64) must match the size of
-    // tensor b (8)"). add.out is registered boxed because a typed kernel under
-    // this schema aborts the library at load with "Mismatch in kernel C++
-    // signatures" on the (catch all) key, whose call shape has no out
-    // parameter to take by value; the boxed form is what the catch-all key
-    // takes, and the PrivateUse1 key shares it.
-    m.impl(
-        "add.out",
-        torch::CppFunction::makeFromBoxedFunction<
-            at::native::flagos::iluvatar::IluvatarAddOutBoxed>());
-    m.impl("add_.Scalar", at::native::flagos::iluvatar::IluvatarAddScalar);
-    // add.Scalar takes the out-returning shape here, unlike the out= schema
-    // below: it is not what `a + 1` reaches (that is add_.Scalar, by ATen's
-    // lowering), only a direct call to the op.
-    m.impl("add.Scalar", at::native::flagos::iluvatar::IluvatarAddScalarTensor);
-    // add.Scalar_out carries an out parameter, so it goes in boxed for the same
-    // reason add.out does: measured on u180, a typed kernel under this schema --
-    // by reference or by value, three arguments or four -- aborts the library
-    // at load with "Mismatch in kernel C++ signatures".
-    m.impl(
-        "add.Scalar_out",
-        torch::CppFunction::makeFromBoxedFunction<
-            at::native::flagos::iluvatar::IluvatarAddScalarOut>());
-    #endif
-    // Registered whenever the FlagGems Python path is compiled in, not only
-    // under FLAGOS_ILUVATAR_KERNEL: backends_iluvatar.conf routes ops to
-    // FlagGems by default, so these kFlagGems dispatcher slots must exist or
-    // those routes raise "backend not registered". Same contract as MUSA.
-    #if defined(FLAGOS_FLAGGEMS_PYTHON)
-    #include "backends/iluvatar/generated/iluvatar_flaggems_register.inc"
-    #endif
-    // No convolution backward exists on this platform and the boxed fallback
-    // cannot reach one (see the shared wrapper above), so every conv backward
-    // takes the CPU crossing. Unconditional: the wrapper needs no vendor or
-    // FlagGems kernel. Only the backward -- the forward keeps its FlagGems /
-    // ixdnn routes.
-    m.impl("convolution_backward_overrideable",
-        FlagosWrapperConvolutionBackwardOverrideable);
-    // See FlagosWrapperPrivConj above. Unconditional like the conv pair
-    // above: the metadata kernel needs neither a vendor nor a FlagGems slot, and both
-    // op names carry no CPU fallback to reach instead.
-    m.impl("_conj", FlagosWrapperPrivConj);
-    m.impl("_conj_copy.out", FlagosWrapperPrivConjCopyOut);
-    m.impl("view_as_real", FlagosWrapperPrivViewAsReal);
-    // See FlagosWrapperPrivDivInplace above: FlagGems' complex kernel raises
-    // for div (complex64) here, so it runs ATen's kernel instead. The two add_
-    // spellings are registered in the FLAGOS_ILUVATAR_KERNEL block instead.
-    m.impl("div_.Tensor", FlagosWrapperPrivDivInplace);
-  #elif defined(USE_CAMBRICON)
-    // Cambricon MLU is FlagGems-primary with a short CNNL vendor half. An op in
-    // neither register file stays unregistered, which is what lets a `none`
-    // route in backends_cambricon.conf reach cpu_fallback rather than raising
-    // "backend not registered" -- the same contract the Iluvatar and BPU arms
-    // document above.
-    //
-    // The two halves are gated independently because they are turned on by
-    // different build switches: the CNNL half comes with
-    // FLAGOS_CAMBRICON_KERNEL (the vendor kernel build), the FlagGems half with
-    // FLAGOS_FLAGGEMS_PYTHON. A build with only one of them must still start,
-    // and the conf generator reads both .inc files to decide what to route, so
-    // a route always lands on a slot that exists in that build.
-    #if defined(FLAGOS_CAMBRICON_KERNEL)
-    #include "backends/cambricon/generated/cambricon_register.inc"
-    #endif
-    #if defined(FLAGOS_FLAGGEMS_PYTHON)
-    #include "backends/cambricon/generated/cambricon_flaggems_register.inc"
-    #endif
-  #elif defined(USE_BPU)
-    // The BPU's unit of execution is a whole compiled artifact (a .hbm from
-    // hbdk4), not an individual operator, so a kernel here submits an artifact
-    // from the operator library named by FLAGOS_BPU_OPLIB rather than calling
-    // into a driver. Without that variable every kernel takes its CPU
-    // round-trip, which is the behaviour this branch had before any kernel
-    // existed; whole-graph acceleration still comes from the torch.compile
-    // backend in torch_fl/backends/bpu/.
-    //
-    // The list is generated (scripts/codegen/codegen_bpu.py) and contains
-    // exactly the ops with a kernel behind them: claiming an op on PrivateUse1
-    // without one raises "backend not registered" instead of falling back.
-    #include "backends/bpu/generated/bpu_register.inc"
-    //
-    // The *_overrideable ops need their own wrapper, since the generic fallback
-    // cannot serve them (see the wrapper block above).
-    m.impl("convolution_overrideable", FlagosWrapperConvolutionOverrideable);
-    m.impl("convolution_backward_overrideable",
-        FlagosWrapperConvolutionBackwardOverrideable);
-  #elif defined(USE_MPS)
-    // Apple Metal. Per the design doc
-    // (docs/superpowers/specs/2026-10-14-apple-mps-native-backend-design.md,
-    // section 6) the backend is MPSGraph-first: kernels live under
-    // csrc/aten/backends/apple/, and each op is claimed only once its kernel
-    // exists. Claiming an op without a kernel behind it raises "backend not
-    // registered" instead of falling back, so this include is exactly the
-    // coverage set the operator layer implements -- currently the `unary`
-    // category (stage 1). Every other op stays unregistered and reaches
-    // cpu_fallback.
-    //
-    // This is a native backend: it does NOT re-tag onto DispatchKey::MPS or
-    // CUDA and does not build the CUDA boxing kernels (FLAGOS_BUILD_BOXING is
-    // pinned off in cmake/flagos_platforms.json).
-    #include "backends/apple/generated/mps_register.inc"
-  #else
-  // CUDA-ABI boxing platforms: cuda, metax, dcu, ppu and tsingmicro all share
-  // this arm. With FLAGOS_BUILD_BOXING=ON the wheel carries the generated CUDA
-  // boxing kernels (generated/cuda_kernels.cc), so every generated op may be
-  // claimed here and a `cuda` route lands on a real kernel.
-  //
-  // Boxing is off by default for all five now (cmake/flagos_platforms.json).
-  // Those wheels link no CUDA kernels and no vendor torch, so claiming a
-  // `cuda`-routed op would raise "backend not registered" instead of reaching
-  // the cpu_fallback arm below. Register only the ops the platform's conf routes
-  // to a FlagGems backend, from the generated per-platform list; every other op
-  // stays unregistered and falls through to cpu_fallback. Boxing remains an
-  // explicit opt-in (-DFLAGOS_BUILD_BOXING=ON / FLAGOS_BUILD_BOXING=1).
-  #if defined(FLAGOS_BOXING_BUILD)
-  // One list, and it is the conf's: generated/register_boxing_<platform>.inc
-  // names exactly the ops backends_<platform>.conf routes and this wheel has a
-  // kernel for. Nothing else is claimed here, because registration and routing
-  // have to agree in BOTH directions:
-  //
-  //   * Nothing may be claimed for an op the conf routes to `none`: the claim
-  //     puzzles the dispatcher into "routed to 'none' ... but the op is
-  //     registered on PrivateUse1" instead of letting cpu_fallback take it --
-  //     measured on DCU (cloning a flagos tensor failed on `empty_like`).
-  //   * Nothing the conf routes may be left unclaimed either, and generated
-  //     wrappers are not a route: on metax `torch.mm` reached cpu_fallback's
-  //     `addmm_impl_cpu_` instead of the FP8/FP4 wrapper's soft_lowp prelude
-  //     (run 40137411252, the whole low-precision group) because the wrapper
-  //     was defined and never registered. That is what the boxed list is for:
-  //     it holds the matrix ops the default conf routes to `boxing`.
-  //
-  // The full generated list used to be included here as a second claim, and it
-  // cannot be. A generated wrapper calls the *whole-op* dispatcher
-  // (`mm_dispatcher`), so a claim on it is not a claim on one route: on a
-  // platform whose conf leaves mm on `none` it turns every dtype of mm into
-  // "routed to 'none' ... but the op is registered" (DCU, run 40156011560, the
-  // DCU import gate), and on PPU the same claim made mm/bmm/mul.Tensor answer
-  // with their boxed wrapper while the runtime contract required no dispatch
-  // (run 40153064301). Both platforms now leave those ops unclaimed, which is
-  // what their conf asks for.
-  //
-  // "Which conf" is the second half of that bullet, and it is where the list
-  // above goes wrong. The generator reads the platform's DEFAULT conf
-  // (`backends_<platform>.conf`), but a boxing wheel runs the day-0 variant
-  // (`backends_<platform>_boxing.conf`), and the two disagree on exactly one
-  // direction: every op the default conf routes `none` is `boxing` in the
-  // variant. Those are the ops a boxing wheel COULD serve and the list leaves
-  // out, not ops that lack a kernel -- so an op routed `boxing` ends up with no
-  // m.impl at all and the call silently takes ATen's CompositeExplicitAutograd
-  // arm instead of a routed kernel. Measured on PPU: `torch.bmm` on the boxing
-  // conf emitted no `[flagos dispatch]` line, because `backends_thead.conf` says
-  // `bmm = none`, the list held it back, and nothing else claimed it (run
-  // 40245371944, test_float_bmm_logs_the_conf_route).
-  //
-  // The wrappers for the left-out ops are already compiled -- `register.inc`
-  // defines all of them at file scope above -- so the missing half is the
-  // registration. Claiming it is what a boxing wheel did before the per-platform
-  // list existed, and it is safe here for the one reason it was not safe before:
-  // the conf a boxing wheel runs routes these ops `boxing`, so the claim follows
-  // the route instead of inventing one. A wrapper is not a competing
-  // implementation either -- `WrapperBmm` enters `bmm_dispatcher`, which on the
-  // `boxing` route is the same `BmmKernelCuda` a direct registration would have
-  // called, so the claim reaches the same computation rather than shadowing it.
-  //
-  // The per-platform list and the full generated registration are mutually
-  // exclusive, and it used to be `register.inc` alone before the list existed.
-  // Both cannot be included: every entry of every per-platform list is already
-  // an entry of `register.inc` (592 of 2034 on PPU, 453 of 2034 on DCU), and a
-  // duplicate `m.impl` in one TORCH_LIBRARY_IMPL body is a compile error, not a
-  // harmless override. `FLAGOS_GEN_IMPLS` turns `register.inc` into its m.impl()
-  // block only -- the wrappers are defined once at file scope above.
-  //
-  // Which claim a platform gets is decided by ONE measurement: does
-  // `register.inc` claim any op its day-0 boxing conf routes `none`? An extra
-  // claim is fine only where the answer is zero, because a claim on a `none`
-  // route is the dispatcher's "routed to 'none' ... but the op is registered"
-  // raise rather than cpu_fallback. The same count against the DEFAULT conf is
-  // large for every platform and says nothing -- those ops are `boxing` in the
-  // conf the boxing wheel actually runs, which is the whole bug this arm fixes.
-  //
-  //   nvidia       0 of 2035 boxing routes shadow a `none` -- `register.inc`
-  //                is exactly the CUDA conf, so it is the whole claim.
-  //   metax        0. Also has a FLAGOS_SOFT_LOWP prelude in every matrix
-  //   hygon        0. wrapper, so `mm`/`bmm`/`addmm` must be REGISTERED or the
-  //   thead        0. FP8/FP4 path is unreachable (run 40137411252), and
-  //                `bmm` cannot be left to the list (run 40245371944). On DCU
-  //                that prelude is reached on the boxing route, which these
-  //                ops carry here; the DEFAULT DCU conf still spells them
-  //                `none`, and claiming them there instead breaks every
-  //                mm/bmm call (measured, PR #655).
-  //   tsingmicro   no: it routes 81 ops and `register.inc` claims 1953 more it
-  //                does not list. Keeps the conf-derived list alone.
-  #if defined(FLAGOS_ACCEL_TSINGMICRO)
-  #include "generated/register_boxing_tsingmicro.inc"
-  #else
-  #define FLAGOS_GEN_IMPLS
-  #include "generated/register.inc"
-  #undef FLAGOS_GEN_IMPLS
-  #endif
-  #elif defined(FLAGOS_FLAGGEMS_PYTHON)
-  #if defined(FLAGOS_ACCEL_CUDA)
-  #include "generated/register_flaggems_nvidia.inc"
-  #elif defined(FLAGOS_ACCEL_METAX)
-  #include "generated/register_flaggems_metax.inc"
-  #elif defined(FLAGOS_ACCEL_DCU)
-  #include "generated/register_flaggems_hygon.inc"
-  #elif defined(FLAGOS_ACCEL_PPU)
-  #include "generated/register_flaggems_thead.inc"
-  #elif defined(FLAGOS_ACCEL_TSINGMICRO)
-  #include "generated/register_flaggems_tsingmicro.inc"
-  #endif
-  // The software low-precision matrix path is not an op the conf has to route.
-  //
-  // Its wrappers make the call themselves whenever an operand is FP8/FP4 (the
-  // `#if defined(FLAGOS_SOFT_LOWP)` prelude every matrix wrapper opens with),
-  // and only hand an ordinary pair to this op's conf route. But a wrapper is
-  // not a route: on a FlagGems-primary build an op the conf leaves on `none`
-  // -- mm, bmm and their variants on DCU -- lands on ATen's
-  // CompositeExplicitAutograd arm instead, which is `at::mm(decoded...)` and
-  // never sees the prelude. So an FP8 mm on DCU answered through the conf (or
-  // raised from the route's own slot) while `_scaled_mm` had to stay
-  // fail-closed beside it: the same wheel gating one fingerprint and not the
-  // other (measured on bw1100, job a91aa314's build).
-  //
-  // Claiming them follows the rule this arm already states -- the claim follows
-  // the route -- because these ops' route IS this path for a low-precision
-  // operand, whatever the conf says about the ordinary dtypes the route is
-  // named for. An ordinary pair still follows the conf inside the wrapper.
-  //
-  // Two consequences for the ordinary pair, and both are on DCU:
-  //   * an op the conf leaves on `none` is still the conf's to answer: the
-  //     wrapper sees no FP8/FP4 operand and hands the pair to its route, which
-  //     the dispatcher now asks for by key first. `none` and "not in the conf"
-  //     are refusals, and the pair is computed on the device (a plain GEMM),
-  //     which `none` (cpu_fallback) never served on this device either. It is
-  //     NOT answered with the other operand form's kernel: `bmm` on a conf that
-  //     routes `mm` would otherwise reach the `mm` row, because the factory
-  //     arm's lookup takes the plain key's slot whatever the pair was refused
-  //     for (see AnswerKeyHasRoute in soft_lowp/ops.cc). An ordinary pair that
-  //     reaches the wrapper directly is not this case -- nothing refused it;
-  //   * an op the conf routes to a FlagGems kernel now reaches this wrapper
-  //     before that kernel, which is the trade #655's revert chose to avoid --
-  //     and the reason the ops that list already claims are held back below.
-  //
-  // Only where the prelude exists, so only where FLAGOS_SOFT_LOWP does
-  // (metax, dcu): without it the claim would route every dtype through a
-  // wrapper that does not know the low-precision path.
-  //
-  // What is claimed is the matrix ops the conf leaves on `none`, or routes to
-  // a slot nothing fills -- the ops no route serves for a low-precision
-  // operand. The generated FlagGems list is included in this same body and a
-  // duplicate m.impl is a compile error, so an op whose conf route is FlagGems
-  // (metax `bmm`/`bmm.out`; both platforms' `addmm*`) is not claimed here: its
-  // wrapper still runs, because the generated list names the same
-  // `Wrapper*` symbol, whose prelude answers an FP8/FP4 operand first.
-  #if defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_DCU)
-  // The plain pair is claimed where the conf does not route it to a list that
-  // serves it -- and only there, because a claim on a `none` route raises for
-  // every ordinary call. DCU routes both to a FlagGems key its list reaches no
-  // dispatcher for, so both are its. Metax is not: its conf leaves `mm`
-  // `none`, so claiming it turns every `torch.mm` into "routed to 'none' ...
-  // but the op is registered on PrivateUse1" (run 40629858404, nine cases).
-  // Metax's `bmm` is on `flaggems_cpp`, which its list does claim.
-  #if !defined(FLAGOS_ACCEL_METAX)
+  // The generated list selects this build's routes and adds the shared
+  // metadata views where a selected fragment does not claim them.
+#define FLAGOS_GEN_IMPLS
+#include "register_ops.inc"
+#undef FLAGOS_GEN_IMPLS
+
+#if defined(USE_KUNLUNXIN) || defined(USE_BPU)
+  // ATen's default convolution override kernels raise. Neither backend
+  // supplies an implementation, so both directions need the CPU crossing.
+  m.impl("convolution_overrideable", FlagosWrapperConvolutionOverrideable);
+  m.impl("convolution_backward_overrideable",
+      FlagosWrapperConvolutionBackwardOverrideable);
+#elif defined(USE_ILUVATAR)
+  // No convolution backward exists on this platform and the boxed fallback
+  // cannot reach one (see the shared wrapper above), so every conv backward
+  // takes the CPU crossing. Unconditional: the wrapper needs no vendor or
+  // FlagGems kernel. Only the backward -- the forward keeps its FlagGems /
+  // ixdnn routes.
+  m.impl("convolution_backward_overrideable",
+      FlagosWrapperConvolutionBackwardOverrideable);
+  // See FlagosWrapperPrivConj above. Unconditional like the conv pair
+  // above: the metadata kernel needs neither a vendor nor a FlagGems slot, and both
+  // op names carry no CPU fallback to reach instead.
+  m.impl("_conj", FlagosWrapperPrivConj);
+  m.impl("_conj_copy.out", FlagosWrapperPrivConjCopyOut);
+  // See FlagosWrapperPrivAddTensorInplace above: FlagGems' complex kernel is
+  // wrong for add (complex128) and raises for div (complex64) here, so these
+  // run ATen's kernels instead.
+  m.impl("add_.Tensor", FlagosWrapperPrivAddTensorInplace);
+  m.impl("add_.Scalar", FlagosWrapperPrivAddScalarInplace);
+  m.impl("div_.Tensor", FlagosWrapperPrivDivInplace);
+  // The landing for the runtime dtype escape `add.Tensor`/`add.Scalar` rely
+  // on after moving to the FlagGems route; see FlagosPrivAddTensor above and
+  // the USE_ILUVATAR arm of FlagGemsRejectsDtype. The dispatcher names have to
+  // be brought in unqualified: REGISTER_IMPL_TO_DISPATCHER pastes them into
+  // the registrar's identifier, which a qualified-id cannot be.
+  using at::native::flagos::AddScalarFn;
+  using at::native::flagos::AddTensorFn;
+  using at::native::flagos::add_scalar_dispatcher;
+  using at::native::flagos::add_tensor_dispatcher;
+  REGISTER_IMPL_TO_DISPATCHER(
+      AddTensorFn,
+      add_tensor_dispatcher,
+      at::native::flagos::Backend::kIluvatar,
+      FlagosPrivAddTensor);
+  REGISTER_IMPL_TO_DISPATCHER(
+      AddScalarFn,
+      add_scalar_dispatcher,
+      at::native::flagos::Backend::kIluvatar,
+      FlagosPrivAddScalar);
+#endif
+
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && \
+    !defined(FLAGOS_REGISTER_TILEOPS)
+#if defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_DCU)
+  // Keep the low-precision prelude reachable for the forms the generated
+  // FlagGems list leaves unclaimed. Hygon needs the plain mm and bmm
+  // wrappers. MetaX leaves mm unclaimed for ordinary dtypes and already has
+  // bmm in its generated list. The software-scaled forms use their own
+  // wrappers on both platforms.
+#if !defined(FLAGOS_ACCEL_METAX)
   m.impl("mm", WrapperMm);
   m.impl("bmm", WrapperBmm);
-  #endif
-  // The other matrix forms are not claimed here: their generated list claims
-  // them (see SOFT_LOWP_PAIR_CLAIMS in the boxing/FlagGems list generator),
-  // because which wrapper a form takes depends on its conf route, which the
-  // list already reads. The generated list is included above this block, so a
-  // second m.impl for one of them here is a duplicate.
+#endif
   m.impl("_scaled_mm", WrapperPrivScaledMm);
   m.impl("_scaled_mm.out", WrapperPrivScaledMmOut);
   m.impl("_scaled_mm_v2", WrapperPrivScaledMmV2);
   m.impl("_scaled_grouped_mm", WrapperPrivScaledGroupedMm);
   m.impl("_scaled_grouped_mm_v2", WrapperPrivScaledGroupedMmV2);
-  #endif
-  // The *_overrideable conv ops are the exception the generic cpu_fallback
-  // cannot serve (see the wrapper comment above): ATen's only other kernel for
-  // them raises, and a fallback re-dispatches the *same* op, so it lands back on
-  // that raise. The condition differs per platform because what the generated
-  // list above claims differs:
-  //
-  //   * TsingMicro: FlagGems-primary with no vendor op library, so the list is
-  //     its whole claim -- and it names no conv, because the conf it derives
-  //     from routes none.
-  //   * cuda, dcu: their conf routes conv to `cuda`, and this arm only runs with
-  //     boxing off (the FLAGOS_BOXING_BUILD arm above claims everything
-  //     already), so that route resolves to nothing. The conf-derived list names
-  //     no conv for either, so both ops need the crossing.
-  //   * metax, ppu: the conf routes conv to FlagGems and the list does claim
-  //     convolution_overrideable, so only the backward needs it. Claiming the
-  //     forward too would duplicate the m.impl the list already emitted into
-  //     this same body, which is a compile error.
-  //
-  // Same exception BPU and Kunlunxin make, and the same shared wrapper serves
-  // all of them.
-  #if defined(FLAGOS_ACCEL_TSINGMICRO) || defined(FLAGOS_ACCEL_CUDA) || \
-      defined(FLAGOS_ACCEL_DCU)
+#endif
+
+  // Keep the generated forward on NVIDIA, MetaX and PPU. Registering the CPU
+  // crossing again would shadow that GPU kernel.
+#if defined(FLAGOS_ACCEL_TSINGMICRO) || defined(FLAGOS_ACCEL_DCU)
   m.impl("convolution_overrideable", FlagosWrapperConvolutionOverrideable);
   m.impl("convolution_backward_overrideable",
       FlagosWrapperConvolutionBackwardOverrideable);
-  #elif defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU)
-  // metax/ppu already claim the forward through the generated list above.
+#elif defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_METAX) || \
+    defined(FLAGOS_ACCEL_PPU)
   m.impl("convolution_backward_overrideable",
       FlagosWrapperConvolutionBackwardOverrideable);
-  #endif
-  // RNG: the same exception as the convolution wrappers above. TsingMicro has
-  // no random-number unit and its conf names no RNG op, so these reached the
-  // generic cpu_fallback -- which redispatchs randn.generator on the CPU and
-  // trips at::native's CPU-generator assertion against a flagos generator
-  // ("Expected a 'cpu' device type for generator but found 'flagos'"). The
-  // kernels live in backends/tsingmicro/rng.cc (host draw, device copy) and
-  // consume c10::flagos::ReserveSeed, so torch.flagos.manual_seed and the
-  // get/set_rng_state entry points own the stream these draw from.
-  //
-  // Claimed directly rather than through the conf, because the codegen that
-  // builds register_flaggems_tsingmicro.inc only emits ops its conf routes to a
-  // FlagGems backend, and a `tsingmicro` route is not one -- it would drop these
-  // silently. The REGISTER_IMPL_TO_DISPATCHER slots in rng.cc are filled for
-  // symmetry with the sibling vendors and for a future conf route; the claims
-  // below are what actually keep these ops off the fallback.
-  #if defined(USE_TSINGMICRO) && !defined(FLAGOS_BOXING_BUILD)
-    m.impl("rand", at::native::flagos::RandKernelTsingMicro);
-    m.impl("rand.generator", at::native::flagos::RandGeneratorKernelTsingMicro);
-    m.impl("rand.out", at::native::flagos::RandOutKernelTsingMicro);
-    m.impl("rand.names_out", at::native::flagos::RandNamesOutKernelTsingMicro);
-    m.impl("rand_like", at::native::flagos::RandLikeKernelTsingMicro);
-    m.impl("rand_like.generator", at::native::flagos::RandLikeGeneratorKernelTsingMicro);
-    m.impl("rand_like.out", at::native::flagos::RandLikeOutKernelTsingMicro);
-    m.impl("uniform_", at::native::flagos::UniformInplaceKernelTsingMicro);
-    m.impl("normal_", at::native::flagos::NormalInplaceKernelTsingMicro);
-    m.impl("normal.float_float", at::native::flagos::NormalFloatFloatKernelTsingMicro);
-    m.impl("normal.Tensor_float", at::native::flagos::NormalTensorFloatKernelTsingMicro);
-    m.impl("normal.Tensor_Tensor", at::native::flagos::NormalTensorTensorKernelTsingMicro);
-    m.impl("randint", at::native::flagos::RandintKernelTsingMicro);
-    m.impl("randint.low", at::native::flagos::RandintLowKernelTsingMicro);
-    m.impl("randint.out", at::native::flagos::RandintOutKernelTsingMicro);
-    m.impl("randint.low_out", at::native::flagos::RandintLowOutKernelTsingMicro);
-    m.impl("randint_like", at::native::flagos::RandintLikeKernelTsingMicro);
-    m.impl("randint_like.low_dtype", at::native::flagos::RandintLikeLowDtypeKernelTsingMicro);
-    m.impl("randint_like.out", at::native::flagos::RandintLikeOutKernelTsingMicro);
-    m.impl("randint_like.low_dtype_out", at::native::flagos::RandintLikeLowDtypeOutKernelTsingMicro);
-    m.impl("randperm", at::native::flagos::RandpermKernelTsingMicro);
-    m.impl("randperm.out", at::native::flagos::RandpermOutKernelTsingMicro);
-    m.impl("randn_like", at::native::flagos::RandnLikeKernelTsingMicro);
-    m.impl("randn_like.out", at::native::flagos::RandnLikeOutKernelTsingMicro);
-    m.impl("randn.names_out", at::native::flagos::RandnNamesOutKernelTsingMicro);
-    m.impl("random_.from", at::native::flagos::RandomInplaceFromKernelTsingMicro);
-    m.impl("native_dropout", at::native::flagos::NativeDropoutKernelTsingMicro);
-    m.impl("native_dropout_backward", at::native::flagos::NativeDropoutBackwardKernelTsingMicro);
-    m.impl("bernoulli_.Tensor", at::native::flagos::BernoulliInplaceTensorKernelTsingMicro);
-    m.impl("binomial", at::native::flagos::BinomialKernelTsingMicro);
-    m.impl("_standard_gamma", at::native::flagos::PrivStandardGammaKernelTsingMicro);
-    m.impl("_sample_dirichlet", at::native::flagos::PrivSampleDirichletKernelTsingMicro);
-    m.impl("randn", at::native::flagos::RandnKernelTsingMicro);
-    m.impl("randn.generator", at::native::flagos::RandnGeneratorKernelTsingMicro);
-    m.impl("randn_like.generator", at::native::flagos::RandnLikeGeneratorKernelTsingMicro);
-    m.impl("randn_like.generator_out", at::native::flagos::RandnLikeGeneratorOutKernelTsingMicro);
-    m.impl("randint.generator", at::native::flagos::RandintGeneratorKernelTsingMicro);
-    m.impl("randint.low_generator", at::native::flagos::RandintLowGeneratorKernelTsingMicro);
-    m.impl("randperm.generator", at::native::flagos::RandpermGeneratorKernelTsingMicro);
-    m.impl("random_", at::native::flagos::RandomInplaceKernelTsingMicro);
-    m.impl("random_.to", at::native::flagos::RandomInplaceToKernelTsingMicro);
-    m.impl("bernoulli", at::native::flagos::BernoulliKernelTsingMicro);
-    m.impl("bernoulli_.float", at::native::flagos::BernoulliInplaceFloatKernelTsingMicro);
-    m.impl("exponential", at::native::flagos::ExponentialKernelTsingMicro);
-    m.impl("exponential_", at::native::flagos::ExponentialInplaceKernelTsingMicro);
-    m.impl("multinomial", at::native::flagos::MultinomialKernelTsingMicro);
-    m.impl("poisson", at::native::flagos::PoissonKernelTsingMicro);
-  #endif
-  // FLAGOS_BUILD_FLAGGEMS=OFF leaves the block empty: no accelerated route is
-  // compiled in, so every op is meant to reach cpu_fallback.
-  #endif
-  #endif
+#endif
+#if defined(FLAGOS_ACCEL_CUDA)
+  m.impl("equal", at::native::flagos::DeviceTensorEqual);
+#elif defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+  // Hygon's Native Host driver binds the FlagGems launches to the active stream.
+  m.impl("equal", WrapperEqual);
+#endif
+#if defined(FLAGOS_ACCEL_CUDA) || \
+    (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS))
+  m.impl("index.Tensor_out", DeviceAdvancedIndexOut);
+  m.impl("index_select", DeviceIndexSelect);
+#elif defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+  m.impl("index.Tensor_out", DeviceAdvancedIndexOut);
+#endif
+#if defined(FLAGOS_ACCEL_CUDA)
+  m.impl("_upsample_nearest_exact2d.out", DeviceUpsampleNearestExact2dOut);
+  m.impl("index_copy.out", DeviceIndexCopyOut);
+  m.impl("prod.int_out", DeviceProdDimOut);
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && defined(FLAGOS_NATIVE_HOSTS)
+  m.impl("_conj_physical.out", DeviceConjPhysicalOut);
+  m.impl("conj_physical.out", DeviceConjPhysicalOut);
+#endif
+#endif
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+  m.impl("aminmax.out", HygonAminmaxOut);
+  m.impl("conj_physical.out", HygonConjPhysicalOut);
+  m.impl("scatter_add.out", HygonScatterAddOut);
+  m.impl("native_batch_norm", HygonBatchNorm);
+  m.impl("index_copy.out", DeviceIndexCopyOut);
+  m.impl("index_fill_.int_Scalar", HygonIndexFillScalar);
+  m.impl("index_fill_.int_Tensor", HygonIndexFillTensor);
+  m.impl("random_", HygonRandom);
+  m.impl("random_.to", HygonRandomTo);
+  m.impl("normal.Tensor_float", HygonNormalTensorFloat);
+  m.impl("normal.Tensor_Tensor", HygonNormalTensorTensor);
+#endif
+
+#if defined(USE_TSINGMICRO)
+  // Host draws consume the FlagOS generator. The generic CPU fallback would
+  // pass that generator to an ATen kernel that expects a CPU generator.
+  m.impl("rand", at::native::flagos::RandKernelTsingMicro);
+  m.impl("rand.generator", at::native::flagos::RandGeneratorKernelTsingMicro);
+  m.impl("rand.out", at::native::flagos::RandOutKernelTsingMicro);
+  m.impl("rand.names_out", at::native::flagos::RandNamesOutKernelTsingMicro);
+  m.impl("rand_like", at::native::flagos::RandLikeKernelTsingMicro);
+  m.impl("rand_like.generator", at::native::flagos::RandLikeGeneratorKernelTsingMicro);
+  m.impl("rand_like.out", at::native::flagos::RandLikeOutKernelTsingMicro);
+  m.impl("uniform_", at::native::flagos::UniformInplaceKernelTsingMicro);
+  m.impl("normal_", at::native::flagos::NormalInplaceKernelTsingMicro);
+  m.impl("normal.float_float", at::native::flagos::NormalFloatFloatKernelTsingMicro);
+  m.impl("normal.Tensor_float", at::native::flagos::NormalTensorFloatKernelTsingMicro);
+  m.impl("normal.Tensor_Tensor", at::native::flagos::NormalTensorTensorKernelTsingMicro);
+  m.impl("randint", at::native::flagos::RandintKernelTsingMicro);
+  m.impl("randint.low", at::native::flagos::RandintLowKernelTsingMicro);
+  m.impl("randint.out", at::native::flagos::RandintOutKernelTsingMicro);
+  m.impl("randint.low_out", at::native::flagos::RandintLowOutKernelTsingMicro);
+  m.impl("randint_like", at::native::flagos::RandintLikeKernelTsingMicro);
+  m.impl("randint_like.low_dtype", at::native::flagos::RandintLikeLowDtypeKernelTsingMicro);
+  m.impl("randint_like.out", at::native::flagos::RandintLikeOutKernelTsingMicro);
+  m.impl("randint_like.low_dtype_out", at::native::flagos::RandintLikeLowDtypeOutKernelTsingMicro);
+  m.impl("randperm", at::native::flagos::RandpermKernelTsingMicro);
+  m.impl("randperm.out", at::native::flagos::RandpermOutKernelTsingMicro);
+  m.impl("randn_like", at::native::flagos::RandnLikeKernelTsingMicro);
+  m.impl("randn_like.out", at::native::flagos::RandnLikeOutKernelTsingMicro);
+  m.impl("randn.names_out", at::native::flagos::RandnNamesOutKernelTsingMicro);
+  m.impl("random_.from", at::native::flagos::RandomInplaceFromKernelTsingMicro);
+  m.impl("native_dropout", at::native::flagos::NativeDropoutKernelTsingMicro);
+  m.impl("native_dropout_backward", at::native::flagos::NativeDropoutBackwardKernelTsingMicro);
+  m.impl("bernoulli_.Tensor", at::native::flagos::BernoulliInplaceTensorKernelTsingMicro);
+  m.impl("binomial", at::native::flagos::BinomialKernelTsingMicro);
+  m.impl("_standard_gamma", at::native::flagos::PrivStandardGammaKernelTsingMicro);
+  m.impl("_sample_dirichlet", at::native::flagos::PrivSampleDirichletKernelTsingMicro);
+  m.impl("randn", at::native::flagos::RandnKernelTsingMicro);
+  m.impl("randn.generator", at::native::flagos::RandnGeneratorKernelTsingMicro);
+  m.impl("randn_like.generator", at::native::flagos::RandnLikeGeneratorKernelTsingMicro);
+  m.impl("randn_like.generator_out", at::native::flagos::RandnLikeGeneratorOutKernelTsingMicro);
+  m.impl("randint.generator", at::native::flagos::RandintGeneratorKernelTsingMicro);
+  m.impl("randint.low_generator", at::native::flagos::RandintLowGeneratorKernelTsingMicro);
+  m.impl("randperm.generator", at::native::flagos::RandpermGeneratorKernelTsingMicro);
+  m.impl("random_", at::native::flagos::RandomInplaceKernelTsingMicro);
+  m.impl("random_.to", at::native::flagos::RandomInplaceToKernelTsingMicro);
+  m.impl("bernoulli", at::native::flagos::BernoulliKernelTsingMicro);
+  m.impl("bernoulli_.float", at::native::flagos::BernoulliInplaceFloatKernelTsingMicro);
+  m.impl("exponential", at::native::flagos::ExponentialKernelTsingMicro);
+  m.impl("exponential_", at::native::flagos::ExponentialInplaceKernelTsingMicro);
+  m.impl("multinomial", at::native::flagos::MultinomialKernelTsingMicro);
+  m.impl("poisson", at::native::flagos::PoissonKernelTsingMicro);
+#endif
+#endif
 }
+
+#if defined(FLAGOS_SOFT_LOWP) && defined(FLAGOS_FLAGGEMS_PYTHON) && \
+    !defined(FLAGOS_REGISTER_TILEOPS)
+TORCH_LIBRARY_FRAGMENT(flagos, m) {
+  m.def("_has_software_scaled_mm() -> bool", [] { return true; });
+}
+#endif
 
 // Register fallback for all unimplemented operators
 TORCH_LIBRARY_IMPL(_, PrivateUse1, m) {

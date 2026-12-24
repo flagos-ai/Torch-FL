@@ -1,8 +1,6 @@
 // Copyright (c) 2026, BAAI. All rights reserved.
 //
-// scaled_dot_product_attention composite override for CUDA-boxing platforms
-// (DCU via DTK libtorch_hip, MetaX/maca, PPU/tsingmicro, and any CUDA-
-// compatible backend that reuses the per-op CUDA boxing path).
+// FlagOS override for PyTorch's scaled_dot_product_attention composite.
 //
 // WHY a composite override is needed (measured root cause,
 // docs/bench_qwen3_dcu_route_perf.md): aten::scaled_dot_product_attention is a
@@ -19,66 +17,19 @@
 // a *backend*, then still routes the chosen backend's leaf by
 // query_.device().type().
 //
-// The fix: intercept the composite itself at PrivateUse1, box q/k/v(+mask) to
-// CUDA (one DeviceBoxingGuard round-trip for the whole attention), and call the
-// native composite on the CUDA tensors. The composite then sees device == CUDA,
-// runs the vendor's own _fused_sdp_choice selector (flash for Qwen3 decode
-// shapes), and returns the exact tensor the vendor route returns -- numerics
-// match by construction, and the decomposed math path (_safe_softmax + bmm) is
-// never taken. Nothing about the composite is hardcoded here: shapes the vendor
-// selector refuses fall back to its own math path exactly as on the CUDA route.
+// The PrivateUse1 wrapper selects measured fused attention routes for eligible
+// inputs. The default uses ATen's composite on the original FlagOS tensors,
+// which dispatches to the PrivateUse1 leaf operators.
 //
-// That boxed route is what every conf gets by default. A platform whose conf
-// routes scaled_dot_product_attention to flaggems takes FlagGems' Triton fused
-// attention instead, for the calls that kernel implements -- see
-// FlagGemsEligible() for the bounds and METAX_COMPOSITE_FLAGGEMS /
-// DCU_COMPOSITE_FLAGGEMS in scripts/codegen/gen_vendor_confs.py for the
-// measurements behind the confs that ask for it. Those calls include the ones a
-// caller passes an
-// explicit key-valid mask to, which this file converts twice: FlagGems reads a
-// bool mask with the opposite polarity to torch and indexes the mask with
-// unbound strides, so the bool row becomes an fp32 additive with stride 0 on its
-// broadcast axes before the call (RouteMask). Everything else keeps the boxed
-// route: the calls outside those bounds, the other boxing confs (which name the
-// op `cuda`), and the confs that do not name it at all (backends_nvidia.conf,
-// TsingMicro).
-// HasBackendForOp() is what keeps that last case out of the route, because an
-// unlisted op reads as flaggems -- the right default for the generated leaf
-// kernels, the wrong reading of silence for a route that has to be measured on
-// each platform. Turning it off is FLAGOS_OP_scaled_dot_product_attention=cuda
-// at runtime or one line of the generator's measured set at build time.
+// FlagGems expects the opposite boolean mask polarity and an additive mask
+// with stride zero on broadcast axes. See FlagGemsEligible and RouteMask.
 //
-// Like every other hand-written wrapper in this tree (register.cc's
-// WrapperMatmul), this one reads the conf and not FLAGOS_FORCE_BACKEND: that
-// variable is the Dispatcher's cohort switch, and a wrapper that never dispatches
-// is not covered by it.
-//
-// Scope: inference only. Under grad mode with a grad-requiring input the wrapper
-// falls through to the composite on the flagos tensors (the pre-change math
-// decomposition over autograd-aware leaf kernels), because a boxed CUDA forward
-// would leave backward with PrivateUse1 tensors where the autograd graph
-// recorded CUDA. See WrapperScaledDotProductAttention below.
-//
-// The wrapper is registered on two dispatch keys: PrivateUse1 for the calls that
-// arrive without an autograd key, and AutogradPrivateUse1 for the ones that carry
-// a graph. A Python TorchDispatchMode is what forces the second registration --
-// it is measured and explained at the registrations at the end of this file.
-//
-// Compiled for the CUDA-ABI platforms, in both build states. On a boxing build
-// (FLAGOS_BOXING_BUILD) the default tail boxes q/k/v and calls the composite on
-// the vendor's CUDA kernels. On a FlagGems-primary build there is nothing to box
-// onto, so the tail calls the composite on the flagos tensors and lets it
-// decompose onto the PrivateUse1 FlagGems leaf kernels. Ascend (USE_ASCEND)
-// keeps its own PrivateUse1 _fused_sdp_choice stub (returns efficient_attention
-// for its aclnn kernel) in backends/ascend/scaled_dot_product_attention.cc;
-// MUSA, GCU, TsingMicro, BPU and Kunlunxin do not run CUDA-compatible kernels
-// and must keep their own paths. Kunlunxin registers nothing here: xdnn_pytorch
-// exposes no fused attention op, so it is left to ATen's decomposition (matmul,
-// softmax and the rest all route to the native XPU kernels), which is the same
-// answer MUSA's backend gives.
-// Without this guard the PrivateUse1 stub registration below would collide with
-// Ascend's registration of the same DispatchStub slot.
+// Register the wrapper on PrivateUse1 and AutogradPrivateUse1 so Python
+// TorchDispatchMode and autograd-aware calls reach the same routing decision.
+// Ascend and other platforms with separate attention implementations keep
+// their own registrations.
 
+#include <ATen/Context.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/core/grad_mode.h>
 #include <ATen/ops/full_like.h>
@@ -88,10 +39,12 @@
 #include <torch/library.h>
 
 #include <cmath>
+#include <cstdio>
 #include <optional>
 
 #include "common.h"
 #include "device_boxing.h"
+#include "route.h"
 
 #if defined(USE_CAMBRICON) && defined(FLAGOS_CAMBRICON_CNNL_EXTRA)
 #include "backends/cambricon/attention.h"
@@ -101,19 +54,52 @@
 #include "backends/flagos/python_op_caller.h"
 #endif
 
-// Cambricon is in this list despite being FlagGems-primary: it has a fused
-// attention of its own (cnnlFlashAttentionForward_v2), and without an override
-// on this composite the call would decompose -- the composite decides the leaf
-// kernel from query.device().type(), which sends PrivateUse1 to the CPU flash
-// leaf no matter what the leaf route says.
+#if defined(FLAGOS_KUNLUNXIN_XFA)
+namespace at::native::flagos {
+at::Tensor TryKunlunxinSdpa(const at::Tensor& query, const at::Tensor& key,
+    const at::Tensor& value, bool is_causal, std::optional<double> scale,
+    bool enable_gqa);
+}
+#endif
+
+#if defined(USE_ILUVATAR) && defined(FLAGOS_ILUVATAR_KERNEL)
+#include "backends/iluvatar/fused_attention.h"
+#endif
+
+#if defined(FLAGOS_HAVE_NVIDIA_CUTLASS)
+#include "native_host/backends/nvidia/cutlass_attention.h"
+#endif
+
+#if defined(FLAGOS_HAVE_NVIDIA_CUDNN)
+#include "native_host/backends/nvidia/cudnn_attention.h"
+#endif
+
+// Cambricon and Iluvatar are in the compiled set despite being FlagGems-primary:
+// each has a fused attention of its own (cnnlFlashAttentionForward_v2 on
+// Cambricon, libixattnbkd on Iluvatar), and without an override on this
+// composite the call would decompose -- the composite decides the leaf kernel
+// from query.device().type(), which sends PrivateUse1 to the CPU flash leaf no
+// matter what the leaf route says. On Iluvatar the arm below also requires the
+// conf to name `iluvatar`, so a conf that has not asked for it keeps the
+// pre-existing decomposition. Kunlunxin also joins this shared wrapper when
+// the XFA SDK is available to serve its composite route.
 #if !defined(USE_ASCEND) && !defined(USE_TSINGMICRO) && !defined(USE_GCU) && \
-    !defined(USE_MUSA) && !defined(USE_BPU) && !defined(USE_KUNLUNXIN) && \
-    !defined(USE_ILUVATAR) && !defined(USE_MPS)
+    !defined(USE_MUSA) && !defined(USE_BPU) && !defined(USE_MPS) && \
+    (!defined(USE_KUNLUNXIN) || defined(FLAGOS_KUNLUNXIN_XFA))
 
 namespace at::flagos {
 namespace {
 
-#ifdef FLAGOS_FLAGGEMS_PYTHON
+constexpr auto kSdpaOp = "scaled_dot_product_attention";
+
+void LogAttentionDispatch(const char* route) {
+  static const bool enabled = at::native::flagos::LogEnabled("dispatch");
+  if (enabled) {
+    std::fprintf(stderr, "[flagos dispatch] %s -> %s\n", kSdpaOp, route);
+  }
+}
+
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && !defined(USE_KUNLUNXIN)
 // The route below exists only when the FlagGems Python path is compiled in, so
 // the guard goes around the helpers as well: on a build without it there is no
 // route for them to describe, and an unguarded definition would be an unused
@@ -458,6 +444,13 @@ bool FusedAttentionEligible(
 }
 #endif
 
+bool RequiresComposite(const at::Tensor& tensor) {
+  const auto keys = tensor.key_set();
+  return keys.has(c10::DispatchKey::Python) ||
+      keys.has(c10::DispatchKey::Functionalize) ||
+      tensor.unsafeGetTensorImpl()->has_symbolic_sizes_strides();
+}
+
 at::Tensor WrapperScaledDotProductAttention(
     const at::Tensor& query,
     const at::Tensor& key,
@@ -467,6 +460,14 @@ at::Tensor WrapperScaledDotProductAttention(
     bool is_causal,
     std::optional<double> scale,
     bool enable_gqa) {
+  // The fused kernels require concrete shapes and storage. Keep symbolic or
+  // Python-dispatched tensors in the ATen composite, whose leaves can dispatch
+  // to FakeTensor and functionalization before touching data.
+  if (RequiresComposite(query) || RequiresComposite(key) ||
+      RequiresComposite(value) || (attn_mask && RequiresComposite(*attn_mask))) {
+    return at::native::scaled_dot_product_attention(
+        query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa);
+  }
 #if defined(USE_CAMBRICON) && defined(FLAGOS_CAMBRICON_CNNL_EXTRA)
   // Cambricon's fused kernel, ahead of the training-path check below.
   //
@@ -488,31 +489,93 @@ at::Tensor WrapperScaledDotProductAttention(
         query, key, value, resolved_scale, is_causal);
   }
 #endif
-  // Training path: when a grad-requiring input is present the composite's flash
-  // forward records its autograd node on the CUDA-boxed tensors, but the guard
-  // below unboxes them on scope exit -- so backward would later see PrivateUse1
-  // tensors where the graph recorded CUDA (ToCopyBackward0 device mismatch; see
-  // perf/sdpa_train_smoke.py). Fall through to the composite on the flagos
-  // tensors instead: it then takes its math decomposition over leaf ops that
-  // dispatch through the generated, autograd-aware PrivateUse1 kernels --
-  // exactly the semantics this override replaced. This call is the native
-  // composite body, not a dispatch, so it cannot re-enter this impl (no
-  // recursion). Inference (no grad required) takes the fast boxed-CUDA path.
+  // Training calls the composite body directly so backward records the
+  // autograd-aware PrivateUse1 leaf operations on the original tensors.
   if (at::GradMode::is_enabled() &&
       (query.requires_grad() || key.requires_grad() || value.requires_grad())) {
     return at::native::scaled_dot_product_attention(
         query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa);
   }
+  using at::native::flagos::Backend;
+  [[maybe_unused]] static const auto backend =
+      at::native::flagos::HasBackendForOp(kSdpaOp)
+      ? at::native::flagos::GetBackendForOp(kSdpaOp)
+      : Backend::kNone;
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (backend == Backend::kNvidia && !attn_mask && dropout_p == 0) {
+#if defined(FLAGOS_HAVE_NVIDIA_CUDNN)
+    if (at::globalContext().userEnabledCuDNNSDP()) {
+      auto output = ::flagos::nvidia::TryCuDnnAttention(
+          query, key, value, is_causal, scale, enable_gqa);
+      if (output.defined()) {
+        LogAttentionDispatch("vendor (cuDNN)");
+        return output;
+      }
+    }
+#endif
 #ifdef FLAGOS_FLAGGEMS_PYTHON
-  // FlagGems route, when the conf asks for it (see the file header). Both halves
-  // are load-bearing: HasBackendForOp() keeps a conf that never names this op on
-  // the boxing path -- an unlisted op reads as kFlagGems, which is the right
-  // default for the generated leaf kernels and would be the wrong reading of
-  // silence here -- and FlagGemsEligible() keeps the calls the Triton kernel was
-  // not measured on there as well.
-  if (at::native::flagos::HasBackendForOp("scaled_dot_product_attention") &&
-      at::native::flagos::GetBackendForOp("scaled_dot_product_attention") ==
-          at::native::flagos::Backend::kFlagGems &&
+    if (query.dim() == 4 && query.scalar_type() == at::kBFloat16 &&
+        query.size(-1) <= 128 && query.size(2) > 1 &&
+        at::globalContext().userEnabledCuDNNSDP()) {
+      auto output = at::native::flagos::CallPythonOp_Generic(
+          "torch_fl.accelerator.nvidia._cudnn.attention",
+          {query, key, value, is_causal, scale, enable_gqa});
+      if (output.defined()) {
+        LogAttentionDispatch("vendor (cuDNN frontend)");
+        return output;
+      }
+    }
+#endif
+#if defined(FLAGOS_HAVE_NVIDIA_CUTLASS)
+    if (!is_causal && !enable_gqa) {
+      auto output = ::flagos::nvidia::TryCutlassAttention(query, key, value, scale);
+      if (output.defined()) {
+        LogAttentionDispatch("vendor (CUTLASS)");
+        return output;
+      }
+    }
+#endif
+  }
+#endif
+#if defined(USE_ILUVATAR) && defined(FLAGOS_ILUVATAR_KERNEL)
+  // The vendor's fused forward (libixattnbkd), when the conf asks for it and
+  // the call is inside the class it was measured on. It is ahead of the
+  // FlagGems arm on purpose: the fused kernel is one launch instead of the
+  // Python/Triton path's several, and on a BI-V150 it measured faster than that
+  // path as well as faster than the decomposition. The conf gate keeps a conf
+  // that does not name this route on the decomposition it had before, and
+  // FusedAttentionEligible() keeps every unmeasured call (mask, dropout, fp16,
+  // GQA, other head dims and layouts) there too -- a vendor route that quietly
+  // widened itself is the failure mode the dtype gates elsewhere exist to
+  // prevent.
+  //
+  // No backward: this is a forward-only kernel, and the grad-mode fall-through
+  // above has already routed a training call to the composite.
+  if (backend == Backend::kIluvatar &&
+      at::native::flagos::iluvatar::FusedAttentionEligible(
+          query, key, value, attn_mask, dropout_p, is_causal, scale,
+          enable_gqa)) {
+    const double resolved_scale =
+        scale.has_value() ? *scale
+                          : 1.0 / std::sqrt(static_cast<double>(query.size(3)));
+    return at::native::flagos::iluvatar::FusedAttention(
+        query, key, value, resolved_scale, is_causal);
+  }
+#endif
+#if defined(FLAGOS_KUNLUNXIN_XFA)
+  if (backend == Backend::kKunlunxin && !attn_mask && dropout_p == 0.0 &&
+      at::globalContext().userEnabledFlashSDP()) {
+    auto result = at::native::flagos::TryKunlunxinSdpa(
+        query, key, value, is_causal, scale, enable_gqa);
+    if (result.defined()) {
+      LogAttentionDispatch(at::native::flagos::BackendLogName(backend));
+      return result;
+    }
+  }
+#endif
+#if defined(FLAGOS_FLAGGEMS_PYTHON) && !defined(USE_KUNLUNXIN)
+  // An explicit FlagGems route uses the fused kernel for eligible inputs.
+  if (backend == Backend::kFlagGems &&
       FlagGemsEligible(query, key, value, attn_mask, dropout_p, is_causal,
                        scale, enable_gqa)) {
     // Pass every argument rather than only those that differ from FlagGems'
@@ -544,39 +607,14 @@ at::Tensor WrapperScaledDotProductAttention(
     // (csrc/aten/generated/flaggems_python_kernels.cc): a tensor crossing back
     // from Python is unboxed explicitly, whatever device it claims.
     at::native::flagos::UnboxToFlagos(result);
+    LogAttentionDispatch(at::native::flagos::BackendLogName(backend));
     return result;
   }
 #endif
-#ifdef FLAGOS_BOXING_BUILD
-  // Boxing build: hand the flagos tensors to the vendor's CUDA kernels for the
-  // whole attention, then unbox the result.
-  //
-  // DeviceBoxingGuard records raw TensorImpl* and must only be handed named
-  // lvalues that outlive the guard, so the optional mask is bound to a local
-  // first. An undefined mask Tensor is left untouched by the guard (matching the
-  // CUDA path where attn_mask is None).
-  at::Tensor mask_t = attn_mask.has_value() ? *attn_mask : at::Tensor();
-  at::native::flagos::DeviceBoxingGuard guard(query, key, value, mask_t);
-  // Call the native composite directly (register.cc's WrapperMatmul does the
-  // same for aten::matmul): inside the guard the tensors are CUDA, so dispatch
-  // cannot re-enter this PrivateUse1 impl (no recursion), and the composite's
-  // backend decision runs on the same device type the vendor route sees.
-  at::Tensor output = at::native::scaled_dot_product_attention(
-      query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa);
-  // The output was produced by CUDA kernels, so it is a fresh CUDA tensor (not
-  // one of the boxed inputs) and must be explicitly unboxed back to flagos.
-  at::native::flagos::UnboxToFlagos(output);
-  return output;
-#else
-  // FlagGems-primary build: there are no CUDA kernels and no vendor torch to
-  // box onto, so DeviceBoxingGuard would only move the tensors to a device with
-  // nothing behind it. Call the composite directly on the flagos tensors
-  // instead; it decomposes into leaf ops (mm/bmm/_softmax/...) that dispatch
-  // through the PrivateUse1 FlagGems kernels, or reach cpu_fallback where the
-  // conf has no route.
+  // Let ATen compose the PrivateUse1 operators for unhandled routes.
+  LogAttentionDispatch("composite");
   return at::native::scaled_dot_product_attention(
       query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa);
-#endif
 }
 
 } // namespace
@@ -662,4 +700,4 @@ TORCH_LIBRARY_IMPL(aten, AutogradPrivateUse1, m) {
       TORCH_FN(at::flagos::WrapperScaledDotProductAttention));
 }
 
-#endif // CUDA-boxing builds
+#endif // Shared SDPA override

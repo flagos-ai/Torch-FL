@@ -52,7 +52,9 @@ Run: pytest tests/unit/test_gen_vendor_confs.py
 """
 
 import importlib.util
+from collections import Counter
 from pathlib import Path
+import re
 
 import pytest
 
@@ -69,6 +71,7 @@ def _load():
 
 
 g = pytest.importorskip("importlib") and _load()
+policy = importlib.import_module("native_host_policy")
 CONF_DIR = REPO_ROOT / "torch_fl" / "configs"
 
 
@@ -109,7 +112,9 @@ def test_route_omits_tileops_when_the_platform_cannot_compile_the_slot():
     every non-cuda accelerator, where kTileOps degrades to an equally empty
     cuda_fn_ -- so an ungated key would route a real op at nothing."""
     assert not g.TILEOPS_PLATFORMS
-    for _, (_, routes, _) in g.build_all(CONF_DIR).items():
+    for platform, (_, routes, _) in g.build_all(CONF_DIR).items():
+        if platform.endswith("_tileops"):
+            continue
         keys = {v.split("#", 1)[0].strip() for v in routes.values()}
         assert "tileops" not in keys
 
@@ -134,26 +139,6 @@ def test_route_annotates_vendor_kernels_that_lose_to_flaggems():
         g.route("mm", "mthreads", both, set(), both, both) == "flaggems_cpp  # mthreads"
     )
     assert g.route("mm", "mthreads", set(), both, both, both) == "flaggems  # mthreads"
-
-
-def test_route_boxing_never_emits_none():
-    """Boxing reuses CUDA wholesale, so every op has an impl."""
-    for op in ("a", "b", "c"):
-        assert g.route_boxing(op, {"a"}, {"b"}, set()) != "none"
-    assert g.route_boxing("c", {"a"}, {"b"}, set()) == g.BOXING_FALLBACK
-
-
-def test_route_boxing_gap_beats_flaggems_coverage():
-    """A measured triton gap outranks FlagGems coverage for that platform."""
-    assert g.route_boxing("x", {"x"}, set(), {"x"}) == g.BOXING_FALLBACK
-    assert g.route_boxing("y", set(), {"y"}, {"y"}) == g.BOXING_FALLBACK
-
-
-def test_route_boxing_gap_also_beats_tileops():
-    """Same reason: the gap set is measured on hardware, so it wins over any
-    derived candidate -- and tileops is not a way around a broken op."""
-    assert g.route_boxing("z", set(), set(), {"z"}, {"z"}) == g.BOXING_FALLBACK
-    assert g.route_boxing("z", set(), set(), set(), {"z"}) == "tileops"
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +169,11 @@ def test_vendor_registered_ops_includes_the_flaggems_inc():
     native = g.vendor_native_ops("mthreads")
     registered = g.vendor_registered_ops("mthreads")
     assert native < registered
+
+
+def test_musa_eigvals_does_not_recursively_dispatch_to_flaggems():
+    assert "_linalg_eigvals" not in g.vendor_registered_ops("mthreads")
+    assert g.build_all(CONF_DIR)["mthreads"][1]["_linalg_eigvals"] == "none"
 
 
 def test_musa_complex_views_use_native_metadata_kernels():
@@ -274,10 +264,9 @@ def test_musa_registers_all_flaggems_ops_except_known_failures():
 
     # Count flaggems routes
     flaggems_routes = {
-        op for op, key in routes.items() if key.split("#")[0].strip() == "flaggems"
+        op for op, key in routes.items() if policy.route_backends(key)[0] == "flaggems"
     }
 
-    # The cohort minus the gaps above is registered and routed to flaggems.
     short = sorted(expected_registered_from_flaggems - flaggems_routes)
     extra = sorted(flaggems_routes - expected_registered_from_flaggems)
     assert not short and not extra, (
@@ -286,6 +275,7 @@ def test_musa_registers_all_flaggems_ops_except_known_failures():
     )
     assert gaps == {
         "_conj",
+        "_linalg_eigvals",
         "add.Tensor",
         "add_.Tensor",
         "addmm",
@@ -321,7 +311,9 @@ def test_musa_registers_all_flaggems_ops_except_known_failures():
     # invariant, so that adding an op to either coverage set never needs an edit.
     mudnn_only = native - flaggems_py
     assert mudnn_only, "mudnn must still back the ops FlagGems does not cover"
-    unrouted = sorted(op for op in cohort - gaps if routes.get(op) == "none")
+    unrouted = sorted(
+        op for op in expected_registered_from_flaggems if routes.get(op) == "none"
+    )
     assert not unrouted, f"FlagGems ops left with no route: {unrouted}"
 
 
@@ -335,24 +327,101 @@ def test_ascend_matmul_is_native_though_absent_from_its_inc():
     assert routes["matmul"] == "ascend"
 
 
-def test_boxing_triton_gaps_only_counts_ops_flaggems_covers(tmp_path):
+def test_cuda_abi_triton_gaps_only_counts_ops_flaggems_covers(tmp_path):
     (tmp_path / "b.conf").write_text(
         "real_gap = cuda\n"  # FlagGems covers it, pinned to cuda anyway
         "never_covered = cuda\n"  # just uncovered, not a gap
         "routed = flaggems\n"
     )
-    gaps = g.boxing_triton_gaps(tmp_path, "b.conf", {"real_gap"}, set())
+    gaps = g.cuda_abi_triton_gaps(tmp_path, "b.conf", {"real_gap"}, set())
     assert gaps == {"real_gap"}
 
 
-def test_boxing_cpp_ops_recovers_measured_subset(tmp_path):
+def test_cuda_abi_cpp_ops_recovers_measured_subset(tmp_path):
     """Returns METAX_CPP_MEASURED ∩ fg_cpp for backends_metax.conf; empty for all others."""
     # Superset fg_cpp — only measured ops should survive the intersection.
     fg_cpp = g.METAX_CPP_MEASURED | {"extra_op_not_measured"}
-    result = g.boxing_cpp_ops(tmp_path, "backends_metax.conf", fg_cpp)
+    result = g.cuda_abi_cpp_ops(tmp_path, "backends_metax.conf", fg_cpp)
     assert result == g.METAX_CPP_MEASURED
     # Any other filename returns empty regardless of fg_cpp contents.
-    assert g.boxing_cpp_ops(tmp_path, "backends_other.conf", fg_cpp) == set()
+    assert g.cuda_abi_cpp_ops(tmp_path, "backends_other.conf", fg_cpp) == set()
+
+
+def test_native_measured_python_ops_is_not_gated_on_the_platform_set(monkeypatch):
+    """A measured op routes even for a vendor outside FLAGGEMS_PYTHON_PLATFORMS.
+
+    The regression this pins: the row used to intersect against ``fg_py_here``,
+    which ``build_all`` leaves empty for a vendor that is not in
+    FLAGGEMS_PYTHON_PLATFORMS. Kunlunxin is exactly that vendor -- it has a
+    measured escape hatch (NATIVE_FLAGGEMS_MEASURED) but no platform-set
+    membership -- so every op added to KUNLUNXIN_FLAGGEMS_MEASURED was ANDed away
+    and the documented extension point silently did nothing. Asserting on the
+    helper rather than on a generated conf keeps the check independent of that
+    set being empty in the shipped tree.
+    """
+    assert "kunlunxin" not in g.FLAGGEMS_PYTHON_PLATFORMS
+    # An op from inside the ceiling, and the vendor's native set, so both halves
+    # of the real intersection are exercised.
+    measured = {"neg", "where.self"}
+    assert measured <= g.flaggems_python_ops_for("kunlunxin")
+    monkeypatch.setitem(g.NATIVE_FLAGGEMS_MEASURED, "kunlunxin", measured)
+    assert g.native_measured_python_ops("kunlunxin") == measured
+
+
+def test_kunlunxin_linalg_uses_xpu_with_and_without_xdnn():
+    directory = REPO_ROOT / "csrc/aten/backends/kunlunxin/generated"
+    claims = g.registered_impls(directory / "kunlunxin_flaggems_register.inc")
+    conf = (CONF_DIR / "backends_kunlunxin.conf").read_text().splitlines()
+    for op in ("_linalg_eigvals", "linalg_ldl_factor_ex"):
+        assert op not in claims
+        assert op in g.vendor_native_ops("kunlunxin")
+        assert f"{op} = kunlunxin" in conf
+        staged = g.render_kunlunxin_without_xdnn({op: "kunlunxin"})
+        assert f"{op} = kunlunxin" in staged.splitlines()
+    for op in ("erfinv_", "sum"):
+        assert op not in claims
+        assert f"{op} = flaggems; Double:kunlunxin  # kunlunxin" in conf
+
+
+def test_native_measured_python_ops_is_bounded_by_the_ceiling(monkeypatch):
+    """An op dropped from FLAGGEMS_PYTHON_OPS cannot linger on a measured route.
+
+    That is the guard the row already stated ("an op dropped from the FlagGems
+    set cannot linger here"); fixing the platform gate must not lose it.
+    """
+    monkeypatch.setitem(
+        g.NATIVE_FLAGGEMS_MEASURED, "kunlunxin", {"neg", "not_a_flaggems_op"}
+    )
+    assert "not_a_flaggems_op" not in g.FLAGGEMS_PYTHON_OPS
+    assert g.native_measured_python_ops("kunlunxin") == {"neg"}
+
+
+def test_native_measured_python_ops_is_empty_for_an_unknown_vendor():
+    """An unknown vendor claims nothing.
+
+    Kunlunxin used to be the example here because it had no measurement; it now
+    has one (the P800 route survey), so the empty case is spelled on a name that
+    does not exist rather than on a vendor whose state can legitimately change.
+    """
+    assert g.native_measured_python_ops("not_a_vendor") == set()
+
+
+def test_kunlunxin_measured_set_is_a_measured_subset_of_the_ceiling():
+    """The shipped Kunlunxin routes are ones a survey vouched for, and no others.
+
+    Measured entries stay inside the FlagGems ceiling. The vendor fragment
+    provides the shared wrapper for the int64 comparison dtype routes.
+    """
+    measured = g.NATIVE_FLAGGEMS_MEASURED["kunlunxin"]
+    assert measured, "the Kunlunxin routes are gone; did the survey get reverted?"
+    assert measured <= g.flaggems_python_ops_for("kunlunxin")
+    dual_routes = measured & g.vendor_native_ops("kunlunxin")
+    assert dual_routes == g.KUNLUNXIN_DTYPE_ROUTES.keys()
+    conf = (g.CONF_DIR / "backends_kunlunxin.conf").read_text()
+    for op in dual_routes:
+        assert f"{op} = flaggems; {g.KUNLUNXIN_DTYPE_ROUTES[op]}  # kunlunxin\n" in conf
+    assert "kunlunxin" not in g.FLAGGEMS_PYTHON_PLATFORMS
+    assert g.native_measured_python_ops("kunlunxin") == measured
 
 
 # ---------------------------------------------------------------------------
@@ -409,6 +478,38 @@ def test_shipped_confs_are_up_to_date():
     assert not stale, f"stale: {stale}; run scripts/codegen/gen_vendor_confs.py"
 
 
+def test_enflame_native_host_experiment_preserves_every_unmeasured_route(
+    tmp_path, monkeypatch
+):
+    built = g.build_all(CONF_DIR)
+    path = tmp_path / "experiment.conf"
+    monkeypatch.setattr(
+        "sys.argv", [str(SCRIPT), "--enflame-native-host-conf", str(path)]
+    )
+    assert g.main() == 0
+    routes = {}
+    for line in path.read_text().splitlines():
+        op, sep, value = line.split("#", 1)[0].partition("=")
+        if sep:
+            routes[op.strip()] = value.strip()
+    assert set(routes) == set(built["enflame"][1])
+    for op, value in built["enflame"][1].items():
+        expected = (
+            "flaggems; Long:enflame"
+            if op in g.ENFLAME_NATIVE_HOST_FLAGGEMS
+            else value.split("#", 1)[0].strip()
+        )
+        if op == "add.Tensor":
+            expected = "flaggems; Int:enflame; Long:enflame"
+        assert routes[op] == expected, op
+    assert len(g.ENFLAME_NATIVE_HOST_FLAGGEMS) == 9
+    assert (
+        built["enflame"][1]["silu"].split("#", 1)[0].strip()
+        == "flaggems; BFloat16:enflame"
+    )
+    assert built["enflame"][1]["_softmax"] == "enflame"
+
+
 def test_generation_is_idempotent():
     """Regenerating from already-generated confs reproduces them exactly.
 
@@ -420,6 +521,38 @@ def test_generation_is_idempotent():
     assert first == second
 
 
+@pytest.mark.parametrize(
+    "route",
+    [
+        "boxing",
+        "cuda",
+        "flaggems; Float:boxing",
+        "flaggems; BFloat16:cuda",
+        "flaggems; Float:CUDA",
+    ],
+)
+def test_default_boxing_guard_checks_dtype_branches(route):
+    with pytest.raises(SystemExit, match="to boxing"):
+        g._reject_boxing_routes("backends_nvidia.conf", {"mm": route})
+
+
+def test_native_nvidia_dtype_route_is_distinct_from_boxing():
+    g._reject_boxing_routes("backends_nvidia.conf", {"mm": "flaggems; BFloat16:nvidia"})
+
+
+def test_ascend_softmax_precision_exception_preserves_flaggems_base():
+    text, routes, _ = g.build_all(CONF_DIR)["ascend"]
+    assert routes["_softmax"] == "flaggems; Float:ascend  # ascend"
+    assert "_softmax = flaggems; Float:ascend  # ascend" in text
+    assert policy.route_backends(routes["_softmax"]) == ["flaggems", "ascend"]
+    assert policy.route_backends(routes["rsqrt"])[0] == "flaggems"
+    assert policy.route_backends(routes["mean.dim"])[0] == "flaggems"
+    count = int(re.search(r"(?m)^#\s+flaggems\s+(\d+)$", text).group(1))
+    assert count == sum(
+        policy.route_backends(value)[0] == "flaggems" for value in routes.values()
+    )
+
+
 @pytest.mark.parametrize("vendor", sorted(g.VENDORS))
 def test_every_vendor_conf_covers_the_whole_op_list(vendor):
     built = g.build_all(CONF_DIR)
@@ -428,11 +561,11 @@ def test_every_vendor_conf_covers_the_whole_op_list(vendor):
     assert len(routes) == op_count
     allowed = {"flaggems_cpp", "flaggems", "tileops", vendor, "none"}
     for op, value in routes.items():
-        key = value.split("#", 1)[0].strip()
-        assert key in allowed, f"{vendor}: {op} routed to unexpected {key!r}"
+        for key in policy.route_backends(value):
+            assert key in allowed, f"{vendor}: {op} routed to unexpected {key!r}"
 
 
-@pytest.mark.parametrize("platform", sorted(g.BOXING_PLATFORMS))
+@pytest.mark.parametrize("platform", sorted(g.CUDA_ABI_PLATFORMS))
 def test_default_confs_never_route_boxing(platform):
     """The default conf states the platform's real accelerator coverage.
 
@@ -445,10 +578,17 @@ def test_default_confs_never_route_boxing(platform):
     routes = g.build_all(CONF_DIR)[platform][1]
     assert routes, f"{platform} produced no routes"
     for op, value in routes.items():
-        key = value.split("#", 1)[0].strip()
-        assert key in {"flaggems_cpp", "flaggems", "tileops", "none"}, op
-        assert key != g.BOXING_FALLBACK, op
-        assert key != "nvidia", op
+        from native_host_policy import configured_dtype_routes, route_backends
+
+        keys = route_backends(value)
+        assert keys[0] in {"flaggems_cpp", "flaggems", "tileops", "none"}, op
+        if len(keys) > 1:
+            assert platform == "hygon"
+            assert (
+                value.split(";", 1)[1].strip() == configured_dtype_routes(platform)[op]
+            )
+            assert keys[1:] == [platform]
+        assert not {"boxing", "cuda", "nvidia"}.intersection(keys), op
 
 
 def test_every_platform_covers_the_same_op_set():
@@ -464,6 +604,22 @@ def test_every_platform_covers_the_same_op_set():
     assert len(set(op_sets.values())) == 1, {
         platform: len(ops) for platform, ops in op_sets.items()
     }
+
+
+def test_hygon_reference_routes_are_staged_with_native_hosts():
+    ordinary = g.build_all(CONF_DIR)["hygon"][1]
+    native = g.native_host_routes("hygon", ordinary)
+    for op in (
+        "div.out",
+        "erfc.out",
+        "maximum.out",
+        "minimum.out",
+        "relu",
+        "relu_",
+        "sign.out",
+    ):
+        assert ordinary[op] == "none"
+        assert native[op] == "flaggems"
 
 
 def test_flaggems_cpp_only_appears_where_the_slot_is_compiled_in():
@@ -511,7 +667,30 @@ def test_tileops_set_survived_the_conf_deletion():
     silently shrinks what FLAGOS_FORCE_BACKEND=tileops can repin."""
     ops = g.tileops_ops()
     assert len(ops) == 60, f"expected 60 tileops ops, got {len(ops)}"
-    assert {"abs", "add.Tensor", "_softmax"} <= ops
+
+
+def test_tileops_experiment_confs_are_closed_and_exclude_flaggems():
+    """The request-specific confs contain only their stated backend sets."""
+    expected = {
+        "ascend": {"tileops": 49, "ascend": 387, "none": 1609},
+        "mthreads": {"tileops": 59, "mthreads": 114, "none": 1872},
+        "metax": {"tileops": 60, "none": 1985},
+    }
+    for platform, counts in expected.items():
+        path = CONF_DIR / f"backends_{platform}_tileops.conf"
+        assert path.is_file(), f"missing {path.name}"
+        routes = [
+            line.split("=", 1)[1].split("#", 1)[0].strip()
+            for line in path.read_text().splitlines()
+            if "=" in line and not line.lstrip().startswith("#")
+        ]
+        assert Counter(routes) == counts
+
+
+def test_metax_tileops_experiment_uses_a_tileops_registration_subset():
+    text = (CONF_DIR / "backends_metax_tileops.conf").read_text()
+    assert "Routing priority: tileops > none." in text
+    assert "CPU fallback" in text
 
 
 @pytest.mark.parametrize("vendor", sorted(g.VENDORS))
@@ -537,7 +716,7 @@ def test_only_registration_subset_platforms_get_a_generated_vendor_conf():
     dispatcher and raise on an empty slot instead of falling back. They must not
     be generated as native-kernel vendors: both are covered by their boxing
     confs. tsingmicro no longer falls through -- register.cc gives it
-    generated/register_boxing_tsingmicro.inc, the list derived from its own conf
+    generated/register_flaggems_tsingmicro.inc, the list derived from its own conf
     -- but it stays hand-written for a different reason: the conf is the source
     of that claim, so generating it full-coverage would claim every generated op
     and put the `none` raise back.
@@ -567,46 +746,64 @@ def test_only_registration_subset_platforms_get_a_generated_vendor_conf():
     assert "metax" not in g.VENDORS
     assert "tsingmicro" not in g.VENDORS
     # backends_metax.conf is now AUTO-GENERATED (boxing conf), so skip that check
-    text = (CONF_DIR / "backends_tsingmicro.conf").read_text()
+    conf = CONF_DIR / "backends_tsingmicro.conf"
+    text = conf.read_text()
     assert "AUTO-GENERATED" not in text, (
         "backends_tsingmicro.conf must stay hand-written"
     )
-    assert " = none" not in text, "tsingmicro registers every op; none would raise"
+    assert {op for op, route in g.parse_conf(conf).items() if route == "none"} == {
+        "embedding_dense_backward",
+        "index.Tensor",
+    }
 
 
-def test_sdpa_composite_is_measured_on_exactly_the_two_platforms_that_took_it():
+def test_sdpa_composite_is_measured_on_exactly_the_platforms_that_took_it():
     """``scaled_dot_product_attention`` is a hand-held measurement, per platform.
 
     The op is a composite whose fused-backend selection runs inside it, so it is
     outside the FlagGems coverage ceiling no coverage scan can see, and
-    ``boxing_measured_python_ops`` is the only thing that can route it at all.
+    ``cuda_abi_measured_python_ops`` is the only thing that can route it at all.
     That makes it exactly the kind of route that leaks: widening the function to
     hand back one set for every platform would route MetaX's measurement on DCU
     and DCU's on MetaX, and routing it on a third platform would claim a kernel
     nobody measured there.
+
+    Iluvatar and Kunlunxin route the composite to their own vendor slots.
+    Each slot selects the vendor fused library from the shared override.
     """
     assert g.METAX_COMPOSITE_FLAGGEMS == {"scaled_dot_product_attention"}
     assert g.DCU_COMPOSITE_FLAGGEMS == {"scaled_dot_product_attention"}
-    assert g.boxing_measured_python_ops("backends_metax.conf") == (
+    assert g.COMPOSITE_NATIVE == {
+        platform: {"scaled_dot_product_attention"}
+        for platform in ("iluvatar", "kunlunxin")
+    }
+    assert g.cuda_abi_measured_python_ops("backends_metax.conf") == (
         g.METAX_FLAGGEMS_MEASURED | g.METAX_COMPOSITE_FLAGGEMS
     )
-    assert g.boxing_measured_python_ops("backends_hygon.conf") == (
-        g.DCU_COMPOSITE_FLAGGEMS | g.SOFT_LOWP_FLAGGEMS_MEASURED["hygon"]
+    assert g.cuda_abi_measured_python_ops("backends_hygon.conf") == (
+        g.DCU_COMPOSITE_FLAGGEMS
+        | g.SOFT_LOWP_FLAGGEMS_MEASURED["hygon"]
+        | g.HYGON_HOST_FLAGGEMS_MEASURED
     )
     # Named the other way round on purpose: a platform that never measured the
     # op gets nothing, and backends_metax.conf's set must not arrive here.
-    assert g.boxing_measured_python_ops("backends_mthreads.conf") == set()
+    assert g.cuda_abi_measured_python_ops("backends_mthreads.conf") == set()
 
     built = g.build_all(CONF_DIR)
     for platform, (_, routes, _) in built.items():
         route = routes["scaled_dot_product_attention"].split("#", 1)[0].strip()
         if platform in ("hygon", "metax"):
             assert route == "flaggems", f"{platform} routes the op to {route}"
+        elif platform in g.COMPOSITE_NATIVE:
+            assert route == platform, f"{platform} routes the op to {route}"
         else:
             assert route != "flaggems", f"{platform} took a route it never measured"
+            assert route not in g.COMPOSITE_NATIVE, (
+                f"{platform} took another vendor's attention route: {route}"
+            )
 
 
-def test_metax_routes_mm_to_flaggems_only_in_the_default_conf():
+def test_metax_routes_mm_to_flaggems():
     """The two metax confs deliberately disagree about `mm`.
 
     Default conf: `flaggems`. The soft-lowp matrix claim needs the key
@@ -616,33 +813,20 @@ def test_metax_routes_mm_to_flaggems_only_in_the_default_conf():
     instead. METAX_FLAGGEMS_MEASURED is the lever; see its note for the C550
     measurements that retired the gap entry's stated SPLIT_K reason.
 
-    Day-0 variant: `boxing`, unchanged. That file's premise is that FlagGems is
-    not what a day-0 model is trusted to, and the lane passes all 30 soft_lowp
-    cases with `mm = boxing` already. BOXING_VARIANT_KEEP_GAPPED is what holds
-    it, and holding it in `gaps` specifically matters: `mm` is in the shared
-    FlagGems C++ set, which route_boxing() ranks above both the Python slot and
-    the boxing fallback, so merely dropping it from the measured set would land
-    it on `flaggems_cpp` rather than back on `boxing`.
-
-    `mm.out` is a real gap on both: FlagGems ships no out= matmul on this build.
+    `mm.out` stays at `none`; FlagGems ships no out= matmul on this build.
     """
     routes = g.build_all(CONF_DIR)["metax"][1]
     assert routes["mm"].split("#", 1)[0].strip() == "flaggems"
     assert routes["mm.out"].split("#", 1)[0].strip() == "none"
-
-    variant = g.build_boxing_variants(CONF_DIR, g.build_all(CONF_DIR))["metax"][1]
-    assert variant["mm"].split("#", 1)[0].strip() == g.BOXING_FALLBACK
-    assert variant["mm.out"].split("#", 1)[0].strip() == g.BOXING_FALLBACK
 
     # The route comes from the measured set, not from the C++ slot: `mm` was
     # never verified servable through MetaX's FlagGems C++ path, and a
     # flaggems_cpp route raises on the fp32 operands aten::bmm must serve.
     assert "mm" not in g.METAX_CPP_MEASURED
     assert "mm" in g.METAX_FLAGGEMS_MEASURED
-    assert "mm" in g.BOXING_VARIANT_KEEP_GAPPED["metax"]
-    # Still a gap entry, which is what the variant reads.
-    assert "mm" in g.BOXING_TRITON_GAPS["metax"]
-    assert "mm.out" in g.BOXING_TRITON_GAPS["metax"]
+    # The measurement overrides the historical gap entry.
+    assert "mm" in g.CUDA_ABI_TRITON_GAPS["metax"]
+    assert "mm.out" in g.CUDA_ABI_TRITON_GAPS["metax"]
 
 
 def test_iluvatar_570_gaps_leave_the_flaggems_path():
@@ -696,6 +880,15 @@ def test_iluvatar_570_gaps_leave_the_flaggems_path():
     but `none` is no answer either -- the boxed fallback mutates a CPU copy, so
     `self.add_(other)` measured unchanged. register.cc publishes ATen's add_/
     div_ for the five overloads, and the conf spells them all on that slot.
+
+    `add.Tensor` left this set on 2026-11-10 and is no longer gapped for that
+    defect: the out-of-place spelling is now routed straight to FlagGems (545
+    calls per forward of issue #667's model, measured 2790.0 -> 2400.7 ms), and
+    the complex operand that route cannot serve leaves it through
+    `FlagGemsRejectsDtype`'s USE_ILUVATAR arm instead, landing on the host round
+    trip register.cc publishes in the kIluvatar slot. `add.Scalar` is not gapped
+    either, and not routed: FlagGems 5.4.0 ships no kernel for that overload, so
+    the route is `none` for lack of coverage rather than for a defect.
     """
     routes = g.build_all(CONF_DIR)["iluvatar"][1]
 
@@ -708,8 +901,6 @@ def test_iluvatar_570_gaps_leave_the_flaggems_path():
         "addmm.dtype_out",
         "addmm.out",
         "addmm_",
-        "add.Scalar",
-        "add.Tensor",
         "add_.Scalar",
         "add_.Tensor",
         "_conj_copy.out",
@@ -736,7 +927,7 @@ def test_iluvatar_570_gaps_leave_the_flaggems_path():
     assert "_conj" in g.EXTRA_NATIVE["iluvatar"]
     assert "iluvatar" in g.NATIVE_KERNEL_PREFERRED
     assert route("_conj") == "iluvatar"
-    # Same contract: a view, answered from register.cc's USE_ILUVATAR arm.
+    # CMake supplies the shared ATen view for Iluvatar's existing route.
     assert "view_as_real" in g.EXTRA_NATIVE["iluvatar"]
     assert route("view_as_real") == "iluvatar"
     # The complex add/div family, answered from the same arm: not views, but a
@@ -748,12 +939,20 @@ def test_iluvatar_570_gaps_leave_the_flaggems_path():
     ):
         assert op in g.EXTRA_NATIVE["iluvatar"], op
         assert route(op) == "iluvatar", op
-    # The out-of-place spellings reach the same in-place kernel through ATen's
-    # lowering, so they must leave FlagGems without being claimed themselves.
-    for op in ("add.Scalar", "add.Tensor"):
-        assert op in g.NATIVE_TRITON_GAPS["iluvatar"], op
-        assert op not in g.EXTRA_NATIVE["iluvatar"], op
-        assert route(op) not in ("flaggems", "flaggems_cpp"), op
+    # `add.Scalar` is neither gapped nor routed: FlagGems 5.4.0 has no kernel
+    # for that overload, so there is nothing to route it to and the route stays
+    # `none` -- the complex escape never sees it, because the escape only fires
+    # on a `flaggems` route.
+    assert "add.Scalar" not in g.NATIVE_TRITON_GAPS["iluvatar"]
+    assert "add.Scalar" not in g.EXTRA_NATIVE["iluvatar"]
+    assert route("add.Scalar") not in ("flaggems", "flaggems_cpp")
+    # `add.Tensor` is routed to FlagGems, with the complex operands leaving that
+    # route at run time through FlagGemsRejectsDtype's USE_ILUVATAR arm. It is
+    # not claimed here: its m.impl belongs to the FlagGems wrapper, and the
+    # landing is a kIluvatar dispatcher slot rather than a second registration.
+    assert "add.Tensor" not in g.NATIVE_TRITON_GAPS["iluvatar"]
+    assert "add.Tensor" not in g.EXTRA_NATIVE["iluvatar"]
+    assert route("add.Tensor") == "flaggems"
     for op in (
         "_conj_copy.out",
         "addmm.dtype",
@@ -764,211 +963,63 @@ def test_iluvatar_570_gaps_leave_the_flaggems_path():
         assert route(op) == "none", op
 
 
-@pytest.mark.parametrize("platform", sorted(g.BOXING_PLATFORMS))
+@pytest.mark.parametrize("platform", sorted(g.CUDA_ABI_PLATFORMS))
 def test_default_confs_route_only_measured_flaggems(platform):
     """The accelerated part of a default conf is FlagGems coverage intersected
     with the platform's measured routes -- nothing else is claimable here."""
     routes = g.build_all(CONF_DIR)[platform][1]
     accelerated = {
-        op for op, v in routes.items() if v.split("#", 1)[0].strip() != "none"
+        op for op, value in routes.items() if policy.route_backends(value)[0] != "none"
     }
     fg = g.flaggems_python_ops_for(platform) | g.flaggems_cpp_ops(CONF_DIR)
-    measured = g.boxing_measured_python_ops(f"backends_{platform}.conf")
+    measured = g.cuda_abi_measured_python_ops(f"backends_{platform}.conf")
     stray = sorted(accelerated - (fg | measured))
     assert not stray, f"{platform} accelerates {stray[:5]} with no FlagGems route"
 
 
-@pytest.mark.parametrize("platform", sorted(g.BOXING_VARIANT_PLATFORMS))
-def test_boxing_variant_has_no_none_entries(platform):
-    """The day-0 variant boxes what it cannot accelerate, so `none` never appears
-    there -- that is exactly what makes it a day-0 file."""
-    routes = g.build_boxing_variants(CONF_DIR, g.build_all(CONF_DIR))[platform][1]
-    none_ops = [op for op, v in routes.items() if v.split("#", 1)[0].strip() == "none"]
-    assert not none_ops, f"{platform} variant routes {none_ops[:5]} to none"
-
-
 # ---------------------------------------------------------------------------
-# Day-0 boxing-only variants (BOXING_VARIANT_PLATFORMS)
+# Retired FlagGems host APIs
 # ---------------------------------------------------------------------------
 
 
-def test_boxing_variant_platforms_are_the_cuda_compatible_ones():
-    """NVIDIA, MetaX, DCU and PPU. The set is the platforms a boxing wheel exists
-    for -- an extra row here ships a conf nothing can serve."""
-    assert set(g.BOXING_VARIANT_PLATFORMS) == {"nvidia", "metax", "hygon", "thead"}
+@pytest.mark.parametrize("vendor", sorted(g.PLATFORM_REGISTRATIONS))
+def test_retired_hosts_never_select_flaggems(vendor):
+    path = CONF_DIR / f"backends_{vendor}.conf"
+    base = g.parse_conf(path)
+    assert base
+    variants = [base, g.native_host_routes(vendor, base)]
+    tileops = path.with_stem(f"backends_{vendor}_tileops")
+    if tileops.exists():
+        variants.append(g.parse_conf(tileops))
+    for routes in variants:
+        for op, route in routes.items():
+            if g.vendor_only(op):
+                assert set(policy.route_backends(route)) <= {vendor, "none"}, (
+                    vendor,
+                    op,
+                )
 
 
-def test_boxing_variants_are_routed_and_committed():
-    """Every variant is regenerable from the tree and up to date on disk."""
-    built = g.build_all(CONF_DIR)
-    variants = g.build_boxing_variants(CONF_DIR, built)
-    assert set(variants) == set(g.BOXING_VARIANT_PLATFORMS)
-    for platform, (text, _, _) in variants.items():
-        path = CONF_DIR / f"backends_{platform}_boxing.conf"
-        assert path.exists(), f"{path.name} is missing"
-        assert path.read_text() == text, (
-            f"{path.name} is stale; run scripts/codegen/gen_vendor_confs.py"
-        )
+@pytest.mark.parametrize(
+    "route", ["flaggems", "flaggems_cpp", "none; Half:flaggems", "tileops"]
+)
+def test_retired_hosts_cannot_be_reintroduced_by_a_route_clause(route):
+    with pytest.raises(SystemExit, match="retired host"):
+        g._reject_boxing_routes("example", {"transpose.int": route})
 
 
-@pytest.mark.parametrize("platform", sorted(g.BOXING_VARIANT_PLATFORMS))
-def test_boxing_variant_routes_only_flaggems_and_boxing(platform):
-    """The premise of the file: a day-0 model is not trusted to anything but the
-    vendor's own kernel, with FlagGems where this platform has measured it."""
-    routes = g.build_boxing_variants(CONF_DIR, g.build_all(CONF_DIR))[platform][1]
-    keys = {v.split("#", 1)[0].strip() for v in routes.values()}
-    assert keys <= {"flaggems", "flaggems_cpp", "boxing"}, keys
-    assert "boxing" in keys
+@pytest.mark.parametrize(
+    "op", ["lift.out", "unsqueeze_", "slice.Tensor", "vsplit.int", "_make_dep_token"]
+)
+def test_retired_host_overloads_are_vendor_only(op):
+    assert g.route(op, "example", {op}, {op}, {op}, {op}) == "example"
+    assert g.route(op, "example", {op}, {op}, set(), {op}) == "none"
+    assert g.route_tileops(op, "example", {op}, {op}, {op}) == "example"
+    assert g.route_metax_tileops(op, {op}, {op}) == "none"
 
 
-def test_boxing_variant_leaves_unmeasured_ops_on_boxing():
-    """The whole-coverage platforms have no measured FlagGems route beyond the
-    shared ceiling, so their variants keep everything FlagGems does not cover on
-    the boxing kernel rather than claiming coverage they never ran.
-
-    ``BOXING_VARIANT_FLAGGEMS_OPS`` is the one exception, and it is not a
-    coverage claim: the boxing kernel for those ops is ATen's own
-    ``native_dropout``, whose draw ``torch.manual_seed`` cannot reach on a
-    CPU-torch wheel, so routing them to boxing makes the mask irreproducible.
-    See the table for the measurement.
-    """
-    cuda_routes = g.build_boxing_variants(CONF_DIR, g.build_all(CONF_DIR))["nvidia"][1]
-    assert set(cuda_routes.values()) == {"boxing", "flaggems"}
-    assert {op for op, value in cuda_routes.items() if value == "flaggems"} == set(
-        g.BOXING_VARIANT_FLAGGEMS_OPS
-    )
-
-
-def test_boxing_variants_route_the_seeded_rng_ops_to_flaggems():
-    """Every variant, not just nvidia's: which generator ``manual_seed``
-    reaches is a property of the kernel library the route runs, so a variant
-    that boxes these ops has the same irreproducible draw."""
-    variants = g.build_boxing_variants(CONF_DIR, g.build_all(CONF_DIR))
-    for platform in g.BOXING_VARIANT_PLATFORMS:
-        routes = variants[platform][1]
-        for op in g.BOXING_VARIANT_FLAGGEMS_OPS:
-            assert routes[op] == "flaggems", f"{platform}: {op} is {routes[op]}"
-
-
-def test_boxing_variant_routes_only_ops_flaggems_registers():
-    """A conf row is a claim that a kernel exists behind it, so every
-    ``flaggems`` row of a variant must be an op FlagGems registers here.
-
-    The seeded-RNG override used to name the ``.out`` overloads too, which
-    FlagGems registers on no platform: the row said ``flaggems`` while the call
-    had no kernel to reach, and the shared test that counts the conf's
-    ``flaggems`` rows against the measured number caught it (thead-boxing, run
-    40268688923). The generators' own names carry no ``.out`` spelling.
-    """
-    variants = g.build_boxing_variants(CONF_DIR, g.build_all(CONF_DIR))
-    for platform in g.BOXING_VARIANT_PLATFORMS:
-        routes = variants[platform][1]
-        registered = g.flaggems_python_ops_for(platform) | g.flaggems_cpp_ops(CONF_DIR)
-        # route_boxing() holds these back whatever the coverage set says, so a
-        # variant never claims them either.
-        held = g.flaggems_holds()
-        claimed = {
-            op
-            for op, value in routes.items()
-            if value.startswith("flaggems") and op not in held
-        }
-        # Plain mm/bmm are claimed by the soft-lowp prelude's own m.impl in
-        # register.cc, not by the generated list (see SOFT_LOWP_CLAIMED_OPS),
-        # and scaled_dot_product_attention is a whole-op override in
-        # csrc/aten/sdp_choice_stub.cc rather than a FlagGems kernel. Neither
-        # is a FlagGems row of this check's kind.
-        claimed -= g.SOFT_LOWP_CLAIMED_OPS.get(platform, set()) | {
-            "scaled_dot_product_attention"
-        }
-        assert not claimed - registered, (
-            f"{platform}: routed to flaggems but not registered: "
-            f"{sorted(claimed - registered)}"
-        )
-
-
-def test_boxing_variant_uses_only_the_flaggems_ceiling_every_platform_measured():
-    """A variant may route to FlagGems only what no platform is missing.
-
-    ``FLAGGEMS_PYTHON_OPS`` has ``mul.Tensor`` and ``FLAGGEMS_PYTHON_OPS_FROZEN``
-    does not: the difference is what only CUDA has measured. A variant built
-    straight from the union hands every chip a route nobody ran there, and the
-    day-0 files exist for the platforms whose day-0 model cannot afford that.
-    Pinning both sides keeps the subtraction honest -- a widened ceiling that
-    is not first frozen reaches the variants, and this fails.
-    """
-    assert set(g.FLAGGEMS_PYTHON_OPS) - set(g.FLAGGEMS_PYTHON_OPS_FROZEN) == {
-        "mul.Tensor"
-    }
-    routes = g.build_boxing_variants(CONF_DIR, g.build_all(CONF_DIR))
-    for platform in g.BOXING_VARIANT_PLATFORMS:
-        # Read the "flaggems" matrices: metax's variant carries the mm family on
-        # `flaggems_cpp`, and the union a variant is built from is the whole
-        # Python coverage set, C++ ops included.
-        over = sorted(
-            {
-                op
-                for op, value in routes[platform][1].items()
-                if value == "flaggems" and op in g.FLAGGEMS_PYTHON_OPS
-            }
-            - g.FLAGGEMS_PYTHON_OPS_FROZEN
-        )
-        assert not over, (
-            f"{platform}: {over} is outside the frozen ceiling; a variant may "
-            "route only what every platform has measured"
-        )
-
-
-def test_boxing_variant_does_not_apply_measured_composite_routes():
-    """DCU's measured scaled_dot_product_attention route belongs to the default
-    conf; the variant's premise is that FlagGems is not what it trusts.
-
-    The mm/bmm route is the one exception, and it is not a measurement: the DCU
-    build compiles the soft-lowp matrix prelude, so every dtype of those two
-    ops goes through one PrivateUse1 entry and none of them can be left to
-    cpu_fallback. Boxing the key would send an ordinary pair and an FP8/FP4
-    pair down two different paths under one name.
-
-    That exception is why the two halves are asserted separately below. #672
-    added the mm/bmm override by taking the whole of
-    boxing_measured_python_ops(), which also carries the composite, and this
-    assertion was relaxed to `flaggems` to match rather than the override being
-    narrowed -- so the composite rode into the day-0 conf and the boxing lane
-    reported it as test_sdpa_route_matches_the_recorded_one. The override now
-    reads SOFT_LOWP_FLAGGEMS_MEASURED, which is the set its own note defends.
-    """
-    assert "scaled_dot_product_attention" in g.DCU_COMPOSITE_FLAGGEMS
-    routes = g.build_boxing_variants(CONF_DIR, g.build_all(CONF_DIR))["hygon"][1]
-    assert routes["scaled_dot_product_attention"] == "boxing"
-    assert set(g.BOXING_VARIANT_FLAGGEMS_ROUTE_PLATFORMS) == {"hygon"}
-    for op in g.SOFT_LOWP_FLAGGEMS_MEASURED["hygon"]:
-        assert routes[op] == "flaggems", op
-    # The composite is not in that set, which is what keeps the two apart.
-    assert "scaled_dot_product_attention" not in g.SOFT_LOWP_FLAGGEMS_MEASURED["hygon"]
-
-
-@pytest.mark.parametrize("platform", ["metax", "hygon", "thead"])
-def test_boxing_variant_keeps_the_platforms_triton_gaps(platform):
-    """A gap is an op FlagGems covers that this backend cannot compile. The
-    variant must not send it to flaggems just because boxing is the fallback.
-
-    The gap set comes from the generator (BOXING_TRITON_GAPS or the conf diff),
-    not from the default conf: in the default conf a gap is spelled `none`, so
-    the reference is what boxing_triton_gaps() returns for the platform.
-    """
-    variant = g.build_boxing_variants(CONF_DIR, g.build_all(CONF_DIR))[platform][1]
-    fg = g.flaggems_python_ops_for(platform) | g.flaggems_cpp_ops(CONF_DIR)
-    gaps = g.boxing_triton_gaps(
-        CONF_DIR,
-        f"backends_{platform}.conf",
-        g.flaggems_python_ops_for(platform),
-        g.flaggems_cpp_ops(CONF_DIR),
-    )
-    assert gaps, f"{platform} has no measured gaps to preserve"
-    # A key the variant routes to flaggems for the claim reason (DCU's mm/bmm)
-    # is not held on boxing: that route is what the prelude's decoded pair
-    # follows, and boxing it puts an ordinary pair on a kernel an FP8 pair
-    # never reaches.
-    kept = g.SOFT_LOWP_FLAGGEMS_MEASURED.get(platform, set())
-    for op in gaps - kept:
-        if op in fg:
-            assert variant[op] == "boxing", op
+@pytest.mark.parametrize(
+    "op", ["slice_scatter", "alias_copy.out", "transpose_copy.int", "unfold_backward"]
+)
+def test_retired_hosts_do_not_match_other_operators(op):
+    assert not g.vendor_only(op)

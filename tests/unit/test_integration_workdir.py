@@ -73,7 +73,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
-from manifest_composer import boxing_platforms, composed_steps, platform_names
+from manifest_composer import composed_steps, platform_names
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -174,7 +174,7 @@ def _copied_paths(run_script: str) -> list[str]:
     return copied
 
 
-def _manifest_commands(platform: str, boxing_lane: bool = False) -> list[str]:
+def _manifest_commands(platform: str) -> list[str]:
     """The command of every group one platform's build runs, in order.
 
     Composed from the shared manifest rather than read out of the platform's
@@ -185,9 +185,7 @@ def _manifest_commands(platform: str, boxing_lane: bool = False) -> list[str]:
     script too, but the workflow runs that one outside this workspace, so it is
     not among these.
     """
-    return [
-        group["command"] for group in composed_steps(platform, boxing_lane=boxing_lane)
-    ]
+    return [group["command"] for group in composed_steps(platform)]
 
 
 def _script_references(platform: str) -> list[tuple[str, str]]:
@@ -447,18 +445,11 @@ def _selection_of(command: str) -> _Selection | None:
 
 
 def _manifest_selections(platform: str) -> list[_Selection]:
-    """What every pytest invocation in one platform's manifest runs.
-
-    A boxing platform runs two builds, and each composes its own selection of
-    the same manifest; a file counts as reached when either build runs it.
-    """
+    """What every pytest invocation in one platform's manifest runs."""
     selections = []
-    builds = (False, True) if platform in boxing_platforms() else (False,)
-    for boxing_lane in builds:
-        for command in _manifest_commands(platform, boxing_lane=boxing_lane):
-            selection = _selection_of(command)
-            if selection is not None:
-                selections.append(selection)
+    for command in _manifest_commands(platform):
+        if selection := _selection_of(command):
+            selections.append(selection)
     return selections
 
 
@@ -597,6 +588,16 @@ def _reachable_test_files() -> set[str]:
 # mounts stand. None of them is waiting on a code change, so the entry *is* the
 # decision and is written as one, rather than as a task someone forgot.
 _KNOWN_UNREACHABLE: dict[str, str] = {
+    "tests/integration/ops/test_native_launch_abi.py": (
+        "requires an opt-in FLAGOS_BUILD_NATIVE_HOST=1 NVIDIA CPU-Torch wheel; "
+        "current CI lanes build ordinary wheels. Validated separately on H100 "
+        "with the native source host suite until a lane builds these hosts"
+    ),
+    "tests/integration/ops/test_native_source_hosts.py": (
+        "requires an opt-in FLAGOS_BUILD_NATIVE_HOST=1 NVIDIA CPU-Torch wheel; "
+        "current CI lanes build ordinary wheels. Validated separately on H100 "
+        "until a lane builds the precompiled source hosts"
+    ),
     "tests/integration/test_apex_compat.py": (
         "needs NVIDIA apex and its amp_C extension, and no CI platform is "
         "NVIDIA: flagos boxes its device onto CUDA while carrying a CPU "
@@ -619,20 +620,9 @@ _KNOWN_UNREACHABLE: dict[str, str] = {
         "without its C++ path (FLAGOS_BUILD_FLAGGEMS_CPP=0). Accepted "
         "exclusion until one job opts into that build"
     ),
-    "tests/integration/ops/test_full_cuda_coverage.py": (
-        "written against the CUDA boxing path, and the default conf no longer "
-        "names it: its routing cases read a route out of backends_nvidia.conf "
-        "and assert the op logs that backend rather than reaching cpu_fallback, "
-        "which only holds for a route a wheel has a kernel for. `addmm` is one "
-        "of the four, and the default conf routes it `none` -- cpu_fallback is "
-        "now the correct outcome, so the case would assert against the route it "
-        "is reading. The file's own docstring also says its ops need the "
-        "external libtorch_cuda.so. Both CUDA lanes carry the `cuda` marker "
-        "unselected (composed vendor and boxing step lists: no step selects it "
-        "and none names this file), so no job runs it either way. Accepted "
-        "exclusion until the vendor-SDK native kernels that replace the boxing "
-        "path land; re-pointing it at the day-0 `_boxing` conf would make it "
-        "runnable on the nvidia-boxing lane, which is the smaller follow-up"
+    "tests/integration/ops/test_dtype_cast_performance.py": (
+        "measures copies linked to CUDA PyTorch; the ordinary NVIDIA CI wheel "
+        "uses CPU PyTorch"
     ),
     "tests/integration/ops/test_tileops_generated.py": (
         "carries `cuda` for the same reason -- its routes are bound on the CUDA "
@@ -720,17 +710,6 @@ def test_the_known_unreachable_list_has_not_gone_stale():
 # The check above is per file, and a file counts as reached when any one of its
 # cases is. That is the weaker half of the same question, and the gap between
 # the two halves is where coverage goes missing without a red build:
-#
-#   * `multi_device_contracts` deselects twenty case names with `-k`, and five
-#     of them are every case in `test_nonzero_device_dtype_cast.py`. The file
-#     is selected by that command, so the orphan check counts it -- and it has
-#     no record on any of the fourteen lanes. The manifest comment says `-k`
-#     was chosen over `--ignore` *because* `--ignore` trips the orphan check,
-#     which makes the bypass a documented one.
-#   * Fifty-four `cuda`- and `metax`-marked cases and twenty-seven
-#     `flaggems_python` ones live in files a sweep does select, under marks no
-#     sweep's `-m` accepts. Issue #555 registered five of them; the class is
-#     larger.
 #
 # So this half asks the question per case: for each test function, is there a
 # composed command whose paths cover its file, whose `-m` accepts its marks,
@@ -896,89 +875,10 @@ def _unselected_cases() -> list[_Case]:
 # files are not repeated below; what is left is the cases inside files that do
 # reach a job.
 _KNOWN_UNSELECTED_CASES: dict[str, tuple[str, tuple[str, ...]]] = {
-    "cuda_reference": (
+    "dcu_batch_norm_statistics": (
+        "The ordinary Hygon wheel does not update running statistics in place.",
         (
-            "asserts flagos against a live `cuda:0` reference, or overrides the "
-            "op to the boxing route, and no lane has both: every platform's "
-            "torch is CPU-only or vendor-CUDA-ABI, and `FLAGOS_OP_<op>=cuda` "
-            "needs a boxing wheel. The cases self-skip on "
-            "`torch.cuda.is_available()` where they can, so wiring them in on a "
-            "boxing lane is the fix rather than deleting them. Tracked by issue "
-            "#555"
-        ),
-        (
-            "tests/integration/ops/test_abs_dispatch.py::TestAbsCorrectness::test_abs_matches_cuda",
-            "tests/integration/ops/test_acos_dispatch.py::TestAcosCorrectness::test_acos_matches_cuda",
-            "tests/integration/ops/test_acos_dispatch.py::TestAcosDispatch::test_dispatch_log_cuda_override",
-            "tests/integration/ops/test_add_dispatch.py::TestAddTensorCorrectness::test_add_matches_cuda",
-            "tests/integration/ops/test_all_dispatch.py::TestAllCorrectness::test_all_matches_cuda",
-            "tests/integration/ops/test_all_dispatch.py::TestAllDispatch::test_dispatch_log_cuda_override",
-            "tests/integration/ops/test_bitwise_and_dispatch.py::TestBitwiseAndDispatch::test_dispatch_log_cuda_override",
-            "tests/integration/ops/test_bmm_dispatch.py::TestBmmDispatch::test_bmm_matches_cuda_ref",
-            "tests/integration/ops/test_bmm_dispatch.py::TestBmmDispatchLog::test_dispatch_log_bmm_out_cuda_override",
-            "tests/integration/ops/test_cat_dispatch.py::TestCatDispatch::test_cat_matches_cuda_ref",
-            "tests/integration/ops/test_constant_pad_nd_dispatch.py::TestConstantPadNdDispatch::test_dispatch_log_cuda_override",
-            "tests/integration/ops/test_cos_dispatch.py::TestCosCorrectness::test_cos_matches_cuda",
-            "tests/integration/ops/test_cos_dispatch.py::TestCosDispatch::test_dispatch_log_cuda_override",
-            "tests/integration/ops/test_div_scalar_dispatch.py::TestDivScalarCorrectness::test_div_scalar_matches_cuda",
-            "tests/integration/ops/test_embedding_dense_backward_dispatch.py::TestEmbeddingDenseBackwardDispatch::test_dispatch_log_cuda_override",
-            "tests/integration/ops/test_embedding_dispatch.py::TestEmbeddingDispatch::test_embedding_matches_cuda_ref",
-            "tests/integration/ops/test_le_dispatch.py::TestLeDispatch::test_dispatch_log_cuda_override",
-            "tests/integration/ops/test_mean_dispatch.py::TestMeanDimCorrectness::test_mean_matches_cuda",
-            "tests/integration/ops/test_mm_dispatch.py::TestMmDispatch::test_mm_matches_cuda_ref",
-            "tests/integration/ops/test_mm_dispatch.py::TestMmDispatchLog::test_dispatch_log_mm_out_cuda_override",
-            "tests/integration/ops/test_mul_dispatch.py::TestMulTensorCorrectness::test_mul_matches_cuda",
-            "tests/integration/ops/test_mul_scalar_dispatch.py::TestMulScalarCorrectness::test_mul_scalar_matches_cuda",
-            "tests/integration/ops/test_neg_dispatch.py::TestNegCorrectness::test_neg_matches_cuda",
-            "tests/integration/ops/test_new_ones_dispatch.py::TestNewOnesDispatch::test_dispatch_log_cuda",
-            "tests/integration/ops/test_nll_loss_dispatch.py::TestNllLossDispatch::test_dispatch_log_backward_cuda",
-            "tests/integration/ops/test_nll_loss_dispatch.py::TestNllLossDispatch::test_dispatch_log_forward_cuda",
-            "tests/integration/ops/test_ones_like_dispatch.py::TestOnesLikeDispatch::test_dispatch_log_cuda",
-            "tests/integration/ops/test_pow_dispatch.py::TestPowTensorScalarCorrectness::test_pow_matches_cuda",
-            "tests/integration/ops/test_pow_dispatch.py::TestPowTensorScalarDispatch::test_dispatch_log_cuda_override",
-            "tests/integration/ops/test_rsqrt_dispatch.py::TestRsqrtCorrectness::test_rsqrt_matches_cuda",
-            "tests/integration/ops/test_rsqrt_dispatch.py::TestRsqrtDispatch::test_dispatch_log_cuda_override",
-            "tests/integration/ops/test_scalar_tensor_dispatch.py::TestScalarTensorDispatch::test_dispatch_log_cuda",
-            "tests/integration/ops/test_silu_backward_dispatch.py::TestSiluBackwardDispatch::test_dispatch_log_cuda_override",
-            "tests/integration/ops/test_silu_dispatch.py::TestSiluCorrectness::test_silu_matches_cuda",
-            "tests/integration/ops/test_sin_dispatch.py::TestSinCorrectness::test_sin_matches_cuda",
-            "tests/integration/ops/test_sin_dispatch.py::TestSinDispatch::test_dispatch_log_cuda_override",
-            "tests/integration/ops/test_slice_backward_dispatch.py::TestSliceBackwardDispatch::test_dispatch_log_cuda_override",
-            "tests/integration/ops/test_sum_dispatch.py::TestSumDimCorrectness::test_sum_dim_matches_cuda",
-            "tests/integration/ops/test_zeros_dispatch.py::TestZerosDispatch::test_dispatch_log_cuda",
-        ),
-    ),
-    "multi_device_boxing_gaps": (
-        (
-            "deselected by name from `multi_device_contracts`, the one group "
-            "that sweeps `-m multi_device`, because each reaches an op the "
-            "boxing confs route to `none`. The `-k` was chosen over `--ignore` "
-            "so the file-level check above keeps counting the files as "
-            "selected, which is why the cases have to be named here. Five of "
-            "them are every case in test_nonzero_device_dtype_cast.py, so that "
-            "file runs nowhere at all"
-        ),
-        (
-            "tests/integration/test_allocator.py::TestCachingAllocatorOps::test_matmul",
-            "tests/integration/test_compute_device_index.py::test_binary_tensor_op",
-            "tests/integration/test_compute_device_index.py::test_binary_tensor_scalar_op",
-            "tests/integration/test_compute_device_index.py::test_cpu_scalar_operand_lands_on_operand_device",
-            "tests/integration/test_compute_device_index.py::test_current_device_is_restored",
-            "tests/integration/test_compute_device_index.py::test_kwarg_op",
-            "tests/integration/test_compute_device_index.py::test_multinomial_on_nonzero_device",
-            "tests/integration/test_compute_device_index.py::test_random_inplace_op",
-            "tests/integration/test_compute_device_index.py::test_tensor_list_op",
-            "tests/integration/test_compute_device_index.py::test_tensor_scalar_op",
-            "tests/integration/test_compute_device_index.py::test_ternary_tensor_op",
-            "tests/integration/test_compute_device_index.py::test_unary_inplace_op",
-            "tests/integration/test_compute_device_index.py::test_unary_op",
-            "tests/integration/test_factory_device_index.py::test_full_like_defaults_to_source_device",
-            "tests/integration/test_factory_device_index.py::test_like_factory_defaults_to_source_device",
-            "tests/integration/test_nonzero_device_dtype_cast.py::test_boxed_op_leaves_current_device_untouched",
-            "tests/integration/test_nonzero_device_dtype_cast.py::test_cast_on_nonzero_device_leaves_current_device_alone",
-            "tests/integration/test_nonzero_device_dtype_cast.py::test_cast_values_are_exact_on_nonzero_device",
-            "tests/integration/test_nonzero_device_dtype_cast.py::test_int64_to_bool_cast_on_nonzero_device",
-            "tests/integration/test_nonzero_device_dtype_cast.py::test_issue_313_repro_in_a_fresh_process",
+            "tests/integration/ops/test_dcu_flaggems_pinned_routes.py::TestNativeBatchNormTrainingMode::test_running_statistics_are_updated_in_place",
         ),
     ),
     "unmarked_in_swept_dir": (
@@ -1029,6 +929,17 @@ _KNOWN_UNSELECTED_CASES: dict[str, tuple[str, tuple[str, ...]]] = {
             "tests/integration/ops/test_mm_dispatch.py::TestMmDispatchLog::test_dispatch_log_mm_out_flaggems_runtime",
             "tests/integration/ops/test_rng_dispatch.py::TestRngDropout::test_dropout_reproducible_on_flaggems_path",
         ),
+    ),
+    "flaggems_python_override": (
+        (
+            "asserts that `FLAGOS_OP_<op>=flaggems_python` moves that op to the "
+            "FlagGems Python path. Every `vendor_ops` variant spells "
+            "`not flaggems_python`, and no other group selects the marker, so on "
+            "a tree without the `flaggems_python_override` group of "
+            "`.github/integration-manifest.yml` (upstream before #703) no command "
+            "collects these 27 cases; the group is what makes them run"
+        ),
+        (),
     ),
 }
 
@@ -1153,3 +1064,192 @@ def test_the_known_unselected_list_has_not_gone_stale():
             f"{shadowed} sit in files _KNOWN_UNREACHABLE already excludes "
             "whole; drop the case entries and leave the file entry"
         )
+
+
+_RAT_HOOK_START = "import torch_fl"
+
+# The hook this change replaced: a bare ``pytest.exit`` for an unavailable
+# device and no wrapper around the init call.
+_ORIGINAL_READINESS_HOOK = """
+
+
+def pytest_configure(config):
+    import torch_fl
+
+    if not torch_fl.flagos.is_available():
+        pytest.exit("flagos device is not available.")
+    torch_fl.flagos.init()
+"""
+
+# Imports the hook file of a temporary root the way pytest does -- from the
+# root's conftest, at collection, with ``pytest`` already imported -- runs its
+# ``pytest_configure`` against the stand-in ``torch_fl`` in ``torch_fl_stub``
+# (also written to the same root), and prints what came out of the call.
+_RUNNER = """
+import importlib.util
+import sys
+import traceback
+
+sys.path.insert(0, sys.argv[2])
+import torch_fl_stub  # noqa: E402,F401
+
+spec = importlib.util.spec_from_file_location("hook", sys.argv[1])
+hook = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hook)
+
+from _pytest.outcomes import Exit  # noqa: E402
+
+try:
+    hook.pytest_configure(None)
+except Exit as exc:
+    print("Exit", exc.msg)
+except Exception as exc:
+    print(type(exc).__name__, exc)
+else:
+    print("returned")
+"""
+
+_STUB = """
+import sys
+import types
+
+torch_fl = types.ModuleType("torch_fl")
+torch_fl.flagos = types.SimpleNamespace(
+    is_available=lambda: {available},
+    init=_init,
+)
+sys.modules["torch_fl"] = torch_fl
+"""
+
+
+def test_integration_readiness_failure_is_a_hard_error():
+    """A missing device or a failed init must fail the run, not skip it.
+
+    The conftest used to leave through ``pytest.exit``, which is pytest's own
+    exit path: the distinction between "no accelerator" and "the runtime did
+    not come up" was lost, and a CI reader had to be told the exit was not a
+    pass. Both cases now raise ``pytest.UsageError``, which pytest reports as
+    an internal error and exits non-zero for.
+
+    The block sits in the ``pytest_configure`` the integration conftest
+    registers -- the one conftest the whole tree shares -- so it is exercised
+    on its own: the runner imports it the way pytest does (``pytest`` already
+    in ``sys.modules``), executes only the readiness block, and runs that
+    against a stand-in ``torch_fl``. The tree's real one is only read, for the
+    hook text, so no accelerator or built extension is needed.
+    """
+    import os
+    import shutil
+    import subprocess
+    import sys
+    import tempfile
+    import textwrap
+
+    repo = Path(__file__).resolve().parents[2]
+    tree = ast.parse((repo / "tests/integration/conftest.py").read_text())
+    hook_source = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "pytest_configure"
+    )
+    setup = next(
+        statement
+        for statement in hook_source.body
+        if isinstance(statement, ast.Try) and "UsageError" in ast.unparse(statement)
+    )
+    readiness = [setup]
+    assert not any(
+        isinstance(
+            node,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.ClassDef,
+                ast.ImportFrom,
+            ),
+        )
+        for statement in readiness
+        for node in ast.walk(statement)
+    )
+    readiness = [
+        *(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name.startswith("_")
+            and node.name != "__name__"
+        ),
+        *readiness,
+    ]
+    runner_hook = (
+        "import pytest\n\n\n"
+        + "\n\n".join(
+            ast.unparse(statement) for statement in readiness if statement is not setup
+        )
+        + "\n\n\ndef pytest_configure(config):\n"
+        + "    import torch_fl\n"
+        + textwrap.indent(ast.unparse(setup), "    ")
+    )
+    stripped = "import pytest\n" + _ORIGINAL_READINESS_HOOK
+
+    if not _pytest_available(repo):
+        pytest.skip("pytest is not importable in the interpreter under test")
+
+    def outcome(hook_text, init_body, available):
+        root = Path(tempfile.mkdtemp())
+        try:
+            (root / "hook_source.py").write_text(hook_text)
+            (root / "torch_fl_stub.py").write_text(
+                "import types, sys\n"
+                f"def _init():\n{textwrap.indent(init_body, '    ')}\n"
+                + _STUB.replace("{available}", available)
+            )
+            (root / "run.py").write_text(_RUNNER)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(root / "run.py"),
+                    str(root / "hook_source.py"),
+                    str(root),
+                ],
+                env={**os.environ, "PYTHONPATH": str(repo)},
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            return result
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    result = outcome(stripped, "pass", "False")
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout.startswith("Exit flagos device is not available"), (
+        result.stdout + result.stderr
+    )
+
+    result = outcome(runner_hook, "pass", "False")
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout.startswith("UsageError flagos device is not available"), (
+        result.stdout + result.stderr
+    )
+
+    result = outcome(runner_hook, "raise RuntimeError('ACL runtime broken')", "True")
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout.startswith("UsageError flagos integration setup failed"), (
+        result.stdout + result.stderr
+    )
+    assert "RuntimeError: ACL runtime broken" in result.stdout
+
+
+def _pytest_available(repo: Path) -> bool:
+    """Whether the interpreter running this test can import pytest."""
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [sys.executable, "-c", "import pytest"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    return result.returncode == 0

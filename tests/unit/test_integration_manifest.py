@@ -37,9 +37,9 @@ import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 from manifest_composer import (
-    boxing_platforms,
     composed_steps,
     composer,
     environment_check,
@@ -80,6 +80,13 @@ _CONFIG_DIR = _REPO / ".github/configs"
 # composition exactly, so wiring a platform in or out is a visible edit here,
 # and the check cannot quietly become a description of a pipeline nobody runs.
 _KNOWN_GAPS = {
+    "native_source_hosts": tuple(p for p in _PLATFORMS if p != "ascend"),
+    "native_source_hosts_metax": tuple(p for p in _PLATFORMS if p != "metax"),
+    "native_source_hosts_hygon": tuple(p for p in _PLATFORMS if p != "hygon"),
+    "nvidia_host_programs": tuple(p for p in _PLATFORMS if p != "nvidia"),
+    "nvidia_strict_tensor_composition": tuple(p for p in _PLATFORMS if p != "nvidia"),
+    "nvidia_native_training": tuple(p for p in _PLATFORMS if p != "nvidia"),
+    "cuda_flaggems_mul": tuple(p for p in _PLATFORMS if p != "nvidia"),
     "iluvatar_runtime": (
         "apple",
         "ascend",
@@ -103,6 +110,9 @@ _KNOWN_GAPS = {
         "thead",
     ),
     "vendor_ops": ("apple",),
+    "reference_ops": tuple(
+        p for p in _PLATFORMS if p not in {"hygon", "metax", "nvidia", "thead"}
+    ),
     "multi_device_contracts": (
         "apple",
         "ascend",
@@ -225,48 +235,13 @@ _KNOWN_GAPS = {
 }
 
 
-# The platforms that run two builds: their vendor build and the CUDA-boxing
-# build of the same wheel. Written out for the same reason as _PLATFORMS: the
-# lane set is a decision, and a config that dropped `boxing_lane: true` should
-# fail here rather than quietly halve the coverage below.
-_BOXING = ("hygon", "metax", "nvidia", "thead")
-
-
 def _entries() -> list[dict]:
     """The manifest's entries, in the order they run."""
     return manifest()["steps"]
 
 
-def _assigned(build: str = "vendor") -> dict[str, set[str]]:
-    """Each step id mapped to the platforms that run it, as composed.
-
-    ``build`` is one of a boxing platform's two builds; a shared step composes
-    into both, so the vendor build is the one to read a platform's step list
-    from.
-    """
-    by_build = composer.validate_manifest(
-        manifest(), platform_names(), boxing_platforms()
-    )[2]
-    return {step_id: lanes[build] for step_id, lanes in by_build.items()}
-
-
-def _expected_entry(platform: str, entry: dict, boxing_lane: bool = False) -> bool:
-    """Whether one manifest entry composes into this platform's given build.
-
-    A `.<platform>`-scoped id is that platform's boxing build; an entry with
-    `boxing_variant: [<platform>]` runs on that platform's boxing build
-    instead of its vendor build; `vendor_only` is the vendor build's own; and
-    every other entry runs on both builds.
-    """
-    if "." in entry["id"]:
-        return entry["id"].split(".", 1)[1] == platform and boxing_lane
-    if platform not in (entry.get("platforms") or _PLATFORMS):
-        return False
-    if entry.get("vendor_only"):
-        return not boxing_lane
-    if platform in (entry.get("boxing_variant") or ()):
-        return boxing_lane
-    return True
+def _assigned() -> dict[str, set[str]]:
+    return composer.validate_manifest(manifest(), platform_names())[2]
 
 
 def _environment_entry() -> dict:
@@ -317,14 +292,12 @@ def test_only_platform_configs_live_in_the_config_directory():
 
 def test_the_manifest_composes_at_all():
     """A reader that found nothing would make every check below vacuous."""
-    steps, seen_order, assigned, _named = composer.validate_manifest(
-        manifest(), platform_names(), boxing_platforms()
+    steps, seen_order, assigned = composer.validate_manifest(
+        manifest(), platform_names()
     )
     assert steps and seen_order and assigned
     assert set(seen_order) == set(assigned)
-    for by_build in assigned.values():
-        assert set(by_build) == {"vendor", "boxing"}
-        assert all(by_build.values()), "a step id was composed for no build"
+    assert all(assigned.values())
 
 
 def test_the_manifest_still_records_which_steps_are_not_universal():
@@ -345,24 +318,13 @@ def test_the_manifest_still_records_which_steps_are_not_universal():
     assert len(_assigned()) < len(steps)
 
 
-@pytest.mark.parametrize(
-    "platform, boxing_lane",
-    [
-        (platform, boxing_lane)
-        for platform in _PLATFORMS
-        for boxing_lane in ((False, True) if platform in _BOXING else (False,))
-    ],
-)
-def test_each_platform_runs_the_manifest_in_manifest_order(platform, boxing_lane):
-    """Order is the manifest's for every platform, and nothing is added or lost.
-
-    A boxing platform is checked on both of its builds: they run the same
-    groups in the same order, and differ only in which entry of a step each
-    build selected -- that selection is the point of the second lane.
-    """
-    composed = composed_steps(platform, boxing_lane=boxing_lane)
+@pytest.mark.parametrize("platform", _PLATFORMS)
+def test_each_platform_runs_the_manifest_in_manifest_order(platform):
+    composed = composed_steps(platform)
     expected = [
-        entry for entry in _entries() if _expected_entry(platform, entry, boxing_lane)
+        entry
+        for entry in _entries()
+        if platform in (entry.get("platforms") or _PLATFORMS)
     ]
     assert [group["command"] for group in composed] == [
         entry["command"] for entry in expected
@@ -373,26 +335,110 @@ def test_each_platform_runs_the_manifest_in_manifest_order(platform, boxing_lane
     ]
 
 
-@pytest.mark.parametrize("platform", _BOXING)
-def test_a_boxing_platform_runs_the_same_groups_on_both_builds(platform):
-    """The two builds differ in what a group selects, not in which groups run.
+@pytest.mark.parametrize("platform", ("hygon", "metax", "nvidia", "thead"))
+def test_portable_operator_contracts_run_on_the_ordinary_wheel(platform):
+    groups = [g for g in composed_steps(platform) if g["manifest_id"] == "vendor_ops"]
+    assert len(groups) == 1
+    assert "main_ops" in groups[0]["command"]
+    assert "not cuda" not in groups[0]["command"]
 
-    A group that only one build ran would be coverage nobody sees the other
-    half of: the boxing build is the same model suite, built the other way.
-    `vendor_ops` is the one step whose entry names its build, so it is the one
-    group the vendor build does not run.
-    """
-    vendor = composed_steps(platform)
-    boxing = composed_steps(platform, boxing_lane=True)
-    # `vendor_ops` is the step whose entry names its build (`boxing_variant`):
-    # the vendor build's own selection cannot answer the boxing conf, so that
-    # entry runs on the boxing build and only there. Every other group is the
-    # same entry run on both builds, in the same order.
-    vendor_ids = [group["manifest_id"] for group in vendor]
-    boxing_ids = [group["manifest_id"] for group in boxing]
-    assert vendor_ids.count("vendor_ops") == 0
-    assert boxing_ids.count("vendor_ops") == 1
-    assert [i for i in boxing_ids if i != "vendor_ops"] == vendor_ids
+
+@pytest.mark.parametrize("platform", _PLATFORMS)
+def test_native_host_wheel_is_ready_before_the_common_regression(platform):
+    groups = composed_steps(platform)
+    ids = [group["manifest_id"] for group in groups]
+    assert ids.count("native_host_build") == 1
+    index = ids.index("native_host_build")
+    assert index < ids.index("common_regression")
+    assert ids.count("eager_ops_regression") == 1
+    eager_index = ids.index("eager_ops_regression")
+    assert index < eager_index
+    shared_step = next(
+        step for step in manifest()["steps"] if step["id"] == "eager_ops_regression"
+    )
+    assert groups[eager_index]["command"] == shared_step["command"]
+    assert "tests/integration/test_eager_ops.py" in shared_step["command"]
+    command = groups[index]["command"]
+    mode = "--check-installed" if platform == "apple" else "--test-install"
+    assert command.endswith(f"build_native_hosts_ci.sh {mode}")
+
+
+def test_native_host_evidence_upload_follows_the_plan():
+    workflow = yaml.safe_load(
+        (_REPO / ".github/workflows/integration-tests.yml").read_text()
+    )
+    steps = workflow["jobs"]["integration-tests"]["steps"]
+    upload = next(
+        step
+        for step in steps
+        if step.get("with", {}).get("name", "").startswith("native-host-")
+    )
+    assert (
+        "contains(fromJSON(needs.configuration.outputs.integration_tests).*.group_id, 'native_host_build')"
+        in upload["if"]
+    )
+
+
+@pytest.mark.parametrize("profile", ["pr", "nightly"])
+def test_native_host_programs_run_in_the_default_nvidia_lane(profile):
+    config = platform_config("nvidia")
+    groups = composer.compose(
+        manifest(), config, "nvidia", platform_names(), profile=profile
+    )
+    selected = [g for g in groups if g["manifest_id"] == "nvidia_host_programs"]
+    assert len(selected) == 1
+    assert selected[0]["min_passed"] == 53
+    assert "test_nvidia_host_program.py" in selected[0]["command"]
+    assert "test_nvidia_metadata_views.py" in selected[0]["command"]
+
+
+@pytest.mark.parametrize("profile", ["pr", "nightly"])
+@pytest.mark.parametrize(
+    "vendor,group_id,minimum",
+    [
+        ("ascend", "native_source_hosts", 94),
+        ("metax", "native_source_hosts_metax", 72),
+        ("hygon", "native_source_hosts_hygon", 217),
+    ],
+)
+def test_native_source_hosts_require_the_installed_nonboxing_cohort(
+    profile, vendor, group_id, minimum
+):
+    config = platform_config(vendor)
+    groups = composer.compose(
+        manifest(), config, vendor, platform_names(), profile=profile
+    )
+    selected = [g for g in groups if g["manifest_id"] == group_id]
+    assert len(selected) == 1
+    assert selected[0]["min_passed"] == minimum
+    filename = (
+        "test_hygon_native_hosts.py"
+        if vendor == "hygon"
+        else f"test_native_{vendor}_hosts.py"
+    )
+    assert filename in selected[0]["command"]
+    if vendor == "metax":
+        assert "test_native_metax_qwen_routes.py" in selected[0]["command"]
+    if vendor == "ascend":
+        vendor_ops = next(g for g in groups if g["manifest_id"] == "vendor_ops")
+        assert '"ascend and not native_source_host"' in vendor_ops["command"]
+
+
+def test_ascend_keeps_flaggems_coverage_on_the_installed_wheel():
+    groups = {step["manifest_id"]: step for step in composed_steps("ascend")}
+    config = "${GITHUB_WORKSPACE}/torch_fl/configs/backends_ascend.conf"
+    for group_id, minimum in (("flaggems_ops", 18), ("flaggems_python_override", 22)):
+        assert groups[group_id]["min_passed"] == minimum
+        assert groups[group_id]["environment"] == {"FLAGOS_BACKEND_CONFIG": config}
+    conformance = groups["flaggems_conformance"]
+    assert conformance["min_passed"] == 33
+    default, flaggems = conformance["command"].split(" && ", 1)
+    assert "FLAGOS_BACKEND_CONFIG" not in default
+    assert 'FLAGOS_BACKEND_CONFIG="$GITHUB_WORKSPACE/torch_fl/' in flaggems
+    for name in ("test_flaggems_exclusions.py", "test_flaggems_route_table.py"):
+        path = f"tests/integration/flaggems/{name}"
+        assert path in default
+        assert f"--ignore={path}" in flaggems
 
 
 def test_the_only_substitution_is_the_display_name():
@@ -655,15 +701,12 @@ def test_an_unknown_platform_is_refused():
             platform_config("nvidia"),
             "nvidia_h100",
             platform_names(),
-            boxing=boxing_platforms(),
         )
 
 
 def test_a_platform_config_that_is_not_a_mapping_is_refused():
     with pytest.raises(composer.ManifestError, match="must be a mapping"):
-        composer.compose(
-            manifest(), None, "nvidia", platform_names(), boxing=boxing_platforms()
-        )
+        composer.compose(manifest(), None, "nvidia", platform_names())
 
 
 def test_a_config_without_a_display_name_is_refused():
@@ -671,9 +714,7 @@ def test_a_config_without_a_display_name_is_refused():
     config = platform_config("nvidia")
     del config["display_name"]
     with pytest.raises(composer.ManifestError, match="display_name"):
-        composer.compose(
-            manifest(), config, "nvidia", platform_names(), boxing=boxing_platforms()
-        )
+        composer.compose(manifest(), config, "nvidia", platform_names())
 
 
 def test_a_config_that_omits_the_block_a_step_reads_is_refused():
@@ -681,9 +722,7 @@ def test_a_config_that_omits_the_block_a_step_reads_is_refused():
     config = platform_config("metax")
     config.pop("environment_check")
     with pytest.raises(composer.ManifestError, match="does not define it"):
-        composer.compose(
-            manifest(), config, "metax", platform_names(), boxing=boxing_platforms()
-        )
+        composer.compose(manifest(), config, "metax", platform_names())
 
 
 def test_a_block_stated_as_a_non_mapping_is_refused():
@@ -691,9 +730,7 @@ def test_a_block_stated_as_a_non_mapping_is_refused():
     config = copy.deepcopy(platform_config("metax"))
     config["environment_check"] = "metax"
     with pytest.raises(composer.ManifestError, match="rather than the mapping"):
-        composer.compose(
-            manifest(), config, "metax", platform_names(), boxing=boxing_platforms()
-        )
+        composer.compose(manifest(), config, "metax", platform_names())
 
 
 def test_a_config_whose_expectations_no_running_step_reads_is_refused():
@@ -714,7 +751,6 @@ def test_a_config_whose_expectations_no_running_step_reads_is_refused():
             platform_config("metax"),
             "metax",
             platform_names(),
-            boxing=boxing_platforms(),
         )
 
 
@@ -729,17 +765,40 @@ def test_a_manifest_that_leaves_a_platform_with_no_steps_is_refused():
             platform_config("hygon"),
             "hygon",
             platform_names(),
-            boxing=boxing_platforms(),
         )
 
 
-def test_the_loader_invocation_composes_the_same_groups(tmp_path, capsys):
-    """Exercise the loader's own invocation, not just the functions.
+def test_kunlunxin_group_timeout_preserves_group_selection():
+    config = platform_config("kunlunxin")
+    base = {k: v for k, v in config.items() if k != "integration_group_timeouts"}
+    for profile in composer.SUPPORTED_PROFILES:
+        original = composer.compose(
+            manifest(), base, "kunlunxin", platform_names(), profile
+        )
+        changed = composer.compose(
+            manifest(), config, "kunlunxin", platform_names(), profile
+        )
+        group = next(
+            step
+            for step in original
+            if step["manifest_id"] == "portable_top_level_contracts"
+        )
+        group["environment"] = {"FLAGCICD_CASE_TIMEOUT": "300"}
+        assert changed == original
 
-    `load-platform-config.yml` runs this script with `yq`-produced JSON and
-    takes the stdout as the pipeline's groups; a test that only called
-    `compose()` would not notice a broken CLI.
-    """
+
+@pytest.mark.parametrize(
+    "group_timeouts", [{"unknown": 300}, {"portable_top_level_contracts": 0}]
+)
+def test_group_timeout_rejects_unknown_groups_and_invalid_deadlines(group_timeouts):
+    config = platform_config("kunlunxin")
+    config["integration_group_timeouts"] = group_timeouts
+    with pytest.raises(composer.ManifestError):
+        composer.compose(manifest(), config, "kunlunxin", platform_names())
+
+
+def test_the_composer_json_cli_composes_the_same_groups(tmp_path, capsys):
+    """Keep the standalone JSON inspection CLI consistent with compose()."""
     manifest_json = tmp_path / "manifest.json"
     config_json = tmp_path / "cuda.json"
     manifest_json.write_text(json.dumps(manifest()))
@@ -748,6 +807,8 @@ def test_the_loader_invocation_composes_the_same_groups(tmp_path, capsys):
     assert (
         composer.main(
             [
+                "--profile",
+                "nightly",
                 "--platform",
                 "nvidia",
                 "--manifest",
@@ -777,6 +838,8 @@ def test_the_loader_refuses_a_platform_with_no_config(tmp_path, capsys):
     assert (
         composer.main(
             [
+                "--profile",
+                "nightly",
                 "--platform",
                 "nvidia_h100",
                 "--manifest",

@@ -194,8 +194,16 @@ All commits should follow this format:
 
 <body>
 
-Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+Co-Authored-By: <harness> (<model>) <email>
 ```
+
+For AI-assisted commits, use the actual harness and model that produced the
+change. Include one trailer per contributing harness and model pair. Use the
+provider's documented attribution email when available. If the email is
+unknown, use `AI-Assisted-By: <harness> (<model>)` instead. Omit an unknown
+model name instead of guessing. Never copy the
+example's attribution unless it matches the current session. Human-only
+commits omit AI attribution.
 
 **Valid types:**
 - `feat:` - New feature
@@ -219,7 +227,7 @@ Tested: pytest tests/integration/test_profiler.py - all pass
 
 Fixes #123
 
-Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+AI-Assisted-By: Codex (GPT-6)
 ```
 
 ## Code Quality Requirements
@@ -265,7 +273,7 @@ per-operator kernels.
   the required runtime behavior. The PR must document that concrete limitation
   and receive explicit human approval before the handwritten implementation is
   added.
-- CUDA-compatible platforms may follow their existing CUDA boxing/codegen path;
+- CUDA-compatible platforms may reuse the shared operator code generators;
   this rule does not require vendor-specific native kernels for them.
 
 ## Testing Requirements
@@ -280,6 +288,12 @@ per-operator kernels.
   - `@pytest.mark.ascend` - Ascend NPU specific
   - `@pytest.mark.flaggems` - FlagGems backend required
 
+Use shared cases for new operator and runtime regressions across chips.
+Parameterize inputs, dtypes, layouts, and launch ABI data in the shared test.
+Place eager operator checks in `tests/integration/test_eager_ops.py` and use
+the installed wheel's capabilities to determine applicability. Run the same
+suite on each hardware lane.
+
 ### Verification Before Completion
 
 After implementing changes:
@@ -289,11 +303,30 @@ After implementing changes:
 4. Manually verify the fix/feature works
 5. Check that no debug code remains (no print statements, TODOs)
 
+### Cross-platform PR acceptance
+
+Every PR must pass hardware CI on its final revision across all ten lanes.
+Link the full run with the required `PR hardware parity` check. The lanes are
+Apple (MPS), Ascend, Enflame (GCU), Hygon (DCU), Iluvatar, Kunlunxin, MetaX,
+Moore Threads (MUSA), NVIDIA (CUDA), and T-Head (PPU).
+
+Every fix and feature must work on all ten lanes. Add or reuse a shared
+regression in `tests/integration/common/` that exercises the affected behavior
+on each platform's installed wheel. Use the same inputs, PyTorch reference,
+assertions and operation- and dtype-appropriate numerical tolerances. Check
+the parts of the contract that the change affects, including shape, dtype,
+device, errors, mutations and gradients. Platform-specific tests may
+supplement the shared regression.
+
+The gate checks the same test inventory and requires every common case to
+pass on every lane. A skipped, xfailed, cancelled or missing result blocks
+acceptance.
+
 ## Platform Considerations
 
 When making changes, consider impact on all platforms:
 - **CUDA** - Primary development platform
-- **MetaX** - Boxing mode (reuses CUDA kernels)
+- **MetaX** - MACA runtime, FlagGems, and optional native-host precision
 - **Ascend** - ACL-based backend
 - **PPU** - CUDA-compatible via PPU SDK
 
@@ -358,7 +391,7 @@ so older scripts and docs keep working.
 The **wheel filename** keeps the SDK segment (`+cuda13.3`, `+dtk2604`,
 `+maca3.8.1.3`, `+ppu2.0.0`): that is the build variant, it is what every
 published `flagtree`/`torch_fl` artifact on `resource.flagos.net` uses, and the
-lane already carries the vendor. `FLAGOS_BUILD_BOXING`-style switches and
+lane already carries the vendor. Kernel build switches and
 `Backend` spellings follow the same rule: a name a user types resolves either
 half; a name the tree produces is the vendor.
 
@@ -373,7 +406,7 @@ test_platform_vendor_naming.py` enforces this.
 Do not introduce a third spelling. A new platform declares both a `vendor` and
 an accelerator id, and the vendor must equal its `pypi_lane` where it publishes.
 
-### Default confs never route boxing
+### Configured operator routes
 
 Every default `torch_fl/configs/backends_<platform>.conf`, on every chip, may
 only use these keys: `flaggems` / `flaggems_cpp`, `tileops`, the platform's own
@@ -385,82 +418,96 @@ nor the legacy `cuda` spelling of it.
   the only allowed outcome is `none`, which reaches `cpu_fallback`. A `boxing`
   entry would hide the missing route behind the vendor's borrowed CUDA kernel and
   report coverage the vendor + FlagGems story does not have.
-- A CUDA-ABI platform with no native operator library of its own (NVIDIA, MetaX,
+- A CUDA-ABI platform with no native operator library of its own (MetaX,
   Hygon DCU, T-Head PPU on this tree) therefore has no vendor key in its default
   conf: everything FlagGems does not cover is `none`.
+- The optional NVIDIA native-host precision module is a dtype-scoped exception
+  policy, not a default-conf coverage claim. Generate its entries from
+  `scripts/codegen/native_host_policy.py`; require measured published-wheel
+  failures, paired vendor precision/performance evidence and an explicit removal
+  condition. `nvidia` names this native slot. Do not expand a measured dtype
+  exception into an unmeasured
+  vendor fallback or change the default conf to imply general native coverage.
+  Backend selection must be explicit in the generated conf, for example
+  `mm = flaggems; BFloat16:nvidia`. A dtype clause applies only when an input
+  matches and its target kernel is registered; otherwise the base route applies.
+  Registering a vendor entry must never install a separate routing policy in
+  Dispatcher. An explicit FlagGems config/env override removes the conditions.
+  `codegen_ops.py --native-routes-only` refreshes NVIDIA's dtype clauses without
+  rediscovering its FlagGems coverage; `--check-native-routes` checks staleness.
+  Keep precision exceptions and published source choices in that single build
+  policy. Generate ABI catalogs into wheel manifests; do not duplicate the
+  policy or its generated catalog as source JSON under `torch_fl/native_host/`.
+- The optional Hygon native-host precision module follows the same measured
+  dtype policy in `scripts/codegen/native_host_policy.py`. Its HCU entries call
+  published DTK numerical implementations directly on PrivateUse1 storage and
+  the current HIP stream. They never retag a tensor or redispatch to CUDA.
+  Generate their schema catalog with `codegen_native_vendor.py --vendor hygon`;
+  retain only exceptions whose individual removal fails the paired vendor logit
+  gate. A Hygon vendor clause is not a general fallback or a boxing alias.
 - `scripts/codegen/gen_vendor_confs.py` enforces this — `build_all()` exits if any
   default conf would emit `boxing`/`cuda`. Do not relax that check; if a route is
   wrong, fix the route.
-- The only place a `boxing` key may appear is the opt-in day-0 file below.
+- The former `boxing` route and its `cuda` alias raise a migration error.
 
-### Day-0 boxing confs
+### ATen operator registration
 
-`torch_fl/configs/backends_<platform>_boxing.conf` is a **temporary**,
-boxing-only routing table for a CUDA-compatible platform — one that can
-re-dispatch PrivateUse1 to CUDA through the vendor's own `libtorch` (via
-`DeviceBoxingGuard`). Today that is NVIDIA (`cuda`), MetaX (`metax`), Hygon DCU
-(`dcu`) and the T-Head PPU (`ppu`). Its only purpose is **day-0 model bring-up**: a
-model whose ops FlagGems does not cover yet runs on the vendor's real CUDA-ABI
-kernels instead of falling back to CPU per op, so bringing up a new model does
-not wait on a FlagGems or vendor-native kernel for every op in it.
+Declare the generated PrivateUse1 registration fragments in the platform's
+`registration` entry in `cmake/flagos_platforms.json`. CMake resolves the
+fragments into `register_ops.inc` in the build directory. The routing generator
+reads the same platform entry to determine native coverage. Keep generated
+claims in the backend's code generator so `register.cc` can include the selected
+fragments inside its shared `TORCH_LIBRARY_IMPL(aten, PrivateUse1, m)`.
+Add a handwritten claim only for logic the generated wrappers cannot express.
 
-Rules for these files:
+### Runtime operator routing
 
-- **They are not the default.** Each platform's default conf stays
-  `backends_<platform>.conf` (FlagGems-primary + measured gaps), and a wheel's
-  import-time selection never picks a `_boxing` file. The user opts in explicitly:
-  `FLAGOS_BACKEND_CONFIG=<install>/torch_fl/configs/backends_<platform>_boxing.conf`
-  on a boxing build (`FLAGOS_BUILD_BOXING=1`).
-- **Generated, never hand-edited.** They come from
-  `scripts/codegen/gen_vendor_confs.py` (`BOXING_VARIANT_PLATFORMS`), same as the
-  default confs; `--check` covers them. A hand edit is overwritten on the next
-  regeneration.
-- **FlagGems + boxing only.** The variant routes `flaggems` (and `flaggems_cpp`
-  where the platform compiles that slot) and puts `boxing` behind everything else.
-  Measured composite routes (for example `scaled_dot_product_attention` on DCU) are
-  deliberately *not* applied — the file's premise is that FlagGems is not what a
-  day-0 model is trusted to.
-- **Do not extend the platform list casually.** Adding a row is a statement that
-  the platform needs a day-0 escape hatch and a boxing wheel exists for it. It is
-  not a way to make an operator test pass, and it is not a substitute for
-  implementing the vendor or FlagGems route.
-- **They go away.** Once a platform's vendor-native + FlagGems routes cover the
-  day-0 models, its `_boxing` conf and its `BOXING_VARIANT_PLATFORMS` row are
-  deleted. Do not build anything on their continued existence: no CI lane, no
-  documentation, no test may depend on `backends_<platform>_boxing.conf` being
-  present.
+`csrc/aten/route.h` and `csrc/aten/route.cc` own the loaded route table. Declare
+each backend's conf key, kernel set and compatible log spelling in the route
+metadata. Keep legacy keys accepted where existing configs and environment
+overrides use them. `Dispatcher` selects a registered kernel from the route
+entry and call arguments.
 
-### The two CI lanes of a boxing platform
+### Native-host source layout
 
-NVIDIA, Hygon DCU, MetaX and the T-Head PPU each run **two** integration lanes:
-`<platform>` builds and tests the default (vendor + FlagGems) wheel, and
-`<platform>-boxing` builds and tests the CUDA-boxing wheel of the same source.
-The second lane is opted into by `boxing_lane: true` in `.github/configs/<p>.yml`
-and always runs alongside the first; do not add a way to schedule one alone.
+Shared native-host C++ lives in `csrc/native_host/`. Each backend keeps its
+device launcher in `backends/<vendor>/launch.cc`, with a generated
+`precision.cc` beside it when the backend has measured dtype exceptions.
+Wheel builds mirror the selected launch ABI sources under
+`torch_fl/native_host/csrc/` for fingerprint verification. The `_C` extension
+stub and `torch_bindings` sources belong in `csrc/bindings/`.
 
-Rules for these lanes:
+Native-host Python adapters implement `BackendInterface` and declare their
+published driver and launch metadata in `BackendConfig`. The shared builder
+and driver installer own the common steps. Override a lifecycle or binding
+hook when the published backend requires a different operation. Device and
+stream management use the existing PyTorch `PrivateUse1` integration.
 
-- **One manifest, two selections.** The boxing lane composes the same
-  `.github/integration-manifest.yml` groups in the same order. A step whose
-  selection differs per build is spelled per build, on the same entry: list the
-  platforms in `boxing_variant` (`boxing_variant: [nvidia]`), and that entry then
-  runs on their boxing build instead of their vendor build. `vendor_only: true`
-  marks the other half -- a step that asserts routing only the vendor build can
-  have. The composer runs one build per job; `validate_manifest` refuses a boxing
-  platform that left one of these unscoped.
-- **Two expectation blocks.** `.github/configs/<p>.yml` states
-  `environment_check` for the vendor lane and `boxing_environment_check` for the
-  boxing lane. The loader hands the boxing block to the environment step in place
-  of the vendor one; the hook asserts the build record (`torch_fl/_build_config.py`)
-  carries `boxing` in `KERNELS` on the boxing lane and not on the vendor lane.
-- **The hook reads `BOXING_LANE`.** `set_env_<platform>.sh` sets
-  `FLAGOS_BUILD_BOXING=1` and `FLAGOS_BACKEND_CONFIG=backends_<platform>_boxing.conf`
-  only when `BOXING_LANE=1`, and the two venvs are separate
-  (`torch-fl-<vendor>-<stage>-boxing`). Do not reintroduce a mode variable the
-  build and the runtime both have to agree on.
-- **Separate artifacts.** The boxing lane publishes as
-  `wheel-<platform>-boxing` (`load-platform-config.yml` appends the suffix) so a
-  release's two builds cannot overwrite each other.
+### Native-host routing confs
+
+The experimental MetaX native-host wheel stages the measured routes in
+`configs/backends_metax.conf`. `gen_vendor_confs.py` derives this file from the
+ordinary platform table at build time. `codegen_flaggems_register.py` uses
+the same routing policy to generate additional claims for `FLAGOS_NATIVE_HOSTS`.
+An in-place build writes its generated conf under `torch_fl/lib/` to preserve
+the checked-in default. The build record identifies the staged path.
+Native activation must reject numerical CPU fallback and report a missing
+recorded conf at import.
+With `FLAGOS_BUILD_VENDOR=1`, this opt-in build may use measured BF16 SDK matrix
+entries generated by `codegen_metax_native_precision.py`. Their dtype clauses
+belong only to the native conf. Keep the policy in `native_host_policy.py`,
+record actual SDK library hashes in the wheel, and verify them before activation
+and during audit. This does not enable a MetaX slot in an ordinary build or
+authorize an unmeasured dtype fallback. Reduction normalization must retain the
+published numerical source and record its layout/launch contract in that policy.
+
+### Hardware CI
+
+Each hardware platform has one CI lane for its ordinary wheel. The platform
+config supplies the environment and artifact identity. The shared
+`.github/integration-manifest.yml` selects applicable test groups. Supported
+native-host builds run their additional wheel and conformance checks on the
+same hardware lane. Every wheel goes through preflight before installation.
 
 ### Dependency sources
 

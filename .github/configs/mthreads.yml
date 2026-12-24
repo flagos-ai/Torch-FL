@@ -18,10 +18,9 @@ display_name: MUSA
 setup_script: .github/scripts/set_env.sh
 setup_platform: mthreads
 
-# Keep the previously running MUSA 5.1 image until the runner driver is
-# upgraded for MUSA 5.2 and that image can be pulled within the job budget.
-# Its torch_musa is isolated from the CPU PyTorch 2.10 build environment.
-ci_image: harbor.baai.ac.cn/flagos-dev/torch-fl:20261021-musa-dev
+# The mt-8g-cicd-pytorch runner pool uses the 5.2.0 driver.
+# Use the corresponding toolkit and keep vendor Torch outside the CI venv.
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0rc1@sha256:123eb2b1cd40bfb269cbbfaceb90d52a09eb94120c83aaef0b31e7eb14973f6c
 
 runner_labels:
   - mt-8g-cicd-pytorch
@@ -61,6 +60,8 @@ container_options: >-
   --env MTHREADS_VISIBLE_DEVICES=all
 
 timeout_minutes: 60
+# Integration also provisions the pinned cohort and builds the AOT wheel.
+integration_timeout_minutes: 90
 # Release/manual wheel-build artifact; CI tests the wheel in the build job.
 wheel_artifact_name: wheel-musa
 

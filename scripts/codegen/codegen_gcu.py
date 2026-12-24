@@ -54,7 +54,7 @@ from pathlib import Path
 # REGISTER_IMPL_TO_DISPATCHER(FnType, dispatcher, ...) matches the
 # DECLARE_DISPATCHER in generated/ops.h exactly (else the build won't link).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from codegen_ops import schema_to_cpp_name
+from codegen_ops import index_add_out_template, schema_to_cpp_name
 
 REPO = Path(__file__).resolve().parent.parent.parent
 OUT_CC = REPO / "csrc/aten/backends/enflame/generated/gcu_kernels.cc"
@@ -98,7 +98,7 @@ OPS = {
     "trunc": ("unary", None),
     "sign": ("unary", None),
     # ---- binary: topsaten<Name>(out, self, other) ----
-    "mul.Tensor": ("binary", None),
+    "mul.Tensor": ("binary_mul", None),
     "div.Tensor": ("binary", None),
     "maximum": ("binary", None),
     "minimum": ("binary", None),
@@ -112,6 +112,9 @@ OPS = {
     "mul.out": ("binary_out", None),
     "add.out": ("binary_alpha_out", None),
     "sub.out": ("binary_alpha_out", None),
+    "bitwise_and.Tensor_out": ("bitwise_bool_out", "BitwiseAnd"),
+    "bitwise_or.Tensor_out": ("bitwise_bool_out", "BitwiseOr"),
+    "bitwise_not.out": ("bitwise_bool_out", "BitwiseNot"),
     # ---- binary_cmp: bool out ----
     "eq.Tensor": ("binary_cmp", None),
     "ne.Tensor": ("binary_cmp", None),
@@ -122,11 +125,11 @@ OPS = {
     "logical_and": ("binary_cmp", None),
     "logical_or": ("binary_cmp", None),
     # ---- binary_scalar: topsaten<Name>(out, self, scalar) ----
-    "pow.Tensor_Scalar": ("binary_scalar", None),
+    "pow.Tensor_Scalar": ("pow_scalar", None),
     "remainder.Scalar": ("binary_scalar", None),
     "fmod.Scalar": ("binary_scalar", None),
     # ---- scalar staged as a device tensor (see T_BINARY_SCALAR_AS_TENSOR) ----
-    "mul.Scalar": ("binary_scalar_as_tensor", None),
+    "mul.Scalar": ("binary_scalar_mul", None),
     "div.Scalar": ("binary_scalar_as_tensor", None),
     "add.Scalar": ("binary_scalar_alpha_as_tensor", None),
     "sub.Scalar": ("binary_scalar_alpha_as_tensor", None),
@@ -158,6 +161,10 @@ OPS = {
     # ---- reduce over a required dim list (no dtype arg) ----
     "amax": ("reduce_dims_plain", None),
     "amin": ("reduce_dims_plain", None),
+    "argmax": ("argmax", None),
+    "argmax.out": ("argmax_out", "Argmax"),
+    "cumsum": ("cumsum", None),
+    "cumsum.out": ("cumsum_out", "Cumsum"),
     # ---- ordered reduction over an optional dim list ----
     "linalg_vector_norm": ("linalg_vector_norm", None),
     # ---- shape-preserving with one int64 arg ----
@@ -168,6 +175,11 @@ OPS = {
     # ---- misc ----
     "gelu": ("gelu", None),
     "_softmax": ("softmax_fwd", "SoftmaxForward"),
+    "_log_softmax": ("softmax_fwd", "LogSoftmaxForward"),
+    "nll_loss_forward.output": ("nll_forward_out", "Gather"),
+    "nll_loss_forward": ("nll_forward", "Gather"),
+    "nll_loss_backward.grad_input": ("nll_backward_out", "Scatter"),
+    "nll_loss_backward": ("nll_backward", "Scatter"),
     "clamp": ("clamp", None),
     "addmm": ("addmm", None),
     "addmm.out": ("addmm_out", None),
@@ -197,6 +209,8 @@ OPS = {
     # output buffers, so a caller sees uninitialized gradients rather than an
     # error. Left unregistered -> cpu_fallback. The forward is fine.
     "_softmax_backward_data": ("softmax_bwd", "SoftmaxBackwardData"),
+    "_log_softmax_backward_data": ("softmax_bwd", "LogSoftmaxBackwardData"),
+    "_log_softmax_backward_data.out": ("softmax_bwd_out", "LogSoftmaxBackwardData"),
     "silu_backward": ("binary_grad", None),
     "mse_loss": ("loss", None),
     "mse_loss_backward": ("loss_backward", None),
@@ -238,6 +252,7 @@ OPS = {
     # this order: the three non-in-place spellings are thin wrappers around
     # IndexFillInplace*KernelGcu, and a definition has to precede its use.
     "index_select": ("index_select", None),
+    "index_add.out": ("index_add_out", None),
     "index_select.out": ("index_select_out", None),
     "index_fill_.int_Scalar": ("index_fill_inplace_scalar", None),
     "index_fill_.int_Tensor": ("index_fill_inplace_tensor", None),
@@ -442,7 +457,7 @@ AT_OP_OVERRIDES = {
 
 T_UNARY = """\
 at::Tensor {kernel}(const at::Tensor& self) {{
-  if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {{
+{relu_guard}  if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {{
     return at::{at_op}(self.cpu()).to(self.device());
   }}
   auto out = at::empty(self.sizes(), self.options());
@@ -673,11 +688,48 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
 """
 )
 
+
+def _floating_scalar_mul(scalar, condition):
+    # Keep the weak scalar in FP32 opmath for fp16/bf16, as the vendor Torch
+    # path does. Staging it in the result dtype rounds attention's 1/sqrt(D)
+    # before the multiply. The published scalar overload works with the
+    # allocator callbacks installed by EnsureTopsatenInit.
+    return f"""\
+  if ({condition} && at::isFloatingType(result_dtype)) {{{{
+    auto lhs = self.scalar_type() == result_dtype ? self : self.to(result_dtype);
+    auto out = at::empty(lhs.sizes(), self.options().dtype(result_dtype));
+    auto scalar = gcu::ToTopsatenScalar({scalar}, at::kFloat);
+    gcu::TopsatenTensorWrapper t_self(lhs), t_out(out);
+    EXEC_TOPSATEN_CMD({{tops}}, self, t_out.get(), t_self.get(), scalar);
+    return out;
+  }}}}
+"""
+
+
+T_BINARY_MUL = T_BINARY.replace(
+    _binary_dtype_guard(_binary_host_fallback("{at_op}")),
+    """\
+  if (self.device().is_cpu() && self.dim() == 0 && other.is_privateuseone()) {{
+    return {kernel}(other, self);
+  }}
+"""
+    + _binary_dtype_guard(_binary_host_fallback("{at_op}")),
+).replace(
+    _BINARY_PROLOGUE,
+    _floating_scalar_mul("other.item()", "other.device().is_cpu() && other.dim() == 0")
+    + _BINARY_PROLOGUE,
+)
+
 T_BINARY_ALPHA = (
     """\
 at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {{
+  if (at::result_type(self, other) == at::kLong && alpha.isIntegral(false) &&
+      alpha.toLong() == 1) {{
+    return LongAddOrSubtract(self, other, {subtract});
+  }}
 """
     + _binary_dtype_guard(_binary_host_fallback("{at_op}", alpha=True))
+    + "{scalar_add}\n"
     + _BINARY_PROLOGUE
     + """\
   auto out = at::empty(out_shape, self.options().dtype(result_dtype));
@@ -754,6 +806,64 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
 """
 )
 
+T_BITWISE_BOOL_OUT = """\
+at::Tensor& {kernel}(const at::Tensor& self{other_param}, at::Tensor& out) {{
+{mixed_long_and}  if (self.scalar_type() != at::kBool || out.scalar_type() != at::kBool ||
+      self.device() != out.device(){other_guard}) {{
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::{aten_op}>::call(
+        self{other_arg}, out);
+  }}
+  const auto shape = {shape};
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+{other_overlap}  auto input = self.expand(shape).contiguous();
+{other_wrap}  auto result = at::empty(shape, out.options());
+  if (result.numel() != 0) {{
+    gcu::TopsatenTensorWrapper t_input(input), t_result(result);
+    EXEC_TOPSATEN_CMD({tops}, self, t_result.get(), t_input.get(){other_tops});
+  }}
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
+"""
+
+BITWISE_AND_LONG_MASK = """\
+  if (out.scalar_type() == at::kLong && self.device() == other.device() &&
+      out.device() == self.device() &&
+      ((self.scalar_type() == at::kLong && other.scalar_type() == at::kBool) ||
+       (self.scalar_type() == at::kBool && other.scalar_type() == at::kLong))) {
+    at::assert_no_internal_overlap(out);
+    at::assert_no_partial_overlap(out, self);
+    at::assert_no_partial_overlap(out, other);
+    const auto& integral = self.scalar_type() == at::kLong ? self : other;
+    const auto& mask = self.scalar_type() == at::kBool ? self : other;
+    const auto shape = at::infer_size(integral.sizes(), mask.sizes());
+    auto result = at::empty(shape, out.options());
+    if (result.numel() != 0) {
+      // A boolean operand retains only the low bit of the original integer.
+      auto low = gcu::Int64Words(integral.expand(shape).contiguous())
+          .select(-1, 0).contiguous();
+      auto mask_dense = mask.expand(shape).contiguous();
+      auto mask_int = at::empty(shape, out.options().dtype(at::kInt));
+      auto and_int = at::empty_like(mask_int);
+      gcu::TopsatenTensorWrapper t_low(low), t_mask(mask_dense), t_mask_int(mask_int),
+          t_and(and_int), t_result(result);
+      auto int_dtype = TOPSATEN_DATA_I32;
+      EXEC_TOPSATEN_CMD(topsatenTo, self, t_mask_int.get(), t_mask.get(),
+          int_dtype, false, false, TOPSATEN_MEMORY_PRESERVE);
+      EXEC_TOPSATEN_CMD(topsatenBitwiseAnd, self, t_and.get(), t_low.get(), t_mask_int.get());
+      auto long_dtype = TOPSATEN_DATA_I64;
+      EXEC_TOPSATEN_CMD(topsatenTo, self, t_result.get(), t_and.get(),
+          long_dtype, false, false, TOPSATEN_MEMORY_PRESERVE);
+    }
+    at::native::resize_output(out, result.sizes());
+    return out.copy_(result);
+  }
+"""
+
 T_BINARY_ALPHA_OUT = (
     """\
 at::Tensor& {kernel}(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha, at::Tensor& out) {{
@@ -790,6 +900,7 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
 T_BINARY_CMP = (
     """\
 at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other) {{
+{long_compare}
 """
     + _binary_dtype_guard(_binary_host_fallback("{at_op}"))
     + _BINARY_PROLOGUE
@@ -837,6 +948,20 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
 """
 )
 
+# The published GCU pow kernel changes Qwen RMSNorm logits; its FP32 square
+# expressed with the published FlagGems multiply is bitwise identical to the
+# vendor reference. Compose through the selected mul route and retain topsaten
+# for every other exponent/dtype. No new numerical device kernel is introduced.
+T_POW_SCALAR = T_BINARY_SCALAR.replace(
+    "  if (!gcu::TopsatenSupportsDtype(self.scalar_type())",
+    "  if (self.scalar_type() == at::kFloat && !other.isComplex() &&\n"
+    "      other.toDouble() == 2.0) {{\n"
+    "    return at::mul(self, self);\n"
+    "  }}\n"
+    "  if (!gcu::TopsatenSupportsDtype(self.scalar_type())",
+    1,
+)
+
 T_BINARY_SCALAR_ALPHA = (
     """\
 at::Tensor {kernel}(const at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) {{
@@ -860,9 +985,10 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
 """
 )
 
-# add/sub/mul/div reject topsaten's tensor-with-scalar overload in-process (the
-# scalar is staged in host memory the driver will not accept), so the scalar is
-# materialized as a device tensor and the tensor-with-tensor overload is used.
+# Preserve the historical tensor-staging route except for measured scalar
+# overloads: floating Mul and FP32 Add now use the SDK scalar argument directly
+# with the registered runtime allocator. Half/BF16 Add retains staging because
+# the scalar SDK overload disagrees on some opmath rounding cases.
 _SCALAR_AS_TENSOR_PROLOGUE = """\
   auto result_dtype = at::result_type(self, other);
   auto self_c = (self.scalar_type() == result_dtype ? self : self.to(result_dtype))
@@ -893,9 +1019,24 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
 """
 )
 
+T_BINARY_SCALAR_MUL = T_BINARY_SCALAR_AS_TENSOR.replace(
+    _SCALAR_AS_TENSOR_PROLOGUE,
+    "  auto result_dtype = at::result_type(self, other);\n"
+    + _floating_scalar_mul("other", "true")
+    + _SCALAR_AS_TENSOR_PROLOGUE.replace(
+        "  auto result_dtype = at::result_type(self, other);\n", ""
+    ),
+)
+
 T_BINARY_SCALAR_ALPHA_AS_TENSOR = (
     """\
 at::Tensor {kernel}(const at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) {{
+  if (self.scalar_type() == at::kLong && other.isIntegral(false) &&
+      alpha.isIntegral(false) && alpha.toLong() == 1) {{
+    auto scalar = at::scalar_tensor(other, at::TensorOptions().dtype(at::kLong));
+    return LongAddOrSubtract(self, scalar, {subtract});
+  }}
+{scalar_add_explicit}
   if (!gcu::TopsatenSupportsDtype(self.scalar_type()) ||
       !gcu::TopsatenSupportsDtype(at::result_type(self, other))) {{
     return at::{at_op}(self.cpu(), other, alpha).to(self.device());
@@ -957,7 +1098,7 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Scalar& other, const at::S
   gcu::TopsatenTensorWrapper t_self(self_c);
   gcu::TopsatenTensorWrapper t_other(other_t);
   gcu::TopsatenTensorWrapper t_out(out);
-  EXEC_TOPSATEN_CMD({tops}, self, t_out.get(), t_other.get(), t_self.get(), t_alpha);
+  EXEC_TOPSATEN_CMD({tops}, self, t_out.get(), t_self.get(), t_other.get(), t_alpha);
   return out;
 }}
 
@@ -978,7 +1119,7 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other, const at::S
   gcu::TopsatenTensorWrapper t_self(self_b);
   gcu::TopsatenTensorWrapper t_other(other_b);
   gcu::TopsatenTensorWrapper t_out(out);
-  EXEC_TOPSATEN_CMD({tops}, self, t_out.get(), t_other.get(), t_self.get(), t_alpha);
+  EXEC_TOPSATEN_CMD({tops}, self, t_out.get(), t_self.get(), t_other.get(), t_alpha);
   return out;
 }}
 
@@ -988,6 +1129,10 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
 
 T_BINARY_SCALAR_CMP = """\
 at::Tensor {kernel}(const at::Tensor& self, const at::Scalar& other) {{
+  if (self.scalar_type() == at::kLong && other.isIntegral(false)) {{
+    auto scalar = at::scalar_tensor(other, at::TensorOptions().dtype(at::kLong));
+    return LongCompare(self, scalar, {compare_id});
+  }}
   auto result_dtype = at::result_type(self, other);
   if (!gcu::TopsatenSupportsDtype(self.scalar_type()) ||
       !gcu::TopsatenSupportsDtype(result_dtype)) {{
@@ -1064,10 +1209,8 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
 """
 )
 
-# sum/mean over an optional dim list. An absent or empty list reduces every
-# dim; negative dims are wrapped. Dims are erased high-to-low so an earlier
-# erase does not shift a later index. sum promotes integral inputs to int64,
-# matching PyTorch.
+# Use ATen reduction metadata to normalize and validate axes before the SDK
+# dispatch. An absent or empty dim list reduces every axis.
 T_REDUCE_DIMS_DTYPE = """\
 at::Tensor {kernel}(
     const at::Tensor& self,
@@ -1081,20 +1224,10 @@ at::Tensor {kernel}(
       (dtype.has_value() && !gcu::TopsatenSupportsDtype(dtype.value()))) {{
     return at::{at_op}(self.cpu(), dim, keepdim, dtype).to(self.device());
   }}
-  int64_t ndim = self.dim();
-  std::vector<int64_t> norm_dims;
-  if (dim.has_value() && !dim.value().empty()) {{
-    for (int64_t d : dim.value()) norm_dims.push_back(d < 0 ? d + ndim : d);
-  }} else {{
-    for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
-  }}
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  for (int64_t d : sorted_dims) {{
-    if (keepdim) out_shape[d] = 1;
-    else out_shape.erase(out_shape.begin() + d);
-  }}
+  const auto normalized_dim = dim && dim->empty() ? at::OptionalIntArrayRef() : dim;
+  auto norm_dims = at::native::make_dim_vector(normalized_dim, self.dim());
+  at::maybe_wrap_dims(norm_dims, self.dim());
+  const auto out_shape = at::meta::get_reduction_shape(self, norm_dims, keepdim);
 
   auto out_dtype = dtype.value_or(
       {promote_integral} && at::isIntegralType(self.scalar_type(), true)
@@ -1237,6 +1370,152 @@ at::Tensor {kernel}(const at::Tensor& self, int64_t dim, bool half_to_float) {{
   gcu::TopsatenTensorWrapper t_self(self);
   gcu::TopsatenTensorWrapper t_out(out);
   EXEC_TOPSATEN_CMD({tops}, self, t_out.get(), t_self.get(), d, half_to_float);
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
+"""
+
+T_ARGMAX = """\
+at::Tensor {kernel}(
+    const at::Tensor& self, ::std::optional<int64_t> dim, bool keepdim) {{
+  TORCH_CHECK(gcu::TopsatenSupportsDtype(self.scalar_type()),
+      "Enflame argmax requires a vendor-supported input dtype");
+  const int64_t rank = self.dim();
+  int64_t axis = dim.value_or(0);
+  if (dim.has_value()) {{
+    TORCH_CHECK(axis >= -std::max<int64_t>(rank, 1) &&
+                axis < std::max<int64_t>(rank, 1), "argmax dimension out of range");
+    if (axis < 0) axis += std::max<int64_t>(rank, 1);
+  }}
+  auto shape = self.sizes().vec();
+  auto input = self.contiguous();
+  if (!dim.has_value()) {{
+    TORCH_CHECK(self.numel(), "argmax requires a nonempty input when dim is absent");
+    input = self.contiguous().reshape({{-1}});
+    shape = keepdim ? std::vector<int64_t>(rank, 1) : std::vector<int64_t>();
+  }} else if (rank) {{
+    TORCH_CHECK(self.size(axis), "argmax cannot reduce an empty dimension");
+    if (keepdim) shape[axis] = 1;
+    else shape.erase(shape.begin() + axis);
+  }}
+  auto out = at::empty(shape, self.options().dtype(at::kLong));
+  if (!out.numel()) return out;
+  auto words = out.reshape({{-1}}).view(at::kInt).reshape({{-1, 2}});
+  words.zero_();
+  if (!rank) return out;
+  TORCH_CHECK(input.size(axis) <= INT32_MAX, "Enflame argmax index exceeds int32");
+  auto index_shape = dim.has_value() ? shape : std::vector<int64_t>{{1}};
+  auto indices = at::empty(index_shape, self.options().dtype(at::kInt));
+  auto scalar = gcu::ToTopsatenScalar(at::Scalar(axis), at::kLong);
+  gcu::TopsatenTensorWrapper t_input(input), t_indices(indices);
+  EXEC_TOPSATEN_CMD({tops}, self, t_indices.get(), t_input.get(), scalar, keepdim);
+  // The vendor returns nonnegative int32 indices. Zero extension into the
+  // logical int64 result uses only the vendor's strided 32-bit copy.
+  words.select(1, 0).copy_(indices.reshape({{-1}}));
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
+"""
+
+T_ARGMAX_OUT = """\
+at::Tensor& {kernel}(
+    const at::Tensor& self, ::std::optional<int64_t> dim, bool keepdim,
+    at::Tensor& out) {{
+  gcu::TopsDeviceGuard guard(self);
+  TORCH_CHECK(out.device() == self.device() && out.scalar_type() == at::kLong,
+      "argmax.out requires an int64 output on the input device");
+  auto result = argmax_dispatcher.DispatchBackend(Backend::kEnflame, self, dim, keepdim);
+  if (!out.sizes().equals(result.sizes())) out.resize_(result.sizes());
+  out.copy_(result);
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
+"""
+
+T_CUMSUM = """\
+at::Tensor {kernel}(
+    const at::Tensor& self, int64_t dim, ::std::optional<at::ScalarType> dtype) {{
+  const auto output_dtype = dtype.value_or(
+      at::isIntegralType(self.scalar_type(), true) ? at::kLong : self.scalar_type());
+  auto out = at::empty(self.sizes(), self.options().dtype(output_dtype));
+  cumsum_out_dispatcher.DispatchBackend(Backend::kEnflame, self, dim, dtype, out);
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
+"""
+
+T_CUMSUM_OUT = """\
+at::Tensor& {kernel}(
+    const at::Tensor& self, int64_t dim, ::std::optional<at::ScalarType> dtype,
+    at::Tensor& out) {{
+  gcu::TopsDeviceGuard guard(self);
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  const auto output_dtype = out.scalar_type();
+  TORCH_CHECK(out.device() == self.device(), "cumsum.out: output device mismatch");
+  TORCH_CHECK(dtype.value_or(output_dtype) == output_dtype, "cumsum.out: output dtype mismatch");
+  const auto input_dtype = self.scalar_type();
+  const bool staged_long = output_dtype == at::kLong;
+  const bool integer_input = input_dtype == at::kInt || input_dtype == at::kBool;
+  if (!((staged_long && (integer_input || input_dtype == at::kLong)) ||
+        (output_dtype == at::kInt && integer_input) ||
+        (output_dtype == at::kFloat && (input_dtype == at::kFloat || integer_input)) ||
+        (output_dtype == at::kBFloat16 && input_dtype == at::kBFloat16))) {{
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::cumsum_out>::call(
+        self, dim, dtype, out);
+  }}
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::native::resize_output(out, self.sizes());
+  if (self.numel() == 0) return out;
+  if (self.dim() == 0) return out.copy_(self);
+
+  const auto scan_dtype = staged_long ? at::kInt : output_dtype;
+  auto input = self.contiguous();
+  if (staged_long) {{
+    const auto length = self.size(axis);
+    // The S60 SDK scans int32. For count masks and other bounded integers,
+    // prove that every prefix fits before narrowing and widening on device.
+    const auto limit = std::numeric_limits<int32_t>::max() / length;
+    if (limit > 0 && input_dtype == at::kLong) {{
+      auto words = gcu::Int64Words(input);
+      auto low = words.select(-1, 0);
+      auto high = words.select(-1, 1);
+      auto sign_extended = at::logical_or(
+          at::logical_and(low.ge(0), high.eq(0)),
+          at::logical_and(low.lt(0), high.eq(-1)));
+      if (!at::all(sign_extended).item<bool>()) {{
+        return at::native::call_fallback_fn<&cpu_fallback, at::_ops::cumsum_out>::call(
+            self, dim, dtype, out);
+      }}
+      input = low.contiguous();
+    }}
+    if (limit == 0 || (input_dtype != at::kBool &&
+        !at::all(at::logical_and(input.ge(-limit), input.le(limit))).item<bool>())) {{
+      return at::native::call_fallback_fn<&cpu_fallback, at::_ops::cumsum_out>::call(
+          self, dim, dtype, out);
+    }}
+  }}
+  auto buffer = !staged_long && out.is_contiguous() &&
+          at::get_overlap_status(input, out) == at::MemOverlapStatus::No
+      ? out
+      : at::empty(out.sizes(), out.options().dtype(scan_dtype));
+  gcu::TopsatenTensorWrapper t_input(input), t_output(buffer);
+  EXEC_TOPSATEN_CMD({tops}, self, t_output.get(), t_input.get(),
+      static_cast<int32_t>(axis), gcu::ToTopsatenDataType(scan_dtype));
+  if (staged_long) {{
+    auto widened = at::empty(out.sizes(), out.options());
+    gcu::TopsatenTensorWrapper t_widened(widened);
+    auto wide_dtype = TOPSATEN_DATA_I64;
+    EXEC_TOPSATEN_CMD(topsatenTo, self, t_widened.get(), t_output.get(),
+        wide_dtype, false, false, TOPSATEN_MEMORY_PRESERVE);
+    out.copy_(widened);
+    return out;
+  }}
+  if (!buffer.is_same(out)) out.copy_(buffer);
   return out;
 }}
 
@@ -1723,11 +2002,9 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
 # issues, `arange(0, dim, 2)` and `arange(4096)` included -- are bit-exact,
 # because nothing rounds.
 #
-# int64 -- which is what `torch.arange(n)` infers and what the Qwen-Image text
-# path asks for explicitly -- cannot use the vendor kernel at all
-# (TopsatenSupportsDtype rejects kLong), so it keeps a host round trip. That is
-# measured at 0.075 ms/call over a few hundred elements, against the full
-# activation a cpu_fallback of a compute op would copy.
+# Integer ranges whose scalar bounds fit int32 use the vendor int32 factory
+# and sign-extend both words on the device. This includes the int64 position
+# and cache indices in ordinary Transformers inference.
 T_ARANGE = """\
 at::Tensor {kernel}(
     {params},
@@ -1754,7 +2031,20 @@ at::Tensor {kernel}(
       ? at::native::compute_arange_size<int64_t>(start, end, step)
       : at::native::compute_arange_size<double>(start, end, step);
 
-  if (!gcu::TopsatenArangeDtype(out_dtype) ||
+  if (layout.value_or(at::kStrided) == at::kStrided && length == 0) {{
+    return at::empty({{0}}, at::TensorOptions().dtype(out_dtype).device(target));
+  }}
+  auto kernel_dtype = out_dtype;
+  if (out_dtype == at::kLong && layout.value_or(at::kStrided) == at::kStrided) {{
+    auto fits = [](const at::Scalar& value) {{
+      auto n = value.toLong();
+      return n >= std::numeric_limits<int32_t>::min() &&
+          n <= std::numeric_limits<int32_t>::max();
+    }};
+    if (fits(start) && fits(end) && fits(step)) kernel_dtype = at::kInt;
+  }}
+
+  if (!gcu::TopsatenArangeDtype(kernel_dtype) ||
       layout.value_or(at::kStrided) != at::kStrided || length == 0) {{
     // Built with at::kCPU and the caller's layout, so the call lands on the CPU
     // kernel (which re-raises for a non-strided layout the same way ATen does)
@@ -1765,15 +2055,15 @@ at::Tensor {kernel}(
 
   auto out = at::empty(
       {{length}},
-      at::TensorOptions().dtype(out_dtype).device(target).pinned_memory(false));
-  auto t_start = gcu::ToTopsatenScalar(start, out_dtype);
-  auto t_end = gcu::ToTopsatenScalar(end, out_dtype);
-  auto t_step = gcu::ToTopsatenScalar(step, out_dtype);
+      at::TensorOptions().dtype(kernel_dtype).device(target).pinned_memory(false));
+  auto t_start = gcu::ToTopsatenScalar(start, kernel_dtype);
+  auto t_end = gcu::ToTopsatenScalar(end, kernel_dtype);
+  auto t_step = gcu::ToTopsatenScalar(step, kernel_dtype);
   gcu::TopsatenTensorWrapper t_out(out);
   EXEC_TOPSATEN_CMD(
       {tops}, out, t_out.get(), t_start, t_end, t_step,
-      gcu::ToTopsatenDataType(out_dtype), TOPSATEN_LAYOUT_STRIDED, false);
-  return out;
+      gcu::ToTopsatenDataType(kernel_dtype), TOPSATEN_LAYOUT_STRIDED, false);
+  return kernel_dtype == out_dtype ? out : gcu::DtypeCast(out, out_dtype);
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
@@ -2232,10 +2522,9 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
 # The index is the fourth rule and the dangerous one. The vendor *detects* an
 # index outside [0, num_weights) and then aborts the process with a device
 # assert (`indice out of range! range=[0, 10], indice=99`), where ATen raises
-# IndexError. So the index is validated on the host before it is handed over --
-# `TopsatenEmbeddingIndex` does exactly that, and narrows to the i32 the vendor
-# wants -- and one it rejects sends the call to the host path, where ATen raises
-# its own message.
+# IndexError. Validate the complete index on the device and export only a bool
+# predicate for the host exception. The int64 comparison checks both words;
+# narrowing the low word is safe only after that check succeeds.
 #
 # The output shape is ATen's rule, not the vendor's: the index shape with the
 # embedding width appended, so a (2, 3) index gives a (2, 3, embed_dim) result.
@@ -2257,15 +2546,15 @@ at::Tensor {kernel}(const at::Tensor& weight, const at::Tensor& indices, int64_t
         .to(weight.device());
   }}
   auto weight_c = weight.contiguous();
-  // The vendor detects an out-of-range index and then aborts the process with a
-  // device assert (`indice out of range!`), where ATen raises IndexError. This
-  // is the read-back that validates every entry first; it returns an undefined
-  // tensor for one it rejects, and the host path below raises ATen's message.
-  auto indices_i32 = gcu::TopsatenEmbeddingIndex(indices, weight_c.size(0), weight.device());
-  if (!indices_i32.defined()) {{
-    return at::{at_op}(weight.cpu(), indices.cpu(), padding_idx, scale_grad_by_freq, sparse)
-        .to(weight.device());
-  }}
+  TORCH_CHECK(weight_c.size(0) <= std::numeric_limits<int32_t>::max(),
+              "Enflame embedding table exceeds the vendor int32 index range");
+  // Validate on the device, returning only a scalar predicate to raise the
+  // ATen exception before the vendor's otherwise fatal device assertion.
+  auto valid = at::logical_and(at::ge(indices, 0), at::lt(indices, weight_c.size(0)));
+  TORCH_CHECK_INDEX(at::all(valid).item<bool>(), "index out of range in self");
+  auto indices_i32 = indices.scalar_type() == at::kLong
+      ? gcu::Int64Words(indices).select(-1, 0).contiguous()
+      : indices.contiguous();
   auto out_sizes = indices.sizes().vec();
   out_sizes.push_back(weight_c.size(1));
   auto out = at::empty(out_sizes, weight_c.options());
@@ -2357,9 +2646,23 @@ at::Tensor {kernel}(const at::Tensor& grad, const at::Tensor& indices, int64_t n
   }}
   auto grad_2d = grad_c.reshape({{-1, embed_dim}});
   auto indices_2d = indices_i32.reshape({{-1, 1}});
+  gcu::TopsatenTensorWrapper t_indices(indices_2d);
+  if (scale_grad_by_freq && grad.scalar_type() == at::kFloat) {{
+    // TOPS can leave the last feature unscaled on an FP32 row. Compute
+    // the counts on-device and scale each token before the SDK reduction.
+    const auto flat_indices = indices_i32.reshape({{num_indices}});
+    grad_2d = ScaleEmbeddingGradByFrequency(
+        grad_2d, flat_indices, [&](const at::Tensor& ones) {{
+          auto counts = at::empty({{num_weights, 1}}, grad_c.options());
+          gcu::TopsatenTensorWrapper t_ones(ones), t_counts(counts);
+          EXEC_TOPSATEN_CMD({tops}, grad, t_counts.get(), t_ones.get(), t_indices.get(),
+              num_weights, -1, false);
+          return counts;
+        }});
+    scale_grad_by_freq = false;
+  }}
 
   gcu::TopsatenTensorWrapper t_grad(grad_2d);
-  gcu::TopsatenTensorWrapper t_indices(indices_2d);
   gcu::TopsatenTensorWrapper t_out(out);
   EXEC_TOPSATEN_CMD({tops}, grad, t_out.get(), t_grad.get(), t_indices.get(), num_weights, padding_idx, scale_grad_by_freq);
   return out;
@@ -2540,18 +2843,41 @@ at::Tensor {kernel}(
     return at::{at_op}(grad_output.cpu(), output.cpu(), dim, input_dtype)
         .to(grad_output.device());
   }}
-  int64_t d = dim < 0 ? dim + output.dim() : dim;
-  auto grad_c = grad_output.contiguous();
-  auto out_c = output.contiguous();
-  auto result = at::empty(out_c.sizes(), out_c.options().dtype(input_dtype));
+  const auto d = c10::maybe_wrap_dim(dim, output.dim());
+  TORCH_CHECK(grad_output.sizes().equals(output.sizes()),
+      "softmax backward requires matching gradient and output shapes");
+  auto result = at::empty(output.sizes(), output.options().dtype(input_dtype));
+  if (!result.numel()) return result;
+  auto grad_c = grad_output.dim() ? grad_output.contiguous() : grad_output.view({{1}});
+  auto out_c = output.dim() ? output.contiguous() : output.view({{1}});
+  auto result_c = result.dim() ? result : result.view({{1}});
 
   gcu::TopsatenTensorWrapper t_grad(grad_c);
   gcu::TopsatenTensorWrapper t_out(out_c);
-  gcu::TopsatenTensorWrapper t_result(result);
+  gcu::TopsatenTensorWrapper t_result(result_c);
   EXEC_TOPSATEN_CMD(
       {tops}, grad_output, t_result.get(), t_grad.get(), t_out.get(), d,
       gcu::ToTopsatenDataType(input_dtype));
   return result;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
+"""
+
+T_SOFTMAX_BWD_OUT = """\
+at::Tensor& {kernel}(
+    const at::Tensor& grad_output, const at::Tensor& output,
+    int64_t dim, at::ScalarType input_dtype, at::Tensor& out) {{
+  TORCH_CHECK(out.device() == output.device() && out.scalar_type() == input_dtype,
+      "softmax backward out requires the input device and input dtype");
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, grad_output);
+  at::assert_no_partial_overlap(out, output);
+  auto result = {base_disp}.DispatchBackend(
+      Backend::kEnflame, grad_output, output, dim, input_dtype);
+  at::native::resize_output(out, result.sizes());
+  out.copy_(result);
+  return out;
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
@@ -2603,6 +2929,114 @@ at::Tensor {kernel}(
   EXEC_TOPSATEN_CMD(
       {tops}, self, t_out.get(), t_self.get(), t_target.get(), reduction);
   return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
+"""
+
+# FlagGems' NLL reduction requires an unsupported atomic on GCU300. Compose
+# the unweighted FP32 mean with a gather, a mask, and ordinary reductions.
+T_NLL_FORWARD_OUT = """\
+std::tuple<at::Tensor&, at::Tensor&> {kernel}(
+    const at::Tensor& self, const at::Tensor& target,
+    const std::optional<at::Tensor>& weight, int64_t reduction,
+    int64_t ignore_index, at::Tensor& output, at::Tensor& total_weight) {{
+  if (!EnflameMeanNllInput(self, target, weight, reduction, ignore_index) ||
+      output.scalar_type() != at::kFloat || output.device() != self.device() ||
+      total_weight.scalar_type() != at::kFloat || total_weight.device() != self.device()) {{
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::nll_loss_forward_output>::call(
+        self, target, weight, reduction, ignore_index, output, total_weight);
+  }}
+  gcu::TopsDeviceGuard guard(self);
+  at::assert_no_internal_overlap(output);
+  at::assert_no_internal_overlap(total_weight);
+  at::assert_no_overlap(output, self);
+  at::assert_no_overlap(output, target);
+  at::assert_no_overlap(total_weight, self);
+  at::assert_no_overlap(total_weight, target);
+  at::assert_no_overlap(output, total_weight);
+  const auto labels = EnflameNllLabels(target, self.size(1), ignore_index);
+  const auto active = at::ne(labels, ignore_index);
+  const auto safe_labels = at::where(active, labels, at::zeros_like(labels));
+  const auto log_probs = self.contiguous();
+  auto selected = at::empty(labels.sizes(), self.options());
+  gcu::TopsatenTensorWrapper t_selected(selected), t_input(log_probs), t_labels(safe_labels);
+  EXEC_TOPSATEN_CMD({tops}, self, t_selected.get(), t_input.get(), int64_t{{1}},
+      t_labels.get(), false);
+  const auto zero = at::zeros({{1}}, self.options());
+  const auto total = at::sum(active.to(at::kFloat));
+  const auto loss = at::div(at::neg(at::sum(at::where(active, selected, zero))), total);
+  at::native::resize_output(output, {{}});
+  at::native::resize_output(total_weight, {{}});
+  output.copy_(loss);
+  total_weight.copy_(total);
+  return {{output, total_weight}};
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
+"""
+
+T_NLL_FORWARD = """\
+std::tuple<at::Tensor, at::Tensor> {kernel}(
+    const at::Tensor& self, const at::Tensor& target,
+    const std::optional<at::Tensor>& weight, int64_t reduction, int64_t ignore_index) {{
+  auto output = at::empty({{0}}, self.options());
+  auto total_weight = at::empty({{0}}, self.options());
+  nll_loss_forward_output_dispatcher(self, target, weight, reduction, ignore_index,
+                                     output, total_weight);
+  return {{output, total_weight}};
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
+"""
+
+T_NLL_BACKWARD_OUT = """\
+at::Tensor& {kernel}(
+    const at::Tensor& grad_output, const at::Tensor& self,
+    const at::Tensor& target, const std::optional<at::Tensor>& weight,
+    int64_t reduction, int64_t ignore_index, const at::Tensor& total_weight,
+    at::Tensor& grad_input) {{
+  if (!EnflameMeanNllInput(self, target, weight, reduction, ignore_index) ||
+      grad_output.scalar_type() != at::kFloat || grad_output.device() != self.device() ||
+      total_weight.scalar_type() != at::kFloat || total_weight.device() != self.device() ||
+      total_weight.numel() != 1 || grad_output.numel() != 1 ||
+      grad_input.scalar_type() != at::kFloat || grad_input.device() != self.device()) {{
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::nll_loss_backward_grad_input>::call(
+        grad_output, self, target, weight, reduction, ignore_index, total_weight, grad_input);
+  }}
+  gcu::TopsDeviceGuard guard(self);
+  at::assert_no_internal_overlap(grad_input);
+  at::assert_no_overlap(grad_input, self);
+  at::assert_no_overlap(grad_input, target);
+  at::assert_no_overlap(grad_input, grad_output);
+  at::assert_no_overlap(grad_input, total_weight);
+  const auto labels = EnflameNllLabels(target, self.size(1), ignore_index);
+  const auto active = at::ne(labels, ignore_index);
+  const auto safe_labels = at::where(active, labels, at::zeros_like(labels));
+  const auto scaled = at::div(at::neg(grad_output.reshape({{1}})), total_weight.reshape({{1}}));
+  const auto source = at::where(active, scaled, at::zeros_like(scaled));
+  at::native::resize_output(grad_input, self.sizes());
+  auto result = grad_input.is_contiguous() ? grad_input : at::empty(self.sizes(), self.options());
+  result.zero_();
+  gcu::TopsatenTensorWrapper t_grad(result), t_labels(safe_labels), t_source(source);
+  EXEC_TOPSATEN_CMD({tops}, self, t_grad.get(), t_grad.get(), int64_t{{1}},
+      t_labels.get(), t_source.get());
+  if (!result.is_same(grad_input)) grad_input.copy_(result);
+  return grad_input;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
+"""
+
+T_NLL_BACKWARD = """\
+at::Tensor {kernel}(
+    const at::Tensor& grad_output, const at::Tensor& self,
+    const at::Tensor& target, const std::optional<at::Tensor>& weight,
+    int64_t reduction, int64_t ignore_index, const at::Tensor& total_weight) {{
+  auto grad_input = at::empty({{0}}, self.options());
+  nll_loss_backward_grad_input_dispatcher(grad_output, self, target, weight, reduction,
+                                          ignore_index, total_weight, grad_input);
+  return grad_input;
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
@@ -2848,6 +3282,7 @@ void {kernel}(at::TensorList self) {{
   gcu::TopsatenTensorList t_self(self);
   gcu::TopsatenTensorList t_out(self);
   EXEC_TOPSATEN_CMD({tops}, self[0], t_out.get(), t_self.get());
+  BumpForeachVersions(self);
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
@@ -2887,6 +3322,7 @@ void {kernel}(at::TensorList self, const at::Scalar& scalar) {{
   gcu::TopsatenTensorList t_self(self);
   gcu::TopsatenTensorList t_out(self);
   EXEC_TOPSATEN_CMD({tops}, self[0], t_out.get(), t_self.get(), t_scalar);
+  BumpForeachVersions(self);
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
@@ -2903,6 +3339,7 @@ void {kernel}(at::TensorList self, const at::Scalar& scalar) {{
   gcu::TopsatenTensorList t_self(self);
   gcu::TopsatenTensorList t_out(self);
   EXEC_TOPSATEN_CMD({tops}, self[0], t_out.get(), t_self.get(), t_scalar);
+  BumpForeachVersions(self);
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
@@ -2924,6 +3361,7 @@ void {kernel}(at::TensorList self, at::ArrayRef<at::Scalar> scalars) {{
   gcu::TopsatenTensorList t_self(self);
   gcu::TopsatenTensorList t_out(self);
   EXEC_TOPSATEN_CMD({tops}, self[0], t_out.get(), t_self.get(), t_scalars);
+  BumpForeachVersions(self);
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
@@ -2942,6 +3380,7 @@ void {kernel}(at::TensorList self, at::TensorList other) {{
   gcu::TopsatenTensorList t_out(self);
   EXEC_TOPSATEN_CMD(
       {tops}, self[0], t_out.get(), t_self.get(), t_other.get());
+  BumpForeachVersions(self);
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
@@ -2966,6 +3405,7 @@ void {kernel}(
   gcu::TopsatenTensorList t_out(self);
   EXEC_TOPSATEN_CMD(
       {tops}, self[0], t_out.get(), t_self.get(), t_other.get(), t_alpha);
+  BumpForeachVersions(self);
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
@@ -2994,6 +3434,7 @@ void {kernel}(
   gcu::TopsatenTensorList t_out(self);
   EXEC_TOPSATEN_CMD(
       {tops}, self[0], t_out.get(), t_self.get(), t_other.get(), t_alpha);
+  BumpForeachVersions(self);
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
@@ -3018,6 +3459,7 @@ void {kernel}(
   gcu::TopsatenTensorList t_out(self);
   EXEC_TOPSATEN_CMD(
       {tops}, self[0], t_out.get(), t_self.get(), t_end.get(), t_weight);
+  BumpForeachVersions(self);
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
@@ -3047,6 +3489,7 @@ void {kernel}(
   EXEC_TOPSATEN_CMD(
       {tops}, self[0], t_out.get(), t_self.get(), t_t1.get(), t_t2.get(),
       t_value);
+  BumpForeachVersions(self);
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
@@ -3080,6 +3523,7 @@ void {kernel}(
   EXEC_TOPSATEN_CMD(
       {tops}, self[0], t_out.get(), t_self.get(), t_t1.get(), t_t2.get(),
       t_scalars);
+  BumpForeachVersions(self);
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
@@ -3473,13 +3917,17 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kEnflame, {kernel})
 CATEGORIES = {
     "unary": T_UNARY,
     "binary": T_BINARY,
+    "binary_mul": T_BINARY_MUL,
     "binary_alpha": T_BINARY_ALPHA,
     "binary_out": T_BINARY_OUT,
+    "bitwise_bool_out": T_BITWISE_BOOL_OUT,
     "binary_alpha_out": T_BINARY_ALPHA_OUT,
     "binary_cmp": T_BINARY_CMP,
     "binary_scalar": T_BINARY_SCALAR,
+    "pow_scalar": T_POW_SCALAR,
     "binary_scalar_alpha": T_BINARY_SCALAR_ALPHA,
     "binary_scalar_as_tensor": T_BINARY_SCALAR_AS_TENSOR,
+    "binary_scalar_mul": T_BINARY_SCALAR_MUL,
     "binary_scalar_alpha_as_tensor": T_BINARY_SCALAR_ALPHA_AS_TENSOR,
     "binary_rsub_scalar": T_BINARY_RSUB_SCALAR,
     "binary_rsub": T_BINARY_RSUB,
@@ -3489,6 +3937,10 @@ CATEGORIES = {
     "reduce_dims_dtype": T_REDUCE_DIMS_DTYPE,
     "reduce_all_dtype": T_REDUCE_ALL_DTYPE,
     "reduce_dims_plain": T_REDUCE_DIMS_PLAIN,
+    "argmax": T_ARGMAX,
+    "argmax_out": T_ARGMAX_OUT,
+    "cumsum": T_CUMSUM,
+    "cumsum_out": T_CUMSUM_OUT,
     "linalg_vector_norm": T_LINALG_VECTOR_NORM,
     "unary_int": T_UNARY_INT,
     "unary_dims": T_UNARY_DIMS,
@@ -3505,6 +3957,17 @@ CATEGORIES = {
     "masked_fill_inplace_scalar": T_MASKED_FILL_INPLACE_SCALAR,
     "masked_fill_inplace_tensor": T_MASKED_FILL_INPLACE_TENSOR,
     "index_select": T_INDEX_SELECT,
+    "index_add_out": index_add_out_template(
+        "kEnflame",
+        # GCU300 cannot lower scatter_reduce's Triton atomic add. Embedding
+        # backward sums repeated rows without duplicating the index per feature.
+        """const auto rows = updates.movedim(axis, 0).contiguous();
+  const auto sums = at::embedding_dense_backward(
+      rows.reshape({{index.numel(), -1}}), index.reshape({{-1}}), input.size(axis), -1, false);
+  const auto delta = sums.reshape(input.movedim(axis, 0).sizes()).movedim(0, axis);
+  auto result = at::add(input, delta);""",
+        expand_indices=False,
+    ),
     "index_select_out": T_INDEX_SELECT_OUT,
     "index_fill_inplace_scalar": T_INDEX_FILL_INPLACE_SCALAR,
     "index_fill_inplace_tensor": T_INDEX_FILL_INPLACE_TENSOR,
@@ -3520,6 +3983,11 @@ CATEGORIES = {
     "upsample_nearest_exact2d_out": T_UPSAMPLE_NEAREST_EXACT2D_OUT,
     "layer_norm": T_LAYER_NORM,
     "softmax_bwd": T_SOFTMAX_BWD,
+    "softmax_bwd_out": T_SOFTMAX_BWD_OUT,
+    "nll_forward_out": T_NLL_FORWARD_OUT,
+    "nll_forward": T_NLL_FORWARD,
+    "nll_backward_out": T_NLL_BACKWARD_OUT,
+    "nll_backward": T_NLL_BACKWARD,
     "binary_grad": T_BINARY_GRAD,
     "loss": T_LOSS,
     "loss_backward": T_LOSS_BACKWARD,
@@ -3560,9 +4028,18 @@ FILE_HEADER = """\
 // Backend::kEnflame slot.
 
 #include "../../../generated/ops.h"
+#include <ATen/ATen.h>
 #include <ATen/core/Tensor.h>
+#include <ATen/core/Reduction.h>
 #include <ATen/ExpandUtils.h>
+#include <ATen/MemoryOverlap.h>
+#include <ATen/ops/bitwise_and_ops.h>
+#include <ATen/ops/bitwise_not_ops.h>
+#include <ATen/ops/bitwise_or_ops.h>
+#include <ATen/native/CPUFallback.h>
 #include <ATen/native/RangeUtils.h>
+#include <ATen/native/ReduceOpsUtils.h>
+#include <ATen/native/Resize.h>
 #include <ATen/ops/all.h>
 #include <ATen/ops/arange.h>
 #include <ATen/ops/empty.h>
@@ -3570,11 +4047,14 @@ FILE_HEADER = """\
 #include <ATen/ops/_amp_foreach_non_finite_check_and_unscale.h>
 #include <ATen/ops/convolution.h>
 #include <ATen/ops/convolution_backward.h>
+#include <ATen/ops/cumsum_ops.h>
 #include <ATen/ops/embedding.h>
 #include <ATen/ops/embedding_dense_backward.h>
 #include <ATen/ops/index.h>
 #include <ATen/ops/index_select.h>
 #include <ATen/ops/linalg_vector_norm.h>
+#include <ATen/ops/nll_loss_backward_ops.h>
+#include <ATen/ops/nll_loss_forward_ops.h>
 #include <ATen/ops/nonzero.h>
 #include <ATen/ops/nonzero_static.h>
 #include <ATen/ops/result_type.h>
@@ -3592,12 +4072,98 @@ FILE_HEADER = """\
 #include <optional>
 #include <string>
 #include <vector>
+#include "../../../embedding_utils.h"
+#include "../../../fallback.h"
+#include "../../../foreach_utils.h"
 #include "../topsaten_common.h"
+#include "../gcu_copy.h"
 #include "runtime/functions.h"
 
 namespace at::native::flagos {
 
 namespace gcu = at::native::flagos::gcu;
+
+namespace {
+
+bool EnflameMeanNllInput(
+    const at::Tensor& self, const at::Tensor& target,
+    const std::optional<at::Tensor>& weight, int64_t reduction, int64_t ignore_index) {
+  return reduction == at::Reduction::Mean && (!weight || !weight->defined()) &&
+      self.dim() == 2 && self.numel() > 0 && self.scalar_type() == at::kFloat &&
+      gcu::TopsatenIndexSelectFits({self, target}) &&
+      target.dim() == 1 && target.size(0) == self.size(0) &&
+      target.scalar_type() == at::kLong && target.device() == self.device() &&
+      ignore_index >= std::numeric_limits<int32_t>::min() &&
+      ignore_index <= std::numeric_limits<int32_t>::max();
+}
+
+at::Tensor EnflameNllLabels(const at::Tensor& target, int64_t classes, int64_t ignore_index) {
+  const auto in_range = at::logical_and(at::ge(target, 0), at::lt(target, classes));
+  const auto valid = at::logical_or(at::eq(target, ignore_index), in_range);
+  TORCH_CHECK_INDEX(at::all(valid).item<bool>(), "NLL loss target is out of bounds");
+  return gcu::Int64Words(target).select(-1, 0).contiguous().unsqueeze(-1);
+}
+
+// The S60 compiler rejects int64 Triton arithmetic. Compose the vendor int32
+// operations over the two storage words instead of downloading tensor data.
+std::pair<at::Tensor, at::Tensor> LongOperandWords(
+    const at::Tensor& value, const at::TensorOptions& options) {
+  if (value.device().is_cpu() && value.dim() == 0) {
+    uint64_t bits = static_cast<uint64_t>(value.item<int64_t>());
+    return {at::full({}, static_cast<int32_t>(bits), options.dtype(at::kInt)),
+            at::full({}, static_cast<int32_t>(bits >> 32), options.dtype(at::kInt))};
+  }
+  auto integral = value.scalar_type() == at::kLong ? value
+      : gcu::DtypeCast(value.to(at::kInt), at::kLong);
+  auto words = gcu::Int64Words(integral);
+  return {words.select(-1, 0), words.select(-1, 1)};
+}
+
+at::Tensor UnsignedLess(const at::Tensor& a, const at::Tensor& b) {
+  auto a_negative = at::lt(a, 0), b_negative = at::lt(b, 0);
+  return at::where(at::eq(a_negative, b_negative), at::lt(a, b), b_negative);
+}
+
+at::Tensor LongAddOrSubtract(
+    const at::Tensor& self, const at::Tensor& other, bool subtract) {
+  const auto& device_value = self.is_privateuseone() ? self : other;
+  auto shape = at::infer_size(self.sizes(), other.sizes());
+  if (std::find(shape.begin(), shape.end(), 0) != shape.end())
+    return at::empty(shape, device_value.options().dtype(at::kLong));
+  auto a = LongOperandWords(self, device_value.options());
+  auto b = LongOperandWords(other, device_value.options());
+  auto low = subtract ? at::sub(a.first, b.first) : at::add(a.first, b.first);
+  auto carry = (subtract ? UnsignedLess(a.first, b.first)
+                        : UnsignedLess(low, a.first)).to(at::kInt);
+  auto high = subtract ? at::sub(at::sub(a.second, b.second), carry)
+                       : at::add(at::add(a.second, b.second), carry);
+  auto out = at::empty(low.sizes(), device_value.options().dtype(at::kLong));
+  auto words = gcu::Int64Words(out);
+  words.select(-1, 0).copy_(low);
+  words.select(-1, 1).copy_(high);
+  return out;
+}
+
+at::Tensor LongCompare(const at::Tensor& self, const at::Tensor& other, int op) {
+  const auto& device_value = self.is_privateuseone() ? self : other;
+  auto shape = at::infer_size(self.sizes(), other.sizes());
+  if (std::find(shape.begin(), shape.end(), 0) != shape.end())
+    return at::empty(shape, device_value.options().dtype(at::kBool));
+  auto a = LongOperandWords(self, device_value.options());
+  auto b = LongOperandWords(other, device_value.options());
+  auto equal_high = at::eq(a.second, b.second);
+  auto equal = at::logical_and(equal_high, at::eq(a.first, b.first));
+  if (op == 0) return equal;
+  if (op == 1) return at::eq(equal, false);
+  auto less = at::logical_or(at::lt(a.second, b.second),
+      at::logical_and(equal_high, UnsignedLess(a.first, b.first)));
+  if (op == 2) return less;
+  if (op == 3) return at::logical_or(less, equal);
+  if (op == 4) return at::eq(at::logical_or(less, equal), false);
+  return at::eq(less, false);
+}
+
+} // namespace
 
 """
 
@@ -3707,7 +4273,8 @@ def main():
             continue
         base = op.split(".")[0]
         tops = topsaten_name(base, override)
-        if syms is not None and tops not in syms:
+        # index_add.out composes device operators without a topsatenIndexAdd symbol.
+        if cat != "index_add_out" and syms is not None and tops not in syms:
             skipped.append((op, f"{tops} not in {libtopsaten_path().name}"))
             continue
         if op not in wrappers:
@@ -3718,18 +4285,96 @@ def main():
         # Only T_ARANGE's three instantiations read these; every other template
         # ignores the extra keywords.
         params, bind, dtype_infer = ARANGE_OVERLOADS.get(op, ("", "", ""))
+        binary_bitwise = cat == "bitwise_bool_out" and base != "bitwise_not"
         bodies.append(
             CATEGORIES[cat].format(
                 kernel=kernel,
                 tops=tops,
                 fn=fn,
                 disp=disp,
+                relu_guard=(
+                    "  if (self.is_floating_point()) {\n"
+                    "    return at::where(self.lt(0), at::zeros_like(self), self);\n"
+                    "  }\n"
+                    if op == "relu"
+                    else ""
+                ),
+                base_disp=schema_to_cpp_name(base)[1],
                 at_op=AT_OP_OVERRIDES.get(op, base),
+                aten_op=op.replace(".", "_"),
+                shape=(
+                    "at::infer_size(self.sizes(), other.sizes())"
+                    if binary_bitwise
+                    else "self.sizes().vec()"
+                ),
+                other_param=", const at::Tensor& other" if binary_bitwise else "",
+                other_arg=", other" if binary_bitwise else "",
+                other_guard=(
+                    " || other.scalar_type() != at::kBool || other.device() != self.device()"
+                    if binary_bitwise
+                    else ""
+                ),
+                other_overlap=(
+                    "  at::assert_no_partial_overlap(out, other);\n"
+                    if binary_bitwise
+                    else ""
+                ),
+                other_wrap=(
+                    "  auto rhs = other.expand(shape).contiguous();\n"
+                    "  gcu::TopsatenTensorWrapper t_rhs(rhs);\n"
+                    if binary_bitwise
+                    else ""
+                ),
+                other_tops=", t_rhs.get()" if binary_bitwise else "",
+                mixed_long_and=(
+                    BITWISE_AND_LONG_MASK if op == "bitwise_and.Tensor_out" else ""
+                ),
                 promote_integral="true" if base == "sum" else "false",
                 params=params,
                 bind=bind,
                 dtype_infer=dtype_infer,
                 complex=COMPLEX_ARITHMETIC.get(op, ""),
+                subtract="true" if base == "sub" else "false",
+                compare_id=(
+                    ["eq", "ne", "lt", "le", "gt", "ge"].index(base)
+                    if base in {"eq", "ne", "lt", "le", "gt", "ge"}
+                    else 0
+                ),
+                scalar_add=(
+                    """\
+  if (other.device().is_cpu() && other.dim() == 0 && result_dtype == at::kFloat) {
+    auto out = at::empty(self.sizes(), self.options().dtype(result_dtype));
+    auto scalar = gcu::ToTopsatenScalar(other.item(), at::kFloat);
+    auto scale = gcu::ToTopsatenScalar(alpha, at::kFloat);
+    gcu::TopsatenTensorWrapper t_self(self), t_out(out);
+    EXEC_TOPSATEN_CMD(topsatenAdd, self, t_out.get(), t_self.get(), scalar, scale);
+    return out;
+  }
+"""
+                    if base == "add"
+                    else ""
+                ),
+                scalar_add_explicit=(
+                    """\
+  if (self.scalar_type() == at::kFloat && at::result_type(self, other) == at::kFloat) {
+    auto out = at::empty(self.sizes(), self.options());
+    auto scalar = gcu::ToTopsatenScalar(other, at::kFloat);
+    auto scale = gcu::ToTopsatenScalar(alpha, at::kFloat);
+    gcu::TopsatenTensorWrapper t_self(self), t_out(out);
+    EXEC_TOPSATEN_CMD(topsatenAdd, self, t_out.get(), t_self.get(), scalar, scale);
+    return out;
+  }
+"""
+                    if base == "add"
+                    else ""
+                ),
+                long_compare=(
+                    "  if (at::result_type(self, other) == at::kLong) {\n"
+                    f"    return LongCompare(self, other, {['eq', 'ne', 'lt', 'le', 'gt', 'ge'].index(base)});\n"
+                    "  }\n"
+                    if base in {"eq", "ne", "lt", "le", "gt", "ge"}
+                    else ""
+                ),
             )
         )
         covered.append((op, tops, cat))

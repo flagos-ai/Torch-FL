@@ -49,7 +49,13 @@ from torch._dynamo.device_interface import (
     caching_worker_device_properties,
 )
 
+from torch_fl import _platform
 from torch_fl.compile.platform_profile import platform_profile
+from torch_fl.flagos._streams import (
+    get_raw_stream as _raw_stream,
+    set_stream as _set_stream,
+    set_stream_by_id as _set_stream_by_id,
+)
 
 
 DEVICE_TYPE = "flagos"
@@ -69,16 +75,12 @@ DEVICE_TYPE = "flagos"
 # backend on a wheel that pairs with a CPU-only torch. The distinction that
 # matters to this module is the same for all of them, so keep the checks keyed
 # on this set rather than on a vendor name.
-_NATIVE_ACCELERATORS = frozenset(
-    {"mthreads", "enflame", "kunlunxin", "iluvatar", "tsingmicro"}
-)
+_NATIVE_PLATFORMS = frozenset({"musa", "gcu", "kunlunxin", "iluvatar", "tsingmicro"})
 
 
 def is_native_accelerator() -> bool:
     """Whether the active accelerator runs without a usable CUDA runtime."""
-    from torch_fl._build_config import ACCELERATOR
-
-    return ACCELERATOR in _NATIVE_ACCELERATORS
+    return _platform.build_info().platform in _NATIVE_PLATFORMS
 
 
 def _triton_backend() -> tuple[str, str]:
@@ -203,111 +205,12 @@ def _vendor_device(device: Any = None) -> Any:
 def _hardware_module():
     """Return the module that answers *hardware* queries for this build.
 
-    CUDA-like builds share the physical GPU with torch.cuda, which reports real
-    properties, capability and raw streams. Ascend has no CUDA runtime, so
-    torch.flagos is the only source -- routing there would call into a shim that
-    is itself backed by flagos, or raise outright.
+    NVIDIA Native Host and native accelerator builds query the device through
+    FlagOS. Other CUDA-like builds share the device queries from torch.cuda.
     """
-    if platform_profile().is_cuda_like:
+    if platform_profile().is_cuda_like and not _platform.build_info().uses_nvidia_sdk:
         return torch.cuda
     return torch.flagos
-
-
-def _raw_stream(device_idx: int) -> int:
-    """Return the raw stream handle generated launch code hands to the kernel.
-
-    On Ascend this is the aclrtStream from torch_fl's own stream registry. It
-    must not fall back to 0: rt stream 0 is not ordered against the aclnn ops
-    producing the kernel's inputs, which silently corrupts results rather than
-    failing (see scripts/vendor/patch_triton_ascend.py for the nan-loss regression).
-    """
-    profile = platform_profile()
-    if profile.is_cuda_like:
-        return torch._C._cuda_getCurrentRawStream(device_idx)
-    if profile.vendor == "mthreads":
-        from torch_fl.compile.flagtree_shim import get_musa_current_raw_stream
-
-        return get_musa_current_raw_stream(device_idx)
-    if profile.vendor == "enflame":
-        from torch_fl.compile.flagtree_shim import get_gcu_current_raw_stream
-
-        return get_gcu_current_raw_stream(device_idx)
-    if profile.vendor == "kunlunxin":
-        from torch_fl.compile.flagtree_shim import get_kunlunxin_current_raw_stream
-
-        return get_kunlunxin_current_raw_stream(device_idx)
-    if profile.vendor == "iluvatar":
-        from torch_fl.compile.flagtree_shim import get_iluvatar_current_raw_stream
-
-        return get_iluvatar_current_raw_stream(device_idx)
-    if profile.vendor == "tsingmicro":
-        # Unlike Ascend, handle 0 is the *right* answer here rather than a
-        # fallback: the TX runtime has one default queue per device and the eager
-        # FlagGems kernels this build already runs launch on it, so compiled and
-        # eager kernels are ordered against each other by construction.
-        from torch_fl.compile.flagtree_shim import get_tsingmicro_current_raw_stream
-
-        return get_tsingmicro_current_raw_stream(device_idx)
-
-    from torch_fl.accelerator.ascend.acl_stream import current_acl_raw_stream
-
-    return current_acl_raw_stream(device_idx)
-
-
-def _set_stream(stream: Any) -> None:
-    profile = platform_profile()
-    if profile.is_cuda_like:
-        torch.cuda.set_stream(stream)
-        return
-    native = getattr(stream, "_stream", stream)
-    if profile.vendor == "mthreads" and not hasattr(native, "set_current"):
-        # Native MUSA currently exposes the default stream only. Reject a
-        # foreign stream instead of silently switching CUDA state.
-        if getattr(stream, "musa_stream", None) is not None:
-            return
-        torch.cuda.set_stream(stream)
-        return
-    if profile.vendor == "kunlunxin":
-        # The XPU runtime has one queue per device, denoted by handle 0, and the
-        # stream stand-in carries it; there is no other stream to switch to.
-        return
-    if profile.vendor == "tsingmicro":
-        # Same shape as kunlunxin: the TX runtime has the one default queue, and
-        # the stand-in torch.flagos.current_stream returns for it has no
-        # set_current to call.
-        return
-    native.set_current()
-
-
-def _set_stream_by_id(stream_id: int, device_index: int, device_type: int) -> None:
-    profile = platform_profile()
-    if profile.is_cuda_like or profile.vendor == "mthreads":
-        torch.cuda._set_stream_by_id(
-            stream_id=stream_id, device_index=device_index, device_type=device_type
-        )
-        return
-    if profile.vendor == "enflame":
-        from torch_fl.accelerator.enflame.tops_stream import TopsStream
-
-        TopsStream.borrowed(stream_id, device=device_index).set_current()
-        return
-    if profile.vendor == "kunlunxin":
-        # Single-queue device (handle 0): there is nothing else to switch to and
-        # no torch stream-id registry to switch it through.
-        return
-    if profile.vendor == "iluvatar":
-        from torch_fl.accelerator.iluvatar.ilu_stream import IluStream
-
-        IluStream.borrowed(stream_id, device=device_index).set_current()
-        return
-    if profile.vendor == "tsingmicro":
-        # Same as kunlunxin: single default queue, no torch stream-id registry.
-        return
-    # Native ACL streams have no torch stream-id registry; the id *is* the
-    # aclrtStream handle (see AclStream.stream_id), so switch on it directly.
-    from torch_fl.accelerator.ascend.acl_stream import AclStream
-
-    AclStream.borrowed(stream_id, device=device_index).set_current()
 
 
 def _exchange_device(device_idx: int) -> int:
@@ -317,7 +220,7 @@ def _exchange_device(device_idx: int) -> int:
     # FlagGems-primary wheel), where the call raises "PyTorch was compiled
     # without CUDA support" -- so gate on the torch, not the platform, and go
     # through the flagos runtime otherwise.
-    if platform_profile().is_cuda_like and _torch_has_cuda_kernels():
+    if _hardware_module() is torch.cuda and _torch_has_cuda_kernels():
         return torch.cuda._exchange_device(device_idx)
     if device_idx < 0:
         return -1
@@ -408,6 +311,11 @@ class FlagOSDeviceInterface(DeviceInterface):
 
     @staticmethod
     def is_bf16_supported(including_emulation: bool = True) -> bool:
+        if _platform.build_info().uses_nvidia_sdk:
+            return (
+                including_emulation
+                or FlagOSDeviceInterface.get_compute_capability() >= 80
+            )
         if platform_profile().is_cuda_like:
             return torch.cuda.is_bf16_supported()
         # Native runtimes advertise their supported autocast dtypes through
@@ -423,6 +331,9 @@ class FlagOSDeviceInterface(DeviceInterface):
             # its compiler requires the device's string instruction-set name.
             arch = torch.cuda.get_device_properties(_device_index(device)).gcnArchName
             return str(arch).split(":", 1)[0]
+        if _platform.build_info().uses_nvidia_sdk:
+            props = torch.flagos.get_device_properties(_vendor_device(device))
+            return props.major * 10 + props.minor
         if profile.is_cuda_like and _torch_has_cuda_kernels():
             major, minor = torch.cuda.get_device_capability(_device_index(device))
             return major * 10 + minor
@@ -461,6 +372,11 @@ class FlagOSDeviceInterface(DeviceInterface):
             # major/minor pair, and the number that reaches Triton as
             # GPUTarget.arch is the one its own driver reports.
             return _tsingmicro_arch()
+        if profile.vendor == "cambricon":
+            # Same reasoning again: MLU reports no compute-capability pair, and
+            # its driver states the number that reaches Triton as GPUTarget.arch
+            # (592 on an MLU590).
+            return _cambricon_arch()
         # Ascend: `cc` reaches Triton as GPUTarget.arch, and the Ascend backend
         # expects a SoC name there (e.g. "Ascend910_9382"), not a number. That is
         # what its own driver reports, so read it from the same place.
@@ -472,7 +388,7 @@ class FlagOSDeviceInterface(DeviceInterface):
             # No CUDA compute-capability floor applies: the vendor Triton
             # backend decides whether it supports the target device.
             return True
-        return torch.cuda.get_device_properties(_device_index(device)).major >= 7
+        return FlagOSDeviceInterface.get_device_properties(device).major >= 7
 
     @staticmethod
     def raise_if_triton_unavailable(device: Any = None) -> None:
@@ -489,8 +405,6 @@ class FlagOSDeviceInterface(DeviceInterface):
 
         _, triton_backend = _triton_backend()
         if triton_backend not in triton.backends.backends:
-            from torch_fl._build_config import ACCELERATOR
-
             hint = {
                 "mthreads": "install the MThreads FlagTree runtime for MUSA",
                 "enflame": (
@@ -501,7 +415,7 @@ class FlagOSDeviceInterface(DeviceInterface):
                     "install the TsingMicro FlagTree build, whose triton carries "
                     "the 'tsingmicro' backend"
                 ),
-            }.get(ACCELERATOR, "install the vendor Triton runtime")
+            }.get(_platform.build_info().vendor, "install the vendor Triton runtime")
             raise RuntimeError(
                 f"triton not built with the '{triton_backend}' backend; {hint}"
             )
@@ -532,6 +446,20 @@ def _kunlunxin_arch(_cache: list = []) -> int:
     drift from what ``driver.active.get_current_target()`` would report. The XPU
     device reports no compute-capability pair to derive it from, so the driver is
     the only authority.
+    """
+    if not _cache:
+        from triton.runtime import driver
+
+        _cache.append(int(driver.active.get_current_target().arch))
+    return _cache[0]
+
+
+def _cambricon_arch(_cache: list = []) -> int:
+    """Arch the MLU Triton backend compiles for, as ``GPUTarget.arch``.
+
+    Same shape as ``_kunlunxin_arch`` and read from the same authority: the MLU
+    driver answers ``driver.active.get_current_target()`` with, for an MLU590,
+    ``GPUTarget(backend='mlu', arch=592, warp_size=0)``.
     """
     if not _cache:
         from triton.runtime import driver
@@ -615,10 +543,11 @@ def _patch_device_properties() -> None:
     profile = platform_profile()
     cuda_like = profile.is_cuda_like
     vendor = profile.vendor
+    sdk = _platform.build_info().uses_nvidia_sdk
 
     def create(device: Any) -> Any:
         is_flagos = device is not None and getattr(device, "type", None) == DEVICE_TYPE
-        if is_flagos and cuda_like and not _torch_has_cuda_kernels():
+        if is_flagos and cuda_like and (sdk or not _torch_has_cuda_kernels()):
             # A CUDA-like platform can still link the CPU-only pip torch -- the
             # default FlagGems-primary wheel does. `torch.cuda` answers nothing
             # there while still looking available (torch_fl aliases the probe to
@@ -1073,6 +1002,10 @@ def register_flagos_device_interface() -> None:
     dyn_di.get_interface_for_device("cpu")
 
     _register_gpu_type()
+    if platform_profile().compiler == "metal":
+        _patch_joint_graph_pattern_init()
+        register_interface_for_device(DEVICE_TYPE, FlagOSDeviceInterface)
+        return
     _patch_triton_warp_size()
     _patch_device_properties()
     _patch_inductor_benchmark_device()
@@ -1104,6 +1037,9 @@ def register_flagos_device_interface() -> None:
         platform_profile().is_cuda_like and _torch_has_cuda_kernels()
     ):
         register_interface_for_device(device_type, FlagOSDeviceInterface)
+    # Inductor resolves HIP launchers through its CUDA interface alias.
+    if device_type == "hip" and not _torch_has_cuda_kernels():
+        register_interface_for_device("cuda", FlagOSDeviceInterface)
 
     # torch.utils._triton caches this result and may have been queried during
     # torch import, before torch_fl registered PrivateUse1. Invalidate it after

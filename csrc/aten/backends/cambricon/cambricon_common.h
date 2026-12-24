@@ -127,6 +127,9 @@ inline cnnlHandle_t HandleForDevice(int device_index) {
   return handle;
 }
 
+at::Tensor DtypeCast(const at::Tensor& input, at::ScalarType dtype,
+                     const at::Tensor& destination = {});
+
 // cnnlDataType_t for an aten dtype. Only the types a kernel declares support
 // for are mapped; everything else is a programming error in that kernel's
 // dtype gate, not a fallback the marshalling layer should invent.
@@ -179,6 +182,10 @@ class TensorDesc {
   void Set(const at::Tensor& tensor) {
     const auto sizes = tensor.sizes();
     std::vector<int> dims(sizes.begin(), sizes.end());
+    TORCH_CHECK(
+        !dims.empty(),
+        "flagos cambricon: a rank-0 tensor reached a CNNL descriptor (",
+        tensor.scalar_type(), ")");
     CheckCnnl(
         cnnlSetTensorDescriptor(
             desc_,
@@ -187,6 +194,30 @@ class TensorDesc {
             static_cast<int>(dims.size()),
             dims.empty() ? nullptr : dims.data()),
         "cnnlSetTensorDescriptor");
+  }
+
+  // Describes `tensor` with its own strides.
+  //
+  // CNNL requires the lowest-dimension stride to be 1, so this only serves
+  // views that already satisfy it. A transposed matrix does not -- w.t() of a
+  // (K, N) weight carries strides (1, K) -- and is handled by describing the
+  // underlying storage and setting the matmul transpose flag instead, which
+  // keeps the weight from being copied (copying it made the multiply 242 times
+  // slower than the same product on a contiguous operand).
+  void SetStrided(const at::Tensor& tensor) {
+    const auto sizes = tensor.sizes();
+    const auto strides = tensor.strides();
+    std::vector<int> dims(sizes.begin(), sizes.end());
+    std::vector<int> steps(strides.begin(), strides.end());
+    CheckCnnl(
+        cnnlSetTensorDescriptorEx(
+            desc_,
+            CNNL_LAYOUT_ARRAY,
+            ToCnnlDtype(tensor.scalar_type()),
+            static_cast<int>(dims.size()),
+            dims.empty() ? nullptr : dims.data(),
+            dims.empty() ? nullptr : steps.data()),
+        "cnnlSetTensorDescriptorEx");
   }
 
   cnnlTensorDescriptor_t get() const { return desc_; }
@@ -213,6 +244,43 @@ class OpTensorDesc {
 
  private:
   cnnlOpTensorDescriptor_t desc_ = nullptr;
+};
+
+// An activation descriptor, used for the modes CNNL exposes through
+// cnnlActivationForward / cnnlActivationBackward rather than as their own entry
+// point -- silu is one: there is no cnnlSilu, but the mode CNNL_ACTIVATION_SILU
+// is supported.
+class ActivationDesc {
+ public:
+  explicit ActivationDesc(
+      cnnlActivationMode_t mode,
+      cnnlActivationPreference_t prefer = CNNL_ACTIVATION_HIGH_PRECISION,
+      cnnlNanPropagation_t nan = CNNL_NOT_PROPAGATE_NAN) {
+    CheckCnnl(
+        cnnlCreateActivationDescriptor(&desc_),
+        "cnnlCreateActivationDescriptor");
+    CheckCnnl(
+        cnnlSetActivationDescAttr(
+            desc_, CNNL_ACTIVATION_PREFERENCE, &prefer, sizeof(prefer)),
+        "cnnlSetActivationDescAttr (preference)");
+    CheckCnnl(
+        cnnlSetActivationDescAttr(
+            desc_, CNNL_ACTIVATION_MODE, &mode, sizeof(mode)),
+        "cnnlSetActivationDescAttr (mode)");
+    CheckCnnl(
+        cnnlSetActivationDescAttr(
+            desc_, CNNL_ACTIVATION_NAN_PROP, &nan, sizeof(nan)),
+        "cnnlSetActivationDescAttr (NaN propagation)");
+  }
+  ~ActivationDesc() { cnnlDestroyActivationDescriptor(desc_); }
+
+  ActivationDesc(const ActivationDesc&) = delete;
+  ActivationDesc& operator=(const ActivationDesc&) = delete;
+
+  cnnlActivationDescriptor_t get() const { return desc_; }
+
+ private:
+  cnnlActivationDescriptor_t desc_ = nullptr;
 };
 
 } // namespace at::native::flagos::cambricon

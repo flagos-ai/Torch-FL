@@ -45,6 +45,7 @@ Modeled on ``torch_fl/accelerator/metax/_metax_compat.py``.
 import ctypes
 import functools
 import os
+import sys
 import warnings
 from dataclasses import dataclass
 from typing import Union
@@ -105,10 +106,15 @@ class _CudaPhiloxGenerator:
     """
 
     def __init__(self, seed):
+        from torch_fl import _C
+
+        self._check_graph_rng = getattr(_C, "_check_cuda_graph_rng", None)
         self._seed = int(seed) & _UINT64_MASK
         self._offset = 0
 
     def get_state(self):
+        if self._check_graph_rng is not None:
+            self._check_graph_rng()
         # 16 bytes of seed+offset, the layout a CUDA generator exposes.
         return torch.tensor(
             [_as_int64_bits(self._seed), _as_int64_bits(self._offset)],
@@ -215,6 +221,8 @@ _ATTR_L2_CACHE_SIZE = 38
 _ATTR_MAX_THREADS_PER_MP = 39
 _ATTR_WARP_SIZE = 10
 _ATTR_MAX_THREADS_PER_BLOCK = 1
+_ATTR_MAX_REGS_PER_MP = 82
+_ATTR_MAX_SHARED_MEM_PER_MP = 81
 
 
 @dataclass
@@ -246,6 +254,8 @@ class _CudaDeviceProperties:
     # CUDA's documented ceiling for one block of threads. Every device this shim
     # describes reports 1024, so the default and the queried value agree.
     max_threads_per_block: int = 1024
+    regs_per_multiprocessor: int | None = None
+    shared_memory_per_multiprocessor: int | None = None
     is_integrated: bool = False
     is_multi_gpu_board: bool = False
     gcnArchName: str = ""
@@ -375,6 +385,9 @@ def _query_device_properties(device_index: int) -> _CudaDeviceProperties:
     props.max_threads_per_block = attr(
         _ATTR_MAX_THREADS_PER_BLOCK, props.max_threads_per_block
     )
+    props.regs_per_multiprocessor = attr(_ATTR_MAX_REGS_PER_MP, None)
+    props.shared_memory_per_multiprocessor = attr(_ATTR_MAX_SHARED_MEM_PER_MP, None)
+    props.gcnArchName = props.name
 
     total = ctypes.c_size_t(0)
     try:
@@ -394,19 +407,32 @@ def _get_props(device=None) -> _CudaDeviceProperties:
 
 
 def _load_cudart():
-    """Load libcudart.so for cudaDeviceSynchronize, cached."""
+    """Load the CUDA runtime from the loader or the toolkit, cached."""
     global _cudart
     if _cudart is not None:
         return _cudart
-    try:
-        _cudart = ctypes.CDLL("libcudart.so")
-    except OSError:
-        cuda_home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
+    cuda_home = os.environ.get("CUDA_HOME", "/usr/local/cuda")
+    for path in (
+        "libcudart.so.13",
+        "libcudart.so.12",
+        "libcudart.so",
+        f"{cuda_home}/lib64/libcudart.so",
+    ):
         try:
-            _cudart = ctypes.CDLL(f"{cuda_home}/lib64/libcudart.so")
+            _cudart = ctypes.CDLL(path)
         except OSError:
-            _cudart = None
+            continue
+        break
     return _cudart
+
+
+def cuda_runtime_version() -> str | None:
+    """Return the CUDA Toolkit runtime version available to the NVIDIA shim."""
+    runtime = _load_cudart()
+    version = ctypes.c_int()
+    if runtime is None or runtime.cudaRuntimeGetVersion(ctypes.byref(version)) != 0:
+        return None
+    return f"{version.value // 1000}.{version.value % 1000 // 10}"
 
 
 def _real_stream(device_index=0):
@@ -417,6 +443,10 @@ def _real_stream(device_index=0):
     denotes the same physical stream the boxing kernels submit to. Returns
     ``None`` on a runtime with no CUDA stream API to read from.
     """
+    # A CPU wheel cannot construct a real CUDA stream. Reentering flagos here
+    # would construct another _StreamShim and recurse until RecursionError.
+    if not hasattr(torch._C, "_cuda_getCurrentStream"):
+        return None
     flagos = getattr(torch, "flagos", None)
     if flagos is None:
         return None
@@ -431,9 +461,9 @@ class _StreamShim:
     """Stream stand-in for the CPU torch wheel, where ``torch.cuda.Stream`` is a
     dummy base class that raises on construction.
 
-    Triton's launcher reads ``.cuda_stream`` to pick the launch stream; that is 0,
-    the null/default stream, until something selects another one, matching the
-    boxing path where the caching allocator is given ``stream=nullptr``.
+    Triton's launcher reads ``.cuda_stream`` to pick the launch stream. Native
+    NVIDIA builds read the runtime's stream registry; legacy boxing uses its
+    null stream when a real CUDA stream object is unavailable.
 
     The event/ordering half of the stream API delegates to the real stream
     (``_real_stream``) rather than being stubbed out. ``torch.cuda.Stream``
@@ -446,15 +476,28 @@ class _StreamShim:
     ``_synchronize``-only, `.cuda_stream`-only surface broke on PPU.
     """
 
-    def __init__(self, index=0):
+    def __init__(self, index=0, *, use_default=False):
         self.cuda_stream = 0
         self.device_index = index
+        self._real = None
+        core = getattr(sys.modules.get("torch_fl"), "_C", None)
+        name = (
+            "_get_nvidia_default_raw_stream"
+            if use_default
+            else "_get_nvidia_current_raw_stream"
+        )
+        native = getattr(core, name, None)
+        if native is not None:
+            self.cuda_stream = native(index)
+            return
         # Snapshot the stream that is current *now*, rather than reading it on
         # every attribute access. A stream object has to keep denoting the same
         # stream for as long as it is held: torch.cuda.StreamContext saves
         # current_stream() on entry and restores it on exit, so a live view would
         # restore whatever became current in between -- i.e. never restore at all.
         self._real = _real_stream(index)
+        if self._real is not None:
+            self.cuda_stream = self._real.cuda_stream
 
     @property
     def device(self):
@@ -468,7 +511,7 @@ class _StreamShim:
 
     @property
     def stream_id(self):
-        return 0 if self._real is None else self._real.stream_id
+        return self.cuda_stream if self._real is None else self._real.stream_id
 
     @property
     def handle(self):
@@ -625,18 +668,27 @@ def patch_torch_cuda_for_flagos():
     torch.cuda._maybe_exchange_device = _exchange_device
 
     # Streams for triton raw-stream lookup.
-    torch.cuda.current_stream = lambda device=None: _StreamShim(_device_index(device))
-    torch.cuda.default_stream = lambda device=None: _StreamShim(_device_index(device))
+    torch.cuda.current_stream = lambda device=None: _StreamShim(
+        _current_device() if device is None else _device_index(device)
+    )
+    torch.cuda.default_stream = lambda device=None: _StreamShim(
+        _current_device() if device is None else _device_index(device), use_default=True
+    )
 
-    # torch.cuda.set_stream -- and therefore StreamContext, i.e. every
-    # ``with torch.cuda.stream(...)`` block -- writes through
-    # torch._C._cuda_setStream, absent from the CPU wheel. The shims above always
-    # denote stream 0, so "switch to the shim's stream" is switching to the stream
-    # already selected; dropping the call is not an approximation of the switch,
-    # it is the switch. Triton's do_bench_cudagraph enters a torch.cuda.stream
-    # block before benchmarking any candidate config.
+    # CPU wheels have no CUDA stream setter. These compatibility objects expose
+    # handles for launchers; native stream selection uses torch.Stream on the
+    # flagos device. Legacy autotuning contexts keep their no-op setter.
     if not hasattr(torch._C, "_cuda_setStream"):
         torch.cuda.set_stream = lambda stream: None
+
+    from torch_fl import _C
+
+    if (
+        _flagos is not None
+        and torch.version.cuda is None
+        and hasattr(_C, "_is_current_cuda_stream_capturing")
+    ):
+        torch.cuda.is_current_stream_capturing = _flagos.is_current_stream_capturing
 
     # torch.cuda.Event/Stream are dummy base classes in the CPU wheel and raise
     # on construction. flagos ships working ones over the same physical GPU
@@ -704,8 +756,17 @@ def patch_torch_cuda_for_flagos():
         torch.cuda.reset_max_memory_allocated = torch.cuda.reset_peak_memory_stats
 
     # triton reads torch._C._cuda_getCurrentRawStream(idx) -> raw handle.
+    native_stream = getattr(
+        getattr(_flagos, "_C", None),
+        "_get_native_current_raw_stream",
+        None,
+    )
+
+    def _current_raw_stream(idx=0):
+        return native_stream(idx) if native_stream is not None else 0
+
     try:
-        torch._C._cuda_getCurrentRawStream = lambda idx=0: 0
+        torch._C._cuda_getCurrentRawStream = _current_raw_stream
     except Exception:
         pass
     try:
@@ -721,7 +782,7 @@ def patch_torch_cuda_for_flagos():
     # philox_backend_seed_offset unpacks) and route cuda seeding to them, so
     # torch.manual_seed(s) -> torch.cuda.manual_seed_all(s) reseeds them and
     # gems RNG becomes reproducible. This is the SAME shape the metax branch
-    # uses; it replaces the old _patch_flaggems_philox monkeypatch.
+    # uses; it replaces the old patch_philox monkeypatch.
     def _manual_seed(seed):
         seed = int(seed)
         idx = _current_device()
@@ -789,6 +850,8 @@ _VENDOR_DEVICE_NAME = "cuda"
 # remedy newly enables every guarded FlagGems kernel on a platform this change
 # was not measured on. Add a vendor here only with a survey run on its hardware.
 _ALIGNED_VENDORS = ("nvidia", "hygon")
+# CPU-Torch compiled hosts have their own measured launch/layout cohort.
+_ALIGNED_NATIVE_HOST_VENDORS = ("metax",)
 
 
 def _flag_gems_package_root():
@@ -850,7 +913,9 @@ def _accept_plugin_device(fn):
     the wrapped call keeps torch's own semantics for its own device type.
     """
 
-    @functools.wraps(fn)
+    # Native Host identifies this closure by its module and qualified name.
+    # Keep the wrapper's identity and bind the active device query at runtime.
+    @functools.wraps(fn, assigned=("__name__", "__doc__", "__annotations__"))
     def lookup(device=None, *args, **kwargs):
         index = _plugin_device_index(device)
         if index is not None:
@@ -860,7 +925,7 @@ def _accept_plugin_device(fn):
     return lookup
 
 
-def patch_flaggems_device_name() -> bool:
+def patch_flaggems_device_name(*, native_hosts=False) -> bool:
     """Point FlagGems' device identity at the name torch_fl registered.
 
     FlagGems decides per op between running its Triton kernel and handing the
@@ -907,9 +972,9 @@ def patch_flaggems_device_name() -> bool:
     than of the name, so no realignment reaches it. Only
     ``special_modified_bessel_k0`` and its ``.out`` assert on it and so fail for
     that reason; the rest use it to choose between paths and pass in both arms.
-    Only the two vendors in ``_ALIGNED_VENDORS`` are realigned; see the constant
-    for why the other four descriptors that name this accelerator ``cuda`` are
-    not.
+    Ordinary builds realign only ``_ALIGNED_VENDORS``. The native-host build
+    additionally admits ``_ALIGNED_NATIVE_HOST_VENDORS`` from its measured
+    compiled-host cohort.
 
     Those two classes are what the rewrite is *for*; a third thing it reaches is
     not a guard at all. A module global holding the name is not always compared:
@@ -943,7 +1008,7 @@ def patch_flaggems_device_name() -> bool:
     device.name`` in 13 of the generic-path modules, ``_DEVICE_NAME`` in
     ``ops/mul.py``). Correcting the singleton alone would leave each of those
     literals stale, so every already-loaded flag_gems module is rewritten as
-    well. Idempotent, and a no-op for any vendor outside ``_ALIGNED_VENDORS``.
+    well. Idempotent, and a no-op outside the applicable measured vendor set.
     """
     import importlib.util
     import sys
@@ -959,7 +1024,8 @@ def patch_flaggems_device_name() -> bool:
             return False
 
     detector = DeviceDetector()
-    if detector.vendor_name not in _ALIGNED_VENDORS:
+    aligned = _ALIGNED_VENDORS + (_ALIGNED_NATIVE_HOST_VENDORS if native_hosts else ())
+    if detector.vendor_name not in aligned:
         return False
 
     stale = detector.name
@@ -1001,6 +1067,85 @@ def patch_flaggems_device_name() -> bool:
     return True
 
 
+def _summarize_bench(times, quantiles, return_mode):
+    import statistics
+
+    if quantiles is not None:
+        times_sorted = sorted(times)
+
+        def quantile(q):
+            pos = q * (len(times_sorted) - 1)
+            lo = int(pos)
+            hi = min(lo + 1, len(times_sorted) - 1)
+            frac = pos - lo
+            return times_sorted[lo] * (1 - frac) + times_sorted[hi] * frac
+
+        result = [quantile(q) for q in quantiles]
+        return result[0] if len(result) == 1 else result
+
+    if return_mode == "min":
+        return min(times)
+    if return_mode == "max":
+        return max(times)
+    if return_mode == "median":
+        return statistics.median(times)
+    if return_mode == "all":
+        return times
+    return statistics.mean(times)
+
+
+def _do_bench_native_cudagraph(
+    fn, rep=20, grad_to_none=None, quantiles=None, return_mode="mean", n_retries=10
+):
+    """Measure GPU execution per call using the Native Host CUDA Graph API."""
+    if type(n_retries) is not int or n_retries <= 0:
+        raise ValueError("n_retries must be a positive integer")
+    if return_mode not in ("min", "max", "median", "mean", "all"):
+        raise ValueError(f"Unsupported benchmark return mode {return_mode!r}")
+
+    device = torch.device("flagos", torch.flagos.current_device())
+    stream = torch.Stream(device=device)
+    stream.wait_stream(torch.flagos.current_stream(device))
+    start = torch.Event(device=device, enable_timing=True)
+    end = torch.Event(device=device, enable_timing=True)
+    graph = torch.flagos.CUDAGraph()
+
+    def call():
+        if grad_to_none is not None:
+            for tensor in grad_to_none:
+                tensor.grad = None
+        fn()
+
+    times = []
+    with stream:
+        try:
+            call()
+            start.record(stream)
+            for _ in range(5):
+                call()
+            end.record(stream)
+            end.synchronize()
+            estimate_ms = start.elapsed_time(end) / 5
+            repeats = max(1, int(rep / estimate_ms)) if estimate_ms > 0 else 1000
+
+            def capture():
+                for _ in range(repeats):
+                    call()
+
+            graph.capture(capture)
+            for _ in range(n_retries):
+                start.record(stream)
+                graph.replay()
+                end.record(stream)
+                end.synchronize()
+                times.append(start.elapsed_time(end) / repeats)
+        finally:
+            stream.synchronize()
+            graph.reset()
+
+    return _summarize_bench(times, quantiles, return_mode)
+
+
 def _patch_triton_do_bench():
     """Replace triton.testing.do_bench to avoid CUDA Event timing.
 
@@ -1017,7 +1162,6 @@ def _patch_triton_do_bench():
         return
 
     import time
-    import statistics
 
     def _do_bench(
         fn,
@@ -1043,28 +1187,7 @@ def _patch_triton_do_bench():
             _synchronize()
             times.append((time.perf_counter() - t0) * 1000.0)  # ms
 
-        if quantiles is not None:
-            times_sorted = sorted(times)
-
-            def _quantile(q):
-                pos = q * (len(times_sorted) - 1)
-                lo = int(pos)
-                hi = min(lo + 1, len(times_sorted) - 1)
-                frac = pos - lo
-                return times_sorted[lo] * (1 - frac) + times_sorted[hi] * frac
-
-            ret = [_quantile(q) for q in quantiles]
-            return ret[0] if len(ret) == 1 else ret
-
-        if return_mode == "min":
-            return min(times)
-        if return_mode == "max":
-            return max(times)
-        if return_mode == "median":
-            return statistics.median(times)
-        if return_mode == "all":
-            return times
-        return statistics.mean(times)
+        return _summarize_bench(times, quantiles, return_mode)
 
     triton.testing.do_bench = _do_bench
     # Some triton versions cache the benchmarker on the driver; refresh it.
@@ -1073,23 +1196,15 @@ def _patch_triton_do_bench():
     except Exception:
         pass
 
-    # FlagGems' autotuner benchmarks each candidate config through a second
-    # triton entry point, ``triton.testing.do_bench_cudagraph``, which is the
-    # default for the replay protocol -- see
-    # flag_gems/utils/libentry.py's ``_select_benchmark_mode`` and the protocol
-    # resolver it calls, which picks replay because the active triton driver is
-    # the nvidia one. That helper captures a ``torch.cuda.CUDAGraph``, which this
-    # wheel cannot construct (see ``cuda_graph_supported``), so every candidate
-    # raises:
-    #
-    #     RuntimeError: Tried to instantiate dummy base class CUDAGraph
-    #
-    # ``LibEntry`` catches that per config, prints "[libentry] config ... failed to
-    # compile" and records an ``inf`` timing, so the noise is the visible half and
-    # the silent half is that no config is ever selected from measurement. Timing
-    # it with the same wall clock instead keeps autotuning doing what it is for --
-    # picking a config by comparing kernels -- which needs a stable relative
-    # number, not graph replay. Only on a build without the graph binding: where
-    # torch can capture, replay measures better and stays.
+    # FlagGems' replay protocol resolves this entry point for each candidate.
+    # CPU PyTorch exposes a dummy CUDA graph class, so choose a runtime that
+    # supports replay or keep the existing wall-clock measurement.
     if not cuda_graph_supported():
-        triton.testing.do_bench_cudagraph = _do_bench
+        from torch_fl import _C, _env
+
+        if hasattr(_C, "_capture_cuda_graph") and _env.flag(
+            "FLAGOS_USE_CACHING_ALLOCATOR", default=True
+        ):
+            triton.testing.do_bench_cudagraph = _do_bench_native_cudagraph
+        else:
+            triton.testing.do_bench_cudagraph = _do_bench

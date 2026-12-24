@@ -13,9 +13,9 @@
 # limitations under the License.
 
 """
-Which compiler a flagos build actually talks to.
+Compiler selection for the installed FlagOS runtime.
 
-flagos has no Triton backend of its own, so the compile path has to name the
+Triton builds use the installed hardware backend, so the compile path names the
 *hardware's* backend at two boundaries:
 
 * ``DeviceProperties.type`` -- inductor forwards this to Triton as
@@ -44,6 +44,8 @@ snippets come from the ACL runtime rather than from torch.cuda. That is what
 
 from dataclasses import dataclass
 
+from torch_fl import _platform
+
 
 @dataclass(frozen=True)
 class PlatformProfile:
@@ -59,14 +61,16 @@ class PlatformProfile:
             code can go through torch.cuda / the CUDA codegen snippets. False on
             runtimes with no CUDA at all (Ascend, MUSA).
         vendor: the ``ACCELERATOR`` this profile describes, used to pick the
-            vendor runtime when ``is_cuda_like`` is False and the two non-CUDA
-            paths diverge (ACL streams on Ascend, musa streams on MThreads).
+            vendor runtime when ``is_cuda_like`` is False.
+        compiler: the Inductor compiler family for the runtime. Metal builds
+            use Inductor's Metal scheduler and leave the Triton names empty.
     """
 
     triton_device_type: str
     triton_backend_key: str
     is_cuda_like: bool
     vendor: str = ""
+    compiler: str = "triton"
 
 
 # NVIDIA and every CUDA-compatible vendor build (MetaX excepted, below): flagos
@@ -143,27 +147,12 @@ _KUNLUNXIN_PROFILE = PlatformProfile(
     vendor="kunlunxin",
 )
 
-# Iluvatar (corex): the runtime is CUDA-shaped -- a real cuda_runtime.h and a
-# real libcudart -- and this build links the CPU torch wheel with its own stream
-# registry instead of torch.cuda (see csrc/runtime/accelerator/iluvatar/
-# stream.cc). Iluvatar's FlagTree does *not* name the target the CUDA way,
-# though. Measured on a BI-V150 with flagtree 0.6.2a3+iluvatar3.6:
-#
-#     >>> from triton.runtime.driver import driver
-#     >>> driver.active.get_current_target()
-#     GPUTarget(backend='corex', arch=71, warp_size=64)
-#
-# That is iron's/corex's own Triton backend, not NVIDIA's under another name:
-# with the profile naming the target "cuda" (backend key "nvidia"), every
-# kernel compiled through inductor fails to reach that backend, and a graph
-# that compiles and matches in the GPU-side comparison of
-# tests/integration/test_compile.py produces a wrong result or raises on this
-# hardware. The profile therefore reports the driver's own names, so
-# `DeviceProperties.type`, `GPUTarget.backend` and the backend lookup all agree
-# with what the installed Triton actually answers.
+# Iluvatar's FlagTree backend accepts Inductor's CUDA target alias and compiles
+# it as CoreX. The CPU torch wheel gets hardware and stream queries from the
+# FlagOS runtime.
 _ILUVATAR_PROFILE = PlatformProfile(
-    triton_device_type="corex",
-    triton_backend_key="corex",
+    triton_device_type="cuda",
+    triton_backend_key="iluvatar",
     is_cuda_like=False,
     vendor="iluvatar",
 )
@@ -180,42 +169,40 @@ _TSINGMICRO_PROFILE = PlatformProfile(
     vendor="tsingmicro",
 )
 
-# Both spellings of a platform are keys: the platform id, and the vendor name
-# setup.py writes into the build record where the two differ (hygon/dcu,
-# mthreads/musa, nvidia/cuda, thead/ppu). nvidia/cuda and thead/ppu are absent
-# on purpose -- they fall back to _CUDA_PROFILE, which is what they are.
+# Cambricon (MLU): the lane's triton wheel registers exactly one backend, named
+# "mlu", so both the reported target and the backend key are that name. The
+# build links the CPU torch wheel, so is_cuda_like is false for the same reason
+# as iluvatar -- torch.cuda cannot answer hardware or stream queries here, and
+# the raw stream comes from torch_fl's own registry instead (see _raw_stream).
+_CAMBRICON_PROFILE = PlatformProfile(
+    triton_device_type="mlu",
+    triton_backend_key="mlu",
+    is_cuda_like=False,
+    vendor="cambricon",
+)
+
+_METAL_PROFILE = PlatformProfile(
+    triton_device_type="",
+    triton_backend_key="",
+    is_cuda_like=False,
+    vendor="apple",
+    compiler="metal",
+)
+
 _PROFILES = {
     "dcu": _DCU_PROFILE,
-    "hygon": _DCU_PROFILE,
     "metax": _METAX_PROFILE,
     "ascend": _ASCEND_PROFILE,
     "musa": _MUSA_PROFILE,
-    "mthreads": _MUSA_PROFILE,
     "gcu": _GCU_PROFILE,
-    "enflame": _GCU_PROFILE,
     "kunlunxin": _KUNLUNXIN_PROFILE,
     "iluvatar": _ILUVATAR_PROFILE,
     "tsingmicro": _TSINGMICRO_PROFILE,
-    # No cambricon entry yet. Its Triton backend is "mlu" (the lane's triton
-    # wheel), but no torch.compile path on MLU has been measured, and the profile
-    # also states is_cuda_like, which decides whether inductor may go through
-    # torch.cuda -- on a build with no CUDA runtime that answer is not obvious
-    # enough to assert without a measurement. A Cambricon build therefore falls
-    # to _CUDA_PROFILE like any unlisted accelerator, which is the honest state
-    # until the compile path is exercised on an MLU.
+    "cambricon": _CAMBRICON_PROFILE,
+    "mps": _METAL_PROFILE,
 }
 
 
 def platform_profile() -> PlatformProfile:
-    """Return the compile profile for the accelerator this build targets.
-
-    The build record may name either spelling and so may a caller: setup.py
-    writes the *vendor* name where it differs from the platform id (hygon/dcu,
-    mthreads/musa, nvidia/cuda, thead/ppu), while CMake, the confs and the CI
-    lanes use the id. Reading only the id sent a DCU wheel to the CUDA fallback
-    -- Triton target "cuda", backend key "nvidia", no vendor -- which is the
-    `dcu` case of test_compile_platform_profile going red on every hygon lane.
-    """
-    from torch_fl._build_config import ACCELERATOR
-
-    return _PROFILES.get(ACCELERATOR, _CUDA_PROFILE)
+    """Return the compiler profile for the installed platform ID."""
+    return _PROFILES.get(_platform.build_info().platform, _CUDA_PROFILE)
