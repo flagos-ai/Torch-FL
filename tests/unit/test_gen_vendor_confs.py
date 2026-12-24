@@ -1023,3 +1023,20 @@ def test_retired_host_overloads_are_vendor_only(op):
 )
 def test_retired_hosts_do_not_match_other_operators(op):
     assert not g.vendor_only(op)
+
+
+@pytest.mark.parametrize(
+    "platform,route",
+    [
+        ("metax", "flaggems_cpp"),
+        ("ascend_tileops", "tileops"),
+        ("metax_tileops", "flaggems; Double:tileops"),
+    ],
+)
+def test_optional_routes_require_a_platform_implementation(platform, route):
+    routes = {"mm": route}
+    g._validate_optional_routes(platform, routes, {"mm"}, {"mm"})
+    with pytest.raises(SystemExit, match="missing .* implementation for mm"):
+        g._validate_optional_routes(platform, routes, set(), set())
+    with pytest.raises(SystemExit, match="missing .* implementation for mm"):
+        g._validate_optional_routes("hygon", routes, {"mm"}, {"mm"})
