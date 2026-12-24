@@ -8,6 +8,55 @@ import torch_fl  # noqa: F401
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("counts", [[1, 1], [0, 2], [2, 1]])
+def test_repeat_interleave_column_view(counts):
+    grid = torch.tensor([[counts[0], 2, 3], [counts[1], 2, 4]])
+    repeats = grid.to("flagos:0")[:, 0]
+    assert repeats.stride() == (3,)
+    actual = torch.repeat_interleave(repeats)
+    assert actual.device == repeats.device
+    torch.testing.assert_close(actual.cpu(), torch.repeat_interleave(grid[:, 0]))
+
+
+@pytest.mark.anyplatform
+def test_silu_after_removing_convolution_padding():
+    host = torch.linspace(-4, 4, 6144 * 240).reshape(1, 6144, 240).bfloat16()
+    host[:, :, 237:] = 17
+    x = host.to("flagos:0")[:, :, :237]
+    assert not x.is_contiguous()
+    actual = F.silu(x)
+    assert actual.device == x.device
+    torch.testing.assert_close(actual.cpu(), F.silu(host[:, :, :237]))
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("transpose", [False, True])
+def test_bf16_projection_without_bias(transpose):
+    left = torch.arange(246 * 512).reshape(246, 512) % 7 - 3
+    right = torch.arange(512 * 256).reshape(512, 256) % 5 - 2
+    x = left.bfloat16().to("flagos:0")
+    w = right.bfloat16().to(x.device)
+    if transpose:
+        w = w.t().contiguous().t()
+    actual = torch.mm(x, w)
+    assert actual.device == x.device
+    torch.testing.assert_close(actual.cpu(), (left.float() @ right.float()).bfloat16())
+
+
+@pytest.mark.anyplatform
+def test_bf16_vision_projection_broadcast_bias():
+    generator = torch.Generator().manual_seed(668)
+    x = torch.randn(2344, 4096, generator=generator).bfloat16()
+    weight = (torch.randn(1024, 4096, generator=generator) / 64).bfloat16()
+    bias = torch.linspace(-1, 1, 1024).bfloat16()
+    inputs = x.to("flagos:0")
+    actual = F.linear(inputs, weight.to(inputs.device), bias.to(inputs.device))
+    assert actual.device == inputs.device and actual.dtype == inputs.dtype
+    reference = F.linear(x.float(), weight.float(), bias.float()).bfloat16()
+    torch.testing.assert_close(actual.cpu(), reference, rtol=0.02, atol=0.02)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("rhs_shape", [(8,), (4, 8)])
 def test_add_out_and_inplace_share_destination(rhs_shape):
     left = torch.arange(32, dtype=torch.float32).reshape(4, 8)

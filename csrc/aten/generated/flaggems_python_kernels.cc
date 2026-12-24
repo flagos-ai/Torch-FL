@@ -4750,7 +4750,12 @@ at::Tensor & RenormInplaceKernelPython(at::Tensor & self, const at::Scalar & p, 
 
 static TypedSourceSlot RepeatInterleaveTensorFnSource("aten::repeat_interleave.Tensor", "flag_gems.repeat_interleave_tensor", "f7b9c2a92fe37006ab6e05b1b6c9496a13b42b178619a40f4fe19a55baed6fbf", "{\"abi\": \"f7b9c2a92fe37006ab6e05b1b6c9496a13b42b178619a40f4fe19a55baed6fbf\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"output_size\", \"type\": \"::std::optional<int64_t>\"}], \"host\": \"flag_gems.repeat_interleave_tensor\", \"op\": \"aten::repeat_interleave.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor RepeatInterleaveTensorKernelPython(const at::Tensor & repeats, ::std::optional<int64_t> output_size) {
-  auto result = RepeatInterleaveTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.repeat_interleave_tensor", {repeats}, {PyKwarg{"output_size", output_size}}); }, static_cast<const at::Tensor&>(repeats), static_cast<const ::std::optional<int64_t>&>(output_size));
+#if defined(USE_KUNLUNXIN)
+  const auto dense_input = repeats.contiguous();
+#else
+  const auto& dense_input = repeats;
+#endif
+  auto result = RepeatInterleaveTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.repeat_interleave_tensor", {dense_input}, {PyKwarg{"output_size", output_size}}); }, static_cast<const at::Tensor&>(dense_input), static_cast<const ::std::optional<int64_t>&>(output_size));
   UnboxToFlagos(result);
   return result;
 }
@@ -5037,12 +5042,17 @@ at::Tensor & SignbitOutKernelPython(const at::Tensor & self, at::Tensor & out) {
 
 static TypedSourceSlot SiluFnSource("aten::silu", "flag_gems.silu", "77ede37f10b7b913efee7aa0481df144a21be010fa9f631bc96aac6e8efdc723", "{\"abi\": \"77ede37f10b7b913efee7aa0481df144a21be010fa9f631bc96aac6e8efdc723\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.silu\", \"op\": \"aten::silu\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor SiluKernelPython(const at::Tensor & self) {
+#if defined(USE_KUNLUNXIN)
+  const auto dense_input = self.contiguous();
+#else
+  const auto& dense_input = self;
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (auto result = ::flagos::nvidia::TryPointwise(
       ::flagos::nvidia::PointwiseOp::Silu, self); result.defined())
     return result;
 #endif
-  auto result = SiluFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.silu", {self}); }, static_cast<const at::Tensor&>(self));
+  auto result = SiluFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.silu", {dense_input}); }, static_cast<const at::Tensor&>(dense_input));
   UnboxToFlagos(result);
   return result;
 }

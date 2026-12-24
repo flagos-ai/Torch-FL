@@ -2626,6 +2626,18 @@ def gen_flaggems_python_kernel(
             "#endif\n"
         )
         layout_names["self"] = "reduction_input"
+    if op in ("repeat_interleave.Tensor", "silu"):
+        # The Kunlunxin kernels read flat offsets, including for column views
+        # and convolution outputs sliced to remove right padding.
+        arg = "repeats" if op == "repeat_interleave.Tensor" else "self"
+        layout_prelude += (
+            "#if defined(USE_KUNLUNXIN)\n"
+            f"  const auto dense_input = {arg}.contiguous();\n"
+            "#else\n"
+            f"  const auto& dense_input = {arg};\n"
+            "#endif\n"
+        )
+        layout_names[arg] = "dense_input"
     if op == "slice_backward":
         # The published kernel uses linear source offsets, including when
         # CatBackward provides a gradient view with gaps between rows.
