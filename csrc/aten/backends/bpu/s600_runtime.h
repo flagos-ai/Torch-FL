@@ -37,6 +37,7 @@
 #include <c10/core/Scalar.h>
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 namespace flagos {
@@ -67,6 +68,13 @@ at::Tensor Gelu(const at::Tensor& self, const std::string& approximate);
 at::Tensor Softplus(const at::Tensor& self, const at::Scalar& beta,
                     const at::Scalar& threshold);
 at::Tensor PowTensorScalar(const at::Tensor& self, const at::Scalar& exponent);
+
+// Library/context access for the hand-written companion kernels (s600_mm.cc).
+// The caller must hold RuntimeMutex() around LibraryHandle()/RuntimeContext()
+// and around any libs600ops call that uses the shared s600_ctx.
+std::mutex& RuntimeMutex();
+void* LibraryHandle();
+void* RuntimeContext();
 
 }  // namespace s600
 }  // namespace bpu

@@ -20,11 +20,14 @@
 
 #pragma once
 
+#include <ATen/ATen.h>
 #include <ATen/core/Tensor.h>
 #include <c10/core/Scalar.h>
 
+#include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 
 namespace at {
 namespace native {
@@ -64,6 +67,50 @@ at::Tensor EluKernelBpu(const at::Tensor& self, const at::Scalar& alpha, const a
 at::Tensor GeluKernelBpu(const at::Tensor& self, std::string_view approximate);
 at::Tensor SoftplusKernelBpu(const at::Tensor& self, const at::Scalar& beta, const at::Scalar& threshold);
 at::Tensor PowTensorScalarKernelBpu(const at::Tensor& self, const at::Scalar& exponent);
+at::Tensor MmKernelBpu(const at::Tensor& self, const at::Tensor& mat2);
+at::Tensor EmbeddingKernelBpu(const at::Tensor& weight, const at::Tensor& indices, int64_t padding_idx, bool scale_grad_by_freq, bool sparse);
+at::Tensor IndexSelectKernelBpu(const at::Tensor& self, int64_t dim, const at::Tensor& index);
+at::Tensor CatKernelBpu(const at::ITensorListRef& tensors, int64_t dim);
+at::Tensor ArangeKernelBpu(const at::Scalar& end, std::optional<at::ScalarType> dtype, std::optional<at::Layout> layout, std::optional<at::Device> device, std::optional<bool> pin_memory);
+at::Tensor ArangeStartKernelBpu(const at::Scalar& start, const at::Scalar& end, std::optional<at::ScalarType> dtype, std::optional<at::Layout> layout, std::optional<at::Device> device, std::optional<bool> pin_memory);
+at::Tensor ArangeStartStepKernelBpu(const at::Scalar& start, const at::Scalar& end, const at::Scalar& step, std::optional<at::ScalarType> dtype, std::optional<at::Layout> layout, std::optional<at::Device> device, std::optional<bool> pin_memory);
+at::Tensor OnesKernelBpu(at::IntArrayRef size, std::optional<at::ScalarType> dtype, std::optional<at::Layout> layout, std::optional<at::Device> device, std::optional<bool> pin_memory);
+at::Tensor ZerosKernelBpu(at::IntArrayRef size, std::optional<at::ScalarType> dtype, std::optional<at::Layout> layout, std::optional<at::Device> device, std::optional<bool> pin_memory);
+at::Tensor FullKernelBpu(at::IntArrayRef size, const at::Scalar& fill_value, std::optional<at::ScalarType> dtype, std::optional<at::Layout> layout, std::optional<at::Device> device, std::optional<bool> pin_memory);
+at::Tensor ScalarTensorKernelBpu(const at::Scalar& s, std::optional<at::ScalarType> dtype, std::optional<at::Layout> layout, std::optional<at::Device> device, std::optional<bool> pin_memory);
+at::Tensor LiftFreshKernelBpu(const at::Tensor& self);
+at::Tensor& FillInplaceScalarKernelBpu(at::Tensor& self, const at::Scalar& value);
+at::Tensor& ZeroInplaceKernelBpu(at::Tensor& self);
+at::Tensor TrilKernelBpu(const at::Tensor& self, int64_t diagonal);
+at::Tensor WhereSelfKernelBpu(const at::Tensor& condition, const at::Tensor& self, const at::Tensor& other);
+at::Tensor MaskedFillScalarKernelBpu(const at::Tensor& self, const at::Tensor& mask, const at::Scalar& value);
+at::Tensor IsNegInfKernelBpu(const at::Tensor& self);
+at::Tensor LeTensorKernelBpu(const at::Tensor& self, const at::Tensor& other);
+at::Tensor LeScalarKernelBpu(const at::Tensor& self, const at::Scalar& other);
+at::Tensor LtTensorKernelBpu(const at::Tensor& self, const at::Tensor& other);
+at::Tensor LtScalarKernelBpu(const at::Tensor& self, const at::Scalar& other);
+at::Tensor EqTensorKernelBpu(const at::Tensor& self, const at::Tensor& other);
+at::Tensor EqScalarKernelBpu(const at::Tensor& self, const at::Scalar& other);
+at::Tensor NeTensorKernelBpu(const at::Tensor& self, const at::Tensor& other);
+at::Tensor NeScalarKernelBpu(const at::Tensor& self, const at::Scalar& other);
+at::Tensor AnyKernelBpu(const at::Tensor& self);
+at::Tensor AnyDimKernelBpu(const at::Tensor& self, int64_t dim, bool keepdim);
+at::Tensor AllKernelBpu(const at::Tensor& self);
+at::Tensor AllDimKernelBpu(const at::Tensor& self, int64_t dim, bool keepdim);
+at::Tensor IsInTensorTensorKernelBpu(const at::Tensor& elements, const at::Tensor& test_elements, bool assume_unique, bool invert);
+at::Tensor BitwiseOrTensorKernelBpu(const at::Tensor& self, const at::Tensor& other);
+at::Tensor BitwiseAndTensorKernelBpu(const at::Tensor& self, const at::Tensor& other);
+at::Tensor BitwiseNotKernelBpu(const at::Tensor& self);
+at::Tensor CumsumKernelBpu(const at::Tensor& self, int64_t dim, std::optional<at::ScalarType> dtype);
+at::Tensor ArgmaxKernelBpu(const at::Tensor& self, std::optional<int64_t> dim, bool keepdim);
+at::Tensor MaxKernelBpu(const at::Tensor& self);
+std::tuple<at::Tensor, at::Tensor> MaxDimKernelBpu(const at::Tensor& self, int64_t dim, bool keepdim);
+at::Tensor SumKernelBpu(const at::Tensor& self, std::optional<at::ScalarType> dtype);
+at::Tensor SumDimIntlistKernelBpu(const at::Tensor& self, at::OptionalIntArrayRef dim, bool keepdim, std::optional<at::ScalarType> dtype);
+at::Tensor MeanDimKernelBpu(const at::Tensor& self, at::OptionalIntArrayRef dim, bool keepdim, std::optional<at::ScalarType> dtype);
+at::Tensor SafeSoftmaxKernelBpu(const at::Tensor& self, int64_t dim, std::optional<at::ScalarType> dtype);
+at::Tensor SoftmaxKernelBpu(const at::Tensor& self, int64_t dim, bool half_to_float);
+at::Tensor BmmKernelBpu(const at::Tensor& self, const at::Tensor& mat2);
 }  // namespace flagos
 }  // namespace native
 }  // namespace at

@@ -758,7 +758,7 @@ def test_conf_route_counts_are_stable():
         # rest to `none`. Those kernels submit .hbm artifacts from
         # S600OPS_LIB/S600OPS_ROOT; without the library the kernel raises, which
         # a routing table cannot express.
-        "drobotics": {"none": 2011, "drobotics": 34},
+        "drobotics": {"none": 1967, "drobotics": 78},
         # Measured on H100 after rebasing onto the main that carries #340.
         # #340 added three exception groups (cuda_route_exceptions for
         # contract/compile defects -- since renamed flaggems_route_exceptions,

@@ -2,11 +2,14 @@
 
 The BPU has two independent operator paths in `torch_fl`:
 
-1. **Native eager kernels (default on a BPU build).** Elementwise aten ops are
-   C++ kernels registered directly on `PrivateUse1` under
-   `csrc/aten/backends/bpu/`; they call the S600 VPU library (`libs600ops.so`)
-   through `s600_run_ext`. There is no Python dispatcher, no NumPy reference
-   and no hbdk/hbm dependency on this path. See
+1. **Native eager kernels (default on a BPU build).** Aten ops are C++ kernels
+   registered directly on `PrivateUse1` under `csrc/aten/backends/bpu/`:
+   elementwise ops call the S600 VPU library (`libs600ops.so`) through
+   `s600_run_ext`, `mm` calls the TAE fp16 matmul, `mean.dim`/`_safe_softmax`/
+   `_softmax`/`bmm` call the library's high-level VPU helpers, and the small
+   enum/index/copy/scalar/bitwise/reduction helpers operate directly on the
+   host-mapped flagos device memory. There is no Python dispatcher, no NumPy
+   reference and no hbdk/hbm dependency on this path. See
    [s600ops.md](s600ops.md) for the architecture, op table, memory model and
    limitations.
 2. **Graph compilation (`torch.compile(backend="bpu")`, legacy).** The
@@ -40,9 +43,13 @@ in `csrc/aten/backends/bpu/generated/bpu_register.inc`.
   therefore zero-copy. The old UCP allocator cannot be registered with libbpu
   (`hb_bpu_mem_register` fails to import the physical range); see
   [s600ops.md](s600ops.md) for the board probe.
-- **Coverage:** 34 aten names (33 f32 elementwise ops plus `pow.Tensor_Scalar`)
-  and an f16 subset; unsupported dtype/shape/parameter combinations raise
-  `TORCH_CHECK` instead of crossing to the CPU.
+- **Coverage:** 78 aten names — 34 elementwise names (33 f32 ops plus
+  `pow.Tensor_Scalar`, with an f16 subset including f16 `silu`), 40 small
+  native ops (embedding/index_select, cat, factories, mask/where/compare,
+  bitwise/isin/cumsum, sampling reductions, integer binary), and `mm`,
+  `mean.dim`, `_safe_softmax`/`_softmax`, `bmm`. Unsupported
+  dtype/shape/parameter combinations raise `TORCH_CHECK` instead of crossing
+  to the CPU.
 - **Broadcast / non-contiguous:** handled in C++ by materialising into a
   bucket-sized scratch (host-mapped device memory) before `s600_run_ext`;
   same-shape contiguous bucket tensors bypass the copy.

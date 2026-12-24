@@ -103,7 +103,7 @@ at::Tensor TanhKernelBpu(const at::Tensor& self) {
 at::Tensor SiluKernelBpu(const at::Tensor& self) {
   return ::flagos::bpu::s600::Unary(
       self, {"swish", "swish", nullptr},
-      {nullptr, nullptr, nullptr});
+      {"f16.unary560", "silu", nullptr});
 }
 
 at::Tensor ErfKernelBpu(const at::Tensor& self) {

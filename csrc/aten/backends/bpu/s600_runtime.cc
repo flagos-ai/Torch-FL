@@ -20,6 +20,8 @@
 #include <c10/util/Exception.h>
 #include <c10/util/Half.h>
 
+#include "s600_elem.h"
+
 #include <dlfcn.h>
 #include <sys/stat.h>
 
@@ -243,6 +245,21 @@ class Runtime {
   }
 
   const char* LastLoadError() const { return load_error_.c_str(); }
+
+  // Companion kernels (s600_mm.cc) hold RuntimeMutex() and then use these.
+  std::mutex& Mutex() { return mutex_; }
+  void* LibraryHandleLocked() {
+    EnsureLoaded();
+    return lib_;
+  }
+  void* ContextLocked() {
+    EnsureLoaded();
+    if (!ctx_) {
+      ctx_ = open_();
+      TORCH_CHECK(ctx_ != nullptr, "s600ops: s600_open() failed");
+    }
+    return ctx_;
+  }
 
  private:
   Runtime() = default;
@@ -577,6 +594,80 @@ at::Tensor Unary(const at::Tensor& self, const OpSignature& f32,
                         name.c_str());
 }
 
+namespace {
+
+// Integer/bool binary ops (Qwen3 uses int64 add/sub for position ids and
+// sampling). There is no VPU integer kernel; these are C++ loops over the
+// flagos tensors' host-mapped device memory, not torch CPU fallbacks.
+at::Tensor BinaryInt(const at::Tensor& self, const at::Tensor& other,
+                     const at::Scalar& alpha, const OpSignature& f32,
+                     const char* op_label) {
+  const at::Tensor& ref =
+      self.device().is_privateuseone() || !other.device().is_privateuseone()
+          ? self
+          : other;
+  TORCH_CHECK(ref.device().is_privateuseone(),
+              "s600ops: op ", op_label, " has no flagos device operand");
+  elem::CheckDevice(self, op_label);
+  elem::CheckDevice(other, op_label);
+  const at::ScalarType dtype = ref.scalar_type();
+  TORCH_CHECK(elem::IsIntType(dtype), "s600ops: op ", op_label,
+              " does not support dtype ", dtype,
+              " (only float32/float16 and integer types are mapped)");
+  if (self.scalar_type() != dtype) {
+    TORCH_CHECK(self.device().is_cpu() && self.numel() <= 1 && !self.is_complex(),
+                "s600ops: op ", op_label, " operand dtype ", self.scalar_type(),
+                " does not match ", dtype);
+  }
+  if (other.scalar_type() != dtype) {
+    TORCH_CHECK(other.device().is_cpu() && other.numel() <= 1 && !other.is_complex(),
+                "s600ops: op ", op_label, " operand dtype ", other.scalar_type(),
+                " does not match ", dtype);
+  }
+  std::string op = f32.op ? f32.op : "";
+  if (op == "mul" && f32.unys && std::string(f32.unys) == "rec") {
+    op = "div";
+  }
+  TORCH_CHECK(op == "add" || op == "sub" || op == "mul" || op == "div" ||
+                  op == "max" || op == "min" || op == "mod",
+              "s600ops: op ", op_label, " does not support integer dtype ",
+              dtype);
+  const auto out_shape = elem::BroadcastShape({&self, &other});
+  at::Tensor out = at::empty(out_shape, ref.options());
+  const int64_t n = out.numel();
+  if (n == 0) return out;
+  const auto es = elem::EffStrides(self, out_shape);
+  const auto eo = elem::EffStrides(other, out_shape);
+  const int64_t a_i = alpha.toLong();
+  for (int64_t i = 0; i < n; ++i) {
+    const int64_t a = elem::ReadI(self, elem::Offset(i, out_shape, es));
+    const int64_t b = elem::ReadI(other, elem::Offset(i, out_shape, eo));
+    int64_t r = 0;
+    if (op == "add") {
+      r = a + a_i * b;
+    } else if (op == "sub") {
+      r = a - a_i * b;
+    } else if (op == "mul") {
+      r = a * b;
+    } else if (op == "max") {
+      r = a > b ? a : b;
+    } else if (op == "min") {
+      r = a < b ? a : b;
+    } else if (op == "div") {
+      TORCH_CHECK(b != 0, "s600ops: integer division by zero");
+      r = a / b;
+    } else {  // mod: torch.remainder is floor-mod
+      TORCH_CHECK(b != 0, "s600ops: integer remainder by zero");
+      r = a % b;
+      if (r != 0 && ((r < 0) != (b < 0))) r += b;
+    }
+    elem::WriteI(out, i, r);
+  }
+  return out;
+}
+
+}  // namespace
+
 at::Tensor Binary(const at::Tensor& self, const at::Tensor& other,
                   const at::Scalar& alpha, const OpSignature& f32,
                   const OpSignature& f16) {
@@ -584,6 +675,10 @@ at::Tensor Binary(const at::Tensor& self, const at::Tensor& other,
       self.device().is_privateuseone() || !other.device().is_privateuseone()
           ? self
           : other;
+  if (ref.scalar_type() != at::kFloat && ref.scalar_type() != at::kHalf) {
+    const char* label = f32.op ? f32.op : "binary";
+    return BinaryInt(self, other, alpha, f32, label);
+  }
   const std::string name = SigName(f32, f16, ref);
   return RunElementwise(ref, f32, f16, {&self, &other},
                         {1.0, alpha.toDouble()}, false, 0.0f, name.c_str());
@@ -706,6 +801,10 @@ at::Tensor PowTensorScalar(const at::Tensor& self, const at::Scalar& exponent) {
   return RunElementwise(self, f32, f16, {&self, &exponent_tensor},
                         {1.0, 1.0}, false, 0.0f, "pow");
 }
+
+std::mutex& RuntimeMutex() { return Runtime::Get().Mutex(); }
+void* LibraryHandle() { return Runtime::Get().LibraryHandleLocked(); }
+void* RuntimeContext() { return Runtime::Get().ContextLocked(); }
 
 }  // namespace s600
 }  // namespace bpu

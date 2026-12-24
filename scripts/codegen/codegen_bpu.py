@@ -74,7 +74,7 @@ UNARY = [
     ("rsqrt", "rsqrt", "rsqrt", None, None, None, None),
     ("abs", "abs", "abs", None, None, None, None),
     ("tanh", "tanh", "tanh", None, None, None, None),
-    ("silu", "swish", "swish", None, None, None, None),
+    ("silu", "swish", "swish", None, "f16.unary560", "silu", None),
     ("erf", "erf", "erf", None, None, None, None),
     ("sinh", "sinh", "sinh", None, None, None, None),
     ("cosh", "cosh", "cosh", None, None, None, None),
@@ -143,6 +143,133 @@ SPECIAL = [
         "at::Tensor PowTensorScalarKernelBpu(const at::Tensor& self, "
         "const at::Scalar& exponent);",
     ),
+]
+
+# Non-elementwise native ops. These kernels are hand-written in
+# s600_small_ops.cc (enum/index/copy/scalar/bitwise/reduction helpers that
+# touch flagos host-mapped memory directly) and s600_mm.cc (TAE fp16 matmul).
+# (aten impl, function name, C++ declaration).
+EXTRA = [
+    ("mm", "MmKernelBpu",
+     "at::Tensor MmKernelBpu(const at::Tensor& self, const at::Tensor& mat2);"),
+    ("embedding", "EmbeddingKernelBpu",
+     "at::Tensor EmbeddingKernelBpu(const at::Tensor& weight, const at::Tensor& indices, "
+     "int64_t padding_idx, bool scale_grad_by_freq, bool sparse);"),
+    ("index_select", "IndexSelectKernelBpu",
+     "at::Tensor IndexSelectKernelBpu(const at::Tensor& self, int64_t dim, "
+     "const at::Tensor& index);"),
+    ("cat", "CatKernelBpu",
+     "at::Tensor CatKernelBpu(const at::ITensorListRef& tensors, int64_t dim);"),
+    ("arange", "ArangeKernelBpu",
+     "at::Tensor ArangeKernelBpu(const at::Scalar& end, "
+     "std::optional<at::ScalarType> dtype, std::optional<at::Layout> layout, "
+     "std::optional<at::Device> device, std::optional<bool> pin_memory);"),
+    ("arange.start", "ArangeStartKernelBpu",
+     "at::Tensor ArangeStartKernelBpu(const at::Scalar& start, const at::Scalar& end, "
+     "std::optional<at::ScalarType> dtype, std::optional<at::Layout> layout, "
+     "std::optional<at::Device> device, std::optional<bool> pin_memory);"),
+    ("arange.start_step", "ArangeStartStepKernelBpu",
+     "at::Tensor ArangeStartStepKernelBpu(const at::Scalar& start, const at::Scalar& end, "
+     "const at::Scalar& step, std::optional<at::ScalarType> dtype, "
+     "std::optional<at::Layout> layout, std::optional<at::Device> device, "
+     "std::optional<bool> pin_memory);"),
+    ("ones", "OnesKernelBpu",
+     "at::Tensor OnesKernelBpu(at::IntArrayRef size, std::optional<at::ScalarType> dtype, "
+     "std::optional<at::Layout> layout, std::optional<at::Device> device, "
+     "std::optional<bool> pin_memory);"),
+    ("zeros", "ZerosKernelBpu",
+     "at::Tensor ZerosKernelBpu(at::IntArrayRef size, std::optional<at::ScalarType> dtype, "
+     "std::optional<at::Layout> layout, std::optional<at::Device> device, "
+     "std::optional<bool> pin_memory);"),
+    ("full", "FullKernelBpu",
+     "at::Tensor FullKernelBpu(at::IntArrayRef size, const at::Scalar& fill_value, "
+     "std::optional<at::ScalarType> dtype, std::optional<at::Layout> layout, "
+     "std::optional<at::Device> device, std::optional<bool> pin_memory);"),
+    ("scalar_tensor", "ScalarTensorKernelBpu",
+     "at::Tensor ScalarTensorKernelBpu(const at::Scalar& s, "
+     "std::optional<at::ScalarType> dtype, std::optional<at::Layout> layout, "
+     "std::optional<at::Device> device, std::optional<bool> pin_memory);"),
+    ("lift_fresh", "LiftFreshKernelBpu",
+     "at::Tensor LiftFreshKernelBpu(const at::Tensor& self);"),
+    ("fill_.Scalar", "FillInplaceScalarKernelBpu",
+     "at::Tensor& FillInplaceScalarKernelBpu(at::Tensor& self, const at::Scalar& value);"),
+    ("zero_", "ZeroInplaceKernelBpu",
+     "at::Tensor& ZeroInplaceKernelBpu(at::Tensor& self);"),
+    ("tril", "TrilKernelBpu",
+     "at::Tensor TrilKernelBpu(const at::Tensor& self, int64_t diagonal);"),
+    ("where.self", "WhereSelfKernelBpu",
+     "at::Tensor WhereSelfKernelBpu(const at::Tensor& condition, "
+     "const at::Tensor& self, const at::Tensor& other);"),
+    ("masked_fill.Scalar", "MaskedFillScalarKernelBpu",
+     "at::Tensor MaskedFillScalarKernelBpu(const at::Tensor& self, "
+     "const at::Tensor& mask, const at::Scalar& value);"),
+    ("isneginf", "IsNegInfKernelBpu",
+     "at::Tensor IsNegInfKernelBpu(const at::Tensor& self);"),
+    ("le.Tensor", "LeTensorKernelBpu",
+     "at::Tensor LeTensorKernelBpu(const at::Tensor& self, const at::Tensor& other);"),
+    ("le.Scalar", "LeScalarKernelBpu",
+     "at::Tensor LeScalarKernelBpu(const at::Tensor& self, const at::Scalar& other);"),
+    ("lt.Tensor", "LtTensorKernelBpu",
+     "at::Tensor LtTensorKernelBpu(const at::Tensor& self, const at::Tensor& other);"),
+    ("lt.Scalar", "LtScalarKernelBpu",
+     "at::Tensor LtScalarKernelBpu(const at::Tensor& self, const at::Scalar& other);"),
+    ("eq.Tensor", "EqTensorKernelBpu",
+     "at::Tensor EqTensorKernelBpu(const at::Tensor& self, const at::Tensor& other);"),
+    ("eq.Scalar", "EqScalarKernelBpu",
+     "at::Tensor EqScalarKernelBpu(const at::Tensor& self, const at::Scalar& other);"),
+    ("ne.Tensor", "NeTensorKernelBpu",
+     "at::Tensor NeTensorKernelBpu(const at::Tensor& self, const at::Tensor& other);"),
+    ("ne.Scalar", "NeScalarKernelBpu",
+     "at::Tensor NeScalarKernelBpu(const at::Tensor& self, const at::Scalar& other);"),
+    ("any", "AnyKernelBpu",
+     "at::Tensor AnyKernelBpu(const at::Tensor& self);"),
+    ("any.dim", "AnyDimKernelBpu",
+     "at::Tensor AnyDimKernelBpu(const at::Tensor& self, int64_t dim, bool keepdim);"),
+    ("all", "AllKernelBpu",
+     "at::Tensor AllKernelBpu(const at::Tensor& self);"),
+    ("all.dim", "AllDimKernelBpu",
+     "at::Tensor AllDimKernelBpu(const at::Tensor& self, int64_t dim, bool keepdim);"),
+    ("isin.Tensor_Tensor", "IsInTensorTensorKernelBpu",
+     "at::Tensor IsInTensorTensorKernelBpu(const at::Tensor& elements, "
+     "const at::Tensor& test_elements, bool assume_unique, bool invert);"),
+    ("bitwise_or.Tensor", "BitwiseOrTensorKernelBpu",
+     "at::Tensor BitwiseOrTensorKernelBpu(const at::Tensor& self, "
+     "const at::Tensor& other);"),
+    ("bitwise_and.Tensor", "BitwiseAndTensorKernelBpu",
+     "at::Tensor BitwiseAndTensorKernelBpu(const at::Tensor& self, "
+     "const at::Tensor& other);"),
+    ("bitwise_not", "BitwiseNotKernelBpu",
+     "at::Tensor BitwiseNotKernelBpu(const at::Tensor& self);"),
+    ("cumsum", "CumsumKernelBpu",
+     "at::Tensor CumsumKernelBpu(const at::Tensor& self, int64_t dim, "
+     "std::optional<at::ScalarType> dtype);"),
+    ("argmax", "ArgmaxKernelBpu",
+     "at::Tensor ArgmaxKernelBpu(const at::Tensor& self, "
+     "std::optional<int64_t> dim, bool keepdim);"),
+    ("max", "MaxKernelBpu",
+     "at::Tensor MaxKernelBpu(const at::Tensor& self);"),
+    ("max.dim", "MaxDimKernelBpu",
+     "std::tuple<at::Tensor, at::Tensor> MaxDimKernelBpu(const at::Tensor& self, "
+     "int64_t dim, bool keepdim);"),
+    ("sum", "SumKernelBpu",
+     "at::Tensor SumKernelBpu(const at::Tensor& self, "
+     "std::optional<at::ScalarType> dtype);"),
+    ("sum.dim_IntList", "SumDimIntlistKernelBpu",
+     "at::Tensor SumDimIntlistKernelBpu(const at::Tensor& self, "
+     "at::OptionalIntArrayRef dim, bool keepdim, "
+     "std::optional<at::ScalarType> dtype);"),
+    ("mean.dim", "MeanDimKernelBpu",
+     "at::Tensor MeanDimKernelBpu(const at::Tensor& self, "
+     "at::OptionalIntArrayRef dim, bool keepdim, "
+     "std::optional<at::ScalarType> dtype);"),
+    ("_safe_softmax", "SafeSoftmaxKernelBpu",
+     "at::Tensor SafeSoftmaxKernelBpu(const at::Tensor& self, int64_t dim, "
+     "std::optional<at::ScalarType> dtype);"),
+    ("_softmax", "SoftmaxKernelBpu",
+     "at::Tensor SoftmaxKernelBpu(const at::Tensor& self, int64_t dim, "
+     "bool half_to_float);"),
+    ("bmm", "BmmKernelBpu",
+     "at::Tensor BmmKernelBpu(const at::Tensor& self, const at::Tensor& mat2);"),
 ]
 
 
@@ -224,11 +351,14 @@ def build_declarations() -> str:
 
 #pragma once
 
+#include <ATen/ATen.h>
 #include <ATen/core/Tensor.h>
 #include <c10/core/Scalar.h>
 
+#include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 
 namespace at {
 namespace native {
@@ -250,6 +380,8 @@ namespace flagos {
                 "const at::Tensor& other);" % _kernel_name(impl)
             )
     for _impl, _fn, decl, _reg in SPECIAL:
+        body.append(decl)
+    for _impl, _fn, decl in EXTRA:
         body.append(decl)
     tail = "}  // namespace flagos\n}  // namespace native\n}  // namespace at"
     return "\n".join([head] + body + [tail]) + "\n"
@@ -277,6 +409,8 @@ def build_register() -> str:
             f'  m.impl("{impl}", ::at::native::flagos::' + _kernel_name(impl) + ");"
         )
     for impl, fn_name, _decl, _reg in SPECIAL:
+        lines.append(f'  m.impl("{impl}", ::at::native::flagos::{fn_name});')
+    for impl, fn_name, _decl in EXTRA:
         lines.append(f'  m.impl("{impl}", ::at::native::flagos::{fn_name});')
     return "\n".join(lines) + "\n"
 
@@ -314,11 +448,11 @@ def main(argv=None) -> int:
         print(f"up to date ({len(outputs)} files)")
         return 0
 
-    op_count = len(UNARY) + len(BINARY) + len(SPECIAL)
+    op_count = len(UNARY) + len(BINARY) + len(SPECIAL) + len(EXTRA)
     for path in outputs:
         print(f"wrote {path.relative_to(REPO_ROOT)}")
     print(f"{op_count} ops ({len(UNARY)} unary, {len(BINARY)} binary, "
-          f"{len(SPECIAL)} special)")
+          f"{len(SPECIAL)} special, {len(EXTRA)} extra)")
     return 0
 
 
