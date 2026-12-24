@@ -4,6 +4,7 @@
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -83,6 +84,8 @@ def test_shards_keep_pytest_inventory(
         "def test_selected_first():\n"
         "    assert os.environ['HIP_VISIBLE_DEVICES'] == '0'\n"
         "    assert Path(os.environ['FLAGGEMS_CACHE_DIR']).parent.name == '0'\n"
+        "    worker = Path(os.environ['FLAGGEMS_CACHE_DIR']).parent\n"
+        "    assert Path(os.environ['TRITON_CACHE_DIR']) == worker.parent / 'triton'\n"
         "def test_selected_second():\n"
         "    assert os.environ['HIP_VISIBLE_DEVICES'] == '0'\n"
         "def test_deselected():\n"
@@ -94,6 +97,8 @@ def test_shards_keep_pytest_inventory(
         "def test_selected():\n"
         "    assert os.environ['HIP_VISIBLE_DEVICES'] == '1'\n"
         "    assert Path(os.environ['FLAGGEMS_CACHE_DIR']).parent.name == '1'\n"
+        "    worker = Path(os.environ['FLAGGEMS_CACHE_DIR']).parent\n"
+        "    assert Path(os.environ['TRITON_CACHE_DIR']) == worker.parent / 'triton'\n"
     )
     (ops / "test_rng_dispatch.py").write_text(
         "import os\n"
@@ -110,6 +115,7 @@ def test_shards_keep_pytest_inventory(
     reports = tmp_path / "report"
     reports.mkdir()
     env = reporting_environment(tmp_path, "flaggems_ops")
+    env.pop("TRITON_CACHE_DIR", None)
     command = [
         sys.executable,
         "-m",
@@ -160,6 +166,7 @@ def test_common_shards_keep_plan_and_execute_original_inventory(tmp_path, monkey
             "from pathlib import Path\n"
             "def test_selected(pytestconfig):\n"
             f"    assert os.environ['HIP_VISIBLE_DEVICES'] == {mask!r}\n"
+            f"    assert os.environ['TRITON_CACHE_DIR'] == {str(tmp_path / 'triton')!r}\n"
             "    report = Path(pytestconfig.getoption('json_report_file'))\n"
             "    assert report.with_name('groups.json').read_text() == 'plan evidence'\n"
         )
@@ -167,7 +174,11 @@ def test_common_shards_keep_plan_and_execute_original_inventory(tmp_path, monkey
     reports.mkdir()
     (reports / "groups.json").write_text("plan evidence")
     env = reporting_environment(tmp_path, "common_regression")
-    env.update(FLAGCICD_REPORT_DIR=str(reports), HIP_VISIBLE_DEVICES="0,1,2,3,4")
+    env.update(
+        FLAGCICD_REPORT_DIR=str(reports),
+        HIP_VISIBLE_DEVICES="0,1,2,3,4",
+        TRITON_CACHE_DIR=str(tmp_path / "triton"),
+    )
     command = [sys.executable, "-m", "pytest", "tests/integration/common"]
 
     assert SHARDS.run_shards(command, reports, env, [0, 1, 2, 3, 4]) == 0
@@ -221,3 +232,52 @@ def test_flaggems_shards_run_independent_sdpa_checks_on_different_devices(
         f"{SHARDS.SDPA_FILE}::TestDcuFlaggemsSdpaRoute::test_route[eligible]",
         f"{SHARDS.SDPA_FILE}::TestDcuFlaggemsSdpaRoute::test_route[causal]",
     } in inventories
+
+
+def test_flaggems_shards_keep_the_scheduler_allocation(tmp_path):
+    ops = tmp_path / "tests/integration/ops"
+    ops.mkdir(parents=True)
+    files = {
+        "test_first.py": "3",
+        "test_second.py": "5",
+        "test_third.py": "7",
+        "test_rng_dispatch.py": "3,5,7",
+    }
+    for name, mask in files.items():
+        (ops / name).write_text(
+            "import os\n"
+            "def test_selected():\n"
+            f"    assert os.environ['HIP_VISIBLE_DEVICES'] == {mask!r}\n"
+        )
+    reports = tmp_path / "report"
+    reports.mkdir()
+    env = reporting_environment(tmp_path, "flaggems_ops")
+    env.update(
+        FLAGCICD_REPORT_DIR=str(reports),
+        HIP_VISIBLE_DEVICES="3,5,7",
+        FLAGCICD_HYGON_FLAGGEMS_WORKERS="8",
+        PATH=f"{Path(sys.executable).parent}{os.pathsep}{env['PATH']}",
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS / "run_hygon_flaggems_shards.py"),
+            "--use-allocated-devices",
+            "python",
+            "-m",
+            "pytest",
+            "tests/integration/ops/",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sorted(
+        nodeid
+        for marker in reports.glob("*.pending")
+        for nodeid in json.loads(marker.read_text())["selected_nodeids"]
+    ) == sorted(f"tests/integration/ops/{name}::test_selected" for name in files)
