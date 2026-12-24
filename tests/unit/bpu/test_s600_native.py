@@ -600,10 +600,29 @@ def test_mm_when_tae_symbols_are_available():
     # M=1 decode shape
     a1 = torch.randn(1, 1024, dtype=torch.float16)
     _close(torch.mm(a1.to(DEV), dw.t()), torch.mm(a1, w.t()), rtol=2e-2, atol=2e-2)
-    with pytest.raises(RuntimeError, match="M=1 or M=16"):
-        torch.mm(torch.randn(2, 1024, dtype=torch.float16, device=DEV), dw.t())
+    with pytest.raises(RuntimeError, match="not in the TAE fp16 kernel table"):
+        bad_w = torch.randn(1000, 1024, dtype=torch.float16, device=DEV)
+        torch.mm(torch.randn(16, 1024, dtype=torch.float16, device=DEV), bad_w.t())
     with pytest.raises(RuntimeError, match="only supports float16"):
         torch.mm(torch.randn(16, 1024, device=DEV), torch.randn(1024, 1024, device=DEV))
+
+
+def test_mm_chunks_m_greater_than_16():
+    if not _lib_has("s600_tae_mm_f16_supported"):
+        pytest.skip("libs600ops has no s600_tae_mm_f16 symbols yet")
+    torch.manual_seed(1)
+    w = torch.randn(1024, 1024, dtype=torch.float16)  # N x K
+    dw = w.to(DEV)
+    # M=2 pads to 16; 17 = 16 + M=1 tail; 32 = 2x16; 33 = 2x16 + M=1 tail.
+    for m in (2, 17, 32, 33):
+        a = torch.randn(m, 1024, dtype=torch.float16)
+        got = torch.mm(a.to(DEV), dw.t())
+        assert tuple(got.shape) == (m, 1024)
+        _close(got, torch.mm(a, w.t()), rtol=2e-2, atol=2e-2)
+        # contiguous B as well: the same M blocks must work for b_nk=0
+        b = torch.randn(1024, 1024, dtype=torch.float16)
+        _close(torch.mm(a.to(DEV), b.to(DEV)), torch.mm(a, b),
+               rtol=2e-2, atol=2e-2)
 
 
 def test_mean_dim_when_vpu_helpers_are_available():

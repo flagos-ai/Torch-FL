@@ -169,7 +169,7 @@ match.
 
 | group | aten names | implementation |
 |---|---|---|
-| matmul | `mm` | TAE fp16 hi/lo int8 `s600_tae_mm_f16`; M ∈ {1,16}; shapes from `s600_tae_mm_f16_supported` (Qwen3-0.6B projections + lm_head). `A` f16 contiguous; `B` either contiguous K×N (`b_nk=0`) or the transpose view of an N×K contiguous weight (`b_nk=1`, `nn.Linear`). The prepared weight is cached (LRU 256, covering a full Qwen3-0.6B model's 196 projection weights plus lm_head) by `(data_ptr, K, N, b_nk)` with a strong reference to the weight Tensor, so a freed weight cannot alias a later allocation; cache eviction calls `s600_tae_mm_f16_weight_free`. Non-f16, non-2D, M∉{1,16}, unsupported K/N or odd B strides raise. |
+| matmul | `mm` | TAE fp16 hi/lo int8 `s600_tae_mm_f16`; the kernel table has M=1 and M=16 for the Qwen3-0.6B K/N set. M=1/M=16 run directly; **any other M** is split into 16-row blocks (rows 2..15 and 16-row tails are zero-padded to 16 and the M=16 kernel is used; a single tail row uses M=1), with A/C row pointers taken as contiguous slices. This makes real prompt lengths (>16 tokens) work without falling back. `A` f16 contiguous; `B` either contiguous K×N (`b_nk=0`) or the transpose view of an N×K contiguous weight (`b_nk=1`, `nn.Linear`). The prepared weight is cached (LRU 256, covering a full Qwen3-0.6B model's 196 projection weights plus lm_head) by `(data_ptr, K, N, b_nk)` with a strong reference to the weight Tensor, so a freed weight cannot alias a later allocation; cache eviction calls `s600_tae_mm_f16_weight_free`. Non-f16, non-2D, M=0, unsupported K/N or odd B strides raise. |
 | embedding / gather | `embedding`, `index_select` | row copy from the f16/f32 table into `at::empty` on the device; i64/i32 indices; `index_select` dim=0 only; `embedding` ignores padding/grad flags (forward semantics). |
 | concat | `cat` | f16/f32/i64/bool, any dim; non-contiguous inputs are made contiguous via the native device copy; a legacy 1-D empty `(0,)` is skipped like torch does (Qwen3 prefill KV-cache update). |
 | constants | `arange` (+ `.start`, `.start_step`), `ones`, `zeros`, `full`, `scalar_tensor`, `lift_fresh`, `fill_.Scalar`, `zero_` | write host-mapped device memory directly; `arange` supports int64/int32/int16/floating, exact integer length; dtype/device defaults follow torch. |
@@ -310,28 +310,29 @@ Board result with `s600-ops f8bc2cf` (large buckets to 49152, f16 silu, TAE
 fp16 mm, runtime shared-image fix, VPU reduce/softmax/bmm helpers):
 
 - **Strict prefill + decode + greedy generate(4) passes with zero CPU
-  fallback:** `error: None`, `FLAGOS_LOG=fallback` printed 0
-  `[flagos cpu_fallback]` lines. `prefill_top1=13`, `decode_top1=576`,
-  matching the CPU fp16 reference; generate produced
-  `[13, 576, 11652, 374]`. The generate loop exercised the native
-  `argmax`/`max`/`isin`/comparisons/bitwise/`any`/`all`/`cumsum`/
-  `masked_fill`/`rsub.Scalar`/int64-bool promotion paths as well
-  (`rsub.Scalar` and `mul.Scalar` were the only composite rows; both now
-  decompose to native kernels).
-- Top-level dispatch audit: 140 native rows + 7 composite rows
-  (`mul.Scalar`/`rsub.Scalar`, which decompose to native kernels). Every
-  Qwen3-0.6B prefill/decode op is now native:
+  fallback (default configuration, tiny-tensor host path disabled):**
+  `error: None`, `FLAGOS_LOG=fallback` printed 0 `[flagos cpu_fallback]`
+  lines, 147 native rows, 0 composite/unregistered/raises.
+  `prefill_top1=13`, `decode_top1=576`, matching the CPU fp16 reference;
+  generate produced `[13, 576, 11652, 374]`. The generate loop exercised the
+  native `argmax`/`max`/`isin`/comparisons/bitwise/`any`/`all`/`cumsum`/
+  `masked_fill`/`rsub.Scalar`/int64-bool promotion paths as well.
+- **Opt-in tiny-tensor host path** (`FLAGOS_S600_HOST_MAX_ELEMS=4096`):
+  the same strict probe also passes (elapsed 11.7 s vs 12.6 s; 0 fallback),
+  with the same token outputs. It is **not** the default; see the compliance
+  note below.
+- Every Qwen3-0.6B prefill/decode op is native:
   `embedding`, `arange`, `cat`, `cos`/`sin`, `pow.Tensor_Scalar`,
   `mean.dim`, `rsqrt`, `mul`/`add`/`neg`, `mm`, `silu` (f16),
   `bmm`, `_safe_softmax`, plus the view/copy metadata ops.
-- **First-call cost:** prefill took **171 s**, almost entirely TAE weight
-  preparation inside the first `mm` of each of the 196 projection weights
-  (and 43.6 s for the `lm_head` weight alone). The LRU-256 cache keeps a full
-  model's weights, so the following decode step took ~7 s in the same
-  process. A second process pays the preparation again; a cached/warmed
-  process does not. This is a TAE `s600_tae_mm_f16_weight_prepare` cost, not
-  a kernel-run cost (warm `mm` is 5.7–6.9 ms for 1024×{1024,2048,3072} and
-  19 ms for lm_head at M=16).
+- **First-call cost:** with `s600-ops f8ab819`+ the TAE fast
+  `weight_prepare` (168 s → 0.63 s) and the runtime capacity fix
+  (`3fe1f56`), first prefill dropped from 171 s to **1.92 s**. The LRU-256
+  cache keeps a full model's weights, so subsequent prefill/decode steps
+  reuse them.
+- **Prompt length > 16:** `mm` now chunks any M into 16-row blocks
+  (M=1/M=16 direct, 2..15 zero-padded, tail row uses M=1 when remainder is
+  1), covered by `test_mm_chunks_m_greater_than_16` for M=2/17/32/33.
 
 Before this layer (only the 34 elementwise ops), the strict path stopped at
 `embedding` (boxed fallback), then `arange`, int64 `add`, and the old
@@ -340,24 +341,25 @@ Before this layer (only the 34 elementwise ops), the strict path stopped at
 
 ## Tests
 
-Board result with `f8bc2cf`:
+Board result with `s600-ops 3fe1f56`:
 
 ```
 pytest tests/unit/bpu/test_s600_native.py -q
-248 passed, 14 warnings in 5.81s
+249 passed, 14 warnings in 5.45s
 
 pytest tests/unit/bpu/ -q        # clean HOME/PYTHONPATH (see note)
-336 passed, 15 skipped, 32 warnings in 13.68s
+337 passed, 15 skipped, 32 warnings in 13.13s
 ```
 
-`test_s600_native.py` now includes the 228 elementwise tests, all small ops
+`test_s600_native.py` includes the 228 elementwise tests, all small ops
 (embedding/index_select, cat, factories, mask/where/compare, any/all,
-isin/bitwise/cumsum, sampling reductions, int64 and bool binary), TAE `mm`
-(contiguous and transposed weights, cache hit, M=1/16, failure shapes), f16
-`silu` at 3072/16384/49152, large f32 buckets (16384/32768), `mean.dim`,
-`_safe_softmax`/`_softmax`, `bmm`, and the Qwen3 broadcast/non-contiguous
-shapes. `tests/unit/bpu/test_x86_env.py` assumes no `~/box64-src/x64lib` and
-no pre-set `PYTHONPATH`; the 2 environment-sensitive cases pass with a clean
+isin/bitwise/cumsum, sampling reductions, int64 and bool binary, mixed
+int/bool promotion), TAE `mm` (contiguous and transposed weights, cache hit,
+M=1/16/2/17/32/33 chunking, failure shapes), f16 `silu` at 3072/16384/49152,
+large f32 buckets (16384/32768), `mean.dim`, `_safe_softmax`/`_softmax`,
+`bmm`, and the Qwen3 broadcast/non-contiguous shapes.
+`tests/unit/bpu/test_x86_env.py` assumes no `~/box64-src/x64lib` and no
+pre-set `PYTHONPATH`; the 2 environment-sensitive cases pass with a clean
 `HOME`/`PYTHONPATH`.
 
 Host pure-Python tests (`test_conf_registration_consistency`,
@@ -367,98 +369,110 @@ Host pure-Python tests (`test_conf_registration_consistency`,
 ## Performance (Qwen3-0.6B, board)
 
 All numbers below are unprofiled `time.perf_counter` around a Qwen3-0.6B
-fp16 prefill(16 tokens) / decode step on the board, `s600-ops 09e3399`
-(merged bmm) with the TAE `mm` optimization not yet in the library. The
-per-op table is a `TorchDispatchMode` profile; its total is ~15% higher than
-the unprofiled wall time because it measures every top-level op in Python.
+fp16 prefill(16 tokens) / decode step on the board with `s600-ops 3fe1f56`
+(runtime task-budgeted binding cache: 640 bindings/900 tasks) and the
+default settings (`FLAGOS_S600_HOST_MAX_ELEMS=0`, copy threshold 64 KB).
+The per-op table is a `TorchDispatchMode` profile; its total is ~20% higher
+than unprofiled wall time because it measures every top-level op in Python.
 
-| phase | before elementwise work | after (this branch, f8ab819) |
-|---|---|---|
-| first prefill (TAE weight prepare) | 171.3 s (old TAE) | **2.18 s** |
-| warm prefill (16 tokens) | 4.02 s | **1.55 s** |
-| decode step | 1.54–1.70 s | **0.88 s** (mm still binding-limited, see below) |
-| `argmax` [1,151936] f32 | 12.8 ms | **0.57 ms** |
+| phase | before elementwise work | final default | opt-in host fast path (`HOST_MAX=4096`) |
+|---|---|---|---|
+| first prefill (TAE weight prepare) | 171.3 s | **1.92 s** | 1.86 s |
+| warm prefill (16 tokens) | 4.02 s | **1.31 s** | 1.23 s |
+| decode step | 1.54–1.70 s | **0.65–0.70 s** | **0.50–0.51 s** |
+| `argmax` [1,151936] f32 | 12.8 ms | **0.57 ms** isolated | 0.57 ms isolated |
 
-The `s600-ops f8ab819` TAE `weight_prepare` dropped the first-call cost from
-168 s to 0.63 s and the warm prefill `mm` total to 609 ms (3.09 ms/call), but
-its new default-ext `mm` path currently hits the 4-binding limit and rebinds
-on decode: `mm` decode is 509 ms (2.59 ms/call) until the runtime capacity
-update lands (it was 350 ms with the pre-f8ab819 library). The table below
-was captured on f8ab819 with that limitation; `runtime`/`tae` owners are
-working on it.
+The 0.65–0.70 s decode has a first-step 0.77 s (allocator warm-up) and
+steady-state 0.645–0.647 s. The `s600-ops f8ab819` TAE `weight_prepare` cut
+the first-call cost 168 s → 0.63 s; `3fe1f56` fixed the 4-binding limit so
+decode `mm` moved from 529 ms (old `f8ab819`) to **188 ms** (197 calls,
+0.96 ms/call), while prefill `mm` is 295 ms (1.50 ms/call).
 
-Decode profile after the elementwise + host-fast-path work
-(`TorchDispatchMode`, total 984 ms; unprofiled wall 883 ms):
+### Copy path threshold (with the binding fix)
+
+| `FLAGOS_S600_COPY_MAX_BYTES` | warm prefill | decode |
+|---|---:|---:|
+| `0` (all ext) | 1.22–1.23 s | 0.74–0.75 s |
+| `65536` (64 KB, default) | 1.26–1.27 s | **0.65–0.67 s** |
+| `262144` (256 KB) | 1.38–1.41 s | 0.66–0.70 s |
+
+The runtime capacity fix made ext fast for large buckets, but small decode
+tensors still win with the copy path (fixed session buffers, no per-call
+cache maintenance/rebind), while keeping large buckets on ext avoids copying
+96–192 KB. 64 KB is therefore the default.
+
+### Default decode profile (`TorchDispatchMode`, 813 ms; unprofiled 645 ms)
 
 | op | n | total | avg |
 |---|---:|---:|---:|
-| `mm` | 197 | 509.5 ms | 2.59 ms |
-| `bmm` | 56 | 69.4 ms | 1.24 ms |
-| `mul.Tensor` | 369 | 54.7 ms | 148 µs |
-| `mul.Scalar` | 56 | 38.0 ms | 678 µs |
-| `mean.dim` | 113 | 31.4 ms | 278 µs |
-| `_safe_softmax` | 28 | 30.8 ms | 1.10 ms |
-| `clone` (native copy) | 56 | 29.1 ms | 520 µs |
-| `_to_copy` (native cast) | 369 | 27.9 ms | 76 µs |
-| `add.Tensor` | 226 | 19.9 ms | 88 µs |
-| `silu` (f16) | 28 | 15.3 ms | 547 µs |
-| `pow.Tensor_Scalar` | 113 | 11.3 ms | 100 µs |
-| views (`view`/`_unsafe_view`/`expand`/`t`) | 1123 | 24.1 ms | ~21 µs |
-| `cat` | 113 | 7.1 ms | 63 µs |
-| `neg` | 56 | 4.3 ms | 77 µs |
-| `rsqrt` | 113 | 3.0 ms | 27 µs |
+| `mm` | 197 | 188.2 ms | 956 µs |
+| `mul.Tensor` | 369 | 106.0 ms | 287 µs |
+| `bmm` | 56 | 70.7 ms | 1.26 ms |
+| `add.Tensor` | 226 | 61.9 ms | 274 µs |
+| `_safe_softmax` | 28 | 34.4 ms | 1.23 ms |
+| `mean.dim` | 113 | 30.8 ms | 273 µs |
+| `pow.Tensor_Scalar` | 113 | 30.2 ms | 267 µs |
+| `mul.Scalar` | 56 | 30.0 ms | 536 µs |
+| `clone` (native copy) | 56 | 28.4 ms | 507 µs |
+| `_to_copy` (native cast) | 369 | 28.1 ms | 76 µs |
+| `rsqrt` | 113 | 26.6 ms | 236 µs |
+| `neg` | 56 | 17.2 ms | 307 µs |
+| views (`view`/`_unsafe_view`/`expand`/`t`) | 1123 | ~24 ms | ~21 µs |
+| `silu` (f16) | 28 | 8.8 ms | 313 µs |
+| `cat` | 113 | 7.5 ms | 66 µs |
 
-Warm prefill profile (total 1716 ms): `mm` 609 ms, `bmm` 292 ms,
-`mul.Tensor` 289 ms, `add` 55 ms, `_safe_softmax` 47 ms, `_to_copy` 47 ms,
-`pow` 46 ms, `mul.Scalar` 42 ms, `mean` 39 ms, `neg` 29 ms, `clone` 26 ms,
-`cat` 14 ms, `silu` 11 ms, `view` 10 ms.
+Warm prefill profile (1451 ms): `bmm` 300 ms, `mul.Tensor` 300 ms, `mm`
+295 ms, `add` 80 ms, `_safe_softmax` 47 ms, `_to_copy` 45 ms, `pow` 40 ms,
+`mean` 40 ms, `neg` 32 ms, `mul.Scalar` 31 ms, `rsqrt` 27 ms, `clone` 25 ms,
+`cat` 13 ms, `silu` 8 ms, `view` 10 ms.
+
+With the opt-in tiny-tensor host path the decode profile total is 659 ms:
+`mm` 195 ms, `bmm` 73 ms, `mul.Tensor` 55 ms, `_safe_softmax` 35 ms,
+`mean` 33 ms, `_to_copy` 29 ms, `clone` 28 ms, `mul.Scalar` 26 ms,
+`add` 13 ms, `pow` 12 ms, views 24 ms, `silu` 9 ms, `cat` 7 ms, `neg` 4 ms,
+`rsqrt` 3 ms (the last three drop because n≤4096 runs in C++).
 
 What changed on the elementwise/small-op side:
 
-- **Copy path for all elementwise buckets.** The largest VPU bucket is 49152
-  elements (192 KB f32). In a model-like rotating-output microbenchmark, ext
-  with 4 bindings missed and rebound on every op (~620–650 µs/op for
-  1024–49152 elements), while `s600_run` with its fixed device buffers cost
-  ~210 µs (4 KB), ~335 µs (64 KB), ~400 µs (96 KB) and ~600 µs (192 KB).
-  `s600_runtime` now defaults to the copy path when the bucket is
-  `<= FLAGOS_S600_COPY_MAX_BYTES` (default 256 KB, i.e. every current
-  elementwise op); set it to `0` to force ext. This alone cut decode from
-  ~1.55 s to ~1.25 s (old bmm).
+- **Tiny-tensor host fast path — OFF by default (compliance boundary).**
+  The user contract is that every strict/default op is a real VPU
+  submission, so `FLAGOS_S600_HOST_MAX_ELEMS` defaults to **0**: the strict
+  numbers above are measured with it disabled. Setting it to e.g. `4096`
+  opts into evaluating binary `add/sub/mul/max/min/div/remainder` and cheap
+  unary `relu/neg/rsqrt/abs/sqrt/rec` (and `silu/sigmoid/exp/log/tanh` up to
+  1024 elements) in a C++ loop over the same flag0-mapped flagos memory when
+  `n <= limit`. It dispatches no torch CPU op and creates no CPU tensor, but
+  it is compute-in-C++ rather than a VPU kernel, hence not the default; the
+  opt-in numbers are listed separately above.
+- **Copy path for elementwise buckets.** `s600_run` keeps fixed device
+  buffers per session so its binding never rebinds when output pointers
+  rotate; ext keeps its 640-binding cache for large buckets. Default
+  `FLAGOS_S600_COPY_MAX_BYTES=64 KB`; see the threshold table above. This
+  plus the runtime fix took decode from ~1.55 s (old TAE/runtime) to the
+  0.65–0.70 s range.
 - **Native scalar overloads.** `mul.Scalar`, `add.Scalar`, `sub.Scalar`,
-  `div.Scalar`, `rsub.Scalar` are registered on `PrivateUse1`; they no longer
-  go composite `scalar_tensor -> broadcast -> mul.Tensor`. The scalar value is
-  materialised once into a cached bucket buffer (keyed by dtype, kernel,
-  bucket, value bits) and `rsub`/`alpha` handling is done by the C++ runtime.
-- **Faster broadcast/scalar materialisation.** `FillScratch` now walks an
+  `div.Scalar`, `rsub.Scalar` are registered on `PrivateUse1`; they no
+  longer go composite `scalar_tensor -> broadcast -> mul.Tensor`. The scalar
+  value is materialised once into a cached bucket buffer (keyed by dtype,
+  kernel, bucket, value bits) and `rsub`/`alpha` handling is done in C++.
+- **Faster broadcast/scalar materialisation.** `FillScratch` walks an
   odometer instead of doing `/` and `%` per element on the uncached BPU
-  mapping (~50 ns/element before); scratch no longer zeroes padding (only
-  pointwise element `i` is observable; `neg`'s implicit zero operand is still
-  zeroed); a contiguous input whose storage is bucket-padded is passed
-  directly to the kernel even when `n < bucket`.
+  mapping (~50 ns/element before); scratch does not zero padding (only
+  pointwise element `i` is observable; `neg`'s implicit zero operand is
+  still zeroed); a contiguous input whose storage is bucket-padded is
+  passed directly to the kernel even when `n < bucket`.
 - **Argmax staging.** Reading a 608 KB flag-0 buffer element by element cost
   ~85 ns/element. `argmax`/`max`/`max.dim` now `memcpy` large inputs into a
   cacheable staging buffer before the scan (12.8 ms → 0.57 ms for the
   `[1,151936]` logits row).
 - `pow.Tensor_Scalar(x, 2)` is the existing single binary `mul` kernel
   (`{self, self}`), not an extra dispatch.
-- **Tiny-tensor host fast path.** A 1024-element VPU submission has a ~155 µs
-  floor, while a C++ loop over the same flag0-mapped memory costs ~10–20 ns
-  per element. `RunElementwise` therefore evaluates binary `add/sub/mul/
-  max/min/div/remainder` and cheap unary `relu/neg/rsqrt/abs/sqrt/rec` (and
-  `silu`/`sigmoid`/`exp`/`log`/`tanh` up to 1024 elements) directly in C++
-  when `n <= FLAGOS_S600_HOST_MAX_ELEMS` (default 4096); larger tensors, and
-  all 16K–49K prefill activations, stay on the VPU. No torch CPU op and no
-  CPU tensor is involved: this is the same host-mapped flagos memory the
-  small-op layer already uses. `FLAGOS_S600_HOST_MAX_ELEMS=0` disables the
-  path for A/B checks. It covers the Qwen3 decode RMSNorm/QK-norm/RoPE scalar
-  tensors `(1,1,1)`, `(1,1,1024)`, `(1,16,1,128)`, etc., and does not change
-  the "no fallback" contract.
 
 Host-side allocation is already handled by `CachingDeviceAllocator`
 (`at::empty` measured ~6 µs in steady state), so no separate device-buffer
-pool was added; the remaining decode time is dominated by the per-op VPU
-kernel floor (~155 µs × ~1000 elementwise ops) plus the library `mm`/`bmm`
-and native `clone`/`_to_copy` copies.
+pool was added. Remaining decode cost after the above is the library
+`mm`/`bmm`/reduce/softmax plus native `clone`/`_to_copy` (~56 ms) and the
+elementwise VPU floor.
 
 ## Previous integration (historical)
 

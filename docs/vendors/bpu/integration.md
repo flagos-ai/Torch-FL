@@ -48,9 +48,11 @@ in `csrc/aten/backends/bpu/generated/bpu_register.inc`.
   native ops (embedding/index_select, cat, factories, mask/where/compare,
   bitwise/isin/cumsum, sampling reductions, integer/bool binary, and native
   `mul/add/sub/div/rsub.Scalar`), and `mm`, `mean.dim`,
-  `_safe_softmax`/`_softmax`, `bmm`. Unsupported
-  dtype/shape/parameter combinations raise `TORCH_CHECK` instead of crossing
-  to the CPU.
+  `_safe_softmax`/`_softmax`, `bmm` (`mm` chunks arbitrary M into 16-row
+  blocks). Unsupported dtype/shape/parameter combinations raise `TORCH_CHECK`
+  instead of crossing to the CPU. The default path sends every elementwise
+  op through the VPU; the tiny-tensor C++ host fast path is opt-in via
+  `FLAGOS_S600_HOST_MAX_ELEMS` (default 0).
 - **Broadcast / non-contiguous:** handled in C++ by materialising into a
   bucket-sized scratch (host-mapped device memory) before `s600_run_ext`;
   same-shape contiguous bucket tensors bypass the copy.

@@ -18,8 +18,10 @@
 // operands are flagos fp16 tensors whose data_ptr() is host-mapped BPU
 // memory, so A and C are passed straight through; B is preprocessed once by
 // s600_tae_mm_f16_weight_prepare and cached by (data_ptr, K, N, layout).
-// Supported shapes are exactly the Qwen3-0.6B table in s600_tae_mm_f16
-// (M in {1,16}); anything else raises instead of falling back.
+// The TAE kernel table is the Qwen3-0.6B set with M in {1,16}; M=1/16 run
+// directly and other M are split into 16-row blocks (tail 2..15 rows are
+// zero-padded to 16, a single tail row uses M=1). Unsupported K/N still
+// raises instead of falling back.
 
 #include <ATen/ATen.h>
 #include <ATen/core/Tensor.h>
@@ -28,8 +30,11 @@
 
 #include <dlfcn.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -140,12 +145,9 @@ at::Tensor MmF16Impl(const at::Tensor& self, const at::Tensor& mat2) {
                   K64 <= 2147483647LL && N64 <= 2147483647LL,
               "s600ops: mm shape too large: ", self.sizes(), " x ",
               mat2.sizes());
-  const int M = static_cast<int>(M64);
   const int K = static_cast<int>(K64);
   const int N = static_cast<int>(N64);
-  TORCH_CHECK(M == 1 || M == 16,
-              "s600ops: mm only supports M=1 or M=16 for the TAE fp16 kernel, "
-              "got M=", M, " (A ", self.sizes(), " x B ", mat2.sizes(), ")");
+  TORCH_CHECK(M64 > 0, "s600ops: mm only supports M >= 1, got M=", M64);
 
   // Normalize A to contiguous row-major (native device-side copy, no CPU
   // op). Weights normally stay contiguous; non-contiguous A is rare and small.
@@ -176,10 +178,24 @@ at::Tensor MmF16Impl(const at::Tensor& self, const at::Tensor& mat2) {
 
   std::lock_guard<std::mutex> lock(s600::RuntimeMutex());
   Symbols& sym = GetSymbols();
-  TORCH_CHECK(sym.supported(M, K, N) != 0,
-              "s600ops: mm shape M=", M, ", K=", K, ", N=", N,
-              " is not in the TAE fp16 kernel table (Qwen3-0.6B supported "
-              "shapes: M in {1,16}, K/N in the Qwen3 projection/lm_head set)");
+  // The TAE table has M=1 and M=16 kernels. M=1/16 run directly; other M is
+  // split into 16-row blocks (rows 2..15 or a block tail are zero-padded to
+  // 16; a single tail row uses the M=1 kernel), with A/C row pointers passed
+  // as contiguous slices of the caller buffers.
+  const bool need_m1 = (M64 == 1) || (M64 % 16 == 1);
+  const bool need_m16 = (M64 >= 2);
+  if (need_m16) {
+    TORCH_CHECK(sym.supported(16, K, N) != 0,
+                "s600ops: mm shape M=", M64, ", K=", K, ", N=", N,
+                " is not in the TAE fp16 kernel table (Qwen3-0.6B supported "
+                "shapes: M in {1,16}, K/N in the Qwen3 projection/lm_head set)");
+  }
+  if (need_m1) {
+    TORCH_CHECK(sym.supported(1, K, N) != 0,
+                "s600ops: mm shape M=", M64, ", K=", K, ", N=", N,
+                " is not in the TAE fp16 kernel table (M=1 is unsupported "
+                "for this K/N)");
+  }
 
   const std::string key =
       std::to_string(reinterpret_cast<uintptr_t>(b_ptr)) + "|" +
@@ -210,11 +226,71 @@ at::Tensor MmF16Impl(const at::Tensor& self, const at::Tensor& mat2) {
   at::Tensor out = at::empty({M64, N64}, self.options());
   TORCH_CHECK(out.is_contiguous(), "s600ops: mm output is not contiguous");
   void* ctx = s600::RuntimeContext();
-  int rc = sym.mm(ctx, M, K, N,
-                  reinterpret_cast<const uint16_t*>(a_contig.const_data_ptr()),
-                  handle, reinterpret_cast<uint16_t*>(out.data_ptr()), nullptr);
-  TORCH_CHECK(rc == 0, "s600ops: s600_tae_mm_f16 failed (rc=", rc, ") for M=", M,
-              ", K=", K, ", N=", N);
+  const uint16_t* a_ptr =
+      reinterpret_cast<const uint16_t*>(a_contig.const_data_ptr());
+  uint16_t* c_ptr = reinterpret_cast<uint16_t*>(out.data_ptr());
+  TORCH_CHECK(a_ptr != nullptr && c_ptr != nullptr,
+              "s600ops: mm has a null A/out pointer");
+  const size_t row_a_bytes = static_cast<size_t>(K) * sizeof(uint16_t);
+  const size_t row_c_bytes = static_cast<size_t>(N) * sizeof(uint16_t);
+
+  if (M64 == 1) {
+    int rc = sym.mm(ctx, 1, K, N, a_ptr, handle, c_ptr, nullptr);
+    TORCH_CHECK(rc == 0, "s600ops: s600_tae_mm_f16 failed (rc=", rc,
+                ") for M=1, K=", K, ", N=", N);
+    return out;
+  }
+  if (M64 == 16) {
+    int rc = sym.mm(ctx, 16, K, N, a_ptr, handle, c_ptr, nullptr);
+    TORCH_CHECK(rc == 0, "s600ops: s600_tae_mm_f16 failed (rc=", rc,
+                ") for M=16, K=", K, ", N=", N);
+    return out;
+  }
+
+  // General M: 16-row blocks, zero-padding the block tail. The weight handle
+  // is independent of M and prepared once above.
+  std::unique_ptr<at::Tensor> pad_a_holder;
+  std::unique_ptr<at::Tensor> pad_c_holder;
+  for (int64_t row = 0; row < M64; row += 16) {
+    const int64_t rows = std::min<int64_t>(16, M64 - row);
+    if (rows == 16) {
+      int rc = sym.mm(ctx, 16, K, N, a_ptr + row * K, handle,
+                      c_ptr + row * N, nullptr);
+      TORCH_CHECK(rc == 0, "s600ops: s600_tae_mm_f16 failed (rc=", rc,
+                  ") for M=16 block at row ", row, ", K=", K, ", N=", N);
+      continue;
+    }
+    if (rows == 1) {
+      int rc = sym.mm(ctx, 1, K, N, a_ptr + row * K, handle,
+                      c_ptr + row * N, nullptr);
+      TORCH_CHECK(rc == 0, "s600ops: s600_tae_mm_f16 failed (rc=", rc,
+                  ") for M=1 tail at row ", row, ", K=", K, ", N=", N);
+      continue;
+    }
+    // 2..15 tail rows: pad to 16, run the M=16 kernel, copy the valid rows.
+    if (!pad_a_holder) pad_a_holder = std::make_unique<at::Tensor>(
+        at::empty({16, K64}, self.options()));
+    if (!pad_c_holder) pad_c_holder = std::make_unique<at::Tensor>(
+        at::empty({16, N64}, self.options()));
+    TORCH_CHECK(pad_a_holder->is_contiguous() && pad_c_holder->is_contiguous(),
+                "s600ops: mm pad buffers are not contiguous");
+    std::memset(pad_a_holder->data_ptr(), 0,
+                static_cast<size_t>(16) * row_a_bytes);
+    std::memcpy(pad_a_holder->data_ptr(), a_ptr + row * K,
+                static_cast<size_t>(rows) * row_a_bytes);
+    std::memset(pad_c_holder->data_ptr(), 0,
+                static_cast<size_t>(16) * row_c_bytes);
+    int rc = sym.mm(ctx, 16, K, N,
+                    reinterpret_cast<const uint16_t*>(pad_a_holder->data_ptr()),
+                    handle,
+                    reinterpret_cast<uint16_t*>(pad_c_holder->data_ptr()),
+                    nullptr);
+    TORCH_CHECK(rc == 0, "s600ops: s600_tae_mm_f16 failed (rc=", rc,
+                ") for padded M=16 tail at row ", row, ", rows=", rows,
+                ", K=", K, ", N=", N);
+    std::memcpy(c_ptr + row * N, pad_c_holder->data_ptr(),
+                static_cast<size_t>(rows) * row_c_bytes);
+  }
   return out;
 }
 

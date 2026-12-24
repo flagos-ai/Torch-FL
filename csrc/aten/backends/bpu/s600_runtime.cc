@@ -202,12 +202,12 @@ class Runtime {
 
     const KernelDesc& k = entry->kernel;
     // The copy API keeps one fixed device buffer set per session, so its
-    // binding never rebinds when caller pointers rotate. Model-layout
-    // measurements (rotating 16 output buffers, 1024..49152 elements) put
-    // ext at ~620-650 us/op vs copy at ~210 us (4 KB), ~335 us (64 KB),
-    // ~400 us (96 KB) and ~600 us (192 KB). The largest VPU bucket is 192 KB,
-    // so every elementwise op takes the copy path by default; raise the
-    // FLAGOS_S600_COPY_MAX_BYTES environment variable to revisit.
+    // binding never rebinds when caller pointers rotate. With the runtime's
+    // binding capacity fixed (s600-ops 3fe1f56) the best Qwen3 mix is 64 KB:
+    // warm prefill ~1.26 s / decode ~0.66 s, vs ext (0) 1.22 s / 0.75 s and
+    // 256 KB 1.39 s / 0.68 s. Small buckets (<=64 KB) take copy; large ones
+    // stay on the zero-copy ext path and its 640-binding cache. Override with
+    // FLAGOS_S600_COPY_MAX_BYTES (0 forces ext, 262144 copies every bucket).
     size_t copy_max = copy_max_;
     if (const char* env = std::getenv("FLAGOS_S600_COPY_MAX_BYTES")) {
       char* end = nullptr;
@@ -384,7 +384,7 @@ class Runtime {
   CloseFn close_ = nullptr;
   RunExtFn run_ext_ = nullptr;
   RunCopyFn run_copy_ = nullptr;
-  size_t copy_max_ = 256 * 1024;
+  size_t copy_max_ = 64 * 1024;
   MakeNFn make_n_ = nullptr;
   LeakyFn leaky_ = nullptr;
   BucketFn bucket_n_ = nullptr;
@@ -877,8 +877,11 @@ at::Tensor RunElementwise(const at::Tensor& ref_in, const OpSignature& f32,
   }
   {
     const char* host_env = std::getenv("FLAGOS_S600_HOST_MAX_ELEMS");
+    // Disabled by default: the strict "every op is a VPU submission"
+    // contract stays the default. Set FLAGOS_S600_HOST_MAX_ELEMS=4096 to
+    // evaluate the tiny-tensor C++ fast path.
     const long long host_max =
-        host_env ? std::strtoll(host_env, nullptr, 10) : 4096;
+        host_env ? std::strtoll(host_env, nullptr, 10) : 0;
     if (host_max > 0 && n <= host_max) {
       at::Tensor host_out;
       if (inputs.size() == 1) {
@@ -1134,8 +1137,11 @@ at::Tensor BinaryScalar(const at::Tensor& self, const at::Scalar& other,
   if (n == 0) return at::empty(out_shape, self.options());
   {
     const char* host_env = std::getenv("FLAGOS_S600_HOST_MAX_ELEMS");
+    // Disabled by default: the strict "every op is a VPU submission"
+    // contract stays the default. Set FLAGOS_S600_HOST_MAX_ELEMS=4096 to
+    // evaluate the tiny-tensor C++ fast path.
     const long long host_max =
-        host_env ? std::strtoll(host_env, nullptr, 10) : 4096;
+        host_env ? std::strtoll(host_env, nullptr, 10) : 0;
     const int opcode = HostOpCode(kind, op, unys);
     if (host_max > 0 && n <= host_max && opcode != 0) {
       HostSrc a, b;
