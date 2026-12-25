@@ -1569,6 +1569,14 @@ def gen_flaggems_python_kernel(
         return expression
 
     def finish(body, prelude=""):
+        if op == "_euclidean_dist":
+            # The published FlagGems kernel only accepts matrices. ATen's
+            # decomposition preserves batch broadcasting and operand layouts.
+            prelude += (
+                "  if (x1.dim() > 2 || x2.dim() > 2) {\n"
+                "    return at::native::_euclidean_dist(x1, x2);\n"
+                "  }\n"
+            )
         if op == "clamp":
             declarations.insert(0, FLAGGEMS_CLAMP_NAN_ADAPTER)
         if op in ("clamp", "clamp_min", "clamp_max"):
@@ -3782,6 +3790,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         "#include <c10/util/safe_numerics.h>",
         "#include <algorithm>",
         "#include <ATen/ScalarOps.h>",
+        "#include <ATen/ops/_euclidean_dist_native.h>",
         "#include <ATen/native/layer_norm.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
         "#include <ATen/ops/full_native.h>",
@@ -3853,6 +3862,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("index_select", "functional_pure", set()),
         ("logsumexp", "functional_pure", set()),
         ("nll_loss_backward", "functional_pure", set()),
+        ("_euclidean_dist", "functional_pure", set()),
         ("_softmax", "functional_pure", set()),
         ("_softmax_backward_data", "functional_pure", {"input_dtype"}),
         ("_log_softmax_backward_data", "functional_pure", {"input_dtype"}),
@@ -3941,6 +3951,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "index_select": "index_select",
                 "logsumexp": "logsumexp",
                 "nll_loss_backward": "nll_loss_backward",
+                "_euclidean_dist": "_euclidean_dist",
                 "_softmax": "softmax",
                 "_softmax_backward_data": "softmax_backward",
                 "_log_softmax_backward_data": "log_softmax_backward",
