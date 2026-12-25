@@ -696,6 +696,84 @@ def test_bmm_preserves_strided_operands_and_out():
 
 @pytest.mark.anyplatform
 @pytest.mark.parametrize(
+    "lhs_shape,rhs_shape,mode",
+    [
+        pytest.param((1, 25, 7), (1, 4, 7), "default", id="below-threshold"),
+        pytest.param((1, 26, 7), (1, 4, 7), "default", id="left-threshold"),
+        pytest.param((5, 7), (1, 26, 7), "default", id="right-threshold-mixed-rank"),
+        pytest.param((2, 5, 7), (2, 4, 7), "forced", id="forced-mm"),
+        pytest.param((2, 26, 7), (2, 4, 7), "disabled", id="no-mm"),
+        pytest.param((0, 5, 7), (1, 4, 7), "forced", id="empty-batch"),
+        pytest.param((2, 0, 7), (2, 4, 7), "forced", id="empty-points"),
+        pytest.param((2, 5, 0), (2, 4, 0), "forced", id="empty-features"),
+    ],
+)
+def test_cdist_batched_compute_modes(lhs_shape, rhs_shape, mode):
+    generator = torch.Generator(device="cpu").manual_seed(491)
+    lhs = torch.randn(lhs_shape, generator=generator)
+    rhs = torch.randn(rhs_shape, generator=generator)
+    device = torch.device("flagos:0")
+    compute_mode = {
+        "default": "use_mm_for_euclid_dist_if_necessary",
+        "forced": "use_mm_for_euclid_dist",
+        "disabled": "donot_use_mm_for_euclid_dist",
+    }[mode]
+    expected = torch.cdist(lhs, rhs, compute_mode=compute_mode)
+    actual = torch.cdist(lhs.to(device), rhs.to(device), compute_mode=compute_mode)
+    assert actual.device == device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("direct", [False, True], ids=["cdist", "euclidean-dist"])
+def test_cdist_broadcast_strided_gradients(direct):
+    generator = torch.Generator(device="cpu").manual_seed(491)
+    left = torch.randn(2, 1, 7, 5, generator=generator)
+    right = torch.randn(1, 3, 7, 4, generator=generator)
+    device = torch.device("flagos:0")
+    host_inputs = tuple(t.transpose(-2, -1).requires_grad_() for t in (left, right))
+    device_inputs = tuple(
+        t.to(device).transpose(-2, -1).requires_grad_() for t in (left, right)
+    )
+    assert all(not t.is_contiguous() for t in device_inputs)
+    if direct:
+        expected = torch.ops.aten._euclidean_dist.default(*host_inputs)
+        actual = torch.ops.aten._euclidean_dist.default(*device_inputs)
+    else:
+        expected = torch.cdist(*host_inputs, compute_mode="use_mm_for_euclid_dist")
+        actual = torch.cdist(*device_inputs, compute_mode="use_mm_for_euclid_dist")
+    assert actual.device == device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-4, atol=1e-5)
+    weights = torch.randn(expected.shape, generator=generator)
+    expected_grads = torch.autograd.grad(expected, host_inputs, weights)
+    actual_grads = torch.autograd.grad(actual, device_inputs, weights.to(device))
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+        assert actual_grad.device == device
+        torch.testing.assert_close(
+            actual_grad.cpu(), expected_grad, rtol=1e-4, atol=1e-5
+        )
+
+
+@pytest.mark.anyplatform
+def test_euclidean_dist_grad_at_zero_distance():
+    host = torch.tensor([[[0.0, 0.0], [1.0, 3.0]]])
+    device = torch.device("flagos:0")
+    host_inputs = (host.requires_grad_(), host.detach().clone().requires_grad_())
+    device_inputs = tuple(t.detach().to(device).requires_grad_() for t in host_inputs)
+    expected = torch.ops.aten._euclidean_dist.default(*host_inputs)
+    actual = torch.ops.aten._euclidean_dist.default(*device_inputs)
+    assert actual.device == device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-4, atol=1e-5)
+    weights = torch.eye(2).unsqueeze(0)
+    actual_grads = torch.autograd.grad(actual, device_inputs, weights.to(device))
+    expected_grads = torch.autograd.grad(expected, host_inputs, weights)
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+        assert actual_grad.device == device
+        torch.testing.assert_close(actual_grad.cpu(), expected_grad, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
     "shape,stride,offset",
     [
         pytest.param((4, 6), (6, 1), 0, id="dense"),
@@ -1004,3 +1082,152 @@ def test_mse_loss_backward_matches_cpu(reduction):
     assert actual.dtype == torch.float32
     assert actual.shape == host_input.shape
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("keepdim", [False, True])
+@pytest.mark.parametrize(
+    "values,shape,stride,dtype",
+    [
+        pytest.param(
+            (1, 99, float("nan"), 99, -3, 99),
+            (2, 3),
+            (3, 1),
+            torch.float32,
+            id="dense-logical-nan",
+        ),
+        pytest.param(
+            (1, 99, float("nan"), 99, -3, 99),
+            (3, 1),
+            (2, 1),
+            torch.float32,
+            id="strided-logical-nan",
+        ),
+        pytest.param(
+            (1, float("nan"), 2, 99, -3, float("nan")),
+            (3, 1),
+            (2, 1),
+            torch.float32,
+            id="nan-only-in-storage-holes",
+        ),
+        pytest.param((float("nan"),) * 6, (2, 3), (3, 1), torch.bfloat16, id="all-nan"),
+        pytest.param(
+            (-float("inf"), 99, 2, 99, float("inf"), 99),
+            (3, 1),
+            (2, 1),
+            torch.float32,
+            id="infinite-extrema",
+        ),
+        pytest.param(
+            (-3, 99, 2, -99, 7, 99), (3, 1), (2, 1), torch.int32, id="integer-view"
+        ),
+    ],
+)
+def test_aminmax_uses_logical_global_values(values, shape, stride, dtype, keepdim):
+    storage = torch.tensor(values, dtype=dtype)
+    device_storage = storage.to("flagos:0")
+    host = storage.as_strided(shape, stride)
+    device = device_storage.as_strided(shape, stride)
+
+    actual = torch.aminmax(device, keepdim=keepdim)
+    expected = torch.aminmax(host, keepdim=keepdim)
+    for value, reference in zip(actual, expected):
+        assert value.device == device.device
+        torch.testing.assert_close(
+            value.cpu(), reference, rtol=0, atol=0, equal_nan=True
+        )
+
+    outputs = tuple(
+        torch.empty(0, dtype=device.dtype, device=device.device) for _ in expected
+    )
+    returned = torch.aminmax(device, keepdim=keepdim, out=outputs)
+    for value, output, reference in zip(returned, outputs, expected):
+        assert value is output
+        assert value.device == device.device
+        torch.testing.assert_close(
+            value.cpu(), reference, rtol=0, atol=0, equal_nan=True
+        )
+    torch.testing.assert_close(
+        device_storage.cpu(), storage, rtol=0, atol=0, equal_nan=True
+    )
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("keepdim", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_aminmax_out_preserves_strided_destination_views(keepdim, dtype):
+    storage = torch.tensor(
+        [[99, 1, 99, float("nan"), 99, -3, 99, 4], [99, -5, 99, -2, 99, 7, 99, 1]],
+        dtype=dtype,
+    ).flatten()
+    host = storage.as_strided((2, 4), (8, 2), 1)
+    device = storage.to("flagos:0").as_strided((2, 4), (8, 2), 1)
+    expected = torch.aminmax(host, dim=-1, keepdim=keepdim)
+    for value, reference in zip(
+        torch.aminmax(device, dim=-1, keepdim=keepdim), expected
+    ):
+        assert value.device == device.device
+        torch.testing.assert_close(
+            value.cpu(), reference, rtol=0, atol=0, equal_nan=True
+        )
+
+    backing = [torch.full((6,), -123.0, dtype=device.dtype) for _ in expected]
+    device_backing = [values.to(device.device) for values in backing]
+    strides = (2, 1) if keepdim else (2,)
+    outputs = tuple(
+        values.as_strided(reference.shape, strides, 1)
+        for values, reference in zip(device_backing, expected)
+    )
+
+    returned = torch.aminmax(device, dim=-1, keepdim=keepdim, out=outputs)
+    for value, output, reference, host_backing, result in zip(
+        returned, outputs, expected, backing, device_backing
+    ):
+        assert value is output
+        assert value.stride() == strides
+        assert value.device == device.device
+        host_backing.as_strided(reference.shape, strides, 1).copy_(reference)
+        torch.testing.assert_close(
+            result.cpu(), host_backing, rtol=0, atol=0, equal_nan=True
+        )
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "shape,dim,keepdim",
+    [((), 0, True), ((), -1, False), ((0, 3), 1, False), ((0, 3), 1, True)],
+    ids=["scalar-dim", "scalar-negative-dim", "empty-output", "empty-keepdim"],
+)
+def test_aminmax_out_handles_scalar_and_empty_results(shape, dim, keepdim):
+    host = torch.full(shape, -3.5)
+    device = host.to("flagos:0")
+    expected = torch.aminmax(host, dim=dim, keepdim=keepdim)
+    for value, reference in zip(
+        torch.aminmax(device, dim=dim, keepdim=keepdim), expected
+    ):
+        assert value.device == device.device
+        torch.testing.assert_close(value.cpu(), reference, rtol=0, atol=0)
+
+    outputs = tuple(
+        torch.empty(0, dtype=device.dtype, device=device.device) for _ in expected
+    )
+
+    returned = torch.aminmax(device, dim=dim, keepdim=keepdim, out=outputs)
+    for value, output, reference in zip(returned, outputs, expected):
+        assert value is output
+        assert value.device == device.device
+        torch.testing.assert_close(value.cpu(), reference, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_aminmax_global_out_supports_aliased_outputs():
+    host = torch.tensor([-3, 2, 9], dtype=torch.int32)
+    device = host.to("flagos:0")
+    output = device.as_strided((), (), 1)
+    reference = host.as_strided((), (), 1)
+
+    torch.aminmax(host, out=(reference, reference))
+    returned = torch.aminmax(device, out=(output, output))
+    assert returned[0] is output
+    assert returned[1] is output
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
