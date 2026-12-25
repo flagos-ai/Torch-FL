@@ -150,8 +150,12 @@ the same per-device seed/offset stream.
 
 Torch-FL supports both the legacy TopsRider runtime headers and TopsPlatform 4.
 With TOPS 4, it adapts FlagTree's generated host extensions to the SDK selected
-by FlagTree's `CAPS_PATH` (default `/opt/tops`). Device properties use the
-board name from EFML when TOPS reports a generic GCU name.
+by FlagTree's `CAPS_PATH` (default `/opt/tops`). Prebuilt Native Host wheels use
+`TOPS_HOME` (default `/opt/tops`) instead. Their C++ launcher selects the SDK's
+thread dimension spelling at compile time. The wheel build adapts legacy loader
+names in a build-local copy, leaving installed FlagTree sources unchanged.
+Device properties use the board name from EFML when TOPS reports a generic GCU
+name.
 
 ### One stream, two producers
 
