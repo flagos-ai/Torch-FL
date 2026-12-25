@@ -197,3 +197,15 @@ def test_a_build_without_a_marker_removes_an_inherited_one():
     assert "install(SCRIPT" in body, (
         "a second install over an up-to-date build skips install(CODE)"
     )
+
+
+def test_profiler_headers_cannot_shadow_vendor_blas():
+    source = (REPO_ROOT / "csrc/CMakeLists.txt").read_text()
+    for variable in ("CUDA_OCCUPANCY_INCLUDE_DIR", "CUPTI_INCLUDE_DIR"):
+        path = re.escape("${" + variable + "}")
+        assert not re.search(r"target_include_directories\([^)]*" + path, source)
+        assert re.search(
+            r"set_property\(SOURCE profiler/cupti_device_tracer.cc APPEND PROPERTY\s+"
+            r'INCLUDE_DIRECTORIES "' + path + '"',
+            source,
+        )

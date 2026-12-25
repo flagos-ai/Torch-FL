@@ -13,8 +13,7 @@ make that the right shape:
   allocation, host/device copies and streams. No tensor is re-dispatched onto
   the CUDA dispatch key, so the build compiles no boxing kernels.
 - The vendor op library is a standalone xdnn library (`libxdnn_pytorch.so`,
-  headers under `include/xdnn_pytorch/`). It ships inside the vendor torch
-  package (`torch_xmlir/`), *not* the XPU SDK, and the native backend wraps it
+  headers under `include/xdnn_pytorch/`). The native backend wraps it
   behind the `kunlunxin` route key.
 
 `FLAGOS_ACCELERATOR=kunlunxin` selects this build and is recorded in
@@ -33,6 +32,34 @@ harness to run it is
 The FlagGems cohort has **not** been revalidated on the P800 — its route is a
 follow-up (see [FlagGems on Kunlunxin](#flaggems-on-kunlunxin)).
 
+## XDNN in CI
+
+The P800 job prefers an explicit `XDNN_ROOT` or a complete SDK under
+`XPU_ROOT`. The pinned image also supplies XDNN alongside XMLIR. The CI
+hook verifies a digest of five header trees, runtime libraries,
+and the XPU JIT compiler with its device builtins. It then
+stages just those files under the job's temporary directory. The isolated
+interpreter uses official CPU PyTorch. Neither Python modules nor vendor
+PyTorch libraries are added to its search paths. When changing the image,
+review the native dependency list and update the digest in
+`.github/scripts/stage_kunlunxin_xdnn.sh`. Missing or mismatched SDK files
+fail setup.
+
+## Building without XDNN
+
+Set `FLAGOS_BUILD_VENDOR=0` to build with the XPU runtime, official CPU
+PyTorch and FlagGems when a standalone XDNN installation is unavailable.
+The wheel keeps the measured operators registered by the independent FlagGems
+fragment and the XRE kernels for real FP32/FP64 eigenvalues, LDL factorization,
+FP64 full-tensor sum and FP64 in-place inverse erf. Building these kernels requires the XPU Clang
+included in the pinned FlagTree wheel. Set the CMake cache variable
+`FLAGOS_XPU_CLANG` to select an equivalent compiler explicitly. The solvers
+use one core per matrix and target small dense problems. Complex inputs are
+unsupported. Operators requiring XDNN, including its mixed dtype routes, use
+`none` and the standard CPU fallback. The XPU runtime remains required.
+Set `FLAGOS_BUILD_VENDOR=1` and provide `XDNN_ROOT` for the full operator set.
+Neither mode uses a vendor PyTorch package.
+
 ## Prerequisites
 
 - Kunlun P800 hardware and the XPU-RT driver
@@ -40,25 +67,12 @@ follow-up (see [FlagGems on Kunlunxin](#flaggems-on-kunlunxin)).
   runtime headers (`include/xpu/runtime.h`) and the CUDA-shaped surface
   (`include/cuda_runtime.h`) — see [Build Notes](#build-notes) for why the
   latter is still needed on a de-boxed backend.
-- The vendor xdnn op library (`libxdnn_pytorch.so` plus
-  `include/xdnn_pytorch/xdnn_pytorch.h`); it ships inside the vendor torch
-  package, not the XPU SDK.
-- Kunlun vendor PyTorch, if you are taking the xdnn op library from a vendor
-  install. The build itself never imports it, so its version is not part of the
-  requirement (see below)
+- For builds with `FLAGOS_BUILD_VENDOR=1`, the vendor xdnn op library (`libxdnn_pytorch.so` plus
+  `include/xdnn_pytorch/xdnn_pytorch.h`) from a standalone SDK
+- Official CPU PyTorch 2.10.x
 - Python 3.8 or later, matching the FlagTree XPU wheel's interpreter (cp310 in
   the pinned configuration)
 - `cmake >= 3.18`, `ninja`, and a host C++17 compiler
-
-The build never imports or links the vendor torch. All a vendor install supplies
-is the xdnn op library and its header, and `setup.py` finds those two files by
-presence — `XDNN_ROOT`, then `FLAGOS_VENDOR_TORCH_LIB`, then the `torch_xmlir`
-package in site-packages — rather than by importing anything. Those files happen
-to ship inside `torch_xmlir`, but a plain CPU torch wheel is enough to build and
-run the backend, and the vendor `torch_xmlir` extension does not load in that
-interpreter. The vendor torch is therefore a convenient place to find xdnn, not a
-build requirement: any supported torch wheel works provided `XDNN_ROOT` (or
-`FLAGOS_VENDOR_TORCH_LIB`) resolves to the library.
 
 ## Build From Source
 
@@ -67,9 +81,7 @@ git clone https://github.com/flagos-ai/Torch-FL.git
 cd Torch-FL
 
 export XPU_ROOT=/usr/local/xpu
-# Optional: point XDNN_ROOT at the vendor torch package root explicitly.
-# Unset, setup.py discovers it (see Build Notes).
-# export XDNN_ROOT=/path/to/vendor/torch_xmlir
+export XDNN_ROOT=/path/to/standalone/xdnn
 
 FLAGOS_ACCELERATOR=kunlunxin \
   XPU_ROOT="$XPU_ROOT" \
@@ -91,12 +103,7 @@ For an in-place source checkout, use `setup.py build_ext --inplace` instead of
   headers the backend links) and `include/cuda_runtime.h`. The build fails early
   when either is missing.
 - **`XDNN_ROOT`** must contain `libxdnn_pytorch.so` (directly or one level down
-  in `lib/`) and `include/xdnn_pytorch/xdnn_pytorch.h`. It is not derived from
-  `XPU_ROOT` because the library ships inside the vendor torch package. If it is
-  unset, `setup.py` probes `FLAGOS_VENDOR_TORCH_LIB` and then the `torch_xmlir`
-  package in site-packages, and the configure step fails early when none of them
-  holds the library. Only these two files are needed from a vendor install, so
-  any torch wheel can sit alongside them.
+  in `lib/`) and `include/xdnn_pytorch/xdnn_pytorch.h`. It defaults to `XPU_ROOT`.
 - **`XCUDART_ROOT`** locates the CUDA-compat `libcudart.so*` shim (the SDK's own
   `so/` directory on a P800 install). This is the *only* remaining CUDA-shaped
   build input: `csrc/runtime/hooks.h`'s `isPinnedPtr()` probes
@@ -104,47 +111,22 @@ For an in-place source checkout, use `setup.py build_ext --inplace` instead of
   allocator did not register. Neither the header nor the shim carries a kernel
   and neither is reachable from the routing layer, so neither can re-introduce
   boxing.
-- **`FLAGOS_BUILD_VENDOR=ON`** (pinned): xdnn is the only operator library the
-  XPU SDK provides.
+- **`FLAGOS_BUILD_VENDOR=ON`** enables standalone XDNN by default.
 - **`FLAGOS_BUILD_FLAGGEMS_CPP=OFF`** (pinned): no FlagGems `liboperators.so`
   exists for the XPU SDK.
 
 ## Runtime Environment
 
-The build embeds the runtime paths (the XPU SDK's `so/` directory, the xdnn
-directory, and the vendor torch package's nested dependency directory that
-`libxdnn_pytorch.so` itself needs) in the install RPATH. That is a **build-host**
-answer: a wheel installed into a different virtualenv has RPATH entries pointing
-at directories that may not exist, and the import then fails. `libxdnn_pytorch.so`
-is not self-contained — its `DT_NEEDED` names
-
-```
-libxpu_blas.so  libxpu_dnn.so  libxpu_flash_attention.so  libcudart.so.12
-```
-
-and the vendor torch package keeps those component libraries **inside its Python
-package directory**, as `<site-packages>/torch_xmlir/*.so`, together with the
-nested `xhpc/*/dependency_so/` the CUDA-compat runtime comes from. `libxpuml.so.1`
-is the exception: it ships with the XPU SDK, on the install RPATH. Importing the
-`torch_xmlir` Python package is *not* required and never happens on this path;
-its directories simply have to be on the loader's search path. `XCUDART_ROOT`
-does not cover them, because the XPU SDK ships only its own CUDA-11-shaped shim
-while the op library needs the CUDA-12-compat one.
-
-When the directories are missing, `import torch_fl` reports a bare
-
-```
-ImportError: libxpu_blas.so: cannot open shared object file: No such file or directory
-```
-
-that names neither the variable nor the directory. Put the vendor package's
-directory on the loader path — this is the one runtime environment variable
-kunlunxin needs, and it must be set **before** the interpreter starts, because
-`DT_NEEDED` is resolved before any of the wheel's code runs:
+For XDNN builds, expose the component libraries before starting the interpreter.
+The standalone SDK must supply `libxpu_blas.so`, `libxpu_dnn.so` and
+`libxpu_flash_attention.so`. The runtime loads `libxpucuda.so`,
+`libcudart.so.12` and `libxpurt.so.2` first. Importing the
+`torch_xmlir` Python package is *not* required. Keep it out of the environment.
+Adjust the paths to match the standalone SDK layout.
 
 ```bash
-export FLAGOS_KUNLUNXIN_XDNN_LIB_DIR=<venv>/lib/python3.10/site-packages/torch_xmlir
-export LD_LIBRARY_PATH="$FLAGOS_KUNLUNXIN_XDNN_LIB_DIR:/usr/local/xpu/so:/usr/local/xcudart/lib:$LD_LIBRARY_PATH"
+export FLAGOS_KUNLUNXIN_XDNN_LIB_DIR="$XDNN_ROOT:$XDNN_ROOT/lib"
+export LD_LIBRARY_PATH="$FLAGOS_KUNLUNXIN_XDNN_LIB_DIR:$XPU_ROOT/so:$LD_LIBRARY_PATH"
 ```
 
 `FLAGOS_KUNLUNXIN_XDNN_LIB_DIR` also lets the wheel load the components itself
@@ -196,9 +178,9 @@ Run the checked-in smoke harness on the P800:
 ```bash
 FLAGOS_ACCELERATOR=kunlunxin \
   XPU_ROOT=/usr/local/xpu \
-  FLAGOS_KUNLUNXIN_XDNN_LIB_DIR=/path/to/venv/lib/python3.10/site-packages/torch_xmlir \
+  FLAGOS_KUNLUNXIN_XDNN_LIB_DIR=$XDNN_ROOT/lib \
   LD_LIBRARY_PATH=/usr/local/xpu/so:/usr/local/xpu/lib:$LD_LIBRARY_PATH \
-  /path/to/vendor/python tests/manual/kunlunxin_runtime_smoke.py
+  python tests/manual/kunlunxin_runtime_smoke.py
 ```
 
 The harness verifies device count, device index 1, allocation, host-to-device and
@@ -378,24 +360,15 @@ for the pinned-pointer probe. Both live under `$XPU_ROOT/include`.
 
 ### The vendor xdnn op library is not found
 
-`FLAGOS_BUILD_VENDOR` is pinned on for this platform, so the build needs
+A build with `FLAGOS_BUILD_VENDOR=1` needs
 `libxdnn_pytorch.so` and `include/xdnn_pytorch/xdnn_pytorch.h`. Set `XDNN_ROOT` to
-the directory holding them (the vendor torch package root `torch_xmlir/` is one
-such directory), or `FLAGOS_VENDOR_TORCH_LIB` to a directory holding the `.so`.
+the standalone SDK directory holding them.
 The configure step fails early instead of falling back to CPU for compute ops.
 
 ### `ImportError: libxpu_blas.so: cannot open shared object file`
 
-This is the runtime analogue of the section above, and the library named is one of
-`libxdnn_pytorch.so`'s components, not a file you are expected to install. They
-ship inside the vendor torch package at
-`<venv>/lib/python*/site-packages/torch_xmlir/*.so`. Set
-`FLAGOS_KUNLUNXIN_XDNN_LIB_DIR` to that directory (it is not a Python import — do
-not add it to `PYTHONPATH` expecting an import) and put it first on
-`LD_LIBRARY_PATH` before starting the interpreter, as shown in
-[Runtime Environment](#runtime-environment). A path that happens to be baked into
-the wheel from the build host does not help: it refers to the build machine's
-virtualenv.
+Set `FLAGOS_KUNLUNXIN_XDNN_LIB_DIR` and `LD_LIBRARY_PATH` to include the
+standalone XDNN components as shown in [Runtime Environment](#runtime-environment).
 
 ### `libcudart.so*` is missing
 
