@@ -417,6 +417,24 @@ def invoke():
     assert generated["invoke"]() == (42 if enabled else None)
 
 
+def test_metadata_hook_scan_skips_assigned_lambda(source_module):
+    path = SOURCE.parent / "compiler" / "hooks.py"
+    spec = importlib.util.spec_from_file_location("metadata_hooks", path)
+    hooks = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hooks)
+    original = source_module("""
+_NOOP_HOOK = lambda *args, **kwargs: None
+
+def update(values):
+    values["x"].block_shape = [16]
+""")
+    with pytest.raises(NotImplementedError):
+        hooks.compile_hook(original._NOOP_HOOK, "MetadataHook0")
+    code, writes = hooks.compile_hook(original.update, "MetadataHook0")
+    assert writes == ["x"]
+    assert 'Descriptor(values.at("x"))' in code
+
+
 def test_cached_tile_heuristic_is_compiled(source_module):
     original = source_module(
         """

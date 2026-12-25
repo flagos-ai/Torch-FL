@@ -1659,7 +1659,7 @@ def gen_flaggems_python_kernel(
                 "any.dims": ("dim", "keepdim"),
             }[op]
             prelude += (
-                "#if defined(USE_DCU)\n"
+                "#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA)\n"
                 "  if (self.numel() == 0) {\n"
                 f"    auto mask = at::native::make_dim_mask({dims}, self.dim(), true);\n"
                 f"    auto shape = at::native::shape_from_dim_mask(self, mask, {keep});\n"
@@ -1670,7 +1670,7 @@ def gen_flaggems_python_kernel(
             )
         if op == "nonzero":
             prelude += (
-                "#if defined(USE_DCU)\n"
+                "#if defined(USE_DCU) || defined(USE_MUSA)\n"
                 "  if (self.numel() == 0) return at::empty({0, self.dim()}, self.options().dtype(at::kLong));\n"
                 "#endif\n"
             )
@@ -2590,7 +2590,7 @@ def gen_flaggems_python_kernel(
         layout_names.update(self="source", index="positions")
     if op == "index_select":
         layout_prelude += (
-            "#if (defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_METAX)) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            "#if (defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_ILUVATAR)) && defined(FLAGOS_NATIVE_HOSTS)\n"
             "  dim = at::maybe_wrap_dim(dim, self.dim());\n"
             '  TORCH_CHECK_INDEX(index.dim() <= 1, "index_select(): index must be a vector");\n'
             "  TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,\n"
