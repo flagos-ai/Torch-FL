@@ -2476,6 +2476,12 @@ def gen_flaggems_python_kernel(
     # Normalize layouts before either the typed or boxed FlagGems call.
     native_names = passed_names[:]
     layout_prelude, layout_names = _dot_contract_prelude(op, args)
+    if op in ("_softmax", "_softmax_backward_data"):
+        # FlagGems writes contiguous offsets into a result allocated like
+        # this operand. Use the same layout for allocation and indexing.
+        operand = "self" if op == "_softmax" else "output"
+        layout_prelude += f"  const auto dense_input = {operand}.contiguous();\n"
+        layout_names[operand] = "dense_input"
     layout_prelude = _metax_tf32_prelude(op) + layout_prelude
     if category == "out_variant_gemsout" and op in _FLAGGEMS_REFLECTION_OUT_DIMS:
         dims = _FLAGGEMS_REFLECTION_OUT_DIMS[op]
@@ -3847,6 +3853,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("index_select", "functional_pure", set()),
         ("logsumexp", "functional_pure", set()),
         ("nll_loss_backward", "functional_pure", set()),
+        ("_softmax", "functional_pure", set()),
+        ("_softmax_backward_data", "functional_pure", {"input_dtype"}),
         ("_log_softmax_backward_data", "functional_pure", {"input_dtype"}),
         ("slice_backward", "functional_pure", set()),
         ("where.self", "functional_pure", set()),
@@ -3933,6 +3941,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "index_select": "index_select",
                 "logsumexp": "logsumexp",
                 "nll_loss_backward": "nll_loss_backward",
+                "_softmax": "softmax",
+                "_softmax_backward_data": "softmax_backward",
                 "_log_softmax_backward_data": "log_softmax_backward",
                 "isinf": "isinf",
                 "slice_backward": "slice_backward",
@@ -4257,6 +4267,38 @@ def gen_wrapper(op, fn_type, dispatcher, ret_type, args):
     # in the backend kernel never sees an out-of-range index. See
     # csrc/aten/index_bounds.h.
     prelude = _index_bounds_prelude(op, args) + _same_device_prelude(op, args)
+    if op in ("sum.dim_IntList", "sum.IntList_out"):
+        # PyTorch accepts dim 0 and -1 for a scalar and keeps the result
+        # scalar even with keepdim. FlagGems takes dim modulo input rank.
+        prelude += (
+            "  if (self.dim() == 0) {\n"
+            "    at::native::make_dim_mask(dim, self.dim());\n"
+        )
+        if op == "sum.IntList_out":
+            prelude += (
+                "    TORCH_CHECK(self.device() == out.device(),\n"
+                '                "Expected all tensors to be on the same device, but found ",\n'
+                '                self.device(), " and ", out.device());\n'
+                "    const auto result_dtype = out.scalar_type();\n"
+                "    TORCH_CHECK(!dtype || *dtype == result_dtype,\n"
+                '                "Expected out tensor to have dtype ", dtype.value(),\n'
+                '                ", but got ", result_dtype, " instead");\n'
+            )
+        else:
+            prelude += "    const auto result_dtype = at::native::get_dtype_from_self(self, dtype, true);\n"
+        prelude += (
+            "    constexpr int64_t axis = 0;\n"
+            "    auto result = at::sum(self.view({1}), at::IntArrayRef(axis), false, result_dtype);\n"
+        )
+        if op == "sum.IntList_out":
+            prelude += (
+                "    at::native::resize_output(out, result.sizes());\n"
+                "    out.copy_(result);\n"
+                "    return out;\n"
+            )
+        else:
+            prelude += "    return result;\n"
+        prelude += "  }\n"
     return (
         f"{ret_type} {wname}({args_decl(args)}) {{\n{prelude}{body}\n}}",
         wname,

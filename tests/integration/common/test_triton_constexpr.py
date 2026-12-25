@@ -77,3 +77,15 @@ def test_inductor_serializes_callable_triton_constexprs(monkeypatch):
     torch.testing.assert_close(namespace["_kernel"](values), (values * 2 + 1) * 3)
     assert namespace["_DOUBLE_ALIAS"] is _double
     assert namespace["_INCREMENT"].value is _increment
+
+
+@pytest.mark.anyplatform
+def test_inductor_gammainc_lowering():
+    def gammainc(x):
+        return torch.special.gammainc(x, x + 1.0)
+
+    host = torch.tensor([0.2, 0.4, 0.6, 0.8], dtype=torch.float32)
+    data = host.to("flagos:0")
+    result = torch.compile(gammainc, fullgraph=True)(data)
+    assert result.device == data.device
+    torch.testing.assert_close(result.cpu(), gammainc(host), rtol=1e-5, atol=1e-6)
