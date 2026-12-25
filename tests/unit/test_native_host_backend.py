@@ -539,6 +539,60 @@ def test_xpubin_uses_the_prebuilt_utility_and_normalized_launch_layout(monkeypat
         )
 
 
+def test_xpubin_tuple_paths_and_flat_parameters_stay_in_sync():
+    xpu = import_native_host("backends.kunlunxin")
+    driver = SimpleNamespace(
+        get_xpu_spec=lambda arch, sdnn: (12, 64),
+        ty_to_cpp=lambda kind: (
+            "void *"
+            if kind.startswith("*")
+            else {
+                "i1": "int32_t",
+                "i32": "int32_t",
+                "i64": "int64_t",
+                "bf16": "float",
+                "fp16": "float",
+            }[kind]
+        ),
+    )
+    descriptor = "tensordesc<fp32[32]>"
+    signature = {
+        "args": ("*bf16", ("constexpr", "fp16", descriptor), (), "i1"),
+        "tail": ("bf16", "*fp16"),
+    }
+    source = SimpleNamespace(fn=object(), signature=signature.copy())
+    metadata = SimpleNamespace(xpu_arch=3, tensor_args=(), ewtable="", is_sdnn=False)
+
+    src, launch = xpu.prepare(source, metadata, driver)
+
+    assert source.signature == signature
+    assert src.signature == {
+        "args": ("*bf16", ("constexpr", "fp32", descriptor), (), "i1"),
+        "tail": ("fp32", "*fp16"),
+    }
+    assert launch.tensordesc_meta == [1]
+    assert launch._flagos_xpu_parameters == [
+        (8, 7, False),
+        (4, 0, False),
+        # Descriptor: pointer, shape, stride, padding, i32 shape, stride.
+        *((8, 0, False),) * 3,
+        (4, 0, True),
+        (4, 0, False),
+        (8, 0, False),
+        (4, 0, True),
+        (4, 0, False),
+        (8, 6, False),
+    ]
+
+
+def test_xpubin_nested_descriptors_still_validate_rank():
+    xpu = import_native_host("backends.kunlunxin")
+    source = SimpleNamespace(signature={"args": (("tensordesc<fp32[1,2,3,4,5,6]>",),)})
+    metadata = SimpleNamespace(xpu_arch=3, tensor_args=())
+    with pytest.raises(ValueError, match="up to five dimensions"):
+        xpu.prepare(source, metadata, SimpleNamespace())
+
+
 def test_enflame_build_fingerprints_and_links_its_own_published_loader(
     tmp_path, monkeypatch
 ):
