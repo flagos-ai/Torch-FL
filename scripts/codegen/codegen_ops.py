@@ -1431,6 +1431,23 @@ _LSTM_CELL_COMPOSITIONS = {
     "_thnn_fused_lstm_cell_backward_impl": "LstmCellBackward",
 }
 
+FLAGGEMS_HYGON_LEAKY_RELU = """#if defined(USE_DCU)
+at::Tensor& LeakyReluDoubleOut(const at::Tensor& self, const at::Scalar& negative_slope,
+                              at::Tensor& out) {
+  const auto scalar = negative_slope.toDouble();
+  if (self.numel() == 0) return out;
+  // A runtime Python float would narrow at the Triton launch ABI.
+  const auto bits = c10::bit_cast<int64_t>(scalar);
+  const auto slope = at::full({}, bits, self.options().dtype(at::kLong)).view(at::kDouble);
+  const auto scaled = at::mul(self, slope);
+  // Comparing integer bits with zero also preserves positive FP64 subnormals.
+  const auto positive = self.view(at::kLong).gt(0).logical_and(self.isnan().logical_not());
+  return at::where_out(out, positive, self, scaled);
+}
+#endif
+"""
+
+
 FLAGGEMS_CLAMP_NAN_ADAPTER = """// BEGIN GENERATED FLAGGEMS CLAMP NAN ADAPTER
 bool ClampScalarIsNaN(const std::optional<at::Scalar>& bound) {
   return bound && bound->isFloatingPoint() && std::isnan(bound->toDouble());
@@ -1780,6 +1797,32 @@ def gen_flaggems_python_kernel(
                     "    return out;\n"
                 )
             prelude += "#endif\n  }\n"
+        if op == "leaky_relu":
+            declarations.insert(0, FLAGGEMS_HYGON_LEAKY_RELU)
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  if (self.scalar_type() == at::kDouble) {\n"
+                "    auto out = at::empty_strided(self.sizes(),\n"
+                "        at::infer_dense_strides(self.sizes(), self.strides()), self.options());\n"
+                "    return LeakyReluDoubleOut(self, negative_slope, out);\n"
+                "  }\n"
+                "#endif\n"
+            )
+        elif op == "leaky_relu.out":
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  if (self.scalar_type() == at::kDouble) {\n"
+                '    TORCH_CHECK(out.device() == self.device(), "leaky_relu: expected out on ",\n'
+                '                self.device(), ", but got ", out.device());\n'
+                '    TORCH_CHECK(out.scalar_type() == at::kDouble, "Found dtype ",\n'
+                '                out.scalar_type(), " but expected Double");\n'
+                "    at::assert_no_internal_overlap(out);\n"
+                "    at::assert_no_partial_overlap(out, self);\n"
+                "    at::native::resize_output(out, self.sizes());\n"
+                "    return LeakyReluDoubleOut(self, negative_slope, out);\n"
+                "  }\n"
+                "#endif\n"
+            )
         if op == "relu":
             # FlagGems 5.5 selects zero for NaN. Preserve NaNs and signed zero.
             prelude += (
@@ -4021,6 +4064,9 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
     for header in (
         "#include <ATen/ExpandUtils.h>",
         "#include <ATen/native/CPUFallback.h>",
+        "#include <ATen/ops/full.h>",
+        "#include <c10/util/bit_cast.h>",
+        "#include <ATen/ops/where.h>",
         "#include <ATen/native/ScatterGatherChecks.h>",
         "#include <ATen/ops/logsumexp_native.h>",
         "#include <ATen/native/ReduceOpsUtils.h>",
@@ -4051,6 +4097,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
     for op, category, keywords in (
         ("add.Tensor", "functional_pure", {"alpha"}),
         ("mse_loss_backward", "functional_pure", set()),
+        ("leaky_relu", "functional_pure", set()),
+        ("leaky_relu.out", "out_variant", set()),
         ("relu", "functional_pure", set()),
         ("any", "functional_pure", set()),
         ("any.dim", "functional_pure", set()),
@@ -4149,6 +4197,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             + {
                 "add.Tensor": "add",
                 "mse_loss_backward": "mse_loss_backward",
+                "leaky_relu": "leaky_relu",
+                "leaky_relu.out": "leaky_relu_out",
                 "relu": "relu",
                 "any": "any",
                 "any.dim": "any_dim",
@@ -4236,6 +4286,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             declaration = f"{result} NllLossBackwardNvidia({args_decl(args)});"
             guard = f"#if defined(FLAGOS_ACCEL_CUDA)\n{declaration}\n#endif\n"
             pattern = "(?:" + re.escape(guard) + ")?" + pattern
+        elif op == "leaky_relu":
+            pattern = "(?:" + re.escape(FLAGGEMS_HYGON_LEAKY_RELU) + ")?" + pattern
         elif op == "clamp":
             pattern = (
                 r"(?:// BEGIN GENERATED FLAGGEMS CLAMP NAN ADAPTER\n.*?"
@@ -5106,6 +5158,9 @@ def main():
         "#include <ATen/ops/empty.h>",
         "#include <ATen/ops/empty_strided.h>",
         "#include <ATen/ops/ones.h>",
+        "#include <ATen/ops/full.h>",
+        "#include <c10/util/bit_cast.h>",
+        "#include <ATen/ops/where.h>",
         "#include <ATen/ops/logsumexp_native.h>",
         "#include <cmath>",
         "#include <limits>",
