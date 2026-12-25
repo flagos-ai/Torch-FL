@@ -8,6 +8,7 @@
 #include "contiguous_ops.h"
 #include "copy_dispatcher.h"
 #include "empty.h"
+#include "strided_ops.h"
 
 #include <ATen/native/Resize.h>
 #include <ATen/EmptyTensor.h>
@@ -1147,7 +1148,13 @@ at::Tensor _copy_from(
 at::Tensor _copy_from_and_resize(
     const at::Tensor& self,
     const at::Tensor& dst) {
-  at::native::resize_(dst, self.sizes(), std::nullopt);
+  // CPU fallback writes resized out= results back through this kernel.
+  // Growing a nonempty device storage with CPU resize would host-memcpy it.
+  if (dst.is_privateuseone()) {
+    at::native::flagos::resize_(dst, self.sym_sizes(), std::nullopt);
+  } else {
+    at::native::resize_(dst, self.sizes(), std::nullopt);
+  }
   return at::native::flagos::_copy_from(self, dst, false);
 }
 

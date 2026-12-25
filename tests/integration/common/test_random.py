@@ -190,3 +190,23 @@ def test_uniform_inplace_replays_seed_and_preserves_storage():
         rtol=0,
         atol=0.05,
     )
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.int8, torch.int16, torch.int32, torch.int64])
+def test_randint_zero_low_integer_factory(dtype):
+    device = torch.device("flagos:0")
+    state = torch.flagos.get_rng_state(device)
+    try:
+        for shape in [(4, 8), (2, 0, 3)]:
+            reference = torch.randint(
+                0, 50, shape, dtype=dtype, generator=torch.Generator()
+            )
+            actual = torch.randint(0, 50, shape, device=device, dtype=dtype)
+            assert actual.shape == reference.shape
+            assert actual.dtype == reference.dtype
+            assert actual.device == device
+            values = actual.cpu()
+            assert ((values >= 0) & (values < 50)).all()
+    finally:
+        torch.flagos.set_rng_state(state, device)

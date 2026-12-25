@@ -54,3 +54,21 @@ def test_reflection_pad_out_resizes_destination(
     assert op.out(source, padding, out=out) is out
     assert out.device == source.device
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_copy_from_and_resize_grows_offset_destination():
+    # Exercise the writeback primitive even on lanes with native padding.
+    backing = torch.tensor([-97.0, 0.0], dtype=torch.float32, device="flagos:0")
+    out = backing[1:]
+    for count in (7, 2, 32):
+        source = torch.arange(count, dtype=torch.float32)
+        torch.ops.aten._copy_from_and_resize.default(source, out)
+        assert out.device == backing.device
+        assert out.dtype == source.dtype
+        assert out.storage_offset() == 1
+        assert torch._C._is_alias_of(out, backing)
+        torch.testing.assert_close(out.cpu(), source, rtol=0, atol=0)
+        torch.testing.assert_close(
+            backing.cpu(), torch.tensor([-97.0, 0.0], dtype=source.dtype)
+        )

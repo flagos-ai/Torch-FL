@@ -1247,3 +1247,38 @@ def test_masked_scatter_broadcast_exact_source_on_view(selected):
     result = view.masked_scatter_(mask.to(actual.device), source.to(actual.device))
     assert result is view
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_nll_backward_mean_ignores_padding_with_scalar_gradient():
+    values = torch.linspace(-2, 1, 40).reshape(4, 10).log_softmax(1)
+    labels = torch.tensor([0, -100, 5, 9], dtype=torch.int64)
+    seed = torch.tensor(0.5)
+    total = torch.tensor(3.0)
+
+    def backward(device):
+        return torch.ops.aten.nll_loss_backward.default(
+            seed.to(device),
+            values.to(device),
+            labels.to(device),
+            None,
+            1,
+            -100,
+            total.to(device),
+        )
+
+    actual = backward("flagos:0")
+    assert actual.device == torch.device("flagos:0")
+    torch.testing.assert_close(actual.cpu(), backward("cpu"), rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_small_mm_reuses_shape_bucket(dtype):
+    device = torch.device("flagos:0")
+    for size in (4, 32, 4):
+        data = torch.arange(size * size, dtype=dtype).reshape(size, size)
+        left, right = data % 7 - 3, data % 5 - 2
+        actual = torch.mm(left.to(device), right.to(device))
+        assert actual.device == device
+        torch.testing.assert_close(actual.cpu(), left @ right, rtol=0, atol=0)

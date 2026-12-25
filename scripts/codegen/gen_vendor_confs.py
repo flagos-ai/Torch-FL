@@ -2828,6 +2828,8 @@ ASCEND_NATIVE_HOST_ACLNN = frozenset(
         "masked_fill.Tensor",
         "max.dim",
         "mean.dim",
+        # The published Triton backward fails during Ascend Linalg lowering.
+        "nll_loss_backward",
         "rsqrt",
         "scalar_tensor",
         "silu",

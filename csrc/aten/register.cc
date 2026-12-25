@@ -31,6 +31,7 @@
 #include <ATen/core/grad_mode.h>
 #include <ATen/core/op_registration/adaption.h>
 #include <ATen/ops/matmul_native.h>
+#include <ATen/ops/randint_native.h>
 #include <ATen/ops/_conj_native.h>
 #include <ATen/Functions.h>
 #include <ATen/MemoryOverlap.h>
@@ -93,6 +94,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <string>
 
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
@@ -626,6 +628,29 @@ at::Tensor& HygonIndexFillTensor(at::Tensor& self, int64_t dim, const at::Tensor
               "index_fill_ only supports a 0-dimensional value tensor, but got tensor ",
               "with ", value.dim(), " dimension(s).");
   return HygonIndexFillScalar(self, dim, index, value.item());
+}
+
+// The low overload normally decomposes through random_.from, whose Hygon
+// vendor implementation requires HIP Torch. Reuse the published high-only
+// factory for signed integer draws within its 32-bit Philox word range.
+at::Tensor HygonRandintLow(int64_t low, int64_t high, at::IntArrayRef size,
+                            std::optional<at::ScalarType> dtype,
+                            std::optional<at::Layout> layout,
+                            std::optional<at::Device> device,
+                            std::optional<bool> pin_memory) {
+  const auto type = dtype.value_or(at::kLong);
+  const bool fits = high > 0 && (
+      (type == at::kChar && high - 1 <= std::numeric_limits<int8_t>::max()) ||
+      (type == at::kShort && high - 1 <= std::numeric_limits<int16_t>::max()) ||
+      (type == at::kInt && high - 1 <= std::numeric_limits<int32_t>::max()) ||
+      (type == at::kLong && high <= (int64_t{1} << 32)));
+  if (low == 0 && fits && layout.value_or(at::kStrided) == at::kStrided &&
+      !pin_memory.value_or(false)) {
+    if (std::find(size.begin(), size.end(), 0) != size.end())
+      return at::empty(size, type, layout, device, pin_memory, std::nullopt);
+    return at::randint(high, size, type, layout, device, pin_memory);
+  }
+  return at::native::randint(low, high, size, dtype, layout, device, pin_memory);
 }
 
 at::Tensor& HygonRandom(at::Tensor& self, std::optional<at::Generator> generator) {
@@ -1609,6 +1634,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("index_copy.out", DeviceIndexCopyOut);
   m.impl("index_fill_.int_Scalar", HygonIndexFillScalar);
   m.impl("index_fill_.int_Tensor", HygonIndexFillTensor);
+  m.impl("randint.low", HygonRandintLow);
   m.impl("random_", HygonRandom);
   m.impl("random_.to", HygonRandomTo);
   m.impl("normal.Tensor_float", HygonNormalTensorFloat);
