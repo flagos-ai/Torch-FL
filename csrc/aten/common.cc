@@ -629,7 +629,14 @@ at::Tensor FlagGemsComplexAbs(const at::Tensor& input) {
   if (storage.is_neg()) storage = at::native::_neg_view(storage);
   const auto parts = at::native::view_as_real(storage);
   const auto component = [](const at::Tensor& pair, int64_t index) {
-    return at::native::select_symint(pair, -1, index);
+    auto value = at::native::select_symint(pair, -1, index);
+#if defined(USE_DCU)
+    // Hygon cannot pack strided doubles directly. Copy the same bits as int64.
+    if (value.scalar_type() == at::kDouble && !value.is_contiguous()) {
+      return value.view(at::kLong).contiguous().view(at::kDouble);
+    }
+#endif
+    return value;
   };
   const auto any_component = [&](const at::Tensor& pair) {
     return at::logical_or(component(pair, 0), component(pair, 1));

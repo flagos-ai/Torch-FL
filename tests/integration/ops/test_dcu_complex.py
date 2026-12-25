@@ -137,7 +137,9 @@ import torch
 
 torch.ops.flagos.strict_host_routes(True)
 torch.abs(torch.tensor([-3., 4.]).to("flagos:0"))
-torch.abs(torch.tensor([3 + 4j], dtype=torch.complex64).to("flagos:0"))
+for dtype in (torch.complex64, torch.complex128):
+    host = torch.tensor([3 + 4j, 1 - 1j], dtype=dtype)
+    torch.testing.assert_close(torch.abs(host.to("flagos:0")).cpu(), host.abs())
 """
     result = subprocess.run(
         [sys.executable, "-c", code],
@@ -154,6 +156,6 @@ torch.abs(torch.tensor([3 + 4j], dtype=torch.complex64).to("flagos:0"))
     ]
     expected = [
         f"[flagos dispatch] abs -> {routed_backend('abs', dtype=dtype)}"
-        for dtype in ("Float", "ComplexFloat")
+        for dtype in ("Float", "ComplexFloat", "ComplexDouble")
     ]
     assert routes == expected, result.stderr
