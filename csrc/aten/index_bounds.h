@@ -91,8 +91,20 @@ inline std::pair<int64_t, int64_t> ReadIndexBounds(
               "flagos: could not resolve the device for index bounds");
   if (current_device != device.index()) guard.reset_device(device);
 
-  const auto host = at::empty(
-      {2}, lower.options().device(at::kCPU).pinned_memory(true));
+  // Hygon allocates pinned storage directly on each request. Reuse one pair
+  // per integer width on this thread after the stream wait below.
+  struct Staging {
+    at::Tensor host;
+    int device_index = -1;
+  };
+  static thread_local Staging staging[2];
+  auto& slot = staging[dtype == at::kLong];
+  if (slot.device_index != device.index()) {
+    slot.host = at::empty(
+        {2}, lower.options().device(at::kCPU).pinned_memory(true));
+    slot.device_index = device.index();
+  }
+  const auto& host = slot.host;
   auto* dst = static_cast<char*>(host.mutable_data_ptr());
   const auto bytes = lower.element_size();
   const auto stream = ::GetCurrentStreamForDevice(device.index());
