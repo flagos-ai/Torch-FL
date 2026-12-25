@@ -123,12 +123,13 @@ def _conf_flagos_python_ops() -> set[str]:
     return (
         _module_op_set(_COVERAGE, "FLAGGEMS_PYTHON_OPS")
         | _codegen_op_set("FLAGGEMS_OUT_ADAPTERS")
+        | _codegen_op_set("FLAGGEMS_MULTI_OUT_ADAPTERS")
         | _codegen_op_set("FLAGGEMS_FACTORY_ADAPTERS")
     )
 
 
 def _codegen_op_set(name: str) -> set[str]:
-    """Read a ``name = {"op", ...}`` set literal out of the codegen source."""
+    """Read operator names from a set or mapping literal in the generator."""
     return _module_op_set(_CODEGEN, name)
 
 
