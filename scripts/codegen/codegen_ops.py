@@ -1752,6 +1752,51 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        if op == "fill_.Scalar":
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  if (self.is_complex()) {\n"
+                "    const auto z = value.toComplexDouble();\n"
+                "    auto parts = at::native::flagos::view_as_real(self);\n"
+                "    at::native::flagos::select_int(parts, -1, 0).fill_(z.real());\n"
+                "    at::native::flagos::select_int(parts, -1, 1).fill_(z.imag());\n"
+                "    return self;\n"
+                "  }\n"
+                "#endif\n"
+            )
+        if op == "zero_":
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  if (self.is_complex()) {\n"
+                "    at::native::flagos::view_as_real(self).zero_();\n"
+                "    return self;\n"
+                "  }\n"
+                "#endif\n"
+            )
+        if op == "ones":
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  if (dtype == at::kComplexFloat || dtype == at::kComplexDouble) {\n"
+                "    auto out = at::empty(size, dtype, layout, TypedSourceFactoryDevice(device), pin_memory, std::nullopt);\n"
+                "    return out.fill_(1);\n"
+                "  }\n"
+                "#endif\n"
+            )
+        if op == "randn_like":
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  const auto dt = dtype.value_or(self.scalar_type());\n"
+                "  if (dt == at::kComplexFloat || dt == at::kComplexDouble) {\n"
+                "    const auto target = TypedSourceFactoryDevice(device, &self);\n"
+                "    auto out = at::empty_like(self, dt, layout, target, pin_memory, memory_format);\n"
+                "    if (out.numel() == 0) return out;\n"
+                "    auto parts = at::native::flagos::view_as_real(out);\n"
+                "    // Each independent component has half the complex variance.\n"
+                "    parts.copy_(at::randn(parts.sizes(), parts.options()).mul(0.7071067811865476));\n"
+                "    return out;\n"
+                "  }\n"
+                "#endif\n"
+            )
         if op in ("fill_.Scalar", "fill_.Tensor"):
             # Hygon's published FlagGems fills narrow Python floats to FP32
             # at the Triton launch. Fill the same storage through an int64
@@ -2506,6 +2551,7 @@ def gen_flaggems_python_kernel(
         device_expr = device_name if device_name else "::std::nullopt"
         pos_init = "{" + ", ".join(pos_names) + "}"
         infer = ""
+        result_expr = "result"
         # arange: gems defaults dtype=None to int64 unconditionally, but aten
         # infers float when ANY of start/end/step is floating. Left alone, gems
         # returns silently-wrong integer values for arange(0.,3.,.5). Replicate
@@ -2532,6 +2578,21 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        elif op in {"rand", "zeros"}:
+            infer = (
+                "  // Fill both components with the published real-valued factory.\n"
+                "  const bool complex = dtype == at::kComplexFloat || dtype == at::kComplexDouble;\n"
+                "  std::vector<int64_t> component_size;\n"
+                "  if (complex) {\n"
+                "    component_size = size.vec();\n"
+                "    component_size.push_back(2);\n"
+                "    size = component_size;\n"
+                "    dtype = c10::toRealValueType(*dtype);\n"
+                "  }\n"
+            )
+            result_expr = (
+                "complex ? at::native::flagos::view_as_complex(result) : result"
+            )
         call = (
             f'CallPythonOp_Factory("{gems_func}", '
             f"{pos_init}, {dtype_expr}, {device_expr})"
@@ -2557,7 +2618,7 @@ def gen_flaggems_python_kernel(
             f"{infer}"
             f"  auto result = {call};\n"
             f"  UnboxToFlagos(result);\n"
-            f"  return result;"
+            f"  return {result_expr};"
         )
         return finish(body)
 
@@ -4281,6 +4342,10 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("sqrt", "functional_pure", set()),
         ("full", "factory", {"size", "fill_value"}),
         ("rand", "factory", {"size"}),
+        ("zeros", "factory", {"size"}),
+        ("ones", "factory", {"size"}),
+        ("zero_", "inplace", set()),
+        ("randn_like", "like_factory", {"self"}),
         ("rand_like", "like_factory", {"self"}),
         ("index_copy_", "inplace", set()),
         ("index_select", "functional_pure", set()),
@@ -4384,6 +4449,10 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "sqrt": "sqrt",
                 "full": "full",
                 "rand": "rand",
+                "zeros": "zeros",
+                "ones": "ones",
+                "zero_": "zero_",
+                "randn_like": "randn_like",
                 "rand_like": "rand_like",
                 "index_copy_": "index_copy_",
                 "index_select": "index_select",

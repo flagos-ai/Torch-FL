@@ -57,6 +57,37 @@ def test_zeros_keeps_complex_dtype(dtype):
     torch.testing.assert_close(tensor.cpu(), torch.zeros(4, dtype=dtype))
 
 
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_complex_factory_components_and_mutation(dtype):
+    _require_dcu()
+    device = torch.device("flagos:0")
+    host = torch.ones((4, 8), dtype=dtype)
+    actual = torch.ones((4, 8), dtype=dtype, device=device)
+    for base in (host, actual):
+        assert base[:, ::2].fill_(3 + 4j).device == base.device
+        base[:, 1::2].zero_()
+    torch.testing.assert_close(actual.cpu(), host, rtol=0, atol=0)
+    rand = torch.rand((4, 8), dtype=dtype, device=device)
+    assert rand.device == device and rand.dtype == dtype
+    parts = torch.view_as_real(rand.cpu())
+    assert ((parts >= 0) & (parts < 1)).all()
+    torch.testing.assert_close(
+        torch.zeros((4, 8), dtype=dtype, device=device).cpu(), torch.zeros_like(host)
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_complex_normal_like_preserves_layout_and_variance(dtype):
+    _require_dcu()
+    source = torch.empty((128, 256), dtype=dtype, device="flagos:0").t()
+    result = torch.randn_like(source)
+    assert result.dtype == source.dtype and result.device == source.device
+    assert result.stride() == source.stride()
+    parts = torch.view_as_real(result.cpu()).reshape(-1, 2).float()
+    assert (parts.mean(0).abs() < 0.025).all()
+    torch.testing.assert_close(parts.var(0), torch.full((2,), 0.5), atol=0.025, rtol=0)
+
+
 @pytest.mark.parametrize("dtype", (torch.complex64, torch.complex128))
 def test_randn_keeps_complex_dtype(dtype):
     """Not named in the issue, but the same converter path."""
