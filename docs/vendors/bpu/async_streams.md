@@ -1,0 +1,364 @@
+# S600 BPU async submission and stream management — audit and design
+
+Status: audit + design for review. No async op is enabled yet; the runtime
+(`s600-ops`) stream API is still being specified. Everything here describes the
+current tree (`s600-ops 8eae9a2`) so the changes can be wired as soon as the
+library API lands.
+
+## 1. Current state
+
+- `csrc/runtime/accelerator/bpu/stream.cc` is a stub. `StreamCreate*` returns one
+  sentinel token (`0x1`), `StreamSynchronize`/`StreamQuery` are no-ops,
+  `StreamWaitEvent` is a no-op, and events are host `steady_clock` stamps.
+  `GetDefaultStreamForDevice` / `GetCurrentStreamForDevice` /
+  `SetCurrentStreamForDevice` are not defined for BPU at all.
+- `csrc/runtime/accelerator/bpu/device.cc::DeviceSynchronize` is a no-op;
+  `_C._synchronize` and `torch.flagos.synchronize()` therefore do nothing.
+- `csrc/runtime/accelerator/bpu/memory.cc::MemcpyAsync` simply calls the
+  synchronous `memcpy_` (host `memcpy` + cache maintenance).
+- `guard.h` does not set `FLAGOS_GUARD_HAS_PLATFORM_STREAM` for BPU, so
+  `GuardImpl::getStream`/`exchangeStream`/`getNewStream` return stream id 0 and
+  `c10::flagos::HasGuardedStreams()` is false. On the Python side
+  `torch_fl/flagos/_streams.py::_device_streams("bpu")` falls into
+  `_SharedStreams()` with no getter: `get_raw_stream()` is 0, `set_stream()` and
+  `with flagos.stream(s)` are no-ops. `torch_fl.flagos.Stream()` is a
+  `_StreamHandle(0, 0)` facade.
+- `csrc/runtime/allocator/caching_device_allocator.cc` only queries
+  `GetCurrentStreamForDevice` for CUDA/DCU/MUSA/Iluvatar/Kunlunxin/Ascend, so
+  every BPU block has `stream == nullptr`. BPU `EventRecord`/`EventQuery` make
+  `record_stream()` look complete immediately and the allocator's per-stream
+  block separation is effectively absent.
+- Every native op blocks until its VPU/TAE submission is done. Submission cost
+  is ~155 µs per VPU kernel; a large part of the Qwen3 decode timeline is
+  ~1000 elementwise submissions plus ~200 TAE mm calls.
+
+## 2. Sync-point audit
+
+Notation for the async column:
+
+- **enqueue** — no host access to tensor data after entering the op; safe to
+  enqueue on a stream once the runtime API accepts a stream and the output /
+  input buffers stay valid until completion.
+- **sync-first** — the op reads or writes tensor data from the host, or uses a
+  library call that is synchronous today. It must wait for the current stream
+  before touching the data; after it returns, later stream work is ordered after
+  the host work.
+- **scratch** — becomes enqueue only after the transient host-written buffer is
+  either persistent or reused only after stream completion.
+
+### 2.1 Device-only paths
+
+| path | implementation | current host access | classification |
+|---|---|---|---|
+| elementwise f32/f16, same-shape contiguous/padded inputs, no `nullptr` operand | `s600_runtime.cc::RunElementwise` → `Runtime::Submit` → `s600_run` (≤16 KB) or `s600_run_ext` (>16 KB) | none after dispatch; `at::empty` output | **enqueue** (no-scratch subset). Small buckets currently use the copy API, which is synchronous and owns fixed session buffers; see §5. |
+| `mul/add/sub/div/rsub.Scalar` f32/f16 contiguous self | `BinaryScalar`; scalar value is in `Runtime::ScalarBuffer` (created on first use, immutable afterwards) | first use fills the cached scalar buffer on the host; later calls read only | **enqueue** once scalar buffer exists (first-ever call is sync-first or can stay sync) |
+| `pow.Tensor_Scalar` e ∈ {1,2,3,-1,-2,-3} | `PowTensorScalar` → `RunElementwise` one or more mul/rec, `e==1` is `self.clone()` | e==0 is a host fill; e==1 clone is a host copy; e<0 builds intermediate tensors | e==2/3/-2 single fused chain **enqueue**; e==0/-1/1 and multi-op e==-3 need sync/chain handling |
+| f16 `silu` (fused `f16.unary560`), f32 `rsqrt/silu/exp/log/...` | `RunElementwise` unary | none | **enqueue** when input needs no `FillScratch` |
+| `mm` f16 (TAE) M=1/16, contiguous A, cached weight | `s600_mm.cc::MmF16Impl` → `s600_tae_mm_f16` | weight prepare is synchronous on the first use; TAE call itself is synchronous today (host wait + worker pool) | **sync-first** until TAE gets a stream/async API; then **enqueue** (weight handle immutable; eviction must wait for stream) |
+| `mm` M>16 (chunked) | `s600_mm.cc` 16-row blocks, padded tail via host `memset`/`memcpy` into local `pad_a`/`pad_c`, one TAE call per block | host writes/reads the pad tensors; multiple synchronous TAE calls | **sync-first**; later host-pad buffers must be retained until their block completes (or use TAE M support) |
+| `bmm` prefill/decode (TAE `s600_tae_bmm_f32`) | `s600_reduce.cc::BmmImpl`; falls back to `s600_vpu_bmm_f32` for other shapes / old library | TAE bmm uses per-process internal host/BPU scratch and bulk memcpy in/out (its header says not thread-safe); VPU bmm uses library scratch | **sync-first** until the library exposes async/stream variants; then **enqueue** |
+| `mean.dim`, `_safe_softmax`, `_softmax` | `s600_reduce.cc` → `s600_vpu_reduce_f32` / `s600_vpu_row_softmax_f32` | library composes VPU programs internally, currently synchronous | **sync-first** until library async API; then **enqueue** |
+| elementwise with broadcast / non-contiguous / `nullptr` operand / derived f16 `relu`/`neg` | `RunElementwise` `FillScratch` + local `scratch` tensors; zeroed `nullptr` scratch | host loop writes scratch; scratch freed at return | **scratch** (see §5) |
+| ext-path kernel workspaces | `Runtime::Submit` allocates `ws = at::empty` + `std::memset`, local vector | host memset; local | **scratch** (retain or make persistent) |
+| scalar overloads on integer/bool, `BinaryInt` | `s600_runtime.cc::BinaryInt` / `BinaryScalar` int branch: host loop, 0-dim device tensor for scalar | host reads/writes | **sync-first** |
+| host fast path (`FLAGOS_S600_HOST_MAX_ELEMS>0`) | `TryRunUnaryHost`/`TryRunBinaryHost` in `s600_runtime.cc` | host loop over device memory | **sync-first**; default is 0 (off) |
+
+### 2.2 Host-touching paths (must `stream_sync()` before touching data)
+
+| path | file | host work |
+|---|---|---|
+| `embedding`, `index_select`, `cat`, `arange`, `ones`, `zeros`, `full`, `scalar_tensor`, `lift_fresh`, `fill_`, `zero_`, `tril`, `where`, `masked_fill`, `isneginf`, comparisons, `any`/`all`, `isin`, `bitwise_*`, `cumsum`, `argmax`, `max`, `max.dim`, `sum`, `sum.dim_IntList` | `s600_small_ops.cc` | every op walks host-mapped tensor memory directly (including `memcpy` in `index_select`/`cat` and `std::vector` staging in `argmax`/`max`/`sum`) |
+| `FillScratch` | `s600_runtime.cc` | host loop reads source, writes bucket scratch (odometer) |
+| `BinaryInt`, int/bool scalar, `pow(..., 0)` fill | `s600_runtime.cc` | host loop reads/writes; creates 0-dim device tensors |
+| `_local_scalar_dense` (`.item()`, Python scalar extraction) | `csrc/aten/copy_ops.cc` | `BlockingMemcpy` D2H |
+| `_to_copy` f16↔f32 (BPU branch) | `copy_ops.cc` `_to_copy` (`USE_BPU` arm) | `self.contiguous()` + `BlockingMemcpy` D2H, CPU cast, `BlockingMemcpy` H2D |
+| `_to_copy` same dtype/device | `copy_ops.cc` | `self.clone()` / `.contiguous()` |
+| `copy_` same layout/dtype | `CopySameDevice` → `BlockingMemcpy` | host `memcpy` + cache maintenance |
+| `copy_` other layouts/dtypes | `strided_copy_cast_via_cpu` | D2H whole storage, CPU copy/cast, H2D |
+| `clone` / `contiguous` contiguous fast path | `CopySameDevice` → `BlockingMemcpy` | host `memcpy` |
+| `clone`/`contiguous` expanded view | `bpu_copy.h::StridedCopy` | raw `std::memcpy` on mapped memory + one-byte `::Memcpy` invalidate/clean |
+| `clone`/`contiguous` other non-contiguous | `contiguous_ops.cc::copy_strided_via_host` | D2H storage, CPU strided copy, H2D |
+| `_copy_from` / cross-device | `CrossDeviceMemcpy`/`BlockingMemcpy` | host copy |
+| `.cpu()`, `.to("cpu")`, `.tolist()`, `.numpy()` (via `_local_scalar_dense`/D2H) | `copy_ops.cc` | `BlockingMemcpy` D2H |
+| `CachingDeviceAllocator::release_cached_blocks` / `empty_cache` / `_shutdown_allocator` | `caching_device_allocator.cc` | frees blocks with `hb_bpu_mem_free` without any BPU wait |
+| `MemoryManager::memcpy_` / `Memset` (memcpy/host ops) | `csrc/runtime/accelerator/bpu/memory.cc` | direct host memory access |
+
+### 2.3 Library / core synchronization gaps
+
+- `BlockingCopyGuard::DrainCurrentQueue` (`copy_ops.cc`) has arms for
+  Ascend/CUDA/DCU/MUSA/GCU/Kunlunxin/Iluvatar/Cambricon but **not BPU**. Today
+  this is harmless because nothing is in flight; under async every blocking
+  copy must wait for the current BPU stream before reading or writing.
+- `bpu_copy.h::StridedCopy` and small ops do not go through
+  `BlockingCopyGuard` at all; they need an explicit `stream_sync()` hook.
+- `CachingDeviceAllocator::allocate` leaves `stream == nullptr` for BPU;
+  `find_free_block` therefore treats every block as same-stream.
+  `record_stream()`'s BPU events complete immediately (host timestamp), so
+  cross-stream lifetime is not protected. `release_cached_blocks` has no BPU
+  wait before `device_free`.
+- `MemoryManager::memcpy_` is used both by blocking copies and by
+  `CachingDeviceAllocator::copy_data`; there is no BPU stream parameter and
+  `MemcpyAsync` is just a synchronous copy.
+- `s600_runtime.cc::Runtime` holds one `s600_ctx` and a `RuntimeMutex` across
+  every submit. `s600_mm.cc` / `s600_reduce.cc` take the same mutex, so all
+  BPU submissions are serialized on the host today.
+- TAE `s600_tae_bmm_f32` / `s600_tae_mm_f16*` explicitly use per-process
+  scratch and a shared worker pool (not thread-safe; bulk memcpy in/out);
+  `s600_vpu_*` helpers also compose internal scratch. They cannot be treated
+  as enqueueable until their APIs accept a stream (or they become per-stream
+  safe).
+- `s600_mm.cc` weight cache eviction calls `s600_tae_mm_f16_weight_free`
+  immediately; under async this can free a weight handle still referenced by
+  a queued mm. Qwen3-0.6B uses 197 weights < 256 entries so it does not evict
+  in practice, but the rule must be fixed before general async.
+- Host writes in the small-op layer / `FillScratch` / `BinaryInt` write
+  flag-0 device memory directly without an explicit cache-clean call; current
+  correctness relies on the existing synchronous handoff. An async design
+  should make host→device handoff explicit (one clean per buffer, or route
+  through `MemoryManager::memcpy_`/runtime API).
+
+## 3. Stream layer design
+
+### 3.1 Runtime API requirements (to agree with the `s600-ops` owner)
+
+To make the torch_fl side implementable without guessing, the async API should
+provide (names illustrative):
+
+1. Opaque `s600_stream` created from `s600_ctx`; a process/context default
+   stream; `s600_stream_sync(ctx, stream)`; `s600_stream_query`; a device-wide
+   `s600_sync(ctx)` that drains all streams.
+2. Async submit for the VPU paths that **does not wait** and takes an
+   `s600_stream*`, for both zero-copy (`s600_run_ext*` with caller flag0
+   pointers) and copy (`s600_run`-like) flavours. For the copy flavour, state
+   the buffer ownership: either the runtime keeps a per-stream ring of session
+   tasks/buffers, or the caller supplies an async handle/event per submission.
+   A fixed session buffer set cannot have two submissions in flight.
+3. Optional event/fence primitives (`s600_event_*` / `stream_wait_event`), or a
+   documented completion handle returned by submit, needed by the caching
+   allocator and the scratch pool.
+4. Async/stream-aware variants of `s600_tae_mm_f16`, `s600_tae_bmm_f32`,
+   `s600_vpu_bmm_f32`, `s600_vpu_row_softmax_f32`, `s600_vpu_reduce_f32` (or
+   an explicit guarantee that they only wait for the current stream and do not
+   interfere with queued VPU work).
+5. `s600_ctx` sharing: `csrc/runtime/accelerator/bpu/stream.cc` is in the
+   runtime library, while `libs600ops.so` and `s600_ctx` are currently opened
+   and owned by `csrc/aten/backends/bpu/s600_runtime.cc` (`Runtime`). We need
+   one shared context/handle. Options:
+   - expose a small bridge in `runtime/accelerator/bpu/` that owns
+     `dlopen`/context/stream and let `s600_runtime.cc` call it (cleanest
+     layering, slightly more code moves), or
+   - keep `s600_runtime.cc` as the owner and have `stream.cc` call exported
+     `s600::Stream*` bridge functions (fewer moves, but a runtime→aten
+     dependency on the BPU backend).
+   The C++/Python stream API cannot be finalized before this is chosen.
+
+### 3.2 C++ side
+
+- `csrc/runtime/accelerator/bpu/stream.cc`:
+  - `Stream_t` = runtime stream handle (or a small `BpuStream*` wrapper if the
+    runtime handle can be null; never return the old `0x1` sentinel).
+  - Per-device default stream (lazy, process-lifetime like the allocator) and
+    `thread_local` `current_stream` map per device. `GetCurrentStreamForDevice`
+    returns the thread's current stream (defaulting to the default stream).
+  - `StreamCreateWithPriority`/`StreamCreate` create owned streams;
+    `StreamDestroy` releases them (defer if work is pending, or sync first);
+    `StreamSynchronize` → runtime stream sync; `StreamQuery` → runtime query.
+  - Events: real runtime events if available; otherwise a conservative
+    `EventRecord` records the stream and `EventQuery` returns not-ready until
+    that stream is synced (never claim completion before the work is done).
+  - `BlockingCopyGuard::DrainCurrentQueue` gets a `USE_BPU` arm that
+    synchronizes the current stream (or `DeviceSynchronize` if no stream
+    handle is available yet).
+- `csrc/runtime/guard.h`: set `FLAGOS_GUARD_HAS_PLATFORM_STREAM` for BPU (or
+  add an explicit BPU arm) so `getStream`, `getDefaultStream`, `exchangeStream`,
+  `getNewStream`, `synchronizeStream`, `record`, `block`, `queryEvent`,
+  `recordDataPtrOnStream` use the BPU registry. `HasGuardedStreams()` then
+  exposes `_C._get_current_raw_stream`.
+  - `getNewStream` should create a real runtime stream (not return the current
+    one) for `flagos.Stream()`.
+  - `synchronizeDevice` → BPU `DeviceSynchronize` (drain all streams).
+- `csrc/runtime/accelerator/bpu/device.cc`: `DeviceSynchronize` drains the
+  runtime device (all streams/tasks), not a no-op.
+- `csrc/runtime/allocator/caching_device_allocator.cc`:
+  - add BPU to the `GetCurrentStreamForDevice` branch so blocks are bound to
+    their allocation stream (`find_free_block` already requires matching
+    stream);
+  - make `record_stream`/`process_events` use real stream events (or
+    conservatively synchronize the producer stream on `record_stream` until
+    events exist);
+  - in `release_cached_blocks`/`empty_cache`/`shutdown`, drain BPU work before
+    `device_free` (like Ascend's `WaitForAscendEagerSubmissions`) so cached
+    device memory cannot be returned to the driver while a queued kernel still
+    reads/writes it.
+- `csrc/runtime/accelerator/bpu/memory.cc`: decide whether `Memcpy`/`Memset`
+  drain the current stream internally (simplest, correct) or take an explicit
+  stream; `MemcpyAsync` should either enqueue a real async copy or remain
+  documented-synchronous. `copy_data` used by the allocator must follow the
+  same rule.
+
+### 3.3 Python side
+
+- `torch_fl/flagos/_streams.py`:
+  - add a BPU stream adapter (`_device_streams("bpu")`) that uses
+    `torch.accelerator.current_stream` / `set_stream` / `with stream:` and
+    `_C._get_current_raw_stream`; `create()` should return a real
+    `torch.Stream(device=torch.device("flagos", index), priority=...)` once
+    `getNewStream` is real (today `_GuardStreams.create` returns the current
+    stream).
+  - `_runtime()` / `get_raw_stream()` then return the real handle; `set_stream`
+    and `stream_scope` actually switch the current stream.
+- `torch_fl/flagos/__init__.py`:
+  - `Stream.__new__` currently special-cases only dcu/metax/musa for a native
+    `torch.Stream`; add `bpu` or let the adapter return the guard stream.
+  - `Event`: until runtime events are exposed, the existing host-timed event
+    calls `synchronize()` on record (safe but drains everything). Once real
+    events exist, record on the selected stream and implement
+    `query`/`wait`/`elapsed_time` with them.
+  - `torch_fl.flagos.synchronize(device)` already calls `_C._synchronize` →
+    `DeviceSynchronize`; verify `torch.accelerator.synchronize` and
+    `Stream.synchronize()` both reach the BPU implementations.
+  - `Tensor.record_stream` compatibility already coerces handle objects to a
+    PrivateUse1 `torch.Stream`; with real stream ids this reaches
+    `recordDataPtrOnStream` once enabled in `guard.h`.
+
+### 3.4 Stream sync hook in the ops
+
+Introduce one hook, e.g.
+
+```cpp
+namespace flagos::bpu::s600 {
+// Wait for all queued work on the current stream. No-op when async is off.
+void StreamSync(const char* why);
+}
+```
+
+- `FLAGOS_S600_ASYNC=0` (default initially): `StreamSync` is a no-op and the
+  code path is identical to today.
+- `FLAGOS_S600_ASYNC=1`: `StreamSync` calls the runtime stream sync for the
+  current stream (or `DeviceSynchronize` until stream APIs are complete).
+- Call sites: every **sync-first** / **scratch** path in §2 (`FillScratch`,
+  small ops, `BinaryInt`, `_local_scalar_dense` via `BlockingCopyGuard`,
+  `copy_`/`clone`/`contiguous`/`_to_copy`, `mm`/`bmm`/`reduce`/`softmax`
+  library calls, allocator `empty_cache`/`record_stream` until events exist,
+  scalar buffer first fill, `PowTensorScalar` e==0/e==1/intermediates, mm M>16
+  pad handling, host fast path when enabled).
+- Keep a debug counter/log (`FLAGOS_S600_ASYNC_DEBUG=1`) so a model run can
+  report which ops still drain the stream. That is the main tool for the
+  phase-1/phase-2 decisions.
+
+## 4. Async toggle and validation
+
+- `FLAGOS_S600_ASYNC`: default **0** while developing; set to 1 to enqueue.
+  Read at runtime init (or cached with an env override) so tests can run the
+  same process only one mode. `0` must remain bit-identical/behaviorally
+  identical to the current path.
+- `FLAGOS_S600_ASYNC_DEBUG=1`: count/log `StreamSync(reason)` calls and
+  optionally submit/queue depth; use for profiling and to spot a missing sync
+  point (an async model whose output differs from sync almost always means a
+  host read/write or scratch reuse without a wait).
+- **Correctness tests** (add to `tests/unit/bpu/`):
+  1. stream identity/current stream: default stream, `Stream()`,
+     `set_stream`, `with flagos.stream(s)`, `Stream.synchronize`, `query`,
+     raw handle non-zero and distinct for a new stream; `get_raw_stream`;
+     `Event` record/query/wait; `torch.accelerator` stream APIs.
+  2. `.item()`/`.cpu()`/`.tolist()` immediately after an async op returns the
+     right value; host ops (`sum`, `argmax`, `cat`, `clone`, `embedding`,
+     `_to_copy`, `copy_`) immediately after async ops read the right data.
+  3. allocator hazards: allocate/free/allocate same sizes, cross-stream
+     `record_stream`/`wait_stream`, `_empty_cache()` with work queued.
+  4. A/B outputs: for a list of single ops and for Qwen3, run with
+     `FLAGOS_S600_ASYNC=0` and `=1` and compare (tokens exact; logits within
+     tolerance / bitwise where expected).
+  5. Streak test: many decode steps back-to-back without touching outputs
+     (checks queue depth, scratch reuse, binding/task cache under async).
+- **Qwen3 validation**: strict probe with `FLAGOS_LOG=fallback` and
+  `--strict --generate 4` for both async off and on; tokens must remain
+  `[13, 576, 11652, 374]`, `FALLBACK=0`; benchmark `bench_prof2` for
+  per-phase (first/warm prefill, decode) and per-op; compare against the
+  synchronous baseline (`~1.64s / 1.00s / 0.556–0.558s` at `8eae9a2`).
+- **Performance acceptance**: async should reduce host wall time, not just
+  move it; queues should not grow unbounded (bounded in-flight depth is a
+  runtime/stream property). If TAE/VPU library calls remain synchronous they
+  act as barriers, so measure the "sync count per step" alongside time.
+
+## 5. Buffer, scratch and lifetime hazards
+
+This is the part most likely to produce silent wrong answers; the rules below
+are the contract for the implementation.
+
+| buffer | who writes | who reads | hazard under async | rule |
+|---|---|---|---|---|
+| op output (`at::empty`/bucket `out_buf`) | VPU/TAE/library kernel | later queued kernels, eventual host op | same-stream allocator reuse is FIFO-safe; cross-stream reuse is not; host access before completion is unsafe | same-stream reuse allowed; `record_stream`/events for cross-stream; host ops call `StreamSync` first |
+| inputs produced by previous async op | earlier kernel | next kernel | host-side copy (`s600_run`, `FillScratch`, `memcpy`) or library call must not run before the producer | use device-to-device binding/ext async; any host read/copy syncs current stream first |
+| copy-path fixed session buffers | runtime (`s600_run`) internal | runtime task | two queued copy submissions could overwrite the same session buffer while the first task runs; `s600_run` is synchronous today | default: keep copy path synchronous until runtime provides per-stream ring/multi-task copy; async first targets ext path (see below) |
+| host-written scratch (`FillScratch`, `nullptr` zero scratch, ext workspace, `BinaryInt` 0-dim, `pow` exponent/pad tensors) | host C++ loop | VPU kernel | scratch tensor is local and destroyed after submit; allocator can reuse the block for the next **host write** while the earlier kernel still reads it | (a) make constant operands persistent (shared zero/one bucket, cached scalar, cached exponent); (b) for general broadcast scratch, use a per-stream deferred-free pool: only reuse a block after its recorded event/stream completes; (c) until then, keep these ops sync-first |
+| persistent shared buffers (`Runtime::ScalarBuffer`, zero scratch, cached weights) | host/TAE once | many kernels | first fill must happen before any enqueue that reads it; eviction/free must wait for all readers | fill while holding the mutex and before submit; treat as immutable; defer weight eviction until stream completion |
+| TAE weight handles (`s600_mm.cc`) | `s600_tae_mm_f16_weight_prepare` | mm tasks | `s600_tae_mm_f16_weight_free` on LRU eviction while a queued mm still uses it | defer free via stream/event or sync before evict; keep 197-weight Qwen3 set resident (LRU 256) |
+| library internal scratch (TAE mm/bmm worker pool, TAE bmm per-process buffer, VPU reduce/softmax/bmm scratch) | library | library | not thread-safe / not stream-aware today | treat library calls as stream barriers until the library API accepts a stream; keep `RuntimeMutex` serialization |
+| TAE bmm caller buffers | TAE bulk memcpy in/out | TAE | header says it bulk-copies caller memory; if async, its internal copy must be ordered on the stream and caller buffers stay alive | require TAE stream-aware API; do not queue current synchronous call |
+| `CachingDeviceAllocator` free blocks | allocator | future allocations | `free_block` returns to pool / `empty_cache` calls `hb_bpu_mem_free` without waiting; cross-stream events are fake; `copy_data` is a host copy | add BPU stream to allocation pool; real events or sync on `record_stream`; drain before driver free/empty_cache |
+| host fast path outputs / small-op outputs | host loop | later kernels | host write not ordered after prior async reuse of the block until `StreamSync`; cache clean needed before VPU reads | `StreamSync` at entry; explicit clean or documented coherent mapping; host fast path stays off by default |
+
+### Copy path vs ext path (important)
+
+The current default for buckets ≤16 KB is the copy API `s600_run` because it
+keeps one fixed task/session per kernel and avoids rebinding when output
+pointers rotate. Qwen3 decode has ~1000 elementwise ops; a zero-copy ext
+submission uses one binding/task per distinct pointer set, and the runtime task
+budget is 900 (640 bindings + mm/reduce sessions). Earlier `COPY_MAX_BYTES=0`
+was slower (0.75 s vs 0.63 s decode) precisely because of binding churn.
+
+For async, there are two viable directions, and the choice affects how much can
+be overlapped:
+
+1. **Async ext path first**: enqueue only zero-copy ext submissions (caller
+   output + inputs); keep the copy API synchronous (or use it only when no
+   prior work is pending). This is the smallest correct first step for
+   arithmetic on large/prefill buckets; decode's many small buckets will stay
+   synchronous unless the binding budget can hold their pointer sets.
+2. **Async copy API with a ring**: the runtime gives each copy submission its
+   own task/binding from a small per-stream ring (e.g. 2–4 per kernel), and
+   the caller keeps the input/output alive until completion. That is the path
+   that unlocks decode elementwise overlap without exceeding the 900-task
+   budget. It requires the runtime API to expose submit ownership/completion
+   (see §3.1) — worth requesting explicitly.
+
+## 6. Recommended rollout
+
+- **Phase 0 (no runtime dependency)**: implement stream identity, per-device
+  current stream, `StreamCreate`/`Destroy`/`Query`/`Synchronize`, guard
+  integration (with a trivial per-stream host-token registry while the runtime
+  only has one queue), Python `_streams` BPU adapter, and the `StreamSync` hook
+  (no-op while `FLAGOS_S600_ASYNC=0`). Add stream API tests. All current
+  behavior and numbers must stay identical.
+- **Phase 1 (first real async)**: with runtime `s600_run_ext*` stream support,
+  async-enable only **no-scratch elementwise ext ops** and persistent-scalar
+  scalar ops; every other op calls `StreamSync` first. Measure Qwen3; expect
+  meaningful overlap for prefill and for decode ops that use ext buckets; the
+  copy path / broadcasts remain barriers.
+- **Phase 2**: async copy API ring; persistent zero/one/scale scratch and a
+  deferred-free broadcast scratch pool; then most `mul.Tensor`/`add`/`pow`/
+  `rsqrt`/`neg`/`silu` become enqueueable. Add allocator real events /
+  per-stream pools.
+- **Phase 3**: stream-aware TAE mm/bmm and VPU reduce/softmax/bmm APIs;
+  multi-stream with either real independent queues or documented host
+  serialization; profile and tune copy threshold / in-flight depth.
+- **Multi-stream semantics**: if the runtime still has one device queue/worker
+  pool, multiple Python streams should be accepted (for API compatibility) but
+  serialized by a single device mutex; `StreamSynchronize`/`Event` then drain
+  the shared queue. Only claim independent streams when the runtime actually
+  has independent queues; correctness first.
+
+## 7. Open questions for the runtime API
+
+1. Stream/context ownership and where `s600_ctx` lives (aten owner vs runtime
+   bridge); is `s600_stream` per context or per device?
+2. Does async submission accept caller flag0 pointers directly (zero-copy),
+   and what does it do for the copy API's fixed buffers? Is a per-stream ring
+   or submit ticket available?
+3. How are completion/events exposed (for allocator `record_stream`, scratch
+   pool, and `Event`)?
+4. Do `s600_tae_*`/`s600_vpu_*` high-level helpers get a stream/async variant,
+   or will they remain synchronous and act as barriers?
+5. Is a single device queue acceptable for all torch streams initially, or
+   will there be multiple independent queues?
