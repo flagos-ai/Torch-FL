@@ -17,7 +17,7 @@ display_name: PPU
 setup_script: .github/scripts/set_env.sh
 setup_platform: thead
 
-ci_image: harbor.baai.ac.cn/flagos-dev/pytorch-plugin-fl:manual-20260811-ppu-dev
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.1.0:2.3.0rc1@sha256:408120289f8b101c79afd38a2d854c3d1a7debc9bb602321cf847461c2d3f73a
 
 runner_labels:
   - flagcicd-810e
@@ -33,6 +33,14 @@ paths_watch:
   # the allocator header it actually compiles.
   - csrc/runtime/accelerator/nvidia/
   - csrc/runtime/allocator/backends/nvidia_memory.h
+  - .github/scripts/check_thead_runtime.sh
+  - .github/scripts/ci/find_thead_cache_seed.py
+  - .github/scripts/prebuild_thead_profiler_cache.py
+  - .github/scripts/precompile_thead_hosts.py
+  - .github/scripts/precompile_thead_profiler.py
+  - .github/scripts/prepare_thead_cpu_cache.sh
+  - .github/scripts/run_thead_integration_groups.py
+  - .github/scripts/thead_profiler_cache.py
   - .github/scripts/hooks/set_env_thead.sh
   - .github/scripts/set_env_thead.sh
   - scripts/vendor/bundle_thead_libtorch.sh
@@ -46,7 +54,9 @@ container_volumes: []
 # of failing inside a runner-side docker create, where the error is invisible.
 # Restore the line -- and integration_environment's MODEL_PATH -- once the
 # checkpoint lives somewhere the pod can mount again.
-integration_environment: {}
+integration_environment:
+  FLAGCICD_NATIVE_HOST_DEFAULT: "1"
+  FLAGCICD_THEAD_OVERLAP_PROFILER: "1"
 
 # DSW authZ plugin denies --privileged / --ipc=host / --security-opt /
 # --cap-add (Aliyun DSW docs: "authorization denied by plugin authZ"). Mount
@@ -57,7 +67,11 @@ integration_environment: {}
 # not SysV IPC, so --ipc=host is not needed. GitHub Actions container.options
 # passes these verbatim to docker create, so the list must be static (no shell
 # $(ls ...) expansion).
+# Hide the image's stale FlagTree distribution from compiler subprocesses.
+# The pinned wheel and Triton helpers live in the job's isolated venv.
 container_options: >-
+  --tmpfs /opt/flagtree:ro,size=1m
+  --tmpfs /opt/triton:ro,size=1m
   --shm-size=4g
   --device=/dev/alixpu
   --device=/dev/alixpu_ctl

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "metal.h"
+#include <atomic>
 
 #include <ATen/native/mps/MetalShaderLibrary.h>
 #include <ATen/ops/empty.h>
@@ -21,6 +22,9 @@ namespace at::native::flagos::mps {
 namespace {
 
 using ::flagos::native_host::EnqueueTrace;
+
+std::atomic<bool> require_native{false};
+std::atomic<uint64_t> metal_count{0}, graph_count{0}, python_count{0};
 
 MTLSize Size(const MetalGrid& size) {
   return MTLSizeMake(size[0], size[1], size[2]);
@@ -59,6 +63,8 @@ void Submit(id<MTLComputePipelineState> pipeline, c10::ArrayRef<MetalArg> args,
   if (std::any_of(grid.begin(), grid.end(), [](auto width) { return width == 0; })) {
     return;
   }
+  TORCH_CHECK(compiled_host || !require_native.load(std::memory_order_relaxed),
+              "Native Host requires compiled Metal enqueues");
   for (auto width : grid) {
     TORCH_CHECK(width <= std::numeric_limits<uint32_t>::max(), "Metal grid exceeds its index width");
   }
@@ -109,6 +115,7 @@ void Submit(id<MTLComputePipelineState> pipeline, c10::ArrayRef<MetalArg> args,
       }
     }
     EnqueueTrace::record(handle, compiled_host);
+    (compiled_host ? metal_count : python_count).fetch_add(1, std::memory_order_relaxed);
   }
 }
 
@@ -142,6 +149,21 @@ int64_t MetalScalarBytes(T value) {
 }
 
 } // namespace
+
+EnqueueCounts GetEnqueueCounts() {
+  return {metal_count.load(std::memory_order_relaxed),
+          graph_count.load(std::memory_order_relaxed),
+          python_count.load(std::memory_order_relaxed)};
+}
+
+void RequireNativeEnqueues() {
+  require_native.store(true, std::memory_order_relaxed);
+}
+
+void RecordGraphEnqueue(uint64_t stream) {
+  EnqueueTrace::record(stream, true);
+  graph_count.fetch_add(1, std::memory_order_relaxed);
+}
 
 struct MetalKernel::Impl {
   explicit Impl(const std::string& source)
