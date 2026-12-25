@@ -103,11 +103,16 @@ def _patch_native_cuda_probe() -> None:
 
     Save the binding in ``torch.cuda._flagos_original_is_available`` for
     diagnostics. The CUDA alias captures the runtime probe earlier, immediately
-    after vendor preparation.
+    after vendor preparation. An explicit MUSA alias opt-out keeps the public
+    CUDA probe tied to the CUDA runtime.
     """
     from torch_fl.compile.device_interface import is_native_accelerator
 
     if not is_native_accelerator():
+        return
+    if _platform.build_info().platform == "musa" and not _env.flag(
+        "FLAGOS_ALIAS_CUDA", True
+    ):
         return
     if getattr(torch.cuda, "_flagos_native_patched", False):
         return
