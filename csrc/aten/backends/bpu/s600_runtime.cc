@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -81,6 +82,26 @@ using CloseFn = void (*)(void*);
 using RunExtFn = int (*)(void*, const KernelDesc*, void* const*, size_t, double*);
 using RunCopyFn = int (*)(void*, const KernelDesc*, const void* const*, size_t,
                           void*, size_t, double*);
+using StreamCreateFn = void* (*)(void*);
+using StreamDestroyFn = int (*)(void*);
+using StreamSyncFn = int (*)(void*);
+using CtxSyncFn = int (*)(void*);
+using RunExtAsyncFn = int (*)(void*, const KernelDesc*, void* const*, size_t,
+                              uint64_t, uint64_t);
+using RunAsyncFn = int (*)(void*, const KernelDesc*, const void* const*, size_t,
+                           void*, size_t);
+struct CacheStatsRaw {
+  uint64_t hits;
+  uint64_t misses;
+  uint64_t evictions;
+  uint64_t builds;
+  uint64_t binding_builds;
+  uint64_t rebinds;
+  uint64_t task_evictions;
+  uint64_t ntasks;
+  uint32_t nsessions;
+};
+using CacheStatsFn = int (*)(void*, CacheStatsRaw*);
 using MakeNFn = int (*)(const char*, int, const char* const*, const char* const*,
                         KernelDesc*, uint8_t*);
 using LeakyFn = int (*)(float, int, KernelDesc*, uint8_t*);
@@ -129,7 +150,7 @@ class Runtime {
     TORCH_CHECK(n <= 2147483647LL,
                 "s600ops: op ", op, " tensor has ", n,
                 " elements, too large for a 32-bit VPU bucket");
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     EnsureLoaded();
     Shape shape{0, 0};
     shape.bucket = bucket_n_(kind.c_str(), static_cast<int>(n));
@@ -152,8 +173,13 @@ class Runtime {
   void Submit(const std::string& kind, const std::string& op,
               const std::string& unys, int bucket, bool has_slope, float slope,
               const std::vector<void*>& input_ptrs, void* out_ptr,
-              const at::Tensor& ref, const char* op_label, size_t out_bytes) {
-    std::lock_guard<std::mutex> lock(mutex_);
+              const at::Tensor& ref, const char* op_label, size_t out_bytes,
+              bool allow_async = false) {
+    // Resolve the runtime stream before taking RuntimeMutex: attaching the
+    // torch-visible current stream can take the stream-registry lock, and the
+    // stream bridge calls back into Runtime when it creates a stream.
+    void* async_stream = allow_async ? CurrentRuntimeStream() : nullptr;
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     EnsureLoaded();
     if (!ctx_) {
       ctx_ = open_();
@@ -202,6 +228,27 @@ class Runtime {
     }
 
     const KernelDesc& k = entry->kernel;
+    if (allow_async && async_stream == nullptr) {
+      // The caller skipped its pre-op sync expecting an async enqueue, but the
+      // current stream has no runtime stream (e.g. an older libs600ops dropped
+      // the async symbols between checks). Drain before the synchronous path.
+      StreamSync("async_fallback");
+      allow_async = false;
+    }
+    bool has_workspace = false;
+    for (size_t i = 0; i < k.nbufs; ++i) {
+      if (k.bufs[i].usage & 4) {
+        has_workspace = true;
+        break;
+      }
+    }
+    if (allow_async && has_workspace) {
+      // Workspaces are host-zeroed before submission. Drain pending work, then
+      // run this op synchronously so the workspace can stay local.
+      StreamSync("ext_workspace");
+      allow_async = false;
+      async_stream = nullptr;
+    }
     // The copy API keeps one fixed device buffer set per session, so its
     // binding never rebinds when caller pointers rotate. With the runtime's
     // binding capacity fixed (s600-ops 3fe1f56) the best Qwen3 mix is 64 KB:
@@ -239,6 +286,42 @@ class Runtime {
       std::vector<const void*> copy_inputs;
       copy_inputs.reserve(ins.size());
       for (const auto& p : ins) copy_inputs.push_back(p.second);
+      if (allow_async && run_async_ != nullptr && async_stream != nullptr) {
+        // s600_run_async copies inputs into its ring slot at enqueue but copies
+        // the output back only at sync/drain. A later op in this chain that
+        // consumes this output (or reuses its buffer) must therefore drain
+        // first; the pending range check below enforces that.
+        // Copy inputs are host-copied at enqueue and the output is host-written
+        // only at drain/sync. Both must be free of any pending async producer
+        // (ext or copy); otherwise drain before enqueuing.
+        bool overlap = RangeOverlapsPending(pending_copy_out_, out_ptr, out_bytes) ||
+                       RangeOverlapsPending(pending_ext_out_, out_ptr, out_bytes);
+        for (const void* in : copy_inputs) {
+          if (!overlap &&
+              (PointerInPending(pending_copy_out_, in) ||
+               PointerInPending(pending_ext_out_, in))) {
+            overlap = true;
+          }
+        }
+        if (overlap) {
+          ++stat_dependency_syncs_;
+          StreamSync("async_dependency");
+        }
+        int rc = run_async_(async_stream, &k, copy_inputs.data(),
+                            copy_inputs.size(), out_ptr, out_bytes);
+        TORCH_CHECK(rc == 0, "s600ops: s600_run_async failed (rc=", rc,
+                    ") for ", op_label ? op_label : op.c_str());
+        has_async_work_ = true;
+        ++stat_copy_submits_;
+        AddPendingRange(pending_copy_out_, out_ptr, out_bytes);
+        return;
+      }
+      if (allow_async) {
+        ++stat_fallbacks_;
+        StreamSync("async_fallback");
+        allow_async = false;
+        async_stream = nullptr;
+      }
       double time_us = 0.0;
       int rc = run_copy_(ctx_, &k, copy_inputs.data(), copy_inputs.size(),
                          out_ptr, out_bytes, &time_us);
@@ -274,7 +357,6 @@ class Runtime {
         const int64_t elems = static_cast<int64_t>(
             (d.size + static_cast<size_t>(itemsize) - 1) /
             static_cast<size_t>(itemsize));
-        StreamSync("ext_workspace");
         at::Tensor ws = at::empty({std::max<int64_t>(elems, 1)}, ref.options());
         std::memset(ws.data_ptr(), 0, static_cast<size_t>(d.size));
         bufs[d.idx] = ws.data_ptr();
@@ -287,6 +369,48 @@ class Runtime {
     TORCH_CHECK(out_set, "s600ops: kernel has no output buffer (", op, ")");
     TORCH_CHECK(in_i == input_ptrs.size(), "s600ops: kernel expects ", in_i,
                 " inputs, got ", input_ptrs.size(), " (", op, ")");
+    if (allow_async && run_ext_async_ != nullptr && async_stream != nullptr) {
+      // Ext outputs are written in stream order, so an ext -> ext chain needs
+      // no wait (hardware FIFO). What is unsafe is a pending copy-path output:
+      // its host buffer is only written during drain/sync.
+      bool overlap = RangeOverlapsPending(pending_copy_out_, out_ptr, out_bytes);
+      if (!overlap) {
+        for (void* buf : bufs) {
+          if (PointerInPending(pending_copy_out_, buf)) {
+            overlap = true;
+            break;
+          }
+        }
+      }
+      if (overlap) {
+        ++stat_dependency_syncs_;
+        StreamSync("async_dependency");
+      }
+      // Mirror s600_run_ext: CLEAN every present buffer at enqueue and
+      // INVALIDATE every output when the task completes during drain/sync.
+      uint64_t clean_mask = 0;
+      uint64_t invalidate_mask = 0;
+      for (size_t i = 0; i < k.nbufs; ++i) {
+        const BufDesc& d = k.bufs[i];
+        if (d.idx >= 64) continue;
+        clean_mask |= (uint64_t{1} << d.idx);
+        if (d.usage & kUsageOut) {
+          invalidate_mask |= (uint64_t{1} << d.idx);
+        }
+      }
+      int rc = run_ext_async_(async_stream, &k, bufs.data(), bufs.size(),
+                              clean_mask, invalidate_mask);
+      TORCH_CHECK(rc == 0, "s600ops: s600_run_ext_async failed (rc=", rc,
+                  ") for ", op_label ? op_label : op.c_str());
+      has_async_work_ = true;
+      ++stat_ext_submits_;
+      AddPendingRange(pending_ext_out_, out_ptr, out_bytes);
+      return;
+    }
+    if (allow_async) {
+      ++stat_fallbacks_;
+      StreamSync("async_fallback");
+    }
     double time_us = 0.0;
     int rc = run_ext_(ctx_, &k, bufs.data(), bufs.size(), &time_us);
     TORCH_CHECK(rc == 0, "s600ops: s600_run_ext failed (rc=", rc, ") for ",
@@ -300,7 +424,7 @@ class Runtime {
   // never allocate or fill a broadcast scratch per call.
   at::Tensor ScalarBuffer(const at::Tensor& ref, const std::string& key,
                           float value, int64_t elems) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
     auto it = scalar_cache_.find(key);
     if (it != scalar_cache_.end()) return it->second;
     StreamSync("scalar_cache_fill");
@@ -317,8 +441,107 @@ class Runtime {
     return s;
   }
 
+  bool GetStats(CacheStatsRaw* cache, uint64_t* ext_submits,
+                uint64_t* copy_submits, uint64_t* dependency_syncs,
+                uint64_t* fallbacks) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    *ext_submits = stat_ext_submits_;
+    *copy_submits = stat_copy_submits_;
+    *dependency_syncs = stat_dependency_syncs_;
+    *fallbacks = stat_fallbacks_;
+    if (!cache) return false;
+    if (cache_stats_ == nullptr || !ctx_) {
+      try {
+        EnsureLoaded();
+      } catch (const std::exception&) {
+        return false;
+      }
+      if (cache_stats_ == nullptr) return false;
+      if (!ctx_) {
+        ctx_ = open_();
+        if (!ctx_) return false;
+      }
+    }
+    return cache_stats_(ctx_, cache) == 0;
+  }
+
+  void ResetStats() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    stat_ext_submits_ = 0;
+    stat_copy_submits_ = 0;
+    stat_dependency_syncs_ = 0;
+    stat_fallbacks_ = 0;
+  }
+
+  // --- async runtime bridge (s600_runtime.h) ---------------------------
+  bool AsyncAvailable() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    try {
+      EnsureLoaded();
+    } catch (const std::exception&) {
+      return false;
+    }
+    return AsyncAvailableNoLock();
+  }
+
+  void* CreateAsyncStream() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    try {
+      EnsureLoaded();
+    } catch (const std::exception&) {
+      return nullptr;
+    }
+    if (!AsyncAvailableNoLock()) return nullptr;
+    if (!ctx_) {
+      ctx_ = open_();
+      if (!ctx_) return nullptr;
+    }
+    return stream_create_(ctx_);
+  }
+
+  bool DestroyAsyncStream(void* stream) {
+    if (!stream) return true;
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!stream_destroy_) return false;
+    return stream_destroy_(stream) == 0;
+  }
+
+  bool SyncAsyncStream(void* stream) {
+    if (!stream) return true;
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!has_async_work_ || !stream_sync_) return true;
+    return stream_sync_(stream) == 0;
+  }
+
+  bool SyncAsyncCtx() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!has_async_work_ || !ctx_ || !ctx_sync_) {
+      pending_copy_out_.clear();
+      pending_ext_out_.clear();
+      return true;
+    }
+    const bool ok = ctx_sync_(ctx_) == 0;
+    if (ok) {
+      pending_copy_out_.clear();
+      pending_ext_out_.clear();
+      has_async_work_ = false;
+    }
+    return ok;
+  }
+
+  bool AsyncWorkPending() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return has_async_work_;
+  }
+
+  void ClearPendingRanges() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    pending_copy_out_.clear();
+    pending_ext_out_.clear();
+  }
+
   // Companion kernels (s600_mm.cc) hold RuntimeMutex() and then use these.
-  std::mutex& Mutex() { return mutex_; }
+  std::recursive_mutex& Mutex() { return mutex_; }
   void* LibraryHandleLocked() {
     EnsureLoaded();
     return lib_;
@@ -334,6 +557,46 @@ class Runtime {
 
  private:
   Runtime() = default;
+
+  struct PendingRange {
+    uintptr_t begin;
+    uintptr_t end;
+  };
+
+  bool AsyncAvailableNoLock() const {
+    return lib_ != nullptr && stream_create_ != nullptr &&
+           stream_destroy_ != nullptr && stream_sync_ != nullptr &&
+           ctx_sync_ != nullptr && run_ext_async_ != nullptr &&
+           run_async_ != nullptr;
+  }
+
+  static bool PointerInPending(const std::vector<PendingRange>& ranges,
+                               const void* ptr) {
+    if (ptr == nullptr) return false;
+    const uintptr_t value = reinterpret_cast<uintptr_t>(ptr);
+    for (const PendingRange& range : ranges) {
+      if (value >= range.begin && value < range.end) return true;
+    }
+    return false;
+  }
+
+  static bool RangeOverlapsPending(const std::vector<PendingRange>& ranges,
+                                   const void* ptr, size_t nbytes) {
+    if (ptr == nullptr || nbytes == 0) return false;
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t end = begin + nbytes;
+    for (const PendingRange& range : ranges) {
+      if (begin < range.end && range.begin < end) return true;
+    }
+    return false;
+  }
+
+  static void AddPendingRange(std::vector<PendingRange>& ranges,
+                              const void* ptr, size_t nbytes) {
+    if (ptr == nullptr || nbytes == 0) return;
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(ptr);
+    ranges.push_back({begin, begin + nbytes});
+  }
 
   void EnsureLoaded() {
     if (lib_ != nullptr || load_attempted_) {
@@ -359,6 +622,16 @@ class Runtime {
     close_ = reinterpret_cast<CloseFn>(sym("s600_close"));
     run_ext_ = reinterpret_cast<RunExtFn>(sym("s600_run_ext"));
     run_copy_ = reinterpret_cast<RunCopyFn>(sym("s600_run"));
+    // Async stream API (s600-ops >= cf4d2f7) is optional: older libraries keep
+    // running synchronously and the stream layer falls back to placeholder
+    // tokens.
+    stream_create_ = reinterpret_cast<StreamCreateFn>(sym("s600_stream_create"));
+    stream_destroy_ = reinterpret_cast<StreamDestroyFn>(sym("s600_stream_destroy"));
+    stream_sync_ = reinterpret_cast<StreamSyncFn>(sym("s600_stream_sync"));
+    ctx_sync_ = reinterpret_cast<CtxSyncFn>(sym("s600_ctx_sync"));
+    run_ext_async_ = reinterpret_cast<RunExtAsyncFn>(sym("s600_run_ext_async"));
+    run_async_ = reinterpret_cast<RunAsyncFn>(sym("s600_run_async"));
+    cache_stats_ = reinterpret_cast<CacheStatsFn>(sym("s600_get_cache_stats"));
     make_n_ = reinterpret_cast<MakeNFn>(sym("s600_vpu_kernel_make_n"));
     leaky_ = reinterpret_cast<LeakyFn>(sym("s600_vpu_leaky_relu_make_n_slope"));
     bucket_n_ = reinterpret_cast<BucketFn>(sym("s600_vpu_bucket_n"));
@@ -387,15 +660,32 @@ class Runtime {
   CloseFn close_ = nullptr;
   RunExtFn run_ext_ = nullptr;
   RunCopyFn run_copy_ = nullptr;
+  StreamCreateFn stream_create_ = nullptr;
+  StreamDestroyFn stream_destroy_ = nullptr;
+  StreamSyncFn stream_sync_ = nullptr;
+  CtxSyncFn ctx_sync_ = nullptr;
+  RunExtAsyncFn run_ext_async_ = nullptr;
+  RunAsyncFn run_async_ = nullptr;
+  CacheStatsFn cache_stats_ = nullptr;
   size_t copy_max_ = 16 * 1024;
   MakeNFn make_n_ = nullptr;
   LeakyFn leaky_ = nullptr;
   BucketFn bucket_n_ = nullptr;
   BufSizeFn buf_size_ = nullptr;
   void* ctx_ = nullptr;
-  std::mutex mutex_;
+  std::recursive_mutex mutex_;
   std::unordered_map<std::string, std::unique_ptr<Entry>> kernels_;
   std::unordered_map<std::string, at::Tensor> scalar_cache_;
+  // Copy-path outputs whose s600_run_async copy-out is deferred until the
+  // runtime drains (sync). A later async submission that reads/writes one of
+  // these ranges must drain first.
+  std::vector<PendingRange> pending_copy_out_;
+  std::vector<PendingRange> pending_ext_out_;
+  bool has_async_work_ = false;
+  uint64_t stat_ext_submits_ = 0;
+  uint64_t stat_copy_submits_ = 0;
+  uint64_t stat_dependency_syncs_ = 0;
+  uint64_t stat_fallbacks_ = 0;
 };
 
 // --- shape / dtype helpers ------------------------------------------------
@@ -818,7 +1108,6 @@ at::Tensor RunElementwise(const at::Tensor& ref_in, const OpSignature& f32,
                           const std::vector<const at::Tensor*>& inputs,
                           const std::vector<double>& scales, bool has_slope,
                           float slope, const char* op_label) {
-  StreamSync("elementwise");
   TORCH_CHECK(ref_in.defined(), "s600ops: op ", op_label, " received an undefined tensor");
   // The destination always lives on the flagos device. A CPU 0-dim scalar may
   // be the `self` argument of a binary op (e.g. torch.tensor(2.0) + x), so
@@ -880,6 +1169,15 @@ at::Tensor RunElementwise(const at::Tensor& ref_in, const OpSignature& f32,
   if (n == 0) {
     return at::empty(out_shape, ref.options());
   }
+  Runtime& rt = Runtime::Get();
+  const Runtime::Shape shape = rt.ShapeFor(kind, n, op_label, ref);
+  const size_t nbytes = shape.nbytes;
+  const int64_t bucket_elems = static_cast<int64_t>(nbytes / itemsize);
+  TORCH_CHECK(static_cast<size_t>(bucket_elems) * itemsize == nbytes,
+              "s600ops: bucket byte size is not a multiple of the element size");
+
+  bool synced = false;
+  bool try_host = false;
   {
     const char* host_env = std::getenv("FLAGOS_S600_HOST_MAX_ELEMS");
     // Disabled by default: the strict "every op is a VPU submission"
@@ -887,26 +1185,47 @@ at::Tensor RunElementwise(const at::Tensor& ref_in, const OpSignature& f32,
     // evaluate the tiny-tensor C++ fast path.
     const long long host_max =
         host_env ? std::strtoll(host_env, nullptr, 10) : 0;
-    if (host_max > 0 && n <= host_max) {
-      at::Tensor host_out;
-      if (inputs.size() == 1) {
-        if (!has_slope &&
-            TryRunUnaryHost(ref, op, inputs, scales, out_shape, n, dtype,
-                            &host_out)) {
-          return host_out;
-        }
-      } else if (TryRunBinaryHost(ref, kind, op, unys, inputs, scales,
-                                  out_shape, n, dtype, op_label, &host_out)) {
+    try_host = host_max > 0 && n <= host_max;
+  }
+  if (try_host) {
+    // The host fast path reads/writes mapped device memory directly.
+    StreamSync("elementwise");
+    synced = true;
+    at::Tensor host_out;
+    if (inputs.size() == 1) {
+      if (!has_slope &&
+          TryRunUnaryHost(ref, op, inputs, scales, out_shape, n, dtype,
+                          &host_out)) {
         return host_out;
       }
+    } else if (TryRunBinaryHost(ref, kind, op, unys, inputs, scales,
+                                out_shape, n, dtype, op_label, &host_out)) {
+      return host_out;
     }
   }
-  Runtime& rt = Runtime::Get();
-  const Runtime::Shape shape = rt.ShapeFor(kind, n, op_label, ref);
-  const size_t nbytes = shape.nbytes;
-  const int64_t bucket_elems = static_cast<int64_t>(nbytes / itemsize);
-  TORCH_CHECK(static_cast<size_t>(bucket_elems) * itemsize == nbytes,
-              "s600ops: bucket byte size is not a multiple of the element size");
+
+  // An async enqueue needs every input to come directly from the caller's
+  // buffers (no host-filled broadcast/derived scratch) and the default stream.
+  // Everything else is sync-first: wait, then let the host materialise scratch
+  // or run the library call.
+  bool needs_scratch = false;
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const at::Tensor* t = inputs[i];
+    if (t == nullptr || !t->defined()) {
+      needs_scratch = true;
+      break;
+    }
+    if (!(scales[i] == 1.0) ||
+        !CanUseDirectly(*t, ref, out_shape, n, shape, itemsize)) {
+      needs_scratch = true;
+      break;
+    }
+  }
+  bool allow_async = !try_host && !needs_scratch && AsyncActiveForCurrent();
+  if (!allow_async && !synced) {
+    StreamSync("elementwise");
+    synced = true;
+  }
 
   // The output is always allocated at bucket width and handed straight to the
   // kernel; the returned tensor is a view of it, so there is no copy-out.
@@ -920,6 +1239,10 @@ at::Tensor RunElementwise(const at::Tensor& ref_in, const OpSignature& f32,
   for (size_t i = 0; i < inputs.size(); ++i) {
     const at::Tensor* t = inputs[i];
     if (t == nullptr || !t->defined()) {
+      if (allow_async) {
+        StreamSync("elementwise_scratch");
+        allow_async = false;
+      }
       StreamSync("null_scratch");
       at::Tensor s = at::empty({bucket_elems}, ref.options());
       std::memset(s.data_ptr(), 0, nbytes);
@@ -932,6 +1255,10 @@ at::Tensor RunElementwise(const at::Tensor& ref_in, const OpSignature& f32,
       in_ptrs.push_back(t->data_ptr());
       continue;
     }
+    if (allow_async) {
+      StreamSync("elementwise_scratch");
+      allow_async = false;
+    }
     at::Tensor s = at::empty({bucket_elems}, ref.options());
     // Elementwise output i only depends on input i, so bytes past the n
     // elements are never observed in the narrowed result; skip zeroing them.
@@ -941,7 +1268,7 @@ at::Tensor RunElementwise(const at::Tensor& ref_in, const OpSignature& f32,
   }
 
   rt.Submit(kind, op, unys, shape.bucket, has_slope, slope, in_ptrs, out_ptr,
-            ref, op_label, nbytes);
+            ref, op_label, nbytes, allow_async);
 
   at::Tensor out;
   if (n == bucket_elems) {
@@ -1103,7 +1430,6 @@ at::Tensor Binary(const at::Tensor& self, const at::Tensor& other,
 at::Tensor BinaryScalar(const at::Tensor& self, const at::Scalar& other,
                         const at::Scalar& alpha, bool scalar_first,
                         const OpSignature& f32, const OpSignature& f16) {
-  StreamSync("scalar_binary");
   TORCH_CHECK(self.defined(), "s600ops: scalar op received an undefined tensor");
   TORCH_CHECK(self.device().is_privateuseone(),
               "s600ops: scalar op expects a flagos tensor, got ",
@@ -1113,6 +1439,7 @@ at::Tensor BinaryScalar(const at::Tensor& self, const at::Scalar& other,
     // Integer/bool scalar ops (e.g. HF generate's rsub on int64) keep the
     // existing native C++ path; create the 0-dim scalar on device without
     // going through the composite scalar_tensor + broadcast sequence.
+    StreamSync("scalar_binary");
     at::Tensor st = at::empty({}, self.options());
     const auto dt = self.scalar_type();
     if (elem::IsBoolType(dt)) {
@@ -1143,6 +1470,26 @@ at::Tensor BinaryScalar(const at::Tensor& self, const at::Scalar& other,
   const int64_t n = self.numel();
   const auto out_shape = self.sizes().vec();
   if (n == 0) return at::empty(out_shape, self.options());
+  Runtime& rt = Runtime::Get();
+  const Runtime::Shape shape = rt.ShapeFor(kind, n, label, self);
+  const size_t nbytes = shape.nbytes;
+  const size_t itemsize = dtype == at::kFloat ? 4 : 2;
+  const int64_t bucket_elems = static_cast<int64_t>(nbytes / itemsize);
+  TORCH_CHECK(static_cast<size_t>(bucket_elems) * itemsize == nbytes,
+              "s600ops: bucket byte size is not a multiple of the element size");
+
+  const double other_d = other.toDouble();
+  const double alpha_d = alpha.toDouble();
+  // sub with scalar_first computes `other - alpha * self`; the other scalar
+  // ops compute `self <op> (other * alpha)`.
+  const double scalar_val = scalar_first ? other_d : other_d * alpha_d;
+  const double self_scale = scalar_first ? alpha_d : 1.0;
+  const float scalar_f = static_cast<float>(scalar_val);
+  const bool self_direct =
+      self_scale == 1.0 &&
+      CanUseDirectly(self, self, out_shape, n, shape, itemsize);
+
+  bool synced = false;
   {
     const char* host_env = std::getenv("FLAGOS_S600_HOST_MAX_ELEMS");
     // Disabled by default: the strict "every op is a VPU submission"
@@ -1152,6 +1499,9 @@ at::Tensor BinaryScalar(const at::Tensor& self, const at::Scalar& other,
         host_env ? std::strtoll(host_env, nullptr, 10) : 0;
     const int opcode = HostOpCode(kind, op, unys);
     if (host_max > 0 && n <= host_max && opcode != 0) {
+      // The host fast path reads/writes mapped device memory directly.
+      StreamSync("scalar_binary");
+      synced = true;
       HostSrc a, b;
       bool ok = false;
       if (scalar_first) {
@@ -1183,22 +1533,18 @@ at::Tensor BinaryScalar(const at::Tensor& self, const at::Scalar& other,
       }
     }
   }
-  Runtime& rt = Runtime::Get();
-  const Runtime::Shape shape = rt.ShapeFor(kind, n, label, self);
-  const size_t nbytes = shape.nbytes;
-  const size_t itemsize = dtype == at::kFloat ? 4 : 2;
-  const int64_t bucket_elems = static_cast<int64_t>(nbytes / itemsize);
-  TORCH_CHECK(static_cast<size_t>(bucket_elems) * itemsize == nbytes,
-              "s600ops: bucket byte size is not a multiple of the element size");
+
+  // Scalar ops can enqueue asynchronously when `self` is already a direct
+  // bucket-compatible buffer and the scalar value is (or is about to become)
+  // a cached immutable device buffer. The first fill of that scalar buffer
+  // syncs inside ScalarBuffer(); every later use is read-only and enqueueable.
+  bool allow_async = !synced && self_direct && AsyncActiveForCurrent();
+  if (!allow_async && !synced) {
+    StreamSync("scalar_binary");
+    synced = true;
+  }
 
   at::Tensor out_buf = at::empty({bucket_elems}, self.options());
-  const double other_d = other.toDouble();
-  const double alpha_d = alpha.toDouble();
-  // sub with scalar_first computes `other - alpha * self`; the other scalar
-  // ops compute `self <op> (other * alpha)`.
-  const double scalar_val = scalar_first ? other_d : other_d * alpha_d;
-  const double self_scale = scalar_first ? alpha_d : 1.0;
-  const float scalar_f = static_cast<float>(scalar_val);
   uint32_t bits = 0;
   std::memcpy(&bits, &scalar_f, sizeof(bits));
   const std::string key = kind + "|" + op + "|" + unys + "|" +
@@ -1209,10 +1555,13 @@ at::Tensor BinaryScalar(const at::Tensor& self, const at::Scalar& other,
 
   at::Tensor scratch;
   void* self_ptr = nullptr;
-  if (self_scale == 1.0 &&
-      CanUseDirectly(self, self, out_shape, n, shape, itemsize)) {
+  if (self_direct) {
     self_ptr = self.data_ptr();
   } else {
+    if (allow_async) {
+      StreamSync("scalar_binary_scratch");
+      allow_async = false;
+    }
     scratch = at::empty({bucket_elems}, self.options());
     FillScratch(self, self_scale, scratch.data_ptr(), out_shape, n, itemsize,
                 dtype);
@@ -1225,7 +1574,7 @@ at::Tensor BinaryScalar(const at::Tensor& self, const at::Scalar& other,
     in_ptrs = {self_ptr, sbuf.data_ptr()};
   }
   rt.Submit(kind, op, unys, shape.bucket, false, 0.0f, in_ptrs,
-            out_buf.data_ptr(), self, label, nbytes);
+            out_buf.data_ptr(), self, label, nbytes, allow_async);
   at::Tensor out;
   if (n == bucket_elems) {
     out = out_buf.view(out_shape);
@@ -1282,7 +1631,6 @@ at::Tensor Softplus(const at::Tensor& self, const at::Scalar& beta,
 }
 
 at::Tensor PowTensorScalar(const at::Tensor& self, const at::Scalar& exponent) {
-  StreamSync("pow_scalar");
   const double dexp = exponent.toDouble();
   const bool is_int = std::isfinite(dexp) && dexp == std::floor(dexp) &&
                       std::fabs(dexp) <= 1e9;
@@ -1291,6 +1639,7 @@ at::Tensor PowTensorScalar(const at::Tensor& self, const at::Scalar& exponent) {
     if (e == 0) {
       // x**0 is 1 for every finite/infinite input; fill on the host over
       // device memory (this is a constant fill, not a compute fallback).
+      StreamSync("pow_scalar");
       at::Tensor out = at::empty(self.sizes(), self.options());
       const int64_t n = out.numel();
       if (out.scalar_type() == at::kHalf) {
@@ -1341,6 +1690,7 @@ at::Tensor PowTensorScalar(const at::Tensor& self, const at::Scalar& exponent) {
   }
   // Non-integer / large exponents keep the log/exp pow kernel; its negative-
   // base limitation is documented in docs/vendors/bpu/s600ops.md.
+  StreamSync("pow_scalar");
   at::Tensor exponent_tensor = at::empty({}, self.options());
   if (self.scalar_type() == at::kHalf) {
     *static_cast<c10::Half*>(exponent_tensor.data_ptr()) =
@@ -1354,9 +1704,38 @@ at::Tensor PowTensorScalar(const at::Tensor& self, const at::Scalar& exponent) {
                         {1.0, 1.0}, false, 0.0f, "pow");
 }
 
-std::mutex& RuntimeMutex() { return Runtime::Get().Mutex(); }
+std::recursive_mutex& RuntimeMutex() { return Runtime::Get().Mutex(); }
 void* LibraryHandle() { return Runtime::Get().LibraryHandleLocked(); }
 void* RuntimeContext() { return Runtime::Get().ContextLocked(); }
+
+bool AsyncRuntimeAvailable() { return Runtime::Get().AsyncAvailable(); }
+void* AsyncStreamCreate() { return Runtime::Get().CreateAsyncStream(); }
+bool AsyncStreamDestroy(void* stream) {
+  return Runtime::Get().DestroyAsyncStream(stream);
+}
+bool AsyncStreamSync(void* stream) { return Runtime::Get().SyncAsyncStream(stream); }
+bool AsyncCtxSync() { return Runtime::Get().SyncAsyncCtx(); }
+void AsyncClearPending() { Runtime::Get().ClearPendingRanges(); }
+bool AsyncWorkPending() { return Runtime::Get().AsyncWorkPending(); }
+
+bool RuntimeGetStats(RuntimeAsyncStats* out) {
+  if (!out) return false;
+  CacheStatsRaw cache{};
+  bool have_cache = Runtime::Get().GetStats(
+      &cache, &out->ext_submits, &out->copy_submits,
+      &out->dependency_syncs, &out->fallbacks);
+  if (have_cache) {
+    out->hits = cache.hits;
+    out->misses = cache.misses;
+    out->task_evictions = cache.task_evictions;
+    out->rebinds = cache.rebinds;
+    out->ntasks = cache.ntasks;
+    out->nsessions = cache.nsessions;
+  }
+  return have_cache;
+}
+
+void RuntimeResetStats() { Runtime::Get().ResetStats(); }
 
 }  // namespace s600
 }  // namespace bpu

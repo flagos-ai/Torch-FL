@@ -66,6 +66,7 @@
 #include <runtime/allocator/caching_device_allocator.h>
 
 #ifdef USE_BPU
+#include "aten/backends/bpu/s600_runtime.h"
 #include "aten/backends/bpu/s600_stream.h"
 #endif
 
@@ -661,6 +662,46 @@ PyObject* _s600_async_debug_reset(PyObject* self, PyObject* noargs) {
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
+
+PyObject* _s600_runtime_stats(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  flagos::bpu::s600::RuntimeAsyncStats stats;
+  const bool have_cache = flagos::bpu::s600::RuntimeGetStats(&stats);
+  PyObject* dict = PyDict_New();
+  if (!dict) return nullptr;
+  auto put = [&](const char* key, unsigned long long value) -> bool {
+    PyObject* item = PyLong_FromUnsignedLongLong(value);
+    if (!item || PyDict_SetItemString(dict, key, item) < 0) {
+      Py_XDECREF(item);
+      return false;
+    }
+    Py_DECREF(item);
+    return true;
+  };
+  const bool ok =
+      put("ext_submits", stats.ext_submits) &&
+      put("copy_submits", stats.copy_submits) &&
+      put("dependency_syncs", stats.dependency_syncs) &&
+      put("fallbacks", stats.fallbacks) &&
+      put("hits", stats.hits) && put("misses", stats.misses) &&
+      put("task_evictions", stats.task_evictions) &&
+      put("rebinds", stats.rebinds) && put("ntasks", stats.ntasks) &&
+      put("nsessions", stats.nsessions) &&
+      put("cache_stats_available", have_cache ? 1 : 0);
+  if (!ok) {
+    Py_DECREF(dict);
+    return nullptr;
+  }
+  return dict;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_runtime_reset_stats(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  flagos::bpu::s600::RuntimeResetStats();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
 #endif  // USE_BPU
 
 #ifdef FLAGOS_NATIVE_CUDA_GRAPHS
@@ -964,6 +1005,8 @@ static PyMethodDef methods[] = {
     {"_flagos_from_blob", _flagos_from_blob, METH_VARARGS, nullptr},
     {"_s600_async_debug_stats", _s600_async_debug_stats, METH_NOARGS, nullptr},
     {"_s600_async_debug_reset", _s600_async_debug_reset, METH_NOARGS, nullptr},
+    {"_s600_runtime_stats", _s600_runtime_stats, METH_NOARGS, nullptr},
+    {"_s600_runtime_reset_stats", _s600_runtime_reset_stats, METH_NOARGS, nullptr},
 #endif
 #ifdef FLAGOS_NATIVE_CUDA_GRAPHS
     {"_is_current_cuda_stream_capturing", _is_current_cuda_stream_capturing, METH_NOARGS, nullptr},

@@ -47,16 +47,22 @@ void SetCurrentStream(StreamHandle stream, int device = -1);
 
 StreamHandle StreamCreate(int priority = 0);
 void StreamDestroy(StreamHandle stream);
-void StreamSynchronize(StreamHandle stream);
+bool StreamSynchronize(StreamHandle stream);
 bool StreamQuery(StreamHandle stream);
-void DeviceSync();
+bool DeviceSync();
 
 EventHandle EventCreate();
 void EventDestroy(EventHandle event);
 void EventRecord(EventHandle event, StreamHandle stream = nullptr);
-void EventSynchronize(EventHandle event);
+bool EventSynchronize(EventHandle event);
 bool EventQuery(EventHandle event);
 float EventElapsedTime(EventHandle start, EventHandle end);
+
+// Runtime stream handle for the current torch stream (attaches lazily), and
+// whether an async enqueue is possible on it. Async submission is restricted
+// to the default stream in Phase 1; a non-default stream stays synchronous.
+void* CurrentRuntimeStream();
+bool AsyncActiveForCurrent();
 
 // True when FLAGOS_S600_ASYNC is set to a truthy value. Read dynamically so
 // tests and A/B runs can toggle it without re-importing the extension.

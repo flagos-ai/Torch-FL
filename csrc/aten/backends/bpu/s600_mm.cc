@@ -178,7 +178,7 @@ at::Tensor MmF16Impl(const at::Tensor& self, const at::Tensor& mat2) {
       reinterpret_cast<const uint16_t*>(mat2.const_data_ptr());
   TORCH_CHECK(b_ptr != nullptr, "s600ops: mm mat2 has a null data pointer");
 
-  std::lock_guard<std::mutex> lock(s600::RuntimeMutex());
+  std::lock_guard<std::recursive_mutex> lock(s600::RuntimeMutex());
   Symbols& sym = GetSymbols();
   // The TAE table has M=1 and M=16 kernels. M=1/16 run directly; other M is
   // split into 16-row blocks (rows 2..15 or a block tail are zero-padded to

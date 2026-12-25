@@ -34,6 +34,7 @@
 #include "s600_stream.h"
 
 #include <flagos.h>
+#include <c10/util/Exception.h>
 
 #include <chrono>
 #include <cstdlib>
@@ -47,11 +48,15 @@
 #include <vector>
 
 #include "runtime/accelerator/bpu/bpu_stream.h"
+#include "s600_runtime.h"
 
 // flagos.h forward-declares these as opaque C structs.
 struct Stream {
   uint64_t id = 0;
   bool owned = false;
+  bool is_default = false;
+  void* runtime_stream = nullptr;
+  bool runtime_attempted = false;
 };
 
 struct Event {
@@ -92,6 +97,7 @@ int ResolveDevice(int device) {
   auto* stream = new ::Stream();
   stream->id = 0;
   stream->owned = false;
+  stream->is_default = true;
   g_default_streams.emplace(device, stream);
   return stream;
 }
@@ -150,19 +156,21 @@ Error_t OpsQuery(Stream_t stream) {
 }
 
 Error_t OpsSync(Stream_t stream) {
-  StreamSynchronize(static_cast<StreamHandle>(stream));
-  return Success;
+  return StreamSynchronize(static_cast<StreamHandle>(stream)) ? Success
+                                                              : ErrorUnknown;
 }
 
-Error_t OpsDeviceSync() {
-  DeviceSync();
-  return Success;
-}
+Error_t OpsDeviceSync() { return DeviceSync() ? Success : ErrorUnknown; }
 
-Error_t OpsStreamWaitEvent(Stream_t /*stream*/, Event_t /*event*/,
+Error_t OpsStreamWaitEvent(Stream_t /*stream*/, Event_t event,
                            unsigned int /*flags*/) {
-  // Phase 0: no queued work, so any recorded event is already complete. Phase 2
-  // turns this into a runtime stream-wait.
+  // Phase 1: wait for the event's producing stream (single hardware queue).
+  // The runtime stream API has no cross-stream event wait yet.
+  auto* ev = static_cast<::Event*>(static_cast<void*>(event));
+  if (ev != nullptr && ev->recorded && ev->stream != nullptr) {
+    return StreamSynchronize(static_cast<StreamHandle>(ev->stream)) ? Success
+                                                                    : ErrorUnknown;
+  }
   return Success;
 }
 
@@ -183,8 +191,8 @@ Error_t OpsEventRecord(Event_t event, Stream_t stream) {
 }
 
 Error_t OpsEventSync(Event_t event) {
-  EventSynchronize(static_cast<EventHandle>(event));
-  return Success;
+  return EventSynchronize(static_cast<EventHandle>(event)) ? Success
+                                                           : ErrorUnknown;
 }
 
 Error_t OpsEventQuery(Event_t event) {
@@ -204,6 +212,28 @@ Error_t OpsEventElapsed(float* ms, Event_t start, Event_t end) {
 }  // namespace
 
 // --- public C++ interface (s600_stream.h) --------------------------------
+
+namespace {
+
+void* RuntimeStreamFor(::Stream* stream) {
+  if (stream == nullptr) return nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_stream_mutex);
+    if (stream->runtime_stream != nullptr) return stream->runtime_stream;
+    if (stream->runtime_attempted) return nullptr;
+  }
+  // Do not hold the stream-registry lock while the runtime opens a ctx or
+  // creates a stream: those paths take the runtime lock and must not invert
+  // the lock order seen by Submit (runtime -> stream registry).
+  if (!AsyncRuntimeAvailable()) return nullptr;
+  void* created = AsyncStreamCreate();
+  std::lock_guard<std::mutex> lock(g_stream_mutex);
+  stream->runtime_attempted = true;
+  if (stream->runtime_stream == nullptr) stream->runtime_stream = created;
+  return stream->runtime_stream;
+}
+
+}  // namespace
 
 bool AsyncEnabled() { return EnvTruthy("FLAGOS_S600_ASYNC"); }
 
@@ -235,6 +265,7 @@ StreamHandle StreamCreate(int /*priority*/) {
     std::lock_guard<std::mutex> lock(g_stream_mutex);
     stream->id = g_next_stream_id++;
     stream->owned = true;
+    stream->is_default = false;
     g_owned_streams.insert(stream);
   }
   return static_cast<StreamHandle>(stream);
@@ -253,36 +284,40 @@ void StreamDestroy(StreamHandle handle) {
   for (auto& entry : tls_current_streams) {
     if (entry.second == stream) entry.second = nullptr;
   }
+  void* runtime_stream = stream->runtime_stream;
+  if (runtime_stream != nullptr) {
+    // s600_stream_destroy drains the stream's submissions before releasing it.
+    AsyncStreamDestroy(runtime_stream);
+  }
   delete stream;
 }
 
-void StreamSynchronize(StreamHandle handle) {
-  // Phase 0: every op has already completed synchronously. When the runtime
-  // stream API lands, wait on the handle's s600_stream here.
-  (void)handle;
+bool StreamSynchronize(StreamHandle handle) {
+  if (handle == nullptr) return true;
+  // Avoid attaching/opening the runtime stream on blocking-copy paths while
+  // no async work was ever enqueued (FLAGOS_S600_ASYNC=0 default).
+  if (!AsyncEnabled() && !AsyncWorkPending()) return true;
+  auto* stream = static_cast<::Stream*>(handle);
+  void* runtime_stream = RuntimeStreamFor(stream);
+  if (runtime_stream == nullptr) return true;
+  const bool ok = AsyncStreamSync(runtime_stream);
+  if (ok && stream->is_default) {
+    // The default stream owns every async submission in Phase 1; its sync also
+    // completes any deferred copy-path output copy-outs.
+    AsyncClearPending();
+  }
+  return ok;
 }
 
 bool StreamQuery(StreamHandle handle) {
-  // Phase 0: a stream is never busy once observed.
+  // libs600ops exposes no stream-status query; the core queue is FIFO and every
+  // submitted task is accounted for by stream sync. Report "complete" as the
+  // other stream layers do when the runtime cannot answer.
   (void)handle;
   return true;
 }
 
-void DeviceSync() {
-  // Phase 0: no queued work. Once the runtime API lands this becomes
-  // s600_ctx_sync(ctx) (all streams), not just a per-stream loop.
-  std::vector<StreamHandle> streams;
-  {
-    std::lock_guard<std::mutex> lock(g_stream_mutex);
-    for (const auto& entry : g_default_streams) {
-      streams.push_back(static_cast<StreamHandle>(entry.second));
-    }
-    for (auto* stream : g_owned_streams) {
-      streams.push_back(static_cast<StreamHandle>(stream));
-    }
-  }
-  for (StreamHandle stream : streams) StreamSynchronize(stream);
-}
+bool DeviceSync() { return AsyncCtxSync(); }
 
 EventHandle EventCreate() {
   auto* event = new ::Event();
@@ -303,12 +338,13 @@ void EventRecord(EventHandle handle, StreamHandle stream) {
   event->recorded = true;
 }
 
-void EventSynchronize(EventHandle handle) {
+bool EventSynchronize(EventHandle handle) {
   auto* event = static_cast<::Event*>(handle);
-  if (event == nullptr || !event->recorded) return;
+  if (event == nullptr || !event->recorded) return true;
   if (event->stream != nullptr) {
-    StreamSynchronize(static_cast<StreamHandle>(event->stream));
+    return StreamSynchronize(static_cast<StreamHandle>(event->stream));
   }
+  return true;
 }
 
 bool EventQuery(EventHandle handle) {
@@ -331,10 +367,27 @@ void StreamSync(const char* reason) {
   if (!debug && !async) return;
   if (debug) RecordSync(reason);
   if (async) {
-    int device = 0;
-    if (::GetDevice(&device) != Success) device = 0;
-    StreamSynchronize(CurrentStream(device));
+    // Single hardware queue: a ctx-wide sync is the conservative wait for
+    // every sync-first/host-touching op and also completes any deferred
+    // copy-path output copy-outs.
+    TORCH_CHECK(DeviceSync(), "s600ops: DeviceSync failed during StreamSync(",
+                reason != nullptr ? reason : "(null)", ")");
   }
+}
+
+void* CurrentRuntimeStream() {
+  StreamHandle handle = CurrentStream();
+  if (handle == nullptr) return nullptr;
+  return RuntimeStreamFor(static_cast<::Stream*>(handle));
+}
+
+bool AsyncActiveForCurrent() {
+  if (!AsyncEnabled()) return false;
+  if (!AsyncRuntimeAvailable()) return false;
+  const StreamHandle current = CurrentStream();
+  const StreamHandle def = DefaultStream();
+  if (current != def) return false;
+  return RuntimeStreamFor(static_cast<::Stream*>(current)) != nullptr;
 }
 
 std::vector<std::pair<std::string, uint64_t>> AsyncDebugStats() {

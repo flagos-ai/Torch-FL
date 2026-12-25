@@ -35,6 +35,7 @@
 
 #include <ATen/core/Tensor.h>
 #include <c10/core/Scalar.h>
+#include <flagos.h>
 
 #include <cstdint>
 #include <mutex>
@@ -76,10 +77,43 @@ at::Tensor PowTensorScalar(const at::Tensor& self, const at::Scalar& exponent);
 
 // Library/context access for the hand-written companion kernels (s600_mm.cc).
 // The caller must hold RuntimeMutex() around LibraryHandle()/RuntimeContext()
-// and around any libs600ops call that uses the shared s600_ctx.
-std::mutex& RuntimeMutex();
+// and around any libs600ops call that uses the shared s600_ctx. Recursive so a
+// sync hook (which may drain the runtime) can be called from a path that
+// already holds it.
+std::recursive_mutex& RuntimeMutex();
 void* LibraryHandle();
 void* RuntimeContext();
+
+// Async runtime bridge used by s600_stream.cc. Each returns false / nullptr
+// when the loaded libs600ops predates the async stream API, so stream creation
+// falls back to the Phase 0 placeholder tokens and the ops stay synchronous.
+bool AsyncRuntimeAvailable();
+void* AsyncStreamCreate();
+bool AsyncStreamDestroy(void* stream);
+bool AsyncStreamSync(void* stream);
+bool AsyncCtxSync();
+// Drop the pending copy-path output ranges once a ctx/stream sync has drained
+// them (called by s600_stream.cc after a successful sync).
+void AsyncClearPending();
+bool AsyncWorkPending();
+
+// Diagnostics for Phase 1: async submission counters plus the runtime's
+// s600_get_cache_stats() (task/binding budget pressure). Returns false when
+// the loaded libs600ops has no cache-stats symbol; the counters are still set.
+struct RuntimeAsyncStats {
+  uint64_t ext_submits = 0;
+  uint64_t copy_submits = 0;
+  uint64_t dependency_syncs = 0;
+  uint64_t fallbacks = 0;
+  uint64_t hits = 0;
+  uint64_t misses = 0;
+  uint64_t task_evictions = 0;
+  uint64_t rebinds = 0;
+  uint64_t ntasks = 0;
+  uint32_t nsessions = 0;
+};
+FLAGOS_EXPORT bool RuntimeGetStats(RuntimeAsyncStats* out);
+FLAGOS_EXPORT void RuntimeResetStats();
 
 }  // namespace s600
 }  // namespace bpu

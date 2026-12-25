@@ -101,7 +101,7 @@ at::Tensor MeanDimImpl(const at::Tensor& self,
   TORCH_CHECK(cols > 0, "s600ops: mean.dim on a zero-width last dim");
   const int r = AsInt(rows, "rows", src);
   const int c = AsInt(cols, "cols", src);
-  std::lock_guard<std::mutex> lock(s600::RuntimeMutex());
+  std::lock_guard<std::recursive_mutex> lock(s600::RuntimeMutex());
   ReduceFn reduce =
       Resolve<ReduceFn>("s600_vpu_reduce_f32", "mean.dim");
   int rc = reduce(s600::RuntimeContext(), "mean", r, c,
@@ -135,7 +135,7 @@ at::Tensor SoftmaxImpl(const at::Tensor& self, int64_t dim,
               "shape ", self.sizes());
   const int r = AsInt(rows, "rows", src);
   const int c = AsInt(cols, "cols", src);
-  std::lock_guard<std::mutex> lock(s600::RuntimeMutex());
+  std::lock_guard<std::recursive_mutex> lock(s600::RuntimeMutex());
   SoftmaxFn softmax = Resolve<SoftmaxFn>(
       "s600_vpu_row_softmax_f32", safe ? "_safe_softmax" : "_softmax");
   int rc = softmax(s600::RuntimeContext(), r, c,
@@ -172,7 +172,7 @@ at::Tensor BmmImpl(const at::Tensor& self, const at::Tensor& mat2) {
   const int Mi = AsInt(M, "M", a);
   const int Ki = AsInt(K, "K", a);
   const int Ni = AsInt(N, "N", a);
-  std::lock_guard<std::mutex> lock(s600::RuntimeMutex());
+  std::lock_guard<std::recursive_mutex> lock(s600::RuntimeMutex());
   const float* a_ptr = static_cast<const float*>(a.const_data_ptr());
   const float* b_ptr = static_cast<const float*>(b.const_data_ptr());
   float* out_ptr = static_cast<float*>(out.data_ptr());

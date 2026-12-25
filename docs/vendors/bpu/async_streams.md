@@ -5,8 +5,8 @@ Python adapter / `StreamSync` hook + debug counters / `BlockingCopyGuard` BPU
 drain / conservative events). No op is enqueued asynchronously yet;
 `FLAGOS_S600_ASYNC=0` is the default and the synchronous path is unchanged.
 
-The runtime (`s600-ops`) async API draft has been received after the initial
-audit: single hardware core with a globally ordered queue (multiple streams are
+The runtime (`s600-ops`) async API has landed (`cf4d2f7`):
+single hardware core with a globally ordered queue (multiple streams are
 logical and serialise on the hardware), process-wide image latch, `TRIG_TASK`
 async enqueue, and:
 
@@ -22,11 +22,9 @@ int  s600_run_async(s600_stream *st, const s600_kernel_t *k,
                     void *const *inputs, size_t n, void *out, size_t out_size);
 ```
 
-The names may still change slightly; Phase 0 deliberately keeps the torch-side
-registry independent so only `s600_stream.cc` needs to swap the placeholder
-stream/event bodies for runtime calls. A same-task handle cannot be submitted
-concurrently: in-flight reuse needs an idle duplicate binding or a wait, which
-is why the async copy ring (`s600_run_async`) matters for decode.
+**Phase 1 is wired against this API** (see §8). A same-task handle cannot be
+submitted concurrently: in-flight reuse needs an idle duplicate binding or a
+wait, which is why the async copy ring (`s600_run_async`) matters for decode.
 
 ## 1. Current state
 
@@ -390,3 +388,107 @@ be overlapped:
    or will they remain synchronous and act as barriers?
 5. Is a single device queue acceptable for all torch streams initially, or
    will there be multiple independent queues?
+
+## 8. Phase 1 implementation and measurements
+
+### 8.1 Stream bridge
+
+- `s600_stream.cc` now owns the runtime stream handle per torch stream:
+  default/owned streams call `s600_stream_create(ctx)` lazily (through
+  `Runtime::CreateAsyncStream`, so `s600_ctx` stays owned by the BPU backend);
+  `StreamSynchronize` calls `s600_stream_sync`; `DeviceSync` calls
+  `s600_ctx_sync`; `EventSynchronize` waits the event's recorded stream;
+  `StreamWaitEvent` conservatively waits the producer stream. All of this is a
+  no-op when the loaded libs600ops lacks the optional async symbols.
+- `StreamSync(reason)` (the sync-first hook) drains the context with
+  `s600_ctx_sync` when `FLAGOS_S600_ASYNC=1`. The runtime has one global FIFO
+  queue and one hardware core, so this is the conservative wait for host
+  accesses and guarantees deferred copy-path outputs are materialised; it is
+  also what keeps a sync-first op on a non-default torch stream from reading a
+  pending default-stream result. With `FLAGOS_S600_ASYNC=0` it is still a
+  no-op.
+- `FLAGOS_S600_ASYNC=1` async-enables only:
+  - `RunElementwise` with no broadcast/derived/`nullptr` scratch (every input
+    passes `CanUseDirectly` with scale 1.0), no host fast path, no workspace,
+    on the default torch stream;
+  - `BinaryScalar` on f32/f16 with a direct `self` and a cached immutable
+    scalar buffer (the first fill of the scalar buffer syncs inside
+    `ScalarBuffer`, later uses enqueue);
+  - the `PowTensorScalar` fast paths that lower to `RunElementwise` (e=2/3/-2,
+    etc.); e=0/non-integer fills and e=1 clone stay sync-first.
+  Everything else (scratch/broadcast elementwise, host small ops, copies,
+  `_to_copy`, TAE mm/bmm, VPU reduce/softmax, int/bool binary) calls
+  `StreamSync` first.
+- Copy path: `s600_run_async` copies inputs into its ring at enqueue but writes
+  the caller output only when the runtime drains at sync. The Runtime keeps
+  `pending_copy_out_` ranges and drains before any later async submission whose
+  input or output overlaps them, so a copy output is never consumed as a
+  host-copied input or reused as an output while stale. Ext path:
+  `s600_run_ext_async` with `clean_mask` = every present buffer and
+  `invalidate_mask` = every OUT buffer (same cache-maintenance semantics as
+  `s600_run_ext`); ext→ext chains rely on the runtime's FIFO ordering and add
+  their output to `pending_ext_out_` so a later copy-path enqueue (which
+  host-copies inputs at enqueue) drains first. Both pending lists are cleared
+  on a successful `s600_ctx_sync`/`StreamSync`; the runtime also drains
+  internally on image changes.
+- `CachingDeviceAllocator` keeps per-stream pools; `at::empty` outputs are
+  unchanged. Copy outputs are protected by the pending-range checks above; a
+  raw zero-copy consumer (e.g. `_device_view` / numpy over mapped memory) is
+  not a monitored host access and must follow an explicit sync.
+- Diagnostics: `FLAGOS_S600_ASYNC_DEBUG=1` still reports `StreamSync` counts by
+  reason; `_C._s600_runtime_stats()` also returns `ext_submits`,
+  `copy_submits`, `dependency_syncs`, `fallbacks` and the runtime's cumulative
+  `s600_get_cache_stats()` fields (`hits`, `misses`, `rebinds`,
+  `task_evictions`, `ntasks`, `nsessions`).
+
+### 8.2 Qwen3-0.6B measurements (board, `cf4d2f7`, clean env)
+
+Interleaved runs, one process per mode, `bench` script with 3 warm prefills
+and 5 decode steps (median):
+
+| mode | first prefill | warm prefill (median) | decode model (median) |
+|---|---|---|---|
+| `FLAGOS_S600_ASYNC=0` | 1.666 s | 0.946 s | 569.4 ms |
+| `FLAGOS_S600_ASYNC=1` | 1.604 s | 0.943 s | 547.8 ms |
+
+Logits for prefill and first decode were bit-identical between the two modes
+(`max_abs = 0.0`, argmax 13 / 576); strict probe async=1 and async=0 both:
+`error: None`, 147 native rows / 0 non-native, tokens `[13, 576, 11652, 374]`,
+`top1 13/576`, no `cpu_fallback`. Full `tests/unit/bpu/` passes in both modes
+(348 passed, 15 skipped).
+
+`FLAGOS_S600_ASYNC_DEBUG=1` (async=1, Qwen3):
+
+- prefill: 3111 sync hook calls. Top: `blocking_copy` 962, `fill_scratch` 652,
+  `elementwise` 510 (was 906 with async=0), `mm` 197, `strided_copy` 168,
+  `mean` 113, `small_op:cat` 113, `small_op:fill` 84, `bmm` 56,
+  `null_scratch` 56, `small_op:scalar_tensor` 56, `scalar_binary` 28,
+  `small_op:ones/tril/where` 28 each, `softmax` 28. `pow_scalar` and
+  `scalar_cache_fill` drop out of the per-op list (the first scalar fill is
+  the only `scalar_cache_fill`).
+- decode (2 steps): 5559 hook calls. Top: `blocking_copy` 1706,
+  `fill_scratch` 1360, `elementwise` 1076 (was 1812), `mm` 394, `mean` 226,
+  `small_op:cat` 226, `strided_copy` 224, `bmm` 112, `null_scratch` 112,
+  `scalar_binary` 56, `softmax` 56.
+- Async submissions in one benchmark process: `ext_submits=1236`,
+  `copy_submits=2440`, `dependency_syncs=0`, `fallbacks=0`. The runtime cache
+  reported `ntasks=900` (at the 900-task budget), `task_evictions=4861`,
+  `rebinds=269`, `nsessions=55` — the same counters as async=0 on this run;
+  task-budget pressure is real but async mode did not add evictions.
+
+### 8.3 Remaining barriers (Phase 2/3 candidates)
+
+1. `blocking_copy` (962 prefill / 1706 decode-2-step): `_to_copy`
+   f16↔f32 host round-trips dominate; a device cast kernel would remove them.
+2. `fill_scratch` (652 / 1360): broadcast/non-contiguous/derived operands.
+   Needs a persistent zero/one scratch and a deferred-free broadcast scratch
+   pool (Phase 2).
+3. Library calls remain sync-first: `mm` (197 / 394), `mean` (113 / 226),
+   `bmm` (56 / 112), `softmax` (28 / 56), plus TAE/VPU stream-aware APIs.
+4. Host small ops (`cat`, `fill`, `where`, `tril`, `ones`,
+   `scalar_tensor`, `argmax`) and `strided_copy` (expanded clone) remain
+   sync-first by design.
+5. Copy path only overlaps when its deferred output is not consumed before a
+   sync; a copy→ext or copy→copy chain drains first via `async_dependency`
+   (zero occurrences in the Qwen3 run above, but the guard is required for
+   correctness).
