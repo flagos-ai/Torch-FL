@@ -6,6 +6,9 @@
 #include <c10/core/GradMode.h>
 #include <c10/core/impl/LocalDispatchKeySet.h>
 #include "python_op_caller.h"
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+#include "host_program.h"
+#endif
 
 namespace at::native::flagos {
 
@@ -13,6 +16,10 @@ namespace at::native::flagos {
 // Autograd keys while it redispatches. The compiled host may run in that
 // region even if GradMode remains enabled for the caller.
 inline bool NativeSourceCanRun() {
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  // Explicit inference capture observes the published FlagGems host on a miss.
+  if (PreferHostPrograms()) return false;
+#endif
   return !c10::GradMode::is_enabled() ||
       c10::impl::tls_is_dispatch_keyset_excluded(c10::autograd_dispatch_keyset);
 }

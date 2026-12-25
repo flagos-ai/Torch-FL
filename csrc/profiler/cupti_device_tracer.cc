@@ -352,7 +352,9 @@ struct DeviceOccupancyProps {
   int warp_size = 0;
   int max_threads_per_sm = 0;
 #if defined(FLAGOS_HAVE_CUDA_OCCUPANCY)
-  cudaOccDeviceProp occ_prop;
+  // Older toolkits omit some shared-memory fields. Keep their defaults
+  // under FUNC_SHMEM_LIMIT_DEFAULT without naming version-specific members.
+  cudaOccDeviceProp occ_prop{};
 #endif
 };
 
@@ -430,12 +432,6 @@ DeviceOccupancyProps queryDeviceOccupancyProps(int device) {
   props.occ_prop.sharedMemPerBlock = static_cast<size_t>(shmem_per_block);
   props.occ_prop.sharedMemPerMultiprocessor = static_cast<size_t>(shmem_per_sm);
   props.occ_prop.numSms = sm_count;
-  // Left at the default-constructed 0: neither affects the result under
-  // FUNC_SHMEM_LIMIT_DEFAULT, confirmed by a sweep over 2700 (blockSize,
-  // registers, static/dynamic shared memory) combinations in which varying both
-  // changed nothing.
-  props.occ_prop.sharedMemPerBlockOptin = 0;
-  props.occ_prop.reservedSharedMemPerBlock = 0;
 
   props.sm_count = sm_count;
   props.warp_size = warp_size;
