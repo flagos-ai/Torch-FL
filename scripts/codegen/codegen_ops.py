@@ -2222,6 +2222,8 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        elif op == "mean":
+            prelude += "  if (self.numel() == 0) return EmptyMean(self, {}, dtype);\n"
         elif op == "mean.dim":
             # Use reduction metadata for empty inputs. If the result has
             # elements, each corresponds to a reduction over an empty slice.
@@ -2236,14 +2238,8 @@ def gen_flaggems_python_kernel(
                 "#endif\n"
                 "  const auto dim_mask = at::native::make_dim_mask(dim, self.dim());\n"
                 "  if (self.numel() == 0) {\n"
-                "    const auto output_dtype = dtype.value_or(self.scalar_type());\n"
-                '    TORCH_CHECK(c10::isFloatingType(output_dtype) || c10::isComplexType(output_dtype), "mean(): input or output dtype must be floating point or complex");\n'
                 "    const auto shape = at::native::shape_from_dim_mask(self, dim_mask, keepdim);\n"
-                "    auto result = at::empty(shape, self.options().dtype(output_dtype));\n"
-                "    if (result.numel() == 0) return result;\n"
-                "    const auto nan = std::numeric_limits<double>::quiet_NaN();\n"
-                "    return result.fill_(c10::isComplexType(output_dtype)\n"
-                "        ? at::Scalar(c10::complex<double>(nan, nan)) : at::Scalar(nan));\n"
+                "    return EmptyMean(self, shape, dtype);\n"
                 "  }\n"
                 "#if defined(FLAGOS_NATIVE_HOSTS)\n"
                 "  at::DimVector full_dims;\n"
@@ -2268,6 +2264,11 @@ def gen_flaggems_python_kernel(
                 "  const auto output_dtype = dtype.value_or(self.scalar_type());\n"
                 '  TORCH_CHECK(c10::isFloatingType(output_dtype) || c10::isComplexType(output_dtype), "mean(): input or output dtype must be floating point or complex");\n'
                 "#endif\n"
+            )
+        elif op == "var_mean.correction":
+            prelude += (
+                "  if (self.numel() == 0)\n"
+                "    return EmptyVarMean(self, dim, correction, keepdim);\n"
             )
         elif op == "linalg_vector_norm":
             prelude += (
@@ -4298,7 +4299,9 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("constant_pad_nd", "functional_pure", set()),
         ("cosh.out", "out_variant_gemskwout", {"out"}),
         ("convolution_overrideable", "functional_pure", set()),
+        ("mean", "functional_pure", {"dtype"}),
         ("mean.dim", "functional_pure", {"dtype"}),
+        ("var_mean.correction", "tuple_return", {"correction", "keepdim"}),
         *((op, "tuple_return", set()) for op in _LSTM_CELL_COMPOSITIONS),
         ("linalg_vector_norm", "functional_pure", {"dtype"}),
         ("mm.out", "out_variant_gemskwout", {"out"}),
@@ -4406,7 +4409,9 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "constant_pad_nd": "constant_pad_nd",
                 "cosh.out": "cosh_out",
                 "convolution_overrideable": "convolution_overrideable",
+                "mean": "mean",
                 "mean.dim": "mean_dim",
+                "var_mean.correction": "var_mean",
                 "min": "min",
                 "linalg_vector_norm": "vector_norm",
                 "mm.out": "mm_out",
