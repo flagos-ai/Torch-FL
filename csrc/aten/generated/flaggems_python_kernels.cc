@@ -4,6 +4,7 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <ATen/ops/_euclidean_dist_native.h>
 #include <c10/util/safe_numerics.h>
 #include <ATen/native/Padding.h>
 #include <ATen/DimVector.h>
@@ -190,6 +191,9 @@ at::Tensor PrivEmbeddingBagPerSampleWeightsBackwardKernelPython(const at::Tensor
 
 static TypedSourceSlot PrivEuclideanDistFnSource("aten::_euclidean_dist", "flag_gems._euclidean_dist", "eb1cb732272681a2fa60a3221a9bd2860dd3c169c9482b763e60a587ce9c379a", "{\"abi\": \"eb1cb732272681a2fa60a3221a9bd2860dd3c169c9482b763e60a587ce9c379a\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems._euclidean_dist\", \"op\": \"aten::_euclidean_dist\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor PrivEuclideanDistKernelPython(const at::Tensor & x1, const at::Tensor & x2) {
+  if (x1.dim() > 2 || x2.dim() > 2) {
+    return at::native::_euclidean_dist(x1, x2);
+  }
   auto result = PrivEuclideanDistFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems._euclidean_dist", {x1, x2}); }, static_cast<const at::Tensor&>(x1), static_cast<const at::Tensor&>(x2));
   UnboxToFlagos(result);
   return result;
@@ -905,9 +909,46 @@ at::Tensor AminKernelPython(const at::Tensor & self, at::IntArrayRef dim, bool k
 
 static TypedSourceSlot AminmaxFnSource("aten::aminmax", "flag_gems.aminmax", "0c6d53ba8c586ffda5206ca8fe9be6b53da0b329c4befea3c9e7a9e414791bea", "{\"abi\": \"0c6d53ba8c586ffda5206ca8fe9be6b53da0b329c4befea3c9e7a9e414791bea\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<int64_t>\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.aminmax\", \"op\": \"aten::aminmax\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor> AminmaxKernelPython(const at::Tensor & self, ::std::optional<int64_t> dim, bool keepdim) {
-  auto result = AminmaxFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems.aminmax", {self, dim, keepdim}, 2); }, static_cast<const at::Tensor&>(self), static_cast<const ::std::optional<int64_t>&>(dim), static_cast<const bool&>(keepdim));
+  const auto reduction_dim = dim ? std::optional<int64_t>(at::maybe_wrap_dim(*dim, self.dim()))
+                                 : std::nullopt;
+  if (reduction_dim) {
+    at::native::zero_numel_check_dims(self, *reduction_dim, "aminmax");
+    if (self.dim() == 0) {
+      TORCH_CHECK(!self.is_complex(), "aminmax not implemented for ", self.scalar_type());
+      return {self.clone(), self.clone()};
+    }
+    if (self.numel() == 0) {
+      const auto shape = at::meta::get_reduction_shape(self, *reduction_dim, keepdim);
+      return {at::empty(shape, self.options()), at::empty(shape, self.options())};
+    }
+  }
+  const bool global_nonempty = !reduction_dim && self.numel() != 0;
+  at::Tensor packed;
+  if (global_nonempty && !self.is_contiguous()) {
+    packed = at::empty(self.sizes(), self.options());
+    bool copied = false;
+#if defined(FLAGOS_GEMS_DEVICE_COPY)
+    // The published same-dtype Long copy can also pack FP64 storage.
+    const bool copy_bits = self.scalar_type() == at::kDouble && !self.is_neg();
+    copied = TryGemsDeviceCopy(copy_bits ? self.view(at::kLong) : self,
+                              copy_bits ? packed.view(at::kLong) : packed);
+#endif
+    if (!copied) packed.copy_(self);
+  }
+  const auto& reduction_input = packed.defined() ? packed : self;
+  auto result = AminmaxFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems.aminmax", {reduction_input, reduction_dim, keepdim}, 2); }, static_cast<const at::Tensor&>(reduction_input), static_cast<const ::std::optional<int64_t>&>(reduction_dim), static_cast<const bool&>(keepdim));
   UnboxToFlagos(result[0]);
   UnboxToFlagos(result[1]);
+  if (reduction_dim && self.numel() != 0 && self.is_floating_point()) {
+#if defined(USE_ASCEND)
+    const auto nan_mask = at::ne(reduction_input, reduction_input);
+#else
+    const auto nan_mask = at::isnan(reduction_input);
+#endif
+    const auto has_nan = at::any(nan_mask, *reduction_dim, keepdim);
+    const auto nan = at::full({}, std::numeric_limits<double>::quiet_NaN(), self.options());
+    return {at::where(has_nan, nan, result[0]), at::where(has_nan, nan, result[1])};
+  }
   return {result[0], result[1]};
 }
 
@@ -920,7 +961,7 @@ at::Tensor AngleKernelPython(const at::Tensor & self) {
 
 static TypedSourceSlot AnyFnSource("aten::any", "flag_gems.any", "b503a66f726a79002af2cf9d064c07d715950ae8dd5160cff717e14db2f95d86", "{\"abi\": \"b503a66f726a79002af2cf9d064c07d715950ae8dd5160cff717e14db2f95d86\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.any\", \"op\": \"aten::any\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AnyKernelPython(const at::Tensor & self) {
-#if defined(USE_DCU)
+#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA)
   if (self.numel() == 0) {
     auto mask = at::native::make_dim_mask(std::nullopt, self.dim(), true);
     auto shape = at::native::shape_from_dim_mask(self, mask, false);
@@ -935,7 +976,7 @@ at::Tensor AnyKernelPython(const at::Tensor & self) {
 
 static TypedSourceSlot AnyDimFnSource("aten::any.dim", "flag_gems.any_dim", "8721580fb6f17f487c034e58c0cc11965b6ee9d8d5b3d971a425d26581defd69", "{\"abi\": \"8721580fb6f17f487c034e58c0cc11965b6ee9d8d5b3d971a425d26581defd69\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.any_dim\", \"op\": \"aten::any.dim\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AnyDimKernelPython(const at::Tensor & self, int64_t dim, bool keepdim) {
-#if defined(USE_DCU)
+#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA)
   if (self.numel() == 0) {
     auto mask = at::native::make_dim_mask(at::IntArrayRef(dim), self.dim(), true);
     auto shape = at::native::shape_from_dim_mask(self, mask, keepdim);
@@ -950,7 +991,7 @@ at::Tensor AnyDimKernelPython(const at::Tensor & self, int64_t dim, bool keepdim
 
 static TypedSourceSlot AnyDimsFnSource("aten::any.dims", "flag_gems.any_dims", "f4dc575594897fd21d5dcdb2cc9aa58de7c18e12b06244d73addfa246fe9d2c3", "{\"abi\": \"f4dc575594897fd21d5dcdb2cc9aa58de7c18e12b06244d73addfa246fe9d2c3\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::OptionalIntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.any_dims\", \"op\": \"aten::any.dims\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AnyDimsKernelPython(const at::Tensor & self, at::OptionalIntArrayRef dim, bool keepdim) {
-#if defined(USE_DCU)
+#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA)
   if (self.numel() == 0) {
     auto mask = at::native::make_dim_mask(dim, self.dim(), true);
     auto shape = at::native::shape_from_dim_mask(self, mask, keepdim);
@@ -2881,7 +2922,7 @@ at::Tensor GatherKernelPython(const at::Tensor & self, int64_t dim, const at::Te
 }
 static TypedSourceSlot IndexSelectFnSource("aten::index_select", "flag_gems.index_select", "af78f329cf01652caea1a4449340142c3e8cbead1efd1eab03b287ae65b35849", "{\"abi\": \"af78f329cf01652caea1a4449340142c3e8cbead1efd1eab03b287ae65b35849\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.index_select\", \"op\": \"aten::index_select\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor IndexSelectKernelPython(const at::Tensor & self, int64_t dim, const at::Tensor & index) {
-#if (defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_METAX)) && defined(FLAGOS_NATIVE_HOSTS)
+#if (defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_ILUVATAR)) && defined(FLAGOS_NATIVE_HOSTS)
   dim = at::maybe_wrap_dim(dim, self.dim());
   TORCH_CHECK_INDEX(index.dim() <= 1, "index_select(): index must be a vector");
   TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,
@@ -4302,7 +4343,7 @@ static TypedSourceSlot NllLossForwardFnSource("aten::nll_loss_forward", "flag_ge
 
 static TypedSourceSlot NonzeroFnSource("aten::nonzero", "flag_gems.nonzero", "93ab30f762b178906fe086c4e9a6b202461bde0b3fa79e4eac7efb944e84a15e", "{\"abi\": \"93ab30f762b178906fe086c4e9a6b202461bde0b3fa79e4eac7efb944e84a15e\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.nonzero\", \"op\": \"aten::nonzero\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor NonzeroKernelPython(const at::Tensor & self) {
-#if defined(USE_DCU)
+#if defined(USE_DCU) || defined(USE_MUSA)
   if (self.numel() == 0) return at::empty({0, self.dim()}, self.options().dtype(at::kLong));
 #endif
   auto result = NonzeroFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.nonzero", {self}); }, static_cast<const at::Tensor&>(self));
@@ -7242,6 +7283,73 @@ at::Tensor RandnGeneratorAdapter(at::IntArrayRef size, ::std::optional<at::Gener
   return CallPythonOp_Generic("torch_fl.compat.flaggems.random.fill_randn", {out, seed});
 }
 REGISTER_IMPL_TO_DISPATCHER(RandnGeneratorFn, randn_generator_dispatcher, Backend::kFlagGems, RandnGeneratorAdapter)
+} // namespace at::native::flagos
+#endif
+#if defined(FLAGOS_FLAGGEMS_PYTHON)
+#include <ATen/MemoryOverlap.h>
+#include <ATen/native/CPUFallback.h>
+#include <ATen/native/Resize.h>
+#include <ATen/ops/aminmax_meta.h>
+#include <ATen/ops/aminmax_ops.h>
+#include "../fallback.h"
+namespace at::native::flagos {
+namespace {
+struct AminmaxOutMeta final : at::meta::structured_aminmax {
+  at::Tensor& min;
+  at::Tensor& max;
+  AminmaxOutMeta(at::Tensor& min, at::Tensor& max) : min(min), max(max) {}
+  const at::Tensor& maybe_get_output(int64_t index) override { return index == 0 ? min : max; }
+  void set_output_raw_strided(int64_t index, at::IntArrayRef sizes, at::IntArrayRef,
+                              at::TensorOptions options, at::DimnameList) override {
+    auto& out = index == 0 ? min : max;
+    TORCH_CHECK(out.dtype() == options.dtype(), "Expected out tensor to have dtype ",
+                options.dtype(), ", but got ", out.dtype(), " instead");
+    TORCH_CHECK(out.device() == options.device(), "Expected out tensor to have device ",
+                options.device(), ", but got ", out.device(), " instead");
+    at::native::resize_output(out, sizes);
+  }
+};
+
+bool AminmaxOutputsOverlap(const at::Tensor& min, const at::Tensor& max) {
+  if (!min.is_alias_of(max)) return false;
+  const auto overlap = at::get_overlap_status(min, max);
+  if (overlap == at::MemOverlapStatus::Full || overlap == at::MemOverlapStatus::Partial) return true;
+  if (overlap != at::MemOverlapStatus::TooHard || min.numel() == 0 || max.numel() == 0 ||
+      min.dtype() != max.dtype()) return false;
+  const auto offset = max.storage_offset() - min.storage_offset();
+  if (offset == 0) return true;
+  // Equal-stride vectors overlap only when their storage positions align.
+  if (min.dim() == 1 && max.dim() == 1 && min.stride(0) == max.stride(0) && min.stride(0) > 0) {
+    const auto distance = offset > 0 ? offset : -offset;
+    return distance % min.stride(0) == 0 &&
+           distance / min.stride(0) < (offset > 0 ? min.numel() : max.numel());
+  }
+  return false;
+}
+}
+::std::tuple<at::Tensor &,at::Tensor &> AminmaxOutAdapter(const at::Tensor & self, ::std::optional<int64_t> dim, bool keepdim, at::Tensor & min, at::Tensor & max) {
+  const auto overlapping_out = [&] {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::aminmax_out>::call(
+        self, dim, keepdim, min, max);
+  };
+  // Dimensioned overlapping destinations depend on store order in the native kernel.
+  if (dim && AminmaxOutputsOverlap(min, max)) return overlapping_out();
+  AminmaxOutMeta meta(min, max);
+  meta.meta(self, dim, keepdim);
+  if (self.numel() == 0) return {min, max};
+  if (dim && AminmaxOutputsOverlap(min, max)) return overlapping_out();
+  at::assert_no_internal_overlap(min);
+  at::assert_no_internal_overlap(max);
+  if (dim) {
+    at::assert_no_partial_overlap(min, self);
+    at::assert_no_partial_overlap(max, self);
+  }
+  auto [low, high] = aminmax_dispatcher(self, dim, keepdim);
+  if (!TryGemsDeviceCopy(low, min)) min.copy_(low);
+  if (!TryGemsDeviceCopy(high, max)) max.copy_(high);
+  return {min, max};
+}
+REGISTER_IMPL_TO_DISPATCHER(AminmaxOutFn, aminmax_out_dispatcher, Backend::kFlagGems, AminmaxOutAdapter)
 } // namespace at::native::flagos
 #endif
 // END GENERATED FLAGGEMS OUT ADAPTERS
