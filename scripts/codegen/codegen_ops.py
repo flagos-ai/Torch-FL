@@ -1681,6 +1681,34 @@ def gen_flaggems_python_kernel(
                 f"    return CopyClampInplaceResult(self, result, {str(tensor_bounds).lower()});\n"
                 "  }\n"
             )
+        if op == "kthvalue":
+            prelude += (
+                "  if (self.dim() && self.numel()) {\n"
+                "    const auto axis = at::maybe_wrap_dim(dim, self.dim());\n"
+                "    const auto width = self.size(axis);\n"
+                "    constexpr int64_t topk_chunk = 1024;\n"
+                "    constexpr int64_t triton_tile_limit = 1 << 20;\n"
+                "    // The published topk grows its tile for large k and merges\n"
+                "    // one candidate set per chunk. Use the tiled sort before either grows too large.\n"
+                "    if (width >= 4096 && k > 0 && k <= width &&\n"
+                "        (k > topk_chunk || (width - 1) / topk_chunk + 1 > triton_tile_limit / k)) {\n"
+                '      TORCH_CHECK(!self.is_complex() && self.scalar_type() != at::kBool, "kthvalue is not implemented for ", self.scalar_type());\n'
+                "      auto packed = at::native::movedim(self, axis, -1).contiguous();\n"
+                "      if (packed.is_floating_point()) {\n"
+                "        // The radix sorter orders bit patterns. Give every NaN a key after +inf.\n"
+                "        const auto nan = at::full({}, std::numeric_limits<double>::quiet_NaN(), packed.options());\n"
+                "        packed = at::where(packed.isnan(), nan, packed);\n"
+                "      }\n"
+                "      auto [values, indices] = at::sort(packed, std::optional<bool>{true}, -1, false);\n"
+                "      const auto select_rank = [&](const at::Tensor& array) {\n"
+                "        auto result = at::native::movedim(array.narrow(-1, k - 1, 1), -1, axis);\n"
+                "        if (!keepdim) result = result.squeeze(axis);\n"
+                "        return result.clone(at::MemoryFormat::Contiguous);\n"
+                "      };\n"
+                "      return {select_rank(values), select_rank(indices)};\n"
+                "    }\n"
+                "  }\n"
+            )
         if op == "argmax":
             # Published FlagGems uses the unrounded reduction width for the
             # non-inner tile up to 128. Reuse the indexed reduction only when
@@ -4176,6 +4204,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         "#include <ATen/ops/_euclidean_dist_native.h>",
         "#include <ATen/native/layer_norm.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
+        "#include <ATen/ops/movedim_native.h>",
         "#include <ATen/ops/full_native.h>",
         "#include <ATen/ops/result_type.h>",
     ):
@@ -4193,6 +4222,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("any.dim", "functional_pure", set()),
         ("any.dims", "functional_pure", set()),
         ("nonzero", "functional_pure", set()),
+        ("kthvalue", "tuple_return", set()),
         ("topk", "tuple_return", set()),
         ("div.Tensor", "functional_pure", set()),
         ("isin.Tensor_Tensor", "functional_pure", {"assume_unique", "invert"}),
@@ -4296,6 +4326,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "any.dim": "any_dim",
                 "any.dims": "any_dims",
                 "nonzero": "nonzero",
+                "kthvalue": "kthvalue",
                 "topk": "topk",
                 "div.Tensor": "true_divide",
                 "isin.Tensor_Tensor": "isin",
@@ -5251,6 +5282,7 @@ def main():
         "#include <c10/util/bit_cast.h>",
         "#include <ATen/DimVector.h>",
         "#include <ATen/native/Padding.h>",
+        "#include <ATen/ops/movedim_native.h>",
         "#include <ATen/native/Resize.h>",
         "#include <c10/util/safe_numerics.h>",
         "#include <ATen/core/LegacyTypeDispatch.h>",
