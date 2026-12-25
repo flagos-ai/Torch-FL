@@ -1695,6 +1695,54 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        if op in ("exp", "exp_", "exp.out"):
+            helper = "torch_fl.compat.flaggems.exponential.exp_double"
+            prelude += (
+                "  if (self.scalar_type() == at::kDouble) {\n"
+                "#if defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || \\\n"
+                "    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU)\n"
+            )
+            if op == "exp":
+                prelude += (
+                    f'    auto result = CallPythonOp_Generic("{helper}", {{self}});\n'
+                    "    UnboxToFlagos(result);\n"
+                    "    return result;\n"
+                )
+            else:
+                if op == "exp_":
+                    prelude += "    auto& out = self;\n"
+                else:
+                    prelude += (
+                        '    TORCH_CHECK(self.device() == out.device(), "exp: input and out must be on the same device");\n'
+                        '    TORCH_CHECK(c10::canCast(at::kDouble, out.scalar_type()), "exp: result type Double cannot be cast to ", out.scalar_type());\n'
+                        "    at::assert_no_partial_overlap(out, self);\n"
+                    )
+                prelude += "    at::assert_no_internal_overlap(out);\n"
+                if op == "exp.out":
+                    prelude += (
+                        "    at::native::resize_output(out, self.sizes());\n"
+                        "    const auto out_type = out.scalar_type();\n"
+                        "    if (out_type != at::kDouble && out_type != at::kFloat &&\n"
+                        "        out_type != at::kHalf && out_type != at::kBFloat16) {\n"
+                        f'      auto result = CallPythonOp_Generic("{helper}", {{self}});\n'
+                        "      UnboxToFlagos(result);\n"
+                        "      return out.copy_(result);\n"
+                        "    }\n"
+                    )
+                prelude += (
+                    "#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_GEMS_DEVICE_COPY) && \\\n"
+                    "    (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU))\n"
+                    "    if (out.numel() && !out.is_non_overlapping_and_dense()) {\n"
+                    "      // Native pointwise launch needs a dense output. The device copy preserves the view.\n"
+                    "      auto buffer = at::empty(out.sizes(), out.options());\n"
+                    f'      CallPythonOp_Generic("{helper}", {{self, buffer}});\n'
+                    "      if (TryGemsDeviceCopy(buffer, out)) return out;\n"
+                    "    }\n"
+                    "#endif\n"
+                    f'    CallPythonOp_Generic("{helper}", {{self, out}});\n'
+                    "    return out;\n"
+                )
+            prelude += "#endif\n  }\n"
         if op == "relu":
             # FlagGems 5.5 selects zero for NaN. Preserve NaNs and signed zero.
             prelude += (
@@ -3975,6 +4023,9 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("isin.Tensor_Tensor", "functional_pure", {"assume_unique", "invert"}),
         ("div.out", "out_variant_gemsout", set()),
         ("where.self_out", "out_variant_gemsout", set()),
+        ("exp", "functional_pure", set()),
+        ("exp_", "inplace", set()),
+        ("exp.out", "out_variant_gemsout", set()),
         ("erfinv_", "inplace", set()),
         ("addmm", "functional_pure", {"beta", "alpha"}),
         ("addmm.out", "out_variant_gemskwout", {"beta", "alpha", "out"}),
@@ -4068,6 +4119,9 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "isin.Tensor_Tensor": "isin",
                 "div.out": "true_divide_out",
                 "where.self_out": "where_self_out",
+                "exp": "exp",
+                "exp_": "exp_",
+                "exp.out": "exp_out",
                 "erfinv_": "erfinv_",
                 "addmm": "addmm",
                 "addmm.out": "addmm_out",
