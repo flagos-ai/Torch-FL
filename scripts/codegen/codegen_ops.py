@@ -2476,6 +2476,12 @@ def gen_flaggems_python_kernel(
     # Normalize layouts before either the typed or boxed FlagGems call.
     native_names = passed_names[:]
     layout_prelude, layout_names = _dot_contract_prelude(op, args)
+    if op in ("_softmax", "_softmax_backward_data"):
+        # FlagGems writes contiguous offsets into a result allocated like
+        # this operand. Use the same layout for allocation and indexing.
+        operand = "self" if op == "_softmax" else "output"
+        layout_prelude += f"  const auto dense_input = {operand}.contiguous();\n"
+        layout_names[operand] = "dense_input"
     layout_prelude = _metax_tf32_prelude(op) + layout_prelude
     if category == "out_variant_gemsout" and op in _FLAGGEMS_REFLECTION_OUT_DIMS:
         dims = _FLAGGEMS_REFLECTION_OUT_DIMS[op]
@@ -3847,6 +3853,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("index_select", "functional_pure", set()),
         ("logsumexp", "functional_pure", set()),
         ("nll_loss_backward", "functional_pure", set()),
+        ("_softmax", "functional_pure", set()),
+        ("_softmax_backward_data", "functional_pure", {"input_dtype"}),
         ("_log_softmax_backward_data", "functional_pure", {"input_dtype"}),
         ("slice_backward", "functional_pure", set()),
         ("where.self", "functional_pure", set()),
@@ -3933,6 +3941,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "index_select": "index_select",
                 "logsumexp": "logsumexp",
                 "nll_loss_backward": "nll_loss_backward",
+                "_softmax": "softmax",
+                "_softmax_backward_data": "softmax_backward",
                 "_log_softmax_backward_data": "log_softmax_backward",
                 "isinf": "isinf",
                 "slice_backward": "slice_backward",
