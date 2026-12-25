@@ -77,6 +77,10 @@ void StreamSync(const char* reason);
 // Debug counters for FLAGOS_S600_ASYNC_DEBUG.
 FLAGOS_EXPORT std::vector<std::pair<std::string, uint64_t>> AsyncDebugStats();
 FLAGOS_EXPORT void ResetAsyncDebugStats();
+// Subset of StreamSync calls that actually drained pending async work (i.e.
+// AsyncWorkPending() was true), keyed by reason.
+FLAGOS_EXPORT std::vector<std::pair<std::string, uint64_t>> AsyncDrainStats();
+FLAGOS_EXPORT void ResetAsyncDrainStats();
 
 }  // namespace s600
 }  // namespace bpu

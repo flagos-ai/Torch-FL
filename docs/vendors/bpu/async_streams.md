@@ -429,15 +429,19 @@ be overlapped:
   `s600_run_ext`); ext→ext chains rely on the runtime's FIFO ordering and add
   their output to `pending_ext_out_` so a later copy-path enqueue (which
   host-copies inputs at enqueue) drains first. Both pending lists are cleared
-  on a successful `s600_ctx_sync`/`StreamSync`; the runtime also drains
-  internally on image changes.
+  on a successful `s600_ctx_sync`/`StreamSync`. With the arena runtime
+  (`1322fd2`) relaunched kernels stay resident and do **not** drain on kernel
+  switch; only legacy `reloc == NULL` kernels still drain on image changes.
 - `CachingDeviceAllocator` keeps per-stream pools; `at::empty` outputs are
   unchanged. Copy outputs are protected by the pending-range checks above; a
   raw zero-copy consumer (e.g. `_device_view` / numpy over mapped memory) is
   not a monitored host access and must follow an explicit sync.
 - Diagnostics: `FLAGOS_S600_ASYNC_DEBUG=1` still reports `StreamSync` counts by
-  reason; `_C._s600_runtime_stats()` also returns `ext_submits`,
-  `copy_submits`, `dependency_syncs`, `fallbacks` and the runtime's cumulative
+  reason; `_C._s600_async_drain_stats()` reports the subset of those calls that
+  actually found pending async work (`AsyncWorkPending()` was true before the
+  drain), which separates real barriers from no-op hooks;
+  `_C._s600_runtime_stats()` also returns `ext_submits`, `copy_submits`,
+  `dependency_syncs`, `fallbacks` and the runtime's cumulative
   `s600_get_cache_stats()` fields (`hits`, `misses`, `rebinds`,
   `task_evictions`, `ntasks`, `nsessions`).
 
@@ -492,3 +496,82 @@ Logits for prefill and first decode were bit-identical between the two modes
    sync; a copy→ext or copy→copy chain drains first via `async_dependency`
    (zero occurrences in the Qwen3 run above, but the guard is required for
    correctness).
+
+## 9. s600-ops `1322fd2` arena ABI and results
+
+### 9.1 ABI update
+
+`s600-ops 1322fd2` packs every relocated kernel image into one shared 64 MiB
+arena slot and applies its relocation table on first use, so switching kernels
+no longer copies the image or drains the queue. `s600_kernel_t` grew two
+trailing fields:
+
+```c
+typedef struct { uint32_t off; uint32_t kind; } s600_reloc_t;
+/* KernelDesc now ends with: */
+const s600_reloc_t* reloc;
+size_t nreloc;
+```
+
+`csrc/aten/backends/bpu/s600_runtime.cc` mirrors `RelocDesc` and extends
+`KernelDesc`; `static_assert(sizeof(KernelDesc) == 88)` guards the ABI so a
+mismatch fails at compile time instead of letting `s600_vpu_kernel_make_n`
+overrun the stack. The VPU/TAE `make_n` helpers fill `reloc/nreloc`; torch_fl
+leaves them alone. `s600_vpu_image_len` / `S600_VPU_IMAGE_LEN` are unchanged.
+The pending-ext/pending-copy range checks from §8.1 stay in place: they protect
+host-copied copy inputs and deferred copy outputs, and ext→ext chains rely on
+the global FIFO ordering, which the arena preserves across kernels.
+
+### 9.2 Verification and measurements
+
+Board `cf4d2f7` → runtime `1322fd2` (libs600ops.so 3,752,648 B), clean env:
+
+- `pytest tests/unit/bpu/`: async=0 **348 passed, 15 skipped**; async=1
+  **348 passed, 15 skipped**.
+- Strict probe both modes: `error: None`, 147 native / 0 non-native, tokens
+  `[13, 576, 11652, 374]`, top1 13 / 576, no `cpu_fallback`.
+- `bench_prof2` (final build):
+  - async=0: first prefill **1.644 s**, warm prefill **0.988 s**, decode
+    `[621.4, 517.6, 537.1] ms` (steady 517.6–537.1 ms).
+  - async=1: first prefill **1.584 s**, warm prefill **0.944 s**, decode
+    `[577.5, 494.0, 494.9] ms` (steady 494.0–494.9 ms).
+- Longer in-process benchmark (3 warm prefills, 5 decode steps, medians):
+  - async=0: first **1.635 s**, warm **0.906 s**, decode **527.0 ms**.
+  - async=1: first **1.580 s**, warm **0.900 s**, decode **494.9 ms**.
+  - Prefill/first-decode logits are still **bit-identical** (`max_abs = 0.0`)
+    and the token sequence is unchanged.
+- Versus the pre-arena runtime (`cf4d2f7`), async=0 decode improved from
+  ~560–569 ms to ~508–527 ms and async=1 from ~548–554 ms to ~494–496 ms; the
+  arena removed the per-kernel-switch image copy/drain from both modes.
+
+### 9.3 Runtime stats and actual drain barriers (async=1, Qwen3)
+
+Per-phase diagnostics (`_s600_runtime_stats()` reset per phase; runtime cache
+stats cumulative):
+
+- Whole benchmark process: `ext_submits=1236`, `copy_submits=2440`,
+  `dependency_syncs=0`, `fallbacks=0`; cache `ntasks=900` (budget),
+  `task_evictions=4861`, `rebinds=269`, `nsessions=55` — same cache counters as
+  async=0, so enabling async did not add evictions on this run.
+- Prefill phase: `ext_submits=309`, `copy_submits=115`; 3111 `StreamSync`
+  hooks but only **424 actual drains** (`_C._s600_async_drain_stats()`):
+  `elementwise` 143, `mean` 113, `blocking_copy` 56, `mm` 56,
+  `small_op:ones` 28, `small_op:cat` 28. `bmm`, `softmax`, `fill_scratch`,
+  `null_scratch`, `strided_copy` had **0 actual drains**.
+- Decode (2 steps): `ext_submits=0`, `copy_submits=792` (decode tensors are
+  in the copy-path size class); 5559 hooks but **792 actual drains**:
+  `elementwise` 286, `mean` 226, `blocking_copy` 112, `strided_copy` 56,
+  `mm` 56, `small_op:cat` 56. `bmm`, `softmax`, `fill_scratch` again had
+  **0 actual drains**.
+
+Interpretation: after the arena change the queue can stay busy across kernels,
+so the real limit is our own sync-first hooks. `mean` is a true barrier on
+every call; `mm` drains 56 times per phase; `bmm`/`softmax` hooks never
+actually drained pending async work in this Qwen3 run because another
+sync-first op already drained just before them (they remain important once the
+earlier barriers go away). Sync-first `elementwise` (broadcast/scratch,
+enclosing `fill_scratch`), `mean`, `blocking_copy` (`_to_copy` host roundtrip),
+`mm`, `cat`/`ones` and `strided_copy` are the current actual barriers.
+Decode submits are almost entirely copy-path (each copy submit is drained
+one-for-one; `dependency_syncs=0`), so the next decode win requires either fewer
+sync-first ops or making the copy path not require a full ctx drain.

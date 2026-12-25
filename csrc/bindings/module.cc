@@ -663,6 +663,31 @@ PyObject* _s600_async_debug_reset(PyObject* self, PyObject* noargs) {
   END_HANDLE_TH_ERRORS
 }
 
+PyObject* _s600_async_drain_stats(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  const auto stats = flagos::bpu::s600::AsyncDrainStats();
+  PyObject* dict = PyDict_New();
+  if (!dict) return nullptr;
+  for (const auto& kv : stats) {
+    PyObject* value = PyLong_FromUnsignedLongLong(kv.second);
+    if (!value || PyDict_SetItemString(dict, kv.first.c_str(), value) < 0) {
+      Py_XDECREF(value);
+      Py_DECREF(dict);
+      return nullptr;
+    }
+    Py_DECREF(value);
+  }
+  return dict;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_async_drain_reset(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  flagos::bpu::s600::ResetAsyncDrainStats();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
 PyObject* _s600_runtime_stats(PyObject* self, PyObject* noargs) {
   HANDLE_TH_ERRORS
   flagos::bpu::s600::RuntimeAsyncStats stats;
@@ -1005,6 +1030,8 @@ static PyMethodDef methods[] = {
     {"_flagos_from_blob", _flagos_from_blob, METH_VARARGS, nullptr},
     {"_s600_async_debug_stats", _s600_async_debug_stats, METH_NOARGS, nullptr},
     {"_s600_async_debug_reset", _s600_async_debug_reset, METH_NOARGS, nullptr},
+    {"_s600_async_drain_stats", _s600_async_drain_stats, METH_NOARGS, nullptr},
+    {"_s600_async_drain_reset", _s600_async_drain_reset, METH_NOARGS, nullptr},
     {"_s600_runtime_stats", _s600_runtime_stats, METH_NOARGS, nullptr},
     {"_s600_runtime_reset_stats", _s600_runtime_reset_stats, METH_NOARGS, nullptr},
 #endif

@@ -81,6 +81,7 @@ thread_local std::unordered_map<int, ::Stream*> tls_current_streams;
 
 std::mutex g_stats_mutex;
 std::map<std::string, uint64_t> g_sync_stats;
+std::unordered_map<std::string, uint64_t> g_async_drain_counts;
 
 int ResolveDevice(int device) {
   if (device >= 0) return device;
@@ -369,7 +370,13 @@ void StreamSync(const char* reason) {
   if (async) {
     // Single hardware queue: a ctx-wide sync is the conservative wait for
     // every sync-first/host-touching op and also completes any deferred
-    // copy-path output copy-outs.
+    // copy-path output copy-outs. Record whether there was pending async work
+    // so the drain counters separate real barriers from no-op hooks.
+    const bool had_pending = AsyncWorkPending();
+    if (had_pending) {
+      std::lock_guard<std::mutex> lock(g_stream_mutex);
+      ++g_async_drain_counts[reason != nullptr ? reason : "(null)"];
+    }
     TORCH_CHECK(DeviceSync(), "s600ops: DeviceSync failed during StreamSync(",
                 reason != nullptr ? reason : "(null)", ")");
   }
@@ -393,6 +400,21 @@ bool AsyncActiveForCurrent() {
 std::vector<std::pair<std::string, uint64_t>> AsyncDebugStats() {
   std::lock_guard<std::mutex> lock(g_stats_mutex);
   return {g_sync_stats.begin(), g_sync_stats.end()};
+}
+
+std::vector<std::pair<std::string, uint64_t>> AsyncDrainStats() {
+  std::vector<std::pair<std::string, uint64_t>> out;
+  std::lock_guard<std::mutex> lock(g_stream_mutex);
+  out.reserve(g_async_drain_counts.size());
+  for (const auto& kv : g_async_drain_counts) out.emplace_back(kv.first, kv.second);
+  std::sort(out.begin(), out.end(),
+            [](const auto& a, const auto& b) { return a.second > b.second; });
+  return out;
+}
+
+void ResetAsyncDrainStats() {
+  std::lock_guard<std::mutex> lock(g_stream_mutex);
+  g_async_drain_counts.clear();
 }
 
 void ResetAsyncDebugStats() {
