@@ -154,9 +154,9 @@ def _override_only_ops() -> set[str]:
     )
 
 
-def _op_to_wrapper() -> dict[str, str]:
-    """``m.impl("op", WrapperFoo);`` -> {op: WrapperFoo} from register.inc."""
-    return dict(re.findall(r'm\.impl\("([^"]+)",\s*(\w+)\);', _read(_REGISTER_INC)))
+def _op_to_wrapper(path: Path = _REGISTER_INC) -> dict[str, str]:
+    """Read ``m.impl("op", WrapperFoo);`` claims from a registration file."""
+    return dict(re.findall(r'm\.impl\("([^"]+)",\s*(\w+)\);', _read(path)))
 
 
 def _wrapper_to_dispatcher() -> dict[str, str]:
@@ -215,9 +215,21 @@ def _ops_to_dispatchers(ops: set[str]) -> tuple[set[str], list[str]]:
 
 
 def _conf_dispatchers() -> tuple[set[str], list[str]]:
-    """Map shared FlagGems routes and generated training adapters to dispatchers."""
+    """Map shared and build-specific FlagGems routes to dispatchers."""
+    nvidia_sdk_ops = _module_op_set(
+        _CODEGEN.with_name("gen_vendor_confs.py"), "NVIDIA_NATIVE_HOST_SDK_OPS"
+    )
+    native_host_ops = set()
+    for path in _REGISTER_INC.parent.glob("register_flaggems_*_native_host.inc"):
+        ops = set(_op_to_wrapper(path))
+        if path.name == "register_flaggems_nvidia_native_host.inc":
+            ops.difference_update(nvidia_sdk_ops)
+        native_host_ops.update(ops)
     return _ops_to_dispatchers(
-        _conf_flagos_python_ops() | _codegen_op_set("NVIDIA_NATIVE_TRAINING_ADAPTERS")
+        _conf_flagos_python_ops()
+        | native_host_ops
+        | _codegen_op_set("NVIDIA_NATIVE_TRAINING_ADAPTERS")
+        | _codegen_op_set("NVIDIA_NATIVE_OUT_ADAPTERS")
     )
 
 
@@ -268,7 +280,7 @@ class TestFlagGemsConfConsistency:
 
     @pytest.mark.anyplatform
     def test_no_orphan_flagos_python_kernels(self):
-        """Every kernel is configured by default or retained for an override."""
+        """Every kernel has a configured route or an explicit override."""
         conf_disp, _ = _conf_dispatchers()
         override_disp, unmapped = _override_only_dispatchers()
         assert not unmapped, (
@@ -313,18 +325,20 @@ class TestFlagGemsConfConsistency:
         raised ``TypeError: dynamic_func() missing 1 required positional
         argument: 'BLOCK_N'`` on MetaX hardware).
 
-        Torch-FL also supplies indexed reductions, explicit-generator sampling,
-        and a cuDNN convolution adapter.
+        Torch-FL also supplies reduction adapters, random sampling adapters,
+        long Hygon vector products, and a cuDNN convolution adapter.
         """
         paths = re.findall(
-            r'CallPythonOp_\w+\("([^"]+)"',
+            r'CallPythonOp_\w+\(\s*"([^"]+)"',
             _read(_KERNELS_CC),
         )
         assert paths, f"no Python operation calls found in {_KERNELS_CC.name}"
         adapters = {
             f"torch_fl.compat.flaggems.reductions.{name}"
-            for name in ("argmin", "max_dim", "min_dim")
+            for name in ("argmax", "argmin", "max_dim", "min_dim", "logsumexp_inner")
         }
+        adapters.add("torch_fl.compat.flaggems.hygon_addmm.addmm_vector")
+        adapters.add("torch_fl.compat.flaggems.random.fill_low_precision_uniform")
         adapters.add("torch_fl.compat.flaggems.random.fill_randn")
         adapters.add("torch_fl.accelerator.nvidia._cudnn.convolution")
         assert adapters.issubset(paths), sorted(adapters.difference(paths))

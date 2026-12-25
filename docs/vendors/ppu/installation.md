@@ -88,15 +88,16 @@ or deliberately selecting a different worker configuration.
 
 ### AOT stream chain
 
-Hardware CI also builds a `FLAGOS_BUILD_NATIVE_HOST=1` wheel using the
+Hardware CI builds one `FLAGOS_BUILD_NATIVE_HOST=1` wheel using the
 published PPU FlagTree wheel pinned in `.github/version-pins.env`. The AOT
 build packages the published HGGC binary loader and submits kernels through
 the PPU SDK on the current FlagOS stream. It supports software tensor
 descriptors as provided by the published compiler.
 
-CI preflights the AOT wheel and installs it in a separate import directory.
+CI preflights and installs the wheel before running all integration groups.
+The wheel preserves the configured CPU fallback for uncovered operators.
 The common `test_compiled_stream_chain` exercises eager, Inductor and native
-host submissions on one non-default stream from that installation.
+host submissions on one non-default stream with strict routing enabled.
 
 ### Native Host for eager execution
 
