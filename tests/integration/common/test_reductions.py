@@ -3,6 +3,7 @@
 
 """Test reductions against the same PyTorch reference on each device."""
 
+import math
 import os
 import subprocess
 import sys
@@ -27,6 +28,66 @@ def test_empty_mean_keeps_reduction_shape(dim):
 
 DEVICE = torch.device("flagos:0")
 OPERATORS = {"argmin": "argmin", "max": "max.dim", "min": "min.dim"}
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("width,k", [(100, 100), (100, 7), (128, 128), (257, 65)])
+@pytest.mark.parametrize("largest", [True, False])
+def test_topk_infinite_ties_use_real_indices(width, k, largest):
+    host = torch.full((1, width), -math.inf if largest else math.inf)
+    host[0, :3] = torch.tensor([0.3, 2.0, 1.0])
+    values, indices = host.to(DEVICE).topk(k, largest=largest)
+    assert values.device == indices.device == DEVICE
+    assert indices.dtype == torch.long and indices.shape == (1, k)
+    # Tied elements may appear in any order. Each index must name a real lane.
+    ids = indices.cpu()
+    assert ((ids >= 0) & (ids < width)).all()
+    assert ids.unique().numel() == k
+    torch.testing.assert_close(values.cpu(), host.gather(1, ids))
+    torch.testing.assert_close(values.cpu(), host.topk(k, largest=largest).values)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.bool, torch.uint8])
+def test_empty_any_reduction_identity(dtype):
+    host = torch.empty((2, 0, 3), dtype=dtype)
+    data = host.to(DEVICE)
+    for kwargs in ({}, {"dim": -2}, {"dim": (0, 1), "keepdim": True}, {"dim": ()}):
+        result = data.any(**kwargs)
+        assert result.device == DEVICE
+        torch.testing.assert_close(result.cpu(), host.any(**kwargs))
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("shape", [(0,), (2, 0), (2, 0, 3)])
+def test_empty_nonzero_rank(shape):
+    host = torch.empty(shape, dtype=torch.bool)
+    result = host.to(DEVICE).nonzero()
+    assert result.device == DEVICE
+    torch.testing.assert_close(result.cpu(), host.nonzero())
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("stable", [False, True])
+def test_empty_sort_dimension(stable):
+    host = torch.empty((2, 0), dtype=torch.long)
+    result = host.to(DEVICE).sort(stable=stable)
+    for actual, expected in zip(result, host.sort(stable=stable), strict=True):
+        assert actual.device == DEVICE
+        torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("transpose", [False, True])
+def test_full_min_preserves_multidimensional_values(transpose):
+    host = torch.arange(-12, 12, dtype=torch.float32).reshape(4, 6) / 4
+    device = host.to(DEVICE)
+    if transpose:
+        host = host.T
+        device = device.T
+    actual = device.min()
+    assert actual.device == DEVICE
+    torch.testing.assert_close(actual.cpu(), host.min(), rtol=0, atol=0)
 
 
 def _assert_reduction(op, input_cpu, dim, keepdim=False, *, transpose=False):
@@ -109,6 +170,45 @@ def test_indexed_reduction(op):
     assert process.returncode == 0, process.stdout + process.stderr
     assert "[flagos cpu_fallback]" not in process.stderr, process.stderr
     assert f"[flagos dispatch] {OPERATORS[op]} -> " in process.stderr, process.stderr
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "shape,dim,keepdim",
+    [
+        ((32, 5, 3), 1, False),
+        ((2, 127, 3), -2, True),
+        ((5, 2, 3), 0, False),
+        ((2, 3, 5), -1, False),
+        ((2, 5, 1, 1), 1, True),
+        ((2, 128, 3), 1, False),
+        ((2, 129, 3), 1, False),
+    ],
+)
+def test_argmax_reduction_width_and_axis(shape, dim, keepdim):
+    host = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+    expected = torch.argmax(host, dim=dim, keepdim=keepdim)
+    actual = torch.argmax(host.to(DEVICE), dim=dim, keepdim=keepdim)
+    assert actual.device == DEVICE
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_argmax_first_tie_on_strided_view():
+    storage = torch.tensor(
+        [
+            [[1, 6, 2, 6, 0], [5, 2, 5, 1, 3], [-6, -6, -6, -6, -6]],
+            [[3, 3, 1, 2, 0], [1, 9, 9, -2, 5], [3, 0, 1, 4, 4]],
+        ],
+        dtype=torch.float32,
+    )
+    host = storage.transpose(1, 2)
+    data = storage.to(DEVICE).as_strided(host.shape, host.stride())
+    assert not data.is_contiguous()
+    expected = torch.argmax(host, dim=-2, keepdim=True)
+    actual = torch.argmax(data, dim=-2, keepdim=True)
+    assert actual.device == DEVICE
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.anyplatform

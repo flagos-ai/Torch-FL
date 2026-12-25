@@ -617,6 +617,7 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other,
 T_BINARY_ALPHA = (
     """\
 at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {{
+  at::native::alpha_check(at::result_type(self, other), alpha);
 {host_scalar_route}  if (!musa_ops::{dtype_pred}(self.scalar_type()) ||
       !musa_ops::{dtype_pred}(other.scalar_type())) {{
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
@@ -784,6 +785,7 @@ T_BINARY_ALPHA_INPLACE = (
     """\
 at::Tensor& {kernel}(at::Tensor& self, const at::Tensor& other,
                     const at::Scalar& alpha) {{
+  at::native::alpha_check(at::result_type(self, other), alpha);
   if (!musa_ops::{dtype_pred}(self.scalar_type()) ||
       !musa_ops::{dtype_pred}(other.scalar_type())) {{
     auto cpu = self.cpu();
@@ -3101,6 +3103,7 @@ FILE_HEADER = """\
 #include <ATen/ops/cross_entropy_loss_compositeimplicitautograd_dispatch.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/mul_compositeexplicitautograd_dispatch.h>
+#include <ATen/native/BinaryOps.h>
 #include <ATen/ops/result_type.h>
 #include <ATen/ops/view_as_complex_native.h>
 #include <ATen/ops/view_as_real_native.h>

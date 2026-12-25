@@ -17,7 +17,8 @@ display_name: MetaX
 setup_script: .github/scripts/set_env.sh
 setup_platform: metax
 
-ci_image: harbor.baai.ac.cn/flagos-dev/pytorch-plugin-fl:manual-20260731-metax-dev
+# C550 runtime requires host driver 3.9.6.
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-metax-maca3.8.1.3:2.3.0rc1@sha256:036b2d6f97f547f33ebe0ebe52094fcf974e7add76c9adb20a7a644d3af5fd2b
 
 runner_labels:
   - mx-8g-cicd-pytorch
@@ -61,8 +62,11 @@ container_volumes: []
 integration_environment:
   TORCH_ALLOW_TF32_CUBLAS_OVERRIDE: "0"
 
+# Keep integration steps on the FlagTree wheel verified in the virtual environment.
 container_options: >-
   --privileged
+  --tmpfs /opt/flagtree:ro,size=1m
+  --tmpfs /opt/triton:ro,size=1m
   --ipc=host
   --shm-size=512g
   --ulimit memlock=-1
