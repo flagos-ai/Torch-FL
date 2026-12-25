@@ -180,8 +180,32 @@ at::Tensor PadMatmulContractDim(const at::Tensor& operand, bool is_rhs,
 // with the same small K. See TritonMinDotContractExtent above.
 bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs);
 
+// Device composition for the ATen fused LSTM cell workspace contract.
+std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellForward(
+    const at::Tensor& input_gates, const at::Tensor& hidden_gates,
+    const at::Tensor& cx, const std::optional<at::Tensor>& input_bias,
+    const std::optional<at::Tensor>& hidden_bias);
+std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellBackward(
+    const std::optional<at::Tensor>& grad_hy,
+    const std::optional<at::Tensor>& grad_cy, const at::Tensor& cx,
+    const at::Tensor& cy, const at::Tensor& workspace, bool has_bias);
+
 bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
                     int64_t rank, at::Tensor& result);
+
+// Preserve FP32 saved statistics for empty low-precision inputs with FP32
+// affine parameters. An undefined output leaves the regular provider path.
+std::tuple<at::Tensor, at::Tensor, at::Tensor> TryEmptyMixedLayerNorm(
+    const at::Tensor& input, at::IntArrayRef normalized_shape,
+    const std::optional<at::Tensor>& weight,
+    const std::optional<at::Tensor>& bias);
+#if defined(FLAGOS_HAS_MCBLAS)
+at::Tensor TryMetaXTf32(const at::Tensor& lhs, const at::Tensor& rhs, int rank,
+                       const at::Tensor* bias = nullptr, const at::Scalar& beta = 0,
+                       const at::Scalar& alpha = 1);
+at::Tensor MetaXDoubleBmm(const at::Tensor& lhs, const at::Tensor& rhs,
+                          at::Tensor* out);
+#endif
 
 // Native MetaX FP32 outer products honor the caller's TF32 policy using the
 // published pointwise kernels. Other builds/contracts retain their bmm path.

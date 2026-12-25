@@ -99,6 +99,7 @@
   m.impl("gt.Scalar", WrapperGtScalar);
   m.impl("gt.Tensor", WrapperGtTensor);
   m.impl("index.Tensor", WrapperIndexTensor);
+  m.impl("index_add.out", WrapperIndexAddOut);
   m.impl("index_fill.int_Scalar", WrapperIndexFillIntScalar);
   m.impl("index_fill.int_Scalar_out", WrapperIndexFillIntScalarOut);
   m.impl("index_fill.int_Tensor", WrapperIndexFillIntTensor);

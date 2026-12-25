@@ -23,8 +23,9 @@ own implementation module for that name via ``CompilerBackend.get_module_map()``
 which the AST walker consults for every module-typed global
 (`triton/compiler/code_generator.py`, `self.gscope[k] = module_map.get(...)`).
 
-triton-ascend ships the implementations (``triton.language.extra.ascend.libdevice``,
-46 functions) but returns ``{}`` from ``AscendBackend.get_module_map()``, so
+Ascend builds ship the implementations under ``triton.language.extra.ascend``
+or ``triton.language.extra.cann`` but can return ``{}`` from
+``AscendBackend.get_module_map()``, so
 nothing connects the two. Tracing a generated kernel then walks into a stub and
 fails inside Triton's own semantics layer, where the diagnostic no longer names
 the op::
@@ -110,7 +111,11 @@ def _vendor_libdevice(backend_key: str) -> Any:
     """
     import importlib
 
-    try:
-        return importlib.import_module(f"triton.language.extra.{backend_key}.libdevice")
-    except ImportError:
-        return None
+    # FlagTree registers the compiler as "ascend" even on CANN layouts.
+    names = ("ascend", "cann") if backend_key == "ascend" else (backend_key,)
+    for name in names:
+        try:
+            return importlib.import_module(f"triton.language.extra.{name}.libdevice")
+        except ImportError:
+            continue
+    return None
