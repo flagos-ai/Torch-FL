@@ -154,6 +154,25 @@ def test_metadata_views_keep_device_storage():
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("tensor_value", [False, True], ids=["scalar", "tensor"])
+def test_fill_updates_only_the_destination_view(tensor_value):
+    host = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    device = host.to("flagos:0")
+    expected = host[1:3, 1:5]
+    target = device[1:3, 1:5]
+    value = torch.tensor(5.000001, dtype=host.dtype) if tensor_value else 5.000001
+
+    expected.fill_(value)
+
+    assert target.fill_(value) is target
+    assert target.device == device.device
+    assert target.dtype == expected.dtype
+    assert target.shape == expected.shape
+    assert target.stride() == expected.stride()
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_transpose_view_and_linear():
     host = torch.arange(24, dtype=torch.float32).reshape(6, 4)
     device = host.to("flagos:0")
