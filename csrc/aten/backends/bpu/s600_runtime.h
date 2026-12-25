@@ -37,9 +37,12 @@
 #include <c10/core/Scalar.h>
 #include <flagos.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace flagos {
 namespace bpu {
@@ -84,6 +87,108 @@ std::recursive_mutex& RuntimeMutex();
 void* LibraryHandle();
 void* RuntimeContext();
 
+// Multi-core TAE fp16 matmul batch used by the Qwen3 plan executor.
+// `inputs[i]` is M=1 f16 (K elems, shape [1,K] or [1,1,K]); `weights[i]` is
+// f16 [N,K] (nn.Linear) or [K,N] (mm).  Opens all available cores once with
+// s600_open_multi(0, ...) and keeps the core-bound contexts process-wide.
+FLAGOS_EXPORT std::vector<at::Tensor> TaeMmBatch(const std::vector<at::Tensor>& inputs,
+                                   const std::vector<at::Tensor>& weights,
+                                   int ncores);
+// Like TaeMmBatch but writes each result into the caller's preallocated
+// contiguous f16 output tensor (keeps the caller pointer set stable so the
+// per-core task bindings are reused instead of rebound every call).
+FLAGOS_EXPORT std::vector<at::Tensor> TaeMmBatchInto(
+    const std::vector<at::Tensor>& inputs,
+    const std::vector<at::Tensor>& weights,
+    const std::vector<at::Tensor>& outputs, int ncores);
+// Per-core s600_get_cache_stats() for the batch contexts (ntasks/rebinds...).
+FLAGOS_EXPORT std::vector<std::vector<uint64_t>> TaeMmBatchStats();
+// f16/head-major TAE bmm (s600_tae_bmm_f16_qk/pv). Returns true when the
+// loaded libs600ops exports both symbols.  strides are in uint16 elements.
+FLAGOS_EXPORT bool TaeBmmF16Available();
+FLAGOS_EXPORT void TaeBmmF16Qk(const at::Tensor& q, const at::Tensor& k_base,
+                               at::Tensor& scores, int L, int n_kv_heads,
+                               int64_t k_head_stride, float scale);
+FLAGOS_EXPORT void TaeBmmF16Pv(const at::Tensor& probs, const at::Tensor& v_base,
+                               at::Tensor& out, int L, int n_kv_heads,
+                               int64_t v_head_stride);
+FLAGOS_EXPORT bool TaeBmmF16AsyncAvailable();
+FLAGOS_EXPORT void TaeBmmF16QkSubmit(const at::Tensor& q, const at::Tensor& k_base,
+                                     int L, int n_kv_heads,
+                                     int64_t k_head_stride, float scale);
+FLAGOS_EXPORT void TaeBmmF16QkFinish(at::Tensor& scores, int L);
+FLAGOS_EXPORT void TaeBmmF16PvSubmit(const at::Tensor& probs,
+                                     const at::Tensor& v_base, int L,
+                                     int n_kv_heads, int64_t v_head_stride);
+FLAGOS_EXPORT void TaeBmmF16PvFinish(at::Tensor& out);
+FLAGOS_EXPORT bool TaeBmmF16PvF32Available();
+FLAGOS_EXPORT void TaeBmmF16PvF32(const at::Tensor& probs,
+                                   const at::Tensor& v_base, at::Tensor& out,
+                                   int L, int n_kv_heads,
+                                   int64_t v_head_stride);
+
+// isa fused rmsnorm_f16 (single-row D=128/256/512/1024; D=128 rows=4/8/16).
+// out must not alias x/w. Returns true on success; availability false when
+// the loaded libs600ops predates s600_own_rmsnorm_*.
+FLAGOS_EXPORT bool OwnRmsNormAvailable();
+FLAGOS_EXPORT bool RmsNormOwnOut(const at::Tensor& x, const at::Tensor& w,
+                                 at::Tensor& out, int rows);
+// ext_ex zero-copy variants (padded static slots; no host copy/sync)
+FLAGOS_EXPORT bool RmsNormOwnExt(const at::Tensor& x, const at::Tensor& w,
+                                 at::Tensor& out, int d, int rows);
+// isa fused rope_f16 (rows in {4,8,16}, head_dim 128, f32 math -> f16 out).
+FLAGOS_EXPORT void KvWriteChunk(const at::Tensor& kv_k, const at::Tensor& kv_v,
+                                const at::Tensor& k, const at::Tensor& v,
+                                int n_rep, int layer, int pos, int t);
+FLAGOS_EXPORT bool OwnRopeAvailable();
+// True when the loaded SDK uses the new f16 rope table layout (every 4 rows
+// 1024B: [cos128 f16 | sin128 f16 | pad]); false for the legacy f32 layout.
+FLAGOS_EXPORT bool OwnRopeF16Table();
+FLAGOS_EXPORT bool RopeOwnOut(const at::Tensor& x, const at::Tensor& cs,
+                              at::Tensor& out, int rows);
+FLAGOS_EXPORT bool OwnAddAvailable();
+FLAGOS_EXPORT bool OwnAddOut(const at::Tensor& x, const at::Tensor& residual,
+                             at::Tensor& out);
+FLAGOS_EXPORT void TaeAttnF16(const at::Tensor& q, const at::Tensor& k_base,
+                             const at::Tensor& v_base, at::Tensor& out,
+                             int L, int n_kv_heads, int64_t stride, float scale);
+FLAGOS_EXPORT bool TaeBmmF32MultiAvailable();
+FLAGOS_EXPORT bool TaeBmmF32Multi(const at::Tensor& a, const at::Tensor& b,
+                                  at::Tensor& c, int B, int M, int K, int N);
+FLAGOS_EXPORT bool OwnQkNormBigAvailable();
+FLAGOS_EXPORT bool QkNormBigOut(const at::Tensor& x, const at::Tensor& wtab,
+                                at::Tensor& out, int rows);
+FLAGOS_EXPORT bool OwnQkNormAvailable();
+FLAGOS_EXPORT bool QkNormRopeOut(const at::Tensor& x, const at::Tensor& wcs,
+                                 at::Tensor& out, int rows);
+FLAGOS_EXPORT bool QkNormRopeExt(const at::Tensor& x, const at::Tensor& wcs,
+                                 at::Tensor& out, int rows);
+FLAGOS_EXPORT void OwnAsyncBegin(int kind, int rows);
+FLAGOS_EXPORT void OwnAsyncSubmit(const at::Tensor& x, const at::Tensor& w,
+                                  at::Tensor& out, int nbytes);
+FLAGOS_EXPORT void OwnAsyncSync();
+FLAGOS_EXPORT void QkNormPrefillBatch(const at::Tensor& qin,
+                                      const at::Tensor& qtab,
+                                      at::Tensor& qout,
+                                      const at::Tensor& kin,
+                                      const at::Tensor& kpairtab,
+                                      at::Tensor& kout, int past, int t,
+                                      int n_heads, int n_kv);
+FLAGOS_EXPORT bool OwnAddRmsnormAvailable();
+FLAGOS_EXPORT bool OwnAddRmsnormOut(const at::Tensor& x,
+                                    const at::Tensor& residual,
+                                    const at::Tensor& w, at::Tensor& h,
+                                    at::Tensor& y, int rows);
+// Zero-copy packed form: packed_in/out are per-row [x|residual] / [h|y]
+// f16 buffers (rows*2048 elements); w is the raw 1024 f16 weight.
+FLAGOS_EXPORT bool OwnAddRmsnormRaw(const at::Tensor& packed_in,
+                                    const at::Tensor& w,
+                                    at::Tensor& packed_out, int rows);
+
+// Cumulative batch profile: calls, jobs, prep_ns, batch_call_ns, total_ns,
+// libs600ops-reported time_us. Pass reset=true to clear after reading.
+FLAGOS_EXPORT std::vector<uint64_t> TaeMmBatchProfile(bool reset);
+
 // Async runtime bridge used by s600_stream.cc. Each returns false / nullptr
 // when the loaded libs600ops predates the async stream API, so stream creation
 // falls back to the Phase 0 placeholder tokens and the ops stay synchronous.
@@ -91,7 +196,7 @@ bool AsyncRuntimeAvailable();
 void* AsyncStreamCreate();
 bool AsyncStreamDestroy(void* stream);
 bool AsyncStreamSync(void* stream);
-bool AsyncCtxSync();
+FLAGOS_EXPORT bool AsyncCtxSync();
 // Drop the pending copy-path output ranges once a ctx/stream sync has drained
 // them (called by s600_stream.cc after a successful sync).
 void AsyncClearPending();
@@ -114,6 +219,70 @@ struct RuntimeAsyncStats {
 };
 FLAGOS_EXPORT bool RuntimeGetStats(RuntimeAsyncStats* out);
 FLAGOS_EXPORT void RuntimeResetStats();
+// Drop the main Runtime context's cached sessions/bindings (s600_reset);
+// frees per-ctx task handles while keeping the core/context open.
+FLAGOS_EXPORT void RuntimeReset();
+
+// isa's self-developed fused silu_mul_f16 kernel from libs600ops
+// (s600_own_silu_mul_make_n + s600_run).  Buffers are padded to the kernel
+// bucket internally; returns a tensor with the exact input shape/dtype.
+FLAGOS_EXPORT at::Tensor SiluMulOwn(const at::Tensor& gate,
+                                    const at::Tensor& up,
+                                    bool reuse_out = false);
+// Zero-copy padded form for graph/capture: gate/up/out hold the whole
+// kernel bucket (SiluPadElems(n) f16); only the first n outputs are useful.
+FLAGOS_EXPORT int SiluPadElems(int n);
+FLAGOS_EXPORT bool OwnSiluRaw(const at::Tensor& gate_pad,
+                              const at::Tensor& up_pad, at::Tensor& out_pad,
+                              int n);
+
+// ---------------------------------------------------------------------------
+// Minimal device-task record/replay prototype (working tree, env-gated).
+//
+// Records the device submissions of one eager decode step so a C++ replay
+// loop can re-issue them without Python/ATen/allocator/hook overhead. Host
+// ops (cat/clone/to_copy/embedding/views) are not device tasks and are not
+// recorded; the plan/IR work replaces them with static KV writes and fused
+// kernels. This is a timing prototype for measuring the replay ceiling, not
+// yet the production plan executor.
+// ---------------------------------------------------------------------------
+enum S600ReplayKind : int {
+  kReplayVpuExt = 1,     // VPU elementwise via run_ext/run_ext_async
+  kReplayVpuCopy = 2,    // VPU elementwise recorded on copy path
+  kReplayTaeMm = 3,      // s600_tae_mm_f16
+  kReplayTaeBmm = 4,     // s600_tae_bmm_f32
+  kReplayVpuReduce = 5,  // s600_vpu_reduce_f32
+  kReplayVpuSoftmax = 6, // s600_vpu_row_softmax_f32
+  kReplayOwnSilu = 7,    // s600_own_silu_mul_make_n + run_ext
+};
+
+struct S600ReplayTask {
+  int kind = 0;
+  const void* kernel = nullptr;  // KernelDesc* for VPU tasks
+  int nbufs = 0;
+  void* ptrs[8] = {nullptr};
+  size_t sizes[8] = {0};
+  unsigned char roles[8] = {0};  // 1=input, 2=output, 4=workspace
+  int i0 = 0;
+  int i1 = 0;
+  int i2 = 0;
+  int i3 = 0;
+  uint64_t clean_mask = 0;
+  uint64_t invalidate_mask = 0;
+  const char* name = nullptr;
+};
+
+FLAGOS_EXPORT bool S600ReplayRecording();
+FLAGOS_EXPORT void S600ReplayStart();
+FLAGOS_EXPORT void S600ReplayStop();
+FLAGOS_EXPORT size_t S600ReplayTaskCount();
+FLAGOS_EXPORT void S600ReplayRecordTask(const S600ReplayTask& task);
+// Replays the recorded tasks `iters` times. When `remap` is true every
+// output/workspace gets a fresh buffer (old->new pointer map) so the runtime
+// does not serialize on identical binding pointer sets. Returns name/value
+// pairs (replay_ms, tasks, etc.).
+FLAGOS_EXPORT std::vector<std::pair<std::string, double>> S600ReplayRun(int iters, bool remap, bool use_async = true);
+
 
 }  // namespace s600
 }  // namespace bpu

@@ -30,6 +30,9 @@
 
 #include <climits>
 #include <cstdint>
+#include <algorithm>
+#include <cstring>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 
@@ -104,12 +107,74 @@ at::Tensor MeanDimImpl(const at::Tensor& self,
   std::lock_guard<std::recursive_mutex> lock(s600::RuntimeMutex());
   ReduceFn reduce =
       Resolve<ReduceFn>("s600_vpu_reduce_f32", "mean.dim");
-  int rc = reduce(s600::RuntimeContext(), "mean", r, c,
-                  static_cast<const float*>(src.const_data_ptr()),
-                  static_cast<float*>(out.data_ptr()));
-  TORCH_CHECK(rc == 0,
-              "s600ops: s600_vpu_reduce_f32('mean') failed (rc=", rc,
-              ") for shape ", self.sizes(), " (rows=", r, ", cols=", c, ")");
+  if (s600::S600ReplayRecording()) {
+    s600::S600ReplayTask t;
+    t.kind = s600::kReplayVpuReduce;
+    t.i0 = r;
+    t.i1 = c;
+    t.nbufs = 2;
+    t.ptrs[0] = const_cast<void*>(src.const_data_ptr());
+    t.ptrs[1] = out.data_ptr();
+    t.sizes[0] = static_cast<size_t>(r) * static_cast<size_t>(c) * sizeof(float);
+    t.sizes[1] = static_cast<size_t>(r) * static_cast<size_t>(c) * sizeof(float);
+    t.roles[0] = 1;
+    t.roles[1] = 2;
+    t.name = "mean";
+    s600::S600ReplayRecordTask(t);
+  }
+  auto mean_rows_supported = [](int rows, int cols) -> bool {
+    if (cols == 64 || cols == 128 || cols == 1024) {
+      return rows == 1 || rows == 8 || rows == 16 || rows == 128 || rows == 256;
+    }
+    return (cols == 16 && rows == 256) || (cols == 17 && rows == 16);
+  };
+  if (mean_rows_supported(r, c)) {
+    int rc = reduce(s600::RuntimeContext(), "mean", r, c,
+                    static_cast<const float*>(src.const_data_ptr()),
+                    static_cast<float*>(out.data_ptr()));
+    TORCH_CHECK(rc == 0,
+                "s600ops: s600_vpu_reduce_f32('mean') failed (rc=", rc,
+                ") for shape ", self.sizes(), " (rows=", r, ", cols=", c, ")");
+    return out;
+  }
+  // The long-row mean kernel only has a few row buckets.  Prompt lengths
+  // such as q_len=4 produce rows=4, which is not one of them; pad each
+  // block up to the next supported bucket (1/8/16/128/256) and slice the
+  // valid rows back.  Big row counts are chunked into 256-row blocks.
+  const bool bucket_cols = (c == 64 || c == 128 || c == 1024);
+  TORCH_CHECK(bucket_cols,
+              "s600ops: s600_vpu_reduce_f32('mean') failed for shape ",
+              self.sizes(), " (rows=", r, ", cols=", c,
+              "); no supported row padding for this column count");
+  const int chunk = r > 256 ? 256 : r;
+  for (int off = 0; off < r; off += chunk) {
+    const int valid = std::min(chunk, r - off);
+    int pr = 1;
+    if (valid > 1) {
+      pr = valid <= 8 ? 8 : valid <= 16 ? 16 : valid <= 128 ? 128 : 256;
+    }
+    at::Tensor pin = at::empty({static_cast<int64_t>(pr) * c}, src.options());
+    at::Tensor pout = at::empty({static_cast<int64_t>(pr)}, src.options());
+    std::memcpy(pin.data_ptr(),
+                static_cast<const char*>(src.const_data_ptr()) +
+                    static_cast<size_t>(off) * c * sizeof(float),
+                static_cast<size_t>(valid) * c * sizeof(float));
+    if (pr > valid) {
+      std::memset(static_cast<char*>(pin.data_ptr()) +
+                      static_cast<size_t>(valid) * c * sizeof(float),
+                  0, static_cast<size_t>(pr - valid) * c * sizeof(float));
+    }
+    const int rc = reduce(s600::RuntimeContext(), "mean", pr, c,
+                          static_cast<const float*>(pin.const_data_ptr()),
+                          static_cast<float*>(pout.data_ptr()));
+    TORCH_CHECK(rc == 0,
+                "s600ops: s600_vpu_reduce_f32('mean') failed (rc=", rc,
+                ") for padded shape rows=", pr, ", cols=", c);
+    std::memcpy(static_cast<char*>(out.data_ptr()) +
+                    static_cast<size_t>(off) * sizeof(float),
+                pout.const_data_ptr(),
+                static_cast<size_t>(valid) * sizeof(float));
+  }
   return out;
 }
 
@@ -130,14 +195,33 @@ at::Tensor SoftmaxImpl(const at::Tensor& self, int64_t dim,
   const int64_t rows = cols == 0 ? 0 : src.numel() / cols;
   at::Tensor out = at::empty(src.sizes(), src.options());
   if (src.numel() == 0) return out;
-  TORCH_CHECK(cols >= 1 && cols <= 64,
-              "s600ops: ", op, " supports 1 <= cols <= 64 on the VPU, got "
+  // The VPU row softmax covers cols 1..2048 since s600-ops 3e15ec8 (1
+  // dispatch for cols<=64, a 5/7-dispatch composition above that); rows are
+  // arbitrary and chunked internally.
+  TORCH_CHECK(cols >= 1 && cols <= 2048,
+              "s600ops: ", op, " supports 1 <= cols <= 2048 on the VPU, got "
               "shape ", self.sizes());
   const int r = AsInt(rows, "rows", src);
   const int c = AsInt(cols, "cols", src);
   std::lock_guard<std::recursive_mutex> lock(s600::RuntimeMutex());
   SoftmaxFn softmax = Resolve<SoftmaxFn>(
       "s600_vpu_row_softmax_f32", safe ? "_safe_softmax" : "_softmax");
+  if (s600::S600ReplayRecording()) {
+    s600::S600ReplayTask t;
+    t.kind = s600::kReplayVpuSoftmax;
+    t.i0 = r;
+    t.i1 = c;
+    t.i2 = safe;
+    t.nbufs = 2;
+    t.ptrs[0] = const_cast<void*>(src.const_data_ptr());
+    t.ptrs[1] = out.data_ptr();
+    t.sizes[0] = static_cast<size_t>(r) * static_cast<size_t>(c) * sizeof(float);
+    t.sizes[1] = static_cast<size_t>(r) * static_cast<size_t>(c) * sizeof(float);
+    t.roles[0] = 1;
+    t.roles[1] = 2;
+    t.name = op;
+    s600::S600ReplayRecordTask(t);
+  }
   int rc = softmax(s600::RuntimeContext(), r, c,
                    static_cast<const float*>(src.const_data_ptr()),
                    static_cast<float*>(out.data_ptr()), safe);
@@ -183,21 +267,54 @@ at::Tensor BmmImpl(const at::Tensor& self, const at::Tensor& mat2) {
   void* lib = s600::LibraryHandle();
   TORCH_CHECK(lib != nullptr, "s600ops: libs600ops.so is not loaded");
   BmmFn tae_bmm = reinterpret_cast<BmmFn>(dlsym(lib, "s600_tae_bmm_f32"));
-  if (tae_bmm != nullptr) {
+  TORCH_CHECK(tae_bmm != nullptr,
+              "s600ops: bmm requires s600_tae_bmm_f32 from libs600ops; "
+              "matrix operations must run on TAE (VPU bmm fallback is "
+              "disabled)");
+  {
+    if (s600::S600ReplayRecording()) {
+      s600::S600ReplayTask t;
+      t.kind = s600::kReplayTaeBmm;
+      t.i0 = Bi;
+      t.i1 = Mi;
+      t.i2 = Ki;
+      t.i3 = Ni;
+      t.nbufs = 3;
+      t.ptrs[0] = const_cast<float*>(a_ptr);
+      t.ptrs[1] = const_cast<float*>(b_ptr);
+      t.ptrs[2] = out_ptr;
+      t.sizes[0] =
+          static_cast<size_t>(Bi) * static_cast<size_t>(Mi) * static_cast<size_t>(Ki) * sizeof(float);
+      t.sizes[1] =
+          static_cast<size_t>(Bi) * static_cast<size_t>(Ki) * static_cast<size_t>(Ni) * sizeof(float);
+      t.sizes[2] =
+          static_cast<size_t>(Bi) * static_cast<size_t>(Mi) * static_cast<size_t>(Ni) * sizeof(float);
+      t.roles[0] = 1;
+      t.roles[1] = 1;
+      t.roles[2] = 2;
+      t.name = "tae_bmm";
+      s600::S600ReplayRecordTask(t);
+    }
     int rc = tae_bmm(s600::RuntimeContext(), Bi, Mi, Ki, Ni, a_ptr, b_ptr,
                      out_ptr);
     if (rc == 0) return out;
     TORCH_CHECK(rc == -1,
                 "s600ops: s600_tae_bmm_f32 failed (rc=", rc, ") for ",
                 self.sizes(), " x ", mat2.sizes());
-    // rc == -1: unsupported shape, use the VPU fallback below.
+    // rc == -1: shape unsupported by TAE. Matrix ops must run on TAE; the
+    // VPU bmm fallback is opt-in for debugging only.
+    const char* allow_vpu = std::getenv("FLAGOS_S600_ALLOW_VPU_BMM");
+    TORCH_CHECK(allow_vpu != nullptr && std::strcmp(allow_vpu, "1") == 0,
+                "s600ops: bmm shape ", self.sizes(), " x ", mat2.sizes(),
+                " (B=", Bi, " M=", Mi, " K=", Ki, " N=", Ni,
+                ") is not supported by s600_tae_bmm_f32; VPU bmm fallback is "
+                "disabled (matrix operations must use TAE; set "
+                "FLAGOS_S600_ALLOW_VPU_BMM=1 only for debugging)");
   }
   BmmFn bmm = Resolve<BmmFn>("s600_vpu_bmm_f32", "bmm");
   int rc = bmm(s600::RuntimeContext(), Bi, Mi, Ki, Ni, a_ptr, b_ptr, out_ptr);
-  TORCH_CHECK(rc == 0, "s600ops: bmm failed (rc=", rc, ") for ",
-              self.sizes(), " x ", mat2.sizes(),
-              " (the TAE matrix-unit bmm covers the four Qwen3 attention "
-              "shapes; the VPU bmm is the fallback, see s600_vpu_bmm_f32)");
+  TORCH_CHECK(rc == 0, "s600ops: VPU bmm debug fallback failed (rc=", rc,
+              ") for ", self.sizes(), " x ", mat2.sizes());
   return out;
 }
 

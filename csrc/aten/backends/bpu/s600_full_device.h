@@ -1,0 +1,69 @@
+#pragma once
+// C++ full-device decode executor skeleton (Qwen3 S600).
+// PlanHandle owns weights/KV/tables and static activations; Python performs
+// one call per decode step.  Embedding/argmax are ATen placeholders until
+// isa device kernels land.
+#include "s600_runtime.h"
+#include <ATen/ATen.h>
+#include <cstdint>
+#include <vector>
+
+namespace flagos::bpu::s600 {
+struct FdLayer {
+  at::Tensor q, k, v, o, gate, up, down, input_norm, post_norm, q_norm, k_norm;
+};
+struct FdPlan {
+  int n_layers = 0, n_heads = 0, n_kv = 0, head_dim = 0, hidden = 0;
+  int inter = 0, vocab = 0, max_seq = 0, n_rep = 0, cores = 4, position = 0;
+  float eps = 1e-6f, scale = 0.08838834764831845f;
+  at::Tensor embed_w, lm_head_w, final_norm_w;
+  std::vector<FdLayer> layers;
+  std::vector<std::vector<at::Tensor>> qtab, ktab;
+  at::Tensor kv_k, kv_v;
+  at::Tensor hidden_a, hidden_b, norm, q, k, v, qn, kn, attn, proj, gate, up, mlp, logits;
+  at::Tensor state, scratch, state_h, state_n, scratch_n;
+  int silu_pad = 0;  // padded element count for silu gate/up/mlp (bucket)
+  void* embed_state = nullptr;  // isa s600_embed (device embedding)
+  at::Tensor pf_hidden, pf_hidden2, pf_zero, pf_norm, pf_q, pf_qn, pf_k, pf_kn, pf_v;
+  at::Tensor pf_attn, pf_proj, pf_gate, pf_up, pf_mlp, pf_logits;
+  at::Tensor pf_qtab, pf_ktab;
+  void* pf_sep16 = nullptr;   // isa separate-pointer add_rmsnorm rows=16
+  // Per-layer + final norm weight repeated 16 times: [16,1024] f16.
+  // Layout: 2*l = input_norm of layer l, 2*l+1 = post_norm of layer l,
+  // 2*n_layers = final norm.
+  std::vector<at::Tensor> pf_wrep16;
+  // 8-head compact token-major KV layout [n_layers, max_seq, n_kv, head_dim]
+  // (env FLAGOS_S600_KV_LAYOUT=16 keeps the legacy 16-head head-major layout).
+  bool kv8 = true;
+  at::Tensor dec_scores, dec_probs;  // f32 [16 * max_seq] decode attention scratch
+  at::Tensor pf_scores, pf_probs;    // f32 [16 * 16 * lpad] prefill head-major scratch
+  at::Tensor pf_sm_param;            // own masked-softmax param buffer
+  int pf_lpad = 0;
+  void* argmax_state = nullptr;  // isa device argmax (f16 logits -> int32 token)
+  unsigned long long pf_chunks = 0, pf_total_ns = 0, pf_qkbuild_ns = 0,
+                             pf_qknorm_ns = 0, pf_kv_ns = 0, pf_attn_ns = 0,
+                             pf_norm_ns = 0, pf_tae_ns = 0,
+                             pf_qk_ns = 0, pf_sm_ns = 0, pf_pv_ns = 0,
+                             pf_argmax_ns = 0, pf_silu_ns = 0;
+  // env-gated FD debug stats (FLAGOS_S600_FD_STATS=1)
+  unsigned long long stat_steps = 0, stat_total_ns = 0, stat_embed_ns = 0,
+                             stat_kv_ns = 0, stat_argmax_ns = 0;
+  // decode split accumulators (FLAGOS_S600_FD_SPLIT=1 prints per step)
+  unsigned long long dec_mm_ns = 0, dec_qk_ns = 0, dec_sm_ns = 0,
+                             dec_pv_ns = 0, dec_norm_ns = 0, dec_silu_ns = 0,
+                             dec_lm_ns = 0, dec_rms_ns = 0, dec_qkn_ns = 0;
+};
+FLAGOS_EXPORT FdPlan* FdCreate(std::vector<at::Tensor> const& flat,
+                              std::vector<std::vector<at::Tensor>> const& qtab,
+                              std::vector<std::vector<at::Tensor>> const& ktab,
+                              int n_layers, int n_heads, int n_kv, int head_dim,
+                              int hidden, int inter, int vocab, int max_seq,
+                              double eps, double scale, int cores);
+FLAGOS_EXPORT int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids);
+FLAGOS_EXPORT void FdReset(FdPlan* p);
+FLAGOS_EXPORT void FdDestroy(FdPlan* p);
+FLAGOS_EXPORT int FdPosition(FdPlan* p);
+FLAGOS_EXPORT int64_t FdPrefill(FdPlan* p, const at::Tensor& ids16);
+FLAGOS_EXPORT void FdPrefillStats(FdPlan* p, unsigned long long out[8]);
+FLAGOS_EXPORT void FdGetStats(FdPlan* p, unsigned long long out[5]);
+}  // namespace flagos::bpu::s600

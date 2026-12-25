@@ -1,0 +1,886 @@
+#include "s600_full_device.h"
+#include <ATen/ops/embedding.h>
+#include <chrono>
+#include <dlfcn.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+
+namespace flagos::bpu::s600 {
+namespace {
+std::mutex g_fd_mu;
+
+// KV write for the legacy 16-head head-major layout [L, H, S, D] (decode) and
+// for the 8-head compact token-major layout [L, S, nkv, D] (decode t=1 and
+// prefill t=16).  k/v are always token-major [t, nkv, D] f16.
+void FdKvWrite(const at::Tensor& kv_k, const at::Tensor& kv_v,
+               const at::Tensor& k, const at::Tensor& v, int n_rep, int nkv,
+               int layer, int pos, int t, bool kv8) {
+  if (kv8) {
+    TORCH_CHECK(kv_k.scalar_type() == at::kHalf && kv_k.dim() == 4 &&
+                    kv_k.is_contiguous() && kv_v.is_contiguous(),
+                "fd kv_write: bad token-major KV");
+    const int64_t S = kv_k.size(1), NKV = kv_k.size(2), D = kv_k.size(3);
+    TORCH_CHECK(NKV == nkv && k.is_contiguous() && v.is_contiguous() &&
+                    k.numel() == static_cast<int64_t>(t) * nkv * D &&
+                    v.numel() == static_cast<int64_t>(t) * nkv * D,
+                "fd kv_write: bad token-major k/v");
+    TORCH_CHECK(layer >= 0 && layer < kv_k.size(0) && pos >= 0 && pos + t <= S,
+                "fd kv_write: range");
+    const char* kvenv = std::getenv("FLAGOS_S600_OWN_KV");
+    void* lib = LibraryHandle();
+    if (lib != nullptr && (kvenv == nullptr || std::strcmp(kvenv, "0") != 0)) {
+      using TmFn = int (*)(void*, void*, const void*, const void*, int, int,
+                           int, int, int, int);
+      auto tmfn = reinterpret_cast<TmFn>(
+          dlsym(lib, "s600_own_kv_write_f16_tm"));
+      if (tmfn != nullptr) {
+        int rc;
+        {
+          std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+          rc = tmfn(kv_k.data_ptr(), kv_v.data_ptr(), k.const_data_ptr(),
+                    v.const_data_ptr(), layer, pos, t, static_cast<int>(S),
+                    nkv, static_cast<int>(D));
+        }
+        TORCH_CHECK(rc == 0, "fd kv_write: tm kernel failed (rc=", rc, ")");
+        return;
+      }
+    }
+    AsyncCtxSync();
+    const uint16_t* ks = reinterpret_cast<const uint16_t*>(k.const_data_ptr());
+    const uint16_t* vs = reinterpret_cast<const uint16_t*>(v.const_data_ptr());
+    uint16_t* kd = reinterpret_cast<uint16_t*>(kv_k.data_ptr());
+    uint16_t* vd = reinterpret_cast<uint16_t*>(kv_v.data_ptr());
+    const size_t bytes = static_cast<size_t>(nkv) * D * sizeof(uint16_t);
+    for (int n = 0; n < t; ++n) {
+      const int64_t dst = ((static_cast<int64_t>(layer) * S + (pos + n)) * NKV) * D;
+      const int64_t src = static_cast<int64_t>(n) * nkv * D;
+      std::memcpy(kd + dst, ks + src, bytes);
+      std::memcpy(vd + dst, vs + src, bytes);
+    }
+    return;
+  }
+  const int64_t H = kv_k.size(1), S = kv_k.size(2), D = kv_k.size(3);
+  TORCH_CHECK(kv_k.scalar_type() == at::kHalf && kv_k.dim() == 4,
+              "fd kv_write: bad KV");
+  TORCH_CHECK(k.is_contiguous() && v.is_contiguous() &&
+                  k.numel() == static_cast<int64_t>(t) * nkv * D &&
+                  v.numel() == static_cast<int64_t>(t) * nkv * D,
+              "fd kv_write: bad k/v");
+  TORCH_CHECK(layer >= 0 && layer < kv_k.size(0) && pos >= 0 && pos + t <= S,
+              "fd kv_write: range");
+  // isa2 device KV-write kernel when present (env FLAGOS_S600_OWN_KV=0
+  // falls back to the temporary host memcpy path).
+  const char* kvenv = std::getenv("FLAGOS_S600_OWN_KV");
+  void* lib = LibraryHandle();
+  if (lib != nullptr && kvenv != nullptr && std::strcmp(kvenv, "0") != 0) {
+    using KvFn = int (*)(void*, void*, const void*, const void*, int, int,
+                         int, int, int, int, int);
+    static KvFn kvfn = reinterpret_cast<KvFn>(dlsym(lib, "s600_own_kv_write_f16"));
+    if (kvfn != nullptr) {
+      const int rc = kvfn(kv_k.data_ptr(), kv_v.data_ptr(), k.const_data_ptr(),
+                          v.const_data_ptr(), n_rep, layer, pos, t,
+                          static_cast<int>(H), static_cast<int>(S),
+                          static_cast<int>(D));
+      TORCH_CHECK(rc == 0, "fd kv_write: own kernel failed (rc=", rc, ")");
+      return;
+    }
+  }
+  AsyncCtxSync();
+  const uint16_t* ks = reinterpret_cast<const uint16_t*>(k.const_data_ptr());
+  const uint16_t* vs = reinterpret_cast<const uint16_t*>(v.const_data_ptr());
+  uint16_t* kd = reinterpret_cast<uint16_t*>(kv_k.data_ptr());
+  uint16_t* vd = reinterpret_cast<uint16_t*>(kv_v.data_ptr());
+  const size_t row = static_cast<size_t>(D) * sizeof(uint16_t);
+  for (int64_t h = 0; h < nkv; ++h) {
+    for (int r = 0; r < n_rep; ++r) {
+      const int64_t head = h * n_rep + r;
+      for (int n = 0; n < t; ++n) {
+        const int64_t dst =
+            ((static_cast<int64_t>(layer) * H + head) * S + (pos + n)) * D;
+        const int64_t src = (static_cast<int64_t>(n) * nkv + h) * D;
+        std::memcpy(kd + dst, ks + src, row);
+        std::memcpy(vd + dst, vs + src, row);
+      }
+    }
+  }
+}
+
+// isa2 separate-pointer rows=16 add_rmsnorm (zero-copy: no host pack/unpack).
+// x_dev/residual_dev/w_rep_dev/h_dev/y_dev are all [16,1024] f16 device rows;
+// w_rep_dev holds the 1024-wide norm weight repeated 16 times.
+bool FdSepAddRmsnorm(void* st, const at::Tensor& x, const at::Tensor& residual,
+                     const at::Tensor& w_rep, at::Tensor& h, at::Tensor& y) {
+  void* lib = LibraryHandle();
+  if (lib == nullptr) return false;
+  using RunFn = int (*)(void*, const void*, const void*, const void*, void*,
+                        void*, double*);
+  static RunFn run = reinterpret_cast<RunFn>(
+      dlsym(lib, "s600_own_add_rmsnorm_sep_run"));
+  if (run == nullptr) return false;
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  AsyncCtxSync();
+  double us = 0.0;
+  return run(st, x.const_data_ptr(), residual.const_data_ptr(),
+             w_rep.const_data_ptr(), h.data_ptr(), y.data_ptr(), &us) == 0;
+}
+
+// isa2 device masked softmax (s600_own_softmax): scores/probs are device f32
+// [T, Lpad] row-major blocks; the causal mask is applied in the kernel.
+int FdOwnSoftmaxLpad(int T, int kv_len) {
+  void* lib = LibraryHandle();
+  if (lib == nullptr) return 0;
+  using LpadFn = int (*)(int, int);
+  auto fn = reinterpret_cast<LpadFn>(dlsym(lib, "s600_own_softmax_lpad"));
+  return fn != nullptr ? fn(T, kv_len) : 0;
+}
+
+// Head-batched masked softmax ([H,T,Lpad], H=16; masked in-kernel).
+bool FdOwnSoftmaxHeadsAvailable() {
+  void* lib = LibraryHandle();
+  if (lib == nullptr) return false;
+  return dlsym(lib, "s600_own_softmax_heads_run") != nullptr;
+}
+
+bool FdOwnSoftmaxHeadsRun(void* scores, void* probs, void* param, int T, int H,
+                          int kv_len, int past) {
+  void* lib = LibraryHandle();
+  if (lib == nullptr) return false;
+  using RunFn = int (*)(void*, const void*, void*, void*, int, int, int, int,
+                        double*);
+  auto run = reinterpret_cast<RunFn>(
+      dlsym(lib, "s600_own_softmax_heads_run"));
+  if (run == nullptr) return false;
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  return run(RuntimeContext(), scores, probs, param, T, H, kv_len, past,
+             nullptr) == 0;
+}
+
+// isa2 device argmax over f16 logits: the logits never leave device memory;
+// the only host read is the 4-byte int32 token id returned in *tok.
+bool FdOwnArgmax(void* st, const at::Tensor& logits, int vocab, int32_t* tok) {
+  void* lib = LibraryHandle();
+  if (lib == nullptr) return false;
+  using Fn = int (*)(void*, const void*, int, int32_t*, int32_t*, double*);
+  auto fn = reinterpret_cast<Fn>(dlsym(lib, "s600_own_argmax_f16"));
+  if (fn == nullptr) return false;
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  double us = 0.0;
+  return fn(st, logits.const_data_ptr(), vocab, nullptr, tok, &us) == 0;
+}
+}  // namespace
+
+FdPlan* FdCreate(std::vector<at::Tensor> const& flat,
+                 std::vector<std::vector<at::Tensor>> const& qtab,
+                 std::vector<std::vector<at::Tensor>> const& ktab,
+                 int n_layers, int n_heads, int n_kv, int head_dim, int hidden,
+                 int inter, int vocab, int max_seq, double eps, double scale,
+                 int cores) {
+  const int expected = 3 + n_layers * 11 + 2;
+  TORCH_CHECK(static_cast<int>(flat.size()) == expected,
+              "fd create: expected ", expected, " tensors, got ", flat.size());
+  auto* p = new FdPlan();
+  p->n_layers = n_layers; p->n_heads = n_heads; p->n_kv = n_kv;
+  p->head_dim = head_dim; p->hidden = hidden; p->inter = inter;
+  p->vocab = vocab; p->max_seq = max_seq; p->n_rep = n_heads / n_kv;
+  p->cores = cores; p->eps = static_cast<float>(eps);
+  p->scale = static_cast<float>(scale);
+  p->embed_w = flat[0]; p->lm_head_w = flat[1]; p->final_norm_w = flat[2];
+  int idx = 3;
+  p->layers.resize(n_layers);
+  for (int l = 0; l < n_layers; ++l) {
+    auto& L = p->layers[l];
+    L.q = flat[idx++]; L.k = flat[idx++]; L.v = flat[idx++];
+    L.o = flat[idx++]; L.gate = flat[idx++]; L.up = flat[idx++];
+    L.down = flat[idx++]; L.input_norm = flat[idx++];
+    L.post_norm = flat[idx++]; L.q_norm = flat[idx++]; L.k_norm = flat[idx++];
+  }
+  p->kv_k = flat[idx++]; p->kv_v = flat[idx++];
+  p->qtab = qtab; p->ktab = ktab;
+  TORCH_CHECK(static_cast<int>(p->qtab.size()) == n_layers &&
+                  static_cast<int>(p->ktab.size()) == n_layers,
+              "fd create: table layer count");
+  auto opt = p->embed_w.options();
+  auto mk = [&](std::initializer_list<int64_t> sz) {
+    return at::empty(sz, opt);
+  };
+  {
+    const char* kvenv = std::getenv("FLAGOS_S600_KV_LAYOUT");
+    p->kv8 = !(kvenv != nullptr && std::strcmp(kvenv, "16") == 0);
+    if (p->kv8) {
+      TORCH_CHECK(p->kv_k.dim() == 4 && p->kv_k.size(0) == n_layers &&
+                      p->kv_k.size(1) == max_seq && p->kv_k.size(2) == n_kv &&
+                      p->kv_k.size(3) == head_dim &&
+                      p->kv_v.sizes() == p->kv_k.sizes() &&
+                      p->kv_k.is_contiguous() && p->kv_v.is_contiguous(),
+                  "fd create: kv8 expects KV [n_layers,max_seq,n_kv,head_dim]");
+      auto optf = opt.dtype(at::kFloat);
+      p->dec_scores = at::empty({16 * static_cast<int64_t>(max_seq)}, optf);
+      p->dec_probs = at::empty({16 * static_cast<int64_t>(max_seq)}, optf);
+      p->pf_sm_param = at::empty({32768}, optf);
+      int64_t cap = 256;
+      while (cap < max_seq) cap <<= 1;
+      p->pf_lpad = static_cast<int>(cap);
+      // scores are zero-initialised so the softmax kernels never see NaN in
+      // the padded tail columns that QK leaves untouched.
+      p->pf_scores = at::zeros({16 * 16 * cap}, optf);
+      p->pf_probs = at::empty({16 * 16 * cap}, optf);
+    }
+  }
+  p->hidden_a = mk({1, 1, hidden}); p->hidden_b = mk({1, 1, hidden});
+  p->norm = mk({1, 1, hidden});
+  p->q = mk({1, n_heads, 1, head_dim}); p->k = mk({1, n_kv, 1, head_dim});
+  p->v = mk({1, n_kv, 1, head_dim});
+  p->qn = mk({1, n_heads, 1, head_dim}); p->kn = mk({1, n_kv, 1, head_dim});
+  p->attn = mk({1, 1, n_heads * head_dim}); p->proj = mk({1, 1, hidden});
+  p->silu_pad = SiluPadElems(inter);
+  if (p->silu_pad <= 0) p->silu_pad = inter;
+  p->gate = mk({1, 1, p->silu_pad}); p->up = mk({1, 1, p->silu_pad});
+  p->mlp = mk({1, 1, p->silu_pad}); p->logits = mk({1, 1, vocab});
+  p->state = mk({2 * hidden});
+  p->scratch = mk({2 * hidden});
+  p->state_h = p->state.narrow(0, 0, hidden).view({1, 1, hidden});
+  p->state_n = p->state.narrow(0, hidden, hidden).view({1, 1, hidden});
+  p->scratch_n = p->scratch.narrow(0, hidden, hidden).view({1, 1, hidden});
+  // Prefill static buffers (chunk T=16; M=16 TAE; last-token lm_head).
+  const int64_t T = 16;
+  p->pf_hidden = at::empty({T, hidden}, opt);
+  p->pf_hidden2 = at::empty({T, hidden}, opt);
+  p->pf_zero = at::zeros({T, hidden}, opt);
+  p->pf_norm = at::empty({T, hidden}, opt);
+  p->pf_q = at::empty({T, n_heads * head_dim}, opt);
+  p->pf_qn = at::empty({T, n_heads * head_dim}, opt);
+  p->pf_k = at::empty({T, n_kv * head_dim}, opt);
+  p->pf_kn = at::empty({T, n_kv * head_dim}, opt);
+  p->pf_v = at::empty({T, n_kv * head_dim}, opt);
+  p->pf_attn = at::empty({T, n_heads * head_dim}, opt);
+  p->pf_proj = at::empty({T, hidden}, opt);
+  p->pf_gate = at::empty({T, inter}, opt);
+  p->pf_up = at::empty({T, inter}, opt);
+  p->pf_mlp = at::empty({T, inter}, opt);
+  p->pf_logits = at::empty({1, 1, vocab}, opt);
+  p->pf_qtab = at::empty({T * n_heads * head_dim}, opt);
+  p->pf_ktab = at::empty({T * n_kv * head_dim}, opt);
+  // Prefill rows=16 separate-pointer add_rmsnorm: create the kernel state and
+  // one [16,1024] repeated-weight buffer per norm site (input/post per layer
+  // plus the final norm).  FLAGOS_S600_OWN_ADDRMS=0 keeps the packed
+  // OwnAddRmsnormOut fallback.
+  {
+    const char* adenv = std::getenv("FLAGOS_S600_OWN_ADDRMS");
+    const bool want_sep = adenv == nullptr || std::strcmp(adenv, "0") != 0;
+    if (want_sep && LibraryHandle() != nullptr) {
+      using CreateFn = int (*)(void*, int, void**);
+      auto create = reinterpret_cast<CreateFn>(
+          dlsym(LibraryHandle(), "s600_own_add_rmsnorm_sep_create"));
+      if (create != nullptr) {
+        std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+        void* st = nullptr;
+        if (create(RuntimeContext(), 16, &st) == 0 && st != nullptr) {
+          p->pf_sep16 = st;
+        }
+      }
+    }
+    if (p->pf_sep16 != nullptr) {
+      TORCH_CHECK(hidden == 1024, "fd create: sep add_rmsnorm expects hidden=1024");
+      auto mk_rep = [&](const at::Tensor& w) {
+        TORCH_CHECK(w.scalar_type() == at::kHalf && w.is_contiguous() &&
+                        w.numel() == hidden,
+                    "fd create: bad norm weight for sep add_rmsnorm");
+        at::Tensor r = at::empty({16, hidden}, opt);
+        auto* dst = static_cast<uint8_t*>(r.data_ptr());
+        const auto* src = static_cast<const uint8_t*>(w.const_data_ptr());
+        const size_t row = static_cast<size_t>(hidden) * sizeof(uint16_t);
+        for (int i = 0; i < 16; ++i) std::memcpy(dst + i * row, src, row);
+        return r;
+      };
+      p->pf_wrep16.resize(2 * n_layers + 1);
+      for (int l = 0; l < n_layers; ++l) {
+        p->pf_wrep16[2 * l] = mk_rep(p->layers[l].input_norm);
+        p->pf_wrep16[2 * l + 1] = mk_rep(p->layers[l].post_norm);
+      }
+      p->pf_wrep16[2 * n_layers] = mk_rep(p->final_norm_w);
+    }
+  }
+  if (LibraryHandle() != nullptr) {
+    using CreateFn = int (*)(void*, void**);
+    auto create = reinterpret_cast<CreateFn>(
+        dlsym(LibraryHandle(), "s600_own_embed_create"));
+    if (create != nullptr) {
+      void* st = nullptr;
+      if (create(RuntimeContext(), &st) == 0) p->embed_state = st;
+    }
+    // isa2 device argmax state (f16 logits -> int32 token, 4-byte host read).
+    // env FLAGOS_S600_OWN_ARGMAX=0 keeps the host argmax fallback.
+    const char* argenv = std::getenv("FLAGOS_S600_OWN_ARGMAX");
+    if (argenv == nullptr || std::strcmp(argenv, "0") != 0) {
+      using ArgCreateFn = int (*)(void*, int, void**);
+      auto argcreate = reinterpret_cast<ArgCreateFn>(
+          dlsym(LibraryHandle(), "s600_own_argmax_create"));
+      if (argcreate != nullptr) {
+        std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+        void* st = nullptr;
+        if (argcreate(RuntimeContext(), vocab, &st) == 0 && st != nullptr) {
+          p->argmax_state = st;
+        }
+      }
+    }
+  }
+  return p;
+}
+
+void FdReset(FdPlan* p) { if (p) p->position = 0; }
+void FdGetStats(FdPlan* p, unsigned long long out[5]) {
+  if (!p) return;
+  out[0] = p->stat_steps; out[1] = p->stat_total_ns;
+  out[2] = p->stat_embed_ns; out[3] = p->stat_kv_ns;
+  out[4] = p->stat_argmax_ns;
+}
+int FdPosition(FdPlan* p) { return p ? p->position : 0; }
+void FdDestroy(FdPlan* p) {
+  if (!p) return;
+  if (p->pf_sep16 != nullptr && LibraryHandle() != nullptr) {
+    using DestroyFn = void (*)(void*);
+    auto destroy = reinterpret_cast<DestroyFn>(
+        dlsym(LibraryHandle(), "s600_own_add_rmsnorm_sep_destroy"));
+    if (destroy != nullptr) destroy(p->pf_sep16);
+    p->pf_sep16 = nullptr;
+  }
+  if (p->embed_state != nullptr && LibraryHandle() != nullptr) {
+    using DestroyFn = void (*)(void*);
+    auto destroy = reinterpret_cast<DestroyFn>(
+        dlsym(LibraryHandle(), "s600_own_embed_destroy"));
+    if (destroy != nullptr) destroy(p->embed_state);
+    p->embed_state = nullptr;
+  }
+  if (p->argmax_state != nullptr && LibraryHandle() != nullptr) {
+    using DestroyFn = void (*)(void*);
+    auto destroy = reinterpret_cast<DestroyFn>(
+        dlsym(LibraryHandle(), "s600_own_argmax_destroy"));
+    if (destroy != nullptr) destroy(p->argmax_state);
+    p->argmax_state = nullptr;
+  }
+  delete p;
+}
+
+int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
+  TORCH_CHECK(p != nullptr, "fd decode: null plan");
+  std::lock_guard<std::mutex> lock(g_fd_mu);
+  const char* senv = std::getenv("FLAGOS_S600_FD_STATS");
+  const bool stats = senv != nullptr && std::strcmp(senv, "0") != 0;
+  const auto t_all0 = std::chrono::steady_clock::now();
+  unsigned long long embed_ns = 0, kv_ns = 0, argmax_ns = 0;
+  TORCH_CHECK(p->position >= 0 && p->position < p->max_seq,
+              "fd decode: position out of range");
+  const auto& first = p->layers[0];
+  at::Tensor ids = token_ids.scalar_type() == at::kLong
+                       ? token_ids
+                       : token_ids.to(at::kLong);
+  auto te0 = std::chrono::steady_clock::now();
+  bool embedded = false;
+  const char* eenv = std::getenv("FLAGOS_S600_OWN_EMBED");
+  if (p->embed_state != nullptr && (eenv == nullptr || std::strcmp(eenv, "0") != 0) &&
+      (token_ids.scalar_type() == at::kLong || token_ids.scalar_type() == at::kInt) &&
+      p->hidden == 1024) {
+    using LookupFn = int (*)(void*, const void*, const void*, int, int, int,
+                             void*, int, int, double*);
+    static LookupFn lookup = reinterpret_cast<LookupFn>(
+        dlsym(LibraryHandle(), "s600_own_embedding_lookup"));
+    if (lookup != nullptr) {
+      double us = 0.0;
+      const int i64 = token_ids.scalar_type() == at::kLong ? 1 : 0;
+      const int rc = lookup(p->embed_state, p->embed_w.const_data_ptr(),
+                            token_ids.const_data_ptr(), 1, i64, 1,
+                            p->state_h.data_ptr(), p->hidden, p->vocab, &us);
+      embedded = (rc == 0);
+    }
+  }
+  if (!embedded) {
+    at::Tensor emb = at::embedding(p->embed_w, ids);
+    p->state_h.copy_(emb.view_as(p->state_h));
+  }
+  TORCH_CHECK(RmsNormOwnExt(p->state_h, first.input_norm, p->state_n, p->hidden, 1),
+              "fd decode: initial rmsnorm failed");
+  embed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                 std::chrono::steady_clock::now() - te0).count();
+  const auto tnow = [] { return std::chrono::steady_clock::now(); };
+  unsigned long long mm_ns = 0, qk_ns = 0, sm_ns = 0, pv_ns = 0,
+                     nrm_ns = 0, silu_ns = 0, lm_ns = 0, rms_ns = 0,
+                     qkn_ns = 0;
+  auto lap = [&](unsigned long long& acc,
+                 std::chrono::steady_clock::time_point& t) {
+    const auto n = tnow();
+    acc += static_cast<unsigned long long>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(n - t).count());
+    t = n;
+  };
+  for (int lay = 0; lay < p->n_layers; ++lay) {
+    auto& L = p->layers[lay];
+    at::Tensor norm = p->state_n;
+    auto tm = tnow();
+    TaeMmBatchInto({norm, norm, norm}, {L.q, L.k, L.v},
+                   {p->q.view({1, -1}), p->k.view({1, -1}), p->v.view({1, -1})},
+                   p->cores);
+    lap(mm_ns, tm);
+    TORCH_CHECK(QkNormRopeExt(p->q, p->qtab[lay][p->position], p->qn, p->n_heads),
+                "fd decode: qknorm q failed");
+    TORCH_CHECK(QkNormRopeExt(p->k, p->ktab[lay][p->position], p->kn, p->n_kv),
+                "fd decode: qknorm k failed");
+    lap(qkn_ns, tm);
+    auto tkv0 = std::chrono::steady_clock::now();
+    FdKvWrite(p->kv_k, p->kv_v, p->kn, p->v, p->n_rep, p->n_kv, lay,
+              p->position, 1, p->kv8);
+    kv_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - tkv0).count();
+    const int dec_L = p->position + 1;
+    if (p->kv8) {
+      // 8-head compact token-major KV: QK -> at::softmax -> PV.
+      void* lib = LibraryHandle();
+      TORCH_CHECK(lib != nullptr, "fd decode: libs600ops is not loaded");
+      using QkFn = int (*)(void*, int, const void*, const void*, int, float,
+                           void*);
+      using PvFn = int (*)(void*, int, const void*, const void*, int, void*);
+      auto qk = reinterpret_cast<QkFn>(
+          dlsym(lib, "s600_tae_bmm_f16_qk_tm"));
+      auto pv = reinterpret_cast<PvFn>(
+          dlsym(lib, "s600_tae_bmm_f16_pv_tm"));
+      TORCH_CHECK(qk != nullptr && pv != nullptr,
+                  "fd decode: missing s600_tae_bmm_f16_{qk,pv}_tm");
+      const int64_t layer_off = static_cast<int64_t>(lay) * p->max_seq *
+                                p->n_kv * p->head_dim;
+      const uint16_t* k_tm =
+          reinterpret_cast<const uint16_t*>(p->kv_k.const_data_ptr()) +
+          layer_off;
+      const uint16_t* v_tm =
+          reinterpret_cast<const uint16_t*>(p->kv_v.const_data_ptr()) +
+          layer_off;
+      float* scores = p->dec_scores.data_ptr<float>();
+      float* probs = p->dec_probs.data_ptr<float>();
+      auto tq = tnow();
+      {
+        std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+        const int rc = qk(RuntimeContext(), dec_L, p->qn.const_data_ptr(),
+                          k_tm, p->n_kv, p->scale, scores);
+        TORCH_CHECK(rc == 0, "fd decode: qk_tm failed (rc=", rc,
+                    ") L=", dec_L);
+      }
+      lap(qk_ns, tq);
+      at::Tensor sc = p->dec_scores.narrow(0, 0, 16 * dec_L).view({16, dec_L});
+      at::Tensor pr = p->dec_probs.narrow(0, 0, 16 * dec_L).view({16, dec_L});
+      at::_softmax_out(pr, sc, -1, false);
+      lap(sm_ns, tq);
+      {
+        std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+        const int rc = pv(RuntimeContext(), dec_L, probs, v_tm, p->n_kv,
+                          p->attn.data_ptr());
+        TORCH_CHECK(rc == 0, "fd decode: pv_tm failed (rc=", rc,
+                    ") L=", dec_L);
+      }
+      lap(pv_ns, tq);
+    } else {
+      auto tq = tnow();
+      TaeAttnF16(p->qn, p->kv_k.select(0, lay), p->kv_v.select(0, lay),
+                 p->attn, dec_L, p->n_kv, 2LL * p->max_seq * p->head_dim,
+                 p->scale);
+      lap(qk_ns, tq);
+    }
+    // o_proj writes x directly into the second half of state (norm no longer
+    // needed).  add_rmsnorm is commutative, so state=[h|x_o] is fed as packed
+    // input and scratch becomes [h+y_norm].
+    tm = tnow();
+    TaeMmBatchInto({p->attn.view({1, -1})}, {L.o},
+                   {p->state_n.view({1, -1})}, p->cores);
+    lap(mm_ns, tm);
+    TORCH_CHECK(OwnAddRmsnormRaw(p->state, L.post_norm, p->scratch, 1),
+                "fd decode: post add_rmsnorm raw failed");
+    lap(rms_ns, tm);
+    at::Tensor norm2 = p->scratch_n;
+    at::Tensor gate_out = p->gate.narrow(2, 0, p->inter).view({1, -1});
+    at::Tensor up_out = p->up.narrow(2, 0, p->inter).view({1, -1});
+    TaeMmBatchInto({norm2, norm2}, {L.gate, L.up}, {gate_out, up_out},
+                   p->cores);
+    lap(mm_ns, tm);
+    TORCH_CHECK(OwnSiluRaw(p->gate, p->up, p->mlp, p->inter),
+                "fd decode: silu_raw failed");
+    lap(silu_ns, tm);
+    at::Tensor mlp_in = p->mlp.narrow(2, 0, p->inter).view({1, -1});
+    // down_proj overwrites scratch's norm half -> scratch=[h|x_down].
+    TaeMmBatchInto({mlp_in}, {L.down}, {p->scratch_n.view({1, -1})},
+                   p->cores);
+    lap(mm_ns, tm);
+    at::Tensor nw = (lay + 1 < p->n_layers)
+                        ? p->layers[lay + 1].input_norm
+                        : p->final_norm_w;
+    TORCH_CHECK(OwnAddRmsnormRaw(p->scratch, nw, p->state, 1),
+                "fd decode: next add_rmsnorm raw failed");
+    lap(rms_ns, tm);
+  }
+  auto tlm = tnow();
+  TaeMmBatchInto({p->state_n}, {p->lm_head_w}, {p->logits.view({1, -1})},
+                 p->cores);
+  lap(lm_ns, tlm);
+  auto ta0 = std::chrono::steady_clock::now();
+  int64_t tok = -1;
+  bool arg_ok = false;
+  if (p->argmax_state != nullptr) {
+    int32_t tok32 = -1;
+    arg_ok = FdOwnArgmax(p->argmax_state, p->logits, p->vocab, &tok32);
+    if (arg_ok) tok = static_cast<int64_t>(tok32);
+  }
+  if (!arg_ok) {
+    at::Tensor lc = p->logits.to(at::kFloat);
+    tok = lc.argmax(-1).cpu().item<int64_t>();
+  }
+  argmax_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - ta0).count();
+  if (stats) {
+    p->stat_steps++;
+    p->stat_total_ns += static_cast<unsigned long long>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(tnow() - t_all0)
+            .count());
+    p->stat_embed_ns += embed_ns; p->stat_kv_ns += kv_ns;
+    p->stat_argmax_ns += argmax_ns;
+    p->dec_mm_ns += mm_ns; p->dec_qk_ns += qk_ns; p->dec_sm_ns += sm_ns;
+    p->dec_pv_ns += pv_ns; p->dec_silu_ns += silu_ns;
+    p->dec_lm_ns += lm_ns;
+    p->dec_rms_ns += rms_ns; p->dec_qkn_ns += qkn_ns;
+    const char* dsenv = std::getenv("FLAGOS_S600_FD_SPLIT");
+    if (dsenv != nullptr && std::strcmp(dsenv, "0") != 0) {
+      fprintf(stderr,
+              "FD_DEC_SPLIT mm=%.2f qk=%.2f sm=%.2f pv=%.2f rms=%.2f "
+              "qkn=%.2f silu=%.2f lm=%.2f kv=%.2f embed=%.2f argmax=%.2f "
+              "total=%.2f\n",
+              mm_ns / 1e6, qk_ns / 1e6, sm_ns / 1e6, pv_ns / 1e6,
+              rms_ns / 1e6, qkn_ns / 1e6, silu_ns / 1e6, lm_ns / 1e6,
+              kv_ns / 1e6,
+              embed_ns / 1e6, argmax_ns / 1e6,
+              static_cast<double>(p->stat_total_ns) /
+                  static_cast<double>(p->stat_steps) / 1e6);
+    }
+  }
+  p->position++;
+  return tok;
+}
+void FdPrefillStats(FdPlan* p, unsigned long long out[8]) {
+  if (!p) return;
+  out[0]=p->pf_chunks; out[1]=p->pf_total_ns; out[2]=p->pf_qkbuild_ns;
+  out[3]=p->pf_qknorm_ns; out[4]=p->pf_kv_ns; out[5]=p->pf_attn_ns;
+  out[6]=p->pf_norm_ns; out[7]=p->pf_tae_ns;
+}
+
+int64_t FdPrefill(FdPlan* p, const at::Tensor& ids16) {
+  TORCH_CHECK(p != nullptr, "fd prefill: null plan");
+  std::lock_guard<std::mutex> lock(g_fd_mu);
+  const char* pfenv = std::getenv("FLAGOS_S600_FD_STATS");
+  const bool pfstats = pfenv != nullptr && std::strcmp(pfenv, "0") != 0;
+  const char* spenv = std::getenv("FLAGOS_S600_FD_SPLIT");
+  const bool pf_split = spenv != nullptr && std::strcmp(spenv, "0") != 0;
+  const auto pf_all0 = std::chrono::steady_clock::now();
+  const auto ns_since = [](std::chrono::steady_clock::time_point t) {
+    return static_cast<unsigned long long>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t).count());
+  };
+  unsigned long long qkbuild_ns=0, qknorm_ns=0, kv_ns=0, attn_ns=0, norm_ns=0, tae_ns=0;
+  unsigned long long qk_ns=0, sm_ns=0, pv_ns=0, silu_ns=0;
+  TORCH_CHECK(ids16.numel() == 16, "fd prefill: expects 16 token ids");
+  const int64_t pos = p->position;
+  TORCH_CHECK(pos % 16 == 0 && pos + 16 <= p->max_seq,
+              "fd prefill: position out of range");
+  const int64_t T = 16;
+  at::Tensor ids = ids16.scalar_type() == at::kLong ? ids16 : ids16.to(at::kLong);
+  // 1) embedding: isa device lookup for all 16 rows (fallback ATen).
+  bool embedded = false;
+  const char* eenv = std::getenv("FLAGOS_S600_OWN_EMBED");
+  if (p->embed_state != nullptr && (eenv == nullptr || std::strcmp(eenv, "0") != 0) &&
+      (ids.scalar_type() == at::kLong || ids.scalar_type() == at::kInt) &&
+      p->hidden == 1024) {
+    using LookupFn = int (*)(void*, const void*, const void*, int, int, int,
+                             void*, int, int, double*);
+    static LookupFn lookup = reinterpret_cast<LookupFn>(
+        dlsym(LibraryHandle(), "s600_own_embedding_lookup"));
+    if (lookup != nullptr) {
+      double us = 0.0;
+      const int i64 = ids.scalar_type() == at::kLong ? 1 : 0;
+      embedded = lookup(p->embed_state, p->embed_w.const_data_ptr(),
+                        ids.const_data_ptr(), 1, i64, static_cast<int>(T),
+                        p->pf_hidden.data_ptr(), p->hidden, p->vocab, &us) == 0;
+    }
+  }
+  if (!embedded) {
+    at::Tensor emb = at::embedding(p->embed_w, ids.reshape({-1}));
+    p->pf_hidden.copy_(emb.view({T, p->hidden}));
+  }
+  // Norm helper: separate-pointer rows=16 fast path when the isa kernel is
+  // present (FLAGOS_S600_OWN_ADDRMS=0 or missing symbols -> packed fallback).
+  const auto fd_norm = [&](const at::Tensor& x, const at::Tensor& res,
+                           const at::Tensor& w, int wrep_idx,
+                           at::Tensor& h, at::Tensor& y) -> bool {
+    if (p->pf_sep16 != nullptr) {
+      return FdSepAddRmsnorm(p->pf_sep16, x, res, p->pf_wrep16[wrep_idx],
+                             h, y);
+    }
+    return OwnAddRmsnormOut(x, res, w, h, y, 16);
+  };
+  const auto& L0 = p->layers[0];
+  TORCH_CHECK(fd_norm(p->pf_hidden, p->pf_zero, L0.input_norm, 0,
+                      p->pf_hidden2, p->pf_norm),
+              "fd prefill: initial norm failed");
+  std::swap(p->pf_hidden, p->pf_hidden2);
+  const int64_t kv_len = pos + T;
+  // Build the 16-token q/k tables for all 28 layers once (56 cat ops) before
+  // the layer loop; layers then use the contiguous chunk tables directly.
+  auto tb0 = std::chrono::steady_clock::now();
+  std::vector<at::Tensor> chunk_q, chunk_k;
+  chunk_q.reserve(p->n_layers); chunk_k.reserve(p->n_layers);
+  for (int lay = 0; lay < p->n_layers; ++lay) {
+    std::vector<at::Tensor> vq, vk;
+    vq.reserve(T); vk.reserve(T);
+    for (int t = 0; t < T; ++t) {
+      vq.push_back(p->qtab[lay][pos + t].reshape({-1}));
+      vk.push_back(p->ktab[lay][pos + t].reshape({-1}));
+    }
+    chunk_q.push_back(at::cat(vq, 0));
+    chunk_k.push_back(at::cat(vk, 0));
+  }
+  qkbuild_ns += ns_since(tb0);
+  auto q3 = p->pf_q.view({T, p->n_heads, p->head_dim});
+  auto qn3 = p->pf_qn.view({T, p->n_heads, p->head_dim});
+  auto k3 = p->pf_k.view({T, p->n_kv, p->head_dim});
+  auto kn3 = p->pf_kn.view({T, p->n_kv, p->head_dim});
+  auto v3 = p->pf_v.view({T, p->n_kv, p->head_dim});
+  const auto optf = p->pf_hidden.options().dtype(at::kFloat);
+  // kv8 path: TAE token-major GQA attention.  Default softmax is the packed
+  // [16,T,kv_len] mask add + at::softmax path.  Opt-in:
+  // FLAGOS_S600_OWN_SOFTMAX_HEADS=1 selects the isa2 head-batched masked
+  // softmax ([H,T,Lpad], Lpad=next_pow2(max(256,kv_len))) for Lpad<=1024;
+  // Lpad=2048 always falls back to packed.
+  const bool use_tm8 = p->kv8;
+  const char* smenv = std::getenv("FLAGOS_S600_OWN_SOFTMAX_HEADS");
+  // Head-batched own softmax is opt-in: FLAGOS_S600_OWN_SOFTMAX_HEADS=1.
+  // Default (packed mask+at::softmax) is faster in wall time for short kv_len
+  // because heads_run uses the s600_run copy path + per-call param fill/flush.
+  const bool want_heads = smenv != nullptr && std::strcmp(smenv, "0") != 0;
+  int sm_lpad = 0;
+  bool use_heads_sm = false;
+  if (use_tm8 && want_heads) {
+    sm_lpad = FdOwnSoftmaxLpad(16, static_cast<int>(kv_len));
+    TORCH_CHECK(sm_lpad >= kv_len && sm_lpad > 0,
+                "fd prefill: own softmax unsupported kv_len=", kv_len);
+    use_heads_sm = sm_lpad <= 1024 && FdOwnSoftmaxHeadsAvailable();
+  }
+  int pf_used_lpad = 0;
+  // Causal mask on device (0 / -inf).  Legacy path: [1,1,16,kv_len];
+  // tm8 packed-at::softmax path: [1,16,kv_len] broadcast over 16 heads.
+  at::Tensor mask;
+  if (!use_tm8) {
+    auto qpos = at::arange(T, optf) + static_cast<double>(pos);
+    auto kpos = at::arange(kv_len, optf);
+    mask = at::where(qpos.reshape({T, 1}) >= kpos.reshape({1, kv_len}),
+                     at::zeros({T, kv_len}, optf),
+                     at::full({T, kv_len}, -1e30f, optf))
+               .view({1, 1, T, kv_len});
+  } else if (!use_heads_sm) {
+    auto qpos = at::arange(T, optf) + static_cast<double>(pos);
+    auto kpos = at::arange(kv_len, optf);
+    mask = at::where(qpos.reshape({T, 1}) >= kpos.reshape({1, kv_len}),
+                     at::zeros({T, kv_len}, optf),
+                     at::full({T, kv_len}, -1e30f, optf))
+               .view({1, T, kv_len});
+  }
+  for (int lay = 0; lay < p->n_layers; ++lay) {
+    auto& L = p->layers[lay];
+    // 2) TAE M=16 QKV.
+    auto tt0 = std::chrono::steady_clock::now();
+    TaeMmBatchInto({p->pf_norm, p->pf_norm, p->pf_norm}, {L.q, L.k, L.v},
+                   {p->pf_q, p->pf_k, p->pf_v}, p->cores);
+    tae_ns += ns_since(tt0);
+    auto tq0 = std::chrono::steady_clock::now();
+    TORCH_CHECK(QkNormBigOut(p->pf_q, chunk_q[lay], p->pf_qn, 256),
+                "fd prefill: qknorm_big q failed");
+    TORCH_CHECK(QkNormBigOut(p->pf_k, chunk_k[lay], p->pf_kn, 128),
+                "fd prefill: qknorm_big k failed");
+    qknorm_ns += ns_since(tq0);
+    // 3) KV write chunk (head-major, existing KvWriteChunk; host memcpy for
+    //    now); one call/layer instead of per-token.
+    auto tkv0 = std::chrono::steady_clock::now();
+    if (use_tm8) {
+      FdKvWrite(p->kv_k, p->kv_v, p->pf_kn, p->pf_v, p->n_rep, p->n_kv, lay,
+                static_cast<int>(pos), static_cast<int>(T), true);
+    } else {
+      at::Tensor k_hm = kn3.transpose(0, 1).contiguous();
+      at::Tensor v_hm = v3.transpose(0, 1).contiguous();
+      KvWriteChunk(p->kv_k, p->kv_v, k_hm, v_hm, p->n_rep, lay,
+                   static_cast<int>(pos), static_cast<int>(T));
+    }
+    kv_ns += ns_since(tkv0);
+    // 4) Attention chunk-level: f32 QK bmm (B=16) -> mask -> softmax -> PV.
+    auto ta0 = std::chrono::steady_clock::now();
+    if (use_tm8) {
+      void* lib = LibraryHandle();
+      TORCH_CHECK(lib != nullptr, "fd prefill: libs600ops is not loaded");
+      using QkPadFn = int (*)(void*, int, int, int, const void*, const void*,
+                              int, int, float, float*, int);
+      using PvPadFn = int (*)(void*, int, int, int, const float*, int,
+                              const void*, int, float*, uint16_t*, int);
+      auto qk = reinterpret_cast<QkPadFn>(
+          dlsym(lib, "s600_tae_bmm_qk_gqa_tm_pad"));
+      auto pv = reinterpret_cast<PvPadFn>(
+          dlsym(lib, "s600_tae_bmm_pv_gqa_tm_pad"));
+      TORCH_CHECK(qk != nullptr && pv != nullptr,
+                  "fd prefill: missing token-major GQA pad bmm symbols");
+      const int64_t layer_off = static_cast<int64_t>(lay) * p->max_seq *
+                                p->n_kv * p->head_dim;
+      const uint16_t* k_tm =
+          reinterpret_cast<const uint16_t*>(p->kv_k.const_data_ptr()) +
+          layer_off;
+      const uint16_t* v_tm =
+          reinterpret_cast<const uint16_t*>(p->kv_v.const_data_ptr()) +
+          layer_off;
+      float* scores = p->pf_scores.data_ptr<float>();
+      float* probs = p->pf_probs.data_ptr<float>();
+      const int lpad = use_heads_sm ? sm_lpad : static_cast<int>(kv_len);
+      pf_used_lpad = lpad;
+      auto ts0 = std::chrono::steady_clock::now();
+      {
+        std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+        const int rc = qk(RuntimeContext(), static_cast<int>(T),
+                          static_cast<int>(kv_len), lpad,
+                          p->pf_qn.const_data_ptr(), k_tm, 1, 1, p->scale,
+                          scores, 0);
+        TORCH_CHECK(rc == 0, "fd prefill: qk_gqa_tm_pad failed (rc=", rc,
+                    ") kv_len=", kv_len);
+      }
+      auto ts1 = std::chrono::steady_clock::now();
+      qk_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(ts1 - ts0).count();
+      if (use_heads_sm) {
+        // isa2 head-batched masked softmax: [H=16, T=16, Lpad] in one call;
+        // no mask add, no at::softmax.
+        TORCH_CHECK(FdOwnSoftmaxHeadsRun(scores, probs,
+                                         p->pf_sm_param.data_ptr<float>(), T,
+                                         p->n_heads,
+                                         static_cast<int>(kv_len),
+                                         static_cast<int>(pos)),
+                    "fd prefill: head-batched own softmax failed");
+      } else {
+        // Packed head-major [16, T, kv_len]: causal mask add + VPU softmax.
+        // Process head groups so each elementwise/softmax op stays within the
+        // largest VPU f32 bucket (32768 elements) for long contexts.
+        const int64_t nelem = 16 * T * kv_len;
+        at::Tensor sv = p->pf_scores.narrow(0, 0, nelem).view({16, T, kv_len});
+        at::Tensor pv_view =
+            p->pf_probs.narrow(0, 0, nelem).view({16, T, kv_len});
+        int hchunk = static_cast<int>(
+            std::max<int64_t>(1, 32768 / (T * kv_len)));
+        if (hchunk > p->n_heads) hchunk = p->n_heads;
+        for (int h0 = 0; h0 < p->n_heads; h0 += hchunk) {
+          const int nh = std::min<int>(hchunk, p->n_heads - h0);
+          at::Tensor masked = sv.narrow(0, h0, nh) + mask;
+          at::Tensor dst = pv_view.narrow(0, h0, nh);
+          at::_softmax_out(dst, masked, -1, false);
+        }
+      }
+      auto ts2 = std::chrono::steady_clock::now();
+      sm_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(ts2 - ts1).count();
+      {
+        std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+        const int rc = pv(RuntimeContext(), static_cast<int>(T),
+                          static_cast<int>(kv_len), lpad, probs, 0, v_tm, 1,
+                          nullptr,
+                          reinterpret_cast<uint16_t*>(p->pf_attn.data_ptr()),
+                          1);
+        TORCH_CHECK(rc == 0, "fd prefill: pv_gqa_tm_pad failed (rc=", rc,
+                    ") kv_len=", kv_len);
+      }
+      auto ts3 = std::chrono::steady_clock::now();
+      pv_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(ts3 - ts2).count();
+    } else {
+      at::Tensor qf = qn3.to(at::kFloat).mul(p->scale).permute({1, 0, 2})
+                          .contiguous().view({1, p->n_heads, T, p->head_dim});
+      at::Tensor kf = p->kv_k.select(0, lay)
+                          .narrow(1, 0, kv_len).to(at::kFloat)
+                          .view({1, p->n_heads, kv_len, p->head_dim})
+                          .transpose(2, 3).contiguous();
+      at::Tensor vf = p->kv_v.select(0, lay)
+                          .narrow(1, 0, kv_len).to(at::kFloat)
+                          .view({1, p->n_heads, kv_len, p->head_dim})
+                          .contiguous();
+      at::Tensor sc = at::matmul(qf, kf) + mask;
+      at::Tensor pr = at::softmax(sc, -1);
+      at::Tensor pv = at::matmul(pr, vf);
+      p->pf_attn.copy_(
+          pv.to(at::kHalf).view({p->n_heads, T, p->head_dim})
+            .permute({1, 0, 2}).contiguous().view({T, p->n_heads * p->head_dim}));
+    }
+    attn_ns += ns_since(ta0);
+    // 5) O proj + post norm + gate/up + silu + down + next norm (M=16).
+    tt0 = std::chrono::steady_clock::now();
+    TaeMmBatchInto({p->pf_attn}, {L.o}, {p->pf_proj}, p->cores);
+    tae_ns += ns_since(tt0);
+    auto tn0 = std::chrono::steady_clock::now();
+    TORCH_CHECK(fd_norm(p->pf_hidden, p->pf_proj, L.post_norm, 2 * lay + 1,
+                        p->pf_hidden2, p->pf_norm),
+                "fd prefill: post norm failed");
+    std::swap(p->pf_hidden, p->pf_hidden2);
+    norm_ns += ns_since(tn0);
+    tt0 = std::chrono::steady_clock::now();
+    TaeMmBatchInto({p->pf_norm, p->pf_norm}, {L.gate, L.up},
+                   {p->pf_gate, p->pf_up}, p->cores);
+    tae_ns += ns_since(tt0);
+    auto tsi0 = std::chrono::steady_clock::now();
+    {
+      at::Tensor y = SiluMulOwn(p->pf_gate, p->pf_up, false);
+      p->pf_mlp.copy_(y.view_as(p->pf_mlp));
+    }
+    silu_ns += ns_since(tsi0);
+    tt0 = std::chrono::steady_clock::now();
+    TaeMmBatchInto({p->pf_mlp}, {L.down}, {p->pf_proj}, p->cores);
+    tae_ns += ns_since(tt0);
+    tn0 = std::chrono::steady_clock::now();
+    at::Tensor nw = (lay + 1 < p->n_layers) ? p->layers[lay + 1].input_norm
+                                            : p->final_norm_w;
+    const int nw_idx = (lay + 1 < p->n_layers) ? 2 * (lay + 1)
+                                               : 2 * p->n_layers;
+    TORCH_CHECK(fd_norm(p->pf_hidden, p->pf_proj, nw, nw_idx,
+                        p->pf_hidden2, p->pf_norm),
+                "fd prefill: next norm failed");
+    std::swap(p->pf_hidden, p->pf_hidden2);
+    norm_ns += ns_since(tn0);
+  }
+  at::Tensor last = p->pf_norm.narrow(0, T - 1, 1).view({1, 1, p->hidden});
+  TaeMmBatchInto({last}, {p->lm_head_w}, {p->pf_logits}, p->cores);
+  const auto tam0 = std::chrono::steady_clock::now();
+  int64_t tok = -1;
+  bool arg_ok = false;
+  if (p->argmax_state != nullptr) {
+    int32_t tok32 = -1;
+    arg_ok = FdOwnArgmax(p->argmax_state, p->pf_logits, p->vocab, &tok32);
+    if (arg_ok) tok = static_cast<int64_t>(tok32);
+  }
+  if (!arg_ok) {
+    tok = p->pf_logits.to(at::kFloat).argmax(-1).cpu().item<int64_t>();
+  }
+  const unsigned long long argmax_ns = ns_since(tam0);
+  p->position += 16;
+  if (pfstats) {
+    p->pf_chunks++; p->pf_qkbuild_ns += qkbuild_ns; p->pf_qknorm_ns += qknorm_ns;
+    p->pf_kv_ns += kv_ns; p->pf_attn_ns += attn_ns; p->pf_norm_ns += norm_ns;
+    p->pf_tae_ns += tae_ns; p->pf_total_ns += ns_since(pf_all0);
+    p->pf_qk_ns += qk_ns; p->pf_sm_ns += sm_ns; p->pf_pv_ns += pv_ns;
+    p->pf_argmax_ns += argmax_ns;
+    p->pf_silu_ns += silu_ns;
+    if (pf_split) {
+      fprintf(stderr,
+              "FD_PF_SPLIT chunk=%llu kv_len=%lld lpad=%d qk=%.2f sm=%.2f "
+              "pv=%.2f silu=%.2f argmax=%.2f ms (sum qk=%.2f sm=%.2f "
+              "pv=%.2f silu=%.2f am=%.2f)\n",
+              p->pf_chunks, static_cast<long long>(kv_len), pf_used_lpad,
+              qk_ns / 1e6, sm_ns / 1e6, pv_ns / 1e6, silu_ns / 1e6,
+              argmax_ns / 1e6, p->pf_qk_ns / 1e6, p->pf_sm_ns / 1e6,
+              p->pf_pv_ns / 1e6, p->pf_silu_ns / 1e6, p->pf_argmax_ns / 1e6);
+    }
+  }
+  return tok;
+}
+}  // namespace flagos::bpu::s600

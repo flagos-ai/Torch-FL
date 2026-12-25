@@ -63,6 +63,10 @@ struct Block {
   // Borrowed blocks may still be UCP memory from the legacy compile path, so
   // they keep using the UCP cache/flush API.
   bool bpu_mem = false;
+  // Flag 0 (`hb_bpu_mem_alloc(size, 0)`) is the non-cacheable policy used for
+  // all S600 tensor data; cache maintenance on such a block is a no-op. Keep
+  // the bit so a future cacheable allocation can opt back in.
+  bool cacheable = false;
 };
 
 class MemoryManager {
@@ -148,6 +152,7 @@ class MemoryManager {
       block.size = size;
       block.owned = true;
       block.bpu_mem = true;
+      block.cacheable = false;  // hb_bpu_mem_alloc(..., 0) => non-cacheable
       m_registry[mem.virAddr] = block;
     }
     *ptr = mem.virAddr;
@@ -196,6 +201,11 @@ class MemoryManager {
       return Success;
     }
     if (info->bpu_mem) {
+      // flag0 allocations are non-cacheable (the S600 tensor policy): the BPU
+      // cache maintenance call is a no-op, so skip the ioctl entirely.
+      if (!info->cacheable) {
+        return Success;
+      }
       // The BPU cache API works on the allocation's base handle and takes the
       // range explicitly; the registry owns that base, so a partial tensor
       // flushes its whole block (conservative, like the UCP path).

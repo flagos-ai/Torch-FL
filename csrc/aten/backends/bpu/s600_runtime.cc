@@ -28,6 +28,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -38,11 +39,44 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace flagos {
 namespace bpu {
 namespace s600 {
+
+namespace {
+
+struct ReplayState {
+  bool recording = false;
+  std::vector<S600ReplayTask> tasks;
+};
+
+ReplayState& ReplayStateGet() {
+  static ReplayState state;
+  return state;
+}
+
+}  // namespace
+
+bool S600ReplayRecording() { return ReplayStateGet().recording; }
+
+void S600ReplayStart() {
+  auto& state = ReplayStateGet();
+  state.tasks.clear();
+  state.recording = true;
+}
+
+void S600ReplayStop() { ReplayStateGet().recording = false; }
+
+size_t S600ReplayTaskCount() { return ReplayStateGet().tasks.size(); }
+
+void S600ReplayRecordTask(const S600ReplayTask& task) {
+  auto& state = ReplayStateGet();
+  if (state.recording) state.tasks.push_back(task);
+}
+
 namespace {
 
 // Must match include/s600ops.h and include/s600vpu.h from s600-ops. They are
@@ -87,6 +121,41 @@ struct KernelDesc {
 };
 static_assert(sizeof(KernelDesc) == 88, "s600_kernel_t ABI mismatch");
 
+S600ReplayTask MakeVpuReplayTask(const KernelDesc& k, int kind,
+                                 const std::vector<void*>& bufs,
+                                 void* out_ptr, size_t out_bytes) {
+  S600ReplayTask t;
+  t.kind = kind;
+  t.kernel = &k;
+  size_t max_idx = 0;
+  for (size_t i = 0; i < k.nbufs; ++i) {
+    max_idx = std::max<size_t>(max_idx, k.bufs[i].idx);
+  }
+  t.nbufs = static_cast<int>(max_idx + 1);
+  TORCH_CHECK(t.nbufs <= 8, "s600ops: replay prototype supports <=8 buffers");
+  for (size_t i = 0; i < k.nbufs; ++i) {
+    const BufDesc& d = k.bufs[i];
+    const uint32_t idx = d.idx;
+    if (idx >= 8) continue;
+    t.ptrs[idx] = (idx < bufs.size()) ? bufs[idx] : nullptr;
+    t.sizes[idx] = d.size;
+    t.roles[idx] = 0;
+    if (d.usage & kUsageIn) t.roles[idx] |= 1;
+    if (d.usage & kUsageOut) {
+      t.roles[idx] |= 2;
+      t.sizes[idx] = out_bytes;
+      t.ptrs[idx] = out_ptr;
+    }
+    if (d.usage & 4) t.roles[idx] |= 4;
+    if (idx < 64) {
+      t.clean_mask |= (uint64_t{1} << idx);
+      if (d.usage & kUsageOut) t.invalidate_mask |= (uint64_t{1} << idx);
+    }
+  }
+  return t;
+}
+
+
 using OpenFn = void* (*)();
 using CloseFn = void (*)(void*);
 using RunExtFn = int (*)(void*, const KernelDesc*, void* const*, size_t, double*);
@@ -112,6 +181,7 @@ struct CacheStatsRaw {
   uint32_t nsessions;
 };
 using CacheStatsFn = int (*)(void*, CacheStatsRaw*);
+using ResetFn = void (*)(void*);
 using MakeNFn = int (*)(const char*, int, const char* const*, const char* const*,
                         KernelDesc*, uint8_t*);
 using LeakyFn = int (*)(float, int, KernelDesc*, uint8_t*);
@@ -324,6 +394,22 @@ class Runtime {
         has_async_work_ = true;
         ++stat_copy_submits_;
         AddPendingRange(pending_copy_out_, out_ptr, out_bytes);
+        if (S600ReplayRecording()) {
+          size_t mx = 0;
+          for (size_t i = 0; i < k.nbufs; ++i) {
+            mx = std::max<size_t>(mx, k.bufs[i].idx);
+          }
+          std::vector<void*> fb(mx + 1, nullptr);
+          for (const auto& p : ins) {
+            if (p.first < fb.size()) fb[p.first] = const_cast<void*>(p.second);
+          }
+          for (size_t i = 0; i < k.nbufs; ++i) {
+            if (k.bufs[i].usage & kUsageOut) fb[k.bufs[i].idx] = out_ptr;
+          }
+          S600ReplayTask t =
+              MakeVpuReplayTask(k, kReplayVpuCopy, fb, out_ptr, out_bytes);
+          S600ReplayRecordTask(t);
+        }
         return;
       }
       if (allow_async) {
@@ -337,6 +423,22 @@ class Runtime {
                          out_ptr, out_bytes, &time_us);
       TORCH_CHECK(rc == 0, "s600ops: s600_run failed (rc=", rc,
                   ") for ", op_label ? op_label : op.c_str());
+        if (S600ReplayRecording()) {
+          size_t mx = 0;
+          for (size_t i = 0; i < k.nbufs; ++i) {
+            mx = std::max<size_t>(mx, k.bufs[i].idx);
+          }
+          std::vector<void*> fb(mx + 1, nullptr);
+          for (const auto& p : ins) {
+            if (p.first < fb.size()) fb[p.first] = const_cast<void*>(p.second);
+          }
+          for (size_t i = 0; i < k.nbufs; ++i) {
+            if (k.bufs[i].usage & kUsageOut) fb[k.bufs[i].idx] = out_ptr;
+          }
+          S600ReplayTask t =
+              MakeVpuReplayTask(k, kReplayVpuCopy, fb, out_ptr, out_bytes);
+          S600ReplayRecordTask(t);
+        }
       return;
     }
     size_t max_idx = 0;
@@ -415,6 +517,11 @@ class Runtime {
       has_async_work_ = true;
       ++stat_ext_submits_;
       AddPendingRange(pending_ext_out_, out_ptr, out_bytes);
+      if (S600ReplayRecording()) {
+        S600ReplayTask t =
+            MakeVpuReplayTask(k, kReplayVpuExt, bufs, out_ptr, out_bytes);
+        S600ReplayRecordTask(t);
+      }
       return;
     }
     if (allow_async) {
@@ -425,6 +532,11 @@ class Runtime {
     int rc = run_ext_(ctx_, &k, bufs.data(), bufs.size(), &time_us);
     TORCH_CHECK(rc == 0, "s600ops: s600_run_ext failed (rc=", rc, ") for ",
                 op_label ? op_label : op.c_str());
+    if (S600ReplayRecording()) {
+      S600ReplayTask t =
+          MakeVpuReplayTask(k, kReplayVpuExt, bufs, out_ptr, out_bytes);
+      S600ReplayRecordTask(t);
+    }
   }
 
   const char* LastLoadError() const { return load_error_.c_str(); }
@@ -473,6 +585,21 @@ class Runtime {
       }
     }
     return cache_stats_(ctx_, cache) == 0;
+  }
+
+  void Reset() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!ctx_) return;
+    if (!reset_) {
+      EnsureLoaded();
+      if (lib_) reset_ = reinterpret_cast<ResetFn>(dlsym(lib_, "s600_reset"));
+    }
+    if (reset_) {
+      reset_(ctx_);
+      pending_copy_out_.clear();
+      pending_ext_out_.clear();
+      has_async_work_ = false;
+    }
   }
 
   void ResetStats() {
@@ -549,6 +676,9 @@ class Runtime {
     pending_copy_out_.clear();
     pending_ext_out_.clear();
   }
+
+  // Replay prototype: re-issue recorded device tasks from C++.
+  std::vector<std::pair<std::string, double>> RunRecorded(int iters, bool remap, bool use_async);
 
   // Companion kernels (s600_mm.cc) hold RuntimeMutex() and then use these.
   std::recursive_mutex& Mutex() { return mutex_; }
@@ -642,6 +772,7 @@ class Runtime {
     run_ext_async_ = reinterpret_cast<RunExtAsyncFn>(sym("s600_run_ext_async"));
     run_async_ = reinterpret_cast<RunAsyncFn>(sym("s600_run_async"));
     cache_stats_ = reinterpret_cast<CacheStatsFn>(sym("s600_get_cache_stats"));
+    reset_ = reinterpret_cast<ResetFn>(sym("s600_reset"));
     make_n_ = reinterpret_cast<MakeNFn>(sym("s600_vpu_kernel_make_n"));
     leaky_ = reinterpret_cast<LeakyFn>(sym("s600_vpu_leaky_relu_make_n_slope"));
     bucket_n_ = reinterpret_cast<BucketFn>(sym("s600_vpu_bucket_n"));
@@ -677,6 +808,7 @@ class Runtime {
   RunExtAsyncFn run_ext_async_ = nullptr;
   RunAsyncFn run_async_ = nullptr;
   CacheStatsFn cache_stats_ = nullptr;
+  ResetFn reset_ = nullptr;
   size_t copy_max_ = 16 * 1024;
   MakeNFn make_n_ = nullptr;
   LeakyFn leaky_ = nullptr;
@@ -697,6 +829,209 @@ class Runtime {
   uint64_t stat_dependency_syncs_ = 0;
   uint64_t stat_fallbacks_ = 0;
 };
+
+std::vector<std::pair<std::string, double>> Runtime::RunRecorded(int iters,
+                                                                 bool remap,
+                                                                 bool use_async) {
+  std::lock_guard<std::recursive_mutex> lock(mutex_);
+  EnsureLoaded();
+  if (!ctx_) {
+    ctx_ = open_();
+    TORCH_CHECK(ctx_ != nullptr, "s600ops: s600_open() failed");
+  }
+  const auto& tasks = ReplayStateGet().tasks;
+  if (tasks.empty()) return {{"replay_ms", 0.0}, {"tasks", 0.0}};
+
+  using MmFn = int (*)(void*, int, int, int, const uint16_t*, const void*,
+                       uint16_t*, double*);
+  using BmmFn = int (*)(void*, int, int, int, int, const float*, const float*,
+                        float*);
+  using ReduceFn = int (*)(void*, const char*, int, int, const float*, float*);
+  using SoftmaxFn = int (*)(void*, int, int, const float*, float*, int);
+  auto sym = [&](const char* name) -> void* { return dlsym(lib_, name); };
+  MmFn tae_mm = reinterpret_cast<MmFn>(sym("s600_tae_mm_f16"));
+  BmmFn tae_bmm = reinterpret_cast<BmmFn>(sym("s600_tae_bmm_f32"));
+  BmmFn vpu_bmm = reinterpret_cast<BmmFn>(sym("s600_vpu_bmm_f32"));
+  ReduceFn reduce = reinterpret_cast<ReduceFn>(sym("s600_vpu_reduce_f32"));
+  SoftmaxFn softmax =
+      reinterpret_cast<SoftmaxFn>(sym("s600_vpu_row_softmax_f32"));
+
+  // Every recorded pointer (inputs, outputs, workspaces) is remapped to a
+  // fresh zeroed buffer. This guarantees the replay never dereferences a stale
+  // host/device pointer left behind by a temporary scratch tensor from the
+  // recording step; it is a timing prototype (data is dummy), not a semantic
+  // replay. TAE prepared-weight handles (role 8) are opaque and kept as-is.
+  std::unordered_map<void*, size_t> need;
+  if (remap) {
+    for (const auto& t : tasks) {
+      for (int i = 0; i < t.nbufs && i < 8; ++i) {
+        if ((t.roles[i] & 7) == 0 || t.ptrs[i] == nullptr) continue;
+        size_t sz = std::max<size_t>(t.sizes[i], 64);
+        auto it = need.find(t.ptrs[i]);
+        if (it == need.end()) {
+          need.emplace(t.ptrs[i], sz);
+        } else if (it->second < sz) {
+          it->second = sz;
+        }
+      }
+    }
+  }
+  std::vector<at::Tensor> keep;
+  std::unordered_map<void*, void*> pmap;
+  keep.reserve(need.size());
+  if (!need.empty()) {
+    auto opts = at::TensorOptions().dtype(at::kByte).device(at::kPrivateUse1);
+    for (const auto& kv : need) {
+      at::Tensor buf = at::empty({static_cast<int64_t>(kv.second)}, opts);
+      std::memset(buf.data_ptr(), 0, kv.second);
+      pmap.emplace(kv.first, buf.data_ptr());
+      keep.push_back(std::move(buf));
+    }
+  }
+  auto ptr = [&](void* p) -> void* {
+    if (!remap || p == nullptr) return p;
+    auto it = pmap.find(p);
+    return it == pmap.end() ? p : it->second;
+  };
+
+  void* stream = nullptr;
+  if (use_async && AsyncAvailableNoLock()) stream = stream_create_(ctx_);
+  double drain_ms = 0.0;
+  auto drain = [&]() {
+    if (stream && has_async_work_ && stream_sync_) {
+      const auto d0 = std::chrono::steady_clock::now();
+      const int rc = stream_sync_(stream);
+      const auto d1 = std::chrono::steady_clock::now();
+      drain_ms += std::chrono::duration<double, std::milli>(d1 - d0).count();
+      TORCH_CHECK(rc == 0, "s600ops: replay stream sync failed (rc=", rc, ")");
+      has_async_work_ = false;
+    }
+  };
+  std::unordered_map<int, double> kind_ms;
+
+  const int n_iters = std::max(iters, 1);
+  double total_ms = 0.0;
+  for (int it = 0; it < n_iters; ++it) {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (const auto& t : tasks) {
+      const auto kt0 = std::chrono::steady_clock::now();
+      switch (t.kind) {
+        case kReplayOwnSilu:
+        case kReplayVpuExt:
+        case kReplayVpuCopy: {
+          const KernelDesc* k = static_cast<const KernelDesc*>(t.kernel);
+          void* bufs[8];
+          for (int i = 0; i < t.nbufs && i < 8; ++i) {
+            bufs[i] = ptr(t.ptrs[i]);
+            if ((t.roles[i] & 4) != 0 && bufs[i] != nullptr) {
+              std::memset(bufs[i], 0, t.sizes[i]);
+            }
+          }
+          if (stream != nullptr && run_ext_async_ != nullptr) {
+            const int rc = run_ext_async_(stream, k, bufs,
+                                          static_cast<size_t>(t.nbufs),
+                                          t.clean_mask, t.invalidate_mask);
+            TORCH_CHECK(rc == 0, "s600ops: replay ext_async failed (rc=", rc,
+                        ")");
+            has_async_work_ = true;
+          } else {
+            double time_us = 0.0;
+            const int rc = run_ext_(ctx_, k, bufs,
+                                    static_cast<size_t>(t.nbufs), &time_us);
+            TORCH_CHECK(rc == 0, "s600ops: replay ext failed (rc=", rc, ")");
+          }
+          break;
+        }
+        case kReplayTaeMm: {
+          drain();
+          TORCH_CHECK(tae_mm != nullptr, "s600ops: replay missing tae_mm");
+          const int rc = tae_mm(ctx_, t.i0, t.i1, t.i2,
+                                reinterpret_cast<const uint16_t*>(ptr(t.ptrs[0])),
+                                t.ptrs[1],
+                                reinterpret_cast<uint16_t*>(ptr(t.ptrs[2])),
+                                nullptr);
+          TORCH_CHECK(rc == 0, "s600ops: replay tae_mm failed (rc=", rc, ")");
+          break;
+        }
+        case kReplayTaeBmm: {
+          drain();
+          TORCH_CHECK(tae_bmm != nullptr, "s600ops: replay missing tae_bmm");
+          const float* a = reinterpret_cast<const float*>(ptr(t.ptrs[0]));
+          const float* b = reinterpret_cast<const float*>(ptr(t.ptrs[1]));
+          float* c = reinterpret_cast<float*>(ptr(t.ptrs[2]));
+          int rc = tae_bmm != nullptr
+                       ? tae_bmm(ctx_, t.i0, t.i1, t.i2, t.i3, a, b, c)
+                       : -1;
+          if (rc == -1 && vpu_bmm != nullptr) {
+            rc = vpu_bmm(ctx_, t.i0, t.i1, t.i2, t.i3, a, b, c);
+          }
+          TORCH_CHECK(rc == 0, "s600ops: replay bmm failed (rc=", rc, ")");
+          break;
+        }
+        case kReplayVpuReduce: {
+          drain();
+          TORCH_CHECK(reduce != nullptr, "s600ops: replay missing reduce");
+          const char* name = t.name ? t.name : "mean";
+          const int rc = reduce(ctx_, name, t.i0, t.i1,
+                                reinterpret_cast<const float*>(ptr(t.ptrs[0])),
+                                reinterpret_cast<float*>(ptr(t.ptrs[1])));
+          TORCH_CHECK(rc == 0, "s600ops: replay reduce failed (rc=", rc, ")");
+          break;
+        }
+        case kReplayVpuSoftmax: {
+          drain();
+          TORCH_CHECK(softmax != nullptr, "s600ops: replay missing softmax");
+          const int rc = softmax(
+              ctx_, t.i0, t.i1,
+              reinterpret_cast<const float*>(ptr(t.ptrs[0])),
+              reinterpret_cast<float*>(ptr(t.ptrs[1])), t.i2);
+          TORCH_CHECK(rc == 0, "s600ops: replay softmax failed (rc=", rc, ")");
+          break;
+        }
+        default:
+          TORCH_CHECK(false, "s600ops: replay unknown task kind ", t.kind);
+      }
+      const auto kt1 = std::chrono::steady_clock::now();
+      kind_ms[t.kind] += std::chrono::duration<double, std::milli>(kt1 - kt0).count();
+    }
+    drain();
+    const auto t1 = std::chrono::steady_clock::now();
+    total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+  }
+  if (stream != nullptr && stream_destroy_ != nullptr) {
+    stream_destroy_(stream);
+  }
+  double n_vpu = 0, n_ext = 0, n_mm = 0, n_bmm = 0, n_reduce = 0, n_softmax = 0, n_own = 0;
+  for (const auto& t : tasks) {
+    if (t.kind == kReplayVpuExt) ++n_ext;
+    else if (t.kind == kReplayVpuCopy) ++n_vpu;
+    else if (t.kind == kReplayOwnSilu) ++n_own;
+    else if (t.kind == kReplayTaeMm) ++n_mm;
+    else if (t.kind == kReplayTaeBmm) ++n_bmm;
+    else if (t.kind == kReplayVpuReduce) ++n_reduce;
+    else if (t.kind == kReplayVpuSoftmax) ++n_softmax;
+  }
+  auto km = [&](int k) { return kind_ms[k] / n_iters; };
+  return {{"replay_ms", total_ms / n_iters},
+          {"tasks", static_cast<double>(tasks.size())},
+          {"iters", static_cast<double>(n_iters)},
+          {"buffers", static_cast<double>(keep.size())},
+          {"vpu_ext", n_ext},
+          {"vpu_copy", n_vpu},
+          {"tae_mm", n_mm},
+          {"tae_bmm", n_bmm},
+          {"vpu_reduce", n_reduce},
+          {"vpu_softmax", n_softmax},
+          {"own_silu", n_own},
+          {"ms_vpu_ext", km(kReplayVpuExt)},
+          {"ms_vpu_copy", km(kReplayVpuCopy)},
+          {"ms_tae_mm", km(kReplayTaeMm)},
+          {"ms_tae_bmm", km(kReplayTaeBmm)},
+          {"ms_vpu_reduce", km(kReplayVpuReduce)},
+          {"ms_vpu_softmax", km(kReplayVpuSoftmax)},
+          {"ms_own_silu", km(kReplayOwnSilu)},
+          {"ms_drain", drain_ms / n_iters}};
+}
 
 // --- shape / dtype helpers ------------------------------------------------
 
@@ -1299,6 +1634,12 @@ std::string SigName(const OpSignature& f32, const OpSignature& f16,
 
 }  // namespace
 
+std::vector<std::pair<std::string, double>> S600ReplayRun(int iters,
+                                                          bool remap,
+                                                          bool use_async) {
+  return Runtime::Get().RunRecorded(iters, remap, use_async);
+}
+
 at::Tensor Unary(const at::Tensor& self, const OpSignature& f32,
                  const OpSignature& f16) {
   const std::string name = SigName(f32, f16, self);
@@ -1718,6 +2059,1117 @@ std::recursive_mutex& RuntimeMutex() { return Runtime::Get().Mutex(); }
 void* LibraryHandle() { return Runtime::Get().LibraryHandleLocked(); }
 void* RuntimeContext() { return Runtime::Get().ContextLocked(); }
 
+namespace {
+struct OwnKernelSlot {
+  std::unique_ptr<uint8_t[]> image;
+  alignas(16) uint8_t desc[88];
+};
+std::mutex g_own_mu;
+std::unordered_map<int, std::unique_ptr<OwnKernelSlot>> g_own_slots;
+}  // namespace
+
+int SiluPadElems(int n) {
+  void* lib = LibraryHandle();
+  if (!lib) return 0;
+  using BufSizeFn = size_t (*)(int);
+  auto bufsize = reinterpret_cast<BufSizeFn>(
+      dlsym(lib, "s600_own_silu_mul_bufsize"));
+  if (!bufsize) return 0;
+  return static_cast<int>(bufsize(n) / 2);
+}
+
+bool OwnSiluRaw(const at::Tensor& gate_pad, const at::Tensor& up_pad,
+                at::Tensor& out_pad, int n) {
+  namespace elem = ::flagos::bpu::s600::elem;
+  elem::CheckDevice(gate_pad, "silu_raw");
+  elem::CheckDevice(up_pad, "silu_raw");
+  elem::CheckDevice(out_pad, "silu_raw");
+  TORCH_CHECK(gate_pad.scalar_type() == at::kHalf &&
+                  up_pad.scalar_type() == at::kHalf &&
+                  out_pad.scalar_type() == at::kHalf,
+              "silu_raw expects f16");
+  TORCH_CHECK(gate_pad.is_contiguous() && up_pad.is_contiguous() &&
+                  out_pad.is_contiguous(),
+              "silu_raw expects contiguous");
+  const int pad = SiluPadElems(n);
+  TORCH_CHECK(pad > 0 && gate_pad.numel() >= pad &&
+                  up_pad.numel() >= pad && out_pad.numel() >= pad,
+              "silu_raw padded buffers too small: need ", pad);
+  void* lib = LibraryHandle();
+  TORCH_CHECK(lib != nullptr, "s600ops: libs600ops.so is not loaded");
+  using MakeNFn = int (*)(int, void*, uint8_t*);
+  using RunExtExFn = int (*)(void*, const void*, void* const*, size_t,
+                             uint64_t, uint64_t, double*);
+  auto make_n = reinterpret_cast<MakeNFn>(
+      dlsym(lib, "s600_own_silu_mul_make_n"));
+  auto run_ext = reinterpret_cast<RunExtExFn>(dlsym(lib, "s600_run_ext_ex"));
+  TORCH_CHECK(make_n && run_ext, "s600ops: missing silu_raw symbols");
+  OwnKernelSlot* slot = nullptr;
+  {
+    std::lock_guard<std::mutex> gl(g_own_mu);
+    auto it = g_own_slots.find(n);
+    if (it == g_own_slots.end()) {
+      auto s = std::make_unique<OwnKernelSlot>();
+      s->image = std::make_unique<uint8_t[]>(kImageLen);
+      std::memset(s->desc, 0, sizeof(s->desc));
+      const int rc = make_n(n, s->desc, s->image.get());
+      TORCH_CHECK(rc == 0, "silu_raw make_n failed (rc=", rc, ")");
+      slot = s.get();
+      g_own_slots.emplace(n, std::move(s));
+    } else {
+      slot = it->second.get();
+    }
+  }
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  double time_us = 0.0;
+  void* bufs[3] = {gate_pad.data_ptr(), up_pad.data_ptr(),
+                   out_pad.data_ptr()};
+  const int rc = run_ext(RuntimeContext(), slot->desc, bufs, 3, 0x0ull,
+                         0x0ull, &time_us);
+  TORCH_CHECK(rc == 0, "s600ops: silu_raw failed (rc=", rc, ")");
+  return true;
+}
+
+at::Tensor SiluMulOwn(const at::Tensor& gate, const at::Tensor& up, bool reuse_out) {
+  namespace elem = ::flagos::bpu::s600::elem;
+  elem::CheckDevice(gate, "silu_mul");
+  elem::CheckDevice(up, "silu_mul");
+  TORCH_CHECK(gate.scalar_type() == at::kHalf && up.scalar_type() == at::kHalf,
+              "s600ops: silu_mul expects float16 tensors, got ",
+              gate.scalar_type(), " and ", up.scalar_type());
+  TORCH_CHECK(gate.sizes() == up.sizes(),
+              "s600ops: silu_mul gate/up shapes differ: ", gate.sizes(),
+              " vs ", up.sizes());
+  TORCH_CHECK(gate.is_contiguous() && up.is_contiguous(),
+              "s600ops: silu_mul expects contiguous inputs");
+  const int64_t n64 = gate.numel();
+  TORCH_CHECK(n64 >= 1 && n64 <= 49152,
+              "s600ops: silu_mul supports n in 1..49152, got ", n64);
+  const int n = static_cast<int>(n64);
+  const char* aenv = std::getenv("FLAGOS_S600_ASYNC");
+  const bool need_sync = aenv != nullptr && std::strcmp(aenv, "0") != 0;
+  if (need_sync) StreamSync("silu_mul");
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  void* lib = LibraryHandle();
+  TORCH_CHECK(lib != nullptr, "s600ops: libs600ops.so is not loaded");
+  using BufSizeFn = size_t (*)(int);
+  using MakeNFn = int (*)(int, void*, uint8_t*);
+  using RunCopyFn = int (*)(void*, const void*, const void* const*, size_t,
+                            void*, size_t, double*);
+  BufSizeFn bufsize =
+      reinterpret_cast<BufSizeFn>(dlsym(lib, "s600_own_silu_mul_bufsize"));
+  MakeNFn make_n =
+      reinterpret_cast<MakeNFn>(dlsym(lib, "s600_own_silu_mul_make_n"));
+  RunCopyFn run_copy = reinterpret_cast<RunCopyFn>(dlsym(lib, "s600_run"));
+  TORCH_CHECK(bufsize && make_n && run_copy,
+              "s600ops: libs600ops is missing s600_own_silu_mul_* / s600_run; "
+              "sync a newer s600-ops build");
+  const size_t bs = bufsize(n);
+  TORCH_CHECK(bs >= static_cast<size_t>(n) * 2,
+              "s600ops: silu_mul bufsize(", n, ")=", bs, " too small");
+  OwnKernelSlot* slot = nullptr;
+  {
+    std::lock_guard<std::mutex> gl(g_own_mu);
+    auto it = g_own_slots.find(n);
+    if (it == g_own_slots.end()) {
+      auto s = std::make_unique<OwnKernelSlot>();
+      s->image = std::make_unique<uint8_t[]>(kImageLen);
+      std::memset(s->desc, 0, sizeof(s->desc));
+      const int rc = make_n(n, s->desc, s->image.get());
+      TORCH_CHECK(rc == 0, "s600ops: s600_own_silu_mul_make_n(", n,
+                  ") failed (rc=", rc, ")");
+      slot = s.get();
+      g_own_slots.emplace(n, std::move(s));
+    } else {
+      slot = it->second.get();
+    }
+  }
+  // The kernel processes the whole bucket (trailing elements included), so
+  // inputs smaller than the bucket are staged in padded flag0 buffers.
+  at::Tensor gate_pad, up_pad, out_pad;
+  const void* gin = gate.const_data_ptr();
+  const void* uin = up.const_data_ptr();
+  {
+    std::lock_guard<std::mutex> gl(g_own_mu);
+    static std::unordered_map<int, at::Tensor> g_pad_g, g_pad_u, g_pad_o;
+    if (static_cast<size_t>(gate.nbytes()) < bs) {
+      auto& pg = g_pad_g[n];
+      if (!pg.defined() || pg.device() != gate.device() ||
+          pg.numel() != static_cast<int64_t>(bs / 2)) {
+        pg = at::empty({static_cast<int64_t>(bs / 2)}, gate.options());
+      }
+      std::memcpy(pg.data_ptr(), gin, static_cast<size_t>(n) * 2);
+      gate_pad = pg;
+      gin = gate_pad.const_data_ptr();
+    }
+    if (static_cast<size_t>(up.nbytes()) < bs) {
+      auto& pu = g_pad_u[n];
+      if (!pu.defined() || pu.device() != up.device() ||
+          pu.numel() != static_cast<int64_t>(bs / 2)) {
+        pu = at::empty({static_cast<int64_t>(bs / 2)}, up.options());
+      }
+      std::memcpy(pu.data_ptr(), uin, static_cast<size_t>(n) * 2);
+      up_pad = pu;
+      uin = up_pad.const_data_ptr();
+    }
+    if (reuse_out) {
+      auto& po = g_pad_o[n];
+      if (!po.defined() || po.device() != gate.device() ||
+          po.numel() != static_cast<int64_t>(bs / 2)) {
+        po = at::empty({static_cast<int64_t>(bs / 2)}, gate.options());
+      }
+      out_pad = po;
+    } else {
+      out_pad = at::empty({static_cast<int64_t>(bs / 2)}, gate.options());
+    }
+  }
+  const void* ins[2] = {gin, uin};
+  double time_us = 0.0;
+  if (S600ReplayRecording()) {
+    const KernelDesc* kd = reinterpret_cast<const KernelDesc*>(slot->desc);
+    std::vector<void*> bufs = {const_cast<void*>(gin), const_cast<void*>(uin),
+                               out_pad.data_ptr()};
+    S600ReplayTask t = MakeVpuReplayTask(*kd, kReplayOwnSilu, bufs,
+                                         out_pad.data_ptr(), bs);
+    S600ReplayRecordTask(t);
+  }
+  const int rc = run_copy(RuntimeContext(), slot->desc, ins, 2,
+                          out_pad.data_ptr(), bs, &time_us);
+  TORCH_CHECK(rc == 0, "s600ops: silu_mul own kernel failed (rc=", rc,
+              ") for n=", n);
+  return out_pad.narrow(0, 0, n).view(gate.sizes());
+}
+
+bool OwnRmsNormAvailable() {
+  void* lib = LibraryHandle();
+  if (!lib) return false;
+  return dlsym(lib, "s600_own_rmsnorm_bufsize") &&
+         dlsym(lib, "s600_own_rmsnorm_rows_bufsize") &&
+         dlsym(lib, "s600_own_rmsnorm_make_n") &&
+         dlsym(lib, "s600_own_rmsnorm_make_rows") &&
+         dlsym(lib, "s600_run");
+}
+
+bool RmsNormOwnOut(const at::Tensor& x, const at::Tensor& w, at::Tensor& out,
+                   int rows) {
+  namespace elem = ::flagos::bpu::s600::elem;
+  elem::CheckDevice(x, "rmsnorm_own");
+  elem::CheckDevice(w, "rmsnorm_own");
+  elem::CheckDevice(out, "rmsnorm_own");
+  TORCH_CHECK(x.scalar_type() == at::kHalf && w.scalar_type() == at::kHalf &&
+                  out.scalar_type() == at::kHalf,
+              "rmsnorm_own expects f16 tensors");
+  TORCH_CHECK(x.is_contiguous() && w.is_contiguous() && out.is_contiguous(),
+              "rmsnorm_own expects contiguous tensors");
+  TORCH_CHECK(rows >= 1 && x.numel() > 0 && x.numel() % rows == 0,
+              "rmsnorm_own bad rows=", rows, " numel=", x.numel());
+  const int d = static_cast<int>(x.numel() / rows);
+  TORCH_CHECK(w.numel() == x.numel() && out.numel() == x.numel(),
+              "rmsnorm_own w/out numel mismatch");
+  TORCH_CHECK((rows == 1 && (d == 128 || d == 256 || d == 512 || d == 1024)) ||
+                  (d == 128 && (rows == 4 || rows == 8 || rows == 16)) ||
+                  (d == 1024 && rows == 2),
+              "rmsnorm_own unsupported shape d=", d, " rows=", rows);
+  void* lib = LibraryHandle();
+  TORCH_CHECK(lib != nullptr, "s600ops: libs600ops.so is not loaded");
+  using BufSizeFn = size_t (*)(int);
+  using RowsBufSizeFn = size_t (*)(int, int);
+  using MakeNFn = int (*)(int, void*, uint8_t*);
+  using MakeRowsFn = int (*)(int, int, void*, uint8_t*);
+  using RunCopyFn = int (*)(void*, const void*, const void* const*, size_t,
+                            void*, size_t, double*);
+  auto bufsize = reinterpret_cast<BufSizeFn>(
+      dlsym(lib, "s600_own_rmsnorm_bufsize"));
+  auto rows_bufsize = reinterpret_cast<RowsBufSizeFn>(
+      dlsym(lib, "s600_own_rmsnorm_rows_bufsize"));
+  auto make_n =
+      reinterpret_cast<MakeNFn>(dlsym(lib, "s600_own_rmsnorm_make_n"));
+  auto make_rows =
+      reinterpret_cast<MakeRowsFn>(dlsym(lib, "s600_own_rmsnorm_make_rows"));
+  auto run_copy = reinterpret_cast<RunCopyFn>(dlsym(lib, "s600_run"));
+  TORCH_CHECK(bufsize && rows_bufsize && make_n && make_rows && run_copy,
+              "s600ops: libs600ops is missing s600_own_rmsnorm_* / s600_run");
+  const size_t bs = rows == 1 ? bufsize(d) : rows_bufsize(d, rows);
+  TORCH_CHECK(bs >= static_cast<size_t>(x.numel()) * 2,
+              "rmsnorm_own bufsize too small");
+  TORCH_CHECK(static_cast<size_t>(x.nbytes()) >= bs &&
+                  static_cast<size_t>(w.nbytes()) >= bs &&
+                  static_cast<size_t>(out.nbytes()) >= bs,
+              "rmsnorm_own buffers must be padded to ", bs, " bytes");
+  const int key = rows * 10000 + d;
+  OwnKernelSlot* slot = nullptr;
+  {
+    std::lock_guard<std::mutex> gl(g_own_mu);
+    auto it = g_own_slots.find(key);
+    if (it == g_own_slots.end()) {
+      auto s = std::make_unique<OwnKernelSlot>();
+      s->image = std::make_unique<uint8_t[]>(kImageLen);
+      std::memset(s->desc, 0, sizeof(s->desc));
+      const int rc = rows == 1 ? make_n(d, s->desc, s->image.get())
+                               : make_rows(d, rows, s->desc, s->image.get());
+      TORCH_CHECK(rc == 0, "rmsnorm_own make_n failed (rc=", rc,
+                  ") d=", d, " rows=", rows);
+      slot = s.get();
+      g_own_slots.emplace(key, std::move(s));
+    } else {
+      slot = it->second.get();
+    }
+  }
+  StreamSync("rmsnorm_own");
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  const void* ins[2] = {x.const_data_ptr(), w.const_data_ptr()};
+  double time_us = 0.0;
+  const int rc = run_copy(RuntimeContext(), slot->desc, ins, 2,
+                          out.data_ptr(), bs, &time_us);
+  TORCH_CHECK(rc == 0, "s600ops: rmsnorm own kernel failed (rc=", rc,
+              ") d=", d, " rows=", rows);
+  AsyncCtxSync();
+  return true;
+}
+
+bool RmsNormOwnExt(const at::Tensor& x, const at::Tensor& w,
+                   at::Tensor& out, int d, int rows) {
+  void* lib = LibraryHandle();
+  TORCH_CHECK(lib != nullptr, "s600ops: libs600ops.so is not loaded");
+  using BufSizeFn = size_t (*)(int);
+  using RowsBufSizeFn = size_t (*)(int, int);
+  using MakeNFn = int (*)(int, void*, uint8_t*);
+  using MakeRowsFn = int (*)(int, int, void*, uint8_t*);
+  using RunExtExFn = int (*)(void*, const void*, void* const*, size_t,
+                             uint64_t, uint64_t, double*);
+  auto bufsize = reinterpret_cast<BufSizeFn>(dlsym(lib, "s600_own_rmsnorm_bufsize"));
+  auto rows_bufsize = reinterpret_cast<RowsBufSizeFn>(dlsym(lib, "s600_own_rmsnorm_rows_bufsize"));
+  auto make_n = reinterpret_cast<MakeNFn>(dlsym(lib, "s600_own_rmsnorm_make_n"));
+  auto make_rows = reinterpret_cast<MakeRowsFn>(dlsym(lib, "s600_own_rmsnorm_make_rows"));
+  auto run_ext = reinterpret_cast<RunExtExFn>(dlsym(lib, "s600_run_ext_ex"));
+  TORCH_CHECK(bufsize && rows_bufsize && make_n && make_rows && run_ext,
+              "s600ops: missing rmsnorm ext symbols");
+  const size_t bs = rows == 1 ? bufsize(d) : rows_bufsize(d, rows);
+  TORCH_CHECK(static_cast<size_t>(x.nbytes()) >= bs &&
+                  static_cast<size_t>(w.nbytes()) >= bs &&
+                  static_cast<size_t>(out.nbytes()) >= bs,
+              "rmsnorm_ext buffers not padded");
+  const int key = rows * 10000 + d;
+  OwnKernelSlot* slot = nullptr;
+  {
+    std::lock_guard<std::mutex> gl(g_own_mu);
+    auto it = g_own_slots.find(key);
+    if (it == g_own_slots.end()) {
+      auto s = std::make_unique<OwnKernelSlot>();
+      s->image = std::make_unique<uint8_t[]>(kImageLen);
+      std::memset(s->desc, 0, sizeof(s->desc));
+      const int rc = rows == 1 ? make_n(d, s->desc, s->image.get())
+                               : make_rows(d, rows, s->desc, s->image.get());
+      TORCH_CHECK(rc == 0, "rmsnorm_ext make failed");
+      slot = s.get(); g_own_slots.emplace(key, std::move(s));
+    } else { slot = it->second.get(); }
+  }
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  void* bufs[3] = {x.data_ptr(), w.data_ptr(), out.data_ptr()};
+  double time_us = 0.0;
+  const int rc = run_ext(RuntimeContext(), slot->desc, bufs, 3, 0x2ull,
+                         0x0ull, &time_us);
+  TORCH_CHECK(rc == 0, "s600ops: rmsnorm_ext failed (rc=", rc, ")");
+  return true;
+}
+
+void KvWriteChunk(const at::Tensor& kv_k, const at::Tensor& kv_v,
+                  const at::Tensor& k, const at::Tensor& v, int n_rep,
+                  int layer, int pos, int t) {
+  namespace elem = ::flagos::bpu::s600::elem;
+  elem::CheckDevice(kv_k, "kv_write_chunk");
+  elem::CheckDevice(k, "kv_write_chunk");
+  TORCH_CHECK(kv_k.scalar_type() == at::kHalf && k.scalar_type() == at::kHalf,
+              "kv_write_chunk expects f16");
+  TORCH_CHECK(kv_k.dim() == 4 && k.dim() == 3,
+              "kv_write_chunk bad shapes");
+  TORCH_CHECK(n_rep >= 1 && layer >= 0 && pos >= 0 && t >= 1,
+              "kv_write_chunk bad args");
+  TORCH_CHECK(kv_k.size(0) > layer && kv_k.is_contiguous() &&
+                  kv_v.is_contiguous() && k.is_contiguous() &&
+                  v.is_contiguous(),
+              "kv_write_chunk expects contiguous tensors");
+  const int64_t H = kv_k.size(1), S = kv_k.size(2), D = kv_k.size(3);
+  const int64_t nkv = k.size(0);
+  TORCH_CHECK(k.size(1) == t && k.size(2) == D && nkv * n_rep == H &&
+                  v.sizes() == k.sizes(),
+              "kv_write_chunk shape mismatch");
+  TORCH_CHECK(pos + t <= S, "kv_write_chunk pos+t exceeds max_seq");
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  AsyncCtxSync();
+  auto* dk = static_cast<uint16_t*>(kv_k.data_ptr());
+  auto* dv = static_cast<uint16_t*>(kv_v.data_ptr());
+  const auto* sk = static_cast<const uint16_t*>(k.const_data_ptr());
+  const auto* sv = static_cast<const uint16_t*>(v.const_data_ptr());
+  const size_t row = static_cast<size_t>(D) * sizeof(uint16_t);
+  for (int64_t g = 0; g < nkv; ++g) {
+    for (int64_t r = 0; r < n_rep; ++r) {
+      const int64_t h = g * n_rep + r;
+      for (int64_t n = 0; n < t; ++n) {
+        const size_t src = ((g * t + n) * D) * sizeof(uint16_t);
+        const size_t dst =
+            (((static_cast<size_t>(layer) * H + h) * S + (pos + n)) * D) *
+            sizeof(uint16_t);
+        std::memcpy(reinterpret_cast<uint8_t*>(dk) + dst,
+                    reinterpret_cast<const uint8_t*>(sk) + src, row);
+        std::memcpy(reinterpret_cast<uint8_t*>(dv) + dst,
+                    reinterpret_cast<const uint8_t*>(sv) + src, row);
+      }
+    }
+  }
+}
+
+bool OwnRopeAvailable() {
+  void* lib = LibraryHandle();
+  if (!lib) return false;
+  return dlsym(lib, "s600_own_rope_bufsize") &&
+         dlsym(lib, "s600_own_rope_make_rows") && dlsym(lib, "s600_run");
+}
+
+bool OwnRopeF16Table() {
+  void* lib = LibraryHandle();
+  if (!lib) return false;
+  return dlsym(lib, "s600_own_rope_f32_make_rows") != nullptr ||
+         dlsym(lib, "s600_own_qknorm_make_rows") != nullptr;
+}
+
+bool RopeOwnOut(const at::Tensor& x, const at::Tensor& cs, at::Tensor& out,
+                int rows) {
+  namespace elem = ::flagos::bpu::s600::elem;
+  elem::CheckDevice(x, "rope_own");
+  elem::CheckDevice(cs, "rope_own");
+  elem::CheckDevice(out, "rope_own");
+  const bool f16tab = OwnRopeF16Table();
+  TORCH_CHECK(x.scalar_type() == at::kHalf && out.scalar_type() == at::kHalf &&
+                  cs.scalar_type() == (f16tab ? at::kHalf : at::kFloat),
+              "rope_own expects f16 x/out and ",
+              f16tab ? "f16 (new layout) cs" : "f32 (legacy layout) cs",
+              ", got cs dtype ", cs.scalar_type());
+  TORCH_CHECK(x.is_contiguous() && cs.is_contiguous() && out.is_contiguous(),
+              "rope_own expects contiguous tensors");
+  TORCH_CHECK(rows == 4 || rows == 8 || rows == 16,
+              "rope_own rows must be 4/8/16, got ", rows);
+  const int64_t cs_need = f16tab ? rows * 128 : rows * 64;
+  TORCH_CHECK(x.numel() == rows * 128 && out.numel() == rows * 128 &&
+                  cs.numel() == cs_need,
+              "rope_own shape mismatch x=", x.numel(), " cs=", cs.numel(),
+              " out=", out.numel(), " rows=", rows, " expect_cs=", cs_need);
+  void* lib = LibraryHandle();
+  TORCH_CHECK(lib != nullptr, "s600ops: libs600ops.so is not loaded");
+  using BufSizeFn = size_t (*)(int);
+  using MakeRowsFn = int (*)(int, void*, uint8_t*);
+  using RunCopyFn = int (*)(void*, const void*, const void* const*, size_t,
+                            void*, size_t, double*);
+  auto bufsize =
+      reinterpret_cast<BufSizeFn>(dlsym(lib, "s600_own_rope_bufsize"));
+  auto make_rows =
+      reinterpret_cast<MakeRowsFn>(dlsym(lib, "s600_own_rope_make_rows"));
+  auto run_copy = reinterpret_cast<RunCopyFn>(dlsym(lib, "s600_run"));
+  TORCH_CHECK(bufsize && make_rows && run_copy,
+              "s600ops: libs600ops is missing s600_own_rope_* / s600_run");
+  const size_t bs = bufsize(rows);
+  TORCH_CHECK(bs == static_cast<size_t>(rows) * 256,
+              "rope_own unexpected bufsize(", rows, ")=", bs);
+  TORCH_CHECK(static_cast<size_t>(x.nbytes()) >= bs &&
+                  static_cast<size_t>(cs.nbytes()) >= bs &&
+                  static_cast<size_t>(out.nbytes()) >= bs,
+              "rope_own buffers must be padded to ", bs, " bytes");
+  const int key = 30000 + rows;
+  OwnKernelSlot* slot = nullptr;
+  {
+    std::lock_guard<std::mutex> gl(g_own_mu);
+    auto it = g_own_slots.find(key);
+    if (it == g_own_slots.end()) {
+      auto s = std::make_unique<OwnKernelSlot>();
+      s->image = std::make_unique<uint8_t[]>(kImageLen);
+      std::memset(s->desc, 0, sizeof(s->desc));
+      const int rc = make_rows(rows, s->desc, s->image.get());
+      TORCH_CHECK(rc == 0, "rope_own make_rows failed (rc=", rc,
+                  ") rows=", rows);
+      slot = s.get();
+      g_own_slots.emplace(key, std::move(s));
+    } else {
+      slot = it->second.get();
+    }
+  }
+  StreamSync("rope_own");
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  const void* ins[2] = {x.const_data_ptr(), cs.const_data_ptr()};
+  double time_us = 0.0;
+  const int rc = run_copy(RuntimeContext(), slot->desc, ins, 2,
+                          out.data_ptr(), bs, &time_us);
+  TORCH_CHECK(rc == 0, "s600ops: rope own kernel failed (rc=", rc,
+              ") rows=", rows);
+  AsyncCtxSync();
+  return true;
+}
+
+bool OwnAddAvailable() {
+  void* lib = LibraryHandle();
+  if (!lib) return false;
+  return dlsym(lib, "s600_own_add_bufsize") &&
+         dlsym(lib, "s600_own_add_make") && dlsym(lib, "s600_run");
+}
+
+bool OwnAddOut(const at::Tensor& x, const at::Tensor& residual,
+               at::Tensor& out) {
+  namespace elem = ::flagos::bpu::s600::elem;
+  elem::CheckDevice(x, "add_own");
+  elem::CheckDevice(residual, "add_own");
+  elem::CheckDevice(out, "add_own");
+  TORCH_CHECK(x.scalar_type() == at::kHalf && residual.scalar_type() == at::kHalf &&
+                  out.scalar_type() == at::kHalf,
+              "add_own expects f16 tensors");
+  TORCH_CHECK(x.is_contiguous() && residual.is_contiguous() && out.is_contiguous(),
+              "add_own expects contiguous tensors");
+  TORCH_CHECK(x.numel() == 1024 && residual.numel() == 1024 && out.numel() == 1024,
+              "add_own currently supports 1024 f16 elements");
+  void* lib = LibraryHandle();
+  TORCH_CHECK(lib != nullptr, "s600ops: libs600ops.so is not loaded");
+  using BufSizeFn = size_t (*)(void);
+  using MakeFn = int (*)(void*, uint8_t*);
+  using RunCopyFn = int (*)(void*, const void*, const void* const*, size_t,
+                            void*, size_t, double*);
+  auto bufsize = reinterpret_cast<BufSizeFn>(dlsym(lib, "s600_own_add_bufsize"));
+  auto make = reinterpret_cast<MakeFn>(dlsym(lib, "s600_own_add_make"));
+  auto run_copy = reinterpret_cast<RunCopyFn>(dlsym(lib, "s600_run"));
+  TORCH_CHECK(bufsize && make && run_copy,
+              "s600ops: libs600ops is missing s600_own_add_* / s600_run");
+  const size_t bs = bufsize();
+  TORCH_CHECK(bs >= 2048, "add_own unexpected bufsize ", bs);
+  TORCH_CHECK(static_cast<size_t>(x.nbytes()) >= bs &&
+                  static_cast<size_t>(residual.nbytes()) >= bs &&
+                  static_cast<size_t>(out.nbytes()) >= bs,
+              "add_own buffers must be padded to ", bs, " bytes");
+  OwnKernelSlot* slot = nullptr;
+  {
+    std::lock_guard<std::mutex> gl(g_own_mu);
+    auto it = g_own_slots.find(40000);
+    if (it == g_own_slots.end()) {
+      auto s = std::make_unique<OwnKernelSlot>();
+      s->image = std::make_unique<uint8_t[]>(kImageLen);
+      std::memset(s->desc, 0, sizeof(s->desc));
+      const int rc = make(s->desc, s->image.get());
+      TORCH_CHECK(rc == 0, "add_own make failed (rc=", rc, ")");
+      slot = s.get();
+      g_own_slots.emplace(40000, std::move(s));
+    } else {
+      slot = it->second.get();
+    }
+  }
+  StreamSync("add_own");
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  const void* ins[2] = {x.const_data_ptr(), residual.const_data_ptr()};
+  double time_us = 0.0;
+  const int rc = run_copy(RuntimeContext(), slot->desc, ins, 2,
+                          out.data_ptr(), bs, &time_us);
+  TORCH_CHECK(rc == 0, "s600ops: add own kernel failed (rc=", rc, ")");
+  AsyncCtxSync();
+  return true;
+}
+
+bool OwnQkNormBigAvailable() {
+  void* lib = LibraryHandle();
+  if (!lib) return false;
+  return dlsym(lib, "s600_own_qknorm_big_bufsize") &&
+         dlsym(lib, "s600_own_qknorm_big_make_rows") &&
+         dlsym(lib, "s600_run");
+}
+
+bool QkNormBigOut(const at::Tensor& x, const at::Tensor& wtab,
+                  at::Tensor& out, int rows) {
+  namespace elem = ::flagos::bpu::s600::elem;
+  elem::CheckDevice(x, "qknorm_big");
+  elem::CheckDevice(wtab, "qknorm_big");
+  elem::CheckDevice(out, "qknorm_big");
+  TORCH_CHECK(x.scalar_type() == at::kHalf && wtab.scalar_type() == at::kHalf &&
+                  out.scalar_type() == at::kHalf,
+              "qknorm_big expects f16 tensors");
+  TORCH_CHECK(x.is_contiguous() && wtab.is_contiguous() && out.is_contiguous(),
+              "qknorm_big expects contiguous tensors");
+  TORCH_CHECK(rows == 32 || rows == 64 || rows == 128 || rows == 256,
+              "qknorm_big rows must be 32/64/128/256, got ", rows);
+  TORCH_CHECK(x.numel() == rows * 128 && out.numel() == rows * 128 &&
+                  wtab.numel() == rows * 128,
+              "qknorm_big shape mismatch x=", x.numel(), " wtab=", wtab.numel(),
+              " out=", out.numel(), " rows=", rows);
+  void* lib = LibraryHandle();
+  TORCH_CHECK(lib != nullptr, "s600ops: libs600ops.so is not loaded");
+  using BufSizeFn = size_t (*)(int);
+  using MakeRowsFn = int (*)(int, void*, uint8_t*);
+  using RunExtExFn = int (*)(void*, const void*, void* const*, size_t,
+                             uint64_t, uint64_t, double*);
+  using RunCopyFn = int (*)(void*, const void*, const void* const*, size_t,
+                            void*, size_t, double*);
+  auto bufsize = reinterpret_cast<BufSizeFn>(
+      dlsym(lib, "s600_own_qknorm_big_bufsize"));
+  auto make_rows = reinterpret_cast<MakeRowsFn>(
+      dlsym(lib, "s600_own_qknorm_big_make_rows"));
+  auto run_ext = reinterpret_cast<RunExtExFn>(dlsym(lib, "s600_run_ext_ex"));
+  auto run_copy = reinterpret_cast<RunCopyFn>(dlsym(lib, "s600_run"));
+  TORCH_CHECK(bufsize && make_rows && run_copy,
+              "s600ops: libs600ops is missing s600_own_qknorm_big_* / s600_run");
+  const size_t bs = bufsize(rows);
+  TORCH_CHECK(bs == static_cast<size_t>(rows) * 256,
+              "qknorm_big unexpected bufsize(", rows, ")=", bs);
+  const int key = 70000 + rows;
+  OwnKernelSlot* slot = nullptr;
+  {
+    std::lock_guard<std::mutex> gl(g_own_mu);
+    auto it = g_own_slots.find(key);
+    if (it == g_own_slots.end()) {
+      auto s = std::make_unique<OwnKernelSlot>();
+      s->image = std::make_unique<uint8_t[]>(kImageLen);
+      std::memset(s->desc, 0, sizeof(s->desc));
+      const int rc = make_rows(rows, s->desc, s->image.get());
+      TORCH_CHECK(rc == 0, "qknorm_big make_rows failed (rc=", rc,
+                  ") rows=", rows);
+      slot = s.get();
+      g_own_slots.emplace(key, std::move(s));
+    } else {
+      slot = it->second.get();
+    }
+  }
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  StreamSync("qknorm_big");
+  double time_us = 0.0;
+  int rc = -1;
+  const char* ext_env = std::getenv("FLAGOS_S600_QKNORM_BIG_EXT");
+  const bool use_ext = run_ext != nullptr &&
+                       (ext_env == nullptr || std::strcmp(ext_env, "0") != 0);
+  if (use_ext) {
+    void* ptrs[3] = {x.data_ptr(), wtab.data_ptr(), out.data_ptr()};
+    rc = run_ext(RuntimeContext(), slot->desc, ptrs, 3, 0x3ull, 0x4ull,
+                 &time_us);
+  } else {
+    const void* pts[2] = {x.const_data_ptr(), wtab.const_data_ptr()};
+    rc = run_copy(RuntimeContext(), slot->desc, pts, 2, out.data_ptr(), bs,
+                  &time_us);
+  }
+  TORCH_CHECK(rc == 0, "s600ops: qknorm_big own kernel failed (rc=", rc,
+              ") rows=", rows);
+  AsyncCtxSync();
+  return true;
+}
+
+bool OwnQkNormAvailable() {
+  void* lib = LibraryHandle();
+  if (!lib) return false;
+  return dlsym(lib, "s600_own_qknorm_bufsize") &&
+         dlsym(lib, "s600_own_qknorm_make_rows") && dlsym(lib, "s600_run");
+}
+
+bool QkNormRopeOut(const at::Tensor& x, const at::Tensor& wcs,
+                   at::Tensor& out, int rows) {
+  namespace elem = ::flagos::bpu::s600::elem;
+  elem::CheckDevice(x, "qknorm_own");
+  elem::CheckDevice(wcs, "qknorm_own");
+  elem::CheckDevice(out, "qknorm_own");
+  TORCH_CHECK(x.scalar_type() == at::kHalf && wcs.scalar_type() == at::kHalf &&
+                  out.scalar_type() == at::kHalf,
+              "qknorm_own expects f16 tensors");
+  TORCH_CHECK(x.is_contiguous() && wcs.is_contiguous() && out.is_contiguous(),
+              "qknorm_own expects contiguous tensors");
+  TORCH_CHECK(rows == 4 || rows == 8 || rows == 16,
+              "qknorm_own rows must be 4/8/16, got ", rows);
+  TORCH_CHECK(x.numel() == rows * 128 && out.numel() == rows * 128 &&
+                  wcs.numel() == rows * 128,
+              "qknorm_own shape mismatch x=", x.numel(), " wcs=", wcs.numel(),
+              " out=", out.numel(), " rows=", rows);
+  void* lib = LibraryHandle();
+  TORCH_CHECK(lib != nullptr, "s600ops: libs600ops.so is not loaded");
+  using BufSizeFn = size_t (*)(int);
+  using MakeRowsFn = int (*)(int, void*, uint8_t*);
+  using RunCopyFn = int (*)(void*, const void*, const void* const*, size_t,
+                            void*, size_t, double*);
+  auto bufsize = reinterpret_cast<BufSizeFn>(
+      dlsym(lib, "s600_own_qknorm_bufsize"));
+  auto make_rows = reinterpret_cast<MakeRowsFn>(
+      dlsym(lib, "s600_own_qknorm_make_rows"));
+  auto run_copy = reinterpret_cast<RunCopyFn>(dlsym(lib, "s600_run"));
+  TORCH_CHECK(bufsize && make_rows && run_copy,
+              "s600ops: libs600ops is missing s600_own_qknorm_* / s600_run");
+  const size_t bs = bufsize(rows);
+  TORCH_CHECK(bs == static_cast<size_t>(rows) * 256,
+              "qknorm_own unexpected bufsize(", rows, ")=", bs);
+  TORCH_CHECK(static_cast<size_t>(x.nbytes()) >= bs &&
+                  static_cast<size_t>(wcs.nbytes()) >= bs &&
+                  static_cast<size_t>(out.nbytes()) >= bs,
+              "qknorm_own buffers must be padded to ", bs, " bytes");
+  const int key = 50000 + rows;
+  OwnKernelSlot* slot = nullptr;
+  {
+    std::lock_guard<std::mutex> gl(g_own_mu);
+    auto it = g_own_slots.find(key);
+    if (it == g_own_slots.end()) {
+      auto s = std::make_unique<OwnKernelSlot>();
+      s->image = std::make_unique<uint8_t[]>(kImageLen);
+      std::memset(s->desc, 0, sizeof(s->desc));
+      const int rc = make_rows(rows, s->desc, s->image.get());
+      TORCH_CHECK(rc == 0, "qknorm_own make_rows failed (rc=", rc,
+                  ") rows=", rows);
+      slot = s.get();
+      g_own_slots.emplace(key, std::move(s));
+    } else {
+      slot = it->second.get();
+    }
+  }
+  StreamSync("qknorm_own");
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  const void* ins[2] = {x.const_data_ptr(), wcs.const_data_ptr()};
+  double time_us = 0.0;
+  const int rc = run_copy(RuntimeContext(), slot->desc, ins, 2,
+                          out.data_ptr(), bs, &time_us);
+  TORCH_CHECK(rc == 0, "s600ops: qknorm own kernel failed (rc=", rc,
+              ") rows=", rows);
+  AsyncCtxSync();
+  return true;
+}
+
+bool QkNormRopeExt(const at::Tensor& x, const at::Tensor& wcs,
+                   at::Tensor& out, int rows) {
+  void* lib = LibraryHandle();
+  TORCH_CHECK(lib != nullptr, "s600ops: libs600ops.so is not loaded");
+  using BufSizeFn = size_t (*)(int);
+  using MakeRowsFn = int (*)(int, void*, uint8_t*);
+  using RunExtExFn = int (*)(void*, const void*, void* const*, size_t,
+                             uint64_t, uint64_t, double*);
+  auto bufsize = reinterpret_cast<BufSizeFn>(dlsym(lib, "s600_own_qknorm_bufsize"));
+  auto make_rows = reinterpret_cast<MakeRowsFn>(dlsym(lib, "s600_own_qknorm_make_rows"));
+  auto run_ext = reinterpret_cast<RunExtExFn>(dlsym(lib, "s600_run_ext_ex"));
+  TORCH_CHECK(bufsize && make_rows && run_ext, "s600ops: missing qknorm ext symbols");
+  const size_t bs = bufsize(rows);
+  TORCH_CHECK(static_cast<size_t>(x.nbytes()) >= bs &&
+                  static_cast<size_t>(wcs.nbytes()) >= bs &&
+                  static_cast<size_t>(out.nbytes()) >= bs,
+              "qknorm_ext buffers not padded");
+  const int key = 50000 + rows;
+  OwnKernelSlot* slot = nullptr;
+  {
+    std::lock_guard<std::mutex> gl(g_own_mu);
+    auto it = g_own_slots.find(key);
+    if (it == g_own_slots.end()) {
+      auto s = std::make_unique<OwnKernelSlot>();
+      s->image = std::make_unique<uint8_t[]>(kImageLen);
+      std::memset(s->desc, 0, sizeof(s->desc));
+      const int rc = make_rows(rows, s->desc, s->image.get());
+      TORCH_CHECK(rc == 0, "qknorm_ext make failed");
+      slot = s.get(); g_own_slots.emplace(key, std::move(s));
+    } else { slot = it->second.get(); }
+  }
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  void* bufs[3] = {x.data_ptr(), wcs.data_ptr(), out.data_ptr()};
+  double time_us = 0.0;
+  const int rc = run_ext(RuntimeContext(), slot->desc, bufs, 3, 0x2ull,
+                         0x0ull, &time_us);
+  TORCH_CHECK(rc == 0, "s600ops: qknorm_ext failed (rc=", rc, ")");
+  return true;
+}
+
+bool OwnAddRmsnormAvailable() {
+  void* lib = LibraryHandle();
+  if (!lib) return false;
+  return dlsym(lib, "s600_own_add_rmsnorm_rows_bufsize") &&
+         dlsym(lib, "s600_own_add_rmsnorm_make_rows") &&
+         dlsym(lib, "s600_run");
+}
+
+bool OwnAddRmsnormRaw(const at::Tensor& packed_in, const at::Tensor& w,
+                      at::Tensor& packed_out, int rows) {
+  namespace elem = ::flagos::bpu::s600::elem;
+  elem::CheckDevice(packed_in, "add_rmsnorm_raw");
+  elem::CheckDevice(w, "add_rmsnorm_raw");
+  elem::CheckDevice(packed_out, "add_rmsnorm_raw");
+  TORCH_CHECK(packed_in.scalar_type() == at::kHalf &&
+                  w.scalar_type() == at::kHalf &&
+                  packed_out.scalar_type() == at::kHalf,
+              "add_rmsnorm_raw expects f16");
+  TORCH_CHECK(packed_in.is_contiguous() && w.is_contiguous() &&
+                  packed_out.is_contiguous(),
+              "add_rmsnorm_raw expects contiguous");
+  TORCH_CHECK(rows == 1 || rows == 2 || rows == 4 || rows == 8 || rows == 16,
+              "add_rmsnorm_raw bad rows");
+  const int64_t np = static_cast<int64_t>(rows) * 2048;
+  TORCH_CHECK(packed_in.numel() == np && packed_out.numel() == np &&
+                  w.numel() == 1024,
+              "add_rmsnorm_raw shape mismatch");
+  void* lib = LibraryHandle();
+  TORCH_CHECK(lib != nullptr, "s600ops: libs600ops.so is not loaded");
+  using BufSizeFn = size_t (*)(int);
+  using MakeRowsFn = int (*)(int, void*, uint8_t*);
+  using RunExtExFn = int (*)(void*, const void*, void* const*, size_t,
+                             uint64_t, uint64_t, double*);
+  using RunCopyFn = int (*)(void*, const void*, const void* const*, size_t,
+                            void*, size_t, double*);
+  auto bufsize = reinterpret_cast<BufSizeFn>(
+      dlsym(lib, "s600_own_add_rmsnorm_rows_bufsize"));
+  auto make_rows = reinterpret_cast<MakeRowsFn>(
+      dlsym(lib, "s600_own_add_rmsnorm_make_rows"));
+  auto run_ext = reinterpret_cast<RunExtExFn>(dlsym(lib, "s600_run_ext_ex"));
+  auto run_copy = reinterpret_cast<RunCopyFn>(dlsym(lib, "s600_run"));
+  TORCH_CHECK(bufsize && make_rows && run_copy,
+              "s600ops: missing add_rmsnorm own symbols");
+  const size_t bs = bufsize(rows);
+  TORCH_CHECK(bs == static_cast<size_t>(rows) * 4096,
+              "add_rmsnorm_raw unexpected bufsize");
+  const int key = 60000 + rows;
+  OwnKernelSlot* slot = nullptr;
+  {
+    std::lock_guard<std::mutex> gl(g_own_mu);
+    auto it = g_own_slots.find(key);
+    if (it == g_own_slots.end()) {
+      auto s = std::make_unique<OwnKernelSlot>();
+      s->image = std::make_unique<uint8_t[]>(kImageLen);
+      std::memset(s->desc, 0, sizeof(s->desc));
+      const int rc = make_rows(rows, s->desc, s->image.get());
+      TORCH_CHECK(rc == 0, "add_rmsnorm_raw make_rows failed (rc=", rc, ")");
+      slot = s.get();
+      g_own_slots.emplace(key, std::move(s));
+    } else {
+      slot = it->second.get();
+    }
+  }
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  struct WPackEntry { const void* src; int rows; at::Tensor packed; };
+  static WPackEntry wcache[96];
+  static int wcache_next = 0;
+  at::Tensor wpack;
+  const void* wkey = w.const_data_ptr();
+  for (auto& e : wcache) {
+    if (e.src == wkey && e.rows == rows) { wpack = e.packed; break; }
+  }
+  if (!wpack.defined()) {
+    wpack = at::empty({static_cast<int64_t>(bs / 2)}, w.options());
+    auto* pw0 = static_cast<uint8_t*>(wpack.data_ptr());
+    const auto* pw = static_cast<const uint8_t*>(wkey);
+    for (int i = 0; i < 2 * rows; ++i) std::memcpy(pw0 + i * 2048, pw, 2048);
+    wcache[wcache_next % 96] = {wkey, rows, wpack};
+    wcache_next++;
+  }
+  double time_us = 0.0;
+  int rc = -1;
+  if (run_ext) {
+    void* bufs[3] = {packed_in.data_ptr(), wpack.data_ptr(),
+                     packed_out.data_ptr()};
+    rc = run_ext(RuntimeContext(), slot->desc, bufs, 3, 0x2ull, 0x0ull, &time_us);
+  } else {
+    const void* ins[2] = {packed_in.const_data_ptr(), wpack.const_data_ptr()};
+    rc = run_copy(RuntimeContext(), slot->desc, ins, 2, packed_out.data_ptr(),
+                  bs, &time_us);
+  }
+  TORCH_CHECK(rc == 0, "s600ops: add_rmsnorm_raw failed (rc=", rc, ")");
+  return true;
+}
+
+bool OwnAddRmsnormOut(const at::Tensor& x, const at::Tensor& residual,
+                      const at::Tensor& w, at::Tensor& h, at::Tensor& y,
+                      int rows) {
+  namespace elem = ::flagos::bpu::s600::elem;
+  elem::CheckDevice(x, "add_rmsnorm_own");
+  elem::CheckDevice(residual, "add_rmsnorm_own");
+  elem::CheckDevice(w, "add_rmsnorm_own");
+  elem::CheckDevice(h, "add_rmsnorm_own");
+  elem::CheckDevice(y, "add_rmsnorm_own");
+  TORCH_CHECK(x.scalar_type() == at::kHalf &&
+                  residual.scalar_type() == at::kHalf &&
+                  w.scalar_type() == at::kHalf &&
+                  h.scalar_type() == at::kHalf && y.scalar_type() == at::kHalf,
+              "add_rmsnorm_own expects f16 tensors");
+  TORCH_CHECK(x.is_contiguous() && residual.is_contiguous() &&
+                  w.is_contiguous() && h.is_contiguous() && y.is_contiguous(),
+              "add_rmsnorm_own expects contiguous tensors");
+  TORCH_CHECK(rows == 1 || rows == 2 || rows == 4 || rows == 8 || rows == 16,
+              "add_rmsnorm_own rows must be 1/2/4/8/16, got ", rows);
+  const int64_t n = static_cast<int64_t>(rows) * 1024;
+  TORCH_CHECK(x.numel() == n && residual.numel() == n &&
+                  h.numel() == n && y.numel() == n && w.numel() == 1024,
+              "add_rmsnorm_own shape mismatch");
+  void* lib = LibraryHandle();
+  TORCH_CHECK(lib != nullptr, "s600ops: libs600ops.so is not loaded");
+  using BufSizeFn = size_t (*)(int);
+  using MakeRowsFn = int (*)(int, void*, uint8_t*);
+  using RunCopyFn = int (*)(void*, const void*, const void* const*, size_t,
+                            void*, size_t, double*);
+  auto bufsize = reinterpret_cast<BufSizeFn>(
+      dlsym(lib, "s600_own_add_rmsnorm_rows_bufsize"));
+  auto make_rows = reinterpret_cast<MakeRowsFn>(
+      dlsym(lib, "s600_own_add_rmsnorm_make_rows"));
+  auto run_copy = reinterpret_cast<RunCopyFn>(dlsym(lib, "s600_run"));
+  TORCH_CHECK(bufsize && make_rows && run_copy,
+              "s600ops: libs600ops is missing s600_own_add_rmsnorm_* / s600_run");
+  const size_t bs = bufsize(rows);
+  TORCH_CHECK(bs == static_cast<size_t>(rows) * 4096,
+              "add_rmsnorm_own unexpected bufsize(", rows, ")=", bs);
+  const int key = 60000 + rows;
+  OwnKernelSlot* slot = nullptr;
+  {
+    std::lock_guard<std::mutex> gl(g_own_mu);
+    auto it = g_own_slots.find(key);
+    if (it == g_own_slots.end()) {
+      auto s = std::make_unique<OwnKernelSlot>();
+      s->image = std::make_unique<uint8_t[]>(kImageLen);
+      std::memset(s->desc, 0, sizeof(s->desc));
+      const int rc = make_rows(rows, s->desc, s->image.get());
+      TORCH_CHECK(rc == 0, "add_rmsnorm_own make_rows failed (rc=", rc,
+                  ") rows=", rows);
+      slot = s.get();
+      g_own_slots.emplace(key, std::move(s));
+    } else {
+      slot = it->second.get();
+    }
+  }
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  static at::Tensor in, wt, out;
+  if (!in.defined() || in.device() != x.device() ||
+      in.numel() != static_cast<int64_t>(bs / 2)) {
+    in = at::empty({static_cast<int64_t>(bs / 2)}, x.options());
+    wt = at::empty({static_cast<int64_t>(bs / 2)}, x.options());
+    out = at::empty({static_cast<int64_t>(bs / 2)}, x.options());
+  }
+  const char* async_env = std::getenv("FLAGOS_S600_ASYNC");
+  const bool need_sync = async_env != nullptr && std::strcmp(async_env, "0") != 0;
+  // Cache the packed weight ([w] repeated 2*rows times) by source pointer;
+  // weights are static across steps and layers.
+  struct WPackEntry { const void* src; int rows; at::Tensor packed; };
+  static WPackEntry wcache[96];
+  static int wcache_next = 0;
+  at::Tensor wpack;
+  const void* wkey = w.const_data_ptr();
+  {
+    std::lock_guard<std::recursive_mutex> lk(RuntimeMutex());
+    for (auto& e : wcache) {
+      if (e.src == wkey && e.rows == rows) { wpack = e.packed; break; }
+    }
+    if (!wpack.defined()) {
+      wpack = at::empty({static_cast<int64_t>(bs / 2)}, x.options());
+      auto* pw0 = static_cast<uint8_t*>(wpack.data_ptr());
+      const auto* pw = static_cast<const uint8_t*>(wkey);
+      for (int i = 0; i < 2 * rows; ++i) std::memcpy(pw0 + i * 2048, pw, 2048);
+      wcache[wcache_next % 96] = {wkey, rows, wpack};
+      wcache_next++;
+    }
+  }
+  if (need_sync) StreamSync("add_rmsnorm_own");
+  auto* pin = static_cast<uint8_t*>(in.data_ptr());
+  auto* pout = static_cast<uint8_t*>(out.data_ptr());
+  const auto* px = static_cast<const uint8_t*>(x.const_data_ptr());
+  const auto* pr = static_cast<const uint8_t*>(residual.const_data_ptr());
+  for (int r = 0; r < rows; ++r) {
+    std::memcpy(pin + r * 4096, px + r * 2048, 2048);
+    std::memcpy(pin + r * 4096 + 2048, pr + r * 2048, 2048);
+  }
+  using RunExtExFn = int (*)(void*, const void*, void* const*, size_t,
+                             uint64_t, uint64_t, double*);
+  auto run_ext = reinterpret_cast<RunExtExFn>(dlsym(lib, "s600_run_ext_ex"));
+  const char* ext_env = std::getenv("FLAGOS_S600_ADDRMS_EXT");
+  const bool use_ext = run_ext != nullptr &&
+                       (ext_env == nullptr || std::strcmp(ext_env, "0") != 0);
+  double time_us = 0.0;
+  int rc = -1;
+  if (use_ext) {
+    void* bufs[3] = {in.data_ptr(), wpack.data_ptr(), out.data_ptr()};
+    rc = run_ext(RuntimeContext(), slot->desc, bufs, 3, 0x3ull, 0x4ull, &time_us);
+  } else {
+    const void* ins[2] = {in.data_ptr(), wpack.data_ptr()};
+    rc = run_copy(RuntimeContext(), slot->desc, ins, 2, out.data_ptr(), bs,
+                  &time_us);
+  }
+  TORCH_CHECK(rc == 0, "s600ops: add_rmsnorm own kernel failed (rc=", rc, ")");
+  if (need_sync) AsyncCtxSync();
+  auto* ph = static_cast<uint8_t*>(h.data_ptr());
+  auto* py = static_cast<uint8_t*>(y.data_ptr());
+  for (int r = 0; r < rows; ++r) {
+    std::memcpy(ph + r * 2048, pout + r * 4096, 2048);
+    std::memcpy(py + r * 2048, pout + r * 4096 + 2048, 2048);
+  }
+  return true;
+}
+
+namespace {
+struct OwnAsyncState {
+  void* stream = nullptr;
+  int key = 0;
+  int pending = 0;
+};
+OwnAsyncState g_own_async;
+
+void* EnsureOwnAsyncStream(void* lib) {
+  if (g_own_async.stream == nullptr) {
+    using CreateFn = void* (*)(void*);
+    auto create = reinterpret_cast<CreateFn>(dlsym(lib, "s600_stream_create"));
+    TORCH_CHECK(create != nullptr,
+                "s600ops: libs600ops is missing s600_stream_create");
+    g_own_async.stream = create(RuntimeContext());
+    TORCH_CHECK(g_own_async.stream != nullptr,
+                "s600ops: s600_stream_create failed");
+  }
+  return g_own_async.stream;
+}
+
+OwnKernelSlot* GetOwnAsyncSlot(int key, int kind, int rows, void* lib) {
+  std::lock_guard<std::mutex> gl(g_own_mu);
+  auto it = g_own_slots.find(key);
+  if (it != g_own_slots.end()) return it->second.get();
+  auto s = std::make_unique<OwnKernelSlot>();
+  s->image = std::make_unique<uint8_t[]>(kImageLen);
+  std::memset(s->desc, 0, sizeof(s->desc));
+  int rc = -1;
+  if (kind == 1) {
+    using MakeRowsFn = int (*)(int, void*, uint8_t*);
+    auto make_rows = reinterpret_cast<MakeRowsFn>(
+        dlsym(lib, "s600_own_qknorm_make_rows"));
+    TORCH_CHECK(make_rows != nullptr, "s600ops: missing qknorm make_rows");
+    rc = make_rows(rows, s->desc, s->image.get());
+  } else {
+    using MakeRowsFn = int (*)(int, int, void*, uint8_t*);
+    auto make_rows = reinterpret_cast<MakeRowsFn>(
+        dlsym(lib, "s600_own_rmsnorm_make_rows"));
+    TORCH_CHECK(make_rows != nullptr, "s600ops: missing rmsnorm make_rows");
+    rc = make_rows(1024, rows, s->desc, s->image.get());
+  }
+  TORCH_CHECK(rc == 0, "s600ops: async own kernel make failed kind=", kind,
+              " rows=", rows, " rc=", rc);
+  OwnKernelSlot* slot = s.get();
+  g_own_slots.emplace(key, std::move(s));
+  return slot;
+}
+}  // namespace
+
+void OwnAsyncBegin(int kind, int rows) {
+  void* lib = LibraryHandle();
+  TORCH_CHECK(lib != nullptr, "s600ops: libs600ops.so is not loaded");
+  TORCH_CHECK((kind == 0 && rows == 2) || (kind == 1 && (rows == 8 || rows == 16)),
+              "s600ops: unsupported own async kind/rows ", kind, "/", rows);
+  const int key = (kind == 1 ? 50000 : 50000) + (kind == 1 ? rows : 2);
+  if (g_own_async.pending > 0) OwnAsyncSync();
+  EnsureOwnAsyncStream(lib);
+  GetOwnAsyncSlot(key, kind, rows, lib);
+  g_own_async.key = key;
+  g_own_async.pending = 0;
+}
+
+static void OwnAsyncSubmitRaw(void* x, void* w, void* out, size_t nbytes) {
+  void* lib = LibraryHandle();
+  TORCH_CHECK(lib != nullptr, "s600ops: libs600ops.so is not loaded");
+  TORCH_CHECK(g_own_async.stream != nullptr && g_own_async.key != 0,
+              "s600ops: own async submit without begin");
+  using RunExtAsyncFn = int (*)(void*, const void*, void* const*, size_t,
+                                uint64_t, uint64_t);
+  auto run_async = reinterpret_cast<RunExtAsyncFn>(
+      dlsym(lib, "s600_run_ext_async"));
+  TORCH_CHECK(run_async != nullptr,
+              "s600ops: libs600ops is missing s600_run_ext_async");
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  OwnKernelSlot* slot = nullptr;
+  {
+    std::lock_guard<std::mutex> gl(g_own_mu);
+    slot = g_own_slots.at(g_own_async.key).get();
+  }
+  if (g_own_async.pending >= 56) OwnAsyncSync();
+  void* bufs[3] = {x, w, out};
+  const int rc = run_async(g_own_async.stream, slot->desc, bufs, 3, 0ull,
+                           (1ull << 2));
+  TORCH_CHECK(rc == 0, "s600ops: own async submit failed rc=", rc);
+  g_own_async.pending += 1;
+}
+
+void QkNormPrefillBatch(const at::Tensor& qin, const at::Tensor& qtab,
+                        at::Tensor& qout, const at::Tensor& kin,
+                        const at::Tensor& kpairtab, at::Tensor& kout,
+                        int past, int t, int n_heads, int n_kv) {
+  TORCH_CHECK(qin.scalar_type() == at::kHalf && qtab.scalar_type() == at::kHalf &&
+                  qout.scalar_type() == at::kHalf && kin.scalar_type() == at::kHalf &&
+                  kpairtab.scalar_type() == at::kHalf &&
+                  kout.scalar_type() == at::kHalf,
+              "qknorm prefill batch expects f16 tensors");
+  TORCH_CHECK(qin.is_contiguous() && qtab.is_contiguous() &&
+                  qout.is_contiguous() && kin.is_contiguous() &&
+                  kpairtab.is_contiguous() && kout.is_contiguous(),
+              "qknorm prefill batch expects contiguous tensors");
+  TORCH_CHECK(n_heads == 16 && n_kv == 8 && (t % 2) == 0,
+              "qknorm prefill batch expects Qwen3 16 heads / 8 kv and even T");
+  TORCH_CHECK(past >= 0 && t >= 2 && qtab.dim() == 2 && kpairtab.dim() == 2 &&
+                  qtab.size(1) == n_heads * 128 &&
+                  kpairtab.size(1) == 2 * n_kv * 128,
+              "qknorm prefill batch table shape mismatch");
+  TORCH_CHECK(qin.numel() >= static_cast<int64_t>(t) * n_heads * 128 &&
+                  qout.numel() >= static_cast<int64_t>(t) * n_heads * 128 &&
+                  kin.numel() >= static_cast<int64_t>(t) * n_kv * 128 &&
+                  kout.numel() >= static_cast<int64_t>(t) * n_kv * 128,
+              "qknorm prefill batch activation shape mismatch");
+  TORCH_CHECK(past + t <= qtab.size(0) && (past % 2) == 0 &&
+                  (past / 2 + t / 2) <= kpairtab.size(0),
+              "qknorm prefill batch position out of table range");
+  OwnAsyncBegin(1, 16);
+  auto* qx = static_cast<uint8_t*>(qin.data_ptr());
+  auto* qw = static_cast<uint8_t*>(qtab.data_ptr());
+  auto* qy = static_cast<uint8_t*>(qout.data_ptr());
+  auto* kx = static_cast<uint8_t*>(kin.data_ptr());
+  auto* kw = static_cast<uint8_t*>(kpairtab.data_ptr());
+  auto* ky = static_cast<uint8_t*>(kout.data_ptr());
+  const size_t qrow = static_cast<size_t>(n_heads) * 128 * 2;
+  const size_t kpair = static_cast<size_t>(2 * n_kv) * 128 * 2;
+  for (int i = 0; i < t; ++i) {
+    OwnAsyncSubmitRaw(qx + static_cast<size_t>(i) * qrow,
+                      qw + static_cast<size_t>(past + i) * qrow,
+                      qy + static_cast<size_t>(i) * qrow, qrow);
+  }
+  for (int pp = 0; pp < t / 2; ++pp) {
+    OwnAsyncSubmitRaw(kx + static_cast<size_t>(pp) * kpair,
+                      kw + static_cast<size_t>(past / 2 + pp) * kpair,
+                      ky + static_cast<size_t>(pp) * kpair, kpair);
+  }
+  OwnAsyncSync();
+}
+
+void OwnAsyncSubmit(const at::Tensor& x, const at::Tensor& w,
+                    at::Tensor& out, int nbytes) {
+  void* lib = LibraryHandle();
+  TORCH_CHECK(lib != nullptr, "s600ops: libs600ops.so is not loaded");
+  TORCH_CHECK(g_own_async.stream != nullptr && g_own_async.key != 0,
+              "s600ops: own async submit without begin");
+  TORCH_CHECK(x.scalar_type() == at::kHalf && w.scalar_type() == at::kHalf &&
+                  out.scalar_type() == at::kHalf,
+              "own async expects f16 tensors");
+  TORCH_CHECK(x.is_contiguous() && w.is_contiguous() && out.is_contiguous(),
+              "own async expects contiguous tensors");
+  TORCH_CHECK(static_cast<int64_t>(x.nbytes()) >= nbytes &&
+                  static_cast<int64_t>(w.nbytes()) >= nbytes &&
+                  static_cast<int64_t>(out.nbytes()) >= nbytes,
+              "own async buffer smaller than ", nbytes);
+  using RunExtAsyncFn = int (*)(void*, const void*, void* const*, size_t,
+                                uint64_t, uint64_t);
+  auto run_async = reinterpret_cast<RunExtAsyncFn>(
+      dlsym(lib, "s600_run_ext_async"));
+  TORCH_CHECK(run_async != nullptr,
+              "s600ops: libs600ops is missing s600_run_ext_async");
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  OwnKernelSlot* slot = nullptr;
+  {
+    std::lock_guard<std::mutex> gl(g_own_mu);
+    slot = g_own_slots.at(g_own_async.key).get();
+  }
+  if (g_own_async.pending >= 56) OwnAsyncSync();
+  void* bufs[3] = {x.data_ptr(), w.data_ptr(), out.data_ptr()};
+  const int rc = run_async(g_own_async.stream, slot->desc, bufs, 3, 0ull,
+                           (1ull << 2));
+  TORCH_CHECK(rc == 0, "s600ops: own async submit failed rc=", rc);
+  g_own_async.pending += 1;
+}
+
+void OwnAsyncSync() {
+  if (g_own_async.stream == nullptr || g_own_async.pending == 0) return;
+  void* lib = LibraryHandle();
+  TORCH_CHECK(lib != nullptr, "s600ops: libs600ops.so is not loaded");
+  using SyncFn = int (*)(void*);
+  auto sync = reinterpret_cast<SyncFn>(dlsym(lib, "s600_stream_sync"));
+  TORCH_CHECK(sync != nullptr, "s600ops: libs600ops is missing s600_stream_sync");
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  const int rc = sync(g_own_async.stream);
+  TORCH_CHECK(rc == 0, "s600ops: own async stream_sync failed rc=", rc);
+  g_own_async.pending = 0;
+}
+
 bool AsyncRuntimeAvailable() { return Runtime::Get().AsyncAvailable(); }
 void* AsyncStreamCreate() { return Runtime::Get().CreateAsyncStream(); }
 bool AsyncStreamDestroy(void* stream) {
@@ -1746,6 +3198,7 @@ bool RuntimeGetStats(RuntimeAsyncStats* out) {
 }
 
 void RuntimeResetStats() { Runtime::Get().ResetStats(); }
+void RuntimeReset() { Runtime::Get().Reset(); }
 
 }  // namespace s600
 }  // namespace bpu
