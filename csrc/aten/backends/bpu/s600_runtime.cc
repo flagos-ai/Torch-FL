@@ -65,6 +65,11 @@ struct PatchDesc {
   uint64_t delta;
 };
 
+struct RelocDesc {
+  uint32_t off;
+  uint32_t kind;
+};
+
 struct KernelDesc {
   const char* name;
   const uint8_t* blob;
@@ -75,7 +80,12 @@ struct KernelDesc {
   size_t nbufs;
   const PatchDesc* patches;
   size_t npatches;
+  // Added by s600-ops 1322fd2 (arena image relocation). The VPU/TAE make_n
+  // helpers fill these; they must be present or make_n overruns the stack.
+  const RelocDesc* reloc;
+  size_t nreloc;
 };
+static_assert(sizeof(KernelDesc) == 88, "s600_kernel_t ABI mismatch");
 
 using OpenFn = void* (*)();
 using CloseFn = void (*)(void*);
