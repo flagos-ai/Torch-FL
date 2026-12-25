@@ -255,7 +255,7 @@ at::DataPtr CachingDeviceAllocator::allocate(size_t nbytes) {
   stream = reinterpret_cast<Stream_t>(
       at::native::flagos::ascend::GetCurrentAclStreamForDevice(device));
 #elif defined(FLAGOS_ACCEL_CUDA) || defined(USE_CUDA) || defined(USE_DCU) || \
-    defined(USE_MACA) || defined(USE_MUSA) || \
+    defined(USE_MACA) || defined(USE_MUSA) || defined(USE_BPU) || \
     ((defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_PPU)) && \
      defined(FLAGOS_NATIVE_HOSTS))
   // Keep native runtime pools separate per stream. Same-stream reuse is ordered by
@@ -572,6 +572,12 @@ bool CachingDeviceAllocator::release_cached_blocks(DeviceState& state) {
     if (!to_release.empty()) {
       // The SDK free can wait for device work only after the host has sent it.
       at::native::flagos::ascend::WaitForAscendEagerSubmissions();
+    }
+#elif defined(USE_BPU)
+    if (!to_release.empty()) {
+      // A queued BPU kernel may still read/write a block whose host-side
+      // lifetime ended. Drain the device before returning memory to the driver.
+      ::DeviceSynchronize();
     }
 #endif
     for (auto* block : to_release) {

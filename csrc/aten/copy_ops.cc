@@ -62,6 +62,9 @@
 #if defined(USE_MPS)
 #include "backends/apple/mps_copy.h"
 #endif
+#if defined(USE_BPU)
+#include "backends/bpu/s600_stream.h"
+#endif
 #if defined(FLAGOS_CAMBRICON_KERNEL)
 #include "backends/cambricon/cambricon_common.h"
 #endif
@@ -587,6 +590,12 @@ class BlockingCopyGuard {
         ::StreamSynchronize(stream);
       }
     }
+#elif defined(USE_BPU)
+    // BPU device memory is host-mapped and Memcpy is a host memcpy. With
+    // FLAGOS_S600_ASYNC=1 a queued kernel may still be reading/writing the
+    // tensor, so wait for the current BPU stream before the blocking transfer.
+    // With async=0 this is a no-op.
+    ::flagos::bpu::s600::StreamSync("blocking_copy");
 #elif FLAGOS_COPY_CUDA_ABI
     // A CUDA-ABI platform with boxing OFF. The vendor runtime still shares its
     // streams with flagos, so a barrier is required -- but this wheel carries

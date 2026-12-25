@@ -40,6 +40,7 @@ extern "C" {
 }
 
 #include "bpu.h"
+#include "bpu_stream.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -212,6 +213,13 @@ class MemoryManager {
       return ErrorUnknown;
     }
 
+    // A blocking host copy must not overtake queued device work. With
+    // FLAGOS_S600_ASYNC=0 this is a no-op; under async it waits on the current
+    // stream before the host touches either buffer.
+    int device = 0;
+    if (::GetDevice(&device) != Success) device = 0;
+    FlagosBpuSyncCurrentStream(device);
+
     // Device memory is host-mapped, so every direction is a host memcpy. What
     // differs is the cache maintenance around it: invalidate before reading
     // what the BPU wrote, clean after writing what the BPU will read.
@@ -260,6 +268,9 @@ class MemoryManager {
     if (!devPtr || count == 0) {
       return ErrorUnknown;
     }
+    int device = 0;
+    if (::GetDevice(&device) != Success) device = 0;
+    FlagosBpuSyncCurrentStream(device);
     std::memset(devPtr, value, count);
     flush(devPtr, HB_SYS_MEM_CACHE_CLEAN);
     return Success;

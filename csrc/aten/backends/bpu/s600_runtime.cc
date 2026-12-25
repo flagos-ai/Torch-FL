@@ -22,6 +22,7 @@
 #include <c10/util/Half.h>
 
 #include "s600_elem.h"
+#include "s600_stream.h"
 
 #include <dlfcn.h>
 #include <sys/stat.h>
@@ -273,6 +274,7 @@ class Runtime {
         const int64_t elems = static_cast<int64_t>(
             (d.size + static_cast<size_t>(itemsize) - 1) /
             static_cast<size_t>(itemsize));
+        StreamSync("ext_workspace");
         at::Tensor ws = at::empty({std::max<int64_t>(elems, 1)}, ref.options());
         std::memset(ws.data_ptr(), 0, static_cast<size_t>(d.size));
         bufs[d.idx] = ws.data_ptr();
@@ -301,6 +303,7 @@ class Runtime {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = scalar_cache_.find(key);
     if (it != scalar_cache_.end()) return it->second;
+    StreamSync("scalar_cache_fill");
     at::Tensor s = at::empty({elems}, ref.options());
     if (ref.scalar_type() == at::kFloat) {
       float* p = static_cast<float*>(s.data_ptr());
@@ -442,6 +445,7 @@ void FillScratch(const at::Tensor& t, double scale, void* dst,
                  const std::vector<int64_t>& out_shape, int64_t n,
                  size_t itemsize, at::ScalarType dst_dtype) {
   if (n == 0) return;
+  StreamSync("fill_scratch");
   // A CPU scalar may carry a promoted dtype (torch's wrapped scalar is a
   // float64 0-dim tensor even when `self` is float32/float16). Convert it
   // here instead of rejecting it; this is torch's scalar-promotion rule.
@@ -814,6 +818,7 @@ at::Tensor RunElementwise(const at::Tensor& ref_in, const OpSignature& f32,
                           const std::vector<const at::Tensor*>& inputs,
                           const std::vector<double>& scales, bool has_slope,
                           float slope, const char* op_label) {
+  StreamSync("elementwise");
   TORCH_CHECK(ref_in.defined(), "s600ops: op ", op_label, " received an undefined tensor");
   // The destination always lives on the flagos device. A CPU 0-dim scalar may
   // be the `self` argument of a binary op (e.g. torch.tensor(2.0) + x), so
@@ -915,6 +920,7 @@ at::Tensor RunElementwise(const at::Tensor& ref_in, const OpSignature& f32,
   for (size_t i = 0; i < inputs.size(); ++i) {
     const at::Tensor* t = inputs[i];
     if (t == nullptr || !t->defined()) {
+      StreamSync("null_scratch");
       at::Tensor s = at::empty({bucket_elems}, ref.options());
       std::memset(s.data_ptr(), 0, nbytes);
       in_ptrs.push_back(s.data_ptr());
@@ -980,6 +986,7 @@ namespace {
 at::Tensor BinaryInt(const at::Tensor& self, const at::Tensor& other,
                      const at::Scalar& alpha, const OpSignature& f32,
                      const char* op_label) {
+  StreamSync("binary_int");
   const at::Tensor& ref =
       self.device().is_privateuseone() || !other.device().is_privateuseone()
           ? self
@@ -1096,6 +1103,7 @@ at::Tensor Binary(const at::Tensor& self, const at::Tensor& other,
 at::Tensor BinaryScalar(const at::Tensor& self, const at::Scalar& other,
                         const at::Scalar& alpha, bool scalar_first,
                         const OpSignature& f32, const OpSignature& f16) {
+  StreamSync("scalar_binary");
   TORCH_CHECK(self.defined(), "s600ops: scalar op received an undefined tensor");
   TORCH_CHECK(self.device().is_privateuseone(),
               "s600ops: scalar op expects a flagos tensor, got ",
@@ -1274,6 +1282,7 @@ at::Tensor Softplus(const at::Tensor& self, const at::Scalar& beta,
 }
 
 at::Tensor PowTensorScalar(const at::Tensor& self, const at::Scalar& exponent) {
+  StreamSync("pow_scalar");
   const double dexp = exponent.toDouble();
   const bool is_int = std::isfinite(dexp) && dexp == std::floor(dexp) &&
                       std::fabs(dexp) <= 1e9;

@@ -40,6 +40,7 @@
 #include <unordered_map>
 
 #include "s600_runtime.h"
+#include "s600_stream.h"
 
 namespace at {
 namespace native {
@@ -125,6 +126,7 @@ void Touch(WeightCache& cache, const std::string& key) {
 }
 
 at::Tensor MmF16Impl(const at::Tensor& self, const at::Tensor& mat2) {
+  s600::StreamSync("mm");
   TORCH_CHECK(self.device().is_privateuseone() && mat2.device().is_privateuseone(),
               "s600ops: mm expects flagos tensors");
   TORCH_CHECK(self.scalar_type() == at::kHalf, "s600ops: mm only supports float16 A, got ",
@@ -211,6 +213,9 @@ at::Tensor MmF16Impl(const at::Tensor& self, const at::Tensor& mat2) {
     // Evict before preparing so a 1.5 GB lm_head scratch is freed before the
     // new weight's BPU allocation if needed.
     if (cache.entries.size() >= cache.max_entries) {
+      // A queued mm may still reference the evicted weight handle. With async
+      // enabled this drains the current stream before freeing it; no-op at 0.
+      s600::StreamSync("mm_weight_evict");
       Evict(cache, cache.lru.front(), sym.free);
     }
     int rc = sym.prepare(K, N, b_ptr, b_nk, &handle);

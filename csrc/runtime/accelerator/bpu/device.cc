@@ -24,6 +24,8 @@
 
 extern "C" {
 #include <hb_bpu.h>
+
+#include "bpu_stream.h"
 }
 
 namespace {
@@ -77,8 +79,8 @@ Error_t DeviceGetStreamPriorityRange(
 }
 
 Error_t DeviceSynchronize(void) {
-  // Task submission goes through hbUCPSubmitTask/hbUCPWaitTaskDone, which the
-  // runtime already waits on before returning, so there is never outstanding
-  // work to drain at this level.
-  return Success;
+  // Forward to the torch_fl BPU stream registry, where the single s600_ctx and
+  // its queues live. With FLAGOS_S600_ASYNC=0 this is a no-op; with async
+  // enabled it drains every stream/queue the runtime owns.
+  return FlagosBpuDeviceSynchronize();
 }

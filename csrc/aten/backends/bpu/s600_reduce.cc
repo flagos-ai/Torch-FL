@@ -35,6 +35,7 @@
 
 #include "s600_elem.h"
 #include "s600_runtime.h"
+#include "s600_stream.h"
 
 namespace at {
 namespace native {
@@ -71,6 +72,7 @@ int AsInt(int64_t v, const char* what, const at::Tensor& t) {
 at::Tensor MeanDimImpl(const at::Tensor& self,
                        at::OptionalIntArrayRef dim, bool keepdim,
                        std::optional<at::ScalarType> dtype) {
+  s600::StreamSync("mean");
   elem::CheckDevice(self, "mean.dim");
   TORCH_CHECK(self.scalar_type() == at::kFloat,
               "s600ops: mean.dim only supports float32 (use .float() first "
@@ -113,6 +115,7 @@ at::Tensor MeanDimImpl(const at::Tensor& self,
 
 at::Tensor SoftmaxImpl(const at::Tensor& self, int64_t dim,
                        bool half_to_float, int safe, const char* op) {
+  s600::StreamSync("softmax");
   elem::CheckDevice(self, op);
   TORCH_CHECK(self.scalar_type() == at::kFloat,
               "s600ops: ", op, " only supports float32, got ",
@@ -144,6 +147,7 @@ at::Tensor SoftmaxImpl(const at::Tensor& self, int64_t dim,
 }
 
 at::Tensor BmmImpl(const at::Tensor& self, const at::Tensor& mat2) {
+  s600::StreamSync("bmm");
   elem::CheckDevice(self, "bmm");
   elem::CheckDevice(mat2, "bmm");
   TORCH_CHECK(self.scalar_type() == at::kFloat && mat2.scalar_type() == at::kFloat,

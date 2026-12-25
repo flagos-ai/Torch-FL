@@ -321,6 +321,42 @@ class _GuardStreams:
             yield
 
 
+class _BpuStreams:
+    """Stream API for the BPU guarded stream registry.
+
+    c10::Stream::id() carries the raw BPU stream handle, so identity, selection
+    and creation all go through the registered device guard;
+    ``_C._get_current_raw_stream`` is the raw handle handed to launchers.
+    ``create`` returns a real new stream: the runtime stream registry builds a
+    distinct handle for every ``torch.Stream(device="flagos")``.
+    """
+
+    def create(self, index, priority):
+        return create_guard_stream(index, priority)
+
+    def current(self, index):
+        return _GuardStream(torch.accelerator.current_stream(index))
+
+    def raw(self, index):
+        getter = getattr(_C, "_get_current_raw_stream", None)
+        return getter(index) if getter is not None else 0
+
+    def set(self, stream):
+        torch.accelerator.set_stream(stream)
+
+    def set_by_id(self, stream_id, device_index, device_type):
+        self.set(torch.Stream(stream_id, device_index, device_type))
+
+    @contextmanager
+    def scope(self, stream):
+        previous = self.current(stream.device_index)
+        self.set(stream)
+        try:
+            yield
+        finally:
+            self.set(previous)
+
+
 def create_guard_stream(index, priority):
     return _GuardStream(
         torch.Stream(device=torch.device("flagos", index), priority=priority)
@@ -336,10 +372,13 @@ _DEVICE_STREAMS = {
 }
 _CUDA_STREAMS = _CudaStreams()
 _GUARD_STREAMS = _GuardStreams()
+_BPU_STREAMS = _BpuStreams()
 
 
 @cache
 def _device_streams(platform):
+    if platform == "bpu":
+        return _BPU_STREAMS
     if platform == "musa":
         from ..accelerator.mthreads.musa_stream import MusaStream
 

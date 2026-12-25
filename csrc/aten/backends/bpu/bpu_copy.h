@@ -29,6 +29,8 @@
 #include <cstring>
 #include <vector>
 
+#include "s600_stream.h"
+
 #if defined(USE_BPU)
 
 namespace at::native::flagos::bpu {
@@ -45,6 +47,11 @@ inline bool StridedCopy(const at::Tensor& dst, const at::Tensor& src) {
   if (dst.sizes() != src.sizes()) return false;
   if (dst.numel() == 0) return true;
   if (!dst.is_contiguous() || dst.dim() == 0) return false;
+
+  // Host memcpy over mapped device memory below: drain the current stream so a
+  // queued producer has finished and the cache invalidate/clean pair cannot
+  // race it. No-op with FLAGOS_S600_ASYNC=0.
+  ::flagos::bpu::s600::StreamSync("strided_copy");
 
   const int64_t nd = src.dim();
   int64_t inner = nd - 1;

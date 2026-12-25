@@ -42,6 +42,7 @@
 
 #include "s600_elem.h"
 #include "s600_runtime.h"
+#include "s600_stream.h"
 
 namespace at {
 namespace native {
@@ -65,6 +66,7 @@ void CopyElem(const Tensor& dst, int64_t doff, const Tensor& src,
 }
 
 void FillConst(const Tensor& t, const at::Scalar& value) {
+  ::flagos::bpu::s600::StreamSync("small_op:fill");
   const int64_t n = t.numel();
   const auto shape = t.sizes().vec();
   const auto eff = elem::EffStrides(t, shape);
@@ -139,6 +141,7 @@ Tensor TakeRows(const Tensor& table, const Tensor& index, int64_t dim,
 Tensor EmbeddingKernelBpu(const Tensor& weight, const Tensor& indices,
                           int64_t padding_idx, bool scale_grad_by_freq,
                           bool sparse) {
+  ::flagos::bpu::s600::StreamSync("small_op:embedding");
   (void)padding_idx;
   (void)scale_grad_by_freq;
   (void)sparse;
@@ -147,10 +150,12 @@ Tensor EmbeddingKernelBpu(const Tensor& weight, const Tensor& indices,
 
 Tensor IndexSelectKernelBpu(const Tensor& self, int64_t dim,
                             const Tensor& index) {
+  ::flagos::bpu::s600::StreamSync("small_op:index_select");
   return TakeRows(self, index, dim, "index_select");
 }
 
 Tensor CatKernelBpu(const at::ITensorListRef& tensors, int64_t dim) {
+  ::flagos::bpu::s600::StreamSync("small_op:cat");
   std::vector<const Tensor*> all;
   int64_t rank = 0;
   for (const Tensor& t : tensors) {
@@ -246,6 +251,7 @@ Tensor MakeArange(const at::Scalar& start, const at::Scalar& end,
                   std::optional<at::Layout> layout,
                   std::optional<at::Device> device,
                   std::optional<bool> pin_memory, const char* op) {
+  ::flagos::bpu::s600::StreamSync("small_op:arange");
   const bool any_float = start.isFloatingPoint() || end.isFloatingPoint() ||
                          step.isFloatingPoint();
   const at::ScalarType dt =
@@ -331,6 +337,7 @@ Tensor OnesKernelBpu(at::IntArrayRef size,
                      std::optional<at::Layout> layout,
                      std::optional<at::Device> device,
                      std::optional<bool> pin_memory) {
+  ::flagos::bpu::s600::StreamSync("small_op:ones");
   auto opts = elem::FactoryOptions(dtype, layout, device, pin_memory, at::kFloat,
                                    "ones");
   Tensor out = at::empty(size, opts);
@@ -343,6 +350,7 @@ Tensor ZerosKernelBpu(at::IntArrayRef size,
                       std::optional<at::Layout> layout,
                       std::optional<at::Device> device,
                       std::optional<bool> pin_memory) {
+  ::flagos::bpu::s600::StreamSync("small_op:zeros");
   auto opts = elem::FactoryOptions(dtype, layout, device, pin_memory, at::kFloat,
                                    "zeros");
   Tensor out = at::empty(size, opts);
@@ -355,6 +363,7 @@ Tensor FullKernelBpu(at::IntArrayRef size, const at::Scalar& fill_value,
                      std::optional<at::Layout> layout,
                      std::optional<at::Device> device,
                      std::optional<bool> pin_memory) {
+  ::flagos::bpu::s600::StreamSync("small_op:full");
   auto opts = elem::FactoryOptions(dtype, layout, device, pin_memory, at::kFloat,
                                    "full");
   Tensor out = at::empty(size, opts);
@@ -367,6 +376,7 @@ Tensor ScalarTensorKernelBpu(const at::Scalar& s,
                              std::optional<at::Layout> layout,
                              std::optional<at::Device> device,
                              std::optional<bool> pin_memory) {
+  ::flagos::bpu::s600::StreamSync("small_op:scalar_tensor");
   auto opts = elem::FactoryOptions(dtype, layout, device, pin_memory, at::kFloat,
                                    "scalar_tensor");
   Tensor out = at::empty({}, opts);
@@ -397,6 +407,7 @@ Tensor& ZeroInplaceKernelBpu(Tensor& self) {
 namespace {
 
 Tensor TrilImpl(const Tensor& self, int64_t diagonal) {
+  ::flagos::bpu::s600::StreamSync("small_op:tril");
   elem::CheckDevice(self, "tril");
   elem::CheckDtype(self, "tril");
   TORCH_CHECK(self.dim() >= 2, "s600ops: tril expects rank >= 2");
@@ -424,6 +435,7 @@ Tensor TrilImpl(const Tensor& self, int64_t diagonal) {
 
 Tensor WhereSelfImpl(const Tensor& condition, const Tensor& self,
                      const Tensor& other) {
+  ::flagos::bpu::s600::StreamSync("small_op:where");
   elem::CheckDevice(condition, "where");
   elem::CheckDevice(self, "where");
   elem::CheckDevice(other, "where");
@@ -459,6 +471,7 @@ Tensor WhereSelfImpl(const Tensor& condition, const Tensor& self,
 
 Tensor MaskedFillScalarImpl(const Tensor& self, const Tensor& mask,
                             const at::Scalar& value) {
+  ::flagos::bpu::s600::StreamSync("small_op:masked_fill");
   elem::CheckDevice(self, "masked_fill");
   elem::CheckDevice(mask, "masked_fill");
   elem::CheckDtype(self, "masked_fill");
@@ -491,6 +504,7 @@ Tensor MaskedFillScalarImpl(const Tensor& self, const Tensor& mask,
 
 Tensor CompareTensorImpl(const Tensor& self, const Tensor& other, int mode,
                          const char* op) {
+  ::flagos::bpu::s600::StreamSync("small_op:compare_tensor");
   elem::CheckDevice(self, op);
   elem::CheckDevice(other, op);
   elem::CheckDtype(self, op);
@@ -525,6 +539,7 @@ Tensor CompareTensorImpl(const Tensor& self, const Tensor& other, int mode,
 
 Tensor CompareScalarImpl(const Tensor& self, const at::Scalar& other, int mode,
                          const char* op) {
+  ::flagos::bpu::s600::StreamSync("small_op:compare_scalar");
   elem::CheckDevice(self, op);
   elem::CheckDtype(self, op);
   Tensor out = at::empty(self.sizes(), self.options().dtype(at::kBool));
@@ -550,6 +565,7 @@ Tensor CompareScalarImpl(const Tensor& self, const at::Scalar& other, int mode,
 }
 
 Tensor IsNegInfImpl(const Tensor& self) {
+  ::flagos::bpu::s600::StreamSync("small_op:isneginf");
   elem::CheckDevice(self, "isneginf");
   TORCH_CHECK(elem::IsFloatType(self.scalar_type()),
               "s600ops: isneginf expects float32/float16, got ",
@@ -570,6 +586,7 @@ Tensor IsNegInfImpl(const Tensor& self) {
 
 Tensor AnyAllImpl(const Tensor& self, std::optional<int64_t> dim, bool keepdim,
                   bool is_any, const char* op) {
+  ::flagos::bpu::s600::StreamSync("small_op:any_all");
   elem::CheckDevice(self, op);
   elem::CheckDtype(self, op);
   const Tensor src = self.is_contiguous() ? self : self.contiguous();
@@ -628,6 +645,7 @@ Tensor AnyAllImpl(const Tensor& self, std::optional<int64_t> dim, bool keepdim,
 
 Tensor BitwiseTensorImpl(const Tensor& self, const Tensor& other, int mode,
                          const char* op) {
+  ::flagos::bpu::s600::StreamSync("small_op:bitwise_tensor");
   elem::CheckDevice(self, op);
   elem::CheckDevice(other, op);
   TORCH_CHECK((elem::IsIntType(self.scalar_type()) ||
@@ -666,6 +684,7 @@ Tensor BitwiseTensorImpl(const Tensor& self, const Tensor& other, int mode,
 }
 
 Tensor BitwiseNotImpl(const Tensor& self) {
+  ::flagos::bpu::s600::StreamSync("small_op:bitwise_not");
   elem::CheckDevice(self, "bitwise_not");
   TORCH_CHECK(elem::IsIntType(self.scalar_type()) ||
                   elem::IsBoolType(self.scalar_type()),
@@ -685,6 +704,7 @@ Tensor BitwiseNotImpl(const Tensor& self) {
 
 Tensor IsInImpl(const Tensor& elements, const Tensor& test_elements,
                 bool assume_unique, bool invert) {
+  ::flagos::bpu::s600::StreamSync("small_op:isin");
   (void)assume_unique;
   elem::CheckDevice(elements, "isin");
   elem::CheckDevice(test_elements, "isin");
@@ -720,6 +740,7 @@ Tensor IsInImpl(const Tensor& elements, const Tensor& test_elements,
 
 Tensor CumsumImpl(const Tensor& self, int64_t dim,
                   std::optional<at::ScalarType> dtype) {
+  ::flagos::bpu::s600::StreamSync("small_op:cumsum");
   elem::CheckDevice(self, "cumsum");
   elem::CheckDtype(self, "cumsum");
   const Tensor src = self.is_contiguous() ? self : self.contiguous();
@@ -763,6 +784,7 @@ Tensor CumsumImpl(const Tensor& self, int64_t dim,
 
 Tensor ArgmaxImpl(const Tensor& self, std::optional<int64_t> dim,
                   bool keepdim) {
+  ::flagos::bpu::s600::StreamSync("small_op:argmax");
   elem::CheckDevice(self, "argmax");
   elem::CheckDtype(self, "argmax");
   const Tensor src = self.is_contiguous() ? self : self.contiguous();
@@ -849,6 +871,7 @@ Tensor ArgmaxImpl(const Tensor& self, std::optional<int64_t> dim,
 }
 
 Tensor MaxImpl(const Tensor& self) {
+  ::flagos::bpu::s600::StreamSync("small_op:max");
   elem::CheckDevice(self, "max");
   elem::CheckDtype(self, "max");
   const Tensor src = self.is_contiguous() ? self : self.contiguous();
@@ -897,6 +920,7 @@ Tensor MaxImpl(const Tensor& self) {
 
 std::tuple<Tensor, Tensor> MaxDimImpl(const Tensor& self, int64_t dim,
                                       bool keepdim) {
+  ::flagos::bpu::s600::StreamSync("small_op:max_dim");
   elem::CheckDevice(self, "max.dim");
   elem::CheckDtype(self, "max.dim");
   const Tensor src = self.is_contiguous() ? self : self.contiguous();
@@ -970,6 +994,7 @@ std::tuple<Tensor, Tensor> MaxDimImpl(const Tensor& self, int64_t dim,
 }
 
 Tensor SumImpl(const Tensor& self, std::optional<at::ScalarType> dtype) {
+  ::flagos::bpu::s600::StreamSync("small_op:sum");
   elem::CheckDevice(self, "sum");
   elem::CheckDtype(self, "sum");
   const Tensor src = self.is_contiguous() ? self : self.contiguous();
@@ -992,6 +1017,7 @@ Tensor SumImpl(const Tensor& self, std::optional<at::ScalarType> dtype) {
 Tensor SumDimIntlistImpl(const Tensor& self, at::OptionalIntArrayRef dim,
                          bool keepdim,
                          std::optional<at::ScalarType> dtype) {
+  ::flagos::bpu::s600::StreamSync("small_op:sum_dim");
   elem::CheckDevice(self, "sum.dim");
   elem::CheckDtype(self, "sum.dim");
   const Tensor src = self.is_contiguous() ? self : self.contiguous();

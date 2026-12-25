@@ -1,9 +1,32 @@
 # S600 BPU async submission and stream management — audit and design
 
-Status: audit + design for review. No async op is enabled yet; the runtime
-(`s600-ops`) stream API is still being specified. Everything here describes the
-current tree (`s600-ops 8eae9a2`) so the changes can be wired as soon as the
-library API lands.
+Status: **Phase 0 implemented** (stream identity / current stream / guard /
+Python adapter / `StreamSync` hook + debug counters / `BlockingCopyGuard` BPU
+drain / conservative events). No op is enqueued asynchronously yet;
+`FLAGOS_S600_ASYNC=0` is the default and the synchronous path is unchanged.
+
+The runtime (`s600-ops`) async API draft has been received after the initial
+audit: single hardware core with a globally ordered queue (multiple streams are
+logical and serialise on the hardware), process-wide image latch, `TRIG_TASK`
+async enqueue, and:
+
+```c
+s600_stream *s600_stream_create(s600_ctx *ctx);
+int  s600_stream_destroy(s600_stream *st);
+int  s600_stream_sync(s600_stream *st);
+int  s600_ctx_sync(s600_ctx *ctx);
+int  s600_run_ext_async(s600_stream *st, const s600_kernel_t *k,
+                        void *const *bufs, size_t nbufs,
+                        uint64_t clean_mask, uint64_t invalidate_mask);
+int  s600_run_async(s600_stream *st, const s600_kernel_t *k,
+                    void *const *inputs, size_t n, void *out, size_t out_size);
+```
+
+The names may still change slightly; Phase 0 deliberately keeps the torch-side
+registry independent so only `s600_stream.cc` needs to swap the placeholder
+stream/event bodies for runtime calls. A same-task handle cannot be submitted
+concurrently: in-flight reuse needs an idle duplicate binding or a wait, which
+is why the async copy ring (`s600_run_async`) matters for decode.
 
 ## 1. Current state
 
@@ -325,12 +348,17 @@ be overlapped:
 
 ## 6. Recommended rollout
 
-- **Phase 0 (no runtime dependency)**: implement stream identity, per-device
-  current stream, `StreamCreate`/`Destroy`/`Query`/`Synchronize`, guard
-  integration (with a trivial per-stream host-token registry while the runtime
-  only has one queue), Python `_streams` BPU adapter, and the `StreamSync` hook
-  (no-op while `FLAGOS_S600_ASYNC=0`). Add stream API tests. All current
-  behavior and numbers must stay identical.
+- **Phase 0 (implemented)**: stream identity, per-device current stream,
+  `StreamCreate`/`Destroy`/`Query`/`Synchronize`, guard integration
+  (`FLAGOS_GUARD_HAS_PLATFORM_STREAM`), Python `_streams` BPU adapter,
+  `flagos.Stream`/`Event` BPU branches, `StreamSync` hook (no-op while
+  `FLAGOS_S600_ASYNC=0`) with `FLAGOS_S600_ASYNC_DEBUG=1` counters exposed as
+  `_C._s600_async_debug_stats()`, `BlockingCopyGuard` BPU drain,
+  `DeviceSynchronize` forwarding, per-stream allocator pools, and stream API
+  tests. Events are conservative in Phase 0: `record` stamps the selected
+  stream, `synchronize` waits on it, and `query` reports complete once recorded
+  (there is no queued work yet). All pre-Phase-0 behavior and numbers are
+  unchanged.
 - **Phase 1 (first real async)**: with runtime `s600_run_ext*` stream support,
   async-enable only **no-scratch elementwise ext ops** and persistent-scalar
   scalar ops; every other op calls `StreamSync` first. Measure Qwen3; expect

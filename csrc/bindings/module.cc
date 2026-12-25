@@ -65,6 +65,10 @@
 #include <macros.h>
 #include <runtime/allocator/caching_device_allocator.h>
 
+#ifdef USE_BPU
+#include "aten/backends/bpu/s600_stream.h"
+#endif
+
 #ifdef FLAGOS_NATIVE_CUDA_GRAPHS
 #include <native_host/cuda_graph.h>
 #endif
@@ -630,6 +634,33 @@ PyObject* _flagos_from_blob(PyObject* self, PyObject* args) {
   return THPVariable_Wrap(tensor);
   END_HANDLE_TH_ERRORS
 }
+
+// Debug counters for FLAGOS_S600_ASYNC_DEBUG: per-reason StreamSync hook
+// counts, plus a reset for tests/profiling sessions.
+PyObject* _s600_async_debug_stats(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  PyObject* dict = PyDict_New();
+  if (!dict) return nullptr;
+  for (const auto& entry : flagos::bpu::s600::AsyncDebugStats()) {
+    PyObject* value = PyLong_FromUnsignedLongLong(
+        static_cast<unsigned long long>(entry.second));
+    if (!value || PyDict_SetItemString(dict, entry.first.c_str(), value) < 0) {
+      Py_XDECREF(value);
+      Py_DECREF(dict);
+      return nullptr;
+    }
+    Py_DECREF(value);
+  }
+  return dict;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_async_debug_reset(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  flagos::bpu::s600::ResetAsyncDebugStats();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
 #endif  // USE_BPU
 
 #ifdef FLAGOS_NATIVE_CUDA_GRAPHS
@@ -931,6 +962,8 @@ static PyMethodDef methods[] = {
     {"_flagos_identity_view", _flagos_identity_view, METH_O, nullptr},
 #ifdef USE_BPU
     {"_flagos_from_blob", _flagos_from_blob, METH_VARARGS, nullptr},
+    {"_s600_async_debug_stats", _s600_async_debug_stats, METH_NOARGS, nullptr},
+    {"_s600_async_debug_reset", _s600_async_debug_reset, METH_NOARGS, nullptr},
 #endif
 #ifdef FLAGOS_NATIVE_CUDA_GRAPHS
     {"_is_current_cuda_stream_capturing", _is_current_cuda_stream_capturing, METH_NOARGS, nullptr},
