@@ -34,6 +34,7 @@
 #include <ATen/ops/_conj_native.h>
 #include <ATen/Functions.h>
 #include <ATen/MemoryOverlap.h>
+#include <ATen/native/ReduceOpsUtils.h>
 #include <ATen/native/Resize.h>
 #include <ATen/ops/logsumexp_native.h>
 #include <ATen/ops/add_native.h>
