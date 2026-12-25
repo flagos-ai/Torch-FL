@@ -7,6 +7,7 @@
 #pragma once
 
 #include <ATen/ATen.h>
+#include <flagos.h>
 #include "common.h"
 
 namespace at::native::flagos {
@@ -14,6 +15,9 @@ namespace at::native::flagos {
 // Shared on-device strided/dtype copy capability; declines unsupported cases
 // before invoking the original FlagGems implementation.
 bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst);
+
+using HygonFp64CopyKernel = void (*)(const at::Tensor&, const at::Tensor&);
+FLAGOS_EXPORT void RegisterHygonFp64CopyKernel(HygonFp64CopyKernel kernel);
 
 at::Tensor TryGemsStridedCat(const at::ITensorListRef& tensors, int64_t dim);
 
