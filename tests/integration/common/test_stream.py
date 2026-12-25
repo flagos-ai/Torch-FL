@@ -88,6 +88,36 @@ def test_matmul_on_non_default_stream_matches_default():
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("op", [torch.sin, torch.neg])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_rotary_unary_on_non_default_stream(op, dtype):
+    from torch_fl._platform import build_info
+
+    device = torch.device(DEVICE)
+    host = torch.linspace(-3.0, 3.0, 73, dtype=dtype)
+    apple = build_info().vendor == "apple"
+    if apple:
+        runtime = torch_fl.native_host._model_runtime()
+        previous = runtime.current_stream(device.index)
+    side = torch.Stream(device=device)
+    with side, torch.no_grad():
+        # Contiguous, but not at the beginning of the allocation.
+        value = host.to(device)[8:]
+        if apple:
+            # The Apple dispatcher slot also accepts a CPU round trip.
+            # Require an actual native submission on this queue instead.
+            handle = runtime.current_stream(device.index)
+            assert handle != previous
+            result, events = runtime.capture_enqueues(lambda: op(value))
+            assert events == [(handle, True)]
+        else:
+            result = op(value)
+    side.synchronize()
+    assert result.device == device
+    torch.testing.assert_close(result.cpu(), op(host[8:]))
+
+
+@pytest.mark.anyplatform
 def test_event_elapsed_time_is_non_negative():
     torch_fl.flagos.synchronize()
     start = torch_fl.flagos.Event(enable_timing=True)
