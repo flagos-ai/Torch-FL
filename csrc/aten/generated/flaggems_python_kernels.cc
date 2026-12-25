@@ -4,6 +4,12 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <c10/util/bit_cast.h>
+#include <ATen/ops/ones.h>
+#include <ATen/NamedTensorUtils.h>
+#include <ATen/TensorIterator.h>
+#include <c10/util/strides.h>
+#include <ATen/ops/empty_strided.h>
 #include <ATen/ops/_euclidean_dist_native.h>
 #include <c10/util/safe_numerics.h>
 #include <ATen/native/Padding.h>
@@ -17,6 +23,7 @@
 #if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
 #include "../backends/flagos/thead_logical_reductions.h"
 #endif
+#include <ATen/ops/movedim_native.h>
 #include <ATen/native/layer_norm.h>
 #include "../copy_ops.h"
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
@@ -31,6 +38,9 @@
 #include <ATen/ops/constant_pad_nd_native.h>
 #include "../strided_ops.h"
 #include <ATen/native/BinaryOps.h>
+#include <ATen/ops/where.h>
+#include <c10/util/bit_cast.h>
+#include <ATen/ops/full.h>
 #include <ATen/ops/logsumexp_native.h>
 #if (defined(USE_DCU) || defined(FLAGOS_ACCEL_PPU)) && defined(FLAGOS_NATIVE_HOSTS)
 #include <ATen/MemoryOverlap.h>
@@ -902,6 +912,14 @@ at::Tensor AmaxKernelPython(const at::Tensor & self, at::IntArrayRef dim, bool k
 
 static TypedSourceSlot AminFnSource("aten::amin", "flag_gems.amin", "7cab71fe4bd12496fc6d3da2a73d7209e20329847c488a950ec11d5409ee3154", "{\"abi\": \"7cab71fe4bd12496fc6d3da2a73d7209e20329847c488a950ec11d5409ee3154\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.amin\", \"op\": \"aten::amin\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AminKernelPython(const at::Tensor & self, at::IntArrayRef dim, bool keepdim) {
+  if (self.numel() == 0) {
+    at::native::zero_numel_check_dims(self, dim, "amin()");
+  }
+  const auto axes = at::native::make_dim_mask(dim, self.dim());
+  if (self.dim() == 0) return self.clone();
+  if (self.numel() == 0) {
+    return at::empty(at::native::shape_from_dim_mask(self, axes, keepdim), self.options());
+  }
   auto result = AminFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.amin", {self, dim, keepdim}); }, static_cast<const at::Tensor&>(self), static_cast<const at::IntArrayRef&>(dim), static_cast<const bool&>(keepdim));
   UnboxToFlagos(result);
   return result;
@@ -2197,6 +2215,14 @@ at::Tensor & ErfinvInplaceKernelPython(at::Tensor & self) {
 
 static TypedSourceSlot ExpFnSource("aten::exp", "flag_gems.exp", "2d3554e318970dadfcfaa934291fba38748d845371d141aec36515b6a5777aff", "{\"abi\": \"2d3554e318970dadfcfaa934291fba38748d845371d141aec36515b6a5777aff\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.exp\", \"op\": \"aten::exp\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ExpKernelPython(const at::Tensor & self) {
+  if (self.scalar_type() == at::kDouble) {
+#if defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || \
+    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU)
+    auto result = CallPythonOp_Generic("torch_fl.compat.flaggems.exponential.exp_double", {self});
+    UnboxToFlagos(result);
+    return result;
+#endif
+  }
   auto result = ExpFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.exp", {self}); }, static_cast<const at::Tensor&>(self));
   UnboxToFlagos(result);
   return result;
@@ -2204,6 +2230,34 @@ at::Tensor ExpKernelPython(const at::Tensor & self) {
 
 static TypedSourceSlot ExpOutFnSource("aten::exp.out", "flag_gems.exp_out", "6a8b5cc1f0c39579fe00afa4580dfbf7520ab81af5bbf8cf1359a8034569842c", "{\"abi\": \"6a8b5cc1f0c39579fe00afa4580dfbf7520ab81af5bbf8cf1359a8034569842c\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.exp_out\", \"op\": \"aten::exp.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & ExpOutKernelPython(const at::Tensor & self, at::Tensor & out) {
+  if (self.scalar_type() == at::kDouble) {
+#if defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || \
+    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU)
+    TORCH_CHECK(self.device() == out.device(), "exp: input and out must be on the same device");
+    TORCH_CHECK(c10::canCast(at::kDouble, out.scalar_type()), "exp: result type Double cannot be cast to ", out.scalar_type());
+    at::assert_no_partial_overlap(out, self);
+    at::assert_no_internal_overlap(out);
+    at::native::resize_output(out, self.sizes());
+    const auto out_type = out.scalar_type();
+    if (out_type != at::kDouble && out_type != at::kFloat &&
+        out_type != at::kHalf && out_type != at::kBFloat16) {
+      auto result = CallPythonOp_Generic("torch_fl.compat.flaggems.exponential.exp_double", {self});
+      UnboxToFlagos(result);
+      return out.copy_(result);
+    }
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_GEMS_DEVICE_COPY) && \
+    (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU))
+    if (out.numel() && !out.is_non_overlapping_and_dense()) {
+      // Native pointwise launch needs a dense output. The device copy preserves the view.
+      auto buffer = at::empty(out.sizes(), out.options());
+      CallPythonOp_Generic("torch_fl.compat.flaggems.exponential.exp_double", {self, buffer});
+      if (TryGemsDeviceCopy(buffer, out)) return out;
+    }
+#endif
+    CallPythonOp_Generic("torch_fl.compat.flaggems.exponential.exp_double", {self, out});
+    return out;
+#endif
+  }
   ExpOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.exp_out", {self, out}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(out));
   return out;
 }
@@ -2224,6 +2278,24 @@ at::Tensor & Exp2InplaceKernelPython(at::Tensor & self) {
 
 static TypedSourceSlot ExpInplaceFnSource("aten::exp_", "flag_gems.exp_", "2f8352ae2b5505b40b34cf6d5d3eebbe9bccabbfe8b96cb28b4a33264384d6d6", "{\"abi\": \"2f8352ae2b5505b40b34cf6d5d3eebbe9bccabbfe8b96cb28b4a33264384d6d6\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.exp_\", \"op\": \"aten::exp_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & ExpInplaceKernelPython(at::Tensor & self) {
+  if (self.scalar_type() == at::kDouble) {
+#if defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || \
+    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU)
+    auto& out = self;
+    at::assert_no_internal_overlap(out);
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_GEMS_DEVICE_COPY) && \
+    (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU))
+    if (out.numel() && !out.is_non_overlapping_and_dense()) {
+      // Native pointwise launch needs a dense output. The device copy preserves the view.
+      auto buffer = at::empty(out.sizes(), out.options());
+      CallPythonOp_Generic("torch_fl.compat.flaggems.exponential.exp_double", {self, buffer});
+      if (TryGemsDeviceCopy(buffer, out)) return out;
+    }
+#endif
+    CallPythonOp_Generic("torch_fl.compat.flaggems.exponential.exp_double", {self, out});
+    return out;
+#endif
+  }
   auto result = ExpInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.exp_", {self}); }, static_cast<const at::Tensor&>(self));
   self.copy_(result);
   return self;
@@ -2314,6 +2386,21 @@ at::Tensor & FillTensorOutKernelPython(const at::Tensor & self, const at::Tensor
 
 static TypedSourceSlot FillInplaceScalarFnSource("aten::fill_.Scalar", "flag_gems.fill_scalar_", "c43fa1092efd7ee41c539dabfb87cd1b004e7818884d6947dd6310221504a0ed", "{\"abi\": \"c43fa1092efd7ee41c539dabfb87cd1b004e7818884d6947dd6310221504a0ed\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.fill_scalar_\", \"op\": \"aten::fill_.Scalar\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & FillInplaceScalarKernelPython(at::Tensor & self, const at::Scalar & value) {
+#if defined(USE_DCU)
+  if (self.scalar_type() == at::kDouble && value.isFloatingPoint()) {
+#if defined(FLAGOS_NATIVE_HOSTS)
+    // The typed fill host requires a dense output. The native copy
+    // broadcasts a device scalar into a strided destination.
+    if (self.numel() != 0 && !self.is_non_overlapping_and_dense()) {
+      auto source = at::scalar_tensor(value, at::device(at::kCPU).dtype(at::kDouble));
+      return self.copy_(source.to(self.device()));
+    }
+#endif
+    auto int_view = self.view(at::kLong);
+    FillInplaceScalarKernelPython(int_view, at::Scalar(c10::bit_cast<int64_t>(value.toDouble())));
+    return self;
+  }
+#endif
   auto result = FillInplaceScalarFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.fill_scalar_", {self, value}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(value));
   self.copy_(result);
   return self;
@@ -2321,6 +2408,21 @@ at::Tensor & FillInplaceScalarKernelPython(at::Tensor & self, const at::Scalar &
 
 static TypedSourceSlot FillInplaceTensorFnSource("aten::fill_.Tensor", "flag_gems.fill_tensor_", "b41c2f71a3fb4b97612a12a733b3e6e87bff6a678ce10d53f1c854a11ef337c4", "{\"abi\": \"b41c2f71a3fb4b97612a12a733b3e6e87bff6a678ce10d53f1c854a11ef337c4\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.fill_tensor_\", \"op\": \"aten::fill_.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & FillInplaceTensorKernelPython(at::Tensor & self, const at::Tensor & value) {
+#if defined(USE_DCU)
+  if (self.scalar_type() == at::kDouble && value.dim() == 0 && value.scalar_type() == at::kDouble) {
+#if defined(FLAGOS_NATIVE_HOSTS)
+    // The typed fill host requires a dense output. The native copy
+    // broadcasts a device scalar into a strided destination.
+    if (self.numel() != 0 && !self.is_non_overlapping_and_dense()) {
+      auto source = value.is_alias_of(self) ? value.clone() : value;
+      return self.copy_(source.to(self.device()));
+    }
+#endif
+    auto int_view = self.view(at::kLong);
+    FillInplaceTensorKernelPython(int_view, value.view(at::kLong));
+    return self;
+  }
+#endif
   auto result = FillInplaceTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.fill_tensor_", {self, value}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(value));
   self.copy_(result);
   return self;
@@ -3055,6 +3157,31 @@ at::Tensor IsposinfKernelPython(const at::Tensor & self) {
 
 static TypedSourceSlot KthvalueFnSource("aten::kthvalue", "flag_gems.kthvalue", "271876a8e2512195685d4273eec341003bf9849cd01b06b470a13228e771bcf5", "{\"abi\": \"271876a8e2512195685d4273eec341003bf9849cd01b06b470a13228e771bcf5\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.kthvalue\", \"op\": \"aten::kthvalue\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor> KthvalueKernelPython(const at::Tensor & self, int64_t k, int64_t dim, bool keepdim) {
+  if (self.dim() && self.numel()) {
+    const auto axis = at::maybe_wrap_dim(dim, self.dim());
+    const auto width = self.size(axis);
+    constexpr int64_t topk_chunk = 1024;
+    constexpr int64_t triton_tile_limit = 1 << 20;
+    // The published topk grows its tile for large k and merges
+    // one candidate set per chunk. Use the tiled sort before either grows too large.
+    if (width >= 4096 && k > 0 && k <= width &&
+        (k > topk_chunk || (width - 1) / topk_chunk + 1 > triton_tile_limit / k)) {
+      TORCH_CHECK(!self.is_complex() && self.scalar_type() != at::kBool, "kthvalue is not implemented for ", self.scalar_type());
+      auto packed = at::native::movedim(self, axis, -1).contiguous();
+      if (packed.is_floating_point()) {
+        // The radix sorter orders bit patterns. Give every NaN a key after +inf.
+        const auto nan = at::full({}, std::numeric_limits<double>::quiet_NaN(), packed.options());
+        packed = at::where(packed.isnan(), nan, packed);
+      }
+      auto [values, indices] = at::sort(packed, std::optional<bool>{true}, -1, false);
+      const auto select_rank = [&](const at::Tensor& array) {
+        auto result = at::native::movedim(array.narrow(-1, k - 1, 1), -1, axis);
+        if (!keepdim) result = result.squeeze(axis);
+        return result.clone(at::MemoryFormat::Contiguous);
+      };
+      return {select_rank(values), select_rank(indices)};
+    }
+  }
   auto result = KthvalueFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems.kthvalue", {self, k, dim, keepdim}, 2); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(k), static_cast<const int64_t&>(dim), static_cast<const bool&>(keepdim));
   UnboxToFlagos(result[0]);
   UnboxToFlagos(result[1]);
@@ -3103,8 +3230,29 @@ at::Tensor & LeInplaceTensorKernelPython(at::Tensor & self, const at::Tensor & o
   return self;
 }
 
+#if defined(USE_DCU)
+at::Tensor& LeakyReluDoubleOut(const at::Tensor& self, const at::Scalar& negative_slope,
+                              at::Tensor& out) {
+  const auto scalar = negative_slope.toDouble();
+  if (self.numel() == 0) return out;
+  // A runtime Python float would narrow at the Triton launch ABI.
+  const auto bits = c10::bit_cast<int64_t>(scalar);
+  const auto slope = at::full({}, bits, self.options().dtype(at::kLong)).view(at::kDouble);
+  const auto scaled = at::mul(self, slope);
+  // Comparing integer bits with zero also preserves positive FP64 subnormals.
+  const auto positive = self.view(at::kLong).gt(0).logical_and(self.isnan().logical_not());
+  return at::where_out(out, positive, self, scaled);
+}
+#endif
 static TypedSourceSlot LeakyReluFnSource("aten::leaky_relu", "flag_gems.leaky_relu", "164d907b937d968bcdec655c3d928926c409f0c6120c13f3461ff3a560da9ae4", "{\"abi\": \"164d907b937d968bcdec655c3d928926c409f0c6120c13f3461ff3a560da9ae4\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.leaky_relu\", \"op\": \"aten::leaky_relu\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor LeakyReluKernelPython(const at::Tensor & self, const at::Scalar & negative_slope) {
+#if defined(USE_DCU)
+  if (self.scalar_type() == at::kDouble) {
+    auto out = at::empty_strided(self.sizes(),
+        at::infer_dense_strides(self.sizes(), self.strides()), self.options());
+    return LeakyReluDoubleOut(self, negative_slope, out);
+  }
+#endif
   auto result = LeakyReluFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.leaky_relu", {self, negative_slope}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(negative_slope));
   UnboxToFlagos(result);
   return result;
@@ -3112,6 +3260,18 @@ at::Tensor LeakyReluKernelPython(const at::Tensor & self, const at::Scalar & neg
 
 static TypedSourceSlot LeakyReluOutFnSource("aten::leaky_relu.out", "flag_gems.leaky_relu_out", "c15277981a1d0b7fa645cd4184376f0852215b5da4d39ae43a916995fc528779", "{\"abi\": \"c15277981a1d0b7fa645cd4184376f0852215b5da4d39ae43a916995fc528779\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.leaky_relu_out\", \"op\": \"aten::leaky_relu.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & LeakyReluOutKernelPython(const at::Tensor & self, const at::Scalar & negative_slope, at::Tensor & out) {
+#if defined(USE_DCU)
+  if (self.scalar_type() == at::kDouble) {
+    TORCH_CHECK(out.device() == self.device(), "leaky_relu: expected out on ",
+                self.device(), ", but got ", out.device());
+    TORCH_CHECK(out.scalar_type() == at::kDouble, "Found dtype ",
+                out.scalar_type(), " but expected Double");
+    at::assert_no_internal_overlap(out);
+    at::assert_no_partial_overlap(out, self);
+    at::native::resize_output(out, self.sizes());
+    return LeakyReluDoubleOut(self, negative_slope, out);
+  }
+#endif
   auto result = LeakyReluOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.leaky_relu_out", {self, negative_slope}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(negative_slope));
   out.copy_(result);
   return out;
@@ -4592,6 +4752,16 @@ at::Tensor RangeKernelPython(const at::Scalar & start, const at::Scalar & end, :
 
 static TypedSourceSlot ReciprocalFnSource("aten::reciprocal", "flag_gems.reciprocal", "18b006032b7640344dc59a0fc27057c11e527a4866faeb5db7fae09a60acade6", "{\"abi\": \"18b006032b7640344dc59a0fc27057c11e527a4866faeb5db7fae09a60acade6\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.reciprocal\", \"op\": \"aten::reciprocal\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ReciprocalKernelPython(const at::Tensor & self) {
+#if defined(USE_DCU)
+  if (self.scalar_type() == at::kDouble) {
+    if (self.numel() == 0) return at::empty(self.sizes(), self.options());
+    auto out = at::empty_strided(self.sizes(),
+        at::infer_dense_strides(self.sizes(), self.strides()), self.options());
+    // The pinned reciprocal narrows to FP32. Two Double tensor loads avoid that cast.
+    const auto one = at::ones({}, self.options());
+    return DivOutKernelPython(one, self, out);
+  }
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (auto result = ::flagos::nvidia::TryPointwise(
       ::flagos::nvidia::PointwiseOp::Reciprocal, self); result.defined())
@@ -4604,6 +4774,16 @@ at::Tensor ReciprocalKernelPython(const at::Tensor & self) {
 
 static TypedSourceSlot ReciprocalInplaceFnSource("aten::reciprocal_", "flag_gems.reciprocal_", "05b21e332f874d8155ee5cefe4c1a539af2dc5e3d418d491163383b7ab3427c9", "{\"abi\": \"05b21e332f874d8155ee5cefe4c1a539af2dc5e3d418d491163383b7ab3427c9\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.reciprocal_\", \"op\": \"aten::reciprocal_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & ReciprocalInplaceKernelPython(at::Tensor & self) {
+#if defined(USE_DCU)
+  if (self.scalar_type() == at::kDouble) {
+    at::assert_no_internal_overlap(self);
+    if (self.numel() == 0) return self;
+    auto& out = self;
+    // The pinned reciprocal narrows to FP32. Two Double tensor loads avoid that cast.
+    const auto one = at::ones({}, self.options());
+    return DivOutKernelPython(one, self, out);
+  }
+#endif
   auto result = ReciprocalInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.reciprocal_", {self}); }, static_cast<const at::Tensor&>(self));
   self.copy_(result);
   return self;
@@ -4870,24 +5050,79 @@ at::Tensor Rot90KernelPython(const at::Tensor & self, int64_t k, at::IntArrayRef
   return result;
 }
 
+// BEGIN GENERATED FLAGGEMS ROUND LAYOUT
+at::Tensor RoundView(const at::Tensor& self, at::IntArrayRef sizes, at::IntArrayRef strides) {
+  const at::NoNamesGuard guard;
+  return self.as_strided(sizes, strides);
+}
+
+// Published round hosts require contiguous input and use linear offsets.
+at::Tensor PackRoundInput(const at::Tensor& self, bool flatten_dense = true) {
+  if (self.layout() != at::kStrided || self.is_contiguous()) return self;
+  if (flatten_dense && self.is_non_overlapping_and_dense())
+    return RoundView(self, {self.numel()}, {1});
+  auto input = at::empty(self.sizes(), self.options());
+  at::native::flagos::_copy_from(self, input, false);
+  return input;
+}
+
+at::Tensor RestoreRoundLayout(const at::Tensor& self, at::Tensor result) {
+  if (self.layout() != at::kStrided) return result;
+  if (self.is_contiguous()) {
+    const auto strides = c10::contiguous_strides(self.sizes());
+    if (result.strides().equals(strides)) return result;
+    return RoundView(result, self.sizes(), strides);
+  }
+  // Ask the same unary iterator used by ATen round for the output strides.
+  const auto meta = at::empty_strided(self.sizes(), self.strides(), self.options().device(at::kMeta));
+  at::Tensor output_meta;
+  const auto iterator = at::TensorIterator::unary_op(output_meta, meta);
+  const auto strides = iterator.output().strides();
+  if (self.is_non_overlapping_and_dense()) return RoundView(result, self.sizes(), strides);
+  if (result.strides().equals(strides)) return result;
+  auto out = at::empty_strided(self.sizes(), strides, self.options());
+  at::native::flagos::_copy_from(result, out, false);
+  return out;
+}
+// END GENERATED FLAGGEMS ROUND LAYOUT
+
 static TypedSourceSlot RoundFnSource("aten::round", "flag_gems.round", "3af3fdd4e2d14c4792a124af0efc21a99d3ce5953eac9ef69284f64bef1c6ef4", "{\"abi\": \"3af3fdd4e2d14c4792a124af0efc21a99d3ce5953eac9ef69284f64bef1c6ef4\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.round\", \"op\": \"aten::round\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor RoundKernelPython(const at::Tensor & self) {
-  auto result = RoundFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.round", {self}); }, static_cast<const at::Tensor&>(self));
+  if (self.layout() == at::kStrided && self.numel() == 0 && !self.is_complex()) {
+    auto out = at::empty(self.sizes(), self.options());
+    at::namedinference::propagate_names(out, self);
+    return out;
+  }
+  const auto round_input = PackRoundInput(self);
+  auto result = RoundFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.round", {round_input}); }, static_cast<const at::Tensor&>(round_input));
   UnboxToFlagos(result);
-  return result;
+  auto out = RestoreRoundLayout(self, std::move(result));
+  at::namedinference::propagate_names(out, self);
+  return out;
 }
 
 static TypedSourceSlot RoundOutFnSource("aten::round.out", "flag_gems.round_out", "5a3f56f110b1d47e9af84aae0f37c85f03787af23b31ea3ad8b38ab19ab8c16c", "{\"abi\": \"5a3f56f110b1d47e9af84aae0f37c85f03787af23b31ea3ad8b38ab19ab8c16c\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.round_out\", \"op\": \"aten::round.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & RoundOutKernelPython(const at::Tensor & self, at::Tensor & out) {
-  auto result = RoundOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.round_out", {self}); }, static_cast<const at::Tensor&>(self));
-  out.copy_(result);
+  at::TensorIterator::unary_op(out, self);
+  if (self.numel() == 0 && !self.is_complex()) return out;
+  const bool flat = !self.is_contiguous() && self.is_non_overlapping_and_dense() &&
+                    self.strides().equals(out.strides());
+  const auto round_input = PackRoundInput(self, flat);
+  auto result = RoundOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.round_out", {round_input}); }, static_cast<const at::Tensor&>(round_input));
+  UnboxToFlagos(result);
+  const auto destination = flat ? RoundView(out, {out.numel()}, {1}) : out;
+  at::native::flagos::_copy_from(result, destination, false);
   return out;
 }
 
 static TypedSourceSlot RoundInplaceFnSource("aten::round_", "flag_gems.round_", "b28c7c4eeda4c2f0b317bb1855a6f9d3c8cd5d6e71c9f6752d8ba1d73cf9d989", "{\"abi\": \"b28c7c4eeda4c2f0b317bb1855a6f9d3c8cd5d6e71c9f6752d8ba1d73cf9d989\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.round_\", \"op\": \"aten::round_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & RoundInplaceKernelPython(at::Tensor & self) {
-  auto result = RoundInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.round_", {self}); }, static_cast<const at::Tensor&>(self));
-  self.copy_(result);
+  at::assert_no_internal_overlap(self);
+  const auto round_input = PackRoundInput(self);
+  auto result = RoundInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.round_", {round_input}); }, static_cast<const at::Tensor&>(round_input));
+  UnboxToFlagos(result);
+  if (!round_input.is_alias_of(self)) at::native::flagos::_copy_from(result, self, false);
+  else if (!result.is_same(round_input)) at::native::flagos::_copy_from(result, round_input, false);
   return self;
 }
 

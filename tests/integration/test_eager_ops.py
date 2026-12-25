@@ -984,3 +984,46 @@ def test_hygon_isinf_preserves_fp64_classification(view):
     actual = torch.isinf(view(host.to(DEVICE)))
     assert actual.stride() == expected.stride()
     assert_exact(actual, expected)
+
+
+def test_fp64_exp_keeps_native_host_device_precision(require_ops):
+    hosts = torch_fl.native_host._hosts
+    if hosts is None or "torch_fl.compat.flaggems.exponential" not in hosts.modules:
+        pytest.skip("The installed wheel has no FP64 FlagGems exponential host")
+    require_ops("Double", "exp", "exp_", "exp.out")
+
+    cpu = torch.tensor([0.3, 90.0, 700.0, -705.0], dtype=torch.float64)
+    source = cpu.to(DEVICE)
+    output = torch.empty_like(source)
+    expected = cpu.exp()
+
+    results = [source.exp(), source.clone().exp_(), torch.exp(source, out=output)]
+    for result in results:
+        assert result.device == DEVICE
+        torch.testing.assert_close(result.cpu(), expected, rtol=2e-12, atol=0)
+
+
+@pytest.mark.parametrize("value", [5.000001, -0.0, 2.0**-250, 2.0**250, float("nan")])
+@pytest.mark.parametrize("source", ["scalar", "cpu-tensor", "device-tensor"])
+def test_hygon_fill_preserves_float64_bits(require_ops, source, value):
+    if torch_fl._platform.build_info().vendor != "hygon":
+        pytest.skip("Requires the Hygon FlagGems fill kernel")
+    overload = "Scalar" if source == "scalar" else "Tensor"
+    require_ops("Double", f"fill_.{overload}")
+    fill = getattr(torch.ops.aten.fill_, overload)
+    expected = torch.arange(24, dtype=torch.float64).reshape(4, 6)
+    actual = expected.to(DEVICE)
+    target = actual[1::2, 1::2]
+    host_value = (
+        value if source == "scalar" else torch.tensor(value, dtype=torch.float64)
+    )
+    device_value = host_value.to(DEVICE) if source == "device-tensor" else host_value
+
+    fill(expected[1::2, 1::2], host_value)
+
+    assert fill(target, device_value) is target
+    assert target.device == DEVICE
+    assert target.dtype == torch.float64
+    torch.testing.assert_close(
+        actual.cpu().view(torch.int64), expected.view(torch.int64), rtol=0, atol=0
+    )

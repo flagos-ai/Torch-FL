@@ -1035,6 +1035,13 @@ def stage_python_hosts(
         ]
         if compatibility_functions:
             manifest["compatibility_ops"] = {reductions.__name__: compatibility_names}
+        if full_build and vendor in {"hygon", "metax", "mthreads", "nvidia", "thead"}:
+            from torch_fl.compat.flaggems import exponential
+
+            manifest.setdefault("compatibility_ops", {})[exponential.__name__] = [
+                "exp_double"
+            ]
+            compatibility_functions.append(exponential.exp_double)
         if full_build and vendor == "hygon":
             from torch_fl.compat.flaggems import hygon_rng
 
