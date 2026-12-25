@@ -2630,7 +2630,7 @@ kernel void generated_kernel(
   const uint64_t group_width = width >= 128 ? 128 : 32;
   const uint64_t grid_y = std::min<uint64_t>(rows, 65536);
   kernel.run(args, {group_width, grid_y, (rows - 1) / grid_y + 1},
-             mps::MetalGrid{group_width, 1, 1});
+             mps::MetalGrid{group_width, 1, 1}, true);
 }
 
 } // namespace
@@ -4124,6 +4124,86 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kApple, {kernel})
 # describes it. The reference raises for the same call, so without this check the
 # backend answers a question the reference refuses -- and answers it plausibly,
 # which is the failure mode the whole decline machinery here exists to avoid.
+# ATen delegates functional and in-place index_add to the structured out
+# variant. Its index_select backward also needs a zero-initialized gradient.
+T_INDEX_ADD_OUT = """\
+{result} {kernel}({args}) {{
+  if (self.scalar_type() != at::kFloat || source.scalar_type() != at::kFloat ||
+      out.scalar_type() != at::kFloat || index.scalar_type() != at::kLong ||
+      self.dim() == 0 || source.dim() != self.dim() || index.dim() != 1 ||
+      self.numel() > std::numeric_limits<uint32_t>::max() || alpha.isComplex()) {{
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::index_add_out>::call({call_args});
+  }}
+  TORCH_CHECK(self.device() == source.device() && self.device() == index.device() &&
+              self.device() == out.device(), "index_add expects tensors on the same device");
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  auto sizes = self.sizes().vec();
+  sizes[axis] = index.numel();
+  TORCH_CHECK(source.sizes().equals(sizes), "index_add source shape does not match index and input");
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_overlap(out, index);
+  at::assert_no_overlap(out, source);
+  at::native::resize_output(out, self.sizes());
+  if (!source.numel()) return out.copy_(self);
+
+  // One thread owns a destination, so repeated indices accumulate in order.
+  static const mps::MetalKernel kernel(R"METAL(
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void generated_kernel(device float* dst [[buffer(0)]],
+        device const float* base [[buffer(1)]], device const long* ids [[buffer(2)]],
+        device const float* src [[buffer(3)]], constant long& inner [[buffer(4)]],
+        constant long& width [[buffer(5)]], constant long& count [[buffer(6)]],
+        constant float& scale [[buffer(7)]], uint i [[thread_position_in_grid]]) {{
+      long row = i / inner;
+      long target = row % width;
+      long offset = (row / width) * count * inner + i % inner;
+      float value = base[i];
+      for (long j = 0; j < count; ++j) {{
+        if (ids[j] == target) value += scale * src[offset + j * inner];
+      }}
+      dst[i] = value;
+    }}
+  )METAL");
+  int64_t inner = 1;
+  for (int64_t d = axis + 1; d < self.dim(); ++d) inner *= self.size(d);
+  const float scale = alpha.toFloat();
+  int64_t bits = 0;
+  std::memcpy(&bits, &scale, sizeof(scale));
+  auto result = at::empty(self.sizes(), self.options());
+  const std::array<mps::MetalArg, 8> args{{
+      result, self.contiguous(), index.contiguous(), source.contiguous(),
+      inner, self.size(axis), index.numel(), bits}};
+  kernel.run(args, {{static_cast<uint64_t>(self.numel()), 1, 1}}, std::nullopt, true);
+  return out.copy_(result);
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kApple, {kernel})
+"""
+
+T_ZERO_INPLACE = """\
+{result} {kernel}({args}) {{
+  if (!self.numel()) return self;
+  if (!self.is_contiguous() || self.is_quantized() ||
+      self.nbytes() > std::numeric_limits<uint32_t>::max()) {{
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::zero_>::call(self);
+  }}
+  static const mps::MetalKernel kernel(R"METAL(
+    #include <metal_stdlib>
+    using namespace metal;
+    kernel void generated_kernel(device uchar* dst [[buffer(0)]],
+        uint i [[thread_position_in_grid]]) {{
+      dst[i] = 0;
+    }}
+  )METAL");
+  kernel.run({{self}}, {{self.nbytes(), 1, 1}}, std::nullopt, true);
+  return self;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kApple, {kernel})
+"""
+
 T_INDEX_SELECT = """\
 at::Tensor {kernel}(
     const at::Tensor& self, int64_t dim, const at::Tensor& index) {{
@@ -6682,6 +6762,7 @@ FILE_HEADER = """\
 #include <ATen/ops/embedding.h>
 #include <ATen/ops/gather.h>
 #include <ATen/ops/gelu.h>
+#include <ATen/ops/index_add_ops.h>
 #include <ATen/ops/index_select.h>
 #include <ATen/ops/le.h>
 #include <ATen/ops/lerp_ops.h>
@@ -6703,11 +6784,13 @@ FILE_HEADER = """\
 #include <ATen/ops/sum.h>
 #include <ATen/ops/take.h>
 #include <ATen/ops/where.h>
+#include <ATen/ops/zero_ops.h>
 #include <ATen/ops/zeros.h>
 #include <c10/core/ScalarType.h>
 #include <c10/util/SmallVector.h>
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <optional>
@@ -6759,7 +6842,7 @@ at::Tensor mps::CastFloatTensor(const at::Tensor& input, at::ScalarType dtype) {
         out[i] = nan ? ushort(0x7fc0u) : ushort((bits + bias) >> 16);
       }
     )METAL");
-    narrow.run({out, input}, {count, 1, 1}, std::nullopt);
+    narrow.run({out, input}, {count, 1, 1}, std::nullopt, true);
   } else {
     static const MetalKernel widen(R"METAL(
       #include <metal_stdlib>
@@ -6770,7 +6853,7 @@ at::Tensor mps::CastFloatTensor(const at::Tensor& input, at::ScalarType dtype) {
         out[i] = uint(in[i]) << 16;
       }
     )METAL");
-    widen.run({out, input}, {count, 1, 1}, std::nullopt);
+    widen.run({out, input}, {count, 1, 1}, std::nullopt, true);
   }
   return out;
 }
@@ -6974,6 +7057,25 @@ def render():
             )
         )
         covered.append((op, "optimizer_pointwise_out"))
+
+    for op, template in (("index_add.out", T_INDEX_ADD_OUT), ("zero_", T_ZERO_INPLACE)):
+        fn, disp = schema_to_cpp_name(op)
+        with local.parametrize(
+            use_const_ref_for_mutable_tensors=False,
+            use_ilistref_for_tensor_lists=False,
+        ):
+            _, result, args = unified_sig(native_functions[op])
+        bodies.append(
+            template.format(
+                result=result,
+                args=args_decl(args),
+                call_args=call_args(args),
+                kernel=fn[:-2] + "KernelMps",
+                fn=fn,
+                disp=disp,
+            )
+        )
+        covered.append((op, "metal"))
 
     for op, helper in METADATA_VIEW_OPS.items():
         wrapper = wrappers.get(op)

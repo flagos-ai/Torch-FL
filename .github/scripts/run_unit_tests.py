@@ -57,6 +57,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -205,11 +206,22 @@ def classify(returncode, output):
     return "FAIL", False
 
 
-def run_file(python, test_file, timeout):
+def run_file(python, test_file, timeout, *, cwd=None):
     """Run one test file; return (returncode, output, timed_out)."""
-    command = [python, "-m", "pytest", str(test_file), "-q", "-p", "no:cacheprovider"]
+    test_path = test_file if cwd is None else test_file.absolute().relative_to(ROOT)
+    command = [python, "-m", "pytest", str(test_path), "-q", "-p", "no:cacheprovider"]
+    environment = None
+    if cwd is not None:
+        # Rewritten pytest bytecode records the current view's source path.
+        # Keep it with that view so later runs start in their own cache.
+        environment = {
+            **os.environ,
+            "PYTHONPYCACHEPREFIX": str(Path(cwd).resolve() / ".pycache"),
+        }
     process = subprocess.Popen(
         command,
+        cwd=cwd,
+        env=environment,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -253,18 +265,18 @@ def report(test_file, returncode, output, timed_out, timeout):
     return (test_file, status, returncode, tolerated)
 
 
-def run_all(files, python, timeout, jobs):
+def run_all(files, python, timeout, jobs, *, cwd=None):
     """Run every file, at most ``jobs`` at a time; return results in file order."""
     if jobs == 1:
         results = [
-            report(test_file, *run_file(python, test_file, timeout), timeout)
+            report(test_file, *run_file(python, test_file, timeout, cwd=cwd), timeout)
             for test_file in files
         ]
     else:
         results = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
             futures = {
-                pool.submit(run_file, python, test_file, timeout): test_file
+                pool.submit(run_file, python, test_file, timeout, cwd=cwd): test_file
                 for test_file in files
             }
             for future in concurrent.futures.as_completed(futures):
@@ -274,6 +286,29 @@ def run_all(files, python, timeout, jobs):
         order = {test_file: index for index, test_file in enumerate(files)}
         results.sort(key=lambda result: order[result[0]])
     return results
+
+
+def run_all_on_installed_wheel(files, python, timeout, jobs):
+    runner_temp = Path(os.environ["RUNNER_TEMP"])
+    package = runner_temp / "torch-fl-native-host-install" / "torch_fl"
+    if not (package / "__init__.py").is_file():
+        raise SystemExit(f"Native Host wheel installation is missing: {package}")
+
+    with tempfile.TemporaryDirectory(
+        prefix="torch-fl-unit-tests.", dir=runner_temp
+    ) as workdir:
+        view = Path(workdir)
+        # Keep source paths available to static checks. Both pytest's
+        # pythonpath setting and nested Python interpreters see the wheel
+        # package first, including when a test adds the checkout to PYTHONPATH.
+        for entry in ROOT.iterdir():
+            if entry.name not in {".git", "torch_fl"} and entry.suffix not in {
+                ".egg-info",
+                ".dist-info",
+            }:
+                (view / entry.name).symlink_to(entry)
+        (view / "torch_fl").symlink_to(package.resolve())
+        return run_all(files, python, timeout, jobs, cwd=view)
 
 
 def main():
@@ -298,7 +333,12 @@ def main():
         if not files:
             raise SystemExit("no hardware unit test files remain after CPU ownership")
 
-    results = run_all(files, args.python, args.timeout, args.jobs)
+    if os.environ.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1":
+        results = run_all_on_installed_wheel(
+            files, args.python, args.timeout, args.jobs
+        )
+    else:
+        results = run_all(files, args.python, args.timeout, args.jobs)
 
     # A tolerated teardown crash counted as a pass above, so it must not count as
     # a failure here either -- otherwise `UNIT_TESTS_ALLOW_TEARDOWN_CRASH=1`

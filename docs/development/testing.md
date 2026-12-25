@@ -35,6 +35,15 @@ Operator tests (`tests/integration/ops/`) use markers to select backend-specific
 | `flaggems_python` | Requires FlagGems Python wrapper backend | Tests checking Python-layer integration (dispatch overhead, GIL behavior) |
 | `flaggems_cpp` | Requires FlagGems C++ runtime (wheel built with `FLAGOS_BUILD_FLAGGEMS_CPP=ON`, which the build record then reports) | Tests asserting `-> kFlagOs` (C++) dispatch |
 
+### Storage and view lifetime
+
+Run `python -m pytest tests/integration/common/test_storage_alias.py` on the
+installed wheel. These checks compare aliases within one FlagOS allocation.
+They require no CUDA view or cross-runtime pointer equality. Backends without
+a zero-copy CUDA bridge have the same public view and mutation contract.
+Releasing a tensor can leave memory in an allocator cache. Check object
+lifetime and subsequent allocations independently of reserved bytes.
+
 ### Cross-backend Contract Markers
 
 Public PyTorch APIs whose behavior must be identical on every backend are tested once, by a single contract module, rather than copied per vendor. These markers are registered in `tests/integration/conftest.py` so they work for direct `tests/integration/` invocation:
@@ -49,6 +58,17 @@ Public PyTorch APIs whose behavior must be identical on every backend are tested
 Each contract has a support module (`profiler_support.py`, `amp_support.py`) holding a frozen capability dataclass resolved from the active platform. A test that needs a capability the backend does not provide skips with a reason naming the platform, so an unimplemented vendor route reports as an intentional skip instead of a fabricated pass. Adding a backend means extending one capability table, not adding a test file.
 
 Both support modules share `platform_support.detect_platform()` and must not import torch at module scope: they are loaded as pytest plugins before `torch_fl` preloads its device assets, and importing torch first breaks the required library initialization order.
+
+### Device backend smoke contract
+
+Run `python -m pytest tests/integration/common/test_device_backend_contract.py`
+on each installed wheel. The public-method smoke case checks only that calls
+return. The other cases gate placement, metadata, transfers, indexing,
+mutation and gradients against deterministic CPU inputs. A missing device
+is an environment prerequisite failure, never evidence of a passing operator.
+On two-card hosts also run `tests/integration/ops/test_multi_device_placement.py`
+for nonzero allocation and mixed-device rejection. Record unavailable second
+cards separately. Optional dtype surveys are diagnostics outside this gate.
 
 ### Platform Detection
 
@@ -99,8 +119,53 @@ Whether these tests are collected is decided by the build record, not by the
 environment: `conftest.py` reads `KERNELS` from `torch_fl/_build_config.py` and
 skips the mark when `flaggems_cpp` is not in it. A wheel with the C++ runtime
 compiled in therefore runs them, and a wheel without it skips them, with no
-variable to keep in step by hand. Actual routing still follows the conf's
-`flaggems_cpp` keys.
+variable to keep in step by hand.
+
+Use `FLAGOS_LOG=dispatch` to inspect the selected implementation. A
+`[flagos dispatch]` line names the effective backend. For a substitution,
+the companion `[flagos route]` line includes the operator, effective backend
+and a reason code. A dispatch log records selection, not successful execution.
+
+| Reason | Meaning |
+| --- | --- |
+| `dtype_override` | A configured dtype matched a registered kernel. |
+| `dtype_slot_missing` | The dtype matched but its kernel was absent. The base route was used. |
+| `optional_slot_missing` | The requested FlagGems slot was absent and its Python or C++ counterpart was available, or a missing TileOps slot selected FlagGems C++. |
+| `dtype_rejected` | The Python kernel rejected the input dtype and a vendor implementation was selected. |
+| `no_vendor_slot` | The dtype guard found no vendor alternative. The Python implementation remains responsible for reporting unsupported input. |
+
+Only the final selection reason is emitted. Exact kernel queries and decoded
+low-precision routes require the named slot. To exercise both optional builds
+and the Ascend dtype rules with test kernels, run
+`python -m pytest tests/unit/test_configured_dtype_routes.py`.
+
+### Execution evidence
+
+Report each exact ATen overload, dtype, layout and execution path using the
+strongest evidence available for that case.
+
+| State | Evidence |
+| --- | --- |
+| Configured | A shipped configuration selects a route for these arguments. |
+| Registered | A runtime query confirms the relevant dispatch key or kernel in the installed build. |
+| Executed | The call returned a result. Attribute it to a backend only with a trace or equivalent runtime evidence. |
+| Validated | The observed result satisfies the stated reference checks, including mutation or gradient checks where applicable. |
+| CPU fallback | The host executed the operation. A correct result counts toward functional coverage only. |
+| Untested | No usable case was exercised. Mark historical evidence outside the current run as **not revalidated**. |
+
+Keep FlagGems, vendor-native and compiler paths separate. A successful graph
+capture alone proves compilation only. Run the compiled graph and compare its
+outputs before claiming correctness. Record historical CUDA boxing under its
+own path, even if it shares storage with a vendor kernel. For example, an
+Ascend trace through ACLNN and an archived boxed CUDA run need separate
+records with the same provenance fields below.
+
+For each published cohort retain the run date, hardware and SDK, source and
+dependency revisions, harness version and hash, effective configuration hash,
+selected overload list, profiles and raw results. Split cohorts whenever any
+of these inputs change. Count distinct overloads within each cohort. Never
+sum counts across overlapping cohorts. Include failures and untested cases
+alongside the denominator.
 
 ### Manual FlagGems Overload Survey
 
@@ -114,8 +179,17 @@ each vendor has its own `backends_<platform>.conf`):
 ```bash
 python tests/manual/flaggems_overload_survey.py \
   --conf torch_fl/configs/backends_nvidia.conf \
+  --hardware "$GPU_MODEL_AND_SDK" --revision "$SOURCE_AND_WHEEL_IDS" \
   --out /tmp/flaggems-overloads.json
 ```
+
+Set both variables to the identities of the actual test environment. Runs
+without them are local diagnostics only. Version 7 replaces the misleading
+`registered` count with `configured`. Its `executed` count includes returned
+results that were incorrect or unverifiable. The `tested` count also includes
+failed attempts such as timeouts, and excludes unverifiable cases. Basic
+requires one passing case. Strict requires every comparable case to pass
+and at least one comparison. Neither count independently proves placement.
 
 The JSON output contains per-profile evidence and an overload-level summary.
 Running the same command resumes an interrupted survey; pass `--rerun` only when
