@@ -85,6 +85,20 @@ def _prepare(source, metadata, driver):
 
 
 class Backend(BackendInterface):
+    # Use a published vector_norm configuration for eager L2 launches.
+    eager_kernel_configs = {
+        (
+            "l2_norm_kernel",
+            "b9fbf909a9cedace39cf41cd3cd82a2ea9f8cefce12bf775bea3f21e282a9e5d",
+        ): {
+            "BLOCK_M": 1,
+            "BLOCK_N": 1024,
+            "num_warps": 4,
+            "num_stages": 2,
+            "num_ctas": 1,
+        },
+    }
+
     config = BackendConfig(
         vendor="mthreads",
         compiler_backend="musa",
