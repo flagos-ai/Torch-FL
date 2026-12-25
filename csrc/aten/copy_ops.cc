@@ -146,6 +146,13 @@ static bool GemsCopyType(at::ScalarType type) {
 }
 
 static bool CanCopyTypesOnDevice(at::ScalarType src, at::ScalarType dst) {
+#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)
+  // COO accumulation widens signed byte and short values to int32.
+  if ((src == at::kInt && (dst == at::kChar || dst == at::kShort)) ||
+      (dst == at::kInt && (src == at::kChar || src == at::kShort))) {
+    return true;
+  }
+#endif
 #if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)
   if (src == at::kDouble || dst == at::kDouble) {
     return (src == at::kFloat || src == at::kDouble) &&
