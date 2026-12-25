@@ -15,6 +15,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = r"""
 #include "aten/dispatcher.h"
+#ifdef USE_ASCEND
+#include "runtime/allocator/acl_graph_allocations.h"
+// The policy probe links no graph runtime and never enters capture.
+bool c10::flagos::AscendGraphAllocations::capturing() noexcept { return false; }
+#endif
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -75,6 +80,30 @@ int main(int argc, char** argv) {
     }
     Dispatcher<Fn> op("mm");
     op.RegisterKernel(Backend::kFlagGems, &Gems);
+#ifdef FLAGOS_FLAGGEMS_CPP
+    if (mode == "cpp") op.RegisterKernel(Backend::kFlagGemsCpp, &Vendor);
+#endif
+#ifdef FLAGOS_TILEOPS
+    if (mode == "tile") op.RegisterKernel(Backend::kTileOps, &Vendor);
+#endif
+    if (mode == "guard") {
+      Dispatcher<Fn> neg("neg");
+      neg.RegisterKernel(Backend::kFlagGems, &Gems);
+      neg.RegisterKernel(Backend::kAscend, &Vendor);
+      for (auto dtype : {at::kFloat, at::kDouble, at::kBool}) {
+        auto x = at::empty({1}, at::TensorOptions().dtype(dtype));
+        std::cout << neg(x, x).item<int>() << ' ';
+      }
+      return 0;
+    }
+    if (mode == "dtypes") {
+      op.RegisterKernel(Backend::kAscend, &Vendor);
+      for (auto dtype : {at::kFloat, at::kDouble, at::kBool}) {
+        auto input = at::empty({1}, at::TensorOptions().dtype(dtype));
+        std::cout << op(input, input).item<int>() << ' ';
+      }
+      return 0;
+    }
     if (mode == "host-disabled") {
       SetStrictHostRoutes(false);
       TORCH_CHECK(!CpuFallbackAllowed());
@@ -139,6 +168,20 @@ int main(int argc, char** argv) {
 
 @pytest.fixture(scope="module")
 def executable(tmp_path_factory):
+    return build_probe(tmp_path_factory)
+
+
+@pytest.fixture(scope="module")
+def optional_executable(tmp_path_factory):
+    return build_probe(tmp_path_factory, optional=True)
+
+
+@pytest.fixture(scope="module")
+def ascend_executable(tmp_path_factory):
+    return build_probe(tmp_path_factory, ascend=True)
+
+
+def build_probe(tmp_path_factory, *, optional=False, ascend=False):
     torch = pytest.importorskip("torch")
     compiler = shutil.which(os.environ.get("CXX", "c++"))
     if compiler is None:
@@ -157,6 +200,13 @@ def executable(tmp_path_factory):
     )
     source.write_text("#include <ATen/ATen.h>\n" + header + SOURCE)
     torch_root = Path(torch.__file__).parent
+    kernels = "flaggems,vendor"
+    flags = []
+    if optional:
+        kernels += ",flaggems_cpp,tileops"
+        flags.extend(["-DFLAGOS_FLAGGEMS_CPP", "-DFLAGOS_TILEOPS"])
+    if ascend:
+        flags.append("-DUSE_ASCEND")
     command = [
         compiler,
         "-std=c++17",
@@ -164,7 +214,8 @@ def executable(tmp_path_factory):
         "-pthread",
         f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}",
         f'-DFLAGOS_SOURCE_ROOT="{ROOT}"',
-        '-DFLAGOS_BUILTIN_KERNELS="flaggems,vendor"',
+        *flags,
+        f'-DFLAGOS_BUILTIN_KERNELS="{kernels}"',
         "-I" + str(ROOT / "csrc"),
         "-I" + str(ROOT / "csrc/include"),
         "-I" + str(torch_root / "include"),
@@ -421,3 +472,67 @@ def test_wrapped_scalar_conversion_preserves_bits_and_item_errors(executable, tm
     result = run(executable, tmp_path, "mm = flaggems", mode="scalar")
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "0 1"
+
+
+@pytest.mark.parametrize(
+    "route,mode,outputs,effective,reason",
+    [
+        ("flaggems_cpp", "cpp", "22 22 22 22 11", "flagos", None),
+        (
+            "flaggems_cpp",
+            "none",
+            "11 11 11 11 11",
+            "flagos_python",
+            "optional_slot_missing",
+        ),
+        ("tileops", "tile", "22 22 22 22 11", "tileops", None),
+        ("tileops", "cpp", "22 22 22 22 11", "flagos", "optional_slot_missing"),
+        (
+            "flaggems; Double,Bool:ascend",
+            "dtypes",
+            "11 22 22",
+            "ascend",
+            "dtype_override",
+        ),
+        (
+            "flaggems; Double,Bool:ascend",
+            "none",
+            "11 11 11 11 11",
+            "flagos_python",
+            "dtype_slot_missing",
+        ),
+        (
+            "flaggems; Double:flaggems_cpp",
+            "none",
+            "11 11 11 11 11",
+            "flagos_python",
+            "dtype_slot_missing",
+        ),
+    ],
+)
+def test_effective_route_and_reason(
+    executable, optional_executable, tmp_path, route, mode, outputs, effective, reason
+):
+    binary = optional_executable if mode in ("cpp", "tile") else executable
+    result = run(binary, tmp_path, f"mm = {route}", mode, FLAGOS_LOG="dispatch")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == outputs
+    assert f"[flagos dispatch] mm -> {effective}\n" in result.stderr
+    if reason:
+        assert (
+            f"[flagos route] mm effective={effective} reason={reason}" in result.stderr
+        )
+    else:
+        assert "[flagos route] mm " not in result.stderr
+
+
+@pytest.mark.parametrize("route", ["flaggems", "flaggems_cpp"])
+def test_python_substitution_still_checks_ascend_dtypes(
+    ascend_executable, tmp_path, route
+):
+    result = run(
+        ascend_executable, tmp_path, f"neg = {route}", "guard", FLAGOS_LOG="dispatch"
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "11 22 22"
+    assert result.stderr.count("effective=ascend reason=dtype_rejected") == 2

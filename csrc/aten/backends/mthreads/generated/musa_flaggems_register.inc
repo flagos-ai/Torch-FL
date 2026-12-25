@@ -19,6 +19,7 @@
 // that set for the diagnosis behind every entry.
 // Excluded ops, routed back to mudnn or left to cpu_fallback:
 //   - _conj
+//   - _linalg_eigvals
 //   - add.Tensor
 //   - add_.Tensor
 //   - addmm
@@ -36,7 +37,7 @@
 //   - sub_.Tensor
 //   - where.self_out
 //
-// Total: 361 ops registered here, 123 further FlagGems ops already claimed by musa_register.inc.
+// Total: 356 ops registered here, 123 further FlagGems ops already claimed by musa_register.inc.
 
   m.impl("_adaptive_avg_pool2d", WrapperPrivAdaptiveAvgPool2d);
   m.impl("_batch_norm_no_update", WrapperPrivBatchNormNoUpdate);
@@ -46,7 +47,6 @@
   m.impl("_euclidean_dist", WrapperPrivEuclideanDist);
   m.impl("_flash_attention_backward", WrapperPrivFlashAttentionBackward);
   m.impl("_is_all_true", WrapperPrivIsAllTrue);
-  m.impl("_linalg_eigvals", WrapperPrivLinalgEigvals);
   m.impl("_masked_scale", WrapperPrivMaskedScale);
   m.impl("_pdist_backward", WrapperPrivPdistBackward);
   m.impl("_prelu_kernel", WrapperPrivPreluKernel);
@@ -57,7 +57,6 @@
   m.impl("_thnn_fused_lstm_cell", WrapperPrivThnnFusedLstmCell);
   m.impl("_thnn_fused_lstm_cell_backward_impl", WrapperPrivThnnFusedLstmCellBackwardImpl);
   m.impl("_unique2", WrapperPrivUnique2);
-  m.impl("_unsafe_view", WrapperPrivUnsafeView);
   m.impl("_upsample_bicubic2d_aa_backward", WrapperPrivUpsampleBicubic2dAaBackward);
   m.impl("_weight_norm_interface", WrapperPrivWeightNormInterface);
   m.impl("_weight_norm_interface_backward", WrapperPrivWeightNormInterfaceBackward);
@@ -222,8 +221,6 @@
   m.impl("lerp_.Tensor", WrapperLerpInplaceTensor);
   m.impl("lgamma", WrapperLgamma);
   m.impl("lgamma_", WrapperLgammaInplace);
-  m.impl("lift", WrapperLift);
-  m.impl("lift.out", WrapperLiftOut);
   m.impl("linalg_ldl_factor_ex", WrapperLinalgLdlFactorEx);
   m.impl("linspace", WrapperLinspace);
   m.impl("log10.out", WrapperLog10Out);
@@ -377,7 +374,6 @@
   m.impl("threshold", WrapperThreshold);
   m.impl("threshold_", WrapperThresholdInplace);
   m.impl("trace", WrapperTrace);
-  m.impl("transpose.int", WrapperTransposeInt);
   m.impl("tril", WrapperTril);
   m.impl("tril.out", WrapperTrilOut);
   m.impl("tril_", WrapperTrilInplace);

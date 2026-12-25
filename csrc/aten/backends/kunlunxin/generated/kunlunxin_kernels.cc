@@ -37,6 +37,7 @@
 #include <ATen/ops/slice_backward_native.h>
 #include <ATen/ops/_log_softmax_ops.h>
 #include <ATen/ops/add.h>
+#include <ATen/ops/addmm_ops.h>
 #include <ATen/ops/argmax_ops.h>
 #include <ATen/ops/bitwise_and_ops.h>
 #include <ATen/ops/bitwise_not_ops.h>
@@ -75,7 +76,16 @@
 #include "../../../fallback.h"
 #include "../../../foreach_utils.h"
 #include "../kunlunxin_common.h"
+#include "../kunlunxin_copy.h"
+#include "aten/copy_ops.h"
 #include <xpu/refactor/xpukernel_math.h>
+#if defined(FLAGOS_KUNLUNXIN_XFA)
+#include "../kunlunxin_copy.h"
+#include <xpu/refactor/context/newcontext.h>
+#include <xpu/xdnn_error.h>
+#include <flash_api.h>
+#include <cmath>
+#endif
 #if defined(FLAGOS_KUNLUNXIN_XBLASLT)
 #include <xblas_lt_api.h>
 #endif
@@ -300,6 +310,101 @@ struct XblasLtMatrix {
   int64_t columns() const { return value.size(row_major ? -2 : -1); }
 };
 
+xblasLtHandle_t GetXblasLtHandle(int device) {
+  thread_local std::unordered_map<int, std::unique_ptr<XblasLtHandle>> handles;
+  auto& handle = handles[device];
+  if (!handle) handle = std::make_unique<XblasLtHandle>();
+  return handle->value;
+}
+
+bool XblasLtMatmulSupported(xblasStatus_t status) {
+  if (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH) {
+    return false;
+  }
+  CheckXblasLt(status, "xblasLtMatmul");
+  return true;
+}
+
+at::Tensor TryXblasLtProduct(const at::Tensor& left, const at::Tensor& right,
+    const at::Tensor* addend_input, const at::Scalar& beta, const at::Scalar& alpha) {
+  const auto type = left.scalar_type();
+  if (addend_input && (addend_input->device() != left.device() ||
+      addend_input->scalar_type() != type || addend_input->is_neg())) {
+    return {};
+  }
+  if ((type != at::kBFloat16 && !kunlunxin::KunlunxinSupportsMatmulDtype(type)) ||
+      !left.is_privateuseone() || right.device() != left.device() ||
+      right.scalar_type() != type || left.dim() != 2 || right.dim() != 2 ||
+      !left.numel() || !right.numel() || left.size(1) != right.size(0) ||
+      left.is_neg() || right.is_neg() ||
+      alpha.isComplex() || beta.isComplex()) {
+    return {};
+  }
+
+  const auto m = left.size(0);
+  const auto n = right.size(1);
+  const auto bias = addend_input ? addend_input->expand({m, n}) : at::Tensor();
+  const auto alpha_value = alpha.toFloat();
+  const auto beta_value = addend_input ? beta.toFloat() : 0.0f;
+  const auto dtype = type == at::kBFloat16 ? CUDA_R_16BF
+      : type == at::kHalf ? CUDA_R_16F : CUDA_R_32F;
+
+  kunlunxin::KunlunxinDeviceGuard guard(left);
+  const auto device = kunlunxin::XdnnDeviceIndex(left);
+  const auto stream = reinterpret_cast<XPUStream>(GetCurrentStreamForDevice(device));
+  if (!stream) return {};
+
+#ifdef FLAGOS_NATIVE_HOSTS
+  const bool needs_wait = stream != kunlunxin::KunlunxinSubmissionStream(device);
+#else
+  // Ordinary wheels share allocator blocks across streams. Keep packed
+  // operands and workspace alive through completion and order legacy XDNN
+  // copies after any work already submitted on the FlagOS stream.
+  const bool needs_wait = true;
+#endif
+  if (needs_wait) {
+    TORCH_CHECK(xpu_wait(stream) == XPU_SUCCESS, "kunlunxin: stream wait failed");
+  }
+
+  const XblasLtMatrix a(left), b(right);
+  auto out = at::empty({m, n}, left.options());
+  // Describe B^T @ A^T with column-major layouts.
+  const XblasLtLayout al(dtype, b.rows(), b.columns(), b.leading(), 1, 0);
+  const XblasLtLayout bl(dtype, a.rows(), a.columns(), a.leading(), 1, 0);
+  const XblasLtLayout ol(dtype, n, m, n, 1, 0);
+  const XblasLtOperation operation(b.operation(), a.operation());
+  // ATen discards the entire bias term at beta=0, including NaN and Inf.
+  auto addend = out;
+  std::optional<XblasLtLayout> broadcast_layout;
+  if (beta_value != 0.0f) {
+    // A zero leading dimension can corrupt large BF16 vision projections
+    // on P800. Materialize that broadcast on device with the strided copier.
+    if (type != at::kBFloat16 && bias.stride(0) == 0 && bias.stride(1) == 1) {
+      // A zero leading dimension broadcasts the same bias across all rows.
+      broadcast_layout.emplace(dtype, n, m, 0, 1, 0);
+      addend = bias;
+    } else if (bias.is_contiguous()) {
+      addend = bias;
+    } else {
+      addend = at::empty({m, n}, left.options());
+      if (!kunlunxin::StridedCopy(addend, bias)) return {};
+    }
+  }
+
+  auto workspace = at::empty({out.numel()}, out.options().dtype(at::kFloat));
+  const auto status = xblasLtMatmul(GetXblasLtHandle(device), operation.value, &alpha_value,
+      b.value.const_data_ptr(), al.value, a.value.const_data_ptr(), bl.value, &beta_value,
+      addend.const_data_ptr(), broadcast_layout ? broadcast_layout->value : ol.value,
+      out.mutable_data_ptr(), ol.value, nullptr,
+      workspace.data_ptr(), workspace.nbytes(), reinterpret_cast<cudaStream_t>(stream));
+  if (needs_wait) {
+    TORCH_CHECK(xpu_wait(stream) == XPU_SUCCESS, "kunlunxin: stream wait failed");
+  }
+  if (!XblasLtMatmulSupported(status)) return {};
+  return out;
+}
+
+#if defined(FLAGOS_NATIVE_HOSTS)
 at::Tensor TryXblasLt(const at::Tensor& left, const at::Tensor& right, int rank) {
   if (left.dim() != rank || right.dim() != rank || !left.is_privateuseone() ||
       left.device() != right.device() || left.scalar_type() != at::kBFloat16 ||
@@ -330,25 +435,20 @@ at::Tensor TryXblasLt(const at::Tensor& left, const at::Tensor& right, int rank)
       batched ? a.value.stride(0) : 0);
   XblasLtLayout ol(dtype, n, m, n, batches, batched ? out.stride(0) : 0);
   const XblasLtOperation operation(b.operation(), a.operation());
-  thread_local std::unordered_map<int, std::unique_ptr<XblasLtHandle>> handles;
-  auto& handle = handles[device];
-  if (!handle) handle = std::make_unique<XblasLtHandle>();
   auto workspace = batched ? at::Tensor()
       : at::empty({out.numel()}, out.options().dtype(at::kFloat));
   constexpr float alpha = 1.0f;
   constexpr float beta = 0.0f;
-  const auto status = xblasLtMatmul(handle->value, operation.value, &alpha,
+  const auto status = xblasLtMatmul(GetXblasLtHandle(device), operation.value, &alpha,
       b.value.const_data_ptr(), al.value, a.value.const_data_ptr(), bl.value, &beta,
       out.const_data_ptr(), ol.value, out.mutable_data_ptr(), ol.value, nullptr,
       workspace.defined() ? workspace.data_ptr() : nullptr,
       workspace.defined() ? workspace.nbytes() : 0,
       reinterpret_cast<cudaStream_t>(stream));
-  if (status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH) {
-    return {};
-  }
-  CheckXblasLt(status, "xblasLtMatmul");
+  if (!XblasLtMatmulSupported(status)) return {};
   return batched ? out.to(at::kBFloat16) : out;
 }
+#endif
 }  // namespace
 #endif
 
@@ -475,9 +575,15 @@ at::Tensor MulTensorKernelKunlunxin(const at::Tensor& self, const at::Tensor& ot
 REGISTER_IMPL_TO_DISPATCHER(MulTensorFn, mul_tensor_dispatcher, Backend::kKunlunxin, MulTensorKernelKunlunxin)
 
 at::Tensor MmKernelKunlunxin(const at::Tensor& self, const at::Tensor& mat2) {
-#if defined(FLAGOS_KUNLUNXIN_XBLASLT)
+#if defined(FLAGOS_KUNLUNXIN_XBLASLT) && defined(FLAGOS_NATIVE_HOSTS)
   if (auto result = TryXblasLt(self, mat2, 2); result.defined()) {
     return result;
+  }
+#elif defined(FLAGOS_KUNLUNXIN_XBLASLT)
+  if (self.scalar_type() == at::kBFloat16) {
+    if (auto result = TryXblasLtProduct(self, mat2, nullptr, 0, 1); result.defined()) {
+      return result;
+    }
   }
 #endif
   const at::ScalarType result_dtype = at::result_type(self, mat2);
@@ -505,8 +611,21 @@ at::Tensor MmKernelKunlunxin(const at::Tensor& self, const at::Tensor& mat2) {
 
 REGISTER_IMPL_TO_DISPATCHER(MmFn, mm_dispatcher, Backend::kKunlunxin, MmKernelKunlunxin)
 
-at::Tensor BmmKernelKunlunxin(const at::Tensor& self, const at::Tensor& mat2) {
+at::Tensor AddmmKernelKunlunxin(const at::Tensor& self, const at::Tensor& mat1,
+    const at::Tensor& mat2, const at::Scalar& beta, const at::Scalar& alpha) {
 #if defined(FLAGOS_KUNLUNXIN_XBLASLT)
+  if (auto result = TryXblasLtProduct(mat1, mat2, &self, beta, alpha); result.defined()) {
+    return result;
+  }
+#endif
+  return at::native::call_fallback_fn<&cpu_fallback, at::_ops::addmm>::call(
+      self, mat1, mat2, beta, alpha);
+}
+
+REGISTER_IMPL_TO_DISPATCHER(AddmmFn, addmm_dispatcher, Backend::kKunlunxin, AddmmKernelKunlunxin)
+
+at::Tensor BmmKernelKunlunxin(const at::Tensor& self, const at::Tensor& mat2) {
+#if defined(FLAGOS_KUNLUNXIN_XBLASLT) && defined(FLAGOS_NATIVE_HOSTS)
   if (auto result = TryXblasLt(self, mat2, 3); result.defined()) {
     return result;
   }
@@ -535,36 +654,47 @@ REGISTER_IMPL_TO_DISPATCHER(BmmFn, bmm_dispatcher, Backend::kKunlunxin, BmmKerne
 
 at::Tensor CatKernelKunlunxin(const at::ITensorListRef& tensors, int64_t dim) {
   std::vector<at::Tensor> inputs;
-  bool cpu_path = false;
   for (const at::Tensor& t : tensors) {
     if (t.numel() == 0 && t.dim() == 1) {
       continue;
     }
-    if (!kunlunxin::KunlunxinSupportsDtype(t.scalar_type())) {
-      cpu_path = true;
-    }
     inputs.push_back(t);
   }
   TORCH_CHECK(!inputs.empty(), "kunlunxin: cat expects at least one tensor");
-  if (cpu_path) {
-    std::vector<at::Tensor> host;
-    host.reserve(inputs.size());
-    for (const auto& t : inputs) {
-      host.push_back(t.cpu());
-    }
-    return at::cat(host, dim).to(inputs[0].device());
-  }
 
   const int64_t ndim = inputs[0].dim();
-  const int64_t d = dim < 0 ? dim + ndim : dim;
+  TORCH_CHECK(ndim > 0, "zero-dimensional tensor cannot be concatenated");
+  const int64_t d = at::maybe_wrap_dim(dim, ndim);
   std::vector<int64_t> out_shape = inputs[0].sizes().vec();
   int64_t total = 0;
+  bool dense_rows = d == 0;
   for (const auto& t : inputs) {
+    TORCH_CHECK(t.dim() == ndim, "cat: tensors must have the same rank");
+    for (int64_t axis = 0; axis < ndim; ++axis) {
+      TORCH_CHECK(axis == d || t.size(axis) == out_shape[axis],
+                  "cat: sizes must match except in the concatenation dimension");
+    }
+    dense_rows &= t.is_contiguous() && t.scalar_type() == inputs[0].scalar_type();
     total += t.size(d);
   }
   out_shape[d] = total;
 
   kunlunxin::KunlunxinDeviceGuard guard(inputs[0]);
+  // Leading-dimension concatenation is a sequence of device copies. Avoid
+  // creating an XDNN context for a transfer that needs no compute kernel.
+  if (dense_rows) {
+    at::Tensor out = at::empty(out_shape, inputs[0].options());
+    int64_t offset = 0;
+    for (const auto& t : inputs) {
+      CopySameDevice(t, out.narrow(0, offset, t.size(0)));
+      offset += t.size(0);
+    }
+    return out;
+  }
+  for (const auto& t : inputs) {
+    TORCH_CHECK(kunlunxin::KunlunxinSupportsDtype(t.scalar_type()),
+                "kunlunxin: unsupported cat dtype ", t.scalar_type());
+  }
   xpytorch::xpu::api::Context* const context =
       kunlunxin::GetKunlunxinContext(inputs[0]);
   at::Tensor out = at::empty(out_shape, inputs[0].options());
@@ -1317,15 +1447,24 @@ at::Tensor WhereSelfKernelKunlunxin(
 REGISTER_IMPL_TO_DISPATCHER(WhereSelfFn, where_self_dispatcher, Backend::kKunlunxin, WhereSelfKernelKunlunxin)
 
 at::Tensor EqTensorKernelKunlunxin(const at::Tensor& self, const at::Tensor& other) {
+  const auto self_device = self.device();
+  const auto other_device = other.device();
+  TORCH_CHECK(self_device == other_device ||
+                  (self_device.is_cpu() && self.dim() == 0) ||
+                  (other_device.is_cpu() && other.dim() == 0),
+              "Expected all tensors to be on the same device, but found at least two devices, ",
+              self_device, " and ", other_device);
   const auto dtype = at::result_type(self, other);
   if (!kunlunxin::KunlunxinSupportsDtype(dtype)) {
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::eq_Tensor>::call(
         self, other);
   }
-  auto left = self.to(dtype);
-  auto right = other.to(self.device(), dtype);
+  const auto& device_tensor = self_device.is_cpu() ? other : self;
+  const auto device = device_tensor.device();
+  auto left = self.to(device, dtype);
+  auto right = other.to(device, dtype);
   auto shape = at::infer_size(left.sizes(), right.sizes());
-  auto out = at::empty(shape, self.options().dtype(at::kBool));
+  auto out = at::empty(shape, device_tensor.options().dtype(at::kBool));
   if (!out.numel()) return out;
   left = left.expand(shape).contiguous();
   right = right.expand(shape).contiguous();
@@ -1341,15 +1480,24 @@ at::Tensor EqTensorKernelKunlunxin(const at::Tensor& self, const at::Tensor& oth
 REGISTER_IMPL_TO_DISPATCHER(EqTensorFn, eq_tensor_dispatcher, Backend::kKunlunxin, EqTensorKernelKunlunxin)
 
 at::Tensor LeTensorKernelKunlunxin(const at::Tensor& self, const at::Tensor& other) {
+  const auto self_device = self.device();
+  const auto other_device = other.device();
+  TORCH_CHECK(self_device == other_device ||
+                  (self_device.is_cpu() && self.dim() == 0) ||
+                  (other_device.is_cpu() && other.dim() == 0),
+              "Expected all tensors to be on the same device, but found at least two devices, ",
+              self_device, " and ", other_device);
   const auto dtype = at::result_type(self, other);
   if (!kunlunxin::KunlunxinSupportsDtype(dtype)) {
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::le_Tensor>::call(
         self, other);
   }
-  auto left = self.to(dtype);
-  auto right = other.to(self.device(), dtype);
+  const auto& device_tensor = self_device.is_cpu() ? other : self;
+  const auto device = device_tensor.device();
+  auto left = self.to(device, dtype);
+  auto right = other.to(device, dtype);
   auto shape = at::infer_size(left.sizes(), right.sizes());
-  auto out = at::empty(shape, self.options().dtype(at::kBool));
+  auto out = at::empty(shape, device_tensor.options().dtype(at::kBool));
   if (!out.numel()) return out;
   left = left.expand(shape).contiguous();
   right = right.expand(shape).contiguous();
@@ -1365,15 +1513,24 @@ at::Tensor LeTensorKernelKunlunxin(const at::Tensor& self, const at::Tensor& oth
 REGISTER_IMPL_TO_DISPATCHER(LeTensorFn, le_tensor_dispatcher, Backend::kKunlunxin, LeTensorKernelKunlunxin)
 
 at::Tensor NeTensorKernelKunlunxin(const at::Tensor& self, const at::Tensor& other) {
+  const auto self_device = self.device();
+  const auto other_device = other.device();
+  TORCH_CHECK(self_device == other_device ||
+                  (self_device.is_cpu() && self.dim() == 0) ||
+                  (other_device.is_cpu() && other.dim() == 0),
+              "Expected all tensors to be on the same device, but found at least two devices, ",
+              self_device, " and ", other_device);
   const auto dtype = at::result_type(self, other);
   if (!kunlunxin::KunlunxinSupportsDtype(dtype)) {
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::ne_Tensor>::call(
         self, other);
   }
-  auto left = self.to(dtype);
-  auto right = other.to(self.device(), dtype);
+  const auto& device_tensor = self_device.is_cpu() ? other : self;
+  const auto device = device_tensor.device();
+  auto left = self.to(device, dtype);
+  auto right = other.to(device, dtype);
   auto shape = at::infer_size(left.sizes(), right.sizes());
-  auto out = at::empty(shape, self.options().dtype(at::kBool));
+  auto out = at::empty(shape, device_tensor.options().dtype(at::kBool));
   if (!out.numel()) return out;
   left = left.expand(shape).contiguous();
   right = right.expand(shape).contiguous();
@@ -1484,6 +1641,103 @@ REGISTER_IMPL_TO_DISPATCHER(
     ForeachSqrtFn, foreach_sqrt_dispatcher, Backend::kKunlunxin, ForeachSqrtKernelKunlunxin);
 
 } // namespace at::native::flagos
+#if defined(FLAGOS_KUNLUNXIN_XFA)
+namespace at::native::flagos {
+namespace {
+
+using XfaContext = std::unique_ptr<xdnn::Context, decltype(&xdnn::destroy_context)>;
+
+bool CanUseXfaOperand(const at::Tensor& tensor, const at::Tensor& query) {
+  const auto keys = tensor.key_set();
+  return !keys.has(c10::DispatchKey::Python) &&
+      !keys.has(c10::DispatchKey::Functionalize) &&
+      !tensor.unsafeGetTensorImpl()->has_symbolic_sizes_strides() &&
+      tensor.layout() == at::kStrided && tensor.dim() == 4 &&
+      tensor.device() == query.device() && tensor.scalar_type() == at::kBFloat16 &&
+      tensor.numel() > 0 && !tensor.is_neg() && !tensor.is_conj();
+}
+
+at::Tensor PackXfaOperand(const at::Tensor& tensor) {
+  if (tensor.is_contiguous() &&
+      reinterpret_cast<uintptr_t>(tensor.const_data_ptr()) % 16 == 0) {
+    return tensor;
+  }
+  auto packed = at::empty(tensor.sizes(), tensor.options());
+  return kunlunxin::StridedCopy(packed, tensor) ? packed : at::Tensor();
+}
+
+}  // namespace
+
+at::Tensor TryKunlunxinSdpa(const at::Tensor& query, const at::Tensor& key,
+    const at::Tensor& value, bool is_causal, std::optional<double> scale,
+    bool enable_gqa) {
+  if (!query.is_privateuseone() || !CanUseXfaOperand(query, query) ||
+      !CanUseXfaOperand(key, query) || !CanUseXfaOperand(value, query) ||
+      key.sizes() != value.sizes()) {
+    return {};
+  }
+  const auto batch = query.size(0);
+  const auto heads = query.size(1);
+  const auto kv_heads = key.size(1);
+  const auto query_length = query.size(2);
+  const auto kv_length = key.size(2);
+  const auto width = query.size(3);
+  // XFA's non-square causal alignment differs from the ATen mask.
+  if (batch != key.size(0) || (is_causal && query_length != kv_length) ||
+      width != key.size(3) || (width != 64 && width != 128 && width != 256) ||
+      heads % kv_heads != 0 || (heads != kv_heads && !enable_gqa)) {
+    return {};
+  }
+
+  const auto resolved_scale = static_cast<float>(
+      scale.value_or(1.0 / std::sqrt(static_cast<double>(width))));
+  if (!std::isfinite(resolved_scale) || resolved_scale <= 0.0f) return {};
+
+  kunlunxin::KunlunxinDeviceGuard guard(query);
+  const auto device = kunlunxin::XdnnDeviceIndex(query);
+  const auto stream = reinterpret_cast<XPUStream>(GetCurrentStreamForDevice(device));
+  if (!stream) return {};
+
+  // XDNN copies can run on a different queue. The ordinary allocator also
+  // reuses blocks across streams, so wait before packing and before freeing
+  // workspace or returning data to an ordinary vendor consumer.
+  TORCH_CHECK(xpu_wait(stream) == XPU_SUCCESS, "kunlunxin: XFA stream wait failed");
+  const bool bhld = query.is_contiguous() && key.is_contiguous() && value.is_contiguous();
+  const auto q = PackXfaOperand(bhld ? query : query.transpose(1, 2));
+  const auto k = PackXfaOperand(bhld ? key : key.transpose(1, 2));
+  const auto v = PackXfaOperand(bhld ? value : value.transpose(1, 2));
+  if (!q.defined() || !k.defined() || !v.defined()) return {};
+
+  auto result = at::empty(q.sizes(), q.options());
+  auto lse = at::empty({batch, heads, query_length}, q.options().dtype(at::kFloat));
+  // A reused XFA context can return stale results after a packed attention
+  // call, even when submissions use the same stream and complete before reuse.
+  XfaContext context(xdnn::create_context(), &xdnn::destroy_context);
+  TORCH_CHECK(context, "kunlunxin: could not create an XFA context");
+  context->set_stream(stream);
+  const auto layout = bhld ? AttnQKVLayout_t::ATTN_BHLD : AttnQKVLayout_t::ATTN_BLHD;
+  const int status = baidu::xpu::xfa::mha_fwd<bfloat16, float, tfloat32>(
+      context.get(), static_cast<const bfloat16*>(q.const_data_ptr()),
+      static_cast<const bfloat16*>(k.const_data_ptr()),
+      static_cast<const bfloat16*>(v.const_data_ptr()),
+      static_cast<bfloat16*>(result.mutable_data_ptr()), lse.data_ptr<float>(),
+      batch, query_length, kv_length, heads, kv_heads, width,
+      resolved_scale, /*p_dropout=*/0.0f, /*seed=*/0x45678901, is_causal,
+      /*attn_mask=*/nullptr, /*bias=*/nullptr, /*is_qkv_fusion=*/false, layout,
+      /*alibi_slopes=*/nullptr, /*alibi_slopes_shape=*/{},
+      /*window_size_left=*/-1, /*window_size_right=*/-1, /*v_head_dim=*/width,
+      nullptr, nullptr, nullptr, nullptr, 0, nullptr, /*side_stream=*/nullptr,
+      /*unpadded_lse=*/true);
+  const int waited = xpu_wait(stream);
+  context->set_stream(nullptr);
+  TORCH_CHECK(waited == XPU_SUCCESS, "kunlunxin: XFA stream wait failed");
+  if (status == xdnn::INVALID_PARAM || status == xdnn::NOT_IMPLEMENT) return {};
+  TORCH_CHECK(status == xdnn::SUCCESS, "kunlunxin: XFA mha_fwd failed (status ", status, ')');
+  return bhld ? result : result.transpose(1, 2);
+}
+}  // namespace at::native::flagos
+#endif
+
 
 #if defined(FLAGOS_KUNLUNXIN_SCALED_LINEAR)
 namespace at::native::flagos {

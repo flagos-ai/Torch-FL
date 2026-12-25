@@ -24,11 +24,7 @@ setup_platform: kunlunxin
 # at `integration`, so this is the one stage that is not the default.
 setup_stage: build
 
-# Pinned Kunlunxin XRE image (driver 5.37.1). The hook creates the isolated
-# Python 3.10 venv inside the job, reusing the image's TORCH_FL_PREBUILT_KUNLUNXIN_VENV
-# when it provides one; a derived CI image should bake python3.10-venv in to
-# avoid the apt fallback on every job.
-ci_image: harbor.baai.ac.cn/flagos-dev/torch-fl:20261021-kunlunxin-dev
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0rc1@sha256:ebf5c604ddfb4c3ea594a379b0cf09eab91293c9b4218c22caa98fdf235191a7
 
 runner_labels:
   - p800-8g-cicd-pytorch
@@ -42,12 +38,18 @@ paths_watch:
   - csrc/runtime/accelerator/kunlunxin/
   - csrc/runtime/allocator/backends/kunlunxin_memory.h
   - .github/scripts/hooks/set_env_kunlunxin.sh
+  - .github/scripts/stage_kunlunxin_xdnn.sh
   - .github/scripts/set_env_kunlunxin.sh
   - scripts/codegen/codegen_kunlunxin.py
 
 container_volumes: []
 
 integration_environment: {}
+
+# Healthy runs finish this group in about a minute. End a stalled collection
+# before the 20-minute XPU kernel watchdog.
+integration_group_timeouts:
+  portable_top_level_contracts: 300
 
 # The image ships no `build` module, and a missing one does not fail cleanly: the
 # checkout's own CMake `build/` directory shadows it as a namespace package, so
