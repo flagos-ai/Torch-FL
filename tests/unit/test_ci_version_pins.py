@@ -37,6 +37,22 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.parametrize(
+    "vendor",
+    "ascend enflame hygon iluvatar kunlunxin metax mthreads nvidia thead".split(),
+)
+def test_official_runtime_image(vendor):
+    config = (REPO_ROOT / ".github/configs" / f"{vendor}.yml").read_text()
+    assert re.search(
+        rf"^ci_image: harbor\.baai\.ac\.cn/flagos-runtime/flagos-runtime-{vendor}-"
+        r"[\w.-]+:2\.3\.0rc1@sha256:[0-9a-f]{64}$",
+        config,
+        re.MULTILINE,
+    )
+
+
 SCRIPTS_DIR = REPO_ROOT / ".github" / "scripts"
 PINS = REPO_ROOT / ".github" / "version-pins.env"
 PLATFORM_TABLE = REPO_ROOT / "cmake" / "flagos_platforms.json"
@@ -49,6 +65,7 @@ PLATFORMS = [
     "hygon",
     "enflame",
     "iluvatar",
+    "kunlunxin",
     "metax",
     "mthreads",
     "thead",
@@ -87,6 +104,37 @@ def _pins() -> dict[str, str]:
         key, _, value = line.partition("=")
         values[key.strip()] = value.strip()
     return values
+
+
+def test_rc_install_matrix_matches_hardware_defaults():
+    import yaml
+
+    workflow = REPO_ROOT / ".github/workflows/flagos-rc-wheels.yml"
+    job = yaml.safe_load(workflow.read_text())["jobs"]["install"]
+    env = job["steps"][0]["env"]
+    pins = _pins()
+    assert (
+        env["INDEX"]
+        == pins["FLAGTREE_INDEX_URL_DEFAULT"]
+        == pins["HYGON_INDEX_URL_DEFAULT"]
+    )
+    assert env["GEMS"] == pins["FLAGGEMS_VERSION_DEFAULT"]
+    rows = job["strategy"]["matrix"]["include"]
+    assert {row["vendor"] for row in rows} == set(PLATFORMS)
+    platforms = {_table_vendor(p): p for p in _platforms_in_the_table()}
+    for row in rows:
+        vendor = row["vendor"]
+        platform = platforms[vendor]
+        tree = env["TREE"].replace("${{ matrix.tree }}", row["tree"])
+        assert tree == pins[f"FLAGTREE_VERSION_{vendor}"]
+        assert row["python"] == pins[f"FLAGTREE_PYTHON_VERSION_{platform}"].replace(
+            ".", ""
+        )
+        assert row["cx"] == pins[f"FLAGCX_VERSION_{platform}"]
+        if vendor in {"iluvatar", "kunlunxin", "thead"}:
+            hook = (HOOKS_DIR / f"set_env_{vendor}.sh").read_text()
+            assert f"TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_{platform}" in hook
+            assert re.search(r"(?m)^ *install_flagcx$", hook)
 
 
 def test_pin_file_defines_every_shared_pin():
