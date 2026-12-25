@@ -1,5 +1,17 @@
 # Installation
 
+Linux builds require the official CPU PyTorch wheel and the accelerator SDK.
+Install PyTorch from the CPU index before building. Remove legacy
+`FLAGOS_VENDOR_TORCH_LIB` settings and start with a clean build directory.
+The macOS build uses the standard PyTorch wheel.
+
+When FlagCX is installed, set `TORCH_DEVICE_BACKEND_AUTOLOAD=0` before starting
+Python and explicitly import `torch_fl`. This prevents PyTorch from loading
+FlagCX's vendor-linked extension through its backend entry point. Torch-FL
+loads the wheel's ctypes API and `libflagcx.so` directly for device all-reduce,
+broadcast, reduce, tensor all-gather and tensor reduce-scatter. These calls
+synchronize before returning. Other operations use host-staged Gloo.
+
 ## Choose a Platform
 
 | Platform | Build selector | Execution path | Installation guide |
@@ -47,15 +59,14 @@ file the CI setup scripts read. Nothing about them is a range: `flagtree` and
 `flagcx` are not on PyPI at all, `flag_gems` there is an older cohort than the
 one the per-op routing tables in `torch_fl/configs/backends_*.conf` were
 generated against, and a FlagTree build is per-platform (its package name carries
-the vendor's Triton backend, e.g. `0.7.0rc2+hcu3.6` for DCU).
+the vendor's Triton backend suffix, e.g. `+hcu3.6` for DCU).
 
 That means the index has to carry more than one location. Which one serves what:
 
 | Requirement | Where it is published |
 |---|---|
 | `torch_fl` | `flagos-pypi-<vendor>` — the lane named by the wheel's local version (`2.10.0+hygon` → `flagos-pypi-hygon`) |
-| `flag_gems`, `flagcx` | the same vendor lane |
-| `flagtree` | `flagos-pypi-hosted`, for every platform |
+| `flag_gems`, `flagcx`, `flagtree` | `flagos-pypi-230`, for every platform |
 | `torch==2.10.0+cpu` | `https://download.pytorch.org/whl/cpu` |
 | everything else (`packaging`, `PyYAML`, `numpy`, …) | PyPI (or a mirror) |
 
@@ -67,7 +78,7 @@ it resolves (torch_fl 2.10.0+hygon on a cp310 target):
 BASE=https://resource.flagos.net/repository
 pip install \
   --index-url       "$BASE/flagos-pypi-hygon/simple/" \
-  --extra-index-url "$BASE/flagos-pypi-hosted/simple/" \
+  --extra-index-url "$BASE/flagos-pypi-230/simple/" \
   --extra-index-url "$BASE/pypi-proxy/simple/" \
   --extra-index-url "https://download.pytorch.org/whl/cpu" \
   torch_fl==2.10.0+hygon
@@ -75,12 +86,12 @@ pip install \
 
 Two things that are easy to get wrong here:
 
-- **The vendor lane alone is not enough**, even for the platforms whose lane
-  already carries all three FlagOS packages: `flag_gems` itself declares
-  `packaging>=26.0` and `PyYAML==6.0.1`, which the lanes do not serve.
-- **`flagtree` is not in most lanes.** It is fetched from `flagos-pypi-hosted`,
-  which is how the CI scripts are already split (`FLAGTREE_INDEX_URL` versus
-  `FLAGGEMS_INDEX_URL` in `.github/scripts/hooks/set_env_*.sh`).
+- **The vendor lane alone is not enough.** It serves `torch_fl`, while the three
+  sibling packages (`flagtree`, `flag_gems` and `flagcx`) are served from
+  `flagos-pypi-230`, so the install above carries both indexes.
+- **PyPI is still needed for `flag_gems`' dependencies.** `flag_gems` declares
+  `packaging>=26.0` and `PyYAML==6.0.1`, which the FlagOS repositories do not
+  serve.
 
 If your environment provisions the stack itself — as CI does, installing the
 wheel with `--no-deps` and each sibling through its own hook — pass `--no-deps`

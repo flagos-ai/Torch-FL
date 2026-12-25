@@ -47,6 +47,119 @@ static at::Tensor MatrixExp(const at::Tensor& input) {
   }
   return at::stack(outputs).reshape(input.sizes()).to(original_dtype);
 }
+
+static at::Tensor PivotSwap(const at::Tensor& rows, const at::Tensor& pivot,
+                            int64_t column) {
+  const auto pivot_row = pivot.unsqueeze(1);
+  return at::where(rows.eq(column), pivot_row,
+                   at::where(rows.eq(pivot_row), column, rows));
+}
+
+static at::Tensor GatherMatrix(const at::Tensor& matrix, int64_t dim,
+                               const at::Tensor& order) {
+  const auto indices = order.unsqueeze(dim == 1 ? 2 : 1).expand(matrix.sizes());
+  if (!matrix.is_complex()) return at::gather(matrix, dim, indices);
+  const auto components = at::view_as_real(matrix.resolve_conj().resolve_neg());
+  return at::view_as_complex(at::gather(
+      components, dim, indices.unsqueeze(-1).expand(components.sizes())));
+}
+
+static at::Tensor PivotIndex(const at::Tensor& magnitude) {
+  if (magnitude.scalar_type() != at::kDouble) return magnitude.argmax(1);
+  // Keep the FP64 comparison in its original dtype. The index reduction only
+  // needs the first matching position and can use a float mask.
+  const auto peak = at::amax(magnitude, {1}, true);
+  const auto matches = at::where(peak.ne(peak), magnitude.ne(magnitude), magnitude.eq(peak));
+  return matches.to(at::kFloat).argmax(1);
+}
+
+static at::Tensor NonzeroDiagonal(const at::Tensor& diagonal, const at::Tensor& zero) {
+  if (!diagonal.is_complex()) return at::where(zero, 1, diagonal);
+  const auto components = at::view_as_real(diagonal);
+  return at::complex(at::where(zero, 1, components.select(-1, 0)), components.select(-1, 1));
+}
+
+static std::tuple<at::Tensor, at::Tensor, at::Tensor> PivotedLU(const at::Tensor& matrix) {
+  const int64_t n = matrix.size(-1);
+  const auto pivot_shape = matrix.sizes().slice(0, matrix.dim() - 1);
+  const auto batch_shape = matrix.sizes().slice(0, matrix.dim() - 2);
+  auto pivots = at::empty(pivot_shape, matrix.options().dtype(at::kInt));
+  auto info = at::zeros(batch_shape, pivots.options());
+  if (!matrix.numel()) return {matrix.clone(), pivots, info};
+
+  auto lu = matrix.reshape({-1, n, n}).clone(at::MemoryFormat::Contiguous);
+  auto flat_pivots = pivots.reshape({-1, n});
+  auto flat_info = info.reshape({-1});
+  const auto rows = at::arange(n, flat_pivots.options().dtype(at::kLong));
+  for (int64_t column = 0; column < n; ++column) {
+    const auto tail = lu.select(2, column).slice(1, column);
+    at::Tensor score;
+    if (tail.is_complex()) {
+      // LAPACK complex pivoting uses |real| + |imag|.
+      const auto components = at::view_as_real(tail);
+      score = components.select(-1, 0).abs() + components.select(-1, 1).abs();
+    } else {
+      score = tail.abs();
+    }
+    const auto index = PivotIndex(score);
+    const auto row = index + column;
+    flat_pivots.select(1, column).copy_(row + 1);
+    lu = GatherMatrix(lu, 1, PivotSwap(rows, row, column));
+
+    const auto zero = score.gather(1, index.unsqueeze(1)).squeeze(1).eq(0);
+    flat_info.copy_(at::where(zero & flat_info.eq(0), column + 1, flat_info));
+    if (column + 1 == n) break;
+
+    const auto diagonal = lu.select(1, column).select(1, column);
+    auto entries = lu.select(2, column).slice(1, column + 1);
+    const auto multipliers = entries / NonzeroDiagonal(diagonal, zero).unsqueeze(1);
+    entries.copy_(multipliers);
+    const auto pivot_tail = lu.narrow(1, column, 1).slice(2, column + 1);
+    auto trailing = lu.slice(1, column + 1).slice(2, column + 1);
+    trailing.copy_(trailing - multipliers.unsqueeze(2) * pivot_tail);
+  }
+  return {lu.reshape(matrix.sizes()), pivots, info};
+}
+
+static at::Tensor SolvePivotedLU(const at::Tensor& lu, const at::Tensor& pivots,
+                                  const at::Tensor& rhs, bool left, bool adjoint) {
+  at::native::checkInputsSolver(lu, rhs, left, "linalg.lu_solve");
+  at::native::checkFloatingOrComplex(lu, "linalg.lu_solve", false);
+  TORCH_CHECK(lu.scalar_type() == rhs.scalar_type(), "linalg.lu_solve: dtypes must match");
+  TORCH_CHECK(lu.device() == rhs.device() && lu.device() == pivots.device(),
+              "linalg.lu_solve: devices must match");
+  const int64_t n = lu.size(-1);
+  TORCH_CHECK(pivots.scalar_type() == at::kInt &&
+                  pivots.sizes().equals(lu.sizes().slice(0, lu.dim() - 1)),
+              "linalg.lu_solve: expected int32 pivots with shape LU.shape[:-1]");
+  const auto b = adjoint ? rhs.mH() : rhs;
+  const bool solve_left = left != adjoint;
+  auto [shape, lu_shape] = at::native::_linalg_broadcast_batch_dims(b, lu);
+  auto result = b.expand(shape);
+  if (!result.numel()) {
+    auto empty = at::empty(shape, b.options());
+    return adjoint ? empty.mH() : empty;
+  }
+  result = result.reshape({-1, b.size(-2), b.size(-1)});
+  auto pivot_shape = lu_shape;
+  pivot_shape.pop_back();
+  const auto flat_lu = lu.expand(lu_shape).reshape({-1, n, n});
+  const auto flat_pivots = pivots.expand(pivot_shape).reshape({-1, n}).to(at::kLong) - 1;
+  const auto rows = at::arange(n, flat_pivots.options());
+  auto order = rows.expand(flat_pivots.sizes());
+  // Right solves apply the inverse row permutation to their output columns.
+  for (int64_t step = 0; step < n; ++step) {
+    const int64_t column = solve_left ? step : n - 1 - step;
+    order = order.gather(1, PivotSwap(rows, flat_pivots.select(1, column), column));
+  }
+  if (solve_left) result = GatherMatrix(result, 1, order);
+  result = at::linalg_solve_triangular(flat_lu, result, !solve_left, solve_left, solve_left);
+  result = at::linalg_solve_triangular(flat_lu, result, solve_left, solve_left, !solve_left);
+  if (!solve_left) result = GatherMatrix(result, 2, order);
+  result = result.reshape(shape);
+  return adjoint ? result.mH() : result;
+}
+
 } // namespace ascend
 
 """
@@ -219,6 +332,64 @@ at::Tensor& {kernel}(const at::Tensor& self, const at::Tensor& B,
   TORCH_CHECK(out.device() == self.device(), "linalg.solve_triangular: out device must match");
   auto result = at::linalg_solve_triangular(self, B, upper, left, unitriangular);
   out.resize_(result.sizes());
+  out.copy_(result);
+  return out;
+}}
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
+"""
+
+TEMPLATES["linalg_solve_ex_result"] = """\
+std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> {kernel}(
+    const at::Tensor& A, const at::Tensor& B, bool left, bool check_errors,
+    at::Tensor& result, at::Tensor& lu, at::Tensor& pivots, at::Tensor& info) {{
+  at::native::squareCheckInputs(A, "linalg.solve");
+  at::native::checkFloatingOrComplex(A, "linalg.solve", false);
+  TORCH_CHECK(A.device() == B.device() && result.device() == A.device() &&
+                  lu.device() == A.device() && pivots.device() == A.device() && info.device() == A.device(),
+              "linalg.solve: devices must match");
+  TORCH_CHECK(A.scalar_type() == B.scalar_type() && result.scalar_type() == A.scalar_type() &&
+                  lu.scalar_type() == A.scalar_type() && pivots.scalar_type() == at::kInt &&
+                  info.scalar_type() == at::kInt,
+              "linalg.solve: expected matching dtypes and int32 pivots and info");
+  const bool vector = at::native::linalg_solve_is_vector_rhs(A, B);
+  TORCH_CHECK(left || !vector, "linalg.solve: vector broadcasting requires left=True");
+  const auto rhs = vector ? B.unsqueeze(-1) : B;
+  at::native::checkInputsSolver(A, rhs, left, "linalg.solve");
+  // Autograd consumes the same factors as ATen, including its transposed
+  // factorization convention for contiguous real matrices.
+  const bool use_transpose = A.is_contiguous() && !A.is_complex();
+  auto [factors, row_pivots, status] = ascend::PivotedLU(use_transpose ? A.mT() : A);
+  if (check_errors) at::_linalg_check_errors(status, "torch.linalg.solve_ex", A.dim() == 2);
+  auto solved = ascend::SolvePivotedLU(factors, row_pivots, rhs, left, use_transpose);
+  if (vector) solved = solved.squeeze(-1);
+  at::native::resize_output(result, solved.sizes());
+  at::native::resize_output(lu, factors.sizes());
+  at::native::resize_output(pivots, row_pivots.sizes());
+  at::native::resize_output(info, status.sizes());
+  result.copy_(solved);
+  lu.copy_(factors);
+  pivots.copy_(row_pivots);
+  info.copy_(status);
+  return std::tie(result, lu, pivots, info);
+}}
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
+"""
+
+TEMPLATES["linalg_lu_solve"] = """\
+at::Tensor {kernel}(const at::Tensor& lu, const at::Tensor& pivots,
+    const at::Tensor& B, bool left, bool adjoint) {{
+  return ascend::SolvePivotedLU(lu, pivots, B, left, adjoint);
+}}
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
+"""
+
+TEMPLATES["linalg_lu_solve_out"] = """\
+at::Tensor& {kernel}(const at::Tensor& lu, const at::Tensor& pivots,
+    const at::Tensor& B, bool left, bool adjoint, at::Tensor& out) {{
+  TORCH_CHECK(out.device() == B.device() && out.scalar_type() == B.scalar_type(),
+              "linalg.lu_solve: out dtype and device must match B");
+  auto result = ascend::SolvePivotedLU(lu, pivots, B, left, adjoint);
+  at::native::resize_output(out, result.sizes());
   out.copy_(result);
   return out;
 }}
