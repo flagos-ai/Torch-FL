@@ -38,6 +38,29 @@ earlier C550 dtype and AMP measurements and describes the optional AOT wheel.
 MUSA AMP coverage below is measured for the specific S5000 and mudnn release rather
 than inferred from its route configuration.
 
+## Software Low-Precision GEMM
+
+The Hygon and MetaX FlagGems builds expose software `torch._scaled_mm` and its
+`out=` variant for two `torch.float8_e4m3fn` inputs and one device FP32 scale per
+input. The installed FlagTree distribution supplies the Triton TLE compiler.
+For fewer than 16 rows, each program reuses an input row across columns and
+uses TLE tile extraction for the FP32 reduction. Larger matrices use a
+two-dimensional Triton tile with FP16 operands and FP32 dot accumulation.
+On MetaX, the kernel corrects matrix-unit rounding against the power-of-two
+spacing of the FP8 products before applying the tensor scales. The operand
+decoding and the output conversion stay on chip. Both paths write directly
+to the requested FP8, FP16, BF16, or FP32 output.
+FP8 output rounds to nearest with ties to even and saturates at the finite
+range, matching NVIDIA's native scaled GEMM.
+The TLE reduction uses one wave on both targets with the pinned compiler.
+
+Omitting `out_dtype` uses the input dtype, or the supplied output tensor's
+dtype for the `out=` variant. A length-N bias is supported for FP16 and BF16
+output, with the same dtype as that output. Other formats and scaling recipes,
+`scale_result`, and fast accumulation raise an error on this path. Availability
+on a build is exposed by the internal `torch.ops.flagos._has_software_scaled_mm`
+capability.
+
 ## GCU Boundaries
 
 GCU uses the shared `AutocastPrivateUse1` policy lists. The generated native

@@ -146,6 +146,7 @@ def register_flagos_codegen() -> None:
 
     global _managed_scheduling
 
+    from torch_fl.compile.triton_constexpr import patch_triton_constexpr_codegen
     from torch_fl.native_host import _prepared
 
     if _prepared:
@@ -171,6 +172,8 @@ def register_flagos_codegen() -> None:
                 DEVICE_TYPE, scheduling, wrapper, cpp_wrapper, fx_wrapper
             )
         _managed_scheduling = scheduling
+    patch_triton_constexpr_codegen()
+
     if platform_profile().compiler == "metal":
         from torch_fl.compile.metal import install_scheduler
 

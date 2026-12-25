@@ -20,8 +20,11 @@ same file is correct on every chip. No vendor magnitude and no platform name
 appears.
 """
 
+from datetime import timedelta
+
 import pytest
 import torch
+import torch.distributed as dist
 
 import torch_fl
 
@@ -88,3 +91,24 @@ def test_device_context_manager_restores_selection():
     with torch_fl.flagos.device(0):
         assert torch_fl.flagos.current_device() == 0
     assert torch_fl.flagos.current_device() == original
+
+
+@pytest.mark.anyplatform
+def test_bound_process_group_reduces_on_registered_device():
+    device = torch.device(DEVICE)
+    expected = torch.tensor([3.5, 7.25])
+    dist.init_process_group(
+        backend="flagos",
+        store=dist.HashStore(),
+        rank=0,
+        world_size=1,
+        device_id=device,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        result = expected.to(device)
+        dist.all_reduce(result)
+        assert result.device == device
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
