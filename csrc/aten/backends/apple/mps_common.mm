@@ -14,6 +14,7 @@
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,7 +43,7 @@
 // plus the two Metal side-door helpers the operator layer needs, the same way
 // every other vendor backend includes runtime/accelerator/<vendor>/.
 #include "runtime/accelerator/apple/mps.h"
-#include "native_host/enqueue_trace.h"
+#include "metal.h"
 // and the C++ runtime surface: DrainAll, the host-read barrier the staging
 // copies live behind.
 #include "runtime/accelerator/apple/mps_runtime.h"
@@ -245,9 +246,12 @@ bool MpsSupportsClampDtype(
   if (!MpsSupportsUnaryDtype(dtype)) {
     return false;
   }
+  // The graph cache key uses NaN for a missing bound. Explicit NaN bounds
+  // use the existing ATen result so their behavior cannot depend on the cache.
   for (const auto& bound : {min, max}) {
     if (bound.has_value() &&
         (bound->isComplex() ||
+         (bound->isFloatingPoint() && std::isnan(bound->toDouble())) ||
          (c10::isIntegralType(dtype, /*includeBool=*/false) &&
           !c10::isIntegralType(bound->type(), /*includeBool=*/false)))) {
       return false;
@@ -2478,8 +2482,7 @@ bool RunGraphImpl(
     }
   }
   if (ran) {
-    ::flagos::native_host::EnqueueTrace::record(
-        reinterpret_cast<uintptr_t>(stream), true);
+    RecordGraphEnqueue(reinterpret_cast<uintptr_t>(stream));
 
     // The committed buffer makes the stream report the work. The allocator's
     // block-reuse check compares stream pointers and never queries the stream.

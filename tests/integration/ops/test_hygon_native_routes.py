@@ -3,6 +3,10 @@
 
 """Measured HCU routes, output contracts and device-resident conversions."""
 
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 import torch_fl  # noqa: F401
@@ -10,6 +14,54 @@ import torch_fl  # noqa: F401
 from tests.integration.ops.backend_conf import routed_backend
 
 pytestmark = [pytest.mark.dcu, pytest.mark.native_source_host, pytest.mark.flaggems]
+
+
+def test_hcu_first_tensor_initializes_the_caching_allocator():
+    code = """
+import torch
+import torch_fl
+value = torch.tensor([1 + 1j], dtype=torch.complex128, device="flagos:0")
+assert torch.flagos.memory_allocated(0) >= value.element_size()
+torch.testing.assert_close(value.cpu(), torch.tensor([1 + 1j], dtype=value.dtype))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "FLAGOS_USE_CACHING_ALLOCATOR": "1"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_hcu_conj_physical_out_accepts_strided_and_aliased_outputs(dtype):
+    values = torch.tensor([[1 + 2j, 3 - 4j], [complex(0, -0.0), -2 + 1j]], dtype=dtype)
+    cpu = values.t()
+    source = values.to("flagos").t()
+    out = torch.empty_like(source)
+    original_stride = out.stride()
+    input_signs = torch.signbit(torch.view_as_real(cpu))
+
+    for operand, reference, flip_signs in (
+        (source, cpu, (False, True)),
+        (source.conj(), cpu.conj(), (False, False)),
+        (torch._neg_view(source.conj()), torch._neg_view(cpu.conj()), (True, True)),
+    ):
+        assert torch.conj_physical(operand, out=out) is out
+        assert out.stride() == original_stride
+        result = out.cpu()
+        expected = torch.conj_physical(reference)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        # The CPU complex128 AVX512 negation kernel can lose signed zero.
+        expected_signs = input_signs ^ torch.tensor(flip_signs)
+        assert torch.equal(
+            torch.signbit(torch.view_as_real(result)),
+            expected_signs,
+        )
+
+    assert torch.conj_physical(source, out=source) is source
+    torch.testing.assert_close(source.cpu(), torch.conj_physical(cpu), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -73,6 +125,155 @@ def test_hcu_pointwise_out_allows_full_alias_and_rejects_partial_overlap(op):
         call(storage[:-1], b.reshape(-1), out=storage[1:])
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.int64, torch.complex64])
+def test_hcu_scatter_add_out_handles_strided_inputs_and_checks_bounds(dtype):
+    cpu = torch.ones((6, 4), dtype=dtype)
+    source = torch.arange(16).reshape(4, 4).t().to(dtype)
+    if dtype.is_complex:
+        source = source + 2j * source
+    rows = torch.tensor([1, 1, 3, 4], dtype=torch.int32).view(-1, 1)
+    index = rows.to("flagos").expand_as(source)
+    value, updates = cpu.to("flagos"), source.to("flagos")
+    out = torch.empty((4, 6), dtype=dtype, device="flagos").t()
+    pointer = out.data_ptr()
+    expected = cpu.scatter_add(0, rows.expand_as(source), source)
+
+    result = torch.ops.aten.scatter_add.out(value, 0, index, updates, out=out)
+    assert result is out
+    assert out.data_ptr() == pointer and out.stride() == (1, 6)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(value.cpu(), cpu, rtol=0, atol=0)
+
+    invalid = torch.full_like(index, -1)
+    with pytest.raises(RuntimeError, match="out of bounds"):
+        torch.ops.aten.scatter_add.out(value, 0, invalid, updates, out=out)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+def test_hcu_batch_norm_updates_strided_mixed_precision_buffers():
+    cpu = torch.linspace(-2, 3, 3 * 4 * 6).reshape(3, 4, 6).bfloat16()[..., ::2]
+    weight, bias = torch.linspace(0.5, 1.5, 4), torch.linspace(-0.25, 0.25, 4)
+    mean, variance = torch.zeros(8), torch.ones(8)
+    device_mean, device_var = mean.to("flagos"), variance.to("flagos")
+    value = cpu.to("flagos")
+    operation = torch.ops.aten.native_batch_norm.default
+    expected = operation(cpu, weight, bias, mean[::2], variance[::2], True, 0.1, 1e-5)
+    actual = operation(
+        value,
+        weight.to("flagos"),
+        bias.to("flagos"),
+        device_mean[::2],
+        device_var[::2],
+        True,
+        0.1,
+        1e-5,
+    )
+    for device, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(device.cpu(), reference)
+    torch.testing.assert_close(device_mean.cpu(), mean)
+    torch.testing.assert_close(device_var.cpu(), variance)
+    torch.testing.assert_close(value.cpu(), cpu, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+def test_hcu_solve_ex_broadcasts_matrix_rhs_on_current_stream(dtype):
+    coefficients = torch.tensor([[[5, 2], [1, 4]]], dtype=dtype)
+    rhs = torch.arange(18).reshape(3, 3, 2).mT.to(dtype)
+    if dtype.is_complex:
+        coefficients = coefficients + 1j * coefficients.mT
+        rhs = rhs + 2j * rhs
+    expected, expected_info = torch.linalg.solve_ex(
+        coefficients, rhs, check_errors=True
+    )
+
+    stream = torch.Stream(device="flagos")
+    with stream:
+        actual, info = torch.linalg.solve_ex(
+            coefficients.to("flagos"), rhs.to("flagos"), check_errors=True
+        )
+    stream.synchronize()
+
+    torch.testing.assert_close(actual.cpu(), expected)
+    torch.testing.assert_close(info.cpu(), expected_info)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_hcu_native_gamma_and_dirichlet_share_the_explicit_generator(dtype):
+    device = "flagos:0"
+    concentration = torch.tensor([0.4, 2.0], dtype=dtype).repeat(8192, 1).to(device)
+    generator = torch.Generator(device=device).manual_seed(107)
+    initial = generator.get_state()
+    default = torch_fl.flagos.get_rng_state(0).clone()
+
+    gamma = torch._standard_gamma(concentration, generator=generator).cpu()
+    simplex = torch._sample_dirichlet(concentration, generator=generator).cpu()
+    assert torch.equal(torch_fl.flagos.get_rng_state(0), default)
+    generator.set_state(initial)
+    torch.testing.assert_close(
+        gamma,
+        torch._standard_gamma(concentration, generator=generator).cpu(),
+        rtol=0,
+        atol=0,
+    )
+    assert (gamma > 0).all() and (simplex > 0).all()
+    torch.testing.assert_close(
+        gamma.mean(dim=0), torch.tensor([0.4, 2.0], dtype=dtype), atol=0.06, rtol=0
+    )
+    torch.testing.assert_close(
+        simplex.sum(dim=-1),
+        torch.ones(simplex.shape[0], dtype=dtype),
+        rtol=0,
+        atol=1e-6,
+    )
+
+
+def test_hcu_native_bernoulli_checks_broadcast_probabilities_on_strided_double_output():
+    device = "flagos:0"
+    storage = torch.full((1024, 6), -1.0, dtype=torch.float64, device=device)
+    output = storage[:, ::2]
+    probabilities = torch.tensor([0.0, 0.4, 1.0], dtype=torch.float64, device=device)
+    generator = torch.Generator(device=device).manual_seed(301)
+    initial = generator.get_state()
+    default = torch_fl.flagos.get_rng_state(0).clone()
+
+    assert output.bernoulli_(probabilities, generator=generator) is output
+    first = output.cpu()
+    generator.set_state(initial)
+    torch.testing.assert_close(
+        output.bernoulli_(probabilities, generator=generator).cpu(),
+        first,
+        rtol=0,
+        atol=0,
+    )
+    assert torch.equal(torch_fl.flagos.get_rng_state(0), default)
+    assert (first[:, 0] == 0).all() and (first[:, 2] == 1).all()
+    assert abs(first[:, 1].mean().item() - 0.4) < 0.09
+    assert (storage.cpu()[:, 1::2] == -1).all()
+    with pytest.raises(RuntimeError, match="between 0 and 1"):
+        output.bernoulli_(torch.tensor(1.1, device=device), generator=generator)
+    torch.testing.assert_close(output.cpu(), first, rtol=0, atol=0)
+
+
+def test_hcu_native_randperm_preserves_strided_output_and_explicit_state():
+    n = 262_144
+    device = "flagos:0"
+    storage = torch.full((n * 2,), -1, dtype=torch.int64, device=device)
+    output = storage[::2]
+    generator = torch.Generator(device=device).manual_seed(419)
+    initial = generator.get_state()
+    default = torch_fl.flagos.get_rng_state(0).clone()
+    assert torch.randperm(n, generator=generator, out=output) is output
+    first = output.cpu()
+    assert torch.equal(first.sort().values, torch.arange(n))
+    assert (storage.cpu()[1::2] == -1).all()
+    generator.set_state(initial)
+    assert torch.equal(
+        first, torch.randperm(n, device=device, generator=generator).cpu()
+    )
+    assert torch.equal(torch_fl.flagos.get_rng_state(0), default)
+    assert torch.randperm(0, device=device).numel() == 0
+
+
 def test_hcu_cat_out_rejects_input_alias():
     value = torch.ones(3, 7, device="flagos")
     with pytest.raises(RuntimeError, match="single memory location|overlap"):
@@ -87,6 +288,12 @@ def test_hcu_cat_out_rejects_input_alias():
         (torch.bfloat16, torch.float32),
         (torch.float32, torch.bfloat16),
         (torch.int64, torch.float32),
+        (torch.float16, torch.float64),
+        (torch.bfloat16, torch.float64),
+        (torch.float32, torch.float64),
+        (torch.float64, torch.float16),
+        (torch.float64, torch.bfloat16),
+        (torch.float64, torch.float32),
     ],
 )
 def test_hcu_copy_cast_broadcast_and_stream_order(source_dtype, target_dtype):
@@ -120,6 +327,33 @@ def test_hcu_strided_float64_copy_preserves_bits():
     )
 
 
+@pytest.mark.parametrize(
+    "source_dtype,target_dtype",
+    [(torch.float64, torch.bfloat16), (torch.bfloat16, torch.float64)],
+)
+def test_hcu_fp64_bf16_copy_preserves_strided_storage(source_dtype, target_dtype):
+    cpu = torch.tensor(
+        [1.0 + 2**-40, (1.0 + 2**-8) + 2**-48, -1e-300, 1e300],
+        dtype=torch.float64,
+    ).to(source_dtype)
+    expected = torch.full((2, 8), 3.125, dtype=target_dtype)
+    storage = expected.to("flagos")
+    stream = torch.Stream(device="flagos")
+    with stream:
+        storage[:, ::2].copy_(cpu.to("flagos"))
+    stream.synchronize()
+    expected[:, ::2].copy_(cpu)
+    torch.testing.assert_close(storage.cpu(), expected, rtol=0, atol=0)
+
+
+def test_hcu_fp64_cast_preserves_autograd():
+    source = torch.arange(5, dtype=torch.float32).to("flagos").requires_grad_()
+    converted = source.to(torch.float64)
+    converted.backward(torch.ones(5, dtype=torch.float64).to("flagos"))
+    assert source.grad is not None
+    torch.testing.assert_close(source.grad.cpu(), torch.ones(5), rtol=0, atol=0)
+
+
 def test_hcu_precision_entries_are_installed_without_boxing():
     from torch_fl import _build_config
     from torch_fl.native_host import vendor
@@ -134,6 +368,7 @@ def test_hcu_precision_entries_are_installed_without_boxing():
         "cat",
         "_softmax",
         "mean.dim",
+        "random_.from",
         "rsqrt",
     } <= {row["op"] for row in record["catalog"]}
     assert all(row["vendor"] == "hygon" for row in record["catalog"])
@@ -175,7 +410,7 @@ def test_hcu_reenabled_functional_routes_keep_aten_validation_and_aliasing():
     torch.testing.assert_close(result.cpu(), value.cpu())
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float64])
 @pytest.mark.parametrize(
     "memory_format",
     [torch.preserve_format, torch.contiguous_format, torch.channels_last],
@@ -225,6 +460,275 @@ def test_hcu_complex_randn_replays_the_explicit_generator(dtype):
     torch.testing.assert_close(
         actual.std(dim=0), torch.view_as_real(reference).std(dim=0), rtol=0, atol=0.075
     )
+
+
+@pytest.mark.parametrize(
+    "dtype,low,high",
+    [
+        (torch.bool, 0, 2),
+        (torch.uint8, 0, 17),
+        (torch.int8, -7, 11),
+        (torch.int16, -7, 11),
+        (torch.int32, -7, 11),
+        (torch.int64, -7, 11),
+        (torch.float16, -7, 11),
+        (torch.bfloat16, -7, 11),
+        (torch.float32, -7, 11),
+        (torch.float64, -7, 11),
+    ],
+)
+def test_hcu_bounded_random_writes_only_the_strided_output(dtype, low, high):
+    device = torch.device("flagos:0")
+    generator = torch.Generator(device=device).manual_seed(74)
+    storage = torch.zeros((257, 2), dtype=dtype).to(device)
+    output = storage[:, 1]
+    stream = torch.Stream(device=device)
+    with stream:
+        assert output.random_(low, high, generator=generator) is output
+    stream.synchronize()
+
+    samples = output.cpu()
+    assert samples.dtype == dtype
+    assert low <= samples.min().item() < samples.max().item() < high
+    if dtype.is_floating_point:
+        torch.testing.assert_close(samples, samples.trunc(), rtol=0, atol=0)
+    torch.testing.assert_close(storage[:, 0].cpu(), torch.zeros(257, dtype=dtype))
+
+
+@pytest.mark.parametrize(
+    "operator,parameters",
+    [("cauchy_", (0.0, 1.0)), ("log_normal_", (0.0, 1.0)), ("geometric_", (0.5,))],
+)
+def test_hcu_distributions_replay_the_explicit_generator_on_a_view(
+    operator, parameters
+):
+    device = torch.device("flagos:0")
+    generator = torch.Generator(device=device).manual_seed(74)
+    state = generator.get_state()
+    storage = torch.zeros((257, 2), device=device)
+    output = storage[:, 1]
+    draw = getattr(output, operator)
+    stream = torch.Stream(device=device)
+    with stream:
+        assert draw(*parameters, generator=generator) is output
+    stream.synchronize()
+    samples = output.cpu()
+    assert not torch.equal(generator.get_state(), state)
+    assert not torch.equal(samples, torch.zeros_like(samples))
+    torch.testing.assert_close(storage[:, 0].cpu(), torch.zeros(257))
+
+    generator.set_state(state)
+    with stream:
+        draw(*parameters, generator=generator)
+    stream.synchronize()
+    torch.testing.assert_close(output.cpu(), samples, rtol=0, atol=0)
+
+
+def test_hcu_binomial_broadcast_replays_the_explicit_generator():
+    device = torch.device("flagos:0")
+    generator = torch.Generator(device=device).manual_seed(74)
+    state = generator.get_state()
+    count = torch.tensor([[7.0], [13.0]], device=device)
+    probability = torch.tensor([[0.0, 0.4, 1.0]], device=device)
+    result = torch.binomial(count, probability, generator=generator)
+    assert result.device == device
+    samples = result.cpu()
+    assert samples.shape == (2, 3)
+    torch.testing.assert_close(samples[:, 0], torch.zeros(2))
+    torch.testing.assert_close(samples[:, 2], torch.tensor([7.0, 13.0]))
+    assert not torch.equal(generator.get_state(), state)
+
+    generator.set_state(state)
+    replay = torch.binomial(count, probability, generator=generator).cpu()
+    torch.testing.assert_close(samples, replay, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("low,high", [(0, 2**42), (-(2**52), 2**49), (-(2**63), None)])
+def test_hcu_wide_random_replays_the_explicit_generator(low, high):
+    device = torch.device("flagos", min(1, torch.flagos.device_count() - 1))
+    generator = torch.Generator(device=device).manual_seed(74)
+    state = generator.get_state()
+    random_from = getattr(torch.ops.aten.random_, "from")
+    output = torch.empty(4096, dtype=torch.int64, device=device)
+    assert random_from(output, low, high, generator=generator) is output
+    samples = output.cpu()
+    assert low <= samples.min().item() and samples.max().item() > 2**32
+    if high is not None:
+        assert samples.max().item() < high
+    assert not torch.equal(generator.get_state(), state)
+
+    generator.set_state(state)
+    random_from(output, low, high, generator=generator)
+    torch.testing.assert_close(output.cpu(), samples, rtol=0, atol=0)
+
+
+def test_hcu_bounded_randint_replays_the_default_generator():
+    device = torch.device("flagos:0")
+    state = torch.flagos.get_rng_state(device)
+    try:
+        explicit = torch.Generator(device=device).manual_seed(74)
+        torch.empty(257, dtype=torch.int64, device=device).random_(
+            -7, 11, generator=explicit
+        )
+        assert torch.equal(torch.flagos.get_rng_state(device), state)
+        samples = torch.randint(-7, 11, (257,), device=device).cpu()
+        assert not torch.equal(torch.flagos.get_rng_state(device), state)
+        torch.flagos.set_rng_state(state, device)
+        replay = torch.randint(-7, 11, (257,), device=device).cpu()
+        torch.testing.assert_close(samples, replay, rtol=0, atol=0)
+    finally:
+        torch.flagos.set_rng_state(state, device)
+
+
+def test_hcu_random_range_validation_preserves_generator_state():
+    device = torch.device("flagos:0")
+    generator = torch.Generator(device=device).manual_seed(74)
+    state = generator.get_state()
+    empty = torch.empty(0, dtype=torch.int64, device=device)
+    assert empty.random_(0, 2, generator=generator) is empty
+    with pytest.raises(RuntimeError, match="from=.*to="):
+        empty.random_(2, 1, generator=generator)
+    assert torch.equal(generator.get_state(), state)
+
+    output = torch.empty(1, dtype=torch.int64, device=device)
+    with pytest.raises(RuntimeError, match="Expected a flagos generator"):
+        output.random_(0, 2, generator=torch.Generator())
+    if torch.flagos.device_count() > 1:
+        other = torch.Generator(device="flagos:1")
+        with pytest.raises(RuntimeError, match="Expected a generator for flagos:0"):
+            output.random_(0, 2, generator=other)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_hcu_index_select_reads_producers_on_the_current_stream(dtype):
+    cpu = torch.arange(32, dtype=dtype).reshape(4, 8).t()
+    cpu_indices = torch.tensor([5, 0, 2], dtype=torch.int32)
+    value = cpu.to("flagos")
+    indices = cpu_indices.to("flagos")
+    stream = torch.Stream(device="flagos")
+    with stream:
+        selected = torch.index_select(value + 1, -2, indices + 1)
+        result = selected + 2
+    stream.synchronize()
+    expected = torch.index_select(cpu + 1, -2, cpu_indices + 1) + 2
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+def test_hcu_index_select_checks_bounds_and_handles_empty_indices():
+    value = torch.arange(4, dtype=torch.int32).to("flagos")
+    assert torch.index_select(
+        value, 0, torch.empty(0, dtype=torch.int64, device="flagos")
+    ).shape == (0,)
+    for index in (-1, 4):
+        with pytest.raises(IndexError, match="index out of range"):
+            torch.index_select(value, 0, torch.tensor([index], device="flagos"))
+
+
+def test_hcu_aminmax_out_preserves_strided_storage():
+    cpu = torch.arange(24, dtype=torch.int64).reshape(4, 6).t()
+    source = cpu.to("flagos")
+    lower_storage = torch.full((6, 2), -1, dtype=cpu.dtype, device="flagos")
+    upper_storage = torch.full((6, 2), -1, dtype=cpu.dtype, device="flagos")
+    lower, upper = lower_storage[:, 1], upper_storage[:, 1]
+    output = torch.aminmax(source, dim=-1, out=(lower, upper))
+    expected = torch.aminmax(cpu, dim=-1)
+    assert output.min is lower and output.max is upper
+    torch.testing.assert_close(lower.cpu(), expected.min)
+    torch.testing.assert_close(upper.cpu(), expected.max)
+    torch.testing.assert_close(lower_storage[:, 0].cpu(), torch.full((6,), -1))
+    torch.testing.assert_close(upper_storage[:, 0].cpu(), torch.full((6,), -1))
+
+
+def test_hcu_aminmax_out_resizes_scalar_reductions():
+    cpu = torch.arange(24, dtype=torch.int64).reshape(4, 6)
+    source = cpu.to("flagos")
+    lower = torch.empty(0, device="flagos", dtype=cpu.dtype)
+    upper = torch.empty_like(lower)
+    torch.aminmax(source, keepdim=True, out=(lower, upper))
+    expected = torch.aminmax(cpu, keepdim=True)
+    torch.testing.assert_close(lower.cpu(), expected.min)
+    torch.testing.assert_close(upper.cpu(), expected.max)
+
+
+@pytest.mark.parametrize("cpu_index", [False, True])
+def test_hcu_index_fill_handles_strided_negative_and_repeated_indices(cpu_index):
+    cpu = torch.arange(24, dtype=torch.int64).reshape(4, 6)
+    reference = cpu.t()
+    result = cpu.to("flagos").t()
+    store = torch.tensor([-1, 75, 0, 75, 0, 75])
+    index = store[::2]
+    device_index = index if cpu_index else store.to("flagos")[::2]
+    pointer = result.data_ptr()
+    stream = torch.Stream(device="flagos")
+    with stream:
+        assert result.index_fill_(-1, device_index, -11) is result
+    stream.synchronize()
+
+    reference.index_fill_(-1, index, -11)
+    assert result.data_ptr() == pointer
+    torch.testing.assert_close(result.cpu(), reference)
+
+
+def test_hcu_index_fill_accepts_scalar_inputs_and_tensor_values():
+    reference = torch.tensor(3, dtype=torch.int64)
+    result = reference.to("flagos")
+    index = torch.tensor(0)
+    value = torch.tensor(17, dtype=torch.int64)
+    assert result.index_fill_(0, index.to("flagos"), value.to("flagos")) is result
+    reference.index_fill_(0, index, value)
+    torch.testing.assert_close(result.cpu(), reference)
+
+
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_hcu_index_fill_preserves_complex_components(dtype):
+    cpu = torch.arange(15).reshape(3, 5).to(dtype) + 2j
+    reference = cpu.t()
+    result = cpu.to("flagos").t()
+    index = torch.tensor([-3, 1])
+    assert result.index_fill_(1, index.to("flagos"), -1 + 7j) is result
+    reference.index_fill_(1, index, -1 + 7j)
+    torch.testing.assert_close(result.cpu(), reference)
+
+
+def test_hcu_index_fill_rejects_overflow_without_changing_storage():
+    cpu = torch.arange(5, dtype=torch.int8)
+    result = cpu.to("flagos")
+    with pytest.raises(RuntimeError, match="overflow"):
+        result.index_fill_(0, torch.tensor([1], device="flagos"), 256)
+    torch.testing.assert_close(result.cpu(), cpu)
+
+
+def test_hcu_advanced_index_out_preserves_strided_storage():
+    cpu = torch.arange(60, dtype=torch.float64).reshape(3, 4, 5)
+    rows = torch.tensor([-1, 0])
+    columns = torch.tensor([[4], [1]])
+    out = torch.empty((4, 2, 2), dtype=cpu.dtype, device="flagos").permute(1, 2, 0)
+    pointer = out.data_ptr()
+    stride = out.stride()
+    result = torch.ops.aten.index.Tensor_out(
+        cpu.to("flagos"), [rows, None, columns.to("flagos")], out=out
+    )
+    assert result is out and result.data_ptr() == pointer
+    assert result.stride() == stride
+    torch.testing.assert_close(result.cpu(), cpu[rows, :, columns], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_hcu_complex_index_select_and_equal_preserve_both_components(dtype):
+    real = torch.arange(12, dtype=dtype).reshape(3, 4)
+    cpu = torch.complex(real, -real).t()
+    value = cpu.to("flagos")
+    indices = torch.tensor([2, 0, 2])
+    selected = torch.index_select(value, 0, indices.to("flagos"))
+    expected = torch.index_select(cpu, 0, indices)
+    assert torch.equal(selected, expected.to("flagos"))
+    assert not torch.equal(
+        selected, cpu.conj().index_select(0, indices).resolve_conj().to("flagos")
+    )
+    assert not torch.equal(value, real.t().to("flagos"))
+    real_value = torch.complex(real, torch.zeros_like(real)).to("flagos")
+    assert torch.equal(real_value, real.to("flagos"))
+    torch.testing.assert_close(selected.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
