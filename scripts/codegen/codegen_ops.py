@@ -2164,6 +2164,11 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        elif op == "abs":
+            prelude += (
+                "  if (self.scalar_type() == at::kComplexFloat || self.scalar_type() == at::kComplexDouble)\n"
+                "    return FlagGemsComplexAbs(self);\n"
+            )
         elif op == "add.Tensor":
             prelude += (
                 "#if defined(USE_DCU) || defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_ILUVATAR)\n"
@@ -4275,6 +4280,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 '#include "ops.h"', '#include "ops.h"\n' + native_include, 1
             )
     for op, category, keywords in (
+        ("abs", "functional_pure", set()),
         ("add.Tensor", "functional_pure", {"alpha"}),
         ("mse_loss_backward", "functional_pure", set()),
         ("leaky_relu", "functional_pure", set()),
@@ -4385,6 +4391,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         host = (
             "flag_gems."
             + {
+                "abs": "abs",
                 "add.Tensor": "add",
                 "mse_loss_backward": "mse_loss_backward",
                 "leaky_relu": "leaky_relu",
