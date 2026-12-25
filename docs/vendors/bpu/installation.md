@@ -1,6 +1,6 @@
 # BPU (D-Robotics RDK) Installation
 
-The BPU platform provides **runtime acceleration only** — native device memory and streams, graph-level compilation through `torch.compile`, and a separate prebuilt-HBM LLM runtime. Eager operators execute on the CPU via fallback.
+The D-Robotics BPU backend supports native device memory and streams, selected eager operators, graph compilation through `torch.compile`, and inference with prebuilt `.hbm` models.
 
 ## Supported Target
 
@@ -26,7 +26,7 @@ No SDK root configuration is needed — the runtime ships at standard system pat
 
 The BPU backend provides three distinct execution paths:
 
-1. **Eager CPU fallback:** Individual operators on flagos tensors execute on the CPU. No per-operator BPU kernels exist because the BPU executes whole compiled graphs, not single ops.
+1. **Eager operators:** Set `FLAGOS_BPU_OPLIB` to the directory containing compiled single-operator `.hbm` files. Matching operations run on the BPU. Without a matching artifact, the operation falls back to the CPU.
 
 2. **Graph acceleration via `torch.compile`:** Traced graphs compile to `.hbm` artifacts through hbdk4 and execute on the BPU. Quantization (int8 Q/DQ insertion) is applied by default to move convolution and pooling work onto the device.
 
