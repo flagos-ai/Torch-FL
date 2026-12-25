@@ -617,6 +617,7 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other,
 T_BINARY_ALPHA = (
     """\
 at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {{
+  at::native::alpha_check(at::result_type(self, other), alpha);
 {host_scalar_route}  if (!musa_ops::{dtype_pred}(self.scalar_type()) ||
       !musa_ops::{dtype_pred}(other.scalar_type())) {{
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
@@ -784,6 +785,7 @@ T_BINARY_ALPHA_INPLACE = (
     """\
 at::Tensor& {kernel}(at::Tensor& self, const at::Tensor& other,
                     const at::Scalar& alpha) {{
+  at::native::alpha_check(at::result_type(self, other), alpha);
   if (!musa_ops::{dtype_pred}(self.scalar_type()) ||
       !musa_ops::{dtype_pred}(other.scalar_type())) {{
     auto cpu = self.cpu();
@@ -2632,10 +2634,27 @@ T_SORT = """\
     const at::Tensor& self,{stable_param}
     int64_t dim,
     bool descending) {{
-  if (!musa_ops::{dtype_pred}(self.scalar_type())) {{
+  const auto strides = self.is_non_overlapping_and_dense()
+      ? self.strides().vec()
+      : at::infer_dense_strides(self.sizes(), self.strides());
+  if (self.numel() == 0) {{
+    at::maybe_wrap_dim(dim, self.dim());
+    return {{at::empty_strided(self.sizes(), strides, self.options()),
+            at::empty_strided(self.sizes(), strides, self.options().dtype(at::kLong))}};
+  }}
+  auto restore_layout = [&](const at::Tensor& tensor) {{
+    if (tensor.device() == self.device() && tensor.strides().equals(strides)) {{
+      return tensor;
+    }}
+    auto out = at::empty_strided(tensor.sizes(), strides, tensor.options().device(self.device()));
+    out.copy_(tensor);
+    return out;
+  }};
+
+  if (self.scalar_type() == at::kBool ||
+      !musa_ops::{dtype_pred}(self.scalar_type())) {{
     auto r = at::{at_op}(self.cpu(),{stable_cpu_arg} dim, descending);
-    return std::make_tuple(
-        std::get<0>(r).to(self.device()), std::get<1>(r).to(self.device()));
+    return {{restore_layout(std::get<0>(r)), restore_layout(std::get<1>(r))}};
   }}
   int64_t d = dim < 0 ? dim + self.dim() : dim;
   auto self_c = self.contiguous();
@@ -2653,7 +2672,8 @@ T_SORT = """\
       "{at_op}", self,
       op.Run(_mudnn_h, t_values.get(), t_indices.get(), t_self.get(),
              musa_ops::MudnnWorkspaceFor(values)));
-  return std::make_tuple(values, indices);
+
+  return {{restore_layout(values), restore_layout(indices)}};
 }}
 
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kMthreads, {kernel})
@@ -3088,6 +3108,7 @@ FILE_HEADER = """\
 #include <ATen/ops/cross_entropy_loss_compositeimplicitautograd_dispatch.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/mul_compositeexplicitautograd_dispatch.h>
+#include <ATen/native/BinaryOps.h>
 #include <ATen/ops/result_type.h>
 #include <ATen/ops/view_as_complex_native.h>
 #include <ATen/ops/view_as_real_native.h>
