@@ -1231,3 +1231,13 @@ def test_aminmax_global_out_supports_aliased_outputs():
     assert returned[0] is output
     assert returned[1] is output
     torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_reciprocal_preserves_float32_values():
+    host = torch.linspace(0.1, 3.1, 257, dtype=torch.float32)
+    source = host.to("flagos:0")
+    actual = source.reciprocal()
+    assert actual.device == source.device
+    assert actual.dtype == host.dtype
+    torch.testing.assert_close(actual.cpu(), host.reciprocal(), rtol=2e-7, atol=0)

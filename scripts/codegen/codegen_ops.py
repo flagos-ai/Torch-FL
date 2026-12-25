@@ -1758,6 +1758,29 @@ def gen_flaggems_python_kernel(
                 "    return result;\n"
                 "#endif\n"
             )
+        if op in ("reciprocal", "reciprocal_"):
+            prelude += (
+                "#if defined(USE_DCU)\n  if (self.scalar_type() == at::kDouble) {\n"
+            )
+            if op == "reciprocal":
+                prelude += (
+                    "    if (self.numel() == 0) return at::empty(self.sizes(), self.options());\n"
+                    "    auto out = at::empty_strided(self.sizes(),\n"
+                    "        at::infer_dense_strides(self.sizes(), self.strides()), self.options());\n"
+                )
+            else:
+                prelude += (
+                    "    at::assert_no_internal_overlap(self);\n"
+                    "    if (self.numel() == 0) return self;\n"
+                    "    auto& out = self;\n"
+                )
+            prelude += (
+                "    // The pinned reciprocal narrows to FP32. Two Double tensor loads avoid that cast.\n"
+                "    const auto one = at::ones({}, self.options());\n"
+                "    return DivOutKernelPython(one, self, out);\n"
+                "  }\n"
+                "#endif\n"
+            )
         if op == "neg":
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
@@ -3846,6 +3869,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         "#include <ATen/MemoryOverlap.h>",
         "#include <ATen/core/LegacyTypeDispatch.h>",
         "#include <ATen/ops/empty.h>",
+        "#include <ATen/ops/empty_strided.h>",
+        "#include <ATen/ops/ones.h>",
         "#include <cmath>",
         "#include <limits>",
     ):
@@ -3988,6 +4013,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("linalg_ldl_factor_ex", "tuple_return", {"hermitian", "check_errors"}),
         ("pow.Scalar", "functional_pure", set()),
         ("pow.Tensor_Scalar", "functional_pure", set()),
+        ("reciprocal_", "inplace", set()),
         ("reciprocal", "functional_pure", set()),
         ("rsqrt", "functional_pure", set()),
         ("silu", "functional_pure", set()),
@@ -4079,6 +4105,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "linalg_ldl_factor_ex": "ldl_factor_ex",
                 "pow.Scalar": "pow_scalar",
                 "pow.Tensor_Scalar": "pow_tensor_scalar",
+                "reciprocal_": "reciprocal_",
                 "reciprocal": "reciprocal",
                 "rsqrt": "rsqrt",
                 "silu": "silu",
@@ -4980,6 +5007,8 @@ def main():
         "#include <ATen/core/LegacyTypeDispatch.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
         "#include <ATen/ops/empty.h>",
+        "#include <ATen/ops/empty_strided.h>",
+        "#include <ATen/ops/ones.h>",
         "#include <ATen/ops/logsumexp_native.h>",
         "#include <cmath>",
         "#include <limits>",
