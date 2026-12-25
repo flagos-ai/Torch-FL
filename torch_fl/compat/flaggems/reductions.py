@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Indexed reductions with ATen's first-NaN and first-extremum semantics."""
+"""FlagGems reductions with ATen-compatible edge behavior."""
 
 import math
 import operator
@@ -12,6 +12,9 @@ import triton.language as tl
 from flag_gems import runtime
 
 from torch_fl import flagos
+
+
+__all__ = ("argmin", "max_dim", "min_dim")
 
 
 @triton.jit
@@ -247,7 +250,7 @@ def _launch(
             largest_offset = rows * width - 1
 
 
-def _reduce(inp, dim, keepdim, *, minimum, return_values, op, return_indices=True):
+def _reduce(inp, dim, keepdim, *, minimum, return_values, op):
     rank = inp.ndim
     if dim is None:
         row_shape = row_strides = ()
@@ -302,32 +305,17 @@ def _reduce(inp, dim, keepdim, *, minimum, return_values, op, return_indices=Tru
             minimum=minimum,
             write_values=return_values,
         )
-        if narrow_indices and return_indices:
+        if narrow_indices:
             indices = indices.to(torch.int64)
-    if not return_indices:
-        return values
     return (values, indices) if return_values else indices
+
+
+def argmax(inp, dim, keepdim=False):
+    return _reduce(inp, dim, keepdim, minimum=False, return_values=False, op="argmax")
 
 
 def argmin(inp, dim=None, keepdim=False):
     return _reduce(inp, dim, keepdim, minimum=True, return_values=False, op="argmin")
-
-
-def amin(inp, dims, output_shape):
-    # The wrapper passes validated axes in ascending order. Reduce the
-    # innermost axes first and retain their size-one slots until the last view.
-    axes = (None,) if len(dims) == inp.ndim else reversed(dims)
-    for dim in axes:
-        inp = _reduce(
-            inp,
-            dim,
-            keepdim=True,
-            minimum=True,
-            return_values=True,
-            op="amin",
-            return_indices=False,
-        )
-    return inp.view(output_shape)
 
 
 def max_dim(inp, dim, keepdim=False):
@@ -336,3 +324,41 @@ def max_dim(inp, dim, keepdim=False):
 
 def min_dim(inp, dim, keepdim=False):
     return _reduce(inp, dim, keepdim, minimum=True, return_values=True, op="min")
+
+
+@triton.jit
+def _logsumexp_tile(
+    inp, out, width: tl.constexpr, tiles: tl.constexpr, block: tl.constexpr
+):
+    program = tl.program_id(0)
+    row = program // tiles
+    column = (program % tiles) * block + tl.arange(0, block)
+    value = tl.load(inp + row * width + column)
+    value = value.to(tl.float32)
+    maximum = tl.max(value, axis=0)
+    shift = tl.where(tl.abs(maximum) == float("inf"), 0.0, maximum)
+    total = tl.sum(tl.exp(value - shift), axis=0)
+    tl.store(out + program, tl.log(total) + shift)
+
+
+def logsumexp_inner(inp):
+    """Reduce packed FP32 rows in bounded tiles, including nonfinite values."""
+    rows, width = inp.shape
+    inp = inp.contiguous()
+    with flagos.device(inp.device):
+        while True:
+            block = min(triton.next_power_of_2(width), 1024)
+            tiles = triton.cdiv(width, block)
+            padded_width = tiles * block
+            if padded_width != width:
+                # The XPU compiler can miscompute a reduction with a masked
+                # tail. Padding gives each launched tile a full set of inputs.
+                padding = torch.empty(
+                    (rows, padded_width - width), device=inp.device, dtype=inp.dtype
+                ).fill_(float("-inf"))
+                inp = torch.cat((inp, padding), dim=1)
+            values = torch.empty((rows, tiles), device=inp.device, dtype=torch.float32)
+            _logsumexp_tile[(rows * tiles,)](inp, values, padded_width, tiles, block)
+            if tiles == 1:
+                return values.squeeze(1)
+            inp, width = values, tiles

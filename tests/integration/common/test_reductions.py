@@ -3,6 +3,7 @@
 
 """Test reductions against the same PyTorch reference on each device."""
 
+import math
 import os
 import subprocess
 import sys
@@ -27,6 +28,66 @@ def test_empty_mean_keeps_reduction_shape(dim):
 
 DEVICE = torch.device("flagos:0")
 OPERATORS = {"argmin": "argmin", "max": "max.dim", "min": "min.dim"}
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("width,k", [(100, 100), (100, 7), (128, 128), (257, 65)])
+@pytest.mark.parametrize("largest", [True, False])
+def test_topk_infinite_ties_use_real_indices(width, k, largest):
+    host = torch.full((1, width), -math.inf if largest else math.inf)
+    host[0, :3] = torch.tensor([0.3, 2.0, 1.0])
+    values, indices = host.to(DEVICE).topk(k, largest=largest)
+    assert values.device == indices.device == DEVICE
+    assert indices.dtype == torch.long and indices.shape == (1, k)
+    # Tied elements may appear in any order. Each index must name a real lane.
+    ids = indices.cpu()
+    assert ((ids >= 0) & (ids < width)).all()
+    assert ids.unique().numel() == k
+    torch.testing.assert_close(values.cpu(), host.gather(1, ids))
+    torch.testing.assert_close(values.cpu(), host.topk(k, largest=largest).values)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.bool, torch.uint8])
+def test_empty_any_reduction_identity(dtype):
+    host = torch.empty((2, 0, 3), dtype=dtype)
+    data = host.to(DEVICE)
+    for kwargs in ({}, {"dim": -2}, {"dim": (0, 1), "keepdim": True}, {"dim": ()}):
+        result = data.any(**kwargs)
+        assert result.device == DEVICE
+        torch.testing.assert_close(result.cpu(), host.any(**kwargs))
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("shape", [(0,), (2, 0), (2, 0, 3)])
+def test_empty_nonzero_rank(shape):
+    host = torch.empty(shape, dtype=torch.bool)
+    result = host.to(DEVICE).nonzero()
+    assert result.device == DEVICE
+    torch.testing.assert_close(result.cpu(), host.nonzero())
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("stable", [False, True])
+def test_empty_sort_dimension(stable):
+    host = torch.empty((2, 0), dtype=torch.long)
+    result = host.to(DEVICE).sort(stable=stable)
+    for actual, expected in zip(result, host.sort(stable=stable), strict=True):
+        assert actual.device == DEVICE
+        torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("transpose", [False, True])
+def test_full_min_preserves_multidimensional_values(transpose):
+    host = torch.arange(-12, 12, dtype=torch.float32).reshape(4, 6) / 4
+    device = host.to(DEVICE)
+    if transpose:
+        host = host.T
+        device = device.T
+    actual = device.min()
+    assert actual.device == DEVICE
+    torch.testing.assert_close(actual.cpu(), host.min(), rtol=0, atol=0)
 
 
 def _assert_reduction(op, input_cpu, dim, keepdim=False, *, transpose=False):
@@ -112,6 +173,144 @@ def test_indexed_reduction(op):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "shape,dim,keepdim",
+    [
+        ((32, 5, 3), 1, False),
+        ((2, 127, 3), -2, True),
+        ((5, 2, 3), 0, False),
+        ((2, 3, 5), -1, False),
+        ((2, 5, 1, 1), 1, True),
+        ((2, 128, 3), 1, False),
+        ((2, 129, 3), 1, False),
+    ],
+)
+def test_argmax_reduction_width_and_axis(shape, dim, keepdim):
+    host = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+    expected = torch.argmax(host, dim=dim, keepdim=keepdim)
+    actual = torch.argmax(host.to(DEVICE), dim=dim, keepdim=keepdim)
+    assert actual.device == DEVICE
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_argmax_first_tie_on_strided_view():
+    storage = torch.tensor(
+        [
+            [[1, 6, 2, 6, 0], [5, 2, 5, 1, 3], [-6, -6, -6, -6, -6]],
+            [[3, 3, 1, 2, 0], [1, 9, 9, -2, 5], [3, 0, 1, 4, 4]],
+        ],
+        dtype=torch.float32,
+    )
+    host = storage.transpose(1, 2)
+    data = storage.to(DEVICE).as_strided(host.shape, host.stride())
+    assert not data.is_contiguous()
+    expected = torch.argmax(host, dim=-2, keepdim=True)
+    actual = torch.argmax(data, dim=-2, keepdim=True)
+    assert actual.device == DEVICE
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("shape", [(0, 16, 128), (2, 16, 0)])
+def test_mean_empty_input(shape):
+    inputs = torch.empty(shape, dtype=torch.float32)
+    expected = inputs.mean(-1, keepdim=True)
+    result = inputs.to(DEVICE).mean(-1, keepdim=True)
+    assert result.device == DEVICE
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
+@pytest.mark.parametrize("dim,keepdim", [(0, False), (-1, True)])
+def test_sum_scalar_explicit_dimension(dtype, dim, keepdim):
+    host = torch.tensor(3, dtype=dtype)
+    device = host.to(DEVICE)
+    result = torch.sum(device, dim=dim, keepdim=keepdim)
+    expected = torch.sum(host, dim=dim, keepdim=keepdim)
+    assert result.device == DEVICE
+    assert result.shape == expected.shape
+    torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+
+    out = torch.empty(0, dtype=dtype, device=DEVICE)
+    expected_out = torch.empty(0, dtype=dtype)
+    torch.sum(host, dim=dim, keepdim=keepdim, out=expected_out)
+    actual_out = torch.sum(device, dim=dim, keepdim=keepdim, out=out)
+    assert actual_out is out
+    assert out.device == DEVICE
+    assert out.shape == expected_out.shape
+    torch.testing.assert_close(out.cpu(), expected_out, atol=0, rtol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("inplace", [False, True])
+def test_scatter_add_expanded_index(inplace):
+    rows, columns = 16, 12
+    inputs = torch.full((rows + 2, columns), 0.5, dtype=torch.bfloat16)
+    source = torch.full((rows, columns), 0.25, dtype=inputs.dtype)
+    storage = torch.zeros(rows * columns, dtype=torch.long)
+    storage[:rows] = torch.arange(1, rows + 1)
+    index = storage[:rows].view(rows, 1).expand_as(source)
+    device_index = storage.to(DEVICE)[:rows].view(rows, 1).expand_as(source)
+    assert device_index.stride() == (1, 0)
+    expected = inputs.scatter_add(0, index, source)
+
+    destination = inputs.to(DEVICE)
+    operation = destination.scatter_add_ if inplace else destination.scatter_add
+    result = operation(0, device_index, source.to(DEVICE))
+    assert result.device == DEVICE
+    assert result.dtype == inputs.dtype
+    assert (result is destination) == inplace
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        destination.cpu(), expected if inplace else inputs, rtol=0, atol=0
+    )
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dim", [1, -1])
+@pytest.mark.parametrize(
+    "dtype,rtol,atol", [(torch.float32, 1e-5, 1e-6), (torch.float16, 1e-3, 1e-3)]
+)
+def test_softmax_values_and_gradients_on_strided_views(dim, dtype, rtol, atol):
+    def strided_view(tensor, device):
+        storage = tensor.permute(0, 3, 1, 2).contiguous()
+        logical = storage.permute(0, 2, 3, 1)
+        return storage.to(device).as_strided(logical.shape, logical.stride())
+
+    generator = torch.Generator(device="cpu").manual_seed(771)
+    source = torch.randn((2, 5, 5, 4), dtype=dtype, generator=generator)
+    weights = torch.arange(source.numel(), dtype=torch.float32).reshape(source.shape)
+    weights = (weights / source.numel()).to(dtype)
+    host = strided_view(source, "cpu").requires_grad_()
+    data = strided_view(source, DEVICE).requires_grad_()
+    host_weights = strided_view(weights, "cpu")
+    device_weights = strided_view(weights, DEVICE)
+    assert data.stride() == (100, 5, 1, 25)
+    assert device_weights.stride() == host_weights.stride()
+
+    expected = torch.softmax(host, dim=dim)
+    actual = torch.softmax(data, dim=dim)
+    assert actual.device == DEVICE
+    assert actual.stride() == expected.stride()
+    torch.testing.assert_close(actual.cpu(), expected, rtol=rtol, atol=atol)
+
+    reference_grad = torch.autograd.grad(expected, host, host_weights)[0]
+    grad = torch.autograd.grad(actual, data, device_weights)[0]
+    assert grad.device == DEVICE
+    torch.testing.assert_close(grad.cpu(), reference_grad, rtol=rtol, atol=atol)
+
+    saved = strided_view(expected.detach(), DEVICE)
+    assert not saved.is_contiguous()
+    direct_grad = torch.ops.aten._softmax_backward_data.default(
+        device_weights, saved, dim, source.dtype
+    )
+    assert direct_grad.device == DEVICE
+    torch.testing.assert_close(direct_grad.cpu(), reference_grad, rtol=rtol, atol=atol)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64, torch.bool, torch.float32])
 def test_amin_preserves_dtype_across_reduction_axes(dtype):
     storage = torch.arange(1, 25, dtype=torch.int64).reshape(2, 3, 4)
@@ -181,38 +380,3 @@ def test_amin_splits_the_gradient_between_equal_minima():
     (actual_grad,) = torch.autograd.grad(actual, data, weights.to(DEVICE))
     assert actual_grad.device == DEVICE
     torch.testing.assert_close(actual_grad.cpu(), expected_grad, rtol=0, atol=0)
-
-
-@pytest.mark.anyplatform
-@pytest.mark.parametrize("shape", [(0, 16, 128), (2, 16, 0)])
-def test_mean_empty_input(shape):
-    inputs = torch.empty(shape, dtype=torch.float32)
-    expected = inputs.mean(-1, keepdim=True)
-    result = inputs.to(DEVICE).mean(-1, keepdim=True)
-    assert result.device == DEVICE
-    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0, equal_nan=True)
-
-
-@pytest.mark.anyplatform
-@pytest.mark.parametrize("inplace", [False, True])
-def test_scatter_add_expanded_index(inplace):
-    rows, columns = 16, 12
-    inputs = torch.full((rows + 2, columns), 0.5, dtype=torch.bfloat16)
-    source = torch.full((rows, columns), 0.25, dtype=inputs.dtype)
-    storage = torch.zeros(rows * columns, dtype=torch.long)
-    storage[:rows] = torch.arange(1, rows + 1)
-    index = storage[:rows].view(rows, 1).expand_as(source)
-    device_index = storage.to(DEVICE)[:rows].view(rows, 1).expand_as(source)
-    assert device_index.stride() == (1, 0)
-    expected = inputs.scatter_add(0, index, source)
-
-    destination = inputs.to(DEVICE)
-    operation = destination.scatter_add_ if inplace else destination.scatter_add
-    result = operation(0, device_index, source.to(DEVICE))
-    assert result.device == DEVICE
-    assert result.dtype == inputs.dtype
-    assert (result is destination) == inplace
-    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
-    torch.testing.assert_close(
-        destination.cpu(), expected if inplace else inputs, rtol=0, atol=0
-    )

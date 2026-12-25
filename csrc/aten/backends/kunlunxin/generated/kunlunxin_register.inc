@@ -30,6 +30,7 @@
   m.impl("_standard_gamma", WrapperPrivStandardGamma);
   m.impl("add.Tensor", WrapperAddTensor);
   m.impl("add_.Tensor", WrapperAddInplaceTensor);
+  m.impl("addmm", WrapperAddmm);
   m.impl("argmax", WrapperArgmax);
   m.impl("argmax.out", WrapperArgmaxOut);
   m.impl("bernoulli", WrapperBernoulli);
