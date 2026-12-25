@@ -46,6 +46,19 @@ def test_native_host_routes_keep_ordinary_and_optional_precision_configs():
     assert "mm = flaggems; BFloat16:nvidia\n" in text
 
 
+def test_flat_bf16_median_uses_sdk_with_or_without_precision_kernels():
+    registration = load_codegen("codegen_flaggems_register")
+    generator = load_codegen("gen_vendor_confs")
+    base = registration.conf_routes("nvidia")
+    assert base["median"] == "flaggems"
+    for enabled in (False, True):
+        text = generator.render_native_host_config(
+            "nvidia", base, vendor_kernels=enabled
+        )
+        assert "median = flaggems; BFloat16:nvidia\n" in text.splitlines(keepends=True)
+        assert "median.dim = flaggems\n" in text.splitlines(keepends=True)
+
+
 def test_native_host_claims_do_not_duplicate_an_existing_nvidia_wrapper():
     registration = load_codegen("codegen_flaggems_register")
     text = registration.render_native_hosts(

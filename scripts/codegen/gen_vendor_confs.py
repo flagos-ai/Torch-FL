@@ -4346,9 +4346,12 @@ def render_native_host_config(
             text, platform, policy=NATIVE_SDK_PRECISION[platform]
         )
     elif platform == "nvidia":
-        from native_host_policy import render_config_routes
+        from native_host_policy import precision_policy, render_config_routes
 
-        text = render_config_routes(text, platform)
+        policy = precision_policy(platform)
+        # CUB is built into the Native Host SDK even without optional precision kernels.
+        policy["operators"].append({"op": "median", "dtypes": ["BFloat16"]})
+        text = render_config_routes(text, platform, policy=policy)
     elif platform == "ascend":
         from native_host_policy import precision_policy, render_config_routes
 

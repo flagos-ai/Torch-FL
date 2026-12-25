@@ -17,6 +17,7 @@
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 #include <cuda_bf16.h>
+#include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_reduce.cuh>
 #include <cub/device/device_segmented_reduce.cuh>
 #include <cub/version.cuh>
@@ -1024,7 +1025,47 @@ std::tuple<at::Tensor, at::Tensor> IndexedExtremeDim(
   return {values, indices};
 }
 
+// CUB orders floating-point keys by transformed bits. A negative NaN sorts
+// first and a positive NaN last. ATen propagates either sign of NaN.
+__global__ void SelectMedian(const __nv_bfloat16* sorted, int64_t count, __nv_bfloat16* out) {
+  if (count == 0) {
+    *out = __float2bfloat16(CUDART_NAN_F);
+    return;
+  }
+  const auto first = sorted[0];
+  const auto last = sorted[count - 1];
+  *out = __hisnan(first) ? first : (__hisnan(last) ? last : sorted[(count - 1) / 2]);
+}
+
 }  // namespace
+
+at::Tensor MedianBFloat16(const at::Tensor& input) {
+  TORCH_CHECK(input.scalar_type() == at::kBFloat16, "NVIDIA median expects BFloat16");
+  const c10::DeviceGuard guard(input.device());
+  auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(input.device().index()));
+  const auto count = input.numel();
+  auto output = at::empty({}, input.options());
+  auto* result = reinterpret_cast<__nv_bfloat16*>(output.data_ptr<at::BFloat16>());
+  if (count == 0) {
+    SelectMedian<<<1, 1, 0, stream>>>(nullptr, 0, result);
+  } else {
+    const auto flat = input.contiguous();
+    const auto* keys = reinterpret_cast<const __nv_bfloat16*>(flat.const_data_ptr<at::BFloat16>());
+    auto buffer = at::empty({count}, input.options());
+    auto* sorted = reinterpret_cast<__nv_bfloat16*>(buffer.data_ptr<at::BFloat16>());
+    size_t bytes = 0;
+    CheckCuda(cub::DeviceRadixSort::SortKeys(nullptr, bytes, keys, sorted, count, 0, 16, stream),
+              "median workspace");
+    auto workspace = at::empty({static_cast<int64_t>(std::max(size_t{1}, bytes))},
+                               input.options().dtype(at::kByte));
+    CheckCuda(cub::DeviceRadixSort::SortKeys(workspace.data_ptr(), bytes, keys, sorted,
+                                             count, 0, 16, stream),
+              "median sort");
+    SelectMedian<<<1, 1, 0, stream>>>(sorted, count, result);
+  }
+  CheckCuda(cudaGetLastError(), "median selection");
+  return output;
+}
 
 std::tuple<at::Tensor, at::Tensor> MaxDim(const at::Tensor& input, int64_t dim, bool keepdim) {
   return IndexedExtremeDim<false>(input, dim, keepdim, "max()");

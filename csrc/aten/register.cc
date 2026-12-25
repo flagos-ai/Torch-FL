@@ -102,6 +102,8 @@ REGISTER_IMPL_TO_DISPATCHER(MaxDimFn, max_dim_dispatcher, Backend::kNvidia,
                             ::flagos::nvidia::MaxDim)
 REGISTER_IMPL_TO_DISPATCHER(MinDimFn, min_dim_dispatcher, Backend::kNvidia,
                             ::flagos::nvidia::MinDim)
+REGISTER_IMPL_TO_DISPATCHER(MedianFn, median_dispatcher, Backend::kNvidia,
+                            ::flagos::nvidia::MedianBFloat16)
 REGISTER_IMPL_TO_DISPATCHER(ArgminFn, argmin_dispatcher, Backend::kNvidia,
                             ::flagos::nvidia::ArgMin)
 REGISTER_IMPL_TO_DISPATCHER(ViewAsComplexFn, view_as_complex_dispatcher,
