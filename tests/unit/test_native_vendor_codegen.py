@@ -41,7 +41,11 @@ def test_committed_entries_match_published_schemas(generator, vendor):
 def test_conf_dtype_routes_match_generated_vendor_capabilities(generator, vendor):
     conf = (ROOT / f"torch_fl/configs/backends_{vendor}.conf").read_text()
     outputs, catalog = generator.render(generator.load_policy(vendor))
-    native_composite = {row["op"] for row in catalog if "composite" in row}
+    native_only = {
+        row["op"]
+        for row in catalog
+        if "composite" in row or row["family"] == "random_from"
+    }
     claims = outputs[
         generator.ENTRY_PATH.with_name(f"register_native_vendor_{vendor}.inc")
     ]
@@ -51,7 +55,7 @@ def test_conf_dtype_routes_match_generated_vendor_capabilities(generator, vendor
         if assignment and ";" in value:
             base, clause = value.split(";", 1)
             dtypes, backend = clause.strip().split(":")
-            if name.strip() in native_composite:
+            if name.strip() in native_only:
                 assert base.strip() == "none"
                 assert f'm.impl("{name.strip()}",' in claims
             else:

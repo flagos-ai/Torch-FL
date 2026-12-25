@@ -14,6 +14,8 @@
 #include <flagos.h>
 
 #include <cstdint>
+#include <optional>
+#include <tuple>
 #include <vector>
 
 namespace at::native::flagos {
@@ -181,9 +183,32 @@ bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs);
 // ATen's logical AND identity for reductions of a dense empty tensor.
 at::Tensor EmptyAll(const at::Tensor& self, at::OptionalIntArrayRef dims,
                     bool keepdim);
+// Device composition for the ATen fused LSTM cell workspace contract.
+std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellForward(
+    const at::Tensor& input_gates, const at::Tensor& hidden_gates,
+    const at::Tensor& cx, const std::optional<at::Tensor>& input_bias,
+    const std::optional<at::Tensor>& hidden_bias);
+std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellBackward(
+    const std::optional<at::Tensor>& grad_hy,
+    const std::optional<at::Tensor>& grad_cy, const at::Tensor& cx,
+    const at::Tensor& cy, const at::Tensor& workspace, bool has_bias);
 
 bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
                     int64_t rank, at::Tensor& result);
+
+// Preserve FP32 saved statistics for empty low-precision inputs with FP32
+// affine parameters. An undefined output leaves the regular provider path.
+std::tuple<at::Tensor, at::Tensor, at::Tensor> TryEmptyMixedLayerNorm(
+    const at::Tensor& input, at::IntArrayRef normalized_shape,
+    const std::optional<at::Tensor>& weight,
+    const std::optional<at::Tensor>& bias);
+#if defined(FLAGOS_HAS_MCBLAS)
+at::Tensor TryMetaXTf32(const at::Tensor& lhs, const at::Tensor& rhs, int rank,
+                       const at::Tensor* bias = nullptr, const at::Scalar& beta = 0,
+                       const at::Scalar& alpha = 1);
+at::Tensor MetaXDoubleBmm(const at::Tensor& lhs, const at::Tensor& rhs,
+                          at::Tensor* out);
+#endif
 
 // Native MetaX FP32 outer products honor the caller's TF32 policy using the
 // published pointwise kernels. Other builds/contracts retain their bmm path.
@@ -192,6 +217,9 @@ bool TryNativeHostBmmOuterProduct(const at::Tensor& lhs, const at::Tensor& rhs,
 
 // Scalar pointwise operators retain the dense stride order of the input.
 at::Tensor RestorePointwiseLayout(const at::Tensor& input, at::Tensor result);
+
+// FlagGems 5.4.0's abs kernel cannot load complex pointers.
+at::Tensor FlagGemsComplexAbs(const at::Tensor& input);
 
 // Shared by ATen fallback and explicit numerical host escapes.
 void SetStrictHostRoutes(bool enabled);
@@ -245,6 +273,13 @@ bool FlagGemsMatmulNeedsHost(at::ScalarType dtype);
 // requested width, which is what the dtype asked for and what the device route
 // fails to deliver. Same shape as ascend::MoveCpuResultToDevice.
 at::Tensor MatmulOnHost(const at::Tensor& lhs, const at::Tensor& rhs);
+
+// Empty FlagGems reductions are determined by the ATen output metadata.
+at::Tensor EmptyMean(const at::Tensor& input, at::IntArrayRef shape,
+                     std::optional<at::ScalarType> dtype);
+std::tuple<at::Tensor, at::Tensor> EmptyVarMean(
+    const at::Tensor& input, at::OptionalIntArrayRef dim,
+    const std::optional<at::Scalar>& correction, bool keepdim);
 
 // Memory guard to ensure proper synchronization when accessing device memory
 class MemoryGuard {

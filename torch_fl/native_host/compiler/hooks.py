@@ -10,7 +10,11 @@ import textwrap
 
 
 def compile_hook(function, name):
-    tree = ast.parse(textwrap.dedent(inspect.getsource(function))).body[0]
+    body = ast.parse(textwrap.dedent(inspect.getsource(function))).body
+    # The module scan also visits assigned lambdas such as Kunlunxin's _NOOP_HOOK.
+    if len(body) != 1 or not isinstance(body[0], ast.FunctionDef):
+        raise NotImplementedError("hook definition")
+    tree = body[0]
     if len(tree.args.args) != 1 or tree.args.vararg or tree.args.kwarg:
         raise NotImplementedError("hook signature")
     parameter = tree.args.args[0].arg

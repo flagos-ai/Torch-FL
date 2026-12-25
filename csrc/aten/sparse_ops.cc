@@ -27,7 +27,7 @@
 // which is flagos-ai/Torch-FL#294: a COO tensor could not be constructed on
 // flagos at all, even though the same call works on CPU and on raw CUDA/DCU.
 //
-// WHY THE ATEN IMPLEMENTATIONS ARE REGISTERED DIRECTLY
+// WHY STRUCTURAL OPERATIONS REUSE ATEN IMPLEMENTATIONS
 //
 // None of these ops needs a vendor kernel.  Construction is metadata work --
 // resize_/resize_and_clear_ only set sizes and fill indices_/values_ with
@@ -59,11 +59,7 @@
 //
 // WHAT IS DELIBERATELY NOT REGISTERED
 //
-// The boundary is the same one that separates the two halves of this file's
-// registration: every op registered below reads or moves sizes, the coalesced
-// flag, indices and values, and none of them computes on values.  Everything
-// outside that boundary is a value kernel and needs its own numerical
-// validation rather than a structural registration.
+// COO arithmetic needs its own numerical implementation and validation.
 //
 // * `_coalesce` has genuinely separate SparseCPU and SparseCUDA implementations
 //   and the CPU one is not device-agnostic: _coalesce_sparse_cpu walks
@@ -71,16 +67,6 @@
 //   code on device memory.  It stays unregistered; `coalesce()` is only served
 //   for the cases that short-circuit before dispatch (already coalesced, or
 //   nnz < 2).
-// * `_to_dense` is counted in that same device-agnostic set, but its ATen
-//   implementation is `at::zeros(sizes, options.layout(kStrided)).add_(self)`,
-//   so it is a wrapper over the *sparse* `add_` -- the dense-plus-sparse value
-//   kernel -- rather than structure work.  Registering it would not make
-//   `to_dense()` succeed: it would only move the NotImplementedError from
-//   `aten::_to_dense` down to `aten::add_.Tensor`, where the operation that is
-//   actually missing is harder to see.  `to_dense()` therefore still reports
-//   `aten::_to_dense` as unavailable, and the sparse add family is what has to
-//   land for it.  `x.to("cpu")` and `x.clone()` do not need it: they move the
-//   two buffers through the dense copy kernels.
 // * The sparse arithmetic family (add/mul/div/abs/... , addmm, softmax,
 //   sparse_mask, index_select, sparse-sparse matmul) is out of scope for this
 //   change.  Those are value kernels, several of which have real per-backend
@@ -90,6 +76,7 @@
 // operation in this table.
 
 #include "fallback.h"
+#include <c10/core/DeviceGuard.h>
 
 #include <ATen/ops/_coalesced_native.h>
 #include <ATen/ops/_dimI_native.h>
@@ -103,20 +90,71 @@
 #include <ATen/ops/copy_native.h>
 #include <ATen/ops/copy_sparse_to_sparse_native.h>
 #include <ATen/ops/dense_dim_native.h>
+#include <ATen/ops/empty.h>
 #include <ATen/ops/indices_native.h>
 #include <ATen/ops/is_coalesced_native.h>
 #include <ATen/ops/sparse_dim_native.h>
 #include <ATen/ops/values_native.h>
+#include <ATen/ops/view_as_real.h>
+#include <ATen/ops/zeros.h>
 #include <torch/library.h>
 
 namespace at::native::flagos {
 
 namespace {
+Tensor sparse_coo_to_dense(
+    const Tensor& self,
+    std::optional<ScalarType> dtype,
+    std::optional<bool> /*masked_grad*/) {
+  TORCH_CHECK(
+      !dtype.has_value(), "dtype argument is not supported by sparse_to_dense");
+  const auto value_type = self.scalar_type();
+  auto accumulation_type = value_type;
+  if (isReducedFloatingType(value_type)) {
+    accumulation_type = kFloat;
+  } else if (value_type == kBool) {
+    // Counting true values gives an OR and the count is bounded by nnz.
+    accumulation_type = kLong;
+  } else if (value_type == kByte || value_type == kChar || value_type == kShort) {
+    accumulation_type = kInt;
+  }
+  const auto options = self.options().layout(kStrided);
+  const bool complex_values = isComplexType(value_type);
+  Tensor dense = at::empty(self.sizes(), options.dtype(accumulation_type));
+  Tensor accum = complex_values ? at::view_as_real(dense) : dense;
+  accum.zero_();
+  const auto nnz = self._nnz();
+  if (nnz == 0 || dense.numel() == 0) {
+    return dense.to(value_type);
+  }
+
+  // Linearize only the COO coordinates. The trailing dimensions form a value
+  // block at each row, and index_put_ accumulates duplicate coordinates.
+  const Tensor indices = self._indices();
+  const auto sparse_dim = self.sparse_dim();
+  Tensor rows = sparse_dim == 0 ? at::zeros({nnz}, indices.options())
+                                : indices.select(0, 0);
+  for (int64_t dim = 1; dim < sparse_dim; ++dim) {
+    rows = rows.mul(self.size(dim)).add_(indices.select(0, dim));
+  }
+  Tensor blocks = sparse_dim == 0 ? accum.unsqueeze(0)
+                                  : accum.flatten(0, sparse_dim - 1);
+  Tensor values = self._values();
+  if (complex_values) {
+    // Accumulate real and imaginary components through the same dense kernel.
+    values = at::view_as_real(values.resolve_conj());
+  }
+  const Tensor updates = values.to(blocks.scalar_type()).contiguous();
+  blocks.index_put_({rows.contiguous()}, updates, /*accumulate=*/true);
+  return value_type == kBool ? dense.ne(0) : dense.to(value_type);
+}
+
 // Construction.  These are the ops the composite forms
 // (`_sparse_coo_tensor_with_dims.out`,
 // `_sparse_coo_tensor_with_dims_and_tensors.out`, `sparse_coo_tensor.size`,
 // `_sparse_coo_tensor_unsafe`, `empty_sparse`) dispatch into, so they are the
-// only constructor kernels this key needs: everything else in the construction
+// underlying constructors. Guard the out variants before their composite
+// device checks. The rest of the construction
 // family carries a CompositeExplicitAutograd kernel, which the dispatcher uses
 // as the default backend kernel for every key including this one.
 //
@@ -129,12 +167,59 @@ namespace {
 // Delegate to these rather than to at::_sparse_coo_tensor_* / at::empty_sparse:
 // those re-enter the dispatcher on the key being registered here.
 
+// ATen creates sparse storage on the current device, including when the
+// destination is inferred from the values. Match the generated CUDA guards.
+at::Tensor NewSparse(
+    int64_t sparse_dim, int64_t dense_dim, at::IntArrayRef size,
+    std::optional<at::ScalarType> dtype, std::optional<at::Layout> layout,
+    std::optional<at::Device> device, std::optional<bool> pin_memory) {
+  const c10::OptionalDeviceGuard guard(device);
+  return at::native::new_with_dims_sparse(
+      sparse_dim, dense_dim, size, dtype, layout, device, pin_memory);
+}
+
+at::Tensor NewSparseWithTensors(
+    int64_t sparse_dim, int64_t dense_dim, c10::SymIntArrayRef size,
+    const at::Tensor& indices, const at::Tensor& values,
+    std::optional<at::ScalarType> dtype, std::optional<at::Layout> layout,
+    std::optional<at::Device> device, std::optional<bool> pin_memory,
+    std::optional<bool> is_coalesced) {
+  const c10::DeviceGuard guard(device.value_or(values.device()));
+  return at::native::new_with_dims_and_tensor_sparse_symint(
+      sparse_dim, dense_dim, size, indices, values, dtype, layout, device,
+      pin_memory, is_coalesced);
+}
+
+at::Tensor& NewSparseOut(
+    int64_t sparse_dim, int64_t dense_dim, at::IntArrayRef size, at::Tensor& out) {
+  const c10::DeviceGuard guard(out.device());
+  return at::native::_sparse_coo_tensor_with_dims_out(
+      sparse_dim, dense_dim, size, out);
+}
+
+at::Tensor& NewSparseWithTensorsOut(
+    int64_t sparse_dim, int64_t dense_dim, c10::SymIntArrayRef size,
+    const at::Tensor& indices, const at::Tensor& values,
+    std::optional<bool> is_coalesced, at::Tensor& out) {
+  const c10::DeviceGuard guard(out.device());
+  return at::native::_sparse_coo_tensor_with_dims_and_tensors_out_symint(
+      sparse_dim, dense_dim, size, indices, values, is_coalesced, out);
+}
+
+at::Tensor CloneSparse(
+    const at::Tensor& self, std::optional<at::MemoryFormat> memory_format) {
+  const c10::DeviceGuard guard(self.device());
+  return at::native::clone_sparse(self, memory_format);
+}
+
 TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, m) {
   m.impl(
-      "_sparse_coo_tensor_with_dims", at::native::new_with_dims_sparse);
+      "_sparse_coo_tensor_with_dims", NewSparse);
+  m.impl("_sparse_coo_tensor_with_dims.out", NewSparseOut);
   m.impl(
       "_sparse_coo_tensor_with_dims_and_tensors",
-      at::native::new_with_dims_and_tensor_sparse_symint);
+      NewSparseWithTensors);
+  m.impl("_sparse_coo_tensor_with_dims_and_tensors.out", NewSparseWithTensorsOut);
 
   // Structure queries: these read the SparseTensorImpl's own metadata
   // (sparse_dim, dense_dim, nnz, the coalesced flag) and never touch a buffer.
@@ -157,10 +242,11 @@ TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, m) {
   // Buffer movement.  All three move the indices_/values_ tensors with the dense
   // kernels, so they are correct on whatever device the sparse tensor is tagged
   // for; none of them computes on values.
-  m.impl("clone", at::native::clone_sparse);
+  m.impl("clone", CloneSparse);
   m.impl("copy_", at::native::copy_sparse_wrapper_);
   m.impl("copy_sparse_to_sparse_", at::native::copy_sparse_);
 
+  m.impl("_to_dense", sparse_coo_to_dense);
 }
 
 } // namespace
