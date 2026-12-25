@@ -50,36 +50,7 @@ import torch_fl
 
 DEVICE = "flagos:0"
 
-pytestmark = [
-    pytest.mark.flaggems,
-    pytest.mark.main_ops,
-    # MetaX SDPA has no vendor kernel yet, and the FlagGems arm does not compile
-    # its _attn_fwd on this stack: Triton rejects the tl.dot in
-    # flag_gems/ops/attention.py with "Input shapes should have M >= 1, N >= 1
-    # and K >= 16" (run 40256656989).
-    #
-    # That compile failure reaches only the five cases the envelope admits --
-    # `eligible`, `masked`, `head_dim64`, `seq512`, `float16`, every one of them
-    # bf16 or fp16. It is *not* the fp32 case: FlagGemsEligible in
-    # csrc/aten/sdp_choice_stub.cc rejects fp32 before any kernel is reached
-    # (`dtype != kBFloat16 && dtype != kHalf`), and it is the last && operand of
-    # the route test, so `float32` never calls flag_gems at all. Its expected
-    # row is `routed=0` for exactly that reason.
-    #
-    # What skips the whole file is the probe's shape, not the dtype: `run_case`
-    # in _SDPA_ORACLE has no per-case error capture, so the first admitted case
-    # that raises stops the child interpreter, no further RESULT lines are
-    # printed, and _sdpa_report asserts the table is complete. The nine cases
-    # the compile failure does not touch are buried with the five that it does.
-    #
-    # Re-enable when the vendor op lands or the FlagGems kernel compiles here.
-    # Recovering the nine sooner means giving `run_case` per-case capture, which
-    # is a deliberate change to a probe and not a side effect of a route fix.
-    pytest.mark.skip(
-        reason="the FlagGems _attn_fwd does not compile on this MetaX stack, "
-        "and the probe reports all 14 cases or none (see the comment above)"
-    ),
-]
+pytestmark = [pytest.mark.flaggems, pytest.mark.main_ops]
 
 
 def _active_conf() -> str:
@@ -191,7 +162,7 @@ _SDPA_CASES = (
     "        for _ in range(3))\n"
     "def key_row(n):\n"
     "    row = torch.ones(1, 1, 1, n, device=DEVICE, dtype=torch.bool)\n"
-    "    row[..., -128:] = False\n"
+    "    row[..., -128:].fill_(False)\n"
     "    return row\n"
     'run_case("masked", joint_masked, {"attn_mask": key_row(1024)})\n'
     'run_case("head_dim64", lambda: tuple(\n'

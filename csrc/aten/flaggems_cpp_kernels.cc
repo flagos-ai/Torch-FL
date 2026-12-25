@@ -145,9 +145,10 @@ at::Tensor PrivSoftmaxBackwardDataKernelCpp(
     const at::Tensor& output,
     int64_t dim,
     at::ScalarType input_dtype) {
-  DeviceBoxingGuard guard(grad_output, output);
+  const auto dense_output = output.contiguous();
+  DeviceBoxingGuard guard(grad_output, dense_output);
   auto result =
-      flag_gems::softmax_backward(grad_output, output, dim, input_dtype);
+      flag_gems::softmax_backward(grad_output, dense_output, dim, input_dtype);
   UnboxToFlagos(result);
   return result;
 }
