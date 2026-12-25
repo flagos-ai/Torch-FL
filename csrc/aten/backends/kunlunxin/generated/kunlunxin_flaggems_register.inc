@@ -20,7 +20,7 @@
 //
 // Do not hand-edit. Regenerate after changing that set:
 //   python3 scripts/codegen/codegen_kunlunxin_flaggems.py
-// Total: 242 ops registered here, 43 further FlagGems ops already claimed by kunlunxin_register.inc.
+// Total: 246 ops registered here, 44 further FlagGems ops already claimed by kunlunxin_register.inc.
 
   m.impl("_prelu_kernel", WrapperPrivPreluKernel);
   m.impl("abs", WrapperAbs);
@@ -195,6 +195,10 @@
   m.impl("rad2deg_", WrapperRad2degInplace);
   m.impl("reciprocal", WrapperReciprocal);
   m.impl("reciprocal_", WrapperReciprocalInplace);
+  m.impl("reflection_pad1d", WrapperReflectionPad1d);
+  m.impl("reflection_pad1d.out", WrapperReflectionPad1dOut);
+  m.impl("reflection_pad2d", WrapperReflectionPad2d);
+  m.impl("reflection_pad2d.out", WrapperReflectionPad2dOut);
   m.impl("relu", WrapperRelu);
   m.impl("relu_", WrapperReluInplace);
   m.impl("remainder.Scalar", WrapperRemainderScalar);

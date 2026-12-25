@@ -47,6 +47,7 @@ with patch.dict(sys.modules, {"torch": SimpleNamespace(device=type("Device", (),
 
 # Attribute ids the function reads, and the values this fake reports for them.
 _ATTRS = {
+    1: 512,
     16: 64,
     38: 8 * 1024 * 1024,
     10: 32,
@@ -161,6 +162,7 @@ def test_probe_restores_the_device_it_found():
     assert runtime.current_device == 3
     assert props.total_memory == 8192
     assert props.name == "MetaX Fake"
+    assert props.max_threads_per_block == 512
     assert props.L2_cache_size == 8 * 1024 * 1024
     assert runtime.meminfo_calls == 1
 
@@ -235,3 +237,62 @@ def test_cuda_device_count_uses_the_registered_runtime(
     assert cuda.Event is flagos.Event
     count.value = 3
     assert cuda.device_count() == 3
+
+
+@pytest.mark.parametrize(
+    "has_cuda,owned", [(False, True), (True, True), (False, False)]
+)
+def test_stream_selection_requires_native_guard(monkeypatch, has_cuda, owned):
+    selected = []
+    original = object()
+    cuda = SimpleNamespace(set_stream=original)
+    core = SimpleNamespace()
+    flagos = SimpleNamespace(_C=SimpleNamespace(), set_stream=selected.append)
+    if owned:
+        flagos._C._get_native_current_raw_stream = lambda index: 0
+    if has_cuda:
+        core._cuda_setStream = original
+    monkeypatch.setattr(metax.torch, "_C", core, raising=False)
+    monkeypatch.setattr(metax.torch, "flagos", flagos, raising=False)
+    monkeypatch.setattr(metax.torch, "cuda", cuda, raising=False)
+    metax._patch_registered_device()
+    if has_cuda or not owned:
+        assert cuda.set_stream is original
+    else:
+        previous, target = object(), object()
+        cuda.set_stream(target)
+        cuda.set_stream(previous)
+        assert selected == [target, previous]
+
+
+def test_inductor_uses_registered_stream_and_allocator(monkeypatch):
+    def stats(device):
+        if device == 2:
+            raise RuntimeError("invalid device")
+        return dict(
+            allocated_bytes=11 if device is None else 4,
+            peak_allocated_bytes=22,
+            reserved_bytes=33,
+            peak_reserved_bytes=44,
+        )
+
+    native = object()
+    flagos = SimpleNamespace(
+        device_count=lambda: 2,
+        Stream=object(),
+        current_stream=lambda index: native,
+        memory_stats=stats,
+    )
+    cuda = SimpleNamespace()
+    monkeypatch.setattr(metax.torch, "flagos", flagos, raising=False)
+    monkeypatch.setattr(metax.torch, "cuda", cuda, raising=False)
+    metax._patch_registered_device()
+    assert cuda.Stream is flagos.Stream
+    assert metax._MetaxStreamShim(1)._stream is native
+    assert cuda.max_memory_allocated() - cuda.memory_allocated() == 11
+    assert cuda.memory_allocated("cuda:0") == 4
+    assert cuda.memory_stats(1)["allocated_bytes.all.peak"] == 22
+    assert cuda.memory_reserved() == 33
+    assert cuda.max_memory_reserved() == 44
+    with pytest.raises(RuntimeError, match="invalid device"):
+        cuda.memory_allocated(2)

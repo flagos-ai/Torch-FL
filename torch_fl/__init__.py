@@ -479,6 +479,9 @@ def _phase_claim() -> None:
     torch.utils.rename_privateuse1_backend("flagos")
     torch._register_device_module("flagos", flagos)
     torch.utils.generate_methods_for_privateuse1_backend(for_storage=True)
+    from ._multiprocessing import register_reducers
+
+    register_reducers(hygon_ipc=_platform.build_info().platform == "dcu")
 
     if _platform.build_info().platform == "gcu":
         from .compat.flaggems.device import install_gcu_device_probes
@@ -506,6 +509,10 @@ def _phase_vendor_compat() -> None:
 
     native_host._bootstrap_launcher()
     device.install_device_shims(_platform.build_info().vendor, flagos)
+    if _platform.build_info().platform == "ppu":
+        from .compat.cuda import install_ppu_stream_capture_query
+
+        install_ppu_stream_capture_query(flagos)
 
     # torch::utils::device_lazy_init(PrivateUse1) imports the module named
     # `torch_<backend_name>` and calls its _lazy_init(). It only does so once some

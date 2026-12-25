@@ -167,6 +167,7 @@ for _vendor, _registration in PLATFORM_REGISTRATIONS.items():
 # generator has nothing to name for them here.
 EXTRA_NATIVE = {
     "ascend": {"matmul", "matmul_backward"},
+    "kunlunxin": {"scaled_dot_product_attention"},
     "iluvatar": {
         "_conj",
         "view_as_real",
@@ -2210,6 +2211,10 @@ NATIVE_TRITON_GAPS = {
     # Both are FlagGems-claimed, so `none` sends them to cpu_fallback, which is
     # the reference for each.
     "iluvatar": {
+        # FlagGems 5.5 re-enters eigvals and returns invalid pivots or
+        # misses singularity checks on the shared indefinite LDL cases.
+        "_linalg_eigvals",
+        "linalg_ldl_factor_ex",
         # device-guard mismatch (cuda vs flagos)
         "i0",
         "i0.out",
@@ -2477,12 +2482,18 @@ NATIVE_TRITON_GAPS = {
 NATIVE_KERNEL_PREFERRED = {"iluvatar", "cambricon", "kunlunxin"}
 
 # FlagTree's XPU comparison lowering rejects int64 tensor comparisons.
-# Other input dtypes keep the measured FlagGems routes.
-KUNLUNXIN_LONG_COMPARISONS = frozenset({"eq.Tensor", "le.Tensor", "ne.Tensor"})
 KUNLUNXIN_DTYPE_ROUTES = {
+    # The pinned FlagGems equality kernel compares through FP32 and treats
+    # paired NaNs as equal. Keep the existing Long priority and the FlagGems
+    # route for FP64 and complex before matching either operand's dtype.
+    "eq.Tensor": (
+        "Long:kunlunxin; Double,ComplexHalf,ComplexFloat,ComplexDouble:flaggems; "
+        "Half,BFloat16,Float,Int:kunlunxin"
+    ),
+    "le.Tensor": "Long:kunlunxin",
+    "ne.Tensor": "Long:kunlunxin",
     "erfinv_": "Double:kunlunxin",
     "sum": "Double:kunlunxin",
-    **{op: "Long:kunlunxin" for op in KUNLUNXIN_LONG_COMPARISONS},
     "add_.Tensor": "BFloat16:kunlunxin",
     "embedding_dense_backward": "BFloat16:kunlunxin",
     "cumsum": "Bool,Long:kunlunxin",
@@ -2842,18 +2853,13 @@ METAX_COMPOSITE_FLAGGEMS = {"scaled_dot_product_attention"}
 # for what is still unmeasured on the shapes this route does not take.
 DCU_COMPOSITE_FLAGGEMS = {"scaled_dot_product_attention"}
 
-# The same composite on the one FlagGems-primary platform that has a vendor
-# kernel behind it. Unlike the two sets above, this one names the *vendor* slot:
-# csrc/aten/sdp_choice_stub.cc's Iluvatar arm calls CoreX's fused
-# `libixattnbkd` kernel directly rather than FlagGems (the API, its ABI and the
-# measured cost are recorded in docs/vendors/iluvatar/fused-attention.md).
-#
-# The op is in no `.inc` -- the override is hand-registered, like the two sets
-# above -- so `route()` reads it as unregistered and returns `none`; the set is
-# applied after `route()` for that reason. It is keyed by platform so the
-# measurement cannot leak onto a platform that never took it, which is the same
-# guard `cuda_abi_measured_python_ops` provides for the FlagGems composites.
-COMPOSITE_NATIVE = {"iluvatar": {"scaled_dot_product_attention"}}
+# The shared composite override also calls the vendor attention libraries
+# directly: libixattnbkd on Iluvatar and XFA on Kunlunxin. These composites
+# are registered in the shared override, so apply the vendor route after route().
+COMPOSITE_NATIVE = {
+    "iluvatar": {"scaled_dot_product_attention"},
+    "kunlunxin": {"scaled_dot_product_attention"},
+}
 
 
 # FlagGems Python routes on the platforms that compile the soft-lowp matrix
@@ -3155,6 +3161,10 @@ KUNLUNXIN_FLAGGEMS_MEASURED = {
     "rad2deg_",
     "reciprocal",
     "reciprocal_",
+    "reflection_pad1d",
+    "reflection_pad1d.out",
+    "reflection_pad2d",
+    "reflection_pad2d.out",
     "relu",
     "relu_",
     "remainder.Scalar",
@@ -3588,6 +3598,7 @@ def cuda_abi_cpp_ops(conf_dir: Path, filename: str, fg_cpp: set) -> set:
 # Paired HCU measurements with the pinned published cohort. These default
 # routes are independent of the temporary day-0 configuration.
 HYGON_HOST_FLAGGEMS_MEASURED = {
+    "native_layer_norm_backward",
     "add.Tensor",
     "sub.Tensor",
     "mul.Tensor",
@@ -3772,6 +3783,9 @@ def route(
     """
     if op not in registered:
         return "none"
+    # The Hygon adapter flattens leading dimensions before launching the provider.
+    if vendor == "hygon" and op == "native_layer_norm_backward" and op in fg_py:
+        return "flaggems"
     # The ordinary MetaX adapter launches the published BCE kernels directly.
     if vendor == "metax" and op == "binary_cross_entropy" and op in fg_py:
         return "flaggems"
@@ -4210,6 +4224,7 @@ def build_all(conf_dir: Path) -> dict:
     for platform, (_, routes, _) in out.items():
         name = f"backends_{platform}.conf"
         _reject_boxing_routes(name, routes)
+        _validate_optional_routes(platform, routes, fg_cpp, tileops)
         checked.add(name)
     # Every other shipped default conf, including the ones this script does not
     # write. Iterating only `out` is what let backends_nvidia.conf route 1485 ops
@@ -4365,6 +4380,25 @@ def _read_conf_routes(path: Path) -> dict:
         if sep:
             routes[name.strip()] = value.strip()
     return routes
+
+
+def _validate_optional_routes(platform: str, routes: dict, cpp: set, tileops: set):
+    """An optional route must have a generated implementation on this platform."""
+    from native_host_policy import route_backends
+
+    allowed = {
+        "flaggems_cpp": cpp if platform in FLAGGEMS_CPP_PLATFORMS else set(),
+        "tileops": tileops
+        if platform in TILEOPS_PLATFORMS
+        or platform
+        in {f"{p}_tileops" for p in (*TILEOPS_EXPERIMENT_PLATFORMS, "metax")}
+        else set(),
+    }
+    for op, value in routes.items():
+        for key in route_backends(value):
+            key = key.lower()
+            if key in allowed and op not in allowed[key]:
+                raise SystemExit(f"{platform}: missing {key} implementation for {op}")
 
 
 def _reject_boxing_routes(name: str, routes: dict) -> None:

@@ -41,7 +41,10 @@ function(flagos_write_registration aten_dir output)
     endif()
   endif()
 
-  set(_unclaimed_views view_as_real view_as_complex _unsafe_view slice.Tensor transpose.int)
+  set(_unclaimed view_as_real view_as_complex _unsafe_view slice.Tensor transpose.int
+      _thnn_fused_lstm_cell _thnn_fused_lstm_cell_backward_impl)
+  set(_kernel__thnn_fused_lstm_cell LstmCellForward)
+  set(_kernel__thnn_fused_lstm_cell_backward_impl LstmCellBackward)
   set(_kernel_view_as_real view_as_real)
   set(_kernel_view_as_complex view_as_complex)
   set(_kernel__unsafe_view unsafe_view)
@@ -54,19 +57,18 @@ function(flagos_write_registration aten_dir output)
     endif()
     string(APPEND _content "#include \"aten/${_fragment}\"\n")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_fragment_path}")
-    file(STRINGS "${_fragment_path}" _claimed_views
-         REGEX "^[ \t]*m\\.impl\\(\"(view_as_real|view_as_complex|_unsafe_view|slice[.]Tensor|transpose[.]int)\",")
-    foreach(_claim IN LISTS _claimed_views)
+    file(STRINGS "${_fragment_path}" _claims
+         REGEX "^[ \t]*m\\.impl\\(\"(view_as_real|view_as_complex|_unsafe_view|slice[.]Tensor|transpose[.]int|_thnn_fused_lstm_cell(_backward_impl)?)\",")
+    foreach(_claim IN LISTS _claims)
       string(REGEX MATCH "\"([^\"]+)\"" _quoted "${_claim}")
-      set(_view "${CMAKE_MATCH_1}")
-      list(REMOVE_ITEM _unclaimed_views "${_view}")
+      set(_op "${CMAKE_MATCH_1}")
+      list(REMOVE_ITEM _unclaimed "${_op}")
     endforeach()
   endforeach()
 
-  # Views must alias device storage even in builds without a vendor kernel.
-  # Provide ATen's metadata kernels where the selected fragments leave a gap.
-  foreach(_view IN LISTS _unclaimed_views)
-    string(APPEND _content "  m.impl(\"${_view}\", at::native::flagos::${_kernel_${_view}});\n")
+  # Supply shared view and LSTM kernels only for gaps in the selected fragments.
+  foreach(_op IN LISTS _unclaimed)
+    string(APPEND _content "  m.impl(\"${_op}\", at::native::flagos::${_kernel_${_op}});\n")
   endforeach()
   # Dependency tokens use the selected allocator. The assertion observes a
   # single scalar through PrivateUse1 and returns a distinct device token.

@@ -768,14 +768,15 @@ def test_sdpa_composite_is_measured_on_exactly_the_platforms_that_took_it():
     and DCU's on MetaX, and routing it on a third platform would claim a kernel
     nobody measured there.
 
-    Iluvatar is the third platform, but it routes to its own vendor slot rather
-    than FlagGems: ``COMPOSITE_NATIVE`` names the fused libixattnbkd kernel the
-    override calls there, and it is keyed by platform for the same
-    no-leak reason.
+    Iluvatar and Kunlunxin route the composite to their own vendor slots.
+    Each slot selects the vendor fused library from the shared override.
     """
     assert g.METAX_COMPOSITE_FLAGGEMS == {"scaled_dot_product_attention"}
     assert g.DCU_COMPOSITE_FLAGGEMS == {"scaled_dot_product_attention"}
-    assert g.COMPOSITE_NATIVE == {"iluvatar": {"scaled_dot_product_attention"}}
+    assert g.COMPOSITE_NATIVE == {
+        platform: {"scaled_dot_product_attention"}
+        for platform in ("iluvatar", "kunlunxin")
+    }
     assert g.cuda_abi_measured_python_ops("backends_metax.conf") == (
         g.METAX_FLAGGEMS_MEASURED | g.METAX_COMPOSITE_FLAGGEMS
     )
@@ -793,12 +794,12 @@ def test_sdpa_composite_is_measured_on_exactly_the_platforms_that_took_it():
         route = routes["scaled_dot_product_attention"].split("#", 1)[0].strip()
         if platform in ("hygon", "metax"):
             assert route == "flaggems", f"{platform} routes the op to {route}"
-        elif platform == "iluvatar":
-            assert route == "iluvatar", f"{platform} routes the op to {route}"
+        elif platform in g.COMPOSITE_NATIVE:
+            assert route == platform, f"{platform} routes the op to {route}"
         else:
             assert route != "flaggems", f"{platform} took a route it never measured"
-            assert route != "iluvatar", (
-                f"{platform} took the iluvatar vendor route it never measured"
+            assert route not in g.COMPOSITE_NATIVE, (
+                f"{platform} took another vendor's attention route: {route}"
             )
 
 
@@ -1022,3 +1023,20 @@ def test_retired_host_overloads_are_vendor_only(op):
 )
 def test_retired_hosts_do_not_match_other_operators(op):
     assert not g.vendor_only(op)
+
+
+@pytest.mark.parametrize(
+    "platform,route",
+    [
+        ("metax", "flaggems_cpp"),
+        ("ascend_tileops", "tileops"),
+        ("metax_tileops", "flaggems; Double:tileops"),
+    ],
+)
+def test_optional_routes_require_a_platform_implementation(platform, route):
+    routes = {"mm": route}
+    g._validate_optional_routes(platform, routes, {"mm"}, {"mm"})
+    with pytest.raises(SystemExit, match="missing .* implementation for mm"):
+        g._validate_optional_routes(platform, routes, set(), set())
+    with pytest.raises(SystemExit, match="missing .* implementation for mm"):
+        g._validate_optional_routes("hygon", routes, {"mm"}, {"mm"})

@@ -351,6 +351,37 @@ def _device_index(device: Union[torch.device, int, str, None]) -> int:
     return int(device)
 
 
+def _resolve_rng_device_index(device, current_device_fn, device_count_fn) -> int:
+    """Resolve and bounds-check a flagos RNG device argument."""
+    if device is None:
+        idx = current_device_fn()
+    elif isinstance(device, int) and not isinstance(device, bool):
+        if device < 0:
+            raise RuntimeError(f"Device index must not be negative, got {device}")
+        idx = device
+    elif isinstance(device, torch.device):
+        if device.type not in ("flagos", "privateuseone", "cuda"):
+            raise ValueError(f"Expected a 'flagos' device, but got {device}")
+        idx = current_device_fn() if device.index is None else device.index
+    elif isinstance(device, str):
+        dev = torch.device(device)
+        if dev.type not in ("flagos", "privateuseone", "cuda"):
+            raise ValueError(f"Expected a 'flagos' device, but got {dev}")
+        idx = current_device_fn() if dev.index is None else dev.index
+    else:
+        dev = torch.device("flagos", device)
+        idx = current_device_fn() if dev.index is None else dev.index
+
+    count = int(device_count_fn())
+    if count <= 0:
+        raise RuntimeError(
+            "Cannot get default flagos generator when no flagos devices are available."
+        )
+    if idx < 0 or idx >= count:
+        raise RuntimeError(f"Invalid device index {idx} for {count} flagos device(s).")
+    return idx
+
+
 def _query_device_properties(device_index: int) -> _CudaDeviceProperties:
     """Query device properties from the CUDA Driver API."""
     props = _CudaDeviceProperties()
@@ -417,6 +448,10 @@ def _load_cudart():
         "libcudart.so.12",
         "libcudart.so",
         f"{cuda_home}/lib64/libcudart.so",
+        f"{cuda_home}/lib64/libcudart.so.13",
+        f"{cuda_home}/lib64/libcudart.so.12",
+        "libcudart.so.11.0",
+        f"{cuda_home}/lib64/libcudart.so.11.0",
     ):
         try:
             _cudart = ctypes.CDLL(path)
@@ -698,6 +733,7 @@ def patch_torch_cuda_for_flagos():
         _flagos is not None
         and torch.version.cuda is None
         and hasattr(_C, "_is_current_cuda_stream_capturing")
+        and hasattr(_flagos, "is_current_stream_capturing")
     ):
         torch.cuda.is_current_stream_capturing = _flagos.is_current_stream_capturing
 
@@ -767,10 +803,11 @@ def patch_torch_cuda_for_flagos():
         torch.cuda.reset_max_memory_allocated = torch.cuda.reset_peak_memory_stats
 
     # triton reads torch._C._cuda_getCurrentRawStream(idx) -> raw handle.
-    native_stream = getattr(
-        getattr(_flagos, "_C", None),
-        "_get_native_current_raw_stream",
-        None,
+    core = getattr(_flagos, "_C", None) or getattr(
+        sys.modules.get("torch_fl"), "_C", None
+    )
+    native_stream = getattr(core, "_get_native_current_raw_stream", None) or getattr(
+        core, "_get_nvidia_current_raw_stream", None
     )
 
     def _current_raw_stream(idx=0):
@@ -785,6 +822,77 @@ def patch_torch_cuda_for_flagos():
     except Exception:
         pass
 
+    def _is_current_stream_capturing() -> bool:
+        if _flagos is not None:
+            is_init = getattr(_flagos, "is_initialized", None)
+            if callable(is_init) and not is_init():
+                return False
+        try:
+            raw = _current_raw_stream(_current_device())
+        except Exception:
+            return False
+        status = ctypes.c_int(0)
+        cudart = _load_cudart()
+        if cudart is not None:
+            try:
+                if (
+                    cudart.cudaStreamIsCapturing(
+                        ctypes.c_void_p(raw), ctypes.byref(status)
+                    )
+                    == 0
+                ):
+                    return status.value != 0
+            except (AttributeError, OSError):
+                pass
+        cuda = _load_libcuda()
+        if cuda is not None:
+            try:
+                if (
+                    cuda.cuStreamIsCapturing(ctypes.c_void_p(raw), ctypes.byref(status))
+                    == 0
+                ):
+                    return status.value != 0
+            except (AttributeError, OSError):
+                pass
+        return False
+
+    # Note: ``hasattr(torch._C, "_CudaStreamBase")`` is True on CPU torch wheels
+    # too because ``torch.cuda.streams`` injects a ``torch._utils._dummy_type``
+    # placeholder at import time. Import ``torch.cuda.graphs`` via importlib
+    # first so its module-level placeholder bindings exist without shadowing the
+    # module-scope ``torch`` binding inside this function.
+    import importlib
+
+    try:
+        importlib.import_module("torch.cuda.graphs")
+    except Exception:
+        pass
+    graphs_mod = getattr(torch.cuda, "graphs", None)
+    c_capture = getattr(torch._C, "_cuda_isCurrentStreamCapturing", None)
+    graphs_capture = (
+        getattr(graphs_mod, "_cuda_isCurrentStreamCapturing", None)
+        if graphs_mod is not None
+        else None
+    )
+    if (
+        not cuda_graph_supported()
+        or c_capture is None
+        or isinstance(c_capture, type)
+        or getattr(c_capture, "__module__", None) == "torch._utils"
+        or isinstance(graphs_capture, type)
+        or getattr(graphs_capture, "__module__", None) == "torch._utils"
+    ):
+        torch.cuda.is_current_stream_capturing = _is_current_stream_capturing
+        if graphs_mod is not None:
+            graphs_mod.is_current_stream_capturing = _is_current_stream_capturing
+            graphs_mod._cuda_isCurrentStreamCapturing = _is_current_stream_capturing
+        try:
+            torch._C._cuda_isCurrentStreamCapturing = _is_current_stream_capturing
+        except Exception:
+            pass
+        if _flagos is not None and not hasattr(_flagos, "is_current_stream_capturing"):
+            _flagos.is_current_stream_capturing = _is_current_stream_capturing
+
     # Seeding / RNG source:
     # - On non-boxing wheels, both native kernels and FlagGems RNG ops (via
     #   compat.flaggems.random.patch_philox) reserve per-op 64-bit seeds from
@@ -793,7 +901,6 @@ def patch_torch_cuda_for_flagos():
     #   it as well.
     # - On boxing wheels, ATen's CUDA generator is live and shared with boxing
     #   kernels, so keep the CUDA generator path.
-    use_flagos_generator = _flagos is not None and not _boxing_built()
     native_manual_seed = (
         getattr(_flagos, "manual_seed", None) if _flagos is not None else None
     )
@@ -806,29 +913,47 @@ def patch_torch_cuda_for_flagos():
     native_set_rng_state = (
         getattr(_flagos, "set_rng_state", None) if _flagos is not None else None
     )
+    use_flagos_generator = (
+        _flagos is not None
+        and not _boxing_built()
+        and native_get_rng_state is not None
+        and native_set_rng_state is not None
+    )
+
+    def _rng_device_count():
+        if _flagos is not None and hasattr(_flagos, "device_count"):
+            return _flagos.device_count()
+        return _device_count()
 
     def _manual_seed(seed):
         seed = int(seed)
+        count = _rng_device_count()
+        if count <= 0:
+            return
         idx = _current_device()
         if use_flagos_generator and native_manual_seed is not None:
             try:
                 native_manual_seed(seed)
             except Exception:
                 pass
-        try:
-            _get_cuda_generator(idx).manual_seed(seed)
-        except Exception:
-            pass
+        if 0 <= idx < count:
+            try:
+                _get_cuda_generator(idx).manual_seed(seed)
+            except Exception:
+                pass
 
     def _manual_seed_all(seed):
         seed = int(seed)
+        count = _rng_device_count()
+        if count <= 0:
+            return
         if use_flagos_generator and native_manual_seed_all is not None:
             try:
                 native_manual_seed_all(seed)
             except Exception:
                 pass
         try:
-            for i in range(max(_device_count(), 1)):
+            for i in range(count):
                 _get_cuda_generator(i).manual_seed(seed)
         except Exception:
             pass
@@ -845,28 +970,40 @@ def patch_torch_cuda_for_flagos():
             if native_get_rng_state is not None:
 
                 def _cuda_get_rng_state(device="cuda"):
-                    return native_get_rng_state(_device_index(device))
+                    idx = _resolve_rng_device_index(
+                        device, _current_device, _rng_device_count
+                    )
+                    return native_get_rng_state(idx)
 
                 torch.cuda.get_rng_state = _cuda_get_rng_state
 
             if native_set_rng_state is not None:
 
                 def _cuda_set_rng_state(new_state, device="cuda"):
-                    native_set_rng_state(new_state, _device_index(device))
+                    idx = _resolve_rng_device_index(
+                        device, _current_device, _rng_device_count
+                    )
+                    native_set_rng_state(new_state, idx)
 
                 torch.cuda.set_rng_state = _cuda_set_rng_state
 
             def _flagos_manual_seed(seed):
                 native_manual_seed(seed)
-                try:
-                    _get_cuda_generator(_current_device()).manual_seed(int(seed))
-                except Exception:
-                    pass
+                count = _rng_device_count()
+                idx = _current_device()
+                if 0 <= idx < count:
+                    try:
+                        _get_cuda_generator(idx).manual_seed(int(seed))
+                    except Exception:
+                        pass
 
             def _flagos_manual_seed_all(seed):
                 native_manual_seed_all(seed)
+                count = _rng_device_count()
+                if count <= 0:
+                    return
                 try:
-                    for i in range(max(_device_count(), 1)):
+                    for i in range(count):
                         _get_cuda_generator(i).manual_seed(int(seed))
                 except Exception:
                     pass
@@ -884,10 +1021,16 @@ def patch_torch_cuda_for_flagos():
                 _manual_seed_all(seed)
 
             def _flagos_get_rng_state(device="flagos"):
-                return _get_cuda_generator(_device_index(device)).get_state()
+                idx = _resolve_rng_device_index(
+                    device, _current_device, _rng_device_count
+                )
+                return _get_cuda_generator(idx).get_state()
 
             def _flagos_set_rng_state(state, device="flagos"):
-                _get_cuda_generator(_device_index(device)).set_state(state)
+                idx = _resolve_rng_device_index(
+                    device, _current_device, _rng_device_count
+                )
+                _get_cuda_generator(idx).set_state(state)
 
             _flagos.manual_seed = _flagos_manual_seed
             _flagos.manual_seed_all = _flagos_manual_seed_all

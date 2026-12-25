@@ -723,6 +723,7 @@ T_BINARY_MUL = T_BINARY.replace(
 T_BINARY_ALPHA = (
     """\
 at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {{
+  at::native::alpha_check(at::result_type(self, other), alpha);
   if (at::result_type(self, other) == at::kLong && alpha.isIntegral(false) &&
       alpha.toLong() == 1) {{
     return LongAddOrSubtract(self, other, {subtract});
@@ -867,6 +868,7 @@ BITWISE_AND_LONG_MASK = """\
 T_BINARY_ALPHA_OUT = (
     """\
 at::Tensor& {kernel}(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha, at::Tensor& out) {{
+  at::native::alpha_check(at::result_type(self, other), alpha);
 """
     + _OUT_DEVICE_GUARD
     + _out_cast_check("at::result_type(self, other)")
@@ -3959,7 +3961,14 @@ CATEGORIES = {
     "index_select": T_INDEX_SELECT,
     "index_add_out": index_add_out_template(
         "kEnflame",
-        'auto result = at::scatter_reduce(input.contiguous(), axis, indices, updates, "sum", true);',
+        # GCU300 cannot lower scatter_reduce's Triton atomic add. Embedding
+        # backward sums repeated rows without duplicating the index per feature.
+        """const auto rows = updates.movedim(axis, 0).contiguous();
+  const auto sums = at::embedding_dense_backward(
+      rows.reshape({{index.numel(), -1}}), index.reshape({{-1}}), input.size(axis), -1, false);
+  const auto delta = sums.reshape(input.movedim(axis, 0).sizes()).movedim(0, axis);
+  auto result = at::add(input, delta);""",
+        expand_indices=False,
     ),
     "index_select_out": T_INDEX_SELECT_OUT,
     "index_fill_inplace_scalar": T_INDEX_FILL_INPLACE_SCALAR,
@@ -4029,6 +4038,7 @@ FILE_HEADER = """\
 #include <ATen/ops/bitwise_and_ops.h>
 #include <ATen/ops/bitwise_not_ops.h>
 #include <ATen/ops/bitwise_or_ops.h>
+#include <ATen/native/BinaryOps.h>
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/RangeUtils.h>
 #include <ATen/native/ReduceOpsUtils.h>

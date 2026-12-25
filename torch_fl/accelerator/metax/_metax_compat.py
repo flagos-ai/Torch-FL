@@ -86,6 +86,7 @@ class _MetaxDeviceProperties:
     is_multi_gpu_board: bool = False
     warp_size: int = 64
     max_threads_per_multi_processor: int = 0
+    max_threads_per_block: int = 0
     regs_per_multiprocessor: int = 0
     shared_memory_per_block: int = 0
     shared_memory_per_block_optin: int = 0
@@ -127,6 +128,7 @@ def _query_metax_device_properties(mcruntime, device_index):
     props.L2_cache_size = get_attr(38)
     props.warp_size = get_attr(10)
     props.max_threads_per_multi_processor = get_attr(39)
+    props.max_threads_per_block = get_attr(1)
     props.shared_memory_per_block = get_attr(8)
     props.shared_memory_per_multiprocessor = get_attr(81)
 
@@ -255,6 +257,37 @@ def _device_index(device: Union[torch.device, int, str, None]) -> int:
     return int(device)
 
 
+def _resolve_rng_device_index(device, current_device_fn, device_count_fn) -> int:
+    """Resolve and bounds-check a flagos RNG device argument."""
+    if device is None:
+        idx = current_device_fn()
+    elif isinstance(device, int) and not isinstance(device, bool):
+        if device < 0:
+            raise RuntimeError(f"Device index must not be negative, got {device}")
+        idx = device
+    elif isinstance(device, torch.device):
+        if device.type not in ("flagos", "privateuseone", "cuda"):
+            raise ValueError(f"Expected a 'flagos' device, but got {device}")
+        idx = current_device_fn() if device.index is None else device.index
+    elif isinstance(device, str):
+        dev = torch.device(device)
+        if dev.type not in ("flagos", "privateuseone", "cuda"):
+            raise ValueError(f"Expected a 'flagos' device, but got {dev}")
+        idx = current_device_fn() if dev.index is None else dev.index
+    else:
+        dev = torch.device("flagos", device)
+        idx = current_device_fn() if dev.index is None else dev.index
+
+    count = int(device_count_fn())
+    if count <= 0:
+        raise RuntimeError(
+            "Cannot get default flagos generator when no flagos devices are available."
+        )
+    if idx < 0 or idx >= count:
+        raise RuntimeError(f"Invalid device index {idx} for {count} flagos device(s).")
+    return idx
+
+
 def _real_stream(device_index=0):
     """Resolve the true default stream as a real ``torch.cuda.Stream``.
 
@@ -297,6 +330,8 @@ class _MetaxStreamShim:
         # current_stream() on entry and restores it on exit, so a live view would
         # restore whatever became current in between -- i.e. never restore at all.
         self._real = _real_stream(index)
+        # Guard streams unwrap this field before calling torch.Stream.wait_stream.
+        self._stream = self._real
 
     @property
     def cuda_stream(self):
@@ -383,15 +418,69 @@ def is_metax_available():
 
 
 def _patch_registered_device():
-    """Bind device queries and events after the public runtime is registered."""
+    """Bind device queries, events, streams and memory stats after registration."""
     flagos = getattr(torch, "flagos", None)
     if flagos is None:
         return
     # CPU Torch reports zero CUDA devices. FlagGems snapshots this count before
     # allocating its per-device kernel caches, so it must use MACA's count.
-    torch.cuda.device_count = flagos.device_count
+    device_count = getattr(flagos, "device_count", None)
+    if device_count is not None:
+        torch.cuda.device_count = device_count
     if getattr(flagos, "Event", None) is not None:
         torch.cuda.Event = flagos.Event
+    if getattr(flagos, "Stream", None) is not None:
+        torch.cuda.Stream = flagos.Stream
+    # CPU PyTorch's CUDA StreamContext calls set_stream on entry and exit.
+    # Use the guard-backed setter for both the side stream and saved view.
+    if not hasattr(getattr(torch, "_C", None), "_cuda_setStream") and hasattr(
+        getattr(flagos, "_C", None), "_get_native_current_raw_stream"
+    ):
+        torch.cuda.set_stream = flagos.set_stream
+
+    # Only the native guard can select streams without calling back into CUDA.
+    if (
+        not hasattr(getattr(torch, "_C", None), "_cuda_setStream")
+        and hasattr(getattr(flagos, "_C", None), "_get_native_current_raw_stream")
+        and getattr(flagos, "set_stream", None) is not None
+    ):
+        torch.cuda.set_stream = flagos.set_stream
+
+    memory_stats = getattr(flagos, "memory_stats", None)
+    if memory_stats is not None:
+
+        def _device_arg(device):
+            return None if device is None else _device_index(device)
+
+        def _metax_memory_stats(device=None):
+            stats = dict(memory_stats(_device_arg(device)))
+            stats["allocated_bytes.all.current"] = stats["allocated_bytes"]
+            stats["allocated_bytes.all.peak"] = stats["peak_allocated_bytes"]
+            stats["reserved_bytes.all.current"] = stats["reserved_bytes"]
+            stats["reserved_bytes.all.peak"] = stats["peak_reserved_bytes"]
+            return stats
+
+        def _memory_allocated(device=None):
+            stats = dict(memory_stats(_device_arg(device)))
+            return stats["allocated_bytes"]
+
+        def _max_memory_allocated(device=None):
+            stats = dict(memory_stats(_device_arg(device)))
+            return stats["peak_allocated_bytes"]
+
+        def _memory_reserved(device=None):
+            stats = dict(memory_stats(_device_arg(device)))
+            return stats["reserved_bytes"]
+
+        def _max_memory_reserved(device=None):
+            stats = dict(memory_stats(_device_arg(device)))
+            return stats["peak_reserved_bytes"]
+
+        torch.cuda.memory_stats = _metax_memory_stats
+        torch.cuda.memory_allocated = _memory_allocated
+        torch.cuda.max_memory_allocated = _max_memory_allocated
+        torch.cuda.memory_reserved = _memory_reserved
+        torch.cuda.max_memory_reserved = _max_memory_reserved
 
 
 def patch_torch_cuda_for_metax():
@@ -532,10 +621,10 @@ def patch_torch_cuda_for_metax():
 
     torch.cuda.synchronize = _metax_synchronize
     torch.cuda.current_stream = lambda device=None: _MetaxStreamShim(
-        _device_index(device)
+        _current_device() if device is None else _device_index(device)
     )
     torch.cuda.default_stream = lambda device=None: _MetaxStreamShim(
-        _device_index(device)
+        _current_device() if device is None else _device_index(device)
     )
 
     # Inductor's autotuner constructs torch.cuda.Event directly. Its default
@@ -585,6 +674,75 @@ def patch_torch_cuda_for_metax():
     except Exception:
         pass
 
+    def _is_current_stream_capturing() -> bool:
+        if _flagos is not None:
+            is_init = getattr(_flagos, "is_initialized", None)
+            if callable(is_init) and not is_init():
+                return False
+        try:
+            raw = _current_raw_stream(_current_device())
+        except Exception:
+            return False
+        status = ctypes.c_int(0)
+        if _mcruntime is not None:
+            try:
+                if (
+                    _mcruntime.mcStreamIsCapturing(
+                        ctypes.c_void_p(raw), ctypes.byref(status)
+                    )
+                    == 0
+                ):
+                    return status.value != 0
+            except (AttributeError, OSError):
+                pass
+        cudart = _get_cudart()
+        if cudart is not None:
+            try:
+                if (
+                    cudart.cudaStreamIsCapturing(
+                        ctypes.c_void_p(raw), ctypes.byref(status)
+                    )
+                    == 0
+                ):
+                    return status.value != 0
+            except (AttributeError, OSError):
+                pass
+        return False
+
+    import importlib
+
+    try:
+        importlib.import_module("torch.cuda.graphs")
+    except Exception:
+        pass
+    graphs_mod = getattr(torch.cuda, "graphs", None)
+    c_capture = getattr(torch._C, "_cuda_isCurrentStreamCapturing", None)
+    graphs_capture = (
+        getattr(graphs_mod, "_cuda_isCurrentStreamCapturing", None)
+        if graphs_mod is not None
+        else None
+    )
+    graph_cls = getattr(torch._C, "_CUDAGraph", None)
+    if (
+        graph_cls is None
+        or getattr(graph_cls, "__module__", None) != "torch._C"
+        or c_capture is None
+        or isinstance(c_capture, type)
+        or getattr(c_capture, "__module__", None) == "torch._utils"
+        or isinstance(graphs_capture, type)
+        or getattr(graphs_capture, "__module__", None) == "torch._utils"
+    ):
+        torch.cuda.is_current_stream_capturing = _is_current_stream_capturing
+        if graphs_mod is not None:
+            graphs_mod.is_current_stream_capturing = _is_current_stream_capturing
+            graphs_mod._cuda_isCurrentStreamCapturing = _is_current_stream_capturing
+        try:
+            torch._C._cuda_isCurrentStreamCapturing = _is_current_stream_capturing
+        except Exception:
+            pass
+        if _flagos is not None and not hasattr(_flagos, "is_current_stream_capturing"):
+            _flagos.is_current_stream_capturing = _is_current_stream_capturing
+
     # Seeding: with is_available()=True, torch.manual_seed() calls
     # torch.cuda.manual_seed_all(), which walks torch.cuda.default_generators
     # -- an empty tuple on the CPU wheel -> IndexError. Install per-device CUDA
@@ -594,22 +752,34 @@ def patch_torch_cuda_for_metax():
     # must be CUDA generators, NOT flagos.default_generators (CPUGeneratorImpl,
     # ~5KB mt19937 state) -- pointing default_generators at those would make
     # gems' `c0, c1 = state.view(int64)` fail with "too many values to unpack".
+    def _rng_device_count():
+        flagos_mod = getattr(torch, "flagos", _flagos)
+        if flagos_mod is not None and hasattr(flagos_mod, "device_count"):
+            return flagos_mod.device_count()
+        return 1
+
     def _manual_seed_all(seed):
         seed = int(seed)
+        count = _rng_device_count()
+        if count <= 0:
+            return
         try:
-            n = _flagos.device_count() if _flagos is not None else 1
-            for i in range(max(n, 1)):
+            for i in range(count):
                 _get_cuda_generator(i).manual_seed(seed)
         except Exception:
             pass
 
     def _manual_seed(seed):
         seed = int(seed)
+        count = _rng_device_count()
+        if count <= 0:
+            return
         idx = _current_device()
-        try:
-            _get_cuda_generator(idx).manual_seed(seed)
-        except Exception:
-            pass
+        if 0 <= idx < count:
+            try:
+                _get_cuda_generator(idx).manual_seed(seed)
+            except Exception:
+                pass
 
     torch.cuda.manual_seed_all = _manual_seed_all
     torch.cuda.manual_seed = _manual_seed
@@ -633,10 +803,12 @@ def patch_torch_cuda_for_metax():
             _manual_seed_all(seed)
 
         def _flagos_get_rng_state(device="flagos"):
-            return _get_cuda_generator(_device_index(device)).get_state()
+            idx = _resolve_rng_device_index(device, _current_device, _rng_device_count)
+            return _get_cuda_generator(idx).get_state()
 
         def _flagos_set_rng_state(state, device="flagos"):
-            _get_cuda_generator(_device_index(device)).set_state(state)
+            idx = _resolve_rng_device_index(device, _current_device, _rng_device_count)
+            _get_cuda_generator(idx).set_state(state)
 
         _flagos.manual_seed = _flagos_manual_seed
         _flagos.manual_seed_all = _flagos_manual_seed_all
@@ -794,6 +966,13 @@ def _patch_cuda_tensor_ops(metax_path):
     _orig_zero = torch.Tensor.zero_
 
     def _is_metax_device_tensor(tensor):
+        # Fake and functional tensors can advertise a real device during
+        # lowering. Keep storage access out of tracing and subclass dispatch.
+        if torch.compiler.is_compiling() or type(tensor) not in (
+            torch.Tensor,
+            torch.nn.Parameter,
+        ):
+            return False
         return tensor.is_cuda or tensor.device.type in ("flagos", "privateuseone")
 
     def _metax_zero_(self):

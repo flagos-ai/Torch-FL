@@ -188,7 +188,7 @@ class Dispatcher {
     }
   }
 
-  // The kernel `device` resolves to, including GetFn's own degradation, or
+  // The kernel registered for this exact backend, or
   // nullptr. Lets a kernel set claim an empty slot without displacing the set
   // the conf's key actually names (soft_lowp/dispatch.cc).
   FnPtr KernelFor(Backend device) const {
@@ -217,8 +217,9 @@ class Dispatcher {
       cached_config_.store(configured, std::memory_order_release);
     }
     Backend backend = configured->backend;
-    auto fn = ResolveFn(op_name_, *configured, backend, args...);
-    LogDispatch(op_name_, backend);
+    RouteReason reason = RouteReason::Configured;
+    auto fn = ResolveFn(op_name_, *configured, backend, reason, args...);
+    if (fn) LogDispatch(op_name_, backend, reason);
 
     if (!fn) {
       ThrowIfForcedBackendMissing(op_name_, backend);
@@ -270,8 +271,8 @@ class Dispatcher {
   // spine of this path is that the pair is decoded to an ordinary one instead
   // of being spelled in a low-precision dtype. The other arms do not; and the
   // kernel the route lands on must exist. Where it does not -- an empty
-  // flaggems_cpp slot on a build without liboperators -- GetFn degrades to
-  // whatever else is registered, and that is not the route the conf named.
+  // flaggems_cpp slot on a build without liboperators -- an alternative
+  // registration cannot satisfy the requested route.
   // And the name must be the conf's: an op the table does not hold answers
   // kFlagGems, which the second test already refuses.
   bool RouteAcceptsDecoded(const char* route_key) const {
@@ -291,13 +292,8 @@ class Dispatcher {
   // runtime_error rather than TORCH_CHECK; the software path's callers expect
   // that.
   //
-  // DispatchAs resolves the key but its kernel comes out of GetFn, which
-  // degrades an empty slot to whatever else is registered: a conf naming
-  // flaggems for a key whose C++ slot is empty -- Medusa GPU, no liboperators --
-  // lands on this file's own fallback wrappers, which answers with the pair
-  // again. That degradation is the wrong answer here, so the fall-through is
-  // opt-in by naming a registered slot for the decoded pair.
-  //
+  // Decoded pairs require an exact slot. Any alternative must be named
+  // explicitly through FLAGOS_SOFT_LOWP_STAY_ON_ROUTE.
   // The kernel is returned rather than called here: the call belongs at the
   // call site, made on the kernel's own type (soft_lowp/ops.cc).
   FnPtr DecodedKernel(const std::string& route_key) const {
@@ -334,8 +330,9 @@ class Dispatcher {
   decltype(auto) DispatchAs(const char* op, Args&&... args) const {
     const auto& configured = GetBackendConfigForOp(op);
     auto backend = configured.backend;
-    auto fn = ResolveFn(op, configured, backend, args...);
-    LogDispatch(op, backend);
+    RouteReason reason = RouteReason::Configured;
+    auto fn = ResolveFn(op, configured, backend, reason, args...);
+    if (fn) LogDispatch(op, backend, reason);
 
     if (!fn) ThrowIfForcedBackendMissing(op, backend);
 
@@ -374,40 +371,61 @@ class Dispatcher {
     return {nullptr, Backend::kNone};
   }
 
+  enum class RouteReason {
+    Configured, DtypeOverride, DtypeSlotMissing, OptionalSlotMissing,
+    DtypeRejected, NoVendorSlot
+  };
+
+  // Only these substitutions are valid for an absent base kernel. Never
+  // substitute a conditional dtype slot or a kernel requested by name.
+  static Backend Alternative(Backend requested) {
+    switch (requested) {
+      case Backend::kFlagGemsCpp: return Backend::kFlagGems;
+      case Backend::kFlagGems:
+      case Backend::kTileOps: return Backend::kFlagGemsCpp;
+      default: return Backend::kUncached;
+    }
+  }
+
   template <typename... Args>
-  FnPtr ResolveFn(const char* op_name, const BackendConfigEntry& configured, Backend& backend,
-                  const Args&... args) const {
+  FnPtr ResolveFn(const char* op_name, const BackendConfigEntry& configured,
+                  Backend& backend, RouteReason& reason, const Args&... args) const {
     for (const auto& candidate : configured.dtypes) {
       if (detail::ConfiguredDtypeMatchesArgs(candidate.dtype_mask, args...)) {
         if (auto fn = GetFn(candidate.backend)) {
           backend = candidate.backend;
+          reason = RouteReason::DtypeOverride;
           return fn;
         }
+        reason = RouteReason::DtypeSlotMissing;
       }
     }
     FnPtr fn = GetFn(backend);
-    if (backend != Backend::kFlagGems || fn == nullptr) return fn;
-    if (!detail::FlagGemsRejectsArgs(op_name, args...)) return fn;
+    if (!fn) {
+      const auto alternative = Alternative(backend);
+      fn = GetFn(alternative);
+      if (!fn) return nullptr;
+      reason = RouteReason::OptionalSlotMissing;
+      backend = alternative;
+    }
+    if (backend != Backend::kFlagGems ||
+        !detail::FlagGemsRejectsArgs(op_name, args...)) return fn;
 
     auto [vendor_fn, vendor_backend] = VendorSlot();
-    if (vendor_fn == nullptr) {
-      // FlagGems is the only implementation this build has for the op, so
-      // there is nothing to fall back to. Let the call fail where it would
-      // have failed anyway, rather than reporting a routing problem.
+    if (!vendor_fn) {
+      // Preserve the existing no-substitution policy for vendor gaps.
+      reason = RouteReason::NoVendorSlot;
       return fn;
     }
+    reason = RouteReason::DtypeRejected;
     backend = vendor_backend;
     return vendor_fn;
   }
 
   FnPtr GetFn(Backend device) const {
     switch (device) {
-      // Use the corresponding FlagGems kernel when the requested wrapper
-      // is unavailable in this build.
-      case Backend::kFlagGemsCpp:
-        return flaggems_cpp_fn_ ? flaggems_cpp_fn_ : flaggems_fn_;
-      case Backend::kFlagGems:
-        return flaggems_fn_ ? flaggems_fn_ : flaggems_cpp_fn_;
+      case Backend::kFlagGemsCpp: return flaggems_cpp_fn_;
+      case Backend::kFlagGems:    return flaggems_fn_;
       case Backend::kAscend:        return ascend_fn_;
       case Backend::kMthreads:      return mthreads_fn_;
       case Backend::kMetax:         return metax_fn_.load(std::memory_order_acquire);
@@ -420,14 +438,7 @@ class Dispatcher {
       case Backend::kNvidia:        return nvidia_fn_.load(std::memory_order_acquire);
       case Backend::kHygon:         return hygon_fn_.load(std::memory_order_acquire);
       case Backend::kThead:         return thead_fn_.load(std::memory_order_acquire);
-      // TileOPs kernels live in Python and are bound via torch.library on
-      // PrivateUse1, which intercepts before this dispatcher is reached. A conf
-      // entry of "tileops" therefore only lands here when that registration did
-      // not happen (TileOPs missing, non-SM90 host, or the op was filtered out),
-      // so fall back instead of hard-failing on an empty slot.
-      case Backend::kTileOps:
-        if (tileops_fn_) return tileops_fn_;
-        return flaggems_cpp_fn_;
+      case Backend::kTileOps:       return tileops_fn_;
       // "none" means the platform has no accelerated impl for this op. Codegen
       // is expected to skip m.impl() for it so the call reaches cpu_fallback
       // and never arrives here. Landing here means the registration and the
@@ -489,11 +500,24 @@ class Dispatcher {
            "registered for";
   }
 
-  static void LogDispatch(const char* op_name, Backend backend) {
+  static void LogDispatch(const char* op_name, Backend backend,
+                          RouteReason reason = RouteReason::Configured) {
     static const bool enabled = LogEnabled("dispatch");
     if (!enabled) return;
     fprintf(stderr, "[flagos dispatch] %s -> %s\n", op_name,
             BackendLogName(backend));
+    // Preserve the original dispatch line for existing trace readers.
+    const char* code = nullptr;
+    switch (reason) {
+      case RouteReason::Configured: return;
+      case RouteReason::DtypeOverride: code = "dtype_override"; break;
+      case RouteReason::DtypeSlotMissing: code = "dtype_slot_missing"; break;
+      case RouteReason::OptionalSlotMissing: code = "optional_slot_missing"; break;
+      case RouteReason::DtypeRejected: code = "dtype_rejected"; break;
+      case RouteReason::NoVendorSlot: code = "no_vendor_slot"; break;
+    }
+    fprintf(stderr, "[flagos route] %s effective=%s reason=%s\n",
+            op_name, BackendLogName(backend), code);
   }
 
   const char* op_name_ = nullptr;

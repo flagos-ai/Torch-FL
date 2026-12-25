@@ -316,8 +316,8 @@ def reset_peak_memory_stats(device=None):
 class Stream(torch.cuda.Stream):
     """Create a stream for the wheel's device runtime.
 
-    On Hygon, MUSA, and NVIDIA, the public constructor returns a ``torch.Stream``
-    backed by the PrivateUse1 guard for use with APIs such as
+    On Hygon, MetaX, MUSA, and NVIDIA, the public constructor returns a
+    ``torch.Stream`` backed by the PrivateUse1 guard for use with APIs such as
     ``Tensor.record_stream``.
     """
 
@@ -325,7 +325,7 @@ class Stream(torch.cuda.Stream):
         if (
             cls is Stream
             and not kwargs
-            and _platform() in {"dcu", "musa", "cuda"}
+            and _platform() in {"dcu", "metax", "musa", "cuda"}
             and hasattr(_C, "_get_native_current_raw_stream")
         ):
             # FSDP passes the object directly to Tensor.record_stream. The
@@ -436,6 +436,39 @@ class Stream(torch.cuda.Stream):
 
 def _real_current_stream(device=None):
     return _streams.current_stream(device)
+
+
+def _install_record_stream_compat() -> None:
+    """Allow ``Tensor.record_stream`` on ``flagos`` tensors to accept FlagOS streams.
+
+    FSDP calls ``tensor.record_stream(device_handle.current_stream())`` in
+    ``_post_forward`` and ``tensor.record_stream(state._post_backward_stream)``
+    in ``_post_backward_hook``. On CPU-torch and native vendor builds where
+    ``current_stream()`` or ``flagos.Stream()`` returns a Python stream facade
+    rather than a ``torch.Stream`` subclass, C++ ``THPVariable_record_stream``
+    rejects the argument with ``RuntimeError: unknown parameter type`` before
+    reaching ``WrapperRecordStream``. Coercing FlagOS stream wrappers into a
+    borrowed ``PrivateUse1`` ``torch.Stream`` bridges the C++ check while
+    preserving ``unknown parameter type`` for invalid arguments.
+    """
+    current = torch.Tensor.record_stream
+    if getattr(current, "_flagos_orig", None) is not None:
+        return
+
+    @torch._dynamo.disable
+    def _record_stream(self, stream):
+        if self.device.type in ("flagos", "privateuseone"):
+            fallback_idx = 0 if self.device.index is None else int(self.device.index)
+            coerced = _streams.coerce_privateuse1_stream(stream, fallback_idx)
+            if coerced is not None:
+                return current(self, coerced)
+        return current(self, stream)
+
+    _record_stream._flagos_orig = current  # type: ignore[attr-defined]
+    torch.Tensor.record_stream = _record_stream  # type: ignore[method-assign]
+
+
+_install_record_stream_compat()
 
 
 class _HostTimedEvent:
@@ -626,6 +659,14 @@ def set_stream(stream) -> None:
 def stream(s):
     """Select a stream for the region and restore the previous stream on exit."""
     return _streams.stream_scope(s)
+
+
+def _compat_stream_capture() -> bool:
+    """CUDA-compatible callers query capture even on wheels without graphs."""
+    try:
+        return is_current_stream_capturing()
+    except NotImplementedError:
+        return False
 
 
 def get_amp_supported_dtype():

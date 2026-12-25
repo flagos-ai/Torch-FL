@@ -186,9 +186,9 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # claim carries every dtype through the prelude, so the key cannot box), and
     # left this count at the pre-reroute 452. The hygon lane reported the two it
     # had gained as `assert 454 == 452`.
-    "dcu": 464,
+    "dcu": 465,
     # The staged Hygon Native Host wheel has 476 FlagGems base routes.
-    "dcu_native_host": 471,
+    "dcu_native_host": 472,
     # Isolated full-model precision checks restore SiLU to FlagGems.
     "gcu": 249,
     # The iluvatar lane's landing: the conf routes 583 ops to FlagGems, thirteen
@@ -213,10 +213,11 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # FlagGems' complex `add` is wrong on this chip, which `FlagGemsRejectsDtype`
     # now expresses at run time instead. `add.Scalar` stays on `none` -- FlagGems
     # 5.4.0 ships no kernel for that overload.
-    "iluvatar": 580,
+    # Exclude recursive eigvals and invalid LDL factors on the RC wheel.
+    "iluvatar": 578,
     # The P800 survey excludes recursive eigvals and invalid LDL factors.
     # See KUNLUNXIN_FLAGGEMS_MEASURED for the admission criteria.
-    "kunlunxin": 252,
+    "kunlunxin": 256,
     # Includes the C550 AMP routes (including BCE), ReLU and pointwise routes.
     "metax": 588,
     # 0: the apple conf routes no operator to FlagGems -- its native MPSGraph
@@ -245,7 +246,7 @@ EXPECTED_SDPA_ROUTE: dict[str, str | None] = {
     # The Iluvatar route calls CoreX's fused kernel for the shapes and dtypes
     # admitted by backends/iluvatar/fused_attention.h.
     "iluvatar": "iluvatar",
-    "kunlunxin": "none",
+    "kunlunxin": "kunlunxin",
     "metax": "flaggems",
     "apple": "none",
     "musa": "none",

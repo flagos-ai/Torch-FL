@@ -3,9 +3,12 @@
 #include "common.h"
 
 #include <ATen/Context.h>
+#include <ATen/OpMathType.h>
 #include <ATen/ExpandUtils.h>
+#include <ATen/native/layer_norm.h>
 #include <flagos_env.h>
 
+#include <algorithm>
 #if defined(FLAGOS_HAS_MCBLAS)
 #include "backends/flagos/metax_native_precision.h"
 #include <ATen/MemoryOverlap.h>
@@ -18,6 +21,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <limits>
 
 namespace at::native::flagos {
 
@@ -293,6 +297,117 @@ bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs) {
   return true;
 }
 
+namespace {
+bool HasLstmTensor(const std::optional<at::Tensor>& tensor) {
+  return tensor.has_value() && tensor->defined();
+}
+
+void CheckLstmOptions(const at::Tensor& tensor, const at::Tensor& like,
+                      const char* name) {
+  TORCH_CHECK(tensor.layout() == at::kStrided && tensor.device() == like.device() &&
+                  tensor.scalar_type() == like.scalar_type(),
+              "LSTM ", name, " must be strided and match the cell device and dtype");
+}
+
+void CheckLstmGateShape(const at::Tensor& gates, const at::Tensor& cx) {
+  TORCH_CHECK(cx.dim() == 2 && gates.dim() == 2 && gates.size(0) == cx.size(0) &&
+                  gates.size(1) % 4 == 0 && gates.size(1) / 4 == cx.size(1),
+              "LSTM expected four gates for each cell element");
+  const auto dtype = cx.scalar_type();
+  TORCH_CHECK(dtype == at::kHalf || dtype == at::kBFloat16 || dtype == at::kFloat ||
+                  dtype == at::kDouble,
+              "LSTM expected a floating-point cell dtype");
+}
+}  // namespace
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellForward(
+    const at::Tensor& input_gates, const at::Tensor& hidden_gates,
+    const at::Tensor& cx, const std::optional<at::Tensor>& input_bias,
+    const std::optional<at::Tensor>& hidden_bias) {
+  CheckLstmGateShape(input_gates, cx);
+  CheckLstmOptions(input_gates, cx, "input gates");
+  CheckLstmOptions(hidden_gates, cx, "hidden gates");
+  TORCH_CHECK(hidden_gates.sizes() == input_gates.sizes(),
+              "LSTM input and hidden gates must have the same shape");
+  for (const auto* bias : {&input_bias, &hidden_bias}) {
+    if (HasLstmTensor(*bias)) {
+      CheckLstmOptions(**bias, cx, "bias");
+      TORCH_CHECK((*bias)->dim() == 1 && (*bias)->size(0) == input_gates.size(1),
+                  "LSTM bias must have one element per gate column");
+    }
+  }
+  if (cx.numel() == 0) {
+    return {at::empty(cx.sizes(), cx.options()), at::empty(cx.sizes(), cx.options()),
+            at::empty(input_gates.sizes(), input_gates.options())};
+  }
+
+  // Derive the saved gate activations and both outputs from the same sums.
+  // The published fused kernel saves rounded preactivations instead.
+  const auto dtype = cx.scalar_type();
+  const auto math_dtype = at::toOpMathType(dtype);
+  auto gates = at::add(input_gates.to(math_dtype), hidden_gates.to(math_dtype));
+  if (HasLstmTensor(input_bias)) gates = at::add(gates, input_bias->to(math_dtype));
+  if (HasLstmTensor(hidden_bias)) gates = at::add(gates, hidden_bias->to(math_dtype));
+  const auto width = cx.size(1);
+  const auto i = gates.narrow(1, 0, width).sigmoid();
+  const auto f = gates.narrow(1, width, width).sigmoid();
+  const auto g = gates.narrow(1, 2 * width, width).tanh();
+  const auto o = gates.narrow(1, 3 * width, width).sigmoid();
+  const auto cy = at::add(at::mul(f, cx.to(math_dtype)), at::mul(i, g));
+  const auto hy = at::mul(o, cy.tanh());
+  return {hy.to(dtype).contiguous(), cy.to(dtype).contiguous(),
+          at::cat({i, f, g, o}, 1).to(dtype)};
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellBackward(
+    const std::optional<at::Tensor>& grad_hy,
+    const std::optional<at::Tensor>& grad_cy, const at::Tensor& cx,
+    const at::Tensor& cy, const at::Tensor& workspace, bool has_bias) {
+  const auto has_hy = HasLstmTensor(grad_hy);
+  const auto has_cy = HasLstmTensor(grad_cy);
+  if (!has_hy && !has_cy) return {};
+
+  CheckLstmGateShape(workspace, cx);
+  CheckLstmOptions(workspace, cx, "workspace");
+  CheckLstmOptions(cy, cx, "cell output");
+  TORCH_CHECK(cy.sizes() == cx.sizes(), "LSTM cell states must have the same shape");
+  for (const auto* grad : {&grad_hy, &grad_cy}) {
+    if (HasLstmTensor(*grad)) {
+      CheckLstmOptions(**grad, cx, "output gradient");
+      TORCH_CHECK((*grad)->sizes() == cx.sizes(),
+                  "LSTM output gradients must match the cell shape");
+    }
+  }
+  if (cx.numel() == 0) {
+    auto bias = has_bias ? at::zeros({workspace.size(1)}, workspace.options()) : at::Tensor{};
+    return {at::empty(workspace.sizes(), workspace.options()),
+            at::empty(cx.sizes(), cx.options()), std::move(bias)};
+  }
+
+  const auto dtype = cx.scalar_type();
+  const auto math_dtype = at::toOpMathType(dtype);
+  const auto gh = has_hy ? grad_hy->to(math_dtype) : at::Tensor{};
+  const auto width = cx.size(1);
+  const auto gates = workspace.to(math_dtype);
+  const auto i = gates.narrow(1, 0, width);
+  const auto f = gates.narrow(1, width, width);
+  const auto g = gates.narrow(1, 2 * width, width);
+  const auto o = gates.narrow(1, 3 * width, width);
+  const auto tanh_cy = cy.to(math_dtype).tanh();
+  const auto dh_o = has_hy ? at::mul(gh, o) : at::mul(o, 0);
+  const auto dh_tanh = has_hy ? at::mul(gh, tanh_cy) : at::mul(tanh_cy, 0);
+  auto dc = at::mul(dh_o, at::rsub(at::mul(tanh_cy, tanh_cy), 1));
+  if (has_cy) dc = at::add(dc, grad_cy->to(math_dtype));
+  const auto di = at::mul(at::mul(at::mul(dc, g), i), at::rsub(i, 1));
+  const auto df = at::mul(at::mul(at::mul(dc, cx.to(math_dtype)), f), at::rsub(f, 1));
+  const auto dg = at::mul(at::mul(dc, i), at::rsub(at::mul(g, g), 1));
+  const auto dout = at::mul(at::mul(dh_tanh, o), at::rsub(o, 1));
+  auto grad_gates = at::cat({di, df, dg, dout}, 1).to(dtype);
+  auto grad_cx = at::mul(dc, f).to(dtype).contiguous();
+  auto grad_bias = has_bias ? grad_gates.sum(at::IntArrayRef{0}) : at::Tensor{};
+  return {std::move(grad_gates), std::move(grad_cx), std::move(grad_bias)};
+}
+
 bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
                     int64_t rank, at::Tensor& result) {
   if (lhs.numel() != 0 && rhs.numel() != 0) return false;
@@ -311,6 +426,41 @@ bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
   result = at::empty(shape, lhs.options());
   if (result.numel() > 0) result.zero_();
   return true;
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> TryEmptyMixedLayerNorm(
+    const at::Tensor& input, at::IntArrayRef normalized_shape,
+    const std::optional<at::Tensor>& weight,
+    const std::optional<at::Tensor>& bias) {
+  if (input.numel() != 0) return {};
+  const auto dtype = input.scalar_type();
+  if (dtype != at::kHalf && dtype != at::kBFloat16) return {};
+  const at::Tensor undefined;
+  const auto& gamma = weight ? *weight : undefined;
+  const auto& beta = bias ? *bias : undefined;
+  const auto is_float = [](const at::Tensor& tensor) {
+    return tensor.defined() && tensor.scalar_type() == at::kFloat;
+  };
+  if (!is_float(gamma) && !is_float(beta)) return {};
+
+  TORCH_CHECK((!gamma.defined() || is_float(gamma)) && (!beta.defined() || is_float(beta)),
+              "mixed layer_norm requires FP32 affine parameters");
+  TORCH_CHECK((!gamma.defined() || gamma.device() == input.device()) &&
+              (!beta.defined() || beta.device() == input.device()),
+              "layer_norm inputs must use the same device");
+  const auto rows = at::native::_check_layer_norm_inputs(
+      input, normalized_shape, gamma, beta).first;
+  auto stats_shape = input.sizes().vec();
+  std::fill(stats_shape.end() - normalized_shape.size(), stats_shape.end(), 1);
+
+  const auto stats_options = input.options().dtype(at::kFloat);
+  auto output = at::empty(input.sizes(), input.options());
+  if (rows == 0) {
+    return {output, at::empty(stats_shape, stats_options),
+            at::empty(stats_shape, stats_options)};
+  }
+  return {output, at::zeros(stats_shape, stats_options),
+          at::full(stats_shape, std::numeric_limits<float>::quiet_NaN(), stats_options)};
 }
 
 #if defined(FLAGOS_HAS_MCBLAS)

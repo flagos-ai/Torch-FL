@@ -325,18 +325,20 @@ class TestFlagGemsConfConsistency:
         raised ``TypeError: dynamic_func() missing 1 required positional
         argument: 'BLOCK_N'`` on MetaX hardware).
 
-        Torch-FL also supplies indexed reductions, explicit-generator sampling,
-        and a cuDNN convolution adapter.
+        Torch-FL also supplies reduction adapters, random sampling adapters,
+        long Hygon vector products, and a cuDNN convolution adapter.
         """
         paths = re.findall(
-            r'CallPythonOp_\w+\("([^"]+)"',
+            r'CallPythonOp_\w+\(\s*"([^"]+)"',
             _read(_KERNELS_CC),
         )
         assert paths, f"no Python operation calls found in {_KERNELS_CC.name}"
         adapters = {
             f"torch_fl.compat.flaggems.reductions.{name}"
-            for name in ("argmin", "max_dim", "min_dim")
+            for name in ("argmax", "argmin", "max_dim", "min_dim", "logsumexp_inner")
         }
+        adapters.add("torch_fl.compat.flaggems.hygon_addmm.addmm_vector")
+        adapters.add("torch_fl.compat.flaggems.random.fill_low_precision_uniform")
         adapters.add("torch_fl.compat.flaggems.random.fill_randn")
         adapters.add("torch_fl.accelerator.nvidia._cudnn.convolution")
         assert adapters.issubset(paths), sorted(adapters.difference(paths))

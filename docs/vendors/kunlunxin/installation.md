@@ -36,7 +36,8 @@ follow-up (see [FlagGems on Kunlunxin](#flaggems-on-kunlunxin)).
 
 The P800 job prefers an explicit `XDNN_ROOT` or a complete SDK under
 `XPU_ROOT`. The pinned image also supplies XDNN alongside XMLIR. The CI
-hook verifies a digest of two header trees and six shared libraries, then
+hook verifies a digest of five header trees, runtime libraries,
+and the XPU JIT compiler with its device builtins. It then
 stages just those files under the job's temporary directory. The isolated
 interpreter uses official CPU PyTorch. Neither Python modules nor vendor
 PyTorch libraries are added to its search paths. When changing the image,

@@ -489,6 +489,21 @@ class HostSource(ast.NodeTransformer):
     def __init__(self, modules=()):
         self.modules = modules
 
+    def visit_IfExp(self, node):
+        self.generic_visit(node)
+        # Inline tuner choices also appear inside generator expressions.
+        # Materialize Python tuples so Cython cannot infer incompatible C tuples.
+        if (
+            isinstance(node.body, ast.Tuple)
+            and isinstance(node.orelse, ast.Tuple)
+            and len(node.body.elts) != len(node.orelse.elts)
+        ):
+            for branch in ("body", "orelse"):
+                items = ast.List(getattr(node, branch).elts, ast.Load())
+                call = ast.Call(ast.Name("tuple", ast.Load()), [items], [])
+                setattr(node, branch, call)
+        return node
+
     def visit_Assign(self, node):
         value = node.value
         # Published tuners choose different tuple arities or a scalar.
@@ -540,6 +555,7 @@ class HostSource(ast.NodeTransformer):
             "_prepare_c_launch": "double",
             "_empty": "size_t",
             "_dispatch": "const",
+            "_launch": "signed",
         }.get(node.name)
         if reserved and any(arg.arg == reserved for arg in node.args.args):
             for item in ast.walk(node):
@@ -566,6 +582,20 @@ def source_module(module, package, modules=()):
     digest = hashlib.sha256(published).hexdigest()
     tree = ast.parse(source)
     definitions = []
+    # Ascend defines TensorView hosts under a feature guard. Compile the active
+    # helpers so their JIT globals go through the same resolver as other hosts.
+    if vars(module).get("HAS_TENSORVIEW"):
+        tree.body = [
+            child
+            for node in tree.body
+            for child in (
+                node.body
+                if isinstance(node, ast.If)
+                and isinstance(node.test, ast.Name)
+                and node.test.id == "HAS_TENSORVIEW"
+                else [node]
+            )
+        ]
     # A device function can be saved under an alias and then replaced by a
     # same-named host function. Only the visible definition belongs to this
     # binding; aliases retain their original JIT objects through _original.

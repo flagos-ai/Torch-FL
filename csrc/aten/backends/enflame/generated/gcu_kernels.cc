@@ -17,6 +17,7 @@
 #include <ATen/ops/bitwise_and_ops.h>
 #include <ATen/ops/bitwise_not_ops.h>
 #include <ATen/ops/bitwise_or_ops.h>
+#include <ATen/native/BinaryOps.h>
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/RangeUtils.h>
 #include <ATen/native/ReduceOpsUtils.h>
@@ -682,6 +683,7 @@ at::Tensor PowTensorTensorKernelGcu(const at::Tensor& self, const at::Tensor& ot
 REGISTER_IMPL_TO_DISPATCHER(PowTensorTensorFn, pow_tensor_tensor_dispatcher, Backend::kEnflame, PowTensorTensorKernelGcu)
 
 at::Tensor AddTensorKernelGcu(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+  at::native::alpha_check(at::result_type(self, other), alpha);
   if (at::result_type(self, other) == at::kLong && alpha.isIntegral(false) &&
       alpha.toLong() == 1) {
     return LongAddOrSubtract(self, other, false);
@@ -718,6 +720,7 @@ at::Tensor AddTensorKernelGcu(const at::Tensor& self, const at::Tensor& other, c
 REGISTER_IMPL_TO_DISPATCHER(AddTensorFn, add_tensor_dispatcher, Backend::kEnflame, AddTensorKernelGcu)
 
 at::Tensor SubTensorKernelGcu(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+  at::native::alpha_check(at::result_type(self, other), alpha);
   if (at::result_type(self, other) == at::kLong && alpha.isIntegral(false) &&
       alpha.toLong() == 1) {
     return LongAddOrSubtract(self, other, true);
@@ -790,6 +793,7 @@ at::Tensor& MulOutKernelGcu(const at::Tensor& self, const at::Tensor& other, at:
 REGISTER_IMPL_TO_DISPATCHER(MulOutFn, mul_out_dispatcher, Backend::kEnflame, MulOutKernelGcu)
 
 at::Tensor& AddOutKernelGcu(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha, at::Tensor& out) {
+  at::native::alpha_check(at::result_type(self, other), alpha);
   gcu::TopsDeviceGuard out_guard(self);
   TORCH_CHECK(
       c10::canCast(at::result_type(self, other), out.scalar_type()),
@@ -835,6 +839,7 @@ at::Tensor& AddOutKernelGcu(const at::Tensor& self, const at::Tensor& other, con
 REGISTER_IMPL_TO_DISPATCHER(AddOutFn, add_out_dispatcher, Backend::kEnflame, AddOutKernelGcu)
 
 at::Tensor& SubOutKernelGcu(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha, at::Tensor& out) {
+  at::native::alpha_check(at::result_type(self, other), alpha);
   gcu::TopsDeviceGuard out_guard(self);
   TORCH_CHECK(
       c10::canCast(at::result_type(self, other), out.scalar_type()),
@@ -3248,12 +3253,13 @@ at::Tensor& IndexAddOutKernelGcu(const at::Tensor& self, int64_t dim, const at::
     return out;
   }
   // Keep the destination separate until duplicate indices have been accumulated.
-  at::DimVector shape(input.dim(), 1);
-  shape[axis] = index.numel();
-  auto indices = index.to(at::kLong).reshape(shape).expand(sizes).contiguous();
   auto updates = values.contiguous();
   if (!alpha.equal(1)) updates = updates.mul(alpha).to(self.scalar_type());
-  auto result = at::scatter_reduce(input.contiguous(), axis, indices, updates, "sum", true);
+  const auto rows = updates.movedim(axis, 0).contiguous();
+  const auto sums = at::embedding_dense_backward(
+      rows.reshape({index.numel(), -1}), index.reshape({-1}), input.size(axis), -1, false);
+  const auto delta = sums.reshape(input.movedim(axis, 0).sizes()).movedim(0, axis);
+  auto result = at::add(input, delta);
   out.copy_(result.reshape(self.sizes()));
   return out;
 }

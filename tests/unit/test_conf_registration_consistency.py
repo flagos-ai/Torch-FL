@@ -55,6 +55,7 @@ BACKENDS_DIR = ATEN_DIR / "backends"
 # ``scripts/codegen/gen_vendor_confs.py``.
 EXTRA_NATIVE = {
     "ascend": {"matmul", "matmul_backward"},
+    "kunlunxin": {"scaled_dot_product_attention"},
     "iluvatar": {
         "_conj",
         "view_as_real",
@@ -538,14 +539,17 @@ def test_cmake_selects_registration_fragments(tmp_path, platform, overrides, exp
     ]
     assert paths == expected_paths
     assert ("#define FLAGOS_REGISTER_TILEOPS" in generated) == ("tileops" in expected)
-    for view, kernel in {"view_as_real": "view_as_real", **METADATA_VIEWS}.items():
-        selected_claims = sum(
-            view in _registered_ops(ATEN_DIR / path) for path in paths
-        )
+    for op, kernel in {
+        "view_as_real": "view_as_real",
+        **METADATA_VIEWS,
+        "_thnn_fused_lstm_cell": "LstmCellForward",
+        "_thnn_fused_lstm_cell_backward_impl": "LstmCellBackward",
+    }.items():
+        selected_claims = sum(op in _registered_ops(ATEN_DIR / path) for path in paths)
         shared_claims = generated.count(
-            f'm.impl("{view}", at::native::flagos::{kernel});'
+            f'm.impl("{op}", at::native::flagos::{kernel});'
         )
-        assert selected_claims + shared_claims == 1, view
+        assert selected_claims + shared_claims == 1, op
 
 
 # ---------------------------------------------------------------------------
@@ -775,7 +779,7 @@ def test_conf_route_counts_are_stable():
         # "Day-0 boxing confs"): what FlagGems does not cover -- including each
         # platform's measured triton gaps -- is `none` (cpu_fallback). The
         # boxing routes live in backends_<platform>_boxing.conf.
-        "hygon": {"none": 1579, "flaggems": 466},
+        "hygon": {"none": 1578, "flaggems": 467},
         # embedding and embedding.out gained a native topsaten kernel and now
         # route to gcu instead of falling through to none; see
         # NATIVE_TRITON_GAPS in scripts/codegen/gen_vendor_confs.py.
@@ -811,7 +815,7 @@ def test_conf_route_counts_are_stable():
         # why the screen was tightened.  See KUNLUNXIN_FLAGGEMS_MEASURED.
         # The native SDK serves six additional eager foreach overloads.
         # Exclude recursive eigvals and incorrect LDL factorization (#1140, #1141).
-        "kunlunxin": {"none": 1709, "kunlunxin": 84, "flaggems": 252},
+        "kunlunxin": {"none": 1703, "kunlunxin": 86, "flaggems": 256},
         # metax: _softmax/embedding moved off flaggems_cpp to flaggems (#501).
         # 8 ops moved flaggems -> boxing (594 -> 586 / 1433 -> 1441) because
         # route_boxing now consults codegen_ops.py's FlagGems holds. These were
