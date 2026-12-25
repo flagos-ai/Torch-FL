@@ -127,6 +127,7 @@ def test_native_host_activation_honors_the_wheel_fallback_policy(
         manifest={"torch": "2.10.0+cpu", "ops": ["add"]},
         compatibility_ops={},
         originals={},
+        compatibility_ops={},
         op={"add": compiled}.__getitem__,
     )
     monkeypatch.setattr(loader, "_device_artifacts", None)
