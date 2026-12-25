@@ -44,7 +44,7 @@ import urllib.request
 DEFAULT_SDK_VERSION = "0.2.0"
 DEFAULT_SDK_ABI = 0x000200
 DEFAULT_SDK_URL = "https://github.com/lvyufeng/s600-ops/releases/download/v0.2.0/s600ops-sdk-0.2.0-aarch64.tar.gz"
-DEFAULT_SDK_SHA256 = "737379157a623963cd741584dc7014a18f227a5367de8853a3149914ac1af224"  # s600-ops v0.2.0 (335 symbols)
+DEFAULT_SDK_SHA256 = "f7b1e3b3d2509080648b7fb945688f410cb2ee0f67e38969166891cbcd2c384f"  # s600-ops v0.2.0 final (342 symbols)
 
 _LOCK_FILE = ".lock"
 _CACHE_DIR = os.path.join("~", ".cache", "torch_fl", "s600ops")

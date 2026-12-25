@@ -2065,7 +2065,7 @@ argmax 1.1`, measured DEC24 **99.42ms/step, tok 389✓**.
   `kv_len`, heads path `next_pow2(max(256,kv_len))`); `PF_WARM_STATS`'s
   `tae` field excludes silu (`silu` printed separately).
 - Host `torch_fl/accelerator/bpu/sdk_loader.py` synced to v0.2.0
-  (URL/SHA `73737915…`) and matches board `~/Torch-FL`.
+  (final URL/SHA `f7b1e3b3…`, 342 symbols; see 6.73) and matches board `~/Torch-FL`.
 
 ### 6.72.7 5ef25ec final default retest (04:57, lib 8,689,808B)
 Default config (packed softmax + sep norm + kv8 + own argmax + M=16 2-term + packed silu)
@@ -2081,3 +2081,48 @@ rerun on `s600-ops` `5ef25ec` (`fd_final2.log`):
   lm 3.1 / kv 0.21 / embed 0.22 / argmax 1.1`.
 - heads opt-in (`FLAGOS_S600_OWN_SOFTMAX_HEADS=1`) L16 still 13 ✓ (173.9ms).
 - Consistent with 04:49 `c40478a` results (±2% jitter); default config stable.
+
+### 6.73 Final Phase 2 release status (s600-ops d0f9215 / fb9e826)
+
+- **SDK v0.2.0 (final, rebuilt on d0f9215)**: 342 ABI symbols (284 T + 58 D;
+  `gen_symmap.py` vs `nm -D` bidirectional MATCH for both normal and
+  obfuscated builds), 15 public headers.  Tarballs:
+  normal `s600ops-sdk-0.2.0-aarch64.tar.gz` 1,116,180 B, sha256
+  `f7b1e3b3d2509080648b7fb945688f410cb2ee0f67e38969166891cbcd2c384f`;
+  obfuscated `...-obf.tar.gz` 8,099,742 B, sha256
+  `979f7df42005a5f4dc66592829016f51fbeb18629aa364e0e7ddeacd38bdc7c4`.
+  GitHub release `v0.2.0` assets were replaced with this build;
+  `sdk_loader.py` pins the normal SHA above.  Board smoke (342/342 dlsym,
+  open/close) and tests `test_own_softmax_heads`, `test_own_quant`,
+  `test_own_quant_mr`, `test_own_argmax`, `test_tae_bmm_tm`,
+  `test_tae_w8_proj_quant` all PASS on both normal and obf builds.
+- **Final FD defaults** (04:57 / 05:20 runs on `5ef25ec`/`e0bd5ad`, same
+  code path as final): L16-L320 tokens all correct, wall L16 167.4 ms /
+  L32 326.4 / L64 683.8 / L128 1568.3 / L256 4016.8 / L320 5514.0 ms;
+  DEC24 token 389 at 100.83 ms/step (98.82-100.8 ms jitter).
+- **Final device-only audit** (`bench/full_device/audit_final/README.md`):
+  decode host aten ops/calls/bytes = 0/0/0 B, H2D 8 B, D2H 0 B, D2D 8 B;
+  FD internal embed/kv/argmax = 0.26/0.23/1.14 ms (now device kernels);
+  prefill L16 host aten 7 ops / 90 calls / 5.51 MB (was 23.28 MB, -76%),
+  D2D 2.75 MB (was 22.63 MB).  Remaining hidden host points: packed
+  `at::_softmax.out` internally host-stages rows; TAE f16 mm/attention
+  still host-quantises/uploads inputs (LD_PRELOAD: decode cpu->bpu
+  14.91 MB, bpu->cpu 8.23 MB per step; prefill chunk 23.15/20.58 MB).
+- **New device building blocks not yet wired into FD**:
+  `s600_own_quant_f16_mr` (multi-row disjoint fixed-scale quant: M=16
+  K=128 488 us cold (~170-180 warm), K=256 184 us, K=512 176 us,
+  K=1024 179 us, K=2048 311 us; 15-16x faster than per-row; M%16==0);
+  decode device-buffer QK/PV with Lpad (`s600_tae_bmm_f16_{qk,pv}_tm_dev`:
+  L=16 QK 401 us / SM 176 us / PV 312 us, relL2 4.2e-5; L=2048 QK/PV
+  ~11 ms each because of host quantisation/3-slot upload);
+  T=1 head-batched softmax (`s600_own_softmax_heads_lpad`: kv<=512 1 task
+  160 us, kv=1024 219 us); single-task super-task layers (layer 0.471 ms,
+  layer2 0.502 ms => 14.1 ms/28 layers extrapolated, needs real weights,
+  attention and scale integration).
+- **Remaining gap to targets**: decode 98.8 ms vs 19 ms target; prefill
+  L=256 4.02 s vs 58 ms TTFT target.  Required next steps: single-task
+  hybrid layer in FD with real w8/quant scales, device-int8 or 1-term
+  bmm for attention (high-precision bmm engine still needs an in-house
+  single-term device kernel), and 4-core token-parallel prefill with
+  3 super-tasks/layer.  Components and measurements for all of these are
+  in place; the integration is the remaining work.
