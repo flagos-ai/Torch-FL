@@ -1,0 +1,53 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+name: Kunlunxin runner diagnostics
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  kunlunxin:
+    name: Native XRE comparison (Kunlunxin)
+    if: >-
+      github.repository == 'flagos-ai/Torch-FL' &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == 'lvyufeng/Torch-FL' &&
+      github.event.pull_request.head.ref == 'codex/kunlunxin-xre-runner-probe'
+    runs-on: p800-8g-cicd-pytorch
+    timeout-minutes: 12
+    container:
+      image: harbor.baai.ac.cn/flagos-dev/torch-fl@sha256:674cfe04eb4a5740daaee81cf24c0026cd5d325ac661dce85a2f4fc394b0bb87
+      options: >-
+        --privileged
+        --ipc=host
+        --shm-size=512g
+        --ulimit memlock=-1
+        --cap-add=SYS_PTRACE
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/diagnostics
+      - name: Compare the target P800 with a second P800
+        env:
+          CI_RUNNER_NAME: ${{ runner.name }}
+        run: >-
+          python3 -u .github/scripts/diagnostics/kunlunxin_runner.py
+          --report-dir kunlunxin-runner-report
+      - name: Retain runner evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: kunlunxin-runner-evidence-${{ github.run_attempt }}
+          path: kunlunxin-runner-report/
+          if-no-files-found: error
+          retention-days: 7
