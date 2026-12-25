@@ -683,8 +683,21 @@ def test_bmm_when_vpu_helpers_are_available():
     ):
         a = torch.randn(a_shape, dtype=torch.float32)
         b = torch.randn(b_shape, dtype=torch.float32)
-        _close(torch.bmm(a.to(DEV), b.to(DEV)), torch.bmm(a, b),
-               rtol=1e-3, atol=1e-3)
+        got = torch.bmm(a.to(DEV), b.to(DEV))
+        want = torch.bmm(a, b)
+        # On s600-ops >= 8eae9a2 these four Qwen3 shapes use the TAE matrix
+        # unit (3-term int8, relL2 ~2.3e-5); for N(0,1) inputs the elementwise
+        # max error can reach ~2e-3, so allow 5e-3 here. The VPU fallback is
+        # much tighter but shares the same test.
+        _close(got, want, rtol=5e-3, atol=5e-3)
+        rel_l2 = (got.cpu() - want).norm() / want.norm()
+        assert rel_l2 < 1e-4, f"bmm relL2 {rel_l2:.2e}"
+    # B != 16 is outside s600_tae_bmm_f32 (returns -1); the entry point must
+    # fall back to the VPU bmm. The VPU path is f32-accurate.
+    a = torch.randn(1, 16, 128, dtype=torch.float32)
+    b = torch.randn(1, 128, 16, dtype=torch.float32)
+    _close(torch.bmm(a.to(DEV), b.to(DEV)), torch.bmm(a, b),
+           rtol=1e-4, atol=1e-4)
     with pytest.raises(RuntimeError, match="only supports float32"):
         torch.bmm(torch.randn(2, 2, 2, dtype=torch.float16, device=DEV),
                   torch.randn(2, 2, 2, dtype=torch.float16, device=DEV))

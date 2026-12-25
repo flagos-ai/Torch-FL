@@ -14,10 +14,13 @@
 
 // Native S600 reductions / softmax / batched matmul used by Qwen3 attention.
 //
-// libs600ops composes these from VPU kernels (captured reduce_sum/mean/max
-// programs plus existing mul/exp/div programs); no CPU arithmetic is done for
-// the reduction. The shapes covered are the Qwen3-0.6B prefill/decode ones
-// listed in include/s600vpu.h. Unsupported shapes raise TORCH_CHECK.
+// libs600ops composes reduce/softmax from VPU kernels; bmm prefers the TAE
+// matrix unit (s600_tae_bmm_f32, a single ACU program for B=16 Qwen3
+// attention shapes) and falls back to the VPU bmm (s600_vpu_bmm_f32) when
+// that symbol is absent or returns -1 for another shape. No CPU arithmetic
+// is done for the reduction. The shapes covered are the Qwen3-0.6B
+// prefill/decode ones listed in include/s600vpu.h and include/s600tae.h.
+// Unsupported shapes raise TORCH_CHECK.
 
 #include <ATen/ATen.h>
 #include <ATen/core/Tensor.h>
@@ -166,15 +169,31 @@ at::Tensor BmmImpl(const at::Tensor& self, const at::Tensor& mat2) {
   const int Ki = AsInt(K, "K", a);
   const int Ni = AsInt(N, "N", a);
   std::lock_guard<std::mutex> lock(s600::RuntimeMutex());
+  const float* a_ptr = static_cast<const float*>(a.const_data_ptr());
+  const float* b_ptr = static_cast<const float*>(b.const_data_ptr());
+  float* out_ptr = static_cast<float*>(out.data_ptr());
+  // Qwen3 attention bmm runs on the TAE matrix unit (single ACU program for
+  // B=16, int8 hi/lo 3-term). s600_tae_bmm_f32 returns -1 for shapes outside
+  // the four Qwen3 attention shapes, in which case (or when an older
+  // libs600ops has no symbol) we fall back to the VPU bmm.
+  void* lib = s600::LibraryHandle();
+  TORCH_CHECK(lib != nullptr, "s600ops: libs600ops.so is not loaded");
+  BmmFn tae_bmm = reinterpret_cast<BmmFn>(dlsym(lib, "s600_tae_bmm_f32"));
+  if (tae_bmm != nullptr) {
+    int rc = tae_bmm(s600::RuntimeContext(), Bi, Mi, Ki, Ni, a_ptr, b_ptr,
+                     out_ptr);
+    if (rc == 0) return out;
+    TORCH_CHECK(rc == -1,
+                "s600ops: s600_tae_bmm_f32 failed (rc=", rc, ") for ",
+                self.sizes(), " x ", mat2.sizes());
+    // rc == -1: unsupported shape, use the VPU fallback below.
+  }
   BmmFn bmm = Resolve<BmmFn>("s600_vpu_bmm_f32", "bmm");
-  int rc = bmm(s600::RuntimeContext(), Bi, Mi, Ki, Ni,
-               static_cast<const float*>(a.const_data_ptr()),
-               static_cast<const float*>(b.const_data_ptr()),
-               static_cast<float*>(out.data_ptr()));
+  int rc = bmm(s600::RuntimeContext(), Bi, Mi, Ki, Ni, a_ptr, b_ptr, out_ptr);
   TORCH_CHECK(rc == 0, "s600ops: bmm failed (rc=", rc, ") for ",
               self.sizes(), " x ", mat2.sizes(),
-              " (the VPU bmm covers the Qwen3 attention shapes; see "
-              "s600_vpu_bmm_f32)");
+              " (the TAE matrix-unit bmm covers the four Qwen3 attention "
+              "shapes; the VPU bmm is the fallback, see s600_vpu_bmm_f32)");
   return out;
 }
 

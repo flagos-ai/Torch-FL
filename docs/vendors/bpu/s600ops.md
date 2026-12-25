@@ -4,7 +4,7 @@ This is the eager operator layer for the D-Robotics RDK BPU. Aten ops on
 `device="flagos"` are C++ kernels registered directly on `PrivateUse1` under
 `csrc/aten/backends/bpu/`. Elementwise ops submit VPU programs from
 [`s600-ops`](https://github.com/lvyufeng/s600-ops) through `s600_run_ext`;
-matmul (TAE) and reduce/softmax/bmm (VPU compositions) call the library's
+matmul/bmm (TAE matrix unit) and reduce/softmax (VPU compositions) call the library's
 high-level helpers; the remaining enum/index/copy/scalar/bitwise/reduction
 helpers read and write the flagos tensors' host-mapped device memory directly
 in C++. There is no Python dispatcher, no NumPy reference implementation, no
@@ -23,7 +23,7 @@ which has been removed.
 | `csrc/aten/backends/bpu/s600_elem.h` | shared dtype read/write + broadcast-stride helpers over host-mapped device memory |
 | `csrc/aten/backends/bpu/s600_small_ops.cc` | native enum/index/copy/scalar/bitwise/sampling helpers: `embedding`, `index_select`, `cat`, factories (`arange`, `ones`, `zeros`, `full`, `scalar_tensor`, `lift_fresh`, `fill_`, `zero_`), `tril`, `where`, `masked_fill`, `isneginf`, comparisons, `any`/`all`, `isin`, `bitwise_*`, `cumsum`, `argmax`, `max`/`max.dim`, `sum`/`sum.dim`; integer `add`/`sub` (and `mul`/`div`/`remainder`/`max`/`min`) also live in the runtime's binary path |
 | `csrc/aten/backends/bpu/s600_mm.cc` | TAE fp16 `mm` (`s600_tae_mm_f16*`), weight cache + LRU |
-| `csrc/aten/backends/bpu/s600_reduce.cc` | `mean.dim`, `_safe_softmax`/`_softmax`, `bmm` over `s600_vpu_reduce_f32` / `s600_vpu_row_softmax_f32` / `s600_vpu_bmm_f32` |
+| `csrc/aten/backends/bpu/s600_reduce.cc` | `mean.dim`, `_safe_softmax`/`_softmax` over `s600_vpu_reduce_f32` / `s600_vpu_row_softmax_f32`; `bmm` prefers TAE matrix unit `s600_tae_bmm_f32` (Qwen3 B=16 shapes), falls back to `s600_vpu_bmm_f32` when the symbol is missing or returns -1 |
 | `csrc/aten/backends/bpu/bpu_copy.h` | `StridedCopy` for `clone`/`contiguous`: direct mapped-memory copy of dense runs for expanded views (GQA `repeat_kv`), one cache invalidation/clean per allocation |
 | `csrc/aten/backends/bpu/generated/bpu_kernels.{cc,h}` | generated per-op wrappers; `bpu_register.inc` is included in `TORCH_LIBRARY_IMPL(aten, PrivateUse1)` |
 | `scripts/codegen/codegen_bpu.py` | op table (UNARY/BINARY/SPECIAL/EXTRA) + generator for the three generated files (`--check` in CI) |
@@ -192,7 +192,7 @@ elementwise f16/f32) goes through VPU/TAE kernels.
 
 - `mean.dim`: f32, single reduced dim, must be the last dim; passes `(rows, cols)` to `s600_vpu_reduce_f32(ctx, "mean", ...)`; supports keepdim and the Qwen3 RMSNorm shapes (`cols` 64/128/1024 and rows 1/8/16/128/256). f16 is rejected with a clear error (Qwen3 casts to f32 first).
 - `_safe_softmax` / `_softmax`: f32, last dim, `1 <= cols <= 64`; `_safe_softmax` uses `safe=1` (all -inf row → NaN); `_softmax` uses `safe=0` (the `half_to_float` flag is accepted; only f32 input is mapped).
-- `bmm`: f32, 3-D contiguous after native make-contiguous; passes `(B,M,K,N)` to `s600_vpu_bmm_f32`; covers the Qwen3 attention shapes `(16,16,128)*(16,128,16)`, `(16,16,16)*(16,16,128)`, `(16,1,128)*(16,128,17)`, `(16,1,17)*(16,17,128)`.
+- `bmm`: f32, 3-D contiguous after native make-contiguous. Qwen3 attention bmm runs on the **TAE matrix unit** (`s600_tae_bmm_f32`, a single ACU program for B=16, hi/lo 3-term int8): shapes `(16,16,128)*(16,128,16)`, `(16,16,16)*(16,16,128)`, `(16,1,128)*(16,128,17)`, `(16,1,17)*(16,17,128)`. If that symbol is absent (older libs600ops) or returns -1 (other shapes), the entry point falls back to the VPU `s600_vpu_bmm_f32`; the VPU is fallback only. TAE accuracy is relL2 ~2.3e-5 (test asserts relL2 < 1e-4).
 
 The helpers are resolved lazily by `dlsym` so a `libs600ops` build with some
 helpers still runs the ops whose symbol it has; a missing symbol names the
@@ -344,14 +344,15 @@ Before this layer (only the 34 elementwise ops), the strict path stopped at
 
 ## Tests
 
-Board result with `s600-ops 5a9fde5`:
+Board result with `s600-ops 8eae9a2` (TAE bmm; tests were already green on
+`5a9fde5`):
 
 ```
 pytest tests/unit/bpu/test_s600_native.py -q
-250 passed, 14 warnings in 5.49s
+250 passed, 14 warnings in 5.47s
 
 pytest tests/unit/bpu/ -q        # clean HOME/PYTHONPATH (see note)
-338 passed, 15 skipped, 32 warnings in 13.10s
+338 passed, 15 skipped, 32 warnings in 13.18s
 ```
 
 `test_shape_past_the_largest_bucket_raises` uses 1<<20 elements because
@@ -363,7 +364,8 @@ int/bool promotion), TAE `mm` (contiguous and transposed weights, cache hit,
 M=1/16/2/17/32/33 chunking, failure shapes), expanded/transposed `clone`
 (`test_clone_expanded_view_matches_cpu`), f16 `silu` at 3072/16384/49152,
 large f32 buckets (16384/32768), `mean.dim`, `_safe_softmax`/`_softmax`,
-`bmm`, and the Qwen3 broadcast/non-contiguous shapes.
+`bmm` (TAE matrix unit + B!=16 VPU fallback + relL2 check), and the Qwen3
+broadcast/non-contiguous shapes.
 `tests/unit/bpu/test_x86_env.py` assumes no `~/box64-src/x64lib` and no
 pre-set `PYTHONPATH`; the 2 environment-sensitive cases pass with a clean
 `HOME`/`PYTHONPATH`.
@@ -375,28 +377,32 @@ Host pure-Python tests (`test_conf_registration_consistency`,
 ## Performance (Qwen3-0.6B, board)
 
 All numbers below are unprofiled `time.perf_counter` around a Qwen3-0.6B
-fp16 prefill(16 tokens) / decode step on the board with `s600-ops 5a9fde5`
-(runtime task-budgeted binding cache: 640 bindings/900 tasks; faster bmm,
-fused softmax and cacheable reduce) and the default settings
+fp16 prefill(16 tokens) / decode step on the board with `s600-ops 8eae9a2`
+(runtime 3fe1f56 bindings/tasks; TAE matrix-unit bmm; faster VPU softmax and
+cacheable reduce) and the default settings
 (`FLAGOS_S600_HOST_MAX_ELEMS=0`, copy threshold 16 KB). The per-op table is
 a `TorchDispatchMode` profile; its total is ~20% higher than unprofiled wall
 time because it measures every top-level op in Python.
 
-| phase | before elementwise work | `3fe1f56` default | `5a9fde5` default |
-|---|---|---|---|
-| first prefill (TAE weight prepare) | 171.3 s | 1.92 s | **1.70–1.72 s** |
-| warm prefill (16 tokens) | 4.02 s | 1.19–1.33 s | **0.94–1.05 s** |
-| decode step | 1.54–1.70 s | 0.63–0.65 s | **0.566–0.587 s** (first step ~0.67–0.70 s) |
-| `argmax` [1,151936] f32 | 12.8 ms | 0.57 ms isolated | 0.57 ms isolated |
+| phase | before elementwise work | `3fe1f56` | `5a9fde5` (VPU bmm) | `8eae9a2` (TAE bmm) |
+|---|---|---|---|---|
+| first prefill (TAE weight prepare) | 171.3 s | 1.92 s | 1.70–1.72 s | **1.64 s** |
+| warm prefill (16 tokens) | 4.02 s | 1.19–1.33 s | 0.94–1.05 s | **1.00 s** |
+| decode step | 1.54–1.70 s | 0.63–0.65 s | 0.566–0.587 s | **0.556–0.558 s** (first step ~0.65 s) |
+| `argmax` [1,151936] f32 | 12.8 ms | 0.57 ms isolated | 0.57 ms isolated | 0.57 ms isolated |
 
 The `s600-ops f8ab819` TAE `weight_prepare` cut the first-call cost
 168 s → 0.63 s; `3fe1f56` fixed the 4-binding limit; `5a9fde5` made the VPU
-`bmm` / fused softmax / cacheable reduce much faster:
-`bmm` prefill 294 → 84 ms, decode 71 → 35 ms; `_safe_softmax` prefill 48 →
-9 ms, decode 34 → 7 ms; `mean.dim` 42 → 35 ms prefill / 31 → 27 ms decode.
-OP-level decode `mm` remains ~180 ms (197 calls, ~0.9 ms/call).
+fused softmax / cacheable reduce much faster; `8eae9a2` switched bmm to the
+TAE matrix unit (`s600_tae_bmm_f32`):
+`bmm` prefill **84 → 38.7 ms** (0.69 ms/call), decode **35 → 35.4 ms**
+(0.63 ms/call; TAE per-call packing/image switch/thread-pool overhead makes
+it break even with the VPU bmm in decode, while unprofiled decode improved
+~10 ms: 566–587 → 556–558 ms). `_safe_softmax` prefill 48 → 9 ms, decode
+34 → 7.7 ms; `mean.dim` 42 → 34 ms prefill / 31 → 27 ms decode. OP-level
+decode `mm` remains ~180 ms (197 calls, ~0.9 ms/call).
 
-### Copy path threshold (with the `5a9fde5` library)
+### Copy path threshold (`5a9fde5`; unchanged by the bmm switch)
 
 | `FLAGOS_S600_COPY_MAX_BYTES` | warm prefill | decode |
 |---|---:|---:|
@@ -409,37 +415,36 @@ buffers, no per-call cache maintenance/rebind) while 32 KB+ tensors stay on
 the zero-copy ext path. `0` (all ext) is consistently 0.10–0.15 s slower on
 decode. `64 KB`/`256 KB` were 0.04–0.28 s slower on prefill.
 
-### `5a9fde5` decode profile (`TorchDispatchMode`, 701 ms; unprofiled 569 ms)
+### `8eae9a2` decode profile (`TorchDispatchMode`, 706 ms; unprofiled 558 ms)
 
 | op | n | total | avg |
 |---|---:|---:|---:|
-| `mm` | 197 | 179.7 ms | 912 µs |
-| `mul.Tensor` | 369 | 105.6 ms | 286 µs |
-| `add.Tensor` | 226 | 60.0 ms | 266 µs |
-| `bmm` | 56 | **34.5 ms** | 617 µs |
+| `mm` | 197 | 183.6 ms | 932 µs |
+| `mul.Tensor` | 369 | 103.4 ms | 280 µs |
+| `add.Tensor` | 226 | 59.8 ms | 265 µs |
+| `bmm` (TAE matrix unit) | 56 | **35.4 ms** | 633 µs |
 | `pow.Tensor_Scalar` | 113 | 30.2 ms | 267 µs |
-| `mul.Scalar` | 56 | 29.6 ms | 529 µs |
-| `_to_copy` (native cast) | 369 | 27.0 ms | 73 µs |
-| `mean.dim` | 113 | 26.8 ms | 237 µs |
-| `rsqrt` | 113 | 26.3 ms | 233 µs |
-| `neg` | 56 | 16.3 ms | 290 µs |
-| views (`view`/`_unsafe_view`/`expand`/`t`) | 1123 | ~23 ms | ~20 µs |
-| `cat` | 113 | 7.5 ms | 67 µs |
-| `silu` (f16) | 28 | 7.5 ms | 268 µs |
-| `clone` (native copy) | 56 | 7.3 ms | 130 µs |
-| `_safe_softmax` (fused) | 28 | **7.1 ms** | 255 µs |
+| `mul.Scalar` | 56 | 29.8 ms | 532 µs |
+| `_to_copy` (native cast) | 369 | 27.1 ms | 74 µs |
+| `mean.dim` | 113 | 26.7 ms | 237 µs |
+| `rsqrt` | 113 | 26.5 ms | 235 µs |
+| `neg` | 56 | 16.6 ms | 296 µs |
+| views (`view`/`_unsafe_view`/`expand`/`t`) | 1123 | ~22 ms | ~20 µs |
+| `silu` (f16) | 28 | 7.8 ms | 279 µs |
+| `_safe_softmax` (fused) | 28 | 7.7 ms | 275 µs |
+| `cat` | 113 | 7.6 ms | 67 µs |
+| `clone` (native copy) | 56 | 7.4 ms | 132 µs |
 
-Warm prefill profile (1110 ms): `mm` 288 ms, `mul.Tensor` 260 ms, `bmm`
-**84 ms**, `add` 78 ms, `_to_copy` 45 ms, `mean` 35 ms, `mul.Scalar` 31 ms,
-`pow` 31 ms, `neg` 29 ms, `rsqrt` 28 ms, `cat` 13 ms, `clone` 9.6 ms,
-`_safe_softmax` **9.1 ms**, `silu` 8.5 ms, `view` 10 ms.
+Warm prefill profile (1045 ms): `mm` 282 ms, `mul.Tensor` 256 ms,
+`add` 78 ms, `_to_copy` 43 ms, `bmm` **38.7 ms**, `mean` 34 ms,
+`pow` 31 ms, `mul.Scalar` 30 ms, `neg` 29 ms, `rsqrt` 27 ms, `cat` 13 ms,
+`clone` 9.4 ms, `_safe_softmax` 9.3 ms, `silu` 8.4 ms, `view` 9.4 ms.
 
-`mm` (180 ms) is now the single largest decode item, followed by
-`mul.Tensor` (106 ms) and `add` (60 ms); `bmm`/softmax/reduce are down to
-~35/7/27 ms. Remaining candidates are the same as the previous round:
-`_to_copy` (~27 ms, D2H+CPU cast+H2D), `mul.Scalar`'s transposed key
-materialisation (~30 ms, FillScratch over uncached flag0), and the
-elementwise VPU floor.
+`mm` (~180 ms) is the single largest decode item, followed by
+`mul.Tensor` (103 ms) and `add` (60 ms); `bmm` is ~35 ms, softmax ~8 ms,
+mean ~27 ms. Remaining candidates are `_to_copy` (~27 ms, D2H+CPU cast+H2D),
+`mul.Scalar`'s transposed key materialisation (~30 ms, FillScratch over
+uncached flag0), and the elementwise VPU floor.
 
 **Clone fast path.** `clone` was 28.4 ms/decode (56 × 507 µs) because Qwen3
 GQA produces `[1,8,1,17,128].expand(1,8,2,17,128)` (stride 0 on dim 2): the
