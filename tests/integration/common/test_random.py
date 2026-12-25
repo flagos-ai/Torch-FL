@@ -7,6 +7,20 @@ import torch_fl
 
 
 @pytest.mark.anyplatform
+def test_cpu_normal_rejects_flagos_generator_without_mutation():
+    generator = torch.Generator(device="flagos:0").manual_seed(17)
+    state = generator.get_state()
+    output = torch.arange(8, dtype=torch.float32, device="cpu")
+    expected = output.clone()
+
+    with pytest.raises(RuntimeError, match="device type for generator"):
+        output.normal_(generator=generator)
+
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    assert torch.equal(generator.get_state(), state)
+
+
+@pytest.mark.anyplatform
 def test_randn_replays_the_explicit_generator():
     device = torch.device("flagos:0")
     # Hygon must accept a device generator even if its registration regresses.
@@ -53,4 +67,157 @@ def test_randn_replays_the_explicit_generator():
         torch.stack((reference.mean(), reference.std())),
         rtol=0,
         atol=0.075,
+    )
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "shape", [(512, 32), (), (0, 8)], ids=["matrix", "scalar", "empty"]
+)
+def test_complex_rand_samples_both_components(shape):
+    device = torch.device("flagos:0")
+    dtype = torch.complex64
+    reference = torch.rand(
+        shape, dtype=dtype, generator=torch.Generator().manual_seed(17)
+    )
+    actual = torch.rand(shape, dtype=dtype, device=device)
+
+    assert actual.device == device
+    assert actual.dtype == reference.dtype
+    assert actual.shape == reference.shape
+    assert actual.layout == reference.layout
+    assert actual.stride() == reference.stride()
+
+    parts = torch.view_as_real(actual.cpu()).reshape(-1, 2)
+    assert ((parts >= 0) & (parts < 1)).all()
+    if parts.size(0) > 1:
+        expected_parts = torch.view_as_real(reference).reshape(-1, 2)
+        assert not torch.equal(parts[:, 0], parts[:, 1])
+        torch.testing.assert_close(
+            parts.mean(0), expected_parts.mean(0), rtol=0, atol=0.03
+        )
+        torch.testing.assert_close(
+            parts.std(0), expected_parts.std(0), rtol=0, atol=0.03
+        )
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("like", [False, True], ids=["rand", "rand_like"])
+@pytest.mark.parametrize(
+    ("shape", "seed"), [((128, 128), 20261026), ((193, 257), 1729)]
+)
+def test_uniform_factories_keep_the_half_open_range(dtype, like, shape, seed):
+    device = torch.device("flagos:0")
+    prototype = (
+        torch.empty(shape[::-1], device=device, dtype=dtype).t() if like else None
+    )
+    original_cpu_state = torch.random.get_rng_state()
+    original_device_state = torch.flagos.get_rng_state(device)
+
+    try:
+        torch.manual_seed(seed)
+        if like:
+            actual = torch.rand_like(prototype)
+            following = torch.rand_like(prototype)
+        else:
+            actual = torch.rand(shape, device=device, dtype=dtype)
+            following = torch.rand(shape, device=device, dtype=dtype)
+    finally:
+        torch.random.set_rng_state(original_cpu_state)
+        torch.flagos.set_rng_state(original_device_state, device)
+
+    assert actual.shape == shape
+    assert actual.device == device
+    assert actual.dtype == dtype
+    if like:
+        assert actual.stride() == prototype.stride()
+        assert actual.data_ptr() != prototype.data_ptr()
+    values = actual.cpu()
+    reference = torch.rand(
+        shape, dtype=dtype, generator=torch.Generator().manual_seed(seed)
+    )
+    for samples in (values, following.cpu(), reference):
+        assert torch.isfinite(samples).all()
+        assert ((0 <= samples) & (samples < 1)).all()
+
+    values, reference = values.float(), reference.float()
+    torch.testing.assert_close(values.mean(), reference.mean(), rtol=0, atol=0.016)
+    torch.testing.assert_close(values.std(), reference.std(), rtol=0, atol=0.016)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_low_precision_uniform_factory_options(dtype):
+    device = torch.device("flagos:0")
+    empty = torch.rand((2, 0, 3), device=device, dtype=dtype)
+    assert empty.shape == (2, 0, 3)
+    assert empty.dtype == dtype
+    assert empty.device == device
+
+    prototype = torch.empty((2, 3, 5, 7), device=device, dtype=torch.float32)
+    actual = torch.rand_like(prototype, dtype=dtype, memory_format=torch.channels_last)
+    assert actual.shape == prototype.shape
+    assert actual.is_contiguous(memory_format=torch.channels_last)
+    assert actual.dtype == dtype
+    assert actual.device == device
+    values = actual.cpu()
+    assert ((0 <= values) & (values < 1)).all()
+
+
+@pytest.mark.anyplatform
+def test_randperm_with_a_device_string_preserves_seed_and_permutation():
+    device = torch.device("flagos:0")
+    with torch.random.fork_rng(devices=[0], device_type="flagos"):
+        torch.manual_seed(17)
+        first = torch.randperm(83, device=str(device))
+        torch.manual_seed(17)
+        second = torch.randperm(83, device=device)
+
+    assert first.device == second.device == device
+    torch.testing.assert_close(first.cpu(), second.cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(
+        first.cpu().sort().values, torch.arange(83), rtol=0, atol=0
+    )
+
+
+@pytest.mark.anyplatform
+def test_uniform_inplace_replays_seed_and_preserves_storage():
+    device = torch.device("flagos:0")
+    tensor = torch.empty(8193, device=device, dtype=torch.float32)
+    pointer = tensor.data_ptr()
+    # Exercise explicit state on Hygon, where the FlagGems adapter owns it.
+    generator = (
+        torch.Generator(device=device)
+        if torch_fl._platform.build_info().vendor == "hygon"
+        else None
+    )
+
+    def draw():
+        result = tensor.uniform_(-1, 1, generator=generator)
+        assert result is tensor and result.data_ptr() == pointer
+        assert result.device == device
+        return result.cpu()
+
+    with torch.random.fork_rng(devices=[0], device_type="flagos"):
+        torch.manual_seed(17)
+        if generator is not None:
+            generator.manual_seed(17)
+        first = draw()
+        assert not torch.equal(first, draw())
+        torch.manual_seed(23 if generator is not None else 17)
+        if generator is not None:
+            generator.manual_seed(17)
+        torch.testing.assert_close(draw(), first, rtol=0, atol=0)
+
+    reference = torch.empty(8193).uniform_(
+        -1, 1, generator=torch.Generator().manual_seed(17)
+    )
+    assert first.shape == reference.shape and first.dtype == reference.dtype
+    assert ((first >= -1) & (first < 1)).all()
+    torch.testing.assert_close(
+        torch.stack((first.mean(), first.std())),
+        torch.stack((reference.mean(), reference.std())),
+        rtol=0,
+        atol=0.05,
     )
