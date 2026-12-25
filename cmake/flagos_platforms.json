@@ -182,6 +182,7 @@
     "kunlunxin": {
       "vendor": "kunlunxin",
       "registration": {
+        "base": "backends/kunlunxin/generated/kunlunxin_base_register.inc",
         "vendor": "backends/kunlunxin/generated/kunlunxin_register.inc",
         "flaggems": "backends/kunlunxin/generated/kunlunxin_flaggems_register.inc"
       },
@@ -215,10 +216,6 @@
         "FLAGOS_BUILD_TILEOPS": false
       },
       "pins": {
-        "FLAGOS_BUILD_VENDOR": {
-          "value": true,
-          "reason": "xdnn_pytorch is the only operator library the XPU SDK provides"
-        },
         "FLAGOS_BUILD_FLAGGEMS_CPP": {
           "value": false,
           "reason": "no FlagGems liboperators.so exists for the XPU SDK"
@@ -229,7 +226,8 @@
       "vendor": "iluvatar",
       "registration": {
         "vendor": "backends/iluvatar/generated/iluvatar_register.inc",
-        "flaggems": "backends/iluvatar/generated/iluvatar_flaggems_register.inc"
+        "flaggems": "backends/iluvatar/generated/iluvatar_flaggems_register.inc",
+        "native_host": "generated/register_flaggems_iluvatar_native_host.inc"
       },
       "_comment": [
         "Iluvatar BI-V150 (Tianshu), corex 4.5.0 SDK. The SDK is CUDA-shaped",

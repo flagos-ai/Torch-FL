@@ -21,13 +21,22 @@ if [[ -n "${TORCH_FL_CPU_PYTHON:-}" ]]; then
   export VIRTUAL_ENV="$(dirname "$(dirname "$TORCH_FL_CPU_PYTHON")")"
 fi
 evidence="${RUNNER_TEMP:?}/torch-fl-native-host-evidence"
+install="$RUNNER_TEMP/torch-fl-native-host-install"
+# Self-hosted runners can retain an earlier release. Preflight and pip consume
+# every wheel in this directory, so reset both job outputs only before building.
+if [[ "$mode" == --build-default ]]; then
+  [[ -d "$RUNNER_TEMP" && ! "$RUNNER_TEMP" -ef / ]] || {
+    echo "Expected a dedicated runner temporary directory" >&2
+    exit 1
+  }
+  rm -rf -- "$evidence" "$install"
+fi
 mkdir -p "$evidence"
 echo "Native host evidence: $evidence"
 preflight="$GITHUB_WORKSPACE/scripts/tools/torch-fl-preflight"
 record_wheel="$GITHUB_WORKSPACE/.github/scripts/record_native_host_wheel.py"
 
 install_for_tests() {
-  local install="$RUNNER_TEMP/torch-fl-native-host-install"
   python -m pip install --no-deps --upgrade --target "$install" "$evidence"/*.whl
   export PYTHONPATH="$install${PYTHONPATH:+:$PYTHONPATH}"
   python "$preflight" --installed --platform "$FLAGOS_ACCELERATOR" \

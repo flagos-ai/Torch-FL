@@ -29,6 +29,13 @@
 
 set -euo pipefail
 
+# Job logs can expire independently of check annotations. Report the source
+# location without exposing pip arguments or environment values.
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  set -E
+  trap 'echo "::error::CI setup failed at ${BASH_SOURCE[0]##*/}:$LINENO (exit $?)" >&2' ERR
+fi
+
 PLATFORM=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -100,6 +107,12 @@ if [[ ! -f "$HOOK" ]]; then
   exit 2
 fi
 
+# Preserve the native XDNN files before image cleanup removes torch_xmlir.
+if [[ "$PLATFORM" == kunlunxin ]]; then
+  # shellcheck source=.github/scripts/lib/kunlunxin_sdk.sh
+  source "$REPO_ROOT/.github/scripts/lib/kunlunxin_sdk.sh"
+fi
+
 # Only modify the disposable job container. Local setup and macOS never
 # uninstall anything from the caller's interpreter.
 if [[ "${GITHUB_ACTIONS:-}" == true &&
@@ -129,7 +142,11 @@ source "$HOOK"
 if [[ "${GITHUB_ACTIONS:-}" == true &&
       "${TORCH_FL_JOB_IMAGE:-}" == harbor.baai.ac.cn/flagos-runtime/* ]]; then
   export TORCH_FL_CPU_PYTHON="$VENV_PYTHON"
-  export_ci_env TORCH_FL_CPU_PYTHON TORCH_DEVICE_BACKEND_AUTOLOAD
+  # Container runners may restore the image PATH before each bash step.
+  # Apply the same interpreter selection to preflight, installation and tests.
+  export TORCH_FL_PREVIOUS_BASH_ENV="${BASH_ENV:-}"
+  export BASH_ENV="$REPO_ROOT/.github/scripts/lib/ci_python_env.sh"
+  export_ci_env TORCH_FL_CPU_PYTHON TORCH_DEVICE_BACKEND_AUTOLOAD BASH_ENV TORCH_FL_PREVIOUS_BASH_ENV
   printf '%s\n' "$(dirname "$VENV_PYTHON")" >> "${GITHUB_PATH:?}"
   "$VENV_PYTHON" -I "$REPO_ROOT/.github/scripts/ci_cpu_torch.py" verify "$CPU_TORCH_VERSION_DEFAULT"
 fi

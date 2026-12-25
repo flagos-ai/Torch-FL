@@ -254,8 +254,8 @@ at::DataPtr CachingDeviceAllocator::allocate(size_t nbytes) {
 #if defined(USE_ASCEND)
   stream = reinterpret_cast<Stream_t>(
       at::native::flagos::ascend::GetCurrentAclStreamForDevice(device));
-#elif defined(FLAGOS_ACCEL_CUDA) || defined(USE_CUDA) || defined(USE_MACA) || \
-    defined(USE_MUSA) || \
+#elif defined(FLAGOS_ACCEL_CUDA) || defined(USE_CUDA) || defined(USE_DCU) || \
+    defined(USE_MACA) || defined(USE_MUSA) || \
     ((defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_PPU)) && \
      defined(FLAGOS_NATIVE_HOSTS))
   // Keep native runtime pools separate per stream. Same-stream reuse is ordered by
@@ -663,9 +663,9 @@ bool CachingDeviceAllocator::retain_copy_during_capture(
               "CUDA capture must use a Torch-FL graph pool");
   auto& pool = *graph->second;
   const auto retain = [&](const c10::Storage& storage) {
-    TORCH_INTERNAL_ASSERT(owns_data_ptr(storage.data_ptr()));
-    const auto* block = static_cast<Block*>(storage.data_ptr().get_context());
-    if (block->stream == stream &&
+    const auto& data = storage.data_ptr();
+    const auto* block = owns_data_ptr(data) ? static_cast<Block*>(data.get_context()) : nullptr;
+    if (block && block->stream == stream &&
         (block->pool == &pool.small_blocks || block->pool == &pool.large_blocks)) {
       // FIFO reuse on this capture stream is already ordered with the copy.
       return;

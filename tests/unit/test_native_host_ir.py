@@ -10,6 +10,7 @@ import shutil
 import sys
 from types import ModuleType, SimpleNamespace
 from typing import Optional
+from unittest.mock import patch
 
 import pytest
 
@@ -105,6 +106,18 @@ def initialized_global_host(value):
     return torch.empty([INITIALIZED_WIDTH], dtype=value.dtype, device=value.device)
 
 
+def runtime_scalar_host(target, value, predicate):
+    number = value.item()
+    if predicate.item():
+        target[()] = number
+    return torch.tensor(number, dtype=target.dtype, device=target.device)
+
+
+def runtime_scalar_conversion(value, limit):
+    number = value.item()
+    return int(number), max(float(number), limit)
+
+
 def arange_start(device=None):
     if device is None:
         device = device.name
@@ -176,6 +189,17 @@ class TupleIndex(torch.nn.Module):
         return shape[index]
 
 
+class SortOutputs(torch.nn.Module):
+    def forward(self, value: torch.Tensor, descending: bool):
+        values, indices = torch.sort(value, dim=-1, descending=descending, stable=True)
+        return values, indices
+
+
+class SortOutBuffers(torch.nn.Module):
+    def forward(self, value: torch.Tensor, values: torch.Tensor, indices: torch.Tensor):
+        return torch.ops.aten.sort(value, -1, True, values=values, indices=indices)
+
+
 class Identity(torch.nn.Module):
     def forward(self, x: torch.Tensor, y: torch.Tensor) -> bool:
         return x is y
@@ -243,6 +267,20 @@ def optional_default_host(value):
     return value
 
 
+def optional_output_helper(value, out=None):
+    if out is None:
+        return value.clone()
+    return out.copy_(value)
+
+
+def fixed_none_output_host(value):
+    return optional_output_helper(value, out=None)
+
+
+def runtime_output_host(value, out):
+    return optional_output_helper(value, out=out)
+
+
 def optional_comparison_host(left, right):
     return left == right, left != right
 
@@ -288,6 +326,10 @@ def qualified_extrema_host(first, second, third):
     return builtins.min(first, second, third), builtins.max(first, second, third)
 
 
+def mixed_tile_bound(limit, quotient):
+    return min(limit, max(1, quotient))
+
+
 def optional_device_index_host(requested):
     if requested is None:
         requested = torch.device("cuda:2")
@@ -315,7 +357,12 @@ def dtype_view_host(value):
 
 
 def dtype_itemsize_host(value):
-    return torch.float32.itemsize, value.dtype.itemsize
+    return (
+        torch.float32.itemsize,
+        value.dtype.itemsize,
+        value.itemsize,
+        value.element_size(),
+    )
 
 
 def integer_dtype_metadata_host(value):
@@ -367,6 +414,8 @@ PROGRAMS = (
     Nested,
     Copied,
     TupleIndex,
+    SortOutputs,
+    SortOutBuffers,
     Identity,
     Nonfinite,
     MutatingCopy,
@@ -395,9 +444,12 @@ def compiled_hosts(tmp_path_factory):
     spec.loader.exec_module(module)
     ir = importlib.import_module(package + ".ir")
     frontend = importlib.import_module(package + ".frontend")
+    aten_calls = importlib.import_module(package + ".aten_calls")
     schema = torch.library.Library("flagos_script_host", "FRAGMENT")
     schema.define("global_int(int slot) -> int")
     schema.define("data_ptr(Tensor value) -> int")
+    schema.define("scalar_truth(Scalar value) -> bool")
+    schema.define("assign_full_slice(Tensor(a!) target, Scalar value) -> ()")
     native_schema = torch.library.Library("flagos_source_native", "FRAGMENT")
     native_schema.define("view_dtype(Tensor(a) value, ScalarType dtype) -> Tensor(a)")
     pieces = [ir.HEADER]
@@ -405,6 +457,14 @@ def compiled_hosts(tmp_path_factory):
         graph = torch.jit.script(program()).forward.graph.copy()
         torch._C._jit_pass_inline(graph)
         pieces.append(ir.emit(graph, function_name=program.__name__, binding=False))
+    boxed_names = []
+    with patch.object(aten_calls, "native_call", side_effect=NotImplementedError):
+        for program in (SortOutputs, SortOutBuffers):
+            graph = torch.jit.script(program()).forward.graph.copy()
+            torch._C._jit_pass_inline(graph)
+            name = "Boxed" + program.__name__
+            pieces.append(ir.emit(graph, function_name=name, binding=False))
+            boxed_names.append(name)
     hosts = SimpleNamespace(
         originals={__name__: sys.modules[__name__]}, resolve=lambda fn: fn
     )
@@ -426,6 +486,16 @@ def compiled_hosts(tmp_path_factory):
             "def f(value: torch.Tensor) -> torch.Tensor: pass",
         ),
         (
+            "RuntimeScalar",
+            runtime_scalar_host,
+            "def f(target: torch.Tensor, value: torch.Tensor, predicate: torch.Tensor) -> torch.Tensor: pass",
+        ),
+        (
+            "RuntimeScalarConversion",
+            runtime_scalar_conversion,
+            "def f(value: torch.Tensor, limit: int) -> Tuple[int, float]: pass",
+        ),
+        (
             "ScalarRebind",
             scalar_rebind_host,
             "def f(value: float, flag: bool) -> Any: pass",
@@ -434,6 +504,16 @@ def compiled_hosts(tmp_path_factory):
             "OptionalDefault",
             optional_default_host,
             "def f(value: Optional[int]) -> Any: pass",
+        ),
+        (
+            "FixedNoneOutput",
+            fixed_none_output_host,
+            "def f(value: torch.Tensor) -> torch.Tensor: pass",
+        ),
+        (
+            "RuntimeOutput",
+            runtime_output_host,
+            "def f(value: torch.Tensor, out: Optional[torch.Tensor]) -> torch.Tensor: pass",
         ),
         (
             "OptionalIntCompare",
@@ -486,6 +566,11 @@ def compiled_hosts(tmp_path_factory):
             "def f(first: int, second: int, third: int) -> Tuple[int, int]: pass",
         ),
         (
+            "MixedTileBound",
+            mixed_tile_bound,
+            "def f(limit: int, quotient: float) -> float: pass",
+        ),
+        (
             "OptionalDeviceIndex",
             optional_device_index_host,
             "def f(requested: Optional[torch.device]) -> Optional[int]: pass",
@@ -503,7 +588,7 @@ def compiled_hosts(tmp_path_factory):
         (
             "DtypeItemsize",
             dtype_itemsize_host,
-            "def f(value: torch.Tensor) -> Tuple[int, int]: pass",
+            "def f(value: torch.Tensor) -> Tuple[int, int, int, int]: pass",
         ),
         (
             "IntegerDtypeMetadata",
@@ -563,6 +648,7 @@ void BindGridLookup(py::module_& module) {
     pieces.append(
         "PYBIND11_MODULE(native_host_ir_test, m) {"
         + "".join(f'm.def("{p.__name__}", &{p.__name__});' for p in PROGRAMS)
+        + "".join(f'm.def("{name}", &{name});' for name in boxed_names)
         + "".join(f'BindMetadataHost(m,"{name}",&{name});' for name in generated_names)
         + "BindGridLookup(m);"
         + 'm.def("bind_global", [](int64_t value){module_globals={c10::IValue(value)};});}'
@@ -618,6 +704,11 @@ def test_variadic_metadata_predicate_keeps_all_arguments(compiled_hosts, first, 
 
 def test_qualified_extrema_keeps_all_arguments(compiled_hosts):
     assert compiled_hosts.QualifiedExtrema(7, 3, 11) == (3, 11)
+
+
+@pytest.mark.parametrize("quotient", [0.5, 3.5, 15.0])
+def test_mixed_tile_bound(compiled_hosts, quotient):
+    assert compiled_hosts.MixedTileBound(8, quotient) == mixed_tile_bound(8, quotient)
 
 
 @pytest.mark.parametrize(
@@ -718,6 +809,32 @@ def test_tuple_runtime_indices_and_bounds(compiled_hosts):
             compiled_hosts.TupleIndex(value, index)
 
 
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("prefix", ["", "Boxed"], ids=["typed", "boxed"])
+def test_multi_output_aten_call_keeps_value_and_index_order(
+    compiled_hosts, descending, prefix
+):
+    value = torch.tensor([[2.0, 0.0, 2.0], [-1.0, 0.0, -1.0]]).t()
+    sort = getattr(compiled_hosts, prefix + "SortOutputs")
+    torch.testing.assert_close(
+        sort(value, descending), SortOutputs()(value, descending)
+    )
+
+
+@pytest.mark.parametrize("prefix", ["", "Boxed"], ids=["typed", "boxed"])
+def test_multi_output_aten_out_call_keeps_both_writes_and_aliases(
+    compiled_hosts, prefix
+):
+    value = torch.tensor([[3.0, 2.0, 1.0], [1.0, 3.0, 2.0]])
+    values = torch.empty_like(value)
+    indices = torch.empty_like(value, dtype=torch.int64)
+    sort = getattr(compiled_hosts, prefix + "SortOutBuffers")
+    sorted_values, sorted_indices = sort(value, values, indices)
+    assert sorted_values.data_ptr() == values.data_ptr()
+    assert sorted_indices.data_ptr() == indices.data_ptr()
+    torch.testing.assert_close((values, indices), torch.sort(value, descending=True))
+
+
 def test_tensor_identity_is_not_storage_or_value_equality(compiled_hosts):
     value = torch.arange(12.0)
     for other in (value, value.view_as(value), value.clone()):
@@ -761,6 +878,56 @@ def test_tensor_truth_keeps_scalar_validation(compiled_hosts):
     assert compiled_hosts.TensorTruth(torch.tensor(2)) is True
     with pytest.raises(RuntimeError, match="more than one value"):
         compiled_hosts.TensorTruth(torch.ones(2))
+
+
+@pytest.mark.parametrize("value", [True, 2**53 + 1, -0.75, complex(1, -2)])
+@pytest.mark.parametrize("predicate", [0.0, 0.125])
+def test_runtime_scalar_preserves_dtype_and_slice_mutation(
+    compiled_hosts, value, predicate
+):
+    scalar = torch.tensor(value)
+    condition = torch.tensor(predicate)
+    expected_target = torch.zeros(3, dtype=scalar.dtype)
+    actual_target = expected_target.clone()
+    expected = runtime_scalar_host(expected_target, scalar, condition)
+    actual = compiled_hosts.RuntimeScalar(actual_target, scalar, condition)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual_target, expected_target, rtol=0, atol=0)
+
+
+def test_runtime_scalar_slice_rejects_overlapping_destination(compiled_hosts):
+    target = torch.zeros(1).expand(3)
+    with pytest.raises(RuntimeError, match="more than one element"):
+        compiled_hosts.RuntimeScalar(target, torch.tensor(5.0), torch.tensor(True))
+
+
+def test_runtime_scalar_predicate_requires_one_tensor_element(compiled_hosts):
+    with pytest.raises(RuntimeError, match="elements cannot be converted to Scalar"):
+        compiled_hosts.RuntimeScalar(torch.ones(3), torch.tensor(5.0), torch.ones(2))
+
+
+@pytest.mark.parametrize("value", [True, 2**53 + 1, 2**35 + 0.75, -0.75])
+def test_runtime_scalar_explicit_conversions(compiled_hosts, value):
+    tensor = torch.tensor(
+        value, dtype=torch.float64 if isinstance(value, float) else None
+    )
+    assert compiled_hosts.RuntimeScalarConversion(
+        tensor, 2
+    ) == runtime_scalar_conversion(tensor, 2)
+
+
+def test_runtime_scalar_conversion_rejects_integral_overflow(compiled_hosts):
+    with pytest.raises(RuntimeError, match="outside the int64 range"):
+        compiled_hosts.RuntimeScalarConversion(torch.tensor(float(2**63)), 2)
+
+
+def test_runtime_scalar_arithmetic_without_a_typed_call_is_rejected(compiled_hosts):
+    ir = importlib.import_module("test_native_host_compiler.ir")
+    function = torch.jit.CompilationUnit(
+        "def f(value: Tensor) -> bool:\n    return value.item() > 0\n"
+    ).f
+    with pytest.raises(NotImplementedError, match="no typed ATen declaration"):
+        ir.emit(function.graph, binding=False)
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda", "cuda:0", "cuda:3"])
@@ -878,9 +1045,15 @@ def test_device_queries_use_the_installed_adapter_and_published_binding(
     )
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float64])
-def test_dtype_itemsize_preserves_static_and_tensor_dtypes(compiled_hosts, dtype):
-    value = torch.empty(1, dtype=dtype)
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.bool, torch.bfloat16, torch.float32, torch.float64, torch.complex128],
+)
+@pytest.mark.parametrize("shape", [(2, 3), (0, 3)])
+def test_dtype_itemsize_preserves_static_and_tensor_dtypes(
+    compiled_hosts, dtype, shape
+):
+    value = torch.empty(shape, dtype=dtype).transpose(0, 1)
     assert compiled_hosts.DtypeItemsize(value) == dtype_itemsize_host(value)
 
 
@@ -1020,6 +1193,25 @@ def test_initialized_globals_bind_without_recompilation(compiled_hosts):
     for width in (11, 23):
         compiled_hosts.bind_global(width)
         assert compiled_hosts.InitializedShape(value).shape == (width,)
+
+
+def test_none_only_helper_allocates_fresh_output(compiled_hosts):
+    value = torch.arange(5, dtype=torch.float32)
+    actual = compiled_hosts.FixedNoneOutput(value)
+    torch.testing.assert_close(actual, value, rtol=0, atol=0)
+    assert actual.data_ptr() != value.data_ptr()
+
+
+def test_runtime_optional_helper_keeps_both_output_paths(compiled_hosts):
+    value = torch.arange(5, dtype=torch.float32)
+    allocated = compiled_hosts.RuntimeOutput(value, None)
+    assert allocated.data_ptr() != value.data_ptr()
+    torch.testing.assert_close(allocated, value, rtol=0, atol=0)
+
+    out = torch.empty_like(value)
+    actual = compiled_hosts.RuntimeOutput(value, out)
+    assert actual is out
+    torch.testing.assert_close(out, value, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("value", [0.0, -0.0, 3.5, float("inf"), float("nan")])

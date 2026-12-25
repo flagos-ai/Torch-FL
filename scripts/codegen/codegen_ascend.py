@@ -80,7 +80,7 @@ from pathlib import Path
 # DECLARE_DISPATCHER in generated/ops.h exactly (else the build won't link).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ascend_nz import SOURCE as NZ_SOURCE  # noqa: E402
-from codegen_ops import schema_to_cpp_name  # noqa: E402
+from codegen_ops import index_add_out_template, schema_to_cpp_name  # noqa: E402
 from ascend_complex import HELPERS as COMPLEX_HELPERS, branch as complex_branch  # noqa: E402
 from ascend_linalg import HELPERS as LINALG_HELPERS, TEMPLATES as LINALG_TEMPLATES  # noqa: E402
 
@@ -383,6 +383,7 @@ OPS = {
     "masked_fill.Tensor": ("masked_fill_tensor", "InplaceMaskedFillTensor"),
     "gather": ("gather", "Gather"),
     "index_select": ("index_select", "IndexSelect"),
+    "index_add.out": ("index_add_out", "Scatter"),
     "index_copy.out": ("index_copy_out", "InplaceIndexCopy"),
     "scatter_add.out": ("scatter_add_out", "Scatter"),
     "nonzero": ("nonzero", "Nonzero"),
@@ -5250,6 +5251,11 @@ CATEGORIES = {
     "masked_fill_tensor": T_MASKED_FILL_TENSOR,
     "gather": T_GATHER,
     "index_select": T_INDEX_SELECT,
+    "index_add_out": index_add_out_template(
+        "kAscend",
+        "auto result = at::empty(input.sizes(), input.options());\n"
+        "  at::scatter_add_out(result, input, axis, indices, updates);",
+    ),
     "index_copy_out": T_INDEX_COPY_OUT,
     "scatter_add_out": T_SCATTER_ADD_OUT,
     "nonzero": T_NONZERO,

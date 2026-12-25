@@ -123,12 +123,13 @@ def _conf_flagos_python_ops() -> set[str]:
     return (
         _module_op_set(_COVERAGE, "FLAGGEMS_PYTHON_OPS")
         | _codegen_op_set("FLAGGEMS_OUT_ADAPTERS")
+        | _codegen_op_set("FLAGGEMS_MULTI_OUT_ADAPTERS")
         | _codegen_op_set("FLAGGEMS_FACTORY_ADAPTERS")
     )
 
 
 def _codegen_op_set(name: str) -> set[str]:
-    """Read a ``name = {"op", ...}`` set literal out of the codegen source."""
+    """Read operator names from a set or mapping literal in the generator."""
     return _module_op_set(_CODEGEN, name)
 
 
@@ -325,18 +326,21 @@ class TestFlagGemsConfConsistency:
         raised ``TypeError: dynamic_func() missing 1 required positional
         argument: 'BLOCK_N'`` on MetaX hardware).
 
-        Torch-FL also supplies indexed reductions, explicit-generator sampling,
-        and a cuDNN convolution adapter.
+        Torch-FL also supplies reduction adapters, random sampling adapters,
+        long Hygon vector products, and a cuDNN convolution adapter.
         """
         paths = re.findall(
-            r'CallPythonOp_\w+\("([^"]+)"',
+            r'CallPythonOp_\w+\(\s*"([^"]+)"',
             _read(_KERNELS_CC),
         )
         assert paths, f"no Python operation calls found in {_KERNELS_CC.name}"
         adapters = {
             f"torch_fl.compat.flaggems.reductions.{name}"
-            for name in ("argmin", "max_dim", "min_dim")
+            for name in ("argmax", "argmin", "max_dim", "min_dim", "logsumexp_inner")
         }
+        adapters.add("torch_fl.compat.flaggems.hygon_addmm.addmm_vector")
+        adapters.add("torch_fl.compat.flaggems.random.fill_low_precision_uniform")
+        adapters.add("torch_fl.compat.flaggems.exponential.exp_double")
         adapters.add("torch_fl.compat.flaggems.random.fill_randn")
         adapters.add("torch_fl.accelerator.nvidia._cudnn.convolution")
         assert adapters.issubset(paths), sorted(adapters.difference(paths))

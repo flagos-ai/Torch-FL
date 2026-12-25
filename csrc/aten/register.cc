@@ -29,9 +29,14 @@
 
 #include <ATen/core/LegacyTypeDispatch.h>
 #include <ATen/core/grad_mode.h>
+#include <ATen/core/op_registration/adaption.h>
 #include <ATen/ops/matmul_native.h>
 #include <ATen/ops/_conj_native.h>
 #include <ATen/Functions.h>
+#include <ATen/MemoryOverlap.h>
+#include <ATen/native/ReduceOpsUtils.h>
+#include <ATen/native/Resize.h>
+#include <ATen/ops/logsumexp_native.h>
 #include <ATen/ops/add_native.h>
 #include <ATen/ops/div_native.h>
 #include <ATen/SDPBackend.h>
@@ -52,7 +57,7 @@
 #include <ATen/ops/view_as_real_native.h>
 #endif
 #if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(FLAGOS_ACCEL_CUDA) || \
-    (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)))
+    ((defined(FLAGOS_ACCEL_DCU) || defined(FLAGOS_ACCEL_PPU)) && defined(FLAGOS_NATIVE_HOSTS)))
 #include <ATen/Context.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/native/IndexingUtils.h>
@@ -407,7 +412,7 @@ void WrapperRecordStream(at::Tensor& self, at::Stream s) {
 }
 
 #if defined(FLAGOS_FLAGGEMS_PYTHON) && (defined(FLAGOS_ACCEL_CUDA) || \
-    (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS)))
+    ((defined(FLAGOS_ACCEL_DCU) || defined(FLAGOS_ACCEL_PPU)) && defined(FLAGOS_NATIVE_HOSTS)))
 #if defined(FLAGOS_ACCEL_DCU)
 at::Tensor ComplexComponents(const at::Tensor& self) {
   return at::native::view_as_real(self.resolve_conj().resolve_neg());
@@ -852,7 +857,11 @@ at::Tensor& DeviceAdvancedIndexOut(const at::Tensor& self,
   auto plan = PrepareDeviceIndices(self, raw, out);
   at::native::resize_output(out, plan.output_shape);
   if (!plan.positions.defined()) return out.copy_(plan.input);
+#if defined(FLAGOS_ACCEL_PPU)
+  auto selected = at::index_select(plan.flattened, plan.axis, plan.positions);
+#else
   auto selected = SelectDevicePositions(plan.flattened, plan.axis, plan.positions);
+#endif
   return out.copy_(selected.reshape(plan.output_shape));
 }
 
@@ -1174,9 +1183,52 @@ FlagosWrapperConvolutionBackwardOverrideable(
 }
 #endif // USE_BPU || USE_KUNLUNXIN || USE_TSINGMICRO || USE_ILUVATAR
 
+#if defined(FLAGOS_FLAGGEMS_PYTHON)
+at::Tensor& WrapperLogsumexpOut(const at::Tensor& self, at::IntArrayRef dim,
+                                bool keepdim, at::Tensor& out) {
+  using namespace at::native::flagos;
+  if (!HasBackendForOp("logsumexp") || GetBackendForOp("logsumexp") != Backend::kFlagGems) {
+    return at::native::logsumexp_out(self, dim, keepdim, out);
+  }
+
+  TORCH_CHECK(out.device() == self.device(), "logsumexp(): input and output must share a device");
+  TORCH_CHECK(out.is_floating_point() || out.is_complex(),
+      "logsumexp(): Expected floating point type for result tensor, but got: ", out.scalar_type());
+  const auto dtype = at::isIntegralType(self.scalar_type(), /*includeBool=*/true)
+      ? at::typeMetaToScalarType(c10::get_default_dtype()) : self.scalar_type();
+  if (out.scalar_type() != dtype) {
+    // ATen can accumulate into a different output dtype. Preserve that
+    // behavior through its schema instead of casting the functional result.
+    return at::native::logsumexp_out(self, dim, keepdim, out);
+  }
+
+  // Complete the reduction before touching an output that may alias the input.
+  auto result = logsumexp_dispatcher(self, dim, keepdim);
+  at::native::resize_output(out, result.sizes());
+  at::assert_no_internal_overlap(out);
+  return out.copy_(result);
+}
+#endif
+
 // ============================================================
 // Generated wrappers for 71 CUDA operators
 // ============================================================
+// Validate indexed PrivateUse1 operands before selecting a vendor or FlagGems
+// route. A backend may otherwise copy one operand onto the other's device (or
+// pass both to a kernel) and silently accept a call PyTorch must reject. Leave
+// CPU operands to the selected route: CPU scalar promotion is legal.
+void CheckSameFlagosDevice(const at::Tensor& first, const at::Tensor& second) {
+  if (!first.defined() || !second.defined() ||
+      !first.device().is_privateuseone() ||
+      !second.device().is_privateuseone()) {
+    return;
+  }
+  TORCH_CHECK(
+      first.device() == second.device(),
+      "Expected all tensors to be on the same device, but found ",
+      first.device(), " and ", second.device());
+}
+
 #define FLAGOS_GEN_WRAPPERS
 #include "generated/register.inc"
 #undef FLAGOS_GEN_WRAPPERS
@@ -1430,6 +1482,10 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("_index_put_impl_", WrapperIndexPutImpl_);
   m.impl("record_stream", WrapperRecordStream);
   m.impl("_fused_sdp_choice", WrapperFusedSdpChoice);
+#if defined(FLAGOS_FLAGGEMS_PYTHON)
+  // The composite out overload is outside the generated device schemas.
+  m.impl("logsumexp.out", WrapperLogsumexpOut);
+#endif
   // matmul: on Ascend, claim the fused aclnnMatmul kernel here on plain
   // PrivateUse1. The generated AutogradPrivateUse1 kernel
   // (csrc/aten/generated/variable_type.cc) intercepts above this, builds the
@@ -1533,6 +1589,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS))
   m.impl("index.Tensor_out", DeviceAdvancedIndexOut);
   m.impl("index_select", DeviceIndexSelect);
+#elif defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+  m.impl("index.Tensor_out", DeviceAdvancedIndexOut);
 #endif
 #if defined(FLAGOS_ACCEL_CUDA)
   m.impl("_upsample_nearest_exact2d.out", DeviceUpsampleNearestExact2dOut);

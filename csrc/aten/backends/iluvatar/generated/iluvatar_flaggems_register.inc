@@ -62,6 +62,7 @@
 // Excluded ops, left to cpu_fallback:
 //   - _batch_norm_no_update
 //   - _conj_copy.out
+//   - _linalg_eigvals
 //   - _native_batch_norm_legit.no_stats
 //   - add_.Scalar
 //   - add_.Tensor
@@ -84,6 +85,7 @@
 //   - histc
 //   - i0
 //   - i0.out
+//   - linalg_ldl_factor_ex
 //   - linalg_matrix_exp.out
 //   - masked_scatter_backward
 //   - mean.dim
@@ -122,7 +124,7 @@
 //   - view_as_real
 //   - where.self_out
 //
-// Total: 582 ops registered here, 9 further FlagGems ops already claimed by iluvatar_register.inc.
+// Total: 581 ops registered here, 9 further FlagGems ops already claimed by iluvatar_register.inc.
 
   m.impl("_adaptive_avg_pool2d", WrapperPrivAdaptiveAvgPool2d);
   m.impl("_adaptive_avg_pool2d_backward", WrapperPrivAdaptiveAvgPool2dBackward);
@@ -146,7 +148,6 @@
   m.impl("_fused_rms_norm", WrapperPrivFusedRmsNorm);
   m.impl("_fused_rms_norm_backward", WrapperPrivFusedRmsNormBackward);
   m.impl("_is_all_true", WrapperPrivIsAllTrue);
-  m.impl("_linalg_eigvals", WrapperPrivLinalgEigvals);
   m.impl("_log_softmax", WrapperPrivLogSoftmax);
   m.impl("_log_softmax_backward_data", WrapperPrivLogSoftmaxBackwardData);
   m.impl("_masked_scale", WrapperPrivMaskedScale);
@@ -205,6 +206,7 @@
   m.impl("amax", WrapperAmax);
   m.impl("amin", WrapperAmin);
   m.impl("aminmax", WrapperAminmax);
+  m.impl("aminmax.out", WrapperAminmaxOut);
   m.impl("angle", WrapperAngle);
   m.impl("any", WrapperAny);
   m.impl("any.dim", WrapperAnyDim);
@@ -441,7 +443,6 @@
   m.impl("linalg_cross.out", WrapperLinalgCrossOut);
   m.impl("linalg_eig", WrapperLinalgEig);
   m.impl("linalg_householder_product", WrapperLinalgHouseholderProduct);
-  m.impl("linalg_ldl_factor_ex", WrapperLinalgLdlFactorEx);
   m.impl("linalg_lstsq", WrapperLinalgLstsq);
   m.impl("linalg_lu", WrapperLinalgLu);
   m.impl("linalg_lu.out", WrapperLinalgLuOut);

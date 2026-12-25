@@ -4,102 +4,65 @@
 
 The ordinary MetaX wheel uses FlagGems on the MACA runtime. The optional native-host wheel uses the same `backends_metax.conf` name with measured routes staged at build time.
 
-**Status:** Stable. CI validates representative operator dispatch and factory/autograd tests on 8-GPU MetaX runners. FlagGems and model-level validation are not covered in CI.
+## Build and install the ordinary wheel
 
-## Prerequisites
+Use a clean checkout and Python 3.12 environment on a Linux x86-64 host with
+the [MACA SDK](https://developer.metax-tech.com/softnova), a compatible driver,
+a C++ compiler and the SDK environment initialized. The example uses the C550
+CI layout with MACA 3.8.1.3. Check that `/dev/mxcd` is available on the test host.
 
-### Build Host (Wheel Builder)
+### Prepare dependencies
 
-Requires the full MetaX SDK and a `torch+metax` wheel to extract the forked libtorch:
-
-- MetaX MACA SDK (driver + cu-bridge), installed to `/opt/maca` or `$MACA_PATH`
-- `torch+metax` wheel (`maca-pytorch`) from the MetaX developer portal (SoftNova)
-- Python 3.8 or later matching the target deployment environment
-- `patchelf` (`pip install patchelf`)
-
-**Getting the MetaX SDK and torch+metax wheel:**  
-Both are distributed through the MetaX developer portal: <https://developer.metax-tech.com/softnova>. Registration and login are required. Download the MACA SDK matching your card and driver version, and the `torch+metax` wheel built for the same MACA version and your Python version. Install the SDK to `/opt/maca` (or export `MACA_PATH` to the install location).
-
-### Target Host (Deployment)
-
-Requires only:
-
-- Official `torch==2.10.0+cpu` from PyPI (no CUDA)
-- The `torch_fl` wheel built below
-- `/opt/maca` driver runtime (present on any machine with a MetaX card)
-
-No separate `torch+metax` wheel, no manual `LD_LIBRARY_PATH` configuration.
-
-## Installation
-
-### Building the Wheel
-
-#### Step 1: Build the FlagGems Artifacts
-
-On a machine with the MetaX SDK and `torch+metax` wheel available:
+Run these commands from the repository root on the builder and the target.
+Use CPU PyTorch with its original `torch/lib` directory. If an old image linked
+that directory to a vendor installation, create a fresh virtual environment
+and reinstall CPU PyTorch there. Keep the SDK and Python ABI consistent.
 
 ```bash
-git clone https://github.com/flagos-ai/PyTorch-Plugin-FL.git
-cd PyTorch-Plugin-FL
-
-# Build the ordinary MetaX wheel
-FLAGOS_ACCELERATOR=metax \
-  python setup.py bdist_wheel
-
+python3.12 -m venv /tmp/torch-fl-metax
+source /tmp/torch-fl-metax/bin/activate
+export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+python -m pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
+source .github/version-pins.env
+python -m pip install --extra-index-url "$FLAGTREE_INDEX_URL_DEFAULT" \
+  "flagtree===$FLAGTREE_VERSION_metax" "flag_gems==$FLAGGEMS_VERSION_DEFAULT" \
+  "flagcx==$FLAGCX_VERSION_metax"
 ```
 
-**Parameters:**
-- `FLAGOS_VENDOR_TORCH_LIB`: Path to the `torch+metax` wheel's `torch/lib` directory (source of forked libtorch)
-- `FLAGOS_WHEEL_LOCAL`: Optional. The wheel's local version label defaults to the
-  platform's SDK (`maca3.8.1.3` → `2.10.0+maca3.8.1.3`), which distinguishes it
-  from the same platform built against another MACA — the metax lane carries
-  both. Override it only for a dev build that must pin something else.
+### Build and check the wheel
 
-#### Step 2: Bundle the Forked Libtorch
+`setup.py` rejects `FLAGOS_VENDOR_TORCH_LIB`. The ordinary wheel does not
+bundle a forked libtorch. Skip the legacy bundle and repackaging scripts.
+The legacy bundler's `TORCH_FL_VENDOR_TORCH_VERSION` option supplies missing
+version metadata for old images and is unnecessary for this build.
 
 ```bash
-FLAGOS_VENDOR_TORCH_LIB=<path-to-torch+metax>/torch/lib \
-  MACA_PATH=/opt/maca \
-  bash scripts/vendor/bundle_metax_libtorch.sh
+unset FLAGOS_VENDOR_TORCH_LIB
+export FLAGOS_ACCELERATOR=metax MACA_PATH=/opt/maca MACA_HOME=/opt/maca
+export FLAGOS_BUILD_VENDOR=OFF FLAGOS_BUILD_FLAGGEMS=1 FLAGOS_BUILD_FLAGGEMS_CPP=0
+export CPATH="/opt/maca/tools/cu-bridge/include:/opt/maca/include:/opt/maca/include/mcr${CPATH:+:$CPATH}"
+export LIBRARY_PATH="/opt/maca/lib:/opt/maca/tools/cu-bridge/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+python -m pip install setuptools wheel cmake ninja patchelf pyyaml packaging
+python -m pip wheel . --no-build-isolation --no-deps -w dist
+python scripts/tools/torch-fl-preflight --wheel dist/torch_fl-*.whl --check-build-env
 ```
 
-This script:
-- Copies 8 forked libtorch `.so` files from `torch+metax/torch/lib` into `torch_fl/lib_metax/`
-- Rewrites RPATH with `patchelf` so libraries find each other via `$ORIGIN` and locate the MACA runtime at `/opt/maca/lib`
+### Install and configure the target
 
-#### Step 3: Repackage the Wheel
+Transfer the verified wheel to an otherwise empty `dist/` on the target.
+Use the environment prepared above and run smoke tests outside the checkout
+to avoid importing the source tree.
 
 ```bash
-python setup.py build_py
-cp build/lib.*/torch_fl/_C.*.so build/lib.*/torch_fl/
-python setup.py bdist_wheel --skip-build --bdist-dir "$(mktemp -d)"
+python -m pip install --no-deps dist/torch_fl-*.whl
+export LD_LIBRARY_PATH="/opt/maca/lib:/opt/maca/tools/cu-bridge/lib:/opt/mxdriver/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_PRELOAD="/opt/maca/lib/libmcruntime.so${LD_PRELOAD:+:$LD_PRELOAD}"
+(cd /tmp && python -c "import torch_fl, torch; print(torch.rand(64, device='flagos').cpu().shape)")
 ```
 
-The result is `dist/torch_fl-2.10.0+maca3.8.1.3-cp312-cp312-linux_x86_64.whl` (~1.1 GB — it bundles the forked libtorch and exceeds PyPI's 100 MB limit; distribute via private index or direct transfer).
-
-### Installation on Target Host
-
-#### Install Dependencies
-
-```bash
-pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
-pip install torch_fl-2.10.0+maca3.8.1.3-cp312-cp312-linux_x86_64.whl
-```
-
-#### Runtime Configuration
-
-No environment variable is needed: a MetaX wheel records that it was built for
-MetaX, and `import torch_fl` selects `backends_metax.conf` from that record. The
-import-order rule below is what matters.
-
-**Import order:** On MetaX, you **must** import `torch_fl` before `import torch`:
-
-```python
-import torch_fl  # Must import first
-import torch
-```
-
-**Reason:** PyTorch's bundled CUDA 12.x runtime is ABI-incompatible with MetaX's cu-bridge (CUDA 11.6 compatibility layer). `torch_fl` preloads a shim library to provide the required symbol versions before torch initializes.
+Import `torch_fl` before `torch`. Preloading the MACA runtime exposes
+`mcModuleLaunchKernel` to Triton launchers that otherwise fail at load time.
+Set it before starting Python, including when invoking pytest.
 
 ## Verification
 
@@ -168,16 +131,18 @@ scaler.step(optimizer)
 scaler.update()
 ```
 
-Run the complete autocast and GradScaler contract on MetaX hardware:
+Run the ordinary wheel's AMP contract on the C550 with CPU fallback disabled.
 
 ```bash
-pytest tests/integration/test_amp_contract.py -m amp -v --tb=short
+FLAGOS_DISABLE_CPU_FALLBACK=1 python -m pytest tests/integration/test_amp_contract.py -m amp -v --tb=short
 ```
 
-The measured C550/MACA 3.8.0 coverage includes FP16 and BF16 lower-precision,
-FP32, optional-dtype, and promote autocast policies; nested state; non-finite
-unscale; finite scale growth; overflow backoff; and a forward/backward optimizer
-step. These measurements were taken on the former boxing wheel.
+The MACA 3.8.1.3 run covers FP16 and BF16 autocast, convolution, the FP32
+and promotion policies, GradScaler growth and overflow, and an optimizer
+step. The ordinary wheel uses the FlagGems device copy kernel for BF16
+casts and the published 2D convolution kernel for low-precision inputs.
+The BCE adapter launches the FlagGems reduction and elementwise kernels
+on PrivateUse1 tensors.
 
 ### Low-Precision Matrix Operations
 
@@ -219,47 +184,12 @@ Triton distribution or a MetaX-enabled [FlagTree](https://github.com/flagos-ai/F
 build. FlagTree installs the module named `triton`; `FLAGOS_USE_FLAGTREE=1`
 asserts that this replacement is active rather than switching it at runtime.
 
-A Triton is required: the official `torch==2.10.0+cpu` wheel this path installs
-against ships none, and Inductor raises `TritonMissing` without one. Install or
-expose the MetaX Triton distribution (`triton-3.6.0+metax*`) alongside the CPU
-wheel; linking just the `triton` package and its `.dist-info` is enough, and the
-`.dist-info` is required because Triton discovers its hardware backends through
-`importlib.metadata` entry points.
-
-Inductor forwards the Triton backend name (`maca` on MetaX) to its benchmarker as
-a torch device during autotuning. The vendor MetaX torch build patches that
-in-tree; the official CPU wheel does not, so torch_fl maps `maca` back to `cuda`
-itself (`torch_fl/compile/device_interface.py`). Both refer to the same physical
-GPU, so no separate configuration is needed.
-Build FlagTree main (Triton 3.6 for PyTorch 2.10) in a separate environment:
+Use the published FlagTree wheel installed above as the only provider of
+`triton`. From a checkout with an in-place build, run the compile tests with
 
 ```bash
-git clone https://github.com/flagos-ai/FlagTree.git
-cd FlagTree
-export FLAGTREE_BACKEND=metax
-MAX_JOBS=64 python -m pip install . --no-build-isolation -v
+FLAGOS_USE_FLAGTREE=1 python -m pytest tests/integration/test_compile.py -v --tb=short
 ```
-
-A released MetaX FlagTree wheel is available from the FlagOS index
-(`flagtree==0.6.1+metax3.6`; see *FlagGems on MetaX* below) — building from source
-is what the revision-pinned evidence above used, and the two install the same
-`triton` module.
-
-Then run the compile contract with that environment's site-packages ahead of the
-normal MetaX Triton installation:
-
-```bash
-PYTHONPATH=/path/to/flagtree-venv/lib/python3.12/site-packages \
-  FLAGOS_USE_FLAGTREE=1 \
-  pytest tests/integration/test_compile.py -v --tb=short
-```
-
-On C550 with MACA 3.8.0, the full suite passed with FlagTree revision
-`140bd6ab1ad86c5df4b07b76d9c722e357a9166d` (Triton 3.6, MetaX backend),
-covering forward, backward, FP32/FP16, max-autotune, recompilation, FakeTensor
-tracing, and output/gradient residency on `flagos`. The installed MetaX Triton
-path passed the same applicable tests; only the FlagTree-identity test is skipped
-outside a FlagTree environment.
 
 ## FlagGems on MetaX
 
@@ -274,44 +204,38 @@ the constituent operators follow their own routes.
 FlagGems is a runtime dependency for the operators routed to it. A missing
 FlagGems callable raises at dispatch.
 
-Two target-side dependencies, neither of them on PyPI:
-
-```bash
-# On the target MetaX machine, in addition to torch+cpu and torch_fl:
-# FlagTree's MetaX Triton build. It installs as the `triton` module and supplies
-# the `metax` backend the generated kernels were measured against.
-python3 -m pip uninstall -y triton  # repeat until fully uninstalled
-pip install flagtree==0.6.1+metax3.6 \
-  --index-url=https://resource.flagos.net/repository/flagos-pypi-hosted/simple
-
-# FlagGems, at the revision the checked-in kernels were generated from.
-pip install "git+https://github.com/FlagOpen/FlagGems.git@5a58df410c551c4f4eb41d31887cd75fd596804a"
-```
-
-The FlagGems revision is load-bearing, not cosmetic. A generated kernel calls its operator by package-level name (`flag_gems.<name>`), resolved by `getattr` at dispatch time (`csrc/aten/backends/flagos/python_op_caller.cc:GetFunc`), so a cohort that does not define one of those names fails exactly the routes that use it. The revision above resolves all 667 names the checked-in `csrc/aten/generated/flaggems_python_kernels.cc` calls; `.github/scripts/set_env_metax.sh` measures that ratio before every integration job and refuses to run when it is not `0/667`.
-
-That measurement has an import-order requirement of its own, because the setup venv runs the stock `torch+cpu` wheel: its `torch/lib` carries no `libtorch_cuda.so`, so `torch.cuda.is_available()` is `False` until `torch_fl` has selected the MetaX libtorch through a private facade. In that state the MetaX Triton backend reports itself inactive (`triton/backends/metax/driver.py:is_active`), and `flag_gems` reaches `triton.runtime.driver.active` while it is being imported (`flag_gems.fused` -> `pointwise_dynamic` -> `triton.runtime.jit.parse` -> the Triton hint manager's backend lookup), so a bare `import flag_gems` in the venv fails with `RuntimeError: 0 active drivers ([]). There should only be one.` — the FlagGems install is fine, the probe is simply running too early. The ratio is therefore taken in a process that imports `torch_fl` first, at the end of the setup script rather than beside the FlagGems install, since `torch_fl` is not importable until `setup.py build_ext` has run. The same rule applies to any ad-hoc check against the venv: `import torch_fl`
-first, or the device surface is not there yet.
-
-### Runtime Configuration
-
-```bash
-```
-
-`FLAGOS_USE_FLAGGEMS` is not part of this: the retired switch selected a conf on no platform, and nothing reads it any more. Setting it does not change routing; `@pytest.mark.flaggems` cases run wherever they are collected.
+Use the published FlagGems and FlagTree pair from the same checkout's
+`.github/version-pins.env`. Import `torch_fl` before probing FlagGems so the
+MetaX device is registered when Triton selects a driver.
 
 ### FlagGems Verification
 
+Run SiLU and the scalar reduction with one shared FP32 input. Compare both
+results with CPU PyTorch.
+
 ```bash
-FLAGOS_LOG=dispatch python -c "
-import torch_fl, torch
-x = torch.randn(1024, device='flagos:0')
-result = torch.nn.functional.silu(x).sum()
-print(f'FlagGems SILU result: {result.cpu().item():.4f}')
-"
+FLAGOS_LOG=dispatch python - <<'PY'
+import torch_fl
+import torch
+from torch.nn.functional import silu
+
+device = torch.device("flagos:0")
+host = torch.arange(-512, 512, dtype=torch.float32, device="cpu") / 128
+expected = silu(host)
+actual = silu(host.to(device))
+total = actual.sum()
+
+assert actual.device == total.device == device
+torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-6)
+torch.testing.assert_close(total.cpu(), expected.sum(), rtol=1e-6, atol=1e-5)
+print(f"SiLU sum matches the CPU reference ({total.item():.4f})")
+PY
 ```
 
-The dispatch log line the run prints for `silu` names the backend that served it (`[flagos dispatch] silu -> flagos_python`) — the conf's route, not an environment switch. `tests/integration/ops/backend_conf.py:routed_backend()` resolves that name from the conf so a test can assert it on any platform.
+The CPU result for the chosen input provides the reference. Fresh random inputs
+produce different sums. The dispatch log for `silu` shows the backend selected
+by the config (`[flagos dispatch] silu -> flagos_python` on the ordinary MetaX
+wheel).
 
 Install the pinned FlagTree and FlagGems wheels before using the MetaX operator routes.
 
@@ -325,51 +249,34 @@ MetaX carries FSDP2 and Qwen3 training parity work in repository history, but th
 
 ## fp32 Matmul Precision (TF32)
 
-An fp32 `mm`/`bmm` on MetaX computes in fp32 by default. The MetaX container
-image used by this project's CI does not: it exports
+The ordinary MetaX wheel checks PyTorch's TF32 setting on each FP32
+`mm`, `bmm` and `addmm` call. Matrix products composed from these operations,
+including two-dimensional `matmul`, inherit the same policy. With TF32 disabled,
+the published FlagGems kernels use FP32 dot products. With TF32 enabled and
+mcBLAS linked, the bridge requests `MCBLAS_COMPUTE_32F_FAST_TF32` on the
+current stream. The SDK chooses the kernel for each shape. This policy does
+not cover Native Host builds or separate output overloads.
+
+The CI image exports `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1`. Compare both startup
+settings in fresh processes using the same inputs.
 
 ```bash
-TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1
-```
+for mode in 0 1; do
+  TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=$mode python - <<'PYTHON'
+import torch_fl
+import torch
 
-ATen reads that variable while it initialises its TF32 state, so it is applied
-before any user code runs and before the device is touched:
-
-```python
-torch.backends.cuda.matmul.allow_tf32      # True
-torch.backends.cuda.matmul.fp32_precision  # 'tf32'
-```
-
-MACA's GEMM then takes its TF32 kernel for an fp32 product — profiling an fp32
-`addmm` in that process names `mcblas__Mck_tf32gemm_tn_..._tf32_...` — which is
-the documented meaning of the variable and is what PyTorch asked for. The vendor
-kernel is faithful to that setting; `torch_fl` never changes it, and no routing
-change recovers the bits, because the same setting is inherited by every other
-vendor GEMM the process reaches (fp32 `scaled_dot_product_attention` on the
-MetaX build is served from the vendor path and loses precision the same way).
-This is a property of the deployment environment, not of the wheel.
-
-The loss is ~900x, whatever the op and shape. Relative Frobenius error against an
-fp64 CPU reference, 5 shapes × 20 seeds on a C550:
-
-| computation | relative error |
-| --- | --- |
-| fp32 (`TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0`) | 6.0e-08 .. 2.9e-07 |
-| TF32 (image default) | 2.6e-04 .. 3.3e-04 |
-
-Check it in one line:
-
-```bash
-python -c "
-import torch_fl, torch
 torch.manual_seed(0)
 a, b = torch.randn(64, 128), torch.randn(128, 32)
-got = torch.mm(a.to('flagos:0'), b.to('flagos:0')).cpu().double()
+got = torch.mm(a.to("flagos:0"), b.to("flagos:0")).cpu().double()
 ref = torch.mm(a.double(), b.double())
-print('relative error:', ((got - ref).norm() / ref.norm()).item())
-# ~3e-07 is fp32, ~3e-04 is TF32
-"
+print(torch.backends.cuda.matmul.allow_tf32, ((got - ref).norm() / ref.norm()).item())
+PYTHON
+done
 ```
+
+With MACA 3.8.1.3 on a C550 the relative errors were 2.11e-7 for FP32
+and 2.84e-4 for TF32. Both results have FP32 storage.
 
 ### Turning it off
 
@@ -410,11 +317,10 @@ handle is refreshed from `at::globalContext().allowTF32CuBLAS()` on every call.
 
 ## Troubleshooting
 
-### Import Error: `undefined symbol` from libtorch
+### Triton launcher cannot resolve `mcModuleLaunchKernel`
 
-**Cause:** Import order violation — `import torch` occurred before `import torch_fl`, so the cudart shim was not loaded.
-
-**Fix:** Always `import torch_fl` first in your scripts.
+Check that `/opt/maca/lib/libmcruntime.so` exists in the target environment
+and repeat the runtime exports above before launching a fresh process.
 
 ### Runtime Error: `device count mismatch`
 
@@ -424,18 +330,8 @@ handle is refreshed from `at::globalContext().allowTF32CuBLAS()` on every call.
 
 ### `import torch_fl` fails with configuration errors or missing libraries
 
-**Cause:** the MetaX-specific import-time setup (libtorch selection, `torch.cuda`
-shim) did not run.
-
-**Fix:** confirm the wheel was built for MetaX (`FLAGOS_ACCELERATOR=metax`, recorded at
-build time) and that the vendor torch is reachable through
-`FLAGOS_VENDOR_TORCH_LIB` or the bundled `lib_metax/`. No mode environment variable
-is involved any more.
-
-### Wheel Too Large for PyPI
-
-Optional native precision builds can be larger when they include vendor
-libraries. Use the MetaX package index for published wheels.
+Check the SDK library paths, the CPU PyTorch installation and the accelerator
+recorded by wheel preflight. Rebuild from a clean checkout if they disagree.
 
 ### FlagGems: `ModuleNotFoundError: No module named 'flag_gems'`
 

@@ -83,8 +83,6 @@ if [[ -z "$PPU_SDK" ]]; then
 fi
 
 BASE_PYTHON="${TORCH_FL_TEST_PYTHON:-$(command -v python3)}"
-VENDOR_SITE="$("$BASE_PYTHON" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-
 # Device nodes: three classes on the runner -- /dev/alixpu (base),
 # /dev/alixpu_ctl (control), /dev/alixpu_ppu0-15 (compute). The CI container
 # mounts all of them via container_options --device=...; probe alixpu_ppu0 as
@@ -118,6 +116,10 @@ fi
 # still-progressing download is not killed early; this is independent of the
 # index-url choice and applies regardless of which index ends up serving it.
 export PIP_DEFAULT_TIMEOUT=120
+# Keep pip's nested network retries within the hardware job budget.
+PIP_RETRY_TIMEOUT=60
+PIP_RETRY_RETRIES=2
+PIP_RETRY_MAX_ATTEMPTS=2
 
 # --- Reaching a host around the runner's HTTP proxy --------------------------
 # This pod's proxy refuses the CONNECT to resource.flagos.net, which is why the
@@ -130,7 +132,7 @@ export PIP_DEFAULT_TIMEOUT=120
 # and wheel (the setuptools wheel-build backend used by `python -m build
 # --wheel --no-isolation` requires it; ensurepip on this image does not
 # provide it).
-"$VENV_PYTHON" -m pip install --index-url "$PIP_INDEX_URL" cmake patchelf build wheel
+pip_retry --index-url "$PIP_INDEX_URL" cmake patchelf build wheel
 install_cpu_torch
 if [[ "$CI_STAGE" == "integration" ]]; then
   # sentencepiece + tiktoken: the Qwen3 inference/training tests load the model
@@ -150,40 +152,31 @@ if [[ "$CI_STAGE" == "integration" ]]; then
   # picks whichever of those two failure modes is currently latest on PyPI, so
   # both ends must stay pinned. Revisit the upper bound once upstream ships a
   # fix for the 5.x regression.
-  "$VENV_PYTHON" -m pip install --index-url "$PIP_INDEX_URL" \
+  pip_retry --index-url "$PIP_INDEX_URL" \
     pytest "transformers>=4.51,<5" sentencepiece tiktoken protobuf
   # FlagGems' pure Python deps. The CI image lacks them (sqlalchemy/PyYAML/
   # packaging -- not in the image site-packages, verified by import failure).
   # numpy ships with the stock +cpu torch wheel installed above, so it is not
   # re-pinned here to avoid a numpy/torch version clash. Versions follow
   # FlagGems' pyproject.toml dependencies.
-  "$VENV_PYTHON" -m pip install --index-url "$PIP_INDEX_URL" \
+  pip_retry --index-url "$PIP_INDEX_URL" \
     "packaging>=26.0" "PyYAML==6.0.1" "sqlalchemy==2.0.48"
 fi
 
-# Keep only the vendor Triton helpers. Install FlagCX from the RC index
-# in the clean venv so image metadata cannot shadow the pinned wheel.
-VENV_SITE="$("$VENV_PYTHON" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-for package in triton_kernels; do
-  if [[ -d "$VENDOR_SITE/$package" ]]; then
-    cp -a "$VENDOR_SITE/$package" "$VENV_SITE/"
-  fi
-  for metadata in "$VENDOR_SITE"/"$package"-*.dist-info; do
-    [[ -e "$metadata" ]] || continue
-    cp -a "$metadata" "$VENV_SITE/"
-  done
-  # PEP 660 editable installs: copy the .pth (import hook) + finder .py (resolves
-  # the package to its source dir) so venv python can import the package.
-  # dist-info alone does not register the import hook.
-  for pth in "$VENDOR_SITE"/__editable__."$package"*.pth; do
-    [[ -e "$pth" ]] || continue
-    cp -a "$pth" "$VENV_SITE/"
-  done
-  for finder in "$VENDOR_SITE"/__editable___"$package"*_finder.py; do
-    [[ -e "$finder" ]] || continue
-    cp -a "$finder" "$VENV_SITE/"
-  done
-done
+# Copy only the helper package. Editable finders can expose the image's
+# entire FlagTree checkout ahead of the pinned Triton distribution.
+VENV_SITE="$("$VENV_PYTHON" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+"$BASE_PYTHON" -I - "$VENV_SITE" <<'PY'
+from importlib.util import find_spec
+from pathlib import Path
+import shutil
+import sys
+
+spec = find_spec("triton_kernels")
+if spec and spec.submodule_search_locations:
+    source = Path(next(iter(spec.submodule_search_locations))).resolve()
+    shutil.copytree(source, Path(sys.argv[1]) / "triton_kernels", dirs_exist_ok=True)
+PY
 
 # Install the FlagGems stack instead of importing it from a host mount.
 #
@@ -233,7 +226,23 @@ PY
 export VIRTUAL_ENV="$VENV_ROOT"
 export PATH="$VENV_ROOT/bin:$PATH"
 export PYTHONNOUSERSITE=1
-export PYTHONPATH=""
+# Override the image's /opt/flagtree search path in subsequent CI steps.
+export PYTHONPATH="$VENV_SITE"
+if [[ "$CI_STAGE" == integration ]]; then
+  "$VENV_PYTHON" - "$VENV_SITE" "$FLAGTREE_VERSION" <<'PY'
+from importlib import metadata, util
+from pathlib import Path
+import sys
+
+site = Path(sys.argv[1]).resolve()
+tree = metadata.distribution("flagtree")
+triton = Path(util.find_spec("triton").origin).resolve()
+if (tree.version != sys.argv[2] or Path(tree.locate_file("")).resolve() != site
+        or not triton.is_relative_to(site)):
+    raise RuntimeError(f"Unexpected FlagTree {tree.version} at {tree.locate_file('')}, Triton at {triton}")
+print(f"Verified FlagTree {tree.version} with Triton at {triton}")
+PY
+fi
 export FLAGOS_ACCELERATOR=ppu
 export CUDA_HOME="$PPU_SDK/CUDA_SDK"
 export CUDA_PATH="$CUDA_HOME"

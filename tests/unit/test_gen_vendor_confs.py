@@ -171,6 +171,11 @@ def test_vendor_registered_ops_includes_the_flaggems_inc():
     assert native < registered
 
 
+def test_musa_eigvals_does_not_recursively_dispatch_to_flaggems():
+    assert "_linalg_eigvals" not in g.vendor_registered_ops("mthreads")
+    assert g.build_all(CONF_DIR)["mthreads"][1]["_linalg_eigvals"] == "none"
+
+
 def test_musa_complex_views_use_native_metadata_kernels():
     """Complex rotary views cannot fall through to CPU because they alias storage."""
     routes = g.build_all(CONF_DIR)["mthreads"][1]
@@ -270,6 +275,7 @@ def test_musa_registers_all_flaggems_ops_except_known_failures():
     )
     assert gaps == {
         "_conj",
+        "_linalg_eigvals",
         "add.Tensor",
         "add_.Tensor",
         "addmm",
@@ -360,6 +366,21 @@ def test_native_measured_python_ops_is_not_gated_on_the_platform_set(monkeypatch
     assert measured <= g.flaggems_python_ops_for("kunlunxin")
     monkeypatch.setitem(g.NATIVE_FLAGGEMS_MEASURED, "kunlunxin", measured)
     assert g.native_measured_python_ops("kunlunxin") == measured
+
+
+def test_kunlunxin_linalg_uses_xpu_with_and_without_xdnn():
+    directory = REPO_ROOT / "csrc/aten/backends/kunlunxin/generated"
+    claims = g.registered_impls(directory / "kunlunxin_flaggems_register.inc")
+    conf = (CONF_DIR / "backends_kunlunxin.conf").read_text().splitlines()
+    for op in ("_linalg_eigvals", "linalg_ldl_factor_ex"):
+        assert op not in claims
+        assert op in g.vendor_native_ops("kunlunxin")
+        assert f"{op} = kunlunxin" in conf
+        staged = g.render_kunlunxin_without_xdnn({op: "kunlunxin"})
+        assert f"{op} = kunlunxin" in staged.splitlines()
+    for op in ("erfinv_", "sum"):
+        assert op not in claims
+        assert f"{op} = flaggems; Double:kunlunxin  # kunlunxin" in conf
 
 
 def test_native_measured_python_ops_is_bounded_by_the_ceiling(monkeypatch):
@@ -651,7 +672,7 @@ def test_tileops_set_survived_the_conf_deletion():
 def test_tileops_experiment_confs_are_closed_and_exclude_flaggems():
     """The request-specific confs contain only their stated backend sets."""
     expected = {
-        "ascend": {"tileops": 49, "ascend": 386, "none": 1610},
+        "ascend": {"tileops": 49, "ascend": 387, "none": 1609},
         "mthreads": {"tileops": 59, "mthreads": 114, "none": 1872},
         "metax": {"tileops": 60, "none": 1985},
     }
@@ -747,14 +768,15 @@ def test_sdpa_composite_is_measured_on_exactly_the_platforms_that_took_it():
     and DCU's on MetaX, and routing it on a third platform would claim a kernel
     nobody measured there.
 
-    Iluvatar is the third platform, but it routes to its own vendor slot rather
-    than FlagGems: ``COMPOSITE_NATIVE`` names the fused libixattnbkd kernel the
-    override calls there, and it is keyed by platform for the same
-    no-leak reason.
+    Iluvatar and Kunlunxin route the composite to their own vendor slots.
+    Each slot selects the vendor fused library from the shared override.
     """
     assert g.METAX_COMPOSITE_FLAGGEMS == {"scaled_dot_product_attention"}
     assert g.DCU_COMPOSITE_FLAGGEMS == {"scaled_dot_product_attention"}
-    assert g.COMPOSITE_NATIVE == {"iluvatar": {"scaled_dot_product_attention"}}
+    assert g.COMPOSITE_NATIVE == {
+        platform: {"scaled_dot_product_attention"}
+        for platform in ("iluvatar", "kunlunxin")
+    }
     assert g.cuda_abi_measured_python_ops("backends_metax.conf") == (
         g.METAX_FLAGGEMS_MEASURED | g.METAX_COMPOSITE_FLAGGEMS
     )
@@ -772,12 +794,12 @@ def test_sdpa_composite_is_measured_on_exactly_the_platforms_that_took_it():
         route = routes["scaled_dot_product_attention"].split("#", 1)[0].strip()
         if platform in ("hygon", "metax"):
             assert route == "flaggems", f"{platform} routes the op to {route}"
-        elif platform == "iluvatar":
-            assert route == "iluvatar", f"{platform} routes the op to {route}"
+        elif platform in g.COMPOSITE_NATIVE:
+            assert route == platform, f"{platform} routes the op to {route}"
         else:
             assert route != "flaggems", f"{platform} took a route it never measured"
-            assert route != "iluvatar", (
-                f"{platform} took the iluvatar vendor route it never measured"
+            assert route not in g.COMPOSITE_NATIVE, (
+                f"{platform} took another vendor's attention route: {route}"
             )
 
 
@@ -1001,3 +1023,20 @@ def test_retired_host_overloads_are_vendor_only(op):
 )
 def test_retired_hosts_do_not_match_other_operators(op):
     assert not g.vendor_only(op)
+
+
+@pytest.mark.parametrize(
+    "platform,route",
+    [
+        ("metax", "flaggems_cpp"),
+        ("ascend_tileops", "tileops"),
+        ("metax_tileops", "flaggems; Double:tileops"),
+    ],
+)
+def test_optional_routes_require_a_platform_implementation(platform, route):
+    routes = {"mm": route}
+    g._validate_optional_routes(platform, routes, {"mm"}, {"mm"})
+    with pytest.raises(SystemExit, match="missing .* implementation for mm"):
+        g._validate_optional_routes(platform, routes, set(), set())
+    with pytest.raises(SystemExit, match="missing .* implementation for mm"):
+        g._validate_optional_routes("hygon", routes, {"mm"}, {"mm"})

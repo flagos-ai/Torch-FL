@@ -169,7 +169,6 @@ class KernelEntry:
         return values, options
 
     def autotuner_config(self, wrapper, args, options):
-        from flag_gems.flagtune import cost_model
         from flag_gems.runtime import TuningMode
         from flag_gems.utils.libentry import LibTuner, LibTunerRunMode
         from triton.runtime import Autotuner
@@ -184,8 +183,6 @@ class KernelEntry:
             not lib_tuner and fixed is None and not nvidia_autotuner
         ):
             return None
-        if lib_tuner and self.entry._has_flagtune_tuner:
-            self.entry._apply_flagtune()
         if (
             LibTunerRunMode(getattr(wrapper, "_run_mode", LibTunerRunMode.NORMAL))
             is not LibTunerRunMode.NORMAL
@@ -204,6 +201,8 @@ class KernelEntry:
         configs = wrapper.configs
         cost_model_mode = lib_tuner and wrapper._flagtune_mode is TuningMode.COST_MODEL
         if cost_model_mode:
+            from flag_gems.flagtune.inference import cost_model
+
             # Use the published tuner's legal runtime candidate domain.
             if getattr(wrapper, "early_config_prune", None) is not None:
                 return None
@@ -290,11 +289,23 @@ class KernelEntry:
         if kwargs["warmup"]:
             return False
         device = _C._get_device()
+        values, options = self.restore_constexpr_types(args, kwargs)
+        if self.permit_single_config and getattr(
+            self.entry, "_has_flagtune_tuner", False
+        ):
+            from flag_gems.utils.libentry import LibTuner
+
+            if isinstance(self.entry.fn, LibTuner):
+                with self.entry.lock:
+                    if self.native_cache.missing_key(args, kwargs, device) is None:
+                        return True
+                # FlagTune acquires entry.lock itself. Initialize before the
+                # compilation critical section and recheck the cache under lock.
+                self.entry._apply_flagtune(device, values, dict(options, grid=grid))
         with self.entry.lock:
             key = self.native_cache.missing_key(args, kwargs, device)
             if key is None:
                 return True
-            values, options = self.restore_constexpr_types(args, kwargs)
             metadata = self.compile_metadata(values, options, grid)
             if metadata is None:
                 return False

@@ -433,6 +433,19 @@ _GLOO_SYNTHESISED_OPS = {
 }
 
 
+def _dynamo_disable(func):
+    """Prevent TorchDynamo from tracing into ProcessGroupFlagOS transport methods.
+
+    Dynamo's ``ProcessGroupVariable.is_process_group`` checks exact ``type()``
+    against ``c10d.ProcessGroup``, so a Python ``ProcessGroup`` subclass outside
+    ``torch.distributed`` would otherwise receive an eval-frame hook when called
+    from skipped FSDP runtime hooks -- splitting host-staged or view-converted
+    collectives across graph breaks and compiling internal staging copies.
+    """
+    disable = getattr(getattr(torch, "_dynamo", None), "disable", None)
+    return disable(func) if callable(disable) else func
+
+
 class _HostStagedGloo:
     """Run a real gloo group on flagos operands staged through host memory.
 
@@ -478,6 +491,7 @@ class _HostStagedGloo:
             return op
         return functools.partial(self._run, op)
 
+    @_dynamo_disable
     def _run(self, op, *args, **kwargs):
         staged = []
         host_args = _stage_to_host(args, staged)
@@ -541,6 +555,43 @@ class _FlagCXCollectives(_HostStagedGloo):
             return self.group._reduce_scatter_base(output, source, opts)
         self.device_ops.run("ReduceScatter", source, output, opts)
         return _completed_work([output])
+
+    def _coalesced_tensors(
+        self, method, host_method, output_tensors, input_tensors, opts
+    ):
+        if len(output_tensors) != len(input_tensors):
+            raise RuntimeError(
+                "coalesced collective requires matching output and input tensor counts"
+            )
+        if not any(
+            tensor.device.type in _HOST_STAGED_TYPES for tensor in input_tensors
+        ):
+            return self.__getattr__(host_method)(output_tensors, input_tensors, opts)
+        works = [
+            method(output, source, opts)
+            for output, source in zip(output_tensors, input_tensors, strict=True)
+        ]
+        for work in works:
+            work.wait()
+        return _completed_work(output_tensors)
+
+    def allgather_into_tensor_coalesced(self, output_tensors, input_tensors, opts):
+        return self._coalesced_tensors(
+            self._allgather_base,
+            "allgather_into_tensor_coalesced",
+            output_tensors,
+            input_tensors,
+            opts,
+        )
+
+    def reduce_scatter_tensor_coalesced(self, output_tensors, input_tensors, opts):
+        return self._coalesced_tensors(
+            self._reduce_scatter_base,
+            "reduce_scatter_tensor_coalesced",
+            output_tensors,
+            input_tensors,
+            opts,
+        )
 
 
 def _warn_staged_gloo() -> None:
@@ -636,7 +687,7 @@ def _device_scoped_guard(func):
         finally:
             _C._set_device(prev)
 
-    return wrapper
+    return _dynamo_disable(wrapper)
 
 
 # ---------------------------------------------------------------------------
@@ -804,10 +855,18 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         """
         nccl_cls = getattr(torch.distributed, "ProcessGroupNCCL", None)
         if nccl_cls is not None:
+
+            class FlagOSProcessGroupNCCL(nccl_cls):
+                def eager_connect_single_device(self, device):
+                    # Keep the concrete NCCL binding for c10d's subgroup APIs.
+                    if device.type in _HOST_STAGED_TYPES:
+                        device = torch.device("cuda", device.index)
+                    return super().eager_connect_single_device(device)
+
             opts = nccl_cls.Options()
             if timeout is not None:
                 opts._timeout = timeout
-            self._inner = nccl_cls(store, rank, world_size, opts)
+            self._inner = FlagOSProcessGroupNCCL(store, rank, world_size, opts)
             return True
 
         return False
@@ -1248,6 +1307,7 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
             opts,
         )
 
+    @_dynamo_disable
     def alltoall_base(
         self,
         output_tensor,

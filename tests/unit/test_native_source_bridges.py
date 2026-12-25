@@ -7,6 +7,8 @@ import importlib.util
 import json
 from pathlib import Path
 import re
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,6 +28,25 @@ def functions():
         str(directory / "native_functions.yaml"), str(directory / "tags.yaml")
     )
     return {str(f.func.name): f for f in parsed.native_functions}
+
+
+def test_cosh_out_uses_one_keyword_abi(functions, monkeypatch):
+    monkeypatch.setitem(sys.modules, "torch_fl", SimpleNamespace())
+    gems = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "flag_gems", gems)
+
+    def discover(fn):
+        fn.__name__ = "cosh_out"
+        gems._FULL_CONFIG = [("cosh.out", fn)]
+        return codegen.discover_flaggems_ops({"cosh.out"}, functions)
+
+    expected = {
+        "cosh.out": ("flag_gems.cosh_out", "out_variant_gemskwout", [("Tensor", "out")])
+    }
+    assert discover(lambda x, out: out) == expected
+    assert discover(lambda x, *, out=None: out) == expected
+    assert discover(lambda x, out, /: out) == {}
+    assert discover(lambda x, scale, *, out=None: out) == {}
 
 
 def test_copy_bridge_borrows_handles_and_calls_source_once(functions):

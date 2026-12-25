@@ -19,6 +19,7 @@
 // that set for the diagnosis behind every entry.
 // Excluded ops, routed back to mudnn or left to cpu_fallback:
 //   - _conj
+//   - _linalg_eigvals
 //   - add.Tensor
 //   - add_.Tensor
 //   - addmm
@@ -46,7 +47,6 @@
   m.impl("_euclidean_dist", WrapperPrivEuclideanDist);
   m.impl("_flash_attention_backward", WrapperPrivFlashAttentionBackward);
   m.impl("_is_all_true", WrapperPrivIsAllTrue);
-  m.impl("_linalg_eigvals", WrapperPrivLinalgEigvals);
   m.impl("_masked_scale", WrapperPrivMaskedScale);
   m.impl("_pdist_backward", WrapperPrivPdistBackward);
   m.impl("_prelu_kernel", WrapperPrivPreluKernel);
@@ -76,6 +76,7 @@
   m.impl("all", WrapperAll);
   m.impl("all.dims", WrapperAllDims);
   m.impl("aminmax", WrapperAminmax);
+  m.impl("aminmax.out", WrapperAminmaxOut);
   m.impl("angle", WrapperAngle);
   m.impl("any", WrapperAny);
   m.impl("any.dims", WrapperAnyDims);

@@ -78,6 +78,11 @@ source "$2"
     assert "CPU-core-build" in done.stdout
     assert "--index-url https://example.invalid/tree flagcx===test-cx" in done.stdout
     rows = github_env.read_text().splitlines()
+    assert "TORCH_FL_FLAGTREE_VERSION=test-tree" in rows
+    assert "TORCH_FL_FLAGGEMS_VERSION=test-gems" in rows
+    assert not any(
+        row.startswith(("FLAGTREE_VERSION=", "FLAGGEMS_VERSION=")) for row in rows
+    )
     assert "FLAGCX_TORCH_BACKEND=flagos" in rows
     assert "FLAGOS_VENDOR_TORCH_LIB=" in rows
     assert "FLAGOS_VENDOR_TORCH_VERSION=" in rows

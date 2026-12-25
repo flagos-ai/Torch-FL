@@ -104,10 +104,11 @@ steps:
     command: python -m pytest tests/unit/test_startup_subprocess.py -v --tb=short
 
   # Keep device-index and restoration coverage on the installed wheel.
+  # Dump Python stacks for slow cases before the group timeout kills pytest.
   - id: multi_device_contracts
     name: Multi-device contracts
     platforms: [hygon, metax, nvidia, thead]
-    command: python -m pytest tests/integration/ -m "multi_device" -v -s --tb=short
+    command: python -m pytest tests/integration/ -m "multi_device" -v -s --tb=short -o faulthandler_timeout=300
 
   # The MUSA runtime preflight. It is deliberately a required check rather than
   # a capability skip, and it runs before the suites it gates so a broken
@@ -139,7 +140,7 @@ steps:
     command: >-
       python -m pytest tests/integration/test_clone_dispatch_case.py
       tests/integration/test_dtype_coverage.py tests/integration/test_ops.py
-      -v -s --tb=short
+      -v -s --tb=short -o faulthandler_timeout=300
 
   # The vendor-backend group: eight selections for nine platforms today.
   #
@@ -362,29 +363,10 @@ steps:
   # already measures -- the multinomial case among them.
   - id: rng
     name: Run unified RNG tests
-    platforms: [ascend, nvidia, hygon, enflame, iluvatar, kunlunxin, metax]
+    platforms: [ascend, nvidia, hygon, enflame, iluvatar, kunlunxin, metax, mthreads]
     command: >-
       python -m pytest tests/integration/ops/test_rng_dispatch.py
       -m "main_ops and not flaggems" -v -s --tb=short
-
-  # MUSA excludes four classes it cannot run yet, because the runner's murand
-  # (vendor RNG library) is broken: murandGenerateUniform/Normal fail with
-  # LAUNCH_FAILURE and randperm returns garbage (err 700), while single-device
-  # reproducibility is healthy. docs/vendors/musa/installation.md recorded the
-  # suite passing on S5000 on 2026-08-17, so this is a driver/toolkit/image
-  # regression on this runner, not a torch_fl defect. The -k deselects the four
-  # classes that exercise murand's seed-source / multi-device / distribution /
-  # dropout paths -- 37 items, 25 of them real failures -- while the 80-item
-  # TestRngReproducible still runs and stays green. Drop the -k line once murand
-  # is fixed; --tb=line stays to cap any future randperm assert diff.
-  - id: rng
-    name: Run unified RNG tests
-    platforms: [mthreads]
-    command: >-
-      python -m pytest tests/integration/ops/test_rng_dispatch.py
-      -m "main_ops and not flaggems"
-      -k "not TestRngSeedSource and not TestRngMultiDevice and not TestRngDistribution and not TestRngDropout"
-      -v -s --tb=line
 
   # Measured on the eight-device C550 host on 2026-09-15: 46 passed.
   #
@@ -480,10 +462,6 @@ steps:
   # csrc/CMakeLists.txt's tracer selection into the unavailable implementation, so
   # no device activity was registered and every trace carried CPU records only.
   # Measured on a 16x PPU-ZW810E host: 10 passed, 1 skipped, 1 xpassed.
-  #
-  # All 12 cases skip on MetaX: the suite's platform table gates them on "MetaX
-  # profiler trace export is currently unstable". The group is kept so the gate is
-  # exercised and its removal is what unblocks real coverage there.
   #
   # GCU and Kunlunxin withhold the group, and neither is waiting on this file:
   # GCU's TOPSPTI collects activities on S60 (229 for a three-iteration matmul
