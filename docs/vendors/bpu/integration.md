@@ -1,9 +1,21 @@
 # D-Robotics RDK BPU (Horizon BPU) backend
 
-The BPU is the one platform in this repo where acceleration does **not** come
-from operator kernels. Its BPU executes whole compiled graphs, so `torch_fl`
-provides a real device (UCP-backed memory, device/stream layer) plus a
-`torch.compile` backend, and every eager op runs on the CPU.
+The BPU has two independent operator paths in `torch_fl`:
+
+1. **Native eager kernels (default on a BPU build).** Aten ops are C++ kernels
+   registered directly on `PrivateUse1` under `csrc/aten/backends/bpu/`:
+   elementwise ops call the S600 VPU library (`libs600ops.so`) through
+   `s600_run_ext`, `mm` calls the TAE fp16 matmul, `mean.dim`/`_safe_softmax`/
+   `_softmax`/`bmm` call the library's high-level VPU helpers, and the small
+   enum/index/copy/scalar/bitwise/reduction helpers operate directly on the
+   host-mapped flagos device memory. There is no Python dispatcher, no NumPy
+   reference and no hbdk/hbm dependency on this path. See
+   [s600ops.md](s600ops.md) for the architecture, op table, memory model and
+   limitations.
+2. **Graph compilation (`torch.compile(backend="bpu")`, legacy).** The
+   AOTAutograd/ONNX/hbdk4 pipeline below still exists in
+   `torch_fl/accelerator/bpu/` and is untouched by the eager layer, but it is
+   not installed or driven by the eager path any more.
 
 ```bash
 pip install torch==2.10.0+cpu --index-url https://download.pytorch.org/whl/cpu
@@ -13,123 +25,40 @@ FLAGOS_ACCELERATOR=bpu pip install --no-build-isolation -e .
 ```python
 import torch, torch_fl
 
-model = MyNet().eval()
-compiled = torch.compile(model, backend="bpu")
-out = compiled(torch.randn(1, 3, 224, 224))
+x = torch.randn(1024, device="flagos")
+y = torch.relu(x) + x * 2.0      # native S600 kernels
 ```
 
-## torch version
+The former Python `EagerDispatcher` + `build_bpu_oplib.py` hbdk4 artifact path
+(`FLAGOS_BPU_OPLIB` / `FLAGOS_BPU_BACKEND`) has been removed. `oplib_root`,
+`bpu_oplib.cc` and its generated kernels no longer exist; the conf
+`backends_drobotics.conf` now routes exactly the ops that have a native kernel
+in `csrc/aten/backends/bpu/generated/bpu_register.inc`.
 
-**Pinned to the 2.10 series** (`TORCH_PIN = "torch>=2.10,<2.11"` in `setup.py`,
-mirrored in `pyproject.toml`'s build requires). This is the same pin every
-platform in this repo carries, and it is enforced, not advisory.
+## Native eager layer
 
-The pin exists because the checked-in `csrc/aten/generated/*` bindings are
-generated against one specific ATen surface. A newer torch drifts from them and
-fails as a wall of compile errors at build time rather than a clean resolver
-error, so the pin is what turns a confusing build break into an install-time
-message. Moving to a newer torch is a deliberate act: re-run
-`scripts/codegen/codegen_ops.py`, do not hand-edit the generated files.
-
-The verified board environment uses `torch 2.10.0+cpu` with a Python 3.14
-aarch64 interpreter (the cp314 aarch64 wheel exists on PyPI).
-
-## Why not per-op kernels
-
-`hbDNNInferV2` takes a model handle and a tensor array — a compiled `.hbm`
-artifact, not a Conv2d argument list. There is no entry point that computes one
-convolution, so there is nothing for a `PrivateUse1` kernel to call. This
-mirrors `tsingmicro`: `csrc/aten/register.cc` skips the generated
-`register.inc` under `USE_BPU`, and every aten op reaches `cpu_fallback`.
-
-An **operator library** supplies that layer without one: a directory of
-single-operator artifacts, built once with hbdk4 and loaded by the board's
-native runtime. See *Eager operator library* below.
-
-Convolution is the one exception, and not by choice. `aten::convolution`
-dispatches `PrivateUse1` to `convolution_overrideable`, whose only other kernel
-is a `CompositeExplicitAutograd` stub that raises `NotImplementedError`. The
-boxed fallback cannot rescue it — moving the arguments to CPU and redispatching
-the *same* op lands back on the stub — so `register.cc` registers two small
-wrappers that cross to CPU and call `at::convolution` instead. Without them
-`conv2d` on a flagos tensor raises rather than falling back.
-
-## Eager operator library
-
-The BPU has no per-operator entry point, but it does not need one to run
-aten ops eagerly: `scripts/vendor/build_bpu_oplib.py` compiles a set of
-one-operator graphs into `.hbm` artifacts on the build host, and
-`torch_fl/accelerator/bpu/eager.py` loads and dispatches them on the board.
-**Nothing is compiled on the device.**
-
-```
-build host (hbdk4)                    board (native runtime)
-op x bucket -> one .hbm each    ->     manifest.json + artifacts
-                                      EagerDispatcher -> hbDNNInferV2
-```
-
-Currently 15 ops: `relu neg abs exp tanh sigmoid sqrt rsqrt log` and
-`add sub mul max min div`. All 15 were verified on the board to match their
-host reference within 3e-2 relative on f32.
-
-### Shapes are bucketed, not dynamic
-
-A dynamic axis compiles — `{dynamic_dims = [-1]}` is accepted by hbdk4 and
-survives into the artifact — but it cannot be executed on HBRT 4.7.5. The
-loader declares the dynamic axis with stride 0, the task validator requires
-at least 64, and it separately rejects any buffer that is not exactly the
-stride extent, so no caller can satisfy both. The full trace, including the
-attribute form that parses and the two error messages that close the door, is
-in `docs/vendors/bpu/dynamic-shape-probe.md`.
-
-Buckets are **inclusive-upward**: a request routes to the smallest bucket at or
-above its width, is zero-padded into it, and the result is cropped back. That
-is safe because every op in the library is elementwise — the padded lanes
-cannot influence the ones before them. Verified on the board for all 15 ops:
-a 37-element request served by a 256-lane artifact returns the right values,
-with the tail coming back as the op's own result for zeros.
-
-The bucket ladder is dense where widths are small and sparse where they are
-large — `8 16 32 48 64 96 128 192 256 384 512`. With round-up routing this
-keeps the worst-case pad under 8x in 11 rungs, i.e. 165 artifacts (~760 KB) for
-15 ops. A 16-step ladder to 256 would pad more tightly but needs 17 rungs, and
-it buys nothing: the BPU's cost is flat in width (0.141 ms at 64 lanes,
-0.152 ms at 512), so the extra lanes are free and only the rung count would go
-up. Nor does the hardware want aligned widths — odd sizes like 33 and 37
-compile and execute correctly, so alignment is a bookkeeping choice, not a
-constraint.
-
-Exact matching was the first rule and it was needlessly strict: it sent every
-off-bucket shape to the host. Round-up routing took a 72-case unary sweep and
-a 30-case binary sweep to **102/102 on device**, from whatever the exact rule
-managed to cover. A request still misses when it is wider than the largest
-bucket (or carries a batch dimension), and a miss falls back to the NumPy
-reference and is counted, so a silent degradation to the host is visible in
-`EagerDispatcher.summary()` rather than assumed away.
-
-### Why the count matters
-
-The artifacts execute on the BPU; the measurement that shows it is the
-latency plateau. `hbm_runtime.run` on these kernels costs ~0.15 ms regardless
-of width (0.145 ms at 64 elements, 0.152 ms at 512), which is a fixed
-submission cost rather than work. A host implementation of the same op is
-`numpy.maximum` at 0.0017 ms — faster in absolute terms at these sizes, because
-a 512-element op cannot amortize a 0.15 ms submit. The library is worth it on
-throughput across many small ops, not on per-call latency.
-
-### Building the library
-
-```bash
-# on the build host, with hbdk4 and FLAGOS_BPU_MLIR_LIBS pointing at its _mlir_libs
-python scripts/vendor/build_bpu_oplib.py --out ./oplib
-# --shapes overrides the default ladder, e.g. --shapes 1x64 1x128 1x256
-```
-
-That emits `oplib/manifest.json` plus one `.hbm` per op per bucket (165 files
-for the 15 ops above at the default 11 rungs). `compile()` ends by loading its own artifact back
-through hbrt4, which claims BPU memory; off-board that read-back throws
-`ResourceExhausted` *after* a complete file has been written, and the script
-treats any complete file as success.
+- **Memory:** device allocations are `hb_bpu_mem_alloc` buffers. Their handle
+  is the tensor's `data_ptr()`, and `s600_run_ext` consumes it directly with
+  `hb_bpu_mem_device_iova`/`host_iova`; contiguous bucket-sized tensors are
+  therefore zero-copy. The old UCP allocator cannot be registered with libbpu
+  (`hb_bpu_mem_register` fails to import the physical range); see
+  [s600ops.md](s600ops.md) for the board probe.
+- **Coverage:** 83 aten names — 34 elementwise names (33 f32 ops plus
+  `pow.Tensor_Scalar`, with an f16 subset including f16 `silu`), 45 small
+  native ops (embedding/index_select, cat, factories, mask/where/compare,
+  bitwise/isin/cumsum, sampling reductions, integer/bool binary, and native
+  `mul/add/sub/div/rsub.Scalar`), and `mm`, `mean.dim`,
+  `_safe_softmax`/`_softmax`, `bmm` (`mm` chunks arbitrary M into 16-row
+  blocks). Unsupported dtype/shape/parameter combinations raise `TORCH_CHECK`
+  instead of crossing to the CPU. The default path sends every elementwise
+  op through the VPU; the tiny-tensor C++ host fast path is opt-in via
+  `FLAGOS_S600_HOST_MAX_ELEMS` (default 0).
+- **Broadcast / non-contiguous:** handled in C++ by materialising into a
+  bucket-sized scratch (host-mapped device memory) before `s600_run_ext`;
+  same-shape contiguous bucket tensors bypass the copy.
+- **No compile required:** kernels are built per `(kind, op, bucket, slope)` on
+  first use from the library's own VPU tables; `RTLD_GLOBAL` dlopen of
+  `S600OPS_LIB` is the only external dependency.
 
 ## Compile pipeline
 
@@ -334,14 +263,17 @@ torch-side view is what you want.
 
 ## Runtime notes
 
-- **Device memory is host-mapped.** `hbUCPMallocCached` returns an
-  `hbUCPSysMem` carrying both a host-writable `virAddr` and a `phyAddr`, and it
-  works unprivileged. So `Memcpy` is a plain `memcpy` plus cache maintenance
-  (invalidate before reading what the BPU wrote, clean after writing what it
-  will read) — no bounce buffer, and a zero-copy inference path is possible
-  because a tensor's storage can *be* the BPU's memory.
-  `FlagosBPUPhysicalAddress()` exposes the virtual-to-physical mapping for
-  building an `hbDNNTensor` without a copy.
+- **Device memory is host-mapped.** The BPU runtime allocates device tensors
+  with `hb_bpu_mem_alloc` (the same allocator the S600 VPU runtime uses for its
+  image and data buffers), so the returned handle is both CPU-dereferenceable
+  and directly usable as an `s600_run_ext` buffer; offsets inside the caching
+  allocator resolve through `hb_bpu_mem_device_iova(handle + offset)`. `Memcpy`
+  is a plain `memcpy` plus `hb_bpu_mem_cache_flush` maintenance (invalidate
+  before reading what the BPU wrote, clean after writing what it will read).
+  `FlagosBPUPhysicalAddress()` is exported for legacy callers. The legacy
+  compile path's borrowed `hbUCPMallocCached` buffers keep the UCP flush/free
+  fallback. See [s600ops.md](s600ops.md) for why UCP cannot back the S600
+  zero-copy path.
 - **Four BPU cores, one device.** `hb_bpu_core_open()` takes a core *mask* with
   a scheduling policy, and UCP memory is SoC-wide, so cores are a scheduling
   detail rather than separate devices. `GetDeviceCount` returns 1, and 0 when

@@ -14,22 +14,33 @@
 
 // D-Robotics RDK BPU (Horizon "nash-p" BPU) memory layer.
 //
-// The UCP allocator returns memory that is mapped into the calling process as
-// well as addressable by the BPU: hbUCPSysMem carries both a host `virAddr` and
-// a `phyAddr`. That is what makes a real device allocator possible here --
-// device pointers are host-dereferenceable, so Memcpy is a plain memcpy and no
-// bounce buffer is needed.
+// BPU device memory is allocated with the libbpu memory manager
+// (`hb_bpu_mem_alloc`), the allocator the S600 VPU runtime uses for its own
+// image/data buffers. Its handle is host-dereferenceable and the final IOVA is
+// resolved by libbpu from (base, offset), so a torch tensor's data_ptr() can be
+// handed straight to `s600_run_ext` with no copy.
 //
-// `MallocCached` is used rather than `hbUCPMalloc` because the host writes
-// tensor data through the mapping; the cache has to be flushed before the BPU
-// reads it (see the Memcpy paths below), which is cheaper than uncached host
-// stores.
+// The previous allocator was `hbUCPMallocCached` (the UCP runtime). UCP memory
+// is host-mapped as well, but it cannot be turned into a BPU buffer for the
+// S600 VPU path: registering its physical address with `hb_bpu_mem_register`
+// makes libbpu log `ION_ALLOCATOR ... Fail to mmap physical address` and the
+// kernel runs against the wrong mapping (the output was all zeros, rc=0). The
+// board probe and the reasoning are in docs/vendors/bpu/s600ops.md; the
+// compile path's borrowed/UCP buffers keep the UCP flush/free fallback below.
+//
+// Both allocators need explicit cache maintenance: the host writes tensor data
+// through the mapping, so the cache is cleaned before the BPU reads it and
+// invalidated before the host reads what the BPU wrote (see Memcpy below).
 
 #include <flagos.h>
 
 extern "C" {
+#include <hb_bpu_mem.h>
 #include <hb_ucp_sys.h>
 }
+
+#include "bpu.h"
+#include "bpu_stream.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -42,12 +53,20 @@ namespace {
 struct Block {
   MemoryType type = MemoryType::MemoryTypeUnmanaged;
   int device = -1;
-  hbUCPSysMem mem{};  // phyAddr/virAddr/memSize as returned by the UCP allocator
+  hbUCPSysMem mem{};  // phyAddr/virAddr/memSize (virAddr is the bpu_addr_t for hb_bpu_mem)
   size_t size = 0;
   // False for a borrowed block: the memory was handed to us by a caller that
   // keeps owning it, so Free must drop the registry entry without releasing
-  // the UCP allocation underneath.
+  // the allocation underneath.
   bool owned = true;
+  // True when the block came from hb_bpu_mem_alloc (the device allocator).
+  // Borrowed blocks may still be UCP memory from the legacy compile path, so
+  // they keep using the UCP cache/flush API.
+  bool bpu_mem = false;
+  // Flag 0 (`hb_bpu_mem_alloc(size, 0)`) is the non-cacheable policy used for
+  // all S600 tensor data; cache maintenance on such a block is a no-op. Keep
+  // the bit so a future cacheable allocation can opt back in.
+  bool cacheable = false;
 };
 
 class MemoryManager {
@@ -103,24 +122,38 @@ class MemoryManager {
     }
 
     hbUCPSysMem mem{};
-    // Host pinned memory has no separate UCP API; the device mapping is already
-    // host-visible, so both kinds come from the same allocator. The distinction
-    // is kept in the registry so PointerGetAttributes stays truthful.
-    int32_t rc = hbUCPMallocCached(&mem, static_cast<uint64_t>(size), device);
-    if (rc != 0 || mem.virAddr == nullptr) {
+    // Host pinned memory has no separate BPU API; the device mapping is
+    // already host-visible, so both kinds come from the same allocator. The
+    // distinction is kept in the registry so PointerGetAttributes stays
+    // truthful.
+    // Flag 0 is what the S600 runtime uses for its data buffers (flag 513 is
+    // BPU_SHARED|BPU_CACHEABLE, which the runtime reserves for the kernel
+    // image). Keep the same policy so the cache-flush semantics match.
+    bpu_addr_t addr = hb_bpu_mem_alloc(static_cast<uint64_t>(size), 0);
+    if (addr == 0) {
       fprintf(
           stderr,
-          "[flagos-bpu] hbUCPMallocCached(%zu bytes, device %d) failed: rc=%d\n",
+          "[flagos-bpu] hb_bpu_mem_alloc(%zu bytes, device %d) failed\n",
           size,
-          device,
-          static_cast<int>(rc));
+          device);
       *ptr = nullptr;
       return ErrorMemoryAllocation;
     }
+    mem.virAddr = reinterpret_cast<void*>(static_cast<uintptr_t>(addr));
+    mem.phyAddr = hb_bpu_mem_phyaddr(addr);
+    mem.memSize = static_cast<uint64_t>(size);
 
     {
       std::lock_guard<std::mutex> lock(m_mutex);
-      m_registry[mem.virAddr] = Block{type, device, mem, size};
+      Block block;
+      block.type = type;
+      block.device = device;
+      block.mem = mem;
+      block.size = size;
+      block.owned = true;
+      block.bpu_mem = true;
+      block.cacheable = false;  // hb_bpu_mem_alloc(..., 0) => non-cacheable
+      m_registry[mem.virAddr] = block;
     }
     *ptr = mem.virAddr;
     return Success;
@@ -133,6 +166,7 @@ class MemoryManager {
 
     hbUCPSysMem mem{};
     bool owned = true;
+    bool bpu_mem = false;
     {
       std::lock_guard<std::mutex> lock(m_mutex);
       auto it = m_registry.find(ptr);
@@ -141,10 +175,16 @@ class MemoryManager {
       }
       mem = it->second.mem;
       owned = it->second.owned;
+      bpu_mem = it->second.bpu_mem;
       m_registry.erase(it);
     }
 
     if (!owned) {
+      return Success;
+    }
+    if (bpu_mem) {
+      hb_bpu_mem_free(
+          static_cast<bpu_addr_t>(reinterpret_cast<uintptr_t>(mem.virAddr)));
       return Success;
     }
     return (hbUCPFree(&mem) == 0) ? Success : ErrorUnknown;
@@ -160,6 +200,21 @@ class MemoryManager {
       // Not ours (e.g. a plain host buffer) -- nothing to maintain.
       return Success;
     }
+    if (info->bpu_mem) {
+      // flag0 allocations are non-cacheable (the S600 tensor policy): the BPU
+      // cache maintenance call is a no-op, so skip the ioctl entirely.
+      if (!info->cacheable) {
+        return Success;
+      }
+      // The BPU cache API works on the allocation's base handle and takes the
+      // range explicitly; the registry owns that base, so a partial tensor
+      // flushes its whole block (conservative, like the UCP path).
+      hb_bpu_mem_cache_flush(
+          static_cast<bpu_addr_t>(reinterpret_cast<uintptr_t>(info->mem.virAddr)),
+          static_cast<uint64_t>(info->size),
+          static_cast<uint32_t>(flag));
+      return Success;
+    }
     return (hbUCPMemFlush(&info->mem, flag) == 0) ? Success : ErrorUnknown;
   }
 
@@ -167,6 +222,13 @@ class MemoryManager {
     if (!dst || !src || count == 0) {
       return ErrorUnknown;
     }
+
+    // A blocking host copy must not overtake queued device work. With
+    // FLAGOS_S600_ASYNC=0 this is a no-op; under async it waits on the current
+    // stream before the host touches either buffer.
+    int device = 0;
+    if (::GetDevice(&device) != Success) device = 0;
+    FlagosBpuSyncCurrentStream(device);
 
     // Device memory is host-mapped, so every direction is a host memcpy. What
     // differs is the cache maintenance around it: invalidate before reading
@@ -216,6 +278,9 @@ class MemoryManager {
     if (!devPtr || count == 0) {
       return ErrorUnknown;
     }
+    int device = 0;
+    if (::GetDevice(&device) != Success) device = 0;
+    FlagosBpuSyncCurrentStream(device);
     std::memset(devPtr, value, count);
     flush(devPtr, HB_SYS_MEM_CACHE_CLEAN);
     return Success;
@@ -312,6 +377,6 @@ Error_t MemsetAsync(
 
 // Non-contract helper used by the Python runtime to hand a tensor's storage
 // straight to hbDNNInferV2. Declared in bpu.h.
-extern "C" uint64_t FlagosBPUPhysicalAddress(const void* ptr) {
+extern "C" FLAGOS_EXPORT uint64_t FlagosBPUPhysicalAddress(const void* ptr) {
   return MemoryManager::getInstance().physicalAddress(ptr);
 }

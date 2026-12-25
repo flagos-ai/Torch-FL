@@ -15,6 +15,7 @@
 #include <ATen/Context.h>
 #include <ATen/ops/from_blob.h>
 #include <algorithm>
+#include <cstring>
 #include <vector>
 #include <ATen/core/TensorBase.h>
 #include <c10/core/Storage.h>
@@ -64,6 +65,12 @@
 #include <runtime/generator.h>
 #include <macros.h>
 #include <runtime/allocator/caching_device_allocator.h>
+
+#ifdef USE_BPU
+#include "aten/backends/bpu/s600_runtime.h"
+#include "aten/backends/bpu/s600_full_device.h"
+#include "aten/backends/bpu/s600_stream.h"
+#endif
 
 #ifdef FLAGOS_NATIVE_CUDA_GRAPHS
 #include <native_host/cuda_graph.h>
@@ -630,6 +637,729 @@ PyObject* _flagos_from_blob(PyObject* self, PyObject* args) {
   return THPVariable_Wrap(tensor);
   END_HANDLE_TH_ERRORS
 }
+
+// Debug counters for FLAGOS_S600_ASYNC_DEBUG: per-reason StreamSync hook
+// counts, plus a reset for tests/profiling sessions.
+PyObject* _s600_async_debug_stats(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  PyObject* dict = PyDict_New();
+  if (!dict) return nullptr;
+  for (const auto& entry : flagos::bpu::s600::AsyncDebugStats()) {
+    PyObject* value = PyLong_FromUnsignedLongLong(
+        static_cast<unsigned long long>(entry.second));
+    if (!value || PyDict_SetItemString(dict, entry.first.c_str(), value) < 0) {
+      Py_XDECREF(value);
+      Py_DECREF(dict);
+      return nullptr;
+    }
+    Py_DECREF(value);
+  }
+  return dict;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_async_debug_reset(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  flagos::bpu::s600::ResetAsyncDebugStats();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_async_drain_stats(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  const auto stats = flagos::bpu::s600::AsyncDrainStats();
+  PyObject* dict = PyDict_New();
+  if (!dict) return nullptr;
+  for (const auto& kv : stats) {
+    PyObject* value = PyLong_FromUnsignedLongLong(kv.second);
+    if (!value || PyDict_SetItemString(dict, kv.first.c_str(), value) < 0) {
+      Py_XDECREF(value);
+      Py_DECREF(dict);
+      return nullptr;
+    }
+    Py_DECREF(value);
+  }
+  return dict;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_async_drain_reset(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  flagos::bpu::s600::ResetAsyncDrainStats();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_runtime_stats(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  flagos::bpu::s600::RuntimeAsyncStats stats;
+  const bool have_cache = flagos::bpu::s600::RuntimeGetStats(&stats);
+  PyObject* dict = PyDict_New();
+  if (!dict) return nullptr;
+  auto put = [&](const char* key, unsigned long long value) -> bool {
+    PyObject* item = PyLong_FromUnsignedLongLong(value);
+    if (!item || PyDict_SetItemString(dict, key, item) < 0) {
+      Py_XDECREF(item);
+      return false;
+    }
+    Py_DECREF(item);
+    return true;
+  };
+  const bool ok =
+      put("ext_submits", stats.ext_submits) &&
+      put("copy_submits", stats.copy_submits) &&
+      put("dependency_syncs", stats.dependency_syncs) &&
+      put("fallbacks", stats.fallbacks) &&
+      put("hits", stats.hits) && put("misses", stats.misses) &&
+      put("task_evictions", stats.task_evictions) &&
+      put("rebinds", stats.rebinds) && put("ntasks", stats.ntasks) &&
+      put("nsessions", stats.nsessions) &&
+      put("cache_stats_available", have_cache ? 1 : 0);
+  if (!ok) {
+    Py_DECREF(dict);
+    return nullptr;
+  }
+  return dict;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_own_rmsnorm_available(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  if (flagos::bpu::s600::OwnRmsNormAvailable()) Py_RETURN_TRUE;
+  Py_RETURN_FALSE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_rmsnorm_own_out(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* px = nullptr; PyObject* pw = nullptr; PyObject* po = nullptr;
+  int rows = 1;
+  if (!PyArg_ParseTuple(args, "OOOi", &px, &pw, &po, &rows)) return nullptr;
+  TORCH_CHECK(THPVariable_Check(px) && THPVariable_Check(pw) &&
+                  THPVariable_Check(po),
+              "s600ops: rmsnorm_own_out expects tensors");
+  at::Tensor x = THPVariable_Unpack(px);
+  at::Tensor w = THPVariable_Unpack(pw);
+  at::Tensor out = THPVariable_Unpack(po);
+  if (!flagos::bpu::s600::RmsNormOwnOut(x, w, out, rows)) Py_RETURN_FALSE;
+  Py_RETURN_TRUE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_own_rope_f16_table(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  if (flagos::bpu::s600::OwnRopeF16Table()) Py_RETURN_TRUE;
+  Py_RETURN_FALSE;
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_own_add_available(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  if (flagos::bpu::s600::OwnAddAvailable()) Py_RETURN_TRUE;
+  Py_RETURN_FALSE;
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_own_add_out(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject *px=nullptr,*pr=nullptr,*po=nullptr;
+  if (!PyArg_ParseTuple(args, "OOO", &px,&pr,&po)) return nullptr;
+  TORCH_CHECK(THPVariable_Check(px)&&THPVariable_Check(pr)&&THPVariable_Check(po), "own_add_out expects tensors");
+  at::Tensor x=THPVariable_Unpack(px), r=THPVariable_Unpack(pr), o=THPVariable_Unpack(po);
+  if (!flagos::bpu::s600::OwnAddOut(x,r,o)) Py_RETURN_FALSE;
+  Py_RETURN_TRUE;
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_own_qknorm_available(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  if (flagos::bpu::s600::OwnQkNormAvailable()) Py_RETURN_TRUE;
+  Py_RETURN_FALSE;
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_qknorm_own_out(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject *px=nullptr,*pw=nullptr,*po=nullptr; int rows=16;
+  if (!PyArg_ParseTuple(args, "OOOi", &px,&pw,&po,&rows)) return nullptr;
+  TORCH_CHECK(THPVariable_Check(px)&&THPVariable_Check(pw)&&THPVariable_Check(po), "qknorm_own_out expects tensors");
+  at::Tensor x=THPVariable_Unpack(px), w=THPVariable_Unpack(pw), o=THPVariable_Unpack(po);
+  if (!flagos::bpu::s600::QkNormRopeOut(x,w,o,rows)) Py_RETURN_FALSE;
+  Py_RETURN_TRUE;
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_own_add_rmsnorm_available(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  if (flagos::bpu::s600::OwnAddRmsnormAvailable()) Py_RETURN_TRUE;
+  Py_RETURN_FALSE;
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_own_add_rmsnorm_out(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject *px=nullptr,*pr=nullptr,*pw=nullptr,*ph=nullptr,*py=nullptr; int rows=1;
+  if (!PyArg_ParseTuple(args, "OOOOOi", &px,&pr,&pw,&ph,&py,&rows)) return nullptr;
+  TORCH_CHECK(THPVariable_Check(px)&&THPVariable_Check(pr)&&THPVariable_Check(pw)&&THPVariable_Check(ph)&&THPVariable_Check(py), "own_add_rmsnorm_out expects tensors");
+  at::Tensor x=THPVariable_Unpack(px), r=THPVariable_Unpack(pr), w=THPVariable_Unpack(pw), h=THPVariable_Unpack(ph), y=THPVariable_Unpack(py);
+  if (!flagos::bpu::s600::OwnAddRmsnormOut(x,r,w,h,y,rows)) Py_RETURN_FALSE;
+  Py_RETURN_TRUE;
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_own_async_begin(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  int kind=0, rows=0;
+  if (!PyArg_ParseTuple(args, "ii", &kind, &rows)) return nullptr;
+  flagos::bpu::s600::OwnAsyncBegin(kind, rows);
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_own_async_submit(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject *px=nullptr,*pw=nullptr,*po=nullptr; int nbytes=0;
+  if (!PyArg_ParseTuple(args, "OOOi", &px,&pw,&po,&nbytes)) return nullptr;
+  TORCH_CHECK(THPVariable_Check(px)&&THPVariable_Check(pw)&&THPVariable_Check(po), "own_async_submit expects tensors");
+  at::Tensor x=THPVariable_Unpack(px), w=THPVariable_Unpack(pw), o=THPVariable_Unpack(po);
+  flagos::bpu::s600::OwnAsyncSubmit(x,w,o,nbytes);
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_qknorm_prefill_batch(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject *a=nullptr,*b=nullptr,*c=nullptr,*d=nullptr,*e=nullptr,*f=nullptr; int past=0,t=0,nh=0,nkv=0;
+  if (!PyArg_ParseTuple(args, "OOOOOOiiii", &a,&b,&c,&d,&e,&f,&past,&t,&nh,&nkv)) return nullptr;
+  TORCH_CHECK(THPVariable_Check(a)&&THPVariable_Check(b)&&THPVariable_Check(c)&&THPVariable_Check(d)&&THPVariable_Check(e)&&THPVariable_Check(f), "qknorm_prefill_batch expects tensors");
+  at::Tensor qin=THPVariable_Unpack(a), qtab=THPVariable_Unpack(b), qout=THPVariable_Unpack(c), kin=THPVariable_Unpack(d), kpair=THPVariable_Unpack(e), kout=THPVariable_Unpack(f);
+  flagos::bpu::s600::QkNormPrefillBatch(qin,qtab,qout,kin,kpair,kout,past,t,nh,nkv);
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_own_async_sync(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  flagos::bpu::s600::OwnAsyncSync();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+static std::vector<at::Tensor> fd_parse_tensors(PyObject* obj) {
+  std::vector<at::Tensor> out;
+  PyObject* seq = PySequence_Fast(obj, "fd: expected tensor sequence");
+  TORCH_CHECK(seq != nullptr, "fd: expected tensor sequence");
+  const Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+  out.reserve(n);
+  for (Py_ssize_t i = 0; i < n; ++i) {
+    PyObject* it = PySequence_Fast_GET_ITEM(seq, i);
+    TORCH_CHECK(THPVariable_Check(it), "fd: non-tensor in list");
+    out.push_back(THPVariable_Unpack(it));
+  }
+  Py_DECREF(seq);
+  return out;
+}
+static std::vector<std::vector<at::Tensor>> fd_parse_nested(PyObject* obj) {
+  std::vector<std::vector<at::Tensor>> out;
+  PyObject* seq = PySequence_Fast(obj, "fd: expected nested tensor sequence");
+  TORCH_CHECK(seq != nullptr, "fd: expected nested tensor sequence");
+  const Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+  out.reserve(n);
+  for (Py_ssize_t i = 0; i < n; ++i) {
+    out.push_back(fd_parse_tensors(PySequence_Fast_GET_ITEM(seq, i)));
+  }
+  Py_DECREF(seq);
+  return out;
+}
+static void fd_capsule_destructor(PyObject* cap) {
+  auto* p = static_cast<flagos::bpu::s600::FdPlan*>(PyCapsule_GetPointer(cap, "s600_fd_plan"));
+  if (p) flagos::bpu::s600::FdDestroy(p);
+}
+PyObject* _s600_fd_create(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject *pt=nullptr,*pq=nullptr,*pk=nullptr;
+  int n_layers=0,n_heads=0,n_kv=0,head_dim=0,hidden=0,inter=0,vocab=0,max_seq=0,cores=4;
+  double eps=1e-6, scale=0.08838834764831845;
+  if (!PyArg_ParseTuple(args, "OOOiiiiiiiiidd", &pt,&pq,&pk,&n_layers,&n_heads,&n_kv,
+                        &head_dim,&hidden,&inter,&vocab,&max_seq,&cores,
+                        &eps,&scale)) return nullptr;
+  auto flat = fd_parse_tensors(pt);
+  auto qtab = fd_parse_nested(pq);
+  auto ktab = fd_parse_nested(pk);
+  auto* p = flagos::bpu::s600::FdCreate(flat, qtab, ktab, n_layers, n_heads, n_kv,
+                                        head_dim, hidden, inter, vocab, max_seq,
+                                        eps, scale, cores);
+  return PyCapsule_New(p, "s600_fd_plan", fd_capsule_destructor);
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_fd_decode(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject *pc=nullptr,*ptok=nullptr;
+  if (!PyArg_ParseTuple(args, "OO", &pc, &ptok)) return nullptr;
+  auto* p = static_cast<flagos::bpu::s600::FdPlan*>(PyCapsule_GetPointer(pc, "s600_fd_plan"));
+  TORCH_CHECK(p != nullptr, "fd: bad handle");
+  TORCH_CHECK(THPVariable_Check(ptok), "fd: token tensor expected");
+  int64_t tok = flagos::bpu::s600::FdDecode(p, THPVariable_Unpack(ptok));
+  return PyLong_FromLongLong(tok);
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_fd_reset(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* pc=nullptr; if (!PyArg_ParseTuple(args, "O", &pc)) return nullptr;
+  auto* p = static_cast<flagos::bpu::s600::FdPlan*>(PyCapsule_GetPointer(pc, "s600_fd_plan"));
+  if (p) flagos::bpu::s600::FdReset(p);
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_fd_prefill(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject *pc=nullptr,*pids=nullptr;
+  if (!PyArg_ParseTuple(args, "OO", &pc, &pids)) return nullptr;
+  auto* p = static_cast<flagos::bpu::s600::FdPlan*>(PyCapsule_GetPointer(pc, "s600_fd_plan"));
+  TORCH_CHECK(p != nullptr, "fd prefill: bad handle");
+  TORCH_CHECK(THPVariable_Check(pids), "fd prefill: ids tensor expected");
+  int64_t tok = flagos::bpu::s600::FdPrefill(p, THPVariable_Unpack(pids));
+  return PyLong_FromLongLong(tok);
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_fd_pf_stats(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* pc=nullptr; if (!PyArg_ParseTuple(args, "O", &pc)) return nullptr;
+  auto* p = static_cast<flagos::bpu::s600::FdPlan*>(PyCapsule_GetPointer(pc, "s600_fd_plan"));
+  unsigned long long st[8] = {0,0,0,0,0,0,0,0};
+  if (p) flagos::bpu::s600::FdPrefillStats(p, st);
+  return Py_BuildValue("(KKKKKKKK)", st[0],st[1],st[2],st[3],st[4],st[5],st[6],st[7]);
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_fd_stats(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* pc=nullptr; if (!PyArg_ParseTuple(args, "O", &pc)) return nullptr;
+  auto* p = static_cast<flagos::bpu::s600::FdPlan*>(PyCapsule_GetPointer(pc, "s600_fd_plan"));
+  unsigned long long st[5] = {0,0,0,0,0};
+  if (p) flagos::bpu::s600::FdGetStats(p, st);
+  return Py_BuildValue("(KKKKK)", st[0],st[1],st[2],st[3],st[4]);
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_fd_position(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* pc=nullptr; if (!PyArg_ParseTuple(args, "O", &pc)) return nullptr;
+  auto* p = static_cast<flagos::bpu::s600::FdPlan*>(PyCapsule_GetPointer(pc, "s600_fd_plan"));
+  return PyLong_FromLong(p ? flagos::bpu::s600::FdPosition(p) : 0);
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_attn_f16_out(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject *pq=nullptr,*pk=nullptr,*pv=nullptr,*po=nullptr; int L=0,nkv=0; long long stride=0; double scale=0.0;
+  if (!PyArg_ParseTuple(args, "OOOOiiLd", &pq,&pk,&pv,&po,&L,&nkv,&stride,&scale)) return nullptr;
+  TORCH_CHECK(THPVariable_Check(pq)&&THPVariable_Check(pk)&&THPVariable_Check(pv)&&THPVariable_Check(po), "attn_f16_out expects tensors");
+  at::Tensor q=THPVariable_Unpack(pq), k=THPVariable_Unpack(pk), v=THPVariable_Unpack(pv), o=THPVariable_Unpack(po);
+  flagos::bpu::s600::TaeAttnF16(q,k,v,o,L,nkv,stride,static_cast<float>(scale));
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_tae_bmm_f32_multi_available(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  if (flagos::bpu::s600::TaeBmmF32MultiAvailable()) Py_RETURN_TRUE;
+  Py_RETURN_FALSE;
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_tae_bmm_f32_multi(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject *pa=nullptr,*pb=nullptr,*pc=nullptr; int B=0,M=0,K=0,N=0;
+  if (!PyArg_ParseTuple(args, "OOOiiii", &pa,&pb,&pc,&B,&M,&K,&N)) return nullptr;
+  TORCH_CHECK(THPVariable_Check(pa)&&THPVariable_Check(pb)&&THPVariable_Check(pc), "bmm_f32_multi expects tensors");
+  at::Tensor a=THPVariable_Unpack(pa), b=THPVariable_Unpack(pb), c=THPVariable_Unpack(pc);
+  if (flagos::bpu::s600::TaeBmmF32Multi(a,b,c,B,M,K,N)) Py_RETURN_TRUE;
+  Py_RETURN_FALSE;
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_own_qknorm_big_available(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  if (flagos::bpu::s600::OwnQkNormBigAvailable()) Py_RETURN_TRUE;
+  Py_RETURN_FALSE;
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_qknorm_big_own_out(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject *px=nullptr,*pw=nullptr,*po=nullptr; int rows=256;
+  if (!PyArg_ParseTuple(args, "OOOi", &px,&pw,&po,&rows)) return nullptr;
+  TORCH_CHECK(THPVariable_Check(px)&&THPVariable_Check(pw)&&THPVariable_Check(po), "qknorm_big_own_out expects tensors");
+  at::Tensor x=THPVariable_Unpack(px), w=THPVariable_Unpack(pw), o=THPVariable_Unpack(po);
+  if (!flagos::bpu::s600::QkNormBigOut(x,w,o,rows)) Py_RETURN_FALSE;
+  Py_RETURN_TRUE;
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_kv_write_chunk(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject *pkk=nullptr,*pkv=nullptr,*pk=nullptr,*pv=nullptr;
+  int nrep=1, layer=0, pos=0, t=0;
+  if (!PyArg_ParseTuple(args, "OOOOiiii", &pkk,&pkv,&pk,&pv,&nrep,&layer,&pos,&t)) return nullptr;
+  TORCH_CHECK(THPVariable_Check(pkk)&&THPVariable_Check(pkv)&&THPVariable_Check(pk)&&THPVariable_Check(pv), "kv_write_chunk expects tensors");
+  flagos::bpu::s600::KvWriteChunk(THPVariable_Unpack(pkk), THPVariable_Unpack(pkv), THPVariable_Unpack(pk), THPVariable_Unpack(pv), nrep, layer, pos, t);
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_own_rope_available(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  if (flagos::bpu::s600::OwnRopeAvailable()) Py_RETURN_TRUE;
+  Py_RETURN_FALSE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_rope_own_out(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* px = nullptr; PyObject* pc = nullptr; PyObject* po = nullptr;
+  int rows = 16;
+  if (!PyArg_ParseTuple(args, "OOOi", &px, &pc, &po, &rows)) return nullptr;
+  TORCH_CHECK(THPVariable_Check(px) && THPVariable_Check(pc) &&
+                  THPVariable_Check(po),
+              "s600ops: rope_own_out expects tensors");
+  at::Tensor x = THPVariable_Unpack(px);
+  at::Tensor cs = THPVariable_Unpack(pc);
+  at::Tensor out = THPVariable_Unpack(po);
+  if (!flagos::bpu::s600::RopeOwnOut(x, cs, out, rows)) Py_RETURN_FALSE;
+  Py_RETURN_TRUE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_runtime_reset(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  flagos::bpu::s600::RuntimeReset();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_runtime_reset_stats(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  flagos::bpu::s600::RuntimeResetStats();
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_own_silu_mul_fast(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* a = nullptr;
+  PyObject* b = nullptr;
+  if (!PyArg_ParseTuple(args, "OO", &a, &b)) return nullptr;
+  TORCH_CHECK(THPVariable_Check(a) && THPVariable_Check(b),
+              "s600ops: silu_mul_fast expects two tensors");
+  at::Tensor gate = THPVariable_Unpack(a);
+  at::Tensor up = THPVariable_Unpack(b);
+  at::Tensor out = flagos::bpu::s600::SiluMulOwn(gate, up, true);
+  return THPVariable_Wrap(out);
+  END_HANDLE_TH_ERRORS
+}
+PyObject* _s600_own_silu_mul(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* a = nullptr;
+  PyObject* b = nullptr;
+  if (!PyArg_ParseTuple(args, "OO", &a, &b)) return nullptr;
+  TORCH_CHECK(THPVariable_Check(a) && THPVariable_Check(b),
+              "s600ops: silu_mul expects two tensors");
+  at::Tensor gate = THPVariable_Unpack(a);
+  at::Tensor up = THPVariable_Unpack(b);
+  return THPVariable_Wrap(flagos::bpu::s600::SiluMulOwn(gate, up));
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_tae_bmm_f16_available(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  if (flagos::bpu::s600::TaeBmmF16Available()) Py_RETURN_TRUE;
+  Py_RETURN_FALSE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_tae_bmm_f16_qk(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* pq = nullptr; PyObject* pk = nullptr; PyObject* ps = nullptr;
+  int L = 0; int nkv = 8; long long stride = 0; double scale = 0.0;
+  if (!PyArg_ParseTuple(args, "OOOiiLd", &pq, &pk, &ps, &L, &nkv, &stride,
+                        &scale)) return nullptr;
+  TORCH_CHECK(THPVariable_Check(pq) && THPVariable_Check(pk) &&
+                  THPVariable_Check(ps),
+              "s600ops: bmm_f16_qk expects tensors");
+  at::Tensor q = THPVariable_Unpack(pq);
+  at::Tensor k = THPVariable_Unpack(pk);
+  at::Tensor scores = THPVariable_Unpack(ps);
+  flagos::bpu::s600::TaeBmmF16Qk(q, k, scores, L, nkv,
+                                 static_cast<int64_t>(stride),
+                                 static_cast<float>(scale));
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_tae_bmm_f16_async_available(PyObject* self,
+                                            PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  if (flagos::bpu::s600::TaeBmmF16AsyncAvailable()) Py_RETURN_TRUE;
+  Py_RETURN_FALSE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_tae_bmm_f16_qk_submit(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* pq = nullptr; PyObject* pk = nullptr;
+  int L = 0; int nkv = 8; long long stride = 0; double scale = 0.0;
+  if (!PyArg_ParseTuple(args, "OOiiLd", &pq, &pk, &L, &nkv, &stride, &scale))
+    return nullptr;
+  TORCH_CHECK(THPVariable_Check(pq) && THPVariable_Check(pk),
+              "s600ops: bmm_f16_qk_submit expects tensors");
+  at::Tensor q = THPVariable_Unpack(pq);
+  at::Tensor k = THPVariable_Unpack(pk);
+  flagos::bpu::s600::TaeBmmF16QkSubmit(q, k, L, nkv,
+                                       static_cast<int64_t>(stride),
+                                       static_cast<float>(scale));
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_tae_bmm_f16_qk_finish(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* ps = nullptr; int L = 0;
+  if (!PyArg_ParseTuple(args, "Oi", &ps, &L)) return nullptr;
+  TORCH_CHECK(THPVariable_Check(ps), "s600ops: qk_finish expects tensor");
+  at::Tensor scores = THPVariable_Unpack(ps);
+  flagos::bpu::s600::TaeBmmF16QkFinish(scores, L);
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_tae_bmm_f16_pv_submit(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* pp = nullptr; PyObject* pv = nullptr;
+  int L = 0; int nkv = 8; long long stride = 0;
+  if (!PyArg_ParseTuple(args, "OOiiL", &pp, &pv, &L, &nkv, &stride))
+    return nullptr;
+  TORCH_CHECK(THPVariable_Check(pp) && THPVariable_Check(pv),
+              "s600ops: bmm_f16_pv_submit expects tensors");
+  at::Tensor probs = THPVariable_Unpack(pp);
+  at::Tensor v = THPVariable_Unpack(pv);
+  flagos::bpu::s600::TaeBmmF16PvSubmit(probs, v, L, nkv,
+                                       static_cast<int64_t>(stride));
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_tae_bmm_f16_pv_finish(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* po = nullptr;
+  if (!PyArg_ParseTuple(args, "O", &po)) return nullptr;
+  TORCH_CHECK(THPVariable_Check(po), "s600ops: pv_finish expects tensor");
+  at::Tensor out = THPVariable_Unpack(po);
+  flagos::bpu::s600::TaeBmmF16PvFinish(out);
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_tae_bmm_f16_pv_f32_available(PyObject* self,
+                                             PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  if (flagos::bpu::s600::TaeBmmF16PvF32Available()) Py_RETURN_TRUE;
+  Py_RETURN_FALSE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_tae_bmm_f16_pv_f32(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* pp = nullptr; PyObject* pv = nullptr; PyObject* po = nullptr;
+  int L = 0; int nkv = 8; long long stride = 0;
+  if (!PyArg_ParseTuple(args, "OOOiiL", &pp, &pv, &po, &L, &nkv, &stride))
+    return nullptr;
+  TORCH_CHECK(THPVariable_Check(pp) && THPVariable_Check(pv) &&
+                  THPVariable_Check(po),
+              "s600ops: bmm_f16_pv_f32 expects tensors");
+  at::Tensor probs = THPVariable_Unpack(pp);
+  at::Tensor v = THPVariable_Unpack(pv);
+  at::Tensor out = THPVariable_Unpack(po);
+  flagos::bpu::s600::TaeBmmF16PvF32(probs, v, out, L, nkv,
+                                     static_cast<int64_t>(stride));
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_tae_bmm_f16_pv(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* pp = nullptr; PyObject* pv = nullptr; PyObject* po = nullptr;
+  int L = 0; int nkv = 8; long long stride = 0;
+  if (!PyArg_ParseTuple(args, "OOOiiL", &pp, &pv, &po, &L, &nkv, &stride))
+    return nullptr;
+  TORCH_CHECK(THPVariable_Check(pp) && THPVariable_Check(pv) &&
+                  THPVariable_Check(po),
+              "s600ops: bmm_f16_pv expects tensors");
+  at::Tensor probs = THPVariable_Unpack(pp);
+  at::Tensor v = THPVariable_Unpack(pv);
+  at::Tensor out = THPVariable_Unpack(po);
+  flagos::bpu::s600::TaeBmmF16Pv(probs, v, out, L, nkv,
+                                 static_cast<int64_t>(stride));
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_kv_write(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* pk = nullptr; PyObject* pv = nullptr; PyObject* pkk = nullptr;
+  PyObject* pvv = nullptr; int n_rep = 1; int layer = 0; int pos = 0;
+  if (!PyArg_ParseTuple(args, "OOOOiii", &pk, &pv, &pkk, &pvv, &n_rep,
+                        &layer, &pos)) return nullptr;
+  TORCH_CHECK(THPVariable_Check(pk) && THPVariable_Check(pv) &&
+                  THPVariable_Check(pkk) && THPVariable_Check(pvv),
+              "s600ops: kv_write expects tensors");
+  at::Tensor kk = THPVariable_Unpack(pk);
+  at::Tensor vv = THPVariable_Unpack(pv);
+  at::Tensor k = THPVariable_Unpack(pkk);
+  at::Tensor v = THPVariable_Unpack(pvv);
+  TORCH_CHECK(kk.scalar_type() == at::kHalf && vv.scalar_type() == at::kHalf &&
+                  k.scalar_type() == at::kHalf && v.scalar_type() == at::kHalf,
+              "s600ops: kv_write expects f16 tensors");
+  TORCH_CHECK(kk.dim() == 4 && vv.dim() == 4,
+              "s600ops: kv_write KV must be [L,H,S,D]");
+  const int64_t L = kk.size(0), H = kk.size(1), S = kk.size(2), D = kk.size(3);
+  TORCH_CHECK(vv.sizes() == kk.sizes(), "s600ops: kv_write K/V shape mismatch");
+  TORCH_CHECK(n_rep >= 1 && H % n_rep == 0, "s600ops: kv_write bad n_rep");
+  const int64_t nkv = H / n_rep;
+  TORCH_CHECK(k.is_contiguous() && v.is_contiguous() &&
+                  k.numel() == nkv * D && v.numel() == nkv * D,
+              "s600ops: kv_write k/v must be contiguous with nkv*D elements");
+  TORCH_CHECK(layer >= 0 && layer < L && pos >= 0 && pos < S,
+              "s600ops: kv_write layer/pos out of range");
+  TORCH_CHECK(kk.is_contiguous() && vv.is_contiguous(),
+              "s600ops: kv_write KV must be contiguous");
+  flagos::bpu::s600::AsyncCtxSync();
+  const uint16_t* ksrc = reinterpret_cast<const uint16_t*>(k.const_data_ptr());
+  const uint16_t* vsrc = reinterpret_cast<const uint16_t*>(v.const_data_ptr());
+  uint16_t* kdst = reinterpret_cast<uint16_t*>(kk.data_ptr());
+  uint16_t* vdst = reinterpret_cast<uint16_t*>(vv.data_ptr());
+  const size_t row_bytes = static_cast<size_t>(D) * sizeof(uint16_t);
+  for (int64_t h = 0; h < nkv; ++h) {
+    for (int64_t r = 0; r < n_rep; ++r) {
+      const int64_t head = h * n_rep + r;
+      const int64_t dst = ((static_cast<int64_t>(layer) * H + head) * S +
+                           static_cast<int64_t>(pos)) * D;
+      std::memcpy(kdst + dst, ksrc + h * D, row_bytes);
+      std::memcpy(vdst + dst, vsrc + h * D, row_bytes);
+    }
+  }
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_tae_mm_batch(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* pin = nullptr;
+  PyObject* pwin = nullptr;
+  int ncores = 4;
+  if (!PyArg_ParseTuple(args, "OO|i", &pin, &pwin, &ncores)) return nullptr;
+  PyObject* in_seq = PySequence_Fast(pin, "inputs must be a sequence");
+  if (!in_seq) return nullptr;
+  PyObject* w_seq = PySequence_Fast(pwin, "weights must be a sequence");
+  if (!w_seq) { Py_DECREF(in_seq); return nullptr; }
+  const Py_ssize_t n = PySequence_Fast_GET_SIZE(in_seq);
+  if (PySequence_Fast_GET_SIZE(w_seq) != n) {
+    Py_DECREF(in_seq); Py_DECREF(w_seq);
+    PyErr_SetString(PyExc_ValueError, "inputs and weights length mismatch");
+    return nullptr;
+  }
+  std::vector<at::Tensor> inputs, weights;
+  inputs.reserve(n); weights.reserve(n);
+  for (Py_ssize_t i = 0; i < n; ++i) {
+    PyObject* ai = PySequence_Fast_GET_ITEM(in_seq, i);
+    PyObject* wi = PySequence_Fast_GET_ITEM(w_seq, i);
+    if (!THPVariable_Check(ai) || !THPVariable_Check(wi)) {
+      Py_DECREF(in_seq); Py_DECREF(w_seq);
+      PyErr_SetString(PyExc_TypeError, "inputs/weights must be tensors");
+      return nullptr;
+    }
+    inputs.push_back(THPVariable_Unpack(ai));
+    weights.push_back(THPVariable_Unpack(wi));
+  }
+  Py_DECREF(in_seq); Py_DECREF(w_seq);
+  auto outs = flagos::bpu::s600::TaeMmBatch(inputs, weights, ncores);
+  PyObject* list = PyList_New(static_cast<Py_ssize_t>(outs.size()));
+  if (!list) return nullptr;
+  for (size_t i = 0; i < outs.size(); ++i) {
+    PyObject* o = THPVariable_Wrap(outs[i]);
+    if (!o) { Py_DECREF(list); return nullptr; }
+    PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), o);
+  }
+  return list;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_tae_mm_batch_out(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  PyObject* pin = nullptr; PyObject* pwin = nullptr; PyObject* pout = nullptr;
+  int ncores = 4;
+  if (!PyArg_ParseTuple(args, "OOO|i", &pin, &pwin, &pout, &ncores)) return nullptr;
+  auto seq_to_tensors = [](PyObject* obj, const char* what,
+                           std::vector<at::Tensor>& out) -> bool {
+    PyObject* seq = PySequence_Fast(obj, what);
+    if (!seq) return false;
+    const Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+    out.reserve(n);
+    for (Py_ssize_t i = 0; i < n; ++i) {
+      PyObject* it = PySequence_Fast_GET_ITEM(seq, i);
+      if (!THPVariable_Check(it)) {
+        Py_DECREF(seq);
+        PyErr_SetString(PyExc_TypeError, what);
+        return false;
+      }
+      out.push_back(THPVariable_Unpack(it));
+    }
+    Py_DECREF(seq);
+    return true;
+  };
+  std::vector<at::Tensor> inputs, weights, outputs;
+  if (!seq_to_tensors(pin, "inputs must be tensors", inputs) ||
+      !seq_to_tensors(pwin, "weights must be tensors", weights) ||
+      !seq_to_tensors(pout, "outputs must be tensors", outputs)) {
+    return nullptr;
+  }
+  auto outs = flagos::bpu::s600::TaeMmBatchInto(inputs, weights, outputs, ncores);
+  PyObject* list = PyList_New(static_cast<Py_ssize_t>(outs.size()));
+  if (!list) return nullptr;
+  for (size_t i = 0; i < outs.size(); ++i) {
+    PyObject* o = THPVariable_Wrap(outs[i]);
+    if (!o) { Py_DECREF(list); return nullptr; }
+    PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), o);
+  }
+  return list;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_tae_batch_profile(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  int reset = 0;
+  if (!PyArg_ParseTuple(args, "|i", &reset)) return nullptr;
+  auto p = flagos::bpu::s600::TaeMmBatchProfile(reset != 0);
+  const char* keys[] = {"calls", "jobs", "prep_ns", "batch_ns", "total_ns",
+                        "reported_us"};
+  PyObject* d = PyDict_New();
+  if (!d) return nullptr;
+  for (size_t i = 0; i < p.size() && i < 6; ++i) {
+    PyObject* v = PyLong_FromUnsignedLongLong(p[i]);
+    if (!v || PyDict_SetItemString(d, keys[i], v) < 0) {
+      Py_XDECREF(v); Py_DECREF(d); return nullptr;
+    }
+    Py_DECREF(v);
+  }
+  return d;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_tae_batch_stats(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  auto stats = flagos::bpu::s600::TaeMmBatchStats();
+  PyObject* list = PyList_New(static_cast<Py_ssize_t>(stats.size()));
+  if (!list) return nullptr;
+  const char* keys[] = {"hits", "misses", "evictions", "builds",
+                        "binding_builds", "rebinds", "task_evictions",
+                        "ntasks", "nsessions"};
+  for (size_t i = 0; i < stats.size(); ++i) {
+    PyObject* d = PyDict_New();
+    if (!d) { Py_DECREF(list); return nullptr; }
+    for (size_t k = 0; k < stats[i].size() && k < 9; ++k) {
+      PyObject* v = PyLong_FromUnsignedLongLong(stats[i][k]);
+      if (!v || PyDict_SetItemString(d, keys[k], v) < 0) {
+        Py_XDECREF(v); Py_DECREF(d); Py_DECREF(list); return nullptr;
+      }
+      Py_DECREF(v);
+    }
+    PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i), d);
+  }
+  return list;
+  END_HANDLE_TH_ERRORS
+}
+
 #endif  // USE_BPU
 
 #ifdef FLAGOS_NATIVE_CUDA_GRAPHS
@@ -931,6 +1661,58 @@ static PyMethodDef methods[] = {
     {"_flagos_identity_view", _flagos_identity_view, METH_O, nullptr},
 #ifdef USE_BPU
     {"_flagos_from_blob", _flagos_from_blob, METH_VARARGS, nullptr},
+    {"_s600_async_debug_stats", _s600_async_debug_stats, METH_NOARGS, nullptr},
+    {"_s600_async_debug_reset", _s600_async_debug_reset, METH_NOARGS, nullptr},
+    {"_s600_async_drain_stats", _s600_async_drain_stats, METH_NOARGS, nullptr},
+    {"_s600_async_drain_reset", _s600_async_drain_reset, METH_NOARGS, nullptr},
+    {"_s600_runtime_stats", _s600_runtime_stats, METH_NOARGS, nullptr},
+    {"_s600_runtime_reset", _s600_runtime_reset, METH_NOARGS, nullptr},
+    {"_s600_own_rope_available", _s600_own_rope_available, METH_NOARGS, nullptr},
+    {"_s600_own_rope_f16_table", _s600_own_rope_f16_table, METH_NOARGS, nullptr},
+    {"_s600_own_add_available", _s600_own_add_available, METH_NOARGS, nullptr},
+    {"_s600_own_add_out", _s600_own_add_out, METH_VARARGS, nullptr},
+    {"_s600_own_qknorm_available", _s600_own_qknorm_available, METH_NOARGS, nullptr},
+    {"_s600_own_qknorm_big_available", _s600_own_qknorm_big_available, METH_NOARGS, nullptr},
+    {"_s600_tae_bmm_f32_multi_available", _s600_tae_bmm_f32_multi_available, METH_NOARGS, nullptr},
+    {"_s600_attn_f16_out", _s600_attn_f16_out, METH_VARARGS, nullptr},
+    {"_s600_fd_create", _s600_fd_create, METH_VARARGS, nullptr},
+    {"_s600_fd_decode", _s600_fd_decode, METH_VARARGS, nullptr},
+    {"_s600_fd_reset", _s600_fd_reset, METH_VARARGS, nullptr},
+    {"_s600_fd_position", _s600_fd_position, METH_VARARGS, nullptr},
+    {"_s600_fd_stats", _s600_fd_stats, METH_VARARGS, nullptr},
+    {"_s600_fd_pf_stats", _s600_fd_pf_stats, METH_VARARGS, nullptr},
+    {"_s600_fd_prefill", _s600_fd_prefill, METH_VARARGS, nullptr},
+    {"_s600_tae_bmm_f32_multi", _s600_tae_bmm_f32_multi, METH_VARARGS, nullptr},
+    {"_s600_qknorm_big_own_out", _s600_qknorm_big_own_out, METH_VARARGS, nullptr},
+    {"_s600_own_add_rmsnorm_available", _s600_own_add_rmsnorm_available, METH_NOARGS, nullptr},
+    {"_s600_own_async_begin", _s600_own_async_begin, METH_VARARGS, nullptr},
+    {"_s600_own_async_submit", _s600_own_async_submit, METH_VARARGS, nullptr},
+    {"_s600_own_async_sync", _s600_own_async_sync, METH_NOARGS, nullptr},
+    {"_s600_qknorm_prefill_batch", _s600_qknorm_prefill_batch, METH_VARARGS, nullptr},
+    {"_s600_own_add_rmsnorm_out", _s600_own_add_rmsnorm_out, METH_VARARGS, nullptr},
+    {"_s600_qknorm_own_out", _s600_qknorm_own_out, METH_VARARGS, nullptr},
+    {"_s600_kv_write_chunk", _s600_kv_write_chunk, METH_VARARGS, nullptr},
+    {"_s600_rope_own_out", _s600_rope_own_out, METH_VARARGS, nullptr},
+    {"_s600_own_rmsnorm_available", _s600_own_rmsnorm_available, METH_NOARGS, nullptr},
+    {"_s600_rmsnorm_own_out", _s600_rmsnorm_own_out, METH_VARARGS, nullptr},
+    {"_s600_runtime_reset_stats", _s600_runtime_reset_stats, METH_NOARGS, nullptr},
+    {"_s600_own_silu_mul", _s600_own_silu_mul, METH_VARARGS, nullptr},
+    {"_s600_own_silu_mul_fast", _s600_own_silu_mul_fast, METH_VARARGS, nullptr},
+    {"_s600_tae_mm_batch", _s600_tae_mm_batch, METH_VARARGS, nullptr},
+    {"_s600_kv_write", _s600_kv_write, METH_VARARGS, nullptr},
+    {"_s600_tae_bmm_f16_available", _s600_tae_bmm_f16_available, METH_NOARGS, nullptr},
+    {"_s600_tae_bmm_f16_qk", _s600_tae_bmm_f16_qk, METH_VARARGS, nullptr},
+    {"_s600_tae_bmm_f16_pv", _s600_tae_bmm_f16_pv, METH_VARARGS, nullptr},
+    {"_s600_tae_bmm_f16_pv_f32_available", _s600_tae_bmm_f16_pv_f32_available, METH_NOARGS, nullptr},
+    {"_s600_tae_bmm_f16_async_available", _s600_tae_bmm_f16_async_available, METH_NOARGS, nullptr},
+    {"_s600_tae_bmm_f16_qk_submit", _s600_tae_bmm_f16_qk_submit, METH_VARARGS, nullptr},
+    {"_s600_tae_bmm_f16_qk_finish", _s600_tae_bmm_f16_qk_finish, METH_VARARGS, nullptr},
+    {"_s600_tae_bmm_f16_pv_submit", _s600_tae_bmm_f16_pv_submit, METH_VARARGS, nullptr},
+    {"_s600_tae_bmm_f16_pv_finish", _s600_tae_bmm_f16_pv_finish, METH_VARARGS, nullptr},
+    {"_s600_tae_bmm_f16_pv_f32", _s600_tae_bmm_f16_pv_f32, METH_VARARGS, nullptr},
+    {"_s600_tae_mm_batch_out", _s600_tae_mm_batch_out, METH_VARARGS, nullptr},
+    {"_s600_tae_batch_stats", _s600_tae_batch_stats, METH_NOARGS, nullptr},
+    {"_s600_tae_batch_profile", _s600_tae_batch_profile, METH_VARARGS, nullptr},
 #endif
 #ifdef FLAGOS_NATIVE_CUDA_GRAPHS
     {"_is_current_cuda_stream_capturing", _is_current_cuda_stream_capturing, METH_NOARGS, nullptr},

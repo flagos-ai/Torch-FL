@@ -463,12 +463,13 @@
         "base": "backends/bpu/generated/bpu_register.inc"
       },
       "_comment": [
-        "D-Robotics RDK BPU: the runtime layer (UCP allocator, device/stream stubs)",
-        "is native, and so is the generated operator layer in backends/bpu/.",
-        "Those kernels submit single-operator .hbm artifacts from the library named",
-        "by FLAGOS_BPU_OPLIB; without that variable each one takes its own CPU",
-        "round-trip, so the route is correct but unaccelerated.",
-        "Whole-graph acceleration is the torch.compile backend."
+        "D-Robotics RDK BPU: the runtime layer (device/stream) is native, and",
+        "backends/bpu/ registers native S600 VPU aten kernels (libs600ops loaded",
+        "through S600OPS_LIB/S600OPS_ROOT) for the elementwise ops listed in",
+        "bpu_register.inc. Ops without a kernel stay on cpu_fallback unless the",
+        "kernel rejects an unsupported dtype/shape with TORCH_CHECK.",
+        "The older FLAGOS_BPU_OPLIB/hbdk4 artifact library and Python eager",
+        "dispatcher were removed."
       ],
       "project_languages": [
         "CXX",

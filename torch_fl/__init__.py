@@ -282,6 +282,14 @@ def _register_bpu_compile_backend() -> None:
     from torch_fl.accelerator import bpu
 
     bpu.register()
+    # Self-developed S600 graph-compile prototype: backend="s600".
+    # It is additive and never replaces the hbdk4 "bpu" backend.
+    try:
+        from torch_fl.accelerator.bpu.s600_compile import register_s600_backend
+
+        register_s600_backend()
+    except Exception:  # pragma: no cover - prototype must not break bpu
+        pass
 
 
 _OPTIONAL_INTEGRATIONS = (
@@ -651,6 +659,23 @@ _phase_preload()
 _phase_claim()
 _phase_vendor_compat()
 _phase_ecosystem()
+
+# Self-developed S600 graph path: explicit SDPA math that scales Q instead of
+# the transposed K (the stock SDPA math overflows the VPU binary bucket at
+# kv_len > 64).  Only patches flagos tensors; additive and easy to disable.
+if _platform.build_info().platform == "bpu":
+    # Resolve (or auto-download) the stripped libs600ops SDK and export
+    # S600OPS_LIB before the native runtime lazily dlopens it.
+    from torch_fl.accelerator.bpu.sdk_loader import ensure_s600_sdk as _ensure_s600_sdk
+
+    _ensure_s600_sdk()
+try:
+    if _platform.build_info().platform == "bpu":
+        from torch_fl.accelerator.bpu.s600_sdpa import install as _install_s600_sdpa
+
+        _install_s600_sdpa()
+except Exception:  # pragma: no cover - must never break eager import
+    pass
 
 
 __all__ = [

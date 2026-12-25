@@ -47,7 +47,12 @@ def _props(dims, strides, aligned=-1, tensor_type=3):
 def _buffer(nbytes):
     mem = S.UCPSysMem()
     mem.memSize = nbytes
-    mem.virAddr = ctypes.addressof(ctypes.create_string_buffer(nbytes))
+    # Keep the backing allocation alive: the old one-liner took the address of
+    # a temporary create_string_buffer, so the test read freed memory and was
+    # flaky depending on what the allocator did next.
+    buf = ctypes.create_string_buffer(nbytes)
+    mem._keepalive = buf
+    mem.virAddr = ctypes.addressof(buf)
     return mem
 
 
