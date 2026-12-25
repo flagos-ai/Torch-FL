@@ -1703,6 +1703,18 @@ def gen_flaggems_python_kernel(
                 "    return at::where(self.lt(0), at::zeros_like(self), self);\n"
                 "#endif\n"
             )
+        if op == "amin":
+            # Validate axes before the provider computes its reduction width.
+            prelude += (
+                "  if (self.numel() == 0) {\n"
+                '    at::native::zero_numel_check_dims(self, dim, "amin()");\n'
+                "  }\n"
+                "  const auto axes = at::native::make_dim_mask(dim, self.dim());\n"
+                "  if (self.dim() == 0) return self.clone();\n"
+                "  if (self.numel() == 0) {\n"
+                "    return at::empty(at::native::shape_from_dim_mask(self, axes, keepdim), self.options());\n"
+                "  }\n"
+            )
         if op == "argmin":
             prelude += (
                 '  TORCH_CHECK(!self.is_complex(), "argmin(): does not support complex input");\n'
@@ -3993,6 +4005,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("_log_softmax_backward_data", "functional_pure", {"input_dtype"}),
         ("slice_backward", "functional_pure", set()),
         ("where.self", "functional_pure", set()),
+        ("amin", "functional_pure", set()),
         ("aminmax", "tuple_return", set()),
         ("argmax", "functional_pure", set()),
         *((op, "out_variant_gemsout", set()) for op in _FLAGGEMS_REFLECTION_OUT_DIMS),
@@ -4084,6 +4097,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "isinf": "isinf",
                 "slice_backward": "slice_backward",
                 "where.self": "where_self",
+                "amin": "amin",
                 "aminmax": "aminmax",
                 "argmax": "argmax",
                 **{op: op.replace(".", "_") for op in _FLAGGEMS_REFLECTION_OUT_DIMS},

@@ -902,6 +902,14 @@ at::Tensor AmaxKernelPython(const at::Tensor & self, at::IntArrayRef dim, bool k
 
 static TypedSourceSlot AminFnSource("aten::amin", "flag_gems.amin", "7cab71fe4bd12496fc6d3da2a73d7209e20329847c488a950ec11d5409ee3154", "{\"abi\": \"7cab71fe4bd12496fc6d3da2a73d7209e20329847c488a950ec11d5409ee3154\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.amin\", \"op\": \"aten::amin\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AminKernelPython(const at::Tensor & self, at::IntArrayRef dim, bool keepdim) {
+  if (self.numel() == 0) {
+    at::native::zero_numel_check_dims(self, dim, "amin()");
+  }
+  const auto axes = at::native::make_dim_mask(dim, self.dim());
+  if (self.dim() == 0) return self.clone();
+  if (self.numel() == 0) {
+    return at::empty(at::native::shape_from_dim_mask(self, axes, keepdim), self.options());
+  }
   auto result = AminFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.amin", {self, dim, keepdim}); }, static_cast<const at::Tensor&>(self), static_cast<const at::IntArrayRef&>(dim), static_cast<const bool&>(keepdim));
   UnboxToFlagos(result);
   return result;
