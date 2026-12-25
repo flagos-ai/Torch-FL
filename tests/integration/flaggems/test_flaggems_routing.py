@@ -29,7 +29,8 @@ Two skips, both data-driven and neither a platform name:
       record, no device, or the FlagGems/Triton packages do not import).
 
 For an operator with a FlagGems base route, the probe must dispatch to the
-configured backend for its input dtype and complete successfully.
+configured backend for its input dtype and complete successfully. The
+NVIDIA Native Host indexed-minimum case also verifies its new device route.
 """
 
 import pytest
@@ -61,7 +62,9 @@ def _probe() -> dict[str, dict]:
 @pytest.mark.parametrize("op", sorted(FLAGGEMS_ROUTING_CALLS))
 def test_operator_dispatches_where_the_conf_routes_it(op: str):
     accel = accel_label() or "this conf"
-    if not routes_to_flaggems(op):
+    if accel == "nvidia_native_host" and op == "min.dim":
+        assert conf_route(op) == "nvidia"
+    elif not routes_to_flaggems(op):
         pytest.skip(
             f"{accel} routes {op} to {conf_route(op) or 'unlisted'}, not to a "
             "FlagGems backend"
