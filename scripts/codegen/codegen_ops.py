@@ -1652,6 +1652,25 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        if op == "masked_scatter_":
+            prelude += """#if defined(USE_GCU)
+  at::assert_no_internal_overlap(self);
+  TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ requires a boolean mask");
+  TORCH_CHECK(self.scalar_type() == source.scalar_type(), "masked_scatter_ requires matching dtypes");
+  auto expanded = mask.expand(self.sizes());
+  if (self.numel() == 0) return self;
+  if (source.numel() < self.numel()) {
+    auto required = expanded.contiguous().sum().item<int64_t>();
+    TORCH_CHECK(source.numel() >= required,
+                "Number of elements of source < number of ones in mask");
+    if (!required) return self;
+  }
+  // The GCU in-place kernel requires dense storage. Preserve the view identity.
+  if (!self.is_contiguous()) {
+    return self.copy_(MaskedScatterKernelPython(self, expanded, source));
+  }
+#endif
+"""
         if op in ("any", "any.dim", "any.dims"):
             dims, keep = {
                 "any": ("std::nullopt", "false"),
@@ -1659,7 +1678,7 @@ def gen_flaggems_python_kernel(
                 "any.dims": ("dim", "keepdim"),
             }[op]
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA)\n"
+                "#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN)\n"
                 "  if (self.numel() == 0) {\n"
                 f"    auto mask = at::native::make_dim_mask({dims}, self.dim(), true);\n"
                 f"    auto shape = at::native::shape_from_dim_mask(self, mask, {keep});\n"
@@ -1698,7 +1717,7 @@ def gen_flaggems_python_kernel(
         if op == "relu":
             # FlagGems 5.5 selects zero for NaN. Preserve NaNs and signed zero.
             prelude += (
-                "#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA) || defined(USE_ILUVATAR)\n"
+                "#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA) || defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN)\n"
                 "  if (self.is_floating_point())\n"
                 "    return at::where(self.lt(0), at::zeros_like(self), self);\n"
                 "#endif\n"
@@ -2142,7 +2161,7 @@ def gen_flaggems_python_kernel(
             )
         elif op == "topk":
             prelude += (
-                "#if defined(USE_DCU)\n"
+                "#if defined(USE_DCU) || defined(USE_MUSA)\n"
                 "  // Padding can tie real infinities in the published FP32 selector.\n"
                 "  if (self.dim() > 0 && self.scalar_type() == at::kFloat && k > 0) {\n"
                 "    const auto width = self.size(dim);\n"
@@ -3939,6 +3958,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("div.out", "out_variant_gemsout", set()),
         ("where.self_out", "out_variant_gemsout", set()),
         ("erfinv_", "inplace", set()),
+        ("masked_scatter_", "inplace", set()),
         ("addmm", "functional_pure", {"beta", "alpha"}),
         ("addmm.out", "out_variant_gemskwout", {"beta", "alpha", "out"}),
         ("constant_pad_nd", "functional_pure", set()),
@@ -4030,6 +4050,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "div.out": "true_divide_out",
                 "where.self_out": "where_self_out",
                 "erfinv_": "erfinv_",
+                "masked_scatter_": "masked_scatter_",
                 "addmm": "addmm",
                 "addmm.out": "addmm_out",
                 "constant_pad_nd": "constant_pad_nd",

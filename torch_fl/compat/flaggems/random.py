@@ -61,6 +61,7 @@ def fill_low_precision_uniform(samples, levels):
     """Fill a flat view with a uniform grid of exactly representable values."""
     import torch
     import triton
+    from flag_gems import runtime as gems_runtime
     from flag_gems.ops.mul import _launch_scalar
     from flag_gems.ops.randint import randint_kernel
     from flag_gems.runtime import torch_device_fn
@@ -74,7 +75,12 @@ def fill_low_precision_uniform(samples, levels):
         if not count:
             philox_backend_seed_offset(0)
             return samples
-        integers = torch.empty_like(samples)
+        # MetaX cannot lower the Philox uint64-to-bfloat16 conversion.
+        # Keep the modulo result integral until the scaling kernel.
+        dtype = samples.dtype
+        if dtype == torch.bfloat16 and gems_runtime.device.vendor_name == "metax":
+            dtype = torch.int32
+        integers = torch.empty_like(samples, dtype=dtype)
         draw = _hosts.resolve(randint_kernel) if _hosts is not None else randint_kernel
         scale = _hosts.resolve(_launch_scalar) if _hosts is not None else _launch_scalar
         # Keep the published rand/randint reservation of one counter per group of four samples.

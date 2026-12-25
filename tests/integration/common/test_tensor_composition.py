@@ -1231,3 +1231,19 @@ def test_aminmax_global_out_supports_aliased_outputs():
     assert returned[0] is output
     assert returned[1] is output
     torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("selected", [False, True])
+def test_masked_scatter_broadcast_exact_source_on_view(selected):
+    base = torch.arange(24, dtype=torch.bfloat16).reshape(4, 6)
+    mask = torch.tensor([[selected], [False], [selected]])
+    source = torch.arange(16, dtype=base.dtype)[::2] if selected else base.new_empty(0)
+    expected = base.clone()
+    expected[:, 1::2].T.masked_scatter_(mask, source)
+
+    actual = base.to("flagos:0")
+    view = actual[:, 1::2].T
+    result = view.masked_scatter_(mask.to(actual.device), source.to(actual.device))
+    assert result is view
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
