@@ -159,6 +159,24 @@ def test_bf16_projection_without_bias(transpose):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("length", [237, 242])
+def test_bf16_rotary_parts(length):
+    from tests.integration.common._rotary import check_rotary_parts, rotary_parts
+
+    check_rotary_parts(rotary_parts, length, "flagos:0")
+
+
+@pytest.mark.anyplatform
+def test_bf16_patch_projection_bias():
+    from tests.integration.common._patch_projection import bf16_patch_projection
+
+    inputs, expected = bf16_patch_projection(2, "flagos:0")
+    actual = F.conv3d(*inputs, stride=(2, 16, 16))
+    assert actual.device == inputs[0].device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_bf16_vision_projection_broadcast_bias():
     generator = torch.Generator().manual_seed(668)
     x = torch.randn(2344, 4096, generator=generator).bfloat16()

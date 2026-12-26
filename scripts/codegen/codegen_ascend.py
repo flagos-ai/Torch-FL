@@ -959,26 +959,17 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Scalar& other) {{
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 """
 
-# Shared dim-normalization + reduced-shape prologue for reduce categories.
-# Mirrors the handwritten sum.cc: negative dims are wrapped to [0,ndim); an
-# empty dim list means "reduce all"; the output shape drops (or, with keepdim,
-# sets to 1) each reduced dim. Dims are erased high-to-low so earlier erases do
-# not shift later indices.
+# Validate amin/amax axes before indexing shapes or launching ACLNN.
 _REDUCE_DIMS_PROLOGUE = """\
   namespace ascend = at::native::flagos::ascend;
-  int64_t ndim = self.dim();
+  if (self.numel() == 0) at::native::zero_numel_check_dims(self, dim, "{cpu_op}()");
+  const auto axes = at::native::make_dim_mask(dim, self.dim());
+  if (self.dim() == 0) return self.clone();
+  const auto out_shape = at::native::shape_from_dim_mask(self, axes, keepdim);
+  if (self.numel() == 0) return at::empty(out_shape, self.options());
   std::vector<int64_t> norm_dims;
-  if (!dim.empty()) {{
-    for (int64_t d : dim) norm_dims.push_back(d < 0 ? d + ndim : d);
-  }} else {{
-    for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
-  }}
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  for (int64_t d : sorted_dims) {{
-    if (keepdim) out_shape[d] = 1;
-    else out_shape.erase(out_shape.begin() + d);
+  for (int64_t d = 0; d < self.dim(); ++d) {{
+    if (axes[d]) norm_dims.push_back(d);
   }}
 """
 
@@ -3788,6 +3779,11 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 T_INPLACE_ADD_TENSOR = """\
 at::Tensor& {kernel}(at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {{
   namespace ascend = at::native::flagos::ascend;
+  if (!self.sizes().equals(other.sizes())) {{
+    auto shape = at::infer_size_dimvector(self.sizes(), other.sizes());
+    TORCH_CHECK(self.sizes().equals(shape), "output with shape ", self.sizes(),
+                " doesn't match the broadcast shape ", shape);
+  }}
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == self.scalar_type() ? other : other.to(self.scalar_type()))
       : other.to(self.options());

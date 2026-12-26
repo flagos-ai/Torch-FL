@@ -198,6 +198,20 @@ def patch_klx_flag_gems_device_name():
                 setattr(module, attr, _FLAGGEMS_DEVICE_NAME)
 
 
+def patch_klx_addmm_launch():
+    """Keep the stateful XPU launch cache out of Dynamo's graph."""
+    # Tracing LibEntry.run can cache a None kernel on the first launch.
+    # Only the launcher is opaque: Dynamo still sees addmm's tensor operations.
+    for name in (
+        "_kunlunxin.ops.addmm",
+        "flag_gems.runtime.backend._kunlunxin.ops.addmm",
+    ):
+        kernel = getattr(sys.modules.get(name), "addmm_kernel", None)
+        run = getattr(kernel, "run", None)
+        if callable(run) and not getattr(run, "_torchdynamo_disable", False):
+            kernel.run = torch.compiler.disable(run)
+
+
 def restore_klx_torch_randperm():
     """Keep the Kunlunxin wheel's native ATen randperm and generator handling."""
     # Each import alias can wrap the factory installed by the previous import.

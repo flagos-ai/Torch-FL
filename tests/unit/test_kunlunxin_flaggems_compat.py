@@ -184,6 +184,36 @@ def test_restore_nested_randperm_imports(monkeypatch, reverse):
     assert torch.randperm is wrapper
 
 
+def test_only_the_kunlunxin_addmm_launch_is_opaque(monkeypatch):
+    class Entry:
+        def run(self, value):
+            return value
+
+    def disable(run):
+        def wrapper(value):
+            return run(value)
+
+        wrapper._torchdynamo_disable = True
+        return wrapper
+
+    torch = SimpleNamespace(compiler=SimpleNamespace(disable=Mock(side_effect=disable)))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    aliases = ("_kunlunxin.ops.addmm", "flag_gems.runtime.backend._kunlunxin.ops.addmm")
+    for name in aliases:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    patch = runpy.run_path(str(COMPAT))["patch_klx_addmm_launch"]
+    patch()
+    torch.compiler.disable.assert_not_called()
+    entries = [Entry(), Entry()]
+    for name, entry in zip(aliases, entries, strict=True):
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace(addmm_kernel=entry))
+    patch()
+    patch()
+    assert torch.compiler.disable.call_count == 2
+    assert all(entry.run(7) == 7 for entry in entries)
+    assert not getattr(Entry.run, "_torchdynamo_disable", False)
+
+
 def test_the_shim_forwards_only_the_entry_points_flaggems_calls():
     """A narrow shim: the ones FlagGems reaches for, and no generators.
 
