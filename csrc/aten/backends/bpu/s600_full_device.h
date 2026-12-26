@@ -16,6 +16,10 @@ struct FdLayer {
 // One layer's supertask (Task2: O+post norm+gate/up+silu+down+next norm).
 struct FdSuperLayer {
   SuperKernel* kern = nullptr;
+  // Backing arena for this layer's static buffers (weights + rodata): one
+  // allocation per layer instead of 8-12 small/medium ones so the device
+  // allocator does not round each 3MB weight matrix up to a 4MB segment.
+  at::Tensor arena;
   std::vector<at::Tensor> bufs;  // per-slot persistent tensor (empty if borrowed)
   std::vector<void*> devs;       // per-slot device pointer
   int slot_attn = -1;
@@ -42,8 +46,18 @@ struct FdPlan {
   // fallback).  Task2 takes separate x/h pointers into the existing 4096B
   // `state` ([state_h | state_n]) and updates them in place, so no extra
   // state buffer is needed.
-  std::vector<SuperKernel*> super_kerns;  // owned
+  std::vector<SuperKernel*> super_kerns;  // per super-layer (may alias)
+  std::vector<SuperKernel*> super_owned;  // unique loaded kernels (owned)
+  // Internal Task2 scratch buffers (Aq/O_f32/.../ACT16) shared by all super
+  // layers: only one synchronous SuperRun is in flight at a time, so the
+  // layer tasks can reuse the same scratch.  Indexed by buffer slot.
+  std::vector<at::Tensor> super_shared_internal;
   std::vector<FdSuperLayer> super_layers;
+  // Optional fused qk-norm+rope supertask (env FLAGOS_S600_SUPER_QKNORM_DIR):
+  // 6 buffers q/qtab/qn/k/ktab/kn, all bound from FD tensors per call.
+  SuperKernel* qkn_kern = nullptr;  // owned
+  std::vector<void*> qkn_devs;      // SuperSlotCount() entries
+  bool qkn_enabled = false;
   bool super_loaded = false;
   bool super_task2 = false;
   bool super_run = false;  // FLAGOS_S600_SUPER_RUN=1 required to execute
@@ -93,7 +107,9 @@ struct FdPlan {
   unsigned long long dec_mm_ns = 0, dec_qk_ns = 0, dec_sm_ns = 0,
                              dec_pv_ns = 0, dec_norm_ns = 0, dec_silu_ns = 0,
                              dec_lm_ns = 0, dec_rms_ns = 0, dec_qkn_ns = 0,
-                             dec_super_ns = 0;
+                             dec_super_ns = 0, dec_super_dev_ns = 0;
+  unsigned long long dec_super_calls = 0;
+  unsigned long long dec_qkn_calls = 0, dec_qkn_dev_ns = 0;
 };
 FLAGOS_EXPORT FdPlan* FdCreate(std::vector<at::Tensor> const& flat,
                               std::vector<std::vector<at::Tensor>> const& qtab,

@@ -225,14 +225,37 @@ void FdInitSuper(FdPlan* p, const std::string& root, bool smoke) {
   auto opt = p->embed_w.options();
   const auto byte_opts =
       at::TensorOptions().dtype(at::kByte).device(opt.device());
-  // Zero-pad super buffer tails (Task2 template over-reads past declared
-  // buffer ends; neighbours must be zero).  env FLAGOS_S600_SUPER_PAD
-  // overrides the pad in bytes (0 disables; default 2048).
-  size_t kSuperPad = 2048;
+  // Zero-pad super buffer tails.  Older Task2 images over-read past declared
+  // buffer ends (neighbours must be zero); the current split image does not,
+  // so the default is 0 to keep the 28-layer set inside BPU memory.  env
+  // FLAGOS_S600_SUPER_PAD=<bytes> still opts into a zero tail when > 0.
+  size_t kSuperPad = 0;
   if (const char* pad_env = std::getenv("FLAGOS_S600_SUPER_PAD")) {
     const int v = std::atoi(pad_env);
     kSuperPad = v > 0 ? static_cast<size_t>(v) : 0;
   }
+  // Share the layer-independent internal Task2 scratch across super layers
+  // (env FLAGOS_S600_SUPER_SHARE_INTERNALS=0 keeps a private copy per layer).
+  bool share_internals = true;
+  if (const char* sh_env = std::getenv("FLAGOS_S600_SUPER_SHARE_INTERNALS")) {
+    share_internals = std::strcmp(sh_env, "0") != 0;
+  }
+  // Only small vectors can be over-read past their declared end (weights are
+  // >=2MB matrices, never over-read); padding a 2MB Wo allocation would make
+  // the device allocator bump it to the next 2MB size class and OOM the
+  // 28-layer set, so pad only buffers <= 64KB.
+  auto pad_for = [&](size_t sz) -> size_t {
+    return sz <= 65536 ? kSuperPad : 0;
+  };
+  auto is_internal_name = [](const char* n) {
+    static const char* const kInternal[] = {
+        "Aq", "O_f32", "O16", "X1", "G", "U", "G16", "U16", "ACT16"};
+    if (n == nullptr) return false;
+    for (const char* in : kInternal) {
+      if (std::strcmp(n, in) == 0) return true;
+    }
+    return false;
+  };
   auto has_meta = [](const std::string& d) {
     std::vector<uint8_t> probe;
     return FdReadAll(FdJoin(d, "meta.txt"), &probe);
@@ -281,18 +304,42 @@ void FdInitSuper(FdPlan* p, const std::string& root, bool smoke) {
       return;
     }
     p->super_kerns.push_back(k);
+    p->super_owned.push_back(k);
     p->super_share_one = true;
   } else {
+    // Layers that use the same directory for image/meta (task2_28_split has
+    // one shared image/blob/meta at the root and only weights/rodata under
+    // layer_<i>/) share a single SuperKernel: one arena image slot instead of
+    // one per layer (~352KB each -> saves ~10MB for 28 layers) and one session
+    // with 28 bindings instead of 28 sessions.
+    SuperKernel* shared_kern = nullptr;
+    std::string shared_kern_dir;
+    auto is_owned = [&](SuperKernel* k) {
+      for (auto* o : p->super_owned) {
+        if (o == k) return true;
+      }
+      return false;
+    };
     for (int l = 0; l < max_layers; ++l) {
       const std::string d = has_meta(layer_dirs[l]) ? layer_dirs[l] : shared_dir;
-      std::string e;
-      SuperKernel* k = SuperLoad(d, &e);
-      if (k == nullptr) {
-        fprintf(stderr,
-                "FD_SUPER: layer %d load failed (%s): %s -> layers %d..%d "
-                "stay on old path\n",
-                l, d.c_str(), e.c_str(), l, p->n_layers - 1);
-        break;
+      SuperKernel* k = nullptr;
+      if (shared_kern != nullptr && d == shared_kern_dir) {
+        k = shared_kern;
+      } else {
+        std::string e;
+        k = SuperLoad(d, &e);
+        if (k == nullptr) {
+          fprintf(stderr,
+                  "FD_SUPER: layer %d load failed (%s): %s -> layers %d..%d "
+                  "stay on old path\n",
+                  l, d.c_str(), e.c_str(), l, p->n_layers - 1);
+          break;
+        }
+        if (shared_kern == nullptr) {
+          shared_kern = k;
+          shared_kern_dir = d;
+        }
+        if (!is_owned(k)) p->super_owned.push_back(k);
       }
       p->super_kerns.push_back(k);
     }
@@ -385,21 +432,45 @@ void FdInitSuper(FdPlan* p, const std::string& root, bool smoke) {
     const int s_h = bind_dyn ? SuperBufIndex(sl.kern, i_h) : -1;
     const int s_post = bind_dyn ? SuperBufIndex(sl.kern, i_post) : -1;
     const int s_next = bind_dyn ? SuperBufIndex(sl.kern, i_next) : -1;
+    // One backing arena per layer for all static buffers (weights + rodata,
+    // plus private scratch if internal sharing is disabled).  A single ~11MB
+    // allocation avoids the allocator rounding each 3MB weight matrix up to
+    // a 4MB segment (saves ~2MB/layer, ~56MB for 28 layers).
+    auto align_up = [](size_t v, size_t a) { return (v + a - 1) / a * a; };
+    size_t arena_bytes = 0;
     for (int i = 0; i < nb; ++i) {
       const int idx = SuperBufIndex(sl.kern, i);
       const size_t sz = static_cast<size_t>(SuperBufSize(sl.kern, i));
       const char* nm = SuperBufName(sl.kern, i);
+      if (bind_dyn && is_dynamic_name(nm)) continue;
+      if (is_internal_name(nm) && share_internals) continue;
+      (void)idx;
+      arena_bytes += align_up(sz + pad_for(sz), 4096);
+    }
+    if (arena_bytes > 0) {
+      sl.arena = at::empty({static_cast<int64_t>(arena_bytes)}, byte_opts);
+      std::memset(sl.arena.data_ptr(), 0, arena_bytes);
+    }
+    uint8_t* arena_ptr = arena_bytes > 0
+                             ? reinterpret_cast<uint8_t*>(sl.arena.data_ptr())
+                             : nullptr;
+    size_t arena_off = 0;
+    for (int i = 0; i < nb; ++i) {
+      const int idx = SuperBufIndex(sl.kern, i);
+      const size_t sz = static_cast<size_t>(SuperBufSize(sl.kern, i));
+      const char* nm = SuperBufName(sl.kern, i);
+      const size_t pad_this = pad_for(sz);
       if (bind_dyn && is_dynamic_name(nm)) {
         // attn/x/h are bound per call from FD device pointers.  post_ln_w /
-        // next_in_ln_w are layer-constant: copy into zero-padded private
-        // buffers (the Task2 template over-reads a few bytes past these
-        // 2048B vectors, so they must not point at tightly packed weights).
+        // next_in_ln_w are layer-constant: copy into private zero-padded
+        // buffers (older Task2 images over-read a few bytes past these 2048B
+        // vectors, so they must not point at tightly packed weights).
         if (idx == s_post || idx == s_next) {
           sl.bufs[idx] =
-              at::empty({static_cast<int64_t>(sz + kSuperPad)}, byte_opts);
+              at::empty({static_cast<int64_t>(sz + pad_this)}, byte_opts);
           void* dp = sl.bufs[idx].data_ptr();
           sl.devs[idx] = dp;
-          std::memset(dp, 0, sz + kSuperPad);
+          std::memset(dp, 0, sz + pad_this);
           const int wl = p->super_share_one ? 0 : l;
           const at::Tensor& wsrc =
               (idx == s_post)
@@ -412,14 +483,37 @@ void FdInitSuper(FdPlan* p, const std::string& root, bool smoke) {
         }
         continue;
       }
-      // Zero-pad the tail: Task2's vectorized loads read a few bytes past the
-      // declared end of several buffers (post_ln_w/next_in_ln_w/ro_*/Aq/ACT16)
-      // and those lanes feed the result, so neighbours must be zero.
-      sl.bufs[idx] =
-          at::empty({static_cast<int64_t>(sz + kSuperPad)}, byte_opts);
-      void* dp = sl.bufs[idx].data_ptr();
+      const bool is_internal = is_internal_name(nm);
+      if (is_internal && share_internals) {
+        // Internal Task2 scratch (Aq/O_f32/O16/X1/G/U/G16/U16/ACT16) is shared
+        // across all super layers: only one synchronous SuperRun runs at a
+        // time, and each layer task fully writes what it reads from it.
+        if (static_cast<int>(p->super_shared_internal.size()) <= idx) {
+          p->super_shared_internal.resize(static_cast<size_t>(idx) + 1);
+        }
+        at::Tensor& sh = p->super_shared_internal[idx];
+        if (!sh.defined()) {
+          sh = at::empty({static_cast<int64_t>(sz + pad_this)}, byte_opts);
+          std::memset(sh.data_ptr(), 0, sz + pad_this);
+        }
+        if (static_cast<size_t>(sh.nbytes()) >= sz + pad_this) {
+          sl.bufs[idx] = sh;  // shares storage; no per-layer allocation
+          sl.devs[idx] = sh.data_ptr();
+        } else {
+          // Different kernel layout in this layer: keep a private buffer
+          // rather than reallocating (which would move the shared address).
+          sl.bufs[idx] = at::empty({static_cast<int64_t>(sz + pad_this)},
+                                   byte_opts);
+          std::memset(sl.bufs[idx].data_ptr(), 0, sz + pad_this);
+          sl.devs[idx] = sl.bufs[idx].data_ptr();
+        }
+        continue;
+      }
+      // Static buffer: bump-allocate inside the layer's arena (zero tail if
+      // requested; weights are >= 2MB and never padded).
+      void* dp = arena_ptr + arena_off;
+      arena_off += align_up(sz + pad_this, 4096);
       sl.devs[idx] = dp;
-      std::memset(dp, 0, sz + kSuperPad);
       std::vector<uint8_t> raw;
       const std::string idx_in = "in_" + std::to_string(idx) + ".bin";
       bool loaded = false;
@@ -495,12 +589,121 @@ void FdInitSuper(FdPlan* p, const std::string& root, bool smoke) {
       }
     }
   }
+  {
+    int n_ready = 0;
+    size_t logical = 0, uniq = 0;
+    std::vector<const void*> seen;
+    for (auto& sl : p->super_layers) {
+      if (sl.task2) ++n_ready;
+      if (sl.arena.defined()) {
+        logical += static_cast<size_t>(sl.arena.nbytes());
+        uniq += static_cast<size_t>(sl.arena.nbytes());
+        seen.push_back(sl.arena.const_data_ptr());
+      }
+      for (auto& t : sl.bufs) {
+        if (!t.defined()) continue;
+        logical += static_cast<size_t>(t.nbytes());
+        const void* dp = t.const_data_ptr();
+        bool dup = false;
+        for (const void* q : seen) {
+          if (q == dp) {
+            dup = true;
+            break;
+          }
+        }
+        if (!dup && (sl.arena.defined() == false ||
+                     dp != sl.arena.const_data_ptr())) {
+          seen.push_back(dp);
+          uniq += static_cast<size_t>(t.nbytes());
+        }
+      }
+    }
+    size_t image_len = 0, blob_len = 0;
+    if (!p->super_kerns.empty()) {
+      std::string d = SuperDescribe(p->super_kerns[0]);
+      std::sscanf(d.c_str(), "%*[^|]|%zu|%zu", &image_len, &blob_len);
+    }
+    size_t shared_bytes = 0;
+    for (auto& t : p->super_shared_internal) {
+      if (t.defined()) shared_bytes += static_cast<size_t>(t.nbytes());
+    }
+    const size_t arena_saved =
+        n_super > static_cast<int>(p->super_owned.size())
+            ? static_cast<size_t>(n_super - static_cast<int>(p->super_owned.size())) *
+                  image_len
+            : 0;
+    fprintf(stderr,
+            "FD_SUPER: summary kernels=%zu layers=%d ready=%d logical_bufs=%zu "
+            "unique_bufs=%zu shared_internal=%zu image=%zu blob=%zu pad=%zu "
+            "share_internals=%d arena_saved_est=%zu\n",
+            p->super_owned.size(), n_super, n_ready, logical, uniq, shared_bytes,
+            image_len, blob_len, kSuperPad, share_internals ? 1 : 0,
+            arena_saved);
+  }
   p->super_loaded = true;
   p->super_task2 = any_task2;
   p->super_smoke = smoke;
   if (smoke) {
     fprintf(stderr, "FD_SUPER: smoke mode (call SuperRun once at lay0)\n");
   }
+}
+
+// Optional fused qk-norm+rope supertask (decode): one 6-buffer task replaces
+// the two QkNormRopeExt calls (q and k) per layer.  Enabled by
+// FLAGOS_S600_SUPER_QKNORM_DIR=<dir> (default off; independent of Task2).
+// Buffers (meta order): 0 q(4096 in) 1 qtab(4096 in) 2 qn(4096 out)
+//                        3 k(2048 in) 4 ktab(2048 in) 5 kn(2048 out)
+void FdInitQkNormSuper(FdPlan* p) {
+  const char* denv = std::getenv("FLAGOS_S600_SUPER_QKNORM_DIR");
+  if (denv == nullptr || denv[0] == '\0') return;
+  const char* onenv = std::getenv("FLAGOS_S600_SUPER_QKNORM");
+  if (onenv != nullptr && std::strcmp(onenv, "0") == 0) {
+    fprintf(stderr, "FD_QKNORM: disabled by FLAGOS_S600_SUPER_QKNORM=0\n");
+    return;
+  }
+  const std::string dir(denv);
+  std::string err;
+  SuperKernel* k = SuperLoad(dir, &err);
+  if (k == nullptr) {
+    fprintf(stderr, "FD_QKNORM: load %s failed: %s -> qknorm super disabled\n",
+            dir.c_str(), err.c_str());
+    return;
+  }
+  static const uint64_t kWantSizes[6] = {4096, 4096, 4096, 2048, 2048, 2048};
+  const int nb = SuperNumBufs(k);
+  const int slots = SuperSlotCount(k);
+  bool ok = nb == 6 && slots == 6;
+  if (ok) {
+    for (int i = 0; i < 6; ++i) {
+      const int idx = SuperBufIndex(k, i);
+      const uint64_t sz = SuperBufSize(k, i);
+      if (idx != i || sz != kWantSizes[i]) {
+        fprintf(stderr,
+                "FD_QKNORM: buffer %d mismatch (idx=%d size=%llu want idx=%d "
+                "size=%llu)\n",
+                i, idx, static_cast<unsigned long long>(sz), i,
+                static_cast<unsigned long long>(kWantSizes[i]));
+        ok = false;
+        break;
+      }
+    }
+  } else {
+    fprintf(stderr, "FD_QKNORM: unexpected meta nbufs=%d slots=%d (want 6/6)\n",
+            nb, slots);
+  }
+  if (!ok) {
+    SuperFree(k);
+    fprintf(stderr, "FD_QKNORM: %s not usable -> qknorm super disabled\n",
+            dir.c_str());
+    return;
+  }
+  p->qkn_kern = k;
+  p->qkn_devs.assign(static_cast<size_t>(slots), nullptr);
+  p->qkn_enabled = true;
+  fprintf(stderr,
+          "FD_QKNORM: loaded %s name=%s bufs=6 q=4096 qtab=4096 qn=4096 "
+          "k=2048 ktab=2048 kn=2048\n",
+          dir.c_str(), SuperName(k));
 }
 }  // namespace
 
@@ -723,6 +926,7 @@ FdPlan* FdCreate(std::vector<at::Tensor> const& flat,
               "(currently old path)\n");
     }
   }
+  FdInitQkNormSuper(p);
   return p;
 }
 
@@ -757,8 +961,14 @@ void FdDestroy(FdPlan* p) {
     if (destroy != nullptr) destroy(p->argmax_state);
     p->argmax_state = nullptr;
   }
-  for (auto* k : p->super_kerns) SuperFree(k);
+  if (p->qkn_kern != nullptr) {
+    SuperFree(p->qkn_kern);
+    p->qkn_kern = nullptr;
+  }
+  for (auto* k : p->super_owned) SuperFree(k);
+  p->super_owned.clear();
   p->super_kerns.clear();
+  p->super_shared_internal.clear();
   p->super_layers.clear();
   delete p;
 }
@@ -806,7 +1016,9 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
   const auto tnow = [] { return std::chrono::steady_clock::now(); };
   unsigned long long mm_ns = 0, qk_ns = 0, sm_ns = 0, pv_ns = 0,
                      nrm_ns = 0, silu_ns = 0, lm_ns = 0, rms_ns = 0,
-                     qkn_ns = 0, super_ns = 0;
+                     qkn_ns = 0, super_ns = 0, super_dev_ns = 0;
+  unsigned long long super_calls = 0;
+  unsigned long long qkn_calls = 0, qkn_dev_ns = 0;
   auto lap = [&](unsigned long long& acc,
                  std::chrono::steady_clock::time_point& t) {
     const auto n = tnow();
@@ -816,6 +1028,7 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
   };
   const bool do_dump = !p->super_dump_dir.empty() &&
                        p->position == p->super_dump_pos;
+
   for (int lay = 0; lay < p->n_layers; ++lay) {
     auto& L = p->layers[lay];
     at::Tensor norm = p->state_n;
@@ -824,10 +1037,27 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
                    {p->q.view({1, -1}), p->k.view({1, -1}), p->v.view({1, -1})},
                    p->cores);
     lap(mm_ns, tm);
-    TORCH_CHECK(QkNormRopeExt(p->q, p->qtab[lay][p->position], p->qn, p->n_heads),
-                "fd decode: qknorm q failed");
-    TORCH_CHECK(QkNormRopeExt(p->k, p->ktab[lay][p->position], p->kn, p->n_kv),
-                "fd decode: qknorm k failed");
+    if (p->qkn_enabled) {
+      // Fused qk-norm+rope supertask (decode): q/qtab/qn + k/ktab/kn in one
+      // s600_run_ext_ex call.  qtab/ktab slices advance with position.
+      p->qkn_devs[0] = p->q.data_ptr();
+      p->qkn_devs[1] = p->qtab[lay][p->position].data_ptr();
+      p->qkn_devs[2] = p->qn.data_ptr();
+      p->qkn_devs[3] = p->k.data_ptr();
+      p->qkn_devs[4] = p->ktab[lay][p->position].data_ptr();
+      p->qkn_devs[5] = p->kn.data_ptr();
+      double us = 0.0;
+      const int rc = SuperRun(p->qkn_kern, p->qkn_devs.data(), &us);
+      qkn_dev_ns += static_cast<unsigned long long>(us * 1000.0);
+      ++qkn_calls;
+      TORCH_CHECK(rc == 0, "fd decode: qknorm super failed (rc=", rc, ")");
+    } else {
+      TORCH_CHECK(QkNormRopeExt(p->q, p->qtab[lay][p->position], p->qn,
+                                p->n_heads),
+                  "fd decode: qknorm q failed");
+      TORCH_CHECK(QkNormRopeExt(p->k, p->ktab[lay][p->position], p->kn, p->n_kv),
+                  "fd decode: qknorm k failed");
+    }
     lap(qkn_ns, tm);
     auto tkv0 = std::chrono::steady_clock::now();
     FdKvWrite(p->kv_k, p->kv_v, p->kn, p->v, p->n_rep, p->n_kv, lay,
@@ -975,6 +1205,14 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
     if (do_dump && lay == 0) {
       FdDumpTensor(attn_out, FdJoin(p->super_dump_dir, "lay0_attn.bin"));
       FdDumpTensor(p->state, FdJoin(p->super_dump_dir, "lay0_state_in.bin"));
+      FdDumpTensor(p->q, FdJoin(p->super_dump_dir, "lay0_q.bin"));
+      FdDumpTensor(p->k, FdJoin(p->super_dump_dir, "lay0_k.bin"));
+      FdDumpTensor(p->qn, FdJoin(p->super_dump_dir, "lay0_qn.bin"));
+      FdDumpTensor(p->kn, FdJoin(p->super_dump_dir, "lay0_kn.bin"));
+      FdDumpTensor(p->qtab[0][p->position],
+                   FdJoin(p->super_dump_dir, "lay0_qtab.bin"));
+      FdDumpTensor(p->ktab[0][p->position],
+                   FdJoin(p->super_dump_dir, "lay0_ktab.bin"));
       fprintf(stderr,
               "FD_SUPER_DUMP lay=0 pos=%d attn=%p attn_bytes=%ld state=%p "
               "state_bytes=%ld mode=%s\n",
@@ -1013,6 +1251,8 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
                           std::chrono::duration_cast<std::chrono::nanoseconds>(
                               tnow() - ts0)
                               .count());
+          super_dev_ns += static_cast<unsigned long long>(us * 1000.0);
+          ++super_calls;
           used_super = true;
         }
       }
@@ -1095,16 +1335,28 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
     p->dec_lm_ns += lm_ns;
     p->dec_rms_ns += rms_ns; p->dec_qkn_ns += qkn_ns;
     p->dec_super_ns += super_ns;
+    p->dec_super_dev_ns += super_dev_ns;
+    p->dec_super_calls += super_calls;
+    p->dec_qkn_calls += qkn_calls;
+    p->dec_qkn_dev_ns += qkn_dev_ns;
     const char* dsenv = std::getenv("FLAGOS_S600_FD_SPLIT");
     if (dsenv != nullptr && std::strcmp(dsenv, "0") != 0) {
       fprintf(stderr,
               "FD_DEC_SPLIT mm=%.2f qk=%.2f sm=%.2f pv=%.2f rms=%.2f "
               "qkn=%.2f silu=%.2f lm=%.2f kv=%.2f embed=%.2f argmax=%.2f "
-              "sup=%.2f total=%.2f\n",
+              "sup=%.2f sup_dev=%.2f sup_host=%.2f sup_calls=%llu "
+              "qkn_dev=%.2f qkn_calls=%llu "
+              "total=%.2f\n",
               mm_ns / 1e6, qk_ns / 1e6, sm_ns / 1e6, pv_ns / 1e6,
               rms_ns / 1e6, qkn_ns / 1e6, silu_ns / 1e6, lm_ns / 1e6,
               kv_ns / 1e6, embed_ns / 1e6, argmax_ns / 1e6,
-              super_ns / 1e6,
+              super_ns / 1e6, super_dev_ns / 1e6,
+              (super_ns > super_dev_ns
+                   ? static_cast<double>(super_ns - super_dev_ns) / 1e6
+                   : 0.0),
+              super_calls,
+              qkn_dev_ns / 1e6,
+              qkn_calls,
               static_cast<double>(p->stat_total_ns) /
                   static_cast<double>(p->stat_steps) / 1e6);
     }
