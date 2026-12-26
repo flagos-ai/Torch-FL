@@ -553,6 +553,12 @@ class Event(torch.cuda.Event):
                 interprocess=interprocess,
                 external=external,
             )
+            if platform == "metax":
+                # Keep the public event type for Stream.record_event on CPU
+                # wheels while delegating timing to the synchronized host clock.
+                obj = object.__new__(cls)
+                obj._event = _HostTimedEvent(**host_timed)
+                return obj
             if _platform() == "gcu":
                 try:
                     from torch_fl.accelerator.enflame.tops_stream import TopsEvent
@@ -648,6 +654,13 @@ class Event(torch.cuda.Event):
 def current_stream(device=None):
     """Return a snapshot of the selected stream for the given device."""
     return _real_current_stream(device)
+
+
+if hasattr(_C, "_get_native_default_raw_stream"):
+
+    def default_stream(device=None):
+        """Borrow the device's default stream without changing the selected stream."""
+        return _streams.default_guard_stream(_device_index(device))
 
 
 def set_stream(stream) -> None:
@@ -950,6 +963,9 @@ __all__ = [
     "to_cuda_dlpack",
     "_utils",
 ]
+
+if hasattr(_C, "_get_native_default_raw_stream"):
+    __all__.append("default_stream")
 
 # Kunlunxin's Triton backend inherits GPUDriver's torch.cuda stream accessor,
 # which cannot exist on the CPU-torch wheel that backend runs on, so its first

@@ -117,7 +117,8 @@ class TestEmbeddingDenseBackwardDispatch:
         cpu_fallback before the dispatcher and no override can show up in the
         log.
         """
-        if routed_backend_or_none("embedding_dense_backward") is None:
+        route = routed_backend_or_none("embedding_dense_backward")
+        if route is None:
             pytest.skip("embedding_dense_backward is routed to 'none' on this platform")
         result = _run_subprocess(
             {
@@ -126,6 +127,16 @@ class TestEmbeddingDenseBackwardDispatch:
             },
             check=False,
         )
+        if route == "gcu":
+            # Enflame only registers the generated TOPS kernel. An unsupported
+            # override must fail explicitly, and the default must run on GCU.
+            assert result.returncode != 0
+            assert "embedding_dense_backward: backend not registered" in result.stderr
+            native = _run_subprocess({"FLAGOS_LOG": "dispatch"})
+            assert native.returncode == 0, native.stderr
+            assert "[flagos dispatch] embedding_dense_backward -> gcu" in native.stderr
+            return
+        assert result.returncode == 0, result.stderr
         assert (
             "[flagos dispatch] embedding_dense_backward -> flagos_python"
             in result.stderr

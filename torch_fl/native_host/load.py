@@ -486,11 +486,18 @@ class Hosts:
             found = self.runtime.DeviceAPI(value)
         elif type(value) is logging.Logger:
             found = self.runtime.Logger(value)
-        elif isinstance(value, types.ModuleType) and value.__name__ == "triton":
+        elif isinstance(value, types.ModuleType) and (
+            value.__name__ == "triton"
+            or (
+                value.__name__ in self.modules
+                and value.__name__.removeprefix("flag_gems.runtime.backend.")
+                in {"_hygon.ops.bmm.regular", "_hygon.ops.bmm.ring"}
+            )
+        ):
             found = types.SimpleNamespace(**vars(value))
             self.objects[id(value)] = found
-            compiled = self.modules["triton"]
-            for name in self.manifest["modules"]["triton"]["functions"]:
+            compiled = self.modules[value.__name__]
+            for name in self.manifest["modules"][value.__name__]["functions"]:
                 setattr(found, name, getattr(compiled, name))
         elif isinstance(value, dict):
             found = {}
@@ -694,9 +701,10 @@ class Hosts:
         kunlunxin = provider in {
             "_kunlunxin.utils.pointwise_dynamic",
             "flag_gems.runtime.backend._kunlunxin.utils.pointwise_dynamic",
-        } and hashlib.sha256(Path(pointwise.__file__).read_bytes()).hexdigest() == (
-            "4a6edc2c57e3a8f1772430ad3cccbac55560d502c8520d0e4336826cfedebf56"
-        )
+        } and hashlib.sha256(Path(pointwise.__file__).read_bytes()).hexdigest() in {
+            "4a6edc2c57e3a8f1772430ad3cccbac55560d502c8520d0e4336826cfedebf56",
+            "c512c04c9ee8e01b0ebed5f2c11832588a891f26dfea9a7c2e9bd6f486920f3e",
+        }
         owner._native_pointwise_kunlunxin = kunlunxin
         single_kernel = (
             provider == "flag_gems.utils.pointwise_dynamic"
