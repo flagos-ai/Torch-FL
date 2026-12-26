@@ -7,17 +7,132 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <cmath>
+#include <c10/util/Half.h>
+#include "attn_i8_scales.h"
 
 namespace flagos::bpu::s600 {
 namespace {
 std::mutex g_fd_mu;
 
-// KV write for the legacy 16-head head-major layout [L, H, S, D] (decode) and
-// for the 8-head compact token-major layout [L, S, nkv, D] (decode t=1 and
-// prefill t=16).  k/v are always token-major [t, nkv, D] f16.
+// ---- decode attention i8 (KV prequant) helpers --------------------------
+inline float FdH2F(uint16_t h) {
+  const int s = (h >> 15) & 1, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+  float v;
+  if (e == 0) {
+    v = (static_cast<float>(m) / 1024.0f) / 16384.0f;
+  } else if (e == 31) {
+    v = 0.0f;
+  } else {
+    v = (1.0f + static_cast<float>(m) / 1024.0f) * std::ldexp(1.0f, e - 15);
+  }
+  return s ? -v : v;
+}
+inline int FdClampI(int v, int lo, int hi) {
+  return v < lo ? lo : (v > hi ? hi : v);
+}
+// 2-term MR quant: x ~= s * (256*hi + lo), round half to even.
+inline void FdQ2(float x, float s, int* hi, int* lo) {
+  const float y = x / s;
+  const int h = FdClampI(static_cast<int>(std::nearbyint(y / 256.0f)), -127, 127);
+  const int l = FdClampI(
+      static_cast<int>(std::nearbyint(y - 256.0f * static_cast<float>(h))), -127,
+      127);
+  *hi = h;
+  *lo = l;
+}
+inline uint16_t FdF2H(float f) { return c10::Half(f).x; }
+
+// libbpu cacheable BPU memory helpers (resolved via dlsym on libs600ops, which
+// links libbpu).
+using Ai8AllocFn = uint64_t (*)(uint64_t, uint32_t);
+using Ai8FreeFn = void (*)(uint64_t);
+using Ai8FlushFn = void (*)(uint64_t, uint64_t, uint32_t);
+using Ai8MemcpyFn = int32_t (*)(uint64_t, uint64_t, uint64_t, uint32_t);
+constexpr uint32_t kAi8Cacheable = 1;  // BPU_CACHEABLE
+constexpr uint32_t kAi8Clean = 2;      // BPU_MEM_CLEAN
+constexpr uint32_t kAi8Inval = 1;      // BPU_MEM_INVALIDATE
+inline void FdAi8Clean(FdPlan* p, const void* ptr, size_t bytes) {
+  reinterpret_cast<Ai8FlushFn>(p->ai8_sym_flush)(
+      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr)), bytes, kAi8Clean);
+}
+inline void FdAi8Inval(FdPlan* p, const void* ptr, size_t bytes) {
+  reinterpret_cast<Ai8FlushFn>(p->ai8_sym_flush)(
+      static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr)), bytes, kAi8Inval);
+}
+
+// Pre-quantize one token's post-qknorm K and V into the persistent device
+// b_qk/b_pv layouts (nblk=1, 64-key block).  Called from FdKvWrite after the
+// f16 cache write, so the f16 cache stays valid for fallback.  Sets
+// overflow[lay] when |x| exceeds the calibrated limit or pos+t > 64.
+void FdAttnI8KvWrite(FdPlan* p, int lay, int pos, int t, const void* kptr,
+                     const void* vptr) {
+  if (!p->attn_i8_enabled || p->ai8_overflow[lay]) return;
+  if (pos < 0 || pos + t > 64) {
+    p->ai8_overflow[lay] = 1;
+    if (!p->ai8_warned[lay]) {
+      p->ai8_warned[lay] = 1;
+      fprintf(stderr, "FD_ATTN_I8: layer %d pos=%d >64 -> f16 fallback\n", lay,
+              pos);
+    }
+    return;
+  }
+  const float sK = p->ai8_sK[lay], sV = p->ai8_sV[lay];
+  const float limK = p->ai8_limK[lay], limV = p->ai8_limV[lay];
+  uint8_t* qk = static_cast<uint8_t*>(p->ai8_qk_b) +
+                static_cast<size_t>(lay) * 131072;
+  uint8_t* pv = static_cast<uint8_t*>(p->ai8_pv_b) +
+                static_cast<size_t>(lay) * 131072;
+  int8_t* kl = p->ai8_kl.data() + static_cast<size_t>(lay) * 8 * 64 * 128;
+  const uint8_t* kb = static_cast<const uint8_t*>(kptr);
+  const uint8_t* vb = static_cast<const uint8_t*>(vptr);
+  bool ovf = false;
+  for (int n = 0; n < t; ++n) {
+    uint16_t khost[1024];
+    uint16_t vhost[1024];
+    std::memcpy(khost, kb + static_cast<size_t>(n) * 8 * 128 * 2, 2048);
+    std::memcpy(vhost, vb + static_cast<size_t>(n) * 8 * 128 * 2, 2048);
+    const uint16_t* kh = khost;
+    const uint16_t* vh = vhost;
+    const int nn = pos + n;
+    for (int g = 0; g < 8; ++g) {
+      for (int d = 0; d < 128; ++d) {
+        const float kx = FdH2F(kh[g * 128 + d]);
+        if (!(std::fabs(kx) <= limK)) ovf = true;
+        int hi, lo;
+        FdQ2(kx, sK, &hi, &lo);
+        qk[(static_cast<size_t>(0 * 8 + g) * 128 + d) * 64 + nn] =
+            static_cast<uint8_t>(static_cast<int8_t>(hi));
+        qk[(static_cast<size_t>(1 * 8 + g) * 128 + d) * 64 + nn] =
+            static_cast<uint8_t>(static_cast<int8_t>(lo));
+        kl[(static_cast<size_t>(g) * 64 + nn) * 128 + d] =
+            static_cast<int8_t>(lo);
+        const float vx = FdH2F(vh[g * 128 + d]);
+        if (!(std::fabs(vx) <= limV)) ovf = true;
+        FdQ2(vx, sV, &hi, &lo);
+        pv[(static_cast<size_t>(0 * 8 + g) * 64 + nn) * 128 + d] =
+            static_cast<uint8_t>(static_cast<int8_t>(hi));
+        pv[(static_cast<size_t>(1 * 8 + g) * 64 + nn) * 128 + d] =
+            static_cast<uint8_t>(static_cast<int8_t>(lo));
+      }
+    }
+  }
+  if (ovf) {
+    p->ai8_overflow[lay] = 1;
+    if (!p->ai8_warned[lay]) {
+      p->ai8_warned[lay] = 1;
+      fprintf(stderr,
+              "FD_ATTN_I8: layer %d KV overflow (|x|>limit) -> f16 fallback\n",
+              lay);
+    }
+  }
+  FdAi8Clean(p, qk, 131072);
+  FdAi8Clean(p, pv, 131072);
+}
+
 void FdKvWrite(const at::Tensor& kv_k, const at::Tensor& kv_v,
                const at::Tensor& k, const at::Tensor& v, int n_rep, int nkv,
-               int layer, int pos, int t, bool kv8) {
+               int layer, int pos, int t, bool kv8, FdPlan* plan = nullptr) {
   if (kv8) {
     TORCH_CHECK(kv_k.scalar_type() == at::kHalf && kv_k.dim() == 4 &&
                     kv_k.is_contiguous() && kv_v.is_contiguous(),
@@ -45,6 +160,10 @@ void FdKvWrite(const at::Tensor& kv_k, const at::Tensor& kv_v,
                     nkv, static_cast<int>(D));
         }
         TORCH_CHECK(rc == 0, "fd kv_write: tm kernel failed (rc=", rc, ")");
+        if (plan != nullptr) {
+          FdAttnI8KvWrite(plan, layer, pos, t, k.const_data_ptr(),
+                          v.const_data_ptr());
+        }
         return;
       }
     }
@@ -59,6 +178,10 @@ void FdKvWrite(const at::Tensor& kv_k, const at::Tensor& kv_v,
       const int64_t src = static_cast<int64_t>(n) * nkv * D;
       std::memcpy(kd + dst, ks + src, bytes);
       std::memcpy(vd + dst, vs + src, bytes);
+    }
+    if (plan != nullptr) {
+      FdAttnI8KvWrite(plan, layer, pos, t, k.const_data_ptr(),
+                      v.const_data_ptr());
     }
     return;
   }
@@ -705,6 +828,281 @@ void FdInitQkNormSuper(FdPlan* p) {
           "k=2048 ktab=2048 kn=2048\n",
           dir.c_str(), SuperName(k));
 }
+
+// Optional decode attention i8 path (KV pre-quantized once at write time +
+// device i8 QK/PV kernels).  env FLAGOS_S600_DEC_ATTN_I8=1 (default off);
+// scales come from the generated attn_i8_scales.h, optionally overridden by
+// FLAGOS_S600_ATTN_I8_SCALES=<file> (28 lines of "sQ sK sV").
+void FdInitAttnI8(FdPlan* p) {
+  const char* env = std::getenv("FLAGOS_S600_DEC_ATTN_I8");
+  if (env == nullptr || env[0] == '\0' || std::strcmp(env, "0") == 0) return;
+  if (!p->kv8 || p->n_heads != 16 || p->n_kv != 8 || p->head_dim != 128 ||
+      p->n_layers > S600_ATTN_I8_LAYERS) {
+    fprintf(stderr,
+            "FD_ATTN_I8: disabled (needs kv8, H=16, G=8, D=128, n_layers<=28; "
+            "got kv8=%d H=%d G=%d D=%d L=%d)\n",
+            p->kv8 ? 1 : 0, p->n_heads, p->n_kv, p->head_dim, p->n_layers);
+    return;
+  }
+  void* lib = LibraryHandle();
+  if (lib == nullptr) {
+    fprintf(stderr, "FD_ATTN_I8: disabled (libs600ops not loaded)\n");
+    return;
+  }
+  void* f_qk = dlsym(lib, "s600_tae_bmm_qk_i8_2term_dev");
+  void* f_pv = dlsym(lib, "s600_tae_bmm_pv_i8_2term_dev");
+  void* f_sm = dlsym(lib, "s600_own_softmax_heads_run");
+  const void* perm = dlsym(lib, "s600__tae_bmm_i8_qk_perm");
+  const void* cmap = dlsym(lib, "s600__tae_bmm_i8_qk2_cmap");
+  void* f_alloc = dlsym(lib, "hb_bpu_mem_alloc");
+  void* f_free = dlsym(lib, "hb_bpu_mem_free");
+  void* f_flush = dlsym(lib, "hb_bpu_mem_cache_flush");
+  void* f_memcpy = dlsym(lib, "hb_bpu_memcpy");
+  if (f_qk == nullptr || f_pv == nullptr || f_sm == nullptr || perm == nullptr ||
+      cmap == nullptr || f_alloc == nullptr || f_free == nullptr ||
+      f_flush == nullptr) {
+    fprintf(stderr,
+            "FD_ATTN_I8: disabled (missing symbols qk=%p pv=%p sm=%p perm=%p "
+            "cmap=%p alloc=%p free=%p flush=%p)\n",
+            f_qk, f_pv, f_sm, perm, cmap, f_alloc, f_free, f_flush);
+    return;
+  }
+  memcpy(p->ai8_sQ, s600_attn_i8_sQ, sizeof(p->ai8_sQ));
+  memcpy(p->ai8_sK, s600_attn_i8_sK, sizeof(p->ai8_sK));
+  memcpy(p->ai8_sV, s600_attn_i8_sV, sizeof(p->ai8_sV));
+  memcpy(p->ai8_limQ, s600_attn_i8_overflow_limit_Q, sizeof(p->ai8_limQ));
+  memcpy(p->ai8_limK, s600_attn_i8_overflow_limit_K, sizeof(p->ai8_limK));
+  memcpy(p->ai8_limV, s600_attn_i8_overflow_limit_V, sizeof(p->ai8_limV));
+  const char* senv = std::getenv("FLAGOS_S600_ATTN_I8_SCALES");
+  if (senv != nullptr && senv[0] != '\0') {
+    FILE* f = std::fopen(senv, "r");
+    if (f != nullptr) {
+      int n = 0;
+      float a = 0, b = 0, c = 0;
+      while (n < p->n_layers &&
+             std::fscanf(f, "%f %f %f", &a, &b, &c) == 3) {
+        p->ai8_sQ[n] = a;
+        p->ai8_sK[n] = b;
+        p->ai8_sV[n] = c;
+        p->ai8_limQ[n] = 32512.0f * a;
+        p->ai8_limK[n] = 32512.0f * b;
+        p->ai8_limV[n] = 32512.0f * c;
+        ++n;
+      }
+      std::fclose(f);
+      fprintf(stderr, "FD_ATTN_I8: loaded %d layers of scales from %s\n", n,
+              senv);
+    } else {
+      fprintf(stderr, "FD_ATTN_I8: cannot open scales %s (using header)\n",
+              senv);
+    }
+  }
+  auto alloc = reinterpret_cast<Ai8AllocFn>(f_alloc);
+  const size_t nblk_qk = static_cast<size_t>(p->n_layers) * 131072;
+  p->ai8_qk_b = reinterpret_cast<void*>(static_cast<uintptr_t>(alloc(nblk_qk, kAi8Cacheable)));
+  p->ai8_pv_b = reinterpret_cast<void*>(static_cast<uintptr_t>(alloc(nblk_qk, kAi8Cacheable)));
+  p->ai8_a_qk = reinterpret_cast<void*>(static_cast<uintptr_t>(alloc(65536, kAi8Cacheable)));
+  p->ai8_c_qk = reinterpret_cast<void*>(static_cast<uintptr_t>(alloc(196608, kAi8Cacheable)));
+  p->ai8_a_pv = reinterpret_cast<void*>(static_cast<uintptr_t>(alloc(49152, kAi8Cacheable)));
+  p->ai8_c_pv = reinterpret_cast<void*>(static_cast<uintptr_t>(alloc(393216, kAi8Cacheable)));
+  p->ai8_scores = reinterpret_cast<void*>(static_cast<uintptr_t>(alloc(16 * 256 * 4, kAi8Cacheable)));
+  p->ai8_probs = reinterpret_cast<void*>(static_cast<uintptr_t>(alloc(16 * 256 * 4, kAi8Cacheable)));
+  p->ai8_attn = reinterpret_cast<void*>(static_cast<uintptr_t>(alloc(16 * 128 * 2, kAi8Cacheable)));
+  if (!p->ai8_qk_b || !p->ai8_pv_b || !p->ai8_a_qk || !p->ai8_c_qk ||
+      !p->ai8_a_pv || !p->ai8_c_pv || !p->ai8_scores || !p->ai8_probs ||
+      !p->ai8_attn) {
+    fprintf(stderr, "FD_ATTN_I8: disabled (hb_bpu_mem_alloc failed)\n");
+    return;
+  }
+  std::memset(p->ai8_qk_b, 0, nblk_qk);
+  std::memset(p->ai8_pv_b, 0, nblk_qk);
+  std::memset(p->ai8_a_qk, 0, 65536);
+  std::memset(p->ai8_a_pv, 0, 49152);
+  std::memset(p->ai8_scores, 0, 16 * 256 * 4);
+  std::memset(p->ai8_probs, 0, 16 * 256 * 4);
+  p->ai8_overflow.assign(static_cast<size_t>(p->n_layers), 0);
+  p->ai8_warned.assign(static_cast<size_t>(p->n_layers), 0);
+  p->ai8_aq_stage.assign(65536, 0);
+  p->ai8_apv_stage.assign(49152, 0);
+  p->ai8_kl.assign(static_cast<size_t>(p->n_layers) * 8 * 64 * 128, 0);
+  p->ai8_sym_qk = f_qk;
+  p->ai8_sym_pv = f_pv;
+  p->ai8_sym_sm = f_sm;
+  p->ai8_sym_alloc = f_alloc;
+  p->ai8_sym_free = f_free;
+  p->ai8_sym_flush = f_flush;
+  p->ai8_sym_memcpy = f_memcpy;
+  p->ai8_qk_perm = static_cast<const uint8_t*>(perm);
+  p->ai8_qk2_cmap = static_cast<const int16_t(*)[3]>(cmap);
+  p->attn_i8_enabled = true;
+  fprintf(stderr,
+          "FD_ATTN_I8: enabled layers=%d qk_b=%zuB pv_b=%zuB a_qk=65536 c_qk="
+          "196608 a_pv=49152 c_pv=393216 (L<=64 nblk=1, cacheable)\n",
+          p->n_layers, nblk_qk, nblk_qk);
+}
+
+// One layer of the decode i8 attention path (L<=64, nblk=1): online per-step
+// Q scale + 4th (Qlo*Klo) correction term; QK -> scores, softmax, probs pack
+// -> PV -> f16 attn.  Writes p->dec_attn; returns false if Q is non-finite.
+bool FdAttnI8Step(FdPlan* p, int lay, int L, int Lpad, float* /*scores*/,
+                  float* /*probs*/, unsigned long long* out_qk_ns,
+                  unsigned long long* out_sm_ns, unsigned long long* out_pv_ns) {
+  using QkFn = int (*)(void*, int, int, const int8_t*, const int8_t*, float*);
+  using PvFn = int (*)(void*, int, int, const int8_t*, const int8_t*, float*);
+  using SmFn = int (*)(void*, const void*, void*, void*, int, int, int, int,
+                       double*);
+  auto fn_qk = reinterpret_cast<QkFn>(p->ai8_sym_qk);
+  auto fn_pv = reinterpret_cast<PvFn>(p->ai8_sym_pv);
+  auto fn_sm = reinterpret_cast<SmFn>(p->ai8_sym_sm);
+  const auto now = [] { return std::chrono::steady_clock::now(); };
+  auto since = [](std::chrono::steady_clock::time_point a,
+                  std::chrono::steady_clock::time_point b) {
+    return static_cast<unsigned long long>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
+  };
+  const float sK = p->ai8_sK[lay], sV = p->ai8_sV[lay];
+  auto* a_qk = static_cast<int8_t*>(p->ai8_a_qk);
+  auto* c_qk = reinterpret_cast<float*>(p->ai8_c_qk);
+  auto* a_pv = static_cast<int8_t*>(p->ai8_a_pv);
+  auto* c_pv = reinterpret_cast<float*>(p->ai8_c_pv);
+  auto* scores = reinterpret_cast<float*>(p->ai8_scores);
+  auto* probs = reinterpret_cast<float*>(p->ai8_probs);
+  const auto* b_qk = reinterpret_cast<const int8_t*>(p->ai8_qk_b) +
+                     static_cast<size_t>(lay) * 131072;
+  const auto* b_pv = reinterpret_cast<const int8_t*>(p->ai8_pv_b) +
+                     static_cast<size_t>(lay) * 131072;
+  // 0) online Q scale: amax over qn[2048] (per step/layer, no overflow)
+  const auto tq0 = now();
+  uint16_t qhost[2048];
+  std::memcpy(qhost, p->qn.const_data_ptr(), 4096);
+  const uint16_t* qh = qhost;
+  float qamax = 0.0f;
+  for (int i = 0; i < 2048; ++i) {
+    const float qx = FdH2F(qh[i]);
+    if (!(std::fabs(qx) <= qamax)) {
+      if (std::isnan(qx) || std::isinf(qx)) return false;
+      qamax = std::fabs(qx);
+    }
+  }
+  const float sQ = qamax > 0.0f ? qamax / 32512.0f : 1.0f;
+  // 1) Q: quantize qn [16,128] -> a_qk [2][16][M=16][128] (head order p)
+  uint8_t* aq = p->ai8_aq_stage.data();
+  for (int h = 0; h < 16; ++h) {
+    const int slot = p->ai8_qk_perm[h];
+    for (int d = 0; d < 128; ++d) {
+      int hi, lo;
+      FdQ2(FdH2F(qh[h * 128 + d]), sQ, &hi, &lo);
+      aq[(static_cast<size_t>(slot) * 16) * 128 + d] =
+          static_cast<uint8_t>(static_cast<int8_t>(hi));
+      aq[(static_cast<size_t>(16 + slot) * 16) * 128 + d] =
+          static_cast<uint8_t>(static_cast<int8_t>(lo));
+    }
+  }
+  std::memcpy(a_qk, aq, 65536);
+  FdAi8Clean(p, a_qk, 65536);
+  // 2) QK i8 kernel (M=16, row 0 valid)
+  const auto t1 = now();
+  {
+    std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+    const int rc = fn_qk(RuntimeContext(), 16, 1, a_qk, b_qk, c_qk);
+    TORCH_CHECK(rc == 0, "fd attn_i8: qk kernel failed (rc=", rc, ")");
+  }
+  FdAi8Inval(p, c_qk, 196608);
+  // 3) combine QK -> scores [16,Lpad] f32, with Qlo*Klo correction term
+  const int8_t* kl_base = p->ai8_kl.data() + static_cast<size_t>(lay) * 8 * 64 * 128;
+  for (int h = 0; h < 16; ++h) {
+    const int s0 = p->ai8_qk2_cmap[h][0], s1 = p->ai8_qk2_cmap[h][1],
+              s2 = p->ai8_qk2_cmap[h][2];
+    const float* cb0 = c_qk + static_cast<size_t>(s0) * 16 * 64;
+    const float* cb1 = c_qk + static_cast<size_t>(s1) * 16 * 64;
+    const float* cb2 = c_qk + static_cast<size_t>(s2) * 16 * 64;
+    const int8_t* ql = reinterpret_cast<const int8_t*>(
+        aq + (static_cast<size_t>(16 + p->ai8_qk_perm[h]) * 16) * 128);
+    const int g = h >> 1;
+    float* sc = scores + static_cast<size_t>(h) * Lpad;
+    for (int n = 0; n < L; ++n) {
+      const double o0 = cb0[n], o1 = cb1[n], o2 = cb2[n];
+      const int8_t* kl_n = kl_base + (static_cast<size_t>(g) * 64 + n) * 128;
+      int32_t ll = 0;
+      for (int d = 0; d < 128; ++d) {
+        ll += static_cast<int32_t>(ql[d]) * static_cast<int32_t>(kl_n[d]);
+      }
+      sc[n] = static_cast<float>(
+          (65536.0 * o0 + 256.0 * (o1 + o2) + static_cast<double>(ll)) *
+          (sQ * sK * p->scale));
+    }
+  }
+  FdAi8Clean(p, scores, static_cast<size_t>(16) * Lpad * sizeof(float));
+  const auto t2 = now();
+  // 4) softmax (existing own T=1 H=16 heads task)
+  {
+    std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+    const int rc = fn_sm(RuntimeContext(), scores, probs,
+                         p->pf_sm_param.data_ptr<float>(), 1, 16, L, L - 1,
+                         nullptr);
+    TORCH_CHECK(rc == 0, "fd attn_i8: heads softmax failed (rc=", rc,
+                ") L=", L);
+  }
+  FdAi8Inval(p, probs, static_cast<size_t>(16) * Lpad * sizeof(float));
+  const auto t3 = now();
+  // 5) probs 2-term per-row + pack a_pv [48][16][64] (rows >= L zero)
+  uint8_t* apv = p->ai8_apv_stage.data();
+  std::memset(apv, 0, 49152);
+  float pscale[16];
+  for (int h = 0; h < 16; ++h) {
+    const float* pr = probs + static_cast<size_t>(h) * Lpad;
+    float pmax = 0.0f;
+    for (int n = 0; n < L; ++n) {
+      if (pr[n] > pmax) pmax = pr[n];
+    }
+    const float srow = pmax > 0.0f ? pmax / 32512.0f : 1.0f;
+    pscale[h] = srow;
+    for (int n = 0; n < L; ++n) {
+      int hi, lo;
+      FdQ2(pr[n], srow, &hi, &lo);
+      apv[(static_cast<size_t>(3 * h + 0) * 16) * 64 + n] =
+          static_cast<uint8_t>(static_cast<int8_t>(hi));
+      apv[(static_cast<size_t>(3 * h + 1) * 16) * 64 + n] =
+          static_cast<uint8_t>(static_cast<int8_t>(hi));
+      apv[(static_cast<size_t>(3 * h + 2) * 16) * 64 + n] =
+          static_cast<uint8_t>(static_cast<int8_t>(lo));
+    }
+  }
+  std::memcpy(a_pv, apv, 49152);
+  FdAi8Clean(p, a_pv, 49152);
+  // 6) PV i8 kernel
+  const auto t4 = now();
+  {
+    std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+    const int rc = fn_pv(RuntimeContext(), 16, 1, a_pv, b_pv, c_pv);
+    TORCH_CHECK(rc == 0, "fd attn_i8: pv kernel failed (rc=", rc, ")");
+  }
+  FdAi8Inval(p, c_pv, 393216);
+  // 7) combine PV -> f16 attn out [16,128] (cacheable dst, then copy)
+  uint16_t* out = reinterpret_cast<uint16_t*>(p->ai8_attn);
+  for (int h = 0; h < 16; ++h) {
+    const float* c0 = c_pv + static_cast<size_t>(3 * h + 0) * 16 * 128;
+    const float* c1 = c_pv + static_cast<size_t>(3 * h + 1) * 16 * 128;
+    const float* c2 = c_pv + static_cast<size_t>(3 * h + 2) * 16 * 128;
+    for (int d = 0; d < 128; ++d) {
+      const double acc = 65536.0 * c0[d] + 256.0 * (c1[d] + c2[d]);
+      out[h * 128 + d] = FdF2H(static_cast<float>(acc * pscale[h] * sV));
+    }
+  }
+  FdAi8Clean(p, p->ai8_attn, 4096);
+  if (p->ai8_sym_memcpy != nullptr) {
+    reinterpret_cast<Ai8MemcpyFn>(p->ai8_sym_memcpy)(
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p->dec_attn.data_ptr())),
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p->ai8_attn)), 4096, 0);
+  } else {
+    std::memcpy(p->dec_attn.data_ptr(), p->ai8_attn, 4096);
+  }
+  const auto t5 = now();
+  *out_qk_ns += since(tq0, t1) + since(t1, t2);
+  *out_sm_ns += since(t2, t3);
+  *out_pv_ns += since(t3, t4) + since(t4, t5);
+  return true;
+}
 }  // namespace
 
 FdPlan* FdCreate(std::vector<at::Tensor> const& flat,
@@ -927,10 +1325,17 @@ FdPlan* FdCreate(std::vector<at::Tensor> const& flat,
     }
   }
   FdInitQkNormSuper(p);
+  FdInitAttnI8(p);
   return p;
 }
 
-void FdReset(FdPlan* p) { if (p) p->position = 0; }
+void FdReset(FdPlan* p) {
+  if (!p) return;
+  p->position = 0;
+  if (p->attn_i8_enabled) {
+    std::fill(p->ai8_overflow.begin(), p->ai8_overflow.end(), 0);
+  }
+}
 void FdGetStats(FdPlan* p, unsigned long long out[5]) {
   if (!p) return;
   out[0] = p->stat_steps; out[1] = p->stat_total_ns;
@@ -964,6 +1369,25 @@ void FdDestroy(FdPlan* p) {
   if (p->qkn_kern != nullptr) {
     SuperFree(p->qkn_kern);
     p->qkn_kern = nullptr;
+  }
+  if (p->attn_i8_enabled && p->ai8_sym_free != nullptr) {
+    auto fr = reinterpret_cast<Ai8FreeFn>(p->ai8_sym_free);
+    auto release = [&](void*& ptr) {
+      if (ptr != nullptr) {
+        fr(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr)));
+        ptr = nullptr;
+      }
+    };
+    release(p->ai8_qk_b);
+    release(p->ai8_pv_b);
+    release(p->ai8_a_qk);
+    release(p->ai8_c_qk);
+    release(p->ai8_a_pv);
+    release(p->ai8_c_pv);
+    release(p->ai8_scores);
+    release(p->ai8_probs);
+    release(p->ai8_attn);
+    p->attn_i8_enabled = false;
   }
   for (auto* k : p->super_owned) SuperFree(k);
   p->super_owned.clear();
@@ -1019,6 +1443,7 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
                      qkn_ns = 0, super_ns = 0, super_dev_ns = 0;
   unsigned long long super_calls = 0;
   unsigned long long qkn_calls = 0, qkn_dev_ns = 0;
+  unsigned long long ai8_used = 0, ai8_fb = 0;
   auto lap = [&](unsigned long long& acc,
                  std::chrono::steady_clock::time_point& t) {
     const auto n = tnow();
@@ -1061,7 +1486,7 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
     lap(qkn_ns, tm);
     auto tkv0 = std::chrono::steady_clock::now();
     FdKvWrite(p->kv_k, p->kv_v, p->kn, p->v, p->n_rep, p->n_kv, lay,
-              p->position, 1, p->kv8);
+              p->position, 1, p->kv8, p);
     kv_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - tkv0).count();
     const int dec_L = p->position + 1;
@@ -1120,7 +1545,17 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
           dev_lpad = 0;
         }
       }
-      if (dev_lpad > 0) {
+      bool used_i8 = false;
+      if (p->attn_i8_enabled && dev_lpad > 0 && dec_L <= 64 &&
+          p->n_heads == 16 && p->n_kv == 8 && !p->ai8_overflow[lay]) {
+        used_i8 = FdAttnI8Step(p, lay, dec_L, dev_lpad, scores, probs, &qk_ns,
+                               &sm_ns, &pv_ns);
+      }
+      if (used_i8) {
+        attn_out = p->dec_attn;
+        if (p->attn_i8_enabled) ++ai8_used;
+      } else if (dev_lpad > 0) {
+        if (p->attn_i8_enabled) ++ai8_fb;
         {
           std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
           const int rc = qk_dev(RuntimeContext(), dec_L, dev_lpad,
@@ -1149,6 +1584,7 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
         lap(pv_ns, tq);
         attn_out = p->dec_attn;
       } else {
+        if (p->attn_i8_enabled) ++ai8_fb;
         using QkFn = int (*)(void*, int, const void*, const void*, int, float,
                              void*);
         using PvFn = int (*)(void*, int, const void*, const void*, int, void*);
@@ -1185,6 +1621,24 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
                  p->attn, dec_L, p->n_kv, 2LL * p->max_seq * p->head_dim,
                  p->scale);
       lap(qk_ns, tq);
+    }
+    if (p->kv8 && lay == 0 && p->position == 8) {
+      if (const char* ad = std::getenv("FLAGOS_S600_AI8_DUMP"); ad != nullptr) {
+        auto wr = [&](const char* nm, const void* ptr, size_t n) {
+          const std::string path = std::string(ad) + "/" + nm;
+          FILE* f = std::fopen(path.c_str(), "wb");
+          if (f != nullptr) { std::fwrite(ptr, 1, n, f); std::fclose(f); }
+        };
+        const int dl = 256;
+        wr("scores_l0.bin", p->dec_scores.data_ptr(), 16ull * dl * 4);
+        wr("probs_l0.bin", p->dec_probs.data_ptr(), 16ull * dl * 4);
+        wr("attn_l0.bin", attn_out.const_data_ptr(), 16ull * 128 * 2);
+        const float* sc = p->dec_scores.data_ptr<float>();
+        const float* pr = p->dec_probs.data_ptr<float>();
+        fprintf(stderr, "FD_AI8_DUMP lay0 i8=%d s[0..3]=%.5g %.5g %.5g %.5g p[0..3]=%.5g %.5g %.5g %.5g\n",
+                (p->attn_i8_enabled && !p->ai8_overflow[lay]) ? 1 : 0,
+                sc[0], sc[1], sc[2], sc[3], pr[0], pr[1], pr[2], pr[3]);
+      }
     }
     // Supertask smoke test: run layer 0's prebuilt task once, print timing,
     // and keep the legacy path unchanged (tokens stay correct).
@@ -1337,6 +1791,8 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
     p->dec_super_ns += super_ns;
     p->dec_super_dev_ns += super_dev_ns;
     p->dec_super_calls += super_calls;
+    p->dec_ai8_used += ai8_used;
+    p->dec_ai8_fb += ai8_fb;
     p->dec_qkn_calls += qkn_calls;
     p->dec_qkn_dev_ns += qkn_dev_ns;
     const char* dsenv = std::getenv("FLAGOS_S600_FD_SPLIT");
@@ -1345,7 +1801,7 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
               "FD_DEC_SPLIT mm=%.2f qk=%.2f sm=%.2f pv=%.2f rms=%.2f "
               "qkn=%.2f silu=%.2f lm=%.2f kv=%.2f embed=%.2f argmax=%.2f "
               "sup=%.2f sup_dev=%.2f sup_host=%.2f sup_calls=%llu "
-              "qkn_dev=%.2f qkn_calls=%llu "
+              "qkn_dev=%.2f qkn_calls=%llu ai8=%llu/%llu "
               "total=%.2f\n",
               mm_ns / 1e6, qk_ns / 1e6, sm_ns / 1e6, pv_ns / 1e6,
               rms_ns / 1e6, qkn_ns / 1e6, silu_ns / 1e6, lm_ns / 1e6,
@@ -1357,6 +1813,7 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
               super_calls,
               qkn_dev_ns / 1e6,
               qkn_calls,
+              ai8_used, ai8_used + ai8_fb,
               static_cast<double>(p->stat_total_ns) /
                   static_cast<double>(p->stat_steps) / 1e6);
     }
@@ -1541,7 +1998,7 @@ int64_t FdPrefill(FdPlan* p, const at::Tensor& ids16) {
     auto tkv0 = std::chrono::steady_clock::now();
     if (use_tm8) {
       FdKvWrite(p->kv_k, p->kv_v, p->pf_kn, p->pf_v, p->n_rep, p->n_kv, lay,
-                static_cast<int>(pos), static_cast<int>(T), true);
+                static_cast<int>(pos), static_cast<int>(T), true, p);
     } else {
       at::Tensor k_hm = kn3.transpose(0, 1).contiguous();
       at::Tensor v_hm = v3.transpose(0, 1).contiguous();

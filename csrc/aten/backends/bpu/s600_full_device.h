@@ -110,6 +110,38 @@ struct FdPlan {
                              dec_super_ns = 0, dec_super_dev_ns = 0;
   unsigned long long dec_super_calls = 0;
   unsigned long long dec_qkn_calls = 0, dec_qkn_dev_ns = 0;
+  // Decode attention with pre-quantized KV + device i8 QK/PV
+  // (env FLAGOS_S600_DEC_ATTN_I8=1, default off).  Requires kv8 and
+  // n_heads/n_kv/head_dim = 16/8/128; L<=64 uses nblk=1, overflow/L>64 falls
+  // back to the f16 KV path.
+  bool attn_i8_enabled = false;
+  // Cacheable BPU buffers (hb_bpu_mem_alloc BPU_CACHEABLE): host writes/reads
+  // hit cache and are flushed with hb_bpu_mem_cache_flush.
+  void* ai8_qk_b = nullptr;  // [n_layers][2][8][128][64] int8
+  void* ai8_pv_b = nullptr;  // [n_layers][2][8][64][128] int8
+  void* ai8_a_qk = nullptr;  // 65536 B
+  void* ai8_c_qk = nullptr;  // 196608 B (f32 48*16*64)
+  void* ai8_a_pv = nullptr;  // 49152 B
+  void* ai8_c_pv = nullptr;  // 393216 B (f32 48*16*128)
+  void* ai8_scores = nullptr;  // 16*256 f32
+  void* ai8_probs = nullptr;   // 16*256 f32
+  void* ai8_attn = nullptr;    // 2048 f16
+  std::vector<uint8_t> ai8_overflow;  // per layer: f16 fallback
+  std::vector<uint8_t> ai8_warned;    // per layer: overflow logged once
+  std::vector<uint8_t> ai8_aq_stage, ai8_apv_stage;  // host staging
+  std::vector<int8_t> ai8_kl;  // host copy of K low-term: [lay][g][n][d]
+  void* ai8_sym_qk = nullptr;
+  void* ai8_sym_pv = nullptr;
+  void* ai8_sym_sm = nullptr;
+  void* ai8_sym_alloc = nullptr;
+  void* ai8_sym_free = nullptr;
+  void* ai8_sym_flush = nullptr;
+  void* ai8_sym_memcpy = nullptr;
+  const uint8_t* ai8_qk_perm = nullptr;
+  const int16_t (*ai8_qk2_cmap)[3] = nullptr;
+  float ai8_sQ[28] = {}, ai8_sK[28] = {}, ai8_sV[28] = {};
+  float ai8_limQ[28] = {}, ai8_limK[28] = {}, ai8_limV[28] = {};
+  unsigned long long dec_ai8_used = 0, dec_ai8_fb = 0;
 };
 FLAGOS_EXPORT FdPlan* FdCreate(std::vector<at::Tensor> const& flat,
                               std::vector<std::vector<at::Tensor>> const& qtab,
