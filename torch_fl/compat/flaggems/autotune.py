@@ -618,7 +618,7 @@ _TUNING_MODULE_PATCHED = "_flagos_tune_space_runtime"
 
 
 def patch_tune_space(accelerator: str):
-    """Keep MUSA dot configurations within the device's shared-memory limit.
+    """Bound small PPU searches and fit MUSA dot tiles to shared memory.
 
     FlagGems 5.5 can catch a rejected candidate and continue tuning, so a
     successful return no longer implies the declared space was safe. Fit FP64
@@ -640,12 +640,17 @@ def patch_tune_space(accelerator: str):
     # swallowed into "this build is not MUSA" -- the patches below are the ones
     # whose failures are best-effort, and a test holding a stub in
     # ``sys.modules`` has to see that they ran.
-    if platform_for(accelerator) != "musa":
+    if platform_for(accelerator) not in ("musa", "ppu"):
         return
 
     try:
         libentry = importlib.import_module("flag_gems.utils.libentry")
         libtuner = libentry.LibTuner
+        if platform_for(accelerator) == "ppu":
+            from .ppu_tuning import patch_small_mm
+
+            patch_small_mm(libtuner)
+            return
 
         # Every policy subclass gets its own copy of ``LibTuner.run`` at class
         # creation (``LibTuner.register`` builds one per ``libtuner`` call), and
@@ -689,7 +694,7 @@ def refresh_tune_space(accelerator: str) -> None:
     a reload may replace. It is a no-op until ``flag_gems.runtime`` and
     ``flag_gems.ops`` are both imported. See ``patch_tune_space``.
     """
-    if platform_for(accelerator) != "musa":
+    if platform_for(accelerator) not in ("musa", "ppu"):
         return
     if "flag_gems.utils.libentry" not in sys.modules:
         return
