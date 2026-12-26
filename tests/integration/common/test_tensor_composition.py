@@ -500,6 +500,10 @@ def test_reflection_pad_preserves_values_from_a_strided_input(spatial_dims, all_
     [
         pytest.param((2, 3, 4), (1, 1, 2, 2), -1.0, id="negative-fill"),
         pytest.param((3, 5, 7), (1, 2, 0, 1), 0.5, id="positive-fill"),
+        pytest.param((1, 16, 242, 128), (0, 0, 0, 14), 0.0, id="sequence"),
+        pytest.param((1, 16, 242), (0, 14), 0.0, id="sequence-vector"),
+        pytest.param((2, 3, 5, 7), (1, 2, 3, 4), 0.0, id="asymmetric"),
+        pytest.param((2, 3, 5, 7), (-1, 2, 0, -1), 0.0, id="crop-and-pad"),
     ],
 )
 def test_constant_pad_nd_non_power_of_two_rows(shape, pad, value):
@@ -510,6 +514,7 @@ def test_constant_pad_nd_non_power_of_two_rows(shape, pad, value):
     assert actual.device == device.device
     assert actual.dtype == expected.dtype
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
 
 
 @pytest.mark.anyplatform
