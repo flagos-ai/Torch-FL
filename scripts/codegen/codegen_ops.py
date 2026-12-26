@@ -1762,7 +1762,7 @@ def gen_flaggems_python_kernel(
                 "any.dims": ("dim", "keepdim"),
             }[op]
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN)\n"
+                "#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(USE_ASCEND)\n"
                 "  if (self.numel() == 0) {\n"
                 f"    auto mask = at::native::make_dim_mask({dims}, self.dim(), true);\n"
                 f"    auto shape = at::native::shape_from_dim_mask(self, mask, {keep});\n"
@@ -3273,6 +3273,15 @@ def gen_flaggems_python_kernel(
         ret_line = "" if ret_type == "void" else f"\n  return {self_name};"
         copy_back = f"{self_name}.copy_(result);"
         if op == "add_.Tensor":
+            layout_prelude += """\
+#if defined(USE_ASCEND)
+  if (!self.sizes().equals(other.sizes())) {
+    auto shape = at::infer_size_dimvector(self.sizes(), other.sizes());
+    TORCH_CHECK(self.sizes().equals(shape), "output with shape ", self.sizes(),
+                " doesn't match the broadcast shape ", shape);
+  }
+#endif
+"""
             # The published add_ host writes into its out0 tensor and returns it.
             copy_back = f"if (!result.is_same({self_name})) {copy_back}"
         body = f"  auto result = {gen_call};\n  {copy_back}{ret_line}"

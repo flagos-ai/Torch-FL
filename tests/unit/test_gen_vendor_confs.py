@@ -1042,9 +1042,9 @@ def test_optional_routes_require_a_platform_implementation(platform, route):
         g._validate_optional_routes("hygon", routes, {"mm"}, {"mm"})
 
 
-def test_ascend_native_nll_backward_uses_registered_aclnn():
+@pytest.mark.parametrize("op", ["nll_loss_backward", "amin", "amax"])
+def test_ascend_wheels_use_registered_aclnn(op):
     ordinary = g.build_all(CONF_DIR)["ascend"][1]
     native = g.native_host_routes("ascend", ordinary)
-    assert ordinary["nll_loss_backward"].split()[0] == "flaggems"
-    assert native["nll_loss_backward"] == "ascend"
-    assert "nll_loss_backward" in g.vendor_native_ops("ascend")
+    assert ordinary[op] == native[op] == "ascend"
+    assert op in g.vendor_native_ops("ascend")

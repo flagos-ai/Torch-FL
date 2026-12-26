@@ -1460,6 +1460,12 @@ def flaggems_functional_out_adapters(platform: str, functional_ops: set) -> set:
 # (5.4.0.dev0) + flagtree 0.6.1+enflame3.6.
 NATIVE_TRITON_GAPS = {
     "ascend": {
+        # The published NLL backward fails during Ascend MLIR lowering.
+        "nll_loss_backward",
+        # The published reductions mishandle scalar axes and empty dimension
+        # lists. ACLNN also preserves bool and large integer minima.
+        "amax",
+        "amin",
         "remainder.Scalar",
         "remainder.Tensor",
         "logit",
@@ -2828,8 +2834,6 @@ ASCEND_NATIVE_HOST_ACLNN = frozenset(
         "masked_fill.Tensor",
         "max.dim",
         "mean.dim",
-        # The published Triton backward fails during Ascend Linalg lowering.
-        "nll_loss_backward",
         "rsqrt",
         "scalar_tensor",
         "silu",
