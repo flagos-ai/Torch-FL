@@ -1915,6 +1915,13 @@ at::Tensor & CumprodInplaceKernelPython(at::Tensor & self, int64_t dim, ::std::o
 
 static TypedSourceSlot CumsumFnSource("aten::cumsum", "flag_gems.cumsum", "8e0ce56892211b8ae4c029176228ab696b8b49d5573336e31758cbf1a888cb69", "{\"abi\": \"8e0ce56892211b8ae4c029176228ab696b8b49d5573336e31758cbf1a888cb69\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": \"dtype\", \"type\": \"::std::optional<at::ScalarType>\"}], \"host\": \"flag_gems.cumsum\", \"op\": \"aten::cumsum\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor CumsumKernelPython(const at::Tensor & self, int64_t dim, ::std::optional<at::ScalarType> dtype) {
+#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (self.dim() == 1 && self.is_contiguous() && !self.is_neg() &&
+      self.numel() <= 1024 * 1024 && self.scalar_type() == at::kLong &&
+      (dim == 0 || dim == -1) && dtype.value_or(at::kLong) == at::kLong) {
+    return CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.prefix", {self});
+  }
+#endif
   auto result = CumsumFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.cumsum", {self, dim}, {PyKwarg{"dtype", dtype.has_value() ? c10::IValue(static_cast<int64_t>(*dtype)) : c10::IValue(), /*is_dtype=*/true, /*is_none=*/!dtype.has_value()}}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const ::std::optional<at::ScalarType>&>(dtype));
   UnboxToFlagos(result);
   return result;
@@ -1922,6 +1929,17 @@ at::Tensor CumsumKernelPython(const at::Tensor & self, int64_t dim, ::std::optio
 
 static TypedSourceSlot CumsumOutFnSource("aten::cumsum.out", "flag_gems.cumsum_out", "f4680d0023282c097a38b2d5035c4f0b8296818035fe00a088086eb49996afc1", "{\"abi\": \"f4680d0023282c097a38b2d5035c4f0b8296818035fe00a088086eb49996afc1\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": \"dtype\", \"type\": \"::std::optional<at::ScalarType>\"}, {\"keyword\": \"out\", \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.cumsum_out\", \"op\": \"aten::cumsum.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & CumsumOutKernelPython(const at::Tensor & self, int64_t dim, ::std::optional<at::ScalarType> dtype, at::Tensor & out) {
+#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (self.dim() == 1 && self.is_contiguous() && !self.is_neg() &&
+      self.numel() <= 1024 * 1024 && self.scalar_type() == at::kLong &&
+      (dim == 0 || dim == -1) && dtype.value_or(at::kLong) == at::kLong &&
+      out.device() == self.device() && out.scalar_type() == at::kLong &&
+      out.sizes().equals(self.sizes()) && out.is_contiguous() && !out.is_neg()) {
+    at::assert_no_partial_overlap(out, self);
+    CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.prefix", {self, out});
+    return out;
+  }
+#endif
   CumsumOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.cumsum_out", {self, dim}, {PyKwarg{"dtype", dtype.has_value() ? c10::IValue(static_cast<int64_t>(*dtype)) : c10::IValue(), /*is_dtype=*/true, /*is_none=*/!dtype.has_value()}, PyKwarg{"out", out}}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const ::std::optional<at::ScalarType>&>(dtype), static_cast<const at::Tensor&>(out));
   return out;
 }
@@ -4529,6 +4547,12 @@ at::Tensor NonzeroKernelPython(const at::Tensor & self) {
 #if defined(USE_DCU) || defined(USE_MUSA)
   if (self.numel() == 0) return at::empty({0, self.dim()}, self.options().dtype(at::kLong));
 #endif
+#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (self.dim() == 1 && self.is_contiguous() && self.scalar_type() == at::kBool &&
+      self.numel() <= 1024 * 1024) {
+    return CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.compact", {self});
+  }
+#endif
   auto result = NonzeroFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.nonzero", {self}); }, static_cast<const at::Tensor&>(self));
   UnboxToFlagos(result);
   return result;
@@ -5023,6 +5047,11 @@ at::Tensor & RenormInplaceKernelPython(at::Tensor & self, const at::Scalar & p, 
 
 static TypedSourceSlot RepeatInterleaveTensorFnSource("aten::repeat_interleave.Tensor", "flag_gems.repeat_interleave_tensor", "f7b9c2a92fe37006ab6e05b1b6c9496a13b42b178619a40f4fe19a55baed6fbf", "{\"abi\": \"f7b9c2a92fe37006ab6e05b1b6c9496a13b42b178619a40f4fe19a55baed6fbf\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"output_size\", \"type\": \"::std::optional<int64_t>\"}], \"host\": \"flag_gems.repeat_interleave_tensor\", \"op\": \"aten::repeat_interleave.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor RepeatInterleaveTensorKernelPython(const at::Tensor & repeats, ::std::optional<int64_t> output_size) {
+#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)
+  auto expanded = CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_indexing.repeat_interleave", {repeats, output_size});
+  TORCH_CHECK(expanded.device() == repeats.device(), "repeat_interleave changed the input device");
+  return expanded;
+#endif
 #if defined(USE_KUNLUNXIN)
   const auto dense_input = repeats.contiguous();
 #else

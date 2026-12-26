@@ -45,7 +45,12 @@
 #include <c10/core/ScalarType.h>
 #include <c10/util/Optional.h>
 #include "common.h"
-#if defined(USE_MACA) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON) && !defined(FLAGOS_NATIVE_HOSTS)
+#define FLAGOS_HYGON_VECTOR_INDEX
+#include <ATen/native/CPUFallback.h>
+#include "route.h"
+#endif
+#if (defined(USE_MACA) && defined(FLAGOS_FLAGGEMS_PYTHON)) || defined(FLAGOS_HYGON_VECTOR_INDEX)
 #include "backends/flagos/python_op_caller.h"
 #endif
 #include "index_bounds.h"
@@ -1459,6 +1464,57 @@ at::Tensor& DeviceComplexOut(
 }
 #endif
 
+#if defined(FLAGOS_HYGON_VECTOR_INDEX)
+// The ordinary wheel specializes a single integer index or boolean mask.
+// Mixed-device and multi-axis selection retain the existing fallback policy.
+bool CanIndexVector(const at::Tensor& self, const at::Tensor& index, bool allow_mask = false) {
+  if (!index.defined() || index.dim() != 1 ||
+      self.device() != index.device() || self.layout() != at::kStrided ||
+      index.layout() != at::kStrided || self.is_neg() || index.is_neg() ||
+      (index.scalar_type() != at::kLong && index.scalar_type() != at::kInt &&
+       !(allow_mask && index.scalar_type() == at::kBool && self.is_contiguous() &&
+         index.is_contiguous() && index.numel() == self.numel() && self.numel() <= 1024 * 1024))) {
+    return false;
+  }
+  const auto dtype = self.scalar_type();
+  return dtype == at::kLong || dtype == at::kInt || dtype == at::kFloat ||
+      dtype == at::kHalf || dtype == at::kBFloat16 || dtype == at::kDouble;
+}
+
+at::Tensor IndexVector(const at::Tensor& self, const at::Tensor& index,
+                       int64_t dim, bool wrap) {
+  using namespace at::native::flagos;
+  std::optional<RouteEvent> event;
+  if (RouteStatsEnabled()) {
+    event.emplace(wrap ? "index.Tensor" : "index_select", "hygon", "hygon", "direct");
+  }
+  auto result = index.scalar_type() == at::kBool
+      ? CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.compact", {index, self})
+      : CallPythonOp_Generic(
+            "torch_fl.compat.flaggems.hygon_indexing.vector_index", {self, index, dim, wrap});
+  TORCH_CHECK(result.device() == self.device(), "indexing changed the input device");
+  return result;
+}
+
+at::Tensor HygonIndexSelect(const at::Tensor& self, int64_t dim, const at::Tensor& index) {
+  if ((self.dim() == 1 || self.dim() == 2) && CanIndexVector(self, index)) {
+    return IndexVector(self, index, at::maybe_wrap_dim(dim, self.dim()), false);
+  }
+  return at::native::call_fallback_fn<
+      &at::native::flagos::cpu_fallback, at::_ops::index_select>::call(self, dim, index);
+}
+
+at::Tensor HygonIndexTensor(
+    const at::Tensor& self, const c10::List<std::optional<at::Tensor>>& indices) {
+  if (self.dim() == 1 && indices.size() == 1) {
+    const auto index = indices.get(0);
+    if (index && CanIndexVector(self, *index, true)) return IndexVector(self, *index, 0, true);
+  }
+  return at::native::call_fallback_fn<
+      &at::native::flagos::cpu_fallback, at::_ops::index_Tensor>::call(self, indices);
+}
+#endif
+
 bool HasCompatibleShallowCopyType(
     const at::Tensor& self, const at::Tensor& from) {
   const auto self_keys = self.key_set();
@@ -1610,7 +1666,10 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   // Hygon's Native Host driver binds the FlagGems launches to the active stream.
   m.impl("equal", WrapperEqual);
 #endif
-#if defined(FLAGOS_ACCEL_CUDA) || \
+#if defined(FLAGOS_HYGON_VECTOR_INDEX)
+  m.impl("index.Tensor", HygonIndexTensor);
+  m.impl("index_select", HygonIndexSelect);
+#elif defined(FLAGOS_ACCEL_CUDA) || \
     (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS))
   m.impl("index.Tensor_out", DeviceAdvancedIndexOut);
   m.impl("index_select", DeviceIndexSelect);

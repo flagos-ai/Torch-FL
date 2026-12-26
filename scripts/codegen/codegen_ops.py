@@ -1853,10 +1853,39 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        if op in ("cumsum", "cumsum.out"):
+            destination = ""
+            call = '    return CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.prefix", {self});\n'
+            if op == "cumsum.out":
+                destination = (
+                    " &&\n"
+                    "      out.device() == self.device() && out.scalar_type() == at::kLong &&\n"
+                    "      out.sizes().equals(self.sizes()) && out.is_contiguous() && !out.is_neg()"
+                )
+                call = (
+                    "    at::assert_no_partial_overlap(out, self);\n"
+                    '    CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.prefix", {self, out});\n'
+                    "    return out;\n"
+                )
+            prelude += (
+                "#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (self.dim() == 1 && self.is_contiguous() && !self.is_neg() &&\n"
+                "      self.numel() <= 1024 * 1024 && self.scalar_type() == at::kLong &&\n"
+                f"      (dim == 0 || dim == -1) && dtype.value_or(at::kLong) == at::kLong{destination}) {{\n"
+                f"{call}"
+                "  }\n"
+                "#endif\n"
+            )
         if op == "nonzero":
             prelude += (
                 "#if defined(USE_DCU) || defined(USE_MUSA)\n"
                 "  if (self.numel() == 0) return at::empty({0, self.dim()}, self.options().dtype(at::kLong));\n"
+                "#endif\n"
+                "#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  if (self.dim() == 1 && self.is_contiguous() && self.scalar_type() == at::kBool &&\n"
+                "      self.numel() <= 1024 * 1024) {\n"
+                '    return CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.compact", {self});\n'
+                "  }\n"
                 "#endif\n"
             )
         if op == "any.dims":
@@ -2990,6 +3019,14 @@ def gen_flaggems_python_kernel(
             "#endif\n"
         )
         layout_names["self"] = "reduction_input"
+    if op == "repeat_interleave.Tensor":
+        layout_prelude += (
+            "#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)\n"
+            '  auto expanded = CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_indexing.repeat_interleave", {repeats, output_size});\n'
+            '  TORCH_CHECK(expanded.device() == repeats.device(), "repeat_interleave changed the input device");\n'
+            "  return expanded;\n"
+            "#endif\n"
+        )
     if op in ("repeat_interleave.Tensor", "silu"):
         # The Kunlunxin kernels read flat offsets, including for column views
         # and convolution outputs sliced to remove right padding.
