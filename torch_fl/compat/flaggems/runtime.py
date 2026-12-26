@@ -334,6 +334,11 @@ def configure_vendor(accelerator: str, flagos) -> None:
                 patch_iluvatar_flag_gems_device_name()
             except Exception:
                 pass
+            from torch_fl.compile.iluvatar_masked_reductions import (
+                patch_iluvatar_masked_reductions,
+            )
+
+            patch_iluvatar_masked_reductions()
         return
 
     # --- Generic NVIDIA CUDA branch (default) ---

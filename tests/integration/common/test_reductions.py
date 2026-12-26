@@ -32,6 +32,21 @@ OPERATORS = {"argmin": "argmin", "max": "max.dim", "min": "min.dim"}
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("op", [torch.sum, torch.softmax, torch.log_softmax])
+def test_four_row_non_inner_reduction(op):
+    # Four interpolation weights per token in the vision position embedding.
+    rng = torch.Generator().manual_seed(617)
+    host = torch.randn(556, 4, 1024, generator=rng).bfloat16()
+    data = host.to(DEVICE)
+    expected = op(host.double(), dim=1).bfloat16()
+    first = op(data, dim=1)
+    assert first.device == data.device
+    torch.testing.assert_close(first.cpu(), expected, rtol=0.016, atol=0.004)
+    for _ in range(3):
+        torch.testing.assert_close(op(data, dim=1), first, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("width,k", [(100, 100), (100, 7), (128, 128), (257, 65)])
 @pytest.mark.parametrize("largest", [True, False])
 def test_topk_infinite_ties_use_real_indices(width, k, largest):
