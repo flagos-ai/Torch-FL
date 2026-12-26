@@ -180,6 +180,9 @@ at::Tensor PadMatmulContractDim(const at::Tensor& operand, bool is_rhs,
 // with the same small K. See TritonMinDotContractExtent above.
 bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs);
 
+// ATen's logical AND identity for reductions of a dense empty tensor.
+at::Tensor EmptyAll(const at::Tensor& self, at::OptionalIntArrayRef dims,
+                    bool keepdim);
 // Device composition for the ATen fused LSTM cell workspace contract.
 std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellForward(
     const at::Tensor& input_gates, const at::Tensor& hidden_gates,
