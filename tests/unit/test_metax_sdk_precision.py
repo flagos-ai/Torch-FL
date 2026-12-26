@@ -35,8 +35,8 @@ def sdk(tmp_path, monkeypatch):
     catalog = {"policy": {"vendor": "metax"}, "policy_sha256": "validated"}
     libraries = {"mcblas": str(library)}
     versions = {
-        "flag_gems": "5.5.0rc1.post20261218",
-        "flagtree": "0.8.0rc1.post20261217+metax3.6",
+        "flag_gems": "5.5.0rc1.post20261226",
+        "flagtree": "0.8.0rc1.post20261226+metax3.6",
     }
     manifest = {
         **copy.deepcopy(catalog),

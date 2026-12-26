@@ -55,6 +55,10 @@ def test_published_source_metadata_guard_preserves_unrestricted_selections(tmp_p
 #include <cstdint>
 #include <cassert>
 namespace c10 {
+struct GradMode {
+  inline static bool enabled=true;
+  static bool is_enabled() {return enabled;}
+};
 struct Device {
   int index=0; bool cpu=false;
   bool is_privateuseone() const {return !cpu;}
@@ -73,13 +77,18 @@ struct Tensor {
   c10::Device device() const {return dev;}
   ScalarType scalar_type() const {return type;}
   int64_t dim() const {return rank;}
-  int64_t numel() const {return 16;}
+  bool contiguous=true, grad=false, subclass_like=false;
+  int64_t elements=16;
+  int64_t numel() const {return elements;}
+  bool requires_grad() const {return grad;}
+  bool is_contiguous() const {return contiguous;}
   int64_t size(int64_t) const {return 2;}
   int64_t stride(int64_t) const {return inner;}
   const Impl* unsafeGetTensorImpl() const {return &impl;}
 };
 template<class T> struct ArrayRef:std::vector<T> {using std::vector<T>::vector;};
 struct ITensorListRef:std::vector<Tensor> {using std::vector<Tensor>::vector;};
+inline bool isTensorSubclassLike(const Tensor& value) {return value.subclass_like;}
 }
 """
         + entries.HEADER[
@@ -92,6 +101,26 @@ int main() {
  const uint64_t mask=3;
  at::Tensor first,second;
  c10::List<at::Tensor> inputs{first,second};
+ assert(PublishedConcatAccepts(inputs));
+ inputs[1].contiguous=false;
+ assert(!PublishedConcatAccepts(inputs));
+ assert(PublishedSourceAcceptsRestricted(mask,true,2,true,inputs));
+ inputs[1]=second; inputs[1].rank=0;
+ assert(!PublishedConcatAccepts(inputs));
+ inputs[1]=second; inputs[1].elements=INT32_MAX;
+ assert(PublishedConcatAccepts(inputs));
+ ++inputs[1].elements;
+ assert(!PublishedConcatAccepts(inputs));
+ inputs[1]=second; inputs[1].grad=true;
+ assert(!PublishedConcatAccepts(inputs));
+ c10::GradMode::enabled=false;
+ assert(PublishedConcatAccepts(inputs));
+ c10::GradMode::enabled=true;
+ inputs[1]=second; inputs[1].subclass_like=true;
+ assert(!PublishedConcatAccepts(inputs));
+ inputs[1]=second; inputs[1].dev.cpu=true;
+ assert(!PublishedConcatAccepts(inputs));
+ inputs[1]=second;
  assert(PublishedSourceAcceptsRestricted(mask,true,2,false,inputs,int64_t(-1)));
  inputs[1].type=at::ScalarType::BFloat16;
  assert(!PublishedSourceAcceptsRestricted(mask,true,2,false,inputs));
@@ -324,10 +353,43 @@ def test_published_selection_emits_its_guard_before_the_host(restricted):
         "PublishedSourceAcceptsRestricted(" if restricted else "PublishedSourceAccepts("
     )
     assert guard in body
+    assert "PublishedConcatAccepts" not in body
     assert (", true, 2, true, a0)" in body) is restricted
     assert body.index(guard) < body.index("Host0::Forward")
     assert "++SourceVariantHits_published_test" in body
     assert records[0]["source_variants"][0]["id"] == "published_test"
+
+
+def test_published_concat_checks_inputs_before_generic_metadata_and_launch():
+    selection = {
+        "id": "published_concat",
+        "op": "aten::cat",
+        "dtypes": ["Float", "BFloat16"],
+        "same_tensor_metadata": True,
+        "min_tensors": 2,
+        "unit_stride_axis": True,
+    }
+    schema = record([("at::ITensorListRef", None), ("int64_t", None)])
+    schema["op"] = "aten::cat"
+    schema["host"] = "flag_gems.cat"
+    arguments = [parameter("A"), parameter("dim")]
+    types = {"A": Type("ListType", TENSOR), "dim": INTEGER}
+    groups = {"published_concat": [group(arguments, types)]}
+    code, records, rejected = entries.emit_entries([schema], groups, [selection])
+    assert not rejected and len(records) == 1
+    body = code[-1]
+    assert (
+        body.index("PublishedConcatAccepts(a0)")
+        < body.index("PublishedSourceAcceptsRestricted(")
+        < body.index("Host0::Forward")
+        < body.index("++SourceVariantHits_published_concat")
+    )
+    with pytest.raises(ValueError, match="admission policy"):
+        entries.emit_entries(
+            [schema], groups, [dict(selection, same_tensor_metadata=False)]
+        )
+    with pytest.raises(ValueError, match="did not lower"):
+        entries.emit_entries([schema], {}, [selection])
 
 
 def test_partial_variant_binding_remains_observable():

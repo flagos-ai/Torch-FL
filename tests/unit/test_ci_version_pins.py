@@ -125,8 +125,8 @@ def test_rc_install_matrix_matches_hardware_defaults():
     for row in rows:
         vendor = row["vendor"]
         platform = platforms[vendor]
-        tree = env["TREE"].replace("${{ matrix.tree }}", row["tree"])
-        assert tree == pins[f"FLAGTREE_VERSION_{vendor}"]
+        assert env["TREE"] == "${{ matrix.tree }}"
+        assert row["tree"] == pins[f"FLAGTREE_VERSION_{vendor}"]
         assert row["python"] == pins[f"FLAGTREE_PYTHON_VERSION_{platform}"].replace(
             ".", ""
         )
@@ -135,6 +135,98 @@ def test_rc_install_matrix_matches_hardware_defaults():
             hook = (HOOKS_DIR / f"set_env_{vendor}.sh").read_text()
             assert f"TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_{platform}" in hook
             assert re.search(r"(?m)^ *install_flagcx$", hook)
+
+
+def test_rc_prefetch_inputs_match_installed_wheels():
+    pins = _pins()
+    assert pins["FLAGGEMS_WHEEL_DEFAULT"] == (
+        f"flag_gems-{pins['FLAGGEMS_VERSION_DEFAULT']}-py3-none-any.whl"
+    )
+    assert pins["FLAGTREE_WHEEL_ascend"] == (
+        f"flagtree-{pins['FLAGTREE_VERSION_ascend']}-cp311-cp311-linux_aarch64.whl"
+    )
+    for key in (
+        "FLAGGEMS_WHEEL_SHA256_DEFAULT",
+        "FLAGTREE_WHEEL_SHA256_ascend",
+        "FLAGTREE_WHEEL_SHA256_thead",
+    ):
+        assert re.fullmatch(r"[0-9a-f]{64}", pins[key]), key
+    workflows = REPO_ROOT / ".github/workflows"
+    for path, target in (
+        (SCRIPTS_DIR / "prepare_ascend_native_host_cache.sh", "ascend"),
+        (workflows / "prepare-cpu-torch.yml", "ascend"),
+        (SCRIPTS_DIR / "prepare_thead_cpu_cache.sh", "thead"),
+        (workflows / "prepare-thead-profiler-cache.yml", "thead"),
+    ):
+        source = path.read_text()
+        assert '"$FLAGGEMS_WHEEL_DEFAULT"' in source
+        assert '"$FLAGGEMS_WHEEL_SHA256_DEFAULT"' in source
+        assert f'"$FLAGTREE_WHEEL_SHA256_{target}"' in source
+
+
+def test_ascend_offline_install_verifies_each_release_before_pip():
+    script = r"""
+set -euo pipefail
+source "$1"
+source "$2"
+verify_ci_wheelhouse() { printf 'verify %s\n' "$*"; }
+pip_retry() { printf 'install %s\n' "${!#}"; }
+flag_gems_installed() { return 0; }
+install_flagtree
+install_flag_gems
+install_flagcx
+
+verify_ci_wheelhouse() { return 1; }
+if install_flag_gems; then exit 1; fi
+"""
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            script,
+            "ascend-test",
+            PINS,
+            SCRIPTS_DIR / "lib/set_env_common.sh",
+        ],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "FLAGOS_ACCELERATOR": "ascend",
+            "TORCH_FL_CPU_TORCH_WHEELHOUSE": "/wheels",
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    pins = _pins()
+    expected = []
+    for package, target in (
+        ("FLAGTREE", "ascend"),
+        ("FLAGGEMS", "DEFAULT"),
+        ("FLAGCX", "ascend"),
+    ):
+        wheel = pins[f"{package}_WHEEL_{target}"]
+        digest = pins[f"{package}_WHEEL_SHA256_{target}"]
+        expected.append(f"verify --pinned-wheel {wheel} {digest}")
+        expected.append(f"install /wheels/{wheel}")
+    assert result.stdout.splitlines() == expected
+
+
+def test_native_host_dependency_checks_match_wheel_pins():
+    import runpy
+
+    pins = _pins()
+    policies = runpy.run_path(str(REPO_ROOT / "scripts/codegen/native_host_policy.py"))
+    for group in (
+        "_COHORTS",
+        "NATIVE_SDK_PRECISION",
+        "NATIVE_BMM_ADAPTATIONS",
+        "NATIVE_COPY_ADAPTATIONS",
+    ):
+        for vendor, policy in policies[group].items():
+            assert policy["flag_gems"] == pins["FLAGGEMS_VERSION_DEFAULT"], vendor
+            if "flagtree" in policy:
+                assert policy["flagtree"] == pins[f"FLAGTREE_VERSION_{vendor}"], vendor
 
 
 def test_pin_file_defines_every_shared_pin():
@@ -439,7 +531,7 @@ def test_requires_python_is_the_platforms_pinned_interpreter():
 def test_sdk_segments_and_interpreter_pins_describe_published_artifacts():
     """An SDK segment requires a pin. A wheel tag can be known on its own.
 
-    The TsingMicro FlagTree wheel publishes a cp310 tag while the TX SDK
+    The TsingMicro RC1 FlagTree wheel publishes a cp312 tag while the TX SDK
     release is unknown. Platform-only wheel segments such as mps identify a
     build without FlagTree.
     """

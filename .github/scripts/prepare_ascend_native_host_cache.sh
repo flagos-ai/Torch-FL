@@ -19,7 +19,7 @@ python3 .github/scripts/prepare_cpu_torch.py download \
   --release-wheel flagtree "$FLAGTREE_VERSION_ascend" "$FLAGTREE_INDEX_URL_DEFAULT" \
     "$FLAGTREE_WHEEL_ascend" "$FLAGTREE_WHEEL_SHA256_ascend" \
   --release-wheel flag-gems "$FLAGGEMS_VERSION_DEFAULT" "$FLAGTREE_INDEX_URL_DEFAULT" \
-    "$FLAGGEMS_WHEEL_ascend" "$FLAGGEMS_WHEEL_SHA256_ascend" &
+    "$FLAGGEMS_WHEEL_DEFAULT" "$FLAGGEMS_WHEEL_SHA256_DEFAULT" &
 wheels_pid=$!
 
 archive=ccache-4.14.3-linux-aarch64-musl-static.tar.gz

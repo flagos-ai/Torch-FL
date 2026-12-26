@@ -994,7 +994,7 @@ def test_ordinary_wheel_clears_stale_native_host_stage(
     "vendor, requirement, supported",
     [
         ("cambricon", "triton==3.4.0+mlu2.1.1", True),
-        ("tsingmicro", "flagtree==0.7.0+tsingmicro3.6", True),
+        ("tsingmicro", "flagtree==0.8.0rc1.post20261226+tsingmicro3.7", True),
         ("drobotics", None, False),
     ],
 )

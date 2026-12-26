@@ -228,9 +228,9 @@ def test_ascend_published_concat_keeps_values_and_retained_outputs(dtype, case):
     with torch.no_grad():
         first, second = torch.cat(inputs, dim), torch.cat(inputs, dim)
     torch_fl.flagos.synchronize()
-    # The unchanged published alternative returns zeros for stepped inputs
-    # without a unit-stride axis; those retain the original Ascend host.
-    assert _published_concat_hits() == before + (0 if case == "slice" else 2)
+    # The vendor host now delegates every non-contiguous input to shared cat.
+    expected_hits = 2 if all(t.is_contiguous() for t in inputs) else 0
+    assert _published_concat_hits() == before + expected_hits
     torch.testing.assert_close(first.cpu(), expected, atol=0, rtol=0)
     torch.testing.assert_close(second.cpu(), expected, atol=0, rtol=0)
     if expected.numel():
@@ -253,8 +253,22 @@ def test_ascend_published_concat_constraints_retain_the_base_host(case):
     assert _published_concat_hits() == before
 
 
+@pytest.mark.parametrize("grad_enabled", [False, True])
+def test_ascend_published_concat_respects_grad_mode(grad_enabled):
+    cpu = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+    first, second = [tensor.to("flagos:0") for tensor in cpu.chunk(2)]
+    second.requires_grad_()
+    before = _published_concat_hits()
+    with torch.set_grad_enabled(grad_enabled):
+        actual = torch.cat([first, second])
+    assert actual.requires_grad == grad_enabled
+    assert _published_concat_hits() == before + (0 if grad_enabled else 1)
+    torch.testing.assert_close(actual.detach().cpu(), cpu, atol=0, rtol=0)
+
+
 @pytest.mark.min_devices(2)
-def test_ascend_published_concat_uses_its_device_and_current_stream():
+@pytest.mark.parametrize("contiguous", [False, True])
+def test_ascend_published_concat_uses_its_device_and_current_stream(contiguous):
     initial = torch_fl.flagos.current_device()
     target = (initial + 1) % torch_fl.flagos.device_count()
     stream = torch.Stream(device=f"flagos:{target}")
@@ -263,12 +277,18 @@ def test_ascend_published_concat_uses_its_device_and_current_stream():
     try:
         with stream, torch.no_grad():
             value = cpu.to(torch.bfloat16).to(f"flagos:{target}")
+            inputs = [value[..., 64:], value[..., :64]]
+            if contiguous:
+                inputs = [tensor.contiguous() for tensor in inputs]
+            active = torch_fl.flagos.get_raw_stream(target)
             torch_fl.flagos.set_device(initial)
-            actual = torch.cat([value[..., 64:], value[..., :64]], dim=-1)
+            actual = torch.cat(inputs, dim=-1)
             assert torch_fl.flagos.current_device() == initial
+            assert torch_fl.flagos.get_raw_stream(target) == active
         stream.synchronize()
         expected = torch.cat([cpu[..., 64:], cpu[..., :64]], dim=-1).bfloat16()
+        assert actual.device == torch.device(f"flagos:{target}")
         torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
-        assert _published_concat_hits() == before + 1
+        assert _published_concat_hits() == before + (1 if contiguous else 0)
     finally:
         torch_fl.flagos.set_device(initial)

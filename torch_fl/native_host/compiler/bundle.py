@@ -270,8 +270,8 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, 
         # The pinned generator exposes a separate host and kernel per rank.
         # This specialization is admitted only for the rank compiled in the frontend.
         tensor_ranks["index_copy_"] = {"inp": 4, "src": 4}
-    selected_names = {row["id"] for row in selections}
-    selected_dtypes = {row["id"]: row["dtypes"] for row in selections}
+    selected_sources = {row["id"]: row for row in selections}
+    selected_names = selected_sources.keys()
     if selected_names & hosts.original_ops.keys():
         raise ValueError("published source identifier shadows an existing host")
     for row in selections:
@@ -355,7 +355,7 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, 
         try:
             frontend = Frontend(hosts, recorder)
             source = frontend.source(
-                function, signature, input_dtypes=selected_dtypes.get(name, ())
+                function, signature, published_source=selected_sources.get(name)
             )
             if function in frontend.fallback_functions:
                 raise NotImplementedError(

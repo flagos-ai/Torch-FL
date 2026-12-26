@@ -192,6 +192,15 @@ def emit_entries(catalog, groups, selections=(), *, tensor_ranks=None):
                 bound = bind_parameters(record, public)
                 checks, values = [], {}
                 if selection is not None:
+                    if selection["id"] == "published_concat":
+                        if (
+                            record["op"] != "aten::cat"
+                            or not selection.get("same_tensor_metadata")
+                            or selection.get("min_tensors", 1) < 2
+                            or not selection.get("unit_stride_axis")
+                        ):
+                            raise ValueError("missing published cat admission policy")
+                        checks.append("PublishedConcatAccepts(a0)")
                     mask = " | ".join(
                         "(uint64_t{1} << static_cast<unsigned>(at::ScalarType::"
                         + dtype
@@ -311,7 +320,10 @@ def emit_entries(catalog, groups, selections=(), *, tensor_ranks=None):
 
 HEADER = r"""
 #include <atomic>
+#include <cstdint>
+#include <c10/core/GradMode.h>
 #include <ATen/ops/_local_scalar_dense_native.h>
+#include <ATen/TensorSubclassLikeUtils.h>
 #include <c10/core/InferenceMode.h>
 class PublishedSourceGuard {
  uint64_t mask_;
@@ -367,6 +379,17 @@ template<bool WrappedNumbers=false,class... Args> bool PublishedSourceAcceptsRes
  uint64_t mask,bool same_metadata,int64_t minimum,bool unit_stride,const Args&... args){
  PublishedSourceGuard guard(mask,same_metadata,minimum,unit_stride,WrappedNumbers);
  return (guard.Check(args) && ...) && guard.HasTensor();
+}
+// Reject graph wrappers before querying sizes, strides or storage metadata.
+// The restricted guard also checks device, homogeneous dtype and rank.
+template<class T> bool PublishedConcatAccepts(const T& inputs) {
+ for(const at::Tensor& value:inputs) {
+  if(!value.defined() || at::isTensorSubclassLike(value) ||
+     !value.device().is_privateuseone() ||
+     (c10::GradMode::is_enabled() && value.requires_grad()) ||
+     value.dim()==0 || !value.is_contiguous() || value.numel()>INT32_MAX)return false;
+ }
+ return true;
 }
 inline bool TypedWrappedNumber(const at::Tensor& value) {
  return value.defined() && value.device().is_cpu() && value.unsafeGetTensorImpl()->is_wrapped_number();
