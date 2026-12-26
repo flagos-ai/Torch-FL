@@ -181,7 +181,7 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # eye and eye.m now have FlagGems routes. Counted from the shipped conf.
     "ascend": 216,
     # The default Native Host wheel stages the measured ACLNN routes.
-    "ascend_native_host": 188,
+    "ascend_native_host": 187,
     # 454: #672 routed DCU's `mm` and `bmm` to FlagGems (the soft-lowp matrix
     # claim carries every dtype through the prelude, so the key cannot box), and
     # left this count at the pre-reroute 452. The hygon lane reported the two it

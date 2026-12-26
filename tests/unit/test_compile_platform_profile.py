@@ -1515,6 +1515,32 @@ def test_resource_limit_patch_skipped_on_cuda(as_cuda):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "backend, available, expected",
+    [
+        ("ascend", ("ascend", "cann"), "ascend"),
+        ("ascend", ("cann",), "cann"),
+        ("ascend", (), None),
+        ("other", ("cann",), None),
+    ],
+)
+def test_vendor_libdevice_layout(monkeypatch, backend, available, expected):
+    import importlib
+
+    from torch_fl.compile import triton_libdevice as tld
+
+    modules = {f"triton.language.extra.{name}.libdevice": name for name in available}
+
+    def lookup(path):
+        if path not in modules:
+            raise ModuleNotFoundError(path)
+        return modules[path]
+
+    monkeypatch.setattr(importlib, "import_module", lookup)
+    assert tld._vendor_libdevice(backend) == expected
+
+
+@pytest.mark.anyplatform
 def test_libdevice_patch_skipped_on_cuda(as_cuda):
     """NVIDIA's Triton backend fills its own module map; leave it alone."""
     triton = pytest.importorskip("triton")

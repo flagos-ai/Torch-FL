@@ -551,7 +551,7 @@ def _prefer_dtk_cutlass_flash():
     return True
 
 
-def _configure_dcu_sdpa_backends():
+def _configure_dcu_sdpa_backends(*, flaggems_flash=False):
     """Select which SDPA backends the boxed composite may use.
 
     Called from ``patch_torch_cuda_for_dcu()``; see the comment there for the
@@ -559,12 +559,14 @@ def _configure_dcu_sdpa_backends():
     """
     import torch
 
-    if _env.flag("FLAGOS_DCU_SDPA_FLASH", default=True):
+    enabled = _env.flag("FLAGOS_DCU_SDPA_FLASH", default=True)
+    if enabled:
         fused = _dtk_flash_attn_lib() is not None and _prefer_dtk_cutlass_flash()
     else:
         fused = False
     try:
-        torch.backends.cuda.enable_flash_sdp(fused)
+        # The FlagGems forward kernel is independent of DTK's CUTLASS adapter.
+        torch.backends.cuda.enable_flash_sdp(fused or (enabled and flaggems_flash))
         # Not compiled in DTK at all: "USE_MEM_EFF_ATTENTION was not enabled for
         # build." Leaving it on costs a warning and nothing else, but the
         # selector is easier to reason about with only the working backends on.
@@ -592,7 +594,7 @@ def _patch_benchmark_cache():
     HIPDriver.get_empty_cache_for_benchmark = get_empty_cache_for_benchmark
 
 
-def patch_torch_cuda_for_dcu() -> bool:
+def patch_torch_cuda_for_dcu(*, flaggems_flash=False) -> bool:
     """Make the official wheel's ``torch.cuda`` usable on DCU.
 
     Idempotent. Returns False when no DCU device is reachable, or when a real DTK
@@ -885,9 +887,8 @@ def patch_torch_cuda_for_dcu() -> bool:
     # same process that ran the CUTLASS adapter and warned from
     # cutlassfa_adapter.h, so neither is worth patching.
     #
-    # FLAGOS_DCU_SDPA_FLASH=0 forces the previous math-only behaviour; a stack
-    # without DTK's flash-attn library gets it automatically.
-    _configure_dcu_sdpa_backends()
+    # FlagGems can serve FP32 on a stack without DTK's flash-attn library.
+    _configure_dcu_sdpa_backends(flaggems_flash=flaggems_flash)
 
     # Seeding. With is_available()=True, torch.manual_seed() now calls
     # torch.cuda.manual_seed_all(), which walks torch.cuda.default_generators --

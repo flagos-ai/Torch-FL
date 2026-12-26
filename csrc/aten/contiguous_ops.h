@@ -11,7 +11,7 @@
 
 namespace at::native::flagos {
 
-#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON)
 // Apply the logical bits to a fresh complex tensor with both metadata bits clear.
 void ApplyHygonComplexMathBits(
     at::Tensor& result, bool conjugate, bool negative);
