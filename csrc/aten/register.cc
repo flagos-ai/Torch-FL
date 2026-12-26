@@ -1465,14 +1465,15 @@ at::Tensor& DeviceComplexOut(
 #endif
 
 #if defined(FLAGOS_HYGON_VECTOR_INDEX)
-// The ordinary wheel has no general indexing slot. Only specialize a single
-// integer vector here. Masks, mixed-device indices and multi-axis selection
-// retain the existing boxed path, including its strict-fallback policy.
-bool CanIndexVector(const at::Tensor& self, const at::Tensor& index) {
+// The ordinary wheel specializes a single integer index or boolean mask.
+// Mixed-device and multi-axis selection retain the existing fallback policy.
+bool CanIndexVector(const at::Tensor& self, const at::Tensor& index, bool allow_mask = false) {
   if (!index.defined() || index.dim() != 1 ||
       self.device() != index.device() || self.layout() != at::kStrided ||
       index.layout() != at::kStrided || self.is_neg() || index.is_neg() ||
-      (index.scalar_type() != at::kLong && index.scalar_type() != at::kInt)) {
+      (index.scalar_type() != at::kLong && index.scalar_type() != at::kInt &&
+       !(allow_mask && index.scalar_type() == at::kBool && self.is_contiguous() &&
+         index.is_contiguous() && index.numel() == self.numel() && self.numel() <= 1024 * 1024))) {
     return false;
   }
   const auto dtype = self.scalar_type();
@@ -1487,8 +1488,10 @@ at::Tensor IndexVector(const at::Tensor& self, const at::Tensor& index,
   if (RouteStatsEnabled()) {
     event.emplace(wrap ? "index.Tensor" : "index_select", "hygon", "hygon", "direct");
   }
-  auto result = CallPythonOp_Generic(
-      "torch_fl.compat.flaggems.hygon_indexing.vector_index", {self, index, dim, wrap});
+  auto result = index.scalar_type() == at::kBool
+      ? CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.compact", {index, self})
+      : CallPythonOp_Generic(
+            "torch_fl.compat.flaggems.hygon_indexing.vector_index", {self, index, dim, wrap});
   TORCH_CHECK(result.device() == self.device(), "indexing changed the input device");
   return result;
 }
@@ -1505,7 +1508,7 @@ at::Tensor HygonIndexTensor(
     const at::Tensor& self, const c10::List<std::optional<at::Tensor>>& indices) {
   if (self.dim() == 1 && indices.size() == 1) {
     const auto index = indices.get(0);
-    if (index && CanIndexVector(self, *index)) return IndexVector(self, *index, 0, true);
+    if (index && CanIndexVector(self, *index, true)) return IndexVector(self, *index, 0, true);
   }
   return at::native::call_fallback_fn<
       &at::native::flagos::cpu_fallback, at::_ops::index_Tensor>::call(self, indices);
