@@ -4,6 +4,7 @@
 // one call per decode step.  Embedding/argmax are ATen placeholders until
 // isa device kernels land.
 #include "s600_runtime.h"
+#include "s600_super.h"
 #include <ATen/ATen.h>
 #include <cstdint>
 #include <vector>
@@ -11,6 +12,20 @@
 namespace flagos::bpu::s600 {
 struct FdLayer {
   at::Tensor q, k, v, o, gate, up, down, input_norm, post_norm, q_norm, k_norm;
+};
+// One layer's supertask (Task2: O+post norm+gate/up+silu+down+next norm).
+struct FdSuperLayer {
+  SuperKernel* kern = nullptr;
+  std::vector<at::Tensor> bufs;  // per-slot persistent tensor (empty if borrowed)
+  std::vector<void*> devs;       // per-slot device pointer
+  int slot_state = -1;
+  int slot_attn = -1;
+  int slot_post_ln = -1;
+  int slot_next_ln = -1;
+  int slot_scratch = -1;
+  size_t state_bytes = 0;
+  size_t attn_bytes = 0;
+  bool task2 = false;
 };
 struct FdPlan {
   int n_layers = 0, n_heads = 0, n_kv = 0, head_dim = 0, hidden = 0;
@@ -23,6 +38,17 @@ struct FdPlan {
   at::Tensor hidden_a, hidden_b, norm, q, k, v, qn, kn, attn, proj, gate, up, mlp, logits;
   at::Tensor dec_attn;  // f16 [n_heads*head_dim] device PV output (decode dev chain)
   at::Tensor state, scratch, state_h, state_n, scratch_n;
+  // Supertask (Task2) integration: env FLAGOS_S600_SUPER_DIR (+SUPER=0
+  // fallback).  super_state_alloc is the 6144B [x|h_norm|pad] backing tensor;
+  // `state` is its first 4096B view (x|h_norm) so Task2 updates it in place.
+  at::Tensor super_state_alloc;
+  std::vector<SuperKernel*> super_kerns;  // owned
+  std::vector<FdSuperLayer> super_layers;
+  bool super_loaded = false;
+  bool super_task2 = false;
+  bool super_smoke = false;
+  bool super_smoke_done = false;
+  bool super_share_one = false;
   int silu_pad = 0;  // padded element count for silu gate/up/mlp (bucket)
   void* embed_state = nullptr;  // isa s600_embed (device embedding)
   at::Tensor pf_hidden, pf_hidden2, pf_zero, pf_norm, pf_q, pf_qn, pf_k, pf_kn, pf_v;
@@ -61,7 +87,8 @@ struct FdPlan {
   // decode split accumulators (FLAGOS_S600_FD_SPLIT=1 prints per step)
   unsigned long long dec_mm_ns = 0, dec_qk_ns = 0, dec_sm_ns = 0,
                              dec_pv_ns = 0, dec_norm_ns = 0, dec_silu_ns = 0,
-                             dec_lm_ns = 0, dec_rms_ns = 0, dec_qkn_ns = 0;
+                             dec_lm_ns = 0, dec_rms_ns = 0, dec_qkn_ns = 0,
+                             dec_super_ns = 0;
 };
 FLAGOS_EXPORT FdPlan* FdCreate(std::vector<at::Tensor> const& flat,
                               std::vector<std::vector<at::Tensor>> const& qtab,

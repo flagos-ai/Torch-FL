@@ -3511,16 +3511,19 @@ std::string SuperDescribe(const SuperKernel* k) {
 
 std::string SuperLayerDir(const std::string& root, int layer) {
   std::vector<uint8_t> probe;
-  if (layer < 0 || SuperReadFile(SuperPathJoin(root, "meta.txt"), &probe)) {
-    return root;
-  }
+  if (layer < 0) return root;
   const char* patterns[] = {"layer_%d", "layer%d", "layer_%02d", "L%d", "%d"};
   for (const char* pat : patterns) {
     char buf[64];
     std::snprintf(buf, sizeof(buf), pat, layer);
     const std::string cand = SuperPathJoin(root, buf);
-    if (SuperReadFile(SuperPathJoin(cand, "meta.txt"), &probe)) return cand;
+    if (SuperReadFile(SuperPathJoin(cand, "meta.txt"), &probe) ||
+        SuperReadFile(SuperPathJoin(cand, "image.bin"), &probe) ||
+        SuperReadFile(SuperPathJoin(cand, "Wo.bin"), &probe)) {
+      return cand;
+    }
   }
+  if (SuperReadFile(SuperPathJoin(root, "meta.txt"), &probe)) return root;
   return SuperPathJoin(root, ("layer_" + std::to_string(layer)).c_str());
 }
 
