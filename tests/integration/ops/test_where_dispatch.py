@@ -34,7 +34,7 @@ import sys
 import torch
 import torch_fl  # noqa: F401
 
-from backend_conf import routed_backend_or_none
+from backend_conf import assert_flaggems_override, routed_backend_or_none
 
 
 DEVICE = "flagos:0"
@@ -198,7 +198,7 @@ class TestWhereDispatch:
             },
             check=False,
         )
-        assert "[flagos dispatch] where.self -> flagos_python" in result.stderr
+        assert_flaggems_override("where.self", _run_subprocess, result)
 
     @pytest.mark.flaggems
     @pytest.mark.main_ops

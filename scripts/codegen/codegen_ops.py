@@ -1737,7 +1737,7 @@ def gen_flaggems_python_kernel(
                 "#endif\n"
             )
         if op == "masked_scatter_":
-            prelude += """#if defined(USE_GCU)
+            prelude += """#if defined(USE_GCU) || defined(FLAGOS_ACCEL_METAX)
   at::assert_no_internal_overlap(self);
   TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ requires a boolean mask");
   TORCH_CHECK(self.scalar_type() == source.scalar_type(), "masked_scatter_ requires matching dtypes");
@@ -1749,7 +1749,7 @@ def gen_flaggems_python_kernel(
                 "Number of elements of source < number of ones in mask");
     if (!required) return self;
   }
-  // The GCU in-place kernel requires dense storage. Preserve the view identity.
+  // The in-place kernel requires dense storage. Preserve the view identity.
   if (!self.is_contiguous()) {
     return self.copy_(MaskedScatterKernelPython(self, expanded, source));
   }
@@ -1762,7 +1762,7 @@ def gen_flaggems_python_kernel(
                 "any.dims": ("dim", "keepdim"),
             }[op]
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN)\n"
+                "#if defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN)\n"
                 "  if (self.numel() == 0) {\n"
                 f"    auto mask = at::native::make_dim_mask({dims}, self.dim(), true);\n"
                 f"    auto shape = at::native::shape_from_dim_mask(self, mask, {keep});\n"
@@ -1853,9 +1853,48 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        if op == "_linalg_eigvals":
+            prelude += """#if defined(FLAGOS_ACCEL_METAX)
+  // The published eigvals host calls torch.linalg.eigvals and re-enters this
+  // dispatcher. Use the independent FlagGems QR implementation instead.
+  TORCH_CHECK(self.dim() >= 2 && self.size(-2) == self.size(-1),
+              "linalg.eigvals expects batches of square matrices");
+  TORCH_CHECK(self.scalar_type() == at::kFloat,
+              "MetaX FlagGems eigvals requires float32 input");
+  if (self.numel() == 0)
+    return at::empty(self.sizes().slice(0, self.dim() - 1), self.options().dtype(at::kComplexFloat));
+  return std::get<0>(at::linalg_eig(self));
+#endif
+"""
+        if op == "linalg_ldl_factor_ex":
+            prelude += """#if defined(FLAGOS_ACCEL_METAX)
+  // The published batch launcher reserves one info slot for the entire
+  // batch. Give each matrix its own single-matrix launch and status.
+  if (self.dim() > 2 && self.size(-1) == self.size(-2)) {
+    const auto n = self.size(-1);
+    auto ld = at::empty(self.sizes(), self.options());
+    auto pivots = at::empty(self.sizes().slice(0, self.dim() - 1), self.options().dtype(at::kInt));
+    auto info = at::zeros(self.sizes().slice(0, self.dim() - 2), self.options().dtype(at::kInt));
+    if (self.numel() == 0) return {ld, pivots, info};
+    const auto batch = info.numel();
+    auto inputs = self.reshape({batch, n, n});
+    auto factors = ld.view({batch, n, n});
+    auto indices = pivots.view({batch, n});
+    auto statuses = info.view({batch});
+    for (int64_t i = 0; i < batch; ++i) {
+      auto [factor, pivot, status] = at::linalg_ldl_factor_ex(
+          inputs[i].contiguous(), hermitian, check_errors);
+      factors[i].copy_(factor);
+      indices[i].copy_(pivot);
+      statuses[i].copy_(status);
+    }
+    return {ld, pivots, info};
+  }
+#endif
+"""
         if op == "nonzero":
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_MUSA)\n"
+                "#if defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_MUSA)\n"
                 "  if (self.numel() == 0) return at::empty({0, self.dim()}, self.options().dtype(at::kLong));\n"
                 "#endif\n"
             )
@@ -2100,7 +2139,7 @@ def gen_flaggems_python_kernel(
             # An empty reduction needs both the additive identity and ATen's
             # integral promotion, even when the backend returns the input dtype.
             prelude += (
-                "#if defined(USE_KUNLUNXIN) || defined(USE_MUSA) || defined(USE_ILUVATAR)\n"
+                "#if defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_METAX) || defined(USE_MUSA) || defined(USE_ILUVATAR)\n"
                 "  if (self.numel() == 0) {\n"
                 "    const auto reduction_dtype = dtype.value_or(\n"
                 "        c10::isIntegralType(self.scalar_type(), true)\n"
@@ -2442,7 +2481,7 @@ def gen_flaggems_python_kernel(
             )
         elif op == "topk":
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_MUSA)\n"
+                "#if defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_MUSA)\n"
                 "  // Padding can tie real infinities in the published FP32 selector.\n"
                 "  if (self.dim() > 0 && self.scalar_type() == at::kFloat && k > 0) {\n"
                 "    const auto width = self.size(dim);\n"
@@ -2459,6 +2498,12 @@ def gen_flaggems_python_kernel(
             # FlagGems makes the result contiguous even for a transposed
             # input. ATen's sort metadata preserves the dense stride order.
             prelude += (
+                "#if defined(FLAGOS_ACCEL_METAX)\n"
+                "  if (self.numel() == 0) {\n"
+                "    at::maybe_wrap_dim(dim, self.dim());\n"
+                "    return {at::empty_like(self), at::empty_like(self, self.options().dtype(at::kLong))};\n"
+                "  }\n"
+                "#endif\n"
                 "  if (!self.is_contiguous()) {\n"
                 "#if (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU)) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 "    auto [values, indices] = !CpuFallbackAllowed()\n"
@@ -3213,6 +3258,9 @@ def gen_flaggems_python_kernel(
                 "  const auto dtype = self.scalar_type();\n"
                 "  if (dtype != at::kFloat && dtype != at::kHalf && dtype != at::kBFloat16)\n"
                 '    TORCH_CHECK(false, "Kunlunxin FlagGems erfinv_ requires Float, Half or BFloat16");\n'
+                '  constexpr auto provider = "erfinv_";\n'
+                "#elif defined(FLAGOS_ACCEL_METAX)\n"
+                "  // The vendor approximation loses accuracy near the FP32 endpoints.\n"
                 '  constexpr auto provider = "erfinv_";\n'
                 "#else\n"
                 f'  constexpr auto provider = "{gems_func}";\n'
@@ -4308,6 +4356,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("any", "functional_pure", set()),
         ("any.dim", "functional_pure", set()),
         ("any.dims", "functional_pure", set()),
+        ("_linalg_eigvals", "functional_pure", set()),
         ("nonzero", "functional_pure", set()),
         ("kthvalue", "tuple_return", set()),
         ("topk", "tuple_return", set()),
@@ -4420,6 +4469,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "any": "any",
                 "any.dim": "any_dim",
                 "any.dims": "any_dims",
+                "_linalg_eigvals": "_linalg_eigvals",
                 "nonzero": "nonzero",
                 "kthvalue": "kthvalue",
                 "topk": "topk",

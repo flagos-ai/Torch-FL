@@ -49,6 +49,19 @@ void cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
   TORCH_CHECK(!c10::flagos::cuda_graph_capture_active(),
               "CPU fallback is unavailable during CUDA Graph capture: ", op.schema());
 #endif
+  // Validate before CPU staging erases the original devices, including
+  // those of empty tensors in a mixed cat argument list.
+  if (op.schema().name() == "aten::cat") {
+    const auto& args = op.schema().arguments();
+    const auto& tensors = torch::jit::peek(*stack, 0, args.size());
+    if (tensors.isTensorList()) {
+      std::optional<c10::Device> device;
+      for (const auto& tensor : tensors.toTensorVector()) {
+        c10::impl::check_and_update_common_device(
+            device, tensor, "aten::cat", "tensors");
+      }
+    }
+  }
   CheckNllDevices(op.schema(), *stack);
   TORCH_CHECK(CpuFallbackAllowed(),
               "native FlagGems hosts do not permit CPU fallback: ", op.schema());

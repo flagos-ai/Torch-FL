@@ -722,6 +722,7 @@ def patch_torch_cuda_for_flagos():
         _flagos is not None
         and torch.version.cuda is None
         and hasattr(_C, "_is_current_cuda_stream_capturing")
+        and hasattr(_flagos, "is_current_stream_capturing")
     ):
         torch.cuda.is_current_stream_capturing = _flagos.is_current_stream_capturing
 

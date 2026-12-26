@@ -534,11 +534,25 @@ class PointwiseOverload:
         self.owner = owner
         self.ndim = ndim
         self.kernel = kernel
+        # Only NVIDIA uses the shared fixed fill tiles. Other vendors can
+        # report the same capability number with a different launch ABI.
+        self.fill_tile = 0
+        if _pointwise_helpers[5] >= 9 and "fill_scalar" in owner._scalar_fn.__name__:
+            from flag_gems import vendor_name
+
+            if vendor_name == "nvidia":
+                self.fill_tile = 1024 if owner.config.prefer_1d_tile else 64
+            elif (
+                vendor_name == "hygon"
+                and getattr(owner, "_native_pointwise_hygon", False)
+                and owner.config.prefer_1d_tile
+            ):
+                self.fill_tile = 64
         self.native = _launcher.PointwiseSchedule(
             owner,
             ndim,
             kernel,
-            _pointwise_helpers,
+            (*_pointwise_helpers[:5], self.fill_tile),
             (_C._exchangeDevice, _C._set_device),
         )
 
@@ -567,21 +581,16 @@ class PointwiseOverload:
                 stride_order,
                 balanced,
                 all_complex,
-                major,
+                _,
             ) = _pointwise_helpers
             hygon = getattr(owner, "_native_pointwise_hygon", False)
             max_tile = config.max_tile_size // (
                 2 if not hygon and all_complex(schema) else 1
             )
-            fill = (
-                "fill_scalar" in owner._scalar_fn.__name__
-                and major >= 9
-                and (not hygon or config.prefer_1d_tile)
-            )
             task = (num_tasks,) if config.prefer_1d_tile else shape
             tile_sizes = (
-                (1024 if config.prefer_1d_tile and not hygon else 64,)
-                if fill
+                (1,) * (len(task) - 1) + (self.fill_tile,)
+                if self.fill_tile
                 else tile_heuristic(max_tile, *task)
             )
             tile_size = math.prod(tile_sizes)
@@ -594,7 +603,9 @@ class PointwiseOverload:
                 num_ctas, tiles_per_cta = balanced(num_tiles, config.max_grid_size[0])
             else:
                 num_ctas = (
-                    num_tiles if fill else min(config.max_grid_size[0], num_tiles)
+                    num_tiles
+                    if self.fill_tile
+                    else min(config.max_grid_size[0], num_tiles)
                 )
                 tiles_per_cta = (num_tiles + num_ctas - 1) // num_ctas
             num_warps = warp_heuristic(tile_size)

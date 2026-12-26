@@ -1351,9 +1351,9 @@ def test_nll_backward_mean_ignores_padding_with_scalar_gradient():
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_small_mm_reuses_shape_bucket(dtype):
     device = torch.device("flagos:0")
-    for size in (4, 32, 4):
-        data = torch.arange(size * size, dtype=dtype).reshape(size, size)
-        left, right = data % 7 - 3, data % 5 - 2
+    for m, k, n in ((4, 4, 4), (32, 32, 32), (32, 64, 16), (4, 4, 4)):
+        left = torch.arange(m * k, dtype=dtype).reshape(m, k) % 7 - 3
+        right = torch.arange(k * n, dtype=dtype).reshape(k, n) % 5 - 2
         actual = torch.mm(left.to(device), right.to(device))
         assert actual.device == device
         torch.testing.assert_close(actual.cpu(), left @ right, rtol=0, atol=0)

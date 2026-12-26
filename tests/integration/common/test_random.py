@@ -241,3 +241,22 @@ def test_randint_zero_low_integer_factory(dtype):
             assert ((values >= 0) & (values < 50)).all()
     finally:
         torch.flagos.set_rng_state(state, device)
+
+
+@pytest.mark.anyplatform
+def test_random_from_replays_strided_integer_draws():
+    device = torch.device("flagos:0")
+    with torch.random.fork_rng(devices=[0], device_type="flagos"):
+        backing = torch.full((257, 2), -97, device=device, dtype=torch.int64)
+        view = backing[:, 1]
+        torch.flagos.manual_seed(74)
+        state = torch.flagos.get_rng_state(device)
+        assert view.random_(-7, 13) is view
+        first = view.cpu()
+        assert first.dtype == torch.int64 and first.shape == (257,)
+        assert (first >= -7).all() and (first < 13).all()
+        assert (first < 0).any() and (first >= 0).any()
+        torch.flagos.set_rng_state(state, device)
+        view.random_(-7, 13)
+        torch.testing.assert_close(view.cpu(), first, rtol=0, atol=0)
+        assert (backing[:, 0].cpu() == -97).all()

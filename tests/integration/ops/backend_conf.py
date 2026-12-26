@@ -124,6 +124,22 @@ def routed_backend_or_none(op: str, *, dtype: str | None = None) -> str | None:
     return None if backend == "none" else _LOG_NAME.get(backend, backend)
 
 
+def assert_flaggems_override(op, run, result):
+    """Check override dispatch or explicit rejection on vendor-only routes."""
+    route = routed_backend_or_none(op)
+    if route == "mps" or (
+        op == "embedding_dense_backward" and route in {"gcu", "ascend"}
+    ):
+        assert result.returncode != 0, result.stderr
+        assert f"{op}: backend not registered" in result.stderr, result.stderr
+        native = run({"FLAGOS_LOG": "dispatch"})
+        assert native.returncode == 0, native.stderr
+        assert f"[flagos dispatch] {op} -> {route}" in native.stderr, native.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    assert f"[flagos dispatch] {op} -> flagos_python" in result.stderr, result.stderr
+
+
 def dispatched_to_mps(source: str) -> int:
     """How many times ``source`` logged ``-> mps``, run in a fresh interpreter.
 

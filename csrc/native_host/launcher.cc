@@ -1848,11 +1848,8 @@ class PointwiseSchedule {
     }
     max_tile_ = py::cast<int64_t>(config.attr("max_tile_size")) /
                 (!hygon && !kunlunxin_ && py::cast<bool>(helpers[4](schema)) ? 2 : 1);
-    const auto name = py::cast<std::string>(owner.attr("_scalar_fn").attr("__name__"));
-    if (!kunlunxin_ && name.find("fill_scalar") != std::string::npos &&
-        py::cast<int>(helpers[5]) >= 9 &&
-        (!hygon || one_dim_))
-      fill_tile_ = one_dim_ && !hygon ? 1024 : 64;
+    // PointwiseOverload selects the fixed inner tile for both launch paths.
+    fill_tile_ = py::cast<int64_t>(helpers[5]);
     cache_ = py::cast<KernelCache*>(kernel.attr("native_cache"));
     if (kunlunxin_) {
       TORCH_CHECK(std::string(Backend().vendor) == "kunlunxin",
@@ -1933,10 +1930,11 @@ class PointwiseSchedule {
         shape.push_back(tasks);
       else
         shape.append(task_shape.begin(), task_shape.end());
+      TORCH_CHECK(one_dim_ || shape.size() == rank_, "pointwise tile rank mismatch");
       c10::SmallVector<int64_t, 8> tiles(shape.size(), 1);
       int64_t budget = max_tile_;
       if (fill_tile_)
-        tiles = {fill_tile_};
+        tiles.back() = fill_tile_;
       else
         for (size_t r = shape.size(); r > 0; --r) {
           uint64_t value = static_cast<uint64_t>(shape[r - 1]);
@@ -2055,10 +2053,12 @@ class PointwiseSchedule {
     options["warmup"] = false;
     if (rank_) {
       std::vector<int64_t> task = one_dim_ ? std::vector<int64_t>{output.elements} : output.shape;
+      TORCH_CHECK(one_dim_ || task.size() == rank_, "pointwise tile rank mismatch");
       std::vector<int64_t> tiles;
-      if (fill_tile_)
-        tiles = {fill_tile_};
-      else {
+      if (fill_tile_) {
+        tiles.assign(task.size(), 1);
+        tiles.back() = fill_tile_;
+      } else {
         py::tuple sizes(task.size() + 1);
         sizes[0] = max_tile_;
         for (size_t i = 0; i < task.size(); ++i) sizes[i + 1] = task[i];
