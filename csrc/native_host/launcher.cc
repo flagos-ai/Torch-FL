@@ -1854,6 +1854,13 @@ class PointwiseSchedule {
     if (kunlunxin_) {
       TORCH_CHECK(std::string(Backend().vendor) == "kunlunxin",
                   "Kunlunxin pointwise schedule requires the Kunlunxin backend");
+      // Recent FlagGems XPU kernels specialize scalar broadcasts at compile time.
+      // Older kernels and rank-zero pointwise calls omit these keywords.
+      const auto names = kernel.attr("arg_names");
+      if (rank_ && names.contains(py::str("in0_broadcast"))) {
+        for (size_t i = 0; i < tensors_.size(); ++i)
+          broadcast_names_.push_back("in" + std::to_string(i) + "_broadcast");
+      }
       kunlunxin_auto_grid_ = py::cast<bool>(config.attr("kunlunAutoGrid"));
       const auto buffer_limit = py::cast<int64_t>(config.attr("buffer_size_limit"));
       kunlunxin_options_.push_back({"buffer_size_limit",
@@ -1955,7 +1962,8 @@ class PointwiseSchedule {
       int64_t per_cta = (count + ctas - 1) / ctas;
       if (balanced_) ctas = (count + per_cta - 1) / per_cta;
       warps = kunlunxin_ ? KunlunxinWarps(tile_size) : warps_.at(tile_size);
-      for (const auto& tensor : tensors) {
+      for (size_t i = 0; i < tensors.size(); ++i) {
+        const auto& tensor = tensors[i];
         c10::SmallVector<int64_t, 8> strides(task_shape.size(), 0);
         if (collapse)
           strides[0] = 1;
@@ -1965,6 +1973,8 @@ class PointwiseSchedule {
             strides[leading + i] =
                 tensor.size(i) == 1 && task_shape[leading + i] != 1 ? 0 : tensor.stride(i);
         }
+        if (i < broadcast_names_.size())
+          options.push_back({broadcast_names_[i], BroadcastScalar(strides, output.scalar_type())});
         for (auto stride : strides) values.push_back(stride);
         if (block_pointer_ && !one_dim_) {
           c10::SmallVector<int64_t, 8> order(strides.size());
@@ -2083,6 +2093,11 @@ class PointwiseSchedule {
         per_cta = (num_tiles + ctAs - 1) / ctAs;
       }
       warps = kunlunxin_ ? KunlunxinWarps(tile_size) : py::cast<int64_t>(helpers_[1](tile_size));
+      if (!broadcast_names_.empty()) {
+        const auto dtype = py::cast<at::ScalarType>(results[0].attr("dtype"));
+        for (size_t i = 0; i < broadcast_names_.size(); ++i)
+          options[py::str(broadcast_names_[i])] = BroadcastScalar(views[i].strides, dtype);
+      }
       for (const auto& view : views) {
         for (auto stride : view.strides) parameters.append(stride);
         if (block_pointer_ && !one_dim_) {
@@ -2295,7 +2310,12 @@ class PointwiseSchedule {
   py::object kernel_;
   py::tuple helpers_, device_api_;
   KernelCache* cache_;
-  std::vector<std::string> tile_names_;
+  static bool BroadcastScalar(at::IntArrayRef strides, at::ScalarType dtype) {
+    // The XPU comparison lowering requires tile loads even for a scalar input.
+    return dtype != at::kBool &&
+        std::all_of(strides.begin(), strides.end(), [](int64_t stride) { return stride == 0; });
+  }
+  std::vector<std::string> tile_names_, broadcast_names_;
   bool one_dim_, block_pointer_, balanced_;
   int64_t fill_tile_ = 0;
   int64_t max_grid_, max_tile_;

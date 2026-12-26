@@ -1789,7 +1789,7 @@ at::Tensor & WrapperAddScalarOut(const at::Tensor & self, const at::Scalar & oth
 }
 at::Tensor WrapperAddTensor(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha) {
   CheckSameFlagosDevice(self, other);
-#if defined(USE_ASCEND)
+#if defined(USE_ASCEND) || defined(USE_KUNLUNXIN)
   if (!alpha.isIntegral(false))
     at::native::alpha_check(at::result_type(self, other), alpha);
 #endif
@@ -1806,7 +1806,7 @@ at::Tensor & WrapperAddInplaceScalar(at::Tensor & self, const at::Scalar & other
 }
 at::Tensor & WrapperAddInplaceTensor(at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha) {
   CheckSameFlagosDevice(self, other);
-#if defined(USE_ASCEND)
+#if defined(USE_ASCEND) || defined(USE_KUNLUNXIN)
   if (!alpha.isIntegral(false))
     at::native::alpha_check(at::result_type(self, other), alpha);
   if (!self.sizes().equals(other.sizes())) {
@@ -5917,7 +5917,7 @@ at::Tensor & WrapperSubScalarOut(const at::Tensor & self, const at::Scalar & oth
   return at::native::flagos::sub_scalar_out_dispatcher(self, other, alpha, out);
 }
 at::Tensor WrapperSubTensor(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha) {
-#if defined(USE_ASCEND)
+#if defined(USE_ASCEND) || defined(USE_KUNLUNXIN)
   if (!alpha.isIntegral(false))
     at::native::alpha_check(at::result_type(self, other), alpha);
 #endif
@@ -5930,7 +5930,7 @@ at::Tensor & WrapperSubInplaceScalar(at::Tensor & self, const at::Scalar & other
   return at::native::flagos::sub_inplace_scalar_dispatcher(self, other, alpha);
 }
 at::Tensor & WrapperSubInplaceTensor(at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha) {
-#if defined(USE_ASCEND)
+#if defined(USE_ASCEND) || defined(USE_KUNLUNXIN)
   if (!alpha.isIntegral(false))
     at::native::alpha_check(at::result_type(self, other), alpha);
   if (!self.sizes().equals(other.sizes())) {

@@ -495,6 +495,16 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& mat2) {{
     }}
   }}
 #endif
+  // XDNN rescales small FP32 matrices, perturbing even exact integer products.
+  // Use the published FP32 kernel for products that fit a single small tile.
+  if (self.scalar_type() == at::kFloat && mat2.scalar_type() == at::kFloat &&
+      self.dim() == 2 && mat2.dim() == 2 && self.size(1) == mat2.size(0) &&
+      self.size(0) <= 64 && self.size(1) <= 64 && mat2.size(1) <= 64 &&
+      self.numel() && mat2.numel()) {{
+    if (auto published = {disp}.KernelFor(Backend::kFlagGems)) {{
+      return published(self, mat2);
+    }}
+  }}
   const at::ScalarType result_dtype = at::result_type(self, mat2);
   if (!kunlunxin::{supports}(result_dtype)) {{
     return at::{at_op}(self.cpu(), mat2.cpu()).to(self.device());

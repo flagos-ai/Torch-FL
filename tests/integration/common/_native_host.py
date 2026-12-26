@@ -19,6 +19,7 @@ LAYOUT_VIEWS = {
     "transpose": lambda x: x.transpose(0, 2),
     "slice": lambda x: x[:, :, ::2],
     "expand": lambda x: x[:, :1, :].expand_as(x),
+    "broadcast_scalar": lambda x: x[0, 0, 0].expand_as(x),
     "scalar": lambda x: x[0, 0, 0],
     "empty": lambda x: x[:, :0, :],
 }

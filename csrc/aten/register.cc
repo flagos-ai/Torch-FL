@@ -35,7 +35,7 @@
 #include <ATen/ops/_conj_native.h>
 #include <ATen/Functions.h>
 #include <ATen/MemoryOverlap.h>
-#if defined(USE_ASCEND)
+#if defined(USE_ASCEND) || defined(USE_KUNLUNXIN)
 #include <ATen/InferSize.h>
 #include <ATen/native/BinaryOps.h>
 #endif

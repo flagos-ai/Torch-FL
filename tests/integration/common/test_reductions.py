@@ -380,6 +380,30 @@ def test_softmax_values_and_gradients_on_strided_views(dim, dtype, rtol, atol):
 
 
 @pytest.mark.anyplatform
+def test_all_detects_a_single_false_in_a_row():
+    mask = torch.ones((1, 2, 64, 64), dtype=torch.bool)
+    mask[:, :, 0, 0] = False
+    mask[:, :, 1, -1] = False
+    mask[:, :, 2, :] = False
+    device = mask.to(DEVICE)
+    for keepdim in (False, True):
+        actual = device.all(dim=-1, keepdim=keepdim)
+        assert actual.device == device.device
+        torch.testing.assert_close(actual.cpu(), mask.all(dim=-1, keepdim=keepdim))
+
+
+@pytest.mark.anyplatform
+def test_amin_integer_minimum_in_last_partial_block():
+    data = torch.full((2, 4097), 2**60 + 7, dtype=torch.int64)
+    data[0, -1] = 2**60 + 1
+    data[1, 0] = -(2**60) + 3
+    value = data.to(DEVICE)
+    result = value.amin(dim=-1)
+    assert result.device == value.device
+    torch.testing.assert_close(result.cpu(), data.amin(dim=-1), rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64, torch.bool, torch.float32])
 def test_amin_preserves_dtype_across_reduction_axes(dtype):
     storage = torch.arange(1, 25, dtype=torch.int64).reshape(2, 3, 4)

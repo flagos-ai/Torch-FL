@@ -1743,7 +1743,7 @@ def gen_flaggems_python_kernel(
                 "#endif\n"
             )
         if op == "masked_scatter_":
-            prelude += """#if defined(USE_GCU) || defined(FLAGOS_ACCEL_METAX)
+            prelude += """#if defined(USE_GCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_KUNLUNXIN)
   at::assert_no_internal_overlap(self);
   TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ requires a boolean mask");
   TORCH_CHECK(self.scalar_type() == source.scalar_type(), "masked_scatter_ requires matching dtypes");
@@ -1759,6 +1759,13 @@ def gen_flaggems_python_kernel(
   if (!self.is_contiguous()) {
     return self.copy_(MaskedScatterKernelPython(self, expanded, source));
   }
+#endif
+"""
+        if op == "all.dim":
+            prelude += """#if defined(USE_KUNLUNXIN)
+  // XPU all_dim can mark a row with a single false value as fully masked.
+  if (self.scalar_type() == at::kBool && self.dim() && self.numel())
+    return at::logical_not(at::any(at::logical_not(self), dim, keepdim));
 #endif
 """
         if op in ("any", "any.dim", "any.dims"):
@@ -1927,11 +1934,13 @@ def gen_flaggems_python_kernel(
             )
         if op in ("exp", "exp_", "exp.out"):
             helper = "torch_fl.compat.flaggems.exponential.exp_double"
-            gcu = " || defined(USE_GCU)" if op != "exp" else ""
+            out_guards = (
+                " || defined(USE_GCU) || defined(USE_KUNLUNXIN)" if op != "exp" else ""
+            )
             prelude += (
                 "  if (self.scalar_type() == at::kDouble) {\n"
                 "#if defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || \\\n"
-                f"    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU){gcu}\n"
+                f"    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU){out_guards}\n"
             )
             if op == "exp":
                 prelude += (
@@ -1956,6 +1965,10 @@ def gen_flaggems_python_kernel(
                     "    // GCU cannot lower FP64 pointwise arguments. Use the functional\n"
                     "    // exp route before casting or writing into a possibly strided view.\n"
                     "    return out.copy_(at::exp(self));\n"
+                    "#elif defined(USE_KUNLUNXIN)\n"
+                    "    // The XPU host narrows to FP32 and the FP64 device library lacks exp2.\n"
+                    '    TORCH_CHECK(CpuFallbackAllowed(), "exp: XPU does not support FP64 exponential");\n'
+                    "    return out.copy_(at::exp(self.cpu()).to(out.scalar_type()));\n"
                     "#else\n"
                 )
                 if op == "exp.out":
@@ -2039,6 +2052,23 @@ def gen_flaggems_python_kernel(
   }
   if (self.scalar_type() == at::kBool)
     return at::amin(self.to(at::kInt), dim, keepdim).to(at::kBool);
+#elif defined(USE_KUNLUNXIN)
+  // XPU amin accumulates in FP32. The indexed reduction preserves integer bits
+  // but reads at most 4096 elements along its innermost dimension per launch.
+  if (self.scalar_type() == at::kInt || self.scalar_type() == at::kLong) {
+    auto result = self;
+    for (int64_t axis = self.dim() - 1; axis >= 0; --axis) {
+      if (!axes[axis]) continue;
+      while (result.size(axis) > 4096) {
+        std::vector<at::Tensor> partial;
+        for (const auto& block : result.split(4096, axis))
+          partial.push_back(std::get<0>(at::min(block, axis, true)));
+        result = at::cat(partial, axis);
+      }
+      result = std::get<0>(at::min(result, axis, keepdim));
+    }
+    return result;
+  }
 #endif
 """
         if op == "argmin":
@@ -3338,6 +3368,14 @@ def gen_flaggems_python_kernel(
             # The pinned provider can ignore NaNs in dimensioned reductions.
             # Ascend's ordinary route has an on-device comparison for x != x.
             correction = (
+                "#if defined(USE_KUNLUNXIN)\n"
+                "  // The XPU global min/max kernels also ignore NaNs. Inspect logical elements only.\n"
+                "  if (global_nonempty && self.is_floating_point()) {\n"
+                "    const auto has_nan = at::any(at::isnan(reduction_input));\n"
+                "    const auto nan = at::full({}, std::numeric_limits<double>::quiet_NaN(), self.options());\n"
+                "    return {at::where(has_nan, nan, result[0]), at::where(has_nan, nan, result[1])};\n"
+                "  }\n"
+                "#endif\n"
                 "  if (reduction_dim && self.numel() != 0 && self.is_floating_point()) {\n"
                 "#if defined(USE_ASCEND)\n"
                 "    const auto nan_mask = at::ne(reduction_input, reduction_input);\n"
@@ -4390,6 +4428,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("leaky_relu.out", "out_variant", set()),
         ("relu", "functional_pure", set()),
         ("any", "functional_pure", set()),
+        ("all.dim", "functional_pure", set()),
         ("any.dim", "functional_pure", set()),
         ("any.dims", "functional_pure", set()),
         ("_linalg_eigvals", "functional_pure", set()),
@@ -4504,6 +4543,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "leaky_relu.out": "leaky_relu_out",
                 "relu": "relu",
                 "any": "any",
+                "all.dim": "all_dim",
                 "any.dim": "any_dim",
                 "any.dims": "any_dims",
                 "_linalg_eigvals": "_linalg_eigvals",
@@ -4935,7 +4975,7 @@ def gen_wrapper(op, fn_type, dispatcher, ret_type, args):
         # Validate before both ACLNN and the published FlagGems host can cast
         # alpha or broadcast an in-place destination to the result shape.
         prelude += (
-            "#if defined(USE_ASCEND)\n"
+            "#if defined(USE_ASCEND) || defined(USE_KUNLUNXIN)\n"
             "  if (!alpha.isIntegral(false))\n"
             "    at::native::alpha_check(at::result_type(self, other), alpha);\n"
         )
