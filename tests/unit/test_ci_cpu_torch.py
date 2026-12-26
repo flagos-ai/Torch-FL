@@ -372,3 +372,49 @@ def test_later_bash_steps_keep_cpu_interpreter_and_target(tmp_path, platform, ta
     missing = subprocess.run(probe, env=env, capture_output=True, text=True)
     assert missing.returncode != 0
     assert "Missing CPU Torch interpreter" in missing.stderr
+
+
+@pytest.mark.parametrize(
+    ("compiler", "pythonpath"),
+    [
+        ("flagtree", None),
+        ("flagtree", ""),
+        ("flagtree", "/work/target:/opt/sdk/python"),
+        ("triton", "/opt/triton-utils:/work/test target"),
+    ],
+)
+def test_image_compiler_stays_out_of_nested_bash(tmp_path, compiler, pythonpath):
+    hook = tmp_path / "image.sh"
+    hook.write_text(
+        'if [[ -z "${SDK_READY:-}" && -n "${PYTHONPATH:-}" ]]; then\n'
+        '  export PYTHONPATH="/sdk/python:$PYTHONPATH"\n'
+        "fi\n"
+        f'export PYTHONPATH="/opt/{compiler}${{PYTHONPATH:+:$PYTHONPATH}}"\n'
+        "export SDK_READY=1\n"
+    )
+    env = dict(
+        os.environ,
+        BASH_ENV=str(ROOT / ".github/scripts/lib/ci_python_env.sh"),
+        FLAGOS_ACCELERATOR="gcu",
+        TORCH_FL_PREVIOUS_BASH_ENV=str(hook),
+        TORCH_FL_CPU_PYTHON=sys.executable,
+    )
+    env.pop("SDK_READY", None)
+    if pythonpath is None:
+        env.pop("PYTHONPATH", None)
+    else:
+        env["PYTHONPATH"] = pythonpath
+    probe = 'printf "%s\\n" "${PYTHONPATH-unset}" "$SDK_READY"'
+    result = subprocess.run(
+        ["bash", "-ec", 'bash -ec "$1"', "probe", probe],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == [
+        f"/sdk/python:{pythonpath}"
+        if pythonpath
+        else ("unset" if pythonpath is None else ""),
+        "1",
+    ]
