@@ -352,3 +352,14 @@ def test_copy_preserves_complex_storage(source_conj, destination_conj):
         return base.cpu()
 
     torch.testing.assert_close(copy(host.to("flagos:0")), copy(host), atol=0, rtol=0)
+
+
+@pytest.mark.anyplatform
+def test_zero_strided_real_components():
+    host = torch.arange(64, dtype=torch.float32).reshape(4, 8, 2)
+    device = host.to("flagos:0")
+    for base in (host, device):
+        view = base[:, 1::2, :]
+        assert view.zero_() is view
+        assert view.device == base.device
+    torch.testing.assert_close(device.cpu(), host, atol=0, rtol=0)
