@@ -646,3 +646,7 @@ def prepare_launches(accelerator: str) -> None:
     # op goes through, so they have to be in place before the first one runs.
     # See the function for the measurement.
     launch.patch_pointwise_dispatch(accelerator)
+    if accelerator == "kunlunxin":
+        from .kunlunxin_addmm import patch_addmm
+
+        patch_addmm()

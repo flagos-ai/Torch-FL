@@ -14,8 +14,9 @@ def patch_small_mm(tuner):
     @wraps(original)
     def prune(self, kwargs):
         configs = original(self, kwargs)
+        name = getattr(self, "__name__", None)
         if (
-            getattr(self, "__name__", None) != "mm_kernel_general"
+            name not in ("mm_kernel_general", "bmm_kernel")
             or getattr(self, "_run_mode", None) != "normal"
             or not isinstance(configs, (list, tuple))
             or len(configs) <= 2
@@ -23,18 +24,31 @@ def patch_small_mm(tuner):
             return configs
         args = getattr(self, "nargs", None) or {}
         shape = [args.get(axis) for axis in "MNK"]
-        if not all(type(d) is int and 0 < d <= 32 for d in shape):
+        if not all(type(d) is int and d > 0 for d in shape):
+            return configs
+        rows, cols, depth = shape
+        if name == "bmm_kernel":
+            # The generic FP32/FP64 BMM uses log buckets and TILE_* metadata.
+            # Only use the published single-tile config after vendor pruning.
+            if max(shape) <= 32:
+                for config in configs:
+                    meta = getattr(config, "kwargs", {})
+                    if all(meta.get("TILE_" + axis) == 32 for axis in "MNK"):
+                        return [config]
+            return configs
+        if rows > 32 or cols > 32 or depth > 64:
             return configs
 
         # Keep the vendor's eligibility checks and break ties in published order.
         # Each tile must cover the full align32 cache bucket.
+        bucket_k = 32 if depth <= 32 else 64
         candidates = []
         for config in configs:
             meta = getattr(config, "kwargs", {})
             m, n, k = (meta.get("BLOCK_" + axis) for axis in "MNK")
             if not all(type(d) is int and d > 0 for d in (m, n, k)):
                 return configs
-            if min(m, n, k) >= 32:
+            if min(m, n) >= 32 and k >= bucket_k:
                 candidates.append((m * n * k, config))
         if len(candidates) < 2:
             return configs

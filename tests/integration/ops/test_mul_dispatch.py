@@ -37,6 +37,7 @@ import torch
 import torch_fl  # noqa: F401
 
 from backend_conf import (
+    assert_flaggems_override,
     route_is_served,
     routed_backend,
     routed_backend_or_none,
@@ -215,7 +216,7 @@ class TestMulTensorDispatch:
             },
             check=False,
         )
-        assert "[flagos dispatch] mul.Tensor -> flagos_python" in result.stderr
+        assert_flaggems_override("mul.Tensor", _run_mul_subprocess, result)
 
     @pytest.mark.flaggems
     @pytest.mark.main_ops

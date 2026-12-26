@@ -33,7 +33,11 @@ import torch
 import torch.nn.functional as F
 import torch_fl  # noqa: F401
 
-from backend_conf import routed_backend, routed_backend_or_none
+from backend_conf import (
+    assert_flaggems_override,
+    routed_backend,
+    routed_backend_or_none,
+)
 from platform_support import detect_platform
 
 
@@ -182,7 +186,7 @@ class TestEmbeddingDispatchLog:
             },
             check=False,
         )
-        assert "[flagos dispatch] embedding -> flagos_python" in result.stderr
+        assert_flaggems_override("embedding", _run_embedding_subprocess, result)
 
     @pytest.mark.flaggems
     @pytest.mark.main_ops

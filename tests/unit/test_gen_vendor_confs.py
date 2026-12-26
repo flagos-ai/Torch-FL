@@ -1045,6 +1045,6 @@ def test_optional_routes_require_a_platform_implementation(platform, route):
 def test_ascend_native_nll_backward_uses_registered_aclnn():
     ordinary = g.build_all(CONF_DIR)["ascend"][1]
     native = g.native_host_routes("ascend", ordinary)
-    assert ordinary["nll_loss_backward"].split()[0] == "flaggems"
+    assert ordinary["nll_loss_backward"].split()[0] == "ascend"
     assert native["nll_loss_backward"] == "ascend"
     assert "nll_loss_backward" in g.vendor_native_ops("ascend")

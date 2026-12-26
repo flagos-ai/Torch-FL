@@ -32,7 +32,7 @@ import sys
 import torch
 import torch_fl  # noqa: F401
 
-from backend_conf import routed_backend_or_none
+from backend_conf import assert_flaggems_override, routed_backend_or_none
 
 
 DEVICE = "flagos:0"
@@ -127,20 +127,7 @@ class TestEmbeddingDenseBackwardDispatch:
             },
             check=False,
         )
-        if route == "gcu":
-            # Enflame only registers the generated TOPS kernel. An unsupported
-            # override must fail explicitly, and the default must run on GCU.
-            assert result.returncode != 0
-            assert "embedding_dense_backward: backend not registered" in result.stderr
-            native = _run_subprocess({"FLAGOS_LOG": "dispatch"})
-            assert native.returncode == 0, native.stderr
-            assert "[flagos dispatch] embedding_dense_backward -> gcu" in native.stderr
-            return
-        assert result.returncode == 0, result.stderr
-        assert (
-            "[flagos dispatch] embedding_dense_backward -> flagos_python"
-            in result.stderr
-        )
+        assert_flaggems_override("embedding_dense_backward", _run_subprocess, result)
 
 
 class TestEmbeddingDenseBackwardAscendDispatch:

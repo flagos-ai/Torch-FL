@@ -179,7 +179,7 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # 221 - 8 + 2: _conj, abs, fill_.Scalar, multinomial, neg,
     # pow.Tensor_Scalar, uniform_ and where.self use the native Ascend paths;
     # eye and eye.m now have FlagGems routes. Counted from the shipped conf.
-    "ascend": 216,
+    "ascend": 215,
     # The default Native Host wheel stages the measured ACLNN routes.
     "ascend_native_host": 187,
     # 454: #672 routed DCU's `mm` and `bmm` to FlagGems (the soft-lowp matrix
