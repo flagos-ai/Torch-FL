@@ -6,6 +6,11 @@
 
 #include "fallback.h"
 
+#if defined(FLAGOS_ACCEL_PPU)
+#include <ATen/MemoryOverlap.h>
+#include <runtime/generator.h>
+#endif
+
 #if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
 #include <native_host/cuda_graph.h>
 #endif
@@ -73,6 +78,26 @@ void cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
         : schema.name() + "." + schema.overload_name();
     fprintf(stderr, "[flagos cpu_fallback] %s\n", name.c_str());
   }
+#if defined(FLAGOS_ACCEL_PPU)
+  // PPU leaves random_.from unclaimed. CPU staging must consume the selected
+  // device generator, without advancing the global CPU stream.
+  const auto& schema = op.schema();
+  if (schema.name() == "aten::random_" && schema.overload_name() == "from") {
+    const auto count = schema.arguments().size();
+    const auto& output = torch::jit::peek(*stack, 0, count).toTensor();
+    if (output.numel() != 0) {
+      at::assert_no_internal_overlap(output);
+      // Validate bounds with ATen before reserving a seed, including casts.
+      const auto low = torch::jit::peek(*stack, 1, count).toInt();
+      const auto high = torch::jit::peek(*stack, 2, count).toOptional<int64_t>();
+      at::empty({0}, output.options().device(at::kCPU)).random_(low, high);
+      auto& generator = torch::jit::peek(*stack, 3, count);
+      const auto seed = c10::flagos::ReserveSeed(
+          generator.toOptional<at::Generator>(), output.get_device());
+      generator = at::detail::createCPUGenerator(seed);
+    }
+  }
+#endif
   at::native::cpu_fallback(op, stack);
 }
 

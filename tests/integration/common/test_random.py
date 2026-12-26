@@ -266,7 +266,10 @@ def test_random_from_replays_strided_integer_draws():
         view = backing[:, 1]
         torch.flagos.manual_seed(74)
         state = torch.flagos.get_rng_state(device)
+        cpu_state = torch.get_rng_state()
         assert view.random_(-7, 13) is view
+        assert not torch.equal(torch.flagos.get_rng_state(device), state)
+        assert torch.equal(torch.get_rng_state(), cpu_state)
         first = view.cpu()
         assert first.dtype == torch.int64 and first.shape == (257,)
         assert (first >= -7).all() and (first < 13).all()
