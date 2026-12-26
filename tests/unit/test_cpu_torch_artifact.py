@@ -501,6 +501,7 @@ def test_accelerator_install_uses_pinned_delivery_even_when_preinstalled(
     tmp_path, function, distribution, prefix, changed
 ):
     checksum = _cohort(tmp_path)
+    target = "DEFAULT" if prefix == "FLAGGEMS" else "ascend"
     wheel = f"{distribution.replace('-', '_')}-1.0-py3-none-any.whl"
     original = hashlib.sha256(b"published release").hexdigest()
     payload = b"changed release" if changed else b"published release"
@@ -532,8 +533,8 @@ def test_accelerator_install_uses_pinned_delivery_even_when_preinstalled(
             "FLAGOS_ACCELERATOR": "ascend",
             "PIP_RETRY_PYTHON": sys.executable,
             f"{prefix}_VERSION": "1.0",
-            f"{prefix}_WHEEL_ascend": wheel,
-            f"{prefix}_WHEEL_SHA256_ascend": original,
+            f"{prefix}_WHEEL_{target}": wheel,
+            f"{prefix}_WHEEL_SHA256_{target}": original,
         },
         text=True,
         capture_output=True,

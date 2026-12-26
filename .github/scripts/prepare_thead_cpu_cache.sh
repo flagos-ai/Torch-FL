@@ -28,7 +28,7 @@ download() {
 
 python_archive=Python-3.12.3.tar.xz
 torch="torch-$CPU_TORCH_VERSION_DEFAULT+cpu-cp312-cp312-manylinux_2_28_x86_64.whl"
-gems="flag_gems-$FLAGGEMS_VERSION_DEFAULT-py3-none-any.whl"
+gems="$FLAGGEMS_WHEEL_DEFAULT"
 tree="flagtree-$FLAGTREE_VERSION_thead-cp312-cp312-linux_x86_64.whl"
 ccache=ccache-4.14.3-linux-x86_64-musl-static.tar.gz
 

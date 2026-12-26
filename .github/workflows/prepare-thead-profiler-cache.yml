@@ -52,7 +52,7 @@ jobs:
             printf '%s  %s\n' "$checksum" "$state/wheels/$name" | sha256sum --check
           }
           torch="torch-$CPU_TORCH_VERSION_DEFAULT+cpu-cp312-cp312-manylinux_2_28_x86_64.whl"
-          gems="flag_gems-$FLAGGEMS_VERSION_DEFAULT-py3-none-any.whl"
+          gems="$FLAGGEMS_WHEEL_DEFAULT"
           tree="flagtree-$FLAGTREE_VERSION_thead-cp312-cp312-linux_x86_64.whl"
           download "https://download-r2.pytorch.org/whl/cpu/$torch" "$torch" \
             ee40b8a4b4b2cf0670c6fd4f35a7ef23871af956fecb238fbf5da15a72650b1d &

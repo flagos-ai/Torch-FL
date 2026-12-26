@@ -139,7 +139,7 @@ def test_rc_install_matrix_matches_hardware_defaults():
 
 def test_rc_prefetch_inputs_match_installed_wheels():
     pins = _pins()
-    assert pins["FLAGGEMS_WHEEL_ascend"] == (
+    assert pins["FLAGGEMS_WHEEL_DEFAULT"] == (
         f"flag_gems-{pins['FLAGGEMS_VERSION_DEFAULT']}-py3-none-any.whl"
     )
     assert pins["FLAGTREE_WHEEL_ascend"] == (
@@ -151,13 +151,65 @@ def test_rc_prefetch_inputs_match_installed_wheels():
         "FLAGTREE_WHEEL_SHA256_thead",
     ):
         assert re.fullmatch(r"[0-9a-f]{64}", pins[key]), key
-    for path in (
-        SCRIPTS_DIR / "prepare_thead_cpu_cache.sh",
-        REPO_ROOT / ".github/workflows/prepare-thead-profiler-cache.yml",
+    workflows = REPO_ROOT / ".github/workflows"
+    for path, target in (
+        (SCRIPTS_DIR / "prepare_ascend_native_host_cache.sh", "ascend"),
+        (workflows / "prepare-cpu-torch.yml", "ascend"),
+        (SCRIPTS_DIR / "prepare_thead_cpu_cache.sh", "thead"),
+        (workflows / "prepare-thead-profiler-cache.yml", "thead"),
     ):
         source = path.read_text()
+        assert '"$FLAGGEMS_WHEEL_DEFAULT"' in source
         assert '"$FLAGGEMS_WHEEL_SHA256_DEFAULT"' in source
-        assert '"$FLAGTREE_WHEEL_SHA256_thead"' in source
+        assert f'"$FLAGTREE_WHEEL_SHA256_{target}"' in source
+
+
+def test_ascend_offline_install_verifies_each_release_before_pip():
+    script = r"""
+set -euo pipefail
+source "$1"
+source "$2"
+verify_ci_wheelhouse() { printf 'verify %s\n' "$*"; }
+pip_retry() { printf 'install %s\n' "${!#}"; }
+flag_gems_installed() { return 0; }
+install_flagtree
+install_flag_gems
+install_flagcx
+
+verify_ci_wheelhouse() { return 1; }
+if install_flag_gems; then exit 1; fi
+"""
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            script,
+            "ascend-test",
+            PINS,
+            SCRIPTS_DIR / "lib/set_env_common.sh",
+        ],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "FLAGOS_ACCELERATOR": "ascend",
+            "TORCH_FL_CPU_TORCH_WHEELHOUSE": "/wheels",
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    pins = _pins()
+    expected = []
+    for package, target in (
+        ("FLAGTREE", "ascend"),
+        ("FLAGGEMS", "DEFAULT"),
+        ("FLAGCX", "ascend"),
+    ):
+        wheel = pins[f"{package}_WHEEL_{target}"]
+        digest = pins[f"{package}_WHEEL_SHA256_{target}"]
+        expected.append(f"verify --pinned-wheel {wheel} {digest}")
+        expected.append(f"install /wheels/{wheel}")
+    assert result.stdout.splitlines() == expected
 
 
 def test_native_host_dependency_checks_match_wheel_pins():
