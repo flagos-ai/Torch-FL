@@ -11,6 +11,12 @@
 
 namespace at::native::flagos {
 
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON)
+// Apply the logical bits to a fresh complex tensor with both metadata bits clear.
+void ApplyHygonComplexMathBits(
+    at::Tensor& result, bool conjugate, bool negative);
+#endif
+
 at::Tensor contiguous(
     const at::Tensor& self,
     c10::MemoryFormat memory_format);
@@ -18,6 +24,11 @@ at::Tensor contiguous(
 at::Tensor materialize_math_bits(
     const at::Tensor& self,
     c10::MemoryFormat memory_format = c10::MemoryFormat::Preserve);
+
+at::Tensor empty_for_copy(
+    const at::Tensor& self,
+    const at::TensorOptions& options,
+    c10::MemoryFormat memory_format);
 
 at::Tensor clone(
     const at::Tensor& self,

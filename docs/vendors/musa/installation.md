@@ -37,7 +37,10 @@ Build flags:
 - `FLAGOS_ACCELERATOR=musa`: selects the MUSA build path and enables `FLAGOS_BUILD_VENDOR=ON`
 - `FLAGOS_BUILD_VENDOR=ON`: compiles generated `mudnn` operator kernels (automatic when `FLAGOS_ACCELERATOR=musa`)
 - `FLAGOS_BUILD_FLAGGEMS=ON`: compiles the optional Python dispatcher callers into the same wheel; runtime routing comes from `backends_mthreads.conf`
-- `FLAGOS_BUILD_BOXING=OFF`: forced (the MUSA toolkit exports no CUDA symbols)
+- CMake requires both `libmudnn.so` and `include/mudnncxx/mudnn.h` to compile
+  the vendor kernels. If either is missing, CMake warns and records the
+  build without the vendor kernel set. Set `FLAGOS_MUSA_REQUIRE_VENDOR=ON`
+  in CMake to require the complete SDK.
 - `FLAGOS_BUILD_FLAGGEMS_CPP=OFF`: automatically disabled because the FlagGems C++ runtime is not built for MUSA
 - `--no-build-isolation`: **required** (without it, pip resolves its own torch into a build overlay, and the extension links against that instead of your installed torch, causing `import torch_fl` to fail with `undefined symbol: c10::ValueError`)
 
@@ -106,6 +109,29 @@ A generic PyPI Triton wheel is not sufficient -- it ships no `mthreads` backend
 To pin the table to one backend for A/B measurement, set
 `FLAGOS_FORCE_BACKEND` to `flaggems` or `vendor`. Ops the target does not
 implement are listed on stderr and stay on their configured backend.
+
+### Streams and AOT hosts
+
+The PrivateUse1 guard supplies `torch.Stream` and the current MUSA stream per
+thread and device. Mudnn, RNG, blocking copies, FlagTree, and Inductor use that
+selection. New streams are borrowed from a bounded pool on each device.
+
+The shared hardware lane builds a `FLAGOS_BUILD_NATIVE_HOST=1` wheel with the
+pinned FlagTree loader and MUSA SDK. It preflights and installs the wheel into
+a separate import directory before running the common `test_compiled_stream_chain`.
+The MUSA launcher uses the compiler target's warp size and the SDK tensor
+descriptor encoding.
+
+The native host build uses the published FlagGems scalar `lerp_` implementation
+with FP32 arithmetic for BF16 tensors. The generated MUSA foreach operators
+cover dense BF16 AdamW state and updates with the vendor's fused FP32
+arithmetic. These kernels are compiled with `mcc` when the wheel is built.
+The BF16 sum route uses the vendor's contiguous input layout, and muDNN
+matrix multiplication follows PyTorch's deterministic-algorithm setting.
+The muDNN routes pass eligible
+CPU scalars directly to the device kernels while preserving the ATen promotion
+rules. The generated cross-entropy route calls the muDNN eager loss for
+contiguous FP32 logits and unweighted class-index targets with mean reduction.
 
 ## Testing
 

@@ -14,11 +14,13 @@
 
 # Codegen staleness and conf/registration consistency gates.
 #
-# Runs every generator's ``--check`` mode that works without a vendor toolkit
+# Runs native-register generators' ``--check`` modes without a vendor toolkit
 # or a built torch_fl, plus the pure-text consistency tests. A stale generated
 # file or a conf route with no registration behind it fails this job with the
 # regen command in the log, so drift surfaces in seconds on ubuntu-latest
 # instead of as a "backend not registered" raise on a hardware runner.
+# Vendor conf generation and its unit tests belong to agnostic-checks.yml:
+# they need no torch, and must not be repeated in this CPU-torch job.
 #
 # Generators that need vendor ATen headers (codegen_ascend, codegen_gcu,
 # codegen_mudnn) or an importable built torch_fl (codegen_ops, codegen_autograd,
@@ -67,19 +69,55 @@ jobs:
           # which needs torchgen (shipped with torch) at import time. Stock CPU
           # torch is enough: no built torch_fl._C and no vendor toolkit.
           pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.10.0"
-          pip install pyyaml pytest
+          pip install pyyaml pytest setuptools wheel
+
+      - name: Verify generated native host semantics
+        env:
+          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+        run: >-
+          python3 -m pytest tests/unit/test_native_host_ir.py
+          tests/unit/test_native_host_constants.py tests/unit/test_native_source_bridges.py
+          tests/unit/test_native_continuation_ir.py tests/unit/test_pointwise_type_promotion.py
+          tests/unit/test_native_source_variants.py
+          -q --tb=short
+
+      - name: Verify model logit acceptance checks
+        env:
+          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+        run: python3 -m pytest tests/unit/test_logits_validation.py -q --tb=short
+
+      - name: Verify native vendor precision contracts
+        env:
+          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+        run: >-
+          python3 -m pytest tests/unit/test_native_vendor_codegen.py
+          tests/unit/test_native_vendor_cohort.py tests/unit/test_kernel_provenance.py
+          tests/unit/test_metax_native_vendor.py
+          tests/unit/test_configured_dtype_routes.py -q --tb=short
+
+      - name: Verify runtime probe precision boundaries
+        env:
+          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+        run: >-
+          python3 -m pytest tests/unit/test_runtime_conformance_report.py
+          -q -rA --tb=short
 
       - name: Run generator --check modes
         run: |
           set -euo pipefail
-          echo "=== gen_vendor_confs.py --check ==="
-          python3 scripts/codegen/gen_vendor_confs.py --check
-          # Regenerates the per-platform FlagGems register lists that a
-          # FlagGems-primary CUDA-ABI build (FLAGOS_BUILD_BOXING=OFF) compiles
-          # instead of the full generated/register.inc. Reads only committed
-          # sources, so --check needs no vendor toolkit.
-          echo "=== codegen_boxing_flaggems_register.py --check ==="
-          python3 scripts/codegen/codegen_boxing_flaggems_register.py --check
+          python3 scripts/codegen/codegen_native_vendor.py --check
+          python3 scripts/codegen/codegen_native_vendor.py --vendor hygon --check
+          python3 scripts/codegen/codegen_native_vendor.py --vendor thead --check
+          python3 scripts/codegen/codegen_metax_native_precision.py --check
+          python3 scripts/codegen/codegen_metax_native_precision.py --vendor thead --check
+          python3 scripts/codegen/codegen_metax_native_precision.py --vendor nvidia --check
+          python3 scripts/codegen/codegen_metax_native_vendor.py --check
+          python3 scripts/codegen/codegen_ops.py --check-native-routes
+          python3 scripts/codegen/codegen_ops.py --check-out-adapters
+          # Checks per-platform FlagGems register lists against committed
+          # sources. No vendor toolkit is required.
+          echo "=== codegen_flaggems_register.py --check ==="
+          python3 scripts/codegen/codegen_flaggems_register.py --check
           echo "=== codegen_gcu_flaggems.py --check ==="
           python3 scripts/codegen/codegen_gcu_flaggems.py --check
           echo "=== codegen_musa_flaggems.py --check ==="
@@ -98,12 +136,23 @@ jobs:
           # the CPU torch installed above.
           echo "=== codegen_kunlunxin.py --check ==="
           python3 scripts/codegen/codegen_kunlunxin.py --check
+          # The FlagGems half of Kunlunxin's PrivateUse1 surface. Registers the
+          # ops in KUNLUNXIN_FLAGGEMS_MEASURED (empty until the P800 survey
+          # lands), so --check normally just proves the header is current. Reads
+          # only committed sources plus the shared generated/register.inc, so it
+          # needs no vendor toolkit -- only the torchgen from the CPU torch above.
+          echo "=== codegen_kunlunxin_flaggems.py --check ==="
+          python3 scripts/codegen/codegen_kunlunxin_flaggems.py --check
           # Same contract as kunlunxin: reads the shared generated/register.inc
           # plus the committed iluvatar_flaggems_register.inc and its own op
           # table, writes iluvatar_kernels.cc / iluvatar_register.inc. No vendor
           # toolkit and no built torch_fl -- only the CPU torchgen above.
           echo "=== codegen_iluvatar.py --check ==="
           python3 scripts/codegen/codegen_iluvatar.py --check
+          echo "=== codegen_native_foreach.py --check ==="
+          python3 scripts/codegen/codegen_native_foreach.py --check
+          python3 scripts/codegen/codegen_metax_cat.py --check
+          python3 scripts/codegen/codegen_cambricon.py --check
           # The Apple Metal (MPSGraph) operator layer. Reads only committed
           # sources (generated/register.inc to cross-check the op names) and
           # imports codegen_ops for the dispatcher naming, so --check needs no
@@ -115,9 +164,15 @@ jobs:
       - name: Run conf/registration consistency tests
         run: |
           set -euo pipefail
+          # test_kunlunxin_flaggems_compat.py sits here rather than in
+          # agnostic-checks.yml, whose file list is explicit: it is a
+          # source-level contract on the FlagGems registration path and the
+          # kunlunxin shim, so it belongs with the other files that pin what
+          # codegen emits. It reads only committed sources -- no torch, no XPU,
+          # no built wheel.
           python3 -m pytest \
             tests/unit/test_conf_registration_consistency.py \
-            tests/unit/test_gen_vendor_confs.py \
+            tests/unit/test_kunlunxin_flaggems_compat.py \
             -v --tb=short -p no:cacheprovider
 
       - name: Run FlagGems conf/codegen consistency tests

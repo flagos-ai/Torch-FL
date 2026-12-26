@@ -139,14 +139,36 @@ bool MpsSupportsSoftplusDtype(
 // so both take the CPU reference.
 bool MpsSupportsTrigDtype(at::ScalarType dtype);
 
+// Whether a rounding op (`ceil`, `floor`, `round`, `trunc`) computes on the
+// MPSGraph path. All four are dtype-preserving: the reference returns the
+// operand's own width, and an integral operand comes back unchanged because it
+// is already an integer. So the only question is whether the graph can carry the
+// element type -- bool included would be wrong, since the reference raises for a
+// bool operand, and float64 has no MPSGraph element type. Both decline to the
+// round-trip, where the reference answers or raises in its own words.
+bool MpsSupportsRoundingDtype(at::ScalarType dtype);
+
+// Whether a unary predicate (`isnan`, `isinf`, `isneginf`, `isposinf`,
+// `signbit`) computes on the MPSGraph path.
+//
+// These answer a **bool** tensor whatever the operand's width, and the graph
+// selects that width from the node rather than from the result, so the predicate
+// is about the operand. Integral operands are served: `isnan`/`isinf` are false
+// for them and `signbit` is a real question the graph can answer. float64 has no
+// MPSGraph element type and takes the round-trip.
+//
+// `isinf`/`isneginf`/`isposinf` are not single nodes -- MPSGraph has
+// `isInfiniteWithTensor:` and `signbitWithTensor:` and nothing that combines
+// them -- so those bodies compose the two. See T_ISINF.
+bool MpsSupportsPredicateDtype(at::ScalarType dtype);
+
 // Gather source values at dense row-major int32 addresses and reshape the
 // flat graph result to the aten result. False means MPSGraph declined the
 // graph, so the caller can use its checked reference.
 bool MpsGatherIndex(
     const at::Tensor& out,
     const at::Tensor& source,
-    const at::Tensor& addresses,
-    at::IntArrayRef source_storage_shape);
+    const at::Tensor& addresses);
 
 // Resolve aten's cumsum axis against the operand rank. False for a rank-zero
 // tensor or an axis outside the rank, where the reference reports the error.
@@ -238,15 +260,6 @@ bool MpsSupportsScalarDtype(at::ScalarType self_dtype, const at::Scalar& other);
 // with the caller's bool dtype.
 bool MpsSupportsAllDtype(at::ScalarType dtype);
 
-// argmax is reduced through float32 coordinates, which exactly represent the
-// realistic axis lengths. The result is int64, as in the reference.
-bool MpsSupportsArgmaxDtype(at::ScalarType dtype);
-
-// MPSGraph constants of a float or integer type, including inf for the floats.
-// `out` receives a strong reference that the autorelease pool releases.
-bool MpsPositiveInfinity(
-    MPSGraph* graph, at::ScalarType dtype, MPSGraphTensor** out);
-
 // triu selects values without arithmetic, so it is available at every mapped
 // element type except uint8. A missing uint8 MPSGraph mapping is declined.
 bool MpsSupportsTriuDtype(at::ScalarType dtype);
@@ -265,6 +278,11 @@ constexpr int64_t kMpsTriangularSolveMaxRows = 64;
 bool MpsSupportsReduceDtype(
     at::ScalarType dtype,
     const std::optional<at::ScalarType>& out_dtype);
+
+// The `int[1]`-dimension reductions (`amax`, `amin`, `prod`) take no `dtype`
+// argument at all, so there is no out_dtype to check -- the same question with
+// nothing to compare against.
+bool MpsSupportsReduceDtype(at::ScalarType dtype);
 
 // Whether an aten `_softmax` over a tensor of `self_dtype` computes exactly on
 // the MPSGraph path, and the dtype the result comes back in.
@@ -840,17 +858,22 @@ bool MpsSupportsTakeDtype(
 // reciprocal overflows from the same boundary: `1 / 1.17e-38` is `8.5e37` on the
 // reference and `inf` from the graph.
 //
-// This is not a division property, and the measurement says so plainly:
-// `mul.Tensor` flushes the identical way and has been routed to this backend
-// since stage 2 (`1e-38 * 0.5` -> `0`), as does `add.Tensor` (`1e-39 + 1e-39`
-// -> `0`). So the choice here is "div behaves like the mul and add this branch
-// already serves" or "div is the only arithmetic op on the device with a
-// different subnormal policy from its three siblings", and the first is both the
-// smaller surprise and the one already shipped. Nothing in an attention or
-// normalization path evaluates a division whose result is subnormal -- those are
-// O(1) by construction -- so this is a boundary the branch documents rather than
-// one it meets. test_mps_div.py pins it as intentional beside the ``mul`` case
-// it shares.
+// This is not a division property either way, and re-measuring it showed the
+// earlier reading was too wide. The first version of this note recorded that
+// `mul.Tensor` flushed identically (`1e-38 * 0.5` -> `0`) and that `add.Tensor`
+// did too (`1e-39 + 1e-39` -> `0`). On the M5 the suite was then re-run on,
+// both keep the subnormal: `multiplicationWithPrimaryTensor:` over two runtime
+// operands returns `5.0e-39` and `additionWithPrimaryTensor:` returns `2.0e-39`,
+// while every division spelling still returns `0`. So the flush belongs to the
+// node body, not to the platform: the division and reciprocal nodes flush and
+// the additive and multiplicative ones do not, on one and the same host. The
+// constant body is a third reading even under one selector -- `aten::mul.Scalar`
+// reaches `MpsConstant`'s folded `constantWithScalar:` and flushes there while
+// `aten::mul.Tensor` over the same values keeps them -- which is why each body
+// is probed rather than inheriting a sibling's answer. Nothing in an attention
+// or normalization path evaluates a division whose result is subnormal -- those
+// are O(1) by construction -- so this is a boundary the branch documents rather
+// than one it meets. test_mps_div.py pins each body against its own probe.
 //
 // The other case that separates the plausible readings -- `a / b` against
 // `a * reciprocal(b)` -- does **not** show up here: measured against `at::div`
@@ -1163,6 +1186,9 @@ MPSGraphTensor* MpsPowByScalar(
     const at::Scalar& exponent,
     at::ScalarType dtype);
 
+// Initialize a newly allocated one-element float tensor in shared storage.
+bool MpsInitializeFloatScalar(const at::Tensor& scalar, float value);
+
 // One string naming a graph *body*: the op, plus every host value the body bakes
 // in as a constant (an `alpha`, the axes a reduction covers). The operands' own
 // signature -- dtype, shape and element count of every operand and of `out` --
@@ -1231,10 +1257,8 @@ std::string MpsGraphKey(const char* op, const Parts&... parts) {
 //     the same stream is already ordered behind the graph.
 //   * Reads that leave the device -- the CPU round-trip a declined op or
 //     `.cpu()` takes -- go through the runtime's copy path, which drains.
-//   * A sentinel command buffer is committed after the graph
-//     (FlagosMPSStreamSentinel), so StreamQuery and StreamSynchronize see this
-//     work rather than only what the runtime itself committed. That is what the
-//     caching allocator's block-reuse check reads.
+//   * The runtime commits the final graph command buffer. StreamQuery,
+//     StreamSynchronize and the caching allocator track that buffer.
 //
 // False when an operand or `out` is not backed by a buffer the runtime owns
 // (MpsBufferOf), or when `build` returns nil to decline, or when the graph does
@@ -1341,12 +1365,6 @@ MPSGraphTensorData* MpsTensorData(
     size_t byteOffset,
     int64_t count,
     MPSDataType dtype);
-
-// Whether this build and host can describe an MTLBuffer at a nonzero byte
-// offset. False under an SDK older than Xcode 16 or a macOS runtime older than
-// 15; a caller that cannot stage its own asynchronous operands should then take
-// its host fallback.
-bool MpsOffsetTensorDataAvailable();
 
 // The 1-D placeholder matching a MpsTensorData over `count` elements. This is
 // the only shape a buffer-backed tensor is given; `MpsReshape` turns it into the

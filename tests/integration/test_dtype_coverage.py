@@ -31,7 +31,7 @@ import os
 
 import pytest
 import torch
-import torch_fl  # noqa: F401
+import torch_fl
 from platform_support import detect_platform
 
 
@@ -76,6 +76,7 @@ _REFERENCE_NEG_IS_ASCEND_ONLY = detect_platform() != "ascend"
 # disagreement is arithmetic rather than a missing kernel.
 _GCU = detect_platform() == "gcu"
 _MUSA = detect_platform() == "musa"
+_HYGON = detect_platform() == "dcu"
 
 
 # Two operations have no route at all on a wheel whose conf serves neither of
@@ -172,6 +173,10 @@ def _probe_to_dtype() -> bool:
 
 
 def _to_dtype_is_routed() -> bool:
+    if torch_fl._build_config.ACCELERATOR == "hygon" and getattr(
+        torch_fl._build_config, "NATIVE_VENDOR", False
+    ):
+        return True
     return _probe_to_dtype()
 
 
@@ -188,25 +193,6 @@ def _masked_select_is_routed() -> bool:
 # takes its TF32 kernel. 1e-5 is ~35x above the worst faithful measurement and
 # ~26x below the best reduced-precision one.
 FP32_MATMUL_RELATIVE_ERROR = 1e-5
-
-# Ascend is the one backend that cannot meet that bound, and it does not claim
-# to: the cube takes an HF32 (10-bit mantissa) input format by request --
-# `get_cube_math_type(true)` in `csrc/aten/backends/ascend/matmul.cc`, the
-# switch `scripts/tools/verify_flaggems_ascend.py` reads as "~5e-3 on a K=128
-# matmul" and this file's TestMatrixOps sibling in `tests/integration/test_ops.py`
-# carries as its `MM_RTOL`/`MM_ATOL` comment, flat at ~1.5e-4 relative. The
-# switch the cases below are about -- `torch.backends.cuda.matmul.allow_tf32`
-# and the `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE` that seeds it -- has no effect on
-# that path, so xfail rather than assert: a precision mode the backend chose is
-# not a contract worth reddening its job over, and xfail turns into an XPASS the
-# day Ascend starts computing fp32 in fp32.
-_ASCEND = detect_platform() == "ascend"
-
-_ASCEND_HF32_REASON = (
-    "Ascend's cube takes the reduced-precision HF32 input format by request "
-    "(get_cube_math_type(true) in csrc/aten/backends/ascend/matmul.cc), and "
-    "the TF32 switches this case is about do not reach that path"
-)
 
 
 def _relative_error(got, reference):
@@ -274,6 +260,155 @@ class TestFactoryDtypeSupport:
 
 class TestUnaryDtypeSupport:
     """Unary operations must handle all appropriate dtypes."""
+
+    @pytest.mark.skipif(not _HYGON, reason="exercises the Hygon FP64 activation path")
+    @pytest.mark.parametrize(
+        "slope",
+        [0.2, -0.2, float("inf"), float("nan")],
+        ids=["pos", "neg", "inf", "nan"],
+    )
+    def test_leaky_relu_double_preserves_slope_and_layout(self, slope):
+        storage = torch.tensor(
+            [
+                [-3.123456789, -1.234567891, -0.0, 0.0],
+                [-float("inf"), float("inf"), 2**-1074, -(2**-1074)],
+                [float("nan"), 1.0, -0.987654321, 0.123456789],
+            ],
+            dtype=torch.float64,
+        )
+        host = storage.T
+        data = storage.to(DEVICE).as_strided(host.shape, host.stride())
+        expected = torch.ops.aten.leaky_relu.default(host, slope)
+        actual = torch.ops.aten.leaky_relu.default(data, slope)
+
+        assert actual.device == data.device
+        assert actual.stride() == expected.stride()
+        actual = actual.cpu()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+        zeros = expected == 0
+        torch.testing.assert_close(actual[zeros].signbit(), expected[zeros].signbit())
+
+    @pytest.mark.skipif(not _HYGON, reason="exercises the Hygon FP64 activation path")
+    def test_leaky_relu_double_out_validates_and_preserves_destination(self):
+        host = torch.tensor(
+            [-3.123456789, -1.234567891, 0.123456789], dtype=torch.float64
+        )
+        data = host.to(DEVICE)
+        expected = torch.ops.aten.leaky_relu.default(host, 0.2)
+        op = torch.ops.aten.leaky_relu.out
+        backing = torch.full((6,), 99.0, dtype=torch.float64)
+        device_backing = backing.to(DEVICE)
+        target = device_backing.as_strided((3,), (2,), 1)
+
+        assert op(data, 0.2, out=target) is target
+        backing[1::2] = expected
+        torch.testing.assert_close(device_backing.cpu(), backing, rtol=0, atol=0)
+
+        result = torch.empty(0, dtype=torch.float64, device=DEVICE)
+        assert op(data, 0.2, out=result) is result
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+        empty = torch.empty(0, dtype=torch.float64, device=DEVICE)
+        assert op(empty, 0.2, out=empty) is empty
+
+        wrong_dtype = torch.empty(3, dtype=torch.float32, device=DEVICE)
+        with pytest.raises(RuntimeError, match="expected Double"):
+            op(data, 0.2, out=wrong_dtype)
+        source = device_backing.as_strided((3,), (1,))
+        overlapping = device_backing.as_strided((3,), (1,), 1)
+        with pytest.raises(RuntimeError, match="single memory location"):
+            op(source, 0.2, out=overlapping)
+
+    @pytest.mark.dcu
+    @pytest.mark.skipif(detect_platform() != "dcu", reason="Hygon FP64 reciprocal")
+    @pytest.mark.parametrize("layout", ["reported", "strided", "scalar", "empty"])
+    def test_reciprocal_float64_matches_cpu(self, layout):
+        if layout == "reported":
+            host = torch.linspace(0.1, 3.1, 257, dtype=torch.float64)
+        elif layout == "strided":
+            values = torch.tensor(
+                [
+                    0.0,
+                    -0.0,
+                    float("inf"),
+                    float("-inf"),
+                    float("nan"),
+                    1.0 + 2**-40,
+                    float.fromhex("0x0.cp-1022"),
+                    float.fromhex("0x0.0000000000001p-1022"),
+                    torch.finfo(torch.float64).max,
+                ],
+                dtype=torch.float64,
+            )
+            host = torch.stack((torch.full_like(values, 3), values, values, -values), 1)
+        elif layout == "scalar":
+            host = torch.tensor(-1.0 - 2**-40, dtype=torch.float64)
+        else:
+            host = torch.empty((0, 21), dtype=torch.float64)
+
+        def view(tensor):
+            if layout == "strided":
+                return tensor[:, 1::2].t()
+            if layout == "empty":
+                return tensor.t()
+            return tensor
+
+        def check(actual, expected):
+            assert actual.device == target.device
+            assert actual.stride() == expected.stride()
+            actual = actual.cpu()
+            torch.testing.assert_close(
+                actual, expected, rtol=1e-12, atol=0, equal_nan=True
+            )
+            zero = expected == 0
+            assert torch.equal(actual.signbit()[zero], expected.signbit()[zero])
+
+        target = host.to(DEVICE)
+        source = view(target)
+        reference = view(host)
+        torch.ops.flagos.strict_host_routes(True)
+        try:
+            actual = source.reciprocal()
+            assert not torch._C._is_alias_of(actual, source)
+            check(actual, reference.reciprocal())
+            check(target, host)
+
+            version = source._version
+            assert source.reciprocal_() is source
+            assert source._version == version + 1
+            reference.reciprocal_()
+            # Copy the dense backing once, including the gaps in the view.
+            assert source.stride() == reference.stride()
+            assert source.storage_offset() == reference.storage_offset()
+            assert torch._C._is_alias_of(source, target)
+            check(target, host)
+        finally:
+            torch.ops.flagos.strict_host_routes(False)
+
+    @pytest.mark.dcu
+    @pytest.mark.skipif(detect_platform() != "dcu", reason="Hygon FP64 reciprocal")
+    def test_reciprocal_float64_backward_and_expanded_output(self):
+        host = torch.linspace(0.1, 3.1, 257, dtype=torch.float64).requires_grad_()
+        source = host.detach().to(DEVICE).requires_grad_()
+        grad = torch.linspace(-0.7, 0.9, 257, dtype=torch.float64)
+        device_grad = grad.to(DEVICE)
+        host_expanded = host.detach()[:1].expand(9)
+        expanded = source.detach()[:1].expand(9)
+        torch.ops.flagos.strict_host_routes(True)
+        try:
+            torch.testing.assert_close(
+                expanded.reciprocal().cpu(),
+                host_expanded.reciprocal(),
+                rtol=1e-12,
+                atol=0,
+            )
+            with pytest.raises(RuntimeError, match="single memory location"):
+                expanded.reciprocal_()
+            source.reciprocal().backward(device_grad)
+        finally:
+            torch.ops.flagos.strict_host_routes(False)
+        host.reciprocal().backward(grad)
+        assert source.grad.device == source.device
+        torch.testing.assert_close(source.grad.cpu(), host.grad, rtol=1e-12, atol=0)
 
     @pytest.mark.parametrize("dtype", FLOAT_DTYPES + INT_DTYPES)
     def test_neg_preserves_dtype(self, dtype):
@@ -378,7 +513,6 @@ class TestBinaryDtypeSupport:
         result = torch.matmul(a.to(DEVICE), b.to(DEVICE)).cpu()
         torch.testing.assert_close(result, torch.matmul(a, b), rtol=1e-12, atol=1e-12)
 
-    @pytest.mark.xfail(_ASCEND, reason=_ASCEND_HF32_REASON, strict=False)
     def test_float32_mm_is_computed_in_float32(self):
         """An fp32 `mm` is an fp32 computation, not a reduced-precision one.
 
@@ -399,7 +533,6 @@ class TestBinaryDtypeSupport:
         relative = _relative_error(got, torch.mm(a.double(), b.double()))
         assert relative < FP32_MATMUL_RELATIVE_ERROR, _precision_failure("mm", relative)
 
-    @pytest.mark.xfail(_ASCEND, reason=_ASCEND_HF32_REASON, strict=False)
     def test_float32_bmm_is_computed_in_float32(self):
         """The batched case, which is where attention loses the bits it needs.
 

@@ -61,12 +61,10 @@ Usage:
     python3 scripts/codegen/gen_vendor_confs.py --check     # exit 1 if any is stale
     python3 scripts/codegen/gen_vendor_confs.py --stats     # print a coverage table
 
-The one exception to "one conf per platform" is the day-0 boxing-only variant
-(backends_<platform>_boxing.conf) that NVIDIA, MetaX, DCU and PPU also get; see
-BOXING_VARIANT_PLATFORMS for what it is and when it goes away.
 """
 
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -90,10 +88,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # touching PPU, and PPU overriding a value in a file it also enumerates from is
 # the round trip this script avoids everywhere else.
 #
-# generated/register.inc is the artifact the CUDA line and the PPU line both
-# compile (the `#else` branch of csrc/aten/register.cc), which is the same reason
-# the vendor kernel sets below are read from the generated C++ rather than from a
-# conf.
+# generated/register.inc is the full list of generated registrations. Vendor
+# kernel sets are read from the platform's selected fragments of that surface.
 GENERATED_REGISTER_INC = REPO_ROOT / "csrc/aten/generated/register.inc"
 
 # Where the backend coverage sets come from. These used to be three shared conf
@@ -106,75 +102,28 @@ from backend_coverage import (  # noqa: E402
     FLAGGEMS_CPP_OPS,
     FLAGGEMS_PYTHON_OPS,
     FLAGGEMS_HOLDS,
+    vendor_only,
     FLAGGEMS_PYTHON_OPS_FROZEN,
     TILEOPS_OPS,
 )
 
-# Vendors that get a full-coverage conf.
-#
-# Only a platform whose PrivateUse1 registration is a *subset* of the op list
-# belongs here, because that is what makes `none` honest. Claiming an op on
-# PrivateUse1 with no kernel behind it does not fall back -- the call reaches the
-# dispatcher and raises on the empty slot -- whereas leaving it unregistered lets
-# it box to cpu_fallback. So `none` means cpu_fallback only where registration
-# skips the op, and these three platforms are the ones that skip:
-#
-#   platform  registration branch in csrc/aten/register.cc   m.impl count
-#   musa      musa_register.inc + musa_flaggems_register.inc  517
-#   gcu       gcu_register.inc + gcu_flaggems_register.inc     401
-#   ascend    ascend_register.inc                              372
-#
-# metax, tsingmicro and dcu fall through to the `#else` branch and register the
-# full generated list (~2034), so a `none` entry there would be a guaranteed
-# raise rather than a fallback. metax and dcu are handled as CUDA-boxing
-# platforms below (see BOXING_PLATFORMS); backends_tsingmicro.conf stays
-# hand-written.
-#
-#   vendor -> (conf naming its native kernels, other .inc files it registers)
-#
-# The sets are read from the generated C++ rather than from the conf this script
-# rewrites, so there is no round trip to survive: registration and routing are
-# derived from the same artifact the compiler sees.
-VENDORS = {
-    "mthreads": (
-        "backends/mthreads/generated/musa_register.inc",
-        ("backends/mthreads/generated/musa_flaggems_register.inc",),
-    ),
-    "enflame": (
-        "backends/enflame/generated/gcu_register.inc",
-        ("backends/enflame/generated/gcu_flaggems_register.inc",),
-    ),
-    "ascend": ("backends/ascend/generated/ascend_register.inc", ()),
-    # Kunlunxin has no FlagGems .inc to fold in yet: the vendor torch shim on
-    # this SDK hardcodes the FlagGems runtime device name to "nvidia" while the
-    # tensors dispatch on PrivateUse1, so flag_gems' own gate always falls
-    # through and every FlagGems Python route dies at its first op. Until that
-    # is fixed (or the SDK ships a PrivateUse1-named runtime), kunlunxin has a
-    # single native .inc and no extra registration file.
-    "kunlunxin": ("backends/kunlunxin/generated/kunlunxin_register.inc", ()),
-    # Apple Silicon (Metal). Like kunlunxin this is a native backend with a
-    # single registration .inc and no FlagGems file to fold in: no Metal
-    # FlagTree/Triton line exists, so backends_apple.conf routes the ops
-    # backends/apple/generated/mps_register.inc claims to the `mps` kernel and
-    # everything else to `none` (cpu_fallback). After stage 2 that is the
-    # `unary`, `binary`, `binary_scalar` and `reduce` categories; see
-    # scripts/codegen/codegen_mps.py.
-    "apple": ("backends/apple/generated/mps_register.inc", ()),
-    # Iluvatar is still FlagGems-primary, but it now has a native (non-boxing)
-    # .inc for the first cohort of corex ixdnn/ixblas kernels, so the native slot
-    # is no longer empty. backends_iluvatar.conf routes an op to `flaggems` where
-    # FlagGems covers it, to `iluvatar` where only the vendor kernel does, and to
-    # `none` otherwise (cpu_fallback). The two .inc files are included into the
-    # same PrivateUse1 TORCH_LIBRARY_IMPL body, so they must be disjoint -- the
-    # generator (scripts/codegen/codegen_iluvatar.py) intersects its claims
-    # against the FlagGems .inc for exactly that reason.
-    "iluvatar": (
-        "backends/iluvatar/generated/iluvatar_register.inc",
-        ("backends/iluvatar/generated/iluvatar_flaggems_register.inc",),
-    ),
+# Native coverage comes from the same generated fragments CMake selects.
+# Additional FlagGems claims can extend that surface without adding vendor kernels.
+PLATFORM_REGISTRATIONS = {
+    row["vendor"]: row["registration"]
+    for row in json.loads(
+        (REPO_ROOT / "cmake/flagos_platforms.json").read_text(encoding="utf-8")
+    )["accelerators"].values()
 }
+VENDORS = {}
+for _vendor, _registration in PLATFORM_REGISTRATIONS.items():
+    _native = _registration.get("vendor") or _registration.get("base")
+    # TsingMicro maintains its own sparse routing config.
+    if _native and _vendor != "tsingmicro":
+        _flaggems = _registration.get("flaggems")
+        VENDORS[_vendor] = (_native, (_flaggems,) if _flaggems else ())
 
-# Ops a vendor registers straight from register.cc instead of its .inc, so they
+# Ops a vendor registers outside its checked-in .inc fragments, so they
 # are invisible to the .inc scan. Ascend claims aten::matmul (and the
 # matmul_backward the derivative then binds to) on PrivateUse1 under
 # `#if defined(USE_ASCEND)` so the call hits the fused aclnnMatmul rather than
@@ -199,8 +148,8 @@ VENDORS = {
 # `view_as_real` is the same pair of reasons one step downstream: it is the view
 # FlagGems' complex arithmetic decomposes into (`ops/add.py`), a `none` route
 # refuses it at the ViewOp key like `_conj`, and FlagGems' own route for it is
-# the kernel that is missing (see its entry in NATIVE_TRITON_GAPS). register.cc
-# publishes ATen's metadata kernel for it under the same guard.
+# the kernel that is missing (see its entry in NATIVE_TRITON_GAPS). CMake adds
+# the shared ATen metadata claim to register_ops.inc.
 #
 # The three in-place add/div overloads are a different pair of reasons again:
 # they are not views, but FlagGems' complex path is wrong for `add` (complex128
@@ -210,17 +159,26 @@ VENDORS = {
 # unchanged. register.cc publishes add_/div_: add_ through ATen's own add_out,
 # div_ through a host round trip (ATen's complex div writes its destination
 # before it reads its sources, so it is wrong when the destination is the
-# operand). `add.Tensor` and `add.Scalar` are in NATIVE_TRITON_GAPS but
-# not here: they take the out-of-place -> in-place lowering to the same kernel,
-# and an out= m.impl cannot be registered under the add.Tensor schema.
+# operand). `add.Tensor` and `add.Scalar` are neither here nor gapped any more:
+# they are routed to `flaggems`, and the complex operand that route cannot take
+# leaves it through the runtime dtype escape, which lands in a kIluvatar slot
+# register.cc fills with an out-of-place host round trip (an out= m.impl cannot
+# be registered under the add.Tensor schema). A slot is not a route, so the
+# generator has nothing to name for them here.
 EXTRA_NATIVE = {
     "ascend": {"matmul", "matmul_backward"},
+    "kunlunxin": {"scaled_dot_product_attention"},
     "iluvatar": {
         "_conj",
         "view_as_real",
         "add_.Tensor",
         "add_.Scalar",
         "div_.Tensor",
+        # Hand-registered by csrc/aten/sdp_choice_stub.cc's Iluvatar arm, which
+        # calls the fused libixattnbkd kernel; the `.inc` scan cannot see it.
+        # Listed here so `vendor_registered_ops` and the conf agree, and routed
+        # by COMPOSITE_NATIVE rather than by `route()`.
+        "scaled_dot_product_attention",
     },
 }
 
@@ -284,120 +242,30 @@ ESCAPE_NATIVE = {
     }
 }
 
-# CUDA-ABI platforms (cuda, metax, dcu, ppu) use the same five-key shape as a
-# native vendor, but they have no vendor kernel library of their own: their
-# `<vendor>` slot is empty, and every op FlagGems does not cover reaches
-# `none` (cpu_fallback). A default conf on this tree never routes `boxing` --
-# see AGENTS.md ("Day-0 boxing confs"). The CUDA-ABI kernel is reachable only
-# through the day-0 variants below, which are opt-in.
-#
-# The gap set is per-platform, not a FlagGems defect: the kernel works elsewhere,
-# but this platform's triton backend cannot run it, so the op is held off the
-# FlagGems route. In a default conf that means `none`; in a day-0 variant it
-# means `boxing`. MetaX's and DCU's are still recovered by diffing those
-# platform's confs -- an op FlagGems covers whose conf line reads `boxing` is a
-# gap that platform measured, so the set is read back from the artifact instead
-# of restated, and the per-op diagnosis is in BOXING_GAP_NOTES below. That round
-# trip only holds while this script is the confs' sole writer: codegen_ops.py
-# wrote backends_metax.conf and backends_hygon.conf as well until #459, from
-# fallback sets that had drifted away from the confs, so a documented full
-# regeneration silently reverted the pins the diff had recovered. PPU's is a
-# literal (BOXING_TRITON_GAPS) because the diff cannot tell a gap from a policy
-# exception on a flaggems-first platform.
-#
-#   platform -> conf naming that platform's triton gaps
-BOXING_PLATFORMS = {
+# These CUDA-ABI platforms share the measured FlagGems route generator.
+# Uncovered operators use CPU fallback. NVIDIA's config is generated by
+# codegen_ops.py.
+CUDA_ABI_PLATFORMS = {
     "metax": "backends_metax.conf",
     "hygon": "backends_hygon.conf",
-    # PPU's triton gap set is the mm/bmm family. PPU's triton build rejects the
-    # `num_ldmatrixes` kwarg that FlagGems' _hygon mm/bmm kernel passes to
-    # triton's mm_kernel: mm raises KeyError at triton/runtime/jit.py:_pack_args,
-    # and bmm reaches the same kernel and stalls inside triton compilation.
-    # Measured on the PPU runner, routing mm to flaggems turned a 2.87s
-    # test_factory_ops.py into 1801s (28 minutes inside test_mm alone) and left
-    # the process exiting on SIGSEGV. PPU previously had no conf of its own and
-    # read backends_nvidia.conf, so it silently inherited every CUDA FlagGems
-    # route; a separate conf is what lets the two platforms disagree about
-    # mm/bmm. Filed upstream as FlagGems issue #6225.
     "thead": "backends_thead.conf",
 }
-
-# Platforms that get a second, boxing-only conf: backends_<platform>_boxing.conf.
-#
-# NVIDIA, MetaX, Hygon DCU and the PPU (T-Head) are CUDA-compatible, so a boxing
-# build can serve every op by re-dispatching PrivateUse1 -> CUDA into the
-# vendor's own libtorch, with no FlagGems kernel behind anything. That wheel is
-# the day-0 path for a new model: a model whose ops FlagGems does not cover yet
-# runs on the vendor's real kernels instead of degrading to cpu_fallback, and it
-# needs no per-op work. The default conf for each of these platforms stays
-# FlagGems-primary, which is what a default wheel is built for.
-#
-# The variant routes ONLY `flaggems` (and `flaggems_cpp` on a platform that
-# actually compiles that slot) with `boxing` behind everything else. The
-# platform's measured triton gaps are applied as usual, so an op FlagGems
-# covers but this platform's triton backend cannot run still goes to boxing
-# rather than to a kernel that would raise. The measured composite routes
-# (scaled_dot_product_attention on DCU) are NOT applied: they are FlagGems
-# routes on evidence, and this file's premise is that FlagGems is not what a
-# day-0 model is trusted to at all.
-#
-# NVIDIA has no row above because its generated conf is backends_nvidia.conf,
-# written by codegen_ops.py; the `_boxing` variant is the one file here this
-# script owns for it.
-#
-# This is a temporary artifact. Once a platform's vendor kernels + FlagGems
-# routes cover what day-0 models need, its `_boxing` conf goes away and the
-# table row with it. See AGENTS.md ("Day-0 boxing confs") before extending the
-# table -- do not add a platform because boxing is convenient for it.
-BOXING_VARIANT_PLATFORMS = {
-    # key -> (base conf, is the base in BOXING_PLATFORMS?)
-    "nvidia": ("backends_nvidia.conf", False),
-    "metax": ("backends_metax.conf", True),
-    "hygon": ("backends_hygon.conf", True),
-    "thead": ("backends_thead.conf", True),
-}
-# The CUDA-boxing route, spelled "boxing" rather than "cuda": the two name
-# different things (borrow ATen's CUDA kernel from a flagos tensor through
-# DeviceBoxingGuard vs run it on a real NVIDIA device), and only the first is
-# what a boxing platform means.
-BOXING_FALLBACK = "boxing"
-
-# The boxing variants list no FlagGems coverage, because
-# build_boxing_variants() passes `py_here` empty for them: their premise is that
-# FlagGems is not what a day-0 model is trusted to. These two are the exception,
-# and for a reason that is measured rather than a preference: boxing them to the
-# CUDA kernel does not reproduce the draw.
-#
-# The boxing kernel is `at::native_dropout` through DeviceBoxingGuard
-# (generated/cuda_kernels.cc), so it reads ATen's own
-# `getDefaultCUDAGenerator()` -- and on a CPU-torch wheel `torch.manual_seed`
-# cannot reach that generator (there is no `torch._C._cuda_manualSeed`
-# binding). The FlagGems kernel reads the shared flagos generator instead, which
-# is the seed source `torch.manual_seed` does write. Measured on the NVIDIA
-# boxing lane: two `F.dropout(ones, 0.5)` calls at the same seed drew different
-# masks -- test_rng_dispatch.py::TestRngDropout::test_dropout_reproducible,
-# failing on main (run 40255168276) and on the PR that followed it.
-BOXING_VARIANT_FLAGGEMS_OPS = frozenset({"native_dropout", "native_dropout_backward"})
-BOXING_VARIANT_FLAGGEMS_NOTE = (
-    "native_dropout and native_dropout_backward are routed to flaggems rather",
-    "than boxing: the boxing kernel is ATen's native_dropout, so it draws from",
-    "getDefaultCUDAGenerator(), which torch.manual_seed cannot write on a",
-    "CPU-torch wheel. Measured: two dropout calls at the same seed drew",
-    "different masks",
-    "(test_rng_dispatch.py::TestRngDropout::test_dropout_reproducible, run",
-    "40255168276). Which generator a seed reaches is a property of the kernel",
-    "library and not of the platform, so every variant gets this. The .out",
-    "overloads stay on boxing: FlagGems registers no kernel for them on any",
-    "platform, and a conf row is a claim that one exists.",
-)
 
 # Generated conf notes for platform-specific FlagGems fallbacks. Keep these in
 # the generator so regeneration preserves the measured diagnosis and upstream
 # issue reference instead of erasing a hand-edited comment.
-BOXING_GAP_NOTES = {
+CUDA_ABI_GAP_NOTES = {
     "hygon": (
-        "mm/bmm are pinned to cuda: FlagGems issue #6227 (first profiled",
-        "mm hangs until the 50-minute CI timeout on the DCU HCU backend).",
+        "mm/bmm route to flaggems although FlagGems issue #6227 measured them",
+        "hanging until the 50-minute CI timeout on the DCU HCU backend. The DCU",
+        "build compiles the soft-lowp matrix prelude, which routes a decoded",
+        "pair through the conf, so the claim on mm/bmm carries their ordinary",
+        "dtypes too: there is one PrivateUse1 entry per op and nothing can be",
+        "left to cpu_fallback behind it. mm is the route the outage was",
+        "measured against, and it is recorded here as a failure rather than a",
+        "pass -- `none` would put an FP8 mm back on the prelude's in-wrapper",
+        "computation, which is the gap the claim exists to close. The first",
+        "DCU lane after this change is what measures the hang here.",
         "mse_loss is pinned to cuda: FlagGems issue #6221 (mse_loss_backward",
         "is not implemented on DCU).",
         "transpose.int is pinned to cuda: FlagGems issue #6219 (transpose is",
@@ -464,7 +332,7 @@ BOXING_GAP_NOTES = {
         "whenever the layer is built without a bias, which is how norm_out is",
         "built; with the pipeline loaded as bfloat16 (sweep.py's torch_dtype)",
         "that is add.Tensor(bf16_tensor, 0.0).",
-        "scatter_add_, argmin, mean and mean.dim are pinned to cuda for a",
+        "scatter_add_, mean and mean.dim are pinned to cuda for a",
         "correctness reason, on FlagGems kernels that return a wrong answer or",
         "raise rather than on anything the DCU backend cannot compile. Each was",
         "measured on DCU with DAS boxing and FlagGems over the same tensor, both",
@@ -476,17 +344,13 @@ BOXING_GAP_NOTES = {
         "contiguous and addresses through logical offset 4079, which is a silent",
         "wrong answer here and an HSA VMFault on other allocations. Reported as",
         "FlagGems issue #6448, with the same defect already filed as #6017.",
-        "argmin over a 20-column reduction returns 20, outside the valid [0, 19],",
-        "because the 32-lane kernel does not mask the tail; the survey cannot see",
-        "it, since its profiles reduce over the whole of a power-of-two row.",
-        "Reported as FlagGems issue #6447.",
         "mean and mean.dim raise ZeroDivisionError on an empty reduction --",
         "empty(0).mean() and empty(2, 0).mean(dim=1) -- where ATen returns NaN, so",
         "a shape-agnostic call site turns a defined result into an exception.",
         "Reported as FlagGems issue #6333.",
         "The conf is overload-granular and cannot express a shape condition, so",
         "the safe direction is the whole family on the boxing kernel --",
-        "scatter_add, scatter_add.out, argmin.out, mean.out and mean.dtype_out",
+        "scatter_add, scatter_add.out, mean.out and mean.dtype_out",
         "were already there -- and the routes can be re-enabled per op with",
         "FLAGOS_OP_<name>=flaggems once the FlagGems side is repaired.",
         "native_batch_norm is pinned to cuda for an availability reason, one",
@@ -584,15 +448,15 @@ BOXING_GAP_NOTES = {
         "docs/reference/operator-support.md, and the routing itself is now",
         "asserted for every platform by tests/integration/flaggems/.",
         "This set is not restated here: gen_vendor_confs.py reads it back from",
-        "backends_metax.conf on every run (see BOXING_PLATFORMS), so a pin is",
+        "backends_metax.conf on every run (see CUDA_ABI_PLATFORMS), so a pin is",
         "recorded by the route it takes in this file, and the gap does not",
         "drift away from the conf the way it did while codegen_ops.py wrote a",
         "second copy from a stale literal (issue #459).",
     ),
     "thead": (
-        "49 of the 482 FlagGems-covered ops are pinned to cuda; the other 433",
-        "route to flaggems. mm/bmm are the first four (FlagGems issue #6225:",
-        "PPU rejects the _hygon kernel's num_ldmatrixes kwarg) and 33 are the",
+        "The pinned FlagGems 5.4.0 and FlagTree 0.7.0+ppu3.6 serve functional",
+        "mm/bmm through the generic providers. Their out variants retain",
+        "the CPU fallback. Other holds include the 33",
         "2026-09-15 overload survey's measured route-dependent failures. Four",
         "more are reflection-padding routes that survey cannot reach: it derives",
         "`padding` from the rank, so every profile fails ATen's arity check",
@@ -604,28 +468,21 @@ BOXING_GAP_NOTES = {
         "FlagGems materializes instead of setting the Conjugate bit; _unsafe_view,",
         "whose FlagGems reshape can silently return a copy; and slice.Tensor,",
         "whose FlagGems route rejects complex dtypes. See",
-        "BOXING_TRITON_GAPS, which carries each op's failure, and",
+        "CUDA_ABI_TRITON_GAPS, which carries each op's failure, and",
         "docs/reference/operator-support.md for the full survey.",
     ),
 }
 
 # Boxing platforms whose triton gap set is stated here instead of recovered by
-# diffing the generated conf (see boxing_triton_gaps). Those two are the same
+# diffing the generated conf (see cuda_abi_triton_gaps). Those two are the same
 # thing only while the platform is vendor-first: the diff infers "this op is a
 # gap" from "this op is spelled `cuda` even though FlagGems covers it", which
 # stops being readable the moment a platform routes FlagGems first by policy --
 # then the file's `cuda` entries are the exceptions and the diff would return
 # just them, which is exactly right the first time and self-erasing the second.
 #
-# PPU: FlagGems-first is the intent (most of its 478 covered ops run the Python
-# path), so its gaps are a measured exception list rather than a residue. The
-# first four are the mm/bmm family from FlagGems issue #6225: PPU's triton
-# rejects the `num_ldmatrixes` kwarg FlagGems' _hygon mm/bmm kernel passes to
-# triton's mm_kernel -- mm raises KeyError at triton/runtime/jit.py:_pack_args
-# and bmm reaches the same kernel and stalls inside triton compilation (measured:
-# routing mm to flaggems turned a 2.87s test_factory_ops.py into 1801s, 28
-# minutes inside test_mm alone, then SIGSEGV). `mm.out`/`bmm.out` are the out=
-# spellings of the same kernel.
+# T-Head uses the generic FlagGems mm/bmm providers in the pinned cohort.
+# The earlier Hygon provider hit FlagGems issue #6225 on the PPU compiler.
 #
 # Add an op here when a run reports it failing on the flaggems route, with the
 # failure recorded next to it. The rest of the PPU set is the 2026-09-15 overload
@@ -636,12 +493,10 @@ BOXING_GAP_NOTES = {
 # on flaggems and their failures are recorded as pre-existing in
 # docs/reference/operator-support.md. Each entry below carries the failure the
 # survey measured, in the same profile the route is reached with.
-BOXING_TRITON_GAPS = {
+CUDA_ABI_TRITON_GAPS = {
     "thead": {
-        # -- mm/bmm family, FlagGems issue #6225 (see above) --
-        "bmm",
+        # Out variants are required to honor caller-provided layout and shape.
         "bmm.out",
-        "mm",
         "mm.out",
         # -- FlagGems' addmm autotune selects a BLOCK_SIZE_K < 16 config on
         # small-K shapes, and FlagTree's ppu triton rejects that in tl.dot:
@@ -778,7 +633,7 @@ BOXING_TRITON_GAPS = {
     },
     # -- MetaX: the set the pre-day-0 conf measured as `cuda` for an op FlagGems
     # covers (Xnack/ATU faults, SPLIT_K, the profiler pins and the device-name
-    # guards -- per-op diagnosis in BOXING_GAP_NOTES["metax"]). A literal for the
+    # guards -- per-op diagnosis in CUDA_ABI_GAP_NOTES["metax"]). A literal for the
     # same reason PPU's and DCU's are: a default conf spells these `none`, so the
     # conf diff below could not recover them any more.
     "metax": {
@@ -803,7 +658,18 @@ BOXING_TRITON_GAPS = {
         "logit_backward",
         "lu_unpack.out",
         "mean.dim",
+        # `mm` stays here. The entry's own reason is gone -- flag_gems 5.4.0's
+        # ops/mm.py has no SPLIT_K kwarg at all, measured on a C550 -- but the
+        # route it produces is still the one the day-0 variant wants, and
+        # route_boxing() reads this set to decide that. METAX_FLAGGEMS_MEASURED
+        # is what lifts `mm` to `flaggems` in the *default* conf, where the
+        # soft-lowp claim needs it registered; cuda_abi_measured_python_ops()
+        # subtracts that set here, so the variant keeps `boxing`. See the note
+        # on METAX_FLAGGEMS_MEASURED for the measurement and for why the two
+        # files deliberately differ on this op.
         "mm",
+        # `mm.out` is a real gap on both: FlagGems registers no out= matmul
+        # kernel on this build, the same reason DCU's conf leaves it `none`.
         "mm.out",
         "nansum.out",
         "reflection_pad2d",
@@ -872,7 +738,6 @@ BOXING_TRITON_GAPS = {
         "addr_",
         "alias",
         "alias_copy.out",
-        "argmin",
         "atan2_",
         "atanh_",
         "baddbmm_",
@@ -1082,11 +947,26 @@ FLAGGEMS_PYTHON_PLATFORMS = {
     "mthreads",
     "thead",
     "iluvatar",
+    "cambricon",
 }
+
+# These wheels have a functional FlagGems aminmax route and use its output
+# adapter. The adapter is generated by Torch-FL, so it isn't in the wheel's
+# published FlagGems operator inventory.
+FLAGGEMS_AMINMAX_OUT_PLATFORMS = frozenset(
+    {"ascend", "hygon", "iluvatar", "kunlunxin", "metax", "mthreads", "nvidia", "thead"}
+)
+
+
+def flaggems_functional_out_adapters(platform: str, functional_ops: set) -> set:
+    if platform in FLAGGEMS_AMINMAX_OUT_PLATFORMS and "aminmax" in functional_ops:
+        return {"aminmax.out"}
+    return set()
+
 
 # Ops a native-kernel vendor must keep on its own kernel because that platform's
 # triton backend cannot compile the FlagGems kernel. The boxing platforms express
-# this by pinning the op to `cuda` and recovering it with boxing_triton_gaps();
+# this by pinning the op to `cuda` and recovering it with cuda_abi_triton_gaps();
 # a native vendor's conf spells the fallback as the vendor name, which is also
 # what an op with no FlagGems coverage looks like, so the two cases cannot be
 # told apart by reading the file back. Stated here instead.
@@ -1217,6 +1097,19 @@ FLAGGEMS_PYTHON_PLATFORMS = {
 # both the triton compile cache and ~/.flaggems/config_cache empty -- so a
 # cached tuned config is not the reason, and in a fresh process whose
 # `[flagos dispatch]` line reads `mm -> flaggems`.
+#
+# `mm` specifically survives the *other* way, independently of that filter: it
+# is a dotted call, and the caller re-resolves dotted FlagGems targets through
+# the package top level (flag_gems' SpecOpRegistrar), so `mm` reaches
+# _ascend.ops.mm, whose kernel declares SPLIT_K. The `.out` spelling is a
+# keyword call and used not to take that step, so it reached
+# flag_gems.ops.mm:mm_out -> mm_kernel_general, which does not declare SPLIT_K,
+# and the autotuner's benchmark call goes to the triton JIT function directly --
+# the CI traceback (Ascend lane, run 40656617119 at 0a2a74b3,
+# `torch.mm(a, b, out=out)`) ends in jit.py:699 _pack_args, where no libentry
+# filter sits in the way. So the pin's symptom was still live for `mm.out`;
+# it is fixed in the caller (GetFuncBare) rather than by routing, because the
+# route was always the right one and the callable was the wrong one.
 #
 # Routing them here also fixes numerics the runtime-conformance suite reads. At
 # 64x64 with a fixed seed, FlagGems matches an fp32 CPU reference to 8.6e-6
@@ -1567,6 +1460,53 @@ FLAGGEMS_PYTHON_PLATFORMS = {
 # (5.4.0.dev0) + flagtree 0.6.1+enflame3.6.
 NATIVE_TRITON_GAPS = {
     "ascend": {
+        "remainder.Scalar",
+        "remainder.Tensor",
+        "logit",
+        "logit.out",
+        "logit_",
+        "logit_backward",
+        "logit_backward.grad_input",
+        "vdot",
+        "vdot.out",
+        "trace",
+        "trace.out",
+        # The ACLNN route validates source length and writes strided views in place.
+        "masked_scatter_",
+        # Native SWhere handles the scalar-broadcast FP32 norm backward.
+        "where.self",
+        # Safe softmax reuses its output through the native where route.
+        "where.self_out",
+        # Device scaling and squaring preserves complex and FP64 arithmetic.
+        "linalg_matrix_exp",
+        "linalg_matrix_exp.out",
+        # FlagGems materializes conjugation and breaks the lazy alias contract.
+        # Native views preserve storage and enable complex real-pair lowering.
+        "_conj",
+        "view_as_real",
+        "view_as_complex",
+        # FlagGems neg reads incorrect values from an interleaved FP32 view
+        # with storage offset one. ACLNN preserves its strides and offset.
+        "neg",
+        # The derivative of a squared interleaved FP32 view uses pow(x, 1).
+        # FlagGems returns zeros for a two-dimensional view; ACLNN preserves
+        # its values and restores real/imag gradients in complex autograd.
+        "pow.Tensor_Scalar",
+        # The same interleaved FP32 layout reaches abs in the operator-profile
+        # loss. Its FlagGems route zeroes the gradient; ACLNN matches CPU.
+        "abs",
+        # SVD backward fills a non-contiguous matrix diagonal. FlagGems
+        # writes only its first element; ACLNN honors the diagonal stride.
+        "fill_.Scalar",
+        # FlagGems ignores its explicit generator for categorical draws.
+        # CANN consumes the caller-owned flagos RNG seed.
+        "multinomial",
+        # The FlagGems bindings drop explicit generators. Model initialization
+        # must consume the caller-owned generator, which the native RNG honors.
+        "uniform_",
+        "normal_",
+        "rand.generator",
+        "randn.generator",
         # `cumsum` is an Ascend-backend kernel defect in the installed
         # FlagGems, not a triton-lowering gap: its aclnn kernel is registered
         # below (ascend_register.inc: WrapperCumsum; ascend_kernels.cc:
@@ -1590,6 +1530,8 @@ NATIVE_TRITON_GAPS = {
         # The torch_fl lever is the route, and the aclnn kernel that serves it
         # already exists.
         "cumsum",
+        # The generic FlagGems binding ignores the explicit output_size.
+        "repeat_interleave.Tensor",
         "eq.Scalar",
         "eq.Tensor",
         "exponential_",
@@ -1631,6 +1573,10 @@ NATIVE_TRITON_GAPS = {
         "gelu_backward",
         "gt.Scalar",
         "gt.Tensor",
+        # ACLNN supplies the bool output for SDPA masks and the dynamic output
+        # shape for nonzero.
+        "isneginf.out",
+        "nonzero",
         "le.Scalar",
         "le.Tensor",
         "lt.Scalar",
@@ -1659,7 +1605,6 @@ NATIVE_TRITON_GAPS = {
         # reproducible with the lines above; the torch_fl lever is the route,
         # and the aclnn kernels that serve it already exist.
         "max",
-        "max.dim",
         "mul_.Tensor",
         "native_dropout",
         "native_dropout_backward",
@@ -1676,6 +1621,12 @@ NATIVE_TRITON_GAPS = {
         "topk",
     },
     "enflame": {
+        # FlagGems 5.4.0 + FlagTree 0.7.0+enflame3.6, S60, 2026-11-18:
+        # Isolated substitutions confirm mean.dim changes full Qwen3-0.6B
+        # logits beyond atol=rtol=1e-3. SiLU alone is bitwise identical for
+        # full prefill and eight decode logits, so its earlier joint hold
+        # with mean.dim was too broad and has been removed.
+        "mean.dim",
         # Pointwise overloads broken by ATen's float64 wrapped-number boxing.
         "add.Tensor",
         "add_.Tensor",
@@ -1752,6 +1703,9 @@ NATIVE_TRITON_GAPS = {
         "new_ones",
         "ones",
         "ones_like",
+        # FlagTree rejects the 64-bit scan used by Qwen3's position ids.
+        "cumsum",
+        "cumsum.out",
         "scalar_tensor",
         "sum",
         "zero_",
@@ -1977,7 +1931,6 @@ NATIVE_TRITON_GAPS = {
         "aminmax",
         "any.dims",
         "argmax",
-        "argmin",
         "asin",
         "asin_",
         "bucketize.Tensor",
@@ -1997,10 +1950,8 @@ NATIVE_TRITON_GAPS = {
         "kthvalue",
         "lgamma",
         "lgamma_",
-        "max.dim",
         "median",
         "median.dim",
-        "min.dim",
         "mode",
         "mse_loss",
         "nanmedian",
@@ -2141,6 +2092,9 @@ NATIVE_TRITON_GAPS = {
     },
     "mthreads": {
         "_conj",
+        # FlagGems 5.5 RC1 captures our PrivateUse1 wrapper, so call_boxed
+        # re-enters the same dispatcher. There is no mudnn eigvals kernel.
+        "_linalg_eigvals",
         "add.Tensor",
         "add_.Tensor",
         # addmm/baddbmm: FlagGems' MThreads matmul kernels lose fp64, and they
@@ -2271,6 +2225,10 @@ NATIVE_TRITON_GAPS = {
     # Both are FlagGems-claimed, so `none` sends them to cpu_fallback, which is
     # the reference for each.
     "iluvatar": {
+        # FlagGems 5.5 re-enters eigvals and returns invalid pivots or
+        # misses singularity checks on the shared indefinite LDL cases.
+        "_linalg_eigvals",
+        "linalg_ldl_factor_ex",
         # device-guard mismatch (cuda vs flagos)
         "i0",
         "i0.out",
@@ -2295,7 +2253,15 @@ NATIVE_TRITON_GAPS = {
         "special_chebyshev_polynomial_v",
         "special_hermite_polynomial_h",
         "special_shifted_chebyshev_polynomial_u",
-        "mean",
+        # `mean` and `mean.dim` were gapped on 2026-10-20 for the keepdim mean
+        # returning wrong values (issue #570). Re-measured on u180 (BI-V150,
+        # FlagGems 5.4.0), `flag_gems.mean_dim` matches CPU on fp32, bf16 and
+        # fp16 over dim 0, -1 and [0, -1], keepdim on and off -- 63 cases, 0
+        # failures, rel ~1.5e-07. The #570 note is still real for the one shape
+        # it did describe: an empty reduction -- `empty(0).mean()` -- raises
+        # ZeroDivisionError where ATen returns NaN (the same defect MetaX's note
+        # records as FlagGems issue #6333). The conf is per-op and cannot gate
+        # on shape, so both spellings stay gapped until that is fixed upstream.
         "mean.dim",
         # `_conj`, for the contract test_math_bits_contract.py pins: ATen's conj
         # is a lazy view (Conjugate bit set, storage untouched) and FlagGems'
@@ -2351,13 +2317,32 @@ NATIVE_TRITON_GAPS = {
         # The conf routes these three to the native slot instead, where
         # register.cc publishes ATen's own add_/div_ (see EXTRA_NATIVE).
         #
-        # Only the in-place spellings are routed. `add.Tensor` and
-        # `add.Scalar` ride the out-of-place -> in-place lowering: with the
-        # in-place op on a PrivateUse1 kernel, ATen's `add` composite
-        # dispatches `z + t`, `z + 0` and `z + 1` to the in-place slot, so
-        # they leave FlagGems without a second registration (and cannot have
-        # one: an out= kernel does not match add.Tensor's C++ signature, and
-        # the register.cc comment records the abort that measured it).
+        # Only the in-place spellings are gapped here. `add.Tensor` was gapped
+        # for a different reason than the complex defect -- the route it took
+        # -- and it left this set on 2026-11-10:
+        #
+        # `add.Tensor` used to ride the out-of-place -> in-place lowering,
+        # which reaches register.cc's add_ and then `at::add_out`, whose own
+        # route is `none`. That is a CPU crossing per call, and it is the
+        # single largest routing cost left in issue #667's model: 545 calls per
+        # forward, measured 2757.9 -> 2369.4 ms (mean of two interleaved
+        # 12-sample runs each, --reps 4, BI-V150, torch 2.10.0+cpu, FlagGems
+        # 5.4.0) when it was served from FlagGems instead. It is therefore
+        # routed to `flaggems` now.
+        #
+        # What made that possible without shipping FlagGems' complex defect is
+        # the runtime dtype escape: FlagGems' complex `add` returns zeros for
+        # complex128, and `FlagGemsRejectsDtype` now has a USE_ILUVATAR arm that
+        # sends a complex operand to the kIluvatar slot, where register.cc
+        # publishes an out-of-place host round trip. The escape is a runtime
+        # predicate, so it does not need the op to be gapped, and the in-place
+        # spellings keep their unconditional native kernel below.
+        #
+        # `add.Scalar` is not listed here: FlagGems 5.4.0 has no kernel for
+        # that overload, so it is uncovered rather than gapped and its route
+        # stays `none` -- the escape never sees it, because the escape only
+        # fires on a `flaggems` route. Wiring it is a FlagGems-side change.
+        #
         # The in-place pair also fixes a defect of its own: a `none` route
         # made `self.add_(other)` a boxed cpu_fallback that wrote to a CPU
         # copy and left `self` unchanged (measured on u180 2026-10-21).
@@ -2366,8 +2351,6 @@ NATIVE_TRITON_GAPS = {
         # before it reads its sources, so `x.div_(y)` -- which hands it the
         # operand itself -- came back as the unchanged operand for complex128
         # and as zeros for complex64 (measured on u180 2026-10-21).
-        "add.Tensor",
-        "add.Scalar",
         "add_.Tensor",
         "add_.Scalar",
         "div_.Tensor",
@@ -2412,6 +2395,38 @@ NATIVE_TRITON_GAPS = {
         "bmm.out",
         "bmm.dtype",
         "bmm.dtype_out",
+        # wrong values, nondeterministic: a FlagGems batched GEMM whose leading
+        # dimension leaves a partial tile is wrong on this device. Measured on
+        # u180 (BI-V150, FlagGems 5.4.0, FlagTree/Triton 3.6.0), bf16, error
+        # normalised by |reference|max, 4 trials: at B=4 `baddbmm` reads 70.3%
+        # wrong at M=132, 61.6% at M=136, 73.5% at M=140 and 83.7% at M=556,
+        # against 0.245% at M=128; repeated identical calls disagree. Every
+        # dtype is affected (at M=132 the sibling `bmm` is 81.4% in fp32, 72.1%
+        # in fp16, 52.4% in bf16), so it is not a low-precision tolerance
+        # question, and `B=1` is always clean.
+        #
+        # The fault is below FlagGems, in FlagTree's Iluvatar backend, not in
+        # what FlagGems emits: its DIVISIBLE_M/N/K heuristics resolve on this
+        # device and return the CORRECT value at every shape, and a kernel
+        # written here by hand with ordinary masking is clean at every
+        # (TILE_M, num_warps) in {32,64,128} x {2,4,8}. Isolated to one
+        # construct -- a 3-D grid whose batch offset is taken in-kernel from
+        # `tl.program_id(2)` is 93.2% wrong at M=132, while the same compiled
+        # kernel launched with a (gx, gy, 1) grid and host-folded pointers is
+        # 0.256%. 11 of FlagGems' 12 tuned `bmm` configs are wrong; only
+        # TILE_M=32 survives. Reported for issue #617, whose Qwen3.5-VL vision
+        # tower has 556 tokens and hits the worst case.
+        #
+        # `baddbmm`/`baddbmm_` take the native ixblas kernel, which measures
+        # 0.228-0.256% and deterministic at all of these shapes; the out=/
+        # dtype=/dtype_out= spellings have no native kernel and reach
+        # cpu_fallback. `addbmm` is NOT gapped: it reduces over the batch dim
+        # and measured clean (0.235-0.261%, deterministic) at the same shapes.
+        "baddbmm",
+        "baddbmm.out",
+        "baddbmm.dtype",
+        "baddbmm.dtype_out",
+        "baddbmm_",
         # wrong values: assumes a contiguous grad_output
         "slice_backward",
         # the out= contract (see the MUSA entry for where.self_out)
@@ -2454,7 +2469,51 @@ NATIVE_TRITON_GAPS = {
 # from -- and drops the gap entry from NATIVE_TRITON_GAPS["iluvatar"] as
 # redundant. FlagGems coverage is unaffected (the .inc is generated from the
 # FlagGems set, and only `none`/`iluvatar` ops are in it).
-NATIVE_KERNEL_PREFERRED = {"iluvatar"}
+#
+# Cambricon joins for the same kind of reason, one step stronger: its native
+# set is a list of ops FlagGems actively cannot serve, so preferring FlagGems
+# there is not a risk to weigh but a known defect to route around.
+# `mul.Tensor` is the case that forced it -- FlagGems' cambricon `mul` compares
+# the tensor device name against "mlu", torch_fl registers "flagos", and the op
+# redispatches into itself until the stack dies (flagos-ai/FlagGems#8448). The
+# native set holds exactly the ops codegen_cambricon.py emits, so this prefers
+# `cambricon` for those and leaves every other op on the FlagGems path it
+# already had.
+#
+# Kunlunxin joins for the opposite reason to the other two: not because FlagGems
+# is known to fail there, but because nothing about it has been measured yet. Its
+# 57 native ops are the xdnn_pytorch kernels this platform already routes and its
+# CI lane already exercises, so they are the one cohort on the chip with evidence
+# behind it; FlagGems' coverage of those same ops is untested on the P800. Without
+# this entry, adding kunlunxin to FLAGGEMS_PYTHON_PLATFORMS would hand 22 of those
+# working ops to an unmeasured FlagGems kernel in one silent step (measured by
+# running the generator with the gate opened: neg, where.self, mm, bmm, cat,
+# embedding, _softmax, sum.dim_IntList, add.Tensor and the RNG family). With it,
+# the native route keeps them and only an op a survey actually vouches for moves
+# over, through NATIVE_FLAGGEMS_MEASURED -- which outranks this entry by
+# construction. A no-op while that set is empty, which is the point: the plumbing
+# lands ahead of the measurement instead of pre-empting it.
+NATIVE_KERNEL_PREFERRED = {"iluvatar", "cambricon", "kunlunxin"}
+
+# FlagTree's XPU comparison lowering rejects int64 tensor comparisons.
+KUNLUNXIN_DTYPE_ROUTES = {
+    # The pinned FlagGems equality kernel compares through FP32 and treats
+    # paired NaNs as equal. Keep the existing Long priority and the FlagGems
+    # route for FP64 and complex before matching either operand's dtype.
+    "eq.Tensor": (
+        "Long:kunlunxin; Double,ComplexHalf,ComplexFloat,ComplexDouble:flaggems; "
+        "Half,BFloat16,Float,Int:kunlunxin"
+    ),
+    "le.Tensor": "Long:kunlunxin",
+    "ne.Tensor": "Long:kunlunxin",
+    "erfinv_": "Double:kunlunxin",
+    "sum": "Double:kunlunxin",
+    "add_.Tensor": "BFloat16:kunlunxin",
+    "embedding_dense_backward": "BFloat16:kunlunxin",
+    "cumsum": "Bool,Long:kunlunxin",
+    "pow.Tensor_Scalar": "Float:kunlunxin",
+    "silu_backward": "BFloat16:kunlunxin",
+}
 
 # Platforms whose build can compile the TileOPs slot (Backend::kTileOps). The
 # shims are Triton kernels needing an SM90 device plus the `tileops` package, and
@@ -2468,11 +2527,19 @@ NATIVE_KERNEL_PREFERRED = {"iluvatar"}
 # through the `# tileops` annotation that FLAGOS_FORCE_BACKEND=tileops reads.
 TILEOPS_PLATFORMS = set()
 
+# Native-kernel platforms that also get an opt-in experimental conf named
+# ``backends_<platform>_tileops.conf``. That file selects TileOPs first, the
+# platform's own kernel second, and CPU fallback for the rest; it never names
+# FlagGems. MetaX is handled separately below because its CUDA-ABI build has no
+# native operator set and its experiment wheel registers only the generated
+# TileOPs subset, leaving every other op unclaimed for cpu_fallback.
+TILEOPS_EXPERIMENT_PLATFORMS = ("ascend", "mthreads")
+
 # The FlagGems C++ ops MetaX routes to the C++ path in the build its CI lane and
 # its shipped wheel actually produce. Fifteen of the 18 in the shared C++ set;
 # `mm` is one deliberate omission and the two `*_softmax`-adjacent drops another,
 # both explained below. Recorded here because the conf that used to hold this
-# measurement no longer exists separately; see boxing_cpp_ops().
+# measurement no longer exists separately; see cuda_abi_cpp_ops().
 # test_metax_conf_keeps_mm_boxed pins the `mm` exception.
 #
 # The `mm` omission: gems' `mm` passes a SPLIT_K kwarg triton-metax rejects, so
@@ -2485,8 +2552,8 @@ TILEOPS_PLATFORMS = set()
 # also sit in MetaX's boxing gap set, which route_boxing() checks first, so the
 # conf keeps `bmm`, `bmm.out`, `sort`, `sort.stable` and `sum.dim_IntList` on the
 # boxing kernel and only 10 of the 15 reach flaggems_cpp. That set is read back
-# from backends_metax.conf (see BOXING_PLATFORMS) and its per-op reasons are in
-# BOXING_GAP_NOTES["metax"]. `sort`'s pin is its profiler interaction, not its
+# from backends_metax.conf (see CUDA_ABI_PLATFORMS) and its per-op reasons are in
+# CUDA_ABI_GAP_NOTES["metax"]. `sort`'s pin is its profiler interaction, not its
 # values -- it computes the host answer on the C++ route.
 #
 # The two drops: `_softmax` and `embedding` were measured servable through the
@@ -2512,7 +2579,6 @@ METAX_CPP_MEASURED = {
     "bmm",
     "bmm.out",
     "max",
-    "max.dim",
     "nonzero",
     "sort",
     "sort.stable",
@@ -2565,16 +2631,212 @@ METAX_CPP_MEASURED = {
 # `(self, indices, output_size, stride, padding)`, so the generated call passes
 # the output size as the kernel size and returns a (1,2,6,6,6) tensor where the
 # boxing route returns (1,2,4,4,4). `cudnn_batch_norm_backward` was not
-# re-measured. See boxing_measured_python_ops().
+# re-measured. See cuda_abi_measured_python_ops().
+#
+# `mm` joins for a different reason than the seven above, and only in the
+# default conf. It is not held by the shared coverage ceiling; it is in
+# CUDA_ABI_TRITON_GAPS["metax"], and this set is what lifts it back out (route()
+# takes the gap set outside the coverage sets, and cuda_abi_measured_python_ops()
+# is subtracted from the gaps). Three measurements put it here, all on a MetaX
+# C550 with torch 2.10.0+metax3.8.1.0, flag_gems 5.4.0 and a cold
+# FLAGGEMS_CACHE_DIR:
+#
+#   * The gap entry's stated reason is stale. It says gems' `mm` passes a
+#     SPLIT_K kwarg triton-metax rejects; `grep -c SPLIT_K flag_gems/ops/mm.py`
+#     is 0 at 5.4.0.
+#   * The route is correct, and more accurate than the boxing kernel it
+#     replaces. Square fp32 operands against a CPU fp64 reference: rel 1.04e-07
+#     at n=16 through 5.62e-07 at n=256, where boxing answers at TF32 grade.
+#   * It is what the soft-lowp matrix claim needs. With `mm` at `none`, codegen
+#     emits no `m.impl("mm", ...)`, so an fp8/fp4 `mm` never reaches the
+#     soft-lowp prelude and lands in cpu_fallback instead -- which multiplies
+#     the *undecoded* bytes and returns an fp8 tensor. That is the whole of the
+#     metax lane's `16 failed, 14 passed` in soft_lowp_matrix: measured as
+#     "Expected out tensor to have dtype c10::Float8_e4m3fn, but got
+#     c10::BFloat16", as `addmm_impl_cpu_ not implemented for
+#     'Float4_e2m1fn_x2'`, and as `aten::mm.dtype` falling to the CPU backend.
+#     A default conf may not route `boxing` (AGENTS.md) and MetaX registers no
+#     vendor matmul, so `flaggems` is the only route that gets it registered.
+#
+# Deliberately NOT in the day-0 variant, which is why this set and not the gap
+# set is the lever: that file's premise is that FlagGems is not what a day-0
+# model is trusted to, and `metax-boxing` passes all 30 soft_lowp cases today
+# with `mm = boxing` (run 40984981771, job 123834506145). Moving it there would
+# change a green lane for nothing.
+#
+# `mm.out` and the `.dtype` forms do not come along: FlagGems ships no out=
+# matmul here, so they stay `none` and the soft-lowp pair claims forward them to
+# the plain `mm` key, exactly as on DCU.
+#
+# One thing `flaggems` costs that `boxing` did not: FlagGems' triton will not
+# compile a `tl.dot` with K < 16 on this platform, and an ordinary fp32 4x4
+# matmul is below that. _DOT_CONTRACT_PADDED_OPS in codegen_ops.py widens the
+# contracted axis in the FlagGems kernel itself to pay for it; see
+# TritonMinDotContractExtent in csrc/aten/common.h.
+# C550 with 5.5.0rc1.post20261218 also passes the linear, pointwise out
+# and GradScaler regressions with FLAGOS_DISABLE_CPU_FALLBACK=1.
 METAX_FLAGGEMS_MEASURED = {
+    "_amp_foreach_non_finite_check_and_unscale_",
+    "_amp_update_scale_",
     "_embedding_bag_per_sample_weights_backward",
     "_native_batch_norm_legit_functional",
+    "add.Tensor",
+    "add.out",
+    "binary_cross_entropy",
     "binary_cross_entropy_with_logits",
     "linalg_ldl_solve",
+    "mm",
+    "mul.Tensor",
+    "mul.out",
+    "relu",
     "special_bessel_j1",
-    "unsqueeze",
-    "unsqueeze_",
 }
+
+# Original published hosts measured on C550 with CPU Torch 2.10.0, FlagGems
+# 5.4.0 and FlagTree 0.7.0.post2+metax3.6. The 80 paired model-layout profiles
+# require native device-name alignment and generic small-K padding for bmm.
+# This is launch/layout evidence, not full-model precision or general vendor
+# coverage. Keep the ordinary conf's historical holds separate.
+NATIVE_HOST_FLAGGEMS_OPS = {
+    "iluvatar": frozenset({"index_select"}),
+    "thead": frozenset(
+        {
+            "bmm.out",
+            "gather",
+            "gather.out",
+            "index_select",
+            "index_select.out",
+            "mm.out",
+        }
+    ),
+    # The published HCU hosts cover ReLU and reference out variants on the
+    # tensor's device. The native wheel is the only one with these claims.
+    "hygon": frozenset(
+        {
+            "div.out",
+            "erfc.out",
+            "maximum.out",
+            "minimum.out",
+            "relu",
+            "relu_",
+            "sign.out",
+        }
+    ),
+    "metax": frozenset(
+        {
+            "add.Tensor",
+            "bmm",
+            "bmm.out",
+            "cat",
+            "embedding_dense_backward",
+            "index_select",
+            "mean.dim",
+            "mul.Tensor",
+            "mul.out",
+            "mul_.Tensor",
+        }
+    ),
+    "nvidia": frozenset(
+        {
+            "_log_softmax_backward_data",
+            "_softmax_backward_data",
+            "acosh",
+            "amin",
+            "erf",
+            "i0",
+            "i0.out",
+            "log",
+            "log2",
+            "maximum.out",
+            "minimum.out",
+            "native_dropout_backward",
+            "native_layer_norm_backward",
+            "neg.out",
+            "prod",
+            "special_i1",
+            "special_scaled_modified_bessel_k1",
+            "special_scaled_modified_bessel_k1.out",
+            "sum.dim_IntList",
+            # ATen's functional topk otherwise forwards to the unclaimed out
+            # overload, which requires CPU fallback on this platform.
+            "topk",
+        }
+    ),
+}
+
+# These CUDA routes are built into the CPU-Torch NVIDIA Native Host wheel.
+# Keep the ordinary FlagGems coverage and optional vendor precision rules separate.
+NVIDIA_NATIVE_HOST_SDK_OPS = frozenset(
+    {
+        "_sample_dirichlet",
+        "_sample_dirichlet.out",
+        "_standard_gamma",
+        "_standard_gamma.out",
+        "_standard_gamma_grad",
+        "_standard_gamma_grad.out",
+        "argmin",
+        "bernoulli_.Tensor",
+        "binomial",
+        "binomial.out",
+        "cauchy_",
+        "gather",
+        "geometric_",
+        "log_normal_",
+        "max.dim",
+        "min.dim",
+        "normal.Tensor_Tensor",
+        "normal.Tensor_Tensor_out",
+        "normal.Tensor_float",
+        "normal.Tensor_float_out",
+        "normal.float_Tensor",
+        "normal.float_Tensor_out",
+        "poisson",
+        "poisson.out",
+        "random_",
+        "random_.from",
+        "random_.to",
+        "randperm.generator_out",
+        "scatter.src",
+        "scatter_.src",
+        "view_as_complex",
+    }
+)
+
+# On Ascend910C, these ACLNN routes keep paired eager Qwen3-0.6B BF16
+# logits and training samples aligned and avoid slower or unlowered host calls.
+# This routing policy is staged only in the Native Host wheel.
+ASCEND_NATIVE_HOST_ACLNN = frozenset(
+    {
+        "_log_softmax",
+        "_log_softmax_backward_data",
+        "_softmax_backward_data",
+        "add.Tensor",
+        "add_.Tensor",
+        "bitwise_and.Tensor",
+        "bitwise_not",
+        "bitwise_or.Tensor",
+        "cat",
+        "constant_pad_nd",
+        "cos",
+        "div.Scalar",
+        "div.Tensor",
+        "embedding",
+        "full",
+        "full_like",
+        "masked_fill.Scalar",
+        "masked_fill.Tensor",
+        "max.dim",
+        "mean.dim",
+        "rsqrt",
+        "scalar_tensor",
+        "silu",
+        "silu_backward",
+        "sin",
+        "slice_backward",
+        "zero_",
+        "zeros",
+    }
+)
 
 # The hand-registered composite (EXTRA_ROUTED), on the platform that measured
 # it. Unlike METAX_FLAGGEMS_MEASURED these ops are not held from the shared
@@ -2606,33 +2868,402 @@ METAX_COMPOSITE_FLAGGEMS = {"scaled_dot_product_attention"}
 # for what is still unmeasured on the shapes this route does not take.
 DCU_COMPOSITE_FLAGGEMS = {"scaled_dot_product_attention"}
 
+# The shared composite override also calls the vendor attention libraries
+# directly: libixattnbkd on Iluvatar and XFA on Kunlunxin. These composites
+# are registered in the shared override, so apply the vendor route after route().
+COMPOSITE_NATIVE = {
+    "iluvatar": {"scaled_dot_product_attention"},
+    "kunlunxin": {"scaled_dot_product_attention"},
+}
+
+
+# FlagGems Python routes on the platforms that compile the soft-lowp matrix
+# prelude, measured on their own hardware.
+#
+# The prelude routes a decoded (ordinary) pair by asking the conf; with nothing
+# of its own there, the pair used to be computed in the wrapper whatever the
+# conf said, which made the op's ordinary dtypes unroutable below the claim.
+# The claim on these platforms therefore carries the route for every dtype, and
+# what is recorded here is that route.
+#
+# DCU: FlagGems issue #6227 -- mm hangs until the 50-minute CI timeout on the
+# HCU backend. The op is routed to FlagGems on the strength of the measured
+# outage, not of a measured pass: a hang fails the lane it runs in, and no case
+# in CI exercises the Python path for it today. This is the one entry in the
+# file that records a failure instead of a pass, and it says so. bmm is the
+# batched spelling of the same kernel and rides with it. `_scaled_mm` is still
+# unmeasured on this platform and stays on none until it is.
+SOFT_LOWP_FLAGGEMS_MEASURED = {
+    "hygon": {"mm", "bmm"},
+}
+
+# The keys in that table whose PrivateUse1 entry the soft-lowp claim itself
+# makes, rather than the platform's generated FlagGems list.
+#
+# Those ops are the ones the conf leaves on `none` and the claim exists for, so
+# the generated list has no row for them, and the variant's "every flaggems row
+# is registered" check reads the FlagGems sets. register.cc claims the plain
+# mm/bmm beside that list, so the conf row is covered; anything added here needs
+# the same m.impl before it can route. `_scaled_mm` is the obvious next entry
+# and is deliberately not one: it has no claim yet and is unmeasured on DCU.
+SOFT_LOWP_CLAIMED_OPS = {
+    "hygon": {"mm", "bmm"},
+}
+
 # FlagGems Python routes a native-kernel vendor measured on top of the shared
-# coverage ceiling. The native twin of boxing_measured_python_ops(): same rule
+# coverage ceiling. The native twin of cuda_abi_measured_python_ops(): same rule
 # -- a cohort claim only the platform holding the matching FlagGems build can
 # discharge -- for a platform whose routes are read from VENDORS rather than
-# BOXING_PLATFORMS.
+# CUDA_ABI_PLATFORMS.
 #
-# Kunlunxin is empty, and stays empty until a FlagGems build exists for this
-# SDK at all. The reason is not "not measured yet" but "not measurable today":
-# the vendor torch shim on this SDK answers torch.cuda for flag_gems' runtime
-# device probe while the tensors dispatch on PrivateUse1, so every FlagGems
-# Python route dies at its first op regardless of what a conf claims, and no
-# FlagGems liboperators.so exists for the XPU SDK either (see
-# FLAGGEMS_CPP_PLATFORMS). Both are stated on the vendor side of the fleet
-# already -- see torch_fl/accelerator/nvidia/_cuda_compat.py's _ALIGNED_VENDORS
-# and the platform table's FLAGOS_BUILD_FLAGGEMS_CPP pin.
+# Kunlunxin is empty because its 640-op FlagGems cohort has not been surveyed on
+# the P800 yet. The stack to run it exists and is what the lane installs:
+# FlagTree 0.7.0+xpu3.6 carries the `xpu` Triton backend
+# (.github/scripts/hooks/set_env_kunlunxin.sh asserts `"xpu" in
+# triton.backends.backends`), FlagGems 5.4.0 comes from the
+# flagos-pypi-kunlunxin lane, and the build already defines
+# FLAGOS_FLAGGEMS_PYTHON for this platform. So this is a measurement gap, not the
+# "not measurable today" the previous version of this comment recorded.
 #
-# Spelled out rather than left implicit so the extension point is obvious when
-# that changes: adding an op here routes it to `flaggems` in
-# backends_kunlunxin.conf even though kunlunxin is not in
-# FLAGGEMS_PYTHON_PLATFORMS, which is exactly the "route on measured evidence,
-# not on the shared ceiling" contract the other measured sets follow. The op
-# must also gain an m.impl() line in kunlunxin_register.inc (regenerate with
-# scripts/codegen/codegen_kunlunxin.py), or the route names an empty slot.
-KUNLUNXIN_FLAGGEMS_MEASURED = set()
+# Two hardware facts still gate the first entry, and both need the chip:
+#
+#   * the device name. patch_flaggems_device_name's _ALIGNED_VENDORS
+#     (torch_fl/accelerator/nvidia/_cuda_compat.py) realigns nvidia and hygon
+#     only, and FlagGems decides per op by comparing the operand's device type
+#     against its own backend's device string. If the XPU descriptor's name is
+#     not torch_fl's "flagos", every guarded module falls through and a route
+#     here buys nothing. Which name it is has to be read off the installed
+#     flag_gems on the box, not assumed;
+#   * the survey. tests/manual/flaggems_overload_survey.py over
+#     backends_kunlunxin.conf, per docs/vendors/kunlunxin/installation.md.
+#
+# Adding an op here is the whole promotion, and it is deliberately the only edit:
+# it routes the op to `flaggems` in backends_kunlunxin.conf (through the
+# intersection in build_all, which reads flaggems_python_ops_for rather than the
+# platform-gated set) AND puts the m.impl() line in
+# kunlunxin_flaggems_register.inc (codegen_kunlunxin_flaggems.py reads this same
+# value), so the conf and the registration cannot drift. The op must also be in
+# the shared FlagGems ceiling -- an op dropped from it cannot linger here.
+#
+# NOTE: this set did nothing at all before 2026-11, for exactly one vendor: the
+# build_all intersection ran against fg_py_here, which is empty for a vendor
+# outside FLAGGEMS_PYTHON_PLATFORMS, so every measured op was ANDed away. See the
+# comment there. Kunlunxin was that vendor, so the extension point this comment
+# advertised was a silent no-op.
+#
+# Measured 2026-11 on a P800 (10.21.1.13): torch 2.10.0+cpu, FlagGems 5.4.0,
+# FlagTree 0.6.1+xpu3.6. The whole 618-op ceiling (the 640 shared cohort minus
+# the 22 the vendor-native half already owns) was registered and surveyed with
+# tests/manual/flaggems_overload_survey.py at --profiles 2d-f32. Of those:
+#
+#   STRICT  316   every CPU-valid case matched the CPU reference
+#   WRONG    22   silently wrong results -- never promotable
+#   CRASH     9   poisoned the device (addmm, fmax, native_batch_norm, ...)
+#   ERROR    95   raised
+#   TIMEOUT   5   did not finish
+#   UNTESTED 171   no CPU-valid synthesized case (internal ops)
+#
+# Only the 256 that survived both screens are listed below.
+#
+# Stage 1: the whole 618-op cohort at one profile (2d-f32) with the survey's own
+# default tolerance, which yielded 316 STRICT. Three of those were rejected
+# afterwards, each for a different reason:
+#
+#   acos      -- off by 3.0e-3, i.e. 30x the integration tests' 1e-4 budget. It
+#                passed stage 1 only because the survey's default tolerance is
+#                2e-2. Caught by test_acos_*.
+#   _log_softmax -- right at (32, 32), wrong by 1.9 at (16, 5) and by 3.3 at
+#                (8, 10), and raises UnboundLocalError for a 4-D dim-0
+#                reduction. Caught by test_nll_loss_backward_matches_cpu, which
+#                reaches it through `log_softmax` in its forward chain.
+#   mean.dim  -- FlagGems reduces axis 0 for 2D+ shapes and the XPU backend will
+#                not compile that (OutOfResources: uni_sram, "axis must not be 0
+#                for 2D+ shapes"). Caught by test_mean_dim_keepdim.
+#
+# Stage 2 re-ran every survivor over ten profiles -- the seven the survey ships
+# plus 13x7, 3x5x7 and 64x3, because every built-in profile is square or
+# 2x3x16x16 and a reduction kernel can be right there and wrong for a prime
+# extent -- comparing with atol=rtol=1e-4, the tolerance this repository's
+# integration tests assert with. 270 reached stage 2, 14 came back WRONG, and
+# 256 survived that survey.
+#
+# On the FlagOS 2.3 wheels, _linalg_eigvals re-enters its own dispatcher
+# through torch.linalg.eigvals. linalg_ldl_factor_ex underallocates workspace
+# for n=6 and returns invalid pivots for indefinite matrices (#1140, #1141).
+#
+# The route set is therefore smaller than "the ops FlagGems covers", because the
+# screen had to be tightened twice before the chip stopped finding defects it had
+# passed. Promoting an op means running it through stage 2, not stage 1.
+KUNLUNXIN_FLAGGEMS_MEASURED = {
+    "argmin",
+    "min.dim",
+    "_prelu_kernel",
+    "abs",
+    "abs_",
+    "add_.Tensor",
+    "addcdiv",
+    "addcdiv_",
+    "addcmul",
+    "addcmul_",
+    "all",
+    "all.dim",
+    "all.dims",
+    "amax",
+    "amin",
+    "aminmax",
+    "angle",
+    "any",
+    "any.dim",
+    "any.dims",
+    "arange",
+    "arange.start",
+    "arange.start_step",
+    "asinh",
+    "asinh.out",
+    "asinh_",
+    "atan",
+    "atan2.out",
+    "atan_",
+    "atanh_",
+    "ceil",
+    "ceil.out",
+    "ceil_",
+    "celu",
+    "celu_",
+    "cholesky_inverse",
+    "clamp_max",
+    "clamp_max_",
+    "clamp_min",
+    "clamp_min_",
+    "copysign.out",
+    "copysign_.Tensor",
+    "cos",
+    "cos_",
+    "cosh.out",
+    "cosh_",
+    "count_nonzero",
+    "cumprod",
+    "cumprod_",
+    "cumsum",
+    "cumsum.out",
+    "deg2rad",
+    "deg2rad.out",
+    "deg2rad_",
+    "div.Scalar",
+    "div.Scalar_mode",
+    "div.Tensor",
+    "div.Tensor_mode",
+    "div.out",
+    "div_.Scalar",
+    "div_.Scalar_mode",
+    "div_.Tensor",
+    "div_.Tensor_mode",
+    "embedding_dense_backward",
+    "eq.Scalar",
+    "eq.Tensor",
+    "eq_.Scalar",
+    "eq_.Tensor",
+    "erf_",
+    "erfinv_",
+    "exp.out",
+    "exp2",
+    "exp2_",
+    "exp_",
+    "expm1.out",
+    "expm1_",
+    "eye",
+    "eye.m",
+    "fill.Scalar",
+    "fill.Scalar_out",
+    "fill_.Scalar",
+    "floor",
+    "floor.out",
+    "floor_",
+    "fmin",
+    "fmin.out",
+    "fmod.Scalar",
+    "fmod.Tensor",
+    "fmod_.Scalar",
+    "fmod_.Tensor",
+    "frac",
+    "frac_",
+    "ge.Scalar",
+    "ge.Tensor",
+    "gelu",
+    "gelu_",
+    "gelu_backward",
+    "gt.Scalar",
+    "gt.Tensor",
+    "gt_.Scalar",
+    "gt_.Tensor",
+    "hardshrink",
+    "hardshrink.out",
+    "hardsigmoid",
+    "hardsigmoid.out",
+    "hardswish_",
+    "heaviside_",
+    "hypot",
+    "hypot_",
+    "i0",
+    "i0.out",
+    "isin.Scalar_Tensor",
+    "isin.Tensor_Scalar",
+    "isin.Tensor_Tensor",
+    "isinf",
+    "isnan",
+    "isneginf",
+    "isposinf",
+    "le.Scalar",
+    "le.Tensor",
+    "le_.Scalar",
+    "le_.Tensor",
+    "leaky_relu",
+    "leaky_relu.out",
+    "lerp.Scalar",
+    "lerp.Tensor",
+    "lerp_.Scalar",
+    "lerp_.Tensor",
+    "linalg_vector_norm",
+    "linspace",
+    "log10",
+    "log10.out",
+    "log10_",
+    "log1p.out",
+    "log1p_",
+    "log_sigmoid_forward",
+    "logaddexp2",
+    "logaddexp2.out",
+    "logcumsumexp",
+    "logcumsumexp.out",
+    "logical_and",
+    "logical_and_",
+    "logical_not",
+    "logical_not_",
+    "logical_or",
+    "logical_or_",
+    "logical_xor",
+    "logical_xor_",
+    "logspace",
+    "logsumexp",
+    "lt.Scalar",
+    "lt.Tensor",
+    "lt_.Scalar",
+    "lt_.Tensor",
+    "masked_fill.Scalar",
+    "masked_fill_.Scalar",
+    "masked_scatter",
+    "masked_scatter_",
+    "max",
+    "max.dim",
+    "mean",
+    "min",
+    "mish",
+    "mish_",
+    "mse_loss",
+    "mul.out",
+    "ne.Scalar",
+    "ne.Tensor",
+    "neg_",
+    "new_ones",
+    "ones",
+    "ones_like",
+    "pow.Scalar",
+    "pow.Tensor_Scalar",
+    "pow.Tensor_Tensor",
+    "pow_.Scalar",
+    "pow_.Tensor",
+    "rad2deg",
+    "rad2deg_",
+    "reciprocal",
+    "reciprocal_",
+    "reflection_pad1d",
+    "reflection_pad1d.out",
+    "reflection_pad2d",
+    "reflection_pad2d.out",
+    "relu",
+    "relu_",
+    "remainder.Scalar",
+    "remainder.Scalar_Tensor",
+    "remainder.Tensor",
+    "remainder_.Scalar",
+    "remainder_.Tensor",
+    "repeat_interleave.Tensor",
+    "round",
+    "round.out",
+    "round_",
+    "rsqrt",
+    "rsqrt_",
+    "rsub.Scalar",
+    "rsub.Tensor",
+    "scalar_tensor",
+    "sgn",
+    "sgn.out",
+    "sgn_",
+    "sigmoid",
+    "sigmoid_",
+    "sign",
+    "sign.out",
+    "signbit",
+    "silu",
+    "silu_",
+    "silu_backward",
+    "sin",
+    "sin_",
+    "sinc",
+    "sinc_",
+    "sinh_",
+    "softplus",
+    "softplus_backward",
+    "softshrink",
+    "softshrink.out",
+    "special_airy_ai.out",
+    "special_i0e.out",
+    "special_scaled_modified_bessel_k1",
+    "special_scaled_modified_bessel_k1.out",
+    "sqrt",
+    "sqrt_",
+    "std.correction",
+    "sub.Tensor",
+    "sub_.Tensor",
+    "sum",
+    "sum.IntList_out",
+    "take",
+    "take.out",
+    "tan",
+    "tan_",
+    "tanh",
+    "tanh_",
+    "tanh_backward",
+    "threshold",
+    "threshold_",
+    "threshold_backward",
+    "trace",
+    "tril",
+    "tril.out",
+    "tril_",
+    "triu",
+    "trunc",
+    "trunc_",
+    "var.correction",
+    "var_mean.correction",
+    "xlogy.OutScalar_Self",
+    "xlogy.Scalar_Self",
+    "zero_",
+    "zeros",
+    "zeros_like",
+}
+
+
+KUNLUNXIN_FLAGGEMS_MEASURED |= flaggems_functional_out_adapters(
+    "kunlunxin", KUNLUNXIN_FLAGGEMS_MEASURED
+)
 
 NATIVE_FLAGGEMS_MEASURED = {
+    "ascend": {"argmin"}
+    | flaggems_functional_out_adapters("ascend", FLAGGEMS_PYTHON_OPS_FROZEN),
+    "cambricon": {"le.Tensor"},
     "kunlunxin": KUNLUNXIN_FLAGGEMS_MEASURED,
+    "mthreads": {"embedding_dense_backward", "mul.out"},
 }
 
 # FlagGems coverage that arrived from a discovery widening rather than from a
@@ -2755,7 +3386,7 @@ def parse_conf(path: Path) -> dict:
         if not line or "=" not in line:
             continue
         op, backend = line.split("=", 1)
-        op, backend = op.strip(), backend.strip()
+        op, backend = op.strip(), backend.split(";", 1)[0].strip()
         if op and backend:
             table[op] = backend
     return table
@@ -2769,27 +3400,54 @@ def flaggems_python_ops(conf_dir: Path = None) -> set:
     set, so it is now data (see backend_coverage.py) and the argument is kept so
     callers do not all have to change at once.
     """
-    return set(FLAGGEMS_PYTHON_OPS)
+    return {op for op in FLAGGEMS_PYTHON_OPS if not vendor_only(op)}
+
+
+# Platforms whose conf may claim every op the current FlagGems has a kernel for,
+# rather than only the pre-2026-10-22 subset. Each name here stands for a survey
+# that was actually run on that hardware; add one when you have the result, not
+# when you want the ops.
+_CEILING_GRADUATED = frozenset({"nvidia", "cambricon", "iluvatar"})
 
 
 def flaggems_python_ops_for(platform: str) -> set:
     """The FlagGems ceiling one platform's conf may be built from.
 
-    cuda reads the measured package contents. Every other platform reads the
-    frozen pre-2026-10-22 set, because the 458 ops FlagGems gained since then have
-    never been measured on that hardware: routing them there would move ops onto
-    the Python path, and the differential survey that clears an op is per
-    platform (see ``boxing_triton_gaps`` and ``BOXING_TRITON_GAPS`` for the shape
-    that evidence takes).
+    cuda reads the measured package contents. The rest read the frozen
+    pre-2026-10-22 set, which keeps an unrelated cuda fix from re-routing six
+    vendors: routing an op onto the Python path needs the differential survey for
+    *that* platform (see ``cuda_abi_triton_gaps`` and ``CUDA_ABI_TRITON_GAPS`` for the
+    shape that evidence takes).
 
-    A platform graduates by having the survey run on it and its result landed;
-    until then the frozen ceiling is what keeps an unrelated cuda fix from
-    re-routing six vendors. See ``FLAGGEMS_PYTHON_OPS_FROZEN`` in
-    backend_coverage.py.
+    A platform graduates by having the survey run on it and its result landed. A
+    frozen ceiling stops being useful once the two sets differ by almost nothing
+    -- ``FLAGGEMS_PYTHON_OPS - FLAGGEMS_PYTHON_OPS_FROZEN`` is now a single name,
+    ``mul.Tensor``, so the withholding costs that one op and nothing else. It is
+    a large cost to pay for one name: ``mul`` is in the SwiGLU gate, the residual
+    add and the softmax backward, and on a Qwen3 training step it fell back 330
+    times out of 333 total fallbacks (measured, 4-layer model on MLU590).
+
+    cambricon graduates here because ``mul.Tensor`` was measured on it: see
+    ``docs/vendors/cambricon/operator-survey.md`` for the run and its result.
+    iluvatar graduates on the same single name: measured on u180 (BI-V150,
+    FlagGems 5.4.0), ``mul.Tensor`` served by FlagGems matches the CPU
+    reference on fp32, bf16, fp16, int64 and bool, contiguous and transposed
+    operands, at 0.12-0.15 ms against 0.43 ms for the cpu_fallback route it
+    replaces (issue #667). Every other platform stays frozen until it does the
+    same.
     """
-    if platform == "nvidia":
-        return set(FLAGGEMS_PYTHON_OPS)
-    return set(FLAGGEMS_PYTHON_OPS_FROZEN)
+    if platform in _CEILING_GRADUATED:
+        ops = set(FLAGGEMS_PYTHON_OPS)
+        if platform == "iluvatar":
+            ops.update(("add.out", "embedding_dense_backward", "mean.out", "mul.out"))
+    else:
+        ops = set(FLAGGEMS_PYTHON_OPS_FROZEN)
+        if platform == "mthreads":
+            ops |= NATIVE_FLAGGEMS_MEASURED["mthreads"]
+        if platform == "kunlunxin":
+            ops.update(("embedding_dense_backward", "mul.out"))
+    ops |= flaggems_functional_out_adapters(platform, ops)
+    return {op for op in ops if not vendor_only(op)}
 
 
 def flaggems_cpp_ops(conf_dir: Path = None) -> set:
@@ -2843,7 +3501,15 @@ def vendor_native_ops(vendor: str) -> set:
     the ops that generator actually emits an `m.impl` for.
     """
     native_inc, _ = VENDORS[vendor]
-    return registered_impls(CSRC_DIR / native_inc) | EXTRA_NATIVE.get(vendor, set())
+    ops = registered_impls(CSRC_DIR / native_inc) | EXTRA_NATIVE.get(vendor, set())
+    base = PLATFORM_REGISTRATIONS[vendor].get("base")
+    if base and base != native_inc:
+        ops |= registered_impls(CSRC_DIR / base)
+    if vendor == "mthreads":
+        # Composite kernels register both eager dispatch keys in the generated TU.
+        for name in ("musa_kernels.cc", "musa_foreach.cc"):
+            ops |= registered_impls(CSRC_DIR / "backends/mthreads/generated" / name)
+    return ops
 
 
 def vendor_registered_ops(vendor: str) -> set:
@@ -2854,11 +3520,11 @@ def vendor_registered_ops(vendor: str) -> set:
     are registered without being native kernels. Anything outside this set is
     unregistered and therefore genuinely reaches cpu_fallback.
     """
-    native_inc, extra_incs = VENDORS[vendor]
-    ops = registered_impls(CSRC_DIR / native_inc)
+    _, extra_incs = VENDORS[vendor]
+    ops = vendor_native_ops(vendor)
     for inc in extra_incs:
         ops |= registered_impls(CSRC_DIR / inc)
-    return ops | EXTRA_NATIVE.get(vendor, set())
+    return ops
 
 
 def _platform_from_conf(filename: str) -> str:
@@ -2868,12 +3534,12 @@ def _platform_from_conf(filename: str) -> str:
     return ""
 
 
-def boxing_triton_gaps(conf_dir: Path, filename: str, fg_py: set, fg_cpp: set) -> set:
+def cuda_abi_triton_gaps(conf_dir: Path, filename: str, fg_py: set, fg_cpp: set) -> set:
     """Ops a boxing platform must keep on CUDA even though FlagGems covers them.
 
     Two sources, in this order:
 
-    * BOXING_TRITON_GAPS -- platforms whose gap set is a measurement that cannot
+    * CUDA_ABI_TRITON_GAPS -- platforms whose gap set is a measurement that cannot
       be recovered from the conf. PPU is one: it is flaggems-first by policy, so
       the ops it keeps on `cuda` are exceptions to that policy rather than the
       residue of one, and reading them back out of the file would re-derive an
@@ -2883,7 +3549,7 @@ def boxing_triton_gaps(conf_dir: Path, filename: str, fg_py: set, fg_cpp: set) -
     * Diffing the platform's existing conf against the shared FlagGems sources
       (MetaX): an op that FlagGems covers but this conf routes to `cuda`/
       `boxing` is a deliberate per-platform triton gap (MetaX Xnack/ATU faults,
-      diagnosed per op in BOXING_GAP_NOTES). This branch reads the file it later
+      diagnosed per op in CUDA_ABI_GAP_NOTES). This branch reads the file it later
       rewrites, so it only works while a gap keeps its boxing spelling there --
       which is why the *default* conf, where a gap is spelled `none`, must not
       rely on it: build_all() calls this with its own gaps before the rewrite,
@@ -2894,11 +3560,11 @@ def boxing_triton_gaps(conf_dir: Path, filename: str, fg_py: set, fg_cpp: set) -
       `cuda` routes are a boxing-era residue, not measured gaps. See the comment
       at that branch.
     """
-    measured = BOXING_TRITON_GAPS.get(_platform_from_conf(filename))
+    measured = CUDA_ABI_TRITON_GAPS.get(_platform_from_conf(filename))
     if measured is not None:
         return measured & (fg_py | fg_cpp)
     if _platform_from_conf(filename) == "nvidia":
-        # The cuda conf is not in BOXING_TRITON_GAPS and must not fall through to
+        # The cuda conf is not in CUDA_ABI_TRITON_GAPS and must not fall through to
         # the diff below.
         #
         # The diff reads the file this function is generating, so on a platform
@@ -2916,7 +3582,7 @@ def boxing_triton_gaps(conf_dir: Path, filename: str, fg_py: set, fg_cpp: set) -
         # value head that was 49.3% of the forward spent in cudaMemcpy.
         #
         # An empty set is the honest statement: cuda has no measured triton gap.
-        # If one is found, it belongs in BOXING_TRITON_GAPS with its diagnosis,
+        # If one is found, it belongs in CUDA_ABI_TRITON_GAPS with its diagnosis,
         # the same way PPU's mm/bmm family is recorded -- explicit, measured, and
         # not inferred from whatever the last regeneration happened to write.
         return set()
@@ -2931,7 +3597,7 @@ def boxing_triton_gaps(conf_dir: Path, filename: str, fg_py: set, fg_cpp: set) -
     }
 
 
-def boxing_cpp_ops(conf_dir: Path, filename: str, fg_cpp: set) -> set:
+def cuda_abi_cpp_ops(conf_dir: Path, filename: str, fg_cpp: set) -> set:
     """Which FlagGems C++ ops a boxing platform actually routes to that path.
 
     Per-platform measured, not shared: MetaX verified 17 of the 18 ops on-device
@@ -2950,7 +3616,26 @@ def boxing_cpp_ops(conf_dir: Path, filename: str, fg_cpp: set) -> set:
     return METAX_CPP_MEASURED & fg_cpp if filename == "backends_metax.conf" else set()
 
 
-def boxing_measured_python_ops(filename: str) -> set:
+# Paired HCU measurements with the pinned published cohort. These default
+# routes are independent of the temporary day-0 configuration.
+HYGON_HOST_FLAGGEMS_MEASURED = {
+    "native_layer_norm_backward",
+    "add.Tensor",
+    "sub.Tensor",
+    "mul.Tensor",
+    "mean.dim",
+    "cat",
+    "add.out",
+    "sub.out",
+    "mul.out",
+    "mean.out",
+    "cat.out",
+    "embedding_dense_backward",
+    "randn.generator",
+}
+
+
+def cuda_abi_measured_python_ops(filename: str) -> set:
     """Extra FlagGems Python ops a boxing platform routes on measured evidence.
 
     These ops are outside the shared coverage ceiling (``FLAGGEMS_PYTHON_OPS``)
@@ -2970,12 +3655,81 @@ def boxing_measured_python_ops(filename: str) -> set:
     if filename == "backends_metax.conf":
         return METAX_FLAGGEMS_MEASURED | METAX_COMPOSITE_FLAGGEMS
     if filename == "backends_hygon.conf":
-        return DCU_COMPOSITE_FLAGGEMS
+        platform = _platform_from_conf(filename)
+        return (
+            DCU_COMPOSITE_FLAGGEMS
+            | SOFT_LOWP_FLAGGEMS_MEASURED.get(platform, set())
+            | HYGON_HOST_FLAGGEMS_MEASURED
+        )
+    if filename == "backends_thead.conf":
+        return {"mul.out", "embedding_dense_backward"}
     return set()
 
 
-def boxing_to_none_notes(notes) -> tuple:
-    """The BOXING_GAP_NOTES lines as a default conf needs them.
+def native_measured_python_ops(vendor: str) -> set:
+    """FlagGems Python ops a native-kernel vendor routes on measured evidence.
+
+    The native twin of ``cuda_abi_measured_python_ops``, and the reason it exists
+    as a function rather than an expression inside ``build_all``: the two halves
+    of that row are easy to get wrong in opposite directions.
+
+    The op must be inside the vendor's own FlagGems ceiling -- an op dropped from
+    ``FLAGGEMS_PYTHON_OPS`` cannot linger on a measured route, the same guard
+    ``cuda_abi_cpp_ops`` applies. It must NOT additionally be gated on
+    ``FLAGGEMS_PYTHON_PLATFORMS``: that set says "this vendor's whole cohort has
+    been measured", and this one says "these ops have". Intersecting against the
+    platform-gated coverage set instead made the row a silent no-op for the one
+    vendor that is outside the platform set but has a measured escape hatch --
+    kunlunxin -- so adding an op there changed nothing and looked like success.
+    """
+    return NATIVE_FLAGGEMS_MEASURED.get(vendor, set()) & flaggems_python_ops_for(vendor)
+
+
+# This opt-in model experiment uses the published native-host cohort rather
+# than the default lane's older FlagTree cohort. It does not promote coverage
+# for other models or change a wheel's automatic config selection. All nine
+# routes have successful TOPS submissions and complete Qwen3-0.6B logit checks.
+ENFLAME_NATIVE_HOST_FLAGGEMS = frozenset(
+    {
+        "mul.Tensor",
+        "add.Tensor",
+        "neg",
+        "cos",
+        "sin",
+        "where.self",
+        "silu",
+        "_softmax",
+        "bmm",
+    }
+)
+
+
+def enflame_native_host_conf(built: dict) -> str:
+    """Generate the explicit FlagGems-first Qwen3 native-host experiment."""
+    routes = dict(built["enflame"][1])
+    missing = ENFLAME_NATIVE_HOST_FLAGGEMS - vendor_registered_ops("enflame")
+    if missing:
+        raise SystemExit(f"unregistered Enflame native-host routes: {sorted(missing)}")
+    routes.update({op: "flaggems; Long:enflame" for op in ENFLAME_NATIVE_HOST_FLAGGEMS})
+    # Floating add passes; integer add corrupts the int32 carry/word
+    # composition used by the vendor int64 implementation.
+    routes["add.Tensor"] = "flaggems; Int:enflame; Long:enflame"
+    _reject_boxing_routes("enflame_native_host", routes)
+    header = (
+        "# Opt-in Qwen3-0.6B native-host experiment; never selected automatically.\n"
+        "# Measured cohort: FlagGems 5.4.0, FlagTree 0.7.0+enflame3.6,\n"
+        "# TOPS 1.7.2.2402, BF16, eager attention, batch 1, 23 prompt tokens,\n"
+        "# eight cached decode steps. This is not a general coverage claim.\n"
+        "# The generated FP32 pow(2) path composes through this mul.Tensor route.\n"
+        "# Larger softmax grids and other model shapes retain their existing\n"
+        "# default-config holds; use backends_enflame.conf for those workloads.\n"
+        "# Regenerate with gen_vendor_confs.py --enflame-native-host-conf PATH.\n\n"
+    )
+    return header + render("enflame", "enflame", routes)
+
+
+def format_gap_notes(notes) -> tuple:
+    """The CUDA_ABI_GAP_NOTES lines as a default conf needs them.
 
     The notes are written for the day-0 file, where a measured hold reads
     "pinned to cuda" / "pinned to boxing" because the CUDA kernel is what holds
@@ -3016,45 +3770,6 @@ def flaggems_holds() -> set:
     return set(FLAGGEMS_HOLDS)
 
 
-def route_boxing(op: str, fg_cpp: set, fg_py: set, gaps: set, tileops: set = ()) -> str:
-    """Pick the backend key for one op on a CUDA-boxing platform.
-
-    Same priority as a native vendor, with `cuda` in the `<vendor>` slot. Boxing
-    reuses the CUDA kernels wholesale, so every op has an impl and `none` never
-    appears -- the difference from a native-kernel vendor is coverage, not shape.
-
-    A triton gap outranks every accelerated key, `tileops` included: the gap is a
-    measured statement that this platform's triton backend cannot run the kernel,
-    and the TileOps shims are Triton-generated too.
-    """
-    if op in gaps:
-        return BOXING_FALLBACK
-    # A FlagGems hold outranks the coverage sets. codegen_ops.py's runtime-broken
-    # and recursive-fallback groups name ops whose gems kernel is itself the
-    # defect -- index_select's Triton launch is not stream-ordered against the
-    # flagos stream (issue #120, KV-cache NaN in HF beam search), and the others
-    # fail their own listed ways. Covering them says a kernel exists, not that it
-    # is safe to route to, and only codegen_ops.py carries that distinction.
-    #
-    # Without this term, widening FLAGGEMS_PYTHON_OPS routes those ops to
-    # FlagGems on every platform regenerated afterwards. That is not hypothetical:
-    # it is what happened when the ceiling grew from 640 to 1098 entries, and why
-    # the generated confs for ascend, gcu, musa and ppu had index_select,
-    # _cdist_backward, nanmedian and smooth_l1_loss pointed at the Python path.
-    # A per-platform measurement that clears one of them belongs in
-    # boxing_measured_python_ops (METAX_FLAGGEMS_MEASURED), which is added to
-    # fg_py by the caller, not deleted from the shared holds.
-    if op in flaggems_holds():
-        return BOXING_FALLBACK
-    if op in fg_cpp:
-        return "flaggems_cpp"
-    if op in fg_py:
-        return "flaggems"
-    if op in tileops:
-        return "tileops"
-    return BOXING_FALLBACK
-
-
 def route(
     op: str,
     vendor: str,
@@ -3089,13 +3804,23 @@ def route(
     """
     if op not in registered:
         return "none"
-    # Same hold rule as route_boxing: a FlagGems hold outranks the coverage
-    # sets. The op keeps its vendor kernel (or `none`), never the Python path.
-    if op in flaggems_holds():
+    # The Hygon adapter flattens leading dimensions before launching the provider.
+    if vendor == "hygon" and op == "native_layer_norm_backward" and op in fg_py:
+        return "flaggems"
+    # The ordinary MetaX adapter launches the published BCE kernels directly.
+    if vendor == "metax" and op == "binary_cross_entropy" and op in fg_py:
+        return "flaggems"
+    if vendor_only(op) or op in flaggems_holds():
         return vendor if op in native else "none"
     if op in fg_cpp:
         return f"flaggems_cpp  # {vendor}" if op in native else "flaggems_cpp"
-    if op in fg_py:
+    if op in fg_py and (
+        op != "aminmax.out"
+        or route("aminmax", vendor, fg_cpp, fg_py, native, registered, tileops)
+        .split("#", 1)[0]
+        .strip()
+        == "flaggems"
+    ):
         return f"flaggems  # {vendor}" if op in native else "flaggems"
     if op in tileops:
         return f"tileops  # {vendor}" if op in native else "tileops"
@@ -3104,35 +3829,61 @@ def route(
     return "none"
 
 
-def _variant_routes_flaggems_override(routes: dict) -> bool:
-    """Whether a boxing variant carries the RNG override this file records."""
-    return any(routes.get(op) == "flaggems" for op in BOXING_VARIANT_FLAGGEMS_OPS)
+def route_tileops(
+    op: str,
+    vendor: str,
+    native: set,
+    registered: set,
+    tileops: set,
+) -> str:
+    """Pick a route for the opt-in TileOPs-only experiment config.
+
+    These configs deliberately exclude FlagGems.  A TileOPs-capable op comes
+    first, then the platform's own kernel, and everything else reaches the
+    common CPU fallback.  ``registered`` is the same invariant the default
+    config enforces: an unregistered op must stay ``none`` because a key on a
+    missing PrivateUse1 wrapper cannot be reached.
+    """
+    if op not in registered:
+        return "none"
+    if op in tileops and not vendor_only(op):
+        return f"tileops  # {vendor}" if op in native else "tileops"
+    if op in native:
+        return vendor
+    return "none"
+
+
+def route_metax_tileops(
+    op: str,
+    registered: set,
+    tileops: set,
+) -> str:
+    """Pick a route for MetaX's TileOPs experiment config.
+
+    A dedicated generated PrivateUse1 list claims only the TileOPs routes, so
+    every other op genuinely reaches cpu_fallback. This differs from the normal
+    MetaX boxing conf, which claims the full wrapper set.
+    """
+    if op not in registered:
+        return "none"
+    if op in tileops and not vendor_only(op):
+        return "tileops"
+    return "none"
 
 
 def render(
     platform: str,
     vendor: str,
     routes: dict,
-    boxing: bool = False,
     escape: set = frozenset(),
-    variant: bool = False,
     cuda_abi: bool = False,
+    tileops_only: bool = False,
+    include_gap_notes: bool = True,
 ) -> str:
     """Build the conf text for one platform.
 
-    `cuda_abi` marks a default conf for a CUDA-ABI platform (cuda, metax, dcu,
-    ppu): it has no vendor kernel library and no boxing route, so the legend
-    says what `none` means here, and the notes describe each measured hold as
-    the cpu_fallback it is in this file rather than as the boxing pin it is in
-    the day-0 variant.
-
-    `variant` marks a day-0 boxing conf (BOXING_VARIANT_PLATFORMS): the header
-    says what the file is for and that it is temporary, so a reader who found it
-    through FLAGOS_BACKEND_CONFIG is not left guessing. Only the header changes;
-    the body is the same five-key table.
-
-    `platform` names the conf (backends_<platform>.conf); `vendor` is the key in
-    the third slot -- a native kernel name, or "cuda" for a boxing platform.
+    `cuda_abi` selects the measured fallback notes for a CUDA-ABI platform.
+    `platform` names the config and `vendor` names its native kernel slot.
     `escape` is ESCAPE_NATIVE[vendor]: ops with a vendor kernel but no `m.impl`
     of their own, which route() cannot see. They are backfilled with the vendor
     annotation here, so the line still says a kernel exists behind the winning
@@ -3147,28 +3898,16 @@ def render(
         }
     counts = {}
     for value in routes.values():
-        backend = value.split("#", 1)[0].strip()
+        backend = value.split("#", 1)[0].split(";", 1)[0].strip()
         counts[backend] = counts.get(backend, 0) + 1
     total = len(routes)
     covered = total - counts.get("none", 0)
 
-    if boxing:
-        vendor_desc = "CUDA boxing kernel (this platform is CUDA-compatible)"
-    else:
-        vendor_desc = "vendor-native kernel"
-
-    # A FlagGems-primary platform with no vendor kernel library (iluvatar) has
-    # no native `.inc`, so no op routes to the vendor slot. Its conf must not
-    # advertise a backend nothing selects -- the legend and the routing-priority
-    # line are the only places the vendor name appears, and both would otherwise
-    # describe a route that does not exist. Every other vendor (and every boxing
-    # platform) has at least one native route, so this only changes that conf.
-    has_vendor_slot = boxing or counts.get(vendor, 0) > 0
+    has_vendor_slot = counts.get(vendor, 0) > 0
 
     lines = [LICENSE.rstrip("\n"), ""]
-    banner = " (day-0 boxing only)" if variant else ""
     lines += [
-        f"# flagos op backend config for {platform}{banner} -- AUTO-GENERATED.",
+        f"# flagos op backend config for {platform} -- AUTO-GENERATED.",
         "# Regenerated by scripts/codegen/gen_vendor_confs.py -- do not edit manually.",
         "#",
         "# Full-coverage config: every op torch_fl can route is listed exactly",
@@ -3176,41 +3915,32 @@ def render(
         "# file alone.",
         "#",
     ]
-    if variant:
-        lines += [
-            f"# This is the DAY-0 BOXING-ONLY variant of backends_{platform}.conf:",
-            "# every op FlagGems does not cover here runs on the vendor's CUDA-ABI",
-            "# kernel instead of degrading to cpu_fallback. It exists so a new",
-            "# model can be brought up on day 0 without waiting for a FlagGems or",
-            "# vendor-native kernel per op, and it is TEMPORARY -- it is deleted",
-            "# once this platform's own operator routes cover day-0 models. Do not",
-            "# use it as the default conf and do not add a platform to it because",
-            "# boxing would be convenient there; see AGENTS.md.",
-            "#",
-            "# Select it with",
-            f"#   FLAGOS_BACKEND_CONFIG=<install>/torch_fl/configs/backends_{platform}_boxing.conf",
-            "# and point the install at a boxing wheel (FLAGOS_BUILD_BOXING=1).",
-            "#",
-        ]
     lines += [
         "# Values:",
-        "#   flaggems_cpp  FlagGems C++ runtime (liboperators.so)",
-        "#   flaggems      FlagGems Python/Triton path",
-        "#   tileops       TileOPs Triton shims (needs FLAGOS_BUILD_TILEOPS=ON + SM90)",
     ]
-    if has_vendor_slot:
-        lines.append(f"#   {vendor:<13} {vendor_desc}")
-    if cuda_abi and not variant:
+    if tileops_only:
+        lines.append("#   tileops       TileOPs provider route")
+    else:
         lines += [
-            "#   boxing        only in the opt-in backends_"
-            f"{platform}_boxing.conf (day-0)",
+            "#   flaggems_cpp  FlagGems C++ runtime (liboperators.so)",
+            "#   flaggems      FlagGems Python/Triton path",
+            "#   tileops       TileOPs Triton shims (needs FLAGOS_BUILD_TILEOPS=ON + SM90)",
         ]
-    if boxing:
+    if has_vendor_slot and vendor != "none":
+        lines.append(f"#   {vendor:<13} vendor-native kernel")
+    if tileops_only:
+        lines.append(
+            "#   none          no TileOPs or vendor impl -> reaches cpu_fallback"
+            if vendor != "none"
+            else "#   none          no TileOPs impl -> reaches CPU fallback"
+        )
+        priority = (
+            "tileops > none." if vendor == "none" else f"tileops > {vendor} > none."
+        )
         lines += [
             "#",
-            f"# Routing priority: flaggems_cpp > flaggems > tileops > {vendor}.",
-            "# Boxing reuses the CUDA kernels for every op, so nothing routes to",
-            "# 'none' here.",
+            f"# Routing priority: {priority}",
+            "# Experimental TileOPs config: FlagGems is deliberately excluded.",
             "#",
         ]
     else:
@@ -3227,14 +3957,15 @@ def render(
         f"# Coverage: {covered}/{total} ops accelerated "
         f"({100.0 * covered / total:.1f}%)",
     ]
-    notes = BOXING_GAP_NOTES.get(platform)
-    if notes and cuda_abi and not variant:
-        notes = boxing_to_none_notes(notes)
-    if variant and _variant_routes_flaggems_override(routes):
-        notes = (list(notes) if notes else []) + list(BOXING_VARIANT_FLAGGEMS_NOTE)
+    notes = CUDA_ABI_GAP_NOTES.get(platform) if include_gap_notes else None
+    if notes and cuda_abi:
+        notes = format_gap_notes(notes)
     if notes:
         lines += ["#"] + [f"# Note: {line}" for line in notes]
-    for backend in ("flaggems_cpp", "flaggems", "tileops", vendor, "none"):
+    counts_order = dict.fromkeys(
+        ("flaggems_cpp", "flaggems", "tileops", vendor, "none")
+    )
+    for backend in counts_order:
         if backend in counts:
             lines.append(f"#   {backend:<13} {counts[backend]:>5}")
     lines += [
@@ -3260,7 +3991,7 @@ def build_all(conf_dir: Path) -> dict:
     Covers both native-kernel vendors and the CUDA-ABI platforms: same keys,
     same priority, differing only in what sits in the vendor slot -- a vendor
     kernel for the former, nothing for the latter (whose uncovered ops are
-    `none`). No default conf routes boxing; see BOXING_PLATFORMS.
+    `none`). No default conf routes boxing; see CUDA_ABI_PLATFORMS.
     """
     all_ops = registered_impls(GENERATED_REGISTER_INC)
     if not all_ops:
@@ -3269,20 +4000,8 @@ def build_all(conf_dir: Path) -> dict:
             "run scripts/codegen/codegen_ops.py first"
         )
 
-    # A missing .inc is a silent disaster. registered_impls() returns the empty
-    # set for a path that does not exist, so that vendor's whole coverage set
-    # reads as empty, every one of its ops routes to `none`, and --check reports
-    # success -- while the C++ build fails on the very same #include register.cc
-    # emits. Fail loudly here instead: the VENDORS table names files that
-    # register.cc actually includes, so a name with no file behind it is always
-    # a bug, never a platform that happens to cover nothing. (A platform that
-    # genuinely covers nothing belongs in BOXING_PLATFORMS or has no row at all.)
-    #
-    # The one documented exception is a FlagGems-primary vendor: iluvatar has no
-    # vendor kernel library, so its native slot is the empty string -- an explicit
-    # "no native kernels" declaration, not a file that should exist. Only the
-    # extra (FlagGems) paths are real includes for such a vendor, and they are
-    # checked like any other.
+    # Validate the declared fragments before deriving coverage. A missing file
+    # would otherwise look like an empty registration set.
     for _vendor, (_native_inc, _extra_incs) in VENDORS.items():
         for _inc in (_native_inc, *_extra_incs):
             if not _inc:
@@ -3290,10 +4009,8 @@ def build_all(conf_dir: Path) -> dict:
             if not (CSRC_DIR / _inc).exists():
                 raise SystemExit(
                     f"error: {_vendor}: {_inc} does not exist. Its coverage set "
-                    "would read as empty and every op would route to `none`, "
-                    "silently -- while register.cc fails to compile on the same "
-                    "include. Generate it (see scripts/codegen/) or remove the "
-                    "entry from VENDORS."
+                    "would read as empty. Generate the fragment or correct the "
+                    "registration entry in cmake/flagos_platforms.json."
                 )
 
     # No shared fg_py here: each platform's ceiling is resolved per platform
@@ -3348,10 +4065,10 @@ def build_all(conf_dir: Path) -> dict:
             py_here = py_here - natives[vendor]
         # A measured FlagGems route this vendor owns beyond the shared ceiling
         # outranks both holds above -- it is a hardware measurement, and the
-        # holds are heuristics about cohorts. See NATIVE_FLAGGEMS_MEASURED.
-        # Intersected with fg_py so an op dropped from the FlagGems set cannot
-        # linger here, the same guard boxing_cpp_ops() applies.
-        py_here |= NATIVE_FLAGGEMS_MEASURED.get(vendor, set()) & fg_py_here
+        # holds are heuristics about cohorts. See NATIVE_FLAGGEMS_MEASURED and
+        # native_measured_python_ops(), which bounds it by the ceiling rather
+        # than by the platform-gated coverage set.
+        py_here |= native_measured_python_ops(vendor)
         tileops_here = tileops if vendor in TILEOPS_PLATFORMS else set()
         routes = {
             op: route(
@@ -3365,6 +4082,59 @@ def build_all(conf_dir: Path) -> dict:
             )
             for op in sorted(all_ops)
         }
+        # A hand-registered composite whose vendor kernel the override calls
+        # directly (COMPOSITE_NATIVE): `route()` cannot see it, because the op
+        # is in neither the native nor the FlagGems `.inc`.
+        routes.update({op: vendor for op in COMPOSITE_NATIVE.get(vendor, set())})
+        dtype_routes = {}
+        if vendor == "ascend":
+            from native_host_policy import configured_dtype_routes
+
+            dtype_routes = configured_dtype_routes(vendor)
+        elif vendor == "enflame":
+            # Keep the BF16 saved activation on the same rounding path as
+            # vendor Torch before the device-side SiLU backward.
+            dtype_routes = {"_log_softmax": "Float:enflame", "silu": "BFloat16:enflame"}
+        elif vendor == "mthreads":
+            # Measured against stock MUSA Torch with BF16 eager training and
+            # decode. Keep the published FlagGems route for other input dtypes.
+            dtype_routes = {
+                name: f"{dtypes}:mthreads"
+                for dtypes, ops in (
+                    (
+                        "Float",
+                        (
+                            "_log_softmax",
+                            "_log_softmax_backward_data",
+                            "_softmax",
+                            "_softmax_backward_data",
+                            "mean.dim",
+                            "pow.Tensor_Scalar",
+                            "rsqrt",
+                        ),
+                    ),
+                    (
+                        "BFloat16",
+                        ("mm", "mm.out", "bmm", "bmm.out", "silu", "silu_backward"),
+                    ),
+                    ("Float,BFloat16", ("sum.dim_IntList",)),
+                )
+                for name in ops
+                if name in natives[vendor]
+            }
+        elif vendor == "cambricon" and "le.Tensor" in natives[vendor]:
+            dtype_routes = {"le.Tensor": "Long:cambricon"}
+        elif vendor == "kunlunxin":
+            dtype_routes = {
+                op: clause
+                for op, clause in KUNLUNXIN_DTYPE_ROUTES.items()
+                if op in natives[vendor]
+            }
+        for op, clause in dtype_routes.items():
+            base, comment, annotation = routes[op].partition("#")
+            if base.strip() == "flaggems":
+                suffix = "  #" + annotation if comment else ""
+                routes[op] = base.strip() + "; " + clause + suffix
         out[vendor] = (
             render(
                 vendor,
@@ -3376,19 +4146,42 @@ def build_all(conf_dir: Path) -> dict:
             vendor,
         )
 
-    for platform, sparse_conf in BOXING_PLATFORMS.items():
+        if vendor in TILEOPS_EXPERIMENT_PLATFORMS:
+            experimental = {
+                op: route_tileops(
+                    op,
+                    vendor,
+                    natives[vendor],
+                    registered[vendor],
+                    tileops,
+                )
+                for op in sorted(all_ops)
+            }
+            out[f"{vendor}_tileops"] = (
+                render(
+                    f"{vendor}_tileops",
+                    vendor,
+                    experimental,
+                    escape=ESCAPE_NATIVE.get(vendor, frozenset()),
+                    tileops_only=True,
+                ),
+                experimental,
+                vendor,
+            )
+
+    for platform, sparse_conf in CUDA_ABI_PLATFORMS.items():
         fg_py_here = flaggems_python_ops_for(platform)
         # The platform's measured triton gaps: ops FlagGems covers that this
         # backend cannot compile. In a default conf they are `none`; in the day-0
-        # variant they are `boxing`. They come from BOXING_TRITON_GAPS or, for a
+        # variant they are `boxing`. They come from CUDA_ABI_TRITON_GAPS or, for a
         # platform that has none there, from the diff of its own conf.
-        gaps = boxing_triton_gaps(conf_dir, sparse_conf, fg_py_here, fg_cpp)
+        gaps = cuda_abi_triton_gaps(conf_dir, sparse_conf, fg_py_here, fg_cpp)
         # A measured FlagGems route outranks the gap this file's own boxing
         # entries would otherwise recover: the op is held on boxing today
         # because the shared coverage set does not hold it, not because this
         # platform measured a triton gap. It has to come off `gaps` as well as
         # onto `py_here` -- route() takes the gap set outside the coverage sets.
-        measured = boxing_measured_python_ops(sparse_conf)
+        measured = cuda_abi_measured_python_ops(sparse_conf)
         gaps -= measured
         # Same gate as the native vendors: a platform whose FlagGems Python
         # routes are not measured yet is not in FLAGGEMS_PYTHON_PLATFORMS, so
@@ -3401,7 +4194,7 @@ def build_all(conf_dir: Path) -> dict:
         # Only the C++-runtime conf routes to flaggems_cpp; elsewhere the slot is
         # unused and every C++ op is reached through the Python path instead.
         cpp_here = (
-            boxing_cpp_ops(conf_dir, sparse_conf, fg_cpp)
+            cuda_abi_cpp_ops(conf_dir, sparse_conf, fg_cpp)
             if platform in FLAGGEMS_CPP_PLATFORMS
             else set()
         )
@@ -3409,18 +4202,44 @@ def build_all(conf_dir: Path) -> dict:
         # No vendor kernel set: a CUDA-ABI platform on this tree has no native
         # operator library, so the vendor slot is empty and everything FlagGems
         # does not cover falls to `none` (cpu_fallback). Boxing is deliberately
-        # absent from a default conf; see BOXING_PLATFORMS.
+        # absent from a default conf; see CUDA_ABI_PLATFORMS.
         routes = {
             op: route(
                 op, platform, cpp_here, py_here - gaps, set(), all_ops, tileops_here
             )
             for op in sorted(all_ops)
         }
-        out[platform] = (
-            render(platform, "", routes, cuda_abi=True),
-            routes,
-            "",
-        )
+        text = render(platform, "", routes, cuda_abi=True)
+        if platform == "hygon":
+            from native_host_policy import render_config_routes
+
+            text = text.replace(
+                "# Values:\n",
+                "# Values:\n#   hygon         measured dtype-scoped DTK precision entries (native-host builds)\n",
+                1,
+            )
+            text = render_config_routes(text, platform)
+            routes = {
+                name.strip(): value.strip()
+                for line in text.splitlines()
+                for name, sep, value in [line.split("#", 1)[0].partition("=")]
+                if sep
+            }
+        out[platform] = (text, routes, "")
+        if platform == "metax":
+            experimental = {
+                op: route_metax_tileops(op, all_ops, tileops) for op in sorted(all_ops)
+            }
+            out[f"{platform}_tileops"] = (
+                render(
+                    f"{platform}_tileops",
+                    "none",
+                    experimental,
+                    tileops_only=True,
+                ),
+                experimental,
+                "none",
+            )
 
     # The contract from AGENTS.md ("Day-0 boxing confs"), enforced rather than
     # documented: no default conf may route an op to the boxing kernel. It would
@@ -3428,107 +4247,212 @@ def build_all(conf_dir: Path) -> dict:
     # and hide the missing route behind the vendor's borrowed CUDA kernel. A
     # boxing route here also reaches an empty PrivateUse1 slot on a default
     # (boxing-off) wheel and raises "backend not registered" mid-model.
+    checked = set()
     for platform, (_, routes, _) in out.items():
-        boxed = sorted(
-            op
-            for op, v in routes.items()
-            if v.split("#")[0].strip() in (BOXING_FALLBACK, "cuda")
-        )
-        if boxed:
-            raise SystemExit(
-                f"error: backends_{platform}.conf would route {len(boxed)} op(s) "
-                f"to boxing (e.g. {', '.join(boxed[:5])}). A default conf may "
-                "only use flaggems/flaggems_cpp/tileops/<vendor>/none; an op "
-                "FlagGems does not cover and no vendor kernel implements is "
-                "`none` (cpu_fallback). Boxing belongs in the day-0 "
-                "backends_<platform>_boxing.conf only."
-            )
+        name = f"backends_{platform}.conf"
+        _reject_boxing_routes(name, routes)
+        _validate_optional_routes(platform, routes, fg_cpp, tileops)
+        checked.add(name)
+    # Every other shipped default conf, including the ones this script does not
+    # write. Iterating only `out` is what let backends_nvidia.conf route 1485 ops
+    # to boxing unnoticed: codegen_ops.py writes that file (see _write_files),
+    # so it was never in `out` and never checked, while the rule it breaks is
+    # the one this guard exists for. The check belongs to the contract, not to
+    # the writer.
+    for path in sorted(CONF_DIR.glob("backends_*.conf")):
+        if path.name in checked:
+            continue
+        _reject_boxing_routes(path.name, _read_conf_routes(path))
     return out
 
 
-def build_boxing_variants(conf_dir: Path, built: dict) -> dict:
-    """Compute the day-0 boxing-only confs: {platform: (text, routes, key)}.
-
-    See BOXING_VARIANT_PLATFORMS for what these are for. Each one is built from
-    the same inputs as its platform's default conf, so the two cannot disagree
-    about which FlagGems build the platform runs or which ops it registers --
-    the only decision this function makes is the second one the default conf
-    already made, run again with boxing as the fallback.
-    """
-    fg_cpp = flaggems_cpp_ops(conf_dir)
-    out = {}
-    for platform, (sparse_conf, is_boxing) in BOXING_VARIANT_PLATFORMS.items():
-        if platform == "nvidia":
-            # codegen_ops.py owns backends_nvidia.conf and writes it with the
-            # whole routed table; read its keys so the op universe is the one
-            # that file lists, and widen with any vendor-only op the other confs
-            # needed (EXTRA_ROUTED, Ascend's fused matmul) so every platform's
-            # table stays over the same op set.
-            ops = set(parse_conf(conf_dir / sparse_conf))
-            if not ops:
-                raise SystemExit(
-                    f"error: {sparse_conf} is empty or missing; the boxing "
-                    "variants for nvidia/metax/hygon/thead take their op list from it."
-                    "Run scripts/codegen/codegen_ops.py first."
-                )
-            ops |= EXTRA_ROUTED
+def render_kunlunxin_without_xdnn(base: dict) -> str:
+    """Keep the XRE kernels and standalone FlagGems fragment without XDNN."""
+    runtime = registered_impls(CSRC_DIR / PLATFORM_REGISTRATIONS["kunlunxin"]["base"])
+    fragment = CSRC_DIR / "backends/kunlunxin/generated/kunlunxin_flaggems_register.inc"
+    available = registered_impls(fragment) & native_measured_python_ops("kunlunxin")
+    routes = {}
+    for op, route in base.items():
+        if op in runtime:
+            clause = KUNLUNXIN_DTYPE_ROUTES.get(op)
+            routes[op] = f"flaggems; {clause}" if clause else "kunlunxin"
         else:
-            ops = set(next(iter(built.values()))[1]) if built else set()
+            routes[op] = (
+                "flaggems" if op in available and route == "flaggems" else "none"
+            )
+    return render("kunlunxin", "", routes, include_gap_notes=False)
 
-        py_here = (
-            flaggems_python_ops_for(platform)
-            if platform in FLAGGEMS_PYTHON_PLATFORMS
-            else set()
+
+def native_host_routes(platform: str, base: dict) -> dict:
+    """Derive native-host routes from the ordinary platform's generated table."""
+    python_ops = flaggems_python_ops_for(platform)
+    routes = {
+        op: ("flaggems" if op in python_ops else "none")
+        if value == "flaggems_cpp"
+        else value
+        for op, value in base.items()
+    }
+    # MetaX's ordinary composite measurement does not establish native-host
+    # lowering. Qwen's eager attention uses its explicit ops.
+    if platform == "metax":
+        # The BCE launch adapter is specific to ordinary Python hosts.
+        ordinary_only = METAX_COMPOSITE_FLAGGEMS | {"binary_cross_entropy"}
+        routes.update({op: "none" for op in ordinary_only if op in base})
+    elif platform == "ascend":
+        missing = ASCEND_NATIVE_HOST_ACLNN - (
+            routes.keys() & vendor_native_ops(platform)
         )
-        if is_boxing:
-            # The day-0 variant is allowed what EVERY platform has measured, not
-            # what the platform's own ceiling has. Those differ in one
-            # direction: nvidia's ceiling is the whole FlagGems package while
-            # the others read the frozen copy, so a variant built from the
-            # per-platform ceiling would make the cuda variant the one file that
-            # routes what only CUDA has run -- the opposite of what a day-0 file
-            # is for. Applying the shared set here only narrows nvidia's variant;
-            # every other platform already IS this set.
-            py_here &= set(FLAGGEMS_PYTHON_OPS_FROZEN)
-        # The platform's measured triton gaps stay gaps: boxing is the fallback
-        # here, so an op FlagGems covers but this backend cannot compile belongs
-        # on boxing -- route_boxing() checks the gap set before the coverage set.
-        gaps = set()
-        if is_boxing:
-            gaps = boxing_triton_gaps(conf_dir, sparse_conf, py_here, fg_cpp)
-            # The measured routes are deliberately NOT applied; see
-            # BOXING_VARIANT_PLATFORMS. Drop the gap entries that only exist
-            # because the default conf routes them to flaggems, though -- with
-            # the measured route gone they are not gaps, they are boxing.
-            #
-            gaps -= boxing_measured_python_ops(sparse_conf)
-        cpp_here = fg_cpp if platform in FLAGGEMS_CPP_PLATFORMS else set()
-        routes = {op: route_boxing(op, cpp_here, py_here, gaps) for op in sorted(ops)}
-        if platform == "nvidia":
-            routes = {
-                op: (BOXING_FALLBACK if value == "cuda" else value)
-                for op, value in routes.items()
-            }
-        # The seeded-RNG override is a property of the kernel, not the platform,
-        # so it is applied last and unconditionally: PPU's conf names these ops
-        # `boxing` in its default conf too, and moving them to `flaggems` is the
-        # only difference the variant is allowed to make there. A boxing kernel
-        # reads ATen's own generator, which a CPU-torch wheel cannot seed; a
-        # FlagGems route reads the shared flagos one, which torch.manual_seed
-        # does write.
-        routes.update({op: "flaggems" for op in BOXING_VARIANT_FLAGGEMS_OPS})
-        out[platform] = (
-            render(
-                platform,
-                BOXING_FALLBACK,
-                routes,
-                boxing=True,
-                variant=True,
-            ),
-            routes,
-            BOXING_FALLBACK,
+        if missing:
+            raise SystemExit(
+                f"Ascend native host routes have no ACLNN kernel: {sorted(missing)}"
+            )
+        routes.update({op: platform for op in ASCEND_NATIVE_HOST_ACLNN})
+    elif platform == "nvidia":
+        routes.update({op: platform for op in NVIDIA_NATIVE_HOST_SDK_OPS})
+    operators = NATIVE_HOST_FLAGGEMS_OPS.get(platform, frozenset())
+    # A sparse ordinary config can omit operations backed by common wrappers.
+    retired = sorted(op for op in operators if vendor_only(op))
+    if retired:
+        raise ValueError(f"{platform} cannot restore retired FlagGems hosts: {retired}")
+    missing = operators - routes.keys() - python_ops
+    if missing:
+        raise SystemExit(f"native host routes have no wrapper: {sorted(missing)}")
+    routes.update({op: "flaggems" for op in operators})
+    return routes
+
+
+def render_native_host_config(
+    platform: str,
+    base: dict,
+    *,
+    vendor_kernels: bool = True,
+    strict_routes: bool = True,
+) -> str:
+    """Render the configuration staged as backends_<platform>.conf in a wheel."""
+    routes = native_host_routes(platform, base)
+    if vendor_kernels and platform == "metax":
+        routes["cat"] = "metax"
+    if vendor_kernels and platform == "cambricon":
+        routes["add.Scalar"] = "flaggems; Float,Half,BFloat16,Int:cambricon"
+        # FlagGems handles broadcast additions in eager decode on Native Host.
+        routes["add.Tensor"] = "flaggems"
+        routes["le.Tensor"] = "flaggems; Long:cambricon"
+    if vendor_kernels and platform in ("iluvatar", "metax"):
+        generated = CSRC_DIR / f"backends/{platform}/generated"
+        for op in registered_impls(generated / "foreach_host.cc"):
+            routes[op] = platform
+    _reject_boxing_routes(f"backends_{platform}.conf", routes)
+    text = render(
+        platform,
+        platform if platform == "nvidia" else "",
+        routes,
+        include_gap_notes=False,
+    )
+    if platform == "metax":
+        from native_host_policy import (
+            NATIVE_SDK_PRECISION,
+            precision_policy,
+            render_config_routes,
         )
-    return out
+
+        policy = {
+            "operators": [
+                *NATIVE_SDK_PRECISION[platform]["operators"],
+                *precision_policy(platform)["operators"],
+            ]
+        }
+        text = render_config_routes(text, platform, policy=policy)
+    elif platform == "hygon" and vendor_kernels:
+        from native_host_policy import render_config_routes
+
+        text = render_config_routes(text, platform)
+    elif platform == "thead" and vendor_kernels:
+        from native_host_policy import NATIVE_SDK_PRECISION, render_config_routes
+
+        text = render_config_routes(
+            text, platform, policy=NATIVE_SDK_PRECISION[platform]
+        )
+    elif platform == "nvidia":
+        from native_host_policy import render_config_routes
+
+        text = render_config_routes(text, platform)
+    elif platform == "ascend":
+        from native_host_policy import precision_policy, render_config_routes
+
+        # The published FP32 argmax took 4.8 ms per Qwen decode step on
+        # Ascend910C. ACLNN used 19 us on the same vocabulary reduction.
+        policy = precision_policy(platform)
+        if "argmax" in vendor_native_ops(platform):
+            policy["operators"].append({"op": "argmax", "dtypes": ["Float"]})
+        text = render_config_routes(text, platform, policy=policy)
+    fallback_policy = (
+        "This wheel rejects numerical CPU fallback."
+        if strict_routes
+        else "Uncovered operations use the platform's CPU fallback."
+    )
+    return text.replace(
+        "# Full-coverage config:",
+        "# CPU-Torch Native Host build (FLAGOS_BUILD_NATIVE_HOST=1).\n"
+        f"# {fallback_policy}\n#\n"
+        "# Full-coverage config:",
+        1,
+    )
+
+
+def _read_conf_routes(path: Path) -> dict:
+    """``{op: route value}`` for a shipped conf, comments stripped."""
+    routes = {}
+    for line in path.read_text().splitlines():
+        name, sep, value = line.split("#", 1)[0].partition("=")
+        if sep:
+            routes[name.strip()] = value.strip()
+    return routes
+
+
+def _validate_optional_routes(platform: str, routes: dict, cpp: set, tileops: set):
+    """An optional route must have a generated implementation on this platform."""
+    from native_host_policy import route_backends
+
+    allowed = {
+        "flaggems_cpp": cpp if platform in FLAGGEMS_CPP_PLATFORMS else set(),
+        "tileops": tileops
+        if platform in TILEOPS_PLATFORMS
+        or platform
+        in {f"{p}_tileops" for p in (*TILEOPS_EXPERIMENT_PLATFORMS, "metax")}
+        else set(),
+    }
+    for op, value in routes.items():
+        for key in route_backends(value):
+            key = key.lower()
+            if key in allowed and op not in allowed[key]:
+                raise SystemExit(f"{platform}: missing {key} implementation for {op}")
+
+
+def _reject_boxing_routes(name: str, routes: dict) -> None:
+    """Reject boxing and retired host routes, including dtype overrides."""
+    from native_host_policy import route_backends
+
+    for op, value in routes.items():
+        if vendor_only(op) and any(
+            key.lower()
+            in {"flaggems", "flaggems_cpp", "flagos_python", "flagos", "tileops"}
+            for key in route_backends(value)
+        ):
+            raise SystemExit(f"error: {name} selects a retired host for {op}: {value}")
+
+    boxed = sorted(
+        op
+        for op, v in routes.items()
+        if any(backend.lower() in ("boxing", "cuda") for backend in route_backends(v))
+    )
+    if boxed:
+        raise SystemExit(
+            f"error: {name} would route {len(boxed)} op(s) "
+            f"to boxing (e.g. {', '.join(boxed[:5])}). A default conf may "
+            "only use flaggems/flaggems_cpp/tileops/<vendor>/none; an op "
+            "FlagGems does not cover and no vendor kernel implements is "
+            "`none` (cpu_fallback)."
+        )
 
 
 def print_stats(built: dict) -> None:
@@ -3552,7 +4476,7 @@ def print_stats(built: dict) -> None:
         kernels = 0
         for value in routes.values():
             backend, _, annotation = value.partition("#")
-            backend = backend.strip()
+            backend = backend.split(";", 1)[0].strip()
             counts[backend] = counts.get(backend, 0) + 1
             if backend == vendor or annotation.strip() == vendor:
                 kernels += 1
@@ -3568,29 +4492,11 @@ def print_stats(built: dict) -> None:
 
 # Upper bound on the generate/read-back passes in main(). Reaching it means a
 # conf this run rewrites keeps changing the next run's inputs; see main().
-_MAX_GENERATION_PASSES = 4
-
-
-def _write_files(built: dict, variants: dict, check: bool) -> list:
-    """Write (or, with `check`, only list) every stale conf. Returns the names.
-
-    The variants come after the platform confs because the cuda one reads
-    backends_nvidia.conf, which codegen_ops.py writes -- this script never writes
-    that file, only the op list it lists from.
-    """
-    # Keyed by file name, not by platform: cuda/metax/dcu/ppu appear in BOTH
-    # dicts, and a platform-keyed dict let the variant overwrite the default
-    # conf's entry -- so the default files were never written and --check
-    # silently passed on a stale one.
+def _write_files(built: dict, check: bool) -> list:
+    """Write the generated configs or report stale files."""
     files = {
         f"backends_{platform}.conf": text for platform, (text, _, _) in built.items()
     }
-    files.update(
-        {
-            f"backends_{platform}_boxing.conf": text
-            for platform, (text, _, _) in variants.items()
-        }
-    )
     stale = []
     for name, text in sorted(files.items()):
         path = CONF_DIR / name
@@ -3614,47 +4520,32 @@ def main() -> int:
     ap.add_argument(
         "--stats", action="store_true", help="print a coverage table and exit"
     )
+    ap.add_argument(
+        "--enflame-native-host-conf",
+        type=Path,
+        help="generate an opt-in Qwen3 native-host experiment at this path",
+    )
     args = ap.parse_args()
 
-    # build_boxing_variants() reads each platform's triton gap set back from the
-    # conf file, and this run is about to rewrite those files, so one pass can
-    # see a stale file and emit a variant against it -- with the day-0 rules on
-    # the default confs (no boxing route there) the dcu variant came out one op
-    # different whenever the default confs had just changed. Iterate to a fixed
-    # point instead: the files are small, the pass is cheap, and the second pass
-    # is a no-op in the steady state. The bound is a guard against a cycle, not
-    # an expected path.
-    built = build_all(CONF_DIR)
-    variants = build_boxing_variants(CONF_DIR, built)
-    if not args.check:
-        # --check never writes, so there is no fixed point for it to reach; it
-        # reports the one-pass answer, and a rewrite run (which does iterate) is
-        # what brings the files in line. From a consistent tree that is one pass,
-        # which is the state a CI checkout is always in.
-        for _ in range(_MAX_GENERATION_PASSES):
-            if not _write_files(built, variants, check=False):
-                break
-            # The default confs this pass just wrote are what the next pass
-            # reads back for its gap diff, so rebuild both from the tree.
-            built = build_all(CONF_DIR)
-            variants = build_boxing_variants(CONF_DIR, built)
+    if args.enflame_native_host_conf:
+        path = args.enflame_native_host_conf
+        text = enflame_native_host_conf(build_all(CONF_DIR))
+        if args.check:
+            if not path.is_file() or path.read_text() != text:
+                print(f"error: stale native-host experiment: {path}", file=sys.stderr)
+                return 1
+            print("Enflame native-host experiment up to date")
         else:
-            raise SystemExit(
-                "error: vendor conf generation did not converge in "
-                f"{_MAX_GENERATION_PASSES} passes -- a gap set read back from a "
-                "conf that this run rewrites is toggling. Check "
-                "boxing_triton_gaps() and the conf it reads for the platform "
-                "that keeps changing."
-            )
-
-    if args.stats:
-        print_stats(built)
-        if variants:
-            print("\nday-0 boxing-only variants:")
-            print_stats(variants)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
         return 0
 
-    stale = _write_files(built, variants, check=True)
+    built = build_all(CONF_DIR)
+    if args.stats:
+        print_stats(built)
+        return 0
+
+    stale = _write_files(built, check=args.check)
     if args.check:
         if stale:
             print(

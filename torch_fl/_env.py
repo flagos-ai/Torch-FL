@@ -25,8 +25,7 @@ pair is ``FLAGOS_FORCE_BACKEND`` now, one enum, so the disagreement is not
 expressible rather than merely fixed.
 
 Importing this module has no side effects beyond the one-shot scan described
-under `check_environment`. It imports nothing from ``torch_fl`` and nothing from
-``torch``, so it loads standalone — ``tests/unit/test_env_registry.py`` pulls it
+under `check_environment`. It loads without ``torch_fl`` or ``torch``, so it works standalone — ``tests/unit/test_env_registry.py`` pulls it
 in by path without a torch install.
 
 The C++ mirror is ``csrc/include/flagos_env.h``; the two must stay in step.
@@ -34,12 +33,10 @@ The C++ mirror is ``csrc/include/flagos_env.h``; the two must stay in step.
 
 from __future__ import annotations
 
-import functools
-import importlib.machinery
-import importlib.util
 import os
+import runpy
 import sys
-from typing import Any
+from pathlib import Path
 
 __all__ = [
     "FOREIGN",
@@ -232,49 +229,24 @@ def set_foreign(name: str, value: str) -> bool:
 # The build record
 # ---------------------------------------------------------------------------
 #
-# setup.py writes torch_fl/_build_config.py next to this file at build time, and
-# it is the authoritative answer to "what is this wheel?". The environment
-# describes what a user is asking for; the record describes what was compiled.
-# Run-time code that would otherwise infer the build from an environment
-# variable reads these instead, so there is nothing for a stale export to
-# contradict.
-#
-# Loaded by path rather than by import: torch_fl/__init__.py is still executing
-# when these are read, and a package import here would recurse into it.
+def _build_info():
+    if __package__ == "torch_fl":
+        from ._platform import build_info
 
-
-@functools.lru_cache(maxsize=1)
-def _build_record() -> dict[str, Any]:
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_build_config.py")
-    try:
-        loader = importlib.machinery.SourceFileLoader("torch_fl._build_config", path)
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        module = importlib.util.module_from_spec(spec)
-        loader.exec_module(module)
-    except (OSError, ImportError, SyntaxError):
-        # A source checkout with no build yet. Callers treat "" / () as
-        # "unknown", never as a platform.
-        return {"accelerator": "", "kernels": ()}
-    return {
-        "accelerator": str(getattr(module, "ACCELERATOR", "")).strip().lower(),
-        "kernels": tuple(
-            str(k).strip().lower() for k in getattr(module, "KERNELS", ())
-        ),
-    }
+        return build_info()
+    package = Path(__file__).resolve().parent
+    read = runpy.run_path(str(package / "_platform.py"))["build_info"]
+    return read(package)
 
 
 def build_accelerator() -> str:
-    """The accelerator this wheel was built for, lowercased ("" if unknown)."""
-    return str(_build_record()["accelerator"])
+    """Return the accelerator recorded by the build."""
+    return _build_info().accelerator
 
 
 def build_kernels() -> frozenset[str]:
-    """The kernel sets compiled into this wheel, lowercased.
-
-    Names are the ones setup.py::KERNEL_SET_NAME declares: "vendor", "flaggems",
-    "boxing", "flaggems_cpp", "tileops". Empty for an unbuilt source checkout.
-    """
-    return frozenset(_build_record()["kernels"])
+    """Return the kernel sets compiled into this wheel."""
+    return _build_info().kernels
 
 
 # ---------------------------------------------------------------------------
@@ -329,15 +301,42 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "Compile the FlagGems Python kernel wrappers (calls into Python, no C++ "
         "linking). Set OFF for a runtime-only build with no FlagGems routes (bpu)",
     ),
+    "FLAGOS_BUILD_NATIVE_HOST": (
+        SCOPE_BUILD,
+        "OFF",
+        "Generate and compile FlagGems host source into a supported CPU-Torch "
+        "wheel. Requires FlagGems, Cython and the platform SDK at build time. "
+        "FlagGems C++ and TileOPs must be disabled",
+    ),
+    "FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES": (
+        SCOPE_BUILD,
+        "ON for Native Host builds",
+        "Reject numerical CPU fallback when a Native Host wheel loads. Set 0 "
+        "to keep the platform's CPU fallback for uncovered operations",
+    ),
+    "FLAGOS_NVIDIA_FA3_SOURCE": (
+        SCOPE_BUILD,
+        "Unset",
+        "Source checkout of the published NVIDIA FlashAttention 3 v1.0.3 provider, "
+        "including its CUTLASS submodule, for a Hopper Native Host wheel",
+    ),
+    "FLAGOS_NATIVE_HOST_DEVICE_BUNDLE": (
+        SCOPE_BUILD,
+        "Unset",
+        "Directory of precompiled device binaries and launch metadata to stage into "
+        "the Native Host wheel",
+    ),
+    "FLAGOS_NATIVE_HOST_REQUIRE_DEVICE_ARTIFACTS": (
+        SCOPE_RUNTIME,
+        "OFF",
+        "Require packaged Native Host device kernels and reject a missing "
+        "specialization before runtime code generation",
+    ),
     "FLAGOS_BUILD_BOXING": (
         SCOPE_BUILD,
         "OFF",
-        "Compile the generated CUDA boxing kernels, the CUDA-ABI vendor path. "
-        "Off on every platform by default: the default wheel is FlagGems-primary "
-        "(routed ops go to FlagGems, the rest to cpu_fallback) and depends on no "
-        "vendor torch package. Set FLAGOS_BUILD_BOXING=1 (or "
-        "-DFLAGOS_BUILD_BOXING=ON) to build a boxing wheel that reuses the "
-        "vendor's CUDA-ABI kernels",
+        "Retired. Enabling this setting raises a build error. Install or build "
+        "the platform's default FlagGems and vendor wheel",
     ),
     "FLAGOS_BUILD_FLAGGEMS_CPP": (
         SCOPE_BUILD,
@@ -352,8 +351,9 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
     "FLAGOS_BUILD_TILEOPS": (
         SCOPE_BUILD,
         "ON on cuda, OFF elsewhere",
-        "Compile the TileOps kernel wrappers, which are TileLang on SM90 "
-        "NVIDIA parts only",
+        "Compile the TileOps kernel wrappers. The wrappers select a provider "
+        "and device adapter at runtime; kernel architecture support is the "
+        "installed provider's responsibility",
     ),
     "FLAGOS_BUILD_JOBS": (
         SCOPE_BUILD,
@@ -427,8 +427,8 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "on stderr and left on its configured backend; an op it does implement "
         "but this wheel did not compile raises rather than falling back. The "
         "tileops mode repins the ops the conf annotates `# tileops` and "
-        "additionally needs the tileops package, an SM90 device and a "
-        "FLAGOS_BUILD_TILEOPS=ON build",
+        "additionally needs the tileops package, a provider target for the actual "
+        "device and a FLAGOS_BUILD_TILEOPS=ON build",
     ),
     "FLAGOS_DISABLE_FLAGGEMS_PY": (
         SCOPE_RUNTIME,
@@ -479,6 +479,12 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "1 (on)",
         "Alias the cuda device string to flagos for drop-in compatibility. Set "
         "0 to opt out",
+    ),
+    "FLAGOS_ALIAS_CUDA_TRANSFERS": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Redirect Tensor.cuda() and Module.cuda() to FlagOS when native CUDA "
+        "tensor allocation is available. Requires FLAGOS_ALIAS_CUDA",
     ),
     "FLAGOS_DISABLE_CUDA_SHIM": (
         SCOPE_RUNTIME,
@@ -546,11 +552,17 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "device. Set 0 to keep the requested backend, which then rejects flagos "
         "tensors. See torch_fl/comm/process_group.py",
     ),
+    "FLAGOS_DIST_REDIRECT_NCCL": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Route plain NCCL requests through the flagos process group when FlagOS "
+        "is the active accelerator and the caller has not selected a CUDA device",
+    ),
     "FLAGOS_DIST_STAGED_GLOO": (
         SCOPE_RUNTIME,
         "1 (on)",
         "Allow the host-staged gloo inner backend: the last fallback tier when no "
-        "vendor communicator (FlagCX/NCCL/HCCL/MCCL) is available. It needs no "
+        "vendor communicator is available. It needs no "
         "vendor library but copies every flagos operand device->host->device. Set "
         "0 to fail loudly instead of staging",
     ),
@@ -585,6 +597,11 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "Caching device allocator. Set 0 to hand every allocation straight to "
         "the vendor runtime",
     ),
+    "FLAGOS_DISABLE_CPU_FALLBACK": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Raise when a FlagOS operator would compute on the CPU",
+    ),
     # --- Compiler and feature backends -----------------------------------
     "FLAGOS_USE_FLAGTREE": (
         SCOPE_RUNTIME,
@@ -597,6 +614,16 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         SCOPE_RUNTIME,
         "0 (off)",
         "Fall back to eager mode when torch.compile encounters unsupported operations",
+    ),
+    "FLAGOS_TILEOPS_PROVIDER": (
+        SCOPE_RUNTIME,
+        "tileops",
+        "Python package TileOPs loads as the provider",
+    ),
+    "FLAGOS_TILEOPS_DEBUG": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "warn when a TileOPs route declines after dispatch selected it",
     ),
     "FLAGOS_TILEOPS_USE_L2": (
         SCOPE_RUNTIME,

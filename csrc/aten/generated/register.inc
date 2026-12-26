@@ -1357,16 +1357,18 @@ at::Tensor WrapperPrivScaledGroupedMmV2(const at::Tensor & self, const at::Tenso
 }
 at::Tensor WrapperPrivScaledMm(const at::Tensor & self, const at::Tensor & mat2, const at::Tensor & scale_a, const at::Tensor & scale_b, const ::std::optional<at::Tensor> & bias, const ::std::optional<at::Tensor> & scale_result, ::std::optional<at::ScalarType> out_dtype, bool use_fast_accum) {
 #if defined(FLAGOS_SOFT_LOWP)
-  if (at::native::flagos::soft_lowp::IsLowPrecision(self.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(mat2.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(scale_a.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(scale_b.scalar_type())) {
-    TORCH_CHECK(false, "soft-lowp _scaled_mm requires a device kernel for the requested dtype; CPU fallback is disabled");
+  if (!at::native::flagos::soft_lowp::IsDispatchSuppressed() &&
+      (at::native::flagos::soft_lowp::IsLowPrecision(self.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(mat2.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(scale_a.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(scale_b.scalar_type()))) {
+    return at::native::flagos::soft_lowp::ScaledMm(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum);
   }
 #endif
   return at::native::flagos::priv_scaled_mm_dispatcher(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum);
 }
 at::Tensor & WrapperPrivScaledMmOut(const at::Tensor & self, const at::Tensor & mat2, const at::Tensor & scale_a, const at::Tensor & scale_b, const ::std::optional<at::Tensor> & bias, const ::std::optional<at::Tensor> & scale_result, ::std::optional<at::ScalarType> out_dtype, bool use_fast_accum, at::Tensor & out) {
 #if defined(FLAGOS_SOFT_LOWP)
-  if (at::native::flagos::soft_lowp::IsLowPrecision(self.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(mat2.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(scale_a.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(scale_b.scalar_type())) {
-    TORCH_CHECK(false, "soft-lowp _scaled_mm.out requires a device kernel for the requested dtype; CPU fallback is disabled");
+  if (!at::native::flagos::soft_lowp::IsDispatchSuppressed() &&
+      (at::native::flagos::soft_lowp::IsLowPrecision(self.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(mat2.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(scale_a.scalar_type()) || at::native::flagos::soft_lowp::IsLowPrecision(scale_b.scalar_type()))) {
+    return at::native::flagos::soft_lowp::ScaledMmOut(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum, out);
   }
 #endif
   return at::native::flagos::priv_scaled_mm_out_dispatcher(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum, out);
@@ -1782,18 +1784,24 @@ at::Tensor WrapperAddScalar(const at::Tensor & self, const at::Scalar & other, c
   return at::native::flagos::add_scalar_dispatcher(self, other, alpha);
 }
 at::Tensor & WrapperAddScalarOut(const at::Tensor & self, const at::Scalar & other, const at::Scalar & alpha, at::Tensor & out) {
+  CheckSameFlagosDevice(self, out);
   return at::native::flagos::add_scalar_out_dispatcher(self, other, alpha, out);
 }
 at::Tensor WrapperAddTensor(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha) {
+  CheckSameFlagosDevice(self, other);
   return at::native::flagos::add_tensor_dispatcher(self, other, alpha);
 }
 at::Tensor & WrapperAddOut(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha, at::Tensor & out) {
+  CheckSameFlagosDevice(self, other);
+  CheckSameFlagosDevice(self, out);
+  CheckSameFlagosDevice(other, out);
   return at::native::flagos::add_out_dispatcher(self, other, alpha, out);
 }
 at::Tensor & WrapperAddInplaceScalar(at::Tensor & self, const at::Scalar & other, const at::Scalar & alpha) {
   return at::native::flagos::add_inplace_scalar_dispatcher(self, other, alpha);
 }
 at::Tensor & WrapperAddInplaceTensor(at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha) {
+  CheckSameFlagosDevice(self, other);
   return at::native::flagos::add_inplace_tensor_dispatcher(self, other, alpha);
 }
 at::Tensor WrapperAddbmm(const at::Tensor & self, const at::Tensor & batch1, const at::Tensor & batch2, const at::Scalar & beta, const at::Scalar & alpha) {
@@ -1899,15 +1907,33 @@ at::Tensor & WrapperAliasCopyOut(const at::Tensor & self, at::Tensor & out) {
   return at::native::flagos::alias_copy_out_dispatcher(self, out);
 }
 at::Tensor WrapperAll(const at::Tensor & self) {
+#if !defined(USE_MPS)
+  if (self.numel() == 0 && self.layout() == at::kStrided &&
+      !self.is_quantized() && !self.has_names()) {
+    return at::native::flagos::EmptyAll(self, std::nullopt, false);
+  }
+#endif
   return at::native::flagos::all_dispatcher(self);
 }
 at::Tensor & WrapperAllAllOut(const at::Tensor & self, at::Tensor & out) {
   return at::native::flagos::all_all_out_dispatcher(self, out);
 }
 at::Tensor WrapperAllDim(const at::Tensor & self, int64_t dim, bool keepdim) {
+#if !defined(USE_MPS)
+  if (self.numel() == 0 && self.layout() == at::kStrided &&
+      !self.is_quantized() && !self.has_names()) {
+    return at::native::flagos::EmptyAll(self, at::IntArrayRef(&dim, 1), keepdim);
+  }
+#endif
   return at::native::flagos::all_dim_dispatcher(self, dim, keepdim);
 }
 at::Tensor WrapperAllDims(const at::Tensor & self, at::OptionalIntArrayRef dim, bool keepdim) {
+#if !defined(USE_MPS)
+  if (self.numel() == 0 && self.layout() == at::kStrided &&
+      !self.is_quantized() && !self.has_names()) {
+    return at::native::flagos::EmptyAll(self, dim, keepdim);
+  }
+#endif
   return at::native::flagos::all_dims_dispatcher(self, dim, keepdim);
 }
 at::Tensor & WrapperAllDimsOut(const at::Tensor & self, at::OptionalIntArrayRef dim, bool keepdim, at::Tensor & out) {
@@ -2382,9 +2408,20 @@ at::Tensor & WrapperBucketizeTensorOut(const at::Tensor & self, const at::Tensor
   return at::native::flagos::bucketize_tensor_out_dispatcher(self, boundaries, out_int32, right, out);
 }
 at::Tensor WrapperCat(const at::ITensorListRef & tensors, int64_t dim) {
+  TORCH_CHECK(!tensors.empty(), "cat expects at least one tensor");
+  std::optional<c10::Device> device = (*tensors.begin()).device();
+  for (const auto& tensor : tensors) {
+    c10::impl::check_and_update_common_device(device, tensor, "cat", "tensors");
+  }
   return at::native::flagos::cat_dispatcher(tensors, dim);
 }
 at::Tensor & WrapperCatOut(const at::ITensorListRef & tensors, int64_t dim, at::Tensor & out) {
+  TORCH_CHECK(!tensors.empty(), "cat expects at least one tensor");
+  std::optional<c10::Device> device = (*tensors.begin()).device();
+  for (const auto& tensor : tensors) {
+    c10::impl::check_and_update_common_device(device, tensor, "cat", "tensors");
+  }
+  c10::impl::check_and_update_common_device(device, out, "cat", "out");
   return at::native::flagos::cat_out_dispatcher(tensors, dim, out);
 }
 at::Tensor WrapperCauchy(const at::Tensor & self, double median, double sigma, ::std::optional<at::Generator> generator) {
@@ -4437,27 +4474,65 @@ at::Tensor & WrapperNextafterInplace(at::Tensor & self, const at::Tensor & other
   return at::native::flagos::nextafter_inplace_dispatcher(self, other);
 }
 at::Tensor WrapperNllLoss2dBackward(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, const at::Tensor & total_weight) {
+  std::optional<c10::Device> device = self.device();
+  c10::impl::check_and_update_common_device(device, grad_output, "nll_loss2d_backward", "grad_output");
+  c10::impl::check_and_update_common_device(device, target, "nll_loss2d_backward", "target");
+  c10::impl::check_and_update_common_device(device, weight, "nll_loss2d_backward", "weight");
+  c10::impl::check_and_update_common_device(device, total_weight, "nll_loss2d_backward", "total_weight");
   return at::native::flagos::nll_loss2d_backward_dispatcher(grad_output, self, target, weight, reduction, ignore_index, total_weight);
 }
 at::Tensor & WrapperNllLoss2dBackwardGradInput(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, const at::Tensor & total_weight, at::Tensor & grad_input) {
+  std::optional<c10::Device> device = self.device();
+  c10::impl::check_and_update_common_device(device, grad_output, "nll_loss2d_backward.grad_input", "grad_output");
+  c10::impl::check_and_update_common_device(device, target, "nll_loss2d_backward.grad_input", "target");
+  c10::impl::check_and_update_common_device(device, weight, "nll_loss2d_backward.grad_input", "weight");
+  c10::impl::check_and_update_common_device(device, total_weight, "nll_loss2d_backward.grad_input", "total_weight");
+  c10::impl::check_and_update_common_device(device, grad_input, "nll_loss2d_backward.grad_input", "grad_input");
   return at::native::flagos::nll_loss2d_backward_grad_input_dispatcher(grad_output, self, target, weight, reduction, ignore_index, total_weight, grad_input);
 }
 ::std::tuple<at::Tensor,at::Tensor> WrapperNllLoss2dForward(const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index) {
+  std::optional<c10::Device> device = self.device();
+  c10::impl::check_and_update_common_device(device, target, "nll_loss2d_forward", "target");
+  c10::impl::check_and_update_common_device(device, weight, "nll_loss2d_forward", "weight");
   return at::native::flagos::nll_loss2d_forward_dispatcher(self, target, weight, reduction, ignore_index);
 }
 ::std::tuple<at::Tensor &,at::Tensor &> WrapperNllLoss2dForwardOutput(const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, at::Tensor & output, at::Tensor & total_weight) {
+  std::optional<c10::Device> device = self.device();
+  c10::impl::check_and_update_common_device(device, target, "nll_loss2d_forward.output", "target");
+  c10::impl::check_and_update_common_device(device, weight, "nll_loss2d_forward.output", "weight");
+  c10::impl::check_and_update_common_device(device, output, "nll_loss2d_forward.output", "output");
+  c10::impl::check_and_update_common_device(device, total_weight, "nll_loss2d_forward.output", "total_weight");
   return at::native::flagos::nll_loss2d_forward_output_dispatcher(self, target, weight, reduction, ignore_index, output, total_weight);
 }
 at::Tensor WrapperNllLossBackward(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, const at::Tensor & total_weight) {
+  std::optional<c10::Device> device = self.device();
+  c10::impl::check_and_update_common_device(device, grad_output, "nll_loss_backward", "grad_output");
+  c10::impl::check_and_update_common_device(device, target, "nll_loss_backward", "target");
+  c10::impl::check_and_update_common_device(device, weight, "nll_loss_backward", "weight");
+  c10::impl::check_and_update_common_device(device, total_weight, "nll_loss_backward", "total_weight");
   return at::native::flagos::nll_loss_backward_dispatcher(grad_output, self, target, weight, reduction, ignore_index, total_weight);
 }
 at::Tensor & WrapperNllLossBackwardGradInput(const at::Tensor & grad_output, const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, const at::Tensor & total_weight, at::Tensor & grad_input) {
+  std::optional<c10::Device> device = self.device();
+  c10::impl::check_and_update_common_device(device, grad_output, "nll_loss_backward.grad_input", "grad_output");
+  c10::impl::check_and_update_common_device(device, target, "nll_loss_backward.grad_input", "target");
+  c10::impl::check_and_update_common_device(device, weight, "nll_loss_backward.grad_input", "weight");
+  c10::impl::check_and_update_common_device(device, total_weight, "nll_loss_backward.grad_input", "total_weight");
+  c10::impl::check_and_update_common_device(device, grad_input, "nll_loss_backward.grad_input", "grad_input");
   return at::native::flagos::nll_loss_backward_grad_input_dispatcher(grad_output, self, target, weight, reduction, ignore_index, total_weight, grad_input);
 }
 ::std::tuple<at::Tensor,at::Tensor> WrapperNllLossForward(const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index) {
+  std::optional<c10::Device> device = self.device();
+  c10::impl::check_and_update_common_device(device, target, "nll_loss_forward", "target");
+  c10::impl::check_and_update_common_device(device, weight, "nll_loss_forward", "weight");
   return at::native::flagos::nll_loss_forward_dispatcher(self, target, weight, reduction, ignore_index);
 }
 ::std::tuple<at::Tensor &,at::Tensor &> WrapperNllLossForwardOutput(const at::Tensor & self, const at::Tensor & target, const ::std::optional<at::Tensor> & weight, int64_t reduction, int64_t ignore_index, at::Tensor & output, at::Tensor & total_weight) {
+  std::optional<c10::Device> device = self.device();
+  c10::impl::check_and_update_common_device(device, target, "nll_loss_forward.output", "target");
+  c10::impl::check_and_update_common_device(device, weight, "nll_loss_forward.output", "weight");
+  c10::impl::check_and_update_common_device(device, output, "nll_loss_forward.output", "output");
+  c10::impl::check_and_update_common_device(device, total_weight, "nll_loss_forward.output", "total_weight");
   return at::native::flagos::nll_loss_forward_output_dispatcher(self, target, weight, reduction, ignore_index, output, total_weight);
 }
 at::Tensor WrapperNonzero(const at::Tensor & self) {
@@ -5844,9 +5919,31 @@ at::Tensor WrapperSum(const at::Tensor & self, ::std::optional<at::ScalarType> d
   return at::native::flagos::sum_dispatcher(self, dtype);
 }
 at::Tensor & WrapperSumIntlistOut(const at::Tensor & self, at::OptionalIntArrayRef dim, bool keepdim, ::std::optional<at::ScalarType> dtype, at::Tensor & out) {
+  if (self.dim() == 0) {
+    at::native::make_dim_mask(dim, self.dim());
+    TORCH_CHECK(self.device() == out.device(),
+                "Expected all tensors to be on the same device, but found ",
+                self.device(), " and ", out.device());
+    const auto result_dtype = out.scalar_type();
+    TORCH_CHECK(!dtype || *dtype == result_dtype,
+                "Expected out tensor to have dtype ", dtype.value(),
+                ", but got ", result_dtype, " instead");
+    constexpr int64_t axis = 0;
+    auto result = at::sum(self.view({1}), at::IntArrayRef(axis), false, result_dtype);
+    at::native::resize_output(out, result.sizes());
+    out.copy_(result);
+    return out;
+  }
   return at::native::flagos::sum_intlist_out_dispatcher(self, dim, keepdim, dtype, out);
 }
 at::Tensor WrapperSumDimIntlist(const at::Tensor & self, at::OptionalIntArrayRef dim, bool keepdim, ::std::optional<at::ScalarType> dtype) {
+  if (self.dim() == 0) {
+    at::native::make_dim_mask(dim, self.dim());
+    const auto result_dtype = at::native::get_dtype_from_self(self, dtype, true);
+    constexpr int64_t axis = 0;
+    auto result = at::sum(self.view({1}), at::IntArrayRef(axis), false, result_dtype);
+    return result;
+  }
   return at::native::flagos::sum_dim_intlist_dispatcher(self, dim, keepdim, dtype);
 }
 at::Tensor & WrapperSumOut(const at::Tensor & self, ::std::optional<at::ScalarType> dtype, at::Tensor & out) {

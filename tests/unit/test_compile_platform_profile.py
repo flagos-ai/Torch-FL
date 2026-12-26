@@ -25,12 +25,25 @@ tests/integration/test_compile.py.
 """
 
 import functools
+import os
+import subprocess
+import sys
+import textwrap
 
+import types
 import pytest
 
 import torch
 
+from torch_fl import _platform
 from torch_fl.compile import platform_profile as pp
+
+
+def _set_accelerator(monkeypatch, accelerator):
+    build = _platform.BuildInfo(
+        accelerator=accelerator, platform=_platform.platform_for(accelerator)
+    )
+    monkeypatch.setattr(_platform, "build_info", lambda: build)
 
 
 @pytest.fixture
@@ -42,6 +55,7 @@ def as_ascend(monkeypatch):
             lambda: pp._ASCEND_PROFILE,
             raising=False,
         )
+    _set_accelerator(monkeypatch, "ascend")
     return pp._ASCEND_PROFILE
 
 
@@ -53,7 +67,7 @@ def as_cuda(monkeypatch):
             lambda: pp._CUDA_PROFILE,
             raising=False,
         )
-    monkeypatch.setattr("torch_fl._build_config.ACCELERATOR", "cuda")
+    _set_accelerator(monkeypatch, "cuda")
     return pp._CUDA_PROFILE
 
 
@@ -72,7 +86,10 @@ def as_musa(monkeypatch):
             lambda: pp._MUSA_PROFILE,
             raising=False,
         )
-    monkeypatch.setattr("torch_fl._build_config.ACCELERATOR", "musa")
+    # The record carries the *vendor* name setup.py writes for a MUSA build;
+    # `platform_profile()` accepts either, and the generated-code branches key
+    # on this one.
+    _set_accelerator(monkeypatch, "mthreads")
     return pp._MUSA_PROFILE
 
 
@@ -91,7 +108,7 @@ def as_kunlunxin(monkeypatch):
             lambda: pp._KUNLUNXIN_PROFILE,
             raising=False,
         )
-    monkeypatch.setattr("torch_fl._build_config.ACCELERATOR", "kunlunxin")
+    _set_accelerator(monkeypatch, "kunlunxin")
     return pp._KUNLUNXIN_PROFILE
 
 
@@ -129,7 +146,7 @@ def as_iluvatar(monkeypatch):
             lambda: pp._ILUVATAR_PROFILE,
             raising=False,
         )
-    monkeypatch.setattr("torch_fl._build_config.ACCELERATOR", "iluvatar")
+    _set_accelerator(monkeypatch, "iluvatar")
     return pp._ILUVATAR_PROFILE
 
 
@@ -148,7 +165,25 @@ def as_tsingmicro(monkeypatch):
             lambda: pp._TSINGMICRO_PROFILE,
             raising=False,
         )
-    monkeypatch.setattr("torch_fl._build_config.ACCELERATOR", "tsingmicro")
+    _set_accelerator(monkeypatch, "tsingmicro")
+    # Triton's driver resolution reaches a real device on whichever accelerator
+    # this suite happens to run on, and on Cambricon that loads the mlu driver --
+    # which recompiles and reloads bang_utils and kills the process, so an
+    # exception cannot be caught. The profile is forced here, so stand in a
+    # driver that matches it: a fake target is what a forced profile implies, and
+    # it keeps the test independent of the hardware it runs on.
+    import triton.runtime as triton_runtime
+
+    fake_driver = types.SimpleNamespace(
+        get_current_target=lambda: types.SimpleNamespace(
+            backend="txda", arch=1, warp_size=16
+        )
+    )
+    # Replace the exported driver object instead of accessing lazy properties
+    # or depending on a vendor build's private DriverConfig fields.
+    monkeypatch.setattr(
+        triton_runtime, "driver", types.SimpleNamespace(active=fake_driver)
+    )
     return pp._TSINGMICRO_PROFILE
 
 
@@ -167,14 +202,15 @@ def as_tsingmicro(monkeypatch):
         ("kunlunxin", pp._KUNLUNXIN_PROFILE),
         ("iluvatar", pp._ILUVATAR_PROFILE),
         ("tsingmicro", pp._TSINGMICRO_PROFILE),
+        ("cambricon", pp._CAMBRICON_PROFILE),
         ("cuda", pp._CUDA_PROFILE),
         ("ppu", pp._CUDA_PROFILE),
         ("", pp._CUDA_PROFILE),
     ],
 )
-def test_profile_selected_by_accelerator(monkeypatch, accelerator, expected):
-    """ACCELERATOR picks the profile; unknown values fall back to CUDA."""
-    monkeypatch.setattr("torch_fl._build_config.ACCELERATOR", accelerator)
+def test_profile_selected_by_platform(monkeypatch, accelerator, expected):
+    """The platform ID picks the profile, with CUDA as the default."""
+    _set_accelerator(monkeypatch, accelerator)
     assert pp.platform_profile() == expected
 
 
@@ -194,6 +230,13 @@ def test_triton_target_and_package_key_differ_on_ascend():
 
 
 @pytest.mark.anyplatform
+def test_iluvatar_profile_uses_the_published_compiler(as_iluvatar):
+    assert as_iluvatar.triton_device_type == "cuda"
+    assert as_iluvatar.triton_backend_key == "iluvatar"
+    assert not as_iluvatar.is_cuda_like
+
+
+@pytest.mark.anyplatform
 def test_only_ascend_is_not_cuda_like():
     """is_cuda_like gates every torch.cuda / CUDA-codegen route."""
     assert not pp._ASCEND_PROFILE.is_cuda_like
@@ -202,8 +245,30 @@ def test_only_ascend_is_not_cuda_like():
     assert pp._DCU_PROFILE.is_cuda_like
     # The vendors with no CUDA runtime at all. Asserted together so adding one
     # to _PROFILES without a profile that says so fails here.
-    for name in ("musa", "gcu", "kunlunxin", "tsingmicro"):
+    for name in ("musa", "gcu", "kunlunxin", "tsingmicro", "cambricon"):
         assert not getattr(pp, f"_{name.upper()}_PROFILE").is_cuda_like, name
+
+
+@pytest.mark.anyplatform
+def test_cambricon_target_and_package_key_are_the_same_name():
+    """MLU's Triton wheel registers one backend, under the name "mlu".
+
+    Measured on an MLU590 with the lane's ``triton 3.4.0+mlu2.0.3``:
+    ``driver.active.get_current_target()`` reports
+    ``GPUTarget(backend='mlu', arch=592, warp_size=0)`` and
+    ``triton.backends.backends`` has the single key ``['mlu']``. Unlike Ascend
+    and TsingMicro the two names therefore coincide -- asserted rather than
+    assumed, because a lane that starts spelling them differently would break
+    the toolchain probe without breaking anything visible.
+
+    The build links the CPU torch wheel, so ``is_cuda_like`` is false: there is
+    no ``torch._C._cuda_getCurrentRawStream`` to read a stream from.
+    """
+    profile = pp._CAMBRICON_PROFILE
+    assert profile.triton_device_type == "mlu"
+    assert profile.triton_backend_key == "mlu"
+    assert profile.vendor == "cambricon"
+    assert profile.is_cuda_like is False
 
 
 @pytest.mark.anyplatform
@@ -283,86 +348,89 @@ def test_hardware_module_is_torch_cuda_on_cuda_like(as_cuda):
     assert di._hardware_module() is torch.cuda
 
 
+@pytest.fixture
+def stream_runtime(monkeypatch):
+    from torch_fl.flagos import _streams
+
+    def select(platform):
+        monkeypatch.setattr(torch.flagos, "_platform", lambda: platform)
+        monkeypatch.setattr(torch.flagos, "_has_cuda_runtime", lambda: False)
+        monkeypatch.setattr(_streams, "_C", types.SimpleNamespace())
+
+    _streams._device_streams.cache_clear()
+    yield select
+    _streams._device_streams.cache_clear()
+
+
 @pytest.mark.anyplatform
-def test_raw_stream_comes_from_acl_registry_on_ascend(as_ascend, monkeypatch):
-    """The launch-path stream must be torch_fl's ACL stream, not CUDA's.
+@pytest.mark.parametrize("platform", ["ascend", "iluvatar"])
+def test_inductor_and_eager_read_the_device_registry(
+    platform, stream_runtime, monkeypatch
+):
+    from torch_fl.compile.device_interface import FlagOSDeviceInterface
+    from torch_fl.flagos import _streams
 
-    A kernel launched on rt stream 0 is not ordered against the aclnn ops that
-    produced its inputs; that silently corrupted results once already (see
-    scripts/vendor/patch_triton_ascend.py).
-    """
-    from torch_fl.compile import device_interface as di
-
+    stream_runtime(platform)
+    name, stream_type, current = _streams._DEVICE_STREAMS[platform]
     seen = []
+
+    def raw(index):
+        seen.append(index)
+        return 0x1234 + index
+
+    module = types.SimpleNamespace(
+        **{
+            stream_type: object,
+            current: lambda index: types.SimpleNamespace(cuda_stream=raw(index)),
+            "current_acl_raw_stream": raw,
+        }
+    )
+    monkeypatch.setitem(sys.modules, f"torch_fl.accelerator.{name}", module)
     monkeypatch.setattr(
-        "torch_fl.accelerator.ascend.acl_stream.current_acl_raw_stream",
-        lambda idx: seen.append(idx) or 0x1234,
+        _streams._C, "_get_iluvatar_current_raw_stream", raw, raising=False
     )
 
-    assert di._raw_stream(3) == 0x1234
-    assert seen == [3]
+    assert (
+        FlagOSDeviceInterface.get_raw_stream(3)
+        == torch.flagos.current_stream(3).cuda_stream
+    )
+    assert seen == [3, 3]
 
 
 @pytest.mark.anyplatform
-def test_raw_stream_comes_from_the_platform_registry_on_iluvatar(as_iluvatar):
-    """Iluvatar must not fall back to the CUDA binding, which the CPU wheel lacks.
+def test_native_stream_binding_takes_precedence_over_cuda(stream_runtime, monkeypatch):
+    from torch_fl.compile.device_interface import FlagOSDeviceInterface
+    from torch_fl.flagos import _streams
 
-    The profile looks CUDA-ish -- corex's runtime is CUDA-shaped and the Triton
-    target name really is "cuda" -- but ``torch._C._cuda_getCurrentRawStream``
-    does not exist on a CPU torch wheel. The handle has to come from the
-    platform's own registry, which is the stream eager kernels submit to.
-    """
-    from torch_fl.compile import device_interface as di
-    from torch_fl.compile import flagtree_shim
-
-    seen = []
-    original = flagtree_shim.get_iluvatar_current_raw_stream
-    try:
-        flagtree_shim.get_iluvatar_current_raw_stream = lambda idx: (
-            seen.append(idx) or 0x5678
-        )
-        assert di._raw_stream(1) == 0x5678
-        assert seen == [1]
-    finally:
-        flagtree_shim.get_iluvatar_current_raw_stream = original
-
-
-@pytest.mark.anyplatform
-def test_generated_code_imports_the_iluvatar_stream_getter(as_iluvatar):
-    """The snippet inductor emits must name the getter that exists in this build."""
-    from torch_fl.compile.inductor_codegen import (
-        _device_op_overrides,
-        FlagOSAscendDeviceOpOverrides,
-    )
-
-    overrides = _device_op_overrides()
-    assert not isinstance(overrides, FlagOSAscendDeviceOpOverrides)
-    assert overrides.import_get_raw_stream_as("s") == (
-        "from torch_fl.compile.flagtree_shim import "
-        "get_iluvatar_current_raw_stream as s"
-    )
-
-
-@pytest.mark.anyplatform
-def test_raw_stream_comes_from_flagos_on_tsingmicro(as_tsingmicro, monkeypatch):
-    """The launch-path stream is the TX runtime's, read through torch.flagos.
-
-    There is no CUDA binding and no vendor raw-stream binding in ``_C`` (unlike
-    MUSA), so the value can only come from the flagos stand-in -- and it must be
-    the same one the eager FlagGems kernels launch on, or compiled and eager
-    kernels would not be ordered against each other.
-    """
-    from torch_fl.compile import device_interface as di
-
-    seen = []
-
+    stream_runtime("metax")
     monkeypatch.setattr(
-        "torch_fl.compile.flagtree_shim.get_tsingmicro_current_raw_stream",
-        lambda idx=None: seen.append(idx) or 0,
+        _streams._C,
+        "_get_native_current_raw_stream",
+        lambda index: 0x5678 + index,
+        raising=False,
     )
+    monkeypatch.setattr(
+        torch._C, "_cuda_getCurrentRawStream", lambda index: 0, raising=False
+    )
+    assert FlagOSDeviceInterface.get_raw_stream(1) == 0x5679
 
-    assert di._raw_stream(3) == 0
-    assert seen == [3]
+
+@pytest.mark.anyplatform
+def test_inductor_uses_the_txda_shared_queue(stream_runtime, monkeypatch):
+    from torch_fl.compile.device_interface import FlagOSDeviceInterface
+
+    stream_runtime("tsingmicro")
+    monkeypatch.setattr(
+        torch._C,
+        "_cuda_getCurrentRawStream",
+        lambda index: pytest.fail("Unexpected CUDA query"),
+        raising=False,
+    )
+    assert (
+        FlagOSDeviceInterface.get_raw_stream(3)
+        == torch.flagos.current_stream(3).txda_stream
+        == 0
+    )
 
 
 @pytest.mark.anyplatform
@@ -377,11 +445,12 @@ def test_compute_capability_is_the_driver_arch_on_tsingmicro(
 
 
 @pytest.mark.anyplatform
-def test_set_stream_is_a_noop_on_tsingmicro(as_tsingmicro, monkeypatch):
+def test_set_stream_is_a_noop_on_tsingmicro(stream_runtime, monkeypatch):
     """One default queue per device: there is nothing to switch, and nothing
     on the stand-in to call (it has no ``set_current``)."""
     from torch_fl.compile import device_interface as di
 
+    stream_runtime("tsingmicro")
     monkeypatch.setattr(
         torch.cuda, "set_stream", lambda *a, **k: pytest.fail("must not touch cuda")
     )
@@ -646,6 +715,7 @@ def _capture_registrations(di, monkeypatch):
         "_repair_stock_cuda_interface",
         "_patch_joint_graph_pattern_init",
         "_patch_benchmarker",
+        "_patch_triton_warp_size",
         "_prime_has_triton",
     ):
         monkeypatch.setattr(di, name, lambda: None, raising=False)
@@ -725,6 +795,26 @@ def test_cuda_wheel_without_cuda_kernels_claims_the_reported_cuda_name(
 
     assert registered[di.DEVICE_TYPE] is di.FlagOSDeviceInterface
     assert registered["cuda"] is di.FlagOSDeviceInterface
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("has_cuda_kernels", [False, True])
+def test_hygon_registers_the_inductor_cuda_alias_on_cpu_torch(
+    monkeypatch, has_cuda_kernels
+):
+    from torch_fl.compile import device_interface as di
+
+    _set_accelerator(monkeypatch, "hygon")
+    monkeypatch.setattr(di, "platform_profile", lambda: pp._DCU_PROFILE)
+    monkeypatch.setattr(di, "_torch_has_cuda_kernels", lambda: has_cuda_kernels)
+    registered = _capture_registrations(di, monkeypatch)
+    di.register_flagos_device_interface()
+
+    assert registered["hip"] is di.FlagOSDeviceInterface
+    if has_cuda_kernels:
+        assert "cuda" not in registered
+    else:
+        assert registered["cuda"] is di.FlagOSDeviceInterface
 
 
 @pytest.mark.anyplatform
@@ -1146,7 +1236,7 @@ def test_ascend_device_op_overrides_emit_no_cuda(as_ascend):
     from torch_fl.compile import inductor_codegen as ic
 
     overrides = ic._device_op_overrides()
-    assert isinstance(overrides, ic.FlagOSAscendDeviceOpOverrides)
+    assert isinstance(overrides, ic.FlagOSPythonDeviceOpOverrides)
 
     snippets = [
         overrides.set_device(0),
@@ -1156,48 +1246,39 @@ def test_ascend_device_op_overrides_emit_no_cuda(as_ascend):
     ]
     for snippet in snippets:
         assert "cuda" not in snippet.lower(), snippet
-    assert "current_acl_raw_stream" in snippets[-1]
+    assert "torch_fl.flagos._streams import get_raw_stream" in snippets[-1]
 
 
 @pytest.mark.anyplatform
-def test_musa_device_op_overrides_emit_the_musa_raw_stream(as_musa):
-    """A non-CUDA build that is not Ascend must not get the ACL snippets.
-
-    MUSA and GCU are `is_cuda_like=False` like Ascend, but their raw-stream
-    getters are branches of FlagOSDeviceOpOverrides, so selecting on that boolean
-    emitted `current_acl_raw_stream` into generated MUSA code -- which dies at
-    call time on `libflagos.so: undefined symbol: GetCurrentStream`.
-    """
+@pytest.mark.parametrize(
+    "vendor",
+    [
+        "nvidia",
+        "hygon",
+        "metax",
+        "ascend",
+        "mthreads",
+        "enflame",
+        "iluvatar",
+        "kunlunxin",
+        "tsingmicro",
+        "cambricon",
+        "apple",
+    ],
+)
+def test_generated_wrappers_import_the_shared_stream_getter(vendor, monkeypatch):
     from torch_fl.compile import inductor_codegen as ic
+    from torch_fl.flagos._streams import get_raw_stream
 
+    _set_accelerator(monkeypatch, vendor)
     overrides = ic._device_op_overrides()
-    assert isinstance(overrides, ic.FlagOSDeviceOpOverrides)
-    assert not isinstance(overrides, ic.FlagOSAscendDeviceOpOverrides)
+    assert isinstance(overrides, ic.FlagOSPythonDeviceOpOverrides) == (
+        vendor in {"ascend", "apple"}
+    )
 
-    snippet = overrides.import_get_raw_stream_as("get_raw_stream")
-    assert "current_acl_raw_stream" not in snippet
-    assert "get_musa_current_raw_stream as get_raw_stream" in snippet
-
-
-@pytest.mark.anyplatform
-def test_tsingmicro_device_op_overrides_emit_the_txda_raw_stream(as_tsingmicro):
-    """Same trap as MUSA/GCU: a non-CUDA build that is not Ascend.
-
-    Selecting the raw-stream snippet on `is_cuda_like` alone emitted either the
-    ACL getter or the CUDA binding into generated TX code; the CUDA one is the
-    failure that made `torch.compile` unusable here
-    (``ImportError: cannot import name '_cuda_getCurrentRawStream'``).
-    """
-    from torch_fl.compile import inductor_codegen as ic
-
-    overrides = ic._device_op_overrides()
-    assert isinstance(overrides, ic.FlagOSDeviceOpOverrides)
-    assert not isinstance(overrides, ic.FlagOSAscendDeviceOpOverrides)
-
-    snippet = overrides.import_get_raw_stream_as("get_raw_stream")
-    assert "current_acl_raw_stream" not in snippet
-    assert "_cuda_getCurrentRawStream" not in snippet
-    assert "get_tsingmicro_current_raw_stream as get_raw_stream" in snippet
+    namespace = {}
+    exec(overrides.import_get_raw_stream_as("raw"), namespace)
+    assert namespace["raw"] is get_raw_stream
 
 
 @pytest.mark.anyplatform
@@ -1212,23 +1293,13 @@ def test_triton_warp_size_patch_uses_the_driver_on_tsingmicro(
     ``warp_size=32`` while ``driver.active.get_current_target()`` reported 16 --
     wrong-but-running, so it mis-shapes the kernel instead of failing.
     """
-    import types
-
     from torch._inductor.runtime import triton_heuristics
-    from triton.runtime import driver as triton_driver
     from torch_fl.compile import device_interface as di
 
-    # `driver.active` is a read-only property over `_active`, so seed the slot it
-    # reads; monkeypatch restores whatever was there.
-    monkeypatch.setattr(
-        triton_driver,
-        "_active",
-        types.SimpleNamespace(
-            get_current_target=lambda: types.SimpleNamespace(
-                backend="txda", arch=1, warp_size=16
-            )
-        ),
-    )
+    # as_tsingmicro already supplies a fake public driver.active. Do not patch
+    # a private _active slot: vendor Triton builds need not expose that slot.
+    # Register restoration of the heuristic that production code replaces.
+    monkeypatch.setattr(triton_heuristics, "cc_warp_size", lambda cc: 32)
 
     di._patch_triton_warp_size()
 
@@ -1292,7 +1363,10 @@ def test_cuda_device_op_overrides_use_flagos_device_state(as_cuda):
     assert isinstance(overrides, ic.FlagOSDeviceOpOverrides)
     assert overrides.set_device(1) == "torch.flagos.set_device(1)"
     assert overrides.device_guard(1) == "torch.flagos.device(1)"
-    assert "_cuda_getCurrentRawStream" in overrides.import_get_raw_stream_as("s")
+    assert (
+        "torch_fl.flagos._streams import get_raw_stream"
+        in overrides.import_get_raw_stream_as("s")
+    )
 
 
 @pytest.mark.anyplatform
@@ -1343,6 +1417,65 @@ def test_register_codegen_is_idempotent(as_ascend):
 
 
 @pytest.mark.anyplatform
+def test_flagos_registration_does_not_strand_the_builtin_overrides():
+    """Registering flagos first must not cost CPU its device-op overrides (#792).
+
+    ``get_device_op_overrides`` imports the built-in override modules -- the
+    imports that register ``cpu``, ``cuda``, ``mps``, ``mtia`` and ``xpu`` --
+    only while ``device_op_overrides_dict`` is empty. A process that registers
+    flagos first therefore leaves ``cpu`` unregistered, and every later CPU
+    ``torch.compile`` dies with ``KeyError: 'cpu'``.
+
+    This runs in a fresh interpreter on purpose. The bug is about modules that
+    were never imported: once any test in this process has imported them, the
+    side effect cannot be replayed (``import`` is a no-op for a cached module)
+    and a same-process assertion would pass no matter what the registration
+    code did. The issue's own evidence is three separate fresh processes for
+    the same reason.
+
+    Inductor's caches are disabled for the same reason: a graph served from the
+    on-disk FxGraph cache never reaches ``get_device_op_overrides`` at all, so a
+    cached run would report success even against the broken registration.
+    """
+    script = textwrap.dedent(
+        """
+        import torch
+        from torch._inductor.codegen.common import get_device_op_overrides
+
+        # Importing this module is what registers the CUDA overrides, and it is
+        # the first thing that makes `device_op_overrides_dict` non-empty.
+        from torch_fl.compile import inductor_codegen as ic
+
+        # What torch_fl does at import time, before anything is compiled.
+        ic.register_flagos_codegen()
+
+        # The lookup the issue's traceback ends at.
+        print("OVERRIDE=" + type(get_device_op_overrides("cpu")).__name__)
+
+        # And the call the issue reports as failing.
+        out = torch.compile(lambda t: t.sin() + 1)(torch.tensor([0.0, 1.0, 2.0]))
+        print("RESULT=" + ",".join(f"{v:.4f}" for v in out))
+        """
+    )
+    process = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "TORCHINDUCTOR_FORCE_DISABLE_CACHES": "1"},
+    )
+    assert process.returncode == 0, process.stderr
+    # Sentinels rather than line positions: inductor and the vendor runtimes are
+    # free to print whatever they like to stdout.
+    reported = {}
+    for line in process.stdout.splitlines():
+        for key in ("OVERRIDE=", "RESULT="):
+            if line.startswith(key):
+                reported[key] = line[len(key) :]
+    assert reported["OVERRIDE="] == "CpuDeviceOpOverrides"
+    assert reported["RESULT="] == "1.0000,1.8415,1.9093"
+
+
+@pytest.mark.anyplatform
 def test_ub_overflow_is_recognized_as_a_resource_limit():
     """The vendor's "ub overflow" wording must parse into required/available.
 
@@ -1379,6 +1512,32 @@ def test_resource_limit_patch_skipped_on_cuda(as_cuda):
     trl.patch_triton_resource_limit_errors()
 
     assert triton.compile is before
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "backend, available, expected",
+    [
+        ("ascend", ("ascend", "cann"), "ascend"),
+        ("ascend", ("cann",), "cann"),
+        ("ascend", (), None),
+        ("other", ("cann",), None),
+    ],
+)
+def test_vendor_libdevice_layout(monkeypatch, backend, available, expected):
+    import importlib
+
+    from torch_fl.compile import triton_libdevice as tld
+
+    modules = {f"triton.language.extra.{name}.libdevice": name for name in available}
+
+    def lookup(path):
+        if path not in modules:
+            raise ModuleNotFoundError(path)
+        return modules[path]
+
+    monkeypatch.setattr(importlib, "import_module", lookup)
+    assert tld._vendor_libdevice(backend) == expected
 
 
 @pytest.mark.anyplatform
@@ -1503,10 +1662,13 @@ def _run_threads_pin(monkeypatch, *, backend, env=None, threads=32):
     monkeypatch.setattr(
         "torch_fl.compile.flagtree_shim.flagtree_backend", lambda: backend
     )
-    monkeypatch.setattr(inductor_config, "compile_threads", threads)
-
-    applied = inductor_backend.pin_compile_threads()
-    return applied, inductor_config.compile_threads
+    # ConfigModule values are dynamic, not module __dict__ entries. pytest 9.2
+    # snapshots non-descriptor attributes from __dict__, so teardown would
+    # delete this setting and poison subsequent tests. Use config.patch, which
+    # restores the config's actual prior state even if the pin mutates it.
+    with inductor_config.patch(compile_threads=threads):
+        applied = inductor_backend.pin_compile_threads()
+        return applied, inductor_config.compile_threads
 
 
 @pytest.mark.anyplatform
@@ -1571,6 +1733,51 @@ def test_pin_compile_threads_respects_the_env_override(as_musa, monkeypatch):
     )
     assert applied is False
     assert threads == 8
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "profile,accelerator,backend",
+    [
+        (pp._ILUVATAR_PROFILE, "iluvatar", "iluvatar"),
+        (pp._KUNLUNXIN_PROFILE, "kunlunxin", "xpu"),
+        (pp._ASCEND_PROFILE, "ascend", "ascend"),
+        (pp._TSINGMICRO_PROFILE, "tsingmicro", "tsingmicro"),
+        (pp._CAMBRICON_PROFILE, "cambricon", "mlu"),
+    ],
+)
+def test_pin_compile_threads_on_non_cuda_like_triton_profiles(
+    monkeypatch, profile, accelerator, backend
+):
+    """All non-CUDA-like Triton platforms must pin default `backend="inductor"` too.
+
+    `flagos_compile_backend` serializes compilation via `_patch_ascend_compile_workers`
+    whenever `not platform_profile().is_cuda_like`, because a spawned
+    `compile_worker` imports `torch` + `triton` without `torch_fl` and fails in
+    `set_driver_to_gpu()` ("Could not find an active GPU backend") or crashes on
+    worker-built binaries. `pin_compile_threads()` must apply the same rule so
+    `torch.compile(..., backend="inductor")` works on Iluvatar, Kunlunxin, Ascend,
+    TsingMicro, and Cambricon as well.
+    """
+    monkeypatch.setattr(
+        "torch_fl.compile.platform_profile.platform_profile", lambda: profile
+    )
+    _set_accelerator(monkeypatch, accelerator)
+    applied, threads = _run_threads_pin(monkeypatch, backend=backend)
+    assert applied is True
+    assert threads == 1
+
+
+@pytest.mark.anyplatform
+def test_pin_compile_threads_skips_metal_profile(monkeypatch):
+    """Apple Metal uses Inductor's Metal scheduler rather than Triton workers."""
+    monkeypatch.setattr(
+        "torch_fl.compile.platform_profile.platform_profile", lambda: pp._METAL_PROFILE
+    )
+    _set_accelerator(monkeypatch, "apple")
+    applied, threads = _run_threads_pin(monkeypatch, backend="")
+    assert applied is False
+    assert threads == 32
 
 
 if __name__ == "__main__":

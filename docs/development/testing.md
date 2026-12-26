@@ -27,13 +27,22 @@ Operator tests (`tests/integration/ops/`) use markers to select backend-specific
 |--------|---------|-------------|
 | `main_ops` | Representative operator in the CI smoke subset | Applied to frequently-used ops (add, matmul, conv, etc.) for fast feedback |
 | `anyplatform` | Runs on any accelerator backend | Device-agnostic tests (operator registration, dispatch routing) |
-| `cuda` | Requires a CUDA boxing build (`FLAGOS_BUILD_BOXING=1`); the default FlagGems-primary wheel has no `cuda` route, so the CUDA lane skips these | Tests asserting `-> boxing` backend routing |
-| `metax` | Requires MetaX C++ (mxcc) backend | Tests asserting `-> metax` backend routing; skipped on MetaX (its lane builds the boxing wheel) |
+| `nvidia` | Requires the NVIDIA runtime | Tests for NVIDIA-specific behavior, such as native metadata views |
+| `native_source_host` | Requires a wheel built with precompiled FlagGems source hosts | Tests for source-host routing and launch behavior on supported platforms |
 | `ascend` | Requires Ascend ACL backend | Tests asserting `-> ascend` backend routing |
 | `musa` | Requires Moore Threads MUSA backend | Tests asserting `-> musa` backend routing |
 | `flaggems` | Asserts the FlagGems route from `backends_<platform>.conf` | Tests asserting `-> flagos_python` or vendor-fallback routing |
 | `flaggems_python` | Requires FlagGems Python wrapper backend | Tests checking Python-layer integration (dispatch overhead, GIL behavior) |
 | `flaggems_cpp` | Requires FlagGems C++ runtime (wheel built with `FLAGOS_BUILD_FLAGGEMS_CPP=ON`, which the build record then reports) | Tests asserting `-> kFlagOs` (C++) dispatch |
+
+### Storage and view lifetime
+
+Run `python -m pytest tests/integration/common/test_storage_alias.py` on the
+installed wheel. These checks compare aliases within one FlagOS allocation.
+They require no CUDA view or cross-runtime pointer equality. Backends without
+a zero-copy CUDA bridge have the same public view and mutation contract.
+Releasing a tensor can leave memory in an allocator cache. Check object
+lifetime and subsequent allocations independently of reserved bytes.
 
 ### Cross-backend Contract Markers
 
@@ -49,6 +58,17 @@ Public PyTorch APIs whose behavior must be identical on every backend are tested
 Each contract has a support module (`profiler_support.py`, `amp_support.py`) holding a frozen capability dataclass resolved from the active platform. A test that needs a capability the backend does not provide skips with a reason naming the platform, so an unimplemented vendor route reports as an intentional skip instead of a fabricated pass. Adding a backend means extending one capability table, not adding a test file.
 
 Both support modules share `platform_support.detect_platform()` and must not import torch at module scope: they are loaded as pytest plugins before `torch_fl` preloads its device assets, and importing torch first breaks the required library initialization order.
+
+### Device backend smoke contract
+
+Run `python -m pytest tests/integration/common/test_device_backend_contract.py`
+on each installed wheel. The public-method smoke case checks only that calls
+return. The other cases gate placement, metadata, transfers, indexing,
+mutation and gradients against deterministic CPU inputs. A missing device
+is an environment prerequisite failure, never evidence of a passing operator.
+On two-card hosts also run `tests/integration/ops/test_multi_device_placement.py`
+for nonzero allocation and mixed-device rejection. Record unavailable second
+cards separately. Optional dtype surveys are diagnostics outside this gate.
 
 ### Platform Detection
 
@@ -99,8 +119,53 @@ Whether these tests are collected is decided by the build record, not by the
 environment: `conftest.py` reads `KERNELS` from `torch_fl/_build_config.py` and
 skips the mark when `flaggems_cpp` is not in it. A wheel with the C++ runtime
 compiled in therefore runs them, and a wheel without it skips them, with no
-variable to keep in step by hand. Actual routing still follows the conf's
-`flaggems_cpp` keys.
+variable to keep in step by hand.
+
+Use `FLAGOS_LOG=dispatch` to inspect the selected implementation. A
+`[flagos dispatch]` line names the effective backend. For a substitution,
+the companion `[flagos route]` line includes the operator, effective backend
+and a reason code. A dispatch log records selection, not successful execution.
+
+| Reason | Meaning |
+| --- | --- |
+| `dtype_override` | A configured dtype matched a registered kernel. |
+| `dtype_slot_missing` | The dtype matched but its kernel was absent. The base route was used. |
+| `optional_slot_missing` | The requested FlagGems slot was absent and its Python or C++ counterpart was available, or a missing TileOps slot selected FlagGems C++. |
+| `dtype_rejected` | The Python kernel rejected the input dtype and a vendor implementation was selected. |
+| `no_vendor_slot` | The dtype guard found no vendor alternative. The Python implementation remains responsible for reporting unsupported input. |
+
+Only the final selection reason is emitted. Exact kernel queries and decoded
+low-precision routes require the named slot. To exercise both optional builds
+and the Ascend dtype rules with test kernels, run
+`python -m pytest tests/unit/test_configured_dtype_routes.py`.
+
+### Execution evidence
+
+Report each exact ATen overload, dtype, layout and execution path using the
+strongest evidence available for that case.
+
+| State | Evidence |
+| --- | --- |
+| Configured | A shipped configuration selects a route for these arguments. |
+| Registered | A runtime query confirms the relevant dispatch key or kernel in the installed build. |
+| Executed | The call returned a result. Attribute it to a backend only with a trace or equivalent runtime evidence. |
+| Validated | The observed result satisfies the stated reference checks, including mutation or gradient checks where applicable. |
+| CPU fallback | The host executed the operation. A correct result counts toward functional coverage only. |
+| Untested | No usable case was exercised. Mark historical evidence outside the current run as **not revalidated**. |
+
+Keep FlagGems, vendor-native and compiler paths separate. A successful graph
+capture alone proves compilation only. Run the compiled graph and compare its
+outputs before claiming correctness. Record historical CUDA boxing under its
+own path, even if it shares storage with a vendor kernel. For example, an
+Ascend trace through ACLNN and an archived boxed CUDA run need separate
+records with the same provenance fields below.
+
+For each published cohort retain the run date, hardware and SDK, source and
+dependency revisions, harness version and hash, effective configuration hash,
+selected overload list, profiles and raw results. Split cohorts whenever any
+of these inputs change. Count distinct overloads within each cohort. Never
+sum counts across overlapping cohorts. Include failures and untested cases
+alongside the denominator.
 
 ### Manual FlagGems Overload Survey
 
@@ -114,8 +179,17 @@ each vendor has its own `backends_<platform>.conf`):
 ```bash
 python tests/manual/flaggems_overload_survey.py \
   --conf torch_fl/configs/backends_nvidia.conf \
+  --hardware "$GPU_MODEL_AND_SDK" --revision "$SOURCE_AND_WHEEL_IDS" \
   --out /tmp/flaggems-overloads.json
 ```
+
+Set both variables to the identities of the actual test environment. Runs
+without them are local diagnostics only. Version 7 replaces the misleading
+`registered` count with `configured`. Its `executed` count includes returned
+results that were incorrect or unverifiable. The `tested` count also includes
+failed attempts such as timeouts, and excludes unverifiable cases. Basic
+requires one passing case. Strict requires every comparable case to pass
+and at least one comparison. Neither count independently proves placement.
 
 The JSON output contains per-profile evidence and an overload-level summary.
 Running the same command resumes an interrupted survey; pass `--rerun` only when
@@ -293,20 +367,22 @@ torch_fl uses code generation to create operator bindings and backend-specific k
 
 ### Regenerating Operator Bindings
 
-When PyTorch's operator schema changes or new operators are added, regenerate the CUDA boxing kernels:
+When PyTorch's operator schema changes or operators are added, regenerate the
+shared dispatcher declarations, definitions, and registration wrappers.
 
 ```bash
 python scripts/codegen/codegen_ops.py
 ```
 
-This reads `torch._C._dispatch_tls_local_include()` and `native_functions.yaml` to generate `csrc/aten/generated/RegisterFlagOS.cpp` and related files.
+The generator reads PyTorch's `native_functions.yaml` through torchgen and
+writes `ops.h`, `ops.cc`, and `register.inc` under `csrc/aten/generated/`.
 
 ### Platform-specific Codegen
 
 | Script | Purpose | When to Run |
 |--------|---------|-------------|
-| `scripts/codegen/codegen_ops.py` | CUDA boxing kernels (kCUDA dispatch) | After PyTorch version bump or schema changes |
-| `scripts/codegen/codegen_boxing_flaggems_register.py` | Per-platform FlagGems register lists (`register_flaggems_<platform>.inc`) compiled by a FlagGems-primary CUDA-ABI build | After a conf route change on cuda/metax/dcu/ppu/tsingmicro, or a FlagGems op-table change |
+| `scripts/codegen/codegen_ops.py` | Shared dispatcher and registration wrappers | After PyTorch version bump or schema changes |
+| `scripts/codegen/codegen_flaggems_register.py` | Per-vendor FlagGems register lists (`register_flaggems_<vendor>.inc`) | After a route or FlagGems op-table change for a supported platform |
 | `scripts/codegen/codegen_autograd.py` | Autograd backward operator wrappers | After adding autograd support for new operators |
 | `scripts/codegen/codegen_ascend.py` | Ascend ACL kernel wrappers | After updating CANN version or adding Ascend ops |
 | `scripts/codegen/codegen_gcu.py` | GCU topsaten kernel wrappers | After updating TopsRider SDK or adding GCU ops |
@@ -350,34 +426,29 @@ ruff check --fix .
 
 GitHub Actions CI runs a subset of tests based on pytest marks:
 
-- **Smoke tests**: `-m main_ops` (CUDA boxing kernels only)
+- **Smoke tests** use `-m main_ops` to select representative operators on the ordinary wheel.
 - **FlagGems tests**: `-m "flaggems and main_ops"` (no env gate; the conf decides the route)
 - **Platform tests**: Vendor-specific runners filter by platform marker (e.g., `-m "ascend and main_ops"`)
 - **Cross-backend contracts**: platform manifests under `.github/configs/` run the same `-m amp` and `-m profiler` commands rather than per-vendor test files. A manifest omits a contract only when the gap is recorded in the file (GCU currently omits the profiler contract: its CPU-only PyTorch/Kineto image supplies no PrivateUse1 resolver, so TOPSPTI activities never surface as device events).
 
 To replicate CI behavior locally, use the same mark expressions shown above.
 
-`.github/configs/<platform>.yml` is the only place that defines what a platform runs. Ascend,
-cuda, dcu, gcu, metax, musa, ppu, and kunlunxin all use one parameterized pipeline,
-`integration-tests.yml`, dispatched as a matrix from `ci.yml` (one job per platform the discovery
-step reports). Each platform's job reads its config through `load-platform-config.yml`, an
-`ubuntu-latest` job that parses the config with `yq`, then builds, installs, and tests the wheel
-in the same hardware job without transferring a wheel artifact. The runner label, image, mounts,
-timeout, provisioning stage, and test manifest all come from the config, so adding or renaming a
-step means editing only the config: nothing lists tests inline, and there is no per-platform
-workflow to copy. Keeping `yq` off the vendor images is deliberate, so no accelerator container
-needs a YAML dependency.
+`.github/configs/<platform>.yml` defines platform-specific runner, image, mounts,
+timeouts and setup data; `.github/integration-manifest.yml` owns the ordered test
+groups. All platforms use `integration-tests.yml`, dispatched as a matrix from
+`ci.yml`. The plan job validates source configuration with the shared
+`platform_config.py` parser and snapshots final configuration and composed groups.
+`load-platform-config.yml` consumes that exact artifact on `ubuntu-latest`, then
+the hardware job builds, installs and tests the wheel without transferring a wheel
+artifact. Standalone integration and wheel builds use the same parser directly.
+There is no per-platform workflow to copy, and no YAML dependency is needed in
+accelerator images. See [execution plans](ci-controls.md#executable-plans) for
+identity checks, failed-job reruns and the remaining report-gate work.
 
-A platform that can build CUDA boxing runs **two lanes**: its vendor lane (`<platform>`) and
-its boxing lane (`<platform>-boxing`), scheduled together by `generate_matrix.py` from
-`boxing_lane: true` in its config. Naming the platform in a dispatch (or `/ci run <platform>`)
-selects both; there is no way to run one without the other. The two lanes compose the same
-manifest -- the same groups, in the same order -- and differ in exactly two places: the
-`vendor_ops` entry, which carries `boxing_variant: [<platform>]` and therefore runs only on the
-boxing build (the vendor build's selection cannot answer the boxing conf), and the environment
-check, where the boxing lane is held to `boxing_environment_check` instead of `environment_check`. The hook builds the boxing wheel when the job is the boxing lane (it reads
-`BOXING_LANE` from the loader) and publishes under `wheel-<platform>-boxing` so the two artifacts
-cannot overwrite each other.
+Each platform runs its ordinary wheel in one hardware job. The integration
+manifest selects the test groups applicable to that platform. On supported
+platforms the same job also builds and tests an opt-in native-host wheel.
+Both wheels run preflight before installation.
 
 There is no generic integration fallback. A selected platform without a config fails discovery
 instead of being silently omitted. `build-wheel.yml` -- the one parameterized wheel build, used by

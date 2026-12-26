@@ -54,7 +54,6 @@ if [[ "$FLAGOS_BUILD_VENDOR" != "0" ]]; then
     echo "::error::FLAGOS_BUILD_VENDOR=$FLAGOS_BUILD_VENDOR requires the mudnn/murand C++ assets, but this image is missing:" >&2
     printf '::error::  %s\n' "${missing[@]}" >&2
     echo "::error::Install the mudnn and murand components of the MUSA toolkit." >&2
-    echo "::error::Building with FLAGOS_BUILD_VENDOR=0 is not a substitute: the MUSA path also excludes the CUDA backend and the generated CUDA boxing kernels, so the result is a fallback-only wheel, not a native MUSA wheel." >&2
     exit 1
   fi
   echo "mudnn C++ assets: present"
@@ -68,9 +67,7 @@ if [[ "$CI_STAGE" == "integration" ]] && ! ls /dev/mtgpu* >/dev/null 2>&1; then
 fi
 
 # --- Backend selection -------------------------------------------------------
-# Chip selection is FLAGOS_ACCELERATOR's job alone: FLAGOS_BUILD_VENDOR covers this
-# platform's native kernels and FLAGOS_BUILD_BOXING=OFF (set in setup.py) drops the
-# generated CUDA boxing kernels. No per-chip switches.
+# FLAGOS_ACCELERATOR selects MUSA. FLAGOS_BUILD_VENDOR enables mudnn kernels.
 export FLAGOS_ACCELERATOR=musa
 # FlagGems Python ops are provisioned and validated on MUSA via the MThreads
 # Triton build (flagtree). The C++ kernels (FLAGOS_BUILD_FLAGGEMS_CPP=1) require
@@ -103,9 +100,17 @@ musa_prepare_pip_cache() {
   [[ "${PIP_RETRY_NO_CACHE:-0}" == "1" ]] && return 0
   # GitHub containers may inherit a HOME whose pip cache is owned by another
   # user. Use the writable job workspace instead; honour explicit overrides.
+  #
+  # Ownership is deliberately not part of the contract. Since the pip downloads
+  # moved onto the runner instead of a managed cache entry (#786), the directory
+  # the workflow hands over at /__w/.pip-cache/<platform> is prepared by the
+  # runner and can be owned by a user this job is not -- while still being
+  # writable here. Requiring `-O` turned that into a hard failure in the
+  # environment step, before the build started, on every run whose persistent
+  # cache was reused. pip needs to write into the directory, not to own it.
   local cache_dir="${PIP_CACHE_DIR:-${RUNNER_TEMP:-$REPO_ROOT/.ci}/pip-cache/musa}"
-  if ! mkdir -p "$cache_dir" || [[ ! -O "$cache_dir" || ! -w "$cache_dir" ]]; then
-    echo "::error::MUSA pip cache must be owned and writable by the current user: $cache_dir" >&2
+  if ! mkdir -p "$cache_dir" || [[ ! -w "$cache_dir" ]]; then
+    echo "::error::MUSA pip cache must be writable by the current user: $cache_dir" >&2
     return 1
   fi
   cache_dir="$(cd "$cache_dir" && pwd -P)"
@@ -241,8 +246,10 @@ fi
 musa_prepare_pip_cache
 # editable_wheel was added in setuptools 64. The distro's 59.6.0 satisfies
 # the older >=45 metadata floor but cannot import the current setup.py.
+# The MUSA runtime's bundled pip 23.0.1 rejects normalized project names in
+# the CPU Torch index's wheel metadata. Upgrade it before resolving Torch.
 pip_retry --index-url "$PIP_INDEX_URL_ARG" \
-  'pip>=23' 'setuptools>=64' wheel 'cmake>=3.18' ninja build
+  'pip>=23.2.1' 'setuptools>=64' wheel 'cmake>=3.18' ninja build
 musa_validate_build_tools
 if ! musa_cpu_torch_is_usable 2>/dev/null; then
   # Request the local +cpu version explicitly: torch==2.10.0 alone also
@@ -332,16 +339,14 @@ install_flagtree
 # again to ensure isolation.
 "$VENV_PYTHON" -m pip uninstall -y torch_musa 2>/dev/null || true
 
-# Install the MThreads-indexed wheel instead of cloning FlagGems from GitHub.
+# Install the published wheel from the shared FlagOS RC index instead of
+# cloning FlagGems from GitHub.
 FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
-FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-mthreads/simple}"
+FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 install_flag_gems
 
-# The published FlagCX RC wheel requires MUSA 5.2. Current CI still uses the
-# working MUSA 5.1 image: its runner reported driver 3.3.5-server, while the
-# 5.2 base image requires 5.2.0-server and took over an hour to pull. Keep the
-# wheel path ready for an explicit image/driver upgrade rather than loading a
-# binary against the wrong toolkit in this job.
+# The published FlagCX wheel targets MUSA 5.2. Keep FlagCX opt-in for the
+# collective builds that exercise it.
 if [[ "${TORCH_FL_MUSA_FLAGCX_WHEEL:-0}" == "1" ]]; then
   FLAGCX_VERSION="${TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_musa}"
   pip_retry --no-deps --only-binary=:all: --index-url "$FLAGGEMS_INDEX_URL" \

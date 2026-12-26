@@ -13,8 +13,7 @@ make that the right shape:
   allocation, host/device copies and streams. No tensor is re-dispatched onto
   the CUDA dispatch key, so the build compiles no boxing kernels.
 - The vendor op library is a standalone xdnn library (`libxdnn_pytorch.so`,
-  headers under `include/xdnn_pytorch/`). It ships inside the vendor torch
-  package (`torch_xmlir/`), *not* the XPU SDK, and the native backend wraps it
+  headers under `include/xdnn_pytorch/`). The native backend wraps it
   behind the `kunlunxin` route key.
 
 `FLAGOS_ACCELERATOR=kunlunxin` selects this build and is recorded in
@@ -33,6 +32,34 @@ harness to run it is
 The FlagGems cohort has **not** been revalidated on the P800 — its route is a
 follow-up (see [FlagGems on Kunlunxin](#flaggems-on-kunlunxin)).
 
+## XDNN in CI
+
+The P800 job prefers an explicit `XDNN_ROOT` or a complete SDK under
+`XPU_ROOT`. The pinned image also supplies XDNN alongside XMLIR. The CI
+hook verifies a digest of five header trees, runtime libraries,
+and the XPU JIT compiler with its device builtins. It then
+stages just those files under the job's temporary directory. The isolated
+interpreter uses official CPU PyTorch. Neither Python modules nor vendor
+PyTorch libraries are added to its search paths. When changing the image,
+review the native dependency list and update the digest in
+`.github/scripts/stage_kunlunxin_xdnn.sh`. Missing or mismatched SDK files
+fail setup.
+
+## Building without XDNN
+
+Set `FLAGOS_BUILD_VENDOR=0` to build with the XPU runtime, official CPU
+PyTorch and FlagGems when a standalone XDNN installation is unavailable.
+The wheel keeps the measured operators registered by the independent FlagGems
+fragment and the XRE kernels for real FP32/FP64 eigenvalues, LDL factorization,
+FP64 full-tensor sum and FP64 in-place inverse erf. Building these kernels requires the XPU Clang
+included in the pinned FlagTree wheel. Set the CMake cache variable
+`FLAGOS_XPU_CLANG` to select an equivalent compiler explicitly. The solvers
+use one core per matrix and target small dense problems. Complex inputs are
+unsupported. Operators requiring XDNN, including its mixed dtype routes, use
+`none` and the standard CPU fallback. The XPU runtime remains required.
+Set `FLAGOS_BUILD_VENDOR=1` and provide `XDNN_ROOT` for the full operator set.
+Neither mode uses a vendor PyTorch package.
+
 ## Prerequisites
 
 - Kunlun P800 hardware and the XPU-RT driver
@@ -40,25 +67,12 @@ follow-up (see [FlagGems on Kunlunxin](#flaggems-on-kunlunxin)).
   runtime headers (`include/xpu/runtime.h`) and the CUDA-shaped surface
   (`include/cuda_runtime.h`) — see [Build Notes](#build-notes) for why the
   latter is still needed on a de-boxed backend.
-- The vendor xdnn op library (`libxdnn_pytorch.so` plus
-  `include/xdnn_pytorch/xdnn_pytorch.h`); it ships inside the vendor torch
-  package, not the XPU SDK.
-- Kunlun vendor PyTorch, if you are taking the xdnn op library from a vendor
-  install. The build itself never imports it, so its version is not part of the
-  requirement (see below)
+- For builds with `FLAGOS_BUILD_VENDOR=1`, the vendor xdnn op library (`libxdnn_pytorch.so` plus
+  `include/xdnn_pytorch/xdnn_pytorch.h`) from a standalone SDK
+- Official CPU PyTorch 2.10.x
 - Python 3.8 or later, matching the FlagTree XPU wheel's interpreter (cp310 in
   the pinned configuration)
 - `cmake >= 3.18`, `ninja`, and a host C++17 compiler
-
-The build never imports or links the vendor torch. All a vendor install supplies
-is the xdnn op library and its header, and `setup.py` finds those two files by
-presence — `XDNN_ROOT`, then `FLAGOS_VENDOR_TORCH_LIB`, then the `torch_xmlir`
-package in site-packages — rather than by importing anything. Those files happen
-to ship inside `torch_xmlir`, but a plain CPU torch wheel is enough to build and
-run the backend, and the vendor `torch_xmlir` extension does not load in that
-interpreter. The vendor torch is therefore a convenient place to find xdnn, not a
-build requirement: any supported torch wheel works provided `XDNN_ROOT` (or
-`FLAGOS_VENDOR_TORCH_LIB`) resolves to the library.
 
 ## Build From Source
 
@@ -67,9 +81,7 @@ git clone https://github.com/flagos-ai/Torch-FL.git
 cd Torch-FL
 
 export XPU_ROOT=/usr/local/xpu
-# Optional: point XDNN_ROOT at the vendor torch package root explicitly.
-# Unset, setup.py discovers it (see Build Notes).
-# export XDNN_ROOT=/path/to/vendor/torch_xmlir
+export XDNN_ROOT=/path/to/standalone/xdnn
 
 FLAGOS_ACCELERATOR=kunlunxin \
   XPU_ROOT="$XPU_ROOT" \
@@ -91,12 +103,7 @@ For an in-place source checkout, use `setup.py build_ext --inplace` instead of
   headers the backend links) and `include/cuda_runtime.h`. The build fails early
   when either is missing.
 - **`XDNN_ROOT`** must contain `libxdnn_pytorch.so` (directly or one level down
-  in `lib/`) and `include/xdnn_pytorch/xdnn_pytorch.h`. It is not derived from
-  `XPU_ROOT` because the library ships inside the vendor torch package. If it is
-  unset, `setup.py` probes `FLAGOS_VENDOR_TORCH_LIB` and then the `torch_xmlir`
-  package in site-packages, and the configure step fails early when none of them
-  holds the library. Only these two files are needed from a vendor install, so
-  any torch wheel can sit alongside them.
+  in `lib/`) and `include/xdnn_pytorch/xdnn_pytorch.h`. It defaults to `XPU_ROOT`.
 - **`XCUDART_ROOT`** locates the CUDA-compat `libcudart.so*` shim (the SDK's own
   `so/` directory on a P800 install). This is the *only* remaining CUDA-shaped
   build input: `csrc/runtime/hooks.h`'s `isPinnedPtr()` probes
@@ -104,49 +111,22 @@ For an in-place source checkout, use `setup.py build_ext --inplace` instead of
   allocator did not register. Neither the header nor the shim carries a kernel
   and neither is reachable from the routing layer, so neither can re-introduce
   boxing.
-- **`FLAGOS_BUILD_VENDOR=ON`** (pinned): xdnn is the only operator library the
-  XPU SDK provides.
-- **`FLAGOS_BUILD_BOXING=OFF`**: the conf routes nothing to the CUDA boxing
-  kernels.
+- **`FLAGOS_BUILD_VENDOR=ON`** enables standalone XDNN by default.
 - **`FLAGOS_BUILD_FLAGGEMS_CPP=OFF`** (pinned): no FlagGems `liboperators.so`
   exists for the XPU SDK.
 
 ## Runtime Environment
 
-The build embeds the runtime paths (the XPU SDK's `so/` directory, the xdnn
-directory, and the vendor torch package's nested dependency directory that
-`libxdnn_pytorch.so` itself needs) in the install RPATH. That is a **build-host**
-answer: a wheel installed into a different virtualenv has RPATH entries pointing
-at directories that may not exist, and the import then fails. `libxdnn_pytorch.so`
-is not self-contained — its `DT_NEEDED` names
-
-```
-libxpu_blas.so  libxpu_dnn.so  libxpu_flash_attention.so  libcudart.so.12
-```
-
-and the vendor torch package keeps those component libraries **inside its Python
-package directory**, as `<site-packages>/torch_xmlir/*.so`, together with the
-nested `xhpc/*/dependency_so/` the CUDA-compat runtime comes from. `libxpuml.so.1`
-is the exception: it ships with the XPU SDK, on the install RPATH. Importing the
-`torch_xmlir` Python package is *not* required and never happens on this path;
-its directories simply have to be on the loader's search path. `XCUDART_ROOT`
-does not cover them, because the XPU SDK ships only its own CUDA-11-shaped shim
-while the op library needs the CUDA-12-compat one.
-
-When the directories are missing, `import torch_fl` reports a bare
-
-```
-ImportError: libxpu_blas.so: cannot open shared object file: No such file or directory
-```
-
-that names neither the variable nor the directory. Put the vendor package's
-directory on the loader path — this is the one runtime environment variable
-kunlunxin needs, and it must be set **before** the interpreter starts, because
-`DT_NEEDED` is resolved before any of the wheel's code runs:
+For XDNN builds, expose the component libraries before starting the interpreter.
+The standalone SDK must supply `libxpu_blas.so`, `libxpu_dnn.so` and
+`libxpu_flash_attention.so`. The runtime loads `libxpucuda.so`,
+`libcudart.so.12` and `libxpurt.so.2` first. Importing the
+`torch_xmlir` Python package is *not* required. Keep it out of the environment.
+Adjust the paths to match the standalone SDK layout.
 
 ```bash
-export FLAGOS_KUNLUNXIN_XDNN_LIB_DIR=<venv>/lib/python3.10/site-packages/torch_xmlir
-export LD_LIBRARY_PATH="$FLAGOS_KUNLUNXIN_XDNN_LIB_DIR:/usr/local/xpu/so:/usr/local/xcudart/lib:$LD_LIBRARY_PATH"
+export FLAGOS_KUNLUNXIN_XDNN_LIB_DIR="$XDNN_ROOT:$XDNN_ROOT/lib"
+export LD_LIBRARY_PATH="$FLAGOS_KUNLUNXIN_XDNN_LIB_DIR:$XPU_ROOT/so:$LD_LIBRARY_PATH"
 ```
 
 `FLAGOS_KUNLUNXIN_XDNN_LIB_DIR` also lets the wheel load the components itself
@@ -198,9 +178,9 @@ Run the checked-in smoke harness on the P800:
 ```bash
 FLAGOS_ACCELERATOR=kunlunxin \
   XPU_ROOT=/usr/local/xpu \
-  FLAGOS_KUNLUNXIN_XDNN_LIB_DIR=/path/to/venv/lib/python3.10/site-packages/torch_xmlir \
+  FLAGOS_KUNLUNXIN_XDNN_LIB_DIR=$XDNN_ROOT/lib \
   LD_LIBRARY_PATH=/usr/local/xpu/so:/usr/local/xpu/lib:$LD_LIBRARY_PATH \
-  /path/to/vendor/python tests/manual/kunlunxin_runtime_smoke.py
+  python tests/manual/kunlunxin_runtime_smoke.py
 ```
 
 The harness verifies device count, device index 1, allocation, host-to-device and
@@ -208,6 +188,14 @@ device-to-host copies, an XPU stream, synchronization, cache release, and
 `torch.mm` against a CPU reference. It exits nonzero on the first failed check.
 Every check runs through the port's own native XPU device layer; `mm` reaches the
 vendor xdnn op library behind the native `kunlunxin` route.
+
+The hardware lane also builds with `FLAGOS_BUILD_NATIVE_HOST=1` using the same
+FlagTree wheel. This build packages the published XPU3 loader and compiles its
+host launcher ahead of time. CI preflights the wheel and installs it in a
+separate import directory before running the shared
+`test_compiled_stream_chain`. Eager, Inductor and compiled host operations use
+the current FlagOS stream. The native host launcher currently requires a launch
+without FlagTree's launch-time quantization.
 
 ### Superseded CUDA-boxing baseline
 
@@ -243,27 +231,124 @@ accelerated route is an op the native registration claims.
 
 ## FlagGems on Kunlunxin
 
-The FlagGems cohort is **not revalidated** on the P800, so
-`backends_kunlunxin.conf` enables no `flaggems` route yet: the allowlist is a
-follow-up PR. Adding the route requires codegen coverage for kunlunxin (the
-generator's `FLAGGEMS_PYTHON_PLATFORMS`), so the gate and the config must move
-together, and the FlagGems Python overload survey has to be re-run on hardware
-before a route is enabled.
+`backends_kunlunxin.conf` routes **256 operators** to FlagGems on the P800, out of
+a 618-operator ceiling. The count is a measurement, not the cohort: the whole
+ceiling was surveyed on the chip and only the operators that matched a CPU
+reference on the device are routed. `KUNLUNXIN_FLAGGEMS_MEASURED` in
+`scripts/codegen/gen_vendor_confs.py` is the list, and the rest of this section
+records how it was produced and what it does and does not claim.
 
-Do not add a kunlunxin FlagGems route from FlagGems availability alone. Extend
-the generator, regenerate, and re-run the survey on hardware:
+The stack it runs on is provisioned by `set_env_kunlunxin.sh`, which installs
+FlagTree `0.7.0+xpu3.6` (the Triton build carrying the `xpu` backend) and
+FlagGems from the `flagos-pypi-kunlunxin` lane, and the build defines
+`FLAGGOS_FLAGGEMS_PYTHON` for this platform. The registration path is in place
+and empty rather than absent:
+
+- `csrc/aten/backends/kunlunxin/generated/kunlunxin_flaggems_register.inc`
+  (generated by `scripts/codegen/codegen_kunlunxin_flaggems.py`) claims those 256
+  ops on PrivateUse1.
+- `register.cc`'s `USE_KUNLUNXIN` arm includes it under
+  `FLAGOS_FLAGGEMS_PYTHON`, and `VENDORS` in `scripts/codegen/gen_vendor_confs.py`
+  names it, so the conf generator and the compiler read the same registration
+  surface.
+- `torch_fl/accelerator/kunlunxin/_klx_compat.py` supplies the two runtime pieces
+  a CPU-torch FlagGems build needs — the device-name realignment and the
+  `torch.cuda` shim — and `compat.flaggems.runtime.configure_vendor`'s Kunlunxin arm
+  installs them. Before this module existed that arm labelled the vendor and
+  returned before any shim ran, so a routed op reached FlagGems' kernel and then
+  died in `torch.cuda._exchange_device`.
+
+Both registration files are driven by one value, `KUNLUNXIN_FLAGGEMS_MEASURED` in
+`scripts/codegen/gen_vendor_confs.py`. Adding an op there routes it to `flaggems`
+in the conf **and** emits its `m.impl()` line, so the two cannot drift. Kunlunxin
+stays out of `FLAGGEMS_PYTHON_PLATFORMS`, which keeps the unrouted remainder of
+the ceiling off the conf: joining that set is the statement "the whole cohort has
+been measured", and 256 of 618 is not that.
+
+### What the survey measured
+
+The measurement is per overload, through `torch.ops.aten`, with the device result
+compared against the same call on CPU:
 
 ```bash
 python tests/manual/flaggems_overload_survey.py \
   --conf torch_fl/configs/backends_kunlunxin.conf \
-  --out /tmp/kunlunxin-flaggems-overloads.json
+  --out /tmp/kunlunxin-flaggems-overloads.json --profiles 2d-f32
 ```
 
-Record the torch-fl revision, FlagGems revision, hardware model, date, config
-hashes, harness version, and raw JSON evidence in
-[`operator-support.md`](../../reference/operator-support.md). Until then
-Kunlunxin remains **not revalidated** against the aggregate FlagGems cohort; its
-measured scope is the native xdnn route only.
+Measured 2026-11 on a P800 (Kunlun P800 XPU, `10.21.1.13`) with torch 2.10.0+cpu,
+FlagGems 5.4.0 and FlagTree 0.6.1+xpu3.6. All 618 ops were registered and
+surveyed, which is why the outcome is a distribution rather than a pass count:
+
+| Outcome | Count | Meaning |
+| --- | --- | --- |
+| STRICT | 316 | every CPU-valid case matched the CPU reference on device |
+| WRONG | 22 | ran, returned a silently wrong result |
+| CRASH | 9 | poisoned the device (`addmm`, `fmax`, `native_batch_norm`, …) |
+| ERROR | 95 | raised |
+| TIMEOUT | 5 | did not finish |
+| UNTESTED | 171 | no CPU-valid synthesized case (internal ops) |
+
+That screen alone was not enough, and the kunlunxin lane proved it three times.
+The first route set was 316 ops; three of them were rejected afterwards, each for
+a different reason:
+
+| Op | What the second measurement found | Found by |
+| --- | --- | --- |
+| `mean.dim` | FlagGems reduces axis 0 for 2D+ shapes and the XPU backend will not compile that (`OutOfResources: uni_sram`, "axis must not be 0 for 2D+ shapes") | `test_mean_dim_keepdim` |
+| `_log_softmax` | right at (32, 32), wrong by 1.9 at (16, 5) and 3.3 at (8, 10), and raises `UnboundLocalError` for a 4-D dim-0 reduction | `test_nll_loss_backward_matches_cpu`, through `log_softmax` in its forward chain |
+| `acos` | off by 3.0e-3 — 30x the integration tests' 1e-4 budget. It passed the first screen only because the survey's default tolerance is 2e-2 | `test_acos_random` / `test_acos_dtypes` |
+
+So the promoted set went through two screens:
+
+1. the whole 618-op cohort at one profile (`2d-f32`) with the survey's own
+   default tolerance;
+2. every survivor over **ten profiles** — the survey's seven plus `13x7`,
+   `3x5x7` and `64x3`, because every built-in profile is square or 2x3x16x16 and
+   a reduction kernel can be correct there and wrong for a prime extent —
+   compared at `atol=rtol=1e-4`, the tolerance this repository's integration
+   tests assert with.
+
+270 ops reached the second screen, 14 came back wrong, and **256** are routed.
+The second screen is deliberately conservative: it also rejects ops that are
+correct for every floating-point profile but differ from ATen at `int64` or
+`bool` (that is why `exp`, `erf` and `log` are not routed — they misbehave only
+at those two dtypes). Widening the accepted set to float-only behaviour is a
+separate decision, not something the current evidence supports.
+
+**Scope of the evidence.** The ten profiles above are the ones the promoted set
+was measured on, at the tolerance the tests use. They are a fixed shape/​dtype
+lattice, not an exhaustive conformance suite: a defect that needs a shape outside
+it would still reach the chip. That is a reason to keep the set conservative and
+to re-run the survey when FlagGems or FlagTree moves, not a claim of full
+coverage.
+
+Two facts a future survey run needs. Device 0 on this host is about seven times
+slower per allocation than the other cards (11.2 s versus 1.6 s for a first
+`torch.abs`), and the survey's child processes default to it, so pin the device or
+most of the wall clock goes to allocation. The route set is also large enough that
+one process takes hours; the run above was split into three `--ops` shards on
+separate devices and merged, which is valid because each shard records the same
+`harness_version` and `conf_sha256`.
+
+To add an op, put it in `KUNLUNXIN_FLAGGEMS_MEASURED` and regenerate — the `.inc`
+first, then the conf, because `route()` gates on the registration the conf
+generator reads from disk:
+
+```bash
+python scripts/codegen/codegen_kunlunxin_flaggems.py
+python scripts/codegen/gen_vendor_confs.py
+```
+
+The generator refuses an op that is also served by a native xdnn kernel, rather
+than subtracting it: the two `.inc` files share one `TORCH_LIBRARY_IMPL` body, so
+a duplicate `m.impl` will not compile, and silently dropping the FlagGems half
+would leave the conf routing `flaggems` at an empty slot. Moving such an op means
+editing the native table in `scripts/codegen/codegen_kunlunxin.py` in the same
+change.
+
+Kunlunxin's FlagGems scope is therefore the 256 routed ops, not the aggregate
+cohort; everything else stays on the native xdnn route or at `none`.
 
 ## Troubleshooting
 
@@ -275,24 +360,15 @@ for the pinned-pointer probe. Both live under `$XPU_ROOT/include`.
 
 ### The vendor xdnn op library is not found
 
-`FLAGOS_BUILD_VENDOR` is pinned on for this platform, so the build needs
+A build with `FLAGOS_BUILD_VENDOR=1` needs
 `libxdnn_pytorch.so` and `include/xdnn_pytorch/xdnn_pytorch.h`. Set `XDNN_ROOT` to
-the directory holding them (the vendor torch package root `torch_xmlir/` is one
-such directory), or `FLAGOS_VENDOR_TORCH_LIB` to a directory holding the `.so`.
+the standalone SDK directory holding them.
 The configure step fails early instead of falling back to CPU for compute ops.
 
 ### `ImportError: libxpu_blas.so: cannot open shared object file`
 
-This is the runtime analogue of the section above, and the library named is one of
-`libxdnn_pytorch.so`'s components, not a file you are expected to install. They
-ship inside the vendor torch package at
-`<venv>/lib/python*/site-packages/torch_xmlir/*.so`. Set
-`FLAGOS_KUNLUNXIN_XDNN_LIB_DIR` to that directory (it is not a Python import — do
-not add it to `PYTHONPATH` expecting an import) and put it first on
-`LD_LIBRARY_PATH` before starting the interpreter, as shown in
-[Runtime Environment](#runtime-environment). A path that happens to be baked into
-the wheel from the build host does not help: it refers to the build machine's
-virtualenv.
+Set `FLAGOS_KUNLUNXIN_XDNN_LIB_DIR` and `LD_LIBRARY_PATH` to include the
+standalone XDNN components as shown in [Runtime Environment](#runtime-environment).
 
 ### `libcudart.so*` is missing
 

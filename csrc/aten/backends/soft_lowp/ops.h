@@ -30,11 +30,27 @@ class DispatchSuppressionGuard {
   bool previous_;
 };
 
+at::Tensor ScaledMm(
+    const at::Tensor& self, const at::Tensor& mat2,
+    const at::Tensor& scale_a, const at::Tensor& scale_b,
+    const std::optional<at::Tensor>& bias,
+    const std::optional<at::Tensor>& scale_result,
+    std::optional<at::ScalarType> out_dtype, bool use_fast_accum);
+
+at::Tensor& ScaledMmOut(
+    const at::Tensor& self, const at::Tensor& mat2,
+    const at::Tensor& scale_a, const at::Tensor& scale_b,
+    const std::optional<at::Tensor>& bias,
+    const std::optional<at::Tensor>& scale_result,
+    std::optional<at::ScalarType> out_dtype, bool use_fast_accum,
+    at::Tensor& out);
+
 at::Tensor Mm(const at::Tensor& self, const at::Tensor& mat2);
-// The ordinary-dtype mm/bmm computation. MmImpl/BmmImpl use it when the conf's
-// FlagGems C++ route is this file itself (see CppGemmRouteIsThisKernel) instead
-// of handing the pair back to that route, and dispatch.cc also binds it to the
-// mm_fallback/bmm_fallback dispatchers.
+
+// The ordinary-dtype mm/bmm computation, with the conf out of the loop:
+// dispatch.cc binds it to the mm_fallback/bmm_fallback dispatchers so that the
+// hand-back of an ordinary pair through the dispatcher lands here and not back
+// in the software wrapper that made it.
 at::Tensor OrdinaryMm(const at::Tensor& self, const at::Tensor& mat2);
 at::Tensor OrdinaryBmm(const at::Tensor& self, const at::Tensor& mat2);
 
@@ -45,6 +61,10 @@ at::Tensor OrdinaryBmm(const at::Tensor& self, const at::Tensor& mat2);
 // PrivateUse1 dispatch path, instead of recursing.
 DECLARE_DISPATCHER(MmFn, mm_fallback_dispatcher)
 DECLARE_DISPATCHER(BmmFn, bmm_fallback_dispatcher)
+
+// The soft-lowp entry points the generated wrappers call. Each takes the
+// caller's own schema (mm/mm.dtype/mm.out/mm.dtype_out, bmm/..., addmm/...)
+// and routes the decoded pair by that schema's conf key.
 at::Tensor MmDtype(
     const at::Tensor& self,
     const at::Tensor& mat2,
@@ -70,6 +90,42 @@ at::Tensor& BmmDtypeOut(
     c10::ScalarType out_dtype,
     at::Tensor& out);
 at::Tensor& BmmOut(
+    const at::Tensor& self,
+    const at::Tensor& mat2,
+    at::Tensor& out);
+
+// The same forms, claimed by the mm/bmm key rather than by their own slot.
+//
+// Registration says which key an op is made under; these say which route the
+// call takes. They exist for a conf that routes `mm`/`bmm` and leaves their
+// out forms `none`: the form's own wrapper calls the whole-op dispatcher,
+// which answers by the key the CALL is made under, and the dispatcher refuses
+// that before the prelude runs. Following the pair's route here is what Pick
+// does for a decoded pair -- an answer-shaped form is the plain mm/bmm, and a
+// form that writes `out` stores that answer.
+at::Tensor WrapperMdtypeAsMm(
+    const at::Tensor& self,
+    const at::Tensor& mat2,
+    c10::ScalarType out_dtype);
+at::Tensor& WrapperMdtypeOutAsMm(
+    const at::Tensor& self,
+    const at::Tensor& mat2,
+    c10::ScalarType out_dtype,
+    at::Tensor& out);
+at::Tensor& WrapperMoutAsMm(
+    const at::Tensor& self,
+    const at::Tensor& mat2,
+    at::Tensor& out);
+at::Tensor WrapperBdtypeAsBmm(
+    const at::Tensor& self,
+    const at::Tensor& mat2,
+    c10::ScalarType out_dtype);
+at::Tensor& WrapperBdtypeOutAsBmm(
+    const at::Tensor& self,
+    const at::Tensor& mat2,
+    c10::ScalarType out_dtype,
+    at::Tensor& out);
+at::Tensor& WrapperBoutAsBmm(
     const at::Tensor& self,
     const at::Tensor& mat2,
     at::Tensor& out);

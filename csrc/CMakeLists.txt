@@ -14,16 +14,38 @@
 
 set(LIBRARY_NAME torch_fl)
 
-option(FLAGOS_BUILD_VENDOR "Build the FLAGOS_ACCELERATOR vendor's native kernels (no-op where the vendor ships none)" ON)
-option(FLAGOS_BUILD_FLAGGEMS "Build FlagGems Python kernel wrappers (calls via Python, no C++ linking)" ON)
-option(FLAGOS_BUILD_BOXING "Build generated CUDA boxing kernels (CUDA-ABI vendor path)" ON)
-option(FLAGOS_BUILD_FLAGGEMS_CPP "Build FlagGems C++ kernel wrappers (requires liboperators.so)" ON)
-option(FLAGOS_BUILD_TILEOPS "Build TileOPs kernel wrappers (calls via Python, no C++ linking)" ON)
-
+# The main library owns ATen, profiling, and the common runtime. Each
+# accelerator runtime, the Python bindings, and the AOT hosts have their own
+# build entry points.
 file(GLOB_RECURSE SOURCE_FILES
-    "${CMAKE_CURRENT_SOURCE_DIR}/*.cc"
-    "${CMAKE_CURRENT_SOURCE_DIR}/*.cu"
+    "${CMAKE_CURRENT_SOURCE_DIR}/aten/*.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/aten/*.cu"
+    "${CMAKE_CURRENT_SOURCE_DIR}/profiler/*.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/profiler/*.cu"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/allocator/*.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/allocator/*.cu"
 )
+file(GLOB _runtime_sources
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*.cu"
+)
+list(APPEND SOURCE_FILES ${_runtime_sources})
+list(SORT SOURCE_FILES)
+list(FILTER SOURCE_FILES EXCLUDE REGEX ".*/cuda_bfloat16_silu\\.cu$")
+if(_flagos_is_ppu AND FLAGOS_NATIVE_HOSTS AND FLAGOS_BUILD_VENDOR)
+  # The PPU SDK driver requires its explicit compile form for a device object.
+  set(_silu_source "${CMAKE_CURRENT_SOURCE_DIR}/aten/generated/cuda_bfloat16_silu.cu")
+  set(_silu_object "${CMAKE_CURRENT_BINARY_DIR}/cuda_bfloat16_silu.o")
+  add_custom_command(
+    OUTPUT "${_silu_object}"
+    COMMAND "${CMAKE_CUDA_COMPILER}" -std=c++17 -arch=sm_80 -O2 -Xcompiler=-fPIC
+      -c "${_silu_source}" -o "${_silu_object}"
+    DEPENDS "${_silu_source}"
+    VERBATIM
+  )
+  set_source_files_properties("${_silu_object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+  list(APPEND SOURCE_FILES "${_silu_object}")
+endif()
 
 # The TsingMicro rocprofiler tool is built as its own shared library (below)
 # and must never be linked into libtorch_fl.so: rocprofiler dlopens its tools
@@ -47,11 +69,6 @@ if(FLAGOS_PLATFORM_VENDOR STREQUAL "apple")
   )
   list(APPEND SOURCE_FILES ${MPS_ATEN_OBJCXX_SOURCES})
 endif()
-
-# Exclude runtime/accelerator (built separately as subdirectory)
-list(FILTER SOURCE_FILES EXCLUDE REGEX ".*/runtime/accelerator/.*")
-# stream_api is built as a separate shared lib
-list(FILTER SOURCE_FILES EXCLUDE REGEX ".*/runtime/accelerator/ascend/stream_api\\.cc")
 
 # Select exactly one vendor-specific DeviceTracer implementation. CUDA and PPU
 # use the CUPTI-compatible tracer, MetaX uses that same tracer against MCPTI,
@@ -218,6 +235,11 @@ endif()
 # The off arm excludes them all at once, and the alternation is built here:
 # inside a quoted regex a `;`-joined list is three literal semicolons after the
 # first name, which matches nothing, so it dropped no tree at all.
+#
+# Cambricon is native too, but its CNNL kernel tree holds only the generated
+# FlagGems register -- there is no vendor operator tree to keep or drop yet -- so
+# it needs no arm here and builds with FlagGems only until aten/backends/
+# cambricon/ gains the CNNL kernels.
 if(NOT FLAGOS_BUILD_VENDOR)
   string(REPLACE ";" "|" _flagos_vendor_dirs "${FLAGOS_ATEN_VENDOR_DIRS}")
   list(FILTER SOURCE_FILES EXCLUDE REGEX ".*/aten/backends/(${_flagos_vendor_dirs})/.*")
@@ -234,41 +256,8 @@ else()
   message(STATUS "FLAGOS_BUILD_VENDOR=ON for accelerator: ${FLAGOS_ACCELERATOR} (vendor ${FLAGOS_PLATFORM_VENDOR})")
 endif()
 
-# Generated CUDA boxing kernels (CUDA-ABI vendor path: the wheel bundles the
-# vendor's libtorch_cuda.so and these wrappers re-dispatch PrivateUse1 ->
-# CUDA into it). Vendors with no CUDA runtime at all (gcu: the tops stack
-# exports no cuda symbols; musa: torch_musa registers under PrivateUse1,
-# never the CUDA key) build with FLAGOS_BUILD_BOXING=OFF, which drops them; the
-# mthreads wrappers under aten/backends/mthreads/generated/ replace them there.
-if(NOT FLAGOS_BUILD_BOXING)
-  list(FILTER SOURCE_FILES EXCLUDE REGEX ".*/aten/generated/cuda_kernels\\.cc$")
-  message(STATUS "FLAGOS_BUILD_BOXING=OFF: no generated CUDA boxing kernels")
-endif()
-
-# FLAGOS_BUILD_FLAGGEMS path: keep csrc/aten/backends/flagos/python_op_caller.cc and
-# build csrc/aten/generated/flaggems_python_kernels.cc with FLAGOS_FLAGGEMS_PYTHON
-# defined (below). The stale C++/python_wrapper files were removed; nothing to
-# exclude here.
-
-# Drop the flagos backend (only python_op_caller.{h,cc} lives here) when nothing
-# left in SOURCE_FILES needs it. Three independent consumers:
-#
-#   * the FlagGems dispatch paths (FLAGOS_BUILD_FLAGGEMS_CPP / FLAGOS_BUILD_FLAGGEMS), which call
-#     into Python through it;
-#   * the TileOPs path (FLAGOS_BUILD_TILEOPS), which reaches its TileLang kernels the
-#     same way;
-#   * generated/cuda_kernels.cc, whose native RNG kernels call
-#     GetFlagosDefaultCudaGenerator() unconditionally since the unified-RNG
-#     generator injection, regardless of the FlagGems dispatch path;
-#   * the MetaX boxing build, whose vendor runtime calls the same provider even
-#     with FlagGems off.
-#
-# The second consumer is why this test runs *here* and reads SOURCE_FILES
-# instead of options: cuda_kernels.cc is generated code under aten/generated/,
-# governed by FLAGOS_BUILD_BOXING -- not by any vendor switch (the gcu/musa builds
-# exclude it through FLAGOS_BUILD_BOXING=OFF). Keying on options instead once left
-# dcu linking with an undefined GetFlagosDefaultCudaGenerator (its boxing
-# kernels ride the hipified DTK torch, not any switch).
+# The FlagGems and TileOPs wrappers call their Python kernels through this
+# bridge. MetaX and GCU also use it from their runtime.
 set(_needs_python_op_caller OFF)
 if(FLAGOS_BUILD_FLAGGEMS_CPP OR FLAGOS_BUILD_FLAGGEMS OR FLAGOS_BUILD_TILEOPS)
   set(_needs_python_op_caller ON)
@@ -279,11 +268,6 @@ endif()
 if(_flagos_is_gcu)
   set(_needs_python_op_caller ON)
 endif()
-foreach(_src IN LISTS SOURCE_FILES)
-  if(_src MATCHES ".*/aten/generated/cuda_kernels\\.cc$")
-    set(_needs_python_op_caller ON)
-  endif()
-endforeach()
 if(NOT _needs_python_op_caller)
   list(FILTER SOURCE_FILES EXCLUDE REGEX ".*/aten/backends/flagos/.*")
 endif()
@@ -291,6 +275,68 @@ endif()
 set(_torch_fl_sources ${SOURCE_FILES})
 
 add_library(${LIBRARY_NAME} SHARED ${_torch_fl_sources})
+
+if(_flagos_is_musa AND FLAGOS_BUILD_VENDOR)
+  find_program(FLAGOS_MUSA_COMPILER NAMES mcc
+    HINTS "$ENV{MUSA_HOME}/bin" "/usr/local/musa/bin" REQUIRED)
+  # The device compiler can select a different GCC installation from CMake's
+  # host compiler. Use the host compiler's C++ headers for the generated object.
+  set(_musa_host_include_flags)
+  foreach(_host_include IN LISTS CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
+    if(_host_include MATCHES "/c[+][+](/|$)")
+      list(APPEND _musa_host_include_flags -isystem "${_host_include}")
+    endif()
+  endforeach()
+  set(_musa_foreach_dir "${CMAKE_CURRENT_SOURCE_DIR}/aten/backends/mthreads/generated")
+  set(_musa_foreach_object "${CMAKE_CURRENT_BINARY_DIR}/musa_foreach_device.o")
+  add_custom_command(
+    OUTPUT "${_musa_foreach_object}"
+    COMMAND "${FLAGOS_MUSA_COMPILER}" -x musa -std=c++17 -O3 -fPIC
+      --offload-arch=mp_22 --offload-arch=mp_31 -ffp-contract=off
+      ${_musa_host_include_flags}
+      -c "${_musa_foreach_dir}/musa_foreach.mu" -o "${_musa_foreach_object}"
+    DEPENDS "${_musa_foreach_dir}/musa_foreach.mu" "${_musa_foreach_dir}/musa_foreach.h"
+    VERBATIM)
+  set_source_files_properties("${_musa_foreach_object}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+  target_sources(${LIBRARY_NAME} PRIVATE "${_musa_foreach_object}")
+endif()
+if(_flagos_is_metax AND FLAGOS_NATIVE_HOSTS AND FLAGOS_BUILD_VENDOR)
+  find_program(FLAGOS_MACA_COMPILER NAMES mxcc
+    HINTS "${MACA_PATH}/mxgpu_llvm/bin" "${MACA_PATH}/bin" REQUIRED)
+  find_library(FLAGOS_MACA_RUNTIME NAMES mcruntime
+    HINTS "${MACA_PATH}/lib" "${MACA_PATH}/lib64" REQUIRED)
+  set(_metax_generated "${CMAKE_CURRENT_SOURCE_DIR}/aten/backends/metax/generated")
+  foreach(_kind IN ITEMS foreach cat)
+    set(_metax_device_object "${CMAKE_CURRENT_BINARY_DIR}/metax_${_kind}_device.o")
+    add_custom_command(
+      OUTPUT "${_metax_device_object}"
+      COMMAND "${FLAGOS_MACA_COMPILER}" -x maca -offload-arch=xcore1000
+        "--maca-path=${MACA_PATH}" -std=c++17 -O3 -fPIC -ffp-contract=off
+        -c "${_metax_generated}/${_kind}.mc" -o "${_metax_device_object}"
+      DEPENDS "${_metax_generated}/${_kind}.mc" "${_metax_generated}/${_kind}.h"
+      VERBATIM)
+    set_source_files_properties("${_metax_device_object}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+    target_sources(${LIBRARY_NAME} PRIVATE "${_metax_device_object}")
+  endforeach()
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_METAX_NATIVE_CAT=1)
+  target_link_libraries(${LIBRARY_NAME} PRIVATE "${FLAGOS_MACA_RUNTIME}")
+endif()
+if(_flagos_is_iluvatar AND FLAGOS_NATIVE_HOSTS AND FLAGOS_BUILD_VENDOR)
+  find_program(FLAGOS_COREX_COMPILER NAMES clang++
+    PATHS "${COREX_PATH}/bin" NO_DEFAULT_PATH REQUIRED)
+  set(_iluvatar_generated "${CMAKE_CURRENT_SOURCE_DIR}/aten/backends/iluvatar/generated")
+  set(_iluvatar_device_object "${CMAKE_CURRENT_BINARY_DIR}/iluvatar_foreach_device.o")
+  add_custom_command(
+    OUTPUT "${_iluvatar_device_object}"
+    COMMAND "${FLAGOS_COREX_COMPILER}" -x ivcore "--cuda-path=${COREX_PATH}"
+      --cuda-gpu-arch=ivcore11 -std=c++17 -O3 -fPIC -ffp-contract=off
+      -c "${_iluvatar_generated}/foreach.ivcore" -o "${_iluvatar_device_object}"
+    DEPENDS "${_iluvatar_generated}/foreach.ivcore" "${_iluvatar_generated}/foreach.h"
+    VERBATIM)
+  set_source_files_properties("${_iluvatar_device_object}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+  target_sources(${LIBRARY_NAME} PRIVATE "${_iluvatar_device_object}")
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_ILUVATAR_KERNELS=1)
+endif()
 set_target_properties(${LIBRARY_NAME} PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # CUPTI headers for the profiler child (Stage B). Runtime symbols are dlopen'd,
@@ -320,7 +366,10 @@ find_path(CUPTI_INCLUDE_DIR cupti_activity.h
   PATHS /usr/local/cuda-13.0/targets/x86_64-linux/include
         /usr/local/cuda/extras/CUPTI/include)
 if(CUPTI_INCLUDE_DIR)
-  target_include_directories(${LIBRARY_NAME} PRIVATE ${CUPTI_INCLUDE_DIR})
+  # A profiler toolkit can contain a different cublas_v2.h than CoreX.
+  # Keep both profiler search paths local to the only translation unit using them.
+  set_property(SOURCE profiler/cupti_device_tracer.cc APPEND PROPERTY
+    INCLUDE_DIRECTORIES "${CUPTI_INCLUDE_DIR}")
 endif()
 
 # cuda_occupancy.h -- CUDA's occupancy calculator, used by the device tracer to
@@ -349,11 +398,29 @@ endif()
 find_path(CUDA_OCCUPANCY_INCLUDE_DIR cuda_occupancy.h
   PATHS ${CUDA_OCCUPANCY_SEARCH_PATHS})
 if(CUDA_OCCUPANCY_INCLUDE_DIR)
-  target_include_directories(${LIBRARY_NAME} PRIVATE ${CUDA_OCCUPANCY_INCLUDE_DIR})
-  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_HAVE_CUDA_OCCUPANCY=1)
+  set_property(SOURCE profiler/cupti_device_tracer.cc APPEND PROPERTY
+    INCLUDE_DIRECTORIES "${CUDA_OCCUPANCY_INCLUDE_DIR}")
+  set_property(SOURCE profiler/cupti_device_tracer.cc APPEND PROPERTY
+    COMPILE_DEFINITIONS FLAGOS_HAVE_CUDA_OCCUPANCY=1)
   message(STATUS "cuda_occupancy.h found: ${CUDA_OCCUPANCY_INCLUDE_DIR}")
 else()
   message(STATUS "cuda_occupancy.h NOT found; kernel occupancy fields will be omitted")
+endif()
+
+# Fast replay of captured Triton kernels (csrc/aten/backends/flagos/fast_plan.cc).
+# It launches a cubin through the CUDA driver API on the current CUDA stream, so it is
+# compiled only for the CUDA accelerator; every other platform builds the stub that
+# declines to register a plan and keeps the Python route.
+if(_flagos_is_cuda)
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_HAVE_FAST_PLAN=1)
+  message(STATUS "fast plan replay: enabled (CUDA)")
+else()
+  message(STATUS "fast plan replay: stubbed (not a CUDA build)")
+endif()
+
+# Use the generated device copy bridge for strided views on these runtimes.
+if(FLAGOS_BUILD_FLAGGEMS AND (_flagos_is_cuda OR _flagos_is_dcu OR _flagos_is_metax OR _flagos_is_ppu OR FLAGOS_NATIVE_HOSTS))
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_GEMS_DEVICE_COPY=1)
 endif()
 
 # ROCtracer headers for DCU profiler support. Similar to CUPTI above, we only
@@ -408,6 +475,10 @@ if(_flagos_is_dcu)
   endif()
 endif()
 
+if(_flagos_is_ascend)
+  target_sources(${LIBRARY_NAME} PRIVATE aten/backends/ascend/acl_graph.cc)
+endif()
+
 # Build stream_api as a standalone shared lib so liboperators.so can resolve it at runtime
 if(FLAGOS_BUILD_FLAGGEMS_CPP AND _flagos_is_ascend)
   add_library(stream_api SHARED "${CMAKE_CURRENT_SOURCE_DIR}/runtime/accelerator/ascend/stream_api.cc")
@@ -425,7 +496,7 @@ if(FLAGOS_BUILD_FLAGGEMS_CPP AND _flagos_is_ascend)
 endif()
 
 target_compile_definitions(${LIBRARY_NAME} PRIVATE
-    FLAGOS_SOURCE_ROOT="${CMAKE_SOURCE_DIR}"
+    "$<$<COMPILE_LANGUAGE:CXX>:FLAGOS_SOURCE_ROOT=\"${CMAKE_SOURCE_DIR}\">"
 )
 
 # Compile the generated FlagGems Python-path kernels (guarded by this macro) and
@@ -433,15 +504,32 @@ target_compile_definitions(${LIBRARY_NAME} PRIVATE
 if(FLAGOS_BUILD_FLAGGEMS)
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_FLAGGEMS_PYTHON)
 endif()
-
-# Tells register.cc that the generated CUDA boxing kernels are part of this
-# wheel, so the CUDA-ABI platforms (cuda, metax, dcu, ppu, tsingmicro) may claim
-# every generated op on PrivateUse1. With boxing OFF -- the default for all of
-# them -- those wheels carry no CUDA kernels, so register.cc claims only the ops
-# their conf routes to a FlagGems backend and leaves the rest to cpu_fallback.
-if(FLAGOS_BUILD_BOXING)
-  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_BOXING_BUILD=1)
+if(FLAGOS_NATIVE_HOSTS)
+  if(NOT FLAGOS_BUILD_FLAGGEMS OR FLAGOS_BUILD_FLAGGEMS_CPP OR FLAGOS_BUILD_TILEOPS)
+    message(FATAL_ERROR "Native hosts require FlagGems with FlagGems C++ and TileOPs disabled")
+  endif()
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_HOSTS=1)
+  if(_flagos_is_metax AND FLAGOS_BUILD_VENDOR)
+    target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_METAX_VENDOR=1)
+  endif()
+  if(_flagos_is_ppu AND FLAGOS_BUILD_VENDOR)
+    get_filename_component(_thead_sdk_root "${CUDAToolkit_ROOT}" DIRECTORY)
+    set(_thead_sdk_hints "$ENV{PPU_SDK}" "$ENV{PPU_HOME}" "${_thead_sdk_root}" "/usr/local/PPU_SDK")
+    find_path(FLAGOS_THEAD_BLAS_INCLUDE acblas_v2.h
+      HINTS ${_thead_sdk_hints} PATH_SUFFIXES include NO_DEFAULT_PATH REQUIRED)
+    find_library(FLAGOS_THEAD_BLAS_LIBRARY acblas
+      HINTS ${_thead_sdk_hints} PATH_SUFFIXES lib lib64 NO_DEFAULT_PATH REQUIRED)
+    target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_THEAD_VENDOR=1)
+    target_include_directories(${LIBRARY_NAME} PRIVATE "${FLAGOS_THEAD_BLAS_INCLUDE}")
+    target_link_libraries(${LIBRARY_NAME} PRIVATE "${FLAGOS_THEAD_BLAS_LIBRARY}")
+  endif()
 endif()
+
+# Select the generated claims after the SDK and build switches are resolved.
+include("${PROJECT_SOURCE_DIR}/cmake/FlagosRegistration.cmake")
+flagos_write_registration("${CMAKE_CURRENT_SOURCE_DIR}/aten"
+    "${CMAKE_CURRENT_BINARY_DIR}/register_ops.inc")
+target_include_directories(${LIBRARY_NAME} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
 # Compile the FlagGems C++ dispatch kernels (flaggems_cpp_kernels.cc, guarded by
 # this macro) only when linking against liboperators.so is requested.
@@ -459,40 +547,16 @@ if(FLAGOS_BUILD_TILEOPS)
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_TILEOPS)
 endif()
 
-# The kernel sets this wheel actually contains, as one comma-separated list, so
-# a dispatch failure can say whether the backend is missing because this build
-# never compiled it rather than leaving the user to guess. Names match
-# setup.py::KERNEL_SET_NAME, which writes the same set into the generated
-# torch_fl/_build_config.py; the two must not diverge, so the -D and the record
-# are both derived from these very options.
-set(FLAGOS_BUILTIN_KERNELS "")
-if(FLAGOS_BUILD_VENDOR)
-  string(APPEND FLAGOS_BUILTIN_KERNELS "vendor,")
-endif()
-if(FLAGOS_BUILD_FLAGGEMS)
-  string(APPEND FLAGOS_BUILTIN_KERNELS "flaggems,")
-endif()
-if(FLAGOS_BUILD_BOXING)
-  string(APPEND FLAGOS_BUILTIN_KERNELS "boxing,")
-endif()
-if(FLAGOS_BUILD_FLAGGEMS_CPP)
-  string(APPEND FLAGOS_BUILTIN_KERNELS "flaggems_cpp,")
-endif()
-if(FLAGOS_BUILD_TILEOPS)
-  string(APPEND FLAGOS_BUILTIN_KERNELS "tileops,")
-endif()
+# Dispatch diagnostics and wheel metadata use the same configured kernel sets.
+flagos_write_build_config("${PROJECT_BINARY_DIR}/build-config.json" _kernel_sets)
+list(JOIN _kernel_sets "," FLAGOS_BUILTIN_KERNELS)
 message(STATUS "torch_fl kernel sets: ${FLAGOS_BUILTIN_KERNELS}")
 target_compile_definitions(${LIBRARY_NAME} PRIVATE
     FLAGOS_BUILTIN_KERNELS="${FLAGOS_BUILTIN_KERNELS}"
 )
 
-# The CPU-only torch wheel ships c10/cuda headers but not the CUDA-build-only
-# c10/cuda/impl/cuda_cmake_macros.h. A boxing build's nvidia_memory.h includes
-# CUDACachingAllocator.h to delegate flagos allocation to the CUDA caching
-# allocator; this macro tells CUDAMacros.h to skip that generated configure
-# file. Not needed for Ascend (which does not include c10/cuda headers), and
-# inert on the default FlagGems-primary wheel, where boxing is off and no
-# c10/cuda header is pulled in at all -- the flag is per platform in the table.
+# The CPU torch wheel omits c10/cuda/impl/cuda_cmake_macros.h. The platform
+# table selects this define for builds that can include those CUDA headers.
 if(FLAGOS_PLATFORM_C10_CUDA_CONFIGURE)
   target_compile_definitions(${LIBRARY_NAME} PRIVATE C10_CUDA_NO_CMAKE_CONFIGURE_FILE)
 endif()
@@ -503,11 +567,7 @@ if(NOT FLAGOS_PLATFORM_USE_MACRO STREQUAL "")
   target_compile_definitions(${LIBRARY_NAME} PRIVATE ${FLAGOS_PLATFORM_USE_MACRO}=1)
 endif()
 
-# FLAGOS_ACCEL_<UPPER> for every accelerator. The USE_* macro above is empty for
-# cuda and ppu and names a vendor SDK (USE_MACA, USE_DCU) at that, so it cannot
-# tell register.cc which FlagGems-primary register list a boxing-OFF CUDA-ABI
-# build should compile: cuda, metax, dcu, ppu and tsingmicro all share the one
-# `#else` arm there. This define is that discriminator and nothing else.
+# Publish the platform identifier to the native code.
 string(TOUPPER "${FLAGOS_ACCELERATOR}" _FLAGOS_ACCEL_UPPER)
 target_compile_definitions(${LIBRARY_NAME} PRIVATE
     FLAGOS_ACCEL_${_FLAGOS_ACCEL_UPPER}=1
@@ -543,42 +603,83 @@ endif()
 # for the torch in the build environment rather than for a directory the
 # conditions below might fall back to.
 set(FLAGOS_TORCH_LINKS_LIBTORCH_CUDA OFF)
-get_target_property(_flagos_torch_cpu_location torch_cpu_library IMPORTED_LOCATION)
-get_target_property(_flagos_torch_python_location torch_python_library IMPORTED_LOCATION)
-foreach(_flagos_torch_location IN ITEMS
-    "${_flagos_torch_cpu_location}" "${_flagos_torch_python_location}")
-  if(_flagos_torch_location)
-    get_filename_component(_flagos_torch_dir "${_flagos_torch_location}" DIRECTORY)
-    if(EXISTS "${_flagos_torch_dir}/libtorch_cuda.so")
-      set(FLAGOS_TORCH_LINKS_LIBTORCH_CUDA ON)
-    endif()
+get_target_property(_flagos_torch_links torch_cpu_library INTERFACE_LINK_LIBRARIES)
+if("torch" IN_LIST _flagos_torch_links AND TARGET torch_cuda)
+  get_target_property(_flagos_torch_cuda torch_cuda IMPORTED_LOCATION_RELEASE)
+  if(NOT _flagos_torch_cuda)
+    get_target_property(_flagos_torch_cuda torch_cuda IMPORTED_LOCATION)
   endif()
-endforeach()
+  get_filename_component(_flagos_torch_cuda_name "${_flagos_torch_cuda}" NAME)
+  if(_flagos_torch_cuda_name STREQUAL "libtorch_cuda.so" AND EXISTS "${_flagos_torch_cuda}")
+    set(FLAGOS_TORCH_LINKS_LIBTORCH_CUDA ON)
+  endif()
+endif()
 message(STATUS "torch_fl: torch links libtorch_cuda.so: ${FLAGOS_TORCH_LINKS_LIBTORCH_CUDA}")
 if(FLAGOS_TORCH_LINKS_LIBTORCH_CUDA)
-  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_TORCH_LINKS_LIBTORCH_CUDA=1)
+  message(FATAL_ERROR "Build Torch-FL against CPU-only PyTorch.")
 endif()
 
 set(_torch_fl_link_libs torch_cpu_library torch_python_library flagos ${CUDA_RUNTIME_LIB})
+if(FLAGOS_NATIVE_HOSTS AND (_flagos_is_cuda OR _flagos_is_ppu OR _flagos_is_dcu))
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_CUDA_GRAPHS=1)
+  target_sources(${LIBRARY_NAME} PRIVATE native_host/cuda_graph.cc)
+endif()
+if(_flagos_is_cuda)
+  if(FLAGOS_NATIVE_HOSTS)
+    target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_NVIDIA_GRAPHS=1)
+    if(NOT "$ENV{FLAGOS_NVIDIA_FA3_SOURCE}" STREQUAL "")
+      include("${CMAKE_SOURCE_DIR}/cmake/nvidia_fa3.cmake")
+      flagos_add_nvidia_fa3(${LIBRARY_NAME} "$ENV{FLAGOS_NVIDIA_FA3_SOURCE}")
+    endif()
+    target_sources(${LIBRARY_NAME} PRIVATE
+      native_host/backends/nvidia/indexing.cu
+      native_host/backends/nvidia/linalg.cc
+      native_host/backends/nvidia/normalization.cu
+      native_host/backends/nvidia/pointwise.cc
+      native_host/backends/nvidia/generated_pointwise.cu
+      native_host/backends/nvidia/random.cu
+      native_host/backends/nvidia/reduction.cu)
+    set_source_files_properties(
+      native_host/backends/nvidia/random.cu
+      native_host/backends/nvidia/reduction.cu
+      PROPERTIES COMPILE_OPTIONS "--expt-relaxed-constexpr")
+    include("${CMAKE_SOURCE_DIR}/cmake/nvidia_native_host.cmake")
+    flagos_configure_nvidia_native_host_architectures(${LIBRARY_NAME})
+    list(APPEND _torch_fl_link_libs ${CMAKE_DL_LIBS})
+    find_path(FLAGOS_NVIDIA_CUDNN_FRONTEND_INCLUDE_DIR cudnn_frontend.h
+      HINTS ENV CUDNN_FRONTEND_INCLUDE_DIR PATH_SUFFIXES cudnn_frontend include)
+    find_path(FLAGOS_NVIDIA_CUDNN_INCLUDE_DIR cudnn.h HINTS ENV CUDNN_INCLUDE_DIR)
+    find_library(FLAGOS_NVIDIA_CUDNN_LIBRARY NAMES cudnn libcudnn.so.9
+      HINTS ENV CUDNN_LIBRARY_DIR)
+    if(FLAGOS_NVIDIA_CUDNN_FRONTEND_INCLUDE_DIR AND FLAGOS_NVIDIA_CUDNN_INCLUDE_DIR
+       AND FLAGOS_NVIDIA_CUDNN_LIBRARY)
+      target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_HAVE_NVIDIA_CUDNN=1)
+      target_include_directories(${LIBRARY_NAME} PRIVATE
+        ${FLAGOS_NVIDIA_CUDNN_FRONTEND_INCLUDE_DIR} ${FLAGOS_NVIDIA_CUDNN_INCLUDE_DIR})
+      target_sources(${LIBRARY_NAME} PRIVATE native_host/backends/nvidia/cudnn_attention.cc)
+      list(APPEND _torch_fl_link_libs ${FLAGOS_NVIDIA_CUDNN_LIBRARY})
+    endif()
+    find_path(FLAGOS_NVIDIA_CUTLASS_INCLUDE_DIR cutlass/cutlass.h
+      HINTS ENV CUTLASS_INCLUDE_DIR ENV CUTLASS_PATH PATH_SUFFIXES include)
+    find_path(FLAGOS_NVIDIA_CURAND_INCLUDE_DIR curand_kernel.h
+      HINTS ENV CURAND_INCLUDE_DIR ${CUDAToolkit_INCLUDE_DIRS} PATH_SUFFIXES include)
+    if(FLAGOS_NVIDIA_CUTLASS_INCLUDE_DIR AND FLAGOS_NVIDIA_CURAND_INCLUDE_DIR)
+      target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_HAVE_NVIDIA_CUTLASS=1)
+      target_include_directories(${LIBRARY_NAME} PRIVATE
+        ${FLAGOS_NVIDIA_CUTLASS_INCLUDE_DIR} ${FLAGOS_NVIDIA_CURAND_INCLUDE_DIR})
+      target_sources(${LIBRARY_NAME} PRIVATE
+        native_host/backends/nvidia/cutlass_attention.cc
+        native_host/backends/nvidia/cutlass_attention_kernel.cu)
+      set_source_files_properties(native_host/backends/nvidia/cutlass_attention_kernel.cu
+        PROPERTIES COMPILE_OPTIONS "--expt-relaxed-constexpr")
+    endif()
+  endif()
+endif()
 if(FLAGOS_BUILD_FLAGGEMS_CPP)
   if(TARGET FlagGems::operators)
     list(APPEND _torch_fl_link_libs FlagGems::operators)
   elseif(TARGET operators)
     list(APPEND _torch_fl_link_libs operators)
-  endif()
-endif()
-
-if(_flagos_is_metax AND NOT FLAGOS_BUILD_VENDOR)
-  # The CPU TorchConfig used for the isolated Python environment does not
-  # declare MetaX's forked CUDA runtime. Link it directly so vendor-only ATen
-  # symbols are resolved by ELF instead of being left to process-global lookup.
-  set(_metax_torch_lib "$ENV{FLAGOS_VENDOR_TORCH_LIB}")
-  if(IS_DIRECTORY "${_metax_torch_lib}")
-    if(EXISTS "${_metax_torch_lib}/libtorch_cuda.so")
-      list(APPEND _torch_fl_link_libs
-        "${_metax_torch_lib}/libtorch_cuda.so")
-      target_link_options(${LIBRARY_NAME} PRIVATE "-Wl,--no-as-needed")
-    endif()
   endif()
 endif()
 
@@ -599,14 +700,30 @@ if(_flagos_is_ascend)
 elseif(_flagos_is_tsingmicro)
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
 elseif(_flagos_is_dcu)
-  # Selects backends/hygon_memory.h (CUDA-compat runtime, no c10::cuda caching
-  # delegation -- the DCU wheel exports c10::hip, not c10::cuda).
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
   # Link roctracer library for profiler support
   if(ROCTRACER_LIBRARY)
     target_link_libraries(${LIBRARY_NAME} PRIVATE ${ROCTRACER_LIBRARY})
   endif()
 elseif(_flagos_is_kunlunxin)
+  # These solvers depend only on XRE and the XPU compiler shipped by FlagTree.
+  execute_process(COMMAND "${PYTHON_EXECUTABLE}" -c
+    "from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec('triton').origin).parent / 'backends/xpu/llvm19/bin/clang')"
+    OUTPUT_VARIABLE _xpu_clang OUTPUT_STRIP_TRAILING_WHITESPACE)
+  set(FLAGOS_XPU_CLANG "${_xpu_clang}" CACHE FILEPATH "Kunlunxin XPU Clang")
+  if(NOT EXISTS "${FLAGOS_XPU_CLANG}")
+    message(FATAL_ERROR "Install the Kunlunxin FlagTree wheel or set FLAGOS_XPU_CLANG")
+  endif()
+  set(_dense_dir "${CMAKE_CURRENT_SOURCE_DIR}/aten/backends/kunlunxin")
+  set(_dense_obj "${CMAKE_CURRENT_BINARY_DIR}/kunlunxin_dense.o")
+  add_custom_command(OUTPUT "${_dense_obj}"
+    COMMAND "${FLAGOS_XPU_CLANG}" -x xpu --xpu-arch=xpu3 -std=c++17 -O2 -fPIC
+      "-I${XPU_ROOT}/include" -c "${_dense_dir}/dense.xpu" -o "${_dense_obj}"
+    DEPENDS "${_dense_dir}/dense.xpu" "${FLAGOS_XPU_CLANG}" VERBATIM)
+  target_sources(${LIBRARY_NAME} PRIVATE "${_dense_obj}")
+  if(NOT FLAGOS_BUILD_VENDOR)
+    target_sources(${LIBRARY_NAME} PRIVATE "${_dense_dir}/dense.cc")
+  endif()
   # Kunlunxin is native, not CUDA-boxing: aten/backends/kunlunxin/ wraps the
   # vendor xdnn op library directly, so no tensor reaches the CUDA dispatch key
   # and the generated boxing kernels are not built. The runtime dependency is
@@ -614,13 +731,41 @@ elseif(_flagos_is_kunlunxin)
   # kernels -- cudart is on that line only for hooks.h's pinned-pointer probe.
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
   if(FLAGOS_BUILD_VENDOR)
-    # FLAGOS_KUNLUNXIN_KERNEL gates the m.impl subset in register.cc, mirroring
-    # FLAGOS_GCU_KERNEL and FLAGOS_MUSA_KERNEL: without the xdnn kernels there is
-    # nothing to register on PrivateUse1.
     target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_KUNLUNXIN_KERNEL=1)
     target_include_directories(${LIBRARY_NAME} PRIVATE
         ${XDNN_PYTORCH_INCLUDE_DIRS})
     target_link_libraries(${LIBRARY_NAME} PRIVATE ${XDNN_PYTORCH_LIB})
+    find_path(FLAGOS_XFA_INCLUDE flash_api.h
+      PATHS "${XDNN_ROOT}/xhpc/xfa/include" NO_DEFAULT_PATH)
+    find_path(FLAGOS_XFA_XDNN_INCLUDE xpu/refactor/context/newcontext.h
+      PATHS "${XDNN_ROOT}/xhpc/xdnn/include" NO_DEFAULT_PATH)
+    find_library(FLAGOS_XFA_LIB xpu_flash_attention
+      PATHS "${XDNN_ROOT}" "${XDNN_ROOT}/lib" NO_DEFAULT_PATH)
+    find_library(FLAGOS_XPUAPI_LIB xpuapi PATHS "${XDNN_ROOT}" "${XDNN_ROOT}/lib" NO_DEFAULT_PATH)
+    if(FLAGOS_XFA_INCLUDE AND FLAGOS_XFA_XDNN_INCLUDE AND
+        FLAGOS_XFA_LIB AND FLAGOS_XPUAPI_LIB)
+      target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_KUNLUNXIN_XFA=1)
+      target_include_directories(${LIBRARY_NAME} PRIVATE
+        "${FLAGOS_XFA_INCLUDE}" "${FLAGOS_XFA_XDNN_INCLUDE}")
+      target_link_libraries(${LIBRARY_NAME} PRIVATE
+        "${FLAGOS_XFA_LIB}" "${FLAGOS_XPUAPI_LIB}")
+    endif()
+    find_path(FLAGOS_XBLASLT_INCLUDE xblas_lt_api.h
+      PATHS "${XDNN_ROOT}/xhpc/xblas/include" NO_DEFAULT_PATH)
+    find_library(FLAGOS_XBLASLT_LIB xpu_blas
+      PATHS "${XDNN_ROOT}" "${XDNN_ROOT}/lib" NO_DEFAULT_PATH)
+    if(FLAGOS_XBLASLT_INCLUDE AND FLAGOS_XBLASLT_LIB)
+      target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_KUNLUNXIN_XBLASLT=1)
+      target_include_directories(${LIBRARY_NAME} PRIVATE "${FLAGOS_XBLASLT_INCLUDE}")
+      target_link_libraries(${LIBRARY_NAME} PRIVATE "${FLAGOS_XBLASLT_LIB}")
+      if(FLAGOS_NATIVE_HOSTS)
+        if(FLAGOS_XPUAPI_LIB AND EXISTS "${FLAGOS_XBLASLT_INCLUDE}/xblas_legacy_api.h"
+            AND EXISTS "${FLAGOS_XBLASLT_INCLUDE}/newcontext.h")
+          target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_KUNLUNXIN_SCALED_LINEAR=1)
+          target_link_libraries(${LIBRARY_NAME} PRIVATE "${FLAGOS_XPUAPI_LIB}")
+        endif()
+      endif()
+    endif()
   endif()
 elseif(_flagos_is_iluvatar)
   # Iluvatar owns its runtime: backends/iluvatar_memory.h (no c10::cuda caching
@@ -630,22 +775,20 @@ elseif(_flagos_is_iluvatar)
   # libc10_cuda.so, so the wheel installs against a CPU torch.
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
   if(FLAGOS_BUILD_VENDOR)
-    # FLAGOS_ILUVATAR_KERNEL gates the m.impl subset in register.cc, mirroring
-    # FLAGOS_KUNLUNXIN_KERNEL: without the vendor kernels there is nothing to
-    # register on PrivateUse1. FlagGems stays primary -- its .inc is still
-    # included -- and the native .inc claims only the ops gen_vendor_confs.py
-    # routes to "iluvatar" (the FlagGems set minus its coverage).
     target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_ILUVATAR_KERNEL=1)
     target_include_directories(${LIBRARY_NAME} PRIVATE
         ${FLAGOS_ILUVATAR_VENDOR_INCLUDE_DIR})
     target_link_libraries(${LIBRARY_NAME} PRIVATE
         ${FLAGOS_ILUVATAR_CUDNN_LIB} ${FLAGOS_ILUVATAR_CUBLAS_LIB})
+    # The fused attention entry points are resolved with dlopen at first use
+    # (backends/iluvatar/fused_attention.h): libixattnbkd ships with CoreX 4.5.0
+    # but not with older SDKs, and a wheel that failed to import without it
+    # would trade every op for one. Only the loader is linked here.
+    target_link_libraries(${LIBRARY_NAME} PRIVATE ${CMAKE_DL_LIBS})
   endif()
 elseif(_flagos_is_musa)
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
   if(FLAGOS_BUILD_VENDOR)
-    # FLAGOS_MUSA_KERNEL gates the m.impl subset in register.cc, mirroring
-    # FLAGOS_GCU_KERNEL.
     target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_MUSA_KERNEL=1)
     # mudnn's headers and library both live in the MUSA toolkit, already on the
     # include path via cuda_runtime_compat. Nothing vendor-specific to stage: no
@@ -655,11 +798,28 @@ elseif(_flagos_is_musa)
     target_link_libraries(${LIBRARY_NAME} PRIVATE ${MUDNN_LIB} ${MURAND_LIB})
   endif()
 elseif(_flagos_is_bpu)
-  # Selects backends/bpu_memory.h and skips the generated PrivateUse1 op
-  # registrations: the BPU executes whole compiled graphs, so there is no per-op
-  # kernel to register and every aten call reaches cpu_fallback. Acceleration
-  # comes from the torch.compile backend instead.
+  # The operator layer (backends/bpu/bpu_oplib.cc) opens libdnn.so and
+  # libhbucp.so with dlopen rather than linking them: the board ships the
+  # libraries without headers, and a build host without them still links.
+  target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs} ${CMAKE_DL_LIBS})
+elseif(_flagos_is_cambricon)
+  # Cambricon MLU is native and FlagGems-primary, with CNNL as the vendor slot:
+  # aten/backends/cambricon/ will wrap CNNL directly over the cnrt runtime, so no
+  # tensor reaches the CUDA dispatch key and the generated boxing kernels are not
+  # built. The runtime dependency is libcnrt (via ${CUDA_RUNTIME_LIB} in
+  # ${_torch_fl_link_libs}).
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
+  if(FLAGOS_BUILD_VENDOR)
+    target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_CAMBRICON_KERNEL=1)
+    target_link_libraries(${LIBRARY_NAME} PRIVATE ${CNNL_LIB})
+    # libcnnl_extra carries the fused transformer ops. It is optional, and the
+    # attention kernel is gated on having it: without the macro the kernel is
+    # not compiled, so nothing references a symbol the toolkit lacks.
+    if(CNNL_EXTRA_LIB)
+      target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_CAMBRICON_CNNL_EXTRA=1)
+      target_link_libraries(${LIBRARY_NAME} PRIVATE ${CNNL_EXTRA_LIB})
+    endif()
+  endif()
   find_path(HOBOT_UCP_INCLUDE_DIR hb_ucp_sys.h
       PATHS ${HOBOT_INCLUDE_DIR} /usr/include/hobot)
   if(HOBOT_UCP_INCLUDE_DIR)
@@ -669,8 +829,6 @@ elseif(_flagos_is_bpu)
 elseif(_flagos_is_gcu)
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
   if(FLAGOS_BUILD_VENDOR)
-    # FLAGOS_GCU_KERNEL gates the m.impl subset in register.cc: without the
-    # topsaten kernels there is nothing to register on PrivateUse1.
     target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_GCU_KERNEL=1)
     target_include_directories(${LIBRARY_NAME} PRIVATE
         ${TOPSATEN_INCLUDE_DIRS})
@@ -685,8 +843,6 @@ elseif(_flagos_is_mps)
   # SDK, so there is no vendor toolkit to find.
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
   if(FLAGOS_BUILD_VENDOR)
-    # FLAGOS_MPS_KERNEL is not needed: register.cc gates the m.impl subset on
-    # USE_MPS alone, which the platform table sets for every mps build.
     find_library(METAL_FRAMEWORK Metal REQUIRED)
     find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
     # MPSNDArray/MPSNDArrayDescriptor (the offset-capable tensor description
@@ -716,6 +872,9 @@ if(_flagos_is_metax)
             "/opt/maca/lib64")
   if(MCBLAS_LIB)
     target_link_libraries(${LIBRARY_NAME} PRIVATE ${MCBLAS_LIB})
+    target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_HAS_MCBLAS=1)
+  elseif(FLAGOS_NATIVE_HOSTS AND FLAGOS_BUILD_VENDOR)
+    message(FATAL_ERROR "Native MetaX precision requires the MACA BLAS SDK")
   else()
     message(WARNING "mcblas not found, MetaX mm will fallback to naive kernel")
   endif()

@@ -6,16 +6,59 @@
 
 #include "fallback.h"
 
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#include <native_host/cuda_graph.h>
+#endif
+
+#include <ATen/core/op_registration/adaption.h>
 #include <ATen/native/CPUFallback.h>
 #include <flagos_env.h>
+#include <torch/library.h>
 
 namespace at::native::flagos {
 
+TORCH_LIBRARY_FRAGMENT(flagos, m) {
+  m.def("strict_host_routes(bool enabled) -> ()", [](bool enabled) {
+    SetStrictHostRoutes(enabled);
+  });
+  m.def("cpu_fallback_allowed() -> bool", &CpuFallbackAllowed);
+}
+
+// Unregistered NLL operators bypass the generated device checks. Once fallback
+// copies the arguments to CPU, a misplaced target or gradient is indistinguishable.
+static void CheckNllDevices(const c10::FunctionSchema& schema, const torch::jit::Stack& stack) {
+  const auto& name = schema.name();
+  const bool backward = name == "aten::nll_loss_backward" || name == "aten::nll_loss2d_backward";
+  if (!backward && name != "aten::nll_loss_forward" && name != "aten::nll_loss2d_forward") {
+    return;
+  }
+  const auto& args = schema.arguments();
+  const size_t self = backward ? 1 : 0;
+  std::optional<c10::Device> device = torch::jit::peek(stack, self, args.size()).toTensor().device();
+  for (size_t i = 0; i < args.size(); ++i) {
+    const auto& value = torch::jit::peek(stack, i, args.size());
+    if (i != self && value.isTensor()) {
+      c10::impl::check_and_update_common_device(
+          device, value.toTensor(), name.c_str(), args[i].name().c_str());
+    }
+  }
+}
+
 void cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  TORCH_CHECK(!c10::flagos::cuda_graph_capture_active(),
+              "CPU fallback is unavailable during CUDA Graph capture: ", op.schema());
+#endif
+  CheckNllDevices(op.schema(), *stack);
+  TORCH_CHECK(CpuFallbackAllowed(),
+              "native FlagGems hosts do not permit CPU fallback: ", op.schema());
   static const bool log_enabled = LogEnabled("fallback");
   if (log_enabled) {
-    fprintf(stderr, "[flagos cpu_fallback] %s\n",
-            op.schema().name().c_str());
+    const auto& schema = op.schema();
+    const auto name = schema.overload_name().empty()
+        ? schema.name()
+        : schema.name() + "." + schema.overload_name();
+    fprintf(stderr, "[flagos cpu_fallback] %s\n", name.c_str());
   }
   at::native::cpu_fallback(op, stack);
 }

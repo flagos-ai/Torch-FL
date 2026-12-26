@@ -40,6 +40,7 @@ def test_hook_clears_legacy_vendor_core_for_build_and_later_steps(tmp_path):
     script = r"""
 set -euo pipefail
 source "$1/.github/scripts/lib/set_env_common.sh"
+pip_retry() { echo "$*"; }
 build_flagos_inplace() {
   test -z "$FLAGOS_VENDOR_TORCH_LIB"
   test -z "$FLAGOS_VENDOR_TORCH_VERSION"
@@ -60,6 +61,10 @@ source "$2"
             FLAGTREE_VERSION_iluvatar="test-tree",
             FLAGTREE_INDEX_URL_DEFAULT="https://example.invalid/tree",
             FLAGGEMS_VERSION_DEFAULT="test-gems",
+            FLAGCX_VERSION_iluvatar="test-cx",
+            TORCH_FL_FLAGCX_VERSION="",
+            TORCH_FL_FLAGGEMS_INDEX_URL="",
+            TORCH_FL_CPU_TORCH_WHEELHOUSE="",
             FLAGOS_WHEEL_ROOT_DEFAULT="https://example.invalid",
             PIP_CONSTRAINT="checkout-constraints",
             LIBRARY_PATH="",
@@ -71,7 +76,14 @@ source "$2"
     )
     assert done.returncode == 0, done.stderr
     assert "CPU-core-build" in done.stdout
+    assert "--index-url https://example.invalid/tree flagcx===test-cx" in done.stdout
     rows = github_env.read_text().splitlines()
+    assert "TORCH_FL_FLAGTREE_VERSION=test-tree" in rows
+    assert "TORCH_FL_FLAGGEMS_VERSION=test-gems" in rows
+    assert not any(
+        row.startswith(("FLAGTREE_VERSION=", "FLAGGEMS_VERSION=")) for row in rows
+    )
+    assert "FLAGCX_TORCH_BACKEND=flagos" in rows
     assert "FLAGOS_VENDOR_TORCH_LIB=" in rows
     assert "FLAGOS_VENDOR_TORCH_VERSION=" in rows
 
@@ -127,11 +139,13 @@ def test_matching_baseline_needs_no_download_or_install(tmp_path):
 
 
 def test_changed_flagtree_replaces_the_complete_triton_provider(tmp_path):
+    # The unproxied-route probe is no longer this helper's job: it lives in the
+    # shared install_flagtree, which every platform calls, so the helper drops
+    # its own call. This stub records installs, not routes.
     done, calls = provision(tmp_path, tree_matches=False)
     assert done.returncode == 0, done.stderr
     assert calls == [
         "-m pip uninstall -y flagtree triton triton_kernels",
-        "route https://example.invalid/tree",
         "tree new+iluvatar",
         "-m pip check",
     ]
@@ -141,7 +155,6 @@ def test_changed_gems_preserves_the_compiler_and_cpu_torch(tmp_path):
     done, calls = provision(tmp_path, gems_matches=False)
     assert done.returncode == 0, done.stderr
     assert calls == [
-        "route https://example.invalid/gems",
         "gems new-gems",
         "-m pip check",
     ]

@@ -50,18 +50,7 @@ import torch_fl
 
 DEVICE = "flagos:0"
 
-pytestmark = [
-    pytest.mark.flaggems,
-    pytest.mark.main_ops,
-    pytest.mark.skip(
-        reason="MetaX SDPA has no vendor kernel yet, and the FlagGems arm does "
-        "not compile its _attn_fwd on this stack: Triton rejects the fp32 "
-        "tl.dot in flag_gems/ops/attention.py with 'Input shapes should have "
-        "M >= 1, N >= 1 and K >= 16', which fails the probe for every case "
-        "rather than the one (run 40256656989). Re-enable when either the "
-        "vendor op lands or the FlagGems kernel compiles here."
-    ),
-]
+pytestmark = [pytest.mark.flaggems, pytest.mark.main_ops]
 
 
 def _active_conf() -> str:
@@ -69,7 +58,7 @@ def _active_conf() -> str:
 
 
 def _require_metax_flaggems() -> None:
-    """Skip unless this is a MetaX boxing build with a usable FlagGems runtime."""
+    """Skip unless this is a MetaX wheel with a usable FlagGems runtime."""
     if not _active_conf().endswith("backends_metax.conf"):
         pytest.skip(
             "the MetaX SDPA route is stated in backends_metax.conf; this "
@@ -149,8 +138,8 @@ _SDPA_ORACLE = (
 # is in the probe because `FlagGemsEligible` admits it, and each bound the
 # widening touched is pinned from both sides -- `head_dim8` and `head_dim256`
 # are the first values outside the head-dim bounds, `float32` is the dtype the
-# kernel raises on, and `masked_seq512` is the sequence below the one floor the
-# widening kept.
+# route's own clause refuses before a kernel is reached, and `masked_seq512` is
+# the sequence below the one floor the widening kept.
 #
 # The `mask*` cases below it are the other side of the same clause: each supplies
 # a mask a *caller* may legitimately pass and that the route must refuse. The
@@ -173,7 +162,7 @@ _SDPA_CASES = (
     "        for _ in range(3))\n"
     "def key_row(n):\n"
     "    row = torch.ones(1, 1, 1, n, device=DEVICE, dtype=torch.bool)\n"
-    "    row[..., -128:] = False\n"
+    "    row[..., -128:].fill_(False)\n"
     "    return row\n"
     'run_case("masked", joint_masked, {"attn_mask": key_row(1024)})\n'
     'run_case("head_dim64", lambda: tuple(\n'
@@ -220,7 +209,7 @@ _SDPA_CASES_EXPECTED = {
     "head_dim64": (1, "head_dim 64, inside the route's head_dim bounds"),
     "seq512": (1, "seq 512, which the route no longer floors"),
     "float16": (1, "fp16, the second dtype the route was measured on"),
-    "float32": (0, "float32, whose tile the kernel reports OutOfResources on"),
+    "float32": (0, "float32, which the route's dtype clause rejects in C++"),
     "rank2": (0, "2-D input, and the route requires the 4-D call form"),
     "head_dim8": (0, "head_dim 8, under the 16 a tile's BLOCK_N bottoms out at"),
     "head_dim256": (0, "head_dim 256, over the 128 whose tile still fits"),
@@ -300,7 +289,7 @@ def sdpa_shipped():
 def sdpa_switched_off():
     """The same cases with the documented runtime switch set."""
     _require_metax_flaggems()
-    result = _run_sdpa_cases({"FLAGOS_OP_scaled_dot_product_attention": "cuda"})
+    result = _run_sdpa_cases({"FLAGOS_OP_scaled_dot_product_attention": "none"})
     assert result.returncode == 0, f"sdpa probe failed\n{result.stderr}"
     return _sdpa_report(result)
 
@@ -361,8 +350,8 @@ class TestMetaXSdpaRoute:
             "admitted cases may reach it, and only with their own q, k, v"
         )
 
-    def test_off_switch_returns_every_call_to_the_boxing_route(self, sdpa_switched_off):
-        """``FLAGOS_OP_scaled_dot_product_attention=cuda`` is the whole switch.
+    def test_off_switch_uses_the_aten_composite(self, sdpa_switched_off):
+        """``FLAGOS_OP_scaled_dot_product_attention=none`` is the whole switch.
 
         The same conf is in use in both arms -- only this variable differs -- so
         this is also the check that the eligible case's route came from the conf

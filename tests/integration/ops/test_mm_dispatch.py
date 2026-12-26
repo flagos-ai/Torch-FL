@@ -33,10 +33,10 @@ import torch
 import torch_fl  # noqa: F401
 
 from backend_conf import (
+    _OVERRIDE_UNSERVED,
     override_is_logged,
     routed_backend,
     routed_backend_or_none,
-    _OVERRIDE_UNSERVED,
 )
 
 
@@ -138,23 +138,6 @@ class TestMmDispatch:
         assert ret.data_ptr() == out.data_ptr()
         assert out.shape == (64, 32)
 
-    @pytest.mark.cuda
-    def test_mm_matches_cuda_ref(self, cuda_ref):
-        """flagos mm result must match CUDA reference."""
-        if cuda_ref is None:
-            pytest.skip("CUDA not available for reference")
-        a_cuda, b_cuda, ref = cuda_ref
-        a = a_cuda.to(DEVICE)
-        b = b_cuda.to(DEVICE)
-        out = torch.mm(a, b)
-        torch.testing.assert_close(
-            out.cpu(),
-            ref.cpu(),
-            rtol=1e-3,
-            atol=1e-3,
-            msg="mm result on flagos differs from CUDA reference",
-        )
-
     @pytest.mark.anyplatform
     def test_mm_non_contiguous(self):
         torch.manual_seed(2)
@@ -193,6 +176,8 @@ class TestMmDispatchLog:
     @pytest.mark.flaggems_python
     def test_dispatch_log_flaggems_python(self):
         """FLAGOS_OP_mm=flaggems_python routes mm to flagos_python backend."""
+        if not override_is_logged("mm", "flaggems_python"):
+            pytest.skip(_OVERRIDE_UNSERVED)
         result = _run_mm_subprocess(
             {"FLAGOS_LOG": "dispatch", "FLAGOS_OP_mm": "flaggems_python"},
             check=False,
@@ -206,14 +191,8 @@ class TestMmDispatchLog:
     def test_dispatch_log_flaggems_runtime(self):
         """With the FlagGems runtime path available, mm keeps the route its conf selects.
 
-        ``FLAGOS_USE_FLAGGEMS`` no longer selects a conf, so on a platform whose
-        conf keeps mm on the vendor kernel (DCU and PPU route it there -- DCU's
-        FlagGems mm kernel hangs on the HCU backend, FlagGems issue #6227, and
-        FlagGems' mm passes a matmul kwarg the PPU Triton rejects -- and GCU,
-        whose matmul overloads are in its gap set) the FlagGems route this case
-        is named for does not exist and there is nothing to assert. Skips
-        instead of failing, so the case stays honest on the platforms where the
-        conf does route mm to FlagGems.
+        The test exercises the default FlagGems route on platforms that select
+        it. Platform-specific routing exceptions have their own checks.
         """
         if routed_backend_or_none("mm") != "flagos_python":
             pytest.skip("mm does not route through FlagGems on this platform")
@@ -221,25 +200,6 @@ class TestMmDispatchLog:
         expected = routed_backend("mm")
         assert f"[flagos dispatch] mm -> {expected}" in result.stderr, (
             f"Expected {expected} dispatch log, got:\n{result.stderr}"
-        )
-
-    @pytest.mark.cuda
-    @pytest.mark.main_ops
-    def test_dispatch_log_cuda_override(self):
-        """FLAGOS_OP_mm=cuda overrides to cuda backend."""
-        if not (
-            override_is_logged("mm", "boxing")
-            or override_is_logged("mm", "flaggems_python")
-        ):
-            pytest.skip(_OVERRIDE_UNSERVED)
-        result = _run_mm_subprocess(
-            {"FLAGOS_LOG": "dispatch", "FLAGOS_OP_mm": "cuda"}, check=False
-        )
-        # check=False: this asserts the route the override selects, not that
-        # the kernel runs -- an unserved route leaves the op unregistered when
-        # the conf hands it to cpu_fallback, so the call fails after the line.
-        assert "[flagos dispatch] mm -> boxing" in result.stderr, (
-            f"Expected cuda dispatch log, got:\n{result.stderr}"
         )
 
     @pytest.mark.ascend
@@ -274,17 +234,6 @@ class TestMmDispatchLog:
             f"Expected mm.out -> {expected} dispatch log, got:\n{result.stderr}"
         )
 
-    @pytest.mark.cuda
-    def test_dispatch_log_mm_out_cuda_override(self):
-        """FLAGOS_OP_mm__out=cuda overrides mm.out to cuda."""
-        result = _run_mm_subprocess(
-            {"FLAGOS_LOG": "dispatch", "FLAGOS_OP_mm__out": "cuda"},
-            use_out=True,
-        )
-        assert "[flagos dispatch] mm.out -> boxing" in result.stderr, (
-            f"Expected cuda dispatch log, got:\n{result.stderr}"
-        )
-
     @pytest.mark.ascend
     def test_dispatch_log_mm_out_ascend_override(self):
         """FLAGOS_OP_mm__out=ascend overrides mm.out to ascend."""
@@ -314,3 +263,68 @@ class TestMmAscendDispatch:
             use_out=True,
         )
         assert result.returncode == 0
+
+
+@pytest.mark.main_ops
+@pytest.mark.metax_runtime
+def test_metax_tf32_switch_changes_ordinary_matrix_products():
+    gen = torch.Generator().manual_seed(0)
+    a = torch.randn(64, 128, generator=gen)
+    b = torch.randn(128, 32, generator=gen)
+    x, y = a.to(DEVICE), b.to(DEVICE)
+    bias = torch.zeros(32, device=DEVICE)
+    ref = a.double() @ b.double()
+    previous = torch.backends.cuda.matmul.allow_tf32
+    try:
+        for enabled in (False, True, False):
+            torch.backends.cuda.matmul.allow_tf32 = enabled
+            for actual in (
+                torch.mm(x, y),
+                torch.bmm(x[None], y[None])[0],
+                torch.matmul(x, y),
+                torch.addmm(bias, x, y),
+            ):
+                error = (actual.cpu().double() - ref).norm() / ref.norm()
+                if enabled:
+                    assert 1e-5 < error < 1e-3
+                else:
+                    assert error < 1e-5
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous
+
+
+@pytest.mark.dcu
+@pytest.mark.main_ops
+@pytest.mark.parametrize(
+    "rows,k,seed,left_stride,right_stride",
+    [
+        (512, 8192, 10178000, (8192, 1), (1, 128)),
+        (1, 3145728, 10186000, (48, 1), (1, 48)),
+    ],
+)
+def test_hygon_long_addmm_precision(rows, k, seed, left_stride, right_stride):
+    def samples(size, offset):
+        gen = torch.Generator().manual_seed(seed + offset)
+        return torch.empty(size, dtype=torch.float32).normal_(0, 0.25, generator=gen)
+
+    bias = samples(1, 1)
+    left = samples(rows * k, 2)
+    right = samples(k, 3)
+
+    def operands(device):
+        return (
+            bias.to(device),
+            left.to(device).as_strided((rows, k), left_stride),
+            right.to(device).as_strided((k, 1), right_stride),
+        )
+
+    cpu = operands("cpu")
+    args = operands(DEVICE)
+    assert args[1].stride() == left_stride and args[2].stride() == right_stride
+    actual = torch.addmm(*args)
+    assert actual.device == args[0].device and actual.dtype == torch.float32
+    # The long scalar dot loses significant digits even in CPU FP32.
+    reference = torch.addmm(*(t.double() for t in cpu)).float()
+    torch.testing.assert_close(actual.cpu(), reference, rtol=0, atol=0)
+    if rows > 1:
+        torch.testing.assert_close(actual.cpu(), torch.addmm(*cpu))

@@ -17,18 +17,15 @@ ProcessGroupFlagOS — a transparent ProcessGroup backend for flagos (PrivateUse
 
 Architecture
 ------------
-flagos tensors share physical GPU memory with CUDA tensors. This ProcessGroup
-wraps an underlying comm backend (FlagCX if available, otherwise NCCL/HCCL)
-and converts privateuseone tensors to the backend's expected device view inside
-each collective virtual method. The Work objects returned are from the inner
+This ProcessGroup wraps an underlying communication backend and converts
+privateuseone tensors to the backend's expected device view when needed. The Work objects returned are from the inner
 backend, so callers (including the DDP Reducer) get properly typed futures.
 
 Vendor selection is table-driven by GEMS_VENDOR (see ``_VENDOR_PROFILES``).
-For every vendor the inner-backend priority is FlagCX first, then the vendor's
-native backend (NCCL for CUDA-ABI vendors, HCCL for Ascend, MCCL for MUSA), and
-finally a host-staged gloo backend, which needs no vendor library at all but pays
-a device->host->device copy per collective (``_try_build_staged_gloo``). Set
-``FLAGOS_DIST_STAGED_GLOO=0`` to decline that last tier and fail loudly instead.
+The general order is FlagCX, a vendor-native backend where available, and
+host-staged gloo. Ascend uses FlagCX with its CANN adaptor or host-staged
+gloo. Host staging copies each operand through host memory. Set
+``FLAGOS_DIST_STAGED_GLOO=0`` to disable that fallback.
 
 Gloo requests
     ``"flagos"`` has to be asked for by name, and not every caller does.
@@ -64,6 +61,7 @@ Device-scoped vendors
 """
 
 import functools
+import sys
 import os
 import warnings
 
@@ -71,14 +69,14 @@ import torch
 import torch.distributed as dist
 from torch._C import _distributed_c10d as _c10d
 
-from torch_fl import _env
+from torch_fl import _env, _platform
 
 
 # ---------------------------------------------------------------------------
 # Vendor profiles
 #
 # GEMS_VENDOR selects the hardware backend (see torch_fl/__init__.py
-# _patch_flaggems_codegen_config). Each vendor differs in three comm-relevant
+# compat.flaggems.runtime.configure_vendor). Each vendor differs in three comm-relevant
 # ways, captured here so _build_inner stays table-driven — adding a new vendor
 # means adding one row, not editing branch logic:
 #
@@ -138,18 +136,9 @@ _VENDOR_PROFILES = {
     # a vendor-adapted libnccl.so.2 and its torch wheel is a real CUDA build, so
     # ProcessGroupNCCL works on the zero-copy cuda view unchanged.
     "thead": _VendorProfile("cuda", "_flagos_to_cuda_view", "_try_build_nccl"),
-    # Hygon DCU (DTK). torch is a hipified CUDA build, so flagos IS a cuda alias
-    # and the zero-copy view applies unchanged. Its ProcessGroupNCCL is RCCL
-    # under the hood (dist.is_nccl_available() True, torch.cuda.nccl.version()
-    # -> (2, 22, 3)); measured working for all_reduce / broadcast / all_gather /
-    # all_gather_into_tensor / reduce_scatter_tensor and DDP on 2 cards.
     "hygon": _VendorProfile("cuda", "_flagos_to_cuda_view", "_try_build_nccl"),
-    # Ascend: flagos is NOT a cuda alias; native fallback is HCCL. No flagos->npu
-    # view exists, so the HCCL fallback stays unreachable, but FlagCX's cann
-    # adaptor takes flagos tensors as-is (it only needs data_ptr(), and flagos
-    # memory here is plain aclrtMalloc device memory) -- measured working for
-    # allreduce/broadcast/all_gather/reduce_scatter/barrier on 2x910.
-    "ascend": _VendorProfile("cann", None, "_try_build_hccl", flagcx_native=True),
+    # The FlagCX CANN adaptor accepts flagos storage directly.
+    "ascend": _VendorProfile("cann", None, None, flagcx_native=True),
     # Enflame GCU: the torch-fl-compatible FlagCX build registers for device
     # "flagos" and consumes privateuseone tensors directly. There is no native
     # fallback: ECCL is reached only through FlagCX, with no separate
@@ -227,7 +216,7 @@ def is_cuda_alias_vendor(vendor: str) -> bool:
 # (torch_gcu, torch_txda), which on a flagos-only host either pulls in a second,
 # foreign PrivateUse1 provider or fails outright. The two halves of the switch
 # therefore have to agree, and this is the half torch_fl can supply.
-_FLAGCX_FLAGOS_VENDORS = ("enflame", "tsingmicro")
+_FLAGCX_FLAGOS_VENDORS = ("ascend", "enflame", "tsingmicro")
 
 
 def _configure_flagcx_torch_backend(vendor: str) -> None:
@@ -293,15 +282,126 @@ def _stage_to_host(obj, staged):
     return obj
 
 
-def _completed_work():
+def _completed_work(result=None):
     """A Work object for a collective this process already finished itself.
 
     The staging copy-back happens before the caller sees the Work, so the Work
     only has to be waitable; c10d's future-backed Work is exactly that.
     """
     future = torch.futures.Future()
-    future.set_result(None)
+    future.set_result(result)
     return _c10d._create_work_from_future(future)
+
+
+class _SingleRankCollectives:
+    """Single-rank collectives over the caller's tensors and device streams."""
+
+    def __init__(self, store, timeout):
+        # c10d uses this backend for the group name and store identity.
+        self.c10d_backend = (
+            dist.ProcessGroupGloo(store, 0, 1)
+            if timeout is None
+            else dist.ProcessGroupGloo(store, 0, 1, timeout=timeout)
+        )
+
+    @staticmethod
+    @torch.no_grad()
+    def _copy(outputs, inputs):
+        devices = set()
+        for output, source in zip(outputs, inputs, strict=True):
+            if (
+                output.device != source.device
+                or output.dtype != source.dtype
+                or output.numel() != source.numel()
+            ):
+                raise RuntimeError("single-rank collective requires matching buffers")
+            if output is not source:
+                output.copy_(source.reshape(output.shape))
+            if output.device.type in _HOST_STAGED_TYPES:
+                devices.add(output.device)
+        for device in devices:
+            torch.accelerator.synchronize(device)
+        return _completed_work(outputs)
+
+    @staticmethod
+    def _check_reduction(opts):
+        operation = getattr(opts.reduceOp, "op", opts.reduceOp)
+        if operation == dist.ReduceOp.PREMUL_SUM:
+            raise NotImplementedError("single-rank PREMUL_SUM is unsupported")
+
+    @staticmethod
+    def _check_root(opts):
+        if opts.rootRank != 0:
+            raise ValueError("single-rank collective requires root rank 0")
+
+    def allreduce(self, tensors, opts):
+        self._check_reduction(opts)
+        return self._copy(tensors, tensors)
+
+    allreduce_coalesced = allreduce
+
+    def reduce(self, tensors, opts):
+        self._check_root(opts)
+        return self.allreduce(tensors, opts)
+
+    def broadcast(self, tensors, opts):
+        self._check_root(opts)
+        if not 0 <= opts.rootTensor < len(tensors):
+            raise ValueError("invalid single-rank broadcast root tensor")
+        return self._copy(tensors, [tensors[opts.rootTensor]] * len(tensors))
+
+    def allgather(self, output_tensors, input_tensors, opts):
+        outputs = [self._one(group) for group in output_tensors]
+        return self._copy(outputs, input_tensors)
+
+    def allgather_coalesced(self, output_tensors, input_tensors, opts):
+        return self._copy(self._one(output_tensors), input_tensors)
+
+    def allgather_into_tensor_coalesced(self, output_tensors, input_tensors, opts):
+        return self._copy(output_tensors, input_tensors)
+
+    def _allgather_base(self, output, source, opts):
+        return self._copy([output], [source])
+
+    alltoall = allgather_into_tensor_coalesced
+
+    def gather(self, output_tensors, input_tensors, opts):
+        self._check_root(opts)
+        return self.allgather(output_tensors, input_tensors, opts)
+
+    def _reduce_scatter_base(self, output, source, opts):
+        self._check_reduction(opts)
+        return self._allgather_base(output, source, opts)
+
+    def reduce_scatter_tensor_coalesced(self, output_tensors, input_tensors, opts):
+        self._check_reduction(opts)
+        return self._copy(output_tensors, input_tensors)
+
+    def reduce_scatter(self, output_tensors, input_tensors, opts):
+        self._check_reduction(opts)
+        return self._copy(output_tensors, [self._one(group) for group in input_tensors])
+
+    def scatter(self, output_tensors, input_tensors, opts):
+        self._check_root(opts)
+        return self._copy(output_tensors, [self._one(group) for group in input_tensors])
+
+    def alltoall_base(self, output, source, output_splits, input_splits, opts):
+        if (output_splits and output_splits != [output.size(0)]) or (
+            input_splits and input_splits != [source.size(0)]
+        ):
+            raise RuntimeError("single-rank all-to-all requires one full split")
+        return self._allgather_base(output, source, opts)
+
+    def barrier(self, opts):
+        for device in opts.device_ids or (None,):
+            torch.accelerator.synchronize(device)
+        return _completed_work()
+
+    @staticmethod
+    def _one(tensors):
+        if len(tensors) != 1:
+            raise RuntimeError("expected a single-rank collective buffer")
+        return tensors[0]
 
 
 def _allgather_into_tensor_coalesced(group, output_tensors, input_tensors, opts):
@@ -331,6 +431,19 @@ _GLOO_SYNTHESISED_OPS = {
     "allgather_into_tensor_coalesced": _allgather_into_tensor_coalesced,
     "reduce_scatter_tensor_coalesced": _reduce_scatter_tensor_coalesced,
 }
+
+
+def _dynamo_disable(func):
+    """Prevent TorchDynamo from tracing into ProcessGroupFlagOS transport methods.
+
+    Dynamo's ``ProcessGroupVariable.is_process_group`` checks exact ``type()``
+    against ``c10d.ProcessGroup``, so a Python ``ProcessGroup`` subclass outside
+    ``torch.distributed`` would otherwise receive an eval-frame hook when called
+    from skipped FSDP runtime hooks -- splitting host-staged or view-converted
+    collectives across graph breaks and compiling internal staging copies.
+    """
+    disable = getattr(getattr(torch, "_dynamo", None), "disable", None)
+    return disable(func) if callable(disable) else func
 
 
 class _HostStagedGloo:
@@ -378,6 +491,7 @@ class _HostStagedGloo:
             return op
         return functools.partial(self._run, op)
 
+    @_dynamo_disable
     def _run(self, op, *args, **kwargs):
         staged = []
         host_args = _stage_to_host(args, staged)
@@ -398,6 +512,88 @@ class _HostStagedGloo:
 _STAGED_GLOO_WARNED = False
 
 
+class _FlagCXCollectives(_HostStagedGloo):
+    """Use FlagCX for device buffers and Gloo for other c10d operations."""
+
+    def __init__(self, group, device_ops):
+        super().__init__(group)
+        self.device_ops = device_ops
+
+    def name(self):
+        return "flagcx"
+
+    _get_backend_name = name
+
+    def _run(self, op, *args, **kwargs):
+        if not _env.flag("FLAGOS_DIST_STAGED_GLOO", True):
+            raise RuntimeError("This FlagCX operation requires host-staged Gloo")
+        return super()._run(op, *args, **kwargs)
+
+    def _inplace(self, operation, method, tensors, opts):
+        if len(tensors) != 1 or tensors[0].device.type not in _HOST_STAGED_TYPES:
+            return self.__getattr__(method)(tensors, opts)
+        self.device_ops.run(operation, tensors[0], tensors[0], opts)
+        return _completed_work(tensors)
+
+    def allreduce(self, tensors, opts):
+        return self._inplace("AllReduce", "allreduce", tensors, opts)
+
+    def broadcast(self, tensors, opts):
+        return self._inplace("Broadcast", "broadcast", tensors, opts)
+
+    def reduce(self, tensors, opts):
+        return self._inplace("Reduce", "reduce", tensors, opts)
+
+    def _allgather_base(self, output, source, opts):
+        if source.device.type not in _HOST_STAGED_TYPES:
+            return self.group._allgather_base(output, source, opts)
+        self.device_ops.run("AllGather", source, output, opts)
+        return _completed_work([output])
+
+    def _reduce_scatter_base(self, output, source, opts):
+        if source.device.type not in _HOST_STAGED_TYPES:
+            return self.group._reduce_scatter_base(output, source, opts)
+        self.device_ops.run("ReduceScatter", source, output, opts)
+        return _completed_work([output])
+
+    def _coalesced_tensors(
+        self, method, host_method, output_tensors, input_tensors, opts
+    ):
+        if len(output_tensors) != len(input_tensors):
+            raise RuntimeError(
+                "coalesced collective requires matching output and input tensor counts"
+            )
+        if not any(
+            tensor.device.type in _HOST_STAGED_TYPES for tensor in input_tensors
+        ):
+            return self.__getattr__(host_method)(output_tensors, input_tensors, opts)
+        works = [
+            method(output, source, opts)
+            for output, source in zip(output_tensors, input_tensors, strict=True)
+        ]
+        for work in works:
+            work.wait()
+        return _completed_work(output_tensors)
+
+    def allgather_into_tensor_coalesced(self, output_tensors, input_tensors, opts):
+        return self._coalesced_tensors(
+            self._allgather_base,
+            "allgather_into_tensor_coalesced",
+            output_tensors,
+            input_tensors,
+            opts,
+        )
+
+    def reduce_scatter_tensor_coalesced(self, output_tensors, input_tensors, opts):
+        return self._coalesced_tensors(
+            self._reduce_scatter_base,
+            "reduce_scatter_tensor_coalesced",
+            output_tensors,
+            input_tensors,
+            opts,
+        )
+
+
 def _warn_staged_gloo() -> None:
     """Report that collectives are being staged through host memory.
 
@@ -410,7 +606,7 @@ def _warn_staged_gloo() -> None:
         return
     _STAGED_GLOO_WARNED = True
     warnings.warn(
-        "[ProcessGroupFlagOS] no vendor communicator (FlagCX/NCCL/HCCL/MCCL) is "
+        "[ProcessGroupFlagOS] no vendor communicator is "
         "available; falling back to host-staged gloo. Collectives still run, but "
         "every flagos operand is copied device->host->device. Set "
         "FLAGOS_DIST_STAGED_GLOO=0 to make this an error instead."
@@ -426,10 +622,10 @@ def _warn_staged_gloo() -> None:
 # folklore: FlagCX creates its comm stream lazily on whatever device is current
 # (``getStreamByIndex`` runs *before* ``initComm`` binds the tensor's device) and
 # caches it for the life of the process, so a wrong first binding poisons the
-# communicator -- operations then no-op or produce zeros. Enflame GCU and
-# TsingMicro both behave this way. The remaining profiles either bind the device
+# communicator -- operations then no-op or produce zeros. Ascend, Enflame GCU and
+# TsingMicro behave this way. The remaining profiles either bind the device
 # inside the backend or keep no per-device stream state to poison.
-_DEVICE_SCOPED_VENDORS = ("enflame", "tsingmicro")
+_DEVICE_SCOPED_VENDORS = ("ascend", "enflame", "tsingmicro")
 
 
 def _device_scoped_guard(func):
@@ -491,7 +687,7 @@ def _device_scoped_guard(func):
         finally:
             _C._set_device(prev)
 
-    return wrapper
+    return _dynamo_disable(wrapper)
 
 
 # ---------------------------------------------------------------------------
@@ -516,11 +712,6 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         super().__init__(rank, world_size)
         self._store = store
         self._timeout = timeout
-        # Why the native NCCL fallback declined, filled in by _load_nccl_extension
-        # so the "no suitable inner backend" error can carry the real cause
-        # instead of leaving the user with a bare NoneType failure. None until
-        # that path runs.
-        self._nccl_skip_reason = None
         self._view_fn = self._build_inner(store, rank, world_size, timeout)
         self._register_inner_backend()
 
@@ -552,7 +743,12 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         # wraps (see its c10d_backend property).
         inner = getattr(inner, "c10d_backend", inner)
         try:
-            device = torch.device("privateuseone", max(torch.cuda.current_device(), 0))
+            index = (
+                torch.accelerator.current_device_index()
+                if _platform.build_info().uses_nvidia_sdk
+                else torch.cuda.current_device()
+            )
+            device = torch.device("privateuseone", max(index, 0))
             self._register_backend(device, dist.ProcessGroup.BackendType.CUSTOM, inner)
         except Exception:  # noqa: BLE001  - never block PG creation on this
             pass
@@ -560,26 +756,31 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
     def _build_inner(self, store, rank, world_size, timeout):
         """Create the inner backend and return the view-conversion function.
 
-        Table-driven by GEMS_VENDOR (see _VENDOR_PROFILES). For every vendor the
-        priority is: FlagCX (heterogeneous unified comm) first, then the vendor's
-        native backend (NCCL / HCCL / MCCL), then host-staged gloo. The returned
+        Table-driven by GEMS_VENDOR (see _VENDOR_PROFILES). An NVIDIA Native Host
+        group uses local device copies at size one and FlagCX at larger sizes.
+        Other builds try FlagCX, the vendor's native backend, then staged gloo. The returned
         callable maps a flagos (privateuseone) tensor to the physical device view
         the chosen inner backend expects; it is the identity for tensors already
         off flagos, and None for the staged tier, which converts operands itself.
         """
         vendor = os.environ.get("GEMS_VENDOR", _DEFAULT_VENDOR)
         prof = _get_profile(vendor)
+        independent_nvidia = _platform.build_info().uses_nvidia_sdk
+
+        if independent_nvidia and world_size == 1:
+            self._inner = _SingleRankCollectives(store, timeout)
+            return None
 
         # --- Try FlagCX first (heterogeneous unified comm) ---
-        # FlagCX self-registers the "flagcx" backend for prof.flagcx_dev on
-        # ``import flagcx`` (Backend.register_backend, extended_api=True). Its
-        # ProcessGroup is created via createFlagcxBackend(opts, extra), NOT a
-        # plain (store, rank, world_size) ctor, so we build the
-        # _DistributedBackendOptions the same way c10d does.
         if self._try_build_flagcx(store, rank, world_size, timeout):
+            if isinstance(self._inner, _FlagCXCollectives):
+                return None
             return self._resolve_view(prof, vendor, backend="flagcx")
 
-        # --- Native vendor backend fallback (NCCL / HCCL) ---
+        if independent_nvidia:
+            raise RuntimeError("Multi-rank NVIDIA Native Host groups require FlagCX")
+
+        # --- Native vendor backend fallback ---
         if prof.native is not None:
             native_fn = getattr(self, prof.native)
             if native_fn(store, rank, world_size, timeout):
@@ -594,16 +795,12 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
 
         # getattr because the unit tests drive _build_inner on __new__ instances
         # that never ran __init__ (see tests/unit/test_vendor_routing.py).
-        reason = getattr(self, "_nccl_skip_reason", None)
         staged_reason = getattr(self, "_staged_skip_reason", None)
         raise RuntimeError(
             f"ProcessGroupFlagOS: no suitable inner backend for "
-            f"GEMS_VENDOR={vendor!r}. Install/import flagcx (heterogeneous), or "
-            f"provide the vendor-native backend "
-            f"({'none wired' if prof.native is None else prof.native}). For a "
-            f"CPU-only torch wheel + external libtorch_cuda, build the "
-            f"_flagos_nccl extension (torch_fl/comm/_nccl_ext/build.py)."
-            + (f"\nNative NCCL fallback unavailable: {reason}." if reason else "")
+            f"GEMS_VENDOR={vendor!r}. Native fallback: {prof.native or 'none wired'}. "
+            "Install the FlagCX runtime or "
+            "enable host-staged Gloo."
             + (
                 f"\nHost-staged gloo unavailable: {staged_reason}."
                 if staged_reason
@@ -633,7 +830,7 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
                 f"backend {backend!r}, but no flagos->device view is implemented "
                 f"for it (flagos tensors are not a zero-copy alias of "
                 f"'{prof.flagcx_dev}'). Implement the corresponding "
-                f"_flagos_to_*_view in torch_fl/csrc/module.cc, or use a FlagCX "
+                f"_flagos_to_*_view in csrc/bindings/module.cc, or use a FlagCX "
                 f"adaptor that consumes privateuseone tensors natively."
             )
         import torch_fl._C as _C
@@ -651,136 +848,56 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
     # ------------------------------------------------------------------
 
     def _try_build_nccl(self, store, rank, world_size, timeout) -> bool:
-        """Build a ProcessGroupNCCL (native binding, else _flagos_nccl ext).
+        """Build a ProcessGroupNCCL from an existing binding.
 
         Returns True and sets self._inner on success. Covers all CUDA-ABI
         vendors (nvidia/metax/iluvatar/du/thead).
         """
         nccl_cls = getattr(torch.distributed, "ProcessGroupNCCL", None)
         if nccl_cls is not None:
+
+            class FlagOSProcessGroupNCCL(nccl_cls):
+                def eager_connect_single_device(self, device):
+                    # Keep the concrete NCCL binding for c10d's subgroup APIs.
+                    if device.type in _HOST_STAGED_TYPES:
+                        device = torch.device("cuda", device.index)
+                    return super().eager_connect_single_device(device)
+
             opts = nccl_cls.Options()
             if timeout is not None:
                 opts._timeout = timeout
-            self._inner = nccl_cls(store, rank, world_size, opts)
+            self._inner = FlagOSProcessGroupNCCL(store, rank, world_size, opts)
             return True
 
-        # A CPU-only torch wheel does not expose ProcessGroupNCCL (built without
-        # USE_C10D_NCCL), but an externally preloaded libtorch_cuda.so still
-        # carries the full NCCL backend. The _flagos_nccl extension constructs
-        # one and returns it as a c10d.Backend (see torch_fl/comm/_nccl_ext/).
-        ext = self._load_nccl_extension()
-        if ext is None:
-            return False
-        timeout_ms = 0
-        if timeout is not None:
-            timeout_ms = (
-                int(timeout.total_seconds() * 1000)
-                if hasattr(timeout, "total_seconds")
-                else int(timeout)
-            )
-        self._inner = ext.make_nccl_backend(store, rank, world_size, timeout_ms, False)
-        return True
-
-    def _load_nccl_extension(self):
-        """Return the _flagos_nccl extension module, or None when unavailable.
-
-        Sets ``self._nccl_skip_reason`` when it returns None, so _build_inner can
-        report the loader failure in the final diagnostic.
-
-        The package attribute is a None sentinel rather than missing when the
-        extension is not built, so the absence has to be tested explicitly:
-        importing the sentinel succeeds, and the old code then called
-        ``make_nccl_backend`` on it, failing as
-        ``'NoneType' object has no attribute 'make_nccl_backend'`` while
-        discarding the ImportError that explained why the extension was missing.
-        See torch_fl/comm/_nccl_ext/__init__.py.
-        """
-        from torch_fl.comm import _nccl_ext
-
-        ext = _nccl_ext.get_extension()
-        if ext is not None:
-            return ext
-
-        try:
-            import _flagos_nccl as ext  # loose build layout
-        except ImportError as loose_exc:
-            self._nccl_skip_reason = (
-                f"_flagos_nccl is not built "
-                f"(package import: {_nccl_ext.load_error()!r}; "
-                f"loose module import: {loose_exc!r})"
-            )
-            return None
-        return ext
-
-    def _try_build_hccl(self, store, rank, world_size, timeout) -> bool:
-        """Build a ProcessGroupHCCL via torch_npu (Ascend native fallback).
-
-        Returns True and sets self._inner on success, False if torch_npu / HCCL
-        is unavailable. Note: the flagos->npu view is not implemented, so
-        _resolve_view will still reject this path until that helper lands; the
-        FlagCX(cann) path is the supported route on Ascend.
-        """
-        try:
-            import torch_npu.distributed  # noqa: F401
-        except ImportError:
-            warnings.warn("[ProcessGroupFlagOS] torch_npu not found; cannot use HCCL.")
-            return False
-        hccl_cls = getattr(torch.distributed, "ProcessGroupHCCL", None) or getattr(
-            torch_npu.distributed, "ProcessGroupHCCL", None
-        )
-        if hccl_cls is None:
-            return False
-        self._inner = hccl_cls(store, rank, world_size)
-        return True
+        return False
 
     def _try_build_mccl(self, store, rank, world_size, timeout) -> bool:
-        """Build a ProcessGroupMCCL via torch_musa (MUSA native fallback).
-
-        Returns True and sets self._inner on success, False if torch_musa / MCCL
-        is unavailable. MCCL is Moore Threads' collective communication library,
-        analogous to NCCL for CUDA. Combined with the identity view, this provides
-        a pure-MUSA distributed path without requiring FlagCX.
-        """
-        try:
-            import torch_musa.distributed  # noqa: F401
-        except ImportError:
-            return False
-        mccl_cls = getattr(torch.distributed, "ProcessGroupMCCL", None) or getattr(
-            torch_musa.distributed, "ProcessGroupMCCL", None
-        )
+        """Use an existing binding without importing another PrivateUse1 backend."""
+        mccl_cls = getattr(torch.distributed, "ProcessGroupMCCL", None)
         if mccl_cls is None:
             return False
         self._inner = mccl_cls(store, rank, world_size)
         return True
 
     def _try_build_flagcx(self, store, rank, world_size, timeout) -> bool:
-        """Instantiate a FlagCX inner backend if flagcx is importable.
+        """Load the wheel's SDK API without triggering flagcx._C imports."""
+        from ._flagcx import DeviceCollectives
 
-        Returns True and sets ``self._inner`` on success, False if flagcx is
-        unavailable. Any hard failure is surfaced as a
-        warning and treated as unavailable so we fall through to NCCL/HCCL.
+        flagcx = sys.modules.get("flagcx")
+        if flagcx is None:
+            try:
+                device_ops = DeviceCollectives(store, rank, world_size)
+            except (ImportError, FileNotFoundError):
+                return False
+            except OSError as exc:
+                warnings.warn(f"FlagCX runtime unavailable: {exc}")
+                return False
+            options = {} if timeout is None else {"timeout": timeout}
+            group = dist.ProcessGroupGloo(store, rank, world_size, **options)
+            self._inner = _FlagCXCollectives(group, device_ops)
+            return True
 
-        Two creator signatures exist upstream. FlagCX only compiles the
-        extended_api form for the NVIDIA and MetaX adaptors (see the
-        ``#if (defined(USE_NVIDIA_ADAPTOR) || defined(USE_METAX_ADAPTOR)) &&
-        defined(TORCH_VER_GE_250)`` guards in backend_flagcx.cpp); every other
-        adaptor -- ppu, du, kunlunxin, ascend, enflame, ... -- exports the plain
-        c10d form instead:
-
-            extended: createFlagcxBackend(_DistributedBackendOptions, Options)
-            plain:    createFlagcxBackend(store, rank, size, timeout)
-
-        We try extended first and fall back to plain, otherwise those adaptors
-        raise "incompatible function arguments" and silently degrade to NCCL.
-        """
-        vendor = os.environ.get("GEMS_VENDOR", _DEFAULT_VENDOR)
-        _configure_flagcx_torch_backend(vendor)
-
-        try:
-            import flagcx  # noqa: F401 — self-registers "flagcx" backend
-        except ImportError:
-            return False
-
+        # Respect a process group provider already registered by the application.
         # createFlagcxBackend is the extended_api creator exposed by flagcx._C.
         creator = getattr(flagcx, "createFlagcxBackend", None)
         if creator is None:
@@ -823,7 +940,7 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         except Exception as e:
             warnings.warn(
                 f"[ProcessGroupFlagOS] FlagCX init failed ({e}); "
-                f"falling back to vendor-native backend."
+                f"trying the next backend."
             )
             return False
 
@@ -837,7 +954,7 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
             warnings.warn(
                 f"[ProcessGroupFlagOS] FlagCX init failed for both the "
                 f"extended_api and plain createFlagcxBackend signatures "
-                f"({e}); falling back to vendor-native backend."
+                f"({e}); trying the next backend."
             )
             return False
 
@@ -883,6 +1000,107 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         _warn_staged_gloo()
         return True
 
+    def _uses_ascend_flagcx(self, tensor):
+        return (
+            os.environ.get("GEMS_VENDOR") == "ascend"
+            and tensor.device.type in _HOST_STAGED_TYPES
+            and self._inner.name() == "flagcx"
+        )
+
+    def _ascend_double_transport(self, tensor):
+        return self._uses_ascend_flagcx(tensor) and tensor.dtype in (
+            torch.float64,
+            torch.complex128,
+        )
+
+    def _needs_ascend_composite(self, tensor, operation):
+        operation = getattr(operation, "op", operation)
+        return self._ascend_double_transport(tensor) or (
+            operation == dist.ReduceOp.AVG and self._uses_ascend_flagcx(tensor)
+        )
+
+    def _reduction_view(self, tensor):
+        if self._uses_ascend_flagcx(tensor) and tensor.is_complex():
+            tensor = torch.view_as_real(tensor)
+        return _to_comm(tensor, self._view_fn)
+
+    def _transport_view(self, tensor):
+        # HCCL transports all 64 bits as integers; this is a storage view,
+        # never a numeric cast. Reductions are handled separately below.
+        if self._ascend_double_transport(tensor):
+            if tensor.is_complex():
+                tensor = torch.view_as_real(tensor)
+            return tensor.view(torch.int64)
+        return _to_comm(tensor, self._view_fn)
+
+    def _allreduce_ascend_composite(self, tensor, operation):
+        # PyTorch 2.10 options expose a ReduceOp wrapper; newer releases may
+        # return its RedOpType directly.
+        operation = getattr(operation, "op", operation)
+        supported = (
+            dist.ReduceOp.SUM,
+            dist.ReduceOp.AVG,
+            dist.ReduceOp.PRODUCT,
+            dist.ReduceOp.MIN,
+            dist.ReduceOp.MAX,
+        )
+        if operation not in supported:
+            raise RuntimeError("unsupported floating-point reduction operation")
+        if tensor.is_complex() and operation in (dist.ReduceOp.MIN, dist.ReduceOp.MAX):
+            raise RuntimeError("MIN and MAX do not support complex tensors")
+        if operation == dist.ReduceOp.AVG and not (
+            tensor.is_floating_point() or tensor.is_complex()
+        ):
+            raise RuntimeError("AVG requires floating-point or complex tensors")
+        if operation == dist.ReduceOp.AVG and tensor.dtype not in (
+            torch.float64,
+            torch.complex128,
+        ):
+            options = _c10d.AllreduceOptions()
+            options.reduceOp = dist.ReduceOp.SUM
+            self._inner.allreduce([self._reduction_view(tensor)], options).wait()
+            tensor.div_(self.size())
+            torch.flagos.synchronize(tensor.device)
+            return _completed_work([tensor])
+        if not getattr(self, "_ascend_double_reduction_warned", False):
+            warnings.warn(
+                "[ProcessGroupFlagOS] HCCL does not support FP64 reduction; "
+                "using device FP64 arithmetic over lossless int64 broadcasts "
+                "(world_size broadcasts per tensor, bounded device scratch)."
+            )
+            self._ascend_double_reduction_warned = True
+        result = torch.empty_like(tensor)
+        for root in range(self.size()):
+            payload = (
+                tensor.clone() if root == self.rank() else torch.empty_like(tensor)
+            )
+            # The caching allocator may recycle a previous payload while its
+            # arithmetic consumer is still queued on the compute stream. FlagCX
+            # writes the next payload on a separate communication stream. Drain
+            # pending producers/consumers before transferring ownership of that
+            # storage; the composite already has blocking Work semantics.
+            torch.flagos.synchronize(tensor.device)
+            options = _c10d.BroadcastOptions()
+            options.rootRank = root
+            self._inner.broadcast([self._transport_view(payload)], options).wait()
+            if root == 0:
+                result.copy_(payload)
+            elif operation in (dist.ReduceOp.SUM, dist.ReduceOp.AVG):
+                result.add_(payload)
+            elif operation == dist.ReduceOp.PRODUCT:
+                result.mul_(payload)
+            elif operation == dist.ReduceOp.MIN:
+                result.copy_(torch.minimum(result, payload))
+            else:
+                result.copy_(torch.maximum(result, payload))
+        if operation == dist.ReduceOp.AVG:
+            result.div_(self.size())
+        tensor.copy_(result)
+        # Return a completed Work only after every device write has finished.
+        # This preserves wait/future and cross-stream consumption semantics.
+        torch.flagos.synchronize(tensor.device)
+        return _completed_work([tensor])
+
     # ------------------------------------------------------------------
     # Collective virtuals
     #
@@ -902,13 +1120,39 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
     def allreduce(self, tensors, opts=None):
         if opts is None:
             opts = _c10d.AllreduceOptions()
-        return self._inner.allreduce(_tl(tensors, self._view_fn), opts)
+        if any(
+            self._needs_ascend_composite(tensor, opts.reduceOp) for tensor in tensors
+        ):
+            for tensor in tensors:
+                if self._needs_ascend_composite(tensor, opts.reduceOp):
+                    self._allreduce_ascend_composite(tensor, opts.reduceOp)
+                else:
+                    options = _c10d.AllreduceOptions()
+                    options.reduceOp = opts.reduceOp
+                    self._inner.allreduce(
+                        _tl([tensor], self._reduction_view), options
+                    ).wait()
+            return _completed_work(tensors)
+        return self._inner.allreduce(_tl(tensors, self._reduction_view), opts)
 
     @_device_scoped_guard
     def allreduce_coalesced(self, tensors, opts=None):
         if opts is None:
             opts = _c10d.AllreduceCoalescedOptions()
-        return self._inner.allreduce_coalesced(_tl(tensors, self._view_fn), opts)
+        if any(
+            self._needs_ascend_composite(tensor, opts.reduceOp) for tensor in tensors
+        ):
+            for tensor in tensors:
+                if self._needs_ascend_composite(tensor, opts.reduceOp):
+                    self._allreduce_ascend_composite(tensor, opts.reduceOp)
+                else:
+                    options = _c10d.AllreduceOptions()
+                    options.reduceOp = opts.reduceOp
+                    self._inner.allreduce(
+                        _tl([tensor], self._reduction_view), options
+                    ).wait()
+            return _completed_work(tensors)
+        return self._inner.allreduce_coalesced(_tl(tensors, self._reduction_view), opts)
 
     @_device_scoped_guard
     def allgather(self, output_tensors, input_tensors, opts=None):
@@ -916,8 +1160,8 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         if opts is None:
             opts = _c10d.AllgatherOptions()
         return self._inner.allgather(
-            _tll(output_tensors, self._view_fn),
-            _tl(input_tensors, self._view_fn),
+            _tll(output_tensors, self._transport_view),
+            _tl(input_tensors, self._transport_view),
             opts,
         )
 
@@ -926,8 +1170,8 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         if opts is None:
             opts = _c10d.AllgatherOptions()
         return self._inner.allgather_coalesced(
-            _tll(output_tensors, self._view_fn),
-            _tl(input_tensors, self._view_fn),
+            _tll(output_tensors, self._transport_view),
+            _tl(input_tensors, self._transport_view),
             opts,
         )
 
@@ -936,8 +1180,8 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         if opts is None:
             opts = _c10d.AllgatherOptions()
         return self._inner.allgather_into_tensor_coalesced(
-            _tl(output_tensors, self._view_fn),
-            _tl(input_tensors, self._view_fn),
+            _tl(output_tensors, self._transport_view),
+            _tl(input_tensors, self._transport_view),
             opts,
         )
 
@@ -951,8 +1195,8 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         if opts is None:
             opts = _c10d.AllgatherOptions()
         return self._inner._allgather_base(
-            _to_comm(output_tensor, self._view_fn),
-            _to_comm(input_tensor, self._view_fn),
+            _to_comm(output_tensor, self._transport_view),
+            _to_comm(input_tensor, self._transport_view),
             opts,
         )
 
@@ -960,22 +1204,58 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
     def broadcast(self, tensors, opts=None):
         if opts is None:
             opts = _c10d.BroadcastOptions()
-        return self._inner.broadcast(_tl(tensors, self._view_fn), opts)
+        return self._inner.broadcast(_tl(tensors, self._transport_view), opts)
 
     @_device_scoped_guard
     def reduce(self, tensors, opts=None):
         if opts is None:
             opts = _c10d.ReduceOptions()
-        return self._inner.reduce(_tl(tensors, self._view_fn), opts)
+        if any(
+            self._needs_ascend_composite(tensor, opts.reduceOp) for tensor in tensors
+        ):
+            for tensor in tensors:
+                if self._needs_ascend_composite(tensor, opts.reduceOp):
+                    temporary = tensor.clone()
+                    self._allreduce_ascend_composite(temporary, opts.reduceOp)
+                    if self.rank() == opts.rootRank:
+                        tensor.copy_(temporary)
+                    torch.flagos.synchronize(tensor.device)
+                else:
+                    self._inner.reduce(_tl([tensor], self._reduction_view), opts).wait()
+            return _completed_work(tensors)
+        return self._inner.reduce(_tl(tensors, self._reduction_view), opts)
 
     @_device_scoped_guard
     def reduce_scatter(self, output_tensors, input_tensors, opts=None):
         # output: List[Tensor], input: List[List[Tensor]]
         if opts is None:
             opts = _c10d.ReduceScatterOptions()
+        if any(
+            self._needs_ascend_composite(tensor, opts.reduceOp)
+            for tensor in output_tensors
+        ):
+            for output, inputs in zip(output_tensors, input_tensors, strict=True):
+                if len(inputs) != self.size():
+                    raise RuntimeError(
+                        "reduce_scatter requires world_size input chunks"
+                    )
+                if self._needs_ascend_composite(output, opts.reduceOp):
+                    for owner, chunk in enumerate(inputs):
+                        temporary = chunk.clone()
+                        self._allreduce_ascend_composite(temporary, opts.reduceOp)
+                        if self.rank() == owner:
+                            output.copy_(temporary)
+                    torch.flagos.synchronize(output.device)
+                else:
+                    self._inner.reduce_scatter(
+                        _tl([output], self._reduction_view),
+                        _tll([inputs], self._reduction_view),
+                        opts,
+                    ).wait()
+            return _completed_work(output_tensors)
         return self._inner.reduce_scatter(
-            _tl(output_tensors, self._view_fn),
-            _tll(input_tensors, self._view_fn),
+            _tl(output_tensors, self._reduction_view),
+            _tll(input_tensors, self._reduction_view),
             opts,
         )
 
@@ -983,9 +1263,16 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
     def reduce_scatter_tensor_coalesced(self, output_tensors, input_tensors, opts=None):
         if opts is None:
             opts = _c10d.ReduceScatterOptions()
+        if any(
+            self._needs_ascend_composite(tensor, opts.reduceOp)
+            for tensor in output_tensors
+        ):
+            for output, source in zip(output_tensors, input_tensors, strict=True):
+                self._reduce_scatter_base(output, source, opts).wait()
+            return _completed_work(output_tensors)
         return self._inner.reduce_scatter_tensor_coalesced(
-            _tl(output_tensors, self._view_fn),
-            _tl(input_tensors, self._view_fn),
+            _tl(output_tensors, self._reduction_view),
+            _tl(input_tensors, self._reduction_view),
             opts,
         )
 
@@ -996,9 +1283,17 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         # _allgather_base above. Hot path for FSDP gradient reduction.
         if opts is None:
             opts = _c10d.ReduceScatterOptions()
+        if self._needs_ascend_composite(output_tensor, opts.reduceOp):
+            if input_tensor.numel() != output_tensor.numel() * self.size():
+                raise RuntimeError(
+                    "reduce_scatter input size must be world_size * output size"
+                )
+            chunks = list(input_tensor.reshape(-1).chunk(self.size()))
+            shaped = [chunk.reshape(output_tensor.shape) for chunk in chunks]
+            return self.reduce_scatter([output_tensor], [shaped], opts)
         return self._inner._reduce_scatter_base(
-            _to_comm(output_tensor, self._view_fn),
-            _to_comm(input_tensor, self._view_fn),
+            _to_comm(output_tensor, self._reduction_view),
+            _to_comm(input_tensor, self._reduction_view),
             opts,
         )
 
@@ -1007,11 +1302,12 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         if opts is None:
             opts = _c10d.AllToAllOptions()
         return self._inner.alltoall(
-            _tl(output_tensors, self._view_fn),
-            _tl(input_tensors, self._view_fn),
+            _tl(output_tensors, self._transport_view),
+            _tl(input_tensors, self._transport_view),
             opts,
         )
 
+    @_dynamo_disable
     def alltoall_base(
         self,
         output_tensor,
@@ -1023,8 +1319,8 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         if opts is None:
             opts = _c10d.AllToAllOptions()
         return self._inner.alltoall_base(
-            _to_comm(output_tensor, self._view_fn),
-            _to_comm(input_tensor, self._view_fn),
+            _to_comm(output_tensor, self._transport_view),
+            _to_comm(input_tensor, self._transport_view),
             output_split_sizes,
             input_split_sizes,
             opts,
@@ -1036,8 +1332,8 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         if opts is None:
             opts = _c10d.GatherOptions()
         return self._inner.gather(
-            _tll(output_tensors, self._view_fn),
-            _tl(input_tensors, self._view_fn),
+            _tll(output_tensors, self._transport_view),
+            _tl(input_tensors, self._transport_view),
             opts,
         )
 
@@ -1047,22 +1343,22 @@ class ProcessGroupFlagOS(dist.ProcessGroup):
         if opts is None:
             opts = _c10d.ScatterOptions()
         return self._inner.scatter(
-            _tl(output_tensors, self._view_fn),
-            _tll(input_tensors, self._view_fn),
+            _tl(output_tensors, self._transport_view),
+            _tll(input_tensors, self._transport_view),
             opts,
         )
 
     @_device_scoped_guard
     def send(self, tensors, dst_rank: int, tag: int):
-        return self._inner.send(_tl(tensors, self._view_fn), dst_rank, tag)
+        return self._inner.send(_tl(tensors, self._transport_view), dst_rank, tag)
 
     @_device_scoped_guard
     def recv(self, tensors, src_rank: int, tag: int):
-        return self._inner.recv(_tl(tensors, self._view_fn), src_rank, tag)
+        return self._inner.recv(_tl(tensors, self._transport_view), src_rank, tag)
 
     @_device_scoped_guard
     def recv_anysource(self, tensors, tag: int):
-        return self._inner.recv_anysource(_tl(tensors, self._view_fn), tag)
+        return self._inner.recv_anysource(_tl(tensors, self._transport_view), tag)
 
     @_device_scoped_guard
     def barrier(self, opts=None):
@@ -1088,6 +1384,19 @@ _FLAGOS_BACKEND = "flagos"
 # a reload) cannot stack a second layer of interposition.
 _REDIRECT_MARKER = "_flagos_redirects_gloo"
 
+# `torch.distributed.new_group` as it was before the redirect wrapped it, kept so
+# `new_host_group` can reach the real one without reading the wrapper's
+# `__wrapped__` attribute. None until `redirect_gloo_requests` has run, which is
+# also the case where `dist.new_group` is itself already the original.
+_ORIGINAL_NEW_GROUP = None
+
+
+def _uses_flagos_accelerator() -> bool:
+    try:
+        return torch._C._get_accelerator().type in _HOST_STAGED_TYPES
+    except Exception:  # noqa: BLE001 - an unavailable query leaves backend selection alone
+        return False
+
 
 def _gloo_requests_are_redirected() -> bool:
     """True when a gloo request on this host has nothing left to fall back on.
@@ -1102,13 +1411,7 @@ def _gloo_requests_are_redirected() -> bool:
     Gated by ``FLAGOS_DIST_REDIRECT_GLOO`` so the requested backend can still be
     honoured verbatim while debugging a distributed problem.
     """
-    if not _env.flag("FLAGOS_DIST_REDIRECT_GLOO", True):
-        return False
-    try:
-        accelerator = torch._C._get_accelerator().type
-    except Exception:  # noqa: BLE001 - no accelerator query: leave gloo alone
-        return False
-    return accelerator in _HOST_STAGED_TYPES
+    return _env.flag("FLAGOS_DIST_REDIRECT_GLOO", True) and _uses_flagos_accelerator()
 
 
 def _needs_gloo_redirect(value) -> bool:
@@ -1122,26 +1425,35 @@ def _needs_gloo_redirect(value) -> bool:
     return isinstance(value, str) and value.lower() == dist.Backend.GLOO
 
 
-def _redirect_backend_argument(args, kwargs, position, keyword):
-    """Rewrite a gloo backend argument to "flagos", wherever it was passed.
+def _needs_nccl_redirect(value, device_id) -> bool:
+    if not isinstance(value, str) or value.lower() != dist.Backend.NCCL:
+        return False
+    if device_id is not None and not isinstance(device_id, int):
+        if getattr(device_id, "type", None) not in _HOST_STAGED_TYPES:
+            return False
+    return _env.flag("FLAGOS_DIST_REDIRECT_NCCL", False) and _uses_flagos_accelerator()
+
+
+def _redirect_backend_argument(args, kwargs, position, keyword, device_id=None):
+    """Rewrite a legacy backend argument to "flagos", wherever it was passed.
 
     Both spellings have to be handled: torchrun and the transformers FSDP2 tests
     pass ``backend=`` by keyword, while ``new_group`` is usually called
     positionally.
     """
-    if len(args) > position:
-        if _needs_gloo_redirect(args[position]):
-            args = list(args)
-            args[position] = _FLAGOS_BACKEND
-            args = tuple(args)
-    elif keyword in kwargs and _needs_gloo_redirect(kwargs[keyword]):
+    positional = len(args) > position
+    value = args[position] if positional else kwargs.get(keyword)
+    if _needs_gloo_redirect(value) or _needs_nccl_redirect(value, device_id):
+        if positional:
+            args = (*args[:position], _FLAGOS_BACKEND, *args[position + 1 :])
+            return args, kwargs
         kwargs = dict(kwargs)
         kwargs[keyword] = _FLAGOS_BACKEND
     return args, kwargs
 
 
 def redirect_gloo_requests() -> None:
-    """Interpose on ``init_process_group`` / ``new_group`` to serve gloo requests.
+    """Interpose on ``init_process_group`` / ``new_group`` for legacy requests.
 
     ``torch.distributed`` sends every device type it does not recognise to gloo,
     so on a flagos host ``init_process_group(backend="gloo")`` -- what torchrun
@@ -1161,6 +1473,15 @@ def redirect_gloo_requests() -> None:
     "flagos" after a redirected init), but a caller that spells "gloo" out again
     would otherwise get a second, flagos-hostile group on the same tensors.
 
+    A caller that genuinely wants a host group -- DCP's metadata collectives are
+    the real one -- uses ``new_host_group``, which steps around this. The
+    process-wide ``FLAGOS_DIST_REDIRECT_GLOO=0`` switch is the blunter form of
+    the same thing.
+
+    ``FLAGOS_DIST_REDIRECT_NCCL=1`` also serves plain NCCL requests through the
+    FlagOS backend when FlagOS is active. An explicitly selected CUDA device
+    keeps NCCL, as does a process with the opt-in disabled.
+
     Called once at ``import torch_fl``; subsequent calls are no-ops.
     """
     if getattr(dist.init_process_group, _REDIRECT_MARKER, False):
@@ -1169,16 +1490,21 @@ def redirect_gloo_requests() -> None:
     original_init_process_group = dist.init_process_group
     original_new_group = dist.new_group
 
+    global _ORIGINAL_NEW_GROUP
+    _ORIGINAL_NEW_GROUP = original_new_group
+
     @functools.wraps(original_init_process_group)
     def init_process_group(*args, **kwargs):
-        args, kwargs = _redirect_backend_argument(args, kwargs, 0, "backend")
+        device_id = args[8] if len(args) > 8 else kwargs.get("device_id")
+        args, kwargs = _redirect_backend_argument(args, kwargs, 0, "backend", device_id)
         return original_init_process_group(*args, **kwargs)
 
     @functools.wraps(original_new_group)
     def new_group(*args, **kwargs):
         # new_group(ranks=None, timeout=..., backend=None, ...): backend is the
         # third positional argument.
-        args, kwargs = _redirect_backend_argument(args, kwargs, 2, "backend")
+        device_id = args[6] if len(args) > 6 else kwargs.get("device_id")
+        args, kwargs = _redirect_backend_argument(args, kwargs, 2, "backend", device_id)
         return original_new_group(*args, **kwargs)
 
     init_process_group._flagos_redirects_gloo = True
@@ -1192,6 +1518,47 @@ def redirect_gloo_requests() -> None:
     if c10d_module is not None:
         c10d_module.init_process_group = init_process_group
         c10d_module.new_group = new_group
+
+
+def new_host_group(*args, **kwargs):
+    """Build a group on the host backend, bypassing the gloo redirect.
+
+    ``redirect_gloo_requests`` answers an explicit ``backend="gloo"`` with the
+    flagos backend, because a gloo group over flagos tensors fails in gloo's C++
+    collectives. That is right for the collectives the model runs, and wrong for
+    the one caller that wants a host group *on purpose*: ``torch.distributed
+    .checkpoint``'s metadata collectives carry only CPU tensors, and on a
+    redirected group DCP's save never writes ``.metadata``, leaving every shard
+    on disk and the checkpoint permanently unfinalized (issue #562).
+
+    ``FLAGOS_DIST_REDIRECT_GLOO=0`` already turns the redirect off, but it does
+    so for the whole process: a job that wants one host group *and* flagos
+    groups for its model cannot express that with a switch. This is the
+    per-group form of the same escape hatch.
+
+    Takes ``torch.distributed.new_group``'s signature, except that ``backend``
+    may only be gloo or left out -- spelling it is a restatement of the intent
+    and is accepted, while any other backend is refused rather than silently
+    served as a host group. Use ``torch.distributed.new_group`` for those.
+
+    The group this returns rejects flagos tensors, by design and loudly
+    ("unsupported device type flagos"). Pass it only CPU tensors.
+    """
+    backend = kwargs.pop("backend", None)
+    if len(args) > 2:
+        backend = args[2]
+        args = args[:2]
+    if backend is not None and str(backend).lower() != dist.Backend.GLOO:
+        raise TypeError(
+            f"new_host_group() builds the host group and cannot serve "
+            f"backend={backend!r}. Use torch.distributed.new_group for that."
+        )
+    # The undecorated function, not `dist.new_group`: the wrapper installed above
+    # is what this exists to step around. `__wrapped__` is functools.wraps's and
+    # the issue is right that depending on it is incidental -- so the module
+    # keeps its own reference and this reads that instead.
+    original = _ORIGINAL_NEW_GROUP or dist.new_group
+    return original(*args, backend=dist.Backend.GLOO, **kwargs)
 
 
 # ---------------------------------------------------------------------------
