@@ -2253,3 +2253,78 @@ the minimum legal value for T=16, so rows=16 cannot be used to speed it up.
     cores=1 **3837.7** (attn 1866.3 / 1976.0 / 2182.6) → default 4 cores.
   * Fully consistent with single-core numerics (tokens and reference sequence identical token by token).
 - Note: L≤64 remains single-core (chunk count=1); L16 gains nothing, but the default path automatically stays single-core.
+
+## 6.77 FD supertask load/call framework (preparation stage, 2026-12-26 11:10, not wired into FdDecode)
+
+Background: superlayer uses `build_super_model.py` to compile the whole-layer chain into one supertask
+(image+blob+meta.txt; `tests/test_tae_real_layer.c` runs it standalone at 0.585–0.65ms);
+this step first builds the generic loader on the FD side, not depending on Task2 kernels landing.
+
+### 6.77.1 Loader API (`s600_super.h`, implementation appended to `s600_runtime.cc`)
+- `SuperKernel* SuperLoad(dir, &err)`: parses `meta.txt` (name/M/K/N,
+  image_len/blob_len, buf table idx/size/usage, patch table, reloc table) +
+  `image.bin`/`blob.bin` (length check) + optional `bufnames.json` (buf names);
+  assembles `KernelDesc` (same ABI as s600ops `s600_kernel_t`, reusing the runtime's existing
+  `BufDesc/PatchDesc/RelocDesc/KernelDesc`, no dependency on s600-ops headers).
+- `SuperRun(k, devs, &us)`: `s600_run_ext_ex(RuntimeContext(), &kern, devs,
+  slots, all_mask, all_mask, &us)` (devs ordered by meta buffer idx, slots =
+  max idx+1; all buffers CLEAN/INVALIDATE, consistent with the standalone test).
+- Queries: `SuperNumBufs/SuperBufIndex/SuperBufSize/SuperBufUsage/SuperBufName/
+  SuperFindBuf/SuperSlotCount/SuperName/SuperDescribe`.
+- Directory convention: `SuperLayerDir(root, layer)` supports `root/meta.txt` (single layer) or
+  `root/layer_<l>`/`root/layer<l>`/`root/layer_%02d`/`root/L<l>`/`root/<l>`
+  (for the future `FLAGOS_S600_SUPER_DIR` 28-layer directory; pending finalization with superlayer).
+- Standalone verification: `SuperSelfTest(dir, iters, &ms, &info)` allocates BUFS with
+  `at::empty(..., kPrivateUse1)`, reads `in_<idx>.bin`, runs iters times (refilling
+  inputs before each iteration), and compares byte-for-byte/relL2 against the `out_<idx>.bin` listed in
+  `outs.txt`; Python bindings `torch_fl._C._s600_super_probe(dir)` /
+  `_s600_super_selftest(dir, iters)` (`csrc/bindings/module.cc`).
+
+### 6.77.2 Standalone verification (`~/super3/data`, `~/torchfl_work/super_loader2.log`)
+- probe: `name=super_layer_real nbufs=19 slots=19 npatches=145 nrelocs=30`;
+  bufnames resolves 19 names (x_h/x_attn/x_h2/A_act/A_h/A_attn/Q..U/
+  W_q..W_down).
+- selftest (5 iters): `avg_ms=0.659` (standalone `test_tae_real_layer` on the same machine,
+  5 iters, `avg=0.647ms`; the earlier 0.585ms was under different iterations/load; consistent);
+  **all 10 outputs (Q/K/V/O/G/U, A_h/A_attn/A_h2) are byte-identical
+  (neq=0, maxabs=0) → RESULT PASS**.
+  Note: the first run showed O/A_attn mismatches because the `out_*.bin` oracle was stale
+  (overwritten by other experiments); after rerunning `test_tae_real_layer` to refresh the oracle, everything matched.
+- Logs: `~/torchfl_work/super_loader.log`, `super_loader2.log`;
+  scripts `test_super_loader.py`, `super_loader.sh`.
+
+### 6.77.3 FD decode integration point assessment (wire after Task2 lands; main path unchanged for now)
+- Task2 replaces the per-layer section of `FdDecode`:
+  `TaeMmBatchInto({attn_out},{L.o},{state_n})` → `OwnAddRmsnormRaw(state,
+  post_norm, scratch,1)` → gate/up → `OwnSiluRaw` → down →
+  `OwnAddRmsnormRaw(scratch, nw, state, 1)` — this span (roughly O/gate/up/down ~20ms/step
+  out of mm 35 + rms 17 + qkn 13 + silu 5, plus two rms ~17ms/step).
+- FD-side preparation needed (FdCreate):
+  * Load a `SuperKernel` per layer (`FLAGOS_S600_SUPER_DIR` root + `SuperLayerDir`),
+    allocate a persistent `at::empty({size}, u8, PrivateUse1)` tensor for each meta buf;
+    `SuperRun`'s `devs[slot]` points to the corresponding tensor.
+  * Static inputs (weights W_*, plus rodata/scale outside A_*) are copied once from the
+    superlayer-generated `in_<idx>.bin`/weight package (about 10MB/layer int8 weights + shared 479KB
+    image; 28 layers ~30MB level), read-only persistent.
+  * Dynamic inputs filled per step: `x_attn` ← FD attention output (f16 [2048]; if buffer layout
+    matches, the `dec_attn` pointer can be reused directly); `x_h` ← residual `state_h` (f16 [1024]).
+  * Output writeback: Task2's new residual (`state_h`) and post-norm (next step's QKV
+    `state_n`) are copied back from the super output buffers respectively (2KB/4KB memcpy).
+  * Fallback: if `FLAGOS_S600_SUPER_DIR` is unset/invalid or `FLAGOS_S600_SUPER=0`, use the old path;
+    start with decode only, and single-layer test directories for debugging (e.g.
+    `FLAGOS_S600_SUPER_DIR=~/super3/data`).
+- Interface assumptions to confirm with superlayer:
+  1. Task2 directory/file layout (one directory per layer? `layer_<i>` naming; does `in_*.bin`
+     directly provide that layer's int8 weights and rodata, or must FD quantize f16 weights on the fly?).
+  2. Task2 buffer table: dtype/size/layout of inputs `x_h`, `x_attn` (f16 [1024] /
+     f16 [2048] or already quantized int8+scale); buffer names and dtype of the output residual and post-norm;
+     whether x_h is updated in place.
+  3. Activation quantization scale: whether `o_proj`'s `A_attn`, `gate/up`'s `A_h2`, `down`'s
+     `A_act` have amax computed dynamically inside the superkernel (no scale needed from FD), or whether FD
+     must compute a fixed/per-row `a_scale` each step (if so, 2000-element amax/scale needs device
+     or a small host readback, affecting the host-transfer audit).
+  4. Precision acceptance criteria: are int8 Task2 tokens fully identical to the current f16 path? Suggest accepting
+     with fixed-prompt token agreement rate/perplexity + per-layer relL2 (superlayer's current
+     real-layer research data); if token identity is not guaranteed, lead must decide whether to enable by default.
+  5. Whether a graph/async version is provided (28 `SuperRun` calls per step, currently synchronous ext calls;
+     batch multi-token or graph support could reduce launch overhead further).
