@@ -2380,3 +2380,60 @@ Implemented per the superlayer v2 P0 interface agreement (Task1 loader accepted 
 - To do once Task2's actual directory arrives: check against real bufnames/sizes (if names/sizes differ, only
   change the `FdInitSuper` lookup table), wire all layers, run DEC24 token comparison (old f16 path
   389) and per-layer relL2; the default switch still awaits lead acceptance. Uncommitted.
+
+## 6.79 FD final Task2 buffer mapping (`s600-ops` `585603d`, 2026-12-26 11:58)
+
+Updated the FD side per the lead's final contract (`task2_meta.txt` /
+`task2_bufnames.json`):
+- **Buffer table** (22 buffers): FD-visible 13 = `0 attn(4096) 1 x(2048)
+  2 h(2048) 3 post_ln_w(2048) 4 next_in_ln_w(2048) 5 Wo(2MB) 6 Wg(3MB)
+  7 Wu(3MB) 8 Wd(3MB) 9 ro_o(16K) 10 ro_g(48K) 11 ro_u(48K) 12 ro_d(16K)`;
+  internal 9 = `13 Aq(12288) 14 O_f32(4096) 15 O16(4096) 16 X1(2048)
+  17 G(12288) 18 U(12288) 19 G16(12288) 20 U16(12288) 21 ACT16(8192)`
+  (allocated resident per meta, zeroed, nothing preloaded).
+- **State back to 4096B**: no 6144B/pad needed; super Task2 takes two
+  pointers `x`/`h`: `x <- p->state.data_ptr()`, `h <- p->state.data_ptr()
+  + hidden*2` (i.e. `state_h`/`state_n`), updated in place; state
+  allocation and the old path are unchanged (`super_state_alloc` removed).
+  `attn <- attn_out.data_ptr()` (dec_attn or p->attn, 4096B);
+  `post_ln_w <- L.post_norm`; `next_in_ln_w <-` next layer `input_norm` /
+  last layer `final_norm_w`.
+- **Loading**: `SuperParseBufNames` accepts both bufnames.json forms: old
+  flat `{"0":"x_h"}` and new nested `{"buffers":{"0":{"name":"attn",
+  "size":...}}}`.  `FdInitSuper` supports a shared `image.bin/blob.bin/
+  meta.txt/bufnames.json` (at root or in any `layer_<i>/`) plus per-layer
+  `Wo.bin Wg.bin Wu.bin Wd.bin ro_o.bin ro_g.bin ro_u.bin ro_d.bin`
+  (`in_<idx>.bin` also accepted; layer dir searched before shared dir).
+  `SuperLayerDir` probes `layer_%d` variants using
+  `meta.txt`/`image.bin`/`Wo.bin`.
+- **Task2-ready check**: all 22 buffer names present (13 visible + 9
+  internal) and `nbufs==22`, sizes `attn=4096, x=h=post=next=2048`;
+  otherwise report missing items and **fall back to the old path**.  The
+  placeholder build (`super5/data`: `nbufs=23` + `D16_ph`, different
+  internal sizes) is therefore rejected automatically.
+- **Execution gate**: even when ready, Task2 only runs in `FdDecode` with
+  `FLAGOS_S600_SUPER_RUN=1` (default only probes/loads and prints
+  `Task2 ready; set FLAGOS_S600_SUPER_RUN=1 to execute (currently old
+  path)`); `FLAGOS_S600_SUPER=0` or unset `FLAGOS_S600_SUPER_DIR` -> old
+  path; `FLAGOS_S600_SUPER_LAYERS=n` loads only the first n layers, rest
+  old path.
+- **Verification** (`~/torchfl_work/task2_probe.log`, board
+  `libtorch_fl.so` 11:55):
+  * `_s600_super_probe(fake_task2_full)`: `name=super_task2 nbufs=22
+    npatches=135 nrelocs=36 missing=[]`; 13 visible and 9 internal
+    names/sizes match the contract; placeholder `super5/data` shows
+    `nbufs=23`, `D16_ph`, different internal sizes.
+  * `FLAGOS_S600_SUPER_DIR=~/super5/data` (placeholder): reports
+    `not Task2-ready ... nbufs=23/22`, falls back, `DEC24 tok 389 ok True
+    ms 101.81`.
+  * Synthetic full-meta dirs (root shared meta, `layer_0/1` with the 8
+    weight files) + `SUPER_LAYERS=2`: `layer 0/1 Task2 ready (... nbufs=22
+    attn=4096B x=2048B h=2048B)`, no run without RUN, `DEC24 tok 389`.
+  * Same dir with `FLAGOS_S600_SUPER_RUN=1` (dummy image): clean error
+    `RuntimeError: fd decode: super Task2 failed (rc=-1) layer=0` (no
+    crash/hang).
+  * `~/super3/data` smoke regression: `FD_SUPER_SMOKE lay=0 rc=0
+    dev_ms=0.493`, `DEC24 tok 389`.
+- Pending the real Task2 `image.bin` (with cast template): point FD at the
+  real dir, set `FLAGOS_S600_SUPER_RUN=1`, run all layers and verify
+  `DEC24 tok==389` + single-layer relL2.
