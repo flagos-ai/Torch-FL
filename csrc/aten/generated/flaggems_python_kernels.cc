@@ -2251,14 +2251,15 @@ at::Tensor & ErfinvInplaceKernelPython(at::Tensor & self) {
       at::assert_no_internal_overlap(self);
       auto dense = self.clone(at::MemoryFormat::Contiguous);
       native(dense);
-      // One Newton step on erfc avoids cancellation in the FP32 tails.
-      // Keep the native values at zero, +/-1 and outside the domain.
+      // Refine the inaccurate ACLNN interval with one Newton step on erfc.
+      // Beyond |y| = 3, native values already match the FP32 reference
+      // and refinement can amplify differences at the last few input ulps.
       const auto x = self.abs();
       const auto y = dense.abs();
       const auto residual = y.erfc() - (1.0 - x);
       const auto correction = residual * (y * y).exp() * 0.886226925452758;
-      const auto interior = x.gt(0).logical_and(x.lt(1));
-      return self.copy_(at::where(interior, dense + dense.sign() * correction, dense));
+      const auto tail = y.ge(2.0).logical_and(y.lt(3.0));
+      return self.copy_(at::where(tail, dense + dense.sign() * correction, dense));
     }
   }
 #endif

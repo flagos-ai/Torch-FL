@@ -631,7 +631,25 @@ def test_eigvals_batched_transposed_dense():
 @pytest.mark.anyplatform
 @pytest.mark.parametrize("step", [1, 2], ids=["contiguous", "strided"])
 def test_erfinv_inplace_domain_and_alias(step):
-    host = torch.tensor([-1.5, -1.0, -0.9980577, -0.5, 0.0, 0.5, 0.99999, 1.0, 2.0])
+    host = torch.tensor(
+        [
+            -1.5,
+            -1.0,
+            -0.99999,
+            -0.9999338,
+            -0.9980577,
+            -0.5,
+            0.0,
+            0.5,
+            0.9980577,
+            0.9999338,
+            0.99999,
+            1.0,
+            2.0,
+            float("nan"),
+        ],
+        dtype=torch.float32,
+    )
     storage = torch.full((host.numel() * step,), -7.0)
     storage[::step] = host
     device = storage.to("flagos:0")
