@@ -2175,3 +2175,40 @@ rerun on `s600-ops` `5ef25ec` (`fd_final2.log`):
 - 说明：`OwnSiluRaw` 仅支持 n≤49152；本模型 16*3072=49152 恰好上限；
   其他 inter 会因 pad16>n16 仍可工作（多算尾部）但若 n16>49152 自动回退
   `SiluMulOwn`。
+
+## 6.75 prefill qknorm row-count check (2026-12-26 10:25, no code change)
+
+结论：**FD prefill 的 `QkNormBigOut(...,256)` / `(...,128)` 没有行数浪费**，
+rows 是 **128 元素 head-vector 的行数**而不是 token 数；当前值已是 T=16 的
+最小合法值，无法用 rows=16 提速。
+
+- 内核契约（`s600-ops/include/s600own_qknorm_big.h`）：
+  * `rows` 取值 `{32,64,128,256}`，每 buffer `rows*256` 字节，每行 128 f16；
+  * 表按 4 行一个 block 共享同一 cos/sin（"4 heads of one token sharing the
+    same rotary position"）；
+  * 头文件原话："For prefill 16 tokens: q (16 heads x 16 tokens = 256 rows)
+    is ONE task (rows=256), k (128 rows) is one rows=128 task."
+  * C++ 侧 `QkNormBigOut` 断言 `x.numel()==rows*128`。
+- FD 事实：`FdPrefill` 固定 `T=16`（`TORCH_CHECK(ids16.numel()==16)`），
+  `pf_q` = `[16, 16*128]` = 32768 = **256 行**×128；`pf_k` = `[16, 8*128]`
+  = 16384 = **128 行**×128；`chunk_q`（16 token × 16 head 的 qtab）与
+  `chunk_k` 同理，行序为 token-major（每 token 连续 16/8 个 head），与
+  4-row block 的 cos/sin 语义一致。rows 只能且实际就是 256/128。
+- 微基准（`~/torchfl_work/qkn_rows.log`，`_s600_qknorm_big_own_out`）：
+  * Q rows=256：**241.8µs/次**（×28 = 7.44ms）
+  * K rows=128：**212.3µs/次**（×28 = 5.86ms）
+  * 合计 **13.36ms/chunk** ≈ FD 实测 qknorm 12.9–13.9ms/chunk → 无额外开销。
+  * 每 call 固定开销约 180µs（256 行与 128 行仅差 30µs）；即使支持
+    rows=16 也无法用 16 行覆盖 16 head 的 256 行，拆分成多次 rows=32/64
+    反而更慢。
+  * `rows=16/8` 仅存在于 decode 用的 `s600_own_qknorm_compact`
+    （q rows=16 / k rows=8，单 token），不适用于 16-token prefill。
+- 其它 prefill own op 核对：`pf_sep16` rows=16（=T 精确）；
+  `OwnSiluRaw` n=16*3072=49152（恰为最大 silu bucket，无填充）；
+  `FdKvWrite` t=16；`FdOwnArgmax` vocab 精确；packed softmax 用 `kv_len`
+  不 pad（仅可选的 heads softmax 会 pad 到 256，默认关闭）。**未发现其它
+  按固定 256/128 行造成的浪费。**
+- 若后续要再降 qknorm 时间：真正的路径是 (a) 单 call 融合 Q+K（需新
+  kernel，行数 384 不受支持）或并入 superlayer 单 task；(b) `qknorm_compact`
+  共享 cos/sin 表（prefill rows=256/128，表 64KB→16KB，但固定开销占主导，
+  预期收益 <1ms，需改 Python 表布局，本次未做）。
