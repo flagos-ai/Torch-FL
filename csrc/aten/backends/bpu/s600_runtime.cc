@@ -23,6 +23,7 @@
 
 #include "s600_elem.h"
 #include "s600_stream.h"
+#include "s600_super.h"
 
 #include <dlfcn.h>
 #include <sys/stat.h>
@@ -119,7 +120,7 @@ struct KernelDesc {
   const RelocDesc* reloc;
   size_t nreloc;
 };
-static_assert(sizeof(KernelDesc) == 88, "s600_kernel_t ABI mismatch");
+static_assert(sizeof(KernelDesc) == 88, "KernelDesc ABI mismatch");
 
 S600ReplayTask MakeVpuReplayTask(const KernelDesc& k, int kind,
                                  const std::vector<void*>& bufs,
@@ -3199,6 +3200,481 @@ bool RuntimeGetStats(RuntimeAsyncStats* out) {
 
 void RuntimeResetStats() { Runtime::Get().ResetStats(); }
 void RuntimeReset() { Runtime::Get().Reset(); }
+
+// ---------------------------------------------------------------------------
+// Generic supertask loader / runner (see s600_super.h).
+// ---------------------------------------------------------------------------
+
+struct SuperKernel {
+  std::string name;
+  std::string dir;
+  std::vector<uint8_t> image;
+  std::vector<uint8_t> blob;
+  std::vector<BufDesc> bufs;
+  std::vector<std::string> names;
+  std::vector<PatchDesc> patches;
+  std::vector<RelocDesc> relocs;
+  KernelDesc kern{};
+  uint64_t all_mask = 0;
+  int slots = 0;
+};
+
+namespace {
+
+bool SuperReadFile(const std::string& path, std::vector<uint8_t>* out) {
+  FILE* f = std::fopen(path.c_str(), "rb");
+  if (f == nullptr) return false;
+  std::fseek(f, 0, SEEK_END);
+  const long n = std::ftell(f);
+  std::fseek(f, 0, SEEK_SET);
+  if (n < 0) {
+    std::fclose(f);
+    return false;
+  }
+  out->resize(static_cast<size_t>(n));
+  const bool ok = n == 0 || std::fread(out->data(), 1, static_cast<size_t>(n),
+                                       f) == static_cast<size_t>(n);
+  std::fclose(f);
+  return ok;
+}
+
+std::string SuperPathJoin(const std::string& dir, const char* name) {
+  if (dir.empty()) return std::string(name);
+  if (dir.back() == '/') return dir + name;
+  return dir + "/" + name;
+}
+
+bool SuperParseMeta(const std::string& path, SuperKernel* k, std::string* err) {
+  FILE* f = std::fopen(path.c_str(), "r");
+  if (f == nullptr) {
+    *err = "cannot open " + path;
+    return false;
+  }
+  size_t image_len = 0, blob_len = 0, nbufs_hdr = 0, npatches_hdr = 0,
+         nrelocs_hdr = 0;
+  char line[512];
+  while (std::fgets(line, sizeof(line), f)) {
+    char key[64];
+    if (std::sscanf(line, "%63s", key) != 1) continue;
+    if (std::strcmp(key, "name") == 0) {
+      char nm[256];
+      if (std::sscanf(line, "%*s %255s", nm) == 1) k->name = nm;
+    } else if (std::strcmp(key, "image_len") == 0) {
+      std::sscanf(line, "%*s %zu", &image_len);
+    } else if (std::strcmp(key, "blob_len") == 0) {
+      std::sscanf(line, "%*s %zu", &blob_len);
+    } else if (std::strcmp(key, "nbufs") == 0) {
+      std::sscanf(line, "%*s %zu", &nbufs_hdr);
+    } else if (std::strcmp(key, "npatches") == 0) {
+      std::sscanf(line, "%*s %zu", &npatches_hdr);
+    } else if (std::strcmp(key, "nrelocs") == 0) {
+      std::sscanf(line, "%*s %zu", &nrelocs_hdr);
+    } else if (std::strcmp(key, "buf") == 0) {
+      unsigned idx = 0, usage = 0;
+      unsigned long long sz = 0;
+      if (std::sscanf(line, "%*s %u %llu %u", &idx, &sz, &usage) == 3) {
+        BufDesc b{};
+        b.idx = idx;
+        b.size = static_cast<uint64_t>(sz);
+        b.usage = static_cast<int>(usage);
+        k->bufs.push_back(b);
+      }
+    } else if (std::strcmp(key, "patch") == 0) {
+      unsigned kind = 0, off = 0;
+      int bi = 0;
+      long long delta = 0;
+      if (std::sscanf(line, "%*s %u %u %d %lld", &kind, &off, &bi, &delta) ==
+          4) {
+        PatchDesc p{};
+        p.kind = static_cast<uint8_t>(kind);
+        p.off = off;
+        p.buf = bi;
+        p.delta = static_cast<uint64_t>(delta);
+        k->patches.push_back(p);
+      }
+    } else if (std::strcmp(key, "reloc") == 0) {
+      unsigned off = 0, kind = 0;
+      if (std::sscanf(line, "%*s %u %u", &off, &kind) == 2) {
+        RelocDesc r{};
+        r.off = off;
+        r.kind = kind;
+        k->relocs.push_back(r);
+      }
+    }
+  }
+  std::fclose(f);
+  if (image_len != k->image.size() || blob_len != k->blob.size()) {
+    *err = "image/blob length mismatch with meta (" +
+           std::to_string(image_len) + "/" + std::to_string(blob_len) + " vs " +
+           std::to_string(k->image.size()) + "/" +
+           std::to_string(k->blob.size()) + ")";
+    return false;
+  }
+  if (nbufs_hdr != 0 && nbufs_hdr != k->bufs.size()) {
+    *err = "nbufs mismatch";
+    return false;
+  }
+  if (npatches_hdr != 0 && npatches_hdr != k->patches.size()) {
+    *err = "npatches mismatch";
+    return false;
+  }
+  if (nrelocs_hdr != 0 && nrelocs_hdr != k->relocs.size()) {
+    *err = "nrelocs mismatch";
+    return false;
+  }
+  int slots = 0;
+  for (const auto& b : k->bufs) {
+    if (b.idx + 1 > static_cast<uint32_t>(slots)) slots = b.idx + 1;
+    if (b.idx >= 64) {
+      *err = "buffer idx >= 64 not supported";
+      return false;
+    }
+  }
+  if (slots > 64) {
+    *err = "too many buffer slots";
+    return false;
+  }
+  k->slots = slots;
+  return true;
+}
+
+// Minimal parser for {"0":"name",...} / {"0": "name"} (bufnames.json).
+void SuperParseBufNames(const std::string& path, SuperKernel* k) {
+  std::vector<uint8_t> raw;
+  if (!SuperReadFile(path, &raw) || raw.empty()) return;
+  std::string s(raw.begin(), raw.end());
+  size_t pos = 0;
+  while (true) {
+    const size_t q1 = s.find('"', pos);
+    if (q1 == std::string::npos) break;
+    const size_t q2 = s.find('"', q1 + 1);
+    if (q2 == std::string::npos) break;
+    const std::string num = s.substr(q1 + 1, q2 - q1 - 1);
+    pos = q2 + 1;
+    bool digits = !num.empty();
+    for (char c : num) {
+      if (c < '0' || c > '9') digits = false;
+    }
+    if (!digits) continue;
+    const size_t colon = s.find(':', pos);
+    if (colon == std::string::npos) break;
+    const size_t vq1 = s.find('"', colon + 1);
+    if (vq1 == std::string::npos) break;
+    const size_t vq2 = s.find('"', vq1 + 1);
+    if (vq2 == std::string::npos) break;
+    const std::string nm = s.substr(vq1 + 1, vq2 - vq1 - 1);
+    const int idx = std::atoi(num.c_str());
+    for (auto& b : k->bufs) {
+      if (static_cast<int>(b.idx) == idx &&
+          k->names.size() < k->bufs.size()) {
+        // names[] is indexed by table position, handled below
+        (void)nm;
+        break;
+      }
+    }
+    // Store by table position.
+    for (size_t i = 0; i < k->bufs.size(); ++i) {
+      if (static_cast<int>(k->bufs[i].idx) == idx) {
+        if (k->names.size() <= i) k->names.resize(i + 1);
+        k->names[i] = nm;
+      }
+    }
+    pos = vq2 + 1;
+  }
+}
+
+using SuperRunExtExFn = int (*)(void*, const void*, void* const*, size_t,
+                                uint64_t, uint64_t, double*);
+
+SuperRunExtExFn SuperRunExtEx() {
+  static SuperRunExtExFn fn = []() -> SuperRunExtExFn {
+    void* lib = LibraryHandle();
+    if (lib == nullptr) return nullptr;
+    return reinterpret_cast<SuperRunExtExFn>(
+        dlsym(lib, "s600_run_ext_ex"));
+  }();
+  return fn;
+}
+
+}  // namespace
+
+SuperKernel* SuperLoad(const std::string& dir, std::string* err) {
+  std::string local_err;
+  std::string* e = err != nullptr ? err : &local_err;
+  auto* k = new SuperKernel();
+  k->dir = dir;
+  if (!SuperReadFile(SuperPathJoin(dir, "image.bin"), &k->image)) {
+    *e = "cannot read image.bin in " + dir;
+    delete k;
+    return nullptr;
+  }
+  if (!SuperReadFile(SuperPathJoin(dir, "blob.bin"), &k->blob)) {
+    *e = "cannot read blob.bin in " + dir;
+    delete k;
+    return nullptr;
+  }
+  if (!SuperParseMeta(SuperPathJoin(dir, "meta.txt"), k, e)) {
+    delete k;
+    return nullptr;
+  }
+  SuperParseBufNames(SuperPathJoin(dir, "bufnames.json"), k);
+  k->names.resize(k->bufs.size());
+  k->kern.name = k->name.c_str();
+  k->kern.blob = k->blob.data();
+  k->kern.blob_len = k->blob.size();
+  k->kern.image = k->image.data();
+  k->kern.image_len = k->image.size();
+  k->kern.bufs = k->bufs.data();
+  k->kern.nbufs = k->bufs.size();
+  k->kern.patches = k->patches.empty() ? nullptr : k->patches.data();
+  k->kern.npatches = k->patches.size();
+  k->kern.reloc = k->relocs.empty() ? nullptr : k->relocs.data();
+  k->kern.nreloc = k->relocs.size();
+  uint64_t mask = 0;
+  for (const auto& b : k->bufs) mask |= (1ull << b.idx);
+  k->all_mask = mask;
+  return k;
+}
+
+void SuperFree(SuperKernel* k) {
+  if (k == nullptr) return;
+  // The kernel's `name` points into k->name; nothing else aliases.
+  delete k;
+}
+
+const char* SuperName(const SuperKernel* k) {
+  return k != nullptr ? k->name.c_str() : "";
+}
+int SuperNumBufs(const SuperKernel* k) {
+  return k != nullptr ? static_cast<int>(k->bufs.size()) : 0;
+}
+int SuperSlotCount(const SuperKernel* k) { return k != nullptr ? k->slots : 0; }
+int SuperBufIndex(const SuperKernel* k, int i) {
+  if (k == nullptr || i < 0 || i >= static_cast<int>(k->bufs.size())) return -1;
+  return static_cast<int>(k->bufs[i].idx);
+}
+uint64_t SuperBufSize(const SuperKernel* k, int i) {
+  if (k == nullptr || i < 0 || i >= static_cast<int>(k->bufs.size())) return 0;
+  return k->bufs[i].size;
+}
+int SuperBufUsage(const SuperKernel* k, int i) {
+  if (k == nullptr || i < 0 || i >= static_cast<int>(k->bufs.size())) return 0;
+  return k->bufs[i].usage;
+}
+const char* SuperBufName(const SuperKernel* k, int i) {
+  if (k == nullptr || i < 0 || i >= static_cast<int>(k->names.size())) return "";
+  return k->names[i].c_str();
+}
+int SuperFindBuf(const SuperKernel* k, const char* name) {
+  if (k == nullptr || name == nullptr) return -1;
+  for (size_t i = 0; i < k->names.size(); ++i) {
+    if (k->names[i] == name) return static_cast<int>(i);
+  }
+  return -1;
+}
+int SuperNumPatches(const SuperKernel* k) {
+  return k != nullptr ? static_cast<int>(k->patches.size()) : 0;
+}
+int SuperNumRelocs(const SuperKernel* k) {
+  return k != nullptr ? static_cast<int>(k->relocs.size()) : 0;
+}
+
+int SuperRun(SuperKernel* k, void* const* devs, double* time_us) {
+  if (k == nullptr || devs == nullptr) return -1;
+  SuperRunExtExFn fn = SuperRunExtEx();
+  if (fn == nullptr) return -1;
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  return fn(RuntimeContext(), &k->kern, devs,
+            static_cast<size_t>(k->slots), k->all_mask, k->all_mask, time_us);
+}
+
+std::string SuperDescribe(const SuperKernel* k) {
+  if (k == nullptr) return "";
+  std::string s;
+  char line[512];
+  std::snprintf(line, sizeof(line),
+                "%s|%zu|%zu|%zu|%zu|%zu|%d\n", k->name.c_str(),
+                k->image.size(), k->blob.size(), k->bufs.size(),
+                k->patches.size(), k->relocs.size(), k->slots);
+  s += line;
+  for (size_t i = 0; i < k->bufs.size(); ++i) {
+    std::snprintf(line, sizeof(line),
+                  "buf %zu idx=%u size=%llu usage=%d name=%s\n", i,
+                  k->bufs[i].idx,
+                  static_cast<unsigned long long>(k->bufs[i].size),
+                  k->bufs[i].usage,
+                  i < k->names.size() ? k->names[i].c_str() : "");
+    s += line;
+  }
+  return s;
+}
+
+std::string SuperLayerDir(const std::string& root, int layer) {
+  std::vector<uint8_t> probe;
+  if (layer < 0 || SuperReadFile(SuperPathJoin(root, "meta.txt"), &probe)) {
+    return root;
+  }
+  const char* patterns[] = {"layer_%d", "layer%d", "layer_%02d", "L%d", "%d"};
+  for (const char* pat : patterns) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), pat, layer);
+    const std::string cand = SuperPathJoin(root, buf);
+    if (SuperReadFile(SuperPathJoin(cand, "meta.txt"), &probe)) return cand;
+  }
+  return SuperPathJoin(root, ("layer_" + std::to_string(layer)).c_str());
+}
+
+int SuperSelfTest(const std::string& dir, int iters, double* out_ms,
+                  std::string* out_info) {
+  if (iters < 1) iters = 1;
+  std::string err;
+  SuperKernel* k = SuperLoad(dir, &err);
+  if (k == nullptr) {
+    if (out_info != nullptr) *out_info = "load failed: " + err;
+    return -1;
+  }
+  const int slots = k->slots;
+  std::vector<at::Tensor> bufs(slots);
+  std::vector<void*> devs(static_cast<size_t>(slots), nullptr);
+  std::vector<std::vector<uint8_t>> inputs(k->bufs.size());
+  std::vector<bool> has_input(k->bufs.size(), false);
+  const auto opts =
+      at::TensorOptions().dtype(at::kByte).device(at::kPrivateUse1);
+  for (size_t i = 0; i < k->bufs.size(); ++i) {
+    const int idx = static_cast<int>(k->bufs[i].idx);
+    bufs[idx] = at::empty({static_cast<int64_t>(k->bufs[i].size)}, opts);
+    devs[idx] = bufs[idx].data_ptr();
+    std::memset(devs[idx], 0, static_cast<size_t>(k->bufs[i].size));
+    const std::string p =
+        SuperPathJoin(dir, ("in_" + std::to_string(idx) + ".bin").c_str());
+    if (SuperReadFile(p, &inputs[i])) {
+      has_input[i] = true;
+      const size_t n = std::min<size_t>(inputs[i].size(),
+                                        static_cast<size_t>(k->bufs[i].size));
+      std::memcpy(devs[idx], inputs[i].data(), n);
+    }
+  }
+  auto refill = [&]() {
+    for (size_t i = 0; i < k->bufs.size(); ++i) {
+      if (!has_input[i]) continue;
+      const int idx = static_cast<int>(k->bufs[i].idx);
+      const size_t n = std::min<size_t>(inputs[i].size(),
+                                        static_cast<size_t>(k->bufs[i].size));
+      std::memcpy(devs[idx], inputs[i].data(), n);
+    }
+  };
+  // Output oracle: outs.txt + out_<idx>.bin.
+  std::vector<int> outs;
+  {
+    FILE* f = std::fopen(SuperPathJoin(dir, "outs.txt").c_str(), "r");
+    if (f != nullptr) {
+      char line[128];
+      while (std::fgets(line, sizeof(line), f)) {
+        char tag[16];
+        unsigned b = 0;
+        if (std::sscanf(line, "%15s %u", tag, &b) == 2 &&
+            std::strcmp(tag, "out") == 0) {
+          outs.push_back(static_cast<int>(b));
+        }
+      }
+      std::fclose(f);
+    }
+  }
+  std::vector<std::vector<uint8_t>> oracles(outs.size());
+  std::vector<bool> has_oracle(outs.size(), false);
+  for (size_t oi = 0; oi < outs.size(); ++oi) {
+    const std::string p =
+        SuperPathJoin(dir, ("out_" + std::to_string(outs[oi]) + ".bin").c_str());
+    has_oracle[oi] = SuperReadFile(p, &oracles[oi]);
+  }
+  double total_us = 0.0;
+  int rc = 0;
+  for (int it = 0; it < iters; ++it) {
+    double t_us = 0.0;
+    rc = SuperRun(k, devs.data(), &t_us);
+    total_us += t_us;
+    if (rc != 0) break;
+    if (it + 1 < iters) refill();
+  }
+  std::string info;
+  {
+    char line[512];
+    std::snprintf(line, sizeof(line),
+                  "name=%s slots=%d nbufs=%zu npatches=%zu nrelocs=%zu "
+                  "rc=%d iters=%d avg_ms=%.3f\n",
+                  k->name.c_str(), slots, k->bufs.size(), k->patches.size(),
+                  k->relocs.size(), rc, iters, total_us / (1000.0 * iters));
+    info += line;
+  }
+  int bad = rc != 0 ? 1 : 0;
+  double max_relL2 = 0.0;
+  double max_abs = 0.0;
+  for (size_t oi = 0; oi < outs.size(); ++oi) {
+    const int idx = outs[oi];
+    size_t sz = 0;
+    for (const auto& b : k->bufs) {
+      if (static_cast<int>(b.idx) == idx) sz = static_cast<size_t>(b.size);
+    }
+    if (!has_oracle[oi] || oi >= oracles.size()) {
+      char line[256];
+      std::snprintf(line, sizeof(line), "out %d size=%zu oracle=missing\n", idx,
+                    sz);
+      info += line;
+      continue;
+    }
+    const auto& ref = oracles[oi];
+    if (ref.size() < sz) {
+      char line[256];
+      std::snprintf(line, sizeof(line),
+                    "out %d size=%zu oracle_size=%zu oracle=short\n", idx, sz,
+                    ref.size());
+      info += line;
+      continue;
+    }
+    const uint8_t* got = static_cast<const uint8_t*>(devs[idx]);
+    size_t neq = 0;
+    double vmax = 0.0;
+    double relL2 = 0.0;
+    if (sz > 0 && sz % 4 == 0 && sz >= 256) {
+      const float* gf = reinterpret_cast<const float*>(got);
+      const float* rf = reinterpret_cast<const float*>(ref.data());
+      double num = 0.0, den = 0.0;
+      const size_t nf = sz / 4;
+      for (size_t i = 0; i < nf; ++i) {
+        const double d = static_cast<double>(gf[i]) - rf[i];
+        if (d > vmax) vmax = d;
+        if (-d > vmax) vmax = -d;
+        num += d * d;
+        den += static_cast<double>(rf[i]) * rf[i];
+      }
+      relL2 = std::sqrt(num / (den + 1e-30));
+    }
+    for (size_t i = 0; i < sz; ++i) {
+      if (got[i] != ref[i]) ++neq;
+    }
+    if (relL2 > max_relL2) max_relL2 = relL2;
+    if (vmax > max_abs) max_abs = vmax;
+    const bool ok = neq == 0 || relL2 < 1e-5;
+    if (!ok) bad = 1;
+    char line[320];
+    std::snprintf(line, sizeof(line),
+                  "out %d size=%zu neq=%zu maxabs=%.3e relL2=%.3e %s\n", idx,
+                  sz, neq, vmax, relL2, ok ? "OK" : "MISMATCH");
+    info += line;
+  }
+  {
+    char line[256];
+    std::snprintf(line, sizeof(line),
+                  "RESULT %s maxabs=%.3e max_relL2=%.3e\n",
+                  bad == 0 ? "PASS" : "FAIL", max_abs, max_relL2);
+    info += line;
+  }
+  if (out_ms != nullptr) *out_ms = total_us / (1000.0 * iters);
+  if (out_info != nullptr) *out_info = info;
+  for (int i = 0; i < slots; ++i) bufs[i].reset();
+  SuperFree(k);
+  return bad;
+}
 
 }  // namespace s600
 }  // namespace bpu

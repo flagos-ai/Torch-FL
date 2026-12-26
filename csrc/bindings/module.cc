@@ -68,6 +68,7 @@
 
 #ifdef USE_BPU
 #include "aten/backends/bpu/s600_runtime.h"
+#include "aten/backends/bpu/s600_super.h"
 #include "aten/backends/bpu/s600_full_device.h"
 #include "aten/backends/bpu/s600_stream.h"
 #endif
@@ -1360,6 +1361,73 @@ PyObject* _s600_tae_batch_stats(PyObject* self, PyObject* noargs) {
   END_HANDLE_TH_ERRORS
 }
 
+PyObject* _s600_super_probe(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  const char* dir = nullptr;
+  if (!PyArg_ParseTuple(args, "s", &dir)) return nullptr;
+  std::string err;
+  auto* k = flagos::bpu::s600::SuperLoad(dir, &err);
+  if (k == nullptr) {
+    PyErr_SetString(PyExc_RuntimeError, err.c_str());
+    return nullptr;
+  }
+  PyObject* d = PyDict_New();
+  auto setull = [&](const char* name, unsigned long long v) {
+    PyObject* p = PyLong_FromUnsignedLongLong(v);
+    if (p) { PyDict_SetItemString(d, name, p); Py_DECREF(p); }
+  };
+  if (d) {
+    PyDict_SetItemString(d, "name", PyUnicode_FromString(
+        flagos::bpu::s600::SuperName(k)));
+    setull("nbufs", flagos::bpu::s600::SuperNumBufs(k));
+    setull("slots", flagos::bpu::s600::SuperSlotCount(k));
+    setull("npatches", flagos::bpu::s600::SuperNumPatches(k));
+    setull("nrelocs", flagos::bpu::s600::SuperNumRelocs(k));
+    PyObject* bufs = PyList_New(flagos::bpu::s600::SuperNumBufs(k));
+    for (int i = 0; i < flagos::bpu::s600::SuperNumBufs(k); ++i) {
+      PyObject* b = PyDict_New();
+      PyDict_SetItemString(b, "index",
+          PyLong_FromLong(flagos::bpu::s600::SuperBufIndex(k, i)));
+      PyDict_SetItemString(b, "size", PyLong_FromUnsignedLongLong(
+          flagos::bpu::s600::SuperBufSize(k, i)));
+      PyDict_SetItemString(b, "usage",
+          PyLong_FromLong(flagos::bpu::s600::SuperBufUsage(k, i)));
+      PyDict_SetItemString(b, "name", PyUnicode_FromString(
+          flagos::bpu::s600::SuperBufName(k, i)));
+      PyList_SET_ITEM(bufs, i, b);
+    }
+    PyDict_SetItemString(d, "bufs", bufs);
+    Py_DECREF(bufs);
+    PyDict_SetItemString(d, "describe", PyUnicode_FromString(
+        flagos::bpu::s600::SuperDescribe(k).c_str()));
+  }
+  flagos::bpu::s600::SuperFree(k);
+  return d;
+  END_HANDLE_TH_ERRORS
+}
+
+PyObject* _s600_super_selftest(PyObject* self, PyObject* args) {
+  HANDLE_TH_ERRORS
+  const char* dir = nullptr;
+  int iters = 1;
+  if (!PyArg_ParseTuple(args, "s|i", &dir, &iters)) return nullptr;
+  double ms = 0.0;
+  std::string info;
+  const int rc =
+      flagos::bpu::s600::SuperSelfTest(dir, iters, &ms, &info);
+  PyObject* d = PyDict_New();
+  if (d) {
+    PyObject* v = PyLong_FromLong(rc);
+    if (v) { PyDict_SetItemString(d, "rc", v); Py_DECREF(v); }
+    v = PyFloat_FromDouble(ms);
+    if (v) { PyDict_SetItemString(d, "ms", v); Py_DECREF(v); }
+    v = PyUnicode_FromString(info.c_str());
+    if (v) { PyDict_SetItemString(d, "info", v); Py_DECREF(v); }
+  }
+  return d;
+  END_HANDLE_TH_ERRORS
+}
+
 #endif  // USE_BPU
 
 #ifdef FLAGOS_NATIVE_CUDA_GRAPHS
@@ -1712,6 +1780,8 @@ static PyMethodDef methods[] = {
     {"_s600_tae_bmm_f16_pv_f32", _s600_tae_bmm_f16_pv_f32, METH_VARARGS, nullptr},
     {"_s600_tae_mm_batch_out", _s600_tae_mm_batch_out, METH_VARARGS, nullptr},
     {"_s600_tae_batch_stats", _s600_tae_batch_stats, METH_NOARGS, nullptr},
+    {"_s600_super_probe", _s600_super_probe, METH_VARARGS, nullptr},
+    {"_s600_super_selftest", _s600_super_selftest, METH_VARARGS, nullptr},
     {"_s600_tae_batch_profile", _s600_tae_batch_profile, METH_VARARGS, nullptr},
 #endif
 #ifdef FLAGOS_NATIVE_CUDA_GRAPHS
