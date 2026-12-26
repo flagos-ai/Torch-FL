@@ -50,6 +50,10 @@ struct FdPlan {
   bool super_smoke = false;
   bool super_smoke_done = false;
   bool super_share_one = false;
+  // Debug dump (env FLAGOS_S600_SUPER_DUMP=<dir> [+SUPER_DUMP_POS=8]):
+  // writes lay0 attn / state_in / state_out_{old,super} for A/B comparison.
+  std::string super_dump_dir;
+  int super_dump_pos = 8;
   int silu_pad = 0;  // padded element count for silu gate/up/mlp (bucket)
   void* embed_state = nullptr;  // isa s600_embed (device embedding)
   at::Tensor pf_hidden, pf_hidden2, pf_zero, pf_norm, pf_q, pf_qn, pf_k, pf_kn, pf_v;

@@ -70,3 +70,15 @@ FLAGOS_EXPORT std::string SuperLayerDir(const std::string& root, int layer);
 FLAGOS_EXPORT std::string SuperDescribe(const SuperKernel* k);
 
 }  // namespace flagos::bpu::s600
+
+// Plain-C shims (for ctypes test harnesses; not used by FD code).
+extern "C" {
+FLAGOS_EXPORT void* s600_super_load_c(const char* dir, char* err, int errlen);
+FLAGOS_EXPORT void s600_super_free_c(void* k);
+FLAGOS_EXPORT int s600_super_nbufs_c(const void* k);
+FLAGOS_EXPORT int s600_super_slots_c(const void* k);
+FLAGOS_EXPORT int s600_super_bufinfo_c(const void* k, int i, int* idx,
+                                       unsigned long long* size, char* name,
+                                       int namelen);
+FLAGOS_EXPORT int s600_super_run_c(void* k, void* const* devs, double* us);
+}

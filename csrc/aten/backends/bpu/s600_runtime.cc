@@ -3708,3 +3708,45 @@ int SuperSelfTest(const std::string& dir, int iters, double* out_ms,
 }  // namespace s600
 }  // namespace bpu
 }  // namespace flagos
+
+extern "C" {
+void* s600_super_load_c(const char* dir, char* err, int errlen) {
+  std::string e;
+  flagos::bpu::s600::SuperKernel* k =
+      flagos::bpu::s600::SuperLoad(dir ? dir : "", &e);
+  if (!k && err && errlen > 0) {
+    std::snprintf(err, static_cast<size_t>(errlen), "%s", e.c_str());
+  }
+  return k;
+}
+void s600_super_free_c(void* k) {
+  flagos::bpu::s600::SuperFree(
+      static_cast<flagos::bpu::s600::SuperKernel*>(k));
+}
+int s600_super_nbufs_c(const void* k) {
+  return flagos::bpu::s600::SuperNumBufs(
+      static_cast<const flagos::bpu::s600::SuperKernel*>(k));
+}
+int s600_super_slots_c(const void* k) {
+  return flagos::bpu::s600::SuperSlotCount(
+      static_cast<const flagos::bpu::s600::SuperKernel*>(k));
+}
+int s600_super_bufinfo_c(const void* k, int i, int* idx,
+                         unsigned long long* size, char* name, int namelen) {
+  const auto* kk = static_cast<const flagos::bpu::s600::SuperKernel*>(k);
+  if (idx) *idx = flagos::bpu::s600::SuperBufIndex(kk, i);
+  if (size) {
+    *size = static_cast<unsigned long long>(
+        flagos::bpu::s600::SuperBufSize(kk, i));
+  }
+  if (name && namelen > 0) {
+    std::snprintf(name, static_cast<size_t>(namelen), "%s",
+                  flagos::bpu::s600::SuperBufName(kk, i));
+  }
+  return 0;
+}
+int s600_super_run_c(void* k, void* const* devs, double* us) {
+  return flagos::bpu::s600::SuperRun(
+      static_cast<flagos::bpu::s600::SuperKernel*>(k), devs, us);
+}
+}
