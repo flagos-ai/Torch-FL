@@ -365,6 +365,27 @@ BatchCtxState& GetBatchCtxState() {
   static BatchCtxState state;
   return state;
 }
+// Lazily open the shared core-bound contexts used by TAE batch jobs; the
+// returned handles are also reused by multi-core prefill attention.
+void EnsureBatchCtxState(Symbols& sym, int want_req) {
+  BatchCtxState& st = GetBatchCtxState();
+  if (st.tried) return;
+  st.tried = true;
+  const int want = want_req > 0 ? want_req : 4;
+  int n = 0;
+  if (want > 1) {
+    n = sym.open_multi(static_cast<uint32_t>(want), st.ctxs);
+  }
+  if (n < 1) {
+    // Fallback: one core-bound context; batch still works serially.
+    n = sym.open_multi(1, st.ctxs);
+  }
+  if (n < 1) {
+    st.ctxs[0] = s600::RuntimeContext();
+    n = 1;
+  }
+  st.ncores = n;
+}
 struct BatchProfileState {
   uint64_t calls = 0, jobs = 0, prep_ns = 0, batch_ns = 0, total_ns = 0,
            reported_us = 0;
@@ -442,23 +463,7 @@ std::vector<at::Tensor> TaeMmBatchImpl(const std::vector<at::Tensor>& inputs,
   TORCH_CHECK(sym.batch && sym.open_multi && sym.cache_stats,
               "s600ops: libs600ops is missing batch/open_multi/cache_stats");
   BatchCtxState& st = GetBatchCtxState();
-  if (!st.tried) {
-    st.tried = true;
-    const int want = ncores > 0 ? ncores : 4;
-    int n = 0;
-    if (want > 1) {
-      n = sym.open_multi(static_cast<uint32_t>(want), st.ctxs);
-    }
-    if (n < 1) {
-      // Fallback: one core-bound context; batch still works serially.
-      n = sym.open_multi(1, st.ctxs);
-    }
-    if (n < 1) {
-      st.ctxs[0] = s600::RuntimeContext();
-      n = 1;
-    }
-    st.ncores = n;
-  }
+  EnsureBatchCtxState(sym, ncores);
   const int n_jobs = static_cast<int>(inputs.size());
   std::vector<at::Tensor> a_hold(n_jobs), c_hold(n_jobs);
   std::vector<const uint16_t*> a_ptrs(n_jobs);
@@ -562,6 +567,17 @@ std::vector<std::vector<uint64_t>> TaeMmBatchStatsImpl() {
                    cs.ntasks, cs.nsessions});
   }
   return out;
+}
+
+int TaeBatchContextsImpl(void** out, int want) {
+  if (out == nullptr || want < 1) return 0;
+  Symbols& sym = GetSymbols();
+  if (sym.open_multi == nullptr) return 0;
+  EnsureBatchCtxState(sym, want);
+  BatchCtxState& st = GetBatchCtxState();
+  const int n = st.ncores < want ? st.ncores : want;
+  for (int i = 0; i < n; ++i) out[i] = st.ctxs[i];
+  return n;
 }
 
 }  // namespace flagos
@@ -907,6 +923,10 @@ FLAGOS_EXPORT std::vector<std::vector<uint64_t>> TaeMmBatchStats() {
 }
 FLAGOS_EXPORT std::vector<uint64_t> TaeMmBatchProfile(bool reset) {
   return at::native::flagos::TaeMmBatchProfileImpl(reset);
+}
+FLAGOS_EXPORT int TaeBatchContexts(void** out, int want) {
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  return at::native::flagos::TaeBatchContextsImpl(out, want);
 }
 }  // namespace s600
 }  // namespace bpu

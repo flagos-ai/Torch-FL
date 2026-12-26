@@ -343,6 +343,28 @@ FdPlan* FdCreate(std::vector<at::Tensor> const& flat,
       }
     }
   }
+  // Multi-core prefill attention: borrow the core-bound contexts already
+  // opened by TAE batch (FLAGOS_S600_PF_ATTN_CORES, default 4; 1 = legacy
+  // single-core).  Needs both _multi_pad symbols in the loaded library.
+  {
+    const char* cenv = std::getenv("FLAGOS_S600_PF_ATTN_CORES");
+    int want = 4;
+    if (cenv != nullptr) {
+      const int v = std::atoi(cenv);
+      if (v > 0) want = v;
+    }
+    if (want > 4) want = 4;
+    void* lib = LibraryHandle();
+    if (want > 1 && lib != nullptr &&
+        dlsym(lib, "s600_tae_bmm_qk_gqa_tm_multi_pad") != nullptr &&
+        dlsym(lib, "s600_tae_bmm_pv_gqa_tm_multi_pad") != nullptr) {
+      void* ctxs[4] = {nullptr, nullptr, nullptr, nullptr};
+      int n = TaeBatchContexts(ctxs, want);
+      if (n > want) n = want;
+      p->pf_attn_ncores = n;
+      for (int i = 0; i < n; ++i) p->pf_attn_ctxs[i] = ctxs[i];
+    }
+  }
   return p;
 }
 
@@ -757,6 +779,38 @@ int64_t FdPrefill(FdPlan* p, const at::Tensor& ids16) {
     use_heads_sm = sm_lpad <= 1024 && FdOwnSoftmaxHeadsAvailable();
   }
   int pf_used_lpad = 0;
+  using QkPadFn = int (*)(void*, int, int, int, const void*, const void*,
+                          int, int, float, float*, int);
+  using PvPadFn = int (*)(void*, int, int, int, const float*, int,
+                          const void*, int, float*, uint16_t*, int);
+  using QkMultiFn = int (*)(void* const*, int, int, int, int, const void*,
+                            const void*, int, int, float, float*, int);
+  using PvMultiFn = int (*)(void* const*, int, int, int, int, const float*,
+                            int, const void*, int, float*, uint16_t*, int);
+  QkPadFn qk_single = nullptr;
+  PvPadFn pv_single = nullptr;
+  QkMultiFn qk_multi = nullptr;
+  PvMultiFn pv_multi = nullptr;
+  if (use_tm8) {
+    void* lib = LibraryHandle();
+    TORCH_CHECK(lib != nullptr, "fd prefill: libs600ops is not loaded");
+    qk_single = reinterpret_cast<QkPadFn>(
+        dlsym(lib, "s600_tae_bmm_qk_gqa_tm_pad"));
+    pv_single = reinterpret_cast<PvPadFn>(
+        dlsym(lib, "s600_tae_bmm_pv_gqa_tm_pad"));
+    TORCH_CHECK(qk_single != nullptr && pv_single != nullptr,
+                "fd prefill: missing token-major GQA pad bmm symbols");
+    if (p->pf_attn_ncores > 1) {
+      qk_multi = reinterpret_cast<QkMultiFn>(
+          dlsym(lib, "s600_tae_bmm_qk_gqa_tm_multi_pad"));
+      pv_multi = reinterpret_cast<PvMultiFn>(
+          dlsym(lib, "s600_tae_bmm_pv_gqa_tm_multi_pad"));
+      if (qk_multi == nullptr || pv_multi == nullptr) {
+        qk_multi = nullptr;
+        pv_multi = nullptr;
+      }
+    }
+  }
   // Causal mask on device (0 / -inf).  Legacy path: [1,1,16,kv_len];
   // tm8 packed-at::softmax path: [1,16,kv_len] broadcast over 16 heads.
   at::Tensor mask;
@@ -804,18 +858,16 @@ int64_t FdPrefill(FdPlan* p, const at::Tensor& ids16) {
     // 4) Attention chunk-level: f32 QK bmm (B=16) -> mask -> softmax -> PV.
     auto ta0 = std::chrono::steady_clock::now();
     if (use_tm8) {
-      void* lib = LibraryHandle();
-      TORCH_CHECK(lib != nullptr, "fd prefill: libs600ops is not loaded");
-      using QkPadFn = int (*)(void*, int, int, int, const void*, const void*,
-                              int, int, float, float*, int);
-      using PvPadFn = int (*)(void*, int, int, int, const float*, int,
-                              const void*, int, float*, uint16_t*, int);
-      auto qk = reinterpret_cast<QkPadFn>(
-          dlsym(lib, "s600_tae_bmm_qk_gqa_tm_pad"));
-      auto pv = reinterpret_cast<PvPadFn>(
-          dlsym(lib, "s600_tae_bmm_pv_gqa_tm_pad"));
-      TORCH_CHECK(qk != nullptr && pv != nullptr,
-                  "fd prefill: missing token-major GQA pad bmm symbols");
+      // Multi-core key-parallel QK/PV for long chunks: bmm_prefill_*_multi
+      // splits the key axis into 64-key chunks across the core-bound ctxs.
+      // M=16 is a single mblock, so fewer than 2 key chunks (kv_len <= 64)
+      // stays on the single-core path.
+      int attn_nc = 0;
+      if (qk_multi != nullptr && pv_multi != nullptr) {
+        const int kchunks = static_cast<int>((kv_len + 63) / 64);
+        attn_nc = kchunks < p->pf_attn_ncores ? kchunks : p->pf_attn_ncores;
+        if (attn_nc < 1) attn_nc = 1;
+      }
       const int64_t layer_off = static_cast<int64_t>(lay) * p->max_seq *
                                 p->n_kv * p->head_dim;
       const uint16_t* k_tm =
@@ -831,10 +883,18 @@ int64_t FdPrefill(FdPlan* p, const at::Tensor& ids16) {
       auto ts0 = std::chrono::steady_clock::now();
       {
         std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
-        const int rc = qk(RuntimeContext(), static_cast<int>(T),
-                          static_cast<int>(kv_len), lpad,
-                          p->pf_qn.const_data_ptr(), k_tm, 1, 1, p->scale,
-                          scores, 0);
+        int rc = 0;
+        if (attn_nc > 1) {
+          rc = qk_multi(p->pf_attn_ctxs, attn_nc, static_cast<int>(T),
+                        static_cast<int>(kv_len), lpad,
+                        p->pf_qn.const_data_ptr(), k_tm, 1, 1, p->scale,
+                        scores, 0);
+        } else {
+          rc = qk_single(RuntimeContext(), static_cast<int>(T),
+                         static_cast<int>(kv_len), lpad,
+                         p->pf_qn.const_data_ptr(), k_tm, 1, 1, p->scale,
+                         scores, 0);
+        }
         TORCH_CHECK(rc == 0, "fd prefill: qk_gqa_tm_pad failed (rc=", rc,
                     ") kv_len=", kv_len);
       }
@@ -871,11 +931,20 @@ int64_t FdPrefill(FdPlan* p, const at::Tensor& ids16) {
       sm_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(ts2 - ts1).count();
       {
         std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
-        const int rc = pv(RuntimeContext(), static_cast<int>(T),
-                          static_cast<int>(kv_len), lpad, probs, 0, v_tm, 1,
-                          nullptr,
-                          reinterpret_cast<uint16_t*>(p->pf_attn.data_ptr()),
-                          1);
+        int rc = 0;
+        if (attn_nc > 1) {
+          rc = pv_multi(p->pf_attn_ctxs, attn_nc, static_cast<int>(T),
+                        static_cast<int>(kv_len), lpad, probs, 0, v_tm, 1,
+                        nullptr,
+                        reinterpret_cast<uint16_t*>(p->pf_attn.data_ptr()),
+                        1);
+        } else {
+          rc = pv_single(RuntimeContext(), static_cast<int>(T),
+                         static_cast<int>(kv_len), lpad, probs, 0, v_tm, 1,
+                         nullptr,
+                         reinterpret_cast<uint16_t*>(p->pf_attn.data_ptr()),
+                         1);
+        }
         TORCH_CHECK(rc == 0, "fd prefill: pv_gqa_tm_pad failed (rc=", rc,
                     ") kv_len=", kv_len);
       }

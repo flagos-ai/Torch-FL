@@ -46,6 +46,10 @@ struct FdPlan {
   at::Tensor pf_sm_param;            // own masked-softmax param buffer
   int pf_lpad = 0;
   void* argmax_state = nullptr;  // isa device argmax (f16 logits -> int32 token)
+  // Multi-core prefill attention: core-bound contexts shared with TAE batch
+  // (env FLAGOS_S600_PF_ATTN_CORES, default 4, 1 = legacy single-core).
+  void* pf_attn_ctxs[4] = {nullptr, nullptr, nullptr, nullptr};
+  int pf_attn_ncores = 0;
   unsigned long long pf_chunks = 0, pf_total_ns = 0, pf_qkbuild_ns = 0,
                              pf_qknorm_ns = 0, pf_kv_ns = 0, pf_attn_ns = 0,
                              pf_norm_ns = 0, pf_tae_ns = 0,

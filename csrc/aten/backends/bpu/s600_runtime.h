@@ -189,6 +189,12 @@ FLAGOS_EXPORT bool OwnAddRmsnormRaw(const at::Tensor& packed_in,
 // libs600ops-reported time_us. Pass reset=true to clear after reading.
 FLAGOS_EXPORT std::vector<uint64_t> TaeMmBatchProfile(bool reset);
 
+// Core-bound contexts owned by the TAE batch layer (opened via
+// s600_open_multi); returns up to `want` handles in `out`.  Used by the FD
+// prefill multi-core attention path so it shares the same per-core contexts
+// instead of opening a second set.
+FLAGOS_EXPORT int TaeBatchContexts(void** out, int want);
+
 // Async runtime bridge used by s600_stream.cc. Each returns false / nullptr
 // when the loaded libs600ops predates the async stream API, so stream creation
 // falls back to the Phase 0 placeholder tokens and the ops stay synchronous.
