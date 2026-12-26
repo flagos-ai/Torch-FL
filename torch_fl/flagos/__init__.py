@@ -553,6 +553,12 @@ class Event(torch.cuda.Event):
                 interprocess=interprocess,
                 external=external,
             )
+            if platform == "metax":
+                # Keep the public event type for Stream.record_event on CPU
+                # wheels while delegating timing to the synchronized host clock.
+                obj = object.__new__(cls)
+                obj._event = _HostTimedEvent(**host_timed)
+                return obj
             if _platform() == "gcu":
                 try:
                     from torch_fl.accelerator.enflame.tops_stream import TopsEvent
