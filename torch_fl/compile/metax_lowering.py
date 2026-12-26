@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Keep the bias in MetaX BF16 patch convolutions under Inductor."""
+"""Preserve device-side BF16 semantics for selected MetaX Inductor patterns."""
 
 import torch
 from torch._inductor.custom_graph_pass import CustomGraphPass, get_hash_for_files
@@ -31,8 +31,21 @@ def _device_convolution(*args, **kwargs):
 _device_convolution._inductor_lowering_function = True
 
 
-class PreservePatchBias(CustomGraphPass):
-    """Avoid rounding the accumulator to BF16 before adding the bias."""
+def _rotary_cat(inputs, dim):
+    # The pointwise cat emits complementary masked loads of the same RMS
+    # statistic. MetaX can read zero in the second half of a dynamic tile.
+    # Use Inductor's ordinary device concat layout for these half-rotations.
+    from torch._inductor import ir
+
+    dim %= len(inputs[0].get_size())
+    return ir.TensorBox(ir.ConcatKernel.create(inputs, dim))
+
+
+_rotary_cat._inductor_lowering_function = True
+
+
+class MetaXPrecisionPass(CustomGraphPass):
+    """Preserve biased patch projection and rotary embedding semantics."""
 
     def uuid(self):
         return get_hash_for_files((__file__,))
@@ -43,6 +56,51 @@ class PreservePatchBias(CustomGraphPass):
         ):
             if _is_patch_projection(node):
                 node.target = _device_convolution
+        for node in graph.find_nodes(
+            op="call_function", target=torch.ops.aten.cat.default
+        ):
+            if _is_rotary_cat(node):
+                node.target = _rotary_cat
+
+
+def _is_rotary_cat(node):
+    # Match cat((-x[..., half:], x[..., :half]), dim=-1) without guarding
+    # symbolic batch or sequence dimensions.
+    if len(node.args) != 2 or len(node.args[0]) != 2:
+        return False
+    (neg, left), dim = node.args
+    if neg.target != torch.ops.aten.neg.default:
+        return False
+    right = neg.args[0]
+    if not all(
+        part.target == torch.ops.aten.slice.Tensor and len(part.args) == 4
+        for part in (left, right)
+    ):
+        return False
+    source, axis, start, half = left.args
+    other, other_axis, split, stop = right.args
+    value = source.meta.get("val")
+    if (
+        source is not other
+        or not isinstance(value, torch.Tensor)
+        or value.device.type not in ("flagos", "privateuseone")
+        or value.dtype != torch.bfloat16
+        or value.ndim != 4
+    ):
+        return False
+    width = value.size(-1)
+    return (
+        all(
+            type(i) is int
+            for i in (dim, axis, other_axis, start, half, split, stop, width)
+        )
+        and dim in (-1, 3)
+        and axis == other_axis == 3
+        and start == 0
+        and half == split > 0
+        and width == 2 * half
+        and stop >= width
+    )
 
 
 def _is_patch_projection(node):
@@ -79,7 +137,7 @@ def _is_patch_projection(node):
     )
 
 
-def configure_patch_bias(gm, patches):
+def configure_metax_precision(gm, patches):
     from torch._inductor import config
 
     if (
@@ -89,12 +147,14 @@ def configure_patch_bias(gm, patches):
     ):
         return
 
-    # Restrict the extra cache key to graphs that can contain a patch projection.
+    # Only add a cache key to graphs that may contain a matching operation.
     for op in (
         torch.conv3d,
         torch.ops.aten.conv3d.default,
         torch.ops.aten.convolution.default,
+        torch.cat,
+        torch.ops.aten.cat.default,
     ):
         if gm.graph.find_nodes(op="call_function", target=op):
-            patches["post_grad_custom_post_pass"] = PreservePatchBias()
+            patches["post_grad_custom_post_pass"] = MetaXPrecisionPass()
             break

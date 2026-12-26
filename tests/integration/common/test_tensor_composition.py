@@ -159,6 +159,14 @@ def test_bf16_projection_without_bias(transpose):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("length", [237, 242])
+def test_bf16_rotary_parts(length):
+    from tests.integration.common._rotary import check_rotary_parts, rotary_parts
+
+    check_rotary_parts(rotary_parts, length, "flagos:0")
+
+
+@pytest.mark.anyplatform
 def test_bf16_patch_projection_bias():
     from tests.integration.common._patch_projection import bf16_patch_projection
 

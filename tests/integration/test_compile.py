@@ -275,6 +275,44 @@ def test_metax_compiled_sdpa_transpose(device, shared):
 
 
 @metax_only
+def test_metax_compiled_bf16_rotary_parts(device):
+    from tests.integration.common._rotary import check_rotary_parts, rotary_parts
+
+    compiled = torch.compile(rotary_parts, backend="flagos", fullgraph=True)
+    for length in (237, 242, 237):
+        check_rotary_parts(compiled, length, device)
+
+
+@metax_only
+def test_metax_rotary_cat_scope(device):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from torch_fl.compile.metax_lowering import MetaXPrecisionPass, _rotary_cat
+
+    # A 32-wide tile can hide the bad broadcast. Check the chosen lowering
+    # independently of the tile selected by the autotuner.
+    def uses_rotary_cat(fn, x):
+        graph = make_fx(fn)(x, x.clone()).graph
+        MetaXPrecisionPass()(graph)
+        return any(node.target is _rotary_cat for node in graph.nodes)
+
+    def rotate(x, other):
+        return torch.cat((-x[..., 32:], x[..., :32]), dim=-1)
+
+    x = torch.ones(1, 2, 1, 64, device=device, dtype=torch.bfloat16)
+    assert uses_rotary_cat(rotate, x)
+    assert not uses_rotary_cat(rotate, x.float())
+    assert not uses_rotary_cat(rotate, x.cpu())
+    for excluded in (
+        lambda x, y: torch.cat((-x[..., 32:], y[..., :32]), dim=-1),
+        lambda x, y: torch.cat((-x[..., 32:], x[..., :31]), dim=-1),
+        lambda x, y: torch.cat((-x[..., 32:], x[..., :32]), dim=0),
+        lambda x, y: torch.cat((x[..., 32:], x[..., :32]), dim=-1),
+    ):
+        assert not uses_rotary_cat(excluded, x)
+
+
+@metax_only
 def test_metax_compiled_patch_projection_bias(device):
     from tests.integration.common._patch_projection import bf16_patch_projection
 
@@ -295,7 +333,7 @@ def test_metax_compiled_patch_projection_bias(device):
 def test_metax_patch_projection_preserves_compiler_options():
     from torch._inductor import config
 
-    from torch_fl.compile.metax_convolution import configure_patch_bias
+    from torch_fl.compile.metax_lowering import configure_metax_precision
 
     graph = torch.fx.Graph()
     args = [graph.placeholder(name) for name in ("x", "w", "b")]
@@ -303,17 +341,17 @@ def test_metax_patch_projection_preserves_compiler_options():
     gm = torch.fx.GraphModule({}, graph)
 
     disabled = {"emulate_precision_casts": False}
-    configure_patch_bias(gm, disabled)
+    configure_metax_precision(gm, disabled)
     assert "post_grad_custom_post_pass" not in disabled
     custom = {"emulate_precision_casts": True, "post_grad_custom_post_pass": None}
-    configure_patch_bias(gm, custom)
+    configure_metax_precision(gm, custom)
     assert custom["post_grad_custom_post_pass"] is None
 
     defaults = {"emulate_precision_casts": True}
     with config.patch(post_grad_custom_post_pass=lambda graph: None):
-        configure_patch_bias(gm, defaults)
+        configure_metax_precision(gm, defaults)
         assert "post_grad_custom_post_pass" not in defaults
-    configure_patch_bias(gm, defaults)
+    configure_metax_precision(gm, defaults)
     assert defaults["post_grad_custom_post_pass"].uuid()
 
 

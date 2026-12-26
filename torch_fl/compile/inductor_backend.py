@@ -665,9 +665,9 @@ def flagos_compile_backend(
 
     build = _platform.build_info()
     if build.platform == "metax" and not build.native_hosts:
-        from torch_fl.compile.metax_convolution import configure_patch_bias
+        from torch_fl.compile.metax_lowering import configure_metax_precision
 
-        configure_patch_bias(gm, config_patches)
+        configure_metax_precision(gm, config_patches)
 
     # Hand the graph to inductor untouched -- it is on flagos and stays there.
     try:
