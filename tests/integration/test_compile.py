@@ -237,6 +237,44 @@ def test_metax_compiled_bf16_intermediate_rounding(device):
 
 
 @metax_only
+@pytest.mark.parametrize("shared", [True, False], ids=["shared", "strided"])
+def test_metax_compiled_sdpa_transpose(device, shared):
+    """Reuse compiled attention across sequence lengths without losing layout."""
+
+    def attention(q, k, v):
+        out = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        return out.transpose(1, 2).contiguous()
+
+    compiled = torch.compile(attention, backend="flagos", fullgraph=True)
+    generator = torch.Generator().manual_seed(662)
+    for length in (280, 246, 280):
+        if shared:
+            q = torch.randn(
+                1, 16, length, 64, generator=generator, dtype=torch.bfloat16
+            )
+            inputs = (q.to(device),) * 3
+            host = (q,) * 3
+        else:
+            packed = torch.randn(
+                1, length, 3, 16, 64, generator=generator, dtype=torch.bfloat16
+            )
+            inputs = packed.to(device).transpose(1, 3).unbind(2)
+            host = packed.transpose(1, 3).unbind(2)
+            assert all(not t.is_contiguous() for t in inputs)
+
+        expected = attention(*(t.float() for t in host))
+        eager = attention(*inputs)
+        actual = compiled(*inputs)
+        assert_on_flagos(actual)
+        assert actual.device == inputs[0].device
+        assert actual.dtype == torch.bfloat16
+        assert actual.is_contiguous()
+        result = actual.cpu()
+        torch.testing.assert_close(result.float(), expected, rtol=0.01, atol=0.003)
+        torch.testing.assert_close(result, eager.cpu(), rtol=0.02, atol=0.016)
+
+
+@metax_only
 def test_metax_compiled_vision_segment_lengths(device):
     def lengths(grid):
         areas = grid[:, 1] * grid[:, 2]
