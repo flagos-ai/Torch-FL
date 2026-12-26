@@ -19,6 +19,55 @@ def test_repeat_interleave_column_view(counts):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("size", [None, 6])
+def test_repeat_interleave_vector_counts_and_values(dtype, size):
+    counts = torch.tensor([2, 0, 3, 1], dtype=dtype)
+    values = torch.tensor([1.0, -2.0, 3.5, 0.0])
+    device = values.to("flagos:0").requires_grad_()
+    repeats = counts.to(device.device)
+    actual = torch.repeat_interleave(device, repeats, output_size=size)
+    expected = torch.repeat_interleave(values, counts, output_size=size)
+    assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    actual.backward(torch.ones_like(actual))
+    torch.testing.assert_close(device.grad.cpu(), counts.float(), rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("known", [True, False])
+def test_repeat_interleave_crosses_tile_boundaries(known):
+    counts = torch.arange(2051, dtype=torch.int64) % 4
+    counts[1023:1026] = 0
+    expected = torch.repeat_interleave(counts)
+    device = counts.to("flagos:0")
+    actual = torch.repeat_interleave(
+        device, output_size=expected.numel() if known else None
+    )
+    assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_strided_vector_indices(dtype):
+    source = torch.arange(17, dtype=torch.int64)
+    indices = torch.tensor([6, 5, 0, 5, 6, 4, 3], dtype=dtype)
+    x = source.to("flagos:0")[1::2]
+    i = indices.to(x.device)[::2]
+    ref = source[1::2]
+    idx = indices[::2]
+    for actual, expected in (
+        (x[i], ref[idx]),
+        (x[i - len(x)], ref[idx - len(ref)]),
+        (x.index_select(-1, i), ref.index_select(-1, idx)),
+        (x.index_select(0, i[:0]), ref.index_select(0, idx[:0])),
+    ):
+        assert actual.device == x.device
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_leaky_relu_preserves_pointwise_values():
     host = torch.tensor([[-3.125, -1.25, 0.125], [2.0, 0.0, -0.625]])
     data = host.to("flagos:0")

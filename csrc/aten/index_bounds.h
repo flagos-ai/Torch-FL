@@ -35,7 +35,6 @@
 #include <utility>
 
 #if defined(FLAGOS_INDEX_BOUNDS_CHECK)
-#include <ATen/ops/empty.h>
 #include <c10/core/DeviceGuard.h>
 #include <flagos.h>
 #endif
@@ -91,25 +90,15 @@ inline std::pair<int64_t, int64_t> ReadIndexBounds(
               "flagos: could not resolve the device for index bounds");
   if (current_device != device.index()) guard.reset_device(device);
 
-  // Hygon allocates pinned storage directly on each request. Reuse one pair
-  // per integer width on this thread after the stream wait below.
-  struct Staging {
-    at::Tensor host;
-    int device_index = -1;
-  };
-  static thread_local Staging staging[2];
-  auto& slot = staging[dtype == at::kLong];
-  if (slot.device_index != device.index()) {
-    slot.host = at::empty(
-        {2}, lower.options().device(at::kCPU).pinned_memory(true));
-    slot.device_index = device.index();
-  }
-  const auto& host = slot.host;
-  auto* dst = static_cast<char*>(host.mutable_data_ptr());
+  // A cached pinned tensor on an autograd worker can outlive the runtime's
+  // allocation registry. The stream wait keeps these two local scalars alive
+  // through both transfers, including when the second enqueue fails.
+  int32_t narrow[2];
+  int64_t wide[2];
+  auto* dst = dtype == at::kInt ? reinterpret_cast<char*>(narrow)
+                               : reinterpret_cast<char*>(wide);
   const auto bytes = lower.element_size();
   const auto stream = ::GetCurrentStreamForDevice(device.index());
-  // Both results were produced on this stream. Keep the sources and pinned
-  // destination alive through the single wait, including on copy errors.
   const auto first = ::MemcpyAsync(
       dst, lower.const_data_ptr(), bytes, MemcpyDeviceToHost, stream);
   const auto second = ::MemcpyAsync(
@@ -118,12 +107,8 @@ inline std::pair<int64_t, int64_t> ReadIndexBounds(
   TORCH_CHECK(first == Success && second == Success && waited == Success,
               "flagos: could not read index bounds from ", device);
 
-  if (dtype == at::kInt) {
-    const auto* values = host.const_data_ptr<int32_t>();
-    return {values[0], values[1]};
-  }
-  const auto* values = host.const_data_ptr<int64_t>();
-  return {values[0], values[1]};
+  if (dtype == at::kInt) return {narrow[0], narrow[1]};
+  return {wide[0], wide[1]};
 }
 
 // Raise when any value of `index` falls outside
