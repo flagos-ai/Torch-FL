@@ -223,6 +223,54 @@ def test_nvidia_plain_autotuner_reuses_only_known_configs(
     assert getattr(config, "tile", None) == expected
 
 
+@pytest.mark.parametrize("name", ["any_kernel_dim", "mm_kernel_general", "bmm_kernel"])
+def test_thead_native_config_requires_a_matching_published_candidate(
+    native_kernel_runtime, monkeypatch, name
+):
+    from native_host_test_utils import import_native_host
+
+    backend = import_native_host("backend").get_backend("thead")
+    [(digest, policy)] = [
+        (digest, config)
+        for (kernel_name, digest), config in backend.eager_kernel_configs.items()
+        if kernel_name == name
+    ]
+    assert len(bytes.fromhex(digest)) == 32
+    mode = Enum("TuningMode", "DEFAULT COST_MODEL")
+    libentry = types.SimpleNamespace(
+        LibTuner=type("LibTuner", (), {}),
+        LibTunerRunMode=Enum("LibTunerRunMode", "NORMAL"),
+    )
+    monkeypatch.setitem(sys.modules, "flag_gems.utils.libentry", libentry)
+    monkeypatch.setitem(
+        sys.modules, "flag_gems.runtime", types.SimpleNamespace(TuningMode=mode)
+    )
+    tuner = libentry.LibTuner()
+    tuner._flagtune_mode = mode.DEFAULT
+    match = types.SimpleNamespace(pre_hook=None, all_kwargs=lambda: policy.copy())
+    other = types.SimpleNamespace(
+        pre_hook=None,
+        all_kwargs=lambda: dict(policy, num_warps=policy["num_warps"] * 2),
+    )
+    tuner.configs = [other, match]
+    entry = types.SimpleNamespace(
+        arg_names=(), jit_function=types.SimpleNamespace(params=())
+    )
+    kernel = native_kernel_runtime.KernelEntry(
+        entry, entry, permit_single_config=True, eager_config=policy
+    )
+
+    assert kernel.autotuner_config(tuner, (), {}) is match
+    match.pre_hook = lambda _: None
+    assert kernel.autotuner_config(tuner, (), {}) is None
+    tuner.configs = [other]
+    assert kernel.autotuner_config(tuner, (), {}) is None
+    match.pre_hook = None
+    tuner.configs = [other, match]
+    kernel.permit_single_config = False
+    assert kernel.autotuner_config(tuner, (), {}) is None
+
+
 @pytest.mark.parametrize("count", [0, 1, 2])
 def test_flagtune_inference_candidates(native_kernel_runtime, monkeypatch, count):
     mode = Enum("TuningMode", "DEFAULT COST_MODEL")
