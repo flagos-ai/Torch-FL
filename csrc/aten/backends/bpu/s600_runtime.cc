@@ -3338,7 +3338,9 @@ bool SuperParseMeta(const std::string& path, SuperKernel* k, std::string* err) {
   return true;
 }
 
-// Minimal parser for {"0":"name",...} / {"0": "name"} (bufnames.json).
+// Parser for both bufnames.json schemas:
+//   flat:   {"0":"x_h","1":"x_attn",...}                    (super3)
+//   nested: {"kernel":"...","buffers":{"0":{"name":"attn",...}}} (task2)
 void SuperParseBufNames(const std::string& path, SuperKernel* k) {
   std::vector<uint8_t> raw;
   if (!SuperReadFile(path, &raw) || raw.empty()) return;
@@ -3350,36 +3352,60 @@ void SuperParseBufNames(const std::string& path, SuperKernel* k) {
     const size_t q2 = s.find('"', q1 + 1);
     if (q2 == std::string::npos) break;
     const std::string num = s.substr(q1 + 1, q2 - q1 - 1);
-    pos = q2 + 1;
+    size_t p = q2 + 1;
     bool digits = !num.empty();
     for (char c : num) {
       if (c < '0' || c > '9') digits = false;
     }
-    if (!digits) continue;
-    const size_t colon = s.find(':', pos);
-    if (colon == std::string::npos) break;
-    const size_t vq1 = s.find('"', colon + 1);
-    if (vq1 == std::string::npos) break;
-    const size_t vq2 = s.find('"', vq1 + 1);
-    if (vq2 == std::string::npos) break;
-    const std::string nm = s.substr(vq1 + 1, vq2 - vq1 - 1);
-    const int idx = std::atoi(num.c_str());
-    for (auto& b : k->bufs) {
-      if (static_cast<int>(b.idx) == idx &&
-          k->names.size() < k->bufs.size()) {
-        // names[] is indexed by table position, handled below
-        (void)nm;
-        break;
-      }
+    if (!digits) {
+      pos = p;
+      continue;
     }
-    // Store by table position.
+    const size_t colon = s.find(':', p);
+    if (colon == std::string::npos) break;
+    p = colon + 1;
+    while (p < s.size() && (s[p] == ' ' || s[p] == '\n' || s[p] == '\r' ||
+                            s[p] == '\t')) {
+      ++p;
+    }
+    if (p >= s.size()) break;
+    std::string nm;
+    if (s[p] == '"') {
+      const size_t e = s.find('"', p + 1);
+      if (e == std::string::npos) break;
+      nm = s.substr(p + 1, e - p - 1);
+      pos = e + 1;
+    } else if (s[p] == '{') {
+      const size_t e = s.find('}', p);
+      if (e == std::string::npos) break;
+      const size_t nk = s.find("\"name\"", p);
+      if (nk != std::string::npos && nk < e) {
+        const size_t c2 = s.find(':', nk + 6);
+        if (c2 != std::string::npos && c2 < e) {
+          const size_t vq = s.find('"', c2 + 1);
+          if (vq != std::string::npos && vq < e) {
+            const size_t vq2 = s.find('"', vq + 1);
+            if (vq2 != std::string::npos && vq2 <= e) {
+              nm = s.substr(vq + 1, vq2 - vq - 1);
+            }
+          }
+        }
+      }
+      pos = e + 1;
+    } else {
+      // Unknown value form; skip to the next comma/brace.
+      const size_t e = s.find_first_of(',}', p);
+      pos = e == std::string::npos ? s.size() : e + 1;
+      continue;
+    }
+    if (nm.empty()) continue;
+    const int idx = std::atoi(num.c_str());
     for (size_t i = 0; i < k->bufs.size(); ++i) {
       if (static_cast<int>(k->bufs[i].idx) == idx) {
         if (k->names.size() <= i) k->names.resize(i + 1);
         k->names[i] = nm;
       }
     }
-    pos = vq2 + 1;
   }
 }
 

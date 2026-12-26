@@ -224,27 +224,14 @@ void FdInitSuper(FdPlan* p, const std::string& root, bool smoke) {
       allenv != nullptr && std::strcmp(allenv, "0") != 0;
   // Locate per-layer dirs and the shared meta/image/blob directory.
   std::vector<std::string> layer_dirs(p->n_layers, root);
-  bool root_has_meta = has_meta(root);
+  const bool root_has_meta = has_meta(root);
   std::string shared_dir = root_has_meta ? root : std::string();
-  bool per_layer_meta = true;
   if (p->n_layers > 1) {
     for (int l = 0; l < p->n_layers; ++l) {
       layer_dirs[l] = SuperLayerDir(root, l);
-      const bool hm = has_meta(layer_dirs[l]);
-      if (!hm) per_layer_meta = false;
-      if (!hm && shared_dir.empty() && l == 0) {
-        // probe first layer dir for shared meta (image/blob/meta may live in
-        // one layer dir, e.g. layer_2/ per the P0 protocol)
+      if (shared_dir.empty() && has_meta(layer_dirs[l])) {
+        shared_dir = layer_dirs[l];
       }
-      if (hm && shared_dir.empty()) shared_dir = layer_dirs[l];
-    }
-  }
-  if (shared_dir.empty() && p->n_layers > 1) {
-    // Probe any layer dir for meta.txt (shared task image may be stored in
-    // one layer directory, e.g. layer_2/).
-    for (int l = 0; l < p->n_layers; ++l) {
-      const std::string d = layer_dirs[l];
-      if (has_meta(d)) { shared_dir = d; break; }
     }
   }
   if (shared_dir.empty()) {
@@ -254,12 +241,14 @@ void FdInitSuper(FdPlan* p, const std::string& root, bool smoke) {
   }
   bool any_layer_subdir = false;
   for (int l = 0; l < p->n_layers; ++l) {
-    if (layer_dirs[l] != root) { any_layer_subdir = true; break; }
+    if (layer_dirs[l] != root) {
+      any_layer_subdir = true;
+      break;
+    }
   }
   const bool single_dir_mode =
       root_has_meta && (p->n_layers == 1 || smoke || allow_share_all ||
                         !any_layer_subdir);
-  // Single-dir debug/smoke: one shared kernel with all buffers in root.
   if (single_dir_mode) {
     std::string err;
     SuperKernel* k = SuperLoad(root, &err);
@@ -271,8 +260,6 @@ void FdInitSuper(FdPlan* p, const std::string& root, bool smoke) {
     p->super_kerns.push_back(k);
     p->super_share_one = true;
   } else {
-    // Per-layer mode: shared task image/blob/meta (or per-layer meta if all
-    // layer dirs carry one); each layer gets its own SuperKernel and buffers.
     for (int l = 0; l < max_layers; ++l) {
       const std::string d = has_meta(layer_dirs[l]) ? layer_dirs[l] : shared_dir;
       std::string e;
@@ -295,16 +282,20 @@ void FdInitSuper(FdPlan* p, const std::string& root, bool smoke) {
   bool any_task2 = false;
   const int64_t attn_bytes_want =
       static_cast<int64_t>(p->n_heads) * p->head_dim * 2;
-  const int64_t state_bytes_want = static_cast<int64_t>(p->hidden) * 6;
+  const int64_t vec_bytes_want = static_cast<int64_t>(p->hidden) * 2;
+  // Task2 full (16-segment) buffer table: 13 FD-visible + 9 internal.
+  // Required visible names -> dynamic binding: attn/x/h/post_ln_w/next_in_ln_w;
+  // static weight/rodata read from <layer_dir>/<name>.bin.
   auto is_dynamic_name = [](const char* n) {
     if (n == nullptr) return false;
-    return std::strcmp(n, "attn") == 0 || std::strcmp(n, "x_attn") == 0 ||
-           std::strcmp(n, "state") == 0 || std::strcmp(n, "scratch") == 0 ||
-           std::strcmp(n, "post_ln_w") == 0 || std::strcmp(n, "post_ln") == 0 ||
-           std::strcmp(n, "next_in_ln_w") == 0 ||
-           std::strcmp(n, "next_in_ln") == 0 ||
-           std::strcmp(n, "next_ln_w") == 0;
+    return std::strcmp(n, "attn") == 0 || std::strcmp(n, "x") == 0 ||
+           std::strcmp(n, "h") == 0 || std::strcmp(n, "post_ln_w") == 0 ||
+           std::strcmp(n, "next_in_ln_w") == 0;
   };
+  const char* internal_names[] = {"Aq",  "O_f32", "O16",  "X1",   "G",
+                                  "U",   "G16",   "U16",  "ACT16"};
+  const char* weight_names[] = {"Wo",   "Wg",   "Wu",   "Wd",
+                                "ro_o", "ro_g", "ro_u", "ro_d"};
   for (int l = 0; l < n_super; ++l) {
     auto& sl = p->super_layers[l];
     sl.kern = p->super_share_one ? p->super_kerns[0] : p->super_kerns[l];
@@ -313,66 +304,57 @@ void FdInitSuper(FdPlan* p, const std::string& root, bool smoke) {
     const int slots = SuperSlotCount(sl.kern);
     sl.devs.assign(slots, nullptr);
     sl.bufs.resize(slots);
-    const int i_state = FdFindAlias(sl.kern, {"state", "x_state"});
-    const int i_attn = FdFindAlias(sl.kern, {"attn", "x_attn"});
+    const int i_attn = FdFindAlias(sl.kern, {"attn"});
+    const int i_x = FdFindAlias(sl.kern, {"x"});
+    const int i_h = FdFindAlias(sl.kern, {"h"});
     const int i_post = FdFindAlias(sl.kern, {"post_ln_w", "post_ln"});
-    const int i_next =
-        FdFindAlias(sl.kern, {"next_in_ln_w", "next_in_ln", "next_ln_w"});
-    const int i_scratch = FdFindAlias(sl.kern, {"scratch"});
-    const int i_wo = FdFindAlias(sl.kern, {"Wo", "W_o_proj"});
-    const int i_wg = FdFindAlias(sl.kern, {"Wg", "W_gate_proj"});
-    const int i_wu = FdFindAlias(sl.kern, {"Wu", "W_up_proj"});
-    const int i_wd = FdFindAlias(sl.kern, {"Wd", "W_down_proj"});
-    const int i_roo = FdFindAlias(sl.kern, {"ro_o"});
-    const int i_rog = FdFindAlias(sl.kern, {"ro_g"});
-    const int i_rou = FdFindAlias(sl.kern, {"ro_u"});
-    const int i_rod = FdFindAlias(sl.kern, {"ro_d"});
-    const bool names_ok = i_state >= 0 && i_attn >= 0 && i_post >= 0 &&
-                          i_next >= 0 && i_scratch >= 0 && i_wo >= 0 &&
-                          i_wg >= 0 && i_wu >= 0 && i_wd >= 0 && i_roo >= 0 &&
-                          i_rog >= 0 && i_rou >= 0 && i_rod >= 0;
-    const int s_state = names_ok ? SuperBufIndex(sl.kern, i_state) : -1;
-    const int s_attn = names_ok ? SuperBufIndex(sl.kern, i_attn) : -1;
-    const int s_post = names_ok ? SuperBufIndex(sl.kern, i_post) : -1;
-    const int s_next = names_ok ? SuperBufIndex(sl.kern, i_next) : -1;
-    const int s_scratch = names_ok ? SuperBufIndex(sl.kern, i_scratch) : -1;
-    const int64_t state_sz =
-        i_state >= 0 ? static_cast<int64_t>(SuperBufSize(sl.kern, i_state)) : 0;
+    const int i_next = FdFindAlias(sl.kern, {"next_in_ln_w", "next_in_ln",
+                                             "next_ln_w"});
+    int n_missing_weights = 0;
+    for (const char* wn : weight_names) {
+      if (SuperFindBuf(sl.kern, wn) < 0) ++n_missing_weights;
+    }
+    int n_missing_internal = 0;
+    for (const char* in : internal_names) {
+      if (SuperFindBuf(sl.kern, in) < 0) ++n_missing_internal;
+    }
     const int64_t attn_sz =
         i_attn >= 0 ? static_cast<int64_t>(SuperBufSize(sl.kern, i_attn)) : 0;
+    const int64_t x_sz =
+        i_x >= 0 ? static_cast<int64_t>(SuperBufSize(sl.kern, i_x)) : 0;
+    const int64_t h_sz =
+        i_h >= 0 ? static_cast<int64_t>(SuperBufSize(sl.kern, i_h)) : 0;
     const int64_t post_sz =
         i_post >= 0 ? static_cast<int64_t>(SuperBufSize(sl.kern, i_post)) : 0;
     const int64_t next_sz =
         i_next >= 0 ? static_cast<int64_t>(SuperBufSize(sl.kern, i_next)) : 0;
-    const bool bind_state = names_ok && p->super_state_alloc.defined() &&
-                            state_sz == state_bytes_want &&
-                            attn_sz == attn_bytes_want &&
-                            post_sz == p->hidden * 2 &&
-                            next_sz == p->hidden * 2 &&
-                            static_cast<int64_t>(SuperBufSize(sl.kern, i_scratch)) ==
-                                p->hidden * 4;
+    const bool names_ok = i_attn >= 0 && i_x >= 0 && i_h >= 0 &&
+                          i_post >= 0 && i_next >= 0 &&
+                          n_missing_weights == 0 && n_missing_internal == 0 &&
+                          nb == 22;
+    const bool sizes_ok = attn_sz == attn_bytes_want &&
+                          x_sz == vec_bytes_want && h_sz == vec_bytes_want &&
+                          post_sz == vec_bytes_want && next_sz == vec_bytes_want;
+    const bool bind_dyn = names_ok && sizes_ok;
+    const int s_attn = bind_dyn ? SuperBufIndex(sl.kern, i_attn) : -1;
+    const int s_x = bind_dyn ? SuperBufIndex(sl.kern, i_x) : -1;
+    const int s_h = bind_dyn ? SuperBufIndex(sl.kern, i_h) : -1;
+    const int s_post = bind_dyn ? SuperBufIndex(sl.kern, i_post) : -1;
+    const int s_next = bind_dyn ? SuperBufIndex(sl.kern, i_next) : -1;
     for (int i = 0; i < nb; ++i) {
       const int idx = SuperBufIndex(sl.kern, i);
       const size_t sz = static_cast<size_t>(SuperBufSize(sl.kern, i));
       const char* nm = SuperBufName(sl.kern, i);
-      if (bind_state && idx == s_state) {
-        sl.devs[idx] = p->super_state_alloc.data_ptr();
-        continue;
-      }
-      if (bind_state && is_dynamic_name(nm)) {
-        // Dynamic slots are bound per call (attn/post_ln/next_ln) or ignored
-        // (scratch); no backing tensor needed beyond a null placeholder.
+      if (bind_dyn && is_dynamic_name(nm)) {
+        // Bound per call from FD device pointers (attn/x/h/post_ln/next_ln).
         continue;
       }
       sl.bufs[idx] = at::empty({static_cast<int64_t>(sz)}, byte_opts);
       void* dp = sl.bufs[idx].data_ptr();
       sl.devs[idx] = dp;
       std::memset(dp, 0, sz);
-      // Static files: <name>.bin or in_<idx>.bin in the layer dir, then the
-      // shared meta dir (Task2 per-layer weight/rodata files, or super3 data).
       std::vector<uint8_t> raw;
-      const std::string idx_in =
-          "in_" + std::to_string(idx) + ".bin";
+      const std::string idx_in = "in_" + std::to_string(idx) + ".bin";
       bool loaded = false;
       if (nm != nullptr && nm[0] != '\0') {
         loaded = FdReadAll(FdJoin(ldir, std::string(nm) + ".bin"), &raw);
@@ -395,49 +377,45 @@ void FdInitSuper(FdPlan* p, const std::string& root, bool smoke) {
         }
       }
     }
-    if (bind_state) {
-      // attn/post_ln/next_ln slots have no backing tensor: bind null here and
-      // let FdDecode set them per call (except scratch which is ignored).
+    if (bind_dyn) {
       sl.devs[s_attn] = nullptr;
+      sl.devs[s_x] = nullptr;
+      sl.devs[s_h] = nullptr;
       sl.devs[s_post] = nullptr;
       sl.devs[s_next] = nullptr;
-      sl.devs[s_scratch] = nullptr;
-      sl.slot_state = s_state;
       sl.slot_attn = s_attn;
+      sl.slot_x = s_x;
+      sl.slot_h = s_h;
       sl.slot_post_ln = s_post;
       sl.slot_next_ln = s_next;
-      sl.slot_scratch = s_scratch;
-      sl.state_bytes = static_cast<size_t>(state_sz);
+      sl.x_bytes = static_cast<size_t>(x_sz);
       sl.attn_bytes = static_cast<size_t>(attn_sz);
       sl.task2 = true;
       any_task2 = true;
       fprintf(stderr,
-              "FD_SUPER: layer %d Task2 ready (%s, state=%lldB attn=%lldB)\n", l,
-              ldir.c_str(), static_cast<long long>(state_sz),
-              static_cast<long long>(attn_sz));
+              "FD_SUPER: layer %d Task2 ready (%s, nbufs=%d attn=%lldB "
+              "x=%lldB h=%lldB)\n",
+              l, ldir.c_str(), nb, static_cast<long long>(attn_sz),
+              static_cast<long long>(x_sz), static_cast<long long>(h_sz));
     } else {
       sl.task2 = false;
       if (!names_ok) {
         fprintf(stderr,
-                "FD_SUPER: layer %d not Task2-ready (%s): missing names "
-                "(state=%d attn=%d post=%d next=%d scratch=%d Wo=%d Wg=%d "
-                "Wu=%d Wd=%d ro=%d/%d/%d/%d)\n",
-                l, ldir.c_str(), i_state, i_attn, i_post, i_next, i_scratch,
-                i_wo, i_wg, i_wu, i_wd, i_roo, i_rog, i_rou, i_rod);
+                "FD_SUPER: layer %d not Task2-ready (%s): missing "
+                "(attn=%d x=%d h=%d post=%d next=%d; weights_missing=%d/%d "
+                "internal_missing=%d/%d nbufs=%d/22)\n",
+                l, ldir.c_str(), i_attn, i_x, i_h, i_post, i_next,
+                n_missing_weights, 8, n_missing_internal, 9, nb);
       } else {
         fprintf(stderr,
-                "FD_SUPER: layer %d not Task2-ready (%s): sizes state=%lld "
-                "(want %lld) attn=%lld (want %lld) post=%lld next=%lld "
-                "scratch=%lld\n",
-                l, ldir.c_str(), static_cast<long long>(state_sz),
-                static_cast<long long>(state_bytes_want),
-                static_cast<long long>(attn_sz),
+                "FD_SUPER: layer %d not Task2-ready (%s): sizes attn=%lld "
+                "(want %lld) x=%lld h=%lld (want %lld) post=%lld next=%lld\n",
+                l, ldir.c_str(), static_cast<long long>(attn_sz),
                 static_cast<long long>(attn_bytes_want),
+                static_cast<long long>(x_sz), static_cast<long long>(h_sz),
+                static_cast<long long>(vec_bytes_want),
                 static_cast<long long>(post_sz),
-                static_cast<long long>(next_sz),
-                static_cast<long long>(i_scratch >= 0
-                                           ? SuperBufSize(sl.kern, i_scratch)
-                                           : 0));
+                static_cast<long long>(next_sz));
       }
     }
   }
@@ -473,6 +451,9 @@ FdPlan* FdCreate(std::vector<at::Tensor> const& flat,
                             std::strcmp(super_on_env, "0") == 0);
   const bool super_smoke = super_smoke_env != nullptr &&
                            std::strcmp(super_smoke_env, "0") != 0;
+  const char* super_run_env = std::getenv("FLAGOS_S600_SUPER_RUN");
+  const bool super_run = super_run_env != nullptr &&
+                         std::strcmp(super_run_env, "0") != 0;
   p->embed_w = flat[0]; p->lm_head_w = flat[1]; p->final_norm_w = flat[2];
   int idx = 3;
   p->layers.resize(n_layers);
@@ -528,15 +509,7 @@ FdPlan* FdCreate(std::vector<at::Tensor> const& flat,
   if (p->silu_pad <= 0) p->silu_pad = inter;
   p->gate = mk({1, 1, p->silu_pad}); p->up = mk({1, 1, p->silu_pad});
   p->mlp = mk({1, 1, p->silu_pad}); p->logits = mk({1, 1, vocab});
-  if (want_super) {
-    // [x f16[hidden] | h_norm f16[hidden] | pad f16[hidden]] = 6144B for the
-    // supertask Task2 state contract; the old path only touches the first
-    // 4096B (`state` is a 2*hidden view) and never sees the pad.
-    p->super_state_alloc = at::zeros({3 * hidden}, opt);
-    p->state = p->super_state_alloc.narrow(0, 0, 2 * hidden);
-  } else {
-    p->state = mk({2 * hidden});
-  }
+  p->state = mk({2 * hidden});
   p->scratch = mk({2 * hidden});
   p->state_h = p->state.narrow(0, 0, hidden).view({1, 1, hidden});
   p->state_n = p->state.narrow(0, hidden, hidden).view({1, 1, hidden});
@@ -659,7 +632,15 @@ FdPlan* FdCreate(std::vector<at::Tensor> const& flat,
       for (int i = 0; i < n; ++i) p->pf_attn_ctxs[i] = ctxs[i];
     }
   }
-  if (want_super) FdInitSuper(p, super_dir_env, super_smoke);
+  if (want_super) {
+    FdInitSuper(p, super_dir_env, super_smoke);
+    p->super_run = super_run;
+    if (p->super_task2 && !super_run) {
+      fprintf(stderr,
+              "FD_SUPER: Task2 ready; set FLAGOS_S600_SUPER_RUN=1 to execute "
+              "(currently old path)\n");
+    }
+  }
   return p;
 }
 
@@ -911,12 +892,15 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
     // norm with one supertask; state=[x|h_norm] is updated in place to
     // [x2|h_next] (zero-copy via super_state_alloc).
     bool used_super = false;
-    if (!p->super_layers.empty()) {
+    if (p->super_run && !p->super_layers.empty()) {
       const int si = p->super_share_one ? 0 : lay;
       if (si >= 0 && si < static_cast<int>(p->super_layers.size())) {
         auto& sl = p->super_layers[si];
         if (sl.task2) {
           const auto ts0 = tnow();
+          uint8_t* st = reinterpret_cast<uint8_t*>(p->state.data_ptr());
+          sl.devs[sl.slot_x] = st;
+          sl.devs[sl.slot_h] = st + static_cast<int64_t>(p->hidden) * 2;
           sl.devs[sl.slot_attn] = attn_out.data_ptr();
           sl.devs[sl.slot_post_ln] = L.post_norm.data_ptr();
           at::Tensor& nw_s = (lay + 1 < p->n_layers)

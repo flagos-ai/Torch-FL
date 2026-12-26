@@ -18,12 +18,12 @@ struct FdSuperLayer {
   SuperKernel* kern = nullptr;
   std::vector<at::Tensor> bufs;  // per-slot persistent tensor (empty if borrowed)
   std::vector<void*> devs;       // per-slot device pointer
-  int slot_state = -1;
   int slot_attn = -1;
+  int slot_x = -1;
+  int slot_h = -1;
   int slot_post_ln = -1;
   int slot_next_ln = -1;
-  int slot_scratch = -1;
-  size_t state_bytes = 0;
+  size_t x_bytes = 0;
   size_t attn_bytes = 0;
   bool task2 = false;
 };
@@ -39,13 +39,14 @@ struct FdPlan {
   at::Tensor dec_attn;  // f16 [n_heads*head_dim] device PV output (decode dev chain)
   at::Tensor state, scratch, state_h, state_n, scratch_n;
   // Supertask (Task2) integration: env FLAGOS_S600_SUPER_DIR (+SUPER=0
-  // fallback).  super_state_alloc is the 6144B [x|h_norm|pad] backing tensor;
-  // `state` is its first 4096B view (x|h_norm) so Task2 updates it in place.
-  at::Tensor super_state_alloc;
+  // fallback).  Task2 takes separate x/h pointers into the existing 4096B
+  // `state` ([state_h | state_n]) and updates them in place, so no extra
+  // state buffer is needed.
   std::vector<SuperKernel*> super_kerns;  // owned
   std::vector<FdSuperLayer> super_layers;
   bool super_loaded = false;
   bool super_task2 = false;
+  bool super_run = false;  // FLAGOS_S600_SUPER_RUN=1 required to execute
   bool super_smoke = false;
   bool super_smoke_done = false;
   bool super_share_one = false;
