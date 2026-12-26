@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bound cold compilation for single-tile T-Head matrix products."""
+"""Bound cold compilation for small T-Head matrix products."""
 
 from functools import wraps
 
@@ -27,28 +27,38 @@ def patch_small_mm(tuner):
         if not all(type(d) is int and d > 0 for d in shape):
             return configs
         rows, cols, depth = shape
+        # The generic kernels can spend most of a cold launch compiling
+        # configurations much larger than the product. Only extend the
+        # existing search bounds when the caller rules out FP64.
+        compact = (
+            kwargs.get("IS_FP64") is False and max(rows, cols) <= 64 and depth <= 128
+        )
+        bucket_m, bucket_n, bucket_k = ((d + 31) // 32 * 32 for d in shape)
         if name == "bmm_kernel":
-            # The generic FP32/FP64 BMM uses log buckets and TILE_* metadata.
-            # Only use the published single-tile config after vendor pruning.
-            if max(shape) <= 32:
+            # Published BMM tiles advance K in steps of 32. Keep the first
+            # eligible tile that covers the output bucket in a single CTA.
+            if compact or max(shape) <= 32:
                 for config in configs:
                     meta = getattr(config, "kwargs", {})
-                    if all(meta.get("TILE_" + axis) == 32 for axis in "MNK"):
+                    if tuple(meta.get("TILE_" + axis) for axis in "MNK") == (
+                        bucket_m,
+                        bucket_n,
+                        32,
+                    ):
                         return [config]
             return configs
-        if rows > 32 or cols > 32 or depth > 64:
+        if not compact and (rows > 32 or cols > 32 or depth > 64):
             return configs
 
         # Keep the vendor's eligibility checks and break ties in published order.
         # Each tile must cover the full align32 cache bucket.
-        bucket_k = 32 if depth <= 32 else 64
         candidates = []
         for config in configs:
             meta = getattr(config, "kwargs", {})
             m, n, k = (meta.get("BLOCK_" + axis) for axis in "MNK")
             if not all(type(d) is int and d > 0 for d in (m, n, k)):
                 return configs
-            if min(m, n) >= 32 and k >= bucket_k:
+            if m >= bucket_m and n >= bucket_n and k >= bucket_k:
                 candidates.append((m * n * k, config))
         if len(candidates) < 2:
             return configs

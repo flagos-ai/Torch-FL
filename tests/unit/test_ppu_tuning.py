@@ -89,3 +89,32 @@ def test_bmm_keeps_only_published_single_tile(tuner, size):
     eligible.append(small)
     result = tuner.prune_configs({"eligible": eligible})
     assert result == ([small] if size <= 32 else eligible)
+
+
+@pytest.mark.parametrize("bmm", [False, True])
+@pytest.mark.parametrize("shape", [(64, 32, 128), (33, 17, 97), (64, 64, 128)])
+def test_bounded_matrix_search_preserves_eligible_order(tuner, bmm, shape):
+    tuner.nargs = dict(zip("MNK", shape))
+    if bmm:
+        tuner.__name__ = "bmm_kernel"
+        configs = [
+            SimpleNamespace(kwargs=dict(TILE_M=m, TILE_N=n, TILE_K=32))
+            for m, n in [(32, 32), (64, 32), (64, 64), (128, 32)]
+        ]
+        expected = [configs[1 if shape[1] <= 32 else 2]]
+    else:
+        configs = [
+            tile(32, 64, 128),
+            tile(64, 64, 64),
+            tile(128, 128, 128),
+            tile(64, 64, 128),
+            tile(64, 64, 128),
+        ]
+        expected = configs[-2:]
+    assert tuner.prune_configs({"eligible": configs, "IS_FP64": False}) == expected
+    for fp64 in (True, None):
+        assert tuner.prune_configs({"eligible": configs, "IS_FP64": fp64}) is configs
+    for axis, size in zip("MNK", (65, 65, 129)):
+        tuner.nargs = dict(zip("MNK", shape))
+        tuner.nargs[axis] = size
+        assert tuner.prune_configs({"eligible": configs, "IS_FP64": False}) is configs

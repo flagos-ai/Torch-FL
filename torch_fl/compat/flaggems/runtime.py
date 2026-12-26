@@ -183,6 +183,11 @@ def configure_vendor(accelerator: str, flagos) -> None:
         except Exception:
             pass
         else:
+            # Device init may have run while FlagGems was still registering
+            # the vendor ops. Bind the final addmm entry after import, too.
+            from .kunlunxin_addmm import patch_addmm
+
+            patch_addmm()
             try:
                 patch_klx_flag_gems_device_name()
             except Exception:

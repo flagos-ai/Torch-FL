@@ -49,3 +49,40 @@ def test_compile_does_not_populate_eager_launch_cache(monkeypatch):
     assert entry.calls == 0
     torch.testing.assert_close(gems.addmm(x), 2 * x)
     assert entry.calls == 1
+
+
+def test_vendor_import_completes_after_recursive_device_init(monkeypatch):
+    from types import SimpleNamespace
+
+    root = Path(__file__).resolve().parents[2] / "torch_fl/compat/flaggems"
+    package = ModuleType("klx")
+    package._env = SimpleNamespace(set_foreign=lambda *_: None)
+    package._vendor = SimpleNamespace(validate_explicit=lambda v: v)
+    monkeypatch.setitem(sys.modules, "klx", package)
+    shim = ModuleType("torch_fl.accelerator.kunlunxin._klx_compat")
+    shim.install_klx_cuda_shim = lambda: None
+    shim.patch_klx_flag_gems_device_name = lambda: None
+    shim.restore_klx_torch_randperm = lambda: None
+    monkeypatch.setitem(sys.modules, shim.__name__, shim)
+
+    def load(name):
+        spec = importlib.util.spec_from_file_location(
+            "klx.compat.flaggems." + name, root / (name + ".py")
+        )
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, module)
+        spec.loader.exec_module(module)
+        return module
+
+    gems = ModuleType("flag_gems")
+    monkeypatch.setitem(sys.modules, "flag_gems", gems)
+    wrapper = load("kunlunxin_addmm")
+    runtime = load("runtime")
+    # Device setup may run while flag_gems still has no vendor override.
+    wrapper.patch_addmm()
+    gems.addmm_kernel = SimpleNamespace(run=lambda: "eager", _first_run=lambda: "trace")
+    exec("def addmm(): return addmm_kernel.run()", gems.__dict__)
+    runtime.configure_vendor("kunlunxin", None)
+    assert gems.addmm() == "eager"
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert gems.addmm() == "trace"
