@@ -680,7 +680,7 @@ at::Tensor AdaptiveMaxPool3dBackwardKernelPython(const at::Tensor & grad_output,
 
 static TypedSourceSlot AddTensorFnSource("aten::add.Tensor", "flag_gems.add", "fb0edf418eebcfa98e41dff7d746ec8e1dc6d2742c252afbcb38a995ca5f3a72", "{\"abi\": \"fb0edf418eebcfa98e41dff7d746ec8e1dc6d2742c252afbcb38a995ca5f3a72\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"alpha\", \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.add\", \"op\": \"aten::add.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AddTensorKernelPython(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha) {
-#if defined(USE_DCU) || defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_ILUVATAR)
+#if defined(USE_DCU) || defined(USE_MACA) || defined(USE_ILUVATAR)
   if (!alpha.isIntegral(false))
     at::native::alpha_check(at::result_type(self, other), alpha);
 #endif
@@ -1690,7 +1690,13 @@ at::Tensor & ClampInplaceKernelPython(at::Tensor & self, const ::std::optional<a
   if (self.is_floating_point() || ClampScalarIsNaN(min) || ClampScalarIsNaN(max)) {
     at::assert_no_internal_overlap(self);
     // Preserve original input and bound values until NaNs have been restored.
-    auto result = ClampKernelPython(self, min, max);
+#if defined(USE_ASCEND)
+    // The pointwise host uses linear offsets for gapped views.
+    const auto input = self.contiguous();
+#else
+    const auto& input = self;
+#endif
+    auto result = ClampKernelPython(input, min, max);
     return CopyClampInplaceResult(self, result, false);
   }
   auto result = ClampInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.clamp_", {self, min, max}); }, static_cast<const at::Tensor&>(self), static_cast<const ::std::optional<at::Scalar>&>(min), static_cast<const ::std::optional<at::Scalar>&>(max));
@@ -1705,7 +1711,13 @@ at::Tensor & ClampInplaceTensorKernelPython(at::Tensor & self, const ::std::opti
     if (min) at::assert_no_partial_overlap(self, *min);
     if (max) at::assert_no_partial_overlap(self, *max);
     // Preserve original input and bound values until NaNs have been restored.
-    auto result = ClampTensorKernelPython(self, min, max);
+#if defined(USE_ASCEND)
+    // The pointwise host uses linear offsets for gapped views.
+    const auto input = self.contiguous();
+#else
+    const auto& input = self;
+#endif
+    auto result = ClampTensorKernelPython(input, min, max);
     return CopyClampInplaceResult(self, result, true);
   }
   auto result = ClampInplaceTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.clamp_tensor_", {self, min, max}); }, static_cast<const at::Tensor&>(self), static_cast<const ::std::optional<at::Tensor>&>(min), static_cast<const ::std::optional<at::Tensor>&>(max));
@@ -1725,7 +1737,13 @@ at::Tensor & ClampMaxInplaceKernelPython(at::Tensor & self, const at::Scalar & m
   if (self.is_floating_point() || ClampScalarIsNaN(max)) {
     at::assert_no_internal_overlap(self);
     // Preserve original input and bound values until NaNs have been restored.
-    auto result = ClampMaxKernelPython(self, max);
+#if defined(USE_ASCEND)
+    // The pointwise host uses linear offsets for gapped views.
+    const auto input = self.contiguous();
+#else
+    const auto& input = self;
+#endif
+    auto result = ClampMaxKernelPython(input, max);
     return CopyClampInplaceResult(self, result, false);
   }
   auto result = ClampMaxInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.clamp_max_", {self, max}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(max));
@@ -1745,7 +1763,13 @@ at::Tensor & ClampMinInplaceKernelPython(at::Tensor & self, const at::Scalar & m
   if (self.is_floating_point() || ClampScalarIsNaN(min)) {
     at::assert_no_internal_overlap(self);
     // Preserve original input and bound values until NaNs have been restored.
-    auto result = ClampMinKernelPython(self, min);
+#if defined(USE_ASCEND)
+    // The pointwise host uses linear offsets for gapped views.
+    const auto input = self.contiguous();
+#else
+    const auto& input = self;
+#endif
+    auto result = ClampMinKernelPython(input, min);
     return CopyClampInplaceResult(self, result, false);
   }
   auto result = ClampMinInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.clamp_min_", {self, min}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(min));
@@ -2224,10 +2248,17 @@ at::Tensor & ErfinvInplaceKernelPython(at::Tensor & self) {
   // The published FP32 kernel loses precision near +/-1 and writes dense storage.
   if (self.scalar_type() == at::kFloat) {
     if (const auto native = erfinv_inplace_dispatcher.KernelFor(Backend::kAscend)) {
-      auto dense = self.contiguous();
+      at::assert_no_internal_overlap(self);
+      auto dense = self.clone(at::MemoryFormat::Contiguous);
       native(dense);
-      if (!dense.is_same(self)) self.copy_(dense);
-      return self;
+      // One Newton step on erfc avoids cancellation in the FP32 tails.
+      // Keep the native values at zero, +/-1 and outside the domain.
+      const auto x = self.abs();
+      const auto y = dense.abs();
+      const auto residual = y.erfc() - (1.0 - x);
+      const auto correction = residual * (y * y).exp() * 0.886226925452758;
+      const auto interior = x.gt(0).logical_and(x.lt(1));
+      return self.copy_(at::where(interior, dense + dense.sign() * correction, dense));
     }
   }
 #endif
@@ -2266,12 +2297,17 @@ static TypedSourceSlot ExpOutFnSource("aten::exp.out", "flag_gems.exp_out", "6a8
 at::Tensor & ExpOutKernelPython(const at::Tensor & self, at::Tensor & out) {
   if (self.scalar_type() == at::kDouble) {
 #if defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || \
-    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU)
+    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_GCU)
     TORCH_CHECK(self.device() == out.device(), "exp: input and out must be on the same device");
     TORCH_CHECK(c10::canCast(at::kDouble, out.scalar_type()), "exp: result type Double cannot be cast to ", out.scalar_type());
     at::assert_no_partial_overlap(out, self);
     at::assert_no_internal_overlap(out);
     at::native::resize_output(out, self.sizes());
+#if defined(USE_GCU)
+    // GCU cannot lower FP64 pointwise arguments. Use the functional
+    // exp route before casting or writing into a possibly strided view.
+    return out.copy_(at::exp(self));
+#else
     const auto out_type = out.scalar_type();
     if (out_type != at::kDouble && out_type != at::kFloat &&
         out_type != at::kHalf && out_type != at::kBFloat16) {
@@ -2290,6 +2326,7 @@ at::Tensor & ExpOutKernelPython(const at::Tensor & self, at::Tensor & out) {
 #endif
     CallPythonOp_Generic("torch_fl.compat.flaggems.exponential.exp_double", {self, out});
     return out;
+#endif
 #endif
   }
   ExpOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.exp_out", {self, out}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(out));
@@ -2314,9 +2351,14 @@ static TypedSourceSlot ExpInplaceFnSource("aten::exp_", "flag_gems.exp_", "2f835
 at::Tensor & ExpInplaceKernelPython(at::Tensor & self) {
   if (self.scalar_type() == at::kDouble) {
 #if defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || \
-    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU)
+    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_GCU)
     auto& out = self;
     at::assert_no_internal_overlap(out);
+#if defined(USE_GCU)
+    // GCU cannot lower FP64 pointwise arguments. Use the functional
+    // exp route before casting or writing into a possibly strided view.
+    return out.copy_(at::exp(self));
+#else
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_GEMS_DEVICE_COPY) && \
     (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU))
     if (out.numel() && !out.is_non_overlapping_and_dense()) {
@@ -2328,6 +2370,7 @@ at::Tensor & ExpInplaceKernelPython(at::Tensor & self) {
 #endif
     CallPythonOp_Generic("torch_fl.compat.flaggems.exponential.exp_double", {self, out});
     return out;
+#endif
 #endif
   }
   auto result = ExpInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.exp_", {self}); }, static_cast<const at::Tensor&>(self));

@@ -1677,7 +1677,13 @@ def gen_flaggems_python_kernel(
                 )
             prelude += (
                 "    // Preserve original input and bound values until NaNs have been restored.\n"
-                f"    auto result = {source}(self, {operands});\n"
+                "#if defined(USE_ASCEND)\n"
+                "    // The pointwise host uses linear offsets for gapped views.\n"
+                "    const auto input = self.contiguous();\n"
+                "#else\n"
+                "    const auto& input = self;\n"
+                "#endif\n"
+                f"    auto result = {source}(input, {operands});\n"
                 f"    return CopyClampInplaceResult(self, result, {str(tensor_bounds).lower()});\n"
                 "  }\n"
             )
@@ -1921,10 +1927,11 @@ def gen_flaggems_python_kernel(
             )
         if op in ("exp", "exp_", "exp.out"):
             helper = "torch_fl.compat.flaggems.exponential.exp_double"
+            gcu = " || defined(USE_GCU)" if op != "exp" else ""
             prelude += (
                 "  if (self.scalar_type() == at::kDouble) {\n"
                 "#if defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || \\\n"
-                "    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU)\n"
+                f"    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU){gcu}\n"
             )
             if op == "exp":
                 prelude += (
@@ -1943,8 +1950,16 @@ def gen_flaggems_python_kernel(
                     )
                 prelude += "    at::assert_no_internal_overlap(out);\n"
                 if op == "exp.out":
+                    prelude += "    at::native::resize_output(out, self.sizes());\n"
+                prelude += (
+                    "#if defined(USE_GCU)\n"
+                    "    // GCU cannot lower FP64 pointwise arguments. Use the functional\n"
+                    "    // exp route before casting or writing into a possibly strided view.\n"
+                    "    return out.copy_(at::exp(self));\n"
+                    "#else\n"
+                )
+                if op == "exp.out":
                     prelude += (
-                        "    at::native::resize_output(out, self.sizes());\n"
                         "    const auto out_type = out.scalar_type();\n"
                         "    if (out_type != at::kDouble && out_type != at::kFloat &&\n"
                         "        out_type != at::kHalf && out_type != at::kBFloat16) {\n"
@@ -1965,6 +1980,7 @@ def gen_flaggems_python_kernel(
                     "#endif\n"
                     f'    CallPythonOp_Generic("{helper}", {{self, out}});\n'
                     "    return out;\n"
+                    "#endif\n"
                 )
             prelude += "#endif\n  }\n"
         if op == "leaky_relu":
@@ -2241,7 +2257,7 @@ def gen_flaggems_python_kernel(
             )
         elif op == "add.Tensor":
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_ILUVATAR)\n"
+                "#if defined(USE_DCU) || defined(USE_MACA) || defined(USE_ILUVATAR)\n"
                 "  if (!alpha.isIntegral(false))\n"
                 "    at::native::alpha_check(at::result_type(self, other), alpha);\n"
                 "#endif\n"
@@ -3259,10 +3275,17 @@ def gen_flaggems_python_kernel(
                 "  // The published FP32 kernel loses precision near +/-1 and writes dense storage.\n"
                 "  if (self.scalar_type() == at::kFloat) {\n"
                 "    if (const auto native = erfinv_inplace_dispatcher.KernelFor(Backend::kAscend)) {\n"
-                "      auto dense = self.contiguous();\n"
+                "      at::assert_no_internal_overlap(self);\n"
+                "      auto dense = self.clone(at::MemoryFormat::Contiguous);\n"
                 "      native(dense);\n"
-                "      if (!dense.is_same(self)) self.copy_(dense);\n"
-                "      return self;\n"
+                "      // One Newton step on erfc avoids cancellation in the FP32 tails.\n"
+                "      // Keep the native values at zero, +/-1 and outside the domain.\n"
+                "      const auto x = self.abs();\n"
+                "      const auto y = dense.abs();\n"
+                "      const auto residual = y.erfc() - (1.0 - x);\n"
+                "      const auto correction = residual * (y * y).exp() * 0.886226925452758;\n"
+                "      const auto interior = x.gt(0).logical_and(x.lt(1));\n"
+                "      return self.copy_(at::where(interior, dense + dense.sign() * correction, dense));\n"
                 "    }\n"
                 "  }\n"
                 "#endif\n"
@@ -4907,6 +4930,23 @@ def gen_wrapper(op, fn_type, dispatcher, ret_type, args):
     # in the backend kernel never sees an out-of-range index. See
     # csrc/aten/index_bounds.h.
     prelude = _index_bounds_prelude(op, args) + _same_device_prelude(op, args)
+    if op in ("add.Tensor", "sub.Tensor", "add_.Tensor", "sub_.Tensor"):
+        # Validate before both ACLNN and the published FlagGems host can cast
+        # alpha or broadcast an in-place destination to the result shape.
+        prelude += (
+            "#if defined(USE_ASCEND)\n"
+            "  if (!alpha.isIntegral(false))\n"
+            "    at::native::alpha_check(at::result_type(self, other), alpha);\n"
+        )
+        if op in ("add_.Tensor", "sub_.Tensor"):
+            prelude += (
+                "  if (!self.sizes().equals(other.sizes())) {\n"
+                "    const auto shape = at::infer_size_dimvector(self.sizes(), other.sizes());\n"
+                '    TORCH_CHECK(self.sizes().equals(shape), "output with shape ", self.sizes(),\n'
+                '                " doesn\'t match the broadcast shape ", shape);\n'
+                "  }\n"
+            )
+        prelude += "#endif\n"
     if op in ("sum.dim_IntList", "sum.IntList_out"):
         # PyTorch accepts dim 0 and -1 for a scalar and keeps the result
         # scalar even with keepdim. FlagGems takes dim modulo input rank.

@@ -1789,6 +1789,10 @@ at::Tensor & WrapperAddScalarOut(const at::Tensor & self, const at::Scalar & oth
 }
 at::Tensor WrapperAddTensor(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha) {
   CheckSameFlagosDevice(self, other);
+#if defined(USE_ASCEND)
+  if (!alpha.isIntegral(false))
+    at::native::alpha_check(at::result_type(self, other), alpha);
+#endif
   return at::native::flagos::add_tensor_dispatcher(self, other, alpha);
 }
 at::Tensor & WrapperAddOut(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha, at::Tensor & out) {
@@ -1802,6 +1806,15 @@ at::Tensor & WrapperAddInplaceScalar(at::Tensor & self, const at::Scalar & other
 }
 at::Tensor & WrapperAddInplaceTensor(at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha) {
   CheckSameFlagosDevice(self, other);
+#if defined(USE_ASCEND)
+  if (!alpha.isIntegral(false))
+    at::native::alpha_check(at::result_type(self, other), alpha);
+  if (!self.sizes().equals(other.sizes())) {
+    const auto shape = at::infer_size_dimvector(self.sizes(), other.sizes());
+    TORCH_CHECK(self.sizes().equals(shape), "output with shape ", self.sizes(),
+                " doesn't match the broadcast shape ", shape);
+  }
+#endif
   return at::native::flagos::add_inplace_tensor_dispatcher(self, other, alpha);
 }
 at::Tensor WrapperAddbmm(const at::Tensor & self, const at::Tensor & batch1, const at::Tensor & batch2, const at::Scalar & beta, const at::Scalar & alpha) {
@@ -5904,6 +5917,10 @@ at::Tensor & WrapperSubScalarOut(const at::Tensor & self, const at::Scalar & oth
   return at::native::flagos::sub_scalar_out_dispatcher(self, other, alpha, out);
 }
 at::Tensor WrapperSubTensor(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha) {
+#if defined(USE_ASCEND)
+  if (!alpha.isIntegral(false))
+    at::native::alpha_check(at::result_type(self, other), alpha);
+#endif
   return at::native::flagos::sub_tensor_dispatcher(self, other, alpha);
 }
 at::Tensor & WrapperSubOut(const at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha, at::Tensor & out) {
@@ -5913,6 +5930,15 @@ at::Tensor & WrapperSubInplaceScalar(at::Tensor & self, const at::Scalar & other
   return at::native::flagos::sub_inplace_scalar_dispatcher(self, other, alpha);
 }
 at::Tensor & WrapperSubInplaceTensor(at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha) {
+#if defined(USE_ASCEND)
+  if (!alpha.isIntegral(false))
+    at::native::alpha_check(at::result_type(self, other), alpha);
+  if (!self.sizes().equals(other.sizes())) {
+    const auto shape = at::infer_size_dimvector(self.sizes(), other.sizes());
+    TORCH_CHECK(self.sizes().equals(shape), "output with shape ", self.sizes(),
+                " doesn't match the broadcast shape ", shape);
+  }
+#endif
   return at::native::flagos::sub_inplace_tensor_dispatcher(self, other, alpha);
 }
 at::Tensor WrapperSum(const at::Tensor & self, ::std::optional<at::ScalarType> dtype) {

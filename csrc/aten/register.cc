@@ -35,6 +35,10 @@
 #include <ATen/ops/_conj_native.h>
 #include <ATen/Functions.h>
 #include <ATen/MemoryOverlap.h>
+#if defined(USE_ASCEND)
+#include <ATen/InferSize.h>
+#include <ATen/native/BinaryOps.h>
+#endif
 #include <ATen/native/ReduceOpsUtils.h>
 #include <ATen/native/Resize.h>
 #include <ATen/ops/logsumexp_native.h>
