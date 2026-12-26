@@ -35,7 +35,10 @@ def _philox_words(seed, index, counter, domain):
     low = index.to(tl.uint32)
     high = (index >> 32).to(tl.uint32)
     zeros = tl.full(index.shape, 0, tl.uint32)
-    return tl.philox(seed.to(tl.uint64), low, high, zeros + counter, zeros + domain)
+    # The JIT can specialize a scalar equal to one as a Python integer.
+    return tl.philox(
+        tl.cast(seed, tl.uint64), low, high, zeros + counter, zeros + domain
+    )
 
 
 @triton.jit
@@ -183,7 +186,7 @@ def sample_dirichlet(alpha, generator=None):
 def _random_range(out, count, seed, low, width, BLOCK: tl.constexpr):
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     # Width is passed through a signed host argument. Zero denotes 2**64.
-    span = width.to(tl.uint64)
+    span = tl.cast(width, tl.uint64)
     divisor = tl.where(span == 0, tl.full((), 1, tl.uint64), span)
     cutoff = (tl.full((), 0, tl.uint64) - divisor) % divisor
     pending = index < count
@@ -193,7 +196,7 @@ def _random_range(out, count, seed, low, width, BLOCK: tl.constexpr):
         word = (first.to(tl.uint64) << 32) | second.to(tl.uint64)
         accept = pending & (word >= cutoff)
         offset = tl.where(span == 0, word, word % divisor)
-        value = (offset + low.to(tl.uint64)).to(tl.int64)
+        value = (offset + tl.cast(low, tl.uint64)).to(tl.int64)
         tl.store(out + index, value, accept)
         pending = pending & (word < cutoff)
         attempt += 1

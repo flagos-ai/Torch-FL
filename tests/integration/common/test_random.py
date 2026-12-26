@@ -244,6 +244,21 @@ def test_randint_zero_low_integer_factory(dtype):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("low,high", [(1, 10), (-3, -2), (1, 2)])
+def test_randint_specialized_integer_bounds(low, high):
+    device = torch.device("flagos:0")
+    with torch.random.fork_rng(devices=[0], device_type="flagos"):
+        torch.flagos.manual_seed(1)
+        result = torch.randint(low, high, (16, 16), device=device, dtype=torch.int32)
+        assert result.device == device
+        assert result.dtype == torch.int32 and result.shape == (16, 16)
+        values = result.cpu()
+        assert ((values >= low) & (values < high)).all()
+        if high == low + 1:
+            torch.testing.assert_close(values, torch.full_like(values, low))
+
+
+@pytest.mark.anyplatform
 def test_random_from_replays_strided_integer_draws():
     device = torch.device("flagos:0")
     with torch.random.fork_rng(devices=[0], device_type="flagos"):
