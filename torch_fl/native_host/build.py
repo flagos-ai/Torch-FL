@@ -997,7 +997,7 @@ def stage_python_hosts(
     # from physical source strides. Hygon also uses aminmax.out for bounds.
     # Compile the wheel's stride-aware common hosts for these paths (#895).
     providers = {}
-    if vendor == "kunlunxin" and "erfinv_" in seed_functions:
+    if vendor in ("kunlunxin", "metax") and "erfinv_" in seed_functions:
         # Match the generic provider selected by the eager wrapper (#1141).
         providers["erfinv_"] = importlib.import_module("flag_gems.ops.erfinv_").erfinv_
     # Kunlunxin also needs the common rank-specialized path for gapped views.
@@ -1052,7 +1052,12 @@ def stage_python_hosts(
             ]
             compatibility_functions.append(exponential.exp_double)
         if full_build and vendor == "hygon":
-            from torch_fl.compat.flaggems import hygon_rng
+            from torch_fl.compat.flaggems import hygon_addmm, hygon_rng
+
+            manifest.setdefault("compatibility_ops", {})[hygon_addmm.__name__] = [
+                "addmm_vector"
+            ]
+            compatibility_functions.append(hygon_addmm.addmm_vector)
 
             manifest.setdefault("compatibility_ops", {})[hygon_rng.__name__] = list(
                 hygon_rng.__all__

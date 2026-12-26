@@ -17,6 +17,7 @@ __all__ = (
     "poisson",
     "standard_gamma",
     "sample_dirichlet",
+    "random_from",
     "randperm",
     "randperm_out",
 )
@@ -179,6 +180,65 @@ def sample_dirichlet(alpha, generator=None):
 
 
 @triton.jit
+def _random_range(out, count, seed, low, width, BLOCK: tl.constexpr):
+    index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    # Width is passed through a signed host argument. Zero denotes 2**64.
+    span = width.to(tl.uint64)
+    divisor = tl.where(span == 0, tl.full((), 1, tl.uint64), span)
+    cutoff = (tl.full((), 0, tl.uint64) - divisor) % divisor
+    pending = index < count
+    attempt = 0
+    while tl.sum(pending.to(tl.int32), axis=0) > 0:
+        first, second, _, _ = _philox_words(seed, index, attempt, 3)
+        word = (first.to(tl.uint64) << 32) | second.to(tl.uint64)
+        accept = pending & (word >= cutoff)
+        offset = tl.where(span == 0, word, word % divisor)
+        value = (offset + low.to(tl.uint64)).to(tl.int64)
+        tl.store(out + index, value, accept)
+        pending = pending & (word < cutoff)
+        attempt += 1
+
+
+def _integer_range(dtype, low, high):
+    if dtype == torch.bool:
+        minimum, maximum = 0, 1
+    elif dtype.is_floating_point:
+        info = torch.finfo(dtype)
+        minimum, maximum = int(info.min), int(2 / info.eps)
+        if high is not None:
+            maximum = int(info.max)
+    else:
+        info = torch.iinfo(dtype)
+        minimum, maximum = info.min, info.max
+    stop = maximum + 1 if high is None else high
+    if low >= stop:
+        raise RuntimeError(f"random_ expects from={low} to be less than to={stop}")
+    if low < minimum or stop - 1 > maximum:
+        raise RuntimeError("random_ bounds exceed the output dtype")
+    width = stop - low
+    return width - (1 << 64) if width >= 1 << 63 else width
+
+
+def random_from(out, low, high=None, *, generator=None):
+    """Fill a Hygon view from the device generator without HIP Torch."""
+    if out.is_complex():
+        raise RuntimeError("random_ expects a real output dtype")
+    width = _integer_range(out.dtype, low, high)
+    if not out.numel():
+        return out
+    if torch._debug_has_internal_overlap(out) == 1:
+        raise RuntimeError("random_ output has overlapping elements")
+    with torch.flagos.device(out.device):
+        result = torch.empty_like(out, memory_format=torch.contiguous_format)
+        seed = _seed(out.device, generator)
+        block = 256
+        _random_range[(triton.cdiv(out.numel(), block),)](
+            result, out.numel(), seed, low, width, block
+        )
+    return out.copy_(result)
+
+
+@triton.jit
 def _shuffle_equal_keys(keys, indices, count, seed, BLOCK: tl.constexpr):
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     key = tl.load(keys + index, index < count, other=0)
@@ -273,6 +333,10 @@ def register():
     global _LIBRARY
     if _LIBRARY is None:
         library = torch.library.Library("aten", "IMPL", "PrivateUse1")
+        from torch_fl import _build_config
+
+        if not getattr(_build_config, "NATIVE_VENDOR", False):
+            library.impl("random_.from", random_from)
         library.impl("bernoulli_.Tensor", bernoulli_tensor_)
         library.impl("poisson", poisson)
         library.impl("_standard_gamma", standard_gamma)
