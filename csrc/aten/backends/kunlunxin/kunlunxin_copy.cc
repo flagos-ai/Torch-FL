@@ -8,6 +8,7 @@
 #if defined(USE_KUNLUNXIN) && defined(FLAGOS_KUNLUNXIN_KERNEL)
 
 #include <ATen/ATen.h>
+#include <xpu/refactor/xpukernel_math.h>
 
 #include "kunlunxin_common.h"
 
@@ -54,6 +55,28 @@ class KunlunxinCopyCall {
   KunlunxinDeviceGuard guard_;
 };
 
+// A chunk of an attention output has contiguous rows separated by gaps.
+// Verify that each outer step skips the entire inner span and that the
+// touched elements fit in the SDK's 32-bit index range.
+bool CanUpdateView(const at::Tensor& dst, const at::Tensor& src) {
+  if (src.scalar_type() != at::kFloat || !src.is_contiguous() ||
+      dst.dim() < 2 || dst.dim() > 4 || dst.stride(-1) != 1 ||
+      dst.is_alias_of(src) || dst.is_neg() || src.is_neg()) {
+    return false;
+  }
+  int64_t span = 1;
+  for (int64_t i = dst.dim() - 1; i >= 0; --i) {
+    const auto stride = dst.stride(i);
+    const auto steps = dst.size(i) - 1;
+    if (stride <= 0 || stride > INT32_MAX ||
+        (steps && (stride < span || steps > (INT32_MAX - span) / stride))) {
+      return false;
+    }
+    span += steps * stride;
+  }
+  return true;
+}
+
 } // namespace
 
 bool StridedCopy(const at::Tensor& dst, const at::Tensor& src) {
@@ -76,20 +99,6 @@ bool StridedCopy(const at::Tensor& dst, const at::Tensor& src) {
     return true;
   }
 
-  // The vendor entry point is `contiguous`: it materialises the *source*
-  // through its own strides, but it writes the *destination* densely from
-  // `dst.data_ptr()` -- the destination descriptor's strides are ignored.
-  // Handing it a strided destination lands the source in the wrong elements
-  // (measured: `padded[:, 2:10].copy_(input)` wrote the source rows dense from
-  // the view's storage offset, so only the first rows of the padded output
-  // came out right and the rest kept the fill). A strided destination takes
-  // the caller's host round-trip instead. This also subsumes the aliasing
-  // guard a stride-0 dim would need: extent > 1 with stride 0 is never
-  // contiguous.
-  if (!dst.is_contiguous()) {
-    return false;
-  }
-
   // Not a general broadcast copy, so a source broadcasting against a
   // differently shaped destination takes the caller's host round-trip
   // instead. A rank-0 pair still compares equal here, because
@@ -97,6 +106,20 @@ bool StridedCopy(const at::Tensor& dst, const at::Tensor& src) {
   // vector on both sides.
   if (dst.sizes() != src.sizes()) {
     return false;
+  }
+
+  // XDNN contiguous honors only the source strides. For a strided destination
+  // write through its view instead. The data pointer already includes the
+  // storage offset, so the SDK receives a zero relative offset.
+  if (!dst.is_contiguous()) {
+    if (!CanUpdateView(dst, src)) {
+      return false;
+    }
+    KunlunxinCopyCall call(dst);
+    return call.finish(xpytorch::xpu::api::as_strided_view_update(
+        GetKunlunxinContext(dst), src.const_data_ptr<float>(),
+        dst.mutable_data_ptr<float>(), dst.sizes().vec(), dst.strides().vec(),
+        0)) == 0;
   }
 
   KunlunxinCopyCall call(dst);

@@ -115,6 +115,25 @@ def test_leaky_relu_preserves_pointwise_values():
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "shape, chunk", [((1, 16, 4, 64, 128), 2), ((2, 3, 5, 3, 7), 4)]
+)
+def test_copy_into_strided_attention_chunk(shape, chunk):
+    host = torch.full(shape, -1.0)
+    device = host.to("flagos:0")
+    view = device[:, :, chunk]
+    source = torch.arange(view.numel(), dtype=torch.float32).reshape(view.shape)
+    values = source.to(device.device)
+
+    host[:, :, chunk].copy_(source)
+    result = view.copy_(values)
+    assert result is view and result.device == device.device
+    assert not view.is_contiguous() and view.storage_offset() > 0
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
+    torch.testing.assert_close(values.cpu(), source, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_silu_after_removing_convolution_padding():
     host = torch.linspace(-4, 4, 6144 * 240).reshape(1, 6144, 240).bfloat16()
     host[:, :, 237:] = 17
