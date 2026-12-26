@@ -663,6 +663,12 @@ def flagos_compile_backend(
     # codegen backend registration reads them.
     register_inductor_device()
 
+    build = _platform.build_info()
+    if build.platform == "metax" and not build.native_hosts:
+        from torch_fl.compile.metax_convolution import configure_patch_bias
+
+        configure_patch_bias(gm, config_patches)
+
     # Hand the graph to inductor untouched -- it is on flagos and stays there.
     try:
         return compile_fx(gm, example_inputs, config_patches=config_patches)

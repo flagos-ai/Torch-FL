@@ -275,6 +275,49 @@ def test_metax_compiled_sdpa_transpose(device, shared):
 
 
 @metax_only
+def test_metax_compiled_patch_projection_bias(device):
+    from tests.integration.common._patch_projection import bf16_patch_projection
+
+    def project(x, w, b):
+        return torch.nn.functional.conv3d(x, w, b, stride=(2, 16, 16))
+
+    compiled = torch.compile(project, backend="flagos", fullgraph=True)
+    for count in (2, 5):
+        args, expected = bf16_patch_projection(count, device)
+        result = compiled(*args)
+        assert_on_flagos(result)
+        assert result.device == args[0].device
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+        torch.testing.assert_close(result.cpu(), project(*args).cpu(), rtol=0, atol=0)
+
+
+@metax_only
+def test_metax_patch_projection_preserves_compiler_options():
+    from torch._inductor import config
+
+    from torch_fl.compile.metax_convolution import configure_patch_bias
+
+    graph = torch.fx.Graph()
+    args = [graph.placeholder(name) for name in ("x", "w", "b")]
+    graph.output(graph.call_function(torch.conv3d, tuple(args)))
+    gm = torch.fx.GraphModule({}, graph)
+
+    disabled = {"emulate_precision_casts": False}
+    configure_patch_bias(gm, disabled)
+    assert "post_grad_custom_post_pass" not in disabled
+    custom = {"emulate_precision_casts": True, "post_grad_custom_post_pass": None}
+    configure_patch_bias(gm, custom)
+    assert custom["post_grad_custom_post_pass"] is None
+
+    defaults = {"emulate_precision_casts": True}
+    with config.patch(post_grad_custom_post_pass=lambda graph: None):
+        configure_patch_bias(gm, defaults)
+        assert "post_grad_custom_post_pass" not in defaults
+    configure_patch_bias(gm, defaults)
+    assert defaults["post_grad_custom_post_pass"].uuid()
+
+
+@metax_only
 def test_metax_compiled_vision_segment_lengths(device):
     def lengths(grid):
         areas = grid[:, 1] * grid[:, 2]
