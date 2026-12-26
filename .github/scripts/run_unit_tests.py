@@ -128,10 +128,11 @@ def shared_cpu_files(root):
                                 shlex.split(line, comments=True)
                             )
                         continue
-                    match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=\(", line)
+                    match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)(\+?=)\(", line)
                     if match:
                         current_array = match.group(1)
-                        arrays[current_array] = []
+                        if match.group(2) == "=" or current_array not in arrays:
+                            arrays[current_array] = []
 
                 for line in run.replace("\\\n", " ").splitlines():
                     args = shlex.split(line, comments=True)
@@ -145,12 +146,28 @@ def shared_cpu_files(root):
                         else:
                             expanded.append(arg)
                     args = expanded
-                    if args[:3] not in (
-                        ["python", "-m", "pytest"],
-                        ["python3", "-m", "pytest"],
-                    ):
+                    if not args or args[0] not in ("python", "python3"):
                         continue
-                    paths, index = set(), 3
+                    if args[1:4] == ["-m", "coverage", "run"]:
+                        index = 4
+                        while index < len(args):
+                            option = args[index]
+                            if option == "--append" or option.startswith(
+                                ("--rcfile=", "--include=")
+                            ):
+                                index += 1
+                            elif option in ("--rcfile", "--include"):
+                                index += 2
+                            else:
+                                break
+                        args = args[:1] + args[index:]
+                    if args[1:3] == ["-m", "pytest"]:
+                        index = 3
+                    elif args[1:2] == ["tests/unit/run_cpu_runtime_tests.py"]:
+                        index = 2
+                    else:
+                        continue
+                    paths = set()
                     while index < len(args):
                         arg = args[index]
                         if arg.startswith("tests/unit/") and arg.endswith(".py"):

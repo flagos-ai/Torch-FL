@@ -15,6 +15,8 @@
 """Exercise the startup contract without importing the native extension."""
 
 import ast
+import importlib.util
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -208,3 +210,40 @@ def test_profile_selection_is_part_of_the_first_phase():
         and node.args[0].value == "FLAGOS_STARTUP_PROFILE"
         for node in ast.walk(conf)
     )
+
+
+def test_extension_dependencies_use_torch_core_before_stream_api(monkeypatch, tmp_path):
+    monkeypatch.setitem(
+        sys.modules, "torch_fl", SimpleNamespace(_env=SimpleNamespace())
+    )
+    spec = importlib.util.spec_from_file_location(
+        "_test_extension_loader", SOURCE.parent / "accelerator" / "_loader.py"
+    )
+    loader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loader)
+
+    torch_lib = tmp_path / "torch" / "lib"
+    wheel = tmp_path / "wheel"
+    core = [
+        torch_lib / name for name in ("libc10.so", "libtorch.so", "libtorch_cpu.so")
+    ]
+    stream = wheel / "lib" / "libstream_api.so"
+    for path in [*core, stream, wheel / "lib" / "libtorch_cuda.so"]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    monkeypatch.setattr(loader, "_PACKAGE_DIR", str(wheel))
+    loaded = []
+
+    def dlopen(path, *, mode):
+        assert mode == loader.ctypes.RTLD_GLOBAL
+        loaded.append(Path(path))
+
+    monkeypatch.setattr(loader.ctypes, "CDLL", dlopen)
+    torch_file = str(torch_lib.parent / "__init__.py")
+    loader.load_extension_dependencies(torch_file)
+    assert loaded == [*core, stream]
+
+    stream.unlink()
+    loaded.clear()
+    loader.load_extension_dependencies(torch_file)
+    assert loaded == core

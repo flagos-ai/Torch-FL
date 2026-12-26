@@ -10,10 +10,9 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from native_host_test_utils import torch_fl_source
 
-SOURCE = (
-    Path(__file__).resolve().parents[2] / "torch_fl/native_host/device_artifacts.py"
-)
+SOURCE = torch_fl_source("native_host/device_artifacts.py")
 SPEC = importlib.util.spec_from_file_location("native_device_artifacts_test", SOURCE)
 artifacts = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(artifacts)
@@ -311,3 +310,62 @@ def test_device_specialization_uses_the_admitted_compiler_key(
     else:
         with pytest.raises(RuntimeError, match="device specialization key"):
             artifacts._specialization_key_function(compiler)
+
+
+def test_nvidia_bundle_uses_published_compiler_fingerprint_and_checks_binary(
+    tmp_path, monkeypatch
+):
+    build_key = "nvidia compiler key"
+    digest = hashlib.sha256(build_key.encode()).hexdigest()
+    output = compiler_output(tmp_path / "build", digest)
+    target = SimpleNamespace(backend="cuda", arch=80, warp_size=32)
+    metadata = output / "compiler-directory/kernel.json"
+    metadata.write_text(json.dumps({"hash": digest, "target": vars(target)}))
+
+    class ASTSource:
+        name = "kernel"
+
+        def parse_options(self):
+            return {"num_warps": 4}
+
+    def key(source, backend, options, env):
+        assert source.name == "kernel"
+        assert backend.hash() == "build toolkit"
+        assert options == {"num_warps": 4}
+        assert env == {"SM": "80"}
+        return build_key
+
+    backend = SimpleNamespace(
+        binary_ext="fatbin",
+        parse_options=lambda options: options,
+        hash=lambda: "build toolkit",
+    )
+    compiler = SimpleNamespace(
+        ASTSource=ASTSource,
+        GPUTarget=SimpleNamespace,
+        get_cache_key=key,
+        driver=SimpleNamespace(
+            active=SimpleNamespace(get_current_target_inside=lambda: target)
+        ),
+        make_backend=lambda current: backend,
+        get_cache_invalidating_env_vars=lambda: {"SM": "80"},
+        CompiledKernel=lambda _src, files, _key: Path(
+            files["kernel.fatbin"]
+        ).read_bytes(),
+    )
+    monkeypatch.setitem(sys.modules, "triton.compiler.compiler", compiler)
+    bundle = tmp_path / "bundle"
+    artifacts.bundle([output], bundle, "fatbin", record_backend=True)
+    installed = artifacts.DeviceArtifacts(bundle, compiler, required=True)
+    backend.hash = lambda: "runtime toolkit"
+    assert installed.lookup(ASTSource(), None, None, None) == (b"device binary", digest)
+    with pytest.raises(RuntimeError, match="no compiler fingerprint"):
+        installed.lookup(
+            ASTSource(),
+            SimpleNamespace(backend="cuda", arch=90, warp_size=32),
+            None,
+            None,
+        )
+    (bundle / digest / "kernel.fatbin").write_bytes(b"corrupt")
+    with pytest.raises(RuntimeError, match="artifact checksum mismatch"):
+        installed.lookup(ASTSource(), target, None, None)

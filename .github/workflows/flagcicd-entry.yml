@@ -175,6 +175,8 @@ jobs:
       checkout_ref: ${{ needs.plan.outputs.source_sha }}
       execution_plan_artifact: ${{ needs.plan.outputs.plan_artifact || 'missing-required-execution-plan' }}
       execution_plan_context: ${{ needs.plan.outputs.context }}
+      codegen_coverage_artifact: ${{ needs.codegen.outputs.coverage_artifact }}
+      agnostic_coverage_artifact: ${{ needs.agnostic.outputs.coverage_artifact }}
 
   complete:
     name: FlagCICD complete
