@@ -66,7 +66,7 @@ def worker(rank, world_size):
     if rank == 0:
         check(
             "reduce sum -> rank0",
-            torch.equal(t2.cpu(), torch.tensor([3.0, 3.0, 3.0, 3.0])),
+            torch.equal(t2.cpu(), torch.full((4,), world_size * (world_size + 1) / 2)),
         )
 
     # --- gather to rank0 ---

@@ -96,5 +96,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--world-size", type=int, default=4)
     args = ap.parse_args()
+    if args.world_size < 4 or args.world_size % 2:
+        ap.error("DP x TP requires an even world size of at least four")
     mp.set_start_method("spawn", force=True)
     mp.spawn(worker, args=(args.world_size,), nprocs=args.world_size, join=True)

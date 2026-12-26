@@ -41,11 +41,6 @@ import os
 import torch_fl  # noqa: F401
 import torch
 
-try:
-    import flagcx  # noqa: F401  self-registers "flagcx" backend when present
-except ImportError:
-    flagcx = None
-
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch.distributed.device_mesh import init_device_mesh
@@ -138,12 +133,13 @@ def worker(rank, world_size):
     torch.cuda.set_device(rank)  # flagos:i shares physical MetaX GPU i
 
     dist.init_process_group(backend="flagos", rank=rank, world_size=world_size)
-    results = []
+    backend = dist.group.WORLD._inner.name()
+    results = [("FlagCX process group", backend == "flagcx")]
 
     if rank == 0:
         print(
             f"[setup] GEMS_VENDOR={os.environ.get('GEMS_VENDOR', '?')} "
-            f"flagcx={'yes' if flagcx else 'no'} world={world_size}",
+            f"backend={backend} world={world_size}",
             flush=True,
         )
 
@@ -174,7 +170,7 @@ def worker(rank, world_size):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--world-size", type=int, default=2)
+    ap.add_argument("--world-size", type=int, choices=(2, 4), default=2)
     args = ap.parse_args()
     mp.set_start_method("spawn", force=True)
     mp.spawn(worker, args=(args.world_size,), nprocs=args.world_size, join=True)
