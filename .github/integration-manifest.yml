@@ -91,6 +91,15 @@ steps:
     environment_from_config:
       environment_check: FLAGOS_ENVIRONMENT_CHECK
 
+  # Qualify the physical BW1000 before the other Hygon suites.
+  - id: bw1000_fp8_ci
+    name: Qualify BW1000 FP8 scaled GEMM
+    platforms: [hygon]
+    command: >-
+      python "$GITHUB_WORKSPACE/benchmarks/bw1000_fp8_ci.py"
+      --reference "$GITHUB_WORKSPACE/benchmarks/fixtures/h800-reference.pt"
+      --output "$FLAGCICD_REPORT_DIR/bw1000-fp8-perf.json"
+
   # The independent Iluvatar runtime must keep the official CPU torch core.
   # Audit mapped core libraries, ELF dependencies and the BI-V150 Triton target
   # before the shared operator suites, then launch a Triton add probe.
