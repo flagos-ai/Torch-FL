@@ -2126,3 +2126,52 @@ rerun on `s600-ops` `5ef25ec` (`fd_final2.log`):
   single-term device kernel), and 4-core token-parallel prefill with
   3 super-tasks/layer.  Components and measurements for all of these are
   in place; the integration is the remaining work.
+
+## 6.74 FD decode T=1 device attention chain + prefill padded silu (2026-12-26 09:25)
+
+环境：`s600-ops` `d407a38`，lib 10,213,008B；`~/Torch-FL` 与 host 一致；未 commit。
+
+### 6.74.1 decode device attention chain
+- 实现（`s600_full_device.cc` `FdDecode` kv8 分支）：
+  `s600_tae_bmm_f16_qk_tm_dev(ctx, dec_L, Lpad, qn_dev, k_tm, n_kv, scale,
+  scores)` → `s600_own_softmax_heads_run(ctx, scores, probs, pf_sm_param,
+  T=1, H=16, kv_len=dec_L, past=dec_L-1, NULL)` →
+  `s600_tae_bmm_f16_pv_tm_dev(ctx, dec_L, Lpad, probs, v_tm, n_kv, dec_attn)`
+  （f16 [16,128] 直接作 O 的 A，无 host 中间拷贝）；`Lpad =
+  s600_own_softmax_heads_lpad(1,16,dec_L)`（≤256→256, ≤512→512, ≤1024→1024,
+  2048→2048）；`dec_scores/probs` 容量按 `16*next_pow2(max(256,max_seq))` 分配；
+  `pf_sm_param` 32768 f32=128KB ≥ heads_slice_bufsize 98304。`heads_run`
+  内部每次调用会按当前 `kv_len/past` 填 param（库实现），故每 step 无需额外预填。
+- 回退：`FLAGOS_S600_DEC_ATTN_DEV=0` 回到 `_qk_tm` → `at::_softmax_out` →
+  `_pv_tm` 旧路径（旧路径仍在，token 389 ✓）。
+- 板测（`fd_task_attn.log`、`fd_ab_curve.log`）：
+  * tokens：L16–L256 prefill 全对（13/3283/19846/13876/34208）、DEC24
+    **tok 389 ✓**（dev 与 fallback 均对）。
+  * DEC24 A/B（同库同机 2 轮）：dev 102.26/101.65ms vs old 101.07/102.73ms
+    → **总时长基本持平（~102ms，噪声 ±1.5ms）**；分项（`FD_DEC_SPLIT`）：
+    dev `qk ~12.2–12.3 / sm 5.73–5.75 / pv 9.8–10.0` vs old
+    `qk 11.9–12.1 / sm 3.0–5.7 / pv 11.9–14.0` → **pv 省 ~2.5–4ms，sm 增
+    ~0–1.5ms（T=1 heads 含 copy-path/param 开销 ~205µs/层），qk 持平**；
+    收益主要是去掉 `at::softmax`（host 0 软 max 搬运），并为 superlayer 的
+    device 注意力链铺路。
+  * 长 L 曲线（dev 链，`FD_DEC_SPLIT`）：L=32 qk 12.5/sm 5.8/pv 10.3；
+    L=64 qk 15.5/sm 5.7/pv 13.7；L=128 qk 22.9/sm 5.7/pv 20.4；
+    L=256 qk ~41/sm 5.8/pv ~39；L=257（Lpad 跳 512）qk 50.7/sm 7.0/pv 48.2 ms。
+    Lpad=heads_lpad 在 L≤256 保持 256，无额外变慢；L=257 起 Lpad=512 自然增长。
+
+### 6.74.2 prefill padded `OwnSiluRaw`
+- 实现：`FdCreate` 分配 `pf_gate_pad/up_pad/mlp_pad`（大小
+  `SiluPadElems(16*inter)`；inter=3072 时 16*3072=49152 已是最大 silu bucket
+  → pad=49152=n16），`pf_gate/up/mlp` 为其前 n16 元素视图给 TAE 用；
+  prefill 中改调 `OwnSiluRaw(pf_gate_pad, pf_up_pad, pf_mlp_pad, 16*inter)`
+  （ext 零拷贝，一次 task）。回退 `FLAGOS_S600_PF_SILU_RAW=0` 回 `SiluMulOwn`
+  + `.copy_()`。
+- 板测：`silu` 分项 **13.55 → 5.13ms/chunk**（首 chunk 5.64）；L16 warm
+  `total 168.52→155.94ms`、`tae(mm) 60.47→58.71`、silu 13.55→5.13；
+  L16–L256 prefill wall：**157.5 / 307.5 / 648.6 / 1501.4 / 3861.0 ms**
+  （此前 169.2 / 329.8 / 689.8 / 1575.4 / 4025.7 → L16 −11.7ms、L256 −164.7ms）；
+  tokens 全对（13/3283/19846/13876/34208）；fallback `PF_SILU_RAW=0` 时
+  silu=13.35ms/chunk、tokens 对。
+- 说明：`OwnSiluRaw` 仅支持 n≤49152；本模型 16*3072=49152 恰好上限；
+  其他 inter 会因 pad16>n16 仍可工作（多算尾部）但若 n16>49152 自动回退
+  `SiluMulOwn`。

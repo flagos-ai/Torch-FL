@@ -21,11 +21,17 @@ struct FdPlan {
   std::vector<std::vector<at::Tensor>> qtab, ktab;
   at::Tensor kv_k, kv_v;
   at::Tensor hidden_a, hidden_b, norm, q, k, v, qn, kn, attn, proj, gate, up, mlp, logits;
+  at::Tensor dec_attn;  // f16 [n_heads*head_dim] device PV output (decode dev chain)
   at::Tensor state, scratch, state_h, state_n, scratch_n;
   int silu_pad = 0;  // padded element count for silu gate/up/mlp (bucket)
   void* embed_state = nullptr;  // isa s600_embed (device embedding)
   at::Tensor pf_hidden, pf_hidden2, pf_zero, pf_norm, pf_q, pf_qn, pf_k, pf_kn, pf_v;
   at::Tensor pf_attn, pf_proj, pf_gate, pf_up, pf_mlp, pf_logits;
+  // Padded flat buffers backing pf_gate/up/mlp for the OwnSiluRaw fast path
+  // (numel = SiluPadElems(T*inter)); views pf_gate/up/mlp cover the first
+  // T*inter elements for the TAE batches.
+  at::Tensor pf_gate_pad, pf_up_pad, pf_mlp_pad;
+  bool pf_silu_raw = false;
   at::Tensor pf_qtab, pf_ktab;
   void* pf_sep16 = nullptr;   // isa separate-pointer add_rmsnorm rows=16
   // Per-layer + final norm weight repeated 16 times: [16,1024] f16.

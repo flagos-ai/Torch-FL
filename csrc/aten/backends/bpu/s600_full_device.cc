@@ -217,12 +217,15 @@ FdPlan* FdCreate(std::vector<at::Tensor> const& flat,
                       p->kv_k.is_contiguous() && p->kv_v.is_contiguous(),
                   "fd create: kv8 expects KV [n_layers,max_seq,n_kv,head_dim]");
       auto optf = opt.dtype(at::kFloat);
-      p->dec_scores = at::empty({16 * static_cast<int64_t>(max_seq)}, optf);
-      p->dec_probs = at::empty({16 * static_cast<int64_t>(max_seq)}, optf);
       p->pf_sm_param = at::empty({32768}, optf);
       int64_t cap = 256;
       while (cap < max_seq) cap <<= 1;
       p->pf_lpad = static_cast<int>(cap);
+      // Decode device attention needs [16, Lpad] scores/probs with
+      // Lpad = heads_lpad(1,16,dec_L) <= next_pow2(max(256,max_seq)).
+      p->dec_scores = at::zeros({16 * cap}, optf);
+      p->dec_probs = at::empty({16 * cap}, optf);
+      p->dec_attn = at::empty({n_heads * head_dim}, opt);
       // scores are zero-initialised so the softmax kernels never see NaN in
       // the padded tail columns that QK leaves untouched.
       p->pf_scores = at::zeros({16 * 16 * cap}, optf);
@@ -257,9 +260,22 @@ FdPlan* FdCreate(std::vector<at::Tensor> const& flat,
   p->pf_v = at::empty({T, n_kv * head_dim}, opt);
   p->pf_attn = at::empty({T, n_heads * head_dim}, opt);
   p->pf_proj = at::empty({T, hidden}, opt);
-  p->pf_gate = at::empty({T, inter}, opt);
-  p->pf_up = at::empty({T, inter}, opt);
-  p->pf_mlp = at::empty({T, inter}, opt);
+  {
+    // Padded flat buffers for the OwnSiluRaw fast path (decode uses the
+    // same kernel with n=inter).  For inter=3072, 16*inter=49152 is already
+    // the largest silu bucket, so pad == 16*inter and the TAE [16,inter]
+    // views cover the whole buffer.
+    const int n16 = static_cast<int>(T * inter);
+    int pad16 = SiluPadElems(n16);
+    if (pad16 <= 0 || pad16 < n16) pad16 = n16;
+    p->pf_silu_raw = (n16 <= 49152 && pad16 >= n16);
+    p->pf_gate_pad = at::empty({pad16}, opt);
+    p->pf_up_pad = at::empty({pad16}, opt);
+    p->pf_mlp_pad = at::empty({pad16}, opt);
+    p->pf_gate = p->pf_gate_pad.narrow(0, 0, n16).view({T, inter});
+    p->pf_up = p->pf_up_pad.narrow(0, 0, n16).view({T, inter});
+    p->pf_mlp = p->pf_mlp_pad.narrow(0, 0, n16).view({T, inter});
+  }
   p->pf_logits = at::empty({1, 1, vocab}, opt);
   p->pf_qtab = at::empty({T * n_heads * head_dim}, opt);
   p->pf_ktab = at::empty({T * n_kv * head_dim}, opt);
@@ -434,19 +450,15 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
     kv_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - tkv0).count();
     const int dec_L = p->position + 1;
+    at::Tensor attn_out = p->attn;
     if (p->kv8) {
-      // 8-head compact token-major KV: QK -> at::softmax -> PV.
+      // 8-head compact token-major KV.  Default: all-device chain
+      // qk_tm_dev (scores [16,Lpad] row stride Lpad) -> own T=1 heads
+      // softmax (Lpad=heads_lpad(1,16,L)) -> pv_tm_dev (f16 [16,128]);
+      // FLAGOS_S600_DEC_ATTN_DEV=0 keeps the old host-QK/PV + at::softmax
+      // path.
       void* lib = LibraryHandle();
       TORCH_CHECK(lib != nullptr, "fd decode: libs600ops is not loaded");
-      using QkFn = int (*)(void*, int, const void*, const void*, int, float,
-                           void*);
-      using PvFn = int (*)(void*, int, const void*, const void*, int, void*);
-      auto qk = reinterpret_cast<QkFn>(
-          dlsym(lib, "s600_tae_bmm_f16_qk_tm"));
-      auto pv = reinterpret_cast<PvFn>(
-          dlsym(lib, "s600_tae_bmm_f16_pv_tm"));
-      TORCH_CHECK(qk != nullptr && pv != nullptr,
-                  "fd decode: missing s600_tae_bmm_f16_{qk,pv}_tm");
       const int64_t layer_off = static_cast<int64_t>(lay) * p->max_seq *
                                 p->n_kv * p->head_dim;
       const uint16_t* k_tm =
@@ -458,26 +470,100 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
       float* scores = p->dec_scores.data_ptr<float>();
       float* probs = p->dec_probs.data_ptr<float>();
       auto tq = tnow();
-      {
-        std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
-        const int rc = qk(RuntimeContext(), dec_L, p->qn.const_data_ptr(),
-                          k_tm, p->n_kv, p->scale, scores);
-        TORCH_CHECK(rc == 0, "fd decode: qk_tm failed (rc=", rc,
-                    ") L=", dec_L);
+      const char* denv = std::getenv("FLAGOS_S600_DEC_ATTN_DEV");
+      const bool want_dev =
+          (denv == nullptr || std::strcmp(denv, "0") != 0) &&
+          p->dec_attn.defined() && p->n_heads == 16;
+      using QkDevFn = int (*)(void*, int, int, const void*, const void*, int,
+                              float, float*);
+      using PvDevFn = int (*)(void*, int, int, const float*, const void*, int,
+                              void*);
+      using SmHeadsFn = int (*)(void*, const void*, void*, void*, int, int,
+                                int, int, double*);
+      using SmLpadFn = int (*)(int, int, int);
+      auto qk_dev = want_dev
+                        ? reinterpret_cast<QkDevFn>(dlsym(
+                              lib, "s600_tae_bmm_f16_qk_tm_dev"))
+                        : nullptr;
+      auto pv_dev = want_dev
+                        ? reinterpret_cast<PvDevFn>(dlsym(
+                              lib, "s600_tae_bmm_f16_pv_tm_dev"))
+                        : nullptr;
+      auto sm_heads = want_dev
+                          ? reinterpret_cast<SmHeadsFn>(dlsym(
+                                lib, "s600_own_softmax_heads_run"))
+                          : nullptr;
+      auto sm_lpad = want_dev
+                         ? reinterpret_cast<SmLpadFn>(dlsym(
+                               lib, "s600_own_softmax_heads_lpad"))
+                         : nullptr;
+      int dev_lpad = 0;
+      if (qk_dev && pv_dev && sm_heads && sm_lpad) {
+        dev_lpad = sm_lpad(1, 16, dec_L);
+        if (dev_lpad < dec_L ||
+            16LL * dev_lpad > p->dec_scores.numel()) {
+          dev_lpad = 0;
+        }
       }
-      lap(qk_ns, tq);
-      at::Tensor sc = p->dec_scores.narrow(0, 0, 16 * dec_L).view({16, dec_L});
-      at::Tensor pr = p->dec_probs.narrow(0, 0, 16 * dec_L).view({16, dec_L});
-      at::_softmax_out(pr, sc, -1, false);
-      lap(sm_ns, tq);
-      {
-        std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
-        const int rc = pv(RuntimeContext(), dec_L, probs, v_tm, p->n_kv,
-                          p->attn.data_ptr());
-        TORCH_CHECK(rc == 0, "fd decode: pv_tm failed (rc=", rc,
-                    ") L=", dec_L);
+      if (dev_lpad > 0) {
+        {
+          std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+          const int rc = qk_dev(RuntimeContext(), dec_L, dev_lpad,
+                                p->qn.const_data_ptr(), k_tm, p->n_kv,
+                                p->scale, scores);
+          TORCH_CHECK(rc == 0, "fd decode: qk_tm_dev failed (rc=", rc,
+                      ") L=", dec_L, " Lpad=", dev_lpad);
+        }
+        lap(qk_ns, tq);
+        {
+          std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+          const int rc = sm_heads(RuntimeContext(), scores, probs,
+                                  p->pf_sm_param.data_ptr<float>(), 1, 16,
+                                  dec_L, dec_L - 1, nullptr);
+          TORCH_CHECK(rc == 0, "fd decode: heads softmax failed (rc=", rc,
+                      ") L=", dec_L, " Lpad=", dev_lpad);
+        }
+        lap(sm_ns, tq);
+        {
+          std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+          const int rc = pv_dev(RuntimeContext(), dec_L, dev_lpad, probs,
+                                v_tm, p->n_kv, p->dec_attn.data_ptr());
+          TORCH_CHECK(rc == 0, "fd decode: pv_tm_dev failed (rc=", rc,
+                      ") L=", dec_L, " Lpad=", dev_lpad);
+        }
+        lap(pv_ns, tq);
+        attn_out = p->dec_attn;
+      } else {
+        using QkFn = int (*)(void*, int, const void*, const void*, int, float,
+                             void*);
+        using PvFn = int (*)(void*, int, const void*, const void*, int, void*);
+        auto qk = reinterpret_cast<QkFn>(
+            dlsym(lib, "s600_tae_bmm_f16_qk_tm"));
+        auto pv = reinterpret_cast<PvFn>(
+            dlsym(lib, "s600_tae_bmm_f16_pv_tm"));
+        TORCH_CHECK(qk != nullptr && pv != nullptr,
+                    "fd decode: missing s600_tae_bmm_f16_{qk,pv}_tm");
+        {
+          std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+          const int rc = qk(RuntimeContext(), dec_L, p->qn.const_data_ptr(),
+                            k_tm, p->n_kv, p->scale, scores);
+          TORCH_CHECK(rc == 0, "fd decode: qk_tm failed (rc=", rc,
+                      ") L=", dec_L);
+        }
+        lap(qk_ns, tq);
+        at::Tensor sc = p->dec_scores.narrow(0, 0, 16 * dec_L).view({16, dec_L});
+        at::Tensor pr = p->dec_probs.narrow(0, 0, 16 * dec_L).view({16, dec_L});
+        at::_softmax_out(pr, sc, -1, false);
+        lap(sm_ns, tq);
+        {
+          std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+          const int rc = pv(RuntimeContext(), dec_L, probs, v_tm, p->n_kv,
+                            p->attn.data_ptr());
+          TORCH_CHECK(rc == 0, "fd decode: pv_tm failed (rc=", rc,
+                      ") L=", dec_L);
+        }
+        lap(pv_ns, tq);
       }
-      lap(pv_ns, tq);
     } else {
       auto tq = tnow();
       TaeAttnF16(p->qn, p->kv_k.select(0, lay), p->kv_v.select(0, lay),
@@ -489,7 +575,7 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
     // needed).  add_rmsnorm is commutative, so state=[h|x_o] is fed as packed
     // input and scratch becomes [h+y_norm].
     tm = tnow();
-    TaeMmBatchInto({p->attn.view({1, -1})}, {L.o},
+    TaeMmBatchInto({attn_out.view({1, -1})}, {L.o},
                    {p->state_n.view({1, -1})}, p->cores);
     lap(mm_ns, tm);
     TORCH_CHECK(OwnAddRmsnormRaw(p->state, L.post_norm, p->scratch, 1),
@@ -830,8 +916,17 @@ int64_t FdPrefill(FdPlan* p, const at::Tensor& ids16) {
     tae_ns += ns_since(tt0);
     auto tsi0 = std::chrono::steady_clock::now();
     {
-      at::Tensor y = SiluMulOwn(p->pf_gate, p->pf_up, false);
-      p->pf_mlp.copy_(y.view_as(p->pf_mlp));
+      const char* srenv = std::getenv("FLAGOS_S600_PF_SILU_RAW");
+      const bool use_raw = p->pf_silu_raw &&
+                           (srenv == nullptr || std::strcmp(srenv, "0") != 0);
+      if (use_raw) {
+        TORCH_CHECK(OwnSiluRaw(p->pf_gate_pad, p->pf_up_pad, p->pf_mlp_pad,
+                               static_cast<int>(T * p->inter)),
+                    "fd prefill: silu_raw failed");
+      } else {
+        at::Tensor y = SiluMulOwn(p->pf_gate, p->pf_up, false);
+        p->pf_mlp.copy_(y.view_as(p->pf_mlp));
+      }
     }
     silu_ns += ns_since(tsi0);
     tt0 = std::chrono::steady_clock::now();
