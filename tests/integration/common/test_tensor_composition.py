@@ -500,6 +500,10 @@ def test_reflection_pad_preserves_values_from_a_strided_input(spatial_dims, all_
     [
         pytest.param((2, 3, 4), (1, 1, 2, 2), -1.0, id="negative-fill"),
         pytest.param((3, 5, 7), (1, 2, 0, 1), 0.5, id="positive-fill"),
+        pytest.param((1, 16, 242, 128), (0, 0, 0, 14), 0.0, id="sequence"),
+        pytest.param((1, 16, 242), (0, 14), 0.0, id="sequence-vector"),
+        pytest.param((2, 3, 5, 7), (1, 2, 3, 4), 0.0, id="asymmetric"),
+        pytest.param((2, 3, 5, 7), (-1, 2, 0, -1), 0.0, id="crop-and-pad"),
     ],
 )
 def test_constant_pad_nd_non_power_of_two_rows(shape, pad, value):
@@ -510,6 +514,7 @@ def test_constant_pad_nd_non_power_of_two_rows(shape, pad, value):
     assert actual.device == device.device
     assert actual.dtype == expected.dtype
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
 
 
 @pytest.mark.anyplatform
@@ -1301,6 +1306,57 @@ def test_aminmax_global_out_supports_aliased_outputs():
     assert returned[0] is output
     assert returned[1] is output
     torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("selected", [False, True])
+def test_masked_scatter_broadcast_exact_source_on_view(selected):
+    base = torch.arange(24, dtype=torch.bfloat16).reshape(4, 6)
+    mask = torch.tensor([[selected], [False], [selected]])
+    source = torch.arange(16, dtype=base.dtype)[::2] if selected else base.new_empty(0)
+    expected = base.clone()
+    expected[:, 1::2].T.masked_scatter_(mask, source)
+
+    actual = base.to("flagos:0")
+    view = actual[:, 1::2].T
+    result = view.masked_scatter_(mask.to(actual.device), source.to(actual.device))
+    assert result is view
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_nll_backward_mean_ignores_padding_with_scalar_gradient():
+    values = torch.linspace(-2, 1, 40).reshape(4, 10).log_softmax(1)
+    labels = torch.tensor([0, -100, 5, 9], dtype=torch.int64)
+    seed = torch.tensor(0.5)
+    total = torch.tensor(3.0)
+
+    def backward(device):
+        return torch.ops.aten.nll_loss_backward.default(
+            seed.to(device),
+            values.to(device),
+            labels.to(device),
+            None,
+            1,
+            -100,
+            total.to(device),
+        )
+
+    actual = backward("flagos:0")
+    assert actual.device == torch.device("flagos:0")
+    torch.testing.assert_close(actual.cpu(), backward("cpu"), rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_small_mm_reuses_shape_bucket(dtype):
+    device = torch.device("flagos:0")
+    for size in (4, 32, 4):
+        data = torch.arange(size * size, dtype=dtype).reshape(size, size)
+        left, right = data % 7 - 3, data % 5 - 2
+        actual = torch.mm(left.to(device), right.to(device))
+        assert actual.device == device
+        torch.testing.assert_close(actual.cpu(), left @ right, rtol=0, atol=0)
 
 
 @pytest.mark.anyplatform

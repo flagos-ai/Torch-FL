@@ -60,6 +60,12 @@ def test_set_stream_selects_current_stream():
     side = flagos.Stream(device=0)
     with flagos.stream(side):
         expected = flagos.current_stream(DEVICE).stream_id
+        if hasattr(torch_fl._C, "_get_native_default_raw_stream"):
+            default = flagos.default_stream(DEVICE)
+            assert default.device == torch.device(DEVICE)
+            assert default.stream_id == torch_fl._C._get_native_default_raw_stream(0)
+            assert flagos.current_stream(DEVICE).stream_id == expected
+            torch.empty(1, device=DEVICE).record_stream(default)
 
     try:
         flagos.set_stream(side)

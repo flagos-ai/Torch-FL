@@ -228,7 +228,7 @@ def configure_vendor(accelerator: str, flagos) -> None:
         # of triton's hcu gate, alongside the torch.version.hip restored above. So
         # patch torch.cuda first (a no-op when a real DTK torch is in front), then
         # bridge the flagos RNG onto the CUDA generators it now exposes.
-        patch_torch_cuda_for_dcu()
+        patch_torch_cuda_for_dcu(flaggems_flash=True)
         install_dcu_rng_bridge()
         return
 

@@ -302,6 +302,18 @@ bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs) {
   return true;
 }
 
+at::Tensor EmptyAll(const at::Tensor& self, at::OptionalIntArrayRef dims,
+                    bool keepdim) {
+  // An explicitly empty axis list leaves the input shape intact. A missing
+  // list reduces all axes. The ATen mask also validates repeated axes.
+  const auto mask = at::native::make_dim_mask(dims, self.dim(), /*allow_empty_dims=*/true);
+  const auto shape = at::native::shape_from_dim_mask(self, mask, keepdim);
+  const auto dtype = self.scalar_type() == at::kByte ? at::kByte : at::kBool;
+  auto result = at::empty(shape, self.options().dtype(dtype));
+  if (result.numel() != 0) result.fill_(1);
+  return result;
+}
+
 namespace {
 bool HasLstmTensor(const std::optional<at::Tensor>& tensor) {
   return tensor.has_value() && tensor->defined();

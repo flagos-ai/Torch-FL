@@ -1040,3 +1040,11 @@ def test_optional_routes_require_a_platform_implementation(platform, route):
         g._validate_optional_routes(platform, routes, set(), set())
     with pytest.raises(SystemExit, match="missing .* implementation for mm"):
         g._validate_optional_routes("hygon", routes, {"mm"}, {"mm"})
+
+
+def test_ascend_native_nll_backward_uses_registered_aclnn():
+    ordinary = g.build_all(CONF_DIR)["ascend"][1]
+    native = g.native_host_routes("ascend", ordinary)
+    assert ordinary["nll_loss_backward"].split()[0] == "flaggems"
+    assert native["nll_loss_backward"] == "ascend"
+    assert "nll_loss_backward" in g.vendor_native_ops("ascend")
