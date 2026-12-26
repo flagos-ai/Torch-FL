@@ -13,23 +13,23 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {vendor: nvidia, python: "312", arch: x86_64, tree: "", cx: "0.15.0rc1+cuda13.3"}
-          - {vendor: ascend, python: "311", arch: aarch64, tree: "+ascend3.5", cx: "0.15.0rc1+cann9.0.0.910c"}
-          - {vendor: hygon, python: "310", arch: x86_64, tree: "+hcu3.6", cx: "0.15.0rc1+dtk2604"}
-          - {vendor: metax, python: "312", arch: x86_64, tree: "+metax3.6", cx: "0.15.0rc1+maca3.8.1.3"}
-          - {vendor: mthreads, python: "310", arch: x86_64, tree: "+mthreads3.6", cx: "0.15.0rc1+musa5.2.0"}
-          - {vendor: enflame, python: "312", arch: x86_64, tree: "+enflame3.6", cx: "0.15.0rc1+tops1.9.29"}
-          - {vendor: thead, python: "312", arch: x86_64, tree: "+ppu3.6", cx: "0.15.0rc1+ppu2.1.0"}
-          - {vendor: iluvatar, python: "312", arch: x86_64, tree: "+iluvatar3.6", cx: "0.15.0rc1+corex4.5.0"}
-          - {vendor: kunlunxin, python: "310", arch: x86_64, tree: "+xpu3.6", cx: "0.15.0rc1+xre5.37.1"}
+          - {vendor: nvidia, python: "312", arch: x86_64, tree: "0.8.0rc1.post20261224", cx: "0.15.0rc1+cuda13.3"}
+          - {vendor: ascend, python: "311", arch: aarch64, tree: "0.8.0rc1.post20261225+ascend3.5", cx: "0.15.0rc1+cann9.0.0.910c"}
+          - {vendor: hygon, python: "310", arch: x86_64, tree: "0.8.0rc1.post20261225+hcu3.6", cx: "0.15.0rc1+dtk2604"}
+          - {vendor: metax, python: "312", arch: x86_64, tree: "0.8.0rc1.post20261225+metax3.6", cx: "0.15.0rc1+maca3.8.1.3"}
+          - {vendor: mthreads, python: "310", arch: x86_64, tree: "0.8.0rc1.post20261225+mthreads3.6", cx: "0.15.0rc1+musa5.2.0"}
+          - {vendor: enflame, python: "312", arch: x86_64, tree: "0.8.0rc1.post20261225+enflame3.6", cx: "0.15.0rc1+tops1.9.29"}
+          - {vendor: thead, python: "312", arch: x86_64, tree: "0.8.0rc1.post20261225+ppu3.6", cx: "0.15.0rc1+ppu2.1.0"}
+          - {vendor: iluvatar, python: "312", arch: x86_64, tree: "0.8.0rc1.post20261225+iluvatar3.6", cx: "0.15.0rc1+corex4.5.0"}
+          - {vendor: kunlunxin, python: "310", arch: x86_64, tree: "0.8.0rc1.post20261225+xpu3.6", cx: "0.15.0rc1+xre5.37.1"}
     name: Install on ${{ matrix.vendor }} target
     steps:
       - name: Resolve and unpack published wheels without loading device libraries
         shell: bash
         env:
           INDEX: https://resource.flagos.net/repository/flagos-pypi-230/simple
-          TREE: 0.8.0rc1.post20261217${{ matrix.tree }}
-          GEMS: 5.5.0rc1.post20261218
+          TREE: ${{ matrix.tree }}
+          GEMS: 5.5.0rc1.post20261225
           CX: ${{ matrix.cx }}
           PY: ${{ matrix.python }}
           ARCH: ${{ matrix.arch }}

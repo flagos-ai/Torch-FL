@@ -27,7 +27,7 @@ HYGON_RANDOM_FROM_DTYPES = (
 
 NATIVE_BMM_ADAPTATIONS = {
     "metax": {
-        "flag_gems": "5.5.0rc1.post20261218",
+        "flag_gems": "5.5.0rc1.post20261225",
         "vendor_torch": "2.10.0+metax3.8.1.0",
         "operators": ("bmm", "bmm.out"),
         "dtype": "Float",
@@ -41,8 +41,8 @@ NATIVE_BMM_ADAPTATIONS = {
 
 NATIVE_COPY_ADAPTATIONS = {
     "metax": {
-        "flag_gems": "5.5.0rc1.post20261218",
-        "flagtree": "0.8.0rc1.post20261217+metax3.6",
+        "flag_gems": "5.5.0rc1.post20261225",
+        "flagtree": "0.8.0rc1.post20261225+metax3.6",
         "source_dtype": "Bool",
         "destination_dtype": "BFloat16",
         "intermediate_dtype": "Float",
@@ -57,8 +57,8 @@ NATIVE_SDK_PRECISION = {
     "metax": {
         "schema_version": 1,
         "vendor": "metax",
-        "flag_gems": "5.5.0rc1.post20261218",
-        "flagtree": "0.8.0rc1.post20261217+metax3.6",
+        "flag_gems": "5.5.0rc1.post20261225",
+        "flagtree": "0.8.0rc1.post20261225+metax3.6",
         "measured_sdk_version": "3.8.1.3",
         "vendor_torch": "2.10.0+metax3.8.1.0",
         "issue": "https://github.com/flagos-ai/Torch-FL/issues/832",
@@ -72,8 +72,8 @@ NATIVE_SDK_PRECISION = {
     "thead": {
         "schema_version": 1,
         "vendor": "thead",
-        "flag_gems": "5.5.0rc1.post20261218",
-        "flagtree": "0.8.0rc1.post20261217+ppu3.6",
+        "flag_gems": "5.5.0rc1.post20261225",
+        "flagtree": "0.8.0rc1.post20261225+ppu3.6",
         "measured_sdk_version": "2.1.0-a5f865",
         "vendor_torch": "2.10.0",
         "evidence": "Direct SDK BF16 output with FP32 accumulation matches stock Torch bitwise on captured eager Qwen3 matrix products and forward/backward batched products, including dense and transposed weights. The SDK-compiled SiLU matches the vendor rounding on all BF16 inputs, including the shared midpoint regression.",
@@ -114,7 +114,7 @@ _PUBLISHED_BF16_LERP = {
 _COHORTS = {
     "tsingmicro": {
         "schema_version": 1,
-        "flag_gems": "5.5.0rc1.post20261218",
+        "flag_gems": "5.5.0rc1.post20261225",
         "operators": [],
         "sources": [
             {
@@ -142,13 +142,13 @@ _COHORTS = {
     },
     "mthreads": {
         "schema_version": 1,
-        "flag_gems": "5.5.0rc1.post20261218",
+        "flag_gems": "5.5.0rc1.post20261225",
         "operators": [],
         "sources": [_PUBLISHED_BF16_LERP],
     },
     "thead": {
         "schema_version": 1,
-        "flag_gems": "5.5.0rc1.post20261218",
+        "flag_gems": "5.5.0rc1.post20261225",
         "vendor_torch": "2.10.0",
         "torch_git_version": "e42faac0fd33a8652c8325146b75675454b3daa3",
         "cpu_torch_git_version": "449b1768410104d3ed79d3bcfe4ba1d65c7f22c0",
@@ -192,7 +192,7 @@ _COHORTS = {
     },
     "ascend": {
         "schema_version": 1,
-        "flag_gems": "5.5.0rc1.post20261218",
+        "flag_gems": "5.5.0rc1.post20261225",
         "vendor_torch": "2.10.0+cpu",
         "torch_git_version": "449b1768410104d3ed79d3bcfe4ba1d65c7f22c0",
         "issue": "https://github.com/flagos-ai/Torch-FL/issues/833",
@@ -222,7 +222,7 @@ _COHORTS = {
     },
     "metax": {
         "schema_version": 1,
-        "flag_gems": "5.5.0rc1.post20261218",
+        "flag_gems": "5.5.0rc1.post20261225",
         "vendor_torch": "2.10.0+metax3.8.1.0",
         "torch_git_version": "f0eb8bf5e72d15327617097aa264c899b3581986",
         "cpu_torch_git_version": "449b1768410104d3ed79d3bcfe4ba1d65c7f22c0",
@@ -271,7 +271,7 @@ _COHORTS = {
     },
     "nvidia": {
         "schema_version": 1,
-        "flag_gems": "5.5.0rc1.post20261218",
+        "flag_gems": "5.5.0rc1.post20261225",
         "vendor_torch": "2.10.0+cu130",
         "torch_git_version": "449b1768410104d3ed79d3bcfe4ba1d65c7f22c0",
         "issue": "https://github.com/flagos-ai/Torch-FL/issues/840",
@@ -404,7 +404,7 @@ _COHORTS = {
 # entries retain the vendor reduction/BLAS order at the measured input dtypes.
 _COHORTS["hygon"] = {
     "schema_version": 1,
-    "flag_gems": "5.5.0rc1.post20261218",
+    "flag_gems": "5.5.0rc1.post20261225",
     "vendor_torch": "2.10.0+das.opt1.dtk2604.2606151054.g98b1a8",
     "vendor_source_version": "2.10.0",
     "torch_git_version": "98b1a89bbf5bcf9572ae9e23279e6ecee92857ed",
@@ -524,7 +524,7 @@ _COHORTS["hygon"] = {
 # inputs outside the verified FP32 and BF16 signatures.
 _COHORTS["iluvatar"] = {
     "schema_version": 1,
-    "flag_gems": "5.5.0rc1.post20261218",
+    "flag_gems": "5.5.0rc1.post20261225",
     "operators": [],
     "sources": [
         {

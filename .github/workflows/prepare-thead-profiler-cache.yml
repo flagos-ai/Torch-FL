@@ -58,10 +58,10 @@ jobs:
             ee40b8a4b4b2cf0670c6fd4f35a7ef23871af956fecb238fbf5da15a72650b1d &
           torch_pid=$!
           download "${FLAGTREE_INDEX_URL_DEFAULT%/simple}/packages/flag-gems/$FLAGGEMS_VERSION_DEFAULT/$gems" "$gems" \
-            7d3385bf613a9d2e1ea720d5dbf33dd9acae8da8310af60afcda6bf436bb0954 &
+            "$FLAGGEMS_WHEEL_SHA256_DEFAULT" &
           gems_pid=$!
           download "${FLAGTREE_INDEX_URL_DEFAULT%/simple}/packages/flagtree/$FLAGTREE_VERSION_thead/$tree" "$tree" \
-            ac6e822ca1ce02206a4db1cbc907027a8ff1f7718df1eaa4c58f27362d8e7938 &
+            "$FLAGTREE_WHEEL_SHA256_thead" &
           tree_pid=$!
           for pid in "$torch_pid" "$gems_pid" "$tree_pid"; do wait "$pid"; done
           python3.12 -m venv "$state/venv"
