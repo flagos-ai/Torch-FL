@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {vendor: nvidia, python: "312", arch: x86_64, tree: "0.8.0rc1.post20261224", cx: "0.15.0rc1+cuda13.3"}
+          - {vendor: nvidia, python: "312", arch: x86_64, tree: "0.8.0rc1.post20261226", cx: "0.15.0rc1+cuda13.3"}
           - {vendor: ascend, python: "311", arch: aarch64, tree: "0.8.0rc1.post20261226+ascend3.5", cx: "0.15.0rc1+cann9.0.0.910c"}
           - {vendor: hygon, python: "310", arch: x86_64, tree: "0.8.0rc1.post20261226+hcu3.6", cx: "0.15.0rc1+dtk2604"}
           - {vendor: metax, python: "312", arch: x86_64, tree: "0.8.0rc1.post20261226+metax3.6", cx: "0.15.0rc1+maca3.8.1.3"}
