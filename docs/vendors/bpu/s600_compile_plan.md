@@ -2437,3 +2437,123 @@ Updated the FD side per the lead's final contract (`task2_meta.txt` /
 - Pending the real Task2 `image.bin` (with cast template): point FD at the
   real dir, set `FLAGOS_S600_SUPER_RUN=1`, run all layers and verify
   `DEC24 tok==389` + single-layer relL2.
+
+## 6.80 FD Task2 supertask integration and determinism/out-of-bounds read investigation (2026-12-26 13:00, uncommitted)
+
+### FD Task2 supertask integration and determinism/out-of-bounds read investigation report (2026-12-26, uncommitted)
+
+## (a) Integration and env
+- Code (uncommitted changes on top of host HEAD `d2f0a6c0`; host↔board md5 identical):
+  * `csrc/aten/backends/bpu/s600_full_device.{h,cc}`: `FdSuperLayer`/`FdInitSuper`;
+    in `FdDecode`, after attention and before O mm, if the layer's `task2` is ready and execution enabled,
+    skip `O mm → post add_rmsnorm → gate/up → silu → down → next add_rmsnorm`
+    and instead fill `attn/x/h` pointers → `SuperRun`; non-ready layers fall back to the old path layer by layer.
+  * `csrc/aten/backends/bpu/s600_runtime.cc` + `s600_super.h`: generic supertask
+    loader (`SuperLoad/SuperRun/...`, `SuperParseBufNames` compatible with old and new
+    bufnames.json; `SuperLayerDir` probes `layer_%d` etc.); also adds `s600_super_*_c`
+    C shims for ctypes diagnostics (not used by FD).
+  * Directory layout: `FLAGOS_S600_SUPER_DIR` = shared `image.bin/blob.bin/meta.txt/
+    bufnames.json` + `layer_<i>/{Wo,Wg,Wu,Wd,ro_o,ro_g,ro_u,ro_d}.bin`
+    (also compatible with `in_<idx>.bin` and shared-directory fallback).
+  * Final 22-buffer mapping: `0 attn`, `1 x`, `2 h`, `3 post_ln_w`, `4 next_in_ln_w`,
+    `5..8 Wo/Wg/Wu/Wd`, `9..12 ro_o/g/u/d`, `13..21 internal Aq/O_f32/O16/X1/
+    G/U/G16/U16/ACT16`. `x ← p->state.data_ptr()`, `h ← +hidden*2` (FD `state`
+    4096B = `[x|h_norm]`, Task2 writes back `[x2|h_next]` in place); `attn ← attn_out`
+    (`dec_attn`/`p->attn`, 4096B f16[2048]); `post_ln_w/next_in_ln_w` are copied at
+    FdCreate into their own private zero-padded buffers (see below); `x/h/attn` pass FD pointers directly.
+- env (all off by default; old path matches HEAD behavior):
+  * `FLAGOS_S600_SUPER_DIR=<root>`: load; `FLAGOS_S600_SUPER=0` explicitly falls back.
+  * `FLAGOS_S600_SUPER_RUN=1`: actually execute Task2 in FdDecode (by default only load/probe).
+  * `FLAGOS_S600_SUPER_LAYERS=n`: install only the first n layers (the rest use old path; mixable).
+  * `FLAGOS_S600_SUPER_ALL_LAYERS=1`: share one directory across all layers (debugging).
+  * `FLAGOS_S600_SUPER_SMOKE=1`: call `SuperRun` once on lay0 only and print
+    `FD_SUPER_SMOKE ... rc= dev_ms= wall_ms= slots=`, without touching state/tokens.
+  * `FLAGOS_S600_SUPER_PAD=<bytes>`: zero-pad the tail of super's own buffers (default 2048,
+    0 disables; see (c) out-of-bounds read). `FLAGOS_S600_SUPER_DUMP=<dir>` (with `_POS`, default 8)
+    writes `lay0_attn/state_in/state_out_{old,super}`, `layNN_state`, `logits`;
+    `FLAGOS_S600_SUPER_DEBUG=1` prints each buffer pointer/alignment.
+
+## (b) Performance numbers (`super6/task2_28`, board `libtorch_fl.so` 12:55)
+- Correct/incorrect: old path `DEC24 tok 389 ok True`; with super at any layer count, tokens ≠389.
+- `L=28` (all layers replaced) wall: **old ~102–104ms → super 76.5–80.1ms (about −25ms/step,
+  −25%)**. `FD_DEC_SPLIT` (last step, ms):
+  | Item | old (28 layers) | super L=28 |
+  |---|---|---|
+  | mm | 36.2 | 9.2 |
+  | rms | 18.0 | 0.0 |
+  | silu | 5.1 | 0.0 |
+  | qk / sm / pv | 12.2 / 5.7 / 10.0 | 12.7 / 5.6 / 10.4 |
+  | qkn | 13.4 | 13.4 |
+  | lm | 3.1 | 3.1 |
+  | sup | 0 | 22.2–24.2 (≈0.79–0.86ms/layer) |
+  | total(log basis) | ~131–135 | 87.6–88.0 |
+- `L=1`: wall 101–104ms (only 1/28 layers replaced, no gain; sup≈0.8ms/step), the rest of the split
+  matches old. `L=2/4/8/16` wall ~103/100/95/88ms respectively (linear decrease with replaced layers).
+- First FdCreate loading 28 layers (312MB of weights/rodata copied into BPU memory) takes several seconds; persistent
+  memory ~320MB (plus zero-padding ~1.3–10MB, see OOM note).
+
+## (c) Precision, determinism and out-of-bounds read findings
+1. **Per-layer precision** (pos8, L=1): old vs super `x2` relL2 **4.538e-2**, `h_next`
+   **4.926e-2**; FD super and standalone `test_tae_real_layer` are **byte-identical on the same input
+   (0.0)**; super vs Python int8 reference on FD inputs 2.09e-2/2.34e-2 (the kernel's
+   `sa3/sa4` differ from the reference by 0.09%/0.44%, amplified by quantization; on superlayer's own input,
+   kernel vs ref is 2.7e-3/3.0e-3, vs fp32 4.26e-2/4.83e-2).
+2. **Non-determinism (critical bug)**: same input, same binary, **without going through FD**, outputs differ across processes:
+   `test_tae_real_layer ~/torchfl_work/task2_fd_pos8 1` 4 runs →
+   3 runs `out_1=fc28fe3c…, out_2=85a3b5bb…`, 1 run `out_1=a97caa87…,
+   out_2=cf677952…` (`bin_det.log`). Repeated calls on the same buffer within a process are stable.
+   FD trace L=1 has a different first token every run (271/16555/38297/15846/…), while the old path
+   is fully identical across two processes (trace24.py).
+3. **Out-of-bounds read (tail_scan)**: with fixed allocation, changing only the bytes after a single buffer's
+   declared size to 0x11 changes the output buffer and the minimum sensitive tail length:
+   | buf | Name | Declared size | first_diff_tail_len |
+   |---|---|---|---|
+   | 3 | post_ln_w | 2048 | 48 |
+   | 4 | next_in_ln_w | 2048 | 32 |
+   | 9 | ro_o | 16384 | 32 |
+   | 10 | ro_g | 49152 | 16 |
+   | 11 | ro_u | 49152 | 128 |
+   | 12 | ro_d | 16384 | 96 |
+   | 13 | Aq | 12288 | 32 |
+   | 21 | ACT16 | 8192 | 1024 |
+   (tails of `x/h/attn/Wo..Wd/O_f32/O16/X1/G/U/G16/U16` not triggered; write-out-of-bounds canaries
+   with 256B sentinels before/after **OK**, no write-overrun.)
+4. **FD-side zero-padding workaround and residual issue**: FdInitSuper allocates `sz+pad` (default 2048)
+   for all its own buffers and zeroes them, and copies `post_ln_w/next_in_ln_w` into private zero-padded buffers.
+   Result: L=1 pos8 `lay0_state_out_super` often hits canonical `bdc1b054…`
+   (`padfix.log`), but **still non-deterministic**: another process gives `477762b4…` (trace a) /
+   `179f97…` (ptr b); i.e. zero-padding eliminated these 8 tail reads, but there is at least one more uninitialized/
+   out-of-bounds read (prefix, internal image scratch/BSS, or parameter area), since the standalone test binary also varies.
+   PAD=16384 caused OOM at 28 layers (`failed to allocate 2113536 bytes`), reduced default to 2048;
+   L=28 was not rerun under final pad=2048 (expected to fit).
+
+## (d) Root-cause hypothesis (needs superlayer/isa2 fix)
+- The Task2 template reads memory **beyond declared buffer sizes** in several segments and the results feed computation:
+  at least tails of `post_ln_w`/`next_in_ln_w` (rmsnorm w), `ro_o/g/u/d` (TAU rodata),
+  `Aq`/`ACT16` (quant K=3072 etc.); plus an uninitialized/out-of-bounds read independent of these tails
+  (random across processes). A valid fix is one of: (1) the template does masked tail loads according to declared sizes and does not read
+  out of bounds; (2) formally define a pad contract (meta explicitly requires a zero-tail size for each buffer,
+  fixed zero-padding by the producer/loader) and provide 10× cross-process md5 stability verification.
+- Secondary issue: the kernel's `sa3/sa4` deviate from the Python int8 reference by 0.09%/0.44%, causing error
+  amplification to ~2% on non-reference inputs; even with determinism fixed, int8 per-layer 4.5e-2 may
+  flip greedy tokens (requires separate A2/precision evaluation).
+
+## (e) Open items/next steps
+1. superlayer/isa2 fixes the out-of-bounds and uninitialized reads (first reproduce with the 4× independent-process run above + segment bisection);
+   require cross-process output md5 stability independent of neighboring memory.
+2. After the fix: FD reruns `SUPER_LAYERS=1/2/28` for token/ms/relL2; then evaluate the default switch and
+   precision (token 389 consistency).
+3. FD-side cleanup pending: diagnostics `FLAGOS_S600_SUPER_DUMP/DEBUG/PAD` and C shims can be kept
+   as debugging items; before formal integration decide whether to freeze pad as a contract or remove it.
+
+## Files/logs (board `~/torchfl_work/`)
+- `test_fd_super_real.sh`, `cmp_super_dump.py`, `cmp_sweep.py`, `trace24.py`,
+  `test_super_canary.py`, `test_tail_scan.py`, `test_tail_len.py`,
+  `test_prefix_len.py`, `test_oob_read.py`, `run_*.sh`, `val_l0.sh`,
+  `ref_l0_fd.py`, `diag2.py`, `SUPER_FD_REPORT.md`.
+- Logs: `super_fd_real1.log`, `super_sweep*.log`, `super_det.log`,
+  `super_trace.log`, `trace_dump*.log`, `bin_det.log`, `tail_scan.log`,
+  `tail_len.log`, `prefix_len.log`, `oob_read.log`, `padfix.log`, `ptr.log`,
+  `canary*.log`, `val_l0.log`, `run_fd_inputs.log`, `run_fd_internals.log`;
+  dumps: `sweep*_dump_*`, `padfix_dump_*`, `ptr_*`, `tracedump_*`,
+  `task2_fd_pos8/` (standalone-test reproduction input directory).
