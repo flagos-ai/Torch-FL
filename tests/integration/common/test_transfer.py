@@ -335,3 +335,20 @@ def test_strided_transfer(run_on_wheel):
 @pytest.mark.anyplatform
 def test_copy_stream_order(run_on_wheel):
     run_on_wheel(_check_copy_stream_order)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("source_conj", [False, True])
+@pytest.mark.parametrize("destination_conj", [False, True])
+def test_copy_preserves_complex_storage(source_conj, destination_conj):
+    host = torch.tensor([5 + 6j, 1 - 2j], dtype=torch.complex64)
+
+    def copy(source):
+        base = torch.empty_like(source)
+        target = base.conj() if destination_conj else base
+        result = target.copy_(source.conj() if source_conj else source)
+        assert result is target
+        assert result.device == source.device
+        return base.cpu()
+
+    torch.testing.assert_close(copy(host.to("flagos:0")), copy(host), atol=0, rtol=0)

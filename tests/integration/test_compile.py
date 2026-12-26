@@ -819,7 +819,7 @@ def test_ascend_raw_stream_matches_torch_fl_stream():
 @pytest.mark.ascend
 @ascend_only
 def test_ascend_registration_uses_ascend_codegen():
-    """Registration must install the ACL snippets, not the CUDA ones."""
+    """Ascend uses the Python wrapper and flagos stream queries."""
     from torch._inductor.codegen.common import (
         device_op_overrides_dict,
         get_scheduling_for_device,
@@ -829,7 +829,7 @@ def test_ascend_registration_uses_ascend_codegen():
     from torch_fl.compile.device_interface import register_flagos_device_interface
     from torch_fl.compile.inductor_codegen import (
         DEVICE_TYPE,
-        FlagOSAscendDeviceOpOverrides,
+        FlagOSPythonDeviceOpOverrides,
         register_flagos_codegen,
     )
 
@@ -837,8 +837,11 @@ def test_ascend_registration_uses_ascend_codegen():
     register_flagos_codegen()
 
     assert get_scheduling_for_device(DEVICE_TYPE) is TritonScheduling
-    assert isinstance(
-        device_op_overrides_dict[DEVICE_TYPE], FlagOSAscendDeviceOpOverrides
+    overrides = device_op_overrides_dict[DEVICE_TYPE]
+    assert isinstance(overrides, FlagOSPythonDeviceOpOverrides)
+    assert overrides.device_guard(0) == "torch.flagos.device(0)"
+    assert overrides.import_get_raw_stream_as("stream") == (
+        "from torch_fl.flagos._streams import get_raw_stream as stream"
     )
 
 
@@ -1460,16 +1463,14 @@ def test_gcu_defaults_to_serial_compile(monkeypatch):
 # Keep the fallback test below independent of vendor availability.
 @pytest.mark.ascend
 @ascend_only
-def test_ascend_masked_byte_load_requires_linearize(device):
+def test_ascend_masked_byte_load_matches_reference(device):
     """Reduction of the miscompile behind wrong `relu` gradients on Ascend.
 
-    A masked 2-D strided load of an 8-bit dtype returns only the first two elements
-    of each row, repeated, with no error raised. `enable_linearize=True` -- which
-    torch_fl/compile/triton_byte_loads.py injects into every inductor compile --
-    makes the same kernel read correct data. Written against triton directly
-    because the defect is in the vendor codegen, not in any one fused graph.
+    Older compilers repeated the first two elements of each row. Check the
+    option used by Inductor on every supported version. Newer compilers can
+    also read the row correctly with their default settings.
 
-    The option is passed explicitly here: a bare `@triton.jit` launch compiles
+    Pass the option explicitly when available: a bare `@triton.jit` launch compiles
     through `JITFunction.compile`, bound from `triton.compiler.compile` when the
     binder is built, so it does not see the patch on the `triton.compile` alias
     that inductor calls. End-to-end coverage of the patched path is
@@ -1477,22 +1478,21 @@ def test_ascend_masked_byte_load_requires_linearize(device):
     surfaced this in the first place.
     """
     pytest.importorskip("triton")
+    from triton.backends.ascend.compiler import NPUOptions
+
     from compile_support import masked_byte_row_load
 
     # Distinct values per element, so a repeated-element read cannot pass by luck.
     expected = (torch.arange(32 * 128) % 100).to(torch.int8).view(32, 128)
     source = expected.to(device)
 
-    def run(**options):
-        out = torch.zeros(32, 128, device=device)
-        masked_byte_row_load[(4,)](source, out, 128, XBLOCK=32, R0_BLOCK=32, **options)
-        return out.cpu()
-
-    assert not torch.equal(run(), expected.to(torch.float32)), (
-        "masked byte load is correct without enable_linearize: the vendor bug this "
-        "workaround exists for is fixed, so drop the workaround"
-    )
-    torch.testing.assert_close(run(enable_linearize=True), expected.to(torch.float32))
+    out = torch.zeros(32, 128, device=device)
+    # The JIT rejects unknown options even when parse_options ignores them.
+    options = {}
+    if "enable_linearize" in NPUOptions.__dataclass_fields__:
+        options["enable_linearize"] = True
+    masked_byte_row_load[(4,)](source, out, 128, XBLOCK=32, R0_BLOCK=32, **options)
+    torch.testing.assert_close(out.cpu(), expected.to(torch.float32), atol=0, rtol=0)
 
 
 @pytest.mark.ascend

@@ -90,8 +90,8 @@ def _run_bmm_subprocess(
     if stub_python_op:
         # This test only verifies routing; avoid triggering FlagGems BMM autotuning.
         setup += (
-            "import flag_gems.ops; "
-            "flag_gems.ops.bmm = lambda *args: "
+            "import flag_gems; "
+            "flag_gems.bmm = lambda *args: "
             "(_ for _ in ()).throw(RuntimeError('bmm dispatch sentinel')); "
         )
     if use_out:
