@@ -2328,3 +2328,55 @@ this step first builds the generic loader on the FD side, not depending on Task2
      real-layer research data); if token identity is not guaranteed, lead must decide whether to enable by default.
   5. Whether a graph/async version is provided (28 `SuperRun` calls per step, currently synchronous ext calls;
      batch multi-token or graph support could reduce launch overhead further).
+
+## 6.78 FD-side Task2 supertask integration framework (P0 interface, 2026-12-26 11:30, not on the default path)
+
+Implemented per the superlayer v2 P0 interface agreement (Task1 loader accepted on `ff52f8e4`):
+- state layout: **6144B `[x f16[1024] | h_norm f16[1024] | pad 2048B]`**. When
+  `FLAGOS_S600_SUPER_DIR` is enabled, FD allocates `super_state_alloc = zeros(3*hidden)`
+  (f16), `state` is a contiguous view of the first `2*hidden` (the old path only reads/writes the first 4096B,
+  pad stays 0); `state_h/state_n` are still the first/last 1024 within it. Task2 writes back
+  `[x2 | h_next]` in place, so FD is zero-copy with no copy-back. Smoke/fallback regression verified that the old path
+  still gives DEC24 tok 389 under the 6144B allocation.
+- buffer names: `attn` (4096B f16[2048], confirmed by the P0 erratum), `state` (6144),
+  `scratch` (4096, not read), `post_ln_w`/`next_in_ln_w` (2048), `Wo` (2MB),
+  `Wg/Wu/Wd` (3MB each), `ro_o/ro_d` (16KB), `ro_g/ro_u` (48KB), the rest internal
+  allocated per meta. Lookup is by name + aliases (`x_attn`/`x_h` etc.); on unknown names/size mismatch,
+  automatically fall back to the old path and print the missing items. `post_ln_w`/`next_in_ln_w` take FD device pointers directly
+  (`L.post_norm` / next layer's `input_norm` or `final_norm_w`); `attn`
+  passes the `attn_out` (f16[2048]) pointer each step.
+- directories/files (`FdInitSuper`):
+  * single-layer directory (`root/meta.txt`, `~/super3/data` smoke or `n_layers==1`):
+    one shared `SuperKernel`; static files preloaded from `in_<idx>.bin` / `<name>.bin`.
+  * multi-layer: `layer_<l>/` (`SuperLayerDir` probes `layer_%d/layer%d/layer_%02d/
+    L%d/%d`, whichever of `meta.txt`/`image.bin`/`Wo.bin` exists); shared
+    `image.bin/blob.bin/meta.txt/bufnames.json` may live at root or in any layer directory
+    (layers lacking meta load the kernel from the shared directory; weights still come from their own directory).
+  * per layer per buf: dynamic names (attn/state/scratch/post_ln_w/next_in_ln_w) are not allocated
+    or bound zero-copy; the rest are preloaded in order `layer_dir/<name>.bin` → `layer_dir/in_<idx>.bin`
+    → `shared_dir/<name>.bin` → `shared_dir/in_<idx>.bin`.
+  * `FLAGOS_S600_SUPER_LAYERS=n` loads only the first n layers (the rest use the old path; mixable);
+    `FLAGOS_S600_SUPER_ALL_LAYERS=1` shares one directory across all layers (debugging).
+  * persistent memory estimate: ~11.3MB per layer (Wo 2 + Wg/Wu/Wd 9 + ro 0.13 + internal),
+    28 layers ~320MB.
+- env/switches: `FLAGOS_S600_SUPER_DIR` unset or `FLAGOS_S600_SUPER=0` → old path;
+  `FLAGOS_S600_SUPER_SMOKE=1` → call `SuperRun` once on lay0 only and print
+  `FD_SUPER_SMOKE ... rc= dev_ms= wall_ms= slots=`, without touching state/tokens;
+  `FLAGOS_S600_FD_SPLIT=1` adds `sup=%.2f` to stats. Off by default (no env).
+- FdDecode integration: for Task2-ready layers, after attention skip
+  `O mm → post add_rmsnorm → gate/up → silu → down → next add_rmsnorm` and instead
+  fill `attn/post_ln/next_ln` pointers → `SuperRun`; non-ready layers fall back to the old path layer by layer.
+  (The old dec_attn path and Task2 can be mixed: both end with `state=[x|h_next]`.)
+- Verification (`~/torchfl_work/super_fd_smoke*.log`, board `libtorch_fl.so` 11:27):
+  * no env: `DEC24 tok 389 ok True ms 102.37`
+  * smoke `FLAGOS_S600_SUPER_DIR=~/super3/data FLAGOS_S600_SUPER_SMOKE=1`:
+    `FD_SUPER_SMOKE lay=0 rc=0 dev_ms=0.482 wall_ms=0.953 slots=19`;
+    `DEC24 tok 389 ok True ms 104.29` (old path/state 6144B has no effect)
+  * dir set without smoke (Task1 directory, not Task2): prints
+    `not Task2-ready ... missing names`, falls back to old path, `DEC24 tok 389 ok True`
+  * synthetic per-layer directory (root shared meta + `layer_0/1/Wo.bin`) +
+    `FLAGOS_S600_SUPER_LAYERS=2`: correctly loads layer 0/1 respectively and reports missing names,
+    `DEC24 tok 389 ok True`.
+- To do once Task2's actual directory arrives: check against real bufnames/sizes (if names/sizes differ, only
+  change the `FdInitSuper` lookup table), wire all layers, run DEC24 token comparison (old f16 path
+  389) and per-layer relL2; the default switch still awaits lead acceptance. Uncommitted.
