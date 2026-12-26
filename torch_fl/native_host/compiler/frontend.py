@@ -244,6 +244,51 @@ if dtype is None and dim is not None and len(dim) == 1 and inp.ndim > 0:
     return original, definition
 
 
+def ascend_concat_source(function, selection):
+    """Move the reviewed Ascend cat admission check to its typed entry."""
+    if not selection or selection["id"] != "published_concat":
+        return None
+    module = "flag_gems.runtime.backend._ascend.ops.cat"
+    if (
+        selection["op"] != "aten::cat"
+        or selection["module"] != module
+        or function.__module__ not in {module, "_ascend.ops.cat"}
+        or selection["function"] != "cat"
+        or function.__name__ != "cat"
+        or not selection.get("same_tensor_metadata")
+        or selection.get("min_tensors", 1) < 2
+        or not selection.get("unit_stride_axis")
+        or hashlib.sha256(
+            Path(inspect.getsourcefile(function)).read_bytes()
+        ).hexdigest()
+        != selection["sha256"]
+    ):
+        raise ValueError("unexpected published Ascend cat source or admission policy")
+
+    # A new wheel digest alone must not authorize stripping a different guard.
+    # The unselected host keeps its original graph and autograd fallback.
+    definition = ast.parse(textwrap.dedent(inspect.getsource(function))).body[0]
+    guard = ast.parse("""
+grad_enabled = torch.is_grad_enabled()
+if any(
+    (grad_enabled and t.requires_grad)
+    or _is_graph_tensor(t)
+    or t.ndim == 0
+    or not t.is_contiguous()
+    or t.numel() > 2**31 - 1
+    or t.dtype != A[0].dtype
+    for t in A
+):
+    from flag_gems.ops.cat import cat as common_cat
+    return common_cat(A, dim)
+""")
+    prefix = ast.Module(body=definition.body[:2], type_ignores=[])
+    if ast.dump(prefix) != ast.dump(guard):
+        raise ValueError("unexpected published Ascend cat guard")
+    del definition.body[:2]
+    return definition
+
+
 def ascend_embedding_source(function):
     if (
         function.__name__ != "embedding"
@@ -729,8 +774,12 @@ class Frontend:
         self.functions[name] = ast.fix_missing_locations(node)
         return name
 
-    def source(self, function, signature, *, input_dtypes=()):
-        function, definition = tiled_mean_source(function)
+    def source(self, function, signature, *, input_dtypes=(), published_source=None):
+        if published_source is not None:
+            input_dtypes = published_source["dtypes"]
+        definition = ascend_concat_source(function, published_source)
+        if definition is None:
+            function, definition = tiled_mean_source(function)
         if definition is None:
             definition = ascend_embedding_source(function)
         # Only schema entries with the corresponding runtime dtype guard may
