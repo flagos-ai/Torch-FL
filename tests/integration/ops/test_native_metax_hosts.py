@@ -14,6 +14,7 @@ import pytest
 import torch
 import torch_fl
 from tests.integration.common._native_host import (
+    run_native_host_case,
     LAYOUT_VIEWS,
     check_add_layout,
     check_launch_on_other_device,
@@ -192,3 +193,25 @@ def test_metax_source_hosts_preserve_layout_values_and_live_outputs(dtype, layou
 @pytest.mark.min_devices(2)
 def test_metax_native_launch_uses_tensor_device_and_current_stream():
     check_launch_on_other_device()
+
+
+_DEVICE = torch.device("flagos:0")
+
+
+def _check_disjoint_strided_copy():
+    for dtype in (torch.float32, torch.bfloat16):
+        source = torch.arange(2 * 19 * 7, dtype=torch.float32).reshape(2, 1, 19, 7)
+        source = source.to(dtype).transpose(2, 3)
+        expected = source.clone()
+        expected[0, ..., 1:17:3] = expected[1, ..., 1:17:3]
+        value = source.transpose(2, 3).contiguous().to(_DEVICE).transpose(2, 3)
+        value[0, ..., 1:17:3].copy_(value[1, ..., 1:17:3])
+        torch.testing.assert_close(value.cpu(), expected, rtol=0, atol=0)
+        before = value.cpu()
+        with pytest.raises(RuntimeError, match="device copy/cast"):
+            value[0, ..., 1:16:3].copy_(value[0, ..., 4:19:3])
+        torch.testing.assert_close(value.cpu(), before, rtol=0, atol=0)
+
+
+def test_disjoint_strided_copy(pytestconfig):
+    run_native_host_case(_check_disjoint_strided_copy, pytestconfig)
