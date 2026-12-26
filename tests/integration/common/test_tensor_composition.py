@@ -8,6 +8,42 @@ import torch_fl  # noqa: F401
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("length", [0, 1025, 17096, 32769])
+def test_long_vector_cumsum_preserves_offset_and_alias(length):
+    host = torch.arange(length, dtype=torch.int64) % 13 - 6
+    if length:
+        host[:4] = torch.tensor([2**40, -1, -(2**40), 2])
+    expected = torch.cumsum(host, 0)
+    device = host.to("flagos:0")
+    actual = torch.cumsum(device, -1)
+    assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+    base = torch.full((length + 2,), -17, dtype=torch.int64)
+    buffer = base.to(device.device)
+    out = buffer[1:-1]
+    base[1:-1] = expected
+    assert torch.cumsum(device, 0, out=out) is out
+    torch.testing.assert_close(buffer.cpu(), base, rtol=0, atol=0)
+    assert torch.cumsum(device, 0, out=device) is device
+    torch.testing.assert_close(device.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("length,period", [(0, 2), (1025, 1), (17096, 0), (854524, 17)])
+def test_vector_mask_coordinates_and_values(length, period):
+    host = torch.arange(length + 1, dtype=torch.int64)
+    mask = host % period != 0 if period else torch.ones_like(host, dtype=torch.bool)
+    values = host.to("flagos:0")[1:]
+    selected = mask.to(values.device)[1:]
+    coords = torch.nonzero(selected)
+    gathered = values[selected]
+    assert coords.device == gathered.device == values.device
+    torch.testing.assert_close(coords.cpu(), mask[1:].nonzero(), rtol=0, atol=0)
+    torch.testing.assert_close(gathered.cpu(), host[1:][mask[1:]], rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("counts", [[1, 1], [0, 2], [2, 1]])
 def test_repeat_interleave_column_view(counts):
     grid = torch.tensor([[counts[0], 2, 3], [counts[1], 2, 4]])
