@@ -2129,86 +2129,127 @@ rerun on `s600-ops` `5ef25ec` (`fd_final2.log`):
 
 ## 6.74 FD decode T=1 device attention chain + prefill padded silu (2026-12-26 09:25)
 
-环境：`s600-ops` `d407a38`，lib 10,213,008B；`~/Torch-FL` 与 host 一致；未 commit。
+Environment: `s600-ops` `d407a38`, lib 10,213,008B; `~/Torch-FL` matches host; uncommitted.
 
 ### 6.74.1 decode device attention chain
-- 实现（`s600_full_device.cc` `FdDecode` kv8 分支）：
+- Implementation (`s600_full_device.cc` `FdDecode` kv8 branch):
   `s600_tae_bmm_f16_qk_tm_dev(ctx, dec_L, Lpad, qn_dev, k_tm, n_kv, scale,
   scores)` → `s600_own_softmax_heads_run(ctx, scores, probs, pf_sm_param,
   T=1, H=16, kv_len=dec_L, past=dec_L-1, NULL)` →
   `s600_tae_bmm_f16_pv_tm_dev(ctx, dec_L, Lpad, probs, v_tm, n_kv, dec_attn)`
-  （f16 [16,128] 直接作 O 的 A，无 host 中间拷贝）；`Lpad =
-  s600_own_softmax_heads_lpad(1,16,dec_L)`（≤256→256, ≤512→512, ≤1024→1024,
-  2048→2048）；`dec_scores/probs` 容量按 `16*next_pow2(max(256,max_seq))` 分配；
-  `pf_sm_param` 32768 f32=128KB ≥ heads_slice_bufsize 98304。`heads_run`
-  内部每次调用会按当前 `kv_len/past` 填 param（库实现），故每 step 无需额外预填。
-- 回退：`FLAGOS_S600_DEC_ATTN_DEV=0` 回到 `_qk_tm` → `at::_softmax_out` →
-  `_pv_tm` 旧路径（旧路径仍在，token 389 ✓）。
-- 板测（`fd_task_attn.log`、`fd_ab_curve.log`）：
-  * tokens：L16–L256 prefill 全对（13/3283/19846/13876/34208）、DEC24
-    **tok 389 ✓**（dev 与 fallback 均对）。
-  * DEC24 A/B（同库同机 2 轮）：dev 102.26/101.65ms vs old 101.07/102.73ms
-    → **总时长基本持平（~102ms，噪声 ±1.5ms）**；分项（`FD_DEC_SPLIT`）：
+  (f16 [16,128] used directly as O's A, with no host intermediate copy); `Lpad =
+  s600_own_softmax_heads_lpad(1,16,dec_L)` (≤256→256, ≤512→512, ≤1024→1024,
+  2048→2048); `dec_scores/probs` capacity is allocated as `16*next_pow2(max(256,max_seq))`;
+  `pf_sm_param` 32768 f32=128KB ≥ heads_slice_bufsize 98304. `heads_run`
+  fills param from the current `kv_len/past` on each call (library implementation), so no extra prefill per step.
+- Fallback: `FLAGOS_S600_DEC_ATTN_DEV=0` returns to the old `_qk_tm` → `at::_softmax_out` →
+  `_pv_tm` path (the old path remains, token 389 ✓).
+- On-board measurements (`fd_task_attn.log`, `fd_ab_curve.log`):
+  * tokens: L16–L256 prefill all correct (13/3283/19846/13876/34208), DEC24
+    **tok 389 ✓** (both dev and fallback correct).
+  * DEC24 A/B (same lib, same machine, 2 rounds): dev 102.26/101.65ms vs old 101.07/102.73ms
+    → **total duration essentially unchanged (~102ms, noise ±1.5ms)**; breakdown (`FD_DEC_SPLIT`):
     dev `qk ~12.2–12.3 / sm 5.73–5.75 / pv 9.8–10.0` vs old
-    `qk 11.9–12.1 / sm 3.0–5.7 / pv 11.9–14.0` → **pv 省 ~2.5–4ms，sm 增
-    ~0–1.5ms（T=1 heads 含 copy-path/param 开销 ~205µs/层），qk 持平**；
-    收益主要是去掉 `at::softmax`（host 0 软 max 搬运），并为 superlayer 的
-    device 注意力链铺路。
-  * 长 L 曲线（dev 链，`FD_DEC_SPLIT`）：L=32 qk 12.5/sm 5.8/pv 10.3；
-    L=64 qk 15.5/sm 5.7/pv 13.7；L=128 qk 22.9/sm 5.7/pv 20.4；
-    L=256 qk ~41/sm 5.8/pv ~39；L=257（Lpad 跳 512）qk 50.7/sm 7.0/pv 48.2 ms。
-    Lpad=heads_lpad 在 L≤256 保持 256，无额外变慢；L=257 起 Lpad=512 自然增长。
+    `qk 11.9–12.1 / sm 3.0–5.7 / pv 11.9–14.0` → **pv saves ~2.5–4ms, sm adds
+    ~0–1.5ms (T=1 heads includes copy-path/param overhead ~205µs/layer), qk unchanged**;
+    the main benefit is removing `at::softmax` (host-zero-copy softmax) and paving the way
+    for superlayer's device attention chain.
+  * long-L curve (dev chain, `FD_DEC_SPLIT`): L=32 qk 12.5/sm 5.8/pv 10.3;
+    L=64 qk 15.5/sm 5.7/pv 13.7; L=128 qk 22.9/sm 5.7/pv 20.4;
+    L=256 qk ~41/sm 5.8/pv ~39; L=257 (Lpad jumps to 512) qk 50.7/sm 7.0/pv 48.2 ms.
+    Lpad=heads_lpad stays at 256 for L≤256 with no extra slowdown; from L=257 Lpad=512 grows naturally.
 
 ### 6.74.2 prefill padded `OwnSiluRaw`
-- 实现：`FdCreate` 分配 `pf_gate_pad/up_pad/mlp_pad`（大小
-  `SiluPadElems(16*inter)`；inter=3072 时 16*3072=49152 已是最大 silu bucket
-  → pad=49152=n16），`pf_gate/up/mlp` 为其前 n16 元素视图给 TAE 用；
-  prefill 中改调 `OwnSiluRaw(pf_gate_pad, pf_up_pad, pf_mlp_pad, 16*inter)`
-  （ext 零拷贝，一次 task）。回退 `FLAGOS_S600_PF_SILU_RAW=0` 回 `SiluMulOwn`
-  + `.copy_()`。
-- 板测：`silu` 分项 **13.55 → 5.13ms/chunk**（首 chunk 5.64）；L16 warm
-  `total 168.52→155.94ms`、`tae(mm) 60.47→58.71`、silu 13.55→5.13；
-  L16–L256 prefill wall：**157.5 / 307.5 / 648.6 / 1501.4 / 3861.0 ms**
-  （此前 169.2 / 329.8 / 689.8 / 1575.4 / 4025.7 → L16 −11.7ms、L256 −164.7ms）；
-  tokens 全对（13/3283/19846/13876/34208）；fallback `PF_SILU_RAW=0` 时
-  silu=13.35ms/chunk、tokens 对。
-- 说明：`OwnSiluRaw` 仅支持 n≤49152；本模型 16*3072=49152 恰好上限；
-  其他 inter 会因 pad16>n16 仍可工作（多算尾部）但若 n16>49152 自动回退
-  `SiluMulOwn`。
+- Implementation: `FdCreate` allocates `pf_gate_pad/up_pad/mlp_pad` (size
+  `SiluPadElems(16*inter)`; for inter=3072, 16*3072=49152 is already the largest silu bucket
+  → pad=49152=n16); `pf_gate/up/mlp` are views of their first n16 elements for TAE;
+  prefill now calls `OwnSiluRaw(pf_gate_pad, pf_up_pad, pf_mlp_pad, 16*inter)`
+  (ext zero-copy, one task). Fallback `FLAGOS_S600_PF_SILU_RAW=0` returns to `SiluMulOwn`
+  + `.copy_()`.
+- On-board measurements: `silu` breakdown **13.55 → 5.13ms/chunk** (first chunk 5.64); L16 warm
+  `total 168.52→155.94ms`, `tae(mm) 60.47→58.71`, silu 13.55→5.13;
+  L16–L256 prefill wall: **157.5 / 307.5 / 648.6 / 1501.4 / 3861.0 ms**
+  (previously 169.2 / 329.8 / 689.8 / 1575.4 / 4025.7 → L16 −11.7ms, L256 −164.7ms);
+  tokens all correct (13/3283/19846/13876/34208); with fallback `PF_SILU_RAW=0`,
+  silu=13.35ms/chunk and tokens are correct.
+- Note: `OwnSiluRaw` supports only n≤49152; this model's 16*3072=49152 is exactly the limit;
+  other inter values still work because pad16>n16 (extra tail computation), but if n16>49152 it
+  automatically falls back to `SiluMulOwn`.
 
 ## 6.75 prefill qknorm row-count check (2026-12-26 10:25, no code change)
 
-结论：**FD prefill 的 `QkNormBigOut(...,256)` / `(...,128)` 没有行数浪费**，
-rows 是 **128 元素 head-vector 的行数**而不是 token 数；当前值已是 T=16 的
-最小合法值，无法用 rows=16 提速。
+Conclusion: **FD prefill's `QkNormBigOut(...,256)` / `(...,128)` does not waste rows**;
+rows is the number of **128-element head-vector rows**, not tokens; the current value is already
+the minimum legal value for T=16, so rows=16 cannot be used to speed it up.
 
-- 内核契约（`s600-ops/include/s600own_qknorm_big.h`）：
-  * `rows` 取值 `{32,64,128,256}`，每 buffer `rows*256` 字节，每行 128 f16；
-  * 表按 4 行一个 block 共享同一 cos/sin（"4 heads of one token sharing the
-    same rotary position"）；
-  * 头文件原话："For prefill 16 tokens: q (16 heads x 16 tokens = 256 rows)
+- Kernel contract (`s600-ops/include/s600own_qknorm_big.h`):
+  * `rows` takes `{32,64,128,256}`, each buffer `rows*256` bytes, each row 128 f16;
+  * the table shares the same cos/sin per 4-row block ("4 heads of one token sharing the
+    same rotary position");
+  * header wording: "For prefill 16 tokens: q (16 heads x 16 tokens = 256 rows)
     is ONE task (rows=256), k (128 rows) is one rows=128 task."
-  * C++ 侧 `QkNormBigOut` 断言 `x.numel()==rows*128`。
-- FD 事实：`FdPrefill` 固定 `T=16`（`TORCH_CHECK(ids16.numel()==16)`），
-  `pf_q` = `[16, 16*128]` = 32768 = **256 行**×128；`pf_k` = `[16, 8*128]`
-  = 16384 = **128 行**×128；`chunk_q`（16 token × 16 head 的 qtab）与
-  `chunk_k` 同理，行序为 token-major（每 token 连续 16/8 个 head），与
-  4-row block 的 cos/sin 语义一致。rows 只能且实际就是 256/128。
-- 微基准（`~/torchfl_work/qkn_rows.log`，`_s600_qknorm_big_own_out`）：
-  * Q rows=256：**241.8µs/次**（×28 = 7.44ms）
-  * K rows=128：**212.3µs/次**（×28 = 5.86ms）
-  * 合计 **13.36ms/chunk** ≈ FD 实测 qknorm 12.9–13.9ms/chunk → 无额外开销。
-  * 每 call 固定开销约 180µs（256 行与 128 行仅差 30µs）；即使支持
-    rows=16 也无法用 16 行覆盖 16 head 的 256 行，拆分成多次 rows=32/64
-    反而更慢。
-  * `rows=16/8` 仅存在于 decode 用的 `s600_own_qknorm_compact`
-    （q rows=16 / k rows=8，单 token），不适用于 16-token prefill。
-- 其它 prefill own op 核对：`pf_sep16` rows=16（=T 精确）；
-  `OwnSiluRaw` n=16*3072=49152（恰为最大 silu bucket，无填充）；
-  `FdKvWrite` t=16；`FdOwnArgmax` vocab 精确；packed softmax 用 `kv_len`
-  不 pad（仅可选的 heads softmax 会 pad 到 256，默认关闭）。**未发现其它
-  按固定 256/128 行造成的浪费。**
-- 若后续要再降 qknorm 时间：真正的路径是 (a) 单 call 融合 Q+K（需新
-  kernel，行数 384 不受支持）或并入 superlayer 单 task；(b) `qknorm_compact`
-  共享 cos/sin 表（prefill rows=256/128，表 64KB→16KB，但固定开销占主导，
-  预期收益 <1ms，需改 Python 表布局，本次未做）。
+  * C++ `QkNormBigOut` asserts `x.numel()==rows*128`.
+- FD facts: `FdPrefill` fixes `T=16` (`TORCH_CHECK(ids16.numel()==16)`),
+  `pf_q` = `[16, 16*128]` = 32768 = **256 rows**×128; `pf_k` = `[16, 8*128]`
+  = 16384 = **128 rows**×128; `chunk_q` (qtab for 16 tokens × 16 heads) and
+  `chunk_k` likewise, with token-major row order (16/8 consecutive heads per token), consistent with
+  the 4-row block cos/sin semantics. rows can only be, and actually is, 256/128.
+- Microbenchmarks (`~/torchfl_work/qkn_rows.log`, `_s600_qknorm_big_own_out`):
+  * Q rows=256: **241.8µs/call** (×28 = 7.44ms)
+  * K rows=128: **212.3µs/call** (×28 = 5.86ms)
+  * total **13.36ms/chunk** ≈ FD measured qknorm 12.9–13.9ms/chunk → no extra overhead.
+  * fixed overhead per call ~180µs (256 rows vs 128 rows differ by only 30µs); even with
+    rows=16 support, 16 rows cannot cover 16 heads' 256 rows; splitting into multiple rows=32/64 calls
+    would be slower instead.
+  * `rows=16/8` exists only in decode's `s600_own_qknorm_compact`
+    (q rows=16 / k rows=8, single token) and does not apply to 16-token prefill.
+- Other prefill own ops checked: `pf_sep16` rows=16 (=T exactly);
+  `OwnSiluRaw` n=16*3072=49152 (exactly the largest silu bucket, no padding);
+  `FdKvWrite` t=16; `FdOwnArgmax` vocab exact; packed softmax uses `kv_len`
+  without padding (only optional heads softmax pads to 256, off by default). **No other waste
+  from fixed 256/128 rows was found.**
+- To reduce qknorm time further later: the real paths are (a) fusing Q+K into a single call (needs a new
+  kernel; 384 rows is not supported) or folding into a superlayer single task; (b) `qknorm_compact`
+  sharing cos/sin tables (prefill rows=256/128, table 64KB→16KB, but fixed overhead dominates,
+  expected gain <1ms, requires changing Python table layout, not done this round).
+
+## 6.76 FD prefill multi-core attention (2026-12-26 10:35, `s600-ops` multi_pad)
+
+- Status: `s600_tae_bmm_{qk,pv}_gqa_tm_multi_pad` is **key-parallel** (splits
+  N/K into 64-key chunks across cores; M=16 has only 1 mblock, so `group_key=
+  (mblocks>=ncores)` is false); QK/PV A and B quantization happens on host in parallel per chunk
+  (`mc_qk_quant`/`mc_pv_quant`), so **kv_len≤64 has only 1 chunk and gains nothing**;
+  L=128→2 cores, L=192→3 cores, L≥256→4 cores.
+- Implementation:
+  * `s600_mm.cc`: extracted the TAE batch's 4 core-bound ctxs into
+    `EnsureBatchCtxState`; added export `TaeBatchContexts(void** out,int want)`
+    reusing the same ctxs (no duplicate `s600_open_multi`; lifetime held by the batch singleton).
+  * `s600_full_device.{h,cc}`: `FdPlan` adds `pf_attn_ctxs[4]/pf_attn_ncores`;
+    `FdCreate` reads `FLAGOS_S600_PF_ATTN_CORES` (default **4**, 1=old single-core) and
+    obtains ctxs via `TaeBatchContexts`; `FdPrefill` computes per chunk
+    `attn_nc = min(pf_attn_ncores, ceil(kv_len/64))`; when `attn_nc>1`, QK/PV
+    call `_multi_pad` instead (other parameters/`Lpad=kv_len` unchanged), otherwise the original single-core
+    `_gqa_tm_pad` (RuntimeContext). Fallback: `FLAGOS_S600_PF_ATTN_CORES=1`.
+  * Dependencies: enabled only if `s600_tae_bmm_{qk,pv}_gqa_tm_multi_pad` symbols exist (otherwise automatic
+    single-core); serialized with other FD single-core calls via `g_fd_mu`; each multi stream syncs
+    before returning.
+- Microbenchmarks (`~/torchfl_work/bench_multi_pad.log`, M=16, pure QK+PV):
+  * L=16: nc1 1027µs vs nc4 1132µs (no gain, so not enabled)
+  * L=128: nc1 2747 vs nc2 **2269** (-17%), nc4 2363
+  * L=256: nc1 5252 vs nc4 **3845** (-27%, -1.4ms/layer)
+- FD on-board measurements (`fd_multicore.log`):
+  * tokens: L16 13 / L32 3283 / L64 19846 / L128 13876 / L256 34208 /
+    L320 [.., 9856, 18739, 279, 10948] all correct; DEC24 **tok 389 ✓**
+    (102.5ms).
+  * `test_fd_softmax.py` L16–L320 wall (default 4 cores):
+    **157.5 / 306.4 / 645.3 / 1447.3 / 3520.4 / 4874.8 ms**
+    (before multi-core 157.5 / 307.5 / 648.6 / 1501.4 / 3861.0 / 5564.9 →
+    L128 **-54ms**, L256 **-341ms(-8.8%)**, L320 **-690ms(-12.4%)**;
+    L16 unchanged).
+  * attn breakdown: L16 48.82 (unchanged), L128 669.2→624.8, L256
+    2209.5→1865.5 (**-344ms**), L320 3280.6→2806.7 (-474ms).
+  * same-process A/B (`pf_attn_ab.py`): L128 cores=4 2258.4 vs cores=1 2299.5
+    (attn 627.4 vs 669.2); L256 cores=4 **3490.3** vs cores=2 3806.6 vs
+    cores=1 **3837.7** (attn 1866.3 / 1976.0 / 2182.6) → default 4 cores.
+  * Fully consistent with single-core numerics (tokens and reference sequence identical token by token).
+- Note: L≤64 remains single-core (chunk count=1); L16 gains nothing, but the default path automatically stays single-core.
