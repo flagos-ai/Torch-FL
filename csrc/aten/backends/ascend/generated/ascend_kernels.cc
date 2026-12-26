@@ -6251,6 +6251,11 @@ at::Tensor& AddInplaceTensorKernelAscend(at::Tensor& self, const at::Tensor& oth
   }
 
   namespace ascend = at::native::flagos::ascend;
+  if (!self.sizes().equals(other.sizes())) {
+    const auto shape = at::infer_size_dimvector(self.sizes(), other.sizes());
+    TORCH_CHECK(self.sizes().equals(shape), "output with shape ", self.sizes(),
+                " doesn't match the broadcast shape ", shape);
+  }
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == self.scalar_type() ? other : other.to(self.scalar_type()))
       : other.to(self.options());
@@ -7347,6 +7352,11 @@ at::Tensor& SubInplaceTensorKernelAscend(at::Tensor& self, const at::Tensor& oth
   }
 
   namespace ascend = at::native::flagos::ascend;
+  if (!self.sizes().equals(other.sizes())) {
+    const auto shape = at::infer_size_dimvector(self.sizes(), other.sizes());
+    TORCH_CHECK(self.sizes().equals(shape), "output with shape ", self.sizes(),
+                " doesn't match the broadcast shape ", shape);
+  }
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == self.scalar_type() ? other : other.to(self.scalar_type()))
       : other.to(self.options());

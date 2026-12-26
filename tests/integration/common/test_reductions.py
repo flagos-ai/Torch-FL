@@ -400,37 +400,39 @@ def test_amin_preserves_dtype_across_reduction_axes(dtype):
 
 
 @pytest.mark.anyplatform
-def test_amin_scalar_and_empty_output():
+@pytest.mark.parametrize("reduction", [torch.amin, torch.amax])
+def test_extrema_scalar_and_empty_output(reduction):
     scalar = torch.tensor(2**60 + 1, dtype=torch.int64)
     data = scalar.to(DEVICE)
     for dim in ((), (0,), (-1,)):
-        expected = torch.amin(scalar, dim=dim, keepdim=True)
-        actual = torch.amin(data, dim=dim, keepdim=True)
+        expected = reduction(scalar, dim=dim, keepdim=True)
+        actual = reduction(data, dim=dim, keepdim=True)
         assert actual.device == DEVICE
         torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
     empty = torch.empty((0, 3), dtype=torch.int32)
-    expected = torch.amin(empty, dim=1, keepdim=True)
-    actual = torch.amin(empty.to(DEVICE), dim=1, keepdim=True)
+    expected = reduction(empty, dim=1, keepdim=True)
+    actual = reduction(empty.to(DEVICE), dim=1, keepdim=True)
     assert actual.device == DEVICE
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.anyplatform
-def test_amin_rejects_invalid_reductions():
+@pytest.mark.parametrize("reduction", [torch.amin, torch.amax])
+def test_extrema_rejects_invalid_reductions(reduction):
     for device in (torch.device("cpu"), DEVICE):
         empty = torch.empty((0, 3), device=device, dtype=torch.int32)
         values = torch.arange(6, dtype=torch.int32).reshape(2, 3).to(device)
         with pytest.raises(IndexError, match="reduction dim 0 to have non-zero size"):
-            torch.amin(empty, dim=0)
+            reduction(empty, dim=0)
         with pytest.raises(
             RuntimeError, match="Expected reduction dim to be specified"
         ):
-            torch.amin(empty)
+            reduction(empty)
         with pytest.raises(RuntimeError, match="dim 1 appears multiple times"):
-            torch.amin(values, dim=(1, -1))
+            reduction(values, dim=(1, -1))
         with pytest.raises(IndexError, match="Dimension out of range"):
-            torch.amin(values, dim=2)
+            reduction(values, dim=2)
 
 
 @pytest.mark.anyplatform

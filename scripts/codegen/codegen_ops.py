@@ -1762,7 +1762,7 @@ def gen_flaggems_python_kernel(
                 "any.dims": ("dim", "keepdim"),
             }[op]
             prelude += (
-                "#if defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN)\n"
+                "#if defined(USE_ASCEND) || defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN)\n"
                 "  if (self.numel() == 0) {\n"
                 f"    auto mask = at::native::make_dim_mask({dims}, self.dim(), true);\n"
                 f"    auto shape = at::native::shape_from_dim_mask(self, mask, {keep});\n"
@@ -2001,11 +2001,11 @@ def gen_flaggems_python_kernel(
                 "    return at::where(self.lt(0), at::zeros_like(self), self);\n"
                 "#endif\n"
             )
-        if op == "amin":
+        if op in ("amin", "amax"):
             # Validate axes before the provider computes its reduction width.
             prelude += (
                 "  if (self.numel() == 0) {\n"
-                '    at::native::zero_numel_check_dims(self, dim, "amin()");\n'
+                f'    at::native::zero_numel_check_dims(self, dim, "{op}()");\n'
                 "  }\n"
                 "  const auto axes = at::native::make_dim_mask(dim, self.dim());\n"
                 "  if (self.dim() == 0) return self.clone();\n"
@@ -2013,6 +2013,18 @@ def gen_flaggems_python_kernel(
                 "    return at::empty(at::native::shape_from_dim_mask(self, axes, keepdim), self.options());\n"
                 "  }\n"
             )
+        if op == "amin":
+            prelude += """#if defined(USE_ASCEND)
+  // The published host treats [] as no reduction and uses iinfo for integers.
+  at::DimVector all_dims;
+  if (dim.empty()) {
+    for (int64_t d = 0; d < self.dim(); ++d) all_dims.push_back(d);
+    dim = all_dims;
+  }
+  if (self.scalar_type() == at::kBool)
+    return at::amin(self.to(at::kInt), dim, keepdim).to(at::kBool);
+#endif
+"""
         if op == "argmin":
             prelude += (
                 '  TORCH_CHECK(!self.is_complex(), "argmin(): does not support complex input");\n'
@@ -4435,6 +4447,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("_log_softmax_backward_data", "functional_pure", {"input_dtype"}),
         ("slice_backward", "functional_pure", set()),
         ("where.self", "functional_pure", set()),
+        ("amax", "functional_pure", set()),
         ("amin", "functional_pure", set()),
         ("aminmax", "tuple_return", set()),
         ("argmax", "functional_pure", set()),
@@ -4548,6 +4561,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "isinf": "isinf",
                 "slice_backward": "slice_backward",
                 "where.self": "where_self",
+                "amax": "amax",
                 "amin": "amin",
                 "aminmax": "aminmax",
                 "argmax": "argmax",

@@ -1784,25 +1784,19 @@ at::Tensor AmaxKernelGcu(
     const at::Tensor& self,
     at::IntArrayRef dim,
     bool keepdim) {
+  if (self.numel() == 0) {
+    at::native::zero_numel_check_dims(self, dim, "amax()");
+  }
+  const auto axes = at::native::make_dim_mask(dim, self.dim());
+  if (self.dim() == 0) return self.clone();
+  const auto out_shape = at::native::shape_from_dim_mask(self, axes, keepdim);
+  if (self.numel() == 0) return at::empty(out_shape, self.options());
   if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {
     return at::amax(self.cpu(), dim, keepdim).to(self.device());
   }
-  int64_t ndim = self.dim();
   std::vector<int64_t> norm_dims;
-  if (!dim.empty()) {
-    for (int64_t d : dim) norm_dims.push_back(d < 0 ? d + ndim : d);
-  } else {
-    for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
-  }
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  for (int64_t d : sorted_dims) {
-    if (keepdim) {
-      out_shape[d] = 1;
-    } else {
-      out_shape.erase(out_shape.begin() + d);
-    }
+  for (int64_t d = 0; d < self.dim(); ++d) {
+    if (axes[d]) norm_dims.push_back(d);
   }
   auto out = at::empty(out_shape, self.options());
 
@@ -1820,25 +1814,19 @@ at::Tensor AminKernelGcu(
     const at::Tensor& self,
     at::IntArrayRef dim,
     bool keepdim) {
+  if (self.numel() == 0) {
+    at::native::zero_numel_check_dims(self, dim, "amin()");
+  }
+  const auto axes = at::native::make_dim_mask(dim, self.dim());
+  if (self.dim() == 0) return self.clone();
+  const auto out_shape = at::native::shape_from_dim_mask(self, axes, keepdim);
+  if (self.numel() == 0) return at::empty(out_shape, self.options());
   if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {
     return at::amin(self.cpu(), dim, keepdim).to(self.device());
   }
-  int64_t ndim = self.dim();
   std::vector<int64_t> norm_dims;
-  if (!dim.empty()) {
-    for (int64_t d : dim) norm_dims.push_back(d < 0 ? d + ndim : d);
-  } else {
-    for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
-  }
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  for (int64_t d : sorted_dims) {
-    if (keepdim) {
-      out_shape[d] = 1;
-    } else {
-      out_shape.erase(out_shape.begin() + d);
-    }
+  for (int64_t d = 0; d < self.dim(); ++d) {
+    if (axes[d]) norm_dims.push_back(d);
   }
   auto out = at::empty(out_shape, self.options());
 
