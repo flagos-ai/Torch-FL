@@ -327,7 +327,7 @@ class TestFlagGemsConfConsistency:
         argument: 'BLOCK_N'`` on MetaX hardware).
 
         Torch-FL also supplies reduction adapters, random sampling adapters,
-        long Hygon vector products, and a cuDNN convolution adapter.
+        Hygon vector products, scans and indexing, and a cuDNN convolution adapter.
         """
         paths = re.findall(
             r'CallPythonOp_\w+\(\s*"([^"]+)"',
@@ -339,7 +339,11 @@ class TestFlagGemsConfConsistency:
             for name in ("argmax", "argmin", "max_dim", "min_dim", "logsumexp_inner")
         }
         adapters.add("torch_fl.compat.flaggems.hygon_addmm.addmm_vector")
+        adapters.add("torch_fl.compat.flaggems.hygon_indexing.repeat_interleave")
+        adapters.add("torch_fl.compat.flaggems.hygon_scan.compact")
+        adapters.add("torch_fl.compat.flaggems.hygon_scan.prefix")
         adapters.add("torch_fl.compat.flaggems.random.fill_low_precision_uniform")
+        adapters.add("torch_fl.compat.flaggems.exponential.exp_double")
         adapters.add("torch_fl.compat.flaggems.random.fill_randn")
         adapters.add("torch_fl.accelerator.nvidia._cudnn.convolution")
         assert adapters.issubset(paths), sorted(adapters.difference(paths))

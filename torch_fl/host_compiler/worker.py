@@ -42,7 +42,7 @@ from torch_fl.compile.inductor_codegen import (
 )
 from torch_fl.host_compiler import buffers, descriptors, mutations, source  # noqa: F401
 from torch_fl.host_compiler.guards import native_guard
-from torch_fl.host_compiler.lowering import DECOMPOSITIONS
+from torch_fl.host_compiler.lowering import capture_decompositions
 
 _lib = None
 
@@ -267,7 +267,7 @@ def compile_request(request):
     triton.runtime.JITFunction.run = capture_jit
     try:
         graph = make_fx(
-            call, decomposition_table=DECOMPOSITIONS, tracing_mode="symbolic"
+            call, decomposition_table=capture_decompositions(), tracing_mode="symbolic"
         )(*tensors)
     finally:
         entry.run = original

@@ -240,7 +240,7 @@ _SDPA_CASES_EXPECTED = {
     ),
     "head_dim64": (1, "none", "head_dim 64, inside the shared head_dim bounds"),
     "seq512": (1, "none", "query seq 512, which the shared clause no longer floors"),
-    "float32": (0, None, "float32, whose tile the kernel reports OutOfResources on"),
+    "float32": (0, None, "FP32 uses a separate Hygon flash forward kernel"),
     "float16": (1, "none", "fp16, the second dtype the route was measured on"),
     "rank2": (0, None, "2-D input, and the route requires the 4-D call form"),
     "causal": (0, None, "is_causal, which the flag_gems entry point does not take"),
@@ -331,6 +331,36 @@ def _require_dcu_flaggems() -> None:
     if "hcu" not in triton.backends.backends:
         pytest.skip("the installed Triton does not provide the Hygon backend")
     print(f"FlagGems: {flag_gems.__version__} ({flag_gems.__file__})")
+
+
+def test_fp32_flash_respects_backend_and_shape():
+    code = """
+import torch_fl
+import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.nn.functional import scaled_dot_product_attention as sdpa
+
+q = torch.randn(1, 2, 64, 64).to("flagos:0")
+with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+    fused = sdpa(q, q, q)
+with sdpa_kernel(SDPBackend.MATH):
+    reference = sdpa(q, q, q)
+torch.testing.assert_close(fused.cpu(), reference.cpu(), atol=2e-5, rtol=1e-4)
+sdpa(q, q[:, :, :32], q[:, :, :32])
+sdpa(q, q, q, scale=0.25)
+"""
+    env = dict(os.environ, FLAGOS_LOG="dispatch")
+    env.pop("FLAGOS_OP_scaled_dot_product_attention", None)
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stderr
+    routes = re.findall(r"scaled_dot_product_attention -> (.+)", result.stderr)
+    assert routes == ["flaggems (Hygon FP32 flash)"] + ["composite"] * 3
 
 
 def _run_sdpa_cases(

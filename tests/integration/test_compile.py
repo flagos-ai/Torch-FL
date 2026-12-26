@@ -237,6 +237,125 @@ def test_metax_compiled_bf16_intermediate_rounding(device):
 
 
 @metax_only
+@pytest.mark.parametrize("shared", [True, False], ids=["shared", "strided"])
+def test_metax_compiled_sdpa_transpose(device, shared):
+    """Reuse compiled attention across sequence lengths without losing layout."""
+
+    def attention(q, k, v):
+        out = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        return out.transpose(1, 2).contiguous()
+
+    compiled = torch.compile(attention, backend="flagos", fullgraph=True)
+    generator = torch.Generator().manual_seed(662)
+    for length in (280, 246, 280):
+        if shared:
+            q = torch.randn(
+                1, 16, length, 64, generator=generator, dtype=torch.bfloat16
+            )
+            inputs = (q.to(device),) * 3
+            host = (q,) * 3
+        else:
+            packed = torch.randn(
+                1, length, 3, 16, 64, generator=generator, dtype=torch.bfloat16
+            )
+            inputs = packed.to(device).transpose(1, 3).unbind(2)
+            host = packed.transpose(1, 3).unbind(2)
+            assert all(not t.is_contiguous() for t in inputs)
+
+        expected = attention(*(t.float() for t in host))
+        eager = attention(*inputs)
+        actual = compiled(*inputs)
+        assert_on_flagos(actual)
+        assert actual.device == inputs[0].device
+        assert actual.dtype == torch.bfloat16
+        assert actual.is_contiguous()
+        result = actual.cpu()
+        torch.testing.assert_close(result.float(), expected, rtol=0.01, atol=0.003)
+        torch.testing.assert_close(result, eager.cpu(), rtol=0.02, atol=0.016)
+
+
+@metax_only
+def test_metax_compiled_bf16_rotary_parts(device):
+    from tests.integration.common._rotary import check_rotary_parts, rotary_parts
+
+    compiled = torch.compile(rotary_parts, backend="flagos", fullgraph=True)
+    for length in (237, 242, 237):
+        check_rotary_parts(compiled, length, device)
+
+
+@metax_only
+def test_metax_rotary_cat_scope(device):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from torch_fl.compile.metax_lowering import MetaXPrecisionPass, _rotary_cat
+
+    # A 32-wide tile can hide the bad broadcast. Check the chosen lowering
+    # independently of the tile selected by the autotuner.
+    def uses_rotary_cat(fn, x):
+        graph = make_fx(fn)(x, x.clone()).graph
+        MetaXPrecisionPass()(graph)
+        return any(node.target is _rotary_cat for node in graph.nodes)
+
+    def rotate(x, other):
+        return torch.cat((-x[..., 32:], x[..., :32]), dim=-1)
+
+    x = torch.ones(1, 2, 1, 64, device=device, dtype=torch.bfloat16)
+    assert uses_rotary_cat(rotate, x)
+    assert not uses_rotary_cat(rotate, x.float())
+    assert not uses_rotary_cat(rotate, x.cpu())
+    for excluded in (
+        lambda x, y: torch.cat((-x[..., 32:], y[..., :32]), dim=-1),
+        lambda x, y: torch.cat((-x[..., 32:], x[..., :31]), dim=-1),
+        lambda x, y: torch.cat((-x[..., 32:], x[..., :32]), dim=0),
+        lambda x, y: torch.cat((x[..., 32:], x[..., :32]), dim=-1),
+    ):
+        assert not uses_rotary_cat(excluded, x)
+
+
+@metax_only
+def test_metax_compiled_patch_projection_bias(device):
+    from tests.integration.common._patch_projection import bf16_patch_projection
+
+    def project(x, w, b):
+        return torch.nn.functional.conv3d(x, w, b, stride=(2, 16, 16))
+
+    compiled = torch.compile(project, backend="flagos", fullgraph=True)
+    for count in (2, 5):
+        args, expected = bf16_patch_projection(count, device)
+        result = compiled(*args)
+        assert_on_flagos(result)
+        assert result.device == args[0].device
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+        torch.testing.assert_close(result.cpu(), project(*args).cpu(), rtol=0, atol=0)
+
+
+@metax_only
+def test_metax_patch_projection_preserves_compiler_options():
+    from torch._inductor import config
+
+    from torch_fl.compile.metax_lowering import configure_metax_precision
+
+    graph = torch.fx.Graph()
+    args = [graph.placeholder(name) for name in ("x", "w", "b")]
+    graph.output(graph.call_function(torch.conv3d, tuple(args)))
+    gm = torch.fx.GraphModule({}, graph)
+
+    disabled = {"emulate_precision_casts": False}
+    configure_metax_precision(gm, disabled)
+    assert "post_grad_custom_post_pass" not in disabled
+    custom = {"emulate_precision_casts": True, "post_grad_custom_post_pass": None}
+    configure_metax_precision(gm, custom)
+    assert custom["post_grad_custom_post_pass"] is None
+
+    defaults = {"emulate_precision_casts": True}
+    with config.patch(post_grad_custom_post_pass=lambda graph: None):
+        configure_metax_precision(gm, defaults)
+        assert "post_grad_custom_post_pass" not in defaults
+    configure_metax_precision(gm, defaults)
+    assert defaults["post_grad_custom_post_pass"].uuid()
+
+
+@metax_only
 def test_metax_compiled_vision_segment_lengths(device):
     def lengths(grid):
         areas = grid[:, 1] * grid[:, 2]
@@ -819,7 +938,7 @@ def test_ascend_raw_stream_matches_torch_fl_stream():
 @pytest.mark.ascend
 @ascend_only
 def test_ascend_registration_uses_ascend_codegen():
-    """Registration must install the ACL snippets, not the CUDA ones."""
+    """Ascend uses the Python wrapper and flagos stream queries."""
     from torch._inductor.codegen.common import (
         device_op_overrides_dict,
         get_scheduling_for_device,
@@ -829,7 +948,7 @@ def test_ascend_registration_uses_ascend_codegen():
     from torch_fl.compile.device_interface import register_flagos_device_interface
     from torch_fl.compile.inductor_codegen import (
         DEVICE_TYPE,
-        FlagOSAscendDeviceOpOverrides,
+        FlagOSPythonDeviceOpOverrides,
         register_flagos_codegen,
     )
 
@@ -837,8 +956,11 @@ def test_ascend_registration_uses_ascend_codegen():
     register_flagos_codegen()
 
     assert get_scheduling_for_device(DEVICE_TYPE) is TritonScheduling
-    assert isinstance(
-        device_op_overrides_dict[DEVICE_TYPE], FlagOSAscendDeviceOpOverrides
+    overrides = device_op_overrides_dict[DEVICE_TYPE]
+    assert isinstance(overrides, FlagOSPythonDeviceOpOverrides)
+    assert overrides.device_guard(0) == "torch.flagos.device(0)"
+    assert overrides.import_get_raw_stream_as("stream") == (
+        "from torch_fl.flagos._streams import get_raw_stream as stream"
     )
 
 
@@ -1460,16 +1582,14 @@ def test_gcu_defaults_to_serial_compile(monkeypatch):
 # Keep the fallback test below independent of vendor availability.
 @pytest.mark.ascend
 @ascend_only
-def test_ascend_masked_byte_load_requires_linearize(device):
+def test_ascend_masked_byte_load_matches_reference(device):
     """Reduction of the miscompile behind wrong `relu` gradients on Ascend.
 
-    A masked 2-D strided load of an 8-bit dtype returns only the first two elements
-    of each row, repeated, with no error raised. `enable_linearize=True` -- which
-    torch_fl/compile/triton_byte_loads.py injects into every inductor compile --
-    makes the same kernel read correct data. Written against triton directly
-    because the defect is in the vendor codegen, not in any one fused graph.
+    Older compilers repeated the first two elements of each row. Check the
+    option used by Inductor on every supported version. Newer compilers can
+    also read the row correctly with their default settings.
 
-    The option is passed explicitly here: a bare `@triton.jit` launch compiles
+    Pass the option explicitly when available: a bare `@triton.jit` launch compiles
     through `JITFunction.compile`, bound from `triton.compiler.compile` when the
     binder is built, so it does not see the patch on the `triton.compile` alias
     that inductor calls. End-to-end coverage of the patched path is
@@ -1477,22 +1597,21 @@ def test_ascend_masked_byte_load_requires_linearize(device):
     surfaced this in the first place.
     """
     pytest.importorskip("triton")
+    from triton.backends.ascend.compiler import NPUOptions
+
     from compile_support import masked_byte_row_load
 
     # Distinct values per element, so a repeated-element read cannot pass by luck.
     expected = (torch.arange(32 * 128) % 100).to(torch.int8).view(32, 128)
     source = expected.to(device)
 
-    def run(**options):
-        out = torch.zeros(32, 128, device=device)
-        masked_byte_row_load[(4,)](source, out, 128, XBLOCK=32, R0_BLOCK=32, **options)
-        return out.cpu()
-
-    assert not torch.equal(run(), expected.to(torch.float32)), (
-        "masked byte load is correct without enable_linearize: the vendor bug this "
-        "workaround exists for is fixed, so drop the workaround"
-    )
-    torch.testing.assert_close(run(enable_linearize=True), expected.to(torch.float32))
+    out = torch.zeros(32, 128, device=device)
+    # The JIT rejects unknown options even when parse_options ignores them.
+    options = {}
+    if "enable_linearize" in NPUOptions.__dataclass_fields__:
+        options["enable_linearize"] = True
+    masked_byte_row_load[(4,)](source, out, 128, XBLOCK=32, R0_BLOCK=32, **options)
+    torch.testing.assert_close(out.cpu(), expected.to(torch.float32), atol=0, rtol=0)
 
 
 @pytest.mark.ascend

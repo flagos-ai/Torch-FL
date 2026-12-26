@@ -180,6 +180,9 @@ at::Tensor PadMatmulContractDim(const at::Tensor& operand, bool is_rhs,
 // with the same small K. See TritonMinDotContractExtent above.
 bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs);
 
+// ATen's logical AND identity for reductions of a dense empty tensor.
+at::Tensor EmptyAll(const at::Tensor& self, at::OptionalIntArrayRef dims,
+                    bool keepdim);
 // Device composition for the ATen fused LSTM cell workspace contract.
 std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellForward(
     const at::Tensor& input_gates, const at::Tensor& hidden_gates,
@@ -214,6 +217,9 @@ bool TryNativeHostBmmOuterProduct(const at::Tensor& lhs, const at::Tensor& rhs,
 
 // Scalar pointwise operators retain the dense stride order of the input.
 at::Tensor RestorePointwiseLayout(const at::Tensor& input, at::Tensor result);
+
+// FlagGems 5.4.0's abs kernel cannot load complex pointers.
+at::Tensor FlagGemsComplexAbs(const at::Tensor& input);
 
 // Shared by ATen fallback and explicit numerical host escapes.
 void SetStrictHostRoutes(bool enabled);
@@ -267,6 +273,13 @@ bool FlagGemsMatmulNeedsHost(at::ScalarType dtype);
 // requested width, which is what the dtype asked for and what the device route
 // fails to deliver. Same shape as ascend::MoveCpuResultToDevice.
 at::Tensor MatmulOnHost(const at::Tensor& lhs, const at::Tensor& rhs);
+
+// Empty FlagGems reductions are determined by the ATen output metadata.
+at::Tensor EmptyMean(const at::Tensor& input, at::IntArrayRef shape,
+                     std::optional<at::ScalarType> dtype);
+std::tuple<at::Tensor, at::Tensor> EmptyVarMean(
+    const at::Tensor& input, at::OptionalIntArrayRef dim,
+    const std::optional<at::Scalar>& correction, bool keepdim);
 
 // Memory guard to ensure proper synchronization when accessing device memory
 class MemoryGuard {

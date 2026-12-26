@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <fstream>
 #include <iterator>
+#include <limits>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -153,11 +155,6 @@ const BackendInfo* FindBackend(Backend backend) {
   return index < std::size(kBackends) ? &kBackends[index] : nullptr;
 }
 
-const char* BackendName(Backend backend) {
-  const auto* info = FindBackend(backend);
-  return info ? info->name : "unknown";
-}
-
 bool ParseConfiguredBackend(const std::string& text, BackendConfigEntry* result) {
   const auto first = text.find(';');
   if (!ParseBackendName(TrimStr(text.substr(0, first)), &result->backend)) return false;
@@ -293,6 +290,11 @@ bool IsFlagGems(Backend b) {
   return b == Backend::kFlagGemsCpp || b == Backend::kFlagGems;
 }
 
+bool IsVendor(Backend b) {
+  return !IsFlagGems(b) && b != Backend::kTileOps &&
+         b != Backend::kNone && b != Backend::kUncached;
+}
+
 // Re-pin an op only when its configured backend or annotation supplies
 // that family. TileOPs only moves annotated ops.
 void ApplyForcedBackend(std::unordered_map<std::string, BackendConfigEntry>& table,
@@ -324,22 +326,30 @@ void ApplyForcedBackend(std::unordered_map<std::string, BackendConfigEntry>& tab
       if (IsFlagGems(backend)) target = backend;
       else if (IsFlagGems(annotated)) target = annotated;
     } else {
-      if (!IsFlagGems(backend) && backend != Backend::kNone) target = backend;
-      else if (!IsFlagGems(annotated) && annotated != Backend::kNone) target = annotated;
+      if (IsVendor(backend)) target = backend;
+      else if (IsVendor(annotated)) target = annotated;
     }
 
     if (target == Backend::kNone) {
       if (!to_flaggems && std::any_of(route.dtypes.begin(), route.dtypes.end(),
                                     [](const auto& candidate) {
-          return !IsFlagGems(candidate.backend) && candidate.backend != Backend::kNone;
+          return IsVendor(candidate.backend);
         })) continue;  // Keep measured dtype limits instead of widening them.
       unsupported.push_back(op);
       continue;
     }
-    if (to_flaggems) route.dtypes.clear();
+    if (target != backend || to_flaggems) {
+      route.dtypes.clear();
+    } else {
+      // An unconditional vendor base already covers every dtype. Keep only
+      // same-family exceptions. A dtype-only vendor has no such base above.
+      auto& clauses = route.dtypes;
+      clauses.erase(std::remove_if(clauses.begin(), clauses.end(), [](const auto& clause) {
+        return !IsVendor(clause.backend);
+      }), clauses.end());
+    }
     if (target != backend) {
       backend = target;
-      route.dtypes.clear();
       ++moved;
     }
   }
@@ -451,6 +461,49 @@ bool ParseBackendName(const std::string& raw, Backend* backend) {
   return false;
 }
 
+const char* BackendName(Backend backend) {
+  const auto* info = FindBackend(backend);
+  return info ? info->name : "unknown";
+}
+
+namespace {
+struct Counters {
+  std::mutex mutex;
+  std::map<std::string, int64_t> counts;
+};
+
+Counters& CountersForProcess() {
+  // Like BackendTable, outlive calls during native library teardown.
+  static auto* counters = new Counters;
+  return *counters;
+}
+} // namespace
+
+std::map<std::string, int64_t> RouteStats(bool reset) {
+  auto& stats = CountersForProcess();
+  std::lock_guard<std::mutex> lock(stats.mutex);
+  if (!reset) return stats.counts;
+  std::map<std::string, int64_t> result;
+  result.swap(stats.counts);
+  return result;
+}
+
+RouteEvent::~RouteEvent() noexcept {
+  try {
+    std::string key(op);
+    if (*overload) key.append(".").append(overload);
+    key.append("|").append(requested).append("|").append(effective)
+       .append("|").append(reason)
+       .append(std::uncaught_exceptions() > exceptions ? "|error" : "|returned");
+    auto& stats = CountersForProcess();
+    std::lock_guard<std::mutex> lock(stats.mutex);
+    auto& count = stats.counts[std::move(key)];
+    if (count < std::numeric_limits<int64_t>::max()) ++count;
+  } catch (...) {
+    // Diagnostic allocation failures must not mask a kernel error.
+  }
+}
+
 const char* BackendLogName(Backend backend) {
   const auto* info = FindBackend(backend);
   if (!info) return "unknown";
@@ -523,13 +576,28 @@ void ThrowIfForcedBackendMissing(const std::string& op_name, Backend backend) {
         "compiled into this wheel (rebuild with FLAGOS_BUILD_FLAGGEMS_CPP=1 "
         "or FLAGOS_BUILD_FLAGGEMS=1)");
   }
-  if (forced == "vendor" && !IsFlagGems(backend) && backend != Backend::kNone &&
-      backend != Backend::kTileOps) {
+  if (forced == "vendor" && IsVendor(backend)) {
     throw std::runtime_error(
         op_name +
         ": FLAGOS_FORCE_BACKEND=vendor but no vendor kernel is registered "
         "for this op");
   }
+}
+
+static const char* MissingKernelSet(Backend backend) {
+#if defined(FLAGOS_BUILTIN_KERNELS)
+  const auto* info = FindBackend(backend);
+  if (info && info->kernel_set &&
+      !flagos_env::ListedIn(FLAGOS_BUILTIN_KERNELS, info->kernel_set)) {
+    return info->kernel_set;
+  }
+#endif
+  return nullptr;
+}
+
+const char* MissingRouteReason(Backend backend) {
+  if (backend == Backend::kNone) return "configured_none";
+  return MissingKernelSet(backend) ? "kernel_set_missing" : "kernel_missing";
 }
 
 std::string DispatchFailureMessage(Backend backend) {
@@ -539,14 +607,10 @@ std::string DispatchFailureMessage(Backend backend) {
            "registration and routing agree";
   }
   std::string message = ": backend not registered";
-#if defined(FLAGOS_BUILTIN_KERNELS)
-  const auto* info = FindBackend(backend);
-  if (info && info->kernel_set &&
-      !flagos_env::ListedIn(FLAGOS_BUILTIN_KERNELS, info->kernel_set)) {
-    message += std::string(" (the '") + info->kernel_set +
+  if (const char* missing = MissingKernelSet(backend)) {
+    message += std::string(" (the '") + missing +
                "' kernel set was not compiled into this wheel)";
   }
-#endif
   return message;
 }
 

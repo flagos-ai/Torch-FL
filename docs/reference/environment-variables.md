@@ -116,8 +116,18 @@ Logging and tracing. None of these changes routing.
 | Variable | Scope | Default | Purpose |
 |----------|-------|---------|---------|
 | `FLAGOS_LOG` | Runtime | No default (all off) | Comma-separated stderr diagnostics: `dispatch` (backend chosen per operator), `fallback` (each `cpu_fallback` dispatch), `op_cache` (Ascend operator-cache hit/miss statistics). An entry naming none of the three is reported once per process rather than silently ignored |
+| `FLAGOS_ROUTE_STATS` | Runtime | `0` (off) | Count host returns and errors in the shared dispatcher and boxed CPU fallback. Set before import. Read with `torch.ops.flagos.route_stats()` or take and clear the process-wide snapshot with `torch.ops.flagos.route_stats(True)`. |
 | `FLAGOS_TRACE` | Runtime | `0` (off) | Verbose logging in the device profiler shim compiled into this build. One switch covers every accelerator: exactly one device tracer is compiled per build, so the name is never ambiguous |
 | `FLAGOS_TRACER_LIBRARY` | Runtime | Auto-discovered | Override the tracer library the profiler shim `dlopen`s, when the default path does not match the installed driver |
+
+Counters group completed calls by operator overload, requested backend, effective
+backend, final selection reason and outcome, separated by `|`. A blocked call
+has no effective backend (`none`). The boxed catch-all reports `unregistered`
+without consulting the configuration. Counts include nested calls across threads
+and devices. They exclude pointer lookups, kernels that bypass the dispatcher,
+and asynchronous device errors after a host return. To collect evidence for
+[scripts/tools/route_support.py](../../scripts/tools/route_support.py), isolate
+one case and device per snapshot, synchronize and check the result separately.
 
 ### Vendor runtime libraries
 
@@ -154,7 +164,7 @@ None is needed on a stock CUDA box; each platform guide states which apply.
 | `FLAGOS_METAX_COMPAT` | Runtime | `0` (off) | Patch FlagGems `torch.cuda` device queries for MetaX compatibility |
 | `FLAGOS_DCU_HIP_VERSION` | Runtime | No default | Override HIP version detection for the DCU runtime |
 | `FLAGOS_DCU_SKIP_RUNTIME_CHECK` | Runtime | `0` (off) | Skip the DCU post-import checks (torch/DTK version alignment and CUDA-key kernel presence), for deliberately testing a non-matching wheel pair |
-| `FLAGOS_DCU_SDPA_FLASH` | Runtime | `1` (on) | Allow the DTK compatibility layer to use its CUTLASS flash adapter for CUDA SDPA when available. Set `0` to use DTK's math path. FlagOS tensor routes are set by `backends_hygon.conf` |
+| `FLAGOS_DCU_SDPA_FLASH` | Runtime | `1` (on) | Allow the DTK CUTLASS adapter and Hygon FlagGems FP32 flash forward. Set `0` to disable both. The FP32 path accepts square MHA with head width 64 or 128, default scale, no external mask, no dropout and no gradient recording. |
 | `FLAGOS_DISABLE_APEX_COMPAT` | Runtime | `0` (off) | Disable the optional Apex multi-tensor compatibility layer; see the Apex note below |
 | `FLAGOS_DISABLE_QWENIMAGE_ROPE` | Runtime | `0` (off) | Leave `diffusers`' Qwen-Image rotary-embedding table alone. `torch_fl` registers the `flagos` device there at import on GCU and on Ascend, which is what keeps the rotation off the complex exponential `diffusers` would otherwise fall back to; set `1` to measure that difference. This is a capability switch, not a route switch: it changes which rotation `diffusers` calls, not which backend serves any operator — see the Qwen-Image note below |
 | `FLAGOS_DIST_FORCE_NCCL` | Test | `0` (off) | In the manual MetaX distributed tests, skip FlagCX and use NCCL |

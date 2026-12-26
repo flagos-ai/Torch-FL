@@ -15,6 +15,9 @@
 """Native views must preserve storage on the NVIDIA wheel."""
 
 import contextlib
+import os
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -33,6 +36,29 @@ CASES = [
     ("detach", lambda x: x.detach()),
     ("unsafe_view", lambda x: torch.ops.aten._unsafe_view(x, list(x.shape))),
 ]
+
+
+def test_cuda_metadata_does_not_initialize_flagos():
+    code = """
+import torch_fl
+import torch
+
+assert torch.cuda.is_available()
+assert not torch.flagos.is_initialized()
+assert torch.cuda.current_device() == 0
+assert torch.cuda.get_device_capability() == torch.cuda.get_device_capability(0)
+assert not torch.flagos.is_initialized()
+assert torch.flagos.current_device() == 0
+assert torch.flagos.is_initialized()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "TORCH_DEVICE_BACKEND_AUTOLOAD": "0"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("inference", [False, True])
