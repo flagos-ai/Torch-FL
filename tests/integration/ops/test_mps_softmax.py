@@ -16,10 +16,8 @@
 
 ``softmax`` is the op a small model calls between the matmuls -- one per
 attention block, over the (batch, heads, seq, seq) scores -- so it is the third
-stage-3 lane after ``gemm``. MPSGraph has the whole operation behind one
-selector, ``softMaxWithTensor:axis:``, and the interesting part of the kernel is
-the contract around that selector rather than the arithmetic. Four properties
-are pinned here.
+stage-3 lane after ``gemm``. The Apple kernel builds on MPSGraph's native
+``softMaxWithTensor:axis:`` selector. Four properties are pinned here.
 
 * **Which spelling is registered.** On this PyTorch build ``softmax.int`` is
   ``CompositeImplicitAutograd``: the dispatcher decomposes it above the backend
@@ -175,6 +173,32 @@ class TestSoftmaxCorrectness:
         out = torch.softmax(a, dim=-1)
         torch.testing.assert_close(
             out.cpu(), torch.softmax(host[:, ::2], dim=-1), **TOLERANCE
+        )
+
+    @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+    @pytest.mark.anyplatform
+    def test_nonfinite_rows_on_a_strided_nonlast_axis(self, dtype):
+        inf, nan = float("inf"), float("nan")
+        rows = torch.tensor(
+            [
+                [0.0, inf, 1.0, -inf, 2.0],
+                [0.0, -inf, 1.0, -inf, 0.0],
+                [inf, nan, -inf, 2.0, 1.0],
+                [-inf, -inf, -inf, -inf, -inf],
+                [inf, 1.0, inf, 2.0, 3.0],
+                [2.0, 0.0, 1.0, -2.0, 3.0],
+            ],
+            dtype=dtype,
+        )
+        host = rows.T
+        device_input = _to_device(rows).as_strided(host.shape, host.stride())
+        assert not device_input.is_contiguous()
+        actual = torch.softmax(device_input, dim=0)
+        assert actual.device == device_input.device
+        assert actual.dtype == dtype
+        tolerance = HALF_TOLERANCE if dtype == torch.float16 else TOLERANCE
+        torch.testing.assert_close(
+            actual.cpu(), torch.softmax(host, dim=0), equal_nan=True, **tolerance
         )
 
     @pytest.mark.anyplatform
