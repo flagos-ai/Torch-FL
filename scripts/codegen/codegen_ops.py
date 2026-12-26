@@ -2990,6 +2990,14 @@ def gen_flaggems_python_kernel(
             "#endif\n"
         )
         layout_names["self"] = "reduction_input"
+    if op == "repeat_interleave.Tensor":
+        layout_prelude += (
+            "#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)\n"
+            '  auto expanded = CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_indexing.repeat_interleave", {repeats, output_size});\n'
+            '  TORCH_CHECK(expanded.device() == repeats.device(), "repeat_interleave changed the input device");\n'
+            "  return expanded;\n"
+            "#endif\n"
+        )
     if op in ("repeat_interleave.Tensor", "silu"):
         # The Kunlunxin kernels read flat offsets, including for column views
         # and convolution outputs sliced to remove right padding.
