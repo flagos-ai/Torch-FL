@@ -15,6 +15,7 @@ class CudaDeviceMemory final : public DeviceMemoryInterface {
   Error_t device_malloc(void** ptr, size_t size) override {
     cudaError_t err = cudaMalloc(ptr, size);
     if (err != cudaSuccess) {
+      (void)cudaGetLastError();  // clear sticky OOM so retry does not poison later kernels
       *ptr = nullptr;
       return ErrorMemoryAllocation;
     }
@@ -96,6 +97,16 @@ class CudaDeviceMemory final : public DeviceMemoryInterface {
         break;
       default:
         return ErrorUnknown;
+    }
+    if (kind == MemcpyDeviceToDevice) {
+      int dev = 0;
+      (void)get_device_index(&dev);
+      cudaStream_t stream = nullptr;
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+      stream = reinterpret_cast<cudaStream_t>(::GetCurrentStreamForDevice(dev));
+#endif
+      cudaError_t err = cudaMemcpyAsync(dst, src, count, cuda_kind, stream);
+      return (err == cudaSuccess) ? Success : ErrorUnknown;
     }
     cudaError_t err = cudaMemcpy(dst, src, count, cuda_kind);
     return (err == cudaSuccess) ? Success : ErrorUnknown;

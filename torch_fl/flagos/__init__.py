@@ -316,15 +316,16 @@ def reset_peak_memory_stats(device=None):
 class Stream(torch.cuda.Stream):
     """Create a stream for the wheel's device runtime.
 
-    On Hygon, MetaX and MUSA, the public constructor returns a ``torch.Stream`` backed
-    by the PrivateUse1 guard for use with APIs such as ``Tensor.record_stream``.
+    On Hygon, MetaX, MUSA, and NVIDIA, the public constructor returns a
+    ``torch.Stream`` backed by the PrivateUse1 guard for use with APIs such as
+    ``Tensor.record_stream``.
     """
 
     def __new__(cls, device=None, priority=0, **kwargs):
         if (
             cls is Stream
             and not kwargs
-            and _platform() in {"dcu", "metax", "musa"}
+            and _platform() in {"dcu", "metax", "musa", "cuda"}
             and hasattr(_C, "_get_native_current_raw_stream")
         ):
             # FSDP passes the object directly to Tensor.record_stream. The

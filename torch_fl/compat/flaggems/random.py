@@ -115,19 +115,30 @@ def _philox_rebind(mod, patched, orig) -> None:
 _PHILOX_REBIND = None
 
 
-def patch_philox(accelerator: str, flagos) -> None:
-    """Route MUSA/Cambricon FlagGems RNG reservations through the flagos generator.
+def _nvidia_uses_flagos_generator() -> bool:
+    """True on non-boxing NVIDIA builds where torch_fl owns the RNG generator."""
+    try:
+        from ...accelerator.nvidia import _cuda_compat
 
-    Native muRAND/mudnn kernels and this bridge both consume one 64-bit seed per
+        return not _cuda_compat._boxing_built()
+    except Exception:
+        return False
+
+
+def patch_philox(accelerator: str, flagos) -> None:
+    """Route FlagGems RNG reservations through the flagos generator.
+
+    Native RNG kernels and this bridge both consume one 64-bit seed per
     stochastic operation from the selected PrivateUse1 generator. FlagGems then
     starts its per-operation Philox stream at offset zero. This keeps
     manual_seed/get_rng_state/set_rng_state and mixed native/FlagGems call order
-    deterministic without maintaining a second CUDA-style generator state.
+    deterministic without maintaining a second CUDA-style generator state, and
+    prevents Philox counter overlap across consecutive FlagGems calls.
     """
-    if (
-        accelerator not in ("mthreads", "tsingmicro", "cambricon")
-        or not runtime.routes_to_flaggems()
-    ):
+    use_philox_bridge = accelerator in ("mthreads", "tsingmicro", "cambricon") or (
+        accelerator == "nvidia" and _nvidia_uses_flagos_generator()
+    )
+    if not use_philox_bridge or not runtime.routes_to_flaggems():
         return
 
     # The bridge as installed in this interpreter, whichever `torch_fl` copy

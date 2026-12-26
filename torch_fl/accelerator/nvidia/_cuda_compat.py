@@ -546,7 +546,18 @@ class _StreamShim:
 
     @property
     def stream_id(self):
-        return self.cuda_stream if self._real is None else self._real.stream_id
+        if self._real is not None:
+            return self._real.stream_id
+        # c10::cuda::CUDAStream encodes the legacy default stream as StreamId=0,
+        # whereas libflagos returns cudaStreamLegacy (0x1) so nullptr remains
+        # reserved for lookup failures. Passing StreamId=1 into
+        # torch._C._cuda_setStream (e.g. via torch.cuda.StreamContext during
+        # torch.distributed.checkpoint.save) corrupts c10::cuda current stream
+        # and triggers `RuntimeError: invalid StreamId1` on the next NCCL/CUDA op.
+        # Keep cudaStreamPerThread (0x2) distinct from the legacy default stream.
+        if self.cuda_stream in (0, 1):
+            return 0
+        return self.cuda_stream
 
     @property
     def handle(self):
@@ -727,6 +738,7 @@ def patch_torch_cuda_for_flagos():
         _flagos is not None
         and torch.version.cuda is None
         and hasattr(_C, "_is_current_cuda_stream_capturing")
+        and hasattr(_flagos, "is_current_stream_capturing")
     ):
         torch.cuda.is_current_stream_capturing = _flagos.is_current_stream_capturing
 
@@ -886,15 +898,33 @@ def patch_torch_cuda_for_flagos():
         if _flagos is not None and not hasattr(_flagos, "is_current_stream_capturing"):
             _flagos.is_current_stream_capturing = _is_current_stream_capturing
 
-    # Seeding / RNG source: the CPU-torch wheel ships an EMPTY
-    # torch.cuda.default_generators, and torch.manual_seed() -> [nothing on
-    # cuda], so flag_gems' generator-less RNG ops (rand/randn/uniform_/...) had
-    # no seedable source and were not reproducible. Install per-device CUDA
-    # generators (philox 2x int64 state, exactly what gems'
-    # philox_backend_seed_offset unpacks) and route cuda seeding to them, so
-    # torch.manual_seed(s) -> torch.cuda.manual_seed_all(s) reseeds them and
-    # gems RNG becomes reproducible. This is the SAME shape the metax branch
-    # uses; it replaces the old patch_philox monkeypatch.
+    # Seeding / RNG source:
+    # - On non-boxing wheels, both native kernels and FlagGems RNG ops (via
+    #   compat.flaggems.random.patch_philox) reserve per-op 64-bit seeds from
+    #   the single C++ flagos generator. Keep flagos.get_rng_state/set_rng_state
+    #   on that generator and route torch.cuda seeding and RNG state helpers to
+    #   it as well.
+    # - On boxing wheels, ATen's CUDA generator is live and shared with boxing
+    #   kernels, so keep the CUDA generator path.
+    native_manual_seed = (
+        getattr(_flagos, "manual_seed", None) if _flagos is not None else None
+    )
+    native_manual_seed_all = (
+        getattr(_flagos, "manual_seed_all", None) if _flagos is not None else None
+    )
+    native_get_rng_state = (
+        getattr(_flagos, "get_rng_state", None) if _flagos is not None else None
+    )
+    native_set_rng_state = (
+        getattr(_flagos, "set_rng_state", None) if _flagos is not None else None
+    )
+    use_flagos_generator = (
+        _flagos is not None
+        and not _boxing_built()
+        and native_get_rng_state is not None
+        and native_set_rng_state is not None
+    )
+
     def _rng_device_count():
         if _flagos is not None and hasattr(_flagos, "device_count"):
             return _flagos.device_count()
@@ -906,6 +936,11 @@ def patch_torch_cuda_for_flagos():
         if count <= 0:
             return
         idx = _current_device()
+        if use_flagos_generator and native_manual_seed is not None:
+            try:
+                native_manual_seed(seed)
+            except Exception:
+                pass
         if 0 <= idx < count:
             try:
                 _get_cuda_generator(idx).manual_seed(seed)
@@ -917,6 +952,11 @@ def patch_torch_cuda_for_flagos():
         count = _rng_device_count()
         if count <= 0:
             return
+        if use_flagos_generator and native_manual_seed_all is not None:
+            try:
+                native_manual_seed_all(seed)
+            except Exception:
+                pass
         try:
             for i in range(count):
                 _get_cuda_generator(i).manual_seed(seed)
@@ -930,33 +970,77 @@ def patch_torch_cuda_for_flagos():
     except Exception:
         pass
 
-    # The user-facing backend is flagos even when FlagGems needs CUDA-shaped
-    # Philox state internally. Keep both representations synchronized so the
-    # public flagos seed/state API describes the stream consumed by the kernels.
     if _flagos is not None:
-        native_manual_seed = _flagos.manual_seed
-        native_manual_seed_all = _flagos.manual_seed_all
+        if use_flagos_generator:
+            if native_get_rng_state is not None:
 
-        def _flagos_manual_seed(seed):
-            native_manual_seed(seed)
-            _manual_seed(seed)
+                def _cuda_get_rng_state(device="cuda"):
+                    idx = _resolve_rng_device_index(
+                        device, _current_device, _rng_device_count
+                    )
+                    return native_get_rng_state(idx)
 
-        def _flagos_manual_seed_all(seed):
-            native_manual_seed_all(seed)
-            _manual_seed_all(seed)
+                torch.cuda.get_rng_state = _cuda_get_rng_state
 
-        def _flagos_get_rng_state(device="flagos"):
-            idx = _resolve_rng_device_index(device, _current_device, _rng_device_count)
-            return _get_cuda_generator(idx).get_state()
+            if native_set_rng_state is not None:
 
-        def _flagos_set_rng_state(state, device="flagos"):
-            idx = _resolve_rng_device_index(device, _current_device, _rng_device_count)
-            _get_cuda_generator(idx).set_state(state)
+                def _cuda_set_rng_state(new_state, device="cuda"):
+                    idx = _resolve_rng_device_index(
+                        device, _current_device, _rng_device_count
+                    )
+                    native_set_rng_state(new_state, idx)
 
-        _flagos.manual_seed = _flagos_manual_seed
-        _flagos.manual_seed_all = _flagos_manual_seed_all
-        _flagos.get_rng_state = _flagos_get_rng_state
-        _flagos.set_rng_state = _flagos_set_rng_state
+                torch.cuda.set_rng_state = _cuda_set_rng_state
+
+            def _flagos_manual_seed(seed):
+                native_manual_seed(seed)
+                count = _rng_device_count()
+                idx = _current_device()
+                if 0 <= idx < count:
+                    try:
+                        _get_cuda_generator(idx).manual_seed(int(seed))
+                    except Exception:
+                        pass
+
+            def _flagos_manual_seed_all(seed):
+                native_manual_seed_all(seed)
+                count = _rng_device_count()
+                if count <= 0:
+                    return
+                try:
+                    for i in range(count):
+                        _get_cuda_generator(i).manual_seed(int(seed))
+                except Exception:
+                    pass
+
+            _flagos.manual_seed = _flagos_manual_seed
+            _flagos.manual_seed_all = _flagos_manual_seed_all
+        else:
+
+            def _flagos_manual_seed(seed):
+                native_manual_seed(seed)
+                _manual_seed(seed)
+
+            def _flagos_manual_seed_all(seed):
+                native_manual_seed_all(seed)
+                _manual_seed_all(seed)
+
+            def _flagos_get_rng_state(device="flagos"):
+                idx = _resolve_rng_device_index(
+                    device, _current_device, _rng_device_count
+                )
+                return _get_cuda_generator(idx).get_state()
+
+            def _flagos_set_rng_state(state, device="flagos"):
+                idx = _resolve_rng_device_index(
+                    device, _current_device, _rng_device_count
+                )
+                _get_cuda_generator(idx).set_state(state)
+
+            _flagos.manual_seed = _flagos_manual_seed
+            _flagos.manual_seed_all = _flagos_manual_seed_all
+            _flagos.get_rng_state = _flagos_get_rng_state
+            _flagos.set_rng_state = _flagos_set_rng_state
 
     _patch_triton_do_bench()
 
