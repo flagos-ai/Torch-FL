@@ -706,6 +706,31 @@ def test_float64_mm_wide_tiles():
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("rows", [132, 556])
+@pytest.mark.parametrize("op", ["bmm", "baddbmm"])
+def test_batched_matmul_partial_row_tile(rows, op):
+    # Match the three-dimensional launch in FlagTree #1492. All partial
+    # sums, including the bias, are integers in [-129, 129] and exact in BF16.
+    generator = torch.Generator().manual_seed(617)
+    left = torch.randint(-1, 2, (4, rows, 128), generator=generator).float()
+    right = torch.randint(-1, 2, (4, 128, 128), generator=generator).float()
+    expected = torch.bmm(left, right)
+    a = left.to("flagos:0", dtype=torch.bfloat16)
+    b = right.to(a)
+    assert a.device == b.device == torch.device("flagos:0")
+    if op == "baddbmm":
+        bias = torch.ones_like(expected).to(a)
+        expected = expected + 1
+    # A consistently dropped tile can pass a repeat-identity check.
+    for _ in range(4):
+        result = torch.bmm(a, b) if op == "bmm" else torch.baddbmm(bias, a, b)
+        assert result.device == a.device
+        assert result.dtype == torch.bfloat16
+        assert result.shape == expected.shape
+        torch.testing.assert_close(result.cpu().float(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_bmm_preserves_strided_operands_and_out():
     host_left = torch.arange(2 * 7 * 16, dtype=torch.float32).reshape(2, 7, 16) % 11 / 8
     host_right = (
