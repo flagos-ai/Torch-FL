@@ -93,13 +93,26 @@ def argument_key(value):
     return type(value), value
 
 
+_TRITON_DTYPE_PREFIX = "__flagos_triton_dtype__:"
+
+
+def _triton_dtype_key(value):
+    from triton import language
+
+    if isinstance(value, language.dtype):
+        # Public attribute names can differ from dtype.name (float32 vs fp32).
+        for name, dtype in vars(language).items():
+            if dtype is value:
+                return _TRITON_DTYPE_PREFIX + name
+    return value
+
+
 def _triton_dtype_constant(value):
-    prefix = "__flagos_triton_dtype__:"
-    if type(value) is not str or not value.startswith(prefix):
+    if type(value) is not str or not value.startswith(_TRITON_DTYPE_PREFIX):
         return value
     from triton import language
 
-    name = value[len(prefix) :]
+    name = value[len(_TRITON_DTYPE_PREFIX) :]
     dtype = getattr(language, name, None)
     if not isinstance(dtype, language.dtype):
         raise ValueError("unknown Triton dtype in Native Host launch: " + name)
@@ -154,16 +167,16 @@ class KernelEntry:
     def warmup(self, *args, **kwargs):
         return self.original.warmup(*args, **kwargs)
 
-    def restore_constexpr_types(self, args, kwargs):
+    def map_constexpr_types(self, args, kwargs, convert=_triton_dtype_constant):
         constexpr = {p.name for p in self.params if p.is_constexpr}
         values = tuple(
-            _triton_dtype_constant(value)
+            convert(value)
             if i < len(self.params) and self.params[i].is_constexpr
             else value
             for i, value in enumerate(args)
         )
         options = {
-            name: _triton_dtype_constant(value) if name in constexpr else value
+            name: convert(value) if name in constexpr else value
             for name, value in kwargs.items()
         }
         return values, options
@@ -289,7 +302,7 @@ class KernelEntry:
         if kwargs["warmup"]:
             return False
         device = _C._get_device()
-        values, options = self.restore_constexpr_types(args, kwargs)
+        values, options = self.map_constexpr_types(args, kwargs)
         if self.permit_single_config and getattr(
             self.entry, "_has_flagtune_tuner", False
         ):
@@ -347,10 +360,15 @@ class KernelEntry:
     def run(self, *args, grid, **kwargs):
         kwargs.setdefault("warmup", False)
         if kwargs["warmup"]:
-            values, options = self.restore_constexpr_types(args, kwargs)
+            values, options = self.map_constexpr_types(args, kwargs)
             return self.original.run(*values, grid=grid, **options)
         device = _C._get_device()
         native = self.native_cache.run(args, kwargs, grid, device)
+        if native is None and self.compile_before_enqueue:
+            # A helper can choose a dtype at runtime, outside the frontend's
+            # constant folding. Use the same key as a literal tl.dtype.
+            args, kwargs = self.map_constexpr_types(args, kwargs, _triton_dtype_key)
+            native = self.native_cache.run(args, kwargs, grid, device)
         if isinstance(native, bytes) and self.prepare_native(
             *args, grid=grid, **kwargs
         ):
@@ -363,7 +381,7 @@ class KernelEntry:
             tuple((k, argument_key(v)) for k, v in sorted(kwargs.items())),
         )
         variant = self.cache.get(key)
-        values, options = self.restore_constexpr_types(args, kwargs)
+        values, options = self.map_constexpr_types(args, kwargs)
         if variant is None:
             # Only a specialization miss enters the original compiler/tuner.
             kernel, constants = self.entry.run(*values, grid=grid, **options)

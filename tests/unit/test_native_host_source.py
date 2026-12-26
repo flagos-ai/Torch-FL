@@ -67,6 +67,56 @@ def native_kernel_runtime(monkeypatch):
     return runtime
 
 
+@pytest.mark.parametrize("positional", [True, False])
+def test_dynamic_dtype_reuses_native_constexpr_key(
+    native_kernel_runtime, monkeypatch, positional
+):
+    runtime = native_kernel_runtime
+    language = types.ModuleType("triton.language")
+    language.dtype = type("dtype", (), {"name": "fp32"})
+    language.float32 = language.dtype()
+    monkeypatch.setitem(sys.modules, "triton", types.SimpleNamespace(language=language))
+    tag = "__flagos_triton_dtype__:float32"
+    result = object()
+    launches = []
+    compiled = []
+
+    def launch(args, kwargs, grid, device):
+        key = args[0] if positional else kwargs["ACC"]
+        if key is language.float32:
+            return None
+        assert key == tag
+        if not compiled:
+            return b"compile"
+        launches.append(key)
+        return result
+
+    def compile_only(ACC, *, grid, warmup):
+        assert ACC is language.float32 and warmup
+        compiled.append(ACC)
+        return types.SimpleNamespace(run=None, function=None, packed_metadata=None)
+
+    cache = types.SimpleNamespace(
+        missing_key=lambda *_: b"compile", prepare=lambda *_: None, run=launch
+    )
+    runtime._launcher.KernelCache = lambda *_: cache
+    param = types.SimpleNamespace(name="ACC", has_default=False, is_constexpr=True)
+    jit = types.SimpleNamespace(arg_names=("ACC",), run=compile_only, params=(param,))
+    entry = types.SimpleNamespace(
+        arg_names=jit.arg_names, jit_function=jit, fn=jit, lock=nullcontext()
+    )
+    kernel = runtime.KernelEntry(entry, entry, compile_before_enqueue=True)
+    for value in (language.float32, tag, language.float32):
+        if positional:
+            assert kernel.run(value, grid=(1,)) is result
+        else:
+            assert kernel.run(ACC=value, grid=(1,)) is result
+    assert compiled == [language.float32]
+    assert launches == [tag] * 3
+    other = language.dtype()
+    assert runtime._triton_dtype_key(other) is other
+
+
 @pytest.mark.parametrize("grid_kind", ["tuple", "callable"])
 @pytest.mark.parametrize("entry_method", ["prepare", "run"])
 def test_native_warmup_passes_serializable_grid_metadata(
