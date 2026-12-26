@@ -14,8 +14,10 @@
 #include <ATen/EmptyTensor.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/TensorIterator.h>
+#include <ATen/ops/_conj_native.h>
 #include <ATen/ops/_pin_memory.h>
 #include <ATen/ops/_to_copy.h>
+#include <ATen/ops/_local_scalar_dense_native.h>
 #include <ATen/ops/view_as_real_native.h>
 #include <ATen/ops/_to_copy_ops.h>
 #include <ATen/ops/copy_native.h>
@@ -145,6 +147,13 @@ static bool GemsCopyType(at::ScalarType type) {
 }
 
 static bool CanCopyTypesOnDevice(at::ScalarType src, at::ScalarType dst) {
+#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)
+  // COO accumulation widens signed byte and short values to int32.
+  if ((src == at::kInt && (dst == at::kChar || dst == at::kShort)) ||
+      (dst == at::kInt && (src == at::kChar || src == at::kShort))) {
+    return true;
+  }
+#endif
 #if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)
   if (src == at::kDouble || dst == at::kDouble) {
     return (src == at::kFloat || src == at::kDouble) &&
@@ -883,6 +892,17 @@ at::Tensor _copy_from(
   TORCH_CHECK(self.defined(), "Source tensor (self) is not defined.");
   TORCH_CHECK(dst.defined(), "Destination tensor (dst) is not defined.");
 
+#if defined(USE_DCU)
+  // A conjugate destination stores the conjugate of the logical source.
+  // Convert both views to the equivalent copy into physical storage.
+  if (dst.is_privateuseone() && dst.is_conj()) {
+    auto physical_dst = at::native::_conj(dst);
+    auto physical_src = self.is_complex() ? at::native::_conj(self) : self;
+    at::native::flagos::_copy_from(physical_src, physical_dst, non_blocking);
+    return dst;
+  }
+#endif
+
   // Raw memcpy copies storage bytes and therefore bypasses lazy Conjugate and
   // Negative math bits. Materialize those bits once before entering any of the
   // device-copy fast paths, which otherwise intentionally operate on raw data.
@@ -1174,7 +1194,9 @@ at::Scalar _local_scalar_dense(const at::Tensor& self) {
       self.element_size(),
       MemcpyDeviceToHost,
       self);
-  return cpu_tensor.item();
+  // The public aten::item already dispatched on the device. Read the staged
+  // value directly so profiling records only that public call.
+  return at::native::_local_scalar_dense_cpu(cpu_tensor);
 }
 
 at::Tensor _to_copy(

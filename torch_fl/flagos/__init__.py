@@ -656,6 +656,13 @@ def current_stream(device=None):
     return _real_current_stream(device)
 
 
+if hasattr(_C, "_get_native_default_raw_stream"):
+
+    def default_stream(device=None):
+        """Borrow the device's default stream without changing the selected stream."""
+        return _streams.default_guard_stream(_device_index(device))
+
+
 def set_stream(stream) -> None:
     """Select the current stream for its device. Passing None is a no-op."""
     _streams.set_stream(stream)
@@ -956,6 +963,9 @@ __all__ = [
     "to_cuda_dlpack",
     "_utils",
 ]
+
+if hasattr(_C, "_get_native_default_raw_stream"):
+    __all__.append("default_stream")
 
 # Kunlunxin's Triton backend inherits GPUDriver's torch.cuda stream accessor,
 # which cannot exist on the CPU-torch wheel that backend runs on, so its first

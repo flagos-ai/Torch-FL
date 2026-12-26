@@ -19,6 +19,17 @@ def test_repeat_interleave_column_view(counts):
 
 
 @pytest.mark.anyplatform
+def test_leaky_relu_preserves_pointwise_values():
+    host = torch.tensor([[-3.125, -1.25, 0.125], [2.0, 0.0, -0.625]])
+    data = host.to("flagos:0")
+    expected = F.leaky_relu(host, negative_slope=0.2)
+    actual = F.leaky_relu(data, negative_slope=0.2)
+
+    assert actual.device == data.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-6, atol=1e-7)
+
+
+@pytest.mark.anyplatform
 def test_silu_after_removing_convolution_padding():
     host = torch.linspace(-4, 4, 6144 * 240).reshape(1, 6144, 240).bfloat16()
     host[:, :, 237:] = 17
@@ -151,6 +162,25 @@ def test_metadata_views_keep_device_storage():
             actual.untyped_storage().data_ptr() == device.untyped_storage().data_ptr()
         )
         torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("tensor_value", [False, True], ids=["scalar", "tensor"])
+def test_fill_updates_only_the_destination_view(tensor_value):
+    host = torch.arange(24, dtype=torch.float32).reshape(4, 6)
+    device = host.to("flagos:0")
+    expected = host[1:3, 1:5]
+    target = device[1:3, 1:5]
+    value = torch.tensor(5.000001, dtype=host.dtype) if tensor_value else 5.000001
+
+    expected.fill_(value)
+
+    assert target.fill_(value) is target
+    assert target.device == device.device
+    assert target.dtype == expected.dtype
+    assert target.shape == expected.shape
+    assert target.stride() == expected.stride()
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
 
 
 @pytest.mark.anyplatform
@@ -810,6 +840,31 @@ def test_complex_views_share_device_storage(shape, stride, offset):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "parts",
+    [
+        pytest.param([3.0, -4.0], id="scalar"),
+        pytest.param(
+            [
+                [[3.0, 4.0], [-1.0, -1.0], [0.0, -2.0]],
+                [[1.0, 0.0], [2.0, 7.0], [-0.0, 0.0]],
+            ],
+            id="matrix",
+        ),
+    ],
+)
+def test_complex_abs_returns_real_magnitudes(parts):
+    host_parts = torch.tensor(parts, dtype=torch.float32)
+    device = torch.device("flagos:0")
+    expected = torch.view_as_complex(host_parts).abs()
+    actual = torch.view_as_complex(host_parts.to(device)).abs()
+
+    assert actual.device == device
+    assert actual.dtype == torch.float32
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_complex_out_broadcast_preserves_strided_storage(dtype):
     real = torch.arange(6, dtype=dtype).reshape(2, 3)[:, :1]
@@ -847,6 +902,21 @@ def test_complex_views_reject_invalid_inputs():
         torch.view_as_real(real)
     with pytest.raises(RuntimeError, match="stride.*1"):
         torch.view_as_complex(real.as_strided((3, 2), (4, 2)))
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "shape", [(4, 8), (), (0, 8)], ids=["matrix", "scalar", "empty"]
+)
+def test_complex_zeros_matches_cpu(shape):
+    device = torch.device("flagos:0")
+    expected = torch.zeros(shape, dtype=torch.complex64)
+    actual = torch.zeros(shape, dtype=expected.dtype, device=device)
+
+    assert actual.device == device
+    torch.testing.assert_close(
+        actual.cpu(), expected, rtol=0, atol=0, check_stride=True
+    )
 
 
 @pytest.mark.anyplatform
@@ -1282,3 +1352,77 @@ def test_small_mm_reuses_shape_bucket(dtype):
         actual = torch.mm(left.to(device), right.to(device))
         assert actual.device == device
         torch.testing.assert_close(actual.cpu(), left @ right, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_reciprocal_preserves_float32_values():
+    host = torch.linspace(0.1, 3.1, 257, dtype=torch.float32)
+    source = host.to("flagos:0")
+    actual = source.reciprocal()
+    assert actual.device == source.device
+    assert actual.dtype == host.dtype
+    torch.testing.assert_close(actual.cpu(), host.reciprocal(), rtol=2e-7, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_round_preserves_layout_of_strided_inputs(dtype):
+    host = ((torch.arange(40) - 20) / 4).to(dtype)
+    device = host.to("flagos:0")
+    layouts = (
+        ((8, 5), (1, 8), 0),
+        ((4, 4), (8, 2), 1),
+        ((4, 4), (2, 8), 1),
+        ((1, 4, 1), (97, 1, 103), 1),
+        ((0, 4), (8, 2), 1),
+    )
+    for shape, stride, offset in layouts:
+        view = device.as_strided(shape, stride, offset)
+        reference = host.as_strided(shape, stride, offset).round()
+        actual = view.round()
+        assert actual is not view
+        assert actual.device == view.device
+        assert actual.stride() == reference.stride()
+        if actual.numel():
+            assert actual.data_ptr() != view.data_ptr()
+        torch.testing.assert_close(actual.cpu(), reference, rtol=0, atol=0)
+
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_round_inplace_preserves_unselected_storage():
+    host = (torch.arange(40, dtype=torch.float32) - 20) / 4
+    device = host.to("flagos:0")
+    view = device.as_strided((4, 4), (8, 2), 1)
+    reference = host.as_strided((4, 4), (8, 2), 1)
+
+    reference.round_()
+    assert view.round_() is view
+    assert view.device == device.device
+    assert view.stride() == reference.stride()
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_round_out_writes_only_to_the_destination_view():
+    host = (torch.arange(40, dtype=torch.float32) - 20) / 4
+    destination = torch.full((40,), 123.0)
+    device = host.to("flagos:0")
+    device_destination = destination.to(device.device)
+    out = device_destination.as_strided((4, 4), (2, 8), 1)
+    reference = destination.as_strided((4, 4), (2, 8), 1)
+
+    torch.round(host.as_strided((4, 4), (8, 2), 1), out=reference)
+    actual = torch.round(device.as_strided((4, 4), (8, 2), 1), out=out)
+    assert actual is out
+    assert actual.device == device.device
+    assert actual.stride() == reference.stride()
+    torch.testing.assert_close(device_destination.cpu(), destination, rtol=0, atol=0)
+
+    resized = torch.empty(0, dtype=device.dtype, device=device.device)
+    resized_reference = torch.empty(0, dtype=host.dtype)
+    torch.round(host.as_strided((4, 4), (2, 8), 1), out=resized_reference)
+    assert torch.round(device.as_strided((4, 4), (2, 8), 1), out=resized) is resized
+    assert resized.device == device.device
+    torch.testing.assert_close(resized.cpu(), resized_reference, rtol=0, atol=0)

@@ -1431,6 +1431,23 @@ _LSTM_CELL_COMPOSITIONS = {
     "_thnn_fused_lstm_cell_backward_impl": "LstmCellBackward",
 }
 
+FLAGGEMS_HYGON_LEAKY_RELU = """#if defined(USE_DCU)
+at::Tensor& LeakyReluDoubleOut(const at::Tensor& self, const at::Scalar& negative_slope,
+                              at::Tensor& out) {
+  const auto scalar = negative_slope.toDouble();
+  if (self.numel() == 0) return out;
+  // A runtime Python float would narrow at the Triton launch ABI.
+  const auto bits = c10::bit_cast<int64_t>(scalar);
+  const auto slope = at::full({}, bits, self.options().dtype(at::kLong)).view(at::kDouble);
+  const auto scaled = at::mul(self, slope);
+  // Comparing integer bits with zero also preserves positive FP64 subnormals.
+  const auto positive = self.view(at::kLong).gt(0).logical_and(self.isnan().logical_not());
+  return at::where_out(out, positive, self, scaled);
+}
+#endif
+"""
+
+
 FLAGGEMS_CLAMP_NAN_ADAPTER = """// BEGIN GENERATED FLAGGEMS CLAMP NAN ADAPTER
 bool ClampScalarIsNaN(const std::optional<at::Scalar>& bound) {
   return bound && bound->isFloatingPoint() && std::isnan(bound->toDouble());
@@ -1500,6 +1517,45 @@ at::Tensor& CopyClampInplaceResult(at::Tensor& self, const at::Tensor& result,
   return self;
 }
 // END GENERATED FLAGGEMS CLAMP NAN ADAPTER
+
+"""
+
+
+FLAGGEMS_ROUND_LAYOUT = """// BEGIN GENERATED FLAGGEMS ROUND LAYOUT
+at::Tensor RoundView(const at::Tensor& self, at::IntArrayRef sizes, at::IntArrayRef strides) {
+  const at::NoNamesGuard guard;
+  return self.as_strided(sizes, strides);
+}
+
+// Published round hosts require contiguous input and use linear offsets.
+at::Tensor PackRoundInput(const at::Tensor& self, bool flatten_dense = true) {
+  if (self.layout() != at::kStrided || self.is_contiguous()) return self;
+  if (flatten_dense && self.is_non_overlapping_and_dense())
+    return RoundView(self, {self.numel()}, {1});
+  auto input = at::empty(self.sizes(), self.options());
+  at::native::flagos::_copy_from(self, input, false);
+  return input;
+}
+
+at::Tensor RestoreRoundLayout(const at::Tensor& self, at::Tensor result) {
+  if (self.layout() != at::kStrided) return result;
+  if (self.is_contiguous()) {
+    const auto strides = c10::contiguous_strides(self.sizes());
+    if (result.strides().equals(strides)) return result;
+    return RoundView(result, self.sizes(), strides);
+  }
+  // Ask the same unary iterator used by ATen round for the output strides.
+  const auto meta = at::empty_strided(self.sizes(), self.strides(), self.options().device(at::kMeta));
+  at::Tensor output_meta;
+  const auto iterator = at::TensorIterator::unary_op(output_meta, meta);
+  const auto strides = iterator.output().strides();
+  if (self.is_non_overlapping_and_dense()) return RoundView(result, self.sizes(), strides);
+  if (result.strides().equals(strides)) return result;
+  auto out = at::empty_strided(self.sizes(), strides, self.options());
+  at::native::flagos::_copy_from(result, out, false);
+  return out;
+}
+// END GENERATED FLAGGEMS ROUND LAYOUT
 
 """
 
@@ -1625,6 +1681,34 @@ def gen_flaggems_python_kernel(
                 f"    return CopyClampInplaceResult(self, result, {str(tensor_bounds).lower()});\n"
                 "  }\n"
             )
+        if op == "kthvalue":
+            prelude += (
+                "  if (self.dim() && self.numel()) {\n"
+                "    const auto axis = at::maybe_wrap_dim(dim, self.dim());\n"
+                "    const auto width = self.size(axis);\n"
+                "    constexpr int64_t topk_chunk = 1024;\n"
+                "    constexpr int64_t triton_tile_limit = 1 << 20;\n"
+                "    // The published topk grows its tile for large k and merges\n"
+                "    // one candidate set per chunk. Use the tiled sort before either grows too large.\n"
+                "    if (width >= 4096 && k > 0 && k <= width &&\n"
+                "        (k > topk_chunk || (width - 1) / topk_chunk + 1 > triton_tile_limit / k)) {\n"
+                '      TORCH_CHECK(!self.is_complex() && self.scalar_type() != at::kBool, "kthvalue is not implemented for ", self.scalar_type());\n'
+                "      auto packed = at::native::movedim(self, axis, -1).contiguous();\n"
+                "      if (packed.is_floating_point()) {\n"
+                "        // The radix sorter orders bit patterns. Give every NaN a key after +inf.\n"
+                "        const auto nan = at::full({}, std::numeric_limits<double>::quiet_NaN(), packed.options());\n"
+                "        packed = at::where(packed.isnan(), nan, packed);\n"
+                "      }\n"
+                "      auto [values, indices] = at::sort(packed, std::optional<bool>{true}, -1, false);\n"
+                "      const auto select_rank = [&](const at::Tensor& array) {\n"
+                "        auto result = at::native::movedim(array.narrow(-1, k - 1, 1), -1, axis);\n"
+                "        if (!keepdim) result = result.squeeze(axis);\n"
+                "        return result.clone(at::MemoryFormat::Contiguous);\n"
+                "      };\n"
+                "      return {select_rank(values), select_rank(indices)};\n"
+                "    }\n"
+                "  }\n"
+            )
         if op == "argmax":
             # Published FlagGems uses the unrounded reduction width for the
             # non-inner tile up to 128. Reuse the indexed reduction only when
@@ -1687,6 +1771,88 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        if op == "fill_.Scalar":
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  if (self.is_complex()) {\n"
+                "    const auto z = value.toComplexDouble();\n"
+                "    auto parts = at::native::flagos::view_as_real(self);\n"
+                "    at::native::flagos::select_int(parts, -1, 0).fill_(z.real());\n"
+                "    at::native::flagos::select_int(parts, -1, 1).fill_(z.imag());\n"
+                "    return self;\n"
+                "  }\n"
+                "#endif\n"
+            )
+        if op == "zero_":
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  if (self.is_complex()) {\n"
+                "    at::native::flagos::view_as_real(self).zero_();\n"
+                "    return self;\n"
+                "  }\n"
+                "#endif\n"
+            )
+        if op == "ones":
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  if (dtype == at::kComplexFloat || dtype == at::kComplexDouble) {\n"
+                "    auto out = at::empty(size, dtype, layout, TypedSourceFactoryDevice(device), pin_memory, std::nullopt);\n"
+                "    return out.fill_(1);\n"
+                "  }\n"
+                "#endif\n"
+            )
+        if op == "randn_like":
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  const auto dt = dtype.value_or(self.scalar_type());\n"
+                "  if (dt == at::kComplexFloat || dt == at::kComplexDouble) {\n"
+                "    const auto target = TypedSourceFactoryDevice(device, &self);\n"
+                "    auto out = at::empty_like(self, dt, layout, target, pin_memory, memory_format);\n"
+                "    if (out.numel() == 0) return out;\n"
+                "    auto parts = at::native::flagos::view_as_real(out);\n"
+                "    // Each independent component has half the complex variance.\n"
+                "    parts.copy_(at::randn(parts.sizes(), parts.options()).mul(0.7071067811865476));\n"
+                "    return out;\n"
+                "  }\n"
+                "#endif\n"
+            )
+        if op in ("fill_.Scalar", "fill_.Tensor"):
+            # Hygon's published FlagGems fills narrow Python floats to FP32
+            # at the Triton launch. Fill the same storage through an int64
+            # view so the existing device kernel receives all 64 bits.
+            scalar = op == "fill_.Scalar"
+            condition = (
+                "value.isFloatingPoint()"
+                if scalar
+                else "value.dim() == 0 && value.scalar_type() == at::kDouble"
+            )
+            bits = (
+                "at::Scalar(c10::bit_cast<int64_t>(value.toDouble()))"
+                if scalar
+                else "value.view(at::kLong)"
+            )
+            source = (
+                "at::scalar_tensor(value, at::device(at::kCPU).dtype(at::kDouble))"
+                if scalar
+                else "value.is_alias_of(self) ? value.clone() : value"
+            )
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                f"  if (self.scalar_type() == at::kDouble && {condition}) {{\n"
+                "#if defined(FLAGOS_NATIVE_HOSTS)\n"
+                "    // The typed fill host requires a dense output. The native copy\n"
+                "    // broadcasts a device scalar into a strided destination.\n"
+                "    if (self.numel() != 0 && !self.is_non_overlapping_and_dense()) {\n"
+                f"      auto source = {source};\n"
+                "      return self.copy_(source.to(self.device()));\n"
+                "    }\n"
+                "#endif\n"
+                "    auto int_view = self.view(at::kLong);\n"
+                f"    {kn}(int_view, {bits});\n"
+                "    return self;\n"
+                "  }\n"
+                "#endif\n"
+            )
         if op == "nonzero":
             prelude += (
                 "#if defined(USE_DCU) || defined(USE_MUSA)\n"
@@ -1714,6 +1880,80 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        if op in ("exp", "exp_", "exp.out"):
+            helper = "torch_fl.compat.flaggems.exponential.exp_double"
+            prelude += (
+                "  if (self.scalar_type() == at::kDouble) {\n"
+                "#if defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || \\\n"
+                "    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU)\n"
+            )
+            if op == "exp":
+                prelude += (
+                    f'    auto result = CallPythonOp_Generic("{helper}", {{self}});\n'
+                    "    UnboxToFlagos(result);\n"
+                    "    return result;\n"
+                )
+            else:
+                if op == "exp_":
+                    prelude += "    auto& out = self;\n"
+                else:
+                    prelude += (
+                        '    TORCH_CHECK(self.device() == out.device(), "exp: input and out must be on the same device");\n'
+                        '    TORCH_CHECK(c10::canCast(at::kDouble, out.scalar_type()), "exp: result type Double cannot be cast to ", out.scalar_type());\n'
+                        "    at::assert_no_partial_overlap(out, self);\n"
+                    )
+                prelude += "    at::assert_no_internal_overlap(out);\n"
+                if op == "exp.out":
+                    prelude += (
+                        "    at::native::resize_output(out, self.sizes());\n"
+                        "    const auto out_type = out.scalar_type();\n"
+                        "    if (out_type != at::kDouble && out_type != at::kFloat &&\n"
+                        "        out_type != at::kHalf && out_type != at::kBFloat16) {\n"
+                        f'      auto result = CallPythonOp_Generic("{helper}", {{self}});\n'
+                        "      UnboxToFlagos(result);\n"
+                        "      return out.copy_(result);\n"
+                        "    }\n"
+                    )
+                prelude += (
+                    "#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_GEMS_DEVICE_COPY) && \\\n"
+                    "    (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU))\n"
+                    "    if (out.numel() && !out.is_non_overlapping_and_dense()) {\n"
+                    "      // Native pointwise launch needs a dense output. The device copy preserves the view.\n"
+                    "      auto buffer = at::empty(out.sizes(), out.options());\n"
+                    f'      CallPythonOp_Generic("{helper}", {{self, buffer}});\n'
+                    "      if (TryGemsDeviceCopy(buffer, out)) return out;\n"
+                    "    }\n"
+                    "#endif\n"
+                    f'    CallPythonOp_Generic("{helper}", {{self, out}});\n'
+                    "    return out;\n"
+                )
+            prelude += "#endif\n  }\n"
+        if op == "leaky_relu":
+            declarations.insert(0, FLAGGEMS_HYGON_LEAKY_RELU)
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  if (self.scalar_type() == at::kDouble) {\n"
+                "    auto out = at::empty_strided(self.sizes(),\n"
+                "        at::infer_dense_strides(self.sizes(), self.strides()), self.options());\n"
+                "    return LeakyReluDoubleOut(self, negative_slope, out);\n"
+                "  }\n"
+                "#endif\n"
+            )
+        elif op == "leaky_relu.out":
+            prelude += (
+                "#if defined(USE_DCU)\n"
+                "  if (self.scalar_type() == at::kDouble) {\n"
+                '    TORCH_CHECK(out.device() == self.device(), "leaky_relu: expected out on ",\n'
+                '                self.device(), ", but got ", out.device());\n'
+                '    TORCH_CHECK(out.scalar_type() == at::kDouble, "Found dtype ",\n'
+                '                out.scalar_type(), " but expected Double");\n'
+                "    at::assert_no_internal_overlap(out);\n"
+                "    at::assert_no_partial_overlap(out, self);\n"
+                "    at::native::resize_output(out, self.sizes());\n"
+                "    return LeakyReluDoubleOut(self, negative_slope, out);\n"
+                "  }\n"
+                "#endif\n"
+            )
         if op == "relu":
             # FlagGems 5.5 selects zero for NaN. Preserve NaNs and signed zero.
             prelude += (
@@ -1721,6 +1961,18 @@ def gen_flaggems_python_kernel(
                 "  if (self.is_floating_point())\n"
                 "    return at::where(self.lt(0), at::zeros_like(self), self);\n"
                 "#endif\n"
+            )
+        if op == "amin":
+            # Validate axes before the provider computes its reduction width.
+            prelude += (
+                "  if (self.numel() == 0) {\n"
+                '    at::native::zero_numel_check_dims(self, dim, "amin()");\n'
+                "  }\n"
+                "  const auto axes = at::native::make_dim_mask(dim, self.dim());\n"
+                "  if (self.dim() == 0) return self.clone();\n"
+                "  if (self.numel() == 0) {\n"
+                "    return at::empty(at::native::shape_from_dim_mask(self, axes, keepdim), self.options());\n"
+                "  }\n"
             )
         if op == "argmin":
             prelude += (
@@ -1763,6 +2015,29 @@ def gen_flaggems_python_kernel(
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 f"  if (auto result = ::flagos::nvidia::{nvidia_training_calls[op]}; result.defined())\n"
                 "    return result;\n"
+                "#endif\n"
+            )
+        if op in ("reciprocal", "reciprocal_"):
+            prelude += (
+                "#if defined(USE_DCU)\n  if (self.scalar_type() == at::kDouble) {\n"
+            )
+            if op == "reciprocal":
+                prelude += (
+                    "    if (self.numel() == 0) return at::empty(self.sizes(), self.options());\n"
+                    "    auto out = at::empty_strided(self.sizes(),\n"
+                    "        at::infer_dense_strides(self.sizes(), self.strides()), self.options());\n"
+                )
+            else:
+                prelude += (
+                    "    at::assert_no_internal_overlap(self);\n"
+                    "    if (self.numel() == 0) return self;\n"
+                    "    auto& out = self;\n"
+                )
+            prelude += (
+                "    // The pinned reciprocal narrows to FP32. Two Double tensor loads avoid that cast.\n"
+                "    const auto one = at::ones({}, self.options());\n"
+                "    return DivOutKernelPython(one, self, out);\n"
+                "  }\n"
                 "#endif\n"
             )
         if op == "neg":
@@ -1908,6 +2183,11 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        elif op == "abs":
+            prelude += (
+                "  if (self.scalar_type() == at::kComplexFloat || self.scalar_type() == at::kComplexDouble)\n"
+                "    return FlagGemsComplexAbs(self);\n"
+            )
         elif op == "add.Tensor":
             prelude += (
                 "#if defined(USE_DCU) || defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_ILUVATAR)\n"
@@ -1966,6 +2246,8 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        elif op == "mean":
+            prelude += "  if (self.numel() == 0) return EmptyMean(self, {}, dtype);\n"
         elif op == "mean.dim":
             # Use reduction metadata for empty inputs. If the result has
             # elements, each corresponds to a reduction over an empty slice.
@@ -1980,14 +2262,8 @@ def gen_flaggems_python_kernel(
                 "#endif\n"
                 "  const auto dim_mask = at::native::make_dim_mask(dim, self.dim());\n"
                 "  if (self.numel() == 0) {\n"
-                "    const auto output_dtype = dtype.value_or(self.scalar_type());\n"
-                '    TORCH_CHECK(c10::isFloatingType(output_dtype) || c10::isComplexType(output_dtype), "mean(): input or output dtype must be floating point or complex");\n'
                 "    const auto shape = at::native::shape_from_dim_mask(self, dim_mask, keepdim);\n"
-                "    auto result = at::empty(shape, self.options().dtype(output_dtype));\n"
-                "    if (result.numel() == 0) return result;\n"
-                "    const auto nan = std::numeric_limits<double>::quiet_NaN();\n"
-                "    return result.fill_(c10::isComplexType(output_dtype)\n"
-                "        ? at::Scalar(c10::complex<double>(nan, nan)) : at::Scalar(nan));\n"
+                "    return EmptyMean(self, shape, dtype);\n"
                 "  }\n"
                 "#if defined(FLAGOS_NATIVE_HOSTS)\n"
                 "  at::DimVector full_dims;\n"
@@ -2012,6 +2288,11 @@ def gen_flaggems_python_kernel(
                 "  const auto output_dtype = dtype.value_or(self.scalar_type());\n"
                 '  TORCH_CHECK(c10::isFloatingType(output_dtype) || c10::isComplexType(output_dtype), "mean(): input or output dtype must be floating point or complex");\n'
                 "#endif\n"
+            )
+        elif op == "var_mean.correction":
+            prelude += (
+                "  if (self.numel() == 0)\n"
+                "    return EmptyVarMean(self, dim, correction, keepdim);\n"
             )
         elif op == "linalg_vector_norm":
             prelude += (
@@ -2295,6 +2576,7 @@ def gen_flaggems_python_kernel(
         device_expr = device_name if device_name else "::std::nullopt"
         pos_init = "{" + ", ".join(pos_names) + "}"
         infer = ""
+        result_expr = "result"
         # arange: gems defaults dtype=None to int64 unconditionally, but aten
         # infers float when ANY of start/end/step is floating. Left alone, gems
         # returns silently-wrong integer values for arange(0.,3.,.5). Replicate
@@ -2321,6 +2603,21 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
+        elif op in {"rand", "zeros"}:
+            infer = (
+                "  // Fill both components with the published real-valued factory.\n"
+                "  const bool complex = dtype == at::kComplexFloat || dtype == at::kComplexDouble;\n"
+                "  std::vector<int64_t> component_size;\n"
+                "  if (complex) {\n"
+                "    component_size = size.vec();\n"
+                "    component_size.push_back(2);\n"
+                "    size = component_size;\n"
+                "    dtype = c10::toRealValueType(*dtype);\n"
+                "  }\n"
+            )
+            result_expr = (
+                "complex ? at::native::flagos::view_as_complex(result) : result"
+            )
         call = (
             f'CallPythonOp_Factory("{gems_func}", '
             f"{pos_init}, {dtype_expr}, {device_expr})"
@@ -2346,7 +2643,7 @@ def gen_flaggems_python_kernel(
             f"{infer}"
             f"  auto result = {call};\n"
             f"  UnboxToFlagos(result);\n"
-            f"  return result;"
+            f"  return {result_expr};"
         )
         return finish(body)
 
@@ -2763,6 +3060,32 @@ def gen_flaggems_python_kernel(
             "          : grad_output;\n"
         )
         layout_names["grad_output"] = "grad_output_c"
+    if op == "round":
+        declarations.insert(0, FLAGGEMS_ROUND_LAYOUT)
+        layout_prelude += (
+            "  if (self.layout() == at::kStrided && self.numel() == 0 && !self.is_complex()) {\n"
+            "    auto out = at::empty(self.sizes(), self.options());\n"
+            "    at::namedinference::propagate_names(out, self);\n"
+            "    return out;\n"
+            "  }\n"
+            "  const auto round_input = PackRoundInput(self);\n"
+        )
+        layout_names["self"] = "round_input"
+    elif op == "round.out":
+        layout_prelude += (
+            "  at::TensorIterator::unary_op(out, self);\n"
+            "  if (self.numel() == 0 && !self.is_complex()) return out;\n"
+            "  const bool flat = !self.is_contiguous() && self.is_non_overlapping_and_dense() &&\n"
+            "                    self.strides().equals(out.strides());\n"
+            "  const auto round_input = PackRoundInput(self, flat);\n"
+        )
+        layout_names["self"] = "round_input"
+    elif op == "round_":
+        layout_prelude += (
+            "  at::assert_no_internal_overlap(self);\n"
+            "  const auto round_input = PackRoundInput(self);\n"
+        )
+        layout_names["self"] = "round_input"
     if op == "sum.dim_IntList" and typed:
         layout_prelude += (
             "  at::Tensor collapsed;\n"
@@ -3052,6 +3375,27 @@ def gen_flaggems_python_kernel(
             "#endif\n"
             "  UnboxToFlagos(result[0]);",
         )
+    if op == "round":
+        body = body.replace(
+            "  return result;",
+            "  auto out = RestoreRoundLayout(self, std::move(result));\n"
+            "  at::namedinference::propagate_names(out, self);\n"
+            "  return out;",
+        )
+    elif op == "round.out":
+        body = body.replace(
+            "  out.copy_(result);",
+            "  UnboxToFlagos(result);\n"
+            "  const auto destination = flat ? RoundView(out, {out.numel()}, {1}) : out;\n"
+            "  at::native::flagos::_copy_from(result, destination, false);",
+        )
+    elif op == "round_":
+        body = body.replace(
+            "  round_input.copy_(result);",
+            "  UnboxToFlagos(result);\n"
+            "  if (!round_input.is_alias_of(self)) at::native::flagos::_copy_from(result, self, false);\n"
+            "  else if (!result.is_same(round_input)) at::native::flagos::_copy_from(result, round_input, false);",
+        ).replace("  return round_input;", "  return self;")
     if op == "sum.dim_IntList" and typed:
         body = body.replace(
             "  return result;",
@@ -3853,6 +4197,11 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         "#include <ATen/MemoryOverlap.h>",
         "#include <ATen/core/LegacyTypeDispatch.h>",
         "#include <ATen/ops/empty.h>",
+        "#include <ATen/NamedTensorUtils.h>",
+        "#include <ATen/TensorIterator.h>",
+        "#include <c10/util/strides.h>",
+        "#include <ATen/ops/empty_strided.h>",
+        "#include <ATen/ops/ones.h>",
         "#include <cmath>",
         "#include <limits>",
     ):
@@ -3918,6 +4267,9 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
     for header in (
         "#include <ATen/ExpandUtils.h>",
         "#include <ATen/native/CPUFallback.h>",
+        "#include <ATen/ops/full.h>",
+        "#include <c10/util/bit_cast.h>",
+        "#include <ATen/ops/where.h>",
         "#include <ATen/native/ScatterGatherChecks.h>",
         "#include <ATen/ops/logsumexp_native.h>",
         "#include <ATen/native/ReduceOpsUtils.h>",
@@ -3928,6 +4280,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         if header not in refreshed.split(_OUT_ADAPTER_MARKER, 1)[0]:
             refreshed = refreshed.replace(include, include + "\n" + header, 1)
     for native_include in (
+        "#include <c10/util/bit_cast.h>",
         "#include <ATen/DimVector.h>",
         "#include <ATen/native/Padding.h>",
         "#include <ATen/native/Resize.h>",
@@ -3937,6 +4290,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         "#include <ATen/ops/_euclidean_dist_native.h>",
         "#include <ATen/native/layer_norm.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
+        "#include <ATen/ops/movedim_native.h>",
         "#include <ATen/ops/full_native.h>",
         "#include <ATen/ops/result_type.h>",
     ):
@@ -3945,18 +4299,25 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 '#include "ops.h"', '#include "ops.h"\n' + native_include, 1
             )
     for op, category, keywords in (
+        ("abs", "functional_pure", set()),
         ("add.Tensor", "functional_pure", {"alpha"}),
         ("mse_loss_backward", "functional_pure", set()),
+        ("leaky_relu", "functional_pure", set()),
+        ("leaky_relu.out", "out_variant", set()),
         ("relu", "functional_pure", set()),
         ("any", "functional_pure", set()),
         ("any.dim", "functional_pure", set()),
         ("any.dims", "functional_pure", set()),
         ("nonzero", "functional_pure", set()),
+        ("kthvalue", "tuple_return", set()),
         ("topk", "tuple_return", set()),
         ("div.Tensor", "functional_pure", set()),
         ("isin.Tensor_Tensor", "functional_pure", {"assume_unique", "invert"}),
         ("div.out", "out_variant_gemsout", set()),
         ("where.self_out", "out_variant_gemsout", set()),
+        ("exp", "functional_pure", set()),
+        ("exp_", "inplace", set()),
+        ("exp.out", "out_variant_gemsout", set()),
         ("erfinv_", "inplace", set()),
         ("masked_scatter_", "inplace", set()),
         ("addmm", "functional_pure", {"beta", "alpha"}),
@@ -3964,7 +4325,9 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("constant_pad_nd", "functional_pure", set()),
         ("cosh.out", "out_variant_gemskwout", {"out"}),
         ("convolution_overrideable", "functional_pure", set()),
+        ("mean", "functional_pure", {"dtype"}),
         ("mean.dim", "functional_pure", {"dtype"}),
+        ("var_mean.correction", "tuple_return", {"correction", "keepdim"}),
         *((op, "tuple_return", set()) for op in _LSTM_CELL_COMPOSITIONS),
         ("linalg_vector_norm", "functional_pure", {"dtype"}),
         ("mm.out", "out_variant_gemskwout", {"out"}),
@@ -3982,6 +4345,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("cat", "tensorlist_dim", set()),
         ("mm", "functional_pure", set()),
         ("bmm", "functional_pure", set()),
+        ("fill_.Scalar", "inplace", set()),
+        ("fill_.Tensor", "inplace", set()),
         ("clamp", "functional_pure", set()),
         ("clamp.Tensor", "functional_pure", set()),
         ("clamp_", "inplace", set()),
@@ -3994,14 +4359,22 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("bmm.out", "out_variant_gemskwout", {"out"}),
         ("addbmm_", "inplace", {"beta", "alpha"}),
         ("linalg_ldl_factor_ex", "tuple_return", {"hermitian", "check_errors"}),
+        ("round", "functional_pure", set()),
+        ("round.out", "out_variant", set()),
+        ("round_", "inplace", set()),
         ("pow.Scalar", "functional_pure", set()),
         ("pow.Tensor_Scalar", "functional_pure", set()),
+        ("reciprocal_", "inplace", set()),
         ("reciprocal", "functional_pure", set()),
         ("rsqrt", "functional_pure", set()),
         ("silu", "functional_pure", set()),
         ("sqrt", "functional_pure", set()),
         ("full", "factory", {"size", "fill_value"}),
         ("rand", "factory", {"size"}),
+        ("zeros", "factory", {"size"}),
+        ("ones", "factory", {"size"}),
+        ("zero_", "inplace", set()),
+        ("randn_like", "like_factory", {"self"}),
         ("rand_like", "like_factory", {"self"}),
         ("index_copy_", "inplace", set()),
         ("index_select", "functional_pure", set()),
@@ -4013,6 +4386,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("_log_softmax_backward_data", "functional_pure", {"input_dtype"}),
         ("slice_backward", "functional_pure", set()),
         ("where.self", "functional_pure", set()),
+        ("amin", "functional_pure", set()),
         ("aminmax", "tuple_return", set()),
         ("argmax", "functional_pure", set()),
         *((op, "out_variant_gemsout", set()) for op in _FLAGGEMS_REFLECTION_OUT_DIMS),
@@ -4037,18 +4411,25 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         host = (
             "flag_gems."
             + {
+                "abs": "abs",
                 "add.Tensor": "add",
                 "mse_loss_backward": "mse_loss_backward",
+                "leaky_relu": "leaky_relu",
+                "leaky_relu.out": "leaky_relu_out",
                 "relu": "relu",
                 "any": "any",
                 "any.dim": "any_dim",
                 "any.dims": "any_dims",
                 "nonzero": "nonzero",
+                "kthvalue": "kthvalue",
                 "topk": "topk",
                 "div.Tensor": "true_divide",
                 "isin.Tensor_Tensor": "isin",
                 "div.out": "true_divide_out",
                 "where.self_out": "where_self_out",
+                "exp": "exp",
+                "exp_": "exp_",
+                "exp.out": "exp_out",
                 "erfinv_": "erfinv_",
                 "masked_scatter_": "masked_scatter_",
                 "addmm": "addmm",
@@ -4056,7 +4437,9 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "constant_pad_nd": "constant_pad_nd",
                 "cosh.out": "cosh_out",
                 "convolution_overrideable": "convolution_overrideable",
+                "mean": "mean",
                 "mean.dim": "mean_dim",
+                "var_mean.correction": "var_mean",
                 "min": "min",
                 "linalg_vector_norm": "vector_norm",
                 "mm.out": "mm_out",
@@ -4075,6 +4458,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "mm": "mm",
                 "bmm": "bmm",
                 "bmm.out": "bmm_out",
+                "fill_.Scalar": "fill_scalar_",
+                "fill_.Tensor": "fill_tensor_",
                 "clamp": "clamp",
                 "clamp.Tensor": "clamp_tensor",
                 "clamp_": "clamp_",
@@ -4085,14 +4470,22 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "clamp_min_": "clamp_min_",
                 "addbmm_": "addbmm_",
                 "linalg_ldl_factor_ex": "ldl_factor_ex",
+                "round": "round",
+                "round.out": "round_out",
+                "round_": "round_",
                 "pow.Scalar": "pow_scalar",
                 "pow.Tensor_Scalar": "pow_tensor_scalar",
+                "reciprocal_": "reciprocal_",
                 "reciprocal": "reciprocal",
                 "rsqrt": "rsqrt",
                 "silu": "silu",
                 "sqrt": "sqrt",
                 "full": "full",
                 "rand": "rand",
+                "zeros": "zeros",
+                "ones": "ones",
+                "zero_": "zero_",
+                "randn_like": "randn_like",
                 "rand_like": "rand_like",
                 "index_copy_": "index_copy_",
                 "index_select": "index_select",
@@ -4105,6 +4498,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "isinf": "isinf",
                 "slice_backward": "slice_backward",
                 "where.self": "where_self",
+                "amin": "amin",
                 "aminmax": "aminmax",
                 "argmax": "argmax",
                 **{op: op.replace(".", "_") for op in _FLAGGEMS_REFLECTION_OUT_DIMS},
@@ -4120,10 +4514,17 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             declaration = f"{result} NllLossBackwardNvidia({args_decl(args)});"
             guard = f"#if defined(FLAGOS_ACCEL_CUDA)\n{declaration}\n#endif\n"
             pattern = "(?:" + re.escape(guard) + ")?" + pattern
+        elif op == "leaky_relu":
+            pattern = "(?:" + re.escape(FLAGGEMS_HYGON_LEAKY_RELU) + ")?" + pattern
         elif op == "clamp":
             pattern = (
                 r"(?:// BEGIN GENERATED FLAGGEMS CLAMP NAN ADAPTER\n.*?"
                 r"// END GENERATED FLAGGEMS CLAMP NAN ADAPTER\n\n)?"
+            ) + pattern
+        elif op == "round":
+            pattern = (
+                r"(?:// BEGIN GENERATED FLAGGEMS ROUND LAYOUT\n.*?"
+                r"// END GENERATED FLAGGEMS ROUND LAYOUT\n\n)?"
             ) + pattern
         refreshed, count = re.subn(pattern, lambda match: kernel, refreshed, flags=re.S)
         if count != 1:
@@ -4380,6 +4781,22 @@ def gen_wrapper(op, fn_type, dispatcher, ret_type, args):
         body = f"  {call};"
     else:
         body = f"  return {call};"
+
+    if op in ("all", "all.dim", "all.dims"):
+        reduction = {
+            "all": "std::nullopt, false",
+            "all.dim": "at::IntArrayRef(&dim, 1), keepdim",
+            "all.dims": "dim, keepdim",
+        }[op]
+        # Apple already implements the empty cases in its native all kernels.
+        body = (
+            "#if !defined(USE_MPS)\n"
+            "  if (self.numel() == 0 && self.layout() == at::kStrided &&\n"
+            "      !self.is_quantized() && !self.has_names()) {\n"
+            f"    return {ns}EmptyAll(self, {reduction});\n"
+            "  }\n"
+            "#endif\n" + body
+        )
 
     # Vendor libraries generally do not accept PyTorch's FP8/FP4 scalar types.
     # Keep the generated wrapper as the single dtype-aware gate so a future
@@ -4980,13 +5397,23 @@ def main():
         "#include <algorithm>",
         "#include <ATen/ExpandUtils.h>",
         "#include <ATen/MemoryOverlap.h>",
+        "#include <c10/util/bit_cast.h>",
         "#include <ATen/DimVector.h>",
         "#include <ATen/native/Padding.h>",
+        "#include <ATen/ops/movedim_native.h>",
         "#include <ATen/native/Resize.h>",
         "#include <c10/util/safe_numerics.h>",
         "#include <ATen/core/LegacyTypeDispatch.h>",
         "#include <ATen/ops/constant_pad_nd_native.h>",
         "#include <ATen/ops/empty.h>",
+        "#include <ATen/NamedTensorUtils.h>",
+        "#include <ATen/TensorIterator.h>",
+        "#include <c10/util/strides.h>",
+        "#include <ATen/ops/empty_strided.h>",
+        "#include <ATen/ops/ones.h>",
+        "#include <ATen/ops/full.h>",
+        "#include <c10/util/bit_cast.h>",
+        "#include <ATen/ops/where.h>",
         "#include <ATen/ops/logsumexp_native.h>",
         "#include <cmath>",
         "#include <limits>",
