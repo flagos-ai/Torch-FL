@@ -1,0 +1,405 @@
+// Copyright (c) 2026, BAAI. All rights reserved.
+//
+// XDNN has no general eigenvalue or symmetric indefinite factorization API.
+// One XPU core owns each dependent pivot/QR sequence. Keep small matrices in
+// local memory and use the device workspace directly for larger matrices.
+#include <xpu/kernel/xtdk.h>
+#include <xpu/runtime.h>
+
+namespace {
+// XDNN rejects FP64 output and the published FlagGems TLE reduction has no
+// double path. Use the cluster's shared memory for a fixed-order reduction.
+template <class Output, class Acc>
+__global__ void sum_double(const __global_ptr__ double *input,
+                           __global_ptr__ Output *output, long long count,
+                           const __global_ptr__ long long *layout, int rank) {
+  __shared__ Acc partial[64];
+  const int lane = core_id();
+  Acc value = 0;
+  for (long long i = lane; i < count; i += 64) {
+    long long offset = i;
+    if (rank) {
+      long long index = i;
+      offset = 0;
+      for (int dim = rank - 1; dim >= 0; --dim) {
+        offset += (index % layout[dim]) * layout[rank + dim];
+        index /= layout[dim];
+      }
+    }
+    // XPU Clang lowers FP64 to BF16 through FP32.
+    if constexpr (__is_same(Acc, float))
+      value += static_cast<Output>(static_cast<float>(input[offset]));
+    else
+      value += static_cast<Output>(input[offset]);
+  }
+  partial[lane] = value;
+  sync_cluster();
+  if (lane == 0) {
+    Acc result = 0;
+    for (int i = 0; i < 64; ++i)
+      result += partial[i];
+    *output = result;
+  }
+}
+} // namespace
+
+#define DEFINE_SUM(name, type, acc)                                            \
+  extern "C" void klx_sum_##name(const double *input, void *output,            \
+                                 long long count, const long *layout,          \
+                                 int rank, XPUStream stream) {                 \
+    sum_double<type, acc><<<1, 64, stream>>>(                                  \
+        (const __global_ptr__ double *)input, (__global_ptr__ type *)output,   \
+        count, (const __global_ptr__ long long *)layout, rank);                \
+  }
+DEFINE_SUM(double, double, double)
+DEFINE_SUM(float, float, float)
+DEFINE_SUM(half, _Float16, float)
+DEFINE_SUM(bfloat16, __bf16, float)
+DEFINE_SUM(long, long long, unsigned long long)
+DEFINE_SUM(int, int, unsigned int)
+DEFINE_SUM(short, short, unsigned int)
+DEFINE_SUM(char, signed char, unsigned int)
+DEFINE_SUM(byte, unsigned char, unsigned int)
+DEFINE_SUM(bool, bool, unsigned int)
+#undef DEFINE_SUM
+
+namespace {
+template <typename T> __device__ inline T magnitude(T x) {
+  return x < 0 ? -x : x;
+}
+
+template <typename T> __device__ inline void exchange(T &x, T &y) {
+  auto tmp = +x;
+  x = y;
+  y = tmp;
+}
+
+template <typename T, typename Ptr>
+__device__ int factor(Ptr a, __global_ptr__ int *piv, int n) {
+  // Mirror the active lower triangle so a symmetric interchange can be
+  // performed without touching any previously factored columns.
+  for (int i = 0; i < n; ++i)
+    for (int j = 0; j < i; ++j)
+      a[j * n + i] = a[i * n + j];
+
+  constexpr T alpha = 0.6403882032022076; // (1 + sqrt(17)) / 8
+  int info = 0;
+  for (int k = 0; k < n;) {
+    T diag = magnitude(a[k * n + k]);
+    T largest = 0;
+    int p = k;
+    for (int i = k + 1; i < n; ++i) {
+      T v = magnitude(a[i * n + k]);
+      if (v > largest) {
+        largest = v;
+        p = i;
+      }
+    }
+    // Unblocked lower Bunch-Kaufman diagonal pivot selection.
+    int step = 1;
+    if ((diag == 0 && largest == 0) || diag != diag) {
+      if (!info)
+        info = k + 1;
+      p = k;
+    } else if (diag >= alpha * largest) {
+      p = k;
+    } else {
+      T row = largest;
+      for (int j = k; j < n; ++j) {
+        T v = magnitude(a[p * n + j]);
+        if (j != p && v > row)
+          row = v;
+      }
+      if (diag >= alpha * largest * (largest / row))
+        p = k;
+      else if (magnitude(a[p * n + p]) < alpha * row)
+        step = 2;
+    }
+    int t = k + step - 1;
+    if (p != t) {
+      for (int j = k; j < n; ++j)
+        exchange(a[p * n + j], a[t * n + j]);
+      for (int i = k; i < n; ++i)
+        exchange(a[i * n + p], a[i * n + t]);
+    }
+    T d = a[k * n + k];
+    if (step == 1) {
+      piv[k] = p + 1;
+      if (d != 0) {
+        for (int i = k + 1; i < n; ++i) {
+          T x = a[i * n + k] / d;
+          for (int j = k + 1; j <= i; ++j) {
+            T v = a[i * n + j] - x * a[k * n + j];
+            a[i * n + j] = a[j * n + i] = v;
+          }
+          a[i * n + k] = x;
+        }
+      }
+    } else {
+      piv[k] = piv[k + 1] = -p - 1;
+      T b = a[k * n + k + 1], c = a[(k + 1) * n + k + 1] / b, u = d / b;
+      T scale = (T(1) / (u * c - 1)) / b;
+      for (int i = k + 2; i < n; ++i) {
+        T r = a[i * n + k], s = a[i * n + k + 1];
+        T x = (c * r - s) * scale, y = (u * s - r) * scale;
+        for (int j = k + 2; j <= i; ++j) {
+          T v = a[i * n + j] - x * a[k * n + j] - y * a[(k + 1) * n + j];
+          a[i * n + j] = a[j * n + i] = v;
+        }
+        a[i * n + k] = x;
+        a[i * n + k + 1] = y;
+      }
+    }
+    k += step;
+  }
+  for (int i = 0; i < n; ++i)
+    for (int j = 0; j < i; ++j)
+      a[j * n + i] = 0;
+  return info;
+}
+
+template <typename T>
+__global__ void ldl(const __global_ptr__ T *input, long long row, long long col,
+                    __global_ptr__ T *a, __global_ptr__ int *piv,
+                    __global_ptr__ int *info, int n) {
+  if (core_id() != 0)
+    return;
+  T local[32 * 32];
+  if (n <= 32) {
+    for (int i = 0; i < n * n; ++i)
+      local[i] = input[(i / n) * row + (i % n) * col];
+    *info = factor<T>(local, piv, n);
+    for (int i = 0; i < n * n; ++i)
+      a[i] = local[i];
+  } else {
+    for (int i = 0; i < n * n; ++i)
+      a[i] = input[(i / n) * row + (i % n) * col];
+    *info = factor<T>(a, piv, n);
+  }
+}
+
+// Apply G A G^T to the active Hessenberg block, eliminating the second
+// component of (x,y). Updating both sides preserves the spectrum.
+template <typename Ptr>
+__device__ void rotate(Ptr a, int n, int i, int start, int stop, double x,
+                       double y) {
+  if (y == 0)
+    return;
+  double scale = magnitude(x) + magnitude(y);
+  x /= scale;
+  y /= scale;
+  double norm = __builtin_sqrt(x * x + y * y);
+  double c = x / norm, s = y / norm;
+  for (int j = start; j <= stop; ++j) {
+    double u = a[i * n + j], v = a[(i + 1) * n + j];
+    a[i * n + j] = c * u + s * v;
+    a[(i + 1) * n + j] = c * v - s * u;
+  }
+  for (int j = 0; j <= stop; ++j) {
+    double u = a[j * n + i], v = a[j * n + i + 1];
+    a[j * n + i] = c * u + s * v;
+    a[j * n + i + 1] = c * v - s * u;
+  }
+}
+
+template <typename Ptr, typename Out>
+__device__ int spectrum(Ptr a, Out out, int n, double scale) {
+  for (int k = 0; k < n - 2; ++k) {
+    for (int i = n - 1; i > k + 1; --i) {
+      rotate(a, n, i - 1, k, n - 1, a[(i - 1) * n + k], a[i * n + k]);
+      a[i * n + k] = 0;
+    }
+  }
+
+  int hi = n - 1, iterations = 0;
+  while (hi >= 0) {
+    int lo = hi;
+    while (lo > 0) {
+      double threshold = 2.22e-16 * (magnitude(a[lo * n + lo]) +
+                                     magnitude(a[(lo - 1) * n + lo - 1]));
+      if (magnitude(a[lo * n + lo - 1]) <= threshold) {
+        a[lo * n + lo - 1] = 0;
+        break;
+      }
+      --lo;
+    }
+    double d = a[hi * n + hi];
+    if (hi == lo) {
+      out[2 * hi] = d * scale;
+      out[2 * hi + 1] = 0;
+      --hi;
+      iterations = 0;
+      continue;
+    }
+    double b = a[(hi - 1) * n + hi], c = a[hi * n + hi - 1],
+           t = a[(hi - 1) * n + hi - 1];
+    if (hi == lo + 1) {
+      double mid = (t + d) * 0.5, delta = (t - d) * 0.5;
+      double disc = delta * delta + b * c;
+      double root = __builtin_sqrt(magnitude(disc));
+      double first = mid + (mid < 0 ? -root : root);
+      out[2 * lo] = (disc < 0 ? mid : first) * scale;
+      out[2 * hi] =
+          (disc < 0 || first == 0 ? mid : (t * d - b * c) / first) * scale;
+      out[2 * lo + 1] = disc < 0 ? root * scale : 0;
+      out[2 * hi + 1] = disc < 0 ? -root * scale : 0;
+      hi -= 2;
+      iterations = 0;
+      continue;
+    }
+    if (++iterations > 100)
+      return hi + 1;
+
+    // Implicit Francis double shift. The first vector is the first column
+    // of (H^2 - trace*H + determinant*I), followed by the moving bulge.
+    double trace = t + d, determinant = t * d - b * c;
+    if (iterations % 10 == 0) {
+      double shift =
+          d + 0.75 * (magnitude(c) + magnitude(a[(hi - 1) * n + hi - 2]));
+      trace = 2 * shift;
+      determinant = shift * shift;
+    }
+    for (int k = lo; k < hi; ++k) {
+      int start = k == lo ? k : k - 1;
+      double x, y, z = 0;
+      if (k == lo) {
+        double f = a[k * n + k], g = a[(k + 1) * n + k];
+        x = f * (f - trace) + a[k * n + k + 1] * g + determinant;
+        y = g * (f + a[(k + 1) * n + k + 1] - trace);
+        z = g * a[(k + 2) * n + k + 1];
+      } else {
+        x = a[k * n + k - 1];
+        y = a[(k + 1) * n + k - 1];
+        if (k + 2 <= hi)
+          z = a[(k + 2) * n + k - 1];
+      }
+      if (z != 0) {
+        rotate(a, n, k + 1, start, hi, y, z);
+        y = __builtin_sqrt(y * y + z * z);
+      }
+      rotate(a, n, k, start, hi, x, y);
+      if (k != lo) {
+        a[(k + 1) * n + k - 1] = 0;
+        if (k + 2 <= hi)
+          a[(k + 2) * n + k - 1] = 0;
+      }
+    }
+  }
+  return 0;
+}
+
+template <typename T>
+__global__ void eig(const __global_ptr__ T *input, long long row, long long col,
+                    __global_ptr__ T *out, __global_ptr__ double *work,
+                    __global_ptr__ int *info, int n) {
+  if (core_id() != 0)
+    return;
+  double scale = 0;
+  for (int i = 0; i < n * n; ++i) {
+    double x = magnitude(input[(i / n) * row + (i % n) * col]);
+    if (!__builtin_isfinite(x)) {
+      *info = -1;
+      return;
+    }
+    if (x > scale)
+      scale = x;
+  }
+  if (scale == 0)
+    scale = 1;
+  if (n <= 32) {
+    double local[32 * 32];
+    for (int i = 0; i < n * n; ++i)
+      local[i] = input[(i / n) * row + (i % n) * col] / scale;
+    *info = spectrum(local, out, n, scale);
+  } else {
+    for (int i = 0; i < n * n; ++i)
+      work[i] = input[(i / n) * row + (i % n) * col] / scale;
+    *info = spectrum(work, out, n, scale);
+  }
+}
+
+// For x >= 1.5 use the continued fraction for erfc to retain the small tail.
+// Below that point the power series for erf converges without cancellation.
+__device__ double positive_erfc(double x) {
+  constexpr double inv_sqrt_pi = 0.5641895835477563;
+  double square = x * x;
+  if (x < 1.5) {
+    double term = x, sum = x;
+    for (int k = 1; k <= 26; ++k) {
+      term *= -square / k;
+      sum += term / (2 * k + 1);
+    }
+    return 1 - 2 * inv_sqrt_pi * sum;
+  }
+  double denominator = x;
+  for (int k = 96; k > 0; --k)
+    denominator = x + (0.5 * k) / denominator;
+  // Range reduction for exp(-x^2) on [1.5,6]. XPU scalar exp is FP32.
+  double exponential = 1;
+  for (int k = 16; k > 0; --k)
+    exponential = 1 - exponential * (square / 64) / k;
+  for (int k = 0; k < 6; ++k)
+    exponential *= exponential;
+  return exponential * inv_sqrt_pi / denominator;
+}
+
+__global__ void inverse_erf(__global_ptr__ double *values, long long stride,
+                            long long count) {
+  for (long long i = core_id(); i < count; i += core_num()) {
+    double x = values[i * stride], y = magnitude(x);
+    if (y > 1 || x != x) {
+      values[i * stride] = __builtin_nan("");
+    } else if (y == 1) {
+      values[i * stride] = x * __builtin_inf();
+    } else if (y < 1.e-8) {
+      values[i * stride] = x * 0.886226925452758;
+    } else {
+      // All representable doubles strictly below one map to values below six.
+      double low = 0, high = 6;
+      for (int j = 0; j < 50; ++j) {
+        double mid = (low + high) * 0.5;
+        if (positive_erfc(mid) > 1 - y)
+          low = mid;
+        else
+          high = mid;
+      }
+      values[i * stride] = x < 0 ? -high : high;
+    }
+  }
+}
+} // namespace
+
+extern "C" void klx_ldl(const void *input, long long row, long long col,
+                        void *a, int *piv, int *info, int n, bool fp64,
+                        XPUStream stream) {
+  if (fp64)
+    ldl<double><<<1, 1, stream>>>((const __global_ptr__ double *)input, row,
+                                  col, (__global_ptr__ double *)a,
+                                  (__global_ptr__ int *)piv,
+                                  (__global_ptr__ int *)info, n);
+  else
+    ldl<float><<<1, 1, stream>>>((const __global_ptr__ float *)input, row, col,
+                                 (__global_ptr__ float *)a,
+                                 (__global_ptr__ int *)piv,
+                                 (__global_ptr__ int *)info, n);
+}
+extern "C" void klx_eig(const void *input, long long row, long long col,
+                        void *out, double *work, int *info, int n, bool fp64,
+                        XPUStream stream) {
+  if (fp64)
+    eig<double><<<1, 1, stream>>>((const __global_ptr__ double *)input, row,
+                                  col, (__global_ptr__ double *)out,
+                                  (__global_ptr__ double *)work,
+                                  (__global_ptr__ int *)info, n);
+  else
+    eig<float><<<1, 1, stream>>>((const __global_ptr__ float *)input, row, col,
+                                 (__global_ptr__ float *)out,
+                                 (__global_ptr__ double *)work,
+                                 (__global_ptr__ int *)info, n);
+}
+
+extern "C" void klx_erfinv(double *values, long long stride, long long count,
+                           XPUStream stream) {
+  inverse_erf<<<1, 64, stream>>>((__global_ptr__ double *)values, stride,
+                                 count);
+}

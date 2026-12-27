@@ -84,6 +84,22 @@ flagos devices: 1  (or more, depending on your NPU count)
 abs matches CPU: True
 ```
 
+## Packed BF16 projection
+
+`torch.classes.flagos.AscendPackedBf16NzWeight` packs a BF16 FlagOS weight
+of shape `[out_features, in_features]` into CANN storage. Both feature
+dimensions must be positive multiples of 16. Pack once before capture and
+keep the packed weight and input tensors alive until the last replay.
+
+```python
+with torch.no_grad():
+    packed = torch.classes.flagos.AscendPackedBf16NzWeight(weight)
+    output = packed.linear(activations, bias)  # Pass None for an unbiased projection.
+```
+
+Activations and an optional one-dimensional bias use BF16 on the weight's
+device. The output preserves all activation dimensions before the last one.
+
 ## FP32 matmul precision
 
 Torch-FL's Ascend ACLNN kernels honor PyTorch's matmul precision policy in
@@ -102,6 +118,16 @@ Earlier builds enabled HF32 unconditionally, including inside the fused
 not correct that backward path. Verify an older installation with
 `tests/integration/ops/test_ascend_matmul_precision.py` before using it for
 numerically sensitive training.
+
+## Rotary position embedding
+
+`torch.ops.flagos.ascend_rotary_position_embedding(input, cos, sin)` applies
+split-half rotary position embeddings for inference on one Ascend device. It
+takes contiguous BF16 input of shape `[batch, sequence, heads, head_dim]` and
+contiguous BF16 cosine and sine tensors of shape
+`[batch or 1, sequence, 1, head_dim]`. The head dimension is positive and
+even. The result has the input's shape and dtype. The operator can be called
+from an ACLGraph capture.
 
 ## Testing
 

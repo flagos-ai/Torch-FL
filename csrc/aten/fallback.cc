@@ -5,11 +5,13 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 
 #include "fallback.h"
+#include "route.h"
 
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
-#include <native_host/backends/nvidia/cuda_graph.h>
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#include <native_host/cuda_graph.h>
 #endif
 
+#include <ATen/core/op_registration/adaption.h>
 #include <ATen/native/CPUFallback.h>
 #include <flagos_env.h>
 #include <torch/library.h>
@@ -20,14 +22,53 @@ TORCH_LIBRARY_FRAGMENT(flagos, m) {
   m.def("strict_host_routes(bool enabled) -> ()", [](bool enabled) {
     SetStrictHostRoutes(enabled);
   });
+  m.def("route_stats(bool reset=False) -> Dict(str, int)", [](bool reset) {
+    c10::Dict<std::string, int64_t> result;
+    for (const auto& item : RouteStats(reset)) result.insert(item.first, item.second);
+    return result;
+  });
   m.def("cpu_fallback_allowed() -> bool", &CpuFallbackAllowed);
 }
 
+// Unregistered NLL operators bypass the generated device checks. Once fallback
+// copies the arguments to CPU, a misplaced target or gradient is indistinguishable.
+static void CheckNllDevices(const c10::FunctionSchema& schema, const torch::jit::Stack& stack) {
+  const auto& name = schema.name();
+  const bool backward = name == "aten::nll_loss_backward" || name == "aten::nll_loss2d_backward";
+  if (!backward && name != "aten::nll_loss_forward" && name != "aten::nll_loss2d_forward") {
+    return;
+  }
+  const auto& args = schema.arguments();
+  const size_t self = backward ? 1 : 0;
+  std::optional<c10::Device> device = torch::jit::peek(stack, self, args.size()).toTensor().device();
+  for (size_t i = 0; i < args.size(); ++i) {
+    const auto& value = torch::jit::peek(stack, i, args.size());
+    if (i != self && value.isTensor()) {
+      c10::impl::check_and_update_common_device(
+          device, value.toTensor(), name.c_str(), args[i].name().c_str());
+    }
+  }
+}
+
 void cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+  std::optional<RouteEvent> event;
+  if (RouteStatsEnabled()) {
+    // This is the boxed catch-all. A config lookup could load a table on
+    // paths that never use it and would not prove registration.
+    const auto& schema = op.schema();
+    auto name = schema.name().c_str();
+    if (schema.name().rfind("aten::", 0) == 0) name += 6;
+    event.emplace(name, "unregistered", "none", "device_check",
+                  schema.overload_name().c_str());
+  }
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  if (event) event->reason = "graph_capture";
   TORCH_CHECK(!c10::flagos::cuda_graph_capture_active(),
               "CPU fallback is unavailable during CUDA Graph capture: ", op.schema());
+  if (event) event->reason = "device_check";
 #endif
+  CheckNllDevices(op.schema(), *stack);
+  if (event) event->reason = "cpu_fallback_disallowed";
   TORCH_CHECK(CpuFallbackAllowed(),
               "native FlagGems hosts do not permit CPU fallback: ", op.schema());
   static const bool log_enabled = LogEnabled("fallback");
@@ -37,6 +78,10 @@ void cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
         ? schema.name()
         : schema.name() + "." + schema.overload_name();
     fprintf(stderr, "[flagos cpu_fallback] %s\n", name.c_str());
+  }
+  if (event) {
+    event->effective = "cpu_fallback";
+    event->reason = "unregistered";
   }
   at::native::cpu_fallback(op, stack);
 }

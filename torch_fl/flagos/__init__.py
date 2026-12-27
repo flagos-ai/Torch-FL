@@ -42,7 +42,9 @@ def to_cuda_dlpack(tensor: torch.Tensor):
     events to order work on a different stream. Keep the consumer's tensor live
     until its asynchronous work has completed and avoid resizing the shared storage.
     """
-    if not hasattr(_C, "_is_current_cuda_stream_capturing"):
+    if detect_platform() != "cuda" or not hasattr(
+        _C, "_is_current_cuda_stream_capturing"
+    ):
         raise NotImplementedError("CUDA DLPack export requires NVIDIA Native Host")
     if not isinstance(tensor, torch.Tensor) or tensor.device.type != "flagos":
         raise TypeError("CUDA DLPack export expects a FlagOS tensor")
@@ -180,7 +182,15 @@ def _lazy_init():
     from ..compat.cuda import is_active
     from ..compat.flaggems.runtime import initialize
 
-    initialize(build_info().vendor, is_active())
+    vendor = build_info().vendor
+    if vendor == "ascend":
+        # The first device operation can be the first import of FlagGems.
+        from .._cann_version import ascend_registrations
+
+        with ascend_registrations(torch):
+            initialize(vendor, is_active())
+    else:
+        initialize(vendor, is_active())
 
     # Advanced indexing on this device takes the C++ dispatcher and needs no
     # Python patch here. `index.Tensor` is registered on PrivateUse1 from
@@ -314,7 +324,7 @@ def reset_peak_memory_stats(device=None):
 class Stream(torch.cuda.Stream):
     """Create a stream for the wheel's device runtime.
 
-    On Hygon and MUSA, the public constructor returns a ``torch.Stream`` backed
+    On Hygon, MetaX and MUSA, the public constructor returns a ``torch.Stream`` backed
     by the PrivateUse1 guard for use with APIs such as ``Tensor.record_stream``.
     """
 
@@ -322,7 +332,7 @@ class Stream(torch.cuda.Stream):
         if (
             cls is Stream
             and not kwargs
-            and _platform() in {"dcu", "musa"}
+            and _platform() in {"dcu", "metax", "musa"}
             and hasattr(_C, "_get_native_current_raw_stream")
         ):
             # FSDP passes the object directly to Tensor.record_stream. The
@@ -435,6 +445,39 @@ def _real_current_stream(device=None):
     return _streams.current_stream(device)
 
 
+def _install_record_stream_compat() -> None:
+    """Allow ``Tensor.record_stream`` on ``flagos`` tensors to accept FlagOS streams.
+
+    FSDP calls ``tensor.record_stream(device_handle.current_stream())`` in
+    ``_post_forward`` and ``tensor.record_stream(state._post_backward_stream)``
+    in ``_post_backward_hook``. On CPU-torch and native vendor builds where
+    ``current_stream()`` or ``flagos.Stream()`` returns a Python stream facade
+    rather than a ``torch.Stream`` subclass, C++ ``THPVariable_record_stream``
+    rejects the argument with ``RuntimeError: unknown parameter type`` before
+    reaching ``WrapperRecordStream``. Coercing FlagOS stream wrappers into a
+    borrowed ``PrivateUse1`` ``torch.Stream`` bridges the C++ check while
+    preserving ``unknown parameter type`` for invalid arguments.
+    """
+    current = torch.Tensor.record_stream
+    if getattr(current, "_flagos_orig", None) is not None:
+        return
+
+    @torch._dynamo.disable
+    def _record_stream(self, stream):
+        if self.device.type in ("flagos", "privateuseone"):
+            fallback_idx = 0 if self.device.index is None else int(self.device.index)
+            coerced = _streams.coerce_privateuse1_stream(stream, fallback_idx)
+            if coerced is not None:
+                return current(self, coerced)
+        return current(self, stream)
+
+    _record_stream._flagos_orig = current  # type: ignore[attr-defined]
+    torch.Tensor.record_stream = _record_stream  # type: ignore[method-assign]
+
+
+_install_record_stream_compat()
+
+
 class _HostTimedEvent:
     """Host-clock event for backends with no CUDA event under the hood.
 
@@ -518,6 +561,12 @@ class Event(torch.cuda.Event):
                 interprocess=interprocess,
                 external=external,
             )
+            if platform == "metax":
+                # Keep the public event type for Stream.record_event on CPU
+                # wheels while delegating timing to the synchronized host clock.
+                obj = object.__new__(cls)
+                obj._event = _HostTimedEvent(**host_timed)
+                return obj
             if _platform() == "gcu":
                 try:
                     from torch_fl.accelerator.enflame.tops_stream import TopsEvent
@@ -615,9 +664,29 @@ def current_stream(device=None):
     return _real_current_stream(device)
 
 
+if hasattr(_C, "_get_native_default_raw_stream"):
+
+    def default_stream(device=None):
+        """Borrow the device's default stream without changing the selected stream."""
+        return _streams.default_guard_stream(_device_index(device))
+
+
+def set_stream(stream) -> None:
+    """Select the current stream for its device. Passing None is a no-op."""
+    _streams.set_stream(stream)
+
+
 def stream(s):
     """Select a stream for the region and restore the previous stream on exit."""
     return _streams.stream_scope(s)
+
+
+def _compat_stream_capture() -> bool:
+    """CUDA-compatible callers query capture even on wheels without graphs."""
+    try:
+        return is_current_stream_capturing()
+    except NotImplementedError:
+        return False
 
 
 def get_amp_supported_dtype():
@@ -887,6 +956,7 @@ __all__ = [
     "CUDAGraph",
     "ACLGraph",
     "current_stream",
+    "set_stream",
     "stream",
     "default_generators",
     "empty_cache",
@@ -901,6 +971,9 @@ __all__ = [
     "to_cuda_dlpack",
     "_utils",
 ]
+
+if hasattr(_C, "_get_native_default_raw_stream"):
+    __all__.append("default_stream")
 
 # Kunlunxin's Triton backend inherits GPUDriver's torch.cuda stream accessor,
 # which cannot exist on the CPU-torch wheel that backend runs on, so its first

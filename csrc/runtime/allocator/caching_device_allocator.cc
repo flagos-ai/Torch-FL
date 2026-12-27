@@ -41,8 +41,8 @@
 #include "backends/cambricon_memory.h"
 #endif
 
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
-#include <native_host/backends/nvidia/cuda_graph.h>
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#include <native_host/cuda_graph.h>
 #endif
 #if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
 #include <runtime/host_allocator.h>
@@ -254,8 +254,8 @@ at::DataPtr CachingDeviceAllocator::allocate(size_t nbytes) {
 #if defined(USE_ASCEND)
   stream = reinterpret_cast<Stream_t>(
       at::native::flagos::ascend::GetCurrentAclStreamForDevice(device));
-#elif defined(FLAGOS_ACCEL_CUDA) || defined(USE_CUDA) || defined(USE_MACA) || \
-    defined(USE_MUSA) || \
+#elif defined(FLAGOS_ACCEL_CUDA) || defined(USE_CUDA) || defined(USE_DCU) || \
+    defined(USE_MACA) || defined(USE_MUSA) || \
     ((defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_PPU)) && \
      defined(FLAGOS_NATIVE_HOSTS))
   // Keep native runtime pools separate per stream. Same-stream reuse is ordered by
@@ -307,7 +307,7 @@ Block* CachingDeviceAllocator::alloc_block(
   BlockPool* selected =
       (alloc_size <= kSmallSize) ? &state.small_blocks : &state.large_blocks;
 
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
   if (state.captures_underway != 0) {
     if (const auto capture = cuda_stream_capture_id(stream)) {
       const auto graph = state.graph_pools.find(*capture);
@@ -331,7 +331,7 @@ Block* CachingDeviceAllocator::alloc_block(
     // No suitable cached block found, allocate from device.
     // First attempt:
     if (!alloc_from_device(alloc_size, stream, device, state, pool, &block)) {
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
       // Device frees during capture may invalidate the capturing stream.
       if (state.captures_underway != 0) {
         return nullptr;
@@ -450,7 +450,7 @@ bool CachingDeviceAllocator::alloc_from_device(
   backend_->set_device(device);
 
   void* ptr = nullptr;
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
   const bool graph_pool = &pool != &state.small_blocks && &pool != &state.large_blocks;
   const Error_t err = graph_pool ? cuda_graph_device_malloc(&ptr, alloc_size)
                                  : backend_->device_malloc(&ptr, alloc_size);
@@ -638,7 +638,18 @@ void CachingDeviceAllocator::end_graph_pool(int device, uint64_t capture_id) {
   active_captures_.fetch_sub(1, std::memory_order_release);
 }
 
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+bool CachingDeviceAllocator::has_active_graph_pool(int device, Stream_t stream) {
+  if (active_captures_.load(std::memory_order_acquire) == 0) return false;
+  auto& state = get_device_state(device);
+  std::lock_guard<std::recursive_mutex> lock(state.mutex);
+  if (state.captures_underway == 0) return false;
+  const auto capture = cuda_stream_capture_id(stream);
+  if (!capture) return false;
+  const auto graph = state.graph_pools.find(*capture);
+  return graph != state.graph_pools.end() && graph->second->capturing;
+}
+
 bool CachingDeviceAllocator::retain_copy_during_capture(
     int device, Stream_t stream, const c10::Storage& src, const c10::Storage& dst) {
   if (active_captures_.load(std::memory_order_acquire) == 0) return false;
@@ -652,9 +663,9 @@ bool CachingDeviceAllocator::retain_copy_during_capture(
               "CUDA capture must use a Torch-FL graph pool");
   auto& pool = *graph->second;
   const auto retain = [&](const c10::Storage& storage) {
-    TORCH_INTERNAL_ASSERT(owns_data_ptr(storage.data_ptr()));
-    const auto* block = static_cast<Block*>(storage.data_ptr().get_context());
-    if (block->stream == stream &&
+    const auto& data = storage.data_ptr();
+    const auto* block = owns_data_ptr(data) ? static_cast<Block*>(data.get_context()) : nullptr;
+    if (block && block->stream == stream &&
         (block->pool == &pool.small_blocks || block->pool == &pool.large_blocks)) {
       // FIFO reuse on this capture stream is already ordered with the copy.
       return;
@@ -718,7 +729,7 @@ void CachingDeviceAllocator::empty_cache() {
   for (auto& state_ptr : device_states_) {
     if (state_ptr) {
       std::lock_guard<std::recursive_mutex> dev_lock(state_ptr->mutex);
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
       if (state_ptr->captures_underway != 0) {
         continue;
       }
@@ -833,7 +844,7 @@ void CachingDeviceAllocator::record_stream(
   }
 #endif
 
-#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS)
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
   if (state.captures_underway != 0) {
     TORCH_CHECK(!cuda_stream_capture_id(stream),
                 "record_stream on a capturing stream cannot extend a tensor's lifetime");
@@ -939,9 +950,7 @@ CachingDeviceAllocator* GetCachingAllocator() {
     auto backend = std::make_unique<TsingMicroDeviceMemory>();
     alloc = std::make_unique<CachingDeviceAllocator>(std::move(backend));
 #elif defined(USE_DCU)
-    // DCU: DTK's CUDA compatibility layer supplies the runtime API, and caching
-    // delegates to torch's own allocator via the device-generic registry --
-    // c10::hip under the hood, no c10::cuda symbols (see backends/hygon_memory.h).
+    // Use the shared caching allocator over DTK runtime primitives.
     auto backend = std::make_unique<DcuDeviceMemory>();
     alloc = std::make_unique<CachingDeviceAllocator>(std::move(backend));
 #elif defined(USE_ILUVATAR)

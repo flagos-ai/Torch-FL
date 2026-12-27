@@ -74,10 +74,11 @@ class FLAGOS_EXPORT CachingDeviceAllocator final : public at::Allocator {
   // Whether caching is enabled (controlled by env var).
   static bool is_enabled();
 
-  // NVIDIA captures use private pools until their executable graph is released.
+  // CUDA-compatible captures retain a private pool through graph teardown.
   void begin_graph_pool(int device, uint64_t capture_id);
   void end_graph_pool(int device, uint64_t capture_id);
   void release_graph_pool(int device, uint64_t capture_id);
+  bool has_active_graph_pool(int device, Stream_t stream);
   bool retain_copy_during_capture(
       int device, Stream_t stream, const c10::Storage& src, const c10::Storage& dst);
 
