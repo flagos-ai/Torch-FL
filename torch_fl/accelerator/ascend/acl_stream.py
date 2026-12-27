@@ -27,6 +27,12 @@ except OSError:
     _acl = None
 
 
+_ACL_EVENT_SYNC = 1
+_ACL_STREAM_STATUS_COMPLETE = 0
+_ACL_EVENT_RECORDED_STATUS_COMPLETE = 1
+_ACL_EVENT_WAIT_STATUS_COMPLETE = 0
+
+
 def _configure_acl() -> None:
     if _acl is None:
         return
@@ -50,9 +56,13 @@ def _configure_acl() -> None:
     _acl.aclrtStreamWaitEvent.restype = ctypes.c_int
     _acl.aclrtSynchronizeEvent.argtypes = [void_p]
     _acl.aclrtSynchronizeEvent.restype = ctypes.c_int
-    query_event = getattr(_acl, "aclrtQueryEventStatus", None)
-    if query_event is None:
+    # The recorded-status and wait-status enums use opposite completion values.
+    if hasattr(_acl, "aclrtQueryEventStatus"):
+        query_event = _acl.aclrtQueryEventStatus
+        _acl._flagos_event_complete = _ACL_EVENT_RECORDED_STATUS_COMPLETE
+    else:
         query_event = _acl.aclrtQueryEventWaitStatus
+        _acl._flagos_event_complete = _ACL_EVENT_WAIT_STATUS_COMPLETE
     query_event.argtypes = [void_p, ctypes.POINTER(ctypes.c_int)]
     query_event.restype = ctypes.c_int
     _acl._flagos_query_event = query_event
@@ -65,10 +75,6 @@ def _configure_acl() -> None:
 
 
 _configure_acl()
-
-_ACL_EVENT_SYNC = 1
-_ACL_STREAM_STATUS_COMPLETE = 0
-_ACL_EVENT_WAIT_STATUS_COMPLETE = 0
 
 
 def _handle(value) -> ctypes.c_void_p:
@@ -188,11 +194,9 @@ class AclEvent:
 
     def query(self) -> bool:
         status = ctypes.c_int()
-        _check(
-            _acl._flagos_query_event(self._handle, ctypes.byref(status)),
-            "aclrtQueryEventWaitStatus",
-        )
-        return status.value == _ACL_EVENT_WAIT_STATUS_COMPLETE
+        query_event = _acl._flagos_query_event
+        _check(query_event(self._handle, ctypes.byref(status)), query_event.__name__)
+        return status.value == _acl._flagos_event_complete
 
     def elapsed_time(self, end_event) -> float:
         elapsed = ctypes.c_float()

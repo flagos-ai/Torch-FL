@@ -947,7 +947,7 @@ at::Tensor _copy_from(
   TORCH_CHECK(self.defined(), "Source tensor (self) is not defined.");
   TORCH_CHECK(dst.defined(), "Destination tensor (dst) is not defined.");
 
-#if defined(USE_DCU)
+#if defined(USE_DCU) || defined(USE_MPS) || defined(USE_ASCEND)
   // A conjugate destination stores the conjugate of the logical source.
   // Convert both views to the equivalent copy into physical storage.
   if (dst.is_privateuseone() && dst.is_conj()) {
