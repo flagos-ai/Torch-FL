@@ -12,14 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""S600 graph-compile prototype (working tree, not yet wired to the PR).
+"""S600 graph-compile prototype.
 
 This is the first cut of the self-developed S600 compile backend:
 
   * ``backend="s600"`` is a Dynamo backend that receives the whole traced FX
     graph (Qwen3 traces with zero graph breaks under ``fullgraph=True``).
-  * The pass folds constant ``.item()`` reads on parameters and pattern-
-    matches the Qwen3 hot spots (RMSNorm, RoPE, SiLU-Mul, SDPA) into
+  * The pass matches the Qwen3 hot spots (RMSNorm, RoPE, SiLU-Mul, SDPA) to
     ``torch.ops.s600.*`` custom ops.  The Python implementations below are
     *dummy* decompositions: they let the transformed graph run today and
     verify numerical equivalence; the real fused VPU kernels from the isa
@@ -27,12 +26,13 @@ This is the first cut of the self-developed S600 compile backend:
   * ``analyze_graph`` reports the before/after task ledger used by the plan /
     C++ replay design (``plan.py``/``s600_plan``).
 
-Nothing in the default eager path imports this module yet.
 """
 
 from __future__ import annotations
 
+import inspect
 import os
+import threading
 from collections import Counter
 from typing import Any, Optional
 
@@ -126,8 +126,9 @@ def _register_ops() -> None:
         v: torch.Tensor,
         attn_mask: Optional[torch.Tensor] = None,
         dropout_p: float = 0.0,
-        scale: Optional[float] = None,
         is_causal: bool = False,
+        scale: Optional[float] = None,
+        enable_gqa: bool = False,
     ) -> torch.Tensor:
         """Dummy fallback for attention.
 
@@ -138,7 +139,7 @@ def _register_ops() -> None:
         131072).  The explicit path is also what the TAE long-bmm + long-row
         softmax plan executes: QK bmm -> softmax -> PV bmm.
         """
-        if dropout_p == 0.0 and q.dim() == 4:
+        if dropout_p == 0.0 and q.dim() == 4 and q.device.type == "flagos":
             from .s600_sdpa import s600_sdpa_math
 
             return s600_sdpa_math(
@@ -149,7 +150,7 @@ def _register_ops() -> None:
                 dropout_p=0.0,
                 is_causal=is_causal,
                 scale=scale,
-                enable_gqa=False,
+                enable_gqa=enable_gqa,
             )
         return torch.nn.functional.scaled_dot_product_attention(
             q,
@@ -159,11 +160,21 @@ def _register_ops() -> None:
             dropout_p=dropout_p,
             is_causal=is_causal,
             scale=scale,
+            enable_gqa=enable_gqa,
         )
 
     @sdpa.register_fake
-    def _(q, k, v, attn_mask=None, dropout_p=0.0, scale=None, is_causal=False):
-        return torch.empty_like(q)
+    def _(
+        q,
+        k,
+        v,
+        attn_mask=None,
+        dropout_p=0.0,
+        is_causal=False,
+        scale=None,
+        enable_gqa=False,
+    ):
+        return q.new_empty((*q.shape[:-1], v.shape[-1]))
 
     _OPS_REGISTERED = True
 
@@ -213,60 +224,29 @@ def _name(node: torch.fx.Node) -> str:
 
 
 def _is_method(node: Any, name: str) -> bool:
-    return isinstance(node, torch.fx.Node) and node.op == "call_method" and node.target == name
+    return (
+        isinstance(node, torch.fx.Node)
+        and node.op == "call_method"
+        and node.target == name
+    )
 
 
 def _is_func(node: Any, name: str) -> bool:
-    return isinstance(node, torch.fx.Node) and node.op == "call_function" and _name(node) == name
+    return (
+        isinstance(node, torch.fx.Node)
+        and node.op == "call_function"
+        and _name(node) == name
+    )
 
 
-def _is_placeholder(node: Any) -> bool:
-    return isinstance(node, torch.fx.Node) and node.op == "placeholder"
-
-
-def _positional_args(node: torch.fx.Node) -> tuple:
-    return tuple(node.args) if isinstance(node.args, tuple) else ()
-
-
-def _replace_uses(node: torch.fx.Node, value: Any) -> None:
-    """Replace every use of *node* with a literal or another Node."""
-    from torch.fx.node import map_arg
-
-    for user in list(node.users):
-        user.args = map_arg(user.args, lambda n, _n=node, _v=value: _v if n is _n else n)
-        user.kwargs = map_arg(user.kwargs, lambda n, _n=node, _v=value: _v if n is _n else n)
+def _is_arith(node: Any, name: str) -> bool:
+    """Match ``x.op(...)`` and ``op(x, ...)`` forms of an arithmetic op."""
+    return _is_method(node, name) or _is_func(node, name)
 
 
 def _single_user(node: torch.fx.Node) -> Optional[torch.fx.Node]:
     users = list(node.users)
     return users[0] if len(users) == 1 else None
-
-
-def _fold_const_items(gm: torch.fx.GraphModule, example_inputs) -> int:
-    """Fold ``param.item()`` on 1-element parameter placeholders into literals."""
-    phs = [n for n in gm.graph.nodes if n.op == "placeholder"]
-    if len(phs) != len(example_inputs):
-        return 0
-    exmap = dict(zip(phs, example_inputs))
-    folded = 0
-    for node in list(gm.graph.nodes):
-        if not _is_method(node, "item"):
-            continue
-        arg = node.args[0] if node.args else None
-        if not _is_placeholder(arg):
-            continue
-        value = exmap.get(arg)
-        if not isinstance(value, torch.Tensor) or value.numel() != 1:
-            continue
-        try:
-            literal = value.item()
-        except Exception:
-            continue
-        _replace_uses(node, literal)
-        folded += 1
-    if folded:
-        gm.graph.eliminate_dead_code()
-    return folded
 
 
 def _check_slice_pair(x1: torch.fx.Node, x2: torch.fx.Node) -> Optional[torch.fx.Node]:
@@ -285,7 +265,9 @@ def _check_slice_pair(x1: torch.fx.Node, x2: torch.fx.Node) -> Optional[torch.fx
     return base
 
 
-def _match_rot_half(neg: torch.fx.Node) -> Optional[tuple[torch.fx.Node, torch.fx.Node, torch.fx.Node]]:
+def _match_rot_half(
+    neg: torch.fx.Node,
+) -> Optional[tuple[torch.fx.Node, torch.fx.Node, torch.fx.Node]]:
     """Return (base, x1, x2) if neg is ``-x2`` feeding ``cat((-x2, x1))``."""
     if not _is_method(neg, "neg") or not neg.args:
         return None
@@ -318,7 +300,9 @@ def _unsqueeze_source(node: Any) -> Any:
     return node
 
 
-def _replace_with_op(gm: torch.fx.GraphModule, old: torch.fx.Node, op, args, kwargs=None) -> None:
+def _replace_with_op(
+    gm: torch.fx.GraphModule, old: torch.fx.Node, op, args, kwargs=None
+) -> None:
     with gm.graph.inserting_before(old):
         new = gm.graph.call_function(op, args=tuple(args), kwargs=kwargs or {})
     old.replace_all_uses_with(new)
@@ -328,6 +312,44 @@ def _replace_with_op(gm: torch.fx.GraphModule, old: torch.fx.Node, op, args, kwa
 # ---------------------------------------------------------------------------
 # Pattern passes
 # ---------------------------------------------------------------------------
+
+
+def _node_rank(node: Any) -> Optional[int]:
+    meta = getattr(node, "meta", {}) or {}
+    value = meta.get("example_value")
+    if isinstance(value, torch.Tensor):
+        return value.dim()
+    tensor_meta = meta.get("tensor_meta")
+    shape = getattr(tensor_meta, "shape", None)
+    if shape is not None:
+        return len(shape)
+    return None
+
+
+def _mean_last_dim_keepdim(node: Any) -> bool:
+    """Match ``mean(-1, keepdim=True)`` (or an equivalent last-axis dim)."""
+    if not _is_method(node, "mean"):
+        return False
+    args = node.args[1:]
+    kwargs = node.kwargs or {}
+    if len(args) > 2:
+        return False
+    if "dim" in kwargs and len(args) >= 1:
+        return False
+    if "keepdim" in kwargs and len(args) >= 2:
+        return False
+    dim = kwargs.get("dim", args[0] if len(args) >= 1 else None)
+    keepdim = kwargs.get("keepdim", args[1] if len(args) >= 2 else False)
+    if kwargs.get("dtype") is not None:
+        return False
+    if not isinstance(keepdim, bool) or not keepdim:
+        return False
+    if isinstance(dim, bool) or not isinstance(dim, int):
+        return False
+    if dim == -1:
+        return True
+    rank = _node_rank(node.args[0] if node.args else None)
+    return rank is not None and dim == rank - 1
 
 
 def _pass_rmsnorm(gm: torch.fx.GraphModule) -> int:
@@ -345,16 +367,19 @@ def _pass_rmsnorm(gm: torch.fx.GraphModule) -> int:
         if not _is_func(rsqrt, "rsqrt") or not rsqrt.args:
             continue
         add = rsqrt.args[0]
-        if not _is_method(add, "add") or len(add.args) != 2:
+        if not _is_arith(add, "add") or len(add.args) != 2 or add.kwargs:
             continue
         a0, a1 = add.args
         # eps may be on either side after constant folding.
-        variance, eps = (a0, a1) if _is_method(a0, "mean") or _is_method(a0, "pow") else (a1, a0)
-        if _is_method(variance, "mean"):
-            pow_node = variance.args[0] if variance.args else None
-            mean_ok = len(variance.args) >= 2 and variance.args[1] in (-1, 1) or "keepdim" in variance.kwargs
+        if _is_method(a0, "mean"):
+            variance, eps = a0, a1
+        elif _is_method(a1, "mean"):
+            variance, eps = a1, a0
         else:
             continue
+        if not _mean_last_dim_keepdim(variance):
+            continue
+        pow_node = variance.args[0] if variance.args else None
         if not _is_method(pow_node, "pow") or len(pow_node.args) < 2:
             continue
         xf, exponent = pow_node.args[0], pow_node.args[1]
@@ -373,7 +398,7 @@ def _pass_rmsnorm(gm: torch.fx.GraphModule) -> int:
             continue
         mul = None
         for u in xf.users:
-            if _is_method(u, "mul") and any(a is rsqrt for a in u.args):
+            if _is_arith(u, "mul") and any(a is rsqrt for a in u.args):
                 mul = u
                 break
         if mul is None:
@@ -393,7 +418,7 @@ def _pass_rmsnorm(gm: torch.fx.GraphModule) -> int:
         out = None
         weight = None
         for u in cast.users:
-            if _is_method(u, "mul") and len(u.args) == 2:
+            if _is_arith(u, "mul") and len(u.args) == 2:
                 other = u.args[1] if u.args[0] is cast else u.args[0]
                 if isinstance(other, torch.fx.Node):
                     out, weight = u, other
@@ -488,30 +513,76 @@ def _pass_rope(gm: torch.fx.GraphModule) -> int:
     return count
 
 
+# The PyTorch builtin has no inspectable signature. Mirror its keyword-only
+# boundary here so bad or future argument forms are left to the original op.
+_SDPA_SIGNATURE = inspect.signature(
+    lambda query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, *, scale=None, enable_gqa=False: (
+        None
+    )
+)
+
+
+def _is_scalar_literal(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def _pass_sdpa(gm: torch.fx.GraphModule) -> int:
-    """Mark ``scaled_dot_product_attention`` as ``s600.sdpa``."""
+    """Mark ``scaled_dot_product_attention`` as ``s600.sdpa``.
+
+    The full public signature is bound before lowering so positional and
+    keyword forms keep the same mask, dropout, causal and GQA semantics.  Any
+    argument shape the fused op cannot represent is left as the original call.
+    """
     count = 0
     for node in list(gm.graph.nodes):
         if not _is_func(node, "scaled_dot_product_attention"):
             continue
-        args = node.args
-        if len(args) < 3:
+        try:
+            call = _SDPA_SIGNATURE.bind(*node.args, **node.kwargs)
+        except TypeError:
             continue
-        q, k, v = args[0], args[1], args[2]
-        kw = dict(node.kwargs or {})
-        attn_mask = kw.get("attn_mask", None)
-        dropout_p = kw.get("dropout_p", 0.0)
-        scale = kw.get("scale", None)
-        is_causal = kw.get("is_causal", False)
-        if not (isinstance(q, torch.fx.Node) and isinstance(k, torch.fx.Node) and isinstance(v, torch.fx.Node)):
+        call.apply_defaults()
+        bound = call.arguments
+        q = bound["query"]
+        k = bound["key"]
+        v = bound["value"]
+        attn_mask = bound["attn_mask"]
+        dropout_p = bound["dropout_p"]
+        is_causal = bound["is_causal"]
+        scale = bound["scale"]
+        enable_gqa = bound["enable_gqa"]
+        if not (
+            isinstance(q, torch.fx.Node)
+            and isinstance(k, torch.fx.Node)
+            and isinstance(v, torch.fx.Node)
+        ):
             continue
-        if isinstance(attn_mask, torch.fx.Node) or attn_mask is not None:
-            pass
+        if attn_mask is not None and not isinstance(attn_mask, torch.fx.Node):
+            continue
+        if not _is_scalar_literal(dropout_p):
+            continue
+        if not isinstance(is_causal, bool):
+            continue
+        if is_causal and attn_mask is not None:
+            continue
+        if scale is not None and not _is_scalar_literal(scale):
+            continue
+        if not isinstance(enable_gqa, bool):
+            continue
         _replace_with_op(
             gm,
             node,
             torch.ops.s600.sdpa,
-            (q, k, v, attn_mask, float(dropout_p), scale, bool(is_causal)),
+            (
+                q,
+                k,
+                v,
+                attn_mask,
+                float(dropout_p),
+                is_causal,
+                None if scale is None else float(scale),
+                enable_gqa,
+            ),
         )
         count += 1
     if count:
@@ -582,20 +653,22 @@ def _estimate_tasks(before: Counter, matches: dict) -> dict:
     }
 
 
-def analyze_and_rewrite(gm: torch.fx.GraphModule, example_inputs, *, fusion: bool = True) -> dict:
+def analyze_and_rewrite(
+    gm: torch.fx.GraphModule, example_inputs, *, fusion: bool = True
+) -> dict:
     """Run the S600 passes on *gm* (in place) and return the statistics."""
     _register_ops()
     before = analyze_graph(gm)
     stats: dict[str, Any] = {"before": dict(before)}
-    folded = _fold_const_items(gm, example_inputs)
-    stats["items_folded"] = folded
+    # Even a parameter with a static address can change in place. Dynamo's
+    # example values are not value guards: leave .item() reads in the graph.
+    stats["items_folded"] = 0
     if not fusion:
         stats["matches"] = {"rmsnorm": 0, "rope": 0, "silu_mul": 0, "sdpa": 0}
         stats.update(_estimate_tasks(before, stats["matches"]))
         return stats
 
-    # Order matters: fold items first so eps/scale are literals; then the
-    # composite attention node; then the surrounding elementwise patterns.
+    # Match only literal eps/scale values; dynamic reads remain runtime inputs.
     m_silu = _pass_silu_mul(gm)
     m_sdpa = _pass_sdpa(gm)
     m_rope = _pass_rope(gm)
@@ -616,10 +689,6 @@ def analyze_and_rewrite(gm: torch.fx.GraphModule, example_inputs, *, fusion: boo
 # ---------------------------------------------------------------------------
 # Full-prefill graph -> Qwen3PrefillExecutor dispatch
 # ---------------------------------------------------------------------------
-_PREFILL_EXEC = None
-_PREFILL_EXEC_KEY = None
-
-
 class _EmbedProxy:
     def __init__(self, weight):
         self.weight = weight
@@ -645,6 +714,7 @@ class _RotaryProxy:
 
 def _to_ns(tree):
     import types
+
     if isinstance(tree, dict):
         if tree and all(isinstance(k, str) and k.isdigit() for k in tree):
             return [_to_ns(tree[k]) for k in sorted(tree, key=int)]
@@ -666,57 +736,91 @@ def _is_full_prefill_graph(gm) -> bool:
     return len(nodes) > 1500 and sum(1 for n in nodes if n.op == "placeholder") > 300
 
 
+def _is_cache_placeholder_name(name: str) -> bool:
+    lowered = name.lower()
+    return any(token in lowered for token in ("past", "cache", "keys", "values"))
+
+
 def _build_prefill_proxy(gm, example_inputs):
+    """Map a full-prefill graph to a model proxy, or None when unsupported.
+
+    The executor owns a static KV cache and has no way to ingest caller-supplied
+    past tensors, so any graph carrying KV/cache placeholders declines the fast
+    path and executes the original graph.
+    """
     import types
+
     phs = [n for n in gm.graph.nodes if n.op == "placeholder"]
+    if len(phs) != len(example_inputs):
+        return None
     tree = {"config": {}}
     ids_idx = None
-    has_cache = False
     for i, (n, ex) in enumerate(zip(phs, example_inputs)):
         name = n.name
+        if _is_cache_placeholder_name(name):
+            return None
         if "input_ids" in name:
+            if ids_idx is not None or not isinstance(ex, torch.Tensor):
+                return None
             ids_idx = i
-        if "keys" in name or "values" in name or "past" in name:
-            has_cache = True
+            continue
         if not isinstance(ex, torch.Tensor):
+            return None
+        if name.startswith("l_args_0_modules_"):
+            body = name[len("l_args_0_modules_") :]
+            if body.endswith("_parameters_weight_"):
+                mod = body[: -len("_parameters_weight_")]
+                path = mod.split("_modules_") + ["weight"]
+                _put(tree, path, ex)
+            elif body.endswith("_buffers_inv_freq_"):
+                mod = body[: -len("_buffers_inv_freq_")]
+                path = mod.split("_modules_") + ["inv_freq"]
+                _put(tree, path, ex)
+            elif body.endswith("_attention_scaling"):
+                mod = body[: -len("_attention_scaling")]
+                path = mod.split("_modules_") + ["attention_scaling"]
+                _put(tree, path, ex)
+            else:
+                return None
             continue
-        if not name.startswith("l_args_0_modules_"):
-            continue
-        body = name[len("l_args_0_modules_"):]
-        if body.endswith("_parameters_weight_"):
-            mod = body[: -len("_parameters_weight_")]
-            path = mod.split("_modules_") + ["weight"]
-            _put(tree, path, ex)
-        elif body.endswith("_buffers_inv_freq_"):
-            mod = body[: -len("_buffers_inv_freq_")]
-            path = mod.split("_modules_") + ["inv_freq"]
-            _put(tree, path, ex)
-        elif body.endswith("_attention_scaling"):
-            mod = body[: -len("_attention_scaling")]
-            path = mod.split("_modules_") + ["attention_scaling"]
-            _put(tree, path, ex)
-    model_tree = tree.get("model", {})
-    # embed/lm_head proxies and config inference
-    layers = model_tree.get("layers", {})
-    n_layers = len(layers) if isinstance(layers, dict) else 0
-    embed_w = model_tree.get("embed_tokens", {}).get("weight")
-    lm_head = tree.get("lm_head", {}).get("weight") or model_tree.get("lm_head", {}).get("weight")
-    if lm_head is None and embed_w is not None:
-        lm_head = embed_w
-    q_proj = layers["0"]["self_attn"]["q_proj"]["weight"]
-    k_proj = layers["0"]["self_attn"]["k_proj"]["weight"]
-    q_norm = layers["0"]["self_attn"]["q_norm"]["weight"]
-    gate = layers["0"]["mlp"]["gate_proj"]["weight"]
-    hidden = int(embed_w.shape[1])
-    vocab = int(embed_w.shape[0])
-    head_dim = int(q_norm.shape[0])
-    n_heads = int(q_proj.shape[0]) // head_dim
-    n_kv = int(k_proj.shape[0]) // head_dim
-    inter = int(gate.shape[0])
+        # Any other runtime tensor (position ids, masks, extra inputs) changes
+        # the math the executor would compute, so decline instead of ignoring it.
+        return None
+    if ids_idx is None:
+        return None
+    try:
+        model_tree = tree.get("model", {})
+        # embed/lm_head proxies and config inference
+        layers = model_tree.get("layers", {})
+        n_layers = len(layers) if isinstance(layers, dict) else 0
+        embed_w = model_tree.get("embed_tokens", {}).get("weight")
+        lm_head = tree.get("lm_head", {}).get("weight")
+        if lm_head is None:
+            lm_head = model_tree.get("lm_head", {}).get("weight")
+        if lm_head is None and embed_w is not None:
+            lm_head = embed_w
+        if embed_w is None or layers is None or "0" not in layers:
+            return None
+        q_proj = layers["0"]["self_attn"]["q_proj"]["weight"]
+        k_proj = layers["0"]["self_attn"]["k_proj"]["weight"]
+        q_norm = layers["0"]["self_attn"]["q_norm"]["weight"]
+        gate = layers["0"]["mlp"]["gate_proj"]["weight"]
+        hidden = int(embed_w.shape[1])
+        vocab = int(embed_w.shape[0])
+        head_dim = int(q_norm.shape[0])
+        n_heads = int(q_proj.shape[0]) // head_dim
+        n_kv = int(k_proj.shape[0]) // head_dim
+        inter = int(gate.shape[0])
+    except (KeyError, TypeError, AttributeError, IndexError, ZeroDivisionError):
+        return None
     cfg = types.SimpleNamespace(
-        hidden_size=hidden, num_hidden_layers=n_layers,
-        num_attention_heads=n_heads, num_key_value_heads=n_kv,
-        head_dim=head_dim, intermediate_size=inter, vocab_size=vocab,
+        hidden_size=hidden,
+        num_hidden_layers=n_layers,
+        num_attention_heads=n_heads,
+        num_key_value_heads=n_kv,
+        head_dim=head_dim,
+        intermediate_size=inter,
+        vocab_size=vocab,
         rms_norm_eps=1e-6,
     )
     tree["config"] = cfg
@@ -738,33 +842,40 @@ def _build_prefill_proxy(gm, example_inputs):
         if inv is not None:
             model_obj.rotary_emb = _RotaryProxy(inv, scal)
     root = types.SimpleNamespace(model=model_obj, config=cfg, lm_head=model_obj.lm_head)
-    return root, ids_idx, has_cache
+    return root, ids_idx
 
 
 def _make_prefill_entry(gm, example_inputs):
-    proxy, ids_idx, has_cache = _build_prefill_proxy(gm, example_inputs)
+    built = _build_prefill_proxy(gm, example_inputs)
+    if built is None:
+        return None
+    proxy, ids_idx = built
+    if proxy.config.num_attention_heads != 2 * proxy.config.num_key_value_heads:
+        return None
     from .s600_prefill import Qwen3PrefillExecutor
-    global _PREFILL_EXEC, _PREFILL_EXEC_KEY
-    key = (int(proxy.model.embed_tokens.weight.data_ptr()),
-           len(proxy.model.layers))
-    if _PREFILL_EXEC is None or _PREFILL_EXEC_KEY != key:
-        _PREFILL_EXEC = Qwen3PrefillExecutor(proxy, max_seq=512, chunk=16)
-        _PREFILL_EXEC_KEY = key
-    ex = _PREFILL_EXEC
+
+    # Each compiled entry owns its executor and KV cache: a module-level
+    # executor would let one request's cache continue another request.
+    ex = Qwen3PrefillExecutor(proxy, max_seq=512, chunk=16)
+    lock = threading.Lock()
 
     def prefill_forward(*args, **kwargs):
+        if kwargs or len(args) != len(example_inputs):
+            return gm.forward(*args, **kwargs)
         ids = args[ids_idx]
-        ex.prefill(ids, reset=not has_cache, full_logits=True)
-        logits = ex.last_logits16
-        kv_len = ex.position
-        outs = []
-        for lay in range(ex.n_layers):
-            vals = ex.kv_v[lay, 0::2, :kv_len, :].unsqueeze(0).contiguous()
-            keys = ex.kv_k[lay, 0::2, :kv_len, :].unsqueeze(0).contiguous()
-            outs.append(vals)
-            outs.append(keys)
-        outs.append(logits.unsqueeze(0).contiguous())
-        return tuple(outs)
+        if ids.ndim != 2 or ids.shape[0] != 1 or ids.shape[1] != 16:
+            return gm.forward(*args)
+        # The executor reuses both logits and KV storage. A contiguous view can
+        # still alias those buffers; return snapshots before allowing reuse.
+        with lock:
+            ex.prefill(ids, reset=True, full_logits=True)
+            outs = []
+            for lay in range(ex.n_layers):
+                for cache in (ex.kv_v, ex.kv_k):
+                    part = cache[lay, 0::2, : ex.position, :].unsqueeze(0)
+                    outs.append(part.clone(memory_format=torch.contiguous_format))
+            outs.append(ex.last_logits16.unsqueeze(0).clone())
+            return tuple(outs)
 
     return prefill_forward
 
@@ -781,14 +892,32 @@ def s600_backend(gm: torch.fx.GraphModule, example_inputs) -> Any:
     if _is_full_prefill_graph(gm):
         try:
             entry = _make_prefill_entry(gm, example_inputs)
+            if entry is not None:
+                if verbose:
+                    import sys
+
+                    print(
+                        "[s600] full prefill graph -> Qwen3PrefillExecutor",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                return entry
             if verbose:
                 import sys
-                print("[s600] full prefill graph -> Qwen3PrefillExecutor", file=sys.stderr, flush=True)
-            return entry
+
+                print(
+                    "[s600] prefill fast path declined; running graph",
+                    file=sys.stderr,
+                    flush=True,
+                )
         except Exception as exc:  # noqa: BLE001 - fall back to graph execution
             import sys
-            print(f"[s600] prefill executor dispatch failed ({exc!r}); running graph",
-                  file=sys.stderr, flush=True)
+
+            print(
+                f"[s600] prefill executor dispatch failed ({exc!r}); running graph",
+                file=sys.stderr,
+                flush=True,
+            )
     try:
         stats = analyze_and_rewrite(gm, example_inputs, fusion=fusion)
         if verbose or sum(stats["before"].values()) > 100:
@@ -861,7 +990,11 @@ def s600_backend(gm: torch.fx.GraphModule, example_inputs) -> Any:
     except Exception as exc:  # pragma: no cover - prototype safety net
         import sys
 
-        print(f"[s600] graph pass failed, falling back to eager graph: {exc!r}", file=sys.stderr, flush=True)
+        print(
+            f"[s600] graph pass failed, falling back to eager graph: {exc!r}",
+            file=sys.stderr,
+            flush=True,
+        )
     return gm.forward
 
 

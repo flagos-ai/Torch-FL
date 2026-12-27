@@ -37,7 +37,7 @@ executor, removing the eager-op recording step.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 __all__ = [
     "BufferSlot",
@@ -85,14 +85,24 @@ class BufferSlot:
         )
 
     def kv_nbytes(self, layer: int, kv_len: int, head: int = 0, count: int = 1) -> int:
-        esize = {"f16": 2, "f32": 4, "bf16": 2, "i8": 1, "u8": 1, "i32": 4, "i64": 8}.get(
-            self.dtype, 2
-        )
+        esize = {
+            "f16": 2,
+            "f32": 4,
+            "bf16": 2,
+            "i8": 1,
+            "u8": 1,
+            "i32": 4,
+            "i64": 8,
+        }.get(self.dtype, 2)
         return count * esize
 
     @property
     def layer_nbytes(self) -> int:
-        return self.layer_stride * 2 if self.dtype in ("f16", "bf16") else self.layer_stride * 4
+        return (
+            self.layer_stride * 2
+            if self.dtype in ("f16", "bf16")
+            else self.layer_stride * 4
+        )
 
 
 @dataclass(frozen=True)
@@ -219,7 +229,9 @@ class PlanCache:
         k = plan.kernel_key(name, kv_len)
         return self._kernel_desc.get(k)
 
-    def set_kernel_desc(self, plan: S600Plan, name: str, desc: Any, kv_len: int = 0) -> None:
+    def set_kernel_desc(
+        self, plan: S600Plan, name: str, desc: Any, kv_len: int = 0
+    ) -> None:
         self._kernel_desc[plan.kernel_key(name, kv_len)] = desc
 
     def clear(self) -> None:
@@ -231,7 +243,9 @@ class PlanCache:
 class KvBucketTable:
     """Maps ``kv_len`` to a kernel-descriptor bucket without re-tracing FX."""
 
-    def __init__(self, edges: Sequence[int] = (17, 64, 128, 256, 512, 1024, 2048, 4096)) -> None:
+    def __init__(
+        self, edges: Sequence[int] = (17, 64, 128, 256, 512, 1024, 2048, 4096)
+    ) -> None:
         self.edges = tuple(sorted(int(e) for e in edges))
 
     def bucket(self, kv_len: int) -> int:
@@ -249,6 +263,7 @@ class KvBucketTable:
 # ---------------------------------------------------------------------------
 # Qwen3 template plan (task-accounting + KV-address test bed)
 # ---------------------------------------------------------------------------
+
 
 # Corrected 2026-12 device-task accounting for Qwen3-0.6B decode:
 #   * TAE mm: 197 linear x 3 terms = 591 tasks (2-term: 394)
@@ -275,7 +290,16 @@ def build_qwen3_plan_template(
     fused_add_rmsnorm: bool = True,
     static_kv_write: bool = True,
     sdpa_extra: bool = True,
-    kv_bucket_edges: Optional[Sequence[int]] = (17, 64, 128, 256, 512, 1024, 2048, 4096),
+    kv_bucket_edges: Optional[Sequence[int]] = (
+        17,
+        64,
+        128,
+        256,
+        512,
+        1024,
+        2048,
+        4096,
+    ),
     phase: str = "decode",
     q_len: int = 1,
 ) -> S600Plan:
@@ -303,7 +327,10 @@ def build_qwen3_plan_template(
     plan.kv_bucket_edges = tuple(int(e) for e in (kv_bucket_edges or ()))
     lm_head_launches = max(1, tae_mm_launches % num_layers)
     mm_per_layer = (tae_mm_launches - lm_head_launches) // num_layers
-    if mm_per_layer < 0 or mm_per_layer * num_layers + lm_head_launches != tae_mm_launches:
+    if (
+        mm_per_layer < 0
+        or mm_per_layer * num_layers + lm_head_launches != tae_mm_launches
+    ):
         raise ValueError(
             f"tae_mm_launches={tae_mm_launches} cannot be split over {num_layers} layers"
         )
@@ -313,7 +340,9 @@ def build_qwen3_plan_template(
         ArgSlot("kv_len", "int", "i64", 2),
         ArgSlot("logits", "tensor", "f16", 3),
     ]
-    act_slot = plan.add_buffer(BufferSlot(0, "activation", (hidden,), "f16", hidden * 2))
+    act_slot = plan.add_buffer(
+        BufferSlot(0, "activation", (hidden,), "f16", hidden * 2)
+    )
     weight_slot = plan.add_buffer(BufferSlot(1, "weight", (hidden,), "f16", hidden * 2))
     plan.add_buffer(BufferSlot(2, "input", (1, q_len), "i64", q_len * 8))
     out_slot = plan.add_buffer(BufferSlot(3, "output", (1, q_len, 152064), "f16"))
@@ -346,66 +375,167 @@ def build_qwen3_plan_template(
         # carrying the full 3-term computation. `tae_mm_launches` counts these
         # launches, not the old per-term tasks.
         for i in range(n):
-            plan.add_task(Task("tae_mm_term", "tae_mm", (act_slot,), (act_slot,),
-                               scalars=(tae_mm_mode, i), note=note))
+            plan.add_task(
+                Task(
+                    "tae_mm_term",
+                    "tae_mm",
+                    (act_slot,),
+                    (act_slot,),
+                    scalars=(tae_mm_mode, i),
+                    note=note,
+                )
+            )
 
     for layer in range(num_layers):
         # 4 norms/layer: input, q_norm, k_norm, post-attention (all fused).
         for norm_i in range(4):
             if fused_rmsnorm:
-                plan.add_task(Task("rmsnorm", "s600.rmsnorm", (act_slot, weight_slot),
-                                   (act_slot,), scalars=(1e-6,),
-                                   note="add_rmsnorm" if (norm_i == 0 and fused_add_rmsnorm)
-                                   else f"norm{norm_i}"))
+                plan.add_task(
+                    Task(
+                        "rmsnorm",
+                        "s600.rmsnorm",
+                        (act_slot, weight_slot),
+                        (act_slot,),
+                        scalars=(1e-6,),
+                        note="add_rmsnorm"
+                        if (norm_i == 0 and fused_add_rmsnorm)
+                        else f"norm{norm_i}",
+                    )
+                )
             else:
                 # Existing 6-task VPU decomposition per norm: pow, mean, +eps,
                 # rsqrt, x*rsqrt, weight*out (the two f16<->f32 casts are host
                 # ops and are not counted as VPU tasks).
                 for step in range(6):
-                    plan.add_task(Task("vpu_norm_steps", "vpu", (act_slot,), (act_slot,),
-                                       note=f"norm{norm_i} step{step}"))
+                    plan.add_task(
+                        Task(
+                            "vpu_norm_steps",
+                            "vpu",
+                            (act_slot,),
+                            (act_slot,),
+                            note=f"norm{norm_i} step{step}",
+                        )
+                    )
         # Rowstack TAE launches for the 7 projections (k/v 1 launch, the
         # rest 2 launches in the default 394-launch schedule).
         add_mm_launches(mm_per_layer, f"layer{layer} rowstack")
         # RoPE q+k combined; optional KV append.
         if fused_rope:
-            plan.add_task(Task("rope", "s600.rope_kv", (act_slot,), (act_slot,),
-                               note=f"layer{layer}"))
+            plan.add_task(
+                Task(
+                    "rope",
+                    "s600.rope_kv",
+                    (act_slot,),
+                    (act_slot,),
+                    note=f"layer{layer}",
+                )
+            )
         if static_kv_write:
-            plan.add_task(Task("kv_write", "s600.kv_write", (act_slot,), (kv_slot,),
-                               scalars=(layer,), note="append k/v at kv_len"))
+            plan.add_task(
+                Task(
+                    "kv_write",
+                    "s600.kv_write",
+                    (act_slot,),
+                    (kv_slot,),
+                    scalars=(layer,),
+                    note="append k/v at kv_len",
+                )
+            )
         # Attention.
         if fused_attention:
-            plan.add_task(Task("sdpa", "s600.sdpa", (act_slot,), (act_slot,),
-                               note=f"layer{layer}"))
+            plan.add_task(
+                Task(
+                    "sdpa", "s600.sdpa", (act_slot,), (act_slot,), note=f"layer{layer}"
+                )
+            )
         else:
-            plan.add_task(Task("tae_bmm", "tae_bmm", (act_slot,), (act_slot,),
-                               scalars=("kv_len",), note="qk; kernel key bucketed by kv_len"))
-            plan.add_task(Task("softmax", "s600.softmax", (act_slot,), (act_slot,),
-                               scalars=("kv_len",), note="row softmax"))
-            plan.add_task(Task("tae_bmm", "tae_bmm", (act_slot,), (act_slot,),
-                               scalars=("kv_len",), note="pv; kernel key bucketed by kv_len"))
+            plan.add_task(
+                Task(
+                    "tae_bmm",
+                    "tae_bmm",
+                    (act_slot,),
+                    (act_slot,),
+                    scalars=("kv_len",),
+                    note="qk; kernel key bucketed by kv_len",
+                )
+            )
+            plan.add_task(
+                Task(
+                    "softmax",
+                    "s600.softmax",
+                    (act_slot,),
+                    (act_slot,),
+                    scalars=("kv_len",),
+                    note="row softmax",
+                )
+            )
+            plan.add_task(
+                Task(
+                    "tae_bmm",
+                    "tae_bmm",
+                    (act_slot,),
+                    (act_slot,),
+                    scalars=("kv_len",),
+                    note="pv; kernel key bucketed by kv_len",
+                )
+            )
             if sdpa_extra:
-                plan.add_task(Task("sdpa_extra", "vpu_scale_or_cast", (act_slot,), (act_slot,),
-                                   scalars=("kv_len",),
-                                   note="scale/cast; fold into rope/softmax if possible"))
+                plan.add_task(
+                    Task(
+                        "sdpa_extra",
+                        "vpu_scale_or_cast",
+                        (act_slot,),
+                        (act_slot,),
+                        scalars=("kv_len",),
+                        note="scale/cast; fold into rope/softmax if possible",
+                    )
+                )
         # SiLU-Mul (gate/up projections are already in the 7 linears above).
         if fused_silu_mul:
-            plan.add_task(Task("silu_mul", "s600.silu_mul", (act_slot, act_slot),
-                               (act_slot,), note=f"layer{layer}"))
+            plan.add_task(
+                Task(
+                    "silu_mul",
+                    "s600.silu_mul",
+                    (act_slot, act_slot),
+                    (act_slot,),
+                    note=f"layer{layer}",
+                )
+            )
         # Residual adds if not absorbed into add_rmsnorm.
         if not fused_add_rmsnorm:
             for _ in range(2):
-                plan.add_task(Task("residual", "vpu_add", (act_slot, act_slot),
-                                   (act_slot,), note="residual"))
+                plan.add_task(
+                    Task(
+                        "residual",
+                        "vpu_add",
+                        (act_slot, act_slot),
+                        (act_slot,),
+                        note="residual",
+                    )
+                )
     # final norm + lm_head (one linear = tae_terms tasks)
     if fused_rmsnorm:
-        plan.add_task(Task("rmsnorm", "s600.rmsnorm", (act_slot, weight_slot),
-                           (act_slot,), scalars=(1e-6,), note="final"))
+        plan.add_task(
+            Task(
+                "rmsnorm",
+                "s600.rmsnorm",
+                (act_slot, weight_slot),
+                (act_slot,),
+                scalars=(1e-6,),
+                note="final",
+            )
+        )
     else:
         for step in range(6):
-            plan.add_task(Task("vpu_norm_steps", "vpu", (act_slot,), (act_slot,),
-                               note=f"final step{step}"))
+            plan.add_task(
+                Task(
+                    "vpu_norm_steps",
+                    "vpu",
+                    (act_slot,),
+                    (act_slot,),
+                    note=f"final step{step}",
+                )
+            )
     add_mm_launches(lm_head_launches, "lm_head rowstack")
     # misc: cos/sin/arange/embedding (precomputed table -> a few tasks)
     for _ in range(8):
@@ -425,13 +555,20 @@ def build_qwen3_plan_template(
     }
     return plan
 
+
 if __name__ == "__main__":
     # CPU-only self test (no BPU needed).
     plan = build_qwen3_plan_template()
     kv = plan.buffers[4]
     assert kv.kv_offset(layer=0, kv_len=0) == kv.base
-    assert kv.kv_offset(layer=1, kv_len=0) - kv.kv_offset(layer=0, kv_len=0) == kv.layer_stride
-    assert kv.kv_offset(layer=0, kv_len=7) - kv.kv_offset(layer=0, kv_len=6) == kv.token_stride
+    assert (
+        kv.kv_offset(layer=1, kv_len=0) - kv.kv_offset(layer=0, kv_len=0)
+        == kv.layer_stride
+    )
+    assert (
+        kv.kv_offset(layer=0, kv_len=7) - kv.kv_offset(layer=0, kv_len=6)
+        == kv.token_stride
+    )
     c = plan.task_counts()
     assert c.get("tae_mm_term") == 394, c
     assert len(plan.tasks) == 711, (len(plan.tasks), c)

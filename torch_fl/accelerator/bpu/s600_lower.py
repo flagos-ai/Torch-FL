@@ -42,8 +42,19 @@ from .s600_plan import ArgSlot, BufferSlot, S600Plan, Task
 __all__ = ["lower_graph_to_plan"]
 
 _METADATA_METHODS = {
-    "view", "reshape", "transpose", "unsqueeze", "expand", "contiguous",
-    "slice", "select", "alias", "detach", "t", "permute", "squeeze",
+    "view",
+    "reshape",
+    "transpose",
+    "unsqueeze",
+    "expand",
+    "contiguous",
+    "slice",
+    "select",
+    "alias",
+    "detach",
+    "t",
+    "permute",
+    "squeeze",
 }
 _METADATA_FUNCS = {"getitem", "slice", "select", "alias", "detach", "view", "reshape"}
 
@@ -160,10 +171,16 @@ def lower_graph_to_plan(
         is_tensor = isinstance(ex, torch.Tensor) or ex is None
         if not is_tensor:
             # Symbolic dim / Python scalar placeholder: arg slot only.
-            add_arg(node.name, ph_index, "int" if not isinstance(ex, float) else "float")
+            add_arg(
+                node.name, ph_index, "int" if not isinstance(ex, float) else "float"
+            )
             ph_index += 1
             continue
-        is_param = "modules_" in node.name or node.name.startswith("l_args_") and "parameters" in node.name
+        is_param = (
+            "modules_" in node.name
+            or node.name.startswith("l_args_")
+            and "parameters" in node.name
+        )
         b = add_buffer(node, "weight" if is_param else "input")
         val_slot[node] = b
         add_arg(
@@ -186,7 +203,9 @@ def lower_graph_to_plan(
         if node.op == "call_module":
             # Not expected in the Dynamo graph; keep an explicit task.
             out = add_buffer(node)
-            plan.add_task(Task("call_module", str(node.target), input_slots(node), (out,)))
+            plan.add_task(
+                Task("call_module", str(node.target), input_slots(node), (out,))
+            )
             val_slot[node] = out
             continue
         if node.op not in ("call_function", "call_method"):
@@ -214,8 +233,16 @@ def lower_graph_to_plan(
             scalars: Tuple[Any, ...] = ()
             if name == "rmsnorm" and len(node.args) >= 3:
                 scalars = (node.args[2],)
-            plan.add_task(Task(name, f"s600.{name}", ins, (out,), scalars=scalars,
-                               note=f"lowered from {node.name}"))
+            plan.add_task(
+                Task(
+                    name,
+                    f"s600.{name}",
+                    ins,
+                    (out,),
+                    scalars=scalars,
+                    note=f"lowered from {node.name}",
+                )
+            )
             val_slot[node] = out
             continue
 
@@ -223,20 +250,60 @@ def lower_graph_to_plan(
             out = add_buffer(node)
             ins = input_slots(node)
             if fused_attention:
-                plan.add_task(Task("sdpa", "s600.sdpa", ins, (out,),
-                                   scalars=("kv_len",), note=f"fused sdpa {node.name}"))
+                plan.add_task(
+                    Task(
+                        "sdpa",
+                        "s600.sdpa",
+                        ins,
+                        (out,),
+                        scalars=("kv_len",),
+                        note=f"fused sdpa {node.name}",
+                    )
+                )
             else:
                 # Short-term SDPA: 2 TAE bmm + 1 VPU softmax + optional scale/cast.
                 qk_out = add_buffer(node, "activation")
                 sm_out = add_buffer(node, "activation")
-                plan.add_task(Task("tae_bmm", "tae_bmm", ins, (qk_out,),
-                                   scalars=("kv_len",), note=f"qk {node.name}"))
-                plan.add_task(Task("softmax", "s600.softmax", (qk_out,), (sm_out,),
-                                   scalars=("kv_len",), note=f"softmax {node.name}"))
-                plan.add_task(Task("tae_bmm", "tae_bmm", (sm_out,), (out,),
-                                   scalars=("kv_len",), note=f"pv {node.name}"))
-                plan.add_task(Task("sdpa_extra", "vpu_scale_or_cast", (out,), (out,),
-                                   scalars=("kv_len",), note=f"scale/cast {node.name}"))
+                plan.add_task(
+                    Task(
+                        "tae_bmm",
+                        "tae_bmm",
+                        ins,
+                        (qk_out,),
+                        scalars=("kv_len",),
+                        note=f"qk {node.name}",
+                    )
+                )
+                plan.add_task(
+                    Task(
+                        "softmax",
+                        "s600.softmax",
+                        (qk_out,),
+                        (sm_out,),
+                        scalars=("kv_len",),
+                        note=f"softmax {node.name}",
+                    )
+                )
+                plan.add_task(
+                    Task(
+                        "tae_bmm",
+                        "tae_bmm",
+                        (sm_out,),
+                        (out,),
+                        scalars=("kv_len",),
+                        note=f"pv {node.name}",
+                    )
+                )
+                plan.add_task(
+                    Task(
+                        "sdpa_extra",
+                        "vpu_scale_or_cast",
+                        (out,),
+                        (out,),
+                        scalars=("kv_len",),
+                        note=f"scale/cast {node.name}",
+                    )
+                )
             val_slot[node] = out
             continue
 
@@ -245,9 +312,16 @@ def lower_graph_to_plan(
             out = add_buffer(node)
             ins = input_slots(node)
             for launch in range(max(1, rowstack_launches_per_linear)):
-                plan.add_task(Task("tae_mm_term", "tae_mm", ins, (out,),
-                                   scalars=("rowstack", launch),
-                                   note=f"linear {node.name} launch {launch}"))
+                plan.add_task(
+                    Task(
+                        "tae_mm_term",
+                        "tae_mm",
+                        ins,
+                        (out,),
+                        scalars=("rowstack", launch),
+                        note=f"linear {node.name} launch {launch}",
+                    )
+                )
             val_slot[node] = out
             continue
 
@@ -261,30 +335,65 @@ def lower_graph_to_plan(
                 "_to_copy": "host_cast",
                 "copy_": "host_copy",
             }[name]
-            plan.add_task(Task(kind, kind, input_slots(node), (out,),
-                               note=f"{name} {node.name}"))
+            plan.add_task(
+                Task(kind, kind, input_slots(node), (out,), note=f"{name} {node.name}")
+            )
             val_slot[node] = out
             continue
 
-        if name in ("embedding", "arange", "tensor", "ones", "zeros", "full",
-                    "tril", "where", "cos", "sin", "le", "float", "item"):
+        if name in (
+            "embedding",
+            "arange",
+            "tensor",
+            "ones",
+            "zeros",
+            "full",
+            "tril",
+            "where",
+            "cos",
+            "sin",
+            "le",
+            "float",
+            "item",
+        ):
             out = add_buffer(node)
-            plan.add_task(Task("misc", f"host_{name}", input_slots(node), (out,),
-                               note=f"{name} {node.name}"))
+            plan.add_task(
+                Task(
+                    "misc",
+                    f"host_{name}",
+                    input_slots(node),
+                    (out,),
+                    note=f"{name} {node.name}",
+                )
+            )
             val_slot[node] = out
             continue
 
         if name == "add":
             out = add_buffer(node)
-            plan.add_task(Task("residual", "vpu_add", input_slots(node), (out,),
-                               note=f"add {node.name}"))
+            plan.add_task(
+                Task(
+                    "residual",
+                    "vpu_add",
+                    input_slots(node),
+                    (out,),
+                    note=f"add {node.name}",
+                )
+            )
             val_slot[node] = out
             continue
 
         if name in ("mul", "neg", "pow", "mean", "rsqrt", "silu", "mul_scalar"):
             out = add_buffer(node)
-            plan.add_task(Task(f"vpu_{name}", f"vpu_{name}", input_slots(node), (out,),
-                               note=f"{name} {node.name}"))
+            plan.add_task(
+                Task(
+                    f"vpu_{name}",
+                    f"vpu_{name}",
+                    input_slots(node),
+                    (out,),
+                    note=f"{name} {node.name}",
+                )
+            )
             val_slot[node] = out
             continue
 
@@ -293,13 +402,21 @@ def lower_graph_to_plan(
 
         # Unknown op: keep it as an explicit vpu task rather than dropping it.
         out = add_buffer(node)
-        plan.add_task(Task("vpu_unknown", name, input_slots(node), (out,),
-                           note=f"unknown {node.name}"))
+        plan.add_task(
+            Task(
+                "vpu_unknown",
+                name,
+                input_slots(node),
+                (out,),
+                note=f"unknown {node.name}",
+            )
+        )
         val_slot[node] = out
 
     # Output node.
     out_node = next((n for n in gm.graph.nodes if n.op == "output"), None)
     if out_node is not None and out_node.args:
+
         def collect(x):
             if isinstance(x, torch.fx.Node):
                 s = val_slot.get(x)
@@ -308,15 +425,18 @@ def lower_graph_to_plan(
             elif isinstance(x, (tuple, list)):
                 for y in x:
                     collect(y)
+
         collect(out_node.args[0])
     plan.outputs = tuple(output_slots)
-    plan.consts.update({
-        "rowstack_launches_per_linear": rowstack_launches_per_linear,
-        "fused_attention": fused_attention,
-        "static_kv_write": static_kv_write,
-        "combine_rope_qk": combine_rope_qk,
-        "graph_nodes": len(list(gm.graph.nodes)),
-        "buffer_slots": len(plan.buffers),
-        "arg_slots": len(plan.argslots),
-    })
+    plan.consts.update(
+        {
+            "rowstack_launches_per_linear": rowstack_launches_per_linear,
+            "fused_attention": fused_attention,
+            "static_kv_write": static_kv_write,
+            "combine_rope_qk": combine_rope_qk,
+            "graph_nodes": len(list(gm.graph.nodes)),
+            "buffer_slots": len(plan.buffers),
+            "arg_slots": len(plan.argslots),
+        }
+    )
     return plan

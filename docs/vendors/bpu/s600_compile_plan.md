@@ -69,8 +69,9 @@ decode 2906 nodes (placeholders 456/512, call_function 714/659, call_method
 * call_method: `mul`369, `to`229, `add`228, **`item`143**, `pow`113, `mean`113,
   `transpose`112, `reshape`112, `view`84, `unsqueeze`57, `expand`57, `neg`56,
   `contiguous`56, `le`1, `float`1, `cos`1, `sin`1.
-* **All 143 `.item()` calls are parameter constants** (variance_epsilon / scaling /
-  attention_scaling / norm_type) and have all been folded.
+* The original trace treated 143 `.item()` calls (variance_epsilon / scaling /
+  attention_scaling / norm_type) as constants. The backend now keeps reads of
+  mutable placeholders in the graph: a stable address is not a value guard.
 * TorchDispatch (decode 1 token): 3387 calls, of which 1490 are pure metadata
   (view505, _unsafe_view253, t197, expand168, transpose140, unsqueeze114,
   slice112, alias1), leaving ~1893 ops; of those host/memcpy ~540 and device tasks ~1356
@@ -1242,7 +1243,9 @@ This step's `_s600_runtime_stats()`: `ntasks=900`, `task_evictions=402`,
   * `FLAGOS_S600_BATCH_CORES=4`
   * `FLAGOS_S600_RUNTIME_RESET=1`
   * `FLAGOS_S600_PREFILL_OWN=1`, `FLAGOS_S600_PREFILL_MULTI=0`
-  * `FLAGOS_S600_PREFILL_EXEC=1` (compiled prefill goes through the executor)
+  * `FLAGOS_S600_PREFILL_EXEC=1` (eligible cache-free 16-token prompts only;
+    each compiled entry owns its executor, resets per prompt and snapshots
+    outputs. Continuations with supplied KV tensors run through the graph.)
   * `FLAGOS_S600_ASYNC=0` (decode sync path; runtime in-flight cap 56/ctx)
   * VPU bmm disabled by default: `FLAGOS_S600_ALLOW_VPU_BMM` unset (matrix ops must use TAE)
 - **Known limits**: f16 rope bit-exact; own rmsnorm 1-ulp; qknorm rows=16 near-zero
