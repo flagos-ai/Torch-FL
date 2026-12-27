@@ -37,6 +37,38 @@ at::Tensor Workspace(uint64_t bytes) {
                    at::TensorOptions().device(at::kPrivateUse1).dtype(at::kByte));
 }
 
+bool IsCapturing(uint64_t stream) {
+  aclmdlRICaptureStatus status;
+  aclmdlRI model = nullptr;
+  const auto result = aclmdlRICaptureGetInfo(reinterpret_cast<aclrtStream>(stream), &status, &model);
+  if (result != ACL_SUCCESS)
+    throw std::runtime_error("Ascend stream capture query failed: " + std::to_string(result));
+  return status != ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+}
+
+at::Tensor InitializeLocks(uint64_t count, int64_t value, uint64_t stream) {
+  if (!count) return {};
+  const auto bytes = CheckedProduct(count, sizeof(int64_t));
+  auto locks = Workspace(bytes);
+  auto* dst = locks.mutable_data_ptr();
+  // Capture the initialization before the kernel so every replay resets its
+  // locks. An eager H2D copy from temporary host storage cannot do that.
+  const auto byte = static_cast<uint8_t>(value);
+  if (static_cast<uint64_t>(value) == byte * UINT64_C(0x0101010101010101)) {
+    const auto status = aclrtMemsetAsync(dst, bytes, byte, bytes,
+                                        reinterpret_cast<aclrtStream>(stream));
+    if (status != ACL_SUCCESS)
+      throw std::runtime_error("Ascend aclrtMemsetAsync failed: " + std::to_string(status));
+    return locks;
+  }
+  // Do not truncate a non-uniform int64 to the low byte.
+  if (IsCapturing(stream))
+    throw std::runtime_error("Ascend graph capture requires a byte-repeated lock_init_value");
+  std::vector<int64_t> initial(count, value);
+  Check(rtMemcpy(dst, bytes, initial.data(), bytes, RT_MEMCPY_HOST_TO_DEVICE));
+  return locks;
+}
+
 class AscendKernel final : public Kernel {
  public:
   explicit AscendKernel(py::handle metadata)
@@ -67,12 +99,7 @@ class AscendKernel final : public Kernel {
     const auto count = CheckedProduct(CheckedProduct(launch.grid[0], launch.grid[1]), launch.grid[2]);
     if (count > UINT32_MAX) throw std::overflow_error("Ascend block count exceeds uint32");
     auto workspace = Workspace(CheckedProduct(workspace_, count));
-    auto locks = Workspace(CheckedProduct(locks_, sizeof(int64_t)));
-    if (locks_) {
-      std::vector<int64_t> initial(locks_, lock_value_);
-      Check(rtMemcpy(locks.mutable_data_ptr(), initial.size() * sizeof(int64_t),
-                     initial.data(), initial.size() * sizeof(int64_t), RT_MEMCPY_HOST_TO_DEVICE));
-    }
+    auto locks = InitializeLocks(locks_, lock_value_, launch.stream);
     uint64_t ffts = 0;
     if (ffts_) {
       uint32_t length = 0;
@@ -105,15 +132,6 @@ class AscendKernel final : public Kernel {
   uint64_t workspace_, locks_;
   int64_t lock_value_;
 };
-
-bool IsCapturing(uint64_t stream) {
-  aclmdlRICaptureStatus status;
-  aclmdlRI model = nullptr;
-  const auto result = aclmdlRICaptureGetInfo(reinterpret_cast<aclrtStream>(stream), &status, &model);
-  if (result != ACL_SUCCESS)
-    throw std::runtime_error("Ascend stream capture query failed: " + std::to_string(result));
-  return status != ACL_MODEL_RI_CAPTURE_STATUS_NONE;
-}
 
 const Api api{
     kAbiVersion, sizeof(Api), "ascend", "npu", GlobalScratch | StreamCaptureQuery, 512,
