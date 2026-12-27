@@ -49,7 +49,13 @@ inline XPUStream GetCurrentXpuStream() {
 // single exterior-linkage definition in stream.cc -- an `inline` function-local
 // static would give each shared object its own copy under
 // -fvisibility=hidden.
-FLAGOS_EXPORT void DrainDefaultXpuStreams();
+//
+// Each stream is waited on with its owner device current, and the caller's
+// original current device is restored even when a wait fails. A failed switch or
+// wait must abort the transfer.
+FLAGOS_EXPORT Error_t DrainDefaultXpuStreams();
+
+Error_t SynchronizeXpuDevice(int device);
 
 } // namespace at::native::flagos::kunlunxin
 

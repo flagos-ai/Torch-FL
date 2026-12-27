@@ -19,17 +19,88 @@
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.8%2B-blue.svg)](https://www.python.org/downloads/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.10.x-orange.svg)](https://pytorch.org/)
-[![CI](https://github.com/flagos-ai/PyTorch-Plugin-FL/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/flagos-ai/PyTorch-Plugin-FL/actions/workflows/ci.yml?query=branch%3Amain)
+[![CI](https://github.com/flagos-ai/Torch-FL/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/flagos-ai/Torch-FL/actions/workflows/ci.yml?query=branch%3Amain)
 
-[文档](docs/) · [安装](docs/getting-started/installation.md) · [快速开始](docs/getting-started/quickstart.md) · [兼容性](docs/reference/compatibility.md) · [English](README.md)
+**用同一个 PyTorch 设备类型，在 13 个加速器平台上开发。**
 
-FlagOS 软件栈的 PyTorch 设备插件。torch-fl 对外提供统一的 `flagos` 设备，并在可复用原生内核、可移植编译器内核、厂商原生实现和显式 CPU 回退之间路由算子。
+[安装](docs/getting-started/installation.md) · [快速开始](#快速开始) · [硬件支持](#硬件支持) · [原生 Host](#实验性-flaggems-原生-host) · [文档](docs/) · [English](README.md)
 
-## 概览
+## 什么是 FlagOS 设备？
 
-不同加速器厂商提供的运行时、编译器栈和 PyTorch 集成方式各不相同。torch-fl 通过统一的运行时和算子路由层屏蔽这些差异，提供符合 PyTorch 使用习惯的设备接口。
+FlagOS 是面向多种硬件架构的开源 AI 系统软件栈。**FlagOS 设备（`flagos`）** 是它为 PyTorch 提供的统一设备抽象。
 
-用户只需使用标准 PyTorch API 和 `flagos` 设备。插件根据平台能力和配置为每个算子选择内核实现，无需将不同厂商暴露为不同设备名称，也无需在迁移加速器时修改工作负载。
+通过 torch-fl，开发者可以在标准 PyTorch API 中统一使用 `device="flagos"`。FlagOS 负责处理底层硬件差异。只要目标平台支持相应的工作负载，同一份 PyTorch 代码就能直接运行，无需针对不同厂商修改。
+
+已适配的平台包括 NVIDIA、华为昇腾、沐曦、海光、平头哥 PPU、昆仑芯、燧原、摩尔线程、清微智能、天数智芯、寒武纪、Apple Silicon 和地平线 BPU。各平台支持程度不同，详见[硬件支持](#硬件支持)和[兼容性矩阵](docs/reference/compatibility.md)。
+
+![PyTorch 通过 flagos 统一访问 13 个平台](docs/assets/flagos-device.svg)
+
+在 Eager 模式下，torch-fl [逐个算子选择执行路径](docs/architecture/)。同一个模型可以同时使用 FlagGems 和厂商内核。地平线 BPU 仅支持[图编译](docs/vendors/bpu/installation.md)。
+
+## 快速开始
+
+按[安装指南](docs/getting-started/installation.md)为目标平台安装 torch-fl 和匹配的 PyTorch 2.10.x。在支持 Eager 的设备上，运行一次矩阵乘法和 ReLU，核对输出。
+
+```python
+import torch
+import torch_fl
+
+x = torch.tensor([[1., -2.], [3., 4.]], device="flagos:0")
+y = torch.relu(x @ x)
+print(y.cpu().tolist())  # [[0.0, 0.0], [15.0, 10.0]]
+```
+
+查看[设备查询、切换与同步示例](docs/getting-started/quickstart.md)。地平线 BPU 仅支持图编译，请使用 [BPU 指南](docs/vendors/bpu/installation.md)。
+
+## 近期新增能力
+
+| 任务 | 适用平台 | 使用方法 |
+|---|---|---|
+| 捕获并重放确定性推理 | 华为昇腾 | [ACLGraph](docs/getting-started/quickstart.md#aclgraph-on-ascend) 在指定流上捕获前向计算 |
+| 重放固定的 GPU 操作 | NVIDIA、平头哥 PPU 的 Native Host 构建 | [CUDAGraph](docs/getting-started/quickstart.md#cuda-graphs-on-native-host) 支持在 CPU 版 PyTorch 环境中捕获和重放 |
+| 复用推理权重和处理位置信息 | 华为昇腾 | [BF16 权重预打包](docs/vendors/ascend/installation.md#packed-bf16-projection)与[旋转位置编码](docs/vendors/ascend/installation.md#rotary-position-embedding) |
+
+## 能力
+
+torch-fl 在项目层面提供以下能力：
+
+- PyTorch eager 张量操作和设备管理
+- Autograd 与模型训练
+- `torch.compile` 集成
+- 通过 `ProcessGroupFlagOS` 支持分布式集合通信和 DDP
+- `torch.profiler` 集成
+- FlagGems/Triton 算子集成
+- 基于 Triton TLE 和 FlagTree 的 [FP8 软件缩放矩阵乘法](docs/reference/dtype-support.md#software-low-precision-gemm)
+- 在 PyTorch 语义允许时，为未覆盖操作提供显式 CPU 回退
+
+各平台的能力可用性和验证状态并不相同。某项功能存在于 torch-fl 代码库中，并不代表每个平台都已实现或验证该功能。平台详情请参阅[兼容性矩阵](docs/reference/compatibility.md)。
+
+## 硬件支持
+
+| 平台 | 执行路径 | 已验证能力 | 状态 | 指南 |
+|---|---|---|---|---|
+| NVIDIA CUDA | FlagGems，可选原生精度路径 | Eager、autograd、分布式（FlagCX/NCCL）、profiler（CUPTI）、FlagGems（Python + C++） | **稳定** | [CUDA](docs/vendors/cuda/installation.md) |
+| MetaX | FlagGems，可选实验性原生 Host 精度路径 | Eager、autograd | **稳定** | [MetaX](docs/vendors/metax/installation.md) |
+| Ascend | 原生 ACLNN 后端，通过 FlagTree（Triton 3.5）使用 FlagGems | Eager、autograd、RNG 套件 | **Beta** | [Ascend](docs/vendors/ascend/installation.md) |
+| 平头哥 PPU | 基于 PPU SDK 运行时的 FlagGems | Eager、autograd | **实验性** | [PPU](docs/vendors/ppu/installation.md) |
+| 海光 DCU | FlagGems，支持可选的 HCU 原生精度路径 | Eager、autograd、FP16/BF16 AMP、profiler | **Beta** | [DCU](docs/vendors/dcu/installation.md) |
+| 昆仑芯 Kunlunxin（P800） | 基于厂商 xdnn 算子库的原生 XPU 后端 | Eager、autograd | **实验性** | [Kunlunxin](docs/vendors/kunlunxin/installation.md) |
+| 燧原 GCU | 原生 topsaten 后端，未路由及 int64 算子使用 CPU 回退 | Eager | **实验性** | [GCU](docs/vendors/gcu/installation.md) |
+| 摩尔线程 MUSA | FlagGems 优先的 Triton 内核，原生 mudnn 回退，未路由算子使用 CPU 回退 | Eager、FP16/BF16 AMP | **实验性** | [MUSA](docs/vendors/musa/installation.md) |
+| 地平线 BPU | 无 eager 内核；通过 hbdk4 使用 `torch.compile` 图执行路径 | 仅图编译 | **仅运行时** | [BPU](docs/vendors/bpu/installation.md) |
+| 清微智能 | 基于 Kuiper TX 运行时的 FlagGems-primary；无厂商原生算子库 | Eager（FlagGems 路由）、RNG（主机抽样内核）、Qwen-Image-2.1 旋转位置编码 | **实验性** | [TsingMicro](docs/vendors/tsingmicro/installation.md) |
+| 天数智芯 BI-V150 | FlagGems 优先，辅以 CoreX 原生内核 | Eager | **实验性** | [Iluvatar](docs/vendors/iluvatar/installation.md) |
+| 寒武纪 MLU | FlagGems 优先，辅以 CNNL 原生内核 | 暂无公开验证结果 | **实验性** | — |
+| Apple Silicon (MPS) | Metal / MPSGraph | 部分 Eager 算子 | **实验性** | [MPS](docs/vendors/mps/installation.md) |
+
+**状态定义：**
+
+- **稳定**：关键路径持续接受测试，并已记录受支持的版本组合。
+- **Beta**：主要路径已经验证，但覆盖范围、打包或发布流程尚未稳定。
+- **实验性**：已在特定配置、模型或硬件环境中完成验证；接口或构建流程仍可能变化。
+- **仅运行时**：已提供设备运行时支持，但该平台不是通用 eager 算子后端。
+
+Eager 执行、训练、编译、分布式、profiler、FlagGems 等能力的详细拆分以及真实硬件验证结果，请参阅[兼容性矩阵](docs/reference/compatibility.md)。
 
 ## 设计理念
 
@@ -49,67 +120,13 @@ torch-fl 遵循五项原则：
 
 torch-fl 主要支持三类算子执行策略：
 
+- **跨芯片可移植内核**：FlagGems 内核使用 Triton 编写，经 FlagTree 或其他兼容的编译器后端编译，可在多种加速器架构上复用，无需针对不同硬件重写。
+
 - **厂商原生内核**：直接调用厂商运行时和算子库（ACLNN、mudnn、topsaten），由插件生成对应厂商 C/C++ API 的绑定代码。
 
-- **兼容性 boxing**：当厂商栈提供可与 PrivateUse1 共存的独立 PyTorch dispatch key 时，以零拷贝方式转换张量元数据。CUDA boxing 通过外部 `libtorch_cuda.so` 复用厂商的 CUDA-ABI 内核。它是**可选**路径（`FLAGOS_BUILD_BOXING=1`）：所有 CUDA-ABI 平台默认构建 FlagGems-primary 的 wheel，不编译 boxing 内核，也不打包厂商 libtorch。
+- **CPU 回退**：由 CPU 执行当前配置中没有加速路由的算子。
 
-- **可移植编译器内核**：使用 Triton 或兼容编译器后端生成的 FlagGems 内核，在多个加速器系列之间复用，无需逐平台重写。
-
-同一平台可以组合多种执行路径。这些路径属于内部实现策略，而不是用户选择的产品等级。
-
-## 架构
-
-```text
-PyTorch API
-    |
-flagos 设备（PrivateUse1）
-    |
-设备运行时 + 按算子路由
-    |
-FlagGems/编译器内核 | 兼容性 boxing | 厂商原生内核 | CPU 回退
-    |
-加速器运行时
-```
-
-上图为概念架构。组件设计、dispatch 内部机制、分布式集合通信、编译集成和 profiler 设计详见 [docs/architecture/](docs/architecture/)。
-
-## 能力
-
-torch-fl 在项目层面提供以下能力：
-
-- PyTorch eager 张量操作和设备管理
-- Autograd 与模型训练
-- `torch.compile` 集成
-- 通过 `ProcessGroupFlagOS` 支持分布式集合通信和 DDP
-- `torch.profiler` 集成
-- FlagGems/Triton 算子集成
-- 在 PyTorch 语义允许时，为未覆盖操作提供显式 CPU 回退
-
-各平台的能力可用性和验证状态并不相同。某项功能存在于 torch-fl 代码库中，并不代表每个平台都已实现或验证该功能。平台详情请参阅[兼容性矩阵](docs/reference/compatibility.md)。
-
-## 硬件支持
-
-| 平台 | 执行路径 | 已验证能力 | 状态 | 指南 |
-|---|---|---|---|---|
-| NVIDIA CUDA | FlagGems-primary；基于外部 `libtorch_cuda.so` 的 CUDA boxing 为可选 | Eager、autograd、分布式（FlagCX/NCCL）、profiler（CUPTI）、FlagGems（Python + C++） | **稳定** | [CUDA](docs/vendors/cuda/installation.md) |
-| MetaX | FlagGems-primary；通过 cu-bridge 的 CUDA boxing 为可选，MetaX 原生内核已退役 | Eager、autograd | **稳定** | [MetaX](docs/vendors/metax/installation.md) |
-| Ascend | 原生 ACLNN 后端，通过 FlagTree（Triton 3.5）使用 FlagGems | Eager、autograd、RNG 套件 | **Beta** | [Ascend](docs/vendors/ascend/installation.md) |
-| PPU | FlagGems-primary；针对 PPU CUDA 13 兼容 SDK 的 CUDA boxing 为可选 | Eager、autograd | **实验性** | [PPU](docs/vendors/ppu/installation.md) |
-| 海光 DCU | FlagGems-primary；基于 hipify DTK torch 的 CUDA boxing 为可选 | Eager、autograd、profiler | **Beta** | [DCU](docs/vendors/dcu/installation.md) |
-| 昆仑芯 Kunlunxin（P800） | 基于厂商 xdnn 算子库的原生 XPU 后端 | Eager、autograd | **实验性** | [Kunlunxin](docs/vendors/kunlunxin/installation.md) |
-| 燧原 GCU | 原生 topsaten 后端，未路由及 int64 算子使用 CPU 回退 | Eager | **实验性** | [GCU](docs/vendors/gcu/installation.md) |
-| 摩尔线程 MUSA | FlagGems 优先的 Triton 内核，原生 mudnn 回退，未路由算子使用 CPU 回退 | Eager、FP16/BF16 AMP | **实验性** | [MUSA](docs/vendors/musa/installation.md) |
-| 地平线 BPU | 无 eager 内核；通过 hbdk4 使用 `torch.compile` 图执行路径 | 仅图编译 | **仅运行时** | [BPU](docs/vendors/bpu/installation.md) |
-| 清微智能 | 基于 Kuiper TX 运行时的 FlagGems-primary；无厂商原生算子库 | Eager（FlagGems 路由）、RNG（主机抽样内核）、Qwen-Image-2.1 旋转位置编码 | **实验性** | [TsingMicro](docs/vendors/tsingmicro/installation.md) |
-
-**状态定义：**
-
-- **稳定**：关键路径持续接受测试，并已记录受支持的版本组合。
-- **Beta**：主要路径已经验证，但覆盖范围、打包或发布流程尚未稳定。
-- **实验性**：已在特定配置、模型或硬件环境中完成验证；接口或构建流程仍可能变化。
-- **仅运行时**：已提供设备运行时支持，但该平台不是通用 eager 算子后端。
-
-Eager 执行、训练、编译、分布式、profiler、FlagGems 等能力的详细拆分以及真实硬件验证结果，请参阅[兼容性矩阵](docs/reference/compatibility.md)。
+同一平台可以按算子组合多种执行路径。
 
 ## 兼容性
 
@@ -128,27 +145,11 @@ torch-fl 根据 PyTorch 内部 ATen 算子注册表生成原生绑定。这些�
 
 厂商 SDK、CUDA toolkit 及其他平台特定版本要求记录在各平台安装指南中。
 
-## 快速开始
+## 实验性 FlagGems 原生 Host
 
-先在[安装指南](docs/getting-started/installation.md)中选择平台，然后运行：
+各后端的构建方式、验证结果和限制见英文版对应小节。
 
-```python
-import torch
-import torch_fl
-
-# 在 flagos 设备上创建张量
-x = torch.randn(4, 4, device="flagos:0")
-
-# 操作会路由到适合当前平台的内核
-y = torch.relu(x @ x)
-
-# 将结果移回 CPU
-print(y.cpu())
-```
-
-算子具体路由到 FlagGems、厂商内核、兼容性 boxing 或 CPU 回退，由平台检测和运行时配置决定。以上代码在所有受支持加速器上保持不变。
-
-设备查询、同步和多设备用法请参阅[快速开始指南](docs/getting-started/quickstart.md)。
+[NVIDIA](README.md#nvidia) · [平头哥](README.md#t-head-ppu) · [海光](README.md#hygon) · [沐曦](README.md#metax) · [华为昇腾](README.md#huawei-ascend) · [燧原](README.md#enflame) · [Apple Silicon](README.md#apple-silicon)
 
 ## 文档
 
@@ -179,6 +180,9 @@ print(y.cpu())
 - [燧原 GCU](docs/vendors/gcu/installation.md)
 - [摩尔线程 MUSA](docs/vendors/musa/installation.md)
 - [地平线 BPU](docs/vendors/bpu/installation.md)
+- [清微智能](docs/vendors/tsingmicro/installation.md)
+- [天数智芯 BI-V150](docs/vendors/iluvatar/installation.md)
+- [Apple Silicon (MPS)](docs/vendors/mps/installation.md)
 
 ## 参与贡献
 

@@ -32,6 +32,11 @@ import sys
 import torch
 import torch_fl  # noqa: F401
 
+from backend_conf import (
+    _OVERRIDE_UNSERVED,
+    override_is_logged,
+)
+
 
 DEVICE = "flagos:0"
 
@@ -133,6 +138,8 @@ class TestLeDispatch:
 
     @pytest.mark.flaggems_python
     def test_dispatch_log_flaggems_python(self):
+        if not override_is_logged("le.Tensor", "flaggems_python"):
+            pytest.skip(_OVERRIDE_UNSERVED)
         result = _run_subprocess(
             {
                 "FLAGOS_LOG": "dispatch",
@@ -141,14 +148,6 @@ class TestLeDispatch:
             check=False,
         )
         assert "[flagos dispatch] le.Tensor -> flagos_python" in result.stderr
-
-    @pytest.mark.cuda
-    def test_dispatch_log_cuda_override(self):
-        result = _run_subprocess(
-            {"FLAGOS_LOG": "dispatch", "FLAGOS_OP_le__Tensor": "cuda"}
-        )
-        assert result.returncode == 0, f"Failed:\n{result.stderr}"
-        assert "[flagos dispatch] le.Tensor -> boxing" in result.stderr
 
 
 class TestLeAscendDispatch:

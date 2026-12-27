@@ -141,10 +141,13 @@ jobs:
     name: Build wheel (${{ matrix.platform }})
     if: needs.guard.outputs.publish == 'true'
     needs: guard
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
-        platform: [ascend, cuda, dcu, gcu, metax, musa, ppu]
+        platform: [ascend, nvidia, hygon, enflame, metax, mthreads, thead]
     uses: ./.github/workflows/build-wheel.yml
     with:
       platform: ${{ matrix.platform }}

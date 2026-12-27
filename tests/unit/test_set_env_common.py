@@ -21,11 +21,11 @@ and was easy to miss. They now live in `.github/scripts/lib/set_env_common.sh`,
 which every script sources. This keeps it that way: the library defines them,
 no script redefines them, and every script sources the library.
 
-Pure text: the scripts cannot be executed here (they provision vendor
-environments), but the wiring is fully visible in their source.
+Checks the shared wiring and exercises bootstrap paths with stubbed commands.
 """
 
 import re
+import subprocess
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -108,8 +108,8 @@ def test_every_script_calls_the_common_phases():
 
     install_flagcx is defined for the platforms whose hook installs a published
     FlagCX wheel, which is not every one of them, so it is not asserted here.
-    FlagTree is absent on MPS, which has no Metal Triton build. Iluvatar keeps
-    CPU torch in its image but can replace the compiler cohort through a helper
+    FlagTree is absent on MPS, which has no Metal Triton build. Iluvatar installs
+    CPU torch on a cold start and replaces the compiler cohort through a helper
     that delegates installation to the common phases. build_flagos_inplace runs
     only at the build stage, however, so only a hook that calls it there can
     avoid compiling an extension during integration.
@@ -129,8 +129,11 @@ def test_every_script_calls_the_common_phases():
                 re.M,
             ), "set_env_apple.sh: build_flagos_inplace must be gated on build"
         elif script.name == "set_env_iluvatar.sh":
-            assert not re.search(r"^[ \t]*install_cpu_torch\b", text, re.M)
-            for phase in ("install_flagtree", "build_flagos_inplace"):
+            for phase in (
+                "install_cpu_torch",
+                "install_flagtree",
+                "build_flagos_inplace",
+            ):
                 phase_text = (
                     (SCRIPTS_DIR / "lib/iluvatar_packages.sh").read_text()
                     if phase == "install_flagtree"
@@ -179,3 +182,128 @@ def test_every_local_in_the_library_is_initialized():
                     f"{name}: `local {variable}` has no initializer and is not a "
                     f"for-loop variable; under `set -u` bash 5 fails on it"
                 )
+
+
+def _library_function(name: str) -> str:
+    text = LIB.read_text(encoding="utf-8")
+    match = re.search(rf"^{name}\(\) \{{\n(.*?)^\}}", text, re.M | re.S)
+    assert match, f"{name} is not defined in {LIB}"
+    return match.group(1)
+
+
+def test_the_shared_wheel_installs_probe_the_unproxied_route():
+    """Both flagos-pypi installs route around a proxy that refuses the CONNECT.
+
+    resource.flagos.net is not on every vendor pod's proxy allowlist, and the
+    refused CONNECT surfaces as a tunnel 503 that pip retries for 35 minutes
+    before reporting it as a missing wheel (PRs #712/#705/#708). The probe used
+    to be wired only in the PPU and Iluvatar hooks, so the other seven platforms
+    hit that wall; putting it in the shared installs covers every platform.
+    """
+    assert "prefer_direct_route" in _library_function("install_flagtree")
+    assert "prefer_direct_route" in _library_function("install_flag_gems")
+
+    # The probe has to be resolved before the library that calls it is sourced.
+    # Match the `source` lines themselves: the files are also named in comments
+    # above, which is not where the ordering matters.
+    runner = (SCRIPTS_DIR / "set_env.sh").read_text(encoding="utf-8")
+    route = re.search(r'^source .*lib/proxy_route\.sh"$', runner, re.M)
+    common = re.search(r'^source .*lib/set_env_common\.sh"$', runner, re.M)
+    assert route and common
+    assert route.start() < common.start()
+
+
+def test_a_refused_proxy_tunnel_is_not_retried(tmp_path):
+    """A proxy that declines the CONNECT cannot clear inside a job.
+
+    It is distinguishable from a recoverable index 5xx: the request never
+    reached the index, so retrying asks the same closed door ten times per round
+    for five rounds. Measured at 35 minutes per affected lane.
+    """
+    tunnel = tmp_path / "tunnel.log"
+    tunnel.write_text(
+        "WARNING: Retrying (Retry(total=9)) after connection broken by "
+        "'OSError('Tunnel connection failed: 503 Service Unavailable')': "
+        "/repository/flagos-pypi-hosted/simple/flagtree/\n"
+    )
+    recoverable = tmp_path / "502.log"
+    recoverable.write_text(
+        "ERROR: Could not find a version that satisfies the requirement x\n"
+        "ERROR: No matching distribution found for x\n"
+    )
+
+    script = f"""
+set -euo pipefail
+source "{LIB}"
+pip_error_is_permanent "$1"
+"""
+    assert subprocess.run(["bash", "-c", script, "_", str(tunnel)]).returncode == 0
+    assert subprocess.run(["bash", "-c", script, "_", str(recoverable)]).returncode != 0
+
+    reason = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'set -euo pipefail; source "{LIB}"; pip_permanent_error_reason "$1"',
+            "_",
+            str(tunnel),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert "Tunnel connection failed: 503" in reason
+    assert "allowlist" in reason
+
+
+def test_enflame_seeds_a_venv_when_ensurepip_is_missing(tmp_path):
+    hook = (HOOKS_DIR / "set_env_enflame.sh").read_text(encoding="utf-8")
+    start = hook.index("\nPREBUILT_VENV=")
+    stop = hook.index('\nif [[ "$VENV_ROOT" != "$PREBUILT_VENV" ]]; then', start)
+    prepare_venv = hook[start:stop]
+    script = r"""
+source "$1"
+export TORCH_FL_VENV_ROOT="$2/venv"
+export PYTHONPATH=/vendor/site-packages
+VENDOR_PYTHON=vendor_python
+PIP_INDEX_URL_ARG=https://pypi.example.test/simple
+
+vendor_python() {
+  [[ -z "$PYTHONPATH" && "$PYTHONNOUSERSITE" == 1 ]] || return 1
+  case "$*" in
+    "-m venv --clear $TORCH_FL_VENV_ROOT")
+      return 1
+      ;;
+    "-m pip --python vendor_python --version")
+      return 0
+      ;;
+    "-m venv --clear --without-pip $TORCH_FL_VENV_ROOT")
+      mkdir -p "$TORCH_FL_VENV_ROOT/bin"
+      cat > "$TORCH_FL_VENV_ROOT/bin/python" <<'PYTHON'
+#!/usr/bin/env bash
+[[ "$*" == "-m pip --version" && -f "${0%/bin/python}/pip-seeded" ]]
+PYTHON
+      chmod +x "$TORCH_FL_VENV_ROOT/bin/python"
+      ;;
+    "-m pip --python $TORCH_FL_VENV_ROOT/bin/python install --only-binary=:all: --index-url $PIP_INDEX_URL_ARG pip")
+      touch "$TORCH_FL_VENV_ROOT/pip-seeded"
+      ;;
+    *)
+      return 2
+      ;;
+  esac
+}
+
+apt-get() {
+  echo "unexpected apt-get" >&2
+  return 3
+}
+"""
+    done = subprocess.run(
+        ["bash", "-euc", script + prepare_venv, "bash", str(LIB), str(tmp_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (tmp_path / "venv" / "pip-seeded").is_file()

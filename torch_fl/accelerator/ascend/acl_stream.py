@@ -15,6 +15,7 @@
 """Native ACL stream and event wrappers for Ascend on CPU-only torch builds."""
 
 import ctypes
+from functools import lru_cache
 import os
 
 import torch
@@ -107,8 +108,31 @@ def _stream_api():
     lib.GetCurrentStream.restype = ctypes.c_void_p
     lib.SetCurrentStream.argtypes = [ctypes.c_int, ctypes.c_void_p]
     lib.SetCurrentStream.restype = None
+    flush = getattr(lib, "FlagosAscendFlushHostSubmissions", None)
+    if flush is not None:
+        flush.argtypes = []
+        flush.restype = ctypes.c_int
     _stream_api_cache.append(lib)
     return lib
+
+
+def _flush_host_submissions() -> None:
+    flush = getattr(_stream_api(), "FlagosAscendFlushHostSubmissions", None)
+    if flush is not None:
+        _check(flush(), "Ascend host submission")
+
+
+@lru_cache(maxsize=1)
+def supports_selected_stream_blocking_copies() -> bool:
+    """Report whether the loaded native runtime waits on selected streams."""
+    probe = getattr(
+        _stream_api(), "FlagosAscendSupportsSelectedStreamBlockingCopies", None
+    )
+    if probe is None:
+        return False
+    probe.argtypes = []
+    probe.restype = ctypes.c_bool
+    return bool(probe())
 
 
 class AclEvent:
@@ -141,6 +165,7 @@ class AclEvent:
             from torch_fl.flagos import current_stream
 
             stream = current_stream()
+        _flush_host_submissions()
         _check(
             _acl.aclrtRecordEvent(self._handle, _handle(stream)),
             "aclrtRecordEvent",
@@ -152,6 +177,7 @@ class AclEvent:
             from torch_fl.flagos import current_stream
 
             stream = current_stream()
+        _flush_host_submissions()
         _check(
             _acl.aclrtStreamWaitEvent(_handle(stream), self._handle),
             "aclrtStreamWaitEvent",
@@ -243,6 +269,7 @@ class AclStream:
 
     def synchronize(self):
         if self._handle:
+            _flush_host_submissions()
             _check(
                 _acl.aclrtSynchronizeStream(_handle(self)),
                 "aclrtSynchronizeStream",
@@ -251,6 +278,7 @@ class AclStream:
     def query(self) -> bool:
         if not self._handle:
             return True
+        _flush_host_submissions()
         status = ctypes.c_int()
         _check(
             _acl.aclrtStreamQuery(_handle(self), ctypes.byref(status)),

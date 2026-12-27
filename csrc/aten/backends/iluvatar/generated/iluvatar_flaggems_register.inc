@@ -41,11 +41,18 @@
 // `div_.Tensor` joined the gap set for issue #570 -- FlagGems' complex `add`
 // returns zeros for complex128 and its complex `div` raises for complex64 --
 // and the three in-place spellings are answered by `csrc/aten/register.cc`.
-// The gap set is now 59. This file registers 585, which is the 640-op FlagGems
-// ceiling minus the 59 gaps minus the 11 native slots plus the 8 ops that are
-// both gapped and natively claimed (the exclusion is a union, not a sum). The
-// "603" above is the opening paragraph's snapshot at the first survey and is
-// kept for provenance; the registrations are this file's `m.impl` lines.
+// The gap set is now 64, and the conf routes 13 operators to the native slot
+// (8 of them this platform's own kernels, 5 served from csrc/aten/register.cc);
+// 10 operators are in both sets, since the exclusion is a union, not a sum.
+// This file registers 583, counted from its own `m.impl` lines rather than
+// derived -- the generator's exclusion is what fixes the number, and no
+// arithmetic on the FlagGems ceiling reproduces it. The "603" above is the
+// opening paragraph's snapshot at the first survey and is kept for provenance.
+//
+// 2026-11-01: the five `baddbmm` spellings joined the gap set -- FlagGems'
+// batched GEMM is 61-84% wrong and nondeterministic on this chip whenever the
+// output's row count leaves a partial tile -- and `baddbmm`/`baddbmm_` are
+// answered by the native ixblas kernels, the same remedy `bmm` already took.
 //
 // Re-measure and move entries in or out of that set only from BI-V150 results,
 // never by assumption -- and note the DCU precedent: most of the 37 are the
@@ -55,9 +62,8 @@
 // Excluded ops, left to cpu_fallback:
 //   - _batch_norm_no_update
 //   - _conj_copy.out
+//   - _linalg_eigvals
 //   - _native_batch_norm_legit.no_stats
-//   - add.Scalar
-//   - add.Tensor
 //   - add_.Scalar
 //   - add_.Tensor
 //   - addmm
@@ -65,6 +71,11 @@
 //   - addmm.dtype_out
 //   - addmm.out
 //   - addmm_
+//   - baddbmm
+//   - baddbmm.dtype
+//   - baddbmm.dtype_out
+//   - baddbmm.out
+//   - baddbmm_
 //   - bmm
 //   - bmm.dtype
 //   - bmm.dtype_out
@@ -74,9 +85,9 @@
 //   - histc
 //   - i0
 //   - i0.out
+//   - linalg_ldl_factor_ex
 //   - linalg_matrix_exp.out
 //   - masked_scatter_backward
-//   - mean
 //   - mean.dim
 //   - mm
 //   - mm.out
@@ -113,7 +124,7 @@
 //   - view_as_real
 //   - where.self_out
 //
-// Total: 585 ops registered here, 7 further FlagGems ops already claimed by iluvatar_register.inc.
+// Total: 581 ops registered here, 9 further FlagGems ops already claimed by iluvatar_register.inc.
 
   m.impl("_adaptive_avg_pool2d", WrapperPrivAdaptiveAvgPool2d);
   m.impl("_adaptive_avg_pool2d_backward", WrapperPrivAdaptiveAvgPool2dBackward);
@@ -137,7 +148,6 @@
   m.impl("_fused_rms_norm", WrapperPrivFusedRmsNorm);
   m.impl("_fused_rms_norm_backward", WrapperPrivFusedRmsNormBackward);
   m.impl("_is_all_true", WrapperPrivIsAllTrue);
-  m.impl("_linalg_eigvals", WrapperPrivLinalgEigvals);
   m.impl("_log_softmax", WrapperPrivLogSoftmax);
   m.impl("_log_softmax_backward_data", WrapperPrivLogSoftmaxBackwardData);
   m.impl("_masked_scale", WrapperPrivMaskedScale);
@@ -159,7 +169,6 @@
   m.impl("_thnn_fused_lstm_cell", WrapperPrivThnnFusedLstmCell);
   m.impl("_thnn_fused_lstm_cell_backward_impl", WrapperPrivThnnFusedLstmCellBackwardImpl);
   m.impl("_unique2", WrapperPrivUnique2);
-  m.impl("_unsafe_view", WrapperPrivUnsafeView);
   m.impl("_upsample_bicubic2d_aa_backward", WrapperPrivUpsampleBicubic2dAaBackward);
   m.impl("_upsample_bilinear2d_aa_backward", WrapperPrivUpsampleBilinear2dAaBackward);
   m.impl("_upsample_nearest_exact1d_backward", WrapperPrivUpsampleNearestExact1dBackward);
@@ -177,6 +186,8 @@
   m.impl("adaptive_max_pool2d", WrapperAdaptiveMaxPool2d);
   m.impl("adaptive_max_pool2d_backward", WrapperAdaptiveMaxPool2dBackward);
   m.impl("adaptive_max_pool3d", WrapperAdaptiveMaxPool3d);
+  m.impl("add.Tensor", WrapperAddTensor);
+  m.impl("add.out", WrapperAddOut);
   m.impl("addbmm", WrapperAddbmm);
   m.impl("addbmm_", WrapperAddbmmInplace);
   m.impl("addcdiv", WrapperAddcdiv);
@@ -189,14 +200,13 @@
   m.impl("addr", WrapperAddr);
   m.impl("addr_", WrapperAddrInplace);
   m.impl("affine_grid_generator", WrapperAffineGridGenerator);
-  m.impl("alias", WrapperAlias);
-  m.impl("alias_copy.out", WrapperAliasCopyOut);
   m.impl("all", WrapperAll);
   m.impl("all.dim", WrapperAllDim);
   m.impl("all.dims", WrapperAllDims);
   m.impl("amax", WrapperAmax);
   m.impl("amin", WrapperAmin);
   m.impl("aminmax", WrapperAminmax);
+  m.impl("aminmax.out", WrapperAminmaxOut);
   m.impl("angle", WrapperAngle);
   m.impl("any", WrapperAny);
   m.impl("any.dim", WrapperAnyDim);
@@ -222,8 +232,6 @@
   m.impl("avg_pool2d_backward", WrapperAvgPool2dBackward);
   m.impl("avg_pool3d", WrapperAvgPool3d);
   m.impl("avg_pool3d_backward", WrapperAvgPool3dBackward);
-  m.impl("baddbmm", WrapperBaddbmm);
-  m.impl("baddbmm_", WrapperBaddbmmInplace);
   m.impl("bernoulli_.float", WrapperBernoulliInplaceFloat);
   m.impl("binary_cross_entropy_backward", WrapperBinaryCrossEntropyBackward);
   m.impl("bincount", WrapperBincount);
@@ -310,6 +318,7 @@
   m.impl("elu_", WrapperEluInplace);
   m.impl("elu_backward", WrapperEluBackward);
   m.impl("embedding", WrapperEmbedding);
+  m.impl("embedding_dense_backward", WrapperEmbeddingDenseBackward);
   m.impl("embedding_renorm_", WrapperEmbeddingRenormInplace);
   m.impl("empty_permuted", WrapperEmptyPermuted);
   m.impl("eq.Scalar", WrapperEqScalar);
@@ -430,13 +439,10 @@
   m.impl("lerp_.Tensor", WrapperLerpInplaceTensor);
   m.impl("lgamma", WrapperLgamma);
   m.impl("lgamma_", WrapperLgammaInplace);
-  m.impl("lift", WrapperLift);
-  m.impl("lift.out", WrapperLiftOut);
   m.impl("linalg_cross", WrapperLinalgCross);
   m.impl("linalg_cross.out", WrapperLinalgCrossOut);
   m.impl("linalg_eig", WrapperLinalgEig);
   m.impl("linalg_householder_product", WrapperLinalgHouseholderProduct);
-  m.impl("linalg_ldl_factor_ex", WrapperLinalgLdlFactorEx);
   m.impl("linalg_lstsq", WrapperLinalgLstsq);
   m.impl("linalg_lu", WrapperLinalgLu);
   m.impl("linalg_lu.out", WrapperLinalgLuOut);
@@ -500,6 +506,8 @@
   m.impl("max_pool3d_with_indices", WrapperMaxPool3dWithIndices);
   m.impl("max_pool3d_with_indices_backward", WrapperMaxPool3dWithIndicesBackward);
   m.impl("max_unpool2d", WrapperMaxUnpool2d);
+  m.impl("mean", WrapperMean);
+  m.impl("mean.out", WrapperMeanOut);
   m.impl("median", WrapperMedian);
   m.impl("median.dim", WrapperMedianDim);
   m.impl("min", WrapperMin);
@@ -510,6 +518,8 @@
   m.impl("mish_", WrapperMishInplace);
   m.impl("mode", WrapperMode);
   m.impl("mse_loss", WrapperMseLoss);
+  m.impl("mul.Tensor", WrapperMulTensor);
+  m.impl("mul.out", WrapperMulOut);
   m.impl("multinomial", WrapperMultinomial);
   m.impl("mv", WrapperMv);
   m.impl("nan_to_num", WrapperNanToNum);
@@ -628,7 +638,6 @@
   m.impl("sinc_", WrapperSincInplace);
   m.impl("sinh", WrapperSinh);
   m.impl("sinh_", WrapperSinhInplace);
-  m.impl("slice.Tensor", WrapperSliceTensor);
   m.impl("soft_margin_loss_backward", WrapperSoftMarginLossBackward);
   m.impl("softplus", WrapperSoftplus);
   m.impl("softplus_backward", WrapperSoftplusBackward);
@@ -672,7 +681,6 @@
   m.impl("threshold_backward", WrapperThresholdBackward);
   m.impl("topk", WrapperTopk);
   m.impl("trace", WrapperTrace);
-  m.impl("transpose.int", WrapperTransposeInt);
   m.impl("tril", WrapperTril);
   m.impl("tril.out", WrapperTrilOut);
   m.impl("tril_", WrapperTrilInplace);
@@ -687,7 +695,6 @@
   m.impl("var.correction", WrapperVarCorrection);
   m.impl("var_mean.correction", WrapperVarMeanCorrection);
   m.impl("vdot", WrapperVdot);
-  m.impl("view_as_complex", WrapperViewAsComplex);
   m.impl("where.self", WrapperWhereSelf);
   m.impl("xlogy.OutScalar_Other", WrapperXlogyOutscalarOther);
   m.impl("xlogy.OutScalar_Self", WrapperXlogyOutscalarSelf);

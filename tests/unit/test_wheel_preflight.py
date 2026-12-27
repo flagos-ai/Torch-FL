@@ -15,7 +15,9 @@
 """Wheel preflight must work without importing torch_fl or accelerator runtimes."""
 
 import ast
+import hashlib
 import importlib
+import importlib.util
 import json
 import os
 import subprocess
@@ -26,6 +28,8 @@ from pathlib import Path
 
 import pytest
 
+from native_host_test_utils import import_native_host
+
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 PREFLIGHT_PATH = SOURCE_ROOT / "scripts" / "tools" / "torch-fl-preflight"
 loader = importlib.machinery.SourceFileLoader(
@@ -34,6 +38,61 @@ loader = importlib.machinery.SourceFileLoader(
 spec = importlib.util.spec_from_loader(loader.name, loader)
 preflight = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preflight)
+
+
+@pytest.mark.parametrize(
+    "mutation", [None, "binary", "cpu_library", "version", "location"]
+)
+@pytest.mark.parametrize("vendor", ["metax", "thead"])
+def test_device_only_native_precision_bundle_is_verified_without_imports(
+    vendor, mutation
+):
+    prefix = "native_host/_generated/"
+    libraries = prefix + f"{vendor}_vendor"
+    assets = {
+        prefix + f"_{vendor}_vendor.so": b"typed host glue",
+        libraries + "/libc10_cuda.so": b"original vendor runtime",
+        libraries + "/libtorch_cuda.so": b"original vendor GPU kernels",
+    }
+    record = {
+        "vendor": vendor,
+        "vendor_torch": {"metax": "2.10.0+metax3.8.1.0", "thead": "2.10.0"}[vendor],
+        "artifacts": {
+            path: hashlib.sha256(data).hexdigest() for path, data in assets.items()
+        },
+    }
+    manifest = {
+        "build": {
+            "vendor_torch_libraries": True,
+            "vendor_torch_version": record["vendor_torch"],
+            "bundle_libdir": libraries,
+        }
+    }
+    if mutation == "binary":
+        assets[libraries + "/libtorch_cuda.so"] = b"changed numerical source"
+    elif mutation == "cpu_library":
+        record["artifacts"][libraries + "/libtorch_cpu.so"] = "0" * 64
+    elif mutation == "version":
+        manifest["build"]["vendor_torch_version"] = "unmeasured"
+    elif mutation == "location":
+        manifest["build"]["bundle_libdir"] = f"lib_{vendor}"
+    files = {"torch_fl/" + path: data for path, data in assets.items()}
+    files["torch_fl/" + prefix + "vendor_manifest.json"] = json.dumps(record).encode()
+    if mutation is None:
+        preflight.check_native_vendor_bundle(
+            manifest, files.__getitem__, files.__contains__, vendor
+        )
+        if vendor == "thead":
+            files["torch_fl/lib_thead/libtorch_cuda.so"] = b"boxing bundle"
+            with pytest.raises(ValueError, match="full vendor Torch bundle"):
+                preflight.check_native_vendor_bundle(
+                    manifest, files.__getitem__, files.__contains__, vendor
+                )
+    else:
+        with pytest.raises(ValueError, match="vendor|artifact"):
+            preflight.check_native_vendor_bundle(
+                manifest, files.__getitem__, files.__contains__, vendor
+            )
 
 
 def test_manifest_builder_works_without_source_root_on_import_path(
@@ -54,13 +113,12 @@ def test_manifest_builder_works_without_source_root_on_import_path(
         "json": json,
         "SOURCE_DIR": str(source_root),
         "BASE_DIR": str(tmp_path),
-        "FLAGOS_ACCELERATOR": "cuda",
-        "_kernel_switches": lambda _: {"VENDOR": True},
-        "KERNEL_SWITCHES": ("VENDOR",),
-        "KERNEL_SET_NAME": {"VENDOR": "vendor"},
-        "_BUNDLE_LIBDIR": "lib",
-        "_platform_entry": lambda _: {"vendor_torch_libraries": True},
+        "_platform_entry": lambda _: {
+            "vendor": "nvidia",
+            "vendor_torch_libraries": True,
+        },
         "_install_requires": lambda: ["torch>=2.10,<2.11"],
+        "_native_vendor_cohort": lambda: None,
     }
     exec(
         compile(ast.Module(body=[function], type_ignores=[]), "setup.py", "exec"),
@@ -82,7 +140,16 @@ def test_manifest_builder_works_without_source_root_on_import_path(
     )
     (tmp_path / "torch_fl").mkdir()
 
-    namespace["_write_compatibility_manifest"]("0.1.0")
+    namespace["_write_compatibility_manifest"](
+        "0.1.0",
+        {
+            "platform": "cuda",
+            "vendor": "nvidia",
+            "bundle_libdir": "lib",
+            "kernels": ["vendor"],
+            "native_hosts": False,
+        },
+    )
 
     manifest = json.loads((tmp_path / "torch_fl" / "compatibility.json").read_text())
     assert manifest["platform"] == "cuda"
@@ -215,11 +282,21 @@ def test_the_vendor_equivalence_follows_the_platform_table(manifest):
         assert f"Wheel platform is {row}; requested {name}" in errors, name
 
 
-def test_without_the_table_the_comparison_stays_exact(monkeypatch):
-    """Installed beside a wheel there is no table; do not guess an equivalence."""
-    monkeypatch.setattr(
-        preflight, "PLATFORM_TABLE", Path("/nonexistent/flagos_platforms.json")
-    )
+def test_installed_preflight_reads_the_packaged_table(monkeypatch, tmp_path):
+    monkeypatch.setattr(preflight, "PLATFORM_TABLE", tmp_path / "missing.json")
+    table = SOURCE_ROOT / "cmake" / "flagos_platforms.json"
+    distribution = types.SimpleNamespace(locate_file=lambda _: table)
+    monkeypatch.setattr(preflight.metadata, "distribution", lambda _: distribution)
+    assert preflight._same_platform("apple", "mps")
+    assert preflight._same_platform("hygon", "dcu")
+    assert not preflight._same_platform("nvidia", "ppu")
+
+
+def test_without_the_table_the_comparison_stays_exact(monkeypatch, tmp_path):
+    """Older wheel installs may lack the platform table."""
+    monkeypatch.setattr(preflight, "PLATFORM_TABLE", tmp_path / "missing.json")
+    distribution = types.SimpleNamespace(locate_file=lambda name: tmp_path / name)
+    monkeypatch.setattr(preflight.metadata, "distribution", lambda _: distribution)
     assert preflight.platform_vendor("apple") is None
     assert preflight._same_platform("apple", "mps") is False
     assert preflight._same_platform("mps", "mps") is True
@@ -441,6 +518,167 @@ def test_every_ci_wheel_build_checks_the_embedded_manifest():
         )
         assert verify_at > build_at, path
         assert "--check-build-env" in source[verify_at : verify_at + 160], path
+        if path.name in ("build-wheel-common.yml", "integration-tests.yml"):
+            assert (
+                '--platform "$FLAGOS_ACCELERATOR"'
+                in source[verify_at : verify_at + 180]
+            ), path
         install_at = source.find("python -m pip install", build_at)
         if install_at >= 0:
             assert verify_at < install_at, path
+
+
+@pytest.fixture(params=["nvidia", "metax", "hygon", "ascend"])
+def native_wheel(tmp_path, manifest, monkeypatch, request):
+    backend = import_native_host("backend")
+    driver_root = tmp_path / "compiler"
+    vendor = request.param
+    adapter = backend.get_backend(vendor)
+    for path in backend.driver_sources(adapter, driver_root).values():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("// published backend source\n")
+    monkeypatch.setattr(
+        backend.importlib.metadata,
+        "version",
+        lambda name: manifest["build"]["distributions"][name],
+    )
+    record = backend.build_record(adapter, driver_root)
+    staged_native = tmp_path / "staged_native"
+    backend.stage_native_sources(
+        adapter, SOURCE_ROOT / "csrc/native_host", staged_native / "csrc"
+    )
+    manifest["platform"] = {"nvidia": "cuda", "hygon": "dcu"}.get(vendor, vendor)
+    manifest["build"]["kernels"] = ["vendor", "flaggems"]
+    path = _wheel(tmp_path, manifest)
+    prefix = "torch_fl/native_host/"
+    with zipfile.ZipFile(path, "a") as wheel:
+        wheel.writestr(
+            prefix + "_generated/manifest.json", json.dumps({"backend": record})
+        )
+        wheel.writestr(
+            "torch_fl/_build_config.py",
+            f'ACCELERATOR = "{vendor}"\nNATIVE_HOSTS = True\n',
+        )
+        for category in ("native_sources", "adapter_sources"):
+            for name in record[category]:
+                root = (
+                    staged_native
+                    if category == "native_sources"
+                    else SOURCE_ROOT / prefix
+                )
+                wheel.writestr(prefix + name, (root / name).read_bytes())
+        wheel.writestr(
+            prefix + "_generated/_launcher.cpython-312-test.so", b"not loaded"
+        )
+        wheel.writestr(
+            prefix + "_generated/" + record["utility_modules"][0] + ".so", b"not loaded"
+        )
+    return path, record, driver_root
+
+
+def _replace_wheel_entry(path, name, value):
+    with zipfile.ZipFile(path) as wheel:
+        contents = {entry: wheel.read(entry) for entry in wheel.namelist()}
+    if value is None:
+        del contents[name]
+    else:
+        contents[name] = value
+    with zipfile.ZipFile(path, "w") as wheel:
+        for entry, content in contents.items():
+            wheel.writestr(entry, content)
+
+
+def test_versioned_native_backend_is_verified_without_imports(native_wheel):
+    path, _, _ = native_wheel
+    before = _snapshot_modules()
+    preflight.load_wheel(path, native_backend=True)
+    _assert_imported_no_torch_fl(before)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "target",
+        "version",
+        "source",
+        "missing_source",
+        "driver_binding",
+        "utility",
+        "compiler",
+    ],
+)
+def test_native_backend_rejects_mismatched_artifacts(native_wheel, change):
+    path, record, _ = native_wheel
+    prefix = "torch_fl/native_host/"
+    if change in {"source", "missing_source"}:
+        _replace_wheel_entry(
+            path,
+            f"{prefix}csrc/backends/{record['vendor']}/launch.cc",
+            b"changed source" if change == "source" else None,
+        )
+    elif change == "driver_binding":
+        _replace_wheel_entry(path, prefix + "backends/driver.py", b"changed binding")
+    elif change == "utility":
+        _replace_wheel_entry(
+            path, prefix + "_generated/" + record["utility_modules"][0] + ".so", None
+        )
+    else:
+        if change == "target":
+            record["vendor"] = "unregistered"
+        elif change == "version":
+            record["abi_version"] = 99
+        else:
+            record["compiler_distribution"]["version"] = "0.8.0"
+        _replace_wheel_entry(
+            path, prefix + "_generated/manifest.json", json.dumps({"backend": record})
+        )
+    with pytest.raises(ValueError, match="backend|Native-host|native-host"):
+        preflight.load_wheel(path, native_backend=True)
+
+
+def test_native_backend_verifies_installed_driver_sources(native_wheel, monkeypatch):
+    path, record, root = native_wheel
+    monkeypatch.setattr(
+        preflight.metadata,
+        "distribution",
+        lambda name: types.SimpleNamespace(locate_file=lambda name: root.parent / name),
+    )
+    # The distribution root contains triton/, as in the actual published wheel.
+    (root.parent / "triton").symlink_to(root, target_is_directory=True)
+    preflight.load_wheel(path, native_backend=True, check_driver=True)
+    (root / next(iter(record["driver_sources"]))).write_text("# changed ABI\n")
+    with pytest.raises(ValueError, match="driver ABI differs"):
+        preflight.load_wheel(path, native_backend=True, check_driver=True)
+    assert record["compiler_distribution"]["name"] == "flagtree"
+
+
+def test_native_backend_requirement_is_explicit_for_historical_wheels(
+    tmp_path, manifest
+):
+    path = _wheel(tmp_path, manifest)
+    preflight.load_wheel(path)
+    with pytest.raises(ValueError, match="no native-host backend manifest"):
+        preflight.load_wheel(path, native_backend=True)
+
+
+def test_native_backend_cli_does_not_import_package(native_wheel, tmp_path):
+    path, _, _ = native_wheel
+    poisoned = tmp_path / "poison/torch_fl"
+    poisoned.mkdir(parents=True)
+    (poisoned / "__init__.py").write_text(
+        'raise AssertionError("preflight imported torch_fl")\n'
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(PREFLIGHT_PATH),
+            "--wheel",
+            str(path),
+            "--check-native-host-backend",
+        ],
+        env={**os.environ, "PYTHONPATH": str(poisoned.parent)},
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr

@@ -15,19 +15,17 @@
 """Unit coverage for tests/integration/ops/conftest.py platform detection.
 
 The ops gate skips backend-specific tests per detected platform
-(_PLATFORM_SKIP_MARKERS). PPU is a CUDA-ABI boxing backend, but it has its own
-value in the wheel's build record like every other chip; wheels built before it
-had one report cuda there and are still recognised through the PPU_SDK
-environment or the lib_thead/ bundle directory. These tests pin the record
-mapping, the legacy PPU fallbacks, and the skip-set parity with cuda that
-keeps those changes behavior-neutral.
+(_PLATFORM_SKIP_MARKERS). These tests cover platform detection from the build
+record, older PPU wheels and backend-specific test selection.
 
 Run: pytest tests/unit/test_ops_conftest_platform.py -v
 """
 
 import importlib.util
+from importlib import import_module
 import sys
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
@@ -47,6 +45,67 @@ def _load_ops_conftest():
 
 
 ops_conftest = _load_ops_conftest()
+
+
+@pytest.mark.parametrize(
+    "platform",
+    ["ascend", "dcu", "gcu", "iluvatar", "kunlunxin", "metax", "mps", "musa", "ppu"],
+)
+@pytest.mark.parametrize(
+    "filename,reason",
+    [
+        ("test_flaggems_mul_route.py", "CUDA FlagGems route regression"),
+        ("test_dtype_cast_performance.py", "CUDA dtype-cast performance regression"),
+    ],
+)
+def test_cuda_profiling_skips_other_platforms_before_runtime_access(
+    monkeypatch, platform, filename, reason
+):
+    package = ModuleType("torch_fl")
+    package.__path__ = []
+    detector = ModuleType("torch_fl._platform")
+    detector.detect_platform = lambda: platform
+    monkeypatch.setitem(sys.modules, "torch_fl", package)
+    monkeypatch.setitem(sys.modules, "torch_fl._platform", detector)
+    monkeypatch.setitem(sys.modules, "torch", ModuleType("torch"))
+    # Importing this optional vendor package would produce a different skip.
+    monkeypatch.setitem(sys.modules, "flag_gems", None)
+    path = _OPS_CONFTEST_PATH.parent / filename
+    spec = importlib.util.spec_from_file_location("cuda_mul_route_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    with pytest.raises(pytest.skip.Exception, match=reason):
+        spec.loader.exec_module(module)
+
+
+def test_enflame_hosts_collect_without_optional_backend_packages(monkeypatch):
+    torch = ModuleType("torch")
+    for name in (
+        "float32",
+        "float16",
+        "bfloat16",
+        "int64",
+        "add",
+        "sub",
+        "eq",
+        "ne",
+        "lt",
+        "le",
+        "gt",
+        "ge",
+    ):
+        setattr(torch, name, object())
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "torch_fl", ModuleType("torch_fl"))
+    for name in ("flag_gems", "triton"):
+        monkeypatch.setitem(sys.modules, name, None)
+    path = _OPS_CONFTEST_PATH.parent / "test_enflame_native_hosts.py"
+    spec = importlib.util.spec_from_file_location("enflame_hosts_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    # Collection needs no backend package, but executing an admitted GCU test
+    # must still report a missing FlagGems installation as an error.
+    with pytest.raises(ModuleNotFoundError, match="flag_gems"):
+        module.test_warm_silu_dispatch_uses_the_compiled_vendor_host()
 
 
 @pytest.fixture(autouse=True)
@@ -103,6 +162,8 @@ def _fake_torch_fl(
         (package / "lib_thead").mkdir()
     sys.path.insert(0, str(tmp_path))
     try:
+        if resolved_conf is not None:
+            import_module("torch_fl")
         yield package
     finally:
         sys.path.remove(str(tmp_path))
@@ -214,13 +275,10 @@ def test_ppu_skip_set_matches_cuda():
         ops_conftest._PLATFORM_SKIP_MARKERS["ppu"]
         == ops_conftest._PLATFORM_SKIP_MARKERS["cuda"]
     )
-    assert "cuda" not in ops_conftest._PLATFORM_SKIP_MARKERS["ppu"]
 
 
-def test_iluvatar_skips_boxing_assertions_and_keeps_flaggems():
-    """A CUDA-shaped SDK does not imply a CUDA boxing dispatch route."""
+def test_iluvatar_keeps_flaggems():
     markers = ops_conftest._PLATFORM_SKIP_MARKERS["iluvatar"]
-    assert "cuda" in markers
     assert "flaggems" not in markers
     assert "flaggems_python" not in markers
 
@@ -233,3 +291,169 @@ def test_no_platform_skips_the_plain_flaggems_mark():
     are unaffected by this invariant.)"""
     for platform, markers in ops_conftest._PLATFORM_SKIP_MARKERS.items():
         assert "flaggems" not in markers, platform
+
+
+def test_every_non_mps_platform_skips_the_mps_mark():
+    """`@pytest.mark.mps` names Apple's Metal runtime; nothing else serves it.
+
+    The migrated Apple files (tests/integration/ops/test_mps_*.py) keep a
+    module-level `mps` mark and mark their portable contract cases
+    `anyplatform`, so every other lane selects them into its shared cohort and
+    depends on this gate to skip them.
+    """
+    for platform, markers in ops_conftest._PLATFORM_SKIP_MARKERS.items():
+        if platform == "mps":
+            continue
+        assert "mps" in markers, platform
+
+
+@pytest.mark.parametrize(
+    "version,cuda,kernels,expected",
+    [
+        ("2.10.0+cpu", None, ("flaggems", "vendor"), True),
+        ("2.10.0+cpu", None, ("vendor",), False),
+        ("2.10.0+cpu", None, ("flaggems", "boxing"), False),
+        ("2.10.0+cu130", "13.0", ("flaggems", "vendor"), False),
+        ("2.9.0+cpu", None, ("flaggems", "vendor"), False),
+    ],
+)
+@pytest.mark.parametrize("native_hosts", [False, True])
+def test_host_compiler_gate_reads_the_installed_build(
+    monkeypatch, version, cuda, kernels, expected, native_hosts
+):
+    torch = ModuleType("torch")
+    torch.__version__ = version
+    torch.version = SimpleNamespace(cuda=cuda)
+    package = ModuleType("torch_fl")
+    package._env = SimpleNamespace(build_kernels=lambda: kernels)
+    package._build_config = SimpleNamespace(NATIVE_HOSTS=native_hosts)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "torch_fl", package)
+    assert ops_conftest._host_compiler_enabled() is expected
+    assert ops_conftest._native_source_host_enabled() is native_hosts
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_native_vendor_precision_gate_reads_the_installed_build(monkeypatch, enabled):
+    package = ModuleType("torch_fl")
+    package._build_config = SimpleNamespace(NATIVE_VENDOR=enabled)
+    monkeypatch.setitem(sys.modules, "torch_fl", package)
+    assert ops_conftest._native_vendor_precision_enabled() is enabled
+
+
+@pytest.mark.parametrize(
+    "platform,compiler,marks,gate",
+    [
+        ("cuda", True, ("nvidia", "host_compiler"), None),
+        ("cuda", False, ("nvidia", "host_compiler"), "build_record"),
+        ("cuda", False, ("nvidia",), None),
+        ("mps", False, ("nvidia",), "platform_support"),
+        ("ppu", True, ("host_compiler",), "platform_support"),
+        ("cuda", True, ("nvidia", "native_source_host"), None),
+        ("cuda", False, ("nvidia", "native_source_host"), "build_record"),
+        ("metax", True, ("native_source_host",), None),
+        ("metax", False, ("native_source_host",), "build_record"),
+        ("metax", True, ("metax", "native_source_host"), None),
+        ("metax", False, ("metax", "native_source_host"), "build_record"),
+        ("metax", True, ("metax",), "backend_marker"),
+        ("metax", False, ("metax_runtime",), None),
+        ("metax", True, ("metax_runtime",), None),
+        ("mps", False, ("metax_runtime",), "platform_support"),
+        ("metax", True, ("nvidia", "native_source_host"), "platform_support"),
+        ("ascend", True, ("ascend", "native_source_host"), None),
+        ("ascend", False, ("ascend", "native_source_host"), "build_record"),
+        ("ascend", True, ("nvidia", "native_source_host"), "platform_support"),
+        ("mps", True, ("native_source_host",), "platform_support"),
+        ("ppu", True, ("native_source_host",), "platform_support"),
+        ("dcu", True, ("dcu", "native_source_host"), None),
+        ("dcu", False, ("dcu", "native_source_host"), "build_record"),
+        ("dcu", True, ("nvidia", "native_source_host"), "platform_support"),
+        ("gcu", False, ("gcu",), None),
+        ("cuda", False, ("gcu",), "backend_marker"),
+        ("gcu", True, ("native_source_host",), "platform_support"),
+        ("gcu", False, ("native_source_host",), "platform_support"),
+        ("gcu", True, ("enflame_native_host",), None),
+        ("gcu", False, ("enflame_native_host",), "build_record"),
+        ("cuda", True, ("enflame_native_host",), "platform_support"),
+        ("mps", False, ("enflame_native_host",), "platform_support"),
+        ("cuda", True, ("native_vendor_precision",), None),
+        ("cuda", False, ("native_vendor_precision",), "build_record"),
+        ("mps", True, ("native_vendor_precision",), "platform_support"),
+        ("ppu", True, ("native_vendor_precision",), "platform_support"),
+    ],
+)
+def test_backend_cases_keep_one_collection_shape(
+    monkeypatch, platform, compiler, marks, gate
+):
+    class Item:
+        def __init__(self):
+            self.own_markers = [getattr(pytest.mark, name).mark for name in marks]
+
+        def get_closest_marker(self, name):
+            return next((m for m in self.own_markers if m.name == name), None)
+
+        def add_marker(self, marker):
+            self.own_markers.append(marker.mark)
+
+    monkeypatch.setattr(ops_conftest._platform, "detect_platform", lambda: platform)
+    monkeypatch.setattr(ops_conftest, "_host_compiler_enabled", lambda: compiler)
+    monkeypatch.setattr(ops_conftest, "_native_source_host_enabled", lambda: compiler)
+    monkeypatch.setattr(
+        ops_conftest, "_native_vendor_precision_enabled", lambda: compiler
+    )
+    monkeypatch.setattr(ops_conftest, "_flaggems_cpp_enabled", lambda: False)
+    item = Item()
+    ops_conftest.pytest_collection_modifyitems(None, [item])
+    marker = item.get_closest_marker("flagos_platform_gate")
+    assert (marker.kwargs["gate"] if marker else None) == gate
+    assert bool(item.get_closest_marker("skip")) == (gate is not None)
+
+
+@pytest.mark.parametrize(
+    "enabled,devices,implementation,version,gate",
+    [
+        (True, 2, "cpython", (3, 12), None),
+        (True, 1, "cpython", (3, 12), "device_count"),
+        (True, 2, "cpython", (3, 11), "platform_support"),
+        (True, 2, "pypy", (3, 12), "platform_support"),
+        (False, 0, "cpython", (3, 11), "build_record"),
+    ],
+)
+def test_source_host_runtime_requirements_are_collection_gates(
+    monkeypatch, enabled, devices, implementation, version, gate
+):
+    class Item:
+        own_markers = [
+            pytest.mark.native_source_host.mark,
+            pytest.mark.min_devices(2).mark,
+            pytest.mark.cpython_dict_watchers.mark,
+        ]
+
+        def get_closest_marker(self, name):
+            return next((m for m in self.own_markers if m.name == name), None)
+
+        def add_marker(self, marker):
+            self.own_markers.append(marker.mark)
+
+    def device_count():
+        assert enabled, "ordinary builds must skip before device discovery"
+        return devices
+
+    package = ModuleType("torch_fl")
+    package.flagos = SimpleNamespace(device_count=device_count)
+    monkeypatch.setitem(sys.modules, "torch_fl", package)
+    monkeypatch.setattr(ops_conftest._platform, "detect_platform", lambda: "cuda")
+    monkeypatch.setattr(ops_conftest, "_native_source_host_enabled", lambda: enabled)
+    monkeypatch.setattr(ops_conftest, "_flaggems_cpp_enabled", lambda: False)
+    monkeypatch.setattr(
+        ops_conftest,
+        "sys",
+        SimpleNamespace(
+            implementation=SimpleNamespace(name=implementation), version_info=version
+        ),
+    )
+    item = Item()
+    ops_conftest.pytest_collection_modifyitems(None, [item])
+    marker = item.get_closest_marker("flagos_platform_gate")
+    assert (marker.kwargs["gate"] if marker else None) == gate
+    assert bool(item.get_closest_marker("skip")) == (gate is not None)

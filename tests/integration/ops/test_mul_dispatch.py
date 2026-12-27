@@ -37,11 +37,9 @@ import torch
 import torch_fl  # noqa: F401
 
 from backend_conf import (
-    override_is_logged,
     route_is_served,
     routed_backend,
     routed_backend_or_none,
-    _OVERRIDE_UNSERVED,
 )
 
 
@@ -92,19 +90,6 @@ class TestMulTensorCorrectness:
         ref = a.cpu() * b.cpu()
         torch.testing.assert_close(out.cpu(), ref, rtol=1e-4, atol=1e-4)
 
-    @pytest.mark.cuda
-    def test_mul_matches_cuda(self):
-        if not torch.cuda.is_available():
-            pytest.skip("CUDA not available")
-        torch.manual_seed(2)
-        a_cuda = torch.randn(64, 64, device="cuda:0")
-        b_cuda = torch.randn(64, 64, device="cuda:0")
-        ref = torch.mul(a_cuda, b_cuda)
-        a = a_cuda.to(DEVICE)
-        b = b_cuda.to(DEVICE)
-        out = torch.mul(a, b)
-        torch.testing.assert_close(out.cpu(), ref.cpu(), rtol=1e-4, atol=1e-4)
-
 
 class TestMulPythonNumberOperand:
     """The `a * 2.0` spelling, whose operand is a wrapped scalar tensor.
@@ -143,6 +128,62 @@ class TestMulPythonNumberOperand:
         a = torch.randn(32, 32, device=DEVICE)
         two = torch.tensor(2.0, device=DEVICE)
         torch.testing.assert_close((a * two).cpu(), (a * 2.0).cpu(), rtol=0, atol=0)
+
+    @pytest.mark.nvidia
+    @pytest.mark.flaggems_python
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    @pytest.mark.parametrize("layout", ["dense", "transpose"])
+    @pytest.mark.parametrize("scalar_dtype", [None, torch.float32, torch.float64])
+    def test_host_scalar_preserves_precision(self, dtype, layout, scalar_dtype):
+        values = torch.linspace(-5, 5, 63, dtype=dtype).reshape(7, 9)
+        device_values = values.to(DEVICE)
+        if layout == "transpose":
+            values = values.t()
+            device_values = device_values.t()
+        scale = 1.01
+        if scalar_dtype is not None:
+            scale = torch.tensor(scale, dtype=scalar_dtype)
+        expected = values * scale
+        was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+        torch.ops.flagos.strict_host_routes(True)
+        try:
+            products = (device_values * scale, scale * device_values)
+        finally:
+            torch.ops.flagos.strict_host_routes(not was_allowed)
+        for actual in products:
+            assert actual.device == device_values.device
+            assert actual.stride() == expected.stride()
+            torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+    @pytest.mark.ascend
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    @pytest.mark.parametrize("layout", ["dense", "transpose", "empty"])
+    @pytest.mark.parametrize("overload", ["python", "scalar"])
+    def test_scalar_precision_matches_vendor_arithmetic(self, dtype, layout, overload):
+        cpu = torch.arange(-127, 129, dtype=torch.float32).reshape(16, 16).to(dtype)
+        value = cpu.to(DEVICE)
+        if layout == "transpose":
+            cpu = cpu.t()
+            value = value.t()
+        elif layout == "empty":
+            cpu = cpu[:0]
+            value = value[:0]
+        # Alternating values also exercise the scalar in the executor-cache key.
+        for scalar in (128**-0.5, -0.1, 1.0001, 0.0, 128**-0.5):
+            actual = (
+                value * scalar
+                if overload == "python"
+                else torch.ops.aten.mul.Scalar(value, scalar)
+            )
+            # Paired torch-npu 2.10 uses FP32 scalars for BF16, FP16 for FP16.
+            scalar_value = (
+                torch.tensor(scalar, dtype=dtype).item()
+                if dtype == torch.float16
+                else scalar
+            )
+            expected = (cpu.float() * scalar_value).to(dtype)
+            assert actual.dtype == dtype
+            torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
 class TestMulTensorDispatch:
@@ -209,22 +250,6 @@ class TestMulTensorDispatch:
         assert result.returncode == 0, f"Failed:\n{result.stderr}"
         expected = routed_backend("mul.Tensor")
         assert f"[flagos dispatch] mul.Tensor -> {expected}" in result.stderr
-
-    @pytest.mark.cuda
-    @pytest.mark.main_ops
-    def test_dispatch_log_cuda_override(self):
-        if not (
-            override_is_logged("mul.Tensor", "boxing")
-            or override_is_logged("mul.Tensor", "flaggems_python")
-        ):
-            pytest.skip(_OVERRIDE_UNSERVED)
-        # check=False: this asserts the route the override selects, not that
-        # the kernel runs -- an unserved route leaves the op unregistered when
-        # the conf hands it to cpu_fallback, so the call fails after the line.
-        result = _run_mul_subprocess(
-            {"FLAGOS_LOG": "dispatch", "FLAGOS_OP_mul__Tensor": "cuda"}, check=False
-        )
-        assert "[flagos dispatch] mul.Tensor -> boxing" in result.stderr
 
 
 class TestMulTensorAscendDispatch:

@@ -64,7 +64,7 @@ _OPS = {
     # NATIVE_TRITON_GAPS['musa'] so the conf and the registration agree.
     "add.Tensor": ("a + b", "musa"),
     "mul.Tensor": ("a * b", "musa"),  # mudnn native only
-    "_softmax": ("torch.softmax(a, -1)", "flagos_python"),  # FlagGems coverage
+    "_softmax": ("torch.softmax(a, -1)", "musa"),  # Float uses vendor reduction order.
     "relu": ("torch.relu(a)", "flagos_python"),  # FlagGems coverage
 }
 
@@ -96,6 +96,84 @@ def _run_dispatch_subprocess(expr: str, extra_env: dict) -> subprocess.Completed
         text=True,
         env=env,
         check=True,
+    )
+
+
+def _check_mudnn_fallback_policy(strict):
+    # Isolate the environment policy from the Native Host startup default.
+    torch.ops.flagos.strict_host_routes(False)
+    # Complex inputs still exercise the unsupported MuDNN dtype path.
+    lhs = torch.tensor([1 + 2j, 0j, 3 - 1j])
+    rhs = torch.tensor([1j, 1 + 2j, 0j])
+    left_device, right_device = lhs.to(DEVICE), rhs.to(DEVICE)
+    volume = torch.arange(27, dtype=torch.float32).reshape(1, 1, 3, 3, 3)
+    weight = torch.ones(1, 1, 2, 2, 2)
+    grad = torch.ones(1, 1, 2, 2, 2)
+    volume_device, weight_device, grad_device = (
+        tensor.to(DEVICE) for tensor in (volume, weight, grad)
+    )
+    params = ([1, 1, 1], [0, 0, 0], [1, 1, 1], False, [0, 0, 0], 1)
+    mask_grads = [True, True, False]
+
+    def multiply():
+        return torch.ops.aten.mul.Tensor(left_device, right_device)
+
+    def convolution():
+        return torch.ops.aten.convolution_overrideable(
+            volume_device, weight_device, None, *params
+        )
+
+    def convolution_backward():
+        return torch.ops.aten.convolution_backward_overrideable(
+            grad_device, volume_device, weight_device, *params, mask_grads
+        )
+
+    if strict:
+        for call, error in (
+            (
+                multiply,
+                "MUSA operator does not permit CPU fallback: MulTensorKernelMusa",
+            ),
+            (convolution, "MUSA convolution does not permit CPU fallback"),
+            (
+                convolution_backward,
+                "MUSA convolution backward does not permit CPU fallback",
+            ),
+        ):
+            with pytest.raises(RuntimeError, match=error):
+                call()
+        return
+
+    torch.testing.assert_close(multiply().cpu(), lhs * rhs, rtol=0, atol=0)
+    torch.testing.assert_close(
+        convolution().cpu(), torch.nn.functional.conv3d(volume, weight), rtol=0, atol=0
+    )
+    expected = torch.ops.aten.convolution_backward(
+        grad, volume, weight, None, *params, mask_grads
+    )
+    for result, reference in zip(convolution_backward()[:2], expected[:2], strict=True):
+        torch.testing.assert_close(result.cpu(), reference, rtol=0, atol=0)
+
+
+@pytest.mark.musa
+@pytest.mark.parametrize("strict", [False, True], ids=["permissive", "strict"])
+def test_mudnn_respects_cpu_fallback_policy(strict):
+    # The fallback policy is cached on its first use, so each mode gets a process.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            'import runpy, sys; runpy.run_path(sys.argv[1])["_check_mudnn_fallback_policy"](sys.argv[2] == "1")',
+            __file__,
+            str(int(strict)),
+        ],
+        env={
+            **os.environ,
+            "FLAGOS_DISABLE_CPU_FALLBACK": str(int(strict)),
+            "FLAGOS_OP_mul__Tensor": "mthreads",
+        },
+        check=True,
+        timeout=120,
     )
 
 

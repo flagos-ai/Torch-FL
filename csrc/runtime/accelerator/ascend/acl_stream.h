@@ -9,11 +9,15 @@
 #ifdef USE_ASCEND
 
 #include <acl/acl_rt.h>
+#include <memory>
+#include <aclnn/acl_meta.h>
 
 #include <macros.h>
 #include <string>
 
 namespace at::native::flagos::ascend {
+
+FLAGOS_EXPORT void CountAclnnEnqueue();
 
 // Returns the default ACL stream of the *current* device. Every Ascend op on
 // that device shares it, so implicit ordering holds without explicit
@@ -37,13 +41,26 @@ namespace at::native::flagos::ascend {
 FLAGOS_EXPORT aclrtStream GetDefaultAclStream();
 FLAGOS_EXPORT aclrtStream GetDefaultAclStreamForDevice(int device_index);
 
-// Wait for every per-device default stream that has been created so far.
-//
-// Called before a blocking (non-stream-ordered) transfer that touches device
-// memory. The caller does not always know which device owns the pointer, so
-// all of them are drained; only devices that actually ran an op have a stream
-// here, which in practice is the one or two devices in use.
-FLAGOS_EXPORT void DrainDefaultAclStreams();
+// Flush eager submissions and wait for the known per-device default streams
+// and the calling thread's selected streams before a blocking device copy.
+FLAGOS_EXPORT void DrainAclStreamsForBlockingCopy();
+
+// An ACLNN task carries the arguments for one eager operator. The caller
+// prepares descriptors and workspace before queuing the SDK execute call.
+FLAGOS_EXPORT bool AscendEagerQueueEnabled();
+struct AscendAclnnCall {
+  int device = -1;
+  const char* api = nullptr;
+  int (*execute)(void*, uint64_t, aclOpExecutor*, aclrtStream) = nullptr;
+  void* workspace = nullptr;
+  uint64_t workspace_size = 0;
+  aclOpExecutor* executor = nullptr;
+  aclrtStream stream = nullptr;
+  std::shared_ptr<void> descriptors;
+};
+FLAGOS_EXPORT void SubmitAscendEager(AscendAclnnCall call);
+FLAGOS_EXPORT void FlushAscendEager();
+FLAGOS_EXPORT void WaitForAscendEagerSubmissions();
 
 // Return the stream selected for the calling thread and device. If no
 // auxiliary stream has been selected, this returns the shared default stream.

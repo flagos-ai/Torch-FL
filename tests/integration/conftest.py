@@ -12,9 +12,52 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
+from importlib.machinery import PathFinder
+from importlib.util import find_spec
+
 import pytest
 
+from tests.integration.skip_policy import register_skip_policy_markers
+
 pytest_plugins = ("profiler_support", "amp_support")
+
+
+def pytest_collectstart(collector):
+    if not isinstance(collector, pytest.Module) or "torch_fl" in sys.modules:
+        return
+
+    # Some wheels substitute vendor libtorch before the first import of torch.
+    # Preserve that ordering for test modules without starting the device here.
+    # Look up the extension without importing an unbuilt source checkout.
+    package = find_spec("torch_fl")
+    if (
+        package is not None
+        and package.submodule_search_locations is not None
+        and PathFinder.find_spec("torch_fl._C", package.submodule_search_locations)
+        is not None
+    ):
+        import torch_fl  # noqa: F401
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _initialize_flagos_device():
+    """Prepare flagos:0 on the first test that reaches fixture setup."""
+    try:
+        import torch_fl
+
+        if torch_fl.flagos.is_available():
+            torch_fl.flagos.init()
+            return
+    except Exception as exc:  # noqa: BLE001 -- report all runtime setup failures
+        message = (
+            f"flagos integration setup failed for flagos:0: {type(exc).__name__}: {exc}"
+        )
+    else:
+        message = "flagos device is not available for flagos:0."
+
+    # Abort the session with an explicit failure even if its first case is xfailed.
+    pytest.exit(message, returncode=pytest.ExitCode.USAGE_ERROR)
 
 
 # Backend config selection moved fully into torch_fl._select_backend_config(),
@@ -45,6 +88,7 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    register_skip_policy_markers(config)
     # `main_ops` is CI's selection hook (`-m main_ops`). It was registered only in
     # tests/integration/ops/conftest.py, so tests using it directly under
     # tests/integration/ raised PytestUnknownMarkWarning -- and would hard-error
@@ -67,6 +111,10 @@ def pytest_configure(config):
     # (test_comm_native_bridge.py) needs it registered here as well: ops/conftest
     # is loaded only when something under ops/ is collected.
     config.addinivalue_line("markers", "dcu: requires Hygon DCU hardware")
+    config.addinivalue_line(
+        "markers",
+        "flaggems_python: requires the FlagGems Python wrapper backend",
+    )
     # The multi-device contract files sit at the top level of tests/integration/,
     # where nothing sweeps by default: every manifest names what it runs, so a
     # file added there is picked up by no CI job (issue #391). They are selected
@@ -115,11 +163,3 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "amp_grad_scaler: requires the GradScaler unscale/update routes"
     )
-
-    import torch_fl
-
-    if not torch_fl.flagos.is_available():
-        pytest.exit("flagos device is not available.")
-
-    # Initialize flagos device to ensure ACL runtime is properly set up
-    torch_fl.flagos.init()

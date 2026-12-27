@@ -111,20 +111,41 @@ class TestSoftLowpMatrixDispatch:
         assert result.device.type == "flagos"
 
     @pytest.mark.soft_lowp
-    def test_scaled_mm_without_software_kernel_is_gated(self):
-        """Unsupported scaled low-precision matmul remains fail-closed."""
+    def test_scaled_mm_rowwise_scales_are_gated(self):
         dtype = torch.float8_e4m3fn
         a = torch.empty(4, 4, device=DEVICE, dtype=dtype)
         b = torch.empty(4, 4, device=DEVICE, dtype=dtype)
-        scale = torch.ones((), device=DEVICE, dtype=torch.float32)
-        with pytest.raises(
-            RuntimeError, match="soft-lowp _scaled_mm requires a device kernel"
-        ):
-            torch._scaled_mm(a, b, scale, scale, out_dtype=torch.bfloat16)
+        scale_a = torch.ones((4, 1), device=DEVICE, dtype=torch.float32)
+        scale_b = torch.ones((1, 4), device=DEVICE, dtype=torch.float32)
+        with pytest.raises(RuntimeError, match="requires per-tensor FP32 scales"):
+            torch._scaled_mm(a, b, scale_a, scale_b, out_dtype=torch.bfloat16)
 
 
 class TestSoftLowpMatrixNumerics:
-    """The composite FP4 decoder preserves the packed nibble values."""
+    """The software decoders preserve the input encodings."""
+
+    @pytest.mark.parametrize(
+        "dtype,bits",
+        [
+            (torch.float8_e4m3fn, [0x00, 0x01, 0x38, 0xB8, 0x7F]),
+            (torch.float8_e5m2, [0x01, 0x3C, 0xBC, 0x7C, 0xFC, 0x7D]),
+            (torch.float8_e4m3fnuz, [0x00, 0x01, 0x40, 0xC0, 0x80]),
+            (torch.float8_e5m2fnuz, [0x00, 0x01, 0x40, 0xC0, 0x80]),
+            (torch.float8_e8m0fnu, [0x7E, 0x7F, 0x80, 0xFE, 0xFF]),
+        ],
+    )
+    @pytest.mark.soft_lowp
+    def test_fp8_decode_mm(self, dtype, bits):
+        raw = torch.tensor(bits, dtype=torch.uint8).reshape(-1, 1)
+        lhs = raw.to(DEVICE).view(dtype)
+        rhs = torch.ones(1, 1, dtype=torch.bfloat16, device=DEVICE)
+
+        result = torch.mm(lhs, rhs)
+        assert result.device == lhs.device
+        assert lhs.dtype == dtype
+        torch.testing.assert_close(
+            result.cpu(), raw.view(dtype).bfloat16(), atol=0, rtol=0, equal_nan=True
+        )
 
     @pytest.mark.soft_lowp
     def test_fp4_nibble_decode_mm(self):
@@ -138,6 +159,20 @@ class TestSoftLowpMatrixNumerics:
         torch.testing.assert_close(
             result.cpu(), torch.tensor([[0.75]], dtype=torch.bfloat16), atol=0, rtol=0
         )
+
+    @pytest.mark.soft_lowp
+    def test_fp4_decode_all_packed_bytes(self):
+        raw = torch.arange(256, dtype=torch.int64)
+        magnitudes = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.bfloat16)
+        values = torch.cat((magnitudes, -magnitudes))
+        expected = values[torch.stack((raw & 0xF, raw >> 4), dim=1)]
+        packed = raw.to(torch.uint8).reshape(-1, 1).to(DEVICE)
+        lhs = packed.view(torch.float4_e2m1fn_x2)
+        identity = torch.eye(2, dtype=torch.bfloat16).to(DEVICE)
+
+        result = torch.mm(lhs, identity)
+
+        torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
 
     @pytest.mark.soft_lowp
     def test_fp4_non_square_mm_expands_both_operand_layouts(self):
@@ -157,13 +192,13 @@ class TestSoftLowpMatrixNumerics:
         raw = torch.full((2, 2), 0x11, dtype=torch.uint8, device=DEVICE)
         a = raw.view(torch.float4_e2m1fn_x2)
         b = raw.view(torch.float4_e2m1fn_x2)
-        self = torch.zeros(2, 2, device=DEVICE, dtype=torch.bfloat16)
+        bias = torch.full((2, 2), 2.0, device=DEVICE, dtype=torch.bfloat16)
 
-        result = self.addmm_(a, b)
-        assert result is self
+        result = bias.addmm_(a, b, beta=3, alpha=2)
+        assert result is bias
         assert result.device.type == "flagos"
         torch.testing.assert_close(
-            result.cpu(), torch.ones((2, 2), dtype=torch.bfloat16), atol=0, rtol=0
+            result.cpu(), torch.full((2, 2), 8.0, dtype=torch.bfloat16), atol=0, rtol=0
         )
 
 

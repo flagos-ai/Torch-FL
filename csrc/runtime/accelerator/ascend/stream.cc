@@ -14,6 +14,42 @@
 
 #include <flagos.h>
 #include <acl/acl_rt.h>
+#include <atomic>
+
+#include "acl_stream.h"
+
+// The operator library and the native host launcher both use libflagos.
+// Keep one counter here even when the two callers load in separate scopes.
+namespace {
+std::atomic<uint64_t> aclnn_enqueues{0};
+}
+
+void at::native::flagos::ascend::CountAclnnEnqueue() {
+  aclnn_enqueues.fetch_add(1, std::memory_order_relaxed);
+}
+
+extern "C" FLAGOS_EXPORT uint64_t FlagosAscendAclnnEnqueueCount() {
+  return aclnn_enqueues.load(std::memory_order_relaxed);
+}
+
+Stream_t GetDefaultStreamForDevice(int device) {
+  at::native::flagos::ascend::WaitForAscendEagerSubmissions();
+  return reinterpret_cast<Stream_t>(
+      at::native::flagos::ascend::GetDefaultAclStreamForDevice(device));
+}
+
+Stream_t GetCurrentStreamForDevice(int device) {
+  // Raw stream handles can be handed to a consumer such as FlagCX.
+  at::native::flagos::ascend::WaitForAscendEagerSubmissions();
+  return reinterpret_cast<Stream_t>(
+      at::native::flagos::ascend::GetCurrentAclStreamForDevice(device));
+}
+
+Error_t SetCurrentStreamForDevice(int device, Stream_t stream) {
+  at::native::flagos::ascend::SetCurrentAclStreamForDevice(
+      device, reinterpret_cast<aclrtStream>(stream));
+  return Success;
+}
 
 Error_t StreamCreateWithPriority(Stream_t* stream, unsigned int flags, int priority) {
   aclError err = aclrtCreateStream((aclrtStream*)stream);
@@ -31,11 +67,13 @@ Error_t StreamGetPriority(Stream_t stream, int* priority) {
 }
 
 Error_t StreamDestroy(Stream_t stream) {
+  at::native::flagos::ascend::FlushAscendEager();
   aclError err = aclrtDestroyStream((aclrtStream)stream);
   return (err == ACL_SUCCESS) ? Success : ErrorUnknown;
 }
 
 Error_t StreamQuery(Stream_t stream) {
+  at::native::flagos::ascend::FlushAscendEager();
   aclrtStreamStatus status;
   aclError err = aclrtStreamQuery((aclrtStream)stream, &status);
   if (err != ACL_SUCCESS) {
@@ -45,11 +83,13 @@ Error_t StreamQuery(Stream_t stream) {
 }
 
 Error_t StreamSynchronize(Stream_t stream) {
+  at::native::flagos::ascend::FlushAscendEager();
   aclError err = aclrtSynchronizeStream((aclrtStream)stream);
   return (err == ACL_SUCCESS) ? Success : ErrorUnknown;
 }
 
 Error_t StreamWaitEvent(Stream_t stream, Event_t event, unsigned int flags) {
+  at::native::flagos::ascend::FlushAscendEager();
   aclError err = aclrtStreamWaitEvent((aclrtStream)stream, (aclrtEvent)event);
   return (err == ACL_SUCCESS) ? Success : ErrorUnknown;
 }
@@ -70,6 +110,7 @@ Error_t EventDestroy(Event_t event) {
 }
 
 Error_t EventRecord(Event_t event, Stream_t stream) {
+  at::native::flagos::ascend::FlushAscendEager();
   aclError err = aclrtRecordEvent((aclrtEvent)event, (aclrtStream)stream);
   return (err == ACL_SUCCESS) ? Success : ErrorUnknown;
 }

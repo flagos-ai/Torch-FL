@@ -5,13 +5,13 @@ configuration of each accelerator: the number of ops routed to FlagGems or to
 the platform's own vendor kernels, against the ops the platform leaves on
 `cpu_fallback` (`none`).
 
-An op is counted as supported when its final route is anything but `none`; a
+An op is counted as configured for acceleration when its final route is anything but `none`; a
 `# <backend>` annotation does not change the route, so an op routed to FlagGems
 and annotated with the vendor's name counts once, as a FlagGems route. The
 denominator is the generated op list, the same for every platform that ships a
 full-coverage conf.
 
-| Platform | `FLAGOS_ACCELERATOR` | FlagGems | Vendor native | Supported / total | Supported rate |
+| Platform | `FLAGOS_ACCELERATOR` | FlagGems | Vendor native | Configured / total | Configured rate |
 |---|---|---:|---:|---:|---:|
 | NVIDIA CUDA | `cuda` | 549 | 1485 | 2037 / 2037 | 100.0% |
 | PPU | `ppu` | 592 | 1445 | 2037 / 2037 | 100.0% |
@@ -21,7 +21,7 @@ full-coverage conf.
 | Ascend | `ascend` | 221 | 157 | 378 / 2037 | 18.6% |
 | Enflame GCU | `gcu` | 251 | 183 | 434 / 2037 | 21.3% |
 | Moore Threads MUSA | `musa` | 466 | 53 | 519 / 2037 | 25.5% |
-| Iluvatar | `iluvatar` | 585 | 11 | 596 / 2037 | 29.3% |
+| Iluvatar | `iluvatar` | 583 | 13 | 596 / 2037 | 29.3% |
 | Apple MPS | `mps` | 0 | 66 | 66 / 2037 | 3.2% |
 | TsingMicro | `tsingmicro` | 67 | 14 | 81 / 81 | 100.0% |
 | D-Robotics BPU | `bpu` | 0 | 0 | 0 | no per-op kernels |
@@ -55,11 +55,11 @@ python3 scripts/codegen/gen_vendor_confs.py --stats    # coverage table
 
 ## What this table does and does not say
 
-A route is a configuration value, not a measurement. These counts say which
-backend each op is **sent to**; they do not say that the op executes correctly
-on that hardware. Correctness is measured per platform by
-`tests/manual/flaggems_overload_survey.py` against the platform's conf, and the
-resulting verdicts are recorded in that run's evidence, not here. The
+The table describes configured routes. A route alone cannot establish which
+kernel executed or whether its output was correct. Follow the
+[evidence rules](../development/testing.md#execution-evidence) to validate a
+path. Keep per-case verdicts from `tests/manual/flaggems_overload_survey.py`
+with the run that produced them. The
 [Compatibility Matrix](compatibility.md) records the platform-level validation
 status.
 

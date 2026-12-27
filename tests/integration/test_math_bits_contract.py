@@ -31,7 +31,7 @@ everywhere.
 
 import pytest
 import torch
-import torch_fl  # noqa: F401
+import torch_fl
 
 pytestmark = pytest.mark.math_bits
 
@@ -41,6 +41,11 @@ _COMPLEX_INPUT = [-0.4 - 0.6j, 0.25 + 0.5j]
 _COMPLEX_CONJ = [-0.4 + 0.6j, 0.25 - 0.5j]
 _REAL_INPUT = [-0.4, 0.25]
 _REAL_NEG = [0.4, -0.25]
+_BUILD_CONFIG = getattr(torch_fl, "_build_config", None)
+_EXPECT_COMPLEX = getattr(_BUILD_CONFIG, "ACCELERATOR", "") in {
+    "cuda",
+    "nvidia",
+} and getattr(_BUILD_CONFIG, "NATIVE_HOSTS", False)
 
 
 def _conjugate_materialization_supported() -> bool:
@@ -57,12 +62,14 @@ def _conjugate_materialization_supported() -> bool:
         probe = torch.tensor([1 + 1j], dtype=torch.complex128, device="flagos:0")
         torch.resolve_conj(torch.conj(probe)).cpu()
     except Exception:
+        if _EXPECT_COMPLEX:
+            raise
         return False
     return True
 
 
-def _complex_arithmetic_supported() -> bool:
-    """Report whether the backend can run an elementwise op on complex values.
+def _complex_arithmetic_failure() -> str | None:
+    """Report why the backend cannot run an elementwise op on complex values.
 
     Materializing a Conjugate bit only needs byte copies, so a backend can
     satisfy the materialization contract above while having no complex *compute*.
@@ -73,14 +80,17 @@ def _complex_arithmetic_supported() -> bool:
     skipping the complex cases the backend does support.
     """
     if not _conjugate_materialization_supported():
-        return False
+        return "backend cannot materialize Conjugate bits on the flagos device"
     try:
         torch.flagos.set_device(0)
         probe = torch.tensor(_COMPLEX_INPUT, dtype=torch.complex128, device="flagos:0")
         (probe + 0).cpu()
-    except Exception:
-        return False
-    return True
+    except Exception as error:
+        if _EXPECT_COMPLEX:
+            raise
+        detail = str(error).partition("\n")[0] or type(error).__name__
+        return f"backend cannot run complex elementwise ops on the flagos device ({detail})"
+    return None
 
 
 requires_complex = pytest.mark.skipif(
@@ -88,9 +98,10 @@ requires_complex = pytest.mark.skipif(
     reason="backend cannot materialize Conjugate bits on the flagos device",
 )
 
+_complex_arithmetic_skip = _complex_arithmetic_failure()
 requires_complex_arithmetic = pytest.mark.skipif(
-    not _complex_arithmetic_supported(),
-    reason="backend cannot run complex elementwise ops on the flagos device",
+    _complex_arithmetic_skip is not None,
+    reason=_complex_arithmetic_skip or "backend cannot run complex elementwise ops",
 )
 
 

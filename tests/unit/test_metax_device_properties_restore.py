@@ -29,6 +29,9 @@ device -- only that the sequence of calls is the one that avoids it.
 import ctypes
 import importlib.util
 from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -37,10 +40,41 @@ MODULE = REPO_ROOT / "torch_fl" / "accelerator" / "metax" / "_metax_compat.py"
 
 _spec = importlib.util.spec_from_file_location("metax_compat_under_test", MODULE)
 metax = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(metax)
+# Only annotation identity is needed; these protocol tests never load Torch or
+# accelerator libraries, including in the platform-agnostic CI environment.
+with patch.dict(sys.modules, {"torch": SimpleNamespace(device=type("Device", (), {}))}):
+    _spec.loader.exec_module(metax)
 
 # Attribute ids the function reads, and the values this fake reports for them.
-_ATTRS = {16: 64, 10: 32, 39: 1024, 8: 49152, 81: 131072, 21: 8, 22: 0}
+_ATTRS = {
+    1: 512,
+    16: 64,
+    38: 8 * 1024 * 1024,
+    10: 32,
+    39: 1024,
+    8: 49152,
+    81: 131072,
+    21: 8,
+    22: 0,
+}
+
+
+def test_launcher_can_resolve_sdk_symbols():
+    with patch.object(metax.os.path, "isfile", return_value=True), patch.object(
+        ctypes, "CDLL"
+    ) as load:
+        assert metax._load_mcruntime("/opt/maca") is load.return_value
+        load.assert_called_once_with(
+            "/opt/maca/lib/libmcruntime.so", mode=ctypes.RTLD_GLOBAL
+        )
+
+
+def test_missing_runtime_does_not_search_other_libraries():
+    with patch.object(metax.os.path, "isfile", return_value=False), patch.object(
+        ctypes, "CDLL"
+    ) as load:
+        assert metax._load_mcruntime("/opt/maca") is None
+        load.assert_not_called()
 
 
 class _Fn:
@@ -128,6 +162,8 @@ def test_probe_restores_the_device_it_found():
     assert runtime.current_device == 3
     assert props.total_memory == 8192
     assert props.name == "MetaX Fake"
+    assert props.max_threads_per_block == 512
+    assert props.L2_cache_size == 8 * 1024 * 1024
     assert runtime.meminfo_calls == 1
 
 
@@ -164,3 +200,99 @@ def test_probe_leaves_the_device_alone_when_the_read_back_fails():
     metax._query_metax_device_properties(runtime, 2)
     assert runtime.set_device_calls == [2]
     assert runtime.current_device == 2
+
+
+@pytest.mark.parametrize("device_count", [0, 1, 2])
+@pytest.mark.parametrize("late_registration", [False, True])
+def test_cuda_device_count_uses_the_registered_runtime(
+    monkeypatch, device_count, late_registration
+):
+    count = SimpleNamespace(value=device_count)
+    flagos = SimpleNamespace(
+        device_count=lambda: count.value,
+        Event=object(),
+        manual_seed=lambda seed: None,
+        manual_seed_all=lambda seed: None,
+    )
+    cuda = SimpleNamespace(device_count=lambda: 0)
+    torch = SimpleNamespace(cuda=cuda, _C=SimpleNamespace(), device=metax.torch.device)
+    if not late_registration:
+        torch.flagos = flagos
+    monkeypatch.setattr(metax, "torch", torch)
+    monkeypatch.setattr(metax, "_patched", False)
+    monkeypatch.setattr(metax, "_mcruntime", None)
+    monkeypatch.setattr(metax, "_find_metax_path", lambda: "/maca")
+    monkeypatch.setattr(metax, "_load_mcruntime", lambda path: object())
+    monkeypatch.setattr(metax, "_patch_cuda_tensor_ops", lambda path: None)
+    monkeypatch.setattr(metax, "_patch_triton_do_bench", lambda: None)
+
+    assert metax.patch_torch_cuda_for_metax()
+    if late_registration:
+        assert cuda.device_count() == 0
+        torch.flagos = flagos
+        assert metax.patch_torch_cuda_for_metax()
+
+    # FlagGems snapshots this count when it creates its per-device kernel caches.
+    assert cuda.device_count() == device_count
+    assert cuda.Event is flagos.Event
+    count.value = 3
+    assert cuda.device_count() == 3
+
+
+@pytest.mark.parametrize(
+    "has_cuda,owned", [(False, True), (True, True), (False, False)]
+)
+def test_stream_selection_requires_native_guard(monkeypatch, has_cuda, owned):
+    selected = []
+    original = object()
+    cuda = SimpleNamespace(set_stream=original)
+    core = SimpleNamespace()
+    flagos = SimpleNamespace(_C=SimpleNamespace(), set_stream=selected.append)
+    if owned:
+        flagos._C._get_native_current_raw_stream = lambda index: 0
+    if has_cuda:
+        core._cuda_setStream = original
+    monkeypatch.setattr(metax.torch, "_C", core, raising=False)
+    monkeypatch.setattr(metax.torch, "flagos", flagos, raising=False)
+    monkeypatch.setattr(metax.torch, "cuda", cuda, raising=False)
+    metax._patch_registered_device()
+    if has_cuda or not owned:
+        assert cuda.set_stream is original
+    else:
+        previous, target = object(), object()
+        cuda.set_stream(target)
+        cuda.set_stream(previous)
+        assert selected == [target, previous]
+
+
+def test_inductor_uses_registered_stream_and_allocator(monkeypatch):
+    def stats(device):
+        if device == 2:
+            raise RuntimeError("invalid device")
+        return dict(
+            allocated_bytes=11 if device is None else 4,
+            peak_allocated_bytes=22,
+            reserved_bytes=33,
+            peak_reserved_bytes=44,
+        )
+
+    native = object()
+    flagos = SimpleNamespace(
+        device_count=lambda: 2,
+        Stream=object(),
+        current_stream=lambda index: native,
+        memory_stats=stats,
+    )
+    cuda = SimpleNamespace()
+    monkeypatch.setattr(metax.torch, "flagos", flagos, raising=False)
+    monkeypatch.setattr(metax.torch, "cuda", cuda, raising=False)
+    metax._patch_registered_device()
+    assert cuda.Stream is flagos.Stream
+    assert metax._MetaxStreamShim(1)._stream is native
+    assert cuda.max_memory_allocated() - cuda.memory_allocated() == 11
+    assert cuda.memory_allocated("cuda:0") == 4
+    assert cuda.memory_stats(1)["allocated_bytes.all.peak"] == 22
+    assert cuda.memory_reserved() == 33
+    assert cuda.max_memory_reserved() == 44
+    with pytest.raises(RuntimeError, match="invalid device"):
+        cuda.memory_allocated(2)

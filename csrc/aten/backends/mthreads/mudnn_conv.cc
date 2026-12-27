@@ -306,6 +306,8 @@ at::Tensor ConvolutionOverrideableKernelMusa(
     at::IntArrayRef output_padding,
     int64_t groups) {
   if (!ConvSupported(input, weight, transposed)) {
+    TORCH_CHECK(CpuFallbackAllowed(),
+                "MUSA convolution does not permit CPU fallback");
     const auto bias_cpu = bias.has_value() && bias->defined()
         ? std::optional<at::Tensor>(bias->cpu())
         : std::nullopt;
@@ -395,6 +397,8 @@ ConvolutionBackwardOverrideableKernelMusa(
     std::array<bool, 3> output_mask) {
   if (!ConvSupported(input, weight, transposed) ||
       !ConvSupportsDtype(grad_output.scalar_type())) {
+    TORCH_CHECK(CpuFallbackAllowed(),
+                "MUSA convolution backward does not permit CPU fallback");
     auto res = at::convolution_backward(
         grad_output.cpu(),
         input.cpu(),

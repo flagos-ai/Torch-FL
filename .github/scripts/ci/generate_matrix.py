@@ -14,16 +14,19 @@
 # limitations under the License.
 
 """
-CI platform matrix generator with changed-file filtering and label routing.
+Standalone diagnostic matrix generator with changed-file and label routing.
+
+Ordinary pull request CI uses the full matrix in flagcicd_plan.py.
 
 For schedule / push: returns all configured platforms.
 For workflow_dispatch: uses ``--dispatch-platforms`` (``all`` by default).
 For pull_request:
-  1. If a PR label matches ``platform:<name>``   → run only that platform.
-  2. If a PR label matches ``platform:all``       → run all platforms.
-  3. Otherwise match every changed file against per-platform watch paths.
-     Shared or unrecognized code runs all platforms; documentation alone
-     runs the platform-agnostic checks without hardware jobs.
+  1. Routing labels take precedence over changed-file selection.
+     ``platform:<name>`` selects its platform; ``platform:all`` and unknown
+     platform labels require every platform.
+  2. Without routing labels, match changed files against watch paths.
+     Shared or unrecognized code and unavailable diffs require every platform;
+     documentation alone runs no hardware.
 
 Usage (called from a GitHub Actions step):
     python .github/scripts/ci/generate_matrix.py \\
@@ -34,13 +37,8 @@ Usage (called from a GitHub Actions step):
         --dispatch-platforms "ascend" \\
         >> "$GITHUB_OUTPUT"
 
-A boxing platform (.github/configs/<p>.yml with ``boxing_lane: true``) is
-scheduled twice: the bare platform name runs the vendor build, and the
-``<p>-boxing`` lane runs the CUDA-boxing build of the same platform. The two
-are selected together -- there is no way to ask for one and not the other.
-
 Output written to GITHUB_OUTPUT:
-    platforms=["ascend","cuda","dcu","dcu-boxing","hygon","hygon-boxing"]
+    platforms=["ascend","hygon","nvidia","thead"]
 """
 
 from __future__ import annotations
@@ -67,45 +65,18 @@ def _load_platforms(configs_dir: pathlib.Path) -> list[str]:
     )
 
 
-def _platform_config(configs_dir: pathlib.Path, platform: str) -> dict:
+def _platform_config(
+    configs_dir: pathlib.Path, platform: str, platform_configs=None
+) -> dict:
     """One platform's config, or {} when it cannot be read."""
+    if platform_configs is not None:
+        cfg = platform_configs[platform]
+        return cfg if isinstance(cfg, dict) else {}
     try:
         cfg = yaml.safe_load((configs_dir / f"{platform}.yml").read_text())
     except (OSError, yaml.YAMLError):
         return {}
     return cfg if isinstance(cfg, dict) else {}
-
-
-def boxing_platforms(configs_dir: pathlib.Path, platforms: list[str]) -> list[str]:
-    """The platforms whose config opts into a second, CUDA-boxing lane.
-
-    Read from ``boxing_lane: true`` in the platform's own config rather than
-    from a list here: the flag is a statement about that platform's build, and
-    it sits beside the ``environment_check`` that holds the lane to it.
-    """
-    return [
-        platform
-        for platform in platforms
-        if _platform_config(configs_dir, platform).get("boxing_lane") is True
-    ]
-
-
-def _schedule(platforms: list[str], boxing: list[str]) -> list[str]:
-    """Each boxing platform followed by its ``<p>-boxing`` lane."""
-    lanes = []
-    for platform in platforms:
-        lanes.append(platform)
-        if platform in boxing:
-            lanes.append(f"{platform}-boxing")
-    return lanes
-
-
-def _platform_of(lane: str, boxing: list[str]) -> str:
-    """The platform a lane name stands for (``dcu-boxing`` -> ``dcu``)."""
-    for platform in boxing:
-        if lane == f"{platform}-boxing":
-            return platform
-    return lane
 
 
 def _changed_files(
@@ -144,21 +115,15 @@ def _platforms_from_files(
     changed: list[str] | None,
     all_platforms: list[str],
     configs_dir: pathlib.Path,
-    boxing: list[str] | None = None,
+    reasons: list[dict] | None = None,
+    platform_configs=None,
 ) -> list[str]:
-    """The lanes a pull request's changed files select."""
-    platforms = _platforms_from_files_bare(changed, all_platforms, configs_dir)
-    if boxing is None:
-        boxing = boxing_platforms(configs_dir, all_platforms)
-    return _schedule(platforms, boxing)
+    def explain(kind, **details):
+        if reasons is not None:
+            reasons.append({"kind": kind, **details})
 
-
-def _platforms_from_files_bare(
-    changed: list[str] | None,
-    all_platforms: list[str],
-    configs_dir: pathlib.Path,
-) -> list[str]:
     if changed is None:
+        explain("diff_unavailable")
         return all_platforms
     code = [
         path
@@ -166,23 +131,30 @@ def _platforms_from_files_bare(
         if not path.startswith("docs/") and not path.endswith((".md", ".rst"))
     ]
     if not code:
+        explain("documentation_or_empty_diff")
         return []
     watches = {}
     for platform in all_platforms:
         try:
-            cfg = yaml.safe_load((configs_dir / f"{platform}.yml").read_text())
+            cfg = (
+                platform_configs[platform]
+                if platform_configs is not None
+                else yaml.safe_load((configs_dir / f"{platform}.yml").read_text())
+            )
             watch = cfg.get("paths_watch")
             if (
                 not isinstance(watch, list)
                 or not watch
                 or not all(isinstance(pattern, str) and pattern for pattern in watch)
             ):
+                explain("invalid_watch_paths", platform=platform)
                 return all_platforms
             watches[platform] = watch + [
                 f".github/configs/{platform}.yml",
                 f".github/workflows/integration-test-{platform}.yml",
             ]
         except (OSError, yaml.YAMLError, AttributeError):
+            explain("invalid_watch_paths", platform=platform)
             print(
                 f"::warning::Invalid watch paths for {platform}; running all platforms",
                 file=sys.stderr,
@@ -197,7 +169,9 @@ def _platforms_from_files_bare(
         }
         if not affected:
             # Unknown/shared code must never disappear behind one vendor match.
+            explain("unmatched_path", path=path)
             return all_platforms
+        explain("watch_paths", path=path, platforms=sorted(affected))
         selected.update(affected)
     return [platform for platform in all_platforms if platform in selected]
 
@@ -230,34 +204,66 @@ def _platforms_from_labels(
     return [platform for platform in all_platforms if platform in set(routing)]
 
 
-def _platforms_from_dispatch(
-    requested: str,
-    all_platforms: list[str],
-    boxing: list[str] | None = None,
-) -> list[str]:
-    """Validate and return the lanes requested by workflow_dispatch.
-
-    A platform name selects its lanes whole: naming ``dcu`` dispatches the DCU
-    vendor build and ``dcu-boxing`` together, which is what a person asking for
-    DCU means and keeps the two from ratcheting apart. Naming the lane itself
-    (``dcu-boxing``) is accepted too, and also brings its platform's other
-    build: there is no way to ask for one lane and not the other.
-    """
-    if boxing is None:
-        boxing = []
-    lanes = _schedule(all_platforms, boxing)
+def _platforms_from_dispatch(requested: str, all_platforms: list[str]) -> list[str]:
+    """Validate and return the platforms requested by workflow_dispatch."""
     values = [value.strip() for value in requested.split(",") if value.strip()]
     if not values or values == ["all"]:
-        return lanes
-    platforms = {_platform_of(value, boxing) for value in values}
-    if "all" in platforms or any(value not in all_platforms for value in platforms):
+        return all_platforms
+    platforms = set(values)
+    if "all" in platforms or platforms.difference(all_platforms):
         unknown = sorted(platforms - set(all_platforms) - {"all"})
         detail = f": {', '.join(unknown)}" if unknown else ""
         raise ValueError(f"invalid workflow_dispatch platform selection{detail}")
-    # Every lane of a named platform is dispatched, the boxing lane included:
-    # the two are one wheel built two ways, so asking for the platform is
-    # asking for both.
-    return [lane for lane in lanes if _platform_of(lane, boxing) in platforms]
+    return [platform for platform in all_platforms if platform in platforms]
+
+
+def select_platforms(
+    event_name,
+    configs_dir,
+    changed=None,
+    labels=(),
+    dispatch_platforms="",
+    *,
+    platform_configs=None,
+):
+    """Retain upstream label precedence and record the selection policy."""
+    known = (
+        sorted(platform_configs)
+        if platform_configs is not None
+        else _load_platforms(configs_dir)
+    )
+    if not known:
+        raise ValueError(f"No platform configs found in {configs_dir}")
+    reasons = []
+    if event_name == "workflow_dispatch":
+        selected = _platforms_from_dispatch(dispatch_platforms, known)
+        reasons.append({"kind": "dispatch", "requested": dispatch_platforms or "all"})
+    elif event_name != "pull_request":
+        selected = known
+        reasons.append({"kind": "full_event", "event_name": event_name})
+    else:
+        label_platforms = _platforms_from_labels(labels, known)
+        if label_platforms is None:
+            selected = _platforms_from_files(
+                changed, known, configs_dir, reasons, platform_configs
+            )
+        else:
+            selected = label_platforms
+            routing = sorted(label for label in labels if label.startswith("platform:"))
+            reasons.append(
+                {
+                    "kind": "labels",
+                    "labels": routing,
+                    "policy": "label_priority",
+                    "requested_lanes": label_platforms,
+                }
+            )
+            if any(
+                label.split(":", 1)[1].strip() not in (*known, "all")
+                for label in routing
+            ):
+                reasons[-1]["fallback"] = "unknown_platform_label"
+    return selected, reasons
 
 
 def main() -> None:
@@ -299,47 +305,25 @@ def main() -> None:
             file=sys.stderr,
         )
         sys.exit(1)
-
-    all_platforms = _load_platforms(configs_dir)
-    boxing = boxing_platforms(configs_dir, all_platforms)
-    if not all_platforms:
-        print(
-            f"::error::No platform configs found in {configs_dir}",
-            file=sys.stderr,
-        )
+    if not _load_platforms(configs_dir):
+        print(f"::error::No platform configs found in {configs_dir}", file=sys.stderr)
         sys.exit(1)
 
-    if args.event_name == "workflow_dispatch":
-        try:
-            selected = _platforms_from_dispatch(
-                args.dispatch_platforms,
-                all_platforms,
-                boxing,
-            )
-        except ValueError as exc:
-            print(f"::error::{exc}", file=sys.stderr)
-            sys.exit(2)
-        print(f"platforms={json.dumps(selected)}")
-        return
-
-    # Other non-PR events always run the full matrix.
-    if args.event_name != "pull_request":
-        print(f"platforms={json.dumps(_schedule(all_platforms, boxing))}")
-        return
-
-    # PR: label routing takes priority over file-change filtering.
     labels = [lb.strip() for lb in args.pr_labels.split(",") if lb.strip()]
-    label_platforms = _platforms_from_labels(labels, all_platforms)
-    if label_platforms is not None:
-        print(f"platforms={json.dumps(_schedule(label_platforms, boxing))}")
-        return
-
-    # PR: compute reduced matrix from changed files.
-    if args.changed_files is not None:
-        changed = [f for f in args.changed_files.splitlines() if f.strip()]
-    else:
-        changed = _changed_files(args.base_ref, args.base_sha, args.head_sha)
-    selected = _platforms_from_files(changed, all_platforms, configs_dir, boxing)
+    changed = None
+    if args.event_name == "pull_request":
+        changed = (
+            [f for f in args.changed_files.splitlines() if f.strip()]
+            if args.changed_files is not None
+            else _changed_files(args.base_ref, args.base_sha, args.head_sha)
+        )
+    try:
+        selected, _reasons = select_platforms(
+            args.event_name, configs_dir, changed, labels, args.dispatch_platforms
+        )
+    except ValueError as exc:
+        print(f"::error::{exc}", file=sys.stderr)
+        sys.exit(2)
     print(f"platforms={json.dumps(selected)}")
 
 
