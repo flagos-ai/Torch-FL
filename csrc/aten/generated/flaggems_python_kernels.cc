@@ -1756,6 +1756,14 @@ at::Tensor & ConjPhysicalInplaceKernelPython(at::Tensor & self) {
 
 static TypedSourceSlot ConstantPadNdFnSource("aten::constant_pad_nd", "flag_gems.constant_pad_nd", "621273739f8d32d92137d480e27294bdf0e23734eeee4993cb8aaf1270fd19f2", "{\"abi\": \"621273739f8d32d92137d480e27294bdf0e23734eeee4993cb8aaf1270fd19f2\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.constant_pad_nd\", \"op\": \"aten::constant_pad_nd\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ConstantPadNdKernelPython(const at::Tensor & self, at::IntArrayRef pad, const at::Scalar & value) {
+#if defined(FLAGOS_ACCEL_DCU)
+  if (self.is_complex() && value.equal(0)) {
+    at::DimVector real_pad{0, 0};
+    real_pad.append(pad.begin(), pad.end());
+    return at::native::flagos::view_as_complex(at::native::constant_pad_nd(
+        at::native::flagos::view_as_real(self), real_pad, value));
+  }
+#endif
 #if defined(FLAGOS_NATIVE_HOSTS) && \
     (defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU) || \
      defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_ILUVATAR) || defined(FLAGOS_ACCEL_MUSA))

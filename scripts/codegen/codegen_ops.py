@@ -3203,6 +3203,18 @@ def gen_flaggems_python_kernel(
             self="reduction_input", dim="reduced_axes", keepdim="reduction_keepdim"
         )
     if op == "constant_pad_nd":
+        # ATen resizes a transform axis with zero padding before dispatching
+        # to _fft_c2c or _fft_c2r. Preserve both components on the device.
+        layout_prelude += (
+            "#if defined(FLAGOS_ACCEL_DCU)\n"
+            "  if (self.is_complex() && value.equal(0)) {\n"
+            "    at::DimVector real_pad{0, 0};\n"
+            "    real_pad.append(pad.begin(), pad.end());\n"
+            "    return at::native::flagos::view_as_complex(at::native::constant_pad_nd(\n"
+            "        at::native::flagos::view_as_real(self), real_pad, value));\n"
+            "  }\n"
+            "#endif\n"
+        )
         # Use the native fill and copy composition when the published rank
         # wrapper cannot lower its Python scheduling object. On MetaX, keep
         # ordinary mask fills on FlagGems to avoid Python fill submissions.

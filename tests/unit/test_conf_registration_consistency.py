@@ -496,8 +496,9 @@ def test_metax_tileops_experiment_registration_matches_its_conf():
         ("mthreads", {}, ["vendor", "flaggems"]),
         ("nvidia", {}, ["flaggems"]),
         ("nvidia", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
-        ("hygon", {}, ["flaggems"]),
-        ("hygon", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
+        ("hygon", {}, ["vendor", "flaggems"]),
+        ("hygon", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["flaggems"]),
+        ("hygon", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["vendor", "flaggems", "native_host"]),
         ("thead", {}, ["flaggems"]),
         ("thead", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
         ("metax", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
@@ -775,12 +776,8 @@ def test_conf_route_counts_are_stable():
         #
         # SDPA names the NVIDIA SDK route registered by sdp_choice_stub.cc.
         "nvidia": {"flaggems": 556, "none": 1478, "nvidia": 1},
-        # dcu/metax/ppu are CUDA-ABI platforms with no vendor kernel of their
-        # own on this tree, and a default conf never routes boxing (AGENTS.md,
-        # "Day-0 boxing confs"): what FlagGems does not cover -- including each
-        # platform's measured triton gaps -- is `none` (cpu_fallback). The
-        # boxing routes live in backends_<platform>_boxing.conf.
-        "hygon": {"none": 1577, "flaggems": 468},
+        # DTK rocFFT handles the three functional Fourier transforms.
+        "hygon": {"none": 1574, "flaggems": 468, "hygon": 3},
         # embedding and embedding.out gained a native topsaten kernel and now
         # route to gcu instead of falling through to none; see
         # NATIVE_TRITON_GAPS in scripts/codegen/gen_vendor_confs.py.
