@@ -4,6 +4,7 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <ATen/ops/_cdist_forward_native.h>
 #if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
 #include "../backends/flagos/hygon_adapters.h"
 #endif
@@ -118,6 +119,10 @@ at::Tensor PrivCdistBackwardKernelPython(const at::Tensor & grad, const at::Tens
 
 static TypedSourceSlot PrivCdistForwardFnSource("aten::_cdist_forward", "flag_gems._cdist_forward", "73456f1253fe5d816e31dc8692c063ab1e5e1782266a69b6a2a1bc839bcae3fb", "{\"abi\": \"73456f1253fe5d816e31dc8692c063ab1e5e1782266a69b6a2a1bc839bcae3fb\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"double\"}, {\"keyword\": null, \"type\": \"::std::optional<int64_t>\"}], \"host\": \"flag_gems._cdist_forward\", \"op\": \"aten::_cdist_forward\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor PrivCdistForwardKernelPython(const at::Tensor & x1, const at::Tensor & x2, double p, ::std::optional<int64_t> compute_mode) {
+#if defined(FLAGOS_ACCEL_CUDA)
+  if (x1.numel() == 0 || x2.numel() == 0)
+    return at::native::_cdist_forward(x1, x2, p, compute_mode);
+#endif
   auto result = PrivCdistForwardFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems._cdist_forward", {x1, x2, p, compute_mode}); }, static_cast<const at::Tensor&>(x1), static_cast<const at::Tensor&>(x2), static_cast<const double&>(p), static_cast<const ::std::optional<int64_t>&>(compute_mode));
   UnboxToFlagos(result);
   return result;
@@ -4103,7 +4108,7 @@ at::Tensor MaskedScatterKernelPython(const at::Tensor & self, const at::Tensor &
 
 static TypedSourceSlot MaskedScatterInplaceFnSource("aten::masked_scatter_", "flag_gems.masked_scatter_", "6cab88bcf8ea35b59d01b065346ca836fe342c6a2e531b0b6d3a2bfd0a660de6", "{\"abi\": \"6cab88bcf8ea35b59d01b065346ca836fe342c6a2e531b0b6d3a2bfd0a660de6\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.masked_scatter_\", \"op\": \"aten::masked_scatter_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & MaskedScatterInplaceKernelPython(at::Tensor & self, const at::Tensor & mask, const at::Tensor & source) {
-#if defined(USE_GCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_KUNLUNXIN) || defined(USE_MUSA)
+#if defined(USE_GCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_KUNLUNXIN) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_CUDA)
   at::assert_no_internal_overlap(self);
   TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ requires a boolean mask");
   TORCH_CHECK(self.scalar_type() == source.scalar_type(), "masked_scatter_ requires matching dtypes");
@@ -5210,7 +5215,8 @@ at::Tensor ReflectionPad3dBackwardKernelPython(const at::Tensor & grad_output, c
 
 static TypedSourceSlot ReluFnSource("aten::relu", "flag_gems.relu", "29d234501d214a447abe2b6051572dd9801cb041a7ebb25ba5c467f0b069aa49", "{\"abi\": \"29d234501d214a447abe2b6051572dd9801cb041a7ebb25ba5c467f0b069aa49\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.relu\", \"op\": \"aten::relu\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ReluKernelPython(const at::Tensor & self) {
-#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA) || defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN)
+#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA) || \
+    defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_CUDA)
   if (self.is_floating_point())
     return at::where(self.lt(0), at::zeros_like(self), self);
 #endif

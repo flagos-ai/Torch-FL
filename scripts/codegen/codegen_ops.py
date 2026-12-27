@@ -1668,6 +1668,15 @@ def gen_flaggems_python_kernel(
         return expression
 
     def finish(body, prelude=""):
+        if op == "_cdist_forward":
+            # The published host flattens the batch with view(-1, rows, cols).
+            # ATen handles empty axes before flattening and validates the input.
+            prelude += (
+                "#if defined(FLAGOS_ACCEL_CUDA)\n"
+                "  if (x1.numel() == 0 || x2.numel() == 0)\n"
+                "    return at::native::_cdist_forward(x1, x2, p, compute_mode);\n"
+                "#endif\n"
+            )
         if op == "_euclidean_dist":
             # The published FlagGems kernel only accepts matrices. ATen's
             # decomposition preserves batch broadcasting and operand layouts.
@@ -1786,7 +1795,7 @@ def gen_flaggems_python_kernel(
                 "#endif\n"
             )
         if op == "masked_scatter_":
-            prelude += """#if defined(USE_GCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_KUNLUNXIN) || defined(USE_MUSA)
+            prelude += """#if defined(USE_GCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_KUNLUNXIN) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_CUDA)
   at::assert_no_internal_overlap(self);
   TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ requires a boolean mask");
   TORCH_CHECK(self.scalar_type() == source.scalar_type(), "masked_scatter_ requires matching dtypes");
@@ -2102,7 +2111,8 @@ def gen_flaggems_python_kernel(
         if op == "relu":
             # FlagGems 5.5 selects zero for NaN. Preserve NaNs and signed zero.
             prelude += (
-                "#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA) || defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN)\n"
+                "#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA) || \\\n"
+                "    defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_CUDA)\n"
                 "  if (self.is_floating_point())\n"
                 "    return at::where(self.lt(0), at::zeros_like(self), self);\n"
                 "#endif\n"
@@ -4602,6 +4612,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         if header not in refreshed.split(_OUT_ADAPTER_MARKER, 1)[0]:
             refreshed = refreshed.replace(include, include + "\n" + header, 1)
     for native_include in (
+        "#include <ATen/ops/_cdist_forward_native.h>",
         "#include <c10/util/bit_cast.h>",
         "#include <ATen/DimVector.h>",
         "#include <ATen/native/Padding.h>",
@@ -4631,6 +4642,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("all.dim", "functional_pure", set()),
         ("any.dim", "functional_pure", set()),
         ("any.dims", "functional_pure", set()),
+        ("_cdist_forward", "functional_pure", set()),
         ("_linalg_eigvals", "functional_pure", set()),
         ("nonzero", "functional_pure", set()),
         ("kthvalue", "tuple_return", set()),
@@ -4753,6 +4765,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "all.dim": "all_dim",
                 "any.dim": "any_dim",
                 "any.dims": "any_dims",
+                "_cdist_forward": "_cdist_forward",
                 "_linalg_eigvals": "_linalg_eigvals",
                 "nonzero": "nonzero",
                 "kthvalue": "kthvalue",
@@ -5765,6 +5778,7 @@ def main():
         "#include <c10/util/bit_cast.h>",
         "#include <ATen/DimVector.h>",
         "#include <ATen/native/Padding.h>",
+        "#include <ATen/ops/_cdist_forward_native.h>",
         "#include <ATen/ops/movedim_native.h>",
         "#include <ATen/native/Resize.h>",
         "#include <c10/util/safe_numerics.h>",
