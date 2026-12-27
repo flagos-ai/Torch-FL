@@ -119,6 +119,10 @@ _POWER_OF_TWO_HEURISTICS = {
         "mean_dim_kernel_non_inner",
         "c968ad14d3ba76ed87c29e5e9346a0e392cdaeaeb01c0774cfd7c5c489394d1c",
     ): ("TILE_N",),
+    (
+        "mean_dim_kernel_non_inner",
+        "56072a75ec78b01ba81a0fc6851000ea7e8605454b8825b276f58e3a2547cd0c",
+    ): ("TILE_N",),
 }
 
 _native_commands = []

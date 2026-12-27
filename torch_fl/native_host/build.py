@@ -603,6 +603,20 @@ def source_module(module, package, modules=()):
         node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
     }
     if (
+        module.__name__ == "flag_gems.ops.nllloss"
+        and digest == "7c2fee61175ce8b257b9ade283f4a6d008132c1faf4d1cf955402da735b9cb0e"
+    ):
+        # The published backward plan caches compiled[grid] in _CODE. Calling
+        # that Python launcher on a hit bypasses the native specialization
+        # cache. Keep the original argument tuple and kernel call on every run.
+        (scope,) = [
+            node
+            for node in ast.walk(visible["make_nll_plan"])
+            if isinstance(node, ast.With)
+        ]
+        _, _, arguments, branch = scope.body[-4:]
+        scope.body[-4:] = [arguments, ast.Expr(branch.body[0].value)]
+    if (
         path.parts[-3:] == ("_mthreads", "ops", "bmm.py")
         and digest == "e68e99d9a16cb534dab59d399da0609168e47b39196963e52431adacd7c2794f"
     ):

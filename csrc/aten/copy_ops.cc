@@ -175,7 +175,7 @@ static bool CanCopyTypesOnDevice(at::ScalarType src, at::ScalarType dst) {
   if (src == at::kShort && dst == at::kShort) return true;
   if (HygonFp64CopyFor(src, dst)) return true;
 #endif
-#if defined(FLAGOS_ACCEL_CUDA)
+#if defined(FLAGOS_ACCEL_CUDA) || (defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS))
   // FlagGems radix sort uses unsigned prefix offsets on the GPU.
   if (src == at::kUInt32 || dst == at::kUInt32) {
     const auto other = src == at::kUInt32 ? dst : src;

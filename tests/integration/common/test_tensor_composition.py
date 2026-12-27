@@ -1551,9 +1551,14 @@ def test_nll_backward_mean_ignores_padding_with_scalar_gradient():
             total.to(device),
         )
 
-    actual = backward("flagos:0")
-    assert actual.device == torch.device("flagos:0")
-    torch.testing.assert_close(actual.cpu(), backward("cpu"), rtol=1e-4, atol=1e-4)
+    # Reuse the same specialization after changing the labels and total weight.
+    for all_ignored in (False, True):
+        if all_ignored:
+            labels.fill_(-100)
+            total.zero_()
+        actual = backward("flagos:0")
+        assert actual.device == torch.device("flagos:0")
+        torch.testing.assert_close(actual.cpu(), backward("cpu"), rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.anyplatform
