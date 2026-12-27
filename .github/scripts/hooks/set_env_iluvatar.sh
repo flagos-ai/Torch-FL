@@ -21,6 +21,9 @@ fi
 export VIRTUAL_ENV="$VENV_ROOT"
 export PATH="/opt/torch-fl-iluvatar-venv/bin:/usr/local/corex/bin:$PATH"
 export COREX_PATH=/usr/local/corex
+# FlagTree derives its SDK root from the real path of ixsmi. The host
+# driver mount contains ixsmi but only the image ships the compiler bitcode.
+export TRITON_LIBCUDA_PATH="$COREX_PATH"
 # Clear legacy image defaults in this shell and subsequent Actions steps.
 # The independent runtime must never select a vendor torch facade.
 export FLAGOS_VENDOR_TORCH_LIB=""
@@ -89,7 +92,7 @@ fi
 # against its legacy indexes. Only pass the checkout's pins to later steps.
 export TORCH_FL_FLAGTREE_VERSION="$FLAGTREE_VERSION"
 export TORCH_FL_FLAGGEMS_VERSION="$FLAGGEMS_VERSION"
-export_ci_env FLAGCX_TORCH_BACKEND PATH VIRTUAL_ENV PYTHONPATH PYTHONNOUSERSITE COREX_PATH \
+export_ci_env FLAGCX_TORCH_BACKEND PATH VIRTUAL_ENV PYTHONPATH PYTHONNOUSERSITE COREX_PATH TRITON_LIBCUDA_PATH \
   FLAGOS_ACCELERATOR FLAGOS_BUILD_VENDOR FLAGOS_BUILD_FLAGGEMS \
   FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_TILEOPS \
   FLAGOS_SKIP_CUDA_ASSETS FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_JOBS \

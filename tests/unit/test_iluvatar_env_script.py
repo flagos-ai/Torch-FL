@@ -44,6 +44,7 @@ pip_retry() { echo "$*"; }
 build_flagos_inplace() {
   test -z "$FLAGOS_VENDOR_TORCH_LIB"
   test -z "$FLAGOS_VENDOR_TORCH_VERSION"
+  test "$TRITON_LIBCUDA_PATH" = "$COREX_PATH"
   echo CPU-core-build
 }
 source "$2"
@@ -58,6 +59,7 @@ source "$2"
             GITHUB_PATH="",
             FLAGOS_VENDOR_TORCH_LIB="/legacy/vendor/torch/lib",
             FLAGOS_VENDOR_TORCH_VERSION="vendor-version",
+            TRITON_LIBCUDA_PATH="/opt/host-corex",
             FLAGTREE_VERSION_iluvatar="test-tree",
             FLAGTREE_INDEX_URL_DEFAULT="https://example.invalid/tree",
             FLAGGEMS_VERSION_DEFAULT="test-gems",
@@ -84,6 +86,7 @@ source "$2"
         row.startswith(("FLAGTREE_VERSION=", "FLAGGEMS_VERSION=")) for row in rows
     )
     assert "FLAGCX_TORCH_BACKEND=flagos" in rows
+    assert "TRITON_LIBCUDA_PATH=/usr/local/corex" in rows
     assert "FLAGOS_VENDOR_TORCH_LIB=" in rows
     assert "FLAGOS_VENDOR_TORCH_VERSION=" in rows
 
