@@ -179,11 +179,14 @@ def compile_request(request):
     # Autotune only fresh worker-owned buffers. A selected configuration is a
     # kernel specialization, not a replay of a user's allocation or stream.
     prototype = call(*tensors)
-    fresh_views = [
-        any(torch._C._is_alias_of(value, t) for t in tensors)
-        and all(value._cdata != t._cdata for t in tensors)
-        for value in prototype
-    ]
+    # Each decoded input owns independent storage. Record the input behind
+    # each fresh view, excluding in-place results that must retain identity.
+    view_inputs = {
+        i: j
+        for i, value in enumerate(prototype)
+        for j, tensor in enumerate(tensors)
+        if value._cdata != tensor._cdata and torch._C._is_alias_of(value, tensor)
+    }
 
     def capture_run(self, *args, **kwargs):
         import triton
@@ -387,11 +390,24 @@ def compile_request(request):
         raise ValueError("unknown generated GIL ABI")
     cpp = cpp.replace("py::gil_scoped_release_simple release;", "// Native entry.")
     cpp += "\n" + native_guard(graph)
-    # Dispatch alias through ADInplaceOrView to share the version counter.
-    cpp += '\n#include <ATen/ops/alias.h>\n#include <torch/csrc/inductor/aoti_torch/utils.h>\nextern "C" void flagos_host_entry(AtenTensorHandle* in, AtenTensorHandle* out) {\n  inductor_entry_impl(in, out);\n'
-    for i, fresh in enumerate(fresh_views):
-        if fresh:
-            cpp += f"  auto* value_{i} = torch::aot_inductor::tensor_handle_to_tensor_pointer(out[{i}]);\n  *value_{i} = at::alias(*value_{i});\n"
+    # Inductor consumes the input handles. Its reinterpret_tensor_wrapper
+    # shares storage but can give the view an independent version counter.
+    cpp += """
+#include <ATen/ops/alias.h>
+#include <torch/csrc/inductor/aoti_torch/utils.h>
+extern "C" void flagos_host_entry(AtenTensorHandle* in, AtenTensorHandle* out) {
+"""
+    for j in sorted(set(view_inputs.values())):
+        cpp += f"""  auto version_{j} = torch::aot_inductor::tensor_handle_to_tensor_pointer(in[{j}])
+      ->unsafeGetTensorImpl()->version_counter();
+"""
+    cpp += "  inductor_entry_impl(in, out);\n"
+    for i, j in view_inputs.items():
+        cpp += f"""  auto* value_{i} = torch::aot_inductor::tensor_handle_to_tensor_pointer(out[{i}]);
+  *value_{i} = at::alias(*value_{i});
+  if (version_{j}.enabled() && !value_{i}->is_inference())
+    value_{i}->unsafeGetTensorImpl()->set_version_counter(version_{j});
+"""
     cpp += "}\n"
     target = request.parent / "host.cpp"
     target.write_text(cpp)
@@ -438,6 +454,11 @@ def compile_request(request):
             raise ValueError("generated output changed tensor identity")
     for tensor, reference in zip(tensors, after):
         torch.testing.assert_close(tensor.cpu(), reference, equal_nan=True)
+    for j in sorted(set(view_inputs.values())):
+        torch.autograd.graph.increment_version(tensors[j])
+    for i, j in view_inputs.items():
+        if actual[i]._version != tensors[j]._version:
+            raise ValueError("generated view lost its input version counter")
     artifact = {
         "key": spec["key"],
         "outputs": spec["outputs"],
