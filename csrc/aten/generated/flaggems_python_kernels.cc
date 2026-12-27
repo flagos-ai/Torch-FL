@@ -4,6 +4,9 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
+#include "../backends/flagos/hygon_adapters.h"
+#endif
 #include <c10/util/bit_cast.h>
 #include <ATen/ops/ones.h>
 #include <ATen/NamedTensorUtils.h>
@@ -459,6 +462,12 @@ static TypedSourceSlot PrivScaledDotProductFlashAttentionBackwardFnSource("aten:
 static TypedSourceSlot PrivSoftmaxFnSource("aten::_softmax", "flag_gems.softmax", "87fb0fe6cd92f856cb3d12d8c26b6fab2f54c3886e5ac26627a407d8e8b6b07a", "{\"abi\": \"87fb0fe6cd92f856cb3d12d8c26b6fab2f54c3886e5ac26627a407d8e8b6b07a\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.softmax\", \"op\": \"aten::_softmax\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor PrivSoftmaxKernelPython(const at::Tensor & self, int64_t dim, bool half_to_float) {
   const auto dense_input = self.contiguous();
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
+  if (self.scalar_type() == at::kDouble && !half_to_float) {
+    auto output = hygon::DoubleSoftmax(dense_input, dim);
+    if (output.defined()) return output;
+  }
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (auto result = ::flagos::nvidia::TryOrderedSoftmax(self, dim, half_to_float, false); result.defined())
     return result;
@@ -5326,6 +5335,10 @@ at::Tensor & ScatterAddInplaceKernelPython(at::Tensor & self, int64_t dim, const
 
 static TypedSourceSlot ScatterReduceTwoFnSource("aten::scatter_reduce.two", "flag_gems.scatter_reduce", "6680085e9a4532a7b676df70b3ac3a86722eec3e94c3f9bdbe79014f67ab2714", "{\"abi\": \"6680085e9a4532a7b676df70b3ac3a86722eec3e94c3f9bdbe79014f67ab2714\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"c10::string_view\"}, {\"keyword\": \"include_self\", \"type\": \"bool\"}], \"host\": \"flag_gems.scatter_reduce\", \"op\": \"aten::scatter_reduce.two\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ScatterReduceTwoKernelPython(const at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Tensor & src, c10::string_view reduce, bool include_self) {
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
+  if (auto output = hygon::TryScatterBins(self, dim, index, src, reduce, include_self);
+      output.defined()) return output;
+#endif
   auto result = ScatterReduceTwoFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.scatter_reduce", {self, dim, index, src, reduce}, {PyKwarg{"include_self", include_self}}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(index), static_cast<const at::Tensor&>(src), static_cast<const c10::string_view&>(reduce), static_cast<const bool&>(include_self));
   UnboxToFlagos(result);
   return result;
@@ -5557,6 +5570,11 @@ at::Tensor & SoftshrinkOutKernelPython(const at::Tensor & self, const at::Scalar
 
 static TypedSourceSlot SortFnSource("aten::sort", "flag_gems.sort", "5de43d7fe661d6fd8e6640ecd3a38cb0cfcadf4af27409497fd76207dd96dad3", "{\"abi\": \"5de43d7fe661d6fd8e6640ecd3a38cb0cfcadf4af27409497fd76207dd96dad3\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.sort\", \"op\": \"aten::sort\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor> SortKernelPython(const at::Tensor & self, int64_t dim, bool descending) {
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
+  if (self.scalar_type() == at::kLong && self.dim() == 1 && self.is_contiguous() &&
+      self.numel() <= std::numeric_limits<int>::max())
+    return hygon::SortVector(self, dim, descending);
+#endif
   auto result = SortFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems.sort", {self, dim, descending}, 2); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const bool&>(descending));
   UnboxToFlagos(result[0]);
   UnboxToFlagos(result[1]);
@@ -5565,6 +5583,11 @@ static TypedSourceSlot SortFnSource("aten::sort", "flag_gems.sort", "5de43d7fe66
 
 static TypedSourceSlot SortStableFnSource("aten::sort.stable", "flag_gems.sort_stable", "d5873babf3702ad4e23554065218f0a5c7e7ae808bed34f11c24ca4aa8ea02d9", "{\"abi\": \"d5873babf3702ad4e23554065218f0a5c7e7ae808bed34f11c24ca4aa8ea02d9\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"stable\", \"type\": \"::std::optional<bool>\"}, {\"keyword\": \"dim\", \"type\": \"int64_t\"}, {\"keyword\": \"descending\", \"type\": \"bool\"}], \"host\": \"flag_gems.sort_stable\", \"op\": \"aten::sort.stable\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor> SortStableKernelPython(const at::Tensor & self, ::std::optional<bool> stable, int64_t dim, bool descending) {
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
+  if (self.scalar_type() == at::kLong && self.dim() == 1 && self.is_contiguous() &&
+      self.numel() <= std::numeric_limits<int>::max())
+    return hygon::SortVector(self, dim, descending);
+#endif
   if (!self.is_contiguous()) {
 #if (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU)) && defined(FLAGOS_NATIVE_HOSTS)
     auto [values, indices] = !CpuFallbackAllowed()

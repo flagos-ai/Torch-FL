@@ -701,6 +701,35 @@ elseif(_flagos_is_tsingmicro)
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
 elseif(_flagos_is_dcu)
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
+  if(FLAGOS_BUILD_FLAGGEMS AND NOT FLAGOS_NATIVE_HOSTS)
+    # Build for the DTK installation's complete device set, even on a CPU
+    # builder. hipcc's default target depends on the visible accelerator.
+    file(GLOB _dtk_images "${ROCM_PATH}/lib/hipkernel.bin.gfx*")
+    set(_dtk_arch_flags "")
+    foreach(_image IN LISTS _dtk_images)
+      if(_image MATCHES "[.](gfx[0-9a-f]+)$")
+        list(APPEND _dtk_arch_flags "--offload-arch=${CMAKE_MATCH_1}")
+      endif()
+    endforeach()
+    set(_hipcc "${ROCM_PATH}/bin/hipcc")
+    set(_hip_lib "${ROCM_PATH}/lib/libamdhip64.so")
+    if(_dtk_arch_flags AND EXISTS "${_hipcc}" AND EXISTS "${_hip_lib}"
+        AND EXISTS "${ROCM_PATH}/include/rocprim/device/device_radix_sort.hpp")
+      set(_primitives "${CMAKE_CURRENT_SOURCE_DIR}/aten/backends/flagos/hygon_primitives")
+      set(_obj "${CMAKE_CURRENT_BINARY_DIR}/hygon_primitives.o")
+      add_custom_command(OUTPUT "${_obj}"
+        COMMAND "${_hipcc}" -std=c++17 -O3 -fPIC ${_dtk_arch_flags}
+          -c "${_primitives}.hip" -o "${_obj}"
+        DEPENDS "${_primitives}.hip" "${_primitives}.h"
+        VERBATIM)
+      set_source_files_properties("${_obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+      target_sources(${LIBRARY_NAME} PRIVATE "${_obj}")
+      target_link_libraries(${LIBRARY_NAME} PRIVATE "${_hip_lib}")
+      target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_HAVE_HYGON_ROCPRIM=1)
+    else()
+      message(STATUS "DTK rocPRIM development files unavailable, retaining FlagGems routes")
+    endif()
+  endif()
   # Link roctracer library for profiler support
   if(ROCTRACER_LIBRARY)
     target_link_libraries(${LIBRARY_NAME} PRIVATE ${ROCTRACER_LIBRARY})
