@@ -93,7 +93,7 @@ def install_klx_cuda_shim():
     cuda.current_device = lambda: flagos.current_device()
     cuda.set_device = lambda device: flagos.set_device(_device_index(device))
     cuda.device_count = lambda: flagos.device_count()
-    cuda.is_available = lambda: True
+    cuda.is_available = lambda: flagos.is_available()
     cuda.synchronize = lambda device=None: flagos.synchronize()
     cuda.get_device_properties = lambda device=None: flagos.get_device_properties(
         _device_index(device)
