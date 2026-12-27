@@ -32,7 +32,14 @@ def test_native_host_routes_keep_ordinary_and_optional_precision_configs():
     assert base["native_layer_norm_backward"] == "none"
     assert native["i0.out"] == "flaggems"
     assert base["i0.out"] == "none"
-    for op in ("maximum.out", "minimum.out", "neg.out"):
+    for op in (
+        "index_add",
+        "index_add_",
+        "logsumexp",
+        "maximum.out",
+        "minimum.out",
+        "neg.out",
+    ):
         assert native[op] == "flaggems"
         assert base[op] == "none"
     assert native["topk"] == "flaggems"
@@ -72,9 +79,12 @@ def test_native_host_claims_do_not_duplicate_an_existing_nvidia_wrapper():
         "geometric_",
         "i0",
         "i0.out",
+        "index_add",
+        "index_add_",
         "log",
         "log2",
         "log_normal_",
+        "logsumexp",
         "maximum.out",
         "minimum.out",
         "native_dropout_backward",

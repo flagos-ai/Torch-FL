@@ -1775,7 +1775,8 @@ def gen_flaggems_python_kernel(
                 "any.dims": ("dim", "keepdim"),
             }[op]
             prelude += (
-                "#if defined(USE_ASCEND) || defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN)\n"
+                "#if defined(USE_ASCEND) || defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || \\\n"
+                "    defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_CUDA)\n"
                 "  if (self.numel() == 0) {\n"
                 f"    auto mask = at::native::make_dim_mask({dims}, self.dim(), true);\n"
                 f"    auto shape = at::native::shape_from_dim_mask(self, mask, {keep});\n"
@@ -1871,7 +1872,7 @@ def gen_flaggems_python_kernel(
                 "#endif\n"
             )
         if op == "_linalg_eigvals":
-            prelude += """#if defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU)
+            prelude += """#if defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_CUDA)
   // The published host calls the registered eigvals kernel again on PrivateUse1.
   // The independent FlagGems QR implementation computes both outputs.
   TORCH_CHECK(self.dim() >= 2 && self.size(-2) == self.size(-1),
@@ -1934,7 +1935,7 @@ def gen_flaggems_python_kernel(
             )
         if op == "nonzero":
             prelude += (
-                "#if defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA)\n"
+                "#if defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_CUDA)\n"
                 "  if (self.numel() == 0) return at::empty({0, self.dim()}, self.options().dtype(at::kLong));\n"
                 "#endif\n"
                 "#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)\n"
@@ -2255,7 +2256,8 @@ def gen_flaggems_python_kernel(
             # An empty reduction needs both the additive identity and ATen's
             # integral promotion, even when the backend returns the input dtype.
             prelude += (
-                "#if defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA) || defined(USE_ILUVATAR)\n"
+                "#if defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || \\\n"
+                "    defined(USE_MUSA) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA)\n"
                 "  if (self.numel() == 0) {\n"
                 "    const auto reduction_dtype = dtype.value_or(\n"
                 "        c10::isIntegralType(self.scalar_type(), true)\n"
@@ -2606,7 +2608,7 @@ def gen_flaggems_python_kernel(
             )
         elif op == "topk":
             prelude += (
-                "#if defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA)\n"
+                "#if defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_CUDA)\n"
                 "  // Padding can tie real infinities in the published FP32 selector.\n"
                 "  if (self.dim() > 0 && self.scalar_type() == at::kFloat && k > 0) {\n"
                 "    const auto width = self.size(dim);\n"
@@ -2619,16 +2621,19 @@ def gen_flaggems_python_kernel(
                 "  }\n"
                 "#endif\n"
             )
-        elif op == "sort.stable":
-            # FlagGems makes the result contiguous even for a transposed
-            # input. ATen's sort metadata preserves the dense stride order.
+        elif op in ("sort", "sort.stable"):
             prelude += (
-                "#if defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU)\n"
+                "#if defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_CUDA)\n"
                 "  if (self.numel() == 0) {\n"
                 "    at::maybe_wrap_dim(dim, self.dim());\n"
                 "    return {at::empty_like(self), at::empty_like(self, self.options().dtype(at::kLong))};\n"
                 "  }\n"
                 "#endif\n"
+            )
+        if op == "sort.stable":
+            # FlagGems makes the result contiguous even for a transposed
+            # input. ATen's sort metadata preserves the dense stride order.
+            prelude += (
                 "  if (!self.is_contiguous()) {\n"
                 "#if (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU)) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 "    auto [values, indices] = !CpuFallbackAllowed()\n"

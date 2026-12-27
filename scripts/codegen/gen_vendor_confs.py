@@ -2753,8 +2753,15 @@ NATIVE_HOST_FLAGGEMS_OPS = {
             "erf",
             "i0",
             "i0.out",
+            # Use the published rank-specialized hosts for duplicate updates
+            # and their gradients. The ATen out overload needs CPU fallback.
+            "index_add",
+            "index_add_",
             "log",
             "log2",
+            # The generated stable reduction validates empty dimension lists
+            # before the native pointwise host can reject the output shape.
+            "logsumexp",
             "maximum.out",
             "minimum.out",
             "native_dropout_backward",

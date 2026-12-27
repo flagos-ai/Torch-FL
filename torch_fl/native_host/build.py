@@ -1077,7 +1077,15 @@ def stage_python_hosts(
         ("pad", "flag_gems.ops.pad", "padding_ranks"),
         ("index_copy", "flag_gems.ops.index_copy_", "index_copy_ranks"),
     )
-    if vendor in ("cambricon", "hygon", "iluvatar", "kunlunxin", "metax", "thead"):
+    if vendor in (
+        "cambricon",
+        "hygon",
+        "iluvatar",
+        "kunlunxin",
+        "metax",
+        "nvidia",
+        "thead",
+    ):
         ranked_providers += (
             ("index_add", "flag_gems.ops.index_add", "index_add_ranks"),
         )
@@ -1086,7 +1094,7 @@ def stage_python_hosts(
             ("gather", "flag_gems.ops.gather", "gather_ranks"),
             ("scatter", "flag_gems.ops.scatter", "scatter_ranks"),
         )
-    if vendor in ("hygon", "thead"):
+    if vendor in ("hygon", "nvidia", "thead"):
         ranked_providers += (
             ("scatter_add", "flag_gems.ops.scatter_add", "scatter_add_ranks"),
         )
