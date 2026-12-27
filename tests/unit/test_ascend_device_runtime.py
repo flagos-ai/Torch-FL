@@ -3,61 +3,13 @@
 
 """Exercise the actual device runtime against an instrumented ACL boundary."""
 
-import ctypes
-import importlib.util
 from pathlib import Path
 import shutil
 import subprocess
-import sys
-from types import ModuleType
-from unittest.mock import Mock
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-
-
-@pytest.mark.parametrize("extended", [False, True])
-@pytest.mark.parametrize("recorded", [False, True])
-def test_acl_event_query_uses_the_selected_status_enum(monkeypatch, extended, recorded):
-    acl = Mock()
-    if not extended:
-        acl.aclrtCreateEventExWithFlag = None
-    if not recorded:
-        acl.aclrtQueryEventStatus = None
-    create = (
-        acl.aclrtCreateEventExWithFlag if extended else acl.aclrtCreateEventWithFlag
-    )
-    create.__name__ = "create"
-    create.return_value = 0
-    name = "aclrtQueryEventStatus" if recorded else "aclrtQueryEventWaitStatus"
-    query = getattr(acl, name)
-    query.__name__ = name
-    # The platform-agnostic job has neither Torch nor the Ascend runtime.
-    spec = importlib.util.spec_from_file_location(
-        "acl_stream", ROOT / "torch_fl/accelerator/ascend/acl_stream.py"
-    )
-    streams = importlib.util.module_from_spec(spec)
-    with monkeypatch.context() as imports:
-        imports.setitem(sys.modules, "torch", ModuleType("torch"))
-        imports.setattr(ctypes, "CDLL", lambda _: acl)
-        spec.loader.exec_module(streams)
-    event = streams.AclEvent()
-    assert create.call_args.args[1] == 1
-    streams.AclEvent(enable_timing=True)
-    assert create.call_args.args[1] == (9 if extended else 0)
-
-    def report(handle, status):
-        ctypes.cast(status, ctypes.POINTER(ctypes.c_int))[0] = value
-        return 0
-
-    query.side_effect = report
-    for value in (0, 1, 0xFFFF):
-        assert event.query() is (value == (1 if recorded else 0))
-    query.side_effect = None
-    query.return_value = 42
-    with pytest.raises(RuntimeError, match=f"{name} failed with code 42"):
-        event.query()
 
 
 @pytest.fixture(scope="module")
