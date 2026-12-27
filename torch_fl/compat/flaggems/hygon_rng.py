@@ -13,6 +13,7 @@ from torch_fl import _C
 
 
 __all__ = (
+    "random_from",
     "bernoulli_tensor_",
     "poisson",
     "standard_gamma",
@@ -35,6 +36,45 @@ def _philox_words(seed, index, counter, domain):
     high = (index >> 32).to(tl.uint32)
     zeros = tl.full(index.shape, 0, tl.uint32)
     return tl.philox(seed.to(tl.uint64), low, high, zeros + counter, zeros + domain)
+
+
+@triton.jit
+def _random_from(out, count, low, width, seed, FULL: tl.constexpr, BLOCK: tl.constexpr):
+    index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    seed = tl.cast(seed, tl.uint64)
+    first, second, _, _ = _philox_words(seed, index, 0, 3)
+    word = (first.to(tl.uint64) << 32) | second.to(tl.uint64)
+    if not FULL:
+        # Reject the incomplete residue cycle. Each lane owns its retries,
+        # including for intervals wider than INT64_MAX.
+        bound = tl.cast(width, tl.uint64)
+        threshold = (tl.full((), 0, tl.uint64) - bound) % bound
+        retry = word < threshold
+        attempt = 1
+        while tl.sum(retry.to(tl.int32), axis=0) > 0:
+            first, second, _, _ = _philox_words(seed, index, attempt, 3)
+            candidate = (first.to(tl.uint64) << 32) | second.to(tl.uint64)
+            word = tl.where(retry, candidate, word)
+            retry = word < threshold
+            attempt += 1
+        word = tl.cast(low, tl.uint64) + word % bound
+    tl.store(out + index, word.to(tl.int64), index < count)
+
+
+def random_from(out, low, width, seed):
+    with torch.flagos.device(out.device):
+        target = (
+            out
+            if out.is_contiguous()
+            else torch.empty_like(out, memory_format=torch.contiguous_format)
+        )
+        block = 256
+        _random_from[(triton.cdiv(out.numel(), block),)](
+            target, out.numel(), low, width, seed, width == 0, block
+        )
+        if target is not out:
+            out.copy_(target)
+    return out
 
 
 @triton.jit
