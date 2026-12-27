@@ -1,6 +1,7 @@
 // Copyright (c) 2026, BAAI. All rights reserved.
 
 #include "../../generated/ops.h"
+#include "../../strided_ops.h"
 #include <ATen/core/Tensor.h>
 #include <ATen/Context.h>
 #include "runtime/generator.h"
@@ -175,7 +176,15 @@ at::Tensor RandGeneratorKernelAscend(
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(device));
   auto out = make_empty(size, dtype, layout, device, pin_memory);
-  inplace_uniform_(out, 0.0, 1.0, next_seed(out, generator));
+  const auto seed = next_seed(out, generator);
+  if (out.is_complex()) {
+    // The SDK uniform operation accepts real tensors. Flatten the components
+    // so the extra axis does not increase the rank passed to the SDK.
+    auto parts = at::native::flagos::view_as_real(out).view({-1});
+    inplace_uniform_(parts, 0.0, 1.0, seed);
+  } else {
+    inplace_uniform_(out, 0.0, 1.0, seed);
+  }
   return out;
 }
 

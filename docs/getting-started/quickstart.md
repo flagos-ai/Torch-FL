@@ -92,8 +92,14 @@ are unavailable during capture.
 
 ## CUDA Graphs on Native Host
 
-CPU-only PyTorch builds with NVIDIA or T-Head Native Host expose
-`torch.flagos.CUDAGraph`. Run any lazy initialization before capture and keep
+On Hygon and other builds with native stream ownership,
+`torch.flagos.default_stream(device)` returns a borrowed handle to the device's
+default stream. Calling it inside a side-stream context leaves the current
+stream unchanged. The handle supports `Tensor.record_stream`.
+
+CPU-only PyTorch builds with NVIDIA, T-Head, or Hygon Native Host
+expose `torch.flagos.CUDAGraph`. Hygon records a HIPGraph through the
+DTK runtime. Run any lazy initialization before capture and keep
 the graph's input tensors alive at their original addresses. Capture runs on
 the current non-default FlagOS stream. Replay enqueues work on the current
 stream of the capture device.

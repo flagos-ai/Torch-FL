@@ -18,8 +18,23 @@
 #include "tops_stream.h"
 
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
+
+namespace {
+
+std::atomic<uint64_t> topsaten_enqueues{0};
+
+} // namespace
+
+void at::native::flagos::gcu::CountTopsatenEnqueue() {
+  topsaten_enqueues.fetch_add(1, std::memory_order_relaxed);
+}
+
+extern "C" FLAGOS_EXPORT uint64_t FlagosEnflameTopsatenEnqueueCount() {
+  return topsaten_enqueues.load(std::memory_order_relaxed);
+}
 
 namespace {
 
