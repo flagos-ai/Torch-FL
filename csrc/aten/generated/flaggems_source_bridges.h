@@ -5,6 +5,5 @@
 #include <ATen/ATen.h>
 
 namespace at::native::flagos {
-at::Tensor PrivReshapeAliasSourceHost(const at::Tensor & self, at::IntArrayRef size, at::IntArrayRef stride);
 at::Tensor CopyInplaceSourceHost(const at::Tensor & self, const at::Tensor & src, bool non_blocking);
 } // namespace at::native::flagos

@@ -29,6 +29,8 @@ class MusaKernel final : public WarpKernel {
       throw std::invalid_argument("unsupported MUSA launch geometry or capability");
     // The published launcher sizes global scratch by logical grid, before CTA
     // expansion. Its second scratch slot is a zero profile pointer.
+    if (profile.bytes)
+      throw std::invalid_argument("native MUSA hosts do not support profile scratch");
     scratch_multiplier = 1;
   }
 

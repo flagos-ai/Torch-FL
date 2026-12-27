@@ -861,6 +861,13 @@ inline at::ScalarType ClampComputeDtype(
   return dtype;
 }
 
+inline void RecordTopsatenSubmission(topsStream_t stream) {
+#ifdef FLAGOS_NATIVE_HOSTS
+  CountTopsatenEnqueue();
+#endif
+  ::flagos::native_host::EnqueueTrace::record(reinterpret_cast<uintptr_t>(stream), true);
+}
+
 } // namespace at::native::flagos::gcu
 
 // Issues a topsaten op on the shared stream of `guard_tensor`'s device.
@@ -914,8 +921,7 @@ inline at::ScalarType ClampComputeDtype(
     TORCH_CHECK(                                                              \
         _tops_sync == topsSuccess,                                            \
         #op, " stream sync failed: ", topsGetErrorString(_tops_sync));        \
-    ::flagos::native_host::EnqueueTrace::record(                             \
-        reinterpret_cast<uintptr_t>(_tops_stream), true);                   \
+    at::native::flagos::gcu::RecordTopsatenSubmission(_tops_stream);          \
   } while (0)
 
 #endif // USE_GCU

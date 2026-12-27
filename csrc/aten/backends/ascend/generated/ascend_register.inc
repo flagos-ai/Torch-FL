@@ -229,6 +229,7 @@
   m.impl("hardtanh_", WrapperHardtanhInplace);
   m.impl("hardtanh_backward", WrapperHardtanhBackward);
   m.impl("index.Tensor", WrapperIndexTensor);
+  m.impl("index_add.out", WrapperIndexAddOut);
   m.impl("index_copy.out", WrapperIndexCopyOut);
   m.impl("index_select", WrapperIndexSelect);
   m.impl("isin.Tensor_Tensor", WrapperIsinTensorTensor);
