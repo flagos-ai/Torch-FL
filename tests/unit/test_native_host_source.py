@@ -744,6 +744,34 @@ def test_source_manifest_records_published_line_endings(source_module):
     assert record["sha256"] == hashlib.sha256(published).hexdigest()
 
 
+def test_scatter_providers_stage_distinct_rank_modules(tmp_path, monkeypatch):
+    def stage(provider, stem_family):
+        def generate(inputs, wrapper, kernel, _buffer):
+            rank = inputs[1].ndim
+            assert kernel == f"_{stem_family}_jit_rank_{rank}"
+            source = f"def {wrapper}(): return {provider!r}, {rank}\n"
+            return types.SimpleNamespace(getvalue=lambda: source)
+
+        for rank in range(1, 9):
+            name = f"fg_test._flaggems_{stem_family}_rank_{rank}"
+            monkeypatch.setitem(sys.modules, name, None)
+        return build.stage_rank_modules(
+            types.SimpleNamespace(IndentedBuffer=object, generate_code=generate),
+            "fg_test",
+            tmp_path,
+            "scatter",
+            stem_family=stem_family,
+        )
+
+    generic, shared = stage("generic", "scatter")
+    vendor, hygon = stage("hygon", "hygon_scatter")
+    assert shared.keys() == hygon.keys() == {str(rank) for rank in range(1, 9)}
+    assert generic.keys().isdisjoint(vendor)
+    for rank in ("1", "8"):
+        assert generic[shared[rank]]._scatter_wrapper() == ("generic", int(rank))
+        assert vendor[hygon[rank]]._scatter_wrapper() == ("hygon", int(rank))
+
+
 def test_collect_modules_keeps_device_metadata_as_a_source_less_import(
     source_module, monkeypatch
 ):

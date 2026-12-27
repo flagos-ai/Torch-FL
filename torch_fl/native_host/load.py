@@ -386,6 +386,7 @@ class Hosts:
         self.index_add_ranks = self.manifest.get("index_add_ranks", {})
         self.index_put_ranks = self.manifest.get("index_put_ranks", {})
         self.scatter_ranks = self.manifest.get("scatter_ranks", {})
+        self.hygon_scatter_ranks = self.manifest.get("hygon_scatter_ranks", {})
         self.scatter_add_ranks = self.manifest.get("scatter_add_ranks", {})
         self.gather_ranks = self.manifest.get("gather_ranks", {})
         self.generated_kernel_sources = {
@@ -397,6 +398,11 @@ class Hosts:
                 ("pad", self.padding_ranks, "flag_gems.ops.pad.generate_code"),
                 ("gather", self.gather_ranks, "flag_gems.ops.gather.generate_code"),
                 ("scatter", self.scatter_ranks, "flag_gems.ops.scatter.generate_code"),
+                (
+                    "hygon_scatter",
+                    self.hygon_scatter_ranks,
+                    "flag_gems.runtime.backend._hygon.ops.scatter.generate_code",
+                ),
                 (
                     "index_copy",
                     self.index_copy_ranks,
@@ -653,6 +659,16 @@ class Hosts:
                     found.overloads = {
                         rank: self.modules[name]._index_add_wrapper
                         for rank, name in self.index_add_ranks.items()
+                    }
+                elif (
+                    kind.__module__.removeprefix("flag_gems.runtime.backend.")
+                    == "_hygon.ops.scatter"
+                    and self.hygon_scatter_ranks
+                    and kind is self.originals[kind.__module__].ScatterFunction
+                ):
+                    found.overloads = {
+                        rank: self.modules[name]._scatter_wrapper
+                        for rank, name in self.hygon_scatter_ranks.items()
                     }
                 elif (
                     self.scatter_ranks

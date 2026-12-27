@@ -376,11 +376,18 @@ def test_native_index_put_binds_only_staged_broadcast_signatures(monkeypatch):
     assert resolved.overloads == wrappers
 
 
-@pytest.mark.parametrize("family", ["scatter", "scatter_add"])
-def test_native_scatter_binds_the_staged_rank(monkeypatch, family):
+@pytest.mark.parametrize(
+    "module,family,rank",
+    [
+        ("flag_gems.ops.scatter", "scatter", "3"),
+        ("flag_gems.ops.scatter_add", "scatter_add", "3"),
+        ("_hygon.ops.scatter", "hygon_scatter", "1"),
+        ("flag_gems.runtime.backend._hygon.ops.scatter", "hygon_scatter", "1"),
+    ],
+)
+def test_native_scatter_binds_the_staged_rank(monkeypatch, module, family, rank):
     _mock_flaggems_runtime(monkeypatch, type("Kernel", (), {}))
 
-    module = f"flag_gems.ops.{family}"
     source = type("ScatterFunction", (), {"__module__": module})
     compiled = type("CompiledScatter", (), {})
     wrapper = object()
@@ -390,20 +397,28 @@ def test_native_scatter_binds_the_staged_rank(monkeypatch, family):
     hosts.padding_ranks = {}
     hosts.index_copy_ranks = {}
     hosts.index_add_ranks = {}
-    hosts.scatter_ranks = {}
+    hosts.index_put_ranks = {}
+    hosts.scatter_ranks = {"1": "generic"}
+    hosts.hygon_scatter_ranks = {}
     hosts.scatter_add_ranks = {}
-    setattr(hosts, f"{family}_ranks", {"3": "rank_three"})
-    hosts.originals = {module: SimpleNamespace(ScatterFunction=source)}
+    setattr(hosts, f"{family}_ranks", {rank: "selected"})
+    hosts.originals = {
+        "flag_gems.ops.scatter": SimpleNamespace(ScatterFunction=object()),
+        module: SimpleNamespace(ScatterFunction=source),
+    }
+    wrapper_name = f"_{family.removeprefix('hygon_')}_wrapper"
     hosts.modules = {
         module: SimpleNamespace(ScatterFunction=compiled),
-        "rank_three": SimpleNamespace(**{f"_{family}_wrapper": wrapper}),
+        "generic": SimpleNamespace(_scatter_wrapper=object()),
+        "selected": SimpleNamespace(**{wrapper_name: wrapper}),
     }
     original = source()
-    original.overloads = {}
+    original.overloads = {rank: object()}
 
     resolved = hosts.resolve(original)
     assert isinstance(resolved, compiled)
-    assert resolved.overloads == {"3": wrapper}
+    assert resolved.overloads == {rank: wrapper}
+    assert original.overloads[rank] is not wrapper
 
 
 @pytest.mark.parametrize("method", ["_make_launchers", "_coordinate_descent_tuning"])

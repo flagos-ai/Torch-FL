@@ -851,7 +851,7 @@ def collect_modules(functions):
         # The published registrar loads this backend from a short import root.
         prefixes += ("_kunlunxin.",)
     if flag_gems.runtime.device.vendor_name == "hygon":
-        prefixes += ("_hygon.ops.bmm.",)
+        prefixes += ("_hygon.ops.bmm.", "_hygon.ops.scatter")
     prefixes += tuple(
         {
             fn.__module__.split(".")[0] + ".utils"
@@ -936,9 +936,10 @@ def _index_put_source(provider, sample):
     return "\n".join(sources.values())
 
 
-def stage_rank_modules(provider, namespace, package, family):
+def stage_rank_modules(provider, namespace, package, family, *, stem_family=None):
     """Stage the published rank-specialized generators before host compilation."""
     modules, ranks = {}, {}
+    stem_family = stem_family or family
     sample_index = {
         "pad": 0,
         "index_copy": 2,
@@ -948,7 +949,7 @@ def stage_rank_modules(provider, namespace, package, family):
         "gather": 0,
     }
     for rank in range(1, 9):
-        stem = f"_flaggems_{family}_rank_{rank}"
+        stem = f"_flaggems_{stem_family}_rank_{rank}"
         path = package / f"{stem}.py"
         sample = types.SimpleNamespace(shape=(1,) * rank, ndim=rank)
         if family == "index_put":
@@ -961,7 +962,7 @@ def stage_rank_modules(provider, namespace, package, family):
             source = provider.generate_code(
                 inputs,
                 *wrappers,
-                f"_{family}_jit_rank_{rank}",
+                f"_{stem_family}_jit_rank_{rank}",
                 provider.IndentedBuffer(),
             ).getvalue()
         write_changed(path, source)
@@ -1192,6 +1193,23 @@ def stage_python_hosts(
                 modules[name], namespace, package, family
             )
             modules.update(generated)
+    if vendor == "hygon":
+        # The vendor imports constants from the generic scatter module but
+        # publishes its own ScatterFunction and device kernel generator.
+        for name in (
+            "_hygon.ops.scatter",
+            "flag_gems.runtime.backend._hygon.ops.scatter",
+        ):
+            if name in modules:
+                generated, manifest["hygon_scatter_ranks"] = stage_rank_modules(
+                    modules[name],
+                    namespace,
+                    package,
+                    "scatter",
+                    stem_family="hygon_scatter",
+                )
+                modules.update(generated)
+                break
     cython_extensions = []
     runtime = source_dir / "runtime.pyx"
     write_changed(
