@@ -128,7 +128,6 @@ struct FdPlan {
   void* ai8_attn = nullptr;    // 2048 f16
   std::vector<uint8_t> ai8_overflow;  // per layer: f16 fallback
   std::vector<uint8_t> ai8_warned;    // per layer: overflow logged once
-  std::vector<uint8_t> ai8_aq_stage, ai8_apv_stage;  // host staging
   std::vector<int8_t> ai8_kl;  // host copy of K low-term: [lay][g][n][d]
   void* ai8_sym_qk = nullptr;
   void* ai8_sym_pv = nullptr;
@@ -142,6 +141,8 @@ struct FdPlan {
   float ai8_sQ[28] = {}, ai8_sK[28] = {}, ai8_sV[28] = {};
   float ai8_limQ[28] = {}, ai8_limK[28] = {}, ai8_limV[28] = {};
   unsigned long long dec_ai8_used = 0, dec_ai8_fb = 0;
+  bool ai8_prof = false;  // FLAGOS_S600_AI8_PROF=1 stage timers
+  unsigned long long ai8p_step[16] = {};
 };
 FLAGOS_EXPORT FdPlan* FdCreate(std::vector<at::Tensor> const& flat,
                               std::vector<std::vector<at::Tensor>> const& qtab,

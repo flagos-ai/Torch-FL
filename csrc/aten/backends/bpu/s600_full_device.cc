@@ -9,6 +9,9 @@
 #include <mutex>
 #include <cmath>
 #include <c10/util/Half.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include "attn_i8_scales.h"
 
 namespace flagos::bpu::s600 {
@@ -17,29 +20,58 @@ std::mutex g_fd_mu;
 
 // ---- decode attention i8 (KV prequant) helpers --------------------------
 inline float FdH2F(uint16_t h) {
-  const int s = (h >> 15) & 1, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+  const uint32_t e = (h >> 10) & 0x1f;
+  const uint32_t m = h & 0x3ff;
   float v;
   if (e == 0) {
-    v = (static_cast<float>(m) / 1024.0f) / 16384.0f;
+    v = static_cast<float>(m) * (1.0f / 16777216.0f);  // m * 2^-24
   } else if (e == 31) {
     v = 0.0f;
   } else {
-    v = (1.0f + static_cast<float>(m) / 1024.0f) * std::ldexp(1.0f, e - 15);
+    const uint32_t bits = ((e + 112u) << 23) | (m << 13);
+    float u;
+    std::memcpy(&u, &bits, sizeof(u));
+    v = u;
   }
-  return s ? -v : v;
+  return (h & 0x8000u) ? -v : v;
 }
 inline int FdClampI(int v, int lo, int hi) {
   return v < lo ? lo : (v > hi ? hi : v);
 }
 // 2-term MR quant: x ~= s * (256*hi + lo), round half to even.
-inline void FdQ2(float x, float s, int* hi, int* lo) {
-  const float y = x / s;
-  const int h = FdClampI(static_cast<int>(std::nearbyint(y / 256.0f)), -127, 127);
+inline void FdQ2Pre(float x, float s, float inv_s, int* hi, int* lo) {
+  const float y = x * inv_s;
+  const int h = FdClampI(
+      static_cast<int>(__builtin_nearbyintf(y * (1.0f / 256.0f))), -127, 127);
   const int l = FdClampI(
-      static_cast<int>(std::nearbyint(y - 256.0f * static_cast<float>(h))), -127,
-      127);
+      static_cast<int>(__builtin_nearbyintf(y - 256.0f * static_cast<float>(h))),
+      -127, 127);
   *hi = h;
   *lo = l;
+}
+inline void FdQ2(float x, float s, int* hi, int* lo) {
+  FdQ2Pre(x, s, 1.0f / s, hi, lo);
+}
+// int8 dot product of 128 elements (used for the 4th Qlo*Klo term).
+inline int32_t FdDotI8_128(const int8_t* a, const int8_t* b) {
+#if defined(__aarch64__)
+  int32x4_t acc = vdupq_n_s32(0);
+  for (int i = 0; i < 128; i += 16) {
+    const int8x16_t va = vld1q_s8(a + i);
+    const int8x16_t vb = vld1q_s8(b + i);
+    const int16x8_t lo = vmull_s8(vget_low_s8(va), vget_low_s8(vb));
+    const int16x8_t hi = vmull_s8(vget_high_s8(va), vget_high_s8(vb));
+    acc = vpadalq_s16(acc, lo);
+    acc = vpadalq_s16(acc, hi);
+  }
+  return vaddvq_s32(acc);
+#else
+  int32_t acc = 0;
+  for (int i = 0; i < 128; ++i) {
+    acc += static_cast<int32_t>(a[i]) * static_cast<int32_t>(b[i]);
+  }
+  return acc;
+#endif
 }
 inline uint16_t FdF2H(float f) { return c10::Half(f).x; }
 
@@ -77,7 +109,16 @@ void FdAttnI8KvWrite(FdPlan* p, int lay, int pos, int t, const void* kptr,
     }
     return;
   }
+  const auto pnow = [] { return std::chrono::steady_clock::now(); };
+  const auto psince = [](std::chrono::steady_clock::time_point a,
+                         std::chrono::steady_clock::time_point b) {
+    return static_cast<unsigned long long>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
+  };
+  const bool prof = p->ai8_prof;
+  const auto tp0 = prof ? pnow() : std::chrono::steady_clock::time_point{};
   const float sK = p->ai8_sK[lay], sV = p->ai8_sV[lay];
+  const float inv_sK = 1.0f / sK, inv_sV = 1.0f / sV;
   const float limK = p->ai8_limK[lay], limV = p->ai8_limV[lay];
   uint8_t* qk = static_cast<uint8_t*>(p->ai8_qk_b) +
                 static_cast<size_t>(lay) * 131072;
@@ -90,31 +131,39 @@ void FdAttnI8KvWrite(FdPlan* p, int lay, int pos, int t, const void* kptr,
   for (int n = 0; n < t; ++n) {
     uint16_t khost[1024];
     uint16_t vhost[1024];
+    const auto tc0 = prof ? pnow() : std::chrono::steady_clock::time_point{};
     std::memcpy(khost, kb + static_cast<size_t>(n) * 8 * 128 * 2, 2048);
     std::memcpy(vhost, vb + static_cast<size_t>(n) * 8 * 128 * 2, 2048);
-    const uint16_t* kh = khost;
-    const uint16_t* vh = vhost;
+    const auto tc1 = prof ? pnow() : std::chrono::steady_clock::time_point{};
+    if (prof) p->ai8p_step[0] += psince(tc0, tc1);
     const int nn = pos + n;
     for (int g = 0; g < 8; ++g) {
+      const int off = g * 128;
       for (int d = 0; d < 128; ++d) {
-        const float kx = FdH2F(kh[g * 128 + d]);
-        if (!(std::fabs(kx) <= limK)) ovf = true;
+        const float kx = FdH2F(khost[off + d]);
+        ovf |= !(std::fabs(kx) <= limK);
         int hi, lo;
-        FdQ2(kx, sK, &hi, &lo);
-        qk[(static_cast<size_t>(0 * 8 + g) * 128 + d) * 64 + nn] =
-            static_cast<uint8_t>(static_cast<int8_t>(hi));
-        qk[(static_cast<size_t>(1 * 8 + g) * 128 + d) * 64 + nn] =
-            static_cast<uint8_t>(static_cast<int8_t>(lo));
+        FdQ2Pre(kx, sK, inv_sK, &hi, &lo);
+        const size_t qbase = (static_cast<size_t>(g) * 128 + d) * 64 + nn;
+        qk[qbase] = static_cast<uint8_t>(static_cast<int8_t>(hi));
+        qk[qbase + 8 * 128 * 64] = static_cast<uint8_t>(static_cast<int8_t>(lo));
         kl[(static_cast<size_t>(g) * 64 + nn) * 128 + d] =
             static_cast<int8_t>(lo);
-        const float vx = FdH2F(vh[g * 128 + d]);
-        if (!(std::fabs(vx) <= limV)) ovf = true;
-        FdQ2(vx, sV, &hi, &lo);
-        pv[(static_cast<size_t>(0 * 8 + g) * 64 + nn) * 128 + d] =
-            static_cast<uint8_t>(static_cast<int8_t>(hi));
-        pv[(static_cast<size_t>(1 * 8 + g) * 64 + nn) * 128 + d] =
+        const float vx = FdH2F(vhost[off + d]);
+        ovf |= !(std::fabs(vx) <= limV);
+        FdQ2Pre(vx, sV, inv_sV, &hi, &lo);
+        const size_t pbase = (static_cast<size_t>(g) * 64 + nn) * 128 + d;
+        pv[pbase] = static_cast<uint8_t>(static_cast<int8_t>(hi));
+        pv[pbase + 8 * 64 * 128] =
             static_cast<uint8_t>(static_cast<int8_t>(lo));
       }
+    }
+    if (prof) p->ai8p_step[1] += psince(tc1, pnow());
+    // p_v layout is [term][g][n][d]; only the 16 rows of this token are
+    // dirty (2 KB), so clean those 128-byte rows instead of the whole block.
+    for (int g = 0; g < 8; ++g) {
+      FdAi8Clean(p, pv + (static_cast<size_t>(g) * 64 + nn) * 128, 128);
+      FdAi8Clean(p, pv + (static_cast<size_t>(8 + g) * 64 + nn) * 128, 128);
     }
   }
   if (ovf) {
@@ -126,9 +175,11 @@ void FdAttnI8KvWrite(FdPlan* p, int lay, int pos, int t, const void* kptr,
               lay);
     }
   }
+  const auto tcl0 = prof ? pnow() : std::chrono::steady_clock::time_point{};
   FdAi8Clean(p, qk, 131072);
-  FdAi8Clean(p, pv, 131072);
+  if (prof) p->ai8p_step[2] += psince(tcl0, pnow()) + psince(tp0, tp0);
 }
+
 
 void FdKvWrite(const at::Tensor& kv_k, const at::Tensor& kv_v,
                const at::Tensor& k, const at::Tensor& v, int n_rep, int nkv,
@@ -922,9 +973,8 @@ void FdInitAttnI8(FdPlan* p) {
   std::memset(p->ai8_probs, 0, 16 * 256 * 4);
   p->ai8_overflow.assign(static_cast<size_t>(p->n_layers), 0);
   p->ai8_warned.assign(static_cast<size_t>(p->n_layers), 0);
-  p->ai8_aq_stage.assign(65536, 0);
-  p->ai8_apv_stage.assign(49152, 0);
   p->ai8_kl.assign(static_cast<size_t>(p->n_layers) * 8 * 64 * 128, 0);
+  p->ai8_prof = std::getenv("FLAGOS_S600_AI8_PROF") != nullptr;
   p->ai8_sym_qk = f_qk;
   p->ai8_sym_pv = f_pv;
   p->ai8_sym_sm = f_sm;
@@ -942,8 +992,9 @@ void FdInitAttnI8(FdPlan* p) {
 }
 
 // One layer of the decode i8 attention path (L<=64, nblk=1): online per-step
-// Q scale + 4th (Qlo*Klo) correction term; QK -> scores, softmax, probs pack
-// -> PV -> f16 attn.  Writes p->dec_attn; returns false if Q is non-finite.
+// Q scale + NEON 4th (Qlo*Klo) correction term; QK -> scores, softmax, probs
+// pack -> PV -> f16 attn.  Writes p->dec_attn; returns false if Q is
+// non-finite.
 bool FdAttnI8Step(FdPlan* p, int lay, int L, int Lpad, float* /*scores*/,
                   float* /*probs*/, unsigned long long* out_qk_ns,
                   unsigned long long* out_sm_ns, unsigned long long* out_pv_ns) {
@@ -960,6 +1011,7 @@ bool FdAttnI8Step(FdPlan* p, int lay, int L, int Lpad, float* /*scores*/,
     return static_cast<unsigned long long>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
   };
+  const bool prof = p->ai8_prof;
   const float sK = p->ai8_sK[lay], sV = p->ai8_sV[lay];
   auto* a_qk = static_cast<int8_t*>(p->ai8_a_qk);
   auto* c_qk = reinterpret_cast<float*>(p->ai8_c_qk);
@@ -975,31 +1027,34 @@ bool FdAttnI8Step(FdPlan* p, int lay, int L, int Lpad, float* /*scores*/,
   const auto tq0 = now();
   uint16_t qhost[2048];
   std::memcpy(qhost, p->qn.const_data_ptr(), 4096);
+  if (prof) p->ai8p_step[3] += since(tq0, now());
+  const auto tq1 = prof ? now() : std::chrono::steady_clock::time_point{};
   const uint16_t* qh = qhost;
   float qamax = 0.0f;
   for (int i = 0; i < 2048; ++i) {
     const float qx = FdH2F(qh[i]);
-    if (!(std::fabs(qx) <= qamax)) {
-      if (std::isnan(qx) || std::isinf(qx)) return false;
-      qamax = std::fabs(qx);
-    }
+    if (std::isnan(qx) || std::isinf(qx)) return false;
+    if (std::fabs(qx) > qamax) qamax = std::fabs(qx);
   }
   const float sQ = qamax > 0.0f ? qamax / 32512.0f : 1.0f;
-  // 1) Q: quantize qn [16,128] -> a_qk [2][16][M=16][128] (head order p)
-  uint8_t* aq = p->ai8_aq_stage.data();
+  const float inv_sQ = 1.0f / sQ;
+  // 1) Q: quantize qn [16,128] -> a_qk [2][16][M=16][128] (head order p).
+  //    Only row m=0 of each slot is written (rows 1..15 stay zero).
   for (int h = 0; h < 16; ++h) {
     const int slot = p->ai8_qk_perm[h];
+    uint8_t* hirow = reinterpret_cast<uint8_t*>(a_qk) +
+                     static_cast<size_t>(slot) * 2048;
+    uint8_t* lorow = reinterpret_cast<uint8_t*>(a_qk) +
+                     static_cast<size_t>(16 + slot) * 2048;
     for (int d = 0; d < 128; ++d) {
       int hi, lo;
-      FdQ2(FdH2F(qh[h * 128 + d]), sQ, &hi, &lo);
-      aq[(static_cast<size_t>(slot) * 16) * 128 + d] =
-          static_cast<uint8_t>(static_cast<int8_t>(hi));
-      aq[(static_cast<size_t>(16 + slot) * 16) * 128 + d] =
-          static_cast<uint8_t>(static_cast<int8_t>(lo));
+      FdQ2Pre(FdH2F(qh[h * 128 + d]), sQ, inv_sQ, &hi, &lo);
+      hirow[d] = static_cast<uint8_t>(static_cast<int8_t>(hi));
+      lorow[d] = static_cast<uint8_t>(static_cast<int8_t>(lo));
     }
   }
-  std::memcpy(a_qk, aq, 65536);
   FdAi8Clean(p, a_qk, 65536);
+  if (prof) p->ai8p_step[4] += since(tq1, now());
   // 2) QK i8 kernel (M=16, row 0 valid)
   const auto t1 = now();
   {
@@ -1007,26 +1062,27 @@ bool FdAttnI8Step(FdPlan* p, int lay, int L, int Lpad, float* /*scores*/,
     const int rc = fn_qk(RuntimeContext(), 16, 1, a_qk, b_qk, c_qk);
     TORCH_CHECK(rc == 0, "fd attn_i8: qk kernel failed (rc=", rc, ")");
   }
+  const auto t1b = now();
+  if (prof) p->ai8p_step[5] += since(t1, t1b);
   FdAi8Inval(p, c_qk, 196608);
   // 3) combine QK -> scores [16,Lpad] f32, with Qlo*Klo correction term
-  const int8_t* kl_base = p->ai8_kl.data() + static_cast<size_t>(lay) * 8 * 64 * 128;
+  const int8_t* kl_base =
+      p->ai8_kl.data() + static_cast<size_t>(lay) * 8 * 64 * 128;
   for (int h = 0; h < 16; ++h) {
     const int s0 = p->ai8_qk2_cmap[h][0], s1 = p->ai8_qk2_cmap[h][1],
               s2 = p->ai8_qk2_cmap[h][2];
     const float* cb0 = c_qk + static_cast<size_t>(s0) * 16 * 64;
     const float* cb1 = c_qk + static_cast<size_t>(s1) * 16 * 64;
     const float* cb2 = c_qk + static_cast<size_t>(s2) * 16 * 64;
-    const int8_t* ql = reinterpret_cast<const int8_t*>(
-        aq + (static_cast<size_t>(16 + p->ai8_qk_perm[h]) * 16) * 128);
+    const int slot = p->ai8_qk_perm[h];
+    const int8_t* ql = reinterpret_cast<const int8_t*>(a_qk) +
+                       static_cast<size_t>(16 + slot) * 2048;
     const int g = h >> 1;
     float* sc = scores + static_cast<size_t>(h) * Lpad;
+    const int8_t* kl_g = kl_base + static_cast<size_t>(g) * 64 * 128;
     for (int n = 0; n < L; ++n) {
       const double o0 = cb0[n], o1 = cb1[n], o2 = cb2[n];
-      const int8_t* kl_n = kl_base + (static_cast<size_t>(g) * 64 + n) * 128;
-      int32_t ll = 0;
-      for (int d = 0; d < 128; ++d) {
-        ll += static_cast<int32_t>(ql[d]) * static_cast<int32_t>(kl_n[d]);
-      }
+      const int32_t ll = FdDotI8_128(ql, kl_g + static_cast<size_t>(n) * 128);
       sc[n] = static_cast<float>(
           (65536.0 * o0 + 256.0 * (o1 + o2) + static_cast<double>(ll)) *
           (sQ * sK * p->scale));
@@ -1034,6 +1090,7 @@ bool FdAttnI8Step(FdPlan* p, int lay, int L, int Lpad, float* /*scores*/,
   }
   FdAi8Clean(p, scores, static_cast<size_t>(16) * Lpad * sizeof(float));
   const auto t2 = now();
+  if (prof) p->ai8p_step[6] += since(t1b, t2);
   // 4) softmax (existing own T=1 H=16 heads task)
   {
     std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
@@ -1045,9 +1102,9 @@ bool FdAttnI8Step(FdPlan* p, int lay, int L, int Lpad, float* /*scores*/,
   }
   FdAi8Inval(p, probs, static_cast<size_t>(16) * Lpad * sizeof(float));
   const auto t3 = now();
-  // 5) probs 2-term per-row + pack a_pv [48][16][64] (rows >= L zero)
-  uint8_t* apv = p->ai8_apv_stage.data();
-  std::memset(apv, 0, 49152);
+  if (prof) p->ai8p_step[7] += since(t2, t3);
+  // 5) probs 2-term per-row + pack a_pv [48][16][64] (rows >= L zero).
+  //    Only row m=0 of each slot is written; rows m=1..15 stay zero.
   float pscale[16];
   for (int h = 0; h < 16; ++h) {
     const float* pr = probs + static_cast<size_t>(h) * Lpad;
@@ -1056,27 +1113,32 @@ bool FdAttnI8Step(FdPlan* p, int lay, int L, int Lpad, float* /*scores*/,
       if (pr[n] > pmax) pmax = pr[n];
     }
     const float srow = pmax > 0.0f ? pmax / 32512.0f : 1.0f;
+    const float inv_srow = 1.0f / srow;
     pscale[h] = srow;
+    uint8_t hirow[64] = {0};
+    uint8_t lorow[64] = {0};
     for (int n = 0; n < L; ++n) {
       int hi, lo;
-      FdQ2(pr[n], srow, &hi, &lo);
-      apv[(static_cast<size_t>(3 * h + 0) * 16) * 64 + n] =
-          static_cast<uint8_t>(static_cast<int8_t>(hi));
-      apv[(static_cast<size_t>(3 * h + 1) * 16) * 64 + n] =
-          static_cast<uint8_t>(static_cast<int8_t>(hi));
-      apv[(static_cast<size_t>(3 * h + 2) * 16) * 64 + n] =
-          static_cast<uint8_t>(static_cast<int8_t>(lo));
+      FdQ2Pre(pr[n], srow, inv_srow, &hi, &lo);
+      hirow[n] = static_cast<uint8_t>(static_cast<int8_t>(hi));
+      lorow[n] = static_cast<uint8_t>(static_cast<int8_t>(lo));
     }
+    uint8_t* dst = reinterpret_cast<uint8_t*>(a_pv);
+    std::memcpy(dst + static_cast<size_t>(3 * h + 0) * 1024, hirow, 64);
+    std::memcpy(dst + static_cast<size_t>(3 * h + 1) * 1024, hirow, 64);
+    std::memcpy(dst + static_cast<size_t>(3 * h + 2) * 1024, lorow, 64);
   }
-  std::memcpy(a_pv, apv, 49152);
   FdAi8Clean(p, a_pv, 49152);
-  // 6) PV i8 kernel
   const auto t4 = now();
+  if (prof) p->ai8p_step[8] += since(t3, t4);
+  // 6) PV i8 kernel
   {
     std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
     const int rc = fn_pv(RuntimeContext(), 16, 1, a_pv, b_pv, c_pv);
     TORCH_CHECK(rc == 0, "fd attn_i8: pv kernel failed (rc=", rc, ")");
   }
+  const auto t4b = now();
+  if (prof) p->ai8p_step[9] += since(t4, t4b);
   FdAi8Inval(p, c_pv, 393216);
   // 7) combine PV -> f16 attn out [16,128] (cacheable dst, then copy)
   uint16_t* out = reinterpret_cast<uint16_t*>(p->ai8_attn);
@@ -1084,23 +1146,23 @@ bool FdAttnI8Step(FdPlan* p, int lay, int L, int Lpad, float* /*scores*/,
     const float* c0 = c_pv + static_cast<size_t>(3 * h + 0) * 16 * 128;
     const float* c1 = c_pv + static_cast<size_t>(3 * h + 1) * 16 * 128;
     const float* c2 = c_pv + static_cast<size_t>(3 * h + 2) * 16 * 128;
+    const float ps = pscale[h] * sV;
     for (int d = 0; d < 128; ++d) {
       const double acc = 65536.0 * c0[d] + 256.0 * (c1[d] + c2[d]);
-      out[h * 128 + d] = FdF2H(static_cast<float>(acc * pscale[h] * sV));
+      out[h * 128 + d] = FdF2H(static_cast<float>(acc * ps));
     }
   }
   FdAi8Clean(p, p->ai8_attn, 4096);
-  if (p->ai8_sym_memcpy != nullptr) {
-    reinterpret_cast<Ai8MemcpyFn>(p->ai8_sym_memcpy)(
-        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p->dec_attn.data_ptr())),
-        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p->ai8_attn)), 4096, 0);
-  } else {
-    std::memcpy(p->dec_attn.data_ptr(), p->ai8_attn, 4096);
-  }
   const auto t5 = now();
-  *out_qk_ns += since(tq0, t1) + since(t1, t2);
+  std::memcpy(p->dec_attn.data_ptr(), p->ai8_attn, 4096);
+  const auto t6 = now();
+  if (prof) {
+    p->ai8p_step[10] += since(t4b, t5);
+    p->ai8p_step[11] += since(t5, t6);
+  }
+  *out_qk_ns += since(tq0, t2);
   *out_sm_ns += since(t2, t3);
-  *out_pv_ns += since(t3, t4) + since(t4, t5);
+  *out_pv_ns += since(t3, t6);
   return true;
 }
 }  // namespace
@@ -1453,6 +1515,7 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
   };
   const bool do_dump = !p->super_dump_dir.empty() &&
                        p->position == p->super_dump_pos;
+  if (p->ai8_prof) std::memset(p->ai8p_step, 0, sizeof(p->ai8p_step));
 
   for (int lay = 0; lay < p->n_layers; ++lay) {
     auto& L = p->layers[lay];
@@ -1816,6 +1879,18 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
               ai8_used, ai8_used + ai8_fb,
               static_cast<double>(p->stat_total_ns) /
                   static_cast<double>(p->stat_steps) / 1e6);
+      if (p->ai8_prof) {
+        fprintf(stderr,
+                "FD_AI8P kv_cp=%.2f kv_q=%.2f kv_cln=%.2f q_cp=%.2f q_q=%.2f "
+                "qk_ker=%.2f qk_cmb=%.2f sm=%.2f pv_pk=%.2f pv_ker=%.2f "
+                "pv_cmb=%.2f out_cp=%.2f\n",
+                p->ai8p_step[0] / 1e6, p->ai8p_step[1] / 1e6,
+                p->ai8p_step[2] / 1e6, p->ai8p_step[3] / 1e6,
+                p->ai8p_step[4] / 1e6, p->ai8p_step[5] / 1e6,
+                p->ai8p_step[6] / 1e6, p->ai8p_step[7] / 1e6,
+                p->ai8p_step[8] / 1e6, p->ai8p_step[9] / 1e6,
+                p->ai8p_step[10] / 1e6, p->ai8p_step[11] / 1e6);
+      }
     }
   }
   p->position++;
