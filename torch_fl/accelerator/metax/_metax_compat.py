@@ -1013,6 +1013,10 @@ def _patch_cuda_tensor_ops(metax_path):
             return _orig_zero(self)
         if not self.is_contiguous():
             if self.device.type in ("flagos", "privateuseone"):
+                # The generated zero kernel aliases complex storage as real
+                # components. A direct FlagGems fill cannot bind complex pointers.
+                if self.is_complex():
+                    return _orig_zero(self)
                 return _orig_fill(self, 0)
             raise NotImplementedError(
                 "MetaX compat: zero_() on non-contiguous CUDA tensors is not supported. "
