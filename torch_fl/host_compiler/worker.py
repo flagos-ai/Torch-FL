@@ -42,7 +42,10 @@ from torch_fl.compile.inductor_codegen import (
 )
 from torch_fl.host_compiler import buffers, descriptors, mutations, source  # noqa: F401
 from torch_fl.host_compiler.guards import native_guard
-from torch_fl.host_compiler.lowering import capture_decompositions
+from torch_fl.host_compiler.lowering import (
+    capture_decompositions,
+    symbolic_tile_selector,
+)
 
 _lib = None
 
@@ -53,6 +56,13 @@ def raw_stream(index):
 
 def setup():
     global _lib
+    from flag_gems.utils import shape_utils
+
+    # Generated pointwise modules import this selector on the first eager
+    # call. Install it in the isolated worker before warming those modules.
+    shape_utils.heuristics_for_tile_size = symbolic_tile_selector(
+        shape_utils.heuristics_for_tile_size
+    )
     descriptors.install()
     mutations.install()
     ctypes.CDLL("libcuda.so.1", mode=ctypes.RTLD_GLOBAL)
@@ -377,10 +387,11 @@ def compile_request(request):
         raise ValueError("unknown generated GIL ABI")
     cpp = cpp.replace("py::gil_scoped_release_simple release;", "// Native entry.")
     cpp += "\n" + native_guard(graph)
-    cpp += '\n#include <ATen/ops/alias_native.h>\n#include <torch/csrc/inductor/aoti_torch/utils.h>\nextern "C" void flagos_host_entry(AtenTensorHandle* in, AtenTensorHandle* out) {\n  inductor_entry_impl(in, out);\n'
+    # Dispatch alias through ADInplaceOrView to share the version counter.
+    cpp += '\n#include <ATen/ops/alias.h>\n#include <torch/csrc/inductor/aoti_torch/utils.h>\nextern "C" void flagos_host_entry(AtenTensorHandle* in, AtenTensorHandle* out) {\n  inductor_entry_impl(in, out);\n'
     for i, fresh in enumerate(fresh_views):
         if fresh:
-            cpp += f"  auto* value_{i} = torch::aot_inductor::tensor_handle_to_tensor_pointer(out[{i}]);\n  *value_{i} = at::native::alias(*value_{i});\n"
+            cpp += f"  auto* value_{i} = torch::aot_inductor::tensor_handle_to_tensor_pointer(out[{i}]);\n  *value_{i} = at::alias(*value_{i});\n"
     cpp += "}\n"
     target = request.parent / "host.cpp"
     target.write_text(cpp)
