@@ -315,6 +315,15 @@ def branch(op: str) -> str:
         body += f"auto r = at::sum(real, {args}real_dtype);\n"
         body += "if (!c10::isComplexType(target)) return r;\n"
         body += f"return {pack}(r, at::sum(imag, {args}real_dtype));"
+    elif op == "constant_pad_nd":
+        # ACL accepts a real padding scalar. Resize the two components
+        # independently so FFT padding preserves both and their precision.
+        body = (
+            parts
+            + "const auto fill = value.toComplexDouble();\n"
+            + f"return {pack}(at::constant_pad_nd(real, pad, fill.real()),\n"
+            "                           at::constant_pad_nd(imag, pad, fill.imag()));"
+        )
     elif op == "flip":
         body = parts + f"return {pack}(at::flip(real, dims), at::flip(imag, dims));"
     elif op in {"triu", "tril", "triu_", "tril_"}:

@@ -8491,6 +8491,13 @@ at::Tensor ConstantPadNdKernelAscend(const at::Tensor& self, at::IntArrayRef pad
   // workspace, launch stream and executor cache below all agree on it.
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
+  if (self.is_complex()) {
+    auto [real, imag] = ascend::ComplexParts(self);
+    const auto fill = value.toComplexDouble();
+    return ascend::PackComplex(at::constant_pad_nd(real, pad, fill.real()),
+                               at::constant_pad_nd(imag, pad, fill.imag()));
+  }
+
   namespace ascend = at::native::flagos::ascend;
   auto input_sizes = self.sizes().vec();
   auto ndim = input_sizes.size();
