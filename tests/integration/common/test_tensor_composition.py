@@ -44,6 +44,17 @@ def test_vector_mask_coordinates_and_values(length, period):
 
 
 @pytest.mark.anyplatform
+def test_scalar_cube_preserves_input_and_allocates_output():
+    host = (torch.arange(561).reshape(17, 33) % 11 - 5).float() / 8
+    device = host.to("flagos:0")
+    actual = device.pow(3)
+    assert actual.device == device.device
+    assert actual.data_ptr() != device.data_ptr()
+    torch.testing.assert_close(actual.cpu(), host.pow(3), rtol=2e-6, atol=0)
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("counts", [[], [0, 0]])
 def test_repeat_interleave_empty_result(counts):
     host = torch.tensor(counts, dtype=torch.long)
@@ -1515,6 +1526,18 @@ def test_aminmax_global_out_supports_aliased_outputs():
     assert returned[0] is output
     assert returned[1] is output
     torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_copy_transposed_values_into_strided_columns():
+    host = torch.arange(30, dtype=torch.bfloat16).reshape(6, 5)
+    actual = host.to("flagos:0")
+    target = actual[:, 1:4].T
+    for offset in (1, 3):
+        source = torch.arange(18, dtype=host.dtype).reshape(3, 6) + offset
+        host[:, 1:4].T.copy_(source)
+        assert target.copy_(source.to(actual.device)) is target
+        torch.testing.assert_close(actual.cpu(), host, rtol=0, atol=0)
 
 
 @pytest.mark.anyplatform

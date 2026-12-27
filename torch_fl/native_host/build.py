@@ -575,6 +575,32 @@ class HostSource(ast.NodeTransformer):
         return ast.copy_location(ast.Assign([node.target], node.value), node)
 
 
+def _bind_transpose_copy(host):
+    """Submit the published transpose through the native specialization cache."""
+    # The raw plan replays only the runtime arguments. KernelEntry needs the
+    # complete signature, including the six constexpr arguments from warmup.
+    ((branch, index, build),) = [
+        (branch, index, stmt)
+        for branch in host.body
+        if isinstance(branch, ast.If)
+        for index, stmt in enumerate(branch.body)
+        if isinstance(stmt, ast.FunctionDef) and stmt.name == "build"
+    ]
+    call = build.body[0].value
+    (grid,) = [kw.value for kw in call.keywords if kw.arg == "grid"]
+    call.func = ast.Subscript(call.func.value, grid, ast.Load())
+    call.keywords = [kw for kw in call.keywords if kw.arg != "grid"]
+    branch.body[index : index + 2] = [ast.Expr(call)]
+    # Drop the matching lookup so an earlier plan cannot bypass KernelEntry.
+    (lookup,) = [
+        i
+        for i, stmt in enumerate(host.body)
+        if isinstance(stmt, ast.Assign)
+        and getattr(stmt.targets[0], "id", None) == "plan_key"
+    ]
+    del host.body[lookup : lookup + 2]
+
+
 def source_module(module, package, modules=()):
     path = Path(inspect.getsourcefile(module))
     published = path.read_bytes()
@@ -602,6 +628,11 @@ def source_module(module, package, modules=()):
     visible = {
         node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
     }
+    if (
+        path.parts[-3:] == ("_kunlunxin", "utils", "tle_copy.py")
+        and digest == "1ef1ecba084988e39189483dae74bcab268c8a7224652adae39e6d999fcaa45e"
+    ):
+        _bind_transpose_copy(visible["tle_copy"])
     if (
         module.__name__ == "flag_gems.ops.nllloss"
         and digest == "7c2fee61175ce8b257b9ade283f4a6d008132c1faf4d1cf955402da735b9cb0e"

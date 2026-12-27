@@ -493,6 +493,34 @@ def source_module(tmp_path, monkeypatch):
     return load
 
 
+def test_transpose_plan_reuses_the_complete_published_launch():
+    tree = ast.parse("""
+def copy(src, dst, transpose):
+    plan_key = lookup(src, dst)
+    if plan_key in plans:
+        return replay(plan_key)
+    if transpose:
+        grid = (3, 4)
+        inner = (5, 6)
+        def build():
+            compiled = kernel.warmup(src, dst, *inner, grid=grid, TILE=32, is_sdnn=True)
+            return compiled, grid, inner
+        replay(plan_key, build, src, dst)
+        return True
+    return False
+""")
+    build._bind_transpose_copy(tree.body[0])
+    calls = []
+    namespace = {
+        "kernel": {(3, 4): lambda *a, **kw: calls.append((a, kw))},
+    }
+    exec(compile(ast.fix_missing_locations(tree), "<copy>", "exec"), namespace)
+    assert not namespace["copy"](0, 1, False)
+    for src in (1, 2):
+        assert namespace["copy"](src, 3, True)
+    assert calls == [((src, 3, 5, 6), {"TILE": 32, "is_sdnn": True}) for src in (1, 2)]
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_tensorview_host_binds_device_kernel(source_module, enabled):
     original = source_module(f"""

@@ -4895,8 +4895,13 @@ at::Tensor PowScalarKernelPython(const at::Scalar & self, const at::Tensor & exp
 static TypedSourceSlot PowTensorScalarFnSource("aten::pow.Tensor_Scalar", "flag_gems.pow_tensor_scalar", "16bf27f73e9f912188b5fa351fce8a83d819ab07d8c949bbdc1555c5f6de5522", "{\"abi\": \"16bf27f73e9f912188b5fa351fce8a83d819ab07d8c949bbdc1555c5f6de5522\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.pow_tensor_scalar\", \"op\": \"aten::pow.Tensor_Scalar\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor PowTensorScalarKernelPython(const at::Tensor & self, const at::Scalar & exponent) {
 #if defined(FLAGOS_NATIVE_HOSTS)
+  bool device_multiply = MulTensorFnSource.Available();
+#if defined(FLAGOS_ACCEL_CUDA)
+  // The CUDA wheel can run the published multiply without a typed source slot.
+  device_multiply = device_multiply || GetBackendForOp("mul.Tensor") == Backend::kFlagGems;
+#endif
   if (self.scalar_type() == at::kFloat &&
-      (exponent.isIntegral(false) || exponent.isFloatingPoint()) && MulTensorFnSource.Available()) {
+      (exponent.isIntegral(false) || exponent.isFloatingPoint()) && device_multiply) {
     const auto power = exponent.toDouble();
     if (power == 1.0) return self.clone(at::MemoryFormat::Preserve);
     if (power == 2.0) return at::mul(self, self);

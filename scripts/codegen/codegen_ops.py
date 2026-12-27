@@ -2732,8 +2732,13 @@ def gen_flaggems_python_kernel(
             # kernel and retain the exact FP32 arithmetic.
             prelude += (
                 "#if defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  bool device_multiply = MulTensorFnSource.Available();\n"
+                "#if defined(FLAGOS_ACCEL_CUDA)\n"
+                "  // The CUDA wheel can run the published multiply without a typed source slot.\n"
+                '  device_multiply = device_multiply || GetBackendForOp("mul.Tensor") == Backend::kFlagGems;\n'
+                "#endif\n"
                 "  if (self.scalar_type() == at::kFloat &&\n"
-                "      (exponent.isIntegral(false) || exponent.isFloatingPoint()) && MulTensorFnSource.Available()) {\n"
+                "      (exponent.isIntegral(false) || exponent.isFloatingPoint()) && device_multiply) {\n"
                 "    const auto power = exponent.toDouble();\n"
                 "    if (power == 1.0) return self.clone(at::MemoryFormat::Preserve);\n"
                 "    if (power == 2.0) return at::mul(self, self);\n"
