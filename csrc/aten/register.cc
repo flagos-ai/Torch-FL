@@ -22,6 +22,8 @@
 #endif
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(USE_DCU)
 #include "generated/register_native_vendor_hygon.inc"
+#include "runtime/generator.h"
+#include <c10/util/bit_cast.h>
 #endif
 #if defined(FLAGOS_NATIVE_THEAD_VENDOR)
 #include "generated/register_native_vendor_thead.inc"
@@ -106,6 +108,41 @@
 #include <cstdlib>
 #include <limits>
 #include <string>
+
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_DCU)
+namespace at::native::flagos {
+namespace {
+// ATen validates bounds, adjusts floating-point endpoints, and rejects
+// overlapping outputs before we advance the selected FlagOS generator.
+template <typename Generator>
+struct HygonRandomRange {
+  void operator()(at::TensorIteratorBase& iter, uint64_t width, int64_t low,
+                  const std::optional<Generator>& generator) const {
+    const auto& out = iter.tensor(0);
+    const auto seed = c10::flagos::ReserveSeed(generator, out.get_device());
+    CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_rng.random_from",
+                         {out, low, c10::bit_cast<int64_t>(width),
+                          c10::bit_cast<int64_t>(seed)});
+  }
+
+  void operator()(at::TensorIteratorBase& iter,
+                  const std::optional<Generator>& generator) const {
+    // Zero encodes the only width that does not fit in a uint64_t.
+    (*this)(iter, 0, 0, generator);
+  }
+};
+
+at::Tensor& HygonRandomFrom(at::Tensor& self, int64_t from, std::optional<int64_t> to,
+                             std::optional<at::Generator> generator) {
+  return at::native::templates::random_from_to_impl<HygonRandomRange, at::Generator>(
+      self, from, to, generator);
+}
+}  // namespace
+
+REGISTER_IMPL_TO_DISPATCHER(RandomInplaceFromFn, random_inplace_from_dispatcher,
+                            Backend::kHygon, HygonRandomFrom)
+}  // namespace at::native::flagos
+#endif
 
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
 namespace at::native::flagos {
@@ -640,9 +677,8 @@ at::Tensor& HygonIndexFillTensor(at::Tensor& self, int64_t dim, const at::Tensor
   return HygonIndexFillScalar(self, dim, index, value.item());
 }
 
-// The low overload normally decomposes through random_.from, whose Hygon
-// vendor implementation requires HIP Torch. Reuse the published high-only
-// factory for signed integer draws within its 32-bit Philox word range.
+// Keep the published high-only fast path for signed integer draws within
+// its 32-bit Philox word range. Other ranges decompose through random_.from.
 at::Tensor HygonRandintLow(int64_t low, int64_t high, at::IntArrayRef size,
                             std::optional<at::ScalarType> dtype,
                             std::optional<at::Layout> layout,

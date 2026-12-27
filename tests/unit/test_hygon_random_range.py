@@ -1,12 +1,14 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Check the signed launch ABI and validation before a Hygon RNG launch."""
+"""Check the Hygon random range call from the native ATen wrapper."""
 
+from contextlib import nullcontext
 from pathlib import Path
 import runpy
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -15,7 +17,8 @@ import torch
 @pytest.fixture
 def sampler(monkeypatch):
     triton = ModuleType("triton")
-    triton.jit = lambda fn: fn
+    triton.jit = lambda fn: MagicMock() if fn.__name__ == "_random_from" else fn
+    triton.cdiv = lambda n, block: (n + block - 1) // block
     triton.language = ModuleType("triton.language")
     triton.language.constexpr = object
     monkeypatch.setitem(sys.modules, "triton", triton)
@@ -25,34 +28,34 @@ def sampler(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, "flag_gems", ModuleType("flag_gems"))
     monkeypatch.setitem(sys.modules, "torch_fl", SimpleNamespace(_C=None))
+    monkeypatch.setattr(
+        torch, "flagos", SimpleNamespace(device=nullcontext), raising=False
+    )
     path = Path(__file__).resolve().parents[2] / "torch_fl/compat/flaggems/hygon_rng.py"
     return runpy.run_path(str(path))
 
 
+@pytest.mark.parametrize("strided", [False, True])
 @pytest.mark.parametrize(
-    "dtype,low,high,width",
-    [
-        (torch.int64, -(1 << 63), None, 0),
-        (torch.int64, -(1 << 63), (1 << 63) - 1, -1),
-        (torch.int64, 0, None, -(1 << 63)),
-        (torch.int32, -7, 13, 20),
-        (torch.int8, 0, None, 128),
-        (torch.bool, 0, None, 2),
-        (torch.float32, 0, None, (1 << 24) + 1),
-    ],
+    "low,width,seed",
+    [(-7, 20, 1), (-(1 << 63), -1, -3), (0, 0, -(1 << 63)), (1, 1, 0)],
 )
-def test_width_encoding(sampler, dtype, low, high, width):
-    assert sampler["_integer_range"](dtype, low, high) == width
+def test_cpp_entry_passes_signed_width_and_reserved_seed(
+    sampler, strided, low, width, seed
+):
+    storage = torch.full((514,), 71, dtype=torch.int64)
+    out = storage[1::2] if strided else storage[:257]
+    kernel = sampler["_random_from"]
+    launch = kernel.__getitem__.return_value
+    launch.side_effect = lambda target, *_: target.fill_(low)
 
-
-def test_validation_precedes_seed_reservation(sampler):
-    draw = sampler["random_from"]
-    empty = torch.empty(0, dtype=torch.int8)
-    assert draw(empty, -128, 128) is empty
-    with pytest.raises(RuntimeError, match="from=.*to="):
-        draw(empty, 2, 1)
-    for low, high in [(-129, 0), (0, 129)]:
-        with pytest.raises(RuntimeError, match="bounds"):
-            draw(empty, low, high)
-    with pytest.raises(RuntimeError, match="overlapping"):
-        draw(torch.empty(1).expand(2), 0, 2)
+    assert sampler["random_from"](out, low, width, seed) is out
+    assert sampler["__all__"].count("random_from") == 1
+    kernel.__getitem__.assert_called_once_with((2,))
+    assert launch.call_count == 1
+    target, *args = launch.call_args.args
+    assert target.is_contiguous()
+    assert args == [257, low, width, seed, width == 0, 256]
+    assert torch.all(out == low)
+    untouched = storage[::2] if strided else storage[257:]
+    assert torch.all(untouched == 71)
