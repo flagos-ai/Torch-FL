@@ -110,12 +110,16 @@ def _check_strict_enqueues():
         "thead",
         "nvidia",
         "hygon",
+        "enflame",
     ):
         return
 
     metadata = SimpleNamespace(
         name="strict_enqueue_probe", num_warps=1, shared=0, warp_size=32
     )
+    if runtime.backend_contract()["vendor"] == "enflame":
+        # The zero-grid test only constructs a launcher; use the S60 metadata ABI.
+        metadata.arch = "gcu300"
     args = (1,)
     options = {"warmup": False}
 
