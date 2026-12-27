@@ -48,10 +48,13 @@ _PATCHED_ATTRS = (
     "_maybe_exchange_device",
     "current_stream",
     "default_stream",
+    "set_stream",
+    "_set_stream_by_id",
     "manual_seed",
     "manual_seed_all",
     "default_generators",
     "Event",
+    "Stream",
     "memory_allocated",
     "memory_reserved",
     "memory_stats",
@@ -60,6 +63,7 @@ _PATCHED_ATTRS = (
     "empty_cache",
     "reset_peak_memory_stats",
     "reset_max_memory_allocated",
+    "is_current_stream_capturing",
 )
 
 _SENTINEL = object()
@@ -147,7 +151,20 @@ def _restore_sdpa_state(state):
 def shim(monkeypatch):
     """Reset shim state and restore everything ``torch.cuda`` it overwrites."""
     saved = {name: getattr(torch.cuda, name, _SENTINEL) for name in _PATCHED_ATTRS}
+    saved_device_init = torch.cuda.device.__init__
     saved_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", _SENTINEL)
+    saved_c_capturing = getattr(torch._C, "_cuda_isCurrentStreamCapturing", _SENTINEL)
+    graphs_mod = getattr(torch.cuda, "graphs", None)
+    saved_graphs_capturing = (
+        getattr(graphs_mod, "is_current_stream_capturing", _SENTINEL)
+        if graphs_mod is not None
+        else _SENTINEL
+    )
+    saved_graphs_c_capturing = (
+        getattr(graphs_mod, "_cuda_isCurrentStreamCapturing", _SENTINEL)
+        if graphs_mod is not None
+        else _SENTINEL
+    )
     saved_queued = list(getattr(torch.cuda, "_queued_calls", []))
     saved_sdpa = _sdpa_state()
     # The SDPA switch is opt-out by environment variable, so an ambient value
@@ -186,6 +203,7 @@ def shim(monkeypatch):
         )
     finally:
         _restore_sdpa_state(saved_sdpa)
+        torch.cuda.device.__init__ = saved_device_init
         for name, value in saved.items():
             if value is _SENTINEL:
                 if hasattr(torch.cuda, name):
@@ -197,6 +215,16 @@ def shim(monkeypatch):
                 del torch._C._cuda_getCurrentRawStream
         else:
             torch._C._cuda_getCurrentRawStream = saved_raw_stream
+        if saved_c_capturing is _SENTINEL:
+            if hasattr(torch._C, "_cuda_isCurrentStreamCapturing"):
+                del torch._C._cuda_isCurrentStreamCapturing
+        else:
+            torch._C._cuda_isCurrentStreamCapturing = saved_c_capturing
+        if graphs_mod is not None:
+            if saved_graphs_capturing is not _SENTINEL:
+                graphs_mod.is_current_stream_capturing = saved_graphs_capturing
+            if saved_graphs_c_capturing is not _SENTINEL:
+                graphs_mod._cuda_isCurrentStreamCapturing = saved_graphs_c_capturing
         if hasattr(torch.cuda, "_queued_calls"):
             torch.cuda._queued_calls[:] = saved_queued
 
@@ -310,6 +338,87 @@ def test_native_stream_views_follow_the_device_registry(shim):
     assert torch.cuda.default_stream(1).cuda_stream == 11
 
 
+def test_stream_shim_supports_cuda_stream_context_and_restores_stream(shim):
+    """``with torch.cuda.stream(s):`` requires ``.device`` and ``set_stream``."""
+    selected = {0: 101, 1: 201}
+
+    class _FakeGuardStream:
+        def __init__(self, stream_id, device_index):
+            self.stream_id = stream_id
+            self.cuda_stream = stream_id
+            self.device_index = device_index
+            self.device_type = 20
+
+        @property
+        def device(self):
+            return torch.device("cpu", self.device_index)
+
+    def _set_by_id(stream_id, device_index, device_type):
+        assert device_type == 20
+        selected[device_index] = stream_id
+
+    shim.flagos._C = types.SimpleNamespace(
+        _get_native_current_raw_stream=lambda index: selected[index],
+        _get_native_default_raw_stream=lambda index: 100 + index * 100,
+    )
+    shim.flagos._streams = types.SimpleNamespace(
+        current_stream=lambda index=0: _FakeGuardStream(selected[index], index),
+        set_stream=lambda s: selected.__setitem__(s.device_index, s.stream_id),
+        set_stream_by_id=_set_by_id,
+    )
+    _dcu_compat.patch_torch_cuda_for_dcu()
+
+    s0 = torch.cuda.current_stream(0)
+    assert s0.device == torch.device("cuda", 0)
+    assert s0.stream_id == 101
+    assert s0.handle == 101
+    assert s0.device_type == 1
+
+    target = _dcu_compat._DcuStreamShim(0, 555)
+    with torch.cuda.stream(target):
+        assert selected[0] == 555
+        assert torch.cuda.current_stream(0).cuda_stream == 555
+    assert selected[0] == 101
+    assert torch.cuda.current_stream(0).cuda_stream == 101
+
+
+def test_stream_shim_event_and_driver_sync_methods(shim, monkeypatch):
+    synced_handles = []
+    queried_handles = []
+
+    class _Hip:
+        def hipStreamSynchronize(self, handle):
+            synced_handles.append(handle.value)
+            return 0
+
+        def hipStreamQuery(self, handle):
+            queried_handles.append(handle.value)
+            return 600  # hipErrorNotReady
+
+    recorded = []
+
+    class _RecordingEvent:
+        def record(self, stream=None):
+            recorded.append(("record", stream.cuda_stream))
+
+        def wait(self, stream=None):
+            recorded.append(("wait", stream.cuda_stream))
+
+    shim.flagos.Event = _RecordingEvent
+    monkeypatch.setattr(_dcu_compat, "_load_hip", lambda: _Hip())
+    _dcu_compat.patch_torch_cuda_for_dcu()
+
+    s_a = _dcu_compat._DcuStreamShim(0, 0x1234)
+    s_b = _dcu_compat._DcuStreamShim(0, 0x5678)
+    s_a.synchronize()
+    assert synced_handles == [0x1234]
+    assert s_a.query() is False
+    assert queried_handles == [0x1234]
+
+    s_a.wait_stream(s_b)
+    assert recorded == [("record", 0x5678), ("wait", 0x1234)]
+
+
 def test_event_is_constructible_for_the_triton_autotuner(shim):
     """triton.testing.do_bench times candidates with Event(enable_timing=True).
 
@@ -358,6 +467,20 @@ def test_properties_expose_gcn_arch_name_for_inductor(shim, monkeypatch):
     assert props.gcnArchName == "gfx936"
     assert props.name == "DCU 1"
     assert props.total_memory == 68702699520
+
+
+@pytest.mark.parametrize("status", [0, 1])
+def test_hip_total_memory_queries_by_index_without_switching_devices(status):
+    class Hip:
+        def hipSetDevice(self, index):
+            pytest.fail("property queries must preserve the active device")
+
+        def hipDeviceTotalMem(self, out, index):
+            assert index == 1
+            ctypes.cast(out, ctypes.POINTER(ctypes.c_size_t))[0] = 64 << 30
+            return status
+
+    assert _dcu_compat._hip_total_memory(Hip(), 1) == (0 if status else 64 << 30)
 
 
 def test_properties_are_cached_per_device(shim, monkeypatch):
@@ -667,3 +790,58 @@ def test_sdpa_switch_does_not_take_the_whole_shim_down(shim, monkeypatch):
 
 # install_dcu_rng_bridge() is covered by tests/unit/test_dcu_rng_bridge.py, which
 # imports the real torch_fl package (the bridge needs torch_fl.flagos).
+
+
+def test_is_current_stream_capturing_queries_hip_and_handles_uninitialized_state(
+    shim, monkeypatch
+):
+    """Issue #661: CPU wheel's dummy _cuda_isCurrentStreamCapturing must never run."""
+    import torch.cuda.graphs
+
+    dummy_capture = type(
+        "_cuda_isCurrentStreamCapturing", (), {"__module__": "torch._utils"}
+    )
+    monkeypatch.setattr(
+        torch._C, "_cuda_isCurrentStreamCapturing", dummy_capture, raising=False
+    )
+    monkeypatch.setattr(
+        torch.cuda.graphs,
+        "_cuda_isCurrentStreamCapturing",
+        dummy_capture,
+        raising=False,
+    )
+
+    capture_status = [0]
+    seen_streams = []
+
+    class _Hip:
+        def hipStreamIsCapturing(self, stream_ptr, out_status):
+            seen_streams.append(stream_ptr.value)
+            ctypes.cast(out_status, ctypes.POINTER(ctypes.c_int))[0] = capture_status[0]
+            return 0
+
+    initialized = [False]
+    shim.flagos.is_initialized = lambda: initialized[0]
+    shim.flagos._C = types.SimpleNamespace(
+        _get_native_current_raw_stream=lambda index: 0xABCD0 + index,
+        _get_native_default_raw_stream=lambda index: 0,
+    )
+    monkeypatch.setattr(_dcu_compat, "_load_hip", lambda: _Hip())
+    _dcu_compat.patch_torch_cuda_for_dcu()
+
+    # Before context init: returns False without touching the HIP driver.
+    assert torch.cuda.is_current_stream_capturing() is False
+    assert torch.cuda.graphs.is_current_stream_capturing() is False
+    assert shim.flagos.is_current_stream_capturing() is False
+    assert seen_streams == []
+
+    # After context init: queries hipStreamIsCapturing on the current stream.
+    initialized[0] = True
+    torch.cuda.set_device(2)
+    assert torch.cuda.is_current_stream_capturing() is False
+    assert seen_streams == [0xABCD2]
+
+    capture_status[0] = 1  # hipStreamCaptureStatusActive
+    assert torch.cuda.is_current_stream_capturing() is True
+    assert torch.cuda.graphs.is_current_stream_capturing() is True
+    assert torch._C._cuda_isCurrentStreamCapturing() is True

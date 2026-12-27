@@ -161,12 +161,14 @@ def install_ilu_rng_generators():
     def manual_seed(seed):
         seed = int(seed)
         native_manual_seed(seed)
+        if flagos.device_count() <= 0:
+            return
         _generator(flagos.current_device()).manual_seed(seed)
 
     def manual_seed_all(seed):
         seed = int(seed)
         native_manual_seed_all(seed)
-        for index in range(len(generators)):
+        for index in range(flagos.device_count()):
             _generator(index).manual_seed(seed)
 
     flagos.manual_seed = manual_seed
@@ -319,6 +321,15 @@ def install_ilu_cuda_shim():
     # flagos owns real event and stream objects over the same runtime.
     cuda.Event = flagos.Event
     cuda.Stream = flagos.Stream
+    capture_query = getattr(flagos, "_compat_stream_capture", lambda: False)
+    cuda.is_current_stream_capturing = capture_query
+    graphs_mod = getattr(cuda, "graphs", None)
+    if graphs_mod is not None:
+        graphs_mod.is_current_stream_capturing = capture_query
+        if isinstance(
+            getattr(graphs_mod, "_cuda_isCurrentStreamCapturing", None), type
+        ):
+            graphs_mod._cuda_isCurrentStreamCapturing = capture_query
 
 
 def patch_iluvatar_flag_gems_device_name():

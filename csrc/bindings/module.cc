@@ -82,6 +82,11 @@
 int InitMetalBindings(PyObject* mod);
 #endif
 
+#ifdef FLAGOS_HYGON_IPC
+PyObject* export_hygon_ipc(PyObject*, PyObject*);
+PyObject* import_hygon_ipc(PyObject*, PyObject*);
+#endif
+
 namespace {
 
 // Zero-copy view conversion: CUDA -> flagos
@@ -521,6 +526,15 @@ PyObject* _getDevice(PyObject* self, PyObject* noargs) {
   END_HANDLE_TH_ERRORS
 }
 
+#ifdef FLAGOS_NATIVE_NVIDIA_BINDINGS
+PyObject* _getNativeCurrentDevice(PyObject* self, PyObject* noargs) {
+  HANDLE_TH_ERRORS
+  // The CUDA compatibility shim answers metadata while FlagGems imports.
+  return THPUtils_packInt32(static_cast<int32_t>(c10::flagos::CurrentDevice()));
+  END_HANDLE_TH_ERRORS
+}
+#endif
+
 PyObject* _getDeviceCount(PyObject* self, PyObject* noargs) {
   HANDLE_TH_ERRORS
   return THPUtils_packUInt64(c10::flagos::DeviceCount());
@@ -887,7 +901,8 @@ static PyMethodDef methods[] = {
     {"_init", _initExtension, METH_NOARGS, nullptr},
     {"_get_default_generator", _getDefaultGenerator, METH_O, nullptr},
     {"_reserve_rng_seed", _reserveRngSeed, METH_VARARGS, nullptr},
-#ifdef FLAGOS_NATIVE_NVIDIA_STREAM
+#ifdef FLAGOS_NATIVE_NVIDIA_BINDINGS
+    {"_get_nvidia_current_device", _getNativeCurrentDevice, METH_NOARGS, nullptr},
     {"_get_nvidia_current_raw_stream", _getNativeCurrentRawStream, METH_O, nullptr},
     {"_get_nvidia_default_raw_stream", _getNativeDefaultRawStream, METH_O, nullptr},
 #endif
@@ -917,6 +932,10 @@ static PyMethodDef methods[] = {
     {"_exchangeDevice", _exchangeDevice, METH_O, nullptr},
     {"_get_device_count", _getDeviceCount, METH_NOARGS, nullptr},
     {"_synchronize", _synchronize, METH_NOARGS, nullptr},
+#ifdef FLAGOS_HYGON_IPC
+    {"_export_hygon_ipc", export_hygon_ipc, METH_O, nullptr},
+    {"_import_hygon_ipc", import_hygon_ipc, METH_VARARGS, nullptr},
+#endif
     {"_flagos_to_cuda_view", _flagos_to_cuda_view, METH_O, nullptr},
     {"_cuda_to_flagos_view", _cuda_to_flagos_view, METH_VARARGS, nullptr},
     {"_flagos_identity_view", _flagos_identity_view, METH_O, nullptr},
