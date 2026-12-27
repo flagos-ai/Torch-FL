@@ -306,6 +306,8 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, 
         alias_analysis="CONSERVATIVE",
     )
     library.define("deterministic() -> bool", alias_analysis="CONSERVATIVE")
+    library.define("dtype_is_floating_point(ScalarType dtype) -> bool")
+    library.define("dtype_is_complex(ScalarType dtype) -> bool")
     for kind in ("bool", "int", "float", "str"):
         library.define(f"global_{kind}(int slot) -> {kind}")
     library.define("data_ptr(Tensor tensor) -> int")

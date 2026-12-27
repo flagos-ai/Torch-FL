@@ -734,6 +734,10 @@ def emit(
                 )
             elif op == "flagos_script_host::deterministic":
                 expr = "at::globalContext().deterministicAlgorithms()"
+            elif op == "flagos_script_host::dtype_is_floating_point":
+                expr = f"c10::isFloatingType(static_cast<at::ScalarType>({a[0]}))"
+            elif op == "flagos_script_host::dtype_is_complex":
+                expr = f"c10::isComplexType(static_cast<at::ScalarType>({a[0]}))"
             elif op.startswith("flagos_script_host::global_"):
                 expr = convert(outs[0], "module_globals.at(" + a[0] + ")")
             elif op == "flagos_script_host::data_ptr":

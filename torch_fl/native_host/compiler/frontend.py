@@ -20,6 +20,8 @@ import types
 from .constants import Evaluator, NotConstant
 from .bindings import preserve_scalar_bindings
 
+_ASCEND_MEAN_SHA256 = "3c3818ca5f2ffa6b27edf4130eae913d338bab31107eeb150a7bf0d603650e8e"
+
 
 def lower_recursive_scan(function, definition):
     if (
@@ -425,11 +427,23 @@ class Frontend:
         current = function.__globals__[name]
         if name in values and current == values[name]:
             return ast.Constant(values[name])
-        if name in self.module_initializers[module_name] and type(current) in (
-            bool,
-            int,
-            float,
-            str,
+        # The Ascend mean grids import the device core count. Bind it at
+        # wheel activation so a build machine cannot fix the launch size.
+        mean_grid = (
+            name == "CORE_NUM"
+            and type(current) is int
+            and function.__name__ in {"mean", "mean_dim"}
+            and module_name
+            in {"_ascend.ops.mean", "flag_gems.runtime.backend._ascend.ops.mean"}
+            and function.__globals__ is vars(self.hosts.originals[module_name])
+            and hashlib.sha256(
+                Path(inspect.getsourcefile(function)).read_bytes()
+            ).hexdigest()
+            == _ASCEND_MEAN_SHA256
+        )
+        if mean_grid or (
+            name in self.module_initializers[module_name]
+            and type(current) in (bool, int, float, str)
         ):
             kind = type(current).__name__
             slot = self.launcher.register_global(module_name, name, kind)
@@ -1685,6 +1699,18 @@ class Transform(ast.NodeTransformer):
                         [],
                     )
                 )
+        # TorchScript represents a dtype as a scalar type number. Preserve
+        # the published host's dtype checks without allocating a tensor.
+        if node.attr in ("is_floating_point", "is_complex") and self.annotation(
+            node.value
+        ) in ("torch.dtype", "Optional[torch.dtype]"):
+            return ast.Call(
+                ast.parse(
+                    "torch.ops.flagos_script_host.dtype_" + node.attr, mode="eval"
+                ).body,
+                [self.visit(node.value)],
+                [],
+            )
         hint = getattr(node, "_return_hint", None)
         if (
             hint

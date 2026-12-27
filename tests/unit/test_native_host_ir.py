@@ -4,6 +4,7 @@
 """Compile metadata-only host programs and compare their Python semantics."""
 
 import builtins
+import hashlib
 import importlib.util
 from pathlib import Path
 import shutil
@@ -348,6 +349,11 @@ def dtype_membership_host(value):
     return value.dtype in ALLOWED_DTYPES, value.dtype not in ALLOWED_DTYPES
 
 
+def dtype_predicates_host(value):
+    dtype = value.dtype
+    return dtype.is_floating_point, dtype.is_complex
+
+
 def dtype_view_host(value):
     if value.dtype == torch.float32:
         dtype = torch.complex64
@@ -447,6 +453,8 @@ def compiled_hosts(tmp_path_factory):
     aten_calls = importlib.import_module(package + ".aten_calls")
     schema = torch.library.Library("flagos_script_host", "FRAGMENT")
     schema.define("global_int(int slot) -> int")
+    schema.define("dtype_is_floating_point(ScalarType dtype) -> bool")
+    schema.define("dtype_is_complex(ScalarType dtype) -> bool")
     schema.define("data_ptr(Tensor value) -> int")
     schema.define("scalar_truth(Scalar value) -> bool")
     schema.define("assign_full_slice(Tensor(a!) target, Scalar value) -> ()")
@@ -578,6 +586,11 @@ def compiled_hosts(tmp_path_factory):
         (
             "DtypeMembership",
             dtype_membership_host,
+            "def f(value: torch.Tensor) -> Tuple[bool, bool]: pass",
+        ),
+        (
+            "DtypePredicates",
+            dtype_predicates_host,
             "def f(value: torch.Tensor) -> Tuple[bool, bool]: pass",
         ),
         (
@@ -724,6 +737,14 @@ def test_optional_device_refines_after_default_assignment(compiled_hosts, reques
 def test_dtype_membership_in_published_set(compiled_hosts, dtype):
     value = torch.empty(0, dtype=dtype)
     assert compiled_hosts.DtypeMembership(value) == dtype_membership_host(value)
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.bool, torch.int64, torch.bfloat16, torch.float32, torch.complex64]
+)
+def test_dtype_predicates_match_torch(compiled_hosts, dtype):
+    value = torch.empty(0, dtype=dtype)
+    assert compiled_hosts.DtypePredicates(value) == dtype_predicates_host(value)
 
 
 def test_dtype_sequence_preserves_provider_order(compiled_hosts):
@@ -1127,6 +1148,58 @@ def test_grid_captures_bind_initialized_globals(compiled_hosts, monkeypatch):
     assert not compiler.fallback_functions
     assert globals_bound == [(__name__, "INITIALIZED_WIDTH", "int")]
     assert "[torch.ops.flagos_script_host.global_int(0), elements]" in source
+
+
+@pytest.mark.parametrize(
+    "name", ["_ascend.ops.mean", "flag_gems.runtime.backend._ascend.ops.mean"]
+)
+def test_ascend_mean_binds_imported_core_count(
+    compiled_hosts, tmp_path, monkeypatch, name
+):
+    frontend = sys.modules["test_native_host_compiler.frontend"]
+    path = tmp_path / "mean.py"
+    path.write_text(
+        "from device_config import CORE_NUM, OTHER\n"
+        "def mean_dim(value):\n"
+        "    elements = value.numel()\n"
+        "    kernel[lambda meta: (min(CORE_NUM, elements // meta['BLOCK_M']),)](value)\n"
+        "    return value\n"
+    )
+    monkeypatch.setitem(
+        sys.modules, "device_config", SimpleNamespace(CORE_NUM=32, OTHER=8)
+    )
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    module.kernel = SimpleNamespace(params=(SimpleNamespace(is_constexpr=False),))
+    hosts = SimpleNamespace(originals={name: module}, resolve=lambda value: value)
+    bindings = []
+
+    def register_global(provider, key, kind):
+        bindings.append((provider, key, kind))
+        return 0
+
+    launcher = SimpleNamespace(
+        register_script_kernel=lambda value: 0, register_global=register_global
+    )
+    with pytest.raises(NotImplementedError, match="CORE_NUM"):
+        frontend.Frontend(hosts, launcher).literal_global(module.mean_dim, "CORE_NUM")
+    monkeypatch.setattr(
+        frontend, "_ASCEND_MEAN_SHA256", hashlib.sha256(path.read_bytes()).hexdigest()
+    )
+    compiler = frontend.Frontend(hosts, launcher)
+    source = compiler.source(
+        module.mean_dim, "def f(value: torch.Tensor) -> torch.Tensor: pass"
+    )
+    assert not compiler.fallback_functions
+    assert bindings == [(name, "CORE_NUM", "int")]
+    assert "[torch.ops.flagos_script_host.global_int(0), elements]" in source
+    with pytest.raises(NotImplementedError, match="OTHER"):
+        compiler.literal_global(module.mean_dim, "OTHER")
+    module.CORE_NUM = True
+    with pytest.raises(NotImplementedError, match="CORE_NUM"):
+        compiler.literal_global(module.mean_dim, "CORE_NUM")
 
 
 @pytest.mark.parametrize(
