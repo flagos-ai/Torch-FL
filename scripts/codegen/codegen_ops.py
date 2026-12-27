@@ -162,6 +162,49 @@ def _metax_tf32_prelude(op):
     )
 
 
+def _metax_bf16_batch_prelude(op):
+    # Even an aligned BF16 dot can leave a nonzero residual on exact
+    # cancellation. Keep the product and bias in FP32 until the final store.
+    if op in ("bmm", "bmm.out"):
+        operands = ("self", "mat2")
+        product = "at::bmm(self.to(at::kFloat), mat2.to(at::kFloat))"
+    elif op in ("baddbmm", "baddbmm_"):
+        operands = ("self", "batch1", "batch2")
+        product = (
+            "at::baddbmm(self.to(at::kFloat), batch1.to(at::kFloat), "
+            "batch2.to(at::kFloat), beta, alpha)"
+        )
+    else:
+        return ""
+    condition = " &&\n      ".join(
+        f"{name}.scalar_type() == at::kBFloat16" for name in operands
+    )
+    store = "    return result.to(at::kBFloat16);\n"
+    if op == "bmm.out":
+        store = (
+            "    TORCH_CHECK(out.scalar_type() == self.scalar_type() && out.device() == self.device(),\n"
+            '                "bmm(): out must match the input dtype and device");\n'
+            "    at::assert_no_internal_overlap(out);\n"
+            "    at::assert_no_partial_overlap(out, self);\n"
+            "    at::assert_no_partial_overlap(out, mat2);\n"
+            "    at::native::resize_output(out, result.sizes());\n"
+            "    return out.copy_(result);\n"
+        )
+    elif op == "baddbmm_":
+        store = (
+            '    TORCH_CHECK(self.sizes().equals(result.sizes()), "baddbmm_(): cannot expand the destination");\n'
+            "    return self.copy_(result);\n"
+        )
+    return (
+        "#if defined(FLAGOS_ACCEL_METAX) && !defined(FLAGOS_NATIVE_HOSTS)\n"
+        f"  if ({condition}) {{\n"
+        f"    auto result = {product};\n"
+        f"{store}"
+        "  }\n"
+        "#endif\n"
+    )
+
+
 def _dot_contract_prelude(op, args):
     """Return (prelude_lines, rename_map) widening K for _DOT_CONTRACT_PADDED_OPS.
 
@@ -3059,6 +3102,7 @@ def gen_flaggems_python_kernel(
             )
         layout_prelude += "#endif\n"
     layout_prelude = _metax_tf32_prelude(op) + layout_prelude
+    layout_prelude = _metax_bf16_batch_prelude(op) + layout_prelude
     if category == "out_variant_gemsout" and op in _FLAGGEMS_REFLECTION_OUT_DIMS:
         dims = _FLAGGEMS_REFLECTION_OUT_DIMS[op]
         layout_prelude += (
@@ -4602,6 +4646,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("masked_scatter_", "inplace", set()),
         ("addmm", "functional_pure", {"beta", "alpha"}),
         ("addmm.out", "out_variant_gemskwout", {"beta", "alpha", "out"}),
+        ("baddbmm", "functional_pure", set()),
+        ("baddbmm_", "inplace", {"beta", "alpha"}),
         ("constant_pad_nd", "functional_pure", set()),
         ("cosh.out", "out_variant_gemskwout", {"out"}),
         ("convolution_overrideable", "functional_pure", set()),
@@ -4722,6 +4768,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "masked_scatter_": "masked_scatter_",
                 "addmm": "addmm",
                 "addmm.out": "addmm_out",
+                "baddbmm": "baddbmm",
+                "baddbmm_": "baddbmm_",
                 "constant_pad_nd": "constant_pad_nd",
                 "cosh.out": "cosh_out",
                 "convolution_overrideable": "convolution_overrideable",

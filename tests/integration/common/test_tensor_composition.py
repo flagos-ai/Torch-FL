@@ -890,6 +890,14 @@ def test_batched_matmul_partial_row_tile(rows, op):
         assert result.shape == expected.shape
         torch.testing.assert_close(result.cpu().float(), expected, rtol=0, atol=0)
 
+    destination = torch.empty_like(result) if op == "bmm" else bias.clone()
+    if op == "bmm":
+        assert torch.bmm(a, b, out=destination) is destination
+    else:
+        assert destination.baddbmm_(a, b) is destination
+    assert destination.device == a.device and destination.dtype == a.dtype
+    torch.testing.assert_close(destination.cpu().float(), expected, rtol=0, atol=0)
+
 
 @pytest.mark.anyplatform
 def test_bmm_preserves_strided_operands_and_out():

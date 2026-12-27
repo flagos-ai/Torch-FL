@@ -1302,6 +1302,14 @@ at::Tensor AvgPool3dBackwardKernelPython(const at::Tensor & grad_output, const a
 
 static TypedSourceSlot BaddbmmFnSource("aten::baddbmm", "flag_gems.baddbmm", "2cb516dbffe992d0002a8fc43a7729184b720020920b80130bde9badeb8970a9", "{\"abi\": \"2cb516dbffe992d0002a8fc43a7729184b720020920b80130bde9badeb8970a9\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.baddbmm\", \"op\": \"aten::baddbmm\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor BaddbmmKernelPython(const at::Tensor & self, const at::Tensor & batch1, const at::Tensor & batch2, const at::Scalar & beta, const at::Scalar & alpha) {
+#if defined(FLAGOS_ACCEL_METAX) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (self.scalar_type() == at::kBFloat16 &&
+      batch1.scalar_type() == at::kBFloat16 &&
+      batch2.scalar_type() == at::kBFloat16) {
+    auto result = at::baddbmm(self.to(at::kFloat), batch1.to(at::kFloat), batch2.to(at::kFloat), beta, alpha);
+    return result.to(at::kBFloat16);
+  }
+#endif
   auto result = BaddbmmFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.baddbmm", {self, batch1, batch2, beta, alpha}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(batch1), static_cast<const at::Tensor&>(batch2), static_cast<const at::Scalar&>(beta), static_cast<const at::Scalar&>(alpha));
   UnboxToFlagos(result);
   return result;
@@ -1315,6 +1323,15 @@ at::Tensor & BaddbmmOutKernelPython(const at::Tensor & self, const at::Tensor & 
 
 static TypedSourceSlot BaddbmmInplaceFnSource("aten::baddbmm_", "flag_gems.baddbmm_", "6ddc514cd9a5af514a0da4783f174ea31bd209cdf1190fa374b78e19bf2e65b4", "{\"abi\": \"6ddc514cd9a5af514a0da4783f174ea31bd209cdf1190fa374b78e19bf2e65b4\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"beta\", \"type\": \"at::Scalar\"}, {\"keyword\": \"alpha\", \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.baddbmm_\", \"op\": \"aten::baddbmm_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & BaddbmmInplaceKernelPython(at::Tensor & self, const at::Tensor & batch1, const at::Tensor & batch2, const at::Scalar & beta, const at::Scalar & alpha) {
+#if defined(FLAGOS_ACCEL_METAX) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (self.scalar_type() == at::kBFloat16 &&
+      batch1.scalar_type() == at::kBFloat16 &&
+      batch2.scalar_type() == at::kBFloat16) {
+    auto result = at::baddbmm(self.to(at::kFloat), batch1.to(at::kFloat), batch2.to(at::kFloat), beta, alpha);
+    TORCH_CHECK(self.sizes().equals(result.sizes()), "baddbmm_(): cannot expand the destination");
+    return self.copy_(result);
+  }
+#endif
   auto result = BaddbmmInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.baddbmm_", {self, batch1, batch2}, {PyKwarg{"beta", beta}, PyKwarg{"alpha", alpha}}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(batch1), static_cast<const at::Tensor&>(batch2), static_cast<const at::Scalar&>(beta), static_cast<const at::Scalar&>(alpha));
   self.copy_(result);
   return self;
@@ -1510,6 +1527,13 @@ at::Tensor BlackmanWindowPeriodicKernelPython(int64_t window_length, bool period
 
 static TypedSourceSlot BmmFnSource("aten::bmm", "flag_gems.bmm", "e98d9aff9b884e037186f0fef320f25f6968209d004bfebc0be655a0e3c6e268", "{\"abi\": \"e98d9aff9b884e037186f0fef320f25f6968209d004bfebc0be655a0e3c6e268\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.bmm\", \"op\": \"aten::bmm\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor BmmKernelPython(const at::Tensor & self, const at::Tensor & mat2) {
+#if defined(FLAGOS_ACCEL_METAX) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (self.scalar_type() == at::kBFloat16 &&
+      mat2.scalar_type() == at::kBFloat16) {
+    auto result = at::bmm(self.to(at::kFloat), mat2.to(at::kFloat));
+    return result.to(at::kBFloat16);
+  }
+#endif
 #if defined(FLAGOS_HAS_MCBLAS) && !defined(FLAGOS_NATIVE_HOSTS)
   if (auto product = at::native::flagos::TryMetaXTf32(self, mat2, 3); product.defined())
     return product;
@@ -1555,6 +1579,19 @@ at::Tensor & BmmOutKernelPython(const at::Tensor & self, const at::Tensor & mat2
   out.copy_(result);
   return out;
 #else
+#if defined(FLAGOS_ACCEL_METAX) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (self.scalar_type() == at::kBFloat16 &&
+      mat2.scalar_type() == at::kBFloat16) {
+    auto result = at::bmm(self.to(at::kFloat), mat2.to(at::kFloat));
+    TORCH_CHECK(out.scalar_type() == self.scalar_type() && out.device() == self.device(),
+                "bmm(): out must match the input dtype and device");
+    at::assert_no_internal_overlap(out);
+    at::assert_no_partial_overlap(out, self);
+    at::assert_no_partial_overlap(out, mat2);
+    at::native::resize_output(out, result.sizes());
+    return out.copy_(result);
+  }
+#endif
 #if defined(FLAGOS_HAS_MCBLAS)
   if (self.scalar_type() == at::kDouble) { at::native::flagos::MetaXDoubleBmm(self, mat2, &out); return out; }
 #endif
