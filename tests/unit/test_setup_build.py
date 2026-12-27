@@ -33,7 +33,7 @@ try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10, the DCU/MUSA interpreter
     tomllib = None
-from setuptools import Distribution, Extension
+from setuptools import Distribution
 from setuptools.command.build_ext import build_ext
 from setuptools.command.build_py import build_py
 
@@ -113,6 +113,8 @@ def test_iluvatar_native_build_uses_active_cpu_torch(monkeypatch, tmp_path):
         "torch",
         SimpleNamespace(
             __file__=str(cpu_root / "__init__.py"),
+            __version__="2.10.0+cpu",
+            version=SimpleNamespace(cuda=None, hip=None),
             _C=SimpleNamespace(_GLIBCXX_USE_CXX11_ABI=True),
         ),
     )
@@ -300,17 +302,14 @@ def test_cuda_manifest_records_no_vendor_torch_in_an_ordinary_build(
     assert manifest["build"]["vendor_torch_libraries"] is False
 
 
-@pytest.mark.parametrize("bundled", [False, True])
-def test_hygon_manifest_records_device_libraries_without_boxing(
-    monkeypatch, tmp_path, clean_kernel_env, bundled
+def test_hygon_manifest_ignores_stale_vendor_version(
+    monkeypatch, tmp_path, clean_kernel_env
 ):
     monkeypatch.setenv("FLAGOS_ACCELERATOR", "hygon")
     monkeypatch.setenv("FLAGOS_VENDOR_TORCH_VERSION", "2.10.0+das.opt1.dtk2604")
     namespace, _ = _load_setup(monkeypatch)
     package = tmp_path / "torch_fl"
     (package / "lib_hygon").mkdir(parents=True)
-    if bundled:
-        (package / "lib_hygon/libtorch_hip.so").touch()
     monkeypatch.setitem(
         namespace["_write_compatibility_manifest"].__globals__,
         "BASE_DIR",
@@ -331,8 +330,8 @@ def test_hygon_manifest_records_device_libraries_without_boxing(
     )
     manifest = json.loads((package / "compatibility.json").read_text())
     assert "boxing" not in manifest["build"]["kernels"]
-    assert manifest["build"]["vendor_torch_libraries"] is bundled
-    assert manifest["build"]["vendor_torch_version"] == "2.10.0+das.opt1.dtk2604"
+    assert manifest["build"]["vendor_torch_libraries"] is False
+    assert manifest["build"]["vendor_torch_version"] is None
 
 
 def test_build_config_is_executable_python(monkeypatch, tmp_path, clean_kernel_env):
@@ -410,16 +409,6 @@ def test_native_host_build_uses_staged_package(
         monkeypatch.setenv("_TORCH_FL_NATIVE_HOST_CCACHE", "/compiler tools/ccache")
         for variable in ("CC", "CXX", "CFLAGS", "CXXFLAGS"):
             monkeypatch.delenv(variable, raising=False)
-    native_precision = vendor in {"nvidia", "hygon", "dcu", "metax"}
-    monkeypatch.setitem(
-        globals_,
-        "_native_vendor_cohort",
-        lambda: (
-            ({}, {"library_dir": "/published-vendor/torch/lib"})
-            if native_precision
-            else None
-        ),
-    )
     if vendor in {"metax", "ascend", "iluvatar", "kunlunxin", "mthreads", "thead"}:
         monkeypatch.setitem(
             globals_,
@@ -498,13 +487,7 @@ def test_native_host_build_uses_staged_package(
         )
         assert "CFLAGS" not in options["env"]
         assert "CXXFLAGS" not in options["env"]
-    assert len(calls) == 1 + native_precision
-    if native_precision:
-        vendor_args, _ = calls[1]
-        assert vendor_args[1].endswith("native_host/vendor_build.py")
-        assert vendor_args[vendor_args.index("--vendor") + 1] == (
-            "hygon" if vendor == "dcu" else vendor
-        )
+    assert len(calls) == 1
 
 
 def test_native_metax_rejects_staged_vendor_libtorch(
@@ -608,6 +591,9 @@ def test_native_host_ci_build_excludes_the_default_build(
         f"#!{sys.executable}\n"
         "import hashlib, json, os, sys, zipfile\n"
         "from pathlib import Path\n"
+        "if sys.argv[1] == '-I':\n"
+        "    assert sys.argv[2].endswith('torch-fl-preflight')\n"
+        "    del sys.argv[1]\n"
         "overlap = os.environ.get('FLAGCICD_HYGON_OVERLAP_NATIVE_HOST') == '1'\n"
         "if sys.argv[1] == '.github/scripts/native_host_ci_cache.py':\n"
         "    assert Path(sys.argv[1]).is_file()\n"
@@ -711,6 +697,7 @@ def test_native_host_ci_build_excludes_the_default_build(
     thead_default = vendor in {"thead", "ppu"}
     env = {
         **git_environment,
+        "TORCH_FL_CPU_PYTHON": str(python),
         "GITHUB_WORKSPACE": str(workspace),
         "GITHUB_ENV": str(github_env),
         "CI_PLAN_CONTEXT": json.dumps(plan),
@@ -759,9 +746,20 @@ def test_native_host_ci_build_excludes_the_default_build(
             for step in workflow["jobs"]["integration-tests"]["steps"]
             if "id" in step and "run" in step
         }
+        # A reused runner can retain another release and a previous pip target.
+        evidence = runner_temp / "torch-fl-native-host-evidence"
+        stale_install = runner_temp / "torch-fl-native-host-install"
+        if vendor == "nvidia":
+            evidence.mkdir()
+            (evidence / "previous.whl").touch()
+            (evidence / "wheel.json").write_text("{}")
+            stale_install.mkdir()
+            (stale_install / "previous.so").touch()
         run("-e", "-o", "pipefail", "-c", steps["build"])
+        assert list(evidence.glob("*.whl")) == [evidence / "native.whl"]
+        assert not (evidence / "wheel.json").exists()
         assert not preflight_receipt.exists()
-        assert not (runner_temp / "torch-fl-native-host-install").exists()
+        assert not stale_install.exists()
         run("-e", "-o", "pipefail", "-c", steps["validate"])
         run("-e", "-o", "pipefail", "-c", steps["install"])
         env["PYTHONPATH"] = github_env.read_text().removeprefix("PYTHONPATH=").strip()
@@ -1038,69 +1036,37 @@ def test_native_host_build_selects_the_platform_launch_adapter(
         assert not calls
 
 
-def test_native_vendor_records_the_verified_cohort(
-    monkeypatch, tmp_path, clean_kernel_env
-):
-    monkeypatch.setenv("FLAGOS_ACCELERATOR", "nvidia")
-    namespace, _ = _load_setup(monkeypatch)
-    globals_ = namespace["_write_compatibility_manifest"].__globals__
-    record = {
-        "version": "2.10.0+cu130",
-        "flag_gems": "5.4.0",
-        "requirements": ["nvidia-cublas==13.1.0.3"],
-    }
-    cohort = SimpleNamespace(bundle_directory=lambda vendor: Path("lib"))
-    monkeypatch.setitem(globals_, "_native_vendor_cohort", lambda: (cohort, record))
-    monkeypatch.setitem(globals_, "BASE_DIR", str(tmp_path))
-    monkeypatch.setitem(
-        sys.modules,
-        "torch",
-        SimpleNamespace(_C=SimpleNamespace(_GLIBCXX_USE_CXX11_ABI=True)),
-    )
-    monkeypatch.setattr(
-        importlib.metadata,
-        "version",
-        lambda name: "2.10.0+cpu" if name == "torch" else None,
-    )
-    (tmp_path / "torch_fl").mkdir()
-    build_config = _build_config("cuda", "flaggems", "vendor", native_hosts=True)
-    namespace["_write_build_config"](build_config)
-    namespace["_write_compatibility_manifest"]("2.10.0+cuda13.3", build_config)
-    manifest = json.loads((tmp_path / "torch_fl/compatibility.json").read_text())
-    assert (
-        "NATIVE_VENDOR = True" in (tmp_path / "torch_fl/_build_config.py").read_text()
-    )
-    assert manifest["build"]["vendor_torch_libraries"] is True
-    assert manifest["build"]["vendor_torch_version"] == "2.10.0+cu130"
-    assert manifest["build"]["bundle_libdir"] == "lib"
-    requirements = namespace["_install_requires"]()
-    assert "torch==2.10.0+cpu" in requirements
-    assert "flag_gems==5.4.0" in requirements
-    assert requirements.count("flag_gems==5.4.0") == 1
-    assert "nvidia-cublas==13.1.0.3" in requirements
-    assert not any("cu12" in value for value in requirements)
-    record["flag_gems"] = "5.4.1"
-    with pytest.raises(RuntimeError, match="revalidate the native vendor policy"):
-        namespace["_install_requires"]()
-
-
 @pytest.mark.parametrize(
-    "flag,value",
+    "library",
     [
-        ("FLAGOS_BUILD_VENDOR", "0"),
-        ("FLAGOS_SKIP_CUDA_ASSETS", "1"),
+        "libtorch_hip.so",
+        "libc10_cuda.so.1",
+        "libtorch_cpu.so",
+        "lib/libtorch_fl_profiler.so.1",
+        "lib/libtorch_fl_profiler_extra.so",
+        "libtorch_fl_profiler.so",
     ],
 )
-def test_native_vendor_refuses_incompatible_build(
-    monkeypatch, tmp_path, clean_kernel_env, flag, value
-):
-    monkeypatch.setenv("FLAGOS_ACCELERATOR", "nvidia")
+def test_build_rejects_bundled_torch(monkeypatch, tmp_path, clean_kernel_env, library):
     namespace, _ = _load_setup(monkeypatch)
-    monkeypatch.setenv("FLAGOS_BUILD_NATIVE_HOST", "1")
-    monkeypatch.setenv("FLAGOS_VENDOR_TORCH_LIB", str(tmp_path / "torch/lib"))
-    monkeypatch.setenv(flag, value)
-    with pytest.raises(RuntimeError, match="bundled vendor libraries"):
-        namespace["_native_vendor_cohort"]()
+    for own in ("libtorch_bindings.so", "libtorch_fl.so"):
+        (tmp_path / own).touch()
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib/libtorch_fl_profiler.so").touch()
+    namespace["_check_cpu_torch_tree"](tmp_path)
+    (tmp_path / library).touch()
+    with pytest.raises(RuntimeError, match="Unexpected bundled PyTorch"):
+        namespace["_check_cpu_torch_tree"](tmp_path)
+
+
+def test_build_rejects_symlinked_profiler(monkeypatch, tmp_path, clean_kernel_env):
+    namespace, _ = _load_setup(monkeypatch)
+    (tmp_path / "lib").mkdir()
+    target = tmp_path / "other.so"
+    target.touch()
+    (tmp_path / "lib/libtorch_fl_profiler.so").symlink_to(target)
+    with pytest.raises(RuntimeError, match="Unexpected bundled PyTorch"):
+        namespace["_check_cpu_torch_tree"](tmp_path)
 
 
 def _switches(namespace, accelerator):
@@ -1375,104 +1341,31 @@ def test_a_marker_writing_build_keeps_its_marker(monkeypatch, tmp_path):
     assert marker.read_text() == "ascend\n"
 
 
-def _make_minimal_dtk(root):
-    """Just enough of a DTK tree for the DCU _flagos_nccl link set to resolve."""
-    for relative in (
-        "cuda/cuda-12/include/cuda.h",
-        "include/rccl/nccl.h",
-        "lib/librccl.so",
-    ):
-        path = root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch()
-
-
-def _make_minimal_vendor_torch_lib(root):
-    root.mkdir(parents=True, exist_ok=True)
-    for name in ("libc10_hip.so", "libtorch_hip.so"):
-        (root / name).touch()
-
-
-def _dcu_bridge_env(monkeypatch, tmp_path):
-    """Point a DCU build at throwaway DTK and vendor torch/lib trees."""
-    dtk = tmp_path / "dtk"
-    vendor_lib = tmp_path / "vendor-torch" / "lib"
-    _make_minimal_dtk(dtk)
-    _make_minimal_vendor_torch_lib(vendor_lib)
+@pytest.mark.parametrize("command", ["build_ext", "egg_info"])
+def test_hygon_uses_flagcx_without_a_vendor_torch_bridge(
+    monkeypatch, clean_kernel_env, command
+):
     monkeypatch.setenv("FLAGOS_ACCELERATOR", "hygon")
-    monkeypatch.setenv("ROCM_PATH", str(dtk))
-    monkeypatch.setenv("FLAGOS_VENDOR_TORCH_LIB", str(vendor_lib))
+    monkeypatch.delenv("FLAGOS_VENDOR_TORCH_LIB", raising=False)
+    monkeypatch.setattr(sys, "argv", ["setup.py", command])
+    _, kwargs = _load_setup(monkeypatch)
+    assert [extension.name for extension in kwargs["ext_modules"]] == ["torch_fl._C"]
 
 
-def test_build_ext_appends_the_dcu_comm_bridge_target(
-    monkeypatch, tmp_path, clean_kernel_env
-):
-    """A DCU build must describe the bridge, so setuptools builds and stages it.
-
-    It has to be in ext_modules from _get_setup_kwargs() rather than appended by
-    the build_ext command: finalize_options fills ext_map/_needs_stub and
-    get_outputs from that list before run(), and the inplace copy back into
-    torch_fl/comm/_nccl_ext/ is driven by it (issue #366).
-    """
-    _dcu_bridge_env(monkeypatch, tmp_path)
-    monkeypatch.setattr(sys, "argv", ["setup.py", "build_ext"])
-
-    _, setup_kwargs = _load_setup(monkeypatch)
-
-    assert [extension.name for extension in setup_kwargs["ext_modules"]] == [
-        "torch_fl._C",
-        "torch_fl.comm._nccl_ext._flagos_nccl",
-    ]
-
-
-def test_metadata_only_pass_does_not_resolve_the_dcu_link_set(
-    monkeypatch, tmp_path, clean_kernel_env
-):
-    """egg_info/sdist must not need DTK to be installed.
-
-    FLAGOS_ACCELERATOR=dcu with no DTK anywhere is exactly the metadata case: it
-    resolves, but only because the gate keeps the bridge out of the target list.
-    """
-    monkeypatch.setenv("FLAGOS_ACCELERATOR", "hygon")
-    monkeypatch.setenv("ROCM_PATH", str(tmp_path / "missing-dtk"))
-    monkeypatch.setattr(sys, "argv", ["setup.py", "egg_info"])
-
-    _, setup_kwargs = _load_setup(monkeypatch)
-
-    assert [extension.name for extension in setup_kwargs["ext_modules"]] == [
-        "torch_fl._C"
-    ]
-
-
-def test_build_ext_adds_torch_paths_to_the_comm_bridge_only(
-    monkeypatch, clean_kernel_env
-):
-    """Only the bridge target gains torch's include/library paths and link set.
-
-    torch_fl._C is a C stub over libtorch_bindings.so and must not inherit the
-    c10/torch/torch_cpu link set the pybind factory needs.
-    """
-    # Stubbed rather than imported: torch.utils.cpp_extension reports the paths
-    # of the *installed* torch, and importing the real one from this checkout
-    # pulls in torch_fl's device-backend preload.
-    cpp_extension = SimpleNamespace(
-        include_paths=lambda: ["/torch/include"],
-        library_paths=lambda: ["/torch/lib"],
-    )
-    monkeypatch.setitem(sys.modules, "torch.utils.cpp_extension", cpp_extension)
-
+def test_xdnn_requires_standalone_sdk(monkeypatch, tmp_path, clean_kernel_env):
+    monkeypatch.setenv("FLAGOS_ACCELERATOR", "kunlunxin")
     namespace, _ = _load_setup(monkeypatch)
-    bridge_name = namespace["_load_nccl_ext_builder"]().WHEEL_EXTENSION_NAME
-    bridge = Extension(name=bridge_name, sources=["nccl_backend.cpp"])
-    other = Extension(name="torch_fl._C", sources=["csrc/bindings/stub.c"])
-    command = SimpleNamespace(extensions=[other, bridge])
-
-    namespace["BuildExtWithCmake"]._prepare_nccl_extension(command)
-
-    assert bridge.include_dirs == ["/torch/include"]
-    assert bridge.library_dirs == ["/torch/lib"]
-    assert bridge.libraries == ["c10", "torch", "torch_cpu"]
-    assert other.include_dirs == [] and other.libraries == []
+    sdk = tmp_path / "sdk"
+    monkeypatch.setenv("XPU_ROOT", str(sdk))
+    monkeypatch.delenv("XDNN_ROOT", raising=False)
+    for root in (tmp_path / "torch_xmlir", sdk):
+        (root / "include/xdnn_pytorch").mkdir(parents=True)
+        (root / "include/xdnn_pytorch/xdnn_pytorch.h").touch()
+        (root / "libxdnn_pytorch.so").touch()
+    assert namespace["_kunlunxin_xdnn_root"]() == str(sdk)
+    monkeypatch.setenv("XDNN_ROOT", str(tmp_path / "torch_xmlir"))
+    with pytest.raises(RuntimeError, match="standalone"):
+        namespace["_kunlunxin_xdnn_root"]()
 
 
 def test_a_pre_release_suffix_lands_between_the_version_and_the_sdk(
@@ -1515,3 +1408,44 @@ def test_an_unusable_pre_release_value_is_refused(monkeypatch, clean_kernel_env,
         return
     with pytest.raises(ValueError, match="PEP 440 pre-release"):
         _load_setup(monkeypatch)
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+def test_kunlunxin_without_xdnn(monkeypatch, tmp_path, clean_kernel_env, inplace):
+    monkeypatch.setenv("FLAGOS_ACCELERATOR", "kunlunxin")
+    monkeypatch.setenv("FLAGOS_BUILD_VENDOR", "0")
+    namespace, kwargs = _load_setup(monkeypatch)
+    assert not _switches(namespace, "kunlunxin")["FLAGOS_BUILD_VENDOR"]
+    write = namespace["_write_build_config"]
+    monkeypatch.setitem(write.__globals__, "BASE_DIR", str(tmp_path))
+    package = tmp_path / "torch_fl"
+    package.mkdir()
+    write(_build_config("kunlunxin", "flaggems"), inplace=inplace)
+    command = kwargs["cmdclass"]["build_ext"](Distribution(kwargs))
+    command.ensure_finalized()
+    command.inplace = inplace
+    command._stage_native_host_config(tmp_path, "kunlunxin", native=False)
+    record = runpy.run_path(str(package / "_build_config.py"))
+    staged = package / record["BACKEND_CONFIG"]
+    routes = staged.read_text()
+    assert {
+        line
+        for line in routes.splitlines()
+        if "kunlunxin" in line and not line.startswith("#")
+    } == {
+        "_linalg_eigvals = kunlunxin",
+        "linalg_ldl_factor_ex = kunlunxin",
+        "erfinv_ = flaggems; Double:kunlunxin",
+        "sum = flaggems; Double:kunlunxin",
+    }
+    assert "add_.Tensor = none" in routes
+    assert " = flaggems" in routes
+    monkeypatch.setenv("FLAGOS_BUILD_VENDOR", "1")
+    command._stage_native_host_config(tmp_path, "kunlunxin", native=False)
+    if inplace:
+        assert not staged.exists()
+    else:
+        assert (
+            staged.read_bytes()
+            == (ROOT / "torch_fl/configs/backends_kunlunxin.conf").read_bytes()
+        )
