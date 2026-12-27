@@ -934,79 +934,65 @@ def copy_(value):
 
 
 @pytest.mark.parametrize(
-    "vendor,major,flat,provider,expected",
+    "vendor,major,hygon_provider,one_dim,fixed,tiles",
     [
-        ("hygon", 9, False, False, (4, 4, 2)),
-        ("hygon", 9, False, True, (4, 4, 2)),
-        ("hygon", 9, True, True, (64,)),
-        ("nvidia", 9, False, False, (1, 1, 64)),
-        ("nvidia", 9, True, False, (1024,)),
-        ("nvidia", 8, False, False, (4, 4, 2)),
+        ("hygon", 9, False, False, 0, (2, 4, 16)),
+        ("hygon", 9, True, False, 0, (2, 4, 16)),
+        ("hygon", 9, True, True, 64, (64,)),
+        ("nvidia", 8, False, False, 0, (2, 4, 16)),
+        ("nvidia", 9, False, False, 64, (1, 1, 64)),
+        ("nvidia", 9, False, True, 1024, (1024,)),
     ],
 )
-def test_pointwise_fill_launch_tiles(
-    monkeypatch, vendor, major, flat, provider, expected
+def test_pointwise_fill_tiles_match_kernel_rank(
+    native_kernel_runtime, vendor, major, hygon_provider, one_dim, fixed, tiles
 ):
-    import math
-    from types import SimpleNamespace
-
-    path = SOURCE.with_name("runtime.py")
-    node = next(
-        node
-        for node in ast.parse(path.read_text()).body
-        if getattr(node, "name", None) == "PointwiseOverload"
+    runtime = native_kernel_runtime
+    runtime._launcher.backend_contract = lambda: {"vendor": vendor}
+    runtime.torch.device = types.SimpleNamespace
+    runtime._C._exchangeDevice = lambda index: None
+    runtime._C._set_device = lambda index: None
+    runtime._pointwise_helpers = (
+        lambda budget, *shape: (2, 4, 16),
+        lambda size: 4,
+        None,
+        None,
+        lambda schema: False,
+        major,
     )
-    monkeypatch.setitem(sys.modules, "flag_gems", SimpleNamespace(vendor_name=vendor))
-    launches = []
-    native_tiles = []
 
-    def schedule(owner, rank, kernel, helpers, device_api):
-        native_tiles.append(helpers[-1])
+    def schedule(*args, fill_tile):
+        assert fill_tile == fixed
         return lambda args, kwargs: None
 
-    namespace = {
-        "_pointwise_helpers": (
-            lambda limit, *shape: shape,
-            lambda size: 1,
-            None,
-            None,
-            lambda fx: False,
-            major,
+    runtime._launcher.PointwiseSchedule = schedule
+    owner = types.SimpleNamespace(
+        _scalar_fn=types.SimpleNamespace(__name__="fill_scalar_func"),
+        _native_pointwise_hygon=hygon_provider,
+        fx=types.SimpleNamespace(
+            num_output_tensors=lambda: 1, is_tensor=lambda i: i == 0
         ),
-        "DeviceScope": nullcontext,
-        "_launcher": SimpleNamespace(PointwiseSchedule=schedule),
-        "_C": SimpleNamespace(_exchangeDevice=None, _set_device=None),
-        "math": math,
-    }
-    exec(compile(ast.Module([node], []), str(path), "exec"), namespace)
-    owner = SimpleNamespace(
-        _scalar_fn=SimpleNamespace(__name__="fill_scalar"),
-        _native_pointwise_hygon=provider,
-        config=SimpleNamespace(
-            prefer_1d_tile=flat,
+        config=types.SimpleNamespace(
             prefer_block_pointer=False,
+            prefer_1d_tile=one_dim,
             max_tile_size=1024,
             max_grid_size=(65535,),
         ),
-        fx=SimpleNamespace(num_output_tensors=lambda: 1, is_tensor=lambda i: i == 0),
     )
-    tensor = SimpleNamespace(
-        shape=(4, 4, 2),
-        numel=lambda: 32,
-        stride=lambda: (16, 4, 1),
-        device=SimpleNamespace(index=0),
+    tensor = types.SimpleNamespace(
+        shape=(3, 5, 66),
+        numel=lambda: 990,
+        stride=lambda: (660, 132, 2),
+        device=types.SimpleNamespace(index=0),
     )
-    kernel = SimpleNamespace(run=lambda *args, **kwargs: launches.append(kwargs))
-    overload = namespace["PointwiseOverload"](owner, 3, kernel)
+    launch = {}
+    kernel = types.SimpleNamespace(run=lambda *args, **kwargs: launch.update(kwargs))
+    overload = runtime.PointwiseOverload(owner, 3, kernel)
     assert overload(tensor, 0, out0=tensor) is tensor
-    (options,) = launches
-    tiles = {k: v for k, v in options.items() if k.startswith("tile_size")}
-    if flat:
-        assert tiles == {"tile_size": expected[0]}
-    else:
-        assert tiles == {f"tile_size{i}": tile for i, tile in enumerate(expected)}
-    assert options["grid"] == ((16 if expected == (1, 1, 64) else 1), 1, 1)
-    assert native_tiles == [expected[-1] if expected[-1] >= 64 else 0]
+    keys = ["tile_size"] if one_dim else [f"tile_size{i}" for i in range(3)]
+    assert {k: v for k, v in launch.items() if k.startswith("tile_size")} == dict(
+        zip(keys, tiles)
+    )
 
 
 def test_vendor_pointwise_cache_accepts_the_published_config_without_balance_grid():

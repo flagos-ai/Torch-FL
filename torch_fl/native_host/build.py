@@ -1130,17 +1130,15 @@ def stage_python_hosts(
             # The FP32 SDPA adapter calls this module directly. It is not a
             # package-level FlagGems operator in the registration table.
             compatibility_functions.append(flash_forward)
-            manifest.setdefault("compatibility_ops", {})[hygon_addmm.__name__] = [
-                "addmm_vector"
-            ]
-            compatibility_functions.append(hygon_addmm.addmm_vector)
 
-            manifest.setdefault("compatibility_ops", {})[hygon_rng.__name__] = list(
-                hygon_rng.__all__
-            )
-            compatibility_functions.extend(
-                getattr(hygon_rng, name) for name in hygon_rng.__all__
-            )
+            for provider, entries in (
+                (hygon_rng, hygon_rng.__all__),
+                (hygon_addmm, ("addmm_vector",)),
+            ):
+                manifest.setdefault("compatibility_ops", {})[provider.__name__] = list(
+                    entries
+                )
+                compatibility_functions.extend(getattr(provider, n) for n in entries)
         software_scaled_mm = getattr(torch.ops.flagos, "_has_software_scaled_mm", None)
         if full_build and software_scaled_mm is not None and software_scaled_mm():
             from torch_fl.quantization import _scaled_mm_kernel

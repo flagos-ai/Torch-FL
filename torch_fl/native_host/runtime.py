@@ -556,6 +556,19 @@ class EnflamePointwiseOverload:
         return result
 
 
+def _pointwise_fill_tile(owner, major):
+    # The shared generator's fixed tiles are a Hopper optimization. Other
+    # vendors can report the same major without using that launch policy.
+    if major < 9 or "fill_scalar" not in owner._scalar_fn.__name__:
+        return 0
+    one_dim = owner.config.prefer_1d_tile
+    if getattr(owner, "_native_pointwise_hygon", False):
+        return 64 if one_dim else 0
+    if _launcher.backend_contract()["vendor"] == "nvidia":
+        return 1024 if one_dim else 64
+    return 0
+
+
 class PointwiseOverload:
     """Rank-independent adapter for FlagGems' original pointwise kernel ABI."""
 
@@ -563,26 +576,14 @@ class PointwiseOverload:
         self.owner = owner
         self.ndim = ndim
         self.kernel = kernel
-        # Only NVIDIA uses the shared fixed fill tiles. Other vendors can
-        # report the same capability number with a different launch ABI.
-        self.fill_tile = 0
-        if _pointwise_helpers[5] >= 9 and "fill_scalar" in owner._scalar_fn.__name__:
-            from flag_gems import vendor_name
-
-            if vendor_name == "nvidia":
-                self.fill_tile = 1024 if owner.config.prefer_1d_tile else 64
-            elif (
-                vendor_name == "hygon"
-                and getattr(owner, "_native_pointwise_hygon", False)
-                and owner.config.prefer_1d_tile
-            ):
-                self.fill_tile = 64
+        self.fill_tile = _pointwise_fill_tile(owner, _pointwise_helpers[5])
         self.native = _launcher.PointwiseSchedule(
             owner,
             ndim,
             kernel,
-            (*_pointwise_helpers[:5], self.fill_tile),
+            _pointwise_helpers,
             (_C._exchangeDevice, _C._set_device),
+            fill_tile=self.fill_tile,
         )
 
     def __call__(self, *args, **kwargs):

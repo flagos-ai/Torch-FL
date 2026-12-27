@@ -1809,7 +1809,7 @@ class PointwiseSchedule {
 
  public:
   PointwiseSchedule(py::object owner, size_t rank, py::object kernel, py::tuple helpers,
-                    py::tuple device_api, bool enflame = false)
+                    py::tuple device_api, bool enflame = false, int64_t fill_tile = 0)
       : rank_(rank), kernel_(kernel), helpers_(helpers), device_api_(device_api),
         enflame_(enflame) {
     auto schema = owner.attr("fx");
@@ -1848,8 +1848,7 @@ class PointwiseSchedule {
     }
     max_tile_ = py::cast<int64_t>(config.attr("max_tile_size")) /
                 (!hygon && !kunlunxin_ && py::cast<bool>(helpers[4](schema)) ? 2 : 1);
-    // PointwiseOverload selects the fixed inner tile for both launch paths.
-    fill_tile_ = py::cast<int64_t>(helpers[5]);
+    fill_tile_ = fill_tile;
     cache_ = py::cast<KernelCache*>(kernel.attr("native_cache"));
     if (kunlunxin_) {
       TORCH_CHECK(std::string(Backend().vendor) == "kunlunxin",
@@ -1940,9 +1939,10 @@ class PointwiseSchedule {
       TORCH_CHECK(one_dim_ || shape.size() == rank_, "pointwise tile rank mismatch");
       c10::SmallVector<int64_t, 8> tiles(shape.size(), 1);
       int64_t budget = max_tile_;
-      if (fill_tile_)
+      if (fill_tile_) {
+        TORCH_CHECK(!tiles.empty(), "fixed fill requires a nonempty tile shape");
         tiles.back() = fill_tile_;
-      else
+      } else
         for (size_t r = shape.size(); r > 0; --r) {
           uint64_t value = static_cast<uint64_t>(shape[r - 1]);
           uint64_t next = value <= 1 ? 1 : uint64_t(1) << (64 - __builtin_clzll(value - 1));
@@ -2066,6 +2066,7 @@ class PointwiseSchedule {
       TORCH_CHECK(one_dim_ || task.size() == rank_, "pointwise tile rank mismatch");
       std::vector<int64_t> tiles;
       if (fill_tile_) {
+        TORCH_CHECK(!task.empty(), "fixed fill requires a nonempty tile shape");
         tiles.assign(task.size(), 1);
         tiles.back() = fill_tile_;
       } else {
@@ -2993,8 +2994,9 @@ PYBIND11_MODULE(_launcher, module) {
       .def("prepare", &PointwiseSpec::Prepare, "args"_a, "kwargs"_a, "device"_a,
            "owner"_a = py::none());
   py::class_<PointwiseSchedule>(module, "PointwiseSchedule")
-      .def(py::init<py::object, size_t, py::object, py::tuple, py::tuple>())
-      .def(py::init<py::object, size_t, py::object, py::tuple, py::tuple, bool>())
+      .def(py::init<py::object, size_t, py::object, py::tuple, py::tuple, bool, int64_t>(),
+           "owner"_a, "rank"_a, "kernel"_a, "helpers"_a, "device_api"_a,
+           "enflame"_a = false, "fill_tile"_a = 0)
       .def("describe_enflame", &PointwiseSchedule::DescribeEnflame)
       .def("__call__", &PointwiseSchedule::Call);
 }
