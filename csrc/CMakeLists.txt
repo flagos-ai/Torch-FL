@@ -31,10 +31,6 @@ file(GLOB _runtime_sources
 )
 list(APPEND SOURCE_FILES ${_runtime_sources})
 list(SORT SOURCE_FILES)
-if(NOT _flagos_is_dcu)
-  list(FILTER SOURCE_FILES EXCLUDE REGEX ".*/runtime/allocator/backends/hygon_allocator[.]cc$")
-endif()
-
 list(FILTER SOURCE_FILES EXCLUDE REGEX ".*/cuda_bfloat16_silu\\.cu$")
 if(_flagos_is_ppu AND FLAGOS_NATIVE_HOSTS AND FLAGOS_BUILD_VENDOR)
   # The PPU SDK driver requires its explicit compile form for a device object.
@@ -218,7 +214,7 @@ elseif(_flagos_is_tsingmicro)
 endif()
 
 # Vendor native kernels, gated by FLAGOS_BUILD_VENDOR and by FLAGOS_ACCELERATOR: only the
-# current accelerator's backend directory is ever compiled in (cuda/dcu/
+# current accelerator's backend directory is ever compiled in (cuda/
 # bpu/ppu ship no backend directory, so the switch is a no-op there; tsingmicro
 # ships only the host-draw RNG kernels and pins the switch ON). This replaces the
 # old per-vendor METAX/ASCEND/GCU/MUSA_KERNEL
@@ -370,7 +366,10 @@ find_path(CUPTI_INCLUDE_DIR cupti_activity.h
   PATHS /usr/local/cuda-13.0/targets/x86_64-linux/include
         /usr/local/cuda/extras/CUPTI/include)
 if(CUPTI_INCLUDE_DIR)
-  target_include_directories(${LIBRARY_NAME} PRIVATE ${CUPTI_INCLUDE_DIR})
+  # A profiler toolkit can contain a different cublas_v2.h than CoreX.
+  # Keep both profiler search paths local to the only translation unit using them.
+  set_property(SOURCE profiler/cupti_device_tracer.cc APPEND PROPERTY
+    INCLUDE_DIRECTORIES "${CUPTI_INCLUDE_DIR}")
 endif()
 
 # cuda_occupancy.h -- CUDA's occupancy calculator, used by the device tracer to
@@ -399,8 +398,10 @@ endif()
 find_path(CUDA_OCCUPANCY_INCLUDE_DIR cuda_occupancy.h
   PATHS ${CUDA_OCCUPANCY_SEARCH_PATHS})
 if(CUDA_OCCUPANCY_INCLUDE_DIR)
-  target_include_directories(${LIBRARY_NAME} PRIVATE ${CUDA_OCCUPANCY_INCLUDE_DIR})
-  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_HAVE_CUDA_OCCUPANCY=1)
+  set_property(SOURCE profiler/cupti_device_tracer.cc APPEND PROPERTY
+    INCLUDE_DIRECTORIES "${CUDA_OCCUPANCY_INCLUDE_DIR}")
+  set_property(SOURCE profiler/cupti_device_tracer.cc APPEND PROPERTY
+    COMPILE_DEFINITIONS FLAGOS_HAVE_CUDA_OCCUPANCY=1)
   message(STATUS "cuda_occupancy.h found: ${CUDA_OCCUPANCY_INCLUDE_DIR}")
 else()
   message(STATUS "cuda_occupancy.h NOT found; kernel occupancy fields will be omitted")
@@ -417,8 +418,8 @@ else()
   message(STATUS "fast plan replay: stubbed (not a CUDA build)")
 endif()
 
-# Native hosts use the generated copy bridge when a runtime has no strided copy.
-if(FLAGOS_BUILD_FLAGGEMS AND (_flagos_is_cuda OR _flagos_is_dcu OR FLAGOS_NATIVE_HOSTS))
+# Use the generated device copy bridge for strided views on these runtimes.
+if(FLAGOS_BUILD_FLAGGEMS AND (_flagos_is_cuda OR _flagos_is_dcu OR _flagos_is_metax OR _flagos_is_ppu OR FLAGOS_NATIVE_HOSTS))
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_GEMS_DEVICE_COPY=1)
 endif()
 
@@ -615,14 +616,11 @@ if("torch" IN_LIST _flagos_torch_links AND TARGET torch_cuda)
 endif()
 message(STATUS "torch_fl: torch links libtorch_cuda.so: ${FLAGOS_TORCH_LINKS_LIBTORCH_CUDA}")
 if(FLAGOS_TORCH_LINKS_LIBTORCH_CUDA)
-  if(_flagos_is_cuda AND FLAGOS_NATIVE_HOSTS)
-    message(FATAL_ERROR "Build NVIDIA native hosts against CPU-only PyTorch to keep Torch-FL independent of libtorch_cuda.so.")
-  endif()
-  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_TORCH_LINKS_LIBTORCH_CUDA=1)
+  message(FATAL_ERROR "Build Torch-FL against CPU-only PyTorch.")
 endif()
 
 set(_torch_fl_link_libs torch_cpu_library torch_python_library flagos ${CUDA_RUNTIME_LIB})
-if(FLAGOS_NATIVE_HOSTS AND (_flagos_is_cuda OR _flagos_is_ppu))
+if(FLAGOS_NATIVE_HOSTS AND (_flagos_is_cuda OR _flagos_is_ppu OR _flagos_is_dcu))
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_CUDA_GRAPHS=1)
   target_sources(${LIBRARY_NAME} PRIVATE native_host/cuda_graph.cc)
 endif()
@@ -702,29 +700,64 @@ if(_flagos_is_ascend)
 elseif(_flagos_is_tsingmicro)
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
 elseif(_flagos_is_dcu)
-  # Build allocator initialization separately so the DTK HIP and CUDA
-  # compatibility headers are never included in the same translation unit.
-  set(_hygon_torch_lib "$ENV{FLAGOS_VENDOR_TORCH_LIB}")
-  if(NOT _hygon_torch_lib)
-    set(_hygon_torch_lib "${PYTORCH_INSTALL_DIR}/lib")
+  target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
+  if(FLAGOS_BUILD_VENDOR)
+    set_source_files_properties(aten/backends/hygon/fft.cc PROPERTIES
+      INCLUDE_DIRECTORIES "${ROCM_PATH}/include")
+    target_link_libraries(${LIBRARY_NAME} PRIVATE "${ROCM_PATH}/lib/librocfft.so")
   endif()
-  get_filename_component(_hygon_torch_root "${_hygon_torch_lib}" DIRECTORY)
-  set(_hygon_torch_include "${_hygon_torch_root}/include")
-  set(_hygon_c10_hip "${_hygon_torch_lib}/libc10_hip.so")
-  if(NOT EXISTS "${_hygon_torch_include}/c10/hip/HIPCachingAllocator.h"
-     OR NOT EXISTS "${_hygon_c10_hip}")
-    message(FATAL_ERROR "Hygon allocator requires the DTK Torch headers and libraries. "
-      "Set FLAGOS_VENDOR_TORCH_LIB to the vendor Torch package's lib directory.")
+  if(FLAGOS_BUILD_FLAGGEMS AND NOT FLAGOS_NATIVE_HOSTS)
+    # Build for the DTK installation's complete device set, even on a CPU
+    # builder. hipcc's default target depends on the visible accelerator.
+    file(GLOB _dtk_images "${ROCM_PATH}/lib/hipkernel.bin.gfx*")
+    set(_dtk_arch_flags "")
+    foreach(_image IN LISTS _dtk_images)
+      if(_image MATCHES "[.](gfx[0-9a-f]+)$")
+        list(APPEND _dtk_arch_flags "--offload-arch=${CMAKE_MATCH_1}")
+      endif()
+    endforeach()
+    set(_hipcc "${ROCM_PATH}/bin/hipcc")
+    set(_hip_lib "${ROCM_PATH}/lib/libamdhip64.so")
+    if(_dtk_arch_flags AND EXISTS "${_hipcc}" AND EXISTS "${_hip_lib}"
+        AND EXISTS "${ROCM_PATH}/include/rocprim/device/device_radix_sort.hpp")
+      set(_primitives "${CMAKE_CURRENT_SOURCE_DIR}/aten/backends/flagos/hygon_primitives")
+      set(_obj "${CMAKE_CURRENT_BINARY_DIR}/hygon_primitives.o")
+      add_custom_command(OUTPUT "${_obj}"
+        COMMAND "${_hipcc}" -std=c++17 -O3 -fPIC ${_dtk_arch_flags}
+          -c "${_primitives}.hip" -o "${_obj}"
+        DEPENDS "${_primitives}.hip" "${_primitives}.h"
+        VERBATIM)
+      set_source_files_properties("${_obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+      target_sources(${LIBRARY_NAME} PRIVATE "${_obj}")
+      target_link_libraries(${LIBRARY_NAME} PRIVATE "${_hip_lib}")
+      target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_HAVE_HYGON_ROCPRIM=1)
+    else()
+      message(STATUS "DTK rocPRIM development files unavailable, retaining FlagGems routes")
+    endif()
   endif()
-  set_source_files_properties(runtime/allocator/backends/hygon_allocator.cc PROPERTIES
-    INCLUDE_DIRECTORIES "${_hygon_torch_include};${ROCM_PATH}/include"
-    COMPILE_DEFINITIONS "USE_ROCM;__HIP_PLATFORM_AMD__=1")
-  target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs} "${_hygon_c10_hip}")
   # Link roctracer library for profiler support
   if(ROCTRACER_LIBRARY)
     target_link_libraries(${LIBRARY_NAME} PRIVATE ${ROCTRACER_LIBRARY})
   endif()
 elseif(_flagos_is_kunlunxin)
+  # These solvers depend only on XRE and the XPU compiler shipped by FlagTree.
+  execute_process(COMMAND "${PYTHON_EXECUTABLE}" -c
+    "from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec('triton').origin).parent / 'backends/xpu/llvm19/bin/clang')"
+    OUTPUT_VARIABLE _xpu_clang OUTPUT_STRIP_TRAILING_WHITESPACE)
+  set(FLAGOS_XPU_CLANG "${_xpu_clang}" CACHE FILEPATH "Kunlunxin XPU Clang")
+  if(NOT EXISTS "${FLAGOS_XPU_CLANG}")
+    message(FATAL_ERROR "Install the Kunlunxin FlagTree wheel or set FLAGOS_XPU_CLANG")
+  endif()
+  set(_dense_dir "${CMAKE_CURRENT_SOURCE_DIR}/aten/backends/kunlunxin")
+  set(_dense_obj "${CMAKE_CURRENT_BINARY_DIR}/kunlunxin_dense.o")
+  add_custom_command(OUTPUT "${_dense_obj}"
+    COMMAND "${FLAGOS_XPU_CLANG}" -x xpu --xpu-arch=xpu3 -std=c++17 -O2 -fPIC
+      "-I${XPU_ROOT}/include" -c "${_dense_dir}/dense.xpu" -o "${_dense_obj}"
+    DEPENDS "${_dense_dir}/dense.xpu" "${FLAGOS_XPU_CLANG}" VERBATIM)
+  target_sources(${LIBRARY_NAME} PRIVATE "${_dense_obj}")
+  if(NOT FLAGOS_BUILD_VENDOR)
+    target_sources(${LIBRARY_NAME} PRIVATE "${_dense_dir}/dense.cc")
+  endif()
   # Kunlunxin is native, not CUDA-boxing: aten/backends/kunlunxin/ wraps the
   # vendor xdnn op library directly, so no tensor reaches the CUDA dispatch key
   # and the generated boxing kernels are not built. The runtime dependency is
@@ -736,16 +769,30 @@ elseif(_flagos_is_kunlunxin)
     target_include_directories(${LIBRARY_NAME} PRIVATE
         ${XDNN_PYTORCH_INCLUDE_DIRS})
     target_link_libraries(${LIBRARY_NAME} PRIVATE ${XDNN_PYTORCH_LIB})
-    if(FLAGOS_NATIVE_HOSTS)
-      find_path(FLAGOS_XBLASLT_INCLUDE xblas_lt_api.h
-        PATHS "${XDNN_ROOT}/xhpc/xblas/include" NO_DEFAULT_PATH)
-      find_library(FLAGOS_XBLASLT_LIB xpu_blas
-        PATHS "${XDNN_ROOT}" NO_DEFAULT_PATH)
-      if(FLAGOS_XBLASLT_INCLUDE AND FLAGOS_XBLASLT_LIB)
-        target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_KUNLUNXIN_XBLASLT=1)
-        target_include_directories(${LIBRARY_NAME} PRIVATE "${FLAGOS_XBLASLT_INCLUDE}")
-        target_link_libraries(${LIBRARY_NAME} PRIVATE "${FLAGOS_XBLASLT_LIB}")
-        find_library(FLAGOS_XPUAPI_LIB xpuapi PATHS "${XDNN_ROOT}" NO_DEFAULT_PATH)
+    find_path(FLAGOS_XFA_INCLUDE flash_api.h
+      PATHS "${XDNN_ROOT}/xhpc/xfa/include" NO_DEFAULT_PATH)
+    find_path(FLAGOS_XFA_XDNN_INCLUDE xpu/refactor/context/newcontext.h
+      PATHS "${XDNN_ROOT}/xhpc/xdnn/include" NO_DEFAULT_PATH)
+    find_library(FLAGOS_XFA_LIB xpu_flash_attention
+      PATHS "${XDNN_ROOT}" "${XDNN_ROOT}/lib" NO_DEFAULT_PATH)
+    find_library(FLAGOS_XPUAPI_LIB xpuapi PATHS "${XDNN_ROOT}" "${XDNN_ROOT}/lib" NO_DEFAULT_PATH)
+    if(FLAGOS_XFA_INCLUDE AND FLAGOS_XFA_XDNN_INCLUDE AND
+        FLAGOS_XFA_LIB AND FLAGOS_XPUAPI_LIB)
+      target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_KUNLUNXIN_XFA=1)
+      target_include_directories(${LIBRARY_NAME} PRIVATE
+        "${FLAGOS_XFA_INCLUDE}" "${FLAGOS_XFA_XDNN_INCLUDE}")
+      target_link_libraries(${LIBRARY_NAME} PRIVATE
+        "${FLAGOS_XFA_LIB}" "${FLAGOS_XPUAPI_LIB}")
+    endif()
+    find_path(FLAGOS_XBLASLT_INCLUDE xblas_lt_api.h
+      PATHS "${XDNN_ROOT}/xhpc/xblas/include" NO_DEFAULT_PATH)
+    find_library(FLAGOS_XBLASLT_LIB xpu_blas
+      PATHS "${XDNN_ROOT}" "${XDNN_ROOT}/lib" NO_DEFAULT_PATH)
+    if(FLAGOS_XBLASLT_INCLUDE AND FLAGOS_XBLASLT_LIB)
+      target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_KUNLUNXIN_XBLASLT=1)
+      target_include_directories(${LIBRARY_NAME} PRIVATE "${FLAGOS_XBLASLT_INCLUDE}")
+      target_link_libraries(${LIBRARY_NAME} PRIVATE "${FLAGOS_XBLASLT_LIB}")
+      if(FLAGOS_NATIVE_HOSTS)
         if(FLAGOS_XPUAPI_LIB AND EXISTS "${FLAGOS_XBLASLT_INCLUDE}/xblas_legacy_api.h"
             AND EXISTS "${FLAGOS_XBLASLT_INCLUDE}/newcontext.h")
           target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_KUNLUNXIN_SCALED_LINEAR=1)
@@ -859,6 +906,7 @@ if(_flagos_is_metax)
             "/opt/maca/lib64")
   if(MCBLAS_LIB)
     target_link_libraries(${LIBRARY_NAME} PRIVATE ${MCBLAS_LIB})
+    target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_HAS_MCBLAS=1)
   elseif(FLAGOS_NATIVE_HOSTS AND FLAGOS_BUILD_VENDOR)
     message(FATAL_ERROR "Native MetaX precision requires the MACA BLAS SDK")
   else()

@@ -103,8 +103,9 @@ def test_legacy_fsdp_streams_share_one_queue(vendor):
     assert not _ascend_was_imported()
 
 
-def test_musa_with_a_stream_registry_uses_the_pytorch_guard(vendor, monkeypatch):
-    vendor("musa")
+@pytest.mark.parametrize("platform", ["musa", "metax"])
+def test_stream_registry_uses_the_pytorch_guard(vendor, monkeypatch, platform):
+    vendor(platform)
     monkeypatch.setattr(
         _streams._C,
         "_get_native_current_raw_stream",
@@ -221,3 +222,18 @@ def test_unlisted_vendor_event_degrades_to_the_host_clock(vendor):
 
     assert isinstance(event, flagos._HostTimedEvent)
     assert not _ascend_was_imported()
+
+
+def test_metax_host_event_preserves_public_type(vendor, monkeypatch):
+    vendor("metax")
+    monkeypatch.setattr(flagos, "synchronize", lambda: None)
+    start = flagos.Event(enable_timing=True)
+    end = flagos.Event(enable_timing=True)
+    assert isinstance(start, flagos.Event)
+    assert not start.query()
+    start.record()
+    start.wait()
+    start.synchronize()
+    assert start.query()
+    end.record()
+    assert start.elapsed_time(end) >= 0
