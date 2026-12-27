@@ -216,24 +216,16 @@ Kunlunxin has its own `FLAGOS_ACCELERATOR=kunlunxin` value (see
 layer under `csrc/runtime/accelerator/kunlunxin/` calls the XPU SDK's own native
 C runtime (`libxpurt`, headers under `<xpu/runtime.h>`) for device discovery,
 allocation, host/device copies and streams, and the `kunlunxin` route key reaches
-the vendor xdnn op library (`libxdnn_pytorch.so`, shipped inside the vendor torch
-package). The XPU SDK's
+the optional standalone XDNN library (`libxdnn_pytorch.so`). The XPU SDK's
 CUDA-shaped surface (`cuda_runtime.h`, `libcudart.so.12`) is retained only as the
 build input for the `csrc/runtime/hooks.h` `isPinnedPtr()` probe, which carries no
 kernel and is unreachable from the routing layer. The build takes the host
 compiler and does not need `nvcc`. FlagGems C++ stays off
 (`FLAGOS_BUILD_FLAGGEMS_CPP=OFF`, since the XPU SDK ships no `liboperators.so`).
 
-The default config,
-[`torch_fl/configs/backends_kunlunxin.conf`](../../torch_fl/configs/backends_kunlunxin.conf),
-is generated full-coverage from the `VENDORS` table: every covered op routes to
-the native `kunlunxin` key or is left at `none`, with **no `cuda` route**.
-Kunlunxin is deliberately absent from `FLAGGEMS_PYTHON_PLATFORMS` in
-[`scripts/codegen/gen_vendor_confs.py`](../../scripts/codegen/gen_vendor_confs.py),
-so no operator is rerouted to a FlagGems backend: the measured FlagGems allowlist
-is a follow-up PR. There is no `.github/configs/kunlunxin.yml`, so no CI job
-validates this platform; the checked-in harness to run on hardware is
-`tests/manual/kunlunxin_runtime_smoke.py` (see
+The Kunlunxin CI lane uses official CPU PyTorch. When standalone XDNN is
+unavailable, the build stages only the independently registered FlagGems routes.
+See the installation guide (
 [`docs/vendors/kunlunxin/installation.md`](../vendors/kunlunxin/installation.md)).
 
 Kunlunxin is not in the CUPTI tracer arm of the selection in

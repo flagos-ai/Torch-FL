@@ -84,22 +84,11 @@ def _function(name, path=INIT):
     return namespace[name]
 
 
-@pytest.mark.parametrize("native_hosts", [False, True])
-@pytest.mark.parametrize("build_override", ["0", "1"])
-def test_native_metax_never_selects_a_vendor_torch_core(
-    monkeypatch, native_hosts, build_override
-):
-    calls = []
-    linker = SimpleNamespace(ensure_maca_libtorch_links=lambda: calls.append("vendor"))
-    monkeypatch.setitem(
-        sys.modules, "torch_fl.accelerator.metax._metax_libtorch_link", linker
-    )
-    monkeypatch.setenv("FLAGOS_BUILD_NATIVE_HOST", build_override)
-    function = _function("_relink_vendor_libtorch", LOADER)
-    build = SimpleNamespace(platform="metax", native_hosts=native_hosts)
-    function.__globals__["_platform"] = SimpleNamespace(build_info=lambda: build)
-    function()
-    assert calls == ([] if native_hosts else ["vendor"])
+def test_loader_never_selects_a_vendor_torch_core():
+    source = LOADER.read_text()
+    assert "_libtorch_link" not in source
+    assert "libtorch_cuda.so" not in source
+    assert "libtorch_hip.so" not in source
 
 
 def test_entry_points_are_resolved_by_the_build():
@@ -159,7 +148,7 @@ def test_mps_editable_install_rejects_another_accelerators_egg_info(
         kwargs["cmdclass"]["editable_wheel"]._find_egg_info_dir(wheel)
 
 
-def test_vendor_core_and_cuda_assets_are_selected_before_torch_import():
+def test_backend_autoload_is_configured_before_torch_import():
     tree = ast.parse(INIT.read_text(encoding="utf-8"))
     phases = [
         node.value.func.id
@@ -181,11 +170,7 @@ def test_vendor_core_and_cuda_assets_are_selected_before_torch_import():
     )
     run = _function("preload", LOADER)
     calls = []
-    order = (
-        "_relink_vendor_libtorch",
-        "_preload_cuda_assets",
-        "_disable_vendor_backend_autoload",
-    )
+    order = ("_disable_vendor_backend_autoload",)
     run.__globals__.update(
         {name: lambda name=name: calls.append(name) for name in order}
     )
@@ -216,8 +201,8 @@ def test_foreign_privateuse1_claim_fails_before_native_extension(current):
     assert "TORCH_DEVICE_BACKEND_AUTOLOAD=0" in message
 
 
-@pytest.mark.parametrize("platform,expected", [("musa", ["0"]), ("cuda", [])])
-def test_only_musa_disables_vendor_entry_points_before_torch_import(platform, expected):
+@pytest.mark.parametrize("platform,expected", [("musa", ["0"]), ("cuda", ["0"])])
+def test_cpu_torch_disables_vendor_entry_points_before_torch_import(platform, expected):
     disable = _function("_disable_vendor_backend_autoload", LOADER)
     values = []
     disable.__globals__.update(

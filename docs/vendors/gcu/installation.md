@@ -6,8 +6,14 @@ Enflame GCU uses native operator kernels calling `libtopsaten.so`, not CUDA boxi
 
 - **CPU PyTorch 2.10.x**: `torch==2.10.0` from the upstream CPU index
 - **TopsRider SDK**: GCU toolkit with `topsrt` runtime and `topsaten` operator library
-- **Python**: 3.8 or later
+- **Python**: 3.12 for the published CI wheels
 - **Operating System**: Linux
+
+The S60 CI lane targets the [FlagOS 2.3.0 runtime for TOPS 1.9.29](https://flagos-ai.github.io/release-info/runtime/enflame-tops1.9.29/).
+The host needs driver 1.9.29. CI creates an isolated CPU PyTorch 2.10.0
+environment to avoid importing the image's PyTorch 2.13 and `torch-gcu`.
+It installs `flagcx==0.15.0rc1+tops1.9.29` from the
+[FlagOS 2.3.0 index](https://resource.flagos.net/repository/flagos-pypi-230/simple/flagcx/).
 
 The TopsRider SDK provides:
 - `libtopsrt.so`: device/memory/stream runtime layer
