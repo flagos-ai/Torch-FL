@@ -187,6 +187,77 @@ return result
             ).body
 
 
+_ASCEND_MEAN_SHA256 = "dd9cb7ee58dfdc72365527ddd487e39afc1434b96b59f7125e380b30639cad5d"
+
+
+def lower_ascend_mean_metadata(function, definition):
+    if function.__name__ not in {"mean", "mean_dim"} or function.__module__ not in {
+        "_ascend.ops.mean",
+        "flag_gems.runtime.backend._ascend.ops.mean",
+    }:
+        return
+    payload = Path(inspect.getsourcefile(function)).read_bytes()
+    if hashlib.sha256(payload).hexdigest() != _ASCEND_MEAN_SHA256:
+        return
+
+    # Both the dimensional host and its whole-tensor helper test this tuple.
+    # TorchScript needs the dtype names in the emitted module.
+    integer_types = next(
+        node.value
+        for node in ast.parse(payload).body
+        if isinstance(node, ast.Assign)
+        and ast.unparse(node.targets[0]) == "_INTEGER_MEAN_DTYPES"
+    )
+    for node in ast.walk(definition):
+        if (
+            isinstance(node, ast.Compare)
+            and len(node.ops) == 1
+            and isinstance(node.ops[0], ast.In)
+            and ast.unparse(node.comparators[0]) == "_INTEGER_MEAN_DTYPES"
+        ):
+            node.comparators[0] = ast.List(integer_types.elts, ast.Load())
+    if function.__name__ != "mean_dim":
+        return
+
+    # ATen supplies an optional integer list. Keep the published dtype handling,
+    # empty reductions and kernel launch. Only lower the shape calculations.
+    checks = {
+        ast.unparse(node.test): i
+        for i, node in enumerate(definition.body)
+        if isinstance(node, ast.If)
+    }
+    start = checks["dim is None or dim == [] or dim == ()"]
+    end = checks["N == 0"]
+    definition.body[start].test = ast.parse(
+        "dim is None or len(dim) == 0", mode="eval"
+    ).body
+    definition.body[start + 1 : end] = ast.parse("""
+ndim = max(x.ndim, 1)
+for axis in dim:
+    if not -ndim <= axis < ndim:
+        raise IndexError(f"mean: dimension out of range for tensor of rank {x.ndim}")
+dims = [axis % ndim for axis in dim]
+seen: List[int] = []
+for axis in dims:
+    if axis in seen:
+        raise RuntimeError("mean: a dimension appears multiple times")
+    seen.append(axis)
+if x.ndim == 0:
+    return mean(x, dtype=dtype)
+N = 1
+M = 1
+shape: List[int] = []
+for i in range(x.ndim):
+    if i in dims:
+        N *= x.shape[i]
+        if keepdim:
+            shape.append(1)
+    else:
+        M *= x.shape[i]
+        shape.append(x.shape[i])
+""").body
+
+
 def tiled_mean_source(function):
     if not getattr(function, "_torch_fl_tiled_row_mean", False):
         return function, None
@@ -536,6 +607,7 @@ class Frontend:
             lower_recursive_scan(function, node)
             lower_sum_metadata(function, node)
             lower_mean_dimension_input(function, node)
+            lower_ascend_mean_metadata(function, node)
             lower_tsingmicro_slice_grids(function, node)
         node.name = name
         node.decorator_list = []
