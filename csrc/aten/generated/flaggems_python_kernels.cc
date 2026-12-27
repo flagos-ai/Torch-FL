@@ -4044,7 +4044,7 @@ at::Tensor MaskedScatterKernelPython(const at::Tensor & self, const at::Tensor &
 
 static TypedSourceSlot MaskedScatterInplaceFnSource("aten::masked_scatter_", "flag_gems.masked_scatter_", "6cab88bcf8ea35b59d01b065346ca836fe342c6a2e531b0b6d3a2bfd0a660de6", "{\"abi\": \"6cab88bcf8ea35b59d01b065346ca836fe342c6a2e531b0b6d3a2bfd0a660de6\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.masked_scatter_\", \"op\": \"aten::masked_scatter_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & MaskedScatterInplaceKernelPython(at::Tensor & self, const at::Tensor & mask, const at::Tensor & source) {
-#if defined(USE_GCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_KUNLUNXIN)
+#if defined(USE_GCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_KUNLUNXIN) || defined(USE_MUSA)
   at::assert_no_internal_overlap(self);
   TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ requires a boolean mask");
   TORCH_CHECK(self.scalar_type() == source.scalar_type(), "masked_scatter_ requires matching dtypes");
@@ -5223,7 +5223,7 @@ at::Tensor RepeatInterleaveTensorKernelPython(const at::Tensor & repeats, ::std:
   TORCH_CHECK(expanded.device() == repeats.device(), "repeat_interleave changed the input device");
   return expanded;
 #endif
-#if defined(USE_KUNLUNXIN)
+#if defined(USE_KUNLUNXIN) || defined(USE_MUSA)
   const auto dense_input = repeats.contiguous();
 #else
   const auto& dense_input = repeats;
@@ -6465,6 +6465,10 @@ at::Tensor & XlogyInplaceTensorKernelPython(at::Tensor & self, const at::Tensor 
 
 static TypedSourceSlot ZeroInplaceFnSource("aten::zero_", "flag_gems.zero_", "a3d9de42982b9569f962739a097f8e9a4711621f4375de5532eb264328e77274", "{\"abi\": \"a3d9de42982b9569f962739a097f8e9a4711621f4375de5532eb264328e77274\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.zero_\", \"op\": \"aten::zero_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & ZeroInplaceKernelPython(at::Tensor & self) {
+#if defined(USE_MUSA)
+  // The published MUSA zero kernel writes linear offsets. Scalar fill honors strides.
+  if (!self.is_contiguous()) return self.fill_(0);
+#endif
 #if defined(USE_DCU)
   if (self.is_complex()) {
     at::native::flagos::view_as_real(self).zero_();

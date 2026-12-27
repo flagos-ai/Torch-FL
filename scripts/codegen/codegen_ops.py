@@ -1743,7 +1743,7 @@ def gen_flaggems_python_kernel(
                 "#endif\n"
             )
         if op == "masked_scatter_":
-            prelude += """#if defined(USE_GCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_KUNLUNXIN)
+            prelude += """#if defined(USE_GCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_KUNLUNXIN) || defined(USE_MUSA)
   at::assert_no_internal_overlap(self);
   TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ requires a boolean mask");
   TORCH_CHECK(self.scalar_type() == source.scalar_type(), "masked_scatter_ requires matching dtypes");
@@ -1798,6 +1798,10 @@ def gen_flaggems_python_kernel(
             )
         if op == "zero_":
             prelude += (
+                "#if defined(USE_MUSA)\n"
+                "  // The published MUSA zero kernel writes linear offsets. Scalar fill honors strides.\n"
+                "  if (!self.is_contiguous()) return self.fill_(0);\n"
+                "#endif\n"
                 "#if defined(USE_DCU)\n"
                 "  if (self.is_complex()) {\n"
                 "    at::native::flagos::view_as_real(self).zero_();\n"
@@ -3163,11 +3167,14 @@ def gen_flaggems_python_kernel(
             "#endif\n"
         )
     if op in ("repeat_interleave.Tensor", "silu"):
-        # The Kunlunxin kernels read flat offsets, including for column views
-        # and convolution outputs sliced to remove right padding.
+        # Both repeat kernels read flat offsets for column views. Kunlunxin
+        # SiLU also needs a dense input after slicing convolution padding.
         arg = "repeats" if op == "repeat_interleave.Tensor" else "self"
+        guard = "defined(USE_KUNLUNXIN)"
+        if op == "repeat_interleave.Tensor":
+            guard += " || defined(USE_MUSA)"
         layout_prelude += (
-            "#if defined(USE_KUNLUNXIN)\n"
+            f"#if {guard}\n"
             f"  const auto dense_input = {arg}.contiguous();\n"
             "#else\n"
             f"  const auto& dense_input = {arg};\n"
@@ -4591,6 +4598,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("pow.Tensor_Scalar", "functional_pure", set()),
         ("reciprocal_", "inplace", set()),
         ("reciprocal", "functional_pure", set()),
+        ("repeat_interleave.Tensor", "functional_pure", {"output_size"}),
         ("rsqrt", "functional_pure", set()),
         ("silu", "functional_pure", set()),
         ("sqrt", "functional_pure", set()),
@@ -4707,6 +4715,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "pow.Tensor_Scalar": "pow_tensor_scalar",
                 "reciprocal_": "reciprocal_",
                 "reciprocal": "reciprocal",
+                "repeat_interleave.Tensor": "repeat_interleave_tensor",
                 "rsqrt": "rsqrt",
                 "silu": "silu",
                 "sqrt": "sqrt",
