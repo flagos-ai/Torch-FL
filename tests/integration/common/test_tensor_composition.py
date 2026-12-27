@@ -303,6 +303,20 @@ def test_metadata_views_keep_device_storage():
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+def test_zero_strided_columns_preserves_neighbors(dtype):
+    host = torch.arange(3 * 5 * 132, dtype=torch.float32).reshape(3, 5, 132)
+    if dtype.is_complex:
+        host = torch.complex(host, host + 1)
+    device = host.to("flagos:0")
+    target = device[..., 1::2]
+    host[..., 1::2].zero_()
+    assert target.zero_() is target
+    assert target.device == device.device and target.dtype == dtype
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("tensor_value", [False, True], ids=["scalar", "tensor"])
 def test_fill_updates_only_the_destination_view(tensor_value):
     host = torch.arange(24, dtype=torch.float32).reshape(4, 6)
