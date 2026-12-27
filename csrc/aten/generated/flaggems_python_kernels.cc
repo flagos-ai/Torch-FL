@@ -3510,6 +3510,15 @@ at::Tensor LinalgVectorNormKernelPython(const at::Tensor & self, const at::Scala
       return result;
   }
 #endif
+#if defined(FLAGOS_ACCEL_DCU) && !defined(FLAGOS_NATIVE_HOSTS)
+  // The published FlagGems reduction accumulates double inputs in float (#869).
+  if (self.scalar_type() == at::kDouble && ord.equal(2.0) &&
+      (!dtype || *dtype == at::kDouble) && (!dim || dim->size() <= 1)) {
+    const auto axis = dim && !dim->empty() ? at::maybe_wrap_dim(dim->front(), self.dim()) : -1;
+    return CallPythonOp_Generic("torch_fl.accelerator.hygon._rocblas.vector_norm",
+                                {self, axis, keepdim});
+  }
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (ord.equal(2.0) && !dim.has_value() && (!dtype.has_value() || *dtype == at::kFloat)) {
     if (auto result = ::flagos::nvidia::TryFp32VectorNorm(self, keepdim); result.defined())

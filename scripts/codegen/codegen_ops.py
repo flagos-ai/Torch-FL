@@ -2325,6 +2325,15 @@ def gen_flaggems_python_kernel(
             )
         elif op == "linalg_vector_norm":
             prelude += (
+                "#if defined(FLAGOS_ACCEL_DCU) && !defined(FLAGOS_NATIVE_HOSTS)\n"
+                "  // The published FlagGems reduction accumulates double inputs in float (#869).\n"
+                "  if (self.scalar_type() == at::kDouble && ord.equal(2.0) &&\n"
+                "      (!dtype || *dtype == at::kDouble) && (!dim || dim->size() <= 1)) {\n"
+                "    const auto axis = dim && !dim->empty() ? at::maybe_wrap_dim(dim->front(), self.dim()) : -1;\n"
+                '    return CallPythonOp_Generic("torch_fl.accelerator.hygon._rocblas.vector_norm",\n'
+                "                                {self, axis, keepdim});\n"
+                "  }\n"
+                "#endif\n"
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 "  if (ord.equal(2.0) && !dim.has_value() && (!dtype.has_value() || *dtype == at::kFloat)) {\n"
                 "    if (auto result = ::flagos::nvidia::TryFp32VectorNorm(self, keepdim); result.defined())\n"
