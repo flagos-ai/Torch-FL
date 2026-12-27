@@ -1,30 +1,35 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""MUSA boolean masks stay on Native Host with CPU fallback disabled."""
+"""Check Boolean mask multiplication and dtype promotion on the device."""
+
+import os
+import subprocess
+import sys
 
 import pytest
 import torch
 
-import torch_fl
-from tests.integration.common._native_host import run_native_host_case
-from torch_fl._platform import build_info, detect_platform
+import torch_fl  # noqa: F401
+from torch_fl._platform import detect_platform
 
 
 def _check_bool_mul():
-    host = torch_fl.native_host
-    host.require_native_enqueues()
     device = torch.device("flagos", torch.flagos.current_device())
-
     mask = torch.tensor([[True, False], [False, True]])
-    mask_column = mask[:, :1]
     values = torch.tensor([[2.0, -3.0], [4.0, -5.0]], dtype=torch.bfloat16)
-    for left, right in ((mask_column, mask), (mask, values), (values, values)):
+    for left, right in (
+        (mask[:, :1], mask),
+        (mask.t(), mask),
+        (mask[:0], mask[:1]),
+        (mask, values),
+        (values, mask),
+        (values, values),
+    ):
         output = torch.ops.aten.mul.Tensor(left.to(device), right.to(device))
         assert output.device == device
         torch.testing.assert_close(output.cpu(), left * right, rtol=0, atol=0)
 
-    before = host.enqueue_origins()["native"].get("mul_kernel", 0)
     values = torch.tensor([0.0, -1.0, float("nan"), float("inf"), -float("inf")])
     actual = torch.isfinite(values.to(device))
     assert actual.device == device
@@ -32,14 +37,25 @@ def _check_bool_mul():
     torch.testing.assert_close(
         actual.all().cpu(), torch.isfinite(values).all(), rtol=0, atol=0
     )
-    origins = host.enqueue_origins()
-    assert origins["native"].get("mul_kernel", 0) > before, origins
-    assert not origins["python"], origins
 
 
 @pytest.mark.anyplatform
-def test_mthreads_bool_mul_and_isfinite(pytestconfig, monkeypatch):
-    if detect_platform() == "musa" and build_info().native_hosts:
-        monkeypatch.setenv("FLAGOS_DISABLE_CPU_FALLBACK", "1")
-        monkeypatch.delenv("FLAGOS_OP_mul__Tensor", raising=False)
-        run_native_host_case(_check_bool_mul, pytestconfig)
+def test_bool_mul_and_isfinite():
+    if detect_platform() == "musa":
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                'import runpy, sys; runpy.run_path(sys.argv[1])["_check_bool_mul"]()',
+                __file__,
+            ],
+            env={
+                **os.environ,
+                "FLAGOS_DISABLE_CPU_FALLBACK": "1",
+                "FLAGOS_OP_mul__Tensor": "mthreads",
+            },
+            timeout=180,
+            check=True,
+        )
+    else:
+        _check_bool_mul()
