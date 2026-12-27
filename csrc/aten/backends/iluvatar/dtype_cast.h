@@ -46,7 +46,8 @@ namespace dtype_cast_detail {
 //     bf16 <-> fp32 cast around every RMSNorm);
 //   * the integer types and bool as a *source* to those three floats;
 //   * those three floats as a source to int8/int16/int32/int64/uint8;
-//   * int32 / int64 / uint32 in every direction for radix sort offsets.
+//   * int32 / int64 / uint32 in every direction for radix sort offsets;
+//   * bool to int32 / int64 for mask population counts.
 //
 // Declined, each for a measured reason:
 //   * any float64 source: the kernel reads the low 32 bits of each element
@@ -72,6 +73,9 @@ inline bool DtypeCastSupported(at::ScalarType src, at::ScalarType dst) {
     return type == at::kInt || type == at::kLong || type == at::kUInt32;
   };
   if (is_offset(src) && is_offset(dst)) {
+    return true;
+  }
+  if (src == at::kBool && (dst == at::kInt || dst == at::kLong)) {
     return true;
   }
   if (src == at::kBool || src == at::kByte || src == at::kChar ||
