@@ -27,7 +27,17 @@ def sampler(monkeypatch):
         sys.modules, "triton.language.extra", SimpleNamespace(libdevice=None)
     )
     monkeypatch.setitem(sys.modules, "flag_gems", ModuleType("flag_gems"))
+    monkeypatch.setitem(
+        sys.modules,
+        "flag_gems.utils.random_utils",
+        SimpleNamespace(philox_backend_seed_offset=MagicMock(return_value=(41, 517))),
+    )
     monkeypatch.setitem(sys.modules, "torch_fl", SimpleNamespace(_C=None))
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_fl.accelerator.nvidia._cuda_compat",
+        SimpleNamespace(_CudaPhiloxGenerator=MagicMock()),
+    )
     monkeypatch.setattr(
         torch, "flagos", SimpleNamespace(device=nullcontext), raising=False
     )
@@ -38,7 +48,7 @@ def sampler(monkeypatch):
 @pytest.mark.parametrize("strided", [False, True])
 @pytest.mark.parametrize(
     "low,width,seed",
-    [(-7, 20, 1), (-(1 << 63), -1, -3), (0, 0, -(1 << 63)), (1, 1, 0)],
+    [(-7, 20, 1), (-(1 << 63), -1, -3), (0, 0, -(1 << 63)), (1, 1, 0), (3, 8, None)],
 )
 def test_cpp_entry_passes_signed_width_and_reserved_seed(
     sampler, strided, low, width, seed
@@ -55,7 +65,14 @@ def test_cpp_entry_passes_signed_width_and_reserved_seed(
     assert launch.call_count == 1
     target, *args = launch.call_args.args
     assert target.is_contiguous()
-    assert args == [257, low, width, seed, width == 0, 256]
+    reserve = sampler["philox_backend_seed_offset"]
+    if seed is None:
+        reserve.assert_called_once_with(out.numel())
+        expected_seed, offset = reserve.return_value
+    else:
+        reserve.assert_not_called()
+        expected_seed, offset = seed, 0
+    assert args == [257, low, width, expected_seed, offset, width == 0, 256]
     assert torch.all(out == low)
     untouched = storage[::2] if strided else storage[257:]
     assert torch.all(untouched == 71)
