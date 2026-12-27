@@ -306,12 +306,12 @@ def build(directory, hosts, names, *, source_root, build_temp, emit_only=False, 
         alias_analysis="CONSERVATIVE",
     )
     library.define("deterministic() -> bool", alias_analysis="CONSERVATIVE")
-    library.define("dtype_is_floating_point(ScalarType dtype) -> bool")
-    library.define("dtype_is_complex(ScalarType dtype) -> bool")
     for kind in ("bool", "int", "float", "str"):
         library.define(f"global_{kind}(int slot) -> {kind}")
     library.define("data_ptr(Tensor tensor) -> int")
     library.define("scalar_truth(Scalar value) -> bool")
+    library.define("dtype_is_floating_point(ScalarType dtype) -> bool")
+    library.define("dtype_is_complex(ScalarType dtype) -> bool")
     library.define("assign_full_slice(Tensor(a!) target, Scalar value) -> ()")
     library.define(
         "descriptor(Tensor base, int[] shape, int[] strides, int[] block_shape, str padding) -> Any",
