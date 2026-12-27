@@ -114,7 +114,14 @@ struct PythonOpCache {
       // the generated tables is a function in the cohort codegen ran against.
       return py::object();
     }
+#if defined(FLAGOS_ACCEL_METAX) && !defined(FLAGOS_NATIVE_HOSTS)
+    // The ATen call is already represented in the graph. Capturing the
+    // provider again loses its module globals and generated helper modules.
+    // Cache the boundary here without changing public FlagGems callables.
+    return py::module_::import("torch.compiler").attr("disable")(candidate);
+#else
     return candidate;
+#endif
   }
 
   // `name` is a bare function name or a dotted "module.submodule.func", and it

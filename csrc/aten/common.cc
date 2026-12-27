@@ -5,7 +5,12 @@
 #include <ATen/Context.h>
 #include <ATen/OpMathType.h>
 #include <ATen/ExpandUtils.h>
+#include <ATen/native/ReduceOpsUtils.h>
 #include <ATen/native/layer_norm.h>
+#include <ATen/ops/_conj_native.h>
+#include <ATen/ops/_neg_view_native.h>
+#include <ATen/ops/select_native.h>
+#include <ATen/ops/view_as_real_native.h>
 #include <flagos_env.h>
 
 #include <algorithm>
@@ -295,6 +300,18 @@ bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs) {
   lhs = PadMatmulContractDim(lhs, false, floor);
   rhs = PadMatmulContractDim(rhs, true, floor);
   return true;
+}
+
+at::Tensor EmptyAll(const at::Tensor& self, at::OptionalIntArrayRef dims,
+                    bool keepdim) {
+  // An explicitly empty axis list leaves the input shape intact. A missing
+  // list reduces all axes. The ATen mask also validates repeated axes.
+  const auto mask = at::native::make_dim_mask(dims, self.dim(), /*allow_empty_dims=*/true);
+  const auto shape = at::native::shape_from_dim_mask(self, mask, keepdim);
+  const auto dtype = self.scalar_type() == at::kByte ? at::kByte : at::kBool;
+  auto result = at::empty(shape, self.options().dtype(dtype));
+  if (result.numel() != 0) result.fill_(1);
+  return result;
 }
 
 namespace {
@@ -611,6 +628,51 @@ at::Tensor RestorePointwiseLayout(const at::Tensor& input, at::Tensor result) {
   return out;
 }
 
+at::Tensor FlagGemsComplexAbs(const at::Tensor& input) {
+  const auto dtype = c10::toRealValueType(input.scalar_type());
+  if (input.numel() == 0) {
+    return at::empty_strided(input.sizes(),
+        at::infer_dense_strides(input.sizes(), input.strides()),
+        input.options().dtype(dtype));
+  }
+
+  // The magnitude is invariant to both lazy sign bits. Clear them on views
+  // so the provider only receives ordinary real operands.
+  auto storage = input.is_conj() ? at::native::_conj(input) : input;
+  if (storage.is_neg()) storage = at::native::_neg_view(storage);
+  const auto parts = at::native::view_as_real(storage);
+  const auto component = [](const at::Tensor& pair, int64_t index) {
+    auto value = at::native::select_symint(pair, -1, index);
+#if defined(USE_DCU)
+    // Hygon cannot pack strided doubles directly. Copy the same bits as int64.
+    if (value.scalar_type() == at::kDouble && !value.is_contiguous()) {
+      return value.view(at::kLong).contiguous().view(at::kDouble);
+    }
+#endif
+    return value;
+  };
+  const auto any_component = [&](const at::Tensor& pair) {
+    return at::logical_or(component(pair, 0), component(pair, 1));
+  };
+  auto result = at::hypot(component(parts, 0), component(parts, 1));
+
+  // The pinned hypot loses NaN when paired with zero and produces NaN for
+  // two infinities. Identify infinities from their bits so a finite double
+  // remains finite even when the provider's comparisons narrow to float32.
+  const bool wide = dtype == at::kDouble;
+  const int64_t infinity = wide ? 0x7ff0000000000000LL : 0x7f800000;
+  const int64_t signless = wide ? 0x7fffffffffffffffLL : 0x7fffffff;
+  const auto bits = parts.view(wide ? at::kLong : at::kInt);
+  const auto from_infinity = at::bitwise_and(at::bitwise_xor(bits, infinity), signless);
+  const auto has_infinity = any_component(at::eq(from_infinity, 0));
+  const auto has_nan = any_component(at::isnan(parts));
+  result = at::where(has_nan,
+      at::full({}, std::numeric_limits<double>::quiet_NaN(), result.options()), result);
+  result = at::where(has_infinity,
+      at::full({}, std::numeric_limits<double>::infinity(), result.options()), result);
+  return RestorePointwiseLayout(input, std::move(result));
+}
+
 bool CpuFallbackAllowed() {
 #if defined(USE_ASCEND)
   if (c10::flagos::AscendGraphAllocations::capturing()) return false;
@@ -636,6 +698,48 @@ at::Tensor MatmulOnHost(const at::Tensor& lhs, const at::Tensor& rhs) {
   TORCH_CHECK(CpuFallbackAllowed(),
               "native FlagGems hosts do not permit CPU fallback: aten::mm (host matmul escape)");
   return at::mm(lhs.cpu(), rhs.cpu()).to(lhs.device());
+}
+
+namespace {
+
+at::Tensor EmptyReductionResult(const at::Tensor& input, at::IntArrayRef shape,
+                                at::ScalarType dtype) {
+  auto result = at::empty(shape, input.options().dtype(dtype));
+  if (result.numel() == 0) return result;
+  const auto nan = std::numeric_limits<double>::quiet_NaN();
+  if (c10::isComplexType(dtype)) {
+    at::view_as_real(result).fill_(nan);
+  } else {
+    result.fill_(nan);
+  }
+  return result;
+}
+
+} // namespace
+
+at::Tensor EmptyMean(const at::Tensor& input, at::IntArrayRef shape,
+                     std::optional<at::ScalarType> dtype) {
+  const auto output_dtype = dtype.value_or(input.scalar_type());
+  TORCH_CHECK(c10::isFloatingType(output_dtype) || c10::isComplexType(output_dtype),
+              "mean(): input or output dtype must be floating point or complex");
+  return EmptyReductionResult(input, shape, output_dtype);
+}
+
+std::tuple<at::Tensor, at::Tensor> EmptyVarMean(
+    const at::Tensor& input, at::OptionalIntArrayRef dim,
+    const std::optional<at::Scalar>& correction, bool keepdim) {
+  const auto dtype = input.scalar_type();
+  TORCH_CHECK(c10::isFloatingType(dtype) || c10::isComplexType(dtype),
+              "var_mean only supports floating point and complex dtypes");
+  const auto mask = at::native::make_dim_mask(dim, input.dim());
+  const auto shape = at::native::shape_from_dim_mask(input, mask, keepdim);
+  // ATen reports zero effective samples for a reduction on an empty input,
+  // including when the result itself has no elements.
+  if (correction.value_or(1).toDouble() >= 0) {
+    TORCH_WARN("var_mean(): degrees of freedom is <= 0. Correction must be less than the reduction size.");
+  }
+  return {EmptyReductionResult(input, shape, c10::toRealValueType(dtype)),
+          EmptyReductionResult(input, shape, dtype)};
 }
 
 } // namespace at::native::flagos

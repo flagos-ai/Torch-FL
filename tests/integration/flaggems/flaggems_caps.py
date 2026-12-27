@@ -176,19 +176,17 @@ SEEDED_DRAWOPS = frozenset({"native_dropout", "native_dropout_backward"})
 #: narrow ones while every operator still reaches some backend -- the failure
 #: mode a per-operator route assertion cannot see.
 EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
-    # 221 - 8 + 2: _conj, abs, fill_.Scalar, multinomial, neg,
-    # pow.Tensor_Scalar, uniform_ and where.self use the native Ascend paths;
-    # eye and eye.m now have FlagGems routes. Counted from the shipped conf.
-    "ascend": 215,
-    # The default Native Host wheel stages the measured ACLNN routes.
-    "ascend_native_host": 187,
+    # Both wheels use ACLNN for amin and amax. Native Host already selected
+    # ACLNN for nll_loss_backward before the ordinary configuration did.
+    "ascend": 213,
+    "ascend_native_host": 185,
     # 454: #672 routed DCU's `mm` and `bmm` to FlagGems (the soft-lowp matrix
     # claim carries every dtype through the prelude, so the key cannot box), and
     # left this count at the pre-reroute 452. The hygon lane reported the two it
     # had gained as `assert 454 == 452`.
-    "dcu": 465,
+    "dcu": 466,
     # The staged Hygon Native Host wheel has 476 FlagGems base routes.
-    "dcu_native_host": 472,
+    "dcu_native_host": 473,
     # Isolated full-model precision checks restore SiLU to FlagGems.
     "gcu": 249,
     # The iluvatar lane's landing: the conf routes 583 ops to FlagGems, thirteen
@@ -214,20 +212,20 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # now expresses at run time instead. `add.Scalar` stays on `none` -- FlagGems
     # 5.4.0 ships no kernel for that overload.
     # Exclude recursive eigvals and invalid LDL factors on the RC wheel.
-    "iluvatar": 578,
+    "iluvatar": 579,
     # The P800 survey excludes recursive eigvals and invalid LDL factors.
     # See KUNLUNXIN_FLAGGEMS_MEASURED for the admission criteria.
-    "kunlunxin": 256,
+    "kunlunxin": 257,
     # Includes the C550 AMP routes (including BCE), ReLU and pointwise routes.
-    "metax": 588,
+    "metax": 589,
     # 0: the apple conf routes no operator to FlagGems -- its native MPSGraph
     # kernels serve what it accelerates and the rest reaches cpu_fallback.
     "apple": 0,
-    "musa": 461,
-    "ppu": 589,
-    "ppu_native_host": 595,
-    "nvidia": 554,
-    "nvidia_native_host": 570,
+    "musa": 462,
+    "ppu": 590,
+    "ppu_native_host": 596,
+    "nvidia": 555,
+    "nvidia_native_host": 571,
     # The sparse TsingMicro config also spells two aliases `flagos_python`.
     "tsingmicro": 63,
 }

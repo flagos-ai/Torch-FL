@@ -744,6 +744,16 @@ def emit(
                 )
             elif op == "flagos_script_host::descriptor":
                 expr = "MakeDescriptor(" + ", ".join(a) + ")"
+            elif op == "aten::to" and node.schema().startswith("aten::to.prim_dtype("):
+                # This overload exists only in TorchScript. A missing dtype
+                # retains the input type, including when a copy was requested.
+                tensor, dtype, non_blocking, copy = a
+                expr = (
+                    f"{tensor}.to(static_cast<at::ScalarType>("
+                    f"std::optional<int64_t>({dtype}).value_or("
+                    f"static_cast<int64_t>({tensor}.scalar_type()))), "
+                    f"{non_blocking}, {copy})"
+                )
             elif op == "aten::is_floating_point":
                 expr = a[0] + ".is_floating_point()"
             elif op == "flagos_source_native::tuple_value":
@@ -790,6 +800,10 @@ def emit(
                 expr = "AssignFullSlice(" + ", ".join(a) + ")"
             elif op == "flagos_script_host::scalar_truth":
                 expr = f"Truth({a[0]})"
+            elif op == "flagos_script_host::dtype_is_floating_point":
+                expr = f"c10::isFloatingType(static_cast<at::ScalarType>({a[0]}))"
+            elif op == "flagos_script_host::dtype_is_complex":
+                expr = f"c10::isComplexType(static_cast<at::ScalarType>({a[0]}))"
             elif op.startswith("flagos_"):
                 if slot_tables and op.startswith("flagos_source_native::foreign_"):
                     a[0] = "foreign_slots.at(" + a[0] + ")"

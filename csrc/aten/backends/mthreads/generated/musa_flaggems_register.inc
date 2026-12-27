@@ -37,7 +37,7 @@
 //   - sub_.Tensor
 //   - where.self_out
 //
-// Total: 355 ops registered here, 123 further FlagGems ops already claimed by musa_register.inc.
+// Total: 356 ops registered here, 123 further FlagGems ops already claimed by musa_register.inc.
 
   m.impl("_adaptive_avg_pool2d", WrapperPrivAdaptiveAvgPool2d);
   m.impl("_batch_norm_no_update", WrapperPrivBatchNormNoUpdate);
@@ -76,6 +76,7 @@
   m.impl("all", WrapperAll);
   m.impl("all.dims", WrapperAllDims);
   m.impl("aminmax", WrapperAminmax);
+  m.impl("aminmax.out", WrapperAminmaxOut);
   m.impl("angle", WrapperAngle);
   m.impl("any", WrapperAny);
   m.impl("any.dims", WrapperAnyDims);

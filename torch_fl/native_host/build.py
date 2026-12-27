@@ -805,6 +805,8 @@ def collect_modules(functions):
     if flag_gems.runtime.device.vendor_name == "kunlunxin":
         # The published registrar loads this backend from a short import root.
         prefixes += ("_kunlunxin.",)
+    if flag_gems.runtime.device.vendor_name == "hygon":
+        prefixes += ("_hygon.ops.bmm.",)
     prefixes += tuple(
         {
             fn.__module__.split(".")[0] + ".utils"
@@ -821,6 +823,12 @@ def collect_modules(functions):
             continue
         modules[module.__name__] = module
         for value in vars(module).values():
+            # BMM imports sibling launchers as modules, not just functions.
+            if isinstance(value, types.ModuleType) and value.__name__.removeprefix(
+                "flag_gems.runtime.backend."
+            ) in {"_hygon.ops.bmm.regular", "_hygon.ops.bmm.ring"}:
+                pending.append(value)
+                continue
             if type(value).__name__ == "PointwiseDynamicFunction":
                 value = type(value)
             if isinstance(value, types.FunctionType):
@@ -992,10 +1000,11 @@ def stage_python_hosts(
     if vendor == "kunlunxin" and "erfinv_" in seed_functions:
         # Match the generic provider selected by the eager wrapper (#1141).
         providers["erfinv_"] = importlib.import_module("flag_gems.ops.erfinv_").erfinv_
-    if vendor in ("hygon", "cambricon"):
+    # Kunlunxin also needs the common rank-specialized path for gapped views.
+    if vendor in ("hygon", "cambricon", "kunlunxin"):
         common = importlib.import_module("flag_gems.ops.index_add")
         providers["index_add_"] = common.index_add_
-        if vendor == "hygon":
+        if vendor in ("hygon", "kunlunxin"):
             providers["index_add"] = common.index_add
     functions = [
         providers.get(name) or getattr(flag_gems, name) for name in seed_functions
@@ -1035,15 +1044,24 @@ def stage_python_hosts(
         ]
         if compatibility_functions:
             manifest["compatibility_ops"] = {reductions.__name__: compatibility_names}
-        if full_build and vendor == "hygon":
-            from torch_fl.compat.flaggems import hygon_rng
+        if full_build and vendor in {"hygon", "metax", "mthreads", "nvidia", "thead"}:
+            from torch_fl.compat.flaggems import exponential
 
-            manifest.setdefault("compatibility_ops", {})[hygon_rng.__name__] = list(
-                hygon_rng.__all__
-            )
-            compatibility_functions.extend(
-                getattr(hygon_rng, name) for name in hygon_rng.__all__
-            )
+            manifest.setdefault("compatibility_ops", {})[exponential.__name__] = [
+                "exp_double"
+            ]
+            compatibility_functions.append(exponential.exp_double)
+        if full_build and vendor == "hygon":
+            from torch_fl.compat.flaggems import hygon_addmm, hygon_rng
+
+            for provider, entries in (
+                (hygon_rng, hygon_rng.__all__),
+                (hygon_addmm, ("addmm_vector",)),
+            ):
+                manifest.setdefault("compatibility_ops", {})[provider.__name__] = list(
+                    entries
+                )
+                compatibility_functions.extend(getattr(provider, n) for n in entries)
         software_scaled_mm = getattr(torch.ops.flagos, "_has_software_scaled_mm", None)
         if full_build and software_scaled_mm is not None and software_scaled_mm():
             from torch_fl.quantization import _scaled_mm_kernel
@@ -1056,7 +1074,7 @@ def stage_python_hosts(
         ("pad", "flag_gems.ops.pad", "padding_ranks"),
         ("index_copy", "flag_gems.ops.index_copy_", "index_copy_ranks"),
     )
-    if vendor in ("cambricon", "hygon", "iluvatar", "metax", "thead"):
+    if vendor in ("cambricon", "hygon", "iluvatar", "kunlunxin", "metax", "thead"):
         ranked_providers += (
             ("index_add", "flag_gems.ops.index_add", "index_add_ranks"),
         )

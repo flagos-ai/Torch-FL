@@ -22,6 +22,8 @@
 #endif
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(USE_DCU)
 #include "generated/register_native_vendor_hygon.inc"
+#include "runtime/generator.h"
+#include <c10/util/bit_cast.h>
 #endif
 #if defined(FLAGOS_NATIVE_THEAD_VENDOR)
 #include "generated/register_native_vendor_thead.inc"
@@ -31,9 +33,11 @@
 #include <ATen/core/grad_mode.h>
 #include <ATen/core/op_registration/adaption.h>
 #include <ATen/ops/matmul_native.h>
+#include <ATen/ops/randint_native.h>
 #include <ATen/ops/_conj_native.h>
 #include <ATen/Functions.h>
 #include <ATen/MemoryOverlap.h>
+#include <ATen/native/ReduceOpsUtils.h>
 #include <ATen/native/Resize.h>
 #include <ATen/ops/logsumexp_native.h>
 #include <ATen/ops/add_native.h>
@@ -43,7 +47,13 @@
 #include <c10/core/ScalarType.h>
 #include <c10/util/Optional.h>
 #include "common.h"
-#if defined(USE_MACA) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON) && !defined(FLAGOS_NATIVE_HOSTS)
+#define FLAGOS_HYGON_VECTOR_INDEX
+#include <ATen/native/CPUFallback.h>
+#include <ATen/ops/gather_compositeexplicitautogradnonfunctional_dispatch.h>
+#include "route.h"
+#endif
+#if (defined(USE_MACA) && defined(FLAGOS_FLAGGEMS_PYTHON)) || defined(FLAGOS_HYGON_VECTOR_INDEX)
 #include "backends/flagos/python_op_caller.h"
 #endif
 #include "index_bounds.h"
@@ -92,7 +102,43 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <string>
+
+#if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_DCU)
+namespace at::native::flagos {
+namespace {
+// ATen validates bounds, adjusts floating-point endpoints, and rejects
+// overlapping outputs before we advance the selected FlagOS generator.
+template <typename Generator>
+struct HygonRandomRange {
+  void operator()(at::TensorIteratorBase& iter, uint64_t width, int64_t low,
+                  const std::optional<Generator>& generator) const {
+    const auto& out = iter.tensor(0);
+    const auto seed = c10::flagos::ReserveSeed(generator, out.get_device());
+    CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_rng.random_from",
+                         {out, low, c10::bit_cast<int64_t>(width),
+                          c10::bit_cast<int64_t>(seed)});
+  }
+
+  void operator()(at::TensorIteratorBase& iter,
+                  const std::optional<Generator>& generator) const {
+    // Zero encodes the only width that does not fit in a uint64_t.
+    (*this)(iter, 0, 0, generator);
+  }
+};
+
+at::Tensor& HygonRandomFrom(at::Tensor& self, int64_t from, std::optional<int64_t> to,
+                             std::optional<at::Generator> generator) {
+  return at::native::templates::random_from_to_impl<HygonRandomRange, at::Generator>(
+      self, from, to, generator);
+}
+}  // namespace
+
+REGISTER_IMPL_TO_DISPATCHER(RandomInplaceFromFn, random_inplace_from_dispatcher,
+                            Backend::kHygon, HygonRandomFrom)
+}  // namespace at::native::flagos
+#endif
 
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
 namespace at::native::flagos {
@@ -627,6 +673,28 @@ at::Tensor& HygonIndexFillTensor(at::Tensor& self, int64_t dim, const at::Tensor
   return HygonIndexFillScalar(self, dim, index, value.item());
 }
 
+// Keep the published high-only fast path for signed integer draws within
+// its 32-bit Philox word range. Other ranges decompose through random_.from.
+at::Tensor HygonRandintLow(int64_t low, int64_t high, at::IntArrayRef size,
+                            std::optional<at::ScalarType> dtype,
+                            std::optional<at::Layout> layout,
+                            std::optional<at::Device> device,
+                            std::optional<bool> pin_memory) {
+  const auto type = dtype.value_or(at::kLong);
+  const bool fits = high > 0 && (
+      (type == at::kChar && high - 1 <= std::numeric_limits<int8_t>::max()) ||
+      (type == at::kShort && high - 1 <= std::numeric_limits<int16_t>::max()) ||
+      (type == at::kInt && high - 1 <= std::numeric_limits<int32_t>::max()) ||
+      (type == at::kLong && high <= (int64_t{1} << 32)));
+  if (low == 0 && fits && layout.value_or(at::kStrided) == at::kStrided &&
+      !pin_memory.value_or(false)) {
+    if (std::find(size.begin(), size.end(), 0) != size.end())
+      return at::empty(size, type, layout, device, pin_memory, std::nullopt);
+    return at::randint(high, size, type, layout, device, pin_memory);
+  }
+  return at::native::randint(low, high, size, dtype, layout, device, pin_memory);
+}
+
 at::Tensor& HygonRandom(at::Tensor& self, std::optional<at::Generator> generator) {
   return self.random_(0, std::nullopt, generator);
 }
@@ -1087,6 +1155,17 @@ at::Tensor FlagosWrapperConvolutionOverrideable(
     bool transposed,
     c10::SymIntArrayRef output_padding,
     c10::SymInt groups) {
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON)
+  // Explicit Hygon routing lets an enabled convolution slot use FlagGems.
+  if (at::native::flagos::HasBackendForOp("convolution") &&
+      at::native::flagos::GetBackendForOp("convolution") ==
+          at::native::flagos::Backend::kFlagGems) {
+    return at::native::flagos::convolution_dispatcher(
+        input, weight, bias, C10_AS_INTARRAYREF_SLOW(stride),
+        C10_AS_INTARRAYREF_SLOW(padding), C10_AS_INTARRAYREF_SLOW(dilation),
+        transposed, C10_AS_INTARRAYREF_SLOW(output_padding), groups.expect_int());
+  }
+#endif
   TORCH_CHECK(at::native::flagos::CpuFallbackAllowed(),
               "native FlagGems hosts do not permit CPU fallback: aten::convolution_overrideable");
   auto out = at::convolution_symint(
@@ -1433,6 +1512,68 @@ at::Tensor& DeviceComplexOut(
 }
 #endif
 
+#if defined(FLAGOS_HYGON_VECTOR_INDEX)
+// The ordinary wheel specializes a single integer index or boolean mask.
+// Mixed-device and multi-axis selection retain the existing fallback policy.
+bool CanIndexVector(const at::Tensor& self, const at::Tensor& index, bool allow_mask = false) {
+  if (!index.defined() || index.dim() != 1 ||
+      self.device() != index.device() || self.layout() != at::kStrided ||
+      index.layout() != at::kStrided || self.is_neg() || index.is_neg() ||
+      (index.scalar_type() != at::kLong && index.scalar_type() != at::kInt &&
+       !(allow_mask && index.scalar_type() == at::kBool && self.is_contiguous() &&
+         index.is_contiguous() && index.numel() == self.numel() && self.numel() <= 1024 * 1024))) {
+    return false;
+  }
+  const auto dtype = self.scalar_type();
+  return dtype == at::kLong || dtype == at::kInt || dtype == at::kFloat ||
+      dtype == at::kHalf || dtype == at::kBFloat16 || dtype == at::kDouble;
+}
+
+at::Tensor IndexVector(const at::Tensor& self, const at::Tensor& index,
+                       int64_t dim, bool wrap, const char* op) {
+  using namespace at::native::flagos;
+  std::optional<RouteEvent> event;
+  if (RouteStatsEnabled()) {
+    event.emplace(op, "hygon", "hygon", "direct");
+  }
+  auto result = index.scalar_type() == at::kBool
+      ? CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.compact", {index, self})
+      : CallPythonOp_Generic(
+            "torch_fl.compat.flaggems.hygon_indexing.vector_index", {self, index, dim, wrap});
+  TORCH_CHECK(result.device() == self.device(), "indexing changed the input device");
+  return result;
+}
+
+at::Tensor HygonGather(const at::Tensor& self, int64_t dim, const at::Tensor& index,
+                       bool sparse_grad) {
+  // A vector gather has the same non-wrapping bounds contract as index_select.
+  if (self.dim() == 1 && !sparse_grad && CanIndexVector(self, index)) {
+    return IndexVector(self, index, at::maybe_wrap_dim(dim, 1), false, "gather");
+  }
+  return at::compositeexplicitautogradnonfunctional::gather(self, dim, index, sparse_grad);
+}
+
+at::Tensor HygonIndexSelect(const at::Tensor& self, int64_t dim, const at::Tensor& index) {
+  if ((self.dim() == 1 || self.dim() == 2) && CanIndexVector(self, index)) {
+    return IndexVector(self, index, at::maybe_wrap_dim(dim, self.dim()), false, "index_select");
+  }
+  return at::native::call_fallback_fn<
+      &at::native::flagos::cpu_fallback, at::_ops::index_select>::call(self, dim, index);
+}
+
+at::Tensor HygonIndexTensor(
+    const at::Tensor& self, const c10::List<std::optional<at::Tensor>>& indices) {
+  if (self.dim() == 1 && indices.size() == 1) {
+    const auto index = indices.get(0);
+    if (index && CanIndexVector(self, *index, true)) {
+      return IndexVector(self, *index, 0, true, "index.Tensor");
+    }
+  }
+  return at::native::call_fallback_fn<
+      &at::native::flagos::cpu_fallback, at::_ops::index_Tensor>::call(self, indices);
+}
+#endif
+
 bool HasCompatibleShallowCopyType(
     const at::Tensor& self, const at::Tensor& from) {
   const auto self_keys = self.key_set();
@@ -1584,7 +1725,11 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   // Hygon's Native Host driver binds the FlagGems launches to the active stream.
   m.impl("equal", WrapperEqual);
 #endif
-#if defined(FLAGOS_ACCEL_CUDA) || \
+#if defined(FLAGOS_HYGON_VECTOR_INDEX)
+  m.impl("gather", HygonGather);
+  m.impl("index.Tensor", HygonIndexTensor);
+  m.impl("index_select", HygonIndexSelect);
+#elif defined(FLAGOS_ACCEL_CUDA) || \
     (defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS))
   m.impl("index.Tensor_out", DeviceAdvancedIndexOut);
   m.impl("index_select", DeviceIndexSelect);
@@ -1608,6 +1753,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("index_copy.out", DeviceIndexCopyOut);
   m.impl("index_fill_.int_Scalar", HygonIndexFillScalar);
   m.impl("index_fill_.int_Tensor", HygonIndexFillTensor);
+  m.impl("randint.low", HygonRandintLow);
   m.impl("random_", HygonRandom);
   m.impl("random_.to", HygonRandomTo);
   m.impl("normal.Tensor_float", HygonNormalTensorFloat);

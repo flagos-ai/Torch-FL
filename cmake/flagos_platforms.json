@@ -184,7 +184,8 @@
       "registration": {
         "base": "backends/kunlunxin/generated/kunlunxin_base_register.inc",
         "vendor": "backends/kunlunxin/generated/kunlunxin_register.inc",
-        "flaggems": "backends/kunlunxin/generated/kunlunxin_flaggems_register.inc"
+        "flaggems": "backends/kunlunxin/generated/kunlunxin_flaggems_register.inc",
+        "native_host": "generated/register_flaggems_kunlunxin_native_host.inc"
       },
       "_comment": [
         "Kunlunxin XPU: a native PrivateUse1 backend. The ops live in the vendor",
@@ -226,7 +227,8 @@
       "vendor": "iluvatar",
       "registration": {
         "vendor": "backends/iluvatar/generated/iluvatar_register.inc",
-        "flaggems": "backends/iluvatar/generated/iluvatar_flaggems_register.inc"
+        "flaggems": "backends/iluvatar/generated/iluvatar_flaggems_register.inc",
+        "native_host": "generated/register_flaggems_iluvatar_native_host.inc"
       },
       "_comment": [
         "Iluvatar BI-V150 (Tianshu), corex 4.5.0 SDK. The SDK is CUDA-shaped",
@@ -354,6 +356,7 @@
     "dcu": {
       "vendor": "hygon",
       "registration": {
+        "vendor": "generated/register_hygon.inc",
         "flaggems": "generated/register_flaggems_hygon.inc",
         "native_host": "generated/register_native_vendor_hygon.inc;generated/register_flaggems_hygon_native_host.inc"
       },

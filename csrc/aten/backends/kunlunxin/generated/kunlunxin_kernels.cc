@@ -44,6 +44,7 @@
 #include <ATen/ops/bitwise_or_ops.h>
 #include <ATen/ops/bmm.h>
 #include <ATen/ops/cat.h>
+#include <ATen/ops/constant_pad_nd_native.h>
 #include <ATen/ops/embedding.h>
 #include <ATen/ops/cumsum_ops.h>
 #include <ATen/ops/full_native.h>
@@ -325,24 +326,27 @@ bool XblasLtMatmulSupported(xblasStatus_t status) {
   return true;
 }
 
-at::Tensor TryXblasLtAddmm(const at::Tensor& self, const at::Tensor& left,
-    const at::Tensor& right, const at::Scalar& beta, const at::Scalar& alpha) {
+at::Tensor TryXblasLtProduct(const at::Tensor& left, const at::Tensor& right,
+    const at::Tensor* addend_input, const at::Scalar& beta, const at::Scalar& alpha) {
   const auto type = left.scalar_type();
+  if (addend_input && (addend_input->device() != left.device() ||
+      addend_input->scalar_type() != type || addend_input->is_neg())) {
+    return {};
+  }
   if ((type != at::kBFloat16 && !kunlunxin::KunlunxinSupportsMatmulDtype(type)) ||
-      !left.is_privateuseone() || self.device() != left.device() ||
-      right.device() != left.device() || self.scalar_type() != type ||
+      !left.is_privateuseone() || right.device() != left.device() ||
       right.scalar_type() != type || left.dim() != 2 || right.dim() != 2 ||
       !left.numel() || !right.numel() || left.size(1) != right.size(0) ||
-      left.is_neg() || right.is_neg() || self.is_neg() ||
+      left.is_neg() || right.is_neg() ||
       alpha.isComplex() || beta.isComplex()) {
     return {};
   }
 
   const auto m = left.size(0);
   const auto n = right.size(1);
-  const auto bias = self.expand({m, n});
+  const auto bias = addend_input ? addend_input->expand({m, n}) : at::Tensor();
   const auto alpha_value = alpha.toFloat();
-  const auto beta_value = beta.toFloat();
+  const auto beta_value = addend_input ? beta.toFloat() : 0.0f;
   const auto dtype = type == at::kBFloat16 ? CUDA_R_16BF
       : type == at::kHalf ? CUDA_R_16F : CUDA_R_32F;
 
@@ -374,7 +378,9 @@ at::Tensor TryXblasLtAddmm(const at::Tensor& self, const at::Tensor& left,
   auto addend = out;
   std::optional<XblasLtLayout> broadcast_layout;
   if (beta_value != 0.0f) {
-    if (bias.stride(0) == 0 && bias.stride(1) == 1) {
+    // A zero leading dimension can corrupt large BF16 vision projections
+    // on P800. Materialize that broadcast on device with the strided copier.
+    if (type != at::kBFloat16 && bias.stride(0) == 0 && bias.stride(1) == 1) {
       // A zero leading dimension broadcasts the same bias across all rows.
       broadcast_layout.emplace(dtype, n, m, 0, 1, 0);
       addend = bias;
@@ -574,6 +580,12 @@ at::Tensor MmKernelKunlunxin(const at::Tensor& self, const at::Tensor& mat2) {
   if (auto result = TryXblasLt(self, mat2, 2); result.defined()) {
     return result;
   }
+#elif defined(FLAGOS_KUNLUNXIN_XBLASLT)
+  if (self.scalar_type() == at::kBFloat16) {
+    if (auto result = TryXblasLtProduct(self, mat2, nullptr, 0, 1); result.defined()) {
+      return result;
+    }
+  }
 #endif
   const at::ScalarType result_dtype = at::result_type(self, mat2);
   if (!kunlunxin::KunlunxinSupportsMatmulDtype(result_dtype)) {
@@ -603,7 +615,7 @@ REGISTER_IMPL_TO_DISPATCHER(MmFn, mm_dispatcher, Backend::kKunlunxin, MmKernelKu
 at::Tensor AddmmKernelKunlunxin(const at::Tensor& self, const at::Tensor& mat1,
     const at::Tensor& mat2, const at::Scalar& beta, const at::Scalar& alpha) {
 #if defined(FLAGOS_KUNLUNXIN_XBLASLT)
-  if (auto result = TryXblasLtAddmm(self, mat1, mat2, beta, alpha); result.defined()) {
+  if (auto result = TryXblasLtProduct(mat1, mat2, &self, beta, alpha); result.defined()) {
     return result;
   }
 #endif
@@ -708,6 +720,43 @@ at::Tensor CatKernelKunlunxin(const at::ITensorListRef& tensors, int64_t dim) {
 }
 
 REGISTER_IMPL_TO_DISPATCHER(CatFn, cat_dispatcher, Backend::kKunlunxin, CatKernelKunlunxin)
+
+at::Tensor ConstantPadNdKernelKunlunxin(const at::Tensor& self, at::IntArrayRef pad, const at::Scalar& value) {
+  // Sequence padding otherwise fills a buffer and copies into a strided slice.
+  // Keep cropping, unusual layouts and other fill values on ATen's composition.
+  if (self.scalar_type() != at::kFloat || !self.is_contiguous() ||
+      self.dim() < 3 || self.dim() > 4 || self.numel() == 0 || self.is_neg() ||
+      (pad.size() != 2 && pad.size() != 4) || value.isComplex() ||
+      value.toDouble() != 0.0 || std::signbit(value.toDouble()) ||
+      self.suggest_memory_format() != at::MemoryFormat::Contiguous) {
+    return at::native::constant_pad_nd(self, pad, value);
+  }
+  auto shape = self.sizes().vec();
+  int64_t elements = self.numel();
+  for (size_t i = 0; i < pad.size(); i += 2) {
+    auto& extent = shape[shape.size() - 1 - i / 2];
+    if (pad[i] < 0 || pad[i + 1] < 0 || elements > INT32_MAX ||
+        pad[i] > INT32_MAX - extent || pad[i + 1] > INT32_MAX - extent - pad[i]) {
+      return at::native::constant_pad_nd(self, pad, value);
+    }
+    elements /= extent;
+    extent += pad[i] + pad[i + 1];
+    elements *= extent;
+  }
+  if (elements > INT32_MAX || elements == self.numel()) {
+    return at::native::constant_pad_nd(self, pad, value);
+  }
+  kunlunxin::KunlunxinDeviceGuard guard(self);
+  auto* context = kunlunxin::GetKunlunxinContext(self);
+  auto out = at::empty(shape, self.options());
+  kunlunxin::XdnnTensorWrapper t_self(self);
+  kunlunxin::XdnnTensorWrapper t_out(out);
+  KUNLUNXIN_EXEC(constant_pad_nd, xdnn_pytorch::constant_pad_nd(
+      context, t_self.get(), pad.vec(), xdnn_pytorch::Scalar::create(0.0f), t_out.get()));
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(ConstantPadNdFn, constant_pad_nd_dispatcher, Backend::kKunlunxin, ConstantPadNdKernelKunlunxin)
 
 at::Tensor NegKernelKunlunxin(const at::Tensor& self) {
   if (!kunlunxin::KunlunxinSupportsUnaryDtype(self.scalar_type())) {

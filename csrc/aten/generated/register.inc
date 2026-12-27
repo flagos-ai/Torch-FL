@@ -1907,15 +1907,33 @@ at::Tensor & WrapperAliasCopyOut(const at::Tensor & self, at::Tensor & out) {
   return at::native::flagos::alias_copy_out_dispatcher(self, out);
 }
 at::Tensor WrapperAll(const at::Tensor & self) {
+#if !defined(USE_MPS)
+  if (self.numel() == 0 && self.layout() == at::kStrided &&
+      !self.is_quantized() && !self.has_names()) {
+    return at::native::flagos::EmptyAll(self, std::nullopt, false);
+  }
+#endif
   return at::native::flagos::all_dispatcher(self);
 }
 at::Tensor & WrapperAllAllOut(const at::Tensor & self, at::Tensor & out) {
   return at::native::flagos::all_all_out_dispatcher(self, out);
 }
 at::Tensor WrapperAllDim(const at::Tensor & self, int64_t dim, bool keepdim) {
+#if !defined(USE_MPS)
+  if (self.numel() == 0 && self.layout() == at::kStrided &&
+      !self.is_quantized() && !self.has_names()) {
+    return at::native::flagos::EmptyAll(self, at::IntArrayRef(&dim, 1), keepdim);
+  }
+#endif
   return at::native::flagos::all_dim_dispatcher(self, dim, keepdim);
 }
 at::Tensor WrapperAllDims(const at::Tensor & self, at::OptionalIntArrayRef dim, bool keepdim) {
+#if !defined(USE_MPS)
+  if (self.numel() == 0 && self.layout() == at::kStrided &&
+      !self.is_quantized() && !self.has_names()) {
+    return at::native::flagos::EmptyAll(self, dim, keepdim);
+  }
+#endif
   return at::native::flagos::all_dims_dispatcher(self, dim, keepdim);
 }
 at::Tensor & WrapperAllDimsOut(const at::Tensor & self, at::OptionalIntArrayRef dim, bool keepdim, at::Tensor & out) {
@@ -5901,9 +5919,31 @@ at::Tensor WrapperSum(const at::Tensor & self, ::std::optional<at::ScalarType> d
   return at::native::flagos::sum_dispatcher(self, dtype);
 }
 at::Tensor & WrapperSumIntlistOut(const at::Tensor & self, at::OptionalIntArrayRef dim, bool keepdim, ::std::optional<at::ScalarType> dtype, at::Tensor & out) {
+  if (self.dim() == 0) {
+    at::native::make_dim_mask(dim, self.dim());
+    TORCH_CHECK(self.device() == out.device(),
+                "Expected all tensors to be on the same device, but found ",
+                self.device(), " and ", out.device());
+    const auto result_dtype = out.scalar_type();
+    TORCH_CHECK(!dtype || *dtype == result_dtype,
+                "Expected out tensor to have dtype ", dtype.value(),
+                ", but got ", result_dtype, " instead");
+    constexpr int64_t axis = 0;
+    auto result = at::sum(self.view({1}), at::IntArrayRef(axis), false, result_dtype);
+    at::native::resize_output(out, result.sizes());
+    out.copy_(result);
+    return out;
+  }
   return at::native::flagos::sum_intlist_out_dispatcher(self, dim, keepdim, dtype, out);
 }
 at::Tensor WrapperSumDimIntlist(const at::Tensor & self, at::OptionalIntArrayRef dim, bool keepdim, ::std::optional<at::ScalarType> dtype) {
+  if (self.dim() == 0) {
+    at::native::make_dim_mask(dim, self.dim());
+    const auto result_dtype = at::native::get_dtype_from_self(self, dtype, true);
+    constexpr int64_t axis = 0;
+    auto result = at::sum(self.view({1}), at::IntArrayRef(axis), false, result_dtype);
+    return result;
+  }
   return at::native::flagos::sum_dim_intlist_dispatcher(self, dim, keepdim, dtype);
 }
 at::Tensor & WrapperSumOut(const at::Tensor & self, ::std::optional<at::ScalarType> dtype, at::Tensor & out) {

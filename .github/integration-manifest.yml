@@ -170,9 +170,7 @@ steps:
       python -m pytest tests/integration/ops/
       -m "(dcu or main_ops) and not flaggems and not flaggems_python and not flaggems_cpp"
       -k "not test_zeros_keeps_complex_dtype
-      and not test_abs_of_complex_is_real_and_correct
       and not test_ones_and_fill_keep_complex_dtype
-      and not test_complex_escape_leaves_the_float_route_alone
       and not test_running_statistics_are_updated_in_place"
       -v -s --tb=short
 
@@ -602,6 +600,24 @@ steps:
       --exclude-shared-cpu
       --retain tests/unit/test_startup_subprocess.py
       --retain tests/unit/test_vendor_libtorch_overlay.py
+
+  # #644: the Iluvatar non-inner reduction workaround wraps flag_gems entry
+  # points in Python, so its contract -- which calls take the path at all, which
+  # axis moves, `keepdim` round-trip, and that `*_out` bindings are left alone --
+  # is checked with torch alone: no device, no FlagGems build, no weights. That
+  # is why it runs on every platform rather than only where the wrapper is
+  # installed; a drift in it would be silent everywhere.
+  #
+  # Not in .github/workflows/agnostic-checks.yml: that job installs no torch by
+  # design, so a torch-backed file listed there is collected and skipped, which
+  # is not evidence. Not in `unit_tests_per_file` either: that group now names
+  # only dcu, and running the whole of tests/unit on Iluvatar still has
+  # unrelated failures (test_profiler_privateuse1 crashes, the ascend/gcu
+  # qwenimage rope files fail), so widening it belongs to the PR that triages
+  # those, not to this one.
+  - id: iluvatar_reduction_contract
+    name: Iluvatar reduction workaround contract
+    command: python -m pytest tests/unit/test_iluvatar_masked_reductions.py -v --tb=short
 
   - id: runtime_conformance
     name: Runtime conformance (hardware-agnostic)

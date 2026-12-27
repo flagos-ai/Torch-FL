@@ -123,12 +123,13 @@ def _conf_flagos_python_ops() -> set[str]:
     return (
         _module_op_set(_COVERAGE, "FLAGGEMS_PYTHON_OPS")
         | _codegen_op_set("FLAGGEMS_OUT_ADAPTERS")
+        | _codegen_op_set("FLAGGEMS_MULTI_OUT_ADAPTERS")
         | _codegen_op_set("FLAGGEMS_FACTORY_ADAPTERS")
     )
 
 
 def _codegen_op_set(name: str) -> set[str]:
-    """Read a ``name = {"op", ...}`` set literal out of the codegen source."""
+    """Read operator names from a set or mapping literal in the generator."""
     return _module_op_set(_CODEGEN, name)
 
 
@@ -326,7 +327,7 @@ class TestFlagGemsConfConsistency:
         argument: 'BLOCK_N'`` on MetaX hardware).
 
         Torch-FL also supplies reduction adapters, random sampling adapters,
-        long Hygon vector products, and a cuDNN convolution adapter.
+        Hygon vector products, scans and indexing, and a cuDNN convolution adapter.
         """
         paths = re.findall(
             r'CallPythonOp_\w+\(\s*"([^"]+)"',
@@ -338,8 +339,13 @@ class TestFlagGemsConfConsistency:
             for name in ("argmax", "argmin", "max_dim", "min_dim", "logsumexp_inner")
         }
         adapters.add("torch_fl.compat.flaggems.hygon_addmm.addmm_vector")
+        adapters.add("torch_fl.compat.flaggems.hygon_indexing.repeat_interleave")
+        adapters.add("torch_fl.compat.flaggems.hygon_scan.compact")
+        adapters.add("torch_fl.compat.flaggems.hygon_scan.prefix")
         adapters.add("torch_fl.compat.flaggems.random.fill_low_precision_uniform")
+        adapters.add("torch_fl.compat.flaggems.exponential.exp_double")
         adapters.add("torch_fl.compat.flaggems.random.fill_randn")
+        adapters.add("torch_fl.accelerator.hygon._rocblas.vector_norm")
         adapters.add("torch_fl.accelerator.nvidia._cudnn.convolution")
         assert adapters.issubset(paths), sorted(adapters.difference(paths))
         noncanonical = sorted(

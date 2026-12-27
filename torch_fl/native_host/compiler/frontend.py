@@ -379,6 +379,16 @@ class Frontend:
             values = {}
             initialized = set()
             for statement in tree.body:
+                if isinstance(statement, ast.ImportFrom) and not statement.level:
+                    # A device property such as Ascend's CORE_NUM is imported
+                    # at module initialization. Read the bound name at runtime
+                    # instead of baking the build machine's value into the host.
+                    initialized.update(
+                        alias.asname or alias.name
+                        for alias in statement.names
+                        if alias.name != "*"
+                    )
+                    continue
                 if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
                     target, expression = statement.targets[0], statement.value
                 elif isinstance(statement, ast.AnnAssign):
@@ -406,6 +416,12 @@ class Frontend:
                 node.id
                 for node in module_scope(tree)
                 if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+            )
+            # Import bindings are ast.alias nodes, not Name(Store) nodes.
+            writes.update(
+                node.asname or node.name.split(".")[0]
+                for node in module_scope(tree)
+                if isinstance(node, ast.alias)
             )
             mutable = {
                 name
@@ -1603,6 +1619,18 @@ class Transform(ast.NodeTransformer):
     def visit_Attribute(self, node):
         if self.is_flagos_device_name(node):
             return ast.copy_location(ast.Constant("flagos"), node)
+        # TorchScript represents a dtype as a ScalarType integer, so Python
+        # dtype predicates need explicit lowering even after an Optional guard.
+        if node.attr in ("is_floating_point", "is_complex") and self.annotation(
+            node.value
+        ) in ("torch.dtype", "Optional[torch.dtype]"):
+            return ast.Call(
+                ast.parse(
+                    f"torch.ops.flagos_script_host.dtype_{node.attr}", mode="eval"
+                ).body,
+                [self.visit(node.value)],
+                [],
+            )
         info = node.value
         if (
             node.attr in ("min", "max", "bits")

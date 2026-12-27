@@ -462,6 +462,11 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "operator), fallback (each cpu_fallback dispatch), op_cache (Ascend "
         "operator-cache hit/miss statistics). None changes routing",
     ),
+    "FLAGOS_ROUTE_STATS": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Count host returns and errors by operator and effective route",
+    ),
     "FLAGOS_TRACE": (
         SCOPE_RUNTIME,
         "0 (off)",

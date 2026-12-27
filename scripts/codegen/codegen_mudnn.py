@@ -2637,6 +2637,11 @@ T_SORT = """\
   const auto strides = self.is_non_overlapping_and_dense()
       ? self.strides().vec()
       : at::infer_dense_strides(self.sizes(), self.strides());
+  if (self.numel() == 0) {{
+    at::maybe_wrap_dim(dim, self.dim());
+    return {{at::empty_strided(self.sizes(), strides, self.options()),
+            at::empty_strided(self.sizes(), strides, self.options().dtype(at::kLong))}};
+  }}
   auto restore_layout = [&](const at::Tensor& tensor) {{
     if (tensor.device() == self.device() && tensor.strides().equals(strides)) {{
       return tensor;
@@ -2949,8 +2954,9 @@ CATEGORIES = {
 # Categories whose mudnn mode is arithmetic, and therefore rejects bool operands
 # ("Unsupported binary mode: MUL, with left data type: BOOL"). PyTorch does
 # define bool arithmetic, so these kernels use the stricter predicate and let
-# bool take the CPU fallback. The comparison and logical categories accept bool
-# natively, and the reductions cast to the accumulate dtype before running.
+# unsupported bool arithmetic use the fallback. mul.Tensor can use LOGICAL_AND
+# for Bool results. Comparisons and logical modes already accept Bool, and
+# reductions cast to the accumulation dtype before running.
 ARITHMETIC_CATEGORIES = {
     "unary",
     "unary_alpha_const",
@@ -3125,6 +3131,11 @@ namespace at::native::flagos {
 namespace musa_ops = at::native::flagos::musa_ops;
 
 namespace {
+at::Tensor MusaFallbackToCPU(const at::Tensor& tensor, const char* op) {
+  TORCH_CHECK(CpuFallbackAllowed(), "MUSA operator does not permit CPU fallback: ", op);
+  return tensor.cpu();
+}
+
 std::optional<at::Scalar> HostFloatScalar(const at::Tensor& tensor,
                                          const at::Tensor& other,
                                          at::ScalarType compute_dtype) {
@@ -3335,6 +3346,14 @@ def main():
                 else "MudnnSupportsDtype"
             ),
         )
+        if op == "mul.Tensor":
+            # The binary prologue promotes mixed operands before the MuDNN call.
+            # Only Bool x Bool needs logical AND in place of numeric MUL.
+            fmt["dtype_pred"] = "MudnnSupportsDtype"
+            fmt["mode_set"] = (
+                "  using Mode = musa_ops::mudnn::Binary::Mode;\n"
+                "  op.SetMode(result_dtype == at::kBool ? Mode::LOGICAL_AND : Mode::MUL);"
+            )
         if cat == "reduce_all_dtype":
             if mode_name not in EMPTY_ALL_REDUCE_IDENTITY:
                 raise SystemExit(
@@ -3396,7 +3415,14 @@ def main():
         for key in ("PrivateUse1", "AutogradPrivateUse1")
         if composite_impls
     )
-    OUT_CC.write_text(FILE_HEADER + "\n".join(bodies) + FILE_FOOTER + registration)
+    # Route the explicit per-dtype host branches through the same policy as
+    # PrivateUse1's dispatch fallback. Optional tensors appear as value().
+    kernels = re.sub(
+        r"\b(\w+(?:\.value\(\))?)\.cpu\(\)",
+        r"MusaFallbackToCPU(\1, __func__)",
+        "\n".join(bodies),
+    )
+    OUT_CC.write_text(FILE_HEADER + kernels + FILE_FOOTER + registration)
 
     impl_ops = sorted(
         [op for op, _, _ in covered if op not in COMPOSITE_OPS] + handwritten
