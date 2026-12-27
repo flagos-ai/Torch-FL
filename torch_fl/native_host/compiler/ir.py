@@ -790,6 +790,10 @@ def emit(
                 expr = "AssignFullSlice(" + ", ".join(a) + ")"
             elif op == "flagos_script_host::scalar_truth":
                 expr = f"Truth({a[0]})"
+            elif op == "flagos_script_host::dtype_is_floating_point":
+                expr = f"c10::isFloatingType(static_cast<at::ScalarType>({a[0]}))"
+            elif op == "flagos_script_host::dtype_is_complex":
+                expr = f"c10::isComplexType(static_cast<at::ScalarType>({a[0]}))"
             elif op.startswith("flagos_"):
                 if slot_tables and op.startswith("flagos_source_native::foreign_"):
                     a[0] = "foreign_slots.at(" + a[0] + ")"

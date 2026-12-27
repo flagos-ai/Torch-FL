@@ -4,6 +4,7 @@
 """Compile metadata-only host programs and compare their Python semantics."""
 
 import builtins
+from errno import EAGAIN as IMPORTED_WIDTH
 import importlib.util
 from pathlib import Path
 import shutil
@@ -365,6 +366,12 @@ def dtype_itemsize_host(value):
     )
 
 
+def dtype_predicates_host(value, dtype=None):
+    if dtype is None:
+        dtype = value.dtype
+    return dtype.is_floating_point, dtype.is_complex
+
+
 def integer_dtype_metadata_host(value):
     return (
         value.numel() <= torch.iinfo(torch.int32).max,
@@ -384,6 +391,14 @@ def initialized_global_grid_host(value):
     DTYPE_KERNEL[
         lambda meta: (min(INITIALIZED_WIDTH, elements // meta["BLOCK_SIZE"]),)
     ](value)
+    return value
+
+
+def imported_global_grid_host(value):
+    elements = value.numel()
+    DTYPE_KERNEL[lambda meta: (min(IMPORTED_WIDTH, elements // meta["BLOCK_SIZE"]),)](
+        value
+    )
     return value
 
 
@@ -449,6 +464,8 @@ def compiled_hosts(tmp_path_factory):
     schema.define("global_int(int slot) -> int")
     schema.define("data_ptr(Tensor value) -> int")
     schema.define("scalar_truth(Scalar value) -> bool")
+    schema.define("dtype_is_floating_point(ScalarType dtype) -> bool")
+    schema.define("dtype_is_complex(ScalarType dtype) -> bool")
     schema.define("assign_full_slice(Tensor(a!) target, Scalar value) -> ()")
     native_schema = torch.library.Library("flagos_source_native", "FRAGMENT")
     native_schema.define("view_dtype(Tensor(a) value, ScalarType dtype) -> Tensor(a)")
@@ -589,6 +606,11 @@ def compiled_hosts(tmp_path_factory):
             "DtypeItemsize",
             dtype_itemsize_host,
             "def f(value: torch.Tensor) -> Tuple[int, int, int, int]: pass",
+        ),
+        (
+            "DtypePredicates",
+            dtype_predicates_host,
+            "def f(value: torch.Tensor, dtype: Optional[torch.dtype]=None) -> Tuple[bool, bool]: pass",
         ),
         (
             "IntegerDtypeMetadata",
@@ -1070,6 +1092,21 @@ def test_dtype_view_preserves_storage_and_dtype(compiled_hosts, dtype):
         compiled_hosts.DtypeView(value.as_strided((3, 2), (4, 2)))
 
 
+@pytest.mark.parametrize(
+    "dtype", [torch.int64, torch.bool, torch.bfloat16, torch.float32, torch.complex64]
+)
+def test_dtype_predicates_match_torch(compiled_hosts, dtype):
+    value = torch.empty(0, dtype=dtype)
+    assert compiled_hosts.DtypePredicates(value, None) == dtype_predicates_host(value)
+    other = torch.empty(0, dtype=torch.uint8)
+    # The generated C++ entry takes the ScalarType integer used by TorchScript.
+    scalar_type = torch.jit.CompilationUnit(
+        "def code(x: Tensor) -> int:\n    return x.dtype\n"
+    ).code(value)
+    actual = compiled_hosts.DtypePredicates(other, scalar_type)
+    assert actual == dtype_predicates_host(other, dtype)
+
+
 def test_static_integer_dtype_metadata_matches_torch(compiled_hosts):
     value = torch.empty(1)
     assert compiled_hosts.IntegerDtypeMetadata(value) == integer_dtype_metadata_host(
@@ -1103,7 +1140,16 @@ def test_triton_dtype_lowers_as_a_kernel_specialization(compiled_hosts, monkeypa
     assert "output_dtype = " not in source
 
 
-def test_grid_captures_bind_initialized_globals(compiled_hosts, monkeypatch):
+@pytest.mark.parametrize(
+    "host, name",
+    [
+        (initialized_global_grid_host, "INITIALIZED_WIDTH"),
+        (imported_global_grid_host, "IMPORTED_WIDTH"),
+    ],
+)
+def test_grid_captures_bind_initialized_globals(
+    compiled_hosts, monkeypatch, host, name
+):
     frontend = sys.modules["test_native_host_compiler.frontend"]
     kernel = SimpleNamespace(params=(SimpleNamespace(is_constexpr=False),))
     monkeypatch.setitem(globals(), "DTYPE_KERNEL", kernel)
@@ -1121,12 +1167,29 @@ def test_grid_captures_bind_initialized_globals(compiled_hosts, monkeypatch):
     )
     compiler = frontend.Frontend(hosts, launcher)
     source = compiler.source(
-        initialized_global_grid_host,
+        host,
         "def f(value: torch.Tensor) -> torch.Tensor: pass",
     )
     assert not compiler.fallback_functions
-    assert globals_bound == [(__name__, "INITIALIZED_WIDTH", "int")]
+    assert globals_bound == [(__name__, name, "int")]
     assert "[torch.ops.flagos_script_host.global_int(0), elements]" in source
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        "from errno import EAGAIN as IMPORTED_WIDTH\nIMPORTED_WIDTH = 1",
+        "from errno import EAGAIN as IMPORTED_WIDTH\ndef f():\n    global IMPORTED_WIDTH",
+        "if enabled:\n    from errno import EAGAIN as IMPORTED_WIDTH",
+    ],
+)
+def test_grid_rejects_unstable_imports(compiled_hosts, binding):
+    frontend = sys.modules["test_native_host_compiler.frontend"]
+    hosts = SimpleNamespace(originals={__name__: sys.modules[__name__]})
+    compiler = frontend.Frontend(hosts, SimpleNamespace())
+    with patch.object(frontend.inspect, "getsource", return_value=binding):
+        with pytest.raises(NotImplementedError, match="IMPORTED_WIDTH"):
+            compiler.literal_global(imported_global_grid_host, "IMPORTED_WIDTH")
 
 
 @pytest.mark.parametrize(
