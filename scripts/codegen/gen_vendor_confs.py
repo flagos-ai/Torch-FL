@@ -714,6 +714,9 @@ CUDA_ABI_TRITON_GAPS = {
         "_fused_moving_avg_obs_fq_helper",
         "_fused_rms_norm",
         "_fused_rms_norm_backward",
+        # The published host calls torch.linalg.eigvals on the input and
+        # re-enters this dispatch key. Hygon has no independent eig route.
+        "_linalg_eigvals",
         "_native_batch_norm_legit",
         "_native_batch_norm_legit.no_stats",
         "_native_batch_norm_legit.no_stats_out",

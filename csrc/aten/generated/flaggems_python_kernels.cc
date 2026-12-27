@@ -486,7 +486,7 @@ at::Tensor PrivSoftmaxKernelPython(const at::Tensor & self, int64_t dim, bool ha
     if (output.defined()) return output;
   }
 #endif
-#if defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU)
+#if defined(USE_DCU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU)
   if (self.scalar_type() == at::kDouble) {
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::_softmax>::call(
         self, dim, half_to_float);
@@ -3618,6 +3618,12 @@ static TypedSourceSlot LinalgLdlFactorExFnSource("aten::linalg_ldl_factor_ex", "
   UnboxToFlagos(result[0]);
   UnboxToFlagos(result[1]);
   UnboxToFlagos(result[2]);
+#if defined(USE_DCU)
+  if (check_errors && result[2].numel()) {
+    TORCH_CHECK(!at::any(result[2].ne(0)).item<bool>(),
+                "torch.linalg.ldl_factor_ex: factorization failed with nonzero info");
+  }
+#endif
   return {result[0], result[1], result[2]};
 }
 
@@ -3718,7 +3724,7 @@ at::Tensor & LinalgSolveTriangularOutKernelPython(const at::Tensor & self, const
 
 static TypedSourceSlot LinalgVectorNormFnSource("aten::linalg_vector_norm", "flag_gems.vector_norm", "19ae56bffce8523f631ab32f1215fa207a0d8e8f0903421aec5e55f13699f646", "{\"abi\": \"19ae56bffce8523f631ab32f1215fa207a0d8e8f0903421aec5e55f13699f646\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}, {\"keyword\": null, \"type\": \"at::OptionalIntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": \"dtype\", \"type\": \"::std::optional<at::ScalarType>\"}], \"host\": \"flag_gems.vector_norm\", \"op\": \"aten::linalg_vector_norm\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor LinalgVectorNormKernelPython(const at::Tensor & self, const at::Scalar & ord, at::OptionalIntArrayRef dim, bool keepdim, ::std::optional<at::ScalarType> dtype) {
-#if defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_KUNLUNXIN)
+#if defined(USE_DCU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_KUNLUNXIN)
   if (self.scalar_type() == at::kDouble) {
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::linalg_vector_norm>::call(
         self, ord, dim, keepdim, dtype);
@@ -4110,7 +4116,7 @@ at::Tensor MaskedScatterKernelPython(const at::Tensor & self, const at::Tensor &
 
 static TypedSourceSlot MaskedScatterInplaceFnSource("aten::masked_scatter_", "flag_gems.masked_scatter_", "6cab88bcf8ea35b59d01b065346ca836fe342c6a2e531b0b6d3a2bfd0a660de6", "{\"abi\": \"6cab88bcf8ea35b59d01b065346ca836fe342c6a2e531b0b6d3a2bfd0a660de6\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.masked_scatter_\", \"op\": \"aten::masked_scatter_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & MaskedScatterInplaceKernelPython(at::Tensor & self, const at::Tensor & mask, const at::Tensor & source) {
-#if defined(USE_GCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_KUNLUNXIN) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU)
+#if defined(USE_GCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_KUNLUNXIN) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU)
   at::assert_no_internal_overlap(self);
   TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ requires a boolean mask");
   TORCH_CHECK(self.scalar_type() == source.scalar_type(), "masked_scatter_ requires matching dtypes");
@@ -5224,7 +5230,7 @@ at::Tensor ReflectionPad3dBackwardKernelPython(const at::Tensor & grad_output, c
 
 static TypedSourceSlot ReluFnSource("aten::relu", "flag_gems.relu", "29d234501d214a447abe2b6051572dd9801cb041a7ebb25ba5c467f0b069aa49", "{\"abi\": \"29d234501d214a447abe2b6051572dd9801cb041a7ebb25ba5c467f0b069aa49\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.relu\", \"op\": \"aten::relu\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ReluKernelPython(const at::Tensor & self) {
-#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA) || \
+#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA) || defined(USE_DCU) || \
     defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU)
   if (self.is_floating_point())
     return at::where(self.lt(0), at::zeros_like(self), self);
@@ -5297,7 +5303,7 @@ at::Tensor RepeatInterleaveTensorKernelPython(const at::Tensor & repeats, ::std:
   TORCH_CHECK(expanded.device() == repeats.device(), "repeat_interleave changed the input device");
   return expanded;
 #endif
-#if defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_METAX) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_PPU)
+#if defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_METAX) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_PPU) || (defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS))
   TORCH_CHECK(repeats.dim() == 1, "repeat_interleave only accepts a 1D vector as repeats");
   TORCH_CHECK(repeats.scalar_type() == at::kInt || repeats.scalar_type() == at::kLong,
               "repeat_interleave expects int32 or int64 repeats");
@@ -5580,7 +5586,7 @@ at::Tensor ScatterReduceTwoKernelPython(const at::Tensor & self, int64_t dim, co
   if (auto output = hygon::TryScatterBins(self, dim, index, src, reduce, include_self);
       output.defined()) return output;
 #endif
-#if defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_GCU)
+#if defined(USE_DCU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_GCU)
   if (self.scalar_type() == at::kDouble) {
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::scatter_reduce_two>::call(
         self, dim, index, src, reduce, include_self);
@@ -6182,7 +6188,7 @@ at::Tensor SumKernelPython(const at::Tensor & self, ::std::optional<at::ScalarTy
   }
 #endif
 #if defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || \
-    defined(USE_MUSA) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA)
+    defined(USE_MUSA) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU)
   if (self.numel() == 0) {
     const auto reduction_dtype = dtype.value_or(
         c10::isIntegralType(self.scalar_type(), true)

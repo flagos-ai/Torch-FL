@@ -1795,7 +1795,7 @@ def gen_flaggems_python_kernel(
                 "#endif\n"
             )
         if op == "masked_scatter_":
-            prelude += """#if defined(USE_GCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_KUNLUNXIN) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU)
+            prelude += """#if defined(USE_GCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_KUNLUNXIN) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU)
   at::assert_no_internal_overlap(self);
   TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ requires a boolean mask");
   TORCH_CHECK(self.scalar_type() == source.scalar_type(), "masked_scatter_ requires matching dtypes");
@@ -2111,7 +2111,7 @@ def gen_flaggems_python_kernel(
         if op == "relu":
             # FlagGems 5.5 selects zero for NaN. Preserve NaNs and signed zero.
             prelude += (
-                "#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA) || \\\n"
+                "#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA) || defined(USE_DCU) || \\\n"
                 "    defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU)\n"
                 "  if (self.is_floating_point())\n"
                 "    return at::where(self.lt(0), at::zeros_like(self), self);\n"
@@ -2193,7 +2193,7 @@ def gen_flaggems_python_kernel(
         if op in double_reductions:
             schema = op.replace(".", "_")
             guard = (
-                "defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX) || "
+                "defined(USE_DCU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX) || "
                 "defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU)"
             )
             if op == "scatter_reduce.two":
@@ -2310,7 +2310,7 @@ def gen_flaggems_python_kernel(
             # integral promotion, even when the backend returns the input dtype.
             prelude += (
                 "#if defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || \\\n"
-                "    defined(USE_MUSA) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA)\n"
+                "    defined(USE_MUSA) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU)\n"
                 "  if (self.numel() == 0) {\n"
                 "    const auto reduction_dtype = dtype.value_or(\n"
                 "        c10::isIntegralType(self.scalar_type(), true)\n"
@@ -3280,7 +3280,7 @@ def gen_flaggems_python_kernel(
         # The published scatter assumes valid counts and ignores output_size.
         # Validate its prefix sums on device before it can allocate or write.
         layout_prelude += """\
-#if defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_METAX) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_PPU)
+#if defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_METAX) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_PPU) || (defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS))
   TORCH_CHECK(repeats.dim() == 1, "repeat_interleave only accepts a 1D vector as repeats");
   TORCH_CHECK(repeats.scalar_type() == at::kInt || repeats.scalar_type() == at::kLong,
               "repeat_interleave expects int32 or int64 repeats");
@@ -3598,7 +3598,18 @@ def gen_flaggems_python_kernel(
             )
         make = ", ".join(f"result[{i}]" for i in range(n))
         correction = ""
-        if op == "aminmax":
+        if op == "linalg_ldl_factor_ex":
+            # The HCU host can return the batch info without raising on a
+            # singular factor. Only a checked call should inspect that status.
+            correction = (
+                "#if defined(USE_DCU)\n"
+                "  if (check_errors && result[2].numel()) {\n"
+                "    TORCH_CHECK(!at::any(result[2].ne(0)).item<bool>(),\n"
+                '                "torch.linalg.ldl_factor_ex: factorization failed with nonzero info");\n'
+                "  }\n"
+                "#endif\n"
+            )
+        elif op == "aminmax":
             # The pinned provider can ignore NaNs in dimensioned reductions.
             # Ascend's ordinary route has an on-device comparison for x != x.
             correction = (

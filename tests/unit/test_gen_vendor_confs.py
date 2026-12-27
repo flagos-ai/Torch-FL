@@ -635,6 +635,12 @@ def test_every_platform_covers_the_same_op_set():
     }
 
 
+def test_hygon_eigvals_avoids_recursive_dispatch():
+    ordinary = g.build_all(CONF_DIR)["hygon"][1]
+    native = g.native_host_routes("hygon", ordinary)
+    assert ordinary["_linalg_eigvals"] == native["_linalg_eigvals"] == "none"
+
+
 def test_hygon_reference_routes_are_staged_with_native_hosts():
     ordinary = g.build_all(CONF_DIR)["hygon"][1]
     native = g.native_host_routes("hygon", ordinary)

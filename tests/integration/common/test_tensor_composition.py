@@ -859,6 +859,9 @@ def test_ldl_factor_ex_batched_singular():
     matrix = host.to("flagos:0").transpose(-1, -2)
     result = torch.linalg.ldl_factor_ex(matrix)
     torch.testing.assert_close(result.info.cpu(), torch.linalg.ldl_factor_ex(host).info)
+    checked = torch.linalg.ldl_factor_ex(matrix[:1], check_errors=True)
+    assert checked.info.device == matrix.device
+    torch.testing.assert_close(checked.info.cpu(), torch.zeros(1, dtype=torch.int32))
     with pytest.raises(RuntimeError):
         torch.linalg.ldl_factor_ex(matrix, check_errors=True)
 

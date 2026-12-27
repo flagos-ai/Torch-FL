@@ -1170,10 +1170,9 @@ def stage_python_hosts(
             ("index_put", "flag_gems.ops.index_put", "index_put_ranks"),
         )
     if vendor == "thead":
-        ranked_providers += (
-            ("gather", "flag_gems.ops.gather", "gather_ranks"),
-            ("scatter", "flag_gems.ops.scatter", "scatter_ranks"),
-        )
+        ranked_providers += (("gather", "flag_gems.ops.gather", "gather_ranks"),)
+    if vendor in ("hygon", "thead"):
+        ranked_providers += (("scatter", "flag_gems.ops.scatter", "scatter_ranks"),)
     if vendor in ("hygon", "nvidia", "thead"):
         ranked_providers += (
             ("scatter_add", "flag_gems.ops.scatter_add", "scatter_add_ranks"),

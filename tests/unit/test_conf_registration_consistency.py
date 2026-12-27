@@ -777,7 +777,7 @@ def test_conf_route_counts_are_stable():
         # SDPA names the NVIDIA SDK route registered by sdp_choice_stub.cc.
         "nvidia": {"flaggems": 556, "none": 1478, "nvidia": 1},
         # DTK rocFFT handles the three functional Fourier transforms.
-        "hygon": {"none": 1574, "flaggems": 468, "hygon": 3},
+        "hygon": {"none": 1575, "flaggems": 467, "hygon": 3},
         # embedding and embedding.out gained a native topsaten kernel and now
         # route to gcu instead of falling through to none; see
         # NATIVE_TRITON_GAPS in scripts/codegen/gen_vendor_confs.py.
