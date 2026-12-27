@@ -19,6 +19,7 @@
 #include <ATen/ops/cross_entropy_loss_compositeimplicitautograd_dispatch.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/mul_compositeexplicitautograd_dispatch.h>
+#include <ATen/native/BinaryOps.h>
 #include <ATen/ops/result_type.h>
 #include <ATen/ops/view_as_complex_native.h>
 #include <ATen/ops/view_as_real_native.h>
@@ -798,6 +799,7 @@ at::Tensor PowTensorTensorKernelMusa(const at::Tensor& self, const at::Tensor& o
 REGISTER_IMPL_TO_DISPATCHER(PowTensorTensorFn, pow_tensor_tensor_dispatcher, Backend::kMthreads, PowTensorTensorKernelMusa)
 
 at::Tensor AddTensorKernelMusa(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+  at::native::alpha_check(at::result_type(self, other), alpha);
   if (IsUnitAlpha(alpha)) {
     if (auto scalar = HostFloatScalar(self, other, self.scalar_type())) {
       auto out = at::empty(self.sizes(), self.options());
@@ -842,6 +844,7 @@ at::Tensor AddTensorKernelMusa(const at::Tensor& self, const at::Tensor& other, 
 REGISTER_IMPL_TO_DISPATCHER(AddTensorFn, add_tensor_dispatcher, Backend::kMthreads, AddTensorKernelMusa)
 
 at::Tensor SubTensorKernelMusa(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+  at::native::alpha_check(at::result_type(self, other), alpha);
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
@@ -880,6 +883,7 @@ REGISTER_IMPL_TO_DISPATCHER(SubTensorFn, sub_tensor_dispatcher, Backend::kMthrea
 
 at::Tensor& AddInplaceTensorKernelMusa(at::Tensor& self, const at::Tensor& other,
                     const at::Scalar& alpha) {
+  at::native::alpha_check(at::result_type(self, other), alpha);
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
     auto cpu = self.cpu();
@@ -963,6 +967,7 @@ REGISTER_IMPL_TO_DISPATCHER(AddInplaceTensorFn, add_inplace_tensor_dispatcher, B
 
 at::Tensor& SubInplaceTensorKernelMusa(at::Tensor& self, const at::Tensor& other,
                     const at::Scalar& alpha) {
+  at::native::alpha_check(at::result_type(self, other), alpha);
   if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
       !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
     auto cpu = self.cpu();
@@ -4412,6 +4417,11 @@ REGISTER_IMPL_TO_DISPATCHER(TopkFn, topk_dispatcher, Backend::kMthreads, TopkKer
   const auto strides = self.is_non_overlapping_and_dense()
       ? self.strides().vec()
       : at::infer_dense_strides(self.sizes(), self.strides());
+  if (self.numel() == 0) {
+    at::maybe_wrap_dim(dim, self.dim());
+    return {at::empty_strided(self.sizes(), strides, self.options()),
+            at::empty_strided(self.sizes(), strides, self.options().dtype(at::kLong))};
+  }
   auto restore_layout = [&](const at::Tensor& tensor) {
     if (tensor.device() == self.device() && tensor.strides().equals(strides)) {
       return tensor;
@@ -4456,6 +4466,11 @@ REGISTER_IMPL_TO_DISPATCHER(SortFn, sort_dispatcher, Backend::kMthreads, SortKer
   const auto strides = self.is_non_overlapping_and_dense()
       ? self.strides().vec()
       : at::infer_dense_strides(self.sizes(), self.strides());
+  if (self.numel() == 0) {
+    at::maybe_wrap_dim(dim, self.dim());
+    return {at::empty_strided(self.sizes(), strides, self.options()),
+            at::empty_strided(self.sizes(), strides, self.options().dtype(at::kLong))};
+  }
   auto restore_layout = [&](const at::Tensor& tensor) {
     if (tensor.device() == self.device() && tensor.strides().equals(strides)) {
       return tensor;

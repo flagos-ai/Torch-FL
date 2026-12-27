@@ -50,3 +50,4 @@
   m.impl("special_scaled_modified_bessel_k1", WrapperSpecialScaledModifiedBesselK1);
   m.impl("special_scaled_modified_bessel_k1.out", WrapperSpecialScaledModifiedBesselK1Out);
   m.impl("topk", WrapperTopk);
+  m.impl("view_as_complex", WrapperViewAsComplex);
