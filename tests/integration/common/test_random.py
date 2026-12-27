@@ -224,6 +224,67 @@ def test_uniform_inplace_replays_seed_and_preserves_storage():
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "name,args",
+    [("cauchy_", (0.0, 1.0)), ("log_normal_", (0.0, 1.0)), ("geometric_", (0.5,))],
+)
+def test_distribution_replays_on_a_strided_view(name, args, dtype):
+    device = torch.device("flagos:0")
+    uses_device_generator = (
+        torch_fl._platform.build_info().vendor == "hygon"
+        or torch._C._dispatch_has_kernel_for_dispatch_key(
+            f"aten::{name}", "PrivateUse1"
+        )
+    )
+    generator = torch.Generator(
+        device=device if uses_device_generator else "cpu"
+    ).manual_seed(74)
+    state = generator.get_state()
+    default = torch.flagos.get_rng_state(device)
+    storage = torch.zeros((257, 2), device=device, dtype=dtype)
+    view = storage[:, 1]
+    assert getattr(view, name)(*args, generator=generator) is view
+    assert not torch.equal(state, generator.get_state())
+    assert torch.equal(default, torch.flagos.get_rng_state(device))
+    assert view.device == device and view.stride() == (2,)
+    samples = view.cpu()
+    torch.testing.assert_close(storage[:, 0].cpu(), torch.zeros(257, dtype=dtype))
+    assert samples.count_nonzero() > 0
+    generator.set_state(state)
+    contiguous = torch.empty(257, device=device, dtype=dtype)
+    getattr(contiguous, name)(*args, generator=generator)
+    torch.testing.assert_close(samples, contiguous.cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_bounded_randint_replays_successive_draws():
+    device = torch.device("flagos:0")
+    with torch.random.fork_rng(devices=[0], device_type="flagos"):
+        torch.manual_seed(74)
+        cpu_state = torch.random.get_rng_state()
+        state = torch.flagos.get_rng_state(device)
+
+        def draw():
+            result = torch.randint(-7, 11, (257,), device=device)
+            assert result.device == device
+            assert result.dtype == torch.int64 and result.shape == (257,)
+            values = result.cpu()
+            assert ((values >= -7) & (values < 11)).all()
+            return values
+
+        first, second = draw(), draw()
+        assert not torch.equal(first, second)
+        if torch_fl._platform.build_info().vendor == "hygon":
+            assert torch.equal(torch.random.get_rng_state(), cpu_state)
+            assert not torch.equal(torch.flagos.get_rng_state(device), state)
+        torch.random.set_rng_state(cpu_state)
+        torch.flagos.set_rng_state(state, device)
+        torch.testing.assert_close(draw(), first, rtol=0, atol=0)
+        torch.testing.assert_close(draw(), second, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("dtype", [torch.int8, torch.int16, torch.int32, torch.int64])
 def test_randint_zero_low_integer_factory(dtype):
     device = torch.device("flagos:0")

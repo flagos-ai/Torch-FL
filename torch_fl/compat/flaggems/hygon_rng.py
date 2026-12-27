@@ -3,17 +3,25 @@
 
 """Device samplers for Hygon's Native Host wheel."""
 
+import math
+
 import flag_gems
 import torch
 import triton
 import triton.language as tl
+from flag_gems.utils.random_utils import philox_backend_seed_offset
 from triton.language.extra import libdevice
 
 from torch_fl import _C
+from torch_fl.accelerator.nvidia._cuda_compat import _CudaPhiloxGenerator
 
 
 __all__ = (
     "random_from",
+    "cauchy_",
+    "log_normal_",
+    "geometric_",
+    "binomial",
     "bernoulli_tensor_",
     "poisson",
     "standard_gamma",
@@ -39,10 +47,13 @@ def _philox_words(seed, index, counter, domain):
 
 
 @triton.jit
-def _random_from(out, count, low, width, seed, FULL: tl.constexpr, BLOCK: tl.constexpr):
+def _random_from(
+    out, count, low, width, seed, offset, FULL: tl.constexpr, BLOCK: tl.constexpr
+):
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     seed = tl.cast(seed, tl.uint64)
-    first, second, _, _ = _philox_words(seed, index, 0, 3)
+    counter = index + offset
+    first, second, _, _ = _philox_words(seed, counter, 0, 3)
     word = (first.to(tl.uint64) << 32) | second.to(tl.uint64)
     if not FULL:
         # Reject the incomplete residue cycle. Each lane owns its retries,
@@ -52,7 +63,7 @@ def _random_from(out, count, low, width, seed, FULL: tl.constexpr, BLOCK: tl.con
         retry = word < threshold
         attempt = 1
         while tl.sum(retry.to(tl.int32), axis=0) > 0:
-            first, second, _, _ = _philox_words(seed, index, attempt, 3)
+            first, second, _, _ = _philox_words(seed, counter, attempt, 3)
             candidate = (first.to(tl.uint64) << 32) | second.to(tl.uint64)
             word = tl.where(retry, candidate, word)
             retry = word < threshold
@@ -63,6 +74,10 @@ def _random_from(out, count, low, width, seed, FULL: tl.constexpr, BLOCK: tl.con
 
 def random_from(out, low, width, seed):
     with torch.flagos.device(out.device):
+        # Each output owns one counter, including all rejection retries.
+        offset = 0
+        if seed is None:
+            seed, offset = philox_backend_seed_offset(out.numel())
         target = (
             out
             if out.is_contiguous()
@@ -70,7 +85,7 @@ def random_from(out, low, width, seed):
         )
         block = 256
         _random_from[(triton.cdiv(out.numel(), block),)](
-            target, out.numel(), low, width, seed, width == 0, block
+            target, out.numel(), low, width, seed, offset, width == 0, block
         )
         if target is not out:
             out.copy_(target)
@@ -83,6 +98,92 @@ def _uniform(word, FP64: tl.constexpr):
         return (word.to(tl.float64) + 0.5) * (1.0 / 4294967296.0)
     else:
         return ((word >> 8).to(tl.float32) + 1.0) * (1.0 / 16777216.0)
+
+
+@triton.jit
+def _distribution(
+    out, count, first, second, seed, offset, KIND: tl.constexpr, BLOCK: tl.constexpr
+):
+    index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    word, angle, _, _ = _philox_words(seed, index + offset, 0, 4)
+    # Open-interval draws avoid singularities at either end of the CDF.
+    u = _uniform(word, True)
+    if KIND == "cauchy":
+        value = first + second * libdevice.tan(3.141592653589793 * (u - 0.5))
+    elif KIND == "log_normal":
+        radius = libdevice.sqrt(-2.0 * libdevice.log(u))
+        normal = radius * libdevice.cos(6.283185307179586 * _uniform(angle, True))
+        value = libdevice.exp(first + second * normal)
+    else:
+        value = libdevice.ceil(libdevice.log(u) / first)
+    # HCU's BF16 store conversion requires an FP32 input.
+    if out.dtype.element_ty == tl.bfloat16:
+        value = value.to(tl.float32)
+    tl.store(out + index, value, index < count)
+
+
+def _fill_distribution(out, first, second, kind, generator):
+    if not out.numel():
+        return out
+    if torch._debug_has_internal_overlap(out) == 1:
+        raise RuntimeError("distribution output has overlapping elements")
+    with torch.flagos.device(out.device):
+        target = (
+            out
+            if out.is_contiguous()
+            else torch.empty_like(out, memory_format=torch.contiguous_format)
+        )
+        if generator is None:
+            seed, offset = philox_backend_seed_offset(out.numel())
+        else:
+            seed, offset = _seed(out.device, generator), 0
+        block = 256
+        _distribution[(triton.cdiv(out.numel(), block),)](
+            target, out.numel(), first, second, seed, offset, kind, block
+        )
+        if target is not out:
+            out.copy_(target)
+    return out
+
+
+def cauchy_(out, median=0.0, sigma=1.0, *, generator=None):
+    if not sigma > 0:
+        raise RuntimeError("cauchy_ expects sigma > 0.0")
+    if not out.is_floating_point():
+        raise RuntimeError("cauchy_ expects a floating-point tensor")
+    return _fill_distribution(out, median, sigma, "cauchy", generator)
+
+
+def log_normal_(out, mean=1.0, std=2.0, *, generator=None):
+    if not std > 0:
+        raise RuntimeError("log_normal_ expects std > 0.0")
+    if not out.is_floating_point():
+        raise RuntimeError("log_normal_ expects a floating-point tensor")
+    return _fill_distribution(out, mean, std, "log_normal", generator)
+
+
+def geometric_(out, p, *, generator=None):
+    if not 0 < p < 1:
+        raise RuntimeError("geometric_ expects p to be in (0, 1)")
+    if out.is_complex() or out.dtype == torch.bool:
+        raise RuntimeError("geometric_ expects an integer or floating-point output")
+    return _fill_distribution(out, math.log1p(-p), 0.0, "geometric", generator)
+
+
+def binomial(count, prob, generator=None):
+    if not count.is_floating_point() or not prob.is_floating_point():
+        raise ValueError("binomial only supports floating-point dtypes")
+    if count.device != prob.device or count.dtype != prob.dtype:
+        raise RuntimeError("binomial expects matching devices and dtypes")
+    shape = torch.broadcast_shapes(count.shape, prob.shape)
+    if 0 in shape:
+        return count.new_empty(shape)
+    with torch.flagos.device(count.device):
+        if generator is not None:
+            # FlagGems reads a two-word Philox state, not the larger
+            # PrivateUse1 generator state. Keep this draw off the default stream.
+            generator = _CudaPhiloxGenerator(_seed(count.device, generator))
+        return flag_gems.binomial(count, prob, generator=generator)
 
 
 @triton.jit
@@ -313,6 +414,10 @@ def register():
     global _LIBRARY
     if _LIBRARY is None:
         library = torch.library.Library("aten", "IMPL", "PrivateUse1")
+        library.impl("cauchy_", cauchy_)
+        library.impl("log_normal_", log_normal_)
+        library.impl("geometric_", geometric_)
+        library.impl("binomial", binomial)
         library.impl("bernoulli_.Tensor", bernoulli_tensor_)
         library.impl("poisson", poisson)
         library.impl("_standard_gamma", standard_gamma)
