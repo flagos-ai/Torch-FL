@@ -244,7 +244,7 @@ def test_randint_zero_low_integer_factory(dtype):
 
 
 @pytest.mark.anyplatform
-@pytest.mark.parametrize("low,high", [(1, 10), (-3, -2), (1, 2)])
+@pytest.mark.parametrize("low,high", [(1, 10), (-3, -2), (-12, -3), (1, 2)])
 def test_randint_specialized_integer_bounds(low, high):
     device = torch.device("flagos:0")
     with torch.random.fork_rng(devices=[0], device_type="flagos"):
@@ -278,3 +278,19 @@ def test_random_from_replays_strided_integer_draws():
         view.random_(-7, 13)
         torch.testing.assert_close(view.cpu(), first, rtol=0, atol=0)
         assert (backing[:, 0].cpu() == -97).all()
+
+
+@pytest.mark.anyplatform
+def test_randint_crosses_zero_and_replays_the_device_generator():
+    device = torch.device("flagos:0")
+    with torch.random.fork_rng(devices=[0], device_type="flagos"):
+        torch.flagos.manual_seed(42)
+        state = torch.flagos.get_rng_state(device)
+        result = torch.randint(-1, 1, (512,), device=device, dtype=torch.int64)
+        assert result.device == device and result.dtype == torch.int64
+        values = result.cpu()
+        assert set(values.tolist()) == {-1, 0}
+        assert not torch.equal(torch.flagos.get_rng_state(device), state)
+        torch.flagos.set_rng_state(state, device)
+        replay = torch.randint(-1, 1, (512,), device=device, dtype=torch.int64)
+        torch.testing.assert_close(replay.cpu(), values, rtol=0, atol=0)

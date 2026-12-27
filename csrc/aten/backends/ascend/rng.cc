@@ -110,7 +110,27 @@ int64_t default_upper_bound(at::ScalarType dtype) {
 
 at::Tensor& random_with_range(at::Tensor& self, int64_t low, int64_t high,
                               const ::std::optional<at::Generator>& generator) {
-  inplace_random_(self, low, high, next_seed(self, generator));
+  TORCH_CHECK(low < high, "random_ expects 'from' to be less than 'to', but got from=",
+              low, " >= to=", high);
+  const auto seed = next_seed(self, generator);
+  // ACLNN truncates negative samples toward zero, admitting the exclusive
+  // upper bound and losing the lowest bin. Shift a nonnegative draw on device
+  // when its width is representable by the signed ACLNN range arguments.
+  const auto dtype = self.scalar_type();
+  if (low < 0 && high <= std::numeric_limits<int64_t>::max() + low &&
+      dtype != at::kBool && dtype != at::kByte && !self.is_complex()) {
+    const auto width = high - low;
+    const auto limit = default_upper_bound(dtype);
+    // The shifted range can be wider than the destination (e.g. int8).
+    if (width > limit) {
+      auto values = at::empty(self.sizes(), self.options().dtype(at::kLong));
+      inplace_random_(values, 0, width, seed);
+      return self.copy_(values.add_(low));
+    }
+    inplace_random_(self, 0, width, seed);
+    return self.add_(low);
+  }
+  inplace_random_(self, low, high, seed);
   return self;
 }
 

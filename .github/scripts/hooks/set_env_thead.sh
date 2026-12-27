@@ -135,32 +135,16 @@ PIP_RETRY_MAX_ATTEMPTS=2
 pip_retry --index-url "$PIP_INDEX_URL" cmake patchelf build wheel
 install_cpu_torch
 if [[ "$CI_STAGE" == "integration" ]]; then
-  # sentencepiece + tiktoken: the Qwen3 inference/training tests load the model
-  # tokenizer via AutoTokenizer; the bundled model dir has no tokenizer.json, so
-  # transformers converts the slow tokenizer to a fast one, which needs one of
-  # these two. protobuf is what the sentencepiece branch of that conversion uses
-  # to parse the spm model proto. The isolated venv cannot see the vendor image's
-  # copies. These belong here rather than in a workflow step: pip must be given
-  # an explicit --index-url to bypass the image pip.conf internal mirror (503).
-  # transformers is pinned to [4.51, 5): the lower bound is where Qwen3
-  # model_type support landed (older releases raise "Unrecognized model" on
-  # AutoConfig.from_pretrained); the upper bound excludes 5.x, whose
-  # TokenizersBackend rewrite has an unresolved upstream bug where the Qwen3
-  # slow-to-fast tokenizer conversion still raises "Couldn't instantiate the
-  # backend tokenizer" even with sentencepiece/tiktoken installed (see
-  # https://huggingface.co/Qwen/Qwen3-8B/discussions/33). An unpinned install
-  # picks whichever of those two failure modes is currently latest on PyPI, so
-  # both ends must stay pinned. Revisit the upper bound once upstream ships a
-  # fix for the 5.x regression.
-  pip_retry --index-url "$PIP_INDEX_URL" \
-    pytest "transformers>=4.51,<5" sentencepiece tiktoken protobuf
-  # FlagGems' pure Python deps. The CI image lacks them (sqlalchemy/PyYAML/
-  # packaging -- not in the image site-packages, verified by import failure).
-  # numpy ships with the stock +cpu torch wheel installed above, so it is not
-  # re-pinned here to avoid a numpy/torch version clash. Versions follow
-  # FlagGems' pyproject.toml dependencies.
-  pip_retry --index-url "$PIP_INDEX_URL" \
-    "packaging>=26.0" "PyYAML==6.0.1" "sqlalchemy==2.0.48"
+  # Install FlagGems' runtime dependencies explicitly. NumPy was previously
+  # pulled in transitively by the optional model tests.
+  PIP_RETRY_TIMEOUT="$PIP_DEFAULT_TIMEOUT" pip_retry --index-url "$PIP_INDEX_URL" \
+    pytest numpy "packaging>=26.0" "PyYAML==6.0.1" "sqlalchemy==2.0.48"
+  # The PPU runner has no checkpoint mount. Only model jobs need the Qwen3
+  # tokenizer conversion stack and its Transformers 4.x API.
+  if [[ -n "${MODEL_PATH:-}" ]]; then
+    pip_retry --index-url "$PIP_INDEX_URL" \
+      "transformers>=4.51,<5" sentencepiece tiktoken protobuf
+  fi
 fi
 
 # Copy only the helper package. Editable finders can expose the image's
@@ -188,7 +172,7 @@ PY
 # Why --no-deps on both: flag_gems would otherwise pull PyPI's NVIDIA `triton`,
 # replacing the FlagTree build installed one line earlier, and it would also
 # re-resolve `torch`, replacing the pinned CPU wheel this whole setup depends on
-# (the PPU core libs are selected through a private facade at import time).
+# for the CPU Torch and Torch-FL runtime.
 # FlagGems' own runtime deps are installed explicitly above.
 #
 # FlagTree first: it owns the `triton` package, and flag_gems' vendor detection

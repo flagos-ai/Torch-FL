@@ -434,6 +434,17 @@ def test_fake_fill_preserves_metadata():
 
 
 @pytest.mark.anyplatform
+def test_fp32_self_attention_preserves_sequence_layout():
+    generator = torch.Generator().manual_seed(1729)
+    host = torch.randn((1, 2, 64, 64), generator=generator)
+    device = host.to("flagos:0")
+    expected = F.scaled_dot_product_attention(host, host, host)
+    actual = F.scaled_dot_product_attention(device, device, device)
+    assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-4, atol=2e-5)
+
+
+@pytest.mark.anyplatform
 def test_sdpa_propagates_fake_tensor_metadata():
     from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 

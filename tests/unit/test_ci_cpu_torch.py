@@ -320,6 +320,40 @@ def test_native_host_masks_image_compilers(vendor):
         assert f"{path}:ro,size=1m" in mounts
 
 
+@pytest.mark.parametrize("model", ["", "/models/qwen3"])
+def test_ppu_installs_tokenizers_only_for_model_jobs(model):
+    hook = (ROOT / ".github/scripts/hooks/set_env_thead.sh").read_text()
+    deps = hook.split("\ninstall_cpu_torch\n", 1)[1].split("# Copy only the helper", 1)[
+        0
+    ]
+    result = subprocess.run(
+        ["bash", "-eu", "-c", 'pip_retry() { echo "$@"; }\n' + deps],
+        env={
+            "CI_STAGE": "integration",
+            "PIP_INDEX_URL": "https://index.example/simple",
+            "PIP_DEFAULT_TIMEOUT": "120",
+            "MODEL_PATH": model,
+        },
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    packages = result.stdout.split()
+    assert {
+        "pytest",
+        "numpy",
+        "packaging>=26.0",
+        "PyYAML==6.0.1",
+        "sqlalchemy==2.0.48",
+    } <= set(packages)
+    assert all(
+        line.startswith("--index-url https://index.example/simple ")
+        for line in result.stdout.splitlines()
+    )
+    for package in ("transformers>=4.51,<5", "sentencepiece", "tiktoken", "protobuf"):
+        assert (package in packages) == bool(model)
+
+
 @pytest.mark.parametrize("shadow", ["", "metadata", "triton", "version"])
 def test_ppu_rejects_image_flagtree(monkeypatch, shadow):
     hook = (ROOT / ".github/scripts/hooks/set_env_thead.sh").read_text()

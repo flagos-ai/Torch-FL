@@ -290,6 +290,32 @@ def test_native_indexed_reduction_admits_only_the_bound_kernel(tmp_path, monkeyp
         loader.Hosts.resolve(hosts, Kernel())
 
 
+@pytest.mark.parametrize("native", [False, True])
+def test_hygon_flash_forward_binds_the_published_host(monkeypatch, native):
+    from unittest.mock import Mock
+
+    provider = "flag_gems.runtime.backend._hygon.ops._flash_attention_forward"
+    published = Mock(return_value=(Mock(),))
+    compiled = Mock(return_value=(Mock(),))
+    hosts = SimpleNamespace(resolve=Mock(return_value=compiled)) if native else None
+    monkeypatch.setitem(sys.modules, provider, SimpleNamespace(run=published))
+    monkeypatch.setitem(
+        sys.modules, "torch_fl.native_host", SimpleNamespace(_hosts=hosts)
+    )
+    path = PATH.parents[1] / "accelerator/hygon/_attention.py"
+    forward = runpy.run_path(str(path))["flash_forward"]
+    inputs = [Mock() for _ in range(3)]
+    packed = [x.transpose.return_value.contiguous.return_value for x in inputs]
+    packed[0].size.return_value = 64
+    result = forward(*inputs, False)
+    target = compiled if native else published
+    if native:
+        hosts.resolve.assert_called_once_with(published)
+        published.assert_not_called()
+    target.assert_called_once_with(*packed, None, None, 64, 64, 0.0, False, False)
+    assert result is target.return_value[0].transpose.return_value
+
+
 def test_native_index_add_uses_the_staged_overloads(monkeypatch):
     _mock_flaggems_runtime(monkeypatch, type("Kernel", (), {}))
 

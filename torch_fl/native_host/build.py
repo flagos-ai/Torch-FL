@@ -1121,8 +1121,15 @@ def stage_python_hosts(
             ]
             compatibility_functions.append(exponential.exp_double)
         if full_build and vendor == "hygon":
+            from flag_gems.runtime.backend._hygon.ops._flash_attention_forward import (
+                run as flash_forward,
+            )
+
             from torch_fl.compat.flaggems import hygon_addmm, hygon_rng
 
+            # The FP32 SDPA adapter calls this module directly. It is not a
+            # package-level FlagGems operator in the registration table.
+            compatibility_functions.append(flash_forward)
             manifest.setdefault("compatibility_ops", {})[hygon_addmm.__name__] = [
                 "addmm_vector"
             ]
