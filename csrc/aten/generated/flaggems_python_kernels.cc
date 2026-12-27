@@ -3671,7 +3671,7 @@ at::Tensor & LinalgSolveTriangularOutKernelPython(const at::Tensor & self, const
 
 static TypedSourceSlot LinalgVectorNormFnSource("aten::linalg_vector_norm", "flag_gems.vector_norm", "19ae56bffce8523f631ab32f1215fa207a0d8e8f0903421aec5e55f13699f646", "{\"abi\": \"19ae56bffce8523f631ab32f1215fa207a0d8e8f0903421aec5e55f13699f646\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}, {\"keyword\": null, \"type\": \"at::OptionalIntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": \"dtype\", \"type\": \"::std::optional<at::ScalarType>\"}], \"host\": \"flag_gems.vector_norm\", \"op\": \"aten::linalg_vector_norm\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor LinalgVectorNormKernelPython(const at::Tensor & self, const at::Scalar & ord, at::OptionalIntArrayRef dim, bool keepdim, ::std::optional<at::ScalarType> dtype) {
-#if defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX)
+#if defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX) || defined(USE_KUNLUNXIN)
   if (self.scalar_type() == at::kDouble) {
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::linalg_vector_norm>::call(
         self, ord, dim, keepdim, dtype);
@@ -5504,7 +5504,7 @@ at::Tensor ScatterReduceTwoKernelPython(const at::Tensor & self, int64_t dim, co
   if (auto output = hygon::TryScatterBins(self, dim, index, src, reduce, include_self);
       output.defined()) return output;
 #endif
-#if defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX)
+#if defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX) || defined(USE_GCU)
   if (self.scalar_type() == at::kDouble) {
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::scatter_reduce_two>::call(
         self, dim, index, src, reduce, include_self);
@@ -6523,8 +6523,19 @@ at::Tensor ZerosKernelPython(at::IntArrayRef size, ::std::optional<at::ScalarTyp
 
 static TypedSourceSlot ZerosLikeFnSource("aten::zeros_like", "flag_gems.zeros_like", "4d8a2054626b536ce9c041db710bebc549925a104f3820fdca81a6e097e21147", "{\"abi\": \"4d8a2054626b536ce9c041db710bebc549925a104f3820fdca81a6e097e21147\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}, {\"keyword\": \"memory_format\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.zeros_like\", \"op\": \"aten::zeros_like\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ZerosLikeKernelPython(const at::Tensor & self, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory, ::std::optional<at::MemoryFormat> memory_format) {
-  if (memory_format && *memory_format != at::MemoryFormat::Preserve) {
-    return at::empty_like(self, dtype, layout, device, pin_memory, memory_format).zero_();
+  const bool explicit_format = memory_format && *memory_format != at::MemoryFormat::Preserve;
+#if defined(USE_KUNLUNXIN)
+  if (explicit_format || !self.is_contiguous()) {
+#else
+  if (explicit_format) {
+#endif
+    auto out = at::empty_like(self, dtype, layout, device, pin_memory, memory_format);
+    if (out.numel() && out.is_non_overlapping_and_dense()) {
+      out.as_strided({out.numel()}, {1}).zero_();
+    } else if (out.numel()) {
+      out.zero_();
+    }
+    return out;
   }
   auto result = ([&]() { if (!ZerosLikeFnSource.Available()) return CallPythonOp_LikeFactory("flag_gems.zeros_like", {self}, dtype, device); const auto _native_target = TypedSourceFactoryDevice(device, &self); return ZerosLikeFnSource.Call<at::Tensor>([&]() { return CallPythonOp_LikeFactory("flag_gems.zeros_like", {self}, dtype, device); }, static_cast<const at::Tensor&>(self), static_cast<const std::optional<at::ScalarType>&>(dtype), static_cast<const c10::Device&>(_native_target), static_cast<const at::Layout&>(at::kStrided), static_cast<const std::nullopt_t&>(std::nullopt), static_cast<const std::nullopt_t&>(std::nullopt)); }());
   UnboxToFlagos(result);

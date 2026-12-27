@@ -1853,25 +1853,15 @@ at::Tensor {kernel}(
         self.cpu(), out_dtype, layout, at::kCPU, pin_memory, memory_format);
     return target_device.type() == at::kCPU ? host : host.to(target_device);
   }}
-  // at::empty rejects MemoryFormat::Preserve (autograd passes it for every
-  // seed gradient), so resolve it against the input first. A non-contiguous
-  // result would leave topsaten writing through strides it does not honour for
-  // this op, so those go to the host path.
-  auto fmt = memory_format.value_or(at::MemoryFormat::Contiguous);
-  if (fmt == at::MemoryFormat::Preserve) {{
-    fmt = self.suggest_memory_format();
-  }}
-  if (fmt != at::MemoryFormat::Contiguous) {{
-    auto host = at::{at_op}(
-        self.cpu(), out_dtype, layout, at::kCPU, pin_memory, memory_format);
-    return host.to(target_device);
-  }}
-  auto options = self.options().dtype(out_dtype);
-  auto out = at::empty(self.sizes(), options, fmt);
-
+  // empty_like preserves dense transposes and resolves explicit formats.
+  // The fill is constant, so topsaten can write the fresh dense storage in
+  // linear order while the returned tensor keeps its requested strides.
+  auto out = at::empty_like(self, out_dtype, layout, target_device, pin_memory, memory_format);
+  if (out.numel() == 0) return out;
   auto self_c = self.contiguous();
+  auto linear = out.is_contiguous() ? out : out.as_strided(out.sizes(), self_c.strides());
   gcu::TopsatenTensorWrapper t_self(self_c);
-  gcu::TopsatenTensorWrapper t_out(out);
+  gcu::TopsatenTensorWrapper t_out(linear);
   EXEC_TOPSATEN_CMD(
       {tops}, self, t_out.get(), t_self.get(),
       gcu::ToTopsatenDataType(out_dtype), TOPSATEN_LAYOUT_STRIDED,

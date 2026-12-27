@@ -2129,8 +2129,8 @@ def gen_flaggems_python_kernel(
                 f"    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::{schema}>::call(self, dim, keepdim);\n"
                 "  }\n"
             )
-        # The published MUSA and MetaX reductions accumulate FP64 values in
-        # float. Keep the usual dispatcher and strict-host fallback checks.
+        # These published reductions narrow FP64 inputs to float. GCU also
+        # cannot lower the FP64 atomic used by scatter_reduce.
         double_reductions = {
             "_softmax": "self, dim, half_to_float",
             "linalg_vector_norm": "self, ord, dim, keepdim, dtype",
@@ -2138,8 +2138,13 @@ def gen_flaggems_python_kernel(
         }
         if op in double_reductions:
             schema = op.replace(".", "_")
+            guard = "defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX)"
+            if op == "scatter_reduce.two":
+                guard += " || defined(USE_GCU)"
+            elif op == "linalg_vector_norm":
+                guard += " || defined(USE_KUNLUNXIN)"
             prelude += (
-                "#if defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX)\n"
+                f"#if {guard}\n"
                 "  if (self.scalar_type() == at::kDouble) {\n"
                 f"    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::{schema}>::call(\n"
                 f"        {double_reductions[op]});\n"
@@ -2852,8 +2857,19 @@ def gen_flaggems_python_kernel(
             # The published like-factory ABI always passes memory_format=None.
             # Honor an explicit layout without changing that launch signature.
             prelude = (
-                "  if (memory_format && *memory_format != at::MemoryFormat::Preserve) {\n"
-                "    return at::empty_like(self, dtype, layout, device, pin_memory, memory_format).zero_();\n"
+                "  const bool explicit_format = memory_format && *memory_format != at::MemoryFormat::Preserve;\n"
+                "#if defined(USE_KUNLUNXIN)\n"
+                "  if (explicit_format || !self.is_contiguous()) {\n"
+                "#else\n"
+                "  if (explicit_format) {\n"
+                "#endif\n"
+                "    auto out = at::empty_like(self, dtype, layout, device, pin_memory, memory_format);\n"
+                "    if (out.numel() && out.is_non_overlapping_and_dense()) {\n"
+                "      out.as_strided({out.numel()}, {1}).zero_();\n"
+                "    } else if (out.numel()) {\n"
+                "      out.zero_();\n"
+                "    }\n"
+                "    return out;\n"
                 "  }\n"
             )
         return finish(body, prelude)
