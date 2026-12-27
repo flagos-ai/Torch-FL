@@ -39,6 +39,11 @@ def main(build_root):
     source = Path.cwd()
     prepare_source_package(source)
 
+    # The RC captures driver.active at module scope in greater_.py. This
+    # process only translates hosts. Any device call must still fail here.
+    from triton.runtime import driver
+
+    driver.set_active(object())
     import flag_gems
     from torch_fl.compat.flaggems import ops
     from torch_fl.compat.flaggems.runtime import prepare_launches

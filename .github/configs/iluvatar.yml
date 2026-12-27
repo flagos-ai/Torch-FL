@@ -7,8 +7,7 @@ setup_script: .github/scripts/set_env.sh
 setup_platform: iluvatar
 setup_stage: integration
 
-# Operator-published manual-20261016-iluvatar-cpu-dev, confirmed 2026-10-17.
-ci_image: harbor.baai.ac.cn/flagos-dev/pytorch-plugin-fl@sha256:bc1b3c0beb22b301ec501896ea1c77903879526fb7303358669321d609458023
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex4.5.0:2.3.0rc1@sha256:aa53958eb3eabb41bc3cd44c700eb1ae9b57656d0c03eac1d895b4c9a5d79786
 runner_labels:
   - ts-v150-cicd-pytorch
 
@@ -26,10 +25,10 @@ paths_watch:
   - .github/scripts/verify_iluvatar.py
 
 container_volumes:
-  - /usr/local/corex-4.5.0/lib64/libcuda.so.1:/usr/local/corex/lib64/libcuda.so.1:ro
-  - /usr/local/corex-4.5.0/lib64/libixml.so:/usr/local/corex/lib64/libixml.so:ro
-  # The base's ixsmi is an empty placeholder. Triton matmul tuning calls it.
-  - /usr/local/corex-4.5.0/bin/ixsmi:/usr/local/corex/bin/ixsmi:ro
+  # Mount the driver tree separately so absent files cannot shadow SDK libraries.
+  - /usr/local/corex-4.5.0/lib64/libcuda.so.1:/opt/host-corex/lib64/libcuda.so.1:ro
+  - /usr/local/corex-4.5.0/lib64/libixml.so:/opt/host-corex/lib64/libixml.so:ro
+  - /usr/local/corex-4.5.0/bin/ixsmi:/opt/host-corex/bin/ixsmi:ro
 
 # These are the manually validated reservations on u121. The runner must keep
 # physical cards 8 and 9 reserved. Environment here applies to test commands;
@@ -93,6 +92,6 @@ environment_check:
   # installed wheel.
   require_torch_backends_hook: true
   flagtree:
-    version_env: FLAGTREE_VERSION
-    version_default: 0.7.0+iluvatar3.6
+    version_env: TORCH_FL_FLAGTREE_VERSION
+    version_default: 0.8.0rc1.post20261217+iluvatar3.6
     triton_prefix: "3.6."

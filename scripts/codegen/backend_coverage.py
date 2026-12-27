@@ -102,8 +102,57 @@ FLAGGEMS_HOLDS = frozenset({
     "median.out", "mul_.Tensor", "nanmedian.dim_values", "nanmedian.out",
     "native_layer_norm_backward", "smooth_l1_loss", "smooth_l1_loss.out", "smooth_l1_loss_backward",
     "special_bessel_j1", "special_i1.out", "special_modified_bessel_i0", "special_modified_bessel_i0.out",
-    "unsqueeze", "unsqueeze_", "upsample_bilinear2d", "upsample_trilinear3d",
+    "upsample_bilinear2d", "upsample_trilinear3d",
 })  # fmt: skip
+
+# Host APIs retired by FlagGems in Q4 2026 (PRs 7199, 7591, 8740, 10208
+# and 11265). Match the ATen base name, including every overload, without
+# excluding distinct operators such as slice_scatter or transpose_copy.
+VENDOR_ONLY_OPS = frozenset(
+    {
+        "_functional_assert_async",
+        "_make_dep_token",
+        "_reshape_alias",
+        "_unsafe_view",
+        "alias",
+        "broadcast_tensors",
+        "broadcast_to",
+        "chunk",
+        "dsplit",
+        "expand",
+        "expand_",
+        "expand_as",
+        "flatten",
+        "hsplit",
+        "lift",
+        "lift_fresh",
+        "narrow",
+        "row_indices",
+        "slice",
+        "split_with_sizes",
+        "sym_constrain_range",
+        "sym_numel",
+        "sym_storage_offset",
+        "sym_stride",
+        "t_",
+        "tensor_split",
+        "transpose",
+        "unbind",
+        "unflatten",
+        "unfold",
+        "unsafe_chunk",
+        "unsafe_split_with_sizes",
+        "unsqueeze",
+        "unsqueeze_",
+        "view_as_complex",
+        "vsplit",
+    }
+)
+
+
+def vendor_only(op: str) -> bool:
+    return op.partition(".")[0] in VENDOR_ONLY_OPS
+
 
 # The FlagGems ceiling as it stood before the 2026-10-22 CUDA re-alignment.
 #
@@ -310,7 +359,7 @@ FLAGGEMS_PYTHON_OPS = frozenset({
     "_scaled_dot_product_flash_attention_backward", "_softmax",
     "_softmax_backward_data", "_sparse_semi_structured_addmm",
     "_sparse_semi_structured_mm", "_thnn_fused_lstm_cell",
-    "_thnn_fused_lstm_cell_backward_impl", "_unique2", "_unsafe_view",
+    "_thnn_fused_lstm_cell_backward_impl", "_unique2",
     "_upsample_bicubic2d_aa_backward", "_upsample_bilinear2d_aa_backward",
     "_upsample_nearest_exact1d_backward",
     "_upsample_nearest_exact1d_backward.grad_input", "_weight_int8pack_mm",
@@ -321,7 +370,7 @@ FLAGGEMS_PYTHON_OPS = frozenset({
     "add_.Tensor", "addbmm", "addbmm_", "addcdiv", "addcdiv_", "addcmul",
     "addcmul_", "addmm", "addmm.dtype", "addmm.dtype_out", "addmm.out",
     "addmm_", "addmv", "addmv.out", "addmv_", "addr", "addr_",
-    "affine_grid_generator", "alias", "all", "all.dim", "all.dims", "amax",
+    "affine_grid_generator", "all", "all.dim", "all.dims", "amax",
     "amin", "aminmax", "angle", "any", "any.dim", "any.dims", "arange",
     "arange.start", "arange.start_step", "argmax", "argmin", "asin", "asin_",
     "asinh", "asinh.out", "asinh_", "atan", "atan2", "atan2.out", "atan2_",
@@ -374,7 +423,7 @@ FLAGGEMS_PYTHON_OPS = frozenset({
     "isnan", "isneginf", "isneginf.out", "isposinf", "kthvalue", "lcm", "lcm_",
     "le.Scalar", "le.Tensor", "le_.Scalar", "le_.Tensor", "leaky_relu",
     "leaky_relu.out", "leaky_relu_backward", "lerp.Scalar", "lerp.Tensor",
-    "lerp_.Scalar", "lerp_.Tensor", "lgamma", "lgamma_", "lift", "lift.out",
+    "lerp_.Scalar", "lerp_.Tensor", "lgamma", "lgamma_",
     "linalg_cross", "linalg_cross.out", "linalg_eig",
     "linalg_householder_product", "linalg_ldl_factor_ex", "linalg_lstsq",
     "linalg_lu", "linalg_lu.out", "linalg_lu_factor_ex",
@@ -426,7 +475,7 @@ FLAGGEMS_PYTHON_OPS = frozenset({
     "scatter_reduce_.two", "sgn", "sgn.out", "sgn_", "sigmoid", "sigmoid_",
     "sigmoid_backward", "sign", "sign.out", "signbit", "signbit.out", "silu",
     "silu_", "silu_backward", "sin", "sin_", "sinc", "sinc_", "sinh", "sinh_",
-    "slice.Tensor", "slice_backward", "soft_margin_loss",
+    "slice_backward", "soft_margin_loss",
     "soft_margin_loss_backward", "softplus", "softplus_backward", "softshrink",
     "softshrink.out", "sort", "sort.stable", "special_airy_ai",
     "special_airy_ai.out", "special_bessel_j0", "special_bessel_y0",
@@ -448,11 +497,11 @@ FLAGGEMS_PYTHON_OPS = frozenset({
     "sqrt_", "std.correction", "sub.Tensor", "sub_.Tensor", "sum",
     "sum.IntList_out", "sum.dim_IntList", "sum.out", "take", "take.out", "tan",
     "tan_", "tanh", "tanh_", "tanh_backward", "threshold", "threshold_",
-    "threshold_backward", "topk", "trace", "transpose.int", "tril", "tril.out",
+    "threshold_backward", "topk", "trace", "tril", "tril.out",
     "tril_", "triu", "triu_", "trunc", "trunc_", "unfold_backward", "uniform_",
     "unique_consecutive", "unique_dim", "upsample_bicubic2d",
     "upsample_linear1d_backward", "var.correction", "var_mean.correction",
-    "vdot", "view_as_complex", "where.self", "where.self_out",
+    "vdot", "where.self", "where.self_out",
     "xlogy.OutScalar_Other", "xlogy.OutScalar_Self", "xlogy.OutTensor",
     "xlogy.Scalar_Other", "xlogy.Scalar_Self", "xlogy.Tensor",
     "xlogy_.Scalar_Other", "xlogy_.Tensor", "zero_", "zeros", "zeros_like",
