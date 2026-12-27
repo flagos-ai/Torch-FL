@@ -575,7 +575,28 @@ class HostSource(ast.NodeTransformer):
         return ast.copy_location(ast.Assign([node.target], node.value), node)
 
 
-def source_module(module, package, modules=()):
+_ASCEND_CAT_SHA256 = "d17f06e9784dbea840057c2a5600bb3aba2838bbd03bb94166c361e829edc724"
+
+
+def _adapt_ascend_cat(kernel):
+    # PrivateUse1 reports "flagos". Select the published NPU copy path for
+    # strided tensors and avoid multi-source pointer selection in Triton.
+    predicate = ast.dump(ast.parse('out.device.type == "npu"', mode="eval").body)
+    guards = [
+        node
+        for node in ast.walk(kernel)
+        if isinstance(node, ast.Compare) and ast.dump(node) == predicate
+    ]
+    if len(guards) != 4:
+        raise ValueError("unexpected Ascend cat device guards")
+    for guard in guards:
+        guard.ops = [ast.In()]
+        guard.comparators = [
+            ast.Tuple([ast.Constant("npu"), ast.Constant("flagos")], ast.Load())
+        ]
+
+
+def source_module(module, package, modules=(), *, vendor=None):
     path = Path(inspect.getsourcefile(module))
     published = path.read_bytes()
     source = importlib.util.decode_source(published)
@@ -611,6 +632,12 @@ def source_module(module, package, modules=()):
         visible["is_sqmma_compatible"].body[:0] = ast.parse(
             "if a.dtype == torch.bfloat16:\n    return False"
         ).body
+    if (
+        vendor == "ascend"
+        and module.__name__ == "flag_gems.ops.cat"
+        and digest == _ASCEND_CAT_SHA256
+    ):
+        _adapt_ascend_cat(visible["_cat_run_kernel"])
     classes = {"PointwiseDynamicFunction", "FunctionSchema", "StridedBuffer"}
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and visible[node.name] is not node:
@@ -1109,7 +1136,7 @@ def stage_python_hosts(
     )
     cython_extensions.append(Extension(namespace + ".runtime", [str(runtime)]))
     for name, module in sorted(modules.items()):
-        code, record = source_module(module, namespace, modules)
+        code, record = source_module(module, namespace, modules, vendor=vendor)
         generated = source_dir / (module_name(name) + ".pyx")
         write_changed(generated, code)
         manifest["modules"][name] = record
