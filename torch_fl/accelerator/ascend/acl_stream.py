@@ -27,6 +27,14 @@ except OSError:
     _acl = None
 
 
+_ACL_EVENT_SYNC = 1
+_ACL_EVENT_TIME_LINE = 8
+_ACL_STREAM_STATUS_COMPLETE = 0
+# The recorded and wait queries use opposite values for completion.
+_ACL_EVENT_RECORDED_STATUS_COMPLETE = 1
+_ACL_EVENT_WAIT_STATUS_COMPLETE = 0
+
+
 def _configure_acl() -> None:
     if _acl is None:
         return
@@ -40,8 +48,15 @@ def _configure_acl() -> None:
     _acl.aclrtSynchronizeStream.restype = ctypes.c_int
     _acl.aclrtStreamQuery.argtypes = [void_p, int_p]
     _acl.aclrtStreamQuery.restype = ctypes.c_int
-    _acl.aclrtCreateEventWithFlag.argtypes = [ctypes.POINTER(void_p), ctypes.c_uint]
-    _acl.aclrtCreateEventWithFlag.restype = ctypes.c_int
+    # Extended events retain the record observed by each queued stream wait.
+    create_event = getattr(_acl, "aclrtCreateEventExWithFlag", None)
+    timing_flags = _ACL_EVENT_SYNC | _ACL_EVENT_TIME_LINE
+    if create_event is None:
+        create_event = _acl.aclrtCreateEventWithFlag
+        timing_flags = 0
+    create_event.argtypes = [ctypes.POINTER(void_p), ctypes.c_uint]
+    create_event.restype = ctypes.c_int
+    _acl._flagos_create_event = create_event, timing_flags
     _acl.aclrtDestroyEvent.argtypes = [void_p]
     _acl.aclrtDestroyEvent.restype = ctypes.c_int
     _acl.aclrtRecordEvent.argtypes = [void_p, void_p]
@@ -51,11 +66,13 @@ def _configure_acl() -> None:
     _acl.aclrtSynchronizeEvent.argtypes = [void_p]
     _acl.aclrtSynchronizeEvent.restype = ctypes.c_int
     query_event = getattr(_acl, "aclrtQueryEventStatus", None)
+    complete = _ACL_EVENT_RECORDED_STATUS_COMPLETE
     if query_event is None:
         query_event = _acl.aclrtQueryEventWaitStatus
+        complete = _ACL_EVENT_WAIT_STATUS_COMPLETE
     query_event.argtypes = [void_p, ctypes.POINTER(ctypes.c_int)]
     query_event.restype = ctypes.c_int
-    _acl._flagos_query_event = query_event
+    _acl._flagos_query_event = query_event, complete
     _acl.aclrtEventElapsedTime.argtypes = [
         ctypes.POINTER(ctypes.c_float),
         void_p,
@@ -65,10 +82,6 @@ def _configure_acl() -> None:
 
 
 _configure_acl()
-
-_ACL_EVENT_SYNC = 1
-_ACL_STREAM_STATUS_COMPLETE = 0
-_ACL_EVENT_WAIT_STATUS_COMPLETE = 0
 
 
 def _handle(value) -> ctypes.c_void_p:
@@ -144,11 +157,9 @@ class AclEvent:
             raise RuntimeError("libascendcl.so not found. ACL runtime is required")
         self.enable_timing = bool(enable_timing)
         self._handle = ctypes.c_void_p()
-        flags = 0 if self.enable_timing else _ACL_EVENT_SYNC
-        _check(
-            _acl.aclrtCreateEventWithFlag(ctypes.byref(self._handle), flags),
-            "aclrtCreateEventWithFlag",
-        )
+        create, timing_flags = _acl._flagos_create_event
+        flags = timing_flags if self.enable_timing else _ACL_EVENT_SYNC
+        _check(create(ctypes.byref(self._handle), flags), create.__name__)
 
     def __del__(self):
         handle = getattr(self, "_handle", None)
@@ -188,11 +199,9 @@ class AclEvent:
 
     def query(self) -> bool:
         status = ctypes.c_int()
-        _check(
-            _acl._flagos_query_event(self._handle, ctypes.byref(status)),
-            "aclrtQueryEventWaitStatus",
-        )
-        return status.value == _ACL_EVENT_WAIT_STATUS_COMPLETE
+        query, complete = _acl._flagos_query_event
+        _check(query(self._handle, ctypes.byref(status)), query.__name__)
+        return status.value == complete
 
     def elapsed_time(self, end_event) -> float:
         elapsed = ctypes.c_float()
