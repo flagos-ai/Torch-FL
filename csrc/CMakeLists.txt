@@ -214,7 +214,7 @@ elseif(_flagos_is_tsingmicro)
 endif()
 
 # Vendor native kernels, gated by FLAGOS_BUILD_VENDOR and by FLAGOS_ACCELERATOR: only the
-# current accelerator's backend directory is ever compiled in (cuda/dcu/
+# current accelerator's backend directory is ever compiled in (cuda/
 # bpu/ppu ship no backend directory, so the switch is a no-op there; tsingmicro
 # ships only the host-draw RNG kernels and pins the switch ON). This replaces the
 # old per-vendor METAX/ASCEND/GCU/MUSA_KERNEL
@@ -701,6 +701,11 @@ elseif(_flagos_is_tsingmicro)
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
 elseif(_flagos_is_dcu)
   target_link_libraries(${LIBRARY_NAME} PRIVATE ${_torch_fl_link_libs})
+  if(FLAGOS_BUILD_VENDOR)
+    set_source_files_properties(aten/backends/hygon/fft.cc PROPERTIES
+      INCLUDE_DIRECTORIES "${ROCM_PATH}/include")
+    target_link_libraries(${LIBRARY_NAME} PRIVATE "${ROCM_PATH}/lib/librocfft.so")
+  endif()
   if(FLAGOS_BUILD_FLAGGEMS AND NOT FLAGOS_NATIVE_HOSTS)
     # Build for the DTK installation's complete device set, even on a CPU
     # builder. hipcc's default target depends on the visible accelerator.

@@ -118,8 +118,9 @@ PLATFORM_REGISTRATIONS = {
 VENDORS = {}
 for _vendor, _registration in PLATFORM_REGISTRATIONS.items():
     _native = _registration.get("vendor") or _registration.get("base")
-    # TsingMicro maintains its own sparse routing config.
-    if _native and _vendor != "tsingmicro":
+    # TsingMicro maintains its own sparse routing config. Hygon keeps the
+    # CUDA-ABI measurement policy and adds its SDK claims in that pass.
+    if _native and _vendor not in {"tsingmicro", "hygon"}:
         _flaggems = _registration.get("flaggems")
         VENDORS[_vendor] = (_native, (_flaggems,) if _flaggems else ())
 
@@ -4206,25 +4207,23 @@ def build_all(conf_dir: Path) -> dict:
             else set()
         )
         tileops_here = tileops if platform in TILEOPS_PLATFORMS else set()
-        # No vendor kernel set: a CUDA-ABI platform on this tree has no native
-        # operator library, so the vendor slot is empty and everything FlagGems
-        # does not cover falls to `none` (cpu_fallback). Boxing is deliberately
-        # absent from a default conf; see CUDA_ABI_PLATFORMS.
+        # Only the SDK entries in an actual vendor fragment (Hygon rocFFT)
+        # may claim the vendor slot on a CUDA-ABI platform.
+        native = set()
+        if platform == "hygon":
+            native = registered_impls(
+                CSRC_DIR / PLATFORM_REGISTRATIONS[platform]["vendor"]
+            )
         routes = {
             op: route(
-                op, platform, cpp_here, py_here - gaps, set(), all_ops, tileops_here
+                op, platform, cpp_here, py_here - gaps, native, all_ops, tileops_here
             )
             for op in sorted(all_ops)
         }
-        text = render(platform, "", routes, cuda_abi=True)
+        text = render(platform, platform if native else "", routes, cuda_abi=True)
         if platform == "hygon":
             from native_host_policy import render_config_routes
 
-            text = text.replace(
-                "# Values:\n",
-                "# Values:\n#   hygon         measured dtype-scoped DTK precision entries (native-host builds)\n",
-                1,
-            )
             text = render_config_routes(text, platform)
             routes = {
                 name.strip(): value.strip()
@@ -4232,7 +4231,7 @@ def build_all(conf_dir: Path) -> dict:
                 for name, sep, value in [line.split("#", 1)[0].partition("=")]
                 if sep
             }
-        out[platform] = (text, routes, "")
+        out[platform] = (text, routes, platform if native else "")
         if platform == "metax":
             experimental = {
                 op: route_metax_tileops(op, all_ops, tileops) for op in sorted(all_ops)

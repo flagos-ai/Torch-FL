@@ -243,7 +243,8 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
       return TryGemsDeviceCopy(at::native::view_as_real(src), at::native::view_as_real(dst));
     }
 #endif
-#if defined(FLAGOS_NATIVE_HOSTS) && (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU))
+#if defined(USE_DCU) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))
+    // FFT packing and backward use strided copies of interleaved components.
     if (src_type == dst_type) {
       return TryGemsDeviceCopy(at::native::view_as_real(src), at::native::view_as_real(dst));
     }
@@ -263,7 +264,7 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
   if (src_type == dst_type) {
     // A same-dtype copy can use a supported view of identical-width storage.
     if (src_type == at::kChar) storage_type = at::kByte;
-#if (defined(USE_DCU) || defined(FLAGOS_ACCEL_CUDA)) && defined(FLAGOS_NATIVE_HOSTS)
+#if defined(USE_DCU) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))
     if (src_type == at::kDouble) storage_type = at::kLong;
 #endif
   }
