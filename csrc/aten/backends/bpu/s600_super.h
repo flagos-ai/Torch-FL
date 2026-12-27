@@ -51,6 +51,31 @@ FLAGOS_EXPORT int SuperNumRelocs(const SuperKernel* k);
 // the s600_run_ext_ex device time when non-null.
 FLAGOS_EXPORT int SuperRun(SuperKernel* k, void* const* devs, double* time_us);
 
+// Run with explicit cache masks (bit i = buffer index i): bit in clean_mask
+// => clean before run, bit in invalidate_mask => invalidate after run.  Pass
+// both 0 when the caller manages BPU cacheability itself (e.g. cacheable
+// buffers with explicit row-level flushes).
+FLAGOS_EXPORT int SuperRunMasks(SuperKernel* k, void* const* devs,
+                                uint64_t clean_mask, uint64_t invalidate_mask,
+                                double* time_us);
+
+// Async pipeline helpers (s600ops s600_stream*): enqueue several supertasks
+// back-to-back and wait once.  Streams are per-context and single-threaded;
+// do not mix synchronous SuperRun*/SuperRunMasks with an active stream (they
+// drain pending async work).
+FLAGOS_EXPORT void* SuperStreamCreate();
+FLAGOS_EXPORT void SuperStreamDestroy(void* stream);
+FLAGOS_EXPORT int SuperStreamSync(void* stream);
+FLAGOS_EXPORT int SuperRunAsync(SuperKernel* k, void* const* devs,
+                                uint64_t clean_mask, uint64_t invalidate_mask,
+                                void* stream);
+// Stream events (s600_event_*): record a point after enqueued work and wait
+// for just that point (e.g. wait P' done while A1 is still running).
+FLAGOS_EXPORT void* SuperEventCreate();
+FLAGOS_EXPORT void SuperEventDestroy(void* ev);
+FLAGOS_EXPORT int SuperEventRecord(void* ev, void* stream);
+FLAGOS_EXPORT int SuperEventSync(void* ev);
+
 // Self-contained validation: allocate BPU device buffers (at::kPrivateUse1),
 // load <dir>/in_<idx>.bin for every meta buffer that has one, run `iters`
 // times (refilling inputs between iterations), and compare the output buffers

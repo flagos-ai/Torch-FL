@@ -3514,6 +3514,136 @@ int SuperRun(SuperKernel* k, void* const* devs, double* time_us) {
             static_cast<size_t>(k->slots), k->all_mask, k->all_mask, time_us);
 }
 
+int SuperRunMasks(SuperKernel* k, void* const* devs, uint64_t clean_mask,
+                  uint64_t invalidate_mask, double* time_us) {
+  if (k == nullptr || devs == nullptr) return -1;
+  SuperRunExtExFn fn = SuperRunExtEx();
+  if (fn == nullptr) return -1;
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  return fn(RuntimeContext(), &k->kern, devs,
+            static_cast<size_t>(k->slots), clean_mask, invalidate_mask,
+            time_us);
+}
+
+namespace {
+using SuperStreamCreateFn = void* (*)(void*);
+using SuperStreamSyncFn = int (*)(void*);
+using SuperStreamDestroyFn = void (*)(void*);
+using SuperRunExtAsyncFn = int (*)(void*, const KernelDesc*, void* const*,
+                                   size_t, uint64_t, uint64_t);
+struct SuperAsyncApi {
+  SuperStreamCreateFn create = nullptr;
+  SuperStreamSyncFn sync = nullptr;
+  SuperStreamDestroyFn destroy = nullptr;
+  SuperRunExtAsyncFn run_async = nullptr;
+  bool ok = false;
+};
+using SuperEventCreateFn = void* (*)(void*);
+using SuperEventDestroyFn = void (*)(void*);
+using SuperEventRecordFn = int (*)(void*, void*);
+using SuperEventSyncFn = int (*)(void*, int);
+struct SuperEventApi {
+  SuperEventCreateFn create = nullptr;
+  SuperEventDestroyFn destroy = nullptr;
+  SuperEventRecordFn record = nullptr;
+  SuperEventSyncFn sync = nullptr;
+  bool ok = false;
+};
+const SuperEventApi& SuperEventApiGet() {
+  static const SuperEventApi api = [] {
+    SuperEventApi a;
+    void* lib = LibraryHandle();
+    if (lib != nullptr) {
+      a.create = reinterpret_cast<SuperEventCreateFn>(
+          dlsym(lib, "s600_event_create"));
+      a.destroy = reinterpret_cast<SuperEventDestroyFn>(
+          dlsym(lib, "s600_event_destroy"));
+      a.record = reinterpret_cast<SuperEventRecordFn>(
+          dlsym(lib, "s600_event_record"));
+      a.sync = reinterpret_cast<SuperEventSyncFn>(
+          dlsym(lib, "s600_event_sync"));
+      a.ok = a.create != nullptr && a.destroy != nullptr &&
+             a.record != nullptr && a.sync != nullptr;
+    }
+    return a;
+  }();
+  return api;
+}
+const SuperAsyncApi& SuperAsyncApiGet() {
+  static const SuperAsyncApi api = [] {
+    SuperAsyncApi a;
+    void* lib = LibraryHandle();
+    if (lib != nullptr) {
+      a.create = reinterpret_cast<SuperStreamCreateFn>(
+          dlsym(lib, "s600_stream_create"));
+      a.sync = reinterpret_cast<SuperStreamSyncFn>(
+          dlsym(lib, "s600_stream_sync"));
+      a.destroy = reinterpret_cast<SuperStreamDestroyFn>(
+          dlsym(lib, "s600_stream_destroy"));
+      a.run_async = reinterpret_cast<SuperRunExtAsyncFn>(
+          dlsym(lib, "s600_run_ext_async"));
+      a.ok = a.create != nullptr && a.sync != nullptr &&
+             a.destroy != nullptr && a.run_async != nullptr;
+    }
+    return a;
+  }();
+  return api;
+}
+}  // namespace
+
+void* SuperStreamCreate() {
+  const SuperAsyncApi& a = SuperAsyncApiGet();
+  if (!a.ok) return nullptr;
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  return a.create(RuntimeContext());
+}
+void SuperStreamDestroy(void* stream) {
+  const SuperAsyncApi& a = SuperAsyncApiGet();
+  if (!a.ok || stream == nullptr) return;
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  a.destroy(stream);
+}
+int SuperStreamSync(void* stream) {
+  const SuperAsyncApi& a = SuperAsyncApiGet();
+  if (!a.ok || stream == nullptr) return -1;
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  return a.sync(stream);
+}
+int SuperRunAsync(SuperKernel* k, void* const* devs, uint64_t clean_mask,
+                  uint64_t invalidate_mask, void* stream) {
+  if (k == nullptr || devs == nullptr || stream == nullptr) return -1;
+  const SuperAsyncApi& a = SuperAsyncApiGet();
+  if (!a.ok) return -1;
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  return a.run_async(stream, &k->kern, devs, static_cast<size_t>(k->slots),
+                     clean_mask, invalidate_mask);
+}
+
+void* SuperEventCreate() {
+  const SuperEventApi& e = SuperEventApiGet();
+  if (!e.ok) return nullptr;
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  return e.create(RuntimeContext());
+}
+void SuperEventDestroy(void* ev) {
+  const SuperEventApi& e = SuperEventApiGet();
+  if (!e.ok || ev == nullptr) return;
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  e.destroy(ev);
+}
+int SuperEventRecord(void* ev, void* stream) {
+  const SuperEventApi& e = SuperEventApiGet();
+  if (!e.ok || ev == nullptr || stream == nullptr) return -1;
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  return e.record(ev, stream);
+}
+int SuperEventSync(void* ev) {
+  const SuperEventApi& e = SuperEventApiGet();
+  if (!e.ok || ev == nullptr) return -1;
+  std::lock_guard<std::recursive_mutex> lock(RuntimeMutex());
+  return e.sync(ev, -1);
+}
+
 std::string SuperDescribe(const SuperKernel* k) {
   if (k == nullptr) return "";
   std::string s;
