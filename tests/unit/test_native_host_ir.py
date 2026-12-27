@@ -240,6 +240,13 @@ class DeviceIndex(torch.nn.Module):
         return device.index
 
 
+class OptionalDtypeTo(torch.nn.Module):
+    def forward(
+        self, value: torch.Tensor, dtype: Optional[torch.dtype], copy: bool
+    ) -> torch.Tensor:
+        return value.to(dtype, non_blocking=True, copy=copy)
+
+
 def appended_shape(value, width):
     return torch.empty((*value.shape, width), device=value.device, dtype=value.dtype)
 
@@ -438,6 +445,7 @@ PROGRAMS = (
     ChannelsLast,
     TensorTruth,
     DeviceIndex,
+    OptionalDtypeTo,
 )
 
 
@@ -1090,6 +1098,23 @@ def test_dtype_view_preserves_storage_and_dtype(compiled_hosts, dtype):
     assert actual.untyped_storage().data_ptr() == value.untyped_storage().data_ptr()
     with pytest.raises(RuntimeError, match="stride.*1"):
         compiled_hosts.DtypeView(value.as_strided((3, 2), (4, 2)))
+
+
+@pytest.mark.parametrize("dtype", [None, torch.float32, torch.float64])
+@pytest.mark.parametrize("copy", [False, True])
+def test_optional_dtype_to_preserves_copy_semantics(compiled_hosts, dtype, copy):
+    value = torch.arange(12, dtype=torch.float32).view(3, 4).t()
+    code = None
+    if dtype is not None:
+        code = torch.jit.CompilationUnit(
+            "def code(x: Tensor) -> int:\n    return x.dtype\n"
+        ).code(torch.empty(0, dtype=dtype))
+    actual = compiled_hosts.OptionalDtypeTo(value, code, copy)
+    expected = value.to(dtype=dtype, non_blocking=True, copy=copy)
+    torch.testing.assert_close(actual, expected, check_stride=True)
+    assert (actual.data_ptr() == value.data_ptr()) == (
+        expected.data_ptr() == value.data_ptr()
+    )
 
 
 @pytest.mark.parametrize(
