@@ -116,8 +116,18 @@ Logging and tracing. None of these changes routing.
 | Variable | Scope | Default | Purpose |
 |----------|-------|---------|---------|
 | `FLAGOS_LOG` | Runtime | No default (all off) | Comma-separated stderr diagnostics: `dispatch` (backend chosen per operator), `fallback` (each `cpu_fallback` dispatch), `op_cache` (Ascend operator-cache hit/miss statistics). An entry naming none of the three is reported once per process rather than silently ignored |
+| `FLAGOS_ROUTE_STATS` | Runtime | `0` (off) | Count host returns and errors in the shared dispatcher and boxed CPU fallback. Set before import. Read with `torch.ops.flagos.route_stats()` or take and clear the process-wide snapshot with `torch.ops.flagos.route_stats(True)`. |
 | `FLAGOS_TRACE` | Runtime | `0` (off) | Verbose logging in the device profiler shim compiled into this build. One switch covers every accelerator: exactly one device tracer is compiled per build, so the name is never ambiguous |
 | `FLAGOS_TRACER_LIBRARY` | Runtime | Auto-discovered | Override the tracer library the profiler shim `dlopen`s, when the default path does not match the installed driver |
+
+Counters group completed calls by operator overload, requested backend, effective
+backend, final selection reason and outcome, separated by `|`. A blocked call
+has no effective backend (`none`). The boxed catch-all reports `unregistered`
+without consulting the configuration. Counts include nested calls across threads
+and devices. They exclude pointer lookups, kernels that bypass the dispatcher,
+and asynchronous device errors after a host return. To collect evidence for
+[scripts/tools/route_support.py](../../scripts/tools/route_support.py), isolate
+one case and device per snapshot, synchronize and check the result separately.
 
 ### Vendor runtime libraries
 

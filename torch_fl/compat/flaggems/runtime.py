@@ -173,6 +173,7 @@ def configure_vendor(accelerator: str, flagos) -> None:
         # PrivateUse1 RNG stays in place.
         from torch_fl.accelerator.kunlunxin._klx_compat import (
             install_klx_cuda_shim,
+            patch_klx_addmm_launch,
             patch_klx_flag_gems_device_name,
             restore_klx_torch_randperm,
         )
@@ -183,11 +184,7 @@ def configure_vendor(accelerator: str, flagos) -> None:
         except Exception:
             pass
         else:
-            # Device init may have run while FlagGems was still registering
-            # the vendor ops. Bind the final addmm entry after import, too.
-            from .kunlunxin_addmm import patch_addmm
-
-            patch_addmm()
+            patch_klx_addmm_launch()
             try:
                 patch_klx_flag_gems_device_name()
             except Exception:
@@ -339,6 +336,11 @@ def configure_vendor(accelerator: str, flagos) -> None:
                 patch_iluvatar_flag_gems_device_name()
             except Exception:
                 pass
+            from torch_fl.compile.iluvatar_masked_reductions import (
+                patch_iluvatar_masked_reductions,
+            )
+
+            patch_iluvatar_masked_reductions()
         return
 
     # --- Generic NVIDIA CUDA branch (default) ---
@@ -651,7 +653,3 @@ def prepare_launches(accelerator: str) -> None:
     # op goes through, so they have to be in place before the first one runs.
     # See the function for the measurement.
     launch.patch_pointwise_dispatch(accelerator)
-    if accelerator == "kunlunxin":
-        from .kunlunxin_addmm import patch_addmm
-
-        patch_addmm()

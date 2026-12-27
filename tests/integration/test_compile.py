@@ -237,6 +237,151 @@ def test_metax_compiled_bf16_intermediate_rounding(device):
 
 
 @metax_only
+@pytest.mark.parametrize("shared", [True, False], ids=["shared", "strided"])
+def test_metax_compiled_sdpa_transpose(device, shared):
+    """Reuse compiled attention across sequence lengths without losing layout."""
+
+    def attention(q, k, v):
+        out = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        return out.transpose(1, 2).contiguous()
+
+    compiled = torch.compile(attention, backend="flagos", fullgraph=True)
+    generator = torch.Generator().manual_seed(662)
+    for length in (280, 246, 280):
+        if shared:
+            q = torch.randn(
+                1, 16, length, 64, generator=generator, dtype=torch.bfloat16
+            )
+            inputs = (q.to(device),) * 3
+            host = (q,) * 3
+        else:
+            packed = torch.randn(
+                1, length, 3, 16, 64, generator=generator, dtype=torch.bfloat16
+            )
+            inputs = packed.to(device).transpose(1, 3).unbind(2)
+            host = packed.transpose(1, 3).unbind(2)
+            assert all(not t.is_contiguous() for t in inputs)
+
+        expected = attention(*(t.float() for t in host))
+        eager = attention(*inputs)
+        actual = compiled(*inputs)
+        assert_on_flagos(actual)
+        assert actual.device == inputs[0].device
+        assert actual.dtype == torch.bfloat16
+        assert actual.is_contiguous()
+        result = actual.cpu()
+        torch.testing.assert_close(result.float(), expected, rtol=0.01, atol=0.003)
+        torch.testing.assert_close(result, eager.cpu(), rtol=0.02, atol=0.016)
+
+
+@metax_only
+def test_metax_compiled_bf16_rotary_parts(device):
+    from tests.integration.common._rotary import check_rotary_parts, rotary_parts
+
+    compiled = torch.compile(rotary_parts, backend="flagos", fullgraph=True)
+    for length in (237, 242, 237):
+        check_rotary_parts(compiled, length, device)
+
+
+@metax_only
+def test_metax_rotary_cat_scope(device):
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from torch_fl.compile.metax_lowering import MetaXPrecisionPass, _rotary_cat
+
+    # A 32-wide tile can hide the bad broadcast. Check the chosen lowering
+    # independently of the tile selected by the autotuner.
+    def uses_rotary_cat(fn, x):
+        graph = make_fx(fn)(x, x.clone()).graph
+        MetaXPrecisionPass()(graph)
+        return any(node.target is _rotary_cat for node in graph.nodes)
+
+    def rotate(x, other):
+        return torch.cat((-x[..., 32:], x[..., :32]), dim=-1)
+
+    x = torch.ones(1, 2, 1, 64, device=device, dtype=torch.bfloat16)
+    assert uses_rotary_cat(rotate, x)
+    assert not uses_rotary_cat(rotate, x.float())
+    assert not uses_rotary_cat(rotate, x.cpu())
+    for excluded in (
+        lambda x, y: torch.cat((-x[..., 32:], y[..., :32]), dim=-1),
+        lambda x, y: torch.cat((-x[..., 32:], x[..., :31]), dim=-1),
+        lambda x, y: torch.cat((-x[..., 32:], x[..., :32]), dim=0),
+        lambda x, y: torch.cat((x[..., 32:], x[..., :32]), dim=-1),
+    ):
+        assert not uses_rotary_cat(excluded, x)
+
+
+@metax_only
+def test_metax_compiled_patch_projection_bias(device):
+    from tests.integration.common._patch_projection import bf16_patch_projection
+
+    def project(x, w, b):
+        return torch.nn.functional.conv3d(x, w, b, stride=(2, 16, 16))
+
+    compiled = torch.compile(project, backend="flagos", fullgraph=True)
+    for count in (2, 5):
+        args, expected = bf16_patch_projection(count, device)
+        result = compiled(*args)
+        assert_on_flagos(result)
+        assert result.device == args[0].device
+        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+        torch.testing.assert_close(result.cpu(), project(*args).cpu(), rtol=0, atol=0)
+
+
+@metax_only
+def test_metax_dynamic_tiling_options(monkeypatch):
+    from torch._inductor import config
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+    from torch_fl.compile.inductor_backend import flagos_compile_backend
+
+    gm = torch.fx.symbolic_trace(lambda x: x + 1)
+    key = "triton.coalesce_tiling_analysis"
+    original = config.triton.coalesce_tiling_analysis
+    captured = []
+
+    def capture(graph, inputs, *, config_patches):
+        captured.append(config_patches)
+        return graph.forward
+
+    monkeypatch.setattr("torch._inductor.compile_fx.compile_fx", capture)
+    symbol = ShapeEnv().create_unbacked_symint()
+    flagos_compile_backend(gm, [torch.ones(1)])
+    flagos_compile_backend(gm, [symbol])
+    flagos_compile_backend(gm, [symbol], options={key: True})
+    flagos_compile_backend(gm, [torch.ones(1)], dynamic=True)
+    default = None if _platform.build_info().native_hosts else False
+    assert [patch.get(key) for patch in captured] == [None, default, True, default]
+    assert config.triton.coalesce_tiling_analysis is original
+
+
+@metax_only
+def test_metax_patch_projection_preserves_compiler_options():
+    from torch._inductor import config
+
+    from torch_fl.compile.metax_lowering import configure_metax_precision
+
+    graph = torch.fx.Graph()
+    args = [graph.placeholder(name) for name in ("x", "w", "b")]
+    graph.output(graph.call_function(torch.conv3d, tuple(args)))
+    gm = torch.fx.GraphModule({}, graph)
+
+    disabled = {"emulate_precision_casts": False}
+    configure_metax_precision(gm, disabled)
+    assert "post_grad_custom_post_pass" not in disabled
+    custom = {"emulate_precision_casts": True, "post_grad_custom_post_pass": None}
+    configure_metax_precision(gm, custom)
+    assert custom["post_grad_custom_post_pass"] is None
+
+    defaults = {"emulate_precision_casts": True}
+    with config.patch(post_grad_custom_post_pass=lambda graph: None):
+        configure_metax_precision(gm, defaults)
+        assert "post_grad_custom_post_pass" not in defaults
+    configure_metax_precision(gm, defaults)
+    assert defaults["post_grad_custom_post_pass"].uuid()
+
+
+@metax_only
 def test_metax_compiled_vision_segment_lengths(device):
     def lengths(grid):
         areas = grid[:, 1] * grid[:, 2]

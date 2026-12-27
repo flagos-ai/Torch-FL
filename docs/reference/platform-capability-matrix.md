@@ -17,7 +17,7 @@ when a platform gains or loses one.
 | `nvidia` | FlagGems-primary on CUDA | `nvidia` | FlagGems, optional native precision | `nvidia` | 2035 | yes |
 | `thead` | FlagGems-primary on the PPU runtime | `nvidia` | FlagGems | `thead` | 2045 | yes |
 | `metax` | FlagGems-primary on MACA | `metax` | FlagGems, optional AOT native hosts | `metax` | 2045 | yes |
-| `hygon` | FlagGems-primary on DTK | `nvidia` (+ DTK-core shim) | FlagGems, optional AOT native hosts | `hygon` | 2045 | yes |
+| `hygon` | FlagGems and DTK rocFFT | `nvidia` (+ DTK-core shim) | `hygon` (rocFFT), FlagGems, optional AOT native hosts | `hygon` | 2045 | yes |
 | `kunlunxin` | vendor-native (xdnn op library) | `kunlunxin` | `kunlunxin` | `kunlunxin` (FlagGems shim only) | 2045 | yes |
 | `ascend` | vendor-native (ACLNN) | `ascend` | `ascend` | `ascend` | 2045 | yes |
 | `enflame` | vendor-native (topsaten) | `enflame` | `enflame` | `enflame` | 2045 | yes |
@@ -188,5 +188,5 @@ Authoritative membership of the three per-platform trees. Machine-checked
 against `os.listdir` by `tests/unit/test_platform_capability_matrix.py`.
 
 - `csrc/runtime/accelerator/`: apple, ascend, bpu, cambricon, enflame, hygon, iluvatar, kunlunxin, metax, mthreads, nvidia, tsingmicro
-- `csrc/aten/backends/`: apple, ascend, bpu, cambricon, enflame, flagos, iluvatar, kunlunxin, metax, mthreads, soft_lowp, tsingmicro
+- `csrc/aten/backends/`: apple, ascend, bpu, cambricon, enflame, flagos, hygon, iluvatar, kunlunxin, metax, mthreads, soft_lowp, tsingmicro
 - `torch_fl/accelerator/`: apple, ascend, bpu, cambricon, enflame, hygon, iluvatar, kunlunxin, metax, mthreads, nvidia, thead, tsingmicro

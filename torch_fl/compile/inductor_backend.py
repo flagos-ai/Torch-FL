@@ -103,11 +103,16 @@ def _patch_native_cuda_probe() -> None:
 
     Save the binding in ``torch.cuda._flagos_original_is_available`` for
     diagnostics. The CUDA alias captures the runtime probe earlier, immediately
-    after vendor preparation.
+    after vendor preparation. An explicit MUSA alias opt-out keeps the public
+    CUDA probe tied to the CUDA runtime.
     """
     from torch_fl.compile.device_interface import is_native_accelerator
 
     if not is_native_accelerator():
+        return
+    if _platform.build_info().platform == "musa" and not _env.flag(
+        "FLAGOS_ALIAS_CUDA", True
+    ):
         return
     if getattr(torch.cuda, "_flagos_native_patched", False):
         return
@@ -662,6 +667,21 @@ def flagos_compile_backend(
     # answer True and the device interface must be resolvable before the
     # codegen backend registration reads them.
     register_inductor_device()
+
+    build = _platform.build_info()
+    if build.platform == "metax" and not build.native_hosts:
+        from torch._inductor import config
+
+        from torch_fl.compile.metax_lowering import configure_metax_precision
+
+        # Dynamo adds SymInt inputs when it generalizes a second sequence
+        # length, even with dynamic=None. Inductor's coalescing analysis can
+        # spend minutes simplifying those sizes before rejecting them (#662).
+        if (
+            dynamic or any(isinstance(x, torch.SymInt) for x in example_inputs)
+        ) and hasattr(config.triton, "coalesce_tiling_analysis"):
+            config_patches.setdefault("triton.coalesce_tiling_analysis", False)
+        configure_metax_precision(gm, config_patches)
 
     # Hand the graph to inductor untouched -- it is on flagos and stays there.
     try:

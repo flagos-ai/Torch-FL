@@ -129,6 +129,14 @@ contiguous BF16 cosine and sine tensors of shape
 even. The result has the input's shape and dtype. The operator can be called
 from an ACLGraph capture.
 
+## Native Host lock buffers in ACLGraph
+
+For FlagGems Native Host kernels that use locks, ACLGraph records a device
+fill on the kernel stream so each replay starts with fresh locks. The
+64-bit `lock_init_value` must consist of eight identical bytes, such as
+`0` or `-1`. Other values, such as `1`, work in eager mode but are rejected
+during capture rather than truncated to a single byte.
+
 ## Testing
 
 Run the Ascend operator suite:

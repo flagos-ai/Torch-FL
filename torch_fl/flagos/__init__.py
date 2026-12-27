@@ -182,7 +182,15 @@ def _lazy_init():
     from ..compat.cuda import is_active
     from ..compat.flaggems.runtime import initialize
 
-    initialize(build_info().vendor, is_active())
+    vendor = build_info().vendor
+    if vendor == "ascend":
+        # The first device operation can be the first import of FlagGems.
+        from .._cann_version import ascend_registrations
+
+        with ascend_registrations(torch):
+            initialize(vendor, is_active())
+    else:
+        initialize(vendor, is_active())
 
     # Advanced indexing on this device takes the C++ dispatcher and needs no
     # Python patch here. `index.Tensor` is registered on PrivateUse1 from

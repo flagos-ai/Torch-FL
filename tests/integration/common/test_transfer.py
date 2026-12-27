@@ -134,6 +134,26 @@ def test_non_contiguous_source_round_trip():
     torch.testing.assert_close(device.cpu(), transposed_cpu)
 
 
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("step", [1, 2])
+def test_to_copy_bool_preserves_nonzero_fractions(step):
+    # The rank-one input from #778 exercises a different copy specialization
+    # from the transposed matrices below. Give gaps the opposite truth value.
+    host = torch.tensor([-0.5, -0.125, 0.0, 0.125, 0.5, 1.0], dtype=torch.float32)
+    storage = torch.empty(host.numel() * step, dtype=host.dtype)
+    storage[::step] = host
+    if step == 2:
+        storage[1::2] = host == 0
+    source = storage.to(DEVICE)[::step]
+    assert source.device == torch.device(DEVICE)
+    assert source.stride() == (step,)
+    result = torch.ops.aten._to_copy.default(source, dtype=torch.bool)
+    assert result.device == source.device
+    assert result.dtype == torch.bool
+    assert result.shape == host.shape
+    torch.testing.assert_close(result.cpu().view(torch.uint8), (host != 0).byte())
+
+
 def _check_to_bool_copy(cpu):
     storage = torch.cat((torch.zeros_like(cpu[:1]), cpu), dim=0)
     cpu_view = storage[1:].t()

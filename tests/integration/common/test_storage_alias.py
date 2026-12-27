@@ -44,6 +44,16 @@ def test_shared_views_and_strided_out(stop):
     _check_view(base, host)
 
 
+def test_zeros_like_preserves_dense_transpose_by_default():
+    host = torch.arange(64, dtype=torch.float32).reshape(4, 16)
+    view = host.to(DEVICE).t()
+    _check_view(torch.zeros_like(view), torch.zeros_like(host.t()))
+    _check_view(
+        torch.zeros_like(view, memory_format=torch.contiguous_format),
+        torch.zeros_like(host.t(), memory_format=torch.contiguous_format),
+    )
+
+
 def test_view_keeps_storage_alive_until_last_reference():
     host = torch.arange(24, dtype=torch.float32).reshape(4, 6)
     base = host.to(DEVICE)

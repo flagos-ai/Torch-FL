@@ -356,6 +356,7 @@
     "dcu": {
       "vendor": "hygon",
       "registration": {
+        "vendor": "generated/register_hygon.inc",
         "flaggems": "generated/register_flaggems_hygon.inc",
         "native_host": "generated/register_native_vendor_hygon.inc;generated/register_flaggems_hygon_native_host.inc"
       },

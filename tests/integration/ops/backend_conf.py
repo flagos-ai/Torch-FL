@@ -124,22 +124,6 @@ def routed_backend_or_none(op: str, *, dtype: str | None = None) -> str | None:
     return None if backend == "none" else _LOG_NAME.get(backend, backend)
 
 
-def assert_flaggems_override(op, run, result):
-    """Check override dispatch or explicit rejection on vendor-only routes."""
-    route = routed_backend_or_none(op)
-    if route == "mps" or (
-        op == "embedding_dense_backward" and route in {"gcu", "ascend"}
-    ):
-        assert result.returncode != 0, result.stderr
-        assert f"{op}: backend not registered" in result.stderr, result.stderr
-        native = run({"FLAGOS_LOG": "dispatch"})
-        assert native.returncode == 0, native.stderr
-        assert f"[flagos dispatch] {op} -> {route}" in native.stderr, native.stderr
-        return
-    assert result.returncode == 0, result.stderr
-    assert f"[flagos dispatch] {op} -> flagos_python" in result.stderr, result.stderr
-
-
 def dispatched_to_mps(source: str) -> int:
     """How many times ``source`` logged ``-> mps``, run in a fresh interpreter.
 
@@ -318,3 +302,26 @@ def _effective_route(op: str, dtype: str | None) -> str:
 def route_is_served(op: str, *, dtype: str | None = None) -> bool:
     """Return whether this wheel can serve the base or input-dtype route."""
     return _backend_is_built(_effective_route(op, dtype))
+
+
+def assert_flaggems_python_override(op: str, run) -> None:
+    """Check an explicit override and the native route on vendor-only Metal."""
+    key = "FLAGOS_OP_" + op.replace(".", "__")
+    forced = run({"FLAGOS_LOG": "dispatch", key: "flaggems_python"}, check=False)
+    if torch_fl._platform.build_info().vendor == "apple" and not _backend_is_built(
+        "flaggems"
+    ):
+        assert route_is_served(op) and routed_backend_or_none(op) == "mps"
+        expected = (
+            f"RuntimeError: {op}: backend not registered "
+            "(the 'flaggems' kernel set was not compiled into this wheel)"
+        )
+        assert forced.returncode == 1, forced.stderr
+        assert expected in forced.stderr.splitlines(), forced.stderr
+        native = run({"FLAGOS_LOG": "dispatch"}, check=False)
+        assert native.returncode == 0, native.stderr
+        assert f"[flagos dispatch] {op} -> mps" in native.stderr, native.stderr
+        return
+
+    assert forced.returncode == 0, forced.stderr
+    assert f"[flagos dispatch] {op} -> flagos_python" in forced.stderr, forced.stderr
