@@ -31,6 +31,26 @@ pytestmark = [
 ]
 
 
+def _compiler_report(root):
+    """Surface isolated worker failures before the temporary cache disappears."""
+    reports = []
+    for request in sorted(Path(root).glob("*/request.json")):
+        spec = json.loads(request.read_text())
+        directory = request.parent
+        name = f"{spec['module']}.{spec['name']}"
+        if (directory / "artifact.json").exists():
+            name += " (compiled)"
+        reports.append(name)
+        for filename in ("admission_failure.txt", "failure.txt", "compile.log"):
+            path = directory / filename
+            if path.is_file() and path.stat().st_size:
+                with path.open("rb") as stream:
+                    stream.seek(max(0, path.stat().st_size - 2500))
+                    reports.append(stream.read().decode(errors="replace"))
+                break
+    return "\n".join(reports) or "No host program requests recorded"
+
+
 @pytest.fixture(scope="module")
 def compiled_mul(tmp_path_factory):
     directory = tmp_path_factory.mktemp("native-host")
@@ -156,19 +176,28 @@ def test_native_slice_returns_a_fresh_view(compiled_mul):
     try:
         with torch.no_grad():
             x = torch.randn(7, 128).to("flagos:0")
-            x[:]
-            before = torch.ops.flagos.host_program_stats()[2]
-            view = x[:]
-            assert torch.ops.flagos.host_program_stats()[2] == before + 1
-            assert view._cdata != x._cdata
-            assert torch._C._is_alias_of(view, x)
-            assert view.size() == x.size()
-            assert view.stride() == x.stride()
-            assert view.storage_offset() == x.storage_offset()
+            # Plain slicing is an ATen view, outside the FlagGems observer.
+            # Trace its full-range narrow equivalent through the compiler ABI.
+            eager = x[:]
+            key = "test_full_slice_7x128"
+            host_compiler._observe(key, torch.narrow, (x, 0, 0, x.size(0)), {}, 1)
             host_compiler._mode = "load"
+            before = torch.ops.flagos.host_program_stats()[2]
+            try:
+                (compiled,) = torch.ops.flagos.host_program_run(key, [x])
+            except RuntimeError as error:
+                raise AssertionError(_compiler_report(host_compiler._root)) from error
+            assert torch.ops.flagos.host_program_stats()[2] == before + 1
+            for view in (eager, compiled):
+                assert view._cdata != x._cdata
+                assert torch._C._is_alias_of(view, x)
+                assert view.size() == x.size()
+                assert view.stride() == x.stride()
+                assert view.storage_offset() == x.storage_offset()
             x.add_(1)
-            torch.testing.assert_close(view.cpu(), x.cpu())
-            assert view._version == x._version
+            for view in (eager, compiled):
+                torch.testing.assert_close(view.cpu(), x.cpu())
+                assert view._version == x._version
     finally:
         host_compiler._mode = "load"
 
@@ -185,7 +214,9 @@ def test_collect_then_compile_admits_the_recorded_call(compiled_mul, tmp_path):
             assert not list(tmp_path.glob("*/artifact.json"))
             host_compiler.enable(tmp_path, mode="compile")
             torch.neg(x)
-            assert len(list(tmp_path.glob("*/artifact.json"))) == 1
+            assert len(list(tmp_path.glob("*/artifact.json"))) == 1, _compiler_report(
+                tmp_path
+            )
             before = torch.ops.flagos.host_program_stats()[2]
             result = torch.neg(x)
             assert torch.ops.flagos.host_program_stats()[2] == before + 1

@@ -29,7 +29,7 @@ check, so all of them are pinned off hardware:
 * the boundary -- the limit is exclusive, because an ask that lands exactly on it
   compiles and then fails at launch, so ``<=`` would keep handing out a config
   that cannot run;
-* when the repair fires, which is only after a refusal: prefitting was measured on
+* when the repair fires, including the narrow-matrix exception: prefitting was measured on
   S5000 to cost 5.9x to 6.2x on float64 shapes with a narrow N, where the declared
   space runs unaltered (the numbers are in the module under test);
 * the wrapper's bookkeeping, which has to hand the declared space back and drop
@@ -312,6 +312,29 @@ def test_a_launch_the_device_takes_is_never_refitted(monkeypatch, fitted_tuner):
     ] == [[5, 4]]
     assert tuner.configs is declared
     assert asked == []
+
+
+@pytest.mark.parametrize(
+    "shape,fp64,expected",
+    [
+        ((97, 99, 95), True, [3]),
+        ((33, 33, 33), True, [3]),
+        ((32, 64, 64), True, [5, 4]),
+        ((64, 32, 64), True, [5, 4]),
+        ((64, 64, 32), True, [5, 4]),
+        ((64, 64, 64), False, [5, 4]),
+    ],
+)
+def test_mm_space_before_first_benchmark(fitted_tuner, shape, fp64, expected):
+    # A tuner that handles rejected candidates internally never raises.
+    tuner = fitted_tuner.LibTuner()
+    tuner.arg_names = ["A", "B", "C", "M", "N", "K"]
+    declared = _mm_space()
+    tuner.configs = declared
+    value = torch.empty(1, dtype=torch.float64 if fp64 else torch.float32)
+    assert tuner.run(value, value, value, *shape, IS_FP64=fp64) == "ran"
+    assert [[c.num_stages for c in run] for run in tuner.attempts] == [expected]
+    assert tuner.configs is declared
 
 
 def test_a_refused_launch_is_retried_with_a_fitting_space(fitted_tuner):

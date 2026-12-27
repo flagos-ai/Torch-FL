@@ -92,8 +92,21 @@ struct EnqueueCounts {
   uint64_t python = 0;
 };
 
+using RuntimeEnqueueCount = uint64_t (*)();
+RuntimeEnqueueCount aclnn_enqueue_count = nullptr;
+RuntimeEnqueueCount topsaten_enqueue_count = nullptr;
+
 std::unordered_map<std::string, EnqueueCounts> EnqueuesByKernel() {
   std::unordered_map<std::string, EnqueueCounts> counts;
+  // SDK submissions bypass the Triton launcher and its per-kernel counters.
+  if (aclnn_enqueue_count) {
+    const auto n = aclnn_enqueue_count();
+    if (n) counts["ascend.aclnn"].native = n;
+  }
+  if (topsaten_enqueue_count) {
+    const auto n = topsaten_enqueue_count();
+    if (n) counts["enflame.topsaten"].native = n;
+  }
   std::lock_guard<std::mutex> lock(enqueue_counter_mutex);
   for (const auto& counter : EnqueueCounters()) {
     const auto native = counter->native.load(std::memory_order_relaxed);
@@ -1555,7 +1568,12 @@ class PointwiseSpec {
   }
   py::object Prepare(py::tuple args, py::dict kwargs, int device, py::object owner = py::none()) {
     if (args.size() != inputs_.size()) return py::none();
-    if (IsCapturing(Stream(device))) return py::none();
+    // A warmed Hygon pointwise call can allocate outputs in the active graph pool.
+    const auto stream = Stream(device);
+    const bool capturing = IsCapturing(stream);
+    if (capturing && (owner.is_none() || std::string_view(Backend().vendor) != "hygon" ||
+                      !HasActiveGraphPool(device, stream)))
+      return py::none();
     std::vector<py::object> outputs(keys_.size(), py::none());
     std::vector<py::object> tensors;
     for (size_t i = 0; i < keys_.size(); ++i) {
@@ -1650,6 +1668,7 @@ class PointwiseSpec {
         if (found != dtypes_.end())
           dtype = found->second;
         else {
+          TORCH_CHECK(!capturing, "Warm the Native Host pointwise dtype before HIPGraph capture");
           py::dict options;
           options["type_promotion"] = rule[rule.size() - 1];
           auto result = py::cast<py::tuple>(promotion_(*promote, **options));
@@ -2924,6 +2943,10 @@ PYBIND11_MODULE(_launcher, module) {
     if (!library) throw std::runtime_error(dlerror());
     current_stream = reinterpret_cast<CurrentStream>(dlsym(library, "GetCurrentStreamForDevice"));
     if (!current_stream) throw std::runtime_error("missing FlagOS stream provider");
+    aclnn_enqueue_count = reinterpret_cast<RuntimeEnqueueCount>(
+        dlsym(library, "FlagosAscendAclnnEnqueueCount"));
+    topsaten_enqueue_count = reinterpret_cast<RuntimeEnqueueCount>(
+        dlsym(library, "FlagosEnflameTopsatenEnqueueCount"));
   });
   module.def("current_stream", &Stream);
   module.def("enqueue_stats", &EnqueueStats);

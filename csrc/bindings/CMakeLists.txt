@@ -26,11 +26,11 @@ endif()
 
 if(_flagos_is_cuda)
   # Runtime target defines do not propagate to these Python bindings. Expose
-  # the native registry to the CPU-Torch CUDA shim on this build only.
-  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_NVIDIA_STREAM=1)
+  # native device and stream queries to the CPU-Torch CUDA shim.
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_NVIDIA_BINDINGS=1)
 endif()
 
-if(FLAGOS_NATIVE_HOSTS AND (_flagos_is_cuda OR _flagos_is_ppu))
+if(FLAGOS_NATIVE_HOSTS AND (_flagos_is_cuda OR _flagos_is_ppu OR _flagos_is_dcu))
   target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_NATIVE_CUDA_GRAPHS=1)
 endif()
 
@@ -44,6 +44,14 @@ if(FLAGOS_ACCELERATOR STREQUAL "bpu")
   # binding has to be gated on the same switch or every non-BPU build fails to
   # link with `symbol not found in flat namespace '_Borrow'`.
   target_compile_definitions(${LIBRARY_NAME} PRIVATE USE_BPU=1)
+elseif(FLAGOS_ACCELERATOR STREQUAL "dcu")
+  target_sources(${LIBRARY_NAME} PRIVATE hygon_ipc.cc)
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE FLAGOS_HYGON_IPC=1)
+  set_source_files_properties(hygon_ipc.cc PROPERTIES COMPILE_DEFINITIONS "__HIP_PLATFORM_AMD__=1")
+  target_include_directories(${LIBRARY_NAME} PRIVATE "${ROCM_PATH}/include" "${ROCM_PATH}/hip/include")
+  find_library(FLAGOS_HIP_IPC_LIBRARY NAMES galaxyhip amdhip64
+      HINTS "${ROCM_PATH}/lib" "${ROCM_PATH}/hip/lib" "${ROCM_PATH}/lib64" REQUIRED)
+  target_link_libraries(${LIBRARY_NAME} PRIVATE "${FLAGOS_HIP_IPC_LIBRARY}")
 elseif(FLAGOS_ACCELERATOR STREQUAL "metax")
   # maca torch headers are gated on USE_MACA (see csrc/CMakeLists.txt).
   target_compile_definitions(${LIBRARY_NAME} PRIVATE USE_MACA=1)

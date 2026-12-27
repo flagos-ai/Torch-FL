@@ -269,6 +269,30 @@ _OOB_TYPE_DIVERGENT = frozenset(
 )
 
 
+@pytest.mark.dcu
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_vector_index_reports_bad_lane_and_recovers(dtype):
+    source = torch.arange(17).to(DEVICE)
+    positions = torch.zeros(2049, dtype=dtype)
+    for bad in [17, -18]:
+        positions[-1] = bad
+        with pytest.raises(IndexError):
+            source[positions.to(DEVICE)]
+    positions[-1] = -1
+    with pytest.raises(IndexError):
+        source.index_select(0, positions.to(DEVICE))
+    torch.testing.assert_close(
+        source[positions.to(DEVICE)].cpu(), torch.arange(17)[positions]
+    )
+
+
+@pytest.mark.dcu
+def test_matrix_selection_checks_indices_with_an_empty_outer_axis():
+    source = torch.empty(0, 3, device=DEVICE)
+    with pytest.raises(IndexError):
+        source.index_select(1, torch.tensor([3]).to(DEVICE))
+
+
 class TestIndexValueBounds:
     """An out-of-range index *value* has to raise, not address memory.
 
