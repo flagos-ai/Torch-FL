@@ -791,11 +791,6 @@ def patch_torch_cuda_for_metax():
     # The public backend is flagos. Keep its seed/state API synchronized with
     # the CUDA-shaped Philox generators required by the MetaX FlagGems path.
     if _flagos is not None:
-        from torch_fl.accelerator.nvidia._cuda_compat import (
-            _get_flagos_generator_state,
-            _set_flagos_generator_state,
-        )
-
         native_manual_seed = _flagos.manual_seed
         native_manual_seed_all = _flagos.manual_seed_all
 
@@ -808,10 +803,18 @@ def patch_torch_cuda_for_metax():
             _manual_seed_all(seed)
 
         def _flagos_get_rng_state(device="flagos"):
+            from torch_fl.accelerator.nvidia._cuda_compat import (
+                _get_flagos_generator_state,
+            )
+
             idx = _resolve_rng_device_index(device, _current_device, _rng_device_count)
             return _get_flagos_generator_state(idx, _get_cuda_generator(idx))
 
         def _flagos_set_rng_state(state, device="flagos"):
+            from torch_fl.accelerator.nvidia._cuda_compat import (
+                _set_flagos_generator_state,
+            )
+
             idx = _resolve_rng_device_index(device, _current_device, _rng_device_count)
             _set_flagos_generator_state(idx, _get_cuda_generator(idx), state)
 

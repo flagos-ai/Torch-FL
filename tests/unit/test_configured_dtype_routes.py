@@ -17,6 +17,12 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = r"""
 #include "aten/dispatcher.h"
 #include "aten/fallback.h"
+#include "runtime/generator.h"
+// The CPU-only route probe has no accelerator generator. Fail on any draw.
+uint64_t c10::flagos::ReserveSeed(
+    const std::optional<at::Generator>&, c10::DeviceIndex) {
+  TORCH_CHECK(false, "unexpected RNG use in the route probe");
+}
 #ifdef USE_ASCEND
 #include "runtime/allocator/acl_graph_allocations.h"
 // The policy probe links no graph runtime and never enters capture.
