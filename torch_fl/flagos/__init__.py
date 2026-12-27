@@ -337,10 +337,7 @@ class Stream(torch.cuda.Stream):
                     _platform() in {"dcu", "metax", "musa"}
                     and hasattr(_C, "_get_native_current_raw_stream")
                 )
-                or (
-                    _platform() == "bpu"
-                    and hasattr(_C, "_get_current_raw_stream")
-                )
+                or (_platform() == "bpu" and hasattr(_C, "_get_current_raw_stream"))
             )
         ):
             # FSDP passes the object directly to Tensor.record_stream. The
@@ -543,60 +540,37 @@ class _HostTimedEvent:
 
 
 class _BpuEvent:
-    """Conservative event for the S600 BPU stream registry.
-
-    Phase 0 keeps every op synchronous, so there is no runtime event to wait
-    on yet. ``record`` stamps the host clock and remembers the selected stream;
-    ``wait``/``synchronize`` drain that stream (a no-op while
-    FLAGOS_S600_ASYNC=0); ``query`` reports complete once recorded. That is
-    deliberately optimistic: the stream has no queued work to observe. Phase 2
-    replaces this with runtime events when ``s600_event_*`` lands.
-
-    Timing is host wall time between the two record points, which is what an
-    autotuner comparing candidates needs; it is not device-only time.
-    """
+    """Use the BPU guard's recorded point, not a host timestamp, for completion."""
 
     def __init__(
         self, enable_timing=False, blocking=False, interprocess=False, external=False
     ):
         del blocking, interprocess, external
         self.enable_timing = enable_timing
-        self._t = None
-        self._stream = None
-
-    @staticmethod
-    def _unwrap(stream):
-        return getattr(stream, "_stream", stream)
+        self._native = torch.Event(device="flagos", enable_timing=enable_timing)
+        self._recorded = False
 
     def record(self, stream=None):
-        self._stream = (
-            current_stream() if stream is None else self._unwrap(stream)
-        )
-        self._t = time.perf_counter()
+        self._recorded = False
+        self._native.record(current_stream() if stream is None else stream)
+        self._recorded = True
 
     def wait(self, stream=None):
-        del stream
-        self.synchronize()
+        if self._recorded:
+            self._native.wait(current_stream() if stream is None else stream)
 
     def synchronize(self):
-        if self._stream is None:
-            synchronize()
-            return
-        inner = self._unwrap(self._stream)
-        sync = getattr(inner, "synchronize", None)
-        if callable(sync):
-            sync()
-        else:
-            idx = getattr(inner, "device_index", None)
-            synchronize(idx)
+        if self._recorded:
+            self._native.synchronize()
 
     def query(self):
-        return self._t is not None
+        # The public BPU facade has always reported False before first record.
+        return self._recorded and self._native.query()
 
     def elapsed_time(self, end_event):
-        if self._t is None or getattr(end_event, "_t", None) is None:
+        if not self._recorded or not end_event._recorded:
             raise RuntimeError("elapsed_time called on an unrecorded event")
-        return (end_event._t - self._t) * 1000.0  # ms, matching torch.cuda.Event
+        return self._native.elapsed_time(end_event._native)
 
     def hardware_time(self, end_event):
         return self.elapsed_time(end_event) * 1e6

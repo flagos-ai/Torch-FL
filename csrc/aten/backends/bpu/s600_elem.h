@@ -198,6 +198,9 @@ inline bool ReadB(const at::Tensor& t, int64_t off) {
   if (t.scalar_type() == at::kBool) {
     return static_cast<const uint8_t*>(t.const_data_ptr())[off] != 0;
   }
+  if (IsFloatType(t.scalar_type())) {
+    return ReadD(t, off) != 0.0;
+  }
   return ReadI(t, off) != 0;
 }
 
@@ -269,6 +272,18 @@ inline void WriteB(const at::Tensor& t, int64_t off, bool v) {
     return;
   }
   WriteI(t, off, v ? 1 : 0);
+}
+
+inline void CopyElem(const at::Tensor& dst, int64_t doff, const at::Tensor& src,
+                     int64_t soff) {
+  const auto dt = dst.scalar_type();
+  if (IsFloatType(dt)) {
+    WriteD(dst, doff, ReadD(src, soff));
+  } else if (IsBoolType(dt)) {
+    WriteB(dst, doff, ReadB(src, soff));
+  } else {
+    WriteI(dst, doff, ReadI(src, soff));
+  }
 }
 
 inline void WriteZero(const at::Tensor& t, int64_t off) {

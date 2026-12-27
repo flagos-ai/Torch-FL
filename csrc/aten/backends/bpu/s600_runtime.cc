@@ -15,9 +15,11 @@
 #include "s600_runtime.h"
 
 #include <ATen/core/ScalarType.h>
+#include <ATen/native/TypeProperties.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/narrow.h>
 #include <ATen/ops/view.h>
+#include <c10/core/DefaultDtype.h>
 #include <c10/util/Exception.h>
 #include <c10/util/Half.h>
 
@@ -166,6 +168,11 @@ using StreamCreateFn = void* (*)(void*);
 using StreamDestroyFn = int (*)(void*);
 using StreamSyncFn = int (*)(void*);
 using CtxSyncFn = int (*)(void*);
+using EventCreateFn = void* (*)(void*);
+using EventDestroyFn = void (*)(void*);
+using EventRecordFn = int (*)(void*, void*);
+using EventQueryFn = int (*)(const void*);
+using EventSyncFn = int (*)(void*, int);
 using RunExtAsyncFn = int (*)(void*, const KernelDesc*, void* const*, size_t,
                               uint64_t, uint64_t);
 using RunAsyncFn = int (*)(void*, const KernelDesc*, const void* const*, size_t,
@@ -640,31 +647,31 @@ class Runtime {
   bool DestroyAsyncStream(void* stream) {
     if (!stream) return true;
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+    auto it = query_events_.find(stream);
+    if (it != query_events_.end()) {
+      if (event_destroy_) event_destroy_(it->second);
+      query_events_.erase(it);
+    }
     if (!stream_destroy_) return false;
     return stream_destroy_(stream) == 0;
   }
 
-  bool SyncAsyncStream(void* stream) {
-    if (!stream) return true;
+  bool SyncAsyncStream(void* stream, bool is_default) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (!has_async_work_ || !stream_sync_) return true;
-    return stream_sync_(stream) == 0;
+    if (!has_async_work_) return true;
+    if (!stream || !stream_sync_ || stream_sync_(stream) != 0) return false;
+    // Submission and retirement must share a critical section. Otherwise a
+    // concurrent submit between the wait and the clear could be forgotten.
+    if (is_default) ClearPendingRangesLocked();
+    return true;
   }
 
   bool SyncAsyncCtx() {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (!has_async_work_ || !ctx_ || !ctx_sync_) {
-      pending_copy_out_.clear();
-      pending_ext_out_.clear();
-      return true;
-    }
-    const bool ok = ctx_sync_(ctx_) == 0;
-    if (ok) {
-      pending_copy_out_.clear();
-      pending_ext_out_.clear();
-      has_async_work_ = false;
-    }
-    return ok;
+    if (!has_async_work_) return true;
+    if (!ctx_ || !ctx_sync_ || ctx_sync_(ctx_) != 0) return false;
+    ClearPendingRangesLocked();
+    return true;
   }
 
   bool AsyncWorkPending() {
@@ -672,10 +679,76 @@ class Runtime {
     return has_async_work_;
   }
 
-  void ClearPendingRanges() {
-    std::lock_guard<std::recursive_mutex> lock(mutex_);
+  void ClearPendingRangesLocked() {
     pending_copy_out_.clear();
     pending_ext_out_.clear();
+    has_async_work_ = false;
+  }
+
+  // --- runtime event bridge (s600_runtime.h) ---------------------------
+  void* CreateAsyncEvent() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    try {
+      EnsureLoaded();
+    } catch (const std::exception&) {
+      return nullptr;
+    }
+    if (!EventAvailableNoLock()) return nullptr;
+    if (!ctx_) {
+      ctx_ = open_();
+      if (!ctx_) return nullptr;
+    }
+    return event_create_(ctx_);
+  }
+
+  void DestroyAsyncEvent(void* event) {
+    if (event == nullptr) return;
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (event_destroy_ != nullptr) event_destroy_(event);
+  }
+
+  bool RecordAsyncEvent(void* event, void* stream) {
+    if (event == nullptr || stream == nullptr) return false;
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (event_record_ == nullptr) return false;
+    return event_record_(event, stream) == 0;
+  }
+
+  int QueryAsyncEvent(void* event) {
+    if (event == nullptr) return -1;
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (event_query_ == nullptr) return -1;
+    return event_query_(event);
+  }
+
+  bool SyncAsyncEvent(void* event) {
+    if (event == nullptr) return true;
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (event_sync_ == nullptr) return false;
+    return event_sync_(event, -1) == 0;
+  }
+
+  // Report whether every submission queued on `stream` before this call has
+  // completed, without draining it. A marker event is recorded on the stream
+  // and queried: s600_event_query checks both the BPU task sequence and the
+  // copy-engine sequence, so deferred copy-path outputs count as pending until
+  // they have been copied out. There is no s600_stream_query in the SDK.
+  int QueryAsyncStream(void* stream) {
+    if (stream == nullptr) return -1;
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!has_async_work_) return 1;
+    if (!EventAvailableNoLock() || ctx_ == nullptr) return -1;
+    void* event = nullptr;
+    auto it = query_events_.find(stream);
+    if (it != query_events_.end()) {
+      event = it->second;
+    } else {
+      event = event_create_(ctx_);
+      if (event == nullptr) return -1;
+      query_events_.emplace(stream, event);
+    }
+    if (event_record_(event, stream) != 0) return -1;
+    return event_query_(event);
   }
 
   // Replay prototype: re-issue recorded device tasks from C++.
@@ -709,6 +782,12 @@ class Runtime {
            stream_destroy_ != nullptr && stream_sync_ != nullptr &&
            ctx_sync_ != nullptr && run_ext_async_ != nullptr &&
            run_async_ != nullptr;
+  }
+
+  bool EventAvailableNoLock() const {
+    return lib_ != nullptr && event_create_ != nullptr &&
+           event_destroy_ != nullptr && event_record_ != nullptr &&
+           event_query_ != nullptr && event_sync_ != nullptr;
   }
 
   static bool PointerInPending(const std::vector<PendingRange>& ranges,
@@ -769,6 +848,11 @@ class Runtime {
     stream_create_ = reinterpret_cast<StreamCreateFn>(sym("s600_stream_create"));
     stream_destroy_ = reinterpret_cast<StreamDestroyFn>(sym("s600_stream_destroy"));
     stream_sync_ = reinterpret_cast<StreamSyncFn>(sym("s600_stream_sync"));
+    event_create_ = reinterpret_cast<EventCreateFn>(sym("s600_event_create"));
+    event_destroy_ = reinterpret_cast<EventDestroyFn>(sym("s600_event_destroy"));
+    event_record_ = reinterpret_cast<EventRecordFn>(sym("s600_event_record"));
+    event_query_ = reinterpret_cast<EventQueryFn>(sym("s600_event_query"));
+    event_sync_ = reinterpret_cast<EventSyncFn>(sym("s600_event_sync"));
     ctx_sync_ = reinterpret_cast<CtxSyncFn>(sym("s600_ctx_sync"));
     run_ext_async_ = reinterpret_cast<RunExtAsyncFn>(sym("s600_run_ext_async"));
     run_async_ = reinterpret_cast<RunAsyncFn>(sym("s600_run_async"));
@@ -805,6 +889,11 @@ class Runtime {
   StreamCreateFn stream_create_ = nullptr;
   StreamDestroyFn stream_destroy_ = nullptr;
   StreamSyncFn stream_sync_ = nullptr;
+  EventCreateFn event_create_ = nullptr;
+  EventDestroyFn event_destroy_ = nullptr;
+  EventRecordFn event_record_ = nullptr;
+  EventQueryFn event_query_ = nullptr;
+  EventSyncFn event_sync_ = nullptr;
   CtxSyncFn ctx_sync_ = nullptr;
   RunExtAsyncFn run_ext_async_ = nullptr;
   RunAsyncFn run_async_ = nullptr;
@@ -824,6 +913,9 @@ class Runtime {
   // these ranges must drain first.
   std::vector<PendingRange> pending_copy_out_;
   std::vector<PendingRange> pending_ext_out_;
+  // Per-runtime-stream marker events used by QueryAsyncStream; destroyed with
+  // the stream (DestroyAsyncStream) or the process.
+  std::unordered_map<void*, void*> query_events_;
   bool has_async_work_ = false;
   uint64_t stat_ext_submits_ = 0;
   uint64_t stat_copy_submits_ = 0;
@@ -946,6 +1038,10 @@ std::vector<std::pair<std::string, double>> Runtime::RunRecorded(int iters,
         case kReplayTaeMm: {
           drain();
           TORCH_CHECK(tae_mm != nullptr, "s600ops: replay missing tae_mm");
+          TORCH_CHECK(t.source_weight.defined() &&
+                          t.source_weight.unsafeGetTensorImpl()->version_counter().current_version() ==
+                              t.weight_version,
+                      "s600ops: replay weight changed; capture the graph again");
           const int rc = tae_mm(ctx_, t.i0, t.i1, t.i2,
                                 reinterpret_cast<const uint16_t*>(ptr(t.ptrs[0])),
                                 t.ptrs[1],
@@ -960,10 +1056,12 @@ std::vector<std::pair<std::string, double>> Runtime::RunRecorded(int iters,
           const float* a = reinterpret_cast<const float*>(ptr(t.ptrs[0]));
           const float* b = reinterpret_cast<const float*>(ptr(t.ptrs[1]));
           float* c = reinterpret_cast<float*>(ptr(t.ptrs[2]));
-          int rc = tae_bmm != nullptr
-                       ? tae_bmm(ctx_, t.i0, t.i1, t.i2, t.i3, a, b, c)
-                       : -1;
+          int rc = tae_bmm(ctx_, t.i0, t.i1, t.i2, t.i3, a, b, c);
           if (rc == -1 && vpu_bmm != nullptr) {
+            const char* allow = std::getenv("FLAGOS_S600_ALLOW_VPU_BMM");
+            TORCH_CHECK(allow && std::strcmp(allow, "1") == 0,
+                        "s600ops: unsupported replay bmm; set "
+                        "FLAGOS_S600_ALLOW_VPU_BMM=1 only for debugging");
             rc = vpu_bmm(ctx_, t.i0, t.i1, t.i2, t.i3, a, b, c);
           }
           TORCH_CHECK(rc == 0, "s600ops: replay bmm failed (rc=", rc, ")");
@@ -1659,6 +1757,48 @@ at::Tensor Unary(const at::Tensor& self, const OpSignature& f32,
 
 namespace {
 
+bool IsTrueDivision(const OpSignature& sig) {
+  return sig.op && sig.unys && std::strcmp(sig.op, "mul") == 0 &&
+         std::strcmp(sig.unys, "rec") == 0;
+}
+
+// Integer operands use the same native, mapped-memory path as BinaryInt, but
+// true division promotes *before* arithmetic. Do not truncate a scalar divisor
+// to the numerator dtype or change the existing floating-point VPU path.
+at::Tensor DivideIntegral(const at::Tensor& self, const at::Tensor* tensor,
+                          const at::Scalar* scalar) {
+  StreamSync("true_div");
+  elem::CheckDevice(self, "div");
+  elem::CheckDtype(self, "div");
+  auto state = at::native::update_result_type_state(self, {});
+  if (tensor) {
+    elem::CheckDevice(*tensor, "div");
+    elem::CheckDtype(*tensor, "div");
+    state = at::native::update_result_type_state(*tensor, state);
+  } else {
+    state = at::native::update_result_type_state(*scalar, state);
+  }
+  auto dtype = at::native::result_type(state);
+  if (c10::isIntegralType(dtype, /*includeBool=*/true)) {
+    dtype = c10::get_default_dtype_as_scalartype();
+  }
+  TORCH_CHECK(elem::IsFloatType(dtype), "s600ops: unsupported div dtype ", dtype);
+  const auto& ref = self.device().is_privateuseone() || !tensor ? self : *tensor;
+  TORCH_CHECK(ref.device().is_privateuseone(), "s600ops: div requires a flagos tensor");
+  const auto shape = elem::BroadcastShape({&self, tensor});
+  auto out = at::empty(shape, ref.options().dtype(dtype));
+  const auto es = elem::EffStrides(self, shape);
+  const auto eo = tensor ? elem::EffStrides(*tensor, shape) : std::vector<int64_t>{};
+  const double divisor = scalar ? scalar->toDouble() : 0.0;
+  for (int64_t i = 0; i < out.numel(); ++i) {
+    const double a = elem::ReadD(self, elem::Offset(i, shape, es));
+    const double b = tensor ? elem::ReadD(*tensor, elem::Offset(i, shape, eo)) : divisor;
+    elem::WriteD(out, i, dtype == at::kDouble ? a / b :
+                   static_cast<float>(a) / static_cast<float>(b));
+  }
+  return out;
+}
+
 // Integer/bool binary ops (Qwen3 uses int64 add/sub for position ids and
 // sampling). There is no VPU integer kernel; these are C++ loops over the
 // flagos tensors' host-mapped device memory, not torch CPU fallbacks.
@@ -1688,10 +1828,7 @@ at::Tensor BinaryInt(const at::Tensor& self, const at::Tensor& other,
   TORCH_CHECK(is_bool || elem::IsIntType(dtype), "s600ops: op ", op_label,
               " does not support promoted dtype ", dtype);
   std::string op = f32.op ? f32.op : "";
-  if (op == "mul" && f32.unys && std::string(f32.unys) == "rec") {
-    op = "div";
-  }
-  TORCH_CHECK(op == "add" || op == "sub" || op == "mul" || op == "div" ||
+  TORCH_CHECK(op == "add" || op == "sub" || op == "mul" ||
                   op == "max" || op == "min" || op == "mod",
               "s600ops: op ", op_label, " does not support integer dtype ",
               dtype);
@@ -1739,9 +1876,6 @@ at::Tensor BinaryInt(const at::Tensor& self, const at::Tensor& other,
       r = a > b ? a : b;
     } else if (op == "min") {
       r = a < b ? a : b;
-    } else if (op == "div") {
-      TORCH_CHECK(b != 0, "s600ops: integer division by zero");
-      r = a / b;
     } else {  // mod: torch.remainder is floor-mod
       TORCH_CHECK(b != 0, "s600ops: integer remainder by zero");
       r = a % b;
@@ -1757,6 +1891,11 @@ at::Tensor BinaryInt(const at::Tensor& self, const at::Tensor& other,
 at::Tensor Binary(const at::Tensor& self, const at::Tensor& other,
                   const at::Scalar& alpha, const OpSignature& f32,
                   const OpSignature& f16) {
+  if (IsTrueDivision(f32) &&
+      (c10::isIntegralType(self.scalar_type(), true) ||
+       c10::isIntegralType(other.scalar_type(), true))) {
+    return DivideIntegral(self, &other, nullptr);
+  }
   const at::Tensor& ref =
       self.device().is_privateuseone() || !other.device().is_privateuseone()
           ? self
@@ -1787,6 +1926,9 @@ at::Tensor BinaryScalar(const at::Tensor& self, const at::Scalar& other,
               "s600ops: scalar op expects a flagos tensor, got ",
               self.device());
   const at::ScalarType dtype = self.scalar_type();
+  if (IsTrueDivision(f32) && c10::isIntegralType(dtype, true)) {
+    return DivideIntegral(self, nullptr, &other);
+  }
   if (dtype != at::kFloat && dtype != at::kHalf) {
     // Integer/bool scalar ops (e.g. HF generate's rsub on int64) keep the
     // existing native C++ path; create the 0-dim scalar on device without
@@ -3176,9 +3318,24 @@ void* AsyncStreamCreate() { return Runtime::Get().CreateAsyncStream(); }
 bool AsyncStreamDestroy(void* stream) {
   return Runtime::Get().DestroyAsyncStream(stream);
 }
-bool AsyncStreamSync(void* stream) { return Runtime::Get().SyncAsyncStream(stream); }
+bool AsyncStreamSync(void* stream, bool is_default) {
+  return Runtime::Get().SyncAsyncStream(stream, is_default);
+}
+void* AsyncEventCreate() { return Runtime::Get().CreateAsyncEvent(); }
+void AsyncEventDestroy(void* event) {
+  Runtime::Get().DestroyAsyncEvent(event);
+}
+bool AsyncEventRecord(void* event, void* stream) {
+  return Runtime::Get().RecordAsyncEvent(event, stream);
+}
+int AsyncEventQuery(void* event) {
+  return Runtime::Get().QueryAsyncEvent(event);
+}
+bool AsyncEventSync(void* event) { return Runtime::Get().SyncAsyncEvent(event); }
+int AsyncStreamQuery(void* stream) {
+  return Runtime::Get().QueryAsyncStream(stream);
+}
 bool AsyncCtxSync() { return Runtime::Get().SyncAsyncCtx(); }
-void AsyncClearPending() { Runtime::Get().ClearPendingRanges(); }
 bool AsyncWorkPending() { return Runtime::Get().AsyncWorkPending(); }
 
 bool RuntimeGetStats(RuntimeAsyncStats* out) {
@@ -3394,7 +3551,7 @@ void SuperParseBufNames(const std::string& path, SuperKernel* k) {
       pos = e + 1;
     } else {
       // Unknown value form; skip to the next comma/brace.
-      const size_t e = s.find_first_of(',}', p);
+      const size_t e = s.find_first_of(",}", p);
       pos = e == std::string::npos ? s.size() : e + 1;
       continue;
     }

@@ -77,7 +77,7 @@ Notation for the async column:
 | f16 `silu` (fused `f16.unary560`), f32 `rsqrt/silu/exp/log/...` | `RunElementwise` unary | none | **enqueue** when input needs no `FillScratch` |
 | `mm` f16 (TAE) M=1/16, contiguous A, cached weight | `s600_mm.cc::MmF16Impl` → `s600_tae_mm_f16` | weight prepare is synchronous on the first use; TAE call itself is synchronous today (host wait + worker pool) | **sync-first** until TAE gets a stream/async API; then **enqueue** (weight handle immutable; eviction must wait for stream) |
 | `mm` M>16 (chunked) | `s600_mm.cc` 16-row blocks, padded tail via host `memset`/`memcpy` into local `pad_a`/`pad_c`, one TAE call per block | host writes/reads the pad tensors; multiple synchronous TAE calls | **sync-first**; later host-pad buffers must be retained until their block completes (or use TAE M support) |
-| `bmm` prefill/decode (TAE `s600_tae_bmm_f32`) | `s600_reduce.cc::BmmImpl`; falls back to `s600_vpu_bmm_f32` for other shapes / old library | TAE bmm uses per-process internal host/BPU scratch and bulk memcpy in/out (its header says not thread-safe); VPU bmm uses library scratch | **sync-first** until the library exposes async/stream variants; then **enqueue** |
+| `bmm` prefill/decode (TAE `s600_tae_bmm_f32`) | `s600_reduce.cc::BmmImpl`; unsupported shapes raise unless `FLAGOS_S600_ALLOW_VPU_BMM=1` is set for debugging; missing TAE always raises | TAE and VPU bmm use internal scratch | **sync-first** until the library exposes async/stream variants; then **enqueue** |
 | `mean.dim`, `_safe_softmax`, `_softmax` | `s600_reduce.cc` → `s600_vpu_reduce_f32` / `s600_vpu_row_softmax_f32` | library composes VPU programs internally, currently synchronous | **sync-first** until library async API; then **enqueue** |
 | elementwise with broadcast / non-contiguous / `nullptr` operand / derived f16 `relu`/`neg` | `RunElementwise` `FillScratch` + local `scratch` tensors; zeroed `nullptr` scratch | host loop writes scratch; scratch freed at return | **scratch** (see §5) |
 | ext-path kernel workspaces | `Runtime::Submit` allocates `ws = at::empty` + `std::memset`, local vector | host memset; local | **scratch** (retain or make persistent) |
@@ -353,10 +353,13 @@ be overlapped:
   `FLAGOS_S600_ASYNC=0`) with `FLAGOS_S600_ASYNC_DEBUG=1` counters exposed as
   `_C._s600_async_debug_stats()`, `BlockingCopyGuard` BPU drain,
   `DeviceSynchronize` forwarding, per-stream allocator pools, and stream API
-  tests. Events are conservative in Phase 0: `record` stamps the selected
-  stream, `synchronize` waits on it, and `query` reports complete once recorded
-  (there is no queued work yet). All pre-Phase-0 behavior and numbers are
-  unchanged.
+  tests. With synchronous execution there is no pending work after record.
+- **Query semantics with async enabled**: only the default stream submits
+  asynchronously. A stream query records and polls a reusable SDK marker;
+  an event polls the point captured at its last record. Both include deferred
+  copy-outs. If the SDK cannot report completion, pending work is treated as
+  incomplete until synchronization. Disabling new submissions does not retire
+  old ones. Synchronous owned streams do not clear the default stream's state.
 - **Phase 1 (first real async)**: with runtime `s600_run_ext*` stream support,
   async-enable only **no-scratch elementwise ext ops** and persistent-scalar
   scalar ops; every other op calls `StreamSync` first. Measure Qwen3; expect

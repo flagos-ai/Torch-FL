@@ -1,0 +1,35 @@
+  elem::CheckDevice(self, "$op");
+  elem::CheckDtype(self, "$op");
+  const Tensor src = self.is_contiguous() ? self : self.contiguous();
+  const int64_t d = elem::NormalizeDim(dim, src.dim(), "$op");
+  const auto dt = dtype.value_or(c10::isIntegralType(src.scalar_type(), true)
+                                     ? at::kLong : src.scalar_type());
+  TORCH_CHECK(elem::IsFloatType(dt) || elem::IsIntType(dt) ||
+                  elem::IsBoolType(dt),
+              "s600ops: cumsum does not support dtype ", dt);
+  Tensor out = at::empty(src.sizes(), src.options().dtype(dt));
+  const int64_t n = src.numel();
+  if (n == 0) return out;
+  const auto shape = src.sizes().vec();
+  const int64_t inner = elem::Product(shape, static_cast<size_t>(d) + 1);
+  int64_t outer = 1;
+  for (int64_t i = 0; i < d; ++i) outer *= shape[static_cast<size_t>(i)];
+  const int64_t dim_len = shape[static_cast<size_t>(d)];
+  const bool out_float = elem::IsFloatType(dt);
+  for (int64_t o = 0; o < outer; ++o) {
+    for (int64_t k = 0; k < inner; ++k) {
+      double facc = 0.0;
+      int64_t iacc = 0;
+      for (int64_t j = 0; j < dim_len; ++j) {
+        const int64_t idx = (o * dim_len + j) * inner + k;
+        if (out_float) {
+          facc += elem::ReadD(src, idx);
+          elem::WriteD(out, idx, facc);
+        } else {
+          iacc += elem::ReadI(src, idx);
+          elem::WriteI(out, idx, iacc);
+        }
+      }
+    }
+  }
+  return out;

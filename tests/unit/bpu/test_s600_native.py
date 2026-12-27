@@ -38,8 +38,9 @@ def _dev(x: torch.Tensor) -> torch.Tensor:
     return x.to(DEV)
 
 
-def _close(got: torch.Tensor, want: torch.Tensor, rtol: float = RTOL,
-           atol: float = ATOL) -> None:
+def _close(
+    got: torch.Tensor, want: torch.Tensor, rtol: float = RTOL, atol: float = ATOL
+) -> None:
     assert got.device.type in ("privateuseone", "flagos"), got.device
     torch.testing.assert_close(got.cpu(), want, rtol=rtol, atol=atol)
 
@@ -177,9 +178,9 @@ def test_pow_small_integer_exponents_handle_negative_bases():
     x = torch.tensor([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 4.0], dtype=torch.float32)
     dx = _dev(x)
     _close(dx.pow(2), x.pow(2))
-    _close(dx ** 3, x ** 3)
-    _close(dx ** 1, x ** 1)
-    _close(dx ** 0, x ** 0)
+    _close(dx**3, x**3)
+    _close(dx**1, x**1)
+    _close(dx**0, x**0)
     pos = x.abs() + 0.5
     dpos = _dev(pos)
     _close(dpos.pow(-1), pos.pow(-1))
@@ -373,9 +374,7 @@ def _f16_silu_supported() -> bool:
 
 def test_factories_and_arange():
     assert torch.equal(torch.arange(0, 16, device=DEV).cpu(), torch.arange(0, 16))
-    assert torch.equal(
-        torch.arange(3, 10, 2, device=DEV).cpu(), torch.arange(3, 10, 2)
-    )
+    assert torch.equal(torch.arange(3, 10, 2, device=DEV).cpu(), torch.arange(3, 10, 2))
     assert torch.equal(
         torch.arange(0, 3, 0.5, device=DEV).cpu(),
         torch.arange(0, 3, 0.5),
@@ -389,9 +388,7 @@ def test_factories_and_arange():
             torch.zeros((2, 3), dtype=dtype, device=DEV).cpu(),
             torch.zeros((2, 3), dtype=dtype),
         )
-    assert torch.equal(
-        torch.full((2, 3), 7, device=DEV).cpu(), torch.full((2, 3), 7)
-    )
+    assert torch.equal(torch.full((2, 3), 7, device=DEV).cpu(), torch.full((2, 3), 7))
     s = torch.scalar_tensor(3, device=DEV)
     assert s.device.type in ("privateuseone", "flagos")
     assert s.cpu().item() == 3
@@ -423,15 +420,27 @@ def test_cat_and_empty_cat():
     a = torch.randn(1, 8, 16, 128, dtype=torch.float16)
     b = torch.randn(1, 8, 1, 128, dtype=torch.float16)
     for dim in (2, -2):
-        _close(torch.cat([a.to(DEV), b.to(DEV)], dim=dim),
-               torch.cat([a, b], dim=dim), rtol=1e-3, atol=1e-3)
+        _close(
+            torch.cat([a.to(DEV), b.to(DEV)], dim=dim),
+            torch.cat([a, b], dim=dim),
+            rtol=1e-3,
+            atol=1e-3,
+        )
     e0 = torch.empty(0, dtype=torch.float16, device=DEV)
     _close(torch.cat([e0, b.to(DEV)], dim=2), b, rtol=1e-3, atol=1e-3)
     x = torch.randn(3, 4, dtype=torch.float32)
-    _close(torch.cat([x.to(DEV), x.to(DEV)], dim=0),
-           torch.cat([x, x], dim=0), rtol=1e-6, atol=1e-6)
-    _close(torch.cat([x.to(DEV).t(), x.to(DEV).t()], dim=1),
-           torch.cat([x.t(), x.t()], dim=1), rtol=1e-6, atol=1e-6)
+    _close(
+        torch.cat([x.to(DEV), x.to(DEV)], dim=0),
+        torch.cat([x, x], dim=0),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    _close(
+        torch.cat([x.to(DEV).t(), x.to(DEV).t()], dim=1),
+        torch.cat([x.t(), x.t()], dim=1),
+        rtol=1e-6,
+        atol=1e-6,
+    )
 
 
 def test_mask_select_ops():
@@ -455,7 +464,9 @@ def test_mask_select_ops():
     assert torch.equal(torch.isneginf(inf.to(DEV)).cpu(), torch.isneginf(inf))
 
 
-@pytest.mark.parametrize("dtype", [torch.int64, torch.int32, torch.float16, torch.float32])
+@pytest.mark.parametrize(
+    "dtype", [torch.int64, torch.int32, torch.float16, torch.float32]
+)
 def test_comparisons(dtype):
     a = torch.randint(0, 6, (4, 5)).to(dtype)
     b = torch.randint(0, 6, (5,)).to(dtype)
@@ -475,12 +486,16 @@ def test_any_all_isin_bitwise_cumsum():
             assert torch.equal(torch.any(b.to(DEV)).cpu(), torch.any(b))
             assert torch.equal(torch.all(b.to(DEV)).cpu(), torch.all(b))
         else:
-            assert torch.equal(torch.any(b.to(DEV), dim=dim).cpu(), torch.any(b, dim=dim))
+            assert torch.equal(
+                torch.any(b.to(DEV), dim=dim).cpu(), torch.any(b, dim=dim)
+            )
             assert torch.equal(
                 torch.any(b.to(DEV), dim=dim, keepdim=True).cpu(),
                 torch.any(b, dim=dim, keepdim=True),
             )
-            assert torch.equal(torch.all(b.to(DEV), dim=dim).cpu(), torch.all(b, dim=dim))
+            assert torch.equal(
+                torch.all(b.to(DEV), dim=dim).cpu(), torch.all(b, dim=dim)
+            )
             assert torch.equal(
                 torch.all(b.to(DEV), dim=dim, keepdim=True).cpu(),
                 torch.all(b, dim=dim, keepdim=True),
@@ -513,8 +528,9 @@ def test_bool_binary_ops():
     assert torch.equal(torch.minimum(a.to(DEV), b.to(DEV)).cpu(), a & b)
     # 0-dim bool mul, the form HF generate uses for its stopping flags
     assert torch.equal(
-        torch.mul(torch.tensor(True, device=DEV),
-                  torch.tensor(False, device=DEV)).cpu(),
+        torch.mul(
+            torch.tensor(True, device=DEV), torch.tensor(False, device=DEV)
+        ).cpu(),
         torch.tensor(False),
     )
 
@@ -533,10 +549,12 @@ def test_mixed_int_bool_binary_promotion():
 def test_mixed_int_bool_bitwise():
     x = torch.tensor([1, 2, 3], dtype=torch.int64)
     b = torch.tensor([True, False, True])
-    assert torch.equal(torch.bitwise_and(x.to(DEV), b.to(DEV)).cpu(),
-                       torch.bitwise_and(x, b))
-    assert torch.equal(torch.bitwise_or(x.to(DEV), b.to(DEV)).cpu(),
-                       torch.bitwise_or(x, b))
+    assert torch.equal(
+        torch.bitwise_and(x.to(DEV), b.to(DEV)).cpu(), torch.bitwise_and(x, b)
+    )
+    assert torch.equal(
+        torch.bitwise_or(x.to(DEV), b.to(DEV)).cpu(), torch.bitwise_or(x, b)
+    )
 
 
 def test_sampling_reductions_and_int_binary():
@@ -640,15 +658,18 @@ def test_mm_chunks_m_greater_than_16():
         _close(got, torch.mm(a, w.t()), rtol=2e-2, atol=2e-2)
         # contiguous B as well: the same M blocks must work for b_nk=0
         b = torch.randn(1024, 1024, dtype=torch.float16)
-        _close(torch.mm(a.to(DEV), b.to(DEV)), torch.mm(a, b),
-               rtol=2e-2, atol=2e-2)
+        _close(torch.mm(a.to(DEV), b.to(DEV)), torch.mm(a, b), rtol=2e-2, atol=2e-2)
 
 
 def test_mean_dim_when_vpu_helpers_are_available():
     if not _lib_has("s600_vpu_reduce_f32"):
         pytest.skip("libs600ops has no s600_vpu_reduce_f32 yet")
-    for shape, dim in (((1, 16, 1024), -1), ((1, 16, 16, 128), -1),
-                       ((1, 16, 8, 128), -1), ((1, 1, 1024), -1)):
+    for shape, dim in (
+        ((1, 16, 1024), -1),
+        ((1, 16, 16, 128), -1),
+        ((1, 16, 8, 128), -1),
+        ((1, 1, 1024), -1),
+    ):
         x = torch.randn(shape, dtype=torch.float32)
         for keepdim in (False, True):
             got = torch.mean(x.to(DEV), dim=dim, keepdim=keepdim)
@@ -665,14 +686,18 @@ def test_softmax_when_vpu_helpers_are_available():
         pytest.skip("libs600ops has no s600_vpu_row_softmax_f32 yet")
     for shape in ((1, 16, 16, 16), (1, 16, 1, 17)):
         x = torch.randn(shape, dtype=torch.float32)
-        _close(torch.softmax(x.to(DEV), dim=-1), torch.softmax(x, dim=-1),
-               rtol=1e-4, atol=1e-4)
+        _close(
+            torch.softmax(x.to(DEV), dim=-1),
+            torch.softmax(x, dim=-1),
+            rtol=1e-4,
+            atol=1e-4,
+        )
         got = torch.ops.aten._safe_softmax(x.to(DEV), -1, None)
         want = torch.ops.aten._safe_softmax(x, -1, None)
         _close(got, want, rtol=1e-4, atol=1e-4)
 
 
-def test_bmm_when_vpu_helpers_are_available():
+def test_bmm_when_vpu_helpers_are_available(monkeypatch):
     if not _lib_has("s600_vpu_bmm_f32"):
         pytest.skip("libs600ops has no s600_vpu_bmm_f32 yet")
     for a_shape, b_shape in (
@@ -692,15 +717,104 @@ def test_bmm_when_vpu_helpers_are_available():
         _close(got, want, rtol=5e-3, atol=5e-3)
         rel_l2 = (got.cpu() - want).norm() / want.norm()
         assert rel_l2 < 1e-4, f"bmm relL2 {rel_l2:.2e}"
-    # B != 16 is outside s600_tae_bmm_f32 (returns -1); the entry point must
-    # fall back to the VPU bmm. The VPU path is f32-accurate.
+    # B != 16 is outside s600_tae_bmm_f32 (returns -1). Matrix ops must stay
+    # on TAE, so the VPU bmm fallback is opt-in for debugging only.
     a = torch.randn(1, 16, 128, dtype=torch.float32)
     b = torch.randn(1, 128, 16, dtype=torch.float32)
-    _close(torch.bmm(a.to(DEV), b.to(DEV)), torch.bmm(a, b),
-           rtol=1e-4, atol=1e-4)
+    monkeypatch.delenv("FLAGOS_S600_ALLOW_VPU_BMM", raising=False)
+    with pytest.raises(RuntimeError, match="FLAGOS_S600_ALLOW_VPU_BMM=1"):
+        torch.bmm(a.to(DEV), b.to(DEV))
+    monkeypatch.setenv("FLAGOS_S600_ALLOW_VPU_BMM", "1")
+    _close(torch.bmm(a.to(DEV), b.to(DEV)), torch.bmm(a, b), rtol=1e-4, atol=1e-4)
     with pytest.raises(RuntimeError, match="only supports float32"):
-        torch.bmm(torch.randn(2, 2, 2, dtype=torch.float16, device=DEV),
-                  torch.randn(2, 2, 2, dtype=torch.float16, device=DEV))
+        torch.bmm(
+            torch.randn(2, 2, 2, dtype=torch.float16, device=DEV),
+            torch.randn(2, 2, 2, dtype=torch.float16, device=DEV),
+        )
+
+
+def test_true_division_matches_cpu_values_and_dtypes():
+    default_dtype = torch.get_default_dtype()
+    for dtype in (torch.int64, torch.int32):
+        x = torch.tensor([3, -3, 7, -7, 0], dtype=dtype)
+        dx = x.to(DEV)
+        # Scalar overloads: integer and floating divisors must not truncate.
+        for divisor in (2, -2, 2.5, -0.5):
+            got = torch.div(dx, divisor)
+            want = torch.div(x, divisor)
+            assert got.dtype == want.dtype == default_dtype
+            _close(got, want, rtol=1e-6, atol=1e-6)
+            got = torch.ops.aten.div.Scalar(dx, divisor)
+            want = torch.ops.aten.div.Scalar(x, divisor)
+            assert got.dtype == want.dtype == default_dtype
+            _close(got, want, rtol=1e-6, atol=1e-6)
+        # Tensor-divisor overloads, including a floating tensor divisor.
+        y = torch.tensor([2, -2, 5, -5, 4], dtype=dtype)
+        got = torch.div(dx, y.to(DEV))
+        want = torch.div(x, y)
+        assert got.dtype == want.dtype == default_dtype
+        _close(got, want, rtol=1e-6, atol=1e-6)
+        f = torch.tensor([2.0, -2.0, 2.5, -2.5, 4.0], dtype=torch.float32)
+        got = torch.div(dx, f.to(DEV))
+        want = torch.div(x, f)
+        assert got.dtype == want.dtype == torch.float32
+        _close(got, want, rtol=1e-6, atol=1e-6)
+        # Zero divisors follow IEEE (inf/nan), not integer truncation/raise.
+        z = torch.zeros_like(x)
+        for got, want in (
+            (torch.div(dx, z.to(DEV)), torch.div(x, z)),
+            (torch.div(dx, 0), torch.div(x, 0)),
+            (torch.div(dx, 0.0), torch.div(x, 0.0)),
+            (torch.ops.aten.div.Scalar(dx, 0), torch.ops.aten.div.Scalar(x, 0)),
+        ):
+            assert got.dtype == want.dtype == default_dtype
+            torch.testing.assert_close(
+                got.cpu(), want, rtol=1e-6, atol=1e-6, equal_nan=True
+            )
+    # bool is promoted to the default floating dtype too.
+    b = torch.tensor([True, False, True])
+    got = torch.div(b.to(DEV), 2)
+    want = torch.div(b, 2)
+    assert got.dtype == want.dtype == default_dtype
+    _close(got, want, rtol=1e-6, atol=1e-6)
+
+
+def test_sum_and_cumsum_default_to_int64():
+    for dtype in (torch.bool, torch.int32, torch.int64):
+        x = torch.tensor([[1, 0, 1], [0, 1, 1]], dtype=dtype)
+        dx = x.to(DEV)
+        for kwargs in ({}, {"dim": 0}, {"dim": 1}):
+            got = torch.sum(dx, **kwargs)
+            want = torch.sum(x, **kwargs)
+            assert got.dtype == want.dtype == torch.int64
+            assert torch.equal(got.cpu(), want)
+        got = torch.cumsum(dx, 0)
+        want = torch.cumsum(x, 0)
+        assert got.dtype == want.dtype == torch.int64
+        assert torch.equal(got.cpu(), want)
+        got = torch.cumsum(dx, 1)
+        want = torch.cumsum(x, 1)
+        assert got.dtype == want.dtype == torch.int64
+        assert torch.equal(got.cpu(), want)
+        # An explicit dtype keeps overriding the default.
+        got = torch.sum(dx, dtype=torch.float32)
+        want = torch.sum(x, dtype=torch.float32)
+        assert got.dtype == want.dtype == torch.float32
+        _close(got, want, rtol=1e-6, atol=1e-6)
+        got = torch.cumsum(dx, 0, dtype=torch.int32)
+        want = torch.cumsum(x, 0, dtype=torch.int32)
+        assert got.dtype == want.dtype == torch.int32
+        assert torch.equal(got.cpu(), want)
+
+
+def test_readb_treats_fractional_floats_as_true():
+    for dtype in (torch.float32, torch.float16):
+        x = torch.tensor([0.5, -0.25, 0.0], dtype=dtype)
+        assert torch.any(x.to(DEV)).item() == torch.any(x).item()
+        assert torch.all(x.to(DEV)).item() == torch.all(x).item()
+        y = torch.tensor([0.5, 2.0], dtype=dtype)
+        assert torch.any(y.to(DEV)).item() == torch.any(y).item()
+        assert torch.all(y.to(DEV)).item() == torch.all(y).item()
 
 
 def test_large_buckets_up_to_49152():

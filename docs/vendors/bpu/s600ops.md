@@ -34,14 +34,15 @@ The A3 decode pipeline (`P'`/`A1`/host QK4 writer/`A2`/`T1`–`T3`, Qwen3-0.6B,
 | path | role |
 |---|---|
 | `csrc/aten/backends/bpu/s600_runtime.{h,cc}` | dlopen `libs600ops.so`, cache kernels + images, broadcasting/scratch materialisation, `s600_run_ext` submission, strict `TORCH_CHECK` errors |
-| `csrc/aten/backends/bpu/s600_special.cc` | hand-written kernels for parameterised ops (`leaky_relu`, `elu`, `gelu`, `softplus`, `pow.Tensor_Scalar`) |
+| `csrc/aten/backends/bpu/s600_native.h` | declarations of the reusable native helpers behind the generated per-op kernels |
 | `csrc/aten/backends/bpu/s600_elem.h` | shared dtype read/write + broadcast-stride helpers over host-mapped device memory |
-| `csrc/aten/backends/bpu/s600_small_ops.cc` | native enum/index/copy/scalar/bitwise/sampling helpers: `embedding`, `index_select`, `cat`, factories (`arange`, `ones`, `zeros`, `full`, `scalar_tensor`, `lift_fresh`, `fill_`, `zero_`), `tril`, `where`, `masked_fill`, `isneginf`, comparisons, `any`/`all`, `isin`, `bitwise_*`, `cumsum`, `argmax`, `max`/`max.dim`, `sum`/`sum.dim`; integer `add`/`sub` (and `mul`/`div`/`remainder`/`max`/`min`) also live in the runtime's binary path |
+| `csrc/aten/backends/bpu/s600_small_ops.cc` | shared gather, fill, arange, comparison, any/all, bitwise and maximum-selection primitives over mapped storage |
 | `csrc/aten/backends/bpu/s600_mm.cc` | TAE fp16 `mm` (`s600_tae_mm_f16*`), weight cache + LRU |
-| `csrc/aten/backends/bpu/s600_reduce.cc` | `mean.dim`, `_safe_softmax`/`_softmax` over `s600_vpu_reduce_f32` / `s600_vpu_row_softmax_f32`; `bmm` prefers TAE matrix unit `s600_tae_bmm_f32` (Qwen3 B=16 shapes), falls back to `s600_vpu_bmm_f32` when the symbol is missing or returns -1 |
+| `csrc/aten/backends/bpu/s600_reduce.cc` | `mean.dim`, `_safe_softmax`/`_softmax` over `s600_vpu_reduce_f32` / `s600_vpu_row_softmax_f32`; `bmm` requires `s600_tae_bmm_f32` (VPU debugging is opt-in for unsupported shapes) |
 | `csrc/aten/backends/bpu/bpu_copy.h` | `StridedCopy` for `clone`/`contiguous`: direct mapped-memory copy of dense runs for expanded views (GQA `repeat_kv`), one cache invalidation/clean per allocation |
-| `csrc/aten/backends/bpu/generated/bpu_kernels.{cc,h}` | generated per-op wrappers; `bpu_register.inc` is included in `TORCH_LIBRARY_IMPL(aten, PrivateUse1)` |
-| `scripts/codegen/codegen_bpu.py` | op table (UNARY/BINARY/SPECIAL/EXTRA) + generator for the three generated files (`--check` in CI) |
+| `csrc/aten/backends/bpu/generated/bpu_kernels.{cc,h}` | generated per-op definitions and declarations; `bpu_register.inc` is included in `TORCH_LIBRARY_IMPL(aten, PrivateUse1)` |
+| `scripts/codegen/codegen_bpu.py` | typed registry and category templates; `--check` verifies all three generated files |
+| `scripts/codegen/templates/bpu/*.cc.in` | bodies for concatenation, masks, scans, reductions, extrema and the ATen side of hardware launches; `max`, `max.dim` and `argmax` share one template |
 | `torch_fl/configs/backends_drobotics.conf` | generated from `bpu_register.inc`; only ops with a native kernel are routed to `drobotics` |
 | `csrc/runtime/accelerator/bpu/memory.cc` | device allocator switched to `hb_bpu_mem_alloc` for zero-copy S600 buffers |
 
@@ -148,15 +149,17 @@ the kind/op.
 
 ## Coverage
 
-`codegen_bpu.py` currently emits **83 registered aten names**: 34 elementwise
-names (21 generic unary, 8 generic binary, 5 special), 45 small/native
-companion names (`EXTRA`: the 40 enum/index/copy/compare/reduction names, 5
-scalar overloads `mul/add/sub/div/rsub.Scalar`), and 4 reduce/softmax/bmm
-names. The elementwise
-f32 set is 33 ops; the 34th name is `pow.Tensor_Scalar` alongside
-`pow.Tensor_Tensor`. The full `EXTRA` list lives in
-`scripts/codegen/codegen_bpu.py`; `torch_fl/configs/backends_drobotics.conf`
-is regenerated from `bpu_register.inc` and routes all 83.
+`codegen_bpu.py` emits **83 ATen overloads**. Each registry entry generates a
+typed declaration, a kernel body and a registration, including scalar overloads,
+factories, comparisons, reductions and matrix operations. There is no separate
+registration-only list. `gen_vendor_confs.py` derives the `drobotics` routes
+from `bpu_register.inc`; unsupported operators such as `fmod` are not advertised.
+
+The templates select argument order, modes, synchronization and the native
+primitive. They do not infer S600 memory strides, DMA lifetimes, TAE weight
+packing or hardware launch sequences from ATen schemas. Those algorithms remain
+in C++ helpers. New ATen bindings must go through the registry and templates;
+this division is not a blanket exemption for handwritten kernels.
 
 | op | f32 kind/op | f16 kind/op | notes |
 |---|---|---|---|
@@ -174,18 +177,11 @@ is regenerated from `bpu_register.inc` and routes all 83.
 | `pow.Tensor_Scalar` | small-integer chain via `mul`/`rec` | same | 1/2/3/-1/-2/-3 and 0; other exponents use the `pow` kernel |
 | `remainder.Tensor` | `mod` (floor-mod) | — | `fmod` is a separate function and is not registered |
 
-Everything else stays on the boxed `cpu_fallback`; it is not listed as
-`drobotics` in `backends_drobotics.conf`, so `torch.mish`, `fmod`, `mm`, `bmm`,
-`cat`, `softmax`, `embedding`, ... are visible as unregistered ops rather than
-pretending to be supported. `gen_vendor_confs.py` regenerates the conf from
-`bpu_register.inc`; `test_conf_registration_consistency.py` asserts the two
-match.
-
-### Non-elementwise native ops (`EXTRA`)
+### Additional native ops
 
 | group | aten names | implementation |
 |---|---|---|
-| matmul | `mm` | TAE fp16 hi/lo int8 `s600_tae_mm_f16`; the kernel table has M=1 and M=16 for the Qwen3-0.6B K/N set. M=1/M=16 run directly; **any other M** is split into 16-row blocks (rows 2..15 and 16-row tails are zero-padded to 16 and the M=16 kernel is used; a single tail row uses M=1), with A/C row pointers taken as contiguous slices. This makes real prompt lengths (>16 tokens) work without falling back. `A` f16 contiguous; `B` either contiguous K×N (`b_nk=0`) or the transpose view of an N×K contiguous weight (`b_nk=1`, `nn.Linear`). The prepared weight is cached (LRU 256, covering a full Qwen3-0.6B model's 196 projection weights plus lm_head) by `(data_ptr, K, N, b_nk)` with a strong reference to the weight Tensor, so a freed weight cannot alias a later allocation; cache eviction calls `s600_tae_mm_f16_weight_free`. Non-f16, non-2D, M=0, unsupported K/N or odd B strides raise. |
+| matmul | `mm` | TAE fp16 hi/lo int8 `s600_tae_mm_f16` supports M=1 and M=16 for the Qwen3-0.6B K/N set. Larger inputs use 16-row blocks; tails use M=1 or zero padding. `A` is contiguous f16; `B` is contiguous K×N or the transpose of a contiguous N×K weight. Unsupported dtypes, dimensions, K/N or weight strides raise. |
 | embedding / gather | `embedding`, `index_select` | row copy from the f16/f32 table into `at::empty` on the device; i64/i32 indices; `index_select` dim=0 only; `embedding` ignores padding/grad flags (forward semantics). |
 | concat | `cat` | f16/f32/i64/bool, any dim; non-contiguous inputs are made contiguous via the native device copy; a legacy 1-D empty `(0,)` is skipped like torch does (Qwen3 prefill KV-cache update). |
 | constants | `arange` (+ `.start`, `.start_step`), `ones`, `zeros`, `full`, `scalar_tensor`, `lift_fresh`, `fill_.Scalar`, `zero_` | write host-mapped device memory directly; `arange` supports int64/int32/int16/floating, exact integer length; dtype/device defaults follow torch. |
@@ -193,7 +189,18 @@ match.
 | compare / bool | `le`/`lt`/`eq`/`ne` Tensor & Scalar, `any`, `any.dim`, `all`, `all.dim` | f16/f32/int64/int32/bool; broadcast; bool output; keepdim handled. |
 | set / bitwise / scan | `isin.Tensor_Tensor`, `bitwise_or.Tensor`, `bitwise_and.Tensor`, `bitwise_not`, `cumsum` | i64/f16/f32 for isin; bool/byte/int bitwise; cumsum supports i64/int32/f16/f32 with optional dtype. |
 | sampling reductions | `argmax`, `max`, `max.dim`, `sum`, `sum.dim_IntList` | linear scan in C++ over host-mapped device memory; `argmax`/`max`/`sum` handle the small Qwen3 sampling tensors (including `[1, 151936]` float32 argmax, ~1 ms); this is documented as a host-side native op, not a VPU kernel. |
-| integer/bool elementwise | `add.Tensor`, `sub.Tensor`, `mul.Tensor`, `div.Tensor`, `maximum`, `minimum`, `remainder.Tensor` on integer/bool dtypes | C++ loop in the binary path (`BinaryInt`); promotes mixed int/bool operands like torch (`int64 & bool -> int64`, `int64 * bool -> int64`, bool add/mul/and/or); float dtypes keep using the VPU kernels. |
+| integer/bool elementwise | `add.Tensor`, `sub.Tensor`, `mul.Tensor`, `div.Tensor`, `maximum`, `minimum`, `remainder.Tensor` on integer/bool dtypes | C++ loops over mapped storage. True division uses floating-point promotion, not truncation. Pure floating-point division retains its VPU path. |
+
+`mm` and batched projection calls share a 256-entry LRU. A hit requires the
+same address, dimensions, layout and tensor version. Mutating the weight (or a
+view sharing its version counter) forces repacking. Inference tensors without a
+version counter bypass the LRU. Recorded tasks retain the packed handle and
+reject stale weights on replay; capture requires a version counter.
+
+For both tensor and scalar divisors, integer true division uses the PyTorch
+default floating dtype when both operands are integral. `sum` and `cumsum`
+default to `int64` on integral and boolean inputs. Boolean reductions test
+floating inputs for nonzero values without truncating fractions.
 
 These ops deliberately do not dispatch another torch op and never copy to a
 CPU tensor; they operate on the `flagos` storage directly (which is
@@ -206,8 +213,8 @@ elementwise f16/f32) goes through VPU/TAE kernels.
 `s600_reduce.cc` wraps the high-level `libs600ops` helpers:
 
 - `mean.dim`: f32, single reduced dim, must be the last dim; passes `(rows, cols)` to `s600_vpu_reduce_f32(ctx, "mean", ...)`; supports keepdim and the Qwen3 RMSNorm shapes (`cols` 64/128/1024 and rows 1/8/16/128/256). f16 is rejected with a clear error (Qwen3 casts to f32 first).
-- `_safe_softmax` / `_softmax`: f32, last dim, `1 <= cols <= 64`; `_safe_softmax` uses `safe=1` (all -inf row → NaN); `_softmax` uses `safe=0` (the `half_to_float` flag is accepted; only f32 input is mapped).
-- `bmm`: f32, 3-D contiguous after native make-contiguous. Qwen3 attention bmm runs on the **TAE matrix unit** (`s600_tae_bmm_f32`, a single ACU program for B=16, hi/lo 3-term int8): shapes `(16,16,128)*(16,128,16)`, `(16,16,16)*(16,16,128)`, `(16,1,128)*(16,128,17)`, `(16,1,17)*(16,17,128)`. If that symbol is absent (older libs600ops) or returns -1 (other shapes), the entry point falls back to the VPU `s600_vpu_bmm_f32`; the VPU is fallback only. TAE accuracy is relL2 ~2.3e-5 (test asserts relL2 < 1e-4).
+- `_safe_softmax` / `_softmax`: f32, last dim, `1 <= cols <= 2048`; `_safe_softmax` uses `safe=1`, `_softmax` uses `safe=0`. The VPU composes multiple dispatches above 64 columns.
+- `bmm`: f32, 3-D contiguous after native make-contiguous. Qwen3 attention uses the **TAE matrix unit** (`s600_tae_bmm_f32`, B=16, hi/lo 3-term int8). Missing symbols and runtime errors raise. Unsupported shapes (`rc=-1`, e.g. B=1) also raise by default. Only `FLAGOS_S600_ALLOW_VPU_BMM=1` permits `s600_vpu_bmm_f32` for such shapes, for debugging. Replay enforces the same restriction. The TAE test checks relative L2 error below 1e-4.
 
 The helpers are resolved lazily by `dlsym` so a `libs600ops` build with some
 helpers still runs the ops whose symbol it has; a missing symbol names the
@@ -216,10 +223,9 @@ shared `s600_ctx`.
 
 ### Parameters and composite overloads
 
-`add.Scalar`, `sub.Scalar`, `mul.Scalar`, `div.Scalar` and `rsub.Scalar` are
-`CompositeExplicitAutograd` in torch and reach the registered `*.Tensor`
-kernels through `wrapped_scalar_tensor`; the runtime accepts a CPU scalar
-operand (`numel() <= 1`) and broadcasts it into the scratch. `leaky_relu`,
+`add.Scalar`, `sub.Scalar`, `mul.Scalar`, `div.Scalar` and `rsub.Scalar` have
+generated scalar kernels. Tensor overloads also handle wrapped scalar operands.
+`leaky_relu`,
 `elu`, `gelu`, `softplus`, `pow.Tensor_Scalar`, `silu`, `remainder.Tensor`
 have their own registered kernels.
 
@@ -379,7 +385,7 @@ int/bool promotion), TAE `mm` (contiguous and transposed weights, cache hit,
 M=1/16/2/17/32/33 chunking, failure shapes), expanded/transposed `clone`
 (`test_clone_expanded_view_matches_cpu`), f16 `silu` at 3072/16384/49152,
 large f32 buckets (16384/32768), `mean.dim`, `_safe_softmax`/`_softmax`,
-`bmm` (TAE matrix unit + B!=16 VPU fallback + relL2 check), and the Qwen3
+`bmm` (TAE, unsupported-shape rejection, opt-in VPU and relL2), and the Qwen3
 broadcast/non-contiguous shapes.
 `tests/unit/bpu/test_x86_env.py` assumes no `~/box64-src/x64lib` and no
 pre-set `PYTHONPATH`; the 2 environment-sensitive cases pass with a clean

@@ -175,4 +175,6 @@ def test_async_env_does_not_change_results_in_phase0(monkeypatch):
     x = torch.arange(32, dtype=torch.float32).to("flagos")
     y = torch.ones(32, dtype=torch.float32).to("flagos")
     out = (x + y) * 2.0
-    torch.testing.assert_close(out.cpu(), (torch.arange(32, dtype=torch.float32) + 1) * 2)
+    torch.testing.assert_close(
+        out.cpu(), (torch.arange(32, dtype=torch.float32) + 1) * 2
+    )

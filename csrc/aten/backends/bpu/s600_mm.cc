@@ -17,7 +17,7 @@
 // libs600ops exports s600_tae_mm_f16* (TAE/ACU int8 hi/lo matmul). The
 // operands are flagos fp16 tensors whose data_ptr() is host-mapped BPU
 // memory, so A and C are passed straight through; B is preprocessed once by
-// s600_tae_mm_f16_weight_prepare and cached by (data_ptr, K, N, layout).
+// s600_tae_mm_f16_weight_prepare and cached by (data_ptr, K, N, layout, version).
 // The TAE kernel table is the Qwen3-0.6B set with M in {1,16}; M=1/16 run
 // directly and other M are split into 16-row blocks (tail 2..15 rows are
 // zero-padded to 16, a single tail row uses M=1). Unsupported K/N still
@@ -26,6 +26,7 @@
 #include <ATen/ATen.h>
 #include <ATen/core/Tensor.h>
 #include <c10/core/Scalar.h>
+#include <c10/core/TensorImpl.h>
 #include <c10/util/Exception.h>
 
 #include <dlfcn.h>
@@ -39,7 +40,10 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
+#include "s600_native.h"
 #include "s600_runtime.h"
 #include "s600_stream.h"
 
@@ -105,9 +109,13 @@ Symbols& GetSymbols() {
   return s;
 }
 
+// TAE calls are synchronous. Keep the packed buffer alive for the call, for
+// all jobs of a batch and for as long as a recorded task references it.
+using PreparedWeight = std::shared_ptr<void>;
 struct CachedWeight {
-  at::Tensor weight;
-  void* handle = nullptr;
+  at::Tensor weight;  // pins the storage whose address identifies this layout
+  PreparedWeight handle;
+  uint32_t version;
 };
 
 struct WeightCache {
@@ -125,19 +133,6 @@ WeightCache& GetCache() {
   return cache;
 }
 
-void Evict(WeightCache& cache, const std::string& key, FreeFn free_fn) {
-  auto it = cache.entries.find(key);
-  if (it == cache.entries.end()) return;
-  if (it->second.handle && free_fn) free_fn(it->second.handle);
-  cache.entries.erase(it);
-  for (auto lit = cache.lru.begin(); lit != cache.lru.end(); ++lit) {
-    if (*lit == key) {
-      cache.lru.erase(lit);
-      break;
-    }
-  }
-}
-
 void Touch(WeightCache& cache, const std::string& key) {
   for (auto lit = cache.lru.begin(); lit != cache.lru.end(); ++lit) {
     if (*lit == key) {
@@ -147,55 +142,54 @@ void Touch(WeightCache& cache, const std::string& key) {
   }
 }
 
-at::Tensor MmF16Impl(const at::Tensor& self, const at::Tensor& mat2) {
-  s600::StreamSync("mm");
-  TORCH_CHECK(self.device().is_privateuseone() && mat2.device().is_privateuseone(),
-              "s600ops: mm expects flagos tensors");
-  TORCH_CHECK(self.scalar_type() == at::kHalf, "s600ops: mm only supports float16 A, got ",
-              self.scalar_type());
-  TORCH_CHECK(mat2.scalar_type() == at::kHalf,
-              "s600ops: mm only supports float16 B, got ",
-              mat2.scalar_type());
-  TORCH_CHECK(self.dim() == 2 && mat2.dim() == 2,
-              "s600ops: mm expects 2-D operands, got ", self.sizes(), " and ",
-              mat2.sizes());
-  const int64_t M64 = self.size(0);
-  const int64_t K64 = self.size(1);
-  const int64_t K2 = mat2.size(0);
-  const int64_t N64 = mat2.size(1);
-  TORCH_CHECK(K64 == K2, "s600ops: mm shape mismatch: ", self.sizes(), " x ",
-              mat2.sizes());
-  TORCH_CHECK(M64 >= 0 && K64 >= 0 && N64 >= 0 && M64 <= 2147483647LL &&
-                  K64 <= 2147483647LL && N64 <= 2147483647LL,
-              "s600ops: mm shape too large: ", self.sizes(), " x ",
-              mat2.sizes());
-  const int K = static_cast<int>(K64);
-  const int N = static_cast<int>(N64);
-  TORCH_CHECK(M64 > 0, "s600ops: mm only supports M >= 1, got M=", M64);
-
-  // Normalize A to contiguous row-major (native device-side copy, no CPU
-  // op). Weights normally stay contiguous; non-contiguous A is rare and small.
-  const at::Tensor a_contig = self.is_contiguous() ? self : self.contiguous();
-  TORCH_CHECK(a_contig.is_contiguous() && a_contig.data_ptr() != nullptr,
-              "s600ops: mm could not make A contiguous");
-
-  // B layout: contiguous K x N (b_nk=0, PyTorch mm(A, B)); or an N x K
-  // contiguous weight viewed as B = weight.t() (b_nk=1, nn.Linear). Both
-  // have a contiguous N*K/ K*N region at data_ptr(), which is what
-  // s600_tae_mm_f16_weight_prepare expects.
-  int b_nk = 0;
-  const bool b_contig = mat2.is_contiguous();
-  const bool b_transposed = mat2.stride(0) == 1 && mat2.stride(1) == K;
-  if (b_contig) {
-    b_nk = 0;
-  } else if (b_transposed) {
-    b_nk = 1;
-  } else {
-    TORCH_CHECK(false,
-                "s600ops: mm only supports B contiguous KxN or contiguous NxK "
-                "transposed view (strides (1,K)); got shape ", mat2.sizes(),
-                " strides ", mat2.strides());
+// Called under RuntimeMutex by both ordinary and batched mm. Never read a
+// disabled version counter: inference tensors have no mutation signal.
+PreparedWeight PrepareWeight(const at::Tensor& weight, int K, int N, int b_nk,
+                             const uint16_t* data, const Symbols& sym) {
+  const auto& counter = weight.unsafeGetTensorImpl()->version_counter();
+  const bool tracked = counter.enabled();
+  const uint32_t version = tracked ? counter.current_version() : 0;
+  const std::string key = std::to_string(reinterpret_cast<uintptr_t>(data)) +
+                          "|" + std::to_string(K) + "|" + std::to_string(N) +
+                          "|" + std::to_string(b_nk);
+  auto& cache = GetCache();
+  auto it = cache.entries.find(key);
+  if (it != cache.entries.end()) {
+    if (tracked && it->second.version == version &&
+        it->second.weight.const_data_ptr() == data &&
+        it->second.weight.unsafeGetTensorImpl()->version_counter().current_version() == version) {
+      Touch(cache, key);
+      return it->second.handle;
+    }
+    cache.entries.erase(it);
+    cache.lru.remove(key);
   }
+  // Evict before preparing a potentially large output head. Jobs in the
+  // current batch own their handles even if the LRU evicts them here.
+  if (tracked && cache.entries.size() >= cache.max_entries) {
+    cache.entries.erase(cache.lru.front());
+    cache.lru.pop_front();
+  }
+  void* raw = nullptr;
+  const int rc = sym.prepare(K, N, data, b_nk, &raw);
+  TORCH_CHECK(rc == 0 && raw != nullptr, "s600ops: mm weight_prepare failed (rc=",
+              rc, ") for K=", K, ", N=", N, ", b_nk=", b_nk);
+  PreparedWeight handle(raw, sym.free);
+  if (tracked) {
+    cache.entries.emplace(key, CachedWeight{weight, handle, version});
+    cache.lru.push_back(key);
+  }
+  return handle;
+}
+
+}  // namespace
+
+namespace bpu {
+
+void RunPackedGemm(const at::Tensor& a_contig, const at::Tensor& mat2,
+                   at::Tensor& out, int b_nk) {
+  const int64_t M64 = a_contig.size(0), K64 = a_contig.size(1), N64 = mat2.size(1);
+  const int K = static_cast<int>(K64), N = static_cast<int>(N64);
   const uint16_t* b_ptr =
       reinterpret_cast<const uint16_t*>(mat2.const_data_ptr());
   TORCH_CHECK(b_ptr != nullptr, "s600ops: mm mat2 has a null data pointer");
@@ -221,36 +215,12 @@ at::Tensor MmF16Impl(const at::Tensor& self, const at::Tensor& mat2) {
                 "for this K/N)");
   }
 
-  const std::string key =
-      std::to_string(reinterpret_cast<uintptr_t>(b_ptr)) + "|" +
-      std::to_string(K) + "|" + std::to_string(N) + "|" +
-      std::to_string(b_nk);
-  WeightCache& cache = GetCache();
-  auto it = cache.entries.find(key);
-  void* handle = nullptr;
-  if (it != cache.entries.end()) {
-    handle = it->second.handle;
-    Touch(cache, key);
-  } else {
-    // Evict before preparing so a 1.5 GB lm_head scratch is freed before the
-    // new weight's BPU allocation if needed.
-    if (cache.entries.size() >= cache.max_entries) {
-      // A queued mm may still reference the evicted weight handle. With async
-      // enabled this drains the current stream before freeing it; no-op at 0.
-      s600::StreamSync("mm_weight_evict");
-      Evict(cache, cache.lru.front(), sym.free);
-    }
-    int rc = sym.prepare(K, N, b_ptr, b_nk, &handle);
-    TORCH_CHECK(rc == 0 && handle != nullptr, "s600ops: mm weight_prepare failed (rc=",
-                rc, ") for K=", K, ", N=", N, ", b_nk=", b_nk);
-    CachedWeight cw;
-    cw.weight = mat2;  // keep storage alive so data_ptr cannot be reused
-    cw.handle = handle;
-    cache.entries.emplace(key, std::move(cw));
-    cache.lru.push_back(key);
-  }
+  const bool recording = s600::S600ReplayRecording();
+  TORCH_CHECK(!recording || !mat2.is_inference(),
+              "s600ops: replay requires versioned mm weights");
+  auto prepared = PrepareWeight(mat2, K, N, b_nk, b_ptr, sym);
+  void* handle = prepared.get();
 
-  at::Tensor out = at::empty({M64, N64}, self.options());
   TORCH_CHECK(out.is_contiguous(), "s600ops: mm output is not contiguous");
   void* ctx = s600::RuntimeContext();
   const uint16_t* a_ptr =
@@ -263,9 +233,12 @@ at::Tensor MmF16Impl(const at::Tensor& self, const at::Tensor& mat2) {
 
   auto record_mm = [&](int m, int kk, int nn, const uint16_t* a,
                        void* h, uint16_t* c) {
-    if (!s600::S600ReplayRecording()) return;
+    if (!recording) return;
     s600::S600ReplayTask t;
     t.kind = s600::kReplayTaeMm;
+    t.prepared_weight = prepared;
+    t.source_weight = mat2;
+    t.weight_version = mat2.unsafeGetTensorImpl()->version_counter().current_version();
     t.i0 = m;
     t.i1 = kk;
     t.i2 = nn;
@@ -286,14 +259,14 @@ at::Tensor MmF16Impl(const at::Tensor& self, const at::Tensor& mat2) {
     int rc = sym.mm(ctx, 1, K, N, a_ptr, handle, c_ptr, nullptr);
     TORCH_CHECK(rc == 0, "s600ops: s600_tae_mm_f16 failed (rc=", rc,
                 ") for M=1, K=", K, ", N=", N);
-    return out;
+    return;
   }
   if (M64 == 16) {
     record_mm(16, K, N, a_ptr, handle, c_ptr);
     int rc = sym.mm(ctx, 16, K, N, a_ptr, handle, c_ptr, nullptr);
     TORCH_CHECK(rc == 0, "s600ops: s600_tae_mm_f16 failed (rc=", rc,
                 ") for M=16, K=", K, ", N=", N);
-    return out;
+    return;
   }
 
   // General M: 16-row blocks, zero-padding the block tail. The weight handle
@@ -320,9 +293,9 @@ at::Tensor MmF16Impl(const at::Tensor& self, const at::Tensor& mat2) {
     }
     // 2..15 tail rows: pad to 16, run the M=16 kernel, copy the valid rows.
     if (!pad_a_holder) pad_a_holder = std::make_unique<at::Tensor>(
-        at::empty({16, K64}, self.options()));
+        at::empty({16, K64}, a_contig.options()));
     if (!pad_c_holder) pad_c_holder = std::make_unique<at::Tensor>(
-        at::empty({16, N64}, self.options()));
+        at::empty({16, N64}, a_contig.options()));
     TORCH_CHECK(pad_a_holder->is_contiguous() && pad_c_holder->is_contiguous(),
                 "s600ops: mm pad buffers are not contiguous");
     std::memset(pad_a_holder->data_ptr(), 0,
@@ -346,14 +319,9 @@ at::Tensor MmF16Impl(const at::Tensor& self, const at::Tensor& mat2) {
     std::memcpy(c_ptr + row * N, pad_c_holder->data_ptr(),
                 static_cast<size_t>(rows) * row_c_bytes);
   }
-  return out;
 }
 
-}  // namespace
-
-at::Tensor MmKernelBpu(const at::Tensor& self, const at::Tensor& mat2) {
-  return MmF16Impl(self, mat2);
-}
+}  // namespace bpu
 
 namespace {
 struct BatchCtxState {
@@ -395,8 +363,8 @@ BatchProfileState& GetBatchProfileState() {
   return state;
 }
 
-void* PrepareWeightForBatch(const at::Tensor& mat2, int K, int N,
-                            Symbols& sym) {
+PreparedWeight PrepareWeightForBatch(const at::Tensor& mat2, int K, int N,
+                                     const Symbols& sym) {
   const uint16_t* b_ptr = nullptr;
   int b_nk = 0;
   bool ok = false;
@@ -422,31 +390,7 @@ void* PrepareWeightForBatch(const at::Tensor& mat2, int K, int N,
               mat2.sizes(), " strides ", mat2.strides());
   TORCH_CHECK(mat2.scalar_type() == at::kHalf,
               "s600ops: tae batch weight must be float16");
-  const std::string key =
-      std::to_string(reinterpret_cast<uintptr_t>(b_ptr)) + "|" +
-      std::to_string(K) + "|" + std::to_string(N) + "|" +
-      std::to_string(b_nk);
-  WeightCache& cache = GetCache();
-  auto it = cache.entries.find(key);
-  if (it != cache.entries.end()) {
-    Touch(cache, key);
-    return it->second.handle;
-  }
-  if (cache.entries.size() >= cache.max_entries) {
-    TORCH_CHECK(sym.free != nullptr, "s600ops: tae batch missing weight_free");
-    Evict(cache, cache.lru.front(), sym.free);
-  }
-  void* handle = nullptr;
-  int rc = sym.prepare(K, N, b_ptr, b_nk, &handle);
-  TORCH_CHECK(rc == 0 && handle != nullptr,
-              "s600ops: tae batch weight_prepare failed (rc=", rc,
-              ") for K=", K, ", N=", N, ", b_nk=", b_nk);
-  CachedWeight cw;
-  cw.weight = mat2;
-  cw.handle = handle;
-  cache.entries.emplace(key, std::move(cw));
-  cache.lru.push_back(key);
-  return handle;
+  return PrepareWeight(mat2, K, N, b_nk, b_ptr, sym);
 }
 }  // namespace
 
@@ -467,7 +411,7 @@ std::vector<at::Tensor> TaeMmBatchImpl(const std::vector<at::Tensor>& inputs,
   const int n_jobs = static_cast<int>(inputs.size());
   std::vector<at::Tensor> a_hold(n_jobs), c_hold(n_jobs);
   std::vector<const uint16_t*> a_ptrs(n_jobs);
-  std::vector<void*> handles(n_jobs);
+  std::vector<PreparedWeight> handles(n_jobs);
   std::vector<TaeBatchJob> jobs(n_jobs);
   for (int i = 0; i < n_jobs; ++i) {
     const at::Tensor& x = inputs[i];
@@ -497,8 +441,8 @@ std::vector<at::Tensor> TaeMmBatchImpl(const std::vector<at::Tensor>& inputs,
                 " (A shape ", x.sizes(), ")");
     a_hold[i] = x.is_contiguous() ? x : x.contiguous();
     a_ptrs[i] = reinterpret_cast<const uint16_t*>(a_hold[i].const_data_ptr());
-    handles[i] = PrepareWeightForBatch(w, static_cast<int>(K),
-                                       static_cast<int>(N), sym);
+    handles[i] = PrepareWeightForBatch(
+        w, static_cast<int>(K), static_cast<int>(N), sym);
     if (outputs != nullptr) {
       TORCH_CHECK(outputs->size() == inputs.size(),
                   "s600ops: tae batch outputs length mismatch");
@@ -515,7 +459,7 @@ std::vector<at::Tensor> TaeMmBatchImpl(const std::vector<at::Tensor>& inputs,
     jobs[i].K = static_cast<int>(K);
     jobs[i].N = static_cast<int>(N);
     jobs[i].a_f16 = a_ptrs[i];
-    jobs[i].w = handles[i];
+    jobs[i].w = handles[i].get();
     jobs[i].c_f16 =
         reinterpret_cast<uint16_t*>(c_hold[i].data_ptr());
     jobs[i].c_f32 = nullptr;

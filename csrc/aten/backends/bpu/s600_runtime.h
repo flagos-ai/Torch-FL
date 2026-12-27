@@ -39,6 +39,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -68,8 +69,9 @@ at::Tensor BinaryScalar(const at::Tensor& self, const at::Scalar& other,
                         const at::Scalar& alpha, bool scalar_first,
                         const OpSignature& f32, const OpSignature& f16);
 
-// Parameterised / special elementwise ops (the kernels are hand-written in
-// s600_special.cc and registered through the generated bpu_register.inc).
+// Parameterised / special elementwise ops. Their per-operator wrappers are
+// generated into generated/bpu_kernels.cc and registered through the generated
+// bpu_register.inc; these runtime functions hold the shared implementation.
 at::Tensor LeakyRelu(const at::Tensor& self, const at::Scalar& negative_slope);
 at::Tensor Elu(const at::Tensor& self, const at::Scalar& alpha,
                const at::Scalar& scale, const at::Scalar& input_scale);
@@ -201,11 +203,21 @@ FLAGOS_EXPORT int TaeBatchContexts(void** out, int want);
 bool AsyncRuntimeAvailable();
 void* AsyncStreamCreate();
 bool AsyncStreamDestroy(void* stream);
-bool AsyncStreamSync(void* stream);
+bool AsyncStreamSync(void* stream, bool is_default);
 FLAGOS_EXPORT bool AsyncCtxSync();
-// Drop the pending copy-path output ranges once a ctx/stream sync has drained
-// them (called by s600_stream.cc after a successful sync).
-void AsyncClearPending();
+// Completion queries for the stream layer. StreamQuery records a marker event
+// on the runtime stream and asks the runtime whether everything queued before
+// it has completed; EventCreate/Record/Query/Sync/Destroy back torch events
+// with real s600_event_* handles so a pending submission is never reported as
+// complete. When the loaded libs600ops predates the event API, callers
+// keep the conservative recorded/stream-sync
+// fallback. Query results are 1 = complete, 0 = pending, -1 = error/unrecorded.
+void* AsyncEventCreate();
+void AsyncEventDestroy(void* event);
+bool AsyncEventRecord(void* event, void* stream);
+int AsyncEventQuery(void* event);
+bool AsyncEventSync(void* event);
+int AsyncStreamQuery(void* stream);
 bool AsyncWorkPending();
 
 // Diagnostics for Phase 1: async submission counters plus the runtime's
@@ -263,6 +275,11 @@ enum S600ReplayKind : int {
 };
 
 struct S600ReplayTask {
+  // Pin a recorded TAE handle independently of the weight LRU. Versioned
+  // inputs must not change between capture and replay.
+  std::shared_ptr<void> prepared_weight;
+  at::Tensor source_weight;
+  uint32_t weight_version = 0;
   int kind = 0;
   const void* kernel = nullptr;  // KernelDesc* for VPU tasks
   int nbufs = 0;
