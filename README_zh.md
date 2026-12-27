@@ -35,7 +35,7 @@ FlagOS 是面向多种硬件架构的开源 AI 系统软件栈。**FlagOS 设备
 
 ![PyTorch 通过 flagos 统一访问 13 个平台](docs/assets/flagos-device.svg)
 
-在 Eager 模式下，torch-fl [逐个算子选择执行路径](docs/architecture/)。同一个模型可以同时使用 FlagGems 和厂商内核。地平线 BPU 仅支持[图编译](docs/vendors/bpu/installation.md)。
+在 Eager 模式下，torch-fl [逐个算子选择执行路径](docs/architecture/)。同一个模型可以同时使用 FlagGems 和厂商内核。
 
 ## 快速开始
 
@@ -50,30 +50,24 @@ y = torch.relu(x @ x)
 print(y.cpu().tolist())  # [[0.0, 0.0], [15.0, 10.0]]
 ```
 
-查看[设备查询、切换与同步示例](docs/getting-started/quickstart.md)。地平线 BPU 仅支持图编译，请使用 [BPU 指南](docs/vendors/bpu/installation.md)。
+查看[设备查询、切换与同步示例](docs/getting-started/quickstart.md)。
 
 ## 近期新增能力
 
 | 任务 | 适用平台 | 使用方法 |
 |---|---|---|
 | 捕获并重放确定性推理 | 华为昇腾 | [ACLGraph](docs/getting-started/quickstart.md#aclgraph-on-ascend) 在指定流上捕获前向计算 |
-| 重放固定的 GPU 操作 | NVIDIA、平头哥 PPU 的 Native Host 构建 | [CUDAGraph](docs/getting-started/quickstart.md#cuda-graphs-on-native-host) 支持在 CPU 版 PyTorch 环境中捕获和重放 |
+| 捕获并重放 GPU 操作 | NVIDIA、平头哥 PPU、海光 DCU 的 Native Host 构建 | 在 CPU 版 PyTorch 中使用 [`torch.flagos.CUDAGraph`](docs/getting-started/quickstart.md#cuda-graphs-on-native-host)。海光通过 DTK 记录 HIPGraph。 |
 | 复用推理权重和处理位置信息 | 华为昇腾 | [BF16 权重预打包](docs/vendors/ascend/installation.md#packed-bf16-projection)与[旋转位置编码](docs/vendors/ascend/installation.md#rotary-position-embedding) |
 
 ## 能力
 
-torch-fl 在项目层面提供以下能力：
+- **训练** — 在支持 Autograd 的设备上运行 Eager 模型，通过 [ProcessGroupFlagOS](docs/architecture/distributed-flagcx.md) 使用集合通信和 DDP。
+- **编译与推理** — 用 [`torch.compile`](docs/architecture/torch-compile-integration.md) 编译模型，或在 Eager 模式下使用 [Native Host](#实验性-flaggems-原生-host)。
+- **低精度计算** — 通过 Triton TLE 和 FlagTree 运行 [FP8 软件缩放矩阵乘法](docs/reference/dtype-support.md#software-low-precision-gemm)。
+- **性能分析** — 使用 [`torch.profiler`](docs/architecture/profiler.md) 查看执行轨迹，结合[算子路由配置](docs/reference/operator-support.md)排查 CPU 回退。
 
-- PyTorch eager 张量操作和设备管理
-- Autograd 与模型训练
-- `torch.compile` 集成
-- 通过 `ProcessGroupFlagOS` 支持分布式集合通信和 DDP
-- `torch.profiler` 集成
-- FlagGems/Triton 算子集成
-- 基于 Triton TLE 和 FlagTree 的 [FP8 软件缩放矩阵乘法](docs/reference/dtype-support.md#software-low-precision-gemm)
-- 在 PyTorch 语义允许时，为未覆盖操作提供显式 CPU 回退
-
-各平台的能力可用性和验证状态并不相同。某项功能存在于 torch-fl 代码库中，并不代表每个平台都已实现或验证该功能。平台详情请参阅[兼容性矩阵](docs/reference/compatibility.md)。
+各平台的支持范围和验证结果见[兼容性矩阵](docs/reference/compatibility.md)。
 
 ## 硬件支持
 
@@ -87,7 +81,7 @@ torch-fl 在项目层面提供以下能力：
 | 昆仑芯 Kunlunxin（P800） | 基于厂商 xdnn 算子库的原生 XPU 后端 | Eager、autograd | **实验性** | [Kunlunxin](docs/vendors/kunlunxin/installation.md) |
 | 燧原 GCU | 原生 topsaten 后端，未路由及 int64 算子使用 CPU 回退 | Eager | **实验性** | [GCU](docs/vendors/gcu/installation.md) |
 | 摩尔线程 MUSA | FlagGems 优先的 Triton 内核，原生 mudnn 回退，未路由算子使用 CPU 回退 | Eager、FP16/BF16 AMP | **实验性** | [MUSA](docs/vendors/musa/installation.md) |
-| 地平线 BPU | 无 eager 内核；通过 hbdk4 使用 `torch.compile` 图执行路径 | 仅图编译 | **仅运行时** | [BPU](docs/vendors/bpu/installation.md) |
+| 地平线 BPU | 通过 `FLAGOS_BPU_OPLIB` 加载单算子 `.hbm`，未匹配时回退到 CPU | `torch.compile` 图编译、预编译 HBM 推理 | **有限支持** | [BPU](docs/vendors/bpu/installation.md) |
 | 清微智能 | 基于 Kuiper TX 运行时的 FlagGems-primary；无厂商原生算子库 | Eager（FlagGems 路由）、RNG（主机抽样内核）、Qwen-Image-2.1 旋转位置编码 | **实验性** | [TsingMicro](docs/vendors/tsingmicro/installation.md) |
 | 天数智芯 BI-V150 | FlagGems 优先，辅以 CoreX 原生内核 | Eager | **实验性** | [Iluvatar](docs/vendors/iluvatar/installation.md) |
 | 寒武纪 MLU | FlagGems 优先，辅以 CNNL 原生内核 | 暂无公开验证结果 | **实验性** | — |
@@ -98,7 +92,7 @@ torch-fl 在项目层面提供以下能力：
 - **稳定**：关键路径持续接受测试，并已记录受支持的版本组合。
 - **Beta**：主要路径已经验证，但覆盖范围、打包或发布流程尚未稳定。
 - **实验性**：已在特定配置、模型或硬件环境中完成验证；接口或构建流程仍可能变化。
-- **仅运行时**：已提供设备运行时支持，但该平台不是通用 eager 算子后端。
+- **有限支持**：仅支持特定的执行方式或算子，详见平台指南。
 
 Eager 执行、训练、编译、分布式、profiler、FlagGems 等能力的详细拆分以及真实硬件验证结果，请参阅[兼容性矩阵](docs/reference/compatibility.md)。
 
@@ -147,9 +141,9 @@ torch-fl 根据 PyTorch 内部 ATen 算子注册表生成原生绑定。这些�
 
 ## 实验性 FlagGems 原生 Host
 
-各后端的构建方式、验证结果和限制见英文版对应小节。
+Native Host 在构建 wheel 时编译启动 FlagGems 内核所需的主机端代码，减少 Eager 推理时的 Python 调用开销。模型仍可按原来的方式运行，无需捕获计算图。详见[构建与验证指南](docs/getting-started/native-host.md)。
 
-[NVIDIA](README.md#nvidia) · [平头哥](README.md#t-head-ppu) · [海光](README.md#hygon) · [沐曦](README.md#metax) · [华为昇腾](README.md#huawei-ascend) · [燧原](README.md#enflame) · [Apple Silicon](README.md#apple-silicon)
+[NVIDIA](docs/getting-started/native-host.md#nvidia) · [平头哥](docs/getting-started/native-host.md#t-head-ppu) · [海光](docs/getting-started/native-host.md#hygon) · [沐曦](docs/getting-started/native-host.md#metax) · [华为昇腾](docs/getting-started/native-host.md#huawei-ascend) · [燧原](docs/getting-started/native-host.md#enflame) · [Apple Silicon](docs/getting-started/native-host.md#apple-silicon)
 
 ## 文档
 
