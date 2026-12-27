@@ -321,6 +321,11 @@ class _GuardStreams:
             yield
 
 
+def default_guard_stream(index):
+    handle = _C._get_native_default_raw_stream(index)
+    return _GuardStream(torch.Stream(handle, index, _privateuse1_device_type()))
+
+
 def create_guard_stream(index, priority):
     return _GuardStream(
         torch.Stream(device=torch.device("flagos", index), priority=priority)

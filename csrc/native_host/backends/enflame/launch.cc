@@ -5,6 +5,7 @@
 // All numerical device code continues to come from the installed FlagGems wheel.
 #include "backend_api.h"
 #include <tops/tops_runtime.h>
+#include "tops_launch.h"
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <vector>
@@ -83,7 +84,7 @@ class EnflameKernel final : public Kernel {
     if (arch_ == "gcu400" || arch_ == "gcu410") {
       topsLaunchAttribute attrs[2]{};
       attrs[0].id = topsLaunchAttributeThreadDimension;
-      attrs[0].val.ThreadDim = {warps_, 1, 1};
+      SetThreadDimension(attrs[0], warps_);
       unsigned count = 1;
       if (redundant_) {
         attrs[count].id = topsLaunchAttributeSchedulingPolicy;

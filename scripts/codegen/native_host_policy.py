@@ -196,13 +196,25 @@ _COHORTS = {
         "vendor_torch": "2.10.0+cpu",
         "torch_git_version": "449b1768410104d3ed79d3bcfe4ba1d65c7f22c0",
         "issue": "https://github.com/flagos-ai/Torch-FL/issues/833",
-        "retirement": "Remove the exception after a published FlagGems wheel passes the paired vendor BF16 logit gate and repeated eager performance checks.",
+        "retirement": "Retire the softmax exception after the paired BF16 logit and eager performance checks pass. Retire addmm and zeros_like once published wheels pass warm-cache compilation and two-rank FSDP parity.",
         "operators": [
             {
                 "op": "_softmax",
                 "family": "aclnn",
                 "dtypes": ["Float"],
-                "reason": "Published FP32 softmax fails the fixed BF16 vector-logit limits against torch-npu 2.10. Other FlagGems operators retain their routes.",
+                "reason": "Published FP32 softmax fails the fixed BF16 vector-logit limits against torch-npu 2.10.",
+            },
+            {
+                "op": "addmm",
+                "family": "aclnn",
+                "dtypes": ["Float", "Half", "BFloat16"],
+                "reason": "Dynamo cannot evaluate the Triton dtype in a warm addmm cache key during FSDP forward (FlagGems#13075).",
+            },
+            {
+                "op": "zeros_like",
+                "family": "aclnn",
+                "dtypes": ["Float", "Half", "BFloat16"],
+                "reason": "Compiled zeros_like can return unwritten storage to the ReLU composite (FlagGems#13076).",
             },
         ],
         "sources": [

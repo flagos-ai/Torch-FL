@@ -3,8 +3,11 @@
 #pragma once
 
 #include <flagos.h>
+#include <flagos_env.h>
 
 #include <cstdint>
+#include <exception>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -70,6 +73,31 @@ FLAGOS_EXPORT void SetBackendConfigPath(const std::string& path);
 // Conf keys accept legacy aliases and are matched case-insensitively.
 bool ParseBackendName(const std::string& name, Backend* backend);
 const char* BackendLogName(Backend backend);
+
+const char* BackendName(Backend backend);
+const char* MissingRouteReason(Backend backend);
+inline bool RouteStatsEnabled() {
+  static const bool enabled = flagos_env::EnvFlag("FLAGOS_ROUTE_STATS");
+  return enabled;
+}
+std::map<std::string, int64_t> RouteStats(bool reset);
+
+// Scope a single invocation. Borrowed names must outlive the call. The
+// destructor counts host returns and unwinding without touching the device.
+struct RouteEvent {
+  const char* op;
+  const char* requested;
+  const char* effective;
+  const char* reason;
+  const char* overload;
+  RouteEvent(const char* name, const char* base, const char* path, const char* why,
+             const char* suffix = "") noexcept
+      : op(name), requested(base), effective(path), reason(why), overload(suffix) {}
+  RouteEvent(const RouteEvent&) = delete;
+  RouteEvent& operator=(const RouteEvent&) = delete;
+  const int exceptions = std::uncaught_exceptions();
+  ~RouteEvent() noexcept;
+};
 
 bool LogEnabled(const char* item);
 void ThrowIfForcedBackendMissing(const std::string& op_name, Backend backend);

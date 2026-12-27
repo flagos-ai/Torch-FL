@@ -10,6 +10,28 @@ import torch_fl  # noqa: F401 -- registers the accelerator
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("stable", [False, True])
+def test_sort_long_vector_with_repeated_keys(descending, stable):
+    host = torch.randint(
+        -(343**2), 343**2, (17096,), generator=torch.Generator().manual_seed(1234)
+    )
+    host[:4] = torch.tensor([-(2**63), 2**63 - 1, 0, -(2**63)])
+    data = host.to("flagos")
+    options = {"stable": True} if stable else {}
+    actual = data.sort(dim=-1, descending=descending, **options)
+    expected = host.sort(dim=-1, descending=descending, **options)
+    assert actual.values.device == actual.indices.device == data.device
+    indices = actual.indices.cpu()
+    torch.testing.assert_close(actual.values.cpu(), expected.values, rtol=0, atol=0)
+    torch.testing.assert_close(indices.sort().values, torch.arange(host.numel()))
+    torch.testing.assert_close(host[indices], expected.values)
+    if stable:
+        torch.testing.assert_close(indices, expected.indices)
+    torch.testing.assert_close(data.cpu(), host)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("dtype", [torch.bool, torch.int64, torch.bfloat16])
 def test_stable_sort_preserves_transposed_dense_layout(dtype):
     source = torch.tensor([[[[1, 0], [1, 1]]]], dtype=dtype)

@@ -14,10 +14,49 @@
 
 """Native CUDA Graphs keep captured allocations private through replay."""
 
+import sys
+from types import ModuleType, SimpleNamespace
+
 import pytest
 import torch
 
 from torch_fl._platform import build_info, detect_platform
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("native_graph", [False, True])
+def test_metax_tuner_graph_capability(monkeypatch, native_graph):
+    from torch_fl.accelerator.metax import _metax_compat as compat
+
+    # Exercise the replay protocol even on wheels without Triton.
+    triton = ModuleType("triton")
+    triton.testing = ModuleType("triton.testing")
+    original = object()
+    triton.testing.do_bench_cudagraph = original
+    binding = SimpleNamespace(__module__="torch._C" if native_graph else "torch._utils")
+    syncs = []
+    monkeypatch.setattr(compat, "_metax_synchronize", lambda: syncs.append(True))
+    with monkeypatch.context() as modules:
+        modules.setitem(sys.modules, "triton", triton)
+        modules.setitem(sys.modules, "triton.testing", triton.testing)
+        modules.setattr(
+            compat, "torch", SimpleNamespace(_C=SimpleNamespace(_CUDAGraph=binding))
+        )
+        compat._patch_triton_do_bench()
+    bench = triton.testing.do_bench_cudagraph
+    if native_graph:
+        assert bench is original
+        return
+
+    counter = torch.zeros(8, device="flagos:0")
+    samples = bench(lambda: counter.add_(1), 1, None, None, "all", 3)
+    assert len(samples) == 3
+    assert all(0 <= ms < float("inf") for ms in samples)
+    assert len(syncs) == 4
+    torch.testing.assert_close(counter.cpu(), torch.full((8,), 4.0))
+    assert len(bench(lambda: None, quantiles=[0.5, 0.25, 0.75])) == 3
+    with pytest.raises(ValueError, match="positive integer"):
+        bench(lambda: None, n_retries=0)
 
 
 @pytest.fixture
