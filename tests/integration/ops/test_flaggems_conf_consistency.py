@@ -345,6 +345,7 @@ class TestFlagGemsConfConsistency:
         adapters.add("torch_fl.compat.flaggems.random.fill_low_precision_uniform")
         adapters.add("torch_fl.compat.flaggems.exponential.exp_double")
         adapters.add("torch_fl.compat.flaggems.random.fill_randn")
+        adapters.add("torch_fl.accelerator.hygon._rocblas.vector_norm")
         adapters.add("torch_fl.accelerator.nvidia._cudnn.convolution")
         assert adapters.issubset(paths), sorted(adapters.difference(paths))
         noncanonical = sorted(
