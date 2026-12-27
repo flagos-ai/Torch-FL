@@ -115,10 +115,15 @@ struct HygonRandomRange {
   void operator()(at::TensorIteratorBase& iter, uint64_t width, int64_t low,
                   const std::optional<Generator>& generator) const {
     const auto& out = iter.tensor(0);
-    const auto seed = c10::flagos::ReserveSeed(generator, out.get_device());
+    // Only explicit generators own a PrivateUse1 seed. The default Hygon
+    // generator exposes Philox state through the Python device bridge.
+    c10::IValue seed;
+    if (generator && generator->defined()) {
+      seed = c10::bit_cast<int64_t>(
+          c10::flagos::ReserveSeed(generator, out.get_device()));
+    }
     CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_rng.random_from",
-                         {out, low, c10::bit_cast<int64_t>(width),
-                          c10::bit_cast<int64_t>(seed)});
+                         {out, low, c10::bit_cast<int64_t>(width), seed});
   }
 
   void operator()(at::TensorIteratorBase& iter,
