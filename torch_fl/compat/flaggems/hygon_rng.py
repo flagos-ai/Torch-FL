@@ -134,10 +134,10 @@ def poisson(rate, generator=None):
         raise RuntimeError("poisson rates must be finite and nonnegative")
     with torch.flagos.device(rate.device):
         if generator is not None:
-            seed = _seed(rate.device, generator)
-            generator = torch.Generator(device=f"cuda:{rate.device.index}").manual_seed(
-                seed
-            )
+            from torch_fl.accelerator.nvidia._cuda_compat import _CudaPhiloxGenerator
+
+            # FlagGems reads and advances a private pair of Philox words.
+            generator = _CudaPhiloxGenerator(_seed(rate.device, generator))
         return flag_gems.poisson(rate, generator=generator)
 
 

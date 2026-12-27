@@ -20,20 +20,22 @@ def test_cpu_normal_rejects_flagos_generator_without_mutation():
     assert torch.equal(generator.get_state(), state)
 
 
+def _generator_device(op, device):
+    # Hygon must accept a device generator even if its registration regresses.
+    # On other lanes, the installed kernel determines the generator device.
+    if torch_fl._platform.build_info().vendor == "hygon" or (
+        torch._C._dispatch_has_kernel_for_dispatch_key(op, "PrivateUse1")
+    ):
+        return device
+    return torch.device("cpu")
+
+
 @pytest.mark.anyplatform
 def test_randn_replays_the_explicit_generator():
     device = torch.device("flagos:0")
-    # Hygon must accept a device generator even if its registration regresses.
-    # On other lanes, the installed kernel determines the generator device.
-    uses_device_generator = (
-        torch_fl._platform.build_info().vendor == "hygon"
-        or torch._C._dispatch_has_kernel_for_dispatch_key(
-            "aten::randn.generator", "PrivateUse1"
-        )
-    )
     seed = 17
     generator = torch.Generator(
-        device=device if uses_device_generator else "cpu"
+        device=_generator_device("aten::randn.generator", device)
     ).manual_seed(seed)
     state = generator.get_state()
     cpu_default = torch.random.get_rng_state()
@@ -67,6 +69,43 @@ def test_randn_replays_the_explicit_generator():
         torch.stack((reference.mean(), reference.std())),
         rtol=0,
         atol=0.075,
+    )
+
+
+@pytest.mark.anyplatform
+def test_poisson_replays_the_explicit_generator():
+    device = torch.device("flagos:0")
+    seed = 17
+    rate = torch.full((8192,), 4.0)
+    reference = torch.poisson(rate, generator=torch.Generator().manual_seed(seed))
+    source = rate.to(device)
+    generator = torch.Generator(
+        device=_generator_device("aten::poisson", device)
+    ).manual_seed(seed)
+    state = generator.get_state()
+    cpu_default = torch.get_rng_state()
+    device_default = torch.flagos.get_rng_state(device)
+
+    first = torch.poisson(source, generator=generator)
+    assert first.device == device and first.dtype == reference.dtype
+    assert first.shape == reference.shape
+    assert not torch.equal(state, generator.get_state())
+    actual = first.cpu()
+    second = torch.poisson(source, generator=generator).cpu()
+    assert not torch.equal(actual, second)
+    generator.set_state(state)
+    for expected in (actual, second):
+        replay = torch.poisson(source, generator=generator)
+        torch.testing.assert_close(replay.cpu(), expected, atol=0, rtol=0)
+    assert torch.equal(torch.get_rng_state(), cpu_default)
+    assert torch.equal(torch.flagos.get_rng_state(device), device_default)
+    torch.testing.assert_close(source.cpu(), rate, atol=0, rtol=0)
+    assert (actual >= 0).all() and torch.equal(actual, actual.floor())
+    torch.testing.assert_close(
+        torch.stack((actual.mean(), actual.std())),
+        torch.stack((reference.mean(), reference.std())),
+        rtol=0,
+        atol=0.15,
     )
 
 
