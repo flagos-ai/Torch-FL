@@ -1020,7 +1020,6 @@ def test_wheel_stages_cpp_cuda_graph_header(
         lambda **kwargs: _build_config(platform, "flaggems", native_hosts=native_hosts),
     )
     monkeypatch.setitem(setup_globals, "_write_compatibility_manifest", lambda *a: None)
-    monkeypatch.setattr(command_type, "_prepare_nccl_extension", lambda self: None)
     monkeypatch.setattr(command_type, "_build_native_hosts", lambda self: None)
     monkeypatch.setattr(build_ext, "run", lambda self: None)
 
