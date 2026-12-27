@@ -4555,6 +4555,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("constant_pad_nd", "functional_pure", set()),
         ("cosh.out", "out_variant_gemskwout", {"out"}),
         ("convolution_overrideable", "functional_pure", set()),
+        ("convolution", "functional_pure", set()),
         ("mean", "functional_pure", {"dtype"}),
         ("mean.dim", "functional_pure", {"dtype"}),
         ("var_mean.correction", "tuple_return", {"correction", "keepdim"}),
@@ -4673,6 +4674,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "constant_pad_nd": "constant_pad_nd",
                 "cosh.out": "cosh_out",
                 "convolution_overrideable": "convolution_overrideable",
+                "convolution": "convolution",
                 "mean": "mean",
                 "mean.dim": "mean_dim",
                 "var_mean.correction": "var_mean",
@@ -5320,6 +5322,12 @@ FLAGGEMS_RUNTIME_BROKEN = {
     # Tensor.mul_ dispatches to aten.mul_.Tensor, not mul_.Scalar -- so
     # this route breaks adamw-style foreach/param updates.
     "mul_.Tensor",
+    # (7) unvalidated route: keep the generated FlagGems convolution kernel
+    # available for explicit opt-in until it is validated across backends.
+    # It must not replace the existing vendor or convolution_overrideable
+    # paths by default. This is a routing hold, not a claim that the kernel
+    # is broken.
+    "convolution",
 }
 
 
