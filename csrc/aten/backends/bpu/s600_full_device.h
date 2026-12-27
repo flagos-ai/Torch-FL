@@ -7,9 +7,28 @@
 #include "s600_super.h"
 #include <ATen/ATen.h>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace flagos::bpu::s600 {
+// Generic A3 supertask instance (one kernel, per-layer devs, own arena).
+struct FdA3Task {
+  SuperKernel* kern = nullptr;
+  int slots = 0;
+  size_t layer_stride = 0;   // per-layer region (usage==1 buffers: weights/ro/inputs)
+  size_t sh_stride = 0;      // shared region (usage!=1: scratch/outputs, allocated once)
+  size_t sh_cache_stride = 0;  // cacheable shared region (task-internal scratch)
+  void* sh_cache_arena = nullptr;
+  size_t layer_cache_stride = 0;  // cacheable per-layer region (host-written inputs)
+  void* layer_cache_arena = nullptr;
+  std::vector<size_t> sizes;       // [slots]
+  std::vector<uint32_t> usage;     // [slots]
+  std::vector<size_t> offs;        // [slots] byte offset within layer
+  std::vector<long> aliases;       // triples: dst, src, delta
+  std::vector<std::vector<void*>> devs;  // [nlayers][slots]
+  void* arena = nullptr;           // single BPU alloc (non-cacheable)
+  bool loaded = false;
+};
 struct FdLayer {
   at::Tensor q, k, v, o, gate, up, down, input_norm, post_norm, q_norm, k_norm;
 };
@@ -143,6 +162,68 @@ struct FdPlan {
   unsigned long long dec_ai8_used = 0, dec_ai8_fb = 0;
   bool ai8_prof = false;  // FLAGOS_S600_AI8_PROF=1 stage timers
   unsigned long long ai8p_step[16] = {};
+  // ---- Task-A fused attention supertask (proto; env FLAGOS_S600_DEC_TASK_A)
+  // 15-buffer image (a2_full_final): per-layer params_qk/sm_param/params_pv/
+  // dummy/qk_a/qk_b/pv_b + shared c_qk/scores/probs_i8/a_pv/c_pv/attn_lo/
+  // attn_hi, c_pv_hi aliases c_pv+12288.  Runs only at dec_L==a2ta_target_L
+  // with pre-generated qk_b/pv_b (real KV cache at target L).
+  bool a2ta_enabled = false;
+  bool a2ta_all = false;  // FLAGOS_S600_TASK_A_ALL=1: run at every decode step
+  int a2ta_target_L = 24;
+  int a2ta_layer = -1;  // -1: all layers
+  SuperKernel* a2ta_kern = nullptr;  // owned
+  void* a2ta_arena = nullptr;        // cacheable small params (nlay*68K)
+  void* a2ta_kv_arena = nullptr;     // non-cacheable KV (nlay*320K)
+  void* a2ta_sh_arena = nullptr;     // non-cacheable shared work buffers
+  size_t a2ta_layer_stride = 0;
+  std::vector<void*> a2ta_devs;  // [n_layers][15]
+  std::vector<float> a2ta_sK;    // [n_layers][8] fixed K scale per group
+  std::vector<float> a2ta_sV;    // [n_layers][8] fixed V scale per group
+  std::vector<uint8_t> a2ta_ovf;  // per layer: KV overflow -> old path
+  std::string a2ta_old_dump_dir;  // baseline old-attn dump at target L
+  unsigned long long a2ta_total_calls = 0;
+  bool a2ta_cacheable = false;   // arena allocated BPU_CACHEABLE + manual flushes
+  void* a2ta_sym_flush = nullptr;  // hb_bpu_mem_cache_flush
+  // ---- A3 pipeline skeleton (FLAGOS_S600_A3=1; fully off by default) ----
+  bool a3_enabled = false;
+  int a3_nlayers = 0;
+  FdA3Task a3_p, a3_a, a3_t1, a3_t2, a3_t3;
+  FdA3Task a3_a1, a3_a2;            // split A' = A1 (qknorm/qk_a/params_qk) + A2 (QK4 attn)
+  bool a3_wired = false;            // A1+A2 ready -> full A3 decode path
+  int a3_pos = 0;                   // token position for A1 qtab/ktab & sm_param
+  std::vector<float> a3_sK, a3_sV;  // [nlayers][8] calibrated K/V scales
+  void* a3_qktab_dev = nullptr;     // [nlayers][64][qtab 2048 | ktab 2048]
+  void* a3_sym_flush = nullptr;     // hb_bpu_mem_cache_flush (cacheable buffers)
+  bool a3_cache_a2in = false;       // FLAGOS_S600_A3_CACHE_A2IN=1: A2 host inputs cacheable
+  void* a3_stream = nullptr;        // s600_stream* for async A3 pipelining (null=sync)
+  void* a3_ev_p = nullptr;          // s600_event*: P' done (path A, host writes under A1)
+  int a3_p_i_ktab = -1;             // P' extra role (a3qkv8s_k): ktab input
+  int a3_p_i_kn = -1;               // P' extra role (a3qkv8s_k): kn output
+  bool a3_kn_from_p = false;        // true: qk_b reads P'.kn (A1 = a1q4b, no k path)
+  bool a3_att_direct = false;       // true: A2 writes shared ATT directly (a2qk4a)
+  int a3_a1_i_q0 = 0, a3_a1_i_q1 = 0, a3_a1_i_k = 0, a3_a1_i_qtab = 0,
+      a3_a1_i_ktab = 0, a3_a1_i_sk = 0, a3_a1_i_kn = 0, a3_a1_i_scales = 0,
+      a3_a1_i_qka = 0, a3_a1_i_pqk = 0, a3_a1_i_qn = -1;
+  int a3_a2_i_cqk = 0, a3_a2_i_pqk = 0, a3_a2_i_scores = 0, a3_a2_i_sm = 0,
+      a3_a2_i_probs = 0, a3_a2_i_apv = 0, a3_a2_i_cpv = 0, a3_a2_i_ppv = 0,
+      a3_a2_i_alo = 0, a3_a2_i_sv = 0, a3_a2_i_qka = 0, a3_a2_i_ahi = 0,
+      a3_a2_i_qkb = 0, a3_a2_i_pvb = 0, a3_a2_i_cpvhi = 0;
+  void* a3_shared = nullptr;        // shared activation connectors
+  std::vector<uint16_t> a3_hnorm;   // f16 h_norm [1024] (host staging)
+  std::vector<uint16_t> a3_hidden;  // f16 hidden x [1024] for prequant diag
+  std::vector<float> a3_qkv_sB;     // [nlayers][4][1024] sB host copy
+  std::string a3_smoke_dir;
+  std::string a3_ndir;              // norm/fixture dir
+  // Task-P' binding (resolved from bufroles.txt):
+  // layout 1 = static bcat (Wq0/Wq1/Wk/Wv, ro 32KB); 2 = split (Whi/Wlo, ro 16KB)
+  int a3_p_layout = 0;
+  int a3_p_ro_static = 1;           // 1: ro[1]=sB/4096 static + s@Aq3[3K]x256; 0: dynamic sA*sB
+  bool a3_free_f16 = false;         // FLAGOS_S600_A3_FREE_F16=1: f16 layer weights were released
+  int a3_p_i_aq3 = 0, a3_p_i_ro[4] = {0, 0, 0, 0}, a3_p_i_out[4] = {0, 0, 0, 0};
+  int a3_p_i_w[4][2] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
+  unsigned long long a3_quant_ns = 0, a3_ro_ns = 0;
+  unsigned long long a3_task_ns[8] = {0};  // P', A1, host, A2, T1, T2, T3, misc
+  unsigned long long a3_calls = 0;
 };
 FLAGOS_EXPORT FdPlan* FdCreate(std::vector<at::Tensor> const& flat,
                               std::vector<std::vector<at::Tensor>> const& qtab,

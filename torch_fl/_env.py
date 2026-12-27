@@ -707,6 +707,109 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "Directory of import-only stand-ins for numba and torch, which hbdk4's "
         "ONNX entry point imports unconditionally",
     ),
+    # --- S600 A3 decode (docs/vendors/bpu/s600_a3_decode.md) ---------------
+    "FLAGOS_S600_A3": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Enable the S600 A3 decode pipeline (P'/A1/host QK4/A2/T1/T2/T3) for "
+        "Qwen3-0.6B. Off by default; when off the legacy FD path is untouched",
+    ),
+    "FLAGOS_S600_A3_MODELS": (
+        SCOPE_RUNTIME,
+        "~/.cache/torch_fl/s600ops/models/qwen3-0.6b-a3-0.3.0",
+        "A3 model package root: a3qkv8s_k/ a1q4b/ a2qk4a/ a3_t1/ a3_t2/ a3_t3/ "
+        "qktab.bin a3_sK.bin a3_sV.bin",
+    ),
+    "FLAGOS_S600_A3_WEIGHTS": (
+        SCOPE_RUNTIME,
+        "~/.cache/torch_fl/s600ops/weights/qwen3-0.6b-a3-0.3.0",
+        "A3 weights root with w2/ (q/k/v/o/gate/up/down bcat+scale), qkv/ (A3 QKV "
+        "slices) and norm/; exported by the weights script, not shipped",
+    ),
+    "FLAGOS_S600_A3_ASYNC": (
+        SCOPE_RUNTIME,
+        "1 (on)",
+        "Use the s600ops async stream/event pipeline (3-4 waits per layer). Set "
+        "0 to fall back to the synchronous path",
+    ),
+    "FLAGOS_S600_A3_FREE_F16": (
+        SCOPE_RUNTIME,
+        "1 (A3 on), 0 (A3 off)",
+        "Drop the Python-side f16 q/k/v/o/gate/up/down weights and the f16 KV "
+        "cache before loading the A3 arenas (saves memory; needed for the "
+        "28-layer package). Off for the legacy path",
+    ),
+    "FLAGOS_S600_A3_CACHE": (
+        SCOPE_RUNTIME,
+        "1 (on)",
+        "Allocate task-internal A3 scratch buffers BPU-cacheable. Set 0 to "
+        "allocate everything non-cacheable",
+    ),
+    "FLAGOS_S600_A3_STATS": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Print one FD_A3_DECODE phase-breakdown line per decoded token",
+    ),
+    "FLAGOS_S600_A3_P_DIR": (
+        SCOPE_RUNTIME,
+        "Unset",
+        "Override the P' model directory (default <MODELS>/a3qkv8s_k)",
+    ),
+    "FLAGOS_S600_A3_A1_DIR": (
+        SCOPE_RUNTIME,
+        "Unset",
+        "Override the A1 model directory (default <MODELS>/a1q4b)",
+    ),
+    "FLAGOS_S600_A3_A2_DIR": (
+        SCOPE_RUNTIME,
+        "Unset",
+        "Override the A2 model directory (default <MODELS>/a2qk4a)",
+    ),
+    "FLAGOS_S600_A3_T1_DIR": (
+        SCOPE_RUNTIME,
+        "Unset",
+        "Override the T1 model directory (default <MODELS>/a3_t1)",
+    ),
+    "FLAGOS_S600_A3_T2_DIR": (
+        SCOPE_RUNTIME,
+        "Unset",
+        "Override the T2 model directory (default <MODELS>/a3_t2)",
+    ),
+    "FLAGOS_S600_A3_T3_DIR": (
+        SCOPE_RUNTIME,
+        "Unset",
+        "Override the T3 model directory (default <MODELS>/a3_t3)",
+    ),
+    "FLAGOS_S600_A3_QKTAB": (
+        SCOPE_RUNTIME,
+        "Unset",
+        "Override the rope/qknorm table file (default <MODELS>/qktab.bin)",
+    ),
+    "FLAGOS_S600_A3_SK": (
+        SCOPE_RUNTIME,
+        "Unset",
+        "Override the K scale table (default <MODELS>/a3_sK.bin)",
+    ),
+    "FLAGOS_S600_A3_SV": (
+        SCOPE_RUNTIME,
+        "Unset",
+        "Override the V scale table (default <MODELS>/a3_sV.bin)",
+    ),
+    "FLAGOS_S600_A3_W2_DIR": (
+        SCOPE_RUNTIME,
+        "Unset",
+        "Override the W2 weights directory (default <WEIGHTS>/w2)",
+    ),
+    "FLAGOS_S600_A3_QKV_WEIGHTS": (
+        SCOPE_RUNTIME,
+        "Unset",
+        "Override the A3 QKV weights directory (default <WEIGHTS>/qkv)",
+    ),
+    "FLAGOS_S600_A3_NORM_WEIGHTS": (
+        SCOPE_RUNTIME,
+        "Unset",
+        "Override the norm weights directory (default <WEIGHTS>/norm)",
+    ),
 }
 
 # Names torch_fl used to read and no longer does. An exported value is inert:

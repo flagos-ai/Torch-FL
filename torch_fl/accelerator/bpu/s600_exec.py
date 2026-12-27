@@ -936,27 +936,63 @@ class Qwen3DecodeExecutor:
         self._last_logits_cpu = value
 
     def build_full_device(self):
-        """Build the C++ PlanHandle (weights/KV/tables owner)."""
+        """Build the C++ PlanHandle (weights/KV/tables owner).
+
+        A3 decode (``FLAGOS_S600_A3=1``) is the only consumer of ``free16``:
+        when it is on (the default while A3 is on), the Python-side f16
+        layer weights are not passed to ``_s600_fd_create`` and are dropped
+        before the call so the BPU heap is free for the A3 arenas.  An
+        explicit ``FLAGOS_S600_A3_FREE_F16=0`` keeps them (small/debug runs
+        only; the full 28-layer package needs free16).  With A3 off the
+        legacy path is unchanged (``free16`` is False).
+        """
         m = self.model
+        _ff = os.environ.get("FLAGOS_S600_A3_FREE_F16", "")
+        if _ff != "":
+            free16 = _ff != "0"
+        else:
+            free16 = os.environ.get("FLAGOS_S600_A3", "0") not in ("", "0")
         flat = [m.model.embed_tokens.weight, m.lm_head.weight,
                 m.model.norm.weight]
         for lay in range(self.n_layers):
             L = m.model.layers[lay]
-            flat += [L.self_attn.q_proj.weight, L.self_attn.k_proj.weight,
-                     L.self_attn.v_proj.weight, L.self_attn.o_proj.weight,
-                     L.mlp.gate_proj.weight, L.mlp.up_proj.weight,
-                     L.mlp.down_proj.weight, L.input_layernorm.weight,
-                     L.post_attention_layernorm.weight,
-                     L.self_attn.q_norm.weight, L.self_attn.k_norm.weight]
-        # FD KV layout: 8-head compact token-major [n_layers, max_seq, n_kv,
-        # head_dim] by default (FdKvWrite uses s600_own_kv_write_f16_tm and the
-        # token-major TAE attention APIs).  Allocated separately from the
-        # Python plan executor's 16-head head-major KV so the Python reference
-        # path keeps working.  FLAGOS_S600_KV_LAYOUT=16 keeps the legacy
-        # 16-head head-major FD KV.
+            if free16:
+                # A3 pipeline: f16 q/k/v/o/gate/up/down are unused (FD loads W2
+                # from disk into its A3 arenas).  Pass empty placeholders and
+                # drop the model before FdCreate so BPU memory is reclaimed.
+                empty = torch.empty(0, dtype=torch.float16, device=self.device)
+                flat += [empty, empty, empty, empty, empty, empty, empty,
+                         L.input_layernorm.weight,
+                         L.post_attention_layernorm.weight,
+                         L.self_attn.q_norm.weight, L.self_attn.k_norm.weight]
+            else:
+                flat += [L.self_attn.q_proj.weight, L.self_attn.k_proj.weight,
+                         L.self_attn.v_proj.weight, L.self_attn.o_proj.weight,
+                         L.mlp.gate_proj.weight, L.mlp.up_proj.weight,
+                         L.mlp.down_proj.weight, L.input_layernorm.weight,
+                         L.post_attention_layernorm.weight,
+                         L.self_attn.q_norm.weight, L.self_attn.k_norm.weight]
+        # FD KV layout (legacy FD path only): 8-head compact token-major
+        # [n_layers, max_seq, n_kv, head_dim] by default (FdKvWrite uses
+        # s600_own_kv_write_f16_tm and the token-major TAE attention APIs).
+        # Allocated separately from the Python plan executor's 16-head
+        # head-major KV so the Python reference path keeps working.
+        # FLAGOS_S600_KV_LAYOUT=16 keeps the legacy 16-head head-major KV.
         kv_k, kv_v = self.kv_k, self.kv_v
         self.fd_kv_layout = os.environ.get("FLAGOS_S600_KV_LAYOUT", "8")
-        if self.fd_kv_layout != "16":
+        if free16:
+            # A3 pipeline: there is no f16 KV cache at all -- A2 attends over
+            # its own int8 qk_b/pv_b (20-slot/24-slot) arenas, filled by the
+            # host QK4 writer.  Passing empty placeholders and skipping the
+            # f16 fd_kv allocation saves ~73 MB of BPU memory (28 layers x
+            # 32 slots); C++ FdCreate mirrors this by skipping the kv8 check
+            # and allocation when FLAGOS_S600_A3=1 with free16 on.
+            empty_kv = torch.empty(0, dtype=torch.float16, device=self.device)
+            kv_k = empty_kv
+            kv_v = empty_kv
+            self.fd_kv_k = None
+            self.fd_kv_v = None
+        elif self.fd_kv_layout != "16":
             shape = (self.n_layers, self.max_seq, self.n_kv, self.head_dim)
             if (getattr(self, "fd_kv_k", None) is None
                     or tuple(self.fd_kv_k.shape) != shape
@@ -966,12 +1002,51 @@ class Qwen3DecodeExecutor:
                 self.fd_kv_v = torch.zeros_like(self.fd_kv_k)
             kv_k, kv_v = self.fd_kv_k, self.fd_kv_v
         flat += [kv_k, kv_v]
+        if free16:
+            # Drop every Python-side reference to the f16 layer weights (model,
+            # legacy plan buffers, rope/qk tables, legacy 16-head KV) BEFORE
+            # FdCreate so BPU memory is reclaimed before the A3 arenas alloc.
+            self.model = None
+            m = None
+            L = None
+            self.weight_tensors = {}
+            self.buffers = {}
+            self.static_buffers = {}
+            self._own_rms_w = {}
+            self.plan = None
+            self.slot_by_name = {}
+            self.weight_slots = {}
+            self.qk_q_tables = []
+            self.qk_k_tables = []
+            self.kv_k = None
+            self.kv_v = None
+            self.cos_q = self.sin_q = self.cs_q = self.cs_k = None
+            self.cos_k = self.sin_k = None
+            self.scores_buf = None
+            import gc
+            gc.collect()
+            # Return the freed BPU blocks to the ION heap so FD's A3 arenas
+            # (hb_bpu_mem_alloc) can use them.
+            try:
+                import torch.flagos as _flagos_dev
+                _flagos_dev.empty_cache()
+            except Exception:
+                pass
         self._fd_plan = torch_fl._C._s600_fd_create(
-            flat, self.qk_q_tables, self.qk_k_tables,
+            flat,
+            [] if free16 else self.qk_q_tables,
+            [] if free16 else self.qk_k_tables,
             self.n_layers, self.n_heads, self.n_kv, self.head_dim,
             self.hidden, self.inter, self.vocab, self.max_seq,
             self.batch_cores, self.eps, self.scale,
         )
+        if free16:
+            self.model = None
+            flat = None
+            self.fd_kv_k = None
+            self.fd_kv_v = None
+            import gc
+            gc.collect()
         return self._fd_plan
 
     def fd_stats(self):
