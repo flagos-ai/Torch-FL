@@ -90,6 +90,8 @@ FLAGGEMS_ROUTING_CALLS = {
     "any": "torch.any(a)",
     "amax": "torch.amax(a, 1)",
     "amin": "torch.amin(a, 1)",
+    "argmax": "torch.argmax(a, 1)",
+    "argmin": "torch.argmin(a, 1)",
     "min.dim": "torch.min(a, 1)",
     "sub.Tensor": "a - b",
     "pow.Tensor_Tensor": "a ** b",
