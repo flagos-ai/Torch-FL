@@ -192,6 +192,7 @@ class KernelEntry:
             type(wrapper) is Autotuner
             and _launcher.backend_contract()["vendor"] == "nvidia"
         )
+        selector = nvidia_autotuner and callable(fixed)
         if (lib_tuner and not self.permit_single_config) or (
             not lib_tuner and fixed is None and not nvidia_autotuner
         ):
@@ -207,7 +208,10 @@ class KernelEntry:
             or getattr(wrapper, "user_defined_post_hook", False)
             or getattr(wrapper, "reset_to_zero", ())
             or getattr(wrapper, "restore_value", ())
-            or getattr(wrapper, "early_config_prune", None) is not None
+            or (
+                not selector
+                and getattr(wrapper, "early_config_prune", None) is not None
+            )
             or getattr(wrapper, "perf_model", None) is not None
         ):
             return None
@@ -225,7 +229,7 @@ class KernelEntry:
                 )
             except RuntimeError:
                 return None
-        if fixed is not None:
+        if fixed is not None and not selector:
             return next(
                 (
                     config
@@ -235,8 +239,7 @@ class KernelEntry:
                 None,
             )
         if nvidia_autotuner and len(configs) > 1:
-            # Use the same shape and dtype key as Autotuner.run. A miss still
-            # belongs to Triton so it can benchmark and select a configuration.
+            # Honor an existing choice for the same shape and dtype key.
             named = {**dict(zip(wrapper.arg_names, args)), **options}
             named = {
                 name: value
@@ -248,7 +251,15 @@ class KernelEntry:
                 str(value.dtype) for value in named.values() if hasattr(value, "dtype")
             )
             config = wrapper.cache.get(key)
-            return config if config is not None and config.pre_hook is None else None
+            if config is not None:
+                return config if config.pre_hook is None else None
+            if not selector:
+                return None
+        if selector:
+            config = fixed(wrapper, args, options)
+            if config is None or config.pre_hook is not None:
+                return None
+            return config if any(config is c for c in configs) else None
         if cost_model_mode:
             # The cost model skips prediction for a singleton. Preserve
             # existing tuning when it could select another configuration.

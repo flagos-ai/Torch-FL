@@ -910,6 +910,27 @@ def collect_modules(functions):
     return modules
 
 
+def _index_put_source(provider, sample):
+    # IndexPutFunction specializes on the number and broadcast rank of the
+    # indices as well as the input rank. Keep each input rank in one module.
+    owner = provider.IndexPutFunction()
+    sources = {}
+    for count in range(1, sample.ndim + 1):
+        for index_rank in range(1, 9):
+            indices = [types.SimpleNamespace(ndim=index_rank)] * count
+            inputs = (sample, indices, None)
+            key = owner.arg_key(*inputs)
+            if not key.isidentifier() or key in sources:
+                raise ValueError(f"invalid index_put specialization: {key}")
+            sources[key] = provider.generate_code(
+                inputs,
+                f"_index_put_wrapper_{key}",
+                f"_index_put_jit_{key}",
+                provider.IndentedBuffer(),
+            ).getvalue()
+    return "\n".join(sources.values())
+
+
 def stage_rank_modules(provider, namespace, package, family):
     """Stage the published rank-specialized generators before host compilation."""
     modules, ranks = {}, {}
@@ -920,21 +941,24 @@ def stage_rank_modules(provider, namespace, package, family):
         "scatter": 1,
         "scatter_add": 1,
         "gather": 0,
-    }[family]
+    }
     for rank in range(1, 9):
         stem = f"_flaggems_{family}_rank_{rank}"
         path = package / f"{stem}.py"
         sample = types.SimpleNamespace(shape=(1,) * rank, ndim=rank)
-        inputs = (None,) * sample_index + (sample,)
-        wrappers = (f"_{family}_wrapper",)
-        if family == "pad":
-            wrappers += ("_pad_wrapper_out",)
-        source = provider.generate_code(
-            inputs,
-            *wrappers,
-            f"_{family}_jit_rank_{rank}",
-            provider.IndentedBuffer(),
-        ).getvalue()
+        if family == "index_put":
+            source = _index_put_source(provider, sample)
+        else:
+            inputs = (None,) * sample_index[family] + (sample,)
+            wrappers = (f"_{family}_wrapper",)
+            if family == "pad":
+                wrappers += ("_pad_wrapper_out",)
+            source = provider.generate_code(
+                inputs,
+                *wrappers,
+                f"_{family}_jit_rank_{rank}",
+                provider.IndentedBuffer(),
+            ).getvalue()
         write_changed(path, source)
         name = f"{namespace}.{stem}"
         spec = importlib.util.spec_from_file_location(name, path)
@@ -1133,6 +1157,10 @@ def stage_python_hosts(
     ):
         ranked_providers += (
             ("index_add", "flag_gems.ops.index_add", "index_add_ranks"),
+        )
+    if vendor == "nvidia":
+        ranked_providers += (
+            ("index_put", "flag_gems.ops.index_put", "index_put_ranks"),
         )
     if vendor == "thead":
         ranked_providers += (

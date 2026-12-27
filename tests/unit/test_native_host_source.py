@@ -223,6 +223,86 @@ def test_nvidia_plain_autotuner_reuses_only_known_configs(
     assert getattr(config, "tile", None) == expected
 
 
+def test_nvidia_layer_norm_selects_only_published_pruned_rows(
+    monkeypatch, native_kernel_runtime
+):
+    from native_host_test_utils import import_native_host
+
+    backend = import_native_host("backends.nvidia")
+    runtime = native_kernel_runtime
+    runtime._launcher.backend_contract = lambda: {"vendor": "nvidia"}
+    libentry = types.SimpleNamespace(
+        LibTuner=type("LibTuner", (), {}),
+        LibTunerRunMode=Enum("LibTunerRunMode", "NORMAL PROFILE"),
+    )
+    monkeypatch.setitem(sys.modules, "flag_gems.utils.libentry", libentry)
+    monkeypatch.setitem(
+        sys.modules, "flag_gems.runtime", types.SimpleNamespace(TuningMode=None)
+    )
+    tuner = sys.modules["triton.runtime"].Autotuner()
+    tuner.arg_names = ("M", "N")
+    tuner.keys = ["M", "N"]
+    tuner.cache = {}
+    small, large, excluded = tuner.configs = [
+        types.SimpleNamespace(pre_hook=None, kwargs={"TILE_M": t}, num_warps=w)
+        for t, w in ((8, 2), (16, 4), (4, 4))
+    ]
+
+    def prune(configs, named, **kwargs):
+        assert named == {"M": 4}
+        return configs[:1] if kwargs["N"] == 16 else configs[:2]
+
+    entry = types.SimpleNamespace(
+        arg_names=tuner.arg_names, jit_function=types.SimpleNamespace(params=())
+    )
+    kernel = runtime.KernelEntry(entry, entry, eager_config=backend._layer_norm_config)
+    tuner.early_config_prune = prune
+
+    def select(n):
+        return kernel.autotuner_config(tuner, (4,), {"N": n})
+
+    assert select(16) is None
+    monkeypatch.setattr(backend, "_published_layer_norm_pruner", lambda f: f is prune)
+    assert select(16) is small
+    assert select(2048) is large
+    small.pre_hook = lambda _: None
+    assert select(16) is None
+    tuner.cache[(4, 2048)] = small
+    assert select(2048) is None
+    small.pre_hook = None
+    assert select(2048) is small
+    tuner.cache.clear()
+    tuner._run_mode = libentry.LibTunerRunMode.PROFILE
+    assert select(2048) is None
+    tuner._run_mode = libentry.LibTunerRunMode.NORMAL
+    tuner.user_defined_post_hook = True
+    assert select(2048) is None
+    tuner.user_defined_post_hook = False
+    tuner.configs = [excluded]
+    kernel.eager_config = lambda *_: large
+    assert select(2048) is None
+
+
+def test_nvidia_extrema_bind_only_known_cuda_validation_globals(tmp_path, monkeypatch):
+    from native_host_test_utils import import_native_host
+
+    backend = import_native_host("backends.nvidia")
+    path = tmp_path / "extrema.py"
+    path.write_bytes(b"device = 'cuda'\n")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    modules = {}
+    for name in ("maximum", "minimum"):
+        modules[name] = types.SimpleNamespace(device="cuda", __file__=str(path))
+        monkeypatch.setitem(sys.modules, "flag_gems.ops." + name, modules[name])
+    monkeypatch.setitem(backend._EXTREMA_SOURCES, "minimum", digest)
+    backend.Backend().initialize_runtime()
+    assert modules["minimum"].device == "flagos"
+    assert modules["maximum"].device == "cuda"
+    modules["minimum"].device = "cpu"
+    backend.Backend().initialize_runtime()
+    assert modules["minimum"].device == "cpu"
+
+
 @pytest.mark.parametrize("name", ["any_kernel_dim", "mm_kernel_general", "bmm_kernel"])
 def test_thead_native_config_requires_a_matching_published_candidate(
     native_kernel_runtime, monkeypatch, name

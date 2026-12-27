@@ -44,6 +44,20 @@ def test_vector_mask_coordinates_and_values(length, period):
 
 
 @pytest.mark.anyplatform
+def test_advanced_index_update_broadcasts_separated_dimensions():
+    host = torch.arange(60).reshape(3, 4, 5)
+    device = host.to("flagos:0")
+    rows = torch.tensor([[0], [-1]])
+    columns = torch.tensor([[4, 0]])
+    values = torch.arange(16).reshape(2, 2, 4) - 32
+    host[rows, :, columns] = values
+    device[rows.to(device.device), :, columns.to(device.device)] = values.to(
+        device.device
+    )
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_scalar_cube_preserves_input_and_allocates_output():
     host = (torch.arange(561).reshape(17, 33) % 11 - 5).float() / 8
     device = host.to("flagos:0")

@@ -320,6 +320,36 @@ def test_native_index_add_uses_the_staged_overloads(monkeypatch):
     assert resolved.overloads == {"2": rank_two._index_add_wrapper}
 
 
+def test_native_index_put_binds_only_staged_broadcast_signatures(monkeypatch):
+    _mock_flaggems_runtime(monkeypatch, type("Kernel", (), {}))
+    module = "flag_gems.ops.index_put"
+    source = type("IndexPutFunction", (), {"__module__": module})
+    compiled = type("CompiledIndexPut", (), {})
+    keys = (
+        "inp_rank_3_indices_len_2_index_rank_2",
+        "inp_rank_3_indices_len_1_index_rank_1",
+    )
+    wrappers = {key: object() for key in keys}
+    functions = {f"_index_put_wrapper_{k}": v for k, v in wrappers.items()}
+    hosts = loader.Hosts.__new__(loader.Hosts)
+    hosts.objects = {}
+    hosts.gather_ranks = hosts.padding_ranks = {}
+    hosts.index_copy_ranks = hosts.index_add_ranks = {}
+    hosts.scatter_ranks = hosts.scatter_add_ranks = {}
+    hosts.index_put_ranks = {"3": "rank_three"}
+    hosts.originals = {module: SimpleNamespace(IndexPutFunction=source)}
+    hosts.modules = {
+        module: SimpleNamespace(IndexPutFunction=compiled),
+        "rank_three": SimpleNamespace(**functions, _index_put_wrapper_extra=object()),
+    }
+    hosts.manifest = {"modules": {"rank_three": {"functions": list(functions)}}}
+    original = source()
+    original.overloads = {"obsolete": object()}
+    resolved = hosts.resolve(original)
+    assert isinstance(resolved, compiled)
+    assert resolved.overloads == wrappers
+
+
 @pytest.mark.parametrize("family", ["scatter", "scatter_add"])
 def test_native_scatter_binds_the_staged_rank(monkeypatch, family):
     _mock_flaggems_runtime(monkeypatch, type("Kernel", (), {}))

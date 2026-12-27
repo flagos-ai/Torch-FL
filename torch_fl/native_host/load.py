@@ -384,6 +384,7 @@ class Hosts:
         self.padding_ranks = self.manifest.get("padding_ranks", {})
         self.index_copy_ranks = self.manifest.get("index_copy_ranks", {})
         self.index_add_ranks = self.manifest.get("index_add_ranks", {})
+        self.index_put_ranks = self.manifest.get("index_put_ranks", {})
         self.scatter_ranks = self.manifest.get("scatter_ranks", {})
         self.scatter_add_ranks = self.manifest.get("scatter_add_ranks", {})
         self.gather_ranks = self.manifest.get("gather_ranks", {})
@@ -405,6 +406,11 @@ class Hosts:
                     "index_add",
                     self.index_add_ranks,
                     "flag_gems.ops.index_add.generate_code",
+                ),
+                (
+                    "index_put",
+                    self.index_put_ranks,
+                    "flag_gems.ops.index_put.generate_code",
                 ),
                 (
                     "scatter_add",
@@ -658,6 +664,18 @@ class Hosts:
                     found.overloads = {
                         rank: self.modules[name]._scatter_add_wrapper
                         for rank, name in self.scatter_add_ranks.items()
+                    }
+                elif (
+                    self.index_put_ranks
+                    and kind
+                    is self.originals["flag_gems.ops.index_put"].IndexPutFunction
+                ):
+                    prefix = "_index_put_wrapper_"
+                    found.overloads = {
+                        fn.removeprefix(prefix): getattr(self.modules[name], fn)
+                        for name in self.index_put_ranks.values()
+                        for fn in self.manifest["modules"][name]["functions"]
+                        if fn.startswith(prefix)
                     }
             else:
                 return value
