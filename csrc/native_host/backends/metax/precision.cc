@@ -27,9 +27,9 @@ at::Tensor Entry_2(const at::Tensor & self) {
 }
 py::list Bindings() {
   py::list result;
-  result.append(py::make_tuple("_softmax", "ece30752e8ebc25f309a292ab9d6bc59adbfd8d81ed005ce3ffca1935be25859", reinterpret_cast<uintptr_t>(&Entry_0), hits[0].load()));
-  result.append(py::make_tuple("mean.dim", "7dc4006c9cb3bdd955b1b9ce8a20f0d1f70a8efea82e9c843b3c0011312138a4", reinterpret_cast<uintptr_t>(&Entry_1), hits[1].load()));
-  result.append(py::make_tuple("silu", "e9040a31c42f0ce5723a15e431884049a0e9350483a4ddeea5c74f40cfb75f34", reinterpret_cast<uintptr_t>(&Entry_2), hits[2].load()));
+  result.append(py::make_tuple("_softmax", "60b5784e66c9adc5ee5c09c035e844e789aca29f241c767d2706d3eb1a873008", reinterpret_cast<uintptr_t>(&Entry_0), hits[0].load()));
+  result.append(py::make_tuple("mean.dim", "1f07d4724e38b2eeacb1dd829e477b26cca68232a51fc3ffdd60abcd26ad2d7e", reinterpret_cast<uintptr_t>(&Entry_1), hits[1].load()));
+  result.append(py::make_tuple("silu", "f3a4d7083e225bf20ec47b798ae0284c516748cb97f1abb4911a2e24c88c44e9", reinterpret_cast<uintptr_t>(&Entry_2), hits[2].load()));
   return result;
 }
 }  // namespace at::native::flagos::metax_vendor
