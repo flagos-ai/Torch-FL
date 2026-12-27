@@ -665,8 +665,17 @@ def flagos_compile_backend(
 
     build = _platform.build_info()
     if build.platform == "metax" and not build.native_hosts:
+        from torch._inductor import config
+
         from torch_fl.compile.metax_lowering import configure_metax_precision
 
+        # Dynamo adds SymInt inputs when it generalizes a second sequence
+        # length, even with dynamic=None. Inductor's coalescing analysis can
+        # spend minutes simplifying those sizes before rejecting them (#662).
+        if (
+            dynamic or any(isinstance(x, torch.SymInt) for x in example_inputs)
+        ) and hasattr(config.triton, "coalesce_tiling_analysis"):
+            config_patches.setdefault("triton.coalesce_tiling_analysis", False)
         configure_metax_precision(gm, config_patches)
 
     # Hand the graph to inductor untouched -- it is on flagos and stays there.
