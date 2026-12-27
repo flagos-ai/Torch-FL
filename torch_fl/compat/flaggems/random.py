@@ -89,7 +89,11 @@ def fill_low_precision_uniform(samples, levels):
         )
         # A power-of-two modulus is unbiased. Both the integers and their
         # scaled values are exactly representable in the destination type.
-        if _hosts is not None and _build_config.ACCELERATOR in ("metax", "mthreads"):
+        if _hosts is not None and _build_config.ACCELERATOR in (
+            "metax",
+            "mthreads",
+            "thead",
+        ):
             # These native hosts can divide by a power of two directly. The
             # published scalar multiply requires a Python tuning launch.
             return torch.div(integers, float(levels), out=samples)

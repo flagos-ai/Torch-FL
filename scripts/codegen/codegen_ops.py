@@ -2737,6 +2737,16 @@ def gen_flaggems_python_kernel(
                 "  // The CUDA wheel can run the published multiply without a typed source slot.\n"
                 '  device_multiply = device_multiply || GetBackendForOp("mul.Tensor") == Backend::kFlagGems;\n'
                 "#endif\n"
+                "#if defined(FLAGOS_ACCEL_PPU)\n"
+                "  // PPU exposes addcmul without mul.Tensor. A negative zero addend\n"
+                "  // preserves signed zero and rounds each FP32 product just once.\n"
+                "  if (!device_multiply && self.scalar_type() == at::kFloat &&\n"
+                "      (exponent.isIntegral(false) || exponent.isFloatingPoint()) &&\n"
+                '      exponent.toDouble() == 3.0 && GetBackendForOp("addcmul") == Backend::kFlagGems) {\n'
+                "    const auto zero = at::full({}, -0.0, self.options());\n"
+                "    return at::addcmul(zero, at::addcmul(zero, self, self), self);\n"
+                "  }\n"
+                "#endif\n"
                 "  if (self.scalar_type() == at::kFloat &&\n"
                 "      (exponent.isIntegral(false) || exponent.isFloatingPoint()) && device_multiply) {\n"
                 "    const auto power = exponent.toDouble();\n"

@@ -500,8 +500,14 @@ class Hosts:
             value.__name__ == "triton"
             or (
                 value.__name__ in self.modules
-                and value.__name__.removeprefix("flag_gems.runtime.backend.")
-                in {"_hygon.ops.bmm.regular", "_hygon.ops.bmm.ring"}
+                and (
+                    value.__name__.removeprefix("flag_gems.runtime.backend.")
+                    in {"_hygon.ops.bmm.regular", "_hygon.ops.bmm.ring"}
+                    or (
+                        value.__name__ == "flag_gems.ops.cat"
+                        and self.manifest["backend"]["vendor"] == "thead"
+                    )
+                )
             )
         ):
             found = types.SimpleNamespace(**vars(value))

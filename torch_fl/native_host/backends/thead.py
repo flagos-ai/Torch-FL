@@ -21,6 +21,10 @@ from ..backend import (
 # a match, the first launch would benchmark candidates through Python.
 _EAGER_CONFIGS = {
     (
+        "log_softmax_backward_kernel",
+        "246042ef7028ba07aa6535d752a3a98a4308cf09a7c2e27baf666b113b3388f7",
+    ): dict(BLOCK_M=16, BLOCK_N=512, num_warps=8, num_stages=2, num_ctas=1),
+    (
         "any_kernel_dim",
         "159d1c050d159758ed64055265ade09508c89186825d510af544024b7a8c4575",
     ): dict(BLOCK_M=4, BLOCK_N=1024, num_warps=4, num_stages=2, num_ctas=1),

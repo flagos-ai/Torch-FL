@@ -303,7 +303,15 @@ def test_nvidia_extrema_bind_only_known_cuda_validation_globals(tmp_path, monkey
     assert modules["minimum"].device == "cpu"
 
 
-@pytest.mark.parametrize("name", ["any_kernel_dim", "mm_kernel_general", "bmm_kernel"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "any_kernel_dim",
+        "mm_kernel_general",
+        "bmm_kernel",
+        "log_softmax_backward_kernel",
+    ],
+)
 def test_thead_native_config_requires_a_matching_published_candidate(
     native_kernel_runtime, monkeypatch, name
 ):
@@ -1493,15 +1501,29 @@ def test_typed_host_checks_optional_tensor_lists():
         )
 
 
-@pytest.mark.parametrize("root", ["_hygon", "flag_gems.runtime.backend._hygon"])
-def test_hygon_bmm_binds_relative_kernel_modules(root, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "vendor,provider_name,dependency_name",
+    [
+        ("hygon", "_hygon.ops.bmm.bmm", "_hygon.ops.bmm.regular"),
+        (
+            "hygon",
+            "flag_gems.runtime.backend._hygon.ops.bmm.bmm",
+            "flag_gems.runtime.backend._hygon.ops.bmm.regular",
+        ),
+        ("thead", "_thead.ops.cat", "flag_gems.ops.cat"),
+        ("thead", "flag_gems.runtime.backend._thead.ops.cat", "flag_gems.ops.cat"),
+    ],
+)
+def test_native_host_binds_imported_kernel_modules(
+    vendor, provider_name, dependency_name, tmp_path, monkeypatch
+):
     spec = importlib.util.spec_from_file_location(
         "host_loader", SOURCE.with_name("load.py")
     )
     loader = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(loader)
     runtime = types.SimpleNamespace(
-        device=types.SimpleNamespace(vendor_name="hygon"), torch_device_fn=object()
+        device=types.SimpleNamespace(vendor_name=vendor), torch_device_fn=object()
     )
     gems = types.ModuleType("flag_gems")
     gems.runtime = runtime
@@ -1510,9 +1532,8 @@ def test_hygon_bmm_binds_relative_kernel_modules(root, tmp_path, monkeypatch):
     for name in ("flag_gems.utils.pointwise_dynamic", "triton"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
 
-    def module(suffix, source):
-        name = f"{root}.ops.bmm.{suffix}"
-        path = tmp_path / f"{suffix}.py"
+    def module(name, source):
+        path = tmp_path / f"{name}.py"
         path.write_text(source)
         result = types.ModuleType(name)
         result.__file__ = str(path)
@@ -1521,10 +1542,10 @@ def test_hygon_bmm_binds_relative_kernel_modules(root, tmp_path, monkeypatch):
         return result
 
     regular = module(
-        "regular",
+        dependency_name,
         "REGULAR_KERNELS = {0: 'original'}\ndef launch_regular(): return REGULAR_KERNELS[0]\n",
     )
-    provider = module("bmm", "def host(): return regular.launch_regular()\n")
+    provider = module(provider_name, "def host(): return regular.launch_regular()\n")
     provider.regular = regular
     provider.unrelated = types.ModuleType("unrelated.regular")
     modules = build.collect_modules([provider.host])
@@ -1539,7 +1560,10 @@ def test_hygon_bmm_binds_relative_kernel_modules(root, tmp_path, monkeypatch):
     hosts = loader.Hosts.__new__(loader.Hosts)
     hosts.objects = {}
     hosts.modules = {regular.__name__: compiled}
-    hosts.manifest = {"modules": {regular.__name__: record}}
+    hosts.manifest = {
+        "backend": {"vendor": vendor},
+        "modules": {regular.__name__: record},
+    }
     resolved = hosts.resolve(regular)
     assert resolved.launch_regular() == "bound"
     assert hosts.resolve(regular) is resolved

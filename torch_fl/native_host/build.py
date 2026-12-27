@@ -868,10 +868,15 @@ def collect_modules(functions):
             continue
         modules[module.__name__] = module
         for value in vars(module).values():
-            # BMM imports sibling launchers as modules, not just functions.
-            if isinstance(value, types.ModuleType) and value.__name__.removeprefix(
-                "flag_gems.runtime.backend."
-            ) in {"_hygon.ops.bmm.regular", "_hygon.ops.bmm.ring"}:
+            # Hygon BMM and T-Head cat call through module aliases.
+            if isinstance(value, types.ModuleType) and (
+                value.__name__.removeprefix("flag_gems.runtime.backend.")
+                in {"_hygon.ops.bmm.regular", "_hygon.ops.bmm.ring"}
+                or (
+                    flag_gems.runtime.device.vendor_name == "thead"
+                    and value.__name__ == "flag_gems.ops.cat"
+                )
+            ):
                 pending.append(value)
                 continue
             if type(value).__name__ == "PointwiseDynamicFunction":

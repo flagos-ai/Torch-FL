@@ -4906,6 +4906,16 @@ at::Tensor PowTensorScalarKernelPython(const at::Tensor & self, const at::Scalar
   // The CUDA wheel can run the published multiply without a typed source slot.
   device_multiply = device_multiply || GetBackendForOp("mul.Tensor") == Backend::kFlagGems;
 #endif
+#if defined(FLAGOS_ACCEL_PPU)
+  // PPU exposes addcmul without mul.Tensor. A negative zero addend
+  // preserves signed zero and rounds each FP32 product just once.
+  if (!device_multiply && self.scalar_type() == at::kFloat &&
+      (exponent.isIntegral(false) || exponent.isFloatingPoint()) &&
+      exponent.toDouble() == 3.0 && GetBackendForOp("addcmul") == Backend::kFlagGems) {
+    const auto zero = at::full({}, -0.0, self.options());
+    return at::addcmul(zero, at::addcmul(zero, self, self), self);
+  }
+#endif
   if (self.scalar_type() == at::kFloat &&
       (exponent.isIntegral(false) || exponent.isFloatingPoint()) && device_multiply) {
     const auto power = exponent.toDouble();
