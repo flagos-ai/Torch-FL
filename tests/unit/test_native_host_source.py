@@ -727,6 +727,68 @@ def copy_(value):
     assert len(original.decorations) == 1
 
 
+@pytest.mark.parametrize(
+    "vendor,major,hygon_provider,one_dim,fixed,tiles",
+    [
+        ("hygon", 9, False, False, 0, (2, 4, 16)),
+        ("hygon", 9, True, False, 0, (2, 4, 16)),
+        ("hygon", 9, True, True, 64, (64,)),
+        ("nvidia", 8, False, False, 0, (2, 4, 16)),
+        ("nvidia", 9, False, False, 64, (1, 1, 64)),
+        ("nvidia", 9, False, True, 1024, (1024,)),
+    ],
+)
+def test_pointwise_fill_tiles_match_kernel_rank(
+    native_kernel_runtime, vendor, major, hygon_provider, one_dim, fixed, tiles
+):
+    runtime = native_kernel_runtime
+    runtime._launcher.backend_contract = lambda: {"vendor": vendor}
+    runtime.torch.device = types.SimpleNamespace
+    runtime._C._exchangeDevice = lambda index: None
+    runtime._C._set_device = lambda index: None
+    runtime._pointwise_helpers = (
+        lambda budget, *shape: (2, 4, 16),
+        lambda size: 4,
+        None,
+        None,
+        lambda schema: False,
+        major,
+    )
+
+    def schedule(*args, fill_tile):
+        assert fill_tile == fixed
+        return lambda args, kwargs: None
+
+    runtime._launcher.PointwiseSchedule = schedule
+    owner = types.SimpleNamespace(
+        _scalar_fn=types.SimpleNamespace(__name__="fill_scalar_func"),
+        _native_pointwise_hygon=hygon_provider,
+        fx=types.SimpleNamespace(
+            num_output_tensors=lambda: 1, is_tensor=lambda i: i == 0
+        ),
+        config=types.SimpleNamespace(
+            prefer_block_pointer=False,
+            prefer_1d_tile=one_dim,
+            max_tile_size=1024,
+            max_grid_size=(65535,),
+        ),
+    )
+    tensor = types.SimpleNamespace(
+        shape=(3, 5, 66),
+        numel=lambda: 990,
+        stride=lambda: (660, 132, 2),
+        device=types.SimpleNamespace(index=0),
+    )
+    launch = {}
+    kernel = types.SimpleNamespace(run=lambda *args, **kwargs: launch.update(kwargs))
+    overload = runtime.PointwiseOverload(owner, 3, kernel)
+    assert overload(tensor, 0, out0=tensor) is tensor
+    keys = ["tile_size"] if one_dim else [f"tile_size{i}" for i in range(3)]
+    assert {k: v for k, v in launch.items() if k.startswith("tile_size")} == dict(
+        zip(keys, tiles)
+    )
+
+
 def test_vendor_pointwise_cache_accepts_the_published_config_without_balance_grid():
     from types import SimpleNamespace
 

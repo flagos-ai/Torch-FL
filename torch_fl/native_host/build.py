@@ -1052,14 +1052,16 @@ def stage_python_hosts(
             ]
             compatibility_functions.append(exponential.exp_double)
         if full_build and vendor == "hygon":
-            from torch_fl.compat.flaggems import hygon_rng
+            from torch_fl.compat.flaggems import hygon_addmm, hygon_rng
 
-            manifest.setdefault("compatibility_ops", {})[hygon_rng.__name__] = list(
-                hygon_rng.__all__
-            )
-            compatibility_functions.extend(
-                getattr(hygon_rng, name) for name in hygon_rng.__all__
-            )
+            for provider, entries in (
+                (hygon_rng, hygon_rng.__all__),
+                (hygon_addmm, ("addmm_vector",)),
+            ):
+                manifest.setdefault("compatibility_ops", {})[provider.__name__] = list(
+                    entries
+                )
+                compatibility_functions.extend(getattr(provider, n) for n in entries)
         software_scaled_mm = getattr(torch.ops.flagos, "_has_software_scaled_mm", None)
         if full_build and software_scaled_mm is not None and software_scaled_mm():
             from torch_fl.quantization import _scaled_mm_kernel
