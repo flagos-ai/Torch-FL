@@ -1786,7 +1786,7 @@ def gen_flaggems_python_kernel(
             )
         if op == "fill_.Scalar":
             prelude += (
-                "#if defined(USE_DCU)\n"
+                "#if defined(USE_DCU) || defined(USE_KUNLUNXIN)\n"
                 "  if (self.is_complex()) {\n"
                 "    const auto z = value.toComplexDouble();\n"
                 "    auto parts = at::native::flagos::view_as_real(self);\n"
@@ -2138,7 +2138,10 @@ def gen_flaggems_python_kernel(
         }
         if op in double_reductions:
             schema = op.replace(".", "_")
-            guard = "defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX)"
+            guard = (
+                "defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX) || "
+                "defined(FLAGOS_ACCEL_CUDA)"
+            )
             if op == "scatter_reduce.two":
                 guard += " || defined(USE_GCU)"
             elif op == "linalg_vector_norm":
@@ -3358,7 +3361,7 @@ def gen_flaggems_python_kernel(
         # ATen resizes a transform axis with zero padding before dispatching
         # to _fft_c2c or _fft_c2r. Preserve both components on the device.
         layout_prelude += (
-            "#if defined(FLAGOS_ACCEL_DCU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX)\n"
+            "#if defined(FLAGOS_ACCEL_DCU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_CUDA)\n"
             "  if (self.is_complex() && value.equal(0)) {\n"
             "    at::DimVector real_pad{0, 0};\n"
             "    real_pad.append(pad.begin(), pad.end());\n"

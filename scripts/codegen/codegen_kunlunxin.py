@@ -787,7 +787,8 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kKunlunxin, {kernel})
 T_SOFTMAX = """\
 at::Tensor {kernel}(
     const at::Tensor& self, int64_t dim, bool half_to_float) {{
-  if (!at::isFloatingType(self.scalar_type()) ||
+  // XDNN exposes a Double tensor descriptor but its softmax rejects FP64.
+  if (self.scalar_type() == at::kDouble || !at::isFloatingType(self.scalar_type()) ||
       !kunlunxin::{supports}(self.scalar_type())) {{
     return at::native::call_fallback_fn<&cpu_fallback, at::_ops::{aten_op}>::call(
         self, dim, half_to_float);
