@@ -283,6 +283,62 @@ def test_nvidia_layer_norm_selects_only_published_pruned_rows(
     assert select(2048) is None
 
 
+@pytest.mark.parametrize("op", ["mm", "bmm"])
+def test_ascend_matrix_config_respects_published_pruning(
+    native_kernel_runtime, monkeypatch, op
+):
+    from native_host_test_utils import import_native_host
+
+    backend = import_native_host("backends.ascend")
+    runtime = native_kernel_runtime
+    runtime._launcher.backend_contract = lambda: {"vendor": "ascend"}
+    mode = Enum("TuningMode", "DEFAULT COST_MODEL")
+    libentry = types.SimpleNamespace(
+        LibTuner=type("LibTuner", (), {}),
+        LibTunerRunMode=Enum("LibTunerRunMode", "NORMAL PROFILE"),
+    )
+    monkeypatch.setitem(sys.modules, "flag_gems.utils.libentry", libentry)
+    monkeypatch.setitem(
+        sys.modules, "flag_gems.runtime", types.SimpleNamespace(TuningMode=mode)
+    )
+    tuner = (
+        libentry.LibTuner() if op == "mm" else sys.modules["triton.runtime"].Autotuner()
+    )
+    tuner._flagtune_mode = mode.DEFAULT
+    tuner.arg_names = ("M", "N")
+    digest, tile = backend._MATRIX_CONFIGS[op]
+    select = backend.Backend.eager_kernel_configs[(op + "_kernel", digest)]
+    row = dict(tile, num_warps=4, num_stages=2, num_ctas=1)
+    match = types.SimpleNamespace(pre_hook=None, all_kwargs=row.copy)
+    other = types.SimpleNamespace(
+        pre_hook=None, all_kwargs=lambda: dict(row, num_warps=8)
+    )
+    tuner.configs = [other, match]
+    entry = types.SimpleNamespace(
+        arg_names=tuner.arg_names, jit_function=types.SimpleNamespace(params=())
+    )
+    kernel = runtime.KernelEntry(
+        entry, entry, permit_single_config=True, eager_config=select
+    )
+
+    def prune(configs, named, **kwargs):
+        assert named == {"M": 17}
+        return configs if kwargs["N"] == 33 else configs[:1]
+
+    tuner.early_config_prune = prune
+    assert kernel.autotuner_config(tuner, (17,), {"N": 33}) is None
+    monkeypatch.setattr(
+        backend, "_published_matrix_pruner", lambda name, fn: name == op and fn is prune
+    )
+    assert kernel.autotuner_config(tuner, (17,), {"N": 33}) is match
+    assert kernel.autotuner_config(tuner, (17,), {"N": 256}) is None
+    match.pre_hook = lambda _: None
+    assert kernel.autotuner_config(tuner, (17,), {"N": 33}) is None
+    match.pre_hook = None
+    tuner._run_mode = libentry.LibTunerRunMode.PROFILE
+    assert kernel.autotuner_config(tuner, (17,), {"N": 33}) is None
+
+
 def test_nvidia_extrema_bind_only_known_cuda_validation_globals(tmp_path, monkeypatch):
     from native_host_test_utils import import_native_host
 

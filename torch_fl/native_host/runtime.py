@@ -192,7 +192,13 @@ class KernelEntry:
             type(wrapper) is Autotuner
             and _launcher.backend_contract()["vendor"] == "nvidia"
         )
-        selector = nvidia_autotuner and callable(fixed)
+        selector = callable(fixed) and (
+            nvidia_autotuner
+            or (
+                (lib_tuner or type(wrapper) is Autotuner)
+                and _launcher.backend_contract()["vendor"] == "ascend"
+            )
+        )
         if (lib_tuner and not self.permit_single_config) or (
             not lib_tuner and fixed is None and not nvidia_autotuner
         ):

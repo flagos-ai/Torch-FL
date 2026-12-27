@@ -3,11 +3,13 @@
 
 """Launch ABI of the published FlagTree Ascend backend, without torch_npu."""
 
+from functools import cache, partial
 import hashlib
 import importlib
 import os
 from pathlib import Path
 import subprocess
+import sys
 from types import SimpleNamespace
 
 from ..backend import BackendConfig, BackendInterface, BuildOptions, LauncherOptions
@@ -82,7 +84,46 @@ def prepare(source, metadata, utils, runtime):
     return SimpleNamespace(fn=source.fn, signature=signature), SimpleNamespace(**values)
 
 
+# The published Ascend matmul tuners prune their candidate lists by shape.
+# A fixed launch is valid only when the original pruner retains that row.
+_MATRIX_CONFIGS = {
+    "mm": (
+        "0b6eb925ad66a7d3602782bc4e4a8e6b4cf256601ec5d54604aa7303fff2549c",
+        dict(BLOCK_M=128, BLOCK_N=128, BLOCK_K=128, SPLIT_K=1),
+    ),
+    "bmm": (
+        "2c3503150c94763f97b6ed9c3415e4151b3469de35511742722b59904082f501",
+        dict(TILE_M=64, TILE_N=64, TILE_K=64, GROUP_M=1),
+    ),
+}
+
+
+@cache
+def _published_matrix_pruner(op, prune):
+    module = sys.modules.get(getattr(prune, "__module__", ""))
+    return (
+        getattr(module, f"_prune_{op}_configs", None) is prune
+        and hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
+        == _MATRIX_CONFIGS[op][0]
+    )
+
+
+def _matrix_config(op, wrapper, args, options):
+    prune = getattr(wrapper, "early_config_prune", None)
+    if prune is None or not _published_matrix_pruner(op, prune):
+        return None
+    named = dict(zip(wrapper.arg_names, args))
+    candidates = prune(wrapper.configs, named, **options)
+    target = dict(_MATRIX_CONFIGS[op][1], num_warps=4, num_stages=2, num_ctas=1)
+    return next((c for c in candidates if c.all_kwargs() == target), None)
+
+
 class Backend(BackendInterface):
+    eager_kernel_configs = {
+        (f"{op}_kernel", digest): partial(_matrix_config, op)
+        for op, (digest, _) in _MATRIX_CONFIGS.items()
+    }
+
     config = BackendConfig(
         vendor="ascend",
         compiler_backend="npu",
