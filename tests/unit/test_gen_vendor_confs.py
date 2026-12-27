@@ -540,6 +540,16 @@ def test_native_nvidia_dtype_route_is_distinct_from_boxing():
     g._reject_boxing_routes("backends_nvidia.conf", {"mm": "flaggems; BFloat16:nvidia"})
 
 
+def test_ascend_fsdp_routes_in_ordinary_and_native_host_wheels():
+    ordinary, routes, _ = g.build_all(CONF_DIR)["ascend"]
+    native = g.render_native_host_config("ascend", routes)
+    for op in ("addmm", "zeros_like"):
+        assert op in g.vendor_native_ops("ascend")
+        expected = f"{op} = flaggems; Float,Half,BFloat16:ascend  # ascend"
+        assert expected in ordinary.splitlines()
+        assert expected in native.splitlines()
+
+
 def test_ascend_softmax_precision_exception_preserves_flaggems_base():
     text, routes, _ = g.build_all(CONF_DIR)["ascend"]
     assert routes["_softmax"] == "flaggems; Float:ascend  # ascend"
