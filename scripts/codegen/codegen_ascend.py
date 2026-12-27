@@ -2487,7 +2487,7 @@ at::Tensor {kernel}(const at::Tensor& self, ::std::optional<at::ScalarType> dtyp
     .layout(layout.value_or(self.layout()))
     .device(device.value_or(self.device()))
     .pinned_memory(pin_memory.value_or(false));
-  auto fmt = memory_format.value_or(at::MemoryFormat::Contiguous);
+  auto fmt = memory_format.value_or(at::MemoryFormat::Preserve);
   // Preserve replicates self's strides when it can; see T_EMPTY_LIKE for why
   // suggest_memory_format() is not a valid stand-in.
   auto result = (fmt == at::MemoryFormat::Preserve && self.is_non_overlapping_and_dense())
