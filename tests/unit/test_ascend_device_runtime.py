@@ -8,6 +8,8 @@ import importlib.util
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+from types import ModuleType
 from unittest.mock import Mock
 
 import pytest
@@ -17,13 +19,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @pytest.mark.parametrize("extended", [False, True])
 @pytest.mark.parametrize("recorded", [False, True])
-def test_acl_event_query_uses_the_selected_status_enum(extended, recorded):
-    spec = importlib.util.spec_from_file_location(
-        "acl_stream", ROOT / "torch_fl/accelerator/ascend/acl_stream.py"
-    )
-    streams = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(streams)
-    acl = streams._acl = Mock()
+def test_acl_event_query_uses_the_selected_status_enum(monkeypatch, extended, recorded):
+    acl = Mock()
     if not extended:
         acl.aclrtCreateEventExWithFlag = None
     if not recorded:
@@ -36,7 +33,15 @@ def test_acl_event_query_uses_the_selected_status_enum(extended, recorded):
     name = "aclrtQueryEventStatus" if recorded else "aclrtQueryEventWaitStatus"
     query = getattr(acl, name)
     query.__name__ = name
-    streams._configure_acl()
+    # The platform-agnostic job has neither Torch nor the Ascend runtime.
+    spec = importlib.util.spec_from_file_location(
+        "acl_stream", ROOT / "torch_fl/accelerator/ascend/acl_stream.py"
+    )
+    streams = importlib.util.module_from_spec(spec)
+    with monkeypatch.context() as imports:
+        imports.setitem(sys.modules, "torch", ModuleType("torch"))
+        imports.setattr(ctypes, "CDLL", lambda _: acl)
+        spec.loader.exec_module(streams)
     event = streams.AclEvent()
     assert create.call_args.args[1] == 1
     streams.AclEvent(enable_timing=True)
