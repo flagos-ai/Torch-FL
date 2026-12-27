@@ -15,6 +15,7 @@
 """Native ACL stream and event wrappers for Ascend on CPU-only torch builds."""
 
 import ctypes
+from functools import lru_cache
 import os
 
 import torch
@@ -119,6 +120,19 @@ def _flush_host_submissions() -> None:
     flush = getattr(_stream_api(), "FlagosAscendFlushHostSubmissions", None)
     if flush is not None:
         _check(flush(), "Ascend host submission")
+
+
+@lru_cache(maxsize=1)
+def supports_selected_stream_blocking_copies() -> bool:
+    """Report whether the loaded native runtime waits on selected streams."""
+    probe = getattr(
+        _stream_api(), "FlagosAscendSupportsSelectedStreamBlockingCopies", None
+    )
+    if probe is None:
+        return False
+    probe.argtypes = []
+    probe.restype = ctypes.c_bool
+    return bool(probe())
 
 
 class AclEvent:

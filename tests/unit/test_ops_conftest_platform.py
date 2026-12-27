@@ -312,6 +312,7 @@ def test_every_non_mps_platform_skips_the_mps_mark():
     [
         ("2.10.0+cpu", None, ("flaggems", "vendor"), True),
         ("2.10.0+cpu", None, ("vendor",), False),
+        ("2.10.0+cpu", None, ("flaggems", "boxing"), False),
         ("2.10.0+cu130", "13.0", ("flaggems", "vendor"), False),
         ("2.9.0+cpu", None, ("flaggems", "vendor"), False),
     ],
@@ -328,7 +329,7 @@ def test_host_compiler_gate_reads_the_installed_build(
     package._build_config = SimpleNamespace(NATIVE_HOSTS=native_hosts)
     monkeypatch.setitem(sys.modules, "torch", torch)
     monkeypatch.setitem(sys.modules, "torch_fl", package)
-    assert ops_conftest._host_compiler_enabled() is (expected and not native_hosts)
+    assert ops_conftest._host_compiler_enabled() is expected
     assert ops_conftest._native_source_host_enabled() is native_hosts
 
 
@@ -355,6 +356,9 @@ def test_native_vendor_precision_gate_reads_the_installed_build(monkeypatch, ena
         ("metax", True, ("metax", "native_source_host"), None),
         ("metax", False, ("metax", "native_source_host"), "build_record"),
         ("metax", True, ("metax",), "backend_marker"),
+        ("metax", False, ("metax_runtime",), None),
+        ("metax", True, ("metax_runtime",), None),
+        ("mps", False, ("metax_runtime",), "platform_support"),
         ("metax", True, ("nvidia", "native_source_host"), "platform_support"),
         ("ascend", True, ("ascend", "native_source_host"), None),
         ("ascend", False, ("ascend", "native_source_host"), "build_record"),

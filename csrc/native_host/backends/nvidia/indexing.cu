@@ -6,9 +6,11 @@
 #include <ATen/Context.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/WrapDimUtils.h>
+#include <ATen/native/Resize.h>
 #include <ATen/native/ScatterGatherChecks.h>
 #include <ATen/ops/empty.h>
 #include <ATen/ops/empty_like.h>
+#include <ATen/ops/full.h>
 #include <c10/core/DeviceGuard.h>
 #include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
@@ -20,6 +22,7 @@
 #include <thrust/sequence.h>
 #include <thrust/system/cuda/execution_policy.h>
 #include <thrust/transform.h>
+#include <torch/library.h>
 
 #include <algorithm>
 #include <limits>
@@ -167,7 +170,8 @@ __device__ int EmbeddingBoundary(const int* tokens, int begin, int end, int targ
   return begin;
 }
 
-__global__ void EmbeddingPartials(const float* gradient, const int* tokens, const int* positions,
+template <typename T>
+__global__ void EmbeddingPartials(const T* gradient, const int* tokens, const int* positions,
                                   float* partials, int count, int width, int64_t padding_idx) {
   const int start = blockIdx.x;
   const int token = tokens[start];
@@ -184,14 +188,14 @@ __global__ void EmbeddingPartials(const float* gradient, const int* tokens, cons
   for (int feature = threadIdx.x; feature < width; feature += blockDim.x) {
     float partial = 0;
     for (int row = start; row < start + length; ++row)
-      partial += gradient[int64_t(positions[row]) * width + feature];
+      partial += static_cast<float>(gradient[int64_t(positions[row]) * width + feature]);
     partials[int64_t(start) * width + feature] = partial;
   }
 }
 
-template <bool Small>
-__global__ void FinishEmbedding(const float* gradient, const int* tokens, const int* positions,
-                                 const float* partials, float* output, int count, int width,
+template <typename T, bool Small>
+__global__ void FinishEmbedding(const T* gradient, const int* tokens, const int* positions,
+                                 const float* partials, T* output, int count, int width,
                                  int64_t padding_idx) {
   const int first = blockIdx.x;
   const int token = tokens[first];
@@ -199,23 +203,25 @@ __global__ void FinishEmbedding(const float* gradient, const int* tokens, const 
   const int feature = blockIdx.y * blockDim.x + threadIdx.x;
   if (feature >= width) return;
   const int end = EmbeddingBoundary(tokens, first + 1, count, token + 1);
-  float sum = 0;
+  T result = static_cast<T>(0.0f);
   if constexpr (Small) {
-    // The CUDA small-input path rounds once for each matching group within
-    // the original 32-row tile before adding it to the embedding gradient.
+    // CUDA rounds each 32-row tile's partial to the output dtype before
+    // adding it to the embedding row, whose accumulator has that same dtype.
     for (int row = first; row < end;) {
       const int tile = positions[row] / kEmbeddingTile;
-      float partial = gradient[int64_t(positions[row]) * width + feature];
+      float partial = static_cast<float>(gradient[int64_t(positions[row]) * width + feature]);
       ++row;
       for (; row < end && positions[row] / kEmbeddingTile == tile; ++row)
-        partial += gradient[int64_t(positions[row]) * width + feature];
-      sum += partial;
+        partial += static_cast<float>(gradient[int64_t(positions[row]) * width + feature]);
+      result = result + static_cast<T>(partial);
     }
   } else {
+    float sum = 0;
     for (int row = first; row < end; row += kEmbeddingPartSize)
       sum += partials[int64_t(row) * width + feature];
+    result = static_cast<T>(sum);
   }
-  output[int64_t(token) * width + feature] = sum;
+  output[int64_t(token) * width + feature] = result;
 }
 
 SortedOffsets SortEmbeddingIndices(const at::Tensor& indices, int num_weights, cudaStream_t stream) {
@@ -329,9 +335,10 @@ void ScatterChecked(at::Tensor& input, int64_t axis, const at::Tensor& index,
 at::Tensor TryOrderedEmbeddingBackward(const at::Tensor& gradient, const at::Tensor& indices,
                                        int64_t num_weights, int64_t padding_idx, bool scale_by_freq) {
   const auto device = gradient.device();
+  const auto dtype = gradient.scalar_type();
   if (!at::globalContext().deterministicAlgorithms() || scale_by_freq ||
       !device.is_privateuseone() || device != indices.device() ||
-      gradient.scalar_type() != at::kFloat || gradient.layout() != at::kStrided ||
+      (dtype != at::kFloat && dtype != at::kHalf) || gradient.layout() != at::kStrided ||
       (indices.scalar_type() != at::kInt && indices.scalar_type() != at::kLong) ||
       indices.layout() != at::kStrided || gradient.is_neg() || indices.is_neg() ||
       gradient.has_names() || indices.has_names() || gradient.dim() != indices.dim() + 1 ||
@@ -344,8 +351,8 @@ at::Tensor TryOrderedEmbeddingBackward(const at::Tensor& gradient, const at::Ten
   auto output = at::empty({num_weights, width}, gradient.options());
   if (!output.numel()) return output;
   const auto stream = reinterpret_cast<cudaStream_t>(GetCurrentStreamForDevice(device.index()));
-  auto* out = output.mutable_data_ptr<float>();
-  CheckCuda(cudaMemsetAsync(out, 0, output.nbytes(), stream), "initialize embedding gradient");
+  CheckCuda(cudaMemsetAsync(output.mutable_data_ptr(), 0, output.nbytes(), stream),
+            "initialize embedding gradient");
   if (!count) return output;
   const auto data = gradient.contiguous();
   const auto sorted = SortEmbeddingIndices(indices.contiguous(), num_weights, stream);
@@ -353,21 +360,26 @@ at::Tensor TryOrderedEmbeddingBackward(const at::Tensor& gradient, const at::Ten
   const auto* positions = sorted.positions.const_data_ptr<int>();
   constexpr int threads = 128;
   const dim3 grid(count, (width - 1) / threads + 1);
-  if (count <= 3072) {
-    FinishEmbedding<true><<<grid, threads, 0, stream>>>(
-        data.const_data_ptr<float>(), tables, positions, nullptr, out, count, width, padding_idx);
-  } else {
-    auto storage = at::empty({count, width}, data.options());
-    auto* partials = storage.mutable_data_ptr<float>();
-    EmbeddingPartials<<<count, 256, 0, stream>>>(
-        data.const_data_ptr<float>(), tables, positions, partials, count, width, padding_idx);
-    CheckCuda(cudaGetLastError(), "ordered embedding gradient partial sums");
-    FinishEmbedding<false><<<grid, threads, 0, stream>>>(
-        data.const_data_ptr<float>(), tables, positions, partials, out, count, width, padding_idx);
+  auto launch = [&](auto scalar) {
+    using T = decltype(scalar);
+    const auto* values = data.const_data_ptr<T>();
+    auto* out = output.mutable_data_ptr<T>();
+    if (count <= 3072) {
+      FinishEmbedding<T, true><<<grid, threads, 0, stream>>>(
+          values, tables, positions, nullptr, out, count, width, padding_idx);
+    } else {
+      auto storage = at::empty({count, width}, data.options().dtype(at::kFloat));
+      auto* partials = storage.mutable_data_ptr<float>();
+      EmbeddingPartials<<<count, 256, 0, stream>>>(
+          values, tables, positions, partials, count, width, padding_idx);
+      CheckCuda(cudaGetLastError(), "ordered embedding gradient partial sums");
+      FinishEmbedding<T, false><<<grid, threads, 0, stream>>>(
+          values, tables, positions, partials, out, count, width, padding_idx);
+    }
     CheckCuda(cudaGetLastError(), "ordered embedding gradient");
-    return output;
-  }
-  CheckCuda(cudaGetLastError(), "ordered embedding gradient");
+  };
+  if (dtype == at::kHalf) launch(c10::Half{});
+  else launch(float{});
   return output;
 }
 
@@ -417,6 +429,37 @@ at::Tensor& ScatterInplace(at::Tensor& input, int64_t dim, const at::Tensor& ind
   const auto stable_source = source.is_alias_of(input) ? source.clone() : source;
   ScatterChecked(input, axis, stable_index, stable_source);
   return input;
+}
+
+namespace {
+
+at::Tensor ScatterValue(const at::Tensor& input, int64_t dim, const at::Tensor& index,
+                        const at::Scalar& value) {
+  const auto source = at::full({}, value, input.options()).expand(index.sizes());
+  return Scatter(input, dim, index, source);
+}
+
+at::Tensor& ScatterValueOut(const at::Tensor& input, int64_t dim, const at::Tensor& index,
+                            const at::Scalar& value, at::Tensor& output) {
+  CheckTensor(output, input.device(), "scatter");
+  TORCH_CHECK(output.scalar_type() == input.scalar_type(), "scatter: out dtype must match self");
+  at::assert_no_internal_overlap(output);
+  at::assert_no_partial_overlap(output, input);
+  at::assert_no_overlap(output, index);
+  const c10::DeviceGuard guard(input.device());
+  const auto source = at::full({}, value, input.options()).expand(index.sizes());
+  const auto axis = CheckScatter(input, dim, index, source);
+  at::native::resize_output(output, input.sizes());
+  if (!output.is_same(input)) output.copy_(input);
+  ScatterChecked(output, axis, index, source);
+  return output;
+}
+
+}  // namespace
+
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+  m.impl("scatter.value", ScatterValue);
+  m.impl("scatter.value_out", ScatterValueOut);
 }
 
 }  // namespace flagos::nvidia

@@ -63,6 +63,7 @@ consults, so a stale export cannot make a wheel describe itself wrongly.
 | `FLAGOS_BUILD_VENDOR` | Build | `ON`, `OFF` on `metax` | Compile the accelerator vendor's native kernels (a no-op where the vendor ships none: `cuda`, `dcu`, `ppu`, `bpu`). TsingMicro builds its host-draw RNG kernels here and pins the switch `ON`: `register.cc` claims those symbols unconditionally. MetaX defaults `OFF` because its native path is retired — that platform's accelerated ops are its FlagGems routes, with the rest on `cpu_fallback` |
 | `FLAGOS_BUILD_FLAGGEMS` | Build | `ON`, `OFF` on `bpu` | Compile the FlagGems Python kernel wrappers (calls into Python, no C++ linking). Set `OFF` for a runtime-only build with no FlagGems routes (`bpu`) |
 | `FLAGOS_BUILD_NATIVE_HOST` | Build | `OFF` | Generate and compile FlagGems host source into a supported CPU-Torch wheel. Requires published FlagGems and compiler wheels, Cython and the platform SDK at build time. FlagGems C++ and TileOPs must be disabled. The wheel records this choice as `NATIVE_HOSTS` |
+| `FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES` | Build | `ON` for Native Host builds | Reject numerical CPU fallback at import. Set `0` to keep the default platform fallback for uncovered operations while using the packaged hosts on accelerated routes. `FLAGOS_DISABLE_CPU_FALLBACK=1` still enforces a strict run. |
 | `FLAGOS_NVIDIA_FA3_SOURCE` | Build | Unset | Source checkout of the published NVIDIA FlashAttention 3 v1.0.3 provider and its CUTLASS submodule for a Hopper Native Host wheel |
 | `FLAGOS_NATIVE_HOST_DEVICE_BUNDLE` | Build | Unset | A directory of precompiled device binaries and launch metadata to stage into the Native Host wheel |
 | `FLAGOS_BUILD_BOXING` | Build | `OFF` | Retired. Enabling this setting raises a build error. Use the platform's ordinary wheel |
@@ -115,8 +116,18 @@ Logging and tracing. None of these changes routing.
 | Variable | Scope | Default | Purpose |
 |----------|-------|---------|---------|
 | `FLAGOS_LOG` | Runtime | No default (all off) | Comma-separated stderr diagnostics: `dispatch` (backend chosen per operator), `fallback` (each `cpu_fallback` dispatch), `op_cache` (Ascend operator-cache hit/miss statistics). An entry naming none of the three is reported once per process rather than silently ignored |
+| `FLAGOS_ROUTE_STATS` | Runtime | `0` (off) | Count host returns and errors in the shared dispatcher and boxed CPU fallback. Set before import. Read with `torch.ops.flagos.route_stats()` or take and clear the process-wide snapshot with `torch.ops.flagos.route_stats(True)`. |
 | `FLAGOS_TRACE` | Runtime | `0` (off) | Verbose logging in the device profiler shim compiled into this build. One switch covers every accelerator: exactly one device tracer is compiled per build, so the name is never ambiguous |
 | `FLAGOS_TRACER_LIBRARY` | Runtime | Auto-discovered | Override the tracer library the profiler shim `dlopen`s, when the default path does not match the installed driver |
+
+Counters group completed calls by operator overload, requested backend, effective
+backend, final selection reason and outcome, separated by `|`. A blocked call
+has no effective backend (`none`). The boxed catch-all reports `unregistered`
+without consulting the configuration. Counts include nested calls across threads
+and devices. They exclude pointer lookups, kernels that bypass the dispatcher,
+and asynchronous device errors after a host return. To collect evidence for
+[scripts/tools/route_support.py](../../scripts/tools/route_support.py), isolate
+one case and device per snapshot, synchronize and check the result separately.
 
 ### Vendor runtime libraries
 
@@ -124,7 +135,7 @@ Where the platform's vendor operator library finds its own dependencies.
 
 | Variable | Scope | Default | Purpose |
 |----------|-------|---------|---------|
-| `FLAGOS_KUNLUNXIN_XDNN_LIB_DIR` | Runtime | No default | Colon-separated directories holding the component libraries `libxdnn_pytorch.so` names in `DT_NEEDED` (`libxpu_blas.so`, `libxpu_dnn.so`, `libxpu_flash_attention.so`). The vendor torch package ships them as `<site-packages>/torch_xmlir/*.so`; importing that Python package is not required. Set it and put the same directories on `LD_LIBRARY_PATH` before starting the interpreter — the loader resolves `DT_NEEDED` before any of the wheel's code runs, so the variable alone cannot rescue a first import that fails with `libxpu_blas.so: cannot open shared object file`. The wheel loads the XPU SDK's CUDA-compat runtime (`libxpucuda.so`, `libcudart.so.12`, `libxpurt.so.2`) before these components, because `libxpu_blas.so` resolves `cudaGetDriverEntryPoint` out of the global scope rather than through its own `DT_NEEDED` |
+| `FLAGOS_KUNLUNXIN_XDNN_LIB_DIR` | Runtime | No default | Colon-separated directories holding the component libraries `libxdnn_pytorch.so` names in `DT_NEEDED` (`libxpu_blas.so`, `libxpu_dnn.so`, `libxpu_flash_attention.so`). Use component libraries from a standalone XDNN SDK. Set it and put the same directories on `LD_LIBRARY_PATH` before starting the interpreter — the loader resolves `DT_NEEDED` before any of the wheel's code runs, so the variable alone cannot rescue a first import that fails with `libxpu_blas.so: cannot open shared object file`. The wheel loads the XPU SDK's CUDA-compat runtime (`libxpucuda.so`, `libcudart.so.12`, `libxpurt.so.2`) before these components, because `libxpu_blas.so` resolves `cudaGetDriverEntryPoint` out of the global scope rather than through its own `DT_NEEDED` |
 
 ### Distributed
 
@@ -137,7 +148,7 @@ caller does *not* ask for it by name. See
 |----------|-------|---------|---------|
 | `FLAGOS_DIST_REDIRECT_GLOO` | Runtime | `1` (on) | Answer a plain `init_process_group(backend="gloo")` or `new_group` request with the flagos backend when the process accelerator is the flagos device. `torch.distributed` routes any device type it does not recognise to gloo, and a `ProcessGroupGloo` rejects flagos tensors with `unsupported device type flagos` ([#263](https://github.com/flagos-ai/Torch-FL/issues/263)). Set `0` to keep the requested backend |
 | `FLAGOS_DIST_REDIRECT_NCCL` | Runtime | `0` (off) | Serve plain NCCL requests through the FlagOS process group on an active FlagOS device. Explicit CUDA device requests keep native NCCL |
-| `FLAGOS_DIST_STAGED_GLOO` | Runtime | `1` (on) | Allow the host-staged gloo inner backend: the last fallback tier of the `"flagos"` backend when no vendor communicator (FlagCX/NCCL/HCCL/MCCL) is available. It needs no vendor library at all but copies every flagos operand device->host->device per collective. Set `0` to fail loudly instead of staging. One warning is emitted the first time a group is built on this tier |
+| `FLAGOS_DIST_STAGED_GLOO` | Runtime | `1` (on) | Allow the host-staged gloo inner backend: the last fallback tier of the `"flagos"` backend when no vendor communicator is available. It needs no vendor library at all but copies every flagos operand device->host->device per collective. Set `0` to fail loudly instead of staging. One warning is emitted the first time a group is built on this tier |
 
 ### Vendor compatibility
 
@@ -153,7 +164,7 @@ None is needed on a stock CUDA box; each platform guide states which apply.
 | `FLAGOS_METAX_COMPAT` | Runtime | `0` (off) | Patch FlagGems `torch.cuda` device queries for MetaX compatibility |
 | `FLAGOS_DCU_HIP_VERSION` | Runtime | No default | Override HIP version detection for the DCU runtime |
 | `FLAGOS_DCU_SKIP_RUNTIME_CHECK` | Runtime | `0` (off) | Skip the DCU post-import checks (torch/DTK version alignment and CUDA-key kernel presence), for deliberately testing a non-matching wheel pair |
-| `FLAGOS_DCU_SDPA_FLASH` | Runtime | `1` (on) | Allow the DTK compatibility layer to use its CUTLASS flash adapter for CUDA SDPA when available. Set `0` to use DTK's math path. FlagOS tensor routes are set by `backends_hygon.conf` |
+| `FLAGOS_DCU_SDPA_FLASH` | Runtime | `1` (on) | Allow the DTK CUTLASS adapter and Hygon FlagGems FP32 flash forward. Set `0` to disable both. The FP32 path accepts square MHA with head width 64 or 128, default scale, no external mask, no dropout and no gradient recording. |
 | `FLAGOS_DISABLE_APEX_COMPAT` | Runtime | `0` (off) | Disable the optional Apex multi-tensor compatibility layer; see the Apex note below |
 | `FLAGOS_DISABLE_QWENIMAGE_ROPE` | Runtime | `0` (off) | Leave `diffusers`' Qwen-Image rotary-embedding table alone. `torch_fl` registers the `flagos` device there at import on GCU and on Ascend, which is what keeps the rotation off the complex exponential `diffusers` would otherwise fall back to; set `1` to measure that difference. This is a capability switch, not a route switch: it changes which rotation `diffusers` calls, not which backend serves any operator — see the Qwen-Image note below |
 | `FLAGOS_DIST_FORCE_NCCL` | Test | `0` (off) | In the manual MetaX distributed tests, skip FlagCX and use NCCL |

@@ -20,7 +20,7 @@ setup_platform: mthreads
 
 # The mt-8g-cicd-pytorch runner pool uses the 5.2.0 driver.
 # Use the corresponding toolkit and keep vendor Torch outside the CI venv.
-ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0@sha256:1870e059f98d95465009f55db78d723cf77640b211ff1c5f1378d59b8e200c27
+ci_image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0rc1@sha256:123eb2b1cd40bfb269cbbfaceb90d52a09eb94120c83aaef0b31e7eb14973f6c
 
 runner_labels:
   - mt-8g-cicd-pytorch

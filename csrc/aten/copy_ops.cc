@@ -8,19 +8,27 @@
 #include "contiguous_ops.h"
 #include "copy_dispatcher.h"
 #include "empty.h"
+#include "strided_ops.h"
 
 #include <ATen/native/Resize.h>
 #include <ATen/EmptyTensor.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/TensorIterator.h>
+#include <ATen/ops/_conj_native.h>
 #include <ATen/ops/_pin_memory.h>
 #include <ATen/ops/_to_copy.h>
+#include <ATen/ops/_local_scalar_dense_native.h>
 #include <ATen/ops/view_as_real_native.h>
 #include <ATen/ops/_to_copy_ops.h>
 #include <ATen/ops/copy_native.h>
 #include <c10/core/DeviceGuard.h>
 #include <flagos.h>
 
+#if defined(USE_ASCEND)
+#include <runtime/allocator/acl_graph_allocations.h>
+#endif
+
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include "device_boxing.h"
@@ -29,6 +37,18 @@
     defined(USE_KUNLUNXIN) || defined(USE_ILUVATAR))
 #define FLAGOS_ASYNC_CONTIGUOUS_COPY 1
 #include "runtime/allocator/caching_device_allocator.h"
+#endif
+#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+#include <cuda_runtime_api.h>
+#endif
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
+#include <ATen/detail/PrivateUse1HooksInterface.h>
+#include "runtime/host_allocator.h"
+#endif
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+#include "native_host/cuda_graph.h"
+#elif defined(USE_ASCEND)
+#include <acl/acl_rt.h>
 #endif
 // ascend_copy.h and gcu_copy.h are included unconditionally: the #else
 // branches below cover TsingMicro, GCU and MUSA-without-mudnn as well as
@@ -103,12 +123,58 @@
 namespace at::native::flagos {
 
 #if defined(FLAGOS_GEMS_DEVICE_COPY)
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+static std::atomic<HygonFp64CopyKernel> hygon_fp64_copy_kernel{nullptr};
+
+void RegisterHygonFp64CopyKernel(HygonFp64CopyKernel kernel) {
+  HygonFp64CopyKernel current = nullptr;
+  TORCH_CHECK(kernel != nullptr, "Hygon FP64 copy kernel is missing");
+  TORCH_CHECK(hygon_fp64_copy_kernel.compare_exchange_strong(current, kernel) ||
+                  current == kernel,
+              "Another Hygon FP64 copy kernel is already registered");
+}
+
+static HygonFp64CopyKernel HygonFp64CopyFor(at::ScalarType src, at::ScalarType dst) {
+  if (src != at::kDouble && dst != at::kDouble) return nullptr;
+  const auto other = src == at::kDouble ? dst : src;
+  if (other != at::kFloat && other != at::kHalf && other != at::kBFloat16) {
+    return nullptr;
+  }
+  return hygon_fp64_copy_kernel.load(std::memory_order_acquire);
+}
+#endif
+
 static bool GemsCopyType(at::ScalarType type) {
   return type == at::kFloat || type == at::kHalf || type == at::kBFloat16 ||
          type == at::kLong || type == at::kInt || type == at::kBool || type == at::kByte;
 }
 
-static bool GemsCopyTypes(at::ScalarType src, at::ScalarType dst) {
+static bool CanCopyTypesOnDevice(at::ScalarType src, at::ScalarType dst) {
+#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)
+  // COO accumulation widens signed byte and short values to int32.
+  if ((src == at::kInt && (dst == at::kChar || dst == at::kShort)) ||
+      (dst == at::kInt && (src == at::kChar || src == at::kShort))) {
+    return true;
+  }
+#endif
+#if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (src == at::kDouble || dst == at::kDouble) {
+    return (src == at::kFloat || src == at::kDouble) &&
+        (dst == at::kFloat || dst == at::kDouble);
+  }
+#endif
+#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+  if (dst == at::kDouble) {
+    // Mixed-dtype extrema need to promote device operands to the ATen result dtype.
+    return GemsCopyType(src);
+  }
+  if (src == at::kDouble) {
+    return dst == at::kFloat || dst == at::kHalf || dst == at::kBFloat16;
+  }
+#elif defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+  if (src == at::kShort && dst == at::kShort) return true;
+  if (HygonFp64CopyFor(src, dst)) return true;
+#endif
 #if defined(FLAGOS_ACCEL_CUDA)
   // FlagGems radix sort uses unsigned prefix offsets on the GPU.
   if (src == at::kUInt32 || dst == at::kUInt32) {
@@ -121,7 +187,7 @@ static bool GemsCopyTypes(at::ScalarType src, at::ScalarType dst) {
 
 static bool MayOverlapForGemsCopy(const at::Tensor& src, const at::Tensor& dst) {
   if (!src.is_alias_of(dst)) return false;
-#if defined(FLAGOS_ACCEL_CUDA)
+#if defined(FLAGOS_ACCEL_CUDA) || (defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS))
   // Overlapping byte ranges still need a separate copy path. Disjoint views
   // of the same storage can use the GPU kernel even when both are strided.
   const auto src_begin = static_cast<size_t>(src.storage_offset()) * src.element_size();
@@ -143,6 +209,16 @@ static bool TsingMicroGemsCast(at::ScalarType source, at::ScalarType target) {
 #endif
 #endif
 
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+static void RetainHygonGraphCopyStorage(const at::Tensor& src, const at::Tensor& dst) {
+  if (!c10::flagos::cuda_graph_capture_active()) return;
+  const auto device = src.device().index();
+  auto stream = ::GetCurrentStreamForDevice(device);
+  c10::flagos::GetCachingAllocator()->retain_copy_during_capture(
+      device, stream, src.storage(), dst.storage());
+}
+#endif
+
 bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
 #if defined(FLAGOS_GEMS_DEVICE_COPY)
   static thread_local bool active = false;
@@ -153,8 +229,25 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
       MayOverlapForGemsCopy(src, dst)) return false;
   const auto src_type = src.scalar_type();
   const auto dst_type = dst.scalar_type();
+#if defined(FLAGOS_ACCEL_METAX) && !defined(FLAGOS_NATIVE_HOSTS)
+  // GradScaler computes the reciprocal of its scalar scale in FP64.
+  const bool scale_cast = src.numel() == 1 &&
+      ((src_type == at::kFloat && dst_type == at::kDouble) ||
+       (src_type == at::kDouble && dst_type == at::kFloat));
+  if (!src.sizes().equals(dst.sizes())) return false;
+  if (!scale_cast &&
+      ((src_type != at::kFloat && src_type != at::kHalf && src_type != at::kBFloat16) ||
+       (dst_type != at::kFloat && dst_type != at::kHalf && dst_type != at::kBFloat16))) return false;
+#endif
   if (src.is_complex() || dst.is_complex()) {
-#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
+#if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)
+    // Cast both interleaved components with the same device copy kernel.
+    if (src.is_complex() && dst.is_complex()) {
+      return TryGemsDeviceCopy(at::native::view_as_real(src), at::native::view_as_real(dst));
+    }
+#endif
+#if defined(USE_DCU) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))
+    // FFT packing and backward use strided copies of interleaved components.
     if (src_type == dst_type) {
       return TryGemsDeviceCopy(at::native::view_as_real(src), at::native::view_as_real(dst));
     }
@@ -174,12 +267,26 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
   if (src_type == dst_type) {
     // A same-dtype copy can use a supported view of identical-width storage.
     if (src_type == at::kChar) storage_type = at::kByte;
-#if (defined(USE_DCU) || defined(FLAGOS_ACCEL_CUDA)) && defined(FLAGOS_NATIVE_HOSTS)
+#if defined(USE_DCU) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))
     if (src_type == at::kDouble) storage_type = at::kLong;
 #endif
   }
-  if (storage_type == src_type && !GemsCopyTypes(src_type, dst_type)) return false;
+#if !defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_NATIVE_HOSTS)
+  if (storage_type == src_type && !CanCopyTypesOnDevice(src_type, dst_type)) {
+    return false;
+  }
+#endif
   at::assert_no_internal_overlap(dst);
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  // The generated copy host submits directly, before the runtime copy path.
+  RetainHygonGraphCopyStorage(src, dst);
+#endif
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
+  if (auto kernel = HygonFp64CopyFor(src_type, dst_type)) {
+    kernel(src, dst);
+    return true;
+  }
+#endif
   struct Scope {
     bool& active;
     explicit Scope(bool& value) : active(value) { active = true; }
@@ -190,6 +297,11 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
   if (storage_type != src_type) {
     source = src.view(storage_type);
     destination = dst.view(storage_type);
+  }
+  // The published copy can lower Bool stores as i8 conversions. Compute
+  // the Boolean value first to preserve nonzero values and canonical bytes.
+  if (dst_type == at::kBool && src_type != at::kBool) {
+    source = source.ne(0);
   }
   if (source.is_alias_of(destination)) {
     // The published FlagGems copy declines shared storage even for disjoint
@@ -289,9 +401,37 @@ at::Tensor TryGemsStridedCat(const at::ITensorListRef& tensors, int64_t dim) {
 
 namespace {
 
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
+bool TryAsyncPinnedCopy(
+    const at::Tensor& dst, const at::Tensor& src, size_t bytes, MemcpyKind direction) {
+  const auto& host = direction == MemcpyDeviceToHost ? dst : src;
+  if (!at::detail::getPrivateUse1Hooks().isPinnedPtr(host.data_ptr())) return false;
+  const auto device = (direction == MemcpyDeviceToHost ? src : dst).device();
+  c10::impl::VirtualGuardImpl impl(c10::kPrivateUse1);
+  c10::OptionalDeviceGuard guard;
+  if (impl.getDevice() != device) guard.reset_device(device);
+  const auto stream = impl.getStream(device);
+  auto raw = reinterpret_cast<Stream_t>(static_cast<uintptr_t>(stream.id()));
+#if defined(USE_ASCEND)
+  if (!raw) return false;
+  aclmdlRICaptureStatus status;
+  aclmdlRI graph = nullptr;
+  TORCH_CHECK(aclmdlRICaptureGetInfo(reinterpret_cast<aclrtStream>(raw), &status, &graph) ==
+                  ACL_SUCCESS && status == ACL_MODEL_RI_CAPTURE_STATUS_NONE,
+              "flagos: pinned host copies require a stream outside ACLGraph capture");
+#else
+  TORCH_CHECK(!c10::flagos::cuda_stream_capture_id(raw),
+              "flagos: pinned host copies require a stream outside CUDA Graph capture");
+#endif
+  c10::flagos::CopyPinnedAsync(dst, src, bytes, direction, stream);
+  return true;
+}
+#endif
+
 #if defined(FLAGOS_ASYNC_CONTIGUOUS_COPY)
-bool TryAsyncContiguousCopy(
-    const at::Tensor& dst, const at::Tensor& src, size_t nbytes) {
+template <typename Enqueue>
+bool TryAsyncDeviceCopy(
+    const at::Tensor& dst, const at::Tensor& src, Enqueue enqueue) {
   if (dst.device() != src.device() || dst.is_alias_of(src) ||
       !c10::flagos::CachingDeviceAllocator::is_enabled()) {
     return false;
@@ -307,10 +447,14 @@ bool TryAsyncContiguousCopy(
   if (impl.getDevice() != src.device()) guard.reset_device(src.device());
   auto stream = ::GetCurrentStreamForDevice(src.device().index());
   if (!stream) return false;
-  TORCH_CHECK(
-      ::MemcpyAsync(dst.data_ptr(), src.data_ptr(), nbytes, MemcpyDeviceToDevice,
-                    stream) == Success,
-      "flagos: asynchronous device-to-device copy failed");
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  const bool captured =
+      allocator->retain_copy_during_capture(src.device().index(), stream, src.storage(), dst.storage());
+#endif
+  enqueue(stream);
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  if (captured) return true;
+#endif
   try {
     allocator->record_stream(input, stream);
     allocator->record_stream(output, stream);
@@ -320,6 +464,59 @@ bool TryAsyncContiguousCopy(
     throw;
   }
   return true;
+}
+
+bool TryAsyncContiguousCopy(
+    const at::Tensor& dst, const at::Tensor& src, size_t nbytes) {
+  return TryAsyncDeviceCopy(dst, src, [&](Stream_t stream) {
+    TORCH_CHECK(
+        ::MemcpyAsync(dst.data_ptr(), src.data_ptr(), nbytes,
+                      MemcpyDeviceToDevice, stream) == Success,
+        "flagos: asynchronous device-to-device copy failed");
+  });
+}
+#endif
+
+#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+bool TryAsyncPitchedCopy(const at::Tensor& dst, const at::Tensor& src) {
+  if (src.layout() != at::kStrided || dst.layout() != at::kStrided ||
+      src.numel() == 0 || !src.sizes().equals(dst.sizes()) ||
+      src.scalar_type() != dst.scalar_type() || src.is_quantized() ||
+      src.is_conj() || src.is_neg() || dst.is_conj() || dst.is_neg()) {
+    return false;
+  }
+
+  // Ignore singleton axes. A strided vector also fits as one element per row.
+  int64_t outer = -1;
+  int64_t inner = -1;
+  for (int64_t dim = 0; dim < src.dim(); ++dim) {
+    if (src.size(dim) == 1) continue;
+    if (outer >= 0) return false;
+    outer = inner;
+    inner = dim;
+  }
+  if (inner < 0) return false;
+  if (outer >= 0 && (src.stride(inner) != 1 || dst.stride(inner) != 1)) {
+    return false;
+  }
+  const auto row_axis = outer >= 0 ? outer : inner;
+  const auto row_elements = outer >= 0 ? src.size(inner) : 1;
+  if (src.stride(row_axis) < row_elements ||
+      dst.stride(row_axis) < row_elements) {
+    return false;
+  }
+
+  return TryAsyncDeviceCopy(dst, src, [&](Stream_t stream) {
+    const auto element_size = src.element_size();
+    const auto status = cudaMemcpy2DAsync(
+        dst.data_ptr(), dst.stride(row_axis) * element_size,
+        src.const_data_ptr(), src.stride(row_axis) * element_size,
+        row_elements * element_size, src.size(row_axis), cudaMemcpyDeviceToDevice,
+        reinterpret_cast<cudaStream_t>(stream));
+    TORCH_CHECK(status == cudaSuccess,
+                "flagos: asynchronous pitched device-to-device copy failed: ",
+                cudaGetErrorString(status));
+  });
 }
 #endif
 
@@ -372,6 +569,10 @@ class BlockingCopyGuard {
   // for a D2H or D2D copy (the buffer being read), the destination for an H2D
   // one. It must outlive the guard, which is to say the whole copy.
   explicit BlockingCopyGuard(const at::Tensor& on_device) {
+#if defined(USE_ASCEND)
+    TORCH_CHECK(!c10::flagos::AscendGraphAllocations::capturing(),
+                "Blocking copies are unavailable during ACLGraph capture");
+#endif
     const auto device = on_device.device();
     if (device.is_privateuseone() && device.has_index()) {
       int current = -1;
@@ -512,6 +713,21 @@ void SyncPeerCopyVisibility(const at::Tensor& src, const at::Tensor& dst) {
 #endif
 }
 
+// An unsuccessful copy leaves the destination buffer unwritten. The caller
+// already holds the appropriate stream/device guard for this copy.
+void CheckedMemcpy(void* dst, const void* src, size_t nbytes, MemcpyKind kind) {
+  if (nbytes == 0) {
+    return;
+  }
+  TORCH_CHECK(
+      Memcpy(dst, src, nbytes, kind) == Success,
+      "flagos: device memcpy failed (",
+      nbytes,
+      " bytes, kind ",
+      static_cast<int>(kind),
+      "); the destination buffer would have been left unwritten");
+}
+
 // The device-to-device copy whose two ends are both known, which is what makes
 // the peer-visibility sync above possible. It has to be issued inside the
 // guard's scope: BlockingCopyGuard restores the previous device on teardown, so
@@ -559,7 +775,7 @@ void CrossDeviceMemcpy(
   }
 #endif
   BlockingCopyGuard barrier(src);
-  Memcpy(dst_ptr, src_ptr, nbytes, MemcpyDeviceToDevice);
+  CheckedMemcpy(dst_ptr, src_ptr, nbytes, MemcpyDeviceToDevice);
   SyncPeerCopyVisibility(src, dst);
 }
 
@@ -663,20 +879,7 @@ void BlockingMemcpy(
     MemcpyKind kind,
     const at::Tensor& on_device) {
   BlockingCopyGuard barrier(on_device);
-  // The result used to be dropped. A copy that fails leaves the destination
-  // holding whatever the allocator handed back, and every caller here treats the
-  // buffer as if it had been written -- so the failure surfaced later, as wrong
-  // numbers or a NaN loss, with nothing pointing at the copy. Measured on
-  // Cambricon (`cnrtMemcpy` returning CN_MEMORY_ERROR_INVALID_ADDRESS during a
-  // Qwen3 backward): the step completed, the gradients stayed finite, and the
-  // loss went NaN a few steps later. Report it where it happens instead.
-  TORCH_CHECK(
-      Memcpy(dst, src, nbytes, kind) == Success,
-      "flagos: device memcpy failed (",
-      nbytes,
-      " bytes, kind ",
-      static_cast<int>(kind),
-      "); the destination buffer would have been left unwritten");
+  CheckedMemcpy(dst, src, nbytes, kind);
 }
 
 void CopySameDevice(const at::Tensor& src, const at::Tensor& dst) {
@@ -692,6 +895,9 @@ void CopySameDevice(const at::Tensor& src, const at::Tensor& dst) {
   // Put the copy between its producer and consumer on the tensor's stream.
   const c10::DeviceGuard guard(src.device());
   const auto stream = GetCurrentStreamForDevice(src.device().index());
+#if defined(USE_DCU) && defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+  RetainHygonGraphCopyStorage(src, dst);
+#endif
   TORCH_CHECK(
       MemcpyAsync(dst.data_ptr(), src.data_ptr(), nbytes,
                   MemcpyDeviceToDevice, stream) == Success,
@@ -741,6 +947,17 @@ at::Tensor _copy_from(
   TORCH_CHECK(self.defined(), "Source tensor (self) is not defined.");
   TORCH_CHECK(dst.defined(), "Destination tensor (dst) is not defined.");
 
+#if defined(USE_DCU)
+  // A conjugate destination stores the conjugate of the logical source.
+  // Convert both views to the equivalent copy into physical storage.
+  if (dst.is_privateuseone() && dst.is_conj()) {
+    auto physical_dst = at::native::_conj(dst);
+    auto physical_src = self.is_complex() ? at::native::_conj(self) : self;
+    at::native::flagos::_copy_from(physical_src, physical_dst, non_blocking);
+    return dst;
+  }
+#endif
+
   // Raw memcpy copies storage bytes and therefore bypasses lazy Conjugate and
   // Negative math bits. Materialize those bits once before entering any of the
   // device-copy fast paths, which otherwise intentionally operate on raw data.
@@ -779,6 +996,9 @@ at::Tensor _copy_from(
             self.numel() * self.element_size(), self, dst);
       }
     } else {
+#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+      if (TryAsyncPitchedCopy(dst, self)) return dst;
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
       if (TryGemsDeviceCopy(self, dst)) return dst;
 #endif
@@ -860,6 +1080,11 @@ at::Tensor _copy_from(
         packed.sizes(), packed.strides(), packed.options().device(at::kCPU));
     const size_t nbytes = packed.numel() * packed.element_size();
     if (nbytes > 0) {
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
+      if (non_blocking && direct && TryAsyncPinnedCopy(dst, packed, nbytes, MemcpyDeviceToHost)) {
+        return dst;
+      }
+#endif
       BlockingMemcpy(
           host.data_ptr(), packed.data_ptr(), nbytes, MemcpyDeviceToHost, packed);
     }
@@ -868,6 +1093,17 @@ at::Tensor _copy_from(
     }
     return dst;
   }
+
+#if defined(FLAGOS_NATIVE_NVIDIA_GRAPHS) || defined(USE_ASCEND)
+  if (non_blocking && self.is_cpu() && dst.is_privateuseone() &&
+      self.numel() > 0 && self.sizes().equals(dst.sizes()) &&
+      self.scalar_type() == dst.scalar_type() &&
+      self.is_non_overlapping_and_dense() && self.strides().equals(dst.strides()) &&
+      !dst.is_conj() && !dst.is_neg() &&
+      TryAsyncPinnedCopy(dst, self, self.numel() * self.element_size(), MemcpyHostToDevice)) {
+    return dst;
+  }
+#endif
 
   // Cross-device copies: ensure contiguous src, then memcpy.
   // For non-contiguous dst, copy into a contiguous temp on dst's device,
@@ -913,10 +1149,12 @@ at::Tensor _copy_from(
 
   if (self.is_cpu() && dst.is_privateuseone()) {
     if (dst.is_contiguous()) {
-      Memcpy(dst.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyHostToDevice);
+      CheckedMemcpy(
+          dst.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyHostToDevice);
     } else {
       auto tmp = at::empty(self_contig.sizes(), dst.options());
-      Memcpy(tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyHostToDevice);
+      CheckedMemcpy(
+          tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyHostToDevice);
 #if defined(USE_ASCEND) || defined(USE_TSINGMICRO) || defined(USE_GCU) || \
     defined(USE_MUSA) || defined(USE_BPU) || defined(USE_KUNLUNXIN) || \
     defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON)
@@ -930,10 +1168,12 @@ at::Tensor _copy_from(
     }
   } else if (self.is_privateuseone() && dst.is_cuda()) {
     if (dst.is_contiguous()) {
-      Memcpy(dst.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
+      CheckedMemcpy(
+          dst.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
     } else {
       auto tmp = at::empty(self_contig.sizes(), dst.options());
-      Memcpy(tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
+      CheckedMemcpy(
+          tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
       at::native::copy_(const_cast<at::Tensor&>(dst), tmp, false);
     }
 #if defined(USE_MPS)
@@ -943,20 +1183,24 @@ at::Tensor _copy_from(
     at::native::copy_(cpu_src, self_contig, false);
     if (dst.is_contiguous()) {
       BlockingCopyGuard barrier(dst);
-      Memcpy(dst.data_ptr(), cpu_src.data_ptr(), nbytes, MemcpyHostToDevice);
+      CheckedMemcpy(
+          dst.data_ptr(), cpu_src.data_ptr(), nbytes, MemcpyHostToDevice);
     } else {
       at::Tensor tmp = at::empty(self_contig.sizes(), dst.options());
       BlockingCopyGuard barrier(dst);
-      Memcpy(tmp.data_ptr(), cpu_src.data_ptr(), nbytes, MemcpyHostToDevice);
+      CheckedMemcpy(
+          tmp.data_ptr(), cpu_src.data_ptr(), nbytes, MemcpyHostToDevice);
       at::native::flagos::_copy_from(tmp, dst, false);
     }
 #endif
   } else if (self.is_cuda() && dst.is_privateuseone()) {
     if (dst.is_contiguous()) {
-      Memcpy(dst.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
+      CheckedMemcpy(
+          dst.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
     } else {
       auto tmp = at::empty(self_contig.sizes(), dst.options());
-      Memcpy(tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
+      CheckedMemcpy(
+          tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
 #if defined(USE_ASCEND) || defined(USE_TSINGMICRO) || defined(USE_GCU) || \
     defined(USE_MUSA) || defined(USE_BPU) || defined(USE_KUNLUNXIN) || \
     defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON)
@@ -982,7 +1226,13 @@ at::Tensor _copy_from(
 at::Tensor _copy_from_and_resize(
     const at::Tensor& self,
     const at::Tensor& dst) {
-  at::native::resize_(dst, self.sizes(), std::nullopt);
+  // CPU fallback writes resized out= results back through this kernel.
+  // Growing a nonempty device storage with CPU resize would host-memcpy it.
+  if (dst.is_privateuseone()) {
+    at::native::flagos::resize_(dst, self.sym_sizes(), std::nullopt);
+  } else {
+    at::native::resize_(dst, self.sizes(), std::nullopt);
+  }
   return at::native::flagos::_copy_from(self, dst, false);
 }
 
@@ -1002,7 +1252,9 @@ at::Scalar _local_scalar_dense(const at::Tensor& self) {
       self.element_size(),
       MemcpyDeviceToHost,
       self);
-  return cpu_tensor.item();
+  // The public aten::item already dispatched on the device. Read the staged
+  // value directly so profiling records only that public call.
+  return at::native::_local_scalar_dense_cpu(cpu_tensor);
 }
 
 at::Tensor _to_copy(
@@ -1068,7 +1320,7 @@ at::Tensor _to_copy(
       self.is_privateuseone() && device == self.device() && dtype != self.scalar_type() &&
       !self.is_conj() && !self.is_neg() && !self.has_names() &&
       self.numel() > 0 && self.numel() <= INT32_MAX &&
-      GemsCopyTypes(self.scalar_type(), dtype)) {
+      CanCopyTypesOnDevice(self.scalar_type(), dtype)) {
     // Match empty_like's dense Preserve case directly. Let empty_like infer
     // the strides of gapped views and validate explicit formats.
     auto converted = memory_format == c10::MemoryFormat::Preserve &&
@@ -1161,7 +1413,14 @@ at::Tensor _to_copy(
 #endif
   } else if (src_is_flagos && dst_is_flagos) {
     int device_index = device.index() >= 0 ? device.index() : 0;
-    at::Tensor self_contig = self.contiguous();
+    // Dense views cover a single storage interval. Cast in physical order
+    // when the caller requests Preserve, then restore the original shape.
+    const bool preserve_strides = device == self.device() &&
+        memory_format == c10::MemoryFormat::Preserve && !self.is_contiguous() &&
+        self.is_non_overlapping_and_dense() && !self.is_conj() && !self.is_neg() &&
+        !self.has_names();
+    at::Tensor self_contig = preserve_strides
+        ? self.as_strided({self.numel()}, {1}) : self.contiguous();
     if (dtype != self.scalar_type()) {
 #if defined(USE_ASCEND) || defined(USE_TSINGMICRO) || defined(USE_GCU) || \
     defined(USE_MUSA) || defined(USE_BPU) || defined(USE_KUNLUNXIN) || \
@@ -1294,6 +1553,9 @@ at::Tensor _to_copy(
             result.data_ptr(), self_contig.data_ptr(), nbytes, self_contig, result);
       }
     }
+    if (preserve_strides) {
+      result = result.as_strided(self.sizes(), self.strides());
+    }
   } else if (src_is_flagos && dst_is_cpu) {
     result = empty_for_copy(
         self, self.options().device(at::kCPU).dtype(dtype), memory_format);
@@ -1314,11 +1576,19 @@ at::Tensor _to_copy(
         src_contig.options().device(c10::Device(c10::kPrivateUse1, device_index)));
     size_t nbytes = src_contig.numel() * src_contig.element_size();
     if (nbytes > 0) {
+#if defined(USE_ASCEND)
+      if (memory_format == c10::MemoryFormat::Preserve && src_contig.is_cpu() &&
+          non_blocking && TryAsyncPinnedCopy(result, src_contig, nbytes, MemcpyHostToDevice)) {
+        return result;
+      }
+#endif
       BlockingCopyGuard barrier(result);
       if (src.is_cpu()) {
-        Memcpy(result.data_ptr(), src_contig.data_ptr(), nbytes, MemcpyHostToDevice);
+        CheckedMemcpy(
+            result.data_ptr(), src_contig.data_ptr(), nbytes, MemcpyHostToDevice);
       } else if (src.is_cuda()) {
-        Memcpy(result.data_ptr(), src_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
+        CheckedMemcpy(
+            result.data_ptr(), src_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
       } else {
         TORCH_CHECK(false, "_to_copy: unsupported source device ", self.device());
       }

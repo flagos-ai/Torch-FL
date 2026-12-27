@@ -82,6 +82,24 @@ def test_gather_scatter_scalar_and_empty_index():
     )
 
 
+def test_scatter_fp16_scalar_into_strided_out():
+    host = torch.arange(24, dtype=torch.float16).reshape(3, 8)[:, ::2]
+    index = torch.tensor([[2, 2], [0, 3], [1, 1]])
+    value = torch.finfo(host.dtype).min
+    expected = host.scatter(-1, index, value)
+    device_input = host.to(DEVICE)
+    device_index = index.to(DEVICE)
+    out = torch.empty((3, 8), dtype=host.dtype, device=DEVICE)[:, ::2]
+    pointer, stride = out.data_ptr(), out.stride()
+
+    result = torch.scatter(device_input, -1, device_index, value, out=out)
+
+    assert result is out
+    assert (result.data_ptr(), result.stride()) == (pointer, stride)
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(device_input.cpu(), host, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("op", ["gather", "scatter"])
 def test_index_metadata_must_fit_input(op):
     value = torch.zeros(2, 3).to(DEVICE)
@@ -170,21 +188,23 @@ def test_max_dim_empty_output_and_empty_reduction():
 
 
 @pytest.mark.parametrize(
-    ("dtype", "word_dtype", "nan_word"),
+    ("dtype", "word_dtype", "nan_word", "columns"),
     [
-        (torch.float32, torch.int32, 0x7FC00001),
-        (torch.float16, torch.int16, 0x7E01),
-        (torch.bfloat16, torch.int16, 0x7FC1),
+        (torch.float32, torch.int32, 0x7FC00001, 32771),
+        (torch.float16, torch.int16, 0x7E01, 32771),
+        (torch.float16, torch.int16, 0x7E01, 32770),
+        (torch.float16, torch.int16, 0x7E01, 32768),
+        (torch.bfloat16, torch.int16, 0x7FC1, 32771),
     ],
 )
 def test_max_dim_large_inner_stride_preserves_values_and_indices(
-    dtype, word_dtype, nan_word
+    dtype, word_dtype, nan_word, columns
 ):
     source = (
-        torch.arange(2 * 129 * 32771, dtype=torch.float32)
+        torch.arange(2 * 129 * columns, dtype=torch.float32)
         .remainder_(509)
         .to(dtype)
-        .reshape(2, 129, 32771)
+        .reshape(2, 129, columns)
     )
     source[:, :, 0] = -1
     source[:, 3, 0] = -0.0

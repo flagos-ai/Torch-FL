@@ -308,6 +308,12 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "wheel. Requires FlagGems, Cython and the platform SDK at build time. "
         "FlagGems C++ and TileOPs must be disabled",
     ),
+    "FLAGOS_BUILD_NATIVE_HOST_STRICT_ROUTES": (
+        SCOPE_BUILD,
+        "ON for Native Host builds",
+        "Reject numerical CPU fallback when a Native Host wheel loads. Set 0 "
+        "to keep the platform's CPU fallback for uncovered operations",
+    ),
     "FLAGOS_NVIDIA_FA3_SOURCE": (
         SCOPE_BUILD,
         "Unset",
@@ -456,6 +462,11 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "operator), fallback (each cpu_fallback dispatch), op_cache (Ascend "
         "operator-cache hit/miss statistics). None changes routing",
     ),
+    "FLAGOS_ROUTE_STATS": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Count host returns and errors by operator and effective route",
+    ),
     "FLAGOS_TRACE": (
         SCOPE_RUNTIME,
         "0 (off)",
@@ -556,7 +567,7 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         SCOPE_RUNTIME,
         "1 (on)",
         "Allow the host-staged gloo inner backend: the last fallback tier when no "
-        "vendor communicator (FlagCX/NCCL/HCCL/MCCL) is available. It needs no "
+        "vendor communicator is available. It needs no "
         "vendor library but copies every flagos operand device->host->device. Set "
         "0 to fail loudly instead of staging",
     ),

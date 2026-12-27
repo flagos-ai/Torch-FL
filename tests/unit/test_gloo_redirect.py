@@ -29,6 +29,8 @@ are faked, so the decision table is asserted rather than the transport.
 Run: pytest tests/unit/test_gloo_redirect.py
 """
 
+import builtins
+
 import pytest
 
 pg = pytest.importorskip("torch_fl.comm.process_group")
@@ -536,10 +538,19 @@ def test_staged_warning_is_emitted_once(monkeypatch, fake_gloo):
         assert _bare_group()._try_build_staged_gloo(object(), 0, 1, None) is True
 
 
-def test_build_inner_returns_no_view_on_the_staged_tier(monkeypatch, fake_gloo):
-    # The facade converts flagos operands itself, so a device view would be both
-    # unnecessary and wrong (gloo wants cpu tensors, not cuda ones).
-    monkeypatch.setenv("GEMS_VENDOR", "mthreads")
+@pytest.mark.parametrize("vendor", ["mthreads", "ascend"])
+def test_build_inner_returns_no_view_on_the_staged_tier(monkeypatch, fake_gloo, vendor):
+    # The facade moves flagos operands to CPU for gloo.
+    import_module = builtins.__import__
+
+    def import_without_torch_npu(name, *args, **kwargs):
+        if name.split(".", 1)[0] == "torch_npu":
+            pytest.fail(f"{vendor} collective fallback attempted to import {name}")
+        return import_module(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", import_without_torch_npu)
+    monkeypatch.setenv("GEMS_VENDOR", vendor)
+    monkeypatch.setattr(pg._platform, "build_info", pg._platform.BuildInfo)
     monkeypatch.setattr(
         pg.ProcessGroupFlagOS, "_try_build_flagcx", lambda self, *a: False
     )

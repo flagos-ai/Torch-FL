@@ -17,7 +17,7 @@
 import re
 import sys
 from functools import wraps
-from types import FunctionType
+from types import FunctionType, ModuleType
 
 
 _CALLABLE_CONSTEXPR = re.compile(
@@ -87,6 +87,19 @@ def _fix_callable_constexprs(kernel, source: str) -> str:
     return _CALLABLE_CONSTEXPR.sub(replace, source)
 
 
+def _restore_flaggems_extension(kernel, source: str) -> str:
+    # Inductor serializes JIT callees and constexprs but drops module globals.
+    # Keep the kernel definition first: the caller prepends @triton.jit.
+    if "ext." not in source:
+        return source
+    ext = kernel.fn.__globals__.get("ext")
+    module = "flag_gems.utils.triton_lang_extension"
+    binding = "from flag_gems.utils import triton_lang_extension as ext"
+    if isinstance(ext, ModuleType) and ext.__name__ == module and binding not in source:
+        return f"{source}\n{binding}\n"
+    return source
+
+
 def patch_triton_constexpr_codegen() -> None:
     from torch._inductor.codegen import wrapper
 
@@ -101,7 +114,8 @@ def patch_triton_constexpr_codegen() -> None:
         # Inductor uses this source for both code generation and its FX cache
         # key. Replace the invalid function repr before either consumes it.
         source = original(kernel, *args, **kwargs)
-        return _fix_callable_constexprs(kernel, source)
+        source = _fix_callable_constexprs(kernel, source)
+        return _restore_flaggems_extension(kernel, source)
 
     serialize._flagos_patched = True
     wrapper.user_defined_triton_kernel_transitive_closure_source_code = serialize

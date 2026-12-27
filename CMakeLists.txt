@@ -470,42 +470,25 @@ elseif(_flagos_is_kunlunxin)
   list(APPEND CMAKE_INSTALL_RPATH "${_kunlun_cudart_dir}" "${XPU_LIB_DIR}")
   set(FLAGOS_VENDOR_RPATH_DIRS "${_kunlun_cudart_dir}" "${XPU_LIB_DIR}")
 
-  # Compute kernels come from xdnn (libxdnn_pytorch.so), the vendor's XPU op
-  # library -- the counterpart of topsaten on GCU and mudnn on MUSA. It does not
-  # ship in the XPU SDK root: it is installed inside the vendor torch package
-  # (torch_xmlir/), which is why XDNN_ROOT is its own knob rather than something
-  # derived from XPU_ROOT. setup.py resolves it (from $XDNN_ROOT, else the vendor
-  # torch package in site-packages) and passes -DXDNN_ROOT; a direct cmake
-  # invocation can set it instead, or point FLAGOS_VENDOR_TORCH_LIB at a
-  # directory holding the .so (the package root and the site-packages lib/
-  # install both land that way).
+  # Resolve standalone XDNN independently of Python packages.
   if(FLAGOS_BUILD_VENDOR)
     if(NOT DEFINED XDNN_ROOT)
       set(XDNN_ROOT "$ENV{XDNN_ROOT}")
     endif()
-    if(XDNN_ROOT STREQUAL "" AND DEFINED ENV{FLAGOS_VENDOR_TORCH_LIB})
-      set(_kunlun_xdnn_hint "$ENV{FLAGOS_VENDOR_TORCH_LIB}")
-      if(EXISTS "${_kunlun_xdnn_hint}/libxdnn_pytorch.so")
-        set(XDNN_ROOT "${_kunlun_xdnn_hint}")
-      elseif(EXISTS "${_kunlun_xdnn_hint}/../libxdnn_pytorch.so")
-        get_filename_component(XDNN_ROOT "${_kunlun_xdnn_hint}/.." ABSOLUTE)
-      endif()
+    if(XDNN_ROOT STREQUAL "")
+      set(XDNN_ROOT "${XPU_ROOT}")
     endif()
     set(XDNN_ROOT "${XDNN_ROOT}" CACHE PATH "Kunlun xdnn (vendor op library) package root")
 
     find_library(XDNN_PYTORCH_LIB xdnn_pytorch
-        PATHS "${XDNN_ROOT}" NO_DEFAULT_PATH)
+        PATHS "${XDNN_ROOT}" "${XDNN_ROOT}/lib" NO_DEFAULT_PATH)
     find_path(XDNN_PYTORCH_INCLUDE_DIR xdnn_pytorch/xdnn_pytorch.h
         PATHS "${XDNN_ROOT}/include" NO_DEFAULT_PATH)
     if(NOT XDNN_PYTORCH_LIB OR NOT XDNN_PYTORCH_INCLUDE_DIR)
       message(FATAL_ERROR
         "FLAGOS_BUILD_VENDOR=ON for kunlunxin but the vendor xdnn op library was "
         "not found: need libxdnn_pytorch.so and include/xdnn_pytorch/xdnn_pytorch.h "
-        "under XDNN_ROOT (currently '${XDNN_ROOT}'). xdnn ships inside the vendor "
-        "torch package, not the XPU SDK, so set XDNN_ROOT to that package root, or "
-        "FLAGOS_VENDOR_TORCH_LIB to a directory holding libxdnn_pytorch.so, or "
-        "choose another accelerator: xdnn_pytorch is the only operator library the "
-        "XPU SDK provides, so a kunlunxin build always has FLAGOS_BUILD_VENDOR=ON.")
+        "under standalone XDNN_ROOT (currently '${XDNN_ROOT}').")
     endif()
     set(XDNN_PYTORCH_INCLUDE_DIRS "${XDNN_PYTORCH_INCLUDE_DIR}")
     message(STATUS "xdnn op library: ${XDNN_PYTORCH_LIB}")

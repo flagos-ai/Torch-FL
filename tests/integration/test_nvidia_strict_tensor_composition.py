@@ -123,6 +123,30 @@ def test_layer_norm_backward_flattens_rows_without_cpu_fallback(mask):
             torch.testing.assert_close(result.cpu(), reference, rtol=2e-5, atol=2e-5)
 
 
+@pytest.mark.skipif(not build_info().native_hosts, reason="requires NVIDIA Native Host")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_rowwise_nll_loss_without_cpu_fallback(dtype):
+    host = torch.tensor([[-1.0, -2.0], [-3.0, -4.0], [-5.0, -6.0]], dtype=dtype)
+    targets = torch.tensor([1, -100, 0])
+    upstream = torch.tensor([0.5, 0.0, 1.0, 0.0, -0.25, 0.0], dtype=dtype)
+    device = host.to("flagos:0").requires_grad_()
+    device_targets = targets.to(device.device)
+    device_grad = upstream.to(device.device)[::2]
+    was_allowed = torch.ops.flagos.cpu_fallback_allowed()
+    torch.ops.flagos.strict_host_routes(True)
+    try:
+        actual = F.nll_loss(device, device_targets, reduction="none")
+        actual.backward(device_grad)
+    finally:
+        torch.ops.flagos.strict_host_routes(not was_allowed)
+    expected = F.nll_loss(host.requires_grad_(), targets, reduction="none")
+    expected.backward(upstream[::2])
+    assert actual.device == device.device
+    assert device.grad.device == device.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(device.grad.cpu(), host.grad, rtol=0, atol=0)
+
+
 def test_prod_preserves_large_long_values_without_cpu_fallback():
     host = torch.tensor([[2**30 + 1, 3, 5], [2**27 + 1, 11, 17]])
     source = host.to("flagos:0")
