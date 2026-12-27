@@ -266,16 +266,9 @@ def _register_compile_backend():
 
 
 def _register_bpu_compile_backend() -> None:
-    """Register torch.compile(backend="bpu") on a BPU build.
+    """Register the optional BPU graph backends.
 
-    The RDK BPU executes whole compiled graphs (a .hbm produced by hbdk4), not
-    individual operators, so it has no per-op kernels: eager ops reach
-    cpu_fallback and all acceleration comes through this backend. That is the
-    opposite of every other platform here, where the compile path is incidental
-    and the kernels do the work.
-
-    The optional integration runner reports import failures independently. A
-    board without the ONNX toolchain can still use its eager fallback.
+    Native S600 eager dispatch does not depend on either compile integration.
     """
     if _platform.build_info().platform != "bpu":
         raise RuntimeError("BPU compile backend requires a BPU build")
@@ -620,6 +613,19 @@ def _phase_ecosystem() -> None:
 
     native_host._activate()
 
+    if _platform.build_info().platform == "bpu":
+        # Native eager dispatch needs the SDK even without compile integration.
+        from .accelerator.bpu.sdk_loader import ensure_s600_sdk
+
+        ensure_s600_sdk()
+        # Scale Q instead of the longer K to stay within the VPU bucket.
+        try:
+            from .accelerator.bpu.s600_sdpa import install as install_s600_sdpa
+
+            install_s600_sdpa()
+        except (ImportError, AttributeError):  # optional on older torch builds
+            pass
+
 
 def __getattr__(name: str):
     # Retain the status probe used by existing applications and diagnostics.
@@ -659,23 +665,6 @@ _phase_preload()
 _phase_claim()
 _phase_vendor_compat()
 _phase_ecosystem()
-
-# Self-developed S600 graph path: explicit SDPA math that scales Q instead of
-# the transposed K (the stock SDPA math overflows the VPU binary bucket at
-# kv_len > 64).  Only patches flagos tensors; additive and easy to disable.
-if _platform.build_info().platform == "bpu":
-    # Resolve (or auto-download) the stripped libs600ops SDK and export
-    # S600OPS_LIB before the native runtime lazily dlopens it.
-    from torch_fl.accelerator.bpu.sdk_loader import ensure_s600_sdk as _ensure_s600_sdk
-
-    _ensure_s600_sdk()
-try:
-    if _platform.build_info().platform == "bpu":
-        from torch_fl.accelerator.bpu.s600_sdpa import install as _install_s600_sdpa
-
-        _install_s600_sdpa()
-except Exception:  # pragma: no cover - must never break eager import
-    pass
 
 
 __all__ = [
