@@ -196,7 +196,7 @@ class KernelEntry:
             nvidia_autotuner
             or (
                 (lib_tuner or type(wrapper) is Autotuner)
-                and _launcher.backend_contract()["vendor"] == "ascend"
+                and _launcher.backend_contract()["vendor"] in {"ascend", "hygon"}
             )
         )
         if (lib_tuner and not self.permit_single_config) or (
@@ -224,11 +224,11 @@ class KernelEntry:
         configs = wrapper.configs
         cost_model_mode = lib_tuner and wrapper._flagtune_mode is TuningMode.COST_MODEL
         if cost_model_mode:
-            from flag_gems.flagtune.inference import cost_model
-
             # Use the published tuner's legal runtime candidate domain.
             if getattr(wrapper, "early_config_prune", None) is not None:
                 return None
+            from flag_gems.flagtune.inference import cost_model
+
             try:
                 configs = cost_model.runtime_candidates(
                     wrapper, wrapper._flagtune_op_name, options

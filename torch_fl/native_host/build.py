@@ -601,6 +601,23 @@ def _bind_transpose_copy(host):
     del host.body[lookup : lookup + 2]
 
 
+def _bind_hygon_mul(visible):
+    # On aliasing writes the published host deliberately skips its autotuner.
+    # Resolve the inner heuristic wrapper too, preserving its explicit tile.
+    for name in ("_launch_scalar", "_launch_2d_broadcast"):
+        (assignment,) = [
+            node
+            for node in ast.walk(visible[name])
+            if isinstance(node, ast.Assign)
+            and ast.unparse(node.value) == "kernel.fn.fn"
+        ]
+        assignment.value = ast.Call(
+            ast.Attribute(ast.Name("_runtime", ast.Load()), "_resolve", ast.Load()),
+            [assignment.value],
+            [],
+        )
+
+
 def source_module(module, package, modules=()):
     path = Path(inspect.getsourcefile(module))
     published = path.read_bytes()
@@ -633,6 +650,11 @@ def source_module(module, package, modules=()):
         and digest == "1ef1ecba084988e39189483dae74bcab268c8a7224652adae39e6d999fcaa45e"
     ):
         _bind_transpose_copy(visible["tle_copy"])
+    if path.parts[-3:] == ("_hygon", "ops", "mul.py"):
+        from torch_fl.native_host.backends.hygon import _MUL_SOURCE
+
+        if digest == _MUL_SOURCE:
+            _bind_hygon_mul(visible)
     if (
         module.__name__ == "flag_gems.ops.nllloss"
         and digest == "7c2fee61175ce8b257b9ade283f4a6d008132c1faf4d1cf955402da735b9cb0e"
@@ -1021,6 +1043,22 @@ def closure_source(function, provider, attribute):
     return "\n".join(header + factory + binder) + "\n"
 
 
+def _full_build_ops(flag_gems, vendor):
+    names = {
+        function.__name__
+        for _, function, *_ in flag_gems._FULL_CONFIG
+        if isinstance(function, types.FunctionType)
+        and hasattr(flag_gems, function.__name__)
+    }
+    if vendor == "hygon":
+        # Include exports absent from the registry and the scalar_tensor
+        # alias, whose registered function is named run in the HCU wheel.
+        names.update(
+            {"batch_norm", "poisson", "scalar_tensor", "scaled_dot_product_attention"}
+        )
+    return sorted(names)
+
+
 def stage_python_hosts(
     source_root, source_dir, package, namespace, manifest, seed_functions=None
 ):
@@ -1049,24 +1087,12 @@ def stage_python_hosts(
     root = Path(__file__).resolve().parent
     full_build = seed_functions is None
     if full_build:
-        seed_functions = sorted(
-            {
-                function.__name__
-                for _, function, *_ in flag_gems._FULL_CONFIG
-                if isinstance(function, types.FunctionType)
-                and hasattr(flag_gems, function.__name__)
-            }
-        )
+        seed_functions = _full_build_ops(flag_gems, vendor)
     if vendor == "nvidia":
         # The rank-three loss providers back generated ATen out adapters.
         # FlagGems exports them without including them in _FULL_CONFIG.
         seed_functions = sorted(
             set(seed_functions) | {"nll_loss_nd_forward", "nll_loss_nd_backward"}
-        )
-    elif full_build and vendor == "hygon":
-        # These Hygon routes use public exports outside _FULL_CONFIG.
-        seed_functions = sorted(
-            {*seed_functions, "batch_norm", "poisson", "scaled_dot_product_attention"}
         )
     # The Hygon and Cambricon in-place kernels derive destination offsets
     # from physical source strides. Hygon also uses aminmax.out for bounds.

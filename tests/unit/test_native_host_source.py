@@ -339,6 +339,81 @@ def test_ascend_matrix_config_respects_published_pruning(
     assert kernel.autotuner_config(tuner, (17,), {"N": 33}) is None
 
 
+def test_hygon_mul_pruner_requires_the_published_definition(source_module, monkeypatch):
+    from native_host_test_utils import import_native_host
+
+    backend = import_native_host("backends.hygon")
+    module = source_module("def _prune_mul_configs(configs): return configs\n")
+    prune = module._prune_mul_configs
+    assert not backend._published_mul_pruner(prune)
+    digest = hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
+    monkeypatch.setattr(backend, "_MUL_SOURCE", digest)
+    backend._published_mul_pruner.cache_clear()
+    assert backend._published_mul_pruner(prune)
+    other = compile("def _prune_mul_configs(configs): return []", "<other>", "exec")
+    exec(other, vars(module))
+    assert not backend._published_mul_pruner(module._prune_mul_configs)
+    backend._published_mul_pruner.cache_clear()
+
+
+@pytest.mark.parametrize("name", ["mul_scalar_kernel", "mul_broadcast_2d_kernel"])
+def test_hygon_mul_respects_shape_pruning_and_hooks(
+    native_kernel_runtime, monkeypatch, name
+):
+    from native_host_test_utils import import_native_host
+
+    backend = import_native_host("backends.hygon")
+    runtime = native_kernel_runtime
+    runtime._launcher.backend_contract = lambda: {"vendor": "hygon"}
+    mode = Enum("TuningMode", "DEFAULT COST_MODEL")
+    libentry = types.SimpleNamespace(
+        LibTuner=type("LibTuner", (), {}),
+        LibTunerRunMode=Enum("LibTunerRunMode", "NORMAL PROFILE"),
+    )
+    monkeypatch.setitem(sys.modules, "flag_gems.utils.libentry", libentry)
+    monkeypatch.setitem(
+        sys.modules, "flag_gems.runtime", types.SimpleNamespace(TuningMode=mode)
+    )
+    tuner = libentry.LibTuner()
+    tuner._flagtune_mode = mode.DEFAULT
+    tuner.arg_names = ("n_elements",)
+    small = types.SimpleNamespace(
+        pre_hook=None, kwargs={"BLOCK_SIZE": 128}, num_warps=1, num_stages=1
+    )
+    large = types.SimpleNamespace(
+        pre_hook=None, kwargs={"BLOCK_SIZE": 1024}, num_warps=4, num_stages=3
+    )
+    tuner.configs = [small, large]
+    select = backend.Backend.eager_kernel_configs[(name, backend._MUL_SOURCE)]
+    entry = types.SimpleNamespace(
+        arg_names=tuner.arg_names, jit_function=types.SimpleNamespace(params=())
+    )
+    kernel = runtime.KernelEntry(
+        entry, entry, permit_single_config=True, eager_config=select
+    )
+
+    def prune(configs, named, **options):
+        if options["dtype"] == "bfloat16":
+            return configs
+        return configs[:1] if named["n_elements"] < 2048 else []
+
+    tuner.early_config_prune = prune
+    fp32 = {"dtype": "float32"}
+    assert kernel.autotuner_config(tuner, (17,), fp32) is None
+    monkeypatch.setattr(backend, "_published_mul_pruner", lambda fn: fn is prune)
+    assert kernel.autotuner_config(tuner, (17,), fp32) is small
+    assert kernel.autotuner_config(tuner, (2048,), fp32) is None
+    assert kernel.autotuner_config(tuner, (17,), {"dtype": "bfloat16"}) is large
+    tuner._flagtune_mode = mode.COST_MODEL
+    assert kernel.autotuner_config(tuner, (17,), fp32) is None
+    tuner._flagtune_mode = mode.DEFAULT
+    small.pre_hook = lambda _: None
+    assert kernel.autotuner_config(tuner, (17,), fp32) is None
+    small.pre_hook = None
+    tuner._run_mode = libentry.LibTunerRunMode.PROFILE
+    assert kernel.autotuner_config(tuner, (17,), fp32) is None
+
+
 def test_nvidia_extrema_bind_only_known_cuda_validation_globals(tmp_path, monkeypatch):
     from native_host_test_utils import import_native_host
 
@@ -367,6 +442,11 @@ def test_nvidia_extrema_bind_only_known_cuda_validation_globals(tmp_path, monkey
         ("thead", "bmm_kernel"),
         ("thead", "log_softmax_backward_kernel"),
         ("iluvatar", "log_softmax_backward_kernel"),
+        ("hygon", "mul_generic_nd_kernel"),
+        ("hygon", "layer_norm_persistent_kernel"),
+        ("hygon", "layer_norm_persistent_kernel_multiline"),
+        ("hygon", "mean_dim_kernel"),
+        ("hygon", "log_softmax_backward_kernel"),
     ],
 )
 def test_native_config_requires_a_matching_published_candidate(
@@ -636,6 +716,67 @@ def source_module(tmp_path, monkeypatch):
     package.runtime = types.SimpleNamespace()
     monkeypatch.setitem(sys.modules, "fg_aot", package)
     return load
+
+
+def test_hygon_scalar_tensor_is_staged_under_its_public_alias(
+    source_module, monkeypatch
+):
+    from native_host_test_utils import import_native_host
+
+    module = source_module("""
+def run(value):
+    return value
+scalar_tensor = run
+""")
+    gems = types.SimpleNamespace(
+        scalar_tensor=module.scalar_tensor,
+        _FULL_CONFIG=[("scalar_tensor", module.scalar_tensor)],
+    )
+    names = build._full_build_ops(gems, "hygon")
+    assert "scalar_tensor" in names and "run" not in names
+    source, record = build.source_module(module, "fg_aot")
+    compiled = types.ModuleType("compiled_scalar")
+    exec(source, vars(compiled))
+    assert "run" in record["functions"]
+    loader = import_native_host("load")
+    monkeypatch.setitem(
+        sys.modules,
+        "flag_gems.runtime",
+        types.SimpleNamespace(torch_device_fn=object()),
+    )
+    monkeypatch.setitem(
+        sys.modules, "triton", types.SimpleNamespace(KernelInterface=type)
+    )
+    hosts = loader.Hosts.__new__(loader.Hosts)
+    hosts.objects = {}
+    hosts.closures = {}
+    hosts.modules = {module.__name__: compiled}
+    hosts.original_ops = {"scalar_tensor": gems.scalar_tensor}
+    assert hosts.op("scalar_tensor") is compiled.run
+    assert hosts.op("scalar_tensor")(5) == 5
+
+
+def test_hygon_inplace_mul_resolves_the_untuned_kernel():
+    tree = ast.parse("""
+def _launch_scalar(kernel, alias):
+    if alias:
+        kernel = kernel.fn.fn
+    return kernel
+def _launch_2d_broadcast(kernel, alias):
+    if alias:
+        kernel = kernel.fn.fn
+    return kernel
+""")
+    build._bind_hygon_mul({node.name: node for node in tree.body})
+    inner = object()
+    native = object()
+    wrapper = types.SimpleNamespace(fn=types.SimpleNamespace(fn=inner))
+    mapping = {inner: native}
+    namespace = {"_runtime": types.SimpleNamespace(_resolve=mapping.__getitem__)}
+    exec(compile(ast.fix_missing_locations(tree), "<mul>", "exec"), namespace)
+    for node in tree.body:
+        assert namespace[node.name](wrapper, False) is wrapper
+        assert namespace[node.name](wrapper, True) is native
 
 
 def test_transpose_plan_reuses_the_complete_published_launch():
