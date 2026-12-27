@@ -1590,6 +1590,15 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& mat1, const at::Te
     auto cpu_result = at::{cpu_op}(self.cpu(), mat1.cpu(), mat2.cpu(), beta, alpha);
     return ascend::MoveCpuResultToDevice(std::move(cpu_result), mat1);
   }}
+  // Scaled ACLNN addmm rounds the product before adding the bias in low
+  // precision. Keep the ordinary linear path and FP16-only devices unchanged.
+  const auto dtype = mat1.scalar_type();
+  if ((dtype == at::kHalf || dtype == at::kBFloat16) && self.scalar_type() == dtype &&
+      (!alpha.equal(1) || (!beta.equal(1) && !beta.equal(0))) &&
+      ascend::IsMatmulDtypeSupported(at::kFloat)) {{
+    return {kernel}(self.to(at::kFloat), mat1.to(at::kFloat), mat2.to(at::kFloat),
+                    beta, alpha).to(dtype);
+  }}
   std::vector<int64_t> out_shape = {{mat1.size(0), mat2.size(1)}};
   auto out = ascend::OpPreparation::apply_tensor_without_format(out_shape, self.options());
 
