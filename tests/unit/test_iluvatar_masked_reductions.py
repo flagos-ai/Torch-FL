@@ -29,6 +29,7 @@ source checkout.
 """
 
 import importlib.util
+import inspect
 import sys
 from pathlib import Path
 
@@ -154,6 +155,7 @@ def test_softmax_permutes_back():
     fake_softmax.calls = []
     x = torch.randn(2, 3, 4, 5)
     patched = mr.wrap_reduction(fake_softmax, "softmax")
+    assert inspect.unwrap(patched) is fake_softmax
 
     out = patched(x, 1)
     assert out.shape == x.shape

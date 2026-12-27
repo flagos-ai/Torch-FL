@@ -45,7 +45,8 @@ namespace dtype_cast_detail {
 //   * float16 / bfloat16 / float32 in every direction (the hot path: HF does a
 //     bf16 <-> fp32 cast around every RMSNorm);
 //   * the integer types and bool as a *source* to those three floats;
-//   * those three floats as a source to int8/int16/int32/int64/uint8.
+//   * those three floats as a source to int8/int16/int32/int64/uint8;
+//   * int32 / int64 / uint32 in every direction for radix sort offsets.
 //
 // Declined, each for a measured reason:
 //   * any float64 source: the kernel reads the low 32 bits of each element
@@ -65,6 +66,12 @@ inline bool DtypeCastSupported(at::ScalarType src, at::ScalarType dst) {
   const bool dst_float = dst == at::kHalf || dst == at::kBFloat16 ||
       dst == at::kFloat;
   if (src_float && dst_float) {
+    return true;
+  }
+  const auto is_offset = [](at::ScalarType type) {
+    return type == at::kInt || type == at::kLong || type == at::kUInt32;
+  };
+  if (is_offset(src) && is_offset(dst)) {
     return true;
   }
   if (src == at::kBool || src == at::kByte || src == at::kChar ||

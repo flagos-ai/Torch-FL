@@ -304,20 +304,21 @@ def test_nvidia_extrema_bind_only_known_cuda_validation_globals(tmp_path, monkey
 
 
 @pytest.mark.parametrize(
-    "name",
+    "vendor, name",
     [
-        "any_kernel_dim",
-        "mm_kernel_general",
-        "bmm_kernel",
-        "log_softmax_backward_kernel",
+        ("thead", "any_kernel_dim"),
+        ("thead", "mm_kernel_general"),
+        ("thead", "bmm_kernel"),
+        ("thead", "log_softmax_backward_kernel"),
+        ("iluvatar", "log_softmax_backward_kernel"),
     ],
 )
-def test_thead_native_config_requires_a_matching_published_candidate(
-    native_kernel_runtime, monkeypatch, name
+def test_native_config_requires_a_matching_published_candidate(
+    native_kernel_runtime, monkeypatch, vendor, name
 ):
     from native_host_test_utils import import_native_host
 
-    backend = import_native_host("backend").get_backend("thead")
+    backend = import_native_host("backend").get_backend(vendor)
     [(digest, policy)] = [
         (digest, config)
         for (kernel_name, digest), config in backend.eager_kernel_configs.items()

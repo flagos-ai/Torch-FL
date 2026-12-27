@@ -259,6 +259,29 @@ def test_nvidia_native_host_skips_torch_nccl(monkeypatch, world_size):
     assert not calls["native"]
 
 
+@pytest.mark.parametrize("native_hosts", (False, True))
+@pytest.mark.parametrize("world_size", (1, 2))
+def test_iluvatar_local_collectives_only_at_size_one(
+    monkeypatch, native_hosts, world_size
+):
+    obj, calls, sentinel = _make(
+        monkeypatch, "iluvatar", flagcx_ok=True, native_ok=True
+    )
+    build = pg._platform.BuildInfo(platform="iluvatar", native_hosts=native_hosts)
+    monkeypatch.setattr(pg._platform, "build_info", lambda: build)
+    local_group = object()
+    monkeypatch.setattr(pg, "_SingleRankCollectives", lambda *_: local_group)
+    view = obj._build_inner(None, 0, world_size, None)
+    if world_size == 1:
+        assert obj._inner is local_group
+        assert view is None
+        assert not calls["flagcx"]
+    else:
+        assert view is sentinel
+        assert calls["flagcx"]
+    assert not calls["native"]
+
+
 def test_no_backend_raises(monkeypatch):
     obj, _, _ = _make(monkeypatch, "nvidia", flagcx_ok=False, native_ok=False)
     with pytest.raises(RuntimeError, match="no suitable inner backend"):

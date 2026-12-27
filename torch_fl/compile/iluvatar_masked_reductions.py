@@ -161,6 +161,9 @@ def wrap_reduction(orig, kind: str):
             out = orig(moved, axis, False, *args, **kwargs)
         return _restore_reduced(out, inp, d, keepdim)
 
+    # Native Host compiles the published function behind this closure and
+    # rebinds orig when it constructs the compiled wrapper.
+    patched.__wrapped__ = orig
     return patched
 
 

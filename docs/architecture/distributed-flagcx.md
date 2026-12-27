@@ -25,6 +25,9 @@ backend:
   the inner backend's Work. The general order is FlagCX, an available vendor-native
   backend, and host-staged gloo. Ascend uses the FlagCX CANN adaptor first and goes
   directly to host-staged gloo when the adaptor is unavailable.
+  Single-rank Iluvatar and NVIDIA Native Host groups use local device copies and
+  stream synchronization. Gloo supplies the c10d group identity. Multi-rank
+  Iluvatar groups still try FlagCX first.
 
 - **Registration**: `import torch_fl` calls `register_flagos_backend()`, which runs
   `Backend.register_backend("flagos", creator, devices=[torch._C._get_privateuse1_backend_name()])`
