@@ -14,6 +14,21 @@ This replaces the earlier Python `EagerDispatcher` + prebuilt `.hbm` operator
 library (PR #1168's first revision, `FLAGOS_BPU_OPLIB` / `FLAGOS_BPU_BACKEND`),
 which has been removed.
 
+## Releases
+
+| version | ABI | symbols | notes |
+|---|---|---|---|
+| v0.3.0 | `0x000300` | 368 | async stream/event API (`s600_stream_*`, `s600_run_ext_async`, `s600_event_*`); A3 QK4 decode supertasks. Release: `https://github.com/lvyufeng/s600-ops/releases/tag/v0.3.0` |
+| v0.2.0 | `0x000200` | 342 | previous baseline |
+
+The A3 decode pipeline (`P'`/`A1`/host QK4 writer/`A2`/`T1`–`T3`, Qwen3-0.6B,
+~50.9 ms/token) and its model package
+(`https://github.com/lvyufeng/s600-ops/releases/download/v0.3.0/s600ops-models-qwen3-0.6b-a3-0.3.0.tar.gz`, default cache
+`~/.cache/torch_fl/s600ops/models/qwen3-0.6b-a3-0.3.0`) are documented in
+[S600 A3 decode](s600_a3_decode.md). The SDK pin (`DEFAULT_SDK_VERSION`,
+`DEFAULT_SDK_ABI`, `DEFAULT_SDK_URL`, `DEFAULT_SDK_SHA256`) lives in
+`torch_fl/accelerator/bpu/sdk_loader.py`.
+
 ## Files
 
 | path | role |

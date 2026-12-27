@@ -41,10 +41,10 @@ import tempfile
 import urllib.request
 
 # Keep these three constants in sync with the published s600-ops SDK release.
-DEFAULT_SDK_VERSION = "0.2.0"
-DEFAULT_SDK_ABI = 0x000200
-DEFAULT_SDK_URL = "https://github.com/lvyufeng/s600-ops/releases/download/v0.2.0/s600ops-sdk-0.2.0-aarch64.tar.gz"
-DEFAULT_SDK_SHA256 = "f7b1e3b3d2509080648b7fb945688f410cb2ee0f67e38969166891cbcd2c384f"  # s600-ops v0.2.0 final (342 symbols)
+DEFAULT_SDK_VERSION = "0.3.0"
+DEFAULT_SDK_ABI = 0x000300
+DEFAULT_SDK_URL = "https://github.com/lvyufeng/s600-ops/releases/download/v0.3.0/s600ops-sdk-0.3.0-aarch64.tar.gz"
+DEFAULT_SDK_SHA256 = "01f55363b311d2d9f26e68965f6edc9ef0a0aed6a8f9436416fa03f594fcd992"  # s600-ops v0.3.0 (368 symbols)
 
 _LOCK_FILE = ".lock"
 _CACHE_DIR = os.path.join("~", ".cache", "torch_fl", "s600ops")
