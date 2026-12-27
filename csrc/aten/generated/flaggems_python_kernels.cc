@@ -479,6 +479,12 @@ at::Tensor PrivSoftmaxKernelPython(const at::Tensor & self, int64_t dim, bool ha
     if (output.defined()) return output;
   }
 #endif
+#if defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX)
+  if (self.scalar_type() == at::kDouble) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::_softmax>::call(
+        self, dim, half_to_float);
+  }
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (auto result = ::flagos::nvidia::TryOrderedSoftmax(self, dim, half_to_float, false); result.defined())
     return result;
@@ -1839,7 +1845,7 @@ at::Tensor & ConjPhysicalInplaceKernelPython(at::Tensor & self) {
 
 static TypedSourceSlot ConstantPadNdFnSource("aten::constant_pad_nd", "flag_gems.constant_pad_nd", "621273739f8d32d92137d480e27294bdf0e23734eeee4993cb8aaf1270fd19f2", "{\"abi\": \"621273739f8d32d92137d480e27294bdf0e23734eeee4993cb8aaf1270fd19f2\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.constant_pad_nd\", \"op\": \"aten::constant_pad_nd\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ConstantPadNdKernelPython(const at::Tensor & self, at::IntArrayRef pad, const at::Scalar & value) {
-#if defined(FLAGOS_ACCEL_DCU)
+#if defined(FLAGOS_ACCEL_DCU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX)
   if (self.is_complex() && value.equal(0)) {
     at::DimVector real_pad{0, 0};
     real_pad.append(pad.begin(), pad.end());
@@ -3665,6 +3671,12 @@ at::Tensor & LinalgSolveTriangularOutKernelPython(const at::Tensor & self, const
 
 static TypedSourceSlot LinalgVectorNormFnSource("aten::linalg_vector_norm", "flag_gems.vector_norm", "19ae56bffce8523f631ab32f1215fa207a0d8e8f0903421aec5e55f13699f646", "{\"abi\": \"19ae56bffce8523f631ab32f1215fa207a0d8e8f0903421aec5e55f13699f646\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}, {\"keyword\": null, \"type\": \"at::OptionalIntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": \"dtype\", \"type\": \"::std::optional<at::ScalarType>\"}], \"host\": \"flag_gems.vector_norm\", \"op\": \"aten::linalg_vector_norm\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor LinalgVectorNormKernelPython(const at::Tensor & self, const at::Scalar & ord, at::OptionalIntArrayRef dim, bool keepdim, ::std::optional<at::ScalarType> dtype) {
+#if defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX)
+  if (self.scalar_type() == at::kDouble) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::linalg_vector_norm>::call(
+        self, ord, dim, keepdim, dtype);
+  }
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (ord.equal(2.0) && (!dtype || *dtype == self.scalar_type())) {
     if (auto result = ::flagos::nvidia::TryOrderedReduction(
@@ -5492,6 +5504,12 @@ at::Tensor ScatterReduceTwoKernelPython(const at::Tensor & self, int64_t dim, co
   if (auto output = hygon::TryScatterBins(self, dim, index, src, reduce, include_self);
       output.defined()) return output;
 #endif
+#if defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX)
+  if (self.scalar_type() == at::kDouble) {
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::scatter_reduce_two>::call(
+        self, dim, index, src, reduce, include_self);
+  }
+#endif
   auto result = ScatterReduceTwoFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.scatter_reduce", {self, dim, index, src, reduce}, {PyKwarg{"include_self", include_self}}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(index), static_cast<const at::Tensor&>(src), static_cast<const c10::string_view&>(reduce), static_cast<const bool&>(include_self));
   UnboxToFlagos(result);
   return result;
@@ -6505,6 +6523,9 @@ at::Tensor ZerosKernelPython(at::IntArrayRef size, ::std::optional<at::ScalarTyp
 
 static TypedSourceSlot ZerosLikeFnSource("aten::zeros_like", "flag_gems.zeros_like", "4d8a2054626b536ce9c041db710bebc549925a104f3820fdca81a6e097e21147", "{\"abi\": \"4d8a2054626b536ce9c041db710bebc549925a104f3820fdca81a6e097e21147\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}, {\"keyword\": \"memory_format\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.zeros_like\", \"op\": \"aten::zeros_like\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ZerosLikeKernelPython(const at::Tensor & self, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory, ::std::optional<at::MemoryFormat> memory_format) {
+  if (memory_format && *memory_format != at::MemoryFormat::Preserve) {
+    return at::empty_like(self, dtype, layout, device, pin_memory, memory_format).zero_();
+  }
   auto result = ([&]() { if (!ZerosLikeFnSource.Available()) return CallPythonOp_LikeFactory("flag_gems.zeros_like", {self}, dtype, device); const auto _native_target = TypedSourceFactoryDevice(device, &self); return ZerosLikeFnSource.Call<at::Tensor>([&]() { return CallPythonOp_LikeFactory("flag_gems.zeros_like", {self}, dtype, device); }, static_cast<const at::Tensor&>(self), static_cast<const std::optional<at::ScalarType>&>(dtype), static_cast<const c10::Device&>(_native_target), static_cast<const at::Layout&>(at::kStrided), static_cast<const std::nullopt_t&>(std::nullopt), static_cast<const std::nullopt_t&>(std::nullopt)); }());
   UnboxToFlagos(result);
   return result;

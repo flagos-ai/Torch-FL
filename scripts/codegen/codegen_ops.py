@@ -2129,6 +2129,23 @@ def gen_flaggems_python_kernel(
                 f"    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::{schema}>::call(self, dim, keepdim);\n"
                 "  }\n"
             )
+        # The published MUSA and MetaX reductions accumulate FP64 values in
+        # float. Keep the usual dispatcher and strict-host fallback checks.
+        double_reductions = {
+            "_softmax": "self, dim, half_to_float",
+            "linalg_vector_norm": "self, ord, dim, keepdim, dtype",
+            "scatter_reduce.two": "self, dim, index, src, reduce, include_self",
+        }
+        if op in double_reductions:
+            schema = op.replace(".", "_")
+            prelude += (
+                "#if defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX)\n"
+                "  if (self.scalar_type() == at::kDouble) {\n"
+                f"    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::{schema}>::call(\n"
+                f"        {double_reductions[op]});\n"
+                "  }\n"
+                "#endif\n"
+            )
         nvidia_training_calls = {
             "_softmax": "TryOrderedSoftmax(self, dim, half_to_float, false)",
             "_log_softmax": "TryOrderedSoftmax(self, dim, half_to_float, true)",
@@ -2830,7 +2847,16 @@ def gen_flaggems_python_kernel(
             },
         )
         body = f"  auto result = {call};\n  UnboxToFlagos(result);\n  return result;"
-        return finish(body)
+        prelude = ""
+        if op == "zeros_like":
+            # The published like-factory ABI always passes memory_format=None.
+            # Honor an explicit layout without changing that launch signature.
+            prelude = (
+                "  if (memory_format && *memory_format != at::MemoryFormat::Preserve) {\n"
+                "    return at::empty_like(self, dtype, layout, device, pin_memory, memory_format).zero_();\n"
+                "  }\n"
+            )
+        return finish(body, prelude)
 
     if category == "random_inplace":
         # The typed source ABI carries only the tensor and scalar parameters.
@@ -3316,7 +3342,7 @@ def gen_flaggems_python_kernel(
         # ATen resizes a transform axis with zero padding before dispatching
         # to _fft_c2c or _fft_c2r. Preserve both components on the device.
         layout_prelude += (
-            "#if defined(FLAGOS_ACCEL_DCU)\n"
+            "#if defined(FLAGOS_ACCEL_DCU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX)\n"
             "  if (self.is_complex() && value.equal(0)) {\n"
             "    at::DimVector real_pad{0, 0};\n"
             "    real_pad.append(pad.begin(), pad.end());\n"
@@ -4610,6 +4636,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("zero_", "inplace", set()),
         ("randn_like", "like_factory", {"self"}),
         ("rand_like", "like_factory", {"self"}),
+        ("zeros_like", "like_factory", {"self"}),
         ("index_copy_", "inplace", set()),
         ("index_select", "functional_pure", set()),
         ("logsumexp", "functional_pure", set()),
@@ -4728,6 +4755,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "zero_": "zero_",
                 "randn_like": "randn_like",
                 "rand_like": "rand_like",
+                "zeros_like": "zeros_like",
                 "index_copy_": "index_copy_",
                 "index_select": "index_select",
                 "logsumexp": "logsumexp",
