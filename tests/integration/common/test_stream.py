@@ -60,6 +60,12 @@ def test_set_stream_selects_current_stream():
     side = flagos.Stream(device=0)
     with flagos.stream(side):
         expected = flagos.current_stream(DEVICE).stream_id
+        if hasattr(torch_fl._C, "_get_native_default_raw_stream"):
+            default = flagos.default_stream(DEVICE)
+            assert default.device == torch.device(DEVICE)
+            assert default.stream_id == torch_fl._C._get_native_default_raw_stream(0)
+            assert flagos.current_stream(DEVICE).stream_id == expected
+            torch.empty(1, device=DEVICE).record_stream(default)
 
     try:
         flagos.set_stream(side)
@@ -85,6 +91,31 @@ def test_matmul_on_non_default_stream_matches_default():
     torch_fl.flagos.synchronize()
     torch.testing.assert_close(on_other.cpu(), on_default.cpu(), rtol=1e-3, atol=1e-3)
     torch.testing.assert_close(on_other.cpu(), reference, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("op", ["index_select", "index_add"])
+def test_indexing_reads_indices_produced_on_current_stream(dtype, op):
+    source = torch.arange(64, dtype=torch.float32).reshape(16, 4)
+    indices = torch.tensor([8, 2, 8, 0], dtype=dtype)
+    updates = torch.ones((4, 4))
+    device_source = source.to(DEVICE)
+    device_indices = indices.to(DEVICE)
+    device_updates = updates.to(DEVICE)
+    stream = torch_fl.flagos.Stream()
+    with torch_fl.flagos.stream(stream):
+        shifted = device_indices + 1
+        if op == "index_select":
+            actual = device_source.index_select(0, shifted)
+            expected = source.index_select(0, indices + 1)
+        else:
+            actual = device_source.index_add(0, shifted, device_updates)
+            expected = source.index_add(0, indices + 1, updates)
+    stream.synchronize()
+
+    assert actual.device == device_source.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.anyplatform

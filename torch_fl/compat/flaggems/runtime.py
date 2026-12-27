@@ -173,6 +173,7 @@ def configure_vendor(accelerator: str, flagos) -> None:
         # PrivateUse1 RNG stays in place.
         from torch_fl.accelerator.kunlunxin._klx_compat import (
             install_klx_cuda_shim,
+            patch_klx_addmm_launch,
             patch_klx_flag_gems_device_name,
             restore_klx_torch_randperm,
         )
@@ -183,6 +184,7 @@ def configure_vendor(accelerator: str, flagos) -> None:
         except Exception:
             pass
         else:
+            patch_klx_addmm_launch()
             try:
                 patch_klx_flag_gems_device_name()
             except Exception:
@@ -228,7 +230,7 @@ def configure_vendor(accelerator: str, flagos) -> None:
         # of triton's hcu gate, alongside the torch.version.hip restored above. So
         # patch torch.cuda first (a no-op when a real DTK torch is in front), then
         # bridge the flagos RNG onto the CUDA generators it now exposes.
-        patch_torch_cuda_for_dcu()
+        patch_torch_cuda_for_dcu(flaggems_flash=True)
         install_dcu_rng_bridge()
         return
 
@@ -334,6 +336,11 @@ def configure_vendor(accelerator: str, flagos) -> None:
                 patch_iluvatar_flag_gems_device_name()
             except Exception:
                 pass
+            from torch_fl.compile.iluvatar_masked_reductions import (
+                patch_iluvatar_masked_reductions,
+            )
+
+            patch_iluvatar_masked_reductions()
         return
 
     # --- Generic NVIDIA CUDA branch (default) ---

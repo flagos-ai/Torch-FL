@@ -12,6 +12,20 @@ import torch_fl  # noqa: F401
 pytestmark = pytest.mark.anyplatform
 
 
+@pytest.mark.parametrize("width", [64, 128])
+@pytest.mark.parametrize("causal", [False, True])
+def test_square_fp32_attention(width, causal):
+    rng = torch.Generator().manual_seed(454)
+    host = [torch.randn(1, 2, 64, width, generator=rng) for _ in range(3)]
+    device = [x.to("flagos:0") for x in host]
+    expected = F.scaled_dot_product_attention(
+        *(x.double() for x in host), is_causal=causal
+    )
+    actual = F.scaled_dot_product_attention(*device, is_causal=causal)
+    assert actual.device == device[0].device
+    torch.testing.assert_close(actual.cpu(), expected.float(), atol=2e-5, rtol=1e-4)
+
+
 def _bf16_inputs(*shapes):
     rng = torch.Generator().manual_seed(668)
     return tuple(

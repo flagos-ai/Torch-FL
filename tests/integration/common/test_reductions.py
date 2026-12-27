@@ -7,6 +7,7 @@ import math
 import os
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,50 @@ def test_empty_mean_keeps_reduction_shape(dim):
 
 DEVICE = torch.device("flagos:0")
 OPERATORS = {"argmin": "argmin", "max": "max.dim", "min": "min.dim"}
+
+
+@pytest.mark.anyplatform
+def test_softmax_preserves_double_precision():
+    x = torch.linspace(-3, 3, 17, dtype=torch.float64)
+    grid = torch.linspace(-40, 40, 3 * 513, dtype=torch.float64).reshape(3, 513)
+    for host, dim in [(x, 0), (grid, 1), (grid.t(), 0), (grid[:, :0], -1)]:
+        result = host.to(DEVICE).softmax(dim)
+        assert result.device == DEVICE
+        torch.testing.assert_close(
+            result.cpu(), host.softmax(dim), rtol=1e-9, atol=1e-9
+        )
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("reduce", ["amax", "amin", "sum"])
+@pytest.mark.parametrize("include_self", [False, True])
+def test_scatter_reduce_preserves_double_precision(reduce, include_self):
+    src = torch.linspace(0.1, 3.1, 257, dtype=torch.float64)
+    index = torch.arange(src.numel()) % 31
+    initial = torch.linspace(-1, 2, 32, dtype=torch.float64)
+    expected = initial.scatter_reduce(0, index, src, reduce, include_self=include_self)
+    data = initial.to(DEVICE)
+    result = data.scatter_reduce(
+        0, index.to(DEVICE), src.to(DEVICE), reduce, include_self=include_self
+    )
+    assert result.device == DEVICE
+    torch.testing.assert_close(result.cpu(), expected, rtol=1e-9, atol=1e-9)
+    torch.testing.assert_close(data.cpu(), initial, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("op", [torch.sum, torch.softmax, torch.log_softmax])
+def test_four_row_non_inner_reduction(op):
+    # Four interpolation weights per token in the vision position embedding.
+    rng = torch.Generator().manual_seed(617)
+    host = torch.randn(556, 4, 1024, generator=rng).bfloat16()
+    data = host.to(DEVICE)
+    expected = op(host.double(), dim=1).bfloat16()
+    first = op(data, dim=1)
+    assert first.device == data.device
+    torch.testing.assert_close(first.cpu(), expected, rtol=0.016, atol=0.004)
+    for _ in range(3):
+        torch.testing.assert_close(op(data, dim=1), first, rtol=0, atol=0)
 
 
 @pytest.mark.anyplatform
@@ -219,6 +264,74 @@ def test_mean_empty_input(shape):
     result = inputs.to(DEVICE).mean(-1, keepdim=True)
     assert result.device == DEVICE
     torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "shape,dtype,output_dtype",
+    [
+        pytest.param((0, 64), torch.bfloat16, None, id="bf16-empty-rows"),
+        pytest.param((0,), torch.float32, None, id="float-empty-vector"),
+        pytest.param((2, 0), torch.float32, None, id="float-empty-columns"),
+        pytest.param((0,), torch.int64, torch.float32, id="long-to-float"),
+    ],
+)
+def test_mean_of_empty_tensor_returns_nan(shape, dtype, output_dtype):
+    host = torch.empty(shape, dtype=dtype)
+    expected = host.mean(dtype=output_dtype)
+    result = host.to(DEVICE).mean(dtype=output_dtype)
+
+    assert result.device == DEVICE
+    assert result.ndim == 0
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "dtype,output_dtype",
+    [(torch.int64, None), (torch.float32, torch.int64)],
+    ids=["implicit-integral-input", "explicit-integral-output"],
+)
+def test_mean_of_empty_tensor_rejects_integral_output(dtype, output_dtype):
+    host = torch.empty(0, dtype=dtype)
+    for value in (host, host.to(DEVICE)):
+        with pytest.raises(RuntimeError, match="dtype|floating point"):
+            value.mean(dtype=output_dtype)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "shape,dtype,dim,keepdim,correction",
+    [
+        pytest.param((0,), torch.float32, None, False, None, id="all-axis-scalar"),
+        pytest.param((2, 0), torch.float32, -1, False, 0, id="empty-axis"),
+        pytest.param((2, 0), torch.float32, -1, True, -1, id="negative-correction"),
+        pytest.param((0, 64), torch.bfloat16, -1, True, 1, id="remaining-empty-axis"),
+        pytest.param((2, 16, 0), torch.float32, (-3, -1), True, 1, id="multiple-axes"),
+    ],
+)
+def test_var_mean_of_empty_tensor(shape, dtype, dim, keepdim, correction):
+    host = torch.empty(shape, dtype=dtype)
+
+    def reduce(value):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            outputs = torch.var_mean(value, dim, keepdim=keepdim, correction=correction)
+        dof_warnings = [
+            warning
+            for warning in caught
+            if str(warning.message).startswith("var_mean(): degrees of freedom")
+        ]
+        return outputs, len(dof_warnings)
+
+    expected, expected_warnings = reduce(host)
+    actual, actual_warnings = reduce(host.to(DEVICE))
+    assert actual_warnings == expected_warnings
+    for result, reference in zip(actual, expected, strict=True):
+        assert result.device == DEVICE
+        torch.testing.assert_close(
+            result.cpu(), reference, rtol=0, atol=0, equal_nan=True
+        )
 
 
 @pytest.mark.anyplatform

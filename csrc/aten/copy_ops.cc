@@ -8,13 +8,16 @@
 #include "contiguous_ops.h"
 #include "copy_dispatcher.h"
 #include "empty.h"
+#include "strided_ops.h"
 
 #include <ATen/native/Resize.h>
 #include <ATen/EmptyTensor.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/TensorIterator.h>
+#include <ATen/ops/_conj_native.h>
 #include <ATen/ops/_pin_memory.h>
 #include <ATen/ops/_to_copy.h>
+#include <ATen/ops/_local_scalar_dense_native.h>
 #include <ATen/ops/view_as_real_native.h>
 #include <ATen/ops/_to_copy_ops.h>
 #include <ATen/ops/copy_native.h>
@@ -144,6 +147,13 @@ static bool GemsCopyType(at::ScalarType type) {
 }
 
 static bool CanCopyTypesOnDevice(at::ScalarType src, at::ScalarType dst) {
+#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)
+  // COO accumulation widens signed byte and short values to int32.
+  if ((src == at::kInt && (dst == at::kChar || dst == at::kShort)) ||
+      (dst == at::kInt && (src == at::kChar || src == at::kShort))) {
+    return true;
+  }
+#endif
 #if defined(FLAGOS_ACCEL_PPU) && !defined(FLAGOS_NATIVE_HOSTS)
   if (src == at::kDouble || dst == at::kDouble) {
     return (src == at::kFloat || src == at::kDouble) &&
@@ -174,7 +184,7 @@ static bool CanCopyTypesOnDevice(at::ScalarType src, at::ScalarType dst) {
 
 static bool MayOverlapForGemsCopy(const at::Tensor& src, const at::Tensor& dst) {
   if (!src.is_alias_of(dst)) return false;
-#if defined(FLAGOS_ACCEL_CUDA)
+#if defined(FLAGOS_ACCEL_CUDA) || (defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS))
   // Overlapping byte ranges still need a separate copy path. Disjoint views
   // of the same storage can use the GPU kernel even when both are strided.
   const auto src_begin = static_cast<size_t>(src.storage_offset()) * src.element_size();
@@ -233,7 +243,8 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
       return TryGemsDeviceCopy(at::native::view_as_real(src), at::native::view_as_real(dst));
     }
 #endif
-#if defined(FLAGOS_NATIVE_HOSTS) && (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU))
+#if defined(USE_DCU) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))
+    // FFT packing and backward use strided copies of interleaved components.
     if (src_type == dst_type) {
       return TryGemsDeviceCopy(at::native::view_as_real(src), at::native::view_as_real(dst));
     }
@@ -253,7 +264,7 @@ bool TryGemsDeviceCopy(const at::Tensor& src, const at::Tensor& dst) {
   if (src_type == dst_type) {
     // A same-dtype copy can use a supported view of identical-width storage.
     if (src_type == at::kChar) storage_type = at::kByte;
-#if (defined(USE_DCU) || defined(FLAGOS_ACCEL_CUDA)) && defined(FLAGOS_NATIVE_HOSTS)
+#if defined(USE_DCU) || (defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS))
     if (src_type == at::kDouble) storage_type = at::kLong;
 #endif
   }
@@ -882,6 +893,17 @@ at::Tensor _copy_from(
   TORCH_CHECK(self.defined(), "Source tensor (self) is not defined.");
   TORCH_CHECK(dst.defined(), "Destination tensor (dst) is not defined.");
 
+#if defined(USE_DCU)
+  // A conjugate destination stores the conjugate of the logical source.
+  // Convert both views to the equivalent copy into physical storage.
+  if (dst.is_privateuseone() && dst.is_conj()) {
+    auto physical_dst = at::native::_conj(dst);
+    auto physical_src = self.is_complex() ? at::native::_conj(self) : self;
+    at::native::flagos::_copy_from(physical_src, physical_dst, non_blocking);
+    return dst;
+  }
+#endif
+
   // Raw memcpy copies storage bytes and therefore bypasses lazy Conjugate and
   // Negative math bits. Materialize those bits once before entering any of the
   // device-copy fast paths, which otherwise intentionally operate on raw data.
@@ -1147,7 +1169,13 @@ at::Tensor _copy_from(
 at::Tensor _copy_from_and_resize(
     const at::Tensor& self,
     const at::Tensor& dst) {
-  at::native::resize_(dst, self.sizes(), std::nullopt);
+  // CPU fallback writes resized out= results back through this kernel.
+  // Growing a nonempty device storage with CPU resize would host-memcpy it.
+  if (dst.is_privateuseone()) {
+    at::native::flagos::resize_(dst, self.sym_sizes(), std::nullopt);
+  } else {
+    at::native::resize_(dst, self.sizes(), std::nullopt);
+  }
   return at::native::flagos::_copy_from(self, dst, false);
 }
 
@@ -1167,7 +1195,9 @@ at::Scalar _local_scalar_dense(const at::Tensor& self) {
       self.element_size(),
       MemcpyDeviceToHost,
       self);
-  return cpu_tensor.item();
+  // The public aten::item already dispatched on the device. Read the staged
+  // value directly so profiling records only that public call.
+  return at::native::_local_scalar_dense_cpu(cpu_tensor);
 }
 
 at::Tensor _to_copy(

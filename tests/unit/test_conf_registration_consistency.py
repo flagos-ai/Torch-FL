@@ -496,8 +496,9 @@ def test_metax_tileops_experiment_registration_matches_its_conf():
         ("mthreads", {}, ["vendor", "flaggems"]),
         ("nvidia", {}, ["flaggems"]),
         ("nvidia", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
-        ("hygon", {}, ["flaggems"]),
-        ("hygon", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
+        ("hygon", {}, ["vendor", "flaggems"]),
+        ("hygon", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["flaggems"]),
+        ("hygon", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["vendor", "flaggems", "native_host"]),
         ("thead", {}, ["flaggems"]),
         ("thead", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
         ("metax", {"FLAGOS_NATIVE_HOSTS": "ON"}, ["flaggems", "native_host"]),
@@ -753,7 +754,8 @@ def test_conf_route_counts_are_stable():
         # aliases now have measured Ascend implementations. Five aliases extend
         # the global op universe and remain none on unrelated vendor builds.
         # Native indexing and the SDPA mask out variant use ACLNN.
-        "ascend": {"ascend": 222, "flaggems": 216, "none": 1607},
+        # amin, amax and nll_loss_backward also use their registered ACLNN kernels.
+        "ascend": {"ascend": 225, "flaggems": 213, "none": 1607},
         # The BPU is native: 34 ops route to the generated kernel layer, the
         # rest to `none`. Those kernels submit .hbm artifacts from
         # FLAGOS_BPU_OPLIB; without it each takes its own CPU round-trip, which
@@ -774,12 +776,8 @@ def test_conf_route_counts_are_stable():
         #
         # SDPA names the NVIDIA SDK route registered by sdp_choice_stub.cc.
         "nvidia": {"flaggems": 556, "none": 1478, "nvidia": 1},
-        # dcu/metax/ppu are CUDA-ABI platforms with no vendor kernel of their
-        # own on this tree, and a default conf never routes boxing (AGENTS.md,
-        # "Day-0 boxing confs"): what FlagGems does not cover -- including each
-        # platform's measured triton gaps -- is `none` (cpu_fallback). The
-        # boxing routes live in backends_<platform>_boxing.conf.
-        "hygon": {"none": 1577, "flaggems": 468},
+        # DTK rocFFT handles the three functional Fourier transforms.
+        "hygon": {"none": 1574, "flaggems": 468, "hygon": 3},
         # embedding and embedding.out gained a native topsaten kernel and now
         # route to gcu instead of falling through to none; see
         # NATIVE_TRITON_GAPS in scripts/codegen/gen_vendor_confs.py.
@@ -815,7 +813,8 @@ def test_conf_route_counts_are_stable():
         # why the screen was tightened.  See KUNLUNXIN_FLAGGEMS_MEASURED.
         # The native SDK serves six additional eager foreach overloads.
         # Exclude recursive eigvals and incorrect LDL factorization (#1140, #1141).
-        "kunlunxin": {"none": 1702, "kunlunxin": 86, "flaggems": 257},
+        # XDNN serves constant_pad_nd for sequence padding (#668).
+        "kunlunxin": {"none": 1701, "kunlunxin": 87, "flaggems": 257},
         # metax: _softmax/embedding moved off flaggems_cpp to flaggems (#501).
         # 8 ops moved flaggems -> boxing (594 -> 586 / 1433 -> 1441) because
         # route_boxing now consults codegen_ops.py's FlagGems holds. These were

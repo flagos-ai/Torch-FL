@@ -4,6 +4,9 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
+#include "../backends/flagos/hygon_adapters.h"
+#endif
 #include <c10/util/bit_cast.h>
 #include <ATen/ops/ones.h>
 #include <ATen/NamedTensorUtils.h>
@@ -459,6 +462,12 @@ static TypedSourceSlot PrivScaledDotProductFlashAttentionBackwardFnSource("aten:
 static TypedSourceSlot PrivSoftmaxFnSource("aten::_softmax", "flag_gems.softmax", "87fb0fe6cd92f856cb3d12d8c26b6fab2f54c3886e5ac26627a407d8e8b6b07a", "{\"abi\": \"87fb0fe6cd92f856cb3d12d8c26b6fab2f54c3886e5ac26627a407d8e8b6b07a\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.softmax\", \"op\": \"aten::_softmax\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor PrivSoftmaxKernelPython(const at::Tensor & self, int64_t dim, bool half_to_float) {
   const auto dense_input = self.contiguous();
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
+  if (self.scalar_type() == at::kDouble && !half_to_float) {
+    auto output = hygon::DoubleSoftmax(dense_input, dim);
+    if (output.defined()) return output;
+  }
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (auto result = ::flagos::nvidia::TryOrderedSoftmax(self, dim, half_to_float, false); result.defined())
     return result;
@@ -589,6 +598,8 @@ static TypedSourceSlot PrivWeightNormInterfaceBackwardFnSource("aten::_weight_no
 
 static TypedSourceSlot AbsFnSource("aten::abs", "flag_gems.abs", "1cc0de3243398bbf212b50875d86fbe848be7f591d5ef44abe445264a36895c5", "{\"abi\": \"1cc0de3243398bbf212b50875d86fbe848be7f591d5ef44abe445264a36895c5\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.abs\", \"op\": \"aten::abs\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AbsKernelPython(const at::Tensor & self) {
+  if (self.scalar_type() == at::kComplexFloat || self.scalar_type() == at::kComplexDouble)
+    return FlagGemsComplexAbs(self);
   auto result = AbsFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.abs", {self}); }, static_cast<const at::Tensor&>(self));
   UnboxToFlagos(result);
   return result;
@@ -687,6 +698,13 @@ at::Tensor AddTensorKernelPython(const at::Tensor & self, const at::Tensor & oth
 
 static TypedSourceSlot AddInplaceTensorFnSource("aten::add_.Tensor", "flag_gems.add_", "1b351573d35e2a3323b644364e80e318cbda91d54b694c8ac662239a73e6d0d7", "{\"abi\": \"1b351573d35e2a3323b644364e80e318cbda91d54b694c8ac662239a73e6d0d7\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"alpha\", \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.add_\", \"op\": \"aten::add_.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & AddInplaceTensorKernelPython(at::Tensor & self, const at::Tensor & other, const at::Scalar & alpha) {
+#if defined(USE_ASCEND)
+  if (!self.sizes().equals(other.sizes())) {
+    auto shape = at::infer_size_dimvector(self.sizes(), other.sizes());
+    TORCH_CHECK(self.sizes().equals(shape), "output with shape ", self.sizes(),
+                " doesn't match the broadcast shape ", shape);
+  }
+#endif
   auto result = AddInplaceTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.add_", {self, other}, {PyKwarg{"alpha", alpha}}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other), static_cast<const at::Scalar&>(alpha));
   if (!result.is_same(self)) self.copy_(result);
   return self;
@@ -979,7 +997,7 @@ at::Tensor AngleKernelPython(const at::Tensor & self) {
 
 static TypedSourceSlot AnyFnSource("aten::any", "flag_gems.any", "b503a66f726a79002af2cf9d064c07d715950ae8dd5160cff717e14db2f95d86", "{\"abi\": \"b503a66f726a79002af2cf9d064c07d715950ae8dd5160cff717e14db2f95d86\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.any\", \"op\": \"aten::any\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AnyKernelPython(const at::Tensor & self) {
-#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA)
+#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(USE_ASCEND)
   if (self.numel() == 0) {
     auto mask = at::native::make_dim_mask(std::nullopt, self.dim(), true);
     auto shape = at::native::shape_from_dim_mask(self, mask, false);
@@ -994,7 +1012,7 @@ at::Tensor AnyKernelPython(const at::Tensor & self) {
 
 static TypedSourceSlot AnyDimFnSource("aten::any.dim", "flag_gems.any_dim", "8721580fb6f17f487c034e58c0cc11965b6ee9d8d5b3d971a425d26581defd69", "{\"abi\": \"8721580fb6f17f487c034e58c0cc11965b6ee9d8d5b3d971a425d26581defd69\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.any_dim\", \"op\": \"aten::any.dim\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AnyDimKernelPython(const at::Tensor & self, int64_t dim, bool keepdim) {
-#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA)
+#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(USE_ASCEND)
   if (self.numel() == 0) {
     auto mask = at::native::make_dim_mask(at::IntArrayRef(dim), self.dim(), true);
     auto shape = at::native::shape_from_dim_mask(self, mask, keepdim);
@@ -1009,7 +1027,7 @@ at::Tensor AnyDimKernelPython(const at::Tensor & self, int64_t dim, bool keepdim
 
 static TypedSourceSlot AnyDimsFnSource("aten::any.dims", "flag_gems.any_dims", "f4dc575594897fd21d5dcdb2cc9aa58de7c18e12b06244d73addfa246fe9d2c3", "{\"abi\": \"f4dc575594897fd21d5dcdb2cc9aa58de7c18e12b06244d73addfa246fe9d2c3\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::OptionalIntArrayRef\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.any_dims\", \"op\": \"aten::any.dims\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AnyDimsKernelPython(const at::Tensor & self, at::OptionalIntArrayRef dim, bool keepdim) {
-#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA)
+#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(USE_ASCEND)
   if (self.numel() == 0) {
     auto mask = at::native::make_dim_mask(dim, self.dim(), true);
     auto shape = at::native::shape_from_dim_mask(self, mask, keepdim);
@@ -1738,6 +1756,14 @@ at::Tensor & ConjPhysicalInplaceKernelPython(at::Tensor & self) {
 
 static TypedSourceSlot ConstantPadNdFnSource("aten::constant_pad_nd", "flag_gems.constant_pad_nd", "621273739f8d32d92137d480e27294bdf0e23734eeee4993cb8aaf1270fd19f2", "{\"abi\": \"621273739f8d32d92137d480e27294bdf0e23734eeee4993cb8aaf1270fd19f2\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.constant_pad_nd\", \"op\": \"aten::constant_pad_nd\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ConstantPadNdKernelPython(const at::Tensor & self, at::IntArrayRef pad, const at::Scalar & value) {
+#if defined(FLAGOS_ACCEL_DCU)
+  if (self.is_complex() && value.equal(0)) {
+    at::DimVector real_pad{0, 0};
+    real_pad.append(pad.begin(), pad.end());
+    return at::native::flagos::view_as_complex(at::native::constant_pad_nd(
+        at::native::flagos::view_as_real(self), real_pad, value));
+  }
+#endif
 #if defined(FLAGOS_NATIVE_HOSTS) && \
     (defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU) || \
      defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_ILUVATAR) || defined(FLAGOS_ACCEL_MUSA))
@@ -1913,6 +1939,13 @@ at::Tensor & CumprodInplaceKernelPython(at::Tensor & self, int64_t dim, ::std::o
 
 static TypedSourceSlot CumsumFnSource("aten::cumsum", "flag_gems.cumsum", "8e0ce56892211b8ae4c029176228ab696b8b49d5573336e31758cbf1a888cb69", "{\"abi\": \"8e0ce56892211b8ae4c029176228ab696b8b49d5573336e31758cbf1a888cb69\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": \"dtype\", \"type\": \"::std::optional<at::ScalarType>\"}], \"host\": \"flag_gems.cumsum\", \"op\": \"aten::cumsum\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor CumsumKernelPython(const at::Tensor & self, int64_t dim, ::std::optional<at::ScalarType> dtype) {
+#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (self.dim() == 1 && self.is_contiguous() && !self.is_neg() &&
+      self.numel() <= 1024 * 1024 && self.scalar_type() == at::kLong &&
+      (dim == 0 || dim == -1) && dtype.value_or(at::kLong) == at::kLong) {
+    return CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.prefix", {self});
+  }
+#endif
   auto result = CumsumFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.cumsum", {self, dim}, {PyKwarg{"dtype", dtype.has_value() ? c10::IValue(static_cast<int64_t>(*dtype)) : c10::IValue(), /*is_dtype=*/true, /*is_none=*/!dtype.has_value()}}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const ::std::optional<at::ScalarType>&>(dtype));
   UnboxToFlagos(result);
   return result;
@@ -1920,6 +1953,17 @@ at::Tensor CumsumKernelPython(const at::Tensor & self, int64_t dim, ::std::optio
 
 static TypedSourceSlot CumsumOutFnSource("aten::cumsum.out", "flag_gems.cumsum_out", "f4680d0023282c097a38b2d5035c4f0b8296818035fe00a088086eb49996afc1", "{\"abi\": \"f4680d0023282c097a38b2d5035c4f0b8296818035fe00a088086eb49996afc1\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": \"dtype\", \"type\": \"::std::optional<at::ScalarType>\"}, {\"keyword\": \"out\", \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.cumsum_out\", \"op\": \"aten::cumsum.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & CumsumOutKernelPython(const at::Tensor & self, int64_t dim, ::std::optional<at::ScalarType> dtype, at::Tensor & out) {
+#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (self.dim() == 1 && self.is_contiguous() && !self.is_neg() &&
+      self.numel() <= 1024 * 1024 && self.scalar_type() == at::kLong &&
+      (dim == 0 || dim == -1) && dtype.value_or(at::kLong) == at::kLong &&
+      out.device() == self.device() && out.scalar_type() == at::kLong &&
+      out.sizes().equals(self.sizes()) && out.is_contiguous() && !out.is_neg()) {
+    at::assert_no_partial_overlap(out, self);
+    CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.prefix", {self, out});
+    return out;
+  }
+#endif
   CumsumOutFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.cumsum_out", {self, dim}, {PyKwarg{"dtype", dtype.has_value() ? c10::IValue(static_cast<int64_t>(*dtype)) : c10::IValue(), /*is_dtype=*/true, /*is_none=*/!dtype.has_value()}, PyKwarg{"out", out}}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const ::std::optional<at::ScalarType>&>(dtype), static_cast<const at::Tensor&>(out));
   return out;
 }
@@ -2386,6 +2430,15 @@ at::Tensor & FillTensorOutKernelPython(const at::Tensor & self, const at::Tensor
 
 static TypedSourceSlot FillInplaceScalarFnSource("aten::fill_.Scalar", "flag_gems.fill_scalar_", "c43fa1092efd7ee41c539dabfb87cd1b004e7818884d6947dd6310221504a0ed", "{\"abi\": \"c43fa1092efd7ee41c539dabfb87cd1b004e7818884d6947dd6310221504a0ed\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.fill_scalar_\", \"op\": \"aten::fill_.Scalar\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & FillInplaceScalarKernelPython(at::Tensor & self, const at::Scalar & value) {
+#if defined(USE_DCU)
+  if (self.is_complex()) {
+    const auto z = value.toComplexDouble();
+    auto parts = at::native::flagos::view_as_real(self);
+    at::native::flagos::select_int(parts, -1, 0).fill_(z.real());
+    at::native::flagos::select_int(parts, -1, 1).fill_(z.imag());
+    return self;
+  }
+#endif
 #if defined(USE_DCU)
   if (self.scalar_type() == at::kDouble && value.isFloatingPoint()) {
 #if defined(FLAGOS_NATIVE_HOSTS)
@@ -3474,6 +3527,15 @@ at::Tensor LinalgVectorNormKernelPython(const at::Tensor & self, const at::Scala
       return result;
   }
 #endif
+#if defined(FLAGOS_ACCEL_DCU) && !defined(FLAGOS_NATIVE_HOSTS)
+  // The published FlagGems reduction accumulates double inputs in float (#869).
+  if (self.scalar_type() == at::kDouble && ord.equal(2.0) &&
+      (!dtype || *dtype == at::kDouble) && (!dim || dim->size() <= 1)) {
+    const auto axis = dim && !dim->empty() ? at::maybe_wrap_dim(dim->front(), self.dim()) : -1;
+    return CallPythonOp_Generic("torch_fl.accelerator.hygon._rocblas.vector_norm",
+                                {self, axis, keepdim});
+  }
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (ord.equal(2.0) && !dim.has_value() && (!dtype.has_value() || *dtype == at::kFloat)) {
     if (auto result = ::flagos::nvidia::TryFp32VectorNorm(self, keepdim); result.defined())
@@ -3844,6 +3906,23 @@ at::Tensor MaskedScatterKernelPython(const at::Tensor & self, const at::Tensor &
 
 static TypedSourceSlot MaskedScatterInplaceFnSource("aten::masked_scatter_", "flag_gems.masked_scatter_", "6cab88bcf8ea35b59d01b065346ca836fe342c6a2e531b0b6d3a2bfd0a660de6", "{\"abi\": \"6cab88bcf8ea35b59d01b065346ca836fe342c6a2e531b0b6d3a2bfd0a660de6\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.masked_scatter_\", \"op\": \"aten::masked_scatter_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & MaskedScatterInplaceKernelPython(at::Tensor & self, const at::Tensor & mask, const at::Tensor & source) {
+#if defined(USE_GCU)
+  at::assert_no_internal_overlap(self);
+  TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ requires a boolean mask");
+  TORCH_CHECK(self.scalar_type() == source.scalar_type(), "masked_scatter_ requires matching dtypes");
+  auto expanded = mask.expand(self.sizes());
+  if (self.numel() == 0) return self;
+  if (source.numel() < self.numel()) {
+    auto required = expanded.contiguous().sum().item<int64_t>();
+    TORCH_CHECK(source.numel() >= required,
+                "Number of elements of source < number of ones in mask");
+    if (!required) return self;
+  }
+  // The GCU in-place kernel requires dense storage. Preserve the view identity.
+  if (!self.is_contiguous()) {
+    return self.copy_(MaskedScatterKernelPython(self, expanded, source));
+  }
+#endif
   auto result = MaskedScatterInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.masked_scatter_", {self, mask, source}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(mask), static_cast<const at::Tensor&>(source));
   self.copy_(result);
   return self;
@@ -3935,6 +4014,7 @@ at::Tensor MeanKernelPython(const at::Tensor & self, ::std::optional<at::ScalarT
       return result;
   }
 #endif
+  if (self.numel() == 0) return EmptyMean(self, {}, dtype);
   auto result = MeanFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.mean", {self}, {PyKwarg{"dtype", dtype.has_value() ? c10::IValue(static_cast<int64_t>(*dtype)) : c10::IValue(), /*is_dtype=*/true, /*is_none=*/!dtype.has_value()}}); }, static_cast<const at::Tensor&>(self), static_cast<const ::std::optional<at::ScalarType>&>(dtype));
   UnboxToFlagos(result);
   return result;
@@ -3959,14 +4039,8 @@ at::Tensor MeanDimKernelPython(const at::Tensor & self, at::OptionalIntArrayRef 
 #endif
   const auto dim_mask = at::native::make_dim_mask(dim, self.dim());
   if (self.numel() == 0) {
-    const auto output_dtype = dtype.value_or(self.scalar_type());
-    TORCH_CHECK(c10::isFloatingType(output_dtype) || c10::isComplexType(output_dtype), "mean(): input or output dtype must be floating point or complex");
     const auto shape = at::native::shape_from_dim_mask(self, dim_mask, keepdim);
-    auto result = at::empty(shape, self.options().dtype(output_dtype));
-    if (result.numel() == 0) return result;
-    const auto nan = std::numeric_limits<double>::quiet_NaN();
-    return result.fill_(c10::isComplexType(output_dtype)
-        ? at::Scalar(c10::complex<double>(nan, nan)) : at::Scalar(nan));
+    return EmptyMean(self, shape, dtype);
   }
 #if defined(FLAGOS_NATIVE_HOSTS)
   at::DimVector full_dims;
@@ -4506,6 +4580,12 @@ at::Tensor NonzeroKernelPython(const at::Tensor & self) {
 #if defined(USE_DCU) || defined(USE_MUSA)
   if (self.numel() == 0) return at::empty({0, self.dim()}, self.options().dtype(at::kLong));
 #endif
+#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (self.dim() == 1 && self.is_contiguous() && self.scalar_type() == at::kBool &&
+      self.numel() <= 1024 * 1024) {
+    return CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.compact", {self});
+  }
+#endif
   auto result = NonzeroFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.nonzero", {self}); }, static_cast<const at::Tensor&>(self));
   UnboxToFlagos(result);
   return result;
@@ -4534,6 +4614,12 @@ at::Tensor NormScalaroptDimKernelPython(const at::Tensor & self, const ::std::op
 
 static TypedSourceSlot OnesFnSource("aten::ones", "flag_gems.ones", "a2498c264e64f15a366fdf540e45fdcdc661adfa41ba168489626663e924bebc", "{\"abi\": \"a2498c264e64f15a366fdf540e45fdcdc661adfa41ba168489626663e924bebc\", \"arguments\": [{\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.ones\", \"op\": \"aten::ones\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor OnesKernelPython(at::IntArrayRef size, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory) {
+#if defined(USE_DCU)
+  if (dtype == at::kComplexFloat || dtype == at::kComplexDouble) {
+    auto out = at::empty(size, dtype, layout, TypedSourceFactoryDevice(device), pin_memory, std::nullopt);
+    return out.fill_(1);
+  }
+#endif
   auto result = ([&]() { if (!OnesFnSource.Available()) return CallPythonOp_Factory("flag_gems.ones", {size}, dtype, device); const auto _native_target = TypedSourceFactoryDevice(device); return OnesFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Factory("flag_gems.ones", {size}, dtype, device); }, static_cast<const at::IntArrayRef&>(size), static_cast<const std::optional<at::ScalarType>&>(dtype), static_cast<const c10::Device&>(_native_target), static_cast<const at::Layout&>(at::kStrided), static_cast<const std::nullopt_t&>(std::nullopt)); }());
   UnboxToFlagos(result);
   return result;
@@ -4684,9 +4770,18 @@ at::Tensor RandKernelPython(at::IntArrayRef size, ::std::optional<at::ScalarType
       return out;
     }
   }
+  // Fill both components with the published real-valued factory.
+  const bool complex = dtype == at::kComplexFloat || dtype == at::kComplexDouble;
+  std::vector<int64_t> component_size;
+  if (complex) {
+    component_size = size.vec();
+    component_size.push_back(2);
+    size = component_size;
+    dtype = c10::toRealValueType(*dtype);
+  }
   auto result = ([&]() { if (!RandFnSource.Available()) return CallPythonOp_Factory("flag_gems.rand", {size}, dtype, device); const auto _native_target = TypedSourceFactoryDevice(device); return RandFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Factory("flag_gems.rand", {size}, dtype, device); }, static_cast<const at::IntArrayRef&>(size), static_cast<const std::optional<at::ScalarType>&>(dtype), static_cast<const c10::Device&>(_native_target), static_cast<const at::Layout&>(at::kStrided), static_cast<const std::nullopt_t&>(std::nullopt)); }());
   UnboxToFlagos(result);
-  return result;
+  return complex ? at::native::flagos::view_as_complex(result) : result;
 }
 
 static TypedSourceSlot RandLikeFnSource("aten::rand_like", "flag_gems.rand_like", "73f81aa5461aea63852809524dfedd0c4f7eba22c2e8e8e26f3de3d83287b7df", "{\"abi\": \"73f81aa5461aea63852809524dfedd0c4f7eba22c2e8e8e26f3de3d83287b7df\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}, {\"keyword\": \"memory_format\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.rand_like\", \"op\": \"aten::rand_like\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
@@ -4731,6 +4826,18 @@ at::Tensor RandnKernelPython(at::IntArrayRef size, ::std::optional<at::ScalarTyp
 
 static TypedSourceSlot RandnLikeFnSource("aten::randn_like", "flag_gems.randn_like", "a4336832dec2602d19713b27beaf4396a309f82512c4513d36a005a03f32887c", "{\"abi\": \"a4336832dec2602d19713b27beaf4396a309f82512c4513d36a005a03f32887c\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}, {\"keyword\": \"memory_format\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.randn_like\", \"op\": \"aten::randn_like\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor RandnLikeKernelPython(const at::Tensor & self, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory, ::std::optional<at::MemoryFormat> memory_format) {
+#if defined(USE_DCU)
+  const auto dt = dtype.value_or(self.scalar_type());
+  if (dt == at::kComplexFloat || dt == at::kComplexDouble) {
+    const auto target = TypedSourceFactoryDevice(device, &self);
+    auto out = at::empty_like(self, dt, layout, target, pin_memory, memory_format);
+    if (out.numel() == 0) return out;
+    auto parts = at::native::flagos::view_as_real(out);
+    // Each independent component has half the complex variance.
+    parts.copy_(at::randn(parts.sizes(), parts.options()).mul(0.7071067811865476));
+    return out;
+  }
+#endif
   auto result = ([&]() { if (!RandnLikeFnSource.Available()) return CallPythonOp_LikeFactory("flag_gems.randn_like", {self}, dtype, device); const auto _native_target = TypedSourceFactoryDevice(device, &self); return RandnLikeFnSource.Call<at::Tensor>([&]() { return CallPythonOp_LikeFactory("flag_gems.randn_like", {self}, dtype, device); }, static_cast<const at::Tensor&>(self), static_cast<const std::optional<at::ScalarType>&>(dtype), static_cast<const c10::Device&>(_native_target), static_cast<const at::Layout&>(at::kStrided), static_cast<const std::nullopt_t&>(std::nullopt), static_cast<const std::nullopt_t&>(std::nullopt)); }());
   UnboxToFlagos(result);
   return result;
@@ -4906,7 +5013,7 @@ at::Tensor ReflectionPad3dBackwardKernelPython(const at::Tensor & grad_output, c
 
 static TypedSourceSlot ReluFnSource("aten::relu", "flag_gems.relu", "29d234501d214a447abe2b6051572dd9801cb041a7ebb25ba5c467f0b069aa49", "{\"abi\": \"29d234501d214a447abe2b6051572dd9801cb041a7ebb25ba5c467f0b069aa49\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.relu\", \"op\": \"aten::relu\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ReluKernelPython(const at::Tensor & self) {
-#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA) || defined(USE_ILUVATAR)
+#if defined(USE_MACA) || defined(USE_ASCEND) || defined(USE_MUSA) || defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN)
   if (self.is_floating_point())
     return at::where(self.lt(0), at::zeros_like(self), self);
 #endif
@@ -4973,6 +5080,11 @@ at::Tensor & RenormInplaceKernelPython(at::Tensor & self, const at::Scalar & p, 
 
 static TypedSourceSlot RepeatInterleaveTensorFnSource("aten::repeat_interleave.Tensor", "flag_gems.repeat_interleave_tensor", "f7b9c2a92fe37006ab6e05b1b6c9496a13b42b178619a40f4fe19a55baed6fbf", "{\"abi\": \"f7b9c2a92fe37006ab6e05b1b6c9496a13b42b178619a40f4fe19a55baed6fbf\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"output_size\", \"type\": \"::std::optional<int64_t>\"}], \"host\": \"flag_gems.repeat_interleave_tensor\", \"op\": \"aten::repeat_interleave.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor RepeatInterleaveTensorKernelPython(const at::Tensor & repeats, ::std::optional<int64_t> output_size) {
+#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)
+  auto expanded = CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_indexing.repeat_interleave", {repeats, output_size});
+  TORCH_CHECK(expanded.device() == repeats.device(), "repeat_interleave changed the input device");
+  return expanded;
+#endif
 #if defined(USE_KUNLUNXIN)
   const auto dense_input = repeats.contiguous();
 #else
@@ -5231,6 +5343,10 @@ at::Tensor & ScatterAddInplaceKernelPython(at::Tensor & self, int64_t dim, const
 
 static TypedSourceSlot ScatterReduceTwoFnSource("aten::scatter_reduce.two", "flag_gems.scatter_reduce", "6680085e9a4532a7b676df70b3ac3a86722eec3e94c3f9bdbe79014f67ab2714", "{\"abi\": \"6680085e9a4532a7b676df70b3ac3a86722eec3e94c3f9bdbe79014f67ab2714\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"c10::string_view\"}, {\"keyword\": \"include_self\", \"type\": \"bool\"}], \"host\": \"flag_gems.scatter_reduce\", \"op\": \"aten::scatter_reduce.two\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ScatterReduceTwoKernelPython(const at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Tensor & src, c10::string_view reduce, bool include_self) {
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
+  if (auto output = hygon::TryScatterBins(self, dim, index, src, reduce, include_self);
+      output.defined()) return output;
+#endif
   auto result = ScatterReduceTwoFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.scatter_reduce", {self, dim, index, src, reduce}, {PyKwarg{"include_self", include_self}}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(index), static_cast<const at::Tensor&>(src), static_cast<const c10::string_view&>(reduce), static_cast<const bool&>(include_self));
   UnboxToFlagos(result);
   return result;
@@ -5462,6 +5578,11 @@ at::Tensor & SoftshrinkOutKernelPython(const at::Tensor & self, const at::Scalar
 
 static TypedSourceSlot SortFnSource("aten::sort", "flag_gems.sort", "5de43d7fe661d6fd8e6640ecd3a38cb0cfcadf4af27409497fd76207dd96dad3", "{\"abi\": \"5de43d7fe661d6fd8e6640ecd3a38cb0cfcadf4af27409497fd76207dd96dad3\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.sort\", \"op\": \"aten::sort\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor> SortKernelPython(const at::Tensor & self, int64_t dim, bool descending) {
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
+  if (self.scalar_type() == at::kLong && self.dim() == 1 && self.is_contiguous() &&
+      self.numel() <= std::numeric_limits<int>::max())
+    return hygon::SortVector(self, dim, descending);
+#endif
   auto result = SortFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericTuple("flag_gems.sort", {self, dim, descending}, 2); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const bool&>(descending));
   UnboxToFlagos(result[0]);
   UnboxToFlagos(result[1]);
@@ -5470,6 +5591,11 @@ static TypedSourceSlot SortFnSource("aten::sort", "flag_gems.sort", "5de43d7fe66
 
 static TypedSourceSlot SortStableFnSource("aten::sort.stable", "flag_gems.sort_stable", "d5873babf3702ad4e23554065218f0a5c7e7ae808bed34f11c24ca4aa8ea02d9", "{\"abi\": \"d5873babf3702ad4e23554065218f0a5c7e7ae808bed34f11c24ca4aa8ea02d9\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"stable\", \"type\": \"::std::optional<bool>\"}, {\"keyword\": \"dim\", \"type\": \"int64_t\"}, {\"keyword\": \"descending\", \"type\": \"bool\"}], \"host\": \"flag_gems.sort_stable\", \"op\": \"aten::sort.stable\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor> SortStableKernelPython(const at::Tensor & self, ::std::optional<bool> stable, int64_t dim, bool descending) {
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
+  if (self.scalar_type() == at::kLong && self.dim() == 1 && self.is_contiguous() &&
+      self.numel() <= std::numeric_limits<int>::max())
+    return hygon::SortVector(self, dim, descending);
+#endif
   if (!self.is_contiguous()) {
 #if (defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU)) && defined(FLAGOS_NATIVE_HOSTS)
     auto [values, indices] = !CpuFallbackAllowed()
@@ -5960,7 +6086,7 @@ at::Tensor ThresholdBackwardKernelPython(const at::Tensor & grad_output, const a
 
 static TypedSourceSlot TopkFnSource("aten::topk", "flag_gems.topk", "74df9c68c31d90e5a9288f13f37f9f16ab65d4db2fcef5f2a57eb5322532aa96", "{\"abi\": \"74df9c68c31d90e5a9288f13f37f9f16ab65d4db2fcef5f2a57eb5322532aa96\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.topk\", \"op\": \"aten::topk\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor> TopkKernelPython(const at::Tensor & self, int64_t k, int64_t dim, bool largest, bool sorted) {
-#if defined(USE_DCU)
+#if defined(USE_DCU) || defined(USE_MUSA)
   // Padding can tie real infinities in the published FP32 selector.
   if (self.dim() > 0 && self.scalar_type() == at::kFloat && k > 0) {
     const auto width = self.size(dim);
@@ -6108,6 +6234,8 @@ at::Tensor VarCorrectionKernelPython(const at::Tensor & self, at::OptionalIntArr
 
 static TypedSourceSlot VarMeanCorrectionFnSource("aten::var_mean.correction", "flag_gems.var_mean", "81900e7274d1ea5702b9ea285a826c5bddf25e5256a6e431e65ce0f02eeb3abe", "{\"abi\": \"81900e7274d1ea5702b9ea285a826c5bddf25e5256a6e431e65ce0f02eeb3abe\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::OptionalIntArrayRef\"}, {\"keyword\": \"correction\", \"type\": \"::std::optional<at::Scalar>\"}, {\"keyword\": \"keepdim\", \"type\": \"bool\"}], \"host\": \"flag_gems.var_mean\", \"op\": \"aten::var_mean.correction\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor> VarMeanCorrectionKernelPython(const at::Tensor & self, at::OptionalIntArrayRef dim, const ::std::optional<at::Scalar> & correction, bool keepdim) {
+  if (self.numel() == 0)
+    return EmptyVarMean(self, dim, correction, keepdim);
   auto result = VarMeanCorrectionFnSource.Call<std::vector<at::Tensor>>([&]() { return CallPythonOp_GenericKwTuple("flag_gems.var_mean", {self, dim}, {PyKwarg{"correction", correction}, PyKwarg{"keepdim", keepdim}}, 2); }, static_cast<const at::Tensor&>(self), static_cast<const at::OptionalIntArrayRef&>(dim), static_cast<const ::std::optional<at::Scalar>&>(correction), static_cast<const bool&>(keepdim));
   UnboxToFlagos(result[0]);
   UnboxToFlagos(result[1]);
@@ -6193,6 +6321,12 @@ at::Tensor & XlogyInplaceTensorKernelPython(at::Tensor & self, const at::Tensor 
 
 static TypedSourceSlot ZeroInplaceFnSource("aten::zero_", "flag_gems.zero_", "a3d9de42982b9569f962739a097f8e9a4711621f4375de5532eb264328e77274", "{\"abi\": \"a3d9de42982b9569f962739a097f8e9a4711621f4375de5532eb264328e77274\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.zero_\", \"op\": \"aten::zero_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & ZeroInplaceKernelPython(at::Tensor & self) {
+#if defined(USE_DCU)
+  if (self.is_complex()) {
+    at::native::flagos::view_as_real(self).zero_();
+    return self;
+  }
+#endif
   auto result = ZeroInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.zero_", {self}); }, static_cast<const at::Tensor&>(self));
   self.copy_(result);
   return self;
@@ -6200,9 +6334,18 @@ at::Tensor & ZeroInplaceKernelPython(at::Tensor & self) {
 
 static TypedSourceSlot ZerosFnSource("aten::zeros", "flag_gems.zeros", "17ad9a8e1a7bb68f2b1fe9e30d03d06d5bbc37fcf9618d17b6ba89a85b34ee81", "{\"abi\": \"17ad9a8e1a7bb68f2b1fe9e30d03d06d5bbc37fcf9618d17b6ba89a85b34ee81\", \"arguments\": [{\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.zeros\", \"op\": \"aten::zeros\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ZerosKernelPython(at::IntArrayRef size, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory) {
+  // Fill both components with the published real-valued factory.
+  const bool complex = dtype == at::kComplexFloat || dtype == at::kComplexDouble;
+  std::vector<int64_t> component_size;
+  if (complex) {
+    component_size = size.vec();
+    component_size.push_back(2);
+    size = component_size;
+    dtype = c10::toRealValueType(*dtype);
+  }
   auto result = ([&]() { if (!ZerosFnSource.Available()) return CallPythonOp_Factory("flag_gems.zeros", {size}, dtype, device); const auto _native_target = TypedSourceFactoryDevice(device); return ZerosFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Factory("flag_gems.zeros", {size}, dtype, device); }, static_cast<const at::IntArrayRef&>(size), static_cast<const std::optional<at::ScalarType>&>(dtype), static_cast<const c10::Device&>(_native_target), static_cast<const at::Layout&>(at::kStrided), static_cast<const std::nullopt_t&>(std::nullopt)); }());
   UnboxToFlagos(result);
-  return result;
+  return complex ? at::native::flagos::view_as_complex(result) : result;
 }
 
 static TypedSourceSlot ZerosLikeFnSource("aten::zeros_like", "flag_gems.zeros_like", "4d8a2054626b536ce9c041db710bebc549925a104f3820fdca81a6e097e21147", "{\"abi\": \"4d8a2054626b536ce9c041db710bebc549925a104f3820fdca81a6e097e21147\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}, {\"keyword\": \"memory_format\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.zeros_like\", \"op\": \"aten::zeros_like\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");

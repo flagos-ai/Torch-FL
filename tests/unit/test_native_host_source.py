@@ -1163,3 +1163,56 @@ def test_typed_host_checks_optional_tensor_lists():
             torch._C.parse_schema("test(int?[] indices) -> Tensor").arguments[0].type,
             "a0",
         )
+
+
+@pytest.mark.parametrize("root", ["_hygon", "flag_gems.runtime.backend._hygon"])
+def test_hygon_bmm_binds_relative_kernel_modules(root, tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location(
+        "host_loader", SOURCE.with_name("load.py")
+    )
+    loader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loader)
+    runtime = types.SimpleNamespace(
+        device=types.SimpleNamespace(vendor_name="hygon"), torch_device_fn=object()
+    )
+    gems = types.ModuleType("flag_gems")
+    gems.runtime = runtime
+    monkeypatch.setitem(sys.modules, "flag_gems", gems)
+    monkeypatch.setitem(sys.modules, "flag_gems.runtime", runtime)
+    for name in ("flag_gems.utils.pointwise_dynamic", "triton"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+
+    def module(suffix, source):
+        name = f"{root}.ops.bmm.{suffix}"
+        path = tmp_path / f"{suffix}.py"
+        path.write_text(source)
+        result = types.ModuleType(name)
+        result.__file__ = str(path)
+        monkeypatch.setitem(sys.modules, name, result)
+        exec(compile(source, str(path), "exec"), vars(result))
+        return result
+
+    regular = module(
+        "regular",
+        "REGULAR_KERNELS = {0: 'original'}\ndef launch_regular(): return REGULAR_KERNELS[0]\n",
+    )
+    provider = module("bmm", "def host(): return regular.launch_regular()\n")
+    provider.regular = regular
+    provider.unrelated = types.ModuleType("unrelated.regular")
+    modules = build.collect_modules([provider.host])
+    assert set(modules) == {provider.__name__, regular.__name__}
+    compiled = types.ModuleType("compiled_regular")
+    monkeypatch.setitem(sys.modules, "fg_aot", types.SimpleNamespace(runtime=runtime))
+    source, record = build.source_module(regular, "fg_aot", modules)
+    exec(source, vars(compiled))
+    compiled._bind(
+        lambda value: {0: "bound"} if value is regular.REGULAR_KERNELS else value
+    )
+    hosts = loader.Hosts.__new__(loader.Hosts)
+    hosts.objects = {}
+    hosts.modules = {regular.__name__: compiled}
+    hosts.manifest = {"modules": {regular.__name__: record}}
+    resolved = hosts.resolve(regular)
+    assert resolved.launch_regular() == "bound"
+    assert hosts.resolve(regular) is resolved
+    assert regular.launch_regular() == "original"

@@ -42,6 +42,7 @@
   m.impl("bitwise_or.Tensor_out", WrapperBitwiseOrTensorOut);
   m.impl("bmm", WrapperBmm);
   m.impl("cat", WrapperCat);
+  m.impl("constant_pad_nd", WrapperConstantPadNd);
   m.impl("cumsum", WrapperCumsum);
   m.impl("embedding", WrapperEmbedding);
   m.impl("embedding_dense_backward", WrapperEmbeddingDenseBackward);

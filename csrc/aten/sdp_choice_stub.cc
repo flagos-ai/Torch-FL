@@ -501,6 +501,27 @@ at::Tensor WrapperScaledDotProductAttention(
       at::native::flagos::HasBackendForOp(kSdpaOp)
       ? at::native::flagos::GetBackendForOp(kSdpaOp)
       : Backend::kNone;
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON)
+  // The Hygon forward kernel takes dense BSHD and supports square MHA.
+  // Keep the general FlagGems SDPA and training envelopes unchanged.
+  if (backend == Backend::kFlagGems && at::globalContext().userEnabledFlashSDP() &&
+      !attn_mask && !scale && !enable_gqa && dropout_p == 0.0 &&
+      !query.is_nested() && !key.is_nested() && !value.is_nested() &&
+      query.dim() == 4 && query.numel() > 0 &&
+      (query.size(3) == 64 || query.size(3) == 128) &&
+      query.scalar_type() == at::kFloat && key.scalar_type() == at::kFloat &&
+      value.scalar_type() == at::kFloat && query.device() == key.device() &&
+      query.device() == value.device() && query.sizes() == key.sizes() &&
+      query.sizes() == value.sizes() && query.layout() == at::kStrided &&
+      key.layout() == at::kStrided && value.layout() == at::kStrided) {
+    auto result = at::native::flagos::CallPythonOp_Generic(
+        "torch_fl.accelerator.hygon._attention.flash_forward",
+        {query, key, value, is_causal});
+    at::native::flagos::UnboxToFlagos(result);
+    LogAttentionDispatch("flaggems (Hygon FP32 flash)");
+    return result;
+  }
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (backend == Backend::kNvidia && !attn_mask && dropout_p == 0) {
 #if defined(FLAGOS_HAVE_NVIDIA_CUDNN)

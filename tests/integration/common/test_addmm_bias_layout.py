@@ -34,6 +34,23 @@ def test_addmm_broadcasts_bias_with_transposed_matrices(dtype, bias_shape):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_scaled_addmm_preserves_small_residual(dtype):
+    # Rounding the product to the input dtype before adding the bias loses
+    # the last term of (1 + 2**-7)**2 and returns zero instead of -2**-15.
+    left = torch.zeros(4, 32, dtype=dtype)
+    weight = torch.zeros(16, 32, dtype=dtype)
+    left[:, 0] = weight[:, 0] = 1 + 2**-7
+    bias = torch.full((16,), 2 + 2**-5, dtype=dtype)
+    actual = torch.addmm(
+        bias.to(DEVICE), left.to(DEVICE), weight.to(DEVICE).t(), alpha=-0.5, beta=0.25
+    )
+    expected = torch.addmm(bias, left, weight.t(), alpha=-0.5, beta=0.25)
+    assert actual.device == torch.device(DEVICE)
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_linear_with_bias_and_batched_input(dtype):
     left, weight = _matrix_storage(dtype)

@@ -847,13 +847,13 @@ def _patch_triton_do_bench():
         grad_to_none=None,
         quantiles=None,
         return_mode="mean",
+        n_retries=5,
         **kwargs,
     ):
         fn()
         _metax_synchronize()
-        n_rep = 5
         times = []
-        for _ in range(n_rep):
+        for _ in range(n_retries):
             if grad_to_none is not None:
                 for x in grad_to_none:
                     x.grad = None
@@ -885,7 +885,31 @@ def _patch_triton_do_bench():
             return times
         return statistics.mean(times)
 
+    def _bench_without_graph(
+        fn, rep=20, grad_to_none=None, quantiles=None, return_mode="mean", n_retries=10
+    ):
+        # The replay API has no positional warmup argument.
+        if (
+            not isinstance(n_retries, int)
+            or isinstance(n_retries, bool)
+            or n_retries <= 0
+        ):
+            raise ValueError("n_retries must be a positive integer")
+        return _do_bench(
+            fn,
+            rep=rep,
+            grad_to_none=grad_to_none,
+            quantiles=quantiles,
+            return_mode=return_mode,
+            n_retries=n_retries,
+        )
+
     triton.testing.do_bench = _do_bench
+    # FlagGems times candidates through this separate entry point. On CPU
+    # wheels the placeholder raises after warmup, marking every timing infinite.
+    graph_cls = getattr(torch._C, "_CUDAGraph", None)
+    if getattr(graph_cls, "__module__", None) != "torch._C":
+        triton.testing.do_bench_cudagraph = _bench_without_graph
     # Some triton versions cache the benchmarker on the driver; refresh it.
     try:
         triton.runtime.driver.active.get_benchmarker = lambda: _do_bench

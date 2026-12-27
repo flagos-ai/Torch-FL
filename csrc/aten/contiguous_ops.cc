@@ -11,7 +11,7 @@
 #include <ATen/NamedTensorUtils.h>
 #include <ATen/native/Resize.h>
 #include <ATen/ops/copy_native.h>
-#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON)
 #include <ATen/ops/view_as_real_native.h>
 #include <limits>
 #endif
@@ -53,7 +53,7 @@
 
 namespace at::native::flagos {
 
-#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON)
 void ApplyHygonComplexMathBits(
     at::Tensor& result, bool conjugate, bool negative) {
   auto components = at::native::view_as_real(result);
@@ -125,7 +125,7 @@ at::Tensor materialize_math_bits_impl(
   if (!bits.active()) return self;
 
   auto result = self.clone(memory_format);
-#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON)
   // PyTorch clones lazy views before dispatching to an out kernel. Resolve
   // both bits on the components because the Triton neg kernel takes real inputs.
   if (result.is_privateuseone() && result.is_complex()) {

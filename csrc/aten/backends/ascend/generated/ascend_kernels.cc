@@ -3480,19 +3480,14 @@ at::Tensor AmaxKernelAscend(const at::Tensor& self, at::IntArrayRef dim, bool ke
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   namespace ascend = at::native::flagos::ascend;
-  int64_t ndim = self.dim();
+  if (self.numel() == 0) at::native::zero_numel_check_dims(self, dim, "amax()");
+  const auto axes = at::native::make_dim_mask(dim, self.dim());
+  if (self.dim() == 0) return self.clone();
+  const auto out_shape = at::native::shape_from_dim_mask(self, axes, keepdim);
+  if (self.numel() == 0) return at::empty(out_shape, self.options());
   std::vector<int64_t> norm_dims;
-  if (!dim.empty()) {
-    for (int64_t d : dim) norm_dims.push_back(d < 0 ? d + ndim : d);
-  } else {
-    for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
-  }
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  for (int64_t d : sorted_dims) {
-    if (keepdim) out_shape[d] = 1;
-    else out_shape.erase(out_shape.begin() + d);
+  for (int64_t d = 0; d < self.dim(); ++d) {
+    if (axes[d]) norm_dims.push_back(d);
   }
   auto out = ascend::OpPreparation::apply_tensor_without_format(
       out_shape, self.options());
@@ -3513,19 +3508,14 @@ at::Tensor AminKernelAscend(const at::Tensor& self, at::IntArrayRef dim, bool ke
   ::at::native::flagos::ascend::OpDeviceGuard device_guard_(
       ::at::native::flagos::ascend::DeviceOf(self));
   namespace ascend = at::native::flagos::ascend;
-  int64_t ndim = self.dim();
+  if (self.numel() == 0) at::native::zero_numel_check_dims(self, dim, "amin()");
+  const auto axes = at::native::make_dim_mask(dim, self.dim());
+  if (self.dim() == 0) return self.clone();
+  const auto out_shape = at::native::shape_from_dim_mask(self, axes, keepdim);
+  if (self.numel() == 0) return at::empty(out_shape, self.options());
   std::vector<int64_t> norm_dims;
-  if (!dim.empty()) {
-    for (int64_t d : dim) norm_dims.push_back(d < 0 ? d + ndim : d);
-  } else {
-    for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
-  }
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  for (int64_t d : sorted_dims) {
-    if (keepdim) out_shape[d] = 1;
-    else out_shape.erase(out_shape.begin() + d);
+  for (int64_t d = 0; d < self.dim(); ++d) {
+    if (axes[d]) norm_dims.push_back(d);
   }
   auto out = ascend::OpPreparation::apply_tensor_without_format(
       out_shape, self.options());
@@ -5411,14 +5401,15 @@ at::Tensor ZerosLikeKernelAscend(const at::Tensor& self, ::std::optional<at::Sca
     .layout(layout.value_or(self.layout()))
     .device(device.value_or(self.device()))
     .pinned_memory(pin_memory.value_or(false));
-  auto fmt = memory_format.value_or(at::MemoryFormat::Contiguous);
+  auto fmt = memory_format.value_or(at::MemoryFormat::Preserve);
   // Preserve replicates self's strides when it can; see T_EMPTY_LIKE for why
   // suggest_memory_format() is not a valid stand-in.
   auto result = (fmt == at::MemoryFormat::Preserve && self.is_non_overlapping_and_dense())
     ? at::empty_strided(self.sizes(), self.strides(), options)
     : at::empty(self.sizes(), options,
                 fmt == at::MemoryFormat::Preserve ? self.suggest_memory_format() : fmt);
-  result.zero_();
+  // Use the Ascend scalar fill so compilation cannot re-enter FlagGems zero_.
+  result.fill_(0);
   return result;
 }
 
@@ -5512,6 +5503,15 @@ at::Tensor AddmmKernelAscend(const at::Tensor& self, const at::Tensor& mat1, con
       mat1.scalar_type() != mat2.scalar_type()) {
     auto cpu_result = at::addmm(self.cpu(), mat1.cpu(), mat2.cpu(), beta, alpha);
     return ascend::MoveCpuResultToDevice(std::move(cpu_result), mat1);
+  }
+  // Scaled ACLNN addmm rounds the product before adding the bias in low
+  // precision. Keep the ordinary linear path and FP16-only devices unchanged.
+  const auto dtype = mat1.scalar_type();
+  if ((dtype == at::kHalf || dtype == at::kBFloat16) && self.scalar_type() == dtype &&
+      (!alpha.equal(1) || (!beta.equal(1) && !beta.equal(0))) &&
+      ascend::IsMatmulDtypeSupported(at::kFloat)) {
+    return AddmmKernelAscend(self.to(at::kFloat), mat1.to(at::kFloat), mat2.to(at::kFloat),
+                    beta, alpha).to(dtype);
   }
   std::vector<int64_t> out_shape = {mat1.size(0), mat2.size(1)};
   auto out = ascend::OpPreparation::apply_tensor_without_format(out_shape, self.options());
@@ -6251,6 +6251,11 @@ at::Tensor& AddInplaceTensorKernelAscend(at::Tensor& self, const at::Tensor& oth
   }
 
   namespace ascend = at::native::flagos::ascend;
+  if (!self.sizes().equals(other.sizes())) {
+    auto shape = at::infer_size_dimvector(self.sizes(), other.sizes());
+    TORCH_CHECK(self.sizes().equals(shape), "output with shape ", self.sizes(),
+                " doesn't match the broadcast shape ", shape);
+  }
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == self.scalar_type() ? other : other.to(self.scalar_type()))
       : other.to(self.options());
@@ -7347,6 +7352,11 @@ at::Tensor& SubInplaceTensorKernelAscend(at::Tensor& self, const at::Tensor& oth
   }
 
   namespace ascend = at::native::flagos::ascend;
+  if (!self.sizes().equals(other.sizes())) {
+    auto shape = at::infer_size_dimvector(self.sizes(), other.sizes());
+    TORCH_CHECK(self.sizes().equals(shape), "output with shape ", self.sizes(),
+                " doesn't match the broadcast shape ", shape);
+  }
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == self.scalar_type() ? other : other.to(self.scalar_type()))
       : other.to(self.options());

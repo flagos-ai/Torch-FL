@@ -16,6 +16,8 @@ DTK supplies the HIP runtime and CUDA-compatible toolkit under
 
 - Hygon DCU hardware with driver installed
 - DTK (Hygon Deep Learning Toolkit) installed at `/opt/dtk` (or `$ROCM_PATH`)
+- For the default vendor build, DTK's `include/rocfft/rocfft.h` and
+  `lib/librocfft.so` under `$ROCM_PATH`
 - Official CPU PyTorch 2.10.x and Python 3.10
 - `cmake >= 3.18`, `ninja`, `patchelf`
 
@@ -237,6 +239,13 @@ assert flag_gems.vendor_name == "hygon", flag_gems.vendor_name
 print(triton.__version__, flag_gems.__version__, flag_gems.vendor_name)
 PY
 ```
+
+### Fourier transforms
+
+The `hygon` route uses DTK rocFFT for `_fft_c2c`, `_fft_c2r` and `_fft_r2c`.
+These functional operators run on the current device stream and support
+single and double precision. Set `FLAGOS_LOG=dispatch` to check the route
+used by `torch.fft.fft`, `torch.fft.irfft` and `torch.fft.rfft`.
 
 ### FlagGems Configuration
 

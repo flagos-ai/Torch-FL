@@ -6,6 +6,7 @@
 import ast
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = r"""
 #include "aten/dispatcher.h"
+#include "aten/fallback.h"
 #ifdef USE_ASCEND
 #include "runtime/allocator/acl_graph_allocations.h"
 // The policy probe links no graph runtime and never enters capture.
@@ -78,6 +80,87 @@ int main(int argc, char** argv) {
                 << enabled.Check(complex) << '\n';
       return 0;
     }
+    if (mode == "empty" || mode == "wrapper" || mode == "explicit" || mode == "error") {
+      Dispatcher<int (*)()> plain("mm");
+      plain.RegisterKernel(Backend::kFlagGems, [] { return 11; });
+      plain.RegisterKernel(Backend::kNvidia, [] { return 22; });
+      if (mode == "error") plain.RegisterKernel(Backend::kFlagGems, []() -> int {
+        throw std::runtime_error("kernel failed");
+      });
+      try {
+        if (mode == "wrapper") std::cout << plain.DispatchWithFallback([] { return 33; });
+        if (mode == "empty") std::cout << plain();
+        if (mode == "explicit") std::cout << plain.DispatchBackend(Backend::kFlagGemsCpp);
+        if (mode == "error") std::cout << plain.DispatchAs("other");
+      } catch (const c10::Error&) { std::cout << "missing"; }
+        catch (const std::runtime_error& e) {
+          if (std::string(e.what()) == "kernel failed") std::cout << "kernel_error";
+          else if (std::string(e.what()).find("FLAGOS_FORCE_BACKEND") != std::string::npos)
+            std::cout << "forced";
+          else throw;
+        }
+      for (auto& pair : RouteStats(true)) std::cout << ' ' << pair.first << '=' << pair.second;
+      return 0;
+    }
+    if (mode == "mixed") {
+      // Missing first match, two live matches in declaration order, and a
+      // zero-length BF16 tensor after an undefined tensor in the list.
+      using Maybe = std::optional<at::Tensor>;
+      Dispatcher<int (*)(Maybe, at::TensorList)> list("mm");
+      list.RegisterKernel(Backend::kFlagGems, [](Maybe, at::TensorList) { return 11; });
+      list.RegisterKernel(Backend::kNvidia, [](Maybe, at::TensorList) { return 22; });
+      list.RegisterKernel(Backend::kHygon, [](Maybe, at::TensorList) { return 33; });
+      Maybe first = at::ones({1});
+      at::Tensor missing;
+      auto bf = at::empty({0}, at::TensorOptions().dtype(at::kBFloat16));
+      const at::Tensor entries[] = {missing, bf};
+      std::cout << list(Maybe(), at::TensorList()) << ' '
+                << list(Maybe(missing), at::TensorList(entries, 1)) << ' '
+                << list(first, at::TensorList(entries, 2));
+      for (auto& pair : RouteStats(true)) std::cout << ' ' << pair.first << '=' << pair.second;
+      return 0;
+    }
+    if (mode == "race") {
+      Dispatcher<int (*)()> plain("mm");
+      plain.RegisterKernel(Backend::kFlagGems, [] { return 11; });
+      std::atomic<int> wrong{0};
+      std::atomic<int64_t> counted{0};
+      auto drain = [&] {
+        for (auto& pair : RouteStats(true)) {
+          if (pair.first != "mm|flaggems|flaggems|direct|returned") ++wrong;
+          counted += pair.second;
+        }
+      };
+      std::vector<std::thread> threads;
+      for (int i = 0; i < 4; ++i) threads.emplace_back([&, i] {
+        for (int j = 0; j < 1000; ++j) {
+          if (i == 0) plain.RegisterKernel(Backend::kFlagGems, [] { return 22; });
+          auto value = plain();
+          if (value != 11 && value != 22) ++wrong;
+          if (j % 31 == 0) drain();
+        }
+      });
+      for (auto& thread : threads) thread.join();
+      drain();
+      std::cout << wrong.load() << ' ' << counted.load();
+      return 0;
+    }
+    if (mode == "cpu") {
+      auto handle = c10::Dispatcher::singleton().findSchemaOrThrow("aten::add", "Tensor");
+      torch::jit::Stack stack{at::ones({1}), at::ones({1}), 1};
+      try {
+        at::native::flagos::cpu_fallback(handle, &stack);
+        std::cout << stack.back().toTensor().item<int>();
+      } catch (const c10::Error&) { std::cout << "error"; }
+      auto stats = c10::Dispatcher::singleton().findSchemaOrThrow("flagos::route_stats", "");
+      torch::jit::Stack snapshot{true};
+      stats.callBoxed(&snapshot);
+      auto counts = snapshot.back().toGenericDict();
+      for (const auto& pair : counts)
+        std::cout << ' ' << pair.key().toStringRef() << '=' << pair.value().toInt();
+      TORCH_CHECK(RouteStats(false).empty());
+      return 0;
+    }
     Dispatcher<Fn> op("mm");
     op.RegisterKernel(Backend::kFlagGems, &Gems);
 #ifdef FLAGOS_FLAGGEMS_CPP
@@ -86,14 +169,26 @@ int main(int argc, char** argv) {
 #ifdef FLAGOS_TILEOPS
     if (mode == "tile") op.RegisterKernel(Backend::kTileOps, &Vendor);
 #endif
-    if (mode == "guard") {
+    if (mode == "guard" || mode == "no-vendor" || mode == "guard-error" ||
+        mode == "no-vendor-error") {
       Dispatcher<Fn> neg("neg");
-      neg.RegisterKernel(Backend::kFlagGems, &Gems);
-      neg.RegisterKernel(Backend::kAscend, &Vendor);
+      const bool fail = mode.find("-error") != std::string::npos;
+      Fn throwing = [](const at::Tensor& x, const at::Tensor& y) {
+        TORCH_CHECK(x.scalar_type() == at::kFloat, "kernel rejected dtype");
+        return Gems(x, y);
+      };
+      neg.RegisterKernel(Backend::kFlagGems, fail ? throwing : &Gems);
+      if (mode == "guard" || mode == "guard-error")
+        neg.RegisterKernel(Backend::kAscend, fail ? throwing : &Vendor);
       for (auto dtype : {at::kFloat, at::kDouble, at::kBool}) {
         auto x = at::empty({1}, at::TensorOptions().dtype(dtype));
-        std::cout << neg(x, x).item<int>() << ' ';
+        try { std::cout << neg(x, x).item<int>() << ' '; }
+        catch (const c10::Error& e) {
+          if (std::string(e.what()).find("kernel rejected dtype") == std::string::npos) throw;
+          std::cout << "error ";
+        }
       }
+      for (auto& pair : RouteStats(true)) std::cout << pair.first << '=' << pair.second << ' ';
       return 0;
     }
     if (mode == "dtypes") {
@@ -131,6 +226,29 @@ int main(int argc, char** argv) {
     if (mode == "native" || mode == "threads") op.RegisterKernel(Backend::kNvidia, &Vendor);
     if (mode == "hygon") op.RegisterKernel(Backend::kHygon, &Vendor);
     auto bf = at::empty({1}, at::TensorOptions().dtype(at::kBFloat16));
+    if (mode == "lookup") {
+      TORCH_CHECK(!op.HasKernel(Backend::kFlagGemsCpp) && !op.RouteAcceptsDecoded("mm"));
+      try { op.DecodedKernel("mm"); }
+      catch (const std::runtime_error&) {
+        TORCH_CHECK(RouteStats(false).empty());
+        std::cout << "refused";
+        return 0;
+      }
+      return 3;
+    }
+    if (mode == "stats" || mode == "stats-cpp") {
+#ifdef FLAGOS_FLAGGEMS_CPP
+      if (mode == "stats-cpp") op.RegisterKernel(Backend::kFlagGemsCpp, &Vendor);
+#endif
+      for (int i = 0; i < 2; ++i) {
+        try { std::cout << op(bf, bf).item<int>() << ' '; }
+        catch (const c10::Error&) { std::cout << "error "; }
+      }
+      auto snapshot = RouteStats(false);
+      TORCH_CHECK(snapshot == RouteStats(true) && RouteStats(false).empty());
+      for (auto& pair : snapshot) std::cout << pair.first << '=' << pair.second;
+      return 0;
+    }
     if (mode == "decoded") {
       op.RegisterKernel(Backend::kFlagGemsCpp, &Vendor);
       op.RegisterKernel(Backend::kHygon, &Vendor);
@@ -222,6 +340,7 @@ def build_probe(tmp_path_factory, *, optional=False, ascend=False):
         "-I" + str(torch_root / "include/torch/csrc/api/include"),
         str(source),
         str(ROOT / "csrc/aten/common.cc"),
+        str(ROOT / "csrc/aten/fallback.cc"),
         str(ROOT / "csrc/aten/route.cc"),
         "-L" + str(torch_root / "lib"),
         "-Wl,-rpath," + str(torch_root / "lib"),
@@ -536,3 +655,231 @@ def test_python_substitution_still_checks_ascend_dtypes(
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "11 22 22"
     assert result.stderr.count("effective=ascend reason=dtype_rejected") == 2
+
+
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        ("mm = nvidia; BFloat16:flaggems", "22 22 22 22 11"),
+        ("mm = nvidia; BFloat16:flaggems_cpp", "22 22 22 22 11"),
+        ("mm = tileops # nvidia", "22 22 22 22 11"),
+        ("mm = flaggems; BFloat16:nvidia", "11 22 11 22 11"),
+    ],
+)
+def test_vendor_force_respects_family(executable, tmp_path, config, expected):
+    result = run(executable, tmp_path, config, FLAGOS_FORCE_BACKEND="vendor")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == expected
+
+
+def test_per_op_override_wins_over_vendor_force(executable, tmp_path):
+    result = run(
+        executable,
+        tmp_path,
+        "mm = nvidia; BFloat16:flaggems",
+        FLAGOS_FORCE_BACKEND="vendor",
+        FLAGOS_OP_mm="flaggems",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "11 11 11 11 11"
+
+
+@pytest.mark.parametrize(
+    "config,mode,value,path",
+    [
+        ("flaggems_cpp", "stats", "11", "flaggems|optional_slot_missing|returned"),
+        ("flaggems_cpp", "stats-cpp", "22", "flaggems_cpp|direct|returned"),
+        (
+            "flaggems; BFloat16:flaggems_cpp",
+            "stats",
+            "11",
+            "flaggems|dtype_slot_missing|returned",
+        ),
+        (
+            "flaggems; BFloat16:flaggems_cpp",
+            "stats-cpp",
+            "22",
+            "flaggems_cpp|dtype_override|returned",
+        ),
+        ("tileops", "stats-cpp", "22", "flaggems_cpp|optional_slot_missing|returned"),
+        ("tileops", "stats", "error", "none|kernel_set_missing|error"),
+        ("none", "stats", "error", "none|configured_none|error"),
+    ],
+)
+def test_route_stats(
+    executable, optional_executable, tmp_path, config, mode, value, path
+):
+    if mode == "stats-cpp":
+        executable = optional_executable
+    for enabled in (False, True):
+        env = {"FLAGOS_ROUTE_STATS": "1"} if enabled else {}
+        result = run(executable, tmp_path, f"mm = {config}", mode, **env)
+        assert result.returncode == 0, result.stderr
+        base = config.split(";")[0]
+        stats = f" mm|{base}|{path}=2" if enabled else ""
+        assert result.stdout.strip() == f"{value} {value}{stats}"
+
+
+def test_build_capability_vs_registration(optional_executable, tmp_path):
+    result = run(
+        optional_executable, tmp_path, "mm = tileops", "stats", FLAGOS_ROUTE_STATS="1"
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "error error mm|tileops|none|kernel_missing|error=2"
+
+
+@pytest.mark.parametrize(
+    "mode,config,value,event,force",
+    [
+        (
+            "empty",
+            "flaggems; BFloat16:nvidia",
+            "11",
+            "mm|flaggems|flaggems|direct|returned",
+            "",
+        ),
+        (
+            "explicit",
+            "flaggems",
+            "missing",
+            "mm|flaggems_cpp|none|kernel_set_missing|error",
+            "",
+        ),
+        (
+            "wrapper",
+            "none",
+            "33",
+            "mm|none|wrapper_fallback|configured_none|returned",
+            "",
+        ),
+        (
+            "wrapper",
+            "hygon",
+            "forced",
+            "mm|hygon|none|forced_backend_missing|error",
+            "vendor",
+        ),
+        (
+            "error",
+            "flaggems",
+            "kernel_error",
+            "other|flaggems|flaggems|direct|error",
+            "",
+        ),
+        ("lookup", "flaggems_cpp", "refused", "", ""),
+    ],
+)
+def test_call_boundary(executable, tmp_path, mode, config, value, event, force):
+    for enabled in ("0", "1"):
+        result = run(
+            executable,
+            tmp_path,
+            f"mm = {config}",
+            mode,
+            FLAGOS_ROUTE_STATS=enabled,
+            FLAGOS_FORCE_BACKEND=force,
+        )
+        assert result.returncode == 0, result.stderr
+        suffix = f" {event}=1" if enabled == "1" and event else ""
+        assert result.stdout.strip() == value + suffix
+
+
+@pytest.mark.parametrize(
+    "clauses,value,vendor",
+    [
+        ("Float:metax; BFloat16:nvidia", "22", "nvidia"),
+        ("BFloat16:nvidia; Float:hygon", "22", "nvidia"),
+        ("Float:hygon; BFloat16:nvidia", "33", "hygon"),
+    ],
+)
+def test_first_registered_match(ascend_executable, tmp_path, clauses, value, vendor):
+    for enabled in ("0", "1"):
+        result = run(
+            ascend_executable,
+            tmp_path,
+            f"mm = flaggems; {clauses}",
+            "mixed",
+            FLAGOS_ROUTE_STATS=enabled,
+        )
+        assert result.returncode == 0, result.stderr
+        values, stats = result.stdout.split()[:3], result.stdout.split()[3:]
+        assert values == ["11", "11", value]
+        expected = {
+            "mm|flaggems|flaggems|direct|returned=2",
+            f"mm|flaggems|{vendor}|dtype_override|returned=1",
+        }
+        assert set(stats) == (expected if enabled == "1" else set())
+
+
+@pytest.mark.parametrize("enabled,total", [("0", 0), ("1", 4000)])
+def test_racing_snapshot_reset(executable, tmp_path, enabled, total):
+    result = run(
+        executable, tmp_path, "mm = flaggems", "race", FLAGOS_ROUTE_STATS=enabled
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"0 {total}"
+
+
+@pytest.mark.parametrize(
+    "disabled,value,path",
+    [
+        ("0", "2", "cpu_fallback|unregistered|returned"),
+        ("1", "error", "none|cpu_fallback_disallowed|error"),
+    ],
+)
+def test_cpu_stats(executable, tmp_path, disabled, value, path):
+    for enabled in ("0", "1"):
+        result = run(
+            executable,
+            tmp_path,
+            "add.Tensor = none",
+            "cpu",
+            FLAGOS_ROUTE_STATS=enabled,
+            FLAGOS_DISABLE_CPU_FALLBACK=disabled,
+            FLAGOS_LOG="fallback",
+        )
+        assert result.returncode == 0, result.stderr
+        suffix = f" add.Tensor|unregistered|{path}=1" if enabled == "1" else ""
+        assert result.stdout.strip() == value + suffix
+        assert ("[flagos cpu_fallback] aten::add.Tensor" in result.stderr) == (
+            disabled == "0"
+        )
+
+
+@pytest.mark.parametrize(
+    "mode,values,path",
+    [
+        ("guard", "11 22 22", "ascend|dtype_rejected|returned=2"),
+        ("no-vendor", "11 11 11", "flaggems|no_vendor_slot|returned=2"),
+        ("guard-error", "11 error error", "ascend|dtype_rejected|error=2"),
+        ("no-vendor-error", "11 error error", "flaggems|no_vendor_slot|error=2"),
+    ],
+)
+def test_dtype_guard_after_cpp_degradation(
+    ascend_executable, tmp_path, mode, values, path
+):
+    for enabled in ("0", "1"):
+        result = run(
+            ascend_executable,
+            tmp_path,
+            "neg = flaggems_cpp",
+            mode,
+            FLAGOS_ROUTE_STATS=enabled,
+            FLAGOS_LOG="dispatch",
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.startswith(values)
+        assert result.stderr.count(f"reason={path.split('|')[1]}") == 2
+        if enabled == "1":
+            parse_event = runpy.run_path(str(ROOT / "scripts/tools/route_support.py"))[
+                "_event"
+            ]
+            for entry in result.stdout.split()[3:]:
+                parse_event(entry.split("=")[0])
+            assert f"neg|flaggems_cpp|{path}" in result.stdout
+            assert (
+                "neg|flaggems_cpp|flaggems|optional_slot_missing|returned=1"
+                in result.stdout
+            )
+        else:
+            assert result.stdout.strip() == values
