@@ -70,8 +70,9 @@ def _parse_sha(value: str) -> str:
     return token
 
 
-def _validate_so(path: str, expected_version: str, expected_abi: int,
-                 source: str) -> None:
+def _validate_so(
+    path: str, expected_version: str, expected_abi: int, source: str
+) -> None:
     """Best-effort ABI/version check when the library exports the symbols."""
     try:
         lib = ctypes.CDLL(path)
@@ -98,8 +99,10 @@ def _validate_so(path: str, expected_version: str, expected_abi: int,
                 f"actual={actual_ver!r} expected={expected_version!r}; "
                 f"set S600OPS_SDK_VER or S600OPS_LIB to select another build"
             )
-    _verbose(f"validated {path} (source={source}, version={expected_version}, "
-             f"abi=0x{expected_abi:08x})")
+    _verbose(
+        f"validated {path} (source={source}, version={expected_version}, "
+        f"abi=0x{expected_abi:08x})"
+    )
 
 
 def _download(url: str, dest: str) -> None:
@@ -172,23 +175,25 @@ def _ensure_cache(version: str) -> str:
         return lib_path
     offline = os.environ.get("S600OPS_SDK_OFFLINE", "0") == "1"
     searched = [
-        f"S600OPS_LIB (unset)",
-        f"S600OPS_ROOT (unset)",
+        "S600OPS_LIB (unset)",
+        "S600OPS_ROOT (unset)",
         lib_path,
     ]
     if offline:
         raise RuntimeError(
             "torch_fl: s600ops SDK not found and S600OPS_SDK_OFFLINE=1 "
-            "(network download disabled). Searched: " + ", ".join(searched) +
-            f". Put libs600ops.so at {lib_path} or unset S600OPS_SDK_OFFLINE."
+            "(network download disabled). Searched: "
+            + ", ".join(searched)
+            + f". Put libs600ops.so at {lib_path} or unset S600OPS_SDK_OFFLINE."
         )
     url = os.environ.get("S600OPS_SDK_URL") or DEFAULT_SDK_URL
     sha_raw = os.environ.get("S600OPS_SDK_SHA256") or DEFAULT_SDK_SHA256
     if not url:
         raise RuntimeError(
             "torch_fl: s600ops SDK not found and no download URL is configured. "
-            "Searched: " + ", ".join(searched) +
-            ". Set S600OPS_LIB/S600OPS_ROOT, or S600OPS_SDK_URL and "
+            "Searched: "
+            + ", ".join(searched)
+            + ". Set S600OPS_LIB/S600OPS_ROOT, or S600OPS_SDK_URL and "
             "S600OPS_SDK_SHA256."
         )
     if not sha_raw:
@@ -200,6 +205,7 @@ def _ensure_cache(version: str) -> str:
     os.makedirs(root, exist_ok=True)
     try:
         import fcntl
+
         lock_fh = open(os.path.join(root, _LOCK_FILE), "a+")
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
     except ImportError:  # pragma: no cover - non-POSIX

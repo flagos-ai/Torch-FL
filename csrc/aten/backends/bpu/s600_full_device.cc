@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <map>
 #include <cmath>
@@ -1722,13 +1723,15 @@ static bool A3FreeF16Default() {
   if (e != nullptr && e[0] != '\0') return std::strcmp(e, "0") != 0;
   return A3EnvOn("FLAGOS_S600_A3", false);
 }
-static bool A3CopyFileToDev(const std::string& path, void* dev, size_t max_bytes) {
+static bool A3CopyFileToDev(const std::string& path, void* dev, size_t bytes) {
   FILE* f = std::fopen(path.c_str(), "rb");
   if (f == nullptr) return false;
   std::fseek(f, 0, SEEK_END);
   const long sz = std::ftell(f);
   std::fseek(f, 0, SEEK_SET);
-  if (sz < 0 || static_cast<size_t>(sz) > max_bytes) {
+  // These files represent entire fixed-size input slots. A short read would
+  // otherwise leave part of the slot uninitialised and still enable decode.
+  if (sz < 0 || static_cast<size_t>(sz) != bytes) {
     std::fclose(f);
     return false;
   }
@@ -1954,6 +1957,36 @@ static void A3FreeTask(FdA3Task* t) {
   t->loaded = false;
   t->devs.clear();
 }
+// Release every A3 allocation and return the plan to the "not configured"
+// state.  Safe on partially initialised plans and after an in-flight error:
+// any queued stream work is drained before the arenas are freed.
+static void A3Teardown(FdPlan* p) {
+  if (p->a3_stream != nullptr) {
+    (void)SuperStreamSync(p->a3_stream);
+    SuperStreamDestroy(p->a3_stream);
+    p->a3_stream = nullptr;
+  }
+  if (p->a3_ev_p != nullptr) {
+    SuperEventDestroy(p->a3_ev_p);
+    p->a3_ev_p = nullptr;
+  }
+  A3FreeTask(&p->a3_p);
+  A3FreeTask(&p->a3_a);
+  A3FreeTask(&p->a3_t1);
+  A3FreeTask(&p->a3_t2);
+  A3FreeTask(&p->a3_t3);
+  A3FreeTask(&p->a3_a1);
+  A3FreeTask(&p->a3_a2);
+  if (p->a3_qktab_dev != nullptr && g_a3_free != nullptr)
+    g_a3_free(reinterpret_cast<uint64_t>(p->a3_qktab_dev));
+  p->a3_qktab_dev = nullptr;
+  if (p->a3_shared != nullptr && g_a3_free != nullptr)
+    g_a3_free(reinterpret_cast<uint64_t>(p->a3_shared));
+  p->a3_shared = nullptr;
+  p->a3_enabled = false;
+  p->a3_wired = false;
+  p->a3_nlayers = 0;
+}
 
 // ---- A3 quant: x(f16) -> rows [hi|lo|a2] (int8, 3*K) + s = amax/127 ----
 #if defined(__aarch64__)
@@ -2116,64 +2149,114 @@ static bool A3InitPLayout(FdPlan* p, const std::string& pdir, std::string* err) 
     *err = "P' bufroles.txt missing";
     return false;
   }
+  const int slots = p->a3_p.slots;
+  auto need = [&](const char* name, int* out) {
+    auto it = m.find(name);
+    if (it == m.end() || it->second < 0 || it->second >= slots) {
+      *err = std::string("P' bufroles: missing/invalid role ") + name;
+      return false;
+    }
+    *out = it->second;
+    return true;
+  };
+  auto opt = [&](const char* name, int* out) {
+    auto it = m.find(name);
+    if (it == m.end()) {
+      *out = -1;
+      return true;
+    }
+    if (it->second < 0 || it->second >= slots) {
+      *err = std::string("P' bufroles: invalid role ") + name;
+      return false;
+    }
+    *out = it->second;
+    return true;
+  };
+  if (!need("Aq3", &p->a3_p_i_aq3)) return false;
   if (m.count("Wq0")) {
     p->a3_p_layout = 1;
-    p->a3_p_i_aq3 = m["Aq3"];
     const char* w[4] = {"Wq0", "Wq1", "Wk", "Wv"};
     for (int i = 0; i < 4; ++i) {
-      p->a3_p_i_w[i][0] = m[w[i]];
+      if (!need(w[i], &p->a3_p_i_w[i][0])) return false;
       p->a3_p_i_w[i][1] = -1;
-      p->a3_p_i_ro[i] = m[std::string("ro_") + kS[i]];
-      p->a3_p_i_out[i] = m[kS[i]];
+      const std::string ro = std::string("ro_") + kS[i];
+      if (!need(ro.c_str(), &p->a3_p_i_ro[i])) return false;
+      if (!need(kS[i], &p->a3_p_i_out[i])) return false;
     }
   } else if (m.count("Whi_q0")) {
     p->a3_p_layout = 2;
-    p->a3_p_i_aq3 = m["Aq3"];
     const char* w[4] = {"q0", "q1", "k", "v"};
     for (int i = 0; i < 4; ++i) {
-      p->a3_p_i_w[i][0] = m[std::string("Whi_") + w[i]];
-      p->a3_p_i_w[i][1] = m[std::string("Wlo_") + w[i]];
-      p->a3_p_i_ro[i] = m[std::string("ro_") + w[i]];
-      p->a3_p_i_out[i] = m[w[i]];
+      const std::string whi = std::string("Whi_") + w[i];
+      const std::string wlo = std::string("Wlo_") + w[i];
+      const std::string ro = std::string("ro_") + w[i];
+      if (!need(whi.c_str(), &p->a3_p_i_w[i][0]) ||
+          !need(wlo.c_str(), &p->a3_p_i_w[i][1]) ||
+          !need(ro.c_str(), &p->a3_p_i_ro[i]) ||
+          !need(w[i], &p->a3_p_i_out[i]))
+        return false;
     }
   } else {
     *err = "P' bufroles: neither Wq0 nor Whi_q0 found";
     return false;
   }
-  auto kit = m.find("ktab");
-  p->a3_p_i_ktab = kit == m.end() ? -1 : kit->second;
-  auto kin = m.find("kn");
-  p->a3_p_i_kn = kin == m.end() ? -1 : kin->second;
+  if (!opt("ktab", &p->a3_p_i_ktab) || !opt("kn", &p->a3_p_i_kn)) return false;
   return true;
 }
 // P' weights: qdir has layXX_{q0,q1,k,v}_{Whi,Wlo,scale}.bin (A3 QKV export).
 static bool A3LoadPWeights(FdPlan* p, int nlay, const std::string& qdir,
-                           int* n_loaded) {
+                           int* n_loaded, std::string* fail_path = nullptr) {
   static const char* kSlice[4] = {"q0", "q1", "k", "v"};
   const bool split = (p->a3_p_layout == 2);
   if (!p->a3_p_ro_static)
     p->a3_qkv_sB.assign(static_cast<size_t>(nlay) * 4 * 1024, 0.0f);
   int loaded = 0;
   std::vector<int8_t> whi(1048576), wlo(1048576), bcat(2097152);
+  auto note_fail = [&](const std::string& path) {
+    if (fail_path != nullptr) *fail_path = path;
+  };
   for (int l = 0; l < nlay; ++l) {
     bool ok = true;
     for (int i = 0; i < 4 && ok; ++i) {
       char buf[64];
       std::snprintf(buf, sizeof(buf), "/lay%02d_%s_Whi.bin", l, kSlice[i]);
-      if (qdir.empty()) { ok = false; break; }
+      if (qdir.empty()) {
+        note_fail("<FLAGOS_S600_A3_QKV_WEIGHTS is empty>");
+        ok = false;
+        break;
+      }
       FILE* f = std::fopen((qdir + buf).c_str(), "rb");
-      if (f == nullptr) { ok = false; break; }
+      if (f == nullptr) {
+        note_fail(qdir + buf);
+        ok = false;
+        break;
+      }
       ok = std::fread(whi.data(), 1, whi.size(), f) == whi.size();
       std::fclose(f);
+      if (!ok) {
+        note_fail(qdir + buf);
+        break;
+      }
       std::snprintf(buf, sizeof(buf), "/lay%02d_%s_Wlo.bin", l, kSlice[i]);
       f = std::fopen((qdir + buf).c_str(), "rb");
-      if (f == nullptr) { ok = false; break; }
-      ok = ok && std::fread(wlo.data(), 1, wlo.size(), f) == wlo.size();
+      if (f == nullptr) {
+        note_fail(qdir + buf);
+        ok = false;
+        break;
+      }
+      ok = std::fread(wlo.data(), 1, wlo.size(), f) == wlo.size();
       std::fclose(f);
-      if (!ok) break;
+      if (!ok) {
+        note_fail(qdir + buf);
+        break;
+      }
       std::vector<float> sB;
       std::snprintf(buf, sizeof(buf), "/lay%02d_%s_scale.bin", l, kSlice[i]);
-      if (!A3LoadF32(qdir + buf, 1024, &sB)) { ok = false; break; }
+      if (!A3LoadF32(qdir + buf, 1024, &sB)) {
+        note_fail(qdir + buf);
+        ok = false;
+        break;
+      }
       if (split) {
         std::memcpy(p->a3_p.devs[l][p->a3_p_i_w[i][0]], whi.data(), whi.size());
         std::memcpy(p->a3_p.devs[l][p->a3_p_i_w[i][1]], wlo.data(), wlo.size());
@@ -2212,21 +2295,31 @@ static bool A3LoadPWeights(FdPlan* p, int nlay, const std::string& qdir,
 }
 // ---- T1/T2/T3 real weights: w2/ (O/gate/up/down bcat+scale) + norm/ ----
 static bool A3LoadTWeightsReal(FdPlan* p, int nlay, const std::string& wdir,
-                               const std::string& ndir, std::string* msg) {
+                               const std::string& ndir, std::string* msg,
+                               std::string* fail_path = nullptr) {
   int ok_t1 = 0, ok_t2 = 0, ok_t3 = 0;
   std::vector<float> sB;
+  auto note_fail = [&](const std::string& path) {
+    if (fail_path != nullptr) *fail_path = path;
+  };
   for (int l = 0; l < nlay; ++l) {
     char path[512], path2[512];
     // ---- T1: WO=o_bcat(2048x2048), RO from o_scale, PW=postnorm ----
     if (p->a3_t1.loaded) {
       std::snprintf(path, sizeof(path), "%s/lay%02d_o_bcat.bin", wdir.c_str(), l);
       std::snprintf(path2, sizeof(path2), "%s/lay%02d_o_scale.bin", wdir.c_str(), l);
-      bool ok = A3CopyFileToDev(path, p->a3_t1.devs[l][0], 4194304) &&
-                A3LoadF32(path2, 1024, &sB);
+      bool ok = A3CopyFileToDev(path, p->a3_t1.devs[l][0], 4194304);
+      if (!ok) {
+        note_fail(path);
+      } else {
+        ok = A3LoadF32(path2, 1024, &sB);
+        if (!ok) note_fail(path2);
+      }
       if (ok) {
         A3BuildRo(sB.data(), 1024, static_cast<uint8_t*>(p->a3_t1.devs[l][1]));
         std::snprintf(path, sizeof(path), "%s/lay%02d_postnorm.bin", ndir.c_str(), l);
         ok = A3CopyFileToDev(path, p->a3_t1.devs[l][11], 2048);
+        if (!ok) note_fail(path);
       }
       if (ok) ++ok_t1;
     }
@@ -2236,21 +2329,27 @@ static bool A3LoadTWeightsReal(FdPlan* p, int nlay, const std::string& wdir,
       for (int j = 0; j < 3 && ok; ++j) {
         std::snprintf(path, sizeof(path), "%s/lay%02d_gate_bcat.bin", wdir.c_str(), l);
         ok = A3LoadBcatCols(path, 1024, 3072, j * 1024, 1024, p->a3_t2.devs[l][j]);
+        if (!ok) { note_fail(path); break; }
         std::snprintf(path2, sizeof(path2), "%s/lay%02d_gate_scale.bin", wdir.c_str(), l);
-        if (ok && A3LoadF32(path2, 3072, &sB)) {
+        ok = A3LoadF32(path2, 3072, &sB);
+        if (ok) {
           std::vector<float> sub(sB.begin() + j * 1024, sB.begin() + (j + 1) * 1024);
           A3BuildRo(sub.data(), 1024, static_cast<uint8_t*>(p->a3_t2.devs[l][6 + j]));
         } else {
-          ok = false;
+          note_fail(path2);
+          break;
         }
         std::snprintf(path, sizeof(path), "%s/lay%02d_up_bcat.bin", wdir.c_str(), l);
-        ok = ok && A3LoadBcatCols(path, 1024, 3072, j * 1024, 1024, p->a3_t2.devs[l][3 + j]);
+        ok = A3LoadBcatCols(path, 1024, 3072, j * 1024, 1024, p->a3_t2.devs[l][3 + j]);
+        if (!ok) { note_fail(path); break; }
         std::snprintf(path2, sizeof(path2), "%s/lay%02d_up_scale.bin", wdir.c_str(), l);
-        if (ok && A3LoadF32(path2, 3072, &sB)) {
+        ok = A3LoadF32(path2, 3072, &sB);
+        if (ok) {
           std::vector<float> sub(sB.begin() + j * 1024, sB.begin() + (j + 1) * 1024);
           A3BuildRo(sub.data(), 1024, static_cast<uint8_t*>(p->a3_t2.devs[l][9 + j]));
         } else {
-          ok = false;
+          note_fail(path2);
+          break;
         }
       }
       if (ok) ++ok_t2;
@@ -2259,13 +2358,17 @@ static bool A3LoadTWeightsReal(FdPlan* p, int nlay, const std::string& wdir,
     if (p->a3_t3.loaded) {
       bool ok = true;
       std::snprintf(path, sizeof(path), "%s/lay%02d_down_bcat.bin", wdir.c_str(), l);
-      for (int j = 0; j < 3 && ok; ++j)
+      for (int j = 0; j < 3 && ok; ++j) {
         ok = A3LoadBcatRows(path, 3072, 1024, j * 1024, 1024, p->a3_t3.devs[l][j]);
+        if (!ok) note_fail(path);
+      }
       std::snprintf(path2, sizeof(path2), "%s/lay%02d_down_scale.bin", wdir.c_str(), l);
-      if (ok && A3LoadF32(path2, 1024, &sB)) {
+      if (ok) {
+        ok = A3LoadF32(path2, 1024, &sB);
+        if (!ok) note_fail(path2);
+      }
+      if (ok) {
         A3BuildRo(sB.data(), 1024, static_cast<uint8_t*>(p->a3_t3.devs[l][3]));
-      } else {
-        ok = false;
       }
       // NW: next layer input_norm, or final_norm for the last layer
       if (ok) {
@@ -2274,6 +2377,7 @@ static bool A3LoadTWeightsReal(FdPlan* p, int nlay, const std::string& wdir,
         else
           std::snprintf(path, sizeof(path), "%s/final_norm.bin", ndir.c_str());
         ok = A3CopyFileToDev(path, p->a3_t3.devs[l][18], 2048);
+        if (!ok) note_fail(path);
       }
       if (ok) ++ok_t3;
     }
@@ -2283,34 +2387,40 @@ static bool A3LoadTWeightsReal(FdPlan* p, int nlay, const std::string& wdir,
   *msg = b;
   return ok_t1 == nlay && ok_t2 == nlay && ok_t3 == nlay;
 }
-static bool A3LoadTFix(FdPlan* p, int nlay, const std::string& fixdir) {
+static bool A3LoadTFix(FdPlan* p, int nlay, const std::string& fixdir,
+                       std::string* fail_path = nullptr) {
   bool ok = true;
+  auto copy = [&](const std::string& path, void* dst, size_t max_bytes) {
+    if (!ok) return;
+    ok = A3CopyFileToDev(path, dst, max_bytes);
+    if (!ok && fail_path != nullptr) *fail_path = path;
+  };
   if (p->a3_t1.loaded) {
-    ok = ok && A3CopyFileToDev(fixdir + "/a3_t1/in_0.bin", p->a3_t1.devs[0][0], 4194304);
-    ok = ok && A3CopyFileToDev(fixdir + "/a3_t1/in_1.bin", p->a3_t1.devs[0][1], 32768);
-    ok = ok && A3CopyFileToDev(fixdir + "/a3_t1/in_11.bin", p->a3_t1.devs[0][11], 2048);
+    copy(fixdir + "/a3_t1/in_0.bin", p->a3_t1.devs[0][0], 4194304);
+    copy(fixdir + "/a3_t1/in_1.bin", p->a3_t1.devs[0][1], 32768);
+    copy(fixdir + "/a3_t1/in_11.bin", p->a3_t1.devs[0][11], 2048);
   }
   if (p->a3_t2.loaded) {
     for (int j = 0; j < 3; ++j) {
       char b[64];
       std::snprintf(b, sizeof(b), "/a3_t2/in_%d.bin", j);
-      ok = ok && A3CopyFileToDev(fixdir + b, p->a3_t2.devs[0][j], 2097152);
+      copy(fixdir + b, p->a3_t2.devs[0][j], 2097152);
       std::snprintf(b, sizeof(b), "/a3_t2/in_%d.bin", 3 + j);
-      ok = ok && A3CopyFileToDev(fixdir + b, p->a3_t2.devs[0][3 + j], 2097152);
+      copy(fixdir + b, p->a3_t2.devs[0][3 + j], 2097152);
       std::snprintf(b, sizeof(b), "/a3_t2/in_%d.bin", 6 + j);
-      ok = ok && A3CopyFileToDev(fixdir + b, p->a3_t2.devs[0][6 + j], 32768);
+      copy(fixdir + b, p->a3_t2.devs[0][6 + j], 32768);
       std::snprintf(b, sizeof(b), "/a3_t2/in_%d.bin", 9 + j);
-      ok = ok && A3CopyFileToDev(fixdir + b, p->a3_t2.devs[0][9 + j], 32768);
+      copy(fixdir + b, p->a3_t2.devs[0][9 + j], 32768);
     }
   }
   if (p->a3_t3.loaded) {
     for (int j = 0; j < 3; ++j) {
       char b[64];
       std::snprintf(b, sizeof(b), "/a3_t3/in_%d.bin", j);
-      ok = ok && A3CopyFileToDev(fixdir + b, p->a3_t3.devs[0][j], 2097152);
+      copy(fixdir + b, p->a3_t3.devs[0][j], 2097152);
     }
-    ok = ok && A3CopyFileToDev(fixdir + "/a3_t3/in_3.bin", p->a3_t3.devs[0][3], 32768);
-    ok = ok && A3CopyFileToDev(fixdir + "/a3_t3/in_18.bin", p->a3_t3.devs[0][18], 2048);
+    copy(fixdir + "/a3_t3/in_3.bin", p->a3_t3.devs[0][3], 32768);
+    copy(fixdir + "/a3_t3/in_18.bin", p->a3_t3.devs[0][18], 2048);
   }
   return ok;
 }
@@ -2358,9 +2468,20 @@ static void A3QuantHidden(FdPlan* p, int lay) {
 //                                            10..17 Klo0..7, 18 Klo0, 19 Klo1
 //   pv_b 24-slot [3g+{0,1,2}][64][128] {Vhi,Vhi,Vlo}
 //   sm_param header f32[3840..3904] = uint32((L-1)<<16|(L-1)), L = pos+1
-static void A3HostAttnWriteRaw(FdPlan* p, int lay, int pos, const void* knptr,
+static bool A3HostAttnWriteRaw(FdPlan* p, int lay, int pos, const void* knptr,
                                const void* vptr) {
-  if (lay < 0 || lay >= p->a3_nlayers || pos < 0 || pos >= A3_NPOS) return;
+  if (p == nullptr || knptr == nullptr || vptr == nullptr) return false;
+  if (lay < 0 || lay >= p->a3_nlayers || pos < 0 || pos >= A3_NPOS) return false;
+  const int max_slot = std::max(
+      {p->a3_a2_i_qkb, p->a3_a2_i_pvb, p->a3_a2_i_sm, p->a3_a2_i_alo,
+       p->a3_a2_i_ahi});
+  if (max_slot < 0 || p->a3_a2.devs.empty() ||
+      p->a3_a2.devs[static_cast<size_t>(lay)].size() <=
+          static_cast<size_t>(max_slot))
+    return false;
+  if (p->a3_sK.size() < (static_cast<size_t>(lay) + 1) * 8 ||
+      p->a3_sV.size() < (static_cast<size_t>(lay) + 1) * 8)
+    return false;
   uint8_t* __restrict qk =
       static_cast<uint8_t*>(p->a3_a2.devs[lay][p->a3_a2_i_qkb]);
   uint8_t* __restrict pv =
@@ -2431,18 +2552,30 @@ static void A3HostAttnWriteRaw(FdPlan* p, int lay, int pos, const void* knptr,
   }
   {
     float* sm = static_cast<float*>(p->a3_a2.devs[lay][p->a3_a2_i_sm]);
+    if (sm == nullptr) return false;
     const uint32_t hdr =
         (static_cast<uint32_t>(pos) << 16) | static_cast<uint32_t>(pos);
     uint32_t tmp[64];
     for (int i = 0; i < 64; ++i) tmp[i] = hdr;
     std::memcpy(sm + 3840, tmp, sizeof(tmp));
   }
+  return true;
 }
 // params_qk from A1 online sQ (= 1/inv in the scales buffer) * calibrated sK * scale
-static void A3WriteParamsQK(FdPlan* p, int lay) {
-  if (p->a3_a1_i_scales < 0) return;
+static bool A3WriteParamsQK(FdPlan* p, int lay) {
+  if (p->a3_a1_i_scales < 0) return true;
+  if (lay < 0 || lay >= p->a3_nlayers || p->a3_a1.devs.empty() ||
+      p->a3_a2.devs.empty() ||
+      p->a3_a1.devs[static_cast<size_t>(lay)].size() <=
+          static_cast<size_t>(p->a3_a1_i_scales) ||
+      p->a3_a2.devs[static_cast<size_t>(lay)].size() <=
+          static_cast<size_t>(p->a3_a2_i_pqk) ||
+      p->a3_sK.size() < (static_cast<size_t>(lay) + 1) * 8)
+    return false;
   const float* sc =
       static_cast<const float*>(p->a3_a1.devs[lay][p->a3_a1_i_scales]);
+  void* dst = p->a3_a2.devs[lay][p->a3_a2_i_pqk];
+  if (sc == nullptr || dst == nullptr) return false;
   const float* sK = &p->a3_sK[static_cast<size_t>(lay) * 8];
   float pq[16 * 64];
   for (int h = 0; h < 16; ++h) {
@@ -2452,13 +2585,28 @@ static void A3WriteParamsQK(FdPlan* p, int lay) {
     const float fq = sQ * sK[h >> 1] * p->scale;
     for (int i = 0; i < 64; ++i) pq[64 * h + i] = fq;
   }
-  std::memcpy(p->a3_a2.devs[lay][p->a3_a2_i_pqk], pq, sizeof(pq));
+  std::memcpy(dst, pq, sizeof(pq));
+  return true;
 }
-static void A3HostAttnWrite(FdPlan* p, int lay, int pos) {
+static bool A3HostAttnWrite(FdPlan* p, int lay, int pos) {
+  if (p == nullptr || lay < 0 || lay >= p->a3_nlayers) return false;
+  if (p->a3_kn_from_p && (p->a3_p_i_kn < 0 || p->a3_p_i_out[3] < 0))
+    return false;
+  if (!p->a3_kn_from_p && p->a3_a1_i_kn < 0) return false;
+  if (p->a3_p.devs.empty() ||
+      p->a3_p.devs[static_cast<size_t>(lay)].size() <=
+          static_cast<size_t>(std::max(p->a3_p_i_out[3], p->a3_p_i_kn)))
+    return false;
+  if (!p->a3_kn_from_p &&
+      (p->a3_a1.devs.empty() ||
+       p->a3_a1.devs[static_cast<size_t>(lay)].size() <=
+           static_cast<size_t>(p->a3_a1_i_kn)))
+    return false;
   const void* kn = p->a3_kn_from_p
                        ? p->a3_p.devs[lay][p->a3_p_i_kn]
                        : p->a3_a1.devs[lay][p->a3_a1_i_kn];
-  A3HostAttnWriteRaw(p, lay, pos, kn, p->a3_p.devs[lay][p->a3_p_i_out[3]]);
+  return A3HostAttnWriteRaw(p, lay, pos, kn,
+                            p->a3_p.devs[lay][p->a3_p_i_out[3]]);
 }
 // A2 host-written inputs are cacheable; invalidate their BPU cache lines right
 // before A2 runs (host just wrote DDR: qk_b, pv_b, params_qk, sm_param).
@@ -2472,44 +2620,86 @@ static void A3Clean(FdPlan* p, const void* ptr, size_t n) {
     reinterpret_cast<Ai8FlushFn>(p->a3_sym_flush)(
         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr)), n, kAi8Clean);
 }
-static void A3PreA2Inval(FdPlan* p, int lay) {
-  if (!p->a3_wired || !p->a3_cache_a2in) return;
+static bool A3PreA2Inval(FdPlan* p, int lay) {
+  if (!p->a3_wired || !p->a3_cache_a2in) return true;
+  if (p->a3_sym_flush == nullptr) return false;
+  if (lay < 0 || lay >= p->a3_nlayers || p->a3_a2.devs.empty() ||
+      p->a3_a2.devs[static_cast<size_t>(lay)].size() <=
+          static_cast<size_t>(std::max({p->a3_a2_i_qkb, p->a3_a2_i_pvb,
+                                        p->a3_a2_i_pqk, p->a3_a2_i_sm})))
+    return false;
   A3Inval(p, p->a3_a2.devs[lay][p->a3_a2_i_qkb], 163840);
   A3Inval(p, p->a3_a2.devs[lay][p->a3_a2_i_pvb], 196608);
   A3Inval(p, p->a3_a2.devs[lay][p->a3_a2_i_pqk], 16384);
   A3Inval(p, p->a3_a2.devs[lay][p->a3_a2_i_sm], 16384);
+  return true;
 }
 // Copy the current (layer,pos) rope/qknorm tables into the fixed per-layer
 // qtab/ktab buffers (P'.ktab for a3qkv8s_k, A1 qtab/ktab when present).
 // Keeping device pointers constant per layer is essential: s600ops caches
 // EXT bindings by exact pointer set, and varying qtab/ktab per token would
 // make every A1/P' call a binding miss (~+60-120us/call).
-static void A3CopyTables(FdPlan* p, int lay, int pos) {
+static bool A3CopyTables(FdPlan* p, int lay, int pos) {
+  if (p == nullptr || p->a3_qktab_dev == nullptr || lay < 0 ||
+      lay >= p->a3_nlayers || pos < 0 || pos >= A3_NPOS)
+    return false;
   const uint8_t* tab = static_cast<const uint8_t*>(p->a3_qktab_dev) +
                        (static_cast<size_t>(lay) * A3_NPOS + pos) * 4096;
-  if (p->a3_p_i_ktab >= 0 && p->a3_p.loaded)
+  if (p->a3_p_i_ktab >= 0 && p->a3_p.loaded) {
+    if (p->a3_p.devs.empty() ||
+        p->a3_p.devs[static_cast<size_t>(lay)].size() <=
+            static_cast<size_t>(p->a3_p_i_ktab))
+      return false;
     std::memcpy(p->a3_p.devs[lay][p->a3_p_i_ktab], tab + 2048, 2048);
-  if (p->a3_a1_i_qtab >= 0 && p->a3_a1.loaded)
+  }
+  if (p->a3_a1_i_qtab >= 0 && p->a3_a1.loaded) {
+    if (p->a3_a1.devs.empty() ||
+        p->a3_a1.devs[static_cast<size_t>(lay)].size() <=
+            static_cast<size_t>(p->a3_a1_i_qtab))
+      return false;
     std::memcpy(p->a3_a1.devs[lay][p->a3_a1_i_qtab], tab, 2048);
-  if (p->a3_a1_i_ktab >= 0 && p->a3_a1.loaded)
+  }
+  if (p->a3_a1_i_ktab >= 0 && p->a3_a1.loaded) {
+    if (p->a3_a1.devs.empty() ||
+        p->a3_a1.devs[static_cast<size_t>(lay)].size() <=
+            static_cast<size_t>(p->a3_a1_i_ktab))
+      return false;
     std::memcpy(p->a3_a1.devs[lay][p->a3_a1_i_ktab], tab + 2048, 2048);
+  }
+  return true;
 }
 // A1 (qknorm+rope+amax+repack -> qk_a/scales) -> host KV write -> A2
-static bool A3RunA1A2(FdPlan* p, int lay, int pos) {
-  if (!p->a3_wired) return false;
+static bool A3RunA1A2(FdPlan* p, int lay, int pos, std::string* err) {
+  if (p == nullptr || !p->a3_wired) {
+    if (err != nullptr) *err = "A3 task not wired";
+    return false;
+  }
+  auto fail = [&](const char* what, int rc) {
+    if (err != nullptr)
+      *err = std::string("layer ") + std::to_string(lay) + " pos " +
+             std::to_string(pos) + ": " + what + " failed (rc=" +
+             std::to_string(rc) + ")";
+    return false;
+  };
   double us = 0.0;
   unsigned long long t0 = A2taNow();
-  A3Run(&p->a3_a1, lay, &us);
+  int rc = A3Run(&p->a3_a1, lay, &us);
+  if (rc != 0) return fail("A1 sync run", rc);
   unsigned long long t1 = A2taNow();
   p->a3_task_ns[1] += t1 - t0;
-  A3WriteParamsQK(p, lay);
-  A3HostAttnWrite(p, lay, pos);
-  A3PreA2Inval(p, lay);
+  if (!A3WriteParamsQK(p, lay))
+    return fail("params_qk write", -1);
+  if (!A3HostAttnWrite(p, lay, pos))
+    return fail("host KV write", -1);
+  if (!A3PreA2Inval(p, lay))
+    return fail("A2 cache invalidate", -1);
   unsigned long long t2 = A2taNow();
   p->a3_task_ns[2] += t2 - t1;
-  A3Run(&p->a3_a2, lay, &us);
+  rc = A3Run(&p->a3_a2, lay, &us);
+  if (rc != 0) return fail("A2 sync run", rc);
   if (!p->a3_att_direct) {
     uint8_t* sh = static_cast<uint8_t*>(p->a3_shared);
+    if (sh == nullptr) return fail("shared ATT copy", -1);
     std::memcpy(sh + kA3ShAtt, p->a3_a2.devs[lay][p->a3_a2_i_alo], 2048);
     std::memcpy(sh + kA3ShAtt + 2048, p->a3_a2.devs[lay][p->a3_a2_i_ahi], 2048);
   }
@@ -2517,122 +2707,210 @@ static bool A3RunA1A2(FdPlan* p, int lay, int pos) {
   return true;
 }
 // Layer pipeline: P' -> A1 -> host KV/params -> A2 -> T1 -> T2 -> T3
-static void A3RunLayer(FdPlan* p, int lay, bool do_p, int pos) {
+static bool A3RunLayer(FdPlan* p, int lay, bool do_p, int pos,
+                       std::string* err) {
+  if (p == nullptr) {
+    if (err != nullptr) *err = "null A3 plan";
+    return false;
+  }
+  auto at = [&]() {
+    return "layer " + std::to_string(lay) + " pos " + std::to_string(pos) + ": ";
+  };
+  auto fail = [&](const std::string& msg, bool drain = true) {
+    // Do not leave queued supertasks running against buffers we may free or
+    // reuse after the error: drain the stream, keeping the first error.
+    if (drain && p->a3_wired && p->a3_stream != nullptr)
+      (void)SuperStreamSync(p->a3_stream);
+    if (err != nullptr) *err = msg;
+    return false;
+  };
+  if (lay < 0 || lay >= p->a3_nlayers)
+    return fail("A3 layer out of range: " + std::to_string(lay), false);
+  if (pos < 0 || pos >= A3_NPOS)
+    return fail("A3 position out of range [0, " + std::to_string(A3_NPOS) +
+                    "): " + std::to_string(pos),
+                false);
   if (p->a3_stream != nullptr && p->a3_wired) {
     const unsigned long long t0 = A2taNow();
-    A3CopyTables(p, lay, pos);
+    auto run_async = [&](FdA3Task* t, const char* name) {
+      const int rc = A3RunAsync(t, lay, p->a3_stream);
+      if (rc != 0) {
+        fail(at() + name + " async submit failed (rc=" + std::to_string(rc) +
+             ")");
+        return false;
+      }
+      return true;
+    };
+    auto sync_stream = [&](const char* name) {
+      const int rc = SuperStreamSync(p->a3_stream);
+      if (rc != 0) {
+        fail(at() + name + " async wait failed (rc=" + std::to_string(rc) +
+                 ")",
+             false);
+        return false;
+      }
+      return true;
+    };
+    if (!A3CopyTables(p, lay, pos))
+      return fail(at() + "rope/qknorm table copy failed");
     if (p->a3_kn_from_p && p->a3_ev_p != nullptr) {
       // Path A (a3qkv8s_k + a1q4b): P' outputs kn/v; record event after P',
       // enqueue A1, wait only P' (ev), then host writes qk_b/pv_b/sm while
       // A1 is running; after A1's scales are ready write params_qk (4KB).
-      if (do_p && p->a3_p.loaded) A3RunAsync(&p->a3_p, lay, p->a3_stream);
-      SuperEventRecord(p->a3_ev_p, p->a3_stream);
-      A3RunAsync(&p->a3_a1, lay, p->a3_stream);
-      SuperEventSync(p->a3_ev_p);  // P' done, A1 running
+      if (do_p && p->a3_p.loaded && !run_async(&p->a3_p, "P'")) return false;
+      int rc = SuperEventRecord(p->a3_ev_p, p->a3_stream);
+      if (rc != 0)
+        return fail(at() + "P' event record failed (rc=" +
+                    std::to_string(rc) + ")");
+      if (!run_async(&p->a3_a1, "A1")) return false;
+      rc = SuperEventSync(p->a3_ev_p);  // P' done, A1 running
+      if (rc != 0)
+        return fail(at() + "P' event wait failed (rc=" +
+                    std::to_string(rc) + ")");
       const unsigned long long t1 = A2taNow();
       p->a3_task_ns[0] += t1 - t0;  // P' (+ table copy, wait P')
-      A3HostAttnWrite(p, lay, pos);
-      A3PreA2Inval(p, lay);
+      if (!A3HostAttnWrite(p, lay, pos))
+        return fail(at() + "host KV write failed");
+      if (!A3PreA2Inval(p, lay))
+        return fail(at() + "A2 cache invalidate failed");
       const unsigned long long t2 = A2taNow();
       p->a3_task_ns[2] += t2 - t1;  // host KV write (overlapped with A1)
-      SuperStreamSync(p->a3_stream);  // A1 done
-      A3WriteParamsQK(p, lay);
+      if (!sync_stream("A1")) return false;  // A1 done
+      if (!A3WriteParamsQK(p, lay))
+        return fail(at() + "params_qk write failed");
       const unsigned long long t2b = A2taNow();
       p->a3_task_ns[2] += t2b - t2;
-      A3RunAsync(&p->a3_a2, lay, p->a3_stream);
+      if (!run_async(&p->a3_a2, "A2")) return false;
       if (!p->a3_att_direct) {
-        SuperStreamSync(p->a3_stream);
+        if (!sync_stream("A2")) return false;
         uint8_t* sh = static_cast<uint8_t*>(p->a3_shared);
+        if (sh == nullptr) return fail(at() + "shared ATT copy failed");
         std::memcpy(sh + kA3ShAtt, p->a3_a2.devs[lay][p->a3_a2_i_alo], 2048);
         std::memcpy(sh + kA3ShAtt + 2048, p->a3_a2.devs[lay][p->a3_a2_i_ahi], 2048);
       }
       const unsigned long long t3 = A2taNow();
       p->a3_task_ns[3] += t3 - t2b;  // A2 (+ attn copy if any)
-      if (p->a3_t1.loaded) A3RunAsync(&p->a3_t1, lay, p->a3_stream);
-      if (p->a3_t2.loaded) A3RunAsync(&p->a3_t2, lay, p->a3_stream);
-      if (p->a3_t3.loaded) A3RunAsync(&p->a3_t3, lay, p->a3_stream);
-      SuperStreamSync(p->a3_stream);
+      if (p->a3_t1.loaded && !run_async(&p->a3_t1, "T1")) return false;
+      if (p->a3_t2.loaded && !run_async(&p->a3_t2, "T2")) return false;
+      if (p->a3_t3.loaded && !run_async(&p->a3_t3, "T3")) return false;
+      if (!sync_stream("T3")) return false;
       p->a3_task_ns[4] += A2taNow() - t3;  // A2(remaining)+T1+T2+T3
       ++p->a3_calls;
-      return;
+      return true;
     }
     // Legacy async (P' without kn, A1 with k/ktab/kn): P'+A1 one wait.
-    if (do_p && p->a3_p.loaded) A3RunAsync(&p->a3_p, lay, p->a3_stream);
-    A3RunAsync(&p->a3_a1, lay, p->a3_stream);
-    SuperStreamSync(p->a3_stream);
+    if (do_p && p->a3_p.loaded && !run_async(&p->a3_p, "P'")) return false;
+    if (!run_async(&p->a3_a1, "A1")) return false;
+    if (!sync_stream("P'/A1")) return false;
     const unsigned long long t1 = A2taNow();
     p->a3_task_ns[0] += t1 - t0;  // P'+A1
-    A3WriteParamsQK(p, lay);
-    A3HostAttnWrite(p, lay, pos);
-    A3PreA2Inval(p, lay);
+    if (!A3WriteParamsQK(p, lay))
+      return fail(at() + "params_qk write failed");
+    if (!A3HostAttnWrite(p, lay, pos))
+      return fail(at() + "host KV write failed");
+    if (!A3PreA2Inval(p, lay))
+      return fail(at() + "A2 cache invalidate failed");
     const unsigned long long t2 = A2taNow();
     p->a3_task_ns[2] += t2 - t1;
-    A3RunAsync(&p->a3_a2, lay, p->a3_stream);
+    if (!run_async(&p->a3_a2, "A2")) return false;
     if (!p->a3_att_direct) {
-      SuperStreamSync(p->a3_stream);
+      if (!sync_stream("A2")) return false;
       uint8_t* sh = static_cast<uint8_t*>(p->a3_shared);
+      if (sh == nullptr) return fail(at() + "shared ATT copy failed");
       std::memcpy(sh + kA3ShAtt, p->a3_a2.devs[lay][p->a3_a2_i_alo], 2048);
       std::memcpy(sh + kA3ShAtt + 2048, p->a3_a2.devs[lay][p->a3_a2_i_ahi], 2048);
     }
     const unsigned long long t3 = A2taNow();
     p->a3_task_ns[3] += t3 - t2;
-    if (p->a3_t1.loaded) A3RunAsync(&p->a3_t1, lay, p->a3_stream);
-    if (p->a3_t2.loaded) A3RunAsync(&p->a3_t2, lay, p->a3_stream);
-    if (p->a3_t3.loaded) A3RunAsync(&p->a3_t3, lay, p->a3_stream);
-    SuperStreamSync(p->a3_stream);
+    if (p->a3_t1.loaded && !run_async(&p->a3_t1, "T1")) return false;
+    if (p->a3_t2.loaded && !run_async(&p->a3_t2, "T2")) return false;
+    if (p->a3_t3.loaded && !run_async(&p->a3_t3, "T3")) return false;
+    if (!sync_stream("T3")) return false;
     p->a3_task_ns[4] += A2taNow() - t3;
     ++p->a3_calls;
-    return;
+    return true;
   }
   double us = 0.0;
+  auto run_sync = [&](FdA3Task* t, const char* name) {
+    const int rc = A3Run(t, lay, &us);
+    if (rc != 0) {
+      fail(at() + name + " sync run failed (rc=" + std::to_string(rc) + ")",
+           false);
+      return false;
+    }
+    return true;
+  };
   const unsigned long long t0 = A2taNow();
-  A3CopyTables(p, lay, pos);
+  if (!A3CopyTables(p, lay, pos))
+    return fail(at() + "rope/qknorm table copy failed");
   if (do_p && p->a3_p.loaded) {
-    A3Run(&p->a3_p, lay, &us);
+    if (!run_sync(&p->a3_p, "P'")) return false;
     p->a3_task_ns[0] += A2taNow() - t0;
   }
-  if (p->a3_wired) A3RunA1A2(p, lay, pos);
+  if (p->a3_wired && !A3RunA1A2(p, lay, pos, err)) return false;
   if (p->a3_t1.loaded) {
     const unsigned long long t1 = A2taNow();
-    A3Run(&p->a3_t1, lay, &us);
+    if (!run_sync(&p->a3_t1, "T1")) return false;
     p->a3_task_ns[4] += A2taNow() - t1;
   }
   if (p->a3_t2.loaded) {
     const unsigned long long t2 = A2taNow();
-    A3Run(&p->a3_t2, lay, &us);
+    if (!run_sync(&p->a3_t2, "T2")) return false;
     p->a3_task_ns[5] += A2taNow() - t2;
   }
   if (p->a3_t3.loaded) {
     const unsigned long long t3 = A2taNow();
-    A3Run(&p->a3_t3, lay, &us);
+    if (!run_sync(&p->a3_t3, "T3")) return false;
     p->a3_task_ns[6] += A2taNow() - t3;
   }
   ++p->a3_calls;
+  return true;
 }
 static bool A3BindA1A2(FdPlan* p, const std::string& a1dir, const std::string& a2dir,
                        const std::string& mdir, int nlay, std::string* msg) {
   std::map<std::string, int> m1, m2;
   if (!A3ReadRoles(a1dir, &m1)) { *msg = "A1 bufroles missing"; return false; }
   if (!A3ReadRoles(a2dir, &m2)) { *msg = "A2 bufroles missing"; return false; }
-  auto need = [](const std::map<std::string, int>& m, const char* nm, int* out) {
+  const int s1 = p->a3_a1.slots, s2 = p->a3_a2.slots;
+  auto role = [&](const std::map<std::string, int>& m, int slots, const char* nm,
+                  int* out, bool required) {
     auto it = m.find(nm);
-    if (it == m.end()) { fprintf(stderr, "FD_A3: role %s missing\n", nm); return false; }
+    if (it == m.end()) {
+      if (!required) { *out = -1; return true; }
+      *msg = std::string("role ") + nm + " missing";
+      return false;
+    }
+    if (it->second < 0 || it->second >= slots) {
+      *msg = std::string("role ") + nm + " index " +
+             std::to_string(it->second) + " out of range";
+      return false;
+    }
     *out = it->second;
     return true;
   };
-  if (!need(m1, "q0", &p->a3_a1_i_q0) || !need(m1, "q1", &p->a3_a1_i_q1) ||
-      !need(m1, "qk_a", &p->a3_a1_i_qka)) {
+  auto need = [&](const std::map<std::string, int>& m, int slots,
+                  const char* nm, int* out) {
+    return role(m, slots, nm, out, true);
+  };
+  auto opt = [&](const std::map<std::string, int>& m, int slots,
+                 const char* nm, int* out) {
+    return role(m, slots, nm, out, false);
+  };
+  if (!need(m1, s1, "q0", &p->a3_a1_i_q0) ||
+      !need(m1, s1, "q1", &p->a3_a1_i_q1) ||
+      !need(m1, s1, "qk_a", &p->a3_a1_i_qka)) {
     *msg = "A1 roles (q0/q1/qk_a)";
     return false;
   }
-  auto opt = [](const std::map<std::string, int>& m, const char* nm) {
-    auto it = m.find(nm);
-    return it == m.end() ? -1 : it->second;
-  };
-  p->a3_a1_i_k = opt(m1, "k");
-  p->a3_a1_i_qtab = opt(m1, "qtab");
-  p->a3_a1_i_ktab = opt(m1, "ktab");
-  p->a3_a1_i_kn = opt(m1, "kn");
+  if (!opt(m1, s1, "k", &p->a3_a1_i_k) ||
+      !opt(m1, s1, "qtab", &p->a3_a1_i_qtab) ||
+      !opt(m1, s1, "ktab", &p->a3_a1_i_ktab) ||
+      !opt(m1, s1, "kn", &p->a3_a1_i_kn) ||
+      !opt(m1, s1, "scales", &p->a3_a1_i_scales) ||
+      !opt(m1, s1, "qn", &p->a3_a1_i_qn) ||
+      !opt(m1, s1, "sk", &p->a3_a1_i_sk) ||
+      !opt(m1, s1, "params_qk", &p->a3_a1_i_pqk))
+    return false;
   p->a3_kn_from_p = (p->a3_p_i_kn >= 0 && p->a3_a1_i_k < 0);
   if (!p->a3_kn_from_p && p->a3_a1_i_kn < 0) {
     *msg = "no kn source (neither P'.kn nor A1.kn)";
@@ -2642,44 +2920,40 @@ static bool A3BindA1A2(FdPlan* p, const std::string& a1dir, const std::string& a
     *msg = "P' has kn but no ktab";
     return false;
   }
-  auto its = m1.find("scales");
-  p->a3_a1_i_scales = its == m1.end() ? -1 : its->second;
-  auto itq = m1.find("qn");
-  p->a3_a1_i_qn = itq == m1.end() ? -1 : itq->second;
-  auto itsk = m1.find("sk");
-  p->a3_a1_i_sk = itsk == m1.end() ? -1 : itsk->second;
-  auto itpk = m1.find("params_qk");
-  p->a3_a1_i_pqk = itpk == m1.end() ? -1 : itpk->second;
-  if (!need(m2, "c_qk", &p->a3_a2_i_cqk) || !need(m2, "params_qk", &p->a3_a2_i_pqk) ||
-      !need(m2, "scores", &p->a3_a2_i_scores) || !need(m2, "sm_param", &p->a3_a2_i_sm) ||
-      !need(m2, "probs_i8", &p->a3_a2_i_probs) || !need(m2, "a_pv", &p->a3_a2_i_apv) ||
-      !need(m2, "c_pv", &p->a3_a2_i_cpv) || !need(m2, "params_pv", &p->a3_a2_i_ppv) ||
-      !need(m2, "sv", &p->a3_a2_i_sv) ||
-      !need(m2, "qk_a", &p->a3_a2_i_qka) ||
-      !need(m2, "qk_b", &p->a3_a2_i_qkb) || !need(m2, "pv_b", &p->a3_a2_i_pvb)) {
+  if (!need(m2, s2, "c_qk", &p->a3_a2_i_cqk) ||
+      !need(m2, s2, "params_qk", &p->a3_a2_i_pqk) ||
+      !need(m2, s2, "scores", &p->a3_a2_i_scores) ||
+      !need(m2, s2, "sm_param", &p->a3_a2_i_sm) ||
+      !need(m2, s2, "probs_i8", &p->a3_a2_i_probs) ||
+      !need(m2, s2, "a_pv", &p->a3_a2_i_apv) ||
+      !need(m2, s2, "c_pv", &p->a3_a2_i_cpv) ||
+      !need(m2, s2, "params_pv", &p->a3_a2_i_ppv) ||
+      !need(m2, s2, "sv", &p->a3_a2_i_sv) ||
+      !need(m2, s2, "qk_a", &p->a3_a2_i_qka) ||
+      !need(m2, s2, "qk_b", &p->a3_a2_i_qkb) ||
+      !need(m2, s2, "pv_b", &p->a3_a2_i_pvb)) {
     *msg = "A2 roles";
     return false;
   }
   {
-    auto ita = m2.find("attn");   // a2qk4a: single contiguous [lo|hi] output
-    if (ita != m2.end()) {
-      p->a3_a2_i_alo = ita->second;
+    int attn = -1, attn_lo = -1;
+    if (!opt(m2, s2, "attn", &attn) || !opt(m2, s2, "attn_lo", &attn_lo) ||
+        !opt(m2, s2, "attn_hi", &p->a3_a2_i_ahi) ||
+        !opt(m2, s2, "c_pv_hi", &p->a3_a2_i_cpvhi))
+      return false;
+    if (attn >= 0) {  // a2qk4a: single contiguous [lo|hi] output
+      p->a3_a2_i_alo = attn;
       p->a3_att_direct = true;
     } else {
-      auto itl = m2.find("attn_lo");
-      if (itl == m2.end()) { *msg = "A2 attn/attn_lo missing"; return false; }
-      p->a3_a2_i_alo = itl->second;
+      if (attn_lo < 0) { *msg = "A2 attn/attn_lo missing"; return false; }
+      p->a3_a2_i_alo = attn_lo;
       p->a3_att_direct = false;
     }
-    auto ith = m2.find("attn_hi");
-    p->a3_a2_i_ahi = ith == m2.end() ? -1 : ith->second;
     if (!p->a3_att_direct && p->a3_a2_i_ahi < 0) {
       *msg = "A2 attn_hi missing";
       return false;
     }
   }
-  auto itc = m2.find("c_pv_hi");
-  p->a3_a2_i_cpvhi = itc == m2.end() ? -1 : itc->second;
   // rope/qknorm tables: [nlay][A3_NPOS][qtab 2048 | ktab 2048]
   const std::string tp =
       A3ExpandHome(A3EnvStr("FLAGOS_S600_A3_QKTAB", mdir + "/qktab.bin"));
@@ -2795,7 +3069,7 @@ static void A3Smoke(FdPlan* p, bool fixture) {
   fprintf(stderr, "FD_A3_SMOKE: start (h_norm fixture: %s) dir=%s layout=%d ro=%s\n",
           have_h ? "ok" : "MISSING", sdir.c_str(), p->a3_p_layout,
           p->a3_p_ro_static ? "static" : "dynamic");
-  (void)std::system(("mkdir -p " + sdir).c_str());
+  std::filesystem::create_directories(sdir);
   // S1: L0 quant (NEON) correctness + timing
   if (have_h) {
     std::vector<int8_t> A(3 * 1024, 0);
@@ -2865,7 +3139,7 @@ static void A3Smoke(FdPlan* p, bool fixture) {
     const int nlay = p->a3_nlayers;
     uint8_t* sh = static_cast<uint8_t*>(p->a3_shared);
     const std::string d4 = sdir + "/s4";
-    (void)std::system(("mkdir -p " + d4).c_str());
+    std::filesystem::create_directories(d4);
     std::vector<uint16_t> hn(1024), x(1024), att(2048), tmp(1024), x2(1024);
     double p_sum = 0, q_sum = 0, t_sum[3] = {0, 0, 0};
     double q4_sum = 0;
@@ -2974,7 +3248,7 @@ static void A3Smoke(FdPlan* p, bool fixture) {
                        rfile(fixdir + "/b_13_pv_b.bin", a2pv, 196608);
     if (okfix) {
       double us = 0.0;
-      A3PreA2Inval(p, l);
+      (void)A3PreA2Inval(p, l);
       A3Run(&p->a3_a2, l, &us);
       write_file(sdir + "/a2fix_attn_lo.bin", p->a3_a2.devs[l][p->a3_a2_i_alo], 2048);
       write_file(sdir + "/a2fix_attn_hi.bin", p->a3_a2.devs[l][p->a3_a2_i_ahi], 2048);
@@ -2986,9 +3260,9 @@ static void A3Smoke(FdPlan* p, bool fixture) {
       if (rfile(kvfile, kv.data(), kv.size())) {
         const unsigned long long tw0 = A2taNow();
         for (int t = 0; t < 24; ++t)
-          A3HostAttnWriteRaw(p, l, t, &kv[t * 4096], &kv[t * 4096 + 2048]);
+          (void)A3HostAttnWriteRaw(p, l, t, &kv[t * 4096], &kv[t * 4096 + 2048]);
         const double w_us = static_cast<double>(A2taNow() - tw0) / 1000.0;
-        A3PreA2Inval(p, l);
+        (void)A3PreA2Inval(p, l);
         write_file(sdir + "/a2fd_qk_b.bin", a2qk, 163840);
         write_file(sdir + "/a2fd_pv_b.bin", a2pv, 196608);
         write_file(sdir + "/a2fd_sm.bin", a2sm, 16384);
@@ -3028,7 +3302,7 @@ static void A3Smoke(FdPlan* p, bool fixture) {
         write_file(sdir + "/a1_qk_a.bin", p->a3_a1.devs[0][p->a3_a1_i_qka], 4096);
         if (p->a3_a1_i_kn >= 0)
           write_file(sdir + "/a1_kn.bin", p->a3_a1.devs[0][p->a3_a1_i_kn], 2048);
-        A3WriteParamsQK(p, 0);
+        (void)A3WriteParamsQK(p, 0);
         write_file(sdir + "/a2_params_qk.bin", p->a3_a2.devs[0][p->a3_a2_i_pqk], 16384);
         if (p->a3_a1_i_scales >= 0)
           write_file(sdir + "/a1_scales.bin", p->a3_a1.devs[0][p->a3_a1_i_scales], 16384);
@@ -3047,7 +3321,7 @@ static void A3Smoke(FdPlan* p, bool fixture) {
       p->a3_nlayers > 1) {
     const int nlay = p->a3_nlayers;
     const std::string d6 = sdir + "/s6";
-    (void)std::system(("mkdir -p " + d6).c_str());
+    std::filesystem::create_directories(d6);
     uint8_t* sh6 = static_cast<uint8_t*>(p->a3_shared);
     std::vector<uint16_t> x2(1024), hnw(1024), tmp(1024);
     for (int i = 0; i < 8; ++i) p->a3_task_ns[i] = 0;
@@ -3078,7 +3352,8 @@ static void A3Smoke(FdPlan* p, bool fixture) {
             std::fclose(f);
             if (got == kv.size()) {
               for (int t = 0; t < 23; ++t)
-                A3HostAttnWriteRaw(p, l, t, &kv[t * 4096], &kv[t * 4096 + 2048]);
+                (void)A3HostAttnWriteRaw(p, l, t, &kv[t * 4096],
+                                         &kv[t * 4096 + 2048]);
             } else {
               fprintf(stderr, "FD_A3_SMOKE: S6 short kv %s\n", kp);
             }
@@ -3086,7 +3361,12 @@ static void A3Smoke(FdPlan* p, bool fixture) {
             fprintf(stderr, "FD_A3_SMOKE: S6 missing %s\n", kp);
           }
         }
-        A3RunLayer(p, l, true, pos);
+        std::string lerr;
+        if (!A3RunLayer(p, l, true, pos, &lerr)) {
+          fprintf(stderr, "FD_A3_SMOKE: S6 layer %d failed: %s\n", l,
+                  lerr.c_str());
+          break;
+        }
         std::memcpy(x2.data(), sh6 + kA3ShX, 2048);
         std::memcpy(hnw.data(), sh6 + kA3ShHn, 2048);
         p->a3_hnorm = hnw;
@@ -3132,9 +3412,15 @@ static void A3Smoke(FdPlan* p, bool fixture) {
 
 static void FdInitA3(FdPlan* p) {
   if (!A3EnvOn("FLAGOS_S600_A3", false)) return;
+  auto fail = [&](const std::string& msg) {
+    fprintf(stderr, "FD_A3: ERROR: %s\n", msg.c_str());
+    A3Teardown(p);
+    p->a3_failed = true;
+    p->a3_error = msg;
+  };
   void* lib = LibraryHandle();
   if (lib == nullptr) {
-    fprintf(stderr, "FD_A3: disabled (libs600ops not loaded)\n");
+    fail("libs600ops not loaded");
     return;
   }
   g_a3_alloc = reinterpret_cast<Ai8AllocFn>(dlsym(lib, "hb_bpu_mem_alloc"));
@@ -3142,12 +3428,16 @@ static void FdInitA3(FdPlan* p) {
   p->a3_sym_flush = dlsym(lib, "hb_bpu_mem_cache_flush");
   p->a3_cache_a2in = A3EnvStr("FLAGOS_S600_A3_CACHE_A2IN", "0") == "1";
   if (g_a3_alloc == nullptr || g_a3_free == nullptr) {
-    fprintf(stderr, "FD_A3: disabled (no hb_bpu_mem_alloc/free)\n");
+    fail("missing hb_bpu_mem_alloc/free");
     return;
   }
   const int env_nl = std::atoi(A3EnvStr("FLAGOS_S600_A3_NLAYERS", "0").c_str());
   const int nlay = std::min(p->n_layers, env_nl > 0 ? env_nl : p->n_layers);
   p->a3_nlayers = nlay;
+  if (p->a3_cache_a2in && p->a3_sym_flush == nullptr) {
+    fail("FLAGOS_S600_A3_CACHE_A2IN=1 requires hb_bpu_mem_cache_flush");
+    return;
+  }
   // Debug-only knobs (see docs/vendors/bpu/s600_a3_decode.md): _LOAD=fixture,
   // _FIX, _NLAYERS, _RO, _CACHE_A2IN, _SMOKE*, _MEMPROBE.  Production runs with
   // none of them set.
@@ -3240,6 +3530,7 @@ static void FdInitA3(FdPlan* p) {
               "  weights root       : %s  (FLAGOS_S600_A3_WEIGHTS; subdirs w2/ qkv/ norm/)\n"
               "  overrides          : FLAGOS_S600_A3_{P_DIR,A1_DIR,A2_DIR,T1_DIR,T2_DIR,T3_DIR,QKTAB,SK,SV,W2_DIR,QKV_WEIGHTS,NORM_WEIGHTS}\n",
               miss.c_str(), models.c_str(), weights_root.c_str());
+      fail("incomplete A3 model package / weights:\n" + miss);
       return;
     }
   }
@@ -3258,17 +3549,20 @@ static void FdInitA3(FdPlan* p) {
   p->a3_hidden.assign(1024, 0);
   p->a3_shared = reinterpret_cast<void*>(g_a3_alloc(kA3ShBytes, 0));
   if (p->a3_shared == nullptr) {
-    fprintf(stderr, "FD_A3: shared alloc failed\n");
+    fail("A3 shared activation alloc failed");
     return;
   }
   std::memset(p->a3_shared, 0, kA3ShBytes);
   std::string err;
   if (!A3LoadTask(pdir, nlay, &p->a3_p, &err, 1)) {
-    fprintf(stderr, "FD_A3: P' load %s failed: %s\n", pdir.c_str(), err.c_str());
-  } else if (!A3InitPLayout(p, pdir, &err)) {
-    fprintf(stderr, "FD_A3: P' layout %s failed: %s\n", pdir.c_str(), err.c_str());
-    A3FreeTask(&p->a3_p);
-  } else {
+    fail("P' task load failed (" + pdir + "): " + err);
+    return;
+  }
+  if (!A3InitPLayout(p, pdir, &err)) {
+    fail("P' task bind failed (" + pdir + "): " + err);
+    return;
+  }
+  {
     const std::string romode = A3EnvStr("FLAGOS_S600_A3_RO", "auto");
     p->a3_p_ro_static = (p->a3_p_layout == 1);
     if (romode == "static") p->a3_p_ro_static = 1;
@@ -3276,12 +3570,36 @@ static void FdInitA3(FdPlan* p) {
   }
   if (!adir.empty() && !A3LoadTask(adir, nlay, &p->a3_a, &err))
     fprintf(stderr, "FD_A3: A' load %s failed: %s (placeholder)\n", adir.c_str(), err.c_str());
-  if (!A3LoadTask(t1dir, nlay, &p->a3_t1, &err, 4))
-    fprintf(stderr, "FD_A3: T1 load %s failed: %s\n", t1dir.c_str(), err.c_str());
-  if (!A3LoadTask(t2dir, nlay, &p->a3_t2, &err, 5))
-    fprintf(stderr, "FD_A3: T2 load %s failed: %s\n", t2dir.c_str(), err.c_str());
-  if (!A3LoadTask(t3dir, nlay, &p->a3_t3, &err, 6))
-    fprintf(stderr, "FD_A3: T3 load %s failed: %s\n", t3dir.c_str(), err.c_str());
+  if (!A3LoadTask(t1dir, nlay, &p->a3_t1, &err, 4)) {
+    fail("T1 task load failed (" + t1dir + "): " + err);
+    return;
+  }
+  if (!A3LoadTask(t2dir, nlay, &p->a3_t2, &err, 5)) {
+    fail("T2 task load failed (" + t2dir + "): " + err);
+    return;
+  }
+  if (!A3LoadTask(t3dir, nlay, &p->a3_t3, &err, 6)) {
+    fail("T3 task load failed (" + t3dir + "): " + err);
+    return;
+  }
+  // The T-chain connector wiring and weight loaders use fixed buffer indices
+  // from the Qwen3-0.6B model contract; reject truncated task tables before
+  // touching any of those slots.
+  if (p->a3_t1.loaded && p->a3_t1.slots < 14) {
+    fail("T1 task has too few slots (" + std::to_string(p->a3_t1.slots) +
+         " < 14)");
+    return;
+  }
+  if (p->a3_t2.loaded && p->a3_t2.slots < 26) {
+    fail("T2 task has too few slots (" + std::to_string(p->a3_t2.slots) +
+         " < 26)");
+    return;
+  }
+  if (p->a3_t3.loaded && p->a3_t3.slots < 23) {
+    fail("T3 task has too few slots (" + std::to_string(p->a3_t3.slots) +
+         " < 23)");
+    return;
+  }
   // shared connector wiring (all layers share one activation set)
   uint8_t* sh = static_cast<uint8_t*>(p->a3_shared);
   for (int l = 0; l < nlay; ++l) {
@@ -3306,20 +3624,36 @@ static void FdInitA3(FdPlan* p) {
   // weights
   int np = 0;
   std::string wmsg = "(not loaded)";
+  std::string wfail;
   if (p->a3_p.loaded) {
-    if (load_fix) {
-      // P' always uses real QKV weights when available
+    if (!A3LoadPWeights(p, nlay, qdir, &np, &wfail)) {
+      fail("P' weight load failed (" + wfail + ")");
+      return;
     }
-    A3LoadPWeights(p, nlay, qdir, &np);
   }
   if (p->a3_t1.loaded || p->a3_t2.loaded || p->a3_t3.loaded) {
     if (load_fix) {
-      A3LoadTFix(p, nlay, fix);
-      A3CopyFileToDev(fix + "/a3_t1/in_2.bin", sh + kA3ShX, 2048);
-      A3CopyFileToDev(fix + "/a3_t1/in_13.bin", sh + kA3ShAtt, 4096);
+      bool fix_ok = A3LoadTFix(p, nlay, fix, &wfail);
+      if (fix_ok && !A3CopyFileToDev(fix + "/a3_t1/in_2.bin", sh + kA3ShX,
+                                     2048)) {
+        wfail = fix + "/a3_t1/in_2.bin";
+        fix_ok = false;
+      }
+      if (fix_ok && !A3CopyFileToDev(fix + "/a3_t1/in_13.bin", sh + kA3ShAtt,
+                                     4096)) {
+        wfail = fix + "/a3_t1/in_13.bin";
+        fix_ok = false;
+      }
+      if (!fix_ok) {
+        fail("T fixture weight load failed (" + wfail + ")");
+        return;
+      }
       wmsg = "fixture";
     } else {
-      A3LoadTWeightsReal(p, nlay, wdir, ndir, &wmsg);
+      if (!A3LoadTWeightsReal(p, nlay, wdir, ndir, &wmsg, &wfail)) {
+        fail("T1/T2/T3 weight load failed (" + wfail + "; " + wmsg + ")");
+        return;
+      }
     }
   }
   // ---- split A' (A1 + A2 QK4) ----
@@ -3327,18 +3661,19 @@ static void FdInitA3(FdPlan* p) {
   if (a1a2_on && p->a3_p.loaded &&
       p->a3_t1.loaded && p->a3_t2.loaded && p->a3_t3.loaded) {
     std::string err1;
-    if (!A3LoadTask(a1dir, nlay, &p->a3_a1, &err1, 2))
-      fprintf(stderr, "FD_A3: A1 load %s failed: %s\n", a1dir.c_str(), err1.c_str());
-    if (!A3LoadTask(a2dir, nlay, &p->a3_a2, &err1, 3))
-      fprintf(stderr, "FD_A3: A2 load %s failed: %s\n", a2dir.c_str(), err1.c_str());
-    if (p->a3_a1.loaded && p->a3_a2.loaded &&
-        A3BindA1A2(p, a1dir, a2dir, models, nlay, &a12msg)) {
-      p->a3_wired = true;
-    } else {
-      fprintf(stderr, "FD_A3: A1/A2 bind failed: %s\n", a12msg.c_str());
-      A3FreeTask(&p->a3_a1);
-      A3FreeTask(&p->a3_a2);
+    if (!A3LoadTask(a1dir, nlay, &p->a3_a1, &err1, 2)) {
+      fail("A1 task load failed (" + a1dir + "): " + err1);
+      return;
     }
+    if (!A3LoadTask(a2dir, nlay, &p->a3_a2, &err1, 3)) {
+      fail("A2 task load failed (" + a2dir + "): " + err1);
+      return;
+    }
+    if (!A3BindA1A2(p, a1dir, a2dir, models, nlay, &a12msg)) {
+      fail("A1/A2 task bind failed: " + a12msg);
+      return;
+    }
+    p->a3_wired = true;
   }
   p->a3_enabled = true;
   if (p->a3_wired && A3EnvStr("FLAGOS_S600_A3_ASYNC", "1") != "0") {
@@ -3381,7 +3716,7 @@ static void FdInitA3(FdPlan* p) {
     fprintf(stderr, "FD_A3: async=1%s (kn from %s)\n",
             p->a3_kn_from_p ? " pathA(ev-p)" : " legacy",
             p->a3_kn_from_p ? "P'" : "A1");
-  if (A3FreeF16Default()) {
+  if (p->a3_wired && A3FreeF16Default()) {
     p->a3_free_f16 = true;
     for (int l = 0; l < p->n_layers; ++l) {
       FdLayer& L = p->layers[l];
@@ -3627,7 +3962,9 @@ FdPlan* FdCreate(std::vector<at::Tensor> const& flat,
     FdInitTaskA(p);
   }
   FdInitA3(p);
-  p->a3_free_f16 = a3_free && p->a3_enabled;
+  // Reflect what the caller passed: when free16 is on the f16 layer weights
+  // are absent even if A3 setup later fails, so nothing may fall back to them.
+  p->a3_free_f16 = a3_free;
   return p;
 }
 
@@ -3656,35 +3993,7 @@ void FdGetStats(FdPlan* p, unsigned long long out[5]) {
 int FdPosition(FdPlan* p) { return p ? p->position : 0; }
 void FdDestroy(FdPlan* p) {
   if (!p) return;
-  if (p->a3_shared != nullptr || p->a3_p.loaded || p->a3_t1.loaded ||
-      p->a3_t2.loaded || p->a3_t3.loaded || p->a3_a.loaded ||
-      p->a3_a1.loaded || p->a3_a2.loaded || p->a3_qktab_dev != nullptr ||
-      p->a3_stream != nullptr || p->a3_ev_p != nullptr) {
-    if (p->a3_stream != nullptr) SuperStreamSync(p->a3_stream);
-    if (p->a3_ev_p != nullptr) {
-      SuperEventDestroy(p->a3_ev_p);
-      p->a3_ev_p = nullptr;
-    }
-    if (p->a3_stream != nullptr) {
-      SuperStreamDestroy(p->a3_stream);
-      p->a3_stream = nullptr;
-    }
-    A3FreeTask(&p->a3_p);
-    A3FreeTask(&p->a3_a);
-    A3FreeTask(&p->a3_t1);
-    A3FreeTask(&p->a3_t2);
-    A3FreeTask(&p->a3_t3);
-    A3FreeTask(&p->a3_a1);
-    A3FreeTask(&p->a3_a2);
-    if (p->a3_qktab_dev != nullptr && g_a3_free != nullptr)
-      g_a3_free(reinterpret_cast<uint64_t>(p->a3_qktab_dev));
-    p->a3_qktab_dev = nullptr;
-    if (p->a3_shared != nullptr && g_a3_free != nullptr)
-      g_a3_free(reinterpret_cast<uint64_t>(p->a3_shared));
-    p->a3_shared = nullptr;
-    p->a3_enabled = false;
-    p->a3_wired = false;
-  }
+  A3Teardown(p);
   if (p->pf_sep16 != nullptr && LibraryHandle() != nullptr) {
     using DestroyFn = void (*)(void*);
     auto destroy = reinterpret_cast<DestroyFn>(
@@ -3757,13 +4066,17 @@ void FdDestroy(FdPlan* p) {
 // ---- Full A3 decode step: embed -> L0 quant -> nlay x (P'->A1->host->A2->T1->T2->T3)
 //      -> lm_head -> argmax ----
 static int64_t FdDecodeA3(FdPlan* p, const at::Tensor& token_ids) {
-  TORCH_CHECK(p != nullptr, "fd decode: null plan");
-  std::lock_guard<std::mutex> lock(g_fd_mu);
+  // FdDecode holds g_fd_mu through the failure check and the whole step.
   const auto t_all0 = std::chrono::steady_clock::now();
   TORCH_CHECK(p->position >= 0 && p->position < p->max_seq,
               "fd decode: position out of range");
+  TORCH_CHECK(p->position < A3_NPOS,
+              "fd decode(A3): position ", p->position,
+              " is out of range; A3 supports positions [0, ", A3_NPOS,
+              ") (64 tokens) regardless of max_seq; reset or use a shorter context");
   const int pos = p->position;
   uint8_t* sh = static_cast<uint8_t*>(p->a3_shared);
+  TORCH_CHECK(sh != nullptr, "fd decode(A3): A3 shared buffers are missing");
   for (int i = 0; i < 8; ++i) p->a3_task_ns[i] = 0;
   const auto& first = p->layers[0];
   at::Tensor ids = token_ids.scalar_type() == at::kLong
@@ -3806,8 +4119,13 @@ static int64_t FdDecodeA3(FdPlan* p, const at::Tensor& token_ids) {
   unsigned long long tq = A2taNow();
   A3QuantHidden(p, 0);
   p->a3_task_ns[7] += A2taNow() - tq;
+  std::string a3err;
   for (int l = 0; l < p->a3_nlayers; ++l) {
-    A3RunLayer(p, l, true, pos);
+    if (!A3RunLayer(p, l, true, pos, &a3err)) {
+      p->a3_failed = true;
+      p->a3_error = a3err;
+      TORCH_CHECK(false, "fd decode(A3): ", a3err);
+    }
     if (l + 1 < p->a3_nlayers) {
       std::memcpy(p->a3_hnorm.data(), sh + kA3ShHn, 2048);
       tq = A2taNow();
@@ -3862,6 +4180,11 @@ static int64_t FdDecodeA3(FdPlan* p, const at::Tensor& token_ids) {
 }
 int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
   TORCH_CHECK(p != nullptr, "fd decode: null plan");
+  std::lock_guard<std::mutex> lock(g_fd_mu);
+  if (p->a3_failed) {
+    TORCH_CHECK(false, "fd decode(A3): A3 is unavailable after setup/execution "
+                       "failure: ", p->a3_error);
+  }
   if (p->a3_enabled && p->a3_wired) {
     return FdDecodeA3(p, token_ids);
   }
@@ -3873,11 +4196,10 @@ int64_t FdDecode(FdPlan* p, const at::Tensor& token_ids) {
   }
   if (p->a3_free_f16) {
     TORCH_CHECK(false,
-                "FD_A3: FLAGOS_S600_A3_FREE_F16=1 released the f16 layer weights; "
-                "decode is unavailable until Task-A' is wired (smoke via "
-                "FLAGOS_S600_A3_SMOKE=1)");
+                "FD_A3: FLAGOS_S600_A3_FREE_F16 dropped the f16 layer weights "
+                "but the A3 decode path is not available: ",
+                p->a3_error.empty() ? "Task-A' is not wired" : p->a3_error);
   }
-  std::lock_guard<std::mutex> lock(g_fd_mu);
   const char* senv = std::getenv("FLAGOS_S600_FD_STATS");
   const bool stats = senv != nullptr && std::strcmp(senv, "0") != 0;
   const auto t_all0 = std::chrono::steady_clock::now();
@@ -4412,6 +4734,8 @@ void FdPrefillStats(FdPlan* p, unsigned long long out[8]) {
 int64_t FdPrefill(FdPlan* p, const at::Tensor& ids16) {
   TORCH_CHECK(p != nullptr, "fd prefill: null plan");
   std::lock_guard<std::mutex> lock(g_fd_mu);
+  TORCH_CHECK(!p->a3_failed && !p->a3_free_f16 && !p->a3_wired,
+              "fd prefill: A3 is decode-only; feed prompt tokens through decode");
   const char* pfenv = std::getenv("FLAGOS_S600_FD_STATS");
   const bool pfstats = pfenv != nullptr && std::strcmp(pfenv, "0") != 0;
   const char* spenv = std::getenv("FLAGOS_S600_FD_SPLIT");

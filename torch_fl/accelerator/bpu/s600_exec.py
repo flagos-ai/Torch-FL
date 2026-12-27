@@ -36,19 +36,37 @@ C++ slot allocation + TAE multi-core batch are planned on top of it.
 
 from __future__ import annotations
 
-import math
 import os
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import torch
-import torch.nn.functional as F
 
 import torch_fl
 
 from .s600_plan import ArgSlot, BufferSlot, S600Plan, Task
 
 __all__ = ["Qwen3DecodeExecutor"]
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    """Parse a boolean FLAGOS_* environment variable ("" = default)."""
+    value = os.environ.get(name, "")
+    if value == "":
+        return default
+    return value != "0"
+
+
+def _a3_free16_enabled() -> bool:
+    """Whether build_full_device should drop f16 weights for the A3 path.
+
+    ``FLAGOS_S600_A3_FREE_F16`` defaults to on only while A3 is enabled; with
+    A3 off it is ignored so the legacy FD path always receives the real f16
+    weights and KV cache even if the variable is left set in the environment.
+    """
+    if not _env_flag("FLAGOS_S600_A3", False):
+        return False
+    return _env_flag("FLAGOS_S600_A3_FREE_F16", True)
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -80,7 +98,7 @@ class Qwen3DecodeExecutor:
             getattr(
                 model.model.layers[0].self_attn,
                 "scaling",
-                self.head_dim ** -0.5,
+                self.head_dim**-0.5,
             )
         )
         self.use_bmm_f16 = False
@@ -89,21 +107,34 @@ class Qwen3DecodeExecutor:
             if avail is not None:
                 self.use_bmm_f16 = bool(avail())
         self.use_pv_f32 = False
-        if self.use_bmm_f16 and os.environ.get("FLAGOS_S600_BMM_F16_PV_F32", "0") != "0":
+        if (
+            self.use_bmm_f16
+            and os.environ.get("FLAGOS_S600_BMM_F16_PV_F32", "0") != "0"
+        ):
             avail32 = getattr(torch_fl._C, "_s600_tae_bmm_f16_pv_f32_available", None)
             if avail32 is not None:
                 self.use_pv_f32 = bool(avail32())
         self.use_bmm_f16_async = False
-        if (self.use_bmm_f16 and not self.use_pv_f32
-                and os.environ.get("FLAGOS_S600_BMM_F16_ASYNC", "0") != "0"):
-            avail_async = getattr(torch_fl._C, "_s600_tae_bmm_f16_async_available", None)
+        if (
+            self.use_bmm_f16
+            and not self.use_pv_f32
+            and os.environ.get("FLAGOS_S600_BMM_F16_ASYNC", "0") != "0"
+        ):
+            avail_async = getattr(
+                torch_fl._C, "_s600_tae_bmm_f16_async_available", None
+            )
             if avail_async is not None:
                 self.use_bmm_f16_async = bool(avail_async())
-        self._runtime_reset_pending = os.environ.get("FLAGOS_S600_RUNTIME_RESET", "1") != "0"
+        self._runtime_reset_pending = (
+            os.environ.get("FLAGOS_S600_RUNTIME_RESET", "1") != "0"
+        )
         self.position = 0
         self.last_token: Optional[int] = None
         self._last_logits_cpu: Optional[torch.Tensor] = None
-        self.profile_enabled = os.environ.get("FLAGOS_S600_PROFILE", "0") not in ("", "0")
+        self.profile_enabled = os.environ.get("FLAGOS_S600_PROFILE", "0") not in (
+            "",
+            "0",
+        )
         self._fd_plan = None
         self.last_timings: Dict[str, float] = {}
         self.last_sub_timings: Dict[str, float] = {}
@@ -131,7 +162,8 @@ class Qwen3DecodeExecutor:
             and qk_avail()
         )
         self.use_fuse_attn = bool(
-            self.use_bmm_f16 and not self.use_pv_f32
+            self.use_bmm_f16
+            and not self.use_pv_f32
             and not self.use_bmm_f16_async
             and os.environ.get("FLAGOS_S600_FUSE_ATTN", "1") != "0"
             and getattr(torch_fl._C, "_s600_attn_f16_out", None) is not None
@@ -163,17 +195,20 @@ class Qwen3DecodeExecutor:
         self.dynamic_slots: Dict[int, torch.Tensor] = {}
         next_arg = 0
 
-        def add_buf(name: str, kind: str, shape, dtype: str = "f16",
-                    static: bool = True) -> int:
+        def add_buf(
+            name: str, kind: str, shape, dtype: str = "f16", static: bool = True
+        ) -> int:
             bid = len(plan.buffers)
             plan.add_buffer(
                 BufferSlot(id=bid, kind=kind, shape=tuple(shape), dtype=dtype)
             )
             self.slot_by_name[name] = bid
             if static:
-                dt = {"f16": torch.float16, "f32": torch.float32, "i64": torch.int64}.get(
-                    dtype, torch.float16
-                )
+                dt = {
+                    "f16": torch.float16,
+                    "f32": torch.float32,
+                    "i64": torch.int64,
+                }.get(dtype, torch.float16)
                 self.static_buffers[bid] = torch.empty(
                     tuple(shape), dtype=dt, device=self.device
                 )
@@ -190,7 +225,9 @@ class Qwen3DecodeExecutor:
                     dtype="f16",
                 )
             )
-            plan.argslots.append(ArgSlot(name=name, kind="tensor", dtype="f16", index=next_arg))
+            plan.argslots.append(
+                ArgSlot(name=name, kind="tensor", dtype="f16", index=next_arg)
+            )
             next_arg += 1
             self.weight_slots[name] = bid
             self.weight_tensors[bid] = tensor
@@ -240,17 +277,36 @@ class Qwen3DecodeExecutor:
         s_tok = add_buf("token", "input", (1, 1), dtype="i64")
         # dynamic slots (last dim depends on kv_len)
         s_scores = add_buf(
-            "scores", "activation",
-            (1, self.n_heads, 1, self.max_seq), dtype="f32", static=False,
+            "scores",
+            "activation",
+            (1, self.n_heads, 1, self.max_seq),
+            dtype="f32",
+            static=False,
         )
         s_probs = add_buf(
-            "probs", "activation",
-            (1, self.n_heads, 1, self.max_seq), dtype="f32", static=False,
+            "probs",
+            "activation",
+            (1, self.n_heads, 1, self.max_seq),
+            dtype="f32",
+            static=False,
         )
         self.slots = dict(
-            hidden=s_hidden, norm=s_norm, q=s_q, k=s_k, v=s_v, qn=s_qn, kn=s_kn,
-            attn=s_attn, proj=s_proj, gate=s_gate, up=s_up, mlp=s_mlp,
-            logits=s_logits, token=s_tok, scores=s_scores, probs=s_probs,
+            hidden=s_hidden,
+            norm=s_norm,
+            q=s_q,
+            k=s_k,
+            v=s_v,
+            qn=s_qn,
+            kn=s_kn,
+            attn=s_attn,
+            proj=s_proj,
+            gate=s_gate,
+            up=s_up,
+            mlp=s_mlp,
+            logits=s_logits,
+            token=s_tok,
+            scores=s_scores,
+            probs=s_probs,
         )
 
         # --- bind all model parameters as weight slots / ArgSlots ---
@@ -276,28 +332,63 @@ class Qwen3DecodeExecutor:
         task("embedding", "host_embedding", (s_tok,), (s_hidden,))
 
         if self.use_add_rmsnorm:
-            task("rmsnorm", "s600.rmsnorm", (s_hidden, w("model.layers.0.input_layernorm.weight")),
-                 (s_norm,), self.eps, 0, "input")
+            task(
+                "rmsnorm",
+                "s600.rmsnorm",
+                (s_hidden, w("model.layers.0.input_layernorm.weight")),
+                (s_norm,),
+                self.eps,
+                0,
+                "input",
+            )
         for lay in range(self.n_layers):
             pre = f"model.layers.{lay}."
             if not self.use_add_rmsnorm:
-                task("rmsnorm", "s600.rmsnorm", (s_hidden, w(pre + "input_layernorm.weight")),
-                     (s_norm,), self.eps, lay, "input")
-            task("linear_batch", "tae_mm_batch",
-                 (s_norm,
-                  w(pre + "self_attn.q_proj.weight"),
-                  w(pre + "self_attn.k_proj.weight"),
-                  w(pre + "self_attn.v_proj.weight")),
-                 (s_q, s_k, s_v), lay, "qkv")
+                task(
+                    "rmsnorm",
+                    "s600.rmsnorm",
+                    (s_hidden, w(pre + "input_layernorm.weight")),
+                    (s_norm,),
+                    self.eps,
+                    lay,
+                    "input",
+                )
+            task(
+                "linear_batch",
+                "tae_mm_batch",
+                (
+                    s_norm,
+                    w(pre + "self_attn.q_proj.weight"),
+                    w(pre + "self_attn.k_proj.weight"),
+                    w(pre + "self_attn.v_proj.weight"),
+                ),
+                (s_q, s_k, s_v),
+                lay,
+                "qkv",
+            )
             if self.use_qknorm:
                 task("qknorm", "s600.qknorm", (s_q,), (s_qn,), self.eps, lay, "q")
                 task("qknorm", "s600.qknorm", (s_k,), (s_kn,), self.eps, lay, "k")
                 q_attn, k_kv = s_qn, s_kn
             else:
-                task("rmsnorm", "s600.rmsnorm", (s_q, w(pre + "self_attn.q_norm.weight")),
-                     (s_qn,), self.eps, lay, "q_norm")
-                task("rmsnorm", "s600.rmsnorm", (s_k, w(pre + "self_attn.k_norm.weight")),
-                     (s_kn,), self.eps, lay, "k_norm")
+                task(
+                    "rmsnorm",
+                    "s600.rmsnorm",
+                    (s_q, w(pre + "self_attn.q_norm.weight")),
+                    (s_qn,),
+                    self.eps,
+                    lay,
+                    "q_norm",
+                )
+                task(
+                    "rmsnorm",
+                    "s600.rmsnorm",
+                    (s_k, w(pre + "self_attn.k_norm.weight")),
+                    (s_kn,),
+                    self.eps,
+                    lay,
+                    "k_norm",
+                )
                 task("rope", "s600.rope", (s_qn, s_kn), (s_q, s_k), lay)
                 q_attn, k_kv = s_q, s_k
             task("kv_write", "s600.kv_write", (k_kv, s_v), (), lay)
@@ -314,42 +405,95 @@ class Qwen3DecodeExecutor:
                 task("softmax", "s600.softmax", (s_scores,), (s_probs,), lay)
                 task("tae_bmm", "tae_bmm", (s_probs,), (s_scores,), lay, "pv")
                 task("sdpa_extra", "s600.sdpa_out", (s_scores,), (s_attn,), lay, "cast")
-            task("linear_batch", "tae_mm_batch",
-                 (s_attn, w(pre + "self_attn.o_proj.weight")),
-                 (s_proj,), lay, "o")
+            task(
+                "linear_batch",
+                "tae_mm_batch",
+                (s_attn, w(pre + "self_attn.o_proj.weight")),
+                (s_proj,),
+                lay,
+                "o",
+            )
             if self.use_add_rmsnorm:
-                task("add_rmsnorm", "s600.add_rmsnorm",
-                     (s_hidden, s_proj, w(pre + "post_attention_layernorm.weight")),
-                     (s_hidden, s_norm), self.eps, lay, "post")
+                task(
+                    "add_rmsnorm",
+                    "s600.add_rmsnorm",
+                    (s_hidden, s_proj, w(pre + "post_attention_layernorm.weight")),
+                    (s_hidden, s_norm),
+                    self.eps,
+                    lay,
+                    "post",
+                )
             else:
-                task("residual", "vpu_add", (s_hidden, s_proj), (s_hidden,), lay, "attn")
-                task("rmsnorm", "s600.rmsnorm", (s_hidden, w(pre + "post_attention_layernorm.weight")),
-                     (s_norm,), self.eps, lay, "post")
-            task("linear_batch", "tae_mm_batch",
-                 (s_norm,
-                  w(pre + "mlp.gate_proj.weight"),
-                  w(pre + "mlp.up_proj.weight")),
-                 (s_gate, s_up), lay, "gateup")
+                task(
+                    "residual", "vpu_add", (s_hidden, s_proj), (s_hidden,), lay, "attn"
+                )
+                task(
+                    "rmsnorm",
+                    "s600.rmsnorm",
+                    (s_hidden, w(pre + "post_attention_layernorm.weight")),
+                    (s_norm,),
+                    self.eps,
+                    lay,
+                    "post",
+                )
+            task(
+                "linear_batch",
+                "tae_mm_batch",
+                (
+                    s_norm,
+                    w(pre + "mlp.gate_proj.weight"),
+                    w(pre + "mlp.up_proj.weight"),
+                ),
+                (s_gate, s_up),
+                lay,
+                "gateup",
+            )
             task("silu_mul", "s600.silu_mul", (s_gate, s_up), (s_mlp,), lay)
-            task("linear_batch", "tae_mm_batch",
-                 (s_mlp, w(pre + "mlp.down_proj.weight")),
-                 (s_proj,), lay, "down")
+            task(
+                "linear_batch",
+                "tae_mm_batch",
+                (s_mlp, w(pre + "mlp.down_proj.weight")),
+                (s_proj,),
+                lay,
+                "down",
+            )
             if self.use_add_rmsnorm:
-                nxt_w = (w(f"model.layers.{lay + 1}.input_layernorm.weight")
-                         if lay + 1 < self.n_layers else w("model.norm.weight"))
+                nxt_w = (
+                    w(f"model.layers.{lay + 1}.input_layernorm.weight")
+                    if lay + 1 < self.n_layers
+                    else w("model.norm.weight")
+                )
                 nxt_role = "next" if lay + 1 < self.n_layers else "final"
-                task("add_rmsnorm", "s600.add_rmsnorm",
-                     (s_hidden, s_proj, nxt_w), (s_hidden, s_norm),
-                     self.eps, lay, nxt_role)
+                task(
+                    "add_rmsnorm",
+                    "s600.add_rmsnorm",
+                    (s_hidden, s_proj, nxt_w),
+                    (s_hidden, s_norm),
+                    self.eps,
+                    lay,
+                    nxt_role,
+                )
             else:
                 task("residual", "vpu_add", (s_hidden, s_proj), (s_hidden,), lay, "mlp")
 
         if not self.use_add_rmsnorm:
-            task("rmsnorm", "s600.rmsnorm", (s_hidden, w("model.norm.weight")),
-                 (s_norm,), self.eps, self.n_layers, "final")
-        task("linear_batch", "tae_mm_batch",
-             (s_norm, w("lm_head.weight")), (s_logits,),
-             self.n_layers, "lm_head")
+            task(
+                "rmsnorm",
+                "s600.rmsnorm",
+                (s_hidden, w("model.norm.weight")),
+                (s_norm,),
+                self.eps,
+                self.n_layers,
+                "final",
+            )
+        task(
+            "linear_batch",
+            "tae_mm_batch",
+            (s_norm, w("lm_head.weight")),
+            (s_logits,),
+            self.n_layers,
+            "lm_head",
+        )
         task("argmax", "host_argmax", (s_logits,), ())
         plan.outputs = (s_logits,)
         plan.consts.update(
@@ -405,7 +549,9 @@ class Qwen3DecodeExecutor:
         rotary = self.model.model.rotary_emb
         for st in range(0, self.max_seq, chunk):
             n = min(chunk, self.max_seq - st)
-            pos = torch.arange(st, st + n, dtype=torch.long, device=self.device).unsqueeze(0)
+            pos = torch.arange(
+                st, st + n, dtype=torch.long, device=self.device
+            ).unsqueeze(0)
             x = torch.zeros(1, n, dim, dtype=torch.float16, device=self.device)
             c, s = rotary(x, pos)
             cos_parts.append(c[0].detach().cpu())
@@ -413,10 +559,30 @@ class Qwen3DecodeExecutor:
         cos = torch.cat(cos_parts, dim=0)
         sin = torch.cat(sin_parts, dim=0)
         # pre-expand per head so kernels see contiguous rows (no broadcast)
-        self.cos_q = cos[:, None, :].expand(self.max_seq, self.n_heads, dim).contiguous().to(self.device)
-        self.sin_q = sin[:, None, :].expand(self.max_seq, self.n_heads, dim).contiguous().to(self.device)
-        self.cos_k = cos[:, None, :].expand(self.max_seq, self.n_kv, dim).contiguous().to(self.device)
-        self.sin_k = sin[:, None, :].expand(self.max_seq, self.n_kv, dim).contiguous().to(self.device)
+        self.cos_q = (
+            cos[:, None, :]
+            .expand(self.max_seq, self.n_heads, dim)
+            .contiguous()
+            .to(self.device)
+        )
+        self.sin_q = (
+            sin[:, None, :]
+            .expand(self.max_seq, self.n_heads, dim)
+            .contiguous()
+            .to(self.device)
+        )
+        self.cos_k = (
+            cos[:, None, :]
+            .expand(self.max_seq, self.n_kv, dim)
+            .contiguous()
+            .to(self.device)
+        )
+        self.sin_k = (
+            sin[:, None, :]
+            .expand(self.max_seq, self.n_kv, dim)
+            .contiguous()
+            .to(self.device)
+        )
         # isa rope cs tables: per 4-row block [cos_even|cos_odd|sin_even|sin_odd]
         # as f32; blocks repeated rows/4 times (q:4, k:2 for max_seq).
         if getattr(self, "own_rope_f16_table", False):
@@ -440,15 +606,31 @@ class Qwen3DecodeExecutor:
             self.qk_q_tables: List[torch.Tensor] = []
             self.qk_k_tables: List[torch.Tensor] = []
             for lay in range(self.n_layers):
-                l = self.model.model.layers[lay]
-                wq = l.self_attn.q_norm.weight.detach().cpu().to(torch.float16).reshape(1, dim)
-                wk = l.self_attn.k_norm.weight.detach().cpu().to(torch.float16).reshape(1, dim)
-                bq = torch.cat([wq.expand(cos.shape[0], dim), cos, sin, pad], dim=1).contiguous()
-                bk = torch.cat([wk.expand(cos.shape[0], dim), cos, sin, pad], dim=1).contiguous()
+                layer = self.model.model.layers[lay]
+                wq = (
+                    layer.self_attn.q_norm.weight.detach()
+                    .cpu()
+                    .to(torch.float16)
+                    .reshape(1, dim)
+                )
+                wk = (
+                    layer.self_attn.k_norm.weight.detach()
+                    .cpu()
+                    .to(torch.float16)
+                    .reshape(1, dim)
+                )
+                bq = torch.cat(
+                    [wq.expand(cos.shape[0], dim), cos, sin, pad], dim=1
+                ).contiguous()
+                bk = torch.cat(
+                    [wk.expand(cos.shape[0], dim), cos, sin, pad], dim=1
+                ).contiguous()
                 self.qk_q_tables.append(
-                    bq.repeat(1, self.n_heads // 4).contiguous().to(self.device))
+                    bq.repeat(1, self.n_heads // 4).contiguous().to(self.device)
+                )
                 self.qk_k_tables.append(
-                    bk.repeat(1, self.n_kv // 4).contiguous().to(self.device))
+                    bk.repeat(1, self.n_kv // 4).contiguous().to(self.device)
+                )
 
     # ------------------------------------------------------------------
     # Static KV helpers using the plan's kv_offset addressing.
@@ -470,28 +652,40 @@ class Qwen3DecodeExecutor:
             kk = k[0, :, :t, :]
             vv = v[0, :, :t, :]
             # repeat each kv head n_rep times: [nkv, T, D] -> [n_heads, T, D]
-            kk = kk.unsqueeze(1).expand(nkv, self.n_rep, t, self.head_dim).reshape(
-                self.n_heads, t, self.head_dim
+            kk = (
+                kk.unsqueeze(1)
+                .expand(nkv, self.n_rep, t, self.head_dim)
+                .reshape(self.n_heads, t, self.head_dim)
             )
-            vv = vv.unsqueeze(1).expand(nkv, self.n_rep, t, self.head_dim).reshape(
-                self.n_heads, t, self.head_dim
+            vv = (
+                vv.unsqueeze(1)
+                .expand(nkv, self.n_rep, t, self.head_dim)
+                .reshape(self.n_heads, t, self.head_dim)
             )
             self.kv_k[lay, :, :t, :].copy_(kk)
             self.kv_v[lay, :, :t, :].copy_(vv)
         self.position = int(past_len)
 
-    def fill_synthetic_kv(self, k_src: torch.Tensor, v_src: torch.Tensor, past_len: int) -> None:
+    def fill_synthetic_kv(
+        self, k_src: torch.Tensor, v_src: torch.Tensor, past_len: int
+    ) -> None:
         """Fill every layer with a repeated [1, nkv, T, D] prefill pattern."""
         t0 = k_src.shape[2]
         reps = (past_len + t0 - 1) // t0
         kk = k_src[0].repeat(1, reps, 1)[:, :past_len, :]
         vv = v_src[0].repeat(1, reps, 1)[:, :past_len, :]
-        kk = kk.unsqueeze(1).expand(self.n_kv, self.n_rep, past_len, self.head_dim).reshape(
-            self.n_heads, past_len, self.head_dim
-        ).contiguous()
-        vv = vv.unsqueeze(1).expand(self.n_kv, self.n_rep, past_len, self.head_dim).reshape(
-            self.n_heads, past_len, self.head_dim
-        ).contiguous()
+        kk = (
+            kk.unsqueeze(1)
+            .expand(self.n_kv, self.n_rep, past_len, self.head_dim)
+            .reshape(self.n_heads, past_len, self.head_dim)
+            .contiguous()
+        )
+        vv = (
+            vv.unsqueeze(1)
+            .expand(self.n_kv, self.n_rep, past_len, self.head_dim)
+            .reshape(self.n_heads, past_len, self.head_dim)
+            .contiguous()
+        )
         for lay in range(self.n_layers):
             self.kv_k[lay, :, :past_len, :].copy_(kk)
             self.kv_v[lay, :, :past_len, :].copy_(vv)
@@ -639,8 +833,11 @@ class Qwen3DecodeExecutor:
             x = self._slot(inp[0])
             target = self._slot(out[0])
             rows = self.n_heads if role == "q" else self.n_kv
-            table = (self.qk_q_tables[lay][pos] if role == "q"
-                     else self.qk_k_tables[lay][pos])
+            table = (
+                self.qk_q_tables[lay][pos]
+                if role == "q"
+                else self.qk_k_tables[lay][pos]
+            )
             torch_fl._C._s600_qknorm_own_out(x, table, target, rows)
             self._tr(f"rope_{role}", target, lay)
             return
@@ -676,9 +873,7 @@ class Qwen3DecodeExecutor:
             # C++ scatter: head-major layout means each head is a separate
             # row; one small binding call avoids a slow non-contiguous copy_
             # (and does the GQA n_rep expansion at the same time).
-            torch_fl._C._s600_kv_write(
-                self.kv_k, self.kv_v, k, v, self.n_rep, lay, pos
-            )
+            torch_fl._C._s600_kv_write(self.kv_k, self.kv_v, k, v, self.n_rep, lay, pos)
             return
         if kind == "sdpa_extra":
             lay = sc[0]
@@ -695,14 +890,12 @@ class Qwen3DecodeExecutor:
                 # Head-major static KV: [lay, heads, :L, D] needs no head/seq
                 # transpose; contiguous() only packs the per-head blocks.
                 kf = (
-                    self.kv_k[lay, :, :L, :].unsqueeze(0).contiguous()
-                    .to(torch.float32)
+                    self.kv_k[lay, :, :L, :].unsqueeze(0).contiguous().to(torch.float32)
                 )
                 st["sdpa_k"] = st.get("sdpa_k", 0.0) + (time.perf_counter() - t0)
                 t0 = time.perf_counter()
                 vf = (
-                    self.kv_v[lay, :, :L, :].unsqueeze(0).contiguous()
-                    .to(torch.float32)
+                    self.kv_v[lay, :, :L, :].unsqueeze(0).contiguous().to(torch.float32)
                 )
                 st["sdpa_v"] = st.get("sdpa_v", 0.0) + (time.perf_counter() - t0)
                 self.temp["qf"] = qf
@@ -742,8 +935,15 @@ class Qwen3DecodeExecutor:
             t0 = time.perf_counter()
             out_buf = self._slot(out[0])
             torch_fl._C._s600_attn_f16_out(
-                self._slot(inp[0]), self.kv_k[lay], self.kv_v[lay], out_buf,
-                L, self.n_kv, 2 * self.max_seq * self.head_dim, self.scale)
+                self._slot(inp[0]),
+                self.kv_k[lay],
+                self.kv_v[lay],
+                out_buf,
+                L,
+                self.n_kv,
+                2 * self.max_seq * self.head_dim,
+                self.scale,
+            )
             self._tr("attn", out_buf.view(1, self.n_heads, 1, self.head_dim), lay)
             st = self.last_sub_timings
             st["attn_f16"] = st.get("attn_f16", 0.0) + (time.perf_counter() - t0)
@@ -752,9 +952,7 @@ class Qwen3DecodeExecutor:
             lay = sc[0]
             L = self.position + 1
             t0 = time.perf_counter()
-            scores = self.scores_buf[: L * self.n_heads].view(
-                1, self.n_heads, 1, L
-            )
+            scores = self.scores_buf[: L * self.n_heads].view(1, self.n_heads, 1, L)
             k_base = self.kv_k[lay]
             torch_fl._C._s600_tae_bmm_f16_qk(
                 self._slot(inp[0]),
@@ -779,9 +977,7 @@ class Qwen3DecodeExecutor:
             else:
                 self._write(out[0], scores)
             st = self.last_sub_timings
-            st["bmm_f16_qk"] = st.get("bmm_f16_qk", 0.0) + (
-                time.perf_counter() - t0
-            )
+            st["bmm_f16_qk"] = st.get("bmm_f16_qk", 0.0) + (time.perf_counter() - t0)
             return
         if kind == "bmm_f16_pv":
             lay = sc[0]
@@ -837,9 +1033,7 @@ class Qwen3DecodeExecutor:
                 lay,
             )
             st = self.last_sub_timings
-            st["bmm_f16_pv"] = st.get("bmm_f16_pv", 0.0) + (
-                time.perf_counter() - t0
-            )
+            st["bmm_f16_pv"] = st.get("bmm_f16_pv", 0.0) + (time.perf_counter() - t0)
             return
         if kind == "softmax":
             if self.temp.get("qk_pending"):
@@ -858,7 +1052,11 @@ class Qwen3DecodeExecutor:
             if ok:
                 try:
                     fast = getattr(torch_fl._C, "_s600_own_silu_mul_fast", None)
-                    y = fast(g, u) if fast is not None else torch_fl._C._s600_own_silu_mul(g, u)
+                    y = (
+                        fast(g, u)
+                        if fast is not None
+                        else torch_fl._C._s600_own_silu_mul(g, u)
+                    )
                 except RuntimeError as exc:
                     if "silu_mul" not in str(exc) and "s600_run" not in str(exc):
                         raise
@@ -882,9 +1080,11 @@ class Qwen3DecodeExecutor:
             logits = self._slot(inp[0])
             lc = logits.float()
             self.last_token = int(torch.argmax(lc, dim=-1, keepdim=True).cpu().item())
-            self._last_logits_cpu = (lc[0, 0].detach().cpu()
-                                     if os.environ.get("FLAGOS_S600_KEEP_LOGITS", "0") not in ("", "0")
-                                     else None)
+            self._last_logits_cpu = (
+                lc[0, 0].detach().cpu()
+                if os.environ.get("FLAGOS_S600_KEEP_LOGITS", "0") not in ("", "0")
+                else None
+            )
             return
         raise NotImplementedError(f"S600Plan executor: unknown task {kind}")
 
@@ -908,7 +1108,9 @@ class Qwen3DecodeExecutor:
             t_all1 = time.perf_counter()
             self.last_timings = timings
             self.last_total_s = t_all1 - t_all0
-            self.last_python_overhead_s = max(0.0, self.last_total_s - sum(timings.values()))
+            self.last_python_overhead_s = max(
+                0.0, self.last_total_s - sum(timings.values())
+            )
             for key in ("qf", "kf", "vf", "scores", "probs", "attn_f32"):
                 self.temp.pop(key, None)
             for name in ("scores", "probs"):
@@ -944,16 +1146,12 @@ class Qwen3DecodeExecutor:
         before the call so the BPU heap is free for the A3 arenas.  An
         explicit ``FLAGOS_S600_A3_FREE_F16=0`` keeps them (small/debug runs
         only; the full 28-layer package needs free16).  With A3 off the
-        legacy path is unchanged (``free16`` is False).
+        legacy path is unchanged (``free16`` is False even if the variable is
+        set).
         """
         m = self.model
-        _ff = os.environ.get("FLAGOS_S600_A3_FREE_F16", "")
-        if _ff != "":
-            free16 = _ff != "0"
-        else:
-            free16 = os.environ.get("FLAGOS_S600_A3", "0") not in ("", "0")
-        flat = [m.model.embed_tokens.weight, m.lm_head.weight,
-                m.model.norm.weight]
+        free16 = _a3_free16_enabled()
+        flat = [m.model.embed_tokens.weight, m.lm_head.weight, m.model.norm.weight]
         for lay in range(self.n_layers):
             L = m.model.layers[lay]
             if free16:
@@ -961,17 +1159,33 @@ class Qwen3DecodeExecutor:
                 # from disk into its A3 arenas).  Pass empty placeholders and
                 # drop the model before FdCreate so BPU memory is reclaimed.
                 empty = torch.empty(0, dtype=torch.float16, device=self.device)
-                flat += [empty, empty, empty, empty, empty, empty, empty,
-                         L.input_layernorm.weight,
-                         L.post_attention_layernorm.weight,
-                         L.self_attn.q_norm.weight, L.self_attn.k_norm.weight]
+                flat += [
+                    empty,
+                    empty,
+                    empty,
+                    empty,
+                    empty,
+                    empty,
+                    empty,
+                    L.input_layernorm.weight,
+                    L.post_attention_layernorm.weight,
+                    L.self_attn.q_norm.weight,
+                    L.self_attn.k_norm.weight,
+                ]
             else:
-                flat += [L.self_attn.q_proj.weight, L.self_attn.k_proj.weight,
-                         L.self_attn.v_proj.weight, L.self_attn.o_proj.weight,
-                         L.mlp.gate_proj.weight, L.mlp.up_proj.weight,
-                         L.mlp.down_proj.weight, L.input_layernorm.weight,
-                         L.post_attention_layernorm.weight,
-                         L.self_attn.q_norm.weight, L.self_attn.k_norm.weight]
+                flat += [
+                    L.self_attn.q_proj.weight,
+                    L.self_attn.k_proj.weight,
+                    L.self_attn.v_proj.weight,
+                    L.self_attn.o_proj.weight,
+                    L.mlp.gate_proj.weight,
+                    L.mlp.up_proj.weight,
+                    L.mlp.down_proj.weight,
+                    L.input_layernorm.weight,
+                    L.post_attention_layernorm.weight,
+                    L.self_attn.q_norm.weight,
+                    L.self_attn.k_norm.weight,
+                ]
         # FD KV layout (legacy FD path only): 8-head compact token-major
         # [n_layers, max_seq, n_kv, head_dim] by default (FdKvWrite uses
         # s600_own_kv_write_f16_tm and the token-major TAE attention APIs).
@@ -994,11 +1208,14 @@ class Qwen3DecodeExecutor:
             self.fd_kv_v = None
         elif self.fd_kv_layout != "16":
             shape = (self.n_layers, self.max_seq, self.n_kv, self.head_dim)
-            if (getattr(self, "fd_kv_k", None) is None
-                    or tuple(self.fd_kv_k.shape) != shape
-                    or self.fd_kv_k.device != self.device):
-                self.fd_kv_k = torch.zeros(shape, dtype=torch.float16,
-                                           device=self.device)
+            if (
+                getattr(self, "fd_kv_k", None) is None
+                or tuple(self.fd_kv_k.shape) != shape
+                or self.fd_kv_k.device != self.device
+            ):
+                self.fd_kv_k = torch.zeros(
+                    shape, dtype=torch.float16, device=self.device
+                )
                 self.fd_kv_v = torch.zeros_like(self.fd_kv_k)
             kv_k, kv_v = self.fd_kv_k, self.fd_kv_v
         flat += [kv_k, kv_v]
@@ -1024,11 +1241,13 @@ class Qwen3DecodeExecutor:
             self.cos_k = self.sin_k = None
             self.scores_buf = None
             import gc
+
             gc.collect()
             # Return the freed BPU blocks to the ION heap so FD's A3 arenas
             # (hb_bpu_mem_alloc) can use them.
             try:
                 import torch.flagos as _flagos_dev
+
                 _flagos_dev.empty_cache()
             except Exception:
                 pass
@@ -1036,9 +1255,17 @@ class Qwen3DecodeExecutor:
             flat,
             [] if free16 else self.qk_q_tables,
             [] if free16 else self.qk_k_tables,
-            self.n_layers, self.n_heads, self.n_kv, self.head_dim,
-            self.hidden, self.inter, self.vocab, self.max_seq,
-            self.batch_cores, self.eps, self.scale,
+            self.n_layers,
+            self.n_heads,
+            self.n_kv,
+            self.head_dim,
+            self.hidden,
+            self.inter,
+            self.vocab,
+            self.max_seq,
+            self.batch_cores,
+            self.eps,
+            self.scale,
         )
         if free16:
             self.model = None
@@ -1046,6 +1273,7 @@ class Qwen3DecodeExecutor:
             self.fd_kv_k = None
             self.fd_kv_v = None
             import gc
+
             gc.collect()
         return self._fd_plan
 

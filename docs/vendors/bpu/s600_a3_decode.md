@@ -189,10 +189,17 @@ python benchmarks/s600_a3_decode.py --model ~/models/Qwen3-0.6B
 # optional: --stats (per-token FD_A3_DECODE breakdown), --steps N, --warmup N
 ```
 
-The benchmark uses the same protocol as the acceptance run and exits `0` only
-when the 24 tokens match. On a machine without the BPU runtime, or when the
-model package / weights / HF checkpoint are missing, it prints `SKIP` with the
-expected paths and exits `0`.
+For the default protocol, require `tokens (24/24)` and `PASS` (last token 389).
+Missing prerequisites print `SKIP` and exit `0`; a skip is not a validation.
+The benchmark rejects `--warmup + --steps > 64`. The native guard also rejects
+position 64 before touching any layer buffers, even with `max_seq=320`.
+
+Incomplete task tables, missing or short layer weights, and failed submissions
+or waits stop decode. A failed A3 plan cannot continue into the legacy path or
+advance the position; correct the error and rebuild the plan. The 16-token FD
+prefill entry is not compatible with A3's separate KV layout. Feed prompt
+tokens through the single-token entry instead. `FLAGOS_S600_A3_FREE_F16` has
+no effect when A3 is off.
 
 ## How the async pipeline works
 

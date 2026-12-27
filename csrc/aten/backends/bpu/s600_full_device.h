@@ -186,6 +186,8 @@ struct FdPlan {
   void* a2ta_sym_flush = nullptr;  // hb_bpu_mem_cache_flush
   // ---- A3 pipeline skeleton (FLAGOS_S600_A3=1; fully off by default) ----
   bool a3_enabled = false;
+  bool a3_failed = false;           // A3 requested but setup failed: fail decode
+  std::string a3_error;             // setup/decode error detail for a3_failed
   int a3_nlayers = 0;
   FdA3Task a3_p, a3_a, a3_t1, a3_t2, a3_t3;
   FdA3Task a3_a1, a3_a2;            // split A' = A1 (qknorm/qk_a/params_qk) + A2 (QK4 attn)
