@@ -5,10 +5,12 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+from http.client import IncompleteRead
 import json
 from pathlib import Path
 import sys
 from time import monotonic
+from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -21,6 +23,38 @@ LAYERS = (
     "sha256:9d294370662d7b00e52afa80381870891db8ea73a1c3de0aab6e3e3e05ed9167",
     "sha256:4ee2aea78451149a988a16a03251f4c9df0a03879e222bbfd3477c73d4ef2ee5",
 )
+
+
+def download_layer(get, directory, number, digest):
+    started = monotonic()
+    path = directory / f"layer-{number}.tar.gz"
+    partial = path.with_suffix(".part")
+    for attempt in range(2):
+        checksum = hashlib.sha256()
+        try:
+            with get(f"blobs/{digest}") as source, partial.open("wb") as target:
+                for block in iter(lambda: source.read(1024 * 1024), b""):
+                    checksum.update(block)
+                    target.write(block)
+        except (ConnectionError, IncompleteRead, TimeoutError, URLError):
+            if attempt:
+                raise
+        else:
+            if digest == f"sha256:{checksum.hexdigest()}":
+                partial.replace(path)
+                print(
+                    f"Verified Ascend image layer {number} in {monotonic() - started:.3f}s "
+                    f"({path.stat().st_size:,} bytes).",
+                    flush=True,
+                )
+                return
+            if attempt:
+                raise ValueError(
+                    f"Ascend image layer {number} failed its SHA-256 check"
+                )
+        finally:
+            partial.unlink(missing_ok=True)
+        print(f"::warning::Retrying unverified Ascend image layer {number}", flush=True)
 
 
 def download_layers(image, directory):
@@ -52,20 +86,7 @@ def download_layers(image, directory):
 
     def download(layer):
         number, digest = layer
-        started = monotonic()
-        path = directory / f"layer-{number}.tar.gz"
-        checksum = hashlib.sha256()
-        with get(f"blobs/{digest}") as source, path.open("wb") as target:
-            for block in iter(lambda: source.read(1024 * 1024), b""):
-                checksum.update(block)
-                target.write(block)
-        if digest != f"sha256:{checksum.hexdigest()}":
-            raise ValueError(f"Ascend image layer {number} failed its SHA-256 check")
-        print(
-            f"Verified Ascend image layer {number} in {monotonic() - started:.3f}s "
-            f"({path.stat().st_size:,} bytes).",
-            flush=True,
-        )
+        download_layer(get, directory, number, digest)
 
     with ThreadPoolExecutor(max_workers=len(LAYERS)) as pool:
         list(pool.map(download, enumerate(LAYERS, 1)))
