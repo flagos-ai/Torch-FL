@@ -1851,15 +1851,15 @@ def gen_flaggems_python_kernel(
             )
         if op == "zero_":
             prelude += (
+                "  // Triton cannot bind complex pointers. Zero both components through a storage alias.\n"
+                "  if (self.is_complex()) {\n"
+                "    auto parts = at::native::flagos::view_as_real(self.is_conj() ? self.conj() : self);\n"
+                "    parts.zero_();\n"
+                "    return self;\n"
+                "  }\n"
                 "#if defined(USE_MUSA)\n"
                 "  // The published MUSA zero kernel writes linear offsets. Scalar fill honors strides.\n"
                 "  if (!self.is_contiguous()) return self.fill_(0);\n"
-                "#endif\n"
-                "#if defined(USE_DCU)\n"
-                "  if (self.is_complex()) {\n"
-                "    at::native::flagos::view_as_real(self).zero_();\n"
-                "    return self;\n"
-                "  }\n"
                 "#endif\n"
             )
         if op == "ones":

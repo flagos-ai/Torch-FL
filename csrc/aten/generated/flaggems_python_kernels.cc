@@ -6579,15 +6579,15 @@ at::Tensor & XlogyInplaceTensorKernelPython(at::Tensor & self, const at::Tensor 
 
 static TypedSourceSlot ZeroInplaceFnSource("aten::zero_", "flag_gems.zero_", "a3d9de42982b9569f962739a097f8e9a4711621f4375de5532eb264328e77274", "{\"abi\": \"a3d9de42982b9569f962739a097f8e9a4711621f4375de5532eb264328e77274\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.zero_\", \"op\": \"aten::zero_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & ZeroInplaceKernelPython(at::Tensor & self) {
+  // Triton cannot bind complex pointers. Zero both components through a storage alias.
+  if (self.is_complex()) {
+    auto parts = at::native::flagos::view_as_real(self.is_conj() ? self.conj() : self);
+    parts.zero_();
+    return self;
+  }
 #if defined(USE_MUSA)
   // The published MUSA zero kernel writes linear offsets. Scalar fill honors strides.
   if (!self.is_contiguous()) return self.fill_(0);
-#endif
-#if defined(USE_DCU)
-  if (self.is_complex()) {
-    at::native::flagos::view_as_real(self).zero_();
-    return self;
-  }
 #endif
   auto result = ZeroInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.zero_", {self}); }, static_cast<const at::Tensor&>(self));
   self.copy_(result);
