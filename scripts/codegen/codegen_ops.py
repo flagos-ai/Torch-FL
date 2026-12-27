@@ -2878,6 +2878,29 @@ def gen_flaggems_python_kernel(
         operand = "self" if op == "_softmax" else "output"
         layout_prelude += f"  const auto dense_input = {operand}.contiguous();\n"
         layout_names[operand] = "dense_input"
+    # Ordinary Hygon wheels can use DTK directly for the measured hot path
+    # and the reductions that lose double precision in published FlagGems.
+    if op in ("sort", "sort.stable", "_softmax", "scatter_reduce.two"):
+        layout_prelude += "#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)\n"
+        if op in ("sort", "sort.stable"):
+            layout_prelude += (
+                "  if (self.scalar_type() == at::kLong && self.dim() == 1 && self.is_contiguous() &&\n"
+                "      self.numel() <= std::numeric_limits<int>::max())\n"
+                "    return hygon::SortVector(self, dim, descending);\n"
+            )
+        elif op == "_softmax":
+            layout_prelude += (
+                "  if (self.scalar_type() == at::kDouble && !half_to_float) {\n"
+                "    auto output = hygon::DoubleSoftmax(dense_input, dim);\n"
+                "    if (output.defined()) return output;\n"
+                "  }\n"
+            )
+        else:
+            layout_prelude += (
+                "  if (auto output = hygon::TryScatterBins(self, dim, index, src, reduce, include_self);\n"
+                "      output.defined()) return output;\n"
+            )
+        layout_prelude += "#endif\n"
     layout_prelude = _metax_tf32_prelude(op) + layout_prelude
     if category == "out_variant_gemsout" and op in _FLAGGEMS_REFLECTION_OUT_DIMS:
         dims = _FLAGGEMS_REFLECTION_OUT_DIMS[op]
@@ -4264,6 +4287,15 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             refreshed = refreshed.replace(
                 '#include "ops.h"', '#include "ops.h"\n' + header, 1
             )
+    hygon_include = (
+        "#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)\n"
+        '#include "../backends/flagos/hygon_adapters.h"\n'
+        "#endif"
+    )
+    if hygon_include not in refreshed:
+        refreshed = refreshed.replace(
+            '#include "ops.h"', '#include "ops.h"\n' + hygon_include, 1
+        )
     thead_logical_include = (
         "#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)\n"
         '#include "../backends/flagos/thead_logical_reductions.h"\n'
@@ -4388,10 +4420,12 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("mm.out", "out_variant_gemskwout", {"out"}),
         ("scatter_add", "functional_pure", set()),
         ("scatter_add_", "inplace", set()),
+        ("scatter_reduce.two", "functional_pure", {"include_self"}),
         ("mul.Tensor", "functional_pure", set()),
         ("native_batch_norm_backward", "tuple_return", set()),
         ("native_layer_norm", "tuple_return", set()),
         ("native_layer_norm_backward", "tuple_return", set()),
+        ("sort", "tuple_return", set()),
         ("sort.stable", "tuple_return", {"stable", "dim", "descending"}),
         ("add_.Tensor", "inplace", {"alpha"}),
         ("sub.Tensor", "functional_pure", {"alpha"}),
@@ -4500,10 +4534,12 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "mm.out": "mm_out",
                 "scatter_add": "scatter_add",
                 "scatter_add_": "scatter_add_",
+                "scatter_reduce.two": "scatter_reduce",
                 "mul.Tensor": "mul",
                 "native_batch_norm_backward": "batch_norm_backward",
                 "native_layer_norm": "native_layer_norm",
                 "native_layer_norm_backward": "layer_norm_backward",
+                "sort": "sort",
                 "sort.stable": "sort_stable",
                 "add_.Tensor": "add_",
                 "sub.Tensor": "sub",
@@ -5475,6 +5511,9 @@ def main():
         '#include "../device_boxing.h"',
         '#include "../backends/flagos/python_op_caller.h"',
         '#include "../backends/flagos/typed_source_host.h"',
+        "#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)",
+        '#include "../backends/flagos/hygon_adapters.h"',
+        "#endif",
         "#if defined(FLAGOS_NATIVE_THEAD_VENDOR)",
         '#include "../backends/flagos/thead_vendor_guards.h"',
         "#endif",
