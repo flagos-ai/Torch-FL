@@ -2934,12 +2934,14 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& mat2) {{
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kApple, {kernel})
 """
 
-# The softmax body. MPSGraph has the whole operation behind one selector, so the
-# work here is the contract around it rather than the arithmetic.
+# The softmax body keeps MPSGraph's native softmax and restores ATen's
+# NaN propagation inside the same graph. ATen subtracts the row maximum,
+# so an infinite or NaN maximum makes every element of that row NaN.
+# MPSGraph can return zero at the finite positions of a row containing +inf.
+# A row with finite values and -inf only has a finite maximum and retains
+# the native softmax result.
 #
-# `softMaxWithTensor:axis:` reduces along one axis of one tensor, which is exactly
-# what `_softmax(self, dim, half_to_float)` asks for, so there is one node and no
-# composition. What has to be settled before it runs:
+# What has to be settled before the graph runs:
 #
 #   * The axis. aten resolves a negative `dim` against the rank and rejects one
 #     out of range, and MPSGraph takes the axis as it is given -- an out-of-range
@@ -3135,7 +3137,36 @@ at::Tensor {kernel}(
       {{self_c}},
       out,
       ^MPSGraphTensor*(MPSGraph* graph, NSArray<MPSGraphTensor*>* args) {{
-        return [graph {call}args[0] axis:axis name:nil];
+        MPSGraphTensor* softmax = [graph {call}args[0] axis:axis name:nil];
+        MPSGraphTensor* maximum =
+            [graph reductionMaximumPropagateNaNWithTensor:args[0] axis:axis name:nil];
+        if (softmax == nil || maximum == nil) {{
+          return nil;
+        }}
+        // Keep the reduction dimension as a singleton for broadcasting.
+        NSMutableArray<NSNumber*>* row_shape =
+            [NSMutableArray arrayWithArray:args[0].shape];
+        [row_shape replaceObjectAtIndex:axis withObject:@1];
+        maximum = [graph reshapeTensor:maximum
+                              withShape:row_shape
+                                   name:nil];
+        if (maximum == nil) {{
+          return nil;
+        }}
+        // Subtracting a non-finite maximum from itself produces the NaN.
+        MPSGraphTensor* difference =
+            [graph subtractionWithPrimaryTensor:maximum secondaryTensor:maximum name:nil];
+        if (difference == nil) {{
+          return nil;
+        }}
+        MPSGraphTensor* invalid_row = [graph isNaNWithTensor:difference name:nil];
+        if (invalid_row == nil) {{
+          return nil;
+        }}
+        return [graph selectWithPredicateTensor:invalid_row
+                           truePredicateTensor:difference
+                          falsePredicateTensor:softmax
+                                          name:nil];
       }});
   if (!ran) {{
     return mps::MpsSoftmaxOnHost(self, dim, half_to_float);

@@ -540,6 +540,26 @@ def test_native_nvidia_dtype_route_is_distinct_from_boxing():
     g._reject_boxing_routes("backends_nvidia.conf", {"mm": "flaggems; BFloat16:nvidia"})
 
 
+def test_ascend_fsdp_routes_in_ordinary_and_native_host_wheels():
+    ordinary, routes, _ = g.build_all(CONF_DIR)["ascend"]
+    native = g.render_native_host_config("ascend", routes)
+    for op in ("addmm", "zeros_like"):
+        assert op in g.vendor_native_ops("ascend")
+        expected = f"{op} = flaggems; Float,Half,BFloat16:ascend  # ascend"
+        assert expected in ordinary.splitlines()
+        assert expected in native.splitlines()
+
+
+def test_ascend_fp32_inplace_routes_in_ordinary_and_native_host_wheels():
+    ordinary, routes, _ = g.build_all(CONF_DIR)["ascend"]
+    native = g.render_native_host_config("ascend", routes)
+    for op in ("clamp_", "clamp_.Tensor", "clamp_min_", "erfinv_"):
+        assert op in g.vendor_native_ops("ascend")
+        expected = f"{op} = flaggems; Float:ascend  # ascend"
+        assert expected in ordinary.splitlines()
+        assert expected in native.splitlines()
+
+
 def test_ascend_softmax_precision_exception_preserves_flaggems_base():
     text, routes, _ = g.build_all(CONF_DIR)["ascend"]
     assert routes["_softmax"] == "flaggems; Float:ascend  # ascend"
@@ -569,18 +589,24 @@ def test_every_vendor_conf_covers_the_whole_op_list(vendor):
 def test_default_confs_never_route_boxing(platform):
     """The default conf states the platform's real accelerator coverage.
 
-    A CUDA-ABI platform has no vendor kernel library on this tree, so every op
-    FlagGems does not cover is `none` (cpu_fallback) -- a `boxing` entry would
-    hide the missing route behind the vendor's borrowed CUDA kernel and report
-    coverage the vendor + FlagGems story does not have. Boxing is reachable only
-    through the day-0 backends_<platform>_boxing.conf. See AGENTS.md.
+    Only Hygon has a DTK FFT fragment in this group. Its three primary
+    routes must match those registered kernels exactly.
     """
     routes = g.build_all(CONF_DIR)[platform][1]
     assert routes, f"{platform} produced no routes"
+    sdk = set()
+    if platform == "hygon":
+        sdk = g.registered_impls(
+            g.CSRC_DIR / g.PLATFORM_REGISTRATIONS[platform]["vendor"]
+        )
+        assert sdk == {"_fft_c2c", "_fft_c2r", "_fft_r2c"}
     for op, value in routes.items():
         from native_host_policy import configured_dtype_routes, route_backends
 
         keys = route_backends(value)
+        if op in sdk:
+            assert keys == [platform]
+            continue
         assert keys[0] in {"flaggems_cpp", "flaggems", "tileops", "none"}, op
         if len(keys) > 1:
             assert platform == "hygon"
@@ -711,11 +737,8 @@ def test_vendor_routing_never_exceeds_registration(vendor):
 def test_only_registration_subset_platforms_get_a_generated_vendor_conf():
     """`none` boxes to cpu_fallback only where registration skips the op.
 
-    metax and dcu fall through to the `#else` branch in csrc/aten/register.cc
-    and claim the full generated list, so a `none` entry there would reach the
-    dispatcher and raise on an empty slot instead of falling back. They must not
-    be generated as native-kernel vendors: both are covered by their boxing
-    confs. tsingmicro no longer falls through -- register.cc gives it
+    MetaX and Hygon use the CUDA-ABI measurement pass. Hygon also includes
+    the DTK FFT registration fragment in that pass. TsingMicro uses
     generated/register_flaggems_tsingmicro.inc, the list derived from its own conf
     -- but it stays hand-written for a different reason: the conf is the source
     of that claim, so generating it full-coverage would claim every generated op
@@ -965,11 +988,12 @@ def test_iluvatar_570_gaps_leave_the_flaggems_path():
 
 @pytest.mark.parametrize("platform", sorted(g.CUDA_ABI_PLATFORMS))
 def test_default_confs_route_only_measured_flaggems(platform):
-    """The accelerated part of a default conf is FlagGems coverage intersected
-    with the platform's measured routes -- nothing else is claimable here."""
+    """FlagGems routes must be covered or explicitly measured."""
     routes = g.build_all(CONF_DIR)[platform][1]
     accelerated = {
-        op for op, value in routes.items() if policy.route_backends(value)[0] != "none"
+        op
+        for op, value in routes.items()
+        if policy.route_backends(value)[0] not in {"none", platform}
     }
     fg = g.flaggems_python_ops_for(platform) | g.flaggems_cpp_ops(CONF_DIR)
     measured = g.cuda_abi_measured_python_ops(f"backends_{platform}.conf")

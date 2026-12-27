@@ -104,6 +104,22 @@ def test_strided_vector_indices(dtype):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("size", [0, 4])
+def test_vector_gather_strided_indices_and_backward(size):
+    source = torch.arange(17, dtype=torch.float32)
+    indices = torch.tensor([3, 0, 7, 0, 3, 0, 0, 0])
+    host = source[1::2].requires_grad_()
+    device = source.to("flagos:0")[1::2].requires_grad_()
+    expected = host.gather(-1, indices[::2][:size])
+    actual = device.gather(-1, indices.to(device.device)[::2][:size])
+    assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    expected.backward(torch.ones_like(expected))
+    actual.backward(torch.ones_like(actual))
+    torch.testing.assert_close(device.grad.cpu(), host.grad, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_leaky_relu_preserves_pointwise_values():
     host = torch.tensor([[-3.125, -1.25, 0.125], [2.0, 0.0, -0.625]])
     data = host.to("flagos:0")
@@ -284,6 +300,20 @@ def test_metadata_views_keep_device_storage():
             actual.untyped_storage().data_ptr() == device.untyped_storage().data_ptr()
         )
         torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+def test_zero_strided_columns_preserves_neighbors(dtype):
+    host = torch.arange(3 * 5 * 132, dtype=torch.float32).reshape(3, 5, 132)
+    if dtype.is_complex:
+        host = torch.complex(host, host + 1)
+    device = host.to("flagos:0")
+    target = device[..., 1::2]
+    host[..., 1::2].zero_()
+    assert target.zero_() is target
+    assert target.device == device.device and target.dtype == dtype
+    torch.testing.assert_close(device.cpu(), host, rtol=0, atol=0)
 
 
 @pytest.mark.anyplatform

@@ -442,6 +442,33 @@ class TestRngSeedSource:
 
     @pytest.mark.dcu
     @pytest.mark.main_ops
+    @pytest.mark.parametrize("low, high", [(-7, 13), (-(1 << 63), 17), (1, 2)])
+    def test_hygon_random_range_preserves_generator_and_view(self, low, high):
+        gen = torch.Generator(device=DEVICE).manual_seed(SEED)
+        initial = gen.get_state()
+        default = torch.flagos.get_rng_state(DEVICE)
+        storage = torch.full((8195,), 71, dtype=torch.int64, device=DEVICE)
+        view = storage[1::2]
+        view[:0].random_(low, high, generator=gen)
+        with pytest.raises(RuntimeError, match="less than"):
+            view.random_(7, 7, generator=gen)
+        assert torch.equal(initial, gen.get_state())
+
+        assert view.random_(low, high, generator=gen) is view
+        first = storage.cpu()
+        assert (first[::2] == 71).all()
+        values = first[1::2]
+        assert ((values >= low) & (values < high)).all()
+        if high - low > 1:
+            assert values.unique().numel() > 1
+        assert not torch.equal(initial, gen.get_state())
+        gen.set_state(initial)
+        replay = torch.empty_like(view).random_(low, high, generator=gen)
+        assert torch.equal(replay.cpu(), values)
+        assert torch.equal(default, torch.flagos.get_rng_state(DEVICE))
+
+    @pytest.mark.dcu
+    @pytest.mark.main_ops
     @pytest.mark.parametrize("dtype", [torch.float64, torch.complex64])
     def test_hygon_randn_generator_preserves_dtype_and_scale(self, dtype):
         device = torch.device(DEVICE)

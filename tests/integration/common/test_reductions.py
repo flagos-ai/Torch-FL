@@ -32,6 +32,35 @@ OPERATORS = {"argmin": "argmin", "max": "max.dim", "min": "min.dim"}
 
 
 @pytest.mark.anyplatform
+def test_softmax_preserves_double_precision():
+    x = torch.linspace(-3, 3, 17, dtype=torch.float64)
+    grid = torch.linspace(-40, 40, 3 * 513, dtype=torch.float64).reshape(3, 513)
+    for host, dim in [(x, 0), (grid, 1), (grid.t(), 0), (grid[:, :0], -1)]:
+        result = host.to(DEVICE).softmax(dim)
+        assert result.device == DEVICE
+        torch.testing.assert_close(
+            result.cpu(), host.softmax(dim), rtol=1e-9, atol=1e-9
+        )
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("reduce", ["amax", "amin", "sum"])
+@pytest.mark.parametrize("include_self", [False, True])
+def test_scatter_reduce_preserves_double_precision(reduce, include_self):
+    src = torch.linspace(0.1, 3.1, 257, dtype=torch.float64)
+    index = torch.arange(src.numel()) % 31
+    initial = torch.linspace(-1, 2, 32, dtype=torch.float64)
+    expected = initial.scatter_reduce(0, index, src, reduce, include_self=include_self)
+    data = initial.to(DEVICE)
+    result = data.scatter_reduce(
+        0, index.to(DEVICE), src.to(DEVICE), reduce, include_self=include_self
+    )
+    assert result.device == DEVICE
+    torch.testing.assert_close(result.cpu(), expected, rtol=1e-9, atol=1e-9)
+    torch.testing.assert_close(data.cpu(), initial, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("op", [torch.sum, torch.softmax, torch.log_softmax])
 def test_four_row_non_inner_reduction(op):
     # Four interpolation weights per token in the vision position embedding.
@@ -235,6 +264,37 @@ def test_mean_empty_input(shape):
     result = inputs.to(DEVICE).mean(-1, keepdim=True)
     assert result.device == DEVICE
     torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize(
+    "dtype,tolerance", [(torch.float32, 1e-5), (torch.float16, 1e-3)]
+)
+@pytest.mark.parametrize("axis", [-1, 0])
+def test_softmax_propagates_nonfinite_rows(dtype, tolerance, axis):
+    inf, nan = float("inf"), float("nan")
+    host = torch.tensor(
+        [
+            [0.0, inf, 1.0, -inf, 2.0],
+            [0.0, -inf, 1.0, -inf, 0.0],
+            [inf, nan, -inf, 2.0, 1.0],
+            [-inf, -inf, -inf, -inf, -inf],
+            [inf, 1.0, inf, 2.0, 3.0],
+            [2.0, 0.0, 1.0, -2.0, 3.0],
+        ],
+        dtype=dtype,
+    )
+    if axis == 0:
+        host = host.T.contiguous()
+    device_input = host.to(DEVICE)
+
+    expected = torch.softmax(host, dim=axis)
+    actual = torch.softmax(device_input, dim=axis)
+    assert actual.device == DEVICE
+    assert actual.dtype == dtype
+    torch.testing.assert_close(
+        actual.cpu(), expected, rtol=tolerance, atol=tolerance, equal_nan=True
+    )
 
 
 @pytest.mark.anyplatform
