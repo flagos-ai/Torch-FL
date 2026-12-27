@@ -1672,7 +1672,7 @@ def gen_flaggems_python_kernel(
             # The published host flattens the batch with view(-1, rows, cols).
             # ATen handles empty axes before flattening and validates the input.
             prelude += (
-                "#if defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU)\n"
+                "#if defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU)\n"
                 "  if (x1.numel() == 0 || x2.numel() == 0)\n"
                 "    return at::native::_cdist_forward(x1, x2, p, compute_mode);\n"
                 "#endif\n"
@@ -1795,7 +1795,7 @@ def gen_flaggems_python_kernel(
                 "#endif\n"
             )
         if op == "masked_scatter_":
-            prelude += """#if defined(USE_GCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_KUNLUNXIN) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU)
+            prelude += """#if defined(USE_GCU) || defined(FLAGOS_ACCEL_METAX) || defined(USE_KUNLUNXIN) || defined(USE_MUSA) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || defined(USE_DCU)
   at::assert_no_internal_overlap(self);
   TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ requires a boolean mask");
   TORCH_CHECK(self.scalar_type() == source.scalar_type(), "masked_scatter_ requires matching dtypes");
@@ -1828,7 +1828,7 @@ def gen_flaggems_python_kernel(
             }[op]
             prelude += (
                 "#if defined(USE_ASCEND) || defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || \\\n"
-                "    defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_CUDA)\n"
+                "    defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA)\n"
                 "  if (self.numel() == 0) {\n"
                 f"    auto mask = at::native::make_dim_mask({dims}, self.dim(), true);\n"
                 f"    auto shape = at::native::shape_from_dim_mask(self, mask, {keep});\n"
@@ -1987,7 +1987,7 @@ def gen_flaggems_python_kernel(
             )
         if op == "nonzero":
             prelude += (
-                "#if defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_CUDA)\n"
+                "#if defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA)\n"
                 "  if (self.numel() == 0) return at::empty({0, self.dim()}, self.options().dtype(at::kLong));\n"
                 "#endif\n"
                 "#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)\n"
@@ -2015,6 +2015,29 @@ def gen_flaggems_python_kernel(
                 "    const auto magnitude = source.view(at::kLong).bitwise_and(signless);\n"
                 "    // Comparing with zero remains exact if FlagGems narrows the residual.\n"
                 "    return magnitude.bitwise_xor(infinity_bits).eq(0);\n"
+                "  }\n"
+                "#endif\n"
+            )
+        # The published Iluvatar backend declares fp64_enabled=False. These
+        # arithmetic kernels accept double pointers but silently compute zeros
+        # or infinities. Keep strict Native Host rejection in cpu_fallback.
+        if op in (
+            "add.Tensor",
+            "mul.Tensor",
+            "exp",
+            "exp_",
+            "exp.out",
+            "reciprocal",
+            "reciprocal_",
+            "sum",
+            "sum.dim_IntList",
+        ):
+            schema = op.replace(".", "_")
+            prelude += (
+                "#if defined(USE_ILUVATAR)\n"
+                "  if (self.scalar_type() == at::kDouble) {\n"
+                f"    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::{schema}>::call(\n"
+                f"        {call_args(args)});\n"
                 "  }\n"
                 "#endif\n"
             )
@@ -2194,7 +2217,7 @@ def gen_flaggems_python_kernel(
             schema = op.replace(".", "_")
             guard = (
                 "defined(USE_DCU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX) || "
-                "defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU)"
+                "defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU)"
             )
             if op == "scatter_reduce.two":
                 guard += " || defined(USE_GCU)"
@@ -2663,7 +2686,7 @@ def gen_flaggems_python_kernel(
             )
         elif op == "topk":
             prelude += (
-                "#if defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_CUDA)\n"
+                "#if defined(USE_DCU) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || defined(USE_MUSA) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA)\n"
                 "  // Padding can tie real infinities in the published FP32 selector.\n"
                 "  if (self.dim() > 0 && self.scalar_type() == at::kFloat && k > 0) {\n"
                 "    const auto width = self.size(dim);\n"
@@ -2678,7 +2701,7 @@ def gen_flaggems_python_kernel(
             )
         elif op in ("sort", "sort.stable"):
             prelude += (
-                "#if defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_CUDA)\n"
+                "#if defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA)\n"
                 "  if (self.numel() == 0) {\n"
                 "    at::maybe_wrap_dim(dim, self.dim());\n"
                 "    return {at::empty_like(self), at::empty_like(self, self.options().dtype(at::kLong))};\n"
@@ -3290,7 +3313,7 @@ def gen_flaggems_python_kernel(
         # The published scatter assumes valid counts and ignores output_size.
         # Validate its prefix sums on device before it can allocate or write.
         layout_prelude += """\
-#if defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_METAX) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_PPU) || (defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS))
+#if defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_METAX) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_PPU) || (defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS))
   TORCH_CHECK(repeats.dim() == 1, "repeat_interleave only accepts a 1D vector as repeats");
   TORCH_CHECK(repeats.scalar_type() == at::kInt || repeats.scalar_type() == at::kLong,
               "repeat_interleave expects int32 or int64 repeats");
@@ -3463,7 +3486,7 @@ def gen_flaggems_python_kernel(
         # ATen resizes a transform axis with zero padding before dispatching
         # to _fft_c2c or _fft_c2r. Preserve both components on the device.
         layout_prelude += (
-            "#if defined(FLAGOS_ACCEL_DCU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU)\n"
+            "#if defined(FLAGOS_ACCEL_DCU) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_METAX) || defined(USE_ILUVATAR) || defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU)\n"
             "  if (self.is_complex() && value.equal(0)) {\n"
             "    at::DimVector real_pad{0, 0};\n"
             "    real_pad.append(pad.begin(), pad.end());\n"

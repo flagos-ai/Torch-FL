@@ -157,6 +157,7 @@ def test_softmax_permutes_back():
 
     out = patched(x, 1)
     assert out.shape == x.shape
+    assert out.is_contiguous()
     assert torch.allclose(out, torch.softmax(x, dim=1), atol=1e-6)
     shape, dim = fake_softmax.calls[-1]
     assert shape == (2, 4, 5, 3) and dim == -1

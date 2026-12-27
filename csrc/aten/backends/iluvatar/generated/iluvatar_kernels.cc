@@ -1133,6 +1133,13 @@ at::Tensor AddmmKernelIluvatar(
     return at::addmm(self.cpu(), mat1.cpu(), mat2.cpu(), beta, alpha)
         .to(self.device());
   }
+  // CoreX rounds a scaled half or bfloat16 product before adding the bias.
+  // Keep both terms in float through the addition and round the result once.
+  if (self.scalar_type() != at::kFloat && !beta.equal(0) &&
+      (!alpha.equal(1) || !beta.equal(1))) {
+    return AddmmKernelIluvatar(self.to(at::kFloat), mat1.to(at::kFloat),
+                    mat2.to(at::kFloat), beta, alpha).to(self.scalar_type());
+  }
   iluvatar::IluvatarDeviceGuard guard(mat1);
   at::Tensor a = mat1.contiguous();
   // `mat2` is usually `weight.t()`: a transposed view whose transpose is the
