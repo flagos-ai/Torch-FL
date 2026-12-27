@@ -173,6 +173,7 @@ def configure_vendor(accelerator: str, flagos) -> None:
         # PrivateUse1 RNG stays in place.
         from torch_fl.accelerator.kunlunxin._klx_compat import (
             install_klx_cuda_shim,
+            patch_klx_addmm_launch,
             patch_klx_flag_gems_device_name,
             restore_klx_torch_randperm,
         )
@@ -183,6 +184,7 @@ def configure_vendor(accelerator: str, flagos) -> None:
         except Exception:
             pass
         else:
+            patch_klx_addmm_launch()
             try:
                 patch_klx_flag_gems_device_name()
             except Exception:

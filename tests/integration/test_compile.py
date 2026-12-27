@@ -330,6 +330,32 @@ def test_metax_compiled_patch_projection_bias(device):
 
 
 @metax_only
+def test_metax_dynamic_tiling_options(monkeypatch):
+    from torch._inductor import config
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+    from torch_fl.compile.inductor_backend import flagos_compile_backend
+
+    gm = torch.fx.symbolic_trace(lambda x: x + 1)
+    key = "triton.coalesce_tiling_analysis"
+    original = config.triton.coalesce_tiling_analysis
+    captured = []
+
+    def capture(graph, inputs, *, config_patches):
+        captured.append(config_patches)
+        return graph.forward
+
+    monkeypatch.setattr("torch._inductor.compile_fx.compile_fx", capture)
+    symbol = ShapeEnv().create_unbacked_symint()
+    flagos_compile_backend(gm, [torch.ones(1)])
+    flagos_compile_backend(gm, [symbol])
+    flagos_compile_backend(gm, [symbol], options={key: True})
+    flagos_compile_backend(gm, [torch.ones(1)], dynamic=True)
+    default = None if _platform.build_info().native_hosts else False
+    assert [patch.get(key) for patch in captured] == [None, default, True, default]
+    assert config.triton.coalesce_tiling_analysis is original
+
+
+@metax_only
 def test_metax_patch_projection_preserves_compiler_options():
     from torch._inductor import config
 

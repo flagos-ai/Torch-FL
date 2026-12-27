@@ -3,6 +3,7 @@
 
 """Ascend packed ABI: scalar promotion, layout, and immutable launch metadata."""
 
+import importlib.util
 from pathlib import Path
 import shutil
 import subprocess
@@ -308,20 +309,17 @@ def test_packed_arguments_match_the_published_launcher_struct(tmp_path):
     subprocess.run([str(tmp_path / "conformance")], check=True, timeout=10)
 
 
-def test_native_backend_syntax_with_cpu_torch_and_runtime_declarations(tmp_path):
-    torch = pytest.importorskip("torch")
-    compiler = shutil.which("c++")
-    if compiler is None:
-        pytest.skip("backend syntax check requires a host C++ compiler")
+def _write_runtime_headers(tmp_path):
     # These declarations mock the runtime boundary only. Real SDK compilation
     # and kernel execution remain hardware-CI gates.
     acl = tmp_path / "acl"
     acl.mkdir()
     (acl / "acl.h").write_text(
-        "#pragma once\n#include <cstdint>\n"
+        "#pragma once\n#include <cstddef>\n#include <cstdint>\n"
         "using aclrtStream=void*; using aclmdlRI=void*;\n"
         "enum aclmdlRICaptureStatus {ACL_MODEL_RI_CAPTURE_STATUS_NONE, ACTIVE};\n"
         "constexpr int ACL_SUCCESS=0;\n"
+        "int aclrtMemsetAsync(void*,std::size_t,int32_t,std::size_t,aclrtStream);\n"
         "int aclmdlRICaptureGetInfo(aclrtStream,aclmdlRICaptureStatus*,aclmdlRI*);\n"
     )
     runtime = tmp_path / "runtime/runtime"
@@ -337,6 +335,14 @@ def test_native_backend_syntax_with_cpu_torch_and_runtime_declarations(tmp_path)
         "int rtKernelLaunch(const void*,uint32_t,void*,uint32_t,void*,rtStream_t);\n"
         "int rtKernelLaunchWithFlagV2(const void*,uint32_t,rtArgsEx_t*,void*,rtStream_t,uint32_t,rtTaskCfgInfo_t*);\n"
     )
+
+
+def test_native_backend_syntax_with_cpu_torch_and_runtime_declarations(tmp_path):
+    torch = pytest.importorskip("torch")
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("backend syntax check requires a host C++ compiler")
+    _write_runtime_headers(tmp_path)
     result = subprocess.run(
         [
             compiler,
@@ -353,3 +359,148 @@ def test_native_backend_syntax_with_cpu_torch_and_runtime_declarations(tmp_path)
         timeout=90,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_ascend_lock_init_is_ordered_on_the_kernel_stream(tmp_path):
+    """Run the real backend entry with host storage and a recording ACL runtime."""
+    torch = pytest.importorskip("torch")
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("launcher conformance requires a host C++ compiler")
+    _write_runtime_headers(tmp_path)
+    aten = tmp_path / "ATen"
+    aten.mkdir()
+    (aten / "ATen.h").write_text(
+        """
+#pragma once
+#include <cstdint>
+#include <vector>
+namespace at {
+constexpr int kPrivateUse1 = 1, kByte = 2;
+struct TensorOptions {
+  TensorOptions device(int) const { return {}; }
+  TensorOptions dtype(int) const { return {}; }
+};
+struct Tensor {
+  std::vector<uint8_t> bytes;
+  bool defined() const { return !bytes.empty(); }
+  void* mutable_data_ptr() { return bytes.data(); }
+  const void* const_data_ptr() const { return bytes.data(); }
+};
+Tensor empty(std::initializer_list<int64_t> sizes, TensorOptions) {
+  return {std::vector<uint8_t>(*sizes.begin(), 0x7e)};
+}
+}
+"""
+    )
+    source = tmp_path / "probe.cc"
+    source.write_text(
+        """
+#include "backends/ascend/launch.cc"
+#include <functional>
+using namespace flagos::native_host::backend;
+static bool capturing;
+static int fill_status;
+static std::vector<std::function<void()>> graph;
+static std::vector<int64_t> observed;
+static void* const stream = reinterpret_cast<void*>(0x1234);
+
+int aclmdlRICaptureGetInfo(aclrtStream s, aclmdlRICaptureStatus* status, aclmdlRI*) {
+  *status = capturing ? ACTIVE : ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+  return s == stream ? 0 : 1;
+}
+int aclrtMemsetAsync(void* dst, size_t size, int32_t value, size_t count, aclrtStream s) {
+  if (s != stream || size != 24 || count != size) return 1;
+  if (fill_status) return fill_status;
+  graph.emplace_back([=] { std::memset(dst, value, count); });
+  return 0;
+}
+int rtMemcpy(void* dst, uint64_t size, const void* src, uint64_t count, int kind) {
+  if (capturing || size != count || kind != RT_MEMCPY_HOST_TO_DEVICE) return 1;
+  std::memcpy(dst, src, count);
+  return 0;
+}
+int rtGetC2cCtrlAddr(uint64_t*,uint32_t*) { return 1; }
+int rtKernelLaunchWithFlagV2(const void* fn, uint32_t n, rtArgsEx_t* info, void* sm,
+                             rtStream_t s, uint32_t, rtTaskCfgInfo_t*) {
+  return rtKernelLaunch(fn, n, info->args, info->argsSize, sm, s);
+}
+int rtKernelLaunch(const void*, uint32_t, void* args, uint32_t, void*, rtStream_t s) {
+  if (s != stream) return 1;
+  // No FFTS prefix; the first packed field holds the lock pointer.
+  void* lock;
+  std::memcpy(&lock, args, sizeof(lock));
+  graph.emplace_back([=] {
+    if (!lock) return;
+    int64_t values[3];
+    std::memcpy(values, lock, sizeof(values));
+    observed.insert(observed.end(), values, values + 3);
+    std::memset(lock, 0x7e, sizeof(values));  // simulate a kernel mutating its locks
+  });
+  // Exercise the captured tasks twice while the mock storage is still alive.
+  for (int i = 0; i < (capturing ? 2 : 1); ++i)
+    for (auto& task : graph) task();
+  return 0;
+}
+PYBIND11_MODULE(ascend_lock_probe, m) {
+  m.def("run", [](py::object metadata, bool capture, int status) {
+    capturing = capture;
+    fill_status = status;
+    graph.clear();
+    observed.clear();
+    auto kernel = CompiledBackend().kernel(metadata.ptr());
+    kernel->Enqueue({{1, 1, 1}, reinterpret_cast<uint64_t>(stream), 1, nullptr});
+    return observed;
+  });
+}
+"""
+    )
+    output = tmp_path / ("ascend_lock_probe" + sysconfig.get_config_var("EXT_SUFFIX"))
+    subprocess.run(
+        [
+            compiler,
+            "-std=c++17",
+            "-shared",
+            "-fPIC",
+            *(["-undefined", "dynamic_lookup"] if sys.platform == "darwin" else []),
+            "-I" + str(tmp_path),
+            "-I" + sysconfig.get_path("include"),
+            "-I" + str(Path(torch.__file__).parent / "include"),
+            "-I" + str(ROOT / "csrc/native_host"),
+            str(source),
+            "-o",
+            str(output),
+        ],
+        check=True,
+        timeout=90,
+    )
+    spec = importlib.util.spec_from_file_location("ascend_lock_probe", output)
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    metadata = SimpleNamespace(
+        _flagos_ascend_types=[],
+        _flagos_ascend_ffts=False,
+        _flagos_ascend_auto_blocks=False,
+        _flagos_ascend_blocks=1,
+        force_simt_only=False,
+        parallel_mode="aiv",
+        compile_on_910_95=False,
+        lock_num=3,
+    )
+    for value in (0, -1, 0x0101010101010101):
+        metadata.lock_init_value = value
+        assert probe.run(metadata, True, 0) == [value] * 6
+        assert probe.run(metadata, False, 0) == [value] * 3
+    with pytest.raises(RuntimeError, match="aclrtMemsetAsync.*123"):
+        probe.run(metadata, True, 123)
+    metadata.lock_init_value = 1
+    assert probe.run(metadata, False, 0) == [1] * 3
+    with pytest.raises(RuntimeError, match="lock_init_value"):
+        probe.run(metadata, True, 0)
+    metadata.compile_on_910_95 = True
+    metadata.parallel_mode = "simt"
+    metadata.shared_mem_dynamic_size = 0
+    metadata.lock_init_value = 0
+    assert probe.run(metadata, True, 0) == [0] * 6
+    metadata.lock_num = 0
+    assert probe.run(metadata, True, 123) == []

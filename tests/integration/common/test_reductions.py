@@ -32,6 +32,35 @@ OPERATORS = {"argmin": "argmin", "max": "max.dim", "min": "min.dim"}
 
 
 @pytest.mark.anyplatform
+def test_softmax_preserves_double_precision():
+    x = torch.linspace(-3, 3, 17, dtype=torch.float64)
+    grid = torch.linspace(-40, 40, 3 * 513, dtype=torch.float64).reshape(3, 513)
+    for host, dim in [(x, 0), (grid, 1), (grid.t(), 0), (grid[:, :0], -1)]:
+        result = host.to(DEVICE).softmax(dim)
+        assert result.device == DEVICE
+        torch.testing.assert_close(
+            result.cpu(), host.softmax(dim), rtol=1e-9, atol=1e-9
+        )
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("reduce", ["amax", "amin", "sum"])
+@pytest.mark.parametrize("include_self", [False, True])
+def test_scatter_reduce_preserves_double_precision(reduce, include_self):
+    src = torch.linspace(0.1, 3.1, 257, dtype=torch.float64)
+    index = torch.arange(src.numel()) % 31
+    initial = torch.linspace(-1, 2, 32, dtype=torch.float64)
+    expected = initial.scatter_reduce(0, index, src, reduce, include_self=include_self)
+    data = initial.to(DEVICE)
+    result = data.scatter_reduce(
+        0, index.to(DEVICE), src.to(DEVICE), reduce, include_self=include_self
+    )
+    assert result.device == DEVICE
+    torch.testing.assert_close(result.cpu(), expected, rtol=1e-9, atol=1e-9)
+    torch.testing.assert_close(data.cpu(), initial, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("op", [torch.sum, torch.softmax, torch.log_softmax])
 def test_four_row_non_inner_reduction(op):
     # Four interpolation weights per token in the vision position embedding.

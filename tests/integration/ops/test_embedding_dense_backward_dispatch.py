@@ -110,7 +110,7 @@ class TestEmbeddingDenseBackwardDispatch:
 
     @pytest.mark.flaggems_python
     def test_dispatch_log_flaggems_python(self):
-        """The per-op override picks the FlagGems Python path for embedding_dense_backward.
+        """Check the FlagGems override and the vendor-only registration contract.
 
         Skipped where the conf routes embedding_dense_backward to ``none``: the
         op is then not claimed on PrivateUse1 at all, so the call reaches
@@ -127,14 +127,15 @@ class TestEmbeddingDenseBackwardDispatch:
             },
             check=False,
         )
-        if route == "gcu":
-            # Enflame only registers the generated TOPS kernel. An unsupported
+        if route in {"gcu", "ascend"}:
+            # These wheels only register the generated vendor kernel. An unsupported
             # override must fail explicitly, and the default must run on GCU.
             assert result.returncode != 0
             assert "embedding_dense_backward: backend not registered" in result.stderr
             native = _run_subprocess({"FLAGOS_LOG": "dispatch"})
             assert native.returncode == 0, native.stderr
-            assert "[flagos dispatch] embedding_dense_backward -> gcu" in native.stderr
+            expected = f"[flagos dispatch] embedding_dense_backward -> {route}"
+            assert expected in native.stderr, native.stderr
             return
         assert result.returncode == 0, result.stderr
         assert (
