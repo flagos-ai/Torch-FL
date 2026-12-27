@@ -577,8 +577,8 @@ at::Tensor MulTensorKernelMusa(const at::Tensor& self, const at::Tensor& other) 
     RunFloatScalar(tensor, out, *scalar, musa_ops::mudnn::Unary::Mode::MUL, "mul");
     return out;
   }
-  if (!musa_ops::MudnnSupportsArithmeticDtype(self.scalar_type()) ||
-      !musa_ops::MudnnSupportsArithmeticDtype(other.scalar_type())) {
+  if (!musa_ops::MudnnSupportsDtype(self.scalar_type()) ||
+      !musa_ops::MudnnSupportsDtype(other.scalar_type())) {
     auto fallback_device = self.is_cpu() ? other.device() : self.device();
     return at::mul(MusaFallbackToCPU(self, __func__), MusaFallbackToCPU(other, __func__)).to(fallback_device);
   }
@@ -599,7 +599,8 @@ at::Tensor MulTensorKernelMusa(const at::Tensor& self, const at::Tensor& other) 
   musa_ops::MudnnTensorWrapper t_other(other_b);
   musa_ops::MudnnTensorWrapper t_out(out);
   musa_ops::mudnn::Binary op;
-  op.SetMode(musa_ops::mudnn::Binary::Mode::MUL);
+  using Mode = musa_ops::mudnn::Binary::Mode;
+  op.SetMode(result_dtype == at::kBool ? Mode::LOGICAL_AND : Mode::MUL);
   EXEC_MUDNN_CMD(
       "mul", self_c,
       op.Run(_mudnn_h, t_out.get(), t_self.get(), t_other.get()));

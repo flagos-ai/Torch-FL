@@ -2954,8 +2954,9 @@ CATEGORIES = {
 # Categories whose mudnn mode is arithmetic, and therefore rejects bool operands
 # ("Unsupported binary mode: MUL, with left data type: BOOL"). PyTorch does
 # define bool arithmetic, so these kernels use the stricter predicate and let
-# bool take the CPU fallback. The comparison and logical categories accept bool
-# natively, and the reductions cast to the accumulate dtype before running.
+# unsupported bool arithmetic use the fallback. mul.Tensor can use LOGICAL_AND
+# for Bool results. Comparisons and logical modes already accept Bool, and
+# reductions cast to the accumulation dtype before running.
 ARITHMETIC_CATEGORIES = {
     "unary",
     "unary_alpha_const",
@@ -3345,6 +3346,14 @@ def main():
                 else "MudnnSupportsDtype"
             ),
         )
+        if op == "mul.Tensor":
+            # The binary prologue promotes mixed operands before the MuDNN call.
+            # Only Bool x Bool needs logical AND in place of numeric MUL.
+            fmt["dtype_pred"] = "MudnnSupportsDtype"
+            fmt["mode_set"] = (
+                "  using Mode = musa_ops::mudnn::Binary::Mode;\n"
+                "  op.SetMode(result_dtype == at::kBool ? Mode::LOGICAL_AND : Mode::MUL);"
+            )
         if cat == "reduce_all_dtype":
             if mode_name not in EMPTY_ALL_REDUCE_IDENTITY:
                 raise SystemExit(

@@ -102,9 +102,10 @@ def _run_dispatch_subprocess(expr: str, extra_env: dict) -> subprocess.Completed
 def _check_mudnn_fallback_policy(strict):
     # Isolate the environment policy from the Native Host startup default.
     torch.ops.flagos.strict_host_routes(False)
-    mask = torch.tensor([True, False, True])
-    rhs = torch.tensor([True, True, False])
-    left_device, right_device = mask.to(DEVICE), rhs.to(DEVICE)
+    # Complex inputs still exercise the unsupported MuDNN dtype path.
+    lhs = torch.tensor([1 + 2j, 0j, 3 - 1j])
+    rhs = torch.tensor([1j, 1 + 2j, 0j])
+    left_device, right_device = lhs.to(DEVICE), rhs.to(DEVICE)
     volume = torch.arange(27, dtype=torch.float32).reshape(1, 1, 3, 3, 3)
     weight = torch.ones(1, 1, 2, 2, 2)
     grad = torch.ones(1, 1, 2, 2, 2)
@@ -143,7 +144,7 @@ def _check_mudnn_fallback_policy(strict):
                 call()
         return
 
-    torch.testing.assert_close(multiply().cpu(), mask * rhs, rtol=0, atol=0)
+    torch.testing.assert_close(multiply().cpu(), lhs * rhs, rtol=0, atol=0)
     torch.testing.assert_close(
         convolution().cpu(), torch.nn.functional.conv3d(volume, weight), rtol=0, atol=0
     )
