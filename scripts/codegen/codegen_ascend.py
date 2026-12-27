@@ -2503,7 +2503,8 @@ at::Tensor {kernel}(const at::Tensor& self, ::std::optional<at::ScalarType> dtyp
     ? at::empty_strided(self.sizes(), self.strides(), options)
     : at::empty(self.sizes(), options,
                 fmt == at::MemoryFormat::Preserve ? self.suggest_memory_format() : fmt);
-  result.zero_();
+  // Use the Ascend scalar fill so compilation cannot re-enter FlagGems zero_.
+  result.fill_(0);
   return result;
 }}
 
