@@ -639,8 +639,16 @@ class PointwiseOverload:
                 )
                 tiles_per_cta = (num_tiles + num_ctas - 1) // num_ctas
             num_warps = warp_heuristic(tile_size)
-            for tensor in tensors:
+            # Mirror PointwiseSchedule for tensor subclasses on the newer XPU ABI.
+            broadcast_flags = (
+                getattr(owner, "_native_pointwise_kunlunxin", False)
+                and "in0_broadcast" in self.kernel.arg_names
+            )
+            for i, tensor in enumerate(tensors):
                 strides = tensor.stride()
+                if broadcast_flags and i < len(inputs):
+                    scalar = not any(strides) and outputs[0].dtype != torch.bool
+                    options[f"in{i}_broadcast"] = scalar
                 parameters.extend(strides)
                 if config.prefer_block_pointer and not config.prefer_1d_tile:
                     parameters.extend(stride_order(strides) if ndim >= 2 else (0,))

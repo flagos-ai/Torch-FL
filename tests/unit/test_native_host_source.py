@@ -995,6 +995,66 @@ def test_pointwise_fill_tiles_match_kernel_rank(
     )
 
 
+@pytest.mark.parametrize(
+    "rank, has_flags, boolean_output, expected",
+    [
+        (2, True, False, {"in0_broadcast": True, "in1_broadcast": False}),
+        (2, True, True, {"in0_broadcast": False, "in1_broadcast": False}),
+        (2, False, False, {}),
+        (0, True, False, {}),
+    ],
+)
+def test_kunlunxin_pointwise_python_broadcast_arguments(
+    native_kernel_runtime, rank, has_flags, boolean_output, expected
+):
+    runtime = native_kernel_runtime
+    runtime.torch.bool = object()
+    runtime.torch.device = types.SimpleNamespace
+    runtime._C._exchangeDevice = lambda index: None
+    runtime._C._set_device = lambda index: None
+    # Tensor subclasses can decline the native schedule.
+    runtime._launcher.PointwiseSchedule = lambda *args, **kw: lambda args, kw: None
+    runtime._pointwise_helpers = (
+        lambda budget, *shape: shape,
+        lambda size: 1,
+        None,
+        None,
+        lambda schema: False,
+        0,
+    )
+    owner = types.SimpleNamespace(
+        _native_pointwise_kunlunxin=True,
+        fx=types.SimpleNamespace(
+            num_output_tensors=lambda: 1, is_tensor=lambda i: i != 1
+        ),
+        config=types.SimpleNamespace(
+            prefer_block_pointer=False,
+            prefer_1d_tile=False,
+            max_tile_size=1024,
+            max_grid_size=(65535,),
+        ),
+    )
+
+    def tensor(strides):
+        return types.SimpleNamespace(
+            shape=(2, 3)[:rank],
+            numel=lambda: 6 if rank else 1,
+            stride=lambda: strides[:rank],
+            device=types.SimpleNamespace(index=0),
+            dtype=runtime.torch.bool if boolean_output else object(),
+        )
+
+    launch = {}
+    kernel = types.SimpleNamespace(
+        arg_names=("in0_broadcast", "in1_broadcast") if has_flags else (),
+        run=lambda *args, **kwargs: launch.update(kwargs),
+    )
+    out = tensor((3, 1))
+    overload = runtime.PointwiseOverload(owner, rank, kernel)
+    assert overload(tensor((0, 0)), 2, tensor((0, 1)), out0=out) is out
+    assert {k: v for k, v in launch.items() if k.endswith("_broadcast")} == expected
+
+
 def test_vendor_pointwise_cache_accepts_the_published_config_without_balance_grid():
     from types import SimpleNamespace
 
