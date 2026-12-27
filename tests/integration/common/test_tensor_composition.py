@@ -104,6 +104,22 @@ def test_strided_vector_indices(dtype):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("size", [0, 4])
+def test_vector_gather_strided_indices_and_backward(size):
+    source = torch.arange(17, dtype=torch.float32)
+    indices = torch.tensor([3, 0, 7, 0, 3, 0, 0, 0])
+    host = source[1::2].requires_grad_()
+    device = source.to("flagos:0")[1::2].requires_grad_()
+    expected = host.gather(-1, indices[::2][:size])
+    actual = device.gather(-1, indices.to(device.device)[::2][:size])
+    assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    expected.backward(torch.ones_like(expected))
+    actual.backward(torch.ones_like(actual))
+    torch.testing.assert_close(device.grad.cpu(), host.grad, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 def test_leaky_relu_preserves_pointwise_values():
     host = torch.tensor([[-3.125, -1.25, 0.125], [2.0, 0.0, -0.625]])
     data = host.to("flagos:0")
