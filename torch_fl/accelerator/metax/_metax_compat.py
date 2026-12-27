@@ -791,6 +791,11 @@ def patch_torch_cuda_for_metax():
     # The public backend is flagos. Keep its seed/state API synchronized with
     # the CUDA-shaped Philox generators required by the MetaX FlagGems path.
     if _flagos is not None:
+        from torch_fl.accelerator.nvidia._cuda_compat import (
+            _get_flagos_generator_state,
+            _set_flagos_generator_state,
+        )
+
         native_manual_seed = _flagos.manual_seed
         native_manual_seed_all = _flagos.manual_seed_all
 
@@ -804,11 +809,11 @@ def patch_torch_cuda_for_metax():
 
         def _flagos_get_rng_state(device="flagos"):
             idx = _resolve_rng_device_index(device, _current_device, _rng_device_count)
-            return _get_cuda_generator(idx).get_state()
+            return _get_flagos_generator_state(idx, _get_cuda_generator(idx))
 
         def _flagos_set_rng_state(state, device="flagos"):
             idx = _resolve_rng_device_index(device, _current_device, _rng_device_count)
-            _get_cuda_generator(idx).set_state(state)
+            _set_flagos_generator_state(idx, _get_cuda_generator(idx), state)
 
         _flagos.manual_seed = _flagos_manual_seed
         _flagos.manual_seed_all = _flagos_manual_seed_all
@@ -1004,6 +1009,8 @@ def _patch_cuda_tensor_ops(metax_path):
         if not _is_metax_device_tensor(self):
             return _orig_zero(self)
         if not self.is_contiguous():
+            if self.device.type in ("flagos", "privateuseone"):
+                return _orig_fill(self, 0)
             raise NotImplementedError(
                 "MetaX compat: zero_() on non-contiguous CUDA tensors is not supported. "
                 "Call .contiguous() first."

@@ -215,6 +215,12 @@ def test_nvidia_and_metax_patch_flagos_rng_state_bounds(monkeypatch):
     import torch
     from torch_fl.accelerator.metax import _metax_compat
     from torch_fl.accelerator.nvidia import _cuda_compat
+    from torch_fl.flagos import random as flagos_random
+
+    native = [torch.Generator().manual_seed(i) for i in range(2)]
+    monkeypatch.setattr(
+        flagos_random._C, "_get_default_generator", lambda idx: native[idx]
+    )
 
     # 1. Verify NVIDIA patch_torch_cuda_for_flagos() enforces bounds & current_device
     class FakeCudaLib:
@@ -224,6 +230,7 @@ def test_nvidia_and_metax_patch_flagos_rng_state_bounds(monkeypatch):
 
     fake_flagos_nv = types.SimpleNamespace(
         device_count=lambda: 2,
+        is_initialized=lambda: True,
         current_device=lambda: 1,
         set_device=lambda idx: None,
         Event=None,
@@ -247,6 +254,8 @@ def test_nvidia_and_metax_patch_flagos_rng_state_bounds(monkeypatch):
         _C=types.SimpleNamespace(),
         device=torch.device,
         tensor=torch.tensor,
+        cat=torch.cat,
+        contiguous_format=torch.contiguous_format,
         int64=torch.int64,
         uint8=torch.uint8,
         initial_seed=lambda: 12345,
@@ -272,6 +281,31 @@ def test_nvidia_and_metax_patch_flagos_rng_state_bounds(monkeypatch):
     with pytest.raises(RuntimeError, match="Invalid device index 2 for 2"):
         fake_flagos_nv.set_rng_state(fake_flagos_nv.get_rng_state(0), 2)
 
+    # FlagGems reads exactly two words. Public snapshots must also replay a
+    # native draw and leave the other device and the CPU default untouched.
+    philox = fake_cuda_nv.default_generators[1]
+    saved = fake_flagos_nv.get_rng_state(1)
+    other = fake_flagos_nv.get_rng_state(0)
+    cpu = torch.get_rng_state()
+    old_state = philox.get_state()
+    assert old_state.numel() == 16
+    first = torch.rand(5, generator=native[1])
+    philox.manual_seed(123)
+    advanced = fake_flagos_nv.get_rng_state(1)
+    assert not torch.equal(advanced, saved)
+    with pytest.raises((RuntimeError, ValueError)):
+        fake_flagos_nv.set_rng_state(saved[:-1], 1)
+    assert torch.equal(fake_flagos_nv.get_rng_state(1), advanced)
+    padded = torch.cat((saved[:1], saved))
+    fake_flagos_nv.set_rng_state(padded[1:], 1)
+    assert torch.equal(philox.get_state(), old_state)
+    assert torch.equal(torch.rand(5, generator=native[1]), first)
+    legacy = torch.tensor([29, 4], dtype=torch.int64).view(torch.uint8)
+    fake_flagos_nv.set_rng_state(legacy, 1)
+    assert torch.equal(philox.get_state(), legacy)
+    assert torch.equal(fake_flagos_nv.get_rng_state(0), other)
+    assert torch.equal(torch.get_rng_state(), cpu)
+
     # 2. Verify MetaX patch_torch_cuda_for_metax() enforces bounds & zero-device safety
     dev_count = [2]
     fake_flagos_mx = types.SimpleNamespace(
@@ -291,6 +325,7 @@ def test_nvidia_and_metax_patch_flagos_rng_state_bounds(monkeypatch):
     )
     monkeypatch.setattr(_metax_compat, "torch", fake_torch_mx)
     monkeypatch.setattr(_metax_compat, "_patched", False)
+    monkeypatch.setattr(_metax_compat, "_mcruntime", None)
     monkeypatch.setattr(_metax_compat, "_cuda_generators", {})
     monkeypatch.setattr(
         _metax_compat,

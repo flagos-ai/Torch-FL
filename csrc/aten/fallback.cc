@@ -7,10 +7,8 @@
 #include "fallback.h"
 #include "route.h"
 
-#if defined(FLAGOS_ACCEL_PPU)
 #include <ATen/MemoryOverlap.h>
 #include <runtime/generator.h>
-#endif
 
 #if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
 #include <native_host/cuda_graph.h>
@@ -97,9 +95,8 @@ void cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
         : schema.name() + "." + schema.overload_name();
     fprintf(stderr, "[flagos cpu_fallback] %s\n", name.c_str());
   }
-#if defined(FLAGOS_ACCEL_PPU)
-  // PPU leaves random_.from unclaimed. CPU staging must consume the selected
-  // device generator, without advancing the global CPU stream.
+  // If the wheel leaves random_.from unclaimed, CPU staging must consume
+  // the selected device generator without advancing the global CPU stream.
   const auto& schema = op.schema();
   if (schema.name() == "aten::random_" && schema.overload_name() == "from") {
     const auto count = schema.arguments().size();
@@ -116,7 +113,6 @@ void cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
       generator = at::detail::createCPUGenerator(seed);
     }
   }
-#endif
   if (event) {
     event->effective = "cpu_fallback";
     event->reason = "unregistered";

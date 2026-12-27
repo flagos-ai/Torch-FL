@@ -928,14 +928,7 @@ def patch_torch_cuda_for_dcu(*, flaggems_flash=False) -> bool:
 
 
 def install_dcu_rng_bridge() -> bool:
-    """Make ``torch.flagos`` expose DTK's real CUDA RNG streams.
-
-    The PrivateUse1 generator remains available for explicit ``flagos``
-    generators, but generator-less DCU kernels use the CUDA generator injected
-    by the boxing/codegen path.  Delegating state and seeding here makes both
-    paths observe one public stream without replacing DTK's CUDA generator
-    collection or its native ``torch.cuda`` methods.
-    """
+    """Checkpoint both native DCU draws and the FlagGems Philox stream."""
     global _patched
     if _patched:
         return True
@@ -943,6 +936,10 @@ def install_dcu_rng_bridge() -> bool:
     import torch
 
     from torch_fl import flagos
+    from torch_fl.accelerator.nvidia._cuda_compat import (
+        _get_flagos_generator_state,
+        _set_flagos_generator_state,
+    )
 
     generators = getattr(torch.cuda, "default_generators", None)
     if generators is None:
@@ -985,13 +982,13 @@ def install_dcu_rng_bridge() -> bool:
         idx = _resolve_rng_device_index(
             device, _rng_current_device, lambda: len(generators)
         )
-        return generators[idx].get_state()
+        return _get_flagos_generator_state(idx, generators[idx])
 
     def set_rng_state(state, device="flagos"):
         idx = _resolve_rng_device_index(
             device, _rng_current_device, lambda: len(generators)
         )
-        generators[idx].set_state(state)
+        _set_flagos_generator_state(idx, generators[idx], state)
 
     # Keep the native PrivateUse1 seed bookkeeping in sync while exposing the
     # state object that the actual DCU CUDA kernels consume.
