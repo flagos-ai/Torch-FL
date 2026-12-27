@@ -80,7 +80,7 @@ from pathlib import Path
 # DECLARE_DISPATCHER in generated/ops.h exactly (else the build won't link).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ascend_nz import SOURCE as NZ_SOURCE  # noqa: E402
-from codegen_ops import schema_to_cpp_name  # noqa: E402
+from codegen_ops import index_add_out_template, schema_to_cpp_name  # noqa: E402
 from ascend_complex import HELPERS as COMPLEX_HELPERS, branch as complex_branch  # noqa: E402
 from ascend_linalg import HELPERS as LINALG_HELPERS, TEMPLATES as LINALG_TEMPLATES  # noqa: E402
 
@@ -326,6 +326,7 @@ OPS = {
     "aminmax": ("aminmax", "Aminmax"),
     # ---- prod: (Tensor, optional dtype) -> scalar ----
     "prod": ("prod", "Prod"),
+    "prod.int_out": ("prod_int_out", "ProdDim"),
     # ---- gemm family (cubeMathType) ----
     # mm/bmm: functional + .out variants. aclnn mm=aclnnMm, bmm=aclnnBatchMatMul.
     #   The .out variant is a generic codegen capability (any op whose .out kernel
@@ -382,6 +383,7 @@ OPS = {
     "masked_fill.Tensor": ("masked_fill_tensor", "InplaceMaskedFillTensor"),
     "gather": ("gather", "Gather"),
     "index_select": ("index_select", "IndexSelect"),
+    "index_add.out": ("index_add_out", "Scatter"),
     "index_copy.out": ("index_copy_out", "InplaceIndexCopy"),
     "scatter_add.out": ("scatter_add_out", "Scatter"),
     "nonzero": ("nonzero", "Nonzero"),
@@ -957,26 +959,17 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Scalar& other) {{
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 """
 
-# Shared dim-normalization + reduced-shape prologue for reduce categories.
-# Mirrors the handwritten sum.cc: negative dims are wrapped to [0,ndim); an
-# empty dim list means "reduce all"; the output shape drops (or, with keepdim,
-# sets to 1) each reduced dim. Dims are erased high-to-low so earlier erases do
-# not shift later indices.
+# Validate amin/amax axes before indexing shapes or launching ACLNN.
 _REDUCE_DIMS_PROLOGUE = """\
   namespace ascend = at::native::flagos::ascend;
-  int64_t ndim = self.dim();
+  if (self.numel() == 0) at::native::zero_numel_check_dims(self, dim, "{cpu_op}()");
+  const auto axes = at::native::make_dim_mask(dim, self.dim());
+  if (self.dim() == 0) return self.clone();
+  const auto out_shape = at::native::shape_from_dim_mask(self, axes, keepdim);
+  if (self.numel() == 0) return at::empty(out_shape, self.options());
   std::vector<int64_t> norm_dims;
-  if (!dim.empty()) {{
-    for (int64_t d : dim) norm_dims.push_back(d < 0 ? d + ndim : d);
-  }} else {{
-    for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
-  }}
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  for (int64_t d : sorted_dims) {{
-    if (keepdim) out_shape[d] = 1;
-    else out_shape.erase(out_shape.begin() + d);
+  for (int64_t d = 0; d < self.dim(); ++d) {{
+    if (axes[d]) norm_dims.push_back(d);
   }}
 """
 
@@ -1596,6 +1589,15 @@ at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& mat1, const at::Te
       mat1.scalar_type() != mat2.scalar_type()) {{
     auto cpu_result = at::{cpu_op}(self.cpu(), mat1.cpu(), mat2.cpu(), beta, alpha);
     return ascend::MoveCpuResultToDevice(std::move(cpu_result), mat1);
+  }}
+  // Scaled ACLNN addmm rounds the product before adding the bias in low
+  // precision. Keep the ordinary linear path and FP16-only devices unchanged.
+  const auto dtype = mat1.scalar_type();
+  if ((dtype == at::kHalf || dtype == at::kBFloat16) && self.scalar_type() == dtype &&
+      (!alpha.equal(1) || (!beta.equal(1) && !beta.equal(0))) &&
+      ascend::IsMatmulDtypeSupported(at::kFloat)) {{
+    return {kernel}(self.to(at::kFloat), mat1.to(at::kFloat), mat2.to(at::kFloat),
+                    beta, alpha).to(dtype);
   }}
   std::vector<int64_t> out_shape = {{mat1.size(0), mat2.size(1)}};
   auto out = ascend::OpPreparation::apply_tensor_without_format(out_shape, self.options());
@@ -2494,14 +2496,15 @@ at::Tensor {kernel}(const at::Tensor& self, ::std::optional<at::ScalarType> dtyp
     .layout(layout.value_or(self.layout()))
     .device(device.value_or(self.device()))
     .pinned_memory(pin_memory.value_or(false));
-  auto fmt = memory_format.value_or(at::MemoryFormat::Contiguous);
+  auto fmt = memory_format.value_or(at::MemoryFormat::Preserve);
   // Preserve replicates self's strides when it can; see T_EMPTY_LIKE for why
   // suggest_memory_format() is not a valid stand-in.
   auto result = (fmt == at::MemoryFormat::Preserve && self.is_non_overlapping_and_dense())
     ? at::empty_strided(self.sizes(), self.strides(), options)
     : at::empty(self.sizes(), options,
                 fmt == at::MemoryFormat::Preserve ? self.suggest_memory_format() : fmt);
-  result.zero_();
+  // Use the Ascend scalar fill so compilation cannot re-enter FlagGems zero_.
+  result.fill_(0);
   return result;
 }}
 
@@ -3277,6 +3280,39 @@ at::Tensor {kernel}(const at::Tensor& self, std::optional<at::ScalarType> dtype)
 REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 """
 
+T_PROD_INT_OUT = """\
+at::Tensor& {kernel}(const at::Tensor& self, int64_t dim, bool keepdim,
+                     std::optional<at::ScalarType> dtype, at::Tensor& out) {{
+  namespace ascend = at::native::flagos::ascend;
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  const auto out_dtype = at::native::get_dtype_from_result(out, dtype);
+  TORCH_CHECK(out.scalar_type() == out_dtype, "prod expected out tensor to have dtype ",
+              out_dtype, ", but got ", out.scalar_type());
+  TORCH_CHECK(out.device() == self.device(), "prod expects out on the input device");
+  if (self.dim() > 8) {{
+    return at::native::call_fallback_fn<&cpu_fallback, at::_ops::prod_int_out>::call(
+        self, dim, keepdim, dtype, out);
+  }}
+
+  const auto shape = at::meta::get_reduction_shape(self, {{axis}}, keepdim);
+  auto input = self.to(out_dtype);
+  if (input.is_alias_of(out)) input = input.clone();
+  at::native::resize_output(out, shape);
+  at::assert_no_internal_overlap(out);
+  if (!out.numel()) return out;
+  if (!input.numel()) return out.fill_(1);
+  if (!input.dim()) return out.copy_(input);
+
+  ascend::AclTensorWrapper acl_in(input), acl_out(out);
+  EXEC_ASCEND_CMD_SIG({aclnn},
+      (const aclTensor*, int64_t, bool, aclDataType, aclTensor*, uint64_t*, aclOpExecutor**),
+      acl_in.get(), axis, keepdim, ascend::ToAclDataType(out_dtype), acl_out.acl_tensor);
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
+"""
+
 # reduce_minmax_all: max(self) / min(self) -> 0-d tensor over ALL elements.
 #   aclnn<Max/Min>(self, out); out keeps self's dtype. transformers' generate()
 #   loop calls unfinished_sequences.max() to test the stop condition.
@@ -3753,6 +3789,11 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kAscend, {kernel})
 T_INPLACE_ADD_TENSOR = """\
 at::Tensor& {kernel}(at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {{
   namespace ascend = at::native::flagos::ascend;
+  if (!self.sizes().equals(other.sizes())) {{
+    auto shape = at::infer_size_dimvector(self.sizes(), other.sizes());
+    TORCH_CHECK(self.sizes().equals(shape), "output with shape ", self.sizes(),
+                " doesn't match the broadcast shape ", shape);
+  }}
   auto other_c = other.is_privateuseone()
       ? (other.scalar_type() == self.scalar_type() ? other : other.to(self.scalar_type()))
       : other.to(self.options());
@@ -5166,6 +5207,7 @@ CATEGORIES = {
     "cummax_cummin": T_CUMMAX_CUMMIN,
     "aminmax": T_AMINMAX,
     "prod": T_PROD,
+    "prod_int_out": T_PROD_INT_OUT,
     "gemm_addmm": T_GEMM_ADDMM,
     "gemm_baddbmm": T_GEMM_BADDBMM,
     "gemm_addmv": T_GEMM_ADDMV,
@@ -5215,6 +5257,11 @@ CATEGORIES = {
     "masked_fill_tensor": T_MASKED_FILL_TENSOR,
     "gather": T_GATHER,
     "index_select": T_INDEX_SELECT,
+    "index_add_out": index_add_out_template(
+        "kAscend",
+        "auto result = at::empty(input.sizes(), input.options());\n"
+        "  at::scatter_add_out(result, input, axis, indices, updates);",
+    ),
     "index_copy_out": T_INDEX_COPY_OUT,
     "scatter_add_out": T_SCATTER_ADD_OUT,
     "nonzero": T_NONZERO,

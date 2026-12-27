@@ -89,18 +89,18 @@ inline bool ConfiguredDtypeMatchesArgs(uint64_t mask, const Args&... args) {
 // a new dtype-carrying argument type is one overload, not a second parameter
 // list.
 inline bool FlagGemsRejectsArg(const char* op_name, const at::Tensor& t) {
-  return FlagGemsRejectsOpDtype(op_name, t.scalar_type());
+  return t.defined() && FlagGemsRejectsOpDtype(op_name, t.scalar_type());
 }
 
 inline bool FlagGemsRejectsArg(const char* op_name,
                                const ::std::optional<at::Tensor>& t) {
-  return t.has_value() && FlagGemsRejectsOpDtype(op_name, t->scalar_type());
+  return t.has_value() && FlagGemsRejectsArg(op_name, *t);
 }
 
 inline bool FlagGemsRejectsArg(const char* op_name,
                                const at::ArrayRef<at::Tensor>& l) {
   for (const auto& t : l) {
-    if (FlagGemsRejectsOpDtype(op_name, t.scalar_type())) return true;
+    if (FlagGemsRejectsArg(op_name, t)) return true;
   }
   return false;
 }
@@ -108,7 +108,7 @@ inline bool FlagGemsRejectsArg(const char* op_name,
 inline bool FlagGemsRejectsArg(const char* op_name,
                                const at::ITensorListRef& l) {
   for (const auto& t : l) {
-    if (FlagGemsRejectsOpDtype(op_name, t.scalar_type())) return true;
+    if (FlagGemsRejectsArg(op_name, t)) return true;
   }
   return false;
 }
@@ -155,20 +155,42 @@ class Dispatcher {
 
   void RegisterKernel(Backend device, FnPtr fn) {
     switch (device) {
-      case Backend::kFlagGemsCpp:   flaggems_cpp_fn_ = fn;     break;
-      case Backend::kFlagGems:      flaggems_fn_ = fn;         break;
-      case Backend::kAscend:        ascend_fn_ = fn;           break;
-      case Backend::kMthreads:      mthreads_fn_ = fn;        break;
+      case Backend::kFlagGemsCpp:
+        flaggems_cpp_fn_.store(fn, std::memory_order_release);
+        break;
+      case Backend::kFlagGems:
+        flaggems_fn_.store(fn, std::memory_order_release);
+        break;
+      case Backend::kAscend:
+        ascend_fn_.store(fn, std::memory_order_release);
+        break;
+      case Backend::kMthreads:
+        mthreads_fn_.store(fn, std::memory_order_release);
+        break;
       case Backend::kMetax:
         metax_fn_.store(fn, std::memory_order_release);
         break;
-      case Backend::kTsingMicro:    tsingmicro_fn_ = fn;       break;
-      case Backend::kEnflame:       enflame_fn_ = fn;         break;
-      case Backend::kKunlunxin:     kunlunxin_fn_ = fn;        break;
-      case Backend::kIluvatar:      iluvatar_fn_ = fn;         break;
-      case Backend::kCambricon:     cambricon_fn_ = fn;        break;
-      case Backend::kTileOps:       tileops_fn_ = fn;          break;
-      case Backend::kApple:         apple_fn_ = fn;           break;
+      case Backend::kTsingMicro:
+        tsingmicro_fn_.store(fn, std::memory_order_release);
+        break;
+      case Backend::kEnflame:
+        enflame_fn_.store(fn, std::memory_order_release);
+        break;
+      case Backend::kKunlunxin:
+        kunlunxin_fn_.store(fn, std::memory_order_release);
+        break;
+      case Backend::kIluvatar:
+        iluvatar_fn_.store(fn, std::memory_order_release);
+        break;
+      case Backend::kCambricon:
+        cambricon_fn_.store(fn, std::memory_order_release);
+        break;
+      case Backend::kTileOps:
+        tileops_fn_.store(fn, std::memory_order_release);
+        break;
+      case Backend::kApple:
+        apple_fn_.store(fn, std::memory_order_release);
+        break;
       case Backend::kHygon:
         hygon_fn_.store(fn, std::memory_order_release);
         break;
@@ -182,13 +204,14 @@ class Dispatcher {
       // conf's "no accelerated impl here" verdict; kUncached is the sentinel
       // operator() uses before it has resolved the op. Listed explicitly rather
       // than via default: so adding a real backend still trips -Wswitch here.
+      case Backend::kDrobotics:  // Registered outside Dispatcher.
       case Backend::kNone:
       case Backend::kUncached:
         break;
     }
   }
 
-  // The kernel `device` resolves to, including GetFn's own degradation, or
+  // The kernel registered for this exact backend, or
   // nullptr. Lets a kernel set claim an empty slot without displacing the set
   // the conf's key actually names (soft_lowp/dispatch.cc).
   FnPtr KernelFor(Backend device) const {
@@ -216,22 +239,17 @@ class Dispatcher {
       configured = &GetBackendConfigForOp(op_name_);
       cached_config_.store(configured, std::memory_order_release);
     }
-    Backend backend = configured->backend;
-    auto fn = ResolveFn(op_name_, *configured, backend, args...);
-    LogDispatch(op_name_, backend);
-
-    if (!fn) {
-      ThrowIfForcedBackendMissing(op_name_, backend);
-      fn = fallback;
-    }
-
-    TORCH_CHECK(fn, op_name_, DispatchFailureMessage(backend));
-    return fn(std::forward<Args>(args)...);
+    return Invoke(op_name_, *configured, fallback, std::forward<Args>(args)...);
   }
 
   template <typename... Args>
   decltype(auto) DispatchBackend(Backend backend, Args&&... args) const {
     auto fn = GetFn(backend);
+    std::optional<RouteEvent> event;
+    if (RouteStatsEnabled()) {
+      event.emplace(op_name_, BackendName(backend), fn ? BackendName(backend) : "none",
+                    fn ? "direct" : MissingRouteReason(backend));
+    }
     TORCH_CHECK(fn, op_name_, DispatchFailureMessage(backend));
     return fn(std::forward<Args>(args)...);
   }
@@ -270,8 +288,8 @@ class Dispatcher {
   // spine of this path is that the pair is decoded to an ordinary one instead
   // of being spelled in a low-precision dtype. The other arms do not; and the
   // kernel the route lands on must exist. Where it does not -- an empty
-  // flaggems_cpp slot on a build without liboperators -- GetFn degrades to
-  // whatever else is registered, and that is not the route the conf named.
+  // flaggems_cpp slot on a build without liboperators -- an alternative
+  // registration cannot satisfy the requested route.
   // And the name must be the conf's: an op the table does not hold answers
   // kFlagGems, which the second test already refuses.
   bool RouteAcceptsDecoded(const char* route_key) const {
@@ -291,13 +309,8 @@ class Dispatcher {
   // runtime_error rather than TORCH_CHECK; the software path's callers expect
   // that.
   //
-  // DispatchAs resolves the key but its kernel comes out of GetFn, which
-  // degrades an empty slot to whatever else is registered: a conf naming
-  // flaggems for a key whose C++ slot is empty -- Medusa GPU, no liboperators --
-  // lands on this file's own fallback wrappers, which answers with the pair
-  // again. That degradation is the wrong answer here, so the fall-through is
-  // opt-in by naming a registered slot for the decoded pair.
-  //
+  // Decoded pairs require an exact slot. Any alternative must be named
+  // explicitly through FLAGOS_SOFT_LOWP_STAY_ON_ROUTE.
   // The kernel is returned rather than called here: the call belongs at the
   // call site, made on the kernel's own type (soft_lowp/ops.cc).
   FnPtr DecodedKernel(const std::string& route_key) const {
@@ -332,15 +345,7 @@ class Dispatcher {
   // key; the kernel is called with `args` alone.
   template <typename... Args>
   decltype(auto) DispatchAs(const char* op, Args&&... args) const {
-    const auto& configured = GetBackendConfigForOp(op);
-    auto backend = configured.backend;
-    auto fn = ResolveFn(op, configured, backend, args...);
-    LogDispatch(op, backend);
-
-    if (!fn) ThrowIfForcedBackendMissing(op, backend);
-
-    TORCH_CHECK(fn, op, DispatchFailureMessage(backend));
-    return fn(std::forward<Args>(args)...);
+    return Invoke(op, GetBackendConfigForOp(op), nullptr, std::forward<Args>(args)...);
   }
 
  private:
@@ -363,76 +368,132 @@ class Dispatcher {
   // The build's native kernel slot used when FlagGems cannot accept an input.
   // Measured dtype exceptions are selected through the configured dtype routes.
   std::pair<FnPtr, Backend> VendorSlot() const {
-    if (ascend_fn_)      return {ascend_fn_,      Backend::kAscend};
-    if (mthreads_fn_)    return {mthreads_fn_,    Backend::kMthreads};
-    if (auto fn = metax_fn_.load(std::memory_order_acquire)) return {fn, Backend::kMetax};
-    if (enflame_fn_)     return {enflame_fn_,     Backend::kEnflame};
-    if (kunlunxin_fn_)   return {kunlunxin_fn_,   Backend::kKunlunxin};
-    if (iluvatar_fn_)    return {iluvatar_fn_,    Backend::kIluvatar};
-    if (tsingmicro_fn_)  return {tsingmicro_fn_,  Backend::kTsingMicro};
-    if (apple_fn_)       return {apple_fn_,       Backend::kApple};
+    if (auto fn = GetFn(Backend::kAscend)) return {fn, Backend::kAscend};
+    if (auto fn = GetFn(Backend::kMthreads)) return {fn, Backend::kMthreads};
+    if (auto fn = GetFn(Backend::kMetax)) return {fn, Backend::kMetax};
+    if (auto fn = GetFn(Backend::kEnflame)) return {fn, Backend::kEnflame};
+    if (auto fn = GetFn(Backend::kKunlunxin)) return {fn, Backend::kKunlunxin};
+    if (auto fn = GetFn(Backend::kIluvatar)) return {fn, Backend::kIluvatar};
+    if (auto fn = GetFn(Backend::kTsingMicro)) return {fn, Backend::kTsingMicro};
+    if (auto fn = GetFn(Backend::kApple)) return {fn, Backend::kApple};
     return {nullptr, Backend::kNone};
   }
 
+  enum class RouteReason {
+    Configured, DtypeOverride, DtypeSlotMissing, OptionalSlotMissing,
+    DtypeRejected, NoVendorSlot
+  };
+
+  static const char* ReasonName(RouteReason reason) {
+    switch (reason) {
+      case RouteReason::Configured: return "direct";
+      case RouteReason::DtypeOverride: return "dtype_override";
+      case RouteReason::DtypeSlotMissing: return "dtype_slot_missing";
+      case RouteReason::OptionalSlotMissing: return "optional_slot_missing";
+      case RouteReason::DtypeRejected: return "dtype_rejected";
+      case RouteReason::NoVendorSlot: return "no_vendor_slot";
+    }
+    return "unknown";
+  }
+
   template <typename... Args>
-  FnPtr ResolveFn(const char* op_name, const BackendConfigEntry& configured, Backend& backend,
-                  const Args&... args) const {
+  decltype(auto) Invoke(const char* op, const BackendConfigEntry& configured,
+                        FnPtr fallback, Args&&... args) const {
+    auto backend = configured.backend;
+    RouteReason reason = RouteReason::Configured;
+    auto fn = ResolveFn(op, configured, backend, reason, args...);
+
+    if (fn) LogDispatch(op, backend, reason);
+    // The usual path makes no label lookups and needs no exception guard.
+    if (__builtin_expect(fn && !RouteStatsEnabled(), 1)) {
+      return fn(std::forward<Args>(args)...);
+    }
+    std::optional<RouteEvent> event;
+    if (RouteStatsEnabled()) {
+      event.emplace(op, BackendName(configured.backend), fn ? BackendName(backend) : "none",
+                    fn ? ReasonName(reason) : "forced_backend_missing");
+    }
+    if (!fn) {
+      ThrowIfForcedBackendMissing(op, backend);
+      if (event) {
+        event->reason = MissingRouteReason(backend);
+        if (fallback) event->effective = "wrapper_fallback";
+      }
+      fn = fallback;
+    }
+    TORCH_CHECK(fn, op, DispatchFailureMessage(backend));
+    return fn(std::forward<Args>(args)...);
+  }
+
+  // Only these substitutions are valid for an absent base kernel. Never
+  // substitute a conditional dtype slot or a kernel requested by name.
+  static Backend Alternative(Backend requested) {
+    switch (requested) {
+      case Backend::kFlagGemsCpp: return Backend::kFlagGems;
+      case Backend::kFlagGems:
+      case Backend::kTileOps: return Backend::kFlagGemsCpp;
+      default: return Backend::kUncached;
+    }
+  }
+
+  template <typename... Args>
+  FnPtr ResolveFn(const char* op_name, const BackendConfigEntry& configured,
+                  Backend& backend, RouteReason& reason, const Args&... args) const {
     for (const auto& candidate : configured.dtypes) {
       if (detail::ConfiguredDtypeMatchesArgs(candidate.dtype_mask, args...)) {
         if (auto fn = GetFn(candidate.backend)) {
           backend = candidate.backend;
+          reason = RouteReason::DtypeOverride;
           return fn;
         }
+        reason = RouteReason::DtypeSlotMissing;
       }
     }
     FnPtr fn = GetFn(backend);
-    if (backend != Backend::kFlagGems || fn == nullptr) return fn;
-    if (!detail::FlagGemsRejectsArgs(op_name, args...)) return fn;
+    if (!fn) {
+      const auto alternative = Alternative(backend);
+      fn = GetFn(alternative);
+      if (!fn) return nullptr;
+      reason = RouteReason::OptionalSlotMissing;
+      backend = alternative;
+    }
+    if (backend != Backend::kFlagGems ||
+        !detail::FlagGemsRejectsArgs(op_name, args...)) return fn;
 
     auto [vendor_fn, vendor_backend] = VendorSlot();
-    if (vendor_fn == nullptr) {
-      // FlagGems is the only implementation this build has for the op, so
-      // there is nothing to fall back to. Let the call fail where it would
-      // have failed anyway, rather than reporting a routing problem.
+    if (!vendor_fn) {
+      // Preserve the existing no-substitution policy for vendor gaps.
+      reason = RouteReason::NoVendorSlot;
       return fn;
     }
+    reason = RouteReason::DtypeRejected;
     backend = vendor_backend;
     return vendor_fn;
   }
 
   FnPtr GetFn(Backend device) const {
     switch (device) {
-      // Use the corresponding FlagGems kernel when the requested wrapper
-      // is unavailable in this build.
-      case Backend::kFlagGemsCpp:
-        return flaggems_cpp_fn_ ? flaggems_cpp_fn_ : flaggems_fn_;
-      case Backend::kFlagGems:
-        return flaggems_fn_ ? flaggems_fn_ : flaggems_cpp_fn_;
-      case Backend::kAscend:        return ascend_fn_;
-      case Backend::kMthreads:      return mthreads_fn_;
+      case Backend::kFlagGemsCpp: return flaggems_cpp_fn_.load(std::memory_order_acquire);
+      case Backend::kFlagGems:    return flaggems_fn_.load(std::memory_order_acquire);
+      case Backend::kAscend:        return ascend_fn_.load(std::memory_order_acquire);
+      case Backend::kMthreads:      return mthreads_fn_.load(std::memory_order_acquire);
       case Backend::kMetax:         return metax_fn_.load(std::memory_order_acquire);
-      case Backend::kTsingMicro:    return tsingmicro_fn_;
-      case Backend::kEnflame:       return enflame_fn_;
-      case Backend::kKunlunxin:     return kunlunxin_fn_;
-      case Backend::kIluvatar:      return iluvatar_fn_;
-      case Backend::kCambricon:     return cambricon_fn_;
-      case Backend::kApple:         return apple_fn_;
+      case Backend::kTsingMicro:    return tsingmicro_fn_.load(std::memory_order_acquire);
+      case Backend::kEnflame:       return enflame_fn_.load(std::memory_order_acquire);
+      case Backend::kKunlunxin:     return kunlunxin_fn_.load(std::memory_order_acquire);
+      case Backend::kIluvatar:      return iluvatar_fn_.load(std::memory_order_acquire);
+      case Backend::kCambricon:     return cambricon_fn_.load(std::memory_order_acquire);
+      case Backend::kApple:         return apple_fn_.load(std::memory_order_acquire);
       case Backend::kNvidia:        return nvidia_fn_.load(std::memory_order_acquire);
       case Backend::kHygon:         return hygon_fn_.load(std::memory_order_acquire);
       case Backend::kThead:         return thead_fn_.load(std::memory_order_acquire);
-      // TileOPs kernels live in Python and are bound via torch.library on
-      // PrivateUse1, which intercepts before this dispatcher is reached. A conf
-      // entry of "tileops" therefore only lands here when that registration did
-      // not happen (TileOPs missing, non-SM90 host, or the op was filtered out),
-      // so fall back instead of hard-failing on an empty slot.
-      case Backend::kTileOps:
-        if (tileops_fn_) return tileops_fn_;
-        return flaggems_cpp_fn_;
+      case Backend::kTileOps:       return tileops_fn_.load(std::memory_order_acquire);
       // "none" means the platform has no accelerated impl for this op. Codegen
       // is expected to skip m.impl() for it so the call reaches cpu_fallback
       // and never arrives here. Landing here means the registration and the
       // conf disagree, so return nullptr and let the caller raise -- with a
       // message that names the real cause (see DispatchFailureMessage).
+      case Backend::kDrobotics:
       case Backend::kNone:
         return nullptr;
       case Backend::kUncached:
@@ -445,7 +506,7 @@ class Dispatcher {
   FnPtr DecodedFallbackFn(const std::string& name, Backend& backend) const {
     if (ParseBackendName(name, &backend)) {
       switch (backend) {
-        case Backend::kFlagGemsCpp: return flaggems_cpp_fn_;
+        case Backend::kFlagGemsCpp: return flaggems_cpp_fn_.load(std::memory_order_acquire);
         case Backend::kNvidia: return nvidia_fn_.load(std::memory_order_acquire);
         case Backend::kHygon: return hygon_fn_.load(std::memory_order_acquire);
         default: break;
@@ -489,31 +550,37 @@ class Dispatcher {
            "registered for";
   }
 
-  static void LogDispatch(const char* op_name, Backend backend) {
+  static void LogDispatch(const char* op_name, Backend backend,
+                          RouteReason reason = RouteReason::Configured) {
     static const bool enabled = LogEnabled("dispatch");
     if (!enabled) return;
     fprintf(stderr, "[flagos dispatch] %s -> %s\n", op_name,
             BackendLogName(backend));
+    // Preserve the original dispatch line for existing trace readers.
+    if (reason != RouteReason::Configured) {
+      fprintf(stderr, "[flagos route] %s effective=%s reason=%s\n",
+              op_name, BackendLogName(backend), ReasonName(reason));
+    }
   }
 
   const char* op_name_ = nullptr;
   // Per-op backend cache for the hot operator() path (see comment there).
   // Publish the immutable entry as one pointer, including its dtype clauses.
   mutable std::atomic<const BackendConfigEntry*> cached_config_{nullptr};
-  FnPtr flaggems_cpp_fn_   = nullptr;
-  FnPtr flaggems_fn_       = nullptr;
+  std::atomic<FnPtr> flaggems_cpp_fn_{nullptr};
+  std::atomic<FnPtr> flaggems_fn_{nullptr};
   std::atomic<FnPtr> nvidia_fn_{nullptr};
   std::atomic<FnPtr> hygon_fn_{nullptr};
-  FnPtr ascend_fn_         = nullptr;
-  FnPtr mthreads_fn_       = nullptr;
+  std::atomic<FnPtr> ascend_fn_{nullptr};
+  std::atomic<FnPtr> mthreads_fn_{nullptr};
   std::atomic<FnPtr> metax_fn_{nullptr};
-  FnPtr tsingmicro_fn_     = nullptr;
-  FnPtr enflame_fn_        = nullptr;
-  FnPtr kunlunxin_fn_      = nullptr;
-  FnPtr iluvatar_fn_       = nullptr;
-  FnPtr cambricon_fn_      = nullptr;
-  FnPtr tileops_fn_        = nullptr;
-  FnPtr apple_fn_          = nullptr;
+  std::atomic<FnPtr> tsingmicro_fn_{nullptr};
+  std::atomic<FnPtr> enflame_fn_{nullptr};
+  std::atomic<FnPtr> kunlunxin_fn_{nullptr};
+  std::atomic<FnPtr> iluvatar_fn_{nullptr};
+  std::atomic<FnPtr> cambricon_fn_{nullptr};
+  std::atomic<FnPtr> tileops_fn_{nullptr};
+  std::atomic<FnPtr> apple_fn_{nullptr};
   std::atomic<FnPtr> thead_fn_{nullptr};
 };
 

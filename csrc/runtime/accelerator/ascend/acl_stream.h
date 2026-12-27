@@ -17,6 +17,8 @@
 
 namespace at::native::flagos::ascend {
 
+FLAGOS_EXPORT void CountAclnnEnqueue();
+
 // Returns the default ACL stream of the *current* device. Every Ascend op on
 // that device shares it, so implicit ordering holds without explicit
 // synchronization.

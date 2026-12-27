@@ -103,11 +103,16 @@ def _patch_native_cuda_probe() -> None:
 
     Save the binding in ``torch.cuda._flagos_original_is_available`` for
     diagnostics. The CUDA alias captures the runtime probe earlier, immediately
-    after vendor preparation.
+    after vendor preparation. An explicit MUSA alias opt-out keeps the public
+    CUDA probe tied to the CUDA runtime.
     """
     from torch_fl.compile.device_interface import is_native_accelerator
 
     if not is_native_accelerator():
+        return
+    if _platform.build_info().platform == "musa" and not _env.flag(
+        "FLAGOS_ALIAS_CUDA", True
+    ):
         return
     if getattr(torch.cuda, "_flagos_native_patched", False):
         return
@@ -338,14 +343,19 @@ def pin_compile_threads() -> bool:
     platform = _platform.build_info().platform
     from torch_fl.compile.device_interface import _torch_has_cuda_kernels
     from torch_fl.compile.flagtree_shim import flagtree_backend
+    from torch_fl.compile.platform_profile import platform_profile
 
-    if platform == "gcu":
+    profile = platform_profile()
+    if profile.compiler == "triton" and not profile.is_cuda_like:
+        # Non-CUDA-like Triton platforms (Ascend, GCU, MUSA, Iluvatar,
+        # Kunlunxin, TsingMicro, Cambricon) link the CPU-only torch wheel and
+        # own their runtime state in-process; a spawned compile_worker imports
+        # torch+triton without torch_fl and either finds no active GPU backend
+        # (`set_driver_to_gpu()`) or crashes on worker-compiled binaries.
         vendor_pinned = True
     else:
         backend = flagtree_backend()
-        vendor_pinned = backend == "ppu" or (
-            platform == "musa" and backend == "mthreads"
-        )
+        vendor_pinned = backend == "ppu"
 
     # The default FlagGems-primary CUDA wheel links the CPU-only pip torch, where
     # `torch.cuda.is_available()` is torch_fl's own shim. The compile worker
@@ -446,6 +456,11 @@ def _resolve_config_patches(
     # options={"triton.max_tiles": ...} above still wins.
     if platform == "gcu":
         patches.setdefault("triton.max_tiles", 1)
+
+    # Preserve eager BF16 rounding between fused pointwise operations. Keeping
+    # FP32 intermediates here changes MetaX sequence classification scores.
+    if platform == "metax":
+        patches.setdefault("emulate_precision_casts", True)
 
     # CUDA graphs need torch.cuda.CUDAGraph, a dummy base class in the CPU torch
     # wheel ("Tried to instantiate dummy base class CUDAGraph"). mode=
@@ -652,6 +667,21 @@ def flagos_compile_backend(
     # answer True and the device interface must be resolvable before the
     # codegen backend registration reads them.
     register_inductor_device()
+
+    build = _platform.build_info()
+    if build.platform == "metax" and not build.native_hosts:
+        from torch._inductor import config
+
+        from torch_fl.compile.metax_lowering import configure_metax_precision
+
+        # Dynamo adds SymInt inputs when it generalizes a second sequence
+        # length, even with dynamic=None. Inductor's coalescing analysis can
+        # spend minutes simplifying those sizes before rejecting them (#662).
+        if (
+            dynamic or any(isinstance(x, torch.SymInt) for x in example_inputs)
+        ) and hasattr(config.triton, "coalesce_tiling_analysis"):
+            config_patches.setdefault("triton.coalesce_tiling_analysis", False)
+        configure_metax_precision(gm, config_patches)
 
     # Hand the graph to inductor untouched -- it is on flagos and stays there.
     try:

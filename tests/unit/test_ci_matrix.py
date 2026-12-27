@@ -66,9 +66,7 @@ def _run(event="pull_request", files="", labels="", dispatch=""):
     "path",
     [
         "torch_fl/accelerator/{platform}/__init__.py",
-        # csrc/aten/backends/<vendor>/ exists only where a vendor kernel library
-        # does; the CUDA-ABI vendors (nvidia, hygon, thead) have none, so that
-        # path is asserted separately below rather than for every lane.
+        # Only some vendors have an ATen kernel directory. Check those below.
         ".github/scripts/hooks/set_env_{platform}.sh",
         ".github/scripts/set_env_{platform}.sh",
         ".github/configs/{platform}.yml",
@@ -90,9 +88,13 @@ def test_a_vendor_kernel_tree_selects_its_own_lane():
         ("apple", True),
         ("ascend", True),
         ("thead", False),
-        ("hygon", False),
+        ("hygon", True),
     ):
         assert (root / vendor).is_dir() is has_tree, vendor
+
+    result, selected = _run(files="csrc/aten/backends/hygon/fft.cc")
+    assert result.returncode == 0, result.stderr
+    assert selected == lanes("hygon")
 
 
 @pytest.mark.parametrize(

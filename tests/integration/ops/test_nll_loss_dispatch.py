@@ -208,3 +208,55 @@ class TestNllLossForwardAscendDispatch:
         """Verify nll_loss_forward on ascend backend matches CPU reference."""
         result = _run_nll_subprocess({"FLAGOS_OP_nll_loss_forward": "ascend"})
         assert result.returncode == 0, result.stderr
+
+    @pytest.mark.ascend
+    def test_ascend_rejects_mixed_devices(self):
+        env = dict(
+            os.environ,
+            TORCH_DEVICE_BACKEND_AUTOLOAD="0",
+            FLAGOS_OP_nll_loss_forward="ascend",
+            FLAGOS_OP_nll_loss_backward="ascend",
+            FLAGOS_LOG="dispatch",
+        )
+        code = """
+import pytest
+import torch_fl
+import torch
+
+torch_fl.flagos.init()
+forward = torch.ops.aten.nll_loss_forward.default
+backward = torch.ops.aten.nll_loss_backward.default
+host = dict(
+    self=torch.linspace(-2, 1, 40).reshape(4, 10).log_softmax(1),
+    target=torch.tensor([0, -100, 5, 9]),
+    weight=torch.arange(1, 11, dtype=torch.float32),
+)
+options = dict(reduction=1, ignore_index=-100)
+expected, total_weight = forward(**host, **options)
+device = {name: tensor.to('flagos:0') for name, tensor in host.items()}
+for name in ('target', 'weight'):
+    mixed = {**device, name: host[name]}
+    with pytest.raises(RuntimeError, match=rf'same device.*{name}'):
+        forward(**mixed, **options)
+
+host.update(grad_output=torch.tensor(0.5), total_weight=total_weight)
+device.update(grad_output=host['grad_output'].to('flagos:0'), total_weight=total_weight.to('flagos:0'))
+for name in ('grad_output', 'target', 'weight', 'total_weight'):
+    mixed = {**device, name: host[name]}
+    with pytest.raises(RuntimeError, match=rf'same device.*{name}'):
+        backward(**mixed, **options)
+
+actual, actual_total_weight = forward(
+    **{name: device[name] for name in ('self', 'target', 'weight')}, **options
+)
+actual_grad = backward(**device, **options)
+torch.testing.assert_close(actual.cpu(), expected)
+torch.testing.assert_close(actual_total_weight.cpu(), total_weight)
+torch.testing.assert_close(actual_grad.cpu(), backward(**host, **options))
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", code], env=env, capture_output=True, text=True
+        )
+        assert result.returncode == 0, result.stderr
+        for op in ("nll_loss_forward", "nll_loss_backward"):
+            assert f"[flagos dispatch] {op} -> ascend" in result.stderr, result.stderr
