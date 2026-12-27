@@ -32,6 +32,15 @@ OPERATORS = {"argmin": "argmin", "max": "max.dim", "min": "min.dim"}
 
 
 @pytest.mark.anyplatform
+def test_mean_all_axes_promotes_strided_input():
+    host = torch.arange(24, dtype=torch.float16).view(2, 3, 4)
+    options = dict(dim=None, keepdim=True, dtype=torch.float32)
+    result = host.to(DEVICE).transpose(0, 1).mean(**options)
+    assert result.device == DEVICE
+    torch.testing.assert_close(result.cpu(), host.transpose(0, 1).mean(**options))
+
+
+@pytest.mark.anyplatform
 def test_softmax_preserves_double_precision():
     x = torch.linspace(-3, 3, 17, dtype=torch.float64)
     grid = torch.linspace(-40, 40, 3 * 513, dtype=torch.float64).reshape(3, 513)

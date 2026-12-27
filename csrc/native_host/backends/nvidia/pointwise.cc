@@ -67,8 +67,8 @@ at::Tensor TryDivide(const at::Tensor& left, const at::Tensor& right) {
   const auto dtype = left.scalar_type();
   const bool deterministic = at::globalContext().deterministicAlgorithms();
   const bool fp16 = dtype == at::kHalf && deterministic;
-  const bool promote = dtype == at::kFloat && deterministic &&
-      c10::isIntegralType(right.scalar_type(), true);
+  // Let TensorIterator choose the output strides for broadcast integer divisors.
+  const bool promote = dtype == at::kFloat && c10::isIntegralType(right.scalar_type(), true);
   if ((dtype != at::kFloat && !fp16) || (right.scalar_type() != dtype && !promote) ||
       !left.device().is_privateuseone() || left.device() != right.device() ||
       left.layout() != at::kStrided || right.layout() != at::kStrided ||

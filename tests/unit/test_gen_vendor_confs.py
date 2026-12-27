@@ -417,9 +417,12 @@ def test_kunlunxin_measured_set_is_a_measured_subset_of_the_ceiling():
     assert measured <= g.flaggems_python_ops_for("kunlunxin")
     dual_routes = measured & g.vendor_native_ops("kunlunxin")
     assert dual_routes == g.KUNLUNXIN_DTYPE_ROUTES.keys()
-    conf = (g.CONF_DIR / "backends_kunlunxin.conf").read_text()
+    path = g.CONF_DIR / "backends_kunlunxin.conf"
+    conf = path.read_text()
+    staged = g.render_native_host_config("kunlunxin", g.parse_conf(path))
     for op in dual_routes:
         assert f"{op} = flaggems; {g.KUNLUNXIN_DTYPE_ROUTES[op]}  # kunlunxin\n" in conf
+        assert f"{op} = flaggems; {g.KUNLUNXIN_DTYPE_ROUTES[op]}\n" in staged
     assert "kunlunxin" not in g.FLAGGEMS_PYTHON_PLATFORMS
     assert g.native_measured_python_ops("kunlunxin") == measured
 

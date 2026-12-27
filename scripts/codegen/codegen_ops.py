@@ -2494,6 +2494,8 @@ def gen_flaggems_python_kernel(
                 "    }\n"
                 "  }\n"
                 "#endif\n"
+                "  // The published mean_dim host accepts an empty list for all axes, but not None.\n"
+                "  if (!dim.has_value()) dim = at::IntArrayRef{};\n"
                 "#if defined(USE_DCU)\n"
                 "  const auto output_dtype = dtype.value_or(self.scalar_type());\n"
                 '  TORCH_CHECK(c10::isFloatingType(output_dtype) || c10::isComplexType(output_dtype), "mean(): input or output dtype must be floating point or complex");\n'
@@ -3270,21 +3272,47 @@ def gen_flaggems_python_kernel(
             "  return expanded;\n"
             "#endif\n"
         )
-    if op in ("repeat_interleave.Tensor", "silu"):
-        # Both repeat kernels read flat offsets for column views. Kunlunxin
-        # SiLU also needs a dense input after slicing convolution padding.
-        arg = "repeats" if op == "repeat_interleave.Tensor" else "self"
-        guard = "defined(USE_KUNLUNXIN)"
-        if op == "repeat_interleave.Tensor":
-            guard += " || defined(USE_MUSA)"
+        # The published scatter assumes valid counts and ignores output_size.
+        # Validate its prefix sums on device before it can allocate or write.
+        layout_prelude += """\
+#if defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_METAX) || defined(USE_MUSA) || defined(USE_KUNLUNXIN)
+  TORCH_CHECK(repeats.dim() == 1, "repeat_interleave only accepts a 1D vector as repeats");
+  TORCH_CHECK(repeats.scalar_type() == at::kInt || repeats.scalar_type() == at::kLong,
+              "repeat_interleave expects int32 or int64 repeats");
+  const auto size = repeats.numel();
+  if (!size) return at::empty({0}, repeats.options());
+  const auto dense_input = repeats.contiguous();
+  int64_t length;
+  if (size == 1) {
+    length = repeats.item<int64_t>();
+    TORCH_CHECK(length >= 0, "repeat_interleave: repeats can not be negative");
+  } else {
+    const auto prefix = at::cumsum(dense_input, 0, at::kLong);
+    const auto decreases = at::lt(prefix.slice(0, 1), prefix.slice(0, 0, size - 1));
+    const auto count = at::sum(decreases, at::IntArrayRef{0}, false, at::kLong);
+    const auto metadata = at::stack({prefix.select(0, 0), prefix.select(0, -1), count}).cpu();
+    const auto* values = metadata.const_data_ptr<int64_t>();
+    TORCH_CHECK(values[0] >= 0 && values[2] == 0,
+                "repeat_interleave: repeats can not be negative or overflow int64");
+    length = values[1];
+  }
+  TORCH_CHECK(!output_size || *output_size == length, "allocated size does not match required size");
+  if (!length) return at::empty({0}, repeats.options());
+#else
+  const auto& dense_input = repeats;
+#endif
+"""
+        layout_names["repeats"] = "dense_input"
+    if op == "silu":
+        # Kunlunxin SiLU needs a dense input after slicing convolution padding.
         layout_prelude += (
-            f"#if {guard}\n"
-            f"  const auto dense_input = {arg}.contiguous();\n"
+            "#if defined(USE_KUNLUNXIN)\n"
+            "  const auto dense_input = self.contiguous();\n"
             "#else\n"
-            f"  const auto& dense_input = {arg};\n"
+            "  const auto& dense_input = self;\n"
             "#endif\n"
         )
-        layout_names[arg] = "dense_input"
+        layout_names["self"] = "dense_input"
     if op == "slice_backward":
         # The published kernel uses linear source offsets, including when
         # CatBackward provides a gradient view with gaps between rows.
@@ -4525,6 +4553,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         "#include <c10/util/strides.h>",
         "#include <ATen/ops/empty_strided.h>",
         "#include <ATen/ops/ones.h>",
+        "#include <ATen/ops/cumsum.h>",
+        "#include <ATen/ops/stack.h>",
         "#include <cmath>",
         "#include <limits>",
     ):
@@ -5790,6 +5820,8 @@ def main():
         "#include <c10/util/strides.h>",
         "#include <ATen/ops/empty_strided.h>",
         "#include <ATen/ops/ones.h>",
+        "#include <ATen/ops/cumsum.h>",
+        "#include <ATen/ops/stack.h>",
         "#include <ATen/ops/full.h>",
         "#include <c10/util/bit_cast.h>",
         "#include <ATen/ops/where.h>",

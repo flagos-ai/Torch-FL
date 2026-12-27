@@ -4,6 +4,8 @@
 #ifdef FLAGOS_FLAGGEMS_PYTHON
 
 #include "ops.h"
+#include <ATen/ops/stack.h>
+#include <ATen/ops/cumsum.h>
 #include <ATen/ops/_cdist_forward_native.h>
 #if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
 #include "../backends/flagos/hygon_adapters.h"
@@ -4263,6 +4265,8 @@ at::Tensor MeanDimKernelPython(const at::Tensor & self, at::OptionalIntArrayRef 
     }
   }
 #endif
+  // The published mean_dim host accepts an empty list for all axes, but not None.
+  if (!dim.has_value()) dim = at::IntArrayRef{};
 #if defined(USE_DCU)
   const auto output_dtype = dtype.value_or(self.scalar_type());
   TORCH_CHECK(c10::isFloatingType(output_dtype) || c10::isComplexType(output_dtype), "mean(): input or output dtype must be floating point or complex");
@@ -5288,8 +5292,29 @@ at::Tensor RepeatInterleaveTensorKernelPython(const at::Tensor & repeats, ::std:
   TORCH_CHECK(expanded.device() == repeats.device(), "repeat_interleave changed the input device");
   return expanded;
 #endif
-#if defined(USE_KUNLUNXIN) || defined(USE_MUSA)
+#if defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_METAX) || defined(USE_MUSA) || defined(USE_KUNLUNXIN)
+  TORCH_CHECK(repeats.dim() == 1, "repeat_interleave only accepts a 1D vector as repeats");
+  TORCH_CHECK(repeats.scalar_type() == at::kInt || repeats.scalar_type() == at::kLong,
+              "repeat_interleave expects int32 or int64 repeats");
+  const auto size = repeats.numel();
+  if (!size) return at::empty({0}, repeats.options());
   const auto dense_input = repeats.contiguous();
+  int64_t length;
+  if (size == 1) {
+    length = repeats.item<int64_t>();
+    TORCH_CHECK(length >= 0, "repeat_interleave: repeats can not be negative");
+  } else {
+    const auto prefix = at::cumsum(dense_input, 0, at::kLong);
+    const auto decreases = at::lt(prefix.slice(0, 1), prefix.slice(0, 0, size - 1));
+    const auto count = at::sum(decreases, at::IntArrayRef{0}, false, at::kLong);
+    const auto metadata = at::stack({prefix.select(0, 0), prefix.select(0, -1), count}).cpu();
+    const auto* values = metadata.const_data_ptr<int64_t>();
+    TORCH_CHECK(values[0] >= 0 && values[2] == 0,
+                "repeat_interleave: repeats can not be negative or overflow int64");
+    length = values[1];
+  }
+  TORCH_CHECK(!output_size || *output_size == length, "allocated size does not match required size");
+  if (!length) return at::empty({0}, repeats.options());
 #else
   const auto& dense_input = repeats;
 #endif

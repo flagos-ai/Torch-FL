@@ -44,6 +44,26 @@ def test_vector_mask_coordinates_and_values(length, period):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("counts", [[], [0, 0]])
+def test_repeat_interleave_empty_result(counts):
+    host = torch.tensor(counts, dtype=torch.long)
+    device = host.to("flagos:0")
+    actual = torch.repeat_interleave(device)
+    assert actual.device == device.device
+    torch.testing.assert_close(actual.cpu(), torch.repeat_interleave(host))
+
+
+@pytest.mark.anyplatform
+def test_division_by_broadcast_integer_column():
+    host = torch.arange(-6, 6, dtype=torch.float32).reshape(4, 3)
+    column = torch.tensor([[17], [-7], [1]], dtype=torch.long)
+    device = host.to("flagos:0")
+    result = device.t() / column.to(device.device)
+    assert result.device == device.device
+    torch.testing.assert_close(result.cpu(), host.t() / column, rtol=1e-6, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("counts", [[1, 1], [0, 2], [2, 1]])
 def test_repeat_interleave_column_view(counts):
     grid = torch.tensor([[counts[0], 2, 3], [counts[1], 2, 4]])

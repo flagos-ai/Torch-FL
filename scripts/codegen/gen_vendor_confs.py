@@ -4343,6 +4343,12 @@ def render_native_host_config(
 ) -> str:
     """Render the configuration staged as backends_<platform>.conf in a wheel."""
     routes = native_host_routes(platform, base)
+    if vendor_kernels and platform == "kunlunxin":
+        # parse_conf reads base routes only. Restore the measured dtype
+        # clauses when staging the wheel that also registers XDNN kernels.
+        for op, clause in KUNLUNXIN_DTYPE_ROUTES.items():
+            if routes.get(op) == "flaggems":
+                routes[op] = f"flaggems; {clause}"
     if vendor_kernels and platform == "metax":
         routes["cat"] = "metax"
     if vendor_kernels and platform == "cambricon":
