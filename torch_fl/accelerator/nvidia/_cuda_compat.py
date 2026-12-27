@@ -154,18 +154,20 @@ def _get_flagos_generator_state(idx, generator):
 
 
 def _set_flagos_generator_state(idx, generator, state):
-    if not isinstance(generator, _CudaPhiloxGenerator) or state.nbytes == 16:
-        # Older checkpoints only recorded the two Philox words.
+    if not isinstance(generator, _CudaPhiloxGenerator):
         generator.set_state(state)
         return
     from torch_fl.flagos import random
 
-    if state.dtype != torch.uint8 or state.device.type != "cpu" or state.ndim != 1:
-        raise ValueError("Expected a one-dimensional CPU byte tensor for RNG state")
-    # CPUGeneratorImpl reads from the start of storage, even for contiguous
-    # views with a nonzero offset. Restore it before changing the Philox stream.
+    # CPUGeneratorImpl reads from the start of storage. The Philox words
+    # also need an aligned offset, including in older two-word snapshots.
     if state.storage_offset() or not state.is_contiguous():
         state = state.clone(memory_format=torch.contiguous_format)
+    if state.nbytes == 16:
+        generator.set_state(state)
+        return
+    if state.dtype != torch.uint8 or state.device.type != "cpu" or state.ndim != 1:
+        raise ValueError("Expected a one-dimensional CPU byte tensor for RNG state")
     random.set_rng_state(state[:-16], idx)
     generator.set_state(state[-16:])
 

@@ -301,7 +301,7 @@ def test_nvidia_and_metax_patch_flagos_rng_state_bounds(monkeypatch):
     assert torch.equal(philox.get_state(), old_state)
     assert torch.equal(torch.rand(5, generator=native[1]), first)
     legacy = torch.tensor([29, 4], dtype=torch.int64).view(torch.uint8)
-    fake_flagos_nv.set_rng_state(legacy, 1)
+    fake_flagos_nv.set_rng_state(torch.cat((legacy[:1], legacy))[1:], 1)
     assert torch.equal(philox.get_state(), legacy)
     assert torch.equal(fake_flagos_nv.get_rng_state(0), other)
     assert torch.equal(torch.get_rng_state(), cpu)
