@@ -48,6 +48,7 @@
 #if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON) && !defined(FLAGOS_NATIVE_HOSTS)
 #define FLAGOS_HYGON_VECTOR_INDEX
 #include <ATen/native/CPUFallback.h>
+#include <ATen/ops/gather_compositeexplicitautogradnonfunctional_dispatch.h>
 #include "route.h"
 #endif
 #if (defined(USE_MACA) && defined(FLAGOS_FLAGGEMS_PYTHON)) || defined(FLAGOS_HYGON_VECTOR_INDEX)
@@ -1482,11 +1483,11 @@ bool CanIndexVector(const at::Tensor& self, const at::Tensor& index, bool allow_
 }
 
 at::Tensor IndexVector(const at::Tensor& self, const at::Tensor& index,
-                       int64_t dim, bool wrap) {
+                       int64_t dim, bool wrap, const char* op) {
   using namespace at::native::flagos;
   std::optional<RouteEvent> event;
   if (RouteStatsEnabled()) {
-    event.emplace(wrap ? "index.Tensor" : "index_select", "hygon", "hygon", "direct");
+    event.emplace(op, "hygon", "hygon", "direct");
   }
   auto result = index.scalar_type() == at::kBool
       ? CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.compact", {index, self})
@@ -1496,9 +1497,18 @@ at::Tensor IndexVector(const at::Tensor& self, const at::Tensor& index,
   return result;
 }
 
+at::Tensor HygonGather(const at::Tensor& self, int64_t dim, const at::Tensor& index,
+                       bool sparse_grad) {
+  // A vector gather has the same non-wrapping bounds contract as index_select.
+  if (self.dim() == 1 && !sparse_grad && CanIndexVector(self, index)) {
+    return IndexVector(self, index, at::maybe_wrap_dim(dim, 1), false, "gather");
+  }
+  return at::compositeexplicitautogradnonfunctional::gather(self, dim, index, sparse_grad);
+}
+
 at::Tensor HygonIndexSelect(const at::Tensor& self, int64_t dim, const at::Tensor& index) {
   if ((self.dim() == 1 || self.dim() == 2) && CanIndexVector(self, index)) {
-    return IndexVector(self, index, at::maybe_wrap_dim(dim, self.dim()), false);
+    return IndexVector(self, index, at::maybe_wrap_dim(dim, self.dim()), false, "index_select");
   }
   return at::native::call_fallback_fn<
       &at::native::flagos::cpu_fallback, at::_ops::index_select>::call(self, dim, index);
@@ -1508,7 +1518,9 @@ at::Tensor HygonIndexTensor(
     const at::Tensor& self, const c10::List<std::optional<at::Tensor>>& indices) {
   if (self.dim() == 1 && indices.size() == 1) {
     const auto index = indices.get(0);
-    if (index && CanIndexVector(self, *index, true)) return IndexVector(self, *index, 0, true);
+    if (index && CanIndexVector(self, *index, true)) {
+      return IndexVector(self, *index, 0, true, "index.Tensor");
+    }
   }
   return at::native::call_fallback_fn<
       &at::native::flagos::cpu_fallback, at::_ops::index_Tensor>::call(self, indices);
@@ -1667,6 +1679,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("equal", WrapperEqual);
 #endif
 #if defined(FLAGOS_HYGON_VECTOR_INDEX)
+  m.impl("gather", HygonGather);
   m.impl("index.Tensor", HygonIndexTensor);
   m.impl("index_select", HygonIndexSelect);
 #elif defined(FLAGOS_ACCEL_CUDA) || \
