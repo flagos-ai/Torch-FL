@@ -204,11 +204,13 @@ def test_hcu_published_source_selection_is_explicit_and_dtype_scoped():
     from types import SimpleNamespace
 
     policy = cohort.source_policy_for_build(
-        SimpleNamespace(NATIVE_VENDOR=True, ACCELERATOR="hygon"), ROOT
+        SimpleNamespace(NATIVE_HOSTS=True, NATIVE_VENDOR=False, ACCELERATOR="hygon"),
+        ROOT,
     )
-    assert policy["vendor"] == "hygon" and policy["requires_native_vendor"]
+    assert policy["vendor"] == "hygon" and not policy["requires_native_vendor"]
     assert len(policy["entries"]) == 1
     row = policy["entries"][0]
     assert row["op"] == "aten::mul.Tensor"
     assert row["dtypes"] == ["Float", "BFloat16"]
     assert row["module"] == "flag_gems.runtime.backend._sunrise.ops.mul"
+    assert row["allow_wrapped_numbers"] is True

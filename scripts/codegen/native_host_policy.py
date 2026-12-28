@@ -580,7 +580,7 @@ def source_policy(vendor):
         "schema_version": policy["schema_version"],
         "vendor": vendor,
         "flag_gems": policy["flag_gems"],
-        "requires_native_vendor": vendor in {"nvidia", "hygon"},
+        "requires_native_vendor": vendor == "nvidia",
         "entries": policy["sources"],
     }
 
