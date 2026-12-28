@@ -1,6 +1,9 @@
 # BPU (D-Robotics RDK) Installation
 
-The D-Robotics BPU backend supports native device memory and streams, selected eager operators, graph compilation through `torch.compile`, and inference with prebuilt `.hbm` models.
+The D-Robotics BPU backend supports native device memory and streams, selected
+S600 eager operators via `libs600ops.so`, graph compilation through
+`torch.compile`, and inference with prebuilt `.hbm` models. See the
+[native operator guide](s600ops.md) for supported dtypes and shapes.
 
 ## Supported Target
 
@@ -26,7 +29,10 @@ No SDK root configuration is needed — the runtime ships at standard system pat
 
 The BPU backend provides three distinct execution paths:
 
-1. **Eager operators:** Set `FLAGOS_BPU_OPLIB` to the directory containing compiled single-operator `.hbm` files. Matching operations run on the BPU. Without a matching artifact, the operation falls back to the CPU.
+1. **Native eager kernels:** Use the S600 SDK or point `S600OPS_LIB` at
+   `libs600ops.so` (`S600OPS_ROOT` selects its directory). The native backend
+   replaces the old per-operator HBM library. For the separate, opt-in
+   Qwen3-0.6B decode executor, see [S600 A3 decode](s600_a3_decode.md).
 
 2. **Graph acceleration via `torch.compile`:** Traced graphs compile to `.hbm` artifacts through hbdk4 and execute on the BPU. Quantization (int8 Q/DQ insertion) is applied by default to move convolution and pooling work onto the device.
 
@@ -74,7 +80,7 @@ import torch, torch_fl
 assert torch.utils.backend_registration.is_registered_backend("flagos")
 print(torch.cuda.device_count())  # 1 if BPU runtime is available
 
-# Create a flagos tensor and verify it runs (on CPU, eagerly)
+# Create a flagos tensor and exercise the native eager add kernel.
 x = torch.randn(3, 3, device="flagos")
 y = x + x
 print(y.device)  # flagos:0
@@ -97,7 +103,7 @@ python benchmarks/bpu_resnet18_bench.py  # first run compiles (~25 min), then ca
 **For architecture details, partitioning strategy, quantization, calibration, zero-copy paths, fixed-shape constraints, benchmark results, and LLM runtime internals**, see [integration.md](integration.md).
 
 That document covers:
-- Why there are no per-op kernels
+- How the graph compiler differs from native eager execution
 - The full compile pipeline (Dynamo → AOTAutograd → ONNX → hbdk4)
 - Why quantization is a precondition rather than an optimization
 - On-board compilation with box64 (why source-built box64 is required, the `libhbtl.so` preload, numba/torch stubs)

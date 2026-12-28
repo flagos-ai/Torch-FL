@@ -332,8 +332,13 @@ class Stream(torch.cuda.Stream):
         if (
             cls is Stream
             and not kwargs
-            and _platform() in {"dcu", "metax", "musa"}
-            and hasattr(_C, "_get_native_current_raw_stream")
+            and (
+                (
+                    _platform() in {"dcu", "metax", "musa"}
+                    and hasattr(_C, "_get_native_current_raw_stream")
+                )
+                or (_platform() == "bpu" and hasattr(_C, "_get_current_raw_stream"))
+            )
         ):
             # FSDP passes the object directly to Tensor.record_stream. The
             # CUDA-derived facade cannot supply a PrivateUse1 c10 stream.
@@ -534,6 +539,43 @@ class _HostTimedEvent:
         return self.elapsed_time(end_event) * 1e6
 
 
+class _BpuEvent:
+    """Use the BPU guard's recorded point, not a host timestamp, for completion."""
+
+    def __init__(
+        self, enable_timing=False, blocking=False, interprocess=False, external=False
+    ):
+        del blocking, interprocess, external
+        self.enable_timing = enable_timing
+        self._native = torch.Event(device="flagos", enable_timing=enable_timing)
+        self._recorded = False
+
+    def record(self, stream=None):
+        self._recorded = False
+        self._native.record(current_stream() if stream is None else stream)
+        self._recorded = True
+
+    def wait(self, stream=None):
+        if self._recorded:
+            self._native.wait(current_stream() if stream is None else stream)
+
+    def synchronize(self):
+        if self._recorded:
+            self._native.synchronize()
+
+    def query(self):
+        # The public BPU facade has always reported False before first record.
+        return self._recorded and self._native.query()
+
+    def elapsed_time(self, end_event):
+        if not self._recorded or not end_event._recorded:
+            raise RuntimeError("elapsed_time called on an unrecorded event")
+        return self._native.elapsed_time(end_event._native)
+
+    def hardware_time(self, end_event):
+        return self.elapsed_time(end_event) * 1e6
+
+
 class Event(torch.cuda.Event):
     """A FlagOS event backed by the device runtime when available.
 
@@ -576,6 +618,10 @@ class Event(torch.cuda.Event):
                     return obj
                 except RuntimeError:
                     return _HostTimedEvent(**host_timed)
+            if _platform() == "bpu":
+                obj = object.__new__(cls)
+                obj._event = _BpuEvent(**host_timed)
+                return obj
             if _platform() == "ascend":
                 try:
                     from torch_fl.accelerator.ascend.acl_stream import AclEvent

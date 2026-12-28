@@ -14,6 +14,10 @@
 
 // Generated dispatcher headers
 #include "generated/ops.h"
+#if defined(FLAGOS_ACCEL_ILUVATAR) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#include "generated/flaggems_source_bridges.h"
+#endif
+#include <c10/core/DefaultDtype.h>
 
 #if defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_ACCEL_CUDA)
 #include "generated/register_native_vendor_nvidia.inc"

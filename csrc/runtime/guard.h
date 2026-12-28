@@ -79,8 +79,13 @@
 #include "runtime/accelerator/mthreads/musa_stream.h"
 #endif
 
+#ifdef USE_BPU
+#include <c10/core/DeviceGuard.h>
+#include "runtime/allocator/caching_device_allocator.h"
+#endif
+
 #if defined(USE_ILUVATAR) || defined(USE_CAMBRICON) || defined(USE_MPS) || \
-    defined(USE_GCU) || FLAGOS_GUARD_HAS_OWNED_STREAM
+    defined(USE_GCU) || defined(USE_BPU) || FLAGOS_GUARD_HAS_OWNED_STREAM
 #define FLAGOS_GUARD_HAS_PLATFORM_STREAM 1
 #else
 #define FLAGOS_GUARD_HAS_PLATFORM_STREAM 0
@@ -486,7 +491,8 @@ struct GuardImpl final : public c10::impl::DeviceGuardImplInterface {
       GetCachingAllocator()->record_stream(
           data_ptr, reinterpret_cast<Stream_t>(AscendStreamHandle(stream)));
     }
-#elif FLAGOS_GUARD_HAS_OWNED_STREAM || defined(USE_MPS) || defined(USE_GCU)
+#elif FLAGOS_GUARD_HAS_OWNED_STREAM || defined(USE_MPS) || defined(USE_GCU) || \
+    defined(USE_BPU)
     if (CachingDeviceAllocator::is_enabled()) {
       c10::OptionalDeviceGuard device_guard;
       if (getDevice() != stream.device()) device_guard.reset_device(stream.device());

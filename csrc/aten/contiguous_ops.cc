@@ -30,6 +30,7 @@
 // Cambricon is native like Kunlunxin but its declaration is header-only, so it
 // is safe to include unconditionally: the namespace exists in every build and
 // StridedCopy is only called from the USE_CAMBRICON arm below.
+#include "backends/bpu/bpu_copy.h"
 #include "backends/cambricon/cambricon_copy.h"
 #if defined(USE_MPS)
 #include "backends/apple/mps_copy.h"
@@ -249,6 +250,8 @@ at::Tensor contiguous(
       // path is unavailable.
 #if defined(USE_GCU)
       const bool copied_on_device = gcu::StridedCopy(result, self);
+#elif defined(USE_BPU)
+      const bool copied_on_device = bpu::StridedCopy(result, self);
 #elif defined(USE_KUNLUNXIN)
       const bool copied_on_device = kunlunxin::StridedCopy(result, self);
 #elif defined(USE_CAMBRICON)
@@ -345,6 +348,8 @@ at::Tensor clone(
   // (1, 24, 4114, 4114) fp32 shape against 4.6 ms for the vendor call.
 #if defined(USE_GCU)
   const bool copied_on_device = gcu::StridedCopy(result, self);
+#elif defined(USE_BPU)
+  const bool copied_on_device = bpu::StridedCopy(result, self);
 #elif defined(USE_KUNLUNXIN)
   const bool copied_on_device = kunlunxin::StridedCopy(result, self);
 #elif defined(USE_CAMBRICON)

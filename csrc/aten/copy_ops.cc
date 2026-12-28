@@ -68,6 +68,9 @@
 #if defined(USE_MPS)
 #include "backends/apple/mps_copy.h"
 #endif
+#if defined(USE_BPU)
+#include "backends/bpu/bpu_copy.h"
+#endif
 #if defined(FLAGOS_CAMBRICON_KERNEL)
 #include "backends/cambricon/cambricon_common.h"
 #endif
@@ -652,6 +655,12 @@ class BlockingCopyGuard {
         ::StreamSynchronize(stream);
       }
     }
+#elif defined(USE_BPU)
+    // BPU device memory is host-mapped and Memcpy is a host memcpy. With
+    // FLAGOS_S600_ASYNC=1 a queued kernel may still be reading/writing the
+    // tensor, so wait for the current BPU stream before the blocking transfer.
+    // With async=0 this is a no-op.
+    ::flagos::bpu::s600::StreamSync("blocking_copy");
 #elif FLAGOS_COPY_CUDA_ABI
     // A CUDA-ABI platform with boxing OFF. The vendor runtime still shares its
     // streams with flagos, so a barrier is required -- but this wheel carries
@@ -1048,6 +1057,8 @@ at::Tensor _copy_from(
       const bool copied_on_device = mps::CopyStridedToDense(self, dst);
 #elif defined(USE_GCU)
       const bool copied_on_device = gcu::StridedCopy(dst, self);
+#elif defined(USE_BPU)
+      const bool copied_on_device = bpu::StridedCopy(dst, self);
 #elif defined(USE_KUNLUNXIN)
       const bool copied_on_device = kunlunxin::StridedCopy(dst, self);
 #elif defined(USE_ILUVATAR)
@@ -1426,6 +1437,11 @@ at::Tensor _to_copy(
     defined(USE_MUSA) || defined(USE_BPU) || defined(USE_KUNLUNXIN) || \
     defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON)
       // Backends without the CUDA runtime use their device cast entry points.
+#ifdef USE_BPU
+      if (device_index == self.get_device()) {
+        result = bpu::DtypeCast(self_contig, dtype);
+      }
+#endif
 #ifdef USE_ASCEND
       // Ascend casts on-device via aclnnCast, avoiding the D2H->CPU->H2D
       // round-trip that dominated HF RMSNorm (two fp16<->fp32 casts per layer).
