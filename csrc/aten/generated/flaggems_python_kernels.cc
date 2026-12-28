@@ -462,6 +462,12 @@ static TypedSourceSlot PrivScaledDotProductFlashAttentionBackwardFnSource("aten:
 static TypedSourceSlot PrivSoftmaxFnSource("aten::_softmax", "flag_gems.softmax", "87fb0fe6cd92f856cb3d12d8c26b6fab2f54c3886e5ac26627a407d8e8b6b07a", "{\"abi\": \"87fb0fe6cd92f856cb3d12d8c26b6fab2f54c3886e5ac26627a407d8e8b6b07a\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.softmax\", \"op\": \"aten::_softmax\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor PrivSoftmaxKernelPython(const at::Tensor & self, int64_t dim, bool half_to_float) {
   const auto dense_input = self.contiguous();
+#if defined(USE_ILUVATAR)
+  if (self.scalar_type() == at::kDouble && !half_to_float) {
+    return CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.softmax",
+                                {dense_input, at::maybe_wrap_dim(dim, self.dim())});
+  }
+#endif
 #if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
   if (self.scalar_type() == at::kDouble && !half_to_float) {
     auto output = hygon::DoubleSoftmax(dense_input, dim);
@@ -3537,6 +3543,14 @@ at::Tensor LinalgVectorNormKernelPython(const at::Tensor & self, const at::Scala
       return result;
   }
 #endif
+#if defined(USE_ILUVATAR)
+  if (self.scalar_type() == at::kDouble && ord.equal(2.0) &&
+      (!dtype || *dtype == at::kDouble) && (!dim || dim->size() <= 1)) {
+    const auto axis = dim && !dim->empty() ? at::maybe_wrap_dim(dim->front(), self.dim()) : -1;
+    return CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.vector_norm",
+                                {self, axis, keepdim});
+  }
+#endif
 #if defined(FLAGOS_ACCEL_DCU) && !defined(FLAGOS_NATIVE_HOSTS)
   // The published FlagGems reduction accumulates double inputs in float (#869).
   if (self.scalar_type() == at::kDouble && ord.equal(2.0) &&
@@ -5353,6 +5367,17 @@ at::Tensor & ScatterAddInplaceKernelPython(at::Tensor & self, int64_t dim, const
 
 static TypedSourceSlot ScatterReduceTwoFnSource("aten::scatter_reduce.two", "flag_gems.scatter_reduce", "6680085e9a4532a7b676df70b3ac3a86722eec3e94c3f9bdbe79014f67ab2714", "{\"abi\": \"6680085e9a4532a7b676df70b3ac3a86722eec3e94c3f9bdbe79014f67ab2714\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"c10::string_view\"}, {\"keyword\": \"include_self\", \"type\": \"bool\"}], \"host\": \"flag_gems.scatter_reduce\", \"op\": \"aten::scatter_reduce.two\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ScatterReduceTwoKernelPython(const at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Tensor & src, c10::string_view reduce, bool include_self) {
+#if defined(USE_GCU) || defined(USE_ILUVATAR)
+  if (self.scalar_type() == at::kDouble && src.scalar_type() == at::kDouble &&
+      self.dim() == 1 && index.dim() == 1 && src.dim() == 1 &&
+      index.scalar_type() == at::kLong && index.numel() <= src.numel() &&
+      index.device() == self.device() && src.device() == self.device() &&
+      (reduce == "amax" || reduce == "amin" || reduce == "sum") &&
+      at::maybe_wrap_dim(dim, 1) == 0) {
+    return CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.scatter",
+                                {self, index, src, reduce, include_self});
+  }
+#endif
 #if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
   if (auto output = hygon::TryScatterBins(self, dim, index, src, reduce, include_self);
       output.defined()) return output;

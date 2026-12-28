@@ -9,6 +9,7 @@
 // Backend::kEnflame slot.
 
 #include "../../../generated/ops.h"
+#include "../../flagos/python_op_caller.h"
 #include <ATen/ATen.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/core/Reduction.h>
@@ -1992,6 +1993,14 @@ at::Tensor LinalgVectorNormKernelGcu(
     bool keepdim,
     ::std::optional<at::ScalarType> dtype) {
   auto out_dtype = dtype.value_or(self.scalar_type());
+#ifdef FLAGOS_FLAGGEMS_PYTHON
+  if (self.scalar_type() == at::kDouble && out_dtype == at::kDouble &&
+      ord.equal(2.0) && (!dim || dim->size() <= 1)) {
+    const auto axis = dim && !dim->empty() ? at::maybe_wrap_dim(dim->front(), self.dim()) : -1;
+    return CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.vector_norm",
+                                {self, axis, keepdim});
+  }
+#endif
   if (self.scalar_type() != at::kFloat ||
       !gcu::TopsatenSupportsDtype(out_dtype) ||
       !self.is_contiguous() || self.numel() == 0) {
@@ -2096,6 +2105,12 @@ at::Tensor GeluKernelGcu(const at::Tensor& self, c10::string_view approximate) {
 REGISTER_IMPL_TO_DISPATCHER(GeluFn, gelu_dispatcher, Backend::kEnflame, GeluKernelGcu)
 
 at::Tensor PrivSoftmaxKernelGcu(const at::Tensor& self, int64_t dim, bool half_to_float) {
+#ifdef FLAGOS_FLAGGEMS_PYTHON
+  if (self.scalar_type() == at::kDouble && !half_to_float) {
+    return CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.softmax",
+                                {self, at::maybe_wrap_dim(dim, self.dim())});
+  }
+#endif
   if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {
     return at::_softmax(self.cpu(), dim, half_to_float).to(self.device());
   }
