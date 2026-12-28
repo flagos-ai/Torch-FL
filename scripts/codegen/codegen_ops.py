@@ -1762,7 +1762,7 @@ def gen_flaggems_python_kernel(
                 "any.dims": ("dim", "keepdim"),
             }[op]
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(USE_ASCEND)\n"
+                "#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(USE_ASCEND) || defined(USE_ILUVATAR)\n"
                 "  if (self.numel() == 0) {\n"
                 f"    auto mask = at::native::make_dim_mask({dims}, self.dim(), true);\n"
                 f"    auto shape = at::native::shape_from_dim_mask(self, mask, {keep});\n"
@@ -1878,7 +1878,7 @@ def gen_flaggems_python_kernel(
             )
         if op == "nonzero":
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_MUSA)\n"
+                "#if defined(USE_DCU) || defined(USE_MUSA) || defined(USE_ILUVATAR)\n"
                 "  if (self.numel() == 0) return at::empty({0, self.dim()}, self.options().dtype(at::kLong));\n"
                 "#endif\n"
                 "#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)\n"
@@ -2907,6 +2907,15 @@ def gen_flaggems_python_kernel(
             "      at::maybe_wrap_dim(dim, 1) == 0) {\n"
             '    return CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.scatter",\n'
             "                                {self, index, src, reduce, include_self});\n"
+            "  }\n"
+            "#endif\n"
+        )
+    if op in ("sort", "sort.stable"):
+        layout_prelude += (
+            "#if defined(USE_ILUVATAR)\n"
+            "  if (self.numel() == 0) {\n"
+            "    at::maybe_wrap_dim(dim, self.dim());\n"
+            "    return {at::empty_like(self), at::empty_like(self, self.options().dtype(at::kLong))};\n"
             "  }\n"
             "#endif\n"
         )
