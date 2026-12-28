@@ -31,6 +31,14 @@ import pytest
 from skip_policy_contract import describe_policy_markers, is_governed_nodeid
 
 
+def write_marker(marker, data):
+    # A parallel integration group can scan pending sessions for its minimum
+    # pass count while another group is still collecting.
+    tmp = marker.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    tmp.replace(marker)
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
     directory = os.environ.pop("FLAGCICD_REPORT_DIR", "")
@@ -51,20 +59,19 @@ def pytest_configure(config):
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     report = directory / f"pytest-{uuid.uuid4().hex}.json"
-    report.with_suffix(".pending").write_text(
-        json.dumps(
-            {
-                "group": group,
-                "group_id": group_id,
-                "context": context,
-                "platform": os.environ.get("REPORT_PLATFORM", ""),
-                "run_attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
-                "args": config.invocation_params.args,
-            }
-        ),
-        encoding="utf-8",
+    marker = report.with_suffix(".pending")
+    write_marker(
+        marker,
+        {
+            "group": group,
+            "group_id": group_id,
+            "context": context,
+            "platform": os.environ.get("REPORT_PLATFORM", ""),
+            "run_attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
+            "args": config.invocation_params.args,
+        },
     )
-    config._flagcicd_marker = report.with_suffix(".pending")
+    config._flagcicd_marker = marker
     # Run before pytest-json-report's configure hook, retaining its native schema.
     config.option.json_report = True
     config.option.json_report_file = str(report)
@@ -88,4 +95,4 @@ def pytest_collection_finish(session):
             )
             is not None
         }
-        marker.write_text(json.dumps(data), encoding="utf-8")
+        write_marker(marker, data)

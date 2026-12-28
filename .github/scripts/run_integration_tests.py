@@ -14,6 +14,7 @@
 
 import argparse
 import codecs
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 import ctypes
 import json
 import os
@@ -25,6 +26,7 @@ import time
 import shlex
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 
@@ -53,6 +55,7 @@ _SUMMARY_FAILURE_RE = re.compile(r"\b(?:failed|errors?|xfailed|xpassed|no tests 
 _FATAL_SIGNALS = {signal.SIGABRT, signal.SIGSEGV, signal.SIGBUS, signal.SIGILL}
 
 _TEARDOWN_CRASH_ENV = "INTEGRATION_ALLOW_TEARDOWN_CRASH"
+_OUTPUT_LOCK = threading.Lock()
 
 
 def parse_args():
@@ -308,12 +311,14 @@ def supervise_command(command):
     return code
 
 
-def run_command(command, test_environment, workdir):
+def run_command(command, test_environment, workdir, cancel=None):
     """Stream one command with a bounded reader and command-owned cleanup."""
     required_mpirun(command, test_environment)
     timeout = int(test_environment.get("FLAGCICD_CASE_TIMEOUT", "1800"))
     if not 1 <= timeout <= 43200:
         raise ValueError("FLAGCICD_CASE_TIMEOUT must be between 1 and 43200 seconds")
+    if cancel is not None and cancel.is_set():
+        raise CancelledError("the concurrent integration group stopped")
     process = subprocess.Popen(
         [
             sys.executable,
@@ -354,33 +359,46 @@ def run_command(command, test_environment, workdir):
     timed_out = False
     deadline = time.monotonic() + timeout
 
+    def wait_interval():
+        remaining = deadline - time.monotonic()
+        if cancel is None:
+            return remaining
+        if cancel.is_set():
+            raise CancelledError("the concurrent integration group stopped")
+        # Check the peer even when this command is silent or closed its pipe.
+        return min(remaining, 0.25)
+
     def emit(data, final=False):
         text = decoder.decode(data, final=final)
         if text:
             chunks.append(text)
-            sys.stdout.write(text)
-            sys.stdout.flush()
+            with _OUTPUT_LOCK:
+                sys.stdout.write(text)
+                sys.stdout.flush()
 
     try:
         os.set_blocking(process.stdout.fileno(), False)
         selector.register(process.stdout, selectors.EVENT_READ)
         while True:
-            remaining = deadline - time.monotonic()
+            remaining = wait_interval()
             if remaining <= 0:
                 timed_out = True
                 break
             if not selector.select(timeout=remaining):
-                timed_out = True
-                break
+                continue
             data = os.read(process.stdout.fileno(), 65536)
             if not data:
                 break
             emit(data)
-        if not timed_out:
-            try:
-                process.wait(timeout=max(0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
+        while not timed_out and process.poll() is None:
+            remaining = wait_interval()
+            if remaining <= 0:
                 timed_out = True
+                break
+            try:
+                process.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                continue
         if timed_out:
             kill_group()
         returncode = process.wait()
@@ -409,6 +427,79 @@ def requires_pytest(command):
     )
 
 
+def run_groups(records, environment, run_group, workdir=None):
+    """Schedule the integration groups for this plan and runner."""
+    if (
+        environment.get("REPORT_PLATFORM") == "ascend"
+        and environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
+        and environment.get("FLAGCICD_ASCEND_PARALLEL_TESTS") == "1"
+    ):
+        from run_ascend_integration_groups import run_ascend_groups
+
+        if run_ascend_groups(records, environment, workdir, run_group):
+            return
+
+    if (
+        environment.get("REPORT_PLATFORM") == "thead"
+        and environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
+    ):
+        from run_thead_integration_groups import run_thead_groups
+
+        if run_thead_groups(records, environment, workdir, run_group, run_command):
+            return
+
+    if (
+        environment.get("REPORT_PLATFORM") == "hygon"
+        and environment.get("FLAGCICD_HYGON_OVERLAP_NATIVE_HOST") == "1"
+        and environment.get("FLAGCICD_HYGON_PARALLEL_GROUPS") == "1"
+    ):
+        from run_hygon_integration_groups import run_hygon_groups
+
+        if run_hygon_groups(records, environment, workdir, run_group):
+            return
+
+    positions = {record["group_id"]: i for i, record in enumerate(records)}
+    # A missing anchor leaves no overlap window in a partial plan.
+    start = positions.get("flaggems_python_override", len(records)) + 1
+    build = positions.get("native_host_build", -1)
+    if (
+        environment.get("REPORT_PLATFORM") != "hygon"
+        or environment.get("FLAGCICD_HYGON_OVERLAP_NATIVE_HOST") != "1"
+        or environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
+        or start >= build
+    ):
+        for index in range(len(records)):
+            run_group(index)
+        return
+
+    for index in range(start):
+        run_group(index)
+    cancel = threading.Event()
+
+    def build_wheel():
+        try:
+            run_group(build, cancel)
+        except BaseException:
+            cancel.set()
+            raise
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            wheel = pool.submit(build_wheel)
+            for index in range(start, build):
+                if cancel.is_set():
+                    wheel.result()
+                run_group(index, cancel)
+            wheel.result()  # Preflight and wheel evidence gate every consumer.
+        except CancelledError:
+            wheel.result()  # Report the build's original failure.
+            raise
+        finally:
+            cancel.set()
+    for index in range(build + 1, len(records)):
+        run_group(index)
+
+
 def main():
     args = parse_args()
     if getattr(args, "supervise_command", None) is not None:
@@ -420,6 +511,19 @@ def main():
 
     command_environment = os.environ.copy()
     command_environment.update(environment)
+    ascend_parallel = (
+        command_environment.get("REPORT_PLATFORM") == "ascend"
+        and command_environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
+        and command_environment.get("FLAGCICD_ASCEND_PARALLEL_TESTS") == "1"
+    )
+    if ascend_parallel and command_environment.get("RUNNER_TEMP"):
+        # Share the compiled CANN entries within this job. Each worker uses a
+        # separate working directory for its process-specific files.
+        cache = Path(command_environment["RUNNER_TEMP"]) / "torch-fl-ascend-op-cache"
+        if command_environment.setdefault("ASCEND_CACHE_PATH", str(cache)) == str(
+            cache
+        ):
+            cache.mkdir(parents=True, exist_ok=True)
     workdir = os.environ.get("INTEGRATION_WORKDIR")
     if workdir and not os.path.isdir(workdir):
         raise SystemExit(f"INTEGRATION_WORKDIR does not exist: {workdir}")
@@ -458,37 +562,67 @@ def main():
         ):
             raise SystemExit("execution source or run differs from the plan")
 
-    def save_execution():
-        if report_dir:
-            Path(report_dir).mkdir(parents=True, exist_ok=True)
-            Path(report_dir, "groups.json").write_text(
-                json.dumps(
-                    {
-                        "expected": [r["name"] for r in records],
-                        "groups": records,
-                        "context": context,
-                        "environment": environment,
-                        "platform": os.environ.get("REPORT_PLATFORM", ""),
-                        "run_attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
-                    }
-                )
-            )
+    report_lock = threading.Lock()
+    if report_dir:
+        Path(report_dir).mkdir(parents=True, exist_ok=True)
+    execution = {
+        "expected": [r["name"] for r in records],
+        "groups": records,
+        "context": context,
+        "environment": environment,
+        "platform": os.environ.get("REPORT_PLATFORM", ""),
+        "run_attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")),
+    }
 
-    save_execution()
-    for index, test in enumerate(tests, start=1):
+    def save_execution(record=None, **changes):
+        with report_lock:
+            if record is not None:
+                record.update(changes)
+            if report_dir:
+                tmp = Path(report_dir, "groups.json.tmp")
+                tmp.write_text(json.dumps(execution))
+                tmp.replace(Path(report_dir, "groups.json"))
+
+    def run_group(index, cancel=None, *, extra_environment=None, group_workdir=None):
+        test = tests[index]
+        record = records[index]
+        masks = {
+            name: value
+            for name, value in (extra_environment or {}).items()
+            if name
+            in (
+                "ASCEND_RT_VISIBLE_DEVICES",
+                "CUDA_VISIBLE_DEVICES",
+                "HIP_VISIBLE_DEVICES",
+            )
+        }
         print(
-            f"===== [{index}/{len(tests)}] {test['name']} =====",
+            f"===== [{index + 1}/{len(tests)}] {test['name']} ====="
+            + "".join(f" {name}={value}" for name, value in masks.items()),
             flush=True,
         )
         test_environment = command_environment.copy()
         for key, value in test.get("environment", {}).items():
             test_environment[key] = os.path.expandvars(value)
+        if extra_environment:
+            test_environment.update(extra_environment)
+        if workdir and group_workdir and "ASCEND_RT_VISIBLE_DEVICES" in masks:
+            # Keep suite reports outside the workers' temporary test directories.
+            for key in (
+                "RUNTIME_CONFORMANCE_REPORT_DIR",
+                "FLAGGEMS_CONFORMANCE_REPORT_DIR",
+            ):
+                directory = test_environment.get(key) or "."
+                test_environment[key] = str(Path(workdir, directory).resolve())
         if test_environment.get("FLAGCICD_REPORT_DIR"):
             test_environment["FLAGCICD_TEST_GROUP"] = test["name"]
-            test_environment["FLAGCICD_GROUP_ID"] = records[index - 1]["group_id"]
-        record = records[index - 1]
-        record.update(status="running", started_at=time.time())
-        save_execution()
+            test_environment["FLAGCICD_GROUP_ID"] = record["group_id"]
+        save_execution(
+            record,
+            status="running",
+            started_at=time.time(),
+            **{name.lower(): value for name, value in masks.items()},
+        )
         missing = _unset_variables(test["command"], test_environment)
         if missing:
             # The command runs under `set -u`, so a variable no layer supplies
@@ -502,24 +636,53 @@ def main():
                 f"nothing supplies {', '.join(f'${name}' for name in missing)}, "
                 f"which its command expands\n"
             )
-            record.update(
-                status="failed", error=output.strip(), finished_at=time.time()
+            save_execution(
+                record, status="failed", error=output.strip(), finished_at=time.time()
             )
-            save_execution()
             print(output, flush=True)
             raise SystemExit(1)
         allow_crash = teardown_crash_allowed(test_environment)
+        command = test["command"]
+        flaggems_shards = (
+            test_environment.get("REPORT_PLATFORM") == "hygon"
+            and test_environment.get("FLAGCICD_HYGON_FLAGGEMS_WORKERS", "1") != "1"
+            and record["group_id"] in {"flaggems_ops", "flaggems_python_override"}
+        )
+        if flaggems_shards or (
+            masks.get("HIP_VISIBLE_DEVICES")
+            and record["group_id"] == "common_regression"
+        ):
+            launcher = (
+                Path(__file__).with_name("run_hygon_flaggems_shards.py").resolve()
+            )
+            launcher_command = [sys.executable, str(launcher)]
+            if flaggems_shards and masks.get("HIP_VISIBLE_DEVICES"):
+                launcher_command.append("--use-allocated-devices")
+            command = f"{shlex.join(launcher_command)} {command}"
+        if ascend_parallel and record["group_id"] == "vendor_ops":
+            if shlex.split(command)[:4] == [
+                "python",
+                "-m",
+                "pytest",
+                "tests/integration/ops/",
+            ]:
+                launcher = Path(__file__).with_name("run_ascend_vendor_shards.py")
+                command = (
+                    f"{shlex.join([sys.executable, str(launcher.resolve())])} {command}"
+                )
         try:
-            returncode, output = run_command(test["command"], test_environment, workdir)
+            returncode, output = run_command(
+                command, test_environment, group_workdir or workdir, cancel
+            )
         except BaseException as error:
-            record.update(
+            save_execution(
+                record,
                 status="cancelled"
-                if isinstance(error, KeyboardInterrupt)
+                if isinstance(error, (KeyboardInterrupt, CancelledError))
                 else "failed",
                 error=str(error),
                 finished_at=time.time(),
             )
-            save_execution()
             raise
         ok, tolerated = classify_command_result(returncode, output, allow_crash)
         evidence_error = ""
@@ -530,14 +693,14 @@ def main():
                 check_group_minimum(report_dir, test)
             except (OSError, ValueError, TypeError, KeyError) as error:
                 ok, evidence_error = False, str(error)
-                record["error"] = evidence_error
-        record.update(
+        save_execution(
+            record,
+            **({"error": evidence_error} if evidence_error else {}),
             status="passed" if ok else "failed",
             returncode=returncode,
             teardown_tolerated=bool(tolerated and ok),
             finished_at=time.time(),
         )
-        save_execution()
         if tolerated and ok:
             print(
                 f"Integration test '{test['name']}' passed "
@@ -547,7 +710,7 @@ def main():
                 f"script's header comment)",
                 flush=True,
             )
-            continue
+            return
         if not ok:
             reason = (
                 "evidence check failed: " + evidence_error
@@ -556,6 +719,9 @@ def main():
             )
             print(f"Integration test '{test['name']}' {reason}", flush=True)
             raise SystemExit(returncode or 1)
+
+    save_execution()
+    run_groups(records, command_environment, run_group, workdir=workdir)
     return 0
 
 

@@ -95,6 +95,20 @@ inline IluvatarScalar MakeIluvatarScalar(cudnnDataType_t type, double value) {
 
 } // namespace
 
+at::Tensor ZerosLikeKernelIluvatar(
+    const at::Tensor& self,
+    ::std::optional<at::ScalarType> dtype,
+    ::std::optional<at::Layout> layout,
+    ::std::optional<at::Device> device,
+    ::std::optional<bool> pin_memory,
+    ::std::optional<at::MemoryFormat> memory_format) {
+  auto out = at::empty_like(self, dtype, layout, device, pin_memory, memory_format);
+  out.zero_();
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(ZerosLikeFn, zeros_like_dispatcher, Backend::kIluvatar, ZerosLikeKernelIluvatar)
+
 at::Tensor PrivConvolutionKernelIluvatar(
     const at::Tensor& input,
     const at::Tensor& weight,

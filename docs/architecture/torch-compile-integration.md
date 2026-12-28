@@ -190,10 +190,11 @@ was decided when the environment was built:
 FLAGOS_USE_FLAGTREE=1 python your_script.py
 ```
 
-Detection uses the FlagTree-only module `triton._flagtree_spec`. Note that
-`triton._flagtree_backend.FLAGTREE_BACKEND` is *not* a usable signal: it is the
-empty string on nvidia/amd builds, since upstream directs you not to set
-`FLAGTREE_BACKEND` for those.
+Detection checks the active Triton package for `triton._flagtree_spec` or the
+legacy `triton.flagtree_spec` marker. For markerless wheels, the file list of the
+`flagtree` or `flagtree_metax` distribution must point to the active
+`triton/__init__.py`. NVIDIA and AMD builds can leave the vendor marker
+`triton._flagtree_backend.FLAGTREE_BACKEND` empty.
 
 PPU FlagTree currently queries `torch.cuda.current_device()` while selecting
 compiler hints. Inductor's asynchronous compile workers can make that query
@@ -359,12 +360,15 @@ each workaround is a place where a toolchain upgrade should let us delete code:
 | A kernel built in a compile worker segfaults when the parent launches it | Crash in `NPULauncher.__call__` (`triton/backends/ascend/driver.py`), only with a cold inductor cache and two or more compiles in one process | `inductor_backend.py` defaults Ascend to `compile_threads=1`. `fork` and `spawn` both crash, so this is not the CUDA-after-fork problem the PPU path above hits |
 
 `triton_libdevice.py` additionally fills the Ascend backend's libdevice module
-map, which the vendor backend leaves empty.
+map when the vendor backend leaves it empty. It looks for the implementation
+in `triton.language.extra.ascend` first and then in `triton.language.extra.cann`
+for FlagTree builds that use the CANN package layout.
 
 The first row's `enable_linearize` requirement is exercised directly by
-`test_ascend_masked_byte_load_requires_linearize`, which asserts the bug is
-*still present* without the option. That test failing is the signal that the
-toolchain was fixed and the workaround can go.
+`test_ascend_masked_byte_load_matches_reference`, which compares every loaded
+element with the reference. The direct JIT launch passes the option only
+when the compiler exposes it. Newer builds reject the removed keyword and
+produce correct results with their defaults.
 
 ## Architecture
 
@@ -458,7 +462,7 @@ stream-less autograd nodes and AOT autograd's backward trace trips
 1. **Detection only** (`torch_fl/compile/flagtree_shim.py`)
    - No import patching: FlagTree *is* the `triton` module once installed, so
      inductor picks it up with no interception
-   - `is_flagtree_active()` tests for the FlagTree-only `triton._flagtree_spec`
+   - `is_flagtree_active()` checks the active Triton marker or wheel file list
    - `FLAGOS_USE_FLAGTREE=1` calls `require_flagtree()`, which errors if the
      active Triton is stock
 

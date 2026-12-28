@@ -54,7 +54,7 @@ from pathlib import Path
 # REGISTER_IMPL_TO_DISPATCHER(FnType, dispatcher, ...) matches the
 # DECLARE_DISPATCHER in generated/ops.h exactly (else the build won't link).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from codegen_ops import schema_to_cpp_name
+from codegen_ops import index_add_out_template, schema_to_cpp_name
 
 REPO = Path(__file__).resolve().parent.parent.parent
 OUT_CC = REPO / "csrc/aten/backends/enflame/generated/gcu_kernels.cc"
@@ -252,6 +252,7 @@ OPS = {
     # this order: the three non-in-place spellings are thin wrappers around
     # IndexFillInplace*KernelGcu, and a definition has to precede its use.
     "index_select": ("index_select", None),
+    "index_add.out": ("index_add_out", None),
     "index_select.out": ("index_select_out", None),
     "index_fill_.int_Scalar": ("index_fill_inplace_scalar", None),
     "index_fill_.int_Tensor": ("index_fill_inplace_tensor", None),
@@ -456,7 +457,7 @@ AT_OP_OVERRIDES = {
 
 T_UNARY = """\
 at::Tensor {kernel}(const at::Tensor& self) {{
-  if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {{
+{unary_guard}  if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {{
     return at::{at_op}(self.cpu()).to(self.device());
   }}
   auto out = at::empty(self.sizes(), self.options());
@@ -722,6 +723,7 @@ T_BINARY_MUL = T_BINARY.replace(
 T_BINARY_ALPHA = (
     """\
 at::Tensor {kernel}(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {{
+  at::native::alpha_check(at::result_type(self, other), alpha);
   if (at::result_type(self, other) == at::kLong && alpha.isIntegral(false) &&
       alpha.toLong() == 1) {{
     return LongAddOrSubtract(self, other, {subtract});
@@ -866,6 +868,7 @@ BITWISE_AND_LONG_MASK = """\
 T_BINARY_ALPHA_OUT = (
     """\
 at::Tensor& {kernel}(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha, at::Tensor& out) {{
+  at::native::alpha_check(at::result_type(self, other), alpha);
 """
     + _OUT_DEVICE_GUARD
     + _out_cast_check("at::result_type(self, other)")
@@ -1528,27 +1531,21 @@ at::Tensor {kernel}(
     const at::Tensor& self,
     at::IntArrayRef dim,
     bool keepdim) {{
+  if (self.numel() == 0) {{
+    at::native::zero_numel_check_dims(self, dim, "{at_op}()");
+  }}
+  const auto axes = at::native::make_dim_mask(dim, self.dim());
+  if (self.dim() == 0) return self.clone();
+  const auto shape = at::native::shape_from_dim_mask(self, axes, keepdim);
+  if (self.numel() == 0) return at::empty(shape, self.options());
   if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {{
     return at::{at_op}(self.cpu(), dim, keepdim).to(self.device());
   }}
-  int64_t ndim = self.dim();
   std::vector<int64_t> norm_dims;
-  if (!dim.empty()) {{
-    for (int64_t d : dim) norm_dims.push_back(d < 0 ? d + ndim : d);
-  }} else {{
-    for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
+  for (int64_t d = 0; d < self.dim(); ++d) {{
+    if (axes[d]) norm_dims.push_back(d);
   }}
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  for (int64_t d : sorted_dims) {{
-    if (keepdim) {{
-      out_shape[d] = 1;
-    }} else {{
-      out_shape.erase(out_shape.begin() + d);
-    }}
-  }}
-  auto out = at::empty(out_shape, self.options());
+  auto out = at::empty(shape, self.options());
 
   gcu::TopsatenSizeWrapper t_dims(norm_dims);
   gcu::TopsatenTensorWrapper t_self(self);
@@ -1856,25 +1853,16 @@ at::Tensor {kernel}(
         self.cpu(), out_dtype, layout, at::kCPU, pin_memory, memory_format);
     return target_device.type() == at::kCPU ? host : host.to(target_device);
   }}
-  // at::empty rejects MemoryFormat::Preserve (autograd passes it for every
-  // seed gradient), so resolve it against the input first. A non-contiguous
-  // result would leave topsaten writing through strides it does not honour for
-  // this op, so those go to the host path.
-  auto fmt = memory_format.value_or(at::MemoryFormat::Contiguous);
-  if (fmt == at::MemoryFormat::Preserve) {{
-    fmt = self.suggest_memory_format();
-  }}
-  if (fmt != at::MemoryFormat::Contiguous) {{
-    auto host = at::{at_op}(
-        self.cpu(), out_dtype, layout, at::kCPU, pin_memory, memory_format);
-    return host.to(target_device);
-  }}
-  auto options = self.options().dtype(out_dtype);
-  auto out = at::empty(self.sizes(), options, fmt);
-
+  auto out = at::empty_like(
+      self, out_dtype, layout, target_device, pin_memory, memory_format);
+  if (out.numel() == 0) return out;
   auto self_c = self.contiguous();
+  // A constant fill is independent of storage order. Give topsaten a dense
+  // contiguous view while preserving the strides of the returned tensor.
+  TORCH_INTERNAL_ASSERT(out.is_non_overlapping_and_dense());
+  auto storage = out.as_strided(self_c.sizes(), self_c.strides());
   gcu::TopsatenTensorWrapper t_self(self_c);
-  gcu::TopsatenTensorWrapper t_out(out);
+  gcu::TopsatenTensorWrapper t_out(storage);
   EXEC_TOPSATEN_CMD(
       {tops}, self, t_out.get(), t_self.get(),
       gcu::ToTopsatenDataType(out_dtype), TOPSATEN_LAYOUT_STRIDED,
@@ -3956,6 +3944,17 @@ CATEGORIES = {
     "masked_fill_inplace_scalar": T_MASKED_FILL_INPLACE_SCALAR,
     "masked_fill_inplace_tensor": T_MASKED_FILL_INPLACE_TENSOR,
     "index_select": T_INDEX_SELECT,
+    "index_add_out": index_add_out_template(
+        "kEnflame",
+        # GCU300 cannot lower scatter_reduce's Triton atomic add. Embedding
+        # backward sums repeated rows without duplicating the index per feature.
+        """const auto rows = updates.movedim(axis, 0).contiguous();
+  const auto sums = at::embedding_dense_backward(
+      rows.reshape({{index.numel(), -1}}), index.reshape({{-1}}), input.size(axis), -1, false);
+  const auto delta = sums.reshape(input.movedim(axis, 0).sizes()).movedim(0, axis);
+  auto result = at::add(input, delta);""",
+        expand_indices=False,
+    ),
     "index_select_out": T_INDEX_SELECT_OUT,
     "index_fill_inplace_scalar": T_INDEX_FILL_INPLACE_SCALAR,
     "index_fill_inplace_tensor": T_INDEX_FILL_INPLACE_TENSOR,
@@ -4024,6 +4023,7 @@ FILE_HEADER = """\
 #include <ATen/ops/bitwise_and_ops.h>
 #include <ATen/ops/bitwise_not_ops.h>
 #include <ATen/ops/bitwise_or_ops.h>
+#include <ATen/native/BinaryOps.h>
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/RangeUtils.h>
 #include <ATen/native/ReduceOpsUtils.h>
@@ -4261,7 +4261,8 @@ def main():
             continue
         base = op.split(".")[0]
         tops = topsaten_name(base, override)
-        if syms is not None and tops not in syms:
+        # index_add.out composes device operators without a topsatenIndexAdd symbol.
+        if cat != "index_add_out" and syms is not None and tops not in syms:
             skipped.append((op, f"{tops} not in {libtopsaten_path().name}"))
             continue
         if op not in wrappers:
@@ -4279,6 +4280,23 @@ def main():
                 tops=tops,
                 fn=fn,
                 disp=disp,
+                unary_guard=(
+                    "  if (self.is_floating_point()) {\n"
+                    "    return at::where(self.lt(0), at::zeros_like(self), self);\n"
+                    "  }\n"
+                    if op == "relu"
+                    else (
+                        "#ifdef FLAGOS_FLAGGEMS_PYTHON\n"
+                        "  if (self.scalar_type() == at::kDouble) {\n"
+                        "    auto result = at::empty(self.sizes(), self.options());\n"
+                        "    at::exp_out(result, self);\n"
+                        "    return result;\n"
+                        "  }\n"
+                        "#endif\n"
+                        if op == "exp"
+                        else ""
+                    )
+                ),
                 base_disp=schema_to_cpp_name(base)[1],
                 at_op=AT_OP_OVERRIDES.get(op, base),
                 aten_op=op.replace(".", "_"),

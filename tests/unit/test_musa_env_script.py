@@ -533,6 +533,7 @@ def test_isolated_setup_reconciles_existing_and_fresh_environments(
     assert marker.exists() == (scenario in ("reused", "prebuilt") or prebuilt)
     assert "--upgrade" not in result.stdout
     assert "ninja build" in result.stdout
+    assert "pip>=23.2.1" in result.stdout
     assert "setuptools>=64" in result.stdout
     assert "editable_wheel available" in result.stdout
     assert f"MUSA pip cache: {tmp_path / 'job/pip-cache/musa'}" in result.stdout
@@ -541,5 +542,8 @@ def test_isolated_setup_reconciles_existing_and_fresh_environments(
         scenario in ("fresh", "invalid_local", "stale_prebuilt", "noncpu_prebuilt")
     )
     if "CPU_TORCH_INSTALL" in result.stdout:
+        assert result.stdout.index("pip>=23.2.1") < result.stdout.index(
+            "CPU_TORCH_INSTALL"
+        )
         assert "CPU_TORCH_INSTALL 2.10.0+cpu" in result.stdout
     assert "AUTOLOAD=1" in result.stdout

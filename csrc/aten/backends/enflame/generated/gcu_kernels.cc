@@ -17,6 +17,7 @@
 #include <ATen/ops/bitwise_and_ops.h>
 #include <ATen/ops/bitwise_not_ops.h>
 #include <ATen/ops/bitwise_or_ops.h>
+#include <ATen/native/BinaryOps.h>
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/RangeUtils.h>
 #include <ATen/native/ReduceOpsUtils.h>
@@ -186,6 +187,13 @@ at::Tensor RsqrtKernelGcu(const at::Tensor& self) {
 REGISTER_IMPL_TO_DISPATCHER(RsqrtFn, rsqrt_dispatcher, Backend::kEnflame, RsqrtKernelGcu)
 
 at::Tensor ExpKernelGcu(const at::Tensor& self) {
+#ifdef FLAGOS_FLAGGEMS_PYTHON
+  if (self.scalar_type() == at::kDouble) {
+    auto result = at::empty(self.sizes(), self.options());
+    at::exp_out(result, self);
+    return result;
+  }
+#endif
   if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {
     return at::exp(self.cpu()).to(self.device());
   }
@@ -394,6 +402,9 @@ at::Tensor SiluKernelGcu(const at::Tensor& self) {
 REGISTER_IMPL_TO_DISPATCHER(SiluFn, silu_dispatcher, Backend::kEnflame, SiluKernelGcu)
 
 at::Tensor ReluKernelGcu(const at::Tensor& self) {
+  if (self.is_floating_point()) {
+    return at::where(self.lt(0), at::zeros_like(self), self);
+  }
   if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {
     return at::relu(self.cpu()).to(self.device());
   }
@@ -679,6 +690,7 @@ at::Tensor PowTensorTensorKernelGcu(const at::Tensor& self, const at::Tensor& ot
 REGISTER_IMPL_TO_DISPATCHER(PowTensorTensorFn, pow_tensor_tensor_dispatcher, Backend::kEnflame, PowTensorTensorKernelGcu)
 
 at::Tensor AddTensorKernelGcu(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+  at::native::alpha_check(at::result_type(self, other), alpha);
   if (at::result_type(self, other) == at::kLong && alpha.isIntegral(false) &&
       alpha.toLong() == 1) {
     return LongAddOrSubtract(self, other, false);
@@ -715,6 +727,7 @@ at::Tensor AddTensorKernelGcu(const at::Tensor& self, const at::Tensor& other, c
 REGISTER_IMPL_TO_DISPATCHER(AddTensorFn, add_tensor_dispatcher, Backend::kEnflame, AddTensorKernelGcu)
 
 at::Tensor SubTensorKernelGcu(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+  at::native::alpha_check(at::result_type(self, other), alpha);
   if (at::result_type(self, other) == at::kLong && alpha.isIntegral(false) &&
       alpha.toLong() == 1) {
     return LongAddOrSubtract(self, other, true);
@@ -787,6 +800,7 @@ at::Tensor& MulOutKernelGcu(const at::Tensor& self, const at::Tensor& other, at:
 REGISTER_IMPL_TO_DISPATCHER(MulOutFn, mul_out_dispatcher, Backend::kEnflame, MulOutKernelGcu)
 
 at::Tensor& AddOutKernelGcu(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha, at::Tensor& out) {
+  at::native::alpha_check(at::result_type(self, other), alpha);
   gcu::TopsDeviceGuard out_guard(self);
   TORCH_CHECK(
       c10::canCast(at::result_type(self, other), out.scalar_type()),
@@ -832,6 +846,7 @@ at::Tensor& AddOutKernelGcu(const at::Tensor& self, const at::Tensor& other, con
 REGISTER_IMPL_TO_DISPATCHER(AddOutFn, add_out_dispatcher, Backend::kEnflame, AddOutKernelGcu)
 
 at::Tensor& SubOutKernelGcu(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha, at::Tensor& out) {
+  at::native::alpha_check(at::result_type(self, other), alpha);
   gcu::TopsDeviceGuard out_guard(self);
   TORCH_CHECK(
       c10::canCast(at::result_type(self, other), out.scalar_type()),
@@ -1776,27 +1791,21 @@ at::Tensor AmaxKernelGcu(
     const at::Tensor& self,
     at::IntArrayRef dim,
     bool keepdim) {
+  if (self.numel() == 0) {
+    at::native::zero_numel_check_dims(self, dim, "amax()");
+  }
+  const auto axes = at::native::make_dim_mask(dim, self.dim());
+  if (self.dim() == 0) return self.clone();
+  const auto shape = at::native::shape_from_dim_mask(self, axes, keepdim);
+  if (self.numel() == 0) return at::empty(shape, self.options());
   if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {
     return at::amax(self.cpu(), dim, keepdim).to(self.device());
   }
-  int64_t ndim = self.dim();
   std::vector<int64_t> norm_dims;
-  if (!dim.empty()) {
-    for (int64_t d : dim) norm_dims.push_back(d < 0 ? d + ndim : d);
-  } else {
-    for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
+  for (int64_t d = 0; d < self.dim(); ++d) {
+    if (axes[d]) norm_dims.push_back(d);
   }
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  for (int64_t d : sorted_dims) {
-    if (keepdim) {
-      out_shape[d] = 1;
-    } else {
-      out_shape.erase(out_shape.begin() + d);
-    }
-  }
-  auto out = at::empty(out_shape, self.options());
+  auto out = at::empty(shape, self.options());
 
   gcu::TopsatenSizeWrapper t_dims(norm_dims);
   gcu::TopsatenTensorWrapper t_self(self);
@@ -1812,27 +1821,21 @@ at::Tensor AminKernelGcu(
     const at::Tensor& self,
     at::IntArrayRef dim,
     bool keepdim) {
+  if (self.numel() == 0) {
+    at::native::zero_numel_check_dims(self, dim, "amin()");
+  }
+  const auto axes = at::native::make_dim_mask(dim, self.dim());
+  if (self.dim() == 0) return self.clone();
+  const auto shape = at::native::shape_from_dim_mask(self, axes, keepdim);
+  if (self.numel() == 0) return at::empty(shape, self.options());
   if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {
     return at::amin(self.cpu(), dim, keepdim).to(self.device());
   }
-  int64_t ndim = self.dim();
   std::vector<int64_t> norm_dims;
-  if (!dim.empty()) {
-    for (int64_t d : dim) norm_dims.push_back(d < 0 ? d + ndim : d);
-  } else {
-    for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
+  for (int64_t d = 0; d < self.dim(); ++d) {
+    if (axes[d]) norm_dims.push_back(d);
   }
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  for (int64_t d : sorted_dims) {
-    if (keepdim) {
-      out_shape[d] = 1;
-    } else {
-      out_shape.erase(out_shape.begin() + d);
-    }
-  }
-  auto out = at::empty(out_shape, self.options());
+  auto out = at::empty(shape, self.options());
 
   gcu::TopsatenSizeWrapper t_dims(norm_dims);
   gcu::TopsatenTensorWrapper t_self(self);
@@ -2409,25 +2412,16 @@ at::Tensor ZerosLikeKernelGcu(
         self.cpu(), out_dtype, layout, at::kCPU, pin_memory, memory_format);
     return target_device.type() == at::kCPU ? host : host.to(target_device);
   }
-  // at::empty rejects MemoryFormat::Preserve (autograd passes it for every
-  // seed gradient), so resolve it against the input first. A non-contiguous
-  // result would leave topsaten writing through strides it does not honour for
-  // this op, so those go to the host path.
-  auto fmt = memory_format.value_or(at::MemoryFormat::Contiguous);
-  if (fmt == at::MemoryFormat::Preserve) {
-    fmt = self.suggest_memory_format();
-  }
-  if (fmt != at::MemoryFormat::Contiguous) {
-    auto host = at::zeros_like(
-        self.cpu(), out_dtype, layout, at::kCPU, pin_memory, memory_format);
-    return host.to(target_device);
-  }
-  auto options = self.options().dtype(out_dtype);
-  auto out = at::empty(self.sizes(), options, fmt);
-
+  auto out = at::empty_like(
+      self, out_dtype, layout, target_device, pin_memory, memory_format);
+  if (out.numel() == 0) return out;
   auto self_c = self.contiguous();
+  // A constant fill is independent of storage order. Give topsaten a dense
+  // contiguous view while preserving the strides of the returned tensor.
+  TORCH_INTERNAL_ASSERT(out.is_non_overlapping_and_dense());
+  auto storage = out.as_strided(self_c.sizes(), self_c.strides());
   gcu::TopsatenTensorWrapper t_self(self_c);
-  gcu::TopsatenTensorWrapper t_out(out);
+  gcu::TopsatenTensorWrapper t_out(storage);
   EXEC_TOPSATEN_CMD(
       topsatenZerosLike, self, t_out.get(), t_self.get(),
       gcu::ToTopsatenDataType(out_dtype), TOPSATEN_LAYOUT_STRIDED,
@@ -2455,25 +2449,16 @@ at::Tensor OnesLikeKernelGcu(
         self.cpu(), out_dtype, layout, at::kCPU, pin_memory, memory_format);
     return target_device.type() == at::kCPU ? host : host.to(target_device);
   }
-  // at::empty rejects MemoryFormat::Preserve (autograd passes it for every
-  // seed gradient), so resolve it against the input first. A non-contiguous
-  // result would leave topsaten writing through strides it does not honour for
-  // this op, so those go to the host path.
-  auto fmt = memory_format.value_or(at::MemoryFormat::Contiguous);
-  if (fmt == at::MemoryFormat::Preserve) {
-    fmt = self.suggest_memory_format();
-  }
-  if (fmt != at::MemoryFormat::Contiguous) {
-    auto host = at::ones_like(
-        self.cpu(), out_dtype, layout, at::kCPU, pin_memory, memory_format);
-    return host.to(target_device);
-  }
-  auto options = self.options().dtype(out_dtype);
-  auto out = at::empty(self.sizes(), options, fmt);
-
+  auto out = at::empty_like(
+      self, out_dtype, layout, target_device, pin_memory, memory_format);
+  if (out.numel() == 0) return out;
   auto self_c = self.contiguous();
+  // A constant fill is independent of storage order. Give topsaten a dense
+  // contiguous view while preserving the strides of the returned tensor.
+  TORCH_INTERNAL_ASSERT(out.is_non_overlapping_and_dense());
+  auto storage = out.as_strided(self_c.sizes(), self_c.strides());
   gcu::TopsatenTensorWrapper t_self(self_c);
-  gcu::TopsatenTensorWrapper t_out(out);
+  gcu::TopsatenTensorWrapper t_out(storage);
   EXEC_TOPSATEN_CMD(
       topsatenOnesLike, self, t_out.get(), t_self.get(),
       gcu::ToTopsatenDataType(out_dtype), TOPSATEN_LAYOUT_STRIDED,
@@ -3219,6 +3204,44 @@ at::Tensor IndexSelectKernelGcu(const at::Tensor& self, int64_t dim, const at::T
 }
 
 REGISTER_IMPL_TO_DISPATCHER(IndexSelectFn, index_select_dispatcher, Backend::kEnflame, IndexSelectKernelGcu)
+
+at::Tensor& IndexAddOutKernelGcu(const at::Tensor& self, int64_t dim, const at::Tensor& index,
+                    const at::Tensor& source, const at::Scalar& alpha, at::Tensor& out) {
+  TORCH_CHECK(self.device() == source.device() && self.device() == index.device() &&
+              self.device() == out.device(), "index_add expects tensors on the same device");
+  TORCH_CHECK(self.scalar_type() == source.scalar_type() && self.scalar_type() == out.scalar_type(),
+              "index_add expects matching input, source and output dtypes");
+  TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt,
+              "index_add expects int32 or int64 indices");
+  TORCH_CHECK_INDEX(index.dim() <= 1, "index_add expects a scalar or vector index");
+  const auto axis = c10::maybe_wrap_dim(dim, self.dim());
+  const auto input = self.dim() ? self : self.unsqueeze(0);
+  const auto values = source.dim() ? source : source.unsqueeze(0);
+  auto sizes = input.sizes().vec();
+  sizes[axis] = index.numel();
+  TORCH_CHECK(values.sizes().equals(sizes), "index_add source shape does not match index and input");
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_overlap(out, index);
+  at::assert_no_overlap(out, source);
+  at::native::resize_output(out, self.sizes());
+  if (!values.numel()) {
+    if (!out.is_same(self)) out.copy_(self);
+    return out;
+  }
+  // Keep the destination separate until duplicate indices have been accumulated.
+  auto updates = values.contiguous();
+  if (!alpha.equal(1)) updates = updates.mul(alpha).to(self.scalar_type());
+  const auto rows = updates.movedim(axis, 0).contiguous();
+  const auto sums = at::embedding_dense_backward(
+      rows.reshape({index.numel(), -1}), index.reshape({-1}), input.size(axis), -1, false);
+  const auto delta = sums.reshape(input.movedim(axis, 0).sizes()).movedim(0, axis);
+  auto result = at::add(input, delta);
+  out.copy_(result.reshape(self.sizes()));
+  return out;
+}
+
+REGISTER_IMPL_TO_DISPATCHER(IndexAddOutFn, index_add_out_dispatcher, Backend::kEnflame, IndexAddOutKernelGcu)
 
 at::Tensor& IndexSelectOutKernelGcu(const at::Tensor& self, int64_t dim, const at::Tensor& index, at::Tensor& out) {
   gcu::TopsDeviceGuard out_guard(self);

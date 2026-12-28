@@ -56,119 +56,20 @@ source "$ROCM_PATH/env.sh"
 set -u
 export ROCM_PATH
 
-select_vendor_python() {
-  local candidate="${TORCH_FL_VENDOR_PYTHON:-}"
-  if [[ -n "$candidate" && "$candidate" != */* ]]; then
-    candidate="$(command -v "$candidate" 2>/dev/null || true)"
-  fi
-  if [[ -z "$candidate" ]]; then
-    candidate="$(command -v python 2>/dev/null || true)"
-  fi
-  if [[ -z "$candidate" || ! -x "$candidate" ]]; then
-    echo "::error::Unable to find the vendor Python interpreter" >&2
-    exit 1
-  fi
-  if ! "$candidate" -c "import torch" >/dev/null 2>&1; then
-    echo "::error::Vendor Python cannot import torch: $candidate (was DTK env.sh sourced?)" >&2
-    exit 1
-  fi
-  printf '%s' "$candidate"
-}
-
-VENDOR_PYTHON="$(select_vendor_python)"
-VENDOR_INFO="$("$VENDOR_PYTHON" - <<'PY'
-import json
-from pathlib import Path
-import sys
-
-import torch
-
-print(json.dumps({
-    "version": torch.__version__,
-    "base_version": torch.__version__.split("+", 1)[0],
-    "root": str(Path(torch.__file__).resolve().parent),
-    "python": sys.version.split()[0],
-}, sort_keys=True))
-PY
-)"
-
-readarray -t VENDOR_FIELDS < <(
-  VENDOR_INFO="$VENDOR_INFO" "$VENDOR_PYTHON" - <<'PY'
-import json
-import os
-
-info = json.loads(os.environ["VENDOR_INFO"])
-for key in ("version", "base_version", "root", "python"):
-    print(info.get(key) or "")
-PY
-)
-VENDOR_TORCH_VERSION="${VENDOR_FIELDS[0]}"
-VENDOR_TORCH_BASE_VERSION="${VENDOR_FIELDS[1]}"
-VENDOR_TORCH_ROOT="${VENDOR_FIELDS[2]}"
-VENDOR_PYTHON_VERSION="${VENDOR_FIELDS[3]}"
-VENDOR_TORCH_LIB="$VENDOR_TORCH_ROOT/lib"
-
-# The DTK torch package supplies libtorch_hip.so for the Hygon runtime bundle.
-# The ordinary wheel uses the operator routes in backends_hygon.conf.
-if [[ ! -f "$VENDOR_TORCH_LIB/libtorch_hip.so" ]]; then
-  echo "::error::$VENDOR_TORCH_LIB has no libtorch_hip.so, not a DTK torch/lib" >&2
-  exit 1
-fi
-export FLAGOS_VENDOR_TORCH_LIB="$VENDOR_TORCH_LIB"
-
-# CPU torch base version must match the vendor's for ABI compatibility. The
-# DTK wheel version (e.g. 2.10.0+das on the current CI image) may differ across
-# DTK releases and from the CUDA/MetaX images, so derive the target from the
-# vendor wheel instead of hard-coding it.
-CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$VENDOR_TORCH_BASE_VERSION}"
-
-# FlagGems C++ package is optional for DCU (FLAGOS_BUILD_FLAGGEMS_CPP=OFF in setup.py);
-# the flaggems runtime path uses the DTK triton hcu backend + Python flag_gems.
-# Probe it for CMAKE_PREFIX_PATH but never fail when absent.
-VENDOR_FLAGGEMS_DIR="$("$VENDOR_PYTHON" - <<'PY'
-import importlib.util
-from pathlib import Path
-
-spec = importlib.util.find_spec("flag_gems")
-if spec is None or not spec.submodule_search_locations:
-    print("")
-else:
-    root = Path(next(iter(spec.submodule_search_locations))).resolve()
-    candidate = root / "lib" / "cmake" / "FlagGems"
-    print(candidate if (candidate / "FlagGemsConfig.cmake").is_file() else "")
-PY
-)"
-VENDOR_FLAGGEMS_LIB=""
-if [[ -n "$VENDOR_FLAGGEMS_DIR" ]]; then
-  VENDOR_FLAGGEMS_LIB="$(cd "$VENDOR_FLAGGEMS_DIR/../.." && pwd)"
-  if ! compgen -G "$VENDOR_FLAGGEMS_LIB/liboperators.so*" >/dev/null; then
-    echo "::notice::FlagGems C++ liboperators.so not found under $VENDOR_FLAGGEMS_LIB (optional for DCU)"
-    VENDOR_FLAGGEMS_LIB=""
-  fi
-else
-  echo "::notice::FlagGems C++ package not found in vendor image (optional for DCU)"
-fi
-
-echo "Vendor Python: $VENDOR_PYTHON ($VENDOR_PYTHON_VERSION)"
-echo "Vendor PyTorch: $VENDOR_TORCH_VERSION (base $VENDOR_TORCH_BASE_VERSION)"
-echo "Vendor torch root: $VENDOR_TORCH_ROOT"
-echo "CPU torch target: $CPU_TORCH_VERSION+cpu"
-
-# Isolated venv with the matching CPU-only torch wheel. Unlike CUDA, DCU does
-# not stage libtorch_cuda.so into .libtorch_cuda_assets; the DTK forked libtorch
-# .so are bundled into torch_fl/lib_hygon by bundle_hygon_libtorch.sh below.
+CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
+BASE_PYTHON="${TORCH_FL_TEST_PYTHON:-$(command -v python3)}"
 PREBUILT_VENV="${TORCH_FL_PREBUILT_DCU_VENV:-/opt/torch-fl-dcu-venv}"
 if [[ -z "${TORCH_FL_VENV_ROOT:-}" && -x "$PREBUILT_VENV/bin/python" ]]; then
   VENV_ROOT="$PREBUILT_VENV"
   echo "Using prebuilt DCU venv: $VENV_ROOT"
 else
   VENV_ROOT="${TORCH_FL_VENV_ROOT:-${RUNNER_TEMP:-$REPO_ROOT/.ci}/torch-fl-dcu-${CI_STAGE}}"
-  if ! "$VENDOR_PYTHON" -m venv --clear "$VENV_ROOT"; then
-    echo "::warning::Vendor Python cannot create a venv; trying uv"
+  if ! "$BASE_PYTHON" -m venv --clear "$VENV_ROOT"; then
+    echo "::warning::Base Python cannot create a venv; trying uv"
     if ! command -v uv >/dev/null 2>&1; then
-      "$VENDOR_PYTHON" -m pip install --upgrade uv
+      "$BASE_PYTHON" -m pip install --upgrade uv
     fi
-    uv venv --clear --seed --python "$VENDOR_PYTHON" "$VENV_ROOT"
+    uv venv --clear --seed --python "$BASE_PYTHON" "$VENV_ROOT"
   fi
 fi
 VENV_PYTHON="$VENV_ROOT/bin/python"
@@ -178,10 +79,7 @@ if [[ ! -x "$VENV_PYTHON" ]]; then
 fi
 
 if [[ "$VENV_ROOT" != "$PREBUILT_VENV" ]]; then
-  # patchelf is required by setup.py (rewrites _C.so RPATH to $ORIGIN/lib and
-  # $ORIGIN/lib_hygon after copy) and by bundle_hygon_libtorch.sh (sets RPATH on the
-  # bundled DTK .so). The pinned CI image ships it at /usr/bin/patchelf; the pip
-  # install here is a redundant fallback in case the image lacks it.
+  # setup.py uses patchelf to set the extension RPATH.
   "$VENV_PYTHON" -m pip install --upgrade pip setuptools wheel cmake build patchelf
   install_cpu_torch
   if [[ "$CI_STAGE" == "integration" ]]; then
@@ -313,7 +211,7 @@ export FLAGOS_ACCELERATOR=dcu
 # against the DCU toolchain.
 export FLAGOS_BUILD_FLAGGEMS_CPP=0
 export FLAGOS_BUILD_FLAGGEMS=1
-export FLAGGEMS_DIR="$VENDOR_FLAGGEMS_DIR"
+export FLAGGEMS_DIR=""
 export FLAGCX_PATH="${FLAGCX_PATH:-/opt/FlagCX}"
 
 CLEAN_CMAKE_PREFIX_PATH="$(strip_vendor_paths "${CMAKE_PREFIX_PATH:-}")"
@@ -346,249 +244,14 @@ else
   echo "::warning::No hyhal/lib found; flagos device init may fail to dlopen libhydmi.so"
 fi
 
-export CMAKE_PREFIX_PATH="$CPU_TORCH_ROOT/share/cmake${VENDOR_FLAGGEMS_DIR:+:$VENDOR_FLAGGEMS_DIR}${CLEAN_CMAKE_PREFIX_PATH:+:$CLEAN_CMAKE_PREFIX_PATH}"
-export LIBRARY_PATH="${HYHAL_LD_PATH:+$HYHAL_LD_PATH:}$CPU_TORCH_ROOT/lib${VENDOR_FLAGGEMS_LIB:+:$VENDOR_FLAGGEMS_LIB}${CLEAN_LIBRARY_PATH:+:$CLEAN_LIBRARY_PATH}"
-export LD_LIBRARY_PATH="${HYHAL_LD_PATH:+$HYHAL_LD_PATH:}$CPU_TORCH_ROOT/lib${VENDOR_FLAGGEMS_LIB:+:$VENDOR_FLAGGEMS_LIB}${CLEAN_LD_LIBRARY_PATH:+:$CLEAN_LD_LIBRARY_PATH}"
+export CMAKE_PREFIX_PATH="$CPU_TORCH_ROOT/share/cmake${CLEAN_CMAKE_PREFIX_PATH:+:$CLEAN_CMAKE_PREFIX_PATH}"
+export LIBRARY_PATH="${HYHAL_LD_PATH:+$HYHAL_LD_PATH:}$CPU_TORCH_ROOT/lib${CLEAN_LIBRARY_PATH:+:$CLEAN_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="${HYHAL_LD_PATH:+$HYHAL_LD_PATH:}$CPU_TORCH_ROOT/lib${CLEAN_LD_LIBRARY_PATH:+:$CLEAN_LD_LIBRARY_PATH}"
 
-cd "$REPO_ROOT"
-if [[ "$CI_STAGE" == "build" || "$CI_STAGE" == "integration" ]]; then
-  # Prebuild so package_data sees libtorch_fl.so before python -m build.
+if [[ "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" != 1 ]]; then
+  cd "$REPO_ROOT"
   build_flagos_inplace
 fi
-
-# Bundle DTK's device .so into torch_fl/lib_hygon for a self-contained wheel
-# (replaces CUDA's .libtorch_cuda_assets staging step). Default is the decoupled
-# mode: device libraries only, running on the official torch+cpu core installed
-# above, with the DTK-private ATen symbols supplied by
-# libflagos_dtk_core_compat.so. The script's own ABI guard fails the build if a
-# DTK release ever needs more from the vendor core than the shim covers.
-# FLAGOS_DCU_VENDOR_CORE=1 selects the full-core bundle and private facade; CI
-# smoke-tests that path separately below.
-FLAGOS_VENDOR_TORCH_LIB="$FLAGOS_VENDOR_TORCH_LIB" \
-  PYTHON="$VENV_PYTHON" bash scripts/vendor/bundle_hygon_libtorch.sh
-
-# Check the build record before importing the extension.
-python - <<'PY'
-import importlib.machinery
-import importlib.util
-import sys
-from pathlib import Path
-
-_record = Path("torch_fl/_build_config.py")
-assert _record.is_file(), _record
-_loader = importlib.machinery.SourceFileLoader("_flagos_build_config", str(_record))
-_spec = importlib.util.spec_from_loader(_loader.name, _loader)
-_config = importlib.util.module_from_spec(_spec)
-_loader.exec_module(_config)
-kernels = tuple(_config.KERNELS)
-assert "flaggems" in kernels, kernels
-assert "boxing" not in kernels, kernels
-print(f"Kernel sets: {kernels}")
-PY
-
-# Wheel invariants for the decoupled default. A vendor core .so in lib_hygon means
-# the wheel would shadow the official core through RPATH order, i.e. silently
-# fall back to the old coupled layout; the shim's absence means the DTK device
-# libraries have nothing to satisfy their DTK-private imports with.
-if [[ "${FLAGOS_DCU_VENDOR_CORE:-0}" != "1" ]]; then
-  python - <<'PY'
-from pathlib import Path
-import sys
-
-bundle = Path("torch_fl/lib_hygon")
-core = (
-    "libc10.so",
-    "libtorch_cpu.so",
-    "libtorch.so",
-    "libtorch_global_deps.so",
-    "libtorch_python.so",
-    "libshm.so",
-)
-leaked = [name for name in core if (bundle / name).exists()]
-if leaked:
-    print(f"::error::decoupled DCU bundle contains vendor core libs: {leaked}")
-    sys.exit(1)
-for required in ("libtorch_hip.so", "libc10_hip.so", "libflagos_dtk_core_compat.so"):
-    if not (bundle / required).is_file():
-        print(f"::error::{bundle / required} is missing from the DCU bundle")
-        sys.exit(1)
-print(f"Decoupled DCU bundle verified: {len(list(bundle.glob('*.so*')))} .so, no vendor core")
-PY
-
-  # Import gate: the device libraries must bind to the official core and register
-  # CUDA-key kernels. _validate_dcu_decoupled_runtime() in torch_fl/__init__.py
-  # enforces this, so a regression fails here rather than inside a later test's
-  # dispatch. Also checks the torch.cuda shim, which is what triton's hcu backend
-  # and therefore all of FlagGems gate on.
-  python - <<'PY'
-import torch_fl  # noqa: F401  (must precede torch: preload happens at import)
-import torch
-
-assert torch.cuda.is_available(), "torch.cuda shim did not activate on DCU"
-assert torch.version.hip, f"torch.version.hip not restored: {torch.version.hip!r}"
-# triton's autotuner times candidate configs with this, so every FlagGems op that
-# autotunes depends on it being constructible (the +cpu wheel ships a dummy).
-torch.cuda.Event(enable_timing=True)
-for op in ("aten::mm", "aten::add.Tensor", "aten::_softmax", "aten::bmm"):
-    assert torch._C._dispatch_has_kernel_for_dispatch_key(op, "CUDA"), op
-a = torch.randn(64, 64, device="flagos")
-b = torch.randn(64, 64, device="flagos")
-err = (a @ b).cpu() - (a.cpu() @ b.cpu())
-assert err.abs().max().item() < 1e-3, err.abs().max().item()
-props = torch.cuda.get_device_properties(0)
-print(
-    f"Decoupled DCU runtime OK: torch {torch.__version__} hip {torch.version.hip}, "
-    f"{props.name} {props.gcnArchName} x{props.multi_processor_count}, "
-    f"mm err {err.abs().max().item():.3g}"
-)
-PY
-
-  # Legacy-mode smoke path (FLAGOS_DCU_VENDOR_CORE=1). It is the documented
-  # rollback for anything the decoupled mode cannot express -- DTK-private
-  # schemas such as aten::native_fuse_rmsnorm, whose wrappers live in the core
-  # fork -- so it must not be allowed to rot. Two properties are checked:
-  #
-  #   1. Selecting legacy mode against a decoupled bundle fails fast with the
-  #      mode-mismatch message, without touching torch/lib.
-  #   2. A full legacy bundle selects the vendor core and computes cleanly.
-  #
-  # Order matters: this runs *after* the decoupled gates because it rebuilds
-  # lib_hygon. The last step restores the decoupled bundle, which is what the wheel
-  # is built from, and re-runs the invariant check to prove it.
-  if [[ "${FLAGOS_DCU_SKIP_LEGACY_SMOKE:-0}" != "1" ]]; then
-    echo "Legacy-mode smoke: refusing a decoupled bundle"
-    FLAGOS_DCU_VENDOR_CORE=1 python - <<'PY'
-try:
-    import torch_fl  # noqa: F401
-except RuntimeError as exc:
-    assert "bundled in decoupled mode" in str(exc), exc
-    print(f"Legacy mode correctly refused the decoupled bundle: {exc}")
-else:
-    raise SystemExit(
-        "::error::FLAGOS_DCU_VENDOR_CORE=1 silently accepted a decoupled bundle"
-    )
-PY
-
-    echo "Legacy-mode smoke: full-core bundle"
-    FLAGOS_VENDOR_TORCH_LIB="$FLAGOS_VENDOR_TORCH_LIB" \
-      PYTHON="$VENV_PYTHON" FLAGOS_DCU_VENDOR_CORE=1 \
-      bash scripts/vendor/bundle_hygon_libtorch.sh
-    FLAGOS_DCU_VENDOR_CORE=1 python - <<'PY'
-import hashlib
-import importlib.util
-from pathlib import Path
-
-lib = Path(importlib.util.find_spec("torch").submodule_search_locations[0]) / "lib"
-before = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-          for path in lib.iterdir() if path.is_file()}
-import torch_fl  # noqa: F401  (selects DTK's core without changing torch/lib)
-import torch
-
-from torch_fl.accelerator.hygon._dcu_libtorch_link import restore_original_libtorch
-
-try:
-    assert torch.version.hip, f"torch.version.hip not restored: {torch.version.hip!r}"
-    a = torch.randn(64, 64, device="flagos")
-    b = torch.randn(64, 64, device="flagos")
-    err = (a @ b).cpu() - (a.cpu() @ b.cpu())
-    assert err.abs().max().item() < 1e-3, err.abs().max().item()
-    after = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-             for path in lib.iterdir() if path.is_file()}
-    assert after == before, "DCU vendor-core import changed the installed torch/lib"
-    print(
-        f"Legacy DCU runtime OK: torch {torch.__version__} hip {torch.version.hip}, "
-        f"mm err {err.abs().max().item():.3g}"
-    )
-finally:
-    # Kept for older callers. The private facade leaves the installed wheel intact.
-    restore_original_libtorch()
-PY
-    CPU_TORCH_ROOT="$CPU_TORCH_ROOT" python - <<'PY'
-import os
-from pathlib import Path
-import sys
-
-lib = Path(os.environ["CPU_TORCH_ROOT"]) / "lib"
-links = sorted(entry.name for entry in os.scandir(lib) if entry.is_symlink())
-if links or (lib / "_orig_backup").exists():
-    print(f"::error::legacy smoke left {lib} modified: {links}")
-    sys.exit(1)
-print(f"Legacy smoke left the installed torch/lib unchanged: {lib}")
-PY
-
-    echo "Restoring the decoupled bundle for the wheel"
-    FLAGOS_VENDOR_TORCH_LIB="$FLAGOS_VENDOR_TORCH_LIB" \
-      PYTHON="$VENV_PYTHON" bash scripts/vendor/bundle_hygon_libtorch.sh
-    python - <<'PY'
-from pathlib import Path
-import sys
-
-bundle = Path("torch_fl/lib_hygon")
-leaked = [
-    name
-    for name in ("libc10.so", "libtorch_cpu.so", "libtorch.so", "libtorch_python.so")
-    if (bundle / name).exists()
-]
-if leaked or not (bundle / "libflagos_dtk_core_compat.so").is_file():
-    print(f"::error::decoupled bundle not restored after the legacy smoke: {leaked}")
-    sys.exit(1)
-print("Decoupled bundle restored")
-PY
-  fi
-fi
-
-# --- Verify the FlagGems stack imports ---------------------------------------
-# Integration only: torch_fl._C does not exist until the wheel is built, and the
-# import below needs it. set_env_hygon.sh runs before the wheel build, so torch_fl
-# is not importable at that stage.
-#
-# torch_fl is imported before flag_gems on purpose. It installs the torch.cuda
-# shim that makes this box look like the CUDA-compatible device FlagGems expects;
-# importing flag_gems first would resolve the vendor against a stock torch and
-# pick the wrong backend.
-#
-# The assertions cover the three ways this provisioning can silently regress:
-# the flagtree wheel failing to replace the deleted vendor triton, the hcu
-# backend not being discoverable, and FlagGems falling back to a non-Hygon
-# vendor. Each of those would otherwise surface as a confusing per-op failure
-# deep inside the FlagGems test group.
-if "$VENV_PYTHON" -c "import torch_fl._C" 2>/dev/null; then
-  "$VENV_PYTHON" - <<'PY'
-import torch_fl  # noqa: F401  -- must precede flag_gems; installs the torch.cuda shim
-
-import triton
-import triton.backends
-import flag_gems
-
-assert "hcu" in triton.backends.backends, sorted(triton.backends.backends)
-assert flag_gems.vendor_name == "hygon", flag_gems.vendor_name
-print(f"Triton: {triton.__version__} (backends: {sorted(triton.backends.backends)})")
-print(f"FlagGems: {flag_gems.__version__} (vendor: {flag_gems.vendor_name})")
-PY
-fi
-
-if ! command -v rocm-smi >/dev/null 2>&1; then
-  echo "::error::rocm-smi is unavailable"
-  exit 1
-fi
-rocm-smi
-
-python - <<'PY'
-import os
-from pathlib import Path
-import sys
-import torch
-
-torch_path = Path(torch.__file__).resolve()
-assert sys.executable.startswith("/"), sys.executable
-assert torch.version.cuda is None, torch.version.cuda
-assert "/opt/conda/" not in str(torch_path), torch_path
-assert Path("torch_fl/lib/libtorch_fl.so").is_file()
-print(f"Isolated Python: {sys.executable}")
-print(f"CPU PyTorch: {torch.__version__}")
-print(f"CPU torch path: {torch_path}")
-print(f"DCU torch lib: {os.environ.get('FLAGOS_VENDOR_TORCH_LIB', '?')}")
-PY
 
 if [[ -n "${GITHUB_PATH:-}" ]]; then
   printf '%s\n' "$VENV_ROOT/bin" >> "$GITHUB_PATH"
@@ -596,5 +259,5 @@ fi
 if [[ -n "${GITHUB_ENV:-}" ]]; then
 
   : "${FLAGOS_BACKEND_CONFIG:=}"
-  export_ci_env PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR FLAGOS_BACKEND_CONFIG ROCM_PATH FLAGOS_VENDOR_TORCH_LIB FLAGGEMS_DIR FLAGCX_PATH FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_FLAGGEMS TORCH_DEVICE_BACKEND_AUTOLOAD CMAKE_PREFIX_PATH LIBRARY_PATH LD_LIBRARY_PATH
+  export_ci_env PATH VIRTUAL_ENV PYTHONNOUSERSITE PYTHONPATH FLAGOS_ACCELERATOR FLAGOS_BACKEND_CONFIG ROCM_PATH FLAGGEMS_DIR FLAGCX_PATH FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_FLAGGEMS TORCH_DEVICE_BACKEND_AUTOLOAD CMAKE_PREFIX_PATH LIBRARY_PATH LD_LIBRARY_PATH
 fi

@@ -105,6 +105,42 @@ def test_cpu_built_nvidia_hosts_accept_a_matching_cuda_torch_release():
     assert not loader._same_torch_cohort(manifest, torch)
 
 
+@pytest.mark.parametrize("strict_routes", [None, True, False])
+def test_native_host_activation_honors_the_wheel_fallback_policy(
+    monkeypatch, strict_routes
+):
+    loader = import_native_host("load")
+    config = SimpleNamespace(NATIVE_HOSTS=True, KERNELS=("flaggems",))
+    if strict_routes is not None:
+        config.NATIVE_HOST_STRICT_ROUTES = strict_routes
+    strict_calls = []
+    torch = SimpleNamespace(
+        __version__="2.10.0+cpu",
+        _C=SimpleNamespace(_has_cuda=False),
+        ops=SimpleNamespace(
+            flagos=SimpleNamespace(strict_host_routes=strict_calls.append)
+        ),
+    )
+    gems = SimpleNamespace(ops=SimpleNamespace(add=object()), add=object())
+    compiled = object()
+    hosts = SimpleNamespace(
+        manifest={"torch": "2.10.0+cpu", "ops": ["add"]},
+        compatibility_ops={},
+        originals={},
+        op={"add": compiled}.__getitem__,
+    )
+    monkeypatch.setattr(loader, "_device_artifacts", None)
+    monkeypatch.setitem(sys.modules, "torch_fl", SimpleNamespace(_build_config=config))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "flag_gems", gems)
+    monkeypatch.setitem(sys.modules, "flag_gems.ops", gems.ops)
+
+    loader.Hosts.activate(hosts)
+
+    assert strict_calls == ([] if strict_routes is False else [True])
+    assert gems.add is gems.ops.add is compiled
+
+
 @pytest.mark.parametrize("vendor", ["unregistered", "gcu", "cuda", "../nvidia"])
 def test_unvalidated_backend_never_inherits_a_cuda_shaped_abi(vendor):
     with pytest.raises(RuntimeError, match="no validated native-host launch adapter"):
@@ -317,6 +353,42 @@ def test_musa_launcher_packs_the_published_target_and_descriptors(
         musa._prepare(source, metadata, driver)
 
 
+@pytest.mark.parametrize("profile_size", [None, 0, 64])
+def test_musa_driver_does_not_drop_profile_scratch(monkeypatch, profile_size):
+    class Driver:
+        def __init__(self):
+            self.launcher_cls = module.MusaLauncher
+
+    module = SimpleNamespace(MusaDriver=Driver)
+    active = SimpleNamespace()
+    monkeypatch.setattr(driver_binding, "active_drivers", lambda: (active,))
+    launches = []
+    backend.get_backend("mthreads").bind_driver(
+        module, object(), lambda src, meta: launches.append(meta), lambda device: 0
+    )
+    source = SimpleNamespace(fn=object(), signature={0: "*fp32"})
+    metadata = SimpleNamespace(
+        global_scratch_size=128,
+        global_scratch_align=64,
+        profile_scratch_size=profile_size,
+        profile_scratch_align=16,
+    )
+    for driver in (active, Driver()):
+        if profile_size:
+            with pytest.raises(ValueError, match="MUSA.*profile scratch"):
+                driver.launcher_cls(source, metadata)
+            assert not launches
+        else:
+            driver.launcher_cls(source, metadata)
+            fields = launches.pop()
+            assert (fields.global_scratch_size, fields.global_scratch_align) == (
+                128,
+                64,
+            )
+            assert (fields.profile_scratch_size, fields.profile_scratch_align) == (0, 1)
+    assert metadata.profile_scratch_size == profile_size
+
+
 @pytest.mark.parametrize("contract", ["metax"], indirect=True)
 def test_metax_metadata_packing_is_part_of_the_backend_contract(contract):
     adapter, root, record, compiled = contract
@@ -501,6 +573,60 @@ def test_xpubin_uses_the_prebuilt_utility_and_normalized_launch_layout(monkeypat
         existing.launcher_cls_xpu(
             source, SimpleNamespace(**{**vars(metadata), "tensor_args": (0,)})
         )
+
+
+def test_xpubin_tuple_paths_and_flat_parameters_stay_in_sync():
+    xpu = import_native_host("backends.kunlunxin")
+    driver = SimpleNamespace(
+        get_xpu_spec=lambda arch, sdnn: (12, 64),
+        ty_to_cpp=lambda kind: (
+            "void *"
+            if kind.startswith("*")
+            else {
+                "i1": "int32_t",
+                "i32": "int32_t",
+                "i64": "int64_t",
+                "bf16": "float",
+                "fp16": "float",
+            }[kind]
+        ),
+    )
+    descriptor = "tensordesc<fp32[32]>"
+    signature = {
+        "args": ("*bf16", ("constexpr", "fp16", descriptor), (), "i1"),
+        "tail": ("bf16", "*fp16"),
+    }
+    source = SimpleNamespace(fn=object(), signature=signature.copy())
+    metadata = SimpleNamespace(xpu_arch=3, tensor_args=(), ewtable="", is_sdnn=False)
+
+    src, launch = xpu.prepare(source, metadata, driver)
+
+    assert source.signature == signature
+    assert src.signature == {
+        "args": ("*bf16", ("constexpr", "fp32", descriptor), (), "i1"),
+        "tail": ("fp32", "*fp16"),
+    }
+    assert launch.tensordesc_meta == [1]
+    assert launch._flagos_xpu_parameters == [
+        (8, 7, False),
+        (4, 0, False),
+        # Descriptor: pointer, shape, stride, padding, i32 shape, stride.
+        *((8, 0, False),) * 3,
+        (4, 0, True),
+        (4, 0, False),
+        (8, 0, False),
+        (4, 0, True),
+        (4, 0, False),
+        (8, 6, False),
+    ]
+
+
+def test_xpubin_nested_descriptors_still_validate_rank():
+    xpu = import_native_host("backends.kunlunxin")
+    source = SimpleNamespace(signature={"args": (("tensordesc<fp32[1,2,3,4,5,6]>",),)})
+    metadata = SimpleNamespace(xpu_arch=3, tensor_args=())
+    with pytest.raises(ValueError, match="up to five dimensions"):
+        xpu.prepare(source, metadata, SimpleNamespace())
 
 
 def test_enflame_build_fingerprints_and_links_its_own_published_loader(

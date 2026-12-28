@@ -294,10 +294,8 @@ FLAGOS_REGISTER_METADATA_VIEW_OPS(Backend::kApple)
 
 #undef FLAGOS_REGISTER_METADATA_VIEW_OPS
 
-// The two complex views are registered for GCU only. Ascend has the identical
-// gap in its conf (both ops route to `none`), but that platform was not
-// revalidated for this change, so its routing is left as it stands rather than
-// widened from a measurement taken on the S60.
+// Enflame's routed wrappers use the same metadata kernels as the shared claims
+// in the generated register_ops.inc.
 REGISTER_IMPL_TO_DISPATCHER(
     ViewAsRealFn,
     view_as_real_dispatcher,

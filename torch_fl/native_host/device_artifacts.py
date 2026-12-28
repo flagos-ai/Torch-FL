@@ -140,6 +140,34 @@ def _read_index(directory):
     return index, _digest(payload)
 
 
+def _read_verified(path, digest):
+    payload = path.read_bytes()
+    if _digest(payload) != digest:
+        raise ValueError(f"Native Host device artifact checksum mismatch for {path}")
+    return payload
+
+
+def _base_bundle_records(directory, binary_extension):
+    index, _ = _read_index(directory)
+    records = {}
+    for key, files in index["artifacts"].items():
+        entry = directory / key
+        metadata = next(
+            (entry / name for name in files if name.endswith(".json")), None
+        )
+        if metadata is None:
+            raise ValueError(f"Missing device artifact metadata for compiler key {key}")
+        binary = metadata.with_suffix(f".{binary_extension}")
+        if binary.name not in files:
+            raise ValueError(f"Invalid device artifact binary for compiler key {key}")
+        payload = json.loads(_read_verified(metadata, files[metadata.name]))
+        if payload["hash"] != key:
+            raise ValueError(f"Invalid compiler key in {metadata}")
+        _read_verified(binary, files[binary.name])
+        records[key] = (files, metadata, binary)
+    return index, records
+
+
 def bundle(
     sources,
     destination,
@@ -147,11 +175,16 @@ def bundle(
     *,
     pointwise_reports=(),
     record_backend=False,
+    base_bundle=None,
 ):
-    """Stage executables and launch metadata from an isolated compiler build."""
+    """Combine compiler outputs with an optional previously verified device bundle."""
     if not binary_extension.isascii() or not binary_extension.isalnum():
         raise ValueError(f"Invalid device binary extension {binary_extension}")
-    records = {}
+    base_index, records = (
+        ({}, {})
+        if base_bundle is None
+        else _base_bundle_records(base_bundle, binary_extension)
+    )
     targets = {}
     for source in sources:
         for metadata in sorted(source.glob("*/*.json")):
@@ -197,38 +230,59 @@ def bundle(
     if not records:
         raise ValueError("No device artifacts in the supplied compiler build outputs")
 
+    index = {"version": 1, "artifacts": {key: item[0] for key, item in records.items()}}
+    prior_recipes = base_index.get("pointwise", {})
+    recipes, sources_by_digest = _collect_pointwise(
+        pointwise_reports, base_bundle, prior_recipes
+    )
+    if recipes or pointwise_reports:
+        index["pointwise"] = recipes
+    if "backend_data" in base_index:
+        index["backend_data"] = base_index["backend_data"]
+    fingerprints = dict(base_index.get("backend_fingerprints", {}))
+    if record_backend:
+        for key, value in _record_backend_fingerprints(targets).items():
+            if fingerprints.setdefault(key, value) != value:
+                raise ValueError(
+                    f"Conflicting Native Host backend fingerprint for {key}"
+                )
+    if fingerprints or record_backend:
+        index["backend_fingerprints"] = fingerprints
+
     destination.mkdir()
     for key, (_, metadata, binary) in records.items():
         entry = destination / key
         entry.mkdir()
         shutil.copyfile(metadata, entry / metadata.name)
         shutil.copyfile(binary, entry / binary.name)
-    index = {"version": 1, "artifacts": {key: item[0] for key, item in records.items()}}
-    if pointwise_reports:
-        index["pointwise"] = _bundle_pointwise(pointwise_reports, destination)
-    if record_backend:
-        index["backend_fingerprints"] = _record_backend_fingerprints(targets)
+    for digest, payload in sources_by_digest.items():
+        output = destination / _pointwise_source(digest)
+        output.parent.mkdir(exist_ok=True)
+        output.write_bytes(payload)
     (destination / INDEX_NAME).write_text(json.dumps(index, sort_keys=True) + "\n")
 
 
-def _bundle_pointwise(reports, destination):
-    records = {}
+def _collect_pointwise(reports, base_bundle, prior_recipes):
+    recipes = {}
+    sources = {}
+
+    def add(key, path, entry):
+        digest = entry["sha256"]
+        if not _SHA256.fullmatch(key):
+            raise ValueError(f"Invalid Native Host pointwise key {key}")
+        payload = _read_verified(path, digest)
+        metadata = {"sha256": digest, "helpers": entry["helpers"]}
+        if recipes.setdefault(key, metadata) != metadata:
+            raise ValueError(f"Conflicting pointwise source for {key}")
+        sources.setdefault(digest, payload)
+
+    for key, entry in prior_recipes.items():
+        add(key, base_bundle / _pointwise_source(entry["sha256"]), entry)
     for report in reports:
         native = json.loads(report.read_bytes())["native_host"]
         for key, entry in native["pointwise_sources"].items():
-            source = Path(entry["path"])
-            payload = source.read_bytes()
-            digest = _digest(payload)
-            if digest != entry["sha256"] or not _SHA256.fullmatch(key):
-                raise ValueError(f"Invalid Native Host pointwise source {source}")
-            metadata = {"sha256": digest, "helpers": entry["helpers"]}
-            if key in records and records[key] != metadata:
-                raise ValueError(f"Conflicting pointwise source for {key}")
-            records[key] = metadata
-            output = destination / _pointwise_source(digest)
-            output.parent.mkdir(exist_ok=True)
-            output.write_bytes(payload)
-    return records
+            add(key, Path(entry["path"]), entry)
+    return recipes, sources
 
 
 class DeviceArtifacts:
@@ -409,11 +463,7 @@ def stage(bundle_directory, package, *, backend_data=None):
         prepared = Path(temporary) / ARTIFACT_DIRECTORY
         prepared.mkdir()
         for name, digest in files.items():
-            payload = (source / name).read_bytes()
-            if _digest(payload) != digest:
-                raise ValueError(
-                    f"Native Host device artifact checksum mismatch for {source / name}"
-                )
+            payload = _read_verified(source / name, digest)
             target = prepared / name
             target.parent.mkdir(exist_ok=True)
             target.write_bytes(payload)
@@ -441,6 +491,11 @@ def main():
     parser.add_argument("--binary-extension", required=True)
     parser.add_argument("--pointwise-report", type=Path, action="append", default=[])
     parser.add_argument(
+        "--base-bundle",
+        type=Path,
+        help="include verified kernels, pointwise recipes and backend metadata from this bundle",
+    )
+    parser.add_argument(
         "--record-backend-fingerprints",
         action="store_true",
         help="record compiler tool versions in the pinned build environment",
@@ -453,6 +508,7 @@ def main():
         args.binary_extension,
         pointwise_reports=args.pointwise_report,
         record_backend=args.record_backend_fingerprints,
+        base_bundle=args.base_bundle,
     )
 
 

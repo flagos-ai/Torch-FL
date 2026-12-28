@@ -11,6 +11,10 @@
 #include <ATen/NamedTensorUtils.h>
 #include <ATen/native/Resize.h>
 #include <ATen/ops/copy_native.h>
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#include <ATen/ops/view_as_real_native.h>
+#include <limits>
+#endif
 #include <flagos.h>
 #include "device_boxing.h"
 // ascend_copy.h and gcu_copy.h are included unconditionally: each supplies an
@@ -26,6 +30,7 @@
 // Cambricon is native like Kunlunxin but its declaration is header-only, so it
 // is safe to include unconditionally: the namespace exists in every build and
 // StridedCopy is only called from the USE_CAMBRICON arm below.
+#include "backends/bpu/bpu_copy.h"
 #include "backends/cambricon/cambricon_copy.h"
 #if defined(USE_MPS)
 #include "backends/apple/mps_copy.h"
@@ -48,6 +53,39 @@
 #endif
 
 namespace at::native::flagos {
+
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON)
+void ApplyHygonComplexMathBits(
+    at::Tensor& result, bool conjugate, bool negative) {
+  auto components = at::native::view_as_real(result);
+  at::ScalarType bits_dtype;
+  int64_t sign_mask;
+  switch (components.element_size()) {
+    case 2:
+      bits_dtype = at::kShort;
+      sign_mask = std::numeric_limits<int16_t>::min();
+      break;
+    case 4:
+      bits_dtype = at::kInt;
+      sign_mask = std::numeric_limits<int32_t>::min();
+      break;
+    case 8:
+      bits_dtype = at::kLong;
+      sign_mask = std::numeric_limits<int64_t>::min();
+      break;
+    default:
+      TORCH_CHECK(false, "Unsupported component width for Hygon physical conjugation");
+  }
+  const auto negate_component = [&components, bits_dtype, sign_mask](int index) {
+    // Flip the sign bit directly so negating zero preserves its sign.
+    auto bits = components.select(-1, index).view(bits_dtype);
+    bits.copy_(at::bitwise_xor(bits, sign_mask));
+  };
+  // A logical negative flips both components. Conjugation flips the imaginary part.
+  if (negative) negate_component(0);
+  if (conjugate != negative) negate_component(1);
+}
+#endif
 
 namespace {
 
@@ -88,6 +126,14 @@ at::Tensor materialize_math_bits_impl(
   if (!bits.active()) return self;
 
   auto result = self.clone(memory_format);
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON)
+  // PyTorch clones lazy views before dispatching to an out kernel. Resolve
+  // both bits on the components because the Triton neg kernel takes real inputs.
+  if (result.is_privateuseone() && result.is_complex()) {
+    ApplyHygonComplexMathBits(result, bits.conj(), bits.neg());
+    return result;
+  }
+#endif
   if (bits.conj()) result = at::_conj_physical(result);
   if (bits.neg()) result = at::neg(result);
   return result;
@@ -204,6 +250,8 @@ at::Tensor contiguous(
       // path is unavailable.
 #if defined(USE_GCU)
       const bool copied_on_device = gcu::StridedCopy(result, self);
+#elif defined(USE_BPU)
+      const bool copied_on_device = bpu::StridedCopy(result, self);
 #elif defined(USE_KUNLUNXIN)
       const bool copied_on_device = kunlunxin::StridedCopy(result, self);
 #elif defined(USE_CAMBRICON)
@@ -300,6 +348,8 @@ at::Tensor clone(
   // (1, 24, 4114, 4114) fp32 shape against 4.6 ms for the vendor call.
 #if defined(USE_GCU)
   const bool copied_on_device = gcu::StridedCopy(result, self);
+#elif defined(USE_BPU)
+  const bool copied_on_device = bpu::StridedCopy(result, self);
 #elif defined(USE_KUNLUNXIN)
   const bool copied_on_device = kunlunxin::StridedCopy(result, self);
 #elif defined(USE_CAMBRICON)

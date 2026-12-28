@@ -16,10 +16,10 @@ same overload on CPU.
 
 Two support levels are reported:
 
-* basic: at least one CPU-valid case executes correctly on ``flagos``;
-* strict: every CPU-valid case in the shape/dtype/layout matrix is correct.
+* basic: at least one comparable case executes correctly on ``flagos``;
+* strict: every comparable case in the shape/dtype/layout matrix is correct.
 
-An overload with no CPU-valid synthesized case is UNTESTED, never a failure or a
+An overload with no comparable synthesized case is UNTESTED, never a failure or a
 pass. Raw per-case evidence is retained in JSON for later auditing.
 
 The full matrix is seven profiles per overload. On a large route set (MetaX's
@@ -81,7 +81,7 @@ PROFILES = (
     },
 )
 
-HARNESS_VERSION = 6
+HARNESS_VERSION = 7
 
 # Backend::kFlagGems under every spelling ParseBackendName accepts
 # (csrc/aten/common.cc): the current configurations spell it "flaggems", and the
@@ -511,7 +511,7 @@ def run_overload(
 
 def summarize(routes: list[str], results: dict[str, dict]) -> dict:
     counts: dict[str, int] = {}
-    basic = strict = tested = 0
+    basic = strict = tested = executed = 0
     for op in routes:
         rec = results.get(op)
         if not rec:
@@ -523,6 +523,10 @@ def summarize(routes: list[str], results: dict[str, dict]) -> dict:
                 if case["status"] not in ("INVALID_CASE", "UNVERIFIABLE")
             ]
             passed = [case for case in valid if case["status"] == "PASS"]
+            executed += any(
+                case["status"] in ("PASS", "WRONG", "UNVERIFIABLE")
+                for case in rec["cases"]
+            )
             tested += bool(valid)
             basic += bool(passed)
             strict += bool(valid) and len(passed) == len(valid)
@@ -536,7 +540,8 @@ def summarize(routes: list[str], results: dict[str, dict]) -> dict:
                 verdict = "FAILED"
         counts[verdict] = counts.get(verdict, 0) + 1
     return {
-        "registered": len(routes),
+        "configured": len(routes),
+        "executed": executed,
         "tested": tested,
         "basic_executable": basic,
         "strict_support": strict,
@@ -546,6 +551,8 @@ def summarize(routes: list[str], results: dict[str, dict]) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--hardware", help="Hardware model and SDK identity")
+    parser.add_argument("--revision", help="Torch-FL revision and dependency build IDs")
     parser.add_argument("--conf", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--ops", help="comma-separated exact overload names")
@@ -584,29 +591,26 @@ def main() -> None:
                 f"routes not active in {args.conf}: {', '.join(sorted(unknown))}"
             )
         routes = [op for op in routes if op in selected]
-    state = {"meta": {}, "results": {}}
+    cohort = {
+        "conf_sha256": conf_sha256,
+        "harness_version": HARNESS_VERSION,
+        "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "hardware": args.hardware,
+        "revision": args.revision,
+        "routes": routes,
+        "profiles": profiles,
+    }
+    state = {"meta": {"started_at": time.time()}, "results": {}}
     if args.out.exists() and not args.rerun:
         state = json.loads(args.out.read_text())
-        old_version = state.get("meta", {}).get("harness_version")
-        if old_version != HARNESS_VERSION:
-            parser.error(
-                f"{args.out} was written by harness version {old_version!r}; "
-                "use --rerun to replace it"
-            )
-        old_hash = state.get("meta", {}).get("conf_sha256")
-        if old_hash != conf_sha256:
-            parser.error(
-                f"{args.out} used config SHA256 {old_hash!r}, not {conf_sha256}; "
-                "use --rerun to replace it"
-            )
+        for key, value in cohort.items():
+            if state.get("meta", {}).get(key) != value:
+                parser.error(f"{args.out}: {key} changed. Use a new output or --rerun")
     state["meta"].update(
         {
             "conf": str(args.conf.resolve()),
-            "conf_sha256": conf_sha256,
-            "harness_version": HARNESS_VERSION,
-            "registered": len(routes),
-            "routes": routes,
-            "profiles": profiles,
+            **cohort,
+            "configured": len(routes),
             "unit": "active unique ATen overload",
         }
     )

@@ -84,6 +84,8 @@ _KNOWN_GAPS = {
     "native_source_hosts_metax": tuple(p for p in _PLATFORMS if p != "metax"),
     "native_source_hosts_hygon": tuple(p for p in _PLATFORMS if p != "hygon"),
     "nvidia_host_programs": tuple(p for p in _PLATFORMS if p != "nvidia"),
+    "nvidia_strict_tensor_composition": tuple(p for p in _PLATFORMS if p != "nvidia"),
+    "nvidia_native_training": tuple(p for p in _PLATFORMS if p != "nvidia"),
     "cuda_flaggems_mul": tuple(p for p in _PLATFORMS if p != "nvidia"),
     "iluvatar_runtime": (
         "apple",
@@ -417,6 +419,26 @@ def test_native_source_hosts_require_the_installed_nonboxing_cohort(
     assert filename in selected[0]["command"]
     if vendor == "metax":
         assert "test_native_metax_qwen_routes.py" in selected[0]["command"]
+    if vendor == "ascend":
+        vendor_ops = next(g for g in groups if g["manifest_id"] == "vendor_ops")
+        assert '"ascend and not native_source_host"' in vendor_ops["command"]
+
+
+def test_ascend_keeps_flaggems_coverage_on_the_installed_wheel():
+    groups = {step["manifest_id"]: step for step in composed_steps("ascend")}
+    config = "${GITHUB_WORKSPACE}/torch_fl/configs/backends_ascend.conf"
+    for group_id, minimum in (("flaggems_ops", 18), ("flaggems_python_override", 22)):
+        assert groups[group_id]["min_passed"] == minimum
+        assert groups[group_id]["environment"] == {"FLAGOS_BACKEND_CONFIG": config}
+    conformance = groups["flaggems_conformance"]
+    assert conformance["min_passed"] == 33
+    default, flaggems = conformance["command"].split(" && ", 1)
+    assert "FLAGOS_BACKEND_CONFIG" not in default
+    assert 'FLAGOS_BACKEND_CONFIG="$GITHUB_WORKSPACE/torch_fl/' in flaggems
+    for name in ("test_flaggems_exclusions.py", "test_flaggems_route_table.py"):
+        path = f"tests/integration/flaggems/{name}"
+        assert path in default
+        assert f"--ignore={path}" in flaggems
 
 
 def test_the_only_substitution_is_the_display_name():
@@ -744,6 +766,35 @@ def test_a_manifest_that_leaves_a_platform_with_no_steps_is_refused():
             "hygon",
             platform_names(),
         )
+
+
+def test_kunlunxin_group_timeout_preserves_group_selection():
+    config = platform_config("kunlunxin")
+    base = {k: v for k, v in config.items() if k != "integration_group_timeouts"}
+    for profile in composer.SUPPORTED_PROFILES:
+        original = composer.compose(
+            manifest(), base, "kunlunxin", platform_names(), profile
+        )
+        changed = composer.compose(
+            manifest(), config, "kunlunxin", platform_names(), profile
+        )
+        group = next(
+            step
+            for step in original
+            if step["manifest_id"] == "portable_top_level_contracts"
+        )
+        group["environment"] = {"FLAGCICD_CASE_TIMEOUT": "300"}
+        assert changed == original
+
+
+@pytest.mark.parametrize(
+    "group_timeouts", [{"unknown": 300}, {"portable_top_level_contracts": 0}]
+)
+def test_group_timeout_rejects_unknown_groups_and_invalid_deadlines(group_timeouts):
+    config = platform_config("kunlunxin")
+    config["integration_group_timeouts"] = group_timeouts
+    with pytest.raises(composer.ManifestError):
+        composer.compose(manifest(), config, "kunlunxin", platform_names())
 
 
 def test_the_composer_json_cli_composes_the_same_groups(tmp_path, capsys):

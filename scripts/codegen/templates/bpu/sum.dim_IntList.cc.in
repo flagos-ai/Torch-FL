@@ -1,0 +1,56 @@
+  elem::CheckDevice(self, "sum.dim");
+  elem::CheckDtype(self, "sum.dim");
+  const Tensor src = self.is_contiguous() ? self : self.contiguous();
+  const int64_t rank = src.dim();
+  const auto dt = dtype.value_or(c10::isIntegralType(src.scalar_type(), true)
+                                     ? at::kLong : src.scalar_type());
+  std::vector<bool> reduced(static_cast<size_t>(rank), false);
+  bool reduce_all = !dim.has_value() || dim->empty();
+  if (!reduce_all) {
+    for (int64_t d : *dim) {
+      reduced[static_cast<size_t>(elem::NormalizeDim(d, rank, "sum.dim"))] = true;
+    }
+  }
+  std::vector<int64_t> out_shape;
+  if (reduce_all && keepdim) out_shape.assign(rank, 1);
+  if (!reduce_all) {
+    for (int64_t i = 0; i < rank; ++i) {
+      if (reduced[static_cast<size_t>(i)]) {
+        if (keepdim) out_shape.push_back(1);
+      } else {
+        out_shape.push_back(src.size(i));
+      }
+    }
+  }
+  Tensor out = at::empty(out_shape, src.options().dtype(dt));
+  const int64_t n_out = out.numel();
+  const bool out_float = elem::IsFloatType(dt);
+  std::vector<double> facc(static_cast<size_t>(n_out), 0.0);
+  std::vector<int64_t> iacc(static_cast<size_t>(n_out), 0);
+  const auto in_shape = src.sizes().vec();
+  std::vector<int64_t> coords(static_cast<size_t>(rank), 0);
+  const int64_t n_in = src.numel();
+  for (int64_t i = 0; i < n_in; ++i) {
+    int64_t oi = 0;
+    if (!reduce_all) {
+      int64_t od = 0;
+      for (int64_t k = 0; k < rank; ++k) {
+        if (reduced[static_cast<size_t>(k)]) continue;
+        const int64_t sz = keepdim ? out_shape[static_cast<size_t>(k)]
+                                   : out_shape[static_cast<size_t>(od)];
+        oi = oi * sz + (sz == 1 ? 0 : coords[static_cast<size_t>(k)]);
+        ++od;
+      }
+    }
+    if (out_float) facc[static_cast<size_t>(oi)] += elem::ReadD(src, i);
+    else iacc[static_cast<size_t>(oi)] += elem::ReadI(src, i);
+    for (int64_t k = rank; k-- > 0;) {
+      if (++coords[static_cast<size_t>(k)] < in_shape[static_cast<size_t>(k)]) break;
+      coords[static_cast<size_t>(k)] = 0;
+    }
+  }
+  for (int64_t i = 0; i < n_out; ++i) {
+    if (out_float) elem::WriteD(out, i, facc[static_cast<size_t>(i)]);
+    else elem::WriteI(out, i, iacc[static_cast<size_t>(i)]);
+  }
+  return out;
