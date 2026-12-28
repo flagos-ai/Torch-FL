@@ -1,7 +1,10 @@
 // Copyright (c) 2026, BAAI. All rights reserved.
 
-#include <flagos.h>
+#include "biren_stream.h"
 
+#include <algorithm>
+#include <array>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 
@@ -13,6 +16,14 @@ namespace {
 std::mutex stream_mutex;
 std::unordered_map<int, Stream_t> default_streams;
 thread_local std::unordered_map<int, Stream_t> current_streams;
+
+// torch.Stream stores only a borrowed ID. Keep the corresponding queues alive
+// for the process, including while the caching allocator references their IDs.
+struct StreamPool {
+  std::array<Stream_t, 32> streams{};
+  size_t next = 0;
+};
+std::map<std::pair<int, int>, StreamPool> pools;
 
 class ScopedDevice {
  public:
@@ -42,6 +53,25 @@ bool TranslateEventFlags(unsigned int flags, unsigned int* su_flags) {
 }
 
 }  // namespace
+
+Stream_t biren::GetStreamFromPool(int device, int priority) {
+  ScopedDevice guard(device);
+  if (!guard) return nullptr;
+  int least = 0, greatest = 0;
+  if (DeviceGetStreamPriorityRange(&least, &greatest) == Success) {
+    priority = std::clamp(priority, std::min(least, greatest), std::max(least, greatest));
+  } else {
+    priority = 0;
+  }
+  std::lock_guard<std::mutex> lock(stream_mutex);
+  auto& pool = pools[{device, priority}];
+  auto& stream = pool.streams[pool.next];
+  if (!stream && StreamCreateWithPriority(&stream, 0, priority) != Success) {
+    return nullptr;
+  }
+  pool.next = (pool.next + 1) % pool.streams.size();
+  return stream;
+}
 
 Stream_t GetDefaultStreamForDevice(int device) {
   std::lock_guard<std::mutex> lock(stream_mutex);
@@ -101,6 +131,12 @@ Error_t StreamDestroy(Stream_t stream) {
     std::lock_guard<std::mutex> lock(stream_mutex);
     for (const auto& entry : default_streams) {
       if (entry.second == stream) return ErrorUnknown;
+    }
+    for (const auto& entry : pools) {
+      const auto& handles = entry.second.streams;
+      if (std::find(handles.begin(), handles.end(), stream) != handles.end()) {
+        return ErrorUnknown;
+      }
     }
   }
   Error_t err =

@@ -83,6 +83,10 @@
 #include "runtime/accelerator/mthreads/musa_stream.h"
 #endif
 
+#ifdef USE_BIREN
+#include "runtime/accelerator/biren/biren_stream.h"
+#endif
+
 #ifdef USE_BPU
 #include <c10/core/DeviceGuard.h>
 #include "runtime/allocator/caching_device_allocator.h"
@@ -294,7 +298,7 @@ struct GuardImpl final : public c10::impl::DeviceGuardImplInterface {
     return getNewStream(d);
 #elif defined(USE_GCU)
     return getNewStream(d);
-#elif defined(USE_MUSA)
+#elif defined(USE_MUSA) || defined(USE_BIREN)
     return getNewStream(d, isHighPriority ? -1 : 0);
 #elif FLAGOS_GUARD_HAS_PLATFORM_STREAM
     auto device = ResolvePlatformStreamDevice(d);
@@ -378,6 +382,11 @@ struct GuardImpl final : public c10::impl::DeviceGuardImplInterface {
     const auto stream = at::native::flagos::musa::GetMusaStreamFromPool(device, priority);
     TORCH_CHECK(stream, "MUSA stream creation failed");
     return MakePlatformDeviceStream(device, reinterpret_cast<Stream_t>(stream));
+#elif defined(USE_BIREN)
+    const auto device = ResolvePlatformStreamDevice(d);
+    const auto stream = ::biren::GetStreamFromPool(device, priority);
+    TORCH_CHECK(stream, "Biren SUPA stream creation failed");
+    return MakePlatformDeviceStream(device, stream);
 #elif FLAGOS_GUARD_HAS_PLATFORM_STREAM
     auto device = ResolvePlatformStreamDevice(d);
 #if FLAGOS_GUARD_HAS_OWNED_STREAM

@@ -1030,6 +1030,25 @@ def test_hygon_fill_preserves_float64_bits(require_ops, source, value):
     )
 
 
+@pytest.mark.skipif(
+    torch_fl._platform.build_info().vendor != "biren",
+    reason="Checks the lifetime of Biren SUPA guard streams",
+)
+def test_biren_stream_pool_wraps_without_releasing_borrowed_handles():
+    original = torch.flagos.current_stream(DEVICE)
+    default = torch.flagos.default_stream(DEVICE)
+    streams = [torch.flagos.Stream(device=DEVICE) for _ in range(65)]
+    ids = [s.stream_id for s in streams]
+    assert len(set(ids[:32])) == 32
+    assert ids[32:] == ids[:-32]
+    assert default.stream_id not in ids
+    with torch.flagos.stream(streams[0]):
+        data = torch.arange(8).to(DEVICE)
+    with torch.flagos.stream(streams[-1]):
+        assert torch.equal(data.cpu(), torch.arange(8))
+    assert torch.flagos.current_stream(DEVICE).stream_id == original.stream_id
+
+
 _FLOATING_ROUTES = [(FP32, "Float"), (torch.float16, "Half"), (BF16, "BFloat16")]
 
 

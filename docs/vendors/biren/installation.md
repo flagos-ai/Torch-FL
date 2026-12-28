@@ -46,6 +46,13 @@ torch.testing.assert_close(torch.mm(a, a).cpu(), torch.mm(x, x))
 torch.testing.assert_close(torch.bmm(a[None], a[None]).cpu(), torch.bmm(x[None], x[None]))
 ```
 
+## Streams
+
+`torch.flagos.Stream()` borrows a SUPA queue from a pool of up to 32 queues
+per device and supported priority. The pool creates queues on demand and
+reuses them in rotation. The default stream is separate. Streams created
+directly with the C API remain caller-owned and require `StreamDestroy`.
+
 ## Operator paths
 
 The generator maps `neg` to `sublasSscal`, `mm` to `sublasSgemm` and `bmm`
