@@ -4,7 +4,14 @@
 
 def flash_forward(query, key, value, causal):
     """Adapt PyTorch BHSD to the Hygon fixed-length FP32 forward ABI."""
-    from flag_gems.runtime.backend._hygon.ops._flash_attention_forward import run
+    from flag_gems import _flash_attention_forward as run
+
+    from torch_fl.native_host import _hosts
+
+    # Importing the backend by its full path can create a second JIT kernel
+    # outside the verified host registry. Resolve the registered provider.
+    if _hosts is not None:
+        run = _hosts.resolve(run)
 
     q, k, v = (x.transpose(1, 2).contiguous() for x in (query, key, value))
     length = q.size(1)
