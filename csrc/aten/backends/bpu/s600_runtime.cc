@@ -1289,6 +1289,13 @@ void FillScratch(const at::Tensor& t, double scale, void* dst,
   }
 }
 
+// Even a contiguous view can start just two bytes into its allocation. The
+// VPU can silently read the wrong elements from such a binding. Keep the
+// same conservative alignment for ordinary buckets and full scalar tiles.
+bool IsVpuAligned(const void* ptr) {
+  return reinterpret_cast<uintptr_t>(ptr) % 256 == 0;
+}
+
 // True when `t` can be handed to s600_run_ext without a copy: same device and
 // dtype, contiguous, exactly the broadcast shape, and its storage covers the
 // full bucket byte size (the VPU kernel may touch the whole bucket buffer).
@@ -1297,7 +1304,7 @@ bool CanUseDirectly(const at::Tensor& t, const at::Tensor& ref,
                     const Runtime::Shape& shape, size_t itemsize) {
   if (!t.defined() || t.device() != ref.device() ||
       t.scalar_type() != ref.scalar_type() || !t.is_contiguous() ||
-      t.sizes().vec() != out_shape) {
+      t.sizes().vec() != out_shape || !IsVpuAligned(t.const_data_ptr())) {
     return false;
   }
   // A pointwise kernel reads the whole bucket, so the caller buffer must cover
@@ -2064,20 +2071,21 @@ at::Tensor BinaryScalar(const at::Tensor& self, const at::Scalar& other,
                 "s600ops: tiled scalar operations cannot be recorded");
     TORCH_CHECK(bucket_elems == kHalfScalarTile,
                 "s600ops: unexpected f16.binary tile capacity");
-    // Full tiles read and write the original allocations directly. The final
-    // partial tile must never read past the input view or write past storage.
+    // Only aligned full tiles can be read directly. Stage offset views and
+    // short tails in a single buffer reused after each synchronous submission.
     StreamSync("scalar_tiles");
     const int64_t tail = n % bucket_elems;
     const int64_t padded = tail == 0 ? n : n + bucket_elems - tail;
     auto output = at::empty({padded}, self.options());
     auto* dst = output.data_ptr<c10::Half>();
     auto* src = self.data_ptr<c10::Half>();
+    at::Tensor scratch;
     for (int64_t pos = 0; pos < n; pos += bucket_elems) {
-      at::Tensor scratch;
       auto* tile = src + pos;
-      if (n - pos < bucket_elems) {
-        scratch = at::empty({bucket_elems}, self.options());
-        scratch.narrow(0, 0, tail).copy_(self.view({n}).narrow(0, pos, tail));
+      const auto count = std::min(n - pos, bucket_elems);
+      if (count < bucket_elems || !IsVpuAligned(tile)) {
+        if (!scratch.defined()) scratch = at::empty({bucket_elems}, self.options());
+        scratch.narrow(0, 0, count).copy_(self.view({n}).narrow(0, pos, count));
         tile = scratch.data_ptr<c10::Half>();
       }
       rt.Submit(kind, op, unys, shape.bucket, false, 0.0f,

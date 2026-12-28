@@ -298,8 +298,9 @@ s600ops: op relu shape [131072] has 131072 elements, exceeds the largest 'unary5
 ```
 
 The exception is a contiguous `f16.binary` input with a scalar right operand:
-the runtime submits synchronous 49,152-element VPU tiles and pads only a
-partial last tile. This covers the full `[1,16,151936]` logits plus a constant.
+the runtime submits synchronous 49,152-element VPU tiles. It stages unaligned
+views and partial tails in a reusable buffer. This covers the full
+`[1,16,151936]` logits plus a constant.
 Tiled scalar operations do not support replay capture. The prefill copy path
 handles half ↔ float and int64/bool → float on host-mapped BPU buffers;
 those conversions are host work, not device-only kernels or CPU tensor copies.

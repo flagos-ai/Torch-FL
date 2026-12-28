@@ -305,6 +305,17 @@ def test_half_scalar_add_tiles_cover_the_last_element(shape):
     _close(data, host, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("length", [49152, 98306])
+def test_half_scalar_add_offset_view(length):
+    host = torch.arange(length + 2).remainder(101).half()
+    data = _dev(host)
+    view = data[1:-1]
+    assert view.is_contiguous() and view.storage_offset() == 1
+    _close(view + 1, host[1:-1] + 1, rtol=0, atol=0)
+    _close(torch.ops.aten.add.Scalar(view, 2), host[1:-1] + 2, rtol=0, atol=0)
+    _close(data, host, rtol=0, atol=0)
+
+
 def test_add_out_promotes_half_mask_and_preserves_alias():
     scores = torch.arange(32, dtype=torch.float32).view(2, 4, 4)
     mask = torch.tensor([0.0, -torch.inf, 0.5, 1.0], dtype=torch.float16)
@@ -313,6 +324,11 @@ def test_add_out_promotes_half_mask_and_preserves_alias():
     assert torch.add(out, _dev(mask), out=out) is out
     assert out.data_ptr() == ptr
     _close(out, scores + mask, rtol=0, atol=0)
+    half_out = _dev(torch.empty_like(scores, dtype=torch.float16))
+    torch.add(_dev(scores), _dev(mask), out=half_out)
+    _close(half_out, (scores + mask).half(), rtol=0, atol=0)
+    with pytest.raises(RuntimeError, match="cannot cast"):
+        torch.add(out, out, out=_dev(torch.zeros_like(scores, dtype=torch.float64)))
     with pytest.raises(RuntimeError, match="cannot cast"):
         torch.add(out, out, out=_dev(torch.zeros_like(scores, dtype=torch.int32)))
     with pytest.raises(RuntimeError, match="single memory location"):
