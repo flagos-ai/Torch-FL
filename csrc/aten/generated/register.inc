@@ -2806,6 +2806,12 @@ at::Tensor & WrapperDistOut(const at::Tensor & self, const at::Tensor & other, c
   return at::native::flagos::dist_out_dispatcher(self, other, p, out);
 }
 at::Tensor WrapperDivScalar(const at::Tensor & self, const at::Scalar & other) {
+#if defined(USE_ASCEND) || defined(USE_GCU)
+  if (c10::isIntegralType(at::result_type(self, other), true)) {
+    const auto dtype = c10::get_default_dtype_as_scalartype();
+    return at::native::flagos::div_scalar_dispatcher(self.to(dtype), other);
+  }
+#endif
   return at::native::flagos::div_scalar_dispatcher(self, other);
 }
 at::Tensor WrapperDivScalarMode(const at::Tensor & self, const at::Scalar & other, ::std::optional<c10::string_view> rounding_mode) {
@@ -2818,6 +2824,12 @@ at::Tensor & WrapperDivScalarOut(const at::Tensor & self, const at::Scalar & oth
   return at::native::flagos::div_scalar_out_dispatcher(self, other, out);
 }
 at::Tensor WrapperDivTensor(const at::Tensor & self, const at::Tensor & other) {
+#if defined(USE_ASCEND) || defined(USE_GCU)
+  if (c10::isIntegralType(at::result_type(self, other), true)) {
+    const auto dtype = c10::get_default_dtype_as_scalartype();
+    return at::native::flagos::div_tensor_dispatcher(self.to(dtype), other.is_cpu() ? other : other.to(dtype));
+  }
+#endif
   return at::native::flagos::div_tensor_dispatcher(self, other);
 }
 at::Tensor WrapperDivTensorMode(const at::Tensor & self, const at::Tensor & other, ::std::optional<c10::string_view> rounding_mode) {
@@ -5944,6 +5956,13 @@ at::Tensor WrapperSumDimIntlist(const at::Tensor & self, at::OptionalIntArrayRef
     auto result = at::sum(self.view({1}), at::IntArrayRef(axis), false, result_dtype);
     return result;
   }
+#if defined(FLAGOS_ACCEL_ILUVATAR) && defined(FLAGOS_FLAGGEMS_PYTHON)
+  if (self.scalar_type() == at::kInt && dtype.value_or(at::kLong) == at::kLong) {
+    auto wide = at::empty(self.sizes(), self.options().dtype(at::kLong));
+    if (self.numel()) at::native::flagos::CopyInplaceSourceHost(wide, self, false);
+    return at::native::flagos::sum_dim_intlist_dispatcher(wide, dim, keepdim, at::kLong);
+  }
+#endif
   return at::native::flagos::sum_dim_intlist_dispatcher(self, dim, keepdim, dtype);
 }
 at::Tensor & WrapperSumOut(const at::Tensor & self, ::std::optional<at::ScalarType> dtype, at::Tensor & out) {

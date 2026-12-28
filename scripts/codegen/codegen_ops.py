@@ -4948,6 +4948,22 @@ def gen_wrapper(op, fn_type, dispatcher, ret_type, args):
     # in the backend kernel never sees an out-of-range index. See
     # csrc/aten/index_bounds.h.
     prelude = _index_bounds_prelude(op, args) + _same_device_prelude(op, args)
+    if op in ("div.Tensor", "div.Scalar"):
+        # Ascend FlagGems and GCU can both select integral outputs for true
+        # division. Leave wrapped CPU numbers intact for the scalar bridge.
+        rhs = (
+            "other"
+            if op == "div.Scalar"
+            else "other.is_cpu() ? other : other.to(dtype)"
+        )
+        prelude += (
+            "#if defined(USE_ASCEND) || defined(USE_GCU)\n"
+            "  if (c10::isIntegralType(at::result_type(self, other), true)) {\n"
+            "    const auto dtype = c10::get_default_dtype_as_scalartype();\n"
+            f"    return {ns}{dispatcher}(self.to(dtype), {rhs});\n"
+            "  }\n"
+            "#endif\n"
+        )
     if op in ("sum.dim_IntList", "sum.IntList_out"):
         # PyTorch accepts dim 0 and -1 for a scalar and keeps the result
         # scalar even with keepdim. FlagGems takes dim modulo input rank.
@@ -4980,6 +4996,19 @@ def gen_wrapper(op, fn_type, dispatcher, ret_type, args):
         else:
             prelude += "    return result;\n"
         prelude += "  }\n"
+    if op == "sum.dim_IntList":
+        # FlagGems chooses the accumulator from the input pointer. Widen
+        # before reducing with the generated device copy bridge: Iluvatar's
+        # ordinary .to() hook declines integer-to-integer conversions.
+        prelude += (
+            "#if defined(FLAGOS_ACCEL_ILUVATAR) && defined(FLAGOS_FLAGGEMS_PYTHON)\n"
+            "  if (self.scalar_type() == at::kInt && dtype.value_or(at::kLong) == at::kLong) {\n"
+            "    auto wide = at::empty(self.sizes(), self.options().dtype(at::kLong));\n"
+            f"    if (self.numel()) {ns}CopyInplaceSourceHost(wide, self, false);\n"
+            f"    return {ns}{dispatcher}(wide, dim, keepdim, at::kLong);\n"
+            "  }\n"
+            "#endif\n"
+        )
     return (
         f"{ret_type} {wname}({args_decl(args)}) {{\n{prelude}{body}\n}}",
         wname,

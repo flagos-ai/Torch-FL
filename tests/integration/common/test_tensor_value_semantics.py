@@ -12,27 +12,43 @@ DEVICE = torch.device("flagos:0")
 
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
-def test_true_division_preserves_fractional_results(dtype):
+@pytest.mark.parametrize("form", ["wrapped", "tensor", "scalar"])
+def test_true_division_preserves_fractional_results(dtype, form):
     host = torch.tensor([3, -3, 5, -5], dtype=dtype)
     data = host.to(DEVICE)
-    divisor = torch.tensor([2, 2, -2, -2], dtype=dtype)
-    for actual, expected in (
-        (torch.div(data, 2), torch.div(host, 2)),
-        (torch.div(data, divisor.to(DEVICE)), torch.div(host, divisor)),
-    ):
-        assert actual.device == DEVICE
-        torch.testing.assert_close(actual.cpu(), expected)
+    if form == "tensor":
+        divisor = torch.tensor([2, 2, -2, -2], dtype=dtype)
+        actual = torch.div(data, divisor.to(DEVICE))
+        expected = torch.div(host, divisor)
+    else:
+        # The public spelling may send a wrapped number to div.Tensor.
+        op = torch.div if form == "wrapped" else torch.ops.aten.div.Scalar
+        actual, expected = op(data, 2), op(host, 2)
+    assert actual.device == DEVICE
+    torch.testing.assert_close(actual.cpu(), expected)
 
 
 @pytest.mark.parametrize("dtype", [torch.bool, torch.int32])
-def test_integral_reductions_promote_to_long(dtype):
+@pytest.mark.parametrize("op", [torch.sum, torch.cumsum])
+def test_integral_reductions_promote_to_long(dtype, op):
     host = torch.tensor([[0, 1, 1], [1, 0, 1]], dtype=dtype)
     data = host.to(DEVICE)
-    for op in (torch.sum, torch.cumsum):
-        result = op(data, dim=-1)
-        assert result.device == DEVICE
-        assert result.dtype == torch.int64
-        torch.testing.assert_close(result.cpu(), op(host, dim=-1))
+    result = op(data, dim=-1)
+    assert result.device == DEVICE
+    assert result.dtype == torch.int64
+    torch.testing.assert_close(result.cpu(), op(host, dim=-1))
+
+
+def test_sum_widens_before_accumulation():
+    limits = torch.iinfo(torch.int32)
+    host = torch.tensor([[limits.max, 1], [limits.min, -1]], dtype=torch.int32)
+    data = host.to(DEVICE)
+    result = data.sum(dim=-1, keepdim=True)
+    assert result.device == DEVICE
+    torch.testing.assert_close(result.cpu(), host.sum(dim=-1, keepdim=True))
+    explicit = data.sum(dim=-1, dtype=torch.int32)
+    assert explicit.device == DEVICE
+    torch.testing.assert_close(explicit.cpu(), host.sum(dim=-1, dtype=torch.int32))
 
 
 def test_mm_observes_inplace_weight_update():
