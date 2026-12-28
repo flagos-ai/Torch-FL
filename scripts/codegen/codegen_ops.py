@@ -1785,7 +1785,7 @@ def gen_flaggems_python_kernel(
             )
         if op == "zero_":
             prelude += (
-                "#if defined(USE_DCU)\n"
+                "#if defined(USE_DCU) || defined(USE_ILUVATAR)\n"
                 "  if (self.is_complex()) {\n"
                 "    at::native::flagos::view_as_real(self).zero_();\n"
                 "    return self;\n"
@@ -2489,7 +2489,7 @@ def gen_flaggems_python_kernel(
             )
         elif op == "topk":
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_MUSA)\n"
+                "#if defined(USE_DCU) || defined(USE_MUSA) || defined(USE_ILUVATAR)\n"
                 "  // Padding can tie real infinities in the published FP32 selector.\n"
                 "  if (self.dim() > 0 && self.scalar_type() == at::kFloat && k > 0) {\n"
                 "    const auto width = self.size(dim);\n"
@@ -3538,6 +3538,14 @@ def gen_flaggems_python_kernel(
             "  return result;",
         )
 
+    if op == "_softmax":
+        # Iluvatar may return a permuted view for a non-inner reduction.
+        body = body.replace(
+            "  return result;",
+            "#if defined(USE_ILUVATAR)\n"
+            "  return result.contiguous();\n"
+            "#else\n  return result;\n#endif",
+        )
     if op == "gather":
         body = body.replace(
             "  return result;",
