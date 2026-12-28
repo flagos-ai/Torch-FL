@@ -2326,6 +2326,14 @@ def gen_flaggems_python_kernel(
             )
         elif op == "linalg_vector_norm":
             prelude += (
+                "#if defined(USE_ILUVATAR)\n"
+                "  if (self.scalar_type() == at::kDouble && ord.equal(2.0) &&\n"
+                "      (!dtype || *dtype == at::kDouble) && (!dim || dim->size() <= 1)) {\n"
+                "    const auto axis = dim && !dim->empty() ? at::maybe_wrap_dim(dim->front(), self.dim()) : -1;\n"
+                '    return CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.vector_norm",\n'
+                "                                {self, axis, keepdim});\n"
+                "  }\n"
+                "#endif\n"
                 "#if defined(FLAGOS_ACCEL_DCU) && !defined(FLAGOS_NATIVE_HOSTS)\n"
                 "  // The published FlagGems reduction accumulates double inputs in float (#869).\n"
                 "  if (self.scalar_type() == at::kDouble && ord.equal(2.0) &&\n"
@@ -2879,6 +2887,29 @@ def gen_flaggems_python_kernel(
         operand = "self" if op == "_softmax" else "output"
         layout_prelude += f"  const auto dense_input = {operand}.contiguous();\n"
         layout_names[operand] = "dense_input"
+    if op == "_softmax":
+        layout_prelude += (
+            "#if defined(USE_ILUVATAR)\n"
+            "  if (self.scalar_type() == at::kDouble && !half_to_float) {\n"
+            '    return CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.softmax",\n'
+            "                                {dense_input, at::maybe_wrap_dim(dim, self.dim())});\n"
+            "  }\n"
+            "#endif\n"
+        )
+    if op == "scatter_reduce.two":
+        layout_prelude += (
+            "#if defined(USE_GCU) || defined(USE_ILUVATAR)\n"
+            "  if (self.scalar_type() == at::kDouble && src.scalar_type() == at::kDouble &&\n"
+            "      self.dim() == 1 && index.dim() == 1 && src.dim() == 1 &&\n"
+            "      index.scalar_type() == at::kLong && index.numel() <= src.numel() &&\n"
+            "      index.device() == self.device() && src.device() == self.device() &&\n"
+            '      (reduce == "amax" || reduce == "amin" || reduce == "sum") &&\n'
+            "      at::maybe_wrap_dim(dim, 1) == 0) {\n"
+            '    return CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.scatter",\n'
+            "                                {self, index, src, reduce, include_self});\n"
+            "  }\n"
+            "#endif\n"
+        )
     # Ordinary Hygon wheels can use DTK directly for the measured hot path
     # and the reductions that lose double precision in published FlagGems.
     if op in ("sort", "sort.stable", "_softmax", "scatter_reduce.two"):
