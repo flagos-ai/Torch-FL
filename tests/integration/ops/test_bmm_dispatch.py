@@ -112,7 +112,8 @@ def _run_bmm_subprocess(
         env=env,
         capture_output=True,
         text=True,
-        timeout=60,
+        # A fresh PPU process compiles and tunes BMM before it can exit.
+        timeout=300 if torch_fl._platform.build_info().vendor == "thead" else 60,
     )
     if check:
         assert result.returncode == 0, (
