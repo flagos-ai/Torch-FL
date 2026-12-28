@@ -186,14 +186,33 @@ def _broadcast(x, ref, out, n, width, OP: tl.constexpr, BLOCK: tl.constexpr):
             rem = tl.where(rem >= mb, rem - mb, rem) << 1
         r = _pack(1023 + ea - eb - lower, q | tl.where(rem != 0, 1, 0))
         r = tl.where(ma == 0, 0, r)
-        if OP == "reciprocal":
-            mag = b & 0x7FFFFFFFFFFFFFFF
+        if OP == "reciprocal" or OP == "quotient":
+            ax = a & 0x7FFFFFFFFFFFFFFF
+            ay = b & 0x7FFFFFFFFFFFFFFF
             inf: tl.constexpr = 0x7FF0000000000000
-            r = tl.where(mag == 0, inf, tl.where(mag == inf, 0, r))
-            r = tl.where(mag > inf, b, r | (b & -9223372036854775808))
+            r = tl.where((ay == 0) | (ax == inf), inf, tl.where(ay == inf, 0, r))
+            r = r | ((a ^ b) & -9223372036854775808)
+            invalid = (ax == ay) & ((ax == 0) | (ax == inf))
+            r = tl.where(invalid | (ax > inf) | (ay > inf), 0x7FF8000000000000, r)
         else:
             r = tl.where(b >= 0x7FF0000000000000, 0x7FF8000000000000, r)
     tl.store(out + i, r, i < n)
+
+
+def divide(x, y):
+    # The Python bridge unwraps ATen wrapped numbers into Python scalars.
+    device = x.device if isinstance(x, torch.Tensor) and not x.is_cpu else y.device
+    x, y = torch.broadcast_tensors(
+        torch.as_tensor(x, device=device, dtype=torch.double),
+        torch.as_tensor(y, device=device, dtype=torch.double),
+    )
+    out = torch.empty(x.shape, device=device, dtype=torch.long)
+    n = out.numel()
+    if n:
+        lhs = x.contiguous().view(torch.long)
+        rhs = y.contiguous().view(torch.long)
+        _broadcast[(triton.cdiv(n, 128),)](lhs, rhs, out, n, 1, "quotient", 128)
+    return out.view(torch.double)
 
 
 def reciprocal(x):

@@ -2064,6 +2064,12 @@ at::Tensor DistKernelPython(const at::Tensor & self, const at::Tensor & other, c
 
 static TypedSourceSlot DivScalarFnSource("aten::div.Scalar", "flag_gems.true_divide", "5325b680ae6521aa72f725b13baa5690af999d949612052e61af463d54e73a01", "{\"abi\": \"5325b680ae6521aa72f725b13baa5690af999d949612052e61af463d54e73a01\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.true_divide\", \"op\": \"aten::div.Scalar\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor DivScalarKernelPython(const at::Tensor & self, const at::Scalar & other) {
+#if defined(USE_ILUVATAR)
+  if (self.scalar_type() == at::kDouble && !other.isComplex()) {
+    auto divisor = at::scalar_tensor(other, self.options());
+    return at::div(self, divisor);
+  }
+#endif
   auto result = DivScalarFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.true_divide", {self, other}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(other));
   UnboxToFlagos(result);
   return result;
@@ -2078,6 +2084,17 @@ at::Tensor DivScalarModeKernelPython(const at::Tensor & self, const at::Scalar &
 
 static TypedSourceSlot DivTensorFnSource("aten::div.Tensor", "flag_gems.true_divide", "d5196e9829770e9ea743df195e4a82aaf91d1b83d51bf46cb849724582875754", "{\"abi\": \"d5196e9829770e9ea743df195e4a82aaf91d1b83d51bf46cb849724582875754\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.true_divide\", \"op\": \"aten::div.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor DivTensorKernelPython(const at::Tensor & self, const at::Tensor & other) {
+#if defined(USE_ILUVATAR)
+  if (at::result_type(self, other) == at::kDouble) {
+    TORCH_CHECK(self.device() == other.device() || (self.is_cpu() && self.dim() == 0) ||
+                (other.is_cpu() && other.dim() == 0), "div(): expected inputs on the same device");
+    auto quotient = CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.divide",
+                                         {self, other});
+    if (self.sizes() == quotient.sizes())
+      return RestorePointwiseLayout(self, std::move(quotient));
+    return quotient;
+  }
+#endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
   if (auto result = ::flagos::nvidia::TryDivide(self, other); result.defined())
     return result;
@@ -2106,6 +2123,22 @@ at::Tensor DivTensorModeKernelPython(const at::Tensor & self, const at::Tensor &
 
 static TypedSourceSlot DivOutFnSource("aten::div.out", "flag_gems.true_divide_out", "17831e8779e62ca4b04ab6d6066900b60f320104588d9bc1bba34f837724e0ed", "{\"abi\": \"17831e8779e62ca4b04ab6d6066900b60f320104588d9bc1bba34f837724e0ed\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.true_divide_out\", \"op\": \"aten::div.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & DivOutKernelPython(const at::Tensor & self, const at::Tensor & other, at::Tensor & out) {
+#if defined(USE_ILUVATAR)
+  if (at::result_type(self, other) == at::kDouble) {
+    TORCH_CHECK(out.device() == (self.is_cpu() ? other.device() : self.device()),
+                "div(): expected output on the input device");
+    TORCH_CHECK(c10::canCast(at::kDouble, out.scalar_type()),
+                "div(): result type cannot be cast to output type");
+    at::assert_no_internal_overlap(out);
+    at::assert_no_partial_overlap(out, self);
+    at::assert_no_partial_overlap(out, other);
+    auto quotient = DivTensorKernelPython(self, other);
+    TORCH_CHECK(out.sizes() == quotient.sizes() || (!out.is_same(self) && !out.is_same(other)),
+                "div(): cannot resize an output tensor that aliases an input");
+    at::native::resize_output(out, quotient.sizes());
+    return out.copy_(quotient);
+  }
+#endif
 #if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)
   const auto common_dtype = at::result_type(self, other);
   const auto result_dtype = c10::isIntegralType(common_dtype, true)
@@ -2125,6 +2158,12 @@ at::Tensor & DivOutKernelPython(const at::Tensor & self, const at::Tensor & othe
 
 static TypedSourceSlot DivInplaceScalarFnSource("aten::div_.Scalar", "flag_gems.true_divide_", "2f1a3ba554d41a2b19b2d40a3e2eaa17e0e1697eff910ed61d74ecbbe81b1519", "{\"abi\": \"2f1a3ba554d41a2b19b2d40a3e2eaa17e0e1697eff910ed61d74ecbbe81b1519\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.true_divide_\", \"op\": \"aten::div_.Scalar\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & DivInplaceScalarKernelPython(at::Tensor & self, const at::Scalar & other) {
+#if defined(USE_ILUVATAR)
+  if (self.scalar_type() == at::kDouble && !other.isComplex()) {
+    auto divisor = at::scalar_tensor(other, self.options());
+    return self.div_(divisor);
+  }
+#endif
   auto result = DivInplaceScalarFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.true_divide_", {self, other}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Scalar&>(other));
   self.copy_(result);
   return self;

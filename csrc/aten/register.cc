@@ -1450,6 +1450,11 @@ at::Tensor& FlagosWrapperPrivAddScalarInplace(
 
 at::Tensor& FlagosWrapperPrivDivInplace(
     at::Tensor& self, const at::Tensor& other) {
+#if defined(FLAGOS_FLAGGEMS_PYTHON)
+  if (self.scalar_type() == at::kDouble && !other.is_complex()) {
+    return at::div_out(self, self, other);
+  }
+#endif
   // ATen's complex div kernel writes its destination before it reads its
   // sources, so the destination must not alias a source. `self` is a source,
   // and the spelling `x.div_(y)` hands it the operand itself: measured on

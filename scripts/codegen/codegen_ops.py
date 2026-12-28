@@ -2461,7 +2461,35 @@ def gen_flaggems_python_kernel(
                 "  if (host_scalar) return RestorePointwiseLayout(tensor, std::move(result));\n"
                 "  return result;",
             )
+        elif op in ("div.Scalar", "div_.Scalar"):
+            target = (
+                "at::div(self, divisor)" if op == "div.Scalar" else "self.div_(divisor)"
+            )
+            prelude += f"""#if defined(USE_ILUVATAR)
+  if (self.scalar_type() == at::kDouble && !other.isComplex()) {{
+    auto divisor = at::scalar_tensor(other, self.options());
+    return {target};
+  }}
+#endif
+"""
         elif op == "div.out":
+            prelude += """#if defined(USE_ILUVATAR)
+  if (at::result_type(self, other) == at::kDouble) {
+    TORCH_CHECK(out.device() == (self.is_cpu() ? other.device() : self.device()),
+                "div(): expected output on the input device");
+    TORCH_CHECK(c10::canCast(at::kDouble, out.scalar_type()),
+                "div(): result type cannot be cast to output type");
+    at::assert_no_internal_overlap(out);
+    at::assert_no_partial_overlap(out, self);
+    at::assert_no_partial_overlap(out, other);
+    auto quotient = DivTensorKernelPython(self, other);
+    TORCH_CHECK(out.sizes() == quotient.sizes() || (!out.is_same(self) && !out.is_same(other)),
+                "div(): cannot resize an output tensor that aliases an input");
+    at::native::resize_output(out, quotient.sizes());
+    return out.copy_(quotient);
+  }
+#endif
+"""
             # The published host expects an output with the broadcast shape.
             prelude += (
                 "#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)\n"
@@ -2502,6 +2530,18 @@ def gen_flaggems_python_kernel(
                 "  }\n"
             )
         elif op == "div.Tensor":
+            prelude += """#if defined(USE_ILUVATAR)
+  if (at::result_type(self, other) == at::kDouble) {
+    TORCH_CHECK(self.device() == other.device() || (self.is_cpu() && self.dim() == 0) ||
+                (other.is_cpu() && other.dim() == 0), "div(): expected inputs on the same device");
+    auto quotient = CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.divide",
+                                         {self, other});
+    if (self.sizes() == quotient.sizes())
+      return RestorePointwiseLayout(self, std::move(quotient));
+    return quotient;
+  }
+#endif
+"""
             # Match GPU true division's rounding for a CPU scalar divisor.
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
@@ -4491,6 +4531,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("nonzero", "functional_pure", set()),
         ("kthvalue", "tuple_return", set()),
         ("topk", "tuple_return", set()),
+        ("div.Scalar", "functional_pure", set()),
+        ("div_.Scalar", "inplace", set()),
         ("div.Tensor", "functional_pure", set()),
         ("isin.Tensor_Tensor", "functional_pure", {"assume_unique", "invert"}),
         ("div.out", "out_variant_gemsout", set()),
@@ -4607,6 +4649,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "nonzero": "nonzero",
                 "kthvalue": "kthvalue",
                 "topk": "topk",
+                "div.Scalar": "true_divide",
+                "div_.Scalar": "true_divide_",
                 "div.Tensor": "true_divide",
                 "isin.Tensor_Tensor": "isin",
                 "div.out": "true_divide_out",
