@@ -99,6 +99,7 @@ FLAGGEMS_INC = (
 # one is a per-dtype decision that needs a measured BI-V150 FlagGems gap.
 # ---------------------------------------------------------------------------
 OPS = {
+    "zeros_like": "zeros_like",
     "_convolution": "conv",
     "convolution": "conv_public",
     "native_batch_norm": "batchnorm",
@@ -117,6 +118,7 @@ OPS = {
 # measured on. A kernel tests its op's predicate first and takes the CPU
 # round-trip for anything outside it, so the op stays correct.
 SUPPORTS = {
+    "zeros_like": None,
     "conv": "IluvatarSupportsConvDtype",
     "conv_public": "IluvatarSupportsConvDtype",
     "batchnorm": "IluvatarSupportsBatchNormDtype",
@@ -134,6 +136,7 @@ SUPPORTS = {
 # `_native_batch_norm_legit_no_training`), for the public ones the public leaf;
 # mm/bmm/addmm call themselves.
 AT_OP = {
+    "zeros_like": "zeros_like",
     "_convolution": "_convolution",
     "convolution": "convolution",
     "native_batch_norm": "native_batch_norm",
@@ -1163,7 +1166,24 @@ REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kIluvatar, {kernel})
 """
 )
 
+T_ZEROS_LIKE = """\
+at::Tensor {kernel}(
+    const at::Tensor& self,
+    ::std::optional<at::ScalarType> dtype,
+    ::std::optional<at::Layout> layout,
+    ::std::optional<at::Device> device,
+    ::std::optional<bool> pin_memory,
+    ::std::optional<at::MemoryFormat> memory_format) {{
+  auto out = at::empty_like(self, dtype, layout, device, pin_memory, memory_format);
+  out.zero_();
+  return out;
+}}
+
+REGISTER_IMPL_TO_DISPATCHER({fn}, {disp}, Backend::kIluvatar, {kernel})
+"""
+
 CATEGORIES = {
+    "zeros_like": T_ZEROS_LIKE,
     "conv": T_CONV,
     "conv_public": T_CONV_PUBLIC,
     "batchnorm": T_BATCHNORM,
