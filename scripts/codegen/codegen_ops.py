@@ -1737,7 +1737,7 @@ def gen_flaggems_python_kernel(
                 "#endif\n"
             )
         if op == "masked_scatter_":
-            prelude += """#if defined(USE_GCU)
+            prelude += """#if defined(USE_GCU) || defined(USE_ILUVATAR)
   at::assert_no_internal_overlap(self);
   TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ requires a boolean mask");
   TORCH_CHECK(self.scalar_type() == source.scalar_type(), "masked_scatter_ requires matching dtypes");
@@ -1749,7 +1749,7 @@ def gen_flaggems_python_kernel(
                 "Number of elements of source < number of ones in mask");
     if (!required) return self;
   }
-  // The GCU in-place kernel requires dense storage. Preserve the view identity.
+  // The in-place kernel requires dense storage. Preserve the view identity.
   if (!self.is_contiguous()) {
     return self.copy_(MaskedScatterKernelPython(self, expanded, source));
   }
@@ -2127,6 +2127,13 @@ def gen_flaggems_python_kernel(
                 "#endif\n"
             )
         if op == "sum":
+            prelude += """#if defined(USE_ILUVATAR)
+  if (self.numel() && self.scalar_type() == at::kDouble &&
+      (!dtype || *dtype == at::kDouble)) {
+    return CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.sum_all", {self});
+  }
+#endif
+"""
             # An empty reduction needs both the additive identity and ATen's
             # integral promotion, even when the backend returns the input dtype.
             prelude += (
