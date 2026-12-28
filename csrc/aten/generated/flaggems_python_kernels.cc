@@ -480,7 +480,11 @@ at::Tensor PrivSoftmaxKernelPython(const at::Tensor & self, int64_t dim, bool ha
 #endif
   auto result = PrivSoftmaxFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.softmax", {dense_input, dim, half_to_float}); }, static_cast<const at::Tensor&>(dense_input), static_cast<const int64_t&>(dim), static_cast<const bool&>(half_to_float));
   UnboxToFlagos(result);
+#if defined(USE_ILUVATAR)
+  return result.contiguous();
+#else
   return result;
+#endif
 }
 
 static TypedSourceSlot PrivSoftmaxOutFnSource("aten::_softmax.out", "flag_gems.softmax_out", "3db07898dff115402894c78d88c908291bb9940b873906afde559fe8d9e1e47a", "{\"abi\": \"3db07898dff115402894c78d88c908291bb9940b873906afde559fe8d9e1e47a\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": \"out\", \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.softmax_out\", \"op\": \"aten::_softmax.out\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
@@ -6133,7 +6137,7 @@ at::Tensor ThresholdBackwardKernelPython(const at::Tensor & grad_output, const a
 
 static TypedSourceSlot TopkFnSource("aten::topk", "flag_gems.topk", "74df9c68c31d90e5a9288f13f37f9f16ab65d4db2fcef5f2a57eb5322532aa96", "{\"abi\": \"74df9c68c31d90e5a9288f13f37f9f16ab65d4db2fcef5f2a57eb5322532aa96\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"bool\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.topk\", \"op\": \"aten::topk\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor> TopkKernelPython(const at::Tensor & self, int64_t k, int64_t dim, bool largest, bool sorted) {
-#if defined(USE_DCU) || defined(USE_MUSA)
+#if defined(USE_DCU) || defined(USE_MUSA) || defined(USE_ILUVATAR)
   // Padding can tie real infinities in the published FP32 selector.
   if (self.dim() > 0 && self.scalar_type() == at::kFloat && k > 0) {
     const auto width = self.size(dim);
@@ -6368,7 +6372,7 @@ at::Tensor & XlogyInplaceTensorKernelPython(at::Tensor & self, const at::Tensor 
 
 static TypedSourceSlot ZeroInplaceFnSource("aten::zero_", "flag_gems.zero_", "a3d9de42982b9569f962739a097f8e9a4711621f4375de5532eb264328e77274", "{\"abi\": \"a3d9de42982b9569f962739a097f8e9a4711621f4375de5532eb264328e77274\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.zero_\", \"op\": \"aten::zero_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & ZeroInplaceKernelPython(at::Tensor & self) {
-#if defined(USE_DCU)
+#if defined(USE_DCU) || defined(USE_ILUVATAR)
   if (self.is_complex()) {
     at::native::flagos::view_as_real(self).zero_();
     return self;
