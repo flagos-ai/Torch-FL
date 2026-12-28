@@ -1531,27 +1531,21 @@ at::Tensor {kernel}(
     const at::Tensor& self,
     at::IntArrayRef dim,
     bool keepdim) {{
+  if (self.numel() == 0) {{
+    at::native::zero_numel_check_dims(self, dim, "{at_op}()");
+  }}
+  const auto axes = at::native::make_dim_mask(dim, self.dim());
+  if (self.dim() == 0) return self.clone();
+  const auto shape = at::native::shape_from_dim_mask(self, axes, keepdim);
+  if (self.numel() == 0) return at::empty(shape, self.options());
   if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {{
     return at::{at_op}(self.cpu(), dim, keepdim).to(self.device());
   }}
-  int64_t ndim = self.dim();
   std::vector<int64_t> norm_dims;
-  if (!dim.empty()) {{
-    for (int64_t d : dim) norm_dims.push_back(d < 0 ? d + ndim : d);
-  }} else {{
-    for (int64_t d = 0; d < ndim; ++d) norm_dims.push_back(d);
+  for (int64_t d = 0; d < self.dim(); ++d) {{
+    if (axes[d]) norm_dims.push_back(d);
   }}
-  auto out_shape = self.sizes().vec();
-  std::vector<int64_t> sorted_dims(norm_dims);
-  std::sort(sorted_dims.rbegin(), sorted_dims.rend());
-  for (int64_t d : sorted_dims) {{
-    if (keepdim) {{
-      out_shape[d] = 1;
-    }} else {{
-      out_shape.erase(out_shape.begin() + d);
-    }}
-  }}
-  auto out = at::empty(out_shape, self.options());
+  auto out = at::empty(shape, self.options());
 
   gcu::TopsatenSizeWrapper t_dims(norm_dims);
   gcu::TopsatenTensorWrapper t_self(self);
@@ -1859,25 +1853,16 @@ at::Tensor {kernel}(
         self.cpu(), out_dtype, layout, at::kCPU, pin_memory, memory_format);
     return target_device.type() == at::kCPU ? host : host.to(target_device);
   }}
-  // at::empty rejects MemoryFormat::Preserve (autograd passes it for every
-  // seed gradient), so resolve it against the input first. A non-contiguous
-  // result would leave topsaten writing through strides it does not honour for
-  // this op, so those go to the host path.
-  auto fmt = memory_format.value_or(at::MemoryFormat::Contiguous);
-  if (fmt == at::MemoryFormat::Preserve) {{
-    fmt = self.suggest_memory_format();
-  }}
-  if (fmt != at::MemoryFormat::Contiguous) {{
-    auto host = at::{at_op}(
-        self.cpu(), out_dtype, layout, at::kCPU, pin_memory, memory_format);
-    return host.to(target_device);
-  }}
-  auto options = self.options().dtype(out_dtype);
-  auto out = at::empty(self.sizes(), options, fmt);
-
+  auto out = at::empty_like(
+      self, out_dtype, layout, target_device, pin_memory, memory_format);
+  if (out.numel() == 0) return out;
   auto self_c = self.contiguous();
+  // A constant fill is independent of storage order. Give topsaten a dense
+  // contiguous view while preserving the strides of the returned tensor.
+  TORCH_INTERNAL_ASSERT(out.is_non_overlapping_and_dense());
+  auto storage = out.as_strided(self_c.sizes(), self_c.strides());
   gcu::TopsatenTensorWrapper t_self(self_c);
-  gcu::TopsatenTensorWrapper t_out(out);
+  gcu::TopsatenTensorWrapper t_out(storage);
   EXEC_TOPSATEN_CMD(
       {tops}, self, t_out.get(), t_self.get(),
       gcu::ToTopsatenDataType(out_dtype), TOPSATEN_LAYOUT_STRIDED,

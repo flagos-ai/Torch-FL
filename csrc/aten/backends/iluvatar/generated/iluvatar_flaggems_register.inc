@@ -123,8 +123,9 @@
 //   - upsample_bicubic2d
 //   - view_as_real
 //   - where.self_out
+//   - zeros_like
 //
-// Total: 581 ops registered here, 9 further FlagGems ops already claimed by iluvatar_register.inc.
+// Total: 580 ops registered here, 10 further FlagGems ops already claimed by iluvatar_register.inc.
 
   m.impl("_adaptive_avg_pool2d", WrapperPrivAdaptiveAvgPool2d);
   m.impl("_adaptive_avg_pool2d_backward", WrapperPrivAdaptiveAvgPool2dBackward);
@@ -706,4 +707,3 @@
   m.impl("xlogy_.Tensor", WrapperXlogyInplaceTensor);
   m.impl("zero_", WrapperZeroInplace);
   m.impl("zeros", WrapperZeros);
-  m.impl("zeros_like", WrapperZerosLike);

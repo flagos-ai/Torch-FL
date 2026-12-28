@@ -2232,6 +2232,8 @@ NATIVE_TRITON_GAPS = {
     # Both are FlagGems-claimed, so `none` sends them to cpu_fallback, which is
     # the reference for each.
     "iluvatar": {
+        # FlagGems #13209 ignores the requested memory format.
+        "zeros_like",
         # FlagGems 5.5 re-enters eigvals and returns invalid pivots or
         # misses singularity checks on the shared indefinite LDL cases.
         "_linalg_eigvals",
