@@ -3,6 +3,7 @@
 
 """Measured HCU routes, output contracts and device-resident conversions."""
 
+import json
 import os
 import subprocess
 import sys
@@ -358,10 +359,16 @@ def test_hcu_precision_entries_are_installed_without_boxing():
     from torch_fl import _build_config
     from torch_fl.native_host import vendor
 
-    assert _build_config.NATIVE_VENDOR
+    assert _build_config.NATIVE_HOSTS
     assert "boxing" not in _build_config.KERNELS
     record = vendor.audit()
-    assert record["vendor"] == "hygon"
+    catalog = json.loads(torch.ops.flagos.native_vendor_catalog("hygon"))
+    if _build_config.NATIVE_VENDOR:
+        assert record["vendor"] == "hygon"
+        assert record["catalog"] == catalog
+    else:
+        assert record is None
+        assert torch_fl.native_host.audit()["backend"]["vendor"] == "hygon"
     assert {
         "bmm",
         "mm",
@@ -370,8 +377,8 @@ def test_hcu_precision_entries_are_installed_without_boxing():
         "mean.dim",
         "random_.from",
         "rsqrt",
-    } <= {row["op"] for row in record["catalog"]}
-    assert all(row["vendor"] == "hygon" for row in record["catalog"])
+    } <= {row["op"] for row in catalog}
+    assert all(row["vendor"] == "hygon" for row in catalog)
 
 
 @pytest.mark.parametrize("op", ["add", "mul", "cat", "mean"])
@@ -766,7 +773,13 @@ def test_hcu_native_precision_restores_device_and_stream(other_device, new_strea
         if new_stream
         else torch.accelerator.current_stream(target)
     )
-    before = vendor.audit()["hits"]
+    # The installed CPU PyTorch wheel uses the shared Native Host launcher.
+    # Count its numerical kernels separately from layout copies made by cat.
+    uses_vendor = torch_fl._build_config.NATIVE_VENDOR
+    if uses_vendor:
+        before = vendor.audit()["hits"]
+    else:
+        before = torch_fl.native_host.enqueue_origins()
     a = torch.arange(24, dtype=torch.float32).reshape(3, 8) * 0.125
     b = torch.arange(40, dtype=torch.float32).reshape(8, 5) * 0.0625
     retained = []
@@ -804,9 +817,27 @@ def test_hcu_native_precision_restores_device_and_stream(other_device, new_strea
         stream.synchronize()
         for result, expected in retained:
             torch.testing.assert_close(result.cpu(), expected, rtol=2e-5, atol=1e-6)
-        after = vendor.audit()["hits"]
-        for name in ("mm", "bmm", "cat", "mean.dim", "rsqrt", "_softmax"):
-            assert after[name] == before[name] + 1
+        if uses_vendor:
+            after = vendor.audit()["hits"]
+            for name in ("mm", "bmm", "cat", "mean.dim", "rsqrt", "_softmax"):
+                assert after[name] == before[name] + 1
+        else:
+            after = torch_fl.native_host.enqueue_origins()
+            assert after["python"] == before["python"]
+            for prefix in (
+                "mm_kernel",
+                "_bmm_regular_kernel",
+                "mean_dim_kernel",
+                "rsqrt_func_kernel",
+                "softmax_kernel",
+                "cat_copy_func_kernel",
+            ):
+                launches = sum(
+                    count - before["native"].get(name, 0)
+                    for name, count in after["native"].items()
+                    if name.startswith(prefix)
+                )
+                assert launches == 1, (prefix, launches)
     finally:
         torch_fl.flagos.set_device(initial)
 
@@ -837,12 +868,19 @@ def test_hcu_metadata_adapters_preserve_aten_aliases(dtype, layout, op):
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("fail", [False, True])
-def test_hcu_execution_scope_restores_nested_stream_state(fail):
+def _hcu_stream_state(device):
     from torch_fl.native_host import vendor
 
+    if torch_fl._build_config.NATIVE_VENDOR:
+        return vendor._module._stream_state(device)
+    # The CPU PyTorch wheel binds the launch stream through the FlagOS guard.
+    return torch_fl.flagos.current_device(), torch_fl.flagos.get_raw_stream(device)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_hcu_execution_scope_restores_nested_stream_state(fail):
     device = torch_fl.flagos.current_device()
-    original = vendor._module._stream_state(device)
+    original = _hcu_stream_state(device)
     scope = torch_fl.native_host.execution_scope(device)
     stream = torch.Stream(device=f"flagos:{device}")
     assert stream.stream_id != 0
@@ -850,16 +888,16 @@ def test_hcu_execution_scope_restores_nested_stream_state(fail):
 
     def run():
         with scope, torch.no_grad():
-            outer = vendor._module._stream_state(device)
+            outer = _hcu_stream_state(device)
             assert outer[1] == torch.accelerator.current_stream(device).stream_id
             with stream, torch_fl.native_host.execution_scope(device):
-                assert vendor._module._stream_state(device)[1] == stream.stream_id
+                assert _hcu_stream_state(device)[1] == stream.stream_id
                 cpu = torch.arange(8, dtype=torch.float32) + 1
                 value = cpu.to(f"flagos:{device}")
                 result = value.rsqrt()
                 stream.synchronize()
                 torch.testing.assert_close(result.cpu(), cpu.rsqrt())
-            assert vendor._module._stream_state(device) == outer
+            assert _hcu_stream_state(device) == outer
             if fail:
                 raise ValueError("scope exit")
 
@@ -868,12 +906,12 @@ def test_hcu_execution_scope_restores_nested_stream_state(fail):
             run()
     else:
         run()
-    assert vendor._module._stream_state(device) == original
+    assert _hcu_stream_state(device) == original
     with scope:
-        assert vendor._module._stream_state(device)[1] == (
+        assert _hcu_stream_state(device)[1] == (
             torch.accelerator.current_stream(device).stream_id
         )
-    assert vendor._module._stream_state(device) == original
+    assert _hcu_stream_state(device) == original
 
 
 @pytest.mark.min_devices(2)
