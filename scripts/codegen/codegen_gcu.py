@@ -457,7 +457,7 @@ AT_OP_OVERRIDES = {
 
 T_UNARY = """\
 at::Tensor {kernel}(const at::Tensor& self) {{
-{relu_guard}  if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {{
+{unary_guard}  if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {{
     return at::{at_op}(self.cpu()).to(self.device());
   }}
   auto out = at::empty(self.sizes(), self.options());
@@ -4280,12 +4280,22 @@ def main():
                 tops=tops,
                 fn=fn,
                 disp=disp,
-                relu_guard=(
+                unary_guard=(
                     "  if (self.is_floating_point()) {\n"
                     "    return at::where(self.lt(0), at::zeros_like(self), self);\n"
                     "  }\n"
                     if op == "relu"
-                    else ""
+                    else (
+                        "#ifdef FLAGOS_FLAGGEMS_PYTHON\n"
+                        "  if (self.scalar_type() == at::kDouble) {\n"
+                        "    auto result = at::empty(self.sizes(), self.options());\n"
+                        "    at::exp_out(result, self);\n"
+                        "    return result;\n"
+                        "  }\n"
+                        "#endif\n"
+                        if op == "exp"
+                        else ""
+                    )
                 ),
                 base_disp=schema_to_cpp_name(base)[1],
                 at_op=AT_OP_OVERRIDES.get(op, base),

@@ -28,6 +28,10 @@ def _launch_exp_double(x, out):
 
 
 def exp_double(x, out=None):
+    if runtime.device.vendor_name in {"enflame", "gcu", "iluvatar"}:
+        from .exp_bits import exp_double_bits
+
+        return exp_double_bits(x, out)
     from torch_fl.native_host import _hosts
 
     if _hosts is not None:

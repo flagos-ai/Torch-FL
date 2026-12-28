@@ -1914,6 +1914,7 @@ def gen_flaggems_python_kernel(
             prelude += (
                 "  if (self.scalar_type() == at::kDouble) {\n"
                 "#if defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || \\\n"
+                "    defined(USE_GCU) || defined(USE_ILUVATAR) || \\\n"
                 "    defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU)\n"
             )
             if op == "exp":

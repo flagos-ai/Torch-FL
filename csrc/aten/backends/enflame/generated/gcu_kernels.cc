@@ -187,6 +187,13 @@ at::Tensor RsqrtKernelGcu(const at::Tensor& self) {
 REGISTER_IMPL_TO_DISPATCHER(RsqrtFn, rsqrt_dispatcher, Backend::kEnflame, RsqrtKernelGcu)
 
 at::Tensor ExpKernelGcu(const at::Tensor& self) {
+#ifdef FLAGOS_FLAGGEMS_PYTHON
+  if (self.scalar_type() == at::kDouble) {
+    auto result = at::empty(self.sizes(), self.options());
+    at::exp_out(result, self);
+    return result;
+  }
+#endif
   if (!gcu::TopsatenSupportsDtype(self.scalar_type())) {
     return at::exp(self.cpu()).to(self.device());
   }
