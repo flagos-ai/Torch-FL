@@ -1574,6 +1574,21 @@ PyObject* _empty_cache(PyObject* self, PyObject* noargs) {
   END_HANDLE_TH_ERRORS
 }
 
+PyObject* _prepare_stream_destroy(PyObject* self, PyObject* arg) {
+  HANDLE_TH_ERRORS
+  TORCH_CHECK(
+      THPUtils_checkLong(arg),
+      "_prepare_stream_destroy expects an int, but got ",
+      THPUtils_typename(arg));
+  auto stream = static_cast<Stream_t>(PyLong_AsVoidPtr(arg));
+  if (PyErr_Occurred()) return nullptr;
+  if (stream && c10::flagos::CachingDeviceAllocator::is_enabled()) {
+    c10::flagos::GetCachingAllocator()->prepare_stream_destroy(stream);
+  }
+  Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
 PyObject* _shutdown_allocator(PyObject* self, PyObject* noargs) {
   HANDLE_TH_ERRORS
   if (c10::flagos::CachingDeviceAllocator::is_enabled()) {
@@ -1807,6 +1822,7 @@ static PyMethodDef methods[] = {
     {"_reset_acl_graph", _reset_acl_graph, METH_O, nullptr},
 #endif
     {"_empty_cache", _empty_cache, METH_NOARGS, nullptr},
+    {"_prepare_stream_destroy", _prepare_stream_destroy, METH_O, nullptr},
     {"_shutdown_allocator", _shutdown_allocator, METH_NOARGS, nullptr},
     {"_memory_stats", _memory_stats, METH_O, nullptr},
     {"_memory_allocated", _memory_allocated, METH_O, nullptr},

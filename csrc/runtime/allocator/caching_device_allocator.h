@@ -5,6 +5,7 @@
 #include <c10/core/Allocator.h>
 #include <c10/core/Device.h>
 #include <c10/core/Storage.h>
+#include <c10/core/Stream.h>
 
 #include <macros.h>
 
@@ -51,9 +52,11 @@ class FLAGOS_EXPORT CachingDeviceAllocator final : public at::Allocator {
   // tensor deleter from allocating a fresh block.
   void shutdown();
 
-  // Record that a block's memory is used on the given stream.
-  // This ensures the block won't be reused until the stream completes.
+  // An internal operation has already submitted its work to this queue.
   void record_stream(const at::DataPtr& ptr, Stream_t stream);
+  // PyTorch callers can enqueue more work until the last storage owner drops.
+  void record_stream(const at::DataPtr& ptr, c10::Stream stream);
+  void prepare_stream_destroy(Stream_t stream);
   bool owns_data_ptr(const at::DataPtr& ptr) const;
 #if defined(USE_ASCEND)
   bool owns_data_ptr_on_stream(const at::DataPtr& ptr, Stream_t stream) const;
@@ -96,6 +99,9 @@ class FLAGOS_EXPORT CachingDeviceAllocator final : public at::Allocator {
     BlockPool large_blocks{false};
     BlockPool small_blocks{true};
     std::unordered_set<Block*> active_blocks;
+    // Only blocks explicitly shared with PyTorch streams need this tracking.
+    using StreamUse = std::pair<int, Stream_t>;
+    std::unordered_map<Block*, std::vector<StreamUse>> recorded_streams;
     // Events waiting to be processed: (event, block)
     std::deque<std::pair<Event_t, Block*>> outstanding_events;
     AllocatorStats stats;
@@ -110,6 +116,9 @@ class FLAGOS_EXPORT CachingDeviceAllocator final : public at::Allocator {
 
   // Free a block back to the cache.
   void free_block(Block* block);
+
+  void record_stream_impl(const at::DataPtr& ptr, Stream_t stream, int device);
+  void insert_event(DeviceState& state, Block* block, Stream_t stream, int device);
 
   // Try to find a suitable cached block.
   Block* find_free_block(

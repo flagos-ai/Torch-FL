@@ -171,6 +171,38 @@ def test_event_rerecord_orders_repeated_stream_handoffs():
     torch.testing.assert_close(result.cpu(), torch.cos(torch.cos(torch.cos(host))))
 
 
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("release_stream_first", [False, True])
+def test_record_stream_covers_later_consumer_work(release_stream_first):
+    producer, consumer = torch.flagos.Stream(), torch.flagos.Stream()
+    ready, done = torch.flagos.Event(), torch.flagos.Event()
+    host = (torch.arange(256 * 256).reshape(256, 256) % 13).float()
+    with torch.flagos.stream(producer):
+        source = host.to(DEVICE)
+        ready.record(producer)
+
+    with torch.flagos.stream(consumer):
+        weight = torch.eye(256).to(DEVICE)
+        ready.wait(consumer)
+        source.record_stream(consumer)
+        source.record_stream(consumer)
+        # The consumer reads the source after both registrations.
+        for _ in range(4):
+            weight = torch.mm(weight, weight)
+        result = torch.mm(source, weight)
+        done.record(consumer)
+
+    if release_stream_first:
+        del consumer
+    del source
+    with torch.flagos.stream(producer):
+        replacement = torch.full_like(host, -1).to(DEVICE)
+    done.synchronize()
+    assert result.device == torch.device(DEVICE)
+    torch.testing.assert_close(result.cpu(), host, rtol=0, atol=0)
+    torch.testing.assert_close(replacement.cpu(), torch.full_like(host, -1))
+
+
 def _assert_compiled_stream_chain():
     from torch._inductor import metrics
 

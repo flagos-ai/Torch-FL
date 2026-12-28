@@ -16,6 +16,7 @@
 
 import ctypes
 import os
+import sys
 
 import torch
 
@@ -201,6 +202,10 @@ class TopsStream:
             and handle.value
             and getattr(self, "_owns_handle", False)
         ):
+            core = (getattr(sys, "modules", None) or {}).get("torch_fl._C")
+            prepare = getattr(core, "_prepare_stream_destroy", None)
+            if prepare is not None:
+                prepare(handle.value)
             api.StreamDestroy(handle)
             self._handle = ctypes.c_void_p()
 
