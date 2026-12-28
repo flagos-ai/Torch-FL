@@ -19,7 +19,10 @@
 // storage and hardware dispatch primitives are declared in s600_native.h.
 
 #include <ATen/ATen.h>
+#include <ATen/MemoryOverlap.h>
 #include <ATen/core/Tensor.h>
+#include <ATen/native/BinaryOps.h>
+#include <ATen/native/Resize.h>
 #include <c10/core/Scalar.h>
 
 #include <algorithm>
@@ -236,6 +239,34 @@ at::Tensor SoftplusKernelBpu(const at::Tensor& self, const at::Scalar& beta, con
 
 at::Tensor PowTensorScalarKernelBpu(const at::Tensor& self, const at::Scalar& exponent) {
   return ::flagos::bpu::s600::PowTensorScalar(self, exponent);
+}
+
+at::Tensor& AddOutKernelBpu(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha, at::Tensor& out) {
+  // ATen's math SDPA adds its broadcast mask in place via add.out.
+  TORCH_CHECK(out.is_privateuseone() &&
+                  (self.is_cpu() || self.device() == out.device()) &&
+                  (other.is_cpu() || other.device() == out.device()),
+              "s600ops: add.out requires a flagos output on the input device");
+  at::assert_no_internal_overlap(out);
+  at::assert_no_partial_overlap(out, self);
+  at::assert_no_partial_overlap(out, other);
+  const auto result_type = at::result_type(self, other);
+  at::native::alpha_check(result_type, alpha);
+  TORCH_CHECK(c10::canCast(result_type, out.scalar_type()),
+              "s600ops: add.out cannot cast ", result_type, " to ", out.scalar_type());
+  // Math SDPA accumulates in float even with a half mask. Keep CPU scalar
+  // operands wrapped, and complete all reads before writing an aliased out.
+  const auto promote = [result_type](const Tensor& input) {
+    if (input.is_cpu() || input.scalar_type() == result_type) return input;
+    TORCH_CHECK(input.scalar_type() == at::kHalf && result_type == at::kFloat,
+                "s600ops: add.out unsupported promotion from ", input.scalar_type(),
+                " to ", result_type);
+    return input.to(result_type);
+  };
+  auto value = AddKernelBpu(promote(self), promote(other), alpha);
+  at::native::resize_output(out, value.sizes());
+  out.copy_(value.scalar_type() == out.scalar_type() ? value : value.to(out.scalar_type()));
+  return out;
 }
 
 at::Tensor MmKernelBpu(const at::Tensor& self, const at::Tensor& mat2) {

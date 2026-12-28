@@ -149,7 +149,7 @@ the kind/op.
 
 ## Coverage
 
-`codegen_bpu.py` emits **83 ATen overloads**. Each registry entry generates a
+`codegen_bpu.py` emits **84 ATen overloads**. Each registry entry generates a
 typed declaration, a kernel body and a registration, including scalar overloads,
 factories, comparisons, reductions and matrix operations. There is no separate
 registration-only list. `gen_vendor_confs.py` derives the `drobotics` routes
@@ -171,6 +171,7 @@ this division is not a blanket exemption for handwritten kernels.
 | `gelu` | `gelu` | — | `approximate="none"` only; `"tanh"` raises |
 | `softplus` | `softplus` | — | beta=1, threshold=20 only; other values raise |
 | `add.Tensor`, `sub.Tensor` | `binary` / `add`, `sub` | `f16.binary` / `add`, `sub` | `alpha` is folded into the materialised operand (works with broadcast/scalar) |
+| `add.out` | `binary` / `add` | `f16.binary` / `add` | Reuses the generated functional add, promotes half masks to float for SDPA, and copies the result into the supplied output after reading both inputs. |
 | `mul.Tensor`, `maximum`, `minimum` | `binary` / `mul`, `max`, `min` | `f16.binary` / same | |
 | `div.Tensor` | `736` / `mul` + `rec` | — | f16 div is not mapped and raises |
 | `pow.Tensor_Tensor` | `pow` | — | log/exp kernel; negative base caveat below |
@@ -296,7 +297,14 @@ past the largest bucket of its family raises:
 s600ops: op relu shape [131072] has 131072 elements, exceeds the largest 'unary528' bucket (dtype float)
 ```
 
-There is no fallback to the host. Bucket sizes live in the library, so a
+The exception is a contiguous `f16.binary` input with a scalar right operand:
+the runtime submits synchronous 49,152-element VPU tiles and pads only a
+partial last tile. This covers the full `[1,16,151936]` logits plus a constant.
+Tiled scalar operations do not support replay capture. The prefill copy path
+handles half ↔ float and int64/bool → float on host-mapped BPU buffers;
+those conversions are host work, not device-only kernels or CPU tensor copies.
+
+There is no arithmetic fallback to the host for oversized tensors. Bucket sizes live in the library, so a
 future `libs600ops.so` with more buckets is picked up with no code change in
 `torch_fl`.
 

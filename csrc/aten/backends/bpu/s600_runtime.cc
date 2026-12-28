@@ -1134,6 +1134,10 @@ std::vector<std::pair<std::string, double>> Runtime::RunRecorded(int iters,
 
 // --- shape / dtype helpers ------------------------------------------------
 
+// The SDK's f16.binary family has an exact 48K bucket. A scalar RHS can
+// reuse one immutable bucket across all tiles of a contiguous activation.
+constexpr int64_t kHalfScalarTile = 49152;
+
 std::string ShapeStr(const std::vector<int64_t>& shape) {
   std::string s = "[";
   for (size_t i = 0; i < shape.size(); ++i) {
@@ -1891,6 +1895,13 @@ at::Tensor BinaryInt(const at::Tensor& self, const at::Tensor& other,
 at::Tensor Binary(const at::Tensor& self, const at::Tensor& other,
                   const at::Scalar& alpha, const OpSignature& f32,
                   const OpSignature& f16) {
+  // Python scalar arithmetic normally reaches the tensor overload with a
+  // wrapped CPU scalar. Keep this on the same VPU path as the scalar overload.
+  if (self.is_privateuseone() && self.scalar_type() == at::kHalf &&
+      self.numel() > kHalfScalarTile && other.is_cpu() && other.dim() == 0 &&
+      !other.is_complex() && f16.kind && std::strcmp(f16.kind, "f16.binary") == 0) {
+    return BinaryScalar(self, other.item(), alpha, false, f32, f16);
+  }
   if (IsTrueDivision(f32) &&
       (c10::isIntegralType(self.scalar_type(), true) ||
        c10::isIntegralType(other.scalar_type(), true))) {
@@ -1965,7 +1976,9 @@ at::Tensor BinaryScalar(const at::Tensor& self, const at::Scalar& other,
   const auto out_shape = self.sizes().vec();
   if (n == 0) return at::empty(out_shape, self.options());
   Runtime& rt = Runtime::Get();
-  const Runtime::Shape shape = rt.ShapeFor(kind, n, label, self);
+  const bool tiled = kind == "f16.binary" && n > kHalfScalarTile &&
+                     self.is_contiguous() && !scalar_first;
+  const auto shape = rt.ShapeFor(kind, tiled ? kHalfScalarTile : n, label, self);
   const size_t nbytes = shape.nbytes;
   const size_t itemsize = dtype == at::kFloat ? 4 : 2;
   const int64_t bucket_elems = static_cast<int64_t>(nbytes / itemsize);
@@ -2038,7 +2051,6 @@ at::Tensor BinaryScalar(const at::Tensor& self, const at::Scalar& other,
     synced = true;
   }
 
-  at::Tensor out_buf = at::empty({bucket_elems}, self.options());
   uint32_t bits = 0;
   std::memcpy(&bits, &scalar_f, sizeof(bits));
   const std::string key = kind + "|" + op + "|" + unys + "|" +
@@ -2046,6 +2058,35 @@ at::Tensor BinaryScalar(const at::Tensor& self, const at::Scalar& other,
                           std::to_string(shape.bucket) + "|" +
                           std::to_string(bits);
   at::Tensor sbuf = rt.ScalarBuffer(self, key, scalar_f, bucket_elems);
+
+  if (tiled) {
+    TORCH_CHECK(!S600ReplayRecording(),
+                "s600ops: tiled scalar operations cannot be recorded");
+    TORCH_CHECK(bucket_elems == kHalfScalarTile,
+                "s600ops: unexpected f16.binary tile capacity");
+    // Full tiles read and write the original allocations directly. The final
+    // partial tile must never read past the input view or write past storage.
+    StreamSync("scalar_tiles");
+    const int64_t tail = n % bucket_elems;
+    const int64_t padded = tail == 0 ? n : n + bucket_elems - tail;
+    auto output = at::empty({padded}, self.options());
+    auto* dst = output.data_ptr<c10::Half>();
+    auto* src = self.data_ptr<c10::Half>();
+    for (int64_t pos = 0; pos < n; pos += bucket_elems) {
+      at::Tensor scratch;
+      auto* tile = src + pos;
+      if (n - pos < bucket_elems) {
+        scratch = at::empty({bucket_elems}, self.options());
+        scratch.narrow(0, 0, tail).copy_(self.view({n}).narrow(0, pos, tail));
+        tile = scratch.data_ptr<c10::Half>();
+      }
+      rt.Submit(kind, op, unys, shape.bucket, false, 0.0f,
+                {tile, sbuf.data_ptr()}, dst + pos, self, label, nbytes);
+    }
+    return output.narrow(0, 0, n).view(out_shape);
+  }
+
+  at::Tensor out_buf = at::empty({bucket_elems}, self.options());
 
   at::Tensor scratch;
   void* self_ptr = nullptr;

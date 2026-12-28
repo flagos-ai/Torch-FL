@@ -57,6 +57,7 @@
   m.impl("gelu", ::at::native::flagos::GeluKernelBpu);
   m.impl("softplus", ::at::native::flagos::SoftplusKernelBpu);
   m.impl("pow.Tensor_Scalar", ::at::native::flagos::PowTensorScalarKernelBpu);
+  m.impl("add.out", ::at::native::flagos::AddOutKernelBpu);
   m.impl("mm", ::at::native::flagos::MmKernelBpu);
   m.impl("embedding", ::at::native::flagos::EmbeddingKernelBpu);
   m.impl("index_select", ::at::native::flagos::IndexSelectKernelBpu);

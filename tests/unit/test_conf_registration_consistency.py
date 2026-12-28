@@ -289,7 +289,7 @@ def test_full_coverage_confs_share_one_op_set():
     # FlagGems-primary conf (iluvatar) and the CUDA-boxing confs (dcu, metax,
     # ppu).  ``backends_nvidia.conf`` is the *base*
     list (the one ``codegen_ops.py`` rewrites) and therefore lacks the three
-    widened ops; ``backends_drobotics.conf`` routes 34 ops to its own kernel
+    widened ops; ``backends_drobotics.conf`` routes ops to its own kernel
     and ``backends_tsingmicro.conf`` is hand-written and sparse.  Those two are
     asserted separately.
     """
@@ -756,11 +756,8 @@ def test_conf_route_counts_are_stable():
         # Native indexing and the SDPA mask out variant use ACLNN.
         # amin, amax and nll_loss_backward also use their registered ACLNN kernels.
         "ascend": {"ascend": 225, "flaggems": 213, "none": 1607},
-        # The BPU is native: 34 ops route to the generated kernel layer, the
-        # rest to `none`. Those kernels submit .hbm artifacts from
-        # S600OPS_LIB/S600OPS_ROOT; without the library the kernel raises, which
-        # a routing table cannot express.
-        "drobotics": {"none": 1962, "drobotics": 83},
+        # The native S600 registry includes add.out for math SDPA masks.
+        "drobotics": {"none": 1961, "drobotics": 84},
         # Measured on H100 after rebasing onto the main that carries #340.
         # #340 added three exception groups (cuda_route_exceptions for
         # contract/compile defects -- since renamed flaggems_route_exceptions,

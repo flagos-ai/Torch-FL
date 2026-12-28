@@ -462,6 +462,15 @@ RUNTIME_ELEMENTWISE = [
 # Non-elementwise kernels and scalar overloads.
 NATIVE = [
     templated(
+        "add.out",
+        "AddOutKernelBpu",
+        sig(
+            (TENSOR, "self"), (TENSOR, "other"), (SCALAR, "alpha"), (TENSOR_MUT, "out")
+        ),
+        "",
+        returns="tensor_ref",
+    ),
+    templated(
         "mm",
         "MmKernelBpu",
         sig((TENSOR, "self"), (TENSOR, "mat2")),
@@ -1039,7 +1048,10 @@ def build_kernels() -> str:
 // storage and hardware dispatch primitives are declared in s600_native.h.
 
 #include <ATen/ATen.h>
+#include <ATen/MemoryOverlap.h>
 #include <ATen/core/Tensor.h>
+#include <ATen/native/BinaryOps.h>
+#include <ATen/native/Resize.h>
 #include <c10/core/Scalar.h>
 
 #include <algorithm>

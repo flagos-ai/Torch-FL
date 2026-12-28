@@ -69,7 +69,7 @@
 #include "backends/apple/mps_copy.h"
 #endif
 #if defined(USE_BPU)
-#include "backends/bpu/s600_stream.h"
+#include "backends/bpu/bpu_copy.h"
 #endif
 #if defined(FLAGOS_CAMBRICON_KERNEL)
 #include "backends/cambricon/cambricon_common.h"
@@ -1057,6 +1057,8 @@ at::Tensor _copy_from(
       const bool copied_on_device = mps::CopyStridedToDense(self, dst);
 #elif defined(USE_GCU)
       const bool copied_on_device = gcu::StridedCopy(dst, self);
+#elif defined(USE_BPU)
+      const bool copied_on_device = bpu::StridedCopy(dst, self);
 #elif defined(USE_KUNLUNXIN)
       const bool copied_on_device = kunlunxin::StridedCopy(dst, self);
 #elif defined(USE_ILUVATAR)
@@ -1435,6 +1437,11 @@ at::Tensor _to_copy(
     defined(USE_MUSA) || defined(USE_BPU) || defined(USE_KUNLUNXIN) || \
     defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON)
       // Backends without the CUDA runtime use their device cast entry points.
+#ifdef USE_BPU
+      if (device_index == self.get_device()) {
+        result = bpu::DtypeCast(self_contig, dtype);
+      }
+#endif
 #ifdef USE_ASCEND
       // Ascend casts on-device via aclnnCast, avoiding the D2H->CPU->H2D
       // round-trip that dominated HF RMSNorm (two fp16<->fp32 casts per layer).

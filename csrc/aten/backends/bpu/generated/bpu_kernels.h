@@ -67,6 +67,7 @@ at::Tensor EluKernelBpu(const at::Tensor& self, const at::Scalar& alpha, const a
 at::Tensor GeluKernelBpu(const at::Tensor& self, std::string_view approximate);
 at::Tensor SoftplusKernelBpu(const at::Tensor& self, const at::Scalar& beta, const at::Scalar& threshold);
 at::Tensor PowTensorScalarKernelBpu(const at::Tensor& self, const at::Scalar& exponent);
+at::Tensor& AddOutKernelBpu(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha, at::Tensor& out);
 at::Tensor MmKernelBpu(const at::Tensor& self, const at::Tensor& mat2);
 at::Tensor EmbeddingKernelBpu(const at::Tensor& weight, const at::Tensor& indices, int64_t padding_idx, bool scale_grad_by_freq, bool sparse);
 at::Tensor IndexSelectKernelBpu(const at::Tensor& self, int64_t dim, const at::Tensor& index);

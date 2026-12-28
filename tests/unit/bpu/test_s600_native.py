@@ -294,6 +294,42 @@ def test_f16_unsupported_ops_raise_instead_of_falling_back():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("shape", [(49153,), (98304,), (1, 16, 151936)])
+def test_half_scalar_add_tiles_cover_the_last_element(shape):
+    # Exactly representable samples change at tile boundaries; a repeated
+    # input or a dropped final tile cannot accidentally match the reference.
+    host = torch.arange(torch.Size(shape).numel()).remainder(101).half().view(shape)
+    data = _dev(host)
+    _close(data + 1, host + 1, rtol=0, atol=0)
+    _close(torch.ops.aten.add.Scalar(data, 2, 3), host + 6, rtol=0, atol=0)
+    _close(data, host, rtol=0, atol=0)
+
+
+def test_add_out_promotes_half_mask_and_preserves_alias():
+    scores = torch.arange(32, dtype=torch.float32).view(2, 4, 4)
+    mask = torch.tensor([0.0, -torch.inf, 0.5, 1.0], dtype=torch.float16)
+    out = _dev(scores)
+    ptr = out.data_ptr()
+    assert torch.add(out, _dev(mask), out=out) is out
+    assert out.data_ptr() == ptr
+    _close(out, scores + mask, rtol=0, atol=0)
+    with pytest.raises(RuntimeError, match="cannot cast"):
+        torch.add(out, out, out=_dev(torch.zeros_like(scores, dtype=torch.int32)))
+    with pytest.raises(RuntimeError, match="single memory location"):
+        torch.add(out, out, out=out[:1].expand_as(out))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.int64, torch.bool])
+def test_prefill_mapped_cast_and_strided_copy(dtype):
+    host = torch.arange(-35, 35).view(7, 10).to(dtype)
+    src = _dev(host)
+    converted = src.t().float()
+    assert converted.stride() == host.t().stride()
+    _close(converted, host.t().float(), rtol=0, atol=0)
+    _close(converted.half(), host.t().half(), rtol=0, atol=0)
+    _close(src[:, 1::2].contiguous(), host[:, 1::2], rtol=0, atol=0)
+
+
 def test_shape_past_the_largest_bucket_raises():
     # s600-ops 5a9fde5 added a 131072 bucket for some kernels; stay well past
     # any current table so the test keeps exercising the strict bucket error
@@ -695,6 +731,29 @@ def test_softmax_when_vpu_helpers_are_available():
         got = torch.ops.aten._safe_softmax(x.to(DEV), -1, None)
         want = torch.ops.aten._safe_softmax(x, -1, None)
         _close(got, want, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("mask_kind", ["boolean", "additive"])
+def test_sdpa_fully_masked_row_is_zero(mask_kind):
+    from torch_fl.accelerator.bpu.s600_sdpa import s600_sdpa_math
+
+    gen = torch.Generator().manual_seed(1170)
+    q, k, v = (torch.randn(1, 16, 16, 128, generator=gen) for _ in range(3))
+    if mask_kind == "boolean":
+        mask = torch.ones(16, 16, dtype=torch.bool)
+        mask[4] = False
+    else:
+        mask = torch.zeros(16, 16, dtype=torch.float32)
+        mask[4] = -torch.inf
+
+    reference = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+    result = s600_sdpa_math(_dev(q), _dev(k), _dev(v), attn_mask=_dev(mask))
+    assert result.device == torch.device("flagos:0")
+    actual = result.cpu()
+    assert torch.isfinite(actual).all()
+    assert torch.count_nonzero(actual[:, :, 4]) == 0
+    # Compare all other rows, including both immediate neighbors.
+    torch.testing.assert_close(actual, reference, rtol=RTOL, atol=ATOL)
 
 
 def test_bmm_when_vpu_helpers_are_available(monkeypatch):
