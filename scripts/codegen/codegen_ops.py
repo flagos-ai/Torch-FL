@@ -1625,6 +1625,25 @@ def gen_flaggems_python_kernel(
         return expression
 
     def finish(body, prelude=""):
+        if op == "_cdist_forward":
+            # FlagGems infers a batch size with reshape(-1, rows, features).
+            # Empty features give zero distance, including broadcast batches.
+            prelude += """#if defined(USE_ILUVATAR)
+  if (!x1.numel() || !x2.numel()) {
+    TORCH_CHECK(x1.dim() >= 2 && x2.dim() >= 2 && x1.size(-1) == x2.size(-1),
+                "cdist requires matrices with matching feature counts");
+    TORCH_CHECK(x1.is_floating_point() && x2.is_floating_point() && x1.device() == x2.device(),
+                "cdist requires floating tensors on the same device");
+    TORCH_CHECK(p >= 0 && (!compute_mode || (*compute_mode >= 0 && *compute_mode <= 2)),
+                "invalid cdist p or compute mode");
+    auto shape = at::infer_size_dimvector(x1.sizes().slice(0, x1.dim() - 2),
+                                          x2.sizes().slice(0, x2.dim() - 2));
+    shape.push_back(x1.size(-2));
+    shape.push_back(x2.size(-2));
+    return at::zeros(shape, x1.options());
+  }
+#endif
+"""
         if op == "_euclidean_dist":
             # The published FlagGems kernel only accepts matrices. ATen's
             # decomposition preserves batch broadcasting and operand layouts.
@@ -2049,7 +2068,8 @@ def gen_flaggems_python_kernel(
             )
         if op in ("reciprocal", "reciprocal_"):
             prelude += (
-                "#if defined(USE_DCU)\n  if (self.scalar_type() == at::kDouble) {\n"
+                "#if defined(USE_DCU) || defined(USE_ILUVATAR)\n"
+                "  if (self.scalar_type() == at::kDouble) {\n"
             )
             if op == "reciprocal":
                 prelude += (
@@ -2064,9 +2084,14 @@ def gen_flaggems_python_kernel(
                     "    auto& out = self;\n"
                 )
             prelude += (
+                "#if defined(USE_ILUVATAR)\n"
+                "    // GradScaler requires a binary64 inverse before converting to float.\n"
+                '    return out.copy_(CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.reciprocal", {self}));\n'
+                "#else\n"
                 "    // The pinned reciprocal narrows to FP32. Two Double tensor loads avoid that cast.\n"
                 "    const auto one = at::ones({}, self.options());\n"
                 "    return DivOutKernelPython(one, self, out);\n"
+                "#endif\n"
                 "  }\n"
                 "#endif\n"
             )
@@ -3254,7 +3279,7 @@ def gen_flaggems_python_kernel(
         # ATen resizes a transform axis with zero padding before dispatching
         # to _fft_c2c or _fft_c2r. Preserve both components on the device.
         layout_prelude += (
-            "#if defined(FLAGOS_ACCEL_DCU)\n"
+            "#if defined(FLAGOS_ACCEL_DCU) || defined(USE_ILUVATAR)\n"
             "  if (self.is_complex() && value.equal(0)) {\n"
             "    at::DimVector real_pad{0, 0};\n"
             "    real_pad.append(pad.begin(), pad.end());\n"
@@ -4538,6 +4563,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("index_select", "functional_pure", set()),
         ("logsumexp", "functional_pure", set()),
         ("nll_loss_backward", "functional_pure", set()),
+        ("_cdist_forward", "functional_pure", set()),
         ("_euclidean_dist", "functional_pure", set()),
         ("_softmax", "functional_pure", set()),
         ("_softmax_backward_data", "functional_pure", {"input_dtype"}),
@@ -4652,6 +4678,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "index_select": "index_select",
                 "logsumexp": "logsumexp",
                 "nll_loss_backward": "nll_loss_backward",
+                "_cdist_forward": "_cdist_forward",
                 "_euclidean_dist": "_euclidean_dist",
                 "_softmax": "softmax",
                 "_softmax_backward_data": "softmax_backward",

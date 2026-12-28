@@ -15,6 +15,7 @@
 // Generated dispatcher headers
 #include "generated/ops.h"
 #if defined(FLAGOS_ACCEL_ILUVATAR) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#include "backends/flagos/python_op_caller.h"
 #include "generated/flaggems_source_bridges.h"
 #endif
 #include <c10/core/DefaultDtype.h>

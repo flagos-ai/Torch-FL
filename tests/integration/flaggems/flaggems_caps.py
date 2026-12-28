@@ -213,7 +213,7 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # 5.4.0 ships no kernel for that overload.
     # Exclude recursive eigvals and invalid LDL factors on the RC wheel.
     # The native zeros_like factory honors explicit output memory formats.
-    "iluvatar": 578,
+    "iluvatar": 580,
     # The P800 survey excludes recursive eigvals and invalid LDL factors.
     # See KUNLUNXIN_FLAGGEMS_MEASURED for the admission criteria.
     "kunlunxin": 257,

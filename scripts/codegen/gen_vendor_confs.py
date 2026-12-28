@@ -3450,6 +3450,10 @@ def flaggems_python_ops_for(platform: str) -> set:
         ops = set(FLAGGEMS_PYTHON_OPS)
         if platform == "iluvatar":
             ops.update(("add.out", "embedding_dense_backward", "mean.out", "mul.out"))
+            # BI-V150 supports both mutating GradScaler adapters.
+            ops.update(
+                ("_amp_foreach_non_finite_check_and_unscale_", "_amp_update_scale_")
+            )
     else:
         ops = set(FLAGGEMS_PYTHON_OPS_FROZEN)
         if platform == "mthreads":
