@@ -207,17 +207,9 @@ TRITON_AND_FLAGTREE = (
     "chance"
 )
 
-# The one platform whose wheel declares no operator cohort at all. Apple
-# Silicon ships the Metal runtime floor and no operator kernels: there is no
-# Metal FlagTree/FlagGems line, and PyPI publishes no `triton` wheel for macOS
-# (zero macosx files across every release), so the rule enforced below --
-# FlagTree or Triton, plus FlagGems -- cannot be met without an unsatisfiable
-# requirement. setup.py's mps arm returns torch and packaging only, and
-# backends_apple.conf names the native MPSGraph kernels in its full-coverage
-# table, but its MPSGraph kernels need no FlagTree/FlagGems/Triton operator
-# cohort; the native source is the design of the platform rather than the
-# omission this check exists to catch.
-NO_OPERATOR_COHORT = {"mps"}
+# Apple uses MPSGraph and Biren uses the SUPA SDK. Both ship native kernels
+# without requiring FlagGems, FlagTree or a separate Triton distribution.
+NO_OPERATOR_COHORT = {"mps", "biren"}
 
 
 def _platforms_in_the_table() -> list:
@@ -270,6 +262,7 @@ def test_flag_gems_is_declared_everywhere_at_the_pinned_version():
     version = pins["FLAGGEMS_VERSION_DEFAULT"]
     for platform in _platforms_in_the_table():
         if platform in NO_OPERATOR_COHORT:
+            assert _declared(platform) == [], platform
             continue
         assert f"flag_gems=={version}" in _declared(platform), platform
 
@@ -388,6 +381,7 @@ def test_setup_refuses_to_guess_when_the_pin_file_is_missing(monkeypatch):
     older cohort, so there is no range that could stand in for the pins.
     """
     globals_ = _setup_globals()
+    monkeypatch.setitem(globals_, "FLAGOS_ACCELERATOR", "cuda")
     monkeypatch.setitem(globals_, "VERSION_PINS", str(REPO_ROOT / "absent.env"))
     with pytest.raises(RuntimeError, match="FlagTree/FlagGems/FlagCX"):
         globals_["_flagos_sibling_requires"]()
@@ -432,21 +426,26 @@ def test_requires_python_is_the_platforms_pinned_interpreter():
                 declared,
             )
         else:
-            # No FlagTree, so no lane and no artifact either.
+            # This platform has no interpreter pin from a FlagTree wheel.
             assert declared == ">=3.8", (platform, declared)
 
 
 def test_sdk_segments_and_interpreter_pins_describe_published_artifacts():
-    """An SDK segment requires a pin. A wheel tag can be known on its own.
+    """An SDK segment requires a FlagTree interpreter pin, except native builds.
 
     The TsingMicro FlagTree wheel publishes a cp310 tag while the TX SDK
     release is unknown. Platform-only wheel segments such as mps identify a
-    build without FlagTree.
+    build without FlagTree. Biren uses the verified supa1.9.0 segment with no
+    FlagTree interpreter because it ships against system libraries.
     """
     pins = _pins()
     for platform in _platforms_in_the_table():
         segment = _wheel_local(platform)
         interpreter = pins.get(f"FLAGTREE_PYTHON_VERSION_{platform}")
+        if platform == "biren":
+            assert segment == "supa1.9.0", (platform, segment)
+            assert interpreter is None, (platform, interpreter)
+            continue
         if segment == platform:
             assert interpreter is None, platform
             continue
