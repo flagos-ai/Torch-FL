@@ -2268,6 +2268,7 @@ static TypedSourceSlot ExpFnSource("aten::exp", "flag_gems.exp", "2d3554e318970d
 at::Tensor ExpKernelPython(const at::Tensor & self) {
   if (self.scalar_type() == at::kDouble) {
 #if defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || \
+    defined(USE_GCU) || defined(USE_ILUVATAR) || \
     defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU)
     auto result = CallPythonOp_Generic("torch_fl.compat.flaggems.exponential.exp_double", {self});
     UnboxToFlagos(result);
@@ -2283,6 +2284,7 @@ static TypedSourceSlot ExpOutFnSource("aten::exp.out", "flag_gems.exp_out", "6a8
 at::Tensor & ExpOutKernelPython(const at::Tensor & self, at::Tensor & out) {
   if (self.scalar_type() == at::kDouble) {
 #if defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || \
+    defined(USE_GCU) || defined(USE_ILUVATAR) || \
     defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU)
     TORCH_CHECK(self.device() == out.device(), "exp: input and out must be on the same device");
     TORCH_CHECK(c10::canCast(at::kDouble, out.scalar_type()), "exp: result type Double cannot be cast to ", out.scalar_type());
@@ -2331,6 +2333,7 @@ static TypedSourceSlot ExpInplaceFnSource("aten::exp_", "flag_gems.exp_", "2f835
 at::Tensor & ExpInplaceKernelPython(at::Tensor & self) {
   if (self.scalar_type() == at::kDouble) {
 #if defined(FLAGOS_ACCEL_CUDA) || defined(USE_DCU) || \
+    defined(USE_GCU) || defined(USE_ILUVATAR) || \
     defined(USE_MACA) || defined(USE_MUSA) || defined(FLAGOS_ACCEL_PPU)
     auto& out = self;
     at::assert_no_internal_overlap(out);

@@ -14,11 +14,12 @@ def test_exp_preserves_float64_range_and_precision(overload):
             [0.3, 90.0, 700.0, -90.0],
             [1e-9, -700.0, -705.0, -746.0],
             [float("inf"), float("-inf"), float("nan"), 710.0],
+            [709.782712893384, 709.7827128933841, -745.0, -744.0],
         ],
         dtype=torch.float64,
     )
     reference = samples.exp()
-    cpu_backing = torch.full((3, 8), -17.0, dtype=samples.dtype)
+    cpu_backing = torch.full((samples.size(0), 8), -17.0, dtype=samples.dtype)
     cpu_backing[:, ::2] = samples
     backing = cpu_backing.to(device)
     operand = backing[:, ::2]
