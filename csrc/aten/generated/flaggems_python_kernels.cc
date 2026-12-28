@@ -3934,7 +3934,7 @@ at::Tensor MaskedScatterKernelPython(const at::Tensor & self, const at::Tensor &
 
 static TypedSourceSlot MaskedScatterInplaceFnSource("aten::masked_scatter_", "flag_gems.masked_scatter_", "6cab88bcf8ea35b59d01b065346ca836fe342c6a2e531b0b6d3a2bfd0a660de6", "{\"abi\": \"6cab88bcf8ea35b59d01b065346ca836fe342c6a2e531b0b6d3a2bfd0a660de6\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.masked_scatter_\", \"op\": \"aten::masked_scatter_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & MaskedScatterInplaceKernelPython(at::Tensor & self, const at::Tensor & mask, const at::Tensor & source) {
-#if defined(USE_GCU)
+#if defined(USE_GCU) || defined(USE_ILUVATAR)
   at::assert_no_internal_overlap(self);
   TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ requires a boolean mask");
   TORCH_CHECK(self.scalar_type() == source.scalar_type(), "masked_scatter_ requires matching dtypes");
@@ -3946,7 +3946,7 @@ at::Tensor & MaskedScatterInplaceKernelPython(at::Tensor & self, const at::Tenso
                 "Number of elements of source < number of ones in mask");
     if (!required) return self;
   }
-  // The GCU in-place kernel requires dense storage. Preserve the view identity.
+  // The in-place kernel requires dense storage. Preserve the view identity.
   if (!self.is_contiguous()) {
     return self.copy_(MaskedScatterKernelPython(self, expanded, source));
   }
@@ -5979,6 +5979,12 @@ at::Tensor SumKernelPython(const at::Tensor & self, ::std::optional<at::ScalarTy
     if (auto result = ::flagos::nvidia::TryOrderedReduction(
             self, std::nullopt, false, ::flagos::nvidia::Fp32Reduction::Sum); result.defined())
       return result;
+  }
+#endif
+#if defined(USE_ILUVATAR)
+  if (self.numel() && self.scalar_type() == at::kDouble &&
+      (!dtype || *dtype == at::kDouble)) {
+    return CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.sum_all", {self});
   }
 #endif
 #if defined(USE_KUNLUNXIN) || defined(USE_MUSA) || defined(USE_ILUVATAR)

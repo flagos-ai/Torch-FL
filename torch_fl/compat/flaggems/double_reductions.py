@@ -254,3 +254,19 @@ def vector_norm(x, axis, keepdim):
     if not keepdim:
         return out
     return out.reshape([1] * x.ndim) if flat else out.unsqueeze(axis)
+
+
+def sum_all(x):
+    # Bound the serial work per row while retaining binary64 between passes.
+    bits = x.contiguous().view(torch.long).reshape(-1)
+    while bits.numel() > 1:
+        width = min(bits.numel(), 128)
+        rows = triton.cdiv(bits.numel(), width)
+        if bits.numel() != rows * width:
+            padded = bits.new_zeros(rows * width)
+            padded[: bits.numel()].copy_(bits)
+            bits = padded
+        out = bits.new_empty(rows)
+        _rows[(triton.cdiv(rows, 64),)](bits, out, rows, width, "sum", 64)
+        bits = out
+    return bits.view(torch.double).reshape(()).clone()
