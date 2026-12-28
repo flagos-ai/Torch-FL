@@ -1028,3 +1028,58 @@ def test_hygon_fill_preserves_float64_bits(require_ops, source, value):
     torch.testing.assert_close(
         actual.cpu().view(torch.int64), expected.view(torch.int64), rtol=0, atol=0
     )
+
+
+_FLOATING_ROUTES = [(FP32, "Float"), (torch.float16, "Half"), (BF16, "BFloat16")]
+
+
+@pytest.mark.parametrize("dtype,route", _FLOATING_ROUTES)
+@pytest.mark.parametrize("layout", ["negative", "empty", "singleton", "transposed"])
+def test_neg_preserves_input(require_ops, layout, dtype, route):
+    require_ops(route, "neg")
+    sources = {
+        "negative": -values((5, 7)),
+        "empty": torch.empty((0, 7)),
+        "singleton": torch.tensor([3.5]),
+        "transposed": values((5, 7)).transpose(0, 1),
+    }
+    cpu = sources[layout].to(dtype)
+    source = cpu.to(DEVICE)
+    actual = source.neg()
+    assert actual is not source
+    if cpu.numel():
+        assert actual.data_ptr() != source.data_ptr()
+    assert_exact(actual, cpu.neg())
+    assert_exact(source, cpu)
+
+
+@pytest.mark.parametrize("dtype,route", _FLOATING_ROUTES)
+@pytest.mark.parametrize(
+    "op,left,right,transpose",
+    [
+        ("mm", (5, 7), (7, 3), False),
+        ("mm", (5, 7), (3, 7), True),
+        ("mm", (5, 0), (0, 3), False),
+        ("mm", (0, 7), (7, 3), False),
+        ("bmm", (2, 5, 7), (2, 7, 3), False),
+        ("bmm", (2, 5, 7), (2, 3, 7), True),
+        ("bmm", (2, 5, 0), (2, 0, 3), False),
+        ("bmm", (0, 5, 7), (0, 7, 3), False),
+    ],
+)
+def test_matrix_product(require_ops, op, left, right, transpose, dtype, route):
+    require_ops(route, op)
+    lhs, rhs = values(left, dtype), values(right, dtype)
+    if transpose:
+        rhs = rhs.transpose(-2, -1)
+    apply = getattr(torch, op)
+    x, y = (t.to(DEVICE).requires_grad_() for t in (lhs, rhs))
+    actual = apply(x, y)
+    assert_exact(actual, apply(lhs, rhs))
+    assert_exact(x.detach(), lhs)
+    assert_exact(y.detach(), rhs)
+    if lhs.numel() and rhs.numel():
+        grad = values(actual.shape, dtype)
+        dx, dy = torch.autograd.grad(actual, (x, y), grad.to(DEVICE))
+        assert_exact(dx, apply(grad, rhs.transpose(-2, -1)))
+        assert_exact(dy, apply(lhs.transpose(-2, -1), grad))

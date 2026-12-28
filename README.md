@@ -5,7 +5,7 @@
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.10.x-orange.svg)](https://pytorch.org/)
 [![CI](https://github.com/flagos-ai/Torch-FL/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/flagos-ai/Torch-FL/actions/workflows/ci.yml?query=branch%3Amain)
 
-**One PyTorch device type across 13 accelerator platforms.**
+**One PyTorch device type across 14 accelerator platforms.**
 
 [Install](docs/getting-started/installation.md) · [Quick Start](#quick-start) · [Hardware Support](#hardware-support) · [Native Hosts](#experimental-native-flaggems-hosts) · [Docs](docs/) · [简体中文](README_zh.md)
 
@@ -15,9 +15,9 @@ The **FlagOS device** (`flagos`) is a unified device abstraction provided by Fla
 
 With torch-fl, developers can use `device="flagos"` in standard PyTorch APIs across supported accelerators. FlagOS handles the underlying hardware differences, so the same PyTorch code runs without vendor-specific changes wherever the workload is supported.
 
-Supported platforms include NVIDIA, Huawei Ascend, MetaX, Hygon, T-Head PPU, Kunlunxin, Enflame, Moore Threads, TsingMicro, Iluvatar, Cambricon, Apple Silicon, and D-Robotics BPU. Support varies by platform. See [Hardware Support](#hardware-support) and the [Compatibility Matrix](docs/reference/compatibility.md).
+Supported platforms include NVIDIA, Huawei Ascend, MetaX, Hygon, T-Head PPU, Kunlunxin, Enflame, Moore Threads, TsingMicro, Iluvatar, Cambricon, Apple Silicon, D-Robotics BPU, and Biren. Support varies by platform. See [Hardware Support](#hardware-support) and the [Compatibility Matrix](docs/reference/compatibility.md).
 
-![One PyTorch device type across 13 platforms](docs/assets/flagos-device.svg)
+![One PyTorch device type across multiple platforms](docs/assets/flagos-device.svg)
 
 In eager mode, torch-fl [selects a route for each operator](docs/architecture/), so one model can use both FlagGems and vendor kernels.
 
@@ -70,6 +70,7 @@ See the [Compatibility Matrix](docs/reference/compatibility.md) for support and 
 | Iluvatar BI-V150 | FlagGems with native CoreX kernels | Eager | **Experimental** | [Iluvatar](docs/vendors/iluvatar/installation.md) |
 | Cambricon MLU | FlagGems with native CNNL kernels | Validation results pending | **Experimental** | — |
 | Apple Silicon (MPS) | Metal / MPSGraph | Selected eager operators | **Experimental** | [MPS](docs/vendors/mps/installation.md) |
+| Biren | SUPA and suBLAS | `neg`, `mm` and `bmm` with FP32 computation | **Experimental** | [Biren](docs/vendors/biren/installation.md) |
 
 **Status definitions:**
 
@@ -161,6 +162,7 @@ Native Host compiles the launch code for supported FlagGems kernels when you bui
 - [TsingMicro](docs/vendors/tsingmicro/installation.md)
 - [Iluvatar BI-V150](docs/vendors/iluvatar/installation.md)
 - [Apple Silicon (MPS)](docs/vendors/mps/installation.md)
+- [Biren](docs/vendors/biren/installation.md)
 
 ### Development
 

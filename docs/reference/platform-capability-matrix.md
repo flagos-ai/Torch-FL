@@ -1,9 +1,9 @@
 # Platform capability matrix
 
-The twelve `FLAGOS_ACCELERATOR` values, what each is, and what it actually
+The fourteen `FLAGOS_ACCELERATOR` values, what each is, and what it actually
 supports. The tree layout made this "obvious" to maintainers but hid the
 asymmetries — PPU is Python-only, TsingMicro's Python compat is a Qwen-Image-2.1
-rope shim only, `soft_lowp` is aten-only, and CI covers ten of the thirteen — so
+rope shim only, `soft_lowp` is aten-only, and CI covers ten of the fourteen — so
 this page is the authoritative answer.
 
 The directory inventory at the end is machine-checked by
@@ -27,6 +27,7 @@ when a platform gains or loses one.
 | `iluvatar` | FlagGems-primary + native vendor kernels | `iluvatar` | `iluvatar` (FlagGems register + ixdnn/ixblas native kernels) | — (no dir) | 2045 | yes |
 | `apple` | vendor-native (Metal / MPSGraph) | `apple` | `apple` (MPSGraph-first: 37 native routes) | `apple` (stream/event only) | 2045 | yes |
 | `cambricon` | vendor-native (cnrt runtime; FlagGems-primary, CNNL kernels pending) | `cambricon` | `cambricon` (FlagGems register only; CNNL kernels pending) | `cambricon` | 2045 | no |
+| `biren` | vendor-native (SUPA and suBLAS) | `biren` | `biren` (FP32 suBLAS: `neg`, `mm`, `bmm` only) | — (no dir) | 2045 | no |
 
 Column notes:
 
@@ -60,7 +61,7 @@ toolkit) and adds `dcu/` for its DTK-core ABI shim; `ppu` reuses `cuda` too.
   the ops FlagGems does not cover.
 - **conf routes** is the number of `op = backend` entries in
   `torch_fl/configs/backends_<platform>.conf`. The generated vendor set has
-  2042 entries, including five additional Ascend aliases that remain `none` on
+  2045 entries, including five additional Ascend aliases that remain `none` on
   other vendors. NVIDIA retains its 2034-entry base set and TsingMicro its
   81-entry selection. These totals include `none`; they do not measure native
   operator coverage.
@@ -154,7 +155,9 @@ actually selected after checking the SDK.
   `corex4.5.0`. The native kernel cohort is **not yet hardware-revalidated**: the
   ixdnn/ixblas path has a proven end-to-end conv2d result (bit-for-bit vs CPU on
   BI-V150) but the full cohort has not been re-measured.
-- **CI covers 10 of 13**: TsingMicro, BPU and Cambricon have no
+- **Biren** (SUPA) uses FP32 suBLAS for `neg`, `mm`, and `bmm`. FP16 and BF16
+  inputs and outputs use device-side conversion. All other routes are `none`.
+- **CI covers 10 of 14**: TsingMicro, BPU, Cambricon and Biren have no
   `.github/configs/` entry. Cambricon's platform is complete and builds, but no
   runner carries its hardware yet, so the lane is retired and `pypi_lane` is
   empty — a release job reads its runner label and image from that config file,
@@ -187,6 +190,6 @@ actually selected after checking the SDK.
 Authoritative membership of the three per-platform trees. Machine-checked
 against `os.listdir` by `tests/unit/test_platform_capability_matrix.py`.
 
-- `csrc/runtime/accelerator/`: apple, ascend, bpu, cambricon, enflame, hygon, iluvatar, kunlunxin, metax, mthreads, nvidia, tsingmicro
-- `csrc/aten/backends/`: apple, ascend, bpu, cambricon, enflame, flagos, hygon, iluvatar, kunlunxin, metax, mthreads, soft_lowp, tsingmicro
+- `csrc/runtime/accelerator/`: apple, ascend, biren, bpu, cambricon, enflame, hygon, iluvatar, kunlunxin, metax, mthreads, nvidia, tsingmicro
+- `csrc/aten/backends/`: apple, ascend, biren, bpu, cambricon, enflame, flagos, hygon, iluvatar, kunlunxin, metax, mthreads, soft_lowp, tsingmicro
 - `torch_fl/accelerator/`: apple, ascend, bpu, cambricon, enflame, hygon, iluvatar, kunlunxin, metax, mthreads, nvidia, thead, tsingmicro

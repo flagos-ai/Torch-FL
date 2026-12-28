@@ -78,6 +78,8 @@ elseif(FLAGOS_ACCELERATOR STREQUAL "kunlunxin")
   target_include_directories(${LIBRARY_NAME} PRIVATE "${XPU_ROOT}/include")
   target_link_directories(${LIBRARY_NAME} PRIVATE "${XPU_LIB_DIR}")
   target_link_libraries(${LIBRARY_NAME} PRIVATE xpurt)
+elseif(_flagos_is_biren)
+  target_compile_definitions(${LIBRARY_NAME} PRIVATE USE_BIREN=1)
 elseif(FLAGOS_ACCELERATOR STREQUAL "cambricon")
   # module.cc's _get_cambricon_current_raw_stream is how Triton's mlu driver
   # learns which cnrt queue to launch on: it reads

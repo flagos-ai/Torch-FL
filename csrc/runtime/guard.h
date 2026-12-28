@@ -39,6 +39,9 @@
 #if !defined(USE_CAMBRICON) && defined(FLAGOS_ACCEL_CAMBRICON)
 #define USE_CAMBRICON 1
 #endif
+#if !defined(USE_BIREN) && defined(FLAGOS_ACCEL_BIREN)
+#define USE_BIREN 1
+#endif
 #if !defined(USE_GCU) && defined(FLAGOS_ACCEL_GCU)
 #define USE_GCU 1
 #endif
@@ -61,7 +64,8 @@
 #endif
 
 #if defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || \
-    defined(USE_CUDA) || defined(USE_MACA) || defined(USE_DCU) || defined(USE_MUSA)
+    defined(USE_CUDA) || defined(USE_MACA) || defined(USE_DCU) || defined(USE_MUSA) || \
+    defined(USE_BIREN)
 #define FLAGOS_GUARD_HAS_OWNED_STREAM 1
 #include <c10/core/DeviceGuard.h>
 #include "runtime/allocator/caching_device_allocator.h"

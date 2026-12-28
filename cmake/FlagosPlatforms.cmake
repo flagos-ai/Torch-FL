@@ -150,7 +150,7 @@ string(JSON FLAGOS_PLATFORM_VENDOR GET "${_flagos_platforms}"
 # passes the table id -- and it compared an unquoted string (`STREQUAL
 # _vendor_dir`), which is the literal "_vendor_dir" and never a key, so the
 # filter excluded nothing and an apple build compiled every vendor's .cc.
-set(FLAGOS_ATEN_VENDOR_DIRS ascend;enflame;gcu;hygon;iluvatar;kunlunxin;mthreads;apple;tsingmicro;bpu;musa)
+set(FLAGOS_ATEN_VENDOR_DIRS ascend;biren;enflame;gcu;hygon;iluvatar;kunlunxin;mthreads;apple;tsingmicro;bpu;musa)
 
 # The aten/backends trees this platform's own op wrappers live in. Not always a
 # name the build was given: a row whose kernels are another platform's names

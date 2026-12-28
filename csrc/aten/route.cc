@@ -59,6 +59,8 @@ std::string DefaultConfigPath() {
       platform = "apple";
 #elif defined(USE_CAMBRICON)
       platform = "cambricon";
+#elif defined(USE_BIREN)
+      platform = "biren";
 #endif
       if (platform) {
         // dir is <prefix>/torch_fl/lib, configs are at <prefix>/torch_fl/configs/
@@ -131,6 +133,7 @@ constexpr BackendInfo kBackends[] = {
     {Backend::kNvidia, "nvidia", "vendor"},
     {Backend::kHygon, "hygon", "vendor"},
     {Backend::kThead, "thead", "vendor"},
+    {Backend::kBiren, "biren", "vendor"},
     {Backend::kNone, "none", nullptr},
 };
 static_assert([] {

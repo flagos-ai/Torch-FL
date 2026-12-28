@@ -324,8 +324,9 @@ def reset_peak_memory_stats(device=None):
 class Stream(torch.cuda.Stream):
     """Create a stream for the wheel's device runtime.
 
-    On Hygon, MetaX and MUSA, the public constructor returns a ``torch.Stream`` backed
-    by the PrivateUse1 guard for use with APIs such as ``Tensor.record_stream``.
+    On Biren, Hygon, MetaX and MUSA, the public constructor returns a
+    ``torch.Stream`` backed by the PrivateUse1 guard for use with APIs such as
+    ``Tensor.record_stream``.
     """
 
     def __new__(cls, device=None, priority=0, **kwargs):
@@ -334,7 +335,7 @@ class Stream(torch.cuda.Stream):
             and not kwargs
             and (
                 (
-                    _platform() in {"dcu", "metax", "musa"}
+                    _platform() in {"biren", "dcu", "metax", "musa"}
                     and hasattr(_C, "_get_native_current_raw_stream")
                 )
                 or (_platform() == "bpu" and hasattr(_C, "_get_current_raw_stream"))
@@ -593,7 +594,7 @@ class Event(torch.cuda.Event):
         if platform == "cuda" and native_event:
             return torch.Event(device="flagos", enable_timing=enable_timing)
         if not _has_cuda_runtime():
-            if platform == "musa" and native_event:
+            if platform in {"biren", "musa"} and native_event:
                 return torch.Event(device="flagos", enable_timing=enable_timing)
             # One spelling of the host-clock fallback for the arms below, so they
             # differ only in which vendor class they try first.

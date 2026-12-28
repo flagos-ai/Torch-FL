@@ -161,6 +161,10 @@ def test_the_kernel_filter_reads_the_tree_the_table_names():
         "the filter needs the platform's own trees, resolved once"
     )
     assert "IN_LIST FLAGOS_PLATFORM_ATEN_DIRS" in filter_
+    vendor_dirs = re.search(r"set\(FLAGOS_ATEN_VENDOR_DIRS\s+([^)]+)\)", platforms)
+    assert vendor_dirs and "biren" in vendor_dirs.group(1).split(";"), (
+        "Biren suBLAS sources must be excluded for runtime-only and other vendor builds"
+    )
     assert 'string(REPLACE ";" "|"' in filter_, (
         "the off arm must turn the list into an alternation"
     )

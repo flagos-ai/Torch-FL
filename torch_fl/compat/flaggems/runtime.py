@@ -144,6 +144,13 @@ def configure_vendor(accelerator: str, flagos) -> None:
     if accelerator == "apple":
         return
 
+    # --- Biren branch ---
+    # Like apple, biren has no FlagGems setup: no GEMS_VENDOR to name and no
+    # shim to install. Keyed on the build accelerator so a runtime probe cannot
+    # claim it for CUDA or send it to the Ascend fallback.
+    if accelerator == "biren":
+        return
+
     # --- Moore Threads MUSA branch ---
     if accelerator == "mthreads":
         _env.set_foreign("GEMS_VENDOR", "mthreads")
