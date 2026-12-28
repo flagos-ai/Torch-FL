@@ -602,6 +602,11 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "Caching device allocator. Set 0 to hand every allocation straight to "
         "the vendor runtime",
     ),
+    "FLAGOS_EXPANDABLE_SEGMENTS": (
+        SCOPE_RUNTIME,
+        "1 (on)",
+        "NVIDIA CUDA VMM expandable segments in the caching allocator. Set 0 to disable",
+    ),
     "FLAGOS_DISABLE_CPU_FALLBACK": (
         SCOPE_RUNTIME,
         "0 (off)",

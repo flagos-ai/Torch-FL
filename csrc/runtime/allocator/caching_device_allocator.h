@@ -98,11 +98,19 @@ class FLAGOS_EXPORT CachingDeviceAllocator final : public at::Allocator {
     std::unordered_set<Block*> active_blocks;
     // Events waiting to be processed: (event, block)
     std::deque<std::pair<Event_t, Block*>> outstanding_events;
+    // Per-stream event queues prevent a pending event on one stream (e.g. NCCL)
+    // from head-of-line blocking completed frees on other streams.
+    std::unordered_map<Stream_t, std::deque<std::pair<Event_t, Block*>>> stream_events;
+#if defined(FLAGOS_ACCEL_CUDA)
+    std::unordered_map<Stream_t, std::unique_ptr<ExpandableSegment>> expandable_segments;
+    std::vector<std::unique_ptr<ExpandableSegment>> retired_expandable_segments;
+#endif
     AllocatorStats stats;
     std::unordered_map<uint64_t, std::unique_ptr<GraphPool>> graph_pools;
     size_t captures_underway{0};
 
     DeviceState() = default;
+    ~DeviceState();
   };
 
   // Allocate a block from the cache or device.
@@ -134,6 +142,7 @@ class FLAGOS_EXPORT CachingDeviceAllocator final : public at::Allocator {
 
   // Process completed events and return blocks to the pool.
   void process_events(DeviceState& state);
+  bool drain_pending_events(DeviceState& state);
 
   // Static deleter function for DataPtr. Receives the Block* directly as the
   // DataPtr context (set at allocation), so no ptr->block lookup is needed.
