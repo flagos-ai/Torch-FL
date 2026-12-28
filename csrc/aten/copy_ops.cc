@@ -1117,6 +1117,13 @@ at::Tensor _copy_from(
   }
 #endif
 
+  // A raw H2D copy uses the source byte count. Validate the broadcast before
+  // touching the destination, then let contiguous() pack the expanded view.
+  if (self.is_cpu() && dst.is_privateuseone() && !self.sizes().equals(dst.sizes())) {
+    return at::native::flagos::_copy_from(
+        self.expand(dst.sizes()), dst, non_blocking);
+  }
+
   // Cross-device copies: ensure contiguous src, then memcpy.
   // For non-contiguous dst, copy into a contiguous temp on dst's device,
   // then use the boxing path to scatter into dst with proper strides.
