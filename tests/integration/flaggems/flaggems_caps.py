@@ -212,7 +212,8 @@ EXPECTED_FLAGGEMS_ROUTES: dict[str, int] = {
     # now expresses at run time instead. `add.Scalar` stays on `none` -- FlagGems
     # 5.4.0 ships no kernel for that overload.
     # Exclude recursive eigvals and invalid LDL factors on the RC wheel.
-    "iluvatar": 579,
+    # The native zeros_like factory honors explicit output memory formats.
+    "iluvatar": 578,
     # The P800 survey excludes recursive eigvals and invalid LDL factors.
     # See KUNLUNXIN_FLAGGEMS_MEASURED for the admission criteria.
     "kunlunxin": 257,
