@@ -1203,7 +1203,30 @@ This step's `_s600_runtime_stats()`: `ntasks=900`, `task_evictions=402`,
 - L128/L256 are still mainly determined by softmax long columns (awaiting vpu) and attention qk/pv
   (can use multi-core bmm); for L16 the next items are mainly attention ~90ms + tae 56ms.
 
-## 6.36 compiled prefill goes through Qwen3PrefillExecutor (bb18c6d)
+## 6.36 Compiled prefill: opt-in static graph only
+
+Set `FLAGOS_S600_PREFILL_EXEC=1` **before compilation** to try the specialized
+executor. The default is ordinary FX execution. The only admitted program is
+the cache-free, batch-one, 16-token Qwen3-0.6B trace described below. A graph
+size threshold does not prove that replacing it preserves its outputs.
+
+To reproduce the signature, use torch 2.10.0 and Transformers 5.27.1 on S600.
+Load the fp16 checkpoint in eval mode on `flagos:0`. Under `torch.no_grad()`,
+compile the model with `dynamic=False, fullgraph=True` and call it with
+`input_ids` (contiguous int64 `[1,16]`), `past_key_values=None`, `use_cache=True`.
+In the backend, `_prefill_signature(gm, example_inputs)` fingerprints the FX
+program including its return expression and all input shapes, dtypes, devices
+and layouts. The validated graph has 312 inputs and returns 28 pairs of
+values then keys, followed by logits. New FX formatting can disable the
+optimization. Do not update the signature on a mismatch without checking the
+graph and comparing its outputs against the original model on hardware.
+
+Each entry owns an executor, resets its cache per prompt and snapshots the
+outputs. Replaced parameters, mutated weights/buffers, unversioned inputs,
+grad-requiring execution and supplied caches stay on the graph path. A new
+operation such as `logits + 1` changes the program and must not be dropped.
+
+### Historical prototype measurements (bb18c6d; not current defaults)
 
 - `s600_compile.s600_backend` recognizes the full prefill graph (node>1500 and
   placeholder>300; decode fragment graphs do not match) and **dispatches directly to
@@ -1243,7 +1266,7 @@ This step's `_s600_runtime_stats()`: `ntasks=900`, `task_evictions=402`,
   * `FLAGOS_S600_BATCH_CORES=4`
   * `FLAGOS_S600_RUNTIME_RESET=1`
   * `FLAGOS_S600_PREFILL_OWN=1`, `FLAGOS_S600_PREFILL_MULTI=0`
-  * `FLAGOS_S600_PREFILL_EXEC=1` (eligible cache-free 16-token prompts only;
+  * `FLAGOS_S600_PREFILL_EXEC=0` (opt in only for the validated static graph;
     each compiled entry owns its executor, resets per prompt and snapshots
     outputs. Continuations with supplied KV tensors run through the graph.)
   * `FLAGOS_S600_ASYNC=0` (decode sync path; runtime in-flight cap 56/ctx)
@@ -1251,7 +1274,7 @@ This step's `_s600_runtime_stats()`: `ntasks=900`, `task_evictions=402`,
 - **Known limits**: f16 rope bit-exact; own rmsnorm 1-ulp; qknorm rows=16 near-zero
   1-ulp; L2048 static KV `[28,16,2048,128]`×2=470MB → ENV; L128/256 long-column
   softmax slow path (awaiting vpu); multi prefill bmm only worthwhile for whole-block large M;
-  compiled decode still uses old graph (prefill goes through executor); `s600_lower`
+  compiled decode and default prefill use the graph; `s600_lower`
   889-task schema canonicalization not wired.
 - **decode wrapper analysis** (candidate optimizations, not changed yet):
   * silu: `SiluMulOwn` does at::empty output + possible pad, `StreamSync`,

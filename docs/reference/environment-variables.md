@@ -289,6 +289,12 @@ that host and its cache. See the
 | `FLAGOS_BPU_X86_EMULATOR` | Runtime | Unset | BPU x86_64 emulator binary. Useful because the distro `box64` is usually too old for hbdk4, or the user has one that is not in `PATH` |
 | `FLAGOS_BPU_X86_STUBS` | Runtime | `<x86 python prefix>/../stubs` | Directory of import-only stand-ins for numba and torch, which hbdk4's ONNX entry point imports unconditionally |
 
+### S600 compiled prefill
+
+| Variable | Scope | Default | Purpose |
+|----------|-------|---------|---------|
+| `FLAGOS_S600_PREFILL_EXEC` | Runtime | `0` (off) | Set to `1` before compilation to opt into the static Qwen3-0.6B prefill executor. Only the validated cache-free 16-token graph is eligible. A changed graph, parameter or buffer runs through FX instead. |
+
 ### S600 A3 decode
 
 The A3 decode pipeline (`FLAGOS_S600_A3=1`, Qwen3-0.6B on the S600 BPU) is

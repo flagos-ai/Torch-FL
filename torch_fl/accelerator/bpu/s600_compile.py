@@ -30,6 +30,7 @@ This is the first cut of the self-developed S600 compile backend:
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import os
 import threading
@@ -729,11 +730,24 @@ def _put(tree, path, value):
     cur[path[-1]] = value
 
 
-def _is_full_prefill_graph(gm) -> bool:
-    if os.environ.get("FLAGOS_S600_PREFILL_EXEC", "1") in ("", "0"):
-        return False
-    nodes = list(gm.graph.nodes)
-    return len(nodes) > 1500 and sum(1 for n in nodes if n.op == "placeholder") > 300
+# One reviewed, static, cache-free Qwen3-0.6B program, not a family of graphs.
+# See s600_compile_plan.md §6.36 for the capture and validation procedure.
+_QWEN3_PREFILL_SIGNATURE = (
+    "e7faa628366622a50a2ce1e7f8f5d1f16e7737e46c58383065c190f8d1957c83"
+)
+
+
+def _prefill_signature(gm, inputs):
+    """Include operations, literals, edges, the return pytree and the input ABI.
+
+    Graph size, placeholder names and even the final logits producer cannot
+    establish equivalence. Regenerate the FX source from the live graph; a
+    different trace (including a change in FX formatting) must fail closed.
+    Tensor *values* are not constants here: guard the bindings separately.
+    """
+    src = gm.graph.python_code(root_module="self").src
+    specs = tuple((tuple(t.shape), t.dtype, t.device, t.layout) for t in inputs)
+    return hashlib.sha256((src + repr(specs)).encode()).hexdigest()
 
 
 def _is_cache_placeholder_name(name: str) -> bool:
@@ -846,12 +860,31 @@ def _build_prefill_proxy(gm, example_inputs):
 
 
 def _make_prefill_entry(gm, example_inputs):
+    if not all(
+        isinstance(t, torch.Tensor) and t.is_contiguous() for t in example_inputs
+    ):
+        return None
+    if _prefill_signature(gm, example_inputs) != _QWEN3_PREFILL_SIGNATURE:
+        return None
     built = _build_prefill_proxy(gm, example_inputs)
     if built is None:
         return None
     proxy, ids_idx = built
     if proxy.config.num_attention_heads != 2 * proxy.config.num_key_value_heads:
         return None
+
+    # The executor captures parameters and precomputes tables from buffers.
+    # Snapshot every non-ID binding, not Dynamo's mutable example_inputs list.
+    # An inference tensor has no version counter to protect those tables.
+    bindings = []
+    for index, tensor in enumerate(example_inputs):
+        if index == ids_idx:
+            continue
+        if tensor.is_inference():
+            return None
+        bindings.append((index, tensor, tensor._version))
+    ids_device = example_inputs[ids_idx].device
+    ids_dtype = example_inputs[ids_idx].dtype
     from .s600_prefill import Qwen3PrefillExecutor
 
     # Each compiled entry owns its executor and KV cache: a module-level
@@ -860,14 +893,27 @@ def _make_prefill_entry(gm, example_inputs):
     lock = threading.Lock()
 
     def prefill_forward(*args, **kwargs):
-        if kwargs or len(args) != len(example_inputs):
+        if kwargs or len(args) != len(bindings) + 1:
             return gm.forward(*args, **kwargs)
         ids = args[ids_idx]
-        if ids.ndim != 2 or ids.shape[0] != 1 or ids.shape[1] != 16:
+        if (
+            not isinstance(ids, torch.Tensor)
+            or ids.shape != (1, 16)
+            or ids.device != ids_device
+            or ids.dtype != ids_dtype
+            or not ids.is_contiguous()
+        ):
             return gm.forward(*args)
         # The executor reuses both logits and KV storage. A contiguous view can
         # still alias those buffers; return snapshots before allowing reuse.
         with lock:
+            if any(
+                args[i] is not tensor
+                or tensor._version != version
+                or (torch.is_grad_enabled() and tensor.requires_grad)
+                for i, tensor, version in bindings
+            ):
+                return gm.forward(*args)
             ex.prefill(ids, reset=True, full_logits=True)
             outs = []
             for lay in range(ex.n_layers):
@@ -889,7 +935,7 @@ def s600_backend(gm: torch.fx.GraphModule, example_inputs) -> Any:
     """
     verbose = os.environ.get("FLAGOS_S600_COMPILE_DEBUG", "0") not in ("", "0")
     fusion = os.environ.get("FLAGOS_S600_FUSION", "1") not in ("", "0")
-    if _is_full_prefill_graph(gm):
+    if os.environ.get("FLAGOS_S600_PREFILL_EXEC") == "1":
         try:
             entry = _make_prefill_entry(gm, example_inputs)
             if entry is not None:

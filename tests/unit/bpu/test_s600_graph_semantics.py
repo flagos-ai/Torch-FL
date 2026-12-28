@@ -379,7 +379,8 @@ class _FakePrefillExecutor:
                 first - layer
             )
         self.position += length
-        self.last_logits16.fill_(first)
+        hidden = self.model.model.embed_tokens(ids)
+        self.last_logits16.copy_(F.linear(hidden, self.model.lm_head.weight)[0])
         self.calls.append((ids.clone(), reset, full_logits))
         return int(ids[0, -1].item())
 
@@ -396,13 +397,13 @@ def fake_prefill(monkeypatch):
     return _FakePrefillExecutor
 
 
-def _prefill_graph(*, with_cache=False, extra_tensor=False):
+def _prefill_graph(*, with_cache=False, extra_tensor=False, postprocess=False):
     hidden, vocab, head_dim, n_heads, n_kv, inter = 8, 16, 4, 2, 1, 16
     specs = [
         ("l_input_ids_", torch.zeros((1, 16), dtype=torch.long)),
         (
             "l_args_0_modules_model_modules_embed_tokens_parameters_weight_",
-            torch.randn(vocab, hidden),
+            torch.arange(1, vocab + 1).float()[:, None].repeat(1, hidden),
         ),
         (
             "l_args_0_modules_model_modules_layers_modules_0_modules_self_attn_modules_q_proj_parameters_weight_",
@@ -433,11 +434,97 @@ def _prefill_graph(*, with_cache=False, extra_tensor=False):
 
     graph = torch.fx.Graph()
     nodes = [graph.placeholder(name) for name, _ in specs]
-    graph.output(nodes[0])
+    ids, weight = nodes[:2]
+    first = graph.call_method("mean", (graph.call_method("float", (ids,)),))
+    values = graph.call_method("expand", (first, 1, n_kv, 16, head_dim))
+    keys = graph.call_method("clone", (values,))
+    embed = graph.call_function(F.embedding, (ids, weight))
+    logits = graph.call_function(F.linear, (embed, weight))
+    if postprocess:
+        logits = graph.call_function(torch.add, (logits, 1))
+    graph.output((values, keys, logits))
     gm = torch.fx.GraphModule({}, graph)
     example_inputs = [value for _, value in specs]
     ids_idx = 0
     return gm, example_inputs, ids_idx
+
+
+@pytest.fixture
+def approved_prefill(fake_prefill, monkeypatch):
+    # Admit the small reference program, not arbitrary programs. Exercise the
+    # real signature comparison, including the output nodes and their order.
+    compile_mod, _ = _load_s600_modules()
+    gm, inputs, _ = _prefill_graph()
+    monkeypatch.setattr(
+        compile_mod,
+        "_QWEN3_PREFILL_SIGNATURE",
+        compile_mod._prefill_signature(gm, inputs),
+    )
+    monkeypatch.setenv("FLAGOS_S600_PREFILL_EXEC", "1")
+    monkeypatch.setenv("FLAGOS_S600_LOWER", "0")
+    return compile_mod
+
+
+@pytest.mark.parametrize("setting", [None, "0", "", "false", "invalid"])
+def test_prefill_requires_explicit_opt_in(
+    approved_prefill, fake_prefill, monkeypatch, setting
+):
+    if setting is None:
+        monkeypatch.delenv("FLAGOS_S600_PREFILL_EXEC")
+    else:
+        monkeypatch.setenv("FLAGOS_S600_PREFILL_EXEC", setting)
+    gm, inputs, _ = _prefill_graph()
+    expected = gm.forward(*inputs)
+    entry = approved_prefill.s600_backend(gm, inputs)
+    torch.testing.assert_close(entry(*inputs), expected)
+    assert not fake_prefill.instances
+
+
+@pytest.mark.parametrize("change", ["logits_plus_one", "reordered", "nested"])
+def test_prefill_preserves_graph_outputs(approved_prefill, fake_prefill, change):
+    gm, inputs, _ = _prefill_graph(postprocess=change == "logits_plus_one")
+    output = next(n for n in gm.graph.nodes if n.op == "output")
+    v, k, logits = output.args[0]
+    if change == "reordered":
+        output.args = ((k, v, logits),)
+    elif change == "nested":
+        output.args = (((v, k), logits),)
+    gm.recompile()
+    expected = gm.forward(*inputs)
+    entry = approved_prefill.s600_backend(gm, inputs)
+    actual = entry(*inputs)
+    assert isinstance(actual, tuple) and len(actual) == len(expected)
+    torch.testing.assert_close(actual, expected)
+    assert not fake_prefill.instances
+
+
+def test_prefill_rechecks_captured_weights(approved_prefill, fake_prefill):
+    gm, inputs, _ = _prefill_graph()
+    original = inputs[1]
+    entry = approved_prefill.s600_backend(gm, inputs)
+    initial = entry(*inputs)
+    torch.testing.assert_close(initial, gm.forward(*inputs))
+    (executor,) = fake_prefill.instances
+    assert len(executor.calls) == 1
+
+    # Even the list passed to the backend can be reused with new tensors.
+    inputs[1] = torch.full_like(original, 2)
+    replaced = entry(*inputs)
+    torch.testing.assert_close(replaced, gm.forward(*inputs))
+    assert not torch.equal(initial[-1], replaced[-1])
+    inputs[1] = original
+    original.zero_()
+    torch.testing.assert_close(entry(*inputs), gm.forward(*inputs))
+    assert len(executor.calls) == 1
+
+
+def test_prefill_declines_unversioned_weights(approved_prefill, fake_prefill):
+    gm, inputs, _ = _prefill_graph()
+    with torch.inference_mode():
+        inputs[1] = inputs[1].clone()
+    entry = approved_prefill.s600_backend(gm, inputs)
+    torch.testing.assert_close(entry(*inputs), gm.forward(*inputs))
+    assert not fake_prefill.instances
 
 
 def test_prefill_declines_cached_and_unsupported_graphs(fake_prefill):
@@ -453,8 +540,10 @@ def test_prefill_declines_cached_and_unsupported_graphs(fake_prefill):
     assert fake_prefill.instances == []
 
 
-def test_prefill_entries_own_their_cache_and_reset_per_call(fake_prefill):
-    compile_mod, _ = _load_s600_modules()
+def test_prefill_entries_own_their_cache_and_reset_per_call(
+    fake_prefill, approved_prefill
+):
+    compile_mod = approved_prefill
     gm_a, inputs_a, ids_idx = _prefill_graph()
     gm_b, inputs_b, _ = _prefill_graph()
     entry_a = compile_mod._make_prefill_entry(gm_a, inputs_a)
@@ -487,7 +576,7 @@ def test_prefill_entries_own_their_cache_and_reset_per_call(fake_prefill):
 
 def test_cached_graph_runs_original_fx_and_uses_supplied_kv(fake_prefill, monkeypatch):
     compile_mod, _ = _load_s600_modules()
-    monkeypatch.setattr(compile_mod, "_is_full_prefill_graph", lambda gm: True)
+    monkeypatch.setenv("FLAGOS_S600_PREFILL_EXEC", "1")
     monkeypatch.setenv("FLAGOS_S600_LOWER", "0")
     monkeypatch.setenv("FLAGOS_S600_FUSION", "0")
 
@@ -514,13 +603,11 @@ def test_cached_graph_runs_original_fx_and_uses_supplied_kv(fake_prefill, monkey
 
 
 def test_interleaved_prompts_preserve_logits_and_supplied_cache(
-    fake_prefill, monkeypatch
+    approved_prefill,
 ):
-    compile_mod, _ = _load_s600_modules()
+    compile_mod = approved_prefill
     gm, example, _ = _prefill_graph()
     prefill = compile_mod._make_prefill_entry(gm, example)
-    monkeypatch.setattr(compile_mod, "_is_full_prefill_graph", lambda gm: True)
-    monkeypatch.setenv("FLAGOS_S600_LOWER", "0")
 
     def continuation(input_ids, past_values, past_keys):
         keys = past_keys + input_ids

@@ -712,6 +712,12 @@ VARIABLES: dict[str, tuple[str, str, str]] = {
         "Directory of import-only stand-ins for numba and torch, which hbdk4's "
         "ONNX entry point imports unconditionally",
     ),
+    "FLAGOS_S600_PREFILL_EXEC": (
+        SCOPE_RUNTIME,
+        "0 (off)",
+        "Set to 1 before compilation to opt into the static S600 Qwen3-0.6B "
+        "prefill executor for the validated cache-free 16-token graph only",
+    ),
     # --- S600 A3 decode (docs/vendors/bpu/s600_a3_decode.md) ---------------
     "FLAGOS_S600_A3": (
         SCOPE_RUNTIME,
