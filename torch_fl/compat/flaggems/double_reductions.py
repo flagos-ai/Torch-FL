@@ -173,6 +173,8 @@ def _broadcast(x, ref, out, n, width, OP: tl.constexpr, BLOCK: tl.constexpr):
         r = _pack(1023 + 2 * (ea - eb) + high, (square << 3) >> high)
         r = tl.where(ma == 0, 0, r)
     else:
+        if OP == "reciprocal":
+            a = tl.full((BLOCK,), 0x3FF0000000000000, tl.int64)
         ea, ma = _normalized(a)
         eb, mb = _normalized(b)
         lower = tl.where(ma < mb, 1, 0)
@@ -184,8 +186,22 @@ def _broadcast(x, ref, out, n, width, OP: tl.constexpr, BLOCK: tl.constexpr):
             rem = tl.where(rem >= mb, rem - mb, rem) << 1
         r = _pack(1023 + ea - eb - lower, q | tl.where(rem != 0, 1, 0))
         r = tl.where(ma == 0, 0, r)
-        r = tl.where(b >= 0x7FF0000000000000, 0x7FF8000000000000, r)
+        if OP == "reciprocal":
+            mag = b & 0x7FFFFFFFFFFFFFFF
+            inf: tl.constexpr = 0x7FF0000000000000
+            r = tl.where(mag == 0, inf, tl.where(mag == inf, 0, r))
+            r = tl.where(mag > inf, b, r | (b & -9223372036854775808))
+        else:
+            r = tl.where(b >= 0x7FF0000000000000, 0x7FF8000000000000, r)
     tl.store(out + i, r, i < n)
+
+
+def reciprocal(x):
+    bits = x.contiguous().view(torch.long)
+    out = torch.empty_like(bits)
+    n = bits.numel()
+    _broadcast[(triton.cdiv(n, 128),)](bits, bits, out, n, 1, "reciprocal", 128)
+    return out.view(torch.double)
 
 
 @triton.jit

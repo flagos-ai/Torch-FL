@@ -918,6 +918,8 @@ def test_bmm_preserves_strided_operands_and_out():
         pytest.param((0, 5, 7), (1, 4, 7), "forced", id="empty-batch"),
         pytest.param((2, 0, 7), (2, 4, 7), "forced", id="empty-points"),
         pytest.param((2, 5, 0), (2, 4, 0), "forced", id="empty-features"),
+        pytest.param((2, 1, 5, 0), (1, 3, 4, 0), "default", id="empty-broadcast"),
+        pytest.param((2, 5, 7), (1, 0, 7), "disabled", id="empty-right"),
     ],
 )
 def test_cdist_batched_compute_modes(lhs_shape, rhs_shape, mode):
@@ -1534,6 +1536,21 @@ def test_small_mm_reuses_shape_bucket(dtype):
         actual = torch.mm(left.to(device), right.to(device))
         assert actual.device == device
         torch.testing.assert_close(actual.cpu(), left @ right, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("inplace", [False, True])
+def test_double_reciprocal_strided(inplace):
+    host = torch.tensor(
+        [8.0, 3.0, -0.0, 1e-250, -1e200, float("inf")], dtype=torch.double
+    ).reshape(2, 3)
+    source = host.to("flagos:0").T
+    result = source.reciprocal_() if inplace else source.reciprocal()
+    assert result.device == source.device
+    assert (result is source) == inplace
+    expected = host.T.reciprocal()
+    torch.testing.assert_close(result.cpu(), expected, rtol=1e-15, atol=0)
+    torch.testing.assert_close(result.cpu().signbit(), expected.signbit())
 
 
 @pytest.mark.anyplatform

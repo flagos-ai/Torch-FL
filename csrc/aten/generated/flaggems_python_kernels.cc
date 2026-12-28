@@ -118,6 +118,21 @@ at::Tensor PrivCdistBackwardKernelPython(const at::Tensor & grad, const at::Tens
 
 static TypedSourceSlot PrivCdistForwardFnSource("aten::_cdist_forward", "flag_gems._cdist_forward", "73456f1253fe5d816e31dc8692c063ab1e5e1782266a69b6a2a1bc839bcae3fb", "{\"abi\": \"73456f1253fe5d816e31dc8692c063ab1e5e1782266a69b6a2a1bc839bcae3fb\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"double\"}, {\"keyword\": null, \"type\": \"::std::optional<int64_t>\"}], \"host\": \"flag_gems._cdist_forward\", \"op\": \"aten::_cdist_forward\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor PrivCdistForwardKernelPython(const at::Tensor & x1, const at::Tensor & x2, double p, ::std::optional<int64_t> compute_mode) {
+#if defined(USE_ILUVATAR)
+  if (!x1.numel() || !x2.numel()) {
+    TORCH_CHECK(x1.dim() >= 2 && x2.dim() >= 2 && x1.size(-1) == x2.size(-1),
+                "cdist requires matrices with matching feature counts");
+    TORCH_CHECK(x1.is_floating_point() && x2.is_floating_point() && x1.device() == x2.device(),
+                "cdist requires floating tensors on the same device");
+    TORCH_CHECK(p >= 0 && (!compute_mode || (*compute_mode >= 0 && *compute_mode <= 2)),
+                "invalid cdist p or compute mode");
+    auto shape = at::infer_size_dimvector(x1.sizes().slice(0, x1.dim() - 2),
+                                          x2.sizes().slice(0, x2.dim() - 2));
+    shape.push_back(x1.size(-2));
+    shape.push_back(x2.size(-2));
+    return at::zeros(shape, x1.options());
+  }
+#endif
   auto result = PrivCdistForwardFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems._cdist_forward", {x1, x2, p, compute_mode}); }, static_cast<const at::Tensor&>(x1), static_cast<const at::Tensor&>(x2), static_cast<const double&>(p), static_cast<const ::std::optional<int64_t>&>(compute_mode));
   UnboxToFlagos(result);
   return result;
@@ -1766,7 +1781,7 @@ at::Tensor & ConjPhysicalInplaceKernelPython(at::Tensor & self) {
 
 static TypedSourceSlot ConstantPadNdFnSource("aten::constant_pad_nd", "flag_gems.constant_pad_nd", "621273739f8d32d92137d480e27294bdf0e23734eeee4993cb8aaf1270fd19f2", "{\"abi\": \"621273739f8d32d92137d480e27294bdf0e23734eeee4993cb8aaf1270fd19f2\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.constant_pad_nd\", \"op\": \"aten::constant_pad_nd\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ConstantPadNdKernelPython(const at::Tensor & self, at::IntArrayRef pad, const at::Scalar & value) {
-#if defined(FLAGOS_ACCEL_DCU)
+#if defined(FLAGOS_ACCEL_DCU) || defined(USE_ILUVATAR)
   if (self.is_complex() && value.equal(0)) {
     at::DimVector real_pad{0, 0};
     real_pad.append(pad.begin(), pad.end());
@@ -4887,14 +4902,19 @@ at::Tensor RangeKernelPython(const at::Scalar & start, const at::Scalar & end, :
 
 static TypedSourceSlot ReciprocalFnSource("aten::reciprocal", "flag_gems.reciprocal", "18b006032b7640344dc59a0fc27057c11e527a4866faeb5db7fae09a60acade6", "{\"abi\": \"18b006032b7640344dc59a0fc27057c11e527a4866faeb5db7fae09a60acade6\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.reciprocal\", \"op\": \"aten::reciprocal\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ReciprocalKernelPython(const at::Tensor & self) {
-#if defined(USE_DCU)
+#if defined(USE_DCU) || defined(USE_ILUVATAR)
   if (self.scalar_type() == at::kDouble) {
     if (self.numel() == 0) return at::empty(self.sizes(), self.options());
     auto out = at::empty_strided(self.sizes(),
         at::infer_dense_strides(self.sizes(), self.strides()), self.options());
+#if defined(USE_ILUVATAR)
+    // GradScaler requires a binary64 inverse before converting to float.
+    return out.copy_(CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.reciprocal", {self}));
+#else
     // The pinned reciprocal narrows to FP32. Two Double tensor loads avoid that cast.
     const auto one = at::ones({}, self.options());
     return DivOutKernelPython(one, self, out);
+#endif
   }
 #endif
 #if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)
@@ -4909,14 +4929,19 @@ at::Tensor ReciprocalKernelPython(const at::Tensor & self) {
 
 static TypedSourceSlot ReciprocalInplaceFnSource("aten::reciprocal_", "flag_gems.reciprocal_", "05b21e332f874d8155ee5cefe4c1a539af2dc5e3d418d491163383b7ab3427c9", "{\"abi\": \"05b21e332f874d8155ee5cefe4c1a539af2dc5e3d418d491163383b7ab3427c9\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.reciprocal_\", \"op\": \"aten::reciprocal_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & ReciprocalInplaceKernelPython(at::Tensor & self) {
-#if defined(USE_DCU)
+#if defined(USE_DCU) || defined(USE_ILUVATAR)
   if (self.scalar_type() == at::kDouble) {
     at::assert_no_internal_overlap(self);
     if (self.numel() == 0) return self;
     auto& out = self;
+#if defined(USE_ILUVATAR)
+    // GradScaler requires a binary64 inverse before converting to float.
+    return out.copy_(CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.reciprocal", {self}));
+#else
     // The pinned reciprocal narrows to FP32. Two Double tensor loads avoid that cast.
     const auto one = at::ones({}, self.options());
     return DivOutKernelPython(one, self, out);
+#endif
   }
 #endif
   auto result = ReciprocalInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.reciprocal_", {self}); }, static_cast<const at::Tensor&>(self));
