@@ -1584,7 +1584,7 @@ def gen_flaggems_python_kernel(
     the result to the category's return convention:
       functional_pure -> UnboxToFlagos(result); return result;
       source_call     -> return the original result without adaptation;
-      inplace         -> self.copy_(result); return self;  (or void)
+      inplace         -> copy back a distinct result; return self (or void)
       tuple_return    -> GenericTuple(...); unbox each; return make_tuple(...)
       out_variant     -> Generic/GenericTuple over NON-out args; out_i.copy_(res_i)
     """
@@ -2851,7 +2851,10 @@ def gen_flaggems_python_kernel(
             f'CallPythonOp_RandomInplace("{gems_func}", {pos_init})',
             [(n, n) for n in pos_names],
         )
-        body = f"  auto result = {call};\n  {self_name}.copy_(result);{ret_line}"
+        body = (
+            f"  auto result = {call};\n"
+            f"  if (!result.is_same({self_name})) {self_name}.copy_(result);{ret_line}"
+        )
         prelude = ""
         if op == "uniform_":
             prelude = (
@@ -3462,7 +3465,8 @@ def gen_flaggems_python_kernel(
     elif category == "inplace":
         self_name = passed_names[0]
         ret_line = "" if ret_type == "void" else f"\n  return {self_name};"
-        copy_back = f"{self_name}.copy_(result);"
+        # A provider can return the mutated tensor or a distinct result.
+        copy_back = f"if (!result.is_same({self_name})) {self_name}.copy_(result);"
         if op == "add_.Tensor":
             layout_prelude += """\
 #if defined(USE_ASCEND)
@@ -3473,8 +3477,6 @@ def gen_flaggems_python_kernel(
   }
 #endif
 """
-            # The published add_ host writes into its out0 tensor and returns it.
-            copy_back = f"if (!result.is_same({self_name})) {copy_back}"
         body = f"  auto result = {gen_call};\n  {copy_back}{ret_line}"
     elif category == "tuple_return":
         n = ret_type.count(",") + 1  # ::std::tuple<a,b> -> 2
@@ -3628,7 +3630,7 @@ def gen_flaggems_python_kernel(
         )
     elif op == "round_":
         body = body.replace(
-            "  round_input.copy_(result);",
+            f"  {copy_back}",
             "  UnboxToFlagos(result);\n"
             "  if (!round_input.is_alias_of(self)) at::native::flagos::_copy_from(result, self, false);\n"
             "  else if (!result.is_same(round_input)) at::native::flagos::_copy_from(result, round_input, false);",
