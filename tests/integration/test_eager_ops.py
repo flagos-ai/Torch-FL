@@ -169,6 +169,50 @@ def test_bf16_add_handles_transposed_input(require_ops, alpha):
 
 
 @pytest.mark.parametrize(
+    "dtype,aten_dtype,scalar_value,tensor_value",
+    [
+        (torch.float16, "Half", 4097.0, -4096.0),
+        (BF16, "BFloat16", 10000.0, -9984.0),
+    ],
+)
+@pytest.mark.parametrize("scalar_first", [False, True])
+def test_low_precision_add_cancels_cpu_scalar_tensor(
+    routes, dtype, aten_dtype, scalar_value, tensor_value, scalar_first
+):
+    if routes(aten_dtype).get("add.Tensor") != "biren":
+        pytest.skip("Requires the Biren scalar conversion path")
+    scalar = torch.tensor(scalar_value, dtype=FP32)
+    cpu = torch.tensor([tensor_value], dtype=dtype)
+    op = torch.ops.aten.add.Tensor
+    source = cpu.to(DEVICE)
+    ref = (scalar, cpu) if scalar_first else (cpu, scalar)
+    # Both the scalar and alpha round before the addition in the CPU reference.
+    for alpha in (1.0, 1.0 + 2**-12):
+        expected = op(*ref, alpha=alpha)
+        for value in (scalar, scalar.to(DEVICE)):
+            args = (value, source) if scalar_first else (source, value)
+            assert_exact(op(*args, alpha=alpha), expected)
+
+
+@pytest.mark.parametrize("dtype", [FP32, torch.float64])
+def test_mixed_devices_rejected_before_dtype_fallback(routes, dtype):
+    ops = ("add.Tensor", "mul.Tensor", "addmm", "native_layer_norm")
+    if any(routes("Float").get(op) != "biren" for op in ops):
+        pytest.skip("Requires the generated Biren device checks")
+    cpu = torch.ones(1, dtype=dtype)
+    device = torch.ones((2, 1), dtype=dtype).to(DEVICE)
+    for op in (torch.add, torch.mul):
+        for args in ((cpu, device), (device, cpu)):
+            with pytest.raises(RuntimeError, match="same device"):
+                op(*args)
+    with pytest.raises(RuntimeError, match="same device"):
+        torch.addmm(cpu, device, device.T)
+    for weight, bias in ((cpu, None), (None, cpu)):
+        with pytest.raises(RuntimeError, match="same device"):
+            torch.native_layer_norm(device, (1,), weight, bias, 1e-5)
+
+
+@pytest.mark.parametrize(
     "dtype,aten_dtype", [(torch.int32, "Int"), (torch.int64, "Long")]
 )
 @pytest.mark.parametrize("output_size", [None, 6])
@@ -1159,6 +1203,25 @@ def test_softmax_forward_matches_cpu(require_ops, dtype, route, dim, strided):
     )
 
 
+def test_fp32_long_softmax_matches_double_reference(require_ops):
+    require_ops("Float", "_softmax")
+    cpu = torch.zeros((2, 131072), dtype=FP32)
+    cpu[0, 0] = cpu[1, -1] = 17
+    reference = F.softmax(cpu.double(), dim=-1)
+    result = F.softmax(cpu.to(DEVICE), dim=-1)
+    assert result.device == DEVICE
+    assert result.dtype == FP32
+    actual = result.cpu()
+    torch.testing.assert_close(actual, reference.float(), rtol=1e-4, atol=1e-8)
+    torch.testing.assert_close(actual[0], actual[1].flip(0), rtol=1e-4, atol=1e-8)
+    torch.testing.assert_close(
+        actual.sum(-1, dtype=torch.float64),
+        reference.sum(-1),
+        rtol=1e-4,
+        atol=1e-6,
+    )
+
+
 @pytest.mark.parametrize("dtype,route", _FLOATING_ROUTES)
 @pytest.mark.parametrize("approximate", ["none", "tanh"])
 @pytest.mark.parametrize("strided", [False, True])
@@ -1200,9 +1263,11 @@ def test_native_layer_norm_matches_cpu(
     require_ops, dtype, route, shape, normalized_shape, affine, strided
 ):
     require_ops(route, "native_layer_norm")
-    cpu = values(shape, dtype)
+    backing = values((*shape[:-1], shape[-1] * 2) if strided else shape, dtype)
+    cpu, source = backing, backing.to(DEVICE)
     if strided:
-        cpu = values((*shape[:-1], shape[-1] * 2), dtype)[..., ::2]
+        cpu, source = cpu[..., ::2], source[..., ::2]
+        assert not source.is_contiguous()
     weight = (
         values(normalized_shape, dtype) + 0.75 if affine in {"weight", "both"} else None
     )
@@ -1211,7 +1276,7 @@ def test_native_layer_norm_matches_cpu(
     )
     expected = torch.native_layer_norm(cpu, normalized_shape, weight, bias, 1e-5)
     actual = torch.native_layer_norm(
-        cpu.to(DEVICE),
+        source,
         normalized_shape,
         weight.to(DEVICE) if weight is not None else None,
         bias.to(DEVICE) if bias is not None else None,

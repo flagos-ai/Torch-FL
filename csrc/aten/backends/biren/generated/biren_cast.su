@@ -143,10 +143,15 @@ __global__ void SoftmaxRows(float* out, const float* input, int64_t rows,
       if (value > max_value) max_value = value;
     }
     float sum = 0.0f;
+    float error = 0.0f;
     for (int64_t d = 0; d < dim_size; ++d) {
       const float value = expf(input[base + d * inner] - max_value);
       out[base + d * inner] = value;
-      sum += value;
+      // Kahan summation retains the small terms after a dominant logit.
+      const float adjusted = value - error;
+      const float next = sum + adjusted;
+      error = (next - sum) - adjusted;
+      sum = next;
     }
     const float inv_sum = 1.0f / sum;
     for (int64_t d = 0; d < dim_size; ++d) {

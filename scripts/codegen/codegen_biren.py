@@ -231,10 +231,15 @@ __global__ void SoftmaxRows(float* out, const float* input, int64_t rows,
       if (value > max_value) max_value = value;
     }
     float sum = 0.0f;
+    float error = 0.0f;
     for (int64_t d = 0; d < dim_size; ++d) {
       const float value = expf(input[base + d * inner] - max_value);
       out[base + d * inner] = value;
-      sum += value;
+      // Kahan summation retains the small terms after a dominant logit.
+      const float adjusted = value - error;
+      const float next = sum + adjusted;
+      error = (next - sum) - adjusted;
+      sum = next;
     }
     const float inv_sum = 1.0f / sum;
     for (int64_t d = 0; d < dim_size; ++d) {
@@ -434,19 +439,32 @@ at::Tensor Pointwise(const at::Tensor& a, const at::Tensor& b,
   const auto sizes = at::infer_size(a.sizes(), b.sizes());
   auto out = at::empty(sizes, device_tensor.options().dtype(at::kFloat));
   if (!out.numel()) return ConvertDense(out, dtype);
-  // Keep wrapped CPU scalars at opmath precision until the final store.
   auto dense = [&](const at::Tensor& t) {
     if (t.is_cpu()) return at::Tensor();
+    if (!multiply && t.dim() == 0 && dtype != at::kFloat &&
+        t.scalar_type() != dtype) {
+      auto rounded = ConvertDense(ConvertDense(t, at::kFloat), dtype);
+      return ConvertDense(rounded.expand(sizes).contiguous(), at::kFloat);
+    }
     return ConvertDense(t.expand(sizes).contiguous(), at::kFloat);
   };
   auto x = dense(a);
   auto y = dense(b);
+  // Add rounds scalar operands and alpha to the result dtype. Multiplication
+  // keeps the scalar at opmath precision until the final store.
+  auto round_scalar = [&](float value) -> float {
+    if (!multiply && dtype == at::kHalf) return static_cast<at::Half>(value);
+    if (!multiply && dtype == at::kBFloat16) return static_cast<at::BFloat16>(value);
+    return value;
+  };
+  auto scalar = [&](const at::Tensor& t) {
+    return t.is_cpu() ? round_scalar(t.item<float>()) : 0.f;
+  };
   auto stream = GetCurrentStreamForDevice(device_tensor.get_device());
   const auto status = Binary(
       out.data_ptr<float>(), x.defined() ? x.const_data_ptr<float>() : nullptr,
-      y.defined() ? y.const_data_ptr<float>() : nullptr,
-      a.is_cpu() ? a.item<float>() : 0.f, b.is_cpu() ? b.item<float>() : 0.f,
-      alpha, multiply, out.numel(), reinterpret_cast<suStream_t>(stream));
+      y.defined() ? y.const_data_ptr<float>() : nullptr, scalar(a), scalar(b),
+      round_scalar(alpha), multiply, out.numel(), reinterpret_cast<suStream_t>(stream));
   TORCH_CHECK(status == suSuccess, "Biren pointwise failed: ", suGetErrorString(status));
   return ConvertDense(out, dtype);
 }
@@ -721,6 +739,31 @@ CATEGORIES = {
       biren::ConvertDense(rstd, stats_dtype));""",
 }
 
+# Check before route selection so an unsupported dtype cannot turn an
+# invalid mixed-device call into a successful CPU fallback.
+DEVICE_CHECKS = {
+    "binary": """\
+  TORCH_CHECK(
+      self.device() == other.device() || (self.is_cpu() && self.dim() == 0) ||
+          (other.is_cpu() && other.dim() == 0),
+      "Expected all tensors to be on the same device, but found ",
+      self.device(), " and ", other.device());
+""",
+    "addmm": """\
+  TORCH_CHECK(
+      self.device() == other.device() && self.device() == bias.device(),
+      "addmm: Expected all tensors to be on the same device, but found ",
+      bias.device(), ", ", self.device(), " and ", other.device());
+""",
+    "layer_norm": """\
+  TORCH_CHECK(
+      (!weight || !weight->defined() || weight->device() == self.device()) &&
+          (!bias || !bias->defined() || bias->device() == self.device()),
+      "native_layer_norm: Expected all tensors to be on the same device as ",
+      "the input (", self.device(), ")");
+""",
+}
+
 
 def render():
     funcs = []
@@ -786,6 +829,7 @@ def render():
         )
         registrations.append(
             f'm.impl("{op}", []({signature}) {{\n'
+            f"{DEVICE_CHECKS.get(op, DEVICE_CHECKS.get(category, ''))}"
             f"  return at::native::flagos::{dispatcher}.DispatchWithFallback(\n"
             f"      []({signature}) {{\n"
             f"        return at::native::call_fallback_fn<\n"

@@ -78,19 +78,32 @@ at::Tensor Pointwise(const at::Tensor& a, const at::Tensor& b,
   const auto sizes = at::infer_size(a.sizes(), b.sizes());
   auto out = at::empty(sizes, device_tensor.options().dtype(at::kFloat));
   if (!out.numel()) return ConvertDense(out, dtype);
-  // Keep wrapped CPU scalars at opmath precision until the final store.
   auto dense = [&](const at::Tensor& t) {
     if (t.is_cpu()) return at::Tensor();
+    if (!multiply && t.dim() == 0 && dtype != at::kFloat &&
+        t.scalar_type() != dtype) {
+      auto rounded = ConvertDense(ConvertDense(t, at::kFloat), dtype);
+      return ConvertDense(rounded.expand(sizes).contiguous(), at::kFloat);
+    }
     return ConvertDense(t.expand(sizes).contiguous(), at::kFloat);
   };
   auto x = dense(a);
   auto y = dense(b);
+  // Add rounds scalar operands and alpha to the result dtype. Multiplication
+  // keeps the scalar at opmath precision until the final store.
+  auto round_scalar = [&](float value) -> float {
+    if (!multiply && dtype == at::kHalf) return static_cast<at::Half>(value);
+    if (!multiply && dtype == at::kBFloat16) return static_cast<at::BFloat16>(value);
+    return value;
+  };
+  auto scalar = [&](const at::Tensor& t) {
+    return t.is_cpu() ? round_scalar(t.item<float>()) : 0.f;
+  };
   auto stream = GetCurrentStreamForDevice(device_tensor.get_device());
   const auto status = Binary(
       out.data_ptr<float>(), x.defined() ? x.const_data_ptr<float>() : nullptr,
-      y.defined() ? y.const_data_ptr<float>() : nullptr,
-      a.is_cpu() ? a.item<float>() : 0.f, b.is_cpu() ? b.item<float>() : 0.f,
-      alpha, multiply, out.numel(), reinterpret_cast<suStream_t>(stream));
+      y.defined() ? y.const_data_ptr<float>() : nullptr, scalar(a), scalar(b),
+      round_scalar(alpha), multiply, out.numel(), reinterpret_cast<suStream_t>(stream));
   TORCH_CHECK(status == suSuccess, "Biren pointwise failed: ", suGetErrorString(status));
   return ConvertDense(out, dtype);
 }

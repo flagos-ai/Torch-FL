@@ -9,6 +9,11 @@ m.impl("_softmax", [](const at::Tensor& self, int64_t dim, bool half_to_float) {
       }, self, dim, half_to_float);
 });
 m.impl("add.Tensor", [](const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+  TORCH_CHECK(
+      self.device() == other.device() || (self.is_cpu() && self.dim() == 0) ||
+          (other.is_cpu() && other.dim() == 0),
+      "Expected all tensors to be on the same device, but found ",
+      self.device(), " and ", other.device());
   return at::native::flagos::add_tensor_dispatcher.DispatchWithFallback(
       [](const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
         return at::native::call_fallback_fn<
@@ -16,6 +21,10 @@ m.impl("add.Tensor", [](const at::Tensor& self, const at::Tensor& other, const a
       }, self, other, alpha);
 });
 m.impl("addmm", [](const at::Tensor& bias, const at::Tensor& self, const at::Tensor& other, const at::Scalar& bias_scale, const at::Scalar& product_scale) {
+  TORCH_CHECK(
+      self.device() == other.device() && self.device() == bias.device(),
+      "addmm: Expected all tensors to be on the same device, but found ",
+      bias.device(), ", ", self.device(), " and ", other.device());
   return at::native::flagos::addmm_dispatcher.DispatchWithFallback(
       [](const at::Tensor& bias, const at::Tensor& self, const at::Tensor& other, const at::Scalar& bias_scale, const at::Scalar& product_scale) {
         return at::native::call_fallback_fn<
@@ -44,6 +53,11 @@ m.impl("mm", [](const at::Tensor& self, const at::Tensor& other) {
       }, self, other);
 });
 m.impl("mul.Tensor", [](const at::Tensor& self, const at::Tensor& other) {
+  TORCH_CHECK(
+      self.device() == other.device() || (self.is_cpu() && self.dim() == 0) ||
+          (other.is_cpu() && other.dim() == 0),
+      "Expected all tensors to be on the same device, but found ",
+      self.device(), " and ", other.device());
   return at::native::flagos::mul_tensor_dispatcher.DispatchWithFallback(
       [](const at::Tensor& self, const at::Tensor& other) {
         return at::native::call_fallback_fn<
@@ -51,6 +65,11 @@ m.impl("mul.Tensor", [](const at::Tensor& self, const at::Tensor& other) {
       }, self, other);
 });
 m.impl("native_layer_norm", [](const at::Tensor& self, at::IntArrayRef normalized_shape, const std::optional<at::Tensor>& weight, const std::optional<at::Tensor>& bias, double eps) {
+  TORCH_CHECK(
+      (!weight || !weight->defined() || weight->device() == self.device()) &&
+          (!bias || !bias->defined() || bias->device() == self.device()),
+      "native_layer_norm: Expected all tensors to be on the same device as ",
+      "the input (", self.device(), ")");
   return at::native::flagos::native_layer_norm_dispatcher.DispatchWithFallback(
       [](const at::Tensor& self, at::IntArrayRef normalized_shape, const std::optional<at::Tensor>& weight, const std::optional<at::Tensor>& bias, double eps) {
         return at::native::call_fallback_fn<
