@@ -5,6 +5,7 @@
 // Included only with FLAGOS_NATIVE_HOSTS; ordinary claims remain separate.
 
   m.impl("cat", WrapperCat);
+  m.impl("cat.out", WrapperCatOut);
   m.impl("embedding_dense_backward", WrapperEmbeddingDenseBackward);
   m.impl("index_select", WrapperIndexSelect);
   m.impl("mean.dim", WrapperMeanDim);

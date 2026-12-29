@@ -7347,7 +7347,7 @@ at::Tensor & MeanOutAdapter(const at::Tensor & self, at::OptionalIntArrayRef dim
 }
 REGISTER_IMPL_TO_DISPATCHER(MeanOutFn, mean_out_dispatcher, Backend::kFlagGems, MeanOutAdapter)
 #endif
-#if defined(USE_DCU)
+#if defined(USE_DCU) || (defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS))
 at::Tensor & CatOutAdapter(const at::ITensorListRef & tensors, int64_t dim, at::Tensor & out) {
   at::assert_no_internal_overlap(out);
   for (const auto& input : tensors) at::assert_no_overlap(out, input);

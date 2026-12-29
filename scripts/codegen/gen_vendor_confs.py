@@ -2738,6 +2738,7 @@ NATIVE_HOST_FLAGGEMS_OPS = {
             "bmm",
             "bmm.out",
             "cat",
+            "cat.out",
             "embedding_dense_backward",
             "index_select",
             "mean.dim",
