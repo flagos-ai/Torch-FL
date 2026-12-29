@@ -2740,6 +2740,8 @@ NATIVE_HOST_FLAGGEMS_OPS = {
             "cat",
             "cat.out",
             "embedding_dense_backward",
+            "gather",
+            "index.Tensor",
             "index_select",
             "mean.dim",
             "mul.Tensor",
