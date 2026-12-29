@@ -338,6 +338,27 @@ def test_native_stream_views_follow_the_device_registry(shim):
     assert torch.cuda.default_stream(1).cuda_stream == 11
 
 
+@pytest.mark.parametrize("device", ["cuda", "flagos", torch.device("cuda"), None])
+def test_indexless_streams_follow_device_switches(shim, device):
+    shim.flagos._C = types.SimpleNamespace(
+        _get_native_current_raw_stream=lambda index: 100 + index,
+        _get_native_default_raw_stream=lambda index: 200 + index,
+    )
+    _dcu_compat.patch_torch_cuda_for_dcu()
+
+    for index in (2, 1):
+        torch.cuda.set_device(index)
+        current = torch.cuda.current_stream(device)
+        default = torch.cuda.default_stream(device)
+        assert (current.device_index, current.cuda_stream) == (index, 100 + index)
+        assert (default.device_index, default.cuda_stream) == (index, 200 + index)
+        assert torch._C._cuda_getCurrentRawStream() == current.cuda_stream
+        # An explicit zero must not be treated as a missing index.
+        assert torch.cuda.current_stream("cuda:0").cuda_stream == 100
+        assert torch.cuda.default_stream(torch.device("cuda:0")).cuda_stream == 200
+        assert torch._C._cuda_getCurrentRawStream(0) == 100
+
+
 def test_stream_shim_supports_cuda_stream_context_and_restores_stream(shim):
     """``with torch.cuda.stream(s):`` requires ``.device`` and ``set_stream``."""
     selected = {0: 101, 1: 201}
