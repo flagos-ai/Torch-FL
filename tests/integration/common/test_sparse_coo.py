@@ -94,3 +94,69 @@ def test_sparse_coo_to_dense_rejects_dtype_argument():
     sparse = torch.sparse_coo_tensor((3, 4), device="flagos:0")
     with pytest.raises(RuntimeError, match="dtype argument is not supported"):
         sparse.to_dense(dtype=sparse.dtype)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_sparse_coalesce_rows(dtype):
+    indices = torch.tensor([[3, 1, 3, 0, 1]])
+    values = torch.arange(20, dtype=dtype).reshape(5, 4)
+
+    def run(device):
+        x = torch.sparse_coo_tensor(indices.to(device), values.to(device), (7, 4))
+        result = x.coalesce()
+        assert not x.is_coalesced()
+        assert result.is_coalesced()
+        assert result.device == x.device and result.shape == x.shape
+        return result.indices().cpu(), result.values().cpu()
+
+    torch.testing.assert_close(run("flagos:0"), run("cpu"))
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("empty", [False, True])
+def test_sparse_matrix_products(empty):
+    def run(device):
+        def matrix(i, v, shape):
+            return torch.sparse_coo_tensor(
+                torch.tensor(i, device=device), torch.tensor(v, device=device), shape
+            )
+
+        a = matrix([[1, 0, 0, 0], [2, 0, 0, 2]], [3.0, 1.0, 2.0, -1.0], (2, 4))
+        b = matrix(
+            [[1, 3, 3] if empty else [2, 0, 2], [1, 0, 0]],
+            [2.0, 1.0, 3.0],
+            (4, 3),
+        )
+        c = torch.sparse.mm(a, b)
+        assert c.is_sparse and c.is_coalesced() and c.device == a.device
+        dense = b.to_dense()
+        d = torch.sparse.mm(a, dense)
+        e = torch.addmm(torch.ones(3, device=device), a, dense, alpha=2, beta=3)
+        assert d.device == e.device == a.device
+        return c.indices().cpu(), c.values().cpu(), d.cpu(), e.cpu()
+
+    torch.testing.assert_close(run("flagos:0"), run("cpu"))
+
+
+@pytest.mark.anyplatform
+def test_sparse_embedding_adam_updates_repeated_rows():
+    def run(device):
+        weights = torch.arange(24, dtype=torch.float32).reshape(6, 4)
+        model = torch.nn.Embedding.from_pretrained(
+            weights.to(device), freeze=False, sparse=True
+        )
+        optimizer = torch.optim.SparseAdam(model.parameters(), lr=0.01)
+        for ids in ([0, 0, 2], [2, 1, 1]):
+            optimizer.zero_grad()
+            model(torch.tensor(ids, device=device)).sum().backward()
+            assert model.weight.grad.is_sparse
+            optimizer.step()
+        state = optimizer.state[model.weight]
+        return (
+            model.weight.detach().cpu(),
+            state["exp_avg"].cpu(),
+            state["exp_avg_sq"].cpu(),
+        )
+
+    torch.testing.assert_close(run("flagos:0"), run("cpu"))

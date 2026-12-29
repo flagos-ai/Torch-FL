@@ -32,9 +32,7 @@ import pytest
 import torch
 import torch_fl  # noqa: F401
 
-from backend_conf import override_is_logged, route_is_served
-
-from tests.integration.case_gap_issues import tracked_skip
+from backend_conf import assert_flaggems_python_override
 
 
 DEVICE = "flagos:0"
@@ -123,21 +121,9 @@ class TestAllDispatch:
 
     @pytest.mark.main_ops
     @pytest.mark.flaggems_python
-    @tracked_skip(
-        condition=not override_is_logged("all", "flaggems_python"),
-        issue="#710",
-    )
     def test_dispatch_log_flaggems_python(self):
-        """The override selects the FlagGems Python path on a serving wheel."""
-        assert route_is_served("all")
-        result = _run_all_subprocess(
-            {
-                "FLAGOS_LOG": "dispatch",
-                "FLAGOS_OP_all": "flaggems_python",
-            },
-            check=False,
-        )
-        assert "[flagos dispatch] all -> flagos_python" in result.stderr
+        """Check the explicit override and the native path on vendor-only Metal."""
+        assert_flaggems_python_override("all", _run_all_subprocess)
 
 
 class TestAllAscendDispatch:
