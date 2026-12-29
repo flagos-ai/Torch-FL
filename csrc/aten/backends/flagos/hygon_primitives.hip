@@ -4,6 +4,9 @@
 #include <hip/hip_runtime.h>
 #include <rocprim/block/block_reduce.hpp>
 #include <rocprim/device/device_radix_sort.hpp>
+#include <rocprim/device/device_reduce.hpp>
+#include <rocprim/device/device_transform.hpp>
+#include <rocprim/iterator/constant_iterator.hpp>
 #include <rocprim/device/device_scan.hpp>
 #include <rocprim/device/device_select.hpp>
 #include <rocprim/iterator/counting_iterator.hpp>
@@ -13,6 +16,71 @@
 
 namespace at::native::flagos::hygon {
 
+namespace {
+struct CheckedGather {
+  const int64_t* src;
+  const int64_t* index;
+  int64_t extent, stride, step;
+  bool wrap;
+  int* error;
+
+  __device__ int64_t operator()(int i) const {
+    auto key = index[i * step];
+    if (wrap && key < 0) key += extent;
+    if (key < 0 || key >= extent) {
+      atomicMax(error, i + 1);
+      return 0;
+    }
+    return src[key * stride];
+  }
+};
+}  // namespace
+
+int GatherVector(const int64_t* src, int64_t extent, int64_t stride, const int64_t* index,
+                 int64_t step, int size, bool wrap, int64_t* output, int* error,
+                 int* position, void* raw_stream) {
+  const auto stream = static_cast<hipStream_t>(raw_stream);
+  auto err = hipMemsetAsync(error, 0, sizeof(*error), stream);
+  if (err != hipSuccess) return err;
+  err = rocprim::transform(rocprim::counting_iterator<int>(0), output, size,
+                           CheckedGather{src, index, extent, stride, step, wrap, error}, stream);
+  if (err != hipSuccess) return err;
+  err = hipMemcpyAsync(position, error, sizeof(*position), hipMemcpyDeviceToHost, stream);
+  if (err != hipSuccess) return err;
+  return hipStreamSynchronize(stream);
+}
+
+int LongSequence(int64_t* output, int size, bool ones, void* raw_stream) {
+  const auto stream = static_cast<hipStream_t>(raw_stream);
+  if (ones) return rocprim::transform(rocprim::constant_iterator<int64_t>(1), output,
+                                      size, rocprim::identity<int64_t>{}, stream);
+  return rocprim::transform(rocprim::counting_iterator<int64_t>(0), output, size,
+                            rocprim::identity<int64_t>{}, stream);
+}
+
+int ClearLong(int64_t* output, int size, void* stream) {
+  return hipMemsetAsync(output, 0, size * sizeof(int64_t), static_cast<hipStream_t>(stream));
+}
+
+int CompareLong(const int64_t* lhs, const int64_t* rhs, bool* output, int size, void* stream) {
+  return rocprim::transform(lhs, rhs, output, size, rocprim::not_equal_to<int64_t>{},
+                            static_cast<hipStream_t>(stream));
+}
+
+int ReduceLong(void* scratch, size_t& bytes, const int64_t* input, int64_t* output,
+               int size, bool minimum, void* raw_stream) {
+  const auto stream = static_cast<hipStream_t>(raw_stream);
+  if (minimum) return rocprim::reduce(scratch, bytes, input, output, size,
+                                      rocprim::minimum<int64_t>{}, stream);
+  return rocprim::reduce(scratch, bytes, input, output, size, rocprim::maximum<int64_t>{}, stream);
+}
+
+int ReduceAny(void* scratch, size_t& bytes, const bool* input, bool* output,
+              int size, void* stream) {
+  return rocprim::reduce(scratch, bytes, input, output, size, rocprim::maximum<bool>{},
+                         static_cast<hipStream_t>(stream));
+}
+
 int PrefixSum(void* scratch, size_t& bytes, const int64_t* input, int64_t* output,
               int size, void* stream) {
   // Use unsigned addition for ATen's wrapping int64 arithmetic.
@@ -21,11 +89,13 @@ int PrefixSum(void* scratch, size_t& bytes, const int64_t* input, int64_t* outpu
                                  rocprim::plus<uint64_t>{}, static_cast<hipStream_t>(stream));
 }
 
-int SelectIndices(void* scratch, size_t& bytes, const bool* mask, int64_t* output,
+int SelectVector(void* scratch, size_t& bytes, const bool* mask, const int64_t* source, int64_t* output,
                   int64_t* count, int size, int64_t* length, void* raw_stream) {
   const auto stream = static_cast<hipStream_t>(raw_stream);
-  auto err = rocprim::select(scratch, bytes, rocprim::counting_iterator<int64_t>(0),
-                             mask, output, count, size, stream);
+  auto err = source
+      ? rocprim::select(scratch, bytes, source, mask, output, count, size, stream)
+      : rocprim::select(scratch, bytes, rocprim::counting_iterator<int64_t>(0),
+                        mask, output, count, size, stream);
   if (!scratch || err != hipSuccess) return err;
   err = hipMemcpyAsync(length, count, sizeof(*length), hipMemcpyDeviceToHost, stream);
   if (err != hipSuccess) return err;

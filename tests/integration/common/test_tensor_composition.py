@@ -105,6 +105,48 @@ def test_strided_vector_indices(dtype):
 
 
 @pytest.mark.anyplatform
+@pytest.mark.parametrize("size", [1, 1025, 17096])
+def test_long_vector_factories_and_reductions(size):
+    host = torch.arange(size)
+    data = torch.arange(size, device="flagos:0")
+    ones = torch.ones_like(data)
+    zeros = torch.zeros(size, dtype=torch.long, device=data.device)
+    mask = data != ones
+    for actual, expected in (
+        (data, host),
+        (ones, torch.ones_like(host)),
+        (zeros, torch.zeros_like(host)),
+        (mask, host != 1),
+        (mask.any(), (host != 1).any()),
+        ((data != data).any(), torch.tensor(False)),
+        (data.max(), host.max()),
+        *zip(data.aminmax(), host.aminmax()),
+    ):
+        assert actual.device == data.device
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    view = data[1:]
+    assert view.zero_() is view
+    host[1:].zero_()
+    torch.testing.assert_close(data.cpu(), host, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+def test_long_vector_indexing_with_repeated_and_strided_keys():
+    host = torch.arange(35)
+    keys = torch.tensor([16, 0, 3, 0, 16, 0, 0, 0])
+    source = host.to("flagos:0")[1::2]
+    indices = keys.to(source.device)[::2]
+    expected = host[1::2][keys[::2]]
+    for actual in (
+        source.gather(-1, indices),
+        source.index_select(0, indices),
+        source[indices - source.numel()],
+    ):
+        assert actual.device == source.device
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
 @pytest.mark.parametrize("size", [0, 4])
 def test_vector_gather_strided_indices_and_backward(size):
     source = torch.arange(17, dtype=torch.float32)

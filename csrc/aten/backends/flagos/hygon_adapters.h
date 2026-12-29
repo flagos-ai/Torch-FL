@@ -54,6 +54,79 @@ inline void WithScratch(const at::Tensor& input, Launch launch) {
   launch(scratch.data_ptr(), bytes);
 }
 
+inline at::Tensor CheckedIndex(const at::Tensor& src, const at::Tensor& index, bool wrap) {
+  const c10::DeviceGuard guard(src.device());
+  const auto size = index.numel();
+  TORCH_CHECK_INDEX(!size || src.numel(), "index is out of bounds for dimension with size 0");
+  auto result = at::empty({size}, src.options());
+  if (!size) return result;
+  auto error = at::empty({}, src.options().dtype(at::kInt));
+  int position = 0;
+  CheckLaunch(GatherVector(src.const_data_ptr<int64_t>(), src.numel(), src.stride(0),
+                           index.const_data_ptr<int64_t>(), index.stride(0), static_cast<int>(size),
+                           wrap, result.data_ptr<int64_t>(), error.data_ptr<int>(), &position,
+                           ::GetCurrentStreamForDevice(src.device().index())), "checked gather");
+  if (position) {
+    const auto value = index.select(0, position - 1).item<int64_t>();
+    TORCH_CHECK_INDEX(false, "index ", value, " is out of bounds for dimension 0 with size ",
+                      src.numel());
+  }
+  return result;
+}
+
+inline bool SmallVector(const at::Tensor& x, at::ScalarType dtype = at::kLong) {
+  return x.device().is_privateuseone() && x.scalar_type() == dtype && x.dim() == 1 &&
+      x.is_contiguous() && !x.is_neg() && x.numel() > 0 && x.numel() <= 1024 * 1024;
+}
+
+inline at::Tensor VectorReduce(const at::Tensor& input, bool minimum = false) {
+  const c10::DeviceGuard guard(input.device());
+  auto result = at::empty({}, input.options());
+  const auto stream = ::GetCurrentStreamForDevice(input.device().index());
+  const int size = static_cast<int>(input.numel());
+  WithScratch(input, [&](void* scratch, size_t& bytes) {
+    if (input.scalar_type() == at::kBool) {
+      CheckLaunch(ReduceAny(scratch, bytes, input.const_data_ptr<bool>(),
+                            result.data_ptr<bool>(), size, stream), "any");
+    } else {
+      CheckLaunch(ReduceLong(scratch, bytes, input.const_data_ptr<int64_t>(),
+                             result.data_ptr<int64_t>(), size, minimum, stream), "min/max");
+    }
+  });
+  return result;
+}
+
+inline at::Tensor Different(const at::Tensor& lhs, const at::Tensor& rhs) {
+  const c10::DeviceGuard guard(lhs.device());
+  auto result = at::empty(lhs.sizes(), lhs.options().dtype(at::kBool));
+  CheckLaunch(CompareLong(lhs.const_data_ptr<int64_t>(), rhs.const_data_ptr<int64_t>(),
+                          result.data_ptr<bool>(), static_cast<int>(lhs.numel()),
+                          ::GetCurrentStreamForDevice(lhs.device().index())), "ne");
+  return result;
+}
+
+inline at::Tensor& ZeroVector(at::Tensor& x) {
+  const c10::DeviceGuard guard(x.device());
+  CheckLaunch(ClearLong(x.data_ptr<int64_t>(), static_cast<int>(x.numel()),
+                        ::GetCurrentStreamForDevice(x.device().index())), "zero_");
+  return x;
+}
+
+enum class Factory { Range, Zeros, Ones };
+
+inline at::Tensor MakeVector(int64_t length, c10::Device device, Factory op) {
+  const c10::DeviceGuard guard(device);
+  auto result = at::empty({length}, at::TensorOptions().device(device).dtype(at::kLong));
+  if (op == Factory::Zeros) {
+    ZeroVector(result);
+  } else {
+    CheckLaunch(LongSequence(result.data_ptr<int64_t>(), static_cast<int>(length),
+                             op == Factory::Ones, ::GetCurrentStreamForDevice(result.device().index())),
+                "vector factory");
+  }
+  return result;
+}
+
 inline void ScanVector(const at::Tensor& input, at::Tensor& output) {
   if (!input.numel()) return;
   const c10::DeviceGuard guard(input.device());
@@ -65,17 +138,19 @@ inline void ScanVector(const at::Tensor& input, at::Tensor& output) {
   });
 }
 
-inline at::Tensor NonzeroVector(const at::Tensor& mask) {
+inline at::Tensor CompactVector(const at::Tensor& mask, const at::Tensor* source = nullptr) {
   const c10::DeviceGuard guard(mask.device());
   const auto stream = ::GetCurrentStreamForDevice(mask.device().index());
   auto buffer = at::empty({mask.numel() + 1}, mask.options().dtype(at::kLong));
   auto* data = buffer.data_ptr<int64_t>();
   int64_t length = 0;
   WithScratch(mask, [&](void* scratch, size_t& bytes) {
-    CheckLaunch(SelectIndices(scratch, bytes, mask.const_data_ptr<bool>(), data,
+    CheckLaunch(SelectVector(scratch, bytes, mask.const_data_ptr<bool>(),
+                              source ? source->const_data_ptr<int64_t>() : nullptr, data,
                               data + mask.numel(), static_cast<int>(mask.numel()), &length,
                               stream), "select");
   });
+  if (source) return buffer.as_strided({length}, {1});
   return buffer.as_strided({length, 1}, {1, length});
 }
 
