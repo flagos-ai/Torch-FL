@@ -19,7 +19,7 @@ if(FLAGOS_BUILD_BOXING OR _retired_boxing MATCHES "^(1|TRUE|YES|ON)$")
   message(FATAL_ERROR "FLAGOS_BUILD_BOXING has been removed. Use the platform's default FlagGems or vendor build.")
 endif()
 
-set(FLAGOS_ACCELERATOR "cuda" CACHE STRING "Accelerator platform: cuda, metax, ascend, tsingmicro, dcu, gcu, musa, kunlunxin, iluvatar, cambricon, or bpu")
+set(FLAGOS_ACCELERATOR "cuda" CACHE STRING "Accelerator platform: cuda, metax, ascend, tsingmicro, dcu, gcu, musa, kunlunxin, iluvatar, cambricon, biren, or bpu")
 
 # Vendor driver/runtime dirs to embed in RUNPATH. Never bundled into the wheel
 # (a machine with the card has the driver), mirroring MetaX's /opt/maca.
@@ -43,7 +43,7 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/FlagosPlatforms.cmake)
 # through to the CUDA branch, or skipped its own.
 macro(_flagos_resolve_platforms)
   foreach(_name ascend metax enflame tsingmicro dcu kunlunxin iluvatar mps cuda ppu
-               mthreads musa gcu bpu hygon nvidia thead apple cambricon)
+               mthreads musa gcu bpu hygon nvidia thead apple cambricon biren)
     string(JSON _name_vendor ERROR_VARIABLE _name_err GET
            "${_flagos_platforms}" accelerators "${_name}" vendor)
     if(_name_err)
@@ -470,42 +470,25 @@ elseif(_flagos_is_kunlunxin)
   list(APPEND CMAKE_INSTALL_RPATH "${_kunlun_cudart_dir}" "${XPU_LIB_DIR}")
   set(FLAGOS_VENDOR_RPATH_DIRS "${_kunlun_cudart_dir}" "${XPU_LIB_DIR}")
 
-  # Compute kernels come from xdnn (libxdnn_pytorch.so), the vendor's XPU op
-  # library -- the counterpart of topsaten on GCU and mudnn on MUSA. It does not
-  # ship in the XPU SDK root: it is installed inside the vendor torch package
-  # (torch_xmlir/), which is why XDNN_ROOT is its own knob rather than something
-  # derived from XPU_ROOT. setup.py resolves it (from $XDNN_ROOT, else the vendor
-  # torch package in site-packages) and passes -DXDNN_ROOT; a direct cmake
-  # invocation can set it instead, or point FLAGOS_VENDOR_TORCH_LIB at a
-  # directory holding the .so (the package root and the site-packages lib/
-  # install both land that way).
+  # Resolve standalone XDNN independently of Python packages.
   if(FLAGOS_BUILD_VENDOR)
     if(NOT DEFINED XDNN_ROOT)
       set(XDNN_ROOT "$ENV{XDNN_ROOT}")
     endif()
-    if(XDNN_ROOT STREQUAL "" AND DEFINED ENV{FLAGOS_VENDOR_TORCH_LIB})
-      set(_kunlun_xdnn_hint "$ENV{FLAGOS_VENDOR_TORCH_LIB}")
-      if(EXISTS "${_kunlun_xdnn_hint}/libxdnn_pytorch.so")
-        set(XDNN_ROOT "${_kunlun_xdnn_hint}")
-      elseif(EXISTS "${_kunlun_xdnn_hint}/../libxdnn_pytorch.so")
-        get_filename_component(XDNN_ROOT "${_kunlun_xdnn_hint}/.." ABSOLUTE)
-      endif()
+    if(XDNN_ROOT STREQUAL "")
+      set(XDNN_ROOT "${XPU_ROOT}")
     endif()
     set(XDNN_ROOT "${XDNN_ROOT}" CACHE PATH "Kunlun xdnn (vendor op library) package root")
 
     find_library(XDNN_PYTORCH_LIB xdnn_pytorch
-        PATHS "${XDNN_ROOT}" NO_DEFAULT_PATH)
+        PATHS "${XDNN_ROOT}" "${XDNN_ROOT}/lib" NO_DEFAULT_PATH)
     find_path(XDNN_PYTORCH_INCLUDE_DIR xdnn_pytorch/xdnn_pytorch.h
         PATHS "${XDNN_ROOT}/include" NO_DEFAULT_PATH)
     if(NOT XDNN_PYTORCH_LIB OR NOT XDNN_PYTORCH_INCLUDE_DIR)
       message(FATAL_ERROR
         "FLAGOS_BUILD_VENDOR=ON for kunlunxin but the vendor xdnn op library was "
         "not found: need libxdnn_pytorch.so and include/xdnn_pytorch/xdnn_pytorch.h "
-        "under XDNN_ROOT (currently '${XDNN_ROOT}'). xdnn ships inside the vendor "
-        "torch package, not the XPU SDK, so set XDNN_ROOT to that package root, or "
-        "FLAGOS_VENDOR_TORCH_LIB to a directory holding libxdnn_pytorch.so, or "
-        "choose another accelerator: xdnn_pytorch is the only operator library the "
-        "XPU SDK provides, so a kunlunxin build always has FLAGOS_BUILD_VENDOR=ON.")
+        "under standalone XDNN_ROOT (currently '${XDNN_ROOT}').")
     endif()
     set(XDNN_PYTORCH_INCLUDE_DIRS "${XDNN_PYTORCH_INCLUDE_DIR}")
     message(STATUS "xdnn op library: ${XDNN_PYTORCH_LIB}")
@@ -714,6 +697,49 @@ elseif(_flagos_is_metax)
   if(NOT TARGET CUDA::nvToolsExt)
     add_library(CUDA::nvToolsExt INTERFACE IMPORTED)
   endif()
+elseif(_flagos_is_biren)
+  flagos_resolve_sdk_root(SUPA_HOME "/usr/local/birensupa/sdk/latest/supa" SUPA_HOME)
+  if(FLAGOS_NATIVE_HOSTS)
+    message(FATAL_ERROR "Biren does not support FLAGOS_NATIVE_HOSTS")
+  endif()
+  # Resolve both files from the same SDK even after a cached build changes roots.
+  unset(SUPA_RUNTIME_LIB CACHE)
+  find_library(SUPA_RUNTIME_LIB NAMES supa-runtime
+      PATHS "${SUPA_HOME}/lib" "${SUPA_HOME}/lib64" NO_DEFAULT_PATH)
+  if(NOT EXISTS "${SUPA_HOME}/include/supa_runtime.h" OR NOT SUPA_RUNTIME_LIB)
+    message(FATAL_ERROR
+        "Biren SUPA SDK not found under ${SUPA_HOME}. Set SUPA_HOME to the "
+        "directory containing include/supa_runtime.h and lib/libsupa-runtime.so.")
+  endif()
+  add_library(biren_runtime INTERFACE)
+  target_include_directories(biren_runtime INTERFACE "${SUPA_HOME}/include")
+  target_link_libraries(biren_runtime INTERFACE "${SUPA_RUNTIME_LIB}")
+  get_filename_component(FLAGOS_VENDOR_RPATH_DIRS "${SUPA_RUNTIME_LIB}" DIRECTORY)
+  list(APPEND CMAKE_INSTALL_RPATH "${FLAGOS_VENDOR_RPATH_DIRS}")
+  if(FLAGOS_BUILD_VENDOR)
+    flagos_resolve_sdk_root(SUBLAS_HOME "${SUPA_HOME}/../sublas" SUBLAS_HOME)
+    # Resolve the library from the current root, not a cached prior build's.
+    unset(SUBLAS_LIB CACHE)
+    find_library(SUBLAS_LIB NAMES sublas
+        PATHS "${SUBLAS_HOME}/lib" "${SUBLAS_HOME}/lib64" NO_DEFAULT_PATH)
+    if(NOT EXISTS "${SUBLAS_HOME}/include/sublas.h" OR NOT SUBLAS_LIB)
+      message(FATAL_ERROR
+          "FLAGOS_BUILD_VENDOR=ON but the Biren SUPA suBLAS SDK was not found "
+          "under ${SUBLAS_HOME}. Set SUBLAS_HOME to the directory containing "
+          "include/sublas.h and lib/libsublas.so (or lib64/libsublas.so), or "
+          "build with -DFLAGOS_BUILD_VENDOR=OFF.")
+    endif()
+    set(SUBLAS_INCLUDE_DIR "${SUBLAS_HOME}/include")
+    unset(BIREN_BRCC CACHE)
+    find_program(BIREN_BRCC NAMES brcc HINTS "${SUPA_HOME}/../brcc/bin" REQUIRED)
+    message(STATUS "Biren suBLAS SDK path: ${SUBLAS_HOME}")
+    message(STATUS "Biren suBLAS library: ${SUBLAS_LIB}")
+    get_filename_component(_biren_sublas_libdir "${SUBLAS_LIB}" DIRECTORY)
+    list(APPEND CMAKE_INSTALL_RPATH "${_biren_sublas_libdir}")
+    list(APPEND FLAGOS_VENDOR_RPATH_DIRS "${_biren_sublas_libdir}")
+  endif()
+  # Keep Torch's CMake package from probing for an NVIDIA toolkit.
+  add_library(torch::cudart INTERFACE IMPORTED)
 elseif(_flagos_is_cambricon)
   # Cambricon MLU (BANG) toolkit: libcnrt is the runtime and libcnnl the op
   # library. There is no CUDA-compat layer -- cnrt is its own API, and unlike

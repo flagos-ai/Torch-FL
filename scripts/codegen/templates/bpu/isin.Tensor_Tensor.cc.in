@@ -1,0 +1,31 @@
+  (void)assume_unique;
+  elem::CheckDevice(elements, "isin");
+  elem::CheckDevice(test_elements, "isin");
+  elem::CheckDtype(elements, "isin");
+  elem::CheckDtype(test_elements, "isin");
+  const Tensor e = elements.contiguous();
+  const Tensor te = test_elements.contiguous();
+  Tensor out = at::empty(e.sizes(), e.options().dtype(at::kBool));
+  const int64_t ne = e.numel();
+  const int64_t nt = te.numel();
+  if (ne == 0) return out;
+  const bool flt = elem::IsFloatType(e.scalar_type()) ||
+                   elem::IsFloatType(te.scalar_type());
+  if (flt) {
+    std::unordered_set<double> set;
+    set.reserve(static_cast<size_t>(nt) * 2 + 1);
+    for (int64_t i = 0; i < nt; ++i) set.insert(elem::ReadD(te, i));
+    for (int64_t i = 0; i < ne; ++i) {
+      const bool found = set.count(elem::ReadD(e, i)) != 0;
+      elem::WriteB(out, i, invert ? !found : found);
+    }
+  } else {
+    std::unordered_set<int64_t> set;
+    set.reserve(static_cast<size_t>(nt) * 2 + 1);
+    for (int64_t i = 0; i < nt; ++i) set.insert(elem::ReadI(te, i));
+    for (int64_t i = 0; i < ne; ++i) {
+      const bool found = set.count(elem::ReadI(e, i)) != 0;
+      elem::WriteB(out, i, invert ? !found : found);
+    }
+  }
+  return out;

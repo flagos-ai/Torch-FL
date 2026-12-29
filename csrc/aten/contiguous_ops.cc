@@ -11,7 +11,7 @@
 #include <ATen/NamedTensorUtils.h>
 #include <ATen/native/Resize.h>
 #include <ATen/ops/copy_native.h>
-#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON)
 #include <ATen/ops/view_as_real_native.h>
 #include <limits>
 #endif
@@ -30,6 +30,10 @@
 // Cambricon is native like Kunlunxin but its declaration is header-only, so it
 // is safe to include unconditionally: the namespace exists in every build and
 // StridedCopy is only called from the USE_CAMBRICON arm below.
+#include "backends/bpu/bpu_copy.h"
+#if defined(FLAGOS_BIREN_KERNEL)
+#include "backends/biren/generated/biren_copy.h"
+#endif
 #include "backends/cambricon/cambricon_copy.h"
 #if defined(USE_MPS)
 #include "backends/apple/mps_copy.h"
@@ -45,7 +49,7 @@
     !defined(USE_ASCEND) && \
     !defined(USE_TSINGMICRO) && !defined(USE_GCU) && !defined(USE_MUSA) && \
     !defined(USE_BPU) && !defined(USE_KUNLUNXIN) && !defined(USE_ILUVATAR) && \
-    !defined(USE_MPS)
+    !defined(USE_MPS) && !defined(USE_BIREN)
 #define FLAGOS_CONTIGUOUS_CUDA_BOXING 1
 #else
 #define FLAGOS_CONTIGUOUS_CUDA_BOXING 0
@@ -53,7 +57,7 @@
 
 namespace at::native::flagos {
 
-#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON)
 void ApplyHygonComplexMathBits(
     at::Tensor& result, bool conjugate, bool negative) {
   auto components = at::native::view_as_real(result);
@@ -125,7 +129,7 @@ at::Tensor materialize_math_bits_impl(
   if (!bits.active()) return self;
 
   auto result = self.clone(memory_format);
-#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_NATIVE_HOSTS) && defined(FLAGOS_FLAGGEMS_PYTHON)
+#if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON)
   // PyTorch clones lazy views before dispatching to an out kernel. Resolve
   // both bits on the components because the Triton neg kernel takes real inputs.
   if (result.is_privateuseone() && result.is_complex()) {
@@ -221,7 +225,8 @@ at::Tensor contiguous(
       musa_ops::MudnnCopy(self, result);
 #elif !defined(USE_ASCEND) && !defined(USE_TSINGMICRO) && !defined(USE_GCU) && \
     !defined(USE_MUSA) && !defined(USE_BPU) && !defined(USE_KUNLUNXIN) && \
-    !defined(USE_ILUVATAR) && !defined(USE_MPS) && !defined(USE_CAMBRICON)
+    !defined(USE_ILUVATAR) && !defined(USE_MPS) && !defined(USE_CAMBRICON) && \
+    !defined(USE_BIREN)
       // The CUDA gather: hand it to the native TensorIterator strided copy
       // kernel. `DeviceBoxingGuard` only rewrites device metadata to CUDA --
       // the kernel behind it is a CUDA DispatchStub, so the arm is chosen by
@@ -249,6 +254,10 @@ at::Tensor contiguous(
       // path is unavailable.
 #if defined(USE_GCU)
       const bool copied_on_device = gcu::StridedCopy(result, self);
+#elif defined(USE_BPU)
+      const bool copied_on_device = bpu::StridedCopy(result, self);
+#elif defined(FLAGOS_BIREN_KERNEL)
+      const bool copied_on_device = biren::TryCopy(self, result);
 #elif defined(USE_KUNLUNXIN)
       const bool copied_on_device = kunlunxin::StridedCopy(result, self);
 #elif defined(USE_CAMBRICON)
@@ -321,7 +330,8 @@ at::Tensor clone(
 #else
 #if !defined(USE_ASCEND) && !defined(USE_TSINGMICRO) && !defined(USE_GCU) && \
     !defined(USE_MUSA) && !defined(USE_BPU) && !defined(USE_KUNLUNXIN) && \
-    !defined(USE_ILUVATAR) && !defined(USE_MPS) && !defined(USE_CAMBRICON)
+    !defined(USE_ILUVATAR) && !defined(USE_MPS) && !defined(USE_CAMBRICON) && \
+    !defined(USE_BIREN)
   // Use DeviceBoxingGuard to leverage CUDA's native strided copy kernel
   // instead of an expensive CPU round-trip -- but only in a wheel whose torch
   // actually ships that kernel. See the note above
@@ -345,6 +355,10 @@ at::Tensor clone(
   // (1, 24, 4114, 4114) fp32 shape against 4.6 ms for the vendor call.
 #if defined(USE_GCU)
   const bool copied_on_device = gcu::StridedCopy(result, self);
+#elif defined(USE_BPU)
+  const bool copied_on_device = bpu::StridedCopy(result, self);
+#elif defined(FLAGOS_BIREN_KERNEL)
+  const bool copied_on_device = biren::TryCopy(self, result);
 #elif defined(USE_KUNLUNXIN)
   const bool copied_on_device = kunlunxin::StridedCopy(result, self);
 #elif defined(USE_CAMBRICON)

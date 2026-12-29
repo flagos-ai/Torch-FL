@@ -169,25 +169,27 @@ class KernelEntry:
         return values, options
 
     def autotuner_config(self, wrapper, args, options):
-        from flag_gems.flagtune import cost_model
         from flag_gems.runtime import TuningMode
         from flag_gems.utils.libentry import LibTuner, LibTunerRunMode
+        from triton.runtime import Autotuner
 
         fixed = self.eager_config
         lib_tuner = isinstance(wrapper, LibTuner)
+        nvidia_autotuner = (
+            type(wrapper) is Autotuner
+            and _launcher.backend_contract()["vendor"] == "nvidia"
+        )
         if (lib_tuner and not self.permit_single_config) or (
-            not lib_tuner and fixed is None
+            not lib_tuner and fixed is None and not nvidia_autotuner
         ):
             return None
-        if lib_tuner and self.entry._has_flagtune_tuner:
-            self.entry._apply_flagtune()
         if (
             LibTunerRunMode(getattr(wrapper, "_run_mode", LibTunerRunMode.NORMAL))
             is not LibTunerRunMode.NORMAL
             or getattr(wrapper, "shared_config_pre_hook", None) is not None
         ):
             return None
-        if fixed is not None and (
+        if (fixed is not None or nvidia_autotuner) and (
             getattr(wrapper, "user_defined_pre_hook", False)
             or getattr(wrapper, "user_defined_post_hook", False)
             or getattr(wrapper, "reset_to_zero", ())
@@ -199,6 +201,8 @@ class KernelEntry:
         configs = wrapper.configs
         cost_model_mode = lib_tuner and wrapper._flagtune_mode is TuningMode.COST_MODEL
         if cost_model_mode:
+            from flag_gems.flagtune.inference import cost_model
+
             # Use the published tuner's legal runtime candidate domain.
             if getattr(wrapper, "early_config_prune", None) is not None:
                 return None
@@ -217,6 +221,21 @@ class KernelEntry:
                 ),
                 None,
             )
+        if nvidia_autotuner and len(configs) > 1:
+            # Use the same shape and dtype key as Autotuner.run. A miss still
+            # belongs to Triton so it can benchmark and select a configuration.
+            named = {**dict(zip(wrapper.arg_names, args)), **options}
+            named = {
+                name: value
+                for name, value in named.items()
+                if name in wrapper.arg_names
+            }
+            key = tuple(named[name] for name in wrapper.keys if name in named)
+            key += tuple(
+                str(value.dtype) for value in named.values() if hasattr(value, "dtype")
+            )
+            config = wrapper.cache.get(key)
+            return config if config is not None and config.pre_hook is None else None
         if cost_model_mode:
             # The cost model skips prediction for a singleton. Preserve
             # existing tuning when it could select another configuration.
@@ -270,11 +289,23 @@ class KernelEntry:
         if kwargs["warmup"]:
             return False
         device = _C._get_device()
+        values, options = self.restore_constexpr_types(args, kwargs)
+        if self.permit_single_config and getattr(
+            self.entry, "_has_flagtune_tuner", False
+        ):
+            from flag_gems.utils.libentry import LibTuner
+
+            if isinstance(self.entry.fn, LibTuner):
+                with self.entry.lock:
+                    if self.native_cache.missing_key(args, kwargs, device) is None:
+                        return True
+                # FlagTune acquires entry.lock itself. Initialize before the
+                # compilation critical section and recheck the cache under lock.
+                self.entry._apply_flagtune(device, values, dict(options, grid=grid))
         with self.entry.lock:
             key = self.native_cache.missing_key(args, kwargs, device)
             if key is None:
                 return True
-            values, options = self.restore_constexpr_types(args, kwargs)
             metadata = self.compile_metadata(values, options, grid)
             if metadata is None:
                 return False
@@ -496,6 +527,19 @@ class EnflamePointwiseOverload:
         return result
 
 
+def _pointwise_fill_tile(owner, major):
+    # The shared generator's fixed tiles are a Hopper optimization. Other
+    # vendors can report the same major without using that launch policy.
+    if major < 9 or "fill_scalar" not in owner._scalar_fn.__name__:
+        return 0
+    one_dim = owner.config.prefer_1d_tile
+    if getattr(owner, "_native_pointwise_hygon", False):
+        return 64 if one_dim else 0
+    if _launcher.backend_contract()["vendor"] == "nvidia":
+        return 1024 if one_dim else 64
+    return 0
+
+
 class PointwiseOverload:
     """Rank-independent adapter for FlagGems' original pointwise kernel ABI."""
 
@@ -503,12 +547,14 @@ class PointwiseOverload:
         self.owner = owner
         self.ndim = ndim
         self.kernel = kernel
+        self.fill_tile = _pointwise_fill_tile(owner, _pointwise_helpers[5])
         self.native = _launcher.PointwiseSchedule(
             owner,
             ndim,
             kernel,
             _pointwise_helpers,
             (_C._exchangeDevice, _C._set_device),
+            fill_tile=self.fill_tile,
         )
 
     def __call__(self, *args, **kwargs):
@@ -536,21 +582,16 @@ class PointwiseOverload:
                 stride_order,
                 balanced,
                 all_complex,
-                major,
+                _,
             ) = _pointwise_helpers
             hygon = getattr(owner, "_native_pointwise_hygon", False)
             max_tile = config.max_tile_size // (
                 2 if not hygon and all_complex(schema) else 1
             )
-            fill = (
-                "fill_scalar" in owner._scalar_fn.__name__
-                and major >= 9
-                and (not hygon or config.prefer_1d_tile)
-            )
             task = (num_tasks,) if config.prefer_1d_tile else shape
             tile_sizes = (
-                (1024 if config.prefer_1d_tile and not hygon else 64,)
-                if fill
+                (1,) * (len(task) - 1) + (self.fill_tile,)
+                if self.fill_tile
                 else tile_heuristic(max_tile, *task)
             )
             tile_size = math.prod(tile_sizes)
@@ -563,7 +604,9 @@ class PointwiseOverload:
                 num_ctas, tiles_per_cta = balanced(num_tiles, config.max_grid_size[0])
             else:
                 num_ctas = (
-                    num_tiles if fill else min(config.max_grid_size[0], num_tiles)
+                    num_tiles
+                    if self.fill_tile
+                    else min(config.max_grid_size[0], num_tiles)
                 )
                 tiles_per_cta = (num_tiles + num_ctas - 1) // num_ctas
             num_warps = warp_heuristic(tile_size)
