@@ -169,6 +169,50 @@ def test_bf16_add_handles_transposed_input(require_ops, alpha):
 
 
 @pytest.mark.parametrize(
+    "dtype,aten_dtype,scalar_value,tensor_value",
+    [
+        (torch.float16, "Half", 4097.0, -4096.0),
+        (BF16, "BFloat16", 10000.0, -9984.0),
+    ],
+)
+@pytest.mark.parametrize("scalar_first", [False, True])
+def test_low_precision_add_cancels_cpu_scalar_tensor(
+    routes, dtype, aten_dtype, scalar_value, tensor_value, scalar_first
+):
+    if routes(aten_dtype).get("add.Tensor") != "biren":
+        pytest.skip("Requires the Biren scalar conversion path")
+    scalar = torch.tensor(scalar_value, dtype=FP32)
+    cpu = torch.tensor([tensor_value], dtype=dtype)
+    op = torch.ops.aten.add.Tensor
+    source = cpu.to(DEVICE)
+    ref = (scalar, cpu) if scalar_first else (cpu, scalar)
+    # Both the scalar and alpha round before the addition in the CPU reference.
+    for alpha in (1.0, 1.0 + 2**-12):
+        expected = op(*ref, alpha=alpha)
+        for value in (scalar, scalar.to(DEVICE)):
+            args = (value, source) if scalar_first else (source, value)
+            assert_exact(op(*args, alpha=alpha), expected)
+
+
+@pytest.mark.parametrize("dtype", [FP32, torch.float64])
+def test_mixed_devices_rejected_before_dtype_fallback(routes, dtype):
+    ops = ("add.Tensor", "mul.Tensor", "addmm", "native_layer_norm")
+    if any(routes("Float").get(op) != "biren" for op in ops):
+        pytest.skip("Requires the generated Biren device checks")
+    cpu = torch.ones(1, dtype=dtype)
+    device = torch.ones((2, 1), dtype=dtype).to(DEVICE)
+    for op in (torch.add, torch.mul):
+        for args in ((cpu, device), (device, cpu)):
+            with pytest.raises(RuntimeError, match="same device"):
+                op(*args)
+    with pytest.raises(RuntimeError, match="same device"):
+        torch.addmm(cpu, device, device.T)
+    for weight, bias in ((cpu, None), (None, cpu)):
+        with pytest.raises(RuntimeError, match="same device"):
+            torch.native_layer_norm(device, (1,), weight, bias, 1e-5)
+
+
+@pytest.mark.parametrize(
     "dtype,aten_dtype", [(torch.int32, "Int"), (torch.int64, "Long")]
 )
 @pytest.mark.parametrize("output_size", [None, 6])
@@ -1102,3 +1146,153 @@ def test_matrix_product(require_ops, op, left, right, transpose, dtype, route):
         dx, dy = torch.autograd.grad(actual, (x, y), grad.to(DEVICE))
         assert_exact(dx, apply(grad, rhs.transpose(-2, -1)))
         assert_exact(dy, apply(lhs.transpose(-2, -1), grad))
+
+
+@pytest.mark.parametrize("dtype,route", _FLOATING_ROUTES)
+@pytest.mark.parametrize("k,beta", [(7, 0.25), (0, -0.5), (7, 0.0), (0, 0.0)])
+def test_addmm_scaled_bias(require_ops, dtype, route, k, beta):
+    require_ops(route, "addmm")
+    lhs = values((k, 5), dtype).t()
+    rhs = values((3, k), dtype).t()
+    bias = values((3,), dtype)
+    if not beta:
+        bias.fill_(float("nan"))
+    inputs = [value.to(DEVICE) for value in (bias, lhs, rhs)]
+    actual = torch.addmm(*inputs, alpha=-0.5, beta=beta)
+    expected = torch.addmm(bias, lhs, rhs, alpha=-0.5, beta=beta)
+    assert_exact(actual, expected)
+    torch.testing.assert_close(inputs[0].cpu(), bias, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype,route", _FLOATING_ROUTES)
+@pytest.mark.parametrize("op", ["add", "mul"])
+def test_pointwise_broadcast_and_host_scalar(routes, require_ops, dtype, route, op):
+    require_ops(route, op + ".Tensor")
+    cpu = values((7, 5), dtype).t()
+    column = values((5, 1), dtype)
+    x = cpu.to(DEVICE)
+    apply = getattr(torch, op)
+    assert_exact(apply(x, column.to(DEVICE)), apply(cpu, column))
+    # A Python number can select the wrapped Tensor path even when the wheel
+    # provides a separate Scalar kernel. Exercise the declared overload.
+    scalar = (
+        getattr(torch.ops.aten, op).Scalar
+        if routes(route).get(op + ".Scalar", "none") != "none"
+        else apply
+    )
+    assert_exact(scalar(x, 0.25), scalar(cpu, 0.25))
+    assert_exact(x, cpu)
+
+
+_FORWARD_TOLERANCES = {
+    FP32: (2e-5, 3e-6),
+    torch.float16: (2e-3, 1e-3),
+    BF16: (1.6e-2, 3e-3),
+}
+
+
+@pytest.mark.parametrize("dtype,route", _FLOATING_ROUTES)
+@pytest.mark.parametrize("dim", [0, 1, -1])
+@pytest.mark.parametrize("strided", [False, True])
+def test_softmax_forward_matches_cpu(require_ops, dtype, route, dim, strided):
+    require_ops(route, "_softmax")
+    cpu = values((2, 3, 4, 5), dtype)
+    if strided:
+        cpu = cpu.transpose(1, 2)
+    expected = F.softmax(cpu, dim=dim)
+    actual = F.softmax(cpu.to(DEVICE), dim=dim)
+    assert actual.device == DEVICE
+    assert actual.dtype == dtype
+    assert actual.shape == expected.shape
+    rtol, atol = _FORWARD_TOLERANCES[dtype]
+    torch.testing.assert_close(
+        actual.cpu(), expected, rtol=rtol, atol=atol, equal_nan=True
+    )
+
+
+def test_fp32_long_softmax_matches_double_reference(require_ops):
+    require_ops("Float", "_softmax")
+    cpu = torch.zeros((2, 131072), dtype=FP32)
+    cpu[0, 0] = cpu[1, -1] = 17
+    reference = F.softmax(cpu.double(), dim=-1)
+    result = F.softmax(cpu.to(DEVICE), dim=-1)
+    assert result.device == DEVICE
+    assert result.dtype == FP32
+    actual = result.cpu()
+    torch.testing.assert_close(actual, reference.float(), rtol=1e-4, atol=1e-8)
+    torch.testing.assert_close(actual[0], actual[1].flip(0), rtol=1e-4, atol=1e-8)
+    torch.testing.assert_close(
+        actual.sum(-1, dtype=torch.float64),
+        reference.sum(-1),
+        rtol=1e-4,
+        atol=1e-6,
+    )
+
+
+@pytest.mark.parametrize("dtype,route", _FLOATING_ROUTES)
+@pytest.mark.parametrize("approximate", ["none", "tanh"])
+@pytest.mark.parametrize("strided", [False, True])
+def test_gelu_forward_matches_cpu(require_ops, dtype, route, approximate, strided):
+    require_ops(route, "gelu")
+    cpu = values((7, 5), dtype)
+    if strided:
+        cpu = cpu.t()
+    expected = F.gelu(cpu, approximate=approximate)
+    actual = F.gelu(cpu.to(DEVICE), approximate=approximate)
+    assert actual.device == DEVICE
+    assert actual.dtype == dtype
+    assert actual.shape == expected.shape
+    rtol, atol = _FORWARD_TOLERANCES[dtype]
+    torch.testing.assert_close(
+        actual.cpu(), expected, rtol=rtol, atol=atol, equal_nan=True
+    )
+
+
+@pytest.mark.parametrize("dtype,route", _FLOATING_ROUTES)
+@pytest.mark.parametrize(
+    "shape,normalized_shape,affine,strided",
+    [
+        ((2, 3, 4), (4,), "none", False),
+        ((2, 3, 4), (4,), "weight", True),
+        ((2, 3, 4), (4,), "bias", True),
+        ((2, 3, 4), (3, 4), "both", False),
+        ((2, 3, 4), (3, 4), "both", True),
+    ],
+    ids=[
+        "no-affine",
+        "weight",
+        "bias",
+        "non-last-dims",
+        "non-last-dims-strided",
+    ],
+)
+def test_native_layer_norm_matches_cpu(
+    require_ops, dtype, route, shape, normalized_shape, affine, strided
+):
+    require_ops(route, "native_layer_norm")
+    backing = values((*shape[:-1], shape[-1] * 2) if strided else shape, dtype)
+    cpu, source = backing, backing.to(DEVICE)
+    if strided:
+        cpu, source = cpu[..., ::2], source[..., ::2]
+        assert not source.is_contiguous()
+    weight = (
+        values(normalized_shape, dtype) + 0.75 if affine in {"weight", "both"} else None
+    )
+    bias = (
+        values(normalized_shape, dtype) - 0.25 if affine in {"bias", "both"} else None
+    )
+    expected = torch.native_layer_norm(cpu, normalized_shape, weight, bias, 1e-5)
+    actual = torch.native_layer_norm(
+        source,
+        normalized_shape,
+        weight.to(DEVICE) if weight is not None else None,
+        bias.to(DEVICE) if bias is not None else None,
+        1e-5,
+    )
+
+    for result, reference in zip(actual, expected, strict=True):
+        assert result.device == DEVICE
+        rtol, atol = _FORWARD_TOLERANCES[reference.dtype]
+        torch.testing.assert_close(
+            result.cpu(), reference, rtol=rtol, atol=atol, equal_nan=True
+        )

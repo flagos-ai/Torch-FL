@@ -63,6 +63,28 @@ suError_t Cast(void* output, const void* input, int64_t n, bool bf16,
   return suGetLastError();
 }
 
+__global__ void Pointwise(float* out, const float* a, const float* b,
+                          float scalar_a, float scalar_b, float alpha,
+                          bool multiply, int64_t count) {
+  for (int64_t i = block_idx.x * block_dim.x + thread_idx.x; i < count;
+       i += block_dim.x * grid_dim.x) {
+    const float x = a ? a[i] : scalar_a;
+    const float y = b ? b[i] : scalar_b;
+    out[i] = multiply ? x * y : x + alpha * y;
+  }
+}
+
+suError_t Binary(float* out, const float* a, const float* b,
+                 float scalar_a, float scalar_b, float alpha, bool multiply,
+                 int64_t count, suStream_t stream) {
+  if (count == 0) return suSuccess;
+  constexpr int threads = 256;
+  const int blocks = count > 4096 * threads ? 4096 : (count + threads - 1) / threads;
+  suLaunchKernel(Pointwise, blocks, threads, 0, stream, out, a, b,
+                 scalar_a, scalar_b, alpha, multiply, count);
+  return suGetLastError();
+}
+
 struct Layout {
   int64_t sizes[8];
   int64_t strides[8];
@@ -102,6 +124,174 @@ suError_t GatherDense(void* dst, const void* src, int64_t count, int rank,
   suLaunchKernel(Gather, blocks, threads, 0, stream,
                  static_cast<unsigned char*>(dst),
                  static_cast<const unsigned char*>(src), count, layout);
+  return suGetLastError();
+}
+
+namespace {
+
+__global__ void SoftmaxRows(float* out, const float* input, int64_t rows,
+                            int64_t dim_size, int64_t inner) {
+  const int64_t step = static_cast<int64_t>(block_dim.x) * grid_dim.x;
+  for (int64_t row = static_cast<int64_t>(block_idx.x) * block_dim.x +
+           thread_idx.x; row < rows; row += step) {
+    const int64_t outer_index = row / inner;
+    const int64_t inner_index = row % inner;
+    const int64_t base = (outer_index * dim_size) * inner + inner_index;
+    float max_value = input[base];
+    for (int64_t d = 0; d < dim_size; ++d) {
+      const float value = input[base + d * inner];
+      if (value > max_value) max_value = value;
+    }
+    float sum = 0.0f;
+    float error = 0.0f;
+    for (int64_t d = 0; d < dim_size; ++d) {
+      const float value = expf(input[base + d * inner] - max_value);
+      out[base + d * inner] = value;
+      // Kahan summation retains the small terms after a dominant logit.
+      const float adjusted = value - error;
+      const float next = sum + adjusted;
+      error = (next - sum) - adjusted;
+      sum = next;
+    }
+    const float inv_sum = 1.0f / sum;
+    for (int64_t d = 0; d < dim_size; ++d) {
+      out[base + d * inner] *= inv_sum;
+    }
+  }
+}
+
+__global__ void GeluElements(float* out, const float* input, int64_t count,
+                             bool tanh_mode) {
+  const int64_t step = static_cast<int64_t>(block_dim.x) * grid_dim.x;
+  for (int64_t i = static_cast<int64_t>(block_idx.x) * block_dim.x +
+           thread_idx.x; i < count; i += step) {
+    const float x = input[i];
+    float value;
+    if (tanh_mode) {
+      const float inner =
+          0.7978845608028654f * (x + 0.044715f * (x * x * x));
+      value = 0.5f * x * (1.0f + tanhf(inner));
+    } else {
+      value = 0.5f * x * (1.0f + erff(x * 0.7071067811865476f));
+    }
+    out[i] = value;
+  }
+}
+
+struct Moments {
+  int64_t n = 0;
+  float mean = 0.f;
+  float m2 = 0.f;
+
+  __device__ void Add(float x) {
+    const float delta = x - mean;
+    mean = fmaf(delta, 1.f / static_cast<float>(++n), mean);
+    m2 = fmaf(delta, x - mean, m2);
+  }
+
+  __device__ void Merge(const Moments& other) {
+    if (!other.n) return;
+    const float delta = other.mean - mean;
+    const float ratio = static_cast<float>(other.n) / static_cast<float>(n + other.n);
+    m2 = fmaf(delta * static_cast<float>(n), ratio * delta, m2 + other.m2);
+    mean = fmaf(delta, ratio, mean);
+    n += other.n;
+  }
+};
+
+// Match the FP32 reference's eight accumulators and 16-vector chunks.
+// With nearly constant inputs a one-ulp difference in mean is amplified
+// by the reciprocal standard deviation. Fold partial chunks first.
+__device__ Moments RowMoments(const float* input, int64_t cols) {
+  constexpr int lanes = 8;
+  constexpr int chunk = 16;
+  const int64_t vectors = cols / lanes;
+  Moments result;
+  for (int64_t i = vectors * lanes; i < cols; ++i) result.Add(input[i]);
+  for (int lane = 0; lane < lanes && vectors; ++lane) {
+    // Bound scratch space for large normalized dimensions.
+    constexpr int levels = 8;
+    Moments stack[levels];
+    for (int64_t first = 0; first < vectors; first += chunk) {
+      Moments part;
+      for (int j = 0; j < chunk && first + j < vectors; ++j) {
+        part.Add(input[(first + j) * lanes + lane]);
+      }
+      int level = 0;
+      while (level < levels - 1 && stack[level].n) {
+        stack[level].Merge(part);
+        part = stack[level];
+        stack[level++] = Moments{};
+      }
+      stack[level].Merge(part);
+    }
+    for (int i = 1; i < levels; ++i) stack[0].Merge(stack[i]);
+    result.Merge(stack[0]);
+  }
+  return result;
+}
+
+__global__ void LayerNormRows(float* out, float* mean_out, float* rstd_out,
+                              const float* input, const float* weight,
+                              const float* bias, int64_t rows, int64_t cols,
+                              float eps) {
+  const int64_t step = static_cast<int64_t>(block_dim.x) * grid_dim.x;
+  for (int64_t row = static_cast<int64_t>(block_idx.x) * block_dim.x +
+           thread_idx.x; row < rows; row += step) {
+    const auto moments = cols ? RowMoments(input + row * cols, cols) : Moments{};
+    const float mean = moments.mean;
+    const float rstd = cols
+        ? 1.f / sqrtf(moments.m2 / static_cast<float>(cols) + eps)
+        : __builtin_nanf("");
+    mean_out[row] = mean;
+    rstd_out[row] = rstd;
+    for (int64_t c = 0; c < cols; ++c) {
+      const int64_t offset = row * cols + c;
+      float value = (input[offset] - mean) * rstd;
+      if (weight) value *= weight[c];
+      if (bias) value += bias[c];
+      out[offset] = value;
+    }
+  }
+}
+
+}  // namespace
+
+suError_t Softmax(float* out, const float* input, int64_t outer, int64_t inner,
+                  int64_t dim_size, suStream_t stream) {
+  const int64_t rows = outer * inner;
+  if (rows == 0 || dim_size == 0) return suSuccess;
+  constexpr int threads = 256;
+  const int blocks = rows > 4096 * threads
+      ? 4096
+      : static_cast<int>((rows + threads - 1) / threads);
+  suLaunchKernel(SoftmaxRows, blocks, threads, 0, stream, out, input, rows,
+                 dim_size, inner);
+  return suGetLastError();
+}
+
+suError_t Gelu(float* out, const float* input, int64_t count, bool tanh_mode,
+               suStream_t stream) {
+  if (count == 0) return suSuccess;
+  constexpr int threads = 256;
+  const int blocks = count > 4096 * threads
+      ? 4096
+      : static_cast<int>((count + threads - 1) / threads);
+  suLaunchKernel(GeluElements, blocks, threads, 0, stream, out, input, count,
+                 tanh_mode);
+  return suGetLastError();
+}
+
+suError_t LayerNorm(float* out, float* mean, float* rstd, const float* input,
+                    const float* weight, const float* bias, int64_t rows,
+                    int64_t cols, float eps, suStream_t stream) {
+  if (rows == 0) return suSuccess;
+  constexpr int threads = 256;
+  const int blocks = rows > 4096 * threads
+      ? 4096
+      : static_cast<int>((rows + threads - 1) / threads);
+  suLaunchKernel(LayerNormRows, blocks, threads, 0, stream, out, mean, rstd,
+                 input, weight, bias, rows, cols, eps);
   return suGetLastError();
 }
 

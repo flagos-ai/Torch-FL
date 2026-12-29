@@ -70,7 +70,7 @@ See the [Compatibility Matrix](docs/reference/compatibility.md) for support and 
 | Iluvatar BI-V150 | FlagGems with native CoreX kernels | Eager | **Experimental** | [Iluvatar](docs/vendors/iluvatar/installation.md) |
 | Cambricon MLU | FlagGems with native CNNL kernels | Validation results pending | **Experimental** | — |
 | Apple Silicon (MPS) | Metal / MPSGraph | Selected eager operators | **Experimental** | [MPS](docs/vendors/mps/installation.md) |
-| Biren | SUPA and suBLAS | `neg`, `mm` and `bmm` with FP32 computation | **Experimental** | [Biren](docs/vendors/biren/installation.md) |
+| Biren | SUPA and suBLAS | `neg`, `mm`, `bmm`, `addmm`, `add.Tensor`, `mul.Tensor`, `_softmax`, `gelu` and `native_layer_norm`, functional only in FP32 for Half, Float and BFloat16, with CPU fallback for unrouted ops | **Experimental** | [Biren](docs/vendors/biren/installation.md) |
 
 **Status definitions:**
 
