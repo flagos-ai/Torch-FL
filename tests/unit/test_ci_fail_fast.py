@@ -159,6 +159,7 @@ def test_draft_hardware_waits_for_review_and_ready_prs_keep_parity():
     workflow = yaml.safe_load(CI.read_text())
     jobs = workflow["jobs"]
     assert "ready_for_review" in workflow[True]["pull_request"]["types"]
+    assert workflow["concurrency"]["cancel-in-progress"] is True
     assert jobs["platform-pipeline"]["if"] == (
         "github.event_name != 'pull_request' || github.event.pull_request.draft != true"
     )

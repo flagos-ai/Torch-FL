@@ -14,6 +14,7 @@
 
 #include <acl/acl_base_rt.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -194,7 +195,7 @@ FLAGOS_EXPORT aclrtStream GetDefaultAclStreamForDevice(int device_index) {
     stream = nullptr;
     // Do not cache a failure: a transient one (a device still busy at init)
     // recovers on the next op, while caching nullptr would pin the process to
-    // an unordered stream for the rest of its life -- DrainDefaultAclStreams
+    // an unordered stream for the rest of its life. The copy barrier
     // skips null entries, so nothing would ever drain the work these ops left
     // on the runtime's default stream. Print once per device either way.
     if (!default_stream_failures[device_index]) {
@@ -251,7 +252,7 @@ FLAGOS_EXPORT void WaitForAscendEagerSubmissions() {
     EagerQueue().WaitUntilSubmitted();
 }
 
-FLAGOS_EXPORT void DrainDefaultAclStreams() {
+FLAGOS_EXPORT void DrainAclStreamsForBlockingCopy() {
   FlushAscendEager();
   std::vector<std::pair<int, aclrtStream>> snapshot;
   {
@@ -261,6 +262,14 @@ FLAGOS_EXPORT void DrainDefaultAclStreams() {
       if (entry.second != nullptr) {
         snapshot.emplace_back(entry.first, entry.second);
       }
+    }
+  }
+
+  for (const auto& entry : current_streams) {
+    if (entry.second != nullptr &&
+        std::find(snapshot.begin(), snapshot.end(),
+                  std::make_pair(entry.first, entry.second)) == snapshot.end()) {
+      snapshot.emplace_back(entry.first, entry.second);
     }
   }
 
@@ -345,6 +354,10 @@ void SetCurrentStream(int device_index, void* stream) {
 
 extern "C" FLAGOS_EXPORT void FlagosAscendDrainHostSubmissions() {
   at::native::flagos::ascend::FlushAscendEager();
+}
+
+extern "C" FLAGOS_EXPORT bool FlagosAscendSupportsSelectedStreamBlockingCopies() {
+  return true;
 }
 
 extern "C" FLAGOS_EXPORT int FlagosAscendFlushHostSubmissions() noexcept {

@@ -28,6 +28,25 @@ CPU_TORCH_INDEX_URL="${TORCH_FL_CPU_TORCH_INDEX_URL:-$CPU_TORCH_INDEX_URL_DEFAUL
 CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
 PIP_INDEX_URL_ARG="${TORCH_FL_PIP_INDEX_URL:-$PIP_INDEX_URL_DEFAULT}"
 
+# Print the include prefix containing gcu/topsaten/topsaten.h for a TopsRider
+# root. The runtime libraries live under the SDK root, but the topsaten headers
+# may be installed system-wide at /usr/include/gcu instead of $root/include/gcu.
+find_topsaten_include_root() {
+  local root="$1" candidate
+  local -a candidates=(
+    "$root/include"
+    "/usr/include"
+  )
+
+  for candidate in "${candidates[@]}"; do
+    if [[ -f "$candidate/gcu/topsaten/topsaten.h" ]]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
 discover_tops_root() {
   local candidate found
   local -a candidates=(
@@ -40,8 +59,8 @@ discover_tops_root() {
 
   for candidate in "${candidates[@]}"; do
     [[ -z "$candidate" ]] && continue
-    if [[ -f "$candidate/lib/libtopsrt.so" &&
-          -f "$candidate/include/gcu/topsaten/topsaten.h" ]]; then
+    if [[ -f "$candidate/lib/libtopsrt.so" ]] &&
+       find_topsaten_include_root "$candidate" >/dev/null; then
       printf '%s' "$candidate"
       return 0
     fi
@@ -51,7 +70,8 @@ discover_tops_root() {
     -print -quit 2>/dev/null || true)"
   if [[ -n "$found" ]]; then
     candidate="$(dirname "$(dirname "$found")")"
-    if [[ -f "$candidate/include/gcu/topsaten/topsaten.h" ]]; then
+    if [[ -f "$candidate/lib/libtopsrt.so" ]] &&
+       find_topsaten_include_root "$candidate" >/dev/null; then
       printf '%s' "$candidate"
       return 0
     fi
@@ -60,11 +80,16 @@ discover_tops_root() {
 }
 
 if ! TOPS_HOME="$(discover_tops_root)"; then
-  echo "::error::TopsRider SDK not found; expected lib/libtopsrt.so and include/gcu/topsaten/topsaten.h" >&2
+  echo "::error::TopsRider SDK not found; expected lib/libtopsrt.so and topsaten/topsaten.h under include/gcu or /usr/include/gcu" >&2
   exit 1
 fi
 export TOPS_HOME
 echo "TOPS_HOME=$TOPS_HOME"
+
+if ! TOPSATEN_INCLUDE_ROOT="$(find_topsaten_include_root "$TOPS_HOME")"; then
+  echo "::error::topsaten/topsaten.h was not found under $TOPS_HOME/include/gcu or /usr/include/gcu" >&2
+  exit 1
+fi
 
 TOPSATEN_LIB="${TOPSATEN_LIB:-}"
 if [[ -z "$TOPSATEN_LIB" ]]; then
@@ -105,7 +130,11 @@ export FLAGOS_DISABLE_CUDA_ASSETS=1
 unset CUDA_HOME 2>/dev/null || true
 unset CUDA_PATH 2>/dev/null || true
 
-export CPATH="$TOPS_HOME/include/gcu:$TOPS_HOME/include${CPATH:+:$CPATH}"
+TOPS_GCU_CPATH="$TOPS_HOME/include/gcu"
+if [[ "$TOPSATEN_INCLUDE_ROOT" != "$TOPS_HOME/include" ]]; then
+  TOPS_GCU_CPATH="$TOPSATEN_INCLUDE_ROOT/gcu:$TOPS_GCU_CPATH"
+fi
+export CPATH="$TOPS_GCU_CPATH:$TOPS_HOME/include${CPATH:+:$CPATH}"
 export LIBRARY_PATH="$TOPS_HOME/lib:$TOPSATEN_LIB_DIR${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export LD_LIBRARY_PATH="$TOPS_HOME/lib:$TOPSATEN_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
@@ -215,18 +244,18 @@ install_flagtree
 # Uninstall it again to keep the isolated venv free of the vendor ABI.
 "$VENV_PYTHON" -m pip uninstall -y torch_gcu 2>/dev/null || true
 
-# The Hygon, Ascend and Enflame indexes publish the same 5.4.0 Python wheel.
-# Select the Enflame index so this job never needs a GitHub source checkout.
+# The shared FlagOS RC index publishes the pinned FlagGems wheel, so this job
+# never needs a GitHub source checkout.
 FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
-FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-enflame/simple}"
+FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 install_flag_gems
 
-# The GCU host's TopsRider toolkit measures 1.9.10, the version the pinned
-# FlagCX wheel is built for. That wheel's _C extension links torch_gcu, so only
-# the FlagOS vendor-Python tree at /flagos -- which carries it -- can load it.
+# The FlagOS runtime supplies the vendor Python tree. The TOPS 1.9.29 FlagCX
+# candidate is published to the same shared FlagOS RC index.
 if [[ "$VENDOR_PYTHON" == /flagos/* ]]; then
   FLAGCX_VERSION="${TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_gcu}"
-  pip_retry --no-deps --only-binary=:all: --index-url "$FLAGGEMS_INDEX_URL" \
+  FLAGCX_INDEX_URL="${TORCH_FL_FLAGCX_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
+  pip_retry --no-deps --only-binary=:all: --index-url "$FLAGCX_INDEX_URL" \
     "flagcx===$FLAGCX_VERSION"
   export FLAGCX_TORCH_BACKEND=flagos
   # torch_fl._C is built after this script provisions the environment.
@@ -234,11 +263,8 @@ if [[ "$VENDOR_PYTHON" == /flagos/* ]]; then
 fi
 
 # FlagGems' own runtime deps, installed one at a time for the IncompleteRead
-# reason above. numpy is deliberately not listed: the CPU torch wheel does not
-# pull it in, and nothing on this path imports it -- FlagGems' GCU route and the
-# integration tests are both numpy-free. pip still warns that flag_gems declares
-# a numpy requirement it cannot satisfy; that warning is expected here and is not
-# a failure, because flag_gems is installed with --no-deps.
+# reason above. The isolated integration check imports NumPy.
+pip_retry --index-url "$PIP_INDEX_URL_ARG" 'numpy<2'
 pip_retry --index-url "$PIP_INDEX_URL_ARG" 'packaging>=26.0'
 pip_retry --index-url "$PIP_INDEX_URL_ARG" 'PyYAML==6.0.1'
 pip_retry --index-url "$PIP_INDEX_URL_ARG" 'sqlalchemy==2.0.48'

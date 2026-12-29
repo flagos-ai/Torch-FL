@@ -1,0 +1,13 @@
+  elem::CheckDevice(self, "$op");
+  TORCH_CHECK(elem::IsFloatType(self.scalar_type()),
+              "s600ops: isneginf expects float32/float16, got ",
+              self.scalar_type());
+  Tensor out = at::empty(self.sizes(), self.options().dtype(at::kBool));
+  const int64_t n = self.numel();
+  const auto shape = self.sizes().vec();
+  const auto es = elem::EffStrides(self, shape);
+  for (int64_t i = 0; i < n; ++i) {
+    const double v = elem::ReadD(self, elem::Offset(i, shape, es));
+    elem::WriteB(out, i, std::isinf(v) && v < 0.0);
+  }
+  return out;

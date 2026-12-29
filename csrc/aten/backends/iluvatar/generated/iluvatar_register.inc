@@ -31,3 +31,4 @@
   m.impl("convolution", WrapperConvolution);
   m.impl("mm", WrapperMm);
   m.impl("native_batch_norm", WrapperNativeBatchNorm);
+  m.impl("zeros_like", WrapperZerosLike);

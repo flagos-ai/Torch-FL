@@ -30,6 +30,7 @@ GROUPS = (
     "math_bits_contract",
     "profiler_contract",
     "torch_compile",
+    "iluvatar_reduction_contract",
     "runtime_conformance",
     "flaggems_conformance",
     WHEEL_RECEIPT,

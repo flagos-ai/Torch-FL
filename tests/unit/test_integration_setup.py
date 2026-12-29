@@ -12,74 +12,181 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Cover accelerator setup in tests/integration/conftest.py without torch."""
+"""Exercise integration device setup through pytest without loading torch."""
 
-import importlib.util
-import types
+import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 
-_INTEGRATION_CONFTEST = (
-    Path(__file__).resolve().parents[1] / "integration" / "conftest.py"
-)
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_INTEGRATION_DIR = _REPO_ROOT / "tests" / "integration"
+
+_TORCH_FL_STUB = r"""
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+events = Path("device-events.txt")
+events.write_text("import\n")
+state = os.environ["TEST_FLAGOS_STATE"]
+if state == "broken-import":
+    raise ImportError("backend extension is missing")
 
 
-def _load_integration_conftest():
-    spec = importlib.util.spec_from_file_location(
-        "integration_conftest_under_test", _INTEGRATION_CONFTEST
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def is_available():
+    with events.open("a") as output:
+        output.write("check\n")
+    return state != "unavailable"
 
 
-integration_conftest = _load_integration_conftest()
-
-
-def test_device_setup_rejects_unavailable_runtime_before_init():
-    initialized = []
-
-    with pytest.raises(pytest.UsageError, match="flagos device is not available"):
-        integration_conftest._require_flagos_device(
-            lambda: False, lambda: initialized.append(True)
-        )
-
-    assert initialized == []
-
-
-def test_device_setup_propagates_initialization_failure():
-    def fail_init():
+def init():
+    with events.open("a") as output:
+        output.write("init\n")
+    if state == "broken-init":
         raise RuntimeError("driver initialization failed")
 
-    with pytest.raises(RuntimeError, match="driver initialization failed"):
-        integration_conftest._require_flagos_device(lambda: True, fail_init)
+
+flagos = SimpleNamespace(is_available=is_available, init=init)
+"""
+
+_CASES = """
+from pathlib import Path
+
+import pytest
 
 
-def test_device_setup_initializes_once_when_ready():
-    initialized = []
+def test_first():
+    assert Path("device-events.txt").read_text().splitlines() == [
+        "import", "check", "init"
+    ]
 
-    integration_conftest._require_flagos_device(
-        lambda: True, lambda: initialized.append(True)
+
+def test_second():
+    test_first()
+
+
+@pytest.mark.skip(reason="platform marker")
+def test_marked():
+    pytest.fail("a marked case should never execute")
+
+
+@pytest.mark.xfail(run=False, reason="unsupported on this platform")
+def test_xfail_without_running():
+    pytest.fail("a run=False case should never execute")
+
+
+@pytest.mark.xfail(reason="known operator failure")
+def test_xfail():
+    pytest.fail("expected operator failure")
+"""
+
+
+@pytest.fixture
+def integration_session(tmp_path):
+    # Use the real conftest, including its plugin and fixture registration.
+    shutil.copyfile(_INTEGRATION_DIR / "conftest.py", tmp_path / "conftest.py")
+    (tmp_path / "torch_fl.py").write_text(_TORCH_FL_STUB)
+    (tmp_path / "test_cases.py").write_text(_CASES)
+
+    def run(*selection, state="ready"):
+        result = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", *selection],
+            cwd=tmp_path,
+            env={
+                **os.environ,
+                "PYTHONPATH": os.pathsep.join(map(str, (_REPO_ROOT, _INTEGRATION_DIR))),
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                "TEST_FLAGOS_STATE": state,
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        events = tmp_path / "device-events.txt"
+        return result, events.read_text().splitlines() if events.exists() else []
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "selection, exit_code, summary",
+    [
+        (("-m", "unmatched"), pytest.ExitCode.NO_TESTS_COLLECTED, "5 deselected"),
+        (("--collect-only",), pytest.ExitCode.OK, "5 tests collected"),
+        (("-k", "marked"), pytest.ExitCode.OK, "1 skipped"),
+        (("-k", "xfail_without"), pytest.ExitCode.OK, "1 xfailed"),
+    ],
+)
+def test_unexecuted_cases_do_not_import_the_runtime(
+    integration_session, selection, exit_code, summary
+):
+    result, events = integration_session(*selection, state="broken-import")
+
+    assert result.returncode == exit_code, result.stdout + result.stderr
+    assert summary in result.stdout
+    assert events == []
+
+
+def test_runnable_cases_initialize_once_before_the_first_test(integration_session):
+    result, events = integration_session("-k", "first or second")
+
+    assert result.returncode == pytest.ExitCode.OK, result.stdout + result.stderr
+    assert "2 passed" in result.stdout
+    assert events == ["import", "check", "init"]
+
+
+def test_built_wheel_loads_before_test_modules_import_torch(
+    integration_session, tmp_path
+):
+    package = tmp_path / "torch_fl"
+    package.mkdir()
+    (tmp_path / "torch_fl.py").rename(package / "__init__.py")
+    (package / "_C.py").touch()
+    (tmp_path / "torch.py").write_text(
+        "from pathlib import Path\n"
+        'assert Path("device-events.txt").read_text() == "import\\n"\n'
+    )
+    cases = tmp_path / "test_cases.py"
+    cases.write_text("import torch\n" + _CASES)
+
+    result, events = integration_session("-k", "marked")
+
+    assert result.returncode == pytest.ExitCode.OK, result.stdout + result.stderr
+    assert "1 skipped" in result.stdout
+    assert events == ["import"]
+
+
+@pytest.mark.parametrize(
+    "state, message, events",
+    [
+        (
+            "unavailable",
+            "flagos device is not available for flagos:0",
+            ["import", "check"],
+        ),
+        ("broken-import", "ImportError: backend extension is missing", ["import"]),
+        (
+            "broken-init",
+            "RuntimeError: driver initialization failed",
+            ["import", "check", "init"],
+        ),
+    ],
+)
+def test_device_setup_aborts_even_when_the_first_case_is_xfailed(
+    integration_session, state, message, events
+):
+    result, actual_events = integration_session(
+        "test_cases.py::test_xfail", state=state
     )
 
-    assert initialized == [True]
-
-
-def test_configure_reports_setup_failure_as_usage_error(monkeypatch):
-    def unavailable():
-        raise RuntimeError("device initialization failed")
-
-    monkeypatch.setattr(integration_conftest, "_initialize_flagos_device", unavailable)
-    config = types.SimpleNamespace(addinivalue_line=lambda *_: None)
-
-    with pytest.raises(
-        pytest.UsageError, match="device initialization failed"
-    ) as error:
-        integration_conftest.pytest_configure(config)
-
-    assert "RuntimeError: device initialization failed" in str(error.value)
-    for issue in ("#710", "#711"):
-        assert issue not in str(error.value)
-    assert not isinstance(error.value, pytest.skip.Exception)
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, (
+        result.stdout + result.stderr
+    )
+    assert message in result.stdout + result.stderr
+    assert "xfailed" not in result.stdout
+    assert actual_events == events

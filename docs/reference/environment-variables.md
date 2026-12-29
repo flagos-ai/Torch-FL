@@ -116,8 +116,18 @@ Logging and tracing. None of these changes routing.
 | Variable | Scope | Default | Purpose |
 |----------|-------|---------|---------|
 | `FLAGOS_LOG` | Runtime | No default (all off) | Comma-separated stderr diagnostics: `dispatch` (backend chosen per operator), `fallback` (each `cpu_fallback` dispatch), `op_cache` (Ascend operator-cache hit/miss statistics). An entry naming none of the three is reported once per process rather than silently ignored |
+| `FLAGOS_ROUTE_STATS` | Runtime | `0` (off) | Count host returns and errors in the shared dispatcher and boxed CPU fallback. Set before import. Read with `torch.ops.flagos.route_stats()` or take and clear the process-wide snapshot with `torch.ops.flagos.route_stats(True)`. |
 | `FLAGOS_TRACE` | Runtime | `0` (off) | Verbose logging in the device profiler shim compiled into this build. One switch covers every accelerator: exactly one device tracer is compiled per build, so the name is never ambiguous |
 | `FLAGOS_TRACER_LIBRARY` | Runtime | Auto-discovered | Override the tracer library the profiler shim `dlopen`s, when the default path does not match the installed driver |
+
+Counters group completed calls by operator overload, requested backend, effective
+backend, final selection reason and outcome, separated by `|`. A blocked call
+has no effective backend (`none`). The boxed catch-all reports `unregistered`
+without consulting the configuration. Counts include nested calls across threads
+and devices. They exclude pointer lookups, kernels that bypass the dispatcher,
+and asynchronous device errors after a host return. To collect evidence for
+[scripts/tools/route_support.py](../../scripts/tools/route_support.py), isolate
+one case and device per snapshot, synchronize and check the result separately.
 
 ### Vendor runtime libraries
 
@@ -125,7 +135,7 @@ Where the platform's vendor operator library finds its own dependencies.
 
 | Variable | Scope | Default | Purpose |
 |----------|-------|---------|---------|
-| `FLAGOS_KUNLUNXIN_XDNN_LIB_DIR` | Runtime | No default | Colon-separated directories holding the component libraries `libxdnn_pytorch.so` names in `DT_NEEDED` (`libxpu_blas.so`, `libxpu_dnn.so`, `libxpu_flash_attention.so`). The vendor torch package ships them as `<site-packages>/torch_xmlir/*.so`; importing that Python package is not required. Set it and put the same directories on `LD_LIBRARY_PATH` before starting the interpreter — the loader resolves `DT_NEEDED` before any of the wheel's code runs, so the variable alone cannot rescue a first import that fails with `libxpu_blas.so: cannot open shared object file`. The wheel loads the XPU SDK's CUDA-compat runtime (`libxpucuda.so`, `libcudart.so.12`, `libxpurt.so.2`) before these components, because `libxpu_blas.so` resolves `cudaGetDriverEntryPoint` out of the global scope rather than through its own `DT_NEEDED` |
+| `FLAGOS_KUNLUNXIN_XDNN_LIB_DIR` | Runtime | No default | Colon-separated directories holding the component libraries `libxdnn_pytorch.so` names in `DT_NEEDED` (`libxpu_blas.so`, `libxpu_dnn.so`, `libxpu_flash_attention.so`). Use component libraries from a standalone XDNN SDK. Set it and put the same directories on `LD_LIBRARY_PATH` before starting the interpreter — the loader resolves `DT_NEEDED` before any of the wheel's code runs, so the variable alone cannot rescue a first import that fails with `libxpu_blas.so: cannot open shared object file`. The wheel loads the XPU SDK's CUDA-compat runtime (`libxpucuda.so`, `libcudart.so.12`, `libxpurt.so.2`) before these components, because `libxpu_blas.so` resolves `cudaGetDriverEntryPoint` out of the global scope rather than through its own `DT_NEEDED` |
 
 ### Distributed
 
@@ -138,7 +148,7 @@ caller does *not* ask for it by name. See
 |----------|-------|---------|---------|
 | `FLAGOS_DIST_REDIRECT_GLOO` | Runtime | `1` (on) | Answer a plain `init_process_group(backend="gloo")` or `new_group` request with the flagos backend when the process accelerator is the flagos device. `torch.distributed` routes any device type it does not recognise to gloo, and a `ProcessGroupGloo` rejects flagos tensors with `unsupported device type flagos` ([#263](https://github.com/flagos-ai/Torch-FL/issues/263)). Set `0` to keep the requested backend |
 | `FLAGOS_DIST_REDIRECT_NCCL` | Runtime | `0` (off) | Serve plain NCCL requests through the FlagOS process group on an active FlagOS device. Explicit CUDA device requests keep native NCCL |
-| `FLAGOS_DIST_STAGED_GLOO` | Runtime | `1` (on) | Allow the host-staged gloo inner backend: the last fallback tier of the `"flagos"` backend when no vendor communicator (FlagCX/NCCL/HCCL/MCCL) is available. It needs no vendor library at all but copies every flagos operand device->host->device per collective. Set `0` to fail loudly instead of staging. One warning is emitted the first time a group is built on this tier |
+| `FLAGOS_DIST_STAGED_GLOO` | Runtime | `1` (on) | Allow the host-staged gloo inner backend: the last fallback tier of the `"flagos"` backend when no vendor communicator is available. It needs no vendor library at all but copies every flagos operand device->host->device per collective. Set `0` to fail loudly instead of staging. One warning is emitted the first time a group is built on this tier |
 
 ### Vendor compatibility
 
@@ -154,7 +164,7 @@ None is needed on a stock CUDA box; each platform guide states which apply.
 | `FLAGOS_METAX_COMPAT` | Runtime | `0` (off) | Patch FlagGems `torch.cuda` device queries for MetaX compatibility |
 | `FLAGOS_DCU_HIP_VERSION` | Runtime | No default | Override HIP version detection for the DCU runtime |
 | `FLAGOS_DCU_SKIP_RUNTIME_CHECK` | Runtime | `0` (off) | Skip the DCU post-import checks (torch/DTK version alignment and CUDA-key kernel presence), for deliberately testing a non-matching wheel pair |
-| `FLAGOS_DCU_SDPA_FLASH` | Runtime | `1` (on) | Allow the DTK compatibility layer to use its CUTLASS flash adapter for CUDA SDPA when available. Set `0` to use DTK's math path. FlagOS tensor routes are set by `backends_hygon.conf` |
+| `FLAGOS_DCU_SDPA_FLASH` | Runtime | `1` (on) | Allow the DTK CUTLASS adapter and Hygon FlagGems FP32 flash forward. Set `0` to disable both. The FP32 path accepts square MHA with head width 64 or 128, default scale, no external mask, no dropout and no gradient recording. |
 | `FLAGOS_DISABLE_APEX_COMPAT` | Runtime | `0` (off) | Disable the optional Apex multi-tensor compatibility layer; see the Apex note below |
 | `FLAGOS_DISABLE_QWENIMAGE_ROPE` | Runtime | `0` (off) | Leave `diffusers`' Qwen-Image rotary-embedding table alone. `torch_fl` registers the `flagos` device there at import on GCU and on Ascend, which is what keeps the rotation off the complex exponential `diffusers` would otherwise fall back to; set `1` to measure that difference. This is a capability switch, not a route switch: it changes which rotation `diffusers` calls, not which backend serves any operator — see the Qwen-Image note below |
 | `FLAGOS_DIST_FORCE_NCCL` | Test | `0` (off) | In the manual MetaX distributed tests, skip FlagCX and use NCCL |
@@ -278,6 +288,44 @@ that host and its cache. See the
 | `FLAGOS_BPU_X86_PYTHON` | Runtime | Unset | An x86_64 CPython with hbdk4 installed, run under an emulator: hbdk4 ships x86_64-only wheels |
 | `FLAGOS_BPU_X86_EMULATOR` | Runtime | Unset | BPU x86_64 emulator binary. Useful because the distro `box64` is usually too old for hbdk4, or the user has one that is not in `PATH` |
 | `FLAGOS_BPU_X86_STUBS` | Runtime | `<x86 python prefix>/../stubs` | Directory of import-only stand-ins for numba and torch, which hbdk4's ONNX entry point imports unconditionally |
+
+### S600 compiled prefill
+
+| Variable | Scope | Default | Purpose |
+|----------|-------|---------|---------|
+| `FLAGOS_S600_PREFILL_EXEC` | Runtime | `0` (off) | Set to `1` before compilation to opt into the static Qwen3-0.6B prefill executor. Only the validated cache-free 16-token graph is eligible. A changed graph, parameter or buffer runs through FX instead. |
+
+### S600 A3 decode
+
+The A3 decode pipeline (`FLAGOS_S600_A3=1`, Qwen3-0.6B on the S600 BPU) is
+described in full in the [S600 A3 decode guide](../vendors/bpu/s600_a3_decode.md):
+model package layout, weight export, data flow and limitations. The variables
+below are its production and override surface; the debug-only knobs
+(`FLAGOS_S600_A3_NLAYERS`, `_LOAD`, `_FIX`, `_A2FIX`, `_SMOKE*`, `_RO`,
+`_CACHE_A2IN`, `_A1A2`, `_MEMPROBE`, `_DEBUG_DIR`) are listed in that guide
+under "Debug-only variables" and are never needed for a normal run.
+
+| Variable | Scope | Default | Purpose |
+|----------|-------|---------|---------|
+| `FLAGOS_S600_A3` | Runtime | `0` (off) | Enable the S600 A3 decode pipeline (P'/A1/host QK4/A2/T1/T2/T3) for Qwen3-0.6B. Off by default; when off the legacy FD path is untouched |
+| `FLAGOS_S600_A3_MODELS` | Runtime | `~/.cache/torch_fl/s600ops/models/qwen3-0.6b-a3-0.3.0` | A3 model package root: `a3qkv8s_k/` `a1q4b/` `a2qk4a/` `a3_t1/` `a3_t2/` `a3_t3/` `qktab.bin` `a3_sK.bin` `a3_sV.bin` |
+| `FLAGOS_S600_A3_WEIGHTS` | Runtime | `~/.cache/torch_fl/s600ops/weights/qwen3-0.6b-a3-0.3.0` | A3 weights root with `w2/` (q/k/v/o/gate/up/down bcat+scale), `qkv/` (A3 QKV slices) and `norm/`; exported by the weights script, not shipped |
+| `FLAGOS_S600_A3_ASYNC` | Runtime | `1` (on) | Use the s600ops async stream/event pipeline (3-4 waits per layer). Set `0` to fall back to the synchronous path |
+| `FLAGOS_S600_A3_FREE_F16` | Runtime | `1` (A3 on), `0` (A3 off) | Drop the Python-side f16 q/k/v/o/gate/up/down weights and the f16 KV cache before loading the A3 arenas (saves memory; needed for the 28-layer package). Off for the legacy path |
+| `FLAGOS_S600_A3_CACHE` | Runtime | `1` (on) | Allocate task-internal A3 scratch buffers BPU-cacheable. Set `0` to allocate everything non-cacheable |
+| `FLAGOS_S600_A3_STATS` | Runtime | `0` (off) | Print one `FD_A3_DECODE` phase-breakdown line per decoded token |
+| `FLAGOS_S600_A3_P_DIR` | Runtime | `Unset` | Override the P' model directory (default `<MODELS>/a3qkv8s_k`) |
+| `FLAGOS_S600_A3_A1_DIR` | Runtime | `Unset` | Override the A1 model directory (default `<MODELS>/a1q4b`) |
+| `FLAGOS_S600_A3_A2_DIR` | Runtime | `Unset` | Override the A2 model directory (default `<MODELS>/a2qk4a`) |
+| `FLAGOS_S600_A3_T1_DIR` | Runtime | `Unset` | Override the T1 model directory (default `<MODELS>/a3_t1`) |
+| `FLAGOS_S600_A3_T2_DIR` | Runtime | `Unset` | Override the T2 model directory (default `<MODELS>/a3_t2`) |
+| `FLAGOS_S600_A3_T3_DIR` | Runtime | `Unset` | Override the T3 model directory (default `<MODELS>/a3_t3`) |
+| `FLAGOS_S600_A3_QKTAB` | Runtime | `Unset` | Override the rope/qknorm table file (default `<MODELS>/qktab.bin`) |
+| `FLAGOS_S600_A3_SK` | Runtime | `Unset` | Override the K scale table (default `<MODELS>/a3_sK.bin`) |
+| `FLAGOS_S600_A3_SV` | Runtime | `Unset` | Override the V scale table (default `<MODELS>/a3_sV.bin`) |
+| `FLAGOS_S600_A3_W2_DIR` | Runtime | `Unset` | Override the W2 weights directory (default `<WEIGHTS>/w2`) |
+| `FLAGOS_S600_A3_QKV_WEIGHTS` | Runtime | `Unset` | Override the A3 QKV weights directory (default `<WEIGHTS>/qkv`) |
+| `FLAGOS_S600_A3_NORM_WEIGHTS` | Runtime | `Unset` | Override the norm weights directory (default `<WEIGHTS>/norm`) |
 
 ## Interoperability variables
 

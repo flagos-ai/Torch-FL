@@ -13,30 +13,66 @@
 # limitations under the License.
 
 
-# The published MACA 3.8.1.3 build image carries vendor torch in /flagos,
-# whereas the older CI image carries a prebuilt CPU venv in /opt/venv. Prepare
-# the same isolated layout when the image is upgraded; keep vendor libtorch as
-# a link input and never import its Python package in the build/test venv.
+# Resolve the operator names the checked-in Python kernels call against the
+# FlagGems an interpreter in $1 imports, and print "<missing>/<total>".
 #
-# MetaX provisions the CPU torch through the shared install_cpu_torch phase like
-# every other platform, so the mirror probe and the index-route check apply here
-# too. VENV_PYTHON names the image's /opt/venv interpreter that the shared
-# helpers use: this script does not create a job-local venv, and the venv is not
-# on PATH yet at this point, so the bare `python` they would otherwise fall back
-# to is the image's own interpreter rather than the one being provisioned.
+# A generated kernel calls its operator by package-level name
+# (`flag_gems.<name>`), resolved at dispatch time by
+# csrc/aten/backends/flagos/python_op_caller.cc:GetFunc -- by getattr on the
+# package. A cohort that does not define one of those names therefore raises
+# AttributeError on the routes that use it, which is why "a FlagGems is
+# installed" is not the property worth checking. Must run from the repo root:
+# that is where the generated kernels are.
+#
+# $2, when "torch_fl", imports torch_fl in the probe process before flag_gems.
+gems_cohort_gap() {
+  (
+    cd "$REPO_ROOT" || exit 1
+    GEMS_COHORT_PRELUDE="${2:-}" "$1" - <<'PY'
+import importlib
+import os
+import re
+from pathlib import Path
+
+if os.environ.get("GEMS_COHORT_PRELUDE") == "torch_fl":
+    # Must precede flag_gems: torch_fl registers the MetaX device.
+    # Without that, MetaX FlagTree Triton resolves no
+    # active driver, so flag_gems raises at import. See the cohort check below.
+    import torch_fl  # noqa: F401, E402
+
+source = Path("csrc/aten/generated/flaggems_python_kernels.cc").read_text()
+names = sorted(set(re.findall(r'"(flag_gems\.[A-Za-z0-9_.]+)"', source)))
+
+import flag_gems  # noqa: E402  -- the cohort under test
+
+missing = []
+for qualname in names:
+    func = qualname.split(".", 1)[1]
+    try:
+        getattr(flag_gems, func)
+        continue
+    except Exception:  # noqa: BLE001  -- unresolvable here, try the module form
+        pass
+    # GetFunc's fallback: a dotted name imports the prefix and takes the last
+    # component, so flag_gems.sum.dim_IntList may resolve as flag_gems.sum.
+    if "." in func:
+        prefix, last = func.rsplit(".", 1)
+        try:
+            getattr(importlib.import_module(f"flag_gems.{prefix}"), last)
+            continue
+        except Exception:  # noqa: BLE001
+            pass
+    missing.append(qualname)
+
+print(f"{len(missing)}/{len(names)}")
+PY
+  )
+}
+
 CPU_TORCH_INDEX_URL="${TORCH_FL_CPU_TORCH_INDEX_URL:-$CPU_TORCH_INDEX_URL_DEFAULT}"
 CPU_TORCH_VERSION="${TORCH_FL_CPU_TORCH_VERSION:-$CPU_TORCH_VERSION_DEFAULT}"
 VENV_PYTHON=/opt/venv/bin/python
-if [[ ! -x /opt/venv/bin/python && -x /flagos/bin/python ]]; then
-  FLAGOS_VENDOR_TORCH_LIB="$(/flagos/bin/python - <<'PY'
-from pathlib import Path
-import torch
-
-assert torch.__version__.split("+", 1)[0] == "2.10.0", torch.__version__
-print(Path(torch.__file__).resolve().parent / "lib")
-PY
-)"
-  export FLAGOS_VENDOR_TORCH_LIB
+if [[ -x /flagos/bin/python ]]; then
   if ! /flagos/bin/python -m venv /opt/venv; then
     uv venv --clear --seed --python /flagos/bin/python /opt/venv
   fi
@@ -44,20 +80,7 @@ PY
   pip_retry --index-url "$PIP_INDEX_URL_DEFAULT" \
     build cmake ninja setuptools wheel pytest patchelf
   export PYTHONPATH=""
-else
-  export FLAGOS_VENDOR_TORCH_LIB=/opt/vendor-libtorch/lib
-  # This image stages only the shared libraries, without torch/version.py.
-  # The image's vendor core is built against the pinned 2.10.0 Python wheel.
-  export TORCH_FL_VENDOR_TORCH_VERSION=2.10.0
 fi
-# FLAGOS_WHEEL_LOCAL is deliberately not set here. The wheel's local segment is
-# the vendor name ("metax"), taken from the wheel_local column of
-# cmake/flagos_platforms.json, so the two images above produce the same
-# artifact name and it stays a property of the source rather than of whichever
-# image happens to build it. The distinction these lines used to encode -- MACA
-# 3.8.1.3 against 3.8.0 -- belongs in FLAGOS_SDK_VERSION, which
-# torch_fl/compatibility.json records; nothing sets it today, so the manifest
-# reports the SDK as unknown for both. See docs/reference/environment-variables.md.
 export PATH="/opt/venv/bin:/opt/maca/tools/cu-bridge/bin:/opt/maca/mxgpu_llvm/bin:/opt/maca/bin:$PATH"
 export VIRTUAL_ENV=/opt/venv
 export PYTHONNOUSERSITE=1
@@ -75,21 +98,7 @@ export LD_LIBRARY_PATH="/opt/maca/lib:/opt/maca/tools/cu-bridge/lib:/opt/maca/mx
 export LIBRARY_PATH="/opt/maca/lib:/opt/maca/tools/cu-bridge/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export CPATH="/opt/maca/tools/cu-bridge/include:/opt/maca/include:/opt/maca/include/mcr${CPATH:+:$CPATH}"
 
-for path in \
-  /opt/venv/bin/python \
-  "$FLAGOS_VENDOR_TORCH_LIB/libc10.so" \
-  "$FLAGOS_VENDOR_TORCH_LIB/libtorch_cpu.so" \
-  "$FLAGOS_VENDOR_TORCH_LIB/libtorch.so" \
-  "$FLAGOS_VENDOR_TORCH_LIB/libtorch_global_deps.so" \
-  "$FLAGOS_VENDOR_TORCH_LIB/libtorch_python.so" \
-  "$FLAGOS_VENDOR_TORCH_LIB/libc10_cuda.so" \
-  "$FLAGOS_VENDOR_TORCH_LIB/libtorch_cuda.so" \
-  "$FLAGOS_VENDOR_TORCH_LIB/libtorch_cuda_linalg.so"; do
-  if [[ ! -e "$path" ]]; then
-    echo "::error::Required MetaX image asset is missing: $path"
-    exit 1
-  fi
-done
+export FLAGOS_DISABLE_CUDA_ASSETS=1 FLAGOS_SKIP_CUDA_ASSETS=1
 
 if [[ ! -c /dev/mxcd ]]; then
   echo "::error::MetaX device node /dev/mxcd is unavailable"
@@ -148,11 +157,6 @@ if [[ "$CI_STAGE" == "integration" ]]; then
   # triton test running on a Triton the conf was not generated against --
   # silently, since both import as `triton`.
   #
-  # Nothing is uninstalled first. If the venv inherits system site-packages, a
-  # `pip uninstall triton` would reach into the image's own MetaX torch install,
-  # and this script deliberately consumes only libtorch from it. flagtree's files
-  # win on their own: the venv's site-packages precede the system one on
-  # sys.path, which is what the assertion below checks.
   python - <<'PY'
 from pathlib import Path
 import sysconfig
@@ -175,10 +179,10 @@ assert (site / "_flagtree_spec.py").is_file(), (
 print(f"FlagTree Triton: {triton.__version__} ({site})")
 PY
 
-  # The runtime check verifies the exported operator names once the wheel
-  # has loaded Torch-FL and selected the MetaX device runtime.
+  # A generated kernel resolves each flag_gems.<name> at dispatch time. Keep
+  # the cohort-gap probe at the end of this script, after torch_fl is built.
   FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
-  FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-metax/simple}"
+  FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
   # Older images linked a vendor source checkout into this venv. A matching
   # dist-info alone would otherwise make that link look like the wheel.
   if [[ -L "$VENV_SITE/flag_gems" ]]; then
@@ -189,9 +193,8 @@ PY
   done
   install_flag_gems
 
-  # The published FlagCX wheel requires MACA 3.8.1.3. The current 3.8.0 CI
-  # image remains in use until the runner driver is confirmed compatible.
-  if [[ "$FLAGOS_VENDOR_TORCH_LIB" == /flagos/* ]]; then
+  # The FlagOS runtime provides MACA 3.8.1.3 for the pinned FlagCX wheel.
+  if [[ -x /flagos/bin/python ]]; then
     FLAGCX_VERSION="${TORCH_FL_FLAGCX_VERSION:-$FLAGCX_VERSION_metax}"
     pip_retry --no-deps --only-binary=:all: --index-url "$FLAGGEMS_INDEX_URL" \
       "flagcx===$FLAGCX_VERSION"
@@ -214,7 +217,7 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
   printf '%s=%s\n' PATH "$PATH" >> "$GITHUB_ENV"
 
   : "${FLAGOS_BACKEND_CONFIG:=}"
-  export_ci_env VIRTUAL_ENV PYTHONNOUSERSITE FLAGOS_ACCELERATOR FLAGOS_BACKEND_CONFIG MACA_PATH MACA_HOME FLAGOS_BUILD_VENDOR FLAGOS_METAX_CUDART_SHIM FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_FLAGGEMS FLAGOS_VENDOR_TORCH_LIB TORCH_FL_VENDOR_TORCH_VERSION LD_LIBRARY_PATH LIBRARY_PATH CPATH
+  export_ci_env VIRTUAL_ENV PYTHONNOUSERSITE FLAGOS_ACCELERATOR FLAGOS_BACKEND_CONFIG MACA_PATH MACA_HOME FLAGOS_BUILD_VENDOR FLAGOS_DISABLE_CUDA_ASSETS FLAGOS_BUILD_FLAGGEMS_CPP FLAGOS_BUILD_FLAGGEMS FLAGOS_SKIP_CUDA_ASSETS LD_LIBRARY_PATH LIBRARY_PATH CPATH
   if [[ -n "${FLAGCX_TORCH_BACKEND:-}" ]]; then
     printf 'FLAGCX_TORCH_BACKEND=%s\n' "$FLAGCX_TORCH_BACKEND" >> "$GITHUB_ENV"
   fi
@@ -225,23 +228,83 @@ fi
 
 cd "$REPO_ROOT"
 
-# The integration workflow builds and verifies the default wheel after setup.
+# The integration workflow builds and checks the installed Native Host wheel.
 if [[ "$CI_STAGE" == "integration" && "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" == 1 ]]; then
   return 0
 fi
 
 if [[ "$CI_STAGE" == "build" || "$CI_STAGE" == "integration" ]]; then
-  # The in-place build stages package data for the ordinary packaging path.
+  # setuptools collects package_data before build_ext on the first wheel build.
+  # Prebuilding makes torch_fl/lib/*.so available when the common workflow
+  # packages the local wheel for either stage. The following python -m build
+  # is incremental.
   build_flagos_inplace
 fi
 
-bash scripts/vendor/bundle_metax_libtorch.sh
-
+# torch_fl._C is what makes torch_fl importable at all, and build_ext has just
+# built it. The gate mirrors set_env_mthreads.sh's `import torch_fl._C` guard: on a
+# tree without the extension there is nothing to probe, and that is not a
+# FlagGems failure. The probe is skipped with a warning rather than failing the
+# job for a state this script has not reached yet.
 if [[ "$CI_STAGE" == "integration" ]]; then
-  if python -c "import torch_fl._C" >/dev/null 2>&1; then
-    python .github/scripts/check_metax_runtime.py
-  else
+  if ! python -c "import torch_fl._C" >/dev/null 2>&1; then
     echo "::warning::torch_fl._C is not importable from $REPO_ROOT, so the" \
-         "FlagGems cohort cannot be probed here."
+         "FlagGems cohort cannot be probed here; the installed wheel answers" \
+         "for it instead."
+  else
+    FLAGGEMS_GAP="$(gems_cohort_gap python torch_fl || true)"
+    if [[ -z "$FLAGGEMS_GAP" ]]; then
+      echo "::error::The venv cannot import flag_gems even with torch_fl" \
+           "imported first; the 594 FlagGems routes in backends_metax.conf have" \
+           "nothing to call."
+      exit 1
+    fi
+    if [[ "$FLAGGEMS_GAP" != "0/"* ]]; then
+      echo "::error::The FlagGems the venv resolves does not define $FLAGGEMS_GAP" \
+           "of the names csrc/aten/generated/flaggems_python_kernels.cc calls;" \
+           "those routes would raise AttributeError at dispatch."
+      exit 1
+    fi
+    echo "FlagGems cohort: $FLAGGEMS_GAP kernel names resolve"
+
+    python - <<'PY'
+import importlib.machinery
+import importlib.util
+import sys
+from pathlib import Path
+
+_record = Path("torch_fl/_build_config.py")
+assert _record.is_file(), _record
+_loader = importlib.machinery.SourceFileLoader("_flagos_build_config", str(_record))
+_spec = importlib.util.spec_from_loader(_loader.name, _loader)
+_config = importlib.util.module_from_spec(_spec)
+_loader.exec_module(_config)
+kernels = tuple(_config.KERNELS)
+assert "flaggems" in kernels, kernels
+assert "boxing" not in kernels, kernels
+print(f"Kernel sets: {kernels}")
+PY
+
+    python - <<'PY'
+import hashlib
+import importlib.util
+from pathlib import Path
+
+lib = Path(importlib.util.find_spec("torch").submodule_search_locations[0]) / "lib"
+before = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+          for path in lib.iterdir() if path.is_file()}
+import torch_fl  # noqa: F401  -- must precede flag_gems; see the cohort check above
+
+import triton
+
+import flag_gems
+
+after = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+         for path in lib.iterdir() if path.is_file()}
+assert after == before, "MetaX import changed the installed torch/lib"
+
+print(f"Triton: {triton.__version__} ({triton.__file__})")
+print(f"FlagGems: {flag_gems.__version__} ({flag_gems.__file__})")
+PY
   fi
 fi

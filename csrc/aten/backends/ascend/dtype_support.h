@@ -35,6 +35,16 @@ inline bool IsFp16OnlyMatmulSoc(std::string_view soc_name) {
   return soc_name.substr(0, kPrefix.size()) == kPrefix;
 }
 
+// Some ACLNN indexing operators are only available on these product families.
+inline bool IsAtlasA2A3OrAscend950() {
+  static const bool supported = [] {
+    const auto soc = GetSocName();
+    return soc.rfind("Ascend910B", 0) == 0 || soc.rfind("Ascend910_93", 0) == 0 ||
+        soc.rfind("Ascend950", 0) == 0;
+  }();
+  return supported;
+}
+
 // aclnn matmul accepts floating-point inputs up to float32 -- but only on the
 // SoCs whose CANN build implements those instantiations. The 310B line is
 // fp16-only: aclnnMatmulGetWorkspaceSize rejects float32 outright (161002

@@ -489,6 +489,51 @@ class HostSource(ast.NodeTransformer):
     def __init__(self, modules=()):
         self.modules = modules
 
+    def visit_IfExp(self, node):
+        self.generic_visit(node)
+        # Inline tuner choices also appear inside generator expressions.
+        # Materialize Python tuples so Cython cannot infer incompatible C tuples.
+        if (
+            isinstance(node.body, ast.Tuple)
+            and isinstance(node.orelse, ast.Tuple)
+            and len(node.body.elts) != len(node.orelse.elts)
+        ):
+            for branch in ("body", "orelse"):
+                items = ast.List(getattr(node, branch).elts, ast.Load())
+                call = ast.Call(ast.Name("tuple", ast.Load()), [items], [])
+                setattr(node, branch, call)
+        return node
+
+    def visit_Assign(self, node):
+        value = node.value
+        # Published tuners choose different tuple arities or a scalar.
+        # Separate assignments avoid Cython's incompatible C tuple inference.
+        if (
+            isinstance(value, ast.IfExp)
+            and (
+                isinstance(value.body, ast.Tuple) or isinstance(value.orelse, ast.Tuple)
+            )
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            return ast.If(
+                value.test,
+                [ast.Assign(node.targets, value.body)],
+                [ast.Assign(copy.deepcopy(node.targets), value.orelse)],
+            )
+        # Cython 3.2.4 crashes in MarkParallelAssignments on the dynamic
+        # statistics slice in FlagGems 5.5's sparse COO validator. Evaluate
+        # the slice once before unpacking, preserving Python's arity checks.
+        if (
+            len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Tuple)
+            and isinstance(node.value, ast.Subscript)
+            and isinstance(node.value.slice, ast.Slice)
+            and any(isinstance(n, ast.Name) for n in ast.walk(node.value.slice))
+        ):
+            node.value = ast.Call(ast.Name("tuple", ast.Load()), [node.value], [])
+        return self.generic_visit(node)
+
     def visit_ImportFrom(self, node):
         if node.level or node.module not in self.modules:
             return node
@@ -504,6 +549,20 @@ class HostSource(ast.NodeTransformer):
         return assignments
 
     def visit_FunctionDef(self, node):
+        # These private helpers take positional arguments whose names
+        # Cython parses as C types in .pyx files.
+        reserved = {
+            "_prepare_c_launch": "double",
+            "_empty": "size_t",
+            "_dispatch": "const",
+            "_launch": "signed",
+        }.get(node.name)
+        if reserved and any(arg.arg == reserved for arg in node.args.args):
+            for item in ast.walk(node):
+                if isinstance(item, ast.arg) and item.arg == reserved:
+                    item.arg = "_" + reserved
+                elif isinstance(item, ast.Name) and item.id == reserved:
+                    item.id = "_" + reserved
         node.returns = None
         for argument in ast.walk(node.args):
             if isinstance(argument, ast.arg):
@@ -523,6 +582,20 @@ def source_module(module, package, modules=()):
     digest = hashlib.sha256(published).hexdigest()
     tree = ast.parse(source)
     definitions = []
+    # Ascend defines TensorView hosts under a feature guard. Compile the active
+    # helpers so their JIT globals go through the same resolver as other hosts.
+    if vars(module).get("HAS_TENSORVIEW"):
+        tree.body = [
+            child
+            for node in tree.body
+            for child in (
+                node.body
+                if isinstance(node, ast.If)
+                and isinstance(node.test, ast.Name)
+                and node.test.id == "HAS_TENSORVIEW"
+                else [node]
+            )
+        ]
     # A device function can be saved under an alias and then replaced by a
     # same-named host function. Only the visible definition belongs to this
     # binding; aliases retain their original JIT objects through _original.
@@ -544,6 +617,14 @@ def source_module(module, package, modules=()):
             continue
         value = vars(module).get(getattr(node, "name", ""))
         function = value.fn if type(value).__name__ == "ConstexprFunction" else value
+        # FlagGems 5.5 caches tile selection. Compile the wrapped definition
+        # and retain its lru_cache decorator on the compiled function.
+        if (
+            module.__name__ == "flag_gems.utils.shape_utils"
+            and getattr(node, "name", None) == "heuristics_for_tile_size"
+            and type(value).__name__ == "_lru_cache_wrapper"
+        ):
+            function = value.__wrapped__
         if isinstance(node, ast.FunctionDef) and isinstance(
             function, types.FunctionType
         ):
@@ -677,6 +758,9 @@ if _native_result is not None:
         "_dataclass_missing = object()",
         f"_original = _import_module({module.__name__!r})",
     ]
+    if module.__name__.endswith("_mthreads.ops.multiply_"):
+        # The scalar branch accepts None, int and float in one local.
+        header.insert(0, "# cython: infer_types=False")
     header.extend(f"{name} = _original.__dict__[{name!r}]" for name in globals_used)
     # Binding is performed after every module has loaded, so import cycles do
     # not return a mixture of Python and compiled host functions.
@@ -721,6 +805,8 @@ def collect_modules(functions):
     if flag_gems.runtime.device.vendor_name == "kunlunxin":
         # The published registrar loads this backend from a short import root.
         prefixes += ("_kunlunxin.",)
+    if flag_gems.runtime.device.vendor_name == "hygon":
+        prefixes += ("_hygon.ops.bmm.",)
     prefixes += tuple(
         {
             fn.__module__.split(".")[0] + ".utils"
@@ -737,6 +823,12 @@ def collect_modules(functions):
             continue
         modules[module.__name__] = module
         for value in vars(module).values():
+            # BMM imports sibling launchers as modules, not just functions.
+            if isinstance(value, types.ModuleType) and value.__name__.removeprefix(
+                "flag_gems.runtime.backend."
+            ) in {"_hygon.ops.bmm.regular", "_hygon.ops.bmm.ring"}:
+                pending.append(value)
+                continue
             if type(value).__name__ == "PointwiseDynamicFunction":
                 value = type(value)
             if isinstance(value, types.FunctionType):
@@ -773,22 +865,76 @@ def collect_modules(functions):
     return modules
 
 
+def load_generated_rank_module(namespace, path, source):
+    write_changed(path, source)
+    name = f"{namespace}.{path.stem}"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def stage_index_modules(provider, namespace, package):
+    """Compile the published MetaX index generator for supported rank tuples."""
+    modules, ranks = {}, {}
+    for input_rank in range(1, 6):
+        for indices_len in range(1, input_rank + 1):
+            for index_rank in range(1, 3):
+                key = (
+                    f"inp_rank_{input_rank}_indices_len_{indices_len}"
+                    f"_index_rank_{index_rank}"
+                )
+                stem = f"_flaggems_index_{key}"
+                sample = types.SimpleNamespace(shape=(1,) * input_rank, ndim=input_rank)
+                index = types.SimpleNamespace(shape=(1,) * index_rank, ndim=index_rank)
+                source = provider.generate_code(
+                    (sample, [index] * indices_len),
+                    "_index_wrapper",
+                    f"_index_jit_{key}",
+                    provider.IndentedBuffer(),
+                ).getvalue()
+                path = package / f"{stem}.py"
+                module = load_generated_rank_module(namespace, path, source)
+                modules[module.__name__] = module
+                ranks[key] = module.__name__
+    return modules, ranks
+
+
+def stage_nonzero_modules(provider, namespace, package):
+    """Stage the published MetaX nonzero generator for supported input ranks."""
+    modules, ranks = {}, {}
+    for rank in range(1, 6):
+        stem = f"_flaggems_nonzero_rank_{rank}"
+        source = provider.generate_code(
+            (None, None, None, 1, rank, (1,) * rank),
+            "_nonzero_wrapper",
+            f"_nonzero_jit_rank_{rank}",
+            provider.IndentedBuffer(),
+        ).getvalue()
+        path = package / f"{stem}.py"
+        module = load_generated_rank_module(namespace, path, source)
+        modules[module.__name__] = module
+        ranks[str(rank)] = module.__name__
+    return modules, ranks
+
+
 def stage_rank_modules(provider, namespace, package, family):
     """Stage the published rank-specialized generators before host compilation."""
     modules, ranks = {}, {}
-    # MetaX index_add and nonzero need a compiled wrapper for each tensor rank.
-    max_rank = 64 if family in {"index_add", "nonzero"} else 8
-    for rank in range(1, max_rank + 1):
+    sample_index = {
+        "pad": 0,
+        "index_copy": 2,
+        "index_add": 2,
+        "scatter": 1,
+        "scatter_add": 1,
+        "gather": 0,
+    }[family]
+    for rank in range(1, 9):
         stem = f"_flaggems_{family}_rank_{rank}"
         path = package / f"{stem}.py"
-        sample = types.SimpleNamespace(shape=(1,) * rank)
-        if family == "nonzero":
-            # The MetaX provider reads the shape from the final wrapper input.
-            inputs = (None, None, None, None, rank, sample.shape)
-        elif family == "pad":
-            inputs = (sample,)
-        else:
-            inputs = (None, None, sample)
+        sample = types.SimpleNamespace(shape=(1,) * rank, ndim=rank)
+        inputs = (None,) * sample_index + (sample,)
         wrappers = (f"_{family}_wrapper",)
         if family == "pad":
             wrappers += ("_pad_wrapper_out",)
@@ -798,14 +944,9 @@ def stage_rank_modules(provider, namespace, package, family):
             f"_{family}_jit_rank_{rank}",
             provider.IndentedBuffer(),
         ).getvalue()
-        write_changed(path, source)
-        name = f"{namespace}.{stem}"
-        spec = importlib.util.spec_from_file_location(name, path)
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        spec.loader.exec_module(module)
-        modules[name] = module
-        ranks[str(rank)] = name
+        module = load_generated_rank_module(namespace, path, source)
+        modules[module.__name__] = module
+        ranks[str(rank)] = module.__name__
     return modules, ranks
 
 
@@ -858,20 +999,30 @@ def stage_python_hosts(
     source_root, source_dir, package, namespace, manifest, seed_functions=None
 ):
     """Emit the FlagGems host extensions and their Python provider inventory."""
-    import flag_gems
+    from contextlib import nullcontext
+
+    import torch
     from setuptools import Extension
     from torch_fl import _build_config
+
+    vendor = _build_config.ACCELERATOR
+    from torch_fl._cann_version import ascend_registrations
+
+    with ascend_registrations(torch) if vendor == "ascend" else nullcontext():
+        import flag_gems
+
     from torch_fl.native_host import source_variants
     from torch_fl.native_host.vendor_cohort import source_policy_for_build
 
-    if _build_config.ACCELERATOR == "kunlunxin":
+    if vendor == "kunlunxin":
         from flag_gems.runtime.backend import SpecOpRegistrar
 
         # Build-time device discovery can leave the public attributes
         # pointing at generic providers. Stage the vendor's own selection.
         SpecOpRegistrar(registry=vars(flag_gems), vendor="kunlunxin").apply()
     root = Path(__file__).resolve().parent
-    if seed_functions is None:
+    full_build = seed_functions is None
+    if full_build:
         seed_functions = sorted(
             {
                 function.__name__
@@ -880,13 +1031,33 @@ def stage_python_hosts(
                 and hasattr(flag_gems, function.__name__)
             }
         )
-    if _build_config.ACCELERATOR == "nvidia":
+    if vendor == "nvidia":
         # The rank-three loss providers back generated ATen out adapters.
         # FlagGems exports them without including them in _FULL_CONFIG.
         seed_functions = sorted(
             set(seed_functions) | {"nll_loss_nd_forward", "nll_loss_nd_backward"}
         )
-    functions = [getattr(flag_gems, name) for name in seed_functions]
+    elif full_build and vendor == "hygon":
+        # These Hygon routes use public exports outside _FULL_CONFIG.
+        seed_functions = sorted(
+            {*seed_functions, "batch_norm", "poisson", "scaled_dot_product_attention"}
+        )
+    # The Hygon and Cambricon in-place kernels derive destination offsets
+    # from physical source strides. Hygon also uses aminmax.out for bounds.
+    # Compile the wheel's stride-aware common hosts for these paths (#895).
+    providers = {}
+    if vendor == "kunlunxin" and "erfinv_" in seed_functions:
+        # Match the generic provider selected by the eager wrapper (#1141).
+        providers["erfinv_"] = importlib.import_module("flag_gems.ops.erfinv_").erfinv_
+    # Kunlunxin also needs the common rank-specialized path for gapped views.
+    if vendor in ("hygon", "cambricon", "kunlunxin"):
+        common = importlib.import_module("flag_gems.ops.index_add")
+        providers["index_add_"] = common.index_add_
+        if vendor in ("hygon", "kunlunxin"):
+            providers["index_add"] = common.index_add
+    functions = [
+        providers.get(name) or getattr(flag_gems, name) for name in seed_functions
+    ]
     registry_functions = [
         function
         for _, function, *_ in flag_gems._FULL_CONFIG
@@ -899,26 +1070,101 @@ def stage_python_hosts(
         manifest["source_variants"] = policy
     if bytecode:
         manifest["source_variant_bytecode"] = bytecode
-    sources = functions + registry_functions + list(alternatives.values())
+    if vendor == "ascend":
+        from torch_fl.native_host.load import COMPAT_REDUCTIONS_SOURCE
+
+        # CPU cache producers can record the wheel-owned kernels without
+        # starting the indexed-reduction runtime on the build host.
+        reductions_path = source_root / "torch_fl" / COMPAT_REDUCTIONS_SOURCE
+        manifest["compat_reductions_sha256"] = hashlib.sha256(
+            reductions_path.read_bytes()
+        ).hexdigest()
+        compatibility_functions = []
+    else:
+        from torch_fl.compat.flaggems import reductions
+
+        compatibility_names = [
+            name
+            for name in reductions.__all__
+            if full_build or vendor == "thead" or name in seed_functions
+        ]
+        compatibility_functions = [
+            getattr(reductions, name) for name in compatibility_names
+        ]
+        if compatibility_functions:
+            manifest["compatibility_ops"] = {reductions.__name__: compatibility_names}
+        if full_build and vendor in {"hygon", "metax", "mthreads", "nvidia", "thead"}:
+            from torch_fl.compat.flaggems import exponential
+
+            manifest.setdefault("compatibility_ops", {})[exponential.__name__] = [
+                "exp_double"
+            ]
+            compatibility_functions.append(exponential.exp_double)
+        if full_build and vendor == "hygon":
+            from torch_fl.compat.flaggems import hygon_addmm, hygon_rng
+
+            for provider, entries in (
+                (hygon_rng, hygon_rng.__all__),
+                (hygon_addmm, ("addmm_vector",)),
+            ):
+                manifest.setdefault("compatibility_ops", {})[provider.__name__] = list(
+                    entries
+                )
+                compatibility_functions.extend(getattr(provider, n) for n in entries)
+        software_scaled_mm = getattr(torch.ops.flagos, "_has_software_scaled_mm", None)
+        if full_build and software_scaled_mm is not None and software_scaled_mm():
+            from torch_fl.quantization import _scaled_mm_kernel
+
+            manifest.setdefault("compatibility_ops", {})[_scaled_mm_kernel.__name__] = [
+                "launch_scaled_mm"
+            ]
+            compatibility_functions.append(_scaled_mm_kernel.launch_scaled_mm)
     ranked_providers = (
         ("pad", "flag_gems.ops.pad", "padding_ranks"),
         ("index_copy", "flag_gems.ops.index_copy_", "index_copy_ranks"),
     )
-    if _build_config.ACCELERATOR == "metax":
-        from torch_fl.compat.flaggems.reductions import min_dim
-        from torch_fl.quantization._scaled_mm_kernel import launch_scaled_mm
-
-        sources.extend((min_dim, launch_scaled_mm))
+    if vendor == "metax":
+        ranked_providers += (("gather", "flag_gems.ops.gather", "gather_ranks"),)
+    if vendor in ("cambricon", "hygon", "iluvatar", "kunlunxin", "metax", "thead"):
         ranked_providers += (
             ("index_add", "flag_gems.ops.index_add", "index_add_ranks"),
-            ("nonzero", "_metax.ops.nonzero", "nonzero_ranks"),
         )
-    modules = collect_modules(sources)
+    if vendor == "thead":
+        ranked_providers += (
+            ("gather", "flag_gems.ops.gather", "gather_ranks"),
+            ("scatter", "flag_gems.ops.scatter", "scatter_ranks"),
+        )
+    if vendor in ("hygon", "thead"):
+        ranked_providers += (
+            ("scatter_add", "flag_gems.ops.scatter_add", "scatter_add_ranks"),
+        )
+    modules = collect_modules(
+        functions
+        + registry_functions
+        + list(alternatives.values())
+        + compatibility_functions
+    )
     for family, name, key in ranked_providers:
         if name in modules:
             generated, manifest[key] = stage_rank_modules(
                 modules[name], namespace, package, family
             )
+            modules.update(generated)
+    if vendor == "metax" and "index" in seed_functions:
+        provider_name = flag_gems.index.__module__
+        if provider_name in modules:
+            generated, manifest["index_ranks"] = stage_index_modules(
+                modules[provider_name], namespace, package
+            )
+            manifest["index_provider"] = provider_name
+            modules.update(generated)
+    if vendor == "metax" and "nonzero" in seed_functions:
+        provider_name = flag_gems.nonzero.__module__
+        if provider_name in modules:
+            generated, manifest["nonzero_ranks"] = stage_nonzero_modules(
+                modules[provider_name], namespace, package
+            )
+            manifest["nonzero_provider"] = provider_name
             modules.update(generated)
     cython_extensions = []
     runtime = source_dir / "runtime.pyx"
@@ -983,7 +1229,7 @@ def stage_python_hosts(
         if not isinstance(function, types.FunctionType):
             continue
         name = function.__name__
-        resolved = getattr(flag_gems, name, function)
+        resolved = providers.get(name) or getattr(flag_gems, name, function)
         record = manifest["modules"].get(resolved.__module__)
         if record and resolved.__name__ in record["functions"]:
             manifest["ops"][name] = [resolved.__module__, resolved.__name__]
@@ -1207,6 +1453,7 @@ def main():
             set(manifest["ops"]),
             source_root=source_root,
             build_temp=build_temp / "typed",
+            jobs=args.jobs,
         )
         manifest["typed_hosts"] = {
             "compiled": len(typed["compiled"]),

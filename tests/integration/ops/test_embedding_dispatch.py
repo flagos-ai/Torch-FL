@@ -33,7 +33,11 @@ import torch
 import torch.nn.functional as F
 import torch_fl  # noqa: F401
 
-from backend_conf import routed_backend, routed_backend_or_none
+from backend_conf import (
+    assert_flaggems_python_override,
+    routed_backend,
+    routed_backend_or_none,
+)
 from platform_support import detect_platform
 
 
@@ -175,14 +179,7 @@ class TestEmbeddingDispatchLog:
                 "are int64: the override is applied to the table but the "
                 "dispatcher still serves the vendor kernel"
             )
-        result = _run_embedding_subprocess(
-            {
-                "FLAGOS_LOG": "dispatch",
-                "FLAGOS_OP_embedding": "flaggems_python",
-            },
-            check=False,
-        )
-        assert "[flagos dispatch] embedding -> flagos_python" in result.stderr
+        assert_flaggems_python_override("embedding", _run_embedding_subprocess)
 
     @pytest.mark.flaggems
     @pytest.mark.main_ops

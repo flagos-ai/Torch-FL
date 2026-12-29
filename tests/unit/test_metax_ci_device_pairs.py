@@ -8,6 +8,8 @@ from threading import Barrier, Lock
 
 import pytest
 
+from manifest_composer import composer, manifest, platform_config, platform_names
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
@@ -45,6 +47,13 @@ def test_metax_masks_verify_pci_ids_even_with_startup_logs(monkeypatch, ignored_
         assert RUNNER.verified_masks({}, ROOT) == expected
         assert seen_masks == expected
     assert RUNNER.verified_masks({"CUDA_VISIBLE_DEVICES": "0,1"}, ROOT) == []
+
+
+def test_metax_schedule_matches_pr_manifest():
+    steps = composer.compose(
+        manifest(), platform_config("metax"), "metax", platform_names(), profile="pr"
+    )
+    assert tuple(step["manifest_id"] for step in steps) == RUNNER.GROUPS
 
 
 def make_records():

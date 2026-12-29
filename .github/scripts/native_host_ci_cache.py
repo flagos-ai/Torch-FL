@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Populate and consume portable Native Host compiler caches."""
+"""Populate or consume T-Head's portable Native Host compiler cache."""
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -21,7 +21,6 @@ import time
 
 
 CACHE_VERSION = "thead-native-host-cpu-cache-v3"
-METAX_CACHE_VERSION = "metax-native-host-cache-v1"
 CCACHE_RELEASE = "ccache-4.14.3-linux-x86_64-musl-static"
 CCACHE_ARCHIVE = f"{CCACHE_RELEASE}.tar.gz"
 CCACHE_SHA256 = "e4583fd653b794a480b9915358679a75cdd7a7010dd865eaf4cbdc61e665a3f0"
@@ -44,9 +43,9 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def cache_namespace(source, platform="thead"):
+def cache_namespace(source):
     cohort = {
-        "cache": METAX_CACHE_VERSION if platform == "metax" else CACHE_VERSION,
+        "cache": CACHE_VERSION,
         "repository": os.environ["GITHUB_REPOSITORY"],
         "image": os.environ["TORCH_FL_CI_IMAGE"],
         "python": tuple(sys.version_info[:3]),
@@ -87,27 +86,20 @@ def snapshot_files(directory):
     return files
 
 
-def seal_snapshot(directory, source, platform="thead"):
+def seal_snapshot(directory, source):
     manifest = directory / MANIFEST_NAME
     if manifest.is_symlink():
         raise ValueError("Native Host cache manifest is a symlink")
-    payload = {
-        "namespace": cache_namespace(source, platform),
-        "files": snapshot_files(directory),
-    }
-    with tempfile.NamedTemporaryFile(
-        mode="w", prefix=".cache-manifest.", dir=directory, delete=False
-    ) as handle:
-        handle.write(json.dumps(payload, sort_keys=True) + "\n")
-    Path(handle.name).replace(manifest)
+    payload = {"namespace": cache_namespace(source), "files": snapshot_files(directory)}
+    manifest.write_text(json.dumps(payload, sort_keys=True) + "\n")
 
 
-def verify_snapshot(directory, source, platform="thead"):
+def verify_snapshot(directory, source):
     path = directory / MANIFEST_NAME
     if path.is_symlink() or not path.is_file():
         raise ValueError("Native Host cache manifest is missing or invalid")
     manifest = json.loads(path.read_text())
-    namespace = cache_namespace(source, platform)
+    namespace = cache_namespace(source)
     if not isinstance(manifest, dict) or manifest.get("namespace") != namespace:
         raise ValueError("Native Host cache build cohort differs")
     files = snapshot_files(directory)
@@ -118,7 +110,7 @@ def verify_snapshot(directory, source, platform="thead"):
 
 
 @contextmanager
-def compiler_cache(directory, base, namespace, platform="thead"):
+def compiler_cache(directory, base, namespace):
     """Keep the pinned compiler wrapper and build statistics private to this process."""
     with tempfile.TemporaryDirectory(
         prefix="torch-fl-ccache.", dir=os.environ.get("RUNNER_TEMP")
@@ -141,20 +133,13 @@ def compiler_cache(directory, base, namespace, platform="thead"):
             environment.pop(category, None)
         # ccache includes the diagnostic locale in its compiler key.
         environment.update(LANG="C.UTF-8", LC_ALL="C.UTF-8")
-        if platform == "metax":
-            for variable, compiler in (("CC", "gcc"), ("CXX", "g++")):
-                executable = shutil.which(compiler)
-                if executable is None:
-                    raise FileNotFoundError(compiler)
-                environment[variable] = executable
-        else:
-            environment["_TORCH_FL_NATIVE_HOST_CPYTHON_HEADERS"] = (
-                sysconfig.get_config_var("INCLUDEPY")
-            )
         yield {
             **environment,
             "CYTHON_CACHE_DIR": str(directory / "cython"),
             "_TORCH_FL_CI_STRIP_CYTHON_DEBUG": "1",
+            "_TORCH_FL_NATIVE_HOST_CPYTHON_HEADERS": sysconfig.get_config_var(
+                "INCLUDEPY"
+            ),
             "_TORCH_FL_NATIVE_HOST_CCACHE": str(binary),
             "CCACHE_BASEDIR": str(base),
             "CCACHE_COMPILERCHECK": "content",
@@ -183,26 +168,7 @@ def cache_stats(environment):
     }
 
 
-def fetch_ccache(destination):
-    url = f"https://github.com/ccache/ccache/releases/download/v4.14.3/{CCACHE_ARCHIVE}"
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys, urllib.request; urllib.request.urlretrieve(*sys.argv[1:])",
-            url,
-            str(destination),
-        ],
-        timeout=15,
-        check=True,
-    )
-    if sha256(destination) != CCACHE_SHA256:
-        raise ValueError("Downloaded ccache archive differs from its release pin")
-
-
-def build_wheel(
-    directory, dist, evidence, *, platform="thead", publish=None, ccache_archive=None
-):
+def build_wheel(directory, dist, evidence):
     source = Path.cwd()
     command = [sys.executable, "setup.py", "bdist_wheel", "--dist-dir", str(dist)]
     start = time.monotonic()
@@ -210,36 +176,13 @@ def build_wheel(
     cache_source = "local"
     environment = None
     with ExitStack() as resources:
-        namespace = None
         if directory is not None:
             try:
-                namespace = verify_snapshot(directory, source, platform)
-            except CACHE_ERRORS as error:
-                print(f"::warning::Native Host cache ignored ({error}).", flush=True)
-        if publish is not None and namespace is None and ccache_archive is not None:
-            try:
-                publish.mkdir()
-                shutil.copyfile(ccache_archive, publish / CCACHE_ARCHIVE)
-                namespace = cache_namespace(source, platform)
-                directory = publish
-                cache_source = "cold"
-            except CACHE_ERRORS as error:
-                print(
-                    f"::warning::Could not start a Native Host cache ({error}).",
-                    flush=True,
-                )
-        if namespace is not None:
-            try:
-                if publish is not None and directory != publish:
-                    shutil.copytree(
-                        directory, publish, ignore=shutil.ignore_patterns(MANIFEST_NAME)
-                    )
-                    directory = publish
+                namespace = verify_snapshot(directory, source)
                 environment = resources.enter_context(
-                    compiler_cache(directory, source, namespace, platform)
+                    compiler_cache(directory, source, namespace)
                 )
             except CACHE_ERRORS as error:
-                cache_source = "local"
                 print(
                     f"::warning::Using a local Native Host build ({error}).", flush=True
                 )
@@ -247,19 +190,11 @@ def build_wheel(
         result = subprocess.run(command, env=environment)
         duration = time.monotonic() - build_start
         if environment is not None:
-            if cache_source != "cold":
-                cache_source = os.environ.get(
-                    "TORCH_FL_NATIVE_HOST_CACHE_SOURCE", "cpu"
-                )
+            cache_source = os.environ.get("TORCH_FL_NATIVE_HOST_CACHE_SOURCE", "cpu")
             try:
                 stats = cache_stats(environment)
             except CACHE_ERRORS as error:
                 print(f"::warning::Could not read ccache statistics ({error}).")
-            if result.returncode == 0 and publish is not None:
-                try:
-                    seal_snapshot(publish, source, platform)
-                except CACHE_ERRORS as error:
-                    print(f"::warning::Native Host cache was not published ({error}).")
     report = json.dumps(
         {
             "source": cache_source,
@@ -273,29 +208,26 @@ def build_wheel(
     return result.returncode
 
 
-def prebuild_cpython(directory, source, platform="thead"):
+def prebuild_cpython(directory, source):
+    headers = Path(os.environ["TORCH_FL_THEAD_CPYTHON_HEADERS"])
+    if not headers.is_dir():
+        raise ValueError("The verified T-Head Python headers are missing")
     with tempfile.TemporaryDirectory(
-        prefix=f"torch-fl-{platform}-cpython.", dir=os.environ.get("RUNNER_TEMP")
+        prefix="torch-fl-thead-cpython.", dir=os.environ.get("RUNNER_TEMP")
     ) as temporary, compiler_cache(
-        directory, Path(temporary), cache_namespace(source, platform), platform
+        directory, Path(temporary), cache_namespace(source)
     ) as environment:
         environment.update(
-            GEMS_VENDOR=platform,
-            FLAGTREE_BACKEND="ppu" if platform == "thead" else platform,
+            GEMS_VENDOR="thead",
+            FLAGTREE_BACKEND="ppu",
             TORCH_DEVICE_BACKEND_AUTOLOAD="0",
             PYTHONDONTWRITEBYTECODE="1",
+            _TORCH_FL_NATIVE_HOST_CPYTHON_HEADERS=str(headers.resolve()),
+            CC="gcc",
+            CXX="g++",
+            CFLAGS="-fno-strict-overflow -Wsign-compare -DNDEBUG -g -O3 -Wall",
+            LDSHARED="gcc -shared",
         )
-        if platform == "thead":
-            headers = Path(os.environ["TORCH_FL_THEAD_CPYTHON_HEADERS"])
-            if not headers.is_dir():
-                raise ValueError("The verified T-Head Python headers are missing")
-            environment.update(
-                _TORCH_FL_NATIVE_HOST_CPYTHON_HEADERS=str(headers.resolve()),
-                CC="gcc",
-                CXX="g++",
-                CFLAGS="-fno-strict-overflow -Wsign-compare -DNDEBUG -g -O3 -Wall",
-                LDSHARED="gcc -shared",
-            )
         compiler = shlex.quote(environment["_TORCH_FL_NATIVE_HOST_CCACHE"])
         prefix_map = shlex.quote(f"-ffile-prefix-map={temporary}=.")
         for language in ("CC", "CXX"):
@@ -304,51 +236,32 @@ def prebuild_cpython(directory, source, platform="thead"):
             ):
                 environment[language] = f"{compiler} {command} {prefix_map}"
         subprocess.run(
-            [
-                sys.executable,
-                ".github/scripts/precompile_native_hosts.py",
-                temporary,
-                platform,
-            ],
+            [sys.executable, ".github/scripts/precompile_thead_hosts.py", temporary],
             env=environment,
             check=True,
         )
-        print(f"CPython prebuild ccache: {json.dumps(cache_stats(environment))}")
-    seal_snapshot(directory, source, platform)
+        print(f"T-Head CPython prebuild ccache: {json.dumps(cache_stats(environment))}")
+    seal_snapshot(directory, source)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "mode", choices=("verify", "prebuild", "build-wheel", "download-ccache")
-    )
+    parser.add_argument("mode", choices=("verify", "prebuild", "build-wheel"))
     parser.add_argument("directory", type=Path, nargs="?")
-    parser.add_argument("--platform", choices=("thead", "metax"), default="thead")
     parser.add_argument("--dist", type=Path)
     parser.add_argument("--evidence", type=Path)
-    parser.add_argument("--publish", type=Path)
-    parser.add_argument("--ccache-archive", type=Path)
     args = parser.parse_args()
     if args.mode == "build-wheel":
         if args.dist is None or args.evidence is None:
             parser.error("build-wheel requires --dist and --evidence")
-        return build_wheel(
-            args.directory,
-            args.dist,
-            args.evidence,
-            platform=args.platform,
-            publish=args.publish,
-            ccache_archive=args.ccache_archive,
-        )
+        return build_wheel(args.directory, args.dist, args.evidence)
     if args.directory is None:
-        parser.error(f"{args.mode} requires a path")
+        parser.error(f"{args.mode} requires a cache directory")
     try:
-        if args.mode == "download-ccache":
-            fetch_ccache(args.directory)
-        elif args.mode == "prebuild":
-            prebuild_cpython(args.directory, Path.cwd(), args.platform)
+        if args.mode == "prebuild":
+            prebuild_cpython(args.directory, Path.cwd())
         else:
-            verify_snapshot(args.directory, Path.cwd(), args.platform)
+            verify_snapshot(args.directory, Path.cwd())
     except CACHE_ERRORS as error:
         print(f"::warning::Native Host cache snapshot unavailable ({error}).")
         return 1

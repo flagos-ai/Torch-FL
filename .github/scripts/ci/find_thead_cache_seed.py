@@ -1,7 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Select trusted compiler and profiler snapshots for hardware CI."""
+"""Select verified T-Head compiler snapshots from the current PR run or main CI."""
 
 import argparse
 import json
@@ -14,7 +14,6 @@ from urllib.request import Request, urlopen
 ARTIFACT = "thead-profiler-main-cache-v2"
 CPU_ARTIFACT = "thead-profiler-cpu-cache-v1"
 NATIVE_HOST_ARTIFACT = "thead-native-host-cpu-cache-v3"
-METAX_NATIVE_HOST_ARTIFACT = "metax-native-host-cache-v1"
 
 
 def trusted_main_runs(get, repository):
@@ -96,19 +95,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler-only", action="store_true")
     parser.add_argument("--native-host", action="store_true")
-    parser.add_argument("--platform", choices=("thead", "metax"), default="thead")
     args = parser.parse_args()
-    if args.platform == "metax" and not args.native_host:
-        parser.error("MetaX only publishes a Native Host compiler snapshot")
     try:
         repository = int(os.environ["GITHUB_REPOSITORY_ID"])
         current_run = int(os.environ["GITHUB_RUN_ID"])
     except (OSError, ValueError, KeyError, TypeError) as error:
-        print(f"::warning::Could not look up a {args.platform} cache ({error}).")
+        print(f"::warning::Could not look up a T-Head cache ({error}).")
         return
     cpu_artifact = NATIVE_HOST_ARTIFACT if args.native_host else CPU_ARTIFACT
-    if args.platform == "metax":
-        cpu_artifact = METAX_NATIVE_HOST_ARTIFACT
     names = [("compiler", cpu_artifact)]
     if (
         not (args.native_host or args.compiler_only)
@@ -116,7 +110,7 @@ def main():
     ):
         names.append(("restore", ARTIFACT))
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
-        if args.platform == "thead" and not args.compiler_only:
+        if not args.compiler_only:
             try:
                 candidate = current_pr_compiler(
                     repo_api,
@@ -140,16 +134,13 @@ def main():
         try:
             trusted = trusted_main_runs(repo_api, repository)
         except (OSError, ValueError, KeyError, TypeError) as error:
-            print(
-                f"::warning::Could not look up {args.platform} caches from main ({error})."
-            )
+            print(f"::warning::Could not look up T-Head caches from main ({error}).")
             return
         if not trusted:
             return
         for prefix, name in names:
             allow_current = (
                 prefix == "compiler"
-                and args.platform == "thead"
                 and not args.compiler_only
                 and os.environ.get("MAIN_PRODUCER") == "true"
             )

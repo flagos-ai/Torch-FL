@@ -50,6 +50,17 @@ int InitMetalBindings(PyObject* mod) {
       .def("generated_kernel", &Run, py::arg("threads"), py::arg("group_size") = py::none());
 
   auto runtime = module.def_submodule("_native_host");
+  runtime.def("require_native_enqueues", &mps::RequireNativeEnqueues);
+  runtime.def("enqueue_origins", [] {
+    const auto counts = mps::GetEnqueueCounts();
+    py::dict result, native, python;
+    if (counts.metal) native["metal"] = counts.metal;
+    if (counts.graph) native["mps_graph"] = counts.graph;
+    if (counts.python) python["metal"] = counts.python;
+    result["native"] = native;
+    result["python"] = python;
+    return result;
+  });
   runtime.def("current_stream", &c10::flagos::CurrentStreamHandle);
   runtime.def("capture_enqueues", [](const py::function& run) {
     py::object result;

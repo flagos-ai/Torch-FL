@@ -1,0 +1,31 @@
+  elem::CheckDevice(condition, "where");
+  elem::CheckDevice(self, "where");
+  elem::CheckDevice(other, "where");
+  TORCH_CHECK(condition.scalar_type() == at::kBool,
+              "s600ops: where condition must be bool, got ",
+              condition.scalar_type());
+  elem::CheckDtype(self, "where");
+  elem::CheckDtype(other, "where");
+  const auto out_shape = elem::BroadcastShape({&condition, &self, &other});
+  const Tensor& dev_ref =
+      self.device().is_privateuseone() ? self : other;
+  TORCH_CHECK(dev_ref.device().is_privateuseone(),
+              "s600ops: where has no flagos value operand");
+  at::ScalarType out_dtype;
+  if (self.device().is_privateuseone() && other.device().is_privateuseone()) {
+    out_dtype = c10::promoteTypes(self.scalar_type(), other.scalar_type());
+  } else {
+    out_dtype = dev_ref.scalar_type();
+  }
+  Tensor out = at::empty(out_shape, dev_ref.options().dtype(out_dtype));
+  const int64_t n = out.numel();
+  if (n == 0) return out;
+  const auto ec = elem::EffStrides(condition, out_shape);
+  const auto es = elem::EffStrides(self, out_shape);
+  const auto eo = elem::EffStrides(other, out_shape);
+  for (int64_t i = 0; i < n; ++i) {
+    const bool c = elem::ReadB(condition, elem::Offset(i, out_shape, ec));
+    if (c) elem::CopyElem(out, i, self, elem::Offset(i, out_shape, es));
+    else elem::CopyElem(out, i, other, elem::Offset(i, out_shape, eo));
+  }
+  return out;
