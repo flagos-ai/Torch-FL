@@ -48,6 +48,7 @@
 #include <runtime/host_allocator.h>
 #endif
 
+#include <c10/core/DeviceGuard.h>
 #include <c10/util/Exception.h>
 
 #include <algorithm>
@@ -380,7 +381,30 @@ void CachingDeviceAllocator::free_block(Block* block) {
     return;
   }
   auto& state = get_device_state(block->device);
-  std::lock_guard<std::recursive_mutex> lock(state.mutex);
+  std::unique_lock<std::recursive_mutex> lock(state.mutex);
+
+  if (state.recorded_streams.count(block)) {
+    try {
+#if defined(USE_ASCEND)
+      // The submission worker can release other blocks while it drains.
+      lock.unlock();
+      at::native::flagos::ascend::FlushAscendEager();
+      lock.lock();
+#endif
+      // A stream owner may have retired its queue while the lock was dropped.
+      auto uses = state.recorded_streams.extract(block);
+      if (uses) {
+        for (const auto& [device, stream] : uses.mapped()) {
+          insert_event(state, block, stream, device);
+        }
+      }
+    } catch (...) {
+      // A storage deleter cannot propagate errors. Keep the block active so
+      // neither the pool nor a neighboring split can reuse unprotected memory.
+      TORCH_WARN_ONCE("Could not record a release event. Retaining the allocation.");
+      return;
+    }
+  }
 
   block->allocated = false;
   state.active_blocks.erase(block);
@@ -605,6 +629,7 @@ void CachingDeviceAllocator::process_events(DeviceState& state) {
       break;
     }
 
+    TORCH_CHECK(status == Success, "Failed to query a caching allocator event");
     // Event completed - destroy it and decrement block's event count.
     backend_->event_destroy(event);
     block->event_count--;
@@ -799,6 +824,18 @@ bool CachingDeviceAllocator::owns_data_ptr_on_stream(
 void CachingDeviceAllocator::record_stream(
     const at::DataPtr& ptr,
     Stream_t stream) {
+  record_stream_impl(ptr, stream, -1);
+}
+
+void CachingDeviceAllocator::record_stream(const at::DataPtr& ptr, c10::Stream stream) {
+  // The device guard encodes the native handle in the stream ID.
+  auto handle = reinterpret_cast<Stream_t>(static_cast<uintptr_t>(stream.id()));
+  const int device = stream.device_index() < 0 ? ptr.device().index() : stream.device_index();
+  record_stream_impl(ptr, handle, device);
+}
+
+void CachingDeviceAllocator::record_stream_impl(
+    const at::DataPtr& ptr, Stream_t stream, int device) {
   if (!ptr.get()) {
     return;
   }
@@ -824,7 +861,7 @@ void CachingDeviceAllocator::record_stream(
      defined(USE_KUNLUNXIN) || defined(USE_ILUVATAR)))
   // Free blocks stay in their allocation stream's pool. The queue
   // orders reuse there, so only users on other streams need an event.
-  if (block->stream == stream) return;
+  if (block->stream == stream && (device < 0 || device == block->device)) return;
 #endif
 
 #if defined(USE_ASCEND)
@@ -833,6 +870,21 @@ void CachingDeviceAllocator::record_stream(
 #endif
   auto& state = get_device_state(block->device);
   std::lock_guard<std::recursive_mutex> lock(state.mutex);
+
+  if (device >= 0 && block->allocated) {
+#if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
+    if (state.captures_underway != 0) {
+      TORCH_CHECK(!cuda_stream_capture_id(stream),
+                  "record_stream on a capturing stream cannot extend a tensor's lifetime");
+    }
+#endif
+    auto& streams = state.recorded_streams[block];
+    const DeviceState::StreamUse use{device, stream};
+    if (std::find(streams.begin(), streams.end(), use) == streams.end()) {
+      streams.push_back(use);
+    }
+    return;
+  }
 
 #if defined(USE_MPS)
   // The latest command buffer on the default Metal queue orders all earlier
@@ -850,23 +902,68 @@ void CachingDeviceAllocator::record_stream(
   }
 #endif
 
+  insert_event(state, block, stream, device);
+}
+
+void CachingDeviceAllocator::insert_event(
+    DeviceState& state, Block* block, Stream_t stream, int device) {
+  c10::OptionalDeviceGuard guard;
+  if (device >= 0) {
+    int current = -1;
+    TORCH_CHECK(backend_->get_device_index(&current) == Success,
+                "Failed to read the current device for record_stream");
+    if (current != device) {
+      guard.reset_device(c10::Device(c10::DeviceType::PrivateUse1, device));
+      TORCH_CHECK(backend_->get_device_index(&current) == Success && current == device,
+                  "Failed to select the recorded stream's device");
+    }
+  }
 #if defined(FLAGOS_NATIVE_CUDA_GRAPHS)
   if (state.captures_underway != 0) {
     TORCH_CHECK(!cuda_stream_capture_id(stream),
                 "record_stream on a capturing stream cannot extend a tensor's lifetime");
   }
 #endif
-  // Record an event on the given stream. When the event completes,
-  // we know the stream is done using this block.
   Event_t event = nullptr;
-  Error_t err = backend_->event_create(&event);
-  TORCH_CHECK(err == Success, "Failed to create event for record_stream");
+  TORCH_CHECK(backend_->event_create(&event) == Success,
+              "Failed to create event for record_stream");
+  try {
+    TORCH_CHECK(backend_->event_record(event, stream) == Success,
+                "Failed to record event for record_stream");
+    state.outstanding_events.emplace_back(event, block);
+    ++block->event_count;
+  } catch (...) {
+    backend_->event_destroy(event);
+    throw;
+  }
+}
 
-  err = backend_->event_record(event, stream);
-  TORCH_CHECK(err == Success, "Failed to record event for record_stream");
-
-  block->event_count++;
-  state.outstanding_events.push_back({event, block});
+void CachingDeviceAllocator::prepare_stream_destroy(Stream_t stream) {
+  if (!stream || shut_down_.load(std::memory_order_relaxed)) return;
+#if defined(USE_ASCEND)
+  at::native::flagos::ascend::FlushAscendEager();
+#endif
+  // Some Python wrappers own their queue. Snapshot its final submissions
+  // while the handle is still valid, even if a tensor outlives the wrapper.
+  std::lock_guard<std::recursive_mutex> lock(device_states_mutex_);
+  for (auto& state : device_states_) {
+    if (!state) continue;
+    std::lock_guard<std::recursive_mutex> dev_lock(state->mutex);
+    auto& uses = state->recorded_streams;
+    for (auto it = uses.begin(); it != uses.end();) {
+      auto& streams = it->second;
+      for (auto entry = streams.begin(); entry != streams.end();) {
+        if (entry->second == stream) {
+          insert_event(*state, it->first, stream, entry->first);
+          entry = streams.erase(entry);
+        } else {
+          ++entry;
+        }
+      }
+      if (streams.empty()) it = uses.erase(it);
+      else ++it;
+    }
+  }
 }
 
 std::pair<size_t, size_t> CachingDeviceAllocator::get_memory_info(int device) {

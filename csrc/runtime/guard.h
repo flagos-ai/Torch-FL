@@ -484,19 +484,12 @@ struct GuardImpl final : public c10::impl::DeviceGuardImplInterface {
   void recordDataPtrOnStream(
       const c10::DataPtr& data_ptr,
       const c10::Stream& stream) const override {
-#if defined(USE_ASCEND)
+#if defined(USE_ASCEND) || FLAGOS_GUARD_HAS_OWNED_STREAM || defined(USE_MPS) || \
+    defined(USE_GCU) || defined(USE_BPU)
     if (CachingDeviceAllocator::is_enabled()) {
       c10::OptionalDeviceGuard device_guard;
       if (getDevice() != stream.device()) device_guard.reset_device(stream.device());
-      GetCachingAllocator()->record_stream(
-          data_ptr, reinterpret_cast<Stream_t>(AscendStreamHandle(stream)));
-    }
-#elif FLAGOS_GUARD_HAS_OWNED_STREAM || defined(USE_MPS) || defined(USE_GCU) || \
-    defined(USE_BPU)
-    if (CachingDeviceAllocator::is_enabled()) {
-      c10::OptionalDeviceGuard device_guard;
-      if (getDevice() != stream.device()) device_guard.reset_device(stream.device());
-      GetCachingAllocator()->record_stream(data_ptr, PlatformStreamHandle(stream));
+      GetCachingAllocator()->record_stream(data_ptr, stream);
     }
 #endif
   }
