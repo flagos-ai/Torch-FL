@@ -181,6 +181,10 @@ ordinary eager execution. See paired correctness and performance evidence in the
 
 ## MetaX
 
+MetaX records deterministic operations on MACA streams through the shared
+[graph API](quickstart.md#cuda-graphs-on-native-host). Keep replay inputs at
+stable addresses and warm up the kernels before capture.
+
 Configure MACA and inspect the optional precision results on C550.
 
 For the MetaX pilot, use the same native-host build switches with

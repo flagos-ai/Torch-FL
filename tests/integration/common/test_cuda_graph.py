@@ -61,13 +61,12 @@ def test_metax_tuner_graph_capability(monkeypatch, native_graph):
 
 @pytest.fixture
 def graph_device():
-    if (
-        detect_platform() in {"cuda", "ppu", "dcu", "metax"}
-        and build_info().native_hosts
+    if detect_platform() in {"dcu", "metax"} or (
+        detect_platform() in {"cuda", "ppu"} and build_info().native_hosts
     ):
         return torch.device("flagos", torch.flagos.current_device())
     with pytest.raises(
-        NotImplementedError, match="NVIDIA, T-Head, Hygon, or MetaX Native Host"
+        NotImplementedError, match="NVIDIA Native Host or T-Head Native Host"
     ):
         torch.flagos.CUDAGraph()
     return None
@@ -261,7 +260,7 @@ def test_cuda_graph_captures_joined_stream_allocations(nvidia_graph_device):
 
 @pytest.mark.anyplatform
 def test_cuda_graph_copy_keeps_buffers_from_another_stream(graph_device):
-    if graph_device is None:
+    if graph_device is None or not build_info().native_hosts:
         return
     expected = torch.arange(257, dtype=torch.float32)
     buffers = [expected.to(graph_device)]
@@ -348,3 +347,89 @@ def test_hygon_graph_replays_native_bf16_pointwise(pytestconfig):
         run_native_host_case(
             _check_hygon_graph_replays_native_bf16_pointwise, pytestconfig
         )
+
+
+@pytest.mark.anyplatform
+def test_graph_context_replays_and_recovers(graph_device):
+    if detect_platform() not in {"dcu", "metax"}:
+        return
+    assert torch.cuda.CUDAGraph is torch.flagos.CUDAGraph
+    stream = torch.Stream(device=graph_device)
+    original = torch.flagos.get_raw_stream(graph_device)
+    graph = torch.cuda.CUDAGraph()
+    a = torch.ones((16, 16), device=graph_device)
+    b = torch.ones_like(a)
+    with stream:
+        a @ b
+        stream.synchronize()
+    with pytest.raises(ValueError, match="abort"):
+        with torch.cuda.graph(graph, stream=stream):
+            raise ValueError("abort")
+    assert torch.flagos.get_raw_stream(graph_device) == original
+    assert not torch.cuda.is_current_stream_capturing()
+    with torch.cuda.graph(graph):
+        assert torch.cuda.is_current_stream_capturing()
+        result = a @ b
+    assert torch.flagos.get_raw_stream(graph_device) == original
+    for value in (2, 3):
+        a.fill_(value)
+        graph.replay()
+        torch.flagos.synchronize()
+        torch.testing.assert_close(result.cpu(), torch.full((16, 16), 16.0 * value))
+    graph.reset()
+
+
+@pytest.mark.anyplatform
+def test_metax_graph_replays_mutations_and_constant(graph_device):
+    if detect_platform() != "metax":
+        return
+    graph = torch.cuda.CUDAGraph()
+    source = torch.ones(16, device=graph_device)
+    output = torch.empty_like(source)
+    index = torch.tensor([0], device=graph_device)
+    cache = torch.zeros((1, 8, 4, 8), dtype=torch.float16, device=graph_device)
+    row = torch.ones_like(cache[:, :, :1, :])
+
+    def update():
+        output.copy_(source)
+        output.add_(1.0)
+        cache.zero_()
+        cache.index_copy_(2, index, row)
+        return torch.tensor(3.0, device=graph_device)
+
+    update()
+    with torch.cuda.graph(graph):
+        constant = update()
+    source.fill_(4)
+    row.fill_(2)
+    graph.replay()
+    graph.reset()
+    torch.testing.assert_close(output.cpu(), torch.full((16,), 5.0))
+    expected = torch.zeros(cache.shape, dtype=cache.dtype, device="cpu")
+    expected[:, :, 0, :] = 2
+    torch.testing.assert_close(cache.cpu(), expected)
+    assert constant.item() == 3.0
+
+
+@pytest.mark.anyplatform
+def test_metax_graph_replays_rotary_and_reduction(graph_device):
+    if detect_platform() != "metax" or build_info().native_hosts:
+        return
+    positions = torch.arange(8, device=graph_device, dtype=torch.int64).view(1, 1, 8)
+    graph = torch.cuda.CUDAGraph()
+
+    def decode():
+        values = positions.float()
+        pair = torch.cat((values, values.neg()), dim=-1)
+        return pair, pair.square().mean(dim=-1, keepdim=True)
+
+    decode()
+    with torch.cuda.graph(graph):
+        pair, mean = decode()
+    host = torch.arange(8, 16).view(1, 1, 8)
+    positions.copy_(host)
+    graph.replay()
+    graph.reset()
+    expected = torch.cat((host.float(), -host.float()), dim=-1)
+    torch.testing.assert_close(pair.cpu(), expected)
+    torch.testing.assert_close(mean.cpu(), expected.square().mean(dim=-1, keepdim=True))

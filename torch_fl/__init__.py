@@ -612,6 +612,8 @@ def _phase_ecosystem() -> None:
     from . import native_host
 
     native_host._activate()
+    if _platform.build_info().platform in {"dcu", "metax"}:
+        flagos._cuda_graph.install_cuda_graph_aliases(torch)
 
     if _platform.build_info().platform == "bpu":
         # Native eager dispatch needs the SDK even without compile integration.

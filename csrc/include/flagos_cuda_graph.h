@@ -9,12 +9,13 @@
 
 namespace c10::flagos {
 
-// Provided by libtorch_fl on NVIDIA and T-Head Native Host builds.
+// Provided by libtorch_fl on graph-enabled builds.
 class FLAGOS_EXPORT NativeCudaGraph final {
  public:
   // Begin capture on the current non-default FlagOS stream. Finish capture or
   // destroy the recording graph on the same host thread.
   NativeCudaGraph();
+  explicit NativeCudaGraph(bool global);
   ~NativeCudaGraph();
 
   void end_capture();
