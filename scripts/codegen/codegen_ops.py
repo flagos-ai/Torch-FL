@@ -1560,6 +1560,31 @@ at::Tensor RestoreRoundLayout(const at::Tensor& self, at::Tensor result) {
 """
 
 
+_HYGON_VECTOR_ROUTES = {
+    "any": "  if (hygon::SmallVector(self, at::kBool)) return hygon::VectorReduce(self);",
+    "max": "  if (hygon::SmallVector(self)) return hygon::VectorReduce(self);",
+    "aminmax": """  if (!dim && !keepdim && hygon::SmallVector(self))
+    return {hygon::VectorReduce(self, true), hygon::VectorReduce(self)};""",
+    "ne.Tensor": """  if (hygon::SmallVector(self) && hygon::SmallVector(other) &&
+      self.device() == other.device() && self.numel() == other.numel())
+    return hygon::Different(self, other);""",
+    "zero_": "  if (hygon::SmallVector(self)) return hygon::ZeroVector(self);",
+    "arange": """  if (end.isIntegral(false) && dtype.value_or(at::kLong) == at::kLong &&
+      layout.value_or(at::kStrided) == at::kStrided && !pin_memory.value_or(false) &&
+      device && device->is_privateuseone() && end.toLong() > 0 && end.toLong() <= 1024 * 1024)
+    return hygon::MakeVector(end.toLong(), *device, hygon::Factory::Range);""",
+    "zeros": """  if (size.size() == 1 && size[0] > 0 && size[0] <= 1024 * 1024 &&
+      dtype == at::kLong && layout.value_or(at::kStrided) == at::kStrided &&
+      !pin_memory.value_or(false) && device && device->is_privateuseone())
+    return hygon::MakeVector(size[0], *device, hygon::Factory::Zeros);""",
+    "ones_like": """  if (hygon::SmallVector(self) && self.stride(0) == 1 &&
+      dtype.value_or(at::kLong) == at::kLong && layout.value_or(at::kStrided) == at::kStrided &&
+      (!device || *device == self.device()) && !pin_memory.value_or(false) &&
+      memory_format.value_or(at::MemoryFormat::Preserve) == at::MemoryFormat::Preserve)
+    return hygon::MakeVector(self.numel(), self.device(), hygon::Factory::Ones);""",
+}
+
+
 def gen_flaggems_python_kernel(
     op,
     fn_type,
@@ -1625,6 +1650,11 @@ def gen_flaggems_python_kernel(
         return expression
 
     def finish(body, prelude=""):
+        if typed and op in _HYGON_VECTOR_ROUTES:
+            prelude = (
+                "#if defined(FLAGOS_HAVE_HYGON_ROCPRIM) && !defined(FLAGOS_NATIVE_HOSTS)\n"
+                f"{_HYGON_VECTOR_ROUTES[op]}\n#endif\n" + prelude
+            )
         if op == "_cdist_forward":
             # FlagGems infers a batch size with reshape(-1, rows, features).
             # Empty features give zero distance, including broadcast batches.
@@ -1936,7 +1966,7 @@ def gen_flaggems_python_kernel(
                 "  if (self.dim() == 1 && self.is_contiguous() && self.scalar_type() == at::kBool &&\n"
                 "      self.numel() <= 1024 * 1024) {\n"
                 "#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)\n"
-                "    return hygon::NonzeroVector(self);\n"
+                "    return hygon::CompactVector(self);\n"
                 "#else\n"
                 '    return CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.compact", {self});\n'
                 "#endif\n"

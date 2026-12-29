@@ -970,6 +970,10 @@ at::Tensor AminKernelPython(const at::Tensor & self, at::IntArrayRef dim, bool k
 
 static TypedSourceSlot AminmaxFnSource("aten::aminmax", "flag_gems.aminmax", "0c6d53ba8c586ffda5206ca8fe9be6b53da0b329c4befea3c9e7a9e414791bea", "{\"abi\": \"0c6d53ba8c586ffda5206ca8fe9be6b53da0b329c4befea3c9e7a9e414791bea\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"::std::optional<int64_t>\"}, {\"keyword\": null, \"type\": \"bool\"}], \"host\": \"flag_gems.aminmax\", \"op\": \"aten::aminmax\", \"outputs\": 2, \"result_type\": \"std::vector<at::Tensor>\"}");
 ::std::tuple<at::Tensor,at::Tensor> AminmaxKernelPython(const at::Tensor & self, ::std::optional<int64_t> dim, bool keepdim) {
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (!dim && !keepdim && hygon::SmallVector(self))
+    return {hygon::VectorReduce(self, true), hygon::VectorReduce(self)};
+#endif
   const auto reduction_dim = dim ? std::optional<int64_t>(at::maybe_wrap_dim(*dim, self.dim()))
                                  : std::nullopt;
   if (reduction_dim) {
@@ -1022,6 +1026,9 @@ at::Tensor AngleKernelPython(const at::Tensor & self) {
 
 static TypedSourceSlot AnyFnSource("aten::any", "flag_gems.any", "b503a66f726a79002af2cf9d064c07d715950ae8dd5160cff717e14db2f95d86", "{\"abi\": \"b503a66f726a79002af2cf9d064c07d715950ae8dd5160cff717e14db2f95d86\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.any\", \"op\": \"aten::any\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor AnyKernelPython(const at::Tensor & self) {
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (hygon::SmallVector(self, at::kBool)) return hygon::VectorReduce(self);
+#endif
 #if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(USE_ASCEND) || defined(USE_ILUVATAR)
   if (self.numel() == 0) {
     auto mask = at::native::make_dim_mask(std::nullopt, self.dim(), true);
@@ -1070,6 +1077,12 @@ at::Tensor AnyDimsKernelPython(const at::Tensor & self, at::OptionalIntArrayRef 
 
 static TypedSourceSlot ArangeFnSource("aten::arange", "flag_gems.arange", "e8a9fa3db346e041fc8205cb1d16cc3ec4c12f81d9425970594a6b4ddef4627b", "{\"abi\": \"e8a9fa3db346e041fc8205cb1d16cc3ec4c12f81d9425970594a6b4ddef4627b\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Scalar\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.arange\", \"op\": \"aten::arange\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ArangeKernelPython(const at::Scalar & end, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory) {
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (end.isIntegral(false) && dtype.value_or(at::kLong) == at::kLong &&
+      layout.value_or(at::kStrided) == at::kStrided && !pin_memory.value_or(false) &&
+      device && device->is_privateuseone() && end.toLong() > 0 && end.toLong() <= 1024 * 1024)
+    return hygon::MakeVector(end.toLong(), *device, hygon::Factory::Range);
+#endif
   ::std::optional<at::ScalarType> _dt = dtype;
   if (!_dt.has_value()) _dt = (end.isFloatingPoint())
       ? at::typeMetaToScalarType(at::get_default_dtype()) : at::kLong;
@@ -4074,6 +4087,9 @@ at::Tensor MaskedSelectKernelPython(const at::Tensor & self, const at::Tensor & 
 
 static TypedSourceSlot MaxFnSource("aten::max", "flag_gems.max", "28e38d147c624fee8055eedece418931eb032b644e954a0316bc49bc52864e80", "{\"abi\": \"28e38d147c624fee8055eedece418931eb032b644e954a0316bc49bc52864e80\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.max\", \"op\": \"aten::max\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor MaxKernelPython(const at::Tensor & self) {
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (hygon::SmallVector(self)) return hygon::VectorReduce(self);
+#endif
   auto result = MaxFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.max", {self}); }, static_cast<const at::Tensor&>(self));
   UnboxToFlagos(result);
   return result;
@@ -4619,6 +4635,11 @@ at::Tensor NeScalarKernelPython(const at::Tensor & self, const at::Scalar & othe
 
 static TypedSourceSlot NeTensorFnSource("aten::ne.Tensor", "flag_gems.ne", "53d86d5c2766ba5941e91634e038f9f2fae5110da65b0715e2eb1c37431b8a6a", "{\"abi\": \"53d86d5c2766ba5941e91634e038f9f2fae5110da65b0715e2eb1c37431b8a6a\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.ne\", \"op\": \"aten::ne.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor NeTensorKernelPython(const at::Tensor & self, const at::Tensor & other) {
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (hygon::SmallVector(self) && hygon::SmallVector(other) &&
+      self.device() == other.device() && self.numel() == other.numel())
+    return hygon::Different(self, other);
+#endif
   auto result = NeTensorFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.ne", {self, other}); }, static_cast<const at::Tensor&>(self), static_cast<const at::Tensor&>(other));
   UnboxToFlagos(result);
   return result;
@@ -4729,7 +4750,7 @@ at::Tensor NonzeroKernelPython(const at::Tensor & self) {
   if (self.dim() == 1 && self.is_contiguous() && self.scalar_type() == at::kBool &&
       self.numel() <= 1024 * 1024) {
 #if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
-    return hygon::NonzeroVector(self);
+    return hygon::CompactVector(self);
 #else
     return CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.compact", {self});
 #endif
@@ -4776,6 +4797,13 @@ at::Tensor OnesKernelPython(at::IntArrayRef size, ::std::optional<at::ScalarType
 
 static TypedSourceSlot OnesLikeFnSource("aten::ones_like", "flag_gems.ones_like", "fd43d8f27f9a59da25a633f6ede59ce5fbb0ec2ed301f1a8288eae330bc75985", "{\"abi\": \"fd43d8f27f9a59da25a633f6ede59ce5fbb0ec2ed301f1a8288eae330bc75985\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}, {\"keyword\": \"memory_format\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.ones_like\", \"op\": \"aten::ones_like\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor OnesLikeKernelPython(const at::Tensor & self, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory, ::std::optional<at::MemoryFormat> memory_format) {
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (hygon::SmallVector(self) && self.stride(0) == 1 &&
+      dtype.value_or(at::kLong) == at::kLong && layout.value_or(at::kStrided) == at::kStrided &&
+      (!device || *device == self.device()) && !pin_memory.value_or(false) &&
+      memory_format.value_or(at::MemoryFormat::Preserve) == at::MemoryFormat::Preserve)
+    return hygon::MakeVector(self.numel(), self.device(), hygon::Factory::Ones);
+#endif
   auto result = ([&]() { if (!OnesLikeFnSource.Available()) return CallPythonOp_LikeFactory("flag_gems.ones_like", {self}, dtype, device); const auto _native_target = TypedSourceFactoryDevice(device, &self); return OnesLikeFnSource.Call<at::Tensor>([&]() { return CallPythonOp_LikeFactory("flag_gems.ones_like", {self}, dtype, device); }, static_cast<const at::Tensor&>(self), static_cast<const std::optional<at::ScalarType>&>(dtype), static_cast<const c10::Device&>(_native_target), static_cast<const at::Layout&>(at::kStrided), static_cast<const std::nullopt_t&>(std::nullopt), static_cast<const std::nullopt_t&>(std::nullopt)); }());
   UnboxToFlagos(result);
   return result;
@@ -6514,6 +6542,9 @@ at::Tensor & XlogyInplaceTensorKernelPython(at::Tensor & self, const at::Tensor 
 
 static TypedSourceSlot ZeroInplaceFnSource("aten::zero_", "flag_gems.zero_", "a3d9de42982b9569f962739a097f8e9a4711621f4375de5532eb264328e77274", "{\"abi\": \"a3d9de42982b9569f962739a097f8e9a4711621f4375de5532eb264328e77274\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.zero_\", \"op\": \"aten::zero_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & ZeroInplaceKernelPython(at::Tensor & self) {
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (hygon::SmallVector(self)) return hygon::ZeroVector(self);
+#endif
 #if defined(USE_DCU) || defined(USE_ILUVATAR)
   if (self.is_complex()) {
     at::native::flagos::view_as_real(self).zero_();
@@ -6527,6 +6558,12 @@ at::Tensor & ZeroInplaceKernelPython(at::Tensor & self) {
 
 static TypedSourceSlot ZerosFnSource("aten::zeros", "flag_gems.zeros", "17ad9a8e1a7bb68f2b1fe9e30d03d06d5bbc37fcf9618d17b6ba89a85b34ee81", "{\"abi\": \"17ad9a8e1a7bb68f2b1fe9e30d03d06d5bbc37fcf9618d17b6ba89a85b34ee81\", \"arguments\": [{\"keyword\": null, \"type\": \"at::IntArrayRef\"}, {\"keyword\": \"dtype\", \"type\": \"std::optional<at::ScalarType>\"}, {\"keyword\": \"device\", \"type\": \"c10::Device\"}, {\"keyword\": \"layout\", \"type\": \"at::Layout\"}, {\"keyword\": \"pin_memory\", \"type\": \"std::nullopt_t\"}], \"host\": \"flag_gems.zeros\", \"op\": \"aten::zeros\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor ZerosKernelPython(at::IntArrayRef size, ::std::optional<at::ScalarType> dtype, ::std::optional<at::Layout> layout, ::std::optional<at::Device> device, ::std::optional<bool> pin_memory) {
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM) && !defined(FLAGOS_NATIVE_HOSTS)
+  if (size.size() == 1 && size[0] > 0 && size[0] <= 1024 * 1024 &&
+      dtype == at::kLong && layout.value_or(at::kStrided) == at::kStrided &&
+      !pin_memory.value_or(false) && device && device->is_privateuseone())
+    return hygon::MakeVector(size[0], *device, hygon::Factory::Zeros);
+#endif
   // Fill both components with the published real-valued factory.
   const bool complex = dtype == at::kComplexFloat || dtype == at::kComplexDouble;
   std::vector<int64_t> component_size;
