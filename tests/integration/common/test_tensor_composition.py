@@ -1779,7 +1779,8 @@ def test_activation_functions_match_cpu(operation):
     host = torch.tensor(
         [[-8.0, -2.5, -0.125, -0.0], [0.0, 0.125, 2.5, 8.0]], dtype=torch.float32
     )
-    source = host.to("flagos:0")
+    host.requires_grad_()
+    source = host.detach().to("flagos:0").requires_grad_()
     expected = operation(host)
     actual = operation(source)
 
@@ -1787,4 +1788,14 @@ def test_activation_functions_match_cpu(operation):
     assert actual.dtype == expected.dtype == host.dtype
     assert actual.shape == expected.shape
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-6)
-    torch.testing.assert_close(source.cpu(), host, rtol=0, atol=0)
+    torch.testing.assert_close(source.detach().cpu(), host.detach(), rtol=0, atol=0)
+
+    upstream = torch.tensor(
+        [[-1.5, 0.25, 3.0, -0.5], [0.75, -2.0, 1.25, 4.0]], dtype=torch.float32
+    )
+    (expected_grad,) = torch.autograd.grad(expected, host, upstream)
+    (actual_grad,) = torch.autograd.grad(actual, source, upstream.to(source.device))
+    assert actual_grad.device == source.device
+    assert actual_grad.dtype == expected_grad.dtype == torch.float32
+    assert actual_grad.shape == expected_grad.shape == host.shape
+    torch.testing.assert_close(actual_grad.cpu(), expected_grad, rtol=1e-5, atol=1e-6)

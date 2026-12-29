@@ -21,8 +21,11 @@ OPS = {
     "gelu": ("gelu", None),
     "native_layer_norm": ("layer_norm", None),
     "sigmoid": ("activation", "SUDNN_ACTIVATION_SIGMOID"),
+    "sigmoid_backward": ("activation_backward", "SUDNN_ACTIVATION_SIGMOID"),
     "silu": ("activation", "SUDNN_ACTIVATION_SWISH"),
+    "silu_backward": ("activation_backward", "SUDNN_ACTIVATION_SWISH"),
     "tanh": ("activation", "SUDNN_ACTIVATION_TANH"),
+    "tanh_backward": ("activation_backward", "SUDNN_ACTIVATION_TANH"),
 }
 
 GEMM = {
@@ -431,26 +434,36 @@ at::Tensor ConvertDense(const at::Tensor& input, at::ScalarType dtype) {
   return output;
 }
 
-at::Tensor Activation(const at::Tensor& self, sudnnActivationMode_t mode) {
+at::Tensor Activation(const at::Tensor& self, sudnnActivationMode_t mode,
+                      const at::Tensor& grad = {}) {
   if (self.numel() == 0) return at::empty(self.sizes(), self.options());
-  // suDNN Eager 1.8 rejects Half and truncates BF16 SiLU (e.g. at 0.25).
-  // Use the device cast's round-to-nearest-even for that output.
-  const bool bf16 = self.scalar_type() == at::kBFloat16 && mode != SUDNN_ACTIVATION_SWISH;
-  auto input = ConvertDense(self.contiguous(), bf16 ? at::kBFloat16 : at::kFloat);
+  // suDNN Eager 1.8 rejects Half. Its BF16 rounding also changes SiLU and
+  // gradients derived from saved sigmoid and tanh outputs.
+  auto input = ConvertDense(self.contiguous(), at::kFloat);
   auto out = at::empty(self.sizes(), input.options());
   auto stream = reinterpret_cast<suStream_t>(GetCurrentStreamForDevice(self.get_device()));
   TORCH_CHECK(stream != nullptr, "Missing current Biren stream");
   ActivationResources resources;
-  resources.Init(stream, bf16 ? SUDNN_TENSOR_DATATYPE_BF16 : SUDNN_TENSOR_DATATYPE_FP32,
-                 static_cast<int>(self.numel()), mode);
+  resources.Init(stream, SUDNN_TENSOR_DATATYPE_FP32, static_cast<int>(self.numel()), mode);
   // Even with beta=0, a NaN in recycled output storage contaminates the result.
   const auto status = suMemsetAsync(out.data_ptr(), 0, out.nbytes(), stream);
   TORCH_CHECK(status == suSuccess, "suMemsetAsync failed: ", suGetErrorString(status));
   const float alpha = 1.f, beta = 0.f;
-  CheckDnn(sudnnActivationForward(resources.handle, resources.activation,
-                                  &alpha, resources.tensor, input.const_data_ptr(),
-                                  &beta, resources.tensor, out.data_ptr()),
-           "sudnnActivationForward");
+  const auto desc = resources.tensor;
+  const auto* data = input.const_data_ptr();
+  if (grad.defined()) {
+    auto dy = ConvertDense(grad.contiguous(), at::kFloat);
+    // suDNN 1.8 reads only y for sigmoid/tanh and only x for SiLU.
+    // ATen saves that one tensor, so both read-only slots can share it.
+    CheckDnn(sudnnActivationBackward(resources.handle, resources.activation,
+                                     &alpha, desc, data, desc, dy.const_data_ptr(),
+                                     desc, data, &beta, desc, out.data_ptr()),
+             "sudnnActivationBackward");
+  } else {
+    CheckDnn(sudnnActivationForward(resources.handle, resources.activation,
+                                    &alpha, desc, data, &beta, desc, out.data_ptr()),
+             "sudnnActivationForward");
+  }
   return ConvertDense(out, self.scalar_type());
 }
 
@@ -608,6 +621,17 @@ CATEGORIES = {
         at::_ops::{schema}>::call(self);
   }}
   return biren::Activation(self, {mode});""",
+    "activation_backward": """\
+  c10::DeviceGuard guard(grad.device());
+  if (biren::Supported(grad.scalar_type()) && grad.scalar_type() == saved.scalar_type()) {{
+    const auto sizes = at::infer_size(grad.sizes(), saved.sizes());
+    auto dy = grad.expand(sizes);
+    if (dy.numel() <= INT_MAX) {{
+      return biren::Activation(saved.expand(sizes), {mode}, dy);
+    }}
+  }}
+  return at::native::call_fallback_fn<
+      &at::native::flagos::cpu_fallback, at::_ops::{schema}>::call({args});""",
     "binary": """\
   const auto dtype = at::result_type(self, other);
   auto eligible = [](const at::Tensor& t) {{
@@ -776,6 +800,11 @@ CATEGORIES = {
 # Check before route selection so an unsupported dtype cannot turn an
 # invalid mixed-device call into a successful CPU fallback.
 DEVICE_CHECKS = {
+    "activation_backward": """\
+  TORCH_CHECK(grad.device() == saved.device(),
+              "Expected all tensors to be on the same device, but found ",
+              grad.device(), " and ", saved.device());
+""",
     "binary": """\
   TORCH_CHECK(
       self.device() == other.device() || (self.is_cpu() && self.dim() == 0) ||
@@ -809,7 +838,7 @@ def render():
         impl = f"Biren{stem}"
         schema = op.replace(".", "_")
         fmt = {"op": op, "blas": target, "schema": schema}
-        if category == "activation":
+        if category in ("activation", "activation_backward"):
             fmt["mode"] = target
         signature = "const at::Tensor& self"
         args = "self"
@@ -817,6 +846,9 @@ def render():
         if category in ("gemm", "binary"):
             signature += ", const at::Tensor& other"
             args += ", other"
+        elif category == "activation_backward":
+            signature = "const at::Tensor& grad, const at::Tensor& saved"
+            args = "grad, saved"
         elif category == "softmax":
             signature += ", int64_t dim, bool half_to_float"
             args += ", dim, half_to_float"

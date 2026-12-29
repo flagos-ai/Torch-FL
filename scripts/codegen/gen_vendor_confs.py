@@ -4010,7 +4010,7 @@ def render(
     return "\n".join(lines) + "\n"
 
 
-# Device casts promote Half to Float. Sigmoid and tanh also accept BFloat16 directly.
+# All Biren kernels compute in Float, with device casts for Half and BFloat16.
 BIREN_DTYPES = {
     "_softmax": "Float,Half,BFloat16",
     "add.Tensor": "Float,Half,BFloat16",
@@ -4022,8 +4022,11 @@ BIREN_DTYPES = {
     "native_layer_norm": "Float,Half,BFloat16",
     "neg": "Float,Half,BFloat16",
     "sigmoid": "Float,Half,BFloat16",
+    "sigmoid_backward": "Float,Half,BFloat16",
     "silu": "Float,Half,BFloat16",
+    "silu_backward": "Float,Half,BFloat16",
     "tanh": "Float,Half,BFloat16",
+    "tanh_backward": "Float,Half,BFloat16",
 }
 
 

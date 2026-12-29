@@ -68,11 +68,16 @@ torch.testing.assert_close(
 for dtype, tol in (
     (torch.float32, 3e-5), (torch.bfloat16, 2e-2), (torch.float16, 2e-3)
 ):
-    ref = y.to(dtype)
-    dev = ref.to("flagos:0")
+    ref = y.to(dtype).detach().requires_grad_()
+    dev = ref.detach().to("flagos:0").requires_grad_()
+    grad = torch.ones_like(ref)
     for op in (torch.sigmoid, torch.tanh, torch.nn.functional.silu):
+        actual, expected = op(dev), op(ref)
+        torch.testing.assert_close(actual.cpu(), expected, rtol=tol, atol=tol)
+        (dx,) = torch.autograd.grad(actual, dev, grad.to(dev.device))
+        (dx_ref,) = torch.autograd.grad(expected, ref, grad)
         torch.testing.assert_close(
-            op(dev).cpu(), op(ref), rtol=tol, atol=tol)
+            dx.cpu(), dx_ref, rtol=tol, atol=tol)
 torch.ops.flagos.strict_host_routes(False)
 ```
 
@@ -87,7 +92,7 @@ directly with the C API remain caller-owned and require `StreamDestroy`.
 
 ## Operator paths
 
-The generator provides twelve functional (out-of-place) routes. The existing
+The generator provides fifteen functional (out-of-place) routes. The first
 nine are `neg`, `mm`, `bmm`, `addmm`, `add.Tensor`, `mul.Tensor`, `_softmax`,
 `gelu` and `native_layer_norm`. It maps `neg` to `sublasSscal`, `mm` to
 `sublasSgemm` and `bmm` to `sublasSgemmStridedBatched`. The suBLAS wrappers
@@ -97,10 +102,10 @@ dense transposed inputs. suBLAS receives FP32 pointers and needs no
 caller-managed workspace. The `_softmax`, `gelu` and `native_layer_norm` routes
 use generated SUPA kernels on the current SUPA stream. They back the functional
 `torch.softmax`, `torch.nn.functional.gelu` and `torch.layer_norm` calls. The
-three new routes, `sigmoid`, `tanh` and `silu`, use suDNN Eager. They back the
-functional `torch.sigmoid`, `torch.tanh` and `torch.nn.functional.silu` calls.
+remaining six routes use suDNN Eager for `sigmoid`, `tanh`, `silu`,
+`sigmoid_backward`, `tanh_backward` and `silu_backward`.
 
-For the existing nine routes, Half, BFloat16 and Float inputs are supported.
+All fifteen routes support Half, BFloat16 and Float inputs.
 FP16 and BF16 inputs are converted to FP32 on the device and the result is
 converted back to the input dtype on the same stream. These kernels compute in
 FP32, with no implication about hardware limits. Float inputs compute in FP32.
@@ -108,15 +113,19 @@ For `addmm`, alpha is applied to the product and beta to the broadcast bias in
 FP32 before conversion to the input dtype. These operations use extra device
 memory for the FP32 tensors.
 
-All three suDNN Eager activations accept Float directly. Sigmoid and tanh
-also accept BFloat16 directly. Half inputs and BFloat16 SiLU use device
-conversion to Float and back on the current stream. This preserves SiLU
-rounding with suDNN Eager 1.8. The wrappers clear the output buffer before
-each call because the library reads it even when beta is zero.
+suDNN Eager 1.8 rejects direct Half activation calls. Its BFloat16 forward
+rounding can affect SiLU values and the gradients computed from saved sigmoid
+and tanh outputs. The device casts round the FP32 results to nearest even.
+The wrappers clear the output buffer before each call because the library
+can read it even when beta is zero.
+
+The backward routes take an upstream gradient and a saved tensor of the
+same dtype. Sigmoid and tanh use the forward output. SiLU uses the original
+input. Mixed dtypes can fall back to the CPU.
 
 The generated routes cover only functional out-of-place calls. Direct
-`out=` forms, in-place variants, backward kernels, ReLU and `native_batch_norm`
-have no generated Biren route.
+`out=` forms, in-place variants, other backward kernels, ReLU and
+`native_batch_norm` have no generated Biren route.
 These cases can fall back to the CPU, as can other dtypes and unregistered
 numerical operations. These routes are experimental. The Biren build has no
 FlagGems, Native Host, or distributed backend.
