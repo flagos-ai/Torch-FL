@@ -75,6 +75,7 @@ def test_repeat_interleave_vector_counts_and_values(dtype, size):
 def test_repeat_interleave_crosses_tile_boundaries(known):
     counts = torch.arange(2051, dtype=torch.int64) % 4
     counts[1023:1026] = 0
+    counts[1026] = 4097
     expected = torch.repeat_interleave(counts)
     device = counts.to("flagos:0")
     actual = torch.repeat_interleave(

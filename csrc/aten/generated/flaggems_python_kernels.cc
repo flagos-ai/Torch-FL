@@ -1975,7 +1975,13 @@ at::Tensor CumsumKernelPython(const at::Tensor & self, int64_t dim, ::std::optio
   if (self.dim() == 1 && self.is_contiguous() && !self.is_neg() &&
       self.numel() <= 1024 * 1024 && self.scalar_type() == at::kLong &&
       (dim == 0 || dim == -1) && dtype.value_or(at::kLong) == at::kLong) {
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
+    auto result = at::empty(self.sizes(), self.options());
+    hygon::ScanVector(self, result);
+    return result;
+#else
     return CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.prefix", {self});
+#endif
   }
 #endif
   auto result = CumsumFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.cumsum", {self, dim}, {PyKwarg{"dtype", dtype.has_value() ? c10::IValue(static_cast<int64_t>(*dtype)) : c10::IValue(), /*is_dtype=*/true, /*is_none=*/!dtype.has_value()}}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const ::std::optional<at::ScalarType>&>(dtype));
@@ -1992,6 +1998,12 @@ at::Tensor & CumsumOutKernelPython(const at::Tensor & self, int64_t dim, ::std::
       out.device() == self.device() && out.scalar_type() == at::kLong &&
       out.sizes().equals(self.sizes()) && out.is_contiguous() && !out.is_neg()) {
     at::assert_no_partial_overlap(out, self);
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
+    if (out.data_ptr() != self.data_ptr()) {
+      hygon::ScanVector(self, out);
+      return out;
+    }
+#endif
     CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.prefix", {self, out});
     return out;
   }
@@ -4716,7 +4728,11 @@ at::Tensor NonzeroKernelPython(const at::Tensor & self) {
 #if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)
   if (self.dim() == 1 && self.is_contiguous() && self.scalar_type() == at::kBool &&
       self.numel() <= 1024 * 1024) {
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
+    return hygon::NonzeroVector(self);
+#else
     return CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.compact", {self});
+#endif
   }
 #endif
   auto result = NonzeroFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.nonzero", {self}); }, static_cast<const at::Tensor&>(self));
@@ -5224,6 +5240,11 @@ at::Tensor & RenormInplaceKernelPython(at::Tensor & self, const at::Scalar & p, 
 static TypedSourceSlot RepeatInterleaveTensorFnSource("aten::repeat_interleave.Tensor", "flag_gems.repeat_interleave_tensor", "f7b9c2a92fe37006ab6e05b1b6c9496a13b42b178619a40f4fe19a55baed6fbf", "{\"abi\": \"f7b9c2a92fe37006ab6e05b1b6c9496a13b42b178619a40f4fe19a55baed6fbf\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"output_size\", \"type\": \"::std::optional<int64_t>\"}], \"host\": \"flag_gems.repeat_interleave_tensor\", \"op\": \"aten::repeat_interleave.Tensor\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor RepeatInterleaveTensorKernelPython(const at::Tensor & repeats, ::std::optional<int64_t> output_size) {
 #if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
+  if (repeats.scalar_type() == at::kLong && repeats.dim() == 1 && repeats.is_contiguous() && !repeats.is_neg() &&
+      repeats.numel() <= std::numeric_limits<int>::max())
+    return hygon::RepeatVector(repeats, output_size);
+#endif
   auto expanded = CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_indexing.repeat_interleave", {repeats, output_size});
   TORCH_CHECK(expanded.device() == repeats.device(), "repeat_interleave changed the input device");
   return expanded;
