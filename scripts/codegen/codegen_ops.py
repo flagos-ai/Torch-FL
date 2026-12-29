@@ -354,7 +354,7 @@ def _same_device_prelude(op, args):
     )
 
 
-def _index_bounds_prelude(op, args):
+def _index_bounds_prelude(op, args, index_arg="index"):
     """Range-check prelude for the index family, emitted into the wrapper.
 
     Empty for every other op. The argument names come from torchgen and are
@@ -380,7 +380,12 @@ def _index_bounds_prelude(op, args):
                 f"{op}: index range check needs a `{name}` argument; "
                 f"the schema has {sorted(arg_types)}"
             )
-    return f"  at::native::flagos::CheckIndexTensorInRange(self, {dim_arg}, index);\n"
+    policy = (
+        ", /*allow_negative=*/false"
+        if op in ("index_add", "index_add_", "index_add.out")
+        else ""
+    )
+    return f"  at::native::flagos::CheckIndexTensorInRange(self, {dim_arg}, {index_arg}{policy});\n"
 
 
 def _delegate_target_has_cuda(func, funcs, cuda_index):
@@ -1107,6 +1112,9 @@ def discover_flaggems_ops(codegen_ops, funcs):
                 continue
         func = funcs[op]
         cat = detect_category(func)
+        if op == "index.Tensor" and cat == "special_optlist":
+            # The generic IValue caller preserves Tensor?[] including None.
+            cat = "functional_pure"
         if cat not in _FLAGGEMS_PY_CATEGORIES and op not in _FLAGGEMS_TENSORLIST_DIM:
             continue
         s = func.func
@@ -3129,7 +3137,7 @@ def gen_flaggems_python_kernel(
         layout_names["out"] = "buffer"
     if op == "gather":
         layout_prelude += (
-            "#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            "#if (defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU)) && defined(FLAGOS_NATIVE_HOSTS)\n"
             "  dim = at::maybe_wrap_dim(dim, self.dim());\n"
             "  if (index.numel() == 0) return at::empty(index.sizes(), self.options());\n"
             '  TORCH_CHECK(index.device() == self.device(), "gather(): index device must match input");\n'
@@ -3163,6 +3171,60 @@ def gen_flaggems_python_kernel(
             "#endif\n"
         )
         layout_names.update(self="source", index="positions")
+    if op == "index.Tensor":
+        layout_prelude += (
+            "#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            "  auto normalized = indices.copy();\n"
+            "  at::native::checkIndexTensorTypes(normalized, /*allow_int=*/true);\n"
+            "  bool use_offsets = self.dim() > 5;\n"
+            "  int64_t axis = 0;\n"
+            "  for (const auto i : c10::irange(indices.size())) {\n"
+            "    const auto entry = indices.get(i);\n"
+            "    if (!entry || !entry->defined()) {\n"
+            "      ++axis;\n"
+            "      continue;\n"
+            "    }\n"
+            "    const auto& index = *entry;\n"
+            "    TORCH_CHECK_INDEX(index.device() == self.device() || index.is_cpu(),\n"
+            '                      "indices must be on CPU or on the indexed tensor\'s device");\n'
+            "    if (index.scalar_type() == at::kBool || index.scalar_type() == at::kByte) {\n"
+            "      if (index.scalar_type() == at::kByte) {\n"
+            '        TORCH_WARN("indexing with dtype torch.uint8 is now deprecated, please use torch.bool instead");\n'
+            "      }\n"
+            "      TORCH_CHECK_INDEX(index.dim() > 0 && axis + index.dim() <= self.dim(),\n"
+            '                        "invalid mask rank for indexed tensor");\n'
+            "      for (int64_t j = 0; j < index.dim(); ++j) {\n"
+            "        TORCH_CHECK_INDEX(index.size(j) == self.size(axis + j),\n"
+            '                          "mask shape does not match the indexed tensor");\n'
+            "      }\n"
+            "      normalized.set(i, index.to(self.device(), at::kBool));\n"
+            "      axis += index.dim();\n"
+            "      continue;\n"
+            "    }\n"
+            '    TORCH_CHECK_INDEX(axis < self.dim(), "too many indices for indexed tensor");\n'
+            "    use_offsets |= index.dim() == 0 || index.dim() > 2;\n"
+            "    const auto positions = index.to(self.device(), at::kLong).contiguous();\n"
+            "    if (positions.numel()) {\n"
+            "      const int64_t extent = self.size(axis);\n"
+            "      const auto [minimum, maximum] = at::aminmax(positions);\n"
+            "      const int64_t lower = minimum.item<int64_t>();\n"
+            "      TORCH_CHECK_INDEX(lower >= -extent && maximum.item<int64_t>() < extent,\n"
+            '                        "index is out of bounds for dimension ", axis,\n'
+            '                        " with size ", extent);\n'
+            "      normalized.set(i, lower < 0\n"
+            "          ? at::where(positions.lt(0), positions + extent, positions) : positions);\n"
+            "    } else {\n"
+            "      normalized.set(i, positions);\n"
+            "    }\n"
+            "    ++axis;\n"
+            "  }\n"
+            '  TORCH_CHECK_INDEX(axis <= self.dim(), "too many indices for indexed tensor");\n'
+            "  if (use_offsets) return at::native::flagos::MetaXAdvancedIndexByOffsets(self, normalized);\n"
+            "#else\n"
+            "  const auto& normalized = indices;\n"
+            "#endif\n"
+        )
+        layout_names.update(indices="normalized")
     if op == "index_select":
         layout_prelude += (
             "#if (defined(FLAGOS_ACCEL_PPU) || defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_ILUVATAR)) && defined(FLAGOS_NATIVE_HOSTS)\n"
@@ -3279,6 +3341,24 @@ def gen_flaggems_python_kernel(
         # CatBackward provides a gradient view with gaps between rows.
         layout_prelude += "  const auto grad_output_c = grad_output.contiguous();\n"
         layout_names["grad_output"] = "grad_output_c"
+    if op in ("index_add", "index_add_"):
+        # The published Hygon and MetaX providers can use source strides
+        # for destination offsets. Give both operands the dense layout.
+        layout_prelude += "#if defined(USE_DCU) || defined(USE_MACA)\n"
+        if op == "index_add_":
+            layout_prelude += (
+                "  at::assert_no_internal_overlap(self);\n"
+                "  at::assert_no_overlap(self, source);\n"
+            )
+        layout_prelude += (
+            "  const auto dense_self = self.contiguous();\n"
+            "  const auto dense_source = source.contiguous();\n"
+            "#else\n"
+            "  const auto& dense_self = self;\n"
+            "  const auto& dense_source = source;\n"
+            "#endif\n"
+        )
+        layout_names.update(self="dense_self", source="dense_source")
     if op == "native_batch_norm_backward":
         layout_prelude += (
             "#if !defined(USE_MUSA)\n"
@@ -3516,7 +3596,7 @@ def gen_flaggems_python_kernel(
             f"  auto result = {gen_call};\n  UnboxToFlagos(result);\n  return result;"
         )
     elif category == "inplace":
-        self_name = passed_names[0]
+        self_name = native_names[0]
         ret_line = "" if ret_type == "void" else f"\n  return {self_name};"
         # A provider can return the mutated tensor or a distinct result.
         copy_back = f"if (!result.is_same({self_name})) {self_name}.copy_(result);"
@@ -3710,7 +3790,7 @@ def gen_flaggems_python_kernel(
     if op == "gather":
         body = body.replace(
             "  return result;",
-            "#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)\n"
+            "#if (defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU)) && defined(FLAGOS_NATIVE_HOSTS)\n"
             "  return result.reshape(index.sizes());\n"
             "#else\n  return result;\n#endif",
         )
@@ -4045,6 +4125,7 @@ def gen_flaggems_out_adapters(funcs):
 
     nvidia_native = "defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)"
     thead_native = "defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)"
+    metax_native = "defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)"
     lines = [
         _OUT_ADAPTER_MARKER,
         "#if defined(FLAGOS_FLAGGEMS_PYTHON) && "
@@ -4119,6 +4200,8 @@ def gen_flaggems_out_adapters(funcs):
             lines.append(
                 "#if defined(USE_DCU) || (defined(USE_MACA) && !defined(FLAGOS_NATIVE_HOSTS))"
             )
+        elif op == "cat.out":
+            lines.append(f"#if defined(USE_DCU) || ({metax_native})")
         else:
             lines.append("#if defined(USE_DCU)")
         if extrema:
@@ -4556,6 +4639,15 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
             refreshed = refreshed.replace(
                 '#include "ops.h"', '#include "ops.h"\n' + nvidia_sdk_include, 1
             )
+    metax_indexing_include = (
+        "#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)\n"
+        '#include "../metax_indexing.h"\n'
+        "#endif"
+    )
+    if metax_indexing_include not in refreshed:
+        refreshed = refreshed.replace(
+            include, include + "\n" + metax_indexing_include, 1
+        )
     hygon_out_include = (
         "#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)\n"
         "#include <ATen/MemoryOverlap.h>\n"
@@ -5097,7 +5189,18 @@ def gen_wrapper(op, fn_type, dispatcher, ret_type, args):
     """Wrapper<Name> that forwards into the dispatcher (used by TORCH_LIBRARY_IMPL)."""
     wname = "Wrapper" + fn_type[:-2]
     ns = "at::native::flagos::"
-    call = f"{ns}{dispatcher}({call_args(args)})"
+    index_arg = "index"
+    prelude = ""
+    if op in ("index_add", "index_add_", "index_add.out"):
+        index_arg = "checked_index"
+        prelude = (
+            "#if defined(USE_DCU) || defined(USE_MACA)\n"
+            "  const auto checked_index = index.contiguous();\n"
+            "#else\n"
+            "  const auto& checked_index = index;\n"
+            "#endif\n"
+        )
+    call = f"{ns}{dispatcher}({call_args(args, {'index': index_arg})})"
     if ret_type == "void":
         body = f"  {call};"
     else:
@@ -5163,7 +5266,9 @@ def gen_wrapper(op, fn_type, dispatcher, ret_type, args):
     # Runs before the dispatcher call, so on a platform that compiles the check
     # in the backend kernel never sees an out-of-range index. See
     # csrc/aten/index_bounds.h.
-    prelude = _index_bounds_prelude(op, args) + _same_device_prelude(op, args)
+    prelude += _index_bounds_prelude(op, args, index_arg) + _same_device_prelude(
+        op, args
+    )
     if op in ("div.Tensor", "div.Scalar"):
         # Ascend FlagGems and GCU can both select integral outputs for true
         # division. Leave wrapped CPU numbers intact for the scalar bridge.
@@ -5800,7 +5905,7 @@ def main():
                 category,
                 i["func"],
                 kwargs,
-                typed=True,
+                typed=op != "index.Tensor",
             )
         )
         lines.append("")

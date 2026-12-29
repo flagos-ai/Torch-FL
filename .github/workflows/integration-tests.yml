@@ -570,6 +570,10 @@ jobs:
             python -m pip install --force-reinstall --no-deps dist/*.whl
           fi
 
+      - name: Verify MetaX runtime from the installed wheel
+        if: inputs.platform == 'metax' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
+        run: python .github/scripts/check_metax_runtime.py --installed
+
       - name: Verify T-Head runtime from the installed wheel
         if: inputs.platform == 'thead' && env.FLAGCICD_NATIVE_HOST_DEFAULT == '1'
         run: bash .github/scripts/check_thead_runtime.sh --installed

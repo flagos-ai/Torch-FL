@@ -287,6 +287,18 @@ def test_vector_index_reports_bad_lane_and_recovers(dtype):
 
 
 @pytest.mark.dcu
+@pytest.mark.parametrize("bad", [-1, 4])
+def test_index_add_rejects_strided_out_of_range_before_writeback(bad):
+    target = _x(DEVICE).clone()
+    before = target.cpu()
+    index = _j([0, 97, bad, 97], DEVICE)[::2]
+    source = torch.ones(2, 6, device=DEVICE)
+    with pytest.raises(IndexError):
+        target.index_add_(0, index, source, alpha=2)
+    torch.testing.assert_close(target.cpu(), before)
+
+
+@pytest.mark.dcu
 def test_matrix_selection_checks_indices_with_an_empty_outer_axis():
     source = torch.empty(0, 3, device=DEVICE)
     with pytest.raises(IndexError):

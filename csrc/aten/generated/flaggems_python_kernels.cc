@@ -41,6 +41,9 @@
 #include <ATen/ops/constant_pad_nd_native.h>
 #include "../strided_ops.h"
 #include <ATen/native/BinaryOps.h>
+#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)
+#include "../metax_indexing.h"
+#endif
 #include <ATen/ops/where.h>
 #include <c10/util/bit_cast.h>
 #include <ATen/ops/full.h>
@@ -52,6 +55,7 @@
 #endif
 #include <ATen/ops/constant_pad_nd_native.h>
 #include <ATen/ExpandUtils.h>
+#include <ATen/MemoryOverlap.h>
 #include "../fallback.h"
 #include <ATen/native/CPUFallback.h>
 #include <ATen/native/ReduceOpsUtils.h>
@@ -3100,14 +3104,30 @@ at::Tensor Im2colKernelPython(const at::Tensor & self, at::IntArrayRef kernel_si
 
 static TypedSourceSlot IndexAddFnSource("aten::index_add", "flag_gems.index_add", "0abbc1dacaa2641e840b887aef8979b20d60636fa67d0e87540e12059b910fd8", "{\"abi\": \"0abbc1dacaa2641e840b887aef8979b20d60636fa67d0e87540e12059b910fd8\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.index_add\", \"op\": \"aten::index_add\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor IndexAddKernelPython(const at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Tensor & source, const at::Scalar & alpha) {
-  auto result = IndexAddFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.index_add", {self, dim, index, source, alpha}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(index), static_cast<const at::Tensor&>(source), static_cast<const at::Scalar&>(alpha));
+#if defined(USE_DCU) || defined(USE_MACA)
+  const auto dense_self = self.contiguous();
+  const auto dense_source = source.contiguous();
+#else
+  const auto& dense_self = self;
+  const auto& dense_source = source;
+#endif
+  auto result = IndexAddFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.index_add", {dense_self, dim, index, dense_source, alpha}); }, static_cast<const at::Tensor&>(dense_self), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(index), static_cast<const at::Tensor&>(dense_source), static_cast<const at::Scalar&>(alpha));
   UnboxToFlagos(result);
   return result;
 }
 
 static TypedSourceSlot IndexAddInplaceFnSource("aten::index_add_", "flag_gems.index_add_", "9b89ab5e1e10e60e55ef448d87c3b0c260463321947eee403e0abd7790a53299", "{\"abi\": \"9b89ab5e1e10e60e55ef448d87c3b0c260463321947eee403e0abd7790a53299\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"at::Scalar\"}], \"host\": \"flag_gems.index_add_\", \"op\": \"aten::index_add_\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor & IndexAddInplaceKernelPython(at::Tensor & self, int64_t dim, const at::Tensor & index, const at::Tensor & source, const at::Scalar & alpha) {
-  auto result = IndexAddInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.index_add_", {self, dim, index, source, alpha}); }, static_cast<const at::Tensor&>(self), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(index), static_cast<const at::Tensor&>(source), static_cast<const at::Scalar&>(alpha));
+#if defined(USE_DCU) || defined(USE_MACA)
+  at::assert_no_internal_overlap(self);
+  at::assert_no_overlap(self, source);
+  const auto dense_self = self.contiguous();
+  const auto dense_source = source.contiguous();
+#else
+  const auto& dense_self = self;
+  const auto& dense_source = source;
+#endif
+  auto result = IndexAddInplaceFnSource.Call<at::Tensor>([&]() { return CallPythonOp_Generic("flag_gems.index_add_", {dense_self, dim, index, dense_source, alpha}); }, static_cast<const at::Tensor&>(dense_self), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(index), static_cast<const at::Tensor&>(dense_source), static_cast<const at::Scalar&>(alpha));
   if (!result.is_same(self)) self.copy_(result);
   return self;
 }
@@ -3170,7 +3190,7 @@ at::Tensor & IndexReduceInplaceKernelPython(at::Tensor & self, int64_t dim, cons
 
 static TypedSourceSlot GatherFnSource("aten::gather", "flag_gems.gather", "d19861f945f18e179e04bfa39264816122ff0fda0b183723afe4aa7f97293586", "{\"abi\": \"d19861f945f18e179e04bfa39264816122ff0fda0b183723afe4aa7f97293586\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": \"sparse_grad\", \"type\": \"bool\"}], \"host\": \"flag_gems.gather\", \"op\": \"aten::gather\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor GatherKernelPython(const at::Tensor & self, int64_t dim, const at::Tensor & index, bool sparse_grad) {
-#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+#if (defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU)) && defined(FLAGOS_NATIVE_HOSTS)
   dim = at::maybe_wrap_dim(dim, self.dim());
   if (index.numel() == 0) return at::empty(index.sizes(), self.options());
   TORCH_CHECK(index.device() == self.device(), "gather(): index device must match input");
@@ -3204,11 +3224,66 @@ at::Tensor GatherKernelPython(const at::Tensor & self, int64_t dim, const at::Te
 #endif
   auto result = GatherFnSource.Call<at::Tensor>([&]() { return CallPythonOp_GenericKw("flag_gems.gather", {source, dim, positions}, {PyKwarg{"sparse_grad", sparse_grad}}); }, static_cast<const at::Tensor&>(source), static_cast<const int64_t&>(dim), static_cast<const at::Tensor&>(positions), static_cast<const bool&>(sparse_grad));
   UnboxToFlagos(result);
-#if defined(FLAGOS_ACCEL_PPU) && defined(FLAGOS_NATIVE_HOSTS)
+#if (defined(FLAGOS_ACCEL_METAX) || defined(FLAGOS_ACCEL_PPU)) && defined(FLAGOS_NATIVE_HOSTS)
   return result.reshape(index.sizes());
 #else
   return result;
 #endif
+}
+at::Tensor IndexTensorKernelPython(const at::Tensor & self, const c10::List<::std::optional<at::Tensor>> & indices) {
+#if defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS)
+  auto normalized = indices.copy();
+  at::native::checkIndexTensorTypes(normalized, /*allow_int=*/true);
+  bool use_offsets = self.dim() > 5;
+  int64_t axis = 0;
+  for (const auto i : c10::irange(indices.size())) {
+    const auto entry = indices.get(i);
+    if (!entry || !entry->defined()) {
+      ++axis;
+      continue;
+    }
+    const auto& index = *entry;
+    TORCH_CHECK_INDEX(index.device() == self.device() || index.is_cpu(),
+                      "indices must be on CPU or on the indexed tensor's device");
+    if (index.scalar_type() == at::kBool || index.scalar_type() == at::kByte) {
+      if (index.scalar_type() == at::kByte) {
+        TORCH_WARN("indexing with dtype torch.uint8 is now deprecated, please use torch.bool instead");
+      }
+      TORCH_CHECK_INDEX(index.dim() > 0 && axis + index.dim() <= self.dim(),
+                        "invalid mask rank for indexed tensor");
+      for (int64_t j = 0; j < index.dim(); ++j) {
+        TORCH_CHECK_INDEX(index.size(j) == self.size(axis + j),
+                          "mask shape does not match the indexed tensor");
+      }
+      normalized.set(i, index.to(self.device(), at::kBool));
+      axis += index.dim();
+      continue;
+    }
+    TORCH_CHECK_INDEX(axis < self.dim(), "too many indices for indexed tensor");
+    use_offsets |= index.dim() == 0 || index.dim() > 2;
+    const auto positions = index.to(self.device(), at::kLong).contiguous();
+    if (positions.numel()) {
+      const int64_t extent = self.size(axis);
+      const auto [minimum, maximum] = at::aminmax(positions);
+      const int64_t lower = minimum.item<int64_t>();
+      TORCH_CHECK_INDEX(lower >= -extent && maximum.item<int64_t>() < extent,
+                        "index is out of bounds for dimension ", axis,
+                        " with size ", extent);
+      normalized.set(i, lower < 0
+          ? at::where(positions.lt(0), positions + extent, positions) : positions);
+    } else {
+      normalized.set(i, positions);
+    }
+    ++axis;
+  }
+  TORCH_CHECK_INDEX(axis <= self.dim(), "too many indices for indexed tensor");
+  if (use_offsets) return at::native::flagos::MetaXAdvancedIndexByOffsets(self, normalized);
+#else
+  const auto& normalized = indices;
+#endif
+  auto result = CallPythonOp_Generic("flag_gems.index", {self, normalized});
+  UnboxToFlagos(result);
+  return result;
 }
 static TypedSourceSlot IndexSelectFnSource("aten::index_select", "flag_gems.index_select", "af78f329cf01652caea1a4449340142c3e8cbead1efd1eab03b287ae65b35849", "{\"abi\": \"af78f329cf01652caea1a4449340142c3e8cbead1efd1eab03b287ae65b35849\", \"arguments\": [{\"keyword\": null, \"type\": \"at::Tensor\"}, {\"keyword\": null, \"type\": \"int64_t\"}, {\"keyword\": null, \"type\": \"at::Tensor\"}], \"host\": \"flag_gems.index_select\", \"op\": \"aten::index_select\", \"outputs\": 1, \"result_type\": \"at::Tensor\"}");
 at::Tensor IndexSelectKernelPython(const at::Tensor & self, int64_t dim, const at::Tensor & index) {
@@ -6925,6 +7000,7 @@ REGISTER_IMPL_TO_DISPATCHER(IndexFillInplaceIntScalarFn, index_fill_inplace_int_
 REGISTER_IMPL_TO_DISPATCHER(IndexFillInplaceIntTensorFn, index_fill_inplace_int_tensor_dispatcher, Backend::kFlagGems, IndexFillInplaceIntTensorKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(IndexReduceInplaceFn, index_reduce_inplace_dispatcher, Backend::kFlagGems, IndexReduceInplaceKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(GatherFn, gather_dispatcher, Backend::kFlagGems, GatherKernelPython)
+REGISTER_IMPL_TO_DISPATCHER(IndexTensorFn, index_tensor_dispatcher, Backend::kFlagGems, IndexTensorKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(IndexSelectFn, index_select_dispatcher, Backend::kFlagGems, IndexSelectKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(IsinScalarTensorFn, isin_scalar_tensor_dispatcher, Backend::kFlagGems, IsinScalarTensorKernelPython)
 REGISTER_IMPL_TO_DISPATCHER(IsinTensorScalarFn, isin_tensor_scalar_dispatcher, Backend::kFlagGems, IsinTensorScalarKernelPython)
@@ -7347,7 +7423,7 @@ at::Tensor & MeanOutAdapter(const at::Tensor & self, at::OptionalIntArrayRef dim
 }
 REGISTER_IMPL_TO_DISPATCHER(MeanOutFn, mean_out_dispatcher, Backend::kFlagGems, MeanOutAdapter)
 #endif
-#if defined(USE_DCU)
+#if defined(USE_DCU) || (defined(FLAGOS_ACCEL_METAX) && defined(FLAGOS_NATIVE_HOSTS))
 at::Tensor & CatOutAdapter(const at::ITensorListRef & tensors, int64_t dim, at::Tensor & out) {
   at::assert_no_internal_overlap(out);
   for (const auto& input : tensors) at::assert_no_overlap(out, input);

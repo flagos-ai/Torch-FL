@@ -228,6 +228,11 @@ fi
 
 cd "$REPO_ROOT"
 
+# The integration workflow builds and checks the installed Native Host wheel.
+if [[ "$CI_STAGE" == "integration" && "${FLAGCICD_NATIVE_HOST_DEFAULT:-0}" == 1 ]]; then
+  return 0
+fi
+
 if [[ "$CI_STAGE" == "build" || "$CI_STAGE" == "integration" ]]; then
   # setuptools collects package_data before build_ext on the first wheel build.
   # Prebuilding makes torch_fl/lib/*.so available when the common workflow

@@ -430,6 +430,16 @@ def requires_pytest(command):
 def run_groups(records, environment, run_group, workdir=None):
     """Schedule the integration groups for this plan and runner."""
     if (
+        environment.get("REPORT_PLATFORM") == "metax"
+        and environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
+        and environment.get("FLAGCICD_METAX_PARALLEL_GROUPS") == "1"
+    ):
+        from run_metax_integration_groups import run_metax_groups
+
+        if run_metax_groups(records, environment, workdir, run_group):
+            return
+
+    if (
         environment.get("REPORT_PLATFORM") == "ascend"
         and environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
         and environment.get("FLAGCICD_ASCEND_PARALLEL_TESTS") == "1"

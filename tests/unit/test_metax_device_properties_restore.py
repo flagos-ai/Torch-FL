@@ -28,6 +28,7 @@ device -- only that the sequence of calls is the one that avoids it.
 
 import ctypes
 import importlib.util
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -54,8 +55,8 @@ _ATTRS = {
     39: 1024,
     8: 49152,
     81: 131072,
-    21: 8,
-    22: 0,
+    75: 8,
+    76: 0,
 }
 
 
@@ -160,7 +161,7 @@ def test_probe_restores_the_device_it_found():
 
     assert runtime.set_device_calls == [1, 3]
     assert runtime.current_device == 3
-    assert props.total_memory == 8192
+    assert props.total_memory == 8192 * 1024 * 1024
     assert props.name == "MetaX Fake"
     assert props.max_threads_per_block == 512
     assert props.L2_cache_size == 8 * 1024 * 1024
@@ -202,6 +203,12 @@ def test_probe_leaves_the_device_alone_when_the_read_back_fails():
     assert runtime.current_device == 2
 
 
+@pytest.fixture(autouse=True)
+def _isolate_installed_compiler(monkeypatch):
+    # Only the lowering tests supply compiler metadata and a capability query.
+    monkeypatch.setattr(metax, "version", lambda name: "unconfigured")
+
+
 @pytest.mark.parametrize("device_count", [0, 1, 2])
 @pytest.mark.parametrize("late_registration", [False, True])
 def test_cuda_device_count_uses_the_registered_runtime(
@@ -225,6 +232,7 @@ def test_cuda_device_count_uses_the_registered_runtime(
     monkeypatch.setattr(metax, "_load_mcruntime", lambda path: object())
     monkeypatch.setattr(metax, "_patch_cuda_tensor_ops", lambda path: None)
     monkeypatch.setattr(metax, "_patch_triton_do_bench", lambda: None)
+    monkeypatch.setattr(metax, "_patch_extension_toolchain", lambda: None)
 
     assert metax.patch_torch_cuda_for_metax()
     if late_registration:
@@ -239,10 +247,120 @@ def test_cuda_device_count_uses_the_registered_runtime(
     assert cuda.device_count() == 3
 
 
+def test_capability_uses_sdk_compute_attributes(monkeypatch):
+    monkeypatch.setitem(_ATTRS, 75, 10)
+    monkeypatch.setitem(_ATTRS, 76, 2)
+    monkeypatch.setitem(_ATTRS, 21, 131072)
+    monkeypatch.setitem(_ATTRS, 22, 131072)
+    props = metax._query_metax_device_properties(_FakeRuntime(), 0)
+    assert (props.major, props.minor) == (10, 2)
+
+
+@pytest.mark.parametrize("vendor_cuda", [None, "12.8"])
+def test_memory_facade_preserves_vendor_torch(monkeypatch, vendor_cuda):
+    calls = []
+
+    def native():
+        return "native"
+
+    cuda = SimpleNamespace(memory=SimpleNamespace(), empty_cache=native)
+    functions = {
+        name: (lambda device=None, name=name: calls.append((name, device)))
+        for name in (
+            "empty_cache",
+            "memory_allocated",
+            "memory_reserved",
+            "mem_get_info",
+            "max_memory_allocated",
+            "max_memory_reserved",
+            "reset_peak_memory_stats",
+        )
+    }
+    values = {
+        "allocated_bytes": 128,
+        "reserved_bytes": 256,
+        "peak_allocated_bytes": 512,
+        "peak_reserved_bytes": 1024,
+    }
+    flagos = SimpleNamespace(
+        **functions,
+        _device_index=lambda x: 3 if x is None else int(x),
+        memory_stats=lambda device: dict(values, device=device),
+    )
+    monkeypatch.setattr(
+        metax,
+        "torch",
+        SimpleNamespace(cuda=cuda, version=SimpleNamespace(cuda=vendor_cuda)),
+    )
+    metax._patch_memory_api(flagos)
+    if vendor_cuda is not None:
+        assert cuda.empty_cache is native
+        assert not calls
+        return
+    cuda.empty_cache()
+    cuda.memory.memory_allocated(2)
+    cuda.reset_peak_memory_stats()
+    assert calls == [
+        ("empty_cache", None),
+        ("memory_allocated", 2),
+        ("reset_peak_memory_stats", 3),
+    ]
+    stats = cuda.memory_stats()
+    assert stats["allocated_bytes.all.current"] == 128
+    assert stats["reserved_bytes.all.current"] == 256
+    assert stats["allocated_bytes.all.peak"] == 512
+    assert stats["reserved_bytes.all.peak"] == 1024
+    assert stats["device"] == 3
+    assert "inactive_split_bytes.all.current" not in stats
+    assert cuda.memory.memory_stats is cuda.memory_stats
+    with pytest.raises(ValueError, match="device"):
+        cuda.memory_allocated("cpu")
+    with pytest.raises(ValueError, match="device"):
+        cuda.memory_stats(SimpleNamespace(type="cpu"))
+
+    def fail(device):
+        raise RuntimeError("allocator error")
+
+    flagos.memory_stats = fail
+    with pytest.raises(RuntimeError, match="allocator error"):
+        cuda.memory_stats(0)
+
+
+@pytest.mark.parametrize(
+    "installed,capability,override,expected",
+    [
+        ("0.7.0.post2+metax3.6", (10, 2), None, "sm80"),
+        ("0.7.0.post2+metax3.6", (10, 2), "", "sm80"),
+        ("0.7.0.post2+metax3.6", (8, 0), None, None),
+        ("0.7.0.post2+metax3.6", (10, 2), "sm90", "sm90"),
+        ("0.8.0+metax3.6", (10, 2), None, None),
+        ("0.8.0rc1.post20261217+metax3.6", (10, 2), None, "sm80"),
+        ("0.8.0rc1.post20261217+metax3.6", (10, 2), "sm90", "sm90"),
+    ],
+)
+def test_pinned_triton_lowering_keeps_real_device_capability(
+    monkeypatch, installed, capability, override, expected
+):
+    monkeypatch.setenv("TRITON_OVERRIDE_ARCH", "")
+    monkeypatch.delenv("TRITON_OVERRIDE_ARCH")
+    if override is not None:
+        monkeypatch.setenv("TRITON_OVERRIDE_ARCH", override)
+    monkeypatch.setattr(metax, "version", lambda name: installed)
+    cuda = SimpleNamespace(
+        device_count=lambda: 1,
+        get_device_capability=lambda device: capability,
+    )
+    monkeypatch.setattr(metax, "torch", SimpleNamespace(cuda=cuda))
+    metax._select_pinned_triton_lowering()
+    assert os.getenv("TRITON_OVERRIDE_ARCH") == expected
+    assert cuda.get_device_capability(0) == capability
+
+
 @pytest.mark.parametrize(
     "has_cuda,owned", [(False, True), (True, True), (False, False)]
 )
 def test_stream_selection_requires_native_guard(monkeypatch, has_cuda, owned):
+    monkeypatch.setattr(metax, "_patch_extension_toolchain", lambda: None)
     selected = []
     original = object()
     cuda = SimpleNamespace(set_stream=original)
@@ -265,7 +383,10 @@ def test_stream_selection_requires_native_guard(monkeypatch, has_cuda, owned):
         assert selected == [target, previous]
 
 
-def test_inductor_uses_registered_stream_and_allocator(monkeypatch):
+@pytest.mark.parametrize("vendor_cuda", [None, "12.8"])
+def test_inductor_uses_registered_stream_and_allocator(monkeypatch, vendor_cuda):
+    monkeypatch.setattr(metax, "_patch_extension_toolchain", lambda: None)
+
     def stats(device):
         if device == 2:
             raise RuntimeError("invalid device")
@@ -284,11 +405,17 @@ def test_inductor_uses_registered_stream_and_allocator(monkeypatch):
         memory_stats=stats,
     )
     cuda = SimpleNamespace()
+    monkeypatch.setattr(
+        metax.torch, "version", SimpleNamespace(cuda=vendor_cuda), raising=False
+    )
     monkeypatch.setattr(metax.torch, "flagos", flagos, raising=False)
     monkeypatch.setattr(metax.torch, "cuda", cuda, raising=False)
     metax._patch_registered_device()
     assert cuda.Stream is flagos.Stream
     assert metax._MetaxStreamShim(1)._stream is native
+    if vendor_cuda:
+        assert not hasattr(cuda, "memory_allocated")
+        return
     assert cuda.max_memory_allocated() - cuda.memory_allocated() == 11
     assert cuda.memory_allocated("cuda:0") == 4
     assert cuda.memory_stats(1)["allocated_bytes.all.peak"] == 22
