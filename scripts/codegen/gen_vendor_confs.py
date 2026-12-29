@@ -3885,6 +3885,14 @@ def route_metax_tileops(
     return "none"
 
 
+def _coverage_backend(value: str) -> str:
+    """Count an op once, including a device route limited to specific dtypes."""
+    base, sep, clauses = value.split("#", 1)[0].partition(";")
+    if base.strip() == "none" and sep:
+        return clauses.split(";", 1)[0].partition(":")[2].strip()
+    return base.strip()
+
+
 def render(
     platform: str,
     vendor: str,
@@ -3912,7 +3920,7 @@ def render(
         }
     counts = {}
     for value in routes.values():
-        backend = value.split("#", 1)[0].split(";", 1)[0].strip()
+        backend = _coverage_backend(value)
         counts[backend] = counts.get(backend, 0) + 1
     total = len(routes)
     covered = total - counts.get("none", 0)
@@ -4105,6 +4113,11 @@ def build_all(conf_dir: Path) -> dict:
             from native_host_policy import configured_dtype_routes
 
             dtype_routes = configured_dtype_routes(vendor)
+        elif vendor == "biren":
+            # suBLAS computes in FP32. The generated SUPA casts support
+            # FP16 and BF16 operands. Other dtypes take the ordinary fallback.
+            for op in natives[vendor]:
+                routes[op] = "none; Float,Half,BFloat16:biren"
         elif vendor == "enflame":
             # Keep the BF16 saved activation on the same rounding path as
             # vendor Torch before the device-side SiLU backward.
@@ -4488,7 +4501,7 @@ def print_stats(built: dict) -> None:
         kernels = 0
         for value in routes.values():
             backend, _, annotation = value.partition("#")
-            backend = backend.split(";", 1)[0].strip()
+            backend = _coverage_backend(backend)
             counts[backend] = counts.get(backend, 0) + 1
             if backend == vendor or annotation.strip() == vendor:
                 kernels += 1

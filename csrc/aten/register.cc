@@ -48,6 +48,12 @@
 #include <ATen/ops/add_native.h>
 #include <ATen/ops/div_native.h>
 #include <ATen/SDPBackend.h>
+#if defined(FLAGOS_BIREN_KERNEL)
+#include <ATen/native/CPUFallback.h>
+#include <ATen/ops/neg_ops.h>
+#include <ATen/ops/mm_ops.h>
+#include <ATen/ops/bmm_ops.h>
+#endif
 #include <torch/library.h>
 #include <c10/core/ScalarType.h>
 #include <c10/util/Optional.h>

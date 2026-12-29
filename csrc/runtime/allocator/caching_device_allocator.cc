@@ -16,8 +16,11 @@
 #if !defined(USE_ASCEND) && !defined(USE_TSINGMICRO) && !defined(USE_DCU) && \
     !defined(USE_GCU) && !defined(USE_MUSA) && !defined(USE_BPU) && \
     !defined(USE_KUNLUNXIN) && !defined(USE_MPS) && !defined(USE_ILUVATAR) && \
-    !defined(USE_CAMBRICON)
+    !defined(USE_CAMBRICON) && !defined(USE_BIREN)
 #include "backends/nvidia_memory.h"
+#endif
+#if defined(USE_BIREN)
+#include "backends/biren_memory.h"
 #endif
 #if defined(USE_TSINGMICRO)
 #include "backends/tsingmicro_memory.h"
@@ -148,7 +151,8 @@ CachingDeviceAllocator::~CachingDeviceAllocator() {
   // and crash in muCtxGetCurrent. Process exit reclaims the remaining device
   // allocations. Live cache release via empty_cache() still uses musaFree.
 #if !defined(USE_TSINGMICRO) && !defined(USE_BPU) && !defined(USE_GCU) && \
-    !defined(USE_KUNLUNXIN) && !defined(USE_MPS) && !defined(USE_MUSA)
+    !defined(USE_KUNLUNXIN) && !defined(USE_MPS) && !defined(USE_MUSA) && \
+    !defined(USE_BIREN)
   // Release all cached memory on destruction.
   // On TsingMicro, skip this — the TX runtime may already be shut down
   // at process exit, causing segfaults in txFree.
@@ -256,7 +260,7 @@ at::DataPtr CachingDeviceAllocator::allocate(size_t nbytes) {
   stream = reinterpret_cast<Stream_t>(
       at::native::flagos::ascend::GetCurrentAclStreamForDevice(device));
 #elif defined(FLAGOS_ACCEL_CUDA) || defined(USE_CUDA) || defined(USE_DCU) || \
-    defined(USE_MACA) || defined(USE_MUSA) || defined(USE_BPU) || \
+    defined(USE_MACA) || defined(USE_MUSA) || defined(USE_BPU) || defined(USE_BIREN) || \
     ((defined(USE_ILUVATAR) || defined(USE_KUNLUNXIN) || defined(FLAGOS_ACCEL_PPU)) && \
      defined(FLAGOS_NATIVE_HOSTS))
   // Keep native runtime pools separate per stream. Same-stream reuse is ordered by
@@ -1085,6 +1089,10 @@ CachingDeviceAllocator* GetCachingAllocator() {
     // with flagos's own caching on top. The XPU SDK ships no caching allocator
     // to delegate to (see backends/kunlunxin_memory.h).
     auto backend = std::make_unique<KunlunxinDeviceMemory>();
+    alloc = std::make_unique<CachingDeviceAllocator>(std::move(backend));
+#elif defined(USE_BIREN)
+    // SUPA supplies raw allocations. FlagOS owns the stream-aware block pool.
+    auto backend = std::make_unique<BirenDeviceMemory>();
     alloc = std::make_unique<CachingDeviceAllocator>(std::move(backend));
 #elif defined(USE_CAMBRICON)
     // Cambricon MLU: cnrtMalloc via the accelerator/cambricon contract

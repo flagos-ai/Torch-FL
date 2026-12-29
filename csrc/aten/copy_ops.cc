@@ -71,6 +71,9 @@
 #if defined(USE_BPU)
 #include "backends/bpu/bpu_copy.h"
 #endif
+#if defined(FLAGOS_BIREN_KERNEL)
+#include "backends/biren/generated/biren_copy.h"
+#endif
 #if defined(FLAGOS_CAMBRICON_KERNEL)
 #include "backends/cambricon/cambricon_common.h"
 #endif
@@ -109,7 +112,7 @@
 #if !defined(USE_ASCEND) && !defined(USE_TSINGMICRO) && !defined(USE_GCU) && \
     !defined(USE_MUSA) && !defined(USE_DCU) && !defined(USE_BPU) && \
     !defined(USE_KUNLUNXIN) && !defined(USE_MPS) && !defined(USE_ILUVATAR) && \
-    !defined(USE_CAMBRICON)
+    !defined(USE_CAMBRICON) && !defined(USE_BIREN)
 #define FLAGOS_COPY_CUDA_ABI 1
 #else
 #define FLAGOS_COPY_CUDA_ABI 0
@@ -957,7 +960,7 @@ at::Tensor _copy_from(
   TORCH_CHECK(dst.defined(), "Destination tensor (dst) is not defined.");
 
 #if defined(USE_DCU) || defined(USE_MPS) || defined(USE_ASCEND) || \
-    defined(USE_GCU) || defined(USE_ILUVATAR)
+    defined(USE_GCU) || defined(USE_ILUVATAR) || defined(USE_BIREN)
   // A conjugate destination stores the conjugate of the logical source.
   // Convert both views to the equivalent copy into physical storage.
   if (dst.is_privateuseone() && dst.is_conj()) {
@@ -1021,7 +1024,8 @@ at::Tensor _copy_from(
       musa_ops::MudnnCopy(self, const_cast<at::Tensor&>(dst));
 #elif !defined(USE_ASCEND) && !defined(USE_TSINGMICRO) && !defined(USE_GCU) && \
     !defined(USE_MUSA) && !defined(USE_BPU) && !defined(USE_KUNLUNXIN) && \
-    !defined(USE_ILUVATAR) && !defined(USE_MPS) && !defined(USE_CAMBRICON)
+    !defined(USE_ILUVATAR) && !defined(USE_MPS) && !defined(USE_CAMBRICON) && \
+    !defined(USE_BIREN)
       // CUDA platform without the boxing kernels. `DeviceBoxingGuard` does not
       // need them: it only rewrites a tensor's device metadata to CUDA, and the
       // kernel it makes reachable is ATen's native TensorIterator strided copy
@@ -1064,6 +1068,8 @@ at::Tensor _copy_from(
       const bool copied_on_device = kunlunxin::StridedCopy(dst, self);
 #elif defined(USE_ILUVATAR)
       const bool copied_on_device = TryGemsDeviceCopy(self, dst);
+#elif defined(FLAGOS_BIREN_KERNEL)
+      const bool copied_on_device = biren::TryCopy(self, dst);
 #elif defined(FLAGOS_CAMBRICON_KERNEL)
       const bool copied_on_device = cambricon::StridedCopy(dst, self) ||
           cambricon::DtypeCast(self, dst.scalar_type(), dst).defined();
@@ -1176,7 +1182,7 @@ at::Tensor _copy_from(
           tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyHostToDevice);
 #if defined(USE_ASCEND) || defined(USE_TSINGMICRO) || defined(USE_GCU) || \
     defined(USE_MUSA) || defined(USE_BPU) || defined(USE_KUNLUNXIN) || \
-    defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON)
+    defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON) || defined(USE_BIREN)
       at::native::flagos::_copy_from(tmp, dst, false);
 #else
       // CUDA platform without the boxing kernels: there is no native CUDA copy
@@ -1222,7 +1228,7 @@ at::Tensor _copy_from(
           tmp.data_ptr(), self_contig.data_ptr(), nbytes, MemcpyDeviceToDevice);
 #if defined(USE_ASCEND) || defined(USE_TSINGMICRO) || defined(USE_GCU) || \
     defined(USE_MUSA) || defined(USE_BPU) || defined(USE_KUNLUNXIN) || \
-    defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON)
+    defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON) || defined(USE_BIREN)
       at::native::flagos::_copy_from(tmp, dst, false);
 #else
       // CUDA platform without the boxing kernels: as above, scatter through the
@@ -1443,8 +1449,13 @@ at::Tensor _to_copy(
     if (dtype != self.scalar_type()) {
 #if defined(USE_ASCEND) || defined(USE_TSINGMICRO) || defined(USE_GCU) || \
     defined(USE_MUSA) || defined(USE_BPU) || defined(USE_KUNLUNXIN) || \
-    defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON)
+    defined(USE_ILUVATAR) || defined(USE_MPS) || defined(USE_CAMBRICON) || defined(USE_BIREN)
       // Backends without the CUDA runtime use their device cast entry points.
+#ifdef FLAGOS_BIREN_KERNEL
+      if (device_index == self.get_device()) {
+        result = biren::DtypeCast(self_contig, dtype);
+      }
+#endif
 #ifdef USE_BPU
       if (device_index == self.get_device()) {
         result = bpu::DtypeCast(self_contig, dtype);

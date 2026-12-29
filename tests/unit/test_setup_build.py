@@ -1456,6 +1456,40 @@ def test_an_unusable_pre_release_value_is_refused(monkeypatch, clean_kernel_env,
 
 
 @pytest.mark.parametrize("inplace", [False, True])
+def test_biren_runtime_only_config(monkeypatch, tmp_path, clean_kernel_env, inplace):
+    monkeypatch.setenv("FLAGOS_ACCELERATOR", "biren")
+    monkeypatch.setenv("FLAGOS_BUILD_VENDOR", "0")
+    namespace, kwargs = _load_setup(monkeypatch)
+    write = namespace["_write_build_config"]
+    monkeypatch.setitem(write.__globals__, "BASE_DIR", str(tmp_path))
+    package = tmp_path / "torch_fl"
+    package.mkdir()
+    command = kwargs["cmdclass"]["build_ext"](Distribution(kwargs))
+    command.ensure_finalized()
+    command.inplace = inplace
+    write(_build_config("biren"), inplace=inplace)
+    command._stage_native_host_config(tmp_path, "biren", native=False)
+    record = runpy.run_path(str(package / "_build_config.py"))
+    staged = package / record["BACKEND_CONFIG"]
+    assert staged.parent == package / ("lib" if inplace else "configs")
+    routes = [
+        line for line in staged.read_text().splitlines() if line and line[0] != "#"
+    ]
+    assert "mm = none" in routes
+    assert all(line.endswith(" = none") for line in routes)
+
+    monkeypatch.setenv("FLAGOS_BUILD_VENDOR", "1")
+    write(_build_config("biren", "vendor"), inplace=inplace)
+    command._stage_native_host_config(tmp_path, "biren", native=False)
+    assert "BACKEND_CONFIG" not in runpy.run_path(str(package / "_build_config.py"))
+    if inplace:
+        assert not staged.exists()
+    else:
+        source = ROOT / "torch_fl/configs/backends_biren.conf"
+        assert staged.read_bytes() == source.read_bytes()
+
+
+@pytest.mark.parametrize("inplace", [False, True])
 def test_kunlunxin_without_xdnn(monkeypatch, tmp_path, clean_kernel_env, inplace):
     monkeypatch.setenv("FLAGOS_ACCELERATOR", "kunlunxin")
     monkeypatch.setenv("FLAGOS_BUILD_VENDOR", "0")

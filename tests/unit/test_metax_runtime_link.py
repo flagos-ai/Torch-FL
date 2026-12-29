@@ -26,9 +26,7 @@ def test_metax_runtime_symbols_do_not_depend_on_vendor_kernels(
     (sdk / "tools/cu-bridge/include").mkdir(parents=True)
     (sdk / "lib").mkdir()
     source = (ROOT / "CMakeLists.txt").read_text()
-    arm = source.split("elseif(_flagos_is_metax)", 1)[1].split(
-        "elseif(_flagos_is_cambricon)", 1
-    )[0]
+    arm = source.split("elseif(_flagos_is_metax)", 1)[1].split("\nelseif(", 1)[0]
     (tmp_path / "runtime.c").write_text("int __wcuda_version_internal__ = 3813;\n")
     (tmp_path / "consumer.c").write_text(
         "extern int __wcuda_version_internal__;\n"

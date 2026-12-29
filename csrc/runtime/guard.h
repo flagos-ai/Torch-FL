@@ -39,6 +39,9 @@
 #if !defined(USE_CAMBRICON) && defined(FLAGOS_ACCEL_CAMBRICON)
 #define USE_CAMBRICON 1
 #endif
+#if !defined(USE_BIREN) && defined(FLAGOS_ACCEL_BIREN)
+#define USE_BIREN 1
+#endif
 #if !defined(USE_GCU) && defined(FLAGOS_ACCEL_GCU)
 #define USE_GCU 1
 #endif
@@ -61,7 +64,8 @@
 #endif
 
 #if defined(FLAGOS_ACCEL_CUDA) || defined(FLAGOS_ACCEL_PPU) || \
-    defined(USE_CUDA) || defined(USE_MACA) || defined(USE_DCU) || defined(USE_MUSA)
+    defined(USE_CUDA) || defined(USE_MACA) || defined(USE_DCU) || defined(USE_MUSA) || \
+    defined(USE_BIREN)
 #define FLAGOS_GUARD_HAS_OWNED_STREAM 1
 #include <c10/core/DeviceGuard.h>
 #include "runtime/allocator/caching_device_allocator.h"
@@ -77,6 +81,10 @@
 
 #ifdef USE_MUSA
 #include "runtime/accelerator/mthreads/musa_stream.h"
+#endif
+
+#ifdef USE_BIREN
+#include "runtime/accelerator/biren/biren_stream.h"
 #endif
 
 #ifdef USE_BPU
@@ -290,7 +298,7 @@ struct GuardImpl final : public c10::impl::DeviceGuardImplInterface {
     return getNewStream(d);
 #elif defined(USE_GCU)
     return getNewStream(d);
-#elif defined(USE_MUSA)
+#elif defined(USE_MUSA) || defined(USE_BIREN)
     return getNewStream(d, isHighPriority ? -1 : 0);
 #elif FLAGOS_GUARD_HAS_PLATFORM_STREAM
     auto device = ResolvePlatformStreamDevice(d);
@@ -374,6 +382,11 @@ struct GuardImpl final : public c10::impl::DeviceGuardImplInterface {
     const auto stream = at::native::flagos::musa::GetMusaStreamFromPool(device, priority);
     TORCH_CHECK(stream, "MUSA stream creation failed");
     return MakePlatformDeviceStream(device, reinterpret_cast<Stream_t>(stream));
+#elif defined(USE_BIREN)
+    const auto device = ResolvePlatformStreamDevice(d);
+    const auto stream = ::biren::GetStreamFromPool(device, priority);
+    TORCH_CHECK(stream, "Biren SUPA stream creation failed");
+    return MakePlatformDeviceStream(device, stream);
 #elif FLAGOS_GUARD_HAS_PLATFORM_STREAM
     auto device = ResolvePlatformStreamDevice(d);
 #if FLAGOS_GUARD_HAS_OWNED_STREAM

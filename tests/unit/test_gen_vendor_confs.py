@@ -754,7 +754,10 @@ def test_only_registration_subset_platforms_get_a_generated_vendor_conf():
     iluvatar reason rather than the mps one: it has no native .inc at all yet
     (its VENDORS row names the empty slot), and register.cc includes only its
     FlagGems .inc, so registration skips every op FlagGems does not cover and
-    `none` does fall back to cpu_fallback.
+    `none` does fall back to cpu_fallback. biren is a native-kernel vendor: its
+    generated registration claims only the FP32 suBLAS kernels `neg`, `mm` and
+    `bmm`, so it belongs in VENDORS and its generated conf leaves every other op
+    on `none`.
     """
     assert set(g.VENDORS) == {
         "mthreads",
@@ -765,6 +768,7 @@ def test_only_registration_subset_platforms_get_a_generated_vendor_conf():
         "apple",
         "drobotics",
         "cambricon",
+        "biren",
     }
     assert "metax" not in g.VENDORS
     assert "tsingmicro" not in g.VENDORS
@@ -778,6 +782,27 @@ def test_only_registration_subset_platforms_get_a_generated_vendor_conf():
         "embedding_dense_backward",
         "index.Tensor",
     }
+
+
+def test_biren_native_conf_routes_only_neg_mm_bmm():
+    """Biren is a native-kernel vendor with three FP32 suBLAS routes.
+
+    It ships no FlagGems libraries and no vendor torch, so its generated
+    registration claims only neg, mm and bmm, and its generated conf routes
+    exactly those ops to ``biren`` while every other op stays at ``none``.
+    """
+    assert "biren" in g.VENDORS
+    assert "biren" not in g.FLAGGEMS_PYTHON_PLATFORMS
+    assert "biren" not in g.FLAGGEMS_CPP_PLATFORMS
+    native = {"neg", "mm", "bmm"}
+    assert g.vendor_native_ops("biren") == native
+    assert g.vendor_registered_ops("biren") == native
+    _, routes, _ = g.build_all(CONF_DIR)["biren"]
+    assert len(routes) == 2045
+    assert set(routes.values()) == {"none; Float,Half,BFloat16:biren", "none"}
+    assert {op for op, route in routes.items() if route != "none"} == native
+    assert all(policy.route_backends(routes[op]) == ["none", "biren"] for op in native)
+    assert all(g._coverage_backend(routes[op]) == "biren" for op in native)
 
 
 def test_sdpa_composite_is_measured_on_exactly_the_platforms_that_took_it():

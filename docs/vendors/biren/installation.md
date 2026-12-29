@@ -1,0 +1,72 @@
+# Biren SUPA
+
+The Biren backend runs with stock CPU PyTorch. The OpenI validation environment
+used Linux x86_64, Python 3.10, PyTorch `2.10.0+cpu`, driver 1.10.0 and the
+`1.9.0.0.rc1` SDK with `libsupa-runtime.so.1.9.0` and `libsublas.so.1.5.0`.
+Use an environment where `torch_br` and other plugins leave PrivateUse1 free.
+
+## Build and install
+
+Install the [source build prerequisites](../../getting-started/installation.md)
+and the Biren SDK. The default `SUPA_HOME` contains `include/supa_runtime.h`
+and `lib/libsupa-runtime.so`. The sibling `sublas` directory supplies the headers
+and library for suBLAS. The sibling `brcc/bin` directory supplies the device
+compiler. Set `SUBLAS_HOME` if suBLAS is installed elsewhere.
+
+Run these commands from the repository root on the build machine. Set
+`FLAGOS_SDK_VERSION` only after checking the installed SDK. The example checks
+the versioned directory used by the OpenI image.
+
+```bash
+export FLAGOS_ACCELERATOR=biren
+export SUPA_HOME="${SUPA_HOME:-/usr/local/birensupa/sdk/latest/supa}"
+sdk=$(basename "$(dirname "$(readlink -f "$SUPA_HOME")")")
+test "$sdk" = 1.9.0.0.rc1 || exit 1
+wheel_dir=$(mktemp -d)
+FLAGOS_SDK_VERSION="$sdk" python -m pip wheel . --no-deps --no-build-isolation -w "$wheel_dir"
+python scripts/tools/torch-fl-preflight --wheel "$wheel_dir"/torch_fl-*.whl \
+  --platform biren --sdk-version "$sdk" --check-build-env
+python -m pip install --no-deps "$wheel_dir"/torch_fl-*.whl
+```
+
+## Verify the installed wheel
+
+Start Python outside the source checkout. Set `FLAGOS_LOG=dispatch,fallback`
+before starting Python to inspect operator selection.
+
+```python
+import torch
+import torch_fl
+
+x = torch.tensor([[1., -2.], [3., 4.]], dtype=torch.float16)
+a = x.to("flagos:0")
+torch.testing.assert_close(a.cpu(), x)
+torch.testing.assert_close(a.neg().cpu(), x.neg())
+torch.testing.assert_close(torch.mm(a, a).cpu(), torch.mm(x, x))
+torch.testing.assert_close(torch.bmm(a[None], a[None]).cpu(), torch.bmm(x[None], x[None]))
+```
+
+## Streams
+
+`torch.flagos.Stream()` borrows a SUPA queue from a pool of up to 32 queues
+per device and supported priority. The pool creates queues on demand and
+reuses them in rotation. The default stream is separate. Streams created
+directly with the C API remain caller-owned and require `StreamDestroy`.
+
+## Operator paths
+
+The generator maps `neg` to `sublasSscal`, `mm` to `sublasSgemm` and `bmm`
+to `sublasSgemmStridedBatched`. The wrappers allocate fresh output tensors
+and bind the suBLAS handle to the current SUPA stream. The matrix routines
+swap row-major operands and use transpose flags for dense transposed inputs.
+suBLAS receives FP32 pointers and needs no caller-managed workspace.
+
+FP16 and BF16 inputs are converted to FP32 on the device. The result is
+converted back to the input dtype on the same stream. These operations use
+extra device memory for the FP32 tensors. Other dtypes and unregistered
+numerical operations can fall back to the CPU. The Biren build has no
+FlagGems, Native Host, or distributed backend.
+
+After changing the templates, run `python scripts/codegen/codegen_biren.py`
+followed by `python scripts/codegen/gen_vendor_confs.py`. Run both again
+with `--check` to verify the generated files.

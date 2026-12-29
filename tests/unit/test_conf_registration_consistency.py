@@ -113,6 +113,7 @@ PLATFORMS = sorted(PLATFORM_REGISTRATION)
 CONF_MATCHES_REGISTRATION_PLATFORMS = [
     "apple",
     "ascend",
+    "biren",
     "enflame",
     "iluvatar",
     "kunlunxin",
@@ -373,10 +374,12 @@ def test_vendor_routes_are_registered(platform):
     op to a vendor kernel names a backend no call can arrive at.  The call
     would raise "backend not registered" instead of falling back to CPU.
     """
-    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf")
+    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf", conditions=True)
     registered = _platform_registered(platform)
     vendor_routed = {
-        op for op, value in routes.items() if value.split("#", 1)[0].strip() == platform
+        op
+        for op, value in routes.items()
+        if any(part.rsplit(":", 1)[-1].strip() == platform for part in value.split(";"))
     }
     unregistered = sorted(vendor_routed - registered)
     assert not unregistered, (
@@ -394,11 +397,9 @@ def test_accelerated_routes_are_registered(platform):
     only reaches a kernel if the op is claimed on PrivateUse1.  An op left
     unregistered with an accelerated route raises "backend not registered".
     """
-    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf")
+    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf", conditions=True)
     registered = _platform_registered(platform)
-    accelerated = {
-        op for op, value in routes.items() if value.split("#", 1)[0].strip() != "none"
-    }
+    accelerated = {op for op, value in routes.items() if value != "none"}
     unregistered = sorted(accelerated - registered)
     assert not unregistered, (
         f"{platform}: {len(unregistered)} accelerated routes name ops not "
@@ -424,11 +425,9 @@ def test_registered_ops_are_never_left_at_none(platform):
     Registration claiming an op and the conf leaving it at ``none`` is drift:
     the kernel exists but no call reaches it.
     """
-    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf")
+    routes = _parse_conf(CONF_DIR / f"backends_{platform}.conf", conditions=True)
     registered = _platform_registered(platform)
-    none_ops = {
-        op for op, value in routes.items() if value.split("#", 1)[0].strip() == "none"
-    }
+    none_ops = {op for op, value in routes.items() if value == "none"}
     stranded = sorted(none_ops & registered)
     assert not stranded, (
         f"{platform}: {len(stranded)} ops are registered but routed to "
@@ -490,6 +489,8 @@ def test_metax_tileops_experiment_registration_matches_its_conf():
                 "drobotics",
             )
         ],
+        ("biren", {"FLAGOS_BUILD_FLAGGEMS": "OFF"}, ["vendor"]),
+        ("biren", {"FLAGOS_BUILD_VENDOR": "OFF", "FLAGOS_BUILD_FLAGGEMS": "OFF"}, []),
         ("enflame", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["flaggems"]),
         ("kunlunxin", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["base", "flaggems"]),
         ("mthreads", {"FLAGOS_BUILD_VENDOR": "OFF"}, ["flaggems"]),
@@ -756,6 +757,8 @@ def test_conf_route_counts_are_stable():
         # Native indexing and the SDPA mask out variant use ACLNN.
         # amin, amax and nll_loss_backward also use their registered ACLNN kernels.
         "ascend": {"ascend": 225, "flaggems": 213, "none": 1607},
+        # Biren's three dtype-specific routes have a base route of none.
+        "biren": {"none": 2045},
         # The native S600 registry includes add.out for math SDPA masks.
         "drobotics": {"none": 1961, "drobotics": 84},
         # Measured on H100 after rebasing onto the main that carries #340.

@@ -712,6 +712,9 @@ def build_deps(*, inplace=False):
             cmake_args.append(f"-DFLAGGEMS_DIR={flaggems_dir}")
     elif FLAGOS_ACCELERATOR == "dcu":
         cmake_args.append(f"-DROCM_PATH={_dtk_root()}")
+    elif FLAGOS_ACCELERATOR == "biren":
+        cmake_args.append(f"-DSUPA_HOME={build_env.get('SUPA_HOME', '')}")
+        cmake_args.append(f"-DSUBLAS_HOME={build_env.get('SUBLAS_HOME', '')}")
     elif FLAGOS_ACCELERATOR == "kunlunxin":
         xpu_root, xcudart_dir = _setup_kunlunxin_build_env(build_env)
         cmake_args.append(f"-DXPU_ROOT={xpu_root}")
@@ -803,7 +806,7 @@ def _write_build_config(build_config: dict, *, inplace=False) -> None:
         )
         content += f"NATIVE_HOST_STRICT_ROUTES = {strict_routes}\n"
     if (native_hosts and vendor in _NATIVE_HOST_CONFIG_VENDORS) or (
-        vendor == "kunlunxin" and "vendor" not in compiled
+        vendor in {"kunlunxin", "biren"} and "vendor" not in compiled
     ):
         path_value = _native_host_config_path(vendor, inplace).as_posix()
         content += f"BACKEND_CONFIG = {path_value!r}\n"
@@ -905,11 +908,12 @@ class BuildExtWithCmake(_build_ext):
         if not self.inplace and vendor == "metax":
             # An existing build tree may still carry the old variant filename.
             (target.parent / "backends_metax_native_host.conf").unlink(missing_ok=True)
-        xpu_only = (
-            vendor == FLAGOS_ACCELERATOR == "kunlunxin"
+        without_vendor = (
+            vendor == FLAGOS_ACCELERATOR
+            and vendor in {"kunlunxin", "biren"}
             and not _kernel_switches(FLAGOS_ACCELERATOR)["FLAGOS_BUILD_VENDOR"]
         )
-        if not native and not xpu_only:
+        if not native and not without_vendor:
             if self.inplace:
                 target.unlink(missing_ok=True)
             elif target.is_file():
@@ -923,12 +927,15 @@ class BuildExtWithCmake(_build_ext):
         )
         generator = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(generator)
-        if xpu_only:
+        if without_vendor:
+            routes = generator.parse_conf(source)
+            if vendor == "biren":
+                # Runtime-only builds register no numerical kernels.
+                text = generator.render(vendor, vendor, dict.fromkeys(routes, "none"))
+            else:
+                text = generator.render_kunlunxin_without_xdnn(routes)
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(
-                generator.render_kunlunxin_without_xdnn(generator.parse_conf(source)),
-                encoding="utf-8",
-            )
+            target.write_text(text, encoding="utf-8")
             return
         text = generator.render_native_host_config(
             vendor,
@@ -944,6 +951,7 @@ class BuildExtWithCmake(_build_ext):
     def _build_native_hosts(self):
         destination = os.path.abspath(BASE_DIR if self.inplace else self.build_lib)
         self._stage_native_host_config(destination, "kunlunxin", native=False)
+        self._stage_native_host_config(destination, "biren", native=False)
         if not _env_module().flag("FLAGOS_BUILD_NATIVE_HOST"):
             for vendor in _NATIVE_HOST_CONFIG_VENDORS:
                 self._stage_native_host_config(destination, vendor, native=False)
@@ -1374,6 +1382,9 @@ def _version_pins() -> dict:
 
 def _flagos_sibling_requires() -> list:
     """FlagTree, FlagGems and FlagCX at the versions this wheel was built against."""
+    if FLAGOS_ACCELERATOR == "biren":
+        # The SUPA runtime only needs stock torch and the system SDK.
+        return []
     if FLAGOS_ACCELERATOR == "mps":
         # Apple Silicon (Metal) is a native backend with no vendor operator
         # library: no FlagTree/Triton line exists for Metal, and the platform
