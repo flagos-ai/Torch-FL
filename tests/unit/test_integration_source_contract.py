@@ -767,7 +767,7 @@ def _verify_case_gaps(registry=None):
 
 def test_case_gap_skips_are_tracked_and_owned():
     rows = _verify_case_gaps()
-    assert {number for number, _, _ in rows} == {"#710"}
+    assert not rows
 
 
 @pytest.mark.parametrize(
