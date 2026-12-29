@@ -57,25 +57,14 @@
 // (it is built by TensorImpl(key_set, data_type, device_opt) with a
 // default-constructed Storage, so storage_impl_ is null).
 //
-// WHAT IS DELIBERATELY NOT REGISTERED
-//
-// COO arithmetic needs its own numerical implementation and validation.
-//
-// * `_coalesce` has genuinely separate SparseCPU and SparseCUDA implementations
-//   and the CPU one is not device-agnostic: _coalesce_sparse_cpu walks
-//   `values.data_ptr<scalar_t>()` with at::native::cpublas::axpy/copy, i.e. host
-//   code on device memory.  It stays unregistered; `coalesce()` is only served
-//   for the cases that short-circuit before dispatch (already coalesced, or
-//   nnz < 2).
-// * The sparse arithmetic family (add/mul/div/abs/... , addmm, softmax,
-//   sparse_mask, index_select, sparse-sparse matmul) is out of scope for this
-//   change.  Those are value kernels, several of which have real per-backend
-//   CUDA implementations, and they need their own numerical validation.
+// Arithmetic below composes device operations on dense indices and values.
+// CPU sparse kernels must never dereference accelerator storage.
 //
 // See flagos-ai/Torch-FL#294 for the measured before/after behaviour of every
 // operation in this table.
 
 #include "fallback.h"
+#include <ATen/Functions.h>
 #include <c10/core/DeviceGuard.h>
 
 #include <ATen/ops/_coalesced_native.h>
@@ -212,7 +201,139 @@ at::Tensor CloneSparse(
   return at::native::clone_sparse(self, memory_format);
 }
 
+// Values stay on the device. COO coordinates are sorted lexicographically
+// without building an array proportional to the logical tensor size.
+Tensor CoalesceCOO(const Tensor& x) {
+  const c10::DeviceGuard guard(x.device());
+  TORCH_CHECK(!x.is_coalesced(), "_coalesce expects uncoalesced input");
+  auto indices = x._indices();
+  auto values = x._values();
+  const auto n = x._nnz();
+  if (n < 2) {
+    return at::sparse_coo_tensor(indices.clone(), values.clone(), x.sizes(),
+                                 x.options(), true);
+  }
+  TORCH_CHECK(isFloatingType(x.scalar_type()) || x.scalar_type() == kLong ||
+                  x.scalar_type() == kInt,
+              "COO coalesce requires floating point or int32/int64 values");
+  auto keys = at::zeros({n}, indices.options());
+  for (int64_t d = 0; d < x.sparse_dim(); ++d) {
+    keys.mul_(x.size(d)).add_(indices.select(0, d));
+  }
+  auto [sorted, order] = keys.sort();
+  auto starts = at::cat({at::ones({1}, keys.options()),
+                         sorted.slice(0, 1).ne(sorted.slice(0, 0, n - 1)).to(kLong)});
+  auto first = starts.nonzero().reshape({-1});
+  auto positions = order.index_select(0, first);
+  auto unique = indices.index_select(1, positions);
+  auto shape = values.sizes().vec();
+  shape[0] = first.numel();
+  const auto dtype = isReducedFloatingType(x.scalar_type()) ? kFloat : x.scalar_type();
+  auto sums = at::zeros(shape, values.options().dtype(dtype));
+  if (values.numel()) {
+    auto blocks = values.reshape({n, -1}).index_select(0, order);
+    auto groups = starts.cumsum(0).sub_(1);
+    sums.view({shape[0], -1}).index_put_({groups}, blocks.to(dtype), true);
+  }
+  return at::sparse_coo_tensor(unique, sums.to(x.scalar_type()), x.sizes(),
+                               x.options(), true);
+}
+
+// SparseAdam reads dense moments at sparse embedding rows, then adds
+// sparse updates to the same rows of the dense moments and parameter.
+void CheckRows(const Tensor& dense, const Tensor& sparse) {
+  TORCH_CHECK(dense.layout() == kStrided && sparse.is_sparse() &&
+                  sparse.sparse_dim() == 1 && dense.sizes() == sparse.sizes() &&
+                  dense.device() == sparse.device(),
+              "expected matching dense and row-sparse COO tensors");
+}
+
+Tensor MaskRows(const Tensor& dense, const Tensor& mask) {
+  CheckRows(dense, mask);
+  const c10::DeviceGuard guard(dense.device());
+  auto indices = mask._indices().clone();
+  auto values = dense.index_select(0, indices.select(0, 0));
+  return at::sparse_coo_tensor(indices, values, dense.sizes(),
+                               dense.options().layout(kSparse), mask.is_coalesced());
+}
+
+Tensor& AddRows(Tensor& dense, const Tensor& updates, const Scalar& alpha) {
+  CheckRows(dense, updates);
+  const c10::DeviceGuard guard(dense.device());
+  TORCH_CHECK(dense.scalar_type() == updates.scalar_type(), "COO add dtype mismatch");
+  auto values = updates._values().mul(alpha);
+  dense.index_put_({updates._indices().select(0, 0).contiguous()}, values, true);
+  return dense;
+}
+
+void CheckProduct(const Tensor& a, const Tensor& b) {
+  TORCH_CHECK(a.is_sparse() && a.dim() == 2 && a.sparse_dim() == 2 &&
+                  b.dim() == 2 && a.size(1) == b.size(0),
+              "expected compatible matrices with a sparse COO left operand");
+  TORCH_CHECK(a.device() == b.device() && a.scalar_type() == b.scalar_type() &&
+                  isFloatingType(a.scalar_type()),
+              "COO matrix product requires one device and matching floating dtypes");
+}
+
+Tensor COOAddmm(const Tensor& bias, const Tensor& a, const Tensor& b,
+                const Scalar& beta, const Scalar& alpha) {
+  CheckProduct(a, b);
+  const c10::DeviceGuard guard(a.device());
+  TORCH_CHECK(b.layout() == kStrided && bias.layout() == kStrided &&
+                  bias.device() == a.device() && bias.scalar_type() == a.scalar_type(),
+              "COO addmm requires a dense right matrix and matching bias");
+  auto expanded = bias.expand({a.size(0), b.size(1)});
+  auto out = beta.toDouble() == 0 ? at::zeros(expanded.sizes(), b.options())
+                                  : expanded.mul(beta);
+  // Bound temporary dense rows even for wide right operands.
+  const int64_t chunk = std::max<int64_t>(1, 1048576 / std::max<int64_t>(1, b.size(1)));
+  for (int64_t i = 0; i < a._nnz() && b.size(1); i += chunk) {
+    auto ij = a._indices().slice(1, i, i + chunk);
+    auto weights = a._values().slice(0, i, i + chunk).unsqueeze(1);
+    auto rows = b.index_select(0, ij.select(0, 1).contiguous());
+    out.index_put_({ij.select(0, 0).contiguous()}, rows.mul(weights).mul_(alpha), true);
+  }
+  return out;
+}
+
+Tensor COOProduct(const Tensor& a, const Tensor& b) {
+  CheckProduct(a, b);
+  TORCH_CHECK(b.is_sparse() && b.sparse_dim() == 2, "expected a COO right matrix");
+  const c10::DeviceGuard guard(a.device());
+  const std::array<int64_t, 2> shape{a.size(0), b.size(1)};
+  auto left = a.coalesce();
+  auto right = b.coalesce();
+  auto li = left.indices();
+  auto ri = right.indices();
+  auto empty = [&]() {
+    return at::sparse_coo_tensor(at::empty({2, 0}, li.options()),
+                                 at::empty({0}, left.values().options()),
+                                 shape, a.options(), true);
+  };
+  if (!left._nnz() || !right._nnz()) return empty();
+  // Join each left column to a contiguous run in the coalesced right rows.
+  auto counts = at::zeros({b.size(0)}, ri.options());
+  counts.index_put_({ri.select(0, 0).contiguous()},
+                    at::ones({right._nnz()}, ri.options()), true);
+  auto inner = li.select(0, 1).contiguous();
+  auto lengths = counts.index_select(0, inner);
+  auto lhs = at::repeat_interleave(lengths);
+  if (!lhs.numel()) return empty();
+  auto offsets = counts.cumsum(0).sub_(counts).index_select(0, inner);
+  offsets.sub_(lengths.cumsum(0).sub_(lengths));
+  auto rhs = at::arange(lhs.numel(), li.options()).add_(offsets.index_select(0, lhs));
+  auto ij = at::stack({li.select(0, 0).index_select(0, lhs),
+                       ri.select(0, 1).index_select(0, rhs)});
+  auto products = left.values().index_select(0, lhs).mul(right.values().index_select(0, rhs));
+  return at::sparse_coo_tensor(ij, products, shape, a.options()).coalesce();
+}
+
 TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, m) {
+  m.impl("_coalesce", CoalesceCOO);
+  m.impl("sparse_mask", MaskRows);
+  m.impl("add_.Tensor", AddRows);
+  m.impl("addmm", COOAddmm);
+  m.impl("_sparse_sparse_matmul", COOProduct);
   m.impl(
       "_sparse_coo_tensor_with_dims", NewSparse);
   m.impl("_sparse_coo_tensor_with_dims.out", NewSparseOut);
