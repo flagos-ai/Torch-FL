@@ -2515,6 +2515,24 @@ at::Tensor & FillInplaceScalarKernelPython(at::Tensor & self, const at::Scalar &
 #endif
 #if defined(USE_DCU)
   if (self.scalar_type() == at::kDouble && value.isFloatingPoint()) {
+    if (!self.numel()) return self;
+    // A constant fill writes each expanded address only once.
+    // Preserve the storage offset and any nonzero slice strides.
+    if (!self.is_non_overlapping_and_dense()) {
+      auto sizes = self.sizes().vec();
+      bool expanded = false;
+      for (int64_t d = 0; d < self.dim(); ++d) {
+        if (self.stride(d) == 0 && sizes[d] > 1) {
+          sizes[d] = 1;
+          expanded = true;
+        }
+      }
+      if (expanded) {
+        auto source = at::scalar_tensor(value, at::device(at::kCPU).dtype(at::kDouble));
+        self.as_strided(sizes, self.strides()).copy_(source.to(self.device()));
+        return self;
+      }
+    }
 #if defined(FLAGOS_NATIVE_HOSTS)
     // The typed fill host requires a dense output. The native copy
     // broadcasts a device scalar into a strided destination.
@@ -2537,6 +2555,24 @@ static TypedSourceSlot FillInplaceTensorFnSource("aten::fill_.Tensor", "flag_gem
 at::Tensor & FillInplaceTensorKernelPython(at::Tensor & self, const at::Tensor & value) {
 #if defined(USE_DCU)
   if (self.scalar_type() == at::kDouble && value.dim() == 0 && value.scalar_type() == at::kDouble) {
+    if (!self.numel()) return self;
+    // A constant fill writes each expanded address only once.
+    // Preserve the storage offset and any nonzero slice strides.
+    if (!self.is_non_overlapping_and_dense()) {
+      auto sizes = self.sizes().vec();
+      bool expanded = false;
+      for (int64_t d = 0; d < self.dim(); ++d) {
+        if (self.stride(d) == 0 && sizes[d] > 1) {
+          sizes[d] = 1;
+          expanded = true;
+        }
+      }
+      if (expanded) {
+        auto source = value.is_alias_of(self) ? value.clone() : value;
+        self.as_strided(sizes, self.strides()).copy_(source.to(self.device()));
+        return self;
+      }
+    }
 #if defined(FLAGOS_NATIVE_HOSTS)
     // The typed fill host requires a dense output. The native copy
     // broadcasts a device scalar into a strided destination.
