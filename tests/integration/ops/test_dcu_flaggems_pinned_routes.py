@@ -61,6 +61,22 @@ VALUES = (
 )
 
 
+@pytest.mark.dcu
+@pytest.mark.parametrize("key", [-1, -5, 4, -(2**63), 2**63 - 1])
+def test_vector_index_errors_are_immediate(key):
+    source = torch.arange(4, device=DEVICE)
+    index = torch.tensor([0, key, 2], device=DEVICE)
+    with pytest.raises(IndexError):
+        source.index_select(0, index)
+    with pytest.raises(IndexError):
+        source.gather(0, index)
+    if key == -1:
+        torch.testing.assert_close(source[index].cpu(), torch.tensor([0, 3, 2]))
+    else:
+        with pytest.raises(IndexError):
+            source[index]
+
+
 class TestScatterAddExpandedIndex:
     """``scatter_add_`` over a stride-zero expanded index.
 

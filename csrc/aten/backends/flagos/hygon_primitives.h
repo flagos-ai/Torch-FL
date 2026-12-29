@@ -11,9 +11,20 @@ namespace at::native::flagos::hygon {
 
 enum class Reduction { Sum, Min, Max };
 
+int GatherVector(const int64_t* src, int64_t extent, int64_t stride, const int64_t* index,
+                 int64_t step, int size, bool wrap, int64_t* output, int* error,
+                 int* position, void* stream);
+int LongSequence(int64_t* output, int size, bool ones, void* stream);
+int ClearLong(int64_t* output, int size, void* stream);
+int CompareLong(const int64_t* lhs, const int64_t* rhs, bool* output, int size, void* stream);
+int ReduceLong(void* scratch, size_t& bytes, const int64_t* input, int64_t* output,
+               int size, bool minimum, void* stream);
+int ReduceAny(void* scratch, size_t& bytes, const bool* input, bool* output,
+              int size, void* stream);
+
 int PrefixSum(void* scratch, size_t& bytes, const int64_t* input, int64_t* output,
               int size, void* stream);
-int SelectIndices(void* scratch, size_t& bytes, const bool* mask, int64_t* output,
+int SelectVector(void* scratch, size_t& bytes, const bool* mask, const int64_t* source, int64_t* output,
                   int64_t* count, int size, int64_t* length, void* stream);
 
 int ScanRepeats(void* scratch, size_t& bytes, const int64_t* counts, int64_t* prefix,

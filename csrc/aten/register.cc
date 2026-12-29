@@ -14,6 +14,9 @@
 
 // Generated dispatcher headers
 #include "generated/ops.h"
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
+#include "backends/flagos/hygon_adapters.h"
+#endif
 #if defined(FLAGOS_ACCEL_ILUVATAR) && defined(FLAGOS_FLAGGEMS_PYTHON)
 #include "backends/flagos/python_op_caller.h"
 #include "generated/flaggems_source_bridges.h"
@@ -1596,6 +1599,15 @@ at::Tensor IndexVector(const at::Tensor& self, const at::Tensor& index,
   if (RouteStatsEnabled()) {
     event.emplace(op, "hygon", "hygon", "direct");
   }
+#if defined(FLAGOS_HAVE_HYGON_ROCPRIM)
+  if (self.dim() == 1 && self.scalar_type() == at::kLong &&
+      index.scalar_type() == at::kLong && index.numel() <= std::numeric_limits<int>::max()) {
+    return hygon::CheckedIndex(self, index, wrap);
+  }
+  if (index.scalar_type() == at::kBool && hygon::SmallVector(self)) {
+    return hygon::CompactVector(index, &self);
+  }
+#endif
   auto result = index.scalar_type() == at::kBool
       ? CallPythonOp_Generic("torch_fl.compat.flaggems.hygon_scan.compact", {index, self})
       : CallPythonOp_Generic(
