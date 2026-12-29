@@ -31,6 +31,7 @@ Covers three invariants required for ``FSDP + torch.compile`` on ``flagos``:
 from __future__ import annotations
 
 import ctypes
+import dataclasses
 import importlib.util
 from pathlib import Path
 import sys
@@ -498,3 +499,40 @@ class TestFlagosRecordStreamCompat:
         dcu = _load_dcu_compat_isolated()
         props = dcu._DcuDeviceProperties(name="Hygon DCU 0")
         assert props.max_threads_per_block == 1024
+
+    def test_dcu_device_properties_is_frozen_and_dynamo_constant(self, monkeypatch):
+        from torch._dynamo.utils import common_constant_types
+
+        dcu = _load_dcu_compat_isolated()
+        monkeypatch.setattr(dcu, "_load_hip", lambda: object())
+        monkeypatch.setattr(dcu, "_hip_device_name", lambda _hip, idx: f"DCU-{idx}")
+        monkeypatch.setattr(dcu, "_hip_gcn_arch_name", lambda _hip, _idx: "gfx938")
+        monkeypatch.setattr(dcu, "_hip_total_memory", lambda _hip, _idx: 64 << 30)
+        monkeypatch.setattr(
+            dcu, "_hip_attribute", lambda _hip, _attr, _idx, default: default
+        )
+
+        props = dcu._query_device_properties(0)
+        assert props.name == "DCU-0"
+        assert props.gcnArchName == "gfx938"
+        assert props.total_memory == 64 << 30
+        assert hash(props) == hash(dcu._query_device_properties(0))
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            props.major = 10
+
+        added = dcu._DcuDeviceProperties not in common_constant_types
+        common_constant_types.add(dcu._DcuDeviceProperties)
+        try:
+            torch._dynamo.reset()
+
+            def read_props(x):
+                return x + props.major + props.minor
+
+            inp = torch.ones(4)
+            explanation = torch._dynamo.explain(read_props)(inp)
+            assert explanation.graph_break_count == 0
+            compiled = torch.compile(read_props, backend="eager", fullgraph=True)
+            torch.testing.assert_close(compiled(inp), inp + props.major + props.minor)
+        finally:
+            if added:
+                common_constant_types.discard(dcu._DcuDeviceProperties)
