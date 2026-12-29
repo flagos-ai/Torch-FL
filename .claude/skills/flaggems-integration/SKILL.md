@@ -24,8 +24,8 @@ Complete these first:
 - [[runtime-bringup]] — the device and allocator contract must pass on hardware.
 - [[torch-version-port]] — generated ATen bindings must match the active torch
   minor line.
-- [[cuda-compat-vendor]] — for a CUDA-shaped vendor, establish the boxing path
-  before adding FlagGems. FlagGems and CUDA boxing may coexist per operator.
+- [[cuda-compat-vendor]] — verify the runtime and compiler ABI independently.
+  Use published wheels pinned by the project. Check the selected kernel sets.
 - [[native-op-backend]] — for a native vendor, establish the native backend and
   its fallback policy before routing additional operators to FlagGems.
 
@@ -33,7 +33,7 @@ The integration has three separate surfaces:
 
 | Surface | Source of truth | What it does |
 |---|---|---|
-| Python kernels | `flag_gems._FULL_CONFIG` plus `scripts/codegen/codegen_ops.py` | Discovers compatible gems, emits wrappers, and registers `flagos_python` routes |
+| Python kernels | `flag_gems._FULL_CONFIG` plus `scripts/codegen/codegen_ops.py` | Discovers compatible gems and emits wrappers for `flaggems` |
 | C++ kernels | `csrc/aten/flaggems_cpp_kernels.cc` and generated registration | Routes the small explicit C++ FlagGems set without the Python GIL |
 | Runtime selection | `torch_fl/__init__.py` and `torch_fl/configs/backends_*.conf` | Selects the platform config and installs the chosen dispatch registrations |
 
@@ -103,13 +103,7 @@ FLAGOS_CODEGEN_ALL=1 python scripts/codegen/codegen_ops.py 2>&1 | tee /tmp/flagg
 ! grep -E 'SKIP|WARN|\[flaggems\] import failed' /tmp/flaggems-codegen.log
 ```
 
-If CUDA boxing is used, the external CUDA assets may be preloaded only through
-the repository's wrapper, while the active Python torch remains CPU-only:
-
-```bash
-FLAGOS_CODEGEN_ALL=1 bash scripts/vendor/with_nvidia_libtorch.sh \
-  python scripts/codegen/codegen_ops.py 2>&1 | tee /tmp/flaggems-codegen.log
-```
+Use an isolated build environment with a single torch installation.
 
 Inspect the resulting counts and keep them with the run evidence:
 
@@ -146,11 +140,10 @@ Triton versions because generated output is input-version-specific.
 
 ## Step 4 — wire and select the backend
 
-Python FlagGems routes use `flagos_python`; the C++ path uses the explicit
-FlagGems C++ backend. Check both sides of every route:
+Check both `flaggems` and `flaggems_cpp` against their generated claims.
 
 ```bash
-python tests/integration/ops/test_flaggems_conf_consistency.py -v
+python -m pytest tests/integration/ops/test_flaggems_conf_consistency.py -v
 ```
 
 The runtime config is selected by `torch_fl/__init__.py`, and the choice is
@@ -166,10 +159,10 @@ driven by what the wheel was built with rather than by an environment variable:
   FlagGems route, for A/B measurement against the conf's mixed routing.
 - A platform config must not claim a Python route that its compiler cannot run.
 
-For a new platform, follow the existing config pattern and keep the generated
-block clearly identified. Ensure that:
+Regenerate the platform's configuration using its declared source of truth.
+For every active route check that
 
-1. every `flagos_python` route has a generated wrapper and dispatcher;
+1. every `flaggems` route has a generated wrapper and dispatcher
 2. C++ routes are disjoint from Python routes unless the dispatch priority is
    intentional and tested;
 3. unsupported dtypes and unsupported vendor operations fall back according to
@@ -178,8 +171,8 @@ block clearly identified. Ensure that:
 5. importing torch_fl with FlagGems disabled remains clean.
 
 Do not add a handwritten per-operator kernel to bypass a generator limitation.
-If the vendor API cannot be expressed by FlagGems, route that operator through
-the CUDA-compatible or native backend and document the boundary.
+Use a generated vendor kernel when available. Uncovered operators route to
+`none`. Verify the [installed wheel](../accelerator-bringup/SKILL.md).
 
 ## Step 5 — handle RNG and state explicitly
 
@@ -197,7 +190,7 @@ python -m pytest tests/integration/ops/test_rng_dispatch.py -q
 
 Then run a focused mixed-route probe. Verify same-seed replay, different-seed
 sensitivity, stream advancement across repeated calls, explicit-generator
-isolation, and replay after mixing FlagGems with a native or CUDA route. A
+isolation, and replay after mixing FlagGems with a vendor route. A
 successful call with the wrong stream or a reset generator is a correctness
 failure.
 
@@ -247,11 +240,10 @@ Two standalone tools help when the survey is impractical:
 
 ## Step 7 — update evidence and review the boundary
 
-Update `docs/reference/operator-support.md` in the same change when routing or
-implementation changes. Keep generic FlagGems overload results separate from
-native routes such as Ascend, GCU, or vendor-specific kernels. Update the
-platform installation guide with prerequisites, environment isolation, build
-flags, and the measured command.
+Record measured results with the survey and PR. Keep generic FlagGems
+results separate from native routes. Update the platform installation
+guide when prerequisites change. Refresh the generated counts in
+`docs/reference/operator-support.md` only when explicitly requested.
 
 Before opening a PR, verify:
 

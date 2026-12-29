@@ -27,6 +27,17 @@ errors where applicable. Record CPU fallback separately. Link the shared
 test under `tests/integration/common/`, wheel identity, run SHA and lane
 counts. List unsupported cases and the next failing command.
 
+Record the actual installed wheel configuration and the build's kernel
+sets. Keep distinct ON and OFF wheel hashes. Add these optional fields
+to the row when measured.
+
+| Field | Meaning |
+| --- | --- |
+| `input_dtype` | Must agree with `dtype`, the input used for route lookup |
+| `compute_dtype`, `accumulation_dtype`, `output_dtype` | Use ATen names. Omit unverified details |
+| `precision_path` | `native` for matching input and compute types or `promoted` for upcast computation. Requires `compute_dtype` |
+| `eager_case` | A corresponding node under `tests/integration/test_eager_ops.py` in addition to the shared case |
+
 ## Machine-readable support row
 
 Copy just this JSON object into `row.json`. It intentionally fails validation
@@ -71,6 +82,7 @@ Supply the pytest node id under `tests/integration/common/`, the command
 run on the installed wheel, reference and tolerance in `expected`, actual
 error and output checks in `observed`, and a durable HTTPS run link.
 Use `status` of `passed` only for that measured case. Redact secrets.
-The output wraps the submitted row with `validation=fields_only` and
-`hardware_verified=false`. The checker does not fetch logs, match artifact
-hashes to a build, or award hardware parity.
+Without a wheel the result uses `validation=fields_only`. Pass `--wheel` to
+check its digest, active route and test declarations (`fields_and_artifact`).
+Both results set `hardware_verified=false`. Match pytest parameters and log
+contents independently. Neither mode establishes execution or CI parity.
