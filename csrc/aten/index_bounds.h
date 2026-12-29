@@ -145,7 +145,8 @@ inline void CheckIndexTensorInRangeImpl(
     const at::Tensor& self,
     int64_t dim,
     const at::Tensor& index,
-    int64_t message_dim) {
+    int64_t message_dim,
+    bool allow_negative = true) {
   // An entry past self.dim() is not an addressable dimension; ATen rejects the
   // call itself ("too many indices for tensor of dimension N"), and it does so
   // on every route, so there is nothing to add here. A `dim` outside
@@ -161,10 +162,8 @@ inline void CheckIndexTensorInRangeImpl(
   const int64_t dim_size = self.size(resolved_dim);
   const auto [lower, upper] = at::aminmax(index);
   const auto [index_min, index_max] = ReadIndexBounds(lower, upper);
-  // Negative values are relative to the end of the dimension, so the lower
-  // bound is -dim_size; a zero-sized dimension admits no index at all, and
-  // both comparisons reject every value as intended.
-  if (index_min < -dim_size || index_max >= dim_size) {
+  // Advanced indexing wraps negative positions, but index_add rejects them.
+  if (index_min < (allow_negative ? -dim_size : 0) || index_max >= dim_size) {
     TORCH_CHECK_INDEX(
         false,
         IndexBoundsMessage(
@@ -175,9 +174,10 @@ inline void CheckIndexTensorInRangeImpl(
 inline void CheckIndexTensorInRange(
     const at::Tensor& self,
     int64_t dim,
-    const at::Tensor& index) {
+    const at::Tensor& index,
+    bool allow_negative = true) {
   CheckIndexTensorInRangeImpl(
-      self, dim, index, dim < 0 ? dim + self.dim() : dim);
+      self, dim, index, dim < 0 ? dim + self.dim() : dim, allow_negative);
 }
 
 // The list form used by index.Tensor. Entry i addresses dimension i of `self`;
@@ -245,7 +245,8 @@ inline bool IndexNeedsRangeCheck(const at::Tensor&) {
 inline void CheckIndexTensorInRange(
     const at::Tensor&,
     int64_t,
-    const at::Tensor&) {}
+    const at::Tensor&,
+    bool = true) {}
 
 inline void CheckIndexListInRange(
     const at::Tensor&,

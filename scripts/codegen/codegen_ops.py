@@ -354,7 +354,7 @@ def _same_device_prelude(op, args):
     )
 
 
-def _index_bounds_prelude(op, args):
+def _index_bounds_prelude(op, args, index_arg="index"):
     """Range-check prelude for the index family, emitted into the wrapper.
 
     Empty for every other op. The argument names come from torchgen and are
@@ -380,7 +380,12 @@ def _index_bounds_prelude(op, args):
                 f"{op}: index range check needs a `{name}` argument; "
                 f"the schema has {sorted(arg_types)}"
             )
-    return f"  at::native::flagos::CheckIndexTensorInRange(self, {dim_arg}, index);\n"
+    policy = (
+        ", /*allow_negative=*/false"
+        if op in ("index_add", "index_add_", "index_add.out")
+        else ""
+    )
+    return f"  at::native::flagos::CheckIndexTensorInRange(self, {dim_arg}, {index_arg}{policy});\n"
 
 
 def _delegate_target_has_cuda(func, funcs, cuda_index):
@@ -3336,6 +3341,24 @@ def gen_flaggems_python_kernel(
         # CatBackward provides a gradient view with gaps between rows.
         layout_prelude += "  const auto grad_output_c = grad_output.contiguous();\n"
         layout_names["grad_output"] = "grad_output_c"
+    if op in ("index_add", "index_add_"):
+        # The published Hygon and MetaX providers can use source strides
+        # for destination offsets. Give both operands the dense layout.
+        layout_prelude += "#if defined(USE_DCU) || defined(USE_MACA)\n"
+        if op == "index_add_":
+            layout_prelude += (
+                "  at::assert_no_internal_overlap(self);\n"
+                "  at::assert_no_overlap(self, source);\n"
+            )
+        layout_prelude += (
+            "  const auto dense_self = self.contiguous();\n"
+            "  const auto dense_source = source.contiguous();\n"
+            "#else\n"
+            "  const auto& dense_self = self;\n"
+            "  const auto& dense_source = source;\n"
+            "#endif\n"
+        )
+        layout_names.update(self="dense_self", source="dense_source")
     if op == "native_batch_norm_backward":
         layout_prelude += (
             "#if !defined(USE_MUSA)\n"
@@ -3573,7 +3596,7 @@ def gen_flaggems_python_kernel(
             f"  auto result = {gen_call};\n  UnboxToFlagos(result);\n  return result;"
         )
     elif category == "inplace":
-        self_name = passed_names[0]
+        self_name = native_names[0]
         ret_line = "" if ret_type == "void" else f"\n  return {self_name};"
         # A provider can return the mutated tensor or a distinct result.
         copy_back = f"if (!result.is_same({self_name})) {self_name}.copy_(result);"
@@ -5166,7 +5189,18 @@ def gen_wrapper(op, fn_type, dispatcher, ret_type, args):
     """Wrapper<Name> that forwards into the dispatcher (used by TORCH_LIBRARY_IMPL)."""
     wname = "Wrapper" + fn_type[:-2]
     ns = "at::native::flagos::"
-    call = f"{ns}{dispatcher}({call_args(args)})"
+    index_arg = "index"
+    prelude = ""
+    if op in ("index_add", "index_add_", "index_add.out"):
+        index_arg = "checked_index"
+        prelude = (
+            "#if defined(USE_DCU) || defined(USE_MACA)\n"
+            "  const auto checked_index = index.contiguous();\n"
+            "#else\n"
+            "  const auto& checked_index = index;\n"
+            "#endif\n"
+        )
+    call = f"{ns}{dispatcher}({call_args(args, {'index': index_arg})})"
     if ret_type == "void":
         body = f"  {call};"
     else:
@@ -5232,7 +5266,9 @@ def gen_wrapper(op, fn_type, dispatcher, ret_type, args):
     # Runs before the dispatcher call, so on a platform that compiles the check
     # in the backend kernel never sees an out-of-range index. See
     # csrc/aten/index_bounds.h.
-    prelude = _index_bounds_prelude(op, args) + _same_device_prelude(op, args)
+    prelude += _index_bounds_prelude(op, args, index_arg) + _same_device_prelude(
+        op, args
+    )
     if op in ("div.Tensor", "div.Scalar"):
         # Ascend FlagGems and GCU can both select integral outputs for true
         # division. Leave wrapped CPU numbers intact for the scalar bridge.
