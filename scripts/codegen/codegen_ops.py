@@ -2392,6 +2392,22 @@ def gen_flaggems_python_kernel(
             prelude += (
                 "  auto mixed = TryEmptyMixedLayerNorm(input, normalized_shape, weight, bias);\n"
                 "  if (std::get<0>(mixed).defined()) return mixed;\n"
+                """#if defined(USE_DCU)
+  if (input.scalar_type() == at::kFloat && input.numel() && normalized_shape.size() == 1 &&
+      (normalized_shape[0] == 320 || normalized_shape[0] == 1280) &&
+      input.dim() && input.size(-1) == normalized_shape[0]) {
+    auto compatible = [&](const std::optional<at::Tensor>& t) {
+      return !t || (t->device() == input.device() && t->scalar_type() == at::kFloat &&
+                    t->sizes() == normalized_shape);
+    };
+    if (compatible(weight) && compatible(bias)) {
+      auto result = CallPythonOp_GenericTuple("torch_fl.compat.flaggems.hygon_layer_norm.layer_norm",
+                                              {input, weight, bias, eps}, 3);
+      return {result[0], result[1], result[2]};
+    }
+  }
+#endif
+"""
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
                 "  if (weight && bias) {\n"
                 "    auto result = ::flagos::nvidia::TryLayerNorm(input, normalized_shape, *weight, *bias, eps);\n"

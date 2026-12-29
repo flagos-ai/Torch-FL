@@ -339,6 +339,7 @@ class TestFlagGemsConfConsistency:
             for name in ("argmax", "argmin", "max_dim", "min_dim", "logsumexp_inner")
         }
         adapters.add("torch_fl.compat.flaggems.hygon_addmm.addmm_vector")
+        adapters.add("torch_fl.compat.flaggems.hygon_layer_norm.layer_norm")
         adapters.add("torch_fl.compat.flaggems.hygon_indexing.repeat_interleave")
         adapters.add("torch_fl.compat.flaggems.hygon_scan.compact")
         adapters.add("torch_fl.compat.flaggems.hygon_scan.prefix")
