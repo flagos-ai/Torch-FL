@@ -182,6 +182,17 @@ def test_effective_route_does_not_translate_an_empty_conf_value(tmp_path, monkey
     assert runtime_caps.effective_route("cat") == ("", "routed")
 
 
+def test_effective_route_keeps_a_conditional_only_base_unimplemented(
+    tmp_path, monkeypatch
+):
+    runtime_caps = _load_runtime_caps(
+        tmp_path,
+        monkeypatch,
+        {"add.Tensor": "none; Float:apple"},
+    )
+    assert runtime_caps.effective_route("add.Tensor") == (None, "unimplemented")
+
+
 def test_base_route_probes_do_not_match_configured_dtype_clauses(monkeypatch):
     """A base-route assertion must stay valid for every shipped precision policy."""
     monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
@@ -242,6 +253,10 @@ def test_base_route_probes_do_not_match_configured_dtype_clauses(monkeypatch):
             op, separator, spec = line.split("#", 1)[0].partition("=")
             op = op.strip()
             if not separator or op not in inputs:
+                continue
+            # effective_route reports a "none" base as unimplemented. The
+            # eager tests exercise any dtype overrides separately.
+            if spec.split(";", 1)[0].strip() == "none":
                 continue
             for clause in spec.split(";")[1:]:
                 dtypes, _, backend = clause.partition(":")

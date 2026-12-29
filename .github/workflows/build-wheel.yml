@@ -71,6 +71,9 @@ jobs:
   build:
     name: Build (${{ needs.configuration.outputs.display_name }})
     needs: configuration
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/build-wheel-common.yml
     with:
       display_name: ${{ needs.configuration.outputs.display_name }}

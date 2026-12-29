@@ -339,9 +339,10 @@ install_flagtree
 # again to ensure isolation.
 "$VENV_PYTHON" -m pip uninstall -y torch_musa 2>/dev/null || true
 
-# Install the MThreads-indexed wheel instead of cloning FlagGems from GitHub.
+# Install the published wheel from the shared FlagOS RC index instead of
+# cloning FlagGems from GitHub.
 FLAGGEMS_VERSION="${TORCH_FL_FLAGGEMS_VERSION:-$FLAGGEMS_VERSION_DEFAULT}"
-FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGOS_WHEEL_ROOT_DEFAULT/flagos-pypi-mthreads/simple}"
+FLAGGEMS_INDEX_URL="${TORCH_FL_FLAGGEMS_INDEX_URL:-$FLAGTREE_INDEX_URL_DEFAULT}"
 install_flag_gems
 
 # The published FlagCX wheel targets MUSA 5.2. Keep FlagCX opt-in for the

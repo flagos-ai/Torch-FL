@@ -1,0 +1,22 @@
+  elem::CheckDevice(self, "$op");
+  elem::CheckDevice(mat2, "$op");
+  TORCH_CHECK(self.scalar_type() == at::kFloat && mat2.scalar_type() == at::kFloat,
+              "s600ops: bmm only supports float32, got ", self.scalar_type(),
+              " and ", mat2.scalar_type());
+  TORCH_CHECK(self.dim() == 3 && mat2.dim() == 3,
+              "s600ops: bmm expects 3-D operands, got ", self.sizes(), " and ",
+              mat2.sizes());
+  const int64_t B = self.size(0);
+  const int64_t M = self.size(1);
+  const int64_t K = self.size(2);
+  const int64_t K2 = mat2.size(1);
+  const int64_t N = mat2.size(2);
+  TORCH_CHECK(B == mat2.size(0) && K == K2,
+              "s600ops: bmm shape mismatch: ", self.sizes(), " x ",
+              mat2.sizes());
+  const at::Tensor a = self.is_contiguous() ? self : self.contiguous();
+  const at::Tensor b = mat2.is_contiguous() ? mat2 : mat2.contiguous();
+  at::Tensor out = at::empty({B, M, N}, a.options());
+  if (out.numel() == 0) return out;
+  bpu::RunBatchedGemm(a, b, out);
+  return out;

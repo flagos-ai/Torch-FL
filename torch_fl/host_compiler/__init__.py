@@ -208,6 +208,9 @@ def _observe(key, func, args, kwargs, outputs):
 def _compile(request):
     env = dict(os.environ)
     env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+    # The isolated compiler traces the original FlagGems JIT functions. The
+    # calling process keeps the installed Native Host dispatch and launcher.
+    env["_TORCH_FL_BUILDING_NATIVE_HOST"] = "1"
     env["TORCHINDUCTOR_CACHE_DIR"] = str(request.parent / "inductor")
     env["TORCH_EXTENSIONS_DIR"] = str(request.parent / "extensions")
     env["MAX_JOBS"] = "4"

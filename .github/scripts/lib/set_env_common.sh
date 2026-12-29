@@ -242,6 +242,12 @@ pip_retry() {
   local python_exe="${PIP_RETRY_PYTHON:-${VENV_PYTHON:-python}}"
   local timeout="${PIP_RETRY_TIMEOUT:-300}"
   local max_attempts="${PIP_RETRY_MAX_ATTEMPTS:-5}"
+  local retries="${PIP_RETRY_RETRIES:-10}"
+  local origin="${BASH_SOURCE[1]:-shell}" detail=""
+  origin="${origin##*/}:${BASH_LINENO[0]}"
+  if [[ "${GITHUB_ACTIONS:-}" == true && -n "${PIP_RETRY_RETRIES:-}" ]]; then
+    echo "::notice::Starting pip install at $origin"
+  fi
   local -a extra=()
   if [[ "${PIP_RETRY_NO_CACHE:-1}" == "1" ]]; then
     extra+=(--no-cache-dir)
@@ -271,21 +277,31 @@ pip_retry() {
     # networks: the FlagTree wheel is hundreds of MB, and pip's default timeout
     # (15s) and retries (5) are not enough when the mirror link drops
     # mid-download.
-    if "$python_exe" -m pip install --retries 10 --timeout "$timeout" \
+    if "$python_exe" -m pip install --retries "$retries" --timeout "$timeout" \
       ${extra[@]+"${extra[@]}"} "$@" 2>&1 | tee "$log_file"; then
       break
     fi
+    # Keep annotations useful even when the runner loses its log archive.
+    # Only emit fixed categories, never package arguments or index URLs.
+    detail="$origin"
+    if grep -qiE 'ReadTimeout|timed out|TimeoutError' "$log_file"; then
+      detail="$origin (network timeout)"
+    elif grep -qiE 'No space left on device' "$log_file"; then
+      detail="$origin (disk full)"
+    elif grep -qiE 'No matching distribution|ResolutionImpossible' "$log_file"; then
+      detail="$origin (dependency resolution)"
+    fi
     if pip_error_is_permanent "$log_file"; then
-      echo "::error::pip install hit an error that retrying cannot fix ($(pip_permanent_error_reason "$log_file")), and gave up after ${attempt} attempt(s): $*"
+      echo "::error::pip install hit an error that retrying cannot fix ($(pip_permanent_error_reason "$log_file")), and gave up after ${attempt} attempt(s): $detail"
       rm -f "$log_file"
       return 1
     fi
     if (( attempt >= max_attempts )); then
-      echo "::error::pip install failed after $attempt attempts: $*"
+      echo "::error::pip install failed after $attempt attempts: $detail"
       rm -f "$log_file"
       return 1
     fi
-    echo "::warning::pip install attempt $attempt failed; retrying: $*"
+    echo "::warning::pip install attempt $attempt failed; retrying: $detail"
     attempt=$((attempt + 1))
     sleep 10
   done
@@ -313,7 +329,7 @@ PY
 # Install only the binary release, never a source distribution or Git checkout.
 install_flag_gems() {
   if [[ -n "${TORCH_FL_CPU_TORCH_WHEELHOUSE:-}" ]]; then
-    install_ci_release flag-gems "$FLAGGEMS_VERSION" FLAGGEMS || return 1
+    install_ci_release FLAGGEMS || return 1
   elif flag_gems_installed; then
     echo "Using preinstalled FlagGems $FLAGGEMS_VERSION"
     return 0
@@ -338,8 +354,12 @@ strip_vendor_paths() {
   IFS=: read -ra entries <<< "$value"
   for entry in "${entries[@]}"; do
     [[ -z "$entry" ]] && continue
+    if [[ -n "${VENDOR_TORCH_ROOT:-}" &&
+          ( "$entry" == "$VENDOR_TORCH_ROOT" || "$entry" == "$VENDOR_TORCH_ROOT"/* ) ]]; then
+      continue
+    fi
     case "$entry" in
-      "$VENDOR_TORCH_ROOT"|"$VENDOR_TORCH_ROOT"/*) ;;
+      /flagos/lib/python*/site-packages/torch|/flagos/lib/python*/site-packages/torch/*) ;;
       *) kept+=("$entry") ;;
     esac
   done
@@ -496,29 +516,35 @@ faster_cpu_torch_index() {
 # Verify original release bytes before any offline install, including when a
 # same-version package is already present in a prebuilt environment.
 verify_ci_wheelhouse() {
-  local checksum_var="" verifier=""
+  local wheel_var="" checksum_var="" verifier=""
+  wheel_var="CPU_TORCH_WHEEL_${FLAGOS_ACCELERATOR:?accelerator is required}"
   checksum_var="CPU_TORCH_WHEEL_SHA256_${FLAGOS_ACCELERATOR:?accelerator is required}"
   verifier="$(dirname "${BASH_SOURCE[0]}")/../prepare_cpu_torch.py"
   "${PIP_RETRY_PYTHON:-${VENV_PYTHON:-python}}" "$verifier" verify \
     --directory "$TORCH_FL_CPU_TORCH_WHEELHOUSE" \
     --version "$CPU_TORCH_VERSION" --index-url "$CPU_TORCH_INDEX_URL" \
-    --sha256 "${!checksum_var:?CPU Torch artifact checksum is required}" "$@"
+    --sha256 "${!checksum_var:?CPU Torch artifact checksum is required}" \
+    --pinned-wheel "${!wheel_var:?CPU Torch artifact filename is required}" "${!checksum_var}" \
+    "$@"
 }
 
 install_ci_release() {
   local wheel_var="" checksum_var=""
-  wheel_var="${3}_WHEEL_${FLAGOS_ACCELERATOR:?}"
-  checksum_var="${3}_WHEEL_SHA256_${FLAGOS_ACCELERATOR}"
+  wheel_var="${1}_WHEEL_${FLAGOS_ACCELERATOR:?}"
+  checksum_var="${1}_WHEEL_SHA256_${FLAGOS_ACCELERATOR}"
   verify_ci_wheelhouse --pinned-wheel "${!wheel_var:?}" "${!checksum_var:?}" || return 1
   pip_retry --no-index --find-links "$TORCH_FL_CPU_TORCH_WHEELHOUSE" \
-    --force-reinstall --no-deps --only-binary=:all: "${1}===${2}"
+    --force-reinstall --no-deps --only-binary=:all: \
+    "$TORCH_FL_CPU_TORCH_WHEELHOUSE/${!wheel_var}"
 }
 
 install_cpu_torch() {
+  local wheel_var=""
   if [[ -n "${TORCH_FL_CPU_TORCH_WHEELHOUSE:-}" ]]; then
+    wheel_var="CPU_TORCH_WHEEL_${FLAGOS_ACCELERATOR:?accelerator is required}"
     verify_ci_wheelhouse || return 1
-    pip_retry --no-index --find-links "$TORCH_FL_CPU_TORCH_WHEELHOUSE" \
-      "$@" "torch==${CPU_TORCH_VERSION}"
+    pip_retry --no-index --find-links "$TORCH_FL_CPU_TORCH_WHEELHOUSE" --force-reinstall \
+      "$@" "$TORCH_FL_CPU_TORCH_WHEELHOUSE/${!wheel_var}"
     return $?
   fi
   local mirror="${TORCH_FL_CPU_TORCH_MIRROR_INDEX_URL-${CPU_TORCH_MIRROR_INDEX_URL_DEFAULT:-}}"
@@ -588,7 +614,7 @@ install_with_pypi_fallback() {
 # Install the published FlagTree wheel for this platform (its Triton build).
 install_flagtree() {
   if [[ -n "${TORCH_FL_CPU_TORCH_WHEELHOUSE:-}" ]]; then
-    install_ci_release flagtree "$FLAGTREE_VERSION" FLAGTREE
+    install_ci_release FLAGTREE
     return $?
   fi
   # resource.flagos.net is not on every vendor pod's proxy allowlist, and the
@@ -620,7 +646,7 @@ install_flagtree() {
 # Install the published FlagCX wheel and point torch at the flagos backend.
 install_flagcx() {
   if [[ -n "${TORCH_FL_CPU_TORCH_WHEELHOUSE:-}" ]]; then
-    install_ci_release flagcx "$FLAGCX_VERSION" FLAGCX || return 1
+    install_ci_release FLAGCX || return 1
   else
     pip_retry --no-deps --only-binary=:all: --index-url "$FLAGGEMS_INDEX_URL" \
       "flagcx===${FLAGCX_VERSION}" || return 1

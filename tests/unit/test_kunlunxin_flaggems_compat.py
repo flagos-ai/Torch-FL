@@ -46,7 +46,13 @@ reported `vendor='kunlunxin' name='flagos'`.
 
 import ast
 import re
+import runpy
+import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = REPO_ROOT / "torch_fl/compat/flaggems/runtime.py"
@@ -111,6 +117,101 @@ def test_the_realignment_runs_only_after_importing_flag_gems():
     called = body.index("patch_klx_flag_gems_device_name()")
     assert imported < called
     assert "else:" in body[imported:called]
+
+
+@pytest.mark.parametrize(
+    "module",
+    ["_kunlunxin.ops.randperm", "flag_gems.runtime.backend._kunlunxin.ops.randperm"],
+)
+def test_restores_only_the_kunlunxin_factory_wrapper(monkeypatch, module):
+    def native():
+        return "native"
+
+    def specialized():
+        return "specialized"
+
+    torch = SimpleNamespace(randperm=specialized)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(
+        sys.modules,
+        module,
+        SimpleNamespace(
+            _kunlunxin_randperm_dispatch=specialized,
+            _torch_randperm=native,
+        ),
+    )
+    restore = runpy.run_path(str(COMPAT))["restore_klx_torch_randperm"]
+    restore()
+    assert torch.randperm is native
+
+    def unrelated():
+        return "user factory"
+
+    torch.randperm = unrelated
+    restore()
+    assert torch.randperm is unrelated
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_restore_nested_randperm_imports(monkeypatch, reverse):
+    aliases = [
+        "_kunlunxin.ops.randperm",
+        "flag_gems.runtime.backend._kunlunxin.ops.randperm",
+    ]
+    if reverse:
+        aliases.reverse()
+    original = Mock()
+    torch = SimpleNamespace(randperm=original)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    for name in aliases:
+        wrapper = Mock()
+        module = SimpleNamespace(
+            _kunlunxin_randperm_dispatch=wrapper, _torch_randperm=torch.randperm
+        )
+        monkeypatch.setitem(sys.modules, name, module)
+        torch.randperm = wrapper
+
+    restore = runpy.run_path(str(COMPAT))["restore_klx_torch_randperm"]
+    restore()
+    assert torch.randperm is original
+    restore()
+    assert torch.randperm is original
+
+    # A malformed import chain must never replace the public factory.
+    torch.randperm = wrapper
+    sys.modules[aliases[0]]._torch_randperm = wrapper
+    restore()
+    assert torch.randperm is wrapper
+
+
+def test_only_the_kunlunxin_addmm_launch_is_opaque(monkeypatch):
+    class Entry:
+        def run(self, value):
+            return value
+
+    def disable(run):
+        def wrapper(value):
+            return run(value)
+
+        wrapper._torchdynamo_disable = True
+        return wrapper
+
+    torch = SimpleNamespace(compiler=SimpleNamespace(disable=Mock(side_effect=disable)))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    aliases = ("_kunlunxin.ops.addmm", "flag_gems.runtime.backend._kunlunxin.ops.addmm")
+    for name in aliases:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    patch = runpy.run_path(str(COMPAT))["patch_klx_addmm_launch"]
+    patch()
+    torch.compiler.disable.assert_not_called()
+    entries = [Entry(), Entry()]
+    for name, entry in zip(aliases, entries, strict=True):
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace(addmm_kernel=entry))
+    patch()
+    patch()
+    assert torch.compiler.disable.call_count == 2
+    assert all(entry.run(7) == 7 for entry in entries)
+    assert not getattr(Entry.run, "_torchdynamo_disable", False)
 
 
 def test_the_shim_forwards_only_the_entry_points_flaggems_calls():

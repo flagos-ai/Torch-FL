@@ -22,9 +22,9 @@ backend:
   (allreduce / allgather / reduce_scatter / alltoall / broadcast / gather / scatter / reduce /
   send / recv / barrier, …). Each override converts privateuseone tensors into the device view
   the inner backend needs (`_C._flagos_to_cuda_view`), delegates to `self._inner`, and returns
-  the inner backend's Work. Inner backend priority: FlagCX → the vendor's native backend
-  (HCCL for ascend, NCCL for nvidia/metax, MCCL for MUSA) → host-staged gloo, the last tier
-  and the only one that needs no vendor library (§0.4).
+  the inner backend's Work. The general order is FlagCX, an available vendor-native
+  backend, and host-staged gloo. Ascend uses the FlagCX CANN adaptor first and goes
+  directly to host-staged gloo when the adaptor is unavailable.
 
 - **Registration**: `import torch_fl` calls `register_flagos_backend()`, which runs
   `Backend.register_backend("flagos", creator, devices=[torch._C._get_privateuse1_backend_name()])`
@@ -64,8 +64,8 @@ Integrate against this contract; do not guess:
 5. The FlagCX plugin's `__init__.py` also hacks PrefixStore via `replace_prefix`
    (`cuda→flagcx_dev`) and overrides `batch_isend_irecv` on torch>=2.7. These are flagcx's own
    behaviors and are unrelated to ProcessGroupFlagOS.
-6. When flagcx is not installed, `_try_build_flagcx` returns False and the code falls back to
-   HCCL/NCCL automatically.
+6. When FlagCX is unavailable, the wrapper tries the vendor-native backend if one is
+   configured, then tries host-staged gloo.
 
 ### 0.2 GCU integration status (verified on two Enflame S60 devices)
 

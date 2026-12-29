@@ -20,7 +20,7 @@ import sys
 
 import torch
 
-from ..._platform import platform_for
+from ..._platform import build_info, platform_for
 from .launch import launch_patches_apply
 from . import runtime
 
@@ -542,8 +542,14 @@ _PATCH_LIBS = []
 
 def patch_normal(accelerator: str) -> None:
     """Preserve the generator and layout with the published FlagGems kernel."""
-    if accelerator != "nvidia":
+    if accelerator not in {"nvidia", "hygon"}:
         return
+
+    from torch_fl import _build_config
+
+    if accelerator == "hygon" and not getattr(_build_config, "NATIVE_HOSTS", False):
+        return
+
     from flag_gems.ops.normal import normal_distribution, transform_func_float_float
 
     from torch_fl import _C, native_host
@@ -720,6 +726,10 @@ def patch_layer_norm_backward(accelerator: str) -> None:
 
     Remove this once the wrapper computes M from ``normalized_shape`` itself.
     """
+    # The NVIDIA Native Host dispatcher already normalizes the row layout.
+    # Preserve the published provider so wheel staging records its JIT kernels.
+    if accelerator == "nvidia" and build_info().native_hosts:
+        return
     if not runtime.routes_to_flaggems():
         return
     if accelerator not in ("nvidia", "", "thead", "mthreads", "tsingmicro"):
@@ -780,3 +790,85 @@ def patch_layer_norm_backward(accelerator: str) -> None:
         # FlagGems remains optional; a missing or renamed entry point must not
         # make torch_fl unimportable.
         pass
+
+
+def patch_metax_amp(accelerator: str) -> None:
+    """Use the published device kernels on the ordinary MetaX wheel."""
+    if accelerator != "metax":
+        return
+    from torch_fl import _build_config
+
+    if getattr(_build_config, "NATIVE_HOSTS", False):
+        return
+    import flag_gems
+
+    conv = getattr(flag_gems, "convolution_overrideable", None)
+    bce = getattr(flag_gems, "binary_cross_entropy", None)
+    if conv is None or bce is None or getattr(conv, "_torch_fl_metax_amp", False):
+        return
+
+    def convolution(
+        input,
+        weight,
+        bias,
+        stride,
+        padding,
+        dilation,
+        transposed,
+        output_padding,
+        groups,
+    ):
+        # The overrideable im2col autotuner can exceed MACA's launch limits.
+        if (
+            input.device.type == "flagos"
+            and input.ndim == 4
+            and not transposed
+            and input.dtype in (torch.float16, torch.bfloat16)
+        ):
+            return flag_gems.conv2d(
+                input,
+                weight,
+                bias,
+                tuple(stride),
+                tuple(padding),
+                tuple(dilation),
+                groups,
+            )
+        return conv(
+            input,
+            weight,
+            bias,
+            stride,
+            padding,
+            dilation,
+            transposed,
+            output_padding,
+            groups,
+        )
+
+    def binary_cross_entropy(input, target, weight=None, reduction="mean"):
+        if input.device.type != "flagos":
+            return bce(input, target, weight, reduction)
+        # The published entry point checks is_cuda before its Triton launch.
+        kernels = importlib.import_module("flag_gems.ops.binary_cross_entropy")
+        if (
+            input.device != target.device
+            or input.shape != target.shape
+            or input.dtype != target.dtype
+        ):
+            raise RuntimeError("binary_cross_entropy expects matching input and target")
+        if weight is not None:
+            if weight.device != input.device:
+                raise RuntimeError(
+                    "binary_cross_entropy weight must be on the input device"
+                )
+            weight = weight.expand_as(input).contiguous()
+        red = kernels._normalize_reduction(reduction)
+        args = (input.contiguous(), target.contiguous(), weight)
+        if red == 0:
+            return kernels._bce_elementwise(*args, input.numel())
+        return kernels._bce_reduced(*args, red, input.numel())
+
+    convolution._torch_fl_metax_amp = True
+    flag_gems.convolution_overrideable = convolution
+    flag_gems.binary_cross_entropy = binary_cross_entropy

@@ -428,7 +428,26 @@ def requires_pytest(command):
 
 
 def run_groups(records, environment, run_group, workdir=None):
-    """Prepare Hygon's isolated native wheel during ordinary-wheel tests."""
+    """Schedule the integration groups for this plan and runner."""
+    if (
+        environment.get("REPORT_PLATFORM") == "ascend"
+        and environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
+        and environment.get("FLAGCICD_ASCEND_PARALLEL_TESTS") == "1"
+    ):
+        from run_ascend_integration_groups import run_ascend_groups
+
+        if run_ascend_groups(records, environment, workdir, run_group):
+            return
+
+    if (
+        environment.get("REPORT_PLATFORM") == "thead"
+        and environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
+    ):
+        from run_thead_integration_groups import run_thead_groups
+
+        if run_thead_groups(records, environment, workdir, run_group, run_command):
+            return
+
     if (
         environment.get("REPORT_PLATFORM") == "hygon"
         and environment.get("FLAGCICD_HYGON_OVERLAP_NATIVE_HOST") == "1"
@@ -446,6 +465,7 @@ def run_groups(records, environment, run_group, workdir=None):
     if (
         environment.get("REPORT_PLATFORM") != "hygon"
         or environment.get("FLAGCICD_HYGON_OVERLAP_NATIVE_HOST") != "1"
+        or environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
         or start >= build
     ):
         for index in range(len(records)):
@@ -491,6 +511,19 @@ def main():
 
     command_environment = os.environ.copy()
     command_environment.update(environment)
+    ascend_parallel = (
+        command_environment.get("REPORT_PLATFORM") == "ascend"
+        and command_environment.get("FLAGCICD_NATIVE_HOST_DEFAULT") == "1"
+        and command_environment.get("FLAGCICD_ASCEND_PARALLEL_TESTS") == "1"
+    )
+    if ascend_parallel and command_environment.get("RUNNER_TEMP"):
+        # Share the compiled CANN entries within this job. Each worker uses a
+        # separate working directory for its process-specific files.
+        cache = Path(command_environment["RUNNER_TEMP"]) / "torch-fl-ascend-op-cache"
+        if command_environment.setdefault("ASCEND_CACHE_PATH", str(cache)) == str(
+            cache
+        ):
+            cache.mkdir(parents=True, exist_ok=True)
     workdir = os.environ.get("INTEGRATION_WORKDIR")
     if workdir and not os.path.isdir(workdir):
         raise SystemExit(f"INTEGRATION_WORKDIR does not exist: {workdir}")
@@ -553,10 +586,19 @@ def main():
     def run_group(index, cancel=None, *, extra_environment=None, group_workdir=None):
         test = tests[index]
         record = records[index]
-        mask = extra_environment["HIP_VISIBLE_DEVICES"] if extra_environment else None
+        masks = {
+            name: value
+            for name, value in (extra_environment or {}).items()
+            if name
+            in (
+                "ASCEND_RT_VISIBLE_DEVICES",
+                "CUDA_VISIBLE_DEVICES",
+                "HIP_VISIBLE_DEVICES",
+            )
+        }
         print(
             f"===== [{index + 1}/{len(tests)}] {test['name']} ====="
-            + (f" HIP_VISIBLE_DEVICES={mask}" if mask else ""),
+            + "".join(f" {name}={value}" for name, value in masks.items()),
             flush=True,
         )
         test_environment = command_environment.copy()
@@ -564,6 +606,14 @@ def main():
             test_environment[key] = os.path.expandvars(value)
         if extra_environment:
             test_environment.update(extra_environment)
+        if workdir and group_workdir and "ASCEND_RT_VISIBLE_DEVICES" in masks:
+            # Keep suite reports outside the workers' temporary test directories.
+            for key in (
+                "RUNTIME_CONFORMANCE_REPORT_DIR",
+                "FLAGGEMS_CONFORMANCE_REPORT_DIR",
+            ):
+                directory = test_environment.get(key) or "."
+                test_environment[key] = str(Path(workdir, directory).resolve())
         if test_environment.get("FLAGCICD_REPORT_DIR"):
             test_environment["FLAGCICD_TEST_GROUP"] = test["name"]
             test_environment["FLAGCICD_GROUP_ID"] = record["group_id"]
@@ -571,7 +621,7 @@ def main():
             record,
             status="running",
             started_at=time.time(),
-            **({"hip_visible_devices": mask} if mask else {}),
+            **{name.lower(): value for name, value in masks.items()},
         )
         missing = _unset_variables(test["command"], test_environment)
         if missing:
@@ -598,11 +648,28 @@ def main():
             and test_environment.get("FLAGCICD_HYGON_FLAGGEMS_WORKERS", "1") != "1"
             and record["group_id"] in {"flaggems_ops", "flaggems_python_override"}
         )
-        if flaggems_shards or (mask and record["group_id"] == "common_regression"):
+        if flaggems_shards or (
+            masks.get("HIP_VISIBLE_DEVICES")
+            and record["group_id"] == "common_regression"
+        ):
             launcher = (
                 Path(__file__).with_name("run_hygon_flaggems_shards.py").resolve()
             )
-            command = f"{shlex.join([sys.executable, str(launcher)])} {command}"
+            launcher_command = [sys.executable, str(launcher)]
+            if flaggems_shards and masks.get("HIP_VISIBLE_DEVICES"):
+                launcher_command.append("--use-allocated-devices")
+            command = f"{shlex.join(launcher_command)} {command}"
+        if ascend_parallel and record["group_id"] == "vendor_ops":
+            if shlex.split(command)[:4] == [
+                "python",
+                "-m",
+                "pytest",
+                "tests/integration/ops/",
+            ]:
+                launcher = Path(__file__).with_name("run_ascend_vendor_shards.py")
+                command = (
+                    f"{shlex.join([sys.executable, str(launcher.resolve())])} {command}"
+                )
         try:
             returncode, output = run_command(
                 command, test_environment, group_workdir or workdir, cancel
