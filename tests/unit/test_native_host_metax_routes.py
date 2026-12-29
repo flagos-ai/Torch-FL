@@ -61,11 +61,11 @@ def test_native_routes_and_claims_are_generated_from_one_policy():
         assert native[name] == "flaggems"
     assert native.keys() == base.keys()
     changed = {op for op in native if native[op] != base[op]}
-    assert (
-        changed - policy
-        == {op for op in base if base[op] == "flaggems_cpp" and op not in policy}
-        | generator.METAX_COMPOSITE_FLAGGEMS
-    )
+    assert changed - policy == {
+        op for op in base if base[op] == "flaggems_cpp" and op not in policy
+    } | generator.METAX_COMPOSITE_FLAGGEMS | {"binary_cross_entropy"}
+    assert base["binary_cross_entropy"] == "flaggems"
+    assert native["binary_cross_entropy"] == "none"
     assert "flaggems_cpp" not in native.values()
     assert {native[op] for op in policy} == {"flaggems"}
     assert (conf_dir / "backends_metax.conf").read_bytes() == ordinary

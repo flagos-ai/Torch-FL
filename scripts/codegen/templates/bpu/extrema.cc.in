@@ -1,0 +1,22 @@
+  elem::CheckDevice(self, "$op");
+  elem::CheckDtype(self, "$op");
+  const Tensor src = self.is_contiguous() ? self : self.contiguous();
+  const auto axis = $axis;
+  std::vector<int64_t> out_shape;
+  int64_t inner = 1, outer = 1, width = src.numel();
+  if (axis.has_value()) {
+    const auto d = elem::NormalizeDim(*axis, src.dim(), "$op");
+    width = src.size(d);
+    for (int64_t i = 0; i < src.dim(); ++i) {
+      if (i != d) out_shape.push_back(src.size(i));
+      else if ($keep) out_shape.push_back(1);
+      if (i < d) outer *= src.size(i);
+      if (i > d) inner *= src.size(i);
+    }
+  } else if ($keep) {
+    out_shape.assign(src.dim(), 1);
+  }
+  TORCH_CHECK(width > 0, "s600ops: $op on an empty reduction dimension");
+  $allocate
+  bpu::SelectMaxima(src, outer, width, inner, $outputs);
+  return $result;

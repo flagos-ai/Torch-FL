@@ -38,6 +38,7 @@ import re
 import sys
 import types
 from pathlib import Path
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -215,3 +216,72 @@ def test_configured_dtype_route_matches_dispatch_name_and_build(
     assert conf.routed_backend("mean.dim", dtype="Float") == "flagos_python"
     monkeypatch.setattr(conf.torch_fl._build_config, "NATIVE_VENDOR", True)
     assert conf.routed_backend("mean.dim", dtype="Float") == log_name
+
+
+@pytest.mark.parametrize(
+    "op,key",
+    [
+        ("embedding", "FLAGOS_OP_embedding"),
+        ("mul.Tensor", "FLAGOS_OP_mul__Tensor"),
+        ("where.self", "FLAGOS_OP_where__self"),
+    ],
+)
+def test_override_follows_the_installed_kernel_sets(conf, op, key):
+    conf.as_vendor("apple")
+    conf.routing(op, "apple")
+    conf.kernels("vendor")
+    error = (
+        f"RuntimeError: {op}: backend not registered "
+        "(the 'flaggems' kernel set was not compiled into this wheel)"
+    )
+    forced = {"FLAGOS_LOG": "dispatch", key: "flaggems_python"}
+    native = f"[flagos dispatch] {op} -> mps"
+    python = f"[flagos dispatch] {op} -> flagos_python"
+    run = Mock(side_effect=[_result(1, error), _result(0, native)])
+    conf.assert_flaggems_python_override(op, run)
+    assert run.call_args_list == [
+        call(forced, check=False),
+        call({"FLAGOS_LOG": "dispatch"}, check=False),
+    ]
+
+    conf.kernels("vendor", "flaggems")
+    run = Mock(return_value=_result(0, python))
+    conf.assert_flaggems_python_override(op, run)
+    run.assert_called_once_with(forced, check=False)
+
+
+def _result(code, message):
+    return types.SimpleNamespace(returncode=code, stderr=message + "\n")
+
+
+def test_override_rejects_unrelated_failures_and_missing_routes(conf):
+    conf.as_vendor("apple")
+    conf.routing("embedding", "apple")
+    conf.kernels("vendor")
+    error = (
+        "RuntimeError: embedding: backend not registered "
+        "(the 'flaggems' kernel set was not compiled into this wheel)"
+    )
+    native = "[flagos dispatch] embedding -> mps"
+    for forced, default in [
+        (_result(0, error), _result(0, native)),
+        (_result(1, error.replace("embedding", "mul.Tensor")), _result(0, native)),
+        (_result(1, "RuntimeError: device unavailable"), _result(0, native)),
+        (_result(1, error), _result(1, native)),
+        (_result(1, error), _result(0, native.replace("mps", "none"))),
+    ]:
+        with pytest.raises(AssertionError):
+            conf.assert_flaggems_python_override(
+                "embedding", Mock(side_effect=[forced, default])
+            )
+
+    conf.as_vendor("nvidia")
+    conf.routing("embedding", "flaggems")
+    conf.kernels("flaggems")
+    for result in [
+        _result(1, error),
+        _result(0, native),
+        _result(1, "[flagos dispatch] embedding -> flagos_python"),
+    ]:
+        with pytest.raises(AssertionError):
+            conf.assert_flaggems_python_override("embedding", Mock(return_value=result))

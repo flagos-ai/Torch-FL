@@ -14,6 +14,8 @@
 #include <flagos.h>
 
 #include <cstdint>
+#include <optional>
+#include <tuple>
 #include <vector>
 
 namespace at::native::flagos {
@@ -178,8 +180,35 @@ at::Tensor PadMatmulContractDim(const at::Tensor& operand, bool is_rhs,
 // with the same small K. See TritonMinDotContractExtent above.
 bool PadMatmulPairForDot(at::Tensor& lhs, at::Tensor& rhs);
 
+// ATen's logical AND identity for reductions of a dense empty tensor.
+at::Tensor EmptyAll(const at::Tensor& self, at::OptionalIntArrayRef dims,
+                    bool keepdim);
+// Device composition for the ATen fused LSTM cell workspace contract.
+std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellForward(
+    const at::Tensor& input_gates, const at::Tensor& hidden_gates,
+    const at::Tensor& cx, const std::optional<at::Tensor>& input_bias,
+    const std::optional<at::Tensor>& hidden_bias);
+std::tuple<at::Tensor, at::Tensor, at::Tensor> LstmCellBackward(
+    const std::optional<at::Tensor>& grad_hy,
+    const std::optional<at::Tensor>& grad_cy, const at::Tensor& cx,
+    const at::Tensor& cy, const at::Tensor& workspace, bool has_bias);
+
 bool TryEmptyMatmul(const at::Tensor& lhs, const at::Tensor& rhs,
                     int64_t rank, at::Tensor& result);
+
+// Preserve FP32 saved statistics for empty low-precision inputs with FP32
+// affine parameters. An undefined output leaves the regular provider path.
+std::tuple<at::Tensor, at::Tensor, at::Tensor> TryEmptyMixedLayerNorm(
+    const at::Tensor& input, at::IntArrayRef normalized_shape,
+    const std::optional<at::Tensor>& weight,
+    const std::optional<at::Tensor>& bias);
+#if defined(FLAGOS_HAS_MCBLAS)
+at::Tensor TryMetaXTf32(const at::Tensor& lhs, const at::Tensor& rhs, int rank,
+                       const at::Tensor* bias = nullptr, const at::Scalar& beta = 0,
+                       const at::Scalar& alpha = 1);
+at::Tensor MetaXDoubleBmm(const at::Tensor& lhs, const at::Tensor& rhs,
+                          at::Tensor* out);
+#endif
 
 // Native MetaX FP32 outer products honor the caller's TF32 policy using the
 // published pointwise kernels. Other builds/contracts retain their bmm path.
@@ -188,6 +217,9 @@ bool TryNativeHostBmmOuterProduct(const at::Tensor& lhs, const at::Tensor& rhs,
 
 // Scalar pointwise operators retain the dense stride order of the input.
 at::Tensor RestorePointwiseLayout(const at::Tensor& input, at::Tensor result);
+
+// FlagGems 5.4.0's abs kernel cannot load complex pointers.
+at::Tensor FlagGemsComplexAbs(const at::Tensor& input);
 
 // Shared by ATen fallback and explicit numerical host escapes.
 void SetStrictHostRoutes(bool enabled);
@@ -222,10 +254,24 @@ bool CpuFallbackAllowed();
 //   AssertionError("Loop-carried variable acc has initial type
 //   <['16', '16'], fp32> but is re-assigned to <['16', '16'], fp64> in loop!")
 //
-// On the development host the same call does not raise -- one autotune config
-// reports `PassManager::run failed`, the tuner silently picks another, and the
-// product comes back wrong by rel 0.97 to 1.77. A wrong answer with no
-// exception is the worse of the two outcomes, so this is not a CI workaround.
+// On the development host the same call does not raise at all, and the answer
+// it returns is wrong: measured rel 0.97 to 1.77 against a CPU reference. A
+// wrong answer with no exception is the worse of the two outcomes, so this is
+// not a CI workaround.
+//
+// The cause is not the accumulator, which is what the compile assertion above
+// made it look like and what this comment first claimed. Reduced to pure
+// triton -- no torch_fl, no FlagGems -- an fp64 `tl.dot` computes the product
+// correctly and then places it in the wrong rows: `A @ I` returns the rows of
+// `A` bit-exactly, permuted by `p(i) = (i % 4) * 4 + (i // 4)` within each
+// 16-row block. `sorted(p) == range(n)`, so it is a permutation rather than
+// arithmetic error, and fp32 on the identical kernel is correct. Filed upstream
+// as flagos-ai/FlagTree#1489.
+//
+// That distinction decides when this escape can be deleted: it comes out when
+// FlagTree#1489 is fixed, not when an autotune heuristic changes. It also says
+// why a smoke test will not catch the bug -- `ones @ ones` is uniform, so the
+// permutation is invisible and the case passes.
 //
 // Answers false everywhere else, so a platform without the gap pays one enum
 // compare. This is the same remedy Ascend applies for a dtype aclnn will not
@@ -241,6 +287,13 @@ bool FlagGemsMatmulNeedsHost(at::ScalarType dtype);
 // requested width, which is what the dtype asked for and what the device route
 // fails to deliver. Same shape as ascend::MoveCpuResultToDevice.
 at::Tensor MatmulOnHost(const at::Tensor& lhs, const at::Tensor& rhs);
+
+// Empty FlagGems reductions are determined by the ATen output metadata.
+at::Tensor EmptyMean(const at::Tensor& input, at::IntArrayRef shape,
+                     std::optional<at::ScalarType> dtype);
+std::tuple<at::Tensor, at::Tensor> EmptyVarMean(
+    const at::Tensor& input, at::OptionalIntArrayRef dim,
+    const std::optional<at::Scalar>& correction, bool keepdim);
 
 // Memory guard to ensure proper synchronization when accessing device memory
 class MemoryGuard {

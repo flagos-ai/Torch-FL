@@ -276,7 +276,16 @@ def ascend_embedding_source(function):
     return definition
 
 
+def optional_annotation(kind):
+    while kind.startswith("Optional["):
+        kind = kind[9:-1]
+    # TorchScript rejects an optional whose only member is None.
+    return "None" if kind in {"None", "NoneType"} else f"Optional[{kind}]"
+
+
 def type_text(value):
+    if value is type(None):
+        return "None"
     origin = typing.get_origin(value)
     arguments = typing.get_args(value)
     if origin in (list, tuple, collections.abc.Sequence):
@@ -286,7 +295,7 @@ def type_text(value):
     if origin is typing.Union:
         parts = [type_text(a) for a in arguments if a is not type(None)]
         if type(None) in arguments:
-            return "Optional[" + parts[0] + "]"
+            return optional_annotation(parts[0])
         if len(set(parts)) == 1:
             return parts[0]
         return "Union[" + ", ".join(parts) + "]"
@@ -370,6 +379,16 @@ class Frontend:
             values = {}
             initialized = set()
             for statement in tree.body:
+                if isinstance(statement, ast.ImportFrom) and not statement.level:
+                    # A device property such as Ascend's CORE_NUM is imported
+                    # at module initialization. Read the bound name at runtime
+                    # instead of baking the build machine's value into the host.
+                    initialized.update(
+                        alias.asname or alias.name
+                        for alias in statement.names
+                        if alias.name != "*"
+                    )
+                    continue
                 if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
                     target, expression = statement.targets[0], statement.value
                 elif isinstance(statement, ast.AnnAssign):
@@ -397,6 +416,12 @@ class Frontend:
                 node.id
                 for node in module_scope(tree)
                 if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+            )
+            # Import bindings are ast.alias nodes, not Name(Store) nodes.
+            writes.update(
+                node.asname or node.name.split(".")[0]
+                for node in module_scope(tree)
+                if isinstance(node, ast.alias)
             )
             mutable = {
                 name
@@ -619,12 +644,11 @@ class Frontend:
                     else None
                 )
                 if result and nullable and result != "None":
-                    result = "Optional[" + result + "]"
+                    result = optional_annotation(result)
                 if result is None:
                     result = "Any"
                 if result != "None" and not returns_on_all_paths(node.body):
-                    if not result.startswith("Optional["):
-                        result = "Optional[" + result + "]"
+                    result = optional_annotation(result)
                     node.body.append(ast.Return(ast.Constant(None)))
                 node.returns = ast.parse(result).body[0].value
         if node.args.kwonlyargs:
@@ -801,19 +825,14 @@ class Transform(ast.NodeTransformer):
                 and type(default.value) in (bool, int, float, str)
             ):
                 a.annotation = ast.Name(type(default.value).__name__, ast.Load())
-            if (
-                isinstance(default, ast.Constant)
-                and default.value is None
-                and a.annotation
-                and not ast.unparse(a.annotation).startswith("Optional[")
-            ):
-                a.annotation = (
-                    ast.parse("Optional[" + ast.unparse(a.annotation) + "]")
-                    .body[0]
-                    .value
-                )
             if a.annotation:
-                self.types[a.arg] = ast.unparse(a.annotation)
+                kind = ast.unparse(a.annotation)
+                if kind.startswith("Optional[") or (
+                    isinstance(default, ast.Constant) and default.value is None
+                ):
+                    kind = optional_annotation(kind)
+                    a.annotation = ast.parse(kind, mode="eval").body
+                self.types[a.arg] = kind
 
         self.grids = {}
         self.return_type = ast.unparse(node.returns) if node.returns else None
@@ -857,10 +876,7 @@ class Transform(ast.NodeTransformer):
             candidates.discard(None)
             candidates.discard("None")
             if len(candidates) == 1:
-                kind = next(iter(candidates))
-                kind = (
-                    kind if kind.startswith("Optional[") else "Optional[" + kind + "]"
-                )
+                kind = optional_annotation(next(iter(candidates)))
                 a.annotation = ast.parse(kind).body[0].value
                 self.types[a.arg] = kind
         self.usage_hints = dict(self.types)
@@ -903,10 +919,8 @@ class Transform(ast.NodeTransformer):
             )
         }
         for name in nullable:
-            if name in self.usage_hints and not self.usage_hints[name].startswith(
-                "Optional["
-            ):
-                self.usage_hints[name] = "Optional[" + self.usage_hints[name] + "]"
+            if name in self.usage_hints:
+                self.usage_hints[name] = optional_annotation(self.usage_hints[name])
 
     def assert_type(self, name, kind):
         return ast.Assert(
@@ -1232,6 +1246,8 @@ class Transform(ast.NodeTransformer):
                     return "bool"
                 if node.func.attr in ("numel", "dim", "storage_offset", "element_size"):
                     return "int"
+                if node.func.attr == "item" and not (node.args or node.keywords):
+                    return "number"
                 if node.func.attr in ("size", "stride"):
                     return "int" if node.args else "List[int]"
                 if node.func.attr in (
@@ -1603,6 +1619,18 @@ class Transform(ast.NodeTransformer):
     def visit_Attribute(self, node):
         if self.is_flagos_device_name(node):
             return ast.copy_location(ast.Constant("flagos"), node)
+        # TorchScript represents a dtype as a ScalarType integer, so Python
+        # dtype predicates need explicit lowering even after an Optional guard.
+        if node.attr in ("is_floating_point", "is_complex") and self.annotation(
+            node.value
+        ) in ("torch.dtype", "Optional[torch.dtype]"):
+            return ast.Call(
+                ast.parse(
+                    f"torch.ops.flagos_script_host.dtype_{node.attr}", mode="eval"
+                ).body,
+                [self.visit(node.value)],
+                [],
+            )
         info = node.value
         if (
             node.attr in ("min", "max", "bits")
@@ -2134,6 +2162,7 @@ class Transform(ast.NodeTransformer):
             ).body
         if isinstance(node.test, ast.Call):
             node.test._return_hint = "bool"
+            node.test._as_predicate = True
         test = self.visit(node.test)
         if isinstance(test, ast.Constant) and isinstance(test.value, bool):
             return self.visit_statements(node.body if test.value else node.orelse)
@@ -2353,13 +2382,42 @@ class Transform(ast.NodeTransformer):
     def visit_UnaryOp(self, node):
         if isinstance(node.op, ast.Not) and isinstance(node.operand, ast.Call):
             node.operand._return_hint = "bool"
+            node.operand._as_predicate = True
         node = self.generic_visit(node)
         if isinstance(node.op, ast.Not) and isinstance(node.operand, ast.Constant):
             return ast.Constant(not node.operand.value)
         return node
 
+    def visit_IfExp(self, node):
+        if isinstance(node.test, ast.Call):
+            node.test._as_predicate = True
+        return self.generic_visit(node)
+
     def visit_Assign(self, node):
         value = node.value
+        if len(node.targets) == 1:
+            target = node.targets[0]
+            if (
+                isinstance(target, ast.Subscript)
+                and isinstance(target.value, ast.Name)
+                and isinstance(target.slice, ast.Tuple)
+                and not target.slice.elts
+                and self.annotation(target.value) == "torch.Tensor"
+                and self.annotation(value) in {"number", "bool", "int", "float"}
+            ):
+                # TorchScript treats an empty tuple as an advanced index.
+                # Keep the Python whole-tensor assignment and its scalar type.
+                assign = ast.parse(
+                    "torch.ops.flagos_script_host.assign_full_slice", mode="eval"
+                ).body
+                return ast.copy_location(
+                    ast.Expr(
+                        ast.Call(
+                            assign, [self.visit(target.value), self.visit(value)], []
+                        )
+                    ),
+                    node,
+                )
         if (
             len(node.targets) == 1
             and self.annotation(node.targets[0])
@@ -3258,6 +3316,17 @@ class Transform(ast.NodeTransformer):
                     [],
                 )
         label = ast.unparse(node.func)
+        if getattr(node, "_as_predicate", False) and self.annotation(node) == "number":
+            return ast.copy_location(
+                ast.Call(
+                    ast.parse(
+                        "torch.ops.flagos_script_host.scalar_truth", mode="eval"
+                    ).body,
+                    [self.generic_visit(node)],
+                    [],
+                ),
+                node,
+            )
         if (
             label in {"builtins.min", "builtins.max"}
             and not node.keywords
@@ -3539,6 +3608,18 @@ def {name}(device: Optional[int]) -> int:
                 [self.visit(a) for a in node.args],
                 [],
             )
+        if (
+            label == "torch.tensor"
+            and len(node.args) == 1
+            and self.annotation(node.args[0]) == "number"
+            and all(kw.arg in {"dtype", "device"} for kw in node.keywords)
+            and any(
+                kw.arg == "dtype" and self.annotation(kw.value) == "torch.dtype"
+                for kw in node.keywords
+            )
+        ):
+            # The scripted tensor(float) factory narrows a runtime Scalar.
+            node.func = ast.parse("torch.scalar_tensor", mode="eval").body
         if (
             label == "torch.tensor"
             and node.args

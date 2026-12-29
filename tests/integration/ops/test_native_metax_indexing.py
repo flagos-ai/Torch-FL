@@ -191,7 +191,7 @@ def _check_index_select_scalar_and_bounds():
         torch.index_select(value, 0, indices).cpu(), reference[[0, 2]]
     )
     for index in (torch.tensor(-1), torch.tensor([0, 3])):
-        with pytest.raises(IndexError, match="out of range"):
+        with pytest.raises(IndexError, match="index_select.*out of bounds"):
             torch.index_select(value, 0, index.to(_DEVICE))
 
 
@@ -231,8 +231,10 @@ def _check_legacy_byte_mask():
     reference = torch.arange(6).reshape(2, 3)
     value = reference.to(_DEVICE)
     mask = torch.tensor([0, 2], dtype=torch.uint8)
+    # Python indexing translates TORCH_WARN into a catchable UserWarning.
+    device_mask = mask.to(_DEVICE)
     with pytest.warns(UserWarning, match="torch.uint8"):
-        actual = torch.ops.aten.index.Tensor(value, [mask.to(_DEVICE)])
+        actual = value[device_mask]
     assert actual.device == _DEVICE
     torch.testing.assert_close(actual.cpu(), reference[mask.bool()])
 
