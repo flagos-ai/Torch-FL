@@ -7,11 +7,19 @@
 #include "aten/fallback.h"
 
 #include <ATen/ATen.h>
+#include <ATen/ExpandUtils.h>
+#include <ATen/native/BinaryOps.h>
 #include <ATen/native/CPUFallback.h>
+#include <ATen/ops/add.h>
+#include <ATen/ops/add_ops.h>
+#include <ATen/ops/addmm.h>
+#include <ATen/ops/addmm_ops.h>
 #include <ATen/ops/bmm.h>
 #include <ATen/ops/bmm_ops.h>
 #include <ATen/ops/mm.h>
 #include <ATen/ops/mm_ops.h>
+#include <ATen/ops/mul.h>
+#include <ATen/ops/mul_ops.h>
 #include <ATen/ops/neg.h>
 #include <ATen/ops/neg_ops.h>
 #include <c10/core/DeviceGuard.h>
@@ -45,6 +53,34 @@ at::Tensor ConvertDense(const at::Tensor& input, at::ScalarType dtype) {
   auto output = at::empty(input.sizes(), input.options().dtype(dtype));
   CastInto(input, output);
   return output;
+}
+
+suError_t Binary(float* out, const float* a, const float* b,
+                 float scalar_a, float scalar_b, float alpha, bool multiply,
+                 int64_t count, suStream_t stream);
+
+at::Tensor Pointwise(const at::Tensor& a, const at::Tensor& b,
+                     at::ScalarType dtype, float alpha, bool multiply) {
+  const auto& device_tensor = a.is_cpu() ? b : a;
+  c10::DeviceGuard guard(device_tensor.device());
+  const auto sizes = at::infer_size(a.sizes(), b.sizes());
+  auto out = at::empty(sizes, device_tensor.options().dtype(at::kFloat));
+  if (!out.numel()) return ConvertDense(out, dtype);
+  // Keep wrapped CPU scalars at opmath precision until the final store.
+  auto dense = [&](const at::Tensor& t) {
+    if (t.is_cpu()) return at::Tensor();
+    return ConvertDense(t.expand(sizes).contiguous(), at::kFloat);
+  };
+  auto x = dense(a);
+  auto y = dense(b);
+  auto stream = GetCurrentStreamForDevice(device_tensor.get_device());
+  const auto status = Binary(
+      out.data_ptr<float>(), x.defined() ? x.const_data_ptr<float>() : nullptr,
+      y.defined() ? y.const_data_ptr<float>() : nullptr,
+      a.is_cpu() ? a.item<float>() : 0.f, b.is_cpu() ? b.item<float>() : 0.f,
+      alpha, multiply, out.numel(), reinterpret_cast<suStream_t>(stream));
+  TORCH_CHECK(status == suSuccess, "Biren pointwise failed: ", suGetErrorString(status));
+  return ConvertDense(out, dtype);
 }
 
 suError_t GatherDense(void* dst, const void* src, int64_t count, int rank,
@@ -89,6 +125,111 @@ bool TryCopy(const at::Tensor& src, const at::Tensor& dst) {
 }
 
 }  // namespace biren
+
+at::Tensor BirenAddTensor(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
+  const auto dtype = at::result_type(self, other);
+  auto eligible = [](const at::Tensor& t) {
+    return t.is_cpu() ? t.dim() == 0 && !t.is_complex()
+                      : t.is_privateuseone() && biren::Supported(t.scalar_type());
+  };
+  if (!biren::Supported(dtype) || !eligible(self) || !eligible(other) ||
+      (self.is_cpu() && other.is_cpu())) {
+    return at::native::call_fallback_fn<
+        &at::native::flagos::cpu_fallback,
+        at::_ops::add_Tensor>::call(self, other, alpha);
+  }
+  TORCH_CHECK(self.is_cpu() || other.is_cpu() || self.device() == other.device(),
+              "add.Tensor: expected both tensors on the same device");
+  at::native::alpha_check(dtype, alpha);
+  return biren::Pointwise(self, other, dtype, alpha.toFloat(), false);
+}
+
+REGISTER_IMPL_TO_DISPATCHER(AddTensorFn, add_tensor_dispatcher, Backend::kBiren, BirenAddTensor);
+
+at::Tensor BirenAddmm(const at::Tensor& bias, const at::Tensor& self, const at::Tensor& other, const at::Scalar& bias_scale, const at::Scalar& product_scale) {
+  TORCH_CHECK(
+      self.device() == other.device(),
+      "addmm: expected self and other to be on the same device");
+  TORCH_CHECK(
+      self.dim() == 2 && other.dim() == 2,
+      "addmm: expected both tensors to be 2D");
+  TORCH_CHECK(
+      self.scalar_type() == other.scalar_type(),
+      "addmm: expected self and other to have the same dtype");
+  TORCH_CHECK(
+      self.size(-1) == other.size(-2),
+      "addmm: expected self.size(-1) == other.size(-2)");
+  c10::DeviceGuard guard(self.device());
+  const int64_t m64 = self.size(-2);
+  const int64_t k64 = self.size(-1);
+  const int64_t n64 = other.size(-1);
+  if (!biren::Supported(self.scalar_type()) ||
+      m64 > INT_MAX || k64 > INT_MAX || n64 > INT_MAX) {
+    return at::native::call_fallback_fn<
+        &at::native::flagos::cpu_fallback,
+        at::_ops::addmm>::call(bias, self, other, bias_scale, product_scale);
+  }
+  const auto options = self.options();
+  TORCH_CHECK(bias.device() == self.device(), "addmm: bias must be on the same device");
+  TORCH_CHECK(bias.scalar_type() == self.scalar_type(), "addmm: bias dtype mismatch");
+  const auto expanded = bias.expand({m64, n64});
+  const float alpha = product_scale.toFloat();
+  const float beta = bias_scale.toFloat();
+  if (!m64 || !n64) return at::empty({m64, n64}, options);
+  // beta == 0 must not read NaNs from the bias. Never modify bias storage.
+  auto out = beta == 0.f
+      ? at::empty({m64, n64}, options.dtype(at::kFloat))
+      : (self.scalar_type() == at::kFloat
+          ? expanded.clone(at::MemoryFormat::Contiguous)
+          : biren::ConvertDense(expanded.contiguous(), at::kFloat));
+  if (!k64 || alpha == 0.f) {
+    if (beta == 0.f) {
+      TORCH_CHECK(::Memset(out.data_ptr(), 0, out.nbytes()) == Success,
+                  "addmm: failed to zero output");
+    } else if (beta != 1.f) {
+      auto stream = GetCurrentStreamForDevice(self.get_device());
+      const auto status = biren::Binary(
+          out.data_ptr<float>(), out.const_data_ptr<float>(), nullptr, 0.f,
+          beta, 1.f, true, out.numel(), reinterpret_cast<suStream_t>(stream));
+      TORCH_CHECK(status == suSuccess, "addmm: bias scaling failed");
+    }
+    return biren::ConvertDense(out, self.scalar_type());
+  }
+  const bool self_t = self.transpose(-2, -1).is_contiguous();
+  const bool other_t = other.transpose(-2, -1).is_contiguous();
+  const auto A = biren::ConvertDense(self_t ? self : self.contiguous(), at::kFloat);
+  const auto B = biren::ConvertDense(other_t ? other : other.contiguous(), at::kFloat);
+  const int m = static_cast<int>(m64);
+  const int k = static_cast<int>(k64);
+  const int n = static_cast<int>(n64);
+  const auto opA = self_t ? SUBLAS_OP_T : SUBLAS_OP_N;
+  const auto opB = other_t ? SUBLAS_OP_T : SUBLAS_OP_N;
+  const int lda =
+      static_cast<int>(self_t ? self.size(-2) : self.size(-1));
+  const int ldb =
+      static_cast<int>(other_t ? other.size(-2) : other.size(-1));
+  biren::BlasHandle handle(self.get_device());
+  biren::Check(
+      sublasSgemm(
+          handle.get(),
+          opB,
+          opA,
+          n,
+          m,
+          k,
+          &alpha,
+          B.data_ptr<float>(),
+          ldb,
+          A.data_ptr<float>(),
+          lda,
+          &beta,
+          out.data_ptr<float>(),
+          n),
+      "sublasSgemm");
+  return biren::ConvertDense(out, self.scalar_type());
+}
+
+REGISTER_IMPL_TO_DISPATCHER(AddmmFn, addmm_dispatcher, Backend::kBiren, BirenAddmm);
 
 at::Tensor BirenBmm(const at::Tensor& self, const at::Tensor& other) {
   TORCH_CHECK(
@@ -243,6 +384,25 @@ at::Tensor BirenMm(const at::Tensor& self, const at::Tensor& other) {
 }
 
 REGISTER_IMPL_TO_DISPATCHER(MmFn, mm_dispatcher, Backend::kBiren, BirenMm);
+
+at::Tensor BirenMulTensor(const at::Tensor& self, const at::Tensor& other) {
+  const auto dtype = at::result_type(self, other);
+  auto eligible = [](const at::Tensor& t) {
+    return t.is_cpu() ? t.dim() == 0 && !t.is_complex()
+                      : t.is_privateuseone() && biren::Supported(t.scalar_type());
+  };
+  if (!biren::Supported(dtype) || !eligible(self) || !eligible(other) ||
+      (self.is_cpu() && other.is_cpu())) {
+    return at::native::call_fallback_fn<
+        &at::native::flagos::cpu_fallback,
+        at::_ops::mul_Tensor>::call(self, other);
+  }
+  TORCH_CHECK(self.is_cpu() || other.is_cpu() || self.device() == other.device(),
+              "mul.Tensor: expected both tensors on the same device");
+  return biren::Pointwise(self, other, dtype, 1.f, true);
+}
+
+REGISTER_IMPL_TO_DISPATCHER(MulTensorFn, mul_tensor_dispatcher, Backend::kBiren, BirenMulTensor);
 
 at::Tensor BirenNeg(const at::Tensor& self) {
   c10::DeviceGuard guard(self.device());

@@ -63,6 +63,28 @@ suError_t Cast(void* output, const void* input, int64_t n, bool bf16,
   return suGetLastError();
 }
 
+__global__ void Pointwise(float* out, const float* a, const float* b,
+                          float scalar_a, float scalar_b, float alpha,
+                          bool multiply, int64_t count) {
+  for (int64_t i = block_idx.x * block_dim.x + thread_idx.x; i < count;
+       i += block_dim.x * grid_dim.x) {
+    const float x = a ? a[i] : scalar_a;
+    const float y = b ? b[i] : scalar_b;
+    out[i] = multiply ? x * y : x + alpha * y;
+  }
+}
+
+suError_t Binary(float* out, const float* a, const float* b,
+                 float scalar_a, float scalar_b, float alpha, bool multiply,
+                 int64_t count, suStream_t stream) {
+  if (count == 0) return suSuccess;
+  constexpr int threads = 256;
+  const int blocks = count > 4096 * threads ? 4096 : (count + threads - 1) / threads;
+  suLaunchKernel(Pointwise, blocks, threads, 0, stream, out, a, b,
+                 scalar_a, scalar_b, alpha, multiply, count);
+  return suGetLastError();
+}
+
 struct Layout {
   int64_t sizes[8];
   int64_t strides[8];

@@ -44,7 +44,12 @@ torch.testing.assert_close(a.cpu(), x)
 torch.testing.assert_close(a.neg().cpu(), x.neg())
 torch.testing.assert_close(torch.mm(a, a).cpu(), torch.mm(x, x))
 torch.testing.assert_close(torch.bmm(a[None], a[None]).cpu(), torch.bmm(x[None], x[None]))
+torch.testing.assert_close(torch.addmm(a, a, a).cpu(), torch.addmm(x, x, x))
+torch.testing.assert_close(torch.add(a, a).cpu(), torch.add(x, x))
+torch.testing.assert_close(torch.mul(a, a).cpu(), torch.mul(x, x))
 ```
+
+These checks use the functional overloads. `out=` forms are not generated routes.
 
 ## Streams
 
@@ -55,17 +60,25 @@ directly with the C API remain caller-owned and require `StreamDestroy`.
 
 ## Operator paths
 
-The generator maps `neg` to `sublasSscal`, `mm` to `sublasSgemm` and `bmm`
-to `sublasSgemmStridedBatched`. The wrappers allocate fresh output tensors
-and bind the suBLAS handle to the current SUPA stream. The matrix routines
-swap row-major operands and use transpose flags for dense transposed inputs.
-suBLAS receives FP32 pointers and needs no caller-managed workspace.
+The generator provides six functional (out-of-place) routes. They are `neg`,
+`mm`, `bmm`, `addmm`, `add.Tensor` and `mul.Tensor`. It maps `neg` to `sublasSscal`,
+`mm` to `sublasSgemm` and `bmm` to `sublasSgemmStridedBatched`. The wrappers
+allocate fresh output tensors and bind the suBLAS handle to the current SUPA
+stream. The matrix routines swap row-major operands and use transpose flags
+for dense transposed inputs. suBLAS receives FP32 pointers and needs no
+caller-managed workspace.
 
-FP16 and BF16 inputs are converted to FP32 on the device. The result is
-converted back to the input dtype on the same stream. These operations use
-extra device memory for the FP32 tensors. Other dtypes and unregistered
-numerical operations can fall back to the CPU. The Biren build has no
-FlagGems, Native Host, or distributed backend.
+Half, BFloat16 and Float inputs are supported. FP16 and BF16 inputs are
+converted to FP32 on the device and the result is converted back to the input
+dtype on the same stream. These kernels compute in FP32, with no implication
+about hardware limits. Float inputs compute in FP32. For `addmm`, alpha is
+applied to the product and beta to the broadcast bias in FP32 before
+conversion to the input dtype. These operations use extra device memory for
+the FP32 tensors. The routes cover the functional overloads only. `out=` forms
+are not generated routes and can fall back to the CPU. Other dtypes and
+unregistered numerical operations can also fall back to the CPU. These routes
+are experimental. The Biren build has no FlagGems, Native Host, or distributed
+backend.
 
 After changing the templates, run `python scripts/codegen/codegen_biren.py`
 followed by `python scripts/codegen/gen_vendor_confs.py`. Run both again

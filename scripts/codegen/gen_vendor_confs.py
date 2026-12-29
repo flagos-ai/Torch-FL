@@ -4007,6 +4007,17 @@ def render(
     return "\n".join(lines) + "\n"
 
 
+# Device casts let these floating-point overloads compute in FP32.
+BIREN_DTYPES = {
+    "add.Tensor": "Float,Half,BFloat16",
+    "addmm": "Float,Half,BFloat16",
+    "bmm": "Float,Half,BFloat16",
+    "mm": "Float,Half,BFloat16",
+    "mul.Tensor": "Float,Half,BFloat16",
+    "neg": "Float,Half,BFloat16",
+}
+
+
 def build_all(conf_dir: Path) -> dict:
     """Compute {platform: (conf_text, routes, vendor_key)} for every platform.
 
@@ -4114,10 +4125,14 @@ def build_all(conf_dir: Path) -> dict:
 
             dtype_routes = configured_dtype_routes(vendor)
         elif vendor == "biren":
-            # suBLAS computes in FP32. The generated SUPA casts support
-            # FP16 and BF16 operands. Other dtypes take the ordinary fallback.
-            for op in natives[vendor]:
-                routes[op] = "none; Float,Half,BFloat16:biren"
+            # A registration alone makes no promise about its input dtypes.
+            if natives[vendor] != BIREN_DTYPES.keys():
+                raise ValueError(
+                    "Biren registrations and dtype policy differ: "
+                    f"{sorted(natives[vendor] ^ BIREN_DTYPES.keys())}"
+                )
+            for op, dtypes in BIREN_DTYPES.items():
+                routes[op] = f"none; {dtypes}:biren"
         elif vendor == "enflame":
             # Keep the BF16 saved activation on the same rounding path as
             # vendor Torch before the device-side SiLU backward.

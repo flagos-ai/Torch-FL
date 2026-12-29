@@ -11,6 +11,9 @@ ROOT = Path(__file__).resolve().parents[2]
 OUT_DIR = ROOT / "csrc/aten/backends/biren/generated"
 
 OPS = {
+    "add.Tensor": ("binary", None),
+    "mul.Tensor": ("binary", None),
+    "addmm": ("gemm", "sublasSgemm"),
     "neg": ("unary_scale", "sublasSscal"),
     "mm": ("gemm", "sublasSgemm"),
     "bmm": ("gemm", "sublasSgemmStridedBatched"),
@@ -145,6 +148,28 @@ suError_t Cast(void* output, const void* input, int64_t n, bool bf16,
   return suGetLastError();
 }
 
+__global__ void Pointwise(float* out, const float* a, const float* b,
+                          float scalar_a, float scalar_b, float alpha,
+                          bool multiply, int64_t count) {
+  for (int64_t i = block_idx.x * block_dim.x + thread_idx.x; i < count;
+       i += block_dim.x * grid_dim.x) {
+    const float x = a ? a[i] : scalar_a;
+    const float y = b ? b[i] : scalar_b;
+    out[i] = multiply ? x * y : x + alpha * y;
+  }
+}
+
+suError_t Binary(float* out, const float* a, const float* b,
+                 float scalar_a, float scalar_b, float alpha, bool multiply,
+                 int64_t count, suStream_t stream) {
+  if (count == 0) return suSuccess;
+  constexpr int threads = 256;
+  const int blocks = count > 4096 * threads ? 4096 : (count + threads - 1) / threads;
+  suLaunchKernel(Pointwise, blocks, threads, 0, stream, out, a, b,
+                 scalar_a, scalar_b, alpha, multiply, count);
+  return suGetLastError();
+}
+
 struct Layout {
   int64_t sizes[8];
   int64_t strides[8];
@@ -232,6 +257,34 @@ at::Tensor ConvertDense(const at::Tensor& input, at::ScalarType dtype) {
   return output;
 }
 
+suError_t Binary(float* out, const float* a, const float* b,
+                 float scalar_a, float scalar_b, float alpha, bool multiply,
+                 int64_t count, suStream_t stream);
+
+at::Tensor Pointwise(const at::Tensor& a, const at::Tensor& b,
+                     at::ScalarType dtype, float alpha, bool multiply) {
+  const auto& device_tensor = a.is_cpu() ? b : a;
+  c10::DeviceGuard guard(device_tensor.device());
+  const auto sizes = at::infer_size(a.sizes(), b.sizes());
+  auto out = at::empty(sizes, device_tensor.options().dtype(at::kFloat));
+  if (!out.numel()) return ConvertDense(out, dtype);
+  // Keep wrapped CPU scalars at opmath precision until the final store.
+  auto dense = [&](const at::Tensor& t) {
+    if (t.is_cpu()) return at::Tensor();
+    return ConvertDense(t.expand(sizes).contiguous(), at::kFloat);
+  };
+  auto x = dense(a);
+  auto y = dense(b);
+  auto stream = GetCurrentStreamForDevice(device_tensor.get_device());
+  const auto status = Binary(
+      out.data_ptr<float>(), x.defined() ? x.const_data_ptr<float>() : nullptr,
+      y.defined() ? y.const_data_ptr<float>() : nullptr,
+      a.is_cpu() ? a.item<float>() : 0.f, b.is_cpu() ? b.item<float>() : 0.f,
+      alpha, multiply, out.numel(), reinterpret_cast<suStream_t>(stream));
+  TORCH_CHECK(status == suSuccess, "Biren pointwise failed: ", suGetErrorString(status));
+  return ConvertDense(out, dtype);
+}
+
 suError_t GatherDense(void* dst, const void* src, int64_t count, int rank,
                       const int64_t* sizes, const int64_t* strides,
                       int width, suStream_t stream);
@@ -276,7 +329,62 @@ bool TryCopy(const at::Tensor& src, const at::Tensor& dst) {
 }  // namespace biren
 """
 
+GEMM_INIT = """\
+  if (m64 == 0 || n64 == 0 || k64 == 0{empty_batch}) {{
+    auto out = at::empty({{{output_shape}}}, options);
+    if (!out.numel()) return out;
+    TORCH_CHECK(
+        ::Memset(out.data_ptr(), 0, out.nbytes()) == Success,
+        "{op}: failed to zero output for k == 0");
+    return out;
+  }}
+  auto out = at::empty({{{output_shape}}}, options.dtype(at::kFloat));
+"""
+
+ADDMM_INIT = """\
+  TORCH_CHECK(bias.device() == self.device(), "addmm: bias must be on the same device");
+  TORCH_CHECK(bias.scalar_type() == self.scalar_type(), "addmm: bias dtype mismatch");
+  const auto expanded = bias.expand({m64, n64});
+  const float alpha = product_scale.toFloat();
+  const float beta = bias_scale.toFloat();
+  if (!m64 || !n64) return at::empty({m64, n64}, options);
+  // beta == 0 must not read NaNs from the bias. Never modify bias storage.
+  auto out = beta == 0.f
+      ? at::empty({m64, n64}, options.dtype(at::kFloat))
+      : (self.scalar_type() == at::kFloat
+          ? expanded.clone(at::MemoryFormat::Contiguous)
+          : biren::ConvertDense(expanded.contiguous(), at::kFloat));
+  if (!k64 || alpha == 0.f) {
+    if (beta == 0.f) {
+      TORCH_CHECK(::Memset(out.data_ptr(), 0, out.nbytes()) == Success,
+                  "addmm: failed to zero output");
+    } else if (beta != 1.f) {
+      auto stream = GetCurrentStreamForDevice(self.get_device());
+      const auto status = biren::Binary(
+          out.data_ptr<float>(), out.const_data_ptr<float>(), nullptr, 0.f,
+          beta, 1.f, true, out.numel(), reinterpret_cast<suStream_t>(stream));
+      TORCH_CHECK(status == suSuccess, "addmm: bias scaling failed");
+    }
+    return biren::ConvertDense(out, self.scalar_type());
+  }
+"""
+
 CATEGORIES = {
+    "binary": """\
+  const auto dtype = at::result_type(self, other);
+  auto eligible = [](const at::Tensor& t) {{
+    return t.is_cpu() ? t.dim() == 0 && !t.is_complex()
+                      : t.is_privateuseone() && biren::Supported(t.scalar_type());
+  }};
+  if (!biren::Supported(dtype) || !eligible(self) || !eligible(other) ||
+      (self.is_cpu() && other.is_cpu())) {{
+    return at::native::call_fallback_fn<
+        &at::native::flagos::cpu_fallback,
+        at::_ops::{schema}>::call({args});
+  }}
+  TORCH_CHECK(self.is_cpu() || other.is_cpu() || self.device() == other.device(),
+              "{op}: expected both tensors on the same device");
+{alpha_check}  return biren::Pointwise(self, other, dtype, {alpha}, {multiply});""",
     "unary_scale": """\
   c10::DeviceGuard guard(self.device());
   const auto numel = self.numel();
@@ -317,19 +425,10 @@ CATEGORIES = {
       m64 > INT_MAX || k64 > INT_MAX || n64 > INT_MAX{batch_oversize}) {{
     return at::native::call_fallback_fn<
         &at::native::flagos::cpu_fallback,
-        at::_ops::{op}>::call(self, other);
+        at::_ops::{schema}>::call({args});
   }}
   const auto options = self.options();
-  if (m64 == 0 || n64 == 0 || k64 == 0{empty_batch}) {{
-    auto out = at::empty({{{output_shape}}}, options);
-    if (!out.numel()) return out;
-    TORCH_CHECK(
-        ::Memset(out.data_ptr(), 0, out.nbytes()) == Success,
-        "{op}: failed to zero output for k == 0");
-    return out;
-  }}
-  auto out = at::empty({{{output_shape}}}, options.dtype(at::kFloat));
-  const bool self_t = self.transpose(-2, -1).is_contiguous();
+{initialization}  const bool self_t = self.transpose(-2, -1).is_contiguous();
   const bool other_t = other.transpose(-2, -1).is_contiguous();
   const auto A = biren::ConvertDense(self_t ? self : self.contiguous(), at::kFloat);
   const auto B = biren::ConvertDense(other_t ? other : other.contiguous(), at::kFloat);
@@ -342,9 +441,7 @@ CATEGORIES = {
       static_cast<int>(self_t ? self.size(-2) : self.size(-1));
   const int ldb =
       static_cast<int>(other_t ? other.size(-2) : other.size(-1));
-{batch_strides}  float alpha = 1.0f;
-  float beta = 0.0f;
-  biren::BlasHandle handle(self.get_device());
+{batch_strides}{default_scales}  biren::BlasHandle handle(self.get_device());
   biren::Check(
       {call},
       "{blas}");
@@ -360,15 +457,40 @@ def render():
         fn_type, dispatcher = schema_to_cpp_name(op)
         stem = fn_type[:-2] if fn_type.endswith("Fn") else fn_type
         impl = f"Biren{stem}"
-        fmt = {"op": op, "blas": blas}
+        schema = op.replace(".", "_")
+        fmt = {"op": op, "blas": blas, "schema": schema}
+        signature = "const at::Tensor& self"
+        args = "self"
+        if category in ("gemm", "binary"):
+            signature += ", const at::Tensor& other"
+            args += ", other"
         if category == "gemm":
-            fmt.update(GEMM[op])
-            signature = "const at::Tensor& self, const at::Tensor& other"
-            args = "self, other"
-        else:
-            signature = "const at::Tensor& self"
-            args = "self"
-        body = CATEGORIES[category].format(**fmt)
+            fmt.update(GEMM["mm" if op == "addmm" else op])
+            if op == "addmm":
+                signature = (
+                    "const at::Tensor& bias, "
+                    + signature
+                    + ", const at::Scalar& bias_scale, const at::Scalar& product_scale"
+                )
+                args = "bias, self, other, bias_scale, product_scale"
+                fmt.update(initialization=ADDMM_INIT, default_scales="")
+            else:
+                fmt.update(
+                    initialization=GEMM_INIT.format(**fmt),
+                    default_scales="  float alpha = 1.0f;\n  float beta = 0.0f;\n",
+                )
+        elif category == "binary":
+            if op == "add.Tensor":
+                signature += ", const at::Scalar& alpha"
+                args += ", alpha"
+                fmt.update(
+                    alpha_check="  at::native::alpha_check(dtype, alpha);\n",
+                    alpha="alpha.toFloat()",
+                    multiply="false",
+                )
+            else:
+                fmt.update(alpha_check="", alpha="1.f", multiply="true")
+        body = CATEGORIES[category].format(**fmt, args=args)
         funcs.append(
             f"at::Tensor {impl}({signature}) {{\n{body}\n}}\n\n"
             f"REGISTER_IMPL_TO_DISPATCHER("
@@ -379,14 +501,14 @@ def render():
             f"  return at::native::flagos::{dispatcher}.DispatchWithFallback(\n"
             f"      []({signature}) {{\n"
             f"        return at::native::call_fallback_fn<\n"
-            f"            &at::native::flagos::cpu_fallback, at::_ops::{op}>::call({args});\n"
+            f"            &at::native::flagos::cpu_fallback, at::_ops::{schema}>::call({args});\n"
             f"      }}, {args});\n"
             "});\n"
         )
 
     op_headers = "".join(
         f"#include <ATen/ops/{op}.h>\n#include <ATen/ops/{op}_ops.h>\n"
-        for op in sorted(OPS)
+        for op in sorted({name.split(".")[0] for name in OPS})
     )
     banner = (
         "// Copyright (c) 2026, BAAI. All rights reserved.\n"
@@ -400,6 +522,8 @@ def render():
         '#include "aten/fallback.h"\n'
         "\n"
         "#include <ATen/ATen.h>\n"
+        "#include <ATen/ExpandUtils.h>\n"
+        "#include <ATen/native/BinaryOps.h>\n"
         "#include <ATen/native/CPUFallback.h>\n"
         f"{op_headers}"
         "#include <c10/core/DeviceGuard.h>\n"

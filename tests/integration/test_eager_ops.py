@@ -1102,3 +1102,32 @@ def test_matrix_product(require_ops, op, left, right, transpose, dtype, route):
         dx, dy = torch.autograd.grad(actual, (x, y), grad.to(DEVICE))
         assert_exact(dx, apply(grad, rhs.transpose(-2, -1)))
         assert_exact(dy, apply(lhs.transpose(-2, -1), grad))
+
+
+@pytest.mark.parametrize("dtype,route", _FLOATING_ROUTES)
+@pytest.mark.parametrize("k,beta", [(7, 0.25), (0, -0.5), (7, 0.0), (0, 0.0)])
+def test_addmm_scaled_bias(require_ops, dtype, route, k, beta):
+    require_ops(route, "addmm")
+    lhs = values((k, 5), dtype).t()
+    rhs = values((3, k), dtype).t()
+    bias = values((3,), dtype)
+    if not beta:
+        bias.fill_(float("nan"))
+    inputs = [value.to(DEVICE) for value in (bias, lhs, rhs)]
+    actual = torch.addmm(*inputs, alpha=-0.5, beta=beta)
+    expected = torch.addmm(bias, lhs, rhs, alpha=-0.5, beta=beta)
+    assert_exact(actual, expected)
+    torch.testing.assert_close(inputs[0].cpu(), bias, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("dtype,route", _FLOATING_ROUTES)
+@pytest.mark.parametrize("op", ["add", "mul"])
+def test_pointwise_broadcast_and_host_scalar(require_ops, dtype, route, op):
+    require_ops(route, op + ".Tensor")
+    cpu = values((7, 5), dtype).t()
+    column = values((5, 1), dtype)
+    x = cpu.to(DEVICE)
+    apply = getattr(torch, op)
+    assert_exact(apply(x, column.to(DEVICE)), apply(cpu, column))
+    assert_exact(apply(x, 0.25), apply(cpu, 0.25))
+    assert_exact(x, cpu)

@@ -784,17 +784,12 @@ def test_only_registration_subset_platforms_get_a_generated_vendor_conf():
     }
 
 
-def test_biren_native_conf_routes_only_neg_mm_bmm():
-    """Biren is a native-kernel vendor with three FP32 suBLAS routes.
-
-    It ships no FlagGems libraries and no vendor torch, so its generated
-    registration claims only neg, mm and bmm, and its generated conf routes
-    exactly those ops to ``biren`` while every other op stays at ``none``.
-    """
+def test_biren_native_conf_routes_only_measured_dtypes():
+    """Check both registration and the dtype boundary for each Biren route."""
     assert "biren" in g.VENDORS
     assert "biren" not in g.FLAGGEMS_PYTHON_PLATFORMS
     assert "biren" not in g.FLAGGEMS_CPP_PLATFORMS
-    native = {"neg", "mm", "bmm"}
+    native = {"neg", "mm", "bmm", "addmm", "add.Tensor", "mul.Tensor"}
     assert g.vendor_native_ops("biren") == native
     assert g.vendor_registered_ops("biren") == native
     _, routes, _ = g.build_all(CONF_DIR)["biren"]
@@ -803,6 +798,12 @@ def test_biren_native_conf_routes_only_neg_mm_bmm():
     assert {op for op, route in routes.items() if route != "none"} == native
     assert all(policy.route_backends(routes[op]) == ["none", "biren"] for op in native)
     assert all(g._coverage_backend(routes[op]) == "biren" for op in native)
+
+
+def test_biren_cannot_claim_unmeasured_dtypes(monkeypatch):
+    monkeypatch.delitem(g.BIREN_DTYPES, "addmm")
+    with pytest.raises(ValueError, match="Biren registrations and dtype policy"):
+        g.build_all(CONF_DIR)
 
 
 def test_sdpa_composite_is_measured_on_exactly_the_platforms_that_took_it():
