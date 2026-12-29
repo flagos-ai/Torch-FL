@@ -360,12 +360,15 @@ each workaround is a place where a toolchain upgrade should let us delete code:
 | A kernel built in a compile worker segfaults when the parent launches it | Crash in `NPULauncher.__call__` (`triton/backends/ascend/driver.py`), only with a cold inductor cache and two or more compiles in one process | `inductor_backend.py` defaults Ascend to `compile_threads=1`. `fork` and `spawn` both crash, so this is not the CUDA-after-fork problem the PPU path above hits |
 
 `triton_libdevice.py` additionally fills the Ascend backend's libdevice module
-map, which the vendor backend leaves empty.
+map when the vendor backend leaves it empty. It looks for the implementation
+in `triton.language.extra.ascend` first and then in `triton.language.extra.cann`
+for FlagTree builds that use the CANN package layout.
 
 The first row's `enable_linearize` requirement is exercised directly by
-`test_ascend_masked_byte_load_requires_linearize`, which asserts the bug is
-*still present* without the option. That test failing is the signal that the
-toolchain was fixed and the workaround can go.
+`test_ascend_masked_byte_load_matches_reference`, which compares every loaded
+element with the reference. The direct JIT launch passes the option only
+when the compiler exposes it. Newer builds reject the removed keyword and
+produce correct results with their defaults.
 
 ## Architecture
 
@@ -644,8 +647,8 @@ tests live alongside it:
 1. **torch >= 2.0 required**: Older PyTorch versions don't have `torch.compile`
 2. **Inductor-compatible ops only**: Custom C++ ops may not fuse
 3. **Dynamic shapes**: Some models with dynamic shapes may not compile
-4. **CUDA graphs off**: `torch.cuda.CUDAGraph` is a dummy class in the CPU torch
-   wheel, so `triton.cudagraphs` is forced off even under `mode="max-autotune"`
+4. **CUDA graphs off**: The compiler keeps `triton.cudagraphs` off even under
+   `mode="max-autotune"`. Hygon and MetaX support explicit eager capture.
 5. **FlagTree maturity**: Backend support varies by hardware; Hygon HCU is
    validated on `gfx936` and MetaX on C550/MACA 3.8.0, while other vendor
    backends remain untested here

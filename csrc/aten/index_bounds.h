@@ -15,19 +15,9 @@
 // vendor-native), so the index tensor is validated before any backend kernel
 // sees it.
 //
-// The check is one device reduction plus two host reads per call. That is not
-// free -- it measures ~70 us on DCU whatever the index size, against ~20 us for
-// the index_select it guards -- so it is compiled in only on the platforms whose
-// vendor ATen is known to be unchecked. See FLAGOS_INDEX_BOUNDS_CHECK in
-// csrc/CMakeLists.txt. Where the macro is absent both functions are empty
-// inlines and the emitted call sites cost nothing.
-//
-// The cost is deliberately flat in the index size: the reduction runs on the
-// device and only its two 0-dim results are read back, so the index tensor is
-// never transferred. Copying the index to the host and reducing it there is
-// cheaper below ~20k elements (~29 us against ~70 us) and much more expensive
-// above them (~2.2 ms against ~70 us at 1M), because this host's device-to-host
-// bandwidth is low; see the PR that added this for both measurements.
+// The check is compiled in where the vendor ATen is known to be unchecked.
+// See FLAGOS_INDEX_BOUNDS_CHECK in csrc/CMakeLists.txt. A device reduction
+// computes both extrema. The check transfers only those scalars to the host.
 
 #pragma once
 
@@ -42,6 +32,12 @@
 
 #include <string>
 #include <tuple>
+#include <utility>
+
+#if defined(FLAGOS_INDEX_BOUNDS_CHECK)
+#include <c10/core/DeviceGuard.h>
+#include <flagos.h>
+#endif
 
 namespace at::native::flagos {
 
@@ -80,6 +76,41 @@ inline bool IndexNeedsRangeCheck(const at::Tensor& index) {
   return at::isIntegralType(index.scalar_type(), /*includeBool=*/false);
 }
 
+inline std::pair<int64_t, int64_t> ReadIndexBounds(
+    const at::Tensor& lower, const at::Tensor& upper) {
+  const auto dtype = lower.scalar_type();
+  if (!lower.is_privateuseone() || (dtype != at::kInt && dtype != at::kLong)) {
+    return {lower.item<int64_t>(), upper.item<int64_t>()};
+  }
+
+  const auto device = lower.device();
+  c10::OptionalDeviceGuard guard;
+  int current_device = -1;
+  TORCH_CHECK(::GetDevice(&current_device) == Success,
+              "flagos: could not resolve the device for index bounds");
+  if (current_device != device.index()) guard.reset_device(device);
+
+  // A cached pinned tensor on an autograd worker can outlive the runtime's
+  // allocation registry. The stream wait keeps these two local scalars alive
+  // through both transfers, including when the second enqueue fails.
+  int32_t narrow[2];
+  int64_t wide[2];
+  auto* dst = dtype == at::kInt ? reinterpret_cast<char*>(narrow)
+                               : reinterpret_cast<char*>(wide);
+  const auto bytes = lower.element_size();
+  const auto stream = ::GetCurrentStreamForDevice(device.index());
+  const auto first = ::MemcpyAsync(
+      dst, lower.const_data_ptr(), bytes, MemcpyDeviceToHost, stream);
+  const auto second = ::MemcpyAsync(
+      dst + bytes, upper.const_data_ptr(), bytes, MemcpyDeviceToHost, stream);
+  const auto waited = ::StreamSynchronize(stream);
+  TORCH_CHECK(first == Success && second == Success && waited == Success,
+              "flagos: could not read index bounds from ", device);
+
+  if (dtype == at::kInt) return {narrow[0], narrow[1]};
+  return {wide[0], wide[1]};
+}
+
 // Raise when any value of `index` falls outside
 // [-self.size(dim), self.size(dim)).
 //
@@ -90,9 +121,7 @@ inline bool IndexNeedsRangeCheck(const at::Tensor& index) {
 // nullopt slice does not advance the count and `x[:, j]` names dimension 0
 // while validating against dimension 1. See CheckIndexListInRange.
 //
-// One reduction gives both ends, so an in-range index costs a single device
-// reduction plus the two read-backs that reading the pair costs, and nothing
-// proportional to the index size.
+// The bounds reduction and readback run before the indexing kernel.
 //
 // The message is ATen's shared index wording, "index <value> is out of bounds
 // for dimension <dim> with size <size>". The other family ops raise the same
@@ -130,14 +159,8 @@ inline void CheckIndexTensorInRangeImpl(
   // position.
   const int64_t resolved_dim = dim < 0 ? dim + self.dim() : dim;
   const int64_t dim_size = self.size(resolved_dim);
-  // One reduction gives both ends. The public `aminmax` is used rather than the
-  // `_aminmax` it dispatches to: the two cost the same here -- measured
-  // interleaved in one process on DCU, 66.6 us against 66.4 us for a 4096-element
-  // index, both dominated by the two read-backs below -- and `_aminmax` carries
-  // ATen's per-process deprecation warning.
-  const auto bounds = at::aminmax(index);
-  const int64_t index_min = std::get<0>(bounds).item<int64_t>();
-  const int64_t index_max = std::get<1>(bounds).item<int64_t>();
+  const auto [lower, upper] = at::aminmax(index);
+  const auto [index_min, index_max] = ReadIndexBounds(lower, upper);
   // Negative values are relative to the end of the dimension, so the lower
   // bound is -dim_size; a zero-sized dimension admits no index at all, and
   // both comparisons reject every value as intended.

@@ -1,0 +1,31 @@
+  elem::CheckDevice(self, "$op");
+  TORCH_CHECK(self.scalar_type() == at::kFloat,
+              "s600ops: mean.dim only supports float32 (use .float() first "
+              "for f16), got ", self.scalar_type());
+  TORCH_CHECK(!dtype.has_value() || *dtype == at::kFloat,
+              "s600ops: mean.dim only produces float32, got dtype ", *dtype);
+  TORCH_CHECK(dim.has_value() && dim->size() == 1,
+              "s600ops: mean.dim only supports a single dim (got ",
+              dim.has_value() ? dim->size() : 0, " dims)");
+  const int64_t d = elem::NormalizeDim((*dim)[0], self.dim(), "$op");
+  TORCH_CHECK(d == self.dim() - 1,
+              "s600ops: mean.dim only supports the last dim (got dim ", (*dim)[0],
+              " of rank ", self.dim(), ")");
+  const at::Tensor src = self.is_contiguous() ? self : self.contiguous();
+  const int64_t cols = src.size(-1);
+  const int64_t rows = cols == 0 ? 0 : src.numel() / cols;
+  std::vector<int64_t> out_shape;
+  if (keepdim) {
+    out_shape = src.sizes().vec();
+    out_shape.back() = 1;
+  } else {
+    out_shape.assign(src.sizes().begin(), src.sizes().end() - 1);
+  }
+  at::Tensor out = at::empty(out_shape, src.options());
+  if (out.numel() == 0) return out;
+  if (cols == 0) {
+    bpu::FillConst(out, std::numeric_limits<float>::quiet_NaN());
+    return out;
+  }
+  bpu::RunMeanRows(src, out, rows, cols);
+  return out;

@@ -12,7 +12,7 @@ from torch_fl._platform import build_info
 
 
 @torch.no_grad()
-def _check_output_buffers(device):
+def _check_output_buffers(device, origins=None):
     for dtype in (torch.float32, torch.bfloat16):
         left = torch.arange(12, dtype=dtype).view(4, 3)
         right = left - 5
@@ -20,7 +20,10 @@ def _check_output_buffers(device):
         backing = torch.full((4, 6), -19, dtype=dtype).to(device)
         out = backing[:, ::2]
         address, stride = out.data_ptr(), out.stride()
+        before = origins() if origins else None
         result = torch.add(a, b, alpha=2, out=out)
+        if origins:
+            _assert_launch(before, origins(), "add_func_kernel")
         assert result is out and result.device == a.device
         assert result.data_ptr() == address and result.stride() == stride
         expected = torch.full((4, 6), -19, dtype=dtype)
@@ -29,7 +32,10 @@ def _check_output_buffers(device):
 
         # Three columns keep each row off the MACA dense-cat alignment boundary.
         resized = torch.empty(0, dtype=dtype, device=device)
+        before = origins() if origins else None
         assert torch.cat((a, b), dim=-1, out=resized) is resized
+        if origins:
+            _assert_launch(before, origins(), "cat_copy_func_kernel")
         assert resized.device == a.device
         torch.testing.assert_close(
             resized.cpu(), torch.cat((left, right), dim=-1), rtol=0, atol=0
@@ -42,15 +48,19 @@ def _check_output_buffers(device):
             torch.add(a, b, out=a[:1].expand_as(a))
 
 
+def _assert_launch(before, after, prefix):
+    # Published hosts can enqueue directly without entering a typed ATen slot.
+    assert any(
+        name.startswith(prefix) and count > before["native"].get(name, 0)
+        for name, count in after["native"].items()
+    ), (prefix, before, after)
+
+
 def _check_native_out():
     torch_fl.native_host.require_native_enqueues()
     origins = torch_fl.native_host.enqueue_origins
-    hits = torch.ops.flagos.native_source_typed_hits
     before = origins()
-    counts = {op: hits(op) for op in ("aten::add.Tensor", "aten::cat")}
-    _check_output_buffers("flagos:0")
-    for op, count in counts.items():
-        assert hits(op) >= count + 2, op
+    _check_output_buffers("flagos:0", origins)
     after = origins()
     assert after["python"] == before["python"]
     assert sum(after["native"].values()) > sum(before["native"].values())

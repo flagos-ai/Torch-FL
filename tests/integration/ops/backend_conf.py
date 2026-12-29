@@ -302,3 +302,26 @@ def _effective_route(op: str, dtype: str | None) -> str:
 def route_is_served(op: str, *, dtype: str | None = None) -> bool:
     """Return whether this wheel can serve the base or input-dtype route."""
     return _backend_is_built(_effective_route(op, dtype))
+
+
+def assert_flaggems_python_override(op: str, run) -> None:
+    """Check an explicit override and the native route on vendor-only Metal."""
+    key = "FLAGOS_OP_" + op.replace(".", "__")
+    forced = run({"FLAGOS_LOG": "dispatch", key: "flaggems_python"}, check=False)
+    if torch_fl._platform.build_info().vendor == "apple" and not _backend_is_built(
+        "flaggems"
+    ):
+        assert route_is_served(op) and routed_backend_or_none(op) == "mps"
+        expected = (
+            f"RuntimeError: {op}: backend not registered "
+            "(the 'flaggems' kernel set was not compiled into this wheel)"
+        )
+        assert forced.returncode == 1, forced.stderr
+        assert expected in forced.stderr.splitlines(), forced.stderr
+        native = run({"FLAGOS_LOG": "dispatch"}, check=False)
+        assert native.returncode == 0, native.stderr
+        assert f"[flagos dispatch] {op} -> mps" in native.stderr, native.stderr
+        return
+
+    assert forced.returncode == 0, forced.stderr
+    assert f"[flagos dispatch] {op} -> flagos_python" in forced.stderr, forced.stderr

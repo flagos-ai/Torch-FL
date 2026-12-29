@@ -92,8 +92,21 @@ struct EnqueueCounts {
   uint64_t python = 0;
 };
 
+using RuntimeEnqueueCount = uint64_t (*)();
+RuntimeEnqueueCount aclnn_enqueue_count = nullptr;
+RuntimeEnqueueCount topsaten_enqueue_count = nullptr;
+
 std::unordered_map<std::string, EnqueueCounts> EnqueuesByKernel() {
   std::unordered_map<std::string, EnqueueCounts> counts;
+  // SDK submissions bypass the Triton launcher and its per-kernel counters.
+  if (aclnn_enqueue_count) {
+    const auto n = aclnn_enqueue_count();
+    if (n) counts["ascend.aclnn"].native = n;
+  }
+  if (topsaten_enqueue_count) {
+    const auto n = topsaten_enqueue_count();
+    if (n) counts["enflame.topsaten"].native = n;
+  }
   std::lock_guard<std::mutex> lock(enqueue_counter_mutex);
   for (const auto& counter : EnqueueCounters()) {
     const auto native = counter->native.load(std::memory_order_relaxed);
@@ -1555,7 +1568,12 @@ class PointwiseSpec {
   }
   py::object Prepare(py::tuple args, py::dict kwargs, int device, py::object owner = py::none()) {
     if (args.size() != inputs_.size()) return py::none();
-    if (IsCapturing(Stream(device))) return py::none();
+    // A warmed Hygon pointwise call can allocate outputs in the active graph pool.
+    const auto stream = Stream(device);
+    const bool capturing = IsCapturing(stream);
+    if (capturing && (owner.is_none() || std::string_view(Backend().vendor) != "hygon" ||
+                      !HasActiveGraphPool(device, stream)))
+      return py::none();
     std::vector<py::object> outputs(keys_.size(), py::none());
     std::vector<py::object> tensors;
     for (size_t i = 0; i < keys_.size(); ++i) {
@@ -1650,6 +1668,7 @@ class PointwiseSpec {
         if (found != dtypes_.end())
           dtype = found->second;
         else {
+          TORCH_CHECK(!capturing, "Warm the Native Host pointwise dtype before HIPGraph capture");
           py::dict options;
           options["type_promotion"] = rule[rule.size() - 1];
           auto result = py::cast<py::tuple>(promotion_(*promote, **options));
@@ -1790,7 +1809,7 @@ class PointwiseSchedule {
 
  public:
   PointwiseSchedule(py::object owner, size_t rank, py::object kernel, py::tuple helpers,
-                    py::tuple device_api, bool enflame = false)
+                    py::tuple device_api, bool enflame = false, int64_t fill_tile = 0)
       : rank_(rank), kernel_(kernel), helpers_(helpers), device_api_(device_api),
         enflame_(enflame) {
     auto schema = owner.attr("fx");
@@ -1829,11 +1848,7 @@ class PointwiseSchedule {
     }
     max_tile_ = py::cast<int64_t>(config.attr("max_tile_size")) /
                 (!hygon && !kunlunxin_ && py::cast<bool>(helpers[4](schema)) ? 2 : 1);
-    const auto name = py::cast<std::string>(owner.attr("_scalar_fn").attr("__name__"));
-    if (!kunlunxin_ && name.find("fill_scalar") != std::string::npos &&
-        py::cast<int>(helpers[5]) >= 9 &&
-        (!hygon || one_dim_))
-      fill_tile_ = one_dim_ && !hygon ? 1024 : 64;
+    fill_tile_ = fill_tile;
     cache_ = py::cast<KernelCache*>(kernel.attr("native_cache"));
     if (kunlunxin_) {
       TORCH_CHECK(std::string(Backend().vendor) == "kunlunxin",
@@ -1916,9 +1931,10 @@ class PointwiseSchedule {
         shape.append(task_shape.begin(), task_shape.end());
       c10::SmallVector<int64_t, 8> tiles(shape.size(), 1);
       int64_t budget = max_tile_;
-      if (fill_tile_)
-        tiles = {fill_tile_};
-      else
+      if (fill_tile_) {
+        TORCH_CHECK(!tiles.empty(), "fixed fill requires a nonempty tile shape");
+        tiles.back() = fill_tile_;
+      } else
         for (size_t r = shape.size(); r > 0; --r) {
           uint64_t value = static_cast<uint64_t>(shape[r - 1]);
           uint64_t next = value <= 1 ? 1 : uint64_t(1) << (64 - __builtin_clzll(value - 1));
@@ -2037,9 +2053,11 @@ class PointwiseSchedule {
     if (rank_) {
       std::vector<int64_t> task = one_dim_ ? std::vector<int64_t>{output.elements} : output.shape;
       std::vector<int64_t> tiles;
-      if (fill_tile_)
-        tiles = {fill_tile_};
-      else {
+      if (fill_tile_) {
+        TORCH_CHECK(!task.empty(), "fixed fill requires a nonempty tile shape");
+        tiles.assign(task.size(), 1);
+        tiles.back() = fill_tile_;
+      } else {
         py::tuple sizes(task.size() + 1);
         sizes[0] = max_tile_;
         for (size_t i = 0; i < task.size(); ++i) sizes[i + 1] = task[i];
@@ -2924,6 +2942,10 @@ PYBIND11_MODULE(_launcher, module) {
     if (!library) throw std::runtime_error(dlerror());
     current_stream = reinterpret_cast<CurrentStream>(dlsym(library, "GetCurrentStreamForDevice"));
     if (!current_stream) throw std::runtime_error("missing FlagOS stream provider");
+    aclnn_enqueue_count = reinterpret_cast<RuntimeEnqueueCount>(
+        dlsym(library, "FlagosAscendAclnnEnqueueCount"));
+    topsaten_enqueue_count = reinterpret_cast<RuntimeEnqueueCount>(
+        dlsym(library, "FlagosEnflameTopsatenEnqueueCount"));
   });
   module.def("current_stream", &Stream);
   module.def("enqueue_stats", &EnqueueStats);
@@ -2950,8 +2972,9 @@ PYBIND11_MODULE(_launcher, module) {
       .def("prepare", &PointwiseSpec::Prepare, "args"_a, "kwargs"_a, "device"_a,
            "owner"_a = py::none());
   py::class_<PointwiseSchedule>(module, "PointwiseSchedule")
-      .def(py::init<py::object, size_t, py::object, py::tuple, py::tuple>())
-      .def(py::init<py::object, size_t, py::object, py::tuple, py::tuple, bool>())
+      .def(py::init<py::object, size_t, py::object, py::tuple, py::tuple, bool, int64_t>(),
+           "owner"_a, "rank"_a, "kernel"_a, "helpers"_a, "device_api"_a,
+           "enflame"_a = false, "fill_tile"_a = 0)
       .def("describe_enflame", &PointwiseSchedule::DescribeEnflame)
       .def("__call__", &PointwiseSchedule::Call);
 }

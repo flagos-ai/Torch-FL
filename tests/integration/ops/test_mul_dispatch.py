@@ -37,6 +37,7 @@ import torch
 import torch_fl  # noqa: F401
 
 from backend_conf import (
+    assert_flaggems_python_override,
     route_is_served,
     routed_backend,
     routed_backend_or_none,
@@ -208,14 +209,7 @@ class TestMulTensorDispatch:
                 "not claimed on PrivateUse1, so no override can reach it and no "
                 "dispatch is logged"
             )
-        result = _run_mul_subprocess(
-            {
-                "FLAGOS_LOG": "dispatch",
-                "FLAGOS_OP_mul__Tensor": "flaggems_python",
-            },
-            check=False,
-        )
-        assert "[flagos dispatch] mul.Tensor -> flagos_python" in result.stderr
+        assert_flaggems_python_override("mul.Tensor", _run_mul_subprocess)
 
     @pytest.mark.flaggems
     @pytest.mark.main_ops
