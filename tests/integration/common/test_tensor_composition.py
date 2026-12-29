@@ -918,6 +918,8 @@ def test_bmm_preserves_strided_operands_and_out():
         pytest.param((0, 5, 7), (1, 4, 7), "forced", id="empty-batch"),
         pytest.param((2, 0, 7), (2, 4, 7), "forced", id="empty-points"),
         pytest.param((2, 5, 0), (2, 4, 0), "forced", id="empty-features"),
+        pytest.param((2, 1, 5, 0), (1, 3, 4, 0), "default", id="empty-broadcast"),
+        pytest.param((2, 5, 7), (1, 0, 7), "disabled", id="empty-right"),
     ],
 )
 def test_cdist_batched_compute_modes(lhs_shape, rhs_shape, mode):
@@ -1534,6 +1536,57 @@ def test_small_mm_reuses_shape_bucket(dtype):
         actual = torch.mm(left.to(device), right.to(device))
         assert actual.device == device
         torch.testing.assert_close(actual.cpu(), left @ right, rtol=0, atol=0)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("variant", ["functional", "out", "inplace", "scalar"])
+def test_double_division_strided(variant):
+    host = torch.tensor([[1.0, -0.0, 3.0], [-1e-200, 5.0, 1e200]], dtype=torch.double).T
+    divisor = torch.tensor([8.0, -3.0], dtype=torch.double)
+    x = host.to("flagos:0")
+    y = divisor.to(x.device)
+    if variant == "out":
+        storage = torch.ones(3, 4, device=x.device, dtype=x.dtype)
+        out = storage[:, ::2]
+        result = torch.div(x, y, out=out)
+        assert result is out
+        torch.testing.assert_close(storage.cpu()[:, 1::2], torch.ones_like(host))
+    elif variant == "inplace":
+        result = x.div_(y)
+        assert result is x
+    elif variant == "scalar":
+        result = torch.div(x, -3.0)
+    else:
+        result = torch.div(x, y)
+    expected = host / (-3.0 if variant == "scalar" else divisor)
+    assert result.device == x.device
+    actual = result.cpu()
+    torch.testing.assert_close(actual, expected, rtol=1e-15, atol=0)
+    torch.testing.assert_close(actual.signbit(), expected.signbit())
+
+
+@pytest.mark.anyplatform
+def test_double_division_resizes_output():
+    lhs = torch.tensor([[1.0], [0.0], [float("inf")]], dtype=torch.double)
+    rhs = torch.tensor([-0.0, 8.0, float("inf"), float("nan")], dtype=torch.double)
+    out = torch.empty(0, device="flagos:0", dtype=lhs.dtype)
+    assert torch.div(lhs.to(out.device), rhs.to(out.device), out=out) is out
+    torch.testing.assert_close(out.cpu(), lhs / rhs, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.anyplatform
+@pytest.mark.parametrize("inplace", [False, True])
+def test_double_reciprocal_strided(inplace):
+    host = torch.tensor(
+        [8.0, 3.0, -0.0, 1e-250, -1e200, float("inf")], dtype=torch.double
+    ).reshape(2, 3)
+    source = host.to("flagos:0").T
+    result = source.reciprocal_() if inplace else source.reciprocal()
+    assert result.device == source.device
+    assert (result is source) == inplace
+    expected = host.T.reciprocal()
+    torch.testing.assert_close(result.cpu(), expected, rtol=1e-15, atol=0)
+    torch.testing.assert_close(result.cpu().signbit(), expected.signbit())
 
 
 @pytest.mark.anyplatform

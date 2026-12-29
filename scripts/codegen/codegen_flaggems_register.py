@@ -173,7 +173,7 @@ def conf_routes(platform):
 
 # These two mutating APIs return void or an aliased scale. They cannot use
 # the generic out-of-place Python wrapper. The wheel exports both functions.
-METAX_AMP = {
+AMP_WRAPPERS = {
     "_amp_foreach_non_finite_check_and_unscale_": """[](at::TensorList grads, at::Tensor& found, const at::Tensor& inverse) {
     using namespace at::native::flagos;
     TORCH_CHECK(GetBackendForOp("_amp_foreach_non_finite_check_and_unscale_") == Backend::kFlagGems,
@@ -229,8 +229,8 @@ def target_ops(platform, wrappers, kernel_ops):
     # HAND_REGISTERED_CLAIMS).
     flaggems_routed -= HAND_REGISTERED_CLAIMS.get(platform, set())
     if platform == "metax":
-        wrappers = {**wrappers, **METAX_AMP}
-        kernel_ops = kernel_ops | METAX_AMP.keys()
+        wrappers = {**wrappers, **AMP_WRAPPERS}
+        kernel_ops = kernel_ops | AMP_WRAPPERS.keys()
     registered = sorted(flaggems_routed & set(wrappers) & kernel_ops)
     unserved = sorted(flaggems_routed & kernel_ops - set(wrappers))
     no_kernel = sorted(flaggems_routed - kernel_ops)
@@ -298,7 +298,7 @@ def render(platform, wrappers, kernel_ops):
             "div_.Tensor": "FlagosNvidiaDivInplaceTensor",
         }
     if platform == "metax":
-        wrappers = {**wrappers, **METAX_AMP}
+        wrappers = {**wrappers, **AMP_WRAPPERS}
     lines.extend(f'  m.impl("{op}", {wrappers[op]});\n' for op in ops)
     if paired:
         lines.append(

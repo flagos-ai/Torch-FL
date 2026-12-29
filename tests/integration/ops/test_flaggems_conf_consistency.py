@@ -344,6 +344,17 @@ class TestFlagGemsConfConsistency:
         adapters.add("torch_fl.compat.flaggems.hygon_scan.prefix")
         adapters.add("torch_fl.compat.flaggems.random.fill_low_precision_uniform")
         adapters.add("torch_fl.compat.flaggems.exponential.exp_double")
+        adapters.update(
+            f"torch_fl.compat.flaggems.double_reductions.{name}"
+            for name in (
+                "divide",
+                "reciprocal",
+                "scatter",
+                "softmax",
+                "sum_all",
+                "vector_norm",
+            )
+        )
         adapters.add("torch_fl.compat.flaggems.random.fill_randn")
         adapters.add("torch_fl.accelerator.hygon._rocblas.vector_norm")
         adapters.add("torch_fl.accelerator.nvidia._cudnn.convolution")

@@ -1625,6 +1625,25 @@ def gen_flaggems_python_kernel(
         return expression
 
     def finish(body, prelude=""):
+        if op == "_cdist_forward":
+            # FlagGems infers a batch size with reshape(-1, rows, features).
+            # Empty features give zero distance, including broadcast batches.
+            prelude += """#if defined(USE_ILUVATAR)
+  if (!x1.numel() || !x2.numel()) {
+    TORCH_CHECK(x1.dim() >= 2 && x2.dim() >= 2 && x1.size(-1) == x2.size(-1),
+                "cdist requires matrices with matching feature counts");
+    TORCH_CHECK(x1.is_floating_point() && x2.is_floating_point() && x1.device() == x2.device(),
+                "cdist requires floating tensors on the same device");
+    TORCH_CHECK(p >= 0 && (!compute_mode || (*compute_mode >= 0 && *compute_mode <= 2)),
+                "invalid cdist p or compute mode");
+    auto shape = at::infer_size_dimvector(x1.sizes().slice(0, x1.dim() - 2),
+                                          x2.sizes().slice(0, x2.dim() - 2));
+    shape.push_back(x1.size(-2));
+    shape.push_back(x2.size(-2));
+    return at::zeros(shape, x1.options());
+  }
+#endif
+"""
         if op == "_euclidean_dist":
             # The published FlagGems kernel only accepts matrices. ATen's
             # decomposition preserves batch broadcasting and operand layouts.
@@ -1737,7 +1756,7 @@ def gen_flaggems_python_kernel(
                 "#endif\n"
             )
         if op == "masked_scatter_":
-            prelude += """#if defined(USE_GCU)
+            prelude += """#if defined(USE_GCU) || defined(USE_ILUVATAR)
   at::assert_no_internal_overlap(self);
   TORCH_CHECK(mask.scalar_type() == at::kBool, "masked_scatter_ requires a boolean mask");
   TORCH_CHECK(self.scalar_type() == source.scalar_type(), "masked_scatter_ requires matching dtypes");
@@ -1749,7 +1768,7 @@ def gen_flaggems_python_kernel(
                 "Number of elements of source < number of ones in mask");
     if (!required) return self;
   }
-  // The GCU in-place kernel requires dense storage. Preserve the view identity.
+  // The in-place kernel requires dense storage. Preserve the view identity.
   if (!self.is_contiguous()) {
     return self.copy_(MaskedScatterKernelPython(self, expanded, source));
   }
@@ -1762,7 +1781,7 @@ def gen_flaggems_python_kernel(
                 "any.dims": ("dim", "keepdim"),
             }[op]
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(USE_ASCEND)\n"
+                "#if defined(USE_DCU) || defined(USE_GCU) || defined(USE_MUSA) || defined(USE_KUNLUNXIN) || defined(USE_ASCEND) || defined(USE_ILUVATAR)\n"
                 "  if (self.numel() == 0) {\n"
                 f"    auto mask = at::native::make_dim_mask({dims}, self.dim(), true);\n"
                 f"    auto shape = at::native::shape_from_dim_mask(self, mask, {keep});\n"
@@ -1785,7 +1804,7 @@ def gen_flaggems_python_kernel(
             )
         if op == "zero_":
             prelude += (
-                "#if defined(USE_DCU)\n"
+                "#if defined(USE_DCU) || defined(USE_ILUVATAR)\n"
                 "  if (self.is_complex()) {\n"
                 "    at::native::flagos::view_as_real(self).zero_();\n"
                 "    return self;\n"
@@ -1878,7 +1897,7 @@ def gen_flaggems_python_kernel(
             )
         if op == "nonzero":
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_MUSA)\n"
+                "#if defined(USE_DCU) || defined(USE_MUSA) || defined(USE_ILUVATAR)\n"
                 "  if (self.numel() == 0) return at::empty({0, self.dim()}, self.options().dtype(at::kLong));\n"
                 "#endif\n"
                 "#if defined(USE_DCU) && !defined(FLAGOS_NATIVE_HOSTS)\n"
@@ -2049,7 +2068,8 @@ def gen_flaggems_python_kernel(
             )
         if op in ("reciprocal", "reciprocal_"):
             prelude += (
-                "#if defined(USE_DCU)\n  if (self.scalar_type() == at::kDouble) {\n"
+                "#if defined(USE_DCU) || defined(USE_ILUVATAR)\n"
+                "  if (self.scalar_type() == at::kDouble) {\n"
             )
             if op == "reciprocal":
                 prelude += (
@@ -2064,9 +2084,14 @@ def gen_flaggems_python_kernel(
                     "    auto& out = self;\n"
                 )
             prelude += (
+                "#if defined(USE_ILUVATAR)\n"
+                "    // GradScaler requires a binary64 inverse before converting to float.\n"
+                '    return out.copy_(CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.reciprocal", {self}));\n'
+                "#else\n"
                 "    // The pinned reciprocal narrows to FP32. Two Double tensor loads avoid that cast.\n"
                 "    const auto one = at::ones({}, self.options());\n"
                 "    return DivOutKernelPython(one, self, out);\n"
+                "#endif\n"
                 "  }\n"
                 "#endif\n"
             )
@@ -2127,6 +2152,13 @@ def gen_flaggems_python_kernel(
                 "#endif\n"
             )
         if op == "sum":
+            prelude += """#if defined(USE_ILUVATAR)
+  if (self.numel() && self.scalar_type() == at::kDouble &&
+      (!dtype || *dtype == at::kDouble)) {
+    return CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.sum_all", {self});
+  }
+#endif
+"""
             # An empty reduction needs both the additive identity and ATen's
             # integral promotion, even when the backend returns the input dtype.
             prelude += (
@@ -2326,6 +2358,14 @@ def gen_flaggems_python_kernel(
             )
         elif op == "linalg_vector_norm":
             prelude += (
+                "#if defined(USE_ILUVATAR)\n"
+                "  if (self.scalar_type() == at::kDouble && ord.equal(2.0) &&\n"
+                "      (!dtype || *dtype == at::kDouble) && (!dim || dim->size() <= 1)) {\n"
+                "    const auto axis = dim && !dim->empty() ? at::maybe_wrap_dim(dim->front(), self.dim()) : -1;\n"
+                '    return CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.vector_norm",\n'
+                "                                {self, axis, keepdim});\n"
+                "  }\n"
+                "#endif\n"
                 "#if defined(FLAGOS_ACCEL_DCU) && !defined(FLAGOS_NATIVE_HOSTS)\n"
                 "  // The published FlagGems reduction accumulates double inputs in float (#869).\n"
                 "  if (self.scalar_type() == at::kDouble && ord.equal(2.0) &&\n"
@@ -2421,7 +2461,35 @@ def gen_flaggems_python_kernel(
                 "  if (host_scalar) return RestorePointwiseLayout(tensor, std::move(result));\n"
                 "  return result;",
             )
+        elif op in ("div.Scalar", "div_.Scalar"):
+            target = (
+                "at::div(self, divisor)" if op == "div.Scalar" else "self.div_(divisor)"
+            )
+            prelude += f"""#if defined(USE_ILUVATAR)
+  if (self.scalar_type() == at::kDouble && !other.isComplex()) {{
+    auto divisor = at::scalar_tensor(other, self.options());
+    return {target};
+  }}
+#endif
+"""
         elif op == "div.out":
+            prelude += """#if defined(USE_ILUVATAR)
+  if (at::result_type(self, other) == at::kDouble) {
+    TORCH_CHECK(out.device() == (self.is_cpu() ? other.device() : self.device()),
+                "div(): expected output on the input device");
+    TORCH_CHECK(c10::canCast(at::kDouble, out.scalar_type()),
+                "div(): result type cannot be cast to output type");
+    at::assert_no_internal_overlap(out);
+    at::assert_no_partial_overlap(out, self);
+    at::assert_no_partial_overlap(out, other);
+    auto quotient = DivTensorKernelPython(self, other);
+    TORCH_CHECK(out.sizes() == quotient.sizes() || (!out.is_same(self) && !out.is_same(other)),
+                "div(): cannot resize an output tensor that aliases an input");
+    at::native::resize_output(out, quotient.sizes());
+    return out.copy_(quotient);
+  }
+#endif
+"""
             # The published host expects an output with the broadcast shape.
             prelude += (
                 "#if defined(USE_DCU) && defined(FLAGOS_NATIVE_HOSTS)\n"
@@ -2462,6 +2530,18 @@ def gen_flaggems_python_kernel(
                 "  }\n"
             )
         elif op == "div.Tensor":
+            prelude += """#if defined(USE_ILUVATAR)
+  if (at::result_type(self, other) == at::kDouble) {
+    TORCH_CHECK(self.device() == other.device() || (self.is_cpu() && self.dim() == 0) ||
+                (other.is_cpu() && other.dim() == 0), "div(): expected inputs on the same device");
+    auto quotient = CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.divide",
+                                         {self, other});
+    if (self.sizes() == quotient.sizes())
+      return RestorePointwiseLayout(self, std::move(quotient));
+    return quotient;
+  }
+#endif
+"""
             # Match GPU true division's rounding for a CPU scalar divisor.
             prelude += (
                 "#if defined(FLAGOS_ACCEL_CUDA) && defined(FLAGOS_NATIVE_HOSTS)\n"
@@ -2481,7 +2561,7 @@ def gen_flaggems_python_kernel(
             )
         elif op == "topk":
             prelude += (
-                "#if defined(USE_DCU) || defined(USE_MUSA)\n"
+                "#if defined(USE_DCU) || defined(USE_MUSA) || defined(USE_ILUVATAR)\n"
                 "  // Padding can tie real infinities in the published FP32 selector.\n"
                 "  if (self.dim() > 0 && self.scalar_type() == at::kFloat && k > 0) {\n"
                 "    const auto width = self.size(dim);\n"
@@ -2879,6 +2959,38 @@ def gen_flaggems_python_kernel(
         operand = "self" if op == "_softmax" else "output"
         layout_prelude += f"  const auto dense_input = {operand}.contiguous();\n"
         layout_names[operand] = "dense_input"
+    if op == "_softmax":
+        layout_prelude += (
+            "#if defined(USE_ILUVATAR)\n"
+            "  if (self.scalar_type() == at::kDouble && !half_to_float) {\n"
+            '    return CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.softmax",\n'
+            "                                {dense_input, at::maybe_wrap_dim(dim, self.dim())});\n"
+            "  }\n"
+            "#endif\n"
+        )
+    if op == "scatter_reduce.two":
+        layout_prelude += (
+            "#if defined(USE_GCU) || defined(USE_ILUVATAR)\n"
+            "  if (self.scalar_type() == at::kDouble && src.scalar_type() == at::kDouble &&\n"
+            "      self.dim() == 1 && index.dim() == 1 && src.dim() == 1 &&\n"
+            "      index.scalar_type() == at::kLong && index.numel() <= src.numel() &&\n"
+            "      index.device() == self.device() && src.device() == self.device() &&\n"
+            '      (reduce == "amax" || reduce == "amin" || reduce == "sum") &&\n'
+            "      at::maybe_wrap_dim(dim, 1) == 0) {\n"
+            '    return CallPythonOp_Generic("torch_fl.compat.flaggems.double_reductions.scatter",\n'
+            "                                {self, index, src, reduce, include_self});\n"
+            "  }\n"
+            "#endif\n"
+        )
+    if op in ("sort", "sort.stable"):
+        layout_prelude += (
+            "#if defined(USE_ILUVATAR)\n"
+            "  if (self.numel() == 0) {\n"
+            "    at::maybe_wrap_dim(dim, self.dim());\n"
+            "    return {at::empty_like(self), at::empty_like(self, self.options().dtype(at::kLong))};\n"
+            "  }\n"
+            "#endif\n"
+        )
     # Ordinary Hygon wheels can use DTK directly for the measured hot path
     # and the reductions that lose double precision in published FlagGems.
     if op in ("sort", "sort.stable", "_softmax", "scatter_reduce.two"):
@@ -3207,7 +3319,7 @@ def gen_flaggems_python_kernel(
         # ATen resizes a transform axis with zero padding before dispatching
         # to _fft_c2c or _fft_c2r. Preserve both components on the device.
         layout_prelude += (
-            "#if defined(FLAGOS_ACCEL_DCU)\n"
+            "#if defined(FLAGOS_ACCEL_DCU) || defined(USE_ILUVATAR)\n"
             "  if (self.is_complex() && value.equal(0)) {\n"
             "    at::DimVector real_pad{0, 0};\n"
             "    real_pad.append(pad.begin(), pad.end());\n"
@@ -3498,6 +3610,14 @@ def gen_flaggems_python_kernel(
             "  return result;",
         )
 
+    if op == "_softmax":
+        # Iluvatar may return a permuted view for a non-inner reduction.
+        body = body.replace(
+            "  return result;",
+            "#if defined(USE_ILUVATAR)\n"
+            "  return result.contiguous();\n"
+            "#else\n  return result;\n#endif",
+        )
     if op == "gather":
         body = body.replace(
             "  return result;",
@@ -4411,6 +4531,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("nonzero", "functional_pure", set()),
         ("kthvalue", "tuple_return", set()),
         ("topk", "tuple_return", set()),
+        ("div.Scalar", "functional_pure", set()),
+        ("div_.Scalar", "inplace", set()),
         ("div.Tensor", "functional_pure", set()),
         ("isin.Tensor_Tensor", "functional_pure", {"assume_unique", "invert"}),
         ("div.out", "out_variant_gemsout", set()),
@@ -4483,6 +4605,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
         ("index_select", "functional_pure", set()),
         ("logsumexp", "functional_pure", set()),
         ("nll_loss_backward", "functional_pure", set()),
+        ("_cdist_forward", "functional_pure", set()),
         ("_euclidean_dist", "functional_pure", set()),
         ("_softmax", "functional_pure", set()),
         ("_softmax_backward_data", "functional_pure", {"input_dtype"}),
@@ -4526,6 +4649,8 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "nonzero": "nonzero",
                 "kthvalue": "kthvalue",
                 "topk": "topk",
+                "div.Scalar": "true_divide",
+                "div_.Scalar": "true_divide_",
                 "div.Tensor": "true_divide",
                 "isin.Tensor_Tensor": "isin",
                 "div.out": "true_divide_out",
@@ -4597,6 +4722,7 @@ def update_flaggems_out_adapters(path, funcs, *, check=False):
                 "index_select": "index_select",
                 "logsumexp": "logsumexp",
                 "nll_loss_backward": "nll_loss_backward",
+                "_cdist_forward": "_cdist_forward",
                 "_euclidean_dist": "_euclidean_dist",
                 "_softmax": "softmax",
                 "_softmax_backward_data": "softmax_backward",
