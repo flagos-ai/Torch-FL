@@ -4154,6 +4154,8 @@ def build_all(conf_dir: Path) -> dict:
                             "_softmax",
                             "_softmax_backward_data",
                             "mean.dim",
+                            # FP32 ReLU miscompares under compiled FSDP (FlagGems #13357).
+                            "relu",
                             "pow.Tensor_Scalar",
                             "rsqrt",
                         ),
