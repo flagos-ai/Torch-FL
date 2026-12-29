@@ -60,6 +60,7 @@
 #include "common.h"
 #if defined(FLAGOS_ACCEL_DCU) && defined(FLAGOS_FLAGGEMS_PYTHON) && !defined(FLAGOS_NATIVE_HOSTS)
 #define FLAGOS_HYGON_VECTOR_INDEX
+#include <ATen/ops/div_compositeexplicitautogradnonfunctional_dispatch.h>
 #include <ATen/native/CPUFallback.h>
 #include <ATen/ops/gather_compositeexplicitautogradnonfunctional_dispatch.h>
 #include "route.h"
@@ -1531,6 +1532,21 @@ at::Tensor& DeviceComplexOut(
 #endif
 
 #if defined(FLAGOS_HYGON_VECTOR_INDEX)
+// SparseAdam divides matching dense FP32 row blocks before scattering them.
+// The ordinary wheel leaves the general div.out unclaimed because the HCU
+// kernel cannot lower mixed BF16 and floating scalar operands.
+at::Tensor& HygonDivRows(at::Tensor& self, const at::Tensor& other) {
+  if (self.scalar_type() == at::kFloat && other.scalar_type() == at::kFloat &&
+      self.device() == other.device() && self.dim() == 2 && self.numel() &&
+      self.sizes() == other.sizes() && self.is_contiguous() &&
+      other.is_contiguous() && !self.is_alias_of(other) &&
+      !self.is_neg() && !other.is_neg()) {
+    at::native::flagos::CallPythonOp_Generic("flag_gems.true_divide_", {self, other});
+    return self;
+  }
+  return at::compositeexplicitautogradnonfunctional::div_(self, other);
+}
+
 // The ordinary wheel specializes a single integer index or boolean mask.
 // Mixed-device and multi-axis selection retain the existing fallback policy.
 bool CanIndexVector(const at::Tensor& self, const at::Tensor& index, bool allow_mask = false) {
@@ -1744,6 +1760,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("equal", WrapperEqual);
 #endif
 #if defined(FLAGOS_HYGON_VECTOR_INDEX)
+  m.impl("div_.Tensor", HygonDivRows);
   m.impl("gather", HygonGather);
   m.impl("index.Tensor", HygonIndexTensor);
   m.impl("index_select", HygonIndexSelect);
