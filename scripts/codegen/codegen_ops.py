@@ -3630,7 +3630,7 @@ def gen_flaggems_python_kernel(
         )
     elif op == "round_":
         body = body.replace(
-            "  round_input.copy_(result);",
+            f"  {copy_back}",
             "  UnboxToFlagos(result);\n"
             "  if (!round_input.is_alias_of(self)) at::native::flagos::_copy_from(result, self, false);\n"
             "  else if (!result.is_same(round_input)) at::native::flagos::_copy_from(result, round_input, false);",
